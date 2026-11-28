@@ -27,17 +27,23 @@
  * (ISA legado) vive em prefixo próprio e não intercepta `vitrine/...`.
  */
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
+  Headers,
+  HttpCode,
   Param,
   Post,
+  Req,
   UploadedFiles,
   UseFilters,
   UseInterceptors,
 } from "@nestjs/common"
 import { FilesInterceptor } from "@nestjs/platform-express"
+import type { Request } from "express"
 import type {
+  VitrineCheckoutResposta,
   VitrinePedidoAcompanhamento,
   VitrinePedidoCriacaoResposta,
   VitrinePublicaConteudo,
@@ -96,5 +102,39 @@ export class VitrinePublicaController {
     @Param("token") token: string,
   ): Promise<VitrinePedidoAcompanhamento> {
     return this.pedidosService.acompanhar(token)
+  }
+
+  /** Checkout MP do pedido — gera preferência e move para aguardando_pagamento. */
+  @Public()
+  @Post("pedidos/:token/checkout")
+  criarCheckout(
+    @Param("token") token: string,
+  ): Promise<VitrineCheckoutResposta> {
+    return this.pedidosService.criarCheckout(token)
+  }
+
+  /**
+   * Webhook público do Mercado Pago para pagamentos da vitrine (rota distinta
+   * de /api/billing/webhook). Autenticação é a assinatura HMAC — sem JWT.
+   * Padrão BillingWebhookController: corpo bruto + JSON.parse defensivo;
+   * invalido/ausente → 400 ANTES de qualquer efeito no banco.
+   */
+  @Public()
+  @Post("pagamentos/webhook")
+  @HttpCode(200)
+  async receberWebhook(
+    @Req() request: Request,
+    @Headers("x-signature") signature?: string,
+    @Headers("x-request-id") requestId?: string,
+  ): Promise<{ received: true; duplicate?: boolean }> {
+    const rawBody = (request as { rawBody?: Buffer }).rawBody?.toString("utf8")
+    if (!rawBody) throw new BadRequestException("Corpo bruto ausente")
+    let payload: unknown
+    try {
+      payload = JSON.parse(rawBody) as unknown
+    } catch {
+      throw new BadRequestException("JSON inválido")
+    }
+    return this.pedidosService.receberWebhook(payload, rawBody, signature, requestId)
   }
 }
