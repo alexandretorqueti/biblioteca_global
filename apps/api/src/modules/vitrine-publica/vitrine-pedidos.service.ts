@@ -40,6 +40,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from "@nestjs/common"
 import { randomBytes, randomUUID } from "node:crypto"
 import { mkdir, unlink, writeFile } from "node:fs/promises"
@@ -70,6 +71,7 @@ import {
   type PspBillingGateway,
 } from "../billing/psp-billing.gateway"
 import { VitrinePublicaService } from "./vitrine-publica.service"
+import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
 import { VITRINE_MAX_ARQUIVOS_POR_PEDIDO } from "./vitrine-pedidos.constantes"
 
 /**
@@ -190,6 +192,12 @@ export class VitrinePedidosService {
     private readonly vitrine: VitrinePublicaService,
     private readonly env: EnvService,
     @Inject(PSP_BILLING_GATEWAY) private readonly gateway: PspBillingGateway,
+    // Ingest de conhecimento (macro #10, posição 6/11) — @Optional mantém a
+    // construção em 3 args dos specs anteriores; em runtime o provider vem do
+    // VitrineIngestModule importado pelo VitrinePublicaModule.
+    @Optional()
+    @Inject(VitrineIngestService)
+    private readonly ingest?: VitrineIngestService,
   ) {}
 
   // ==========================================================================
@@ -679,6 +687,18 @@ export class VitrinePedidosService {
     const alterado = await this.marcarPedidoPago(pedidoId, payment.id || dataId)
     if (alterado) {
       this.logger.log(`Pedido ${pedidoId} movido para 'pago' via webhook`)
+      // Ingest de conhecimento (macro #10, posição 6/11): SOMENTE na primeira
+      // transição (redelivery cai em duplicate e não re-dispara). Fire-and-
+      // forget: o webhook responde 200 imediato — extração lenta ou falha de
+      // arquivo jamais vira 500 para o PSP (`processarPedido` nunca lança; o
+      // .catch é o cinto para rejeições inesperadas de infraestrutura).
+      void this.ingest
+        ?.processarPedido(pedidoId)
+        .catch((erro) =>
+          this.logger.error(
+            `Ingest do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
+          ),
+        )
       return { received: true }
     }
     return { received: true, duplicate: true }

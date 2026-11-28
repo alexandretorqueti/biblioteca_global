@@ -58,7 +58,14 @@ export function detectFileKind(
 /** Extrai o texto de um buffer PDF. */
 async function extractPdf(buffer: Uint8Array): Promise<string> {
   const pdfParse = (await import("pdf-parse")).default
-  const result = await pdfParse(Buffer.from(buffer))
+  // O pdf.js empacotado pelo pdf-parse (v1.10) corrompe `Buffer` no clone do
+  // fake worker em Node ≥ 20 ("bad XRef entry") — exige Uint8Array puro.
+  // (tipagem do @types/pdf-parse é mais estreita que o runtime aceito).
+  const bytes: Uint8Array =
+    buffer instanceof Uint8Array && buffer.constructor === Uint8Array
+      ? buffer
+      : new Uint8Array(buffer)
+  const result = await pdfParse(bytes as unknown as Buffer)
   return (result.text ?? "").trim()
 }
 

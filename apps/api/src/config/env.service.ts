@@ -309,6 +309,30 @@ export class EnvService {
     return value
   }
 
+  // ── Vitrine IA — ingest de conhecimento pós-pagamento (macro #10, 6/11) ──
+  //
+  // RF-22 (sem hardcode): getters SEM default literal no TypeScript —
+  // `required()` nomeia a variável; os defaults (200000 / 30000) vivem
+  // apenas em `infra/docker/compose.biblioteca.yaml` e `.env.example`.
+
+  /** Máximo de caracteres de `documentos.textoExtraido` após normalização. */
+  get vitrineIngestMaxCaracteres(): number {
+    const value = Number(this.required("VITRINE_INGEST_MAX_CARACTERES"))
+    if (!Number.isInteger(value) || value <= 0) {
+      throw new Error("VITRINE_INGEST_MAX_CARACTERES deve ser um inteiro positivo")
+    }
+    return value
+  }
+
+  /** Timeout por arquivo da extração, em ms — 1..600000 vindo de config. */
+  get vitrineIngestTimeoutMs(): number {
+    const value = Number(this.required("VITRINE_INGEST_TIMEOUT_MS"))
+    if (!Number.isInteger(value) || value < 1 || value > 600_000) {
+      throw new Error("VITRINE_INGEST_TIMEOUT_MS deve ser um inteiro entre 1 e 600000 ms")
+    }
+    return value
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }
