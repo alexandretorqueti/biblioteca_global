@@ -278,6 +278,37 @@ export class EnvService {
     return this.config.get<string>("VITRINE_WEB_BASE_URL") ?? "http://localhost:5174"
   }
 
+  // ── Vitrine IA — gerador de personalidades (macro #10, posição 5/11) ──
+  //
+  // RF-22 (sem hardcode): NÃO existe default literal de agente/upstream no
+  // TypeScript — os valores vêm exclusivamente do ambiente. Defaults, quando
+  // há, vivem apenas em `infra/docker/compose.biblioteca.yaml` e
+  // `.env.example`. Trocar o agente provedor é editar configuração.
+
+  /** Agente provedor que gera as personalidades (obrigatório ao usar o cliente). */
+  get vitrinePersonalidadeAgentId(): string {
+    return this.required("VITRINE_PERSONALIDADE_AGENT_ID")
+  }
+
+  /** Base HTTP do BFF do agente provedor (obrigatório ao usar o transporte). */
+  get vitrinePersonalidadeBffUpstream(): string {
+    return this.required("VITRINE_PERSONALIDADE_BFF_UPSTREAM")
+  }
+
+  /** Token de serviço do BFF (opcional; sem default e nunca commitado). */
+  get vitrinePersonalidadeBffToken(): string {
+    return this.config.get<string>("VITRINE_PERSONALIDADE_BFF_TOKEN") ?? ""
+  }
+
+  /** Timeout da chamada ao gerador, em ms — inteiro 1000..1800000 vindo de config. */
+  get vitrinePersonalidadeTimeoutMs(): number {
+    const value = Number(this.required("VITRINE_PERSONALIDADE_TIMEOUT_MS"))
+    if (!Number.isInteger(value) || value < 1000 || value > 1_800_000) {
+      throw new Error("VITRINE_PERSONALIDADE_TIMEOUT_MS deve ser um inteiro entre 1000 e 1800000 ms")
+    }
+    return value
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }
