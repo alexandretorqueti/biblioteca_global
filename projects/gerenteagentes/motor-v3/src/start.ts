@@ -46,6 +46,7 @@ import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings } from './execution/index.js'
 import { WorkerLauncher } from './worker-launcher/WorkerLauncher.js'
+import { ReadLoopGuardRegistry } from './execution/ReadLoopGuard.js'
 import { getDeployDiagnostics } from './deploy/DeployDiagnostics.js'
 import { DeployConsumer } from './deploy/DeployConsumer.js'
 import { DeployOrphanBatchReconcilerCycle } from './deploy/DeployOrphanBatchReconcilerCycle.js'
@@ -125,6 +126,7 @@ let orphanCapacityQueueReconciler: OrphanCapacityQueueReconciler | null = null
 let activeExecutionSweeper: ActiveExecutionSweeper | null = null
 let projectGenerationWorker: ProjectGenerationWorker | null = null
 let generationClaimReconciler: GenerationClaimReconciler | null = null
+let readLoopGuards: ReadLoopGuardRegistry | null = null
 let queueLeadership: QueueLeadership | null = null
 
 async function start() {
@@ -272,7 +274,20 @@ async function start() {
       redispatchBackoffMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_REDISPATCH_BACKOFF_MINUTES, 30),
       redispatchMaxAttempts: positiveInt(process.env.MOTOR_SETUP_GATE_REDISPATCH_MAX_ATTEMPTS, 3),
     })
-    const consoleApi = new ConsoleHttpApi(consoleUrl, consoleToken)
+    // Guardrail anti-releitura/anti-loop (task-p2-1151): monitora tool calls do
+    // run DEV via SSE do Console (fonte primária) + polling de histórico como
+    // rede de proteção; no 6º read do mesmo path ou 5 chamadas idênticas
+    // consecutivas aborta o run (sem falha de modelo) e o consumidor requeue a
+    // subtarefa sem consumir tentativa (teto de 2 requeues → bloqueio).
+    readLoopGuards = new ReadLoopGuardRegistry({
+      console: { baseUrl: consoleUrl, token: consoleToken },
+      readWarnThreshold: positiveInt(process.env.MOTOR_READ_WARN_COUNT, 3),
+      readAbortThreshold: positiveInt(process.env.MOTOR_READ_ABORT_COUNT, 6),
+      identicalToolAbortThreshold: positiveInt(process.env.MOTOR_TOOL_LOOP_ABORT_COUNT, 5),
+      toolResultCharsAlertThreshold: positiveInt(process.env.MOTOR_TOOL_RESULT_CHARS_ALERT, 150_000),
+      abortRun: (session, signal) => consoleApi.abortSession(session, { reason: signal.reason }),
+    })
+    const consoleApi = new ConsoleHttpApi(consoleUrl, consoleToken, readLoopGuards)
     const contractArtifactStore = new ContractArtifactStore(process.env.MOTOR_AGENT_WORKSPACES_ROOT, consoleApi)
     const analystSessionRows = new Map<string, number>()
     const analystSessionSequences = new Map<string, number>()
@@ -671,6 +686,7 @@ async function start() {
         handoffSessionOnTimeout: true,
         sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
         governedFailureHandler,
+        loopGuards: readLoopGuards ?? undefined,
       }),
       developmentConsole,
       db,
@@ -683,6 +699,7 @@ async function start() {
       governedFailureHandler,
       taskEvents,
       new TaskChatHumanNotifier(pool),
+      readLoopGuards ?? undefined,
     )
     developmentSessionRecovery = new DevelopmentSessionRecoveryReconciler(
       pool,
@@ -1716,6 +1733,8 @@ async function stopDurableServices(): Promise<void> {
 
   analysisSessionRecovery?.stop()
   developmentSessionRecovery?.stop()
+  readLoopGuards?.closeAll()
+  readLoopGuards = null
   orphanCapacityQueueReconciler?.stop()
   setupCompletionSweeper?.stop()
   activeExecutionSweeper?.stop()

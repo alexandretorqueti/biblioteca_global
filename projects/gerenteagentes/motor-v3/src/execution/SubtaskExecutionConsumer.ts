@@ -21,6 +21,13 @@ import type { ManagedDevelopmentPromptResolver } from '../analysis/ManagedDevelo
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { MonitorHumanNotifier } from '../monitor/HumanNotifier.js'
+import type { LoopAbortSignal } from './ReadLoopGuard.js'
+
+/** Interface estrutural do registry de guardrail vista pelo consumidor. */
+export interface SubtaskLoopGuardRegistry {
+  snapshot(sessionKey?: string | null): { toolResultCharsTotal: number; estimatedPromptTokensMax: number | null } | null
+  finalizeRun(sessionKey?: string | null): void
+}
 
 export const SUBTASK_EXECUTION_REQUESTED = 'SUBTASK_EXECUTION_REQUESTED'
 
@@ -58,6 +65,7 @@ export class SubtaskExecutionConsumer {
     private readonly governedFailureHandler?: GovernedFailureHandler,
     private readonly taskEvents?: TaskEventSink,
     private readonly humanNotifier?: MonitorHumanNotifier,
+    private readonly loopGuards?: SubtaskLoopGuardRegistry,
   ) {
     this.deployLock = deployLock
   }
@@ -354,17 +362,37 @@ export class SubtaskExecutionConsumer {
     if (result.sessionHandedOff) {
       const adapter = this.consoleApi as { releaseLocalOwnership?: (sessionId: string | undefined) => void }
       adapter.releaseLocalOwnership?.(context.sessionId)
+      this.loopGuards?.finalizeRun(context.sessionKey)
       await this.log(operationId, workerSequence + 1, message, {
         phase: 'completed', outcome: 'executed', subtaskId, reasonCode: 'development_session_handed_off',
         result: { sessionId: context.sessionId, sessionKey: context.sessionKey, attempts: result.attempts },
       })
       return
     }
+    // Guardrail anti-releitura/anti-loop: run abortado pelo ReadLoopGuard.
+    // NÃO é falha de modelo — não passa por recordModelFailure nem consome
+    // tentativa: a subtarefa volta à fila com nota de diagnóstico (path e
+    // contagem) ou bloqueia ao estourar o teto de requeues consecutivos.
+    if (result.loopAbort) {
+      await this.handleLoopAbort(operationId, workerSequence + 1, message, execution, context.sessionKey, result.loopAbort)
+      return
+    }
+    const contextMetrics = this.loopGuards?.snapshot(context.sessionKey) ?? null
     const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
       ? await this.repository.completeNoCodeExecution(execution, message, result.response ?? '', result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, message, result)
     await this.recordEvent(message.taskId, next.type, { subtaskId, executionId: message.executionId, success: result.success })
-    await this.repository.closeDevelopmentSession?.(subtaskId, context.sessionId, context.sessionKey, result.success)
+    await this.repository.closeDevelopmentSession?.(
+      subtaskId,
+      context.sessionId,
+      context.sessionKey,
+      result.success,
+      contextMetrics
+        ? { toolResultCharsTotal: contextMetrics.toolResultCharsTotal, estimatedPromptTokensMax: contextMetrics.estimatedPromptTokensMax }
+        : undefined,
+    )
+    if (result.success) await this.repository.clearReadLoopIncidents?.(subtaskId)
+    this.loopGuards?.finalizeRun(context.sessionKey)
     const artifactCheck = result.success && execution.completionKind === 'external_operation'
       ? await this.checkExternalOperationArtifacts(operationId, workerSequence + 1, message, execution, context.worktreePath, result.response ?? '')
       : { logEntries: 0 }
@@ -720,6 +748,7 @@ export class SubtaskExecutionConsumer {
       `Workspace autorizado: ${workspacePath}`,
       `Edite exclusivamente o workspace autorizado acima. É proibido editar o checkout principal em ${context.repoPath}.`,
       'Preserve mudanças existentes, não altere outros projetos e não faça push ou deploy.',
+      'Siga a disciplina de leitura de código do seu AGENTS.md: grep primeiro, read com offset/limit depois, nunca reler arquivo inteiro.',
       ...generationNote,
       `Classificação da subtarefa (completion_kind): ${context.completionKind ?? 'legado/ausente'}`,
       ...(['analysis', 'no_code_change'].includes(context.completionKind ?? '')
@@ -750,10 +779,46 @@ export class SubtaskExecutionConsumer {
     return [context.scope, context.taskDescription, ...context.acceptanceCriteria, ...context.deliverables]
   }
 
+  /** Despacha o desfecho de um run abortado pelo guardrail (requeue ou bloqueio). */
+  private async handleLoopAbort(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    sessionKey: string | undefined,
+    abort: LoopAbortSignal,
+  ): Promise<void> {
+    const metrics = this.loopGuards?.snapshot(sessionKey) ?? null
+    const outcome = await this.repository.handleLoopAbortedExecution(execution, message, abort, metrics)
+    this.loopGuards?.finalizeRun(sessionKey)
+    await this.recordEvent(message.taskId, outcome.nextMessage.type, {
+      subtaskId: execution.subtaskId,
+      executionId: message.executionId,
+      motivo: abort.reason,
+      acao: outcome.action,
+      alvo: abort.path ?? abort.fingerprint ?? null,
+      contagem: abort.count,
+      requeueCount: outcome.requeueCount,
+    })
+    await this.log(operationId, sequence, message, {
+      phase: 'completed',
+      outcome: outcome.action === 'blocked' ? 'failed' : 'executed',
+      subtaskId: execution.subtaskId,
+      reasonCode: abort.reason,
+      result: {
+        acao: outcome.action,
+        requeueCount: outcome.requeueCount,
+        nextMessageId: outcome.nextMessage.messageId,
+        nextMessageType: outcome.nextMessage.type,
+        diagnostico: abort.message,
+      },
+    })
+  }
+
   private resultForLog(result: WorkerResult): Record<string, unknown> {
     return {
       success: result.success, attempts: result.attempts, model: result.model, failures: result.failures,
-      sessionHandedOff: result.sessionHandedOff,
+      sessionHandedOff: result.sessionHandedOff, loopAbort: result.loopAbort,
       hasChanges: result.hasChanges, buildPassed: result.buildPassed, error: result.error,
       wrongCheckoutDiagnostic: result.wrongCheckoutDiagnostic,
       baselineRunId: result.baselineRunId, postDevRunId: result.postDevRunId,

@@ -1041,16 +1041,21 @@ export class MySqlDevelopmentExecutionRepository {
     runtimeSessionId: string | undefined,
     sessionKey: string | undefined,
     success: boolean,
+    metrics?: { toolResultCharsTotal?: number | null; estimatedPromptTokensMax?: number | null } | null,
   ): Promise<void> {
     if (!runtimeSessionId && !sessionKey) return
     await this.pool.query(
       `UPDATE motor_agent_sessions
-          SET status=?, close_reason=?, closed_at=NOW(), last_activity_at=NOW()
+          SET status=?, close_reason=?, closed_at=NOW(), last_activity_at=NOW(),
+              tool_result_chars_total=COALESCE(?, tool_result_chars_total),
+              estimated_prompt_tokens_max=COALESCE(?, estimated_prompt_tokens_max)
         WHERE subtarefa_id=? AND status='active'
           AND (runtime_session_id=? OR (? IS NOT NULL AND session_key=?))`,
       [
         success ? 'completed' : 'failed',
         success ? 'development_completed' : 'development_failed',
+        metrics?.toolResultCharsTotal ?? null,
+        metrics?.estimatedPromptTokensMax ?? null,
         subtaskId,
         runtimeSessionId ?? null,
         sessionKey ?? null,
@@ -1069,6 +1074,158 @@ export class MySqlDevelopmentExecutionRepository {
         WHERE subtarefa_id=? AND sessao_chave=? AND estado!='closed'`,
       [subtaskId, sessionKey],
     )
+  }
+
+  /**
+   * Guardrail anti-releitura (task-p2-1151): processa um run DEV abortado pelo
+   * ReadLoopGuard (`re_read_loop` / `tool_loop`). Não é falha de modelo — quem
+   * chama NÃO passa por recordModelFailure/cooldown.
+   *
+   * Transação única:
+   * 1. fecha a sessão ativa com close_reason=motivo e persiste as métricas;
+   * 2. incrementa o contador de incidentes por (subtarefa, motivo, alvo);
+   * 3. até `maxRequeues` consecutivos por alvo → devolve a subtarefa à fila
+   *    (TASK_READY_FOR_PROGRAMMING sem consumir tentativa, mesma política do
+   *    protocolo de continuação); além do teto → bloqueia com diagnóstico para
+   *    intervenção humana (bloqueio + alerta ao monitor).
+   *
+   * Idempotência: redelivery só age enquanto a subtarefa está 'running'.
+   * A contagem de incidentes é zerada na conclusão bem-sucedida da subtarefa
+   * (clearReadLoopIncidents) — por isso ela representa requeues CONSECUTIVOS.
+   */
+  async handleLoopAbortedExecution(
+    execution: SubtaskExecutionContext,
+    source: QueueMessage,
+    abort: { reason: string; count: number; path?: string; toolName?: string; fingerprint?: string; message: string },
+    metrics: { toolResultCharsTotal?: number | null; estimatedPromptTokensMax?: number | null } | null,
+    maxRequeues = Number(process.env.MOTOR_READ_LOOP_MAX_REQUEUES ?? 2),
+  ): Promise<{ action: 'requeued' | 'blocked' | 'skipped'; nextMessage: QueueMessage; requeueCount: number }> {
+    const subtaskId = execution.subtaskId
+    const alvo = String(abort.path ?? abort.fingerprint ?? abort.toolName ?? 'desconhecido').slice(0, 300)
+    const diagnostico = abort.reason === 're_read_loop'
+      ? `Guardrail anti-releitura: ${abort.count}ª leitura do mesmo arquivo '${alvo}' neste run — abortado (reason=re_read_loop). Use rg -n para localizar o trecho e read com offset/limit; nunca reler o arquivo inteiro.`
+      : `Guardrail anti-loop: ${abort.count} chamadas idênticas consecutivas de '${abort.toolName ?? alvo}' neste run — abortado (reason=tool_loop). Altere a abordagem em vez de repetir o mesmo comando.`
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [rows] = await connection.query<Array<RowDataPacket & { id: number; seq: number; status: string }>>(
+        `SELECT id, seq, status FROM subtarefas WHERE id=? LIMIT 1 FOR UPDATE`, [subtaskId],
+      )
+      const subtask = rows[0]
+      if (!subtask || subtask.status !== 'running') {
+        await connection.rollback()
+        return {
+          action: 'skipped',
+          requeueCount: 0,
+          nextMessage: createQueueMessage({
+            type: 'SUBTASK_EXECUTION_LOOP_SKIPPED', taskId: execution.taskId,
+            executionId: `loop-skipped-${subtaskId}-${Date.now()}`, payload: { subtaskId, motivo: abort.reason },
+          }),
+        }
+      }
+      await connection.query(
+        `UPDATE motor_agent_sessions
+            SET status='failed', close_reason=?, closed_at=NOW(), last_activity_at=NOW(),
+                tool_result_chars_total=COALESCE(?, tool_result_chars_total),
+                estimated_prompt_tokens_max=COALESCE(?, estimated_prompt_tokens_max)
+          WHERE subtarefa_id=? AND status='active'`,
+        [abort.reason, metrics?.toolResultCharsTotal ?? null, metrics?.estimatedPromptTokensMax ?? null, subtaskId],
+      )
+      await connection.query(
+        `DELETE FROM motor_active_executions WHERE subtarefa_id=? AND phase='development'`, [subtaskId],
+      )
+      await connection.query(
+        `UPDATE tarefa_contextos_execucao SET estado='closed', closed_at=NOW(), updated_at=NOW()
+          WHERE subtarefa_id=? AND fase='development' AND estado!='closed'`, [subtaskId],
+      )
+      await connection.query(
+        `INSERT INTO motor_read_loop_incidents
+            (subtarefa_id, motivo, alvo, requeue_count, ultima_contagem, atualizado_em)
+          VALUES (?, ?, ?, 1, ?, NOW())
+          ON DUPLICATE KEY UPDATE requeue_count = requeue_count + 1, ultima_contagem = VALUES(ultima_contagem), atualizado_em = NOW()`,
+        [subtaskId, abort.reason, alvo, abort.count],
+      )
+      const [counterRows] = await connection.query<Array<RowDataPacket & { requeue_count: number | string }>>(
+        `SELECT requeue_count FROM motor_read_loop_incidents WHERE subtarefa_id=? AND motivo=? AND alvo=? LIMIT 1`,
+        [subtaskId, abort.reason, alvo],
+      )
+      const requeueCount = Number(counterRows[0]?.requeue_count ?? 1)
+      const seq = Number(subtask.seq)
+      if (requeueCount <= maxRequeues) {
+        await connection.query(
+          `UPDATE subtarefas SET status='pending', resultado=?, updated_at=NOW() WHERE id=? AND status='running'`,
+          [`[read-loop-guard] ${diagnostico} Requeue ${requeueCount}/${maxRequeues}.`, subtaskId],
+        )
+        // Sem correlationId herdada (regra de raiz própria — incidente 1070):
+        // rastreabilidade fica em causationId; a próxima SUBTASK_EXECUTION_REQUESTED
+        // compõe raiz nova a partir desta mensagem.
+        const message = createQueueMessage({
+          type: 'TASK_READY_FOR_PROGRAMMING',
+          taskId: execution.taskId,
+          executionId: `exec-loop-requeue-${subtaskId}-${Date.now()}`,
+          causationId: source.messageId,
+          payload: {
+            reason: `${abort.reason}_requeued`, subtaskId, seq, alvo, contagem: abort.count,
+            requeueCount, maxRequeues, diagnostico,
+          },
+        })
+        await this.insertOutbox(connection, message)
+        await connection.commit()
+        return { action: 'requeued', nextMessage: message, requeueCount }
+      }
+      const blockReason = abort.reason === 'tool_loop' ? 'tool_loop_exhausted' : 'read_loop_exhausted'
+      await connection.query(
+        `UPDATE subtarefas SET status='blocked', resultado=?, updated_at=NOW() WHERE id=? AND status='running'`,
+        [`[read-loop-guard] ${diagnostico} Teto de ${maxRequeues} requeues consecutivos atingido — intervenção humana necessária.`, subtaskId],
+      )
+      const message = createQueueMessage({
+        type: 'SUBTASK_EXECUTION_BLOCKED',
+        taskId: execution.taskId,
+        executionId: `${source.executionId}-loop-block`,
+        causationId: source.messageId,
+        payload: { subtaskId, seq, reason: diagnostico, phase: 'development_read_loop_guard' },
+      })
+      await this.insertOutbox(connection, message)
+      await this.persistBlockerAndNotifyMonitor(connection, {
+        databaseTaskId: execution.databaseTaskId,
+        subtaskId,
+        blockReason,
+        blockCommand: 'SUBTASK_EXECUTION_BLOCKED',
+        blockExcerpt: JSON.stringify({
+          messageType: source.type,
+          executionId: source.executionId,
+          subtaskId,
+          motivo: abort.reason,
+          alvo,
+          contagem: abort.count,
+          requeueCount,
+          maxRequeues,
+          toolResultCharsTotal: metrics?.toolResultCharsTotal ?? null,
+          estimatedPromptTokensMax: metrics?.estimatedPromptTokensMax ?? null,
+          diagnostico,
+        }).slice(0, 4_000),
+        taskId: execution.taskId,
+        executionId: source.executionId,
+        executionIdSuffix: 'read-loop-exhausted',
+        causationId: source.messageId,
+        alertCause: diagnostico,
+      })
+      await connection.commit()
+      return { action: 'blocked', nextMessage: message, requeueCount }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
+  /**
+   * Conclusão bem-sucedida zera os incidentes consecutivos do guardrail
+   * (regra "consecutivo": um ciclo saudável não herda contagem antiga).
+   */
+  async clearReadLoopIncidents(subtaskId: number): Promise<void> {
+    await this.pool.query(`DELETE FROM motor_read_loop_incidents WHERE subtarefa_id=?`, [subtaskId])
   }
 
   async registerDevelopmentLease(input: {

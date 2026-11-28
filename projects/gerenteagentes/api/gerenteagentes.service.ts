@@ -1374,6 +1374,12 @@ export class GerenteAgentesService {
       return { ...tarefa, dependsOnTaskIds, dependsOnTaskId: dependsOnTaskIds[0] ?? null };
     };
     
+    // Métricas de contexto por tarefa (task-p2-1151, migration 0111): soma dos
+    // chars de toolResults e maior preflight estimado das sessões DEV da tarefa.
+    const metricasPorTarefa = await this.metricasContextoPorTarefa(idsTarefas);
+    const contextoMetricsPara = (tarefaId: number) =>
+      metricasPorTarefa.get(tarefaId) ?? { toolResultCharsTotal: null, estimatedPromptTokensMax: null };
+
     // Para cada tarefa, busca o status calculado pelo motor
     const tarefasComStatus = await Promise.all(
       tarefasLista.map(async (tarefa) => {
@@ -1392,6 +1398,7 @@ export class GerenteAgentesService {
               ...anexarDependencias(tarefa),
               status: motorTask.status || 'planned',
               subtaskCount: Array.isArray(motorTask.subtasks) ? motorTask.subtasks.length : 0,
+              contextMetrics: contextoMetricsPara(Number(tarefa.id)),
               ...(motorTask.recoveryEligibility !== undefined ? { recoveryEligibility: motorTask.recoveryEligibility } : {}),
               ...(motorTask.capacityWait !== undefined ? { capacityWait: motorTask.capacityWait } : {}),
             };
@@ -1399,11 +1406,52 @@ export class GerenteAgentesService {
         } catch {
           // Se falhar, usa status padrão (fallback)
         }
-        return { ...anexarDependencias(tarefa), status: 'planned', subtaskCount: 0, recoveryEligibility: null, capacityWait: null };
+        return { ...anexarDependencias(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
       }),
     );
     
     return tarefasComStatus;
+  }
+
+  /**
+   * Métricas de contexto agregadas por tarefa (guardrail anti-releitura,
+   * task-p2-1151): soma dos chars de toolResults e maior preflight estimado
+   * entre todas as sessões de execução das subtarefas. Falha de consulta
+   * degrada para mapa vazio (o endpoint não pode cair por métricas).
+   */
+  private async metricasContextoPorTarefa(
+    ids: readonly number[],
+  ): Promise<Map<number, { toolResultCharsTotal: number | null; estimatedPromptTokensMax: number | null }>> {
+    const alvo = [...new Set(ids.map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+    if (alvo.length === 0) return new Map();
+    try {
+      const db = await this.dbDoMotor();
+      const [resultado] = await db.execute(sql`
+        SELECT st.tarefa_id AS tarefaId,
+               SUM(m.tool_result_chars_total) AS toolResultCharsTotal,
+               MAX(m.estimated_prompt_tokens_max) AS estimatedPromptTokensMax
+          FROM motor_agent_sessions m
+          JOIN subtarefas st ON st.id = m.subtarefa_id
+         WHERE st.tarefa_id IN (${sql.join(alvo.map((id) => sql`${id}`), sql`, `)})
+         GROUP BY st.tarefa_id
+      `);
+      const rows = (resultado ?? []) as unknown as Array<{
+        tarefaId: number | string;
+        toolResultCharsTotal: number | string | null;
+        estimatedPromptTokensMax: number | string | null;
+      }>;
+      const numero = (value: number | string | null): number | null => {
+        if (value == null) return null;
+        const parsed = typeof value === 'number' ? value : Number(value);
+        return Number.isFinite(parsed) ? parsed : null;
+      };
+      return new Map(rows.map((row) => [Number(row.tarefaId), {
+        toolResultCharsTotal: numero(row.toolResultCharsTotal),
+        estimatedPromptTokensMax: numero(row.estimatedPromptTokensMax),
+      }]));
+    } catch {
+      return new Map();
+    }
   }
 
   /**
@@ -1655,7 +1703,13 @@ export class GerenteAgentesService {
   async listarEventosTarefa(projeto: ProjetoResumo, tarefaId: number) {
     const db = await this.dbDoMotor();
     const rows = await db.select().from(tarefaEventos).where(eq(tarefaEventos.tarefaId, tarefaId)).orderBy(desc(tarefaEventos.createdAt));
-    return rows;
+    // Snapshot de contexto da tarefa (task-p2-1151): métricas agregadas das
+    // sessões de execução junto com a linha do tempo de eventos.
+    const metricas = await this.metricasContextoPorTarefa([tarefaId]);
+    return {
+      eventos: rows,
+      contextMetrics: metricas.get(Number(tarefaId)) ?? { toolResultCharsTotal: null, estimatedPromptTokensMax: null },
+    };
   }
 
   /**
