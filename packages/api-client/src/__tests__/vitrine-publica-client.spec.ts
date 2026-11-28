@@ -237,3 +237,72 @@ describe("VitrinePublicaClient — obterPedidoPorToken", () => {
     })
   })
 })
+
+// ── Checkout MP (macro #10, posição 4/11 — subtarefa 2) ────────────────────
+const respostaCheckoutValida = {
+  checkoutUrl: "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=abc123",
+  status: "aguardando_pagamento" as const,
+}
+
+describe("VitrinePublicaClient — criarCheckout", () => {
+  it("cria checkout via POST /vitrine/pedidos/:token/checkout sem token de sessão", async () => {
+    const request = vi.fn().mockResolvedValue(respostaCheckoutValida)
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(client.criarCheckout(TOKEN)).resolves.toEqual(respostaCheckoutValida)
+    expect(request).toHaveBeenCalledWith(
+      "POST",
+      `/vitrine/pedidos/${TOKEN}/checkout`,
+      { auth: "none" },
+    )
+  })
+
+  it("codifica o token no path", async () => {
+    const request = vi.fn().mockResolvedValue(respostaCheckoutValida)
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await client.criarCheckout("a/b?c")
+
+    expect(request).toHaveBeenCalledWith(
+      "POST",
+      `/vitrine/pedidos/${encodeURIComponent("a/b?c")}/checkout`,
+      { auth: "none" },
+    )
+  })
+
+  it("resposta fora do contrato (chave extra) vira ApiClientError INVALID_RESPONSE", async () => {
+    const request = vi.fn().mockResolvedValue({
+      ...respostaCheckoutValida,
+      pagamentoId: "pg-123",
+    })
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(client.criarCheckout(TOKEN)).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    })
+  })
+
+  it("checkoutUrl não-https é rejeitado pelo parse strict", async () => {
+    const request = vi.fn().mockResolvedValue({
+      checkoutUrl: "http://insecure.example.com/checkout",
+      status: "aguardando_pagamento" as const,
+    })
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(client.criarCheckout(TOKEN)).rejects.toBeInstanceOf(ApiClientError)
+  })
+
+  it("propaga 409 (checkout já existe) como ApiClientError", async () => {
+    const request = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiClientError(409, "CONFLICT", "Checkout já existe para este pedido."),
+      )
+    const client = createVitrinePublicaClient({ request } as never)
+
+    await expect(client.criarCheckout(TOKEN)).rejects.toMatchObject({
+      status: 409,
+      code: "CONFLICT",
+    })
+  })
+})

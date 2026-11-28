@@ -194,6 +194,7 @@ export default function PedidoCompra(): ReactNode {
   const [erroGlobal, setErroGlobal] = useState<string | null>(null)
   const [enviando, setEnviando] = useState(false)
   const [confirmacao, setConfirmacao] = useState<VitrinePedidoCriacaoResposta | null>(null)
+  const [avisoCheckout, setAvisoCheckout] = useState<string | null>(null)
 
   // Pré-seleção vinda da vitrine (?plano=<nome>) — só vale se o plano está
   // entre os planos ativos publicados; caso contrário, o usuário escolhe.
@@ -257,7 +258,31 @@ export default function PedidoCompra(): ReactNode {
         arquivos,
         textoLivre: textoLivre.trim() === "" ? undefined : textoLivre,
       })
-      setConfirmacao(resposta)
+
+      // Pedido criado — tentar redirecionar ao checkout MP.
+      // Se o checkout falhar (erro de rede, 409, 500), mostrar a confirmação
+      // com token + link para acompanhamento onde o pagamento pode ser retomado.
+      try {
+        const checkout = await cliente.criarCheckout(resposta.tokenAcompanhamento)
+        window.location.assign(checkout.checkoutUrl)
+        return
+      } catch (checkoutErro) {
+        let aviso: string | null = null
+        if (
+          checkoutErro instanceof ApiClientError &&
+          (checkoutErro.status === 409 || checkoutErro.code === "INVALID_RESPONSE")
+        ) {
+          // Checkout já existe ou resposta inválida — mostrar confirmação.
+          aviso = null
+        } else if (checkoutErro instanceof ApiClientError) {
+          aviso = `Pedido enviado, mas não foi possível iniciar o pagamento agora (${checkoutErro.status}). Use o link de acompanhamento para pagar depois.`
+        } else {
+          // Erro de rede — mostrar confirmação com token.
+          aviso = "Pedido enviado, mas não foi possível conectar ao pagamento agora. Use o link de acompanhamento para pagar depois."
+        }
+        setAvisoCheckout(aviso)
+        setConfirmacao(resposta)
+      }
     } catch (erro) {
       if (erro instanceof ApiClientError && erro.status === 400) {
         // O service devolve mensagem clara (campo: motivo / upload / plano
@@ -281,6 +306,11 @@ export default function PedidoCompra(): ReactNode {
             <Typography variant="h4" component="h1" sx={{ fontWeight: 800 }}>
               Pedido enviado!
             </Typography>
+            {avisoCheckout !== null && (
+              <Alert severity="warning" data-testid="erro-global">
+                {avisoCheckout}
+              </Alert>
+            )}
             <Alert severity="success" data-testid="confirmacao-mensagem">
               {confirmacao.mensagem}
             </Alert>

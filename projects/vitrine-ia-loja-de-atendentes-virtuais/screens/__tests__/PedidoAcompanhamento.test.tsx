@@ -15,8 +15,14 @@ const TOKEN = "0123456789abcdef".repeat(4)
 
 const estado = vi.hoisted(() => ({
   chamadas: [] as string[],
+  checkoutsCriados: [] as string[],
   erro: null as { status: number; code: string; message: string } | null,
   resposta: null as unknown,
+  respostaCheckout: {
+    checkoutUrl: "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
+    status: "aguardando_pagamento" as const,
+  },
+  erroCheckout: null as { status: number; code: string; message: string } | null,
 }))
 
 vi.mock("../../../../apps/web/src/hooks/useApi", () => {
@@ -24,6 +30,15 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
     null
   const request = async (method: string, path: string): Promise<unknown> => {
     estado.chamadas.push(`${method} ${path}`)
+    if (method === "POST" && path.startsWith("/vitrine/pedidos/") && path.endsWith("/checkout")) {
+      const token = decodeURIComponent(path.replace("/vitrine/pedidos/", "").replace("/checkout", ""))
+      estado.checkoutsCriados.push(token)
+      if (estado.erroCheckout) {
+        const { ApiClientError } = await import("@biblioteca-global/api-client")
+        throw new ApiClientError(estado.erroCheckout.status, estado.erroCheckout.code, estado.erroCheckout.message)
+      }
+      return estado.respostaCheckout
+    }
     if (estado.erro) {
       const { ApiClientError } = await import("@biblioteca-global/api-client")
       throw new ApiClientError(estado.erro.status, estado.erro.code, estado.erro.message)
@@ -67,8 +82,116 @@ function renderizar(token = TOKEN) {
 
 beforeEach(() => {
   estado.chamadas.length = 0
+  estado.checkoutsCriados.length = 0
   estado.erro = null
   estado.resposta = PEDIDO
+  estado.respostaCheckout = {
+    checkoutUrl: "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
+    status: "aguardando_pagamento" as const,
+  }
+  estado.erroCheckout = null
+})
+
+describe("PedidoAcompanhamento — botão de pagamento", () => {
+  it("exibe 'Pagar agora' para status 'criado'", async () => {
+    estado.resposta = { ...PEDIDO, status: "criado" }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Pedido recebido")
+    const botao = await screen.findByTestId("botao-pagar-agora")
+    expect(botao).toBeInTheDocument()
+    expect(botao).toHaveTextContent("Pagar agora")
+  })
+
+  it("exibe 'Retomar pagamento' para status 'aguardando_pagamento'", async () => {
+    estado.resposta = { ...PEDIDO, status: "aguardando_pagamento" }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Aguardando pagamento")
+    const botao = await screen.findByTestId("botao-pagar-agora")
+    expect(botao).toBeInTheDocument()
+    expect(botao).toHaveTextContent("Retomar pagamento")
+  })
+
+  it("não exibe botão de pagamento para status 'pago'", async () => {
+    estado.resposta = { ...PEDIDO, status: "pago" }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Pagamento confirmado")
+    expect(screen.queryByTestId("botao-pagar-agora")).not.toBeInTheDocument()
+  })
+
+  it("não exibe botão de pagamento para status 'provisionando'", async () => {
+    estado.resposta = { ...PEDIDO, status: "provisionando" }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Provisionando seu atendente")
+    expect(screen.queryByTestId("botao-pagar-agora")).not.toBeInTheDocument()
+  })
+
+  it("não exibe botão de pagamento para status 'entregue'", async () => {
+    estado.resposta = { ...PEDIDO, status: "entregue" }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Atendente entregue")
+    expect(screen.queryByTestId("botao-pagar-agora")).not.toBeInTheDocument()
+  })
+
+  it("não exibe botão de pagamento para status 'falha'", async () => {
+    estado.resposta = { ...PEDIDO, status: "falha" }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Falha no processamento")
+    expect(screen.queryByTestId("botao-pagar-agora")).not.toBeInTheDocument()
+  })
+
+  it("clica em 'Pagar agora', cria checkout e redireciona para o URL do MP", async () => {
+    estado.resposta = { ...PEDIDO, status: "criado" }
+
+    // Mock window.location.assign antes de renderizar.
+    let urlRedirecionada: string | null = null
+    vi.stubGlobal("location", { ...window.location, assign: (url: string) => { urlRedirecionada = url } })
+
+    try {
+      renderizar()
+      expect(await screen.findByTestId("chip-status")).toHaveTextContent("Pedido recebido")
+
+      await userEvent.click(screen.getByTestId("botao-pagar-agora"))
+      expect(estado.checkoutsCriados).toEqual([TOKEN])
+      expect(urlRedirecionada).toBe(
+        "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("erro no checkout (409) exibe mensagem clara sem quebrar a tela", async () => {
+    estado.resposta = { ...PEDIDO, status: "criado" }
+    estado.erroCheckout = {
+      status: 409,
+      code: "CONFLICT",
+      message: "Checkout já existe para este pedido.",
+    }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Pedido recebido")
+
+    await userEvent.click(screen.getByTestId("botao-pagar-agora"))
+    expect(estado.checkoutsCriados).toEqual([TOKEN])
+    const erro = await screen.findByTestId("erro-checkout")
+    expect(erro).toBeInTheDocument()
+    expect(erro).toHaveTextContent("Já existe um checkout em andamento")
+  })
+
+  it("erro no checkout (rede) exibe mensagem clara sem quebrar a tela", async () => {
+    estado.resposta = { ...PEDIDO, status: "criado" }
+    estado.erroCheckout = {
+      status: 503,
+      code: "HTTP_503",
+      message: "Serviço indisponível.",
+    }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Pedido recebido")
+
+    await userEvent.click(screen.getByTestId("botao-pagar-agora"))
+    const erro = await screen.findByTestId("erro-checkout")
+    expect(erro).toBeInTheDocument()
+    expect(erro).toHaveTextContent("Não foi possível iniciar o pagamento agora")
+  })
 })
 
 describe("PedidoAcompanhamento", () => {

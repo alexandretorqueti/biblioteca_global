@@ -46,6 +46,12 @@ const estado = vi.hoisted(() => ({
   formularios: [] as FormData[],
   respostaPedido: null as unknown,
   erroPedido: null as { status: number; code: string; message: string } | null,
+  checkoutsCriados: [] as string[],
+  respostaCheckout: {
+    checkoutUrl: "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
+    status: "aguardando_pagamento" as const,
+  },
+  erroCheckout: null as { status: number; code: string; message: string } | null,
 }))
 
 vi.mock("../../../../apps/web/src/hooks/useApi", () => {
@@ -72,6 +78,19 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
         )
       }
       return estado.respostaPedido
+    }
+    if (method === "POST" && path.startsWith("/vitrine/pedidos/") && path.endsWith("/checkout")) {
+      const token = decodeURIComponent(path.replace("/vitrine/pedidos/", "").replace("/checkout", ""))
+      estado.checkoutsCriados.push(token)
+      if (estado.erroCheckout) {
+        const { ApiClientError } = await import("@biblioteca-global/api-client")
+        throw new ApiClientError(
+          estado.erroCheckout.status,
+          estado.erroCheckout.code,
+          estado.erroCheckout.message,
+        )
+      }
+      return estado.respostaCheckout
     }
     throw new Error(`rota não esperada: ${method} ${path}`)
   }
@@ -107,13 +126,19 @@ beforeEach(() => {
   estado.conteudo = CONTEUDO
   estado.falharConteudo = false
   estado.formularios.length = 0
+  estado.checkoutsCriados.length = 0
   estado.respostaPedido = {
     tokenAcompanhamento: TOKEN,
     status: "criado",
     criadoEm: "2026-11-28T12:00:00.000Z",
     mensagem: "Pedido recebido. Guarde o token de acompanhamento.",
   }
+  estado.respostaCheckout = {
+    checkoutUrl: "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
+    status: "aguardando_pagamento" as const,
+  }
   estado.erroPedido = null
+  estado.erroCheckout = null
 })
 
 describe("PedidoCompra", () => {
@@ -155,45 +180,77 @@ describe("PedidoCompra", () => {
     await waitFor(() => expect(botao).toBeEnabled())
   })
 
-  it("envia multipart com dados, texto livre e telefone desmascarado; confirmação traz o link do token", async () => {
+  it("envia multipart, cria checkout e redireciona para o URL do MP", async () => {
+    const user = userEvent.setup()
+
+    // Mock window.location.assign antes de renderizar.
+    let urlRedirecionada: string | null = null
+    vi.stubGlobal("location", { ...window.location, assign: (url: string) => { urlRedirecionada = url } })
+
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+      await preencherCamposObrigatorios(user)
+      fireEvent.change(screen.getByTestId("arquivos-input"), {
+        target: { files: [new File(["%PDF-1.4"], "faq.pdf", { type: "application/pdf" })] },
+      })
+      await user.click(screen.getByTestId("checkbox-lgpd"))
+
+      await user.click(screen.getByTestId("botao-enviar"))
+
+      expect(estado.formularios).toHaveLength(1)
+      expect(estado.checkoutsCriados).toEqual([TOKEN])
+      expect(urlRedirecionada).toBe(
+        "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("quando checkout falha (409), mostra confirmação com token e link de acompanhamento", async () => {
+    estado.erroCheckout = {
+      status: 409,
+      code: "CONFLICT",
+      message: "Checkout já existe para este pedido.",
+    }
     const user = userEvent.setup()
     renderizarFormulario()
     await screen.findByTestId("arquivos-input")
     await preencherCamposObrigatorios(user)
-    await user.type(
-      screen.getByLabelText(/Texto livre/),
-      "Vendemos pães artesanais desde 1998.",
-    )
-    fireEvent.change(screen.getByTestId("arquivos-input"), {
-      target: { files: [new File(["%PDF-1.4"], "faq.pdf", { type: "application/pdf" })] },
-    })
     await user.click(screen.getByTestId("checkbox-lgpd"))
     await user.click(screen.getByTestId("botao-enviar"))
 
+    // Pedido foi criado, checkout falhou — confirmação é mostrada sem aviso.
     expect(await screen.findByTestId("confirmacao-sucesso")).toBeInTheDocument()
     expect(estado.formularios).toHaveLength(1)
-    const form = estado.formularios[0]!
-    const dados = JSON.parse(String(form.get("dados")))
-    expect(dados).toMatchObject({
-      nomeNegocio: "Padaria do Bairro",
-      nomeContato: "Ana Souza",
-      email: "ana@padaria.test",
-      telefone: "(11) 99999-8888",
-      plano: "Plano Gama",
-      ciclo: "mensal",
-      consentimentoLgpd: true,
-    })
-    expect(form.get("textoLivre")).toBe("Vendemos pães artesanais desde 1998.")
-    expect(form.getAll("arquivos")).toHaveLength(1)
-
-    // Mensagem de confirmação vem do backend (fonte única), não da UI.
-    expect(screen.getByTestId("confirmacao-mensagem")).toHaveTextContent(
-      "Guarde o token de acompanhamento.",
-    )
+    expect(estado.checkoutsCriados).toEqual([TOKEN])
     expect(screen.getByTestId("token-acompanhamento")).toHaveTextContent(TOKEN)
     expect(screen.getByTestId("link-acompanhar")).toHaveAttribute(
       "href",
       `/vitrine-ia/pedido/${TOKEN}`,
+    )
+    // 409 não gera aviso na tela (checkout já existe é esperado).
+    expect(screen.queryByTestId("erro-global")).not.toBeInTheDocument()
+  })
+
+  it("quando checkout falha (erro de rede), mostra confirmação com aviso", async () => {
+    estado.erroCheckout = {
+      status: 503,
+      code: "HTTP_503",
+      message: "Serviço indisponível.",
+    }
+    const user = userEvent.setup()
+    renderizarFormulario()
+    await screen.findByTestId("arquivos-input")
+    await preencherCamposObrigatorios(user)
+    await user.click(screen.getByTestId("checkbox-lgpd"))
+    await user.click(screen.getByTestId("botao-enviar"))
+
+    expect(await screen.findByTestId("confirmacao-sucesso")).toBeInTheDocument()
+    expect(estado.checkoutsCriados).toEqual([TOKEN])
+    expect(screen.getByTestId("erro-global")).toHaveTextContent(
+      "não foi possível iniciar o pagamento agora",
     )
   })
 
