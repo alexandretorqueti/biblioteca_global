@@ -17,18 +17,23 @@
  * no checkout e validação de webhook — SEM modificar o adaptador nem as rotas
  * do billing do motor (`/api/billing/*` intactas).
  *
+ * Importa VitrineIngestModule (posição 6/11 — subtarefa 1) para injetar o
+ * gatilho pós-pagamento em `VitrinePedidosService.receberWebhook`. Direção
+ * única vitrine-publica → vitrine-ingest (sem ciclo de módulos).
+ *
  * Registro: PRIMEIRO import do AppModule — rotas estáticas sob `vitrine/`
  * precisam ser descobertas antes de `:slug/:resource` do CrudModule
  * (lição verificada na subtarefa 1 da posição 2/11; manter).
  */
 import { Module } from "@nestjs/common"
 import { BillingModule } from "../billing/billing.module"
+import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VitrinePedidosService } from "./vitrine-pedidos.service"
 
 @Module({
-  imports: [BillingModule],
+  imports: [BillingModule, VitrineIngestModule],
   controllers: [VitrinePublicaController],
   providers: [VitrinePublicaService, VitrinePedidosService],
   exports: [VitrinePublicaService, VitrinePedidosService],

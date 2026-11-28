@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@biblioteca-global/file-extract": "*",
     "@biblioteca-global/schema-tools": "*",
     "@nestjs/common": "^11.0.0",
     "@nestjs/config": "^4.0.0",

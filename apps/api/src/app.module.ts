@@ -35,6 +35,7 @@ import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
 import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitrine-personalidade.module"
+import { VitrineIngestModule } from "./modules/vitrine-ingest/vitrine-ingest.module"
 
 @Module({
   imports: [
@@ -46,6 +47,10 @@ import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitr
     // Consumidor interno do contrato do gerador de personalidades (macro #10,
     // posição 5/11 — subtarefa 2): sem rotas, ordem irrelevante no stack.
     VitrinePersonalidadeModule,
+    // Ingest de conhecimento pós-pagamento (macro #10, posição 6/11 —
+    // subtarefa 1): sem rotas, ordem irrelevante no stack; o gatilho é o
+    // webhook de VitrinePedidosService (VitrinePublicaModule importa este).
+    VitrineIngestModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env", resolve(__dirname, "..", "..", "..", ".env")],
