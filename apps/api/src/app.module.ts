@@ -34,6 +34,7 @@ import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-g
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
+import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitrine-personalidade.module"
 
 @Module({
   imports: [
@@ -42,6 +43,9 @@ import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.
     // Express, e `/api/:slug/:resource` (CrudModule) sombreia qualquer rota
     // registrada depois dele (verificado empiricamente — dump do stack).
     VitrinePublicaModule,
+    // Consumidor interno do contrato do gerador de personalidades (macro #10,
+    // posição 5/11 — subtarefa 2): sem rotas, ordem irrelevante no stack.
+    VitrinePersonalidadeModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env", resolve(__dirname, "..", "..", "..", ".env")],

@@ -94,6 +94,14 @@ services:
       VITRINE_UPLOAD_MAX_BYTES: ${VITRINE_UPLOAD_MAX_BYTES:-10485760}
       # Back_urls do checkout MP da vitrine (tela pública de acompanhamento).
       VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # Gerador de personalidades (vitrine-ia — macro #10, posição 5/11): agente
+      # provedor selecionável sem hardcode (RF-22). Os defaults vivem AQUI e no
+      # .env.example — nunca no TypeScript. Chamar o cliente sem upstream/agent
+      # configurados falha com erro nomeando a variável ausente.
+      VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicaopersonalidadeagentes}
+      VITRINE_PERSONALIDADE_BFF_UPSTREAM: ${VITRINE_PERSONALIDADE_BFF_UPSTREAM:-}
+      VITRINE_PERSONALIDADE_BFF_TOKEN: ${VITRINE_PERSONALIDADE_BFF_TOKEN:-}
+      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-120000}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_DLQ_CHAT_ID: ${TELEGRAM_DLQ_CHAT_ID:-}
       OPENCLAW_CONSOLE_URL: ${OPENCLAW_CONSOLE_URL}
