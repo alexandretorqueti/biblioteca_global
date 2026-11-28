@@ -164,3 +164,20 @@ export const vitrinePedidoAcompanhamentoSchema = z
 export type VitrinePedidoAcompanhamento = z.infer<
   typeof vitrinePedidoAcompanhamentoSchema
 >
+
+/**
+ * Resposta de POST /api/vitrine/pedidos/:token/checkout — somente a URL do
+ * checkout e o status. Nenhum id interno, credencial MP ou campo de fluxo
+ * atravessa (strict). O cliente redireciona para `checkoutUrl`.
+ */
+export const vitrineCheckoutRespostaSchema = z
+  .object({
+    /** URL pública do checkout Mercado Pago (sempre https) — redirecionar. */
+    checkoutUrl: z
+      .string()
+      .url("URL de checkout inválida")
+      .refine((url) => url.startsWith("https://"), "URL de checkout deve ser https"),
+    status: z.literal("aguardando_pagamento"),
+  })
+  .strict()
+export type VitrineCheckoutResposta = z.infer<typeof vitrineCheckoutRespostaSchema>

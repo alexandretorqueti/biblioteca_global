@@ -1,0 +1,790 @@
+// @vitest-environment node
+/**
+ * Testes de contrato do checkout MP e do webhook público da vitrine
+ * (macro #10, posição 4/11 — subtarefa 1): REQ-F-003/REQ-F-011/REQ-I-001.
+ *
+ * Estratégia: db fake encadeável que INTERPRETA as condições reais de query
+ * drizzle-orm (eq/in sobre colunas do schema — padrão
+ * `vitrine-pedidos.service.spec.ts`), com `update` devolvendo o formato real
+ * do driver mysql2 ([{ affectedRows }]) — o service lê `resultado[0]` — e
+ * stub completo de `PspBillingGateway` (assinatura configurável, status do
+ * payment confirmado reconfigurável por teste).
+ *
+ * Cobre:
+ * - checkout: criado→aguardando_pagamento com id da preferência em
+ *   pagamento_id; valor (setup ?? 0 + mensal × (anual?12:1)) em centavos;
+ *   external_reference 'vitrine-pedido:<id>'; back_urls do front; re-checkout
+ *   em aguardando_pagamento mantém status e atualiza o id da preferência;
+ * - checkout recusa: status pago/provisionando/entregue/falha → 409 SEM
+ *   chamada ao gateway; token fora do formato → 404 sem tocar no banco;
+ *   token válido inexistente → 404 idêntico ao do acompanhamento; falha do
+ *   gateway → 400 sem mudar status; plano zerado → 400;
+ * - resposta do checkout passa pelo parse strict do contrato shared (só
+ *   checkoutUrl + status; sem id interno/credencial) e o corpo da requisição
+ *   não é entrada (status nunca vem do cliente);
+ * - webhook: assinatura válida + getPayment approved → pago (payment id em
+ *   pagamento_id); assinatura ausente/adulterada e corpo inválido → 400 sem
+ *   efeito; redelivery → 200 duplicate sem nova transição; recusado/pendente
+ *   mantém 'aguardando_pagamento'; 'pago'/estados posteriores nunca regredem;
+ *   aprovação exige reconfirmação via getPayment (payload alegando approved
+ *   sem confirmação não transiciona); external_reference fora do prefixo ou
+ *   não numérico → 200 no-op; evento de outro domínio → 200 no-op sem
+ *   getPayment;
+ * - nenhuma credencial/autorização aparece nos logs (spy no Logger).
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { BadRequestException, ConflictException, Logger, NotFoundException } from "@nestjs/common"
+import { Column, Param, getTableName, type SQL } from "drizzle-orm"
+import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
+import { vitrineCheckoutRespostaSchema } from "@biblioteca-global/shared"
+import {
+  pedidos,
+  planos,
+} from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
+import type { EnvService } from "../../../config/env.service"
+import type {
+  BillingSubscriptionInput,
+  PspBillingGateway,
+} from "../../billing/psp-billing.gateway"
+import { VitrinePublicaController } from "../vitrine-publica.controller"
+import type { VitrinePublicaService } from "../vitrine-publica.service"
+import { VitrinePedidosService } from "../vitrine-pedidos.service"
+
+type Registro = Record<string, unknown>
+
+/** Tokens hex-64 montados por expressão (literais hex longos corrompem no sanitizer do ambiente). */
+const tokenA = "0123456789abcdef".repeat(4)
+const tokenB = "fedcba9876543210".repeat(4)
+const tokenC = "abcd ef0123456789".replace(/ /g, "").repeat(4).slice(0, 64)
+const tokenD = "0f1e2d3c4b5a6978".repeat(4)
+const tokenE = "98765fed43210cab".repeat(4)
+const tokenF = "c0ffeebabe133742".repeat(4)
+
+// ============================================================================
+// Interpretação de WHERE (eq + in) — padrão do spec de pedidos
+// ============================================================================
+
+interface Chunk {
+  tipo: "coluna" | "igual" | "in" | "param" | "outro"
+  nome?: string
+  valor?: unknown
+}
+
+function achatar(node: unknown): Chunk[] {
+  if (node == null) return []
+  if (Array.isArray(node)) return node.flatMap(achatar)
+  if (node instanceof Column) return [{ tipo: "coluna", nome: node.name }]
+  if (node instanceof Param) return [{ tipo: "param", valor: (node as { value: unknown }).value }]
+  const bruto = node as { queryChunks?: unknown; value?: unknown } & SQL
+  if (Array.isArray(bruto.queryChunks)) return bruto.queryChunks.flatMap(achatar)
+  if (Array.isArray(bruto.value)) {
+    const texto = bruto.value.filter((p): p is string => typeof p === "string").join("").trim()
+    if (texto === "=") return [{ tipo: "igual" }]
+    if (texto === "in") return [{ tipo: "in" }]
+    return bruto.value.flatMap(achatar)
+  }
+  return [{ tipo: "outro" }]
+}
+
+type Cond =
+  | { kind: "eq"; coluna: string; valor: unknown }
+  | { kind: "in"; coluna: string; valores: unknown[] }
+
+function extrairConds(cond: unknown): Cond[] {
+  const chunks = achatar(cond)
+  const conds: Cond[] = []
+  for (let i = 0; i < chunks.length; i++) {
+    const a = chunks[i]!
+    if (a.tipo !== "coluna") continue
+    const b = chunks[i + 1]
+    if (b?.tipo === "igual" && chunks[i + 2]?.tipo === "param") {
+      conds.push({ kind: "eq", coluna: a.nome!, valor: chunks[i + 2]!.valor })
+      i += 2
+      continue
+    }
+    if (b?.tipo === "in") {
+      const valores: unknown[] = []
+      let j = i + 2
+      while (j < chunks.length && chunks[j]!.tipo === "param") {
+        valores.push(chunks[j]!.valor)
+        j += 1
+      }
+      if (valores.length > 0) {
+        conds.push({ kind: "in", coluna: a.nome!, valores })
+        i = j - 1
+      }
+    }
+  }
+  return conds
+}
+
+function igual(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  const na = Number(a)
+  const nb = Number(b)
+  return !Number.isNaN(na) && !Number.isNaN(nb) && na === nb
+}
+
+function casaWhere(cond: unknown, linha: Registro): boolean {
+  const conds = extrairConds(cond)
+  if (conds.length === 0) throw new Error("WHERE não interpretável no fake")
+  return conds.every((c) =>
+    c.kind === "eq" ? igual(linha[c.coluna], c.valor) : c.valores.some((v) => igual(linha[c.coluna], v)),
+  )
+}
+
+/** Mapeia nome de CAMPO do schema drizzle (camel) → coluna real (snake). */
+function criarColunaPorCampo(tabela: unknown): Map<string, string> {
+  const mapa = new Map<string, string>()
+  for (const [campo, coluna] of Object.entries(tabela as Record<string, unknown>)) {
+    const nome = (coluna as { name?: unknown } | null)?.name
+    if (typeof nome === "string") mapa.set(campo, nome)
+  }
+  return mapa
+}
+
+const COLUNA_POR_CAMPO: Record<string, Map<string, string>> = {
+  [getTableName(pedidos)]: criarColunaPorCampo(pedidos),
+  [getTableName(planos)]: criarColunaPorCampo(planos),
+}
+
+// ============================================================================
+// DB Fake (select+innerJoin pedidos×planos, update com [{affectedRows}])
+// ============================================================================
+
+class DbFake {
+  linhasPedidos: Registro[] = []
+  linhasPlanos: Registro[] = []
+  updates = 0
+
+  seedPlano(id: number, precoMensal: string, precoSetup: string | null) {
+    this.linhasPlanos.push({ id, nome: `Plano ${id}`, preco_mensal: precoMensal, preco_setup: precoSetup })
+  }
+
+  seedPedido(pedido: Registro) {
+    this.linhasPedidos.push({ pagamento_id: null, ...pedido })
+  }
+
+  linhaDe(token: string): Registro | undefined {
+    return this.linhasPedidos.find((l) => l.token_acompanhamento === token)
+  }
+
+  private projetar(proj: Record<string, unknown>, pedido: Registro): Registro {
+    const saida: Registro = {}
+    for (const [alias, coluna] of Object.entries(proj)) {
+      const tabela = getTableName((coluna as { table: unknown }).table as never)
+      if (tabela === getTableName(pedidos)) {
+        saida[alias] = pedido[(coluna as Column).name] ?? null
+      } else if (tabela === getTableName(planos)) {
+        const plano = this.linhasPlanos.find((p) => Number(p.id) === Number(pedido.plano_id))
+        if (!plano) throw new Error(`plano ${String(pedido.plano_id)} ausente no fake`)
+        saida[alias] = plano[(coluna as Column).name] ?? null
+      } else {
+        throw new Error(`projection não interpretável no fake: ${alias}`)
+      }
+    }
+    return saida
+  }
+
+  build(): unknown {
+    return {
+      select: (proj: Record<string, unknown>) => {
+        const cadeias = (cond: unknown) => ({
+          limit: (n: number) => {
+            const filtradas = this.linhasPedidos.filter((l) => casaWhere(cond, l))
+            return Promise.resolve(filtradas.slice(0, n).map((l) => this.projetar(proj, l)))
+          },
+        })
+        return {
+          from: () => ({
+            innerJoin: () => ({ where: cadeias }),
+            where: cadeias,
+          }),
+          where: cadeias,
+        }
+      },
+      update: (tabela: unknown) => {
+        const nome = getTableName(tabela as never)
+        return {
+          set: (valores: Registro) => ({
+            where: (cond: unknown) => {
+              let affectedRows = 0
+              for (const linha of this[nome === getTableName(pedidos) ? "linhasPedidos" : "linhasPlanos"]) {
+                if (casaWhere(cond, linha)) {
+                  for (const [campo, valor] of Object.entries(valores)) {
+                    linha[COLUNA_POR_CAMPO[nome]?.get(campo) ?? campo] = valor
+                  }
+                  affectedRows += 1
+                }
+              }
+              this.updates += 1
+              // Formato real do driver mysql2: [ResultSetHeader, FieldPacket[]].
+              return Promise.resolve([{ affectedRows, insertId: 0 }])
+            },
+          }),
+        }
+      },
+      insert: (tabela: unknown) => {
+        throw new Error(`insert não é usado nestes specs (${getTableName(tabela as never)})`)
+      },
+    }
+  }
+}
+
+// ============================================================================
+// Gateway Stub (PspBillingGateway completo)
+// ============================================================================
+
+class GatewayStub implements PspBillingGateway {
+  createCustomerCalls: Array<Record<string, unknown>> = []
+  createSubscriptionCalls: Array<Record<string, unknown>> = []
+  getPaymentCalls: string[] = []
+  validateCalls = 0
+
+  assinaturaValida = true
+  exigeHeaderAssinatura = true
+  pagamentoStatus = "approved"
+  pagamentoExternalReference: string | undefined = undefined
+  falharGetPayment = false
+  falharCreateSubscription = false
+  private seq = 0
+
+  async createCustomer(input: { externalReference: string; name: string; email: string }) {
+    this.createCustomerCalls.push(input as unknown as Record<string, unknown>)
+    return { id: `customer-${input.externalReference}` }
+  }
+
+  async createSubscription(input: BillingSubscriptionInput) {
+    this.createSubscriptionCalls.push(input as unknown as Record<string, unknown>)
+    if (this.falharCreateSubscription) throw new Error("gateway indisponível")
+    this.seq += 1
+    return {
+      subscriptionId: `preferencia-${this.seq}`,
+      checkoutUrl: `https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=preferencia-${this.seq}`,
+    }
+  }
+
+  async getSubscription(subscriptionId: string) {
+    return { id: subscriptionId, status: "active" }
+  }
+
+  async getPayment(paymentId: string) {
+    this.getPaymentCalls.push(paymentId)
+    if (this.falharGetPayment) throw new Error("consulta de pagamento indisponível")
+    return {
+      id: paymentId,
+      status: this.pagamentoStatus,
+      ...(this.pagamentoExternalReference !== undefined
+        ? { externalReference: this.pagamentoExternalReference }
+        : {}),
+    }
+  }
+
+  validateWebhookSignature(input: { signature?: string; rawBody: string; dataId?: string }) {
+    this.validateCalls += 1
+    if (!this.assinaturaValida) return false
+    if (this.exigeHeaderAssinatura && !input.signature) return false
+    return true
+  }
+}
+
+// ============================================================================
+// Harness
+// ============================================================================
+
+const BASE_URL_WEB = "http://localhost:5174"
+
+function montar(db: DbFake, gateway: GatewayStub) {
+  let chamadasObterDb = 0
+  const vitrine = {
+    obterDbProjeto: async () => {
+      chamadasObterDb += 1
+      return db.build() as never
+    },
+  } as unknown as VitrinePublicaService
+  const env = { vitrineWebBaseUrl: BASE_URL_WEB } as unknown as EnvService
+  const service = new VitrinePedidosService(vitrine, env, gateway)
+  return { service, chamadasObterDb: () => chamadasObterDb }
+}
+
+function pedidoBase(overrides: Registro): Registro {
+  return {
+    id: 100,
+    nome_negocio: "Barbearia",
+    nome_contato: "João Silva",
+    email: "joao@exemplo.com.br",
+    telefone: "(21) 98816-1553",
+    plano_id: 10,
+    ciclo: "mensal",
+    status: "criado",
+    token_acompanhamento: tokenA,
+    criado_em: new Date("2026-11-28T12:00:00Z"),
+    ...overrides,
+  }
+}
+
+// Spy global no Logger: captura mensagens para o teste "sem credencial em log".
+let logsCapturados: string[] = []
+let spies: Array<() => void> = []
+
+beforeEach(() => {
+  logsCapturados = []
+  spies = (["log", "warn", "error", "debug", "verbose"] as const).map((nivel) => {
+    const original = Logger.prototype[nivel]
+    Logger.prototype[nivel] = ((...args: unknown[]) => {
+      logsCapturados.push(args.map(String).join(" "))
+    }) as never
+    return () => {
+      Logger.prototype[nivel] = original
+    }
+  })
+})
+
+afterEach(() => {
+  for (const off of spies) off()
+  spies = []
+  vi.restoreAllMocks()
+})
+
+function webhookPayload(sobrescritos: Registro = {}): { payload: Registro; rawBody: string } {
+  const payload: Registro = {
+    type: "payment",
+    action: "payment.updated",
+    data: { id: "pay-500" },
+    ...sobrescritos,
+  }
+  return { payload, rawBody: JSON.stringify(payload) }
+}
+
+// ============================================================================
+// Checkout
+// ============================================================================
+
+describe("VitrinePedidosService.criarCheckout", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+  let service: VitrinePedidosService
+  let chamadasDb: () => number
+
+  beforeEach(() => {
+    db = new DbFake()
+    db.seedPlano(10, "99.90", null)
+    db.seedPlano(11, "99.90", "50.00")
+    db.seedPlano(12, "0.00", null)
+    gateway = new GatewayStub()
+    const h = montar(db, gateway)
+    service = h.service
+    chamadasDb = h.chamadasObterDb
+  })
+
+  it("move criado→aguardando_pagamento, grava o id da preferência e responde no contrato strict", async () => {
+    db.seedPedido(pedidoBase({}))
+    const resposta = await service.criarCheckout(tokenA)
+
+    // resposta EXATA do contrato (allow-list): só checkoutUrl + status
+    expect(Object.keys(resposta).sort()).toEqual(["checkoutUrl", "status"])
+    expect(resposta.status).toBe("aguardando_pagamento")
+    expect(vitrineCheckoutRespostaSchema.safeParse(resposta).success).toBe(true)
+
+    const subCall = gateway.createSubscriptionCalls[0]!
+    expect(gateway.createCustomerCalls[0]).toMatchObject({
+      externalReference: "vitrine-pedido:100",
+      name: "João Silva",
+      email: "joao@exemplo.com.br",
+    })
+    expect(subCall.externalReference).toBe("vitrine-pedido:100")
+    expect(subCall.amountInCents).toBe(9990)
+    expect(subCall.currency).toBe("BRL")
+    expect(subCall.cycle).toBe("monthly")
+    expect(subCall.customerId).toBe("customer-vitrine-pedido:100")
+
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("aguardando_pagamento")
+    // pagamento_id = id da preferência do gateway (NUNCA o external_reference)
+    expect(linha.pagamento_id).toBe("preferencia-1")
+  })
+
+  it("valor anual CONFIRMADO (#1698): mensal × 12 sem desconto, em centavos", async () => {
+    db.seedPedido(pedidoBase({ id: 101, token_acompanhamento: tokenB, ciclo: "anual" }))
+    await service.criarCheckout(tokenB)
+    const subCall = gateway.createSubscriptionCalls[0]!
+    expect(subCall.amountInCents).toBe(119880) // 99.90 × 12 × 100
+    expect(subCall.cycle).toBe("yearly")
+  })
+
+  it("setup soma no valor: mensal com e sem setup, anual com setup", async () => {
+    db.seedPedido(pedidoBase({ id: 102, plano_id: 11, token_acompanhamento: tokenC }))
+    await service.criarCheckout(tokenC)
+    expect(gateway.createSubscriptionCalls[0]!.amountInCents).toBe(14990) // (50 + 99.90) × 100
+
+    db.seedPedido(
+      pedidoBase({ id: 103, plano_id: 11, ciclo: "anual", token_acompanhamento: tokenD }),
+    )
+    await service.criarCheckout(tokenD)
+    expect(gateway.createSubscriptionCalls[1]!.amountInCents).toBe(124880) // (50 + 99.90×12) × 100
+  })
+
+  it("re-checkout em aguardando_pagamento mantém o status e atualiza o id da preferência", async () => {
+    db.seedPedido(
+      pedidoBase({ status: "aguardando_pagamento", pagamento_id: "preferencia-antiga" }),
+    )
+    const resposta = await service.criarCheckout(tokenA)
+    expect(resposta.status).toBe("aguardando_pagamento")
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("aguardando_pagamento")
+    expect(linha.pagamento_id).toBe("preferencia-1")
+  })
+
+  it.each(["pago", "provisionando", "entregue", "falha"] as const)(
+    "status '%s' não gera checkout (409 e nenhuma chamada ao gateway)",
+    async (status) => {
+      db.seedPedido(pedidoBase({ status, pagamento_id: "pay-anterior" }))
+      await expect(service.criarCheckout(tokenA)).rejects.toThrow(ConflictException)
+      expect(gateway.createCustomerCalls).toHaveLength(0)
+      expect(gateway.createSubscriptionCalls).toHaveLength(0)
+      expect(db.updates).toBe(0)
+      expect(db.linhaDe(tokenA)!.status).toBe(status)
+    },
+  )
+
+  it("token fora do formato → 404 sem tocar no banco", async () => {
+    await expect(service.criarCheckout("ZZZ-token-invalido")).rejects.toThrow(NotFoundException)
+    expect(chamadasDb()).toBe(0)
+  })
+
+  it("token válido inexistente → 404 com a MESMA mensagem do acompanhamento", async () => {
+    const msgCheckout = await service.criarCheckout(tokenE).catch((e: unknown) => (e as Error).message)
+    const msgAcompanhar = await service.acompanhar(tokenE).catch((e: unknown) => (e as Error).message)
+    expect(msgCheckout).toBe("Pedido não encontrado.")
+    expect(msgAcompanhar).toBe("Pedido não encontrado.")
+  })
+
+  it("falha do gateway → 400 e o pedido permanece 'criado' (sem transição)", async () => {
+    db.seedPedido(pedidoBase({}))
+    gateway.falharCreateSubscription = true
+    await expect(service.criarCheckout(tokenA)).rejects.toThrow(BadRequestException)
+    expect(db.linhaDe(tokenA)!.status).toBe("criado")
+    expect(db.updates).toBe(0)
+  })
+
+  it("plano com valor zerado → 400 e nenhuma chamada de subscription", async () => {
+    db.seedPedido(pedidoBase({ plano_id: 12 }))
+    await expect(service.criarCheckout(tokenA)).rejects.toThrow(BadRequestException)
+    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("criado")
+  })
+
+  it("back_urls apontam para a tela de acompanhamento com o token", async () => {
+    db.seedPedido(pedidoBase({ token_acompanhamento: tokenF }))
+    await service.criarCheckout(tokenF)
+    const esperado = `${BASE_URL_WEB}/vitrine-ia/pedido/${tokenF}`
+    const subCall = gateway.createSubscriptionCalls[0]!
+    expect(subCall.checkoutSuccessUrl).toBe(esperado)
+    expect(subCall.checkoutFailureUrl).toBe(esperado)
+    expect(subCall.checkoutPendingUrl).toBe(esperado)
+  })
+})
+
+// ============================================================================
+// Webhook
+// ============================================================================
+
+describe("VitrinePedidosService.receberWebhook", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+  let service: VitrinePedidosService
+
+  beforeEach(() => {
+    db = new DbFake()
+    db.seedPlano(10, "99.90", null)
+    gateway = new GatewayStub()
+    gateway.pagamentoExternalReference = "vitrine-pedido:200"
+    const h = montar(db, gateway)
+    service = h.service
+  })
+
+  function seedAguardando(id = 200) {
+    db.seedPedido(pedidoBase({ id, status: "aguardando_pagamento", pagamento_id: "preferencia-1" }))
+  }
+
+  it("assinatura válida + payment approved → pedido 'pago' com o id do pagamento", async () => {
+    seedAguardando()
+    const { payload, rawBody } = webhookPayload()
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida", "req-1")
+
+    expect(resposta).toEqual({ received: true })
+    expect(gateway.getPaymentCalls).toEqual(["pay-500"])
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("pago")
+    expect(linha.pagamento_id).toBe("pay-500")
+  })
+
+  it("evento payment.approved também transiciona", async () => {
+    seedAguardando()
+    const { payload, rawBody } = webhookPayload({ action: "payment.approved" })
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(db.linhaDe(tokenA)!.status).toBe("pago")
+  })
+
+  it("pedido 'criado' também avança direto para 'pago' quando aprovado", async () => {
+    db.seedPedido(pedidoBase({ id: 200, status: "criado" }))
+    const { payload, rawBody } = webhookPayload()
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(db.linhaDe(tokenA)!.status).toBe("pago")
+  })
+
+  it("assinatura adulterada → 400 sem efeito no banco e sem getPayment", async () => {
+    seedAguardando()
+    gateway.assinaturaValida = false
+    const { payload, rawBody } = webhookPayload()
+    await expect(service.receberWebhook(payload, rawBody, "sig-errada")).rejects.toThrow(
+      BadRequestException,
+    )
+    expect(gateway.getPaymentCalls).toHaveLength(0)
+    expect(db.updates).toBe(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+
+  it("assinatura ausente → 400 (a autenticação é a assinatura)", async () => {
+    seedAguardando()
+    const { payload, rawBody } = webhookPayload()
+    await expect(service.receberWebhook(payload, rawBody, undefined)).rejects.toThrow(
+      BadRequestException,
+    )
+    expect(db.updates).toBe(0)
+  })
+
+  it("payload sem dataId → 400", async () => {
+    const rawBody = JSON.stringify({ type: "payment", action: "payment.updated" })
+    await expect(service.receberWebhook({ type: "payment", action: "payment.updated" }, rawBody, "sig")).rejects.toThrow(
+      BadRequestException,
+    )
+    expect(db.updates).toBe(0)
+  })
+
+  it("redelivery é idempotente: 200 duplicate e nenhuma nova transição", async () => {
+    seedAguardando()
+    const { payload, rawBody } = webhookPayload()
+
+    const primeira = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(primeira).toEqual({ received: true })
+
+    const segunda = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(segunda).toEqual({ received: true, duplicate: true })
+
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("pago")
+    expect(linha.pagamento_id).toBe("pay-500") // unchanged by redelivery
+  })
+
+  it("pedido 'pago' não regride (evento aprovado posterior mantém pago/pagamento_id)", async () => {
+    db.seedPedido(pedidoBase({ id: 200, status: "pago", pagamento_id: "pay-original" }))
+    const { payload, rawBody } = webhookPayload({ data: { id: "pay-novo" } })
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true, duplicate: true })
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("pago")
+    expect(linha.pagamento_id).toBe("pay-original")
+  })
+
+  it.each(["provisionando", "entregue"] as const)("status posterior '%s' nunca regride para pago", async (status) => {
+    db.seedPedido(pedidoBase({ id: 200, status, pagamento_id: "pay-antigo" }))
+    const { payload, rawBody } = webhookPayload()
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(db.linhaDe(tokenA)!.status).toBe(status)
+  })
+
+  it("pagamento recusado mantém o status explícito 'aguardando_pagamento' (#1698)", async () => {
+    seedAguardando()
+    gateway.pagamentoStatus = "rejected"
+    const { payload, rawBody } = webhookPayload({ action: "payment.updated", status: "approved" })
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("aguardando_pagamento") // nunca 'pago', nunca 'falha'
+    expect(db.updates).toBe(0)
+  })
+
+  it("aprovação exige reconfirmação: payload alegando approved sem getPayment approved não transiciona", async () => {
+    seedAguardando()
+    gateway.pagamentoStatus = "in_process"
+    const { payload, rawBody } = webhookPayload({
+      action: "payment.approved",
+      status: "approved",
+    })
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+    expect(db.updates).toBe(0)
+  })
+
+  it("evento payment.refused não transiciona (200 no-op, sem getPayment)", async () => {
+    seedAguardando()
+    const { payload, rawBody } = webhookPayload({
+      action: "payment.refused",
+      external_reference: "vitrine-pedido:200",
+    })
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    expect(gateway.getPaymentCalls).toHaveLength(0)
+    expect(db.updates).toBe(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+
+  it("external_reference de outro prefixo ('assinatura:') é no-op para a vitrine", async () => {
+    seedAguardando()
+    gateway.pagamentoExternalReference = "assinatura:77"
+    const { payload, rawBody } = webhookPayload()
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    expect(db.updates).toBe(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+
+  it("external_reference do prefixo sem id numérico é no-op", async () => {
+    seedAguardando()
+    gateway.pagamentoExternalReference = "vitrine-pedido:abc"
+    const { payload, rawBody } = webhookPayload()
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    expect(db.updates).toBe(0)
+  })
+
+  it("eventos fora de payment (subscription/refund) são 200 sem efeito", async () => {
+    seedAguardando()
+    for (const extra of [
+      { type: "subscription", action: "subscription.updated" },
+      { type: "refund", action: "refund.created" },
+      { type: "merchant_order", action: "merchant_order.updated" },
+    ]) {
+      const { payload, rawBody } = webhookPayload(extra)
+      const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+      expect(resposta).toEqual({ received: true })
+    }
+    expect(gateway.getPaymentCalls).toHaveLength(0)
+    expect(db.updates).toBe(0)
+  })
+
+  it("payment sem external_reference usa o fallback do corpo do evento", async () => {
+    seedAguardando()
+    gateway.pagamentoExternalReference = undefined
+    const { payload, rawBody } = webhookPayload({ external_reference: "vitrine-pedido:200" })
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    expect(db.linhaDe(tokenA)!.status).toBe("pago")
+  })
+
+  it("falha do gateway na reconfirmação NÃO é engolida (500 → redelivery do PSP)", async () => {
+    seedAguardando()
+    gateway.falharGetPayment = true
+    const { payload, rawBody } = webhookPayload()
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).rejects.toThrow(
+      "consulta de pagamento indisponível",
+    )
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+
+  it("nenhuma credencial/authorization aparece nos logs do fluxo", async () => {
+    seedAguardando()
+    gateway.assinaturaValida = false
+    const p1 = webhookPayload({ authorization: "***" })
+    await expect(service.receberWebhook(p1.payload, p1.rawBody, "x")).rejects.toBeInstanceOf(
+      BadRequestException,
+    )
+    gateway.assinaturaValida = true
+    gateway.falharGetPayment = true
+    const p2 = webhookPayload()
+    await expect(service.receberWebhook(p2.payload, p2.rawBody, "ok")).rejects.toBeTruthy()
+    const juntos = logsCapturados.join("\n").toLowerCase()
+    for (const vedado of ["access_token", "authorization", "secret", "***", "preferencia-1"]) {
+      expect(juntos).not.toContain(vedado)
+    }
+  })
+})
+
+// ============================================================================
+// Controller (rotas públicas e parse defensivo do webhook)
+// ============================================================================
+
+describe("VitrinePublicaController — checkout/webhook", () => {
+  let serviceStub: { criarCheckout: ReturnType<typeof vi.fn>; receberWebhook: ReturnType<typeof vi.fn> }
+  let controller: VitrinePublicaController
+
+  beforeEach(() => {
+    serviceStub = {
+      criarCheckout: vi.fn().mockResolvedValue({
+        checkoutUrl: "https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=p",
+        status: "aguardando_pagamento",
+      }),
+      receberWebhook: vi.fn().mockResolvedValue({ received: true }),
+    }
+    controller = new VitrinePublicaController({} as never, serviceStub as unknown as VitrinePedidosService)
+  })
+
+  it("rotas registradas sob o prefixo 'vitrine' e marcadas @Public (sem JWT)", () => {
+    expect(Reflect.getMetadata("path", VitrinePublicaController)).toBe("vitrine")
+    expect(Reflect.getMetadata("path", VitrinePublicaController.prototype.criarCheckout)).toBe(
+      "pedidos/:token/checkout",
+    )
+    expect(Reflect.getMetadata("path", VitrinePublicaController.prototype.receberWebhook)).toBe(
+      "pagamentos/webhook",
+    )
+    expect(Reflect.getMetadata(IS_PUBLIC_KEY, VitrinePublicaController.prototype.criarCheckout)).toBe(true)
+    expect(Reflect.getMetadata(IS_PUBLIC_KEY, VitrinePublicaController.prototype.receberWebhook)).toBe(true)
+  })
+
+  it("checkout aceita apenas o token — corpo da requisição não é parâmetro", async () => {
+    expect(VitrinePublicaController.prototype.criarCheckout.length).toBe(1)
+    await controller.criarCheckout(tokenA)
+    expect(serviceStub.criarCheckout).toHaveBeenCalledWith(tokenA)
+  })
+
+  it("webhook: corpo bruto ausente → 400 antes de tocar o service", async () => {
+    await expect(
+      controller.receberWebhook({} as never, "sig", "req"),
+    ).rejects.toThrow(BadRequestException)
+    expect(serviceStub.receberWebhook).not.toHaveBeenCalled()
+  })
+
+  it("webhook: corpo não-JSON → 400 antes de tocar o service", async () => {
+    const request = { rawBody: Buffer.from("{isso não é json") } as never
+    await expect(controller.receberWebhook(request, "sig", "req")).rejects.toThrow(BadRequestException)
+    expect(serviceStub.receberWebhook).not.toHaveBeenCalled()
+  })
+
+  it("webhook: repassa corpo bruto + headers ao service e devolve o resultado", async () => {
+    const body = JSON.stringify({ type: "payment", data: { id: "p1" } })
+    const request = { rawBody: Buffer.from(body) } as never
+    const resposta = await controller.receberWebhook(request, "sig-x", "req-x")
+    expect(resposta).toEqual({ received: true })
+    expect(serviceStub.receberWebhook).toHaveBeenCalledWith(JSON.parse(body), body, "sig-x", "req-x")
+  })
+})
+
+// ============================================================================
+// Regressão de contrato shared
+// ============================================================================
+
+describe("vitrineCheckoutRespostaSchema", () => {
+  it("rejeita campos extras, url não-https e status divergente", () => {
+    expect(
+      vitrineCheckoutRespostaSchema.safeParse({
+        checkoutUrl: "https://mp.example/checkout",
+        status: "aguardando_pagamento",
+        pagamentoId: "interna",
+      }).success,
+    ).toBe(false)
+    expect(
+      vitrineCheckoutRespostaSchema.safeParse({
+        checkoutUrl: "http://mp.example/checkout",
+        status: "aguardando_pagamento",
+      }).success,
+    ).toBe(false)
+    expect(
+      vitrineCheckoutRespostaSchema.safeParse({
+        checkoutUrl: "https://mp.example/checkout",
+        status: "pago",
+      }).success,
+    ).toBe(false)
+  })
+})

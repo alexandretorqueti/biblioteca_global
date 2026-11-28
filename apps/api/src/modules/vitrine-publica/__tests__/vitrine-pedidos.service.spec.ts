@@ -53,6 +53,7 @@ import { CrudModule } from "../../crud/crud.module"
 import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
 import type { EnvService } from "../../../config/env.service"
 import { VitrinePublicaModule } from "../vitrine-publica.module"
+import { BillingModule } from "../../billing/billing.module"
 import { VitrinePublicaController } from "../vitrine-publica.controller"
 import { VitrinePublicaService } from "../vitrine-publica.service"
 import {
@@ -338,7 +339,19 @@ async function montarHarness(opcoes?: { maxBytes?: number }): Promise<Harness> {
       return api.db as never
     },
   } as unknown as VitrinePublicaService
-  const service = new VitrinePedidosService(vitrine, montarEnv(dir, opcoes?.maxBytes))
+  const service = new VitrinePedidosService(
+    vitrine,
+    montarEnv(dir, opcoes?.maxBytes),
+    // Gateway PSP: as specs de criação/acompanhamento não exercitam checkout
+    // nem webhook — stub que falha alto se algum fluxo vier a chamá-los.
+    {
+      createCustomer: () => Promise.reject(new Error("stub: checkout não coberto aqui")),
+      createSubscription: () => Promise.reject(new Error("stub: checkout não coberto aqui")),
+      getSubscription: () => Promise.reject(new Error("stub: checkout não coberto aqui")),
+      getPayment: () => Promise.reject(new Error("stub: webhook não coberto aqui")),
+      validateWebhookSignature: () => false,
+    },
+  )
   return { service, api, dir, chamadasDbProjeto }
 }
 
@@ -825,7 +838,9 @@ describe("VitrinePublicaController — rotas públicas de pedido", () => {
     const providers = Reflect.getMetadata("providers", VitrinePublicaModule) as unknown[]
     const imports = (Reflect.getMetadata("imports", VitrinePublicaModule) ?? []) as unknown[]
     expect(providers).toContain(VitrinePedidosService)
-    expect(imports).toHaveLength(0)
+    // Sem módulos de auth; única importação: BillingModule (checkout MP —
+    // macro #10 4/11).
+    expect(imports).toEqual([BillingModule])
   })
 
   it("garante contra falha de escrita: resposta de criação não vaza caminho físico", async () => {

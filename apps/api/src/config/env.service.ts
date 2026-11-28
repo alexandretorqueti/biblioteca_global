@@ -273,6 +273,11 @@ export class EnvService {
     return value
   }
 
+  /** URL base do front da vitrine (back_urls do checkout MP). */
+  get vitrineWebBaseUrl(): string {
+    return this.config.get<string>("VITRINE_WEB_BASE_URL") ?? "http://localhost:5174"
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }

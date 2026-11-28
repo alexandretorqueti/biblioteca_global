@@ -329,6 +329,7 @@ export {
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDocumentoSchema,
   vitrinePedidoAcompanhamentoSchema,
+  vitrineCheckoutRespostaSchema,
 } from "./vitrine-pedidos"
 export type {
   VitrinePedidoCiclo,
@@ -338,6 +339,7 @@ export type {
   VitrinePedidoCriacaoResposta,
   VitrinePedidoDocumento,
   VitrinePedidoAcompanhamento,
+  VitrineCheckoutResposta,
 } from "./vitrine-pedidos"
 
 // Configuração validada do transbordo para atendimento humano.

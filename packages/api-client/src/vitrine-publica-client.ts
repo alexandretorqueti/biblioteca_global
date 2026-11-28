@@ -17,9 +17,11 @@
  * define o boundary do FormData.
  */
 import {
+  vitrineCheckoutRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePublicaConteudoSchema,
+  type VitrineCheckoutResposta,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
   type VitrinePedidoDados,
@@ -114,6 +116,31 @@ export class VitrinePublicaClient {
         500,
         "INVALID_RESPONSE",
         "Resposta inválida no acompanhamento do pedido da vitrine",
+        resultado.error.issues,
+      )
+    }
+    return resultado.data
+  }
+
+  /**
+   * Cria checkout Mercado Pago para o pedido (POST, auth "none") e devolve
+   * SOMENTE a URL de redirecionamento (`vitrineCheckoutRespostaSchema`). O
+   * cliente redireciona via `window.location.assign(checkoutUrl)`. Erros
+   * 409 (checkout já existe), 500 ou resposta fora do contrato chegam como
+   * `ApiClientError` — a UI deve tratar sem perder o token.
+   */
+  async criarCheckout(token: string): Promise<VitrineCheckoutResposta> {
+    const dados = await this.http.request<unknown>(
+      "POST",
+      `/vitrine/pedidos/${encodeURIComponent(token)}/checkout`,
+      { auth: "none" },
+    )
+    const resultado = vitrineCheckoutRespostaSchema.safeParse(dados)
+    if (!resultado.success) {
+      throw new ApiClientError(
+        500,
+        "INVALID_RESPONSE",
+        "Resposta inválida na criação do checkout da vitrine",
         resultado.error.issues,
       )
     }

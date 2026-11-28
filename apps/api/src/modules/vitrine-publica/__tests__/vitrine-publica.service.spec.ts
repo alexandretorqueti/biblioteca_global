@@ -38,6 +38,7 @@ import type { ProjectDbFactory, ProjetoDb } from "../../crud/project-db.factory"
 import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
 import { VitrinePublicaController } from "../vitrine-publica.controller"
 import { VitrinePublicaModule } from "../vitrine-publica.module"
+import { BillingModule } from "../../billing/billing.module"
 import {
   normalizarFaq,
   normalizarMetrica,
@@ -475,8 +476,11 @@ describe("VitrinePublicaModule — composição mínima", () => {
     const imports = (Reflect.getMetadata("imports", VitrinePublicaModule) ?? []) as unknown[]
     expect(controllers).toContain(VitrinePublicaController)
     expect(providers).toContain(VitrinePublicaService)
-    // AuthModule não é importado: a rota é pública por construção.
-    expect(imports).toHaveLength(0)
+    // Nenhum módulo de auth é importado: a rota é pública por construção.
+    // A única importação permitida é BillingModule (gateway PSP para o
+    // checkout/webhook da vitrine — macro #10 4/11); nada do fluxo /billing/*
+    // do motor é reexportado daqui.
+    expect(imports).toEqual([BillingModule])
   })
 
   it("resposta agregada tem exatamente as 5 coleções do contrato", async () => {

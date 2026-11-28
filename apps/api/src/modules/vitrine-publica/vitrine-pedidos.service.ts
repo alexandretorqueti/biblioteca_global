@@ -33,18 +33,27 @@
  * Resolução do banco 100% server-side (slug fixo → CORE_DB →
  * ProjectDbFactory), reutilizando `VitrinePublicaService.obterDbProjeto`.
  */
-import { BadRequestException, Injectable, Logger, NotFoundException } from "@nestjs/common"
+import {
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common"
 import { randomBytes, randomUUID } from "node:crypto"
 import { mkdir, unlink, writeFile } from "node:fs/promises"
 import { basename, dirname, extname, resolve, sep } from "node:path"
-import { and, asc, eq } from "drizzle-orm"
+import { and, asc, eq, inArray } from "drizzle-orm"
 import { ZodError } from "zod"
 import {
   VITRINE_TOKEN_ACOMPANHAMENTO_REGEX,
+  vitrineCheckoutRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDadosSchema,
   vitrinePedidoTextoLivreSchema,
+  type VitrineCheckoutResposta,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
   type VitrineDocumentoTipoConteudo,
@@ -55,6 +64,11 @@ import {
   planos as planosTable,
 } from "../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import { EnvService } from "../../config/env.service"
+import {
+  PSP_BILLING_GATEWAY,
+  type BillingCycle,
+  type PspBillingGateway,
+} from "../billing/psp-billing.gateway"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VITRINE_MAX_ARQUIVOS_POR_PEDIDO } from "./vitrine-pedidos.constantes"
 
@@ -79,6 +93,13 @@ const MIMES_BINARIOS_POR_EXTENSAO: Record<string, string> = {
 
 /** Extensões aceitas no formulário de conhecimento (ESPEC-CRUD §documentos). */
 const EXTENSOES_PERMITIDAS = new Set<string>(["pdf", "docx", "txt"])
+
+/**
+ * Prefixo próprio do external_reference dos pedidos da vitrine — nunca colide
+ * com o 'assinatura:' do billing do motor (o webhook da vitrine só processa
+ * eventos com este prefixo).
+ */
+const VITRINE_EXTERNAL_REFERENCE_PREFIXO = "vitrine-pedido:"
 
 const MENSAGEM_TIPO_NAO_PERMITIDO =
   "Tipo de arquivo não permitido. Aceitos: PDF (application/pdf), " +
@@ -168,6 +189,7 @@ export class VitrinePedidosService {
   constructor(
     private readonly vitrine: VitrinePublicaService,
     private readonly env: EnvService,
+    @Inject(PSP_BILLING_GATEWAY) private readonly gateway: PspBillingGateway,
   ) {}
 
   // ==========================================================================
@@ -451,5 +473,268 @@ export class VitrinePedidosService {
   /** Remove arquivos já gravados quando a persistência falha (sem órfãos). */
   private async removerArquivos(caminhos: readonly string[]): Promise<void> {
     await Promise.all(caminhos.map((caminho) => unlink(caminho).catch(() => undefined)))
+  }
+
+  // ==========================================================================
+  // Checkout MP (POST /api/vitrine/pedidos/:token/checkout) — macro #10 4/11
+  // ==========================================================================
+
+  /**
+   * Gera checkout Mercado Pago do pedido: valida o token, carrega
+   * pedido+plano server-side, calcula o valor pela regra CONFIRMADA (#1698),
+   * cria customer+subscription no gateway com external_reference
+   * 'vitrine-pedido:<pedidoId>' e move criado→aguardando_pagamento em UPDATE
+   * condicional por status. Pedido já em aguardando_pagamento mantém o status
+   * e só atualiza o id da preferência. A resposta passa SEMPRE pelo parse
+   * strict de vitrineCheckoutRespostaSchema — nenhum campo interno vaza e o
+   * corpo da requisição não é entrada (status nunca vem do cliente).
+   */
+  async criarCheckout(token: string): Promise<VitrineCheckoutResposta> {
+    // Formato inválido → 404 sem tocar no banco (idêntico ao acompanhar).
+    if (!VITRINE_TOKEN_ACOMPANHAMENTO_REGEX.test(token ?? "")) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+
+    const db = await this.vitrine.obterDbProjeto()
+
+    // Pedido + plano (join server-side): preço vem do banco do projeto.
+    const linha = (
+      await db
+        .select({
+          id: pedidos.id,
+          status: pedidos.status,
+          nomeContato: pedidos.nomeContato,
+          email: pedidos.email,
+          ciclo: pedidos.ciclo,
+          planoId: pedidos.planoId,
+          precoMensal: planosTable.precoMensal,
+          precoSetup: planosTable.precoSetup,
+        })
+        .from(pedidos)
+        .innerJoin(planosTable, eq(planosTable.id, pedidos.planoId))
+        .where(eq(pedidos.tokenAcompanhamento, token))
+        .limit(1)
+    ).at(0)
+
+    if (!linha) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+
+    // Somente criado/aguardando_pagamento geram checkout; pago, provisionando,
+    // entregue e falha respondem 409 claro (checkout não disponível).
+    const statusAtual = linha.status
+    if (statusAtual !== "criado" && statusAtual !== "aguardando_pagamento") {
+      throw new ConflictException(
+        "Checkout indisponível: este pedido não está aguardando pagamento.",
+      )
+    }
+
+    const pedidoId = Number(linha.id)
+    const precoMensal = Number(linha.precoMensal)
+    const precoSetup = linha.precoSetup == null ? 0 : Number(linha.precoSetup)
+    const ciclo: BillingCycle = linha.ciclo === "anual" ? "yearly" : "monthly"
+    // Regra CONFIRMADA (#1698): (setup ?? 0 + mensal × (anual ? 12 : 1)) × 100
+    // em centavos — sem desconto de anualidade.
+    const valorCentavos = Math.round(
+      (precoSetup + precoMensal * (ciclo === "yearly" ? 12 : 1)) * 100,
+    )
+    if (!Number.isFinite(valorCentavos) || valorCentavos <= 0) {
+      this.logger.error(
+        `Pedido ${pedidoId}: plano com valor de cobrança inválido (mensal=${String(linha.precoMensal)} setup=${String(linha.precoSetup)}).`,
+      )
+      throw new BadRequestException(
+        "Não é possível cobrar este plano. Contate o suporte.",
+      )
+    }
+
+    const externalReference = `${VITRINE_EXTERNAL_REFERENCE_PREFIXO}${pedidoId}`
+    const backUrl = `${this.env.vitrineWebBaseUrl.replace(/\/+$/, "")}/vitrine-ia/pedido/${token}`
+
+    // Customer + subscription no gateway (credenciais só no backend — o
+    // adaptador MercadoPago carrega o token; nada disso atravessa aqui).
+    let subscriptionId: string
+    let checkoutUrl: string
+    try {
+      const customer = await this.gateway.createCustomer({
+        externalReference,
+        name: linha.nomeContato,
+        email: linha.email,
+      })
+      const checkout = await this.gateway.createSubscription({
+        externalReference,
+        customerId: customer.id,
+        planName: `Vitrine IA — Pedido ${pedidoId}`,
+        amountInCents: valorCentavos,
+        currency: "BRL",
+        cycle: ciclo,
+        payerEmail: linha.email,
+        checkoutSuccessUrl: backUrl,
+        checkoutFailureUrl: backUrl,
+        checkoutPendingUrl: backUrl,
+      })
+      subscriptionId = checkout.subscriptionId
+      checkoutUrl = checkout.checkoutUrl
+    } catch (erro) {
+      // Sem corpo de resposta do gateway no log (pode conter credencial) —
+      // apenas a classe da falha e o id do pedido.
+      this.logger.error(
+        `Checkout do pedido ${pedidoId} falhou no gateway: ${erro instanceof Error ? erro.name : "erro"}`,
+      )
+      throw new BadRequestException("Falha ao preparar o pagamento. Tente novamente.")
+    }
+
+    // Transição condicional por status: corrida não avança/regride; se já
+    // estava aguardando_pagamento, só o id da preferência é atualizado.
+    if (statusAtual === "criado") {
+      await db
+        .update(pedidos)
+        .set({ status: "aguardando_pagamento", pagamentoId: subscriptionId })
+        .where(and(eq(pedidos.tokenAcompanhamento, token), eq(pedidos.status, "criado")))
+    } else {
+      await db
+        .update(pedidos)
+        .set({ pagamentoId: subscriptionId })
+        .where(
+          and(
+            eq(pedidos.tokenAcompanhamento, token),
+            eq(pedidos.status, "aguardando_pagamento"),
+          ),
+        )
+    }
+
+    // Barreira final: a resposta só sai no contrato strict (checkoutUrl +
+    // status). ids internos do gateway não são expostos publicamente.
+    return vitrineCheckoutRespostaSchema.parse({
+      checkoutUrl,
+      status: "aguardando_pagamento",
+    })
+  }
+
+  // ==========================================================================
+  // Webhook público MP (POST /api/vitrine/pagamentos/webhook) — macro #10 4/11
+  // ==========================================================================
+
+  /**
+   * Webhook público de pagamentos da vitrine (rota distinta de
+   * /api/billing/webhook — o fluxo do motor não é tocado). A autenticação é a
+   * assinatura HMAC do gateway, mesmo padrão do BillingWebhookController (sem
+   * JWT). Pagamento aprovado é SEMPRE reconfirmado server-side via
+   * getPayment antes de qualquer escrita; o pedido avança por UPDATE
+   * condicional ('criado'|'aguardando_pagamento' → 'pago'), o que torna
+   * redelivery idempotente (affectedRows=0 → 200 sem nova transição) e impede
+   * regressão de 'pago'. Pagamento recusado/pendente mantém o status explícito
+   * do pedido (decisão #1698 — 'falha' não é usado por pagamento). Eventos
+   * desconhecidos ou external_reference fora do prefixo 'vitrine-pedido:' →
+   * 200 sem efeito colateral. Falhas de gateway/BD não são engolidas: o 500
+   * provoca redelivery do PSP, que é segura pela idempotência.
+   */
+  async receberWebhook(
+    payload: unknown,
+    rawBody: string,
+    signature?: string,
+    requestId?: string,
+  ): Promise<{ received: true; duplicate?: boolean }> {
+    // 1) Autenticação: assinatura HMAC sobre o corpo bruto (400 se ausente/
+    //    inválida). dataId vem do corpo parseado — nada de consulta ao banco.
+    const dataId = this.webhookDataId(payload)
+    if (
+      !dataId ||
+      !this.gateway.validateWebhookSignature({ rawBody, dataId, requestId, signature })
+    ) {
+      throw new BadRequestException("Assinatura de webhook inválida")
+    }
+    if (!this.isRecord(payload)) {
+      throw new BadRequestException("Payload de webhook inválido")
+    }
+
+    // 2) Somente eventos de pagamento aprovado podem transicionar pedido da
+    //    vitrine; qualquer outro evento (incluindo subscription.*, refund e
+    //    payment.refused/created) é 200 sem efeito.
+    const tipo = this.webhookType(payload)
+    if (tipo !== "payment.approved" && tipo !== "payment.updated") {
+      return { received: true }
+    }
+
+    // 3) Reconfirmação server-side: o status alegado no evento não é fonte de
+    //    verdade — apenas getPayment confirma. Recusado/pendente → mantém.
+    const payment = await this.gateway.getPayment(dataId)
+    if (payment.status !== "approved") {
+      return { received: true }
+    }
+
+    // 4) Pedido resolvido pelo external_reference confirmado no gateway
+    //    (fallback para o corpo do evento apenas quando o payment omite o
+    //    campo — o status já foi reconfirmado acima).
+    const reference =
+      payment.externalReference ?? this.externalReferenceDoPayload(payload)
+    if (!reference?.startsWith(VITRINE_EXTERNAL_REFERENCE_PREFIXO)) {
+      return { received: true }
+    }
+    const pedidoId = Number(reference.slice(VITRINE_EXTERNAL_REFERENCE_PREFIXO.length))
+    if (!Number.isInteger(pedidoId) || pedidoId <= 0) {
+      return { received: true }
+    }
+
+    // 5) Transição idempotente por UPDATE condicional.
+    const alterado = await this.marcarPedidoPago(pedidoId, payment.id || dataId)
+    if (alterado) {
+      this.logger.log(`Pedido ${pedidoId} movido para 'pago' via webhook`)
+      return { received: true }
+    }
+    return { received: true, duplicate: true }
+  }
+
+  /**
+   * UPDATE condicional: só avança para 'pago' quem está em
+   * 'criado'/'aguardando_pagamento'. affectedRows=0 (redelivery, pedido já
+   * pago, status posterior) não produz transição.
+   */
+  private async marcarPedidoPago(pedidoId: number, paymentId: string): Promise<boolean> {
+    const db = await this.vitrine.obterDbProjeto()
+    const [resultado] = await db
+      .update(pedidos)
+      .set({ status: "pago", pagamentoId: paymentId })
+      .where(
+        and(
+          eq(pedidos.id, pedidoId),
+          inArray(pedidos.status, ["criado", "aguardando_pagamento"]),
+        ),
+      )
+    return Number((resultado as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0
+  }
+
+  /** data do evento (ou id raiz) — extração idêntica ao billing do motor. */
+  private webhookDataId(payload: unknown): string | undefined {
+    if (!this.isRecord(payload)) return undefined
+    const data = this.isRecord(payload.data) ? payload.data : undefined
+    const id = data?.id ?? payload.id
+    return typeof id === "string" || typeof id === "number" ? String(id) : undefined
+  }
+
+  /** Tipo canônico do evento (payment.updated/payment.approved/...). */
+  private webhookType(payload: Record<string, unknown>): string | undefined {
+    const type = typeof payload.type === "string" ? payload.type : undefined
+    const action = typeof payload.action === "string" ? payload.action : undefined
+    if (type === "payment" && action?.startsWith("payment.")) return action
+    if (type && action) return `${type}.${action}`
+    return type ?? action
+  }
+
+  /** external_reference no corpo do evento (fallback pós-reconfirmação). */
+  private externalReferenceDoPayload(payload: Record<string, unknown>): string | undefined {
+    const data = this.isRecord(payload.data) ? payload.data : undefined
+    const metadata = this.isRecord(payload.metadata)
+      ? payload.metadata
+      : data && this.isRecord(data.metadata)
+        ? data.metadata
+        : undefined
+    for (const candidate of [payload.external_reference, data?.external_reference, metadata?.external_reference]) {
+      if (typeof candidate === "string") return candidate
+    }
+    return undefined
+  }
+
+  private isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value)
   }
 }

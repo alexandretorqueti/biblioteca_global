@@ -87,6 +87,8 @@ export default function PedidoAcompanhamento(): ReactNode {
   const [estado, setEstado] = useState<Estado>("carregando")
   const [pedido, setPedido] = useState<VitrinePedidoAcompanhamento | null>(null)
   const [reprocessar, setReprocessar] = useState(0)
+  const [pagando, setPagando] = useState(false)
+  const [erroCheckout, setErroCheckout] = useState<string | null>(null)
 
   useEffect(() => {
     if (!token || !cliente) {
@@ -112,6 +114,39 @@ export default function PedidoAcompanhamento(): ReactNode {
   }, [token, cliente, reprocessar])
 
   const tentarNovamente = useCallback(() => setReprocessar((t) => t + 1), [])
+
+  /**
+   * Botão "Pagar agora" / "Retomar pagamento": cria checkout MP e redireciona.
+   * Só aparece para status 'criado' ou 'aguardando_pagamento'. Erros são
+   * exibidos na tela sem quebrar o layout; a verdade do status vem sempre
+   * do GET por token (query params do retorno do MP são ignoradas).
+   */
+  const aoPagar = useCallback(async () => {
+    if (!token || !cliente) return
+    setErroCheckout(null)
+    setPagando(true)
+    try {
+      const checkout = await cliente.criarCheckout(token)
+      window.location.assign(checkout.checkoutUrl)
+    } catch (erro) {
+      if (erro instanceof ApiClientError && erro.status === 409) {
+        // Checkout já existe — tentar redirecionar para o mesmo.
+        setErroCheckout(
+          "Já existe um checkout em andamento para este pedido. Tente novamente em instantes ou entre em contato.",
+        )
+      } else if (erro instanceof ApiClientError && erro.code === "INVALID_RESPONSE") {
+        setErroCheckout("Resposta inesperada do servidor ao criar o pagamento. Tente novamente.")
+      } else if (erro instanceof ApiClientError) {
+        setErroCheckout(
+          `Não foi possível iniciar o pagamento agora (${erro.status}). Tente novamente mais tarde.`,
+        )
+      } else {
+        setErroCheckout("Erro de conexão ao criar o pagamento. Verifique sua internet e tente novamente.")
+      }
+    } finally {
+      setPagando(false)
+    }
+  }, [token, cliente])
 
   if (estado === "carregando") {
     return (
@@ -241,6 +276,34 @@ export default function PedidoAcompanhamento(): ReactNode {
               </Stack>
             )}
           </Box>
+
+          {erroCheckout !== null && (
+            <Alert severity="error" data-testid="erro-checkout">
+              {erroCheckout}
+            </Alert>
+          )}
+
+          {(pedido.status === "criado" || pedido.status === "aguardando_pagamento") && (
+            <Button
+              variant="contained"
+              size="large"
+              onClick={aoPagar}
+              disabled={pagando}
+              sx={{ alignSelf: "flex-start", borderRadius: 999, px: 3, fontWeight: 700 }}
+              data-testid="botao-pagar-agora"
+            >
+              {pagando ? (
+                <Stack direction="row" spacing={1.5} alignItems="center">
+                  <CircularProgress size={18} color="inherit" />
+                  <span>Iniciando pagamento…</span>
+                </Stack>
+              ) : pedido.status === "criado" ? (
+                "Pagar agora"
+              ) : (
+                "Retomar pagamento"
+              )}
+            </Button>
+          )}
 
           <Button component={Link} to="/vitrine-ia" color="inherit" sx={{ alignSelf: "flex-start" }}>
             Voltar para a vitrine
