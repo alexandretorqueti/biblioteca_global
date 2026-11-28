@@ -49,6 +49,10 @@ export function recommendedActionForBlockReason(blockReason: string): string {
       return 'O baseline/preflight falhou antes do desenvolvimento. Revise a evidência, corrija o ambiente ou os testes e resolva o bloqueio para retomar a subtarefa.'
     case 'development_completion_protocol_exhausted':
       return 'A sessão DEV encerrou repetidamente sem o protocolo ::DONE::. Revise a evidência e resolva o bloqueio para reexecutar a subtarefa.'
+    case 'read_loop_exhausted':
+      return 'A subtarefa atingiu o teto de requeues por releitura repetida do mesmo arquivo (guardrail anti-releitura). Revise a especificação/arquivos envolvidos, ajuste o prompt ou a divisão da subtarefa, e resolva o bloqueio no Mapa de agentes para retomar.'
+    case 'tool_loop_exhausted':
+      return 'A subtarefa atingiu o teto de requeues por chamadas de ferramenta idênticas repetidas (guardrail anti-loop). Revise a causa (ambiente, permissões ou escopo ambíguo) e resolva o bloqueio no Mapa de agentes para retomar.'
     default:
       return 'Falha terminal na execução da subtarefa. Revise a causa e a evidência, corrija o problema e resolva o bloqueio no Mapa de agentes para retomar a partir desta subtarefa.'
   }

@@ -11,10 +11,21 @@
 import type { PrimitiveContext } from '../primitives/types.js'
 import { createSession, sendMessage, waitForCompletion, parseReply, verifyGit, runBuild } from '../primitives/index.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
+import type { LoopAbortSignal } from '../execution/ReadLoopGuard.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * Interface estrutural do guardrail anti-releitura vista pelo launcher.
+ * `startRun` registra o run na criação da sessão; `consumeAbortSignal`
+ * devolve (uma vez) o sinal de abort emitido pelo guard para a sessão.
+ */
+export interface LoopGuardHooks {
+  startRun(input: { session: { sessionId: string; sessionKey: string; agentId: string }; workspacePath?: string | null; subtaskId?: number | null; generation?: number | null }): void
+  consumeAbortSignal(sessionKey?: string | null): LoopAbortSignal | null
+}
 
 export interface WorkerLauncherConfig {
   maxAttempts: number // Teto de tentativas (D6: local 2, cloud 3)
@@ -32,6 +43,8 @@ export interface WorkerLauncherConfig {
   sandboxRoot: string // Raiz de worktrees montada (opção a)
   /** Roteia a decisão terminal H6/H7 pelo catálogo quando fornecido. */
   governedFailureHandler?: GovernedFailureHandler
+  /** Guardrail anti-releitura (ReadLoopGuard) — presente no launcher de DEV. */
+  loopGuards?: LoopGuardHooks
 }
 
 export interface WorkerResult {
@@ -54,6 +67,12 @@ export interface WorkerResult {
   /** Fallback legado: completion_kind ausente foi confirmado como sem alteração de código. */
   legacyNoCodeChange?: boolean
   wrongCheckoutDiagnostic?: WrongCheckoutDiagnostic
+  /**
+   * O run foi interrompido pelo guardrail anti-releitura/anti-loop. NÃO é
+   * falha de modelo (sem recordModelFailure/cooldown): o consumidor devolve a
+   * subtarefa à fila com nota de diagnóstico.
+   */
+  loopAbort?: LoopAbortSignal
 }
 
 export interface WrongCheckoutDiagnostic {
@@ -92,6 +111,7 @@ export class WorkerLauncher {
       maxNoAnswerNudges: config.maxNoAnswerNudges ?? 2,
       sandboxRoot: config.sandboxRoot ?? '/data/workspace/agentes/motor-v3/worktrees',
       governedFailureHandler: config.governedFailureHandler,
+      loopGuards: config.loopGuards,
     }
   }
 
@@ -165,6 +185,18 @@ export class WorkerLauncher {
           continue
         }
 
+        // Guardrail anti-releitura: registra o run (novo orçamento por attempt —
+        // cada tentativa usa uma sessão/chave própria, e o registry substitui o
+        // estado anterior da mesma chave).
+        if (context.sessionKey && context.sessionId) {
+          this.config.loopGuards?.startRun({
+            session: { sessionId: String(context.sessionId), sessionKey: String(context.sessionKey), agentId: String(context.agentId ?? '') },
+            workspacePath: context.worktreePath ?? null,
+            subtaskId: context.subtaskId ?? null,
+            generation: context.generation ?? 1,
+          })
+        }
+
         // 2. Contextos longos são enviados antes do comando principal, como no
         // v2. O header é a mensagem que dispara a execução do programador.
         const prompt = normalizePrompt(taskDescription)
@@ -206,6 +238,26 @@ export class WorkerLauncher {
         const waitResult = await waitForCompletion.handler(context, {
           timeoutMs: Math.min(this.config.timeoutMs, remainingMs),
         })
+
+        // Guardrail anti-releitura: se o run foi abortado pelo guard, devolve o
+        // sinal ao consumidor imediatamente — não registra falha de modelo, não
+        // faz nudge na sessão abortada e não consome tentativa da cadeia.
+        const loopAbort = this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
+        if (loopAbort) {
+          context.logger?.warn('[WorkerLauncher] Run interrompido pelo guardrail anti-releitura', {
+            sessionKey: context.sessionKey,
+            motivo: loopAbort.reason,
+            contagem: loopAbort.count,
+            alvo: loopAbort.path ?? loopAbort.fingerprint,
+          })
+          return {
+            success: false,
+            error: loopAbort.message,
+            attempts,
+            loopAbort,
+            ...(model ? { model } : {}),
+          }
+        }
 
         if (!waitResult.success) {
           if (this.config.handoffSessionOnTimeout && /timeout aguardando conclusão/i.test(waitResult.error ?? '')) {

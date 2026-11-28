@@ -778,6 +778,13 @@
       "when": 1795878568164,
       "tag": "0110_geracao_macro_head_autostart",
       "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "5",
+      "when": 1796000000000,
+      "tag": "0111_motor_read_loop_guard",
+      "breakpoints": true
     }
   ]
 }

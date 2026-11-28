@@ -95,7 +95,23 @@ describe('closeDevelopmentSession', () => {
 
     expect(pool.query).toHaveBeenCalledWith(
       expect.stringContaining('runtime_session_id=?'),
-      ['completed', 'development_completed', 901, 'runtime-123', 'dev-gpt-task-901-s901', 'dev-gpt-task-901-s901'],
+      // task-p2-1151: métricas de contexto por COALESCE — sem metrics, os dois
+      // primeiros placeholders recebem NULL e o valor persistido é preservado.
+      ['completed', 'development_completed', null, null, 901, 'runtime-123', 'dev-gpt-task-901-s901', 'dev-gpt-task-901-s901'],
+    )
+  })
+
+  it('persiste tool_result_chars_total e estimated_prompt_tokens_max quando informadas (task-p2-1151)', async () => {
+    const { pool } = makePool()
+    const repository = new MySqlDevelopmentExecutionRepository(pool as never)
+
+    await repository.closeDevelopmentSession(901, 'runtime-123', 'dev-gpt-task-901-s901', true, {
+      toolResultCharsTotal: 182_000, estimatedPromptTokensMax: null,
+    })
+
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining('tool_result_chars_total=COALESCE'),
+      ['completed', 'development_completed', 182_000, null, 901, 'runtime-123', 'dev-gpt-task-901-s901', 'dev-gpt-task-901-s901'],
     )
   })
 })

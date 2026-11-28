@@ -3,6 +3,15 @@ import type { AnalystConsole, AnalystSession } from './ConsoleAnalystRunner.js'
 
 const DEFAULT_STALE_FAILED_GRACE_MS = 60_000
 
+/**
+ * Observador de atividade usado pelo guardrail anti-releitura (ReadLoopGuard).
+ * Estrutural de propósito: este arquivo não importa o módulo de execução para
+ * evitar ciclo analysis↔execution; quem adapta é o start.ts.
+ */
+export interface ConsoleHistoryActivityObserver {
+  onHistory(session: AnalystSession, messages: readonly unknown[]): void
+}
+
 // `timeout` do Console é parada recuperável do run (timeout de execução do
 // Gateway), não falha terminal: a sessão preserva histórico, worktree e
 // contexto, e o caminho correto é o protocolo de continuação na MESMA sessão.
@@ -13,7 +22,11 @@ const stoppedWithoutAnswer = new Set(['timeout'])
 export class ConsoleHttpApi implements AnalystConsole {
   private readonly pendingResponses = new Map<string, { messageIds: Set<string>; sentAt: number }>()
 
-  constructor(private readonly baseUrl: string, private readonly token: string) {}
+  constructor(
+    private readonly baseUrl: string,
+    private readonly token: string,
+    private readonly activityObserver?: ConsoleHistoryActivityObserver,
+  ) {}
 
   async createSession(input: { key: string; agentId: string; model?: string; metadata: Record<string, unknown> }): Promise<AnalystSession> {
     const response = await this.request<{ sessionId?: string; id?: string; key?: string }>('/api/sessions', {
@@ -247,9 +260,15 @@ export class ConsoleHttpApi implements AnalystConsole {
   }
 
   private async history(session: AnalystSession): Promise<{ messages?: ConsoleHistoryMessage[] }> {
-    return this.request<{ messages?: ConsoleHistoryMessage[] }>('/api/chat/history', {
+    const response = await this.request<{ messages?: ConsoleHistoryMessage[] }>('/api/chat/history', {
       method: 'GET', query: { sessionKey: session.sessionKey, agentId: session.agentId, limit: 100 },
     })
+    // Rede de proteção do guardrail anti-releitura: se o SSE caiu, a contagem
+    // continua via polling. Falha do observador jamais pode derrubar o poll.
+    if (this.activityObserver) {
+      try { this.activityObserver.onHistory(session, response.messages ?? []) } catch { /* observador é best-effort */ }
+    }
+    return response
   }
 
   private sessionKey(session: AnalystSession): string {
@@ -327,8 +346,14 @@ export class ConsoleHttpApi implements AnalystConsole {
     }
   }
 
-  /** Interrompe o run ativo antes de permitir nova execução da subtarefa. */
-  async abortSession(session: AnalystSession): Promise<{ aborted: boolean; error?: string }> {
+  /** Interrompe o run ativo antes de permitir nova execução da subtarefa.
+   * `options.reason` fica registrada no motor (diagnóstico de requeue/bloqueio):
+   * o schema do Console para /api/chat/abort é strict (sessionKey/agentId/runId)
+   * e rejeitaria um campo extra no corpo. */
+  async abortSession(session: AnalystSession, options?: { reason?: string }): Promise<{ aborted: boolean; error?: string }> {
+    if (options?.reason) {
+      console.log(`[ConsoleHttpApi] Abort solicitado (motivo no motor: ${options.reason}) para ${session.sessionKey}`)
+    }
     try {
       const result = await this.request<{ aborted?: boolean; ok?: boolean }>('/api/chat/abort', {
         method: 'POST', body: { sessionKey: session.sessionKey, agentId: session.agentId },

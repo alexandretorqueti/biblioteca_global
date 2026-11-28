@@ -14,6 +14,13 @@ export interface WorkerActivity {
   phase: string | null
   startedAt: number | null
   lastHeartbeat: number | null
+  /**
+   * Métricas de contexto do run (task-p2-1151, migration 0111): soma dos chars
+   * dos toolResults observados e maior preflight estimado. null = ainda não
+   * persistido pela sessão ativa (run recém-iniciado ou legado).
+   */
+  toolResultCharsTotal: number | null
+  estimatedPromptTokensMax: number | null
 }
 
 export interface MotorActivityDescription {
@@ -58,6 +65,8 @@ interface PersistedExecution extends RowDataPacket {
   agent_id: string | null
   started_at: Date | string
   heartbeat_at: Date | string
+  tool_result_chars_total: number | string | null
+  estimated_prompt_tokens_max: number | string | null
 }
 
 interface DeployActivityRow extends RowDataPacket {
@@ -73,7 +82,13 @@ function epoch(value: Date | string | number | null | undefined): number | null 
 }
 
 function emptyWorker(role: WorkerRole): WorkerActivity {
-  return { role, active: false, model: null, executionId: null, taskId: null, subtaskId: null, phase: null, startedAt: null, lastHeartbeat: null }
+  return { role, active: false, model: null, executionId: null, taskId: null, subtaskId: null, phase: null, startedAt: null, lastHeartbeat: null, toolResultCharsTotal: null, estimatedPromptTokensMax: null }
+}
+
+function metricNumber(value: number | string | null | undefined): number | null {
+  if (value == null) return null
+  const parsed = typeof value === 'number' ? value : Number(value)
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 export class WorkerActivityService {
@@ -119,6 +134,7 @@ export class WorkerActivityService {
         SELECT e.execution_id, CAST(COALESCE(t.external_id, t.id) AS CHAR) AS task_id,
                e.subtarefa_id, e.phase, COALESCE(ats.model, mas.model, e.model) AS model,
                mas.agent_id AS agent_id,
+               mas.tool_result_chars_total, mas.estimated_prompt_tokens_max,
                e.started_at, e.heartbeat_at
           FROM motor_active_executions e
           INNER JOIN tarefas t ON t.id = e.tarefa_id
@@ -163,11 +179,15 @@ export class WorkerActivityService {
   }
 
   private fromPersisted(execution: PersistedExecution): WorkerActivity {
-    return this.makeWorker(this.roleFor(execution.agent_id ?? undefined, execution.phase, execution.execution_id), execution.execution_id, execution.task_id, execution.subtask_id, execution.phase, execution.model, epoch(execution.started_at), epoch(execution.heartbeat_at))
+    return {
+      ...this.makeWorker(this.roleFor(execution.agent_id ?? undefined, execution.phase, execution.execution_id), execution.execution_id, execution.task_id, execution.subtask_id, execution.phase, execution.model, epoch(execution.started_at), epoch(execution.heartbeat_at)),
+      toolResultCharsTotal: metricNumber(execution.tool_result_chars_total),
+      estimatedPromptTokensMax: metricNumber(execution.estimated_prompt_tokens_max),
+    }
   }
 
   private makeWorker(role: WorkerRole, executionId: string, taskId: string, subtaskId: number | null, phase: string | null, model: string | null, startedAt: number | null, lastHeartbeat: number | null): WorkerActivity {
-    return { role, active: true, model: model?.trim() || null, executionId, taskId, subtaskId, phase, startedAt, lastHeartbeat }
+    return { role, active: true, model: model?.trim() || null, executionId, taskId, subtaskId, phase, startedAt, lastHeartbeat, toolResultCharsTotal: null, estimatedPromptTokensMax: null }
   }
 
   private roleFor(agentId?: string, phase?: string, executionId?: string): WorkerRole {
