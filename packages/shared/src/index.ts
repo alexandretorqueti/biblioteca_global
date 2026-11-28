@@ -342,6 +342,41 @@ export type {
   VitrineCheckoutResposta,
 } from "./vitrine-pedidos"
 
+// Vitrine IA — contrato do gerador de personalidades (macro #10, posição 5/11 — subtarefa 1)
+export {
+  VITRINE_PERSONALIDADE_CONTRATO_VERSAO,
+  VITRINE_PERSONALIDADE_DESCRICAO_MIN,
+  VITRINE_PERSONALIDADE_DESCRICAO_MAX,
+  VITRINE_PERSONALIDADE_NOME_NEGOCIO_MAX,
+  VITRINE_PERSONALIDADE_ARQUIVOS_MAX,
+  VITRINE_PERSONALIDADE_ARQUIVO_MAX_BYTES,
+  VITRINE_PERSONALIDADE_ARQUIVO_NOME_MAX,
+  VITRINE_PERSONALIDADE_CORRELATION_ID_MAX,
+  VITRINE_PERSONALIDADE_REGRAS_MAX,
+  VITRINE_PERSONALIDADE_TRACOS_MAX,
+  VITRINE_PERSONALIDADE_VOCABULARIO_MAX,
+  VITRINE_PERSONALIDADE_CONDICOES_TRANSBORDO_MAX,
+  personalidadeArquivoSchema,
+  personalidadeIdentidadeSchema,
+  personalidadeTomSchema,
+  personalidadeRegraSchema,
+  personalidadeTransbordoSchema,
+  personalidadeRequestV1Schema,
+  personalidadeResponseV1Schema,
+  PersonalidadeContratoError,
+  parsePersonalidadeResponseV1,
+} from "./vitrine-personalidade"
+export type {
+  PersonalidadeArquivo,
+  PersonalidadeIdentidade,
+  PersonalidadeTom,
+  PersonalidadeRegra,
+  PersonalidadeTransbordo,
+  PersonalidadeRequestV1,
+  PersonalidadeResponseV1,
+  PersonalidadeContratoCodigo,
+} from "./vitrine-personalidade"
+
 // Configuração validada do transbordo para atendimento humano.
 export {
   transbordoDestinoTipoSchema,
