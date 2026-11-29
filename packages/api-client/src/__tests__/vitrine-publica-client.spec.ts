@@ -306,3 +306,126 @@ describe("VitrinePublicaClient — criarCheckout", () => {
     })
   })
 })
+
+// ── WhatsApp: pareamento QR e alcance (macro #10, posição 8/11 — subtarefa 2)
+
+const qrRespostaValida = {
+  qr: "data:image/png;base64,iVBORw0KGgo=",
+  expiresAt: "2026-11-29T02:00:00.000Z",
+}
+
+const pollRespostaValida = {
+  statusPareamento: "qr_gerado",
+  qr: qrRespostaValida.qr,
+  expiresAt: qrRespostaValida.expiresAt,
+  alcance: "todos",
+  numerosPermitidos: null,
+}
+
+describe("VitrinePublicaClient — WhatsApp (pareamento e alcance)", () => {
+  it("iniciarPareamentoWhatsapp chama POST .../whatsapp/qr sem token e devolve o contrato", async () => {
+    const request = vi.fn().mockResolvedValue(qrRespostaValida)
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(client.iniciarPareamentoWhatsapp(TOKEN)).resolves.toEqual(qrRespostaValida)
+    expect(request).toHaveBeenCalledWith(
+      "POST",
+      `/vitrine/pedidos/${TOKEN}/whatsapp/qr`,
+      { auth: "none" },
+    )
+  })
+
+  it("iniciarPareamentoWhatsapp rejeita QR fora do contrato (não-data URL)", async () => {
+    const request = vi.fn().mockResolvedValue({ ...qrRespostaValida, qr: "https://x/qr.png" })
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(client.iniciarPareamentoWhatsapp(TOKEN)).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    })
+  })
+
+  it("obterWhatsapp chama GET .../whatsapp sem token e valida strict", async () => {
+    const request = vi.fn().mockResolvedValue(pollRespostaValida)
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(client.obterWhatsapp(TOKEN)).resolves.toEqual(pollRespostaValida)
+    expect(request).toHaveBeenCalledWith(
+      "GET",
+      `/vitrine/pedidos/${TOKEN}/whatsapp`,
+      { auth: "none" },
+    )
+  })
+
+  it("obterWhatsapp rejeita resposta com chave fora do contrato (accountId vazada)", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValue({ ...pollRespostaValida, accountId: "wa-123" })
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(client.obterWhatsapp(TOKEN)).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    })
+  })
+
+  it("definirAlcanceWhatsapp valida o request localmente antes de sair (whitelist vazia)", async () => {
+    const request = vi.fn()
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(
+      client.definirAlcanceWhatsapp(TOKEN, { alcance: "whitelist", numerosPermitidos: [] }),
+    ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" })
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it("definirAlcanceWhatsapp rejeita número fora do E.164 localmente", async () => {
+    const request = vi.fn()
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(
+      client.definirAlcanceWhatsapp(TOKEN, {
+        alcance: "whitelist",
+        numerosPermitidos: ["11999998888"],
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_REQUEST" })
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it("definirAlcanceWhatsapp envia PUT com body do contrato e devolve o estado salvo", async () => {
+    const request = vi.fn().mockResolvedValue({
+      alcance: "whitelist",
+      numerosPermitidos: ["+5511999998888"],
+    })
+    const client = new VitrinePublicaClient({ request } as never)
+
+    const resposta = await client.definirAlcanceWhatsapp(TOKEN, {
+      alcance: "whitelist",
+      numerosPermitidos: ["+5511999998888"],
+    })
+    expect(resposta).toEqual({ alcance: "whitelist", numerosPermitidos: ["+5511999998888"] })
+    expect(request).toHaveBeenCalledWith(
+      "PUT",
+      `/vitrine/pedidos/${TOKEN}/whatsapp/alcance`,
+      {
+        body: { alcance: "whitelist", numerosPermitidos: ["+5511999998888"] },
+        auth: "none",
+      },
+    )
+  })
+
+  it("definirAlcanceWhatsapp propaga 400 do backend e rejeita resposta fora do contrato", async () => {
+    const request = vi
+      .fn()
+      .mockRejectedValue(new ApiClientError(400, "BAD_REQUEST", "Configuração de alcance inválida"))
+    const client = new VitrinePublicaClient({ request } as never)
+
+    await expect(
+      client.definirAlcanceWhatsapp(TOKEN, { alcance: "todos" }),
+    ).rejects.toMatchObject({ status: 400 })
+
+    const request2 = vi.fn().mockResolvedValue({ alcance: "todos" })
+    const client2 = new VitrinePublicaClient({ request: request2 } as never)
+    await expect(client2.definirAlcanceWhatsapp(TOKEN, { alcance: "todos" })).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    })
+  })
+})

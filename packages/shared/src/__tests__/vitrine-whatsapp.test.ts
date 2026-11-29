@@ -60,7 +60,7 @@ describe("vitrine-whatsapp — request de alcance (strict + regras)", () => {
   it("whitelist sem lista → 400 via issue custom", () => {
     const parse = vitrineWhatsappAlcanceRequestSchema.safeParse({ alcance: "whitelist" })
     expect(parse.success).toBe(false)
-    expect(parse.error.issues[0]?.message).toMatch(/whitelist exige/)
+    expect(parse.error?.issues[0]?.message).toMatch(/whitelist exige/)
   })
 
   it("whitelist com lista vazia → rejeita", () => {
@@ -75,7 +75,7 @@ describe("vitrine-whatsapp — request de alcance (strict + regras)", () => {
       numerosPermitidos: ["5511999998888"],
     })
     expect(parse.success).toBe(false)
-    expect(parse.error.issues[0]?.message).toMatch(/E\.164/)
+    expect(parse.error?.issues[0]?.message).toMatch(/E\.164/)
   })
 
   it("todos COM números → rejeita (estado ambíguo não persiste)", () => {
@@ -84,7 +84,7 @@ describe("vitrine-whatsapp — request de alcance (strict + regras)", () => {
       numerosPermitidos: ["+5511999998888"],
     })
     expect(parse.success).toBe(false)
-    expect(parse.error.issues[0]?.message).toMatch(/não usa numerosPermitidos/)
+    expect(parse.error?.issues[0]?.message).toMatch(/não usa numerosPermitidos/)
   })
 
   it("chaves extras/de fluxo são rejeitadas (strict)", () => {

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest"
-import { render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -23,12 +23,27 @@ const estado = vi.hoisted(() => ({
     status: "aguardando_pagamento" as const,
   },
   erroCheckout: null as { status: number; code: string; message: string } | null,
+  // WhatsApp (macro #10, posição 8/11 — subtarefa 2)
+  whatsapp: null as unknown,
+  filaWhatsapp: [] as unknown[],
+  erroWhatsapp: null as { status: number; code: string; message: string } | null,
+  qrResposta: null as unknown,
+  erroQr: null as { status: number; code: string; message: string } | null,
+  alcancesEnviados: [] as unknown[],
+  erroAlcance: null as { status: number; code: string; message: string } | null,
 }))
 
 vi.mock("../../../../apps/web/src/hooks/useApi", () => {
-  let bundle: { http: { request: (method: string, path: string) => Promise<unknown> } } | null =
-    null
-  const request = async (method: string, path: string): Promise<unknown> => {
+  let bundle: {
+    http: {
+      request: (method: string, path: string, opts?: { body?: unknown }) => Promise<unknown>
+    }
+  } | null = null
+  const request = async (
+    method: string,
+    path: string,
+    opts?: { body?: unknown },
+  ): Promise<unknown> => {
     estado.chamadas.push(`${method} ${path}`)
     if (method === "POST" && path.startsWith("/vitrine/pedidos/") && path.endsWith("/checkout")) {
       const token = decodeURIComponent(path.replace("/vitrine/pedidos/", "").replace("/checkout", ""))
@@ -38,6 +53,44 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
         throw new ApiClientError(estado.erroCheckout.status, estado.erroCheckout.code, estado.erroCheckout.message)
       }
       return estado.respostaCheckout
+    }
+    // Superfície WhatsApp do acompanhamento: GET .../whatsapp (poll),
+    // POST .../whatsapp/qr (gerar/regerar) e PUT .../whatsapp/alcance.
+    const rotaWhatsapp = path.match(/^\/vitrine\/pedidos\/([^/]+)\/whatsapp(\/qr|\/alcance)?$/)
+    if (rotaWhatsapp) {
+      const sufixo = rotaWhatsapp[2]
+      if (sufixo === "/qr" && method === "POST") {
+        if (estado.erroQr) {
+          const { ApiClientError } = await import("@biblioteca-global/api-client")
+          throw new ApiClientError(estado.erroQr.status, estado.erroQr.code, estado.erroQr.message)
+        }
+        return estado.qrResposta
+      }
+      if (sufixo === "/alcance" && method === "PUT") {
+        estado.alcancesEnviados.push(opts?.body)
+        if (estado.erroAlcance) {
+          const { ApiClientError } = await import("@biblioteca-global/api-client")
+          throw new ApiClientError(
+            estado.erroAlcance.status,
+            estado.erroAlcance.code,
+            estado.erroAlcance.message,
+          )
+        }
+        const corpo = opts?.body as { alcance: "todos" | "whitelist"; numerosPermitidos?: string[] }
+        return { alcance: corpo.alcance, numerosPermitidos: corpo.numerosPermitidos ?? null }
+      }
+      if (!sufixo && method === "GET") {
+        if (estado.erroWhatsapp) {
+          const { ApiClientError } = await import("@biblioteca-global/api-client")
+          throw new ApiClientError(
+            estado.erroWhatsapp.status,
+            estado.erroWhatsapp.code,
+            estado.erroWhatsapp.message,
+          )
+        }
+        if (estado.filaWhatsapp.length > 0) return estado.filaWhatsapp.shift()
+        return estado.whatsapp
+      }
     }
     if (estado.erro) {
       const { ApiClientError } = await import("@biblioteca-global/api-client")
@@ -68,6 +121,39 @@ const PEDIDO: VitrinePedidoAcompanhamento = {
   ],
 }
 
+// ── Helpers da seção WhatsApp (macro #10, posição 8/11 — subtarefa 2) ──────
+const QR_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+const LINK_ENTREGUE = "https://vitrine.example.com/vitrine-ia/agente/ag-whatsapp-1"
+
+/** Resposta de poll dentro do contrato strict; sobrescreva o que interessar. */
+function pollWhatsapp(
+  parcial: Partial<{
+    statusPareamento: "pendente" | "qr_gerado" | "pareado" | "expirado"
+    qr: string | null
+    expiresAt: string | null
+    alcance: "todos" | "whitelist"
+    numerosPermitidos: string[] | null
+  }> = {},
+) {
+  return {
+    statusPareamento: "pendente" as const,
+    qr: null as string | null,
+    expiresAt: null as string | null,
+    alcance: "todos" as const,
+    numerosPermitidos: null as string[] | null,
+    ...parcial,
+  }
+}
+
+/** Pedido 'entregue' com linkAgente — a condição de exibição da seção. */
+function pedidoEntregue() {
+  estado.resposta = {
+    ...PEDIDO,
+    status: "entregue",
+    linkAgente: LINK_ENTREGUE,
+  }
+}
+
 function renderizar(token = TOKEN) {
   return render(
     <BibliotecaThemeProvider>
@@ -90,6 +176,16 @@ beforeEach(() => {
     status: "aguardando_pagamento" as const,
   }
   estado.erroCheckout = null
+  estado.whatsapp = pollWhatsapp()
+  estado.filaWhatsapp.length = 0
+  estado.erroWhatsapp = null
+  estado.qrResposta = {
+    qr: QR_DATA_URL,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  }
+  estado.erroQr = null
+  estado.alcancesEnviados.length = 0
+  estado.erroAlcance = null
 })
 
 describe("PedidoAcompanhamento — botão de pagamento", () => {
@@ -351,5 +447,240 @@ describe("PedidoAcompanhamento — entregas do status 'entregue' (subtarefa 3)",
     estado.resposta = { ...PEDIDO, status: "pago", linkAgente: LINK }
     renderizar()
     expect(await screen.findByTestId("acompanhamento-erro")).toBeInTheDocument()
+  })
+})
+
+// ── Seção WhatsApp (macro #10, posição 8/11 — subtarefa 2) ─────────────────
+
+describe("PedidoAcompanhamento — seção WhatsApp (pareamento QR e alcance)", () => {
+  const chamadasWhatsappGet = () =>
+    estado.chamadas.filter((c) => c === `GET /vitrine/pedidos/${TOKEN}/whatsapp`).length
+
+  /** Avança o relógio fake drenando microtasks (poll/expiration). */
+  async function avancar(ms: number) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms)
+    })
+  }
+
+  /** Drena o GET de carga inicial antes de interagir com o editor. */
+  async function esperarCargaInicial() {
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    })
+  }
+
+  it("não renderiza a seção sem agente entregue (scriptEmbed isolado)", async () => {
+    estado.resposta = { ...PEDIDO, status: "entregue", scriptEmbed: "<script>x</script>" }
+    renderizar()
+    await screen.findByTestId("bloco-script-embed")
+    expect(screen.queryByTestId("secao-whatsapp")).not.toBeInTheDocument()
+    expect(estado.chamadas.filter((c) => c.includes("/whatsapp"))).toEqual([])
+  })
+
+  it("carga inicial reflete o estado do contrato (chip e radio do alcance)", async () => {
+    pedidoEntregue()
+    estado.whatsapp = pollWhatsapp({
+      statusPareamento: "pareado",
+      alcance: "whitelist",
+      numerosPermitidos: ["+5511999998888"],
+    })
+    renderizar()
+    expect(await screen.findByText("WhatsApp pareado")).toBeInTheDocument()
+    expect(estado.chamadas).toContain(`GET /vitrine/pedidos/${TOKEN}/whatsapp`)
+    expect(screen.getByLabelText("Somente minha lista")).toBeChecked()
+    expect(screen.getByTestId("lista-numeros")).toHaveTextContent("+5511999998888")
+  })
+
+  it("gerar QR: POST, imagem data URL com aviso de validade e chip qr_gerado", async () => {
+    pedidoEntregue()
+    renderizar()
+    await esperarCargaInicial()
+    await userEvent.click(screen.getByTestId("botao-gerar-qr"))
+    const img = await screen.findByTestId("imagem-qr")
+    expect(img).toHaveAttribute("src", QR_DATA_URL)
+    expect(screen.getByTestId("chip-whatsapp")).toHaveTextContent("QR gerado")
+    expect(screen.getByTestId("aviso-validade-qr")).toHaveTextContent("expira em")
+    expect(estado.chamadas).toContain(`POST /vitrine/pedidos/${TOKEN}/whatsapp/qr`)
+  })
+
+  it("poll transiciona para 'pareado' e para no estado terminal", async () => {
+    vi.useFakeTimers()
+    try {
+      pedidoEntregue()
+      estado.whatsapp = pollWhatsapp({
+        statusPareamento: "qr_gerado",
+        qr: QR_DATA_URL,
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      })
+      renderizar()
+      await avancar(0)
+      expect(screen.getByTestId("imagem-qr")).toBeInTheDocument()
+      expect(chamadasWhatsappGet()).toBe(1)
+
+      estado.whatsapp = pollWhatsapp({ statusPareamento: "pareado" })
+      await avancar(3_000)
+      expect(screen.getByTestId("chip-whatsapp")).toHaveTextContent("WhatsApp pareado")
+      expect(screen.queryByTestId("imagem-qr")).not.toBeInTheDocument()
+
+      const aposTerminal = estado.chamadas.length
+      await avancar(60_000)
+      expect(estado.chamadas.length).toBe(aposTerminal)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("expiração local do expiresAt vira 'expirado' sem requisição extra", async () => {
+    vi.useFakeTimers()
+    try {
+      pedidoEntregue()
+      estado.whatsapp = pollWhatsapp({
+        statusPareamento: "qr_gerado",
+        qr: QR_DATA_URL,
+        expiresAt: new Date(Date.now() + 1_000).toISOString(),
+      })
+      renderizar()
+      await avancar(0)
+      expect(screen.getByTestId("imagem-qr")).toBeInTheDocument()
+      const getsAntes = chamadasWhatsappGet()
+
+      await avancar(3_000)
+      expect(screen.getByTestId("chip-whatsapp")).toHaveTextContent("QR expirado")
+      expect(screen.getByTestId("botao-regerar-qr")).toBeInTheDocument()
+      expect(chamadasWhatsappGet()).toBe(getsAntes)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("QR expirado pelo servidor: 'Regerar QR' obtém QR novo e retoma o poll", async () => {
+    pedidoEntregue()
+    estado.whatsapp = pollWhatsapp({ statusPareamento: "expirado" })
+    renderizar()
+    expect(await screen.findByText("QR expirado")).toBeInTheDocument()
+    expect(screen.queryByTestId("botao-gerar-qr")).not.toBeInTheDocument()
+
+    await userEvent.click(screen.getByTestId("botao-regerar-qr"))
+    const img = await screen.findByTestId("imagem-qr")
+    expect(img).toHaveAttribute("src", QR_DATA_URL)
+    expect(screen.getByTestId("chip-whatsapp")).toHaveTextContent("QR gerado")
+    expect(estado.chamadas.filter((c) => c === `POST /vitrine/pedidos/${TOKEN}/whatsapp/qr`)).toHaveLength(1)
+  })
+
+  it("409 na geração (já pareado) mostra o motivo e sincroniza com 'pareado'", async () => {
+    pedidoEntregue()
+    estado.erroQr = {
+      status: 409,
+      code: "CONFLICT",
+      message: "O WhatsApp deste atendente já está pareado — gerar um novo QR desligaria o número ativo.",
+    }
+    renderizar()
+    await esperarCargaInicial()
+    estado.filaWhatsapp = [pollWhatsapp({ statusPareamento: "pareado" })]
+    await userEvent.click(screen.getByTestId("botao-gerar-qr"))
+    expect(await screen.findByTestId("erro-qr")).toHaveTextContent("já está pareado")
+    expect(await screen.findByTestId("chip-whatsapp")).toHaveTextContent("WhatsApp pareado")
+  })
+
+  it("poll fora do contrato vira aviso honesto com nova tentativa", async () => {
+    pedidoEntregue()
+    estado.whatsapp = { statusPareamento: "inalcancavel" }
+    renderizar()
+    expect(await screen.findByTestId("aviso-poll-whatsapp")).toBeInTheDocument()
+
+    estado.whatsapp = pollWhatsapp({ statusPareamento: "pendente" })
+    await userEvent.click(screen.getByTestId("botao-recarregar-whatsapp"))
+    expect(await screen.findByTestId("chip-whatsapp")).toHaveTextContent("Aguardando pareamento")
+    expect(screen.queryByTestId("aviso-poll-whatsapp")).not.toBeInTheDocument()
+  })
+
+  it("whitelist: máscara E.164, remoção e envio do body strict com sucesso", async () => {
+    pedidoEntregue()
+    renderizar()
+    await esperarCargaInicial()
+
+    await userEvent.click(screen.getByLabelText("Somente minha lista"))
+    const campo = screen.getByTestId("campo-numero")
+    await userEvent.type(campo, "11999998888")
+    expect(campo).toHaveValue("+55 (11) 99999-8888")
+    await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
+    await userEvent.type(campo, "21988887777")
+    await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
+    expect(screen.getByTestId("lista-numeros")).toHaveTextContent("+5511999998888")
+    expect(screen.getByTestId("lista-numeros")).toHaveTextContent("+5521988887777")
+
+    // Remove o segundo número pelo ícone de exclusão do chip (svg clicável).
+    const chip = screen.getByTestId("chip-numero-+5521988887777")
+    const iconeRemover = chip.querySelector("svg")
+    expect(iconeRemover).not.toBeNull()
+    fireEvent.click(iconeRemover as Element)
+    await waitFor(() =>
+      expect(screen.queryByTestId("chip-numero-+5521988887777")).not.toBeInTheDocument(),
+    )
+
+    await userEvent.click(screen.getByTestId("botao-salvar-alcance"))
+    await waitFor(() => expect(estado.alcancesEnviados).toHaveLength(1))
+    expect(estado.alcancesEnviados[0]).toEqual({
+      alcance: "whitelist",
+      numerosPermitidos: ["+5511999998888"],
+    })
+    expect(await screen.findByTestId("sucesso-alcance")).toBeInTheDocument()
+  })
+
+  it("whitelist sem números é recusada: erro claro e nenhuma requisição", async () => {
+    pedidoEntregue()
+    renderizar()
+    await esperarCargaInicial()
+
+    await userEvent.click(screen.getByLabelText("Somente minha lista"))
+    await userEvent.click(screen.getByTestId("botao-salvar-alcance"))
+    expect(await screen.findByTestId("erro-alcance")).toHaveTextContent("ao menos um número")
+    expect(estado.alcancesEnviados).toEqual([])
+  })
+
+  it("número inválido não entra na lista", async () => {
+    pedidoEntregue()
+    renderizar()
+    await esperarCargaInicial()
+
+    await userEvent.click(screen.getByLabelText("Somente minha lista"))
+    await userEvent.type(screen.getByTestId("campo-numero"), "12")
+    await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
+    expect(await screen.findByTestId("erro-adicionar-numero")).toHaveTextContent("Número incompleto")
+    expect(screen.queryByTestId("lista-numeros")).not.toBeInTheDocument()
+  })
+
+  it("400 do backend é espelhado com a mensagem do servidor", async () => {
+    pedidoEntregue()
+    estado.erroAlcance = {
+      status: 400,
+      code: "BAD_REQUEST",
+      message: "Configuração de alcance inválida",
+    }
+    renderizar()
+    await esperarCargaInicial()
+
+    await userEvent.click(screen.getByLabelText("Somente minha lista"))
+    await userEvent.type(screen.getByTestId("campo-numero"), "11999998888")
+    await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
+    await userEvent.click(screen.getByTestId("botao-salvar-alcance"))
+    expect(await screen.findByTestId("erro-alcance")).toHaveTextContent(
+      "Configuração de alcance inválida",
+    )
+    expect(estado.alcancesEnviados).toHaveLength(1)
+  })
+
+  it("whitelist duplicada é recusada localmente", async () => {
+    pedidoEntregue()
+    estado.whatsapp = pollWhatsapp({
+      alcance: "whitelist",
+      numerosPermitidos: ["+5511999998888"],
+    })
+    renderizar()
+    await screen.findByTestId("lista-numeros")
+    await userEvent.type(screen.getByTestId("campo-numero"), "11999998888")
+    await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
+    expect(await screen.findByTestId("erro-adicionar-numero")).toHaveTextContent("já está na lista")
   })
 })

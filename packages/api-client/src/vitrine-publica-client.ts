@@ -1,9 +1,12 @@
 /**
- * VitrinePublicaClient (macro #10, posições 2/11 e 3/11 — subtarefas 2 e 3).
+ * VitrinePublicaClient (macro #10, posições 2/11, 3/11 e 8/11 — subtarefas
+ * 2, 3 e a superfície de WhatsApp da subtarefa 2/8).
  *
  * Cliente público da vitrine: consome `GET /api/vitrine/conteudo` e as
  * rotas de pedido (`POST /api/vitrine/pedidos` multipart, criação
- * autoatendida; `GET /api/vitrine/pedidos/:token`, acompanhamento) — todas
+ * autoatendida; `GET /api/vitrine/pedidos/:token`, acompanhamento;
+ * `POST/GET/PUT .../whatsapp[...]`, pareamento QR e alcance — REQ-F-018/
+ * REQ-F-019) — todas
  * `@Public()` da API, SEM token: `auth: "none"`, mesmo precedente de
  * `TenantsChatClient`. A UI nunca faz fetch cru: o transporte passa pelo
  * ApiHttpClient e a resposta é validada contra os contratos Zod-first
@@ -21,11 +24,19 @@ import {
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePublicaConteudoSchema,
+  vitrineWhatsappAlcanceRequestSchema,
+  vitrineWhatsappAlcanceRespostaSchema,
+  vitrineWhatsappPollRespostaSchema,
+  vitrineWhatsappQrRespostaSchema,
   type VitrineCheckoutResposta,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
   type VitrinePedidoDados,
   type VitrinePublicaConteudo,
+  type VitrineWhatsappAlcanceRequest,
+  type VitrineWhatsappAlcanceResposta,
+  type VitrineWhatsappPollResposta,
+  type VitrineWhatsappQrResposta,
 } from "@biblioteca-global/shared"
 import { ApiClientError } from "./errors"
 import type { ApiHttpClient } from "./http"
@@ -141,6 +152,95 @@ export class VitrinePublicaClient {
         500,
         "INVALID_RESPONSE",
         "Resposta inválida na criação do checkout da vitrine",
+        resultado.error.issues,
+      )
+    }
+    return resultado.data
+  }
+
+  // ── WhatsApp: pareamento QR e alcance (macro #10, posição 8/11 — subtarefa 2)
+
+  /**
+   * Gera (ou regera, após expiração) o QR de pareamento do WhatsApp do
+   * atendente (POST, auth "none"). Resposta validada contra
+   * `vitrineWhatsappQrRespostaSchema` — QR fora do formato data URL vira
+   * `ApiClientError` INVALID_RESPONSE. 409 (já pareado) e 502 (gateway)
+   * chegam como `ApiClientError` com a mensagem clara do servidor.
+   */
+  async iniciarPareamentoWhatsapp(
+    token: string,
+  ): Promise<VitrineWhatsappQrResposta> {
+    const dados = await this.http.request<unknown>(
+      "POST",
+      `/vitrine/pedidos/${encodeURIComponent(token)}/whatsapp/qr`,
+      { auth: "none" },
+    )
+    const resultado = vitrineWhatsappQrRespostaSchema.safeParse(dados)
+    if (!resultado.success) {
+      throw new ApiClientError(
+        500,
+        "INVALID_RESPONSE",
+        "Resposta inválida na geração do QR do WhatsApp",
+        resultado.error.issues,
+      )
+    }
+    return resultado.data
+  }
+
+  /**
+   * Poll não-bloqueante do estado de pareamento (GET, auth "none") —
+   * pendente → qr_gerado → pareado|expirado, com alcance efetivo no mesmo
+   * payload (`vitrineWhatsappPollRespostaSchema` strict).
+   */
+  async obterWhatsapp(token: string): Promise<VitrineWhatsappPollResposta> {
+    const dados = await this.http.request<unknown>(
+      "GET",
+      `/vitrine/pedidos/${encodeURIComponent(token)}/whatsapp`,
+      { auth: "none" },
+    )
+    const resultado = vitrineWhatsappPollRespostaSchema.safeParse(dados)
+    if (!resultado.success) {
+      throw new ApiClientError(
+        500,
+        "INVALID_RESPONSE",
+        "Resposta inválida na consulta do WhatsApp da vitrine",
+        resultado.error.issues,
+      )
+    }
+    return resultado.data
+  }
+
+  /**
+   * Define o alcance do atendente (PUT, auth "none"). O request é validado
+   * localmente por `vitrineWhatsappAlcanceRequestSchema` ANTES de sair
+   * (whitelist sem números nunca vira requisição); a resposta strict
+   * devolve o estado efetivamente gravado e propagado ao agente. Erros 400
+   * do backend chegam como `ApiClientError` com a mensagem do servidor.
+   */
+  async definirAlcanceWhatsapp(
+    token: string,
+    corpo: VitrineWhatsappAlcanceRequest,
+  ): Promise<VitrineWhatsappAlcanceResposta> {
+    const request = vitrineWhatsappAlcanceRequestSchema.safeParse(corpo)
+    if (!request.success) {
+      throw new ApiClientError(
+        400,
+        "INVALID_REQUEST",
+        request.error.issues[0]?.message ?? "Configuração de alcance inválida",
+        request.error.issues,
+      )
+    }
+    const dados = await this.http.request<unknown>(
+      "PUT",
+      `/vitrine/pedidos/${encodeURIComponent(token)}/whatsapp/alcance`,
+      { body: request.data, auth: "none" },
+    )
+    const resultado = vitrineWhatsappAlcanceRespostaSchema.safeParse(dados)
+    if (!resultado.success) {
+      throw new ApiClientError(
+        500,
+        "INVALID_RESPONSE",
+        "Resposta inválida ao definir o alcance do WhatsApp",
         resultado.error.issues,
       )
     }
