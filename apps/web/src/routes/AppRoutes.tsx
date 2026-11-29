@@ -4,8 +4,9 @@
  * Fluxo: /login → (autenticado) → /select (quando >1 projeto) → /app
  * (sistema do projeto). Rotas protegidas com fallback para login.
  */
-import type { ReactNode } from "react"
-import { Navigate, Route, Routes } from "react-router-dom"
+import { useEffect, type ReactNode } from "react"
+import { Navigate, Route, Routes, useLocation } from "react-router-dom"
+import { resolvePageMeta, aplicarPageMeta } from "../lib/pageMeta"
 import { useAuth } from "../auth/AuthContext"
 import LoginScreen from "../screens/LoginScreen"
 import ProjectSelectScreen from "../screens/ProjectSelectScreen"
@@ -17,6 +18,21 @@ import PedidoAcompanhamentoScreen from "../../../../projects/vitrine-ia-loja-de-
 import AgentePublicaScreen from "../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/screens/AgentePublica"
 import { RequireAuth, RequireProject } from "./RequireAuth"
 import PainelTenantScreen from "../screens/PainelTenantScreen"
+
+/**
+ * Meta por rota da Vitrine IA (SEO + compartilhamento social): aplica
+ * title próprio, meta description e og:/twitter: no <head> das 4 rotas
+ * públicas /vitrine-ia* (helper `pageMeta` — copy constante do projeto,
+ * sem dependência da API de conteúdo). Rotas fora da vitrine não tocam
+ * no <head> (title da plataforma preservado — sem regressão).
+ */
+function VitrineMeta() {
+  const { pathname } = useLocation()
+  useEffect(() => {
+    aplicarPageMeta(resolvePageMeta(pathname), document)
+  }, [pathname])
+  return null
+}
 
 /** Raiz: autenticado + sem projeto → seleção; com projeto → sistema. */
 function RootRedirect(): ReactNode {
@@ -39,15 +55,47 @@ export function AppRoutes(): ReactNode {
       />
       <Route path="/politica-privacidade" element={<PoliticaPrivacidadeScreen />} />
       {/* Página pública da Vitrine IA (macro #10) — conteúdo via endpoint público, sem auth */}
-      <Route path="/vitrine-ia" element={<VitrinePublicaScreen />} />
+      <Route
+        path="/vitrine-ia"
+        element={
+          <>
+            <VitrineMeta />
+            <VitrinePublicaScreen />
+          </>
+        }
+      />
       {/* Autoatendimento (macro #10, subtarefa 3): formulário de compra e
           acompanhamento por token — ambos públicos, transporte via
           VitrinePublicaClient (auth "none"). */}
-      <Route path="/vitrine-ia/pedido" element={<PedidoCompraScreen />} />
-      <Route path="/vitrine-ia/pedido/:token" element={<PedidoAcompanhamentoScreen />} />
+      <Route
+        path="/vitrine-ia/pedido"
+        element={
+          <>
+            <VitrineMeta />
+            <PedidoCompraScreen />
+          </>
+        }
+      />
+      <Route
+        path="/vitrine-ia/pedido/:token"
+        element={
+          <>
+            <VitrineMeta />
+            <PedidoAcompanhamentoScreen />
+          </>
+        }
+      />
       {/* Link definitivo do agente provisionado (macro #10, subtarefa 3):
           chat público com o agentId da rota — sem auth, sem projeto. */}
-      <Route path="/vitrine-ia/agente/:agenteId" element={<AgentePublicaScreen />} />
+      <Route
+        path="/vitrine-ia/agente/:agenteId"
+        element={
+          <>
+            <VitrineMeta />
+            <AgentePublicaScreen />
+          </>
+        }
+      />
 
       {/* Raiz */}
       <Route path="/" element={<RootRedirect />} />
