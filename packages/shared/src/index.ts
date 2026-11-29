@@ -112,6 +112,12 @@ export {
   dadosExportResponseSchema,
   retificacaoRequestSchema,
   exclusaoResponseSchema,
+  pedidoDadosExportSchema,
+  pedidoDocumentoExportSchema,
+  pedidoAgenteExportSchema,
+  pedidoRetificacaoRequestSchema,
+  pedidoRetificacaoRespostaSchema,
+  pedidoExclusaoResponseSchema,
 } from "./lgpd"
 export type {
   ConsentimentoRequest,
@@ -123,6 +129,12 @@ export type {
   DadosExportResponse,
   RetificacaoRequest,
   ExclusaoResponse,
+  PedidoDadosExport,
+  PedidoDocumentoExport,
+  PedidoAgenteExport,
+  PedidoRetificacaoRequest,
+  PedidoRetificacaoResposta,
+  PedidoExclusaoResponse,
 } from "./lgpd"
 
 // Entidades do core
