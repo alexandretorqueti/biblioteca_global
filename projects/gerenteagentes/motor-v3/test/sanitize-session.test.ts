@@ -12,12 +12,14 @@ function fakePool(options: {
   taskRow?: Record<string, unknown> | null
   blockerRows?: Record<string, unknown>[]
   eventRows?: Record<string, unknown>[]
+  sessionRows?: Record<string, unknown>[]
   transactionFail?: boolean
 } = {}) {
   const {
     taskRow = { id: 873, external_id: 'task-p2-873', paused_at: '2026-09-20 10:00:00', terminal_status: '', analysis_execution_id: 'exec-1' },
     blockerRows = [],
     eventRows = [],
+    sessionRows = [],
     transactionFail = false,
   } = options
 
@@ -59,6 +61,10 @@ function fakePool(options: {
       // SELECT de eventos
       if (normalized.startsWith('SELECT evento, created_at FROM tarefa_eventos')) {
         return [eventRows]
+      }
+      // SELECT das sessões persistidas da tarefa (b3587)
+      if (normalized.startsWith('SELECT DISTINCT s.session_key')) {
+        return [sessionRows]
       }
       return [{ affectedRows: 0 }]
     }),
@@ -210,26 +216,73 @@ describe('SanitizeSessionService', () => {
     })
   })
 
-  describe('arquivamento de sessao Console', () => {
-    it('chama archiveSession e reporta sessionsArchived: 1 quando bem-sucedido', async () => {
+  describe('arquivamento de sessoes Console', () => {
+    it('arquiva as keys reais da tarefa (motor_agent_sessions) e conta sucessos', async () => {
       const { pool } = fakePool({
         taskRow: { id: 100, external_id: 'task-p1-100', paused_at: null, terminal_status: '', analysis_execution_id: null },
         blockerRows: [],
         eventRows: [],
+        sessionRows: [
+          { session_key: 'agent:test:dev-m1-task-p1-100-s1' },
+          { session_key: 'agent:test:dev-m2-task-p1-100-s2' },
+        ],
       })
       const archiver = fakeArchiver(true)
       const service = new SanitizeSessionService(pool, archiver)
 
       const result = await service.execute('task-p1-100')
 
-      expect(archiver.calls).toEqual(['task-p1-100'])
+      // b3587: a key arquivada é a da sessão persistida, nunca o external_id
+      expect(archiver.calls).toEqual(['agent:test:dev-m1-task-p1-100-s1', 'agent:test:dev-m2-task-p1-100-s2'])
+      expect(result.sessionsArchived).toBe(2)
+    })
+
+    it('sem sessoes persistidas nao arquiva nada', async () => {
+      const { pool } = fakePool({
+        taskRow: { id: 100, external_id: 'task-p1-100', paused_at: null, terminal_status: '', analysis_execution_id: null },
+        sessionRows: [],
+      })
+      const archiver = fakeArchiver(true)
+      const service = new SanitizeSessionService(pool, archiver)
+
+      const result = await service.execute('task-p1-100')
+
+      expect(archiver.calls).toEqual([])
+      expect(result.sessionsArchived).toBe(0)
+      expect(result.ok).toBe(true)
+    })
+
+    it('falha de arquivamento de uma key nao impede as demais', async () => {
+      const { pool } = fakePool({
+        taskRow: { id: 100, external_id: 'task-p1-100', paused_at: null, terminal_status: '', analysis_execution_id: null },
+        sessionRows: [
+          { session_key: 'agent:test:dev-m1-task-p1-100-s1' },
+          { session_key: 'agent:test:dev-m2-task-p1-100-s2' },
+        ],
+      })
+      const calls: string[] = []
+      const archiver: ConsoleArchiver & { calls: string[] } = {
+        calls,
+        archiveSession: vi.fn(async (key: string) => {
+          calls.push(key)
+          if (key.endsWith('-s1')) throw new Error('Console HTTP 404')
+          return { archived: true }
+        }),
+      }
+      const service = new SanitizeSessionService(pool, archiver)
+
+      const result = await service.execute('task-p1-100')
+
+      expect(calls).toHaveLength(2)
       expect(result.sessionsArchived).toBe(1)
+      expect(result.ok).toBe(true)
     })
 
     it('erro de arquivamento nao derruba o fluxo', async () => {
       const { pool } = fakePool({
         taskRow: { id: 873, external_id: 'task-p2-873', paused_at: null, terminal_status: '', analysis_execution_id: null },
         blockerRows: [{ id: 42 }],
+        sessionRows: [{ session_key: 'agent:test:dev-m1-task-p2-873-s1' }],
       })
       const archiver: ConsoleArchiver = {
         archiveSession: vi.fn(async () => { throw new Error('Console unreachable') }),

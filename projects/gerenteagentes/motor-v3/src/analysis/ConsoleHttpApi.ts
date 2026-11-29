@@ -331,16 +331,25 @@ export class ConsoleHttpApi implements AnalystConsole {
   }
 
   /**
-   * Arquiva a sessão no Console (best-effort). Falha não derruba o chamador —
-   * o sanitize-session prossegue mesmo sem arquivamento remoto.
+   * Arquiva e apaga o transcript da sessão no Console (best-effort). Falha não
+   * derruba o chamador — o sanitize-session prossegue mesmo sem arquivamento
+   * remoto.
+   *
+   * 2026-11-29 (bloqueio 3587): o Console NÃO expõe POST /api/sessions/archive
+   * — a rota inexistente devolvia 404 engolido pelo catch e o sanitize nunca
+   * arquivava sessão alguma; sessões DEV contaminadas (auto-compaction
+   * irrecuperável) eram reutilizadas no re-dispatch e morriam em segundos
+   * (família b3581/b3582/b3586/b3587). A rota real é DELETE /api/sessions
+   * com body `{key}` (DeleteSessionRequestSchema), que arquiva a linha,
+   * move o transcript para `.deleted.<ts>` e libera a key para sessão nova.
    */
   async archiveSession(sessionKey: string): Promise<{ archived: boolean; error?: string }> {
     try {
-      await this.request('/api/sessions/archive', {
-        method: 'POST',
+      const response = await this.request<{ ok?: boolean; deleted?: boolean }>('/api/sessions', {
+        method: 'DELETE',
         body: { key: sessionKey },
       })
-      return { archived: true }
+      return { archived: response.deleted === true || response.ok === true }
     } catch (error) {
       return { archived: false, error: error instanceof Error ? error.message : String(error) }
     }
@@ -377,7 +386,7 @@ export class ConsoleHttpApi implements AnalystConsole {
     }
   }
 
-  private async request<T = unknown>(path: string, options: { method: 'GET' | 'POST'; body?: Record<string, unknown>; query?: Record<string, string | number> }): Promise<T> {
+  private async request<T = unknown>(path: string, options: { method: 'GET' | 'POST' | 'DELETE'; body?: Record<string, unknown>; query?: Record<string, string | number> }): Promise<T> {
     const url = new URL(path, this.baseUrl.endsWith('/') ? this.baseUrl : `${this.baseUrl}/`)
     for (const [key, value] of Object.entries(options.query ?? {})) url.searchParams.set(key, String(value))
     const response = await fetch(url, {

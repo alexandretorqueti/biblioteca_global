@@ -553,5 +553,42 @@ describe('ConsoleHttpApi', () => {
     expect(status.isFailed).toBe(true)
     expect(status.isComplete).toBe(false)
   })
+
+  describe('archiveSession (b3587: DELETE /api/sessions — rota real do Console)', () => {
+    it('envia DELETE com {key} e reporta archived quando deletado', async () => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ ok: true, key: 'agent:a:dev-x', deleted: true, archived: ['/s/x.jsonl.deleted.1'] }))
+      vi.stubGlobal('fetch', fetchMock)
+      const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+      const result = await api.archiveSession('agent:a:dev-x')
+
+      expect(result.archived).toBe(true)
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+      expect(String(url)).toBe('http://console.local/api/sessions')
+      expect(init.method).toBe('DELETE')
+      expect(JSON.parse(String(init.body))).toEqual({ key: 'agent:a:dev-x' })
+      expect((init.headers as Record<string, string>).authorization).toBe('Bearer token-de-teste')
+    })
+
+    it('404 do Console vira archived:false com erro, sem lancar', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('{"error":{"code":"NOT_FOUND","message":"Session not found"}}', { status: 404, headers: { 'content-type': 'application/json' } })))
+      const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+      const result = await api.archiveSession('agent:a:nao-existe')
+
+      expect(result.archived).toBe(false)
+      expect(result.error).toContain('404')
+    })
+
+    it('falha de rede vira archived:false com erro, sem lancar', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValueOnce(new Error('ECONNREFUSED')))
+      const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+      const result = await api.archiveSession('agent:a:dev-y')
+
+      expect(result.archived).toBe(false)
+      expect(result.error).toContain('ECONNREFUSED')
+    })
+  })
 })
 // @vitest-environment node

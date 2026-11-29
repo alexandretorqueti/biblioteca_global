@@ -1,4 +1,4 @@
-import type { Pool, Connection } from 'mysql2/promise'
+import type { Pool, Connection, RowDataPacket } from 'mysql2/promise'
 
 export interface SanitizeSessionResult {
   ok: boolean
@@ -54,14 +54,24 @@ export class SanitizeSessionService {
     // 2. Detecta bloqueio por análise
     const analysisBlocked = await this.detectAnalysisBlock(numericTaskId, task)
 
-    // 3. Arquivamento de sessão no Console (best-effort, fora da transação)
+    // 3. Arquivamento de sessões no Console (best-effort, fora da transação)
+    // b3587: antes passava o `external_id` como key (nunca casava com uma
+    // sessão do Console) e o POST /api/sessions/archive não existe na API
+    // pública — o sanitize arquivava zero sessões em silêncio e sessões DEV
+    // contaminadas (auto-compaction irrecuperável) eram reutilizadas no
+    // re-dispatch (família b3581/b3582/b3586/b3587). Agora resolve as keys
+    // persistidas da tarefa (motor_agent_sessions via subtarefas), exceto
+    // `active` — nunca derruba um run que ainda está de fato em execução.
     let sessionsArchived = 0
     if (this.consoleArchiver) {
-      try {
-        const result = await this.consoleArchiver.archiveSession(task.external_id)
-        if (result.archived) sessionsArchived = 1
-      } catch {
-        // best-effort: erro de arquivamento não derruba o fluxo
+      const keys = await this.listTaskSessionKeys(numericTaskId)
+      for (const key of keys) {
+        try {
+          const result = await this.consoleArchiver.archiveSession(key)
+          if (result.archived) sessionsArchived += 1
+        } catch {
+          // best-effort: erro de arquivamento não derruba o fluxo
+        }
       }
     }
 
@@ -106,6 +116,24 @@ export class SanitizeSessionService {
       throw error
     } finally {
       connection.release()
+    }
+  }
+
+  private async listTaskSessionKeys(numericTaskId: number): Promise<string[]> {
+    try {
+      const [rows] = await this.pool.query<(RowDataPacket & { session_key: string | null })[]>(
+        `SELECT DISTINCT s.session_key
+           FROM motor_agent_sessions s
+           JOIN subtarefas st ON st.id = s.subtarefa_id
+          WHERE st.tarefa_id = ?
+            AND s.status <> 'active'
+            AND s.session_key IS NOT NULL`,
+        [numericTaskId],
+      )
+      return rows.map((row) => row.session_key).filter((key): key is string => Boolean(key && key.trim()))
+    } catch {
+      // base de sessões indisponível: sanitize continua best-effort sem arquivar
+      return []
     }
   }
 
