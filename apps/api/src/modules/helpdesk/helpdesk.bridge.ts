@@ -42,11 +42,30 @@ export const HELPDESK_AGENT_INSTRUCTIONS = [
 /** Marcador literal do BFF para turnos sem saída textual. */
 export const RESPOSTA_INVALIDA = "(no output)"
 
-/** true quando o texto é vazio ou o marcador literal "(no output)" — nunca pode virar resposta do agente. */
+/**
+ * Marcadores de falência de turno projetados pelo OpenClaw gateway como
+ * mensagem `assistant` quando o run morre antes de produzir resposta.
+ * Origem: `src/gateway/chat-display-projection.ts`
+ * (`GATEWAY_ASSISTANT_ERROR_FALLBACK_TEXT`) e `src/agents/stream-message-shared.ts`
+ * (`STREAM_ERROR_FALLBACK_TEXT`).
+ */
+export const MARCADOR_FALHA_GATEWAY = "The agent run failed before producing a reply."
+export const MARCADOR_FALHA_STREAM = "[assistant turn failed before producing content]"
+
+/**
+ * true quando o texto é vazio, o marcador literal "(no output)" ou um dos
+ * marcadores de falência de turno do gateway — nunca pode virar resposta do
+ * agente (mantém o turno em processing e delega a espera ao reconciler).
+ */
 export function ehRespostaInvalida(texto: unknown): boolean {
   if (typeof texto !== "string") return true
   const t = texto.trim()
-  return t.length === 0 || t === RESPOSTA_INVALIDA
+  return (
+    t.length === 0 ||
+    t === RESPOSTA_INVALIDA ||
+    t === MARCADOR_FALHA_GATEWAY ||
+    t === MARCADOR_FALHA_STREAM
+  )
 }
 
 /** Mensagens do console com identidade e role FIEL (sem remapeio de role desconhecido). */
