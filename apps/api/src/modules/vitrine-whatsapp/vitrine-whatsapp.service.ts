@@ -1,0 +1,551 @@
+/**
+ * VitrineWhatsappService — pareamento QR e alcance do WhatsApp do agente
+ * (Vitrine IA — macro #10, posição 8/11 — subtarefa 1). REQ-F-018,
+ * REQ-F-019, REQ-I-004, REQ-D-009.
+ *
+ * Superfície pública por token de acompanhamento (mesma resolução
+ * server-side de `vitrine-publica`: slug fixo → core → factory; o payload
+ * NUNCA fornece db/token de projeto):
+ * - `gerarQr(token)`: garante a linha idempotente de `configuracoes_whatsapp`
+ *   (unique `agente_id`), chama `login/start` no gateway com accountId
+ *   estável derivada do `openclaw_agente_id` (um número por agente —
+ *   multi-número fora do escopo) e persiste `status_pareamento='qr_gerado'`
+ *   + `ultimo_qr_gerado_em`. Re-executável após 'expirado' (regeração);
+ *   'pareado' não re-gera (409 — não se desfaz um pareamento ativo por QR).
+ * - `consultar(token)`: poll NÃO-bloqueante via `status()` do gateway
+ *   (nunca `login/wait`): conectada → transiciona a 'pareado' e faz
+ *   `provision(accountId→openclaw_agente_id, nome)`; expiração ultrapassada
+ *   → 'expirado'; senão mantém 'qr_gerado' e devolve o QR enquanto válido
+ *   em cache EFÊMERO de memória (a tabela-fonte não tem coluna para a
+ *   string do QR e não ganha uma). Gateway fora do ar não quebra o poll:
+ *   devolve o estado persistido (degradação logada, sem efeito no banco).
+ * - `definirAlcance(token, corpo)`: valida o request strict
+ *   (whitelist exige E.164 não vazio; 'todos' não usa lista), propaga o
+ *   bloco ao TOOLS.md do agente via OpenClaw Console (PUT files, aditivo
+ *   por arquivo — os 5 contextos do provisionamento permanecem) e SOMENTE
+ *   então persiste. Falha de propagação → nada gravado, 502 claro.
+ * - `propagarAlcancePorConfig(db, linha)`: hook pós-escrita do CRUD do
+ *   painel (REQ-D-009) — mesma regra de validação (`validarAlcanceWhatsapp`)
+ *   e mesma propagação do endpoint público, com o db da escrita em mãos
+ *   (transições de fluxo seguem bloqueadas pela barreira
+ *   `CAMPOS_DE_FLUXO_POR_TABELA`).
+ *
+ * Máquina de estados (espelho do enum de `schema.ts`):
+ *   pendente → qr_gerado → pareado | expirado; expirado → qr_gerado
+ *   (regeração via POST); pareado é terminal neste escopo.
+ */
+import {
+  BadGatewayException,
+  BadRequestException,
+  ConflictException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from "@nestjs/common"
+import { and, eq } from "drizzle-orm"
+import {
+  validarAlcanceWhatsapp,
+  vitrineWhatsappAlcanceRequestSchema,
+  vitrineWhatsappAlcanceRespostaSchema,
+  vitrineWhatsappPollRespostaSchema,
+  vitrineWhatsappQrRespostaSchema,
+  isVitrineTokenAcompanhamento,
+  normalizarListaNumeros,
+  whatsappGatewayStatusResponseSchema,
+  whatsappLoginStartResponseSchema,
+  whatsappProvisionRequestSchema,
+  type VitrineWhatsappAlcance,
+  type VitrineWhatsappAlcanceResposta,
+  type VitrineWhatsappPollResposta,
+  type VitrineWhatsappQrResposta,
+  type VitrineWhatsappStatusPareamento,
+} from "@biblioteca-global/shared"
+import {
+  agentesProvisionados,
+  configuracoesWhatsapp,
+  pedidos,
+} from "../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
+import type { ProjetoDb } from "../crud/project-db.factory"
+import { VitrinePublicaService } from "../vitrine-publica/vitrine-publica.service"
+import { VitrineProvisionamentoService } from "../vitrine-provisionamento/provisionamento.service"
+import {
+  WHATSAPP_VITRINE_TRANSPORTE,
+  type WhatsappVitrineTransporte,
+} from "./whatsapp.tipos"
+import { ARQUIVO_TOOLS, comporToolsWhatsapp } from "./tools-whatsapp"
+
+/**
+ * Validade do QR quando o `expiresAt` do gateway não está mais em cache
+ * (restart do processo): `ultimo_qr_gerado_em` + este prazo determina
+ * 'expirado'. Conservador (2 min) — o gateway costuma anunciar ~60s.
+ */
+export const VITRINE_WHATSAPP_QR_TTL_FALLBACK_MS = 120_000
+
+/** Fallback de displayName do provisionamento quando `nome` é nulo. */
+function displayNameDoAgente(agente: { id: number; nome: string | null }): string {
+  const nome = (agente.nome ?? "").trim()
+  return (nome || `Atendente ${agente.id}`).slice(0, 150)
+}
+
+/** accountId estável derivada do id OpenClaw (1..100 chars, sem multi-número). */
+export function derivarAccountIdWhatsapp(openclawAgenteId: string): string {
+  const saneado = openclawAgenteId
+    .trim()
+    .replace(/[^A-Za-z0-9_-]/g, "-")
+    .slice(0, 88)
+  return `vitrine-${saneado}`
+}
+
+interface AgenteContexto {
+  id: number
+  openclawAgenteId: string | null
+  nome: string | null
+}
+
+interface LinhaConfig {
+  id: number
+  statusPareamento: VitrineWhatsappStatusPareamento
+  alcance: VitrineWhatsappAlcance
+  numerosPermitidos: unknown
+  ultimoQrGeradoEm: Date | string | null
+}
+
+/** Cache efêmero do QR em memória (chave = configuracoes_whatsapp.id). */
+interface CacheQr {
+  qr: string
+  expiresAt: string
+  validaAteMs: number
+}
+
+@Injectable()
+export class VitrineWhatsappService {
+  private readonly logger = new Logger(VitrineWhatsappService.name)
+  /** A string do QR NÃO vai para o banco — só existe aqui enquanto válida. */
+  private readonly cacheQr = new Map<number, CacheQr>()
+
+  constructor(
+    @Inject(VitrinePublicaService) private readonly vitrine: VitrinePublicaService,
+    @Inject(VitrineProvisionamentoService) private readonly consoleBridge: VitrineProvisionamentoService,
+    @Inject(WHATSAPP_VITRINE_TRANSPORTE) private readonly transporte: WhatsappVitrineTransporte,
+  ) {}
+
+  // ==========================================================================
+  // POST .../whatsapp/qr — gerar/regerar QR
+  // ==========================================================================
+
+  async gerarQr(token: string): Promise<VitrineWhatsappQrResposta> {
+    const db = await this.abrirDb(token)
+    const agente = await this.resolverAgente(db, token)
+    const config = await this.garantirConfig(db, agente.id)
+
+    if (config.statusPareamento === "pareado") {
+      throw new ConflictException(
+        "O WhatsApp deste atendente já está pareado — gerar um novo QR desligaria o número ativo. " +
+          "Remova o vínculo pelo time da Global antes de parear outro número.",
+      )
+    }
+    const openclawAgenteId = this.exigirOpenclawId(agente)
+    const accountId = derivarAccountIdWhatsapp(openclawAgenteId)
+
+    const bruto = await this.chamarGateway(
+      () => this.transporte.loginStart(accountId),
+      "gerar o QR de pareamento",
+    )
+    const parse = whatsappLoginStartResponseSchema.safeParse(bruto)
+    if (!parse.success) {
+      throw new BadGatewayException(
+        "Gateway WhatsApp respondeu um QR fora do contrato (qr/expiresAt). Tente novamente.",
+      )
+    }
+    const { qr, expiresAt } = parse.data
+
+    await db
+      .update(configuracoesWhatsapp)
+      .set({ statusPareamento: "qr_gerado", ultimoQrGeradoEm: new Date() })
+      .where(and(eq(configuracoesWhatsapp.id, config.id), eq(configuracoesWhatsapp.agenteId, agente.id)))
+
+    this.cacheQr.set(config.id, { qr, expiresAt, validaAteMs: Date.parse(expiresAt) })
+    this.logger.log(`QR de pareamento gerado para agente ${agente.id} (conta ${accountId})`)
+    return vitrineWhatsappQrRespostaSchema.parse({ qr, expiresAt })
+  }
+
+  // ==========================================================================
+  // GET .../whatsapp — poll não-bloqueante (status() do gateway)
+  // ==========================================================================
+
+  async consultar(token: string): Promise<VitrineWhatsappPollResposta> {
+    const db = await this.abrirDb(token)
+    const agente = await this.resolverAgente(db, token)
+    const config = await this.lerConfig(db, agente.id)
+    // Sem linha de configuração: nada foi gerado ainda — estado inicial.
+    if (!config) {
+      return vitrineWhatsappPollRespostaSchema.parse({
+        statusPareamento: "pendente",
+        qr: null,
+        expiresAt: null,
+        alcance: "todos",
+        numerosPermitidos: null,
+      })
+    }
+
+    const cacheBruta = this.cacheQr.get(config.id)
+    const agoraMs = Date.now()
+    const cacheValida =
+      cacheBruta && Number.isFinite(cacheBruta.validaAteMs) && agoraMs <= cacheBruta.validaAteMs
+        ? cacheBruta
+        : null
+    let status: VitrineWhatsappStatusPareamento = config.statusPareamento
+
+    if (status !== "pareado") {
+      const conectada = await this.verificarConexao(agente)
+      if (conectada) {
+        // Pareamento confirmado pelo gateway: provisiona o vínculo ANTES de
+        // persistir 'pareado' (falha de provisionamento mantém 'qr_gerado' e
+        // o poll seguinte tenta de novo — nada é gravado sem efeito completo).
+        if (await this.provisionarVinculo(agente)) {
+          await db
+            .update(configuracoesWhatsapp)
+            .set({ statusPareamento: "pareado" })
+            .where(and(eq(configuracoesWhatsapp.id, config.id), eq(configuracoesWhatsapp.agenteId, agente.id)))
+          this.cacheQr.delete(config.id)
+          status = "pareado"
+        }
+      } else if (status === "qr_gerado") {
+        // "expired/failed → expirado" é temporal aqui: o status() do gateway
+        // só reporta conexão; a expiração do QR é o prazo ANUNCIADO na
+        // geração (cache — mesmo vencido, é a evidência), ou, após restart
+        // sem cache, `ultimo_qr_gerado_em` + TTL conservador.
+        const expiraEmMs = cacheBruta?.validaAteMs ?? this.prazoExpiracaoFallback(config)
+        if (expiraEmMs !== null && agoraMs > expiraEmMs) {
+          await db
+            .update(configuracoesWhatsapp)
+            .set({ statusPareamento: "expirado" })
+            .where(and(eq(configuracoesWhatsapp.id, config.id), eq(configuracoesWhatsapp.agenteId, agente.id)))
+          this.cacheQr.delete(config.id)
+          status = "expirado"
+        }
+      }
+    }
+
+    return vitrineWhatsappPollRespostaSchema.parse({
+      statusPareamento: status,
+      qr: status === "qr_gerado" ? cacheValida?.qr ?? null : null,
+      expiresAt: status === "qr_gerado" ? cacheValida?.expiresAt ?? null : null,
+      alcance: config.alcance,
+      numerosPermitidos: normalizarListaNumeros(config.numerosPermitidos) ?? null,
+    })
+  }
+
+  // ==========================================================================
+  // PUT .../whatsapp/alcance — validar → propagar → persistir
+  // ==========================================================================
+
+  async definirAlcance(token: string, corpo: unknown): Promise<VitrineWhatsappAlcanceResposta> {
+    if (!isVitrineTokenAcompanhamento(token)) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    const parse = vitrineWhatsappAlcanceRequestSchema.safeParse(corpo)
+    if (!parse.success) {
+      throw new BadRequestException({
+        message: "Configuração de alcance inválida",
+        details: parse.error.issues.map((issue) => ({
+          caminho: issue.path.join("."),
+          problema: issue.message,
+        })),
+      })
+    }
+    const { alcance, numerosPermitidos } = parse.data
+
+    const db = await this.vitrine.obterDbProjeto()
+    const agente = await this.resolverAgente(db, token)
+    const config = await this.garantirConfig(db, agente.id)
+    const openclawAgenteId = this.exigirOpenclawId(agente)
+
+    // Propagação PRIMEIRO: nada é persistido sem o TOOLS.md gravado no
+    // agente (PUT files é aditivo por arquivo; demais contextos intactos).
+    await this.propagarTools(openclawAgenteId, alcance, numerosPermitidos ?? null)
+
+    await db
+      .update(configuracoesWhatsapp)
+      .set({
+        alcance,
+        numerosPermitidos: alcance === "whitelist" ? (numerosPermitidos ?? []) : null,
+      })
+      .where(and(eq(configuracoesWhatsapp.id, config.id), eq(configuracoesWhatsapp.agenteId, agente.id)))
+
+    this.logger.log(`Alcance '${alcance}' propagado e persistido para agente ${agente.id}`)
+    return vitrineWhatsappAlcanceRespostaSchema.parse({
+      alcance,
+      numerosPermitidos: alcance === "whitelist" ? [...(numerosPermitidos ?? [])] : null,
+    })
+  }
+
+  // ==========================================================================
+  // Hook do CRUD do painel (REQ-D-009 — chamado via posEscrita do escopo)
+  // ==========================================================================
+
+  /**
+   * Propaga o alcance de uma linha JÁ COMITADA de `configuracoes_whatsapp`
+   * (create/update do painel). Tolerante a chaves camel/snake (linha vem do
+   * `detalhar`). Falha de propagação sobe (sem swallow): o registro do
+   * painel já está gravado, mas o agente NÃO recebe a config — o motivo
+   * claro chega ao usuário e a edição pode ser repetida.
+   */
+  async propagarAlcancePorConfig(
+    db: ProjetoDb,
+    linha: Record<string, unknown>,
+  ): Promise<void> {
+    const agenteId = Number(linha.agenteId ?? linha.agente_id)
+    const alcance = linha.alcance as VitrineWhatsappAlcance | undefined
+    const numeros = linha.numerosPermitidos ?? linha.numeros_permitidos
+    if (!Number.isSafeInteger(agenteId) || agenteId <= 0) {
+      throw new BadRequestException(
+        "configuracoes_whatsapp sem agente_id válido — alcance não propagado",
+      )
+    }
+    if (alcance !== "todos" && alcance !== "whitelist") {
+      // Update parcial que não tocou o alcance: o estado efetivo deste campo
+      // não mudou — nada a propagar.
+      return
+    }
+    const problemas = validarAlcanceWhatsapp(alcance, numeros)
+    if (problemas.length > 0) {
+      throw new BadRequestException(problemas.join("; "))
+    }
+    const agente = (
+      await db
+        .select({
+          id: agentesProvisionados.id,
+          openclawAgenteId: agentesProvisionados.openclawAgenteId,
+          nome: agentesProvisionados.nome,
+        })
+        .from(agentesProvisionados)
+        .where(eq(agentesProvisionados.id, agenteId))
+        .limit(1)
+    ).at(0)
+    if (!agente) {
+      throw new NotFoundException(
+        `Agente ${agenteId} de configuracoes_whatsapp não encontrado — alcance não propagado`,
+      )
+    }
+    await this.propagarTools(
+      this.exigirOpenclawId({
+        id: Number(agente.id),
+        openclawAgenteId:
+          typeof agente.openclawAgenteId === "string" && agente.openclawAgenteId.trim()
+            ? agente.openclawAgenteId.trim()
+            : null,
+        nome: typeof agente.nome === "string" ? agente.nome : null,
+      }),
+      alcance,
+      normalizarListaNumeros(numeros) ?? null,
+    )
+  }
+
+  // ==========================================================================
+  // Internos
+  // ==========================================================================
+
+  /** Abre o db do projeto (token malformado → 404 ANTES de qualquer conexão). */
+  private async abrirDb(token: string): Promise<ProjetoDb> {
+    if (!isVitrineTokenAcompanhamento(token)) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    return this.vitrine.obterDbProjeto()
+  }
+
+  /** token → pedido → agente (404 uniforme p/ token; pedido sem agente tem mensagem própria). */
+  private async resolverAgente(db: ProjetoDb, token: string): Promise<AgenteContexto> {
+    const pedido = (
+      await db
+        .select({ id: pedidos.id })
+        .from(pedidos)
+        .where(eq(pedidos.tokenAcompanhamento, token))
+        .limit(1)
+    ).at(0)
+    if (!pedido) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    const agente = (
+      await db
+        .select({
+          id: agentesProvisionados.id,
+          openclawAgenteId: agentesProvisionados.openclawAgenteId,
+          nome: agentesProvisionados.nome,
+        })
+        .from(agentesProvisionados)
+        .where(eq(agentesProvisionados.pedidoId, Number(pedido.id)))
+        .limit(1)
+    ).at(0)
+    if (!agente) {
+      throw new NotFoundException("Atendente ainda não disponível para este pedido.")
+    }
+    return {
+      id: Number(agente.id),
+      openclawAgenteId:
+        typeof agente.openclawAgenteId === "string" && agente.openclawAgenteId.trim()
+          ? agente.openclawAgenteId.trim()
+          : null,
+      nome: typeof agente.nome === "string" ? agente.nome : null,
+    }
+  }
+
+  private async lerConfig(db: ProjetoDb, agenteId: number): Promise<LinhaConfig | null> {
+    const linha = (
+      await db
+        .select({
+          id: configuracoesWhatsapp.id,
+          statusPareamento: configuracoesWhatsapp.statusPareamento,
+          alcance: configuracoesWhatsapp.alcance,
+          numerosPermitidos: configuracoesWhatsapp.numerosPermitidos,
+          ultimoQrGeradoEm: configuracoesWhatsapp.ultimoQrGeradoEm,
+        })
+        .from(configuracoesWhatsapp)
+        .where(eq(configuracoesWhatsapp.agenteId, agenteId))
+        .limit(1)
+    ).at(0)
+    if (!linha) return null
+    return {
+      id: Number(linha.id),
+      statusPareamento: linha.statusPareamento as VitrineWhatsappStatusPareamento,
+      alcance: linha.alcance as VitrineWhatsappAlcance,
+      numerosPermitidos: linha.numerosPermitidos,
+      ultimoQrGeradoEm: (linha.ultimoQrGeradoEm as Date | string | null) ?? null,
+    }
+  }
+
+  /** Linha idempotente por agente (unique `configuracoes_whatsapp_agente_unico`). */
+  private async garantirConfig(db: ProjetoDb, agenteId: number): Promise<LinhaConfig> {
+    const existente = await this.lerConfig(db, agenteId)
+    if (existente) return existente
+    try {
+      await db.insert(configuracoesWhatsapp).values({ agenteId })
+    } catch (erro) {
+      // Corrida (INSERT/INSERT pelo mesmo agente): o unique decide, releio.
+      if (!ehDuplicado(erro)) throw erro
+    }
+    const criada = await this.lerConfig(db, agenteId)
+    if (!criada) {
+      throw new BadGatewayException(
+        "Não foi possível criar a configuração de WhatsApp do atendente. Tente novamente.",
+      )
+    }
+    return criada
+  }
+
+  /** `ultimo_qr_gerado_em + TTL` em ms (null quando a coluna está ausente). */
+  private prazoExpiracaoFallback(config: LinhaConfig): number | null {
+    const valor = config.ultimoQrGeradoEm
+    if (valor instanceof Date) return valor.getTime() + VITRINE_WHATSAPP_QR_TTL_FALLBACK_MS
+    if (typeof valor === "string") {
+      const ms = Date.parse(valor)
+      if (Number.isFinite(ms)) return ms + VITRINE_WHATSAPP_QR_TTL_FALLBACK_MS
+    }
+    return null
+  }
+
+  /** Chamada ao gateway com falha tipada → 502 claro (sem vazar internals). */
+  private async chamarGateway<T>(chamada: () => Promise<T>, descricao: string): Promise<T> {
+    try {
+      return await chamada()
+    } catch (erro) {
+      throw new BadGatewayException(
+        `Não foi possível ${descricao} agora (${descreverFalha(erro)}). Tente novamente.`,
+      )
+    }
+  }
+
+  /** status() do gateway para a conta do agente; indisponibilidade → false. */
+  private async verificarConexao(agente: AgenteContexto): Promise<boolean> {
+    if (!agente.openclawAgenteId) return false
+    const accountId = derivarAccountIdWhatsapp(agente.openclawAgenteId)
+    let bruto: unknown
+    try {
+      bruto = await this.transporte.gatewayStatus()
+    } catch (erro) {
+      this.logger.warn(
+        `Poll: gateway WhatsApp indisponível (${descreverFalha(erro)}) — devolvendo estado persistido`,
+      )
+      return false
+    }
+    const parse = whatsappGatewayStatusResponseSchema.safeParse(bruto)
+    if (!parse.success) {
+      this.logger.warn("Poll: status do gateway WhatsApp fora do contrato — devolvendo estado persistido")
+      return false
+    }
+    return parse.data.some((conta) => conta.accountId === accountId && conta.connected === true)
+  }
+
+  /** provision() no gateway; retorno indica sucesso (falha fica logada). */
+  private async provisionarVinculo(agente: AgenteContexto): Promise<boolean> {
+    const openclawAgenteId = agente.openclawAgenteId
+    if (!openclawAgenteId) return false
+    const entrada = {
+      accountId: derivarAccountIdWhatsapp(openclawAgenteId),
+      agentId: openclawAgenteId,
+      displayName: displayNameDoAgente(agente),
+    }
+    const subset = whatsappProvisionRequestSchema.safeParse({
+      agentId: entrada.agentId,
+      displayName: entrada.displayName,
+    })
+    if (!subset.success) {
+      this.logger.error(
+        `Provisionamento WhatsApp recusado localmente para agente ${agente.id}: payload fora do contrato do gateway`,
+      )
+      return false
+    }
+    try {
+      await this.transporte.provision(entrada)
+      this.logger.log(`Vínculo WhatsApp provisionado: ${entrada.accountId} → ${openclawAgenteId}`)
+      return true
+    } catch (erro) {
+      this.logger.warn(
+        `Provisionamento WhatsApp falhou para agente ${agente.id} (${descreverFalha(erro)}) — poll seguinte tenta de novo`,
+      )
+      return false
+    }
+  }
+
+  /** TOOLS.md do alcance via OpenClaw Console (PUT files aditivo por arquivo). */
+  private async propagarTools(
+    openclawAgenteId: string,
+    alcance: VitrineWhatsappAlcance,
+    numeros: string[] | null,
+  ): Promise<void> {
+    const conteudo = comporToolsWhatsapp({ alcance, numerosPermitidos: numeros ?? [] })
+    try {
+      await this.consoleBridge.escreverArquivosContexto({
+        agentId: openclawAgenteId,
+        arquivos: [{ nome: ARQUIVO_TOOLS, conteudo }],
+      })
+    } catch (erro) {
+      throw new BadGatewayException(
+        `Falha ao gravar TOOLS.md no agente (${descreverFalha(erro)}). ` +
+          "O alcance NÃO foi aplicado. Tente novamente.",
+      )
+    }
+  }
+
+  /** Agente sem id OpenClaw não tem para onde propagar/parear (409 claro). */
+  private exigirOpenclawId(agente: AgenteContexto): string {
+    if (!agente.openclawAgenteId) {
+      throw new ConflictException(
+        "Atendente ainda não provisionado no OpenClaw — pareamento e alcance ficam disponíveis após a entrega do agente.",
+      )
+    }
+    return agente.openclawAgenteId
+  }
+}
+
+function ehDuplicado(erro: unknown): boolean {
+  const code = (erro as { code?: string } | null)?.code
+  const errno = (erro as { errno?: number } | null)?.errno
+  return code === "ER_DUP_ENTRY" || errno === 1062
+}
+
+function descreverFalha(erro: unknown): string {
+  if (erro instanceof Error) return erro.message
+  return String(erro)
+}

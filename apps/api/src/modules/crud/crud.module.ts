@@ -1,4 +1,5 @@
 import { Global, Module } from "@nestjs/common"
+import { ModuleRef } from "@nestjs/core"
 import { EnvService } from "../../config/env.service"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
 import { AuthModule } from "../auth/auth.module"
@@ -16,6 +17,7 @@ import {
   SLUG_GESTAO_TAREFAS_GLOBAL,
 } from "./escopo/gestao-tarefas-global.escopo"
 import { VitrineIaEscopo } from "./escopo/vitrine-ia.escopo"
+import { VitrineWhatsappService } from "../vitrine-whatsapp/vitrine-whatsapp.service"
 import { RepositorioTenancyProjectDb } from "./escopo/repositorio-tenancy.crud"
 import {
   CONECTOR_PROJETO,
@@ -61,7 +63,27 @@ import { GestaoGlobalTasksRepository, GESTAO_GLOBAL_TASKS_REPOSITORY } from "./g
     EscopoOrganizacaoPorSlugGuard,
     {
       provide: CRUD_ESCOPO_EXTENSIONS,
-      useValue: [new GestaoTarefasGlobalEscopo(), new VitrineIaEscopo()],
+      inject: [ModuleRef],
+      // Vitrine IA (REQ-D-009): pós-escrita do painel propaga o alcance ao
+      // agente pelo MESMO caminho do endpoint público. O serviço é resolvido
+      // LAZY no momento da escrita (ModuleRef strict:false — padrão dos
+      // proxies VITRINE_INGEST_DB/PROVISIONAMENTO_DB): sem import estático
+      // CrudModule → VitrineWhatsappModule, o grafo de módulos não muda e
+      // demais slugs seguem 100% inalterados (extensão keyed por slug).
+      useFactory: (moduleRef: ModuleRef) => [
+        new GestaoTarefasGlobalEscopo(),
+        new VitrineIaEscopo(async (db, linha) => {
+          let whatsapp: VitrineWhatsappService
+          try {
+            whatsapp = moduleRef.get(VitrineWhatsappService, { strict: false })
+          } catch {
+            throw new Error(
+              "VitrineWhatsappService indisponível — alcance do painel não propagado ao agente",
+            )
+          }
+          await whatsapp.propagarAlcancePorConfig(db, linha)
+        }),
+      ],
     },
   ],
   exports: [

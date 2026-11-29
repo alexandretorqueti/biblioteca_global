@@ -1,0 +1,774 @@
+// @vitest-environment node
+/**
+ * Testes unitários do VitrineWhatsappService (macro #10, posição 8/11 —
+ * subtarefa 1). REQ-F-018/019, REQ-I-004, REQ-D-009.
+ *
+ * Estratégia: db fake encadeável que INTERPRETA as condições drizzle reais
+ * (padrão `vitrine-ingest.service.spec.ts`) sobre as 3 tabelas do fluxo
+ * (pedidos → agentes_provisionados → configuracoes_whatsapp) + transporte
+ * do gateway e bridge do Console como fakes com journal compartilhado — a
+ * ORDEM propagação→persistência é provada no journal, não na palavra.
+ *
+ * Cobre: máquina de estados pendente→qr_gerado→pareado/expirado, regeração
+ * após expiração, provision no pareado, validações whitelist/E.164, 404 por
+ * token sem vazar forma, nada persistido sem propagação, poll não-bloqueante
+ * com gateway fora do ar e o hook `posEscrita` do painel
+ * (`propagarAlcancePorConfig`).
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import {
+  BadGatewayException,
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from "@nestjs/common"
+import { Column, Param as ParamReal, getTableName } from "drizzle-orm"
+import {
+  agentesProvisionados,
+  configuracoesWhatsapp,
+  pedidos,
+} from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
+import type { ProjetoDb } from "../../crud/project-db.factory"
+import { VitrineWhatsappService, derivarAccountIdWhatsapp } from "../vitrine-whatsapp.service"
+import { WhatsappTransporteError } from "../whatsapp.tipos"
+
+type Registro = Record<string, unknown>
+
+const TOKEN = "a".repeat(64)
+const TOKEN_OUTRO = "b".repeat(64)
+const OPENCLAW_ID = "ag-loja-77"
+const ACCOUNT_ID = `vitrine-${OPENCLAW_ID}`
+
+function isoFutura(ms = 5 * 60_000): string {
+  return new Date(Date.now() + ms).toISOString()
+}
+function isoPassada(): string {
+  return new Date(Date.now() - 10_000).toISOString()
+}
+
+// ============================================================================
+// Interpretação de WHERE (eq/and) — mesma técnica dos specs da vitrine
+// ============================================================================
+
+interface Cond {
+  coluna: string
+  valor: unknown
+}
+
+interface Chunk {
+  tipo: "coluna" | "igual" | "param" | "outro"
+  nome?: string
+  valor?: unknown
+}
+
+function achatarComParam(node: unknown): Chunk[] {
+  if (node == null) return []
+  if (Array.isArray(node)) return node.flatMap(achatarComParam)
+  if (node instanceof Column) return [{ tipo: "coluna", nome: node.name }]
+  if (node instanceof ParamReal) return [{ tipo: "param", valor: (node as { value: unknown }).value }]
+  const bruto = node as { queryChunks?: unknown; value?: unknown }
+  if (Array.isArray(bruto.queryChunks)) return bruto.queryChunks.flatMap(achatarComParam)
+  if (Array.isArray(bruto.value)) {
+    const texto = bruto.value.filter((p): p is string => typeof p === "string").join("").trim()
+    if (texto === "=") return [{ tipo: "igual" }]
+    return bruto.value.flatMap(achatarComParam)
+  }
+  return [{ tipo: "outro" }]
+}
+
+function igual(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  const na = Number(a)
+  const nb = Number(b)
+  return !Number.isNaN(na) && !Number.isNaN(nb) && na === nb
+}
+
+function extrairEq(cond: unknown): Cond[] {
+  const chunks = achatarComParam(cond)
+  const conds: Cond[] = []
+  for (let i = 0; i < chunks.length; i++) {
+    const a = chunks[i]!
+    if (a.tipo !== "coluna") continue
+    const b = chunks[i + 1]
+    if (b?.tipo === "igual" && chunks[i + 2]?.tipo === "param") {
+      conds.push({ coluna: a.nome!, valor: chunks[i + 2]!.valor })
+      i += 2
+    }
+  }
+  return conds
+}
+
+class DbFake {
+  linhas: Registro[] = []
+  journal: string[] = []
+  seq = 1000
+
+  seed(tabela: string, linha: Registro): void {
+    this.linhas.push({ __tabela: tabela, ...linha })
+  }
+
+  seedPedido(id: number, token: string): void {
+    this.seed(getTableName(pedidos), { id, token_acompanhamento: token })
+  }
+
+  seedAgente(opts: { id: number; pedidoId: number; openclawAgenteId: string | null; nome?: string | null }): void {
+    this.seed(getTableName(agentesProvisionados), {
+      id: opts.id,
+      pedido_id: opts.pedidoId,
+      openclaw_agente_id: opts.openclawAgenteId,
+      nome: opts.nome ?? null,
+    })
+  }
+
+  seedConfig(opts: {
+    id: number
+    agenteId: number
+    statusPareamento?: string
+    alcance?: string
+    numerosPermitidos?: unknown
+    ultimoQrGeradoEm?: Date | null
+  }): void {
+    this.seed(getTableName(configuracoesWhatsapp), {
+      id: opts.id,
+      agente_id: opts.agenteId,
+      status_pareamento: opts.statusPareamento ?? "pendente",
+      alcance: opts.alcance ?? "todos",
+      numeros_permitidos: opts.numerosPermitidos ?? null,
+      ultimo_qr_gerado_em: opts.ultimoQrGeradoEm ?? null,
+    })
+  }
+
+  config(agenteId: number): Registro {
+    const l = this.linhas.find(
+      (item) => item.__tabela === getTableName(configuracoesWhatsapp) && item.agente_id === agenteId,
+    )
+    if (!l) throw new Error(`configuracoes_whatsapp ausente para agente ${agenteId}`)
+    return l
+  }
+
+  linhasDe(tabela: string): Registro[] {
+    return this.linhas.filter((l) => l.__tabela === tabela)
+  }
+
+  build(): ProjetoDb {
+    const permitidas = new Set([
+      getTableName(pedidos),
+      getTableName(agentesProvisionados),
+      getTableName(configuracoesWhatsapp),
+    ])
+    const colunaPorCampo = new Map<string, string>()
+    for (const tabela of [pedidos, agentesProvisionados, configuracoesWhatsapp]) {
+      for (const [campo, coluna] of Object.entries(tabela as unknown as Record<string, unknown>)) {
+        const nome = (coluna as { name?: unknown } | null)?.name
+        if (typeof nome === "string") colunaPorCampo.set(`${getTableName(tabela)}.${campo}`, nome)
+      }
+    }
+    const casa = (conds: Cond[], linha: Registro): boolean =>
+      conds.every((c) => igual(linha[c.coluna], c.valor))
+
+    return {
+      select: (proj: Record<string, unknown>) => ({
+        from: (tabela: unknown) => {
+          const nome = getTableName(tabela as never)
+          if (!permitidas.has(nome)) throw new Error(`whatsapp consultou tabela inesperada: ${nome}`)
+          return {
+            where: (cond: unknown) => {
+              const conds = extrairEq(cond)
+              return {
+                limit: () => {
+                  this.journal.push(`select:${nome}`)
+                  const saida = this.linhasDe(nome)
+                    .filter((l) => casa(conds, l))
+                    .map((l) => {
+                      const item: Registro = {}
+                      for (const [alias, coluna] of Object.entries(proj)) {
+                        item[alias] = l[(coluna as Column).name] ?? null
+                      }
+                      return item
+                    })
+                  return Promise.resolve(saida)
+                },
+              }
+            },
+          }
+        },
+      }),
+      insert: (tabela: unknown) => ({
+        values: (valores: Registro) => {
+          const nome = getTableName(tabela as never)
+          if (nome !== getTableName(configuracoesWhatsapp)) {
+            throw new Error(`whatsapp inseriu tabela inesperada: ${nome}`)
+          }
+          this.journal.push(`insert:${nome}`)
+          const linha: Registro = {
+            __tabela: nome,
+            id: ++this.seq,
+            // defaults do schema.ts reproduzidos pelo fake
+            status_pareamento: "pendente",
+            alcance: "todos",
+            numeros_permitidos: null,
+            ultimo_qr_gerado_em: null,
+          }
+          for (const [campo, valor] of Object.entries(valores)) {
+            linha[colunaPorCampo.get(`${nome}.${campo}`) ?? campo] = valor
+          }
+          this.linhas.push(linha)
+          return Promise.resolve([{ insertId: linha.id }])
+        },
+      }),
+      update: (tabela: unknown) => ({
+        set: (valores: Registro) => ({
+          where: (cond: unknown) => {
+            const nome = getTableName(tabela as never)
+            if (nome !== getTableName(configuracoesWhatsapp)) {
+              throw new Error(`whatsapp alterou tabela inesperada: ${nome}`)
+            }
+            const conds = extrairEq(cond)
+            // barreira do fake: update de config exige WHERE id + agente_id
+            // (nada de update por id solto — isolamento provado na query).
+            const temId = conds.some((c) => c.coluna === "id")
+            const temAgente = conds.some((c) => c.coluna === "agente_id")
+            if (!temId || !temAgente) {
+              throw new Error("UPDATE de configuracoes_whatsapp exige WHERE id + agente_id")
+            }
+            this.journal.push(`update:${nome}`)
+            let affectedRows = 0
+            for (const linha of this.linhasDe(nome)) {
+              if (!casa(conds, linha)) continue
+              for (const [campo, valor] of Object.entries(valores)) {
+                linha[colunaPorCampo.get(`${nome}.${campo}`) ?? campo] = valor
+              }
+              affectedRows += 1
+            }
+            return Promise.resolve([{ affectedRows }])
+          },
+        }),
+      }),
+    } as unknown as ProjetoDb
+  }
+}
+
+// ============================================================================
+// Fakes de gateway (transporte) e Console (arquivos de contexto)
+// ============================================================================
+
+interface TransporteFake {
+  chamadas: Array<{ endpoint: string; payload: unknown }>
+  loginStart: ReturnType<typeof vi.fn>
+  gatewayStatus: ReturnType<typeof vi.fn>
+  provision: ReturnType<typeof vi.fn>
+}
+
+function montarTransporte(): TransporteFake {
+  const chamadas: TransporteFake["chamadas"] = []
+  const loginStart = vi.fn(async (accountId: string) => {
+    chamadas.push({ endpoint: "login/start", payload: { accountId } })
+    return { qr: "data:image/png;base64,QUJDRA==", expiresAt: isoFutura() }
+  })
+  const gatewayStatus = vi.fn(async () => {
+    chamadas.push({ endpoint: "status", payload: undefined })
+    return [] as unknown[]
+  })
+  const provision = vi.fn(async (entrada: unknown) => {
+    chamadas.push({ endpoint: "provision", payload: entrada })
+    return { ok: true }
+  })
+  return { chamadas, loginStart, gatewayStatus, provision }
+}
+
+interface ConsoleFake {
+  escreverArquivosContexto: ReturnType<typeof vi.fn>
+  chamadas: Array<{ agentId: string; arquivos: Array<{ nome: string; conteudo: string }> }>
+  falhar: boolean
+}
+
+function montarConsole(journal: string[]): ConsoleFake {
+  const chamadas: ConsoleFake["chamadas"] = []
+  let falhar = false
+  const escreverArquivosContexto = vi.fn(
+    async (entrada: { agentId: string; arquivos: Array<{ nome: string; conteudo: string }> }) => {
+      if (falhar) throw new Error("console indisponível (simulado)")
+      journal.push("console:files")
+      chamadas.push(entrada)
+      return {
+        ok: true,
+        agentId: entrada.agentId,
+        workspace: "/workspaces/ag",
+        files: entrada.arquivos.map((a) => ({ name: a.nome, missing: false })),
+      }
+    },
+  )
+  return {
+    escreverArquivosContexto,
+    chamadas,
+    get falhar() {
+      return falhar
+    },
+    set falhar(v: boolean) {
+      falhar = v
+    },
+  }
+}
+
+// ============================================================================
+// Harness
+// ============================================================================
+
+interface Harness {
+  db: DbFake
+  transporte: TransporteFake
+  console: ConsoleFake
+  service: VitrineWhatsappService
+  vitrineChamadas: { value: number }
+}
+
+function montar(): Harness {
+  const db = new DbFake()
+  const transporte = montarTransporte()
+  const consoleBridge = montarConsole(db.journal)
+  const vitrineChamadas = { value: 0 }
+  const vitrine = {
+    obterDbProjeto: async () => {
+      vitrineChamadas.value += 1
+      return db.build()
+    },
+  }
+  const service = new VitrineWhatsappService(
+    vitrine as never,
+    consoleBridge as never,
+    transporte as never,
+  )
+  db.seedPedido(10, TOKEN)
+  db.seedAgente({ id: 20, pedidoId: 10, openclawAgenteId: OPENCLAW_ID, nome: "Atendente Loja" })
+  return { db, transporte, console: consoleBridge, service, vitrineChamadas }
+}
+
+// ============================================================================
+// POST .../whatsapp/qr
+// ============================================================================
+
+describe("gerarQr — linha idempotente + login/start + qr_gerado", () => {
+  let h: Harness
+
+  beforeEach(() => {
+    h = montar()
+  })
+
+  it("cria a linha (unique agente), chama o gateway com accountId estável e persiste qr_gerado", async () => {
+    const resposta = await h.service.gerarQr(TOKEN)
+
+    expect(resposta.qr).toMatch(/^data:/)
+    expect(resposta.expiresAt).toBeTruthy()
+    expect(h.transporte.loginStart).toHaveBeenCalledWith(ACCOUNT_ID)
+
+    const linha = h.db.config(20)
+    expect(linha.status_pareamento).toBe("qr_gerado")
+    expect(linha.ultimo_qr_gerado_em).toBeInstanceOf(Date)
+    // linha criada exatamente uma vez
+    expect(h.db.journal.filter((j) => j.startsWith("insert:"))).toHaveLength(1)
+  })
+
+  it("reuso da linha existente — segundo POST não duplica insert (idempotência por agente)", async () => {
+    await h.service.gerarQr(TOKEN)
+    await h.service.gerarQr(TOKEN)
+    expect(h.db.journal.filter((j) => j.startsWith("insert:"))).toHaveLength(1)
+    expect(h.db.linhasDe(getTableName(configuracoesWhatsapp))).toHaveLength(1)
+  })
+
+  it("accountId é derivada do openclaw_agente_id com sanitizer determinístico", () => {
+    expect(derivarAccountIdWhatsapp("ag-loja-77")).toBe("vitrine-ag-loja-77")
+    expect(derivarAccountIdWhatsapp("a/b c")).toBe("vitrine-a-b-c")
+    expect(derivarAccountIdWhatsapp("x".repeat(200)).length).toBeLessThanOrEqual(100)
+  })
+
+  it("regeração permitida após 'expirado'", async () => {
+    h.db.seedConfig({ id: 5, agenteId: 20, statusPareamento: "expirado" })
+    const resposta = await h.service.gerarQr(TOKEN)
+    expect(resposta.qr).toMatch(/^data:/)
+    expect(h.db.config(20).status_pareamento).toBe("qr_gerado")
+    expect(h.transporte.chamadas.filter((c) => c.endpoint === "login/start")).toHaveLength(1)
+  })
+
+  it("'pareado' NÃO re-gera (409) — pareamento ativo não é desfeito por QR novo", async () => {
+    h.db.seedConfig({ id: 5, agenteId: 20, statusPareamento: "pareado" })
+    await expect(h.service.gerarQr(TOKEN)).rejects.toThrow(ConflictException)
+    expect(h.transporte.loginStart).not.toHaveBeenCalled()
+    expect(h.db.config(20).status_pareamento).toBe("pareado")
+  })
+
+  it("agente ainda sem openclaw_agente_id → 409 claro, sem tocar o gateway", async () => {
+    h.db.seedPedido(11, TOKEN_OUTRO)
+    h.db.seedAgente({ id: 21, pedidoId: 11, openclawAgenteId: null, nome: "Sem OpenClaw" })
+    await expect(h.service.gerarQr(TOKEN_OUTRO)).rejects.toThrow(ConflictException)
+    expect(h.transporte.loginStart).not.toHaveBeenCalled()
+  })
+
+  it("gateway fora do ar → 502 claro e status NÃO migra para qr_gerado", async () => {
+    h.transporte.loginStart.mockRejectedValueOnce(
+      new WhatsappTransporteError({ motivo: "rede", mensagem: "falha de rede (simulada)" }),
+    )
+    await expect(h.service.gerarQr(TOKEN)).rejects.toThrow(BadGatewayException)
+    expect(h.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
+    const linha = h.db.config(20) // linha criada antes da chamada ao gateway
+    expect(linha.status_pareamento).toBe("pendente")
+  })
+
+  it("resposta do gateway fora do contrato (qr não data URL) → 502 sem cache sujo", async () => {
+    h.transporte.loginStart.mockResolvedValueOnce({ qr: "https://exemplo/qr.png", expiresAt: isoFutura() })
+    await expect(h.service.gerarQr(TOKEN)).rejects.toThrow(BadGatewayException)
+    expect(h.db.config(20).status_pareamento).toBe("pendente")
+  })
+})
+
+// ============================================================================
+// GET .../whatsapp — poll não-bloqueante
+// ============================================================================
+
+describe("consultar — poll via status() (nunca login/wait)", () => {
+  let h: Harness
+
+  beforeEach(() => {
+    h = montar()
+  })
+
+  it("sem linha de configuração → 'pendente' (allow-list do contrato, nada interno)", async () => {
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta).toEqual({
+      statusPareamento: "pendente",
+      qr: null,
+      expiresAt: null,
+      alcance: "todos",
+      numerosPermitidos: null,
+    })
+    // Configuração inexistente = pareamento nunca iniciado: nada a refletir
+    // do gateway (poll não dispara side-effect para cliente virgem).
+    expect(h.transporte.gatewayStatus).not.toHaveBeenCalled()
+  })
+
+  it("conectada → provision(accountId→openclaw, nome) e status 'pareado' persistido", async () => {
+    h.db.seedConfig({ id: 5, agenteId: 20, statusPareamento: "qr_gerado", ultimoQrGeradoEm: new Date() })
+    h.transporte.gatewayStatus.mockResolvedValueOnce([
+      { accountId: ACCOUNT_ID, connected: true, phone: "11999998888" },
+    ])
+
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.statusPareamento).toBe("pareado")
+    expect(resposta.qr).toBeNull()
+    expect(h.transporte.provision).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      agentId: OPENCLAW_ID,
+      displayName: "Atendente Loja",
+    })
+    expect(h.db.config(20).status_pareamento).toBe("pareado")
+    // poll NÃO usa login/wait (transporte não tem o método — critério estrutural)
+    expect("loginWait" in h.transporte).toBe(false)
+  })
+
+  it("pareado não re-provisiona a cada poll (side-effect único na transição)", async () => {
+    h.db.seedConfig({ id: 5, agenteId: 20, statusPareamento: "pareado" })
+    h.transporte.gatewayStatus.mockResolvedValue([{
+      accountId: ACCOUNT_ID,
+      connected: true,
+      phone: "11999998888",
+    }])
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.statusPareamento).toBe("pareado")
+    expect(h.transporte.provision).not.toHaveBeenCalled()
+  })
+
+  it("provision falha → permanece 'qr_gerado', nada persistido como pareado", async () => {
+    h.db.seedConfig({ id: 5, agenteId: 20, statusPareamento: "qr_gerado", ultimoQrGeradoEm: new Date() })
+    h.transporte.gatewayStatus.mockResolvedValueOnce([
+      { accountId: ACCOUNT_ID, connected: true, phone: null },
+    ])
+    h.transporte.provision.mockRejectedValueOnce(
+      new WhatsappTransporteError({ motivo: "http", mensagem: "gateway 500", status: 500 }),
+    )
+
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.statusPareamento).toBe("qr_gerado")
+    expect(h.db.config(20).status_pareamento).toBe("qr_gerado")
+  })
+
+  it("não conectada com QR válido em cache → 'qr_gerado' com qr/expiresAt do cache", async () => {
+    const respostaQr = await h.service.gerarQr(TOKEN)
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.statusPareamento).toBe("qr_gerado")
+    expect(resposta.qr).toBe(respostaQr.qr)
+    expect(resposta.expiresAt).toBe(respostaQr.expiresAt)
+  })
+
+  it("expiração ultrapassada (sem cache, ultimo_qr_gerado_em antigo) → 'expirado' persistido", async () => {
+    h.db.seedConfig({
+      id: 5,
+      agenteId: 20,
+      statusPareamento: "qr_gerado",
+      ultimoQrGeradoEm: new Date(Date.now() - 10 * 60_000),
+    })
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.statusPareamento).toBe("expirado")
+    expect(resposta.qr).toBeNull()
+    expect(h.db.config(20).status_pareamento).toBe("expirado")
+  })
+
+  it("QR vencido anunciado pelo gateway (cache com expiresAt no passado) → 'expirado'", async () => {
+    h.transporte.loginStart.mockResolvedValueOnce({ qr: "data:image/png;base64,QUJDRA==", expiresAt: isoPassada() })
+    await h.service.gerarQr(TOKEN)
+
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.statusPareamento).toBe("expirado")
+    expect(h.db.config(20).status_pareamento).toBe("expirado")
+  })
+
+  it("expirado → re-regenerável: POST de novo volta para 'qr_gerado'", async () => {
+    h.db.seedConfig({
+      id: 5,
+      agenteId: 20,
+      statusPareamento: "qr_gerado",
+      ultimoQrGeradoEm: new Date(Date.now() - 10 * 60_000),
+    })
+    await h.service.consultar(TOKEN)
+    expect(h.db.config(20).status_pareamento).toBe("expirado")
+
+    const novo = await h.service.gerarQr(TOKEN)
+    expect(novo.qr).toMatch(/^data:/)
+    expect(h.db.config(20).status_pareamento).toBe("qr_gerado")
+  })
+
+  it("gateway fora do ar NÃO quebra o poll: devolve estado persistido, sem escrever", async () => {
+    h.db.seedConfig({ id: 5, agenteId: 20, statusPareamento: "qr_gerado", ultimoQrGeradoEm: new Date() })
+    h.transporte.gatewayStatus.mockRejectedValueOnce(
+      new WhatsappTransporteError({ motivo: "timeout", mensagem: "gateway silencioso" }),
+    )
+    const antes = [...h.db.journal]
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.statusPareamento).toBe("qr_gerado")
+    expect(h.db.journal.filter((j) => j.startsWith("update:"))).toEqual(
+      antes.filter((j) => j.startsWith("update:")),
+    )
+  })
+
+  it("numerosPermitidos string JSON no banco sai como lista no poll", async () => {
+    h.db.seedConfig({
+      id: 5,
+      agenteId: 20,
+      statusPareamento: "pendente",
+      alcance: "whitelist",
+      numerosPermitidos: '["+5511999998888"]',
+    })
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.alcance).toBe("whitelist")
+    expect(resposta.numerosPermitidos).toEqual(["+5511999998888"])
+  })
+})
+
+// ============================================================================
+// PUT .../whatsapp/alcance
+// ============================================================================
+
+describe("definirAlcance — valida → propaga TOOLS.md → só então persiste", () => {
+  let h: Harness
+
+  beforeEach(() => {
+    h = montar()
+    h.db.seedConfig({ id: 5, agenteId: 20 })
+  })
+
+  it("'todos' propaga o bloco e grava sem lista", async () => {
+    const resposta = await h.service.definirAlcance(TOKEN, { alcance: "todos" })
+    expect(resposta).toEqual({ alcance: "todos", numerosPermitidos: null })
+
+    expect(h.console.chamadas).toHaveLength(1)
+    const arquivos = h.console.chamadas[0]!.arquivos
+    // SOMENTE TOOLS.md — os 5 contextos do provisionamento permanecem
+    // (semântica aditiva do PUT por arquivo; nunca enviamos os demais).
+    expect(arquivos).toHaveLength(1)
+    expect(arquivos[0]!.nome).toBe("TOOLS.md")
+    expect(arquivos[0]!.conteudo).toContain("**todos**")
+
+    const linha = h.db.config(20)
+    expect(linha.alcance).toBe("todos")
+    expect(linha.numeros_permitidos).toBeNull()
+  })
+
+  it("'whitelist' com E.164 propaga números e persiste a lista", async () => {
+    const resposta = await h.service.definirAlcance(TOKEN, {
+      alcance: "whitelist",
+      numerosPermitidos: ["+5521988887777", "+5511999998888"],
+    })
+    expect(resposta.alcance).toBe("whitelist")
+    expect(resposta.numerosPermitidos).toEqual(["+5521988887777", "+5511999998888"])
+
+    const conteudo = h.console.chamadas[0]!.arquivos[0]!.conteudo
+    expect(conteudo).toContain("**whitelist**")
+    expect(conteudo).toContain("+5511999998888")
+    expect(conteudo).toContain("+5521988887777")
+
+    const linha = h.db.config(20)
+    expect(linha.alcance).toBe("whitelist")
+    expect(linha.numeros_permitidos).toEqual(["+5521988887777", "+5511999998888"])
+  })
+
+  it("ordem provada no journal: console ANTES do update do banco", async () => {
+    await h.service.definirAlcance(TOKEN, { alcance: "todos" })
+    const iConsole = h.db.journal.indexOf("console:files")
+    const iUpdate = h.db.journal.findIndex((j) => j.startsWith("update:"))
+    expect(iConsole).toBeGreaterThanOrEqual(0)
+    expect(iUpdate).toBeGreaterThan(iConsole)
+  })
+
+  it("falha do Console → 502 claro e NADA persistido (alcance anterior intacto)", async () => {
+    const anterior = h.db.config(20)
+    anterior.alcance = "whitelist"
+    anterior.numeros_permitidos = ["+5511999998888"]
+    h.console.falhar = true
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "todos" }),
+    ).rejects.toThrow(BadGatewayException)
+    const linha = h.db.config(20)
+    expect(linha.alcance).toBe("whitelist")
+    expect(linha.numeros_permitidos).toEqual(["+5511999998888"])
+  })
+
+  it("whitelist sem números → 400 claro, sem propagação nem escrita", async () => {
+    await expect(h.service.definirAlcance(TOKEN, { alcance: "whitelist" })).rejects.toThrow(BadRequestException)
+    expect(h.console.chamadas).toHaveLength(0)
+    expect(h.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
+  })
+
+  it("número inválido → 400 nomeando E.164", async () => {
+    const erro = await h.service
+      .definirAlcance(TOKEN, { alcance: "whitelist", numerosPermitidos: ["11999998888"] })
+      .then(() => null, (e: unknown) => e as BadRequestException)
+    expect(erro).toBeInstanceOf(BadRequestException)
+    const resposta = (erro as BadRequestException).getResponse() as {
+      message: string
+      details: Array<{ caminho: string; problema: string }>
+    }
+    expect(resposta.message).toBe("Configuração de alcance inválida")
+    expect(resposta.details.some((d) => /E\.164/.test(d.problema))).toBe(true)
+  })
+
+  it("payload com chave de fluxo (statusPareamento) → 400 strict", async () => {
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "todos", statusPareamento: "pareado" }),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("'todos' com lista → 400 (estado ambíguo não persiste)", async () => {
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "todos", numerosPermitidos: ["+5511999998888"] }),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("payload 'db' no corpo jamais seleciona banco (strict + db só do factory)", async () => {
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "todos", db: "outro_schema" }),
+    ).rejects.toThrow(BadRequestException)
+    expect(h.vitrineChamadas.value).toBe(0)
+  })
+
+  it("agente sem openclaw_agente_id → 409 antes de qualquer propagação", async () => {
+    h.db.seedPedido(11, TOKEN_OUTRO)
+    h.db.seedAgente({ id: 21, pedidoId: 11, openclawAgenteId: null, nome: "Sem OpenClaw" })
+    h.db.seedConfig({ id: 6, agenteId: 21 })
+    await expect(h.service.definirAlcance(TOKEN_OUTRO, { alcance: "todos" })).rejects.toThrow(ConflictException)
+    expect(h.console.chamadas).toHaveLength(0)
+  })
+})
+
+// ============================================================================
+// Token de acompanhamento — 404 sem vazar formato
+// ============================================================================
+
+describe("resolução token→pedido→agente (REQ-I-004)", () => {
+  let h: Harness
+
+  beforeEach(() => {
+    h = montar()
+    h.db.seedConfig({ id: 5, agenteId: 20 })
+  })
+
+  for (const operacao of [
+    () => h.service.gerarQr("nao-e-hex"),
+    () => h.service.consultar("nao-e-hex"),
+    () => h.service.definirAlcance("nao-e-hex", { alcance: "todos" }),
+  ]) {
+    it("token fora do formato → 404 ANTES de abrir conexão", async () => {
+      await expect(operacao()).rejects.toThrow(NotFoundException)
+      expect(h.vitrineChamadas.value).toBe(0)
+    })
+  }
+
+  it("token bem-formado de outro pedido → 404 idêntico (não revela existência)", async () => {
+    const outro = "c".repeat(64)
+    await expect(h.service.consultar(outro)).rejects.toThrow("Pedido não encontrado.")
+  })
+
+  it("pedido sem agente provisionado → 404 com mensagem própria, sem gateway", async () => {
+    const semAgente = "d".repeat(64)
+    h.db.seedPedido(12, semAgente)
+    await expect(h.service.gerarQr(semAgente)).rejects.toThrow(NotFoundException)
+    expect(h.transporte.loginStart).not.toHaveBeenCalled()
+  })
+})
+
+// ============================================================================
+// Hook do painel — propagarAlcancePorConfig (posEscrita do CRUD)
+// ============================================================================
+
+describe("propagarAlcancePorConfig — REQ-D-009 pelo CRUD do painel", () => {
+  let h: Harness
+  let db: ProjetoDb
+
+  beforeEach(() => {
+    h = montar()
+    db = h.db.build()
+  })
+
+  it("linha whitelist com números válidos → propaga TOOLS.md com alcance + lista", async () => {
+    await h.service.propagarAlcancePorConfig(db, {
+      id: 5,
+      agenteId: 20,
+      alcance: "whitelist",
+      numerosPermitidos: ["+5511999998888"],
+    })
+    expect(h.console.chamadas).toHaveLength(1)
+    const conteudo = h.console.chamadas[0]!.arquivos[0]!.conteudo
+    expect(conteudo).toContain("**whitelist**")
+    expect(conteudo).toContain("+5511999998888")
+    expect(h.console.chamadas[0]!.agentId).toBe(OPENCLAW_ID)
+  })
+
+  it("chaves snake_case (API direta) também funcionam", async () => {
+    await h.service.propagarAlcancePorConfig(db, {
+      id: 5,
+      agente_id: 20,
+      alcance: "todos",
+      numeros_permitidos: null,
+    })
+    expect(h.console.chamadas[0]!.arquivos[0]!.conteudo).toContain("**todos**")
+  })
+
+  it("update parcial que não tocou alcance → no-op (nada a propagar)", async () => {
+    await h.service.propagarAlcancePorConfig(db, { id: 5, agenteId: 20 })
+    expect(h.console.chamadas).toHaveLength(0)
+  })
+
+  it("whitelist sem números → 400 (a mesma regra do endpoint público)", async () => {
+    await expect(
+      h.service.propagarAlcancePorConfig(db, { id: 5, agenteId: 20, alcance: "whitelist" }),
+    ).rejects.toThrow(BadRequestException)
+    expect(h.console.chamadas).toHaveLength(0)
+  })
+
+  it("agente inexistente → 404 claro; sem openclaw_agente_id → 409 claro", async () => {
+    await expect(
+      h.service.propagarAlcancePorConfig(db, { id: 5, agenteId: 999, alcance: "todos" }),
+    ).rejects.toThrow(NotFoundException)
+    h.db.seedAgente({ id: 22, pedidoId: 10, openclawAgenteId: null, nome: "Sem id" })
+    await expect(
+      h.service.propagarAlcancePorConfig(db, { id: 5, agenteId: 22, alcance: "todos" }),
+    ).rejects.toThrow(ConflictException)
+  })
+})

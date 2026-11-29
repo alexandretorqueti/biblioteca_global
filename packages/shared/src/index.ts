@@ -377,6 +377,31 @@ export type {
   PersonalidadeContratoCodigo,
 } from "./vitrine-personalidade"
 
+// Vitrine WhatsApp — contratos públicos do pareamento QR e alcance
+// (macro #10, posição 8/11 — subtarefa 1; REQ-F-018/019, REQ-I-004, REQ-D-009).
+export {
+  vitrineWhatsappStatusPareamentoSchema,
+  vitrineWhatsappAlcanceSchema,
+  VITRINE_E164_REGEX,
+  VITRINE_WHATSAPP_WHITELIST_MAX,
+  vitrineWhatsappAlcanceRequestSchema,
+  vitrineWhatsappAlcanceRespostaSchema,
+  vitrineWhatsappQrRespostaSchema,
+  vitrineWhatsappPollRespostaSchema,
+  isVitrineTokenAcompanhamento,
+  isE164,
+  validarAlcanceWhatsapp,
+  normalizarListaNumeros,
+} from "./vitrine-whatsapp"
+export type {
+  VitrineWhatsappStatusPareamento,
+  VitrineWhatsappAlcance,
+  VitrineWhatsappAlcanceRequest,
+  VitrineWhatsappAlcanceResposta,
+  VitrineWhatsappQrResposta,
+  VitrineWhatsappPollResposta,
+} from "./vitrine-whatsapp"
+
 // Configuração validada do transbordo para atendimento humano.
 export {
   transbordoDestinoTipoSchema,

@@ -17,6 +17,10 @@
  *   scriptEmbed — macro #10, subtarefa 3) viram o link definitivo e o
  *   script copiável do atendente (RF-17/RF-20); em qualquer outro status
  *   esses campos não existem (o contrato strict os rejeita) e nada muda.
+ * - com `linkAgente` no contrato (pedido entregue), a seção WhatsApp
+ *   (macro #10, posição 8/11 — subtarefa 2) permite parear o número por QR
+ *   com poll automático e definir o alcance (todos|whitelist E.164) sem
+ *   intervenção da Global.
  *
  * Nenhum dado é inventado quando a resposta vem fora do contrato: o
  * api-client converte em `ApiClientError` (INVALID_RESPONSE) e a tela
@@ -33,14 +37,22 @@ import {
   CircularProgress,
   Container,
   Divider,
+  FormControlLabel,
+  Radio,
+  RadioGroup,
   Stack,
+  TextField,
   Typography,
 } from "@mui/material"
 import { ApiClientError, VitrinePublicaClient } from "@biblioteca-global/api-client"
 import type {
   VitrinePedidoAcompanhamento,
   VitrinePedidoStatus,
+  VitrineWhatsappAlcance,
+  VitrineWhatsappStatusPareamento,
 } from "@biblioteca-global/shared"
+import { isE164, VITRINE_WHATSAPP_WHITELIST_MAX } from "@biblioteca-global/shared"
+import { formatTelefone, onlyDigits } from "@biblioteca-global/ui"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
 
 type Estado = "carregando" | "pronto" | "invalido" | "erro"
@@ -78,6 +90,452 @@ export function formatarBytes(tamanho: number | null): string {
 /** Rótulo de documento sem nome (texto livre) — derivado do tipo do contrato. */
 export function rotuloDocumento(nomeOriginal: string | null): string {
   return nomeOriginal ?? "Texto livre enviado no formulário"
+}
+
+// ── WhatsApp: pareamento QR e alcance (macro #10, posição 8/11 — subtarefa 2)
+
+/** Intervalo do poll de pareamento (REQ-F-018): só roda com QR em aberto. */
+export const WHATSAPP_POLL_INTERVALO_MS = 3000
+
+/** Rótulos por estado de pareamento (espelham o enum do contrato; UI fixa). */
+export const ROTULOS_PAREAMENTO: Record<
+  VitrineWhatsappStatusPareamento,
+  { rotulo: string; cor: "default" | "info" | "success" | "warning" }
+> = {
+  pendente: { rotulo: "Aguardando pareamento", cor: "default" },
+  qr_gerado: { rotulo: "QR gerado — escaneie no celular", cor: "info" },
+  pareado: { rotulo: "WhatsApp pareado", cor: "success" },
+  expirado: { rotulo: "QR expirado", cor: "warning" },
+}
+
+/**
+ * Converte o campo mascarado em E.164 canônico ("+55 (11) 99999-8888" →
+ * "+5511999998888") ou devolve null quando incompleto/inválido — a mesma
+ * régua do contrato (isE164), nunca número "quase" enviado.
+ */
+export function numeroParaE164(valor: string): string | null {
+  const digitos = onlyDigits(valor)
+  if (digitos.length === 0) return null
+  const e164 = `+${digitos}`
+  return isE164(e164) ? e164 : null
+}
+
+interface SecaoWhatsAppProps {
+  token: string
+  cliente: VitrinePublicaClient
+}
+
+/**
+ * Seção WhatsApp do bloco de entrega: pareamento QR autônomo (gerar →
+ * escanear → pareado) com poll limitado ao estado transitório qr_gerado,
+ * expiração local do `expiresAt` com regeração, e editor de alcance
+ * (todos|whitelist com números E.164). HTTP exclusivamente via
+ * VitrinePublicaClient — a verdade de estado é sempre a resposta do
+ * servidor; nada é inventado quando ela falha.
+ */
+function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
+  const [status, setStatus] = useState<VitrineWhatsappStatusPareamento>("pendente")
+  const [qr, setQr] = useState<string | null>(null)
+  const [expiresAt, setExpiresAt] = useState<string | null>(null)
+  const [gerando, setGerando] = useState(false)
+  const [erroQr, setErroQr] = useState<string | null>(null)
+  const [avisoPoll, setAvisoPoll] = useState(false)
+  const [recargaInicial, setRecargaInicial] = useState(0)
+
+  const [alcance, setAlcance] = useState<VitrineWhatsappAlcance>("todos")
+  const [numeros, setNumeros] = useState<string[]>([])
+  const [novoNumero, setNovoNumero] = useState("")
+  const [erroNumeros, setErroNumeros] = useState<string | null>(null)
+  const [salvandoAlcance, setSalvandoAlcance] = useState(false)
+  const [erroAlcance, setErroAlcance] = useState<string | null>(null)
+  const [sucessoAlcance, setSucessoAlcance] = useState(false)
+
+  /**
+   * Atualiza APENAS o pareamento (poll, 409, retry). Em 'qr_gerado' sem QR
+   * no payload (cache perdido no servidor) a única saída honesta é
+   * expirado → regerar — não se mostra QR que não existe.
+   */
+  const aplicarPareamento = useCallback(
+    (dados: { statusPareamento: VitrineWhatsappStatusPareamento; qr: string | null; expiresAt: string | null }) => {
+      const efetivo =
+        dados.statusPareamento === "qr_gerado" && dados.qr === null ? "expirado" : dados.statusPareamento
+      setStatus(efetivo)
+      setQr(efetivo === "qr_gerado" ? dados.qr : null)
+      setExpiresAt(efetivo === "qr_gerado" ? dados.expiresAt : null)
+      setAvisoPoll(false)
+    },
+    [],
+  )
+
+  const atualizarPareamento = useCallback(async (): Promise<boolean> => {
+    try {
+      aplicarPareamento(await cliente.obterWhatsapp(token))
+      return true
+    } catch {
+      setAvisoPoll(true)
+      return false
+    }
+  }, [token, cliente, aplicarPareamento])
+
+  // Carga inicial da seção: estado efetivo completo (pareamento + alcance).
+  useEffect(() => {
+    let vivo = true
+    cliente
+      .obterWhatsapp(token)
+      .then((dados) => {
+        if (!vivo) return
+        aplicarPareamento(dados)
+        setAlcance(dados.alcance)
+        setNumeros(dados.numerosPermitidos ?? [])
+      })
+      .catch(() => {
+        if (vivo) setAvisoPoll(true)
+      })
+    return () => {
+      vivo = false
+    }
+  }, [token, cliente, recargaInicial, aplicarPareamento])
+
+  // Poll com intervalo limitado: roda só com QR em aberto e para sozinho
+  // quando o estado fica terminal (pareado/expirado) ou o QR vence local.
+  useEffect(() => {
+    if (status !== "qr_gerado") return
+    let vivo = true
+    const id = setInterval(() => {
+      const vencido = expiresAt !== null && Date.now() >= Date.parse(expiresAt)
+      if (vencido) {
+        setStatus("expirado")
+        setQr(null)
+        setExpiresAt(null)
+        return
+      }
+      void cliente
+        .obterWhatsapp(token)
+        .then((dados) => {
+          if (vivo) aplicarPareamento(dados)
+        })
+        .catch(() => {
+          if (vivo) setAvisoPoll(true)
+        })
+    }, WHATSAPP_POLL_INTERVALO_MS)
+    return () => {
+      vivo = false
+      clearInterval(id)
+    }
+  }, [status, expiresAt, token, cliente, aplicarPareamento])
+
+  /** Botão "Vincular"/"Regerar QR": POST .../whatsapp/qr e retoma o poll. */
+  const aoGerarQr = useCallback(async () => {
+    setGerando(true)
+    setErroQr(null)
+    try {
+      const resposta = await cliente.iniciarPareamentoWhatsapp(token)
+      setQr(resposta.qr)
+      setExpiresAt(resposta.expiresAt)
+      setStatus("qr_gerado")
+      setErroQr(null)
+    } catch (erro) {
+      if (erro instanceof ApiClientError && erro.status === 409) {
+        // Já pareado: mostra o motivo e sincroniza com a verdade do servidor.
+        setErroQr(erro.message)
+        void atualizarPareamento()
+      } else if (erro instanceof ApiClientError && erro.code === "INVALID_RESPONSE") {
+        setErroQr("Resposta inesperada do servidor ao gerar o QR. Tente novamente.")
+      } else if (erro instanceof ApiClientError) {
+        setErroQr(
+          `Não foi possível gerar o QR agora (${erro.status}). Tente novamente mais tarde.`,
+        )
+      } else {
+        setErroQr("Erro de conexão ao gerar o QR. Verifique sua internet e tente novamente.")
+      }
+    } finally {
+      setGerando(false)
+    }
+  }, [token, cliente, atualizarPareamento])
+
+  /** Adiciona o número mascarado à whitelist (validação local espelhada no back). */
+  const aoAdicionarNumero = useCallback(() => {
+    setErroNumeros(null)
+    setSucessoAlcance(false)
+    const e164 = numeroParaE164(novoNumero)
+    if (!e164) {
+      setErroNumeros("Número incompleto: digite DDD + número (ex.: (11) 99999-8888).")
+      return
+    }
+    if (numeros.includes(e164)) {
+      setErroNumeros("Este número já está na lista.")
+      return
+    }
+    if (numeros.length >= VITRINE_WHATSAPP_WHITELIST_MAX) {
+      setErroNumeros(`A whitelist aceita no máximo ${VITRINE_WHATSAPP_WHITELIST_MAX} números.`)
+      return
+    }
+    setNumeros((atual) => [...atual, e164])
+    setNovoNumero("")
+  }, [novoNumero, numeros])
+
+  /**
+   * Salva o alcance (PUT .../whatsapp/alcance): whitelist vazia é recusada
+   * localmente com erro claro — nunca vira requisição; 400 do backend tem a
+   * mensagem do servidor exibida tal qual.
+   */
+  const aoSalvarAlcance = useCallback(async () => {
+    setErroAlcance(null)
+    setSucessoAlcance(false)
+    if (alcance === "whitelist" && numeros.length === 0) {
+      setErroAlcance(
+        "A whitelist precisa de ao menos um número autorizado — adicione um número ou escolha \"todos\".",
+      )
+      return
+    }
+    setSalvandoAlcance(true)
+    try {
+      const resposta = await cliente.definirAlcanceWhatsapp(token, {
+        alcance,
+        numerosPermitidos: alcance === "whitelist" ? numeros : undefined,
+      })
+      setNumeros(resposta.numerosPermitidos ?? [])
+      setSucessoAlcance(true)
+    } catch (erro) {
+      if (erro instanceof ApiClientError && erro.code === "INVALID_REQUEST") {
+        setErroAlcance(erro.message)
+      } else if (erro instanceof ApiClientError && erro.status === 400) {
+        setErroAlcance(erro.message || "Configuração de alcance inválida.")
+      } else if (erro instanceof ApiClientError && erro.code === "INVALID_RESPONSE") {
+        setErroAlcance("Resposta inesperada do servidor ao salvar o alcance. Tente novamente.")
+      } else if (erro instanceof ApiClientError) {
+        setErroAlcance(
+          `Não foi possível salvar o alcance agora (${erro.status}). Tente novamente mais tarde.`,
+        )
+      } else {
+        setErroAlcance(
+          "Erro de conexão ao salvar o alcance. Verifique sua internet e tente novamente.",
+        )
+      }
+    } finally {
+      setSalvandoAlcance(false)
+    }
+  }, [token, cliente, alcance, numeros])
+
+  const rotulo = ROTULOS_PAREAMENTO[status]
+
+  return (
+    <Card variant="outlined" sx={{ p: 2 }} data-testid="secao-whatsapp">
+      <Stack spacing={1.5}>
+        <Stack direction="row" alignItems="center" spacing={1}>
+          <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+            WhatsApp
+          </Typography>
+          <Chip
+            size="small"
+            label={rotulo.rotulo}
+            color={rotulo.cor}
+            sx={{ fontWeight: 700 }}
+            data-testid="chip-whatsapp"
+          />
+        </Stack>
+        <Typography variant="body2" color="text.secondary">
+          Conecte o número que vai responder pelos seus clientes: gere o QR,
+          abra no celular em WhatsApp → Aparelhos conectados → Conectar
+          aparelho e escaneie. Você faz tudo sozinho, sem intervenção da
+          Global.
+        </Typography>
+
+        {avisoPoll && (
+          <Alert severity="info" data-testid="aviso-poll-whatsapp">
+            Não foi possível carregar/atualizar o estado do WhatsApp agora.
+            <Button
+              size="small"
+              onClick={() => setRecargaInicial((t) => t + 1)}
+              data-testid="botao-recarregar-whatsapp"
+            >
+              Tentar de novo
+            </Button>
+          </Alert>
+        )}
+
+        {status === "pendente" && (
+          <Button
+            variant="contained"
+            onClick={() => void aoGerarQr()}
+            disabled={gerando}
+            sx={{ alignSelf: "flex-start", borderRadius: 999, px: 3, fontWeight: 700 }}
+            data-testid="botao-gerar-qr"
+          >
+            {gerando ? (
+              <Stack direction="row" spacing={1.5} alignItems="center">
+                <CircularProgress size={18} color="inherit" />
+                <span>Gerando QR…</span>
+              </Stack>
+            ) : (
+              "Vincular meu WhatsApp"
+            )}
+          </Button>
+        )}
+
+        {status === "expirado" && (
+          <Button
+            variant="outlined"
+            onClick={() => void aoGerarQr()}
+            disabled={gerando}
+            sx={{ alignSelf: "flex-start", borderRadius: 999, px: 3, fontWeight: 700 }}
+            data-testid="botao-regerar-qr"
+          >
+            {gerando ? "Gerando QR…" : "Regerar QR"}
+          </Button>
+        )}
+
+        {status === "pareado" && (
+          <Typography variant="body2" data-testid="aviso-pareado">
+            Pareamento concluído — o atendente já responde pelo número
+            conectado. Para trocar de número, fale com o time da Global.
+          </Typography>
+        )}
+
+        {status === "qr_gerado" && qr !== null && (
+          <Stack alignItems="center" spacing={1} data-testid="bloco-qr">
+            <Box
+              component="img"
+              src={qr}
+              alt="QR Code para pareamento do WhatsApp"
+              sx={{
+                width: 220,
+                height: 220,
+                border: "1px solid",
+                borderColor: "divider",
+                borderRadius: 2,
+                p: 1,
+                bgcolor: "common.white",
+              }}
+              data-testid="imagem-qr"
+            />
+            <Typography
+              variant="caption"
+              color="text.secondary"
+              sx={{ textAlign: "center" }}
+              data-testid="aviso-validade-qr"
+            >
+              O QR expira em {expiresAt !== null ? formatarDataHora(expiresAt) : "instantes"} —
+              escaneie antes do prazo. A tela atualiza sozinha quando o
+              pareamento concluir.
+            </Typography>
+          </Stack>
+        )}
+
+        {erroQr !== null && (
+          <Alert severity="error" data-testid="erro-qr">
+            {erroQr}
+          </Alert>
+        )}
+
+        <Divider />
+
+        <Box>
+          <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+            Para quem o atendente responde
+          </Typography>
+          <RadioGroup
+            row
+            value={alcance}
+            onChange={(evento) =>
+              setAlcance(evento.target.value === "whitelist" ? "whitelist" : "todos")
+            }
+            data-testid="grupo-alcance"
+          >
+            <FormControlLabel
+              value="todos"
+              control={<Radio size="small" />}
+              label="Todos os números"
+            />
+            <FormControlLabel
+              value="whitelist"
+              control={<Radio size="small" />}
+              label="Somente minha lista"
+            />
+          </RadioGroup>
+        </Box>
+
+        {alcance === "whitelist" && (
+          <Stack spacing={1} data-testid="editor-whitelist">
+            <Stack direction="row" spacing={1} alignItems="flex-start">
+              <TextField
+                size="small"
+                label="Número autorizado"
+                placeholder="(11) 99999-8888"
+                value={novoNumero}
+                onChange={(evento) => setNovoNumero(formatTelefone(evento.target.value))}
+                inputProps={{ "data-testid": "campo-numero", maxLength: 23 }}
+                sx={{ flexGrow: 1 }}
+              />
+              <Button
+                size="small"
+                variant="outlined"
+                onClick={aoAdicionarNumero}
+                sx={{ borderRadius: 999, px: 2, fontWeight: 700 }}
+                data-testid="botao-adicionar-numero"
+              >
+                Adicionar
+              </Button>
+            </Stack>
+            {numeros.length === 0 ? (
+              <Typography variant="caption" color="text.secondary">
+                Nenhum número na lista ainda — com a whitelist salva, quem não
+                estiver aqui não será atendido.
+              </Typography>
+            ) : (
+              <Stack
+                direction="row"
+                spacing={0.5}
+                sx={{ flexWrap: "wrap" }}
+                data-testid="lista-numeros"
+              >
+                {numeros.map((numero) => (
+                  <Chip
+                    key={numero}
+                    size="small"
+                    label={numero}
+                    onDelete={() => setNumeros((atual) => atual.filter((n) => n !== numero))}
+                    data-testid={`chip-numero-${numero}`}
+                  />
+                ))}
+              </Stack>
+            )}
+            {erroNumeros !== null && (
+              <Typography
+                variant="caption"
+                color="error"
+                data-testid="erro-adicionar-numero"
+              >
+                {erroNumeros}
+              </Typography>
+            )}
+          </Stack>
+        )}
+
+        <Button
+          variant="contained"
+          size="small"
+          onClick={() => void aoSalvarAlcance()}
+          disabled={salvandoAlcance}
+          sx={{ alignSelf: "flex-start", borderRadius: 999, px: 3, fontWeight: 700 }}
+          data-testid="botao-salvar-alcance"
+        >
+          {salvandoAlcance ? "Salvando…" : "Salvar alcance"}
+        </Button>
+
+        {erroAlcance !== null && (
+          <Alert severity="error" data-testid="erro-alcance">
+            {erroAlcance}
+          </Alert>
+        )}
+        {sucessoAlcance && (
+          <Alert severity="success" data-testid="sucesso-alcance">
+            Alcance salvo — aplicado ao seu atendente imediatamente.
+          </Alert>
+        )}
+      </Stack>
+    </Card>
+  )
 }
 
 export default function PedidoAcompanhamento(): ReactNode {
@@ -376,6 +834,12 @@ export default function PedidoAcompanhamento(): ReactNode {
                       </Typography>
                     )}
                   </Box>
+                )}
+
+                {/* Pareamento WhatsApp só com o atendente de fato entregue
+                    (linkAgente no contrato) — sem agente não há o que parear. */}
+                {pedido.linkAgente !== undefined && token !== undefined && cliente !== undefined && (
+                  <SecaoWhatsApp token={token} cliente={cliente} />
                 )}
               </Stack>
             )}

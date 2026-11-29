@@ -34,11 +34,20 @@
  * só a consulta quando o slug da sessão é
  * `vitrine-ia-loja-de-atendentes-virtuais`; os demais projetos (incluindo o
  * gestao-de-tarefas-global) permanecem intocados.
+ *
+ * REQ-D-009 (alcance do WhatsApp): `validarEscrita`/`validarAtualizacao`
+ * aplicam a MESMA regra do endpoint público (`validarAlcanceWhatsapp`,
+ * shared — whitelist sem lista E.164 válida → 400 claro) e `posEscrita`
+ * propaga o bloco ao TOOLS.md do agente pelo mesmo caminho do endpoint
+ * público (via colaborador resolvido lazy pelo crud.module — sem
+ * propagação, o hook falha alto; sem hook — instância de teste — a escrita
+ * do painel funciona como antes, apenas sem efeito no agente).
  */
 import { BadRequestException } from "@nestjs/common"
 import { getTableColumns, getTableName, type Column, type SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
 import type { CampoPivot } from "@biblioteca-global/schema-tools"
+import { validarAlcanceWhatsapp } from "@biblioteca-global/shared"
 import * as schemaVitrine from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import type { ProjetoDb } from "../project-db.factory"
 import type {
@@ -98,10 +107,28 @@ function colunas(tabela: MySqlTable): Record<string, Column> {
 
 /**
  * Garantias server-side do CRUD genérico da Vitrine IA.
- * Sem estado e sem DI: instanciada diretamente no crud.module.
+ * Sem estado próprio: instanciada no crud.module (com o colaborador de
+ * propagação resolvido lazy) ou diretamente em teste (sem colaborador —
+ * propagação não aplicada, validações intactas).
  */
 export class VitrineIaEscopo implements ExtensaoEscopoCrud {
   readonly slug = SLUG_VITRINE_IA
+
+  /**
+   * Colaborador opcional da propagação de alcance (REQ-D-009): resolve o
+   * `VitrineWhatsappService` no momento da chamada (lazy — sem import
+   * estático CrudModule → vitrine-whatsapp, mesmo padrão dos proxies
+   * `VITRINE_INGEST_DB`/`PROVISIONAMENTO_DB`).
+   */
+  constructor(
+    private readonly propagarAlcance?: (
+      db: ProjetoDb,
+      linha: Record<string, unknown>,
+    ) => Promise<void>,
+  ) {}
+
+  /** Tabela de configuração do canal WhatsApp (nome real de tabela). */
+  private static readonly TABELA_CONFIG_WA = getTableName(schemaVitrine.configuracoesWhatsapp)
 
   /**
    * A Vitrine não resolve tenancy organizacional: `escopoOrganizacao` chega
@@ -154,7 +181,14 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     )
   }
 
-  /** Sem regras de FK por escopo (projeto single-tenant). */
+  /** Regra de alcance do WhatsApp na escrita do painel (REQ-D-009): a
+   * MESMA validação do endpoint público (`validarAlcanceWhatsapp`, shared).
+   * - `create`: valores completos — whitelist sem lista E.164 válida → 400;
+   *   'todos' com lista → 400.
+   * - `update` com o par no payload: mesma checagem direta.
+   * - `update` parcial (só `alcance` OU só `numerosPermitidos`): o estado
+   *   efetivo é o mesclado com a linha atual — regra em
+   *   `validarAtualizacao` abaixo. */
   async validarEscrita(
     db: ProjetoDb,
     tabela: MySqlTable,
@@ -163,10 +197,51 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     operacao: "create" | "update",
   ): Promise<void> {
     void db
-    void tabela
-    void valores
     void ctx
-    void operacao
+    if (getTableName(tabela) !== VitrineIaEscopo.TABELA_CONFIG_WA) return
+    const temAlcance = "alcance" in valores
+    const temNumeros = "numerosPermitidos" in valores || "numeros_permitidos" in valores
+    if (operacao === "update" && !(temAlcance && temNumeros)) return
+    const problemas = validarAlcanceWhatsapp(
+      temAlcance ? valores.alcance : "todos",
+      valores.numerosPermitidos ?? valores.numeros_permitidos,
+    )
+    if (problemas.length > 0) {
+      throw new BadRequestException(
+        `Configuração de alcance inválida: ${problemas.join("; ")}`,
+      )
+    }
+  }
+
+  /**
+   * Update com a linha atual em mãos: valida o estado FINAL mesclado do
+   * par alcance/numerosPermitidos (ex.: trocar só `alcance` para 'whitelist'
+   * numa linha sem números → 400; limpar `numerosPermitidos` numa linha
+   * whitelist → 400). Chaves camel ou snake (payload do formulário ou da
+   * API direta). */
+  async validarAtualizacao(
+    db: ProjetoDb,
+    tabela: MySqlTable,
+    campos: Record<string, unknown>,
+    linhaAtual: Record<string, unknown>,
+    ctx: ContextoEscopoCrud,
+  ): Promise<void> {
+    void db
+    void ctx
+    if (getTableName(tabela) !== VitrineIaEscopo.TABELA_CONFIG_WA) return
+    if (!("alcance" in campos) && !("numerosPermitidos" in campos) && !("numeros_permitidos" in campos)) {
+      return
+    }
+    const merged = { ...linhaAtual, ...campos }
+    const problemas = validarAlcanceWhatsapp(
+      merged.alcance,
+      merged.numerosPermitidos ?? merged.numeros_permitidos,
+    )
+    if (problemas.length > 0) {
+      throw new BadRequestException(
+        `Configuração de alcance inválida: ${problemas.join("; ")}`,
+      )
+    }
   }
 
   /** Nenhuma operação vetada por resource — RBAC segue a regra nativa. */
@@ -207,5 +282,26 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     if (!writeOnly) return []
     const props = new Set(Object.keys(colunas(tabela)))
     return writeOnly.filter((prop) => props.has(prop))
+  }
+
+  /**
+   * Pós-commit de create/update (REQ-D-009): alteração de alcance pelo
+   * painel propaga ao TOOLS.md do agente pelo MESMO caminho do endpoint
+   * público (`VitrineWhatsappService.propagarAlcancePorConfig`). No-op para
+   * as demais tabelas; sem colaborador instalado (instância de teste) nada
+   * propagar — a barreira de validação acima continua valendo.
+   */
+  async posEscrita(
+    db: ProjetoDb,
+    tabela: MySqlTable,
+    linha: Record<string, unknown>,
+    ctx: ContextoEscopoCrud,
+    operacao: "create" | "update",
+  ): Promise<void> {
+    void ctx
+    void operacao
+    if (getTableName(tabela) !== VitrineIaEscopo.TABELA_CONFIG_WA) return
+    if (!this.propagarAlcance) return
+    await this.propagarAlcance(db, linha)
   }
 }

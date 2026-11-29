@@ -24,6 +24,8 @@
  *   (retorna o motivo → 403).
  * - `condicaoPivotOposto`: escopo da checagem de existência do lado oposto
  *   de pivôs N:N (ex.: tags da tarefa precisam ser da mesma organização).
+ * - `posEscrita` (opcional): ação de negócio após o commit de create/update
+ *   (ex.: propagação de alcance de WhatsApp ao agente — REQ-D-009).
  */
 import type { SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
@@ -159,6 +161,23 @@ export interface ExtensaoEscopoCrud {
     ctx: ContextoEscopoCrud,
     operacao: "create" | "update",
   ): void
+
+  /**
+   * Ação de negócio APÓS o commit de create/update (linha final serializada
+   * pelo `detalhar`, com o `db` do projeto em mãos). Ex.: propagar ao agente
+   * a mudança de alcance de `configuracoes_whatsapp` feita pelo painel
+   * (REQ-D-009) com o MESMO efeito do endpoint público. Opcional: extensões
+   * sem hook mantêm o fluxo do CrudService 100% inalterado (aditivo —
+   * nenhum projeto existente é afetado). Exceção aqui falha alto: a linha já
+   * está gravada, mas o chamador recebe o motivo da propagação não aplicada.
+   */
+  posEscrita?(
+    db: ProjetoDb,
+    tabela: MySqlTable,
+    linha: Record<string, unknown>,
+    ctx: ContextoEscopoCrud,
+    operacao: "create" | "update",
+  ): Promise<void> | void
 }
 
 /** Token DI da lista de extensões registradas (crud.module). */
