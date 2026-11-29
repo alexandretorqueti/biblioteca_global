@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest"
-import { render, screen } from "@testing-library/react"
+import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -264,5 +264,92 @@ describe("helpers de PedidoAcompanhamento", () => {
     expect(formatarBytes(1234)).toBe("1,2 KB")
     expect(formatarBytes(3 * 1024 * 1024)).toBe("3 MB")
     expect(formatarBytes(null)).toBe("—")
+  })
+})
+
+describe("PedidoAcompanhamento — entregas do status 'entregue' (subtarefa 3)", () => {
+  const LINK = "https://vitrine.example.com/vitrine-ia/agente/ag-entregue-9"
+  const SCRIPT = [
+    "<script>",
+    "  (function () {",
+    `    var src = ${JSON.stringify(LINK)};`,
+    "    var iframe = document.createElement('iframe');",
+    "    iframe.src = src;",
+    "  })();",
+    "</script>",
+  ].join("\n")
+
+  function stubClipboard(writeText: (texto: string) => Promise<void>) {
+    Object.defineProperty(window.navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    })
+  }
+
+  it("status 'entregue' exibe link definitivo apontando para o linkAgente", async () => {
+    estado.resposta = { ...PEDIDO, status: "entregue", linkAgente: LINK, scriptEmbed: SCRIPT }
+    renderizar()
+    expect(await screen.findByTestId("chip-status")).toHaveTextContent("Atendente entregue")
+    const bloco = await screen.findByTestId("bloco-entrega")
+    expect(bloco).toBeInTheDocument()
+    const botao = screen.getByTestId("botao-acessar-agente")
+    expect(botao).toHaveTextContent("Acessar meu atendente")
+    expect(botao.closest("a")).toHaveAttribute("href", LINK)
+  })
+
+  it("exibe o scriptEmbed em bloco de código — iframe do próprio linkAcesso", async () => {
+    estado.resposta = { ...PEDIDO, status: "entregue", linkAgente: LINK, scriptEmbed: SCRIPT }
+    renderizar()
+    const scriptBloco = await screen.findByTestId("bloco-script-embed")
+    expect(scriptBloco).toHaveTextContent("iframe.src = src")
+    // A entrega é coerente: o script referencia exatamente o link entregue.
+    expect(scriptBloco.textContent).toContain(LINK)
+  })
+
+  it("botão copiar envia o script exato ao clipboard e confirma", async () => {
+    const writeText = vi.fn(async () => {})
+    stubClipboard(writeText)
+    estado.resposta = { ...PEDIDO, status: "entregue", linkAgente: LINK, scriptEmbed: SCRIPT }
+    renderizar()
+    await screen.findByTestId("bloco-script-embed")
+    await userEvent.click(screen.getByTestId("botao-copiar-script"))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(SCRIPT))
+    expect(await screen.findByTestId("botao-copiar-script")).toHaveTextContent("Copiado!")
+  })
+
+  it("clipboard indisponível orienta cópia manual sem esconder o código", async () => {
+    stubClipboard(async () => {
+      throw new Error("clipboard negado")
+    })
+    estado.resposta = { ...PEDIDO, status: "entregue", linkAgente: LINK, scriptEmbed: SCRIPT }
+    renderizar()
+    await screen.findByTestId("bloco-script-embed")
+    await userEvent.click(screen.getByTestId("botao-copiar-script"))
+    expect(await screen.findByTestId("aviso-copia-manual")).toBeInTheDocument()
+    expect(screen.getByTestId("bloco-script-embed")).toHaveTextContent("iframe.src = src")
+  })
+
+  it("'entregue' sem scriptEmbed mostra só o link (campo opcional do contrato)", async () => {
+    estado.resposta = { ...PEDIDO, status: "entregue", linkAgente: LINK }
+    renderizar()
+    expect(await screen.findByTestId("botao-acessar-agente")).toBeInTheDocument()
+    expect(screen.queryByTestId("bloco-script-embed")).not.toBeInTheDocument()
+  })
+
+  it.each(["criado", "aguardando_pagamento", "pago", "provisionando", "falha"] as const)(
+    "status '%s' não expõe bloco de entrega",
+    async (status) => {
+      estado.resposta = { ...PEDIDO, status }
+      renderizar()
+      expect(await screen.findByTestId("chip-status")).toBeInTheDocument()
+      expect(screen.queryByTestId("bloco-entrega")).not.toBeInTheDocument()
+      expect(screen.queryByTestId("botao-acessar-agente")).not.toBeInTheDocument()
+    },
+  )
+
+  it("linkAgente em status não-entregue é rejeitado pelo contrato (estado de erro)", async () => {
+    estado.resposta = { ...PEDIDO, status: "pago", linkAgente: LINK }
+    renderizar()
+    expect(await screen.findByTestId("acompanhamento-erro")).toBeInTheDocument()
   })
 })

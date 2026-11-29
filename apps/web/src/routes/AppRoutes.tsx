@@ -14,6 +14,7 @@ import PoliticaPrivacidadeScreen from "../screens/PoliticaPrivacidadeScreen"
 import VitrinePublicaScreen from "../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/screens/VitrinePublica"
 import PedidoCompraScreen from "../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/screens/PedidoCompra"
 import PedidoAcompanhamentoScreen from "../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/screens/PedidoAcompanhamento"
+import AgentePublicaScreen from "../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/screens/AgentePublica"
 import { RequireAuth, RequireProject } from "./RequireAuth"
 import PainelTenantScreen from "../screens/PainelTenantScreen"
 
@@ -44,6 +45,9 @@ export function AppRoutes(): ReactNode {
           VitrinePublicaClient (auth "none"). */}
       <Route path="/vitrine-ia/pedido" element={<PedidoCompraScreen />} />
       <Route path="/vitrine-ia/pedido/:token" element={<PedidoAcompanhamentoScreen />} />
+      {/* Link definitivo do agente provisionado (macro #10, subtarefa 3):
+          chat público com o agentId da rota — sem auth, sem projeto. */}
+      <Route path="/vitrine-ia/agente/:agenteId" element={<AgentePublicaScreen />} />
 
       {/* Raiz */}
       <Route path="/" element={<RootRedirect />} />

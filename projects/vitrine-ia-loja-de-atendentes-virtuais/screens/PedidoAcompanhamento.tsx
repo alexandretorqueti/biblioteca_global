@@ -12,7 +12,11 @@
  * - outro erro: falha genérica com opção de tentar de novo;
  * - pronto: status, dados do próprio pedido e metadados dos documentos
  *   (nome, tipo, tamanho) — texto livre aparece como documento
- *   `texto_livre`; lista vazia tem mensagem própria.
+ *   `texto_livre`; lista vazia tem mensagem própria; quando o status é
+ *   `entregue`, as entregas finais do contrato ampliado (linkAgente/
+ *   scriptEmbed — macro #10, subtarefa 3) viram o link definitivo e o
+ *   script copiável do atendente (RF-17/RF-20); em qualquer outro status
+ *   esses campos não existem (o contrato strict os rejeita) e nada muda.
  *
  * Nenhum dado é inventado quando a resposta vem fora do contrato: o
  * api-client converte em `ApiClientError` (INVALID_RESPONSE) e a tela
@@ -89,6 +93,8 @@ export default function PedidoAcompanhamento(): ReactNode {
   const [reprocessar, setReprocessar] = useState(0)
   const [pagando, setPagando] = useState(false)
   const [erroCheckout, setErroCheckout] = useState<string | null>(null)
+  const [scriptCopiado, setScriptCopiado] = useState(false)
+  const [falhaCopiar, setFalhaCopiar] = useState(false)
 
   useEffect(() => {
     if (!token || !cliente) {
@@ -114,6 +120,22 @@ export default function PedidoAcompanhamento(): ReactNode {
   }, [token, cliente, reprocessar])
 
   const tentarNovamente = useCallback(() => setReprocessar((t) => t + 1), [])
+
+  /**
+   * Cópia do script de embed (RF-17). Sem clipboard API (http/permissão
+   * negada) a tela não some: mostra instrução de cópia manual — o código
+   * continua visível e selecionável no bloco.
+   */
+  const aoCopiarScript = useCallback(async () => {
+    if (!pedido?.scriptEmbed) return
+    setFalhaCopiar(false)
+    try {
+      await navigator.clipboard.writeText(pedido.scriptEmbed)
+      setScriptCopiado(true)
+    } catch {
+      setFalhaCopiar(true)
+    }
+  }, [pedido])
 
   /**
    * Botão "Pagar agora" / "Retomar pagamento": cria checkout MP e redireciona.
@@ -276,6 +298,87 @@ export default function PedidoAcompanhamento(): ReactNode {
               </Stack>
             )}
           </Box>
+
+          {pedido.status === "entregue" &&
+            (pedido.linkAgente !== undefined || pedido.scriptEmbed !== undefined) && (
+              <Stack spacing={1.5} data-testid="bloco-entrega">
+                <Box>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                    Seu atendente está no ar
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    Use o link abaixo em qualquer lugar — ele é a porta de
+                    entrada do seu atendente virtual, 24h por dia.
+                  </Typography>
+                </Box>
+
+                {pedido.linkAgente !== undefined && (
+                  <Button
+                    component="a"
+                    href={pedido.linkAgente}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    variant="contained"
+                    size="large"
+                    sx={{ alignSelf: "flex-start", borderRadius: 999, px: 3, fontWeight: 700 }}
+                    data-testid="botao-acessar-agente"
+                  >
+                    Acessar meu atendente
+                  </Button>
+                )}
+
+                {pedido.scriptEmbed !== undefined && (
+                  <Box data-testid="bloco-script-embed">
+                    <Stack
+                      direction="row"
+                      alignItems="center"
+                      justifyContent="space-between"
+                      spacing={1}
+                      sx={{ mb: 0.5 }}
+                    >
+                      <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+                        Código para colar no seu site
+                      </Typography>
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        onClick={() => void aoCopiarScript()}
+                        data-testid="botao-copiar-script"
+                      >
+                        {scriptCopiado ? "Copiado!" : "Copiar"}
+                      </Button>
+                    </Stack>
+                    <Box
+                      component="pre"
+                      sx={{
+                        m: 0,
+                        p: 1.5,
+                        borderRadius: 2,
+                        bgcolor: "grey.900",
+                        color: "common.white",
+                        fontSize: 12,
+                        lineHeight: 1.5,
+                        overflowX: "auto",
+                        whiteSpace: "pre",
+                        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                      }}
+                    >
+                      {pedido.scriptEmbed}
+                    </Box>
+                    {falhaCopiar && (
+                      <Typography
+                        variant="caption"
+                        color="text.secondary"
+                        data-testid="aviso-copia-manual"
+                      >
+                        Não foi possível copiar automaticamente. Selecione o
+                        código acima e copie manualmente (Ctrl+C).
+                      </Typography>
+                    )}
+                  </Box>
+                )}
+              </Stack>
+            )}
 
           {erroCheckout !== null && (
             <Alert severity="error" data-testid="erro-checkout">

@@ -72,6 +72,7 @@ import {
 } from "../billing/psp-billing.gateway"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
+import { VitrineProvisionamentoWorker } from "../vitrine-provisionamento/provisionamento.worker"
 import { VITRINE_MAX_ARQUIVOS_POR_PEDIDO } from "./vitrine-pedidos.constantes"
 
 /**
@@ -198,6 +199,13 @@ export class VitrinePedidosService {
     @Optional()
     @Inject(VitrineIngestService)
     private readonly ingest?: VitrineIngestService,
+    // Worker de provisionamento (macro #10, posição 7/11 — subtarefa 2) —
+    // @Optional mantém a construção em 3/4 args dos specs anteriores; em
+    // runtime o provider vem do VitrineProvisionamentoModule importado pelo
+    // VitrinePublicaModule.
+    @Optional()
+    @Inject(VitrineProvisionamentoWorker)
+    private readonly provisionamento?: VitrineProvisionamentoWorker,
   ) {}
 
   // ==========================================================================
@@ -697,6 +705,18 @@ export class VitrinePedidosService {
         .catch((erro) =>
           this.logger.error(
             `Ingest do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
+          ),
+        )
+      // Provisionamento pós-pagamento (macro #10, posição 7/11 — subtarefa 2):
+      // kick fire-and-forget SOMENTE na primeira transição (mesmo ponto do
+      // ingest; duplicate não re-dispara). O worker reivindicou por UPDATE
+      // condicional (kick ∥ reconciliação jamais duplica agente) e
+      // `processarPedido` nunca lança — o .catch é o cinto.
+      void this.provisionamento
+        ?.processarPedido(pedidoId)
+        .catch((erro) =>
+          this.logger.error(
+            `Gatilho do provisionamento do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
           ),
         )
       return { received: true }

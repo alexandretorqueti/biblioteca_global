@@ -333,6 +333,58 @@ export class EnvService {
     return value
   }
 
+  // ── Vitrine IA — provisionamento OpenClaw (macro #10, posição 7/11) ──
+  //
+  // RF-22 (sem hardcode): getters SEM default literal no TypeScript —
+  // `required()` nomeia a variável; os defaults vivem apenas em
+  // `infra/docker/compose.biblioteca.yaml` e `.env.example`.
+
+  /** URL base do OpenClaw Console (obrigatória para a bridge de provisionamento). */
+  get openclawConsoleUrl(): string {
+    return this.required("OPENCLAW_CONSOLE_URL")
+  }
+
+  /** Token de serviço do Console (opcional; sem default e nunca commitado). */
+  get openclawConsoleToken(): string {
+    return this.config.get<string>("OPENCLAW_CONSOLE_TOKEN") ?? ""
+  }
+
+  /** Raiz dos workspaces dos agentes provisionados (obrigatória; final = raiz/subcaminho). */
+  get vitrineAgenteWorkspaceRoot(): string {
+    return this.required("VITRINE_AGENTE_WORKSPACE_ROOT")
+  }
+
+  /** Modelo padrão dos agentes provisionados (opcional; ausente → campo ausente no body). */
+  get vitrineAgenteModel(): string {
+    return this.config.get<string>("VITRINE_AGENTE_MODEL") ?? ""
+  }
+
+  // ── Vitrine IA — worker de provisionamento (macro #10, posição 7/11) ──
+  //
+  // Diferente dos demais getters RF-22, estes têm default literal no TS
+  // porque o worker lê `intervaloMs` NO BOOT (onModuleInit → setInterval):
+  // um `required()` aqui derrubaria a compilação do AppModule em qualquer
+  // .env sem as variáveis novas. Precedente: `vitrineWebBaseUrl` /
+  // `vitrineUploadMaxBytes`. Os defaults vivem também em compose + .env.example.
+
+  /** Intervalo do ciclo de reconciliação do worker (ms). */
+  get vitrineProvisionamentoIntervaloMs(): number {
+    const value = Number(this.config.get<string>("VITRINE_PROVISIONAMENTO_INTERVALO_MS") ?? "60000")
+    if (!Number.isInteger(value) || value < 1000) {
+      throw new Error("VITRINE_PROVISIONAMENTO_INTERVALO_MS deve ser um inteiro ≥ 1000 ms")
+    }
+    return value
+  }
+
+  /** Máximo de tentativas de provisionamento por pedido antes da falha limpa + alerta. */
+  get vitrineProvisionamentoMaxTentativas(): number {
+    const value = Number(this.config.get<string>("VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS") ?? "5")
+    if (!Number.isInteger(value) || value < 1) {
+      throw new Error("VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS deve ser um inteiro ≥ 1")
+    }
+    return value
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }
