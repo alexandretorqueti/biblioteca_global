@@ -613,8 +613,52 @@ export class DeployConsumer {
     return { ...interim, repoPath, integrationCommit: commit }
   }
 
+  /**
+   * Adianta a branch-base local ao que existe em origin antes de compor ou
+   * promover um lote (incidente b3585, 2026-11-29). `promote()` publica
+   * `HEAD:base` a partir de um worktree temporário destacado e nunca avança o
+   * ref local da branch; quando a base se move (push do próprio pipeline, merge
+   * de lote anterior), `composeBatch` passa a enxergar patches já promovidos
+   * como ausentes, reempilha commits equivalentes e o push seguinte é rejeitado
+   * como non-fast-forward — travando o lote em `deploy_failed` para sempre.
+   *
+   * Melhor esforço por design: falha de fetch, base divergente (não-ff) ou
+   * checkout ocupado preservam o comportamento vigente; um lote jamais para por
+   * causa da sincronização.
+   */
+  private async syncBaseBranchWithOrigin(repo: string, baseBranch: string): Promise<void> {
+    try {
+      await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repo, encoding: 'utf8', timeout: 120_000 })
+      const { stdout: remoteOut } = await execFileAsync('git', ['rev-parse', 'FETCH_HEAD'], { cwd: repo, encoding: 'utf8' })
+      const remoteCommit = remoteOut.trim()
+      if (!/^[a-f0-9]{7,64}$/i.test(remoteCommit)) return
+      const { stdout: localOut } = await execFileAsync('git', ['rev-parse', baseBranch], { cwd: repo, encoding: 'utf8' })
+      const localCommit = localOut.trim()
+      if (!/^[a-f0-9]{7,64}$/i.test(localCommit) || localCommit === remoteCommit) return
+      // Só adianta lag puro (local é ancestral de origin). Divergência real é
+      // território do fluxo de conflito de promoção, não deste sync.
+      const pureLag = await execFileAsync('git', ['merge-base', '--is-ancestor', localCommit, remoteCommit], { cwd: repo }).then(() => true, () => false)
+      if (!pureLag) return
+      const { stdout: headRef } = await execFileAsync('git', ['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: repo, encoding: 'utf8' }).catch(() => ({ stdout: '' }))
+      if (headRef.trim() === baseBranch) {
+        // A base está checked-out aqui: merge --ff-only avança ref e árvore em conjunto.
+        await execFileAsync('git', ['merge', '--ff-only', remoteCommit], { cwd: repo, encoding: 'utf8' })
+        return
+      }
+      // Fora do checkout principal: move só o ref, e apenas se nenhum outro
+      // worktree mantiver a branch (evita dessincronizar checkout alheio).
+      const { stdout: worktrees } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' }).catch(() => ({ stdout: '' }))
+      const heldElsewhere = worktrees.split('\n').some(line => line.trim() === `branch refs/heads/${baseBranch}`)
+      if (heldElsewhere) return
+      await execFileAsync('git', ['update-ref', `refs/heads/${baseBranch}`, remoteCommit], { cwd: repo, encoding: 'utf8' })
+    } catch (error) {
+      console.warn(JSON.stringify({ event: 'deploy_base_sync_skipped', baseBranch, detail: error instanceof Error ? error.message : String(error) }))
+    }
+  }
+
   private async promote(repoPath: string, baseBranch: string, expectedCommit: string, options: { projectLayout?: 'monorepo' | 'standalone'; gitRemote?: string | null } = {}): Promise<void> {
     const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: repoPath, encoding: 'utf8' }); const repo = stdout.trim()
+    await this.syncBaseBranchWithOrigin(repo, baseBranch)
     if (await execFileAsync('git', ['merge-base', '--is-ancestor', expectedCommit, baseBranch], { cwd: repo }).then(() => true, () => false)) {
       return
     }
@@ -801,6 +845,7 @@ export class DeployConsumer {
   ): Promise<{ path: string; commit: string; conflicts: MemberConflictResult[] }> {
     const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: repoPath, encoding: 'utf8' })
     const repo = stdout.trim(); const path = `${repo}/.motor-v3-deploy-${batchId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+    await this.syncBaseBranchWithOrigin(repo, baseBranch)
     await execFileAsync('git', ['worktree', 'add', '--detach', path, baseBranch], { cwd: repo })
     const conflicts: MemberConflictResult[] = []
     try {
