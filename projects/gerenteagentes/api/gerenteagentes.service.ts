@@ -4,6 +4,14 @@ import { eq, desc, and, asc, lt, or, isNull, inArray, sql } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { randomUUID } from 'node:crypto';
+// Catálogos de prompts/contratos do Motor: imports estáticos (sem sufixo .js)
+// porque o runtime da API roda TypeScript direto via @swc-node/register (CJS).
+// Imports dinâmicos com sufixo .js quebravam a resolução em runtime
+// (MODULE_NOT_FOUND) e faziam o HelpDesk cair sempre no prompt de fallback.
+import { AGENT_PROMPT_CATALOG } from '../src/prompts/prompt-catalog';
+import { OUTPUT_CONTRACT_CATALOG } from '../src/prompts/output-contract-catalog';
+import { markersIn, renderPromptTemplate, validatePromptTemplate } from '../src/prompts/PromptTemplateEngine';
+import { composeDevelopmentPrompt } from '../src/prompts/PromptComposition';
 import { limitesDoDiaCivilUTC, resolveTimezone } from '../src/shared/timezone';
 import type {
   ProjetoResumo,
@@ -887,7 +895,6 @@ export class GerenteAgentesService {
   }
 
   private async catalogEntry(chave: string) {
-    const { AGENT_PROMPT_CATALOG } = await import('../src/prompts/prompt-catalog.js');
     const entry = AGENT_PROMPT_CATALOG.find((item) => item.key === chave);
     if (!entry) throw new BadRequestException(`Prompt desconhecido: ${chave}`);
     return entry;
@@ -895,7 +902,6 @@ export class GerenteAgentesService {
 
   /** Variação síncrona (para fluxos sem await — listarPrompts). */
   private catalogEntryStatic(chave: string) {
-    const { AGENT_PROMPT_CATALOG } = require('../src/prompts/prompt-catalog.js') as typeof import('../src/prompts/prompt-catalog.js');
     const entry = AGENT_PROMPT_CATALOG.find((item) => item.key === chave);
     if (!entry) throw new BadRequestException(`Prompt desconhecido: ${chave}`);
     return entry;
@@ -903,11 +909,6 @@ export class GerenteAgentesService {
 
   /** Sincroniza metadados canônicos sem sobrescrever textos editados. */
   private async sincronizarCatalogoPrompts() {
-    const [{ AGENT_PROMPT_CATALOG }, { OUTPUT_CONTRACT_CATALOG }, { validatePromptTemplate }] = await Promise.all([
-      import('../src/prompts/prompt-catalog.js'),
-      import('../src/prompts/output-contract-catalog.js'),
-      import('../src/prompts/PromptTemplateEngine.js'),
-    ]);
     const db = await this.dbDoMotor();
     const activeContracts = new Map<string, number>();
     for (const entry of OUTPUT_CONTRACT_CATALOG) {
@@ -1049,7 +1050,6 @@ export class GerenteAgentesService {
     const [prompt] = await db.select().from(promptsAgentes).where(eq(promptsAgentes.id, id)).limit(1);
     if (!prompt) throw new NotFoundException('Prompt não encontrado');
     const entry = await this.catalogEntry(prompt.chave);
-    const { validatePromptTemplate } = await import('../src/prompts/PromptTemplateEngine.js');
     const allowed = [...entry.markers, ...(entry.contractKey ? ['**CONTRATOSAIDA**'] : [])];
     const validation = validatePromptTemplate(texto, allowed, entry.contractKey ? ['**CONTRATOSAIDA**'] : []);
     if (!validation.ok) throw new BadRequestException({ message: 'Máscaras inválidas', validation });
@@ -1067,7 +1067,6 @@ export class GerenteAgentesService {
     const [prompt] = await db.select().from(promptsAgentes).where(eq(promptsAgentes.id, promptId)).limit(1);
     if (!prompt) throw new NotFoundException('Prompt não encontrado');
     const entry = await this.catalogEntry(prompt.chave);
-    const { validatePromptTemplate } = await import('../src/prompts/PromptTemplateEngine.js');
     const validation = validatePromptTemplate(version.texto, [...entry.markers, ...(entry.contractKey ? ['**CONTRATOSAIDA**'] : [])], entry.contractKey ? ['**CONTRATOSAIDA**'] : []);
     if (entry.contractKey && !version.contratoVersaoId) throw new BadRequestException('Selecione uma versão de contrato para publicar este prompt');
     if (!validation.ok) throw new BadRequestException({ message: 'Versão inválida', validation });
@@ -1099,8 +1098,6 @@ export class GerenteAgentesService {
     const [prompt] = await db.select().from(promptsAgentes).where(eq(promptsAgentes.id, id)).limit(1);
     if (!prompt) throw new NotFoundException('Prompt não encontrado');
     const entry = await this.catalogEntry(prompt.chave);
-    const { markersIn, renderPromptTemplate, validatePromptTemplate } = await import('../src/prompts/PromptTemplateEngine.js');
-    const { composeDevelopmentPrompt } = await import('../src/prompts/PromptComposition.js');
     const validation = validatePromptTemplate(texto, [...entry.markers, ...(entry.contractKey ? ['**CONTRATOSAIDA**'] : [])], entry.contractKey ? ['**CONTRATOSAIDA**'] : []);
     if (!validation.ok) return { validation, rendered: null };
     let contractInstructions = '';
