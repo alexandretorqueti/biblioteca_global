@@ -37,6 +37,7 @@ import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.
 import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitrine-personalidade.module"
 import { VitrineIngestModule } from "./modules/vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "./modules/vitrine-provisionamento/vitrine-provisionamento.module"
+import { VitrineWhatsappModule } from "./modules/vitrine-whatsapp/vitrine-whatsapp.module"
 
 @Module({
   imports: [
@@ -56,6 +57,11 @@ import { VitrineProvisionamentoModule } from "./modules/vitrine-provisionamento/
     // sem rotas, ordem irrelevante no stack; o worker (subtarefa 2) injeta
     // o VitrineProvisionamentoService.
     VitrineProvisionamentoModule,
+    // Canal WhatsApp da vitrine (macro #10, posição 8/11): registra rotas
+    // públicas sob `vitrine/pedidos/:token/whatsapp*` — ANTES do CrudModule
+    // (mesma lição de ordem do VitrinePublicaModule: rotas estáticas sob
+    // `vitrine/` vencem o padrão `:slug/:resource`).
+    VitrineWhatsappModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env", resolve(__dirname, "..", "..", "..", ".env")],

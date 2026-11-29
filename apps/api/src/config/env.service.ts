@@ -359,6 +359,23 @@ export class EnvService {
     return this.config.get<string>("VITRINE_AGENTE_MODEL") ?? ""
   }
 
+  // ── Vitrine IA — canal WhatsApp (macro #10, posição 8/11) ──
+  //
+  // RF-22 (sem hardcode): getters SEM default literal no TypeScript —
+  // `required()` nomeia a variável; o default do token (vazio) vive apenas
+  // em `infra/docker/compose.biblioteca.yaml` e `.env.example`. Lidos POR
+  // CHAMADA pela bridge (trocar o gateway é mexer só em configuração).
+
+  /** Base HTTP do BFF/gateway de WhatsApp usado pela vitrine (obrigatório ao parear). */
+  get vitrineWhatsappBffUpstream(): string {
+    return this.required("VITRINE_WHATSAPP_BFF_UPSTREAM")
+  }
+
+  /** Token de serviço do gateway (opcional; sem default e nunca commitado). */
+  get vitrineWhatsappBffToken(): string {
+    return this.config.get<string>("VITRINE_WHATSAPP_BFF_TOKEN") ?? ""
+  }
+
   // ── Vitrine IA — worker de provisionamento (macro #10, posição 7/11) ──
   //
   // Diferente dos demais getters RF-22, estes têm default literal no TS

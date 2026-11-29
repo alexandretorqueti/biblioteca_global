@@ -1125,6 +1125,11 @@ export class CrudService {
       }
 
       const linha = await this.detalhar(projeto, resource, insertId, escopoOrganizacao)
+      // Hook opcional pós-commit (extensões que propagam efeito de negócio —
+      // ex.: alcance de WhatsApp ao agente). Sem hook = fluxo inalterado.
+      if (escopo) {
+        await escopo.extensao.posEscrita?.(db, tabela, linha, escopo.ctx, "create")
+      }
       await this.publicarEventoCrud(projeto, resource, "created", linha)
       return linha
     } catch (erro: unknown) {
@@ -1240,6 +1245,10 @@ export class CrudService {
         await this.sincronizarPivots(db, camposPivot, pivots.valores, id, escopo)
       }
       const linha = await this.detalhar(projeto, resource, id, escopoOrganizacao)
+      // Hook opcional pós-commit — ver `criar` (aditivo, plataforma preservada).
+      if (escopo) {
+        await escopo.extensao.posEscrita?.(db, tabela, linha, escopo.ctx, "update")
+      }
       await this.publicarEventoCrud(projeto, resource, "updated", linha)
       return linha
     } catch (erro: unknown) {

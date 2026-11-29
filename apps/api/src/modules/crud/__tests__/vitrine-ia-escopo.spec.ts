@@ -10,6 +10,11 @@
  * - campos de fluxo (pedidos/documentos/agentes_provisionados/
  *   configuracoes_whatsapp): POST/PUT com a chave → 400 claro, ANTES de
  *   abrir conexão; sem a chave, escrita normal;
+ * - alcance do WhatsApp (REQ-D-009): `validarEscrita`/`validarAtualizacao`
+ *   com a MESMA regra do endpoint público e `posEscrita` propagando só para
+ *   `configuracoes_whatsapp` (colaborador instalado; sem colaborador ou em
+ *   outras tabelas — no-op; extensões sem hook, como gestao-tarefas,
+ *   mantêm o fluxo nativo do CrudService);
  * - RBAC visualizador: a regra nativa da plataforma (service recusa criar;
  *   controller exige @Roles admin/gerente/operador em PUT/DELETE e libera
  *   GET) — comprovada por teste, sem alteração na plataforma;
@@ -28,6 +33,7 @@ import {
   VitrineIaEscopo,
   SLUG_VITRINE_IA,
 } from "../escopo/vitrine-ia.escopo"
+import { GestaoTarefasGlobalEscopo } from "../escopo/gestao-tarefas-global.escopo"
 import {
   CRUD_ESCOPO_EXTENSIONS,
   type ContextoEscopoCrud,
@@ -168,6 +174,145 @@ describe("VitrineIaEscopo — campos de fluxo nunca graváveis (prepararCorpo)",
       const corpo: Record<string, unknown> = { status: "ignorado", nome: "X" }
       expect(() => extensao.prepararCorpo(tabelas[resource]!, corpo, ctx, "create")).not.toThrow()
     }
+  })
+})
+
+describe("VitrineIaEscopo — alcance do WhatsApp na escrita do painel (REQ-D-009)", () => {
+  const db = {} as unknown as ProjetoDb
+  const configWa = tabelas.configuracoes_whatsapp!
+  const planos = tabelas.planos!
+
+  it("validarEscrita é async por contrato da interface", () => {
+    // smoke de assinatura — as chamadas abaixo dependem disso
+    const p = extensao.validarEscrita(db, planos, { nome: "X" }, ctx, "create")
+    expect(p).toBeInstanceOf(Promise)
+    return p
+  })
+
+  it("create whitelist sem numerosPermitidos → 400 claro (mesma regra do endpoint)", async () => {
+    await expect(
+      extensao.validarEscrita(db, configWa, { alcance: "whitelist" }, ctx, "create"),
+    ).rejects.toThrow(BadRequestException)
+    await expect(
+      extensao.validarEscrita(db, configWa, { alcance: "whitelist", numerosPermitidos: [] }, ctx, "create"),
+    ).rejects.toThrow(/whitelist exige/)
+  })
+
+  it("create whitelist com número fora de E.164 → 400 citando o número", async () => {
+    await expect(
+      extensao.validarEscrita(
+        db, configWa,
+        { alcance: "whitelist", numerosPermitidos: ["5511999998888", "+12"] },
+        ctx, "create",
+      ),
+    ).rejects.toThrow(/E\.164.*5511999998888/s)
+  })
+
+  it("create 'todos' trazendo lista → 400 (estado ambíguo não persiste)", async () => {
+    await expect(
+      extensao.validarEscrita(
+        db, configWa,
+        { alcance: "todos", numerosPermitidos: ["+5511999998888"] },
+        ctx, "create",
+      ),
+    ).rejects.toThrow(/todos.*não usa numerosPermitidos/s)
+  })
+
+  it("create válido (whitelist E.164 / todos sem lista) passa", async () => {
+    await expect(
+      extensao.validarEscrita(
+        db, configWa,
+        { alcance: "whitelist", numerosPermitidos: ["+5511999998888"] },
+        ctx, "create",
+      ),
+    ).resolves.toBeUndefined()
+    await expect(
+      extensao.validarEscrita(db, configWa, { alcance: "todos" }, ctx, "create"),
+    ).resolves.toBeUndefined()
+  })
+
+  it("chaves snake_case do payload direto da API valem a mesma regra", async () => {
+    await expect(
+      extensao.validarEscrita(
+        db, configWa,
+        { alcance: "whitelist", numeros_permitidos: JSON.stringify(["+5511999998888"]) },
+        ctx, "create",
+      ),
+    ).resolves.toBeUndefined()
+    await expect(
+      extensao.validarEscrita(db, configWa, { alcance: "whitelist", numeros_permitidos: "[]" }, ctx, "create"),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("update com só uma das chaves fica para validarAtualizacao (merge)", async () => {
+    await expect(
+      extensao.validarEscrita(db, configWa, { alcance: "whitelist" }, ctx, "update"),
+    ).resolves.toBeUndefined()
+  })
+
+  it("tabelas fora de configuracoes_whatsapp nunca são vetadas pela regra", async () => {
+    await expect(
+      extensao.validarEscrita(db, planos, { alcance: "whitelist" }, ctx, "create"),
+    ).resolves.toBeUndefined()
+  })
+
+  it("validarAtualizacao: estado FINAL mesclado — trocar só alcance p/ whitelist sem números → 400", async () => {
+    await expect(
+      extensao.validarAtualizacao!(
+        db, configWa, { alcance: "whitelist" },
+        { id: 1, alcance: "todos", numerosPermitidos: null }, ctx,
+      ),
+    ).rejects.toThrow(/whitelist exige/)
+  })
+
+  it("validarAtualizacao: limpar números em linha whitelist → 400", async () => {
+    await expect(
+      extensao.validarAtualizacao!(
+        db, configWa, { numerosPermitidos: [] },
+        { id: 1, alcance: "whitelist", numerosPermitidos: ["+5511999998888"] }, ctx,
+      ),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("validarAtualizacao: merge válido passa; payload sem chaves de alcance é no-op", async () => {
+    await expect(
+      extensao.validarAtualizacao!(
+        db, configWa, { alcance: "whitelist", numerosPermitidos: ["+554133334444"] },
+        { id: 1, alcance: "todos", numerosPermitidos: null }, ctx,
+      ),
+    ).resolves.toBeUndefined()
+    await expect(
+      extensao.validarAtualizacao!(db, configWa, { ativo: false }, { id: 1, alcance: "whitelist" }, ctx),
+    ).resolves.toBeUndefined()
+    await expect(
+      extensao.validarAtualizacao!(db, planos, { alcance: "whitelist" }, {}, ctx),
+    ).resolves.toBeUndefined()
+  })
+
+  it("posEscrita: propaga SOMENTE configuracoes_whatsapp com a linha comitada", async () => {
+    const chamadas: Array<Record<string, unknown>> = []
+    const comColaborador = new VitrineIaEscopo(async (_db, linha) => {
+      chamadas.push(linha)
+    })
+    const linhaWa = { id: 3, agente_id: 20, alcance: "whitelist", numeros_permitidos: '["+5511999998888"]' }
+    await comColaborador.posEscrita!(db, configWa, linhaWa, ctx, "update")
+    expect(chamadas).toEqual([linhaWa])
+    await comColaborador.posEscrita!(db, planos, { id: 1, nome: "X" }, ctx, "create")
+    expect(chamadas).toHaveLength(1) // outra tabela não dispara propagação
+  })
+
+  it("posEscrita sem colaborador instalado → no-op (escrita do painel como antes)", async () => {
+    await expect(
+      extensao.posEscrita!(db, configWa, { id: 3, alcance: "todos" }, ctx, "update"),
+    ).resolves.toBeUndefined()
+  })
+
+  it("plataforma preservada: extensões sem o hook (gestao-tarefas) mantêm posEscrita inexistente", () => {
+    // Vista pela interface, o membro opcional simplesmente não existe na
+    // implementação — o CrudService (`?.`) nunca chama propagação para esse
+    // slug (additivo, plataforma preservada).
+    const gestao: ExtensaoEscopoCrud = new GestaoTarefasGlobalEscopo()
+    expect(gestao.posEscrita).toBeUndefined()
   })
 })
 
