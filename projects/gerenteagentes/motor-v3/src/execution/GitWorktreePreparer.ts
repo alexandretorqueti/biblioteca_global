@@ -557,7 +557,28 @@ export class GitWorktreePreparer {
     await execFileAsync('git', ['fetch', 'origin', input.baseBranch], { cwd: repo })
     const baseRef = `origin/${input.baseBranch}`
     const { stdout: headRef } = await execFileAsync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: path }).catch(() => ({ stdout: '' }))
-    if (headRef.trim() !== `refs/heads/${branch}`) await execFileAsync('git', ['checkout', branch], { cwd: path })
+    if (headRef.trim() !== `refs/heads/${branch}`) {
+      // Worktree detached OU branch já usada por outro worktree (checkout é
+      // rejeitado: "is already used by worktree at ..." — incidente b3595,
+      // 2026-11-29). Sem checkout, o merge --no-ff de origem externa falha
+      // ("merge is not possible, multiple branches specified") e um merge
+      // local não avança a ref. Recuperação: mover a ref para o commit já
+      // apontado pelo worktree (mesma ref: sem conflito de exclusividade) e
+      // resetar o worktree para ela. O merge subsequente avança a ref de
+      // forma legítima. Best-effort por contrato do método (chamado em
+      // syncInterruptedIntegrations): falha aqui é engolidida pelo chamador.
+      try {
+        const { stdout: headCommit } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path })
+        if (!/^[a-f0-9]{7,64}$/i.test(headCommit.trim())) return 'skipped'
+        const { stdout: refCommit } = await execFileAsync('git', ['rev-parse', branch], { cwd: repo })
+        if (refCommit.trim() !== headCommit.trim()) {
+          await execFileAsync('git', ['update-ref', `refs/heads/${branch}`, headCommit.trim()], { cwd: repo })
+          await execFileAsync('git', ['reset', '--hard', 'HEAD'], { cwd: path })
+        }
+      } catch {
+        return 'skipped'
+      }
+    }
 
     const baseAlreadyMerged = await execFileAsync('git', ['merge-base', '--is-ancestor', baseRef, branch], { cwd: repo })
       .then(() => true, () => false)
