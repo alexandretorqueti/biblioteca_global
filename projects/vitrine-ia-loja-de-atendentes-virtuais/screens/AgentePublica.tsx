@@ -19,6 +19,11 @@
  * (localStorage com fallback de geração) — é o `chatKey` aceito pelo
  * runtime; sem ele a API rejeita a sessão. A veracidade da conversa vem
  * sempre do servidor; a UI não inventa mensagens.
+ *
+ * Fase 2 (REQ-F-013/014, posição 11/11): o driver é embrulhado por
+ * `criarClienteComPonteIsa`, que extrai blocos ```vitrine-isa``` das
+ * respostas do agente e os comunica ao host do iframe via postMessage —
+ * transparente quando a página roda no topo (autoatendimento preservado).
  */
 import { useMemo, type ReactNode } from "react"
 import { useParams } from "react-router-dom"
@@ -26,6 +31,7 @@ import { Box, Container, Typography } from "@mui/material"
 import { AgentChat } from "@biblioteca-global/ui"
 import { createAgentChatClient } from "@biblioteca-global/api-client"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
+import { criarClienteComPonteIsa } from "./ponte-isa"
 
 /** Rótulo genérico do chat — a identidade do agente vive no runtime. */
 export const ROTULO_AGENTE_PUBLICO = "Atendente Virtual"
@@ -73,27 +79,29 @@ export default function AgentePublica(): ReactNode {
   const client = useMemo(() => {
     if (!agenteId || !bundle) return undefined
     const visitorKey = obterVisitorKey(agenteId)
-    return createAgentChatClient({
-      http: bundle.http,
-      agentId: agenteId,
-      visitorKey,
-      endpoints: {
-        // Endpoints públicos do runtime isa-chat (prefijo "/api" já vem da
-        // baseUrl do bundle) — mesmos caminhos que o alpha-chat exercita.
-        sessionPath: "/session",
-        sendPath: "/chat/send",
-        historyPath: (chatId) => `/chat/${encodeURIComponent(chatId)}/history`,
-        visitPath: "/site-visit",
-        // O runtime espera `chatKey` (não `visitorKey`) e o agentId no body.
-        buildSessionBody: ({ visitorKey: key, agentId: id }) => ({ chatKey: key, agentId: id }),
-        buildSendBody: ({ chatId, text, attachments }) => ({
-          chatId,
-          text,
-          agentId: agenteId,
-          ...(attachments && attachments.length > 0 ? { attachments } : {}),
-        }),
-      },
-    })
+    return criarClienteComPonteIsa(
+      createAgentChatClient({
+        http: bundle.http,
+        agentId: agenteId,
+        visitorKey,
+        endpoints: {
+          // Endpoints públicos do runtime isa-chat (prefijo "/api" já vem da
+          // baseUrl do bundle) — mesmos caminhos que o alpha-chat exercita.
+          sessionPath: "/session",
+          sendPath: "/chat/send",
+          historyPath: (chatId) => `/chat/${encodeURIComponent(chatId)}/history`,
+          visitPath: "/site-visit",
+          // O runtime espera `chatKey` (não `visitorKey`) e o agentId no body.
+          buildSessionBody: ({ visitorKey: key, agentId: id }) => ({ chatKey: key, agentId: id }),
+          buildSendBody: ({ chatId, text, attachments }) => ({
+            chatId,
+            text,
+            agentId: agenteId,
+            ...(attachments && attachments.length > 0 ? { attachments } : {}),
+          }),
+        },
+      }),
+    )
   }, [agenteId, bundle])
 
   if (!agenteId || !client) {

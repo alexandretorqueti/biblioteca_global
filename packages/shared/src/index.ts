@@ -354,6 +354,24 @@ export type {
   VitrineCheckoutResposta,
 } from "./vitrine-pedidos"
 
+// Vitrine ISA — contrato da ponte ISA→formulário (macro #10, fase 2,
+// posição 11/11 — subtarefa 1; REQ-F-003/012/013/014, RF-13/RF-15).
+export {
+  VITRINE_ISA_VERSAO,
+  vitrineIsaCamposSchema,
+  vitrineIsaAbrirFormularioSchema,
+  vitrineIsaPreenchimentoSchema,
+  vitrineIsaMensagemSchema,
+  extrairBlocosIsa,
+} from "./vitrine-isa"
+export type {
+  VitrineIsaCampos,
+  VitrineIsaAbrirFormulario,
+  VitrineIsaPreenchimento,
+  VitrineIsaMensagem,
+  ExtrairBlocosIsaResultado,
+} from "./vitrine-isa"
+
 // Vitrine IA — contrato do gerador de personalidades (macro #10, posição 5/11 — subtarefa 1)
 export {
   VITRINE_PERSONALIDADE_CONTRATO_VERSAO,
