@@ -2124,6 +2124,7 @@ export class GerenteAgentesService {
 
     const batchId = `manual-confirm-${randomUUID()}`;
     const now = new Date();
+    let realtimeEventId: string | null = null;
     await db.transaction(async (tx) => {
       const [existente] = await tx
         .select({ id: deployRequests.id, status: deployRequests.status })
@@ -2131,29 +2132,62 @@ export class GerenteAgentesService {
         .where(eq(deployRequests.tarefaId, tarefaId))
         .limit(1);
 
-      if (existente?.status === 'succeeded') return;
-
-      if (existente) {
-        await tx.update(deployRequests).set({
-          status: 'succeeded',
-          batchId,
-          lastError: null,
-          finishedAt: now,
-          updatedAt: now,
-        }).where(eq(deployRequests.id, existente.id));
-      } else {
-        await tx.insert(deployRequests).values({
-          tarefaId,
-          repoPath: config.repoPath,
-          status: 'succeeded',
-          batchId,
-          requestedAt: now,
-          finishedAt: now,
-          updatedAt: now,
-        });
+      if (existente?.status !== 'succeeded') {
+        if (existente) {
+          await tx.update(deployRequests).set({
+            status: 'succeeded',
+            batchId,
+            lastError: null,
+            finishedAt: now,
+            updatedAt: now,
+          }).where(eq(deployRequests.id, existente.id));
+        } else {
+          await tx.insert(deployRequests).values({
+            tarefaId,
+            repoPath: config.repoPath,
+            status: 'succeeded',
+            batchId,
+            requestedAt: now,
+            finishedAt: now,
+            updatedAt: now,
+          });
+        }
+        await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true });
       }
-      await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true });
+
+      // Publicação realtime no mesmo tx do fato (padrão de criarTarefa):
+      // sem isto a bolinha do Mapa só se movia no tick do poller de fallback
+      // (30s). O despachar ocorre após o commit, via realtimeBoundary.
+      realtimeEventId = randomUUID();
+      const [ultimoSeq] = await tx
+        .select({ seq: realtimeEventOutbox.perTaskSeq })
+        .from(realtimeEventOutbox)
+        .where(eq(realtimeEventOutbox.taskId, tarefaId))
+        .orderBy(desc(realtimeEventOutbox.perTaskSeq))
+        .limit(1);
+      await tx.insert(realtimeEventOutbox).values({
+        eventId: realtimeEventId,
+        taskId: tarefaId,
+        sourceTaskId: tarefa.externalId ?? null,
+        projectId: REALTIME_TENANT_PROJECT_ID,
+        subtaskId: null,
+        type: 'task.status.changed',
+        previousStatus: 'completed',
+        status: 'deployed',
+        payload: {
+          previousStatus: 'completed',
+          status: 'deployed',
+          managedProjectId: Number(tarefa.projetoId),
+        },
+        perTaskSeq: Number(ultimoSeq?.seq ?? 0) + 1,
+        deliveryStatus: 'pending',
+        attempts: 0,
+      });
     });
+
+    if (realtimeEventId && this.realtimeBoundary) {
+      await this.realtimeBoundary.despachar(db, tarefaId, [realtimeEventId]);
+    }
 
     return { id: tarefaId, status: 'deployed', batchId, message: 'Deploy confirmado' };
   }

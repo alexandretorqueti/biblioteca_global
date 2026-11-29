@@ -715,7 +715,11 @@ export default function OperationMapScreen() {
     setAcaoTarefa("confirm-deploy")
     try {
       await bundle.http.request("POST", `/gerenteagentes/tarefas/${id}/confirm-deploy`, { auth: "access" })
-      // A atualização acontece via WebSocket (evento task.status.changed no canal "map")
+      // Otimista: move a bolinha e o cabeçalho na hora, sem esperar o WebSocket
+      // (o backend agora publica task.status.changed no commit, mas a resposta
+      // do próprio POST já é prova suficiente do fato).
+      setTasks(prev => prev.map(t => t.id === id ? { ...t, status: "deployed" } : t))
+      setDetail(prev => prev?.task ? { ...prev, task: { ...prev.task, status: "deployed" } } : prev)
     } catch (e) {
       setError(e instanceof Error ? e.message : "Erro ao confirmar deploy.")
     } finally {
