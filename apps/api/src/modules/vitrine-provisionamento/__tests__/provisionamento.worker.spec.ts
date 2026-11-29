@@ -41,6 +41,7 @@ import {
 } from "@biblioteca-global/shared"
 import {
   agentesProvisionados,
+  alertasFalhas,
   documentos,
   pedidos,
   planos,
@@ -55,6 +56,11 @@ import type { VitrineIngestService } from "../../vitrine-ingest/vitrine-ingest.s
 import type { VitrinePersonalidadeService, GerarPersonalidadeEntrada } from "../../vitrine-personalidade/personalidade.service"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento.module"
 import { VitrineProvisionamentoService } from "../provisionamento.service"
+import { VitrineAlertasController } from "../vitrine-alertas.controller"
+import { VitrineAlertasService } from "../vitrine-alertas.service"
+import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard"
+import { ProjectScopeGuard } from "../../../common/guards/project-scope.guard"
+import { AUTH_REPOSITORY } from "../../auth/auth.repository"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
   type OpenClawConsoleTransporte,
@@ -164,11 +170,13 @@ const NOME_PEDIDOS = getTableName(pedidos)
 const NOME_AGENTES = getTableName(agentesProvisionados)
 const NOME_DOCUMENTOS = getTableName(documentos)
 const NOME_PLANOS = getTableName(planos)
+const NOME_ALERTAS = getTableName(alertasFalhas)
 const MAPAS: Record<string, Map<string, string>> = {
   [NOME_PEDIDOS]: mapaColunas(pedidos),
   [NOME_AGENTES]: mapaColunas(agentesProvisionados),
   [NOME_DOCUMENTOS]: mapaColunas(documentos),
   [NOME_PLANOS]: mapaColunas(planos),
+  [NOME_ALERTAS]: mapaColunas(alertasFalhas),
 }
 
 // ============================================================================
@@ -196,6 +204,7 @@ class WorkerDbFake {
     [NOME_AGENTES]: [],
     [NOME_DOCUMENTOS]: [],
     [NOME_PLANOS]: [],
+    [NOME_ALERTAS]: [],
   }
   readonly ops: Operacao[] = []
   /** Simula corrida: o UPDATE condicional 'pago'→'provisionando' não afeta linhas. */
@@ -279,6 +288,13 @@ class WorkerDbFake {
 
   agente(pedidoId: number): Registro | undefined {
     return this.linhas[NOME_AGENTES]!.find((item) => Number(item.pedido_id) === pedidoId)
+  }
+
+  /** Alertas de falha persistidos (tabela operacional `alertas_falha`). */
+  alertas(pedidoId?: number): Registro[] {
+    return this.linhas[NOME_ALERTAS]!.filter(
+      (l) => pedidoId === undefined || Number(l.pedido_id) === pedidoId,
+    )
   }
 
   build(): ProjetoDbLike {
@@ -366,7 +382,11 @@ class WorkerDbFake {
               erro.code = "ER_DUP_ENTRY"
               return Promise.reject(erro)
             }
-            this.linhas[nome]!.push({ id: this.sequencial++, tentativas: 0, ...linha })
+            const padrao: Registro =
+              nome === NOME_AGENTES
+                ? { id: this.sequencial++, tentativas: 0 }
+                : { id: this.sequencial++ }
+            this.linhas[nome]!.push({ ...padrao, ...linha })
             return Promise.resolve([{ affectedRows: 1 }] as never)
           },
         }
@@ -417,6 +437,12 @@ interface FakesWorker {
   gerarPersonalidade: ReturnType<typeof vi.fn<(entrada: GerarPersonalidadeEntrada) => Promise<PersonalidadeResponseV1>>>
   processarIngest: ReturnType<typeof vi.fn<(pedidoId: number) => Promise<void>>>
   enviarAlerta: ReturnType<typeof vi.fn<(texto: string) => Promise<void>>>
+  /**
+   * Quantidade de linhas já persistidas em `alertas_falha` NO MOMENTO de cada
+   * send — prova da ordem exigida: o worker grava o alerta ANTES de notificar
+   * (falha do sender não pode perder o registro).
+   */
+  alertasNoMomentoDoSend: number[]
   avancar: (ms: number) => void
 }
 
@@ -458,13 +484,11 @@ function montarWorker(opts: {
         }
       : async () => undefined,
   )
-  const enviarAlerta = vi.fn<(texto: string) => Promise<void>>(
-    opts.alertaFalha
-      ? async () => {
-          throw new Error("telegram indisponível")
-        }
-      : async () => undefined,
-  )
+  const alertasNoMomentoDoSend: number[] = []
+  const enviarAlerta = vi.fn<(texto: string) => Promise<void>>(async () => {
+    alertasNoMomentoDoSend.push(db.linhas[NOME_ALERTAS]!.length)
+    if (opts.alertaFalha) throw new Error("telegram indisponível")
+  })
 
   const env = {
     vitrineWebBaseUrl: "http://localhost:5174",
@@ -494,6 +518,7 @@ function montarWorker(opts: {
     gerarPersonalidade,
     processarIngest,
     enviarAlerta,
+    alertasNoMomentoDoSend,
     avancar: (ms: number) => {
       agora += ms
     },
@@ -657,7 +682,8 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
     })
     f.db.seedPedido({ id: 10, status: "pago" })
 
-    // 1ª tentativa (kick): falha, mas retry pendente — nada final.
+    // 1ª tentativa (kick): falha, mas retry pendente — nada final (nem alerta
+    // efêmero nem registro persistido).
     await f.worker.processarPedido(10)
     expect(f.gerarPersonalidade).toHaveBeenCalledTimes(1)
     expect(f.db.pedido(10).status).toBe("provisionando")
@@ -665,6 +691,7 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
     expect(f.db.agente(10)!.status).toBe("provisionando")
     expect(String(f.db.agente(10)!.ultimo_erro)).toContain("PersonalidadeContratoError")
     expect(f.enviarAlerta).not.toHaveBeenCalled()
+    expect(f.db.alertas()).toHaveLength(0)
     expect(logsCapturados.some((m) => m.startsWith("WARN") && m.includes("tentativa 1/3"))).toBe(true)
 
     // Reconciliação antes do backoff vencido → não retenta.
@@ -691,11 +718,24 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
     expect(alerta).toContain("pedido 10")
     expect(alerta).toContain("PersonalidadeContratoError")
 
-    // Reconciliação posterior: pedido fora do scan → nada re-executa.
+    // REQ-NF-002: a falha definitiva deixa registro PERSISTIDO antes do send —
+    // no momento da notificação já havia exatamente 1 linha na tabela.
+    expect(f.alertasNoMomentoDoSend).toEqual([1])
+    const [linhaAlerta] = f.db.alertas(10)
+    expect(linhaAlerta).toBeDefined()
+    expect(linhaAlerta!.origem).toBe("provisionamento")
+    expect(linhaAlerta!.classe).toBe("permanente")
+    expect(linhaAlerta!.resolvido).toBe(false)
+    expect(Number(linhaAlerta!.pedido_id)).toBe(10)
+    expect(Number(linhaAlerta!.agente_id)).toBe(Number(f.db.agente(10)!.id))
+    expect(String(linhaAlerta!.mensagem)).toContain("PersonalidadeContratoError")
+
+    // Reconciliação posterior: pedido fora do scan → nada re-executa, nada duplica.
     f.avancar(100_000)
     await f.worker.reconciliar()
     expect(f.gerarPersonalidade).toHaveBeenCalledTimes(3)
     expect(f.enviarAlerta).toHaveBeenCalledTimes(1)
+    expect(f.db.alertas(10)).toHaveLength(1)
   })
 
   it("máximas tentativas 1 falha direto para 'falha' com alerta", async () => {
@@ -710,6 +750,7 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
     expect(f.db.pedido(10).status).toBe("falha")
     expect(f.db.agente(10)!.status).toBe("falha")
     expect(f.enviarAlerta).toHaveBeenCalledTimes(1)
+    expect(f.db.alertas(10)).toHaveLength(1)
   })
 
   it("falha do sender de alerta não impede a falha limpa (loga)", async () => {
@@ -724,6 +765,35 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
     await expect(f.worker.processarPedido(10)).resolves.toBeUndefined()
     expect(f.db.pedido(10).status).toBe("falha")
     expect(logsCapturados.some((m) => m.startsWith("ERROR") && m.includes("Falha ao alertar"))).toBe(true)
+    // O registro persistido sobrevive à queda do sender (evidência não se perde).
+    expect(f.db.alertas(10)).toHaveLength(1)
+    expect(f.alertasNoMomentoDoSend).toEqual([1])
+  })
+
+  it("falha do worker com INSERT do alerta quebrado: send e falha limpa seguem (cinto)", async () => {
+    const f = montarWorker({ maxTentativas: 1, personalidade: async () => { throw erroContrato() } })
+    f.db.seedPedido({ id: 10, status: "pago" })
+    // Simula banco que rejeita a tabela de alertas (ex.: migração não aplicada).
+    const buildOriginal = f.db.build.bind(f.db)
+    f.db.build = () => {
+      const real = buildOriginal() as unknown as { insert: (t: unknown) => unknown }
+      const original = real.insert.bind(real) as (t: unknown) => unknown
+      real.insert = (t: unknown) =>
+        getTableName(t as never) === NOME_ALERTAS
+          ? {
+              values: async () => {
+                throw new Error("Table 'alertas_falha' doesn't exist")
+              },
+            }
+          : original(t)
+      return real as never
+    }
+    await expect(f.worker.processarPedido(10)).resolves.toBeUndefined()
+    expect(f.db.pedido(10).status).toBe("falha")
+    expect(f.enviarAlerta).toHaveBeenCalledTimes(1)
+    expect(
+      logsCapturados.some((m) => m.startsWith("ERROR") && m.includes("Falha ao persistir alerta")),
+    ).toBe(true)
   })
 
   it("ingest que lança não bloqueia a entrega — provisiona com o que foi extraído", async () => {
@@ -868,6 +938,7 @@ describe("VitrineProvisionamentoWorker — idempotência", () => {
 
     expect(f.db.pedido(10).status).toBe("falha")
     expect(f.enviarAlerta).not.toHaveBeenCalled()
+    expect(f.db.alertas()).toHaveLength(0)
     semTentativasEsperadas(f)
   })
 
@@ -883,6 +954,11 @@ describe("VitrineProvisionamentoWorker — idempotência", () => {
     expect(f.db.agente(10)!.tentativas).toBe(3)
     expect(f.enviarAlerta).toHaveBeenCalledTimes(1)
     expect(f.enviarAlerta.mock.calls[0]![0]).toContain("motivo anterior")
+    // Retomada com tentativas esgotadas também persiste (o alerta é por
+    // transição real para 'falha', não por processo).
+    expect(f.db.alertas(10)).toHaveLength(1)
+    expect(String(f.db.alertas(10)[0]!.mensagem)).toContain("motivo anterior")
+    expect(Number(f.db.alertas(10)[0]!.agente_id)).toBe(Number(f.db.agente(10)!.id))
     semTentativasEsperadas(f)
   })
 
@@ -1252,6 +1328,8 @@ describe("VitrineProvisionamentoModule — wiring", () => {
               OPENCLAW_CONSOLE_TOKEN: "",
               VITRINE_AGENTE_WORKSPACE_ROOT: "/data/agentes",
               VITRINE_AGENTE_MODEL: "",
+              // AuthModule (stack de guards da rota administrativa de alertas).
+              JWT_SECRET: "segredo-de-teste-vitrine-alertas",
             }),
           ],
         }),
@@ -1268,10 +1346,20 @@ describe("VitrineProvisionamentoModule — wiring", () => {
         criarAgente: async () => ({ ok: true, agentId: "ag" }),
         escreverArquivosContexto: async () => ({ ok: true, agentId: "ag", files: [], workspace: "/x" }),
       } satisfies OpenClawConsoleTransporte)
+      // Guards da rota administrativa de alertas (auth global só no app real).
+      .overrideProvider(AUTH_REPOSITORY)
+      .useValue({})
+      .overrideGuard(JwtAuthGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(ProjectScopeGuard)
+      .useValue({ canActivate: () => true })
       .compile()
 
     expect(ref.get(VitrineProvisionamentoWorker)).toBeInstanceOf(VitrineProvisionamentoWorker)
     expect(ref.get(VitrineProvisionamentoService)).toBeInstanceOf(VitrineProvisionamentoService)
+    // Subtarefa 2 (posição 10/11): rota administrativa de alertas montada no módulo.
+    expect(ref.get(VitrineAlertasController)).toBeInstanceOf(VitrineAlertasController)
+    expect(ref.get(VitrineAlertasService)).toBeInstanceOf(VitrineAlertasService)
     await ref.close()
   })
 

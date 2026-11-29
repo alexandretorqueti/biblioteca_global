@@ -15,6 +15,13 @@
       "when": 1795879708231,
       "tag": "0001_dapper_doomsday",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "5",
+      "when": 1795932465437,
+      "tag": "0002_outstanding_magik",
+      "breakpoints": true
     }
   ]
 }
