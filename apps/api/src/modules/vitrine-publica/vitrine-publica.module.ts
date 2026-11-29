@@ -21,6 +21,12 @@
  * gatilho pós-pagamento em `VitrinePedidosService.receberWebhook`. Direção
  * única vitrine-publica → vitrine-ingest (sem ciclo de módulos).
  *
+ * Importa VitrineProvisionamentoModule (posição 7/11 — subtarefa 2) para o
+ * kick do worker no MESMO ponto do gatilho de ingest (primeira transição a
+ * 'pago'). Direção única vitrine-publica → vitrine-provisionamento; o
+ * worker resolve o banco por proxy lazy (padrão VITRINE_INGEST_DB), nunca
+ * importa este módulo de volta.
+ *
  * Registro: PRIMEIRO import do AppModule — rotas estáticas sob `vitrine/`
  * precisam ser descobertas antes de `:slug/:resource` do CrudModule
  * (lição verificada na subtarefa 1 da posição 2/11; manter).
@@ -28,12 +34,13 @@
 import { Module } from "@nestjs/common"
 import { BillingModule } from "../billing/billing.module"
 import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
+import { VitrineProvisionamentoModule } from "../vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VitrinePedidosService } from "./vitrine-pedidos.service"
 
 @Module({
-  imports: [BillingModule, VitrineIngestModule],
+  imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule],
   controllers: [VitrinePublicaController],
   providers: [VitrinePublicaService, VitrinePedidosService],
   exports: [VitrinePublicaService, VitrinePedidosService],

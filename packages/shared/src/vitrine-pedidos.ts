@@ -17,8 +17,12 @@
  * - a resposta de criação carrega SOMENTE o token de acompanhamento e dados
  *   de confirmação; a de acompanhamento somente o pedido do cliente
  *   (dados do negócio, nome do plano, ciclo, status, metadados dos
- *   documentos) — `id`, `pagamentoId`, `linkAgente`, `scriptEmbed`,
- *   `caminhoArmazenamento`, `textoExtraido` jamais atravessam (strict).
+ *   documentos) — `id`, `pagamentoId`, `caminhoArmazenamento`,
+ *   `textoExtraido` jamais atravessam (strict);
+ * - `linkAgente`/`scriptEmbed` são entregas finais do provisionamento
+ *   (macro #10, posição 7/11 — ampliação ADITIVA do contrato de
+ *   acompanhamento): opcionais, presentes SOMENTE quando status='entregue'
+ *   (refine dedicado); na criação seguem proibidos pelo strict de `dados`.
  */
 import { z } from "zod"
 import { isValidBrPhone } from "./canais-whatsapp"
@@ -145,7 +149,13 @@ export type VitrinePedidoDocumento = z.infer<
  * Resposta de GET /api/vitrine/pedidos/:token — exclusivamente o pedido do
  * token: dados do negócio, nome do plano, ciclo, status e metadados dos
  * documentos. Nenhum id interno, caminho de armazenamento, texto extraído
- * ou campo de fluxo (pagamentoId/linkAgente/scriptEmbed) faz parte.
+ * ou campo de fluxo (pagamentoId) faz parte.
+ *
+ * `linkAgente`/`scriptEmbed` (ampliação aditiva — macro #10, posição 7/11):
+ * opcionais no shape, mas o refine abaixo os REJEITA em qualquer status que
+ * não seja 'entregue' — o cliente só recebe as entregas finais quando o
+ * agente existe em produção (REQ-F-017/REQ-F-020). Maxlengths espelham
+ * `schema.ts` (link_agente varchar 300).
  */
 export const vitrinePedidoAcompanhamentoSchema = z
   .object({
@@ -159,8 +169,26 @@ export const vitrinePedidoAcompanhamentoSchema = z
     status: vitrinePedidoStatusSchema,
     criadoEm: z.string().min(1),
     documentos: z.array(vitrinePedidoDocumentoSchema),
+    linkAgente: z
+      .string()
+      .trim()
+      .min(1, "linkAgente vazio")
+      .max(300, "linkAgente excede o limite")
+      .optional(),
+    scriptEmbed: z.string().min(1, "scriptEmbed vazio").optional(),
   })
   .strict()
+  .superRefine((valor, ctx) => {
+    if (
+      valor.status !== "entregue" &&
+      (valor.linkAgente !== undefined || valor.scriptEmbed !== undefined)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "linkAgente/scriptEmbed só acompanham pedidos com status 'entregue'",
+      })
+    }
+  })
 export type VitrinePedidoAcompanhamento = z.infer<
   typeof vitrinePedidoAcompanhamentoSchema
 >

@@ -112,6 +112,10 @@ services:
       # defaults vivem AQUI e no .env.example, nunca no TypeScript.
       VITRINE_AGENTE_WORKSPACE_ROOT: ${VITRINE_AGENTE_WORKSPACE_ROOT:-/data/workspace/projects/agentes}
       VITRINE_AGENTE_MODEL: ${VITRINE_AGENTE_MODEL:-}
+      # Worker de provisionamento (subtarefa 2): intervalo de reconciliação e
+      # máximo de tentativas por pedido antes da falha limpa + alerta.
+      VITRINE_PROVISIONAMENTO_INTERVALO_MS: ${VITRINE_PROVISIONAMENTO_INTERVALO_MS:-60000}
+      VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS: ${VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS:-5}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_DLQ_CHAT_ID: ${TELEGRAM_DLQ_CHAT_ID:-}
       OPENCLAW_CONSOLE_URL: ${OPENCLAW_CONSOLE_URL}

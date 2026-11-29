@@ -55,6 +55,7 @@ import type { EnvService } from "../../../config/env.service"
 import { VitrinePublicaModule } from "../vitrine-publica.module"
 import { BillingModule } from "../../billing/billing.module"
 import { VitrineIngestModule } from "../../vitrine-ingest/vitrine-ingest.module"
+import { VitrineProvisionamentoModule } from "../../vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrinePublicaController } from "../vitrine-publica.controller"
 import { VitrinePublicaService } from "../vitrine-publica.service"
 import {
@@ -840,9 +841,11 @@ describe("VitrinePublicaController — rotas públicas de pedido", () => {
     const imports = (Reflect.getMetadata("imports", VitrinePublicaModule) ?? []) as unknown[]
     expect(providers).toContain(VitrinePedidosService)
     // Sem módulos de auth; importações: BillingModule (checkout MP —
-    // macro #10 4/11) e VitrineIngestModule (gatilho do ingest de
-    // conhecimento — macro #10 6/11; direção única, sem ciclo).
-    expect(imports).toEqual([BillingModule, VitrineIngestModule])
+    // macro #10 4/11), VitrineIngestModule (gatilho do ingest de
+    // conhecimento — macro #10 6/11; direção única, sem ciclo) e
+    // VitrineProvisionamentoModule (kick do worker de provisionamento —
+    // macro #10 7/11; direção única, sem ciclo).
+    expect(imports).toEqual([BillingModule, VitrineIngestModule, VitrineProvisionamentoModule])
   })
 
   it("garante contra falha de escrita: resposta de criação não vaza caminho físico", async () => {

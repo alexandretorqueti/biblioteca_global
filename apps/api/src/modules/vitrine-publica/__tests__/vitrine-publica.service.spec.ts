@@ -40,6 +40,7 @@ import { VitrinePublicaController } from "../vitrine-publica.controller"
 import { VitrinePublicaModule } from "../vitrine-publica.module"
 import { BillingModule } from "../../billing/billing.module"
 import { VitrineIngestModule } from "../../vitrine-ingest/vitrine-ingest.module"
+import { VitrineProvisionamentoModule } from "../../vitrine-provisionamento/vitrine-provisionamento.module"
 import {
   normalizarFaq,
   normalizarMetrica,
@@ -479,10 +480,12 @@ describe("VitrinePublicaModule — composição mínima", () => {
     expect(providers).toContain(VitrinePublicaService)
     // Nenhum módulo de auth é importado: a rota é pública por construção.
     // As únicas importações permitidas são BillingModule (gateway PSP para o
-    // checkout/webhook da vitrine — macro #10 4/11) e VitrineIngestModule
-    // (gatilho pós-pagamento do ingest de conhecimento — macro #10 6/11;
-    // direção única vitrine-publica → vitrine-ingest, sem auth, sem ciclo).
-    expect(imports).toEqual([BillingModule, VitrineIngestModule])
+    // checkout/webhook da vitrine — macro #10 4/11), VitrineIngestModule
+    // (gatilho pós-pagamento do ingest de conhecimento — macro #10 6/11) e
+    // VitrineProvisionamentoModule (kick do worker de provisionamento —
+    // macro #10 7/11); direções únicas vitrine-publica → cada um, sem auth,
+    // sem ciclo.
+    expect(imports).toEqual([BillingModule, VitrineIngestModule, VitrineProvisionamentoModule])
   })
 
   it("resposta agregada tem exatamente as 5 coleções do contrato", async () => {
