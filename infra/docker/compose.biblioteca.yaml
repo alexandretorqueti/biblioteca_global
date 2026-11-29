@@ -107,6 +107,11 @@ services:
       # RF-22: defaults vivem AQUI e no .env.example, nunca no TypeScript.
       VITRINE_INGEST_MAX_CARACTERES: ${VITRINE_INGEST_MAX_CARACTERES:-200000}
       VITRINE_INGEST_TIMEOUT_MS: ${VITRINE_INGEST_TIMEOUT_MS:-30000}
+      # Provisionamento OpenClaw (vitrine-ia — macro #10, posição 7/11): raiz
+      # dos workspaces dos agentes provisionados + modelo padrão. RF-22:
+      # defaults vivem AQUI e no .env.example, nunca no TypeScript.
+      VITRINE_AGENTE_WORKSPACE_ROOT: ${VITRINE_AGENTE_WORKSPACE_ROOT:-/data/workspace/projects/agentes}
+      VITRINE_AGENTE_MODEL: ${VITRINE_AGENTE_MODEL:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_DLQ_CHAT_ID: ${TELEGRAM_DLQ_CHAT_ID:-}
       OPENCLAW_CONSOLE_URL: ${OPENCLAW_CONSOLE_URL}

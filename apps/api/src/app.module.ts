@@ -36,6 +36,7 @@ import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
 import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitrine-personalidade.module"
 import { VitrineIngestModule } from "./modules/vitrine-ingest/vitrine-ingest.module"
+import { VitrineProvisionamentoModule } from "./modules/vitrine-provisionamento/vitrine-provisionamento.module"
 
 @Module({
   imports: [
@@ -51,6 +52,10 @@ import { VitrineIngestModule } from "./modules/vitrine-ingest/vitrine-ingest.mod
     // subtarefa 1): sem rotas, ordem irrelevante no stack; o gatilho é o
     // webhook de VitrinePedidosService (VitrinePublicaModule importa este).
     VitrineIngestModule,
+    // Bridge do OpenClaw Console (macro #10, posição 7/11 — subtarefa 1):
+    // sem rotas, ordem irrelevante no stack; o worker (subtarefa 2) injeta
+    // o VitrineProvisionamentoService.
+    VitrineProvisionamentoModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env", resolve(__dirname, "..", "..", "..", ".env")],

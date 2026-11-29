@@ -333,6 +333,32 @@ export class EnvService {
     return value
   }
 
+  // ── Vitrine IA — provisionamento OpenClaw (macro #10, posição 7/11) ──
+  //
+  // RF-22 (sem hardcode): getters SEM default literal no TypeScript —
+  // `required()` nomeia a variável; os defaults vivem apenas em
+  // `infra/docker/compose.biblioteca.yaml` e `.env.example`.
+
+  /** URL base do OpenClaw Console (obrigatória para a bridge de provisionamento). */
+  get openclawConsoleUrl(): string {
+    return this.required("OPENCLAW_CONSOLE_URL")
+  }
+
+  /** Token de serviço do Console (opcional; sem default e nunca commitado). */
+  get openclawConsoleToken(): string {
+    return this.config.get<string>("OPENCLAW_CONSOLE_TOKEN") ?? ""
+  }
+
+  /** Raiz dos workspaces dos agentes provisionados (obrigatória; final = raiz/subcaminho). */
+  get vitrineAgenteWorkspaceRoot(): string {
+    return this.required("VITRINE_AGENTE_WORKSPACE_ROOT")
+  }
+
+  /** Modelo padrão dos agentes provisionados (opcional; ausente → campo ausente no body). */
+  get vitrineAgenteModel(): string {
+    return this.config.get<string>("VITRINE_AGENTE_MODEL") ?? ""
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }
