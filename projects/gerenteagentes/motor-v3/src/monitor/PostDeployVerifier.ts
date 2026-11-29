@@ -667,7 +667,14 @@ export class PostDeployVerifier {
       }
 
       const [testRunRows] = await this.pool.query<TestRunRow[]>(
-        `SELECT id, phase, status, passed_count, failed_count, duration_ms
+        // b3585: `test_runs` não tem coluna `duration_ms` — o schema registra
+        // started_at/finished_at. A query literal quebrava toda verificação
+        // pós-deploy com ER_BAD_FIELD_ERROR (o contexto é parte crítica do
+        // veredito; sem ele o batch fica 'failed' sem veredito).
+        `SELECT id, phase, status, passed_count, failed_count,
+                CASE WHEN started_at IS NOT NULL AND finished_at IS NOT NULL
+                     THEN ROUND(TIMESTAMPDIFF(MICROSECOND, started_at, finished_at) / 1000)
+                     ELSE NULL END AS duration_ms
            FROM test_runs
           WHERE tarefa_id = ?
           ORDER BY id DESC
