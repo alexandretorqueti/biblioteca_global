@@ -94,6 +94,10 @@ services:
       VITRINE_UPLOAD_MAX_BYTES: ${VITRINE_UPLOAD_MAX_BYTES:-10485760}
       # Back_urls do checkout MP da vitrine (tela pública de acompanhamento).
       VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # Ponte ISA→formulário (macro #10, fase 2, posição 11/11): id do agente de
+      # vendas do widget da vitrine. Gate de fase — vazio ⇒ nenhum iframe é
+      # montado e a compra assistida fica desligada (REQ-F-014).
+      VITRINE_ISA_VENDAS_AGENT_ID: ${VITRINE_ISA_VENDAS_AGENT_ID:-}
       # Gerador de personalidades (vitrine-ia — macro #10, posição 5/11): agente
       # provedor selecionável sem hardcode (RF-22). Os defaults vivem AQUI e no
       # .env.example — nunca no TypeScript. Chamar o cliente sem upstream/agent

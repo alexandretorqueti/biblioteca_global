@@ -6,6 +6,11 @@
  * só conhece estes campos. strict() em todos os níveis é a garantia de que
  * NENHUM campo interno (id, ativo, ordem, pedidos, credenciais, fluxos)
  * atravessa o contrato.
+ *
+ * Fase 2 (posição 11/11 — subtarefa 2): `isaVendasAgenteId` é o único
+ * escalar do contrato — gate de fase da ponte ISA (env
+ * `VITRINE_ISA_VENDAS_AGENT_ID`); ausente na entrada, o parse aplica o
+ * default `""` (widget não montado).
  */
 import { describe, expect, it } from "vitest"
 import { vitrinePublicaConteudoSchema } from "../vitrine-publica"
@@ -55,7 +60,28 @@ describe("vitrinePublicaConteudoSchema — resposta válida", () => {
 
   it("aceita coleções vazias (projeto recém-criado sem conteúdo ativo)", () => {
     const vazio = { textos: [], planos: [], metricas: [], faq: [], segmentos: [] }
-    expect(vitrinePublicaConteudoSchema.parse(vazio)).toEqual(vazio)
+    expect(vitrinePublicaConteudoSchema.parse(vazio)).toEqual({
+      ...vazio,
+      isaVendasAgenteId: "",
+    })
+  })
+
+  it("aplica default \"\" ao isaVendasAgenteId ausente (gate de fase fechado)", () => {
+    // CONTEUDO_VALIDO é o payload antigo, sem o escalar — o contrato
+    // completa com "" (respostas de API pré-fase 2 continuam parseando).
+    expect(vitrinePublicaConteudoSchema.parse(CONTEUDO_VALIDO).isaVendasAgenteId).toBe("")
+  })
+
+  it("preserva isaVendasAgenteId publicado e rejeita tipo errado", () => {
+    expect(
+      vitrinePublicaConteudoSchema.parse({
+        ...CONTEUDO_VALIDO,
+        isaVendasAgenteId: "isa-vendas-42",
+      }).isaVendasAgenteId,
+    ).toBe("isa-vendas-42")
+    expect(() =>
+      vitrinePublicaConteudoSchema.parse({ ...CONTEUDO_VALIDO, isaVendasAgenteId: 42 }),
+    ).toThrow()
   })
 
   it("textos carregam a chave whatsapp_link (WhatsApp centralizado)", () => {

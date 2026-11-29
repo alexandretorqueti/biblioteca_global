@@ -19,6 +19,12 @@
  * - a resposta agregada é validada por `vitrinePublicaConteudoSchema`
  *   (strict) antes de sair — desvio de forma é erro no servidor, nunca
  *   vazamento.
+ *
+ * Fase 2 (macro #10, posição 11/11 — subtarefa 2; REQ-F-012/REQ-F-014): o
+ * agregado também expõe `isaVendasAgenteId`, lido do env
+ * `VITRINE_ISA_VENDAS_AGENT_ID` via `EnvService` (gate de fase: vazio ⇒ a
+ * vitrine não monta o widget da ISA de vendas). É o único escalar do
+ * contrato — configuração publicada, nunca dado interno de tabela.
  */
 import { Inject, Injectable, Logger, NotFoundException } from "@nestjs/common"
 import { asc, eq } from "drizzle-orm"
@@ -32,6 +38,7 @@ import {
   type VitrinePublicaTexto,
 } from "@biblioteca-global/shared"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
+import { EnvService } from "../../config/env.service"
 import { projetos } from "../../../../../database/schema"
 import {
   itensFaq,
@@ -137,6 +144,7 @@ export class VitrinePublicaService {
   constructor(
     @Inject(CORE_DB) private readonly coreDb: CoreDb,
     @Inject(PROJECT_DB_FACTORY) private readonly factory: ProjectDbFactory,
+    private readonly env: EnvService,
   ) {}
 
   /** Conteúdo ativo da vitrine, no formato do contrato compartilhado. */
@@ -179,6 +187,8 @@ export class VitrinePublicaService {
       metricas: (linhasMetricas as RegistroDesconhecido[]).map(normalizarMetrica),
       faq: (linhasFaq as RegistroDesconhecido[]).map(normalizarFaq),
       segmentos: (linhasSegmentos as RegistroDesconhecido[]).map(normalizarSegmento),
+      // Gate de fase da ponte ISA (subtarefa 2): env publicado, nunca tabela.
+      isaVendasAgenteId: this.env.vitrineIsaVendasAgentId,
     }
     // Barreira final: a resposta SÓ sai se couber no contrato strict (nenhuma
     // chave extra sobrevivente a uma eventual regressão de mapeamento).

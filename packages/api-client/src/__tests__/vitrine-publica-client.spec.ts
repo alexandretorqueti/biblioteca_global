@@ -22,6 +22,7 @@ const conteudo: VitrinePublicaConteudo = {
   metricas: [{ valor: "24/7", rotulo: "Atendimento contínuo" }],
   faq: [{ pergunta: "Preciso trocar de número?", resposta: "Não." }],
   segmentos: [{ titulo: "Clínicas", descricao: "Agendamento", icone: "hospital" }],
+  isaVendasAgenteId: "",
 }
 
 describe("VitrinePublicaClient", () => {

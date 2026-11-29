@@ -16,6 +16,12 @@
  * O único elemento estático é o mock visual do chat da ISA no hero —
  * device-frame decorativo (aria-hidden) autorizado pela subtarefa; não
  * veicula copy comercial, planos ou dados.
+ *
+ * Fase 2 (macro #10, posição 11/11 — subtarefa 2; REQ-F-003/012/014): com
+ * `isaVendasAgenteId` publicado no conteúdo (env `VITRINE_ISA_VENDAS_AGENT_ID`),
+ * a página monta o widget da ISA de vendas (`WidgetIsaVendas` — iframe de
+ * mesma origem, padrão `montarScriptEmbed`); vazio ⇒ gate fechado, nenhum
+ * iframe — autoatendimento intacto (REQ-F-014).
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
 import { Link } from "react-router-dom"
@@ -45,6 +51,7 @@ import type {
   VitrinePublicaTexto,
 } from "@biblioteca-global/shared"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
+import { WidgetIsaVendas } from "./widget-isa"
 
 type EstadoCarregamento = "carregando" | "pronto" | "erro" | "vazio"
 
@@ -184,7 +191,15 @@ export default function VitrinePublica(): ReactNode {
       .obterConteudo()
       .then((dados) => {
         if (!vivo) return
-        const temConteudo = Object.values(dados).some((lista) => lista.length > 0)
+        // "vazio" refere-se às coleções de conteúdo; `isaVendasAgenteId` é
+        // gate de configuração e jamais deve fingir conteúdo publicado.
+        const temConteudo = [
+          dados.textos,
+          dados.planos,
+          dados.metricas,
+          dados.faq,
+          dados.segmentos,
+        ].some((lista) => lista.length > 0)
         setConteudo(dados)
         setEstado(temConteudo ? "pronto" : "vazio")
       })
@@ -614,6 +629,9 @@ export default function VitrinePublica(): ReactNode {
           </Container>
         </Box>
       )}
+
+      {/* Ponte ISA (fase 2): widget só existe com agente publicado — gate de fase. */}
+      <WidgetIsaVendas agenteId={conteudo.isaVendasAgenteId} />
     </Box>
   )
 }

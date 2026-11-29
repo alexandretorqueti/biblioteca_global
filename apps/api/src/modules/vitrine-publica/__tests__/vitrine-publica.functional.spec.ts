@@ -104,7 +104,17 @@ describe.skipIf(!hasMysql)(
       expect(res.status).toBe(200)
       expect(res.headers["content-type"]).toContain("application/json")
       expect(() => vitrinePublicaConteudoSchema.parse(res.body)).not.toThrow()
-      expect(Object.keys(res.body).sort()).toEqual(["faq", "metricas", "planos", "segmentos", "textos"])
+      expect(Object.keys(res.body).sort()).toEqual([
+        "faq",
+        "isaVendasAgenteId",
+        "metricas",
+        "planos",
+        "segmentos",
+        "textos",
+      ])
+      // Gate de fase da ponte ISA (subtarefa 2): sem env, o contrato expõe ""
+      // (a vitrine não monta o widget) — valor vem só do ambiente.
+      expect(res.body.isaVendasAgenteId).toBe("")
     })
 
     it("ignora Authorization inválida (rota pública de verdade)", async () => {

@@ -18,6 +18,7 @@
 import { describe, expect, it } from "vitest"
 import { NotFoundException } from "@nestjs/common"
 import { Column, Param, getTableName, type SQL } from "drizzle-orm"
+import type { EnvService } from "../../../config/env.service"
 import {
   vitrinePublicaConteudoSchema,
   type VitrinePublicaConteudo,
@@ -256,6 +257,8 @@ function montarHarness(opcoes?: {
   fixtures?: Partial<Fixtures>
   linhasProjetosCore?: Registro[]
   factoryObter?: ProjectDbFactory["obter"]
+  /** Env `VITRINE_ISA_VENDAS_AGENT_ID` publicado (gate de fase — subtarefa 2). */
+  isaVendasAgentId?: string
 }) {
   const fixture = { ...FIXTURE_PADRAO, ...opcoes?.fixtures }
   const contagem = { selects: 0, selectsCore: 0 }
@@ -271,7 +274,14 @@ function montarHarness(opcoes?: {
     opcoes?.linhasProjetosCore ?? [{ id: 8509 }],
     contagem,
   )
-  const service = new VitrinePublicaService(coreDb, factory)
+  const service = new VitrinePublicaService(
+    coreDb,
+    factory,
+    // EnvService fake: só o getter da ponte ISA é exercitado aqui.
+    {
+      vitrineIsaVendasAgentId: opcoes?.isaVendasAgentId ?? "",
+    } as unknown as EnvService,
+  )
   return { service, contagem, idsPedidosNaFactory }
 }
 
@@ -488,9 +498,27 @@ describe("VitrinePublicaModule — composição mínima", () => {
     expect(imports).toEqual([BillingModule, VitrineIngestModule, VitrineProvisionamentoModule])
   })
 
-  it("resposta agregada tem exatamente as 5 coleções do contrato", async () => {
+  it("resposta agregada tem exatamente as 5 coleções + o gate isaVendasAgenteId", async () => {
     const { service } = montarHarness()
     const resposta = (await service.obterConteudo()) as VitrinePublicaConteudo
-    expect(Object.keys(resposta).sort()).toEqual(["faq", "planos", "segmentos", "textos", "metricas"].sort())
+    expect(Object.keys(resposta).sort()).toEqual(
+      ["faq", "isaVendasAgenteId", "planos", "segmentos", "textos", "metricas"].sort(),
+    )
+  })
+
+  // ── Ponte ISA (macro #10, fase 2 — subtarefa 2; REQ-F-012/014) ──────────
+
+  it("expõe isaVendasAgenteId \"\" quando o env está ausente (gate fechado)", async () => {
+    const { service } = montarHarness({ isaVendasAgentId: "" })
+    const resposta = await service.obterConteudo()
+    expect(resposta.isaVendasAgenteId).toBe("")
+  })
+
+  it("propaga o env VITRINE_ISA_VENDAS_AGENT_ID para a resposta pública", async () => {
+    const { service } = montarHarness({ isaVendasAgentId: "isa-vendas-42" })
+    const resposta = await service.obterConteudo()
+    expect(resposta.isaVendasAgenteId).toBe("isa-vendas-42")
+    // Continua dentro do contrato strict — o escalar é chave pública autorizada.
+    expect(() => vitrinePublicaConteudoSchema.parse(resposta)).not.toThrow()
   })
 })
