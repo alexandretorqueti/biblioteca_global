@@ -31,6 +31,7 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => ({
 }))
 
 const CONTEUDO_COMPLETO: VitrinePublicaConteudo = {
+  isaVendasAgenteId: "",
   textos: [
     { chave: "hero_titulo", secao: "hero", conteudo: "Título único do hero" },
     { chave: "hero_subtitulo", secao: "hero", conteudo: "Subtítulo único do hero" },
@@ -179,7 +180,7 @@ describe("VitrinePublica", () => {
   })
 
   it("mostra estado vazio honesto quando não há conteúdo publicado", async () => {
-    estado.conteudo = { textos: [], planos: [], metricas: [], faq: [], segmentos: [] }
+    estado.conteudo = { textos: [], planos: [], metricas: [], faq: [], segmentos: [], isaVendasAgenteId: "" }
     renderizarTela()
     expect(await screen.findByTestId("vitrine-vazio")).toBeInTheDocument()
     expect(screen.queryByTestId("secao-hero")).not.toBeInTheDocument()
@@ -225,6 +226,22 @@ describe("VitrinePublica", () => {
     expect(secao).toHaveTextContent("Passo dois")
     expect(screen.getByText("1")).toBeInTheDocument()
     expect(screen.getByText("2")).toBeInTheDocument()
+  })
+
+  // ── Ponte ISA, lado do host (macro #10, fase 2 — subtarefa 2) ──────────
+
+  it("monta o widget da ISA quando o conteúdo publica isaVendasAgenteId", async () => {
+    estado.conteudo = { ...CONTEUDO_COMPLETO, isaVendasAgenteId: "isa-vendas-42" }
+    renderizarTela()
+    const iframe = await screen.findByTestId("widget-isa-vendas")
+    expect(iframe).toHaveAttribute("src", "/vitrine-ia/agente/isa-vendas-42")
+    expect(iframe).toHaveAttribute("title", "Atendente Virtual — compras")
+  })
+
+  it("gate de fase: isaVendasAgenteId vazio ⇒ nenhum iframe é montado", async () => {
+    renderizarTela()
+    await screen.findByText("Título único do hero")
+    expect(screen.queryByTestId("widget-isa-vendas")).not.toBeInTheDocument()
   })
 })
 

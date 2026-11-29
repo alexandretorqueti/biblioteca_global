@@ -278,6 +278,17 @@ export class EnvService {
     return this.config.get<string>("VITRINE_WEB_BASE_URL") ?? "http://localhost:5174"
   }
 
+  /**
+   * Id do agente de vendas publicado para o widget ISA da vitrine (fase 2 —
+   * macro #10, posição 11/11 — subtarefa 2; REQ-F-012/REQ-F-014). Gate de
+   * fase (RF-22: sem default literal de agente no código — o valor vem só do
+   * ambiente; vazio ⇒ `GET /vitrine/conteudo` expõe "" e a vitrine não monta
+   * o iframe). Trim defensivo — espaços não são id de agente.
+   */
+  get vitrineIsaVendasAgentId(): string {
+    return (this.config.get<string>("VITRINE_ISA_VENDAS_AGENT_ID") ?? "").trim()
+  }
+
   // ── Vitrine IA — gerador de personalidades (macro #10, posição 5/11) ──
   //
   // RF-22 (sem hardcode): NÃO existe default literal de agente/upstream no

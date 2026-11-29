@@ -13,7 +13,12 @@
  *   integracoes_externas/credenciaisCifradas, agentes_provisionados,
  *   configuracoes_whatsapp) faz parte do contrato — os objetos são
  *   `.strict()`, então chave não listada reprova o parse em qualquer ponta;
- * - `textos` inclui a chave `whatsapp_link` (WhatsApp centralizado — RF-9).
+ * - `textos` inclui a chave `whatsapp_link` (WhatsApp centralizado — RF-9);
+ * - `isaVendasAgenteId` é o ÚNICO escalar permitido: id do agente de vendas
+ *   publicado por env (`VITRINE_ISA_VENDAS_AGENT_ID`) para o widget da fase 2
+ *   (macro #10, posição 11/11 — subtarefa 2; REQ-F-012/REQ-F-014). Não é
+ *   coluna de tabela — é configuração de gate de fase: `""` ⇒ a vitrine não
+ *   monta o widget; opcional no input com default `""` no output.
  */
 import { z } from "zod"
 
@@ -88,6 +93,8 @@ export const vitrinePublicaConteudoSchema = z
     metricas: z.array(vitrinePublicaMetricaSchema),
     faq: z.array(vitrinePublicaFaqSchema),
     segmentos: z.array(vitrinePublicaSegmentoSchema),
+    /** Id do agente de vendas para o widget ISA da fase 2 (env; "" ⇒ sem widget). */
+    isaVendasAgenteId: z.string().default(""),
   })
   .strict()
 export type VitrinePublicaConteudo = z.infer<typeof vitrinePublicaConteudoSchema>

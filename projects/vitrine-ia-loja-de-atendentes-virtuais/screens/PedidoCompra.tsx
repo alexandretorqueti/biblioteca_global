@@ -25,8 +25,19 @@
  *
  * Nenhum copy comercial ou telefone é hardcoded aqui: rótulos são
  * funcionais (campos/ações) e os planos/texto vêm do conteúdo publicado.
+ *
+ * Fase 2 (macro #10, posição 11/11 — subtarefa 2; REQ-F-003/012/013/014):
+ * o `usePonteIsaFormulario` escuta postMessages de MESMA ORIGIN validados
+ * por `vitrineIsaMensagemSchema` (subtarefa 1) — `abrir_formulario` traz o
+ * formulário para exibição/foco e `preenchimento` aplica campo a campo no
+ * MESMO estado local que o usuário digitaria (incremental; edição manual
+ * subsequente vence o re-preenchimento; feedback discreto por campo, tudo
+ * segue editável). Submissão, validação Zod, multipart, checkout e
+ * acompanhamento permanecem intocados — a fonte única continua o backend.
+ * O widget (`WidgetIsaVendas`) repete o gate de fase: sem agente publicado,
+ * nada de iframe.
  */
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react"
 import { Link, useSearchParams } from "react-router-dom"
 import {
   Alert,
@@ -55,13 +66,16 @@ import CloseIcon from "@mui/icons-material/Close"
 import { ApiClientError, VitrinePublicaClient } from "@biblioteca-global/api-client"
 import {
   VITRINE_TEXTO_LIVRE_MAX_CHARS,
+  vitrineIsaMensagemSchema,
   vitrinePedidoDadosSchema,
+  type VitrineIsaCampos,
   type VitrinePedidoCiclo,
   type VitrinePedidoCriacaoResposta,
   type VitrinePublicaPlano,
 } from "@biblioteca-global/shared"
 import { formatTelefone } from "@biblioteca-global/ui"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
+import { WidgetIsaVendas } from "./widget-isa"
 
 /**
  * Limites ESPELHADOS do backend para comunicação e pré-checagem na UI
@@ -133,6 +147,103 @@ export function revisarArquivos(
 
 type ErrosCampo = Partial<Record<"nomeNegocio" | "nomeContato" | "email" | "telefone" | "plano" | "ciclo" | "consentimentoLgpd", string>>
 
+/**
+ * Campos que a ISA pode preencher — projeção da whitelist do contrato
+ * (`vitrineIsaCamposSchema` = `vitrinePedidoDadosSchema` sem consentimento,
+ * tudo opcional). `textoLivre`, arquivos e `consentimentoLgpd` NÃO existem
+ * aqui: continuam exclusivamente manuais.
+ */
+export type CampoPreenchivelIsa = keyof VitrineIsaCampos
+
+/** Aviso discreto exibido no helperText de campo preenchido pela ISA. */
+export const DICA_ISA_CAMPO = "Preenchido pela atendente — revise e edite à vontade"
+
+export interface PonteIsaFormularioResultado {
+  /** Campos ainda com valor vindo da ISA (feedback visual "editável"). */
+  preenchidosPorIsa: ReadonlySet<string>
+  /**
+   * Chamado no onChange manual de cada campo: marca prioridade do usuário
+   * (re-preenchimentos da ISA são ignorados para o campo) e retira a dica
+   * visual assim que o valor deixa de ser o da assistente.
+   */
+  marcarEdicaoManual: (campo: CampoPreenchivelIsa) => void
+}
+
+/**
+ * usePonteIsaFormulario — receptáculo da ponte ISA→formulário (REQ-F-003/
+ * 012/013). Regras de segurança e precedência:
+ * - só aceita mensagens com `event.origin === window.location.origin` — a
+ *   página do agente roda na MESMA origem da aplicação (src do widget), e
+ *   qualquer outra origem é descartada em silêncio;
+ * - payload validado por `vitrineIsaMensagemSchema` (strict, da subtarefa 1)
+ *   — schema inválido, `tipo` desconhecido ou campo fora da whitelist
+ *   simplesmente não chega ao formulário (sem exceção, sem console);
+ * - `abrir_formulario` delega ao host a exibição/foco do formulário;
+ * - `preenchimento` é incremental: cada mensagem pode trazer um subsetor de
+ *   `campos`; campo com edição manual posterior ao último preenchimento da
+ *   ISA NUNCA é sobrescrito (flag `editadoPorUsuario` por campo);
+ * - o que a ponte faz é apenas escrever no MESMO estado local que o usuário
+ *   digitaria — submissão/validação/checkout seguem intocados.
+ */
+export function usePonteIsaFormulario(parametros: {
+  /** `false` desliga a escuta (ex.: formulário já substituído pela confirmação). */
+  ativo: boolean
+  /** Aplica um valor de whitelist ao estado do formulário (campo a campo). */
+  aoAplicarCampo: (campo: CampoPreenchivelIsa, valor: string) => void
+  /** Traz o formulário para exibição/foco (`abrir_formulario`). */
+  aoAbrirFormulario: () => void
+}): PonteIsaFormularioResultado {
+  const { ativo, aoAplicarCampo, aoAbrirFormulario } = parametros
+  // Refs mantêm os callbacks correntes sem re-registrar o listener a cada
+  // render (o efeito depende apenas de `ativo`).
+  const aplicarRef = useRef(aoAplicarCampo)
+  aplicarRef.current = aoAplicarCampo
+  const abrirRef = useRef(aoAbrirFormulario)
+  abrirRef.current = aoAbrirFormulario
+  /** Campos editados manualmente — prioridade do usuário é pegajosa. */
+  const editadosPorUsuarioRef = useRef<Set<string>>(new Set())
+  const [preenchidosPorIsa, setPreenchidosPorIsa] = useState<Set<string>>(new Set())
+
+  useEffect(() => {
+    if (!ativo) return
+    const aoMensagem = (evento: MessageEvent): void => {
+      if (evento.origin !== window.location.origin) return
+      const resultado = vitrineIsaMensagemSchema.safeParse(evento.data)
+      if (!resultado.success) return
+      const mensagem = resultado.data
+      if (mensagem.tipo === "abrir_formulario") {
+        abrirRef.current()
+        return
+      }
+      for (const [campo, valor] of Object.entries(mensagem.campos) as [
+        CampoPreenchivelIsa,
+        string | undefined,
+      ][]) {
+        if (valor === undefined) continue
+        if (editadosPorUsuarioRef.current.has(campo)) continue
+        aplicarRef.current(campo, valor)
+        setPreenchidosPorIsa((atual) =>
+          atual.has(campo) ? atual : new Set(atual).add(campo),
+        )
+      }
+    }
+    window.addEventListener("message", aoMensagem)
+    return () => window.removeEventListener("message", aoMensagem)
+  }, [ativo])
+
+  const marcarEdicaoManual = useCallback((campo: CampoPreenchivelIsa): void => {
+    editadosPorUsuarioRef.current.add(campo)
+    setPreenchidosPorIsa((atual) => {
+      if (!atual.has(campo)) return atual
+      const proximo = new Set(atual)
+      proximo.delete(campo)
+      return proximo
+    })
+  }, [])
+
+  return { preenchidosPorIsa, marcarEdicaoManual }
+}
+
 type EstadoCarregamento = "carregando" | "pronto" | "erro"
 
 const ROTULO_CICLO: Record<VitrinePedidoCiclo, string> = {
@@ -151,6 +262,9 @@ export default function PedidoCompra(): ReactNode {
   // ── planos (fonte: conteúdo público ativo) ─────────────────────────────
   const [estadoPlanos, setEstadoPlanos] = useState<EstadoCarregamento>("carregando")
   const [planos, setPlanos] = useState<VitrinePublicaPlano[]>([])
+  // Gate de fase da ponte ISA (subtarefa 2): vem do conteúdo público
+  // (`isaVendasAgenteId`, env) — vazio ⇒ nem widget nem necessidade de escuta.
+  const [isaVendasAgenteId, setIsaVendasAgenteId] = useState("")
 
   const carregarPlanos = useCallback(() => {
     if (!cliente) {
@@ -164,6 +278,7 @@ export default function PedidoCompra(): ReactNode {
       .then((conteudo) => {
         if (!vivo) return
         setPlanos(conteudo.planos)
+        setIsaVendasAgenteId(conteudo.isaVendasAgenteId)
         setEstadoPlanos("pronto")
       })
       .catch(() => {
@@ -195,6 +310,57 @@ export default function PedidoCompra(): ReactNode {
   const [enviando, setEnviando] = useState(false)
   const [confirmacao, setConfirmacao] = useState<VitrinePedidoCriacaoResposta | null>(null)
   const [avisoCheckout, setAvisoCheckout] = useState<string | null>(null)
+
+  // ── Ponte ISA→formulário (fase 2 — subtarefa 2; REQ-F-003/012/013) ──────
+  const formularioRef = useRef<HTMLFormElement | null>(null)
+  const primeiroCampoRef = useRef<HTMLInputElement | null>(null)
+
+  /** Aplica um valor da whitelist no MESMO estado que a digitação usaria. */
+  const aoAplicarCampoIsa = useCallback((campo: CampoPreenchivelIsa, valor: string): void => {
+    switch (campo) {
+      case "nomeNegocio":
+        setNomeNegocio(valor)
+        break
+      case "nomeContato":
+        setNomeContato(valor)
+        break
+      case "email":
+        setEmail(valor)
+        break
+      case "telefone":
+        // Mesma máscara da digitação — o envio (`telefoneParaEnvio`) já
+        // tolera o formato mascarado.
+        setTelefone(formatTelefone(valor))
+        break
+      case "plano":
+        setPlano(valor)
+        break
+      case "ciclo":
+        setCiclo(valor === "anual" ? "anual" : "mensal")
+        break
+      case "informacoesNegocio":
+        setInformacoesNegocio(valor)
+        break
+    }
+  }, [])
+
+  const aoAbrirFormularioIsa = useCallback((): void => {
+    const form = formularioRef.current
+    if (form && typeof form.scrollIntoView === "function") {
+      form.scrollIntoView({ behavior: "smooth", block: "start" })
+    }
+    primeiroCampoRef.current?.focus()
+  }, [])
+
+  const { preenchidosPorIsa, marcarEdicaoManual } = usePonteIsaFormulario({
+    ativo: confirmacao === null,
+    aoAplicarCampo: aoAplicarCampoIsa,
+    aoAbrirFormulario: aoAbrirFormularioIsa,
+  })
+
+  /** Helper com feedback discreto quando o valor veio da ISA (campo editável). */
+  const ajudaCampo = (campo: CampoPreenchivelIsa, padrao: string): string =>
+    preenchidosPorIsa.has(campo) ? DICA_ISA_CAMPO : padrao
 
   // Pré-seleção vinda da vitrine (?plano=<nome>) — só vale se o plano está
   // entre os planos ativos publicados; caso contrário, o usuário escolhe.
@@ -357,8 +523,18 @@ export default function PedidoCompra(): ReactNode {
   }
 
   return (
-    <Container maxWidth="sm" sx={{ py: 6 }}>
-      <Stack spacing={3} component="form" onSubmit={aoEnviar} noValidate data-testid="pedido-form">
+    <>
+      {/* Ponte de fase 2: widget com gate — sem agente publicado, nenhum iframe. */}
+      <WidgetIsaVendas agenteId={isaVendasAgenteId} />
+      <Container maxWidth="sm" sx={{ py: 6 }}>
+      <Stack
+        spacing={3}
+        component="form"
+        onSubmit={aoEnviar}
+        noValidate
+        data-testid="pedido-form"
+        ref={formularioRef}
+      >
         <Box>
           <Typography variant="h4" component="h1" sx={{ fontWeight: 800 }}>
             Pedido de compra
@@ -378,9 +554,13 @@ export default function PedidoCompra(): ReactNode {
         <TextField
           label="Nome do negócio"
           value={nomeNegocio}
-          onChange={(e) => setNomeNegocio(e.target.value)}
+          onChange={(e) => {
+            setNomeNegocio(e.target.value)
+            marcarEdicaoManual("nomeNegocio")
+          }}
+          inputRef={primeiroCampoRef}
           error={Boolean(erros.nomeNegocio)}
-          helperText={erros.nomeNegocio ?? "Como sua empresa se chama"}
+          helperText={erros.nomeNegocio ?? ajudaCampo("nomeNegocio", "Como sua empresa se chama")}
           inputProps={{ maxLength: 160 }}
           required
           fullWidth
@@ -389,9 +569,12 @@ export default function PedidoCompra(): ReactNode {
         <TextField
           label="Nome do contato"
           value={nomeContato}
-          onChange={(e) => setNomeContato(e.target.value)}
+          onChange={(e) => {
+            setNomeContato(e.target.value)
+            marcarEdicaoManual("nomeContato")
+          }}
           error={Boolean(erros.nomeContato)}
-          helperText={erros.nomeContato ?? "Quem fala com a gente sobre este pedido"}
+          helperText={erros.nomeContato ?? ajudaCampo("nomeContato", "Quem fala com a gente sobre este pedido")}
           inputProps={{ maxLength: 160 }}
           required
           fullWidth
@@ -400,9 +583,12 @@ export default function PedidoCompra(): ReactNode {
         <TextField
           label="E-mail"
           value={email}
-          onChange={(e) => setEmail(e.target.value)}
+          onChange={(e) => {
+            setEmail(e.target.value)
+            marcarEdicaoManual("email")
+          }}
           error={Boolean(erros.email)}
-          helperText={erros.email ?? "Usado só para este pedido"}
+          helperText={erros.email ?? ajudaCampo("email", "Usado só para este pedido")}
           inputProps={{ maxLength: 160, type: "email" }}
           required
           fullWidth
@@ -411,9 +597,12 @@ export default function PedidoCompra(): ReactNode {
         <TextField
           label="Telefone (WhatsApp)"
           value={telefone}
-          onChange={(e) => setTelefone(formatTelefone(e.target.value))}
+          onChange={(e) => {
+            setTelefone(formatTelefone(e.target.value))
+            marcarEdicaoManual("telefone")
+          }}
           error={Boolean(erros.telefone)}
-          helperText={erros.telefone ?? "Com DDD — máscara aplicada automaticamente"}
+          helperText={erros.telefone ?? ajudaCampo("telefone", "Com DDD — máscara aplicada automaticamente")}
           inputProps={{ inputMode: "tel", maxLength: 20, "data-testid": "campo-telefone" }}
           required
           fullWidth
@@ -426,7 +615,10 @@ export default function PedidoCompra(): ReactNode {
             labelId="plano-label"
             label="Plano"
             value={plano}
-            onChange={(e) => setPlano(e.target.value)}
+            onChange={(e) => {
+              setPlano(e.target.value)
+              marcarEdicaoManual("plano")
+            }}
             error={Boolean(erros.plano)}
             disabled={estadoPlanos !== "pronto" || enviando}
             data-testid="campo-plano"
@@ -447,7 +639,7 @@ export default function PedidoCompra(): ReactNode {
             {estadoPlanos === "carregando" && "Carregando planos…"}
             {estadoPlanos === "erro" && "Não foi possível carregar os planos. Tente novamente."}
             {estadoPlanos === "pronto" && planos.length === 0 && "Nenhum plano disponível no momento."}
-            {estadoPlanos === "pronto" && planos.length > 0 && (erros.plano ?? "Selecione um plano ativo")}
+            {estadoPlanos === "pronto" && planos.length > 0 && (erros.plano ?? ajudaCampo("plano", "Selecione um plano ativo"))}
           </FormHelperText>
         </FormControl>
 
@@ -456,22 +648,32 @@ export default function PedidoCompra(): ReactNode {
           <RadioGroup
             row
             value={ciclo}
-            onChange={(e) => setCiclo(e.target.value === "anual" ? "anual" : "mensal")}
+            onChange={(e) => {
+              setCiclo(e.target.value === "anual" ? "anual" : "mensal")
+              marcarEdicaoManual("ciclo")
+            }}
           >
             <FormControlLabel value="mensal" control={<Radio />} label={ROTULO_CICLO.mensal} />
             <FormControlLabel value="anual" control={<Radio />} label={ROTULO_CICLO.anual} />
           </RadioGroup>
-          {erros.ciclo && <FormHelperText error>{erros.ciclo}</FormHelperText>}
+          {erros.ciclo ? (
+            <FormHelperText error>{erros.ciclo}</FormHelperText>
+          ) : (
+            preenchidosPorIsa.has("ciclo") && <FormHelperText>{DICA_ISA_CAMPO}</FormHelperText>
+          )}
         </FormControl>
 
         <TextField
           label="Informações do negócio (opcional)"
           value={informacoesNegocio}
-          onChange={(e) => setInformacoesNegocio(e.target.value)}
+          onChange={(e) => {
+            setInformacoesNegocio(e.target.value)
+            marcarEdicaoManual("informacoesNegocio")
+          }}
           multiline
           minRows={3}
           fullWidth
-          helperText="Resumo do que a atendente precisa saber sobre a sua empresa"
+          helperText={ajudaCampo("informacoesNegocio", "Resumo do que a atendente precisa saber sobre a sua empresa")}
         />
 
         <Box>
@@ -578,6 +780,7 @@ export default function PedidoCompra(): ReactNode {
           </Button>
         </Box>
       </Stack>
-    </Container>
+      </Container>
+    </>
   )
 }

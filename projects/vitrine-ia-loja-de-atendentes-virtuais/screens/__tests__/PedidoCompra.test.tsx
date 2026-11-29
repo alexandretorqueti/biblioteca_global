@@ -18,6 +18,7 @@ const CONTEUDO: VitrinePublicaConteudo = {
   metricas: [],
   faq: [],
   segmentos: [],
+  isaVendasAgenteId: "",
   planos: [
     {
       nome: "Plano Gama",

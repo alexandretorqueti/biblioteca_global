@@ -13,7 +13,7 @@ _A preencher após inspeção inicial._
 _A preencher após inspeção inicial._
 
 ## Decisões vigentes
-_Nenhuma registrada._
+- **Fase 2 (ponte ISA→formulário):** o id do agente de vendas do widget vem exclusivamente do env `VITRINE_ISA_VENDAS_AGENT_ID` (RF-22: sem default hardcoded). `GET /api/vitrine/conteudo` expõe `isaVendasAgenteId` (default `""`); valor vazio ⇒ nenhum iframe é montado e o caminho assistido fica desligado, com o autoatendimento intacto (gate de fase — REQ-F-014).
 
 ## Limitações e riscos conhecidos
 _Nenhum registrado._
