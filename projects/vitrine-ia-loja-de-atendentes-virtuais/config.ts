@@ -93,6 +93,15 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // pricing-ssot R3: tela custom do catálogo interno (fonte única de
+          // preço) + vínculo dos planos publicados — admin do projeto.
+          id: "planos_produto",
+          label: "Preços (interno)",
+          path: "planos-produto",
+          icon: "settings",
+          screen: { kind: "custom", componentId: "vitrine-planos-produto-admin" },
+        },
+        {
           id: "itens_faq",
           label: "FAQ",
           path: "itens_faq",

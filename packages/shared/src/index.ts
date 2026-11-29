@@ -311,6 +311,33 @@ export {
 
 // Vitrine pública — contrato de `GET /api/vitrine/conteudo` (macro #10, posição 2/11)
 export {
+  planoProdutoCicloSchema,
+  planoProdutoLimitesCotasSchema,
+  planoProdutoSchema,
+  planoProdutoListaSchema,
+  criarPlanoProdutoInputSchema,
+  atualizarPlanoProdutoInputSchema,
+  planoVitrineAdminSchema,
+  planoVitrineAdminListaSchema,
+  atualizarVinculoPlanoInputSchema,
+  planoProdutoEscritaRespostaSchema,
+  removerPlanoProdutoRespostaSchema,
+  atualizarVinculoRespostaSchema,
+} from "./plan-produto"
+export type {
+  PlanoProdutoCiclo,
+  PlanoProdutoLimitesCotas,
+  PlanoProduto,
+  CriarPlanoProdutoInput,
+  AtualizarPlanoProdutoInput,
+  PlanoVitrineAdmin,
+  AtualizarVinculoPlanoInput,
+  PlanoProdutoEscritaResposta,
+  RemoverPlanoProdutoResposta,
+  AtualizarVinculoResposta,
+} from "./plan-produto"
+
+export {
   vitrinePublicaSecaoSchema,
   vitrinePublicaTextoSchema,
   vitrinePublicaPlanoSchema,

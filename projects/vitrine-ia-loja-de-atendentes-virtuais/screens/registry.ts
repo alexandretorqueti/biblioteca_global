@@ -1,0 +1,11 @@
+/**
+ * Registry de telas custom do projeto `vitrine-ia-loja-de-atendentes-virtuais`.
+ * Consumido pela autodescoberta da web (`apps/web/src/project/registry/`):
+ * cada tela exporta seu `componentId` e a config do projeto o referencia em
+ * `screen: { kind: "custom", componentId }`.
+ */
+import PlanosProdutoAdminScreen, { componentId as planosProdutoId } from "./PlanosProdutoAdmin"
+
+export const customScreens = {
+  [planosProdutoId]: PlanosProdutoAdminScreen,
+}
