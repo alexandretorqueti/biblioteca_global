@@ -503,6 +503,7 @@ function montarWorker(opts: {
     { gerarPersonalidade: gerarPersonalidade } as unknown as VitrinePersonalidadeService,
     { processarPedido: processarIngest } as unknown as VitrineIngestService,
     { send: enviarAlerta } as unknown as BillingAlertSender,
+    undefined,
     {
       intervalMs: opts.intervalMs ?? 1000,
       maxTentativas: opts.maxTentativas ?? 3,
@@ -831,6 +832,7 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
       f.gerarPersonalidade as never,
       f.processarIngest as never,
       f.enviarAlerta as never,
+      undefined,
       { intervalMs: 1000, maxTentativas: 3, batchSize: 25 },
     )
     await expect(worker.processarPedido(10)).resolves.toBeUndefined()
@@ -1032,6 +1034,7 @@ describe("VitrineProvisionamentoWorker — reconciliação", () => {
       null as unknown as VitrinePersonalidadeService,
       null as unknown as VitrineIngestService,
       null as unknown as BillingAlertSender,
+      undefined,
       { intervalMs: 1000, maxTentativas: 3, batchSize: 25 },
     )
     await expect(worker.reconciliar()).resolves.toBeUndefined()

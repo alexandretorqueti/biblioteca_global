@@ -58,6 +58,7 @@ import type { BillingAlertSender } from "../billing/billing-reconciler"
 import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
 import { VitrinePersonalidadeService } from "../vitrine-personalidade/personalidade.service"
 import { VitrineProvisionamentoService } from "./provisionamento.service"
+import { VitrinePedidosEmailService } from "../vitrine-publica/vitrine-pedidos-email.service"
 import {
   comporArquivosContexto,
   comporArquivosPersonalidade,
@@ -149,6 +150,11 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
     @Inject(VitrinePersonalidadeService) private readonly personalidade: VitrinePersonalidadeService,
     @Inject(VitrineIngestService) private readonly ingest: VitrineIngestService,
     @Inject(PROVISIONAMENTO_ALERTAS) private readonly alertas: BillingAlertSender,
+    // E-mails de pedido (tarefa 1158) — @Optional mantém as construções de
+    // spec anteriores (sem o módulo de e-mail); em runtime o provider vem
+    // do VitrinePedidosEmailModule importado por este módulo.
+    @Optional() @Inject(VitrinePedidosEmailService)
+    private readonly emails?: VitrinePedidosEmailService,
     @Optional() optionsInput: ProvisionamentoWorkerOptions = {},
   ) {
     this.options = {
@@ -259,6 +265,10 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
         this.logger.log(`Pedido ${pedidoId} já reivindicado por outra corrida — skip`)
         return
       }
+      // E-mail de 'em processamento' (tarefa 1158): SOMENTE quando este
+      // processo fez a transição real pago→provisionando (affectedRows=1) —
+      // redelivery/corrida não reenvia. Fire-and-forget, nunca lança (R3).
+      void this.enviarMudancaStatusEmail(pedido, "provisionando")
     }
 
     const nome = nomeAgenteDoPedido(pedidoId)
@@ -490,10 +500,46 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
     link: string,
     script: string,
   ): Promise<void> {
-    await this.migrarPedido(db, pedidoId, "provisionando", "entregue", {
+    const alterou = await this.migrarPedido(db, pedidoId, "provisionando", "entregue", {
       linkAgente: link,
       scriptEmbed: script,
     })
+    // E-mail de 'pronto/entregue' (tarefa 1158): SOMENTE quando este
+    // processo fez a transição real provisionando→entregue (affectedRows=1).
+    // Retomada pós-crash (pedido já entregue) não reenvia. Fire-and-forget.
+    if (alterou) {
+      const pedido = await this.carregarPedido(db, pedidoId)
+      if (pedido) void this.enviarMudancaStatusEmail(pedido, "entregue")
+    }
+  }
+
+  /**
+   * Disparo do e-mail de mudança de status (tarefa 1158): lê o e-mail do
+   * cliente do pedido (a `carregarPedido` já traz `email`) e dispara a
+   * notificação — NUNCA lança (R3): qualquer falha termina em log e o
+   * fluxo do pedido segue. `falha` não gera e-mail ao cliente (decisão
+   * registrada — alerta interno já existe via alertasFalhas/Telegram).
+   */
+  private async enviarMudancaStatusEmail(
+    pedido: LinhaPedido,
+    novoStatus: StatusPedido,
+  ): Promise<void> {
+    if (novoStatus === "falha") return
+    try {
+      if (!this.emails) return
+      await this.emails.enviarMudancaStatus({
+        nomeContato: pedido.nomeContato,
+        email: pedido.email,
+        planoNome: "",
+        novoStatus,
+        token: "",
+        baseWeb: this.env.vitrineWebBaseUrl,
+      })
+    } catch (erro) {
+      this.logger.error(
+        `E-mail de ${novoStatus} do pedido ${pedido.id} falhou (sem efeito no fluxo): ${resumoDoErro(erro)}`,
+      )
+    }
   }
 
   private async carregarPedido(db: ProjetoDb, pedidoId: number): Promise<LinhaPedido | null> {
