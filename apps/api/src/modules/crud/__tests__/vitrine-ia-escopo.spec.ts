@@ -687,3 +687,199 @@ describe("CrudService + VitrineIaEscopo — CRUD responde pelas 10 tabelas", () 
     ).rejects.toThrow(/n/i)
   })
 })
+
+// ============================================================================
+// Cifra de credenciais na gravação + contrato de cadastro
+// (macro #10, posição 9/11 — subtarefa 1; REQ-F-024/REQ-I-005)
+// ============================================================================
+
+describe("VitrineIaEscopo — cifra de credenciais na gravação (transformarPreGravacao)", () => {
+  const cifraFake = (v: string) => `enc:v1:fake:${v}`
+  const extCifrada = new VitrineIaEscopo(undefined, cifraFake)
+  const TABELA_INTEGRACOES = tabelas["integracoes_externas"]!
+
+  it("create em integracoes: valor gravado passa pelo colaborador de cifra", () => {
+    const valores: Record<string, unknown> = { nome: "CRM", credenciaisCifradas: "claro-vivo" }
+    extCifrada.transformarPreGravacao(TABELA_INTEGRACOES, valores, ctx, "create")
+    expect(valores.credenciaisCifradas).toBe("enc:v1:fake:claro-vivo")
+    expect(valores.nome).toBe("CRM")
+  })
+
+  it("update em integracoes: mesmo hook sobre os campos enviados", () => {
+    const campos: Record<string, unknown> = { credenciaisCifradas: "troca" }
+    extCifrada.transformarPreGravacao(TABELA_INTEGRACOES, campos, ctx, "update")
+    expect(campos.credenciaisCifradas).toBe("enc:v1:fake:troca")
+  })
+
+  it("demais tabelas nunca são tocadas pelo hook", () => {
+    const valores: Record<string, unknown> = { nomeNegocio: "X", status: "criado" }
+    extCifrada.transformarPreGravacao(tabelas["pedidos"]!, valores, ctx, "create")
+    expect(valores).toEqual({ nomeNegocio: "X", status: "criado" })
+  })
+
+  it("sem colaborador instalado (instância de teste): no-op — escrita como antes", () => {
+    const valores: Record<string, unknown> = { credenciaisCifradas: "AES:nao-cifrar" }
+    extensao.transformarPreGravacao!(TABELA_INTEGRACOES, valores, ctx, "create")
+    expect(valores.credenciaisCifradas).toBe("AES:nao-cifrar")
+  })
+
+  it("null/vazio/ausente não viram cifra (limpeza de coluna preservada)", () => {
+    const nulo: Record<string, unknown> = { credenciaisCifradas: null }
+    const vazio: Record<string, unknown> = { credenciaisCifradas: "" }
+    const ausente: Record<string, unknown> = { nome: "x" }
+    extCifrada.transformarPreGravacao(TABELA_INTEGRACOES, nulo, ctx, "update")
+    extCifrada.transformarPreGravacao(TABELA_INTEGRACOES, vazio, ctx, "update")
+    extCifrada.transformarPreGravacao(TABELA_INTEGRACOES, ausente, ctx, "update")
+    expect(nulo.credenciaisCifradas).toBeNull()
+    expect(vazio.credenciaisCifradas).toBe("")
+    expect("credenciaisCifradas" in ausente).toBe(false)
+  })
+
+  it("fluxo CRUD completo (db fake): POST grava cifrado e a resposta sai sanitizada", async () => {
+    const { service, escritas } = serviceHarness(
+      { integracoes_externas: [linhaBase("integracoes_externas")] },
+      SLUG_VITRINE_IA,
+      [extCifrada],
+    )
+    const resposta = await service.criar(projetoVitrine("admin"), "integracoes_externas", {
+      pedidoId: 5,
+      nome: "API CRM",
+      urlBase: "https://crm.example.com",
+      tipoAutenticacao: "api_key",
+      credenciaisCifradas: "claro-vivo",
+    })
+    const insert = escritas.find((e) => e.tabela === "integracoes_externas")
+    expect(insert?.valores.credenciaisCifradas).toBe("enc:v1:fake:claro-vivo")
+    expect(resposta).not.toHaveProperty("credenciaisCifradas")
+  })
+
+  it("fluxo CRUD completo (db fake): PUT cifra antes do UPDATE", async () => {
+    const { service, atualizacoes } = serviceHarness(
+      { integracoes_externas: [linhaBase("integracoes_externas")] },
+      SLUG_VITRINE_IA,
+      [extCifrada],
+    )
+    await service.atualizar(projetoVitrine("admin"), "integracoes_externas", 1, {
+      credenciaisCifradas: "troca",
+    })
+    expect(
+      atualizacoes.find((a) => a.tabela === "integracoes_externas")?.campos.credenciaisCifradas,
+    ).toBe("enc:v1:fake:troca")
+  })
+
+  it("plataforma preservada: gestao-tarefas segue sem o hook (no-op default)", () => {
+    const gestao = new GestaoTarefasGlobalEscopo() as ExtensaoEscopoCrud
+    expect(gestao.transformarPreGravacao).toBeUndefined()
+  })
+})
+
+describe("VitrineIaEscopo — contrato de cadastro de integrações (validarEscrita)", () => {
+  const dbFake = {} as unknown as ProjetoDb
+  const TABELA = tabelas["integracoes_externas"]!
+
+  async function respostaDeErro(valores: Record<string, unknown>) {
+    try {
+      await extensao.validarEscrita(dbFake, TABELA, valores, ctx, "create")
+      return null
+    } catch (erro) {
+      expect(erro).toBeInstanceOf(BadRequestException)
+      return (erro as BadRequestException).getResponse() as {
+        message: string
+        issues: Array<{ campo: string; problema: string }>
+      }
+    }
+  }
+
+  it("cadastro válido passa sem tocar em nada", async () => {
+    await expect(
+      extensao.validarEscrita(
+        dbFake,
+        TABELA,
+        {
+          urlBase: "https://crm.example.com",
+          headers: { "X-A": "b" },
+          limiteRequisicoesMinuto: 30,
+          tipoAutenticacao: "oauth2",
+          credenciaisCifradas: "qualquer-claro",
+        },
+        ctx,
+        "create",
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it("urlBase relativa → 400 com issue nomeando urlBase", async () => {
+    const corpo = await respostaDeErro({ urlBase: "crm.example.com/api" })
+    expect(corpo?.message).toMatch(/integra/i)
+    expect(corpo?.issues.map((i) => i.campo)).toEqual(["urlBase"])
+  })
+
+  it("headers array/escalar → 400 com issue nomeando headers", async () => {
+    expect((await respostaDeErro({ headers: ["X-A"] }))?.issues[0]?.campo).toBe("headers")
+    expect((await respostaDeErro({ headers: "X-A: b" }))?.issues[0]?.campo).toBe("headers")
+  })
+
+  it("limite 0/negativo/fracionário → 400 com issue nomeando limiteRequisicoesMinuto", async () => {
+    for (const limite of [0, -5, 1.5]) {
+      const corpo = await respostaDeErro({ limiteRequisicoesMinuto: limite })
+      expect(corpo?.issues.map((i) => i.campo), String(limite)).toEqual(["limiteRequisicoesMinuto"])
+    }
+  })
+
+  it("somenteLeitura é ingravável na fase 1 (create e update) → 400", async () => {
+    const corpo = await respostaDeErro({ somenteLeitura: false })
+    expect(corpo?.issues.map((i) => i.campo)).toEqual(["somenteLeitura"])
+    await expect(
+      extensao.validarEscrita(dbFake, TABELA, { somenteLeitura: true }, ctx, "update"),
+    ).rejects.toBeInstanceOf(BadRequestException)
+  })
+
+  it("múltiplas violações → uma issue por campo, sem ecoar credenciais", async () => {
+    const corpo = await respostaDeErro({
+      urlBase: "api.example.com",
+      headers: [],
+      limiteRequisicoesMinuto: 0,
+      credenciaisCifradas: "SEGREDINHO-NAO-ECHO",
+    })
+    const campos = (corpo?.issues ?? []).map((i) => i.campo)
+    expect(campos).toEqual(expect.arrayContaining(["urlBase", "headers", "limiteRequisicoesMinuto"]))
+    expect(JSON.stringify(corpo)).not.toContain("SEGREDINHO-NAO-ECHO")
+  })
+
+  it("o contrato NÃO se aplica às demais tabelas (planos aceita estas chaves)", async () => {
+    await expect(
+      extensao.validarEscrita(
+        dbFake,
+        tabelas["planos"]!,
+        { urlBase: "nada", somenteLeitura: true, headers: [1] },
+        ctx,
+        "create",
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it("via CrudService: POST com contrato violado → 400 ANTES de qualquer INSERT", async () => {
+    const { service, escritas } = serviceHarness()
+    await expect(
+      service.criar(projetoVitrine("admin"), "integracoes_externas", {
+        pedidoId: 5,
+        nome: "API CRM",
+        urlBase: "crm.example.com/api",
+        tipoAutenticacao: "api_key",
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException)
+    expect(escritas.filter((e) => e.tabela === "integracoes_externas")).toHaveLength(0)
+  })
+
+  it("via CrudService: PUT com somenteLeitura → 400, nada é atualizado", async () => {
+    const { service, atualizacoes } = serviceHarness({
+      integracoes_externas: [linhaBase("integracoes_externas")],
+    })
+    await expect(
+      service.atualizar(projetoVitrine("admin"), "integracoes_externas", 1, {
+        somenteLeitura: false,
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException)
+    expect(atualizacoes.filter((a) => a.tabela === "integracoes_externas")).toHaveLength(0)
+  })
+})

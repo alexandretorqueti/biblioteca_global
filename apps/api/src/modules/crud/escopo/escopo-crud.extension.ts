@@ -26,6 +26,9 @@
  *   de pivôs N:N (ex.: tags da tarefa precisam ser da mesma organização).
  * - `posEscrita` (opcional): ação de negócio após o commit de create/update
  *   (ex.: propagação de alcance de WhatsApp ao agente — REQ-D-009).
+ * - `transformarPreGravacao` (opcional): transformação dos valores
+ *   imediatamente antes do INSERT/UPDATE (ex.: cifra de credenciais na
+ *   gravação — REQ-F-024).
  */
 import type { SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
@@ -130,6 +133,22 @@ export interface ExtensaoEscopoCrud {
     linhaAtual: Record<string, unknown>,
     ctx: ContextoEscopoCrud,
   ): Promise<void> | void
+
+  /**
+   * Transformação dos valores IMEDIATAMENTE antes do INSERT/UPDATE
+   * (chaves = props do Drizzle, pós-Zod e pós-`validarEscrita`/
+   * `validarAtualizacao`): permite à extensão reescrever campos na gravação
+   * (ex.: cifrar `credenciaisCifradas` de integrações — REQ-F-024). Muta
+   * `valores` in-place. Opcional: extensões sem o hook mantêm o fluxo do
+   * CrudService 100% inalterado (aditivo — nenhum projeto existente é
+   * afetado; no-op default).
+   */
+  transformarPreGravacao?(
+    tabela: MySqlTable,
+    valores: Record<string, unknown>,
+    ctx: ContextoEscopoCrud,
+    operacao: "create" | "update",
+  ): void
 
   /** Condição de escopo para a checagem de existência do lado oposto de pivot. */
   condicaoPivotOposto(

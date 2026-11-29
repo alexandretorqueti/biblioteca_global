@@ -38,6 +38,7 @@ import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitr
 import { VitrineIngestModule } from "./modules/vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "./modules/vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrineWhatsappModule } from "./modules/vitrine-whatsapp/vitrine-whatsapp.module"
+import { VitrineIntegracoesModule } from "./modules/vitrine-integracoes/vitrine-integracoes.module"
 
 @Module({
   imports: [
@@ -62,6 +63,10 @@ import { VitrineWhatsappModule } from "./modules/vitrine-whatsapp/vitrine-whatsa
     // (mesma lição de ordem do VitrinePublicaModule: rotas estáticas sob
     // `vitrine/` vencem o padrão `:slug/:resource`).
     VitrineWhatsappModule,
+    // Cifra write-only de credenciais + contrato de cadastro de integrações
+    // (macro #10, posição 9/11 — subtarefa 1): sem rotas, ordem irrelevante
+    // no stack; a extensão de escopo do CRUD resolve o serviço via ModuleRef.
+    VitrineIntegracoesModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env", resolve(__dirname, "..", "..", "..", ".env")],

@@ -120,6 +120,11 @@ services:
       # pareamento QR/alcance. RF-22: defaults só aqui; leitura por chamada.
       VITRINE_WHATSAPP_BFF_UPSTREAM: ${VITRINE_WHATSAPP_BFF_UPSTREAM:-}
       VITRINE_WHATSAPP_BFF_TOKEN: ${VITRINE_WHATSAPP_BFF_TOKEN:-}
+      # Cifra write-only das credenciais de integrações (macro #10, posição
+      # 9/11): chave AES-256-GCM de 32 bytes (openssl rand -hex 32). RF-22:
+      # getter REQUIRED no EnvService — sem default no TypeScript; a
+      # passagem sem valor no ambiente falha com erro nomeando a variável.
+      VITRINE_INTEGRACOES_ENCRYPTION_KEY: ${VITRINE_INTEGRACOES_ENCRYPTION_KEY}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_DLQ_CHAT_ID: ${TELEGRAM_DLQ_CHAT_ID:-}
       OPENCLAW_CONSOLE_URL: ${OPENCLAW_CONSOLE_URL}
