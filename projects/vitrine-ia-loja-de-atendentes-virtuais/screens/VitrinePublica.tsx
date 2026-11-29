@@ -538,12 +538,22 @@ export default function VitrinePublica(): ReactNode {
                     </Typography>
                   )}
                   <Box>
-                    <Typography variant="h4" sx={{ fontWeight: 800 }}>
-                      {formatarBRL(plano.precoMensal)}
-                    </Typography>
-                    <Typography variant="caption" color="text.secondary">
-                      por mês
-                    </Typography>
+                    {plano.precoMensal !== null ? (
+                      <>
+                        <Typography variant="h4" sx={{ fontWeight: 800 }}>
+                          {formatarBRL(plano.precoMensal)}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary">
+                          por mês
+                        </Typography>
+                      </>
+                    ) : (
+                      // Sem vínculo válido com core.planos_produto (pricing-ssot):
+                      // o card não expõe preço — orienta contato (decisão R2).
+                      <Typography variant="h5" sx={{ fontWeight: 800 }}>
+                        Fale com a gente
+                      </Typography>
+                    )}
                   </Box>
                   {plano.precoSetup !== null && (
                     <Typography variant="body2" color="text.secondary">

@@ -186,7 +186,7 @@ describe.skipIf(!hasMysql)("CRUD da Vitrine IA — garantias server-side (macro 
   it("POST /planos cria registro (admin)", async () => {
     const res = await http("admin", "post", "planos", {
       nome: `Plano Smoke ${sufixo}`,
-      precoMensal: "199.90",
+      planoProdutoSlug: "pro",
       ativo: true,
     })
     expect(res.status).toBe(201)
@@ -417,7 +417,7 @@ describe.skipIf(!hasMysql)("CRUD da Vitrine IA — garantias server-side (macro 
 
     const criar = await http("visualizador", "post", "planos", {
       nome: `Plano Proibido ${sufixo}`,
-      precoMensal: "1.00",
+      planoProdutoSlug: "starter",
     })
     expect(criar.status).toBe(403)
 

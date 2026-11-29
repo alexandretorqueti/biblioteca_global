@@ -573,7 +573,7 @@ describe("CrudService + VitrineIaEscopo — RBAC nativo (visualizador só lê)",
     await expect(
       service.criar(projetoVitrine("visualizador"), "planos", {
         nome: "Plano Pro",
-        precoMensal: "99.90",
+        planoProdutoSlug: "pro",
       }),
     ).rejects.toThrow(ForbiddenException)
     await expect(
@@ -597,7 +597,7 @@ describe("CrudService + VitrineIaEscopo — RBAC nativo (visualizador só lê)",
     const { service } = serviceHarness({ planos: [{ id: 1, nome: "Pro" }] })
     for (const perfil of ["admin", "gerente", "operador"] as const) {
       await expect(
-        service.criar(projetoVitrine(perfil), "planos", { nome: `Plano ${perfil}`, precoMensal: "49.90" }),
+        service.criar(projetoVitrine(perfil), "planos", { nome: `Plano ${perfil}`, planoProdutoSlug: "pro" }),
       ).resolves.toHaveProperty("id", 1)
     }
   })

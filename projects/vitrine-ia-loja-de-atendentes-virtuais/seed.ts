@@ -140,15 +140,25 @@ const TEXTOS_VITRINE = [
 
 /**
  * Planos comerciais (RF-5) — colunas reais: tagline, beneficios (JSON),
- * texto_botao, ordem. Ids canônicos 1..3 para o upsert por PK.
+ * texto_botao, ordem, plano_produto_slug. Ids canônicos 1..3 para o upsert
+ * por PK.
+ *
+ * PREÇO NÃO VIVE MAIS AQUI (tarefa pricing-ssot, 2026-11-29): `preco_mensal`
+ * e `preco_setup` foram removidos do schema (migração 0003); a única fonte
+ * é `core.planos_produto`, alcançada por `plano_produto_slug`. Registro dos
+ * valores preservados na tabela interna ANTES da remoção (verificados em
+ * 2026-11-29 no MySQL local):
+ *   starter    → preco_centavos 29700,  limites_cotas.setupCentavos 150000
+ *   pro        → preco_centavos 59700,  limites_cotas.setupCentavos 250000
+ *   enterprise → preco_centavos 120000, sem setup (chave ausente)
+ *   (todos ciclo monthly, moeda BRL, ativo)
  */
 const PLANOS = [
   {
     id: 1,
     nome: "Starter",
     tagline: "Para quem está começando a automatizar",
-    precoMensal: "297.00",
-    precoSetup: "1500.00",
+    planoProdutoSlug: "starter",
     beneficios: [
       "Atendente virtual no site",
       "Até 500 conversas/mês",
@@ -165,8 +175,7 @@ const PLANOS = [
     id: 2,
     nome: "Pro",
     tagline: "Site + WhatsApp, sem limites",
-    precoMensal: "597.00",
-    precoSetup: "2500.00",
+    planoProdutoSlug: "pro",
     beneficios: [
       "Atendente no site + WhatsApp",
       "Conversas ilimitadas",
@@ -184,8 +193,7 @@ const PLANOS = [
     id: 3,
     nome: "Enterprise",
     tagline: "Sob medida para sua operação",
-    precoMensal: "1200.00",
-    precoSetup: null,
+    planoProdutoSlug: "enterprise",
     beneficios: [
       "Tudo do Pro, e mais",
       "Múltiplos canais",
@@ -348,15 +356,14 @@ async function main(): Promise<void> {
       [TEXTOS_VITRINE.map((t) => [t.chave, t.secao, t.conteudo, true])],
     );
     const [rPlanos] = await conn.query(
-      `INSERT INTO planos (id, nome, tagline, preco_mensal, preco_setup, beneficios, texto_botao, mais_popular, ordem, ativo) VALUES ?
-       ON DUPLICATE KEY UPDATE nome = VALUES(nome), tagline = VALUES(tagline), preco_mensal = VALUES(preco_mensal), preco_setup = VALUES(preco_setup), beneficios = VALUES(beneficios), texto_botao = VALUES(texto_botao), mais_popular = VALUES(mais_popular), ordem = VALUES(ordem)`,
+      `INSERT INTO planos (id, nome, tagline, plano_produto_slug, beneficios, texto_botao, mais_popular, ordem, ativo) VALUES ?
+       ON DUPLICATE KEY UPDATE nome = VALUES(nome), tagline = VALUES(tagline), plano_produto_slug = VALUES(plano_produto_slug), beneficios = VALUES(beneficios), texto_botao = VALUES(texto_botao), mais_popular = VALUES(mais_popular), ordem = VALUES(ordem)`,
       [
         PLANOS.map((p) => [
           p.id,
           p.nome,
           p.tagline,
-          p.precoMensal,
-          p.precoSetup,
+          p.planoProdutoSlug,
           JSON.stringify(p.beneficios),
           p.textoBotao,
           p.maisPopular,

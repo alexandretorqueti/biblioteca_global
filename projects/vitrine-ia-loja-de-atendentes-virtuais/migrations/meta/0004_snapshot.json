@@ -1,8 +1,8 @@
 {
   "version": "5",
   "dialect": "mysql",
-  "id": "64dbc7a3-4197-4bdc-8631-c36b92bd1b32",
-  "prevId": "4982b5d3-03d4-41f1-9239-573f76efd80c",
+  "id": "a2fd7e76-7225-40f8-9a18-fdad784c0c96",
+  "prevId": "64dbc7a3-4197-4bdc-8631-c36b92bd1b32",
   "tables": {
     "agentes_provisionados": {
       "name": "agentes_provisionados",
@@ -249,7 +249,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "no action",
           "onUpdate": "no action"
         }
       },
@@ -745,16 +745,9 @@
           "notNull": false,
           "autoincrement": false
         },
-        "preco_mensal": {
-          "name": "preco_mensal",
-          "type": "decimal(10,2)",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        },
-        "preco_setup": {
-          "name": "preco_setup",
-          "type": "decimal(10,2)",
+        "plano_produto_slug": {
+          "name": "plano_produto_slug",
+          "type": "varchar(100)",
           "primaryKey": false,
           "notNull": false,
           "autoincrement": false
@@ -797,7 +790,15 @@
           "default": true
         }
       },
-      "indexes": {},
+      "indexes": {
+        "planos_plano_produto_slug_idx": {
+          "name": "planos_plano_produto_slug_idx",
+          "columns": [
+            "plano_produto_slug"
+          ],
+          "isUnique": false
+        }
+      },
       "foreignKeys": {},
       "compositePrimaryKeys": {
         "planos_id": {

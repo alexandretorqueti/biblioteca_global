@@ -155,10 +155,16 @@ const COLUNA_POR_CAMPO: Record<string, Map<string, string>> = {
 class DbFake {
   linhasPedidos: Registro[] = []
   linhasPlanos: Registro[] = []
+  /** core.planos_produto fake — fonte única de preço (pricing-ssot). */
+  linhasProdutos: Registro[] = []
   updates = 0
 
-  seedPlano(id: number, precoMensal: string, precoSetup: string | null) {
-    this.linhasPlanos.push({ id, nome: `Plano ${id}`, preco_mensal: precoMensal, preco_setup: precoSetup })
+  seedPlano(id: number, planoProdutoSlug: string | null = `p${id}`) {
+    this.linhasPlanos.push({ id, nome: `Plano ${id}`, plano_produto_slug: planoProdutoSlug })
+  }
+
+  seedProduto(slug: string, precoCentavos: number, setupCentavos: number | null = null, ativo = true) {
+    this.linhasProdutos.push({ slug, preco_centavos: precoCentavos, setup_centavos: setupCentavos, ativo })
   }
 
   seedPedido(pedido: Registro) {
@@ -301,6 +307,22 @@ function montar(db: DbFake, gateway: GatewayStub) {
       chamadasObterDb += 1
       return db.build() as never
     },
+    // Lookup de preço no core (pricing-ssot) — mesma semântica do service real.
+    obterPrecosPlanosProduto: async (slugs: readonly string[]) => {
+      const mapa = new Map<string, { precoCentavos: number; setupCentavos: number | null; moeda: string; ciclo: "monthly" | "yearly"; ativo: boolean }>()
+      for (const slug of slugs) {
+        const linha = db.linhasProdutos.find((p) => p.slug === slug)
+        if (!linha) continue
+        mapa.set(slug, {
+          precoCentavos: Number(linha.preco_centavos),
+          setupCentavos: linha.setup_centavos == null ? null : Number(linha.setup_centavos),
+          moeda: "BRL",
+          ciclo: "monthly",
+          ativo: Boolean(linha.ativo),
+        })
+      }
+      return mapa
+    },
   } as unknown as VitrinePublicaService
   const env = { vitrineWebBaseUrl: BASE_URL_WEB } as unknown as EnvService
   const service = new VitrinePedidosService(vitrine, env, gateway)
@@ -368,9 +390,12 @@ describe("VitrinePedidosService.criarCheckout", () => {
 
   beforeEach(() => {
     db = new DbFake()
-    db.seedPlano(10, "99.90", null)
-    db.seedPlano(11, "99.90", "50.00")
-    db.seedPlano(12, "0.00", null)
+    db.seedPlano(10, "p10")
+    db.seedProduto("p10", 9990)
+    db.seedPlano(11, "p11")
+    db.seedProduto("p11", 9990, 5000)
+    db.seedPlano(12, "p12")
+    db.seedProduto("p12", 0)
     gateway = new GatewayStub()
     const h = montar(db, gateway)
     service = h.service
@@ -474,6 +499,24 @@ describe("VitrinePedidosService.criarCheckout", () => {
     expect(db.linhaDe(tokenA)!.status).toBe("criado")
   })
 
+  it("plano sem vínculo válido com o core → 400 e nenhuma chamada de subscription (pricing-ssot)", async () => {
+    db.seedPlano(13, null)
+    db.seedPlano(14, "p14-orfao")
+    db.seedPlano(15, "p15-inativo")
+    db.seedProduto("p15-inativo", 9990, null, false)
+    const hex64 = (c: string) => c.repeat(64)
+    const casos: Array<[number, string]> = [
+      [13, hex64("a")],
+      [14, hex64("b")],
+      [15, hex64("c")],
+    ]
+    for (const [planoId, token] of casos) {
+      db.seedPedido(pedidoBase({ id: 300 + planoId, plano_id: planoId, token_acompanhamento: token }))
+      await expect(service.criarCheckout(token)).rejects.toThrow(BadRequestException)
+    }
+    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+  })
+
   it("back_urls apontam para a tela de acompanhamento com o token", async () => {
     db.seedPedido(pedidoBase({ token_acompanhamento: tokenF }))
     await service.criarCheckout(tokenF)
@@ -496,7 +539,8 @@ describe("VitrinePedidosService.receberWebhook", () => {
 
   beforeEach(() => {
     db = new DbFake()
-    db.seedPlano(10, "99.90", null)
+    db.seedPlano(10)
+    db.seedProduto("p10", 9990)
     gateway = new GatewayStub()
     gateway.pagamentoExternalReference = "vitrine-pedido:200"
     const h = montar(db, gateway)
