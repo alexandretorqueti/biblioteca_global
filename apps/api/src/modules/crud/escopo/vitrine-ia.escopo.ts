@@ -301,6 +301,29 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
   }
 
   /**
+   * Cascata de exclusão de `pedidos` (botão excluir da lista de pedidos —
+   * subtarefa do caso HelpDesk 2026-11-29): o CRUD genérico removia a linha
+   * mãe com um DELETE simples, mas as FKs de `documentos`/
+   * `agentes_provisionados`/`integracoes_externas` (e `configuracoes_whatsapp`
+   * via agente) não têm ON DELETE CASCADE no schema → o MySQL rejeitava o
+   * DELETE (ER 1451) e o botão nunca excluía. Aqui a extensão declara a
+   * ordem exata de remoção dos filhos (ordem da dependência: o nível mais
+   * profundo primeiro), e o `CrudService` executa cada DELETE antes do da
+   * linha-mãe — idempotente, sem tocar em nenhuma outra tabela do projeto e
+   * sem alterar o CRUD genérico dos demais slugs (hook opcional, keyed por
+   * tabela). Sem filhos → sem DELETE extra (delete permanece simples).
+   */
+  exclusaoCascata(tabela: MySqlTable): ReadonlyArray<readonly [MySqlTable, Column]> | undefined {
+    if (getTableName(tabela) !== getTableName(schemaVitrine.pedidos)) return undefined
+    return [
+      [schemaVitrine.configuracoesWhatsapp, schemaVitrine.configuracoesWhatsapp.agenteId],
+      [schemaVitrine.documentos, schemaVitrine.documentos.pedidoId],
+      [schemaVitrine.integracoesExternas, schemaVitrine.integracoesExternas.pedidoId],
+      [schemaVitrine.agentesProvisionados, schemaVitrine.agentesProvisionados.pedidoId],
+    ]
+  }
+
+  /**
    * Barreira de LEITURA (write-only): `credenciaisCifradas` sai da linha
    * serializada em listar/detalhar — e, por consequência, nas respostas de
    * criar/atualizar e no evento realtime — para QUALQUER perfil. A escrita

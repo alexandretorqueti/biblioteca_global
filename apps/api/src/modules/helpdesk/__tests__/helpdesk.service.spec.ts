@@ -4,6 +4,8 @@ import { HelpDeskService } from "../helpdesk.service"
 import {
   ehRespostaInvalida,
   HELPDESK_AGENT_INSTRUCTIONS,
+  MARCADOR_FALHA_GATEWAY,
+  MARCADOR_FALHA_STREAM,
 } from "../helpdesk.bridge"
 import { INSTRUCAO_CONTRATO_TAREFA_HELPDESK } from "../helpdesk-tarefa-contrato"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
@@ -376,6 +378,74 @@ describe("HelpDeskBridgeService — prefixo e cursor", () => {
     expect(ehRespostaInvalida("(no output)")).toBe(true)
     expect(ehRespostaInvalida("resposta válida")).toBe(false)
     expect(ehRespostaInvalida(undefined)).toBe(true)
+  })
+
+  it("ehRespostaInvalida rejeita os marcadores de falência de turno do gateway", () => {
+    expect(ehRespostaInvalida(MARCADOR_FALHA_GATEWAY)).toBe(true)
+    expect(ehRespostaInvalida(MARCADOR_FALHA_STREAM)).toBe(true)
+    // variantes com whitespace ao redor também são rejeitadas
+    expect(ehRespostaInvalida("  " + MARCADOR_FALHA_GATEWAY + "  ")).toBe(true)
+    // resposta real continua válida
+    expect(ehRespostaInvalida("The agent run failed before producing a reply. Mas vou te responder: ok")).toBe(false)
+  })
+})
+
+describe("HelpDeskService — marcadores de falência de turno do gateway", () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it("obterRespostaPorCursor NÃO retorna marcador de falência (cursor não avança)", async () => {
+    const historico = [
+      { id: "10", role: "user", text: "pergunta" },
+      { id: "11", role: "assistant", text: MARCADOR_FALHA_STREAM },
+    ]
+    const { service } = makeService({ historico, cursor: null })
+    const resultado = await service.persistirRespostaAgente({
+      sessaoId: 1,
+      sessionKey: "agent:agente:2_1",
+      cursor: null,
+      usuarioId: 1,
+    })
+    expect(resultado.ok).toBe(false)
+    expect(resultado.resposta).toBeUndefined()
+  })
+
+  it("placeholder de falência não vira mensagem persistida, não avança cursor, mantém processing e agenda reconciler", async () => {
+    vi.useFakeTimers()
+    const historico = [
+      { id: "10", role: "user", text: "pergunta" },
+      { id: "11", role: "assistant", text: MARCADOR_FALHA_GATEWAY },
+    ]
+    const insercoes: Array<{ sessaoId: number; role: string; text: string }> = []
+    const publicarHelpDesk: Array<Record<string, unknown>> = []
+    const { service } = makeService({
+      historico,
+      cursor: null,
+      insercoes,
+      publicarHelpDesk,
+      reconcilerConfig: { intervalMs: 5_000, tetoMs: 300_000 },
+    })
+
+    const resultado = await service.enviarMensagem({ sessaoId: 1, text: "pergunta", usuarioId: 1, projetoId: 2 })
+    expect(resultado.processing).toBe(true)
+
+    // Reconciler agendado
+    const serviceInterno = service as unknown as { reconcilersAtivos: Set<number> }
+    expect(serviceInterno.reconcilersAtivos.has(1)).toBe(true)
+
+    // Nenhum agente persistido (só a user message "pergunta")
+    const agentes = insercoes.filter((i) => i.role === "agent")
+    expect(agentes.length).toBe(0)
+    const userMsgs = insercoes.filter((i) => i.role === "user")
+    expect(userMsgs.length).toBe(1)
+    expect(userMsgs[0]?.text).toBe("pergunta")
+
+    // Reconciler roda ao menos 1 tick sem persistir nada
+    await vi.advanceTimersByTimeAsync(5_000)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(insercoes.filter((i) => i.role === "agent").length).toBe(0)
   })
 })
 

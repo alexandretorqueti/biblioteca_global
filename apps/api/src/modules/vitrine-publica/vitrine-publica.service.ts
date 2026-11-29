@@ -11,6 +11,16 @@
  * Garantias de exposição (REQ-F-001 / "sem dados internos expostos"):
  * - SELECT somente com `ativo = true`, ORDER BY `ordem` (id como desempate;
  *   textos_vitrine não tem ordem → id);
+ * - PREÇO com fonte única (tarefa pricing-ssot, 2026-11-29): a tabela
+ *   `planos` do projeto não guarda preços. Para cada `plano_produto_slug`
+ *   válido a API resolve `core.planos_produto` no CORE_DB (lookup
+ *   server-side, nunca do payload): `precoMensal = preco_centavos/100` da
+ *   linha mensal vinculada; `precoSetup = limites_cotas.setupCentavos/100`
+ *   (convenção D1; ausente/inválido ⇒ null). Sem vínculo válido (slug
+ *   ausente, inexistente ou plano interno inativo) os dois preços saem
+ *   `null` — o card não expõe preço. Slugs contendo "sandbox"/"e2e"
+ *   (case-insensitive) são descartados antes de qualquer consulta: plano de
+ *   teste jamais aparece como ativo ao cliente (R5);
  * - serialização por allow-list: cada linha passa por um normalizador que
  *   projeta APENAS os campos de exibição do contrato — `id`, `ativo`,
  *   `ordem` e qualquer coluna de outras tabelas (pedidos, documentos,
@@ -27,7 +37,7 @@
  * contrato — configuração publicada, nunca dado interno de tabela.
  */
 import { Inject, Injectable, Logger, NotFoundException } from "@nestjs/common"
-import { asc, eq } from "drizzle-orm"
+import { asc, eq, inArray } from "drizzle-orm"
 import {
   vitrinePublicaConteudoSchema,
   type VitrinePublicaConteudo,
@@ -39,7 +49,7 @@ import {
 } from "@biblioteca-global/shared"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
 import { EnvService } from "../../config/env.service"
-import { projetos } from "../../../../../database/schema"
+import { planosProduto, projetos } from "../../../../../database/schema"
 import {
   itensFaq,
   metricasDestaque,
@@ -62,10 +72,35 @@ function comoTexto(valor: unknown): string | null {
   return typeof valor === "string" ? valor : null
 }
 
-/** Decimal do MySQL chega como string ("297.00") — normaliza para número. */
-function comoNumero(valor: unknown): number {
+/** Inteiro positivo de centavos (coluna int ou string do driver); ausente/inválido ⇒ null. */
+function comoCentavos(valor: unknown): number | null {
+  if (valor === null || valor === undefined || valor === "") return null
   const n = typeof valor === "number" ? valor : Number(valor)
-  return Number.isFinite(n) ? n : Number.NaN
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null
+}
+
+/**
+ * Guard R5: slug de plano interno de teste jamais é exposto ao cliente —
+ * "sandbox" ou "e2e" (case-insensitive) no `plano_produto_slug` descarta o
+ * card inteiro da resposta pública.
+ */
+export function ehSlugDeTeste(slug: string | null): boolean {
+  return slug !== null && /sandbox|e2e/i.test(slug)
+}
+
+/** Coluna JSON: aceita objeto pronto (mysql2) ou string JSON; inválido ⇒ null. */
+function comoRegistro(valor: unknown): RegistroDesconhecido | null {
+  let base: unknown = valor
+  if (typeof base === "string") {
+    try {
+      base = JSON.parse(base)
+    } catch {
+      return null
+    }
+  }
+  return base !== null && typeof base === "object" && !Array.isArray(base)
+    ? (base as RegistroDesconhecido)
+    : null
 }
 
 /** Coluna JSON `beneficios`: aceita array pronto (mysql2) ou string JSON. */
@@ -81,15 +116,38 @@ function comoListaStrings(valor: unknown): string[] {
   return Array.isArray(base) ? base.filter((item): item is string => typeof item === "string") : []
 }
 
-/** allow-list: planos → { nome, tagline, precoMensal, precoSetup, beneficios, textoBotao, maisPopular }. */
-export function normalizarPlano(linha: RegistroDesconhecido): VitrinePublicaPlano {
+/**
+ * Plano interno (`core.planos_produto`) resolvido para precificação —
+ * único formato compartilhado entre o conteúdo público e o checkout.
+ * `setupCentavos` = convenção D1 em `limites_cotas.setupCentavos`.
+ */
+export interface PrecoPlanoProduto {
+  precoCentavos: number
+  setupCentavos: number | null
+  moeda: string
+  ciclo: "monthly" | "yearly"
+  ativo: boolean
+}
+
+/**
+ * allow-list: planos → { nome, tagline, beneficios, textoBotao, maisPopular }
+ * + preços resolvidos no core. `preco = null` (ou sem `precoCentavos`) ⇒
+ * `precoMensal`/`precoSetup` nulos — plano sem vínculo válido não expõe preço.
+ * O preço NUNCA vem da linha do projeto (colunas removidas na migração 0003).
+ */
+export function normalizarPlano(
+  linha: RegistroDesconhecido,
+  preco?: PrecoPlanoProduto | null,
+): VitrinePublicaPlano {
+  // Válido = vínculo apontando para plano interno ATIVO (senão: sem preço).
+  const valido = Boolean(preco?.ativo)
+  const centavosMensal = valido ? comoCentavos(preco?.precoCentavos) : null
+  const centavosSetup = valido ? comoCentavos(preco?.setupCentavos) : null
   return {
     nome: typeof linha.nome === "string" ? linha.nome : String(linha.nome ?? ""),
     tagline: comoTexto(linha.tagline),
-    precoMensal: comoNumero(linha.precoMensal ?? linha.preco_mensal),
-    precoSetup: linha.precoSetup == null && linha.preco_setup == null
-      ? null
-      : comoNumero(linha.precoSetup ?? linha.preco_setup),
+    precoMensal: centavosMensal === null ? null : centavosMensal / 100,
+    precoSetup: centavosSetup === null ? null : centavosSetup / 100,
     beneficios: comoListaStrings(linha.beneficios),
     textoBotao: comoTexto(linha.textoBotao ?? linha.texto_botao),
     maisPopular: comoBooleano(linha.maisPopular ?? linha.mais_popular),
@@ -181,9 +239,23 @@ export class VitrinePublicaService {
         .orderBy(asc(segmentos.ordem), asc(segmentos.id)),
     ])
 
+    // Planos: R5 filtra slug de teste ANTES de consultar o core; os demais
+    // têm preço resolvido em core.planos_produto (fonte única).
+    const planosAtivosNaoTeste = (linhasPlanos as RegistroDesconhecido[])
+      .map((linha) => ({
+        linha,
+        slug: comoTexto(linha.planoProdutoSlug ?? linha.plano_produto_slug),
+      }))
+      .filter(({ slug }) => !ehSlugDeTeste(slug))
+    const precos = await this.obterPrecosPlanosProduto(
+      planosAtivosNaoTeste.map(({ slug }) => slug).filter((s): s is string => s !== null),
+    )
+
     const conteudo: VitrinePublicaConteudo = {
       textos: (linhasTextos as RegistroDesconhecido[]).map(normalizarTexto),
-      planos: (linhasPlanos as RegistroDesconhecido[]).map(normalizarPlano),
+      planos: planosAtivosNaoTeste.map(({ linha, slug }) =>
+        normalizarPlano(linha, slug === null ? null : precos.get(slug) ?? null),
+      ),
       metricas: (linhasMetricas as RegistroDesconhecido[]).map(normalizarMetrica),
       faq: (linhasFaq as RegistroDesconhecido[]).map(normalizarFaq),
       segmentos: (linhasSegmentos as RegistroDesconhecido[]).map(normalizarSegmento),
@@ -196,6 +268,44 @@ export class VitrinePublicaService {
   }
 
   /**
+   * Resolve preços internos (`core.planos_produto`) para os slugs dados —
+   * lookup server-side no core, única fonte de preço da vitrine (tarefa
+   * pricing-ssot). Retorna inclusive linhas INATIVAS (flag `ativo`), para o
+   * consumidor decidir; slugs de teste (R5) nunca devem chegar aqui — quem
+   * chama filtra antes. Publico: reutilizado pelo checkout
+   * (`VitrinePedidosService`) — preço do checkout é o mesmo do card.
+   */
+  async obterPrecosPlanosProduto(slugs: readonly string[]): Promise<Map<string, PrecoPlanoProduto>> {
+    const unicos = [...new Set(slugs.filter((s) => s.length > 0))]
+    if (unicos.length === 0) return new Map()
+    const linhas = await this.coreDb
+      .select({
+        slug: planosProduto.slug,
+        precoCentavos: planosProduto.precoCentavos,
+        moeda: planosProduto.moeda,
+        ciclo: planosProduto.ciclo,
+        ativo: planosProduto.ativo,
+        limitesCotas: planosProduto.limitesCotas,
+      })
+      .from(planosProduto)
+      .where(inArray(planosProduto.slug, unicos))
+    const mapa = new Map<string, PrecoPlanoProduto>()
+    for (const linha of linhas as RegistroDesconhecido[]) {
+      // Aliases da projeção drizzle chegam camelCase; fakes/legado podem
+      // trazer o nome físico da coluna — tolera ambos (padrão do arquivo).
+      const limites = comoRegistro(linha.limitesCotas ?? linha.limites_cotas)
+      mapa.set(String(linha.slug), {
+        precoCentavos: comoCentavos(linha.precoCentavos ?? linha.preco_centavos) ?? Number.NaN,
+        setupCentavos: comoCentavos(limites?.setupCentavos),
+        moeda: String(linha.moeda ?? "BRL"),
+        ciclo: linha.ciclo === "yearly" ? "yearly" : "monthly",
+        ativo: comoBooleano(linha.ativo),
+      })
+    }
+    return mapa
+  }
+
+  /**
    * Database físico do projeto da vitrine — id resolvido no core, nunca no
    * payload. Público para reuso pelo `VitrinePedidosService` (mesma
    * resolução server-side do endpoint de conteúdo).
@@ -203,6 +313,15 @@ export class VitrinePublicaService {
   async obterDbProjeto(): Promise<ProjetoDb> {
     const projetoId = await this.resolverProjetoId()
     return this.factory.obter({ id: projetoId })
+  }
+
+  /**
+   * Id do projeto da vitrine resolvido no core (cacheado) — exposto para
+   * guarda de escopo de superfície admin (pricing-ssot R3: o catálogo de
+   * preços é global; só o admin DO projeto da vitrine o edita).
+   */
+  async obterProjetoId(): Promise<number> {
+    return this.resolverProjetoId()
   }
 
   /** Resolve (e cacheia) o id do projeto `vitrine-ia-loja-de-atendentes-virtuais` no core. */

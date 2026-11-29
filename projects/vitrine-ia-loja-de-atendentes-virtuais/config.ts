@@ -64,22 +64,14 @@ const configBase: GeradorSistemaConfig = {
               { name: "nome", label: "Nome", type: "text", required: true, maxLength: 120, fullWidth: true },
               { name: "tagline", label: "Tagline", type: "text", required: false, maxLength: 200, fullWidth: true },
               {
-                name: "precoMensal",
-                label: "Preço mensal",
-                type: "money",
-                required: true,
-                currency: "BRL",
-                currencyLocale: "pt-BR",
-                min: 0,
-              },
-              {
-                name: "precoSetup",
-                label: "Preço de setup",
-                type: "money",
+                name: "planoProdutoSlug",
+                label: "Plano interno (slug)",
+                type: "text",
                 required: false,
-                currency: "BRL",
-                currencyLocale: "pt-BR",
-                min: 0,
+                maxLength: 100,
+                fullWidth: true,
+                helperText:
+                  "Vínculo com core.planos_produto (ex.: starter, pro, enterprise). O preço exibido na vitrine vem do plano interno ativo; sem vínculo o card não mostra preço.",
               },
               {
                 name: "beneficios",
@@ -94,11 +86,20 @@ const configBase: GeradorSistemaConfig = {
               { name: "ativo", label: "Ativo", type: "switch", required: false, defaultValue: true },
             ],
             overrides: {
-              columnLabels: { id: "ID", precoMensal: "R$/mês", precoSetup: "Setup", textoBotao: "Botão" },
+              columnLabels: { id: "ID", planoProdutoSlug: "Plano interno", textoBotao: "Botão" },
               newLabel: "Novo plano",
             },
             defaultOrderBy: [{ campo: "ordem", direction: "asc" }],
           },
+        },
+        {
+          // pricing-ssot R3: tela custom do catálogo interno (fonte única de
+          // preço) + vínculo dos planos publicados — admin do projeto.
+          id: "planos_produto",
+          label: "Preços (interno)",
+          path: "planos-produto",
+          icon: "settings",
+          screen: { kind: "custom", componentId: "vitrine-planos-produto-admin" },
         },
         {
           id: "itens_faq",

@@ -70,7 +70,7 @@ import {
   type BillingCycle,
   type PspBillingGateway,
 } from "../billing/psp-billing.gateway"
-import { VitrinePublicaService } from "./vitrine-publica.service"
+import { VitrinePublicaService, ehSlugDeTeste } from "./vitrine-publica.service"
 import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
 import { VitrineProvisionamentoWorker } from "../vitrine-provisionamento/provisionamento.worker"
 import { VITRINE_MAX_ARQUIVOS_POR_PEDIDO } from "./vitrine-pedidos.constantes"
@@ -513,7 +513,9 @@ export class VitrinePedidosService {
 
     const db = await this.vitrine.obterDbProjeto()
 
-    // Pedido + plano (join server-side): preço vem do banco do projeto.
+    // Pedido + plano (join server-side): o vínculo `plano_produto_slug`
+    // resolve o preço em core.planos_produto (fonte única — pricing-ssot);
+    // a tabela do projeto não guarda mais colunas de preço.
     const linha = (
       await db
         .select({
@@ -523,8 +525,7 @@ export class VitrinePedidosService {
           email: pedidos.email,
           ciclo: pedidos.ciclo,
           planoId: pedidos.planoId,
-          precoMensal: planosTable.precoMensal,
-          precoSetup: planosTable.precoSetup,
+          planoProdutoSlug: planosTable.planoProdutoSlug,
         })
         .from(pedidos)
         .innerJoin(planosTable, eq(planosTable.id, pedidos.planoId))
@@ -546,21 +547,39 @@ export class VitrinePedidosService {
     }
 
     const pedidoId = Number(linha.id)
-    const precoMensal = Number(linha.precoMensal)
-    const precoSetup = linha.precoSetup == null ? 0 : Number(linha.precoSetup)
     const ciclo: BillingCycle = linha.ciclo === "anual" ? "yearly" : "monthly"
-    // Regra CONFIRMADA (#1698): (setup ?? 0 + mensal × (anual ? 12 : 1)) × 100
-    // em centavos — sem desconto de anualidade.
-    const valorCentavos = Math.round(
-      (precoSetup + precoMensal * (ciclo === "yearly" ? 12 : 1)) * 100,
-    )
-    if (!Number.isFinite(valorCentavos) || valorCentavos <= 0) {
+    // Single source of truth do preço (pricing-ssot): o checkout NUNCA lê a
+    // tabela do projeto (colunas de preço removidas na migração 0003) — o
+    // valor é derivado do vínculo `plano_produto_slug` → core.planos_produto
+    // (mesmo lookup do card público). Sem vínculo válido (slug ausente,
+    // interno inexistente ou inativo) o pedido não é cobrável; slug de
+    // teste (R5) nem chega ao lookup: 400 direto.
+    const slugProduto = typeof linha.planoProdutoSlug === "string" && linha.planoProdutoSlug !== ""
+      ? linha.planoProdutoSlug
+      : null
+    if (ehSlugDeTeste(slugProduto)) {
       this.logger.error(
-        `Pedido ${pedidoId}: plano com valor de cobrança inválido (mensal=${String(linha.precoMensal)} setup=${String(linha.precoSetup)}).`,
+        `Pedido ${pedidoId}: plano de teste em core.planos_produto (slug=${String(slugProduto)}) — cobrança recusada.`,
       )
-      throw new BadRequestException(
-        "Não é possível cobrar este plano. Contate o suporte.",
+      throw new BadRequestException("Plano sem preço interno: plano de teste não é cobrável.")
+    }
+    const preco = slugProduto
+      ? (await this.vitrine.obterPrecosPlanosProduto([slugProduto])).get(slugProduto) ?? null
+      : null
+    // Regra CONFIRMADA (#1698) agora em centavos diretos da tabela interna:
+    // (setup ?? 0) + mensal × (anual ? 12 : 1) — sem desconto de anualidade.
+    const valorCentavos =
+      preco !== null && preco.ativo && Number.isFinite(preco.precoCentavos)
+        ? Math.round((preco.setupCentavos ?? 0) + preco.precoCentavos * (ciclo === "yearly" ? 12 : 1))
+        : Number.NaN
+    if (!Number.isFinite(valorCentavos) || valorCentavos <= 0) {
+      // Sem vínculo válido (slug ausente, interno inexistente, inativo ou
+      // preço inválido) → 400 claro, NUNCA um valor derivado da tabela do
+      // projeto (que não guarda mais preço).
+      this.logger.error(
+        `Pedido ${pedidoId}: plano sem preço válido em core.planos_produto (slug=${String(slugProduto)}).`,
       )
+      throw new BadRequestException("Plano sem preço interno.")
     }
 
     const externalReference = `${VITRINE_EXTERNAL_REFERENCE_PREFIXO}${pedidoId}`

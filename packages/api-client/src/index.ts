@@ -60,3 +60,4 @@ export type { CreateGlobalUserInput, GlobalUser, GlobalUserDetail, GlobalUserLin
 export { WhatsappChannelsClient, createWhatsappChannelsClient } from "./whatsapp-client"
 export { VitrinePublicaClient, createVitrinePublicaClient } from "./vitrine-publica-client"
 export type { VitrinePedidoCriacaoInput } from "./vitrine-publica-client"
+export { PlanosProdutoAdminClient, createPlanosProdutoAdminClient } from "./planos-produto-admin-client"

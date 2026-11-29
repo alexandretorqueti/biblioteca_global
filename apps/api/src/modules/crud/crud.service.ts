@@ -1285,6 +1285,20 @@ export class CrudService {
     // O registro é necessário para determinar o projeto/pai do evento de
     // exclusão (com escopo, id de outra organização é 404 antes do DELETE).
     const linha = await this.detalhar(projeto, resource, id, escopoOrganizacao)
+    // Cascata declarada pela extensão do projeto (hook opcional — sem hook o
+    // DELETE abaixo permanece simples, inalterado para os demais slugs): os
+    // filhos apontam FK para a linha-mãe e, sem ON DELETE CASCADE no schema,
+    // o MySQL rejeitaria o DELETE do pai (ER 1451). A remoção dos filhos vem
+    // antes, na ordem da dependência (mais profundo primeiro); sem filhos
+    // vivos, cada DELETE afeta 0 linhas (idempotente).
+    if (escopo) {
+      const cascata = escopo.extensao.exclusaoCascata?.(tabela)
+      if (cascata) {
+        for (const [tabelaFilho, colunaPai] of cascata) {
+          await db.delete(tabelaFilho).where(eq(colunaPai as never, id as never))
+        }
+      }
+    }
     const resultado = await db
       .delete(tabela)
       .where(eq(this.colunaId(tabela) as never, id as never))

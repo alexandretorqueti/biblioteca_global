@@ -9,6 +9,14 @@
  * Regras de exposição (ESPEC-CRUD §observações / REQ-F-001):
  * - somente as 5 tabelas de conteúdo (planos, itens_faq, metricas_destaque,
  *   segmentos, textos_vitrine), somente linhas `ativo = true`;
+ * - PREÇO tem fonte única (tarefa pricing-ssot, 2026-11-29): a tabela
+ *   `planos` do projeto não guarda preços — `precoMensal`/`precoSetup` são
+ *   lidos pela API de `core.planos_produto` via `plano_produto_slug`
+ *   (mensal = `preco_centavos`; setup = `limites_cotas.setupCentavos`,
+ *   convenção D1). Plano SEM vínculo válido (slug ausente, inexistente ou
+ *   plano interno inativo) vem com os dois preços `null` — o card não expõe
+ *   preço; planos vinculados a slug contendo "sandbox"/"e2e" são filtrados
+ *   no service e jamais aparecem aqui como ativos;
  * - NENHUM campo interno (id, ativo, ordem, pedidos, documentos,
  *   integracoes_externas/credenciaisCifradas, agentes_provisionados,
  *   configuracoes_whatsapp) faz parte do contrato — os objetos são
@@ -43,12 +51,16 @@ export const vitrinePublicaTextoSchema = z
   .strict()
 export type VitrinePublicaTexto = z.infer<typeof vitrinePublicaTextoSchema>
 
-/** Plano comercial exibido no card da vitrine (sem id — seleção é por nome). */
+/**
+ * Plano comercial exibido no card da vitrine (sem id — seleção é por nome).
+ * Preços vêm de `core.planos_produto` (fonte única); `null` = sem vínculo
+ * válido com a tabela interna (o card não deve exibir preço).
+ */
 export const vitrinePublicaPlanoSchema = z
   .object({
     nome: z.string().min(1),
     tagline: z.string().nullable(),
-    precoMensal: z.number(),
+    precoMensal: z.number().nullable(),
     precoSetup: z.number().nullable(),
     beneficios: z.array(z.string()),
     textoBotao: z.string().nullable(),

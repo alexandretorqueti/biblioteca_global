@@ -60,6 +60,9 @@ const tokenD = "0f1e2d3c4b5a6978".repeat(4)
 const tokenE = "98765fed43210cab".repeat(4)
 const tokenF = "c0ffeebabe133742".repeat(4)
 
+/** Token de acompanhamento sintético de 64 hex (formato válido). */
+const hex64 = (c: string) => c.repeat(64)
+
 // ============================================================================
 // Interpretação de WHERE (eq + in) — padrão do spec de pedidos
 // ============================================================================
@@ -155,10 +158,16 @@ const COLUNA_POR_CAMPO: Record<string, Map<string, string>> = {
 class DbFake {
   linhasPedidos: Registro[] = []
   linhasPlanos: Registro[] = []
+  /** core.planos_produto fake — fonte única de preço (pricing-ssot). */
+  linhasProdutos: Registro[] = []
   updates = 0
 
-  seedPlano(id: number, precoMensal: string, precoSetup: string | null) {
-    this.linhasPlanos.push({ id, nome: `Plano ${id}`, preco_mensal: precoMensal, preco_setup: precoSetup })
+  seedPlano(id: number, planoProdutoSlug: string | null = `p${id}`) {
+    this.linhasPlanos.push({ id, nome: `Plano ${id}`, plano_produto_slug: planoProdutoSlug })
+  }
+
+  seedProduto(slug: string, precoCentavos: number, setupCentavos: number | null = null, ativo = true) {
+    this.linhasProdutos.push({ slug, preco_centavos: precoCentavos, setup_centavos: setupCentavos, ativo })
   }
 
   seedPedido(pedido: Registro) {
@@ -301,6 +310,22 @@ function montar(db: DbFake, gateway: GatewayStub) {
       chamadasObterDb += 1
       return db.build() as never
     },
+    // Lookup de preço no core (pricing-ssot) — mesma semântica do service real.
+    obterPrecosPlanosProduto: async (slugs: readonly string[]) => {
+      const mapa = new Map<string, { precoCentavos: number; setupCentavos: number | null; moeda: string; ciclo: "monthly" | "yearly"; ativo: boolean }>()
+      for (const slug of slugs) {
+        const linha = db.linhasProdutos.find((p) => p.slug === slug)
+        if (!linha) continue
+        mapa.set(slug, {
+          precoCentavos: Number(linha.preco_centavos),
+          setupCentavos: linha.setup_centavos == null ? null : Number(linha.setup_centavos),
+          moeda: "BRL",
+          ciclo: "monthly",
+          ativo: Boolean(linha.ativo),
+        })
+      }
+      return mapa
+    },
   } as unknown as VitrinePublicaService
   const env = { vitrineWebBaseUrl: BASE_URL_WEB } as unknown as EnvService
   const service = new VitrinePedidosService(vitrine, env, gateway)
@@ -368,9 +393,12 @@ describe("VitrinePedidosService.criarCheckout", () => {
 
   beforeEach(() => {
     db = new DbFake()
-    db.seedPlano(10, "99.90", null)
-    db.seedPlano(11, "99.90", "50.00")
-    db.seedPlano(12, "0.00", null)
+    db.seedPlano(10, "p10")
+    db.seedProduto("p10", 9990)
+    db.seedPlano(11, "p11")
+    db.seedProduto("p11", 9990, 5000)
+    db.seedPlano(12, "p12")
+    db.seedProduto("p12", 0)
     gateway = new GatewayStub()
     const h = montar(db, gateway)
     service = h.service
@@ -474,6 +502,58 @@ describe("VitrinePedidosService.criarCheckout", () => {
     expect(db.linhaDe(tokenA)!.status).toBe("criado")
   })
 
+  it("plano sem vínculo válido com o core → 400 'plano sem preço interno' e nenhuma chamada de subscription (pricing-ssot)", async () => {
+    db.seedPlano(13, null)
+    db.seedPlano(14, "p14-orfao")
+    db.seedPlano(15, "p15-inativo")
+    db.seedProduto("p15-inativo", 9990, null, false)
+    const casos: Array<[number, string]> = [
+      [13, hex64("a")],
+      [14, hex64("b")],
+      [15, hex64("c")],
+    ]
+    for (const [planoId, token] of casos) {
+      db.seedPedido(pedidoBase({ id: 300 + planoId, plano_id: planoId, token_acompanhamento: token }))
+      const msg = await service.criarCheckout(token).catch((e: unknown) => (e as Error).message)
+      expect(msg).toBe("Plano sem preço interno.")
+    }
+    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+  })
+
+  it("plano com slug de teste (R5) → 400 'plano sem preço interno' SEM consultar o core (nunca cobrar plano de teste)", async () => {
+    db.seedPlano(16, "sandbox-e2e")
+    db.seedPlano(17, "Sandbox-PROD")
+    for (const [planoId, c] of [[16, "d"], [17, "e"]] as const) {
+      const token = hex64(c)
+      db.seedPedido(pedidoBase({ id: 400 + planoId, plano_id: planoId, token_acompanhamento: token }))
+      const msg = await service.criarCheckout(token).catch((e: unknown) => (e as Error).message)
+      expect(msg).toContain("Plano sem preço interno")
+    }
+    expect(gateway.createCustomerCalls).toHaveLength(0)
+    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(db.updates).toBe(0)
+  })
+
+  it("regressão e2e do valor derivado do core: Pro mensal = 59700 + 250000 = 309700 centavos (convenção D1 em limites_cotas)", async () => {
+    // Mesmo seed do core usado pelo conteúdo público: pro → 59700 centavos
+    // mensais + setupCentavos 250000 no JSON limites_cotas (convenção D1).
+    const tokenPro = "3c".repeat(32)
+    const tokenProAnual = "4d".repeat(32)
+    db.seedPlano(20, "pro")
+    db.seedProduto("pro", 59700, 250000)
+    db.seedPedido(pedidoBase({ id: 500, plano_id: 20, token_acompanhamento: tokenPro }))
+    await service.criarCheckout(tokenPro)
+    expect(gateway.createSubscriptionCalls[0]!.amountInCents).toBe(309700)
+    expect(gateway.createSubscriptionCalls[0]!.cycle).toBe("monthly")
+    // anual: (250000 + 59700 × 12) = 966400 centavos
+    db.seedPedido(
+      pedidoBase({ id: 501, plano_id: 20, ciclo: "anual", token_acompanhamento: tokenProAnual }),
+    )
+    await service.criarCheckout(tokenProAnual)
+    expect(gateway.createSubscriptionCalls[1]!.amountInCents).toBe(966400)
+    expect(gateway.createSubscriptionCalls[1]!.cycle).toBe("yearly")
+  })
+
   it("back_urls apontam para a tela de acompanhamento com o token", async () => {
     db.seedPedido(pedidoBase({ token_acompanhamento: tokenF }))
     await service.criarCheckout(tokenF)
@@ -496,7 +576,8 @@ describe("VitrinePedidosService.receberWebhook", () => {
 
   beforeEach(() => {
     db = new DbFake()
-    db.seedPlano(10, "99.90", null)
+    db.seedPlano(10)
+    db.seedProduto("p10", 9990)
     gateway = new GatewayStub()
     gateway.pagamentoExternalReference = "vitrine-pedido:200"
     const h = montar(db, gateway)

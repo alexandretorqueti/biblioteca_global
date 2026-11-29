@@ -784,7 +784,7 @@ describe.skipIf(!hasMysql)(
 
       const criar = await httpVitrine("post", "planos", tokenOutroProjeto, {
         nome: `Plano Intruso ${sufixo}`,
-        precoMensal: "10.00",
+        planoProdutoSlug: "pro",
       })
       expect(criar.status).toBe(404)
       const depois = (
