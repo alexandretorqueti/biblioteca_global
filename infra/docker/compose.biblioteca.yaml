@@ -140,6 +140,8 @@ services:
       MOTOR_PROJECT_ID: ${MOTOR_PROJECT_ID:-640}
       MOTOR_MAX_WORKERS: ${MOTOR_MAX_WORKERS:-1}
       MOTOR_API_PORT: ${MOTOR_API_PORT:-3010}
+      # Raiz dos worktrees do motor-v3; mesmo local do v2 (workspace do gerente).
+      MOTOR_WORKTREE_ROOT: ${MOTOR_WORKTREE_ROOT:-/data/workspace/projects/agentes/gerenteagentes/worktrees}
       API_PORT: 3001
     depends_on:
       mysql:

@@ -21,8 +21,10 @@ MYSQL_HOST_BLUEGREEN="${BLUE_GREEN_MYSQL_HOST:-host.docker.internal}"
 MYSQL_PORT_BLUEGREEN="${BLUE_GREEN_MYSQL_PORT:-3308}"
 CONSOLE_URL_BLUEGREEN="${BLUE_GREEN_CONSOLE_URL:-http://host.docker.internal:6280}"
 MOTOR_REPO_ROOT_CONTAINER="/data/workspace/projects/codigofonte/biblioteca-global"
-MOTOR_WORKSPACE_ROOT_CONTAINER="${MOTOR_WORKSPACE_ROOT:-/data/workspace/projects/agentes/worktrees}"
+MOTOR_WORKSPACE_ROOT_CONTAINER="${MOTOR_WORKSPACE_ROOT:-/data/workspace/projects/agentes/gerenteagentes/worktrees}"
 MOTOR_WORKSPACE_MOUNT_CONTAINER="${MOTOR_WORKSPACE_ROOT_CONTAINER%/worktrees}"
+# Raiz de worktrees do motor-v3 (env lido pelo start.ts); espelha a pasta do v2.
+MOTOR_WORKTREE_ROOT_CONTAINER="${MOTOR_WORKTREE_ROOT:-$MOTOR_WORKSPACE_ROOT_CONTAINER}"
 
 mkdir -p "$(dirname "$STATE_FILE")"
 cd "$REPO_ROOT"
@@ -387,6 +389,7 @@ echo "[deploy-blue-green] iniciando $NEW_PROJECT (MySQL compartilhado em $MYSQL_
 MYSQL_HOST="$MYSQL_HOST_BLUEGREEN" MYSQL_PORT="$MYSQL_PORT_BLUEGREEN" \
   OPENCLAW_CONSOLE_URL="$CONSOLE_URL_BLUEGREEN" \
   MOTOR_WORKSPACE_ROOT="$MOTOR_WORKSPACE_ROOT_CONTAINER" \
+  MOTOR_WORKTREE_ROOT="$MOTOR_WORKTREE_ROOT_CONTAINER" \
   API_HOST_PORT="$NEW_API_PORT" MOTOR_HOST_PORT="$NEW_MOTOR_PORT" WEB_HOST_PORT="$NEW_WEB_PORT" \
   docker compose -p "$NEW_PROJECT" -f "$COMPOSE_FILE" up -d --no-deps api
 
@@ -404,6 +407,7 @@ docker inspect "$NEW_API_CONTAINER" >/dev/null 2>&1 || {
 MYSQL_HOST="$MYSQL_HOST_BLUEGREEN" MYSQL_PORT="$MYSQL_PORT_BLUEGREEN" \
   OPENCLAW_CONSOLE_URL="$CONSOLE_URL_BLUEGREEN" \
   MOTOR_WORKSPACE_ROOT="$MOTOR_WORKSPACE_ROOT_CONTAINER" \
+  MOTOR_WORKTREE_ROOT="$MOTOR_WORKTREE_ROOT_CONTAINER" \
   API_HOST_PORT="$NEW_API_PORT" MOTOR_HOST_PORT="$NEW_MOTOR_PORT" WEB_HOST_PORT="$NEW_WEB_PORT" \
   docker compose -p "$NEW_PROJECT" -f "$COMPOSE_FILE" up -d --no-deps web
 
@@ -418,9 +422,13 @@ cleanup_new() {
 trap cleanup_new ERR
 
 echo "[deploy-blue-green] validando workspace do Motor no novo container"
-docker exec -e "MOTOR_REPO_ROOT_CONTAINER=$MOTOR_REPO_ROOT_CONTAINER" "$NEW_API_CONTAINER" sh -eu -c '
+docker exec -e "MOTOR_REPO_ROOT_CONTAINER=$MOTOR_REPO_ROOT_CONTAINER" -e "MOTOR_WORKTREE_ROOT=$MOTOR_WORKTREE_ROOT_CONTAINER" "$NEW_API_CONTAINER" sh -eu -c '
   test -d "$MOTOR_WORKSPACE_ROOT" || {
     echo "workspace do Motor ausente: $MOTOR_WORKSPACE_ROOT" >&2
+    exit 1
+  }
+  mkdir -p "${MOTOR_WORKTREE_ROOT:-$MOTOR_WORKSPACE_ROOT}" || {
+    echo "falha ao criar raiz de worktrees do motor-v3: ${MOTOR_WORKTREE_ROOT:-$MOTOR_WORKSPACE_ROOT}" >&2
     exit 1
   }
   command -v git >/dev/null || {

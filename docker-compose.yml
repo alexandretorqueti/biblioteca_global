@@ -85,7 +85,10 @@ services:
       LIBRARY_REALTIME_EVENTS_TOKEN: ${LIBRARY_REALTIME_EVENTS_TOKEN:-}
       LIBRARY_REALTIME_EVENTS_URL: ${LIBRARY_REALTIME_EVENTS_URL:-http://localhost:3001/api/internal/realtime/events}
       MOTOR_MAX_WORKERS: 2
+      # Compat motor-v2 (usado pelo deploy-blue-green.sh para validação/mount).
       MOTOR_WORKSPACE_ROOT: /data/workspace/projects/agentes/gerenteagentes/worktrees
+      # Raiz dos worktrees do motor-v3 (GitWorktreePreparer/WorkerLauncher). Sem isso o código cai em fallback hardcoded.
+      MOTOR_WORKTREE_ROOT: ${MOTOR_WORKTREE_ROOT:-/data/workspace/projects/agentes/gerenteagentes/worktrees}
       MOTOR_MYSQL_HOST: ${MOTOR_MYSQL_HOST:-host.docker.internal}
       MOTOR_MYSQL_PORT: ${MOTOR_MYSQL_PORT:-3308}
       MOTOR_MYSQL_DATABASE: ${MOTOR_MYSQL_DATABASE:-projeto_640}
