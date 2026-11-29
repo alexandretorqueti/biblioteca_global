@@ -18,6 +18,7 @@ import {
 } from "./escopo/gestao-tarefas-global.escopo"
 import { VitrineIaEscopo } from "./escopo/vitrine-ia.escopo"
 import { VitrineWhatsappService } from "../vitrine-whatsapp/vitrine-whatsapp.service"
+import { CredenciaisCipherService } from "../vitrine-integracoes/credenciais-cipher.service"
 import { RepositorioTenancyProjectDb } from "./escopo/repositorio-tenancy.crud"
 import {
   CONECTOR_PROJETO,
@@ -70,19 +71,37 @@ import { GestaoGlobalTasksRepository, GESTAO_GLOBAL_TASKS_REPOSITORY } from "./g
       // proxies VITRINE_INGEST_DB/PROVISIONAMENTO_DB): sem import estático
       // CrudModule → VitrineWhatsappModule, o grafo de módulos não muda e
       // demais slugs seguem 100% inalterados (extensão keyed por slug).
+      //
+      // Vitrine IA (REQ-F-024): o segundo colaborador cifra credenciais na
+      // gravação — mesma resolução lazy do CredenciaisCipherService (sem
+      // import estático CrudModule → VitrineIntegracoesModule). Sem serviço
+      // disponível a escrita FALHA alto: a coluna jamais aceita claro.
       useFactory: (moduleRef: ModuleRef) => [
         new GestaoTarefasGlobalEscopo(),
-        new VitrineIaEscopo(async (db, linha) => {
-          let whatsapp: VitrineWhatsappService
-          try {
-            whatsapp = moduleRef.get(VitrineWhatsappService, { strict: false })
-          } catch {
-            throw new Error(
-              "VitrineWhatsappService indisponível — alcance do painel não propagado ao agente",
-            )
-          }
-          await whatsapp.propagarAlcancePorConfig(db, linha)
-        }),
+        new VitrineIaEscopo(
+          async (db, linha) => {
+            let whatsapp: VitrineWhatsappService
+            try {
+              whatsapp = moduleRef.get(VitrineWhatsappService, { strict: false })
+            } catch {
+              throw new Error(
+                "VitrineWhatsappService indisponível — alcance do painel não propagado ao agente",
+              )
+            }
+            await whatsapp.propagarAlcancePorConfig(db, linha)
+          },
+          (valor) => {
+            let cipher: CredenciaisCipherService
+            try {
+              cipher = moduleRef.get(CredenciaisCipherService, { strict: false })
+            } catch {
+              throw new Error(
+                "CredenciaisCipherService indisponível — credenciais não podem ser gravadas sem cifra",
+              )
+            }
+            return cipher.cifrarSeNecessario(valor)
+          },
+        ),
       ],
     },
   ],

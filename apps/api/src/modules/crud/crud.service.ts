@@ -1066,6 +1066,11 @@ export class CrudService {
       if (escopo) {
         await escopo.extensao.validarEscrita(db, tabela, valores, escopo.ctx, "create")
       }
+      // Transformação pré-gravação da extensão (ex.: cifra de credenciais de
+      // integrações — REQ-F-024). Hook opcional: sem hook, fluxo inalterado.
+      if (escopo) {
+        escopo.extensao.transformarPreGravacao?.(tabela, valores, escopo.ctx, "create")
+      }
 
       // Tarefas são executadas pelo agente do projeto captado, não pelo
       // projeto da plataforma cujo banco está sendo usado. Conferir apenas a
@@ -1230,6 +1235,11 @@ export class CrudService {
       // Tenancy intra-projeto: FKs do update precisam pertencer à organização da sessão.
       if (escopo) {
         await escopo.extensao.validarEscrita(db, tabela, campos, escopo.ctx, "update")
+      }
+      // Transformação pré-gravação da extensão — ver `criar` (opcional,
+      // aditivo; sem hook o UPDATE segue exatamente como antes).
+      if (escopo) {
+        escopo.extensao.transformarPreGravacao?.(tabela, campos, escopo.ctx, "update")
       }
       if (Object.keys(campos).length > 0) {
         await db

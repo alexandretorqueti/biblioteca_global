@@ -12,7 +12,12 @@
  *   removida de TODA resposta serializada (listar/detalhar — e, por
  *   consequência, de criar/atualizar, que releem via detalhar, e do evento
  *   realtime publicado). `hiddenColumns` do config é conveniência do front;
- *   a barreira de verdade é aqui, no backend.
+ *   a barreira de verdade é aqui, no backend. Na gravação o valor é cifrado
+ *   pelo colaborador `cifrarCredenciais` (hook `transformarPreGravacao` —
+ *   REQ-F-024, macro #10 posição 9/11): a coluna só recebe ciphertext
+ *   AES-256-GCM decryptável pela chave configurada (idempotente: valor já
+ *   cifrado pela mesma chave não é dupla-cifrado); sem colaborador instalado
+ *   (instância de teste) a escrita passa como antes.
  * - Campos de fluxo são INGRAVÁVEIS pelo CRUD (REQ-F-005/006/007): corpo com
  *   a chave (create OU update) → 400 claro, antes do Zod e antes de abrir
  *   conexão. As transições pertencem ao backend (pagamento →
@@ -42,12 +47,21 @@
  * público (via colaborador resolvido lazy pelo crud.module — sem
  * propagação, o hook falha alto; sem hook — instância de teste — a escrita
  * do painel funciona como antes, apenas sem efeito no agente).
+ *
+ * REQ-F-024/REQ-I-005 (contrato de cadastro de integrações):
+ * `validarEscrita` aplica `validarContratoIntegracao` a
+ * `integracoes_externas` — urlBase absoluta http/https, headers objeto plano
+ * de strings, limite inteiro >= 1, tipoAutenticacao no enum,
+ * `somenteLeitura` ingravável (fase 1) — com 400 nomeando cada campo
+ * (`issues`, padrão TransbordoService); credenciais nunca aparecem nas
+ * mensagens de erro.
  */
 import { BadRequestException } from "@nestjs/common"
 import { getTableColumns, getTableName, type Column, type SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
 import type { CampoPivot } from "@biblioteca-global/schema-tools"
 import { validarAlcanceWhatsapp } from "@biblioteca-global/shared"
+import { validarContratoIntegracao } from "../../vitrine-integracoes/integracoes-contrato"
 import * as schemaVitrine from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import type { ProjetoDb } from "../project-db.factory"
 import type {
@@ -119,16 +133,24 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
    * `VitrineWhatsappService` no momento da chamada (lazy — sem import
    * estático CrudModule → vitrine-whatsapp, mesmo padrão dos proxies
    * `VITRINE_INGEST_DB`/`PROVISIONAMENTO_DB`).
+   *
+   * `cifrarCredenciais` (REQ-F-024): resolve `CredenciaisCipherService`
+   * lazy pelo mesmo caminho (crud.module) — cifra o valor de
+   * `credenciaisCifradas` no momento da gravação.
    */
   constructor(
     private readonly propagarAlcance?: (
       db: ProjetoDb,
       linha: Record<string, unknown>,
     ) => Promise<void>,
+    private readonly cifrarCredenciais?: (valor: string) => string,
   ) {}
 
   /** Tabela de configuração do canal WhatsApp (nome real de tabela). */
   private static readonly TABELA_CONFIG_WA = getTableName(schemaVitrine.configuracoesWhatsapp)
+
+  /** Tabela de integrações externas (nome real de tabela). */
+  private static readonly TABELA_INTEGRACOES = getTableName(schemaVitrine.integracoesExternas)
 
   /**
    * A Vitrine não resolve tenancy organizacional: `escopoOrganizacao` chega
@@ -188,7 +210,11 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
    * - `update` com o par no payload: mesma checagem direta.
    * - `update` parcial (só `alcance` OU só `numerosPermitidos`): o estado
    *   efetivo é o mesclado com a linha atual — regra em
-   *   `validarAtualizacao` abaixo. */
+   *   `validarAtualizacao` abaixo.
+   *
+   * Contrato de cadastro de `integracoes_externas` (REQ-F-024/REQ-I-005):
+   * `validarContratoIntegracao` sobre os campos presentes — violação → 400
+   * com `issues` por campo, sem ecoar credenciais. */
   async validarEscrita(
     db: ProjetoDb,
     tabela: MySqlTable,
@@ -198,6 +224,16 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
   ): Promise<void> {
     void db
     void ctx
+    if (getTableName(tabela) === VitrineIaEscopo.TABELA_INTEGRACOES) {
+      const problemas = validarContratoIntegracao(valores)
+      if (problemas.length > 0) {
+        throw new BadRequestException({
+          message: "Cadastro de integração inválido: corrija os campos indicados.",
+          issues: problemas,
+        })
+      }
+      return
+    }
     if (getTableName(tabela) !== VitrineIaEscopo.TABELA_CONFIG_WA) return
     const temAlcance = "alcance" in valores
     const temNumeros = "numerosPermitidos" in valores || "numeros_permitidos" in valores
@@ -282,6 +318,31 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     if (!writeOnly) return []
     const props = new Set(Object.keys(colunas(tabela)))
     return writeOnly.filter((prop) => props.has(prop))
+  }
+
+  /**
+   * Cifra na gravação (REQ-F-024): `credenciaisCifradas` de
+   * `integracoes_externas` sai do CRUD SEMPRE como ciphertext AES-256-GCM
+   * decryptável (`cifrarCredenciais` é idempotente — valor já cifrado pela
+   * mesma chave não é dupla-cifrado). No-op para as demais tabelas, para
+   * valores não-string ou vazios (null/"" limpam a coluna — não carregam
+   * material) e sem colaborador instalado
+   * (instância de teste: a escrita segue como antes).
+   */
+  transformarPreGravacao(
+    tabela: MySqlTable,
+    valores: Record<string, unknown>,
+    ctx: ContextoEscopoCrud,
+    operacao: "create" | "update",
+  ): void {
+    void ctx
+    void operacao
+    if (getTableName(tabela) !== VitrineIaEscopo.TABELA_INTEGRACOES) return
+    if (!this.cifrarCredenciais) return
+    const valor = valores.credenciaisCifradas
+    if (typeof valor === "string" && valor !== "") {
+      valores.credenciaisCifradas = this.cifrarCredenciais(valor)
+    }
   }
 
   /**

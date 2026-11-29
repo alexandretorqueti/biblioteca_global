@@ -9,7 +9,13 @@
  * aceite na stack real:
  * - CRUD autenticado responde nas 10 tabelas do schema;
  * - `credenciaisCifradas`: aceita gravação (POST/PUT) e NUNCA aparece em
- *   listar/detalhar/criar/atualizar — mas fica gravada no banco (write-only);
+ *   listar/detalhar/criar/atualizar — e a coluna só recebe ciphertext
+ *   AES-256-GCM decryptável pela chave (cifra na gravação — REQ-F-024,
+ *   macro #10 posição 9/11 — com idempotência: reenviar o ciphertext não
+ *   dupla-cifra);
+ * - contrato de cadastro de integrações (REQ-F-024/REQ-I-005): urlBase
+ *   absoluta, headers objeto plano, limite inteiro >= 1 e somenteLeitura
+ *   ingravável → 400 com `issues` por campo, sem ecoar credenciais;
  * - POST/PUT com campo de fluxo (pedidos.status, agentes_provisionados.
  *   tentativas/status/personalidade, configuracoes_whatsapp.statusPareamento,
  *   documentos.caminhoArmazenamento) → 400; sem o campo → escrita normal;
@@ -41,6 +47,7 @@ import {
   type ProjetoDb,
 } from "../project-db.factory"
 import { SLUG_VITRINE_IA } from "../escopo/vitrine-ia.escopo"
+import { CredenciaisCipherService } from "../../vitrine-integracoes/credenciais-cipher.service"
 import {
   criarUsuarioCore,
   loginNaApp,
@@ -51,6 +58,12 @@ import {
 type UsuarioCoreCriado = { id: number; username: string }
 
 const hasMysql = Boolean(process.env.MYSQL_HOST)
+
+// Chave de cifra das credenciais (RF-22): fallback determinístico de teste
+// quando o ambiente de integração não exporta a variável — nunca é segredo
+// de deploy real. `??=` preserva a chave configurada quando existir.
+process.env.VITRINE_INTEGRACOES_ENCRYPTION_KEY ??=
+  "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
 const RECURSOS = [
   "planos",
@@ -225,7 +238,17 @@ describe.skipIf(!hasMysql)("CRUD da Vitrine IA — garantias server-side (macro 
     expect(String(bloqueado.body.message)).toMatch(/caminho_armazenamento.*texto_extraido|texto_extraido/)
   })
 
-  it("credenciaisCifradas é write-only: POST/PUT aceitam, GET nunca devolve, banco guarda", async () => {
+  it("credenciaisCifradas é write-only: POST/PUT aceitam, GET nunca devolve, banco só recebe ciphertext (REQ-F-024)", async () => {
+    const cipher = app.get(CredenciaisCipherService, { strict: false })
+    const brutas = async () => {
+      const id = Number(ids.integracao)
+      const [linha] = await pdb
+        .select({ credenciais: integracoesExternas.credenciaisCifradas })
+        .from(integracoesExternas)
+        .where(eq(integracoesExternas.id, id))
+      return linha?.credenciais ?? null
+    }
+
     const criado = await http("admin", "post", "integracoes_externas", {
       pedidoId: ids.pedido,
       nome: "CRM do Cliente",
@@ -236,6 +259,14 @@ describe.skipIf(!hasMysql)("CRUD da Vitrine IA — garantias server-side (macro 
     expect(criado.status).toBe(201)
     ids.integracao = Number(criado.body.id)
     expect(criado.body).not.toHaveProperty("credenciaisCifradas")
+
+    // A coluna NUNCA recebe o claro: ciphertext AES-256-GCM marcado, decryptável
+    // pela chave configurada (prova por SELECT bruto + round-trip).
+    const primeiraBruta = await brutas()
+    expect(typeof primeiraBruta).toBe("string")
+    expect(primeiraBruta).toMatch(/^enc:v1:/)
+    expect(primeiraBruta).not.toContain("TOP-SECRET-1")
+    expect(cipher.decifrar(primeiraBruta!)).toBe("AES:TOP-SECRET-1")
 
     const detalhe = await http("admin", "get", `integracoes_externas/${ids.integracao}`)
     expect(detalhe.status).toBe(200)
@@ -252,12 +283,87 @@ describe.skipIf(!hasMysql)("CRUD da Vitrine IA — garantias server-side (macro 
     expect(editado.status).toBe(200)
     expect(editado.body).not.toHaveProperty("credenciaisCifradas")
 
-    // A gravação aconteceu de verdade (write-only, não descartado).
-    const [linhaBruta] = await pdb
-      .select({ credenciais: integracoesExternas.credenciaisCifradas })
-      .from(integracoesExternas)
-      .where(eq(integracoesExternas.id, ids.integracao))
-    expect(linhaBruta?.credenciais).toBe("AES:TOP-SECRET-2")
+    // A gravação aconteceu de verdade (write-only, não descartado) — cifrada.
+    const segundaBruta = await brutas()
+    expect(segundaBruta).toMatch(/^enc:v1:/)
+    expect(segundaBruta).not.toBe(primeiraBruta)
+    expect(segundaBruta).not.toContain("TOP-SECRET-2")
+    expect(cipher.decifrar(segundaBruta!)).toBe("AES:TOP-SECRET-2")
+
+    // Idempotência: reenviar o ciphertext gravado não dupla-cifra.
+    const reenvio = await http("admin", "put", `integracoes_externas/${ids.integracao}`, {
+      credenciaisCifradas: segundaBruta,
+    })
+    expect(reenvio.status).toBe(200)
+    expect(await brutas()).toBe(segundaBruta)
+    expect(cipher.decifrar((await brutas())!)).toBe("AES:TOP-SECRET-2")
+  })
+
+  it("contrato de cadastro de integrações → 400 com issue por campo, sem ecoar credenciais (REQ-F-024/REQ-I-005)", async () => {
+    const base = {
+      pedidoId: ids.pedido,
+      nome: "Integração Inválida",
+      urlBase: "https://ok.example.com",
+      tipoAutenticacao: "api_key",
+    }
+
+    const urlRelativa = await http("admin", "post", "integracoes_externas", {
+      ...base,
+      urlBase: "crm.example.com/api",
+      credenciaisCifradas: "SEGREDO-NAO-ECHO",
+    })
+    expect(urlRelativa.status).toBe(400)
+    expect(JSON.stringify(urlRelativa.body)).toContain("urlBase")
+    expect(JSON.stringify(urlRelativa.body)).not.toContain("SEGREDO-NAO-ECHO")
+
+    const headersArray = await http("admin", "post", "integracoes_externas", {
+      ...base,
+      headers: ["X-Fonte"],
+    })
+    expect(headersArray.status).toBe(400)
+    expect(JSON.stringify(headersArray.body)).toContain("headers")
+
+    const limiteInvalido = await http("admin", "post", "integracoes_externas", {
+      ...base,
+      limiteRequisicoesMinuto: 0,
+    })
+    expect(limiteInvalido.status).toBe(400)
+    expect(JSON.stringify(limiteInvalido.body)).toContain("limiteRequisicoesMinuto")
+
+    const limiteFracionario = await http("admin", "post", "integracoes_externas", {
+      ...base,
+      limiteRequisicoesMinuto: 1.5,
+    })
+    expect(limiteFracionario.status).toBe(400)
+
+    const tipoInvalido = await http("admin", "post", "integracoes_externas", {
+      ...base,
+      tipoAutenticacao: "bearer",
+    })
+    expect(tipoInvalido.status).toBe(400)
+
+    // Somente leitura é ingravável na fase 1 — create E update.
+    const somenteCreate = await http("admin", "post", "integracoes_externas", {
+      ...base,
+      somenteLeitura: false,
+    })
+    expect(somenteCreate.status).toBe(400)
+    expect(JSON.stringify(somenteCreate.body)).toContain("somenteLeitura")
+
+    const somenteUpdate = await http("admin", "put", `integracoes_externas/${ids.integracao}`, {
+      somenteLeitura: false,
+    })
+    expect(somenteUpdate.status).toBe(400)
+    expect(JSON.stringify(somenteUpdate.body)).toContain("somenteLeitura")
+
+    // Cadastro válido (headers objeto de strings, limite >= 1) grava normal.
+    const valido = await http("admin", "put", `integracoes_externas/${ids.integracao}`, {
+      headers: { "X-Fonte": "vitrine" },
+      limiteRequisicoesMinuto: 60,
+    })
+    expect(valido.status).toBe(200)
+    expect(valido.body.headers).toEqual({ "X-Fonte": "vitrine" })
+    expect(valido.body.limiteRequisicoesMinuto).toBe(60)
   })
 
   it("agentes_provisionados: criação sem fluxo → 201; PUT de fluxo → 400", async () => {

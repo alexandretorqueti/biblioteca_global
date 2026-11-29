@@ -376,6 +376,20 @@ export class EnvService {
     return this.config.get<string>("VITRINE_WHATSAPP_BFF_TOKEN") ?? ""
   }
 
+  // ── Vitrine IA — integrações externas (macro #10, posição 9/11) ──
+  //
+  // RF-22 (sem hardcode): chave da cifra AES-256-GCM das credenciais
+  // (64 hex ou base64 de 32 bytes). Getter REQUIRED: sem default no
+  // TypeScript — o placeholder/documentação vivem apenas em
+  // `infra/docker/compose.biblioteca.yaml` e `.env.example`. Lida por
+  // chamada pelo `CredenciaisCipherService`: falta da chave nomeia a
+  // variável; rotação não exige mudança de código.
+
+  /** Chave de cifra das credenciais de `integracoes_externas` (obrigatória ao gravar). */
+  get vitrineIntegracoesEncryptionKey(): string {
+    return this.required("VITRINE_INTEGRACOES_ENCRYPTION_KEY")
+  }
+
   // ── Vitrine IA — worker de provisionamento (macro #10, posição 7/11) ──
   //
   // Diferente dos demais getters RF-22, estes têm default literal no TS
