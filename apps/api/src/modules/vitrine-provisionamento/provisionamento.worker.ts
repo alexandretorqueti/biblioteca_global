@@ -26,9 +26,10 @@
  * Falha: `ultimoErro` gravado; retry com backoff exponencial em memória
  * (gate da reconciliação; MAX tentativas = env) enquanto
  * `tentativas < max`; esgotado → pedido `falha` + agente `falha` + alerta à
- * Global via `BILLING_ALERT_SENDER` (Telegram do BillingModule, resolvido
+ * Global persistido em `alertas_falha` (REQ-NF-002) ANTES da notificação
+ * efêmera via `BILLING_ALERT_SENDER` (Telegram do BillingModule, resolvido
  * lazy por `ModuleRef` — mesmo padrão de `VITRINE_INGEST_DB`, sem importar
- * BillingModule e sem ciclo de grafo).
+ * BillingModule e sem ciclo de grafo). Falha do sender nunca perde o registro.
  *
  * Reconciliação periódica: `setInterval` com `unref` (padrão
  * `ProvisionamentoWorker` do módulo vendas — referência, não modificado),
@@ -46,6 +47,7 @@ import {
 } from "@biblioteca-global/shared"
 import {
   agentesProvisionados,
+  alertasFalhas,
   documentos,
   pedidos,
   planos,
@@ -269,7 +271,7 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
       return
     }
     if (agente.tentativas >= this.options.maxTentativas) {
-      await this.finalizarFalha(db, pedidoId, agente.ultimoErro ?? "limite de tentativas atingido")
+      await this.finalizarFalha(db, pedidoId, agente.ultimoErro ?? "limite de tentativas atingido", agente.id)
       return
     }
 
@@ -407,7 +409,7 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
         )
         return
       }
-      await this.finalizarFalha(db, pedidoId, mensagem)
+      await this.finalizarFalha(db, pedidoId, mensagem, agente?.id ?? null)
     } catch (falhaRegistro) {
       this.logger.error(
         `Falha ao registrar erro de provisionamento do pedido ${pedidoId}: ${resumoDoErro(falhaRegistro)} (erro original: ${mensagem})`,
@@ -415,7 +417,12 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
     }
   }
 
-  private async finalizarFalha(db: ProjetoDb, pedidoId: number, mensagem: string): Promise<void> {
+  private async finalizarFalha(
+    db: ProjetoDb,
+    pedidoId: number,
+    mensagem: string,
+    agenteId: number | null,
+  ): Promise<void> {
     const alterou = await this.migrarPedido(db, pedidoId, "provisionando", "falha")
     await db
       .update(agentesProvisionados)
@@ -429,6 +436,23 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
       this.logger.error(
         `Provisionamento do pedido ${pedidoId} esgotou as tentativas — pedido marcado como 'falha'`,
       )
+      // Persistir ANTES do send (REQ-NF-002): se o Telegram cair, a
+      // evidência fica no banco. Falha da própria gravação é só logada —
+      // jamais bloqueia a notificação nem o fluxo de falha limpa.
+      try {
+        await db.insert(alertasFalhas).values({
+          pedidoId,
+          agenteId,
+          origem: "provisionamento",
+          classe: "permanente",
+          mensagem,
+          resolvido: false,
+        })
+      } catch (erroPersistencia) {
+        this.logger.error(
+          `Falha ao persistir alerta do pedido ${pedidoId}: ${resumoDoErro(erroPersistencia)}`,
+        )
+      }
       try {
         await this.alertas.send(
           `🚨 Provisionamento da Vitrine IA FALHOU definitivamente: pedido ${pedidoId}, ` +

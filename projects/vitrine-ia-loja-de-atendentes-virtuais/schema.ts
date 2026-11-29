@@ -7,8 +7,9 @@
  * registro dinâmico da plataforma — o DynamicSchemaRegistry descobre
  * projects/<slug>/schema.ts no boot (readdir + import), sem whitelist estática.
  *
- * Fonte de verdade das 10 entidades: docs/ESPEC-CRUD.md (especificacaoCrud do
- * plano macro #10, geracoes_projeto.id=10). Requisitos: REQ-D-001..009 e a
+ * Fonte de verdade das 10 entidades do ESPEC-CRUD + `alertas_falha`
+ * (evidência operacional da subtarefa 2 da posição 10/11 do plano macro #10;
+ * registro dinâmico da plataforma). Requisitos: REQ-D-001..009 e a
  * camada de dados dos REQ-F citados no plano.
  *
  * Convenções aplicadas:
@@ -321,6 +322,35 @@ export const configuracoesWhatsapp = mysqlTable(
   (tabela) => [unique("configuracoes_whatsapp_agente_unico").on(tabela.agenteId)],
 )
 
+/**
+ * Alertas de falha persistidos, visíveis à Global (macro #10, posição 10/11 —
+ * subtarefa 2; REQ-NF-002). O registro entra ANTES da notificação efêmera
+ * (Telegram DLQ) — falha do sender nunca perde a evidência.
+ *
+ * Todas as colunas são de fluxo (write do backend: pipeline de
+ * provisionamento/pagamento/integrações; leitura pelo painel via rota
+ * administrativa). LGPD: a linha não duplica dados pessoais do cliente — o
+ * titular é rastreado pelos vínculos (`pedido_id`/`agente_id`) e `mensagem` é
+ * resumo de erro já truncado pelo emissor (`resumoDoErro`, 2000 chars).
+ *
+ * Vínculos fracos (sem `references` de propósito): o alerta é evidência
+ * operacional e precisa sobreviver mesmo quando o pedido/agente de referência
+ * não está persistido (ex.: webhook que falha antes do registro); uma FK
+ * quebrada jamais engoliria o alerta.
+ */
+export const alertasFalhas = mysqlTable("alertas_falha", {
+  id: bigint("id", { mode: "number", unsigned: true })
+    .primaryKey()
+    .autoincrement(),
+  pedidoId: bigint("pedido_id", { mode: "number", unsigned: true }),
+  agenteId: bigint("agente_id", { mode: "number", unsigned: true }),
+  origem: mysqlEnum("origem", ["provisionamento", "pagamento", "integracao"]).notNull(),
+  classe: mysqlEnum("classe", ["transitoria", "permanente"]).notNull(),
+  mensagem: text("mensagem").notNull(),
+  resolvido: boolean("resolvido").notNull().default(false),
+  criadoEm: timestamp("criado_em").notNull().defaultNow(),
+})
+
 // ============================================================================
 // ANNOTATIONS DE FORMULÁRIO (PoC §7.2 — consumidas por coletarAnnotations /
 // gerarFields). Chaves = nome REAL da coluna no banco (snake_case).
@@ -558,6 +588,29 @@ export const annotations: FormAnnotationsPorTabela = {
       helperText: "Fase 1: integrações são read-only por design",
     },
     ativo: { label: "Ativo" },
+  },
+  alertas_falha: {
+    pedido_id: {
+      label: "Pedido",
+      disabled: true,
+      helperText: "Vínculo de rastreamento; pode ser vazio quando a falha antecede o registro",
+    },
+    agente_id: {
+      label: "Agente",
+      disabled: true,
+      helperText: "Preenchido quando a falha tem agente em contexto",
+    },
+    origem: { label: "Origem", disabled: true },
+    classe: { label: "Classe", disabled: true },
+    mensagem: {
+      label: "Mensagem",
+      type: "textarea",
+      disabled: true,
+      fullWidth: true,
+      helperText: "Resumo do erro truncado pelo backend; não contém dados pessoais do pedido",
+    },
+    resolvido: { label: "Resolvido", disabled: true },
+    criado_em: { label: "Criado em", disabled: true },
   },
   configuracoes_whatsapp: {
     agente_id: { label: "Agente", required: true },

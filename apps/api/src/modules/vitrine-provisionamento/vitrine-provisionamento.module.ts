@@ -4,9 +4,11 @@
  * 7/11 — subtarefa 1: bridge; subtarefa 2: worker/orquestração).
  * REQ-F-016, REQ-F-017, REQ-F-020, REQ-I-002.
  *
- * Sem controllers: o gatilho é interno (kick no webhook de
- * `VitrinePedidosService`) e a reconciliação periódica; expor rota aqui
- * anteciparia escopo. O transporte HTTP é vinculado ao token
+ * Sem controllers de provisionamento: o gatilho é interno (kick no webhook de
+ * `VitrinePedidosService`) e a reconciliação periódica. A exceção é
+ * `VitrineAlertasController` (posição 10/11 — subtarefa 2): GET administrativo
+ * `vitrine/admin/alertas`, somente-leitura, guardado a admin Global — expõe os
+ * alertas de falha que o worker persiste antes de notificar. O transporte HTTP é vinculado ao token
  * `OPENCLAW_CONSOLE_TRANSPORTE` (classe `HttpOpenClawConsoleTransporte`),
  * permitindo substituição em teste sem rede.
  *
@@ -20,17 +22,21 @@
  *   BillingModule no momento do envio (mesma técnica; alerta à Global usa o
  *   Telegram já configurado, sem duplicar o provider).
  *
- * `EnvModule` fornece o `EnvService` (RF-22). O módulo não registra rotas,
- * então sua posição no array de imports do AppModule é irrelevante para o
- * stack do Express.
+ * `EnvModule` fornece o `EnvService` (RF-22). `AuthModule` é importado só
+ * para as dependências dos guards da rota administrativa (JwtService +
+ * `AUTH_REPOSITORY` do `ProjectScopeGuard`) — grafo de auth independente da
+ * vitrine, sem ciclo. O módulo registra apenas `VitrineAlertasController`.
  */
 import { Module } from "@nestjs/common"
 import { ModuleRef } from "@nestjs/core"
 import { EnvModule } from "../../config/env.module"
+import { AuthModule } from "../auth/auth.module"
 import type { BillingAlertSender } from "../billing/billing-reconciler"
 import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrinePersonalidadeModule } from "../vitrine-personalidade/vitrine-personalidade.module"
 import { VitrinePublicaService } from "../vitrine-publica/vitrine-publica.service"
+import { VitrineAlertasController } from "./vitrine-alertas.controller"
+import { VitrineAlertasService } from "./vitrine-alertas.service"
 import { HttpOpenClawConsoleTransporte } from "./provisionamento.bridge"
 import { VitrineProvisionamentoService } from "./provisionamento.service"
 import { OPENCLAW_CONSOLE_TRANSPORTE } from "./provisionamento.tipos"
@@ -42,9 +48,11 @@ import {
 } from "./provisionamento.worker"
 
 @Module({
-  imports: [EnvModule, VitrineIngestModule, VitrinePersonalidadeModule],
+  imports: [EnvModule, AuthModule, VitrineIngestModule, VitrinePersonalidadeModule],
+  controllers: [VitrineAlertasController],
   providers: [
     VitrineProvisionamentoService,
+    VitrineAlertasService,
     { provide: OPENCLAW_CONSOLE_TRANSPORTE, useClass: HttpOpenClawConsoleTransporte },
     VitrineProvisionamentoWorker,
     {
@@ -87,6 +95,7 @@ import {
   ],
   exports: [
     VitrineProvisionamentoService,
+    VitrineAlertasService,
     OPENCLAW_CONSOLE_TRANSPORTE,
     VitrineProvisionamentoWorker,
     PROVISIONAMENTO_DB,

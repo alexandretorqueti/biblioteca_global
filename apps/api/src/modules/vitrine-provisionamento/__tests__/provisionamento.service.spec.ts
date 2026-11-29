@@ -24,6 +24,9 @@ import { ZodError } from "zod"
 import { EnvService } from "../../../config/env.service"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento.module"
 import { VitrineProvisionamentoService, type CriarAgenteEntrada } from "../provisionamento.service"
+import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard"
+import { ProjectScopeGuard } from "../../../common/guards/project-scope.guard"
+import { AUTH_REPOSITORY } from "../../auth/auth.repository"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
   OpenClawConsoleError,
@@ -41,6 +44,8 @@ const VARS_BASE: Record<string, string> = {
   OPENCLAW_CONSOLE_TOKEN: "",
   VITRINE_AGENTE_WORKSPACE_ROOT: "/data/agentes",
   VITRINE_AGENTE_MODEL: "",
+  // AuthModule (guards da rota administrativa de alertas) — segredo de teste.
+  JWT_SECRET: "segredo-de-teste-vitrine-alertas",
 }
 
 function fakeTransporte(listagem: unknown = { agents: [] }): OpenClawConsoleTransporte & {
@@ -335,7 +340,15 @@ describe("VitrineProvisionamentoModule — composição Nest", () => {
   it("compila sozinho e fornece o serviço com o transporte HTTP padrão", async () => {
     const ref = await Test.createTestingModule({
       imports: [configTeste(), VitrineProvisionamentoModule],
-    }).compile()
+    })
+      // Guards da rota administrativa de alertas — auth global só no app real.
+      .overrideProvider(AUTH_REPOSITORY)
+      .useValue({})
+      .overrideGuard(JwtAuthGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(ProjectScopeGuard)
+      .useValue({ canActivate: () => true })
+      .compile()
     expect(ref.get(VitrineProvisionamentoService)).toBeInstanceOf(VitrineProvisionamentoService)
     expect(ref.get(OPENCLAW_CONSOLE_TRANSPORTE)).toBeDefined()
     await ref.close()
@@ -348,6 +361,12 @@ describe("VitrineProvisionamentoModule — composição Nest", () => {
     })
       .overrideProvider(OPENCLAW_CONSOLE_TRANSPORTE)
       .useValue(fake satisfies OpenClawConsoleTransporte)
+      .overrideProvider(AUTH_REPOSITORY)
+      .useValue({})
+      .overrideGuard(JwtAuthGuard)
+      .useValue({ canActivate: () => true })
+      .overrideGuard(ProjectScopeGuard)
+      .useValue({ canActivate: () => true })
       .compile()
 
     const servico = ref.get(VitrineProvisionamentoService)
