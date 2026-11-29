@@ -30,7 +30,7 @@
  *   imediatamente antes do INSERT/UPDATE (ex.: cifra de credenciais na
  *   gravação — REQ-F-024).
  */
-import type { SQL } from "drizzle-orm"
+import type { Column, SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
 import type { CampoPivot } from "@biblioteca-global/schema-tools"
 import type { ProjetoDb } from "../project-db.factory"
@@ -167,6 +167,21 @@ export interface ExtensaoEscopoCrud {
     tabela: MySqlTable,
     ctx: ContextoEscopoCrud,
   ): string[]
+
+  /**
+   * Cascata de exclusão para o resource: lista de [tabela, coluna-filho →
+   * id do pai] que a extensão deve remover ANTES do DELETE da linha-mãe
+   * (ordem = ordem de remoção). Vazia/undefined = sem filhos; o DELETE do
+   * `CrudService` continua simples e idempotente. Opcional: extensões sem o
+   * hook mantêm o fluxo do CrudService 100% inalterado (no-op default).
+   * O DELETE do filho usa a própria condição FK da tabela-filha (o id do pai
+   * é o valor que a FK referencia), de modo que `foreign_key_checks=0` e
+   * `=1` removem exatamente as mesmas linhas (comportamento idem ao schema
+   * com ON DELETE CASCADE). Ex.: `pedidos` da Vitrine IA remove
+   * documentos, agentes_provisionados, integracoes_externas e
+   * configuracoes_whatsapp (via agente) na ordem da dependência.
+   */
+  exclusaoCascata?(tabela: MySqlTable): ReadonlyArray<readonly [MySqlTable, Column]> | undefined
 
   /**
    * Rejeição de campos sensíveis no corpo de escrita ANTES do Zod

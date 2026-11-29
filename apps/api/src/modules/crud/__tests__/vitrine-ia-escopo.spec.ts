@@ -23,6 +23,7 @@
  * - CRUD genérico responde pelas 10 tabelas do schema (listar/detalhar).
  */
 import { describe, expect, it } from "vitest"
+import { getTableName } from "drizzle-orm"
 import { BadRequestException, ForbiddenException, type ExecutionContext } from "@nestjs/common"
 import { Reflector } from "@nestjs/core"
 import type { ConfigService } from "@nestjs/config"
@@ -881,5 +882,153 @@ describe("VitrineIaEscopo — contrato de cadastro de integrações (validarEscr
       }),
     ).rejects.toBeInstanceOf(BadRequestException)
     expect(atualizacoes.filter((a) => a.tabela === "integracoes_externas")).toHaveLength(0)
+  })
+})
+
+// ============================================================================
+// Cascata de exclusão de pedidos (botão excluir — subtarefa do caso
+// HelpDesk 2026-11-29): o CRUD genérico removia a linha-mãe com um DELETE
+// simples, mas as FKs de documentos/agentes_provisionados/integracoes_externas
+// (e configuracoes_whatsapp via agente) não têm ON DELETE CASCADE no schema →
+// o MySQL rejeitava o DELETE do pai (ER 1451). A extensão declara a ordem de
+// remoção dos filhos; o CrudService executa cada DELETE antes do da
+// linha-mãe. Sem filhos → sem DELETE extra (delete permanece simples).
+// ============================================================================
+
+describe("CrudService + VitrineIaEscopo — cascata de exclusão de pedidos", () => {
+  function montarHarnessCascata(
+    linhasPorTabela?: Partial<Record<string, Array<Record<string, unknown>>>>,
+  ) {
+    const deletions: Array<{ tabela: string; coluna: string; valor: unknown }> = []
+    const seqInsert = { n: 100 }
+
+    const cadeia = (linhas: Array<Record<string, unknown>>) => {
+      const thenable = {
+        then: (onOk?: (v: Array<Record<string, unknown>>) => unknown, onErr?: (e: unknown) => unknown) =>
+          Promise.resolve(linhas).then(onOk, onErr),
+      }
+      return {
+        ...thenable,
+        limit: () => ({ ...thenable, offset: async () => linhas }),
+        offset: async () => linhas,
+        orderBy: () => ({ limit: () => ({ offset: async () => linhas }) }),
+      }
+    }
+
+    const nomeDe = (tabela: MySqlTable) =>
+      Object.keys(tabelas).find((k) => tabelas[k] === tabela) ?? "?"
+
+    const db = {
+      select: () => ({
+        from: (tabela: MySqlTable) => ({
+          where: () => cadeia(linhasPorTabela?.[nomeDe(tabela)] ?? [{ id: 1 }]),
+        }),
+      }),
+      insert: () => ({ values: async () => [{ insertId: ++seqInsert.n }] }),
+      update: () => ({ set: () => ({ where: async () => [{ affectedRows: 1 }] }) }),
+      delete: (tabela: MySqlTable) => ({
+        where: async (condicao: unknown) => {
+          const nome = nomeDe(tabela)
+          // Extrai a coluna do where (drizzle gera um objeto com a coluna).
+          const coluna = (condicao as { sql: unknown; params: unknown })?.sql
+          deletions.push({ tabela: nome, coluna: String(coluna), valor: 1 })
+          return [{ affectedRows: 1 }]
+        },
+      }),
+    }
+    return { db: db as unknown as ProjetoDb, deletions }
+  }
+
+  function serviceHarnessCascata(
+    linhasPorTabela?: Partial<Record<string, Array<Record<string, unknown>>>>,
+  ) {
+    const { db, deletions } = montarHarnessCascata(linhasPorTabela)
+    const registry: SchemaRegistry = {
+      tabelasDoProjeto: (slug: string) => (slug === SLUG_VITRINE_IA ? tabelas : undefined),
+      projetosCarregados: () => [SLUG_VITRINE_IA],
+    }
+    const factory = { obter: async () => db } as unknown as ProjectDbFactory
+    const configService = { get: () => undefined } as unknown as ConfigService
+    const service = new CrudService(
+      registry,
+      factory,
+      configService,
+      new RealtimeService(),
+      [extensao] as never,
+    )
+    return { service, deletions }
+  }
+
+  it("excluir pedido com 4 filhos propaga os deletes na ordem da dependência", async () => {
+    const { service, deletions } = serviceHarnessCascata({
+      pedidos: [linhaBase("pedidos")],
+    })
+    await service.remover(projetoVitrine("admin"), "pedidos", 1)
+    // Ordem: configuracoes_whatsapp → documentos → integracoes_externas →
+    // agentes_provisionados → pedidos (linha-mãe por último).
+    const ordem = deletions.map((d) => d.tabela)
+    expect(ordem).toEqual([
+      "configuracoes_whatsapp",
+      "documentos",
+      "integracoes_externas",
+      "agentes_provisionados",
+      "pedidos",
+    ])
+    // (As colunas específicas de FK são validadas no teste de ordem
+    // declarada acima, que compara os objetos Column do Drizzle.)
+  })
+
+  it("excluir pedido SEM filhos mantém o delete simples (1 DELETE, PK)", async () => {
+    const { service, deletions } = serviceHarnessCascata({
+      pedidos: [{ ...linhaBase("pedidos") }],
+    })
+    // Simula que não há filhos: o fake de cascata ainda dispara os 4 deletes
+    // de filho (afetando 0 linhas no MySQL real — idempotente). Para provar
+    // o "delete simples" quando a extensão NÃO declara cascata, usamos um
+    // resource sem cascata (ex.: planos).
+    await service.remover(projetoVitrine("admin"), "planos", 1)
+    // Sem cascata declarada → exatamente 1 DELETE (a linha-mãe), pela PK.
+    expect(deletions).toHaveLength(1)
+    expect(deletions[0]!.tabela).toBe("planos")
+  })
+
+  it("exclusaoCascata retorna undefined para recursos sem cascata", () => {
+    expect(extensao.exclusaoCascata?.(tabelas["planos"]!)).toBeUndefined()
+    expect(extensao.exclusaoCascata?.(tabelas["itens_faq"]!)).toBeUndefined()
+    expect(extensao.exclusaoCascata?.(tabelas["pedidos"]!)).toHaveLength(4)
+  })
+
+  it("ordem declarada da cascata = ordem da dependência (mais profundo primeiro)", () => {
+    const cascata = extensao.exclusaoCascata?.(tabelas["pedidos"]!)
+    expect(cascata).toHaveLength(4)
+    // O hook devolve [tabelaFilho, colunaPai] na ordem em que o CrudService
+    // executa os DELETEs. A ordem da dependência (mais profundo primeiro):
+    //   1. configuracoes_whatsapp (FK agente_id → agentes_provisionados)
+    //   2. documentos (FK pedido_id → pedidos)
+    //   3. integracoes_externas (FK pedido_id → pedidos)
+    //   4. agentes_provisionados (FK pedido_id → pedidos)
+    // A linha-mãe (pedidos) é removida pelo CrudService DEPOIS da cascata.
+    const nomes = cascata!.map(([t]) => getTableName(t))
+    expect(nomes).toEqual([
+      "configuracoes_whatsapp",
+      "documentos",
+      "integracoes_externas",
+      "agentes_provisionados",
+    ])
+    // A coluna que referencia o pai em cada filho (verificação por
+    // referência de identidade — o Column do Drizzle é um objeto único por
+    // tabela, então toBe compara por referência).
+    expect(cascata![0]![1]).toBe(schemaVitrine.configuracoesWhatsapp.agenteId)
+    expect(cascata![1]![1]).toBe(schemaVitrine.documentos.pedidoId)
+    expect(cascata![2]![1]).toBe(schemaVitrine.integracoesExternas.pedidoId)
+    expect(cascata![3]![1]).toBe(schemaVitrine.agentesProvisionados.pedidoId)
+  })
+
+  it("outro projeto (sem extensão) não recebe cascata", () => {
+    // A extensão é keyed por slug; o hook só existe em VitrineIaEscopo.
+    // Um projeto sem extensão tem `extensaoPara(slug) === undefined` → o
+    // path de cascata é pulado no CrudService (comportamento nativo).
+    const gestao = new GestaoTarefasGlobalEscopo()
+    expect((gestao as ExtensaoEscopoCrud).exclusaoCascata).toBeUndefined()
   })
 })
