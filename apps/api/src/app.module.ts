@@ -39,6 +39,7 @@ import { VitrineIngestModule } from "./modules/vitrine-ingest/vitrine-ingest.mod
 import { VitrineProvisionamentoModule } from "./modules/vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrineWhatsappModule } from "./modules/vitrine-whatsapp/vitrine-whatsapp.module"
 import { VitrineIntegracoesModule } from "./modules/vitrine-integracoes/vitrine-integracoes.module"
+import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine-planos-admin.module"
 
 @Module({
   imports: [
@@ -67,6 +68,11 @@ import { VitrineIntegracoesModule } from "./modules/vitrine-integracoes/vitrine-
     // (macro #10, posição 9/11 — subtarefa 1): sem rotas, ordem irrelevante
     // no stack; a extensão de escopo do CRUD resolve o serviço via ModuleRef.
     VitrineIntegracoesModule,
+    // Admin do pricing single-source (pricing-ssot, R3): rotas autenticadas
+    // sob `vitrine/planos-produto*` e `vitrine/planos*` — ANTES do CrudModule
+    // (mesma lição de ordem do VitrinePublicaModule: estáticas sob `vitrine/`
+    // vencem o padrão `:slug/:resource`).
+    VitrinePlanosAdminModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env", resolve(__dirname, "..", "..", "..", ".env")],

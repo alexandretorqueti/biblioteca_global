@@ -91,6 +91,7 @@ describe("registry de telas custom", () => {
       "taqui-painel-portaria",
       "taqui-ocorrencia-devolucao",
       "taqui-notificacoes-morador",
+      "vitrine-planos-produto-admin",
     ])
 
     for (const id of ids) {

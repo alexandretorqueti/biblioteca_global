@@ -315,6 +315,15 @@ export class VitrinePublicaService {
     return this.factory.obter({ id: projetoId })
   }
 
+  /**
+   * Id do projeto da vitrine resolvido no core (cacheado) — exposto para
+   * guarda de escopo de superfície admin (pricing-ssot R3: o catálogo de
+   * preços é global; só o admin DO projeto da vitrine o edita).
+   */
+  async obterProjetoId(): Promise<number> {
+    return this.resolverProjetoId()
+  }
+
   /** Resolve (e cacheia) o id do projeto `vitrine-ia-loja-de-atendentes-virtuais` no core. */
   private async resolverProjetoId(): Promise<number> {
     if (this.projetoIdCache !== null) return this.projetoIdCache
