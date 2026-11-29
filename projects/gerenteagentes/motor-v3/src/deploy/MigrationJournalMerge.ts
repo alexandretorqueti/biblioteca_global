@@ -111,3 +111,22 @@ export function mergeJournals(
 export function snapshotNameForIdx(idx: number): string {
   return `${String(idx).padStart(4, '0')}_snapshot.json`
 }
+
+const JOURNAL_CONFLICT_RE = /(^|\/)migrations\/meta\/_journal\.json$/
+const SNAPSHOT_CONFLICT_RE = /(^|\/)migrations\/meta\/\d{4}_snapshot\.json$/
+
+/**
+ * Predicado do gate do compose: o conjunto de arquivos em conflito corresponde
+ * a uma colisão de índice de migration resolvível por renumeração? Exige ao
+ * menos um `_journal.json` (a colisão de índice sempre aparece nele) e tolera
+ * snapshots `meta/NNNN_snapshot.json` add/add do MESMO padrão de conflito
+ * (incidente b3593/task-p16-1157: dois membros criam `0003_*` e colidem no
+ * journal + snapshot; o gate antigo, restrito ao journal, isolava o membro).
+ * Qualquer outro arquivo (código, SQL homônimo, snapshot de outro projeto)
+ * continua em conflito REAL → isolamento.
+ */
+export function isMigrationIndexOnlyConflict(conflictFiles: string[]): boolean {
+  if (conflictFiles.length === 0) return false
+  if (!conflictFiles.some(file => JOURNAL_CONFLICT_RE.test(file))) return false
+  return conflictFiles.every(file => JOURNAL_CONFLICT_RE.test(file) || SNAPSHOT_CONFLICT_RE.test(file))
+}

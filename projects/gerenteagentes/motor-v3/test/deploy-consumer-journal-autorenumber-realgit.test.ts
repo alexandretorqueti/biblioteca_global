@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { DeployConsumer } from '../src/deploy/DeployConsumer.js'
+import { isMigrationIndexOnlyConflict } from '../src/deploy/MigrationJournalMerge.js'
 
 /**
  * Regressão com GIT REAL do incidente task-p2-1047 (2026-11-01):
@@ -166,5 +167,100 @@ describe('DeployConsumer.autoResolveMigrationJournalConflicts — git real (inci
     expect(git(['rev-parse', 'HEAD'], wt).trim()).toBe(headAfterFirst)
     expect(git(['status', '--porcelain'], wt).trim()).toBe('')
     expect(() => git(['rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], wt)).toThrow()
+  }, 30_000)
+})
+
+/**
+ * Regressão com GIT REAL do incidente b3592/b3593 (task-p16-1157, 2026-11-29):
+ * dois membros do mesmo lote criam migrations com o MESMO índice (0003) e,
+ * além do journal, colidem no `meta/0003_snapshot.json` (add/add). O gate
+ * antigo exigia conflito SOMENTE no journal e isolava o membro em loop. O
+ * autoResolve agora materializa o snapshot do membro no destino renumerado
+ * (0099) e PRESERVA o snapshot da acumulação na origem (0098).
+ */
+const SNAP_OURS = JSON.stringify({ snapshot: 'ours-0098-cascata' })
+const SNAP_THEIRS = JSON.stringify({ snapshot: 'theirs-0098-misty' })
+
+async function buildSnapshotCollisionFixture(): Promise<{ repo: string; wt: string; memberSha: string }> {
+  const repo = await makeTempDir('motor-realgit-snap-repo-')
+  git(['init', '-b', 'base-desenvolvimento', repo], repo)
+  git(['config', 'user.email', 'motor@test.local'], repo)
+  git(['config', 'user.name', 'Motor Test'], repo)
+  git(['config', 'commit.gpgsign', 'false'], repo)
+
+  await mkdir(join(repo, MIG_DIR, 'meta'), { recursive: true })
+  await writeFile(join(repo, JOURNAL), journalFile(COMMON_ENTRIES))
+  await writeFile(join(repo, `${MIG_DIR}/0097_external_operation_evidence_prompt.sql`), '-- 0097\n')
+  git(['add', '-A'], repo)
+  git(['commit', '-m', 'merge-base'], repo)
+  const mergeBase = git(['rev-parse', 'HEAD'], repo).trim()
+
+  // lado base/acumulação: já promoveu a migration do primeiro membro (0098_A + snapshot 0098)
+  await writeFile(join(repo, JOURNAL), journalFile([
+    ...COMMON_ENTRIES,
+    { idx: 98, when: W_BASE_98, tag: '0098_cascata_a' },
+  ]))
+  await writeFile(join(repo, `${MIG_DIR}/0098_cascata_a.sql`), '-- 0098 A\n')
+  await writeFile(join(repo, `${MIG_DIR}/meta/0098_snapshot.json`), SNAP_OURS)
+  git(['add', '-A'], repo)
+  git(['commit', '-m', 'base: migration 0098_cascata_a com snapshot'], repo)
+
+  // membro conflitante: MESMO idx 0098, tag diferente, MESMO arquivo de snapshot
+  git(['checkout', '-b', 'member', mergeBase], repo)
+  await writeFile(join(repo, JOURNAL), journalFile([
+    ...COMMON_ENTRIES,
+    { idx: 98, when: W_MEMBER_OLD, tag: '0098_misty_b' },
+  ]))
+  await writeFile(join(repo, `${MIG_DIR}/0098_misty_b.sql`), '-- 0098 B\n')
+  await writeFile(join(repo, `${MIG_DIR}/meta/0098_snapshot.json`), SNAP_THEIRS)
+  git(['add', '-A'], repo)
+  git(['commit', '-m', 'membro: migration 0098_misty_b com snapshot colidente'], repo)
+  const memberSha = git(['rev-parse', 'HEAD'], repo).trim()
+
+  git(['checkout', 'base-desenvolvimento'], repo)
+  const wt = await makeTempDir('motor-realgit-snap-wt-')
+  await rm(wt, { recursive: true, force: true })
+  git(['worktree', 'add', '--detach', wt, 'base-desenvolvimento'], repo)
+  return { repo, wt, memberSha }
+}
+
+describe('DeployConsumer — colisão de índice com snapshot add/add (incidente b3593/task-p16-1157)', () => {
+  it('gate aceita journal + snapshot conflitantes', () => {
+    expect(isMigrationIndexOnlyConflict([JOURNAL, `${MIG_DIR}/meta/0098_snapshot.json`])).toBe(true)
+    expect(isMigrationIndexOnlyConflict([JOURNAL])).toBe(true)
+    expect(isMigrationIndexOnlyConflict([`${MIG_DIR}/meta/0098_snapshot.json`])).toBe(false)
+    expect(isMigrationIndexOnlyConflict([JOURNAL, 'apps/api/src/main.ts'])).toBe(false)
+    expect(isMigrationIndexOnlyConflict([])).toBe(false)
+  })
+
+  it('cherry-pick colide no journal + snapshot → renumera 0098→0099, preserva snapshot da acumulação e conclui o pick', async () => {
+    const { wt, memberSha } = await buildSnapshotCollisionFixture()
+    expect(() => git(['cherry-pick', memberSha], wt)).toThrow()
+    const conflicted = git(['diff', '--name-only', '--diff-filter=U'], wt)
+      .split('\n').map(line => line.trim()).filter(Boolean)
+    expect(conflicted.sort()).toEqual([JOURNAL, `${MIG_DIR}/meta/0098_snapshot.json`].sort())
+    expect(isMigrationIndexOnlyConflict(conflicted)).toBe(true)
+
+    const consumer = new DeployConsumer({} as never, {} as never, {} as never)
+    const autoResolve = (consumer as unknown as { autoResolveMigrationJournalConflicts: (p: string, files: string[], b: string, t: string, c: string) => Promise<boolean> }).autoResolveMigrationJournalConflicts.bind(consumer)
+    const ok = await autoResolve(wt, conflicted, 'batch-snap', 'task-snap', memberSha)
+    expect(ok).toBe(true)
+
+    // journal: 0099_misty_b anexado após o 0098_cascata_a da acumulação
+    const journal = JSON.parse(await readFile(join(wt, JOURNAL), 'utf8'))
+    const last = journal.entries[journal.entries.length - 1]
+    expect(last).toMatchObject({ idx: 99, tag: '0099_misty_b' })
+    expect(last.when).toBeGreaterThan(W_BASE_98)
+
+    // snapshot do membro vai para o destino renumerado; o da acumulação sobrevive intacto
+    expect(await readFile(join(wt, `${MIG_DIR}/meta/0099_snapshot.json`), 'utf8')).toBe(SNAP_THEIRS)
+    expect(await readFile(join(wt, `${MIG_DIR}/meta/0098_snapshot.json`), 'utf8')).toBe(SNAP_OURS)
+
+    // SQL renumerado e worktree limpo (pick concluído)
+    expect(existsSync(join(wt, `${MIG_DIR}/0099_misty_b.sql`))).toBe(true)
+    expect(existsSync(join(wt, `${MIG_DIR}/0098_misty_b.sql`))).toBe(false)
+    expect(git(['status', '--porcelain'], wt).trim()).toBe('')
+    expect(() => git(['rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], wt)).toThrow()
+    expect(git(['log', '-1', '--format=%s'], wt).trim()).toBe('membro: migration 0098_misty_b com snapshot colidente')
   }, 30_000)
 })

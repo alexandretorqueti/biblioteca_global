@@ -11,7 +11,7 @@ import { TestGateOrchestrator } from '../testing/index.js'
 import { DeployRepository, type DeployBatch, type DeployTaskContext, type MemberConflictResult } from './DeployRepository.js'
 import { detectAdditiveConflict, mergeAdditive } from './AdditiveHotspotMerge.js'
 import { attributeGateFailure, extractFailurePaths } from './GateFailureAttribution.js'
-import { mergeJournals } from './MigrationJournalMerge.js'
+import { isMigrationIndexOnlyConflict, mergeJournals } from './MigrationJournalMerge.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
@@ -919,11 +919,16 @@ export class DeployConsumer {
             conflictFiles = diffOutput.split('\n').map(f => f.trim()).filter(Boolean)
           } catch { /* best-effort */ }
           // Colisão de índice de migration (5 casos em 2026-10-23): quando o
-          // conflito é SOMENTE no _journal.json, renumera automaticamente a
-          // migration do membro para o próximo índice livre e continua o lote.
-          const journalOnlyConflict = conflictFiles.length > 0
-            && conflictFiles.every(file => /(^|\/)migrations\/meta\/_journal\.json$/.test(file))
-          if (journalOnlyConflict && entry.taskId && await this.autoResolveMigrationJournalConflicts(path, conflictFiles, batchId, entry.taskId, entry.commit)) {
+          // conflito é somente nos arquivos de índice do mesmo diretório de
+          // migrations (_journal.json e, desde o incidente b3593/task-p16-1157
+          // em 2026-11-29, também o `meta/NNNN_snapshot.json` add/add gerado
+          // pela MESMA colisão de índice), renumera automaticamente a migration
+          // do membro para o próximo índice livre e continua o lote. O snapshot
+          // conflitante é materializado com `checkout --theirs` antes do rename
+          // (o autoResolve o renumera junto com o .sql). Qualquer outro arquivo
+          // em conflito mantém o isolamento normal do membro.
+          const migrationIndexConflict = isMigrationIndexOnlyConflict(conflictFiles)
+          if (migrationIndexConflict && entry.taskId && await this.autoResolveMigrationJournalConflicts(path, conflictFiles, batchId, entry.taskId, entry.commit)) {
             continue
           }
           // Hotspots aditivos (tarefa motor-hotspot-merge-deterministico): com a
@@ -991,19 +996,22 @@ export class DeployConsumer {
 
   /**
    * Resolução automática de conflito de cherry-pick causado por colisão de
-   * índice de migration (mesmo `_journal.json`). Renomeia a migration do membro
+   * índice de migration (mesmo `_journal.json` e/ou `meta/NNNN_snapshot.json`
+   * add/add —incidente b3593/task-p16-1157). Renomeia a migration do membro
    * para o próximo idx livre (arquivo .sql + snapshot + journal) e conclui o
-   * cherry-pick. Qualquer falha → aborta o pick e devolve false para o fluxo
-   * normal de isolamento do membro.
+   * cherry-pick. Caminhos de origem em conflito são materializados com
+   * `checkout --theirs` antes do rename. Qualquer falha → aborta o pick e
+   * devolve false para o fluxo normal de isolamento do membro.
    */
   private async autoResolveMigrationJournalConflicts(
     path: string,
-    journalFiles: string[],
+    conflictFiles: string[],
     batchId: string,
     taskId: string,
     commit: string,
   ): Promise<boolean> {
     try {
+      const journalFiles = conflictFiles.filter(file => /(^|\/)migrations\/meta\/_journal\.json$/.test(file))
       for (const journalPath of journalFiles) {
         const showStage = async (stage: number): Promise<string | null> =>
           execFileAsync('git', ['show', `:${stage}:${journalPath}`], { cwd: path, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })
@@ -1028,6 +1036,33 @@ export class DeployConsumer {
           ]
           for (const [oldPath, newPath, optional] of pairs) {
             if (oldPath === newPath) continue
+            // Conflito add/add no caminho de origem (ex.: dois membros do lote
+            // criam migrations com o mesmo índice e o MESMO snapshot
+            // `meta/NNNN_snapshot.json` — incidente b3593/task-p16-1157): o
+            // arquivo em disco contém marcadores de conflito e um rename
+            // simples levaria essa sujeira para o destino E apagaria o snapshot
+            // da acumulação. Grava o conteúdo do membro (stage :3:) direto no
+            // destino renumerado e restaura o conteúdo da acumulação
+            // (stage :2:) na origem via `checkout --ours`.
+            const unmerged = await execFileAsync('git', ['ls-files', '--unmerged', '--', oldPath], { cwd: path, encoding: 'utf8' })
+              .then(result => result.stdout.trim().length > 0).catch(() => false)
+            const theirsRaw = unmerged
+              ? await execFileAsync('git', ['show', `:3:${oldPath}`], { cwd: path, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })
+                .then(result => result.stdout).catch(() => null)
+              : null
+            const oursRaw = unmerged
+              ? await execFileAsync('git', ['show', `:2:${oldPath}`], { cwd: path, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })
+                .then(result => result.stdout).catch(() => null)
+              : null
+            if (theirsRaw !== null && oursRaw !== null) {
+              if (existsSync(`${path}/${newPath}`)) {
+                // Alvo ocupado: renumeração não é segura; deixa o isolamento agir.
+                return false
+              }
+              await writeFile(`${path}/${newPath}`, theirsRaw)
+              await execFileAsync('git', ['checkout', '--ours', '--', oldPath], { cwd: path }).catch(() => undefined)
+              continue
+            }
             if (optional && !existsSync(`${path}/${oldPath}`)) continue
             if (existsSync(`${path}/${newPath}`)) {
               // Alvo ocupado: renumeração não é segura; deixa o isolamento agir.
