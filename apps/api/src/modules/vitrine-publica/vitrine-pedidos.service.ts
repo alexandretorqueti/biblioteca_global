@@ -548,29 +548,38 @@ export class VitrinePedidosService {
 
     const pedidoId = Number(linha.id)
     const ciclo: BillingCycle = linha.ciclo === "anual" ? "yearly" : "monthly"
-    // Single source of truth do preço (pricing-ssot): mesmo lookup do card
-    // público. Sem vínculo válido (slug ausente, plano interno inexistente,
-    // inativo ou de teste R5) o pedido não é cobrável — mesmo erro anterior.
+    // Single source of truth do preço (pricing-ssot): o checkout NUNCA lê a
+    // tabela do projeto (colunas de preço removidas na migração 0003) — o
+    // valor é derivado do vínculo `plano_produto_slug` → core.planos_produto
+    // (mesmo lookup do card público). Sem vínculo válido (slug ausente,
+    // interno inexistente ou inativo) o pedido não é cobrável; slug de
+    // teste (R5) nem chega ao lookup: 400 direto.
     const slugProduto = typeof linha.planoProdutoSlug === "string" && linha.planoProdutoSlug !== ""
       ? linha.planoProdutoSlug
       : null
+    if (ehSlugDeTeste(slugProduto)) {
+      this.logger.error(
+        `Pedido ${pedidoId}: plano de teste em core.planos_produto (slug=${String(slugProduto)}) — cobrança recusada.`,
+      )
+      throw new BadRequestException("Plano sem preço interno: plano de teste não é cobrável.")
+    }
     const preco = slugProduto
       ? (await this.vitrine.obterPrecosPlanosProduto([slugProduto])).get(slugProduto) ?? null
       : null
-    const cobravel = preco !== null && preco.ativo && !ehSlugDeTeste(slugProduto) &&
-      Number.isFinite(preco.precoCentavos)
     // Regra CONFIRMADA (#1698) agora em centavos diretos da tabela interna:
     // (setup ?? 0) + mensal × (anual ? 12 : 1) — sem desconto de anualidade.
-    const valorCentavos = cobravel
-      ? Math.round((preco.setupCentavos ?? 0) + preco.precoCentavos * (ciclo === "yearly" ? 12 : 1))
-      : Number.NaN
+    const valorCentavos =
+      preco !== null && preco.ativo && Number.isFinite(preco.precoCentavos)
+        ? Math.round((preco.setupCentavos ?? 0) + preco.precoCentavos * (ciclo === "yearly" ? 12 : 1))
+        : Number.NaN
     if (!Number.isFinite(valorCentavos) || valorCentavos <= 0) {
+      // Sem vínculo válido (slug ausente, interno inexistente, inativo ou
+      // preço inválido) → 400 claro, NUNCA um valor derivado da tabela do
+      // projeto (que não guarda mais preço).
       this.logger.error(
         `Pedido ${pedidoId}: plano sem preço válido em core.planos_produto (slug=${String(slugProduto)}).`,
       )
-      throw new BadRequestException(
-        "Não é possível cobrar este plano. Contate o suporte.",
-      )
+      throw new BadRequestException("Plano sem preço interno.")
     }
 
     const externalReference = `${VITRINE_EXTERNAL_REFERENCE_PREFIXO}${pedidoId}`
