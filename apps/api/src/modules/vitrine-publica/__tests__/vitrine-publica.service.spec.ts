@@ -23,7 +23,7 @@ import {
   vitrinePublicaConteudoSchema,
   type VitrinePublicaConteudo,
 } from "@biblioteca-global/shared"
-import { projetos } from "../../../../../../database/schema"
+import { projetos, planosProduto } from "../../../../../../database/schema"
 import {
   itensFaq,
   metricasDestaque,
@@ -43,6 +43,7 @@ import { BillingModule } from "../../billing/billing.module"
 import { VitrineIngestModule } from "../../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../../vitrine-provisionamento/vitrine-provisionamento.module"
 import {
+  ehSlugDeTeste,
   normalizarFaq,
   normalizarMetrica,
   normalizarPlano,
@@ -154,19 +155,22 @@ interface Fixtures {
 const FIXTURE_PADRAO: Required<Fixtures> = {
   planos: [
     {
-      id: 2, nome: "Pro", tagline: "Site + WhatsApp, sem limites", preco_mensal: "597.00",
-      preco_setup: "2500.00", beneficios: ["Conversas ilimitadas", "IA treinada com seu conteúdo"],
+      id: 2, nome: "Pro", tagline: "Site + WhatsApp, sem limites",
+      plano_produto_slug: "pro",
+      beneficios: ["Conversas ilimitadas", "IA treinada com seu conteúdo"],
       texto_botao: "Quero o Pro", mais_popular: 1, ordem: 2, ativo: 1,
     },
     {
-      id: 1, nome: "Starter", tagline: "Para quem está começando a automatizar", preco_mensal: "297.00",
-      preco_setup: "1500.00", beneficios: ["Atendente virtual no site"],
+      id: 1, nome: "Starter", tagline: "Para quem está começando a automatizar",
+      plano_produto_slug: "starter",
+      beneficios: ["Atendente virtual no site"],
       texto_botao: "Começar agora", mais_popular: 0, ordem: 1, ativo: 1,
     },
     {
       // plano INATIVO: não pode aparecer na resposta pública
-      id: 3, nome: "Enterprise", tagline: "Sob medida", preco_mensal: "1200.00",
-      preco_setup: null, beneficios: null, texto_botao: null,
+      id: 3, nome: "Enterprise", tagline: "Sob medida",
+      plano_produto_slug: "enterprise",
+      beneficios: null, texto_botao: null,
       mais_popular: 0, ordem: 3, ativo: 0,
     },
   ],
@@ -235,13 +239,24 @@ function montarDbFake(fixture: Required<Fixtures>, contagem: { selects: number }
   return db as unknown as ProjetoDb
 }
 
-function montarCoreDbFake(linhasProjetos: Registro[], contagem: { selectsCore: number }) {
+function montarCoreDbFake(
+  linhasProjetos: Registro[],
+  contagem: { selectsCore: number; selectsCorePlanosProduto: number },
+  linhasPlanosProduto: Registro[],
+) {
   const db = {
     select: () => ({
       from: (tabela: unknown) => {
         const nome = getTableName(tabela as never)
+        if (nome === getTableName(planosProduto)) {
+          // Lookup de preço (pricing-ssot): o service filtra por inArray de
+          // slugs; o fake devolve tudo e deixa o Map por slug fazer a seleção
+          // — nada no payload expõe estas linhas.
+          contagem.selectsCorePlanosProduto += 1
+          return { where: () => Promise.resolve(linhasPlanosProduto) }
+        }
         contagem.selectsCore += 1
-        if (nome !== getTableName(projetos)) throw new Error(`core fake só serve projetos (recebeu ${nome})`)
+        if (nome !== getTableName(projetos)) throw new Error(`core fake só serve projetos/planos_produto (recebeu ${nome})`)
         return {
           where: () => ({
             limit: () => Promise.resolve(linhasProjetos),
@@ -253,15 +268,29 @@ function montarCoreDbFake(linhasProjetos: Registro[], contagem: { selectsCore: n
   return db as never
 }
 
-function montarHarness(opcoes?: {
+/** core.planos_produto canônico (valores verificados no MySQL local em 2026-11-29). */
+const LINHAS_PLANOS_PRODUTO_PADRAO: Registro[] = [
+  { slug: "starter", preco_centavos: 29700, moeda: "BRL", ciclo: "monthly", ativo: 1, limites_cotas: { conversasPorMes: 500, setupCentavos: 150000 } },
+  { slug: "pro", preco_centavos: 59700, moeda: "BRL", ciclo: "monthly", ativo: 1, limites_cotas: { setupCentavos: 250000 } },
+  { slug: "enterprise", preco_centavos: 120000, moeda: "BRL", ciclo: "monthly", ativo: 1, limites_cotas: {} },
+  // plano de teste INATIVO — jamais deveria ser vinculado; se for, some da
+  // resposta pelo guard R5 (ehSlugDeTeste).
+  { slug: "sandbox-e2e", preco_centavos: 4990, moeda: "BRL", ciclo: "monthly", ativo: 0, limites_cotas: { mensagens: 100 } },
+]
+
+interface HarnessOpcoes {
   fixtures?: Partial<Fixtures>
   linhasProjetosCore?: Registro[]
+  /** linhas de core.planos_produto usadas pelo lookup de preço. */
+  linhasPlanosProduto?: Registro[]
   factoryObter?: ProjectDbFactory["obter"]
   /** Env `VITRINE_ISA_VENDAS_AGENT_ID` publicado (gate de fase — subtarefa 2). */
   isaVendasAgentId?: string
-}) {
+}
+
+function montarHarness(opcoes?: HarnessOpcoes) {
   const fixture = { ...FIXTURE_PADRAO, ...opcoes?.fixtures }
-  const contagem = { selects: 0, selectsCore: 0 }
+  const contagem = { selects: 0, selectsCore: 0, selectsCorePlanosProduto: 0 }
   const idsPedidosNaFactory: Array<{ id: number }> = []
   const db = montarDbFake(fixture, contagem)
   const factory = {
@@ -273,6 +302,7 @@ function montarHarness(opcoes?: {
   const coreDb = montarCoreDbFake(
     opcoes?.linhasProjetosCore ?? [{ id: 8509 }],
     contagem,
+    opcoes?.linhasPlanosProduto ?? LINHAS_PLANOS_PRODUTO_PADRAO,
   )
   const service = new VitrinePublicaService(
     coreDb,
@@ -312,6 +342,11 @@ describe("VitrinePublicaService — resposta pública (db fake)", () => {
     const { service } = montarHarness()
     const resposta = await service.obterConteudo()
     expect(resposta.planos.map((p) => p.nome)).toEqual(["Starter", "Pro"])
+    // R5/pricing-ssot: preço de cada card vem do plano interno vinculado.
+    expect(resposta.planos.map((p) => [p.precoMensal, p.precoSetup])).toEqual([
+      [297, 1500],
+      [597, 2500],
+    ])
     expect(resposta.faq.map((f) => f.pergunta)).toEqual([
       "Preciso trocar meu número?", "Quanto tempo leva?",
     ])
@@ -325,9 +360,9 @@ describe("VitrinePublicaService — resposta pública (db fake)", () => {
     const { service } = montarHarness({
       fixtures: {
         planos: [
-          { id: 10, nome: "B", tagline: null, preco_mensal: "1.00", preco_setup: null, beneficios: [], texto_botao: null, mais_popular: 0, ordem: 1, ativo: 1 },
-          { id: 5, nome: "A", tagline: null, preco_mensal: "2.00", preco_setup: null, beneficios: [], texto_botao: null, mais_popular: 0, ordem: 1, ativo: 1 },
-          { id: 7, nome: "C", tagline: null, preco_mensal: "3.00", preco_setup: null, beneficios: [], texto_botao: null, mais_popular: 0, ordem: 2, ativo: 1 },
+          { id: 10, nome: "B", tagline: null, plano_produto_slug: null, beneficios: [], texto_botao: null, mais_popular: 0, ordem: 1, ativo: 1 },
+          { id: 5, nome: "A", tagline: null, plano_produto_slug: null, beneficios: [], texto_botao: null, mais_popular: 0, ordem: 1, ativo: 1 },
+          { id: 7, nome: "C", tagline: null, plano_produto_slug: null, beneficios: [], texto_botao: null, mais_popular: 0, ordem: 2, ativo: 1 },
         ],
       },
     })
@@ -339,6 +374,74 @@ describe("VitrinePublicaService — resposta pública (db fake)", () => {
     const { service } = montarHarness()
     const resposta = await service.obterConteudo()
     expect(resposta.textos.some((t) => t.chave === "whatsapp_link")).toBe(true)
+  })
+
+  it("R5: slug com 'sandbox'/'e2e' (case-insensitive) nunca é devolvido como ativo", async () => {
+    const { service, contagem } = montarHarness({
+      fixtures: {
+        planos: [
+          { id: 1, nome: "Pro", tagline: null, plano_produto_slug: "pro", beneficios: [], texto_botao: null, mais_popular: 0, ordem: 1, ativo: 1 },
+          { id: 2, nome: "Plano Teste A", tagline: null, plano_produto_slug: "Sandbox-E2E", beneficios: [], texto_botao: null, mais_popular: 0, ordem: 2, ativo: 1 },
+          { id: 3, nome: "Plano Teste B", tagline: null, plano_produto_slug: "e2e", beneficios: [], texto_botao: null, mais_popular: 0, ordem: 3, ativo: 1 },
+        ],
+      },
+    })
+    const resposta = await service.obterConteudo()
+    expect(resposta.planos.map((p) => p.nome)).toEqual(["Pro"])
+    // o guard roda ANTES do lookup: nenhum slug de teste chega ao core
+    expect(contagem.selectsCorePlanosProduto).toBe(1)
+  })
+
+  it("R5 guard: ehSlugDeTeste é case-insensitive e não marca slugs reais", () => {
+    expect(["sandbox", "Sandbox-E2E", "pro-e2e", "E2E_PRO"].map(ehSlugDeTeste)).toEqual([true, true, true, true])
+    expect(["starter", "pro", "enterprise", null].map(ehSlugDeTeste)).toEqual([false, false, false, false])
+  })
+
+  it("pricing-ssot: preço de cada plano é exatamente o do core.planos_produto vinculado", async () => {
+    const { service } = montarHarness()
+    const resposta = await service.obterConteudo()
+    const porSlug = new Map(LINHAS_PLANOS_PRODUTO_PADRAO.map((l) => [String(l.slug), l]))
+    const esperada: Array<[string, number | null, number | null]> = [
+      ["Starter", 297, 1500],
+      ["Pro", 597, 2500],
+    ]
+    expect(resposta.planos.map((p) => [p.nome, p.precoMensal, p.precoSetup])).toEqual(esperada)
+    // invariante estrutural: paridade centavo a centavo com a tabela interna
+    for (const plano of resposta.planos) {
+      const interno = porSlug.get(plano.nome === "Starter" ? "starter" : "pro")!
+      expect(plano.precoMensal).toBe(Number(interno.preco_centavos) / 100)
+      const setup = (interno.limites_cotas as Record<string, unknown>).setupCentavos
+      expect(plano.precoSetup).toBe(setup == null ? null : Number(setup) / 100)
+    }
+  })
+
+  it("plano sem vínculo válido (slug ausente ou interno inexistente) → card sem preço", async () => {
+    const { service } = montarHarness({
+      fixtures: {
+        planos: [
+          { id: 1, nome: "Solto", tagline: null, plano_produto_slug: null, beneficios: [], texto_botao: null, mais_popular: 0, ordem: 1, ativo: 1 },
+          { id: 2, nome: "Órfão", tagline: null, plano_produto_slug: "nao-existe-no-core", beneficios: [], texto_botao: null, mais_popular: 0, ordem: 2, ativo: 1 },
+        ],
+      },
+    })
+    const resposta = await service.obterConteudo()
+    expect(resposta.planos.map((p) => [p.nome, p.precoMensal, p.precoSetup])).toEqual([
+      ["Solto", null, null],
+      ["Órfão", null, null],
+    ])
+  })
+
+  it("plano interno inativo não empresta preço ao card", async () => {
+    const { service } = montarHarness({
+      linhasPlanosProduto: [
+        { slug: "pro", preco_centavos: 59700, moeda: "BRL", ciclo: "monthly", ativo: 0, limites_cotas: {} },
+      ],
+    })
+    const resposta = await service.obterConteudo()
+    expect(resposta.planos.map((p) => [p.nome, p.precoMensal, p.precoSetup])).toEqual([
+      ["Starter", null, null],
+      ["Pro", null, null],
+    ])
   })
 })
 
@@ -374,21 +477,42 @@ describe("VitrinePublicaService — allow-list: nenhum campo interno serializáv
 // ============================================================================
 
 describe("normalizadores — allow-list e coerção", () => {
-  it("plano: decimal string → number; json string → lista; 0/1 → boolean; extras descartados", () => {
+  it("plano: preço vem do plano interno (centavos → reais); json string → lista; 0/1 → bool; extras descartados", () => {
     expect(normalizarPlano({
-      id: 9, nome: "Pro", tagline: "X", preco_mensal: "597.00", preco_setup: null,
+      id: 9, nome: "Pro", tagline: "X",
       beneficios: '["a","b",3]', texto_botao: "Ir", mais_popular: 1, ordem: 2, ativo: 1,
       credenciais_cifradas: "VAZARIA", email: "vazar@x.com",
-    })).toEqual({
-      nome: "Pro", tagline: "X", precoMensal: 597, precoSetup: null,
-      beneficios: ["a", "b"], textoBotao: "Ir", maisPopular: true,
-    })
+      // colunas mortas não podem ter efeito (a tabela do projeto não guarda preço)
+      preco_mensal: "1.00", preco_setup: "2.00",
+    }, { precoCentavos: 59700, setupCentavos: 250000, moeda: "BRL", ciclo: "monthly", ativo: true }))
+      .toEqual({
+        nome: "Pro", tagline: "X", precoMensal: 597, precoSetup: 2500,
+        beneficios: ["a", "b"], textoBotao: "Ir", maisPopular: true,
+      })
+  })
+
+  it("plano: sem vínculo (preco ausente/inativo) → NUNCA expõe preço", () => {
+    const semPreco = normalizarPlano({ nome: "Solto", beneficios: [] })
+    expect(semPreco.precoMensal).toBeNull()
+    expect(semPreco.precoSetup).toBeNull()
+    const internoInativo = normalizarPlano(
+      { nome: "Solto", beneficios: [] },
+      { precoCentavos: 4990, setupCentavos: null, moeda: "BRL", ciclo: "monthly", ativo: false },
+    )
+    expect(internoInativo.precoMensal).toBeNull()
+    // vínculo ativo sem setup (convenção D1 ausente) → mensal sim, setup não
+    const semSetup = normalizarPlano(
+      { nome: "Enterprise", beneficios: [] },
+      { precoCentavos: 120000, setupCentavos: null, moeda: "BRL", ciclo: "monthly", ativo: true },
+    )
+    expect(semSetup.precoMensal).toBe(1200)
+    expect(semSetup.precoSetup).toBeNull()
   })
 
   it("plano: beneficios já parseado (mysql2) passa; não-string é filtrado", () => {
-    expect(normalizarPlano({ nome: "P", preco_mensal: 10, beneficios: ["ok", { url: "x" }, 42] }).beneficios)
+    expect(normalizarPlano({ nome: "P", beneficios: ["ok", { url: "x" }, 42] }).beneficios)
       .toEqual(["ok"])
-    expect(normalizarPlano({ nome: "P", preco_mensal: 10, beneficios: null }).beneficios).toEqual([])
+    expect(normalizarPlano({ nome: "P", beneficios: null }).beneficios).toEqual([])
   })
 
   it("faq/metrica/segmento/texto: somente campos de exibição", () => {

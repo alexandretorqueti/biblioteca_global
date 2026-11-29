@@ -89,6 +89,26 @@ describe("vitrinePublicaConteudoSchema — resposta válida", () => {
     const link = parseado.textos.find((t) => t.chave === "whatsapp_link")
     expect(link?.conteudo).toContain("wa.me")
   })
+
+  it("aceita preços nulos (plano sem vínculo válido com core.planos_produto — pricing-ssot)", () => {
+    const parseado = vitrinePublicaConteudoSchema.parse({
+      ...CONTEUDO_VALIDO,
+      planos: [
+        {
+          nome: "Sem vínculo",
+          tagline: null,
+          precoMensal: null,
+          precoSetup: null,
+          beneficios: [],
+          textoBotao: "Falar com especialista",
+          maisPopular: false,
+        },
+      ],
+    })
+    const plano = parseado.planos.find((p) => p.nome === "Sem vínculo")
+    expect(plano?.precoMensal).toBeNull()
+    expect(plano?.precoSetup).toBeNull()
+  })
 })
 
 describe("vitrinePublicaConteudoSchema — strict: nada interno atravessa", () => {

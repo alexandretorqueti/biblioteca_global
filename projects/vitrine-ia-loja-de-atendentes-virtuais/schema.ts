@@ -30,7 +30,7 @@ import {
   bigint,
   boolean,
   datetime,
-  decimal,
+  index,
   int,
   json,
   longtext,
@@ -47,7 +47,19 @@ import {
 // segmentos, textos)
 // ============================================================================
 
-/** Planos comerciais exibidos na vitrine e selecionáveis no pedido. */
+/**
+ * Planos comerciais exibidos na vitrine e selecionáveis no pedido.
+ *
+ * SINGLE SOURCE OF TRUTH de preço (tarefa pricing-ssot, 2026-11-29): esta
+ * tabela NÃO guarda preços — `preco_mensal`/`preco_setup` foram removidos.
+ * O vínculo `plano_produto_slug` aponta para `core.planos_produto.slug`
+ * (tabelas em schemas diferentes — sem FK física, lookup server-side no
+ * core pela API). Preço mensal = `preco_centavos` do plano interno ativo;
+ * taxa de setup (convenção D1) = `limites_cotas.setupCentavos` (inteiro,
+ * centavos; ausente/inválido ⇒ sem setup). Sem vínculo válido (null, slug
+ * inexistente ou plano interno inativo) o card NÃO expõe preço. Slugs de
+ * plano interno contendo "sandbox"/"e2e" jamais são devolvidos ao cliente.
+ */
 export const planos = mysqlTable(
   "planos",
   {
@@ -56,8 +68,8 @@ export const planos = mysqlTable(
       .autoincrement(),
     nome: varchar("nome", { length: 120 }).notNull(),
     tagline: varchar("tagline", { length: 200 }),
-    precoMensal: decimal("preco_mensal", { precision: 10, scale: 2 }).notNull(),
-    precoSetup: decimal("preco_setup", { precision: 10, scale: 2 }),
+    /** Slug lógica para `core.planos_produto.slug` (única fonte de preço). */
+    planoProdutoSlug: varchar("plano_produto_slug", { length: 100 }),
     /** Lista de benefícios exibida como bullets no card do plano. */
     beneficios: json("beneficios"),
     textoBotao: varchar("texto_botao", { length: 60 }),
@@ -65,6 +77,7 @@ export const planos = mysqlTable(
     ordem: int("ordem"),
     ativo: boolean("ativo").notNull().default(true),
   },
+  (table) => [index("planos_plano_produto_slug_idx").on(table.planoProdutoSlug)],
 )
 
 /** Itens de FAQ exibidos na vitrine. */
@@ -362,18 +375,12 @@ export const annotations: FormAnnotationsPorTabela = {
   planos: {
     nome: { label: "Nome", required: true, maxLength: 120, fullWidth: true },
     tagline: { label: "Tagline", maxLength: 200, fullWidth: true },
-    preco_mensal: {
-      label: "Preço mensal",
-      type: "money",
-      currency: "BRL",
-      required: true,
-      min: 0,
-    },
-    preco_setup: {
-      label: "Preço de setup",
-      type: "money",
-      currency: "BRL",
-      min: 0,
+    plano_produto_slug: {
+      label: "Plano interno (slug)",
+      maxLength: 100,
+      fullWidth: true,
+      helperText:
+        "Vínculo com core.planos_produto (ex.: starter, pro, enterprise). Preço vem do plano interno ativo; sem vínculo o card não exibe preço.",
     },
     beneficios: {
       label: "Benefícios",
