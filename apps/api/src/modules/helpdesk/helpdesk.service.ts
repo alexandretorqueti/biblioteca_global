@@ -291,10 +291,11 @@ export class HelpDeskService {
 
     // Reingestão de resposta tardia (subtarefa 1): se a última mensagem do
     // usuário no core JÁ é posterior à mensagem user do console correlacionada
-    // à resposta, ela pertence a um TURNO ANTERIOR (chegou depois do
-    // encerramento daquele turno). Persistimos normalmente, mas com indicação
-    // explícita de reprocessamento — nunca como resposta da pergunta atual.
-    const reprocessada = await this.ehTurnoAnterior(input.sessaoId, sessao, input.sessionKey)
+    // à resposta, ou se o cursor persistido já cobria esse turno, ela pertence
+    // a um TURNO ANTERIOR (chegou depois do encerramento daquele turno).
+    // Persistimos normalmente, mas com indicação explícita de reprocessamento
+    // — nunca como resposta da pergunta atual.
+    const reprocessada = await this.ehTurnoAnterior(input.sessaoId, input.cursor, input.sessionKey, respostaBruta)
 
     // Ponto único de extração do bloco de contrato emitido pelo agente
     // (`criar_tarefa {...}`): vale para o caminho síncrono, reconciler e /status.
@@ -373,49 +374,74 @@ export class HelpDeskService {
   }
 
   /**
-   * Detecta se a resposta tardia do console pertence a um TURNO ANTERIOR ao da
-   * última pergunta do usuário: existe mensagem `user` no core com id MAIOR que
-   * a mensagem user do console correlacionada à resposta. Cursor vazio →
-   * primeira mensagem da sessão → turno atual (false). Qualquer falha na
-   * leitura do histórico do console trata como turno atual (false) — a
-   * persistência segue, apenas sem o indicador de reprocessamento.
+   * Detecta se a resposta que está sendo ingerida pertence a um TURNO
+   * ANTERIOR ao da última pergunta do usuário. Dois sinais independentes
+   * (qualquer um basta):
+   *  (a) o cursor persistido já cobria a mensagem user do console
+   *      correlacionada à resposta (turno já encerrado — ex. placeholder de
+   *      falha consumido antes da resposta real chegar atrasada);
+   *  (b) a última mensagem do usuário no core está POSTERIOR à mensagem user
+   *      do console correlacionada à resposta (o usuário já perguntou de novo
+   *      e a resposta ingerida é de antes).
+   *
+   * A resposta é localizada no histórico com o MESMO predicado de
+   * `obterRespostaPorCursor` (varredura do fim para o início, assistant com
+   * id > cursor e texto válido) + igualdade de texto, garantindo que a
+   * análise de turno recai sobre a mensagem efetivamente ingerida. Qualquer
+   * falha na leitura trata como turno atual (false) — a persistência segue,
+   * apenas sem o indicador de reprocessamento.
    */
   private async ehTurnoAnterior(
     sessaoId: number,
-    sessao: { ultimoConsoleMessageId?: string | null },
+    cursor: string | null,
     sessionKey: string,
+    respostaBruta: string,
   ): Promise<boolean> {
     try {
       const history = await this.bridge.getHistory({ sessionKey, limit: 100 })
       if (history.length === 0) return false
 
-      const cursorId = (sessao.ultimoConsoleMessageId ?? "").trim()
-      if (!cursorId) return false // primeira mensagem da sessão → turno atual
+      const cursorId = (cursor ?? "").trim()
+      const alvo = respostaBruta.trim()
 
-      // Correlação: a resposta tardia é a primeira assistant com id > cursor.
-      const indexResposta = history.findIndex(
-        (m) => m && m.role === "assistant" && m.id && m.id > cursorId,
-      )
+      // Localização da resposta ingerida: mesma correlação determinística de
+      // obterRespostaPorCursor (primeira assistant válida DO FIM para o
+      // início com id > cursor).
+      let indexResposta = -1
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const m = history[i]
+        if (!m || m.role !== "assistant" || !m.id) continue
+        if (cursorId && m.id <= cursorId) continue
+        if (ehRespostaInvalida(m.text)) continue
+        indexResposta = m.text.trim() === alvo ? i : -1
+        break
+      }
       if (indexResposta < 0) return false
 
       // Mensagem user do console correlacionada: a última `user` ANTES da
-      // resposta (na ordem do histórico) — a pergunta que o agente respondeu.
-      let idUserConsole: string | null = null
+      // resposta — a pergunta que o agente efetivamente respondeu.
+      let indexUserAssoc = -1
       for (let i = indexResposta - 1; i >= 0; i -= 1) {
         const m = history[i]
         if (m && m.role === "user" && m.id) {
-          idUserConsole = m.id
+          indexUserAssoc = i
           break
         }
       }
-      if (!idUserConsole) return false
+      if (indexUserAssoc < 0) return false
+      const idUserAssoc = history[indexUserAssoc]?.id ?? ""
 
-      // Turno anterior: o cursor persistido JÁ cobria esse user (cursor >= id
-      // do user do console) e o usuário perguntou de novo no core — ou seja,
-      // a última mensagem user do core veio depois do turno da resposta.
+      // (a) Cursor persistido já cobria esse turno (a pergunta está em ou
+      // antes do último id processado) → resposta de turno encerrado.
+      if (cursorId && idUserAssoc && cursorId >= idUserAssoc) return true
+
+      // (b) Última mensagem do usuário no core posterior à user correlacionada:
+      // procuramos, no console após essa user, uma mensagem `user` que
+      // corresponda à última pergunta persistida no core (igualdade ou sufixo —
+      // a primeira mensagem viaja com o prefixo de instruções).
       const db = await this.getCoreDb()
       const [ultimaUserCore] = await db
-        .select({ id: helpDeskMessageTable.id, createdAt: helpDeskMessageTable.createdAt })
+        .select({ id: helpDeskMessageTable.id, text: helpDeskMessageTable.text })
         .from(helpDeskMessageTable)
         .where(and(
           eq(helpDeskMessageTable.sessaoId, sessaoId),
@@ -423,9 +449,16 @@ export class HelpDeskService {
         ))
         .orderBy(desc(helpDeskMessageTable.id))
         .limit(1)
-      if (!ultimaUserCore) return false
+      const textoCore = typeof ultimaUserCore?.text === "string" ? ultimaUserCore.text.trim() : ""
+      if (!textoCore) return false
 
-      return cursorId >= idUserConsole
+      for (let i = indexUserAssoc + 1; i < history.length; i += 1) {
+        const m = history[i]
+        if (!m || m.role !== "user") continue
+        const t = (m.text ?? "").trim()
+        if (t && (t === textoCore || t.endsWith(textoCore))) return true
+      }
+      return false
     } catch (err) {
       this.logger.warn(`Detecção de turno anterior falhou (sessao=${sessaoId}): ${err}`)
       return false
@@ -703,7 +736,7 @@ export class HelpDeskService {
       .select()
       .from(helpDeskMessageTable)
       .where(eq(helpDeskMessageTable.sessaoId, sessaoId))
-      .orderBy(asc(helpDeskMessageTable.createdAt))
+      .orderBy(asc(helpDeskMessageTable.createdAt), asc(helpDeskMessageTable.id))
 
     return {
       sessao: {

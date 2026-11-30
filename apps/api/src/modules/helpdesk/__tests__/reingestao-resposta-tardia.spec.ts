@@ -277,6 +277,62 @@ describe("HelpDeskService — reingestão de resposta tardia (subtarefa 1)", () 
     expect(insercoes).toHaveLength(0)
   })
 
+  it("turno anterior por (b) com cursor vazio: user do core posterior à pergunta correlacionada", async () => {
+    // Sessão sem cursor persistido (a primeira resposta nunca foi ingerida):
+    // o usuário já fez nova pergunta no core e a resposta ingerida é da
+    // pergunta anterior → deve entrar marcada como reprocessamento.
+    const { service, insercoes } = makeService({
+      historico: [
+        { id: "1", role: "user", text: "[INSTRUÇÕES DE ATENDIMENTO]\nPROMPT\nREGRAS\n\npergunta 1" },
+        { id: "2", role: "assistant", text: "resposta antiga que chegou atrasada" },
+        { id: "3", role: "user", text: "pergunta 2" },
+      ],
+      cursor: null,
+      mensagensCore: [
+        { id: 5, sessaoId: 1, role: "user", text: "pergunta 1", createdAt: new Date() },
+        { id: 6, sessaoId: 1, role: "user", text: "pergunta 2", createdAt: new Date() },
+      ],
+    })
+
+    const resultado = await service.consultarProcessamento({ sessaoId: 1, usuarioId: 1, projetoId: 2 })
+
+    expect(resultado).toEqual({ ok: true, processing: false, responded: true })
+    expect(insercoes).toHaveLength(1)
+    expect(insercoes[0]?.text.startsWith(TEXTO_MENSAGEM_REPROCESSAMENTO)).toBe(true)
+    expect(insercoes[0]?.text).toContain("resposta antiga que chegou atrasada")
+  })
+
+  it("resposta do turno atual não é marcada mesmo havendo resposta antiga pendente no histórico", async () => {
+    // obterRespostaPorCursor ingere a MAIS RECENTE (turno atual); a análise de
+    // turno deve recair sobre essa mensagem — sem indicador de reprocessamento.
+    const { service, insercoes } = makeService({
+      historico: [
+        { id: "1", role: "user", text: "pergunta 1" },
+        { id: "2", role: "assistant", text: "resposta antiga atrasada" },
+        { id: "3", role: "user", text: "pergunta 2" },
+        { id: "4", role: "assistant", text: "resposta da pergunta 2" },
+      ],
+      cursor: "0",
+      mensagensCore: [
+        { id: 5, sessaoId: 1, role: "user", text: "pergunta 1", createdAt: new Date() },
+        { id: 6, sessaoId: 1, role: "user", text: "pergunta 2", createdAt: new Date() },
+      ],
+    })
+
+    const resultado = await service.persistirRespostaAgente({
+      sessaoId: 1,
+      sessionKey: "agent:agente:2_1",
+      cursor: "0",
+      usuarioId: 1,
+    })
+
+    expect(resultado.ok).toBe(true)
+    expect(resultado.reprocessada).toBe(false)
+    expect(insercoes).toHaveLength(1)
+    expect(insercoes[0]?.text).toBe("resposta da pergunta 2")
+    expect(insercoes[0]?.text).not.toContain(TEXTO_MENSAGEM_REPROCESSAMENTO)
+  })
+
   it("idempotência: reingestão de resposta já persistida com contrato não reavalia o contrato nem recria tarefa", async () => {
     const BLOCO = 'criar_tarefa {"titulo":"Exportar relatório em PDF","descricao":"O relatório de investimentos deve ser exportado em PDF"}'
     const { service, insercoes, gerenteAgentes } = makeService({
