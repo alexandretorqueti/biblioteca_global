@@ -48,6 +48,8 @@ export class RabbitMqTransport implements QueueTransport {
   private channel: ConfirmChannel | null = null
   private reconnecting = false
   private reconnectAttempts = 0
+  /** Incrementa a cada conexão estabelecida com sucesso. Proxy de "qual é a conexão atual". */
+  private connectionGeneration = 0
   private consumers = new Map<string, QueueDeliveryHandler>()
   private connectPromise: Promise<void> | null = null
 
@@ -75,6 +77,7 @@ export class RabbitMqTransport implements QueueTransport {
       try {
         await this.connectOnce()
         this.reconnectAttempts = 0
+        this.connectionGeneration++
         return
       } catch (error) {
         const elapsedMs = Date.now() - startedAt
@@ -226,9 +229,17 @@ export class RabbitMqTransport implements QueueTransport {
     this.requireChannel().ack(raw)
   }
 
+  /**
+   * Close tolerante a falha: o amqplib rejeita channel.close()/connection.close()
+   * quando o broker já matou o canal (IllegalOperationError: "Channel closed").
+   * No incidente de 30/11 isso lançava ANTES de `this.channel = null`, deixando o
+   * canal morto no estado e repetindo a falha em todas as rodadas de reconexão.
+   * O objetivo do close é limpar o estado — falhar no teardown de algo que já
+   * morreu não pode impedir isso.
+   */
   async close(): Promise<void> {
-    await this.channel?.close()
-    await this.connection?.close()
+    try { await this.channel?.close() } catch { /* canal já morto pelo broker — ok */ }
+    try { await this.connection?.close() } catch { /* conexão já morta — ok */ }
     this.channel = null
     this.connection = null
   }
@@ -382,40 +393,80 @@ export class RabbitMqTransport implements QueueTransport {
    * Usa exponential backoff para evitar spam de reconexões.
    */
   private scheduleReconnect(): void {
+    // Guard: não agenda reconexão se já há uma em andamento.
     if (this.reconnecting) return
+
     const maxAttempts = this.config.maxReconnectAttempts ?? 10
+
     if (this.reconnectAttempts >= maxAttempts) {
-      console.error(`[RabbitMqTransport] máximo de tentativas de reconexão atingido (${maxAttempts})`)
+      // Não para para sempre: agenda uma nova rodada após 60s.
+      // (Correção do incidente 1159: o motor esgotava as 10 tentativas e
+      // nunca mais tentava, mesmo com o broker disponível.)
+      console.error(
+        `[RabbitMqTransport] máximo de tentativas de reconexão atingido (${maxAttempts}); aguardando 60s para nova rodada`,
+      )
+      setTimeout(() => {
+        this.reconnectAttempts = 0
+        this.scheduleReconnect()
+      }, 60_000)
       return
     }
-    
+
     this.reconnecting = true
     this.reconnectAttempts++
+    // Geração da conexão vigente no momento do agendamento. Uma rodada só é
+    // desnecessária se uma conexão NOVA foi estabelecida depois do agendamento
+    // (ghost round). NUNCA usar `this.channel != null` como proxy de saúde:
+    // quando o broker cai, o canal morto continua não-nulo até o close() da
+    // própria rodada — um guard por canal abortaria toda reconexão legítima.
+    const generationAtSchedule = this.connectionGeneration
     const delay = this.config.reconnectDelayMs ?? 5000
     const backoff = Math.min(delay * Math.pow(2, this.reconnectAttempts - 1), 60000)
-    
+
     console.warn(`[RabbitMqTransport] reconectando em ${backoff}ms (tentativa ${this.reconnectAttempts}/${maxAttempts})`)
-    
+
     setTimeout(async () => {
+      // Ghost round (incidente 1159): listener 'close' do canal antigo disparou
+      // DEPOIS de uma reconexão bem-sucedida. Se a geração mudou, já existe uma
+      // conexão nova — aborta sem tocar nela.
+      if (this.connectionGeneration !== generationAtSchedule) {
+        this.reconnecting = false
+        return
+      }
+
       try {
         console.log('[RabbitMqTransport] iniciando reconexão...')
+
+        // Remove listeners do canal/conexão antigos para evitar que
+        // listeners fantasma disparem mais reconexões.
+        this.channel?.removeAllListeners?.()
+        this.connection?.removeAllListeners?.()
+
         await this.close()
+
+        // Re-checa após o close (outra conexão pode ter sido estabelecida no intervalo)
+        if (this.connectionGeneration !== generationAtSchedule) {
+          this.reconnecting = false
+          return
+        }
+
         await this.connect()
-        
+
         // Re-registra todos os consumers
         for (const [queue, handler] of this.consumers) {
           console.log(`[RabbitMqTransport] re-registrando consumer na fila ${queue}`)
           await this.consume(queue, handler)
         }
-        
+
         console.log('[RabbitMqTransport] reconexão bem-sucedida')
+        this.reconnecting = false
       } catch (error) {
         console.error('[RabbitMqTransport] falha na reconexão:', error)
         this.reconnecting = false
         this.scheduleReconnect() // Tenta novamente
-      } finally {
-        this.reconnecting = false
       }
+      // Sem finally: reconnecting só é liberado explicitamente no sucesso
+      // ou na falha (que agenda nova tentativa).
     }, backoff)
   }
 }
