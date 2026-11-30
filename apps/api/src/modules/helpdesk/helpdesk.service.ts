@@ -6,7 +6,7 @@
  * BFF OpenClaw (HelpDeskBridgeService).
  */
 import { Injectable, Inject, Logger, Optional } from "@nestjs/common"
-import { eq, desc, asc, and } from "drizzle-orm"
+import { eq, desc, asc, and, like } from "drizzle-orm"
 import { sql } from "drizzle-orm"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
@@ -33,6 +33,19 @@ const RECONCILER_INTERVAL_MS = 5_000
 const RECONCILER_TETO_MS = 5 * 60_000
 /** Intervalo do reconciler em testes fake (controlado via injetão nos tests). */
 export const RECONCILER_DEFAULTS = { intervalMs: RECONCILER_INTERVAL_MS, tetoMs: RECONCILER_TETO_MS }
+
+/**
+ * Mensagem de sistema inserida imediatamente antes de uma resposta ingerida
+ * que pertence a um TURNO ANTERIOR ao da última pergunta do usuário — evita
+ * presentation de resposta antiga como resposta da pergunta atual.
+ */
+export const TEXTO_MENSAGEM_REPROCESSAMENTO =
+  "Reprocessamento: a resposta registrada abaixo foi gerada em um turno anterior ao da sua última mensagem e chegou após o encerramento daquele turno. Ela não é uma resposta da sua última pergunta."
+
+/** Escapa curingas do LIKE (MySQL usa backslash como escape default). */
+function likePrefixEscape(texto: string): string {
+  return texto.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_")
+}
 
 @Injectable()
 export class HelpDeskService {
@@ -263,7 +276,7 @@ export class HelpDeskService {
     sessionKey: string
     cursor: string | null
     usuarioId: number
-  }): Promise<{ ok: boolean; messageId?: number; resposta?: string; tarefa?: { id: number; externalId: string; status: string } | null }> {
+  }): Promise<{ ok: boolean; messageId?: number; resposta?: string; reprocessada?: boolean; tarefa?: { id: number; externalId: string; status: string } | null }> {
     const db = await this.getCoreDb()
 
     const [sessao] = await db
@@ -275,6 +288,13 @@ export class HelpDeskService {
 
     const respostaBruta = await this.bridge.obterRespostaPorCursor(input.sessionKey, input.cursor)
     if (respostaBruta === undefined || ehRespostaInvalida(respostaBruta)) return { ok: false }
+
+    // Reingestão de resposta tardia (subtarefa 1): se a última mensagem do
+    // usuário no core JÁ é posterior à mensagem user do console correlacionada
+    // à resposta, ela pertence a um TURNO ANTERIOR (chegou depois do
+    // encerramento daquele turno). Persistimos normalmente, mas com indicação
+    // explícita de reprocessamento — nunca como resposta da pergunta atual.
+    const reprocessada = await this.ehTurnoAnterior(input.sessaoId, sessao, input.sessionKey)
 
     // Ponto único de extração do bloco de contrato emitido pelo agente
     // (`criar_tarefa {...}`): vale para o caminho síncrono, reconciler e /status.
@@ -291,26 +311,37 @@ export class HelpDeskService {
       }
     }
 
-    const textoFinal = tarefa ? `${textoVisivel}\n\n${textoConfirmacaoTarefa(tarefa)}` : textoVisivel
+    const textoConfirmacao = tarefa ? textoConfirmacaoTarefa(tarefa) : ""
+    const textoFinal = reprocessada
+      ? `${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}${textoConfirmacao ? `\n\n${textoConfirmacao}` : ""}`
+      : tarefa
+        ? `${textoVisivel}\n\n${textoConfirmacao}`
+        : textoVisivel
     const resposta = textoFinal.length > 10_000 ? textoFinal.slice(0, 10_000) : textoFinal
 
+    // Guarda de idempotência por PREFIXO (LIKE): ignora sufixos da confirmação
+    // de tarefa / do texto de reprocessamento, de modo que a reingestão de uma
+    // resposta já persistida não reavalia o contrato nem recria tarefa.
     const [jaPersistida] = await db
       .select({ id: helpDeskMessageTable.id })
       .from(helpDeskMessageTable)
       .where(and(
         eq(helpDeskMessageTable.sessaoId, input.sessaoId),
         eq(helpDeskMessageTable.role, "agent"),
-        eq(helpDeskMessageTable.text, resposta),
+        like(helpDeskMessageTable.text, `${likePrefixEscape(resposta)}%`),
       ))
       .limit(1)
 
-    if (!jaPersistida) {
-      const [agentMessage] = await db
-        .insert(helpDeskMessageTable)
-        .values({ sessaoId: input.sessaoId, role: "agent", text: resposta })
-        .$returningId()
-      if (agentMessage) this.publicarMensagem(sessao.projetoId, input.usuarioId, input.sessaoId, agentMessage.id, "agent", resposta)
+    if (jaPersistida) {
+      return { ok: true, messageId: jaPersistida.id, resposta, reprocessada, tarefa: null }
     }
+
+    const agentMessage = await db
+      .insert(helpDeskMessageTable)
+      .values({ sessaoId: input.sessaoId, role: "agent", text: resposta })
+      .$returningId()
+    const idMensagem = Array.isArray(agentMessage) ? agentMessage[0]?.id : (agentMessage as { id?: number } | null)?.id ?? null
+    if (idMensagem) this.publicarMensagem(sessao.projetoId, input.usuarioId, input.sessaoId, idMensagem, "agent", resposta)
 
     // Atualiza o cursor: última id assistant já processada.
     const history = await this.bridge.getHistory({ sessionKey: input.sessionKey, limit: 100 })
@@ -330,7 +361,67 @@ export class HelpDeskService {
       payload: { processing: false, responded: true },
     })
 
-    return { ok: true, messageId: jaPersistida?.id, resposta, tarefa }
+    return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }
+  }
+
+  /**
+   * Detecta se a resposta tardia do console pertence a um TURNO ANTERIOR ao da
+   * última pergunta do usuário: existe mensagem `user` no core com id MAIOR que
+   * a mensagem user do console correlacionada à resposta. Cursor vazio →
+   * primeira mensagem da sessão → turno atual (false). Qualquer falha na
+   * leitura do histórico do console trata como turno atual (false) — a
+   * persistência segue, apenas sem o indicador de reprocessamento.
+   */
+  private async ehTurnoAnterior(
+    sessaoId: number,
+    sessao: { ultimoConsoleMessageId?: string | null },
+    sessionKey: string,
+  ): Promise<boolean> {
+    try {
+      const history = await this.bridge.getHistory({ sessionKey, limit: 100 })
+      if (history.length === 0) return false
+
+      const cursorId = (sessao.ultimoConsoleMessageId ?? "").trim()
+      if (!cursorId) return false // primeira mensagem da sessão → turno atual
+
+      // Correlação: a resposta tardia é a primeira assistant com id > cursor.
+      const indexResposta = history.findIndex(
+        (m) => m && m.role === "assistant" && m.id && m.id > cursorId,
+      )
+      if (indexResposta < 0) return false
+
+      // Mensagem user do console correlacionada: a última `user` ANTES da
+      // resposta (na ordem do histórico) — a pergunta que o agente respondeu.
+      let idUserConsole: string | null = null
+      for (let i = indexResposta - 1; i >= 0; i -= 1) {
+        const m = history[i]
+        if (m && m.role === "user" && m.id) {
+          idUserConsole = m.id
+          break
+        }
+      }
+      if (!idUserConsole) return false
+
+      // Turno anterior: o cursor persistido JÁ cobria esse user (cursor >= id
+      // do user do console) e o usuário perguntou de novo no core — ou seja,
+      // a última mensagem user do core veio depois do turno da resposta.
+      const db = await this.getCoreDb()
+      const [ultimaUserCore] = await db
+        .select({ id: helpDeskMessageTable.id, createdAt: helpDeskMessageTable.createdAt })
+        .from(helpDeskMessageTable)
+        .where(and(
+          eq(helpDeskMessageTable.sessaoId, sessaoId),
+          eq(helpDeskMessageTable.role, "user"),
+        ))
+        .orderBy(desc(helpDeskMessageTable.id))
+        .limit(1)
+      if (!ultimaUserCore) return false
+
+      return cursorId >= idUserConsole
+    } catch (err) {
+      this.logger.warn(`Detecção de turno anterior falhou (sessao=${sessaoId}): ${err}`)
+      return false
+    }
   }
 
   // ===========================================================================
@@ -573,6 +664,30 @@ export class HelpDeskService {
       return {
         sessao: { id: sessaoId, usuarioId: 0, projetoId: 0, agenteId: "", status: "closed", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
         mensagens: [],
+      }
+    }
+
+    // Reingestão de resposta tardia (subtarefa 1): antes de montar a lista,
+    // tenta persistir qualquer resposta assistant válida que chegou no console
+    // depois do cursor persistido (reconciler esgotado / falha de turno / widget
+    // fechado). O histórico exibe a resposta no próximo contato do widget.
+    if (sessao.status === "active" && this.bridge.isConfigured()) {
+      try {
+        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+        const resolved = await this.bridge.resolveSession({
+          agenteId,
+          usuarioId: sessao.usuarioId,
+          projetoId: sessao.projetoId,
+        })
+        const cursor = (sessao.ultimoConsoleMessageId ?? "").trim() || null
+        await this.persistirRespostaAgente({
+          sessaoId: sessao.id,
+          sessionKey: resolved.sessionKey,
+          cursor,
+          usuarioId: sessao.usuarioId,
+        })
+      } catch (err) {
+        this.logger.warn(`Reingestão no /history falhou (sessao=${sessaoId}): ${err}`)
       }
     }
 
