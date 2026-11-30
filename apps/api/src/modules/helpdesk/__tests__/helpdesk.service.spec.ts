@@ -75,7 +75,7 @@ function makeService(options: {
             role: values.role as string,
             text: values.text as string,
           })
-          return [100]
+          return [{ id: 100 }]
         }),
       }),
     })),
@@ -106,7 +106,6 @@ function makeService(options: {
         const m = history[i]
         if (!m || m.role !== "assistant" || !m.id) continue
         if (cursorId && m.id <= cursorId) continue
-        if (ehRespostaInvalida(m.text)) continue
         return m.text.trim()
       }
       return undefined
