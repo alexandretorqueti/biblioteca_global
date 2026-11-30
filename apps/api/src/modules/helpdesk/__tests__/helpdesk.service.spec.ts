@@ -75,7 +75,7 @@ function makeService(options: {
             role: values.role as string,
             text: values.text as string,
           })
-          return [100]
+          return [{ id: 100 }]
         }),
       }),
     })),
