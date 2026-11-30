@@ -473,8 +473,8 @@ describe("HelpDeskService — criação de tarefa draft (mantida para subtarefa 
     const criarTarefa = vi.fn().mockResolvedValue({ id: 77, externalId: "task-p7-77", status: "planned" })
     const service = new HelpDeskService(factory, coreDb, bridge, { criarTarefa } as never)
 
-    await (service as unknown as {
-      criarTarefaDraft(projetoId: number, textoVisivel: string, titulo: string, descricao: string): Promise<unknown>
+    const resultado = await (service as unknown as {
+      criarTarefaDraft(projetoId: number, textoVisivel: string, titulo: string, descricao: string): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string }>
     }).criarTarefaDraft(
       6611,
       "Ao incluir um morador, a unidade não aparece na combo",
@@ -488,6 +488,11 @@ describe("HelpDeskService — criação de tarefa draft (mantida para subtarefa 
       { id: 6611, nome: "HelpDesk", slug: "helpdesk", perfil: "admin" },
       expect.objectContaining({ managedProjectId: 7, databaseProjectId: 640, status: "draft" }),
     )
+    // Novo retorno: { tarefa, textoConfirmacao }
+    expect(resultado).toMatchObject({
+      tarefa: { id: 77, externalId: "task-p7-77", status: "planned" },
+    })
+    expect(String(resultado.textoConfirmacao)).toContain("task-p7-77")
   })
 })
 

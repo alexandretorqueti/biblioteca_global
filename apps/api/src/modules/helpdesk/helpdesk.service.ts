@@ -6,12 +6,11 @@
  * BFF OpenClaw (HelpDeskBridgeService).
  */
 import { Injectable, Inject, Logger, Optional } from "@nestjs/common"
-import { eq, desc, asc, and, or, like } from "drizzle-orm"
-import { sql } from "drizzle-orm"
+import { eq, desc, asc, and, or, like, sql } from "drizzle-orm"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
 import * as coreSchema from "../../../../../database/schema"
-import { agentes, projetosCaptados } from "../../../../../projects/gerenteagentes/schema"
+import { agentes, projetosCaptados, tarefas, tarefaEventos, taskRuntimeFacts, subtarefas } from "../../../../../projects/gerenteagentes/schema"
 import { HelpDeskBridgeService } from "./helpdesk.bridge"
 import { RealtimeService } from "../realtime/realtime.service"
 import { GerenteAgentesService } from "../../../../../projects/gerenteagentes/api/gerenteagentes.service"
@@ -21,6 +20,8 @@ import { ehRespostaInvalida } from "./helpdesk.bridge"
 import {
   extrairContratoTarefa,
   textoConfirmacaoTarefa,
+  textoReutilizacaoTarefa,
+  normalizarTituloTarefa,
 } from "./helpdesk-tarefa-contrato"
 
 const { helpdeskSessoes: helpDeskSessionTable, helpdeskMensagens: helpDeskMessageTable, projetos: projectTable, usuarios: userTable } = coreSchema
@@ -330,14 +331,16 @@ export class HelpDeskService {
     // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
     // persistida inalterada (sem o bloco) e o usuário não perde o texto.
     let tarefa: { id: number; externalId: string; status: string } | null = null
+    let textoConfirmacao = ""
     if (contrato) {
-      tarefa = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
-      if (!tarefa) {
+      const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
+      if (!resultado) {
         this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida sem confirmação (sessao=${input.sessaoId})`)
+      } else {
+        tarefa = resultado.tarefa
+        textoConfirmacao = resultado.textoConfirmacao
       }
     }
-
-    const textoConfirmacao = tarefa ? textoConfirmacaoTarefa(tarefa) : ""
     const textoFinal = reprocessada
       ? `${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}${textoConfirmacao ? `\n\n${textoConfirmacao}` : ""}`
       : tarefa
@@ -832,7 +835,7 @@ export class HelpDeskService {
     textoVisivel: string,
     titulo: string,
     descricao: string,
-  ): Promise<{ id: number; externalId: string; status: string } | null> {
+  ): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string } | null> {
     try {
       const projetoCaptado = await this.obterProjetoCaptado(projetoId)
       if (!projetoCaptado) {
@@ -845,6 +848,20 @@ export class HelpDeskService {
       // Agentes (projeto_640). Usar projetoId aqui tentaria inserir em
       // projeto_6611, que não possui a tabela operacional `tarefas`.
       if (!this.gerenteAgentes) throw new Error("GerenteAgentes indisponível")
+
+      // Guarda anti-duplicidade (subtarefa 2): antes de criar, procura tarefas
+      // em draft/planned no MESMO projeto gerenciado, com mesmo título
+      // normalizado e mesmo ator `helpdesk:<projetoId>`. Se existir, reutiliza
+      // (não cria nova). Falha na consulta → comportamento atual preservado.
+      const existente = await this.localizarTarefaDraftExistente(projetoId, projetoCaptado.id, titulo)
+      if (existente) {
+        this.logger.log(`Tarefa draft equivalente já existe (${existente.externalId}); reutilizando em vez de criar (projeto ${projetoId})`)
+        return {
+          tarefa: { id: existente.id, externalId: existente.externalId, status: existente.status },
+          textoConfirmacao: textoReutilizacaoTarefa(existente),
+        }
+      }
+
       const tarefa = await this.gerenteAgentes.criarTarefa(
         { id: projetoId, nome: "HelpDesk", slug: "helpdesk", perfil: "admin" },
         {
@@ -859,10 +876,78 @@ export class HelpDeskService {
         },
       ) as { id: number; externalId?: string; status?: string }
       this.logger.log(`Tarefa draft criada no projeto ${projetoId}: "${titulo.substring(0, 80)}..."`)
-      return { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" }
+      return {
+        tarefa: { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
+        textoConfirmacao: textoConfirmacaoTarefa({ id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" }),
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       this.logger.warn(`Não foi possível criar tarefa no projeto ${projetoId}: ${msg}`)
+      return null
+    }
+  }
+
+  /**
+   * Localiza uma tarefa draft/planned equivalente no database do motor
+   * (projeto_640): mesmo projeto gerenciado (projetos_captados), mesmo título
+   * normalizado (trim + lower + colapso de espaços) e mesmo ator
+   * `helpdesk:<projetoId>` (verificado no evento `created` da tabela
+   * `tarefa_eventos`). Retorna null quando não existe (guarda não dispara) ou
+   * quando a consulta falha (comportamento atual preservado — tenta criar
+   * normalmente).
+   *
+   * `tarefas.status` não é mais materializada (status derivado via motor);
+   * a condição "draft/planned" é verificada pelos fatos: sem terminal_status
+   * em `task_runtime_facts` e sem subtarefas (tarefa recém-criada, pausada).
+   */
+  private async localizarTarefaDraftExistente(
+    projetoId: number,
+    managedProjectId: number,
+    titulo: string,
+  ): Promise<{ id: number; externalId: string; status: string } | null> {
+    try {
+      const db = await this.factory.obter({ id: GERENTE_AGENTES_PROJECT_ID })
+      const tituloNormalizado = normalizarTituloTarefa(titulo)
+      const candidatas = await db
+        .select({ id: tarefas.id, externalId: tarefas.externalId })
+        .from(tarefas)
+        .where(
+          and(
+            eq(tarefas.projetoId, managedProjectId),
+            sql`TRIM(LOWER(${tarefas.titulo})) = ${tituloNormalizado}`,
+          ),
+        )
+        .limit(50)
+
+      for (const cand of candidatas) {
+        const [evento] = await db
+          .select({ ator: tarefaEventos.ator })
+          .from(tarefaEventos)
+          .where(and(eq(tarefaEventos.tarefaId, cand.id), eq(tarefaEventos.evento, "created")))
+          .orderBy(desc(tarefaEventos.id))
+          .limit(1)
+        if (evento?.ator !== `helpdesk:${projetoId}`) continue
+
+        // draft/planned: sem terminal status e sem subtarefas.
+        const [fato] = await db
+          .select({ terminalStatus: taskRuntimeFacts.terminalStatus })
+          .from(taskRuntimeFacts)
+          .where(eq(taskRuntimeFacts.tarefaId, cand.id))
+          .limit(1)
+        const [sub] = await db
+          .select({ id: subtarefas.id })
+          .from(subtarefas)
+          .where(eq(subtarefas.tarefaId, cand.id))
+          .limit(1)
+        if (fato?.terminalStatus) continue
+        if (sub) continue
+
+        return { id: cand.id, externalId: cand.externalId ?? `task-${cand.id}`, status: "draft" }
+      }
+      return null
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.logger.warn(`Falha na consulta de tarefa draft existente (projeto ${projetoId}): ${msg} — seguindo fluxo normal de criação`)
       return null
     }
   }

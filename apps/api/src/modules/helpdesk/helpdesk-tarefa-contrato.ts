@@ -111,3 +111,21 @@ export function extrairContratoTarefa(texto: string): ResultadoExtracao {
 export function textoConfirmacaoTarefa(tarefa: { id: number; externalId: string; status: string }): string {
   return `Solicitação registrada como tarefa draft ${tarefa.externalId} (id ${tarefa.id}). Estado atual: ${tarefa.status}.`
 }
+
+/**
+ * Confirmação exibida quando a tarefa draft equivalente JÁ existia e foi
+ * reutilizada pela guarda anti-duplicidade (subtarefa 2): nada foi criado —
+ * o contrato satisfaz uma tarefa pré-existente.
+ */
+export function textoReutilizacaoTarefa(tarefa: { id: number; externalId: string }): string {
+  return `Já existe uma tarefa draft equivalente (${tarefa.externalId}, id ${tarefa.id}) — nenhuma tarefa nova foi criada.`
+}
+
+/**
+ * Normalização do título para comparação na guarda anti-duplicidade de
+ * tarefa draft (subtarefa 2): trim + lower + colapso de espaços internos.
+ * Documentada como a única forma aceita para "mesmo título".
+ */
+export function normalizarTituloTarefa(titulo: string): string {
+  return (typeof titulo === "string" ? titulo : "").trim().toLowerCase().replace(/\s+/g, " ")
+}
