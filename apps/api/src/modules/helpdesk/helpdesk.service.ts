@@ -6,7 +6,7 @@
  * BFF OpenClaw (HelpDeskBridgeService).
  */
 import { Injectable, Inject, Logger, Optional } from "@nestjs/common"
-import { eq, desc, asc, and, like } from "drizzle-orm"
+import { eq, desc, asc, and, or, like } from "drizzle-orm"
 import { sql } from "drizzle-orm"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
@@ -301,6 +301,31 @@ export class HelpDeskService {
     const { textoVisivel, contrato } = extrairContratoTarefa(respostaBruta)
     if (!textoVisivel) return { ok: false }
 
+    // Guarda de idempotência por PREFIXO (LIKE), avaliada ANTES do contrato:
+    // uma resposta já persistida (com ou sem sufixo de confirmação de tarefa /
+    // prefixo de reprocessamento) nunca reavalia o contrato nem recria a tarefa
+    // draft. O prefixo buscado é o texto visível puro — que antecede qualquer
+    // sufixo no texto persistido — e a variante reprocessada em paralelo.
+    const [jaPersistida] = await db
+      .select({ id: helpDeskMessageTable.id, text: helpDeskMessageTable.text })
+      .from(helpDeskMessageTable)
+      .where(and(
+        eq(helpDeskMessageTable.sessaoId, input.sessaoId),
+        eq(helpDeskMessageTable.role, "agent"),
+        or(
+          like(helpDeskMessageTable.text, `${likePrefixEscape(textoVisivel)}%`),
+          like(
+            helpDeskMessageTable.text,
+            `${likePrefixEscape(`${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}`)}%`,
+          ),
+        ),
+      ))
+      .limit(1)
+
+    if (jaPersistida) {
+      return { ok: true, messageId: jaPersistida.id, resposta: jaPersistida.text, reprocessada, tarefa: null }
+    }
+
     // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
     // persistida inalterada (sem o bloco) e o usuário não perde o texto.
     let tarefa: { id: number; externalId: string; status: string } | null = null
@@ -318,23 +343,6 @@ export class HelpDeskService {
         ? `${textoVisivel}\n\n${textoConfirmacao}`
         : textoVisivel
     const resposta = textoFinal.length > 10_000 ? textoFinal.slice(0, 10_000) : textoFinal
-
-    // Guarda de idempotência por PREFIXO (LIKE): ignora sufixos da confirmação
-    // de tarefa / do texto de reprocessamento, de modo que a reingestão de uma
-    // resposta já persistida não reavalia o contrato nem recria tarefa.
-    const [jaPersistida] = await db
-      .select({ id: helpDeskMessageTable.id })
-      .from(helpDeskMessageTable)
-      .where(and(
-        eq(helpDeskMessageTable.sessaoId, input.sessaoId),
-        eq(helpDeskMessageTable.role, "agent"),
-        like(helpDeskMessageTable.text, `${likePrefixEscape(resposta)}%`),
-      ))
-      .limit(1)
-
-    if (jaPersistida) {
-      return { ok: true, messageId: jaPersistida.id, resposta, reprocessada, tarefa: null }
-    }
 
     const agentMessage = await db
       .insert(helpDeskMessageTable)

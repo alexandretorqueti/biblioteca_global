@@ -8,6 +8,7 @@ import { HelpDeskService, TEXTO_MENSAGEM_REPROCESSAMENTO } from "../helpdesk.ser
 import { HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
+import { helpdeskMensagens, helpdeskSessoes } from "../../../../../../database/schema"
 
 interface MensagemConsole {
   id: string
@@ -56,27 +57,51 @@ function makeService(options: Opcoes = {}) {
     updatedAt: new Date(),
   }
 
-  // Mock do coreDb com comportamento baseado nas chamadas
+  // Última mensagem `user` do core (usada por consultarProcessamento e pela
+  // detecção de turno anterior).
+  const ultimoUserCore = () => {
+    const users = (options.mensagensCore ?? []).filter((m) => m.role === "user")
+    return users.length > 0 ? [users[users.length - 1]] : []
+  }
+
+  // Lista completa do histórico do core (obterHistorico): mensagens semeadas
+  // pelo teste + tudo que foi inserido durante a execução.
+  const linhasMensagens = () => [
+    ...(options.mensagensCore ?? []),
+    ...insercoes.map((m, i) => ({
+      id: 100 + i,
+      sessaoId: m.sessaoId,
+      role: m.role,
+      text: m.text,
+      createdAt: new Date(),
+    })),
+  ]
+
+  // Mock do coreDb ciente das tabelas reais do schema:
+  // - sessão: where→limit → [sessao];
+  // - mensagens: orderBy→limit(1) → último user do core (ultimaMensagem e
+  //   ehTurnoAnterior); orderBy aguardado sem limit → lista completa
+  //   (obterHistorico); where→limit sem orderBy → guarda jaPersistida, que
+  //   espelha o banco real devolvendo a última mensagem já persistida no
+  //   teste (após o primeiro insert) ou [] quando ainda não há nada.
   const coreDb = {
-    select: vi.fn(() => {
-      const from = vi.fn((_table: unknown) => {
-        const where = vi.fn((_condition: unknown) => ({
-          orderBy: vi.fn(() => ({
-            limit: vi.fn(async () => {
-              // Último user do core
-              const usersCore = (options.mensagensCore ?? []).filter((m) => m.role === "user")
-              return usersCore.length > 0 ? [usersCore[usersCore.length - 1]] : []
-            }),
-          })),
+    select: vi.fn(() => ({
+      from: vi.fn((table: unknown) => ({
+        where: vi.fn(() => ({
           limit: vi.fn(async () => {
-            // Retorna o que faz sentido para cada contexto
-            return [sessao]
+            if (table === helpdeskSessoes) return [sessao]
+            if (table !== helpdeskMensagens) return []
+            const ultima = insercoes[insercoes.length - 1]
+            return ultima ? [{ id: 100 + insercoes.length, text: ultima.text }] : []
           }),
-        }))
-        return { where }
-      })
-      return { from }
-    }),
+          orderBy: vi.fn(() => ({
+            limit: vi.fn(async () => ultimoUserCore()),
+            then: (resolve: (v: Array<MensagemCore | { id: number; sessaoId: number; role: string; text: string; createdAt: Date }>) => void) =>
+              resolve(linhasMensagens()),
+          })),
+        })),
+      })),
+    })),
     insert: vi.fn(() => ({
       values: (values: Record<string, unknown>) => ({
         $returningId: vi.fn().mockImplementation(async () => {
@@ -85,7 +110,7 @@ function makeService(options: Opcoes = {}) {
             role: values.role as string,
             text: values.text as string,
           })
-          return [100]
+          return [{ id: 100 + insercoes.length }]
         }),
       }),
     })),
@@ -187,6 +212,30 @@ describe("HelpDeskService — reingestão de resposta tardia (subtarefa 1)", () 
     expect(insercoes[0]?.text).not.toContain(TEXTO_MENSAGEM_REPROCESSAMENTO)
   })
 
+  it("turno anterior (cursor já cobria a pergunta): resposta é persistida com indicador explícito de reprocessamento", async () => {
+    const { service, insercoes } = makeService({
+      historico: [
+        { id: "1", role: "user", text: "pergunta antiga" },
+        { id: "2", role: "assistant", text: "placeholder do turno anterior" },
+        { id: "3", role: "assistant", text: "resposta tardia real do turno anterior" },
+      ],
+      cursor: "2",
+      mensagensCore: [
+        { id: 5, sessaoId: 1, role: "user", text: "pergunta antiga", createdAt: new Date() },
+        { id: 6, sessaoId: 1, role: "user", text: "pergunta nova", createdAt: new Date() },
+      ],
+    })
+
+    const resultado = await service.consultarProcessamento({ sessaoId: 1, usuarioId: 1, projetoId: 2 })
+
+    expect(resultado).toEqual({ ok: true, processing: false, responded: true })
+    expect(insercoes).toHaveLength(1)
+    // Nunca apresentada como resposta da pergunta atual: vem prefixada com a
+    // indicação explícita de reprocessamento.
+    expect(insercoes[0]?.text.startsWith(TEXTO_MENSAGEM_REPROCESSAMENTO)).toBe(true)
+    expect(insercoes[0]?.text).toContain("resposta tardia real do turno anterior")
+  })
+
   it("obterHistorico (/history) reingere a resposta tardia ANTES de montar a lista", async () => {
     const { service, insercoes, bridge } = makeService({
       historico: [
@@ -204,6 +253,8 @@ describe("HelpDeskService — reingestão de resposta tardia (subtarefa 1)", () 
     expect(insercoes).toHaveLength(1)
     expect(insercoes[0]?.role).toBe("agent")
     expect(resultado.mensagens).toBeDefined()
+    // A resposta reingestaida aparece na lista montada em seguida.
+    expect(resultado.mensagens.some((m) => m.text.includes("resposta tardia do turno anterior"))).toBe(true)
   })
 
   it("sem resposta nova no console: /status e /history comportam-se como hoje", async () => {
@@ -224,5 +275,30 @@ describe("HelpDeskService — reingestão de resposta tardia (subtarefa 1)", () 
     const history = await service.obterHistorico(1, 1, 2)
     expect(history.mensagens).toHaveLength(1)
     expect(insercoes).toHaveLength(0)
+  })
+
+  it("idempotência: reingestão de resposta já persistida com contrato não reavalia o contrato nem recria tarefa", async () => {
+    const BLOCO = 'criar_tarefa {"titulo":"Exportar relatório em PDF","descricao":"O relatório de investimentos deve ser exportado em PDF"}'
+    const { service, insercoes, gerenteAgentes } = makeService({
+      historico: [
+        { id: "10", role: "user", text: "eu queria que o relatório exportasse em PDF" },
+        { id: "11", role: "assistant", text: `Claro! Vou encaminhar essa solicitação aos técnicos.\n\n${BLOCO}` },
+      ],
+      cursor: null,
+      mensagensCore: [{ id: 5, sessaoId: 1, role: "user", text: "eu queria que o relatório exportasse em PDF", createdAt: new Date() }],
+    })
+
+    const primeira = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
+    expect(primeira.ok).toBe(true)
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    expect(insercoes).toHaveLength(1)
+
+    // Crash antes de avançar o cursor → mesma resposta é reingestada: a guarda
+    // precisa impedir dupla persistência E reavaliação do contrato.
+    const segunda = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
+    expect(segunda.ok).toBe(true)
+    expect(segunda.tarefa).toBeNull()
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    expect(insercoes).toHaveLength(1)
   })
 })
