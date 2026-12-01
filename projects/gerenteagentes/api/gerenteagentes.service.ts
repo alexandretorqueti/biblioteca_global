@@ -56,6 +56,7 @@ import {
   deployRequests,
   motorProviderLimits,
   lacunasBiblioteca,
+  funcionalidades,
 } from '../schema';
 import {
   MOTOR_CONFIGURACOES,
@@ -5000,5 +5001,271 @@ export class GerenteAgentesService {
       resolutions,
       resolvedAt: updatedEvidence.resolvedAt,
     };
+  }
+
+  // ============================================================================
+  // FUNCIONALIDADES — CRUD (GF2, §9 do doc FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md)
+  //
+  // Escopo GF2: create/list/get/update + vincularTarefa + toggleDeployAutorizado.
+  //
+  // ⚠️ Pendências explícitas (fora do escopo da GF2 — ver GF3/GF10/GF13 do doc):
+  //  - TODO(GF10): toggleDeployAutorizado NÃO valida pré-condições de deploy
+  //    (todas as tarefas completed/verified, sync_state='ok',
+  //    last_synced_base_sha == HEAD da base). A flag é gravada/devolvida sem
+  //    verificação — a retenção do bloco e a recusa com motivo entram na GF10
+  //    (DeployDrainPolicy). Comportamento intencional desta fase.
+  //  - TODO(GF3): a regra D10 (criação de funcionalidade e vínculo de tarefas
+  //    exclusivos do Alexandre) ainda não é aplicada aqui — os métodos públicos
+  //    não validam o ator. A UI do Mapa de agentes (GF3) é quem restringe a
+  //    operação ao Alexandre.
+  //  - TODO(GF13): as flags MOTOR_FEATURES_ENABLED / MOTOR_FEATURES_AUTOFIX_ENABLED
+  //    (catálogo/seed) ainda não existem; quando existirem, o deploy por bloco
+  //    deve operar atrás delas (default desligado até o piloto D11).
+  // ============================================================================
+
+  /** Cria funcionalidade. Slug duplicado no MESMO projeto → 409 (não corrói a linha existente). */
+  async criarFuncionalidade(
+    projeto: ProjetoResumo,
+    input: {
+      projectSlug: string;
+      slug: string;
+      nome: string;
+      descricao?: string | null;
+      baseBranch?: string;
+    },
+  ) {
+    const projectSlug = (input.projectSlug ?? '').trim();
+    if (!projectSlug) throw new BadRequestException('projectSlug é obrigatório');
+    const slug = (input.slug ?? '').trim();
+    if (!slug) throw new BadRequestException('slug é obrigatório');
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
+      throw new BadRequestException('slug deve ser kebab-case (letras minúsculas, números e hífen)');
+    }
+    const nome = (input.nome ?? '').trim();
+    if (!nome) throw new BadRequestException('nome é obrigatório');
+
+    const db = await this.dbDoMotor();
+    // Conflicto antecipado: mensagem clara de 409 e nenhum INSERT é feito.
+    // A UNIQUE (project_slug, slug) da migration 0112 é a guarda final contra race.
+    const [existente] = await db
+      .select({ id: funcionalidades.id })
+      .from(funcionalidades)
+      .where(and(eq(funcionalidades.projectSlug, projectSlug), eq(funcionalidades.slug, slug)))
+      .limit(1);
+    if (existente) {
+      throw new ConflictException(
+        `Funcionalidade "${projectSlug}/${slug}" já existe (id ${existente.id})`,
+      );
+    }
+
+    let criado;
+    try {
+      const [result] = await db.insert(funcionalidades).values({
+        projectSlug,
+        slug,
+        nome,
+        descricao: input.descricao?.trim() || null,
+        baseBranch: input.baseBranch?.trim() || 'base-desenvolvimento',
+      });
+      [criado] = await db
+        .select()
+        .from(funcionalidades)
+        .where(eq(funcionalidades.id, Number(result.insertId)))
+        .limit(1);
+    } catch (err) {
+      // Race entre a checagem acima e o INSERT: UNIQUE uq_projeto_slug → 409.
+      if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === 'ER_DUP_ENTRY') {
+        throw new ConflictException(`Funcionalidade "${projectSlug}/${slug}" já existe`);
+      }
+      throw err;
+    }
+    if (!criado) throw new BadRequestException('Falha ao criar funcionalidade');
+    return criado;
+  }
+
+  /** Lista funcionalidades (todas, ou de um projeto gerenciado via managedProjectId → projects_captados.slug). */
+  async listarFuncionalidades(
+    _projeto: ProjetoResumo,
+    filtros?: { managedProjectId?: number },
+  ) {
+    const db = await this.dbDoMotor();
+    const condicoes = [];
+    if (filtros?.managedProjectId) {
+      const [managedProject] = await db
+        .select({ slug: projetosCaptados.slug })
+        .from(projetosCaptados)
+        .where(eq(projetosCaptados.id, Number(filtros.managedProjectId)))
+        .limit(1);
+      if (!managedProject) {
+        throw new BadRequestException(
+          `managedProjectId=${filtros.managedProjectId} não encontrado em projetos_captados`,
+        );
+      }
+      condicoes.push(eq(funcionalidades.projectSlug, managedProject.slug));
+    }
+    const onde = condicoes.length > 0 ? and(...condicoes) : undefined;
+    return db
+      .select()
+      .from(funcionalidades)
+      .where(onde)
+      .orderBy(asc(funcionalidades.id));
+  }
+
+  /** Obtém funcionalidade por id. Id inexistente → 404. */
+  async obterFuncionalidade(_projeto: ProjetoResumo, id: number) {
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, id))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+    return funcionalidade;
+  }
+
+  /**
+   * Atualiza campos editáveis da funcionalidade (nome, descricao, baseBranch,
+   * status). Slug é imutável — ele nomeia a branch feat/<slug>.
+   */
+  async atualizarFuncionalidade(
+    _projeto: ProjetoResumo,
+    id: number,
+    input: {
+      nome?: string;
+      descricao?: string | null;
+      baseBranch?: string;
+      status?: 'em_andamento' | 'concluida';
+    },
+  ) {
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, id))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    const atualizacao: Record<string, unknown> = { updatedAt: new Date() };
+    if (input.nome !== undefined) {
+      const nome = input.nome.trim();
+      if (!nome) throw new BadRequestException('nome não pode ser vazio');
+      atualizacao.nome = nome;
+    }
+    if (input.descricao !== undefined) {
+      atualizacao.descricao = input.descricao?.trim() || null;
+    }
+    if (input.baseBranch !== undefined) {
+      const baseBranch = input.baseBranch.trim();
+      if (!baseBranch) throw new BadRequestException('baseBranch não pode ser vazio');
+      atualizacao.baseBranch = baseBranch;
+    }
+    if (input.status !== undefined) {
+      if (input.status !== 'em_andamento' && input.status !== 'concluida') {
+        throw new BadRequestException('status deve ser em_andamento ou concluida (D12)');
+      }
+      atualizacao.status = input.status;
+    }
+
+    await db.update(funcionalidades).set(atualizacao as any).where(eq(funcionalidades.id, id));
+    const [atualizada] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, id))
+      .limit(1);
+    return atualizada;
+  }
+
+  /**
+   * Vincula tarefa existente a uma funcionalidade (grava tarefas.funcionalidade_id)
+   * e devolve o estado atualizado da tarefa. Tarefa sem vínculo continua com NULL.
+   * Tarefa ou funcionalidade inexistente → 404.
+   * TODO(GF10/GF3): re-vínculo após o primeiro merge da tarefa e restrição do
+   * ator (D10) entram nas fases seguintes — fora do escopo da GF2.
+   */
+  async vincularTarefa(
+    _projeto: ProjetoResumo,
+    taskId: number,
+    input: { funcionalidadeId: number },
+  ) {
+    const funcionalidadeId = Number(input.funcionalidadeId);
+    if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
+      throw new BadRequestException('funcionalidadeId inválido');
+    }
+
+    const db = await this.dbDoMotor();
+    const [tarefa] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.id, taskId))
+      .limit(1);
+    if (!tarefa) throw new NotFoundException('Tarefa não encontrada');
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, funcionalidadeId))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    await db
+      .update(tarefas)
+      .set({ funcionalidadeId, updatedAt: new Date() })
+      .where(eq(tarefas.id, taskId));
+
+    const [atualizada] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.id, taskId))
+      .limit(1);
+    return {
+      ...atualizada,
+      funcionalidade: {
+        id: funcionalidade.id,
+        slug: funcionalidade.slug,
+        nome: funcionalidade.nome,
+        deployAutorizado: funcionalidade.deployAutorizado,
+      },
+    };
+  }
+
+  /**
+   * Flip da flag deploy_autorizado e devolve o novo estado. Ao autorizar, grava
+   * autorizado_por/autorizado_em; ao revogar, preserva o último autor (auditoria
+   * do último estado autorizado).
+   *
+   * ⚠️ SEM validação de pré-condições — comportamento explícito e intencional da
+   * GF2 (ver TODO(GF10) no topo da seção): a retenção do bloco e a recusa com
+   * motivo (tasks completed/verified, sync_state='ok', sha sincronizado) entram
+   * na GF10 (DeployDrainPolicy).
+   */
+  async toggleDeployAutorizado(
+    _projeto: ProjetoResumo,
+    id: number,
+    input: { autorizadoPor?: string } = {},
+  ) {
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, id))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    const novoValor = !funcionalidade.deployAutorizado;
+    const atualizacao: Record<string, unknown> = {
+      deployAutorizado: novoValor,
+      updatedAt: new Date(),
+    };
+    if (novoValor) {
+      atualizacao.autorizadoPor = (input.autorizadoPor ?? 'usuario').slice(0, 100);
+      atualizacao.autorizadoEm = new Date();
+    }
+    await db.update(funcionalidades).set(atualizacao as any).where(eq(funcionalidades.id, id));
+
+    const [atualizada] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, id))
+      .limit(1);
+    return atualizada;
   }
 }
