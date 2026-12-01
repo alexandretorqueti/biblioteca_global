@@ -126,6 +126,15 @@ export const TEXTO_FALHA_TAREFA_DRAFT =
   "Não foi possível registrar a solicitação como tarefa; o atendimento humano foi acionado."
 
 /**
+ * Motivo canônico do evento `helpdesk.tarefa_draft_falhou` quando o contrato
+ * `criar_tarefa` é válido, mas o projeto gerenciado não está cadastrado em
+ * `projetos_captados` (falha de `criarTarefaDraft` antes de chegar ao Gerente
+ * de Agentes). Mantido aqui para que o payload do evento e o WARN do log
+ * usem a MESMA frase canônica.
+ */
+export const MOTIVO_TAREFA_DRAFT_PROJETO_NAO_CADASTRADO = "projeto não cadastrado em projetos_captados"
+
+/**
  * Confirmação exibida quando a tarefa draft equivalente JÁ existia e foi
  * reutilizada pela guarda anti-duplicidade (subtarefa 2): nada foi criado —
  * o contrato satisfaz uma tarefa pré-existente.
