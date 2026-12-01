@@ -79,6 +79,19 @@ describe("deploy de produção isolado do banco", () => {
     expect(script).toContain("compartilhado e nunca é recriado")
   })
 
+  it("aceita mount ancestral na validação do workspace do Motor", () => {
+    // Regressão b3613: desde 169c9d3c o mount esperado é
+    // /data/workspace/projects/agentes/gerenteagentes, mas o compose declara o
+    // bind no ancestral /data/workspace/projects/agentes. A comparação exata
+    // (grep -Fx) reprovava todo deploy pós-up da stack nova.
+    expect(script).not.toContain('grep -Fx "$MOTOR_WORKSPACE_MOUNT_CONTAINER"')
+    expect(script).toContain('case "$MOTOR_WORKSPACE_MOUNT_CONTAINER" in')
+    expect(script).toContain('"$mount_dest"|"$mount_dest"/*) MOTOR_MOUNT_OK=1')
+    // A recusa continua explícita: sem mount próprio nem ancestral o script aborta.
+    expect(script).toContain('if [ "$MOTOR_MOUNT_OK" -ne 1 ]; then')
+    expect(script).toContain("mount do workspace não encontrado no container da API")
+  })
+
   it("entrega o resultado ao Motor do slot correto sem depender de rota no Nginx", () => {
     expect(script).toContain('DEPLOY_BATCH_ID="${3:-}"')
     // O segredo do callback e o header vivem na lib compartilhada.
