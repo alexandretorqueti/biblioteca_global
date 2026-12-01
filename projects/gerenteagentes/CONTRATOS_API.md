@@ -1,8 +1,13 @@
 # Contratos de API — Gerente Agentes
 
-**Versão:** 1.2 (2026-08-21)
+**Versão:** 1.3 (2026-12-01)
 **Base URL:** `/api/gerenteagentes` (API da plataforma)
 **Auth:** JWT de usuário autenticado (escopo do projeto via token)
+
+> **Nota v1.3 (2026-12-01):** adicionada a [§8 Funcionalidades (GF2)](#8-funcionalidades-gf2) — CRUD de
+> funcionalidades (blocos de tarefas que deployam juntos), vínculo de tarefa
+> existente e toggle de `deploy_autorizado`, sem validação de pré-condições
+> (GF10). Ver [docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md](docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md) §9.
 
 > **Nota v1.2 (2026-08-21):** agentes são mantidos exclusivamente pelo Console
 > OpenClaw. O CRUD expõe apenas o resource virtual `__openclaw_agentes__` para
@@ -23,6 +28,7 @@
 5. [Execução (Motor)](#5-execução-motor)
 6. [Integração com Console OpenClaw](#6-integração-com-console-openclaw)
 7. [Status](#7-status)
+8. [Funcionalidades (GF2)](#8-funcionalidades-gf2)
 
 ---
 
@@ -728,3 +734,194 @@ UI (web) ──► API NestJS (/api/gerenteagentes) ──► motor (container O
 5. Analista forte gera tarefas → motor cria tarefas automaticamente
 6. Admin acompanha geração → `GET /api/gerenteagentes/projetos-captados/:id/geracoes`
 7. Admin interage com analista → `POST /api/gerenteagentes/projetos-captados/:id/chat`
+
+---
+
+## 8. Funcionalidades (GF2)
+
+> **Fonte:** GF2 do [doc FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md](docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md) §9.
+> Uma **funcionalidade** é um bloco de tarefas que deploya junto: nomeia a branch `feat/<slug>`
+> do projeto gerenciado e carrega a flag `deploy_autorizado` (decisão humana).
+>
+> **Semântica GF2 (importante):**
+> - **D10 — exclusividade do Alexandre:** a criação de funcionalidades e o vínculo de
+>   tarefas são operação **exclusiva do Alexandre** (motor/analista nunca criam nem
+>   vinculam sozinhos). Na GF2 a API ainda não valida o ator — a restrição é
+>   aplicada na UI do Mapa de agentes (GF3).
+> - **Toggle sem pré-condições:** o toggle de `deploy_autorizado` **grava e devolve
+>   o novo estado SEM validar pré-condições de deploy** (tarefas
+>   completed/verified, `sync_state='ok'`, `last_synced_base_sha` == HEAD da base).
+>   A retenção do bloco e a recusa com motivo entram na **GF10** (DeployDrainPolicy).
+> - **Tarefa sem vínculo inalterada:** tarefa com `funcionalidade_id = NULL` segue o
+>   fluxo de deploy atual (lote padrão), sem qualquer retenção.
+
+**Auth:** JWT de usuário autenticado · **Roles:** `admin`, `gerente` (todas as rotas da seção).
+
+### 8.1 Criar funcionalidade
+
+**POST /api/gerenteagentes/funcionalidades**
+
+```json
+// Request
+{
+  "projectSlug": "meu-projeto",
+  "slug": "checkout-pago",
+  "nome": "Checkout com Pago",
+  "descricao": "Integração com Pago na tela de pagamento",
+  "baseBranch": "base-desenvolvimento"
+}
+
+// Response 201 — objeto funcionalidade completo (mesmo shape do GET, §8.4)
+{
+  "id": 1,
+  "projectSlug": "meu-projeto",
+  "slug": "checkout-pago",
+  "nome": "Checkout com Pago",
+  "descricao": "Integração com Pago na tela de pagamento",
+  "baseBranch": "base-desenvolvimento",
+  "status": "em_andamento",
+  "syncState": "ok",
+  "lastSyncedBaseSha": null,
+  "deployAutorizado": false,
+  "autorizadoPor": null,
+  "autorizadoEm": null,
+  "ambienteTesteUrl": null,
+  "createdAt": "2026-12-01T23:00:00Z",
+  "updatedAt": "2026-12-01T23:00:00Z"
+}
+```
+
+Regras e erros:
+- `projectSlug`, `slug` e `nome` são obrigatórios (ausente/vazio → **400**);
+- `slug` deve ser kebab-case (`^[a-z0-9][a-z0-9-]*$`) — inválido → **400**;
+- `baseBranch` opcional — padrão `base-desenvolvimento`;
+- `descricao` opcional (null);
+- **409** se o `slug` já existir **no mesmo projeto** (`UNIQUE project_slug + slug`;
+  o mesmo slug pode existir em projetos diferentes). A linha existente não é
+  alterada; em race de escrita a UNIQUE final também retorna 409.
+
+### 8.2 Listar funcionalidades
+
+**GET /api/gerenteagentes/funcionalidades?managedProjectId=<id>**
+
+- Sem query string → lista **todas** as funcionalidades (ordem por `id`);
+- `managedProjectId` (id de `projetos_captados`) → filtra pelo `projectSlug`
+  do projeto gerenciado; id inexistente em `projetos_captados` → **400**.
+
+**Response 200:** array de objetos funcionalidade (shape do §8.4).
+
+### 8.3 Vincular tarefa existente
+
+**POST /api/gerenteagentes/funcionalidades/:id/tarefas/:taskId/vincular**
+
+Sem body. Grava `tarefas.funcionalidade_id` apontando para a funcionalidade e
+atualiza `tarefas.updated_at`. Re-vínculo é permitido (sobrescreve o vínculo
+anterior). **Tarefa sem vínculo (`funcionalidade_id = NULL`) tem comportamento
+de deploy inalterado** — não é afetada por esta rota.
+
+```json
+// Response 200 — tarefa atualizada + resumo da funcionalidade vinculada
+{
+  "id": 42,
+  "descricao": "Implementar checkout com Pago",
+  "funcionalidadeId": 1,
+  "status": "planned",
+  "updatedAt": "2026-12-01T23:10:00Z",
+  // ...demais campos da tarefa
+  "funcionalidade": {
+    "id": 1,
+    "slug": "checkout-pago",
+    "nome": "Checkout com Pago",
+    "deployAutorizado": false
+  }
+}
+```
+
+Erros:
+- Tarefa inexistente → **404** (`Tarefa não encontrada`);
+- Funcionalidade inexistente → **404** (`Funcionalidade não encontrada`);
+- `:id`/`:taskId` não numéricos → **400** (ParseIntPipe).
+
+### 8.4 Obter funcionalidade
+
+**GET /api/gerenteagentes/funcionalidades/:id**
+
+**Response 200:** objeto funcionalidade completo (shape do §8.1).
+**404** se o id não existir (`Funcionalidade não encontrada`).
+
+### 8.5 Atualizar funcionalidade
+
+**PATCH /api/gerenteagentes/funcionalidades/:id**
+
+Campos editáveis — `slug` é **imutável** (nomeia a branch `feat/<slug>`):
+
+```json
+// Request — todos os campos opcionais (atualiza apenas os enviados)
+{
+  "nome": "Checkout com Pago (v2)",
+  "descricao": null,
+  "baseBranch": "base-desenvolvimento",
+  "status": "concluida"
+}
+```
+
+- `status` aceita `em_andamento` | `concluida` (D12 — conflito é `sync_state`,
+  não `status`); valor fora do conjunto → **400**;
+- `nome`/`baseBranch` vazios → **400**;
+- **404** se o id não existir.
+
+**Response 200:** objeto funcionalidade atualizado.
+
+### 8.6 Toggle de `deploy_autorizado`
+
+**POST /api/gerenteagentes/funcionalidades/:id/toggle-deploy-autorizado**
+
+Flip da flag: `false → true` grava `autorizado_por`/`autorizado_em`; `true → false`
+(revoga) preserva o último autor/timestamp (auditoria do último estado autorizado).
+
+```json
+// Request — opcional; sem body usa o usuário autenticado
+{
+  "autorizadoPor": "alexandre@globaltecnologia.net"
+}
+
+// Response 200 — funcionalidade com o NOVO estado
+{
+  "id": 1,
+  "projectSlug": "meu-projeto",
+  "slug": "checkout-pago",
+  "deployAutorizado": true,
+  "autorizadoPor": "alexandre@globaltecnologia.net",
+  "autorizadoEm": "2026-12-01T23:20:00Z",
+  "updatedAt": "2026-12-01T23:20:00Z"
+  // ...demais campos
+}
+```
+
+**Semântica GF2 (explícita):** o toggle **NÃO valida pré-condições de deploy** —
+grava e devolve o novo estado mesmo com tarefas pendentes, `sync_state='ok'` não
+confirmando, etc. A validação, retenção do bloco e recusa com motivo entram na
+**GF10** (DeployDrainPolicy). O campo `autorizadoPor` é opcional no body; quando
+ausente, usa o e-mail/usuário autenticado (fallback `usuario`).
+
+- `autorizadoPor` limitado a 100 caracteres (truncado);
+- **404** se o id não existir.
+
+### 8.7 Shape do objeto funcionalidade
+
+| Campo | Tipo | Observação |
+|---|---|---|
+| `id` | number | PK |
+| `projectSlug` | string | slug do projeto gerenciado (`projects_captados.slug`) |
+| `slug` | string | kebab-case; imutável após criação; `UNIQUE (projectSlug, slug)` |
+| `nome` | string | nome exibível |
+| `descricao` | string \| null | |
+| `baseBranch` | string | padrão `base-desenvolvimento` |
+| `status` | `em_andamento` \| `concluida` | D12 |
+| `syncState` | `ok` \| `conflict` | conflito do merge da varredura base → feat |
+| `lastSyncedBaseSha` | string(40) \| null | sha da base em que a feat foi sincronizada |
+| `deployAutorizado` | boolean | decisão humana (D10); toggle em §8.6 |
+| `autorizadoPor` | string \| null | último autor (preservado em revogações) |
+| `autorizadoEm` | ISO-8601 \| null | timestamp da última autorização |
+| `ambienteTesteUrl` | string \| null | ambiente de testes por funcionalidade (§7 do doc) |
+| `createdAt` / `updatedAt` | ISO-8601 | |
