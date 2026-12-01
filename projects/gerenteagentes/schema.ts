@@ -29,6 +29,7 @@ import {
   index,
   uniqueIndex,
   text,
+  char,
   timestamp,
   varchar,
 } from "drizzle-orm/mysql-core"
@@ -387,6 +388,10 @@ export const tarefas = mysqlTable("tarefas", {
   // Pausa é um fato operacional; não deve disputar a fonte de verdade com o
   // status derivado da tarefa.
   pausedAt: timestamp("paused_at"),
+  // Funcionalidade (bloco de deploy por funcionalidade — §4 do doc
+  // FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md). NULL = fluxo atual
+  // (lote oportunista); o vínculo é exclusivo de decisão humana (D10).
+  funcionalidadeId: bigint("funcionalidade_id", { mode: "number", unsigned: true }),
   bootRetryCount: int("boot_retry_count").notNull().default(0),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at")
@@ -432,6 +437,39 @@ export const tarefaEventos = mysqlTable("tarefa_eventos", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 })
 
+/** Funcionalidade — bloco de tarefas que deploya junto (GF1, §4 do doc
+ * FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md). `deploy_autorizado` é
+ * decisão humana exclusiva do Alexandre (D10); `sync_state`/`last_synced_base_sha`
+ * sustentam a varredura pós-deploy (D12). Tarefa sem vínculo segue o fluxo atual. */
+export const funcionalidades = mysqlTable(
+  "funcionalidades",
+  {
+    id: bigint("id", { mode: "number", unsigned: true }).primaryKey().autoincrement(),
+    projectSlug: varchar("project_slug", { length: 100 }).notNull(),
+    // Nome curto usado na branch feat/<slug>
+    slug: varchar("slug", { length: 120 }).notNull(),
+    nome: varchar("nome", { length: 200 }).notNull(),
+    descricao: text("descricao"),
+    baseBranch: varchar("base_branch", { length: 200 }).notNull().default("base-desenvolvimento"),
+    // em_andamento | concluida (D12 — conflito é sync_state, não status)
+    status: varchar("status", { length: 20 }).notNull().default("em_andamento"),
+    // ok | conflict (conflito do merge da varredura base → feat)
+    syncState: varchar("sync_state", { length: 20 }).notNull().default("ok"),
+    // Invariante da varredura: sha da base em que a feat foi sincronizada
+    lastSyncedBaseSha: char("last_synced_base_sha", { length: 40 }),
+    deployAutorizado: boolean("deploy_autorizado").notNull().default(false),
+    autorizadoPor: varchar("autorizado_por", { length: 100 }),
+    autorizadoEm: timestamp("autorizado_em"),
+    // Ambiente de testes por funcionalidade (§7, futuro)
+    ambienteTesteUrl: varchar("ambiente_teste_url", { length: 300 }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
+  },
+  (table) => ({
+    projetoSlugUnique: uniqueIndex("uq_projeto_slug").on(table.projectSlug, table.slug),
+  }),
+)
+
 /** Fila persistente de deploy. Um único deploy pode publicar várias tarefas
  * concluídas do mesmo repositório quando o Motor ficar ocioso. */
 export const deployRequests = mysqlTable("deploy_requests", {
@@ -444,6 +482,9 @@ export const deployRequests = mysqlTable("deploy_requests", {
     .notNull()
     .default("pending"),
   batchId: varchar("batch_id", { length: 100 }),
+  // Funcionalidade do bloco (NULL = lote oportunista atual; GF2/§5 do doc
+  // FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md).
+  funcionalidadeId: bigint("funcionalidade_id", { mode: "number", unsigned: true }),
   lastError: text("last_error"),
   requestedAt: timestamp("requested_at").notNull().defaultNow(),
   startedAt: timestamp("started_at"),

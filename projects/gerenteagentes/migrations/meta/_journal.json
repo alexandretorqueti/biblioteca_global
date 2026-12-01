@@ -785,6 +785,13 @@
       "when": 1796000000000,
       "tag": "0111_motor_read_loop_guard",
       "breakpoints": true
+    },
+    {
+      "idx": 112,
+      "version": "5",
+      "when": 1796500000000,
+      "tag": "0112_funcionalidades",
+      "breakpoints": true
     }
   ]
 }
