@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { WorkerLauncher } from '../src/worker-launcher/WorkerLauncher.js'
+import { WorkerLauncher, hasExternalOperationEvidence } from '../src/worker-launcher/WorkerLauncher.js'
 import type { PrimitiveContext } from '../src/primitives/types.js'
 
 // Mock das primitivas
@@ -541,6 +541,50 @@ describe('WorkerLauncher', () => {
       { model: 'modelo-reserva', generation: 2 },
     ])
     expect(onModelFailure).toHaveBeenCalledWith('modelo-sem-cota', 'Run falhou: 429 quota exhausted')
+  })
+})
+
+describe('hasExternalOperationEvidence', () => {
+  it('aceita o protocolo de duas linhas com dois-pontos', () => {
+    const r = 'O que foi feito: executei o UPDATE idempotente.\nComo verificar: SELECT retorna agente_id=1.\n::DONE::'
+    expect(hasExternalOperationEvidence(r)).toBe(true)
+  })
+
+  it('aceita seções em Markdown com cabeçalho sem dois-pontos (regressão b3617)', () => {
+    const r = [
+      '**Subtarefa (Dados) — conclusão revalidada:**',
+      '',
+      '## O que foi feito',
+      '',
+      '1. UPDATE idempotente aplicado; 0 linhas nesta tentativa (vínculo já ativo).',
+      '2. Verificação funcional: POST /tarefas → 201, sem BadRequest.',
+      '',
+      '## Como verificar',
+      '',
+      '- `SELECT agente_id FROM projetos_captados WHERE id=15` → 1.',
+      '- logs da API sem novo episódio.',
+      '',
+      '::DONE::',
+    ].join('\n')
+    expect(hasExternalOperationEvidence(r)).toBe(true)
+  })
+
+  it('aceita rótulos com negrito, parênteses e variants em inglês', () => {
+    expect(hasExternalOperationEvidence('**O que foi feito:** apliquei o script.\n**Como verificar:** consultar a tabela.\n::DONE::')).toBe(true)
+    expect(hasExternalOperationEvidence('**O que foi feito (via SQL)**: PÓS-SELECT agente_id=1.\nComo verificar: reexecutar o script → 0 linhas.\n::DONE::')).toBe(true)
+    expect(hasExternalOperationEvidence('What was done: ran the migration.\nHow to verify: SELECT shows row.\n::DONE::')).toBe(true)
+  })
+
+  it('recusa ::DONE:: seco e rótulos sem conteúdo', () => {
+    expect(hasExternalOperationEvidence('::DONE::')).toBe(false)
+    expect(hasExternalOperationEvidence('Trabalho concluído, tudo certo.\n::DONE::')).toBe(false)
+    expect(hasExternalOperationEvidence('O que foi feito: executei o script.\n::DONE::')).toBe(false)
+    expect(hasExternalOperationEvidence('O que foi feito:\n## Como verificar\n::DONE::')).toBe(false)
+    expect(hasExternalOperationEvidence('O que foi feito: ::DONE::')).toBe(false)
+  })
+
+  it('não trata menção em prosa corrida como rótulo de seção', () => {
+    expect(hasExternalOperationEvidence('Conforme combinamos o que foi feito e como verificar está no ticket.\n::DONE::')).toBe(false)
   })
 })
 // @vitest-environment node

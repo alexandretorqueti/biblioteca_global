@@ -614,15 +614,57 @@ export class WorkerLauncher {
   }
 }
 
+interface EvidenceLabelLine {
+  index: number
+  kind: 'what' | 'how'
+  rest: string
+}
+
+/**
+ * Localiza as linhas-rótulo da evidência. O rótulo deve abrir a linha (com
+ * tolerância a decorações Markdown usadas pelos programadores: cabeçalhos
+ * "## O que foi feito", negrito "**O que foi feito:**", parênteses/apêndices
+ * antes dos dois-pontos, ou título sem dois-pontos com conteúdo nas linhas
+ * seguintes — incidente b3617). Texto inline após os dois-pontos vai em `rest`.
+ */
+function findEvidenceLabelLines(response: string): EvidenceLabelLine[] {
+  const found: EvidenceLabelLine[] = []
+  const lines = response.split(/\r?\n/)
+  for (const [i, line] of lines.entries()) {
+    const m = line.match(
+      /^\s*(?:[-*>+]\s+|\d+[.)]\s+)?(?:#{1,6}\s+)?(?:\*\*|__)?\s*(O que foi feito|What was done|Como verificar|How to verify)\s*(?:\*\*|__)?\s*(?:\([^)]*\))?[^:]{0,40}?(?::[ \t]*(.*))?$/i,
+    )
+    if (!m) continue
+    const kind = /^(?:o que foi feito|what was done)$/i.test(m[1] ?? '') ? 'what' : 'how'
+    found.push({ index: i, kind, rest: m[2] ?? '' })
+  }
+  return found
+}
+
 /**
  * external_operation não produz diff Git: a conclusão precisa deixar um fato
  * auditável e um caminho independente para conferi-lo. Os rótulos tornam a
  * evidência estruturada e evitam que ::DONE:: isolado seja aceito.
+ *
+ * O contrato é semântico — duas seções rotuladas ("O que foi feito" / "Como
+ * verificar"), não vazias — e não o layout: a validação anterior exigia
+ * "rótulo:" no início da linha e rejeitava evidência completa escrita em
+ * Markdown ("## O que foi feito"), esgotando tentativas de subtarefas cujo
+ * trabalho externo estava de fato feito (incidente b3617, task-p1-1177/1690).
  */
 export function hasExternalOperationEvidence(response: string): boolean {
-  const what = response.match(/(?:^|\n)\s*(?:O que foi feito|What was done)\s*:\s*([\s\S]*?)(?=\n\s*(?:Como verificar|How to verify)\s*:|$)/i)?.[1]?.trim()
-  const how = response.match(/(?:^|\n)\s*(?:Como verificar|How to verify)\s*:\s*([\s\S]*)$/i)?.[1]?.trim()
-  return Boolean(what && how && !/^::DONE::$/i.test(what) && !/^::DONE::$/i.test(how))
+  const lines = response.split(/\r?\n/)
+  const labels = findEvidenceLabelLines(response)
+  const what = labels.find((label) => label.kind === 'what')
+  const how = labels.find((label) => label.kind === 'how')
+  if (!what || !how) return false
+  const sectionContent = (label: EvidenceLabelLine): string => {
+    const otherKind = label.kind === 'what' ? 'how' : 'what'
+    const stop = labels.find((other) => other.kind === otherKind && other.index > label.index)
+    const tail = lines.slice(label.index + 1, stop ? stop.index : undefined)
+    return [label.rest, ...tail].join('\n').replace(/::DONE::/gi, '').trim()
+  }
+  return sectionContent(what).length > 0 && sectionContent(how).length > 0
 }
 
 /**
