@@ -42,6 +42,7 @@ import { VitrinePublicaModule } from "../vitrine-publica.module"
 import { BillingModule } from "../../billing/billing.module"
 import { VitrineIngestModule } from "../../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../../vitrine-provisionamento/vitrine-provisionamento.module"
+import { VitrinePedidosEmailModule } from "../vitrine-pedidos-email.module"
 import {
   ehSlugDeTeste,
   normalizarFaq,
@@ -617,9 +618,15 @@ describe("VitrinePublicaModule — composição mínima", () => {
     // checkout/webhook da vitrine — macro #10 4/11), VitrineIngestModule
     // (gatilho pós-pagamento do ingest de conhecimento — macro #10 6/11) e
     // VitrineProvisionamentoModule (kick do worker de provisionamento —
-    // macro #10 7/11); direções únicas vitrine-publica → cada um, sem auth,
-    // sem ciclo.
-    expect(imports).toEqual([BillingModule, VitrineIngestModule, VitrineProvisionamentoModule])
+    // macro #10 7/11) e VitrinePedidosEmailModule (e-mails de pedido —
+    // tarefa 1158, sem rotas e sem importar nada da vitrine: direção única
+    // vitrine-publica → cada um, sem auth, sem ciclo).
+    expect(imports).toEqual([
+      BillingModule,
+      VitrineIngestModule,
+      VitrineProvisionamentoModule,
+      VitrinePedidosEmailModule,
+    ])
   })
 
   it("resposta agregada tem exatamente as 5 coleções + o gate isaVendasAgenteId", async () => {

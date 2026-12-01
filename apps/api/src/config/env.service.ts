@@ -279,6 +279,22 @@ export class EnvService {
   }
 
   /**
+   * Gate dos e-mails de pedido da Vitrine IA (tarefa 1158): confirmação
+   * pós-criação + notificação por mudança de status real. DEFAULT OFF —
+   * com o env ausente/false o serviço não instancia transporte nem faz
+   * nenhuma chamada de rede (disparo = no-op). Para ativar: `true` +
+   * `SMTP_HOST`/`SMTP_USER`/`SMTP_PASSWORD` configurados (mesmos envs do
+   * SMTP global — o envio reusa a conta `isa@globaltecnologia.net`).
+   * Aceita `1`/`true` (case-insensitive); qualquer outro valor = off.
+   */
+  get vitrineEmailPedidosEnabled(): boolean {
+    const bruto = this.config.get<string>("VITRINE_EMAIL_PEDIDOS_ENABLED")
+    if (bruto == null) return false
+    const normalizado = bruto.trim().toLowerCase()
+    return normalizado === "true" || normalizado === "1"
+  }
+
+  /**
    * Id do agente de vendas publicado para o widget ISA da vitrine (fase 2 —
    * macro #10, posição 11/11 — subtarefa 2; REQ-F-012/REQ-F-014). Gate de
    * fase (RF-22: sem default literal de agente no código — o valor vem só do

@@ -73,6 +73,7 @@ import {
 import { VitrinePublicaService, ehSlugDeTeste } from "./vitrine-publica.service"
 import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
 import { VitrineProvisionamentoWorker } from "../vitrine-provisionamento/provisionamento.worker"
+import { VitrinePedidosEmailService } from "./vitrine-pedidos-email.service"
 import { VITRINE_MAX_ARQUIVOS_POR_PEDIDO } from "./vitrine-pedidos.constantes"
 
 /**
@@ -206,6 +207,12 @@ export class VitrinePedidosService {
     @Optional()
     @Inject(VitrineProvisionamentoWorker)
     private readonly provisionamento?: VitrineProvisionamentoWorker,
+    // E-mails de pedido (tarefa 1158) — @Optional mantém a construção em
+    // 3/4/5 args dos specs anteriores; em runtime o provider vem do
+    // VitrinePedidosEmailModule importado pelo VitrinePublicaModule.
+    @Optional()
+    @Inject(VitrinePedidosEmailService)
+    private readonly emails?: VitrinePedidosEmailService,
   ) {}
 
   // ==========================================================================
@@ -254,7 +261,11 @@ export class VitrinePedidosService {
     const db = await this.vitrine.obterDbProjeto()
     const plano = (
       await db
-        .select({ id: planosTable.id })
+        .select({
+          id: planosTable.id,
+          nome: planosTable.nome,
+          planoProdutoSlug: planosTable.planoProdutoSlug,
+        })
         .from(planosTable)
         .where(and(eq(planosTable.nome, dados.plano), eq(planosTable.ativo, true)))
         .limit(1)
@@ -345,6 +356,36 @@ export class VitrinePedidosService {
       await this.removerArquivos(caminhosEscritos)
       throw erro
     }
+
+    // 9) E-mail de confirmação (tarefa 1158 — R1/R3): APENAS após o commit
+    //    (pedido criado é 1 e-mail por criação), fire-and-forget — o
+    //    serviço nunca lança e o contrato strict da resposta é inalterado.
+    //    O resumo monetário vem do pricing single-source
+    //    (plano_produto_slug → core.planos_produto), nunca da tabela do
+    //    projeto; vínculo ausente/inativo → resumo sem valor (o pedido
+    //    continua criável; a cobrança no checkout segue as regras próprias).
+    const precoConfirmacao = await this.precoDoPlanoParaEmail(
+      typeof plano.planoProdutoSlug === "string" && plano.planoProdutoSlug !== ""
+        ? plano.planoProdutoSlug
+        : null,
+    )
+    void this.emails?.enviarConfirmacao({
+      nomeContato: dados.nomeContato,
+      email: dados.email,
+      planoNome: String(plano.nome),
+      ciclo: dados.ciclo,
+      precoMensal: precoConfirmacao?.precoMensal ?? 0,
+      precoSetup: precoConfirmacao?.precoSetup ?? null,
+      telefone: dados.telefone,
+      informacoesNegocio: dados.informacoesNegocio ?? null,
+      token: tokenAcompanhamento,
+      baseWeb: this.env.vitrineWebBaseUrl,
+    })
+      .catch((erro) =>
+        this.logger.error(
+          `E-mail de confirmação do pedido falhou (sem efeito no fluxo): ${erro instanceof Error ? erro.name : "erro"}`,
+        ),
+      )
 
     // Barreira final: a resposta SÓ sai no contrato strict (token +
     // confirmação — nada de id interno).
@@ -619,12 +660,18 @@ export class VitrinePedidosService {
     }
 
     // Transição condicional por status: corrida não avança/regride; se já
-    // estava aguardando_pagamento, só o id da preferência é atualizado.
+    //    estava aguardando_pagamento, só o id da preferência é atualizado.
+    //    E-mail de 'aguardando pagamento' (tarefa 1158) SOMENTE quando o
+    //    UPDATE de fato moveu criado→aguardando_pagamento (affectedRows=1);
+    //    checkout repetido em pedido já aguardando NÃO reenvia (R2).
+    let movidoParaAguardando = false
     if (statusAtual === "criado") {
-      await db
+      const [resultadoAguardando] = await db
         .update(pedidos)
         .set({ status: "aguardando_pagamento", pagamentoId: subscriptionId })
         .where(and(eq(pedidos.tokenAcompanhamento, token), eq(pedidos.status, "criado")))
+      movidoParaAguardando =
+        Number((resultadoAguardando as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0
     } else {
       await db
         .update(pedidos)
@@ -633,6 +680,23 @@ export class VitrinePedidosService {
           and(
             eq(pedidos.tokenAcompanhamento, token),
             eq(pedidos.status, "aguardando_pagamento"),
+          ),
+        )
+    }
+
+    if (movidoParaAguardando) {
+      void this.emails
+        ?.enviarMudancaStatus({
+          nomeContato: linha.nomeContato,
+          email: linha.email,
+          planoNome: await this.planoNomeParaEmail(pedidoId),
+          novoStatus: "aguardando_pagamento",
+          token,
+          baseWeb: this.env.vitrineWebBaseUrl,
+        })
+        .catch((erro) =>
+          this.logger.error(
+            `E-mail de aguardando pagamento do pedido ${pedidoId} falhou (sem efeito no fluxo): ${erro instanceof Error ? erro.name : "erro"}`,
           ),
         )
     }
@@ -714,6 +778,17 @@ export class VitrinePedidosService {
     const alterado = await this.marcarPedidoPago(pedidoId, payment.id || dataId)
     if (alterado) {
       this.logger.log(`Pedido ${pedidoId} movido para 'pago' via webhook`)
+      // E-mail de 'pagamento confirmado' (tarefa 1158 — R2): SOMENTE na
+      // primeira transição (o UPDATE condicional já garante 1 e-mail mesmo
+      // com webhook duplicado; redelivery cai em duplicate). Dados do
+      // cliente (nome/e-mail/token) lidos do banco APENAS aqui; fire-and-
+      // forget — o webhook responde 200 imediato e o serviço nunca lança (R3).
+      void this.enviarEmailPagamento(pedidoId)
+        .catch((erro) =>
+          this.logger.error(
+            `E-mail de pagamento do pedido ${pedidoId} falhou (sem efeito no fluxo): ${erro instanceof Error ? erro.name : "erro"}`,
+          ),
+        )
       // Ingest de conhecimento (macro #10, posição 6/11): SOMENTE na primeira
       // transição (redelivery cai em duplicate e não re-dispara). Fire-and-
       // forget: o webhook responde 200 imediato — extração lenta ou falha de
@@ -741,6 +816,80 @@ export class VitrinePedidosService {
       return { received: true }
     }
     return { received: true, duplicate: true }
+  }
+
+  /**
+   * E-mail de 'pagamento confirmado' (tarefa 1158): carrega os dados do
+   * cliente (nome/e-mail/token/plano) e dispara a notificação. Nunca lança
+   * (R3) — qualquer falha de leitura/disparo termina em log. Chamado só no
+   * caminho de transição real (affectedRows=1).
+   */
+  private async enviarEmailPagamento(pedidoId: number): Promise<void> {
+    const db = await this.vitrine.obterDbProjeto()
+    const linha = (
+      await db
+        .select({
+          nomeContato: pedidos.nomeContato,
+          email: pedidos.email,
+          tokenAcompanhamento: pedidos.tokenAcompanhamento,
+          planoNome: planosTable.nome,
+        })
+        .from(pedidos)
+        .innerJoin(planosTable, eq(planosTable.id, pedidos.planoId))
+        .where(eq(pedidos.id, pedidoId))
+        .limit(1)
+    ).at(0)
+    if (!linha) return
+    await this.emails?.enviarMudancaStatus({
+      nomeContato: String(linha.nomeContato),
+      email: String(linha.email),
+      planoNome: String(linha.planoNome),
+      novoStatus: "pago",
+      token: String(linha.tokenAcompanhamento),
+      baseWeb: this.env.vitrineWebBaseUrl,
+    })
+  }
+
+  /** Nome do plano do pedido (para o resumo dos e-mails de status). */
+  private async planoNomeParaEmail(pedidoId: number): Promise<string> {
+    try {
+      const db = await this.vitrine.obterDbProjeto()
+      const linha = (
+        await db
+          .select({ planoNome: planosTable.nome })
+          .from(pedidos)
+          .innerJoin(planosTable, eq(planosTable.id, pedidos.planoId))
+          .where(eq(pedidos.id, pedidoId))
+          .limit(1)
+      ).at(0)
+      return linha ? String(linha.planoNome) : ""
+    } catch {
+      return ""
+    }
+  }
+
+  /**
+   * Preço do plano para o resumo do e-mail de confirmação (tarefa 1158):
+   * pricing single-source (`plano_produto_slug` → `core.planos_produto`,
+   * mesmo lookup do card público). Slug de teste/ausente/inativo → null
+   * (resumo sem valor — o pedido continua criável; a cobrança no checkout
+   * segue as regras próprias).
+   */
+  private async precoDoPlanoParaEmail(
+    slug: string | null,
+  ): Promise<{ precoMensal: number; precoSetup: number | null } | null> {
+    if (slug === null || ehSlugDeTeste(slug)) return null
+    try {
+      const mapa = await this.vitrine.obterPrecosPlanosProduto([slug])
+      const preco = mapa.get(slug)
+      if (preco == null || !preco.ativo || !Number.isFinite(preco.precoCentavos)) return null
+      return {
+        precoMensal: preco.precoCentavos / 100,
+        precoSetup: preco.setupCentavos == null ? null : preco.setupCentavos / 100,
+      }
+    } catch {
+      return null
+    }
   }
 
   /**
