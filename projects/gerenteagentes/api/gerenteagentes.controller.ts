@@ -71,10 +71,10 @@ export class GerenteAgentesController {
     },
   ) {
     return this.service.criarFuncionalidade(projeto, {
-      projectSlug: body?.projectSlug,
-      slug: body?.slug,
-      nome: body?.nome,
-      descricao: body?.descricao,
+      projectSlug: body?.projectSlug ?? '',
+      slug: body?.slug ?? '',
+      nome: body?.nome ?? '',
+      descricao: body?.descricao ?? null,
       baseBranch: body?.baseBranch,
     });
   }
@@ -142,7 +142,8 @@ export class GerenteAgentesController {
     @CurrentUser() usuario?: UsuarioAutenticado,
   ) {
     return this.service.toggleDeployAutorizado(projeto, id, {
-      autorizadoPor: body?.autorizadoPor ?? usuario?.email ?? usuario?.username,
+      autorizadoPor:
+        body?.autorizadoPor ?? (usuario?.email || usuario?.username) ?? undefined,
     });
   }
 
