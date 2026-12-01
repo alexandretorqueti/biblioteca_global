@@ -20,6 +20,7 @@
 import {
   bigint,
   boolean,
+  char,
   datetime,
   int,
   json,
@@ -388,6 +389,10 @@ export const tarefas = mysqlTable("tarefas", {
   // status derivado da tarefa.
   pausedAt: timestamp("paused_at"),
   bootRetryCount: int("boot_retry_count").notNull().default(0),
+  // Vínculo opcional com a funcionalidade (GF1; NULL = fluxo atual/lote
+  // oportunista). A FK física é criada na migration (tabela funcionalidades
+  // declarada depois neste arquivo — mesmo padrão de tarefas.depends_on_task_id).
+  funcionalidadeId: bigint("funcionalidade_id", { mode: "number", unsigned: true }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at")
     .notNull()
@@ -1040,6 +1045,9 @@ export const bloqueios = mysqlTable("bloqueios", {
   // Bloqueio por subtarefa (migração §4.13): opcional quando o bloqueio é da tarefa.
   subtarefaId: bigint("subtarefa_id", { mode: "number", unsigned: true })
     .references(() => subtarefas.id, { onDelete: "cascade" }),
+  // Vínculo opcional com a funcionalidade (GF1; NULL = bloqueio sem bloco).
+  // A FK física é criada na migration (mesmo padrão de tarefas.funcionalidade_id).
+  funcionalidadeId: bigint("funcionalidade_id", { mode: "number", unsigned: true }),
   blockReason: text("block_reason"),
   blockCommand: text("block_command"),
   blockExitCode: int("block_exit_code"),
@@ -1076,6 +1084,48 @@ export const promotionConflictAnalyses = mysqlTable("promotion_conflict_analyses
   fingerprintUq: uniqueIndex("promotion_conflict_analyses_fingerprint_uq").on(table.fingerprint),
   taskStatusIdx: index("promotion_conflict_analyses_task_status_idx").on(table.tarefaId, table.status),
 }))
+
+/** Entidade Funcionalidade (GF1, fase 0): agrupador de tarefas por bloco de
+ * deploy com branch própria `feat/<slug>`. Doc canônico:
+ * docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md §4 (commit b4696581).
+ * Colunas funcionalidade_id NULL em tarefas/bloqueios referenciam esta tabela
+ * (onDelete: set null); deploy_requests recebe a coluna em uma fase posterior
+ * do GF. */
+export const funcionalidades = mysqlTable(
+  "funcionalidades",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    projectSlug: varchar("project_slug", { length: 100 }).notNull(),
+    // Nome curto que forma a branch feat/<slug>.
+    slug: varchar("slug", { length: 120 }).notNull(),
+    nome: varchar("nome", { length: 200 }).notNull(),
+    descricao: text("descricao"),
+    baseBranch: varchar("base_branch", { length: 200 })
+      .notNull()
+      .default("base-desenvolvimento"),
+    // em_andamento | concluida (conflito não é status — é sync_state).
+    status: varchar("status", { length: 20 }).notNull().default("em_andamento"),
+    // ok | conflict (invariante da varredura D12).
+    syncState: varchar("sync_state", { length: 20 }).notNull().default("ok"),
+    lastSyncedBaseSha: char("last_synced_base_sha", { length: 40 }),
+    // Decisão humana (só Alexandre, D10); validada pelo motor (GF10).
+    deployAutorizado: boolean("deploy_autorizado").notNull().default(false),
+    autorizadoPor: varchar("autorizado_por", { length: 100 }),
+    autorizadoEm: timestamp("autorizado_em"),
+    // §7 (fase futura, já provisionada no desenho).
+    ambienteTesteUrl: varchar("ambiente_teste_url", { length: 300 }),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at")
+      .notNull()
+      .defaultNow()
+      .onUpdateNow(),
+  },
+  (table) => ({
+    projetoSlugUq: uniqueIndex("uq_projeto_slug").on(table.projectSlug, table.slug),
+  }),
+)
 
 // ============================================================================
 // ANNOTATIONS (metadata de formulário)
