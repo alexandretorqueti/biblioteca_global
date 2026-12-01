@@ -19,6 +19,7 @@ import { TransbordoService } from "../transbordo/transbordo.service"
 import { ehRespostaInvalida } from "./helpdesk.bridge"
 import {
   extrairContratoTarefa,
+  TEXTO_FALHA_TAREFA_DRAFT,
   textoConfirmacaoTarefa,
   textoReutilizacaoTarefa,
   normalizarTituloTarefa,
@@ -329,23 +330,25 @@ export class HelpDeskService {
     }
 
     // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
-    // persistida inalterada (sem o bloco) e o usuário não perde o texto.
+    // persistida com um SUFIXO explícito de falha (TEXTO_FALHA_TAREFA_DRAFT)
+    // — nunca em silêncio — e o usuário não perde o texto.
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
+    let falhaTarefaDraft = false
     if (contrato) {
       const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
       if (!resultado) {
-        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida sem confirmação (sessao=${input.sessaoId})`)
+        falhaTarefaDraft = true
+        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
       } else {
         tarefa = resultado.tarefa
         textoConfirmacao = resultado.textoConfirmacao
       }
     }
+    const sufixo = falhaTarefaDraft ? TEXTO_FALHA_TAREFA_DRAFT : textoConfirmacao
     const textoFinal = reprocessada
-      ? `${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}${textoConfirmacao ? `\n\n${textoConfirmacao}` : ""}`
-      : tarefa
-        ? `${textoVisivel}\n\n${textoConfirmacao}`
-        : textoVisivel
+      ? `${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}${sufixo ? `\n\n${sufixo}` : ""}`
+      : `${textoVisivel}${sufixo ? `\n\n${sufixo}` : ""}`
     const resposta = textoFinal.length > 10_000 ? textoFinal.slice(0, 10_000) : textoFinal
 
     const agentMessage = await db
