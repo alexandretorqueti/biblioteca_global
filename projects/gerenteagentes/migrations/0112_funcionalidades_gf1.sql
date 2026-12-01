@@ -10,11 +10,11 @@
 --    funcionalidade criada).
 --
 -- Rollback (down):
+--   ALTER TABLE `deploy_requests` DROP FOREIGN KEY `fk_deploy_requests_funcionalidade`, DROP COLUMN `funcionalidade_id`;
 --   ALTER TABLE `bloqueios` DROP FOREIGN KEY `fk_bloqueios_funcionalidade`, DROP COLUMN `funcionalidade_id`;
 --   ALTER TABLE `tarefas` DROP FOREIGN KEY `fk_tarefas_funcionalidade`, DROP COLUMN `funcionalidade_id`;
 --   DROP TABLE `funcionalidades`;
--- (aditivo: nenhuma coluna existente de outra tabela é alterada; deploy_requests
---  ganha funcionalidade_id em uma fase posterior do GF)
+-- (aditivo: nenhuma coluna existente de outra tabela é alterada)
 CREATE TABLE `funcionalidades` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `project_slug` varchar(100) NOT NULL,
@@ -42,3 +42,7 @@ ALTER TABLE `tarefas`
 ALTER TABLE `bloqueios`
   ADD COLUMN `funcionalidade_id` bigint unsigned NULL AFTER `subtarefa_id`,
   ADD CONSTRAINT `fk_bloqueios_funcionalidade` FOREIGN KEY (`funcionalidade_id`) REFERENCES `funcionalidades` (`id`) ON DELETE SET NULL;
+--> statement-breakpoint
+ALTER TABLE `deploy_requests`
+  ADD COLUMN `funcionalidade_id` bigint unsigned NULL,
+  ADD CONSTRAINT `fk_deploy_requests_funcionalidade` FOREIGN KEY (`funcionalidade_id`) REFERENCES `funcionalidades` (`id`) ON DELETE SET NULL;

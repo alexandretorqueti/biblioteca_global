@@ -449,6 +449,9 @@ export const deployRequests = mysqlTable("deploy_requests", {
     .notNull()
     .default("pending"),
   batchId: varchar("batch_id", { length: 100 }),
+  // Vínculo opcional com a funcionalidade (GF1; NULL = lote oportunista).
+  // A FK física é criada na migration (mesmo padrão de tarefas/bloqueios.funcionalidade_id).
+  funcionalidadeId: bigint("funcionalidade_id", { mode: "number", unsigned: true }),
   lastError: text("last_error"),
   requestedAt: timestamp("requested_at").notNull().defaultNow(),
   startedAt: timestamp("started_at"),
