@@ -34,6 +34,7 @@ import { AuthModule } from "../auth/auth.module"
 import type { BillingAlertSender } from "../billing/billing-reconciler"
 import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrinePersonalidadeModule } from "../vitrine-personalidade/vitrine-personalidade.module"
+import { VitrinePedidosEmailModule } from "../vitrine-publica/vitrine-pedidos-email.module"
 import { VitrinePublicaService } from "../vitrine-publica/vitrine-publica.service"
 import { VitrineAlertasController } from "./vitrine-alertas.controller"
 import { VitrineAlertasService } from "./vitrine-alertas.service"
@@ -48,7 +49,7 @@ import {
 } from "./provisionamento.worker"
 
 @Module({
-  imports: [EnvModule, AuthModule, VitrineIngestModule, VitrinePersonalidadeModule],
+  imports: [EnvModule, AuthModule, VitrineIngestModule, VitrinePersonalidadeModule, VitrinePedidosEmailModule],
   controllers: [VitrineAlertasController],
   providers: [
     VitrineProvisionamentoService,

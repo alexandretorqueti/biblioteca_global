@@ -34,6 +34,7 @@ import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-g
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
+import { VitrinePedidosEmailModule } from "./modules/vitrine-publica/vitrine-pedidos-email.module"
 import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitrine-personalidade.module"
 import { VitrineIngestModule } from "./modules/vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "./modules/vitrine-provisionamento/vitrine-provisionamento.module"
@@ -59,6 +60,10 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // sem rotas, ordem irrelevante no stack; o worker (subtarefa 2) injeta
     // o VitrineProvisionamentoService.
     VitrineProvisionamentoModule,
+    // E-mails de pedido da vitrine (tarefa 1158): sem rotas, ordem
+    // irrelevante no stack; VitrinePublicaModule e VitrineProvisionamentoModule
+    // importam este módulo nos pontos de escrita de status.
+    VitrinePedidosEmailModule,
     // Canal WhatsApp da vitrine (macro #10, posição 8/11): registra rotas
     // públicas sob `vitrine/pedidos/:token/whatsapp*` — ANTES do CrudModule
     // (mesma lição de ordem do VitrinePublicaModule: rotas estáticas sob

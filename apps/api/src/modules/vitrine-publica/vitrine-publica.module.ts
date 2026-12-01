@@ -35,12 +35,13 @@ import { Module } from "@nestjs/common"
 import { BillingModule } from "../billing/billing.module"
 import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento/vitrine-provisionamento.module"
+import { VitrinePedidosEmailModule } from "./vitrine-pedidos-email.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VitrinePedidosService } from "./vitrine-pedidos.service"
 
 @Module({
-  imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule],
+  imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
   controllers: [VitrinePublicaController],
   providers: [VitrinePublicaService, VitrinePedidosService],
   exports: [VitrinePublicaService, VitrinePedidosService],

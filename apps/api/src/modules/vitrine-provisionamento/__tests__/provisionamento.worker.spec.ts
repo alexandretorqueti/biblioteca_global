@@ -55,6 +55,7 @@ import { VitrinePedidosService } from "../../vitrine-publica/vitrine-pedidos.ser
 import type { VitrineIngestService } from "../../vitrine-ingest/vitrine-ingest.service"
 import type { VitrinePersonalidadeService, GerarPersonalidadeEntrada } from "../../vitrine-personalidade/personalidade.service"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento.module"
+import type { VitrinePedidosEmailService } from "../../vitrine-publica/vitrine-pedidos-email.service"
 import { VitrineProvisionamentoService } from "../provisionamento.service"
 import { VitrineAlertasController } from "../vitrine-alertas.controller"
 import { VitrineAlertasService } from "../vitrine-alertas.service"
@@ -238,7 +239,7 @@ class WorkerDbFake {
       link_agente: null,
       script_embed: null,
       consentimento_lgpd: true,
-      token_acompanhamento: null,
+      token_acompanhamento: `${p.id.toString(16).padStart(64, "0").slice(0, 64)}`,
     })
   }
 
@@ -437,6 +438,9 @@ interface FakesWorker {
   gerarPersonalidade: ReturnType<typeof vi.fn<(entrada: GerarPersonalidadeEntrada) => Promise<PersonalidadeResponseV1>>>
   processarIngest: ReturnType<typeof vi.fn<(pedidoId: number) => Promise<void>>>
   enviarAlerta: ReturnType<typeof vi.fn<(texto: string) => Promise<void>>>
+  // E-mails de pedido (tarefa 1158 — subtarefa 2): spy de contagem do
+  // enviarMudancaStatus (1 e-mail por transição real; 'falha' nunca envia).
+  enviarMudancaStatus: ReturnType<typeof vi.fn<(entrada: unknown) => Promise<unknown>>>
   /**
    * Quantidade de linhas já persistidas em `alertas_falha` NO MOMENTO de cada
    * send — prova da ordem exigida: o worker grava o alerta ANTES de notificar
@@ -489,6 +493,8 @@ function montarWorker(opts: {
     alertasNoMomentoDoSend.push(db.linhas[NOME_ALERTAS]!.length)
     if (opts.alertaFalha) throw new Error("telegram indisponível")
   })
+  // E-mails de pedido (tarefa 1158 — subtarefa 2): spy de contagem sem rede.
+  const enviarMudancaStatus = vi.fn<(entrada: unknown) => Promise<unknown>>(async () => ({ enviado: true }))
 
   const env = {
     vitrineWebBaseUrl: "http://localhost:5174",
@@ -503,6 +509,7 @@ function montarWorker(opts: {
     { gerarPersonalidade: gerarPersonalidade } as unknown as VitrinePersonalidadeService,
     { processarPedido: processarIngest } as unknown as VitrineIngestService,
     { send: enviarAlerta } as unknown as BillingAlertSender,
+    { enviarConfirmacao: vi.fn(async () => ({ enviado: true })), enviarMudancaStatus } as unknown as VitrinePedidosEmailService,
     {
       intervalMs: opts.intervalMs ?? 1000,
       maxTentativas: opts.maxTentativas ?? 3,
@@ -518,6 +525,7 @@ function montarWorker(opts: {
     gerarPersonalidade,
     processarIngest,
     enviarAlerta,
+    enviarMudancaStatus,
     alertasNoMomentoDoSend,
     avancar: (ms: number) => {
       agora += ms
@@ -594,6 +602,17 @@ describe("VitrineProvisionamentoWorker — fluxo pago → entregue", () => {
       files: escrita.arquivos.map((a) => ({ name: a.nome, content: a.conteudo })),
     })
     expect(validacao.success).toBe(true)
+
+    // E-mails (tarefa 1158 — R2): exatamente 1 por transição REAL persistida
+    // (pago→provisionando e provisionando→entregue) — e 'falha' nunca envia.
+    await vi.waitFor(() => expect(f.enviarMudancaStatus).toHaveBeenCalledTimes(2))
+    const statusEnviados = f.enviarMudancaStatus.mock.calls.map((c) => (c[0] as { novoStatus: string }).novoStatus)
+    expect(statusEnviados).toEqual(["provisionando", "entregue"])
+    expect(f.enviarMudancaStatus.mock.calls[0]![0]).toMatchObject({
+      email: "contato10@exemplo.com.br",
+      novoStatus: "provisionando",
+    })
+    expect(typeof (f.enviarMudancaStatus.mock.calls[0]![0] as { token: string }).token).toBe("string")
   })
 
   it("persiste openclawAgenteId ANTES de escrever os arquivos (crash não duplica)", async () => {
@@ -721,6 +740,12 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
     // REQ-NF-002: a falha definitiva deixa registro PERSISTIDO antes do send —
     // no momento da notificação já havia exatamente 1 linha na tabela.
     expect(f.alertasNoMomentoDoSend).toEqual([1])
+
+    // E-mail (tarefa 1158): 'falha' NÃO gera e-mail ao cliente (decisão
+    // registrada — alerta interno via VitrineAlertas já existe). O e-mail de
+    // 'provisionando' saiu na transição real pago→provisionando do kick.
+    await vi.waitFor(() => expect(f.enviarMudancaStatus).toHaveBeenCalledTimes(1))
+    expect((f.enviarMudancaStatus.mock.calls[0]![0] as { novoStatus: string }).novoStatus).toBe("provisionando")
     const [linhaAlerta] = f.db.alertas(10)
     expect(linhaAlerta).toBeDefined()
     expect(linhaAlerta!.origem).toBe("provisionamento")
@@ -831,6 +856,7 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
       f.gerarPersonalidade as never,
       f.processarIngest as never,
       f.enviarAlerta as never,
+      { enviarConfirmacao: vi.fn(async () => ({ enviado: true })), enviarMudancaStatus: vi.fn(async () => ({ enviado: true })) } as unknown as VitrinePedidosEmailService,
       { intervalMs: 1000, maxTentativas: 3, batchSize: 25 },
     )
     await expect(worker.processarPedido(10)).resolves.toBeUndefined()
@@ -1032,6 +1058,7 @@ describe("VitrineProvisionamentoWorker — reconciliação", () => {
       null as unknown as VitrinePersonalidadeService,
       null as unknown as VitrineIngestService,
       null as unknown as BillingAlertSender,
+      null as unknown as VitrinePedidosEmailService,
       { intervalMs: 1000, maxTentativas: 3, batchSize: 25 },
     )
     await expect(worker.reconciliar()).resolves.toBeUndefined()

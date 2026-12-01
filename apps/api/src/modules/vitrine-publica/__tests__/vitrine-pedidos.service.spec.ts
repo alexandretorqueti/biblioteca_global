@@ -33,7 +33,7 @@
  * - controller: rotas @Public sem guard, sem listagem GET /vitrine/pedidos;
  * - módulo: pedidos registrados antes do CrudModule (rota estática vence).
  */
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { BadRequestException, NotFoundException, PayloadTooLargeException } from "@nestjs/common"
 import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -53,6 +53,8 @@ import { CrudModule } from "../../crud/crud.module"
 import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
 import type { EnvService } from "../../../config/env.service"
 import { VitrinePublicaModule } from "../vitrine-publica.module"
+import { VitrinePedidosEmailModule } from "../vitrine-pedidos-email.module"
+import type { VitrinePedidosEmailService } from "../vitrine-pedidos-email.service"
 import { BillingModule } from "../../billing/billing.module"
 import { VitrineIngestModule } from "../../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../../vitrine-provisionamento/vitrine-provisionamento.module"
@@ -321,11 +323,14 @@ function montarEnv(dir: string, maxBytes = 1024) {
   return {
     vitrineDocumentosDir: dir,
     vitrineUploadMaxBytes: maxBytes,
+    // base do link de acompanhamento nos e-mails (mesma do back_urls do checkout)
+    vitrineWebBaseUrl: "http://localhost:5174",
   } as unknown as EnvService
 }
 
 interface Harness {
   service: VitrinePedidosService
+  emails: { enviarConfirmacao: ReturnType<typeof vi.fn>; enviarMudancaStatus: ReturnType<typeof vi.fn> }
   api: DbFakeApi
   dir: string
   chamadasDbProjeto: { count: number }
@@ -340,7 +345,15 @@ async function montarHarness(opcoes?: { maxBytes?: number }): Promise<Harness> {
       chamadasDbProjeto.count += 1
       return api.db as never
     },
+    // pricing-ssot (resumo do e-mail de confirmação) — fixture sem
+    // core.planos_produto: mapa vazio ⇒ resumo sem valor (não quebra o fluxo).
+    obterPrecosPlanosProduto: async () =>
+      new Map<string, { precoCentavos: number; setupCentavos: number | null; moeda: string; ciclo: "monthly" | "yearly"; ativo: boolean }>(),
   } as unknown as VitrinePublicaService
+  const emailsStub = {
+    enviarConfirmacao: vi.fn(async () => ({ enviado: true })),
+    enviarMudancaStatus: vi.fn(async () => ({ enviado: true })),
+  }
   const service = new VitrinePedidosService(
     vitrine,
     montarEnv(dir, opcoes?.maxBytes),
@@ -353,8 +366,15 @@ async function montarHarness(opcoes?: { maxBytes?: number }): Promise<Harness> {
       getPayment: () => Promise.reject(new Error("stub: webhook não coberto aqui")),
       validateWebhookSignature: () => false,
     },
+    // E-mails (tarefa 1158 — subtarefa 2): spy de contagem sem rede (R3 —
+    // nunca lança; fire-and-forget no service). `emails` é o 6º arg
+    // (@Optional) do construtor do service; 4º/5º (ingest/worker) seguem
+    // ausentes porque este describe não exercita esses fluxos.
+    undefined,
+    undefined,
+    emailsStub as unknown as VitrinePedidosEmailService,
   )
-  return { service, api, dir, chamadasDbProjeto }
+  return { service, emails: emailsStub, api, dir, chamadasDbProjeto }
 }
 
 const DADOS_VALIDOS = {
@@ -447,7 +467,7 @@ describe("VitrinePedidosService.criar — pedido válido", () => {
     expect(resposta.tokenAcompanhamento).toMatch(/^[0-9a-f]{64}$/)
     expect(resposta.status).toBe("criado")
 
-    // Banco: exatamente 1 pedido com os campos server-side corretos.
+    // Banco: 1 pedido com os campos server-side corretos.
     expect(h.api.fixture.pedidos).toHaveLength(1)
     const pedido = h.api.fixture.pedidos[0]!
     expect(pedido.status).toBe("criado")
@@ -487,6 +507,15 @@ describe("VitrinePedidosService.criar — pedido válido", () => {
 
     // Transação única (pedido + documentos).
     expect(h.api.eventos.transacoes).toEqual([{ comitou: true }])
+
+    // R1: 1 e-mail de confirmação por criação, APENAS após o commit
+    // (fire-and-forget — o service não espera o envio).
+    await vi.waitFor(() => expect(h.emails.enviarConfirmacao).toHaveBeenCalledTimes(1))
+    const chamadaEmail = h.emails.enviarConfirmacao.mock.calls[0]![0]
+    expect(chamadaEmail.email).toBe("joao@navalhadeouro.com.br")
+    expect(chamadaEmail.planoNome).toBe("Pro")
+    expect(chamadaEmail.token).toBe(resposta.tokenAcompanhamento)
+    expect(chamadaEmail.baseWeb).toBe("http://localhost:5174")
   })
 
   it("sem arquivos e sem textoLivre: pedido criado com zero documentos", async () => {
@@ -845,7 +874,7 @@ describe("VitrinePublicaController — rotas públicas de pedido", () => {
     // conhecimento — macro #10 6/11; direção única, sem ciclo) e
     // VitrineProvisionamentoModule (kick do worker de provisionamento —
     // macro #10 7/11; direção única, sem ciclo).
-    expect(imports).toEqual([BillingModule, VitrineIngestModule, VitrineProvisionamentoModule])
+    expect(imports).toEqual([BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule])
   })
 
   it("garante contra falha de escrita: resposta de criação não vaza caminho físico", async () => {

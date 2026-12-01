@@ -124,6 +124,7 @@ import {
 import type { ArquivosContexto, CriarAgenteRequest } from "../../vitrine-provisionamento/provisionamento.contratos"
 import { VitrineProvisionamentoService } from "../../vitrine-provisionamento/provisionamento.service"
 import { VitrineProvisionamentoWorker } from "../../vitrine-provisionamento/provisionamento.worker"
+import { VitrinePedidosEmailService } from "../vitrine-pedidos-email.service"
 
 const hasMysql = Boolean(process.env.MYSQL_HOST)
 
@@ -465,6 +466,13 @@ describe.skipIf(!hasMysql)(
         .useValue(transporteProibidoIntegracoes)
         .overrideProvider(WHATSAPP_VITRINE_TRANSPORTE)
         .useValue(transporteProibidoWhatsapp)
+        // E-mails de pedido (tarefa 1158): transporte mockado — zero rede no
+        // ambiente funcional; contagem por spy (1 e-mail por evento de escrita).
+        .overrideProvider(VitrinePedidosEmailService)
+        .useValue({
+          enviarConfirmacao: vi.fn(async () => ({ enviado: true })),
+          enviarMudancaStatus: vi.fn(async () => ({ enviado: true })),
+        })
         // O worker do APP vira capturador de kick (sem onModuleInit → nenhum
         // timer toca a fila real do ambiente compartilhado). A suíte dirige um
         // worker real por instância própria com relógio falso.
@@ -524,6 +532,9 @@ describe.skipIf(!hasMysql)(
         app.get(VitrinePersonalidadeService, { strict: false }),
         app.get(VitrineIngestService, { strict: false }),
         { send: async (texto: string) => { alertasEnviados.push(texto) } },
+        // E-mails de pedido (tarefa 1158 — subtarefa 2): serviço mockado do
+        // app (overrideProvider sem rede) entra como 7º arg — antes do options.
+        app.get(VitrinePedidosEmailService, { strict: false }),
         {
           intervalMs: INTERVALO_WORKER_MS,
           maxTentativas: MAX_TENTATIVAS,

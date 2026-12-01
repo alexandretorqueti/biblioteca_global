@@ -28,7 +28,7 @@
  *   textoExtraido, pagamentoId, linkAgente, scriptEmbed, planoId);
  * - NÃO existe listagem pública (GET /api/vitrine/pedidos não é 200).
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { Test } from "@nestjs/testing"
 import type { INestApplication } from "@nestjs/common"
 import request from "supertest"
@@ -55,6 +55,7 @@ import {
   type ProjetoDb,
 } from "../../crud/project-db.factory"
 import { SLUG_VITRINE_IA } from "../../crud/escopo/vitrine-ia.escopo"
+import { VitrinePedidosEmailService } from "../vitrine-pedidos-email.service"
 
 const hasMysql = Boolean(process.env.MYSQL_HOST)
 
@@ -115,7 +116,15 @@ describe.skipIf(!hasMysql)(
     let planoProId: number
 
     beforeAll(async () => {
-      const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile()
+      const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+        // E-mails de pedido (tarefa 1158): mock sem rede (gate env off nos
+        // specs funcionais; 1 e-mail por evento de escrita — spy de contagem).
+        .overrideProvider(VitrinePedidosEmailService)
+        .useValue({
+          enviarConfirmacao: vi.fn(async () => ({ enviado: true })),
+          enviarMudancaStatus: vi.fn(async () => ({ enviado: true })),
+        })
+        .compile()
       app = moduleRef.createNestApplication()
       configureApp(app)
       await app.init()

@@ -49,6 +49,7 @@ import type {
 import { VitrinePublicaController } from "../vitrine-publica.controller"
 import type { VitrinePublicaService } from "../vitrine-publica.service"
 import { VitrinePedidosService } from "../vitrine-pedidos.service"
+import type { VitrinePedidosEmailService } from "../vitrine-pedidos-email.service"
 
 type Registro = Record<string, unknown>
 
@@ -328,8 +329,21 @@ function montar(db: DbFake, gateway: GatewayStub) {
     },
   } as unknown as VitrinePublicaService
   const env = { vitrineWebBaseUrl: BASE_URL_WEB } as unknown as EnvService
-  const service = new VitrinePedidosService(vitrine, env, gateway)
-  return { service, chamadasObterDb: () => chamadasObterDb }
+  // E-mails (tarefa 1158): vi.fn nos métodos do serviço — spy de contagem
+  // sem rede; o service recebe `emails` como 6º arg (posição @Optional).
+  const emails = {
+    enviarConfirmacao: vi.fn(async () => ({ enviado: true })),
+    enviarMudancaStatus: vi.fn(async () => ({ enviado: true })),
+  }
+  const service = new VitrinePedidosService(
+    vitrine,
+    env,
+    gateway,
+    undefined,
+    undefined,
+    emails as unknown as VitrinePedidosEmailService,
+  )
+  return { service, emails, chamadasObterDb: () => chamadasObterDb }
 }
 
 function pedidoBase(overrides: Registro): Registro {
@@ -389,6 +403,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
   let db: DbFake
   let gateway: GatewayStub
   let service: VitrinePedidosService
+  let emails: { enviarConfirmacao: ReturnType<typeof vi.fn>; enviarMudancaStatus: ReturnType<typeof vi.fn> }
   let chamadasDb: () => number
 
   beforeEach(() => {
@@ -402,6 +417,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
     gateway = new GatewayStub()
     const h = montar(db, gateway)
     service = h.service
+    emails = h.emails
     chamadasDb = h.chamadasObterDb
   })
 
@@ -445,11 +461,27 @@ describe("VitrinePedidosService.criarCheckout", () => {
     await service.criarCheckout(tokenC)
     expect(gateway.createSubscriptionCalls[0]!.amountInCents).toBe(14990) // (50 + 99.90) × 100
 
+    // R1/R2: 1 e-mail de 'aguardando pagamento' por transição REAL de status
+    await vi.waitFor(() => expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(1))
+    expect(emails.enviarMudancaStatus.mock.calls[0]![0]).toMatchObject({
+      email: "joao@exemplo.com.br",
+      novoStatus: "aguardando_pagamento",
+      token: tokenC,
+    })
+
     db.seedPedido(
       pedidoBase({ id: 103, plano_id: 11, ciclo: "anual", token_acompanhamento: tokenD }),
     )
     await service.criarCheckout(tokenD)
     expect(gateway.createSubscriptionCalls[1]!.amountInCents).toBe(124880) // (50 + 99.90×12) × 100
+  })
+
+  it("checkout repetido em pedido já aguardando_pagamento NÃO reenvia e-mail (idempotência a clique)", async () => {
+    db.seedPedido(pedidoBase({ id: 104, status: "aguardando_pagamento", pagamento_id: "p0", token_acompanhamento: tokenE }))
+    await service.criarCheckout(tokenE)
+    await service.criarCheckout(tokenE)
+    await vi.waitFor(() => expect(gateway.createSubscriptionCalls).toHaveLength(2))
+    expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(0)
   })
 
   it("re-checkout em aguardando_pagamento mantém o status e atualiza o id da preferência", async () => {
@@ -573,6 +605,7 @@ describe("VitrinePedidosService.receberWebhook", () => {
   let db: DbFake
   let gateway: GatewayStub
   let service: VitrinePedidosService
+  let emails: { enviarConfirmacao: ReturnType<typeof vi.fn>; enviarMudancaStatus: ReturnType<typeof vi.fn> }
 
   beforeEach(() => {
     db = new DbFake()
@@ -582,6 +615,7 @@ describe("VitrinePedidosService.receberWebhook", () => {
     gateway.pagamentoExternalReference = "vitrine-pedido:200"
     const h = montar(db, gateway)
     service = h.service
+    emails = h.emails
   })
 
   function seedAguardando(id = 200) {
@@ -653,9 +687,26 @@ describe("VitrinePedidosService.receberWebhook", () => {
     const segunda = await service.receberWebhook(payload, rawBody, "sig-valida")
     expect(segunda).toEqual({ received: true, duplicate: true })
 
+    // R2: o e-mail de 'pago' sai UMA vez — redelivery não re-dispara
+    await vi.waitFor(() => expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(1))
+
     const linha = db.linhaDe(tokenA)!
     expect(linha.status).toBe("pago")
     expect(linha.pagamento_id).toBe("pay-500") // unchanged by redelivery
+  })
+
+  it("aprovado → 1 e-mail de 'pago' na transição real (dados do banco, R2/R3)", async () => {
+    seedAguardando()
+    const { payload, rawBody } = webhookPayload()
+    await service.receberWebhook(payload, rawBody, "sig-valida", "req-1")
+    await vi.waitFor(() => expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(1))
+    expect(emails.enviarMudancaStatus.mock.calls[0]![0]).toMatchObject({
+      nomeContato: "João Silva",
+      email: "joao@exemplo.com.br",
+      novoStatus: "pago",
+      token: tokenA,
+    })
+    expect(emails.enviarMudancaStatus.mock.calls[0]![0].planoNome).toBe("Plano 10")
   })
 
   it("pedido 'pago' não regride (evento aprovado posterior mantém pago/pagamento_id)", async () => {

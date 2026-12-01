@@ -55,7 +55,7 @@
  * processo. O worker de provisionamento é neutralizado para não interferir
  * com a fila real do ambiente durante a suíte.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { Test } from "@nestjs/testing"
 import type { INestApplication } from "@nestjs/common"
 import request from "supertest"
@@ -104,6 +104,7 @@ import {
 } from "../../vitrine-whatsapp/whatsapp.tipos"
 import { VitrineProvisionamentoService } from "../../vitrine-provisionamento/provisionamento.service"
 import { VitrineProvisionamentoWorker } from "../../vitrine-provisionamento/provisionamento.worker"
+import { VitrinePedidosEmailService } from "../vitrine-pedidos-email.service"
 import type { EnvService } from "../../../config/env.service"
 
 const hasMysql = Boolean(process.env.MYSQL_HOST)
@@ -290,6 +291,13 @@ describe.skipIf(!hasMysql)(
         // contra a fila de outros testes do ambiente compartilhado.
         .overrideProvider(VitrineProvisionamentoWorker)
         .useValue({})
+        // E-mails de pedido (tarefa 1158): mock sem rede (gate env off nos
+        // specs funcionais; 1 e-mail por evento de escrita — spy de contagem).
+        .overrideProvider(VitrinePedidosEmailService)
+        .useValue({
+          enviarConfirmacao: vi.fn(async () => ({ enviado: true })),
+          enviarMudancaStatus: vi.fn(async () => ({ enviado: true })),
+        })
         .compile()
       app = moduleRef.createNestApplication()
       configureApp(app)
