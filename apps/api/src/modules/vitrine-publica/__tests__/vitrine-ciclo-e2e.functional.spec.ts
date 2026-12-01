@@ -34,7 +34,12 @@
  *    e anonimização em cascata (pedido/documentos/agente + remoção dos
  *    entregáveis);
  * 6. acesso cruzado: token do pedido B jamais alcança dados do A (404 para
- *    tokens bem-formados não emitidos em acompanhar/checkout/LGPD).
+ *    tokens bem-formados não emitidos em acompanhar/checkout/LGPD);
+ * 7. e-mails de pedido (tarefa 1158 — subtarefa 3): contagem exata por spy no
+ *    serviço de e-mail ao longo do ciclo inteiro — criação→1 confirmação, 1
+ *    notificação por transição REAL de status (aguardando_pagamento, pago,
+ *    provisionando, entregue), ZERO em webhook duplicado, em N leituras de
+ *    acompanhamento e na transição para 'falha' (nunca e-mail ao cliente).
  *
  * Execução ad-hoc (a partir da RAIZ do worktree autorizado):
  *   set -a; source /data/workspace/projects/codigofonte/biblioteca-global/.env; set +a
@@ -211,6 +216,29 @@ describe.skipIf(!hasMysql)(
     const pagamentosStub = new Map<string, BillingPayment>()
     const subscriptionsCriadas: BillingSubscriptionInput[] = []
     const kicksWorker: number[] = []
+    // E-mails de pedido (tarefa 1158 — subtarefa 3): spy de contagem do ciclo
+    // completo. O serviço real é substituído por este mock (zero SMTP), mas os
+    // PONTOS de disparo são os reais (criar/checkout/webhook/worker) — a
+    // contagem prova 1 e-mail por evento de escrita e 0 em leituras/repetições.
+    // Sem clearMocks no vitest: contagens são cumulativas na ordem dos testes,
+    // e cada checkpoint afirma o total exato esperado até ali.
+    const emailsSpy = {
+      enviarConfirmacao: vi
+        .fn<(dados: DisparoEmailFake) => Promise<{ enviado: boolean }>>()
+        .mockResolvedValue({ enviado: true }),
+      enviarMudancaStatus: vi
+        .fn<(dados: DisparoEmailFake) => Promise<{ enviado: boolean }>>()
+        .mockResolvedValue({ enviado: true }),
+    }
+    type DisparoEmailFake = {
+      email: string
+      token: string
+      nomeContato?: string
+      planoNome?: string
+      novoStatus?: string
+    }
+    const statusEmails = () =>
+      emailsSpy.enviarMudancaStatus.mock.calls.map((c) => `${c[0].email}|${c[0].novoStatus}`)
     const alertasEnviados: string[] = []
     const linhasLog: string[] = []
     const consoleState = {
@@ -469,10 +497,7 @@ describe.skipIf(!hasMysql)(
         // E-mails de pedido (tarefa 1158): transporte mockado — zero rede no
         // ambiente funcional; contagem por spy (1 e-mail por evento de escrita).
         .overrideProvider(VitrinePedidosEmailService)
-        .useValue({
-          enviarConfirmacao: vi.fn(async () => ({ enviado: true })),
-          enviarMudancaStatus: vi.fn(async () => ({ enviado: true })),
-        })
+        .useValue(emailsSpy)
         // O worker do APP vira capturador de kick (sem onModuleInit → nenhum
         // timer toca a fila real do ambiente compartilhado). A suíte dirige um
         // worker real por instância própria com relógio falso.
@@ -636,6 +661,16 @@ describe.skipIf(!hasMysql)(
       expect(res.body).not.toHaveProperty("tokenAcompanhamento")
       expect(res.body).not.toHaveProperty("pagamentoId")
       expect(res.body).not.toHaveProperty("linkAgente")
+
+      // E-mails (tarefa 1158 — R1/R2): criação → EXATAMENTE 1 confirmação com
+      // os dados do pedido; a leitura de acompanhamento acima não dispara nada.
+      await vi.waitFor(() => expect(emailsSpy.enviarConfirmacao).toHaveBeenCalledTimes(1))
+      expect(emailsSpy.enviarConfirmacao.mock.calls[0]![0]).toMatchObject({
+        email: pedidoA.emailOriginal,
+        token: pedidoA.token,
+        planoNome: "Pro",
+      })
+      expect(statusEmails()).toEqual([])
     }, 120_000)
 
     it("e2e-2: checkout forjado move para 'aguardando_pagamento' com external_reference do pedido", async () => {
@@ -663,6 +698,11 @@ describe.skipIf(!hasMysql)(
       const acompanharRes = await acompanhar(pedidoA.token)
       expect(vitrinePedidoAcompanhamentoSchema.parse(acompanharRes.body).status).toBe(
         "aguardando_pagamento",
+      )
+
+      // E-mails (tarefa 1158): checkout → 1 notificação 'aguardando_pagamento'.
+      await vi.waitFor(() =>
+        expect(statusEmails()).toEqual([`${pedidoA.emailOriginal}|aguardando_pagamento`]),
       )
     }, 120_000)
 
@@ -705,6 +745,14 @@ describe.skipIf(!hasMysql)(
 
       const acompanharRes = await acompanhar(pedidoA.token)
       expect(vitrinePedidoAcompanhamentoSchema.parse(acompanharRes.body).status).toBe("pago")
+
+      // E-mails (tarefa 1158 — R2): 1ª transição real → 1 notificação 'pago'.
+      await vi.waitFor(() =>
+        expect(statusEmails()).toEqual([
+          `${pedidoA.emailOriginal}|aguardando_pagamento`,
+          `${pedidoA.emailOriginal}|pago`,
+        ]),
+      )
     }, 120_000)
 
     it("e2e-4: webhook duplicado responde duplicate:true e NÃO re-dispara ingest/provisionamento", async () => {
@@ -723,6 +771,17 @@ describe.skipIf(!hasMysql)(
       expect(kicksWorker.length).toBe(kicksAntes)
       expect(ingestSpy.mock.calls.length, "webhook duplicado não re-dispara o ingest")
         .toBe(ingestAntes)
+
+      // E-mails (tarefa 1158 — R2): redelivery NÃO reenvia 'pago' e N leituras
+      // de acompanhamento NÃO disparam nada (o disparo é no evento de escrita).
+      await vi.waitFor(() => expect(emailsSpy.enviarMudancaStatus).toHaveBeenCalledTimes(2))
+      for (let i = 0; i < 5; i += 1) {
+        expect((await acompanhar(pedidoA.token)).status).toBe(200)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(emailsSpy.enviarMudancaStatus, "5 acompanhar + webhook duplicado → 0 e-mails novos")
+        .toHaveBeenCalledTimes(2)
+      expect(emailsSpy.enviarConfirmacao).toHaveBeenCalledTimes(1)
     }, 60_000)
 
     it("e2e-5: worker entrega o pedido com correlação pedido↔agente em todas as camadas", async () => {
@@ -804,6 +863,18 @@ describe.skipIf(!hasMysql)(
         .where(eq(alertasFalhas.pedidoId, pedidoA.id))
       expect(alertasA).toHaveLength(0)
       expect(alertasEnviados).toHaveLength(0)
+
+      // E-mails do ciclo completo de A (tarefa 1158 — R2): exatamente 1 por
+      // transição real, na ordem persistida — criação confirmada 1×.
+      await vi.waitFor(() =>
+        expect(statusEmails()).toEqual([
+          `${pedidoA.emailOriginal}|aguardando_pagamento`,
+          `${pedidoA.emailOriginal}|pago`,
+          `${pedidoA.emailOriginal}|provisionando`,
+          `${pedidoA.emailOriginal}|entregue`,
+        ]),
+      )
+      expect(emailsSpy.enviarConfirmacao).toHaveBeenCalledTimes(1)
     }, 120_000)
 
     it("e2e-6: esteira LGPD no pedido entregue — export → retifica → elimina (com auditoria)", async () => {
@@ -914,6 +985,11 @@ describe.skipIf(!hasMysql)(
       const acompanhamento = vitrinePedidoAcompanhamentoSchema.parse(acompanharRes.body)
       expect(acompanhamento.status).toBe("entregue")
       expect(acompanhamento.nomeContato).toBe("Titular Removido")
+
+      // Esteira LGPD não muda status do pedido → nenhum e-mail novo (a
+      // anonimização posterior não reescreve disparos já registrados).
+      expect(emailsSpy.enviarMudancaStatus).toHaveBeenCalledTimes(4)
+      expect(emailsSpy.enviarConfirmacao).toHaveBeenCalledTimes(1)
     }, 120_000)
 
     it("e2e-7: acesso cruzado — token do pedido B não alcança o A; token não emitido é 404", async () => {
@@ -927,6 +1003,13 @@ describe.skipIf(!hasMysql)(
       })
       pedidoB.token = criado.token
       pedidoB.id = criado.id
+
+      // B criado → 2ª confirmação (1 por criação; A permanece 1)
+      await vi.waitFor(() => expect(emailsSpy.enviarConfirmacao).toHaveBeenCalledTimes(2))
+      expect(emailsSpy.enviarConfirmacao.mock.calls[1]![0]).toMatchObject({
+        email: pedidoB.emailOriginal,
+        token: pedidoB.token,
+      })
       const docsB = await pdb
         .select({ caminho: documentos.caminhoArmazenamento })
         .from(documentos)
@@ -992,6 +1075,19 @@ describe.skipIf(!hasMysql)(
         .send({ type: "payment", action: "payment.approved", data: { id: "pay-e2e-B" } })
       expect(webhookInvalido.status).toBe(400)
       expect((await linhaPedido(pedidoB.id))?.status).toBe("pago")
+
+      // E-mails (tarefa 1158): ciclo de B até aqui = aguardando + pago (1 cada);
+      // assinatura inválida (400 antes de qualquer escrita) não disparou nada.
+      await vi.waitFor(() =>
+        expect(statusEmails()).toEqual([
+          `${pedidoA.emailOriginal}|aguardando_pagamento`,
+          `${pedidoA.emailOriginal}|pago`,
+          `${pedidoA.emailOriginal}|provisionando`,
+          `${pedidoA.emailOriginal}|entregue`,
+          `${pedidoB.emailOriginal}|aguardando_pagamento`,
+          `${pedidoB.emailOriginal}|pago`,
+        ]),
+      )
     }, 120_000)
 
     it("e2e-8: provedor fora do contrato → backoff exponencial; esgotado → pedido+agente 'falha', alerta persistido e sender único", async () => {
@@ -1021,6 +1117,20 @@ describe.skipIf(!hasMysql)(
       ).toBe(true)
       expect((await pdb.select({ id: alertasFalhas.id }).from(alertasFalhas).where(eq(alertasFalhas.pedidoId, pedidoB.id)))).toHaveLength(0)
       expect(alertasEnviados).toHaveLength(0)
+
+      // E-mail de 'provisionando' de B: 1 notificação na transição real (7ª no
+      // total). As tentativas 2/3 não retransicionam pago→provisionando → 0 novos.
+      await vi.waitFor(() =>
+        expect(statusEmails()).toEqual([
+          `${pedidoA.emailOriginal}|aguardando_pagamento`,
+          `${pedidoA.emailOriginal}|pago`,
+          `${pedidoA.emailOriginal}|provisionando`,
+          `${pedidoA.emailOriginal}|entregue`,
+          `${pedidoB.emailOriginal}|aguardando_pagamento`,
+          `${pedidoB.emailOriginal}|pago`,
+          `${pedidoB.emailOriginal}|provisionando`,
+        ]),
+      )
 
       // Gating do reconciliador só quando a fila do ambiente é só desta suíte
       // (nunca varrer pedidos reais de outras execuções num ambiente compartilhado).
@@ -1108,6 +1218,15 @@ describe.skipIf(!hasMysql)(
       expect(webhookTarde.body).toEqual({ received: true, duplicate: true })
       expect((await linhaPedido(pedidoB.id))?.status).toBe("falha")
       expect(kicksWorker).toHaveLength(2)
+
+      // 'falha' JAMAIS vira e-mail ao cliente (decisão da tarefa — o alerta é
+      // só da Global): nenhuma chamada com novoStatus 'falha', contagem
+      // congelada desde o 'provisionando' de B, e o redelivery tardio do PSP
+      // (duplicate) também não reenvia.
+      expect(statusEmails().filter((s) => s.endsWith("|falha"))).toEqual([])
+      expect(emailsSpy.enviarMudancaStatus).toHaveBeenCalledTimes(7)
+      expect(emailsSpy.enviarConfirmacao).toHaveBeenCalledTimes(2)
+      expect(statusEmails()[6]).toBe(`${pedidoB.emailOriginal}|provisionando`)
     }, 120_000)
 
     it("e2e-9: alerta de falha visível à Global via GET administrativo", async () => {
