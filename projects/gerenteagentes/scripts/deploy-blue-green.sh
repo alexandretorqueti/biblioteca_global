@@ -440,11 +440,23 @@ docker exec -e "MOTOR_REPO_ROOT_CONTAINER=$MOTOR_REPO_ROOT_CONTAINER" -e "MOTOR_
     exit 1
   }
 '
-docker inspect "$NEW_API_CONTAINER" --format '{{range .Mounts}}{{println .Destination}}{{end}}' \
-  | grep -Fx "$MOTOR_WORKSPACE_MOUNT_CONTAINER" >/dev/null || {
-    echo "mount do workspace não encontrado no container da API: $MOTOR_WORKSPACE_MOUNT_CONTAINER" >&2
-    exit 1
-  }
+# Aceita bind declarado no próprio destino OU em qualquer ancestral: o compose
+# monta /data/workspace/projects/agentes (pai) e isso cobre
+# /data/workspace/projects/agentes/gerenteagentes (filho). A comparação exata
+# (grep -Fx) quebrava todo deploy desde 169c9d3c, que moveu o workspace do
+# motor para dentro de gerenteagentes sem montar o caminho exato (incidente
+# b3613, lotes 252/254).
+MOTOR_MOUNT_OK=0
+while IFS= read -r mount_dest; do
+  [ -n "$mount_dest" ] || continue
+  case "$MOTOR_WORKSPACE_MOUNT_CONTAINER" in
+    "$mount_dest"|"$mount_dest"/*) MOTOR_MOUNT_OK=1; break ;;
+  esac
+done < <(docker inspect "$NEW_API_CONTAINER" --format '{{range .Mounts}}{{println .Destination}}{{end}}')
+if [ "$MOTOR_MOUNT_OK" -ne 1 ]; then
+  echo "mount do workspace não encontrado no container da API: $MOTOR_WORKSPACE_MOUNT_CONTAINER" >&2
+  exit 1
+fi
 echo "[deploy-blue-green] workspace e Git OK"
 
 echo "[deploy-blue-green] validando acesso ao Console OpenClaw"
