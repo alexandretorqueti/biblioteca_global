@@ -6,12 +6,11 @@
  * BFF OpenClaw (HelpDeskBridgeService).
  */
 import { Injectable, Inject, Logger, Optional } from "@nestjs/common"
-import { eq, desc, asc, and } from "drizzle-orm"
-import { sql } from "drizzle-orm"
+import { eq, desc, asc, and, or, like, sql } from "drizzle-orm"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
 import * as coreSchema from "../../../../../database/schema"
-import { agentes, projetosCaptados } from "../../../../../projects/gerenteagentes/schema"
+import { agentes, projetosCaptados, tarefas, tarefaEventos, taskRuntimeFacts, subtarefas } from "../../../../../projects/gerenteagentes/schema"
 import { HelpDeskBridgeService } from "./helpdesk.bridge"
 import { RealtimeService } from "../realtime/realtime.service"
 import { GerenteAgentesService } from "../../../../../projects/gerenteagentes/api/gerenteagentes.service"
@@ -21,6 +20,8 @@ import { ehRespostaInvalida } from "./helpdesk.bridge"
 import {
   extrairContratoTarefa,
   textoConfirmacaoTarefa,
+  textoReutilizacaoTarefa,
+  normalizarTituloTarefa,
 } from "./helpdesk-tarefa-contrato"
 
 const { helpdeskSessoes: helpDeskSessionTable, helpdeskMensagens: helpDeskMessageTable, projetos: projectTable, usuarios: userTable } = coreSchema
@@ -33,6 +34,19 @@ const RECONCILER_INTERVAL_MS = 5_000
 const RECONCILER_TETO_MS = 5 * 60_000
 /** Intervalo do reconciler em testes fake (controlado via injetão nos tests). */
 export const RECONCILER_DEFAULTS = { intervalMs: RECONCILER_INTERVAL_MS, tetoMs: RECONCILER_TETO_MS }
+
+/**
+ * Mensagem de sistema inserida imediatamente antes de uma resposta ingerida
+ * que pertence a um TURNO ANTERIOR ao da última pergunta do usuário — evita
+ * presentation de resposta antiga como resposta da pergunta atual.
+ */
+export const TEXTO_MENSAGEM_REPROCESSAMENTO =
+  "Reprocessamento: a resposta registrada abaixo foi gerada em um turno anterior ao da sua última mensagem e chegou após o encerramento daquele turno. Ela não é uma resposta da sua última pergunta."
+
+/** Escapa curingas do LIKE (MySQL usa backslash como escape default). */
+function likePrefixEscape(texto: string): string {
+  return texto.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_")
+}
 
 @Injectable()
 export class HelpDeskService {
@@ -263,7 +277,7 @@ export class HelpDeskService {
     sessionKey: string
     cursor: string | null
     usuarioId: number
-  }): Promise<{ ok: boolean; messageId?: number; resposta?: string; tarefa?: { id: number; externalId: string; status: string } | null }> {
+  }): Promise<{ ok: boolean; messageId?: number; resposta?: string; reprocessada?: boolean; tarefa?: { id: number; externalId: string; status: string } | null }> {
     const db = await this.getCoreDb()
 
     const [sessao] = await db
@@ -276,41 +290,70 @@ export class HelpDeskService {
     const respostaBruta = await this.bridge.obterRespostaPorCursor(input.sessionKey, input.cursor)
     if (respostaBruta === undefined || ehRespostaInvalida(respostaBruta)) return { ok: false }
 
+    // Reingestão de resposta tardia (subtarefa 1): se a última mensagem do
+    // usuário no core JÁ é posterior à mensagem user do console correlacionada
+    // à resposta, ou se o cursor persistido já cobria esse turno, ela pertence
+    // a um TURNO ANTERIOR (chegou depois do encerramento daquele turno).
+    // Persistimos normalmente, mas com indicação explícita de reprocessamento
+    // — nunca como resposta da pergunta atual.
+    const reprocessada = await this.ehTurnoAnterior(input.sessaoId, input.cursor, input.sessionKey, respostaBruta)
+
     // Ponto único de extração do bloco de contrato emitido pelo agente
     // (`criar_tarefa {...}`): vale para o caminho síncrono, reconciler e /status.
     const { textoVisivel, contrato } = extrairContratoTarefa(respostaBruta)
     if (!textoVisivel) return { ok: false }
 
-    // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
-    // persistida inalterada (sem o bloco) e o usuário não perde o texto.
-    let tarefa: { id: number; externalId: string; status: string } | null = null
-    if (contrato) {
-      tarefa = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
-      if (!tarefa) {
-        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida sem confirmação (sessao=${input.sessaoId})`)
-      }
-    }
-
-    const textoFinal = tarefa ? `${textoVisivel}\n\n${textoConfirmacaoTarefa(tarefa)}` : textoVisivel
-    const resposta = textoFinal.length > 10_000 ? textoFinal.slice(0, 10_000) : textoFinal
-
+    // Guarda de idempotência por PREFIXO (LIKE), avaliada ANTES do contrato:
+    // uma resposta já persistida (com ou sem sufixo de confirmação de tarefa /
+    // prefixo de reprocessamento) nunca reavalia o contrato nem recria a tarefa
+    // draft. O prefixo buscado é o texto visível puro — que antecede qualquer
+    // sufixo no texto persistido — e a variante reprocessada em paralelo.
     const [jaPersistida] = await db
-      .select({ id: helpDeskMessageTable.id })
+      .select({ id: helpDeskMessageTable.id, text: helpDeskMessageTable.text })
       .from(helpDeskMessageTable)
       .where(and(
         eq(helpDeskMessageTable.sessaoId, input.sessaoId),
         eq(helpDeskMessageTable.role, "agent"),
-        eq(helpDeskMessageTable.text, resposta),
+        or(
+          like(helpDeskMessageTable.text, `${likePrefixEscape(textoVisivel)}%`),
+          like(
+            helpDeskMessageTable.text,
+            `${likePrefixEscape(`${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}`)}%`,
+          ),
+        ),
       ))
       .limit(1)
 
-    if (!jaPersistida) {
-      const [agentMessage] = await db
-        .insert(helpDeskMessageTable)
-        .values({ sessaoId: input.sessaoId, role: "agent", text: resposta })
-        .$returningId()
-      if (agentMessage) this.publicarMensagem(sessao.projetoId, input.usuarioId, input.sessaoId, agentMessage.id, "agent", resposta)
+    if (jaPersistida) {
+      return { ok: true, messageId: jaPersistida.id, resposta: jaPersistida.text, reprocessada, tarefa: null }
     }
+
+    // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
+    // persistida inalterada (sem o bloco) e o usuário não perde o texto.
+    let tarefa: { id: number; externalId: string; status: string } | null = null
+    let textoConfirmacao = ""
+    if (contrato) {
+      const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
+      if (!resultado) {
+        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida sem confirmação (sessao=${input.sessaoId})`)
+      } else {
+        tarefa = resultado.tarefa
+        textoConfirmacao = resultado.textoConfirmacao
+      }
+    }
+    const textoFinal = reprocessada
+      ? `${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}${textoConfirmacao ? `\n\n${textoConfirmacao}` : ""}`
+      : tarefa
+        ? `${textoVisivel}\n\n${textoConfirmacao}`
+        : textoVisivel
+    const resposta = textoFinal.length > 10_000 ? textoFinal.slice(0, 10_000) : textoFinal
+
+    const agentMessage = await db
+      .insert(helpDeskMessageTable)
+      .values({ sessaoId: input.sessaoId, role: "agent", text: resposta })
+      .$returningId()
+    const idMensagem = Array.isArray(agentMessage) ? agentMessage[0]?.id : (agentMessage as { id?: number } | null)?.id ?? null
+    if (idMensagem) this.publicarMensagem(sessao.projetoId, input.usuarioId, input.sessaoId, idMensagem, "agent", resposta)
 
     // Atualiza o cursor: última id assistant já processada.
     const history = await this.bridge.getHistory({ sessionKey: input.sessionKey, limit: 100 })
@@ -330,7 +373,99 @@ export class HelpDeskService {
       payload: { processing: false, responded: true },
     })
 
-    return { ok: true, messageId: jaPersistida?.id, resposta, tarefa }
+    return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }
+  }
+
+  /**
+   * Detecta se a resposta que está sendo ingerida pertence a um TURNO
+   * ANTERIOR ao da última pergunta do usuário. Dois sinais independentes
+   * (qualquer um basta):
+   *  (a) o cursor persistido já cobria a mensagem user do console
+   *      correlacionada à resposta (turno já encerrado — ex. placeholder de
+   *      falha consumido antes da resposta real chegar atrasada);
+   *  (b) a última mensagem do usuário no core está POSTERIOR à mensagem user
+   *      do console correlacionada à resposta (o usuário já perguntou de novo
+   *      e a resposta ingerida é de antes).
+   *
+   * A resposta é localizada no histórico com o MESMO predicado de
+   * `obterRespostaPorCursor` (varredura do fim para o início, assistant com
+   * id > cursor e texto válido) + igualdade de texto, garantindo que a
+   * análise de turno recai sobre a mensagem efetivamente ingerida. Qualquer
+   * falha na leitura trata como turno atual (false) — a persistência segue,
+   * apenas sem o indicador de reprocessamento.
+   */
+  private async ehTurnoAnterior(
+    sessaoId: number,
+    cursor: string | null,
+    sessionKey: string,
+    respostaBruta: string,
+  ): Promise<boolean> {
+    try {
+      const history = await this.bridge.getHistory({ sessionKey, limit: 100 })
+      if (history.length === 0) return false
+
+      const cursorId = (cursor ?? "").trim()
+      const alvo = respostaBruta.trim()
+
+      // Localização da resposta ingerida: mesma correlação determinística de
+      // obterRespostaPorCursor (primeira assistant válida DO FIM para o
+      // início com id > cursor).
+      let indexResposta = -1
+      for (let i = history.length - 1; i >= 0; i -= 1) {
+        const m = history[i]
+        if (!m || m.role !== "assistant" || !m.id) continue
+        if (cursorId && m.id <= cursorId) continue
+        if (ehRespostaInvalida(m.text)) continue
+        indexResposta = m.text.trim() === alvo ? i : -1
+        break
+      }
+      if (indexResposta < 0) return false
+
+      // Mensagem user do console correlacionada: a última `user` ANTES da
+      // resposta — a pergunta que o agente efetivamente respondeu.
+      let indexUserAssoc = -1
+      for (let i = indexResposta - 1; i >= 0; i -= 1) {
+        const m = history[i]
+        if (m && m.role === "user" && m.id) {
+          indexUserAssoc = i
+          break
+        }
+      }
+      if (indexUserAssoc < 0) return false
+      const idUserAssoc = history[indexUserAssoc]?.id ?? ""
+
+      // (a) Cursor persistido já cobria esse turno (a pergunta está em ou
+      // antes do último id processado) → resposta de turno encerrado.
+      if (cursorId && idUserAssoc && cursorId >= idUserAssoc) return true
+
+      // (b) Última mensagem do usuário no core posterior à user correlacionada:
+      // procuramos, no console após essa user, uma mensagem `user` que
+      // corresponda à última pergunta persistida no core (igualdade ou sufixo —
+      // a primeira mensagem viaja com o prefixo de instruções).
+      const db = await this.getCoreDb()
+      const [ultimaUserCore] = await db
+        .select({ id: helpDeskMessageTable.id, text: helpDeskMessageTable.text })
+        .from(helpDeskMessageTable)
+        .where(and(
+          eq(helpDeskMessageTable.sessaoId, sessaoId),
+          eq(helpDeskMessageTable.role, "user"),
+        ))
+        .orderBy(desc(helpDeskMessageTable.id))
+        .limit(1)
+      const textoCore = typeof ultimaUserCore?.text === "string" ? ultimaUserCore.text.trim() : ""
+      if (!textoCore) return false
+
+      for (let i = indexUserAssoc + 1; i < history.length; i += 1) {
+        const m = history[i]
+        if (!m || m.role !== "user") continue
+        const t = (m.text ?? "").trim()
+        if (t && (t === textoCore || t.endsWith(textoCore))) return true
+      }
+      return false
+    } catch (err) {
+      this.logger.warn(`Detecção de turno anterior falhou (sessao=${sessaoId}): ${err}`)
+      return false
+    }
   }
 
   // ===========================================================================
@@ -576,11 +711,35 @@ export class HelpDeskService {
       }
     }
 
+    // Reingestão de resposta tardia (subtarefa 1): antes de montar a lista,
+    // tenta persistir qualquer resposta assistant válida que chegou no console
+    // depois do cursor persistido (reconciler esgotado / falha de turno / widget
+    // fechado). O histórico exibe a resposta no próximo contato do widget.
+    if (sessao.status === "active" && this.bridge.isConfigured()) {
+      try {
+        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+        const resolved = await this.bridge.resolveSession({
+          agenteId,
+          usuarioId: sessao.usuarioId,
+          projetoId: sessao.projetoId,
+        })
+        const cursor = (sessao.ultimoConsoleMessageId ?? "").trim() || null
+        await this.persistirRespostaAgente({
+          sessaoId: sessao.id,
+          sessionKey: resolved.sessionKey,
+          cursor,
+          usuarioId: sessao.usuarioId,
+        })
+      } catch (err) {
+        this.logger.warn(`Reingestão no /history falhou (sessao=${sessaoId}): ${err}`)
+      }
+    }
+
     const msgs = await db
       .select()
       .from(helpDeskMessageTable)
       .where(eq(helpDeskMessageTable.sessaoId, sessaoId))
-      .orderBy(asc(helpDeskMessageTable.createdAt))
+      .orderBy(asc(helpDeskMessageTable.createdAt), asc(helpDeskMessageTable.id))
 
     return {
       sessao: {
@@ -676,7 +835,7 @@ export class HelpDeskService {
     textoVisivel: string,
     titulo: string,
     descricao: string,
-  ): Promise<{ id: number; externalId: string; status: string } | null> {
+  ): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string } | null> {
     try {
       const projetoCaptado = await this.obterProjetoCaptado(projetoId)
       if (!projetoCaptado) {
@@ -689,6 +848,20 @@ export class HelpDeskService {
       // Agentes (projeto_640). Usar projetoId aqui tentaria inserir em
       // projeto_6611, que não possui a tabela operacional `tarefas`.
       if (!this.gerenteAgentes) throw new Error("GerenteAgentes indisponível")
+
+      // Guarda anti-duplicidade (subtarefa 2): antes de criar, procura tarefas
+      // em draft/planned no MESMO projeto gerenciado, com mesmo título
+      // normalizado e mesmo ator `helpdesk:<projetoId>`. Se existir, reutiliza
+      // (não cria nova). Falha na consulta → comportamento atual preservado.
+      const existente = await this.localizarTarefaDraftExistente(projetoId, projetoCaptado.id, titulo)
+      if (existente) {
+        this.logger.log(`Tarefa draft equivalente já existe (${existente.externalId}); reutilizando em vez de criar (projeto ${projetoId})`)
+        return {
+          tarefa: { id: existente.id, externalId: existente.externalId, status: existente.status },
+          textoConfirmacao: textoReutilizacaoTarefa(existente),
+        }
+      }
+
       const tarefa = await this.gerenteAgentes.criarTarefa(
         { id: projetoId, nome: "HelpDesk", slug: "helpdesk", perfil: "admin" },
         {
@@ -703,10 +876,78 @@ export class HelpDeskService {
         },
       ) as { id: number; externalId?: string; status?: string }
       this.logger.log(`Tarefa draft criada no projeto ${projetoId}: "${titulo.substring(0, 80)}..."`)
-      return { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" }
+      return {
+        tarefa: { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
+        textoConfirmacao: textoConfirmacaoTarefa({ id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" }),
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       this.logger.warn(`Não foi possível criar tarefa no projeto ${projetoId}: ${msg}`)
+      return null
+    }
+  }
+
+  /**
+   * Localiza uma tarefa draft/planned equivalente no database do motor
+   * (projeto_640): mesmo projeto gerenciado (projetos_captados), mesmo título
+   * normalizado (trim + lower + colapso de espaços) e mesmo ator
+   * `helpdesk:<projetoId>` (verificado no evento `created` da tabela
+   * `tarefa_eventos`). Retorna null quando não existe (guarda não dispara) ou
+   * quando a consulta falha (comportamento atual preservado — tenta criar
+   * normalmente).
+   *
+   * `tarefas.status` não é mais materializada (status derivado via motor);
+   * a condição "draft/planned" é verificada pelos fatos: sem terminal_status
+   * em `task_runtime_facts` e sem subtarefas (tarefa recém-criada, pausada).
+   */
+  private async localizarTarefaDraftExistente(
+    projetoId: number,
+    managedProjectId: number,
+    titulo: string,
+  ): Promise<{ id: number; externalId: string; status: string } | null> {
+    try {
+      const db = await this.factory.obter({ id: GERENTE_AGENTES_PROJECT_ID })
+      const tituloNormalizado = normalizarTituloTarefa(titulo)
+      const candidatas = await db
+        .select({ id: tarefas.id, externalId: tarefas.externalId })
+        .from(tarefas)
+        .where(
+          and(
+            eq(tarefas.projetoId, managedProjectId),
+            sql`TRIM(LOWER(${tarefas.titulo})) = ${tituloNormalizado}`,
+          ),
+        )
+        .limit(50)
+
+      for (const cand of candidatas) {
+        const [evento] = await db
+          .select({ ator: tarefaEventos.ator })
+          .from(tarefaEventos)
+          .where(and(eq(tarefaEventos.tarefaId, cand.id), eq(tarefaEventos.evento, "created")))
+          .orderBy(desc(tarefaEventos.id))
+          .limit(1)
+        if (evento?.ator !== `helpdesk:${projetoId}`) continue
+
+        // draft/planned: sem terminal status e sem subtarefas.
+        const [fato] = await db
+          .select({ terminalStatus: taskRuntimeFacts.terminalStatus })
+          .from(taskRuntimeFacts)
+          .where(eq(taskRuntimeFacts.tarefaId, cand.id))
+          .limit(1)
+        const [sub] = await db
+          .select({ id: subtarefas.id })
+          .from(subtarefas)
+          .where(eq(subtarefas.tarefaId, cand.id))
+          .limit(1)
+        if (fato?.terminalStatus) continue
+        if (sub) continue
+
+        return { id: cand.id, externalId: cand.externalId ?? `task-${cand.id}`, status: "draft" }
+      }
+      return null
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.logger.warn(`Falha na consulta de tarefa draft existente (projeto ${projetoId}): ${msg} — seguindo fluxo normal de criação`)
       return null
     }
   }
