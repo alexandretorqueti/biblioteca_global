@@ -36,6 +36,22 @@ describe('TestGateService', () => {
     expect(failures[0]).toMatchObject({ suite: 'test-setup', errorType: 'SetupFailure' })
   })
 
+  // b3618 (task-p2-1160): o fallback "command failed" capturou um log de aplicação
+  // em JSON (console.warn de deploy_base_sync_skipped emitido de propósito por teste
+  // real-git) e reprovou o gate pre_deploy com status=passed, falhas=1.
+  it('não confunde log estruturado de aplicação ({"event":...}) com falha de setup', () => {
+    const telemetry = '{"event":"deploy_base_sync_skipped","baseBranch":"base-desenvolvimento","detail":"Command failed: git fetch --quiet origin base-desenvolvimento\\nfatal: \'origin\' does not appear to be a git repository\\nfatal: Could not read from remote repository.\\n\\nPlease make sure you have the correct access rights\\nand the repository exists.\\n"}'
+    const failures = service.parseFailures(`stderr | test/deploy-consumer-hotspot-merge-realgit.test.ts > DeployConsumer.composeBatch > conflito NÃO-aditivo → fallback exato\n${telemetry}\n`)
+    expect(failures).toEqual([])
+  })
+
+  it('mantém a falha real mesmo quando há telemetry JSON na saída', () => {
+    const telemetry = '{"event":"deploy_base_sync_skipped","detail":"Command failed: git fetch --quiet origin base\\nfatal: \'origin\' does not appear to be a git repository"}'
+    const failures = service.parseFailures(`${telemetry}\nError: Cannot find module 'vitest'`)
+    expect(failures).toHaveLength(1)
+    expect(failures[0]?.normalizedMessage).toContain("Cannot find module 'vitest'")
+  })
+
   it('classifica aumento de ocorrências como worsened', () => {
     const baseline = service.parseFailures(`FAIL tests/a.test.ts > caso\nError: boom`)
     const after = service.parseFailures(`FAIL tests/a.test.ts > caso\nError: boom\nFAIL tests/a.test.ts > caso\nError: boom`)

@@ -525,10 +525,13 @@ export class TestGateService {
       })
     }
     if (found.size === 0 && /command failed|npm error|cannot find module/i.test(text)) {
-      // Verificar se é apenas log de aplicação antes de marcar como SetupFailure
-      const failureLine = lines.find(line => /command failed|npm error|cannot find module/i.test(line))
-      if (failureLine && this.isApplicationLog(failureLine)) return []
-      const message = this.normalizeMessage(failureLine ?? 'Test command failed')
+      // b3618 (task-p2-1160): buscar a primeira linha real de falha de setup, ignorando
+      // logs de aplicação — o console.warn estruturado do motor ({"event":...}) contém
+      // "Command failed" no detail e era capturado como SetupFailure falso-positivo,
+      // reprovando o gate pre_deploy com status=passed e falhas=1.
+      const failureLine = lines.find(line => /command failed|npm error|cannot find module/i.test(line) && !this.isApplicationLog(line))
+      if (!failureLine) return []
+      const message = this.normalizeMessage(failureLine)
       const fingerprint = createHash('sha256').update(`setup|${message}`).digest('hex')
       found.set(fingerprint, { fingerprint, suite: 'test-setup', errorType: 'SetupFailure', normalizedMessage: message, rawExcerpt: text.slice(-4000), occurrenceCount: 1, classification: 'unclassified' })
     }
@@ -542,6 +545,9 @@ export class TestGateService {
   private isApplicationLog(line: string): boolean {
     // Logs que começam com [ComponentName] são logs de aplicação
     if (/^\[[\w\s-]+\]/.test(line)) return true
+    // Logs estruturados do próprio motor: console.warn/log(JSON.stringify({ event: ... }))
+    // (DeployConsumer registra {"event":"deploy_base_sync_skipped",...} com "Command failed" no detail — b3618)
+    if (/^\{\s*"event"\s*:/.test(line)) return true
     // Logs do vitest que indicam stderr esperado
     if (line.startsWith('stderr |')) return true
     // Mensagens de erro dentro de stack traces de testes
