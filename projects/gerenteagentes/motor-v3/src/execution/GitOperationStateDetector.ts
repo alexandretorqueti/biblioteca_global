@@ -102,7 +102,16 @@ export class GitOperationStateDetector {
 
   private async isNoopConflict(repoPath: string, conflicts: string[]): Promise<boolean> {
     if (conflicts.length) {
-      await execFileAsync('git', ['checkout', '--ours', '--', '.'], { cwd: repoPath })
+      // Resolver cada caminho individualmente para tolerar conflitos modify/delete
+      // (arquivo ausente em "ours" → checkout --ours falha → git rm preserva remoção).
+      // Mesma estratégia de DeployConsumer.skipNoopCherryPickConflict (tarefa 980).
+      for (const filePath of conflicts) {
+        try {
+          await execFileAsync('git', ['checkout', '--ours', '--', filePath], { cwd: repoPath })
+        } catch {
+          await execFileAsync('git', ['rm', '--', filePath], { cwd: repoPath })
+        }
+      }
       await execFileAsync('git', ['add', '--update', '--', '.'], { cwd: repoPath })
     }
     return execFileAsync('git', ['diff', '--cached', '--quiet', 'HEAD'], { cwd: repoPath }).then(() => true, () => false)
