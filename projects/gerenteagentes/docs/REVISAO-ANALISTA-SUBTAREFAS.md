@@ -1,0 +1,334 @@
+# Revisão do Analista ao Final de Cada Subtarefa — Solução Detalhada
+
+> Status: **DESENHO APROVADO, implementação pendente** (2026-12-01)
+> Autor: Gerente de Agentes (programador-senior) com Alexandre
+> Decisões confirmadas pelo Alexandre em 2026-11-30/2026-12-01 — ver §2.
+
+## 1. Objetivo
+
+Adicionar uma camada de proteção ao motor-v3: **ao final de toda subtarefa, o modelo
+analista revisa o que o DEV fez e aprova ou reprova**. Na reprovação, o feedback volta
+ao DEV **na mesma sessão** para corrigir **ou discutir** (justificativa técnica que
+alimenta a rodada seguinte de revisão).
+
+Princípio diretor (definido pelo Alexandre): a IA **declara**; o motor **verifica fatos
+mecanicamente**. Nenhuma métrica de capacidade de modelo depende da opinião do modelo
+sobre si mesmo — confiança declarada é sinal secundário; grounding de citações e
+histórico de outcomes são os sinais primários.
+
+## 2. Decisões já confirmadas
+
+| # | Decisão | Fonte |
+|---|---------|-------|
+| D1 | Reprovação/bloqueio só acontece pela **mesma medida dos erros do motor**: orçamento de tentativas existente (3 tentativas por modelo da cadeia, timeout global ~85 min, `worker_exhausted` → governança). **Sem teto próprio de rodadas.** | Alexandre, 30/11 |
+| D2 | Falha de infraestrutura da revisão (sem veredito após esgotar a cadeia) → **fail-open: avança, mas com registro claro** (tabela + evento + chat + operationLogger). | Alexandre, 30/11 |
+| D3 | Revisar **toda** subtarefa, inclusive `external_operation`/sem código (revisa o relatório do DEV mesmo sem diff). Flag global `MOTOR_SUBTASK_REVIEW_ENABLED`. | Alexandre, 30/11 |
+| D4 | Revisão usa a **mesma cadeia de modelos do analista** (`project_model_selection` tipo `ANALYST`, com cooldown e ordem). | Alexandre, 30/11 |
+| D5 | Veredito inclui **confiança declarada (0–100%)** com régua semântica. | Alexandre, 01/12 |
+| D6 | Política de confiança baixa = **opção C: segunda opinião** com o próximo modelo da cadeia; prevalece o veredito do modelo mais confiante; teto de 2 opiniões por rodada; limiar `MOTOR_SUBTASK_REVIEW_MIN_CONFIDENCE` (default 60). | Alexandre, 01/12 |
+| D7 | Medições objetivas sem IA: **grounding check de citações**, cobertura de critérios, esforço×tamanho, e **calibração histórica por outcome** (v1 registra; política automática só depois com dados). | Alexandre, 01/12 |
+| D8 | DEV pode declarar `PONTOS_DE_INCERTEZA` no protocolo `::DONE::`; motor injeta no prompt da revisão. **Nunca é gate** (incentivo do DEV é enviesado para aprovar o próprio trabalho). | Alexandre, 01/12 |
+| D9 | Implementação fatiada em **tarefas pequenas e verificáveis**, cada verificação do motor separada, e modos de falha registrados como **evento→ação no catálogo de governança**. | Alexandre, 01/12 |
+
+## 3. Arquitetura — onde entra
+
+```
+Fluxo atual por subtarefa (WorkerLauncher.executeTask):
+  1. Sessão DEV → prompt → aguarda ::DONE::
+  2. Verifica diff no worktree
+  3. Gate diferencial (build+testes, fase post_dev/rework)
+     └─ falhou → correctiveContext → DEV corrige na mesma sessão (consome tentativa)
+  4. Sucesso → SUBTASK_EXECUTION_COMPLETED → verificação → integração git → verified
+
+Fluxo novo (inserção entre 3 e 4):
+  3.5 REVISÃO DO ANALISTA
+      ├─ aprovado (confiança ≥ limiar) → passo 4
+      ├─ aprovado (confiança < limiar) → 2ª opinião → desempate → passo 4 ou reprovado
+      ├─ reprovado → correctiveContext = feedback+orientações → DEV corrige/discute
+      │               (consome tentativa do MESMO while → herda D1)
+      └─ unavailable (cadeia esgotada/infra) → fail-open REGISTRADO → passo 4 (D2)
+```
+
+Ponto exato: `src/worker-launcher/WorkerLauncher.ts`, entre `buildPassed === true`
+(linha ~389) e o `return { success: true, ... }` (linha ~417). É o único lugar onde a
+sessão DEV ainda está viva para receber o feedback sem recriar contexto.
+
+## 4. Verificações do motor — CADA UMA separada
+
+Cada verificação é um módulo com contrato de entrada/saída próprio. As V1–V4 e V6 são
+**funções puras** (zero I/O, zero rede, zero IA na verificação em si — a IA só produz o
+texto que elas auditam). Todas com teste unitário dedicado.
+
+---
+
+### V1 — Parser do veredito estruturado (`review/verdictParser.ts`, pura)
+
+**O que verifica:** se a resposta do analista contém o contrato completo e legível.
+
+**Como:** parse tolerante (padrão `parseAnalystReply`) do contrato:
+
+```
+VEREDITO: aprovado | reprovado
+CONFIANÇA: <0-100>%
+RESUMO: <1 parágrafo>
+MOTIVOS: <lista, se reprovado>
+ORIENTACOES_PARA_O_DEV: <o que corrigir / o que analisar na justificativa>
+PERGUNTA_POR_CRITERIO: (bloco V3)
+JUSTIFICATIVA_DA_CONFIANCA: <obrigatório se confiança < 70>
+```
+
+Regras: aceita `CONFIANÇA|CONFIANCA|CONFIDENCE`, com/sem `%`; clamp 0–100; veredito
+ausente/ambíguo → `unavailable` (**nunca** aprovação silenciosa); confiança ausente →
+`null` (registra, não invalida o veredito).
+
+**Saída:** `ParsedVerdict { verdict, confidence|null, summary, reasons[], guidance, criteria[], raw }`
+
+**Modo de falha → evento de catálogo:** `review_verdict_unparseable` (ver §6).
+
+---
+
+### V2 — Grounding check das citações (`review/citationCheck.ts`, pura)
+
+**O que verifica:** se as evidências `arquivo:linha — "trecho"` citadas pelo analista
+**existem de fato no diff**. É a detecção mecânica de alucinação da revisão.
+
+**Como:**
+1. Entrada: `ParsedVerdict.criteria[]` (cada uma com `evidencia`) + diff da rodada
+   (hunks por arquivo, já em memória no WorkerLauncher).
+2. Normalização dos dois lados: colapsar whitespace, trim.
+3. Para cada citação: o arquivo está no diff? O trecho normalizado aparece em algum
+   hunk daquele arquivo? (Linha citada fora da janela do hunk = tolerado se o trecho
+   bater; trecho que não bate em lugar nenhum = inválida.)
+4. Subtarefa sem código (D3): citações são contra o **relatório do DEV** (o trecho deve
+   aparecer no texto do relatório), não contra diff.
+
+**Saída:** `{ citations_total, citations_valid, invalid[] }` — `invalid[]` com motivo
+(`arquivo_fora_do_diff` | `trecho_nao_encontrado`).
+
+**Métrica derivada:** taxa de citações válidas por modelo (alimenta V8).
+**Política:** qualquer citação inválida → confiança efetiva cai abaixo do limiar →
+dispara segunda opinião (V6) com as citações fantasmas listadas no prompt do 2º modelo.
+
+---
+
+### V3 — Cobertura de critérios (`review/structuralChecks.ts`, pura)
+
+**O que verifica:** se o analista respondeu **todos** os critérios de aceite da subtarefa.
+
+**Como:** contagem pura. Entrada: lista de critérios extraída da subtarefa (briefing) +
+`ParsedVerdict.criteria[]`. Saída: `{ criteria_total, criteria_answered, missing[] }`.
+Critério sem resposta = `nao_verificavel` forçado para aquele critério e entra em
+`missing[]`.
+
+**Política:** `missing[]` não vazio → registra no veredito efetivo como ressalva; se
+`missing` ≥ 50% dos critérios → trata como revisão fraca → segunda opinião (V6).
+
+---
+
+### V4 — Esforço × tamanho (`review/structuralChecks.ts`, pura)
+
+**O que verifica:** plausibilidade de que o analista **leu** o material (sinal bruto e
+honesto de revisão superficial).
+
+**Como:** entrada: duração da sessão de revisão (ms, do `motor_agent_sessions`:
+`opened_at`→`closed_at`) + tamanho do material (linhas do diff, ou caracteres do
+relatório no caso sem código). Regra determinística inicial (calibrável):
+`tamanho / duração` acima de limiar fisicamente implausível (ex.: > 50 linhas de diff
+por segundo sustentadas por mais de N linhas) → flag `esforco_implausivel`.
+
+**Política:** flag → ressalva registrada + peso negativo na confiança efetiva (V6).
+Sozinha **nunca** reprova nem bloqueia — é sinal de auditoria.
+
+---
+
+### V5 — Régua semântica da confiança declarada (prompt, não código)
+
+**O que verifica:** nada — **define** o significado do número para reduzir chute:
+
+- 90–100: diff pequeno e legível, critérios verificáveis no código, testes cobrem.
+- 70–89: entendi, mas algum critério depende de comportamento não verificável no diff.
+- 40–69: diff grande/complexo demais ou escopo ambíguo — veredito é palpite informado.
+- <40: sem base para julgar.
+
+Abaixo de 70 o contrato **exige** `JUSTIFICATIVA_DA_CONFIANCA`. O número declarado é
+insumo da V6 e dado bruto da V8 (calibração mede se ele mente).
+
+---
+
+### V6 — Segunda opinião e desempate (`review/resolveReviewRound.ts`, pura)
+
+**O que verifica/decide:** se o veredito da 1ª opinião vale, se precisa de 2ª opinião,
+e qual veredito efetivo prevalece.
+
+**Como (entrada: opiniões + checks V2/V3/V4 + limiar):**
+1. **Confiança efetiva** = confiança declarada, rebaixada deterministicamente por:
+   citação inválida (V2), critérios faltando (V3), esforço implausível (V4).
+   (Rebaixamentos em tabela no código, ex.: −30 por citação fantasma, −10 por
+   critério faltante, −15 por esforço implausível; piso 0.)
+2. Efetiva ≥ limiar (default 60) → veredito da 1ª opinião vale; encerra.
+3. Efetiva < limiar → pede 2ª opinião ao **próximo modelo enabled da cadeia ANALYST**
+   (depois do emissor). Prompt da 2ª opinião inclui: material original + veredito/
+   ressalvas da 1ª (inclusive citações fantasmas) + `PONTOS_DE_INCERTEZA` do DEV (D8).
+4. **Desempate:** prevalece o veredito do modelo com maior confiança efetiva.
+5. **Teto:** no máximo 2 opiniões por rodada. Se a 2ª também ficar abaixo do limiar →
+   veredito efetivo = o da maior confiança, com ⚠️ `baixa_confianca_ambas` registrado
+   e alertado no chat (fail-open de confiança: nunca bloqueia só por isso — D1 intacto).
+6. Só 1 modelo na cadeia → sem 2ª opinião possível; degrada para ⚠️ registrado (comportamento B).
+7. 2ª opinião indisponível (infra) → vale a 1ª, registrado como `second_opinion_unavailable`.
+
+**Saída:** `{ effective_verdict, effective_confidence, opinions[], divergent: boolean, warnings[] }`
+
+---
+
+### V7 — Sinais de outcome pós-merge (`review/outcomeSignals.ts` + `ReviewOutcomeReconciler`)
+
+**O que verifica:** se a aprovação **sobreviveu** aos fatos. Cinco sinais, todos
+determinísticos (join de banco / metadado git — zero IA):
+
+| Sinal | Detecção mecânica |
+|-------|-------------------|
+| Regressão no gate | `test_gate_jobs` de subtarefa seguinte da mesma tarefa falhando em código não tocado por ela (fase `post_dev`, base já contém o merge) |
+| Deploy falhou/rollback | Status do deploy azul-verde da tarefa + deploy de reversão em até X h |
+| Revert no git | Scan do histórico da branch de integração por commits `Revert` tocando arquivos do `files_changed` salvo na revisão |
+| Tarefa de retrabalho | Nova tarefa em N dias (default 7) cuja lista de arquivos alterados **intersecta** `files_changed` (interseção de conjuntos de paths) |
+| Blocker posterior | Blocker criado na tarefa/subtarefa após `verified` |
+
+**Como roda:** `ReviewOutcomeReconciler` no padrão dos reconciliadores existentes
+(boot + a cada 5 min): seleciona revisões `effective_verdict='aprovado'` com
+`merged_at` maduro (≥ 7 dias) e `outcome IS NULL`, avalia os 5 sinais, grava
+`outcome='survived'|'regressed'` + `outcome_evidence` (ids: deploy, commit revert,
+tarefa de retrabalho, blocker).
+
+---
+
+### V8 — Calibração por modelo (SQL puro, agrega V2+V5+V7)
+
+**O que verifica:** a capacidade **real** de cada modelo como revisor.
+
+```sql
+SELECT model,
+       FLOOR(confidence/10)*10 AS faixa,
+       COUNT(*) AS total,
+       SUM(outcome='survived')/COUNT(*) AS taxa_sobrevivencia,
+       SUM(citations_valid)/SUM(citations_total) AS taxa_citacoes_validas
+  FROM motor_subtask_reviews
+ WHERE outcome IS NOT NULL
+ GROUP BY model, faixa ORDER BY model, faixa;
+```
+
+Responde: *"quando o modelo X disse 90%+, quantas vezes tinha razão?"*. v1: expõe no
+Mapa de agentes/painel. Futuro (com dados): reordenar cadeia ANALYST por precisão
+medida e/ou limiar de 2ª opinião por modelo — política automática nasce do histórico,
+não de opinião.
+
+---
+
+## 5. Persistência
+
+Migration `0112_motor_subtask_reviews.sql` (drizzle; sequência atual: 0111):
+
+```sql
+CREATE TABLE motor_subtask_reviews (
+  id bigint unsigned AUTO_INCREMENT PRIMARY KEY,
+  subtarefa_id bigint unsigned NOT NULL,
+  execution_id varchar(100) NOT NULL,
+  round int NOT NULL,                    -- rodada de revisão (loop corretivo)
+  opinion_index tinyint NOT NULL,        -- 1 | 2 (segunda opinião)
+  model varchar(200),
+  session_key varchar(300),
+  verdict varchar(20) NOT NULL,          -- aprovado | reprovado | unavailable
+  confidence int NULL,                   -- declarada (0-100)
+  confidence_effective int NULL,         -- após rebaixamentos V2/V3/V4
+  summary text,
+  reasons json,
+  guidance text,
+  dev_justification text,                -- discussão do DEV, quando houver
+  criteria_total int, criteria_answered int,
+  citations_total int, citations_valid int,
+  citations_invalid json,
+  effort_flag tinyint(1) NOT NULL DEFAULT 0,
+  effective_verdict varchar(20) NULL,    -- veredito da rodada (só na opinião final)
+  divergent tinyint(1) NOT NULL DEFAULT 0,
+  warnings json,
+  files_changed json,                    -- git diff --name-only (insumo V7)
+  merged_at timestamp NULL,
+  outcome varchar(20) NULL,              -- survived | regressed (V7)
+  outcome_evidence varchar(400) NULL,
+  created_at timestamp NOT NULL DEFAULT (now()),
+  KEY idx_subtarefa_round (subtarefa_id, round),
+  KEY idx_outcome_pending (effective_verdict, merged_at, outcome)
+);
+```
+
+Sessão do revisor em `motor_agent_sessions` (schema 0026 já existente — sem alteração):
+`agent_id` do analista do projeto (aparece no Mapa), `close_reason` ∈
+`review_approved | review_rejected | review_unavailable`.
+
+## 6. Catálogo de governança — eventos → ações (estrutura de tabela clássica)
+
+Novos eventos/reações no catálogo (`motor_events`/`motor_patterns`/`motor_actions`/
+`motor_reactions`), cada um com flag própria no padrão H1–H5 (`flagResolver`), permitindo
+rollout gradual e rollback sem deploy:
+
+| Evento (code) | Category | Gatilho (pattern/match) | Reações (occurrence → action) | Flag |
+|---|---|---|---|---|
+| `review_verdict_rejected` | review | code exact | 1 → `review_return_to_dev` (correctiveContext na mesma sessão; primitivas: `session_send`, `chat_notify`, `audit_log`) | `MOTOR_REVIEW_REJECTION_ENABLED` |
+| `review_low_confidence` | review | code exact | 1 → `review_second_opinion` (próximo modelo da cadeia; primitivas: `session_create`, `audit_log`) · 2 → `chat_notify` | `MOTOR_REVIEW_SECOND_OPINION_ENABLED` |
+| `review_citation_mismatch` | review | code exact | 1 → `review_second_opinion` · 2 → `audit_log` (citações fantasmas no prompt da 2ª opinião) | idem |
+| `review_divergent_opinions` | review | code exact | 1 → `chat_notify_divergence` (mostra os dois lados) · 2 → `audit_log` | `MOTOR_REVIEW_ENABLED` |
+| `review_chain_exhausted` | review | code exact | 1 → `review_fail_open` (primitivas: `audit_log`, `chat_notify`, `feed_event` — subtarefa segue, D2) | `MOTOR_REVIEW_ENABLED` |
+| `review_outcome_regressed` | review | code exact | 1 → `calibration_record` (grava outcome; v1 sem ação corretiva automática) | `MOTOR_REVIEW_OUTCOMES_ENABLED` |
+
+Ações novas seguem `CatalogAction` (primitivas + `onPartialFailure`); nenhuma é
+terminal — bloqueio continua pertencendo exclusivamente ao caminho `worker_exhausted`
+existente (D1).
+
+## 7. Decomposição em tarefas pequenas e verificáveis
+
+Critérios do fatiamento (melhoria sobre a ideia original):
+- **Funções puras primeiro**: cada verificação nasce como módulo sem I/O com suíte
+  unitária própria — testável sem Console, sem banco, sem RabbitMQ (padrão que funcionou
+  no `whatsapp-channel.ts`).
+- **Cada tarefa é deployável isoladamente** atrás de flag (nada muda comportamento até a
+  tarefa de wiring ligar o default).
+- **Critério de aceite objetivo por tarefa**: testes verdes + comportamento determinístico
+  demonstrável. Tarefa que não consegue descrever seu aceite em testes não é fatiável —
+  essas viram a última tarefa, com o motor já revisando-as (meta: a camada de revisão
+  audita as próprias tarefas que a constroem, a partir da T7).
+
+| # | Tarefa | Escopo | Aceite objetivo |
+|---|--------|--------|-----------------|
+| T1 | Migration `motor_subtask_reviews` | Schema §5 via drizzle | Migration aplica/reverte em base local; `check` verde |
+| T2 | Parser de veredito (V1) | `review/verdictParser.ts` + testes | Suíte cobre: formatos tolerantes, clamp, ausente→unavailable, confiança null |
+| T3 | Grounding check (V2) | `review/citationCheck.ts` + testes | Citação válida/inválida/arquivo fora/normalização/sem-código (relatório) |
+| T4 | Cobertura + esforço (V3, V4) | `review/structuralChecks.ts` + testes | Contagem de critérios; flag de esforço por tabela de limiares |
+| T5 | Resolver de rodada (V6) | `review/resolveReviewRound.ts` + testes | Desempate, teto 2, 1 modelo só, 2ª indisponível, rebaixamentos |
+| T6 | `SubtaskReviewRunner` | Sessão Console + cadeia ANALYST (mesma query do start.ts) + retry 3×/modelo + prompt builder (régua V5 + critérios + PONTOS_DE_INCERTEZA) | Testes com `consoleApi` stub: cadeia esgotada→unavailable; cooldown respeitado |
+| T7 | Loop no `WorkerLauncher` | Parâmetro `runAnalystReview`, bloco entre gate e sucesso, texto "corrija ou justifique" no `CORREÇÃO OBRIGATÓRIA` | Teste do loop: reprovação→correctiveContext→nova tentativa; aprovação→sucesso; unavailable→fail-open |
+| T8 | Wiring no `SubtaskExecutionConsumer` + auditoria | Callback (independente de `noCode`, D3), chat/feed/operationLogger, flags | Smoke: subtarefa com e sem código passa pela revisão; registros nos 3 destinos |
+| T9 | Catálogo (eventos/reações §6) | Seed migration + flagResolver por ponto | Eventos classificam e disparam as ações esperadas em teste de integração do catálogo |
+| T10 | Reconciliador de outcomes (V7) | `outcomeSignals.ts` (puras) + `ReviewOutcomeReconciler` | Testes por sinal (revert, interseção de retrabalho, deploy, blocker, gate); reconciliador idempotente |
+| T11 | Calibração visível (V8) | Query agregada + exibição no Mapa de agentes/painel | Números batem com fixture conhecido; endpoint/tela documentados |
+| T12 | `PONTOS_DE_INCERTEZA` no DEV (D8) | Prompt resolver DEV + injeção no prompt de revisão | Protocolo parseado e injetado; sem seção → comportamento atual |
+
+Dependências: T1 ← (T6, T8, T10); T2–T5 ← T6/T7 (puras, paralelizáveis entre si);
+T7 ← T8; T9 independente (pode entrar cedo); T10 ← T1; T11 ← T10; T12 ← T6.
+
+Ordem sugerida: **T1 → T2/T3/T4 (paralelas, modelos locais ok — puras) → T5 → T6 → T9 →
+T7 → T8 → T12 → T10 → T11**.
+
+## 8. Riscos e mitigação
+
+| Risco | Mitigação |
+|-------|-----------|
+| Camada nova trava o motor | D2 fail-open + todas as ações não-terminais + flag global + flags por ponto (rollback sem deploy) |
+| Custo/tempo extra por subtarefa | 2ª opinião só em caso fraco; revisão ~2–10 min; monitorar via `motor_subtask_reviews` |
+| Confiança autoavaliada inflada (modelo local) | V2/V3/V4 rebaixam mecanicamente; V8 calibra e no futuro corrige limiares por modelo |
+| Grounding check falso-negativo (trecho reformatado) | Normalização tolerante + política só rebaixa confiança (nunca reprova sozinha) |
+| Loop infinito DEV↔analista | D1: tentativas limitadas pelo orçamento existente + timeout global |
+
+## 9. Fora de escopo da v1
+
+- Política automática de reordenação da cadeia por calibração (V8 só registra/exibe).
+- Selfconsistency (N amostras) — ferramenta futura do monitor, se os dados pedirem.
+- Mudança no fluxo de análise/planejamento (revisão é só pós-DEV).

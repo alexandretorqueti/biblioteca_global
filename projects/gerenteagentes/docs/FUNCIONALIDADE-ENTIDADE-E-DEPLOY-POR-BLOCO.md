@@ -1,0 +1,294 @@
+# Funcionalidade — entidade, branch por funcionalidade e deploy por bloco
+
+> Status: **PROPOSTA — v2 revisada pelo Alexandre** (2026-12-01)
+> Origem: ideia do Alexandre (conversa anterior + retomada em 01/12): entidade
+> `funcionalidade`, tarefas criadas dentro dela, branch única por funcionalidade,
+> flag `deploy_autorizado`, e no futuro ambiente de testes por funcionalidade.
+> v2 (01/12): decisões D10–D12 abaixo; resync temporal substituído por varredura
+> disparada por deploy (sugestão do Alexandre). Nada aqui está implementado.
+
+## 0. Decisões do Alexandre (01/12)
+
+| # | Decisão |
+|---|---------|
+| D10 | Criação de funcionalidade e vínculo de tarefas: **exclusivo do Alexandre**. Motor/analista nunca criam nem vinculam sozinhos. |
+| D11 | **Piloto:** a primeira funcionalidade será a própria **Revisão do Analista** (T1–T12 de `REVISAO-ANALISTA-SUBTAREFAS.md`) — o bloco que constrói a revisão testa o mecanismo de blocos. |
+| D12 | **Sem resync periódico.** Status simples: `em_andamento` \| `concluida`. Ao realizar **qualquer deploy**, o motor varre todas as funcionalidades `em_andamento` e faz o merge do código atual da base para elas. |
+
+## 1. Ideia original (como o Alexandre descreveu)
+
+1. Nova entidade **funcionalidade**; tarefas são criadas dentro dela.
+2. O motor, ao invés de criar branch a partir da base toda vez, cria **uma branch
+   única por funcionalidade**; cada subtarefa herda dela.
+3. A funcionalidade tem uma flag **`deploy_autorizado`**.
+4. Futuro: **ambiente de testes** onde funcionalidades sobem individualmente antes
+   de ir para produção.
+
+## 2. Problema que resolve
+
+Hoje o deploy é **oportunístico**: quando o motor ociosa, tudo que está em
+`deploy_requests` vai no mesmo lote (`DEPLOY-AGRUPADO-MOTOR-OCIOSO.md`). Não existe
+vínculo entre tarefas da mesma funcionalidade — se as tarefas A e B estão prontas e
+a C ainda está em desenvolvimento, A+B **vão para produção pela metade**. A
+entidade funcionalidade cria o bloco obrigatório: o conjunto só deploya junto,
+quando o Alexandre autorizar.
+
+## 3. Hierarquia de branches (melhoria central)
+
+A branch de funcionalidade **não substitui** a maquinaria existente (branches de
+integração por tarefa, gates diferenciais, validação) — ela **se insere entre a base
+e a tarefa**. Só o alvo do merge muda:
+
+```
+base-desenvolvimento            (= verdade de produção, sempre deployável)
+  └── feat/<slug-funcionalidade>   (NOVA: integration branch da funcionalidade)
+        └── motor-v3-work/integration-task-pX-N   (existente: por tarefa)
+              └── motor-v3/<tarefa>/<sub>/<tentativa> (existente: worktrees de subtarefa)
+```
+
+- **Hoje:** `promoteTaskBranch` mergeia a branch da tarefa em `base-desenvolvimento`
+  na conclusão.
+- **Com funcionalidade:** mergeia em `feat/<slug>` (mudança de 1 alvo no promote,
+  mantendo o lock de integração — escopado por funcionalidade).
+- **Subtarefas herdam da funcionalidade** automaticamente: a branch da tarefa é
+  criada/sincronizada a partir de `feat/<slug>`, e os worktrees de subtarefa saem
+  dela (mecânica atual intacta).
+- **A base não recebe nada da funcionalidade até o deploy autorizado** — isso é o
+  que garante que funcionalidade incompleta nunca chega a produção.
+
+### Sincronização — varredura disparada por deploy (D12)
+
+A base **só muda em um momento: no deploy**. Portanto a sincronização é dirigida a
+evento, não a tempo:
+
+1. **Gatilho:** após qualquer deploy com sucesso confirmado, o motor varre todas as
+   funcionalidades `em_andamento` e faz `merge base → feat/<slug>` em cada uma.
+2. **Invariante:** *após todo deploy, toda funcionalidade em andamento está
+   sincronizada com a base.* Como a base só muda via deploy, nenhuma funcionalidade
+   fica atrasada em silêncio — **não existe etapa de resync pré-deploy**.
+3. **Isolamento de falha:** a varredura roda DEPOIS do deploy confirmado e nunca o
+   afeta. Conflito textual em uma funcionalidade Y → `sync_state='conflict'` +
+   alerta no chat; o deploy que disparou a varredura permanece intacto.
+4. **Idempotência/crash:** cada funcionalidade guarda `last_synced_base_sha`; a
+   varredura só mergeia se `last_synced_base_sha != HEAD da base`. Reconciliador de
+   boot refaz varredura interrompida (motor morre no meio → recupera sem duplicar).
+5. **Quebra semântica** (merge limpo que quebra código): não roda gate por
+   varredura (caro com N funcionalidades); será capturada pelo gate diferencial da
+   **próxima subtarefa** que retomar trabalho na feat — onde o custo já existe hoje.
+6. **Pré-condição de autorização** (§4) verifica: `sync_state='ok'` e
+   `last_synced_base_sha == HEAD da base` (ou seja: nenhum deploy aconteceu desde a
+   última varredura sem que esta funcionalidade tenha sido sincronizada).
+
+## 4. Entidade e ciclo de vida
+
+Tabela `funcionalidades`:
+
+```sql
+CREATE TABLE funcionalidades (
+  id bigint unsigned AUTO_INCREMENT PRIMARY KEY,
+  project_slug varchar(100) NOT NULL,
+  slug varchar(120) NOT NULL,            -- nome curto p/ branch feat/<slug>
+  nome varchar(200) NOT NULL,
+  descricao text,
+  base_branch varchar(200) NOT NULL DEFAULT 'base-desenvolvimento',
+  status varchar(20) NOT NULL DEFAULT 'em_andamento',  -- em_andamento | concluida (D12)
+  sync_state varchar(20) NOT NULL DEFAULT 'ok',        -- ok | conflict
+  last_synced_base_sha char(40) NULL,                  -- invariante da varredura (D12)
+  deploy_autorizado tinyint(1) NOT NULL DEFAULT 0,   -- decisão humana (só Alexandre, D10)
+  autorizado_por varchar(100) NULL,
+  autorizado_em timestamp NULL,
+  ambiente_teste_url varchar(300) NULL,  -- §7 (futuro)
+  created_at timestamp NOT NULL DEFAULT (now()),
+  updated_at timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_projeto_slug (project_slug, slug)
+);
+-- tarefas ganham: funcionalidade_id bigint unsigned NULL (FK; NULL = fluxo atual)
+```
+
+Estados (simples, D12): `em_andamento → concluida`. Conflito não é status — é a
+flag `sync_state` dentro de `em_andamento`. `concluida` = deploy autorizado,
+bloco mergeado na base (no-ff) e deployado; a branch `feat/<slug>` é encerrada.
+
+- **Compatibilidade total:** tarefa sem `funcionalidade_id` segue o fluxo atual
+  (lote oportunista). Nada muda até existir funcionalidade criada — e só o
+  Alexandre cria (D10).
+- **Deploy vira transição auditada, não só flag:** `deploy_autorizado=1` só é
+  aceito/honrado pelo motor se as pré-condições verificáveis estiverem verdes
+  (todas as tarefas da funcionalidade `completed`+verificadas; `sync_state='ok'`;
+  `last_synced_base_sha == HEAD da base`). A decisão continua sendo humana e
+  explícita (princípio 8 do plano event-driven), mas o motor **valida e recusa com
+  motivo** — não deploya bloco pela metade se uma tarefa ficou pendurada.
+- **Promoção à base no deploy:** merge `feat/<slug> → base` com `--no-ff` (commit
+  de merge único preserva o bloco no histórico = rollback da funcionalidade
+  inteira com 1 revert). Depois, blue-green normal a partir da base (script atual).
+  Em seguida, a varredura (D12) sincroniza as demais funcionalidades com a nova base.
+- **Descarte:** funcionalidade que não vai mais sair é marcada `concluida` com
+  observação de descarte (ou removida logicamente — detalhe de UI); a branch é
+  preservada para referência. Tarefas podem ser movidas para outra funcionalidade
+  **antes** do primeiro merge da tarefa.
+
+## 5. Lote de deploy (mudança no `deploy_requests`)
+
+- `deploy_requests` ganha `funcionalidade_id NULL`.
+- **Regra de drenagem do lote (motor ocioso):**
+  - Pedidos SEM funcionalidade → comportamento atual (lote oportunista).
+  - Pedidos COM funcionalidade → só entram no lote quando
+    `deploy_autorizado=1` **e** o bloco está completo (§4). Enquanto isso, ficam
+    retidos com status visível (`aguardando_bloco`).
+- Um bloco autorizado entra como **1 item de deploy** (merge no-ff + gate +
+  blue-green), independente de quantas tarefas contenha.
+
+## 6. Integrações com o que já está desenhado
+
+- **Revisão do analista** (`REVISAO-ANALISTA-SUBTAREFAS.md`): sem mudança — a
+  revisão continua por subtarefa. O veredito agregado da funcionalidade (todas as
+  revisões do bloco) vira insumo do painel de autorização (§7).
+- **Calibração V8:** `outcome='regressed'` de uma funcionalidade inteira (revert
+  do merge commit) é detectado mais facilmente — o commit de merge no-ff é a chave.
+- **Mapa de agentes:** nova visão "Funcionalidades" — tarefas agrupadas, status,
+  revisões, gate do bloco, toggle `deploy_autorizado` (com validação das
+  pré-condições e motivo quando recusado).
+- **Analista:** ao planejar tarefa com `funcionalidade_id`, o prompt recebe o
+  contexto da funcionalidade (descrição + tarefas irmãs + o que já foi integrado
+  na `feat/<slug>`) — evita trabalho duplicado entre tarefas do mesmo bloco.
+
+## 7. Ambiente de testes por funcionalidade (fase futura, já provisionada no desenho)
+
+Como cada funcionalidade = 1 branch, o ambiente individual fica trivial:
+- Sob demanda (decisão do Alexandre, D10) enquanto a funcionalidade está
+  `em_andamento`, o motor sobe um **compose project dedicado**
+  (`biblioteca-test-<slug>`, portas próprias, volumes próprios) buildado a partir
+  de `feat/<slug>` — mesmo padrão dos slots blue/green, sem tocá-los.
+- URL registrada em `ambiente_teste_url`; link visível no Mapa de agentes.
+- Derrubado automaticamente quando a funcionalidade vira `concluida` (deployada
+  ou descartada), com carência de N dias.
+- Evolução possível: 1 ambiente efêmero por funcionalidade ativa sob demanda,
+  com dados de seed — decisão adiada até o fluxo principal estar rodando.
+
+## 8. Gestão de falhas — conflito de merge e deploy falho (PROPOSTA, aguardando confirmação)
+
+Princípio unificador: o motor se autocorrige criando **tarefa de correção dentro da
+própria funcionalidade**; bloqueio só no nível de **funcionalidade** (nunca das
+tarefas) e só após o orçamento de tentativas existente estourar (`worker_exhausted`
+→ governança — D1 respeitada). Tarefas do bloco permanecem `completed`.
+
+### 8.1 Conflito no merge da varredura (base→feat)
+
+1. `merge --abort` imediato — a feat nunca fica meio-mergeada; `sync_state='conflict'`
+   + arquivos e SHAs dos dois lados gravados.
+2. Evento `feature_sync_conflict` → alerta no chat + **criação automática de tarefa
+   de correção na funcionalidade** (máximo 1 aberta por vez — checagem antes de criar).
+3. A tarefa é uma subtarefa normal: DEV recebe o contexto do conflito (arquivos,
+   lado base, lado feat), resolve o merge em worktree, **gate diferencial valida**
+   (build+testes) e a **revisão do analista audita** a resolução.
+4. Resolvido → `sync_state='ok'`, `last_synced_base_sha` atualizado.
+5. Estourou o orçamento → funcionalidade **bloqueada** (registro em `bloqueios` com
+   `funcionalidade_id`) + alerta para decisão humana.
+
+Enquanto `conflict` aberto: autorização de deploy recusada na pré-condição;
+desenvolvimento das demais tarefas continua (lock de integração da feat serializa
+promote × tarefa de correção).
+
+### 8.2 Falha no deploy do bloco
+
+1. **Transitória** (host, script, timeout) → retry/reconciliação do fluxo de deploy
+   atual; nada bloqueia.
+2. **Definitiva** → `deploy_autorizado` **revogado automaticamente** (autorização
+   consumida pela tentativa; re-deploy exige nova decisão humana — princípio 8) +
+   registro em `bloqueios` com `funcionalidade_id` (coluna nova; UI de desbloqueio
+   existente passa a enxergar bloqueios de funcionalidade).
+3. **Classificação determinística da causa** (diagnóstico do gate/blue-green):
+   - **Código** (gate do bloco vermelho, build quebra) → revoga autorização + cria
+     **tarefa de correção na funcionalidade** com o diagnóstico no briefing.
+   - **Infraestrutura** → alerta + bloqueio direto para decisão humana (tarefa de
+     código não resolve host caído).
+4. **A base mantém o merge do bloco (fix-forward):** a base é a verdade integrada;
+   produção alcança a base no próximo deploy bem-sucedido (mesma regra do lote
+   atual). Revert do merge-commit `--no-ff` só por comando humano explícito.
+5. Corrigida a causa → Alexandre re-autoriza → novo deploy do bloco. Correção que
+   estourar orçamento → funcionalidade segue bloqueada, decisão humana.
+
+### 8.3 Catálogo — novos eventos/reações
+
+| Evento | Reações (occurrence) | Flag |
+|---|---|---|
+| `feature_sync_conflict` | 1 → `feature_create_fix_task` · 2 → `chat_notify` | `MOTOR_FEATURES_AUTOFIX_ENABLED` |
+| `feature_deploy_failed_code` | 1 → `feature_revoke_authorization` · 2 → `feature_create_fix_task` · 3 → `chat_notify` | idem |
+| `feature_deploy_failed_infra` | 1 → `feature_revoke_authorization` · 2 → `feature_block` · 3 → `chat_notify` | `MOTOR_FEATURES_ENABLED` |
+| `feature_fix_exhausted` | 1 → `feature_block` (bloqueios + `funcionalidade_id`) · 2 → `chat_notify` (decisão humana) | `MOTOR_FEATURES_ENABLED` |
+
+## 9. Fatiamento em tarefas pequenas e verificáveis (planejamento operacional)
+
+Critérios: cada tarefa = 1 módulo/migração; funções puras com suíte unitária antes de
+qualquer integração; cada tarefa é deployável isolada sem mudar comportamento (flags);
+aceite objetivo em testes. Marcações: **[P]** = pura/unitária (candidata a DEV local
+em paralelo); **[M]** = conjunto mínimo para o piloto D11.
+
+### Fase 0 — Entidade
+
+| # | Tarefa | Escopo (só isso) | Aceite objetivo |
+|---|--------|------------------|-----------------|
+| GF1 **[M]** | Migration | `funcionalidades` (§4) + colunas `tarefas.funcionalidade_id NULL`, `deploy_requests.funcionalidade_id NULL`, `bloqueios.funcionalidade_id NULL` | Migration aplica/reverte em base local; testes atuais verdes; zero mudança de comportamento |
+| GF2 **[M]** | CRUD API | Rotas de funcionalidades: create/list/get/update + toggle `deploy_autorizado` (sem pré-condições ainda) + vínculo de tarefa existente | Testes de rota (201/404/409 slug duplicado); tarefa sem vínculo inalterada |
+| GF3 | UI Mapa de agentes | Painel Funcionalidades: lista, criação, vínculo, toggle, `sync_state` visível | Tela documentada; toggle opera contra a API (pré-condições entram na GF10) |
+
+### Fase 1 — Mecânica de branch
+
+| # | Tarefa | Escopo | Aceite |
+|---|--------|--------|--------|
+| GF4 **[M]** | Branch `feat/<slug>` | Criar a branch a partir de `base_branch` ao iniciar a funcionalidade; gravar SHA; idempotente | Teste com repo git temporário: cria 1x; re-execução não duplica; aponta para HEAD da base |
+| GF5 **[M]** | Promote com alvo na feat | `promoteTaskBranch`: tarefa com `funcionalidade_id` → merge na `feat/<slug>` sob lock de integração da funcionalidade; sem funcionalidade → fluxo atual intocado | Teste: com feat, base não muda; sem feat, comportamento atual (testes existentes verdes) |
+| GF6 **[M]** | Tarefa herda da feat | Integration branch da tarefa criada/sincronizada a partir de `feat/<slug>` quando houver funcionalidade | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat |
+
+### Fase 2 — Varredura pós-deploy (D12)
+
+| # | Tarefa | Escopo | Aceite |
+|---|--------|--------|--------|
+| GF7 **[P]** | `planFeatureSync` (pura) | Função pura: features (status, sync_state, last_synced_base_sha) + baseHead → lista a mergear; ignora `concluida`, `conflict` e já sincronizadas | Suíte unitária: nenhuma pendente, sha igual/diferente, conflict ignorado, concluida ignorada |
+| GF8 **[M]** | Executor + hook pós-deploy | Após deploy confirmado: `merge base→feat` por feature do plano + atualiza `last_synced_base_sha`; conflito → `merge --abort` + `sync_state='conflict'` + alerta chat (autofix só na GF14); nunca afeta o deploy disparador | Teste com repo temporário: merge limpo atualiza sha; conflito aborta limpo e marca; falha no meio não suja repo; deploy segue `deployed` |
+| GF9 | Reconciliador de boot | Boot+ciclo: `em_andamento` com sha divergente e sem varredura ativa → refaz (claim idempotente no padrão dos reconciliadores existentes) | Teste: crash simulado no meio → boot completa sem duplicar merge |
+
+### Fase 3 — Deploy por bloco
+
+| # | Tarefa | Escopo | Aceite |
+|---|--------|--------|--------|
+| GF10 **[M]** **[P-parcial]** | Retenção + pré-condições | `DeployDrainPolicy`: pedidos com funcionalidade só drenam com `deploy_autorizado=1` + todas tarefas completed/verified + `sync_state='ok'` + sha sincronizado; toggle da API (GF2) passa a validar e recusar com motivo | Testes da policy (pura): bloco incompleto retido `aguardando_bloco`; sem funcionalidade = lote atual |
+| GF11 **[M]** | Deploy do bloco | Merge `feat→base` `--no-ff` (1 commit) + gate do conjunto + blue-green como 1 item; sucesso → funcionalidade `concluida`, tarefas `deployed` | Integração: bloco vira 1 merge commit; `revert` único remove o bloco inteiro da base |
+| GF12 | Falha de deploy (§8.2) | Definitiva: revoga `deploy_autorizado` + `bloqueios.funcionalidade_id` (tarefas seguem completed) + classificação código/infra | Teste: falha código → flag revogada + bloqueio na funcionalidade, tarefas intactas; infra → bloqueio sem tarefa de correção |
+
+### Fase 4 — Autofix e catálogo (§8)
+
+| # | Tarefa | Escopo | Aceite |
+|---|--------|--------|--------|
+| GF13 | Seed do catálogo | Eventos/reações §8.3 + flags `MOTOR_FEATURES_ENABLED` / `MOTOR_FEATURES_AUTOFIX_ENABLED` (seed migration + flagResolver nos pontos) | Teste do catálogo: eventos classificam e disparam ações na ordem; flags desligadas = zero efeito |
+| GF14 | Autofix de conflito (§8.1) | Criação automática de tarefa de correção na feat (máx. 1 aberta) com briefing: arquivos, lado base, lado feat, SHAs; resolução validada por gate + revisão do analista | Teste: conflito gera 1 tarefa com briefing completo; conflito adicional com tarefa aberta não duplica |
+| GF15 | Autofix de deploy por código | Mesma mecânica da GF14 com diagnóstico do deploy no briefing | Teste análogo |
+
+### Fase 5 — Complementos
+
+| # | Tarefa | Escopo | Aceite |
+|---|--------|--------|--------|
+| GF16 | Contexto no prompt do analista | Análise de tarefa com funcionalidade recebe: descrição do bloco, tarefas irmãs, estado da feat | Snapshot do prompt cita o contexto |
+| GF17 | Ambiente de testes (§7) | Compose project dedicado sob demanda + URL + teardown ao concluir | Sobe/derruba sem tocar blue/green |
+
+### Ordem, paralelismo e piloto
+
+- **Conjunto mínimo do piloto [M]:** GF1 → GF2 → GF4 → GF5 → GF6 → GF7 → GF8 → GF10 → GF11.
+- Sequência completa: mínimo, depois GF12 → GF9 → GF13 → GF14 → GF15 → GF3 → GF16 → GF17.
+- **Paralelizáveis (DEV local):** GF7 (pura) e a policy da GF10; GF3 (UI) liberada após GF2.
+- **As tarefas GF rodam no fluxo ATUAL** (avulsas, lote oportunista). O mecanismo de
+  blocos só passa a ser usado no piloto: a funcionalidade "Revisão do Analista"
+  (T1–T12) será criada pelo Alexandre (D10) após GF11 estar em produção.
+- Flags: tudo atrás de `MOTOR_FEATURES_ENABLED` (default desligado até o piloto);
+  autofix atrás de `MOTOR_FEATURES_AUTOFIX_ENABLED`.
+
+## 10. Riscos e mitigação
+
+| Risco | Mitigação |
+|-------|-----------|
+| Branch longa conflita com a base | Varredura a cada deploy (D12): divergência só existe entre deploys, e é resolvida no evento que a cria |
+| Duas funcionalidades no mesmo arquivo | Conflito aparece na varredura pós-deploy do primeiro bloco (alerta imediato, `sync_state='conflict'`), antes de virar problema no deploy do segundo |
+| Varredura quebrar deploy que a disparou | Impossível por construção: varredura roda após sucesso confirmado, em transações separadas, falha só marca a funcionalidade |
+| Bloco segurado para sempre (esquecimento) | Alerta no chat quando funcionalidade ficar pronta (todas as tarefas completed) sem autorização por N dias |
+| Mudar alvo do promote quebra fluxo atual | Tarefas sem funcionalidade mantêm alvo `base`; mudança só quando `funcionalidade_id` existe |
+| Ambiente de testes consumir recurso do host | G7 por último, com teardown automático e limite de ambientes simultâneos |
