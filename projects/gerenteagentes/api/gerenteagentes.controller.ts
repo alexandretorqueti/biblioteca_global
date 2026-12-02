@@ -48,6 +48,105 @@ export class GerenteAgentesController {
     });
   }
 
+// ============================================================================
+  // FUNCIONALIDADES — CRUD (GF2, §9 do doc FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md)
+  //
+  // Rotas de funcionalidades: create/list/get/update + vínculo de tarefa +
+  // toggle de deploy_autorizado. SEM validação de pré-condições de deploy —
+  // a retenção do bloco e a recusa com motivo entram na GF10 (DeployDrainPolicy).
+  // D10 (exclusividade do Alexandre) ainda não é aplicada aqui — GF3/UI.
+  // ============================================================================
+
+  /** Cria funcionalidade. Slug duplicado no mesmo projeto → 409. */
+  @Post('funcionalidades')
+  @Roles('admin', 'gerente')
+  criarFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Body() body: {
+      projectSlug?: string;
+      slug?: string;
+      nome?: string;
+      descricao?: string | null;
+      baseBranch?: string;
+    },
+  ) {
+    return this.service.criarFuncionalidade(projeto, {
+      projectSlug: body?.projectSlug ?? '',
+      slug: body?.slug ?? '',
+      nome: body?.nome ?? '',
+      descricao: body?.descricao ?? null,
+      baseBranch: body?.baseBranch,
+    });
+  }
+
+  /** Lista funcionalidades (todas, ou de um projeto gerenciado). */
+  @Get('funcionalidades')
+  @Roles('admin', 'gerente')
+  listarFuncionalidades(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Query('managedProjectId') managedProjectId?: string,
+  ) {
+    return this.service.listarFuncionalidades(projeto, {
+      managedProjectId: managedProjectId ? Number(managedProjectId) : undefined,
+    });
+  }
+
+  /** Vincula tarefa existente a uma funcionalidade (set funcionalidade_id). */
+  @Post('funcionalidades/:id/tarefas/:taskId/vincular')
+  @Roles('admin', 'gerente')
+  vincularTarefaAFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+  ) {
+    return this.service.vincularTarefa(projeto, taskId, { funcionalidadeId: id });
+  }
+
+  /** Obtém funcionalidade por id. Id inexistente → 404. */
+  @Get('funcionalidades/:id')
+  @Roles('admin', 'gerente')
+  obterFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.obterFuncionalidade(projeto, id);
+  }
+
+  /** Atualiza campos editáveis da funcionalidade (slug imutável). */
+  @Patch('funcionalidades/:id')
+  @Roles('admin', 'gerente')
+  atualizarFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: {
+      nome?: string;
+      descricao?: string | null;
+      baseBranch?: string;
+      status?: 'em_andamento' | 'concluida';
+    },
+  ) {
+    return this.service.atualizarFuncionalidade(projeto, id, body ?? {});
+  }
+
+  /**
+   * Flip da flag deploy_autorizado (grava autorizado_por/autorizado_em ao
+   * autorizar) e devolve o novo estado. SEM validação de pré-condições —
+   * comportamento explícito da GF2; a retenção/recusa entram na GF10.
+   */
+  @Post('funcionalidades/:id/toggle-deploy-autorizado')
+  @Roles('admin', 'gerente')
+  toggleDeployAutorizado(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { autorizadoPor?: string },
+    @CurrentUser() usuario?: UsuarioAutenticado,
+  ) {
+    return this.service.toggleDeployAutorizado(projeto, id, {
+      autorizadoPor:
+        body?.autorizadoPor ?? (usuario?.email || usuario?.username) ?? undefined,
+    });
+  }
+
   // ============================================================================
   // AÇÕES DE TAREFA
   // ============================================================================
