@@ -189,7 +189,9 @@ export async function integrateCommitIntoBase(
       await git(['commit', '--no-edit'], worktreePath)
       const { stdout: headOut } = await git(['rev-parse', 'HEAD'], worktreePath)
       const mergedCommit = headOut.trim()
-      await git(['push', opts.remote, `HEAD:${targetBranch}`], worktreePath)
+      // Destino totalmente qualificado: de HEAD destacado, git não infere
+      // refs/heads/ quando a branch ainda não existe no remoto (feat recém-criada).
+      await git(['push', opts.remote, `HEAD:refs/heads/${targetBranch}`], worktreePath)
       return {
         ok: true, alreadyContained: false,
         targetCommit: mergedCommit, baseCommit: mergedCommit,
