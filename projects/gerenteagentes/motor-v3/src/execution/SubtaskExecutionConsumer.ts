@@ -10,6 +10,7 @@ import type { DevelopmentPrompt, WorkerLauncher, WorkerResult } from '../worker-
 import type { MySqlDevelopmentExecutionRepository, SubtaskExecutionContext } from './DevelopmentExecutionRepository.js'
 import { GitWorktreePreparer, IntegrationBaseSyncConflictError, IntegrationBranchMissingError } from './GitWorktreePreparer.js'
 import type { PreparedWorktree } from './GitWorktreePreparer.js'
+import { resolveTaskLineageBase, type TaskLineageBase } from '../features/lineage-base.js'
 import type {
   BaselinePreflightRecovery,
   TestGateOrchestrator,
@@ -45,6 +46,20 @@ export function extractExternalOperationPaths(response: string): string[] {
     }
   }
   return [...paths]
+}
+
+/**
+ * GF6: base de linhagem efetiva do contexto de execução. Com vínculo de
+ * funcionalidade devolve `feat/<slug>` (o chamador passa ao preparer e
+ * preserva a base da entidade como fallback explícito); sem vínculo devolve
+ * null e o fluxo segue idêntico ao histórico.
+ */
+function lineageBaseFor(execution: SubtaskExecutionContext): TaskLineageBase | null {
+  return resolveTaskLineageBase({
+    funcionalidadeId: execution.funcionalidadeId,
+    funcionalidadeSlug: execution.funcionalidadeSlug,
+    baseBranch: execution.baseBranch,
+  })
 }
 
 export class SubtaskExecutionConsumer {
@@ -168,12 +183,17 @@ export class SubtaskExecutionConsumer {
     if (this.testGate && !noCode) {
       let integration
       try {
+        // GF6: tarefa vinculada a funcionalidade → linhagem efetiva feat/<slug>;
+        // sem vínculo, baseBranch segue exatamente como hoje.
+        const lineage = lineageBaseFor(execution)
         integration = await this.worktrees.prepareIntegration({
           taskId: execution.taskId,
           repoPath: execution.repoPath,
           repoPathHost: execution.repoPathHost,
           projectLayout: execution.projectLayout,
-          baseBranch: execution.baseBranch,
+          ...(lineage
+            ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: execution.baseBranch }
+            : { baseBranch: execution.baseBranch }),
           // Sincroniza a linhagem com a base promovida ANTES do baseline: sem
           // isso a subtarefa é programada sobre um checkout sem os contratos que
           // outras tarefas já promoveram (loop worker_exhausted isas-mt-08/1497).
@@ -181,7 +201,10 @@ export class SubtaskExecutionConsumer {
         })
         await this.log(operationId, sequence++, message, {
           phase: 'primitive', outcome: 'succeeded', subtaskId, primitiveCode: 'prepare_integration_worktree',
-          result: { workspacePath: integration.integrationPath, branch: integration.integrationBranch, baseCommit: integration.baseCommit },
+          result: {
+            workspacePath: integration.integrationPath, branch: integration.integrationBranch, baseCommit: integration.baseCommit,
+            ...(integration.lineageRef ? { lineageRef: integration.lineageRef } : {}),
+          },
         })
         if (integration.lineage) {
           await this.log(operationId, sequence++, message, {
@@ -266,11 +289,14 @@ export class SubtaskExecutionConsumer {
 
     let workspace: PreparedWorktree
     try {
+      const lineage = lineageBaseFor(execution)
       workspace = await this.worktrees.prepare({
         taskId: execution.taskId,
         subtaskId,
         repoPath: execution.repoPath,
-        baseBranch: execution.baseBranch,
+        ...(lineage
+          ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: execution.baseBranch }
+          : { baseBranch: execution.baseBranch }),
       })
       if (this.environmentPreparer && !noCode) await this.environmentPreparer.prepare(workspace.path)
     } catch (error) {
@@ -550,9 +576,13 @@ export class SubtaskExecutionConsumer {
     const execution = await this.repository.getExecutionContext(input.message.taskId, subtaskId)
     if (!execution || !this.baselineRecovery) return
     this.validateContext(execution)
+    const lineage = lineageBaseFor(execution)
     const integration = await this.worktrees.prepareIntegration({
       taskId: execution.taskId, repoPath: execution.repoPath, repoPathHost: execution.repoPathHost,
-      projectLayout: execution.projectLayout, baseBranch: execution.baseBranch,
+      projectLayout: execution.projectLayout,
+      ...(lineage
+        ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: execution.baseBranch }
+        : { baseBranch: execution.baseBranch }),
     })
     const recovered = await this.baselineRecovery.completeHandoff(execution, integration, input.message)
     if (!recovered.success || !recovered.baseline) {

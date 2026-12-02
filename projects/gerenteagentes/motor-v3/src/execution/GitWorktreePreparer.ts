@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { access, cp, mkdir, rename, rm, stat } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { normalizeFeatureSlug } from '../features/feature-slug.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -31,6 +32,11 @@ export interface PreparedWorktree {
   recoveries?: WorktreeRecovery[]
   artifactSalvage?: WorktreeArtifactSalvage[]
   lineage?: LineageSyncReport
+  /**
+   * GF6: ref de linhagem efetivamente usada (feat/<slug>) quando a tarefa
+   * pertence a uma funcionalidade; ausente quando a base não é linhagem feat.
+   */
+  lineageRef?: string
 }
 
 /**
@@ -45,6 +51,8 @@ export type LineageSkipReason =
   | 'subtask_worktree_dirty'
   | 'subtask_worktree_detached'
   | 'subtask_fast_forward_failed'
+  /** GF6: merge da feat local (sem origin/feat) falhou — degrada sem bloquear preflight. */
+  | 'lineage_local_conflict'
 
 /** Resultado da sincronização da linhagem da tarefa com a base promovida. */
 export interface LineageSyncReport {
@@ -108,6 +116,12 @@ export interface WorktreeCleanupReport {
 export interface IntegrationBranchSyncInput {
   taskId: string
   repoPath: string
+  /**
+   * Base efetiva da integração. GF6: quando começa com `feat/` (linhagem de
+   * funcionalidade), fetch é best-effort e a fonte do merge degrada para o ref
+   * local quando não há `origin/feat` acessível; bases de projeto mantêm a
+   * sequência histórica (fetch obrigatório, fonte sempre origin/).
+   */
   baseBranch: string
 }
 
@@ -167,10 +181,12 @@ export async function validateStandaloneRepoMappings(entries: StandaloneRepoMapp
 export class GitWorktreePreparer {
   constructor(private readonly root: string) {}
 
-  async prepare(input: { taskId: string; subtaskId: number; repoPath: string; repoPathHost?: string | null; projectLayout?: ProjectLayout | null; baseBranch: string }): Promise<PreparedWorktree> {
+  async prepare(input: { taskId: string; subtaskId: number; repoPath: string; repoPathHost?: string | null; projectLayout?: ProjectLayout | null; baseBranch: string; lineageFallbackBase?: string | null }): Promise<PreparedWorktree> {
     if (!input.repoPath || !input.baseBranch) throw new Error('Projeto sem repo_path ou branch_trabalho configurados')
     const repoPath = await this.resolveRepoPath(input.repoPath, input.repoPathHost, input.projectLayout)
     await this.assertGitAvailable()
+    // GF6: linhagem feat — garante o ref local antes de criar a integração a partir dela.
+    const lineageRef = await this.ensureFeatureLineageRef(repoPath, input.baseBranch, input.lineageFallbackBase)
     const safeTaskId = input.taskId.replace(/[^a-zA-Z0-9._-]/g, '-')
     // `motor-v3` já é uma branch histórica; Git não permite refs filhas de
     // uma branch existente (`motor-v3/...`). O runtime usa namespace próprio.
@@ -184,7 +200,7 @@ export class GitWorktreePreparer {
     const recoveries = [...integration.recoveries]
     const artifactSalvage = integration.artifactSalvage ? [...integration.artifactSalvage] : []
     const existingCommit = await this.existingWorktreeCommit(repoPath, path, branch)
-    if (existingCommit) return { path, branch, baseCommit: existingCommit, integrationPath, integrationBranch: taskBranch, recoveries, artifactSalvage }
+    if (existingCommit) return { path, branch, baseCommit: existingCommit, integrationPath, integrationBranch: taskBranch, recoveries, artifactSalvage, lineageRef }
     if (await this.exists(path) || await this.isRegisteredWorktree(repoPath, path)) {
       const salvage = await this.removeBrokenSubtaskWorktree(input.taskId, repoPath, path)
       if (salvage) {
@@ -212,12 +228,14 @@ export class GitWorktreePreparer {
     } else {
       await execFileAsync('git', ['worktree', 'add', '-b', branch, path, baseCommit], { cwd: repoPath })
     }
-    return { path, branch, baseCommit, integrationPath, integrationBranch: taskBranch, recoveries, artifactSalvage }
+    return { path, branch, baseCommit, integrationPath, integrationBranch: taskBranch, recoveries, artifactSalvage, lineageRef }
   }
 
-  async prepareIntegration(input: { taskId: string; repoPath: string; repoPathHost?: string | null; projectLayout?: ProjectLayout | null; baseBranch: string; subtaskId?: number }): Promise<PreparedWorktree> {
+  async prepareIntegration(input: { taskId: string; repoPath: string; repoPathHost?: string | null; projectLayout?: ProjectLayout | null; baseBranch: string; subtaskId?: number; lineageFallbackBase?: string | null }): Promise<PreparedWorktree> {
     const repoPath = await this.resolveRepoPath(input.repoPath, input.repoPathHost, input.projectLayout)
     await this.assertGitAvailable()
+    // GF6: linhagem feat — o ref local é garantido antes de qualquer criação/sync.
+    const lineageRef = await this.ensureFeatureLineageRef(repoPath, input.baseBranch, input.lineageFallbackBase)
     const safeTaskId = input.taskId.replace(/[^a-zA-Z0-9._-]/g, '-')
     const branch = `motor-v3-work/integration-${safeTaskId}`
     const path = resolve(this.root, safeTaskId, 'integration')
@@ -237,7 +255,39 @@ export class GitWorktreePreparer {
       })
       : undefined
     const prepared = await this.prepareNamedWorktree(repoPath, input.baseBranch, branch, path, input.taskId)
-    return { path, branch, baseCommit: prepared.commit, integrationPath: path, integrationBranch: branch, recoveries: prepared.recoveries, artifactSalvage: prepared.artifactSalvage, lineage }
+    return { path, branch, baseCommit: prepared.commit, integrationPath: path, integrationBranch: branch, recoveries: prepared.recoveries, artifactSalvage: prepared.artifactSalvage, lineage, lineageRef }
+  }
+
+  /**
+   * GF6: garante o ref local `feat/<slug>` quando a base efetiva da tarefa é a
+   * branch da funcionalidade. Segue o padrão de idempotência do
+   * `ensureFeatureBranch` (GF4): ref existente nunca é resetada nem movida;
+   * ausente → criada da base_branch da entidade (`lineageFallbackBase`) ou, na
+   * impossibilidade dela, de `origin/feat/<slug>` (fetch best-effort). Corrida
+   * ("already exists") é re-execução bem-sucedida, não erro. Base que não é
+   * feat retorna imediatamente sem executar nenhum comando git — a sequência
+   * histórica permanece byte a byte para tarefa sem vínculo.
+   */
+  private async ensureFeatureLineageRef(repoPath: string, baseBranch: string, lineageFallbackBase?: string | null): Promise<string | undefined> {
+    if (!baseBranch.startsWith('feat/')) return undefined
+    normalizeFeatureSlug(baseBranch.slice('feat/'.length), 'funcionalidade_slug')
+    if (await this.branchExists(repoPath, baseBranch)) return baseBranch
+    let source: string | null = null
+    const fallback = lineageFallbackBase ? String(lineageFallbackBase).trim() : ''
+    if (fallback && await this.refExists(repoPath, fallback)) {
+      source = await this.revParse(repoPath, fallback)
+    }
+    if (!source) {
+      await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repoPath }).catch(() => undefined)
+      if (await this.refExists(repoPath, `origin/${baseBranch}`)) source = await this.revParse(repoPath, `origin/${baseBranch}`)
+    }
+    if (!source) throw new Error(`lineage_base_indisponivel: não foi possível criar ${baseBranch} em ${repoPath} (sem base da entidade e sem origin/${baseBranch})`)
+    try {
+      await execFileAsync('git', ['branch', baseBranch, source], { cwd: repoPath })
+    } catch (error) {
+      if (!/already exists/i.test(describeError(error))) throw error
+    }
+    return baseBranch
   }
 
   /**
@@ -263,6 +313,7 @@ export class GitWorktreePreparer {
     integrationPath: string
   }): Promise<LineageSyncReport> {
     const { taskId, repoPath, baseBranch, subtaskId, safeTaskId, integrationBranch, integrationPath } = input
+    if (baseBranch.startsWith('feat/')) return this.syncFeatureLineageWithBase(input)
     const baseRef = `origin/${baseBranch}`
     const subtaskBranch = `motor-v3-work/subtask-${safeTaskId}-${subtaskId}-a1`
     const subtaskPath = resolve(this.root, safeTaskId, String(subtaskId), 'a1')
@@ -292,6 +343,73 @@ export class GitWorktreePreparer {
     try {
       outcome = await this.syncIntegrationBranch({ taskId, repoPath, baseBranch })
     } catch (error) {
+      throw new IntegrationBaseSyncConflictError(taskId, integrationBranch, baseRef, describeError(error))
+    }
+    if (outcome === 'skipped') return { status: 'skipped', reason: 'integration_unavailable', baseRef, integrationCommit: integrationCommitBefore }
+    const integrationCommit = await this.revParse(repoPath, integrationBranch)
+    const advanced = await this.fastForwardSubtaskLineage(repoPath, integrationBranch, integrationCommit, subtaskBranch, subtaskPath)
+    return {
+      status: outcome === 'merged' ? 'merged' : 'up_to_date',
+      baseRef,
+      integrationCommit,
+      subtaskCommit: advanced.commit,
+      reason: advanced.reason,
+    }
+  }
+
+  /**
+   * GF6: sync de linhagem quando a base efetiva é a branch da funcionalidade
+   * (`feat/<slug>`). Espelha a sequência histórica com as duas diferenças
+   * previstas na especificação:
+   * - a fonte do merge é `origin/feat/<slug>` quando fetch best-effort a
+   *   disponibiliza; caso contrário usa o ref local (garantido por
+   *   `ensureFeatureLineageRef` no chamador) — sem origin não há exceção nem
+   *   bloqueio de preflight;
+   * - no modo degradado (apenas ref local), falha do merge vira
+   *   `skipped/lineage_local_conflict` em vez de
+   *   {@link IntegrationBaseSyncConflictError}. Com origin/feat disponível, a
+   *   semântica de conflito é idêntica ao fluxo da base.
+   */
+  private async syncFeatureLineageWithBase(input: {
+    taskId: string
+    repoPath: string
+    baseBranch: string
+    subtaskId: number
+    safeTaskId: string
+    integrationBranch: string
+    integrationPath: string
+  }): Promise<LineageSyncReport> {
+    const { taskId, repoPath, baseBranch, subtaskId, safeTaskId, integrationBranch, integrationPath } = input
+    const fetched = await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repoPath })
+      .then(() => true, () => false)
+    const originRef = `origin/${baseBranch}`
+    const hasOriginLineage = fetched && await this.refExists(repoPath, originRef)
+    const baseRef = hasOriginLineage ? originRef : baseBranch
+    const subtaskBranch = `motor-v3-work/subtask-${safeTaskId}-${subtaskId}-a1`
+    const subtaskPath = resolve(this.root, safeTaskId, String(subtaskId), 'a1')
+    if (!await this.branchExists(repoPath, integrationBranch)) {
+      return { status: 'skipped', reason: 'integration_unavailable', baseRef }
+    }
+    const integrationCommitBefore = await this.revParse(repoPath, integrationBranch)
+    if (await this.isAncestor(repoPath, baseRef, integrationBranch)) {
+      return { status: 'up_to_date', baseRef, integrationCommit: integrationCommitBefore }
+    }
+    if (await this.branchExists(repoPath, subtaskBranch) && await this.countCommits(repoPath, `${integrationBranch}..${subtaskBranch}`) > 0) {
+      return { status: 'skipped', reason: 'subtask_has_commits', baseRef, integrationCommit: integrationCommitBefore }
+    }
+    if (await this.exists(subtaskPath) && await this.isDirty(subtaskPath)) {
+      return { status: 'skipped', reason: 'subtask_worktree_dirty', baseRef, integrationCommit: integrationCommitBefore }
+    }
+    if (await this.exists(integrationPath) && await this.isDirty(integrationPath)) {
+      return { status: 'skipped', reason: 'integration_worktree_dirty', baseRef, integrationCommit: integrationCommitBefore }
+    }
+    let outcome: 'merged' | 'up_to_date' | 'skipped'
+    try {
+      outcome = await this.syncIntegrationBranch({ taskId, repoPath, baseBranch })
+    } catch (error) {
+      if (!hasOriginLineage) {
+        return { status: 'skipped', reason: 'lineage_local_conflict', baseRef, integrationCommit: integrationCommitBefore, detail: describeError(error) }
+      }
       throw new IntegrationBaseSyncConflictError(taskId, integrationBranch, baseRef, describeError(error))
     }
     if (outcome === 'skipped') return { status: 'skipped', reason: 'integration_unavailable', baseRef, integrationCommit: integrationCommitBefore }
@@ -554,8 +672,20 @@ export class GitWorktreePreparer {
     // A promoção faz push a partir de um worktree destacado e não movimenta a
     // ref local da base. Atualizar apenas a tracking ref preserva o checkout
     // compartilhado, mas garante que o merge usa a base realmente implantada.
-    await execFileAsync('git', ['fetch', 'origin', input.baseBranch], { cwd: repo })
-    const baseRef = `origin/${input.baseBranch}`
+    const isFeatureLineage = input.baseBranch.startsWith('feat/')
+    let baseRef = `origin/${input.baseBranch}`
+    try {
+      await execFileAsync('git', ['fetch', 'origin', input.baseBranch], { cwd: repo })
+    } catch (error) {
+      // GF6: linhagem feat sem origin acessível degrada para o ref local (já
+      // garantido pelo preparer). Bases de projeto seguem o comportamento
+      // histórico: falha de fetch é exceção.
+      if (!isFeatureLineage) throw error
+    }
+    if (isFeatureLineage && !await this.refExists(repo, baseRef)) {
+      baseRef = input.baseBranch
+      if (!await this.refExists(repo, baseRef)) return 'skipped'
+    }
     const { stdout: headRef } = await execFileAsync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: path }).catch(() => ({ stdout: '' }))
     if (headRef.trim() !== `refs/heads/${branch}`) {
       // Worktree detached OU branch já usada por outro worktree (checkout é

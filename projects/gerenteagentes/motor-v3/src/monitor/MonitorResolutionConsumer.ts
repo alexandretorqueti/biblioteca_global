@@ -4,6 +4,7 @@ import { insertOutboxMessage } from '../queue/index.js'
 import type { PrimitiveContext } from '../primitives/types.js'
 import type { WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLauncher.js'
 import type { GitWorktreePreparer } from '../execution/GitWorktreePreparer.js'
+import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { loadActiveBlocker, type ActiveBlockerRow } from './ActiveBlockerLookup.js'
 import { TaskChatHumanNotifier, type MonitorHumanNotifier } from './HumanNotifier.js'
@@ -25,6 +26,10 @@ interface TaskContextRow extends RowDataPacket {
   project_slug: string
   repo_path: string
   branch_trabalho: string
+  /** GF6: vínculo da tarefa com a funcionalidade (NULL = fluxo histórico). */
+  funcionalidade_id: number | string | null
+  /** GF6: slug da funcionalidade para a ref de linhagem feat/<slug>. */
+  funcionalidade_slug: string | null
   build_command: string | null
   unit_test_command: string | null
   agent_id: string
@@ -120,10 +125,19 @@ export class MonitorResolutionConsumer {
         return
       }
       const devBranch = await this.devBranches(Number(blocker.tarefa_id))
+      // GF6: tarefa vinculada a funcionalidade resolve a linhagem feat/<slug>;
+      // sem vínculo o objeto passado ao preparer é idêntico ao histórico.
+      const lineage = resolveTaskLineageBase({
+        funcionalidadeId: context.funcionalidade_id,
+        funcionalidadeSlug: context.funcionalidade_slug,
+        baseBranch: context.branch_trabalho,
+      })
       const workspace = await this.worktrees.prepareIntegration({
         taskId: context.task_id,
         repoPath: context.repo_path,
-        baseBranch: context.branch_trabalho,
+        ...(lineage
+          ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: context.branch_trabalho }
+          : { baseBranch: context.branch_trabalho }),
       })
       const prompt = await this.prompts.resolve(taskId, {
         taskId: context.task_id,
@@ -403,11 +417,13 @@ export class MonitorResolutionConsumer {
     const [rows] = await this.pool.query<TaskContextRow[]>(
       `SELECT t.id AS database_task_id, COALESCE(NULLIF(t.external_id,''), CAST(t.id AS CHAR)) AS task_id,
               t.titulo, t.projeto_id, pc.slug AS project_slug, pmc.repo_path, pmc.branch_trabalho,
+              t.funcionalidade_id, fn.slug AS funcionalidade_slug,
               pmc.build_command, pmc.unit_test_command,
               COALESCE(NULLIF(a.openclaw_agent_id,''), 'biblioteca-global') AS agent_id, t.paused_at
          FROM tarefas t
          JOIN projetos_captados pc ON pc.id = t.projeto_id
          JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
+         LEFT JOIN funcionalidades fn ON fn.id = t.funcionalidade_id
          LEFT JOIN agentes a ON a.id = pc.agente_id
         WHERE ${taskWhere(taskId)} LIMIT 1`,
       taskParamsFor(taskId),
