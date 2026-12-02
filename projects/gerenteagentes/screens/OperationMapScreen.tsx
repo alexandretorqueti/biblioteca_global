@@ -13,7 +13,7 @@ import {
 } from "@mui/material"
 import { useTheme } from "@mui/material/styles"
 import {
-  AddTaskRounded, CloseRounded, CodeRounded, DeleteRounded, EditRounded, ExpandMoreRounded, ExpandLessRounded, HourglassBottomRounded,
+  AddTaskRounded, CloseRounded, CodeRounded, DashboardRounded, DeleteRounded, EditRounded, ExpandMoreRounded, ExpandLessRounded, HourglassBottomRounded,
   LockOpenRounded, PauseRounded, PlayArrowRounded, PsychologyRounded, ReplayRounded,
   SendRounded, VisibilityRounded,
 } from "@mui/icons-material"
@@ -32,11 +32,12 @@ import { DEFAULT_TIMEZONE, formatarDataHora, resolveTimezone } from "../src/shar
 import TaskCodeViewer from "./TaskCodeViewer"
 import { useDetailPanelResize } from "./DetailPanelResize"
 import OperationalFeedPanel from "./OperationalFeedPanel"
+import FuncionalidadesPanel from "./FuncionalidadesPanel"
 import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot } from "./operational-feed-adapter"
 
 export const componentId = "gerenteagentes-operation-map"
 
-interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null }
+interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null }
 interface DbSubtask { id: number; seq: number; titulo: string; descricao?: string | null; scope?: string | null; acceptanceCriteria?: unknown; status: string; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null }
 interface MotorSubtask { id?: number; seq: number; title: string; status: string; deliverCount?: number; blockInfo?: { reason?: string; command?: string; exitCode?: number | null } | null; scope?: string | null; acceptanceCriteria?: unknown; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null; deliveryHistory?: Array<{ id: number; deliverNumber: number; model: string | null; eventType: string; reason: string | null; createdAt: string }>; currentModel?: string | null; modelHistory?: Array<{ id: number; model: string; purpose: string; status: string; openedAt: string; lastActivityAt: string; closedAt: string | null }> | null }
 interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
@@ -154,7 +155,7 @@ export default function OperationMapScreen() {
   const theme = useTheme()
   const isWideScreen = useMediaQuery(theme.breakpoints.up("lg"))
   const bundle = useApi()
-  const [tasks, setTasks] = useState<Task[]>([]); const [projects, setProjects] = useState<Array<{ id: number; nome: string }>>([])
+  const [tasks, setTasks] = useState<Task[]>([]); const [projects, setProjects] = useState<Array<{ id: number; nome: string; slug?: string | null }>>([])
   const [selectedId, setSelectedId] = useState<number | "">(""); const [detail, setDetail] = useState<Detail | null>(null); const [operations, setOperations] = useState<MotorOperation[]>([]); const [dbSubtasks, setDbSubtasks] = useState<DbSubtask[]>([])
   const [chat, setChat] = useState<ChatMessage[]>([]); const [chatInput, setChatInput] = useState(""); const [chatLoading, setChatLoading] = useState(false); const [chatSending, setChatSending] = useState(false); const [chatWaiting, setChatWaiting] = useState(false); const [chatError, setChatError] = useState<string | null>(null)
   const [durations, setDurations] = useState<TaskDurations | null>(null); const [durationsLoading, setDurationsLoading] = useState(false); const [durationsError, setDurationsError] = useState<string | null>(null)
@@ -163,6 +164,7 @@ export default function OperationMapScreen() {
   const [sessionOpen, setSessionOpen] = useState(false); const [sessionLoading, setSessionLoading] = useState(false); const [sessionError, setSessionError] = useState<string | null>(null); const [sessions, setSessions] = useState<Session[]>([]); const [sessionTitle, setSessionTitle] = useState(""); const [sessionSubtaskSeq, setSessionSubtaskSeq] = useState<number | null>(null); const [sessionPageLoading, setSessionPageLoading] = useState<Set<string>>(new Set()); const [sessionPageErrors, setSessionPageErrors] = useState<Record<string, string>>({}); const sessionPageLoadingRef = useRef(new Set<string>()); const [expandedHistory, setExpandedHistory] = useState<Set<number>>(new Set()); const [editingSub, setEditingSub] = useState<DbSubtask | null>(null); const [editSubOpen, setEditSubOpen] = useState(false); const [editSubLoading, setEditSubLoading] = useState(false); const [editSubError, setEditSubError] = useState<string | null>(null)
   const [detailMinimized, setDetailMinimized] = useState(false)
   const [codeViewerOpen, setCodeViewerOpen] = useState(false)
+  const [funcionalidadesOpen, setFuncionalidadesOpen] = useState(false)
   // Largura redimensionável do painel de detalhe (tarefa 1118): a mesma largura
   // vale para a coluna larga e para o Drawer; persistida em localStorage.
   const detailResize = useDetailPanelResize(480)
@@ -220,7 +222,16 @@ export default function OperationMapScreen() {
   }, [bundle])
 
   const loadTasks = useCallback(async () => { if (!bundle) { setTasksLoading(false); setTasksError("A conexão com a API ainda não está disponível."); setNewTaskDependencyError("Não foi possível carregar as opções de dependência: a conexão com a API ainda não está disponível."); return } setTasksLoading(true); setTasksError(null); setNewTaskDependencyError(null); try { const result = await bundle.http.request<Task[] | { items?: Task[] }>("GET", "/gerenteagentes/tarefas-com-status", { query: { pageSize: 100 }, auth: "access" }); const payload = Array.isArray(result) ? result : (result.items ?? []); const list = payload.map(t => ({ ...t, capacityWait: nextCapacityWait(t.capacityWait, t.status) })).sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime()); setTasks(list); setSelectedId(current => { if (current !== "" && list.some(t => t.id === current)) return current; if (!initialSelectionDone.current) { initialSelectionDone.current = true; return selectInitialTask(list) } return list.find(t => !FINAL_STATUSES.has(t.status) && t.status !== "draft")?.id ?? list[0]?.id ?? "" }) } catch (e) { const message = e instanceof Error ? e.message : "Não foi possível carregar as tarefas do mapa."; setTasksError(message); setNewTaskDependencyError(`Não foi possível carregar as opções de dependência: ${message}`) } finally { setTasksLoading(false) } }, [bundle])
-  const loadProjects = useCallback(async () => { if (!bundle) return; try { const result = await bundle.http.request<{ items: Array<{ id: number; nome: string }> }>("GET", "/gerenteagentes/projetos_captados", { query: { pageSize: 100 }, auth: "access" }); setProjects(result.items ?? []) } catch (e) { setProjects([]); setNewTaskDependencyError(`Não foi possível carregar as opções de dependência: ${e instanceof Error ? e.message : "erro desconhecido"}`) } }, [bundle])
+  const loadProjects = useCallback(async () => { if (!bundle) return; try { const result = await bundle.http.request<{ items: Array<{ id: number; nome: string; slug?: string | null }> }>("GET", "/gerenteagentes/projetos_captados", { query: { pageSize: 100 }, auth: "access" }); setProjects(result.items ?? []) } catch (e) { setProjects([]); setNewTaskDependencyError(`Não foi possível carregar as opções de dependência: ${e instanceof Error ? e.message : "erro desconhecido"}`) } }, [bundle])
+  // Wrapper fino do painel de funcionalidades sobre bundle.http.request — mesma auth do loadTasks.
+  const funcionalidadesRequest = useCallback(<T,>(method: string, path: string, options?: { query?: Record<string, string | number>; body?: unknown }): Promise<T> => {
+    if (!bundle) return Promise.reject(new Error("A conexão com a API ainda não está disponível."))
+    return bundle.http.request<T>(method, path, { ...options, auth: "access" })
+  }, [bundle])
+  // Vínculo feito pelo painel: atualiza o estado local para o progresso recomputar sem refetch.
+  const handleFuncionalidadeLinked = useCallback((taskId: number, funcionalidadeId: number) => {
+    setTasks(prev => prev.map(task => (task.id === taskId ? { ...task, funcionalidadeId } : task)))
+  }, [])
   const [motorActive, setMotorActive] = useState(true)
   const [monitorActive, setMonitorActive] = useState(true)
   /**
@@ -976,7 +987,7 @@ export default function OperationMapScreen() {
     <Stack spacing={1.5} sx={{ flex: 1, minWidth: 0, width: "100%" }}>
     <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "flex-start", md: "center" }}>
       <Box><Typography variant="h4" fontWeight={750}>Mapa de agentes</Typography><Typography variant="body2" color="text.secondary">Controle operacional em tempo real</Typography></Box>
-      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap><Typography variant="caption" color={realtime === "open" ? "success.main" : "warning.main"}>● {realtime === "open" ? "Tempo real conectado" : "Reconectando…"}</Typography><Typography variant="body2"><b>{tasks.length}</b> tarefas</Typography><Typography variant="body2" color="primary.main"><b>{tasks.filter(t => ["running", "analyzing", "motor_fix"].includes(t.status)).length}</b> executando</Typography><Tooltip title="Impede novas atividades sem interromper o que já está em execução"><span><Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={bulkAction !== null || !motorActive} onClick={() => void bulk("pause-all")}>Pausar Motor</Button></span></Tooltip><Tooltip title="Reativa o despacho de novas atividades"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={bulkAction !== null || motorActive} onClick={() => void bulk("resume-all")}>Ativar Motor</Button></span></Tooltip><Typography variant="caption" color={monitorActive ? "text.secondary" : "warning.main"} data-testid="monitor-state-label">Monitor: {monitorActive ? "ativo" : "pausado"}</Typography><Tooltip title="Impede novas missões do monitor-resolvedor de bloqueios sem interromper as em andamento"><span><Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={bulkAction !== null || !monitorActive} onClick={() => void bulkMonitor("pause")} data-testid="btn-monitor-pause">Pausar Monitor</Button></span></Tooltip><Tooltip title="Reativa o despacho de missões do monitor-resolvedor"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={bulkAction !== null || monitorActive} onClick={() => void bulkMonitor("resume")} data-testid="btn-monitor-resume">Ativar Monitor</Button></span></Tooltip><Button variant="contained" size="small" startIcon={<AddTaskRounded />} onClick={() => setNewTaskOpen(true)}>Nova tarefa</Button></Stack>
+      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap><Typography variant="caption" color={realtime === "open" ? "success.main" : "warning.main"}>● {realtime === "open" ? "Tempo real conectado" : "Reconectando…"}</Typography><Typography variant="body2"><b>{tasks.length}</b> tarefas</Typography><Typography variant="body2" color="primary.main"><b>{tasks.filter(t => ["running", "analyzing", "motor_fix"].includes(t.status)).length}</b> executando</Typography><Tooltip title="Impede novas atividades sem interromper o que já está em execução"><span><Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={bulkAction !== null || !motorActive} onClick={() => void bulk("pause-all")}>Pausar Motor</Button></span></Tooltip><Tooltip title="Reativa o despacho de novas atividades"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={bulkAction !== null || motorActive} onClick={() => void bulk("resume-all")}>Ativar Motor</Button></span></Tooltip><Typography variant="caption" color={monitorActive ? "text.secondary" : "warning.main"} data-testid="monitor-state-label">Monitor: {monitorActive ? "ativo" : "pausado"}</Typography><Tooltip title="Impede novas missões do monitor-resolvedor de bloqueios sem interromper as em andamento"><span><Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={bulkAction !== null || !monitorActive} onClick={() => void bulkMonitor("pause")} data-testid="btn-monitor-pause">Pausar Monitor</Button></span></Tooltip><Tooltip title="Reativa o despacho de missões do monitor-resolvedor"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={bulkAction !== null || monitorActive} onClick={() => void bulkMonitor("resume")} data-testid="btn-monitor-resume">Ativar Monitor</Button></span></Tooltip><Button variant="outlined" size="small" startIcon={<DashboardRounded />} onClick={() => setFuncionalidadesOpen(true)} data-testid="btn-funcionalidades">Funcionalidades</Button><Button variant="contained" size="small" startIcon={<AddTaskRounded />} onClick={() => setNewTaskOpen(true)}>Nova tarefa</Button></Stack>
     </Stack>
     {/* Faixa de status dos agentes */}
     <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} />
@@ -1045,6 +1056,19 @@ export default function OperationMapScreen() {
         {tab === 4 && <Stack spacing={.75}>{(detail?.events ?? []).slice().reverse().map((event, index) => <Typography key={`${event.at}-${index}`} variant="body2">{formatarDataHora(event.at, timezone)} · {eventLabel(event.type)}</Typography>)}{!detail?.events?.length && <Typography color="text.secondary">Nenhum histórico disponível.</Typography>}</Stack>}
         {tab === 5 && renderDurationsTab()}
       </Box></Stack>}
+  </Drawer>
+
+  {/* Painel de funcionalidades (GF3) — drawer lateral; o painel rebusca a lista a cada reabertura (prop open). */}
+  <Drawer anchor="right" variant="temporary" open={funcionalidadesOpen} onClose={() => setFuncionalidadesOpen(false)} data-testid="funcionalidades-drawer" PaperProps={{ sx: { width: { xs: "100%", sm: 480 } } }}>
+    <FuncionalidadesPanel
+      open={funcionalidadesOpen}
+      onClose={() => setFuncionalidadesOpen(false)}
+      tasks={tasks}
+      projects={projects}
+      managedProjectId={filters.projetoId !== "" ? Number(filters.projetoId) : undefined}
+      request={funcionalidadesRequest}
+      onTaskLinked={handleFuncionalidadeLinked}
+    />
   </Drawer>
 
   <Dialog open={newTaskOpen} onClose={() => !newTaskLoading && setNewTaskOpen(false)} fullWidth maxWidth="md"><DialogTitle>Nova tarefa</DialogTitle><DialogContent><TarefaForm projetos={projects} tarefas={tasks} loading={newTaskLoading} error={newTaskError} dependencyError={newTaskDependencyError} onSubmit={createTask} /></DialogContent></Dialog>
