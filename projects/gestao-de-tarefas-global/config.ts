@@ -9,13 +9,14 @@
  *
  * Decisões (docs/ESPEC-CRUD.md, plano macro geracoes_projeto #1):
  * - Grupos: Cadastros (Áreas, Tags) · Tarefas (Todas as tarefas, Recorrências)
- *   · Administração (Organizações admin, Colaboradores admin|gerente).
- * - roleFilter é o mecanismo de visibilidade: Organizações só admin;
- *   Colaboradores só admin|gerente (perfis autorizados a ver dados sensíveis
- *   — clarificação 8; por isso cpf NÃO entra em hiddenColumns: quem acessa a
- *   tela pode vê-lo). Operador/visualizador não vê o grupo Administração.
- *   O bloqueio backend de campos sensíveis para outros perfis é da macro 2
- *   (tenancy/permissões).
+ *   · Administração (Organizações admin, Colaboradores admin).
+ * - roleFilter é o mecanismo de visibilidade: Organizações e Colaboradores só
+ *   admin (macro #10: as telas viraram custom — GestaoOrganizacoesController
+ *   expõe `:slug/admin/...` apenas para o admin da organização/ master; o
+ *   gerente não vê mais Colaboradores). Operador/visualizador não vê o grupo
+ *   Administração. Os dados sensíveis (cpf) seguem visíveis só no perfil
+ *   admin (clarificação 8); o bloqueio backend por perfil é o guard da
+ *   subtarefa 1 (tenancy/permissões).
  * - Máscaras/validadores cpf, telefone e nomeCompleto vêm das annotations do
  *   schema (front: DynamicForm/formValidation; email validado por type).
  * - tarefa_tags é pivot SEM tela: tags são editadas na própria tarefa via
@@ -497,21 +498,12 @@ const configBase: GeradorSistemaConfig = {
           path: "organizacoes",
           icon: "folder",
           roleFilter: ["admin"],
+          // macro #10 st2: tela custom sobre os endpoints `:slug/admin/`
+          // (a grade CRUD genérica não cobre o bootstrap master com
+          // designação do primeiro admin).
           screen: {
-            kind: "cadastro",
-            resource: "organizacoes",
-            title: "Organizações",
-            description: "Organizações do sistema (projeto único com isolamento row-level — macro 2)",
-            fields: [
-              { name: "nome", label: "Nome", type: "text", required: true, minLength: 2, fullWidth: true },
-              { name: "descricao", label: "Descrição", type: "textarea", required: false, fullWidth: true },
-              { name: "ativa", label: "Ativa", type: "switch", required: false, defaultValue: true },
-            ],
-            overrides: {
-              hiddenColumns: ["createdAt", "updatedAt"],
-              columnLabels: { id: "ID" },
-              newLabel: "Nova organização",
-            },
+            kind: "custom",
+            componentId: "gestao-de-tarefas-global-organizacoes",
           },
         },
         {
@@ -519,61 +511,16 @@ const configBase: GeradorSistemaConfig = {
           label: "Colaboradores",
           path: "colaboradores",
           icon: "people",
-          // Dados sensíveis (cpf): visíveis apenas para admin/gerente
-          // (clarificação 8) — o roleFilter é a barreira de visibilidade;
-          // o bloqueio backend por perfil é da macro 2.
-          roleFilter: ["admin", "gerente"],
+          // Dados sensíveis (cpf): só admin — os endpoints admin/colaboradores
+          // da subtarefa 1 são exclusivos do admin da organização, então o
+          // roleFilter acompanha a fronteira real do backend (era
+          // admin|gerente enquanto a tela era a grade CRUD genérica).
+          roleFilter: ["admin"],
+          // macro #10 st2: vínculo/desvínculo de usuário da plataforma por
+          // busca (PUT :id/usuario) — impossível na grade CRUD pura.
           screen: {
-            kind: "cadastro",
-            resource: "colaboradores",
-            title: "Colaboradores",
-            description: "Pessoas que executam e lideram tarefas",
-            fields: [
-              {
-                name: "organizacaoId",
-                label: "Organização",
-                type: "multipleChoice",
-                required: true,
-                multipleChoice: { resource: "organizacoes", idField: "id", displayField: "nome" },
-              },
-              {
-                name: "nome",
-                label: "Nome completo",
-                type: "text",
-                required: true,
-                fullWidth: true,
-                validator: "nomeCompleto",
-              },
-              { name: "email", label: "E-mail", type: "email", required: true, fullWidth: true },
-              {
-                name: "telefone",
-                label: "Telefone",
-                type: "text",
-                required: false,
-                mask: "telefone",
-                validator: "telefone",
-              },
-              {
-                name: "cpf",
-                label: "CPF",
-                type: "text",
-                required: false,
-                mask: "cpf",
-                validator: "cpf",
-              },
-              { name: "ativo", label: "Ativo", type: "switch", required: false, defaultValue: true },
-              {
-                name: "usuarioId",
-                label: "Usuário da plataforma",
-                type: "number",
-                required: false,
-                helperText: "ID do usuário global (core) vinculado — sem FK física (bancos isolados).",
-              },
-            ],
-            overrides: {
-              columnLabels: { id: "ID", organizacaoId: "Organização", usuarioId: "Usuário" },
-              newLabel: "Novo colaborador",
-            },
+            kind: "custom",
+            componentId: "gestao-de-tarefas-global-colaboradores",
           },
         },
       ],
