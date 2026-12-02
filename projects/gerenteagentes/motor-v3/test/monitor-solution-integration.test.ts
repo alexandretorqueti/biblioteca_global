@@ -166,14 +166,14 @@ function buildEnvironment(options: EnvOptions = {}) {
   const prompts = { resolve } as any
   const events: Array<{ taskId: string; evento: string; payload: unknown }> = []
   const eventsSink = { record: vi.fn(async (taskId: string, evento: string, _ator?: string, payload?: unknown) => { events.push({ taskId, evento, payload }) }) }
-  const notifier = { notify: vi.fn(async () => {}) }
+  const notifier = { notify: vi.fn(async () => {}), notifyResolution: vi.fn(async () => {}) }
 
   const consumer = new MonitorResolutionConsumer(
     pool, worktrees, worker, prompts, eventsSink, undefined, undefined, notifier,
     options.solutionsOverride,
   )
   const outbox = (type: string) => queries.filter(q => q.sql.includes('INSERT INTO motor_outbox') && q.params[1] === type)
-  return { consumer, pool, connection, queries, solutions, applications, events, executeTask, outbox, state, resolve }
+  return { consumer, pool, connection, queries, solutions, applications, events, executeTask, outbox, state, resolve, notifier }
 }
 
 const VEREDITO_RESOLVIDO = [
@@ -225,6 +225,42 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
     const names = env.events.map(event => event.evento)
     expect(names).toEqual(['monitor_resolution_started', 'monitor_resolution_finished', 'monitor_resolution_unblocked', 'monitor_solution_recorded'])
     expect(env.outbox('TASK_UNBLOCKED')).toHaveLength(1)
+  })
+
+  // Subtarefa 7 (task-p2-1180): resolução efetiva notifica o chat com o resumo
+  // da solução registrada e âncora para a tela Erros e Soluções.
+  it('application registrada dispara notifyResolution com resumo da solução e bloqueio', async () => {
+    const env = buildEnvironment()
+
+    await env.consumer.handle(blockedMessage())
+
+    expect(env.notifier.notifyResolution).toHaveBeenCalledOnce()
+    expect(env.notifier.notifyResolution.mock.calls[0][0]).toMatchObject({
+      taskId: 'task-p1-886',
+      solutionId: env.solutions[0].id,
+      solutionSummary: 'corrigir sintaxe da migration 0005 e reexecutar o deploy',
+      errorSummary: 'deploy falhou na migration 0005 (sintaxe)',
+      blockId: BLOCKER_ROW.id,
+      usedExisting: false,
+      agent: 'bibliotecaglobal',
+      model: 'gpt-5.6-sol',
+    })
+  })
+
+  it('falha no catálogo (sem application) não dispara mensagem de resolução', async () => {
+    const env = buildEnvironment({
+      solutionsOverride: {
+        lookupSimilar: vi.fn(async () => []),
+        registerResolution: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
+        recordApplication: vi.fn(async () => false),
+        solutionExists: vi.fn(async () => false),
+      },
+    })
+
+    await env.consumer.handle(blockedMessage())
+
+    expect(env.outbox('TASK_UNBLOCKED')).toHaveLength(1)
+    expect(env.notifier.notifyResolution).not.toHaveBeenCalled()
   })
 
   it('segunda resolução com a mesma assinatura incrementa resolved_count e registra nova application, sem segunda linha de catálogo', async () => {

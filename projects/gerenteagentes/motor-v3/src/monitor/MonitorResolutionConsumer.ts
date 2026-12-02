@@ -524,6 +524,26 @@ export class MonitorResolutionConsumer {
       if (!applied) return
       const signature = registered?.signature ?? normalizeErrorSignature(erro)
       await this.safeRecord(taskId, 'monitor_solution_recorded', { solutionId, usedExisting, signature })
+      // Subtarefa 7 (task-p2-1180): linha curta de resolução no chat da tarefa
+      // com o resumo da solução registrada e âncora para a tela Erros e
+      // Soluções. Melhor-esforço: ausência do método ou falha do notificador
+      // jamais transformam um registro bem-sucedido em bloqueio.
+      if (typeof this.notifier.notifyResolution === 'function') {
+        try {
+          await this.notifier.notifyResolution({
+            taskId,
+            solutionId,
+            solutionSummary: verdict.solutionSummary || verdict.correction || verdict.cause || '',
+            errorSummary: erro,
+            usedExisting,
+            blockId: blocker.id,
+            agent: resolution.agentId,
+            model: resolution.model,
+          })
+        } catch {
+          // Notificação de resolução é melhor-esforço (mesma política do safeNotify).
+        }
+      }
     } catch (error) {
       // Registro jamais bloqueia o desbloqueio (contrato da subtarefa 3).
       console.warn('[MonitorResolutionConsumer] falha ao registrar solucao (best-effort):', error instanceof Error ? error.message : String(error))
