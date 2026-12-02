@@ -1,6 +1,6 @@
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { eq, desc, and, asc, lt, or, isNull, inArray, sql } from 'drizzle-orm';
+import { eq, desc, and, asc, lt, or, isNull, inArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { randomUUID } from 'node:crypto';
@@ -895,6 +895,167 @@ export class GerenteAgentesService {
     const db = await this.dbDoMotor();
     const [rows] = await db.execute(sql.raw(`SELECT * FROM \`${nomeTabela}\` ORDER BY id DESC LIMIT 200`));
     return { tabela, items: rows };
+  }
+
+  // ============================================================================
+  // CATÁLOGO DE SOLUÇÕES DO MONITOR (task-p2-1180)
+  // Leitura de `motor_error_solutions` / `motor_solution_applications`
+  // (migration 0014 do motor-v3). Nunca SELECT *: as consultas listam colunas
+  // explicitamente para não expor campos novos ou sensíveis por acidente.
+  // ============================================================================
+
+  /** Colunas públicas do catálogo de soluções (detalhe e listagem). */
+  private static readonly SOLUCOES_COLUNAS =
+    '`id`, `error_signature`, `error_summary`, `solution_summary`, `cause_detail`, `correction_detail`, ' +
+    '`category`, `resolved_by_agent`, `resolved_by_model`, `source_task_id`, `source_subtask_id`, ' +
+    '`block_reason`, `resolved_count`, `first_seen_at`, `last_resolved_at`, `created_at`, `updated_at`';
+
+  /** Valida parâmetro de texto simples (q/agent/model): trim + limite de tamanho. */
+  private validarParamTexto(valor: string | undefined, campo: string, maximo: number): string | null {
+    if (valor === undefined || valor === null) return null;
+    const texto = String(valor).trim();
+    if (!texto) return null;
+    if (texto.length > maximo) {
+      throw new BadRequestException(`Parâmetro '${campo}' excede o limite de ${maximo} caracteres.`);
+    }
+    return texto;
+  }
+
+  /** Valida parâmetro de data no formato YYYY-MM-DD (calendário real). */
+  private validarDataParam(valor: string | undefined, campo: string): string | null {
+    if (valor === undefined || valor === null) return null;
+    const texto = String(valor).trim();
+    if (!texto) return null;
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(texto);
+    if (!match) {
+      throw new BadRequestException(`Parâmetro '${campo}' inválido: use o formato YYYY-MM-DD.`);
+    }
+    const ano = Number(match[1] ?? 0);
+    const mes = Number(match[2] ?? 0);
+    const dia = Number(match[3] ?? 0);
+    const dt = new Date(Date.UTC(ano, mes - 1, dia));
+    if (dt.getUTCFullYear() !== ano || dt.getUTCMonth() !== mes - 1 || dt.getUTCDate() !== dia) {
+      throw new BadRequestException(`Parâmetro '${campo}' inválido: '${texto}' não é uma data real.`);
+    }
+    return texto;
+  }
+
+  /** Escapa curingas do LIKE (o valor segue como parâmetro vinculado). */
+  private escaparLike(texto: string): string {
+    return texto.replace(/[\\%_]/g, (caractere) => `\\${caractere}`);
+  }
+
+  /**
+   * GET motor-v3/solucoes — lista paginada do catálogo erro→solução do Monitor.
+   * Filtros: q (error_summary/solution_summary), agent, model, de/ate (dia civil
+   * UTC sobre a data da última solução, com fallback para created_at).
+   * Ordenação: last_resolved_at DESC (recorrências mais recentes primeiro).
+   */
+  async listarSolucoesMotor(filtros: {
+    q?: string;
+    agent?: string;
+    model?: string;
+    de?: string;
+    ate?: string;
+    page?: number;
+    pageSize?: number;
+  }) {
+    const q = this.validarParamTexto(filtros.q, 'q', 300);
+    const agent = this.validarParamTexto(filtros.agent, 'agent', 100);
+    const model = this.validarParamTexto(filtros.model, 'model', 120);
+    const de = this.validarDataParam(filtros.de, 'de');
+    const ate = this.validarDataParam(filtros.ate, 'ate');
+    if (de && ate && ate < de) {
+      throw new BadRequestException("Parâmetros 'de' e 'ate' invertidos: 'de' deve ser anterior a 'ate'.");
+    }
+    const pagina = Number.isFinite(filtros.page) ? Math.trunc(filtros.page as number) : 1;
+    const page = pagina >= 1 ? pagina : 1;
+    const tamanho = Number.isFinite(filtros.pageSize) ? Math.trunc(filtros.pageSize as number) : 20;
+    const pageSize = Math.min(Math.max(tamanho, 1), 100);
+
+    const condicoes: SQL[] = [];
+    if (q) {
+      const padrao = `%${this.escaparLike(q)}%`;
+      condicoes.push(sql`(error_summary LIKE ${padrao} OR solution_summary LIKE ${padrao})`);
+    }
+    if (agent) condicoes.push(sql`resolved_by_agent = ${agent}`);
+    if (model) condicoes.push(sql`resolved_by_model = ${model}`);
+    if (de) condicoes.push(sql`COALESCE(last_resolved_at, created_at) >= ${`${de} 00:00:00`}`);
+    if (ate) condicoes.push(sql`COALESCE(last_resolved_at, created_at) <= ${`${ate} 23:59:59`}`);
+    const where = condicoes.length > 0 ? sql`WHERE ${sql.join(condicoes, sql` AND `)}` : sql``;
+
+    const db = await this.dbDoMotor();
+    const colunas = sql.raw(GerenteAgentesService.SOLUCOES_COLUNAS);
+    const [countRows] = await db.execute(sql`SELECT COUNT(*) AS total FROM motor_error_solutions ${where}`);
+    const total = Number((countRows as unknown as Array<{ total?: number | string }>)[0]?.total ?? 0);
+    const offset = (page - 1) * pageSize;
+    const [rows] = await db.execute(
+      sql`SELECT ${colunas} FROM motor_error_solutions ${where} ORDER BY last_resolved_at DESC, id DESC LIMIT ${pageSize} OFFSET ${offset}`,
+    );
+    return {
+      items: rows as unknown as Array<Record<string, unknown>>,
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  /** GET motor-v3/solucoes/:id — detalhe + histórico de aplicações (tarefa/subtarefa). */
+  async detalharSolucaoMotor(id: number) {
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new BadRequestException(`Parâmetro 'id' inválido: ${String(id)}.`);
+    }
+    const db = await this.dbDoMotor();
+    const colunas = sql.raw(GerenteAgentesService.SOLUCOES_COLUNAS);
+    const [rows] = await db.execute(sql`SELECT ${colunas} FROM motor_error_solutions WHERE id = ${id} LIMIT 1`);
+    const item = (rows as unknown as Array<Record<string, unknown>>)[0];
+    if (!item) throw new NotFoundException('Solução não encontrada');
+    const [applications] = await db.execute(sql`
+      SELECT id, solution_id, task_id, subtask_id, used_existing, agent_name, model, applied_at, note
+        FROM motor_solution_applications
+       WHERE solution_id = ${id}
+       ORDER BY applied_at DESC, id DESC
+       LIMIT 200
+    `);
+    return { item, applications: applications as unknown as Array<Record<string, unknown>> };
+  }
+
+  /**
+   * GET motor-v3/tarefas/:taskId/solucoes — soluções aplicadas na tarefa ou nas
+   * subtarefas dela, com resumo do par erro→solução (alimenta o detalhe do Mapa
+   * de agentes). Tarefa sem registros retorna lista vazia (não é erro).
+   */
+  async listarSolucoesDaTarefa(taskIdRaw: string) {
+    const taskId = String(taskIdRaw ?? '').trim();
+    if (!/^[A-Za-z0-9_.-]{1,80}$/.test(taskId)) {
+      throw new BadRequestException('Parâmetro \'taskId\' inválido: use o id numérico da tarefa ou o external_id.');
+    }
+    const db = await this.dbDoMotor();
+    // O catálogo grava task_id como external_id quando existente (motor-v3),
+    // senão como o id numérico em string. Resolve o id numérico para também
+    // casar aplicações registradas apenas por subtarefa.
+    let tarefaNumero: number | null = /^\d{1,18}$/.test(taskId) ? Number(taskId) : null;
+    if (tarefaNumero === null) {
+      const [tarefaRows] = await db.execute(sql`SELECT id FROM tarefas WHERE external_id = ${taskId} LIMIT 1`);
+      const resolvido = Number((tarefaRows as unknown as Array<{ id?: number | string }>)[0]?.id ?? 0);
+      tarefaNumero = resolvido > 0 ? resolvido : null;
+    }
+    const condicoes: SQL[] = [sql`app.task_id = ${taskId}`];
+    if (tarefaNumero !== null) {
+      condicoes.push(sql`app.subtask_id IN (SELECT id FROM subtarefas WHERE tarefa_id = ${tarefaNumero})`);
+    }
+    const [rows] = await db.execute(sql`
+      SELECT app.id, app.solution_id, app.task_id, app.subtask_id, app.used_existing,
+             app.agent_name, app.model, app.applied_at,
+             sol.error_summary, sol.solution_summary, sol.category,
+             sol.resolved_by_agent, sol.resolved_by_model, sol.resolved_count, sol.last_resolved_at
+        FROM motor_solution_applications app
+        JOIN motor_error_solutions sol ON sol.id = app.solution_id
+       WHERE ${sql.join(condicoes, sql` OR `)}
+       ORDER BY app.applied_at DESC, app.id DESC
+       LIMIT 200
+    `);
+    return { taskId, items: rows as unknown as Array<Record<string, unknown>> };
   }
 
   private async catalogEntry(chave: string) {
