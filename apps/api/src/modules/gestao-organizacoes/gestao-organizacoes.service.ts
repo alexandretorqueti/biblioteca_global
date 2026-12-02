@@ -31,7 +31,7 @@ import {
   Injectable,
   NotFoundException,
 } from "@nestjs/common"
-import { and, eq, ne } from "drizzle-orm"
+import { and, asc, eq, like, ne, or } from "drizzle-orm"
 import { projetos, projetosUsuarios, usuarios } from "../../../../../database/schema"
 import {
   colaboradores as colaboradoresTabela,
@@ -83,6 +83,20 @@ function linhaColaborador(linha: {
     cpf: linha.cpf,
     ativo: linha.ativo,
     usuarioId: linha.usuarioId == null ? null : Number(linha.usuarioId),
+  }
+}
+
+function linhaOrganizacao(linha: {
+  id: unknown
+  nome: string
+  descricao: string | null
+  ativa: boolean
+}) {
+  return {
+    id: Number(linha.id),
+    nome: linha.nome,
+    descricao: linha.descricao,
+    ativa: linha.ativa,
   }
 }
 
@@ -219,6 +233,121 @@ export class GestãoOrganizacoesService {
       .set({ usuarioId })
       .where(eq(colaboradoresTabela.id, id))
     return this.buscarColaborador(db, id)
+  }
+
+  // ==========================================================================
+  // LISTAGENS (macro #10, subtarefa 1) — leitura para as telas de
+  // administração. Nenhuma invariante de escrita acima é alterada; o gate de
+  // perfil reuse `exigirAdmin` (master em rota de colaborador →
+  // SemColaboradorAtivoError, traduzido para 403 pelo controller).
+  // ==========================================================================
+
+  /**
+   * GET :slug/admin/organizacoes — master lista todas as organizações
+   * (id/nome/descricao/ativa); admin da organização recebe apenas a própria.
+   * `papelDaSessao` ('master' | 'admin') orienta a UI.
+   */
+  async listarOrganizacoes(contexto: ContextoEscopoOrganizacao) {
+    if (contexto.tipo === "master") {
+      const db = await this.obterDbProjeto()
+      const linhas = await db
+        .select({
+          id: organizacoes.id,
+          nome: organizacoes.nome,
+          descricao: organizacoes.descricao,
+          ativa: organizacoes.ativa,
+        })
+        .from(organizacoes)
+        .orderBy(asc(organizacoes.id))
+      return {
+        papelDaSessao: "master" as const,
+        organizacoes: linhas.map(linhaOrganizacao),
+      }
+    }
+
+    const ctx = this.exigirAdmin(contexto)
+    const db = await this.obterDbProjeto()
+    const linhas = await db
+      .select({
+        id: organizacoes.id,
+        nome: organizacoes.nome,
+        descricao: organizacoes.descricao,
+        ativa: organizacoes.ativa,
+      })
+      .from(organizacoes)
+      .where(eq(organizacoes.id, ctx.organizacaoId))
+      .orderBy(asc(organizacoes.id))
+    return {
+      papelDaSessao: "admin" as const,
+      organizacoes: linhas.map(linhaOrganizacao),
+    }
+  }
+
+  /**
+   * GET :slug/admin/colaboradores — colaboradores da organização da sessão,
+   * com `usuarioId` vinculado (mesma projeção de linha das escritas).
+   */
+  async listarColaboradoresAdmin(contexto: ContextoEscopoOrganizacao) {
+    const ctx = this.exigirAdmin(contexto)
+    const db = await this.obterDbProjeto()
+    const linhas = await db
+      .select({
+        id: colaboradoresTabela.id,
+        organizacaoId: colaboradoresTabela.organizacaoId,
+        nome: colaboradoresTabela.nome,
+        email: colaboradoresTabela.email,
+        telefone: colaboradoresTabela.telefone,
+        cpf: colaboradoresTabela.cpf,
+        ativo: colaboradoresTabela.ativo,
+        usuarioId: colaboradoresTabela.usuarioId,
+      })
+      .from(colaboradoresTabela)
+      .where(eq(colaboradoresTabela.organizacaoId, ctx.organizacaoId))
+      .orderBy(asc(colaboradoresTabela.id))
+    return linhas.map(linhaColaborador)
+  }
+
+  /**
+   * GET :slug/admin/usuarios-candidatos?q= — usuários globais ATIVOS do core,
+   * match parcial em nome/username/email, máx. 20. Retorna SOMENTE
+   * id/username/nome/email: cpf, telefone e campos sensíveis nunca saem daqui
+   * (fronteira de exposição do core para telas de vinculação).
+   */
+  async buscarUsuariosVinculaveis(q: string) {
+    const termo = (q ?? "").trim()
+    if (termo.length < 2) {
+      throw new BadRequestException(
+        "A busca de usuários vinculáveis exige ao menos 2 caracteres.",
+      )
+    }
+    // Escapa curingas do LIKE (MySQL usa backslash por padrão).
+    const padrao = `%${termo.replace(/[\\%_]/g, (char) => `\\${char}`)}%`
+    const linhas = await this.coreDb
+      .select({
+        id: usuarios.id,
+        username: usuarios.username,
+        nome: usuarios.nome,
+        email: usuarios.email,
+      })
+      .from(usuarios)
+      .where(
+        and(
+          eq(usuarios.ativo, true),
+          or(
+            like(usuarios.nome, padrao),
+            like(usuarios.username, padrao),
+            like(usuarios.email, padrao),
+          ),
+        ),
+      )
+      .orderBy(asc(usuarios.id))
+      .limit(20)
+    return linhas.map((linha) => ({
+      id: Number(linha.id),
+      username: linha.username,
+      nome: linha.nome,
+      email: linha.email,
+    }))
   }
 
   // ==========================================================================
