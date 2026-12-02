@@ -275,7 +275,9 @@ export class DeployConsumer {
     for (const target of targets) {
       try {
         const outcome = await this.worktrees.syncIntegrationBranch(target)
-        console.log(JSON.stringify({ event: 'integration_branch_base_synced', taskId: target.taskId, baseBranch: target.baseBranch, outcome }))
+        // GF6: lineageBranch presente apenas para tarefa vinculada (a base efetiva
+        // do sync foi resolvida no repositório como feat/<slug>).
+        console.log(JSON.stringify({ event: 'integration_branch_base_synced', taskId: target.taskId, baseBranch: target.baseBranch, ...(target.lineageBranch ? { lineageBranch: target.lineageBranch } : {}), outcome }))
       } catch (error) {
         console.error(`[Motor v3] Falha ao sincronizar a integração da tarefa ${target.taskId}:`, error instanceof Error ? error.message : String(error))
       }

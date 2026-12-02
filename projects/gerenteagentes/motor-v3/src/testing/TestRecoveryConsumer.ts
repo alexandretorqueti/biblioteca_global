@@ -161,6 +161,10 @@ export class TestRecoveryConsumer {
       subtaskId: recovery.recovery_id, seq: recovery.recovery_id, taskTitle: recovery.task_title,
       taskDescription: '', title: 'Recuperação de testes preexistentes', scope: '', acceptanceCriteria: [], deliverables: [],
       projectSlug: recovery.project_slug, repoPath: recovery.repo_path, baseBranch: recovery.branch_trabalho,
+      // GF6: o integrador resolve a linhagem efetiva (feat/<slug>) a partir do
+      // contexto; sem repassar o vínculo, a recovery cairia no fluxo da base.
+      funcionalidadeId: recovery.funcionalidade_id == null ? null : Number(recovery.funcionalidade_id),
+      funcionalidadeSlug: recovery.funcionalidade_slug ? String(recovery.funcionalidade_slug) : null,
       buildCommand: recovery.build_command, testCommand: recovery.unit_test_command, agentId: recovery.agent_id,
       workspacePath: workspace.path, workspaceBranch: workspace.branch, workspaceBaseCommit: workspace.baseCommit,
       completionKind: 'code_change', generation: 1,
