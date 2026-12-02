@@ -47,8 +47,6 @@
  * import API→motor-v3, sempre mantendo esta função como único guard da flag
  * (chamada desligada = no-op barato, sem I/O).
  */
-import { hostname } from 'node:os'
-import { randomUUID } from 'node:crypto'
 import type { Pool, RowDataPacket } from 'mysql2/promise'
 import { integrationResourceKey, type ProjectLayout } from '../execution/GitWorktreePreparer.js'
 import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
@@ -57,6 +55,7 @@ import {
   type EnsureFeatureBranchInput,
   type EnsureFeatureBranchResult,
 } from './feature-branch.js'
+import { withIntegrationLease } from './integration-lease.js'
 
 /** Chave da flag de features em `motor_configuracoes` (§9 GF13; default desligado). */
 export const MOTOR_FEATURES_ENABLED_FLAG = 'MOTOR_FEATURES_ENABLED'
@@ -113,40 +112,10 @@ interface FuncionalidadeRow extends RowDataPacket {
   status: string
 }
 
-const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
-
 /**
- * Adquire o lease de integração com o MESMO contrato SQL de QueueLeadership
- * (upsert atômico que só assume lease expirado ou do próprio holder).
+ * Loop de lease extraído para `integration-lease.ts` (GF5b) sem alteração de
+ * comportamento; `provisionFeatureBranch` consome `withIntegrationLease`.
  */
-async function tryAcquireIntegrationLease(
-  pool: Pool, key: string, instanceId: string, leaseTtlMs: number,
-): Promise<boolean> {
-  const ttlSeconds = Math.max(1, Math.ceil(leaseTtlMs / 1000))
-  await pool.query(
-    `INSERT INTO motor_queue_leadership
-       (leadership_key, holder_id, lease_expires_at, acquired_at, updated_at)
-     VALUES (?, ?, DATE_ADD(NOW(3), INTERVAL ? SECOND), NOW(3), NOW(3))
-     ON DUPLICATE KEY UPDATE
-       acquired_at = IF(lease_expires_at < NOW(3) OR holder_id = VALUES(holder_id), IF(holder_id = VALUES(holder_id), acquired_at, NOW(3)), acquired_at),
-       holder_id = IF(lease_expires_at < NOW(3) OR holder_id = VALUES(holder_id), VALUES(holder_id), holder_id),
-       lease_expires_at = IF(lease_expires_at < NOW(3) OR holder_id = VALUES(holder_id), DATE_ADD(NOW(3), INTERVAL ? SECOND), lease_expires_at),
-       updated_at = NOW(3)`,
-    [key, instanceId, ttlSeconds, ttlSeconds],
-  )
-  const [rows] = await pool.query<RowDataPacket[]>(
-    'SELECT holder_id FROM motor_queue_leadership WHERE leadership_key = ?', [key],
-  )
-  return rows[0]?.holder_id === instanceId
-}
-
-/** Libera apenas o próprio hold (mesma semântica de QueueLeadership.release). */
-async function releaseIntegrationLease(pool: Pool, key: string, instanceId: string): Promise<void> {
-  await pool.query(
-    'UPDATE motor_queue_leadership SET lease_expires_at = NOW(3), updated_at = NOW(3) WHERE leadership_key = ? AND holder_id = ?',
-    [key, instanceId],
-  )
-}
 
 /**
  * Garante `feat/<slug>` (a partir do HEAD atual da `base_branch` da entidade)
@@ -168,11 +137,6 @@ export async function provisionFeatureBranch(
     throw new Error(`funcionalidade_invalida: funcionalidadeId deve ser inteiro positivo (recebido: ${String(args.funcionalidadeId)})`)
   }
 
-  const instanceId = deps.instanceId ?? `${randomUUID()}@${hostname()}`
-  const leaseTtlMs = Math.max(3_000, deps.leaseTtlMs ?? 30_000)
-  const leaseRetryDelayMs = Math.max(0, deps.leaseRetryDelayMs ?? 2_000)
-  const leaseWaitTimeoutMs = Math.max(0, deps.leaseWaitTimeoutMs ?? 300_000)
-  const sleep = deps.sleep ?? defaultSleep
   const ensure = deps.ensure ?? ensureFeatureBranch
 
   // Chave do lease ANTES de qualquer leitura: só sabemos o projeto pela entidade,
@@ -189,20 +153,11 @@ export async function provisionFeatureBranch(
   if (!entidade) throw new Error(`funcionalidade_nao_encontrada: funcionalidades.id=${funcionalidadeId}`)
 
   const leaseKey = integrationResourceKey({ projectSlug: entidade.project_slug })
-  const deadline = Date.now() + leaseWaitTimeoutMs
-  let acquired = false
-  for (;;) {
-    if (await tryAcquireIntegrationLease(pool, leaseKey, instanceId, leaseTtlMs)) {
-      acquired = true
-      break
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(`lease_indisponivel: lease de integração ocupado (${leaseKey}) após ${leaseWaitTimeoutMs}ms de espera`)
-    }
-    await sleep(leaseRetryDelayMs)
-  }
 
-  try {
+  // Loop de disputa + liberação no finally extraídos para `withIntegrationLease`
+  // (GF5b) com o MESMO contrato: retry até deadline, `lease_indisponivel` sem
+  // tocar no git, liberação apenas do próprio hold sempre no finally.
+  return withIntegrationLease(pool, leaseKey, async () => {
     // Releitura sob o lease: outro holder pode ter provisionado entre a disputa
     // e a aquisição; a idempotência de git+DB decide a partir do estado atual.
     const [atuais] = await pool.query<FuncionalidadeRow[]>(
@@ -240,15 +195,11 @@ export async function provisionFeatureBranch(
       created: resultado.created,
       recorded,
     }
-  } finally {
-    // (c) lease sempre liberado, inclusive em erro; erro de liberação não
-    // mascara o erro original.
-    if (acquired) {
-      try {
-        await releaseIntegrationLease(pool, leaseKey, instanceId)
-      } catch (error) {
-        console.warn('[feature-provision] falha ao liberar lease de integração:', error instanceof Error ? error.message : error)
-      }
-    }
-  }
+  }, {
+    instanceId: deps.instanceId,
+    leaseTtlMs: deps.leaseTtlMs,
+    leaseRetryDelayMs: deps.leaseRetryDelayMs,
+    leaseWaitTimeoutMs: deps.leaseWaitTimeoutMs,
+    sleep: deps.sleep,
+  })
 }

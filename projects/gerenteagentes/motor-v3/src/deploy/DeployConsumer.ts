@@ -13,6 +13,8 @@ import { detectAdditiveConflict, mergeAdditive } from './AdditiveHotspotMerge.js
 import { attributeGateFailure, extractFailurePaths } from './GateFailureAttribution.js'
 import { isMigrationIndexOnlyConflict, mergeJournals } from './MigrationJournalMerge.js'
 import { integrateCommitIntoBase, shouldAttemptIntegration } from './IntegrateOnVerify.js'
+import { resolvePromotionTarget, type PromotionTarget } from '../features/promotion-target.js'
+import { ensureFeatureBranch } from '../features/feature-branch.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
@@ -393,6 +395,19 @@ export class DeployConsumer {
         : 'origin'
       if (!remote) return
       const worktreePath = `${context.repoPath}/.motor-v3-integrate-${context.databaseTaskId}-${context.integrationCommit.slice(0, 12)}`
+      // GF5: tarefa vinculada a uma funcionalidade tem o alvo em `feat/<slug>` sob
+      // lease escopado (`project:<pslug>:integration:<slug>`). Sem vínculo, o bloco
+      // abaixo permanece o fluxo histórico byte a byte. A condição é exclusivamente
+      // o vínculo — não há flag de gate (D10: o vínculo é a autorização humana).
+      const target = resolvePromotionTarget({
+        funcionalidadeId: context.funcionalidadeId,
+        projectSlug: context.projectSlug,
+        funcionalidadeSlug: context.funcionalidadeSlug,
+      })
+      if (target) {
+        await this.integrateOnFeatureTarget(message, context, remote, worktreePath, target)
+        return
+      }
       const outcome = await integrateCommitIntoBase({
         repoPath: context.repoPath,
         baseBranch: context.baseBranch,
@@ -426,6 +441,76 @@ export class DeployConsumer {
         error: error instanceof Error ? error.message : String(error),
       }))
     }
+  }
+
+  /**
+   * GF5 (subtarefa 3) — integração com alvo na funcionalidade: sob o lease
+   * escopado `project:<pslug>:integration:<slug>`, garante `feat/<slug>`
+   * (GF4: criada a partir da `base_branch` da entidade se ausente; jamais
+   * resetada quando já existe) e mergeia o commit de integração no alvo.
+   * A base não é tocada — ela só recebe o bloco no deploy autorizado (§3).
+   *
+   * Sucesso: `markTaskIntegrated` com o SHA resultante do ALVO + evento
+   * `TASK_INTEGRATED_TO_BASE` com `targetBranch`/`funcionalidadeId` (legível
+   * pelo Mapa de agentes). Conflito: mesmo roteamento `integration_conflict`
+   * /`DEPLOY_FAILED` do fluxo atual, agora com os dados do alvo. Falhas
+   * operacionais (inclusive `lease_indisponivel`) nunca lançam para o
+   * chamador: caem no warn/catch de `tryIntegrateOnVerified` e o lote legado
+   * continua responsável.
+   */
+  private async integrateOnFeatureTarget(
+    message: QueueMessage,
+    context: DeployTaskContext,
+    remote: string,
+    worktreePath: string,
+    target: PromotionTarget,
+  ): Promise<void> {
+    await this.repository.withIntegrationLease(target.leaseKey, async () => {
+      // (a) branch da funcionalidade sob o lease — idempotente por construção.
+      await ensureFeatureBranch({
+        repoPath: context.repoPath,
+        repoPathHost: context.repoPathHost ?? null,
+        projectLayout: context.projectLayout ?? null,
+        baseBranch: String(context.funcionalidadeBaseBranch ?? '').trim() || context.baseBranch,
+        slug: String(context.funcionalidadeSlug ?? ''),
+      })
+      // (b) merge --no-ff do commit de integração no alvo `feat/<slug>`.
+      const outcome = await integrateCommitIntoBase({
+        repoPath: context.repoPath,
+        baseBranch: context.baseBranch,
+        targetBranch: target.targetBranch,
+        integrationCommit: context.integrationCommit,
+        worktreePath,
+        remote,
+        // Adianta o alvo local ao origin antes do merge (mesmo padrão do sync
+        // do fluxo legado; melhor esforço — branch ainda sem origin é no-op).
+        syncBase: () => this.syncBaseBranchWithOrigin(context.repoPath, target.targetBranch),
+      })
+      if (outcome.ok) {
+        await this.repository.markTaskIntegrated(context.databaseTaskId, outcome.targetCommit)
+        await this.recordEvent(message.taskId, 'TASK_INTEGRATED_TO_BASE', {
+          commit: outcome.targetCommit, alreadyContained: outcome.alreadyContained,
+          baseBranch: context.baseBranch, targetBranch: target.targetBranch, funcionalidadeId: target.funcionalidadeId,
+        })
+        console.log(JSON.stringify({
+          event: 'integrate_on_verified_succeeded', taskId: message.taskId,
+          commit: outcome.targetCommit, alreadyContained: outcome.alreadyContained, targetBranch: target.targetBranch,
+        }))
+        return
+      }
+      if (outcome.isMergeConflict) {
+        await this.recordEvent(message.taskId, 'TASK_INTEGRATION_CONFLICT', {
+          conflicts: outcome.conflicts, baseCommit: outcome.baseCommit, mergeBaseCommit: outcome.mergeBaseCommit,
+          targetBranch: target.targetBranch, funcionalidadeId: target.funcionalidadeId,
+        })
+        await this.routeGovernedFailure(message, 'integration_conflict', 'DEPLOY_FAILED', outcome.error)
+        return
+      }
+      console.warn(JSON.stringify({
+        event: 'integrate_on_verified_deferred', taskId: message.taskId,
+        targetBranch: target.targetBranch, error: outcome.error,
+      }))
+    })
   }
 
   /**
