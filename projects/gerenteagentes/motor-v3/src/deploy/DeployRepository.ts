@@ -6,6 +6,7 @@ import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.j
 import { buildRetryExecutionId } from './retryExecutionId.js'
 import { isIntegrateOnVerifyEnabled } from './IntegrateOnVerify.js'
 import { withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
+import { resolveTaskLineageBase } from '../features/lineage-base.js'
 
 export interface DeployTaskContext {
   taskId: string
@@ -77,7 +78,13 @@ export interface MemberConflictResult {
 export interface IntegrationBranchSyncTarget {
   taskId: string
   repoPath: string
+  /**
+   * Base efetiva do sync. GF6: tarefa vinculada a funcionalidade recebe
+   * `feat/<slug>` (linhagem da tarefa); sem vínculo, permanece a base do lote.
+   */
   baseBranch: string
+  /** GF6: ref de linhagem resolvida (auditoria no log); ausente sem vínculo. */
+  lineageBranch?: string
 }
 
 interface ContextRow extends RowDataPacket {
@@ -1438,10 +1445,16 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    * Tarefas interrompidas que pertencem ao mesmo repositório/branch do lote.
    * A confirmação do worktree e da ref local é deliberadamente feita pela
    * camada Git: dados persistidos não provam que os artefatos ainda existem.
+   *
+   * GF6: tarefas vinculadas a funcionalidade sincronizam a integração a partir
+   * de `feat/<slug>` (herdam as irmãs já integradas), resolvido por
+   * `resolveTaskLineageBase` por target. Sem vínculo, o SELECT é equivalente
+   * ao histórico (apenas colunas extras via LEFT JOIN) e a base efetiva
+   * permanece a base do lote.
    */
   async integrationBranchesAwaitingBaseSync(batchId: string): Promise<IntegrationBranchSyncTarget[]> {
-    const [rows] = await this.pool.query<Array<RowDataPacket & { external_id: string | null; id: number; repo_path: string; base_branch: string }>>(
-      `SELECT t.id,t.external_id,pmc.repo_path,b.base_branch
+    const [rows] = await this.pool.query<Array<RowDataPacket & { external_id: string | null; id: number; repo_path: string; base_branch: string; funcionalidade_id: number | string | null; funcionalidade_slug: string | null }>>(
+      `SELECT t.id,t.external_id,pmc.repo_path,b.base_branch,t.funcionalidade_id,fn.slug AS funcionalidade_slug
          FROM deploy_batches b
          INNER JOIN tarefas t
            ON t.projeto_id IN (
@@ -1452,6 +1465,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
            )
          INNER JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
          LEFT JOIN task_runtime_facts f ON f.tarefa_id=t.id
+         LEFT JOIN funcionalidades fn ON fn.id=t.funcionalidade_id
         WHERE b.batch_id=?
           AND pmc.repo_path=b.repo_path
           AND pmc.branch_trabalho=b.base_branch
@@ -1467,11 +1481,23 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           )`,
       [batchId],
     )
-    return rows.map(row => ({
-      taskId: String(row.external_id ?? row.id),
-      repoPath: String(row.repo_path),
-      baseBranch: String(row.base_branch),
-    }))
+    return rows.map(row => {
+      const baseBranch = String(row.base_branch)
+      // GF6: vínculo → a integração da tarefa sincroniza da feat; sem vínculo
+      // (funcionalidade_id NULL) resolveTaskLineageBase devolve null e o
+      // target permanece byte a byte o shape histórico.
+      const lineage = resolveTaskLineageBase({
+        funcionalidadeId: row.funcionalidade_id,
+        funcionalidadeSlug: row.funcionalidade_slug,
+        baseBranch,
+      })
+      return {
+        taskId: String(row.external_id ?? row.id),
+        repoPath: String(row.repo_path),
+        baseBranch: lineage ? lineage.lineageBranch : baseBranch,
+        ...(lineage ? { lineageBranch: lineage.lineageBranch } : {}),
+      }
+    })
   }
 
   async completeBatch(batchId: string, success: boolean, reason: string | null, source: QueueMessage, deployKind: DeployTaskContext['deployKind'] = source.payload?.deployKind as DeployTaskContext['deployKind']): Promise<string[]> {

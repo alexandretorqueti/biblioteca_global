@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import type { SubtaskExecutionContext } from './DevelopmentExecutionRepository.js'
 import type { GitWorktreePreparer } from './GitWorktreePreparer.js'
 import { GitOperationStateDetector } from './GitOperationStateDetector.js'
+import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import { assertAddedMigrationsHaveJournalEntries } from '../migrations/MigrationJournalIntegrity.js'
 
 const execFileAsync = promisify(execFile)
@@ -34,7 +35,27 @@ export class GitVerificationIntegrator {
     }
     const { stdout: commit } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: context.workspacePath })
     if (commit.trim() === context.workspaceBaseCommit) throw new Error('Programador concluiu sem alterações no worktree')
-    const integration = await this.worktrees.prepareIntegration(context)
+    // GF6: tarefa vinculada a funcionalidade → a integração efetiva parte de
+    // `feat/<slug>` (herda as irmãs já integradas), com a base da tarefa como
+    // fallback explícito de criação da feat. Sem vínculo, o contexto segue
+    // idêntico ao histórico: prepareIntegration recebe a base e o merge do
+    // preparer continua origin/<base>.
+    const lineage = resolveTaskLineageBase({
+      funcionalidadeId: context.funcionalidadeId,
+      funcionalidadeSlug: context.funcionalidadeSlug,
+      baseBranch: context.baseBranch,
+    })
+    const integration = await this.worktrees.prepareIntegration(lineage
+      ? {
+          taskId: context.taskId,
+          repoPath: context.repoPath,
+          repoPathHost: context.repoPathHost,
+          projectLayout: context.projectLayout,
+          subtaskId: context.subtaskId,
+          baseBranch: lineage.lineageBranch,
+          lineageFallbackBase: context.baseBranch,
+        }
+      : context)
     const alreadyIntegrated = await execFileAsync('git', ['merge-base', '--is-ancestor', commit.trim(), 'HEAD'], { cwd: integration.path })
       .then(() => true, () => false)
     // O cherry-pick cria um novo SHA, portanto o commit original do worktree
