@@ -33,6 +33,7 @@ import { GestaoTarefasGlobalAnexosModule } from "./modules/gestao-tarefas-global
 import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-global-recorrencia/gestao-tarefas-global-recorrencia.module"
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
+import { GestaoOrganizacoesModule } from "./modules/gestao-organizacoes/gestao-organizacoes.module"
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
 import { VitrinePedidosEmailModule } from "./modules/vitrine-publica/vitrine-pedidos-email.module"
 import { VitrinePersonalidadeModule } from "./modules/vitrine-personalidade/vitrine-personalidade.module"
@@ -122,6 +123,11 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // Visões por área/categoria (gestao-de-tarefas-global): rotas
     // :slug/visoes/... mais específicas que o CRUD — casadas antes.
     GestaoTarefasGlobalVisoesModule,
+    // Gestão de organizações/colaboradores (gestao-de-tarefas-global): rotas
+    // :slug/admin/... (literal `admin`) — ANTES do CrudModule para o CRUD não
+    // interpretar `admin` como resource (lição 2026-11-27: ordem define
+    // sombreamento de rotas).
+    GestaoOrganizacoesModule,
     // CrudModule por último: rotas :resource não podem sombrear as
     // específicas (auth/usuarios/projetos/gerenteagentes/encomendas-registro/painel-portaria/ocorrencias).
     CrudModule,
