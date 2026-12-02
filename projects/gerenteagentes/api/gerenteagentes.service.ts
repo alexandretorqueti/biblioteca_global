@@ -887,6 +887,8 @@ export class GerenteAgentesService {
       testRuns: 'test_runs',
       testFailures: 'test_failures',
       testRecovery: 'test_recovery_attempts',
+      errorSolutions: 'motor_error_solutions',
+      solutionApplications: 'motor_solution_applications',
     };
     const nomeTabela = tabelas[tabela];
     if (!nomeTabela) throw new BadRequestException('Tabela do Motor v3 inválida');
