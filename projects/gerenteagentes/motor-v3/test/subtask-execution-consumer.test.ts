@@ -220,6 +220,58 @@ describe('SubtaskExecutionConsumer', () => {
     await expect(consumer.handle(message)).rejects.toThrow(/adiamentos esgotados \(development_session_recovery_owned\)/)
   })
 
+  it('adia pipeline gêmeo quando um lease aparece entre o recebimento e a partida do programador (task-p2-1175/s1710)', async () => {
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(context),
+      getLiveDevelopmentLease: vi.fn()
+        .mockResolvedValueOnce(null) // recebimento: nenhum worker vivo ainda
+        .mockResolvedValueOnce({ executionId: 'exec-twin', heartbeatAt: null }), // antes do programador
+      getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+      recordWorkspace: vi.fn().mockResolvedValue(undefined),
+      deferExecutionMessage: vi.fn().mockResolvedValue('deferred'),
+    }
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'branch', baseCommit: 'abc' }) }
+    const worker = { executeTask: vi.fn() }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(message)
+
+    expect(worker.executeTask).not.toHaveBeenCalled()
+    expect(logger.append).toHaveBeenCalledWith(expect.objectContaining({
+      phase: 'rejected', outcome: 'skipped', reasonCode: 'duplicate_pipeline_before_worker',
+      result: expect.objectContaining({ leaseExecutionId: 'exec-twin' }),
+    }))
+    expect(repository.deferExecutionMessage).toHaveBeenCalledWith(
+      message, 'live_lease_conflict_before_worker',
+      expect.objectContaining({ delayMs: expect.any(Number), maxDefers: expect.any(Number) }),
+    )
+  })
+
+  it('descarta reentrega da própria execução quando o worker dela já partiu (mesmo executionId)', async () => {
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(context),
+      getLiveDevelopmentLease: vi.fn()
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ executionId: 'execution-1', heartbeatAt: null }),
+      getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+      recordWorkspace: vi.fn().mockResolvedValue(undefined),
+      deferExecutionMessage: vi.fn(),
+    }
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'branch', baseCommit: 'abc' }) }
+    const worker = { executeTask: vi.fn() }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(message)
+
+    expect(worker.executeTask).not.toHaveBeenCalled()
+    expect(repository.deferExecutionMessage).not.toHaveBeenCalled()
+    expect(logger.append).toHaveBeenCalledWith(expect.objectContaining({
+      phase: 'rejected', outcome: 'skipped', reasonCode: 'worker_already_running_for_execution',
+    }))
+  })
+
   it('separa a descrição longa do header enviado ao programador', async () => {
     const longContext = { ...context, taskDescription: 'D'.repeat(12_001) }
     const repository = {

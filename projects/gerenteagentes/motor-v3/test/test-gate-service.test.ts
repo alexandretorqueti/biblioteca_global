@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { TestGateService } from '../src/testing/TestGateService.js'
-import type { TestGateInput, TestRunResult } from '../src/testing/TestGateService.js'
+import type { TestFailureRecord, TestGateInput, TestRunResult } from '../src/testing/TestGateService.js'
 import type { Pool, RowDataPacket } from 'mysql2/promise'
 
 describe('TestGateService', () => {
@@ -83,6 +83,41 @@ describe('TestGateService', () => {
     releaseFirst()
     await Promise.all([first, second])
     expect(entered).toEqual(['baseline', 'monitor_recovery'])
+  })
+
+  it('derives comparisonStatus only from confirmed failures — flaky não terminaliza (task-p2-1175/s1710)', () => {
+    const current = service.parseFailures(`FAIL suite-a.spec.ts > exemplo\nError: Cannot find module 'rxjs/operators'`)
+    const baseline: TestFailureRecord[] = []
+    expect(current).toHaveLength(1)
+    const compared = service.compare(current, baseline, true)
+    expect(compared.newFailures).toHaveLength(1)
+
+    // Reexecução de confirmação: a falha não se reproduziu → zero confirmadas.
+    // O gate NÃO pode terminalizar a subtarefa (comportamento antigo emitia
+    // 'inconclusive' → SUBTASK_EXECUTION_FAILED sem regressão atribuível).
+    const confirmedFingerprints = new Set<string>()
+    const confirmedCount = compared.newFailures.filter(item => confirmedFingerprints.has(item.fingerprint)).length
+    expect(service.deriveComparisonStatus(true, confirmedCount)).toBe('no_regression')
+
+    // Falha nova confirmada na reexecução continua sendo regressão do DEV.
+    expect(service.deriveComparisonStatus(true, compared.newFailures.length)).toBe('regression')
+
+    // Sem baseline não há comparação.
+    expect(service.deriveComparisonStatus(false, 0)).toBe('not_compared')
+    expect(service.deriveComparisonStatus(false, 3)).toBe('not_compared')
+  })
+
+  it('mantém preexistentes registradas quando o único "novo" é flaky (task-p2-1175/s1710)', () => {
+    const baseline = service.parseFailures(`FAIL suite-a.spec.ts > antigo\nError: erro antigo`)
+    const current = service.parseFailures(
+      `FAIL suite-a.spec.ts > antigo\nError: erro antigo\nFAIL suite-b.spec.ts > instável\nError: Cannot find module 'rxjs/operators'`,
+    )
+    let compared = service.compare(current, baseline, true)
+    expect(compared.newFailures).toHaveLength(1)
+    expect(compared.preExistingFailures).toHaveLength(1)
+    // flaky: o único "novo" não confirmado é filtrado; nada resta para imputar
+    compared = { ...compared, newFailures: compared.newFailures.filter(() => false) }
+    expect(service.deriveComparisonStatus(true, compared.newFailures.length)).toBe('no_regression')
   })
 
   describe('dryRunTargetPool (incidente tarefa 1023: dry-run no banco do projeto)', () => {
