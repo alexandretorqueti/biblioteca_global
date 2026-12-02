@@ -5,7 +5,8 @@
 > `funcionalidade`, tarefas criadas dentro dela, branch única por funcionalidade,
 > flag `deploy_autorizado`, e no futuro ambiente de testes por funcionalidade.
 > v2 (01/12): decisões D10–D12 abaixo; resync temporal substituído por varredura
-> disparada por deploy (sugestão do Alexandre). Nada aqui está implementado.
+> disparada por deploy (sugestão do Alexandre).
+> Atualização (02/12, task-p2-1164): **GF5 implementada** — ver status por etapa no §9.
 
 ## 0. Decisões do Alexandre (01/12)
 
@@ -50,6 +51,15 @@ base-desenvolvimento            (= verdade de produção, sempre deployável)
   na conclusão.
 - **Com funcionalidade:** mergeia em `feat/<slug>` (mudança de 1 alvo no promote,
   mantendo o lock de integração — escopado por funcionalidade).
+- **Mapeamento motor-v2 → motor-v3 (GF5, implementada):** o nome `promoteTaskBranch` é
+  do motor-v2. No motor-v3 o ponto de promote é `DeployConsumer.tryIntegrateOnVerified`
+  → `IntegrateOnVerify` (`motor-v3/src/deploy/`). Quando a tarefa tem
+  `funcionalidade_id`, o alvo passa a ser `feat/<slug>` e o lock vira lease escopado por
+  funcionalidade — `project:<slug>:integration:<feat-slug>` — resolvido por
+  `resolvePromotionTarget`/`featureIntegrationResourceKey`
+  (`motor-v3/src/features/promotion-target.ts`), com o lease extraído para
+  `motor-v3/src/features/integration-lease.ts` (mesmo contrato SQL do lock de projeto).
+  Sem vínculo, o alvo continua a base e a sequência git permanece byte a byte a histórica.
 - **Subtarefas herdam da funcionalidade** automaticamente: a branch da tarefa é
   criada/sincronizada a partir de `feat/<slug>`, e os worktrees de subtarefa saem
   dela (mecânica atual intacta).
@@ -237,8 +247,13 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 | # | Tarefa | Escopo | Aceite |
 |---|--------|--------|--------|
 | GF4 **[M]** | Branch `feat/<slug>` | Criar a branch a partir de `base_branch` ao iniciar a funcionalidade; gravar SHA; idempotente | Teste com repo git temporário: cria 1x; re-execução não duplica; aponta para HEAD da base |
-| GF5 **[M]** | Promote com alvo na feat | `promoteTaskBranch`: tarefa com `funcionalidade_id` → merge na `feat/<slug>` sob lock de integração da funcionalidade; sem funcionalidade → fluxo atual intocado | Teste: com feat, base não muda; sem feat, comportamento atual (testes existentes verdes) |
+| GF5 **[M]** ✅ | Promote com alvo na feat | **Implementada (task-p2-1164):** commits de integração `451d4a2f`→`f28dbd2d` em `motor-v3-work/integration-task-p2-1164` (merge final registrado pelo promote da própria tarefa). No motor-v3 o promote vive em `DeployConsumer.tryIntegrateOnVerified`/`IntegrateOnVerify` (`promoteTaskBranch` é o nome do motor-v2): tarefa com `funcionalidade_id` → merge na `feat/<slug>` sob lease `project:<slug>:integration:<feat-slug>`; sem funcionalidade → fluxo atual intocado | Teste: com feat, base não muda; sem feat, comportamento atual (testes existentes verdes) — coberto por `promotion-target`, `integrate-on-verify`, `deploy-consumer-feature-target`, `integration-lease`, `integrate-on-verify-feature` |
 | GF6 **[M]** | Tarefa herda da feat | Integration branch da tarefa criada/sincronizada a partir de `feat/<slug>` quando houver funcionalidade | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat |
+
+> **Interação conhecida (GF5 × GF10/GF11):** até a GF10, `deploy_requests` de tarefas com
+> funcionalidade ainda podem drenar no **lote oportunista** — a GF5 altera apenas o alvo do
+> merge de integração (feat em vez da base) e **não o caminho do batch**. Retenção por
+> bloco (GF10) e o deploy do bloco `feat→base` (GF11) permanecem pendentes.
 
 ### Fase 2 — Varredura pós-deploy (D12)
 
