@@ -1,0 +1,285 @@
+// @vitest-environment jsdom
+/**
+ * GF3 (subtarefa 3) — Integração do FuncionalidadesPanel no OperationMapScreen.
+ *
+ * A tela ganha um botão 'Funcionalidades' no header (ao lado de 'Nova tarefa')
+ * que abre um Drawer temporary âncora right renderizando o painel com o estado
+ * real da tela (tasks, projects com slug, filtro de projeto → managedProjectId)
+ * e um request = wrapper fino sobre bundle.http.request (auth: 'access').
+ *
+ * Cobre os critérios de aceite da subtarefa:
+ * 1. Botão no header abre o drawer/painel e dispara GET /gerenteagentes/funcionalidades;
+ * 2. Lista [] → estado vazio amigável dentro do drawer, sem erro;
+ * 3. Toggle no drawer → POST /gerenteagentes/funcionalidades/1/toggle-deploy-autorizado
+ *    contra o mock, e o indicador passa a ser o retornado pela API;
+ * 4. Filtro de projeto selecionado no mapa → lista pedida com managedProjectId na query;
+ * 5. Vínculo pelo painel → onTaskLinked atualiza `tasks` local e o progresso 'N/M'
+ *    recomputa SEM refetch (continua 1 único GET) e sem fechar/reabrir o drawer.
+ */
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import "@testing-library/jest-dom/vitest"
+import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
+
+import OperationMapScreen from "../OperationMapScreen"
+import type { Funcionalidade } from "../FuncionalidadesPanel"
+
+vi.mock("../../../../apps/web/src/hooks/useApi", () => ({
+  useApi: () => globalThis.__bundleMapa ?? undefined,
+}))
+
+/** RealtimeClient fake: absorve conexões sem efeitos colaterais. */
+const realtime = vi.hoisted(() => ({
+  clients: [] as Array<{ key: string; onMessage?: (message: unknown) => void }>,
+}))
+
+vi.mock("@biblioteca-global/api-client", () => ({
+  RealtimeClient: class {
+    constructor(options: { channel?: string; taskId?: number; onMessage?: (message: unknown) => void }) {
+      const key = options.channel ?? `task:${options.taskId}`
+      realtime.clients.push({ key, onMessage: options.onMessage })
+    }
+    connect(): void { /* no-op */ }
+    close(): void { /* no-op */ }
+  },
+}))
+
+let mockIsWideScreen = true
+vi.mock("@mui/material", async () => {
+  const actual = await vi.importActual("@mui/material")
+  return { ...actual, useMediaQuery: () => mockIsWideScreen }
+})
+
+interface Chamada { method: string; path: string; options?: { query?: Record<string, unknown>; body?: unknown; auth?: string } }
+
+interface TarefaFake {
+  id: number
+  titulo: string
+  status: string
+  projetoId: number
+  createdAt: string
+  updatedAt: string
+  funcionalidadeId?: number | null
+}
+
+function tarefaFactory(overrides: Partial<TarefaFake> = {}): TarefaFake {
+  return {
+    id: 101,
+    titulo: "Tarefa A",
+    status: "completed",
+    projetoId: 7,
+    createdAt: "2026-12-01T12:00:00Z",
+    updatedAt: "2026-12-01T12:00:00Z",
+    ...overrides,
+  }
+}
+
+function funcionalidadeFactory(overrides: Partial<Funcionalidade> = {}): Funcionalidade {
+  return {
+    id: 1,
+    projectSlug: "gestao-de-tarefas-global",
+    slug: "relatorio-mensal",
+    nome: "Relatório mensal",
+    descricao: null,
+    baseBranch: "base-desenvolvimento",
+    status: "em_andamento",
+    syncState: "ok",
+    lastSyncedBaseSha: null,
+    deployAutorizado: false,
+    autorizadoPor: null,
+    autorizadoEm: null,
+    createdAt: "2026-12-01T12:00:00Z",
+    updatedAt: "2026-12-01T12:00:00Z",
+    ...overrides,
+  }
+}
+
+/** Bundle fake: rotas do mapa + rotas da GF2 consumidas pelo painel, com log de chamadas. */
+function bundleFalso(opts: {
+  tarefas?: TarefaFake[]
+  funcionalidades?: Funcionalidade[]
+  chamadas: Chamada[]
+}) {
+  return {
+    getAccessToken: () => "token-de-teste",
+    http: {
+      request: async (
+        method: string,
+        path: string,
+        options?: Chamada[number]["options"],
+      ) => {
+        opts.chamadas.push({ method, path, options })
+        if (method === "GET" && path === "/gerenteagentes/tarefas-com-status") return opts.tarefas ?? []
+        if (path === "/gerenteagentes/projetos_captados") {
+          return { items: [{ id: 7, nome: "Gestão de Tarefas", slug: "gestao-de-tarefas-global" }] }
+        }
+        if (method === "GET" && path === "/gerenteagentes/funcionalidades") return opts.funcionalidades ?? []
+        if (method === "POST" && /^\/gerenteagentes\/funcionalidades\/\d+\/toggle-deploy-autorizado$/.test(path)) {
+          // Resposta da API vence o estado exibido (padrão da subtarefa 2).
+          return { deployAutorizado: true, autorizadoPor: "alexandre", autorizadoEm: "2026-12-02T10:00:00Z" }
+        }
+        const vinculo = path.match(/^\/gerenteagentes\/funcionalidades\/(\d+)\/tarefas\/(\d+)\/vincular$/)
+        if (method === "POST" && vinculo) return { id: Number(vinculo[2]), funcionalidadeId: Number(vinculo[1]) }
+        if (path === "/gerenteagentes/motor-activity") return { activities: [], workers: [] }
+        if (path === "/gerenteagentes/motor-deploy-diagnostics") return { canStart: true, reasons: [], pendingRequests: 0 }
+        if (path === "/gerenteagentes/timezone") return { timezone: "UTC", persistido: false }
+        if (path === "/gerenteagentes/operational-feed") return { items: [] }
+        const detailMatch = path.match(/\/gerenteagentes\/tarefas\/(\d+)\/motor-detail/)
+        if (detailMatch) {
+          const task = (opts.tarefas ?? []).find(t => t.id === Number(detailMatch[1]))
+          return {
+            motorId: "m1",
+            exists: true,
+            task: { status: task?.status ?? "planned", title: task?.titulo ?? "Tarefa" },
+            subtasks: [],
+          }
+        }
+        if (path.match(/\/gerenteagentes\/tarefas\/\d+\/chat/)) return []
+        if (path.endsWith("/subtarefas")) return []
+        return {}
+      },
+    },
+  }
+}
+
+function renderScreen() {
+  return render(
+    <BibliotecaThemeProvider>
+      <OperationMapScreen />
+    </BibliotecaThemeProvider>,
+  )
+}
+
+function chamadasDoPainel(chamadas: Chamada[], method: string, path: string) {
+  return chamadas.filter(c => c.method === method && c.path === path)
+}
+
+/** Abre o drawer pelo botão do header e espera o painel montar. */
+async function abrirDrawer() {
+  fireEvent.click(await screen.findByTestId("btn-funcionalidades"))
+  await screen.findByTestId("funcionalidades-panel")
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.clearAllMocks()
+  delete globalThis.__bundleMapa
+  realtime.clients.length = 0
+  mockIsWideScreen = true
+})
+
+describe("OperationMapScreen — integração do painel de funcionalidades (GF3)", () => {
+  it("botão 'Funcionalidades' no header abre o drawer e busca a lista via request autenticado", async () => {
+    const chamadas: Chamada[] = []
+    globalThis.__bundleMapa = bundleFalso({ tarefas: [tarefaFactory()], chamadas })
+    renderScreen()
+
+    const botao = await screen.findByTestId("btn-funcionalidades")
+    expect(botao).toHaveTextContent("Funcionalidades")
+    // Drawer fechado: nada do painel no DOM.
+    expect(screen.queryByTestId("funcionalidades-panel")).not.toBeInTheDocument()
+    // O botão não substitui/remove 'Nova tarefa' (nenhum outro controle é alterado).
+    expect(screen.getByText("Nova tarefa")).toBeInTheDocument()
+
+    await abrirDrawer()
+
+    expect(screen.getByTestId("funcionalidades-drawer")).toBeInTheDocument()
+    await waitFor(() => expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1))
+    // Mesmo padrão de auth do loadTasks: access.
+    expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")[0].options?.auth).toBe("access")
+  })
+
+  it("lista vazia exibe o estado vazio dentro do drawer, sem erro", async () => {
+    const chamadas: Chamada[] = []
+    globalThis.__bundleMapa = bundleFalso({ tarefas: [], funcionalidades: [], chamadas })
+    renderScreen()
+
+    await abrirDrawer()
+
+    expect(await screen.findByTestId("funcionalidades-vazio")).toHaveTextContent(
+      "Nenhuma funcionalidade criada ainda.",
+    )
+    expect(screen.queryByTestId("funcionalidades-erro")).not.toBeInTheDocument()
+    expect(screen.queryByText(/não foi possível carregar/i)).not.toBeInTheDocument()
+  })
+
+  it("toggle dentro do drawer chama POST .../funcionalidades/1/toggle-deploy-autorizado no mock", async () => {
+    const chamadas: Chamada[] = []
+    globalThis.__bundleMapa = bundleFalso({
+      tarefas: [],
+      funcionalidades: [funcionalidadeFactory({ id: 1, deployAutorizado: false })],
+      chamadas,
+    })
+    renderScreen()
+
+    await abrirDrawer()
+
+    // O aria-label do Switch fica no span raiz (MUI), não no input role=switch —
+    // o clique vai ao input interno, como faria o navegador.
+    const toggle = await screen.findByTestId("funcionalidade-toggle-deploy")
+    const switchEl = toggle.querySelector('input[role="switch"]') as HTMLInputElement
+    expect(screen.getByTestId("funcionalidade-deploy")).toHaveTextContent("Deploy não autorizado")
+
+    fireEvent.click(switchEl)
+
+    await waitFor(() => expect(chamadas).toContainEqual(expect.objectContaining({
+      method: "POST",
+      path: "/gerenteagentes/funcionalidades/1/toggle-deploy-autorizado",
+    })))
+    // Indicador passa a ser o retornado pela API.
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-deploy")).toHaveTextContent("Deploy autorizado"))
+  })
+
+  it("projeto filtrado no mapa faz o painel pedir a lista com managedProjectId", async () => {
+    const chamadas: Chamada[] = []
+    globalThis.__bundleMapa = bundleFalso({ tarefas: [], funcionalidades: [], chamadas })
+    renderScreen()
+
+    // Filtrar por projeto exige abrir a barra de filtros do canvas (Collapse).
+    // O feed operacional também renderiza selects (aria-labelledby próprio); o
+    // combobox do filtro 'Projeto' é o único sem associação de label no MUI 7.
+    fireEvent.click(await screen.findByRole("button", { name: "Filtros" }));
+    const seletorProjeto = screen.getAllByRole("combobox").find(el => !el.hasAttribute("aria-labelledby"));
+    if (!seletorProjeto) throw new Error("seletor de projeto do filtro não encontrado");
+    fireEvent.mouseDown(seletorProjeto);
+    fireEvent.click(await screen.findByRole("option", { name: "Gestão de Tarefas" }))
+
+    await abrirDrawer()
+
+    await waitFor(() => expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1))
+    expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")[0].options?.query).toEqual({
+      managedProjectId: 7,
+    })
+  })
+
+  it("vincular tarefa pelo painel atualiza o progresso sem refetch e sem fechar o drawer", async () => {
+    const chamadas: Chamada[] = []
+    globalThis.__bundleMapa = bundleFalso({
+      tarefas: [tarefaFactory({ id: 101, titulo: "Tarefa A", status: "completed", funcionalidadeId: null })],
+      funcionalidades: [funcionalidadeFactory({ id: 5, nome: "Bloco A" })],
+      chamadas,
+    })
+    renderScreen()
+
+    await abrirDrawer()
+
+    await screen.findByTestId("funcionalidade-item")
+    // Sem vínculo: progresso 0/0.
+    expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("0/0")
+
+    const seletor = await screen.findByLabelText(/vincular tarefa à funcionalidade bloco a/i)
+    fireEvent.change(seletor, { target: { value: "101" } })
+    fireEvent.click(screen.getByTestId("funcionalidade-vinculo-botao"))
+
+    await waitFor(() => expect(chamadas).toContainEqual(expect.objectContaining({
+      method: "POST",
+      path: "/gerenteagentes/funcionalidades/5/tarefas/101/vincular",
+    })))
+
+    // onTaskLinked atualiza o estado local tasks → 'completed' conta como concluída.
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("1/1"))
+    // Sem refetch: Continua um único GET da lista; drawer permanece aberto.
+    expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1)
+    expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
+  })
+})
