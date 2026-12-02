@@ -280,6 +280,7 @@ Agrupe por capacidade de sistema, não por tela. Alvo indicativo: 8 a 15 tarefas
       "**MOTIVOBLOQUEIO**",
       "**COMANDO**",
       "**EVIDENCIA**",
+      "{solucoes_conhecidas}",
     ],
     prompt: `## Missão — Resolução de Bloqueio (Monitor)
 
@@ -305,6 +306,18 @@ Comando que falhou:
 
 Evidência:
 **EVIDENCIA**
+
+### Soluções conhecidas (catálogo do Monitor)
+
+O bloco abaixo lista erros já registrados no catálogo do Monitor com suas soluções (cada linha no formato: #id | erro resumido | solução resumida | nº de resoluções). Quando não há nada registrado, o bloco diz “nenhuma solução conhecida”.
+
+{solucoes_conhecidas}
+
+Antes de propor qualquer correção:
+1. Confira se alguma solução registrada se aplica a este bloqueio (compare o motivo e a evidência com o erro resumido de cada registro).
+2. Se alguma se aplica, use-a — e valide normalmente: solução registrada não é garantia de êxito.
+3. Ao resolver usando uma solução do catálogo, retorne no veredito o header SOLUCAO_UTILIZADA_ID com o id numérico do item usado (o #id listado no bloco).
+4. Se nenhuma se aplica (ou não há solução registrada), investigue do zero e retorne SOLUCAO_UTILIZADA_ID: NENHUMA.
 
 ### Objetivo
 
@@ -358,6 +371,17 @@ RETOMADA:
 <o que a tarefa/o motor deve fazer em seguida>
 
 MENSAGEM_CHAT:
-<mensagem para o chat da tarefa explicando o que era o problema e como foi resolvido>`,
+<mensagem para o chat da tarefa explicando o que era o problema e como foi resolvido>
+
+ERRO_RESUMIDO:
+<resumo do erro em linguagem simples, no máximo ~200 caracteres, contendo a causa; sem segredos, sem logs brutos, sem texto de pilha>
+
+SOLUCAO_RESUMIDA:
+<resumo da solução em linguagem simples, no máximo ~200 caracteres, contendo a correção aplicada; sem segredos, sem logs brutos, sem texto de pilha>
+
+SOLUCAO_UTILIZADA_ID:
+<id numérico da solução do catálogo reaproveitada> ou NENHUMA
+
+Os headers ERRO_RESUMIDO, SOLUCAO_RESUMIDA e SOLUCAO_UTILIZADA_ID são obrigatórios em todo veredito final (inclusive NAO_RESOLVIDO) e alimentam o catálogo de soluções do Monitor — sem eles a resolução não fica documentada.`,
   },
 ]

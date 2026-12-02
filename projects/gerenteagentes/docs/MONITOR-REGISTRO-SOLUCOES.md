@@ -113,5 +113,44 @@ vínculo tarefa↔solução (catálogo). Separamos:
   `monitor_solution_recorded`/`motor_solution_applications` na UI da tarefa).
 - [ ] Tela de registro de erros e soluções.
 - [ ] Decidir política de normalização do texto para `error_signature` (casefold? remoção de ids/paths? papel do LLM na sumarização). Implementado em `normalizeErrorSignature` (subtarefa 2); refinamentos e papel do LLM seguem abertos.
-- [ ] Versão do prompt ativo `monitor.resolucao_bloqueio` com o marcador
-  `{solucoes_conhecidas}` e os headers `ERRO_RESUMIDO`/`SOLUCAO_RESUMIDA`/`SOLUCAO_UTILIZADA_ID` no contrato de veredito (o consumidor já injeta/aceita nos dois formatos).
+- [x] Versão do prompt ativo `monitor.resolucao_bloqueio` com o marcador
+  `{solucoes_conhecidas}` e os headers `ERRO_RESUMIDO`/`SOLUCAO_RESUMIDA`/`SOLUCAO_UTILIZADA_ID` no contrato de veredito (subtarefa 4 — implementado; ver abaixo).
+
+## Prompt e contrato de saída (subtarefa 4 — task-p2-1180, implementado)
+
+- **Catálogo** (`src/prompts/prompt-catalog.ts`, chave `monitor.resolucao_bloqueio`):
+  nova versão do texto com (a) seção “Soluções conhecidas (catálogo do Monitor)”
+  explicando o bloco `{solucoes_conhecidas}` e determinando que o Monitor
+  avalie as soluções registradas ANTES de propor correção, retornando
+  `SOLUCAO_UTILIZADA_ID` com o id quando reaproveitar uma; (b) headers
+  obrigatórios `ERRO_RESUMIDO` e `SOLUCAO_RESUMIDA` no veredito final
+  (linguagem simples, máx. ~200 caracteres cada, causa/correção, sem segredos
+  e sem logs brutos); (c) `SOLUCAO_UTILIZADA_ID: <id numerico> ou NENHUMA`.
+  O marcador entra na lista `markers` da entrada (12 marcadores); o seed
+  (`seed-prompts.ts`) é derivado do catálogo e reflete a mudança sem edição.
+- **Publicação da nova versão**: `sincronizarCatalogoPrompts()`
+  (`api/gerenteagentes.service.ts`) compara `prompts_agentes.conteudo` com o
+  texto do catálogo e, na divergência, insere NOVA linha em `prompts_versoes`
+  (versão MAX+1, validada por `validatePromptTemplate`) e só então troca
+  `versao_ativa_id` — versões antigas preservadas, ativa atual não quebrada
+  até o deploy aplicar o código novo (padrão ManagedPromptResolver: fonte de
+  verdade = tabela; auditoria de uso = `prompts_execucoes`, já gravada pelo
+  `MonitorPromptResolver`). A entrada NÃO ganhou `contractKey` para não exigir
+  `**CONTRATOSAIDA**` (o resolver do Monitor não o substitui).
+- **Contrato de saída** (`src/prompts/output-contract-catalog.ts`): novo
+  registro `monitor.veredito_resolucao` documentando o veredito em texto
+  (11 headers lógicos, aceita CORRECAO/VALIDACAO sem acento) com os 3 novos
+  headers e seus limites (ERRO_RESUMIDO ≤500 no parser, alvo ~200; 
+  SOLUCAO_RESUMIDA ≤1000, alvo ~200; SOLUCAO_UTILIZADA_ID inteiro>0 ou NENHUMA).
+- **Resolver** (`motor-v3/src/monitor/MonitorPromptResolver.ts`):
+  `MonitorPromptMarkers.solucoesConhecidas?: string`. Informado ⇒ o resolver
+  sempre substitui `{solucoes_conhecidas}` (vazio/branco ⇒
+  `(nenhuma solucao registrada)`); omitido ⇒ o marcador sobrevive para a
+  injeção pós-resolução do `MonitorResolutionConsumer`
+  (`renderKnownSolutions`, subtarefa 3) — retrocompatível com templates ativos
+  antigos que não trazem o marcador.
+- **Testes**: `motor-v3/test/monitor-prompt-resolver.test.ts` (resolve+render
+  com bloco preenchido sem marcadores sobrando, placeholder no vazio,
+  preservação do marcador quando o campo é omitido, template antigo intacto);
+  suíte do monitor 59/59; catálogo verificado contra
+  `validatePromptTemplate` (publicação garantida no sync).

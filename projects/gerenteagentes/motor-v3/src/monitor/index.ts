@@ -11,6 +11,8 @@ export {
 export {
   MonitorPromptResolver,
   MONITOR_RESOLUTION_PROMPT_KEY,
+  MONITOR_SOLUCOES_MARKER,
+  MONITOR_SEM_SOLUCOES_PLACEHOLDER,
   type MonitorPromptMarkers,
   type ResolvedMonitorPrompt,
 } from './MonitorPromptResolver.js'
