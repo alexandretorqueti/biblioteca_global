@@ -71,6 +71,21 @@ export const config: GeradorSistemaConfig = {
           icon: "whatsapp",
           screen: { kind: "custom", componentId: "biblioteca-global-canais-whatsapp" },
         },
+        {
+          // macro #10 st2 — entry-point do MASTER para criar organizações do
+          // projeto de tarefas a partir da sessão biblioteca-global. O
+          // registry da web agrega `projects/*/screens/registry.ts` sem
+          // fronteira de projeto, então o componentId do projeto gestao
+          // resolve nesta UI; a tela detecta `papelDaSessao === "master"` e
+          // chama `/biblioteca-global/admin/...` (slug da sessão), rota que o
+          // guard da subtarefa 1 libera apenas para o master.
+          id: "organizacoes-gestao",
+          label: "Organizações (Tarefas)",
+          path: "organizacoes-gestao",
+          icon: "folder",
+          roleFilter: ["admin"],
+          screen: { kind: "custom", componentId: "gestao-de-tarefas-global-organizacoes" },
+        },
       ],
     },
   ],

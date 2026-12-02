@@ -13,6 +13,12 @@ import type { CustomScreenComponent } from "@biblioteca-global/ui"
 import DashboardScreen, {
   componentId as dashboardComponentId,
 } from "./DashboardScreen"
+import ColaboradoresScreen, {
+  componentId as colaboradoresComponentId,
+} from "./ColaboradoresScreen"
+import OrganizacoesScreen, {
+  componentId as organizacoesComponentId,
+} from "./OrganizacoesScreen"
 import TarefaFluxoScreen, {
   componentId as tarefaFluxoComponentId,
 } from "./TarefaFluxoScreen"
@@ -22,6 +28,8 @@ import VisoesTarefasScreen, {
 
 export const customScreens: Record<string, CustomScreenComponent> = {
   [dashboardComponentId]: DashboardScreen,
+  [colaboradoresComponentId]: ColaboradoresScreen,
+  [organizacoesComponentId]: OrganizacoesScreen,
   [tarefaFluxoComponentId]: TarefaFluxoScreen,
   [visoesTarefasComponentId]: VisoesTarefasScreen,
 }
