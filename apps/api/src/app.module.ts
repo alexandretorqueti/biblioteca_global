@@ -98,6 +98,17 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     NotificacoesMoradorModule,
     PainelPortariaModule,
     OcorrenciasModule,
+    // Gestão de organizações/colaboradores (gestao-de-tarefas-global, macro #10):
+    // rotas `:slug/admin/...` (literal `admin`) — registradas ANTES do primeiro
+    // importador estático de CrudModule (HelpDesk). O scanner do Nest insere
+    // CrudModule no grafo durante o DFS das dependências de HelpDesk e o
+    // RoutesScanner registra controllers nessa ordem — qualquer módulo que
+    // apareça depois (ou importe CrudModule) tem rotas de 3+ segmentos
+    // sombreadas por `:slug/:resource/:id`. Este módulo NÃO importa
+    // CrudModule: PROJECT_DB_FACTORY/EscopoOrganizacaoGuard chegam via
+    // @Global. (evidência 2026-12-02: stack Express com import de CrudModule
+    // → admin em ~#218 após CRUD em ~#170 → GET `:slug/admin/...` 404).
+    GestaoOrganizacoesModule,
     HelpDeskModule,
     LgpdModule,
     LogsLoginModule,
@@ -123,11 +134,6 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // Visões por área/categoria (gestao-de-tarefas-global): rotas
     // :slug/visoes/... mais específicas que o CRUD — casadas antes.
     GestaoTarefasGlobalVisoesModule,
-    // Gestão de organizações/colaboradores (gestao-de-tarefas-global): rotas
-    // :slug/admin/... (literal `admin`) — ANTES do CrudModule para o CRUD não
-    // interpretar `admin` como resource (lição 2026-11-27: ordem define
-    // sombreamento de rotas).
-    GestaoOrganizacoesModule,
     // CrudModule por último: rotas :resource não podem sombrear as
     // específicas (auth/usuarios/projetos/gerenteagentes/encomendas-registro/painel-portaria/ocorrencias).
     CrudModule,
