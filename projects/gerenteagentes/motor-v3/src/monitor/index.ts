@@ -40,6 +40,15 @@ export {
   type MonitorHumanNotifyInput,
 } from './HumanNotifier.js'
 export { loadActiveBlocker, type ActiveBlockerRow, type ActiveBlockerFilter } from './ActiveBlockerLookup.js'
+export {
+  MonitorSolutionCatalog,
+  normalizeErrorSignature,
+  type RegisterResolutionInput,
+  type RegisterResolutionResult,
+  type LookupSimilarInput,
+  type RecordApplicationInput,
+  type SolutionCatalogRow,
+} from './MonitorSolutionCatalog.js'
 export { PostDeployVerifier } from './PostDeployVerifier.js'
 export {
   ActiveExecutionSweeper,
