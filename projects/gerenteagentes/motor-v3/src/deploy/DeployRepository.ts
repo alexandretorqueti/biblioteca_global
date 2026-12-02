@@ -5,6 +5,7 @@ import { createTaskBlockedMessage } from '../monitor/index.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { buildRetryExecutionId } from './retryExecutionId.js'
 import { isIntegrateOnVerifyEnabled } from './IntegrateOnVerify.js'
+import { withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
 
 export interface DeployTaskContext {
   taskId: string
@@ -22,6 +23,17 @@ export interface DeployTaskContext {
   integrationPath: string
   integrationBranch: string
   integrationCommit: string
+  /**
+   * GF5: vínculo opcional da tarefa com a funcionalidade (`tarefas.funcionalidade_id`;
+   * NULL/ausente = fluxo atual, merge na base, byte a byte inalterado).
+   */
+  funcionalidadeId?: number | null
+  /** Slug do projeto vindo da entidade (`funcionalidades.project_slug`). */
+  projectSlug?: string | null
+  /** Slug da funcionalidade (`funcionalidades.slug`) → alvo `feat/<slug>`. */
+  funcionalidadeSlug?: string | null
+  /** Branch-base da entidade (`funcionalidades.base_branch`) para criação da feat. */
+  funcionalidadeBaseBranch?: string | null
 }
 
 export interface DeployBatch {
@@ -76,6 +88,8 @@ interface ContextRow extends RowDataPacket {
   build_command: string | null; unit_test_command: string | null
   integration_confirmed_at: Date | string | null; terminal_status: string | null
   blocked: number | string
+  funcionalidade_id: number | string | null; funcionalidade_project_slug: string | null
+  funcionalidade_slug: string | null; funcionalidade_base_branch: string | null
 }
 
 interface BatchRow extends RowDataPacket {
@@ -101,10 +115,13 @@ export class DeployRepository {
       SELECT t.id, t.external_id, t.projeto_id, t.tipo, pmc.project_layout, pmc.repo_path, pmc.repo_path_host, pmc.git_remote,
              pmc.deploy_kind, pmc.deploy_script, pmc.branch_trabalho, pmc.build_command, pmc.unit_test_command,
              f.integration_confirmed_at, f.terminal_status,
+             t.funcionalidade_id, fn.project_slug AS funcionalidade_project_slug, fn.slug AS funcionalidade_slug,
+             fn.base_branch AS funcionalidade_base_branch,
              EXISTS(SELECT 1 FROM bloqueios b WHERE b.tarefa_id=t.id AND b.resolved_at IS NULL) AS blocked
         FROM tarefas t
         LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
         LEFT JOIN task_runtime_facts f ON f.tarefa_id=t.id
+        LEFT JOIN funcionalidades fn ON fn.id=t.funcionalidade_id
        WHERE t.external_id=? OR CAST(t.id AS CHAR)=?
        LIMIT 1`, [taskId, taskId])
     const row = rows[0]
@@ -120,6 +137,11 @@ export class DeployRepository {
       deployKind: row.deploy_kind ?? 'blue-green-api', deployScript: row.deploy_script ? String(row.deploy_script) : null,
       baseBranch: String(row.branch_trabalho),
       buildCommand: String(row.build_command), testCommand: String(row.unit_test_command),
+      // GF5: sem vínculo → NULL → chamador mantém o fluxo atual (merge na base).
+      funcionalidadeId: row.funcionalidade_id == null ? null : Number(row.funcionalidade_id),
+      projectSlug: row.funcionalidade_project_slug ? String(row.funcionalidade_project_slug) : null,
+      funcionalidadeSlug: row.funcionalidade_slug ? String(row.funcionalidade_slug) : null,
+      funcionalidadeBaseBranch: row.funcionalidade_base_branch ? String(row.funcionalidade_base_branch) : null,
     }
   }
 
@@ -1021,6 +1043,15 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   /** Flag de integração imediata na base ao verificar (`motor.integration.onVerified`). */
   async isIntegrateOnVerifyEnabled(): Promise<boolean> {
     return isIntegrateOnVerifyEnabled(this.pool)
+  }
+
+  /**
+   * GF5: executa `fn` sob o lease de integração `key` (mesmo contrato do loop
+   * da GF4 — extraído para `features/integration-lease.ts`). A chave é composta
+   * pelo chamador (`resolvePromotionTarget` → `project:<slug>:integration:<feat>`).
+   */
+  async withIntegrationLease<T>(key: string, fn: () => Promise<T>, deps: IntegrationLeaseDeps = {}): Promise<T> {
+    return withIntegrationLease(this.pool, key, fn, deps)
   }
 
   /**
