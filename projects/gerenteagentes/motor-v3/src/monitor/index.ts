@@ -11,6 +11,8 @@ export {
 export {
   MonitorPromptResolver,
   MONITOR_RESOLUTION_PROMPT_KEY,
+  MONITOR_SOLUCOES_MARKER,
+  MONITOR_SEM_SOLUCOES_PLACEHOLDER,
   type MonitorPromptMarkers,
   type ResolvedMonitorPrompt,
 } from './MonitorPromptResolver.js'
@@ -40,6 +42,15 @@ export {
   type MonitorHumanNotifyInput,
 } from './HumanNotifier.js'
 export { loadActiveBlocker, type ActiveBlockerRow, type ActiveBlockerFilter } from './ActiveBlockerLookup.js'
+export {
+  MonitorSolutionCatalog,
+  normalizeErrorSignature,
+  type RegisterResolutionInput,
+  type RegisterResolutionResult,
+  type LookupSimilarInput,
+  type RecordApplicationInput,
+  type SolutionCatalogRow,
+} from './MonitorSolutionCatalog.js'
 export { PostDeployVerifier } from './PostDeployVerifier.js'
 export {
   ActiveExecutionSweeper,

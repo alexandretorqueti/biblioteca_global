@@ -11,6 +11,7 @@ import { TaskChatHumanNotifier, type MonitorHumanNotifier } from './HumanNotifie
 import { MonitorPromptResolver } from './MonitorPromptResolver.js'
 import { providerHasCapacity } from '../execution/ProviderCapacity.js'
 import { parseMonitorVerdict, type MonitorVerdict } from './MonitorVerdictParser.js'
+import { MonitorSolutionCatalog, normalizeErrorSignature, type SolutionCatalogRow } from './MonitorSolutionCatalog.js'
 import {
   TASK_BLOCKED_EVENT_TYPE,
   createTaskUnblockedMessage,
@@ -57,11 +58,25 @@ interface TaskContextRow extends RowDataPacket {
  * - bloqueio já resolvido → ignora (redelivery não re-executa);
  * - guarda em memória por blockId (instância única do Motor, mesma premissa
  *   de activeWorkers/finalizingExecutions — ver MEMORY.md).
+ *
+ * task-p2-1180 (documentação de soluções):
+ * - na montagem da missão, consulta `MonitorSolutionCatalog.lookupSimilar`
+ *   (categoria/motivo do bloqueio) e injeta as soluções conhecidas no prompt
+ *   (marcador `{solucoes_conhecidas}`, ou apêndice quando o template não o
+ *   traz); catálogo indisponível é tratado como "nenhuma solução conhecida";
+ * - STATUS=RESOLVIDO com desbloqueio efetivo (`unblocked=true`, guarda de
+ *   `resolved_at` já existente) → persiste via `registerResolution` (upsert por
+ *   assinatura, com agente/modelo da execução), grava `recordApplication`
+ *   vinculando solution_id → task/subtask (`used_existing` quando
+ *   SOLUCAO_UTILIZADA_ID aponta para linha existente) e emite `tarefa_eventos`
+ *   `monitor_solution_recorded`. Registro é best-effort: falha jamais impede ou
+ *   atrasa o desbloqueio (mesma política do `safeRecord`).
  */
 export class MonitorResolutionConsumer {
   private readonly inFlight = new Set<number>()
   private readonly realtime: RealtimeMutationBoundary
   private readonly notifier: MonitorHumanNotifier
+  private readonly solutions: MonitorSolutionCatalog
 
   constructor(
     private readonly pool: Pool,
@@ -72,11 +87,15 @@ export class MonitorResolutionConsumer {
     private readonly consoleApi: unknown,
     private readonly db: unknown,
     notifier?: MonitorHumanNotifier,
+    solutions?: MonitorSolutionCatalog,
   ) {
     this.realtime = new RealtimeMutationBoundary(pool)
     // Notificador humano real (tarefa 1043): alerta deduplicado no chat da
     // tarefa; plugável via injeção (testes/outros canais).
     this.notifier = notifier ?? new TaskChatHumanNotifier(pool)
+    // Catálogo de soluções (task-p2-1180): plugável em testes; por padrão lê
+    // as tabelas do catálogo na mesma pool do consumidor.
+    this.solutions = solutions ?? new MonitorSolutionCatalog(pool)
   }
 
   async handle(message: QueueMessage): Promise<void> {
@@ -152,6 +171,10 @@ export class MonitorResolutionConsumer {
         blockCommand: blocker.block_command ?? '—',
         evidence: (payloadExcerpt(blocker) ?? '—').slice(0, 4000),
       })
+      // task-p2-1180: o Monitor confere o catálogo antes de agir — soluções
+      // conhecidas para a classificação/motivo do bloqueio entram na missão.
+      const knownSolutions = await this.lookupKnownSolutions(blocker)
+      const missionText = renderKnownSolutions(prompt.text, knownSolutions)
       await this.safeRecord(taskId, 'monitor_resolution_started', {
         blockId: blocker.id, blockReason: blocker.block_reason, models, promptExecutionId: prompt.executionRowId,
       })
@@ -203,7 +226,7 @@ export class MonitorResolutionConsumer {
       modelHeartbeat.unref?.()
       let result: WorkerResult
       try {
-        result = await this.worker.executeTask(execution, prompt.text, models, undefined, undefined, true)
+        result = await this.worker.executeTask(execution, missionText, models, undefined, undefined, true)
       } finally {
         clearInterval(modelHeartbeat)
       }
@@ -216,7 +239,12 @@ export class MonitorResolutionConsumer {
         error: result.error ?? null,
         response: result.response != null ? String(result.response).slice(0, 4000) : null,
       })
-      await this.applyVerdict(taskId, blocker, result.success, result.response ?? null, result.error ?? null)
+      await this.applyVerdict(taskId, blocker, result.success, result.response ?? null, result.error ?? null, {
+        agentId: context.agent_id ?? null,
+        // Modelo realmente usado na resolução: o do attempt corrente quando o
+        // launcher o expõe; senão o inicial conhecido da cadeia (nunca inventa).
+        model: result.model ?? models[0] ?? null,
+      })
     } catch (error) {
       // Falha da missão não propaga para a fila (evita loop de redelivery):
       // o bloqueio permanece ativo e o evento registra a causa.
@@ -309,6 +337,7 @@ export class MonitorResolutionConsumer {
     workerSuccess: boolean,
     response: string | null,
     workerError: string | null,
+    resolution: { agentId: string | null; model: string | null },
   ): Promise<void> {
     if (!workerSuccess || response == null) {
       const summary = workerError ? `Erro na execução: ${workerError.slice(0, 500)}` : 'O worker não retornou resposta.'
@@ -331,6 +360,10 @@ export class MonitorResolutionConsumer {
       await this.safeRecord(taskId, 'monitor_resolution_unblocked', {
         blockId: blocker.id, origin: verdict.origin, unblocked,
       })
+      // Registro no catálogo só quando este fluxo de fato desbloqueou: corrida
+      // benigna/redelivery do MESMO bloqueio (resolved_at já preenchido) não
+      // duplica application nem contador (idempotência exigida em task-p2-1180).
+      if (unblocked) await this.persistResolution(taskId, blocker, verdict, resolution)
       return
     }
     // PARCIALMENTE_RESOLVIDO, NAO_RESOLVIDO ou resposta não parseável:
@@ -413,6 +446,110 @@ export class MonitorResolutionConsumer {
     return loadActiveBlocker(this.pool, taskId, { blockId: payload.blockId, blockReason: payload.blockReason })
   }
 
+  /**
+   * Soluções conhecidas para o bloqueio (task-p2-1180). Best-effort: o catálogo
+   * nunca lança; o try/catch é defesa extra — indisponível ⇒ `null` e a missão
+   * segue sem o bloco ("nenhuma solução conhecida").
+   */
+  private async lookupKnownSolutions(blocker: ActiveBlockerRow): Promise<SolutionCatalogRow[] | null> {
+    try {
+      return await this.solutions.lookupSimilar({
+        category: blocker.block_reason,
+        termos: blocker.block_reason,
+      })
+    } catch (error) {
+      console.warn('[MonitorResolutionConsumer] falha ao consultar catalogo de solucoes:', error instanceof Error ? error.message : String(error))
+      return null
+    }
+  }
+
+  /** Checa existência da linha do catálogo (SOLUCAO_UTILIZADA_ID). Nunca lança. */
+  private async solutionExists(id: number): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<RowDataPacket[]>(
+        'SELECT id FROM motor_error_solutions WHERE id = ? LIMIT 1',
+        [id],
+      )
+      return Array.isArray(rows) && rows.length > 0
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Persiste a resolução no catálogo e vincula à tarefa/subtarefa
+   * (task-p2-1180). Best-effort por contrato: qualquer falha (incluindo
+   * exceção forçada no catálogo) é logada e jamais impede/atrasa o desbloqueio
+   * já efetuado em `resolveBlocker`.
+   */
+  private async persistResolution(
+    taskId: string,
+    blocker: ActiveBlockerRow,
+    verdict: MonitorVerdict,
+    resolution: { agentId: string | null; model: string | null },
+  ): Promise<void> {
+    try {
+      const erro = verdict.errorSummary || verdict.cause || blocker.block_reason
+      const registered = await this.solutions.registerResolution({
+        erro,
+        solucao: verdict.solutionSummary || verdict.correction || verdict.cause,
+        causa: verdict.cause || null,
+        correcao: verdict.correction || null,
+        agente: resolution.agentId,
+        modelo: resolution.model,
+        category: blocker.block_reason,
+        task_id: taskId,
+        subtask_id: blocker.subtarefa_id,
+        block_reason: blocker.block_reason,
+        block_event_id: blocker.id,
+      })
+      let solutionId = registered?.solution_id ?? null
+      let usedExisting = false
+      // SOLUCAO_UTILIZADA_ID apontando para linha existente: a solução usada foi
+      // a já catalogada — o vínculo vai para ela e used_existing=1.
+      if (verdict.usedSolutionId != null && await this.solutionExists(verdict.usedSolutionId)) {
+        solutionId = verdict.usedSolutionId
+        usedExisting = true
+      }
+      if (solutionId == null || !Number.isInteger(solutionId) || solutionId <= 0) return
+      const applied = await this.solutions.recordApplication({
+        solution_id: solutionId,
+        task_id: taskId,
+        subtask_id: blocker.subtarefa_id,
+        used_existing: usedExisting,
+        agente: resolution.agentId,
+        modelo: resolution.model,
+        note: `bloqueio=${blocker.block_reason} blockId=${blocker.id}${verdict.usedSolutionId != null ? ` solucao_utilizada_id=${verdict.usedSolutionId}` : ''}`,
+      })
+      if (!applied) return
+      const signature = registered?.signature ?? normalizeErrorSignature(erro)
+      await this.safeRecord(taskId, 'monitor_solution_recorded', { solutionId, usedExisting, signature })
+      // Subtarefa 7 (task-p2-1180): linha curta de resolução no chat da tarefa
+      // com o resumo da solução registrada e âncora para a tela Erros e
+      // Soluções. Melhor-esforço: ausência do método ou falha do notificador
+      // jamais transformam um registro bem-sucedido em bloqueio.
+      if (typeof this.notifier.notifyResolution === 'function') {
+        try {
+          await this.notifier.notifyResolution({
+            taskId,
+            solutionId,
+            solutionSummary: verdict.solutionSummary || verdict.correction || verdict.cause || '',
+            errorSummary: erro,
+            usedExisting,
+            blockId: blocker.id,
+            agent: resolution.agentId,
+            model: resolution.model,
+          })
+        } catch {
+          // Notificação de resolução é melhor-esforço (mesma política do safeNotify).
+        }
+      }
+    } catch (error) {
+      // Registro jamais bloqueia o desbloqueio (contrato da subtarefa 3).
+      console.warn('[MonitorResolutionConsumer] falha ao registrar solucao (best-effort):', error instanceof Error ? error.message : String(error))
+    }
+  }
+
   private async loadContext(taskId: string): Promise<TaskContextRow | null> {
     const [rows] = await this.pool.query<TaskContextRow[]>(
       `SELECT t.id AS database_task_id, COALESCE(NULLIF(t.external_id,''), CAST(t.id AS CHAR)) AS task_id,
@@ -472,6 +609,33 @@ export class MonitorResolutionConsumer {
 
 function payloadExcerpt(blocker: ActiveBlockerRow): string | null {
   return blocker.block_excerpt != null ? String(blocker.block_excerpt) : null
+}
+
+/**
+ * Injeta as soluções conhecidas na missão: substitui o marcador
+ * `{solucoes_conhecidas}` quando o template o traz; sem marcador e com
+ * resultados, acrescenta o bloco ao final. Lista: id | erro | solucao | nº de
+ * resoluções (padrão exigido na especificação da subtarefa 3).
+ */
+function renderKnownSolutions(text: string, rows: SolutionCatalogRow[] | null): string {
+  const hasMarker = text.includes('{solucoes_conhecidas}')
+  if (!rows || rows.length === 0) {
+    return hasMarker ? text.split('{solucoes_conhecidas}').join('Nenhuma solução conhecida registrada.') : text
+  }
+  const lines = rows.map(row =>
+    `- #${row.id} | ${oneLine(row.error_summary, 160)} | ${oneLine(row.solution_summary, 240)} | resolucoes: ${Number(row.resolved_count ?? 0)}`,
+  )
+  const block = [
+    'SOLUÇÕES CONHECIDAS (catálogo do Monitor — confira se alguma se aplica antes de agir; se usar uma, informe SOLUCAO_UTILIZADA_ID no veredito):',
+    ...lines,
+  ].join('\n')
+  if (hasMarker) return text.split('{solucoes_conhecidas}').join(block)
+  return `${text}\n\n${block}`
+}
+
+function oneLine(value: unknown, max: number): string {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s
 }
 
 function taskWhere(taskId: string): string {

@@ -60,3 +60,10 @@
   falha do adiamento → nack.
 - `test/subtask-terminal-failure-blocker.test.ts` — infra omitido no caminho
   terminal (inclusive embrulhado em `cause`).
+
+## Relacionado
+
+- `docs/MONITOR-REGISTRO-SOLUCOES.md` — catálogo de erros→soluções do Monitor
+  (task-p2-1180): quando o Monitor resolve um bloqueio, o par erro→solução é
+  registrado por assinatura com a `category` derivada do `block_reason`, e a
+  consulta prévia ao catálogo alimenta as missões seguintes do mesmo tipo.

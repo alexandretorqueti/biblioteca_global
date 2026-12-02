@@ -351,6 +351,43 @@ export class GerenteAgentesController {
     return this.service.listarTabelaMotorV3(tabela);
   }
 
+  /** Catálogo de soluções do Monitor: listagem paginada com filtros (task-p2-1180). */
+  @Get('motor-v3/solucoes')
+  @Roles('admin', 'gerente', 'operador')
+  listarSolucoesMotor(
+    @Query('q') q?: string,
+    @Query('agent') agent?: string,
+    @Query('model') model?: string,
+    @Query('de') de?: string,
+    @Query('ate') ate?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
+    return this.service.listarSolucoesMotor({
+      q: q === '' ? undefined : q,
+      agent: agent === '' ? undefined : agent,
+      model: model === '' ? undefined : model,
+      de: de === '' ? undefined : de,
+      ate: ate === '' ? undefined : ate,
+      page: page !== undefined && page !== '' ? Number(page) : undefined,
+      pageSize: pageSize !== undefined && pageSize !== '' ? Number(pageSize) : undefined,
+    });
+  }
+
+  /** Detalhe de uma solução + histórico de aplicações por tarefa/subtarefa. */
+  @Get('motor-v3/solucoes/:id')
+  @Roles('admin', 'gerente', 'operador')
+  detalharSolucaoMotor(@Param('id', ParseIntPipe) id: number) {
+    return this.service.detalharSolucaoMotor(id);
+  }
+
+  /** Soluções aplicadas em uma tarefa/subtarefas — detalhe do Mapa de agentes. */
+  @Get('motor-v3/tarefas/:taskId/solucoes')
+  @Roles('admin', 'gerente', 'operador')
+  listarSolucoesDaTarefa(@Param('taskId') taskId: string) {
+    return this.service.listarSolucoesDaTarefa(taskId);
+  }
+
   @Get('motor-deploy-diagnostics')
   diagnosticoDeploy(@CurrentProject() projeto: ProjetoResumo) {
     return this.service.diagnosticoDeploy(projeto);

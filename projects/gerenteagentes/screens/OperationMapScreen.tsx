@@ -41,6 +41,38 @@ interface Task { id: number; titulo: string; descricao?: string | null; tipo?: s
 interface DbSubtask { id: number; seq: number; titulo: string; descricao?: string | null; scope?: string | null; acceptanceCriteria?: unknown; status: string; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null }
 interface MotorSubtask { id?: number; seq: number; title: string; status: string; deliverCount?: number; blockInfo?: { reason?: string; command?: string; exitCode?: number | null } | null; scope?: string | null; acceptanceCriteria?: unknown; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null; deliveryHistory?: Array<{ id: number; deliverNumber: number; model: string | null; eventType: string; reason: string | null; createdAt: string }>; currentModel?: string | null; modelHistory?: Array<{ id: number; model: string; purpose: string; status: string; openedAt: string; lastActivityAt: string; closedAt: string | null }> | null }
 interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
+/**
+ * Linha de GET /gerenteagentes/motor-v3/tarefas/:taskId/solucoes — aplicação de
+ * solução do catálogo numa tarefa/subtarefa (task-p2-1180, subtarefa 7).
+ * Colunas chegam snake_case direto do SQL; o acessador abaixo aceita camelCase
+ * como fallback (mesma defesa da MonitorSolucoesScreen).
+ */
+interface TaskSolutionApplication {
+  id?: number | string
+  solution_id?: number | string
+  task_id?: string | null
+  subtask_id?: number | string | null
+  used_existing?: boolean | number | string
+  applied_at?: string | Date | null
+  error_summary?: string | null
+  solution_summary?: string | null
+  category?: string | null
+  agent_name?: string | null
+  model?: string | null
+  resolved_by_agent?: string | null
+  resolved_by_model?: string | null
+  resolved_count?: number | string | null
+  last_resolved_at?: string | Date | null
+}
+function solucaoField(row: TaskSolutionApplication, key: keyof TaskSolutionApplication): unknown {
+  const camel = String(key).replace(/_([a-z0-9])/g, (_, char: string) => char.toUpperCase())
+  const record = row as Record<string, unknown>
+  return record[key] ?? record[camel]
+}
+function solucaoBoolean(row: TaskSolutionApplication, key: keyof TaskSolutionApplication): boolean {
+  const value = solucaoField(row, key)
+  return value === true || value === 1 || value === '1'
+}
 interface MotorOperation { operationId: string; sequence: number; phase: string; outcome: string; messageType: string; commandCode?: string | null; policyCode?: string | null; policyVersion?: number | null; actionCode?: string | null; primitiveCode?: string | null; reasonCode?: string | null; resultJson?: unknown; durationMs?: number | null; createdAt: string }
 interface ChatMessage { id: number; tarefaId?: number; role: string; texto: string; createdAt: string; deliveryId?: number | null; deliveryState?: string | null; deliveryError?: string | null }
 interface Session { sessionKey: string; model?: string; status?: string; executionOrder?: number; openedAt?: string; closedAt?: string | null; closeReason?: string | null; messages: { items: Array<{ role: string; text: string; sequenceNumber: number }>; nextCursor?: string | null; hasNextPage?: boolean } }
@@ -156,7 +188,7 @@ export default function OperationMapScreen() {
   const isWideScreen = useMediaQuery(theme.breakpoints.up("lg"))
   const bundle = useApi()
   const [tasks, setTasks] = useState<Task[]>([]); const [projects, setProjects] = useState<Array<{ id: number; nome: string; slug?: string | null }>>([])
-  const [selectedId, setSelectedId] = useState<number | "">(""); const [detail, setDetail] = useState<Detail | null>(null); const [operations, setOperations] = useState<MotorOperation[]>([]); const [dbSubtasks, setDbSubtasks] = useState<DbSubtask[]>([])
+  const [selectedId, setSelectedId] = useState<number | "">(""); const [detail, setDetail] = useState<Detail | null>(null); const [operations, setOperations] = useState<MotorOperation[]>([]); const [dbSubtasks, setDbSubtasks] = useState<DbSubtask[]>([]); const [taskSolucoes, setTaskSolucoes] = useState<TaskSolutionApplication[]>([])
   const [chat, setChat] = useState<ChatMessage[]>([]); const [chatInput, setChatInput] = useState(""); const [chatLoading, setChatLoading] = useState(false); const [chatSending, setChatSending] = useState(false); const [chatWaiting, setChatWaiting] = useState(false); const [chatError, setChatError] = useState<string | null>(null)
   const [durations, setDurations] = useState<TaskDurations | null>(null); const [durationsLoading, setDurationsLoading] = useState(false); const [durationsError, setDurationsError] = useState<string | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false); const [tab, setTab] = useState(0); const [filters, setFilters] = useState<FiltrosMapa>(EMPTY_FILTERS); const [activities, setActivities] = useState<MotorActivity[]>([]); const [diagnostics, setDiagnostics] = useState<DeployDiagnostics | null>(null); const [realtime, setRealtime] = useState<"connecting" | "open" | "closed">("closed"); const [error, setError] = useState<string | null>(null); const [tasksLoading, setTasksLoading] = useState(true); const [tasksError, setTasksError] = useState<string | null>(null); const [bulkMessage, setBulkMessage] = useState<string | null>(null); const [bulkAction, setBulkAction] = useState<string | null>(null)
@@ -287,6 +319,10 @@ export default function OperationMapScreen() {
   const loadDetail = useCallback(async (id: number) => { if (!bundle) return; try { const result = await bundle.http.request<Detail>("GET", `/gerenteagentes/tarefas/${id}/motor-detail`, { auth: "access" }); setDetail(sanitizeDetailCapacityWait(result)) } catch (e) { setError(e instanceof Error ? e.message : "Não foi possível carregar os detalhes.") } }, [bundle])
   const loadOperations = useCallback(async (id: number) => { if (!bundle) return; try { const result = await bundle.http.request<MotorOperation[]>("GET", `/gerenteagentes/tarefas/${id}/operacoes-motor`, { auth: "access" }); setOperations(Array.isArray(result) ? result : []) } catch { setOperations([]) } }, [bundle])
   const loadSubtasks = useCallback(async (id: number) => { if (!bundle) return; try { const result = await bundle.http.request<DbSubtask[]>("GET", `/gerenteagentes/tarefas/${id}/subtarefas`, { auth: "access" }); setDbSubtasks(Array.isArray(result) ? result : []) } catch { setDbSubtasks([]) } }, [bundle])
+  // Soluções do catálogo aplicadas na tarefa (task-p2-1180, subtarefa 7): alimenta
+  // a seção "Resolvido pelo Monitor" do detalhe. Sem registro → lista vazia → sem
+  // seção. Falha de rede não polui o erro geral do painel (seção apenas some).
+  const loadTaskSolucoes = useCallback(async (id: number) => { if (!bundle) return; try { const result = await bundle.http.request<{ items?: TaskSolutionApplication[] }>("GET", `/gerenteagentes/motor-v3/tarefas/${id}/solucoes`, { auth: "access" }); setTaskSolucoes(Array.isArray(result?.items) ? result.items : []) } catch { setTaskSolucoes([]) } }, [bundle])
   const loadChat = useCallback(async (id: number) => { if (!bundle) return; const current = ++requestId.current; setChatLoading(true); setChatError(null); try { const result = await bundle.http.request<ChatMessage[] | { items?: ChatMessage[] }>("GET", `/gerenteagentes/tarefas/${id}/chat`, { auth: "access" }); if (current === requestId.current) { const incoming = Array.isArray(result) ? result : result.items ?? []; setChat(old => [...new Map([...incoming, ...old].map(m => [m.id, m])).values()].sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())); if (incoming.some(m => ["assistant", "agent", "analyst"].includes(m.role))) setChatWaiting(false) } } catch (e) { if (current === requestId.current) setChatError(e instanceof Error ? e.message : "Não foi possível carregar o chat.") } finally { if (current === requestId.current) setChatLoading(false) } }, [bundle])
   const loadDurations = useCallback(async (id: number) => {
     if (!bundle) return
@@ -301,7 +337,7 @@ export default function OperationMapScreen() {
       if (selectedId === id) setDurationsLoading(false)
     }
   }, [bundle, selectedId])
-  const refreshSelected = useCallback(async (id: number) => { await Promise.all([loadDetail(id), loadOperations(id), loadSubtasks(id), loadChat(id)]) }, [loadDetail, loadOperations, loadSubtasks, loadChat])
+  const refreshSelected = useCallback(async (id: number) => { await Promise.all([loadDetail(id), loadOperations(id), loadSubtasks(id), loadChat(id), loadTaskSolucoes(id)]) }, [loadDetail, loadOperations, loadSubtasks, loadChat, loadTaskSolucoes])
 
   // Rolagem automática do histórico do chat: sempre que mensagens forem
   // adicionadas (POST de envio, reconciliação REST ou evento realtime
@@ -491,6 +527,7 @@ export default function OperationMapScreen() {
     setDetail(null)
     setOperations([])
     setDbSubtasks([])
+    setTaskSolucoes([])
     setCodeViewerOpen(false)
     // A aba ativa do detalhe é preservada ao trocar de tarefa (tarefa 1039):
     // quem abre em contexto novo (seleção inicial, tarefa recém-criada) define
@@ -832,6 +869,46 @@ export default function OperationMapScreen() {
           </Alert>
         )}
         {detail && !detail.exists && <Alert severity="info">{detail.message ?? "Tarefa ainda não enviada ao motor."}</Alert>}
+        {taskSolucoes.length > 0 && (
+          <Paper variant="outlined" sx={{ p: 1.25 }} data-testid="monitor-solucoes-section">
+            <Stack direction="row" spacing={0.75} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mb: 0.75 }}>
+              <Typography variant="subtitle2" fontWeight={700}>Resolvido pelo Monitor</Typography>
+              <Chip size="small" color="success" label={`${taskSolucoes.length} soluç${taskSolucoes.length === 1 ? "ão" : "ões"}`} data-testid="monitor-solucoes-badge" />
+            </Stack>
+            <Stack spacing={0.75}>
+              {taskSolucoes.map((item, index) => {
+                const key = String(solucaoField(item, "id") ?? index)
+                const solutionId = solucaoField(item, "solution_id")
+                const usedExisting = solucaoBoolean(item, "used_existing")
+                const resolvedCount = Number(solucaoField(item, "resolved_count") ?? 0) || 0
+                const agent = String(solucaoField(item, "resolved_by_agent") ?? solucaoField(item, "agent_name") ?? "")
+                const model = String(solucaoField(item, "resolved_by_model") ?? solucaoField(item, "model") ?? "")
+                const appliedAt = solucaoField(item, "applied_at") as string | Date | null | undefined
+                const subtaskId = solucaoField(item, "subtask_id")
+                const category = solucaoField(item, "category")
+                return (
+                  <Box key={key} data-testid={`monitor-solucao-${key}`} sx={{ borderTop: 1, borderColor: "divider", pt: 0.75 }}>
+                    <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+                      <Chip size="small" variant="outlined" label={`catálogo #${solutionId ?? "—"}`} data-testid={`monitor-solucao-catalogo-${key}`} />
+                      {category ? <Chip size="small" variant="outlined" label={String(category)} /> : null}
+                      {usedExisting && (
+                        <Chip size="small" color="info" label={`já resolvia este problema ${resolvedCount} ${resolvedCount === 1 ? "vez" : "vezes"}`} data-testid={`monitor-solucao-reuso-${key}`} />
+                      )}
+                    </Stack>
+                    <Typography variant="body2" sx={{ mt: 0.25, overflowWrap: "anywhere" }} data-testid={`monitor-solucao-resumo-${key}`}>{String(solucaoField(item, "solution_summary") ?? "—")}</Typography>
+                    <Typography variant="caption" display="block" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>
+                      Erro: {String(solucaoField(item, "error_summary") ?? "—")}
+                      {subtaskId != null && subtaskId !== "" ? ` · subtarefa #${subtaskId}` : ""}
+                      {agent ? ` · ${agent}` : ""}
+                      {model ? ` · ${model}` : ""}
+                      {appliedAt ? ` · ${formatarDataHora(appliedAt, timezone)}` : ""}
+                    </Typography>
+                  </Box>
+                )
+              })}
+            </Stack>
+          </Paper>
+        )}
       </Stack>
     )
   }

@@ -184,4 +184,5 @@ Cobertura completa em `test/postdeploy-verifier.test.ts` e `test/postdeploy-verd
 - Tarefa 971 (Motor)
 - Tarefas 964 e 960 (motivação: passaram nos gates mas não funcionavam)
 - `docs/MONITOR-RESOLVEDOR-DE-BLOQUEIOS.md` (padrão do MonitorResolutionConsumer)
+- `docs/MONITOR-REGISTRO-SOLUCOES.md` (catálogo de erros→soluções do Monitor — task-p2-1180; rotas de leitura e telas associadas)
 - `docs/DEPLOY-AGRUPADO-MOTOR-OCIOSO.md` (fluxo de deploy)
