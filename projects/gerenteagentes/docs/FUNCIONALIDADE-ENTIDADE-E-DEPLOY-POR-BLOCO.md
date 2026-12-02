@@ -7,6 +7,7 @@
 > v2 (01/12): decisões D10–D12 abaixo; resync temporal substituído por varredura
 > disparada por deploy (sugestão do Alexandre).
 > Atualização (02/12, task-p2-1164): **GF5 implementada** — ver status por etapa no §9.
+> Atualização (02/12, task-p2-1165): **GF6 implementada** — tarefa vinculada passa a herdar criação/sync da linhagem de `feat/<slug>`; ver §3 e status no §9.
 > Atualização (02/12, task-p2-1162): **GF3 implementada** — tela documentada em `UI-PAINEL-FUNCIONALIDADES.md`; ver status por etapa no §9.
 
 ## 0. Decisões do Alexandre (01/12)
@@ -63,7 +64,20 @@ base-desenvolvimento            (= verdade de produção, sempre deployável)
   Sem vínculo, o alvo continua a base e a sequência git permanece byte a byte a histórica.
 - **Subtarefas herdam da funcionalidade** automaticamente: a branch da tarefa é
   criada/sincronizada a partir de `feat/<slug>`, e os worktrees de subtarefa saem
-  dela (mecânica atual intacta).
+  dela (mecânica atual intacta). **Como (GF6, implementada):** a decisão é pura em
+  `resolveTaskLineageBase` (`motor-v3/src/features/lineage-base.ts`) — com
+  `funcionalidade_id`, a base efetiva vira `feat/<slug>` (slug validado pela whitelist
+  da GF4; slug inválido falha explícito, nunca cai silencioso para a base); sem vínculo,
+  retorna `null` e o fluxo da base segue byte a byte. O ref **local** `feat/<slug>` é
+  garantido por ensure idempotente (`ensureFeatureLineageRef`): ref existente nunca é
+  resetado/movido; ausente, é criado da `base_branch` da entidade (`lineageFallbackBase`)
+  ou, na impossibilidade, de `origin/feat/<slug>` (fetch best-effort). No sync da
+  linhagem, a fonte do merge é `origin/feat/<slug>` quando o fetch a disponibiliza;
+  sem origin, degrada para o ref local sem exceção nem bloqueio de preflight (conflito
+  no modo degradado vira `skipped/lineage_local_conflict`; com origin, mantém a
+  semântica histórica `IntegrationBaseSyncConflictError`). O avanço do worktree da
+  subtarefa é sempre **fast-forward** e commits próprios da subtarefa nunca são
+  descartados (`skipped/subtask_has_commits`).
 - **A base não recebe nada da funcionalidade até o deploy autorizado** — isso é o
   que garante que funcionalidade incompleta nunca chega a produção.
 
@@ -249,7 +263,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 |---|--------|--------|--------|
 | GF4 **[M]** | Branch `feat/<slug>` | Criar a branch a partir de `base_branch` ao iniciar a funcionalidade; gravar SHA; idempotente | Teste com repo git temporário: cria 1x; re-execução não duplica; aponta para HEAD da base |
 | GF5 **[M]** ✅ | Promote com alvo na feat | **Implementada (task-p2-1164):** commits de integração `451d4a2f`→`f28dbd2d` em `motor-v3-work/integration-task-p2-1164` (merge final registrado pelo promote da própria tarefa). No motor-v3 o promote vive em `DeployConsumer.tryIntegrateOnVerified`/`IntegrateOnVerify` (`promoteTaskBranch` é o nome do motor-v2): tarefa com `funcionalidade_id` → merge na `feat/<slug>` sob lease `project:<slug>:integration:<feat-slug>`; sem funcionalidade → fluxo atual intocado | Teste: com feat, base não muda; sem feat, comportamento atual (testes existentes verdes) — coberto por `promotion-target`, `integrate-on-verify`, `deploy-consumer-feature-target`, `integration-lease`, `integrate-on-verify-feature` |
-| GF6 **[M]** | Tarefa herda da feat | Integration branch da tarefa criada/sincronizada a partir de `feat/<slug>` quando houver funcionalidade | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat |
+| GF6 **[M]** ✅ | Tarefa herda da feat | **Implementada (task-p2-1165):** commits `b1686294`→`21c5f785` (subtarefas 1–3). Decisão pura em `src/features/lineage-base.ts` (`resolveTaskLineageBase`); `GitWorktreePreparer` ganha `ensureFeatureLineageRef` (idempotente, ref local/origin), `syncFeatureLineageWithBase` (fonte `origin/feat/<slug>`, degradação para ref local sem exceção) e `lineageRef` na saída; consumidores alinhados (`SubtaskExecutionConsumer`, `MonitorResolutionConsumer`, `TestRecoveryConsumer`, `GitVerificationIntegrator`, `DeployRepository`/`DeployConsumer` no sync de integração, `DevelopmentExecutionRepository` expondo `funcionalidade_id`/slug). Tarefa sem funcionalidade: comportamento atual intocado | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat — coberto por `gf6-topologia-branches.test.ts` (aceite: ancestridade das irmãs na integration branch e no worktree, sync com fast-forward e preservação de commits próprios, controle negativo sem vínculo), `feature-lineage-base`, `git-worktree-feature-lineage`, `feature-lineage-consumers`, `deploy-integration-branch-sync` |
 
 > **Interação conhecida (GF5 × GF10/GF11):** até a GF10, `deploy_requests` de tarefas com
 > funcionalidade ainda podem drenar no **lote oportunista** — a GF5 altera apenas o alvo do
