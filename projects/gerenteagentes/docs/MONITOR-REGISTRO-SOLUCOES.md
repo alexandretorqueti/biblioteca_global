@@ -73,10 +73,45 @@ vínculo tarefa↔solução (catálogo). Separamos:
 - Tabelas declaradas em `motor-v3/src/db/schema.ts` (`motorErrorSolutions`, `motorSolutionApplications`) e validadas no boot via `REQUIRED_COLUMNS` em `motor-v3/src/db/bootstrap.ts` (não entram em `CATALOG_TABLES` — ver comentário no arquivo).
 - Endpoints de leitura já expostos: `listarTabelaMotorV3` (`projects/gerenteagentes/api/gerenteagentes.service.ts`).
 
+## Fluxo no Monitor (subtarefa 3 — task-p2-1180, implementado)
+
+- **Veredito** (`MonitorVerdictParser.ts`): headers opcionais `ERRO_RESUMIDO`,
+  `SOLUCAO_RESUMIDA` e `SOLUCAO_UTILIZADA_ID` (tolerantes como os demais).
+  Ausentes, os resumos caem na truncagem de `CAUSA`/`CORREÇÃO` (≤500/≤1000
+  chars) e `used_existing=false`.
+- **Missão** (`MonitorResolutionConsumer.ts`): antes de executar, consulta
+  `MonitorSolutionCatalog.lookupSimilar` (categoria/termos = `block_reason` do
+  bloqueio) e injeta as soluções conhecidas no prompt — substitui o marcador
+  `{solucoes_conhecidas}` quando o template ativo o traz; sem marcador, o bloco
+  "SOLUÇÕES CONHECIDAS" (linha `id | erro | solução | resolucoes`) é acrescentado
+  ao final. Catálogo indisponível = "nenhuma solução conhecida" (a missão roda
+  igual).
+- **Resolução** (`STATUS=RESOLVIDO` e desbloqueio efetivo `unblocked=true`):
+  `registerResolution` (upsert por assinatura SHA1; data/hora via `NOW()`,
+  agente = `agent_id` da execução, modelo = `result.model` do attempt, nunca
+  inventado) → `recordApplication` vinculando `solution_id → task/subtask`
+  (`used_existing=1` quando `SOLUCAO_UTILIZADA_ID` aponta para linha existente)
+  → evento `tarefa_eventos` `monitor_solution_recorded` com payload
+  `{solutionId, usedExisting, signature}`.
+- **Idempotência**: redelivery do mesmo bloqueio para na guarda `resolved_at`
+  (`findActiveBlocker`/`UPDATE ... WHERE resolved_at IS NULL`), sem duplicar
+  application nem `resolved_count`; corrida benigna (`unblocked=false`) não
+  registra nada.
+- **Best-effort**: qualquer falha no catálogo é logada e jamais impede/atrasa
+  `TASK_UNBLOCKED` (mesma política do `safeRecord`).
+- **Testes**: `motor-v3/test/monitor-solution-integration.test.ts` (catálogo em
+  memória: criação, recorrência sem segunda linha, redelivery, exceção forçada,
+  injeção no prompt, `used_existing`).
+
 ## Pendências (fora do escopo desta subtarefa)
 
-- [ ] Serviço/prompt do Monitor para gravar catálogo e aplicações (subtarefa seguinte).
-- [ ] Consulta ao catálogo no início da análise de bloqueio (gancho no fluxo do Monitor).
-- [ ] Exibir na tarefa/subtarefa a solução utilizada.
+- [x] Serviço/prompt do Monitor para gravar catálogo e aplicações (subtarefa 2:
+  `MonitorSolutionCatalog`; subtarefa 3: integração no consumidor).
+- [x] Consulta ao catálogo no início da análise de bloqueio (gancho no fluxo do
+  Monitor — injeção `{solucoes_conhecidas}` na missão).
+- [ ] Exibir na tarefa/subtarefa a solução utilizada (consumir
+  `monitor_solution_recorded`/`motor_solution_applications` na UI da tarefa).
 - [ ] Tela de registro de erros e soluções.
-- [ ] Decidir política de normalização do texto para `error_signature` (casefold? remoção de ids/paths? papel do LLM na sumarização).
+- [ ] Decidir política de normalização do texto para `error_signature` (casefold? remoção de ids/paths? papel do LLM na sumarização). Implementado em `normalizeErrorSignature` (subtarefa 2); refinamentos e papel do LLM seguem abertos.
+- [ ] Versão do prompt ativo `monitor.resolucao_bloqueio` com o marcador
+  `{solucoes_conhecidas}` e os headers `ERRO_RESUMIDO`/`SOLUCAO_RESUMIDA`/`SOLUCAO_UTILIZADA_ID` no contrato de veredito (o consumidor já injeta/aceita nos dois formatos).
