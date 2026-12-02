@@ -9,7 +9,7 @@
  *    com a base intacta, e não horas depois no compose do lote).
  */
 import { execFile } from 'node:child_process'
-import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile, access } from 'node:fs/promises'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -228,5 +228,73 @@ describe('A — mecânica de merge na base (git real, remote bare)', () => {
     })
     expect(semRemote.ok).toBe(false)
     expect(semRemote.isMergeConflict).toBe(false)
+  })
+
+  // GF5 (subtarefa 2): branch-alvo opcional. Sem `targetBranch` os casos acima
+  // permanecem inalterados; com alvo, o merge vai para a branch indicada e a
+  // base nunca é tocada.
+  const remoteBranchSha = async (branch: string) =>
+    (await exec(['ls-remote', 'origin', `refs/heads/${branch}`], repo)).stdout.trim().split(/\s+/)[0]!
+
+  it('A6 — targetBranch=feat/x: merge na feat, base intocada, aliases de saída consistentes', async () => {
+    await exec(['checkout', '-B', 'feat/x', 'origin/main'], repo)
+    await exec(['push', 'origin', 'feat/x'], repo)
+    const baseBefore = await remoteBranchSha('main')
+
+    await exec(['checkout', '-b', 'task-para-feat', 'feat/x'], repo)
+    await commitFile(repo, 'destaque.txt', 'versao feat\n', 'feat: destaque v1')
+    const featCommit = (await exec(['rev-parse', 'HEAD'], repo)).stdout.trim()
+
+    const outcome = await integrateCommitIntoBase({
+      repoPath: repo, baseBranch: 'main', targetBranch: 'feat/x',
+      integrationCommit: featCommit, worktreePath: join(sandbox, 'wt-a6'), remote: 'origin',
+    })
+    expect(outcome.ok).toBe(true)
+    if (!outcome.ok) return
+    expect(outcome.alreadyContained).toBe(false)
+    // alias compatível: baseCommit === targetCommit
+    expect(outcome.baseCommit).toBe(outcome.targetCommit)
+    // o push foi para a feat, não para a base
+    expect(await remoteBranchSha('feat/x')).toBe(outcome.targetCommit)
+    expect(await remoteBranchSha('main')).toBe(baseBefore)
+    // merge --no-ff no alvo: commit de merge com dois pais, conteúdo presente na feat
+    const parents = (await exec(['rev-list', '--parents', '-n', '1', outcome.targetCommit], repo)).stdout.trim().split(/\s+/)
+    expect(parents.length).toBe(3)
+    const content = (await exec(['show', `${outcome.targetCommit}:destaque.txt`], repo)).stdout
+    expect(content.trim()).toBe('versao feat')
+  })
+
+  it('A7 — conflito no alvo: isMergeConflict com targetBranch/baseCommit/mergeBaseCommit, worktree limpa, feat e base intactas', async () => {
+    // Sincroniza o alvo local com o origin (mesma semântica do syncBase do fluxo real),
+    // senão o merge partira de um feat/x obsoleto sem A6.
+    await exec(['fetch', 'origin', 'feat/x', '--quiet'], repo)
+    await exec(['update-ref', 'refs/heads/feat/x', (await exec(['rev-parse', 'origin/feat/x'], repo)).stdout.trim()], repo)
+    const featBefore = await remoteBranchSha('feat/x')
+    const baseBefore = await remoteBranchSha('main')
+
+    // Tarefa concorrente parte da base, editando o MESMO arquivo (add/add vs feat).
+    await exec(['checkout', '-B', 'task-conflito-feat', 'origin/main'], repo)
+    await commitFile(repo, 'destaque.txt', 'versao concorrente\n', 'feat: destaque conflito')
+    const conflictSha = (await exec(['rev-parse', 'HEAD'], repo)).stdout.trim()
+
+    const wt = join(sandbox, 'wt-a7')
+    const outcome = await integrateCommitIntoBase({
+      repoPath: repo, baseBranch: 'main', targetBranch: 'feat/x',
+      integrationCommit: conflictSha, worktreePath: wt, remote: 'origin',
+    })
+    expect(outcome.ok).toBe(false)
+    expect(outcome.isMergeConflict).toBe(true)
+    if (outcome.ok || !outcome.isMergeConflict) return
+    expect(outcome.conflicts).toContain('destaque.txt')
+    expect(outcome.targetBranch).toBe('feat/x')
+    expect(outcome.baseCommit).toBeTruthy()
+    expect(outcome.targetCommit).toBe(outcome.baseCommit)
+    expect(outcome.mergeBaseCommit).toBeTruthy()
+    // merge --abort + cleanup: worktree não existe mais
+    const wtExists = await access(wt).then(() => true, () => false)
+    expect(wtExists).toBe(false)
+    // nada foi empurrado: nem feat, nem base mudaram
+    expect(await remoteBranchSha('feat/x')).toBe(featBefore)
+    expect(await remoteBranchSha('main')).toBe(baseBefore)
   })
 })
