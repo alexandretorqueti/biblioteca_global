@@ -4,6 +4,7 @@ import { createQueueMessage, insertOutboxMessage, type QueueMessage } from '../q
 import { createTaskBlockedMessage } from '../monitor/index.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { buildRetryExecutionId } from './retryExecutionId.js'
+import { isIntegrateOnVerifyEnabled } from './IntegrateOnVerify.js'
 
 export interface DeployTaskContext {
   taskId: string
@@ -1015,6 +1016,26 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       integrationPath: `${this.worktreeRoot}/${safeTask}/integration`,
       integrationBranch: `motor-v3-work/integration-${safeTask}`,
     }
+  }
+
+  /** Flag de integração imediata na base ao verificar (`motor.integration.onVerified`). */
+  async isIntegrateOnVerifyEnabled(): Promise<boolean> {
+    return isIntegrateOnVerifyEnabled(this.pool)
+  }
+
+  /**
+   * Registra o merge commit da base no `task_runtime_facts` após integração
+   * imediata bem-sucedida — UI e auditoria passam a apontar para o commit que
+   * efetivamente está na base (não mais o pré-integração).
+   */
+  async markTaskIntegrated(databaseTaskId: number, baseCommit: string): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO task_runtime_facts
+         (tarefa_id, terminal_status, terminal_at, integration_confirmed_at, integration_commit_sha, created_at, updated_at)
+       VALUES (?, 'completed', NOW(), NOW(), ?, NOW(), NOW())
+       ON DUPLICATE KEY UPDATE integration_confirmed_at = NOW(), integration_commit_sha = VALUES(integration_commit_sha), updated_at = NOW()`,
+      [databaseTaskId, baseCommit],
+    )
   }
 
   /** Gate verde é uma invariant do deploy, inclusive em retry/restart. */

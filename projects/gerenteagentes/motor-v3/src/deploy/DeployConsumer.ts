@@ -12,6 +12,7 @@ import { DeployRepository, type DeployBatch, type DeployTaskContext, type Member
 import { detectAdditiveConflict, mergeAdditive } from './AdditiveHotspotMerge.js'
 import { attributeGateFailure, extractFailurePaths } from './GateFailureAttribution.js'
 import { isMigrationIndexOnlyConflict, mergeJournals } from './MigrationJournalMerge.js'
+import { integrateCommitIntoBase, shouldAttemptIntegration } from './IntegrateOnVerify.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
@@ -338,7 +339,12 @@ export class DeployConsumer {
     const jobId = Number(message.payload.jobId)
     if (!Number.isInteger(jobId) || jobId <= 0) return
     const batch = await this.repository.findPendingBatchByGateJob(jobId)
-    if (!batch) return
+    if (!batch) {
+      // Fase 1 da integração-imediata-na-base (motor.integration.onVerified):
+      // gate do MEMBRO verde sem lote composto associado → integrar agora.
+      await this.tryIntegrateOnVerified(message)
+      return
+    }
     try {
       if (message.payload.status !== 'passed') {
         // Falha do gate composto: tentar isolar somente os membros culpados e
@@ -363,6 +369,62 @@ export class DeployConsumer {
       if (taskIds.length > 0) await this.routeGovernedFailure(message, this.isPromotionFailure(reason) ? 'promotion_conflict' : 'deploy_pre_gate_failed', this.isPromotionFailure(reason) ? 'PROMOTION_CONFLICT' : 'DEPLOY_FAILED', reason)
       if (batch.workspacePath) await this.removeComposedWorktree(batch.repoPath, batch.workspacePath)
       throw error
+    }
+  }
+
+  /**
+   * Integração imediata na base ao verificar (fase 1 — ver IntegrateOnVerify.ts).
+   * Chamada quando o gate `pre_deploy` da tarefa-membro passa sem lote composto
+   * associado. Nunca lança: falha operacional adia para o lote legado; conflito
+   * real de merge bloqueia com `integration_conflict` (missão do monitor corrige
+   * a branch). Flag desligada → nenhum efeito colateral.
+   */
+  private async tryIntegrateOnVerified(message: QueueMessage): Promise<void> {
+    try {
+      const flagEnabled = await this.repository.isIntegrateOnVerifyEnabled()
+      if (!shouldAttemptIntegration({
+        flagEnabled, gateStatus: String(message.payload.status ?? ''), hasPendingBatch: false,
+      })) return
+      const raw = await this.repository.getEligibleTask(message.taskId).catch(() => null)
+      if (!raw) return
+      const context = await this.integrationContext(raw)
+      const remote = context.projectLayout === 'standalone'
+        ? String(context.gitRemote ?? '').trim()
+        : 'origin'
+      if (!remote) return
+      const worktreePath = `${context.repoPath}/.motor-v3-integrate-${context.databaseTaskId}-${context.integrationCommit.slice(0, 12)}`
+      const outcome = await integrateCommitIntoBase({
+        repoPath: context.repoPath,
+        baseBranch: context.baseBranch,
+        integrationCommit: context.integrationCommit,
+        worktreePath,
+        remote,
+        syncBase: () => this.syncBaseBranchWithOrigin(context.repoPath, context.baseBranch),
+      })
+      if (outcome.ok) {
+        await this.repository.markTaskIntegrated(context.databaseTaskId, outcome.baseCommit)
+        await this.recordEvent(message.taskId, 'TASK_INTEGRATED_TO_BASE', {
+          commit: outcome.baseCommit, alreadyContained: outcome.alreadyContained, baseBranch: context.baseBranch,
+        })
+        console.log(JSON.stringify({
+          event: 'integrate_on_verified_succeeded', taskId: message.taskId,
+          commit: outcome.baseCommit, alreadyContained: outcome.alreadyContained,
+        }))
+        return
+      }
+      if (outcome.isMergeConflict) {
+        await this.recordEvent(message.taskId, 'TASK_INTEGRATION_CONFLICT', {
+          conflicts: outcome.conflicts, baseCommit: outcome.baseCommit, mergeBaseCommit: outcome.mergeBaseCommit,
+        })
+        await this.routeGovernedFailure(message, 'integration_conflict', 'DEPLOY_FAILED', outcome.error)
+        return
+      }
+      console.warn(JSON.stringify({ event: 'integrate_on_verified_deferred', taskId: message.taskId, error: outcome.error }))
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'integrate_on_verified_error', taskId: message.taskId,
+        error: error instanceof Error ? error.message : String(error),
+      }))
     }
   }
 
