@@ -73,6 +73,13 @@ export interface SubtaskExecutionContext {
   repoPathHost?: string | null
   gitRemote?: string | null
   baseBranch: string
+  /**
+   * GF6: vínculo da tarefa com a funcionalidade (tarefas.funcionalidade_id).
+   * NULL/ausente = tarefa sem vínculo → fluxo histórico inalterado.
+   */
+  funcionalidadeId?: number | null
+  /** GF6: slug da funcionalidade para a ref de linhagem feat/<slug> (resolveTaskLineageBase). */
+  funcionalidadeSlug?: string | null
   buildCommand: string
   testCommand: string
   agentId: string
@@ -116,6 +123,8 @@ interface ExecutionRow extends RowDataPacket {
   repo_path_host: string | null
   git_remote: string | null
   branch_trabalho: string | null
+  funcionalidade_id: number | string | null
+  funcionalidade_slug: string | null
   build_command: string | null
   unit_test_command: string | null
   agent_id: string | null
@@ -560,6 +569,7 @@ export class MySqlDevelopmentExecutionRepository {
               s.titulo AS subtask_title, s.scope, s.acceptance_criteria, s.deliverables, s.completion_kind,
               s.generation,
               pc.slug AS project_slug, pmc.project_layout, pmc.repo_path, pmc.repo_path_host, pmc.git_remote, pmc.branch_trabalho,
+              t.funcionalidade_id, fn.slug AS funcionalidade_slug,
               pmc.build_command, pmc.unit_test_command,
               COALESCE(NULLIF(a.openclaw_agent_id, ''), NULLIF(a.nome, ''), 'biblioteca-global', '') AS agent_id,
               s.workspace_path, s.workspace_branch, s.workspace_base_commit
@@ -567,6 +577,7 @@ export class MySqlDevelopmentExecutionRepository {
          INNER JOIN subtarefas s ON s.tarefa_id = t.id
          LEFT JOIN projetos_captados pc ON pc.id = t.projeto_id
          LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
+         LEFT JOIN funcionalidades fn ON fn.id = t.funcionalidade_id
          LEFT JOIN agentes a ON a.id = pc.agente_id
         WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
           AND s.id = ? AND s.status = ?
@@ -593,6 +604,8 @@ export class MySqlDevelopmentExecutionRepository {
       repoPathHost: row.repo_path_host ? String(row.repo_path_host) : null,
       gitRemote: row.git_remote ? String(row.git_remote) : null,
       baseBranch: String(row.branch_trabalho ?? ''),
+      funcionalidadeId: row.funcionalidade_id == null ? null : Number(row.funcionalidade_id),
+      funcionalidadeSlug: row.funcionalidade_slug ? String(row.funcionalidade_slug) : null,
       buildCommand: String(row.build_command ?? ''),
       testCommand: String(row.unit_test_command ?? ''),
       agentId: String(row.agent_id ?? ''),

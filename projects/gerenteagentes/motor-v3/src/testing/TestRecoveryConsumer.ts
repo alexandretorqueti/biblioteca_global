@@ -4,6 +4,7 @@ import type { PrimitiveContext } from '../primitives/types.js'
 import type { WorkerLauncher } from '../worker-launcher/index.js'
 import type { GitWorktreePreparer } from '../execution/GitWorktreePreparer.js'
 import { GitVerificationIntegrator } from '../execution/GitVerificationIntegrator.js'
+import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import type { SubtaskExecutionContext } from '../execution/DevelopmentExecutionRepository.js'
 import type { TestGateOrchestrator } from './TestGateOrchestrator.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
@@ -18,6 +19,10 @@ interface RecoveryRow extends RowDataPacket {
   project_slug: string
   repo_path: string
   branch_trabalho: string
+  /** GF6: vínculo da tarefa com a funcionalidade (NULL = fluxo histórico). */
+  funcionalidade_id: number | string | null
+  /** GF6: slug da funcionalidade para a ref de linhagem feat/<slug>. */
+  funcionalidade_slug: string | null
   build_command: string
   unit_test_command: string
   agent_id: string
@@ -51,11 +56,19 @@ export class TestRecoveryConsumer {
       if (models.length === 0) {
         return await this.fail(recovery, 'Nenhum modelo MONITOR está habilitado para o projeto. A recuperação automática não pode ser iniciada com um modelo implícito.')
       }
+      // GF6: recovery de tarefa vinculada herda da feat; sem vínculo, idêntico a antes.
+      const lineage = resolveTaskLineageBase({
+        funcionalidadeId: recovery.funcionalidade_id,
+        funcionalidadeSlug: recovery.funcionalidade_slug,
+        baseBranch: recovery.branch_trabalho,
+      })
       const workspace = await this.worktrees.prepare({
         taskId: `${recovery.task_id}-test-recovery-${recoveryId}`,
         subtaskId: recoveryId,
         repoPath: recovery.repo_path,
-        baseBranch: recovery.branch_trabalho,
+        ...(lineage
+          ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: recovery.branch_trabalho }
+          : { baseBranch: recovery.branch_trabalho }),
       })
       await this.pool.query(`UPDATE test_recovery_attempts SET workspace_path=?, branch_name=? WHERE id=?`, [workspace.path, workspace.branch, recoveryId])
       const context: PrimitiveContext = {
@@ -97,7 +110,9 @@ export class TestRecoveryConsumer {
     const [rows] = await this.pool.query<RecoveryRow[]>(
       `SELECT r.id recovery_id, r.projeto_id project_id, t.id task_database_id,
               COALESCE(t.external_id, CAST(t.id AS CHAR)) task_id, t.titulo task_title,
-              pc.slug project_slug, pmc.repo_path, pmc.branch_trabalho, pmc.build_command,
+              pc.slug project_slug, pmc.repo_path, pmc.branch_trabalho,
+              t.funcionalidade_id, fn.slug funcionalidade_slug,
+              pmc.build_command,
               pmc.unit_test_command, COALESCE(NULLIF(a.openclaw_agent_id,''), pc.slug) agent_id,
               r.source_test_run_id,
               GROUP_CONCAT(CONCAT(tf.suite, ': ', tf.normalized_message) SEPARATOR '\n') failures_text
@@ -105,10 +120,12 @@ export class TestRecoveryConsumer {
          JOIN tarefas t ON t.id=r.source_tarefa_id
          JOIN projetos_captados pc ON pc.id=t.projeto_id
          JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
+         LEFT JOIN funcionalidades fn ON fn.id=t.funcionalidade_id
          LEFT JOIN agentes a ON a.id=pc.agente_id
          LEFT JOIN test_failures tf ON tf.test_run_id=r.source_test_run_id AND tf.classification='pre_existing'
         WHERE r.id=? AND r.status='pending'
         GROUP BY r.id, t.id, t.external_id, t.titulo, pc.slug, pmc.repo_path, pmc.branch_trabalho,
+                 t.funcionalidade_id, fn.slug,
                  pmc.build_command, pmc.unit_test_command, a.openclaw_agent_id, r.source_test_run_id`, [recoveryId],
     )
     return rows[0] ?? null
