@@ -84,9 +84,11 @@ export function shouldAttemptIntegration(input: {
 
 export interface IntegrateIntoBaseSuccess {
   ok: true
-  /** true quando o commit já era ancestral da base (idempotência/reuso). */
+  /** true quando o commit já era ancestral do alvo (idempotência/reuso). */
   alreadyContained: boolean
-  /** SHA do commit na base após a operação (merge novo ou base corrente). */
+  /** SHA do commit no alvo após a operação (merge novo ou alvo corrente). */
+  targetCommit: string
+  /** Alias de compatibilidade: mesmo valor de `targetCommit` (alvo histórico = base). */
   baseCommit: string
 }
 
@@ -94,6 +96,11 @@ export interface IntegrateIntoBaseConflict {
   ok: false
   isMergeConflict: true
   conflicts: string[]
+  /** Branch-alvo da integração (base quando `targetBranch` omitido). */
+  targetBranch: string
+  /** SHA do alvo no momento do conflito (HEAD do worktree, pré-merge). */
+  targetCommit: string
+  /** Alias de compatibilidade: mesmo valor de `targetCommit`. */
   baseCommit: string
   mergeBaseCommit: string
   error: string
@@ -102,6 +109,8 @@ export interface IntegrateIntoBaseConflict {
 export interface IntegrateIntoBaseOperationalFailure {
   ok: false
   isMergeConflict: false
+  /** Branch-alvo da integração (base quando `targetBranch` omitido). */
+  targetBranch: string
   error: string
 }
 
@@ -113,6 +122,12 @@ export type IntegrateIntoBaseOutcome =
 export interface IntegrateIntoBaseOptions {
   repoPath: string
   baseBranch: string
+  /**
+   * Branch-alvo do merge (GF5: `feat/<slug>` quando a tarefa pertence a uma
+   * funcionalidade). Ausente = `baseBranch` — sequência git idêntica ao
+   * comportamento histórico.
+   */
+  targetBranch?: string
   integrationCommit: string
   /** Diretório do worktree temporário de integração. */
   worktreePath: string
@@ -126,24 +141,30 @@ export interface IntegrateIntoBaseOptions {
 const SHA_RE = /^[a-f0-9]{7,64}$/i
 
 /**
- * Faz o commit de integração entrar na base: fetch/sync (melhor esforço),
- * worktree destacada na base, merge --no-ff --no-commit, `diff --check`,
- * commit, push `<remote> HEAD:<baseBranch>`.
+ * Faz o commit de integração entrar no alvo (`targetBranch`, ou a base quando
+ * omitido): fetch/sync (melhor esforço), worktree destacada no alvo,
+ * merge --no-ff --no-commit, `diff --check`, commit, push
+ * `<remote> HEAD:<alvo>`.
+ *
+ * Sem `targetBranch`, a sequência de comandos git é byte a byte a do
+ * comportamento histórico (alvo = baseBranch).
  *
  * Nunca lança: retorna desfecho estruturado. Em conflito, os campos
- * (`isMergeConflict`, `conflicts`, `baseCommit`, `mergeBaseCommit`) espelham o
- * erro estruturado de `promote()` para compatibilidade com os detectores do
+ * (`isMergeConflict`, `conflicts`, `targetBranch`, `targetCommit`/`baseCommit`,
+ * `mergeBaseCommit`) espelham o erro estruturado de `promote()` para compatibilidade
+ * com os detectores do
  * monitor.
  */
 export async function integrateCommitIntoBase(
   opts: IntegrateIntoBaseOptions,
 ): Promise<IntegrateIntoBaseOutcome> {
   const { repoPath, baseBranch, integrationCommit, worktreePath } = opts
+  const targetBranch = opts.targetBranch ?? baseBranch
   if (!SHA_RE.test(integrationCommit)) {
-    return { ok: false, isMergeConflict: false, error: 'Commit de integração inválido' }
+    return { ok: false, isMergeConflict: false, targetBranch, error: 'Commit de integração inválido' }
   }
   if (!opts.remote) {
-    return { ok: false, isMergeConflict: false, error: 'Integração imediata sem remote configurado' }
+    return { ok: false, isMergeConflict: false, targetBranch, error: 'Integração imediata sem remote configurado' }
   }
   const git = (args: string[], cwd = repoPath) =>
     execFileAsync('git', args, { cwd, encoding: 'utf8', timeout: 120_000 })
@@ -151,16 +172,16 @@ export async function integrateCommitIntoBase(
   try {
     if (opts.syncBase) await opts.syncBase().catch(() => undefined)
 
-    // Idempotência: se o commit já é ancestral da base local, nada a fazer.
-    if (await git(['merge-base', '--is-ancestor', integrationCommit, baseBranch]).then(() => true, () => false)) {
-      const { stdout } = await git(['rev-parse', baseBranch])
-      return { ok: true, alreadyContained: true, baseCommit: stdout.trim() }
+    // Idempotência: se o commit já é ancestral do alvo local, nada a fazer.
+    if (await git(['merge-base', '--is-ancestor', integrationCommit, targetBranch]).then(() => true, () => false)) {
+      const { stdout } = await git(['rev-parse', targetBranch])
+      return { ok: true, alreadyContained: true, targetCommit: stdout.trim(), baseCommit: stdout.trim() }
     }
 
-    // Worktree destacada na base. Resíduo de tentativa anterior é limpo antes.
+    // Worktree destacada no alvo. Resíduo de tentativa anterior é limpo antes.
     await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined)
     await git(['worktree', 'prune']).catch(() => undefined)
-    await git(['worktree', 'add', '--detach', worktreePath, baseBranch])
+    await git(['worktree', 'add', '--detach', worktreePath, targetBranch])
 
     try {
       await git(['merge', '--no-ff', '--no-commit', integrationCommit], worktreePath)
@@ -168,29 +189,33 @@ export async function integrateCommitIntoBase(
       await git(['commit', '--no-edit'], worktreePath)
       const { stdout: headOut } = await git(['rev-parse', 'HEAD'], worktreePath)
       const mergedCommit = headOut.trim()
-      await git(['push', opts.remote, `HEAD:${baseBranch}`], worktreePath)
-      return { ok: true, alreadyContained: false, baseCommit: mergedCommit }
+      await git(['push', opts.remote, `HEAD:${targetBranch}`], worktreePath)
+      return {
+        ok: true, alreadyContained: false,
+        targetCommit: mergedCommit, baseCommit: mergedCommit,
+      }
     } catch (error) {
       const { stdout: conflictOut } = await git(['diff', '--name-only', '--diff-filter=U'], worktreePath)
         .catch(() => ({ stdout: '' }))
       const conflicts = conflictOut.trim().split('\n').filter(Boolean)
       await git(['merge', '--abort'], worktreePath).catch(() => undefined)
       if (conflicts.length > 0) {
-        let baseCommit = ''
+        let targetCommit = ''
         let mergeBaseCommit = ''
         try {
-          baseCommit = (await git(['rev-parse', 'HEAD'], worktreePath)).stdout.trim()
+          targetCommit = (await git(['rev-parse', 'HEAD'], worktreePath)).stdout.trim()
           mergeBaseCommit = (await git(['merge-base', 'HEAD', integrationCommit], worktreePath)).stdout.trim()
         } catch { /* diagnóstico best-effort */ }
         return {
-          ok: false, isMergeConflict: true, conflicts, baseCommit, mergeBaseCommit,
-          error: `Conflito de merge ao integrar ${integrationCommit.slice(0, 12)} em ${baseBranch}: ${conflicts.join(', ')}`,
+          ok: false, isMergeConflict: true, conflicts, targetBranch,
+          targetCommit, baseCommit: targetCommit, mergeBaseCommit,
+          error: `Conflito de merge ao integrar ${integrationCommit.slice(0, 12)} em ${targetBranch}: ${conflicts.join(', ')}`,
         }
       }
-      return { ok: false, isMergeConflict: false, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, isMergeConflict: false, targetBranch, error: error instanceof Error ? error.message : String(error) }
     }
   } catch (error) {
-    return { ok: false, isMergeConflict: false, error: error instanceof Error ? error.message : String(error) }
+    return { ok: false, isMergeConflict: false, targetBranch, error: error instanceof Error ? error.message : String(error) }
   } finally {
     await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined)
     await git(['worktree', 'prune']).catch(() => undefined)
