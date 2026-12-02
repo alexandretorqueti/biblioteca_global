@@ -85,12 +85,25 @@ async function readInstallLockOwner(lockPath: string): Promise<InstallLockOwner 
   }
 }
 
-/** Grava o owner.json sem nunca quebrar o fluxo (lock sem owner ainda degrada para idade). */
+/** Counter para nomes de arquivo temporário únicos (heartbeats concorrentes do mesmo processo). */
+let ownerTmpSeq = 0
+
+/**
+ * Grava o owner.json sem nunca quebrar o fluxo (lock sem owner ainda degrada para idade).
+ * A escrita é atômica: arquivo temporário no MESMO diretório + rename. Um `writeFile`
+ * direto trunca o arquivo antes de escrever, e um leitor concorrente (waiter no polling
+ * de `readInstallLockOwner`, ou o heartbeat anterior ainda em voo) poderia ver JSON
+ * vazio/parcial. O rename é atômico no mesmo filesystem: toda leitura vê o conteúdo
+ * antigo completo ou o novo completo — nunca um meio-termo.
+ */
 async function writeInstallLockOwner(ownerPath: string, owner: InstallLockOwner): Promise<void> {
+  const tmpPath = `${ownerPath}.${process.pid}.${Date.now()}.${ownerTmpSeq++}.tmp`
   try {
-    await writeFile(ownerPath, JSON.stringify(owner))
+    await writeFile(tmpPath, JSON.stringify(owner))
+    await rename(tmpPath, ownerPath)
   } catch {
     // owner.json é sinal auxiliar; a ausência dele não invalida o lock.
+    await rm(tmpPath, { force: true }).catch(() => {})
   }
 }
 
