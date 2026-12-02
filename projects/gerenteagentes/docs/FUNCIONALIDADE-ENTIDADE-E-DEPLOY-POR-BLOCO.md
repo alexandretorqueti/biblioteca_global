@@ -7,6 +7,7 @@
 > v2 (01/12): decisões D10–D12 abaixo; resync temporal substituído por varredura
 > disparada por deploy (sugestão do Alexandre).
 > Atualização (02/12, task-p2-1164): **GF5 implementada** — ver status por etapa no §9.
+> Atualização (02/12, task-p2-1162): **GF3 implementada** — tela documentada em `UI-PAINEL-FUNCIONALIDADES.md`; ver status por etapa no §9.
 
 ## 0. Decisões do Alexandre (01/12)
 
@@ -240,7 +241,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 |---|--------|------------------|-----------------|
 | GF1 **[M]** | Migration | `funcionalidades` (§4) + colunas `tarefas.funcionalidade_id NULL`, `deploy_requests.funcionalidade_id NULL`, `bloqueios.funcionalidade_id NULL` | Migration aplica/reverte em base local; testes atuais verdes; zero mudança de comportamento |
 | GF2 **[M]** | CRUD API | Rotas de funcionalidades: create/list/get/update + toggle `deploy_autorizado` (sem pré-condições ainda) + vínculo de tarefa existente | Testes de rota (201/404/409 slug duplicado); tarefa sem vínculo inalterada |
-| GF3 | UI Mapa de agentes | Painel Funcionalidades: lista, criação, vínculo, toggle, `sync_state` visível | Tela documentada; toggle opera contra a API (pré-condições entram na GF10) |
+| GF3 ✅ | UI Mapa de agentes | **Implementada (task-p2-1162):** painel `FuncionalidadesPanel` (`projects/gerenteagentes/screens/FuncionalidadesPanel.tsx`) — botão no header do `OperationMapScreen` abre drawer direito com lista (nome, status, `sync_state`, `deploy_autorizado`), criação, vínculo de tarefas existentes, toggle e progresso `N/M`, consumindo as rotas GF2 (`GET`/`POST /gerenteagentes/funcionalidades`, `POST :id/tarefas/:taskId/vincular`, `POST :id/toggle-deploy-autorizado` — 400/404/409 tratados inline). Tela documentada em `docs/UI-PAINEL-FUNCIONALIDADES.md` | Teste: tela documentada; toggle opera contra a API (pré-condições entram na GF10) — coberto por `FuncionalidadesPanel.test.tsx` e `OperationMapScreen.funcionalidades.test.tsx` |
 
 ### Fase 1 — Mecânica de branch
 

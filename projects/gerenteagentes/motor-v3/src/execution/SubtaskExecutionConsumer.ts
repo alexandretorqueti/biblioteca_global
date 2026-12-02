@@ -319,6 +319,31 @@ export class SubtaskExecutionConsumer {
       consoleApi: this.consoleApi,
       logger: console,
     }
+    // task-p2-1175/s1710 (2026-12-02): o guard de recebimento só bloqueia
+    // duplicata quando já existe lease vivo no instante da entrega; entre o
+    // baseline e a partida do programador há uma janela (~1min) em que uma
+    // cópia do SUBTASK_EXECUTION_REQUESTED (ex.: reemissão do handler de
+    // baseline_red) passa e cria dois workers DEV no MESMO worktree — as
+    // instalações de ambiente concorrentes contaminam testes do gate
+    // ('Cannot find module') e o pós-DEV terminaliza a subtarefa.
+    // Revalidar o lease imediatamente antes de iniciar o programador: o
+    // worker vivo é o dono do ciclo de vida da subtarefa.
+    const leaseBeforeWorker = await this.repository.getLiveDevelopmentLease?.(subtaskId)
+    if (leaseBeforeWorker) {
+      if (leaseBeforeWorker.executionId === message.executionId) {
+        await this.log(operationId, sequence, message, {
+          phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'worker_already_running_for_execution',
+          result: { leaseExecutionId: leaseBeforeWorker.executionId },
+        })
+        return
+      }
+      await this.log(operationId, sequence, message, {
+        phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'duplicate_pipeline_before_worker',
+        result: { leaseExecutionId: leaseBeforeWorker.executionId },
+      })
+      await this.deferConflictingExecution(operationId, message, execution, 'live_lease_conflict_before_worker')
+      return
+    }
     const leaseTtlMs = Number(process.env.MOTOR_DEVELOPMENT_LEASE_TTL_MS || 120000)
     const leaseHeartbeat = setInterval(() => {
       // task-p2-1116: registra o modelo do attempt corrente (context.model é
@@ -412,7 +437,7 @@ export class SubtaskExecutionConsumer {
     operationId: string,
     message: QueueMessage,
     execution: SubtaskExecutionContext,
-    reason: 'development_session_recovery_owned' | 'development_session_already_completed',
+    reason: 'development_session_recovery_owned' | 'development_session_already_completed' | 'live_lease_conflict_before_worker',
   ): Promise<void> {
     const defer = (this.repository as typeof this.repository & {
       deferExecutionMessage?: (

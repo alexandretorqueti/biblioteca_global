@@ -168,13 +168,11 @@ export class TestGateService {
     // A branch de integração é exclusiva da tarefa, então não verificamos se o ambiente mudou.
     // Integrações anteriores da mesma tarefa podem ter alterado o ambiente sem afetar a comparação.
     let compared = this.compare(failures, baseline, Boolean(input.baselineRunId))
-    let flakyDetected = false
     if (input.baselineRunId && compared.newFailures.length > 0 && Number(process.env.MOTOR_TEST_FLAKY_RETRIES ?? 1) > 0) {
       const confirmation = await this.confirmFailures(input)
       const confirmed = new Set(confirmation.map(failure => failure.fingerprint))
       const unstable = compared.newFailures.filter(failure => !confirmed.has(failure.fingerprint))
       if (unstable.length > 0) {
-        flakyDetected = true
         for (const failure of unstable) failure.classification = 'flaky_or_inconclusive'
         compared = {
           ...compared,
@@ -183,10 +181,17 @@ export class TestGateService {
         status = 'inconclusive'
       }
     }
-    const comparisonStatus = !input.baselineRunId
-      ? 'not_compared'
-      : flakyDetected ? 'inconclusive'
-      : compared.newFailures.length > 0 ? 'regression' : 'no_regression'
+    // Incidente task-p2-1175/s1710 (2026-12-02): falha nova NÃO reproduzida na
+    // reexecução de confirmação gerava comparisonStatus 'inconclusive', e o
+    // consumer terminalizava a subtarefa (retryableByDeveloper=false) mesmo sem
+    // nenhuma regressão confirmada — dois workers gêmeos no mesmo worktree
+    // contaminaram um teste com "Cannot find module 'rxjs/operators'" e a
+    // subtarefa morreu em falha terminal embora o gate paralelo estivesse
+    // verde. O status comparativo passa a derivar apenas das falhas novas
+    // CONFIRMADAS: >0 → 'regression' (rework retryable do DEV); 0 →
+    // 'no_regression'. A evidência do flake permanece em test_runs.status=
+    // 'inconclusive' e nas falhas classificadas 'flaky_or_inconclusive'.
+    const comparisonStatus = this.deriveComparisonStatus(Boolean(input.baselineRunId), compared.newFailures.length)
     const finishedAt = new Date()
     const summary = this.summary(`${stdout}\n${stderr}`)
     const [inserted] = await this.pool.execute<ResultSetHeader>(
@@ -570,6 +575,16 @@ export class TestGateService {
     }
     const fingerprint = createHash('sha256').update(JSON.stringify(evidence)).digest('hex')
     return { fingerprint, evidence }
+  }
+
+  /**
+   * Deriva o comparisonStatus do gate a partir das falhas novas confirmadas
+   * pela reexecução (falhas novas filtradas como flaky não contam). Sem
+   * baseline não há comparação; com zero regressões confirmadas o gate passa.
+   */
+  deriveComparisonStatus(hasBaselineRunId: boolean, confirmedNewFailureCount: number): TestRunResult['comparisonStatus'] {
+    if (!hasBaselineRunId) return 'not_compared'
+    return confirmedNewFailureCount > 0 ? 'regression' : 'no_regression'
   }
 
   private async confirmFailures(input: TestGateInput): Promise<TestFailureRecord[]> {

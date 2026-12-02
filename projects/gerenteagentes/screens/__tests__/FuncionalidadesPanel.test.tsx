@@ -1,0 +1,411 @@
+// @vitest-environment jsdom
+/**
+ * GF3 (subtarefa 1) — FuncionalidadesPanel: lista de funcionalidades consumindo
+ * GET /gerenteagentes/funcionalidades via prop `request` (payload camelCase do
+ * drizzle), com progresso do bloco calculado client-side a partir de `tasks`.
+ *
+ * Cobre os quatro cenários de aceite da subtarefa 1 (lista):
+ * (a) GET retorna [] → estado vazio amigável, SEM erro/snackbar e sem query de filtro;
+ * (b) GET retorna 2 funcionalidades → nome, status, syncState e indicador de
+ *     deployAutorizado visíveis (com managedProjectId anexado à query);
+ * (c) progresso 'N/M': 3 tarefas vinculadas (completed, verified, running) + 1
+ *     não vinculada → '2/3';
+ * (d) request rejeita → aviso inline e componente continua montado.
+ *
+ * E os casos de aceite da subtarefa 2 (ações):
+ * (e) criação com sucesso chama POST /gerenteagentes/funcionalidades com
+ *     projectSlug/slug/nome e recarrega a lista;
+ * (f) slug inválido bloqueia o envio com mensagem client-side (mesma regex do
+ *     backend) e nome vazio bloqueia; nenhum POST é feito;
+ * (g) 409 do backend aparece inline no formulário SEM fechá-lo e sem crash;
+ * (h) toggle chama POST /gerenteagentes/funcionalidades/:id/toggle-deploy-autorizado
+ *     (body omitido) e o indicador passa a ser o retornado pela API, exibindo
+ *     autorizadoPor/autorizadoEm;
+ * (i) requisição em voo desabilita o controle (sem duplo clique → 1 POST);
+ * (j) vínculo lista tarefas da prop tasks (ocultando as já vinculadas à mesma
+ *     funcionalidade), chama POST .../:id/tarefas/:taskId/vincular, invoca
+ *     onTaskLinked e o progresso 'N/M' reflete o vínculo imediatamente;
+ * (l) 404 de vínculo exibido inline no item, painel continua montado.
+ */
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import "@testing-library/jest-dom/vitest"
+import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
+
+import FuncionalidadesPanel, { type Funcionalidade, type FuncionalidadesRequest, type Task } from "../FuncionalidadesPanel"
+
+function funcionalidadeFactory(overrides: Partial<Funcionalidade> = {}): Funcionalidade {
+  return {
+    id: 1,
+    projectSlug: "gestao-de-tarefas-global",
+    slug: "relatorio-mensal",
+    nome: "Relatório mensal",
+    descricao: null,
+    baseBranch: "base-desenvolvimento",
+    status: "em_andamento",
+    syncState: "ok",
+    lastSyncedBaseSha: null,
+    deployAutorizado: false,
+    autorizadoPor: null,
+    autorizadoEm: null,
+    createdAt: "2026-12-01T12:00:00Z",
+    updatedAt: "2026-12-01T12:00:00Z",
+    ...overrides,
+  }
+}
+
+function tarefaFactory(id: number, status: string, funcionalidadeId: number | null = null): Task {
+  return { id, status, funcionalidadeId }
+}
+
+const PROJECTOS = [{ id: 7, nome: "Gestão de Tarefas Global", slug: "gestao-de-tarefas-global" }]
+
+/** Mock tipado da prop `request` (a assinatura genérica não casa com handler concreto). */
+function mockRequest(
+  handler: (method: string, path: string, options?: { query?: Record<string, string | number>; body?: unknown }) => Promise<unknown>,
+): FuncionalidadesRequest {
+  return vi.fn(handler) as unknown as FuncionalidadesRequest
+}
+
+function renderPanel(props: Partial<React.ComponentProps<typeof FuncionalidadesPanel>> = {}) {
+  const request = props.request ?? mockRequest(async () => [])
+  const onClose = vi.fn()
+  const utils = render(
+    <BibliotecaThemeProvider>
+      <FuncionalidadesPanel
+        open
+        onClose={onClose}
+        tasks={[]}
+        projects={PROJECTOS}
+        {...props}
+        request={request}
+      />
+    </BibliotecaThemeProvider>,
+  )
+  return { request, onClose, utils }
+}
+
+afterEach(() => {
+  vi.clearAllMocks()
+})
+
+describe("FuncionalidadesPanel — lista de funcionalidades (GF3)", () => {
+  it("(a) GET retornando [] exibe estado vazio sem erro e sem query de filtro", async () => {
+    const { request } = renderPanel()
+
+    expect(await screen.findByTestId("funcionalidades-vazio")).toHaveTextContent(
+      "Nenhuma funcionalidade criada ainda.",
+    )
+    expect(screen.queryByTestId("funcionalidades-erro")).not.toBeInTheDocument()
+    expect(screen.queryByText(/não foi possível carregar/i)).not.toBeInTheDocument()
+    // Sem managedProjectId definido → nenhuma query anexada.
+    expect(request).toHaveBeenCalledWith("GET", "/gerenteagentes/funcionalidades", undefined)
+  })
+
+  it("(b) GET retornando 2 funcionalidades exibe nome, status, syncState e deployAutorizado", async () => {
+    const itens = [
+      funcionalidadeFactory({ id: 1, nome: "Relatório mensal", status: "em_andamento", syncState: "ok", deployAutorizado: true }),
+      funcionalidadeFactory({ id: 2, slug: "exportar-csv", nome: "Exportar CSV", status: "concluida", syncState: "conflict", deployAutorizado: false }),
+    ]
+    const { request } = renderPanel({
+      managedProjectId: 7,
+      request: mockRequest(async () => itens),
+    })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
+    const itensRenderados = screen.getAllByTestId("funcionalidade-item")
+    expect(itensRenderados).toHaveLength(2)
+
+    expect(screen.getByText("Relatório mensal")).toBeInTheDocument()
+    expect(screen.getByText("Exportar CSV")).toBeInTheDocument()
+    expect(screen.getAllByTestId("funcionalidade-status")[0]).toHaveTextContent("Em andamento")
+    expect(screen.getAllByTestId("funcionalidade-status")[1]).toHaveTextContent("Concluída")
+    expect(screen.getAllByTestId("funcionalidade-sync")[0]).toHaveTextContent("Sync ok")
+    expect(screen.getAllByTestId("funcionalidade-sync")[1]).toHaveTextContent("Sync em conflito")
+    expect(screen.getAllByTestId("funcionalidade-deploy")[0]).toHaveTextContent("Deploy autorizado")
+    expect(screen.getAllByTestId("funcionalidade-deploy")[1]).toHaveTextContent("Deploy não autorizado")
+
+    // managedProjectId definido → query anexada (backend resolve projetos_captados.id → slug).
+    expect(request).toHaveBeenCalledWith("GET", "/gerenteagentes/funcionalidades", { query: { managedProjectId: 7 } })
+  })
+
+  it("(c) progresso do bloco: 3 tarefas vinculadas (completed, verified, running) + 1 avulsa → 2/3", async () => {
+    const itens = [funcionalidadeFactory({ id: 10 })]
+    renderPanel({
+      request: mockRequest(async () => itens),
+      tasks: [
+        tarefaFactory(101, "completed", 10),
+        tarefaFactory(102, "verified", 10),
+        tarefaFactory(103, "running", 10),
+        tarefaFactory(104, "completed", null),
+      ],
+    })
+
+    expect(await screen.findByTestId("funcionalidade-item")).toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("2/3")
+  })
+
+  it("(d) request rejeita → aviso inline sem derrubar o componente", async () => {
+    renderPanel({ request: mockRequest(async () => { throw new Error("HTTP 500") }) })
+
+    expect(await screen.findByTestId("funcionalidades-erro")).toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidades-erro")).toHaveTextContent(
+      /Não foi possível carregar as funcionalidades\..*HTTP 500/s,
+    )
+    // Componente continua montado: título do painel presente, sem estado vazio falso.
+    expect(screen.getByText("Funcionalidades")).toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidades-vazio")).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByTestId("funcionalidades-loading")).not.toBeInTheDocument())
+  })
+})
+
+// ============================================================================
+// Subtarefa 2 — ações do painel: criação, toggle e vínculo (rotas GF2)
+// ============================================================================
+
+/** Abre o formulário de criação (visível quando a lista terminou de carregar). */
+async function abrirFormulario() {
+  fireEvent.click(await screen.findByTestId("funcionalidades-nova-botao"))
+  await screen.findByTestId("funcionalidade-form")
+}
+
+function campo(label: RegExp | string): HTMLElement {
+  return screen.getByLabelText(label)
+}
+
+/** Preenche o formulário de criação e envia (submit explícito — jsdom não
+ * implementa implicit submission por clique em botão). Campos omitidos ficam vazios. */
+function preencherEEnviar(opts: { projeto?: string; slug?: string; nome?: string }) {
+  fireEvent.change(campo(/projeto da funcionalidade/i), { target: { value: opts.projeto ?? "" } })
+  fireEvent.change(campo(/slug \(kebab-case\)/i), { target: { value: opts.slug ?? "" } })
+  fireEvent.change(campo(/^nome/i), { target: { value: opts.nome ?? "" } })
+  fireEvent.submit(screen.getByTestId("funcionalidade-form"))
+}
+
+const chamadasPost = (request: FuncionalidadesRequest, path: string) =>
+  (request as unknown as { mock: { calls: [string, string][] } }).mock.calls
+    .filter((call: [string, string]) => call[0] === "POST" && call[1] === path)
+
+describe("FuncionalidadesPanel — criação de funcionalidade (GF3 subtarefa 2)", () => {
+  it("(e) criação com sucesso chama POST /gerenteagentes/funcionalidades com projectSlug/slug/nome e recarrega", async () => {
+    const criada = funcionalidadeFactory({ id: 42, slug: "nova-func", nome: "Relatório anual" })
+    let getChamadas = 0
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        getChamadas += 1
+        return getChamadas === 1 ? [] : [criada]
+      }
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades") return criada
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    await screen.findByTestId("funcionalidades-vazio")
+    await abrirFormulario()
+    preencherEEnviar({ projeto: "gestao-de-tarefas-global", slug: "nova-func", nome: "Relatório anual" })
+
+    await waitFor(() => expect(request).toHaveBeenCalledWith(
+      "POST",
+      "/gerenteagentes/funcionalidades",
+      { body: expect.objectContaining({
+        projectSlug: "gestao-de-tarefas-global",
+        slug: "nova-func",
+        nome: "Relatório anual",
+      }) },
+    ))
+    // Sucesso: formulário fecha e a lista é recarregada (2º GET) com o item novo.
+    await waitFor(() => expect(screen.queryByTestId("funcionalidade-form")).not.toBeInTheDocument())
+    expect(await screen.findByText("Relatório anual")).toBeInTheDocument()
+    expect(getChamadas).toBe(2)
+  })
+
+  it("(f) slug inválido e nome vazio bloqueiam o envio com mensagens, sem chamar POST", async () => {
+    const request = mockRequest(async () => [])
+    renderPanel({ request })
+
+    await screen.findByTestId("funcionalidades-vazio")
+    await abrirFormulario()
+    preencherEEnviar({ projeto: "gestao-de-tarefas-global", slug: "Slug Invalida!", nome: "Qualquer nome" })
+
+    // Mensagem da validação client (a regex é a mesma do backend).
+    expect(await screen.findByText(/slug deve ser kebab-case/i)).toBeInTheDocument()
+    expect(chamadasPost(request, "/gerenteagentes/funcionalidades")).toHaveLength(0)
+    // Formulário continua aberto para correção.
+    expect(screen.getByTestId("funcionalidade-form")).toBeInTheDocument()
+
+    // Agora slug válido, nome vazio → bloqueia com 'Informe o nome.'
+    fireEvent.change(campo(/slug \(kebab-case\)/i), { target: { value: "slug-valido" } })
+    fireEvent.change(campo(/^nome/i), { target: { value: "" } })
+    fireEvent.submit(screen.getByTestId("funcionalidade-form"))
+
+    expect(await screen.findByText(/informe o nome/i)).toBeInTheDocument()
+    expect(chamadasPost(request, "/gerenteagentes/funcionalidades")).toHaveLength(0)
+  })
+
+  it("(g) 409 do backend aparece inline sem fechar o formulário e sem crash", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") return []
+      if (method === "POST" && path !== "/gerenteagentes/funcionalidades") {
+        throw new Error(`rota inesperada: ${method} ${path}`)
+      }
+      throw new Error('Funcionalidade "gestao-de-tarefas-global/relatorio-mensal" já existe (id 3)')
+    })
+    renderPanel({ request })
+
+    await screen.findByTestId("funcionalidades-vazio")
+    await abrirFormulario()
+    preencherEEnviar({ projeto: "gestao-de-tarefas-global", slug: "relatorio-mensal", nome: "Relatório mensal" })
+
+    const alerta = await screen.findByTestId("funcionalidade-form-erro")
+    expect(alerta).toHaveTextContent("já existe (id 3)")
+    // Painel e formulário seguem montados, com os valores digitados preservados.
+    expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidade-form")).toBeInTheDocument()
+    expect(campo(/slug \(kebab-case\)/i)).toHaveValue("relatorio-mensal")
+  })
+})
+
+describe("FuncionalidadesPanel — toggle de autorização de deploy (GF3 subtarefa 2)", () => {
+  it("(h) toggle chama POST .../:id/toggle-deploy-autorizado e o estado exibido passa a ser o da API", async () => {
+    const inicial = funcionalidadeFactory({ id: 1, deployAutorizado: false })
+    const autorizada = funcionalidadeFactory({
+      id: 1,
+      deployAutorizado: true,
+      autorizadoPor: "alexandre",
+      autorizadoEm: "2026-12-02T10:00:00Z",
+    })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") return [inicial]
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades/1/toggle-deploy-autorizado") {
+        return autorizada
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    const checkbox = await screen.findByRole("switch")
+    expect(screen.getByTestId("funcionalidade-deploy")).toHaveTextContent("Deploy não autorizado")
+
+    fireEvent.click(checkbox)
+
+    // Rota correta, body omitido (o backend usa o usuário do token).
+    await waitFor(() => expect(request).toHaveBeenCalledWith(
+      "POST",
+      "/gerenteagentes/funcionalidades/1/toggle-deploy-autorizado",
+    ))
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-deploy")).toHaveTextContent("Deploy autorizado"))
+    expect(checkbox).toBeChecked()
+    // autorizadoPor/autorizadoEm exibidos quando autorizada.
+    expect(screen.getByTestId("funcionalidade-autorizacao")).toHaveTextContent("alexandre")
+    expect(screen.getByTestId("funcionalidade-autorizacao")).toHaveTextContent(/02\/12\/2026/)
+  })
+
+  it("(i) requisição em voo desabilita o toggle (duplo clique dispara um único POST)", async () => {
+    const inicial = funcionalidadeFactory({ id: 9, deployAutorizado: false })
+    let liberar: (valor: unknown) => void = () => {}
+    const pendente = new Promise<unknown>(resolve => { liberar = resolve })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") return [inicial]
+      if (method === "POST" && path.endsWith("/toggle-deploy-autorizado")) return pendente
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    const checkbox = await screen.findByRole("switch")
+    fireEvent.click(checkbox)
+    await waitFor(() => expect(checkbox).toBeDisabled())
+    fireEvent.click(checkbox) // segundo clique ignorado (controle desabilitado)
+
+    expect(chamadasPost(request, "/gerenteagentes/funcionalidades/9/toggle-deploy-autorizado")).toHaveLength(1)
+
+    liberar(funcionalidadeFactory({ id: 9, deployAutorizado: true, autorizadoPor: "gerente" }))
+    await waitFor(() => expect(checkbox).not.toBeDisabled())
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-deploy")).toHaveTextContent("Deploy autorizado"))
+  })
+})
+
+describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa 2)", () => {
+  it("(j) vínculo usa a rota com :id e :taskId, oculta tarefas já vinculadas e invoca onTaskLinked; progresso reflete na hora", async () => {
+    const funcionalidade = funcionalidadeFactory({ id: 5, nome: "Bloco A" })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades/5/tarefas/101/vincular") {
+        return { id: 101, funcionalidadeId: 5 }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const onTaskLinked = vi.fn()
+    const tarefasIniciais: Task[] = [
+      { id: 101, titulo: "Tarefa A", status: "pending", funcionalidadeId: null },
+      { id: 102, titulo: "Tarefa B", status: "running", funcionalidadeId: 5 },
+    ]
+    const { utils } = renderPanel({ request, tasks: tarefasIniciais, onTaskLinked })
+
+    await screen.findByTestId("funcionalidade-item")
+    expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("0/1")
+
+    // Seletor mostra #101 (id + título + status) e oculta #102, já vinculada.
+    const seletor = await screen.findByLabelText(/vincular tarefa à funcionalidade bloco a/i)
+    expect(screen.getByRole("option", { name: /#101 Tarefa A \(pending\)/ })).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: /#102/ })).not.toBeInTheDocument()
+
+    const botao = screen.getByTestId("funcionalidade-vinculo-botao")
+    expect(botao).toBeDisabled() // sem seleção → sem envio
+
+    fireEvent.change(seletor, { target: { value: "101" } })
+    expect(botao).toBeEnabled()
+    fireEvent.click(botao)
+
+    await waitFor(() => expect(request).toHaveBeenCalledWith(
+      "POST",
+      "/gerenteagentes/funcionalidades/5/tarefas/101/vincular",
+    ))
+    await waitFor(() => expect(onTaskLinked).toHaveBeenCalledWith(101, 5))
+
+    // Papel do callback: o pai atualiza a tarefa local → progresso recomputa já no
+    // próximo render (aqui simulado com rerender, como faria o OperationMapScreen).
+    utils.rerender(
+      <BibliotecaThemeProvider>
+        <FuncionalidadesPanel
+          open
+          onClose={vi.fn()}
+          request={request}
+          projects={PROJECTOS}
+          onTaskLinked={onTaskLinked}
+          tasks={[
+            { id: 101, titulo: "Tarefa A", status: "pending", funcionalidadeId: 5 },
+            { id: 102, titulo: "Tarefa B", status: "running", funcionalidadeId: 5 },
+          ]}
+        />
+      </BibliotecaThemeProvider>,
+    )
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("0/2"))
+    // Tarefa recém-vinculada sai do seletor (agora com o mesmo funcionalidadeId).
+    expect(screen.queryByRole("option", { name: /#101/ })).not.toBeInTheDocument()
+  })
+
+  it("(l) 404 do vínculo é exibido inline no item, sem derrubar o painel", async () => {
+    const funcionalidade = funcionalidadeFactory({ id: 5, nome: "Bloco A" })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") return [funcionalidade]
+      if (method === "POST" && path.endsWith("/vincular")) throw new Error("Tarefa não encontrada")
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const onTaskLinked = vi.fn()
+    renderPanel({
+      request,
+      onTaskLinked,
+      tasks: [{ id: 999, titulo: "Tarefa X", status: "pending", funcionalidadeId: null }],
+    })
+
+    await screen.findByTestId("funcionalidade-item")
+    fireEvent.change(await screen.findByLabelText(/vincular tarefa à funcionalidade/i), { target: { value: "999" } })
+    fireEvent.click(screen.getByTestId("funcionalidade-vinculo-botao"))
+
+    const alerta = await screen.findByTestId("funcionalidade-acao-erro")
+    expect(alerta).toHaveTextContent("Tarefa não encontrada")
+    // Painel continua montado; nenhum callback de sucesso é disparado.
+    expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
+    expect(onTaskLinked).not.toHaveBeenCalled()
+  })
+})
