@@ -19,7 +19,9 @@ import { TransbordoService } from "../transbordo/transbordo.service"
 import { ehRespostaInvalida } from "./helpdesk.bridge"
 import {
   extrairContratoTarefa,
+  TEXTO_FALHA_TAREFA_DRAFT,
   textoConfirmacaoTarefa,
+  MOTIVO_TAREFA_DRAFT_PROJETO_NAO_CADASTRADO,
   textoReutilizacaoTarefa,
   normalizarTituloTarefa,
 } from "./helpdesk-tarefa-contrato"
@@ -329,23 +331,28 @@ export class HelpDeskService {
     }
 
     // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
-    // persistida inalterada (sem o bloco) e o usuário não perde o texto.
+    // persistida com um SUFIXO explícito de falha (TEXTO_FALHA_TAREFA_DRAFT)
+    // — nunca em silêncio — e o usuário não perde o texto. A falha também
+    // gera um evento consultável (helpdesk.tarefa_draft_falhou, subtarefa 3)
+    // — hoje a perda da solicitação só aparece no log do container.
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
+    let falhaTarefaDraft = false
     if (contrato) {
       const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
-      if (!resultado) {
-        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida sem confirmação (sessao=${input.sessaoId})`)
+      if ("motivoFalha" in resultado) {
+        falhaTarefaDraft = true
+        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
+        this.publicarFalhaTarefaDraft(sessao, input.sessaoId, resultado.motivoFalha)
       } else {
         tarefa = resultado.tarefa
         textoConfirmacao = resultado.textoConfirmacao
       }
     }
+    const sufixo = falhaTarefaDraft ? TEXTO_FALHA_TAREFA_DRAFT : textoConfirmacao
     const textoFinal = reprocessada
-      ? `${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}${textoConfirmacao ? `\n\n${textoConfirmacao}` : ""}`
-      : tarefa
-        ? `${textoVisivel}\n\n${textoConfirmacao}`
-        : textoVisivel
+      ? `${TEXTO_MENSAGEM_REPROCESSAMENTO}\n\n${textoVisivel}${sufixo ? `\n\n${sufixo}` : ""}`
+      : `${textoVisivel}${sufixo ? `\n\n${sufixo}` : ""}`
     const resposta = textoFinal.length > 10_000 ? textoFinal.slice(0, 10_000) : textoFinal
 
     const agentMessage = await db
@@ -835,12 +842,12 @@ export class HelpDeskService {
     textoVisivel: string,
     titulo: string,
     descricao: string,
-  ): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string } | null> {
+  ): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string } | { motivoFalha: string }> {
     try {
       const projetoCaptado = await this.obterProjetoCaptado(projetoId)
       if (!projetoCaptado) {
         this.logger.warn(`Não foi possível criar tarefa draft: projeto ${projetoId} não está cadastrado em projetos_captados`)
-        return null
+        return { motivoFalha: `${MOTIVO_TAREFA_DRAFT_PROJETO_NAO_CADASTRADO} (projeto ${projetoId})` }
       }
 
       // `projetoId` é o ID do projeto da plataforma (ex.: TaQui = 6611),
@@ -883,7 +890,34 @@ export class HelpDeskService {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
       this.logger.warn(`Não foi possível criar tarefa no projeto ${projetoId}: ${msg}`)
-      return null
+      return { motivoFalha: msg }
+    }
+  }
+
+  /**
+   * Publica o evento consultável `helpdesk.tarefa_draft_falhou` (subtarefa 3)
+   * quando um contrato válido (`criar_tarefa`) não gera tarefa draft. Reaproveita
+   * o padrão existente `publicarHelpDesk` (buffer de replay + broadcast ao
+   * canal helpdesk — consultável pelo mesmo canal que as mensagens da sessão).
+   * Falha no publish NUNCA interrompe a persistência da resposta (try/catch).
+   * Payload: { sessaoId, projetoId, motivo, timestamp }.
+   */
+  private publicarFalhaTarefaDraft(sessao: { projetoId: number; usuarioId: number }, sessaoId: number, motivo?: string): void {
+    try {
+      this.realtime?.publicarHelpDesk({
+        projectId: sessao.projetoId,
+        userId: sessao.usuarioId,
+        sessionId: sessaoId,
+        type: "helpdesk.tarefa_draft_falhou",
+        payload: {
+          sessaoId,
+          projetoId: sessao.projetoId,
+          motivo: motivo ?? "tarefa draft não foi criada",
+          timestamp: new Date().toISOString(),
+        },
+      })
+    } catch (err: unknown) {
+      this.logger.warn(`Falha ao publicar evento helpdesk.tarefa_draft_falhou (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 

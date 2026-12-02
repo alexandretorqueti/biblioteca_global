@@ -7,7 +7,7 @@ import {
   MARCADOR_FALHA_GATEWAY,
   MARCADOR_FALHA_STREAM,
 } from "../helpdesk.bridge"
-import { INSTRUCAO_CONTRATO_TAREFA_HELPDESK } from "../helpdesk-tarefa-contrato"
+import { INSTRUCAO_CONTRATO_TAREFA_HELPDESK, TEXTO_FALHA_TAREFA_DRAFT } from "../helpdesk-tarefa-contrato"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
 
@@ -572,7 +572,7 @@ describe("HelpDeskService — contrato de tarefa emitido pelo agente (subtarefa 
     expect(insercoes[0]?.text).toContain("Vou encaminhar.")
   })
 
-  it("falha em criarTarefaDraft não perde a resposta do usuário (persiste sem o bloco)", async () => {
+  it("falha em criarTarefaDraft não perde a resposta do usuário (persiste sem o bloco + sufixo explícito de falha)", async () => {
     const { service, gerenteAgentes, insercoes } = makeServiceContrato({
       historico: [
         { id: "10", role: "user", text: "quereria exportar em PDF" },
@@ -583,10 +583,14 @@ describe("HelpDeskService — contrato de tarefa emitido pelo agente (subtarefa 
     const resultado = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
     expect(resultado.ok).toBe(true)
     expect(resultado.tarefa).toBeNull()
-    // Resposta persistida SEM o bloco e SEM a confirmação (não inventada).
+    // Resposta persistida SEM o bloco e SEM a confirmação (não inventada),
+    // COM o sufixo de falha explícito (nunca em silêncio).
     expect(insercoes[0]?.text).toContain("Claro! Vou encaminhar.")
     expect(insercoes[0]?.text).not.toContain("criar_tarefa")
     expect(insercoes[0]?.text).not.toContain("Solicitação registrada")
+    expect(insercoes[0]?.text).toBe(
+      `Claro! Vou encaminhar.\n\n${TEXTO_FALHA_TAREFA_DRAFT}`,
+    )
     expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
   })
 })

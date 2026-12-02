@@ -5,6 +5,7 @@
 // e idempotência (sem dupla persistência/reavaliação de contrato).
 import { describe, expect, it, vi } from "vitest"
 import { HelpDeskService, TEXTO_MENSAGEM_REPROCESSAMENTO } from "../helpdesk.service"
+import { TEXTO_FALHA_TAREFA_DRAFT } from "../helpdesk-tarefa-contrato"
 import { HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
@@ -351,6 +352,35 @@ describe("HelpDeskService — reingestão de resposta tardia (subtarefa 1)", () 
 
     // Crash antes de avançar o cursor → mesma resposta é reingestada: a guarda
     // precisa impedir dupla persistência E reavaliação do contrato.
+    const segunda = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
+    expect(segunda.ok).toBe(true)
+    expect(segunda.tarefa).toBeNull()
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    expect(insercoes).toHaveLength(1)
+  })
+
+  it("idempotência: reingestão de resposta persistida COM sufixo de falha de draft não reavalia o contrato nem duplica mensagem", async () => {
+    const BLOCO = 'criar_tarefa {"titulo":"Exportar relatório em PDF","descricao":"O relatório de investimentos deve ser exportado em PDF"}'
+    const { service, insercoes, gerenteAgentes } = makeService({
+      historico: [
+        { id: "10", role: "user", text: "eu queria que o relatório exportasse em PDF" },
+        { id: "11", role: "assistant", text: `Claro! Vou encaminhar essa solicitação aos técnicos.\n\n${BLOCO}` },
+      ],
+      cursor: null,
+      mensagensCore: [{ id: 5, sessaoId: 1, role: "user", text: "eu queria que o relatório exportasse em PDF", createdAt: new Date() }],
+    })
+    // Fala o draft na primeira ingestão → resposta persistida COM o sufixo de falha.
+    ;(gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("projeto sem agente vinculado"))
+
+    const primeira = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
+    expect(primeira.ok).toBe(true)
+    expect(primeira.tarefa).toBeNull()
+    expect(insercoes).toHaveLength(1)
+    expect(insercoes[0]?.text).toBe(`Claro! Vou encaminhar essa solicitação aos técnicos.\n\n${TEXTO_FALHA_TAREFA_DRAFT}`)
+
+    // Crash antes de avançar o cursor → mesma resposta é reingestada: a guarda
+    // por prefixo (texto visível puro, que antecede o sufixo) precisa reconhecer
+    // a mensagem já persistida — sem reavaliar o contrato nem duplicar.
     const segunda = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
     expect(segunda.ok).toBe(true)
     expect(segunda.tarefa).toBeNull()

@@ -113,6 +113,28 @@ export function textoConfirmacaoTarefa(tarefa: { id: number; externalId: string;
 }
 
 /**
+ * Sufixo persistido no final da resposta do agente quando um contrato válido
+ * (`criar_tarefa`) foi emitido, mas a criação da tarefa draft FALHOU (qualquer
+ * motivo: agente não vinculado ao projeto, projeto inativo, Gerente de
+ * Agentes indisponível, erro do motor). Sem ele, a perda da solicitação só
+ * apareceria no log do container — aqui o usuário recebe um sinal explícito.
+ * Anexado APÓS o texto visível (e após a prefixo de reprocessamento, quando
+ * aplicável), de modo que a guarda de idempotência por prefixo (texto visível
+ * puro) continua reconhecendo a mensagem como já persistida.
+ */
+export const TEXTO_FALHA_TAREFA_DRAFT =
+  "Não foi possível registrar a solicitação como tarefa; o atendimento humano foi acionado."
+
+/**
+ * Motivo canônico do evento `helpdesk.tarefa_draft_falhou` quando o contrato
+ * `criar_tarefa` é válido, mas o projeto gerenciado não está cadastrado em
+ * `projetos_captados` (falha de `criarTarefaDraft` antes de chegar ao Gerente
+ * de Agentes). Mantido aqui para que o payload do evento e o WARN do log
+ * usem a MESMA frase canônica.
+ */
+export const MOTIVO_TAREFA_DRAFT_PROJETO_NAO_CADASTRADO = "projeto não cadastrado em projetos_captados"
+
+/**
  * Confirmação exibida quando a tarefa draft equivalente JÁ existia e foi
  * reutilizada pela guarda anti-duplicidade (subtarefa 2): nada foi criado —
  * o contrato satisfaz uma tarefa pré-existente.

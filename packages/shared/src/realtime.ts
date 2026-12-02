@@ -34,7 +34,7 @@ export const realtimeEventTypeSchema = z.enum([
   "chat.message.created", "chat.message.updated",
   "started", "progress", "log", "heartbeat", "completed", "failed", "model_unavailable",
   "developer_branch_integrated", "deployed", "clarifying", "system_alert", "system_recovered",
-  "helpdesk.message.created", "helpdesk.processing.changed",
+  "helpdesk.message.created", "helpdesk.processing.changed", "helpdesk.tarefa_draft_falhou",
 ])
 export type RealtimeEventType = z.infer<typeof realtimeEventTypeSchema>
 
@@ -100,6 +100,25 @@ export const helpDeskRealtimeSnapshotSchema = z.object({
 })
 export type HelpDeskRealtimeSnapshot = z.infer<typeof helpDeskRealtimeSnapshotSchema>
 
+/**
+ * Evento consultável gerado quando um contrato válido (`criar_tarefa`) é
+ * emitido pelo agente HelpDesk, mas a criação da tarefa draft falha no
+ * servidor (ex.: projeto capturado sem agente vinculado). Sem ele, a perda
+ * da solicitação só apareceria no log do container (subtarefa 3,
+ * task-p1-1177). Payload: sessaoId, projetoId, motivo (mensagem do erro),
+ * timestamp.
+ */
+export const helpDeskTarefaDraftFalhouEventSchema = z.object({
+  type: z.literal("helpdesk.tarefa_draft_falhou"),
+  payload: z.object({
+    sessaoId: z.number().int().positive(),
+    projetoId: z.number().int().positive(),
+    motivo: z.string().min(1),
+    timestamp: z.string().datetime({ offset: true }),
+  }),
+})
+export type HelpDeskTarefaDraftFalhouEvent = z.infer<typeof helpDeskTarefaDraftFalhouEventSchema>
+
 export const helpDeskRealtimeEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("helpdesk.message.created"),
@@ -109,6 +128,7 @@ export const helpDeskRealtimeEventSchema = z.discriminatedUnion("type", [
     type: z.literal("helpdesk.processing.changed"),
     payload: z.object({ processing: z.boolean(), responded: z.boolean() }),
   }),
+  helpDeskTarefaDraftFalhouEventSchema,
 ])
 
 export const taskExecutionEventSchema = taskExecutionPayloadSchema
@@ -184,6 +204,7 @@ export const realtimeServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("helpdesk_subscribed"), sessaoId: z.number().int().positive(), currentSequence: z.number().int().nonnegative() }),
   z.object({ type: z.literal("helpdesk_snapshot"), sessaoId: z.number().int().positive(), currentSequence: z.number().int().nonnegative(), snapshot: helpDeskRealtimeSnapshotSchema }),
   z.object({ type: z.literal("helpdesk_replay_unavailable"), sessaoId: z.number().int().positive(), currentSequence: z.number().int().nonnegative() }),
+  ...helpDeskRealtimeEventSchema.options,
   z.object({ type: z.literal("replay_unavailable"), taskId: z.number().int().positive(), currentSequence: z.number().int().nonnegative() }),
   z.object({ type: z.literal("feed_replay_unavailable"), currentSequence: z.number().int().nonnegative() }),
   z.object({ type: z.literal("map_replay_unavailable"), projectId: z.number().int().positive(), currentSequence: z.number().int().nonnegative() }),
