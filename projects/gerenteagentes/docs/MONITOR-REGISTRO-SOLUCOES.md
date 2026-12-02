@@ -111,7 +111,13 @@ vínculo tarefa↔solução (catálogo). Separamos:
   Monitor — injeção `{solucoes_conhecidas}` na missão).
 - [ ] Exibir na tarefa/subtarefa a solução utilizada (consumir
   `monitor_solution_recorded`/`motor_solution_applications` na UI da tarefa).
-- [ ] Tela de registro de erros e soluções.
+- [x] Tela de registro de erros e soluções (subtarefa 6 — task-p2-1180:
+  `screens/MonitorSolucoesScreen.tsx`, componentId
+  `gerenteagentes-monitor-solucoes`, menu `motor-v3/solucoes`; consome
+  `GET /gerenteagentes/motor-v3/solucoes` (filtros q/agent/model/de/ate +
+  paginação server-side) e `GET .../solucoes/:id` para o painel de detalhe
+  com cause/correction e histórico de aplicações; links abrem o Mapa de
+  agentes via evento `bg:navigate`).
 - [ ] Decidir política de normalização do texto para `error_signature` (casefold? remoção de ids/paths? papel do LLM na sumarização). Implementado em `normalizeErrorSignature` (subtarefa 2); refinamentos e papel do LLM seguem abertos.
 - [x] Versão do prompt ativo `monitor.resolucao_bloqueio` com o marcador
   `{solucoes_conhecidas}` e os headers `ERRO_RESUMIDO`/`SOLUCAO_RESUMIDA`/`SOLUCAO_UTILIZADA_ID` no contrato de veredito (subtarefa 4 — implementado; ver abaixo).
