@@ -85,7 +85,7 @@ export async function refreshStaleRequestedCommit(
   if (!ancestor.ok) return { refreshed: false, headCommit: null }
   await connection.query<ResultSetHeader>(
     `UPDATE deploy_requests SET requested_commit=?, updated_at=NOW()
-      WHERE tarefa_id=? AND status='pending' AND requested_commit=?`,
+      WHERE tarefa_id=? AND status IN ('pending','aguardando_bloco') AND requested_commit=?`,
     [headCommit, databaseTaskId, staleCommit],
   )
   return { refreshed: true, headCommit }
