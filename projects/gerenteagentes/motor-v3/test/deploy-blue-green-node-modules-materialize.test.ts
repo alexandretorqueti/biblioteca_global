@@ -8,10 +8,18 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
-// Teste do trecho de materialização de node_modules do host (incidente 2026-12-03)
-// em scripts/deploy-blue-green.sh. Segue o padrão de deploy-callback-script.test.ts:
+// Teste do trecho de materialização de node_modules do host (incidente
+// 2026-12-03 e regressão do batch deploy-651691b3) em
+// scripts/deploy-blue-green.sh. Segue o padrão de deploy-callback-script.test.ts:
 // child_process + stubs no PATH, sem daemon docker e sem rede. Dependência de
 // sistema ausente (bash/tar) → skip explícito, nunca falha espúria.
+//
+// A regressão 651691b3: a 1ª versão checava só o node_modules da raiz;
+// projects/gerenteagentes/motor-v3/node_modules ficou com restos de build sem
+// nenhum pacote ('amqplib' ausente no bind-mount → crash loop da API nova).
+// A função atual descobre os node_modules da imagem (raiz + workspaces) e só
+// preserva diretório com o marcador de instalação completa do npm
+// (.package-lock.json).
 
 const hasTool = (name: string, args: string[]): boolean => {
   try {
@@ -28,6 +36,8 @@ const hasShellTools = hasTool('bash', ['--version']) && hasTool('tar', ['--versi
 const PKG_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SCRIPT_PATH = resolve(PKG_ROOT, '..', 'scripts', 'deploy-blue-green.sh')
 
+const MOTOR_REL = 'projects/gerenteagentes/motor-v3/node_modules'
+
 /** Extrai a função do marcador até o fechamento `^}` (abordagem regex/sed do escopo). */
 function extractMaterializeFunction(): string {
   const lines = readFileSync(SCRIPT_PATH, 'utf8').split('\n')
@@ -42,9 +52,11 @@ function extractMaterializeFunction(): string {
   return lines.slice(start, end + 1).join('\n')
 }
 
-// Stub de docker: create/rm no-op; `docker cp <c>:/app/node_modules/. -` gera um
-// tar REAL do fixture para stdout (mesmo contrato consumido pelo `tar -xf -` do
-// script). Toda invocação é registrada em $DOCKER_STUB_LOG para asserções de
+// Stub de docker: create/rm no-op; `run` responde a descoberta de
+// node_modules da imagem (lista controlada por $DOCKER_STUB_DIRS);
+// `docker cp <c>:/app/<rel>/. -` gera um tar REAL do fixture do caminho
+// correspondente (mesmo contrato consumido pelo `tar -xf -` do script).
+// Toda invocação é registrada em $DOCKER_STUB_LOG para asserções de
 // (não) chamada.
 const DOCKER_STUB = [
   '#!/usr/bin/env bash',
@@ -52,9 +64,13 @@ const DOCKER_STUB = [
   'echo "docker $*" >> "$DOCKER_STUB_LOG"',
   'case "$1" in',
   '  create|rm) exit 0 ;;',
+  '  run)',
+  '    printf "%s\\n" ${DOCKER_STUB_DIRS-node_modules projects/gerenteagentes/motor-v3/node_modules}',
+  '    exit 0 ;;',
   '  cp)',
-  '    if [[ "$2" == *":/app/node_modules/."* ]]; then',
-  '      tar -cf - -C "$DOCKER_STUB_FIXTURE" .',
+  '    src="${2#*:}"; src="${src%/.}"; rel="${src#/app/}"; rel="${rel#./}"',
+  '    if [ -d "$DOCKER_STUB_FIXTURE/$rel" ]; then',
+  '      tar -cf - -C "$DOCKER_STUB_FIXTURE/$rel" .',
   '      exit 0',
   '    fi',
   '    echo "docker-stub: cp inesperado: $*" >&2',
@@ -88,11 +104,15 @@ beforeAll(() => {
   writeFileSync(dockerPath, DOCKER_STUB)
   chmodSync(dockerPath, 0o755)
 
-  // Fixture simulando /app/node_modules da imagem.
+  // Fixture simulando os node_modules da imagem (raiz + workspace do motor).
   const fixture = join(root, 'fixture')
-  mkdirSync(join(fixture, 'some-pkg'), { recursive: true })
-  writeFileSync(join(fixture, 'marker.txt'), 'materializado-da-imagem\n')
-  writeFileSync(join(fixture, 'some-pkg', 'index.js'), 'module.exports = 1\n')
+  mkdirSync(join(fixture, 'node_modules', 'some-pkg'), { recursive: true })
+  writeFileSync(join(fixture, 'node_modules', 'marker.txt'), 'materializado-da-imagem\n')
+  writeFileSync(join(fixture, 'node_modules', 'some-pkg', 'index.js'), 'module.exports = 1\n')
+  writeFileSync(join(fixture, 'node_modules', '.package-lock.json'), '{}\n')
+  mkdirSync(join(fixture, MOTOR_REL, 'amqplib'), { recursive: true })
+  writeFileSync(join(fixture, MOTOR_REL, 'amqplib', 'index.js'), 'module.exports = 1\n')
+  writeFileSync(join(fixture, MOTOR_REL, '.package-lock.json'), '{}\n')
 
   writeFileSync(join(root, 'func.sh'), extractMaterializeFunction())
 
@@ -103,8 +123,10 @@ afterAll(() => {
   if (harness) rmSync(harness.root, { recursive: true, force: true })
 })
 
-/** Prepara um workspace novo (com o estado pedido em node_modules) e zera o log do stub. */
-function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy'): string {
+type Seed = 'absent' | 'empty' | 'healthy' | 'root-ok-motor-dirty'
+
+/** Prepara um workspace novo (com o estado pedido nos node_modules) e zera o log do stub. */
+function makeWorkspace(name: string, seed: Seed): string {
   const h = H()
   writeFileSync(h.log, '')
   const work = join(h.root, name)
@@ -112,12 +134,30 @@ function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy'): stri
   if (seed !== 'absent') {
     const nm = join(work, 'node_modules')
     mkdirSync(nm, { recursive: true })
-    if (seed === 'healthy') writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+    if (seed === 'healthy') {
+      writeFileSync(join(nm, '.package-lock.json'), '{}\n')
+      writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+      const motor = join(work, MOTOR_REL)
+      mkdirSync(motor, { recursive: true })
+      writeFileSync(join(motor, '.package-lock.json'), '{}\n')
+      writeFileSync(join(motor, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+    }
+    if (seed === 'root-ok-motor-dirty') {
+      // Cenário real do batch 651691b3: raiz saudável restaurada + workspace
+      // com restos de build (sem .package-lock.json, sem pacotes).
+      writeFileSync(join(nm, '.package-lock.json'), '{}\n')
+      writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+      mkdirSync(join(work, MOTOR_REL, '.vite-temp'), { recursive: true })
+      writeFileSync(join(work, MOTOR_REL, '.vite-temp', 'resto'), 'lixo-de-build\n')
+    }
   }
   return work
 }
 
-async function runMaterialize(workdir: string): Promise<{ code: number; stdout: string; stderr: string }> {
+async function runMaterialize(
+  workdir: string,
+  dirs: string = `node_modules ${MOTOR_REL}`,
+): Promise<{ code: number; stdout: string; stderr: string }> {
   const h = H()
   const driver = [
     'set -euo pipefail',
@@ -133,6 +173,7 @@ async function runMaterialize(workdir: string): Promise<{ code: number; stdout: 
         MATERIALIZE_FUNC_FILE: h.funcFile,
         DOCKER_STUB_LOG: h.log,
         DOCKER_STUB_FIXTURE: h.fixture,
+        DOCKER_STUB_DIRS: dirs,
       },
     })
     return { code: 0, stdout, stderr }
@@ -164,41 +205,79 @@ describe.skipIf(!hasShellTools)('materialize_host_node_modules (deploy-blue-gree
     expect(callIdx, 'chamada de materialize_host_node_modules ausente apos o log do dist').toBeGreaterThan(distIdx)
   })
 
-  it('cenario 1: node_modules ausente → materializa da imagem com log dedicado', async () => {
+  it('cenario 1: node_modules ausentes → materializa raiz e workspaces com log por diretório', async () => {
     const work = makeWorkspace('ausente', 'absent')
     const result = await runMaterialize(work)
 
     expect(result.code).toBe(0)
-    expect(result.stdout).toContain('[deploy-blue-green] node_modules do host materializado a partir da imagem blue')
+    expect(result.stdout).toContain('[deploy-blue-green] node_modules do host materializado a partir da imagem blue (node_modules)')
+    expect(result.stdout).toContain(`[deploy-blue-green] node_modules do host materializado a partir da imagem blue (${MOTOR_REL})`)
     expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(true)
-    expect(existsSync(join(work, 'node_modules', 'some-pkg', 'index.js'))).toBe(true)
-    expect(stubCalls()).toMatch(/docker cp .*:/)
+    expect(existsSync(join(work, MOTOR_REL, 'amqplib', 'index.js'))).toBe(true)
+    expect(stubCalls()).toMatch(/docker cp .*:\/app\/node_modules\/\./)
+    expect(stubCalls()).toMatch(new RegExp(`docker cp .*:\\/app\\/${MOTOR_REL.replace('/', '\\/')}\\/.`))
     expect(stubCalls()).toContain('docker create')
     expect(stubCalls()).toContain('docker rm')
   })
 
-  it('cenario 2: node_modules presente mas vazio → materializa da imagem', async () => {
+  it('cenario 2: node_modules presentes mas vazios → materializa da imagem', async () => {
     const work = makeWorkspace('vazio', 'empty')
     const result = await runMaterialize(work)
 
     expect(result.code).toBe(0)
-    expect(result.stdout).toContain('[deploy-blue-green] node_modules do host materializado a partir da imagem blue')
+    expect(result.stdout).toContain('node_modules do host materializado a partir da imagem blue')
     expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(true)
+    expect(existsSync(join(work, MOTOR_REL, 'amqplib', 'index.js'))).toBe(true)
     expect(stubCalls()).toMatch(/docker cp /)
   })
 
-  it('cenario 3: node_modules saudavel → preserva conteudo e NAO invoca docker', async () => {
+  it('cenario 3: tudo saudavel → preserva conteudo e NAO copia nada da imagem', async () => {
     const work = makeWorkspace('saudavel', 'healthy')
     const result = await runMaterialize(work)
 
     expect(result.code).toBe(0)
-    expect(result.stdout).toContain('preservando')
+    expect(result.stdout).toContain(`node_modules do host ja presente (node_modules: 2 itens); preservando`)
+    expect(result.stdout).toContain(`node_modules do host ja presente (${MOTOR_REL}: 2 itens); preservando`)
     expect(result.stdout).not.toContain('node_modules do host materializado')
     // Conteúdo existente preservado (não sobrescreve) e nada da imagem foi injetado.
     expect(existsSync(join(work, 'node_modules', 'sentinela.json'))).toBe(true)
     expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(false)
-    // Stub registra zero chamadas de docker — o caminho saudável não toca o docker.
+    expect(existsSync(join(work, MOTOR_REL, 'amqplib'))).toBe(false)
+    // O caminho saudável não injeta nada: zero docker cp (apenas sonda create/rm).
     expect(stubCalls()).not.toContain('docker cp')
-    expect(stubCalls()).not.toContain('docker create')
+    expect(stubCalls()).toContain('docker rm')
+  })
+
+  it('regressao 651691b3: raiz saudavel + workspace com restos sem marcador npm → materializa SO o workspace', async () => {
+    const work = makeWorkspace('motor-sujo', 'root-ok-motor-dirty')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    // Raiz preservada (não reescrita) e logada como saudável.
+    expect(result.stdout).toContain('node_modules do host ja presente (node_modules:')
+    expect(result.stdout).not.toContain('materializado a partir da imagem blue (node_modules)')
+    const sentinela = join(work, 'node_modules', 'sentinela.json')
+    expect(existsSync(sentinela)).toBe(true)
+    expect(readFileSync(sentinela, 'utf8')).toContain('nao sobrescrever')
+    expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(false)
+    // Workspace materializado: amqplib da imagem disponível no bind-mount.
+    expect(result.stdout).toContain(`node_modules do host materializado a partir da imagem blue (${MOTOR_REL})`)
+    expect(existsSync(join(work, MOTOR_REL, 'amqplib', 'index.js'))).toBe(true)
+    expect(existsSync(join(work, MOTOR_REL, '.package-lock.json'))).toBe(true)
+    // Exactly one cp, and it targeted the workspace (not the root).
+    const cpLines = stubCalls().split('\n').filter(line => line.includes('docker cp'))
+    expect(cpLines).toHaveLength(1)
+    expect(cpLines[0]).toContain(`:/app/${MOTOR_REL}/.`)
+  })
+
+  it('descoberta vazia (imagem sem sh/find) → cai no comportamento mínimo histórico (raiz)', async () => {
+    const work = makeWorkspace('sem-descoberta', 'absent')
+    const result = await runMaterialize(work, '')
+
+    expect(result.code).toBe(0)
+    expect(result.stdout).toContain('node_modules do host materializado a partir da imagem blue (node_modules)')
+    expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(true)
+    // Nenhum cp para workspace: a lista descoberta vazia colapsou para raiz.
+    expect(stubCalls()).not.toContain(`:/app/${MOTOR_REL}`)
   })
 })

@@ -68,26 +68,41 @@ wait_http_200() {
 }
 
 materialize_host_node_modules() {
-  # Incidente 2026-12-03: um npm ci interrompido esvaziou o node_modules do
-  # checkout do host (06:11 UTC). O entrypoint da API roda 'npm run db:migrate'
-  # em modo bind-mount e ficou sem drizzle-kit -> crash loop do container novo.
-  # Quando o diretório está ausente/vazio, materializa /app/node_modules da
-  # imagem da nova stack usando o mesmo padrão do dist do motor
-  # (docker create + docker cp | tar --no-same-owner -xf -). Preservando o
-  # conteúdo existente quando saudável, o script não sobrescreve nada.
-  local image="$1" target="$2" n
-  if [ -d node_modules ] && [ -n "$(ls -A node_modules 2>/dev/null)" ]; then
-    n=$(find node_modules -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
-    echo "[deploy-blue-green] node_modules do host ja presente ($n itens); preservando"
-    return 0
+  # Incidente 2026-12-03 (06:11 UTC): um npm ci interrompido esvaziou os
+  # node_modules do checkout do host. O entrypoint da API roda
+  # 'npm run db:migrate' em modo bind-mount e ficou sem drizzle-kit.
+  # Regressão do batch deploy-651691b3: a 1ª versão desta função checava só o
+  # node_modules da RAIZ. A raiz estava saudável, mas
+  # projects/gerenteagentes/motor-v3/node_modules tinha apenas restos de
+  # build (.vite/.vite-temp) sem nenhum pacote -> o bind-mount subiu sem
+  # 'amqplib' e a API nova entrou em crash loop.
+  # Agora: descobre TODOS os node_modules da imagem (raiz + workspaces npm),
+  # considera saudável apenas diretório com o marcador de instalação completa
+  # do npm (.package-lock.json) e materializa cada um dos demais a partir da
+  # imagem, no mesmo padrão do dist (docker create + docker cp |
+  # tar --no-same-owner -xf -). Conteúdo saudável é sempre preservado.
+  local image="$1" target="$2"
+  local dirs rel n nm_container="biblioteca-global-node-modules-$$"
+  dirs=$(docker run --rm --entrypoint sh "$image" -lc \
+    "find /app -maxdepth 5 -type d -name node_modules -not -path '*/node_modules/*' | sed 's#^/app/##'" 2>/dev/null || true)
+  if [ -z "$dirs" ]; then
+    # Descoberta indisponível: mantém o comportamento mínimo histórico (raiz).
+    dirs="node_modules"
   fi
-  local nm_container="biblioteca-global-node-modules-$$"
   docker create --name "$nm_container" "$image" >/dev/null
-  mkdir -p node_modules
-  docker cp "$nm_container:/app/node_modules/." - \
-    | tar --no-same-owner -xf - -C node_modules
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    if [ -f "$rel/.package-lock.json" ]; then
+      n=$(find "$rel" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+      echo "[deploy-blue-green] node_modules do host ja presente ($rel: $n itens); preservando"
+      continue
+    fi
+    mkdir -p "$rel"
+    docker cp "$nm_container:/app/$rel/." - \
+      | tar --no-same-owner -xf - -C "$rel"
+    echo "[deploy-blue-green] node_modules do host materializado a partir da imagem $target ($rel)"
+  done <<< "$dirs"
   docker rm "$nm_container" >/dev/null
-  echo "[deploy-blue-green] node_modules do host materializado a partir da imagem $target"
 }
 
 materialize_motor_v3_node_modules() {
