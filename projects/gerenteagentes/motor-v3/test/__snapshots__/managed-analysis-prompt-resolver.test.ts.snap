@@ -1,0 +1,21 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`ManagedAnalysisPromptResolver > GF16: tarefa COM funcionalidade grava prompt_final citando descrição do bloco, irmãs com status e sync_state/sha (snapshot) 1`] = `
+"Analise Tarefa do bloco.
+Somente JSON.
+
+## CONTEXTO DA FUNCIONALIDADE
+
+**Funcionalidade:** Bloco de Cobrança (slug: \`cobranca-pix\`) — status: em_andamento
+**Branch do bloco:** \`feat/cobranca-pix\` (base: \`base-desenvolvimento\`)
+
+**Descrição do bloco:**
+Bloco que agrupa as tarefas de cobrança via Pix.
+
+**Tarefas do bloco (irmãs):**
+- \`task-p2-21\` — Irmã concluída — status: completed
+- \`task-p2-22\` — Irmã em execução — status: em andamento (1/4 subtarefas finalizadas)
+- \`task-p2-23\` — Irmã pausada — status: pausada
+
+**Estado da sincronização da feat:** sync_state: conflict · último commit da base integrado (last_synced_base_sha): aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+`;
