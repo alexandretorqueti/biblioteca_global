@@ -18,6 +18,7 @@ import { resolvePromotionTarget, type PromotionTarget } from '../features/promot
 import { ensureFeatureBranch } from '../features/feature-branch.js'
 import { runFeatureSyncSweep, type FeatureSyncConflictAlert } from '../features/feature-sync-exec.js'
 import { alertFeatureSyncConflict } from '../features/feature-sync-alert.js'
+import { assertSafeNpmDirectory, isWorktreeViolation } from '../shared/worktreeGuard.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
@@ -1227,13 +1228,21 @@ export class DeployConsumer {
         const { stdout: composed } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })
         return { path, commit: composed.trim(), conflicts }
       }
+      // Guarda anti-violação de worktree (incidente 2026-12-03): o worktree do
+      // lote é legítimo (.git arquivo), mas se a resolução de path regredir à
+      // pasta base — ou se node_modules for symlink para fora — o npm ci é
+      // recusado ANTES do spawn, com erro tipado (nunca silencioso).
+      await assertSafeNpmDirectory(path, { command: 'npm ci (composição do lote de deploy)', extraBasePaths: [repo] })
       await execFileAsync('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], { cwd: path })
       // O motor-v3 só existe na biblioteca global; outros projetos não têm esse subdiretório.
       const motorV3Path = `${path}/projects/gerenteagentes/motor-v3`
       try {
         await execFileAsync('test', ['-d', motorV3Path])
+        await assertSafeNpmDirectory(motorV3Path, { command: 'npm ci (motor-v3 no lote de deploy)', extraBasePaths: [repo] })
         await execFileAsync('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], { cwd: motorV3Path })
-      } catch {
+      } catch (error) {
+        // Violação de worktree NUNCA é tolerada como "projeto sem motor-v3".
+        if (isWorktreeViolation(error)) throw error
         // Diretório não existe (projeto que não é a biblioteca) — pular npm ci do motor-v3
       }
       const { stdout: composed } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })

@@ -1,9 +1,10 @@
 // @vitest-environment node
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WorkspaceEnvironmentPreparer } from '../src/testing/WorkspaceEnvironmentPreparer.js'
+import { isWorktreeViolation, registerBaseRepositoryPath, resetRegisteredBaseRepositoryPaths } from '../src/shared/worktreeGuard.js'
 
 describe('WorkspaceEnvironmentPreparer', () => {
   const roots: string[] = []
@@ -95,3 +96,25 @@ async function writePackage(directory: string, name: string): Promise<void> {
   await writeFile(resolve(directory, 'package.json'), JSON.stringify({ name, private: true }))
   await writeFile(resolve(directory, 'package-lock.json'), JSON.stringify({ name, lockfileVersion: 3 }))
 }
+
+describe('WorkspaceEnvironmentPreparer — guarda anti-violação de worktree (incidente 2026-12-03)', () => {
+  const roots: string[] = []
+  afterEach(async () => {
+    resetRegisteredBaseRepositoryPaths()
+    await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  })
+
+  it('recusa caminho da pasta base registrada sem invocar o installer', async () => {
+    const base = await mkdtemp(resolve(tmpdir(), 'motor-v3-env-base-'))
+    roots.push(base)
+    await writePackage(base, 'base')
+    await mkdir(join(base, 'node_modules'), { recursive: true })
+    await writeFile(join(base, 'node_modules', 'arquivo.txt'), 'x')
+    registerBaseRepositoryPath(base)
+    const install = vi.fn<(directory: string) => Promise<void>>()
+
+    const error = await new WorkspaceEnvironmentPreparer(install).prepare(base).catch((e: unknown) => e)
+    expect(isWorktreeViolation(error)).toBe(true)
+    expect(install).not.toHaveBeenCalled()
+  })
+})

@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs'
 import { readFile, rename as fsRename, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'util'
+import { assertSafeNpmDirectory } from '../shared/worktreeGuard.js'
 import { mergeJournals, parseJournal } from '../deploy/MigrationJournalMerge.js'
 
 const execAsync = promisify(exec)
@@ -178,6 +179,10 @@ export const installDependencies: PrimitiveDefinition = {
 
       context.logger?.info('Instalando dependências', { worktreePath, command })
 
+      // Guarda anti-violação de worktree (incidente 2026-12-03): recusa npm na
+      // pasta base ou com node_modules simbólico fora do worktree ANTES do spawn.
+      await assertSafeNpmDirectory(worktreePath, { command, extraBasePaths: [context.repoPath] })
+
       const { stdout, stderr } = await execAsync(command, {
         cwd: worktreePath,
         timeout: 300000, // 5 minutos
@@ -234,6 +239,13 @@ export const runBuild: PrimitiveDefinition = {
       const testCommand = params?.testCommand || 'npm test'
 
       context.logger?.info('Rodando build', { worktreePath, buildCommand })
+
+      // Guarda anti-violação de worktree (incidente 2026-12-03): o gate de
+      // verificação roda buildCommand/testCommand (frequentemente `npm ci &&
+      // npm run build`) com cwd no worktree; se o worktree for a base ou tiver
+      // node_modules symlink para fora, o npm destrói o destino do link — o
+      // guard falha ANTES de qualquer spawn, com mensagem WORKTREE_VIOLATION.
+      await assertSafeNpmDirectory(worktreePath, { command: buildCommand, extraBasePaths: [context.repoPath] })
 
       // Build
       const { stdout: buildOut, stderr: buildErr } = await execAsync(buildCommand, {

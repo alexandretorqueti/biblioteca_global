@@ -7,6 +7,7 @@ import { promisify } from 'node:util'
 import { gzip as gzipCallback } from 'node:zlib'
 import mysql from 'mysql2/promise'
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
+import { assertSafeNpmDirectory } from '../shared/worktreeGuard.js'
 import { MigrationDryRunError, MigrationDryRunExecutor, MigrationWatermarkError } from '../migrations/MigrationDryRunExecutor.js'
 
 const execAsync = promisify(exec)
@@ -149,6 +150,12 @@ export class TestGateService {
     let stdout = ''
     let stderr = ''
     let exitCode = 0
+    // Guarda anti-violação de worktree (incidente 2026-12-03): buildCommand e
+    // testCommand rodam com cwd no workspace do gate; se for a pasta base ou
+    // tiver node_modules simbólico apontando para fora (ex.: symlink para a
+    // base), o npm do gate destrói o destino. Recusa ANTES do spawn — o erro
+    // tipado propaga como falha do job (nunca silencioso).
+    await assertSafeNpmDirectory(input.workspacePath, { command: `${input.buildCommand} (gate ${input.phase})` })
     try {
       const build = await execAsync(input.buildCommand, { cwd: input.workspacePath, timeout: GATE_BUILD_TIMEOUT_MS, maxBuffer: 20 * 1024 * 1024 })
       stdout += build.stdout
@@ -588,6 +595,9 @@ export class TestGateService {
   }
 
   private async confirmFailures(input: TestGateInput): Promise<TestFailureRecord[]> {
+    // Guarda antes do spawn: se o workspace violar o isolamento, o erro tipado
+    // propaga (o catch abaixo não pode engolir a violação como "sem falhas").
+    await assertSafeNpmDirectory(input.workspacePath, { command: `${input.testCommand} (confirmação de falhas)` })
     try {
       const result = await execAsync(input.testCommand, { cwd: input.workspacePath, timeout: GATE_TEST_TIMEOUT_MS, maxBuffer: 30 * 1024 * 1024 })
       return this.parseFailures(`${result.stdout}\n${result.stderr}`)
