@@ -789,28 +789,42 @@ export class DeployConsumer {
       }
       const deployKind = configuredDeployKind
       if (deployKind !== 'manual') await this.remote.assertReady()
-      try {
-        await this.promote(batch.repoPath, batch.baseBranch, batch.expectedCommit, {
-          projectLayout: batch.projectLayout,
-          gitRemote: batch.gitRemote,
-        })
-        const mergeCommitSha = await this.promotedBaseCommit(batch.repoPath, batch.baseBranch)
-        if (/^[a-f0-9]{7,64}$/i.test(mergeCommitSha)
-          && typeof (this.repository as DeployRepository & { recordBatchMergeCommit?: unknown }).recordBatchMergeCommit === 'function') {
-          await this.repository.recordBatchMergeCommit(batch.batchId, mergeCommitSha)
+      // GF11 (subtarefa 4): lote de bloco (vínculo de funcionalidade + flag ligada
+      // — mesmo predicado do dispatch em `resolveBlockComposeSlug`) promove o merge
+      // ÚNICO M já composto e validado pelo gate do conjunto, SEM segundo merge.
+      // Sem vínculo, flag desligada ou repositório sem o resolvedor (mocks
+      // legados), o `promote` abaixo corre byte a byte como hoje.
+      const blockPromoteSlug = await this.resolveBlockComposeSlug(batch)
+      if (blockPromoteSlug !== null) {
+        const promoted = await this.promoteBlockMerge(batch, message, operationId)
+        // `false` = base avançou desde o compose: o lote foi adiado
+        // (requests → pending, dispatch reagendado com backoff, lock liberado e
+        // worktree removido dentro de `promoteBlockMerge`) — encerra sem deploy.
+        if (!promoted) return
+      } else {
+        try {
+          await this.promote(batch.repoPath, batch.baseBranch, batch.expectedCommit, {
+            projectLayout: batch.projectLayout,
+            gitRemote: batch.gitRemote,
+          })
+          const mergeCommitSha = await this.promotedBaseCommit(batch.repoPath, batch.baseBranch)
+          if (/^[a-f0-9]{7,64}$/i.test(mergeCommitSha)
+            && typeof (this.repository as DeployRepository & { recordBatchMergeCommit?: unknown }).recordBatchMergeCommit === 'function') {
+            await this.repository.recordBatchMergeCommit(batch.batchId, mergeCommitSha)
+          }
+        } catch (error) {
+          // Verificar se é um conflito de merge estruturado
+          const conflictError = error as Error & { isMergeConflict?: boolean; conflictData?: any }
+          if (conflictError.isMergeConflict && conflictError.conflictData) {
+            // Bloquear tarefas do lote com diagnóstico completo de conflito
+            await this.repository.blockBatchForMergeConflict(batch.batchId, conflictError.conflictData, message)
+            // Limpar worktree do lote
+            if (batch.workspacePath) await this.removeComposedWorktree(batch.repoPath, batch.workspacePath)
+            // Não propagar o erro — o bloqueio já foi registrado
+            return
+          }
+          throw error
         }
-      } catch (error) {
-        // Verificar se é um conflito de merge estruturado
-        const conflictError = error as Error & { isMergeConflict?: boolean; conflictData?: any }
-        if (conflictError.isMergeConflict && conflictError.conflictData) {
-          // Bloquear tarefas do lote com diagnóstico completo de conflito
-          await this.repository.blockBatchForMergeConflict(batch.batchId, conflictError.conflictData, message)
-          // Limpar worktree do lote
-          if (batch.workspacePath) await this.removeComposedWorktree(batch.repoPath, batch.workspacePath)
-          // Não propagar o erro — o bloqueio já foi registrado
-          return
-        }
-        throw error
       }
       if (deployKind === 'manual') {
         await this.repository.completeBatch(batch.batchId, true, null, message, batch.deployKind)
@@ -993,6 +1007,181 @@ export class DeployConsumer {
       throw error
     }
     finally { await execFileAsync('git', ['worktree', 'remove', '--force', path], { cwd: repo }).catch(() => undefined) }
+  }
+
+  /**
+   * GF11 (subtarefa 4): resolve o estado atual de `origin/<baseBranch>` pelo
+   * padrão GF6/GF8: fetch melhor esforço (falha de rede nunca interrompe o
+   * lote — o push abaixo continua sendo o árbitro final de fast-forward),
+   * depois FETCH_HEAD, a ref remota rastreada e, em modo degradado, a ref
+   * local. Ilegível em tudo → `''`.
+   */
+  private async resolveOriginBaseCommit(repo: string, baseBranch: string, batchId: string): Promise<string> {
+    await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repo, encoding: 'utf8', timeout: 120_000 })
+      .catch(error => {
+        console.warn(JSON.stringify({
+          event: 'block_promote_fetch_skipped', batchId, baseBranch,
+          detail: error instanceof Error ? error.message : String(error),
+        }))
+      })
+    const rev = async (ref: string): Promise<string> =>
+      execFileAsync('git', ['rev-parse', '--verify', ref], { cwd: repo, encoding: 'utf8' })
+        .then(result => result.stdout.trim())
+        .catch(() => '')
+    const fetched = await rev('FETCH_HEAD')
+    if (/^[a-f0-9]{7,64}$/i.test(fetched)) return fetched
+    const tracked = await rev(`origin/${baseBranch}`)
+    if (/^[a-f0-9]{7,64}$/i.test(tracked)) return tracked
+    const degraded = await rev(baseBranch)
+    if (!/^[a-f0-9]{7,64}$/i.test(degraded)) {
+      console.warn(JSON.stringify({ event: 'block_promote_base_unknown', batchId, baseBranch, detail: 'origin/base ilegível: push valida contra o remoto' }))
+    }
+    return degraded
+  }
+
+  /**
+   * GF11 (subtarefa 4): avança o ref LOCAL da base para M com a mesma segurança
+   * de `syncBaseBranchWithOrigin`: base checkoutada no worktree principal →
+   * `merge --ff-only` (ref e árvore avançam juntos); caso contrário,
+   * `update-ref` apenas quando nenhum outro worktree segura a branch. Falha é
+   * melhor esforço (log estruturado): a verdade é o remote, e o push usa o
+   * HEAD do worktree composto (destacado em M), nunca o ref local.
+   */
+  private async advanceLocalBaseRefToMerge(repo: string, baseBranch: string, mergeCommit: string, batchId: string): Promise<void> {
+    try {
+      const { stdout: headRef } = await execFileAsync('git', ['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: repo, encoding: 'utf8' }).catch(() => ({ stdout: '' }))
+      if (headRef.trim() === baseBranch) {
+        await execFileAsync('git', ['merge', '--ff-only', mergeCommit], { cwd: repo, encoding: 'utf8' })
+        return
+      }
+      const { stdout: worktrees } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' }).catch(() => ({ stdout: '' }))
+      const heldElsewhere = worktrees.split('\n').some(line => line.trim() === `branch refs/heads/${baseBranch}`)
+      if (heldElsewhere) return
+      await execFileAsync('git', ['update-ref', `refs/heads/${baseBranch}`, mergeCommit], { cwd: repo, encoding: 'utf8' })
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'block_promote_local_ref_skipped', batchId, baseBranch,
+        detail: error instanceof Error ? error.message : String(error),
+      }))
+    }
+  }
+
+  /**
+   * GF11 (subtarefa 4): pós-gate do conjunto no caminho de bloco — promove o
+   * merge ÚNICO M à base SEM segundo merge. M existe desde o
+   * `composeBlockBatch` (merge `feat/<slug> → base` com `--no-ff`, exatamente
+   * dois pais: origin/<base> no momento do compose e o tip da feat) e foi
+   * validado pelo gate do conjunto. Rodar `promote` aqui fundiria M na base
+   * outra vez, criando um segundo commit de merge e quebrando o rollback do
+   * bloco por revert único (§8.2 item 4: `git revert -m 1 M`).
+   *
+   * Decisão de serialização (critério de aceite): o deploy de bloco NÃO
+   * adquire o lease de integração da feat
+   * (`project:<slug>:integration:<feat-slug>`, GF5). Quem serializa
+   * promote × bloco é o par: (1) `motor_deploy_lock`, adquirido no passo 1 de
+   * `startPreparedBatch` e liberado só após o start remoto (esta chamada roda
+   * inteira sob ele); (2) a re-checagem de drenagem do pipeline sob o lock
+   * (passo 1.5), que para o pump e devolve trabalho novo ao backlog. Com o
+   * pipeline drenado e o pump parado, nenhuma integração de feat pode correr
+   * em paralelo; o único avanço externo da base (push humano / outra
+   * instância) é capturado pela conferência do primeiro pai abaixo e, como
+   * árbitro final, pelo próprio push — o remote rejeita non-fast-forward. Um
+   * lease de git aqui serializaria contra nada e ainda arriscaria dead-lock
+   * com o promote de tarefa da própria feat.
+   *
+   * Regras:
+   * - `origin/<base>` ainda é o primeiro pai de M → avança o ref local da base
+   *   para M e faz UM push `HEAD:<base>` (M é o único commit de merge do bloco
+   *   na base);
+   * - M já contido em `origin/<base>` (reexecução após crash entre push e
+   *   start) → idempotente: nenhum push, segue para record/start;
+   * - base avançada desde o compose → NENHUM push: `deferBatchForDrain`
+   *   devolve os pedidos a 'pending' (falha o lote e libera o lock na mesma
+   *   transação), `requeueForDeployRetry` reagenda o dispatch com backoff
+   *   30s·2^n (padrão `pipeline_not_drained`) e log estruturado
+   *   `block_promote_stale_base`.
+   *
+   * Devolve `true` quando a base está pronta para o deploy remoto (com
+   * `recordBatchMergeCommit(batchId, M)` gravado para o rollback); `false`
+   * quando o lote foi adiado e o chamador deve encerrar sem deploy.
+   */
+  private async promoteBlockMerge(batch: DeployBatch, message: QueueMessage, operationId: string): Promise<boolean> {
+    const mergeCommit = String(batch.expectedCommit ?? '').trim()
+    if (!/^[a-f0-9]{7,64}$/i.test(mergeCommit)) {
+      throw new Error(`block_promote_invalid_commit: lote do bloco ${batch.batchId} sem merge único válido (expected_commit=${batch.expectedCommit})`)
+    }
+    const { stdout: toplevel } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: batch.repoPath, encoding: 'utf8' })
+    const repo = toplevel.trim()
+    const remoteBase = await this.resolveOriginBaseCommit(repo, batch.baseBranch, batch.batchId)
+    const firstParent = await execFileAsync('git', ['rev-parse', '--verify', `${mergeCommit}^1`], { cwd: repo, encoding: 'utf8' })
+      .then(result => result.stdout.trim()).catch(() => '')
+    if (!/^[a-f0-9]{7,64}$/i.test(firstParent)) {
+      throw new Error(`block_promote_invalid_commit: ${mergeCommit.slice(0, 12)} não resolve primeiro pai (bloco ${batch.batchId})`)
+    }
+
+    let alreadyOnBase = false
+    if (remoteBase && remoteBase !== firstParent) {
+      // A base se moveu desde o compose — ou M já foi publicado (reexecução).
+      // A ancestralidade distingue: M ancestral de origin/<base> → idempotente;
+      // caso contrário, base avançada → adia sem tocar o remote.
+      alreadyOnBase = await execFileAsync('git', ['merge-base', '--is-ancestor', mergeCommit, remoteBase], { cwd: repo })
+        .then(() => true, () => false)
+      if (!alreadyOnBase) {
+        const reason = `block_promote_stale_base: origin/${batch.baseBranch} avançou desde a composição do bloco (primeiro pai ${firstParent.slice(0, 12)}, remoto ${remoteBase.slice(0, 12) || 'ilegível'})`
+        await this.repository.deferBatchForDrain(batch.batchId, reason)
+        if (batch.workspacePath) {
+          await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
+        }
+        await this.repository.requeueForDeployRetry(message, 'block_promote_stale_base')
+        console.log(JSON.stringify({
+          event: 'block_promote_stale_base', batchId: batch.batchId, baseBranch: batch.baseBranch,
+          mergeCommit, expectedFirstParent: firstParent, remoteBase,
+          result: { pushed: false, requeued: true, requestsBackToPending: true },
+        }))
+        await this.log(operationId, 3, 'primitive', 'skipped', message, {
+          primitiveCode: 'promote_block_merge', reasonCode: 'block_promote_stale_base',
+          result: { batchId: batch.batchId, expectedFirstParent: firstParent, remoteBase },
+        })
+        return false
+      }
+    }
+
+    if (!alreadyOnBase) {
+      await this.advanceLocalBaseRefToMerge(repo, batch.baseBranch, mergeCommit, batch.batchId)
+      const pushRemote = batch.projectLayout === 'standalone' ? String(batch.gitRemote ?? '').trim() : 'origin'
+      if (batch.projectLayout === 'standalone' && !pushRemote) throw new Error('Promoção de bloco standalone sem git_remote configurado')
+      // O worktree composto está destacado em M (batch.workspacePath). Se o HEAD
+      // do worktree não bater com M (anomalia), o push vai ao SHA explícito de M
+      // a partir do repositório — nunca a um HEAD inesperado.
+      const workspacePath = batch.workspacePath ?? ''
+      const workspaceHead = workspacePath
+        ? await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspacePath, encoding: 'utf8' })
+          .then(result => result.stdout.trim()).catch(() => '')
+        : ''
+      const fromWorkspace = workspaceHead === mergeCommit
+      const pushCwd = fromWorkspace ? workspacePath : repo
+      const pushSpec = fromWorkspace
+        ? `HEAD:${batch.baseBranch}`
+        : `${mergeCommit}:refs/heads/${batch.baseBranch}`
+      if (pushRemote === 'origin') await this.preflightGithubRemote(pushCwd)
+      await execFileAsync('git', ['push', pushRemote, pushSpec], { cwd: pushCwd, encoding: 'utf8' })
+      console.log(JSON.stringify({
+        event: 'block_promote_merged', batchId: batch.batchId, baseBranch: batch.baseBranch,
+        mergeCommit, pushRemote, fromWorkspace, result: { pushed: true },
+      }))
+    } else {
+      console.log(JSON.stringify({
+        event: 'block_promote_already_on_base', batchId: batch.batchId, baseBranch: batch.baseBranch,
+        mergeCommit, remoteBase, result: { pushed: false, idempotent: true },
+      }))
+    }
+
+    // SHA gravado para o rollback por revert único (§8.2 item 4) — exatamente M,
+    // nunca um segundo merge (legado usa promotedBaseCommit; aqui M é conhecido).
+    if (typeof (this.repository as DeployRepository & { recordBatchMergeCommit?: unknown }).recordBatchMergeCommit === 'function') {
+      await this.repository.recordBatchMergeCommit(batch.batchId, mergeCommit)
+    }
+    return true
   }
 
   private async promotedBaseCommit(repoPath: string, baseBranch: string): Promise<string> {
