@@ -69,5 +69,78 @@ describe('GitVerificationIntegrator', () => {
 
     await expect(new GitVerificationIntegrator(preparer).verifyAndIntegrate(context)).rejects.toThrow('0001_orphan.sql')
   })
+
+  it('integra a faixa base..tip quando a entrega tem mais de um commit (b3633)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'motor-v3-integrator-range-'))
+    const repo = join(root, 'repo')
+    const preparer = new GitWorktreePreparer(join(root, 'worktrees'))
+    await execFileAsync('git', ['init', '-b', 'base-desenvolvimento', repo])
+    await execFileAsync('git', ['config', 'user.email', 'motor@example.test'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.name', 'Motor Test'], { cwd: repo })
+    await writeFile(join(repo, 'README.md'), 'base\n')
+    await execFileAsync('git', ['add', 'README.md'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repo })
+    const workspace = await preparer.prepare({ taskId: 'task-range', subtaskId: 12, repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    // Commit 1 adiciona o arquivo; commit 2 o corrige. O tip sozinho conflita
+    // modify/delete na integração (o arquivo não existe lá) — foi o b3633.
+    await mkdir(join(workspace.path, 'docs'), { recursive: true })
+    await writeFile(join(workspace.path, 'docs/relatorio.md'), 'v1\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: workspace.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'entrega'], { cwd: workspace.path })
+    await writeFile(join(workspace.path, 'docs/relatorio.md'), 'v1\nv2\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: workspace.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'correcao do monitor'], { cwd: workspace.path })
+    const context = {
+      taskId: 'task-range', databaseTaskId: 1, subtaskId: 12, seq: 3, taskTitle: 'T', taskDescription: '', title: 'S', scope: '', acceptanceCriteria: [], deliverables: [],
+      projectSlug: 'p', repoPath: repo, baseBranch: 'base-desenvolvimento', buildCommand: 'true', testCommand: 'true',
+      agentId: 'a', workspacePath: workspace.path, workspaceBranch: workspace.branch, workspaceBaseCommit: workspace.baseCommit,
+    }
+
+    const result = await new GitVerificationIntegrator(preparer).verifyAndIntegrate(context)
+
+    const integration = await preparer.prepareIntegration({ taskId: 'task-range', repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    expect(await readFile(join(integration.path, 'docs/relatorio.md'), 'utf8')).toBe('v1\nv2\n')
+    const { stdout: picks } = await execFileAsync('git', ['rev-list', '--count', `${workspace.baseCommit}..${result.integrationCommitSha}`], { cwd: repo })
+    expect(Number(picks.trim())).toBe(2)
+    // Redelivery é idempotente: nada é reaplicado.
+    const retried = await new GitVerificationIntegrator(preparer).verifyAndIntegrate(context)
+    expect(retried).toEqual(result)
+  })
+
+  it('pula cherry-pick vazio no meio da faixa em vez de bloquear (família b3615)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'motor-v3-integrator-empty-'))
+    const repo = join(root, 'repo')
+    const preparer = new GitWorktreePreparer(join(root, 'worktrees'))
+    await execFileAsync('git', ['init', '-b', 'base-desenvolvimento', repo])
+    await execFileAsync('git', ['config', 'user.email', 'motor@example.test'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.name', 'Motor Test'], { cwd: repo })
+    await writeFile(join(repo, 'README.md'), 'base\n')
+    await execFileAsync('git', ['add', 'README.md'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repo })
+    const workspace = await preparer.prepare({ taskId: 'task-empty', subtaskId: 13, repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    await mkdir(join(workspace.path, 'docs'), { recursive: true })
+    await writeFile(join(workspace.path, 'docs/parcial.md'), 'parte1\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: workspace.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'entrega parte 1'], { cwd: workspace.path })
+    const { stdout: tipA } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspace.path })
+    await writeFile(join(workspace.path, 'docs/parcial.md'), 'parte1\nparte2\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: workspace.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'entrega parte 2'], { cwd: workspace.path })
+    const context = {
+      taskId: 'task-empty', databaseTaskId: 1, subtaskId: 13, seq: 4, taskTitle: 'T', taskDescription: '', title: 'S', scope: '', acceptanceCriteria: [], deliverables: [],
+      projectSlug: 'p', repoPath: repo, baseBranch: 'base-desenvolvimento', buildCommand: 'true', testCommand: 'true',
+      agentId: 'a', workspacePath: workspace.path, workspaceBranch: workspace.branch, workspaceBaseCommit: workspace.baseCommit,
+    }
+
+    // Integração já contém o primeiro commit aplicado por outro caminho: o pick
+    // desse commit fica vazio no meio da faixa e deve ser pulado (b3615).
+    const integration = await preparer.prepareIntegration({ taskId: 'task-empty', repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    await execFileAsync('git', ['cherry-pick', tipA.trim()], { cwd: integration.path })
+
+    const result = await new GitVerificationIntegrator(preparer).verifyAndIntegrate(context)
+
+    expect(await readFile(join(integration.path, 'docs/parcial.md'), 'utf8')).toBe('parte1\nparte2\n')
+    expect(result.integrationCommitSha).toMatch(/^[a-f0-9]{40}$/)
+  })
 })
 // @vitest-environment node
