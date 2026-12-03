@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { appendFile, mkdir, rename as fsRename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { promisify } from 'node:util'
+import type { Pool } from 'mysql2/promise'
 import { CommandPolicyResolver, type CommandPolicyRepository, type OperationLogger, type OperationOutcome, type OperationPhase } from '../commands/index.js'
 import { GitWorktreePreparer, mapHostRepoPathToContainer, type WorktreeCleanupReport } from '../execution/GitWorktreePreparer.js'
 import type { QueueMessage } from '../queue/index.js'
@@ -15,12 +16,27 @@ import { isMigrationIndexOnlyConflict, mergeJournals } from './MigrationJournalM
 import { integrateCommitIntoBase, shouldAttemptIntegration } from './IntegrateOnVerify.js'
 import { resolvePromotionTarget, type PromotionTarget } from '../features/promotion-target.js'
 import { ensureFeatureBranch } from '../features/feature-branch.js'
+import { runFeatureSyncSweep, type FeatureSyncConflictAlert } from '../features/feature-sync-exec.js'
+import { alertFeatureSyncConflict } from '../features/feature-sync-alert.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * GF8: injeção do executor da varredura pós-deploy. `pool` é o mesmo pool do
+ * motor (start.ts); `runSweep` permite espião/substituição em testes sem
+ * monkey-patching do módulo. Ausência de `pool` => varredura pulada com evento
+ * estruturado (o consumidor nunca falha nem chama o git/DB por conta própria).
+ */
+export interface FeatureSweepDeps {
+  pool?: Pool
+  runSweep?: typeof runFeatureSyncSweep
+  /** Override do alerta de conflito (default: alerta real no chat da tarefa; log puro em testes). */
+  onConflict?: (alert: FeatureSyncConflictAlert) => void | Promise<void>
+}
 
 /** Consumidor governado: comandos de deploy -> primitives auditáveis. */
 export class DeployConsumer {
@@ -43,6 +59,8 @@ export class DeployConsumer {
     // de reagendamento quando o script remoto ainda está em execução. Padrão compatível
     // com o ciclo de 5min do reconciliador; pode ser reduzido via env para testes.
     private readonly reconcileRetrySeconds = Number(process.env.MOTOR_DEPLOY_RECONCILE_RETRY_SECONDS || 300),
+    // GF8: deps da varredura pós-deploy (pool do motor + executor injetável).
+    private readonly featureSweep: FeatureSweepDeps = {},
   ) {}
 
   async handle(message: QueueMessage): Promise<void> {
@@ -230,6 +248,10 @@ export class DeployConsumer {
       const taskIds = await this.repository.completeBatch(batchId, success, reason, message)
       if (!success && taskIds.length > 0) await this.routeGovernedFailure(message, 'deploy_failed', 'DEPLOY_FAILED', reason ?? 'Falha no deploy')
       await this.log(operationId, 3, success ? 'completed' : 'failed', success ? 'succeeded' : 'failed', message, { actionCode: 'A32_RECONCILE_DEPLOY_BATCH', primitiveCode: success ? 'complete_deploy_batch_atomic' : 'fail_deploy_batch_atomic', result: { batchId, taskIds, reason, remoteState: remoteResult.state, diagnostic: remoteResult.diagnostic } })
+      // GF8: varredura pós-deploy também no caminho de sucesso confirmado pelo
+      // reconciliador (resultado recebido fora do fluxo de resultado). Isolada:
+      // nunca altera o batch/tarefas já marcadas como deployed.
+      if (success) await this.sweepFeaturesAfterDeploy(batchId, taskIds)
     } else {
       // Estado não-terminal (script ainda em execução: 'active', ou marcador ausente sem
       // timeout): antes a mensagem era descartada em silêncio, deixando o batch órfão até o
@@ -260,6 +282,9 @@ export class DeployConsumer {
     if (success) {
       await this.syncInterruptedIntegrations(batchId)
       await this.cleanupWorktrees(taskIds, operationId, message)
+      // GF8: varredura base→feat das funcionalidades do projeto (D12). Último
+      // passo best-effort: nem ela atrasa a limpeza, nem sua falha a propaga.
+      await this.sweepFeaturesAfterDeploy(batchId, taskIds)
     }
   }
 
@@ -323,6 +348,82 @@ export class DeployConsumer {
       } catch (error) {
         console.error(`[Motor v3] Falha na limpeza de worktrees da tarefa ${taskId}:`, error instanceof Error ? error.message : String(error))
       }
+    }
+  }
+
+  /**
+   * GF8 (hook pós-deploy): varredura base→feat das funcionalidades `em_andamento`
+   * do projeto do lote confirmado (§3 D12 / §6.2). Regras do ponto de integração:
+   * - só roda em SUCESSO confirmado (receiveResult/reconcile); falha de deploy
+   *   jamais chama a varredura;
+   * - projeto resolvido pela mesma fonte do cleanup (`batchProjectForFeatureSync`,
+   *   `deploy_requests.repo_path` + mapeamento container↔host de feature-provision);
+   * - envelopamento total em try/catch: qualquer throw (git, DB, plano) vira o
+   *   evento estruturado `feature_sync_sweep_failed` e NUNCA propaga ao
+   *   consumidor — o deploy disparador permanece `deployed`;
+   * - falha por feature já é isolada dentro do executor (subtarefa 1);
+   * - conflito → alerta real no chat da tarefa (`alertFeatureSyncConflict`,
+   *   subtarefa 3) com eco estruturado; autofix (tarefa de correção/evento de
+   *   catálogo) segue adiado para GF13/GF14.
+   */
+  private async sweepFeaturesAfterDeploy(batchId: string, taskIds: string[]): Promise<void> {
+    let projectSlug: string | null = null
+    try {
+      const pool = this.featureSweep.pool
+      if (!pool) {
+        console.log(JSON.stringify({ event: 'feature_sync_sweep_skipped', batchId, reason: 'pool_indisponivel', taskIds }))
+        return
+      }
+      const project = await this.repository.batchProjectForFeatureSync(batchId)
+      if (!project) {
+        console.log(JSON.stringify({ event: 'feature_sync_sweep_skipped', batchId, reason: 'projeto_nao_resolvido', taskIds }))
+        return
+      }
+      projectSlug = project.projectSlug
+      const runSweep = this.featureSweep.runSweep ?? runFeatureSyncSweep
+      const result = await runSweep(pool, {
+        projectSlug: project.projectSlug,
+        repoPath: project.repoPath,
+        repoPathHost: project.repoPathHost,
+        projectLayout: project.projectLayout,
+      }, {
+        onConflict: this.featureSweep.onConflict ?? (async (alert: FeatureSyncConflictAlert) => {
+          // Eco estruturado permanente (diagnóstico independentemente do chat).
+          console.warn(JSON.stringify({ event: 'feature_sync_conflict', alert: true, batchId, ...alert }))
+          // Alerta real no chat da tarefa de contexto (primeira tarefa do lote;
+          // dedup por funcionalidade+sha da base). alertFeatureSyncConflict nunca
+          // lança: falha de DB fica no log e a varredura/deploy seguem intactos.
+          const taskIdContext = taskIds[0] ?? ''
+          const outcome = await alertFeatureSyncConflict(pool, {
+            funcionalidadeId: alert.funcionalidadeId,
+            slug: alert.slug,
+            projectSlug: alert.projectSlug,
+            branch: alert.branch,
+            arquivos: alert.arquivos,
+            baseSha: alert.baseSha,
+            featSha: alert.featSha,
+            taskIdContext,
+          }, { logger: { warn: (m: string) => console.warn(m) } })
+          if (outcome.status === 'skipped' && !taskIdContext) {
+            console.warn(JSON.stringify({
+              event: 'feature_sync_conflict_alert_skipped', batchId, reason: 'sem_contexto_tarefa',
+              funcionalidadeId: alert.funcionalidadeId, baseSha: alert.baseSha,
+            }))
+          }
+        }),
+      })
+      console.log(JSON.stringify({
+        event: 'feature_sync_sweep_completed', batchId, projectSlug: project.projectSlug,
+        enabled: result.enabled, planned: result.planned,
+        synced: result.synced.length, conflicts: result.conflicts.length, failures: result.failures.length,
+        ...(result.enabled === false ? { skipped: result.skipped } : {}),
+      }))
+    } catch (error) {
+      // Isolamento absoluto do deploy: a varredura falhou, o lote permanece confirmado.
+      console.error(JSON.stringify({
+        event: 'feature_sync_sweep_failed', batchId, projectSlug, taskIds,
+        error: error instanceof Error ? error.message : String(error),
+      }))
     }
   }
 

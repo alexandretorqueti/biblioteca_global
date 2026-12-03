@@ -55,9 +55,14 @@ async function defaultRunGit(args: string[], cwd: string): Promise<string> {
   return stdout
 }
 
-/** Resolve o repo no namespace visível à API, reaproveitando o mapeamento do motor. */
-async function resolveAccessibleRepo(
-  input: EnsureFeatureBranchInput,
+/**
+ * Resolve o repo no namespace visível à API, reaproveitando o mapeamento do motor.
+ * Exportado para a GF8 (`feature-sync-exec.ts`) — mesma resolução de namespace,
+ * sem alteração de comportamento (a função sempre foi independente do resto do
+ * módulo; `ensureFeatureBranch` continua sendo a única consumidora interna).
+ */
+export async function resolveAccessibleRepo(
+  input: Pick<EnsureFeatureBranchInput, 'repoPath' | 'repoPathHost' | 'projectLayout'>,
   runGit: (args: string[], cwd: string) => Promise<string>,
 ): Promise<string> {
   const candidates = [input.repoPath, input.repoPathHost ?? '']
