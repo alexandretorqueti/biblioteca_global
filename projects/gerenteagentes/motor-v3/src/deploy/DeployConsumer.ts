@@ -19,6 +19,7 @@ import { ensureFeatureBranch } from '../features/feature-branch.js'
 import { runFeatureSyncSweep, type FeatureSyncConflictAlert } from '../features/feature-sync-exec.js'
 import { alertFeatureSyncConflict } from '../features/feature-sync-alert.js'
 import { assertSafeNpmDirectory, isWorktreeViolation } from '../shared/worktreeGuard.js'
+import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
@@ -157,17 +158,35 @@ export class DeployConsumer {
     // (operation_id, sequence) e transformaria o skip benigno em retry infinito.
     if (!claimed) return this.log(operationId, 3, 'completed', 'skipped', message, { reasonCode: 'motor_busy_or_no_compatible_pending_batch' })
     try {
-      const composed = await this.composeBatch(
-        claimed.batch.repoPath,
-        claimed.batch.baseBranch,
-        claimed.batch.batchId,
-        claimed.members.map((member, index) => ({
-          requestedCommit: member.requestedCommit,
-          taskId: member.taskId,
-          databaseTaskId: member.databaseTaskId,
-          index,
-        })),
-      )
+      // GF11 (deploy do bloco): lote com vínculo de funcionalidade e flag
+      // MOTOR_FEATURES_ENABLED ligada é composto pelo merge ÚNICO
+      // feat/<slug> → base (--no-ff), nunca por cherry-picks parciais
+      // (integridade do bloco, §5). Sem vínculo, flag desligada ou repositório
+      // sem o resolver (mocks legados), o composeBatch abaixo é chamado byte a
+      // byte como hoje.
+      const blockSlug = await this.resolveBlockComposeSlug(claimed.batch)
+      const composed = blockSlug !== null
+        ? await this.composeBlockBatch(
+            claimed.batch.repoPath,
+            claimed.batch.baseBranch,
+            claimed.batch.batchId,
+            blockSlug,
+            claimed.members.map(member => ({
+              requestedCommit: member.requestedCommit,
+              taskId: member.taskId,
+            })),
+          )
+        : await this.composeBatch(
+            claimed.batch.repoPath,
+            claimed.batch.baseBranch,
+            claimed.batch.batchId,
+            claimed.members.map((member, index) => ({
+              requestedCommit: member.requestedCommit,
+              taskId: member.taskId,
+              databaseTaskId: member.databaseTaskId,
+              index,
+            })),
+          )
       // --- Governança de conflito entre membros do batch (Subtarefa 1) ---
       // Se algum membro teve conflito real de cherry-pick, isolar esse membro
       // (request volta a pending, bloqueio deploy_member_conflict, análise
@@ -1081,6 +1100,19 @@ export class DeployConsumer {
   }
 
   /**
+   * GF11 (subtarefa 3): batch → slug da funcionalidade do bloco quando o deploy
+   * deve ser composto pelo merge único `feat→base`. Defensivo contra repositórios
+   * legados (mocks sem o resolvedor) e contra flag desligada: devolve `null` e o
+   * dispatch usa o composeBatch de sempre, byte a byte como hoje.
+   */
+  private async resolveBlockComposeSlug(batch: DeployBatch): Promise<string | null> {
+    if (batch.funcionalidadeId == null) return null
+    const resolver = (this.repository as DeployRepository & { blockComposeFeatureSlug?: unknown }).blockComposeFeatureSlug
+    if (typeof resolver !== 'function') return null
+    return this.repository.blockComposeFeatureSlug(batch.funcionalidadeId)
+  }
+
+  /**
    * Compõe patches das integrações pendentes sobre a branch-base em worktree
    * exclusivo do lote. Quando recebe membros com metadados (taskId, index),
    * isola conflitos reais por membro: o cherry-pick do commit conflitante é
@@ -1247,6 +1279,136 @@ export class DeployConsumer {
       }
       const { stdout: composed } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })
       return { path, commit: composed.trim(), conflicts }
+    } catch (error) {
+      await this.removeComposedWorktree(repo, path)
+      throw error
+    }
+  }
+
+  /**
+   * GF11 (subtarefa 3): composição de lote de bloco pelo merge ÚNICO
+   * `feat/<slug> → base` (`--no-ff`), em vez de cherry-picks. Integridade do
+   * bloco (§5): nunca divide — ou o bloco inteiro mergeia, ou o lote falha
+   * fail-closed sem tocar a base.
+   *
+   * Fluxo:
+   * 1. Fonte do merge pelo padrão GF6/GF8: fetch best-effort de
+   *    `origin feat/<slug>` → FETCH_HEAD; sem origin, degrada para a ref local
+   *    `feat/<slug>` (nenhuma exceção no modo degradado).
+   * 2. Contenção de cada `requested_commit` membro na feat
+   *    (`git merge-base --is-ancestor`). Ausência → evento estruturado
+   *    `block_batch_missing_commit` + recusa do lote ANTES de qualquer
+   *    worktree/merge: a base não é tocada.
+   * 3. Sync origin/base (padrão `syncBaseBranchWithOrigin`) e worktree
+   *    destacado na base.
+   * 4. `git merge --no-ff <feat>` resultando em UM merge commit M. Conflito →
+   *    `merge --abort`, worktree removido, evento estruturado
+   *    `block_batch_merge_conflict`; NUNCA isola membro (bloco não se divide).
+   * 5. `npm ci` no worktree (workspace do gate) — mesma mecânica do composeBatch.
+   *
+   * Retorna o mesmo shape do composeBatch (`conflicts` sempre vazio: conflito de
+   * bloco falha fechado, não isola). `setBatchPrepared(expected_commit=M,
+   * workspace=M)`, enqueue do gate do conjunto com a união deduplicada de
+   * comandos e o restante do pipeline permanecem no dispatch, intactos.
+   */
+  private async composeBlockBatch(
+    repoPath: string,
+    baseBranch: string,
+    batchId: string,
+    slug: string,
+    members: Array<{ requestedCommit: string; taskId: string }>,
+  ): Promise<{ path: string; commit: string; conflicts: MemberConflictResult[] }> {
+    // Slug inválido nunca toca o git (whitelist da GF4 — mesma da linhagem GF6).
+    const featureSlug = normalizeFeatureSlug(slug, 'funcionalidade.slug')
+    const branchRef = `feat/${featureSlug}`
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: repoPath, encoding: 'utf8' })
+    const repo = stdout.trim()
+    const path = `${repo}/.motor-v3-deploy-${batchId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+
+    // 1. Fonte do merge: origin/feat/<slug> quando disponível; senão, ref local
+    //    (degradação GF6/GF8 — fetch melhor esforço, nunca bloqueia).
+    await execFileAsync('git', ['fetch', '--quiet', 'origin', branchRef], { cwd: repo, encoding: 'utf8', timeout: 120_000 })
+      .catch(error => {
+        console.warn(JSON.stringify({
+          event: 'block_batch_feat_fetch_skipped', batchId, branchRef,
+          detail: error instanceof Error ? error.message : String(error),
+        }))
+      })
+    const originSha = await execFileAsync('git', ['rev-parse', '--verify', 'FETCH_HEAD'], { cwd: repo, encoding: 'utf8' })
+      .then(result => result.stdout.trim()).catch(() => '')
+    const localSha = await execFileAsync('git', ['rev-parse', '--verify', branchRef], { cwd: repo, encoding: 'utf8' })
+      .then(result => result.stdout.trim()).catch(() => '')
+    const featSha = /^[a-f0-9]{7,64}$/i.test(originSha) ? originSha : (/^[a-f0-9]{7,64}$/i.test(localSha) ? localSha : '')
+    const featSource = featSha && featSha === originSha ? 'origin' : 'local'
+    if (!featSha) {
+      console.error(JSON.stringify({ event: 'block_batch_feature_missing', batchId, branchRef, detail: 'feat/<slug> não resolve nem em origin nem em ref local' }))
+      throw new Error(`block_batch_feature_missing: ${branchRef} não encontrada para o lote do bloco ${batchId}`)
+    }
+
+    // 2. Contenção (fail-closed ANTES de worktree/merge): todo requested_commit
+    //    do lote precisa estar na feat. Ausência = bloco inconsistente: recusa
+    //    estruturada, sem tocar a base, sem isolar ninguém.
+    const missing: Array<{ taskId: string; commit: string }> = []
+    for (const member of members) {
+      if (!/^[a-f0-9]{7,64}$/i.test(member.requestedCommit)) throw new Error(`Commit de integração inválido: ${member.requestedCommit}`)
+      const contained = await execFileAsync('git', ['merge-base', '--is-ancestor', member.requestedCommit, featSha], { cwd: repo }).then(() => true, () => false)
+      if (!contained) missing.push({ taskId: member.taskId, commit: member.requestedCommit })
+    }
+    if (missing.length > 0) {
+      console.error(JSON.stringify({ event: 'block_batch_missing_commit', batchId, branchRef, featSha, missing }))
+      for (const entry of missing) {
+        await this.recordEvent(entry.taskId, 'block_batch_missing_commit', { batchId, commit: entry.commit, branchRef })
+      }
+      throw new Error(`block_batch_missing_commit: ${missing.length} membro(s) do bloco sem requested_commit em ${branchRef}: ${missing.map(entry => `${entry.taskId}@${entry.commit.slice(0, 12)}`).join(', ')}`)
+    }
+
+    try {
+      // 3. Base sincronizada com origin (padrão incidente b3585) e worktree
+      //    destacado na base — o merge nunca acontece no checkout principal.
+      await this.syncBaseBranchWithOrigin(repo, baseBranch)
+      await execFileAsync('git', ['worktree', 'add', '--detach', path, baseBranch], { cwd: repo })
+
+      // 4. UM merge --no-ff para o bloco inteiro. Conflito nunca é isolamento de
+      //    membro: aborta limpo, emite evento estruturado e falha o lote.
+      await this.operationState.recover(path)
+      try {
+        await execFileAsync('git', [
+          'merge', '--no-ff', '-m', `motor-v3: deploy do bloco ${branchRef} (batch ${batchId})`, featSha,
+        ], { cwd: path, encoding: 'utf8' })
+      } catch (mergeError) {
+        let conflictFiles: string[] = []
+        try {
+          const { stdout: diffOutput } = await execFileAsync('git', ['diff', '--name-only', '--diff-filter=U'], { cwd: path, encoding: 'utf8' })
+          conflictFiles = diffOutput.split('\n').map(file => file.trim()).filter(Boolean)
+        } catch { /* best-effort */ }
+        await execFileAsync('git', ['merge', '--abort'], { cwd: path }).catch(() => this.operationState.recover(path))
+        const detail = mergeError instanceof Error ? mergeError.message : String(mergeError)
+        console.error(JSON.stringify({ event: 'block_batch_merge_conflict', batchId, branchRef, featSha, conflictFiles, detail: detail.slice(0, 500) }))
+        for (const member of members) {
+          await this.recordEvent(member.taskId, 'block_batch_merge_conflict', { batchId, branchRef, conflictFiles })
+        }
+        throw new Error(`block_batch_merge_conflict: merge --no-ff ${branchRef} → ${baseBranch} conflita em ${conflictFiles.length} arquivo(s): ${conflictFiles.slice(0, 10).join(', ') || 'indeterminado'}`)
+      }
+
+      const { stdout: merged } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })
+      const mergeCommit = merged.trim()
+      if (!/^[a-f0-9]{7,64}$/i.test(mergeCommit)) throw new Error('Commit de merge do bloco inválido')
+
+      // 5. Workspace do gate precisa de dependências — mesma mecânica (e a mesma
+      //    guarda anti-violação de worktree) do composeBatch.
+      await assertSafeNpmDirectory(path, { command: 'npm ci (composição do bloco de deploy)', extraBasePaths: [repo] })
+      await execFileAsync('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], { cwd: path })
+      const motorV3Path = `${path}/projects/gerenteagentes/motor-v3`
+      try {
+        await execFileAsync('test', ['-d', motorV3Path])
+        await assertSafeNpmDirectory(motorV3Path, { command: 'npm ci (motor-v3 no bloco de deploy)', extraBasePaths: [repo] })
+        await execFileAsync('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], { cwd: motorV3Path })
+      } catch (error) {
+        // Violação de worktree NUNCA é tolerada como "projeto sem motor-v3".
+        if (isWorktreeViolation(error)) throw error
+      }
+      console.log(JSON.stringify({ event: 'block_batch_composed', batchId, branchRef, featSource, mergeCommit, memberCount: members.length }))
+      return { path, commit: mergeCommit, conflicts: [] }
     } catch (error) {
       await this.removeComposedWorktree(repo, path)
       throw error

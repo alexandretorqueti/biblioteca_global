@@ -10,6 +10,7 @@ import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import { evaluateBlockDrain, type BlockDrainDecision } from './DeployDrainPolicy.js'
 import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
 import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
+import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { resolveBaseHeadForDeploy } from '../features/feature-sync-exec.js'
 
 export interface DeployTaskContext {
@@ -163,6 +164,32 @@ export class DeployRepository {
   private async featuresEnabled(): Promise<boolean> {
     try { return Boolean(await this.flagResolver(MOTOR_FEATURES_ENABLED_FLAG)) }
     catch { return false }
+  }
+
+  /**
+   * GF11 (subtarefa 3 — deploy do bloco): decide se o lote deve ser composto
+   * pelo merge único `feat/<slug> → base` (`composeBlockBatch`, no
+   * `DeployConsumer`) ou pelo composeBatch oportunista de sempre.
+   *
+   * - Lote sem vínculo (`funcionalidade_id` NULL) → `null`: fluxo atual byte
+   *   a byte (lote avulso continua usando cherry-picks).
+   * - `MOTOR_FEATURES_ENABLED` desligada/ilegível → `null`: mesmo default
+   *   seguro da retenção GF10 (a flag governante manda no dispatch também).
+   * - Flag ligada + vínculo presente → devolve o slug validado pela whitelist
+   *   da GF4 (`normalizeFeatureSlug`). Registro ausente (vínculo corrompido)
+   *   LANÇA: fail-closed — sem a feat resolvida o bloco não pode ser
+   *   cherry-picado na base aos pedaços (integridade do bloco, §5).
+   */
+  async blockComposeFeatureSlug(funcionalidadeId: number | null | undefined): Promise<string | null> {
+    if (funcionalidadeId == null) return null
+    if (!(await this.featuresEnabled())) return null
+    const [rows] = await this.pool.query<Array<RowDataPacket & { slug: string | null }>>(
+      `SELECT slug FROM funcionalidades WHERE id=? LIMIT 1`, [funcionalidadeId])
+    const slug = rows[0]?.slug
+    if (!slug) {
+      throw new Error(`block_batch_feature_missing: funcionalidade ${funcionalidadeId} vinculada ao lote sem registro em funcionalidades (flag ligada: bloco nunca degrada para cherry-pick)`)
+    }
+    return normalizeFeatureSlug(slug, 'funcionalidade.slug')
   }
 
   async getEligibleTask(taskId: string): Promise<Omit<DeployTaskContext, 'integrationPath' | 'integrationBranch' | 'integrationCommit'> | null> {
