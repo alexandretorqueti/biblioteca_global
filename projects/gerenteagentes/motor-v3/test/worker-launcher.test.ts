@@ -100,6 +100,75 @@ describe('WorkerLauncher', () => {
     expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
   })
 
+  // Regressão b3631/b3634: re-run após entrega externa commitada que virou a base do workspace.
+  const makeDeliveredWorkspace = (subject: string) => {
+    const repo = mkdtempSync(`${tmpdir()}/motor-delivered-base-`)
+    execFileSync('git', ['init'], { cwd: repo })
+    writeFileSync(`${repo}/entrega.txt`, 'conteúdo da subtarefa\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-m', subject], { cwd: repo })
+    return { repo, commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo }).toString().trim() }
+  }
+
+  it('aceita ::DONE:: sem diff na recuperação quando a base já é a entrega commitada da subtarefa (regressão b3634)', async () => {
+    const { repo, commit } = makeDeliveredWorkspace('motor-v3: tarefa setup-x, subtarefa 1 — estrutura mínima')
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-x-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Re-run confirmou a entrega existente ::DONE::')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('aceita ::DONE:: sem diff no fluxo normal quando a base já é a entrega da subtarefa', async () => {
+    const { repo, commit } = makeDeliveredWorkspace('motor-v3: tarefa setup-x, subtarefa 1 — estrutura mínima')
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-x-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Tudo já estava entregue ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Reexecutar a subtarefa 1')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true })
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém a falha de conclusão sem diff quando a base não é uma entrega do motor (gate intacto)', async () => {
+    const { repo, commit } = makeDeliveredWorkspace('ajuste avulso sem convenção de entrega')
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-x-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
   it('envia o contexto longo antes do header e aguarda somente após o header', async () => {
     mocks.createSession.handler.mockResolvedValue({ success: true })
     mocks.sendMessage.handler.mockResolvedValue({ success: true })
