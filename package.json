@@ -24,6 +24,8 @@
     "db:migrate:gerenteagentes": "drizzle-kit migrate --config projects/gerenteagentes/drizzle.config.ts",
     "db:generate:vitrine": "drizzle-kit generate --config projects/vitrine-ia-loja-de-atendentes-virtuais/drizzle.config.ts",
     "db:migrate:vitrine": "drizzle-kit migrate --config projects/vitrine-ia-loja-de-atendentes-virtuais/drizzle.config.ts",
+    "db:generate:marketingglobal": "drizzle-kit generate --config projects/marketingglobal/drizzle.config.ts",
+    "db:migrate:marketingglobal": "drizzle-kit migrate --config projects/marketingglobal/drizzle.config.ts",
     "db:bootstrap:gerenteagentes": "tsx projects/gerenteagentes/src/scripts/prompt-defaults.ts",
     "prompts:bootstrap": "tsx projects/gerenteagentes/src/scripts/prompt-defaults.ts",
     "prompts:export-defaults": "tsx projects/gerenteagentes/src/scripts/prompt-defaults.ts --export"
