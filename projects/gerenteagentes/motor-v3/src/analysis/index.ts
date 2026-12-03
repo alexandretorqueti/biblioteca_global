@@ -4,6 +4,13 @@ export { parseAnalystReply, type AnalysisOutcome, type PlanCoverage, type Planne
 export { ManagedAnalysisPromptResolver, type ResolvedAnalysisPrompt } from './ManagedAnalysisPromptResolver.js'
 export { ContractArtifactStore, type ContractArtifact, type ContractArtifactInput } from './ContractArtifactStore.js'
 export {
+  buildFeatureContextBlock,
+  type FeaturePromptContext,
+  type FeatureSiblingTask,
+  type FeatureContextBlockOptions,
+} from './FeatureContextPrompt.js'
+export { loadFeatureContextData, type FeatureContextData } from './FeatureContextData.js'
+export {
   splitAnalysisDescription,
   buildAnalysisContextMessage,
   buildAnalysisDescriptionReference,

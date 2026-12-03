@@ -2,6 +2,8 @@ import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { TaskSnapshot } from '../coordinator/TaskCoordinator.js'
 import { ContractArtifactStore } from './ContractArtifactStore.js'
 import type { ConsoleHttpApi } from './ConsoleHttpApi.js'
+import { buildFeatureContextBlock } from './FeatureContextPrompt.js'
+import { loadFeatureContextData } from './FeatureContextData.js'
 
 export interface ResolvedAnalysisPrompt {
   text: string
@@ -49,6 +51,12 @@ export class ManagedAnalysisPromptResolver {
         ? `Mensagem do usuário: ${String(chat.texto)}`
         : `[${String(chat.role)}] ${String(chat.texto)}`)
       .join('\n')
+    // GF16: contexto da funcionalidade vinculada (null = fluxo atual, sem
+    // nenhuma query além do lookup e sem qualquer alteração no texto).
+    const featureData = await loadFeatureContextData(this.pool, task.taskId)
+    const featureBlock = buildFeatureContextBlock(featureData?.feature ?? null, featureData?.irmas ?? [], {
+      currentTaskExternalId: task.taskId,
+    })
     const instructions = String(row.instrucoes ?? '').trim()
     const schema = jsonValue(row.schema_json)
     const example = jsonValue(row.exemplo_json)
@@ -75,10 +83,16 @@ export class ManagedAnalysisPromptResolver {
       '**TIPOTAREFA**': task.taskType,
       '**HISTORICOCLARIFICACAO**': clarificationHistory || 'Sem esclarecimentos anteriores.',
       '**CONTRATOSAIDA**': contractText,
+      '**CONTEXTOFUNCIONALIDADE**': featureBlock ?? '',
     })
     const promptWithContract = contractText && !String(row.texto).includes('**CONTRATOSAIDA**')
       ? `${text}\n\nCONTRATO DE SAÍDA OBRIGATÓRIO:\n${contractText}` : text
-    const finalText = context ? `${promptWithContract}\n\n${context.confirmation}` : promptWithContract
+    // GF16: sem marcador no template, o bloco entra logo antes da confirmação
+    // de contexto (ou no fim, quando não há confirmação). Sem feature, o texto
+    // permanece byte-idêntico ao comportamento anterior.
+    const promptWithFeature = featureBlock != null && !String(row.texto).includes('**CONTEXTOFUNCIONALIDADE**')
+      ? `${promptWithContract}\n\n${featureBlock}` : promptWithContract
+    const finalText = context ? `${promptWithFeature}\n\n${context.confirmation}` : promptWithFeature
     const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT INTO prompts_execucoes
          (prompt_id, versao_id, contrato_versao_id, chave, tarefa_id, fallback_usado, created_at)
@@ -87,7 +101,7 @@ export class ManagedAnalysisPromptResolver {
     )
     await this.pool.query(
       'UPDATE prompts_execucoes SET prompt_final = ?, composicao_json = ? WHERE id = ?',
-      [finalText, JSON.stringify({ executionId, taskId: task.taskId, key, ...(artifact ? { contractArtifact: artifact } : {}), ...(context ? { taskContext: { chunks: context.chunkCount, descriptionLength: context.descriptionLength } } : {}) }), result.insertId],
+      [finalText, JSON.stringify({ executionId, taskId: task.taskId, key, ...(artifact ? { contractArtifact: artifact } : {}), ...(context ? { taskContext: { chunks: context.chunkCount, descriptionLength: context.descriptionLength } } : {}), ...(featureData ? { featureContext: { funcionalidadeId: featureData.funcionalidadeId, syncState: featureData.feature.syncState, sha: featureData.feature.lastSyncedBaseSha } } : {}) }), result.insertId],
     )
     return { text: finalText, contractText, contractSchema: schema, executionId: result.insertId }
   }
