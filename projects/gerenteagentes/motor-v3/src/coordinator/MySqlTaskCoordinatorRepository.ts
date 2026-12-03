@@ -111,7 +111,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         (SELECT CASE
            WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status = 'succeeded') THEN 'succeeded'
            WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status = 'failed') THEN 'failed'
-           WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status IN ('pending','running')) THEN 'pending'
+           WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status IN ('pending','running','aguardando_bloco')) THEN 'pending'
            ELSE NULL
          END) AS dependency_deploy_status
       FROM tarefas t
@@ -133,7 +133,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
              (SELECT CASE
                 WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status = 'succeeded') THEN 'succeeded'
                 WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status = 'failed') THEN 'failed'
-                WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status IN ('pending','running')) THEN 'pending'
+                WHEN EXISTS(SELECT 1 FROM deploy_requests dr WHERE dr.tarefa_id = dep.id AND dr.status IN ('pending','running','aguardando_bloco')) THEN 'pending'
                 ELSE NULL
               END) AS dependency_deploy_status
         FROM tarefa_dependencias td

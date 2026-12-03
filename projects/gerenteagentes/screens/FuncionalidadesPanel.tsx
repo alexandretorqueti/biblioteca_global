@@ -17,7 +17,9 @@
  *  - Toggle: `POST /gerenteagentes/funcionalidades/:id/toggle-deploy-autorizado`
  *    (body omitido — o backend usa o usuário do token). O estado exibido passa a
  *    ser o retornado pela API, incluindo autorizadoPor/autorizadoEm. Nenhuma
- *    pré-validação no front: a retenção de pré-condições é a GF10.
+ *    pré-validação no front: desde a GF10 o backend valida as pré-condições do
+ *    bloco ao autorizar e recusa com 400 (motivos canônicos legíveis), que
+ *    aparece inline aqui; revogar nunca é bloqueado.
  *  - Vínculo: `POST /gerenteagentes/funcionalidades/:id/tarefas/:taskId/vincular`
  *    com tarefas da prop `tasks` (id + título + status; já vinculadas à mesma
  *    funcionalidade ficam ocultas). Sucesso dispara `onTaskLinked(taskId,

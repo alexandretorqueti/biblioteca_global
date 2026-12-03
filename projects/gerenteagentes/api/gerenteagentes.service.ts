@@ -67,6 +67,13 @@ import type { PromptPart } from '../src/prompts/PromptComposition';
 import { ProvisionService } from '../../../apps/api/src/modules/provision/provision.service';
 import { RealtimeService } from '../../../apps/api/src/modules/realtime/realtime.service';
 import { GitInspectorService } from './git-inspector.service';
+import {
+  MOTOR_FEATURES_ENABLED_FLAG,
+  avaliarAutorizacaoBloco,
+  montarMensagemRecusaAutorizacao,
+  parseFlagMotor,
+  type MotivoRecusaAutorizacao,
+} from './deploy-bloco-motivos';
 import { ensureMotorConfigPadrao } from './projeto-motor-config-defaults';
 import { RealtimeMutationBoundaryService, REALTIME_TENANT_PROJECT_ID } from './realtime-mutation-boundary.service';
 import {
@@ -5171,12 +5178,18 @@ export class GerenteAgentesService {
   //
   // Escopo GF2: create/list/get/update + vincularTarefa + toggleDeployAutorizado.
   //
-  // ⚠️ Pendências explícitas (fora do escopo da GF2 — ver GF3/GF10/GF13 do doc):
-  //  - TODO(GF10): toggleDeployAutorizado NÃO valida pré-condições de deploy
-  //    (todas as tarefas completed/verified, sync_state='ok',
-  //    last_synced_base_sha == HEAD da base). A flag é gravada/devolvida sem
-  //    verificação — a retenção do bloco e a recusa com motivo entram na GF10
-  //    (DeployDrainPolicy). Comportamento intencional desta fase.
+  // ✅ GF10 (subtarefa 4): toggleDeployAutorizado VALIDAR ao autorizar quando
+  //    MOTOR_FEATURES_ENABLED estiver ligada (motor_configuracoes; desligada /
+  //    ilegível = comportamento GF2 anterior intocado). Pré-condições espelhadas
+  //    da política do motor (api/deploy-bloco-motivos.ts): todas as tarefas do
+  //    bloco 'completed'/'verified' (irmãs 'cancelled' excluídas), sync_state=
+  //    'ok' e last_synced_base_sha == HEAD atual da base (git com a mesma
+  //    semântica origin→local da varredura GF8). Falha → 400 listando os
+  //    motivos canônicos, sem gravar nada; git indisponível → 400
+  //    'base_head_indisponivel' (fail-closed — a retenção `aguardando_bloco`
+  //    do motor é a guarda final). Revogação nunca valida.
+  //
+  // ⚠️ Pendências explícitas (fora do escopo da GF2 — ver GF3/GF13 do doc):
   //  - TODO(GF3): a regra D10 (criação de funcionalidade e vínculo de tarefas
   //    exclusivos do Alexandre) ainda não é aplicada aqui — os métodos públicos
   //    não validam o ator. A UI do Mapa de agentes (GF3) é quem restringe a
@@ -5395,10 +5408,11 @@ export class GerenteAgentesService {
    * autorizado_por/autorizado_em; ao revogar, preserva o último autor (auditoria
    * do último estado autorizado).
    *
-   * ⚠️ SEM validação de pré-condições — comportamento explícito e intencional da
-   * GF2 (ver TODO(GF10) no topo da seção): a retenção do bloco e a recusa com
-   * motivo (tasks completed/verified, sync_state='ok', sha sincronizado) entram
-   * na GF10 (DeployDrainPolicy).
+   * GF10 (subtarefa 4): ao AUTORIZAR com MOTOR_FEATURES_ENABLED ligada, valida
+   * as pré-condições do bloco (espelho fiel da política do motor em
+   * `api/deploy-bloco-motivos.ts`) e recusa com 400 listando os motivos
+   * canônicos, sem gravar nada. Ao REVOGAR, nunca valida (o humano sempre pode
+   * desautorizar). Flag desligada/ilegível = comportamento GF2 intocado.
    */
   async toggleDeployAutorizado(
     _projeto: ProjetoResumo,
@@ -5414,6 +5428,15 @@ export class GerenteAgentesService {
     if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
 
     const novoValor = !funcionalidade.deployAutorizado;
+
+    // Retenção do bloco na autorização (GF10): revogação nunca valida.
+    if (novoValor && (await this.motorFeaturesEnabled(db))) {
+      const motivos = await this.avaliarPrecondicoesAutorizacaoBloco(db, funcionalidade);
+      if (motivos.length > 0) {
+        throw new BadRequestException(montarMensagemRecusaAutorizacao(motivos));
+      }
+    }
+
     const atualizacao: Record<string, unknown> = {
       deployAutorizado: novoValor,
       updatedAt: new Date(),
@@ -5430,5 +5453,117 @@ export class GerenteAgentesService {
       .where(eq(funcionalidades.id, id))
       .limit(1);
     return atualizada;
+  }
+
+  /**
+   * Estado de `MOTOR_FEATURES_ENABLED` lido de `motor_configuracoes` via
+   * dbDoMotor. Espelho do resolver do motor (`createGovernanceFlagResolver` /
+   * `DeployRepository.featuresEnabled`): falha de leitura, chave ausente ou
+   * valor inválido = desligada (default seguro — fluxo GF2 anterior).
+   */
+  private async motorFeaturesEnabled(db: any): Promise<boolean> {
+    try {
+      const [row] = await db
+        .select({ valor: motorConfiguracoes.valor })
+        .from(motorConfiguracoes)
+        .where(eq(motorConfiguracoes.chave, MOTOR_FEATURES_ENABLED_FLAG))
+        .limit(1);
+      return parseFlagMotor(row?.valor);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Motivos canônicos de recusa da autorização do bloco (vazio = pode
+   * autorizar). Não grava nada. Consulta puramente leitura: tarefas do bloco +
+   * fatos de runtime (LEFT JOIN — tarefa sem fato = não-terminal) e HEAD atual
+   * da base via projeto_motor_config do projeto da funcionalidade.
+   */
+  private async avaliarPrecondicoesAutorizacaoBloco(
+    db: any,
+    funcionalidade: typeof funcionalidades.$inferSelect,
+  ): Promise<MotivoRecusaAutorizacao[]> {
+    const linhas = await db
+      .select({ terminalStatus: taskRuntimeFacts.terminalStatus })
+      .from(tarefas)
+      .leftJoin(taskRuntimeFacts, eq(taskRuntimeFacts.tarefaId, tarefas.id))
+      .where(eq(tarefas.funcionalidadeId, funcionalidade.id));
+    const baseHead = await this.headAtualDaBaseFuncionalidade(db, funcionalidade);
+    const decisao = avaliarAutorizacaoBloco({
+      funcionalidade: {
+        status: funcionalidade.status,
+        syncState: funcionalidade.syncState,
+        lastSyncedBaseSha: funcionalidade.lastSyncedBaseSha ?? null,
+      },
+      tarefas: (linhas as Array<{ terminalStatus: string | null }>).map((linha) => ({
+        terminalStatus: linha.terminalStatus ?? null,
+      })),
+      baseHead,
+    });
+    return decisao.motivos;
+  }
+
+  /**
+   * HEAD atual da base da funcionalidade com a MESMA semântica origin→local da
+   * varredura GF8 (`resolveBaseHead` em motor-v3/src/features/feature-sync-exec.ts,
+   * que o motor usa no `resolveBaseHeadForDeploy`): fetch best-effort de
+   * `origin/<base>` → `rev-parse --verify origin/<base>` → fallback ref local.
+   * repo_path vem de `projeto_motor_config` (projetos_captados.slug =
+   * projectSlug da funcionalidade) resolvido com o mapeamento host↔container
+   * já usado no serviço (`resolverRepoRootESubdir`). Qualquer falha (projeto
+   * sem config, repo inacessível, git ausente) → NULL — a recusa vira
+   * `base_head_indisponivel` (fail-closed), nunca autorização às cegas.
+   */
+  private async headAtualDaBaseFuncionalidade(
+    db: any,
+    funcionalidade: typeof funcionalidades.$inferSelect,
+  ): Promise<string | null> {
+    const asSha = (raw: string): string | null => {
+      const value = String(raw ?? '').trim();
+      // Mesma SHA_RE da varredura (feature-sync-exec.ts).
+      return /^[a-f0-9]{7,64}$/i.test(value) ? value : null;
+    };
+    try {
+      const [managedProject] = await db
+        .select({ id: projetosCaptados.id })
+        .from(projetosCaptados)
+        .where(eq(projetosCaptados.slug, funcionalidade.projectSlug))
+        .limit(1);
+      if (!managedProject) return null;
+      const [config] = await db
+        .select({ repoPath: projetoMotorConfig.repoPath })
+        .from(projetoMotorConfig)
+        .where(eq(projetoMotorConfig.projetoId, managedProject.id))
+        .limit(1);
+      if (!config?.repoPath) return null;
+      const { repoRoot } = await this.resolverRepoRootESubdir(config.repoPath);
+
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const execFileAsync = promisify(execFile);
+      const runGit = async (args: string[]): Promise<string> => {
+        const { stdout } = await execFileAsync('git', args, {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          timeout: 120_000,
+        });
+        return stdout;
+      };
+      const baseBranch = (funcionalidade.baseBranch || 'base-desenvolvimento').trim();
+      try {
+        // Fetch é melhor esforço (sem rede/remote degradado): cai na ref local.
+        await runGit(['fetch', '--quiet', 'origin', baseBranch]);
+      } catch {
+        /* intencional — mesmo comportamento do sweep */
+      }
+      const viaRemote = asSha(
+        await runGit(['rev-parse', '--verify', `origin/${baseBranch}`]).catch(() => ''),
+      );
+      if (viaRemote) return viaRemote;
+      return asSha(await runGit(['rev-parse', '--verify', baseBranch]).catch(() => ''));
+    } catch {
+      return null;
+    }
   }
 }
