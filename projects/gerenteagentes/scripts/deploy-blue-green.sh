@@ -67,6 +67,29 @@ wait_http_200() {
   return 1
 }
 
+materialize_host_node_modules() {
+  # Incidente 2026-12-03: um npm ci interrompido esvaziou o node_modules do
+  # checkout do host (06:11 UTC). O entrypoint da API roda 'npm run db:migrate'
+  # em modo bind-mount e ficou sem drizzle-kit -> crash loop do container novo.
+  # Quando o diretório está ausente/vazio, materializa /app/node_modules da
+  # imagem da nova stack usando o mesmo padrão do dist do motor
+  # (docker create + docker cp | tar --no-same-owner -xf -). Preservando o
+  # conteúdo existente quando saudável, o script não sobrescreve nada.
+  local image="$1" target="$2" n
+  if [ -d node_modules ] && [ -n "$(ls -A node_modules 2>/dev/null)" ]; then
+    n=$(find node_modules -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+    echo "[deploy-blue-green] node_modules do host ja presente ($n itens); preservando"
+    return 0
+  fi
+  local nm_container="biblioteca-global-node-modules-$$"
+  docker create --name "$nm_container" "$image" >/dev/null
+  mkdir -p node_modules
+  docker cp "$nm_container:/app/node_modules/." - \
+    | tar --no-same-owner -xf - -C node_modules
+  docker rm "$nm_container" >/dev/null
+  echo "[deploy-blue-green] node_modules do host materializado a partir da imagem $target"
+}
+
 slot_values() {
   case "$1" in
     blue)
@@ -375,6 +398,10 @@ for motor in motor-v3; do
 done
 docker rm "$MOTOR_DIST_CONTAINER" >/dev/null
 echo "[deploy-blue-green] dist do motor v3 materializado a partir da imagem $target"
+
+# Mesma lógica de bind-mount para dependências: o entrypoint da API usa o
+# node_modules do checkout; garanta-o materializado antes do compose up.
+materialize_host_node_modules "$NEW_API_IMAGE" "$target"
 
 # Um deploy anterior pode ter falhado entre a criação e a inicialização do
 # slot inativo. Remover somente esse projeto antes de reutilizar os nomes dos
