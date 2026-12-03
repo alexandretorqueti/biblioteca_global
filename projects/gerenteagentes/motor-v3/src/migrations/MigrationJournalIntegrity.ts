@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 const migrationPath = /^projects\/([^/]+)\/migrations\/([^/]+\.sql)$/
+const statementBreakpointMarker = '--> statement-breakpoint'
 
 export interface MigrationJournalProblem {
   project: string
@@ -254,8 +255,10 @@ async function inspectAddedMigrationStatementBreakpoints(
  * no fim do arquivo, consecutivo ou antes do primeiro statement) ou null se OK.
  *
  * Um statement é terminado por `;` fora de strings, identificadores delimitados
- * ou comentários. O marcador `--> statement-breakpoint` separa blocos; cada
- * bloco deve conter exatamente 1 statement.
+ * ou comentários. O marcador `--> statement-breakpoint` separa blocos em
+ * qualquer posição (linha isolada ou inline após o `;`, formato nativo do
+ * drizzle-kit — espelha o `split` do migrador do drizzle-orm); cada bloco deve
+ * conter exatamente 1 statement.
  */
 export function analyzeStatementBreakpoints(sqlContent: string): {
   statementCount: number
@@ -294,7 +297,7 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
 
     // Check if this line is a statement-breakpoint marker
     const trimmedLine = line.trim()
-    if (trimmedLine === '--> statement-breakpoint') {
+    if (trimmedLine === statementBreakpointMarker) {
       breakpointCount++
       // Segmento que termina neste marcador não contém nenhum statement:
       // bloco vazio (breakpoint pendurado/consecutivo) → query vazia no drizzle.
@@ -374,6 +377,30 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
 
       // Normal state — detect transitions
       if (ch === '-' && next === '-') {
+        // drizzle-kit emite o separador grudado no terminator da statement
+        // (`...;--> statement-breakpoint`) em blocos ALTER consecutivos — é o
+        // formato nativo do MySQL (incidente b3632/marketingglobal 0000).
+        // O runtime do drizzle-orm separa por substring bruta
+        // (migrator.js: query.split('--> statement-breakpoint')), então cada
+        // ocorrência fora de string/comentário separa blocos de verdade — o
+        // analisador precisa reconhecer a forma inline também.
+        if (
+          line.startsWith(statementBreakpointMarker, col) &&
+          (awaitingNextStatement || line.slice(0, col).trim() === '')
+        ) {
+          // Segmento que termina neste marcador sem statement → bloco vazio
+          // (mesma regra do caminho de linha isolada).
+          if (statementsSinceLastBreakpoint === 0 && emptySegmentLine === null) {
+            emptySegmentLine = lastBreakpointLine ?? lineNumber
+          }
+          breakpointCount++
+          lastBreakpointLine = lineNumber
+          statementsSinceLastBreakpoint = 0
+          awaitingNextStatement = false
+          nextContentLine = null
+          col += statementBreakpointMarker.length - 1 // consome o marcador
+          continue
+        }
         inLineComment = true
         continue
       }
