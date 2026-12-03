@@ -52,8 +52,9 @@ export class GerenteAgentesController {
   // FUNCIONALIDADES — CRUD (GF2, §9 do doc FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md)
   //
   // Rotas de funcionalidades: create/list/get/update + vínculo de tarefa +
-  // toggle de deploy_autorizado. SEM validação de pré-condições de deploy —
-  // a retenção do bloco e a recusa com motivo entram na GF10 (DeployDrainPolicy).
+  // toggle de deploy_autorizado. GF10 (subtarefa 4): ao autorizar com
+  // MOTOR_FEATURES_ENABLED ligada, o serviço valida as pré-condições do bloco e
+  // recusa com 400 listando os motivos canônicos; revogar nunca valida.
   // D10 (exclusividade do Alexandre) ainda não é aplicada aqui — GF3/UI.
   // ============================================================================
 
@@ -130,8 +131,9 @@ export class GerenteAgentesController {
 
   /**
    * Flip da flag deploy_autorizado (grava autorizado_por/autorizado_em ao
-   * autorizar) e devolve o novo estado. SEM validação de pré-condições —
-   * comportamento explícito da GF2; a retenção/recusa entram na GF10.
+   * autorizar) e devolve o novo estado. GF10: autorizar com
+   * MOTOR_FEATURES_ENABLED ligada valida as pré-condições do bloco no serviço e
+   * recusa com 400 (motivos canônicos) sem gravar; revogação nunca valida.
    */
   @Post('funcionalidades/:id/toggle-deploy-autorizado')
   @Roles('admin', 'gerente')

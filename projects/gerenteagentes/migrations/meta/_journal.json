@@ -792,6 +792,13 @@
       "when": 1796300000000,
       "tag": "0112_funcionalidades_gf1",
       "breakpoints": true
+    },
+    {
+      "idx": 113,
+      "version": "5",
+      "when": 1796308800000,
+      "tag": "0113_deploy_requests_aguardando_bloco",
+      "breakpoints": true
     }
   ]
 }

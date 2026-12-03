@@ -7,6 +7,10 @@ import { buildRetryExecutionId } from './retryExecutionId.js'
 import { isIntegrateOnVerifyEnabled } from './IntegrateOnVerify.js'
 import { withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
 import { resolveTaskLineageBase } from '../features/lineage-base.js'
+import { evaluateBlockDrain, type BlockDrainDecision } from './DeployDrainPolicy.js'
+import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
+import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
+import { resolveBaseHeadForDeploy } from '../features/feature-sync-exec.js'
 
 export interface DeployTaskContext {
   taskId: string
@@ -119,14 +123,39 @@ interface BatchRow extends RowDataPacket {
 }
 
 /**
+ * Injeções GF10 (padrão GF8/`FeatureSweepDeps`): tudo opcional — construtores
+ * legados `(pool, worktreeRoot)` seguem válidos e, com a flag desligada, o
+ * comportamento é byte a byte o atual (zero queries de retenção).
+ */
+export interface DeployRepositoryBlockDeps {
+  /** Resolver de flag governante (default: `createGovernanceFlagResolver(pool)`). */
+  flagResolver?: (key: string) => Promise<boolean>
+  /** HEAD da base por (repoPath, baseBranch); default: git best-effort via `resolveBaseHeadForDeploy`. */
+  baseHeadResolver?: (repoPath: string, baseBranch: string) => Promise<string | null>
+}
+
+/**
  * Persistência transacional do deploy. Este repositório é a fronteira que
  * protege claim, criação de lote e outbox contra reentrega do RabbitMQ.
  */
 export class DeployRepository {
   private readonly realtime: RealtimeMutationBoundary
+  private readonly flagResolver: (key: string) => Promise<boolean>
+  private readonly baseHeadResolver: (repoPath: string, baseBranch: string) => Promise<string | null>
 
-  constructor(private readonly pool: Pool, private readonly worktreeRoot: string) {
+  constructor(private readonly pool: Pool, private readonly worktreeRoot: string, deps: DeployRepositoryBlockDeps = {}) {
     this.realtime = new RealtimeMutationBoundary(pool)
+    this.flagResolver = deps.flagResolver ?? createGovernanceFlagResolver(pool)
+    this.baseHeadResolver = deps.baseHeadResolver ?? ((repoPath, baseBranch) => resolveBaseHeadForDeploy(repoPath, baseBranch))
+  }
+
+  /**
+   * GF10: estado de `MOTOR_FEATURES_ENABLED`. Falha de leitura = `false`
+   * (default seguro: sem retenção, fila segue o fluxo oportunista atual).
+   */
+  private async featuresEnabled(): Promise<boolean> {
+    try { return Boolean(await this.flagResolver(MOTOR_FEATURES_ENABLED_FLAG)) }
+    catch { return false }
   }
 
   async getEligibleTask(taskId: string): Promise<Omit<DeployTaskContext, 'integrationPath' | 'integrationBranch' | 'integrationCommit'> | null> {
@@ -1127,20 +1156,23 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       await connection.beginTransaction()
       await this.assertStillEligible(connection, context)
       const [insert] = await connection.query<ResultSetHeader>(
-        `INSERT INTO deploy_requests (tarefa_id,repo_path,status,requested_commit,base_branch,generation,parent_generation,requested_at,updated_at)
+        `INSERT INTO deploy_requests (tarefa_id,repo_path,status,requested_commit,base_branch,generation,parent_generation,requested_at,updated_at,funcionalidade_id)
          VALUES (?,?,'pending',?,?,
            (SELECT COALESCE(MAX(s.generation), 1) FROM subtarefas s WHERE s.tarefa_id = ?),
            (SELECT CASE WHEN COALESCE(MAX(s.generation), 1) > 1 THEN MAX(s.generation) - 1 ELSE NULL END FROM subtarefas s WHERE s.tarefa_id = ?),
-           NOW(),NOW())
+           NOW(),NOW(),?)
          ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id),
            repo_path=IF(status='pending',VALUES(repo_path),repo_path),
            requested_commit=IF(status='pending',VALUES(requested_commit),requested_commit),
            base_branch=IF(status='pending',VALUES(base_branch),base_branch),
            generation=IF(status='pending',VALUES(generation),generation),
            parent_generation=IF(status='pending',VALUES(parent_generation),parent_generation),
+           funcionalidade_id=IF(status='pending',VALUES(funcionalidade_id),funcionalidade_id),
            updated_at=IF(status='pending',NOW(),updated_at)`,
         [context.databaseTaskId, context.repoPath, context.integrationCommit, context.baseBranch,
-         context.databaseTaskId, context.databaseTaskId],
+         context.databaseTaskId, context.databaseTaskId,
+         // GF10: vínculo do pedido com a entidade (NULL = avulso / fluxo atual).
+         context.funcionalidadeId ?? null],
       )
       const requestId = Number(insert.insertId)
       const [requests] = await connection.query<Array<RowDataPacket & { status: string }>>(
@@ -1236,8 +1268,9 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       const seed = seedRows[0]
       if (!seed) { await connection.rollback(); return null }
       if (!seed.build_command || !seed.test_command) throw new Error('Pedido de deploy sem comandos de gate')
-      const [requests] = await connection.query<Array<RowDataPacket & { id: number; task_id: number; external_id: string | null; requested_commit: string; project_id: number; build_command: string | null; test_command: string | null }>>(
-        `SELECT dr.id,dr.tarefa_id AS task_id,t.external_id,dr.requested_commit,t.projeto_id AS project_id,pmc.build_command,pmc.unit_test_command AS test_command
+      const [requests] = await connection.query<Array<RowDataPacket & { id: number; task_id: number; external_id: string | null; requested_commit: string; project_id: number; build_command: string | null; test_command: string | null; funcionalidade_id: number | string | null }>>(
+        `SELECT dr.id,dr.tarefa_id AS task_id,t.external_id,dr.requested_commit,t.projeto_id AS project_id,pmc.build_command,pmc.unit_test_command AS test_command,
+                COALESCE(dr.funcionalidade_id,t.funcionalidade_id) AS funcionalidade_id
           FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
           LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
           WHERE dr.repo_path=? AND dr.base_branch=? AND dr.status='pending'
@@ -1245,11 +1278,17 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           ORDER BY dr.id FOR UPDATE`, [repoPath, baseBranch, seed.build_command, seed.test_command])
       if (requests.length === 0) { await connection.rollback(); return null }
       if (requests.some(row => !row.requested_commit || !row.build_command || !row.test_command)) throw new Error('Pedido de deploy sem commit ou comandos de gate')
+      // GF10 — guarda de profundidade: exclui do lote pedidos de funcionalidades
+      // não-prontas e nunca divide um bloco (all-or-nothing); avulsos seguem
+      // sendo drenados mesmo com bloco retido. Sem candidatos com
+      // funcionalidade (ou com a flag desligada) = zero queries extras.
+      const effective = await this.applyBlockClaimGuard(connection, requests, { repoPath, baseBranch })
+      if (effective.length === 0) { await connection.rollback(); return null }
       const batchId = `deploy-${randomUUID()}`
       await connection.query(
         `INSERT INTO deploy_batches (batch_id,repo_path,base_branch,expected_commit,status,created_at,updated_at)
          VALUES (?,?,?,?, 'pending',NOW(),NOW())`, [batchId, repoPath, baseBranch, expectedCommit])
-      const ids = requests.map(row => row.id)
+      const ids = effective.map(row => row.id)
       const [claimed] = await connection.query<ResultSetHeader>(`UPDATE deploy_requests SET status='running',batch_id=?,started_at=NOW(),last_error=NULL,updated_at=NOW() WHERE id IN (${ids.map(() => '?').join(',')}) AND status='pending'`, [batchId, ...ids])
       // Uma resolução concorrente pode ter finalizado um request entre a
       // composição do grupo e o claim. Não forme batch parcial nem execute Git.
@@ -1262,7 +1301,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         batch: { batchId, repoPath, baseBranch, expectedCommit, status: 'pending', remotePid: null, remoteStatusPath: null, startedAt: null, workspacePath: null, gateJobId: null,
           projectLayout: seed.project_layout === 'standalone' ? 'standalone' : 'monorepo', repoPathHost: seed.repo_path_host,
           gitRemote: seed.git_remote, deployKind: seed.deploy_kind ?? 'blue-green-api', deployScript: seed.deploy_script },
-        members: requests.map(row => ({ databaseTaskId: Number(row.task_id), taskId: String(row.external_id ?? row.task_id), requestedCommit: String(row.requested_commit), projectId: Number(row.project_id), buildCommand: String(row.build_command), testCommand: String(row.test_command) })),
+        members: effective.map(row => ({ databaseTaskId: Number(row.task_id), taskId: String(row.external_id ?? row.task_id), requestedCommit: String(row.requested_commit), projectId: Number(row.project_id), buildCommand: String(row.build_command), testCommand: String(row.test_command) })),
       }
     } catch (error) { await connection.rollback(); throw error } finally { connection.release() }
   }
@@ -1393,6 +1432,9 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
+      // GF10: transições de retenção do bloco ANTES de computar os grupos de
+      // dispatch — no MESMO transaction, liberados já entram neste ciclo.
+      await this.reconcileBlockRetention(connection)
       const count = await this.insertPendingDispatches(connection)
       await connection.commit()
       return count
@@ -1706,6 +1748,166 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
 
   private async insertOutbox(connection: PoolConnection, message: QueueMessage): Promise<void> {
     await insertOutboxMessage(connection, message, message.type === 'TASK_BLOCKED' ? 'motor.monitor' : 'motor.commands')
+  }
+
+  /* ──────────────────────────────────────────────────────────────────────
+   * GF10 — Retenção/liberação de lote por funcionalidade.
+   * Tudo atrás de MOTOR_FEATURES_ENABLED (flag desligada = zero queries de
+   * retenção, comportamento byte a byte o atual). Docs:
+   * docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md §5/§9 GF10.
+   * ────────────────────────────────────────────────────────────────────── */
+
+  /**
+   * Carrega os fatos do bloco (funcionalidade + tarefas + HEAD da base) e
+   * devolve a decisão pura `evaluateBlockDrain` por funcionalidade. BaseHead
+   * é resolvido sob demanda (bloque `concluida` não precisa de git) e
+   * memoizado por (repoPath, baseBranch) dentro da chamada.
+   */
+  private async loadBlockDecisions(
+    connection: PoolConnection,
+    scopes: Array<{ funcionalidadeId: number; repoPath: string; baseBranch: string }>,
+  ): Promise<Map<number, BlockDrainDecision>> {
+    const decisions = new Map<number, BlockDrainDecision>()
+    const fnIds = [...new Set(scopes.map(scope => Number(scope.funcionalidadeId)).filter(id => Number.isInteger(id) && id > 0))]
+    if (fnIds.length === 0) return decisions
+    const placeholders = fnIds.map(() => '?').join(',')
+    const [fnRows] = await connection.query<Array<RowDataPacket & { id: number; status: string; sync_state: string | null; last_synced_base_sha: string | null; deploy_autorizado: number | string | null; base_branch: string | null }>>(
+      `SELECT id,status,sync_state,last_synced_base_sha,deploy_autorizado,base_branch
+         FROM funcionalidades WHERE id IN (${placeholders})`, fnIds)
+    const [taskRows] = await connection.query<Array<RowDataPacket & { funcionalidade_id: number; terminal_status: string | null }>>(
+      `SELECT t.funcionalidade_id,f.terminal_status
+         FROM tarefas t LEFT JOIN task_runtime_facts f ON f.tarefa_id=t.id
+        WHERE t.funcionalidade_id IN (${placeholders})`, fnIds)
+    const fnById = new Map(fnRows.map(row => [Number(row.id), row]))
+    const tasksByFn = new Map<number, Array<{ terminalStatus: string | null }>>()
+    for (const row of taskRows) {
+      const fid = Number(row.funcionalidade_id)
+      if (!tasksByFn.has(fid)) tasksByFn.set(fid, [])
+      tasksByFn.get(fid)!.push({ terminalStatus: row.terminal_status == null ? null : String(row.terminal_status) })
+    }
+    const baseHeadCache = new Map<string, Promise<string | null>>()
+    for (const scope of scopes) {
+      const fnId = Number(scope.funcionalidadeId)
+      if (decisions.has(fnId)) continue
+      const fn = fnById.get(fnId)
+      // Funcionalidade removida/anômala: sem fatos do bloco → não segurar o pedido.
+      if (!fn) { decisions.set(fnId, evaluateBlockDrain({ funcionalidade: null, tarefas: [], baseHead: null })); continue }
+      // A sincronização da base é a da entidade (`funcionalidades.base_branch`),
+      // mesma usada pela varredura GF8 — comparar com outro branch daria falso
+      // `base_dessincronizada`.
+      const baseBranch = String(fn.base_branch ?? scope.baseBranch ?? '')
+      let baseHead: string | null = null
+      if (fn.status !== 'concluida' && baseBranch) {
+        const key = `${scope.repoPath}|${baseBranch}`
+        let pending = baseHeadCache.get(key)
+        if (!pending) { pending = this.baseHeadResolver(scope.repoPath, baseBranch).catch(() => null); baseHeadCache.set(key, pending) }
+        baseHead = await pending
+      }
+      decisions.set(fnId, evaluateBlockDrain({
+        funcionalidade: {
+          status: String(fn.status ?? ''),
+          syncState: String(fn.sync_state ?? ''),
+          lastSyncedBaseSha: fn.last_synced_base_sha == null ? null : String(fn.last_synced_base_sha),
+          deployAutorizado: Number(fn.deploy_autorizado ?? 0) === 1,
+        },
+        tarefas: tasksByFn.get(fnId) ?? [],
+        baseHead,
+      }))
+    }
+    return decisions
+  }
+
+  /**
+   * Transições pendente→`aguardando_bloco` (motivos em `last_error`) e
+   * `aguardando_bloco`→pendente (libera `last_error`). Roda dentro da
+   * transação de `enqueuePendingDispatches`, antes de computar os grupos de
+   * dispatch: um bloco liberado no mesmo ciclo já entra no dispatch. Os UPDATEs
+   * são condicionados ao status lido (idempotência sob reentrega/redo).
+   */
+  private async reconcileBlockRetention(connection: PoolConnection): Promise<number> {
+    if (!(await this.featuresEnabled())) return 0
+    const [rows] = await connection.query<Array<RowDataPacket & { id: number; task_id: number; external_id: string | null; status: string; repo_path: string; base_branch: string; funcionalidade_id: number | string | null }>>(
+      `SELECT dr.id,dr.tarefa_id AS task_id,t.external_id,dr.status,dr.repo_path,dr.base_branch,
+              COALESCE(dr.funcionalidade_id,t.funcionalidade_id) AS funcionalidade_id
+         FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
+        WHERE dr.status IN ('pending','aguardando_bloco')
+          AND COALESCE(dr.funcionalidade_id,t.funcionalidade_id) IS NOT NULL
+        ORDER BY dr.id`)
+    if (rows.length === 0) return 0
+    const decisions = await this.loadBlockDecisions(connection, rows.map(row => ({
+      funcionalidadeId: Number(row.funcionalidade_id), repoPath: String(row.repo_path), baseBranch: String(row.base_branch),
+    })))
+    let transitions = 0
+    for (const row of rows) {
+      const decision = decisions.get(Number(row.funcionalidade_id)) ?? { decision: 'drain' as const, motivos: [] }
+      if (decision.decision === 'retain' && row.status === 'pending') {
+        const motivos = decision.motivos.join(',')
+        await connection.query(
+          `UPDATE deploy_requests SET status='aguardando_bloco',last_error=?,updated_at=NOW()
+            WHERE id=? AND status='pending'`,
+          [`aguardando_bloco:${motivos}`.slice(0, 500), Number(row.id)],
+        )
+        console.log(JSON.stringify({
+          event: 'block_retention_applied', requestId: Number(row.id),
+          taskId: row.external_id ?? String(row.task_id),
+          funcionalidadeId: Number(row.funcionalidade_id), motivos: decision.motivos,
+        }))
+        transitions++
+      } else if (decision.decision === 'drain' && row.status === 'aguardando_bloco') {
+        await connection.query(
+          `UPDATE deploy_requests SET status='pending',last_error=NULL,updated_at=NOW()
+            WHERE id=? AND status='aguardando_bloco'`,
+          [Number(row.id)],
+        )
+        console.log(JSON.stringify({
+          event: 'block_released', requestId: Number(row.id),
+          taskId: row.external_id ?? String(row.task_id), funcionalidadeId: Number(row.funcionalidade_id),
+        }))
+        transitions++
+      }
+    }
+    return transitions
+  }
+
+  /**
+   * Guarda de profundidade do claim: exclui do lote pedidos de blocos
+   * não-prontos e nunca divide um bloco (irmão pendente fora do conjunto de
+   * candidatos = all-or-nothing → segura os membros). Nunca segura avulso.
+   * Sem candidato com funcionalidade (ou flag desligada) = zero queries extras.
+   */
+  private async applyBlockClaimGuard<T extends RowDataPacket & { id: number; funcionalidade_id: number | string | null }>(
+    connection: PoolConnection,
+    requests: T[],
+    scope: { repoPath: string; baseBranch: string },
+  ): Promise<T[]> {
+    const fnIds = [...new Set(requests.filter(row => row.funcionalidade_id != null).map(row => Number(row.funcionalidade_id)))]
+    if (fnIds.length === 0) return requests
+    if (!(await this.featuresEnabled())) return requests
+    const decisions = await this.loadBlockDecisions(connection, fnIds.map(funcionalidadeId => ({
+      funcionalidadeId, repoPath: scope.repoPath, baseBranch: scope.baseBranch,
+    })))
+    const candidateIds = new Set(requests.map(row => Number(row.id)))
+    const placeholders = fnIds.map(() => '?').join(',')
+    const [siblings] = await connection.query<Array<RowDataPacket & { id: number; status: string; funcionalidade_id: number | string | null }>>(
+      `SELECT dr.id,dr.status,COALESCE(dr.funcionalidade_id,t.funcionalidade_id) AS funcionalidade_id
+         FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
+        WHERE COALESCE(dr.funcionalidade_id,t.funcionalidade_id) IN (${placeholders})
+          AND dr.status IN ('pending','aguardando_bloco')
+        ORDER BY dr.id FOR UPDATE`, fnIds)
+    const split = new Set<number>()
+    for (const sibling of siblings) {
+      if (!candidateIds.has(Number(sibling.id))) split.add(Number(sibling.funcionalidade_id))
+    }
+    const kept = requests.filter(row => {
+      if (row.funcionalidade_id == null) return true
+      const fid = Number(row.funcionalidade_id)
+      return (decisions.get(fid)?.decision ?? 'drain') === 'drain' && !split.has(fid)
+    })
+    if (kept.length !== requests.length) {
+      const held = requests.filter(row => !kept.includes(row)).map(row => Number(row.id)).join(', ')
+      console.warn(`[DeployRepository] Claim adiado para pedidos de bloco não-pronto: ${held}`)
+    }
+    return kept
   }
 
   private async insertPendingDispatches(connection: PoolConnection): Promise<number> {

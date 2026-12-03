@@ -445,7 +445,9 @@ export const deployRequests = mysqlTable("deploy_requests", {
     .notNull()
     .references(() => tarefas.id, { onDelete: "cascade" }),
   repoPath: varchar("repo_path", { length: 1000 }).notNull(),
-  status: mysqlEnum("status", ["pending", "running", "succeeded", "failed", "cancelled"])
+  // GF10: `aguardando_bloco` = pedido com funcionalidade retido até o bloco
+  // estar completo/autorizado/sincronizado (docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md §5).
+  status: mysqlEnum("status", ["pending", "running", "succeeded", "failed", "cancelled", "aguardando_bloco"])
     .notNull()
     .default("pending"),
   batchId: varchar("batch_id", { length: 100 }),

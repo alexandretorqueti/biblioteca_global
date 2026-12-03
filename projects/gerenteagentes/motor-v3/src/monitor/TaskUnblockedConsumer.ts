@@ -439,7 +439,7 @@ export class TaskUnblockedConsumer {
         `DELETE dr FROM deploy_requests dr
           WHERE dr.tarefa_id=?
             AND (
-              (dr.status='pending' AND dr.batch_id IS NULL)
+              (dr.status IN ('pending','aguardando_bloco') AND dr.batch_id IS NULL)
               OR (dr.status='cancelled' AND dr.batch_id IS NULL
                   AND dr.last_error LIKE 'Adjudicação administrativa sem deploy%')
               OR (dr.status='failed' AND (dr.batch_id IS NULL OR NOT EXISTS (

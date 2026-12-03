@@ -59,6 +59,7 @@ import { BaselinePreflightRecovery, TestGateConsumer, TestGateJobReconciler, Tes
 import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper } from './monitor/index.js'
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
+import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
@@ -126,6 +127,10 @@ let orphanCapacityQueueReconciler: OrphanCapacityQueueReconciler | null = null
 let activeExecutionSweeper: ActiveExecutionSweeper | null = null
 let projectGenerationWorker: ProjectGenerationWorker | null = null
 let generationClaimReconciler: GenerationClaimReconciler | null = null
+// task-p2-1168 (GF9): reconciliador boot+ciclo da varredura base→feat. Cobre a
+// janela de crash entre deploy confirmado e varredura completa (reexecuta
+// `em_andamento` com last_synced_base_sha != HEAD da base sob claim próprio).
+let featureSyncReconciler: FeatureSyncReconciler | null = null
 let readLoopGuards: ReadLoopGuardRegistry | null = null
 let queueLeadership: QueueLeadership | null = null
 
@@ -465,7 +470,12 @@ async function start() {
     const operationLogger = new MySqlOperationLogger(pool)
     const taskEvents = new MySqlTaskEventRecorder(pool)
     const worktreePreparer = new GitWorktreePreparer(process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees')
-    const deployRepository = new DeployRepository(pool, process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees')
+    // GF10: resolver de flag governante injetado no repositório de deploy
+    // (mesmo padrão GF8 de `deps` opcionais); o HEAD da base usa o default
+    // best-effort de `resolveBaseHeadForDeploy` (feature-sync-exec).
+    const deployRepository = new DeployRepository(pool, process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees', {
+      flagResolver: createGovernanceFlagResolver(pool),
+    })
     const coordinator = new TaskCoordinator(repository, analyst, bus!, {
       commandPolicies: new MySqlCommandPolicyRepository(pool),
       operationLogger,
@@ -959,6 +969,31 @@ async function start() {
     void postDeployVerifier.bootScan().catch(error => {
       console.error('[Motor v3] PostDeployVerifier.bootScan falha inesperada:', error instanceof Error ? error.message : String(error))
     })
+    // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
+    // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
+    // da instância anterior entre deploy confirmado e varredura completa; o
+    // ciclo periódico cobre quedas futuras. Reexecução idempotente: claim
+    // `project:<slug>:feature-sync-reconciler` (lease TTL 30s, release em
+    // finally) e guarda inFlight intra-processo. Com MOTOR_FEATURES_ENABLED
+    // desligada o ciclo inteiro é no-op estruturado (zero SELECT de entidade,
+    // zero git, zero lease) — comportamento igual ao atual. reconcile() nunca
+    // lança (barreira coberta por feature-sync-reconciler-crash-boot): o await
+    // do boot não derruba nem trava o start do motor em erro injetado.
+    featureSyncReconciler = new FeatureSyncReconciler(pool, {
+      intervalMs: Number(process.env.MOTOR_FEATURE_SYNC_RECONCILER_INTERVAL_MS || 300000),
+    })
+    const featureSyncBoot = await featureSyncReconciler.reconcile()
+    console.log(JSON.stringify({
+      event: 'feature_sync_boot_reconcile',
+      enabled: featureSyncBoot.enabled,
+      ...(!featureSyncBoot.enabled ? { skipped: featureSyncBoot.skipped } : {}),
+      projects: featureSyncBoot.projects.length,
+      planned: featureSyncBoot.projects.reduce((n, p) => n + (p.planned ?? 0), 0),
+      synced: featureSyncBoot.projects.reduce((n, p) => n + (p.synced ?? 0), 0),
+      conflicts: featureSyncBoot.projects.reduce((n, p) => n + (p.conflicts ?? 0), 0),
+      failures: featureSyncBoot.projects.reduce((n, p) => n + (p.failures?.length ?? 0), 0),
+    }))
+    featureSyncReconciler.start()
     let deployOrphanBatchReconcilerRunning = false
     if (!deployOrphanReconcilerCycle) {
       deployOrphanReconcilerCycle = new DeployOrphanBatchReconcilerCycle(
@@ -1743,6 +1778,7 @@ async function stopDurableServices(): Promise<void> {
   activeExecutionSweeper?.stop()
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
+  featureSyncReconciler?.stop()
 }
 
 async function shutdown() {

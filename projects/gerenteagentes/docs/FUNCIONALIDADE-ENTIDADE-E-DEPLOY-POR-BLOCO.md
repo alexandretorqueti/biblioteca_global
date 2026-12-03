@@ -10,6 +10,8 @@
 > Atualização (02/12, task-p2-1165): **GF6 implementada** — tarefa vinculada passa a herdar criação/sync da linhagem de `feat/<slug>`; ver §3 e status no §9.
 > Atualização (02/12, task-p2-1162): **GF3 implementada** — tela documentada em `UI-PAINEL-FUNCIONALIDADES.md`; ver status por etapa no §9.
 > Atualização (03/12, task-p2-1167): **GF8 implementada** — executor `runFeatureSyncSweep` + hook isolado no `DeployConsumer` (receiveResult/reconcile) + alerta real de conflito no chat da tarefa (`alertFeatureSyncConflict`, dedup por funcionalidade+SHA da base; autofix segue GF14); ver status por etapa no §9.
+> Atualização (03/12, task-p2-1169): **GF10 implementada** — `DeployDrainPolicy.evaluateBlockDrain` (pura) + retenção `aguardando_bloco` no `DeployRepository` (migration 0113) + toggle da API validando pré-condições e recusando com 400/motivos; ver §5.1 e status por etapa no §9.
+> Atualização (03/12, task-p2-1168): **GF9 implementada** — reconciliador `FeatureSyncReconciler` (boot + ciclo, claim `project:<slug>:feature-sync-reconciler`, `reconcile()` com barreira que nunca lança) costurado em `motor-v3/src/start.ts` com `MOTOR_FEATURE_SYNC_RECONCILER_INTERVAL_MS` (default 300000) e `stop()` no shutdown; com `MOTOR_FEATURES_ENABLED` desligada o ciclo inteiro é no-op estruturado (zero SELECT de entidade/git/lease); ver status por etapa no §9.
 
 ## 0. Decisões do Alexandre (01/12)
 
@@ -164,6 +166,60 @@ bloco mergeado na base (no-ff) e deployado; a branch `feat/<slug>` é encerrada.
 - Um bloco autorizado entra como **1 item de deploy** (merge no-ff + gate +
   blue-green), independente de quantas tarefas contenha.
 
+### 5.1 Retenção na prática (GF10 implementada, task-p2-1169)
+
+- **Decisão pura:** `evaluateBlockDrain` (`motor-v3/src/deploy/DeployDrainPolicy.ts`)
+  recebe fatos já resolvidos (funcionalidade, tarefas, HEAD da base) — sem SQL, git
+  ou I/O — e devolve `drain`/`retain` + motivos. Pedido sem funcionalidade → sempre
+  `drain` (lote oportunista atual intocado). Funcionalidade `concluida` → `drain`
+  (anomalia não pode segurar o pedido para sempre). Tarefas irmãs `cancelled` são
+  excluídas do conjunto; elegíveis = `completed`/`verified`.
+- **Motivos canônicos de retenção** (tabela `MOTIVO_BLOCO_ROTULOS`, no motor e
+  espelhada na API): `autorizacao_pendente` · `bloco_incompleto` ·
+  `sync_conflict` · `base_dessincronizada` — múltiplos motivos simultâneos, na
+  ordem canônica acima.
+- **Transições reais** (`reconcileBlockRetention` em `DeployRepository`, dentro da
+  transação de `enqueuePendingDispatches` ANTES de computar os grupos de dispatch):
+  - `pending → aguardando_bloco`: retenção aplicada; motivos gravados em
+    `deploy_requests.last_error` como `aguardando_bloco:<motivos>` (corte 500 chars);
+  - `aguardando_bloco → pending`: pré-condições verdes; libera `last_error` e o
+    bloco pode entrar no dispatch do MESMO ciclo.
+  Os UPDATEs são condicionados ao status lido (idempotência sob reentrega/redo).
+  O valor de ENUM novo vem da migration `0113_deploy_requests_aguardando_bloco.sql`
+  (aditivo ao fim do VALUES; o down falha com ERROR 1265 sob STRICT se houver
+  linhas retidas — transicionar/cancelar pedidos antes de reverter).
+- **Gatilhos de liberação** (todo ciclo que re-executa `enqueuePendingDispatches`
+  reavalia a retenção): boot (`DeployConsumer.recoverPendingWork()`),
+  `TASK_EXECUTION_COMPLETED` (`DeployConsumer.handle()`) e o reconciliador de
+  batches órfãos de 5 min (`DeployOrphanBatchReconcilerCycle.runCycle()`,
+  `deployOrphanBatchReconcilerTimer` = 300000 ms).
+- **Guarda de profundidade no claim:** `applyBlockClaimGuard` (`DeployRepository.ts`) exclui
+  do lote pedidos de blocos não-prontos e **nunca divide um bloco**
+  (all-or-nothing via lock nos irmãos); seed retido → rollback sem formar lote;
+  avulsos do mesmo grupo continuam sendo claimados.
+- **HEAD da base:** `resolveBaseHeadForDeploy` (`motor-v3/src/features/feature-sync-exec.ts`)
+  reaproveita os helpers da varredura GF8 (fetch best-effort → `origin/<base>`,
+  fallback ref local; branch = `funcionalidades.base_branch`). Falha de leitura →
+  `null` → `base_dessincronizada` (retém, nunca libera às cegas).
+- **Flag:** tudo atrás de `MOTOR_FEATURES_ENABLED` (`motor_configuracoes`, via
+  `createGovernanceFlagResolver` injetado no `DeployRepository` em `start.ts`;
+  desligada/ilegível = zero queries de retenção, comportamento byte a byte o
+  anterior). Consultas que tratavam `pending` como pedido em voo passaram a incluir
+  `aguardando_bloco`: `DeployRequestFinalizer`, `StaleRequestedCommitRefresh`,
+  `TaskUnblockedConsumer` e `MySqlTaskCoordinatorRepository` (dependente não avança
+  com bloco retido).
+- **Pré-condição validada no toggle (API, GF2 × GF10):** `POST
+  /gerenteagentes/funcionalidades/:id/toggle-deploy-autorizado`, ao **autorizar**
+  com `MOTOR_FEATURES_ENABLED` ligada, valida o bloco com
+  `avaliarAutorizacaoBloco` (`api/deploy-bloco-motivos.ts` — "espelho fiel" da
+  política do motor, paridade travada por teste) e **recusa com 400** listando os
+  motivos canônicos (`código — rótulo`, separados por `; `), sem gravar nada. A API
+  tem um motivo próprio, `base_head_indisponivel` (git ilegível → fail-closed na
+  escrita; divergência deliberada e documentada: o motor maparia o caso para
+  `base_dessincronizada`). **Revogar nunca valida**; flag desligada/ausente =
+  comportamento GF2 anterior intocado. A retenção `aguardando_bloco` do motor
+  permanece como guarda final entre a autorização e o dreno.
+
 ## 6. Integrações com o que já está desenhado
 
 - **Revisão do analista** (`REVISAO-ANALISTA-SUBTAREFAS.md`): sem mudança — a
@@ -256,7 +312,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 |---|--------|------------------|-----------------|
 | GF1 **[M]** | Migration | `funcionalidades` (§4) + colunas `tarefas.funcionalidade_id NULL`, `deploy_requests.funcionalidade_id NULL`, `bloqueios.funcionalidade_id NULL` | Migration aplica/reverte em base local; testes atuais verdes; zero mudança de comportamento |
 | GF2 **[M]** | CRUD API | Rotas de funcionalidades: create/list/get/update + toggle `deploy_autorizado` (sem pré-condições ainda) + vínculo de tarefa existente | Testes de rota (201/404/409 slug duplicado); tarefa sem vínculo inalterada |
-| GF3 ✅ | UI Mapa de agentes | **Implementada (task-p2-1162):** painel `FuncionalidadesPanel` (`projects/gerenteagentes/screens/FuncionalidadesPanel.tsx`) — botão no header do `OperationMapScreen` abre drawer direito com lista (nome, status, `sync_state`, `deploy_autorizado`), criação, vínculo de tarefas existentes, toggle e progresso `N/M`, consumindo as rotas GF2 (`GET`/`POST /gerenteagentes/funcionalidades`, `POST :id/tarefas/:taskId/vincular`, `POST :id/toggle-deploy-autorizado` — 400/404/409 tratados inline). Tela documentada em `docs/UI-PAINEL-FUNCIONALIDADES.md` | Teste: tela documentada; toggle opera contra a API (pré-condições entram na GF10) — coberto por `FuncionalidadesPanel.test.tsx` e `OperationMapScreen.funcionalidades.test.tsx` |
+| GF3 ✅ | UI Mapa de agentes | **Implementada (task-p2-1162):** painel `FuncionalidadesPanel` (`projects/gerenteagentes/screens/FuncionalidadesPanel.tsx`) — botão no header do `OperationMapScreen` abre drawer direito com lista (nome, status, `sync_state`, `deploy_autorizado`), criação, vínculo de tarefas existentes, toggle e progresso `N/M`, consumindo as rotas GF2 (`GET`/`POST /gerenteagentes/funcionalidades`, `POST :id/tarefas/:taskId/vincular`, `POST :id/toggle-deploy-autorizado` — 400/404/409 tratados inline). Tela documentada em `docs/UI-PAINEL-FUNCIONALIDADES.md` | Teste: tela documentada; toggle opera contra a API (pré-condições vieram na GF10 — o 400 com motivos canônicos aparece inline no item; sem pré-validação no front) — coberto por `FuncionalidadesPanel.test.tsx` e `OperationMapScreen.funcionalidades.test.tsx` |
 
 ### Fase 1 — Mecânica de branch
 
@@ -266,10 +322,15 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 | GF5 **[M]** ✅ | Promote com alvo na feat | **Implementada (task-p2-1164):** commits de integração `451d4a2f`→`f28dbd2d` em `motor-v3-work/integration-task-p2-1164` (merge final registrado pelo promote da própria tarefa). No motor-v3 o promote vive em `DeployConsumer.tryIntegrateOnVerified`/`IntegrateOnVerify` (`promoteTaskBranch` é o nome do motor-v2): tarefa com `funcionalidade_id` → merge na `feat/<slug>` sob lease `project:<slug>:integration:<feat-slug>`; sem funcionalidade → fluxo atual intocado | Teste: com feat, base não muda; sem feat, comportamento atual (testes existentes verdes) — coberto por `promotion-target`, `integrate-on-verify`, `deploy-consumer-feature-target`, `integration-lease`, `integrate-on-verify-feature` |
 | GF6 **[M]** ✅ | Tarefa herda da feat | **Implementada (task-p2-1165):** commits `b1686294`→`21c5f785` (subtarefas 1–3). Decisão pura em `src/features/lineage-base.ts` (`resolveTaskLineageBase`); `GitWorktreePreparer` ganha `ensureFeatureLineageRef` (idempotente, ref local/origin), `syncFeatureLineageWithBase` (fonte `origin/feat/<slug>`, degradação para ref local sem exceção) e `lineageRef` na saída; consumidores alinhados (`SubtaskExecutionConsumer`, `MonitorResolutionConsumer`, `TestRecoveryConsumer`, `GitVerificationIntegrator`, `DeployRepository`/`DeployConsumer` no sync de integração, `DevelopmentExecutionRepository` expondo `funcionalidade_id`/slug). Tarefa sem funcionalidade: comportamento atual intocado | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat — coberto por `gf6-topologia-branches.test.ts` (aceite: ancestridade das irmãs na integration branch e no worktree, sync com fast-forward e preservação de commits próprios, controle negativo sem vínculo), `feature-lineage-base`, `git-worktree-feature-lineage`, `feature-lineage-consumers`, `deploy-integration-branch-sync` |
 
-> **Interação conhecida (GF5 × GF10/GF11):** até a GF10, `deploy_requests` de tarefas com
-> funcionalidade ainda podem drenar no **lote oportunista** — a GF5 altera apenas o alvo do
-> merge de integração (feat em vez da base) e **não o caminho do batch**. Retenção por
-> bloco (GF10) e o deploy do bloco `feat→base` (GF11) permanecem pendentes.
+> **Interação conhecida (GF5 × GF10/GF11) — resolvida na GF10:** até a GF10,
+> `deploy_requests` de tarefas com funcionalidade ainda podiam drenar no **lote
+> oportunista** — a GF5 altera apenas o alvo do merge de integração (feat em vez da
+> base) e **não o caminho do batch**. Desde a GF10 (03/12, task-p2-1169), com
+> `MOTOR_FEATURES_ENABLED` ligada a retenção por bloco está **ativa**: pedidos com
+> funcionalidade ficam `aguardando_bloco` até autorização + bloco completo +
+> `sync_state='ok'` + sha sincronizado (§5.1). Com a flag desligada (default até o
+> piloto) a interação histórica permanece. O deploy do bloco `feat→base` (GF11)
+> segue pendente.
 
 ### Fase 2 — Varredura pós-deploy (D12)
 
@@ -277,13 +338,13 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 |---|--------|--------|--------|
 | GF7 **[P]** | `planFeatureSync` (pura) | Função pura: features (status, sync_state, last_synced_base_sha) + baseHead → lista a mergear; ignora `concluida`, `conflict` e já sincronizadas | Suíte unitária: nenhuma pendente, sha igual/diferente, conflict ignorado, concluida ignorada |
 | GF8 **[M]** ✅ | Executor + hook pós-deploy | **Implementada (task-p2-1167):** subtarefa 1 (commit `a9bed565`) — executor `runFeatureSyncSweep` em `src/features/feature-sync-exec.ts`: plano GF7 por projeto, merge `base→feat` sob lease escopado (`featureIntegrationResourceKey`), sucesso → `last_synced_base_sha`+`sync_state='ok'`, conflito → `merge --abort` + `sync_state='conflict'` + alerta no chat da tarefa (dedup por funcionalidade+SHA da base; autofix GF14), falha por feature isolada, scratch nunca sobrevive, flag `MOTOR_FEATURES_ENABLED` via `createGovernanceFlagResolver`. Subtarefa 2 — hook no `DeployConsumer`: nos caminhos de SUCESSO confirmado de `receiveResult()` (após `completeBatch(true)` + `syncInterruptedIntegrations`/`cleanupWorktrees`) e `reconcile()` (sucesso terminal), chama `sweepFeaturesAfterDeploy(batchId, taskIds)`: projeto resolvido por `DeployRepository.batchProjectForFeatureSync` (mesma fonte `deploy_requests.repo_path`/cleanup + `projetos_captados.slug` + mapeamento container↔host `projeto_motor_config`), wrapper 100% try/catch (`feature_sync_sweep_completed/skipped/failed` estruturados, nunca propaga), failure path do deploy não varre, `completeBatch`/`deploy_requests`/`tarefas` intocados; `start.ts` injeta `{ pool }` (sem pool = skip estruturado, construtores legados intactos). Subtarefa 3 — alerta real no chat: `src/features/feature-sync-alert.ts` (`alertFeatureSyncConflict`) grava mensagem 'assistant' em `tarefa_chats` via `insertDeduplicatedChatMessage` (padrão tarefa 1043) com âncora `feature-sync-conflict:<func>:<shaBase>` — reexecução do mesmo conflito não duplica, deploy novo (sha muda) gera mensagem nova; texto com slug, arquivos em conflito, SHA da base × SHA da feat e aviso de que o autofix chega na GF14; hook usa a primeira tarefa do lote como contexto e mantém o eco estruturado `feature_sync_conflict`; falha do alerta (DB) é logada e nunca propaga à varredura nem ao deploy; nenhum evento de catálogo (GF13) nem tarefa de correção (GF14) | Teste com repo temporário: merge limpo atualiza sha; conflito aborta limpo e marca; falha no meio não suja repo; deploy segue `deployed` — coberto por `feature-sync-exec` (executor) e `deploy-consumer-feature-sweep` (hook: spy 1x em receiveResult/reconcile, failed/reagendamento não disparam, throw isolado no log, e2e git real via hook com conflito/falha injetada); suítes de regressão `deploy-consumer-*`, `integrate-on-verify`, `deploy-integration-branch-sync` verdes; subtarefa 3 coberta por `feature-sync-alert.test.ts` (12 casos: 1 mensagem com slug/arquivos/SHAs, dedup por âncora, baseSha novo soma, INSERT injetado não altera `sync_state` nem derruba varredura/deploy, sem tarefa de correção/evento de catálogo — incl. e2e git real via hook) |
-| GF9 | Reconciliador de boot | Boot+ciclo: `em_andamento` com sha divergente e sem varredura ativa → refaz (claim idempotente no padrão dos reconciliadores existentes) | Teste: crash simulado no meio → boot completa sem duplicar merge |
+| GF9 ✅ | Reconciliador de boot | **Implementada (task-p2-1168):** subtarefas 1–2 — `FeatureSyncReconciler` em `motor-v3/src/features/feature-sync-reconciler.ts`: gate `MOTOR_FEATURES_ENABLED` antes de qualquer SELECT/git/lease, candidatos por projeto (`em_andamento` + `projeto_motor_config` via LEFT JOIN agregado, determinístico sob `ONLY_FULL_GROUP_BY`), claim não-bloqueante `project:<slug>:feature-sync-reconciler` (lease TTL 30s, holder próprio, release em `finally`), reexecução de `runFeatureSyncSweep` (GF8) com falhas `lease_indisponivel` reclassificadas para `skipped_active_sweep`, isolamento por projeto, guarda `inFlight` (sem sobreposição intra-processo) e `reconcile()` com barreira final — nunca lança. Subtarefa 3 — costura em `motor-v3/src/start.ts`: `new FeatureSyncReconciler(pool, { intervalMs: MOTOR_FEATURE_SYNC_RECONCILER_INTERVAL_MS \|\| 300000 })`, `await reconcile()` único no boot (adjacente a/antes do ciclo de órfãos de deploy, cobrindo a instância anterior) com log estruturado `feature_sync_boot_reconcile` (projects/planned/synced/conflicts/failures, sem throw) + `start()` no ciclo periódico + `stop()` na sequência dos demais reconciliadores em `stopDurableServices`. Flag desligada = no-op byte a byte igual ao atual | Teste: crash simulado no meio → boot completa sem duplicar merge — coberto por `feature-sync-reconciler.test.ts` (20 casos: gate de flag com zero pool.query/lease/sweep, candidatos, claim ocupado → `lease_ativo`, swept com contagens, release em finally mesmo com sweep lançando, reclassificação `lease_indisponivel`, throw em um projeto não impede os demais, `reconcile()` nunca lança com SQL quebrado, guarda `inFlight`, start/stop idempotentes, intervalMs configurável, tick periódico com pool quebrado sem unhandled rejection) e `feature-sync-reconciler-crash-boot.test.ts` (e2e git real: crash após push da 1ª de 2 features → reconcile de boot completa sem duplicar merges e ciclo seguinte idempotente; push OK com UPDATE perdido → apenas reconcilia registro, zero merge novo; varredura ativa concorrente → `skipped_active_sweep` sem merge, lease órfão expirado → exatamente 1 merge); regressões `feature-sync-exec/plan/alert`, `deploy-consumer-feature-sweep/target`, `integrate-on-verify*`, `gf6-topologia-branches` verdes |
 
 ### Fase 3 — Deploy por bloco
 
 | # | Tarefa | Escopo | Aceite |
 |---|--------|--------|--------|
-| GF10 **[M]** **[P-parcial]** | Retenção + pré-condições | `DeployDrainPolicy`: pedidos com funcionalidade só drenam com `deploy_autorizado=1` + todas tarefas completed/verified + `sync_state='ok'` + sha sincronizado; toggle da API (GF2) passa a validar e recusar com motivo | Testes da policy (pura): bloco incompleto retido `aguardando_bloco`; sem funcionalidade = lote atual |
+| GF10 **[M]** **[P-parcial]** ✅ | Retenção + pré-condições | **Implementada (task-p2-1169):** commits `5a37023f`→`e16682d0` em `motor-v3-work/integration-task-p2-1169` (subtarefas 1–4, 03/12). Subtarefa 1 — migration `0113_deploy_requests_aguardando_bloco.sql` adiciona o valor de ENUM `aguardando_bloco` em `deploy_requests.status` (aditivo; `schema.ts` alinhado; down exige transicionar linhas retidas sob STRICT). Subtarefa 2 — policy pura `evaluateBlockDrain` + `MOTIVO_BLOCO_ROTULOS` em `motor-v3/src/deploy/DeployDrainPolicy.ts` (motivos `autorizacao_pendente`/`bloco_incompleto`/`sync_conflict`/`base_dessincronizada`; avulso e bloco `concluida` drenam). Subtarefa 3 — integração em `DeployRepository`: `reconcileBlockRetention` na transação de `enqueuePendingDispatches` (pending↔`aguardando_bloco`, motivos em `last_error`; §5.1), guarda `applyBlockClaimGuard` no `claimBatch` (all-or-nothing), `funcionalidade_id` persistido no `acceptRequest`, `resolveBaseHeadForDeploy` (`feature-sync-exec`), `flagResolver` injetado no `start.ts`, `aguardando_bloco` somado às queries de pedido em voo (finalizer, stale-commit, unblocked-consumer, coordinator). Subtarefa 4 — toggle da API valida ao **autorizar** (`api/deploy-bloco-motivos.ts`: espelho fiel da política + motivo próprio `base_head_indisponivel` fail-closed; **400** com motivos canônicos sem gravar; revogar nunca valida; `FuncionalidadesPanel` exibe o 400 inline) | Testes da policy (pura): `motor-v3/test/deploy-block-drain-policy.test.ts` (17 casos — bloco incompleto retido `aguardando_bloco`, completo+autorizado+sincronizado drena, sem funcionalidade = lote atual, irmã cancelled excluída, motivos múltiplos em ordem canônica, pureza); integração: `motor-v3/test/deploy-block-retention.test.ts` (12 casos — funcionalidade_id no aceite, transições com liberação no mesmo ciclo, flag off byte-identical, guarda de profundidade all-or-nothing); API: `api/__tests__/deploy-bloco-paridade.spec.ts` (tabela de motivos motor×API, parse da flag) e `api/__tests__/gerenteagentes.controller.funcionalidades.spec.ts` (11 casos novos GF10 — 400 por motivo, todos os motivos simultâneos, tudo verde autoriza, revogação não valida, flag off/ausente = GF2, bloco concluído autoriza, controller propaga o 400 ao painel); dependência de flag: `MOTOR_FEATURES_ENABLED` (default desligado até o piloto D11; desligada = zero efeito) |
 | GF11 **[M]** | Deploy do bloco | Merge `feat→base` `--no-ff` (1 commit) + gate do conjunto + blue-green como 1 item; sucesso → funcionalidade `concluida`, tarefas `deployed` | Integração: bloco vira 1 merge commit; `revert` único remove o bloco inteiro da base |
 | GF12 | Falha de deploy (§8.2) | Definitiva: revoga `deploy_autorizado` + `bloqueios.funcionalidade_id` (tarefas seguem completed) + classificação código/infra | Teste: falha código → flag revogada + bloqueio na funcionalidade, tarefas intactas; infra → bloqueio sem tarefa de correção |
 

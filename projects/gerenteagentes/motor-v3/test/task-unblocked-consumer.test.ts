@@ -155,7 +155,8 @@ describe('TaskUnblockedConsumer', () => {
     const stale = env.queries.find(q => q.sql.includes('DELETE dr FROM deploy_requests'))
     expect(stale).toBeDefined()
     expect(stale!.via).toBe('connection')
-    expect(stale!.sql).toContain("status='pending'")
+    // GF10: pedidos retidos ('aguardando_bloco') são obsoletos como os pending.
+    expect(stale!.sql).toContain("dr.status IN ('pending','aguardando_bloco')")
     expect(stale!.sql).toContain('batch_id IS NULL')
     expect(stale!.sql).toContain("dr.status='cancelled'")
     expect(stale!.sql).toContain("Adjudicação administrativa sem deploy%")

@@ -37,6 +37,7 @@ export async function cancelUnstartedDeployRequests(
       WHERE dr.tarefa_id=?
         AND (
           dr.status='pending'
+          OR dr.status='aguardando_bloco'
           OR (dr.status='running' AND db.status='pending' AND db.started_at IS NULL)
         )`,
     [reason, taskId],
