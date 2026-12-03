@@ -1,6 +1,9 @@
 # UI — Painel de Funcionalidades no Mapa de agentes (GF3)
 
 > Status: **implementada** (task-p2-1162, subtarefas 1–3, 2026-12-02).
+> Atualização (03/12, task-p2-1169, **GF10**): ao **autorizar** com `MOTOR_FEATURES_ENABLED`
+> ligada, o toggle da API passa a validar as pré-condições do bloco e **recusa com 400**
+> listando os motivos canônicos (sem gravar); o painel já exibe essa recusa inline. Ver §3 e §6.
 > Plano diretor: `FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md` §9 (Fase 0, GF3).
 > Contrato da API (GF2): `CONTRATOS_API.md` §8 — rotas de funcionalidades.
 > Componente: `projects/gerenteagentes/screens/FuncionalidadesPanel.tsx`.
@@ -43,7 +46,7 @@ exigida pela API: JWT com roles `admin`/`gerente` (`@Roles` no controller —
 |---|---|---|
 | `GET /gerenteagentes/funcionalidades` | Carrega a lista ao abrir; anexa `?managedProjectId=<id>` apenas quando há projeto gerenciado selecionado no mapa (o backend resolve `projetos_captados.id → slug`; sem filtro lista todas) | **400** (`managedProjectId` inexistente em `projetos_captados`), 401/500/rede → aviso inline, componente permanece montado |
 | `POST /gerenteagentes/funcionalidades` | Criação; body `{ projectSlug, slug, nome, descricao?, baseBranch? }` (`descricao`/`baseBranch` só enviados se preenchidos; backend default `baseBranch = "base-desenvolvimento"`) | **400** (campos obrigatórios ausentes, slug não kebab-case), **409** (`slug` duplicado no mesmo projeto — UNIQUE `(projectSlug, slug)`, a linha existente não é alterada) → mensagem inline no formulário, que **permanece aberto**; sucesso (201) fecha o formulário, limpa campos e recarrega a lista |
-| `POST /gerenteagentes/funcionalidades/:id/toggle-deploy-autorizado` | Toggle; **body omitido** — o backend usa o usuário do token como `autorizadoPor` | **404** (funcionalidade inexistente) → erro inline no item; sucesso usa o objeto retornado (novo estado) |
+| `POST /gerenteagentes/funcionalidades/:id/toggle-deploy-autorizado` | Toggle; **body omitido** — o backend usa o usuário do token como `autorizadoPor` | **404** (funcionalidade inexistente) → erro inline no item; sucesso usa o objeto retornado (novo estado). **Desde a GF10:** **400** ao autorizar com pré-condições do bloco vermelhas (`deploy_autorizado=1` só com todas as tarefas `completed`/`verified`, `sync_state='ok'` e `last_synced_base_sha == HEAD da base`) — mensagem `Autorização de deploy recusada: <código> — <rótulo>[; …]` com os motivos canônicos (`bloco_incompleto`, `sync_conflict`, `base_dessincronizada`, e o próprio da API `base_head_indisponivel` quando o git está ilegível) → exibida inline no item, switch não muda; revogação e toggle com a flag desligada nunca retornam esse 400 |
 | `POST /gerenteagentes/funcionalidades/:id/tarefas/:taskId/vincular` | Vínculo/re-vínculo; sem body | **400** (`:id`/`:taskId` não numéricos — `ParseIntPipe`; `funcionalidadeId inválido`), **404** (`Tarefa não encontrada` / `Funcionalidade não encontrada`) → erro inline no item; sucesso dispara `onTaskLinked(taskId, funcionalidadeId)` (§4) |
 
 Rotas GF2 **não consumidas** por esta UI: `GET /gerenteagentes/funcionalidades/:id`
@@ -86,17 +89,22 @@ refetch** e sem fechar/reabrir o painel.
 - **Falha de criação:** `Alert` error dentro do formulário (400/409), que fica
   aberto com os dados digitados.
 - **Falha de toggle/vínculo:** `Alert` error inline **no item** correspondente
-  (erro keyed por funcionalidade; limpo a nova tentativa).
+  (erro keyed por funcionalidade; limpo a nova tentativa). Na recusa GF10 do
+  toggle (400 ao autorizar) o texto já vem da API com os motivos canônicos — o
+  painel não pré-valida nada no front.
 - **Anti duplo-clique:** requisição em voo (`emVoo` = `criar` | `toggle:<id>` |
   `vincular:<id>`) desabilita os controles de todos os itens até concluir.
 
 ## 6. Limites explícitos do escopo entregue
 
-- **Sem pré-condições de deploy no toggle e no vínculo:** o flip grava/revoga
-  `deploy_autorizado` sem validar tarefas pendentes, `syncState` ou sha — a
-  retenção do bloco e a recusa com motivo entram na **GF10**
-  (`DeployDrainPolicy`). Idem vínculo: a UI não bloqueia vincular tarefa de
-  projeto diferente ou já em outro bloco além do oculto da lista (§2).
+- **Toggle valida na API (GF10), não no front; vínculo continua sem validação:**
+  desde a task-p2-1169 a **API** recusa autorizar com 400 + motivos canônicos
+  quando as pré-condições do bloco falham (`api/deploy-bloco-motivos.ts`, só com
+  `MOTOR_FEATURES_ENABLED` ligada; revogar nunca valida) — o painel apenas
+  reproduz a mensagem inline, sem espelhar a política no front. A retenção
+  `aguardando_bloco` no dreno do motor é a guarda final (§5.1 do doc plano
+  diretor). Idem vínculo: a UI não bloqueia vincular tarefa de projeto
+  diferente ou já em outro bloco além do oculto da lista (§2).
 - **Sem desvínculo:** não existe UI nem rota GF2 para remover vínculo — apenas
   `vincular`, que re-vincula (sobrescreve `funcionalidadeId`).
 - **Sem aplicar D10 no front:** a exclusividade do Alexandre (D10) **não** é
@@ -117,3 +125,4 @@ refetch** e sem fechar/reabrir o painel.
 | Testes do painel | `projects/gerenteagentes/screens/__tests__/FuncionalidadesPanel.test.tsx` (lista/estado vazio/erro inline, progresso N/M, criação com 400/409, toggle com estado da API + anti duplo-clique, vínculo/re-vínculo com 404 inline e recomputação sem refetch) |
 | Testes de integração | `projects/gerenteagentes/screens/__tests__/OperationMapScreen.funcionalidades.test.tsx` (botão abre drawer + GET; vazio sem erro; toggle contra mock; filtro → `managedProjectId`; vínculo recomputa sem refetch) |
 | API consumida (GF2) | `projects/gerenteagentes/api/gerenteagentes.controller.ts` + `gerenteagentes.service.ts` (seção FUNCIONALIDADES) |
+| Pré-condições do toggle (GF10) | `projects/gerenteagentes/api/deploy-bloco-motivos.ts` (espelho fiel de `motor-v3/src/deploy/DeployDrainPolicy.ts`) — testes: `api/__tests__/deploy-bloco-paridade.spec.ts` e `api/__tests__/gerenteagentes.controller.funcionalidades.spec.ts` (400 com motivos propagado pelo controller) |
