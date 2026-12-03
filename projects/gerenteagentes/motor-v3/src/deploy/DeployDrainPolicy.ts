@@ -54,3 +54,124 @@ export async function evaluateDeployDrain(
     oldestRequestId: oldest ? Number(oldest.id) : null,
   }
 }
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * GF10 — Retenção de lote por funcionalidade + pré-condições de autorização
+ * Docs: projects/gerenteagentes/docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md
+ * §5 (regra de drenagem do lote), §6 (toggle com validação) e §9 GF10.
+ *
+ * `evaluateBlockDrain` é a decisão PURA do bloco: recebe fatos já resolvidos
+ * pelo chamador (sem SQL, sem git, sem I/O). Pedidos SEM funcionalidade
+ * drenam no lote oportunista atual (retorno 'drain'); pedidos COM
+ * funcionalidade só drenam quando autorizados, com bloco completo,
+ * `sync_state='ok'` e `last_synced_base_sha == HEAD da base`. Caso
+ * contrário, ficam retidos (status visível `aguardando_bloco`) com a lista
+ * de motivos que os produziu.
+ * ────────────────────────────────────────────────────────────────────────── */
+
+/** Motivos canônicos de retenção do bloco (§5/§9 GF10). */
+export type MotivoBloco =
+  | 'autorizacao_pendente'
+  | 'bloco_incompleto'
+  | 'sync_conflict'
+  | 'base_dessincronizada'
+
+/**
+ * Tabela canônica de rótulos dos motivos de retenção (contrato dividido com
+ * a API na subtarefa 4 da tarefa — padrão "espelho fiel" do projeto: a UI
+ * reproduz exatamente estes textos).
+ */
+export const MOTIVO_BLOCO_ROTULOS: Record<MotivoBloco, string> = {
+  autorizacao_pendente: 'Autorização de deploy do bloco ainda não concedida',
+  bloco_incompleto: 'Há tarefas do bloco ainda não concluídas/verificadas',
+  sync_conflict: 'Funcionalidade em conflito de sincronização com a base',
+  base_dessincronizada: 'Última varredura divergente do HEAD atual da base',
+}
+
+/** Fatos da funcionalidade necessários para a decisão do bloco. */
+export interface BlocoFuncionalidadeFatos {
+  /** 'em_andamento' | 'concluida' (§4/D12). */
+  status: string
+  /** 'ok' | 'conflict' (§4/D12). */
+  syncState: string
+  /** SHA da base na última varredura bem-sucedida; NULL = nunca sincronizou. */
+  lastSyncedBaseSha: string | null
+  /** Decisão humana explícita (D10); o chamador converte tinyint → boolean. */
+  deployAutorizado: boolean
+}
+
+/** Fato de uma tarefa do bloco (campo `terminal_status` de task_runtime_facts). */
+export interface BlocoTarefaFatos {
+  /** 'completed' | 'cancelled' | ... ; NULL quando a tarefa não é terminal. */
+  terminalStatus: string | null
+}
+
+/** Entrada da decisão pura do bloco. */
+export interface BlockDrainFatos {
+  /** Funcionalidade do pedido; NULL/undefined = pedido avulso (lote oportunista). */
+  funcionalidade: BlocoFuncionalidadeFatos | null
+  /** Todas as tarefas vinculadas à funcionalidade (inclui não terminais). */
+  tarefas: readonly BlocoTarefaFatos[]
+  /** HEAD atual da base do projeto; NULL quando desconhecido. */
+  baseHead: string | null
+}
+
+/** Saída da decisão pura do bloco. */
+export interface BlockDrainDecision {
+  decision: 'drain' | 'retain'
+  motivos: MotivoBloco[]
+}
+
+const FUNCIONALIDADE_STATUS_CONCLUIDA = 'concluida'
+const TAREFA_TERMINAL_EXCLUIDA = 'cancelled'
+const TAREFAS_ELEGIVEIS = new Set(['completed', 'verified'])
+
+/**
+ * Decide se um pedido de deploy com funcionalidade pode entrar no lote.
+ *
+ * Regras (§5, §9 GF10):
+ * - sem funcionalidade → `'drain'` (lote oportunista atual, intocado);
+ * - funcionalidade `'concluida'` → `'drain'` (não segurar anomalia para sempre);
+ * - retenção (`'retain'`) quando qualquer pré-condição falha, com múltiplos
+ *   motivos simultâneos permitidos, em ordem canônica:
+ *   1. `deployAutorizado = false` → `'autorizacao_pendente'`;
+ *   2. alguma tarefa do bloco não-terminal-completed — tarefas `'cancelled'`
+ *      são excluídas do conjunto → `'bloco_incompleto'`;
+ *   3. `syncState ≠ 'ok'` → `'sync_conflict'`;
+ *   4. `lastSyncedBaseSha ≠ baseHead` ou `baseHead` ausente →
+ *      `'base_dessincronizada'`.
+ *
+ * Função 100% pura: não importa mysql2/git, não faz I/O, não mutar as
+ * entradas.
+ */
+export function evaluateBlockDrain(fatos: BlockDrainFatos): BlockDrainDecision {
+  const funcionalidade = fatos.funcionalidade
+  // Pedido avulso (sem funcionalidade) → lote oportunista atual.
+  if (!funcionalidade) return { decision: 'drain', motivos: [] }
+  // Bloco já encerrado não pode segurar o pedido indefinidamente (anomalia).
+  if (funcionalidade.status === FUNCIONALIDADE_STATUS_CONCLUIDA) {
+    return { decision: 'drain', motivos: [] }
+  }
+
+  const motivos: MotivoBloco[] = []
+
+  if (!funcionalidade.deployAutorizado) motivos.push('autorizacao_pendente')
+
+  const restantes = fatos.tarefas.filter((tarefa) => tarefa.terminalStatus !== TAREFA_TERMINAL_EXCLUIDA)
+  if (restantes.some((tarefa) => !TAREFAS_ELEGIVEIS.has(tarefa.terminalStatus ?? ''))) {
+    motivos.push('bloco_incompleto')
+  }
+
+  if (funcionalidade.syncState !== 'ok') motivos.push('sync_conflict')
+
+  if (
+    fatos.baseHead === null ||
+    funcionalidade.lastSyncedBaseSha === null ||
+    funcionalidade.lastSyncedBaseSha !== fatos.baseHead
+  ) {
+    motivos.push('base_dessincronizada')
+  }
+
+  if (motivos.length > 0) return { decision: 'retain', motivos }
+  return { decision: 'drain', motivos: [] }
+}
