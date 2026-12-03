@@ -192,6 +192,7 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`finished_at\` timestamp NULL DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`deploy_batches_batch_unique\` (\`batch_id\`),
     UNIQUE KEY \`deploy_batches_gate_job_unique\` (\`gate_job_id\`),
