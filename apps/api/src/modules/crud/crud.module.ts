@@ -17,6 +17,7 @@ import {
   SLUG_GESTAO_TAREFAS_GLOBAL,
 } from "./escopo/gestao-tarefas-global.escopo"
 import { VitrineIaEscopo } from "./escopo/vitrine-ia.escopo"
+import { MarketingglobalEscopo } from "./escopo/marketingglobal.escopo"
 import { VitrineWhatsappService } from "../vitrine-whatsapp/vitrine-whatsapp.service"
 import { CredenciaisCipherService } from "../vitrine-integracoes/credenciais-cipher.service"
 import { RepositorioTenancyProjectDb } from "./escopo/repositorio-tenancy.crud"
@@ -102,6 +103,10 @@ import { GestaoGlobalTasksRepository, GESTAO_GLOBAL_TASKS_REPOSITORY } from "./g
             return cipher.cifrarSeNecessario(valor)
           },
         ),
+        // Marketing Global (REQ-D-014, macro #11): única regra de backend até
+        // aqui — `audit_log` somente leitura. Sem colaboradores externos; os
+        // demais slugs seguem inalterados (extensão keyed por slug).
+        new MarketingglobalEscopo(),
       ],
     },
   ],
