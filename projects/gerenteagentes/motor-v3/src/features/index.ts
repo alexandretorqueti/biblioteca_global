@@ -9,6 +9,7 @@
 export * from './feature-branch.js'
 export * from './feature-provision.js'
 export * from './feature-slug.js'
+export * from './feature-sync-alert.js'
 export * from './feature-sync-exec.js'
 export * from './feature-sync-plan.js'
 export * from './integration-lease.js'

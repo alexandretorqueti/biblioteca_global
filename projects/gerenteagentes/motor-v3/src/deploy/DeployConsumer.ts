@@ -17,6 +17,7 @@ import { integrateCommitIntoBase, shouldAttemptIntegration } from './IntegrateOn
 import { resolvePromotionTarget, type PromotionTarget } from '../features/promotion-target.js'
 import { ensureFeatureBranch } from '../features/feature-branch.js'
 import { runFeatureSyncSweep, type FeatureSyncConflictAlert } from '../features/feature-sync-exec.js'
+import { alertFeatureSyncConflict } from '../features/feature-sync-alert.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
@@ -33,7 +34,7 @@ const execFileAsync = promisify(execFile)
 export interface FeatureSweepDeps {
   pool?: Pool
   runSweep?: typeof runFeatureSyncSweep
-  /** Override do alerta de conflito (default: log-only; chat entra na GF14). */
+  /** Override do alerta de conflito (default: alerta real no chat da tarefa; log puro em testes). */
   onConflict?: (alert: FeatureSyncConflictAlert) => void | Promise<void>
 }
 
@@ -361,7 +362,9 @@ export class DeployConsumer {
    *   evento estruturado `feature_sync_sweep_failed` e NUNCA propaga ao
    *   consumidor — o deploy disparador permanece `deployed`;
    * - falha por feature já é isolada dentro do executor (subtarefa 1);
-   * - alerta de conflito ainda log-only (chat/autofix entram na GF14).
+   * - conflito → alerta real no chat da tarefa (`alertFeatureSyncConflict`,
+   *   subtarefa 3) com eco estruturado; autofix (tarefa de correção/evento de
+   *   catálogo) segue adiado para GF13/GF14.
    */
   private async sweepFeaturesAfterDeploy(batchId: string, taskIds: string[]): Promise<void> {
     let projectSlug: string | null = null
@@ -384,8 +387,29 @@ export class DeployConsumer {
         repoPathHost: project.repoPathHost,
         projectLayout: project.projectLayout,
       }, {
-        onConflict: this.featureSweep.onConflict ?? ((alert: FeatureSyncConflictAlert) => {
+        onConflict: this.featureSweep.onConflict ?? (async (alert: FeatureSyncConflictAlert) => {
+          // Eco estruturado permanente (diagnóstico independentemente do chat).
           console.warn(JSON.stringify({ event: 'feature_sync_conflict', alert: true, batchId, ...alert }))
+          // Alerta real no chat da tarefa de contexto (primeira tarefa do lote;
+          // dedup por funcionalidade+sha da base). alertFeatureSyncConflict nunca
+          // lança: falha de DB fica no log e a varredura/deploy seguem intactos.
+          const taskIdContext = taskIds[0] ?? ''
+          const outcome = await alertFeatureSyncConflict(pool, {
+            funcionalidadeId: alert.funcionalidadeId,
+            slug: alert.slug,
+            projectSlug: alert.projectSlug,
+            branch: alert.branch,
+            arquivos: alert.arquivos,
+            baseSha: alert.baseSha,
+            featSha: alert.featSha,
+            taskIdContext,
+          }, { logger: { warn: (m: string) => console.warn(m) } })
+          if (outcome.status === 'skipped' && !taskIdContext) {
+            console.warn(JSON.stringify({
+              event: 'feature_sync_conflict_alert_skipped', batchId, reason: 'sem_contexto_tarefa',
+              funcionalidadeId: alert.funcionalidadeId, baseSha: alert.baseSha,
+            }))
+          }
         }),
       })
       console.log(JSON.stringify({
