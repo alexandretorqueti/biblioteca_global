@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 # Teste funcional do trecho de materialização de node_modules do host
-# adicionado ao deploy-blue-green.sh (incidente 2026-12-03: node_modules do
-# checkout esvaziado por npm ci interrompido -> drizzle-kit ausente no
-# bind-mount -> crash loop da API nova).
+# adicionado ao deploy-blue-green.sh (incidente 2026-12-03: npm ci
+# interrompido esvaziou os node_modules do checkout -> bind-mount sem
+# drizzle-kit/amqplib -> crash loop da API nova).
+#
+# Regressão coberta (batch deploy-651691b3): a 1ª versão checava só o
+# node_modules da raiz; projects/gerenteagentes/motor-v3/node_modules ficou
+# com restos de build (.vite) sem pacotes e o motor novo morreu por 'amqplib'
+# ausente. A função atual descobre os node_modules da imagem (raiz +
+# workspaces) e exige o marcador npm (.package-lock.json) para preservar.
 #
 # Estratégia: extrair APENAS a função materialize_host_node_modules do script
 # real (sem executar o fluxo principal) e rodá-la com `docker` mockado via
-# função bash. Cobre os três critérios:
-#   1. node_modules ausente             -> materializa a imagem
-#   2. node_modules presente e vazio    -> materializa a imagem
-#   3. node_modules presente e saudável -> NÃO toca, apenas loga preservação
+# função bash. Critérios:
+#   1. todos ausentes                -> materializa raiz + workspaces
+#   2. todos presentes e vazios      -> materializa raiz + workspaces
+#   3. todos saudáveis               -> NÃO copia nada, apenas preserva
+#   4. raiz saudável + workspace sujo -> materializa só o workspace (651691b3)
 set -uo pipefail
 
 SCRIPT="${1:-$(cd "$(dirname "$0")/.." && pwd)/deploy-blue-green.sh}"
@@ -18,6 +25,8 @@ SCRIPT="${1:-$(cd "$(dirname "$0")/.." && pwd)/deploy-blue-green.sh}"
 # Extrai a função do script real (da definição até o fechamento na coluna 0).
 FN_SRC="$(awk '/^materialize_host_node_modules\(\) \{/{flag=1} flag{print} flag && /^\}$/{exit}' "$SCRIPT")"
 [ -n "$FN_SRC" ] || { echo "FALHA: função materialize_host_node_modules não encontrada em $SCRIPT" >&2; exit 1; }
+
+MOTOR_REL="projects/gerenteagentes/motor-v3/node_modules"
 
 pass=0
 fail=0
@@ -31,21 +40,39 @@ check() { # check <desc> <rc>  (rc 0 = ok)
   fi
 }
 
-# run_case <absent|empty|healthy> -> imprime o diretório de trabalho do caso
+# run_case <absent|empty|healthy|root-ok-motor-dirty> -> imprime o workdir
 run_case() {
-  local modo="$1" work docker_log fake_src
+  local modo="$1" work docker_log fake_root fake_motor
   work="$(mktemp -d)"
   docker_log="$work/docker.log"
-  fake_src="$work/fake_img_nm"
-  mkdir -p "$fake_src/drizzle-kit/bin"
-  echo "binario" > "$fake_src/drizzle-kit/bin/drizzle-kit"
+  fake_root="$work/fake_img_root"
+  fake_motor="$work/fake_img_motor"
+  mkdir -p "$fake_root/drizzle-kit/bin"
+  echo "binario" > "$fake_root/drizzle-kit/bin/drizzle-kit"
+  echo "{}" > "$fake_root/.package-lock.json"
+  mkdir -p "$fake_motor/amqplib/lib"
+  echo "{}" > "$fake_motor/.package-lock.json"
+  echo "module" > "$fake_motor/amqplib/index.js"
 
   case "$modo" in
     absent) ;;
-    empty) mkdir -p "$work/node_modules" ;;
+    empty)
+      mkdir -p "$work/node_modules" "$work/$MOTOR_REL"
+      ;;
     healthy)
-      mkdir -p "$work/node_modules/pacote-sadio"
+      mkdir -p "$work/node_modules/pacote-sadio" "$work/$MOTOR_REL/pacote-sadio"
       echo "sentinela" > "$work/node_modules/pacote-sadio/arquivo.js"
+      echo "sentinela" > "$work/$MOTOR_REL/pacote-sadio/arquivo.js"
+      echo "{}" > "$work/node_modules/.package-lock.json"
+      echo "{}" > "$work/$MOTOR_REL/.package-lock.json"
+      ;;
+    root-ok-motor-dirty)
+      # Cenário real do batch 651691b3: raiz restaurada e saudável; workspace
+      # com restos de build (sem .package-lock.json, sem pacotes).
+      mkdir -p "$work/node_modules/pacote-sadio" "$work/$MOTOR_REL/.vite-temp"
+      echo "sentinela" > "$work/node_modules/pacote-sadio/arquivo.js"
+      echo "{}" > "$work/node_modules/.package-lock.json"
+      echo "resto" > "$work/$MOTOR_REL/.vite-temp/arquivo"
       ;;
   esac
 
@@ -54,13 +81,23 @@ run_case() {
     cd "$work"
     eval "$FN_SRC"
     DOCKER_LOG="$docker_log"
-    FAKE_SRC="$fake_src"
+    FAKE_ROOT="$fake_root"
+    FAKE_MOTOR="$fake_motor"
     # shellcheck disable=SC2317 # mock invocado indiretamente pela função testada
     docker() {
       echo "docker $*" >> "$DOCKER_LOG"
       case "$1" in
-        cp) (cd "$FAKE_SRC" && tar cf - .) ;;
-        *)  return 0 ;;
+        run)
+          printf 'node_modules\n%s\n' "$MOTOR_REL"
+          ;;
+        cp)
+          case "$2" in
+            *":/app/node_modules/."|*":./node_modules/.") (cd "$FAKE_ROOT" && tar cf - .) ;;
+            *":/app/$MOTOR_REL/."|*":./$MOTOR_REL/.") (cd "$FAKE_MOTOR" && tar cf - .) ;;
+            *) echo "docker-mock: cp inesperado: $*" >&2; return 1 ;;
+          esac
+          ;;
+        *) return 0 ;;
       esac
     }
     materialize_host_node_modules "slot-teste-api:latest" "green"
@@ -69,36 +106,56 @@ run_case() {
   echo "$work"
 }
 
-# --- Caso 1: node_modules ausente ------------------------------------------
+cp_count() { grep -c "docker cp" "$1" 2>/dev/null || true; }
+
+# --- Caso 1: tudo ausente ----------------------------------------------------
 work="$(run_case absent)"
 out="$(cat "$work/out.log")"
-echo "Caso 1 (node_modules ausente):"
-printf '%s\n' "$out" | sed 's/^/    | /'
-grep -q "docker cp" "$work/docker.log" 2>/dev/null; check "docker cp executado" $?
-[ -f "$work/node_modules/drizzle-kit/bin/drizzle-kit" ]; check "conteúdo da imagem extraído (drizzle-kit presente)" $?
-printf '%s\n' "$out" | grep -qF "[deploy-blue-green] node_modules do host materializado a partir da imagem green"; check "log canônico de materialização" $?
+echo "Caso 1 (node_modules ausentes):"
+[ "$(cp_count "$work/docker.log")" -eq 2 ]; check "docker cp executado para raiz e workspace" $?
+[ -f "$work/node_modules/drizzle-kit/bin/drizzle-kit" ]; check "conteúdo da raiz extraído (drizzle-kit)" $?
+[ -f "$work/$MOTOR_REL/amqplib/index.js" ]; check "conteúdo do workspace extraído (amqplib)" $?
+printf '%s\n' "$out" | grep -qF "[deploy-blue-green] node_modules do host materializado a partir da imagem green (node_modules)"; check "log canônico de materialização da raiz" $?
+printf '%s\n' "$out" | grep -qF "[deploy-blue-green] node_modules do host materializado a partir da imagem green ($MOTOR_REL)"; check "log canônico de materialização do workspace" $?
 grep -qE "^docker rm biblioteca-global-node-modules-" "$work/docker.log" 2>/dev/null; check "container temporário removido (docker rm)" $?
 rm -rf "$work"
 
-# --- Caso 2: node_modules presente porém vazio (cenário do incidente) -------
+# --- Caso 2: presentes porém vazios (cenário do incidente) -------------------
 work="$(run_case empty)"
 out="$(cat "$work/out.log")"
-echo "Caso 2 (node_modules vazio):"
-grep -q "docker cp" "$work/docker.log" 2>/dev/null; check "docker cp executado" $?
+echo "Caso 2 (node_modules vazios):"
+[ "$(cp_count "$work/docker.log")" -eq 2 ]; check "docker cp executado para raiz e workspace" $?
 [ -f "$work/node_modules/drizzle-kit/bin/drizzle-kit" ]; check "drizzle-kit da imagem disponível no host" $?
+[ -f "$work/$MOTOR_REL/amqplib/index.js" ]; check "amqplib da imagem disponível no workspace" $?
 printf '%s\n' "$out" | grep -qF "[deploy-blue-green] node_modules do host materializado a partir da imagem green"; check "log canônico de materialização" $?
 rm -rf "$work"
 
-# --- Caso 3: node_modules saudável (não sobrescrever) ------------------------
+# --- Caso 3: tudo saudável (não sobrescrever) ---------------------------------
 work="$(run_case healthy)"
 out="$(cat "$work/out.log")"
-echo "Caso 3 (node_modules saudável):"
+echo "Caso 3 (node_modules saudáveis):"
 if grep -q "docker cp" "$work/docker.log" 2>/dev/null; then rc=1; else rc=0; fi
 check "NÃO executou docker cp" $rc
-[ "$(cat "$work/node_modules/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "conteúdo original preservado" $?
-printf '%s\n' "$out" | grep -qF "[deploy-blue-green] node_modules do host ja presente (1 itens); preservando"; check "log de preservação com contagem de itens" $?
+[ "$(cat "$work/node_modules/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "conteúdo da raiz preservado" $?
+[ "$(cat "$work/$MOTOR_REL/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "conteúdo do workspace preservado" $?
+printf '%s\n' "$out" | grep -qF "[deploy-blue-green] node_modules do host ja presente (node_modules: 2 itens); preservando"; check "log de preservação da raiz" $?
+printf '%s\n' "$out" | grep -qF "[deploy-blue-green] node_modules do host ja presente ($MOTOR_REL: 2 itens); preservando"; check "log de preservação do workspace" $?
 if printf '%s\n' "$out" | grep -q "EXEC_ERROR"; then rc=1; else rc=0; fi
 check "função terminou com sucesso no caso saudável" $rc
+rm -rf "$work"
+
+# --- Caso 4: regressão 651691b3 (raiz ok + workspace sujo) -------------------
+work="$(run_case root-ok-motor-dirty)"
+out="$(cat "$work/out.log")"
+echo "Caso 4 (raiz saudável + workspace com restos sem marcador npm):"
+[ "$(cp_count "$work/docker.log")" -eq 1 ]; check "docker cp executado APENAS para o workspace" $?
+grep -q "docker cp .*:/app/$MOTOR_REL/." "$work/docker.log" 2>/dev/null; check "cp mirou o caminho do workspace" $?
+[ "$(cat "$work/node_modules/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "raiz intacta (não reescrita)" $?
+[ -f "$work/$MOTOR_REL/amqplib/index.js" ]; check "amqplib materializado no workspace" $?
+[ -f "$work/$MOTOR_REL/.package-lock.json" ]; check "marcador npm do workspace presente após materializar" $?
+printf '%s\n' "$out" | grep -qF "node_modules do host ja presente (node_modules:"; check "raiz logada como preservada" $?
+if printf '%s\n' "$out" | grep -q "EXEC_ERROR"; then rc=1; else rc=0; fi
+check "função terminou com sucesso" $rc
 rm -rf "$work"
 
 echo "Resultado: $pass ok, $fail falhas"
