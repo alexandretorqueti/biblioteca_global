@@ -352,7 +352,7 @@ export class WorkerLauncher {
             if (allowNoChanges) {
               return { success: true, response, hasChanges: false, buildPassed: true, attempts, ...(model ? { model } : {}) }
             }
-            if (await isDeliveredCommittedBase(context)) {
+            if (await isDeliveredCommittedBase(context, response)) {
               context.logger?.info('Base do worktree já é a entrega commitada desta subtarefa; ::DONE:: sem diff é válido', { attempts })
               return { success: true, response, hasChanges: false, noChangesNeeded: true, buildPassed: true, attempts, ...(model ? { model } : {}) }
             }
@@ -515,7 +515,7 @@ export class WorkerLauncher {
       return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
     }
     if (!hasChanges && !allowNoChanges) {
-      if (await isDeliveredCommittedBase(context)) {
+      if (await isDeliveredCommittedBase(context, response)) {
         return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
       }
       const wrongCheckoutDiagnostic = await inspectMainRepository(context, { header: '', context: null, scopeEvidence })
@@ -772,8 +772,15 @@ async function hasCommittedBaselineCorrection(context: PrimitiveContext): Promis
  * base registrada, branch do workspace vinculada a esta subtarefa e assunto do
  * commit seguindo a convenção de entrega do motor. A conclusão sem diff então
  * é legítima e fecha como no-code (a entrega já está no histórico do workspace).
+ *
+ * Laço irmão (b3635): a base re-preparada pode ser um merge de sync da
+ * integração (assunto "Merge ..."), cujo lineage já contém a entrega — ela
+ * chegou por outra task ou por merge de base, nunca como commit-único no tip.
+ * Nesse caso o resgate exige suporte duplo: um commit de entrega na convenção
+ * do motor no histórico alcançável E evidência de validação (comando +
+ * resultado) na resposta do DEV. Sem um dos dois, o gate segue bloqueando.
  */
-async function isDeliveredCommittedBase(context: PrimitiveContext): Promise<boolean> {
+async function isDeliveredCommittedBase(context: PrimitiveContext, response = ''): Promise<boolean> {
   if (!context.baseCommitSha || !context.subtaskId || !context.branchName) return false
   if (!context.branchName.includes(`-${context.subtaskId}-`)) return false
   try {
@@ -786,7 +793,15 @@ async function isDeliveredCommittedBase(context: PrimitiveContext): Promise<bool
       cwd: context.worktreePath,
       maxBuffer: DIAGNOSTIC_LIMIT,
     })
-    return /^motor-v3: tarefa .*, subtarefa \d+/.test(subjectOut.trim())
+    const subject = subjectOut.trim()
+    if (/^motor-v3: tarefa .*, subtarefa \d+/.test(subject)) return true
+    if (!/^Merge\b/.test(subject)) return false
+    if (!hasValidationEvidence(response)) return false
+    const { stdout: ancestryOut } = await execFileAsync('git', ['log', '--format=%s', '-n', '80', 'HEAD'], {
+      cwd: context.worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    return ancestryOut.split('\n').some(line => /^motor-v3: tarefa .*, subtarefa \d+/.test(line.trim()))
   } catch {
     return false
   }

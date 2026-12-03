@@ -169,6 +169,104 @@ describe('WorkerLauncher', () => {
     }
   })
 
+  // Regressão b3635: base re-preparada como merge de sync da integração — a
+  // entrega pode estar no lineage do merge (chegou por outra task) em vez de
+  // ser o assunto do HEAD.
+  const makeDeliveredMergeWorkspace = (deliveredSubject: string | null) => {
+    const repo = mkdtempSync(`${tmpdir()}/motor-delivered-merge-base-`)
+    execFileSync('git', ['init'], { cwd: repo })
+    writeFileSync(`${repo}/entrega.txt`, 'conteúdo da subtarefa\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-m', deliveredSubject ?? 'bootstrap inicial sem convenção'], { cwd: repo })
+    const first = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: repo }).toString().trim()
+    execFileSync('git', ['checkout', '-b', 'sync'], { cwd: repo })
+    writeFileSync(`${repo}/sync.txt`, 'sync da base\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-m', 'ajuste de sync'], { cwd: repo })
+    execFileSync('git', ['checkout', first], { cwd: repo })
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'merge', '--no-ff', '-m', "Merge remote-tracking branch 'origin/base-desenvolvimento' into motor-v3-work/integration-setup-x", 'sync'], { cwd: repo })
+    return { repo, commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo }).toString().trim() }
+  }
+  const evidencedDone = 'Conferi os critérios: npm ci na raiz exit 0; npm run db:generate → "No schema changes"; git status limpo — entrega já presente no histórico ::DONE::'
+
+  it('aceita ::DONE:: sem diff quando a base é merge de sync com a entrega no lineage e o DEV traz evidência (regressão b3635)', async () => {
+    const { repo, commit } = makeDeliveredMergeWorkspace('motor-v3: tarefa setup-x, subtarefa 1 — estrutura mínima')
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-x-1719-a1'
+      mockContext.subtaskId = 1719
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedDone)
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('aceita ::DONE:: sem diff no fluxo normal com base de merge entregue e evidência na resposta', async () => {
+    const { repo, commit } = makeDeliveredMergeWorkspace('motor-v3: tarefa setup-x, subtarefa 1 — estrutura mínima')
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-x-1719-a1'
+      mockContext.subtaskId = 1719
+      mockContext.baseCommitSha = commit
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: evidencedDone } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Gerar migrations e lockfile da subtarefa 2')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true })
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém o bloqueio em base de merge sem evidência de validação na resposta (gate intacto)', async () => {
+    const { repo, commit } = makeDeliveredMergeWorkspace('motor-v3: tarefa setup-x, subtarefa 1 — estrutura mínima')
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-x-1719-a1'
+      mockContext.subtaskId = 1719
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém o bloqueio em base de merge sem commit de entrega no lineage, mesmo com evidência', async () => {
+    const { repo, commit } = makeDeliveredMergeWorkspace(null)
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-x-1719-a1'
+      mockContext.subtaskId = 1719
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedDone)
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
   it('envia o contexto longo antes do header e aguarda somente após o header', async () => {
     mocks.createSession.handler.mockResolvedValue({ success: true })
     mocks.sendMessage.handler.mockResolvedValue({ success: true })
