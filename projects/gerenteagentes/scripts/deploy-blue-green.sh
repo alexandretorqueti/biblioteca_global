@@ -90,6 +90,32 @@ materialize_host_node_modules() {
   echo "[deploy-blue-green] node_modules do host materializado a partir da imagem $target"
 }
 
+materialize_motor_v3_node_modules() {
+  # Incidente deploy-651691b3 (2026-12-03): mesma classe do node_modules raiz,
+  # agora no diretório próprio do motor-v3. O bind-mount do checkout expõe ao
+  # processo do Motor apenas node_modules do host; quando um npm ci interrompido
+  # esvazia projects/gerenteagentes/motor-v3/node_modules, o Motor não resolve
+  # 'amqplib' (package-lock próprio; não faz parte do workspace raiz), o
+  # entrypoint derruba a API e o slot novo entra em crash loop -> o blue-green
+  # marca o lote como falho sem reparar o host. Quando ausente/vazio,
+  # materializa /app/projects/gerenteagentes/motor-v3/node_modules da imagem da
+  # nova stack usando o mesmo padrão da raiz. Conteúdo saudável é preservado.
+  local image="$1" target="$2" n
+  local dir="projects/gerenteagentes/motor-v3/node_modules"
+  if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+    n=$(find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+    echo "[deploy-blue-green] motor-v3 node_modules do host ja presente ($n itens); preservando"
+    return 0
+  fi
+  local nm_container="biblioteca-global-motor-v3-node-modules-$$"
+  docker create --name "$nm_container" "$image" >/dev/null
+  mkdir -p "$dir"
+  docker cp "$nm_container:/app/projects/gerenteagentes/motor-v3/node_modules/." - \
+    | tar --no-same-owner -xf - -C "$dir"
+  docker rm "$nm_container" >/dev/null
+  echo "[deploy-blue-green] motor-v3 node_modules do host materializado a partir da imagem $target"
+}
+
 slot_values() {
   case "$1" in
     blue)
@@ -402,6 +428,9 @@ echo "[deploy-blue-green] dist do motor v3 materializado a partir da imagem $tar
 # Mesma lógica de bind-mount para dependências: o entrypoint da API usa o
 # node_modules do checkout; garanta-o materializado antes do compose up.
 materialize_host_node_modules "$NEW_API_IMAGE" "$target"
+# O Motor também roda do bind-mount e resolve 'amqplib' etc. no node_modules
+# próprio do motor-v3 (incidente deploy-651691b3); garanta-o igualmente.
+materialize_motor_v3_node_modules "$NEW_API_IMAGE" "$target"
 
 # Um deploy anterior pode ter falhado entre a criação e a inicialização do
 # slot inativo. Remover somente esse projeto antes de reutilizar os nomes dos
