@@ -10,6 +10,7 @@ import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import { evaluateBlockDrain, type BlockDrainDecision } from './DeployDrainPolicy.js'
 import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
 import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
+import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { resolveBaseHeadForDeploy } from '../features/feature-sync-exec.js'
 
 export interface DeployTaskContext {
@@ -52,6 +53,12 @@ export interface DeployBatch {
   startedAt: Date | string | null
   workspacePath: string | null
   gateJobId: number | null
+  /**
+   * GF11: vínculo do lote com a funcionalidade (`deploy_batches.funcionalidade_id`,
+   * migration 0114). NULL = lote avulso/oportunista (fluxo atual). O `claimBatch`
+   * grava o vínculo quando o lote drena um bloco (1 funcionalidade = 1 batch).
+   */
+  funcionalidadeId?: number | null
   projectLayout?: 'monorepo' | 'standalone'
   repoPathHost?: string | null
   gitRemote?: string | null
@@ -118,6 +125,7 @@ interface ContextRow extends RowDataPacket {
 interface BatchRow extends RowDataPacket {
   batch_id: string; repo_path: string; base_branch: string; expected_commit: string; status: DeployBatch['status']
   remote_pid: string | null; remote_status_path: string | null; started_at: Date | string | null; workspace_path: string | null; gate_job_id: number | null
+  funcionalidade_id?: number | string | null
   project_layout?: 'monorepo' | 'standalone' | null; repo_path_host?: string | null; git_remote?: string | null
   deploy_kind?: DeployTaskContext['deployKind'] | null; deploy_script?: string | null
 }
@@ -156,6 +164,32 @@ export class DeployRepository {
   private async featuresEnabled(): Promise<boolean> {
     try { return Boolean(await this.flagResolver(MOTOR_FEATURES_ENABLED_FLAG)) }
     catch { return false }
+  }
+
+  /**
+   * GF11 (subtarefa 3 — deploy do bloco): decide se o lote deve ser composto
+   * pelo merge único `feat/<slug> → base` (`composeBlockBatch`, no
+   * `DeployConsumer`) ou pelo composeBatch oportunista de sempre.
+   *
+   * - Lote sem vínculo (`funcionalidade_id` NULL) → `null`: fluxo atual byte
+   *   a byte (lote avulso continua usando cherry-picks).
+   * - `MOTOR_FEATURES_ENABLED` desligada/ilegível → `null`: mesmo default
+   *   seguro da retenção GF10 (a flag governante manda no dispatch também).
+   * - Flag ligada + vínculo presente → devolve o slug validado pela whitelist
+   *   da GF4 (`normalizeFeatureSlug`). Registro ausente (vínculo corrompido)
+   *   LANÇA: fail-closed — sem a feat resolvida o bloco não pode ser
+   *   cherry-picado na base aos pedaços (integridade do bloco, §5).
+   */
+  async blockComposeFeatureSlug(funcionalidadeId: number | null | undefined): Promise<string | null> {
+    if (funcionalidadeId == null) return null
+    if (!(await this.featuresEnabled())) return null
+    const [rows] = await this.pool.query<Array<RowDataPacket & { slug: string | null }>>(
+      `SELECT slug FROM funcionalidades WHERE id=? LIMIT 1`, [funcionalidadeId])
+    const slug = rows[0]?.slug
+    if (!slug) {
+      throw new Error(`block_batch_feature_missing: funcionalidade ${funcionalidadeId} vinculada ao lote sem registro em funcionalidades (flag ligada: bloco nunca degrada para cherry-pick)`)
+    }
+    return normalizeFeatureSlug(slug, 'funcionalidade.slug')
   }
 
   async getEligibleTask(taskId: string): Promise<Omit<DeployTaskContext, 'integrationPath' | 'integrationBranch' | 'integrationCommit'> | null> {
@@ -1282,12 +1316,37 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       // não-prontas e nunca divide um bloco (all-or-nothing); avulsos seguem
       // sendo drenados mesmo com bloco retido. Sem candidatos com
       // funcionalidade (ou com a flag desligada) = zero queries extras.
-      const effective = await this.applyBlockClaimGuard(connection, requests, { repoPath, baseBranch })
+      const guarded = await this.applyBlockClaimGuard(connection, requests, { repoPath, baseBranch })
+      // GF11 — 1 funcionalidade = 1 batch dedicado: com a guarda ativa (flag ligada
+      // e vinculados no grupo) e membros drena-veis, o lote sai APENAS com os
+      // pedidos da funcionalidade do pedido pendente mais antigo (determinístico:
+      // a consulta de candidatos ordena por dr.id), independentemente do
+      // requested_commit de cada membro. Avulsos e pedidos de outras
+      // funcionalidades permanecem 'pending' — enqueuePendingDispatches (boot,
+      // TASK_EXECUTION_COMPLETED, reconciliador de 5 min) os re-dispara no ciclo
+      // seguinte. Guarda desativada (flag off / nenhum vinculado) = fluxo
+      // oportunista atual byte a byte, sem vínculo no lote.
+      let effective = guarded.kept
+      let batchFuncionalidadeId: number | null = null
+      if (guarded.blockAware) {
+        const oldestLinked = effective.find(row => row.funcionalidade_id != null)
+        if (oldestLinked) {
+          const linkedFnId = Number(oldestLinked.funcionalidade_id)
+          batchFuncionalidadeId = linkedFnId
+          effective = effective.filter(row => Number(row.funcionalidade_id ?? 0) === linkedFnId)
+        }
+      }
       if (effective.length === 0) { await connection.rollback(); return null }
       const batchId = `deploy-${randomUUID()}`
-      await connection.query(
-        `INSERT INTO deploy_batches (batch_id,repo_path,base_branch,expected_commit,status,created_at,updated_at)
-         VALUES (?,?,?,?, 'pending',NOW(),NOW())`, [batchId, repoPath, baseBranch, expectedCommit])
+      if (batchFuncionalidadeId != null) {
+        await connection.query(
+          `INSERT INTO deploy_batches (batch_id,repo_path,base_branch,expected_commit,status,funcionalidade_id,created_at,updated_at)
+           VALUES (?,?,?,?, 'pending',?,NOW(),NOW())`, [batchId, repoPath, baseBranch, expectedCommit, batchFuncionalidadeId])
+      } else {
+        await connection.query(
+          `INSERT INTO deploy_batches (batch_id,repo_path,base_branch,expected_commit,status,created_at,updated_at)
+           VALUES (?,?,?,?, 'pending',NOW(),NOW())`, [batchId, repoPath, baseBranch, expectedCommit])
+      }
       const ids = effective.map(row => row.id)
       const [claimed] = await connection.query<ResultSetHeader>(`UPDATE deploy_requests SET status='running',batch_id=?,started_at=NOW(),last_error=NULL,updated_at=NOW() WHERE id IN (${ids.map(() => '?').join(',')}) AND status='pending'`, [batchId, ...ids])
       // Uma resolução concorrente pode ter finalizado um request entre a
@@ -1299,6 +1358,9 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       await connection.commit()
       return {
         batch: { batchId, repoPath, baseBranch, expectedCommit, status: 'pending', remotePid: null, remoteStatusPath: null, startedAt: null, workspacePath: null, gateJobId: null,
+          // GF11: lote de bloco carrega a funcionalidade (INSERT acima com o
+          // vínculo); lote avulso/oportunista permanece com vínculo NULL.
+          funcionalidadeId: batchFuncionalidadeId,
           projectLayout: seed.project_layout === 'standalone' ? 'standalone' : 'monorepo', repoPathHost: seed.repo_path_host,
           gitRemote: seed.git_remote, deployKind: seed.deploy_kind ?? 'blue-green-api', deployScript: seed.deploy_script },
         members: effective.map(row => ({ databaseTaskId: Number(row.task_id), taskId: String(row.external_id ?? row.task_id), requestedCommit: String(row.requested_commit), projectId: Number(row.project_id), buildCommand: String(row.build_command), testCommand: String(row.test_command) })),
@@ -1363,7 +1425,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   private batchSelect(condition: string): string {
-    return `SELECT db.batch_id,db.repo_path,db.base_branch,db.expected_commit,db.status,db.remote_pid,db.remote_status_path,db.started_at,db.workspace_path,db.gate_job_id,
+    return `SELECT db.batch_id,db.funcionalidade_id,db.repo_path,db.base_branch,db.expected_commit,db.status,db.remote_pid,db.remote_status_path,db.started_at,db.workspace_path,db.gate_job_id,
       pmc.project_layout,pmc.repo_path_host,pmc.git_remote,pmc.deploy_kind,pmc.deploy_script
       FROM deploy_batches db
       LEFT JOIN deploy_requests dr ON dr.batch_id=db.batch_id
@@ -1615,7 +1677,13 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       const [batch] = await connection.query<ResultSetHeader>(`UPDATE deploy_batches SET status=?,last_error=?,finished_at=NOW(),updated_at=NOW() WHERE batch_id=? AND status IN ('pending','running')`, [finalStatus, reason, batchId])
       if (batch.affectedRows === 0) { await connection.rollback(); return [] }
       const finishedAtMs = Date.now()
-      const [requests] = await connection.query<Array<RowDataPacket & { external_id: string | null; task_id: number; requested_at: Date | string | null; started_at: Date | string | null }>>(`SELECT t.external_id,dr.tarefa_id AS task_id,dr.requested_at,dr.started_at FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id WHERE dr.batch_id=? FOR UPDATE`, [batchId])
+      // GF11 (subtarefa 5): a mesma leitura de membros traz o vínculo do lote
+      // (`deploy_batches.funcionalidade_id` — gravado pelo claimBatch apenas em
+      // lote-dedicado de bloco) e o `expected_commit` do batch (merge único M do
+      // compose do bloco) para a conclusão atômica abaixo. Colunas apenas ao fim
+      // do SELECT: mocks/leituras antigas que casam por prefixo permanecem válidas
+      // e lotes sem vínculo seguem o fluxo byte a byte.
+      const [requests] = await connection.query<Array<RowDataPacket & { external_id: string | null; task_id: number; requested_at: Date | string | null; started_at: Date | string | null; batch_funcionalidade_id: number | string | null; batch_expected_commit: string | null }>>(`SELECT t.external_id,dr.tarefa_id AS task_id,dr.requested_at,dr.started_at,db.funcionalidade_id AS batch_funcionalidade_id,db.expected_commit AS batch_expected_commit FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id INNER JOIN deploy_batches db ON db.batch_id=dr.batch_id WHERE dr.batch_id=? FOR UPDATE`, [batchId])
       await connection.query(`UPDATE deploy_requests SET status=?,last_error=?,finished_at=NOW(),updated_at=NOW() WHERE batch_id=? AND status='running'`, [finalStatus, reason, batchId])
       if (!success) await connection.query(`INSERT INTO bloqueios (tarefa_id,subtarefa_id,block_reason,block_command,block_excerpt,blocked_at)
         SELECT tarefa_id,NULL,'deploy_failed',?, ?,NOW() FROM deploy_requests WHERE batch_id=?`, [`motor-v3:deploy:${batchId}`, String(reason ?? 'Falha no deploy').slice(0, 500), batchId])
@@ -1656,7 +1724,13 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           await this.insertOutbox(connection, blocked)
         }
       }
+      let blockCompletion: { funcionalidadeId: number; batchId: string; mergeCommitSha: string | null; featureStatusUpdated: boolean } | null = null
       if (success) {
+        // GF11 (subtarefa 5): encerramento atômico do bloco — a funcionalidade
+        // vira `concluida` na MESMA transação que marca batch/requests como
+        // succeeded e emite TASK_DEPLOYED por membro. Caminho de falha jamais
+        // passa aqui (revogação/bloqueio definitivos são GF12, §8.2).
+        blockCompletion = await this.completeFeatureBlock(connection, batchId, requests)
         const taskIds = requests.map(row => Number(row.task_id))
         const dependentTasks = await this.findDependentTasks(connection, batchId, taskIds)
         for (const dependent of dependentTasks) {
@@ -1680,8 +1754,53 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           WHERE id=1 AND locked_by=?`, [batchId],
       )
       await connection.commit()
+      // Eco estruturado do encerramento do bloco (mesmo padrão dos eventos GF8/GF11):
+      // publicado somente com a transação confirmada; reações de catálogo chegam na GF13.
+      if (blockCompletion) {
+        console.log(JSON.stringify({ event: 'feature_block_completed', ...blockCompletion }))
+      }
       return requests.map(row => String(row.external_id ?? row.task_id))
     } catch (error) { await connection.rollback(); throw error } finally { connection.release() }
+  }
+
+  /**
+   * GF11 (subtarefa 5): conclusão da funcionalidade do bloco dentro da
+   * transação de `completeBatch` (sucesso). Regras:
+   * - lote sem vínculo (`deploy_batches.funcionalidade_id` NULL) → no-op byte a
+   *   byte (fluxo oportunista/avulso intocado, sem queries extras);
+   * - `UPDATE funcionalidades SET status='concluida'` condicionado a
+   *   `status='em_andamento'`: recondução do commit (batch já terminal → a
+   *   transação inteira sai antes daqui; vínculo já concluído → 0 rows) nunca
+   *   reverte nem duplica; nada mais da entidade é tocado — `deploy_autorizado`,
+   *   `sync_state`, `last_synced_base_sha` e a branch `feat/<slug>` permanecem
+   *   como estão (§4: encerramento é só de status; a branch é preservada);
+   * - merge commit do bloco: evidência registrada pelo promote
+   *   (`task_runtime_facts.merge_commit_sha`, gravado por `recordBatchMergeCommit`
+   *   com escopo do batch) com fallback ao `expected_commit` do lote (o compose
+   *   do bloco grava exatamente o merge único `feat→base` `--no-ff`);
+   * - o evento estruturado `feature_block_completed` é devolvido ao chamador e
+   *   ecoado somente após o commit (nunca loga conclusão que não comitou).
+   */
+  private async completeFeatureBlock(
+    connection: PoolConnection,
+    batchId: string,
+    requests: Array<RowDataPacket & { batch_funcionalidade_id: number | string | null; batch_expected_commit: string | null }>,
+  ): Promise<{ funcionalidadeId: number; batchId: string; mergeCommitSha: string | null; featureStatusUpdated: boolean } | null> {
+    const linked = requests.find(row => row.batch_funcionalidade_id != null)
+    if (!linked) return null
+    const funcionalidadeId = Number(linked.batch_funcionalidade_id)
+    if (!Number.isFinite(funcionalidadeId) || funcionalidadeId <= 0) return null
+    const [factRows] = await connection.query<Array<RowDataPacket & { merge_commit_sha: string | null }>>(
+      `SELECT f.merge_commit_sha FROM task_runtime_facts f
+         INNER JOIN deploy_requests dr ON dr.tarefa_id = f.tarefa_id
+        WHERE dr.batch_id=? AND f.merge_commit_sha IS NOT NULL
+        ORDER BY dr.id LIMIT 1`, [batchId])
+    const mergeCommitSha = String(factRows[0]?.merge_commit_sha ?? linked.batch_expected_commit ?? '').trim() || null
+    const [updated] = await connection.query<ResultSetHeader>(
+      `UPDATE funcionalidades SET status='concluida',updated_at=NOW() WHERE id=? AND status='em_andamento'`,
+      [funcionalidadeId],
+    )
+    return { funcionalidadeId, batchId, mergeCommitSha, featureStatusUpdated: Number(updated?.affectedRows ?? 0) > 0 }
   }
 
   /**
@@ -1874,15 +1993,18 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    * não-prontos e nunca divide um bloco (irmão pendente fora do conjunto de
    * candidatos = all-or-nothing → segura os membros). Nunca segura avulso.
    * Sem candidato com funcionalidade (ou flag desligada) = zero queries extras.
+   * `blockAware` (GF11) informa ao claimBatch que a guarda esteve ativa (flag
+   * ligada E candidatos vinculados) — só nesse caso o lote drena como batch
+   * dedicado de uma única funcionalidade.
    */
   private async applyBlockClaimGuard<T extends RowDataPacket & { id: number; funcionalidade_id: number | string | null }>(
     connection: PoolConnection,
     requests: T[],
     scope: { repoPath: string; baseBranch: string },
-  ): Promise<T[]> {
+  ): Promise<{ kept: T[]; blockAware: boolean }> {
     const fnIds = [...new Set(requests.filter(row => row.funcionalidade_id != null).map(row => Number(row.funcionalidade_id)))]
-    if (fnIds.length === 0) return requests
-    if (!(await this.featuresEnabled())) return requests
+    if (fnIds.length === 0) return { kept: requests, blockAware: false }
+    if (!(await this.featuresEnabled())) return { kept: requests, blockAware: false }
     const decisions = await this.loadBlockDecisions(connection, fnIds.map(funcionalidadeId => ({
       funcionalidadeId, repoPath: scope.repoPath, baseBranch: scope.baseBranch,
     })))
@@ -1907,7 +2029,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       const held = requests.filter(row => !kept.includes(row)).map(row => Number(row.id)).join(', ')
       console.warn(`[DeployRepository] Claim adiado para pedidos de bloco não-pronto: ${held}`)
     }
-    return kept
+    return { kept, blockAware: true }
   }
 
   private async insertPendingDispatches(connection: PoolConnection): Promise<number> {
@@ -1929,7 +2051,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   private mapBatch(row: BatchRow): DeployBatch {
-    return { batchId: row.batch_id, repoPath: row.repo_path, baseBranch: row.base_branch, expectedCommit: row.expected_commit, status: row.status, remotePid: row.remote_pid, remoteStatusPath: row.remote_status_path, startedAt: row.started_at, workspacePath: row.workspace_path, gateJobId: row.gate_job_id == null ? null : Number(row.gate_job_id),
+    return { batchId: row.batch_id, repoPath: row.repo_path, baseBranch: row.base_branch, expectedCommit: row.expected_commit, status: row.status, remotePid: row.remote_pid, remoteStatusPath: row.remote_status_path, startedAt: row.started_at, workspacePath: row.workspace_path, gateJobId: row.gate_job_id == null ? null : Number(row.gate_job_id), funcionalidadeId: row.funcionalidade_id == null ? null : Number(row.funcionalidade_id),
       projectLayout: row.project_layout === 'standalone' ? 'standalone' : 'monorepo', repoPathHost: row.repo_path_host ?? null,
       gitRemote: row.git_remote ?? null, deployKind: row.deploy_kind ?? 'blue-green-api', deployScript: row.deploy_script ?? null }
   }

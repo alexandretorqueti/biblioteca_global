@@ -463,6 +463,37 @@ export const deployRequests = mysqlTable("deploy_requests", {
   tarefaIdx: uniqueIndex("deploy_requests_tarefa_unique").on(table.tarefaId),
 }))
 
+/**
+ * Lote de deploy (tabelas do motor; DDL físico nas migrations 0061/0062/0114).
+ * `funcionalidadeId` (GF11, migration 0114): vínculo do lote com a funcionalidade;
+ * NULL = lote avulso/oportunista. A FK física é criada na migration (mesmo padrão
+ * de deploy_requests.funcionalidadeId — 0112).
+ */
+export const deployBatches = mysqlTable("deploy_batches", {
+  id: bigint("id", { mode: "number", unsigned: true }).primaryKey().autoincrement(),
+  batchId: varchar("batch_id", { length: 100 }).notNull(),
+  repoPath: varchar("repo_path", { length: 1000 }).notNull(),
+  baseBranch: varchar("base_branch", { length: 255 }).notNull(),
+  expectedCommit: varchar("expected_commit", { length: 64 }).notNull(),
+  workspacePath: varchar("workspace_path", { length: 1000 }),
+  gateJobId: bigint("gate_job_id", { mode: "number", unsigned: true }),
+  status: mysqlEnum("status", ["pending", "running", "succeeded", "failed"])
+    .notNull()
+    .default("pending"),
+  remotePid: varchar("remote_pid", { length: 64 }),
+  remoteStatusPath: varchar("remote_status_path", { length: 1000 }),
+  lastError: text("last_error"),
+  startedAt: timestamp("started_at"),
+  finishedAt: timestamp("finished_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
+  // GF11: lote do bloco → funcionalidade; NULL = avulso (fluxo atual intocado).
+  funcionalidadeId: bigint("funcionalidade_id", { mode: "number", unsigned: true }),
+}, (table) => ({
+  batchIdx: uniqueIndex("deploy_batches_batch_unique").on(table.batchId),
+  gateJobIdx: uniqueIndex("deploy_batches_gate_job_unique").on(table.gateJobId),
+}))
+
 /** Fatos transitórios/terminais que compõem o status derivado da tarefa. */
 export const taskRuntimeFacts = mysqlTable("task_runtime_facts", {
   tarefaId: bigint("tarefa_id", { mode: "number", unsigned: true })
