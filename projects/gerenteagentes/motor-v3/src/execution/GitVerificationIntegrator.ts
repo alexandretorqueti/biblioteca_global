@@ -59,20 +59,50 @@ export class GitVerificationIntegrator {
     const alreadyIntegrated = await execFileAsync('git', ['merge-base', '--is-ancestor', commit.trim(), 'HEAD'], { cwd: integration.path })
       .then(() => true, () => false)
     // O cherry-pick cria um novo SHA, portanto o commit original do worktree
-    // não se torna ancestral da branch de integração. `git cherry` identifica
-    // o patch equivalente e evita repetir um cherry-pick idempotente.
-    const patchAlreadyIntegrated = !alreadyIntegrated && await execFileAsync('git', ['cherry', 'HEAD', commit.trim()], { cwd: integration.path })
-      .then(({ stdout }) => stdout.split('\n').some(line => line.startsWith('- ')), () => false)
-    if (!alreadyIntegrated && !patchAlreadyIntegrated) {
-      await this.operationState.recover(integration.path)
-      try {
-        await execFileAsync('git', ['cherry-pick', commit.trim()], { cwd: integration.path })
-      } catch (error) {
+    // não se torna ancestral da branch de integração. Entregas com mais de um
+    // commit pendente (ex.: entrega do dev + correção do monitor sobre o mesmo
+    // arquivo) não podem integrar apenas o tip: o diff do tip contra um pai que
+    // nunca foi aplicado gera conflito modify/delete (b3633, família b3615).
+    // `git cherry` continua sendo o atalho de idempotência quando todos os
+    // patches já estão na integração.
+    if (!alreadyIntegrated) {
+      const pending = await this.pendingCommits(integration.path, context.workspaceBaseCommit, commit.trim())
+      if (pending.length) {
         await this.operationState.recover(integration.path)
-        throw error
+        for (const sha of pending) {
+          try {
+            await execFileAsync('git', ['cherry-pick', sha], { cwd: integration.path })
+          } catch (error) {
+            const detail = `${error instanceof Error ? error.message : String(error)} ${(error as { stderr?: string }).stderr ?? ''}`
+            // Patch já aplicado por outro caminho (conteúdo igual, patch-id
+            // diferente) produz cherry-pick vazio: pular mantém o progresso do
+            // intervalo em vez de bloquear em loop.
+            if (/now empty/i.test(detail)) {
+              await execFileAsync('git', ['cherry-pick', '--skip'], { cwd: integration.path }).catch(() => undefined)
+              continue
+            }
+            await this.operationState.recover(integration.path)
+            throw error
+          }
+        }
       }
     }
     const { stdout: integrated } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: integration.path })
     return { commitSha: commit.trim(), integrationCommitSha: integrated.trim() }
+  }
+
+  /**
+   * Commits de `base..tip` ainda sem patch equivalente na integração, do mais
+   * antigo ao mais novo (ordem de aplicação). Quando `git cherry` não reporta
+   * nenhum pendente, a entrega já está integrada e nada é aplicado; quando os
+   * comandos auxiliares falham, preserva-se o comportamento histórico de
+   * aplicar somente o tip (o erro então aparece alto, nunca silencioso).
+   */
+  private async pendingCommits(integrationPath: string, baseCommit: string, tipCommit: string): Promise<string[]> {
+    const { stdout: cherry } = await execFileAsync('git', ['cherry', 'HEAD', tipCommit], { cwd: integrationPath }).catch(() => ({ stdout: null as string | null }))
+    if (cherry !== null && !cherry.split('\n').some(line => line.startsWith('+ '))) return []
+    const { stdout: revList } = await execFileAsync('git', ['rev-list', '--reverse', '--no-merges', `${baseCommit}..${tipCommit}`], { cwd: integrationPath }).catch(() => ({ stdout: null as string | null }))
+    const commits = (revList ?? '').split('\n').map(line => line.trim()).filter(Boolean)
+    return commits.length ? commits : [tipCommit]
   }
 }
