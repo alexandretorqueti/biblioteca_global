@@ -233,8 +233,10 @@ export class DeployRepository {
    * aguardando:
    * - tarefas na fila de espera de execução (motor_execution_wait_queue 'waiting')
    *   — cobre "pendentes de análise" e "pendentes de desenvolvimento" acionáveis;
-   * - subtarefas 'pending' de tarefas vivas (não pausadas, sem estado terminal);
-   * - bloqueios em aberto (pendentes de correção);
+   * - subtarefas 'pending' de tarefas vivas (não pausadas, sem estado terminal,
+   *   SEM bloqueio em aberto — tarefa bloqueada não é bombeável);
+   * - bloqueios em aberto sendo trabalhados pelo monitor (missão 'monitor'
+   *   ativa em motor_active_executions);
    * - missões de monitor ativas (sendo corrigidas pelo monitor).
    * Tarefas pausadas/canceladas/concluídas e tarefas seguradas pelo gate de
    * setup (capacity_waiting fora da fila de execução) NÃO bloqueiam — podem
@@ -246,6 +248,16 @@ export class DeployRepository {
    * tarefa aguardava o deploy sair (deadlock request 437 × tarefa 1107).
    * Quando o deploy é claimado, o pedido sai de 'pending', o dreno desativa e
    * o OrphanCapacityQueueReconciler retoma a tarefa (resumeDeployDrainWaits).
+   * Tarefas BLOQUEADAS (bloqueios.resolved_at IS NULL sem missão de monitor
+   * ativa) também NÃO bloqueiam o dreno (incidente 2026-12-03, deadlock
+   * tarefa 1181 × batches 1167/1175/1184): a tarefa bloqueada espera resolução
+   * HUMANA no Mapa de agentes e pode ficar dias parada, mas suas subtarefas
+   * 'pending' e seu bloqueio aberto eram contados como trabalho acionável —
+   * o deploy adiava para sempre e o pump segurava análise/dev em
+   * 'deploy_drain', parando o motor inteiro. Simétrico ao critério de
+   * elegibilidade do DeployDrainPolicy.evaluateDeployDrain, que já exclui
+   * pedidos de tarefas com bloqueio em aberto. Bloqueio com monitor trabalhando
+   * continua bloqueando o dreno (via blocos_abertos + monitor_ativo).
    * Reversível sem deploy: motor.deploy.require_pipeline_drained=false em
    * motor_configuracoes volta ao comportamento antigo (só in-flight).
    */
@@ -264,8 +276,17 @@ export class DeployRepository {
            JOIN tarefas t ON t.id = s.tarefa_id
            LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id
           WHERE s.status='pending' AND t.paused_at IS NULL AND f.terminal_status IS NULL
-            AND COALESCE(f.capacity_wait_reason_code, '') <> 'deploy_drain') AS dev_pendente,
-        (SELECT COUNT(*) FROM bloqueios WHERE resolved_at IS NULL) AS blocos_abertos,
+            AND COALESCE(f.capacity_wait_reason_code, '') <> 'deploy_drain'
+            AND NOT EXISTS (
+              SELECT 1 FROM bloqueios b
+               WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL
+            )) AS dev_pendente,
+        (SELECT COUNT(*) FROM bloqueios b
+          WHERE b.resolved_at IS NULL
+            AND EXISTS (
+              SELECT 1 FROM motor_active_executions ae
+               WHERE ae.tarefa_id = b.tarefa_id AND ae.phase = 'monitor'
+            )) AS blocos_abertos,
         (SELECT COUNT(*) FROM motor_active_executions WHERE phase='monitor') AS monitor_ativo`)
     const row = rows[0]
     const blockers: string[] = []
