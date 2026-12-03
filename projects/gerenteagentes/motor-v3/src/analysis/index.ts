@@ -9,6 +9,7 @@ export {
   type FeatureSiblingTask,
   type FeatureContextBlockOptions,
 } from './FeatureContextPrompt.js'
+export { loadFeatureContextData, type FeatureContextData } from './FeatureContextData.js'
 export {
   splitAnalysisDescription,
   buildAnalysisContextMessage,
