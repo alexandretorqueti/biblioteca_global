@@ -2,6 +2,12 @@ import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 
 export const MONITOR_RESOLUTION_PROMPT_KEY = 'monitor.resolucao_bloqueio'
 
+/** Marcador do bloco de soluções conhecidas no prompt (task-p2-1180). */
+export const MONITOR_SOLUCOES_MARKER = '{solucoes_conhecidas}'
+
+/** Substituição quando o chamador informa o campo vazio (task-p2-1180). */
+export const MONITOR_SEM_SOLUCOES_PLACEHOLDER = '(nenhuma solucao registrada)'
+
 export interface MonitorPromptMarkers {
   taskId: string
   taskTitle: string
@@ -14,6 +20,17 @@ export interface MonitorPromptMarkers {
   blockReason: string
   blockCommand: string
   evidence: string
+  /**
+   * Bloco "soluções conhecidas" do catálogo do Monitor (task-p2-1180).
+   * Quando informado, o resolver SEMPRE substitui `{solucoes_conhecidas}`:
+   * string vazia/branca ⇒ `MONITOR_SEM_SOLUCOES_PLACEHOLDER`. Quando omitido
+   * (undefined), o marcador sobrevive à resolução para preenchimento
+   * posterior do chamador — retrocompatibilidade com
+   * `MonitorResolutionConsumer`, que consulta o catálogo depois do resolve
+   * e injeta via `renderKnownSolutions`, e com versões ativas antigas do
+   * prompt, que não trazem o marcador.
+   */
+  solucoesConhecidas?: string
 }
 
 export interface ResolvedMonitorPrompt {
@@ -59,6 +76,12 @@ export class MonitorPromptResolver {
       '**MOTIVOBLOQUEIO**': markers.blockReason,
       '**COMANDO**': markers.blockCommand,
       '**EVIDENCIA**': markers.evidence,
+      // task-p2-1180: substituição condicionada — campo omitido preserva o
+      // marcador para o chamador preencher após a resolução (consumidor
+      // injeta via renderKnownSolutions); vazio ⇒ placeholder explícito.
+      ...(markers.solucoesConhecidas !== undefined
+        ? { [MONITOR_SOLUCOES_MARKER]: markers.solucoesConhecidas.trim() || MONITOR_SEM_SOLUCOES_PLACEHOLDER }
+        : {}),
     })
     const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT INTO prompts_execucoes

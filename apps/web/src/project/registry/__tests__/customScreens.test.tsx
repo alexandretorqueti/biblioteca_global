@@ -78,6 +78,7 @@ describe("registry de telas custom", () => {
       "gerenteagentes-prompts",
       "gerenteagentes-motor-v3-tabelas",
       "gerenteagentes-test-history",
+      "gerenteagentes-monitor-solucoes",
       "gerenteagentes-relatorios-modelos",
       "gerenteagentes-configuracoes",
       "gestao-de-tarefas-global-dashboard",

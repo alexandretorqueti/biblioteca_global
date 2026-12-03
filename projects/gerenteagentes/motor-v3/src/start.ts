@@ -533,6 +533,9 @@ async function start() {
       undefined, // githubKnownHostsPath: default do construtor
       undefined, // githubPreflightTimeoutMs: default do construtor
       taskEvents,
+      undefined, // reconcileRetrySeconds: default do construtor (env)
+      // GF8: varredura pós-deploy usa o pool do motor (executor default).
+      { pool },
     )
     const gateTransport = new RabbitMqTransport({
       url: rabbitUrl, exchange: process.env.MOTOR_RABBITMQ_EXCHANGE || 'motor',

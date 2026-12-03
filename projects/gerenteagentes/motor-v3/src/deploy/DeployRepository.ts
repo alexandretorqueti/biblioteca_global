@@ -6,6 +6,7 @@ import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.j
 import { buildRetryExecutionId } from './retryExecutionId.js'
 import { isIntegrateOnVerifyEnabled } from './IntegrateOnVerify.js'
 import { withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
+import { resolveTaskLineageBase } from '../features/lineage-base.js'
 
 export interface DeployTaskContext {
   taskId: string
@@ -54,6 +55,18 @@ export interface DeployBatch {
   deployScript?: string | null
 }
 
+/**
+ * GF8: identidade do projeto do lote confirmado, resolvida para a varredura
+ * pós-deploy (`runFeatureSyncSweep`). `repoPathHost`/`projectLayout` seguem o
+ * mesmo shape de `DeployTaskContext` (mapeamento container↔host).
+ */
+export interface BatchProjectForFeatureSync {
+  projectSlug: string
+  repoPath: string
+  repoPathHost: string | null
+  projectLayout: 'monorepo' | 'standalone'
+}
+
 export interface DeployBatchMember {
   databaseTaskId: number
   taskId: string
@@ -77,7 +90,13 @@ export interface MemberConflictResult {
 export interface IntegrationBranchSyncTarget {
   taskId: string
   repoPath: string
+  /**
+   * Base efetiva do sync. GF6: tarefa vinculada a funcionalidade recebe
+   * `feat/<slug>` (linhagem da tarefa); sem vínculo, permanece a base do lote.
+   */
   baseBranch: string
+  /** GF6: ref de linhagem resolvida (auditoria no log); ausente sem vínculo. */
+  lineageBranch?: string
 }
 
 interface ContextRow extends RowDataPacket {
@@ -214,8 +233,10 @@ export class DeployRepository {
    * aguardando:
    * - tarefas na fila de espera de execução (motor_execution_wait_queue 'waiting')
    *   — cobre "pendentes de análise" e "pendentes de desenvolvimento" acionáveis;
-   * - subtarefas 'pending' de tarefas vivas (não pausadas, sem estado terminal);
-   * - bloqueios em aberto (pendentes de correção);
+   * - subtarefas 'pending' de tarefas vivas (não pausadas, sem estado terminal,
+   *   SEM bloqueio em aberto — tarefa bloqueada não é bombeável);
+   * - bloqueios em aberto sendo trabalhados pelo monitor (missão 'monitor'
+   *   ativa em motor_active_executions);
    * - missões de monitor ativas (sendo corrigidas pelo monitor).
    * Tarefas pausadas/canceladas/concluídas e tarefas seguradas pelo gate de
    * setup (capacity_waiting fora da fila de execução) NÃO bloqueiam — podem
@@ -227,6 +248,16 @@ export class DeployRepository {
    * tarefa aguardava o deploy sair (deadlock request 437 × tarefa 1107).
    * Quando o deploy é claimado, o pedido sai de 'pending', o dreno desativa e
    * o OrphanCapacityQueueReconciler retoma a tarefa (resumeDeployDrainWaits).
+   * Tarefas BLOQUEADAS (bloqueios.resolved_at IS NULL sem missão de monitor
+   * ativa) também NÃO bloqueiam o dreno (incidente 2026-12-03, deadlock
+   * tarefa 1181 × batches 1167/1175/1184): a tarefa bloqueada espera resolução
+   * HUMANA no Mapa de agentes e pode ficar dias parada, mas suas subtarefas
+   * 'pending' e seu bloqueio aberto eram contados como trabalho acionável —
+   * o deploy adiava para sempre e o pump segurava análise/dev em
+   * 'deploy_drain', parando o motor inteiro. Simétrico ao critério de
+   * elegibilidade do DeployDrainPolicy.evaluateDeployDrain, que já exclui
+   * pedidos de tarefas com bloqueio em aberto. Bloqueio com monitor trabalhando
+   * continua bloqueando o dreno (via blocos_abertos + monitor_ativo).
    * Reversível sem deploy: motor.deploy.require_pipeline_drained=false em
    * motor_configuracoes volta ao comportamento antigo (só in-flight).
    */
@@ -245,8 +276,17 @@ export class DeployRepository {
            JOIN tarefas t ON t.id = s.tarefa_id
            LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id
           WHERE s.status='pending' AND t.paused_at IS NULL AND f.terminal_status IS NULL
-            AND COALESCE(f.capacity_wait_reason_code, '') <> 'deploy_drain') AS dev_pendente,
-        (SELECT COUNT(*) FROM bloqueios WHERE resolved_at IS NULL) AS blocos_abertos,
+            AND COALESCE(f.capacity_wait_reason_code, '') <> 'deploy_drain'
+            AND NOT EXISTS (
+              SELECT 1 FROM bloqueios b
+               WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL
+            )) AS dev_pendente,
+        (SELECT COUNT(*) FROM bloqueios b
+          WHERE b.resolved_at IS NULL
+            AND EXISTS (
+              SELECT 1 FROM motor_active_executions ae
+               WHERE ae.tarefa_id = b.tarefa_id AND ae.phase = 'monitor'
+            )) AS blocos_abertos,
         (SELECT COUNT(*) FROM motor_active_executions WHERE phase='monitor') AS monitor_ativo`)
     const row = rows[0]
     const blockers: string[] = []
@@ -1435,13 +1475,51 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   /**
+   * GF8: projeto do lote com deploy CONFIRMADO, para a varredura base→feat.
+   * Mesma fonte do cleanup/repoPathForTask: `deploy_requests.repo_path` do lote
+   * (o pedido mais novo determina o projeto; o lote é agrupado por repo/base,
+   * portanto todas as tarefas compartilham o mesmo repositório). O slug vem de
+   * `projetos_captados.slug` — a mesma origem de `funcionalidades.project_slug`
+   * (GF2) — e o mapeamento container↔host de `projeto_motor_config`, respeitando
+   * o padrão de feature-provision (repoPath + repoPathHost + projectLayout).
+   * Somente leitura: nenhuma escrita em deploy_requests/tarefas.
+   */
+  async batchProjectForFeatureSync(batchId: string): Promise<BatchProjectForFeatureSync | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      project_slug: string | null; repo_path: string | null
+      repo_path_host: string | null; project_layout: string | null
+    }>>(
+      `SELECT pc.slug AS project_slug,dr.repo_path,pmc.repo_path_host,pmc.project_layout
+         FROM deploy_requests dr
+         INNER JOIN tarefas t ON t.id=dr.tarefa_id
+         INNER JOIN projetos_captados pc ON pc.id=t.projeto_id
+         LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
+        WHERE dr.batch_id=? AND dr.repo_path IS NOT NULL AND pc.slug IS NOT NULL
+        ORDER BY dr.id DESC LIMIT 1`, [batchId])
+    const row = rows[0]
+    if (!row?.project_slug || !row.repo_path) return null
+    return {
+      projectSlug: String(row.project_slug),
+      repoPath: String(row.repo_path),
+      repoPathHost: row.repo_path_host ? String(row.repo_path_host) : null,
+      projectLayout: row.project_layout === 'standalone' ? 'standalone' : 'monorepo',
+    }
+  }
+
+  /**
    * Tarefas interrompidas que pertencem ao mesmo repositório/branch do lote.
    * A confirmação do worktree e da ref local é deliberadamente feita pela
    * camada Git: dados persistidos não provam que os artefatos ainda existem.
+   *
+   * GF6: tarefas vinculadas a funcionalidade sincronizam a integração a partir
+   * de `feat/<slug>` (herdam as irmãs já integradas), resolvido por
+   * `resolveTaskLineageBase` por target. Sem vínculo, o SELECT é equivalente
+   * ao histórico (apenas colunas extras via LEFT JOIN) e a base efetiva
+   * permanece a base do lote.
    */
   async integrationBranchesAwaitingBaseSync(batchId: string): Promise<IntegrationBranchSyncTarget[]> {
-    const [rows] = await this.pool.query<Array<RowDataPacket & { external_id: string | null; id: number; repo_path: string; base_branch: string }>>(
-      `SELECT t.id,t.external_id,pmc.repo_path,b.base_branch
+    const [rows] = await this.pool.query<Array<RowDataPacket & { external_id: string | null; id: number; repo_path: string; base_branch: string; funcionalidade_id: number | string | null; funcionalidade_slug: string | null }>>(
+      `SELECT t.id,t.external_id,pmc.repo_path,b.base_branch,t.funcionalidade_id,fn.slug AS funcionalidade_slug
          FROM deploy_batches b
          INNER JOIN tarefas t
            ON t.projeto_id IN (
@@ -1452,6 +1530,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
            )
          INNER JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
          LEFT JOIN task_runtime_facts f ON f.tarefa_id=t.id
+         LEFT JOIN funcionalidades fn ON fn.id=t.funcionalidade_id
         WHERE b.batch_id=?
           AND pmc.repo_path=b.repo_path
           AND pmc.branch_trabalho=b.base_branch
@@ -1467,11 +1546,23 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           )`,
       [batchId],
     )
-    return rows.map(row => ({
-      taskId: String(row.external_id ?? row.id),
-      repoPath: String(row.repo_path),
-      baseBranch: String(row.base_branch),
-    }))
+    return rows.map(row => {
+      const baseBranch = String(row.base_branch)
+      // GF6: vínculo → a integração da tarefa sincroniza da feat; sem vínculo
+      // (funcionalidade_id NULL) resolveTaskLineageBase devolve null e o
+      // target permanece byte a byte o shape histórico.
+      const lineage = resolveTaskLineageBase({
+        funcionalidadeId: row.funcionalidade_id,
+        funcionalidadeSlug: row.funcionalidade_slug,
+        baseBranch,
+      })
+      return {
+        taskId: String(row.external_id ?? row.id),
+        repoPath: String(row.repo_path),
+        baseBranch: lineage ? lineage.lineageBranch : baseBranch,
+        ...(lineage ? { lineageBranch: lineage.lineageBranch } : {}),
+      }
+    })
   }
 
   async completeBatch(batchId: string, success: boolean, reason: string | null, source: QueueMessage, deployKind: DeployTaskContext['deployKind'] = source.payload?.deployKind as DeployTaskContext['deployKind']): Promise<string[]> {

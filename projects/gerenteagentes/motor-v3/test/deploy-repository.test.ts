@@ -636,6 +636,34 @@ describe('DeployRepository — liberação de deploy com pipeline drenado (2026-
     expect(devPendenteSubquery).toMatch(/COALESCE\(\s*\w+\.capacity_wait_reason_code,\s*''\s*\)\s*<>\s*'deploy_drain'/)
   })
 
+  it('contagens de drenagem excluem tarefas bloqueadas aguardando humano (incidente 1181, 2026-12-03)', async () => {
+    // Deadlock 2026-12-03: tarefa 1181 bloqueada (subtask_terminal_failure,
+    // bloqueio aguardando resolução humana no Mapa de agentes) mantinha 5
+    // subtarefas 'pending' + 1 bloqueo aberto contados como trabalho acionável
+    // → deploy adiava para sempre e o pump segurava análise/dev em
+    // 'deploy_drain'. Tarefa bloqueada sem missão de monitor ativa NÃO é
+    // trabalho acionável: dev_pendente exclui tarefas com bloqueo aberto e
+    // blocos_abertos só conta bloqueios com monitor trabalhando.
+    const { repo, queries } = createClearanceRepo()
+    await repo.deployClearance()
+    const countsSql = queries.find(q => q.includes('fila_execucao')) ?? ''
+    expect(countsSql).toBeTruthy()
+    // dev_pendente: NOT EXISTS de bloqueo aberto por tarefa
+    const devPendenteSubquery = countsSql.slice(
+      countsSql.indexOf('FROM subtarefas'),
+      countsSql.indexOf('AS dev_pendente'),
+    )
+    expect(devPendenteSubquery).toContain('NOT EXISTS')
+    expect(devPendenteSubquery).toMatch(/FROM bloqueios \w+\s+WHERE \w+\.tarefa_id = \w+\.id AND \w+\.resolved_at IS NULL/)
+    // blocos_abertos: só com missão de monitor ativa (phase='monitor')
+    const blocosAbertosSubquery = countsSql.slice(
+      countsSql.indexOf('FROM bloqueios', countsSql.indexOf('AS dev_pendente')),
+      countsSql.indexOf('AS blocos_abertos'),
+    )
+    expect(blocosAbertosSubquery).toContain('motor_active_executions')
+    expect(blocosAbertosSubquery).toMatch(/phase = 'monitor'/)
+  })
+
   it('flag motor.deploy.require_pipeline_drained=false → volta ao critério antigo (só in-flight)', async () => {
     const { repo, queries } = createClearanceRepo({
       flagRow: [{ valor: 0 }],

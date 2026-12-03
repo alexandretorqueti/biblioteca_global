@@ -443,6 +443,13 @@ export const config: GeradorSistemaConfig = {
           icon: "fact_check",
           screen: { kind: "custom", componentId: "gerenteagentes-test-history" },
         },
+        {
+          id: "motor-v3-solucoes",
+          label: "Erros e Soluções do Monitor",
+          path: "motor-v3/solucoes",
+          icon: "healing",
+          screen: { kind: "custom", componentId: "gerenteagentes-monitor-solucoes" },
+        },
       ],
     },
     {

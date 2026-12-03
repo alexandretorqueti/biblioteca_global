@@ -7,7 +7,7 @@
  * ou SQL puro no repositório).
  */
 
-import { mysqlTable, int, bigint, varchar, text, json, timestamp, tinyint, mysqlEnum } from 'drizzle-orm/mysql-core'
+import { mysqlTable, int, bigint, varchar, text, json, timestamp, tinyint, mysqlEnum, index } from 'drizzle-orm/mysql-core'
 import { sql } from 'drizzle-orm'
 
 // ============================================================
@@ -244,3 +244,56 @@ export const analysisClarificationCheckpoints = mysqlTable('analysis_clarificati
   consumedAt: timestamp('consumed_at'),
   updatedAt: timestamp('updated_at').notNull().default(sql`CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`),
 })
+
+// ============================================================
+// motor_error_solutions — catálogo de erros resolvidos pelo Monitor
+// (task-p2-1180). Signature = SHA1 do texto normalizado; recorrência em
+// resolved_count; data do problema (first_seen_at) e da última solução
+// (last_resolved_at), agente e modelo que resolveram.
+// ============================================================
+export const motorErrorSolutions = mysqlTable('motor_error_solutions', {
+  id: bigint('id', { mode: 'number', unsigned: true }).primaryKey().autoincrement(),
+  errorSignature: varchar('error_signature', { length: 64 }).notNull(),
+  errorSummary: varchar('error_summary', { length: 500 }).notNull(),
+  solutionSummary: text('solution_summary').notNull(),
+  causeDetail: text('cause_detail'),
+  correctionDetail: text('correction_detail'),
+  category: varchar('category', { length: 80 }),
+  resolvedByAgent: varchar('resolved_by_agent', { length: 100 }),
+  resolvedByModel: varchar('resolved_by_model', { length: 120 }),
+  sourceTaskId: varchar('source_task_id', { length: 80 }),
+  sourceSubtaskId: bigint('source_subtask_id', { mode: 'number', unsigned: true }),
+  blockEventId: bigint('block_event_id', { mode: 'number', unsigned: true }),
+  blockReason: varchar('block_reason', { length: 120 }),
+  resolvedCount: int('resolved_count').notNull().default(0),
+  firstSeenAt: timestamp('first_seen_at').notNull().default(sql`CURRENT_TIMESTAMP`),
+  lastResolvedAt: timestamp('last_resolved_at'),
+  createdAt: timestamp('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
+  updatedAt: timestamp('updated_at').notNull().default(sql`CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`),
+}, table => [
+  index('motor_error_solutions_signature_idx').on(table.errorSignature),
+  index('motor_error_solutions_category_idx').on(table.category),
+  index('motor_error_solutions_last_resolved_idx').on(table.lastResolvedAt),
+])
+
+// ============================================================
+// motor_solution_applications — histórico de aplicações de cada solução
+// (task-p2-1180). Vincula a solução à tarefa/subtarefa onde ela foi usada;
+// used_existing = 1 quando a solução já existia no catálogo e resolveu o
+// problema novamente (recorrência), 0 quando foi registrada agora.
+// ============================================================
+export const motorSolutionApplications = mysqlTable('motor_solution_applications', {
+  id: bigint('id', { mode: 'number', unsigned: true }).primaryKey().autoincrement(),
+  solutionId: bigint('solution_id', { mode: 'number', unsigned: true }).notNull().references(() => motorErrorSolutions.id, { onDelete: 'cascade' }),
+  taskId: varchar('task_id', { length: 80 }),
+  subtaskId: bigint('subtask_id', { mode: 'number', unsigned: true }),
+  usedExisting: tinyint('used_existing').notNull().default(0),
+  agentName: varchar('agent_name', { length: 100 }),
+  model: varchar('model', { length: 120 }),
+  appliedAt: timestamp('applied_at').notNull().default(sql`CURRENT_TIMESTAMP`),
+  note: text('note'),
+}, table => [
+  index('motor_solution_applications_solution_idx').on(table.solutionId),
+  index('motor_solution_applications_task_idx').on(table.taskId),
+  index('motor_solution_applications_applied_idx').on(table.appliedAt),
+])

@@ -193,6 +193,42 @@ export const OUTPUT_CONTRACT_CATALOG: readonly OutputContractDefault[] = [
     example: { verdict: "agent_can_solve", analysis: "Falha localizada na implementação." },
     instructions: 'Responda somente com JSON: {"verdict":"agent_can_solve|code_files_issue|test_files_issue|motor_issue","analysis":"...","solution":"..."}.',
   },
+  {
+    key: "monitor.veredito_resolucao",
+    title: "Veredito de resolução de bloqueio (Monitor-Resolvedor)",
+    description: "Contrato de texto da missão monitor.resolucao_bloqueio: resposta em texto simples com headers fixos (um por bloco), parseada pelo MonitorVerdictParser — não é JSON. task-p2-1180 acrescenta os headers do catálogo de soluções: ERRO_RESUMIDO, SOLUCAO_RESUMIDA e SOLUCAO_UTILIZADA_ID. O schema abaixo descreve os campos lógicos; o parser aceita também as formas sem acento (CORRECAO/VALIDACAO).",
+    schema: {
+      type: "object",
+      required: ["STATUS", "ORIGEM", "CAUSA", "CORRECAO", "VALIDACAO", "DEPLOY", "RETOMADA", "MENSAGEM_CHAT", "ERRO_RESUMIDO", "SOLUCAO_RESUMIDA", "SOLUCAO_UTILIZADA_ID"],
+      properties: {
+        STATUS: { enum: ["RESOLVIDO", "PARCIALMENTE_RESOLVIDO", "NAO_RESOLVIDO"] },
+        ORIGEM: { enum: ["DEV", "TESTES_DEV", "MOTOR", "EXTERNO"] },
+        CAUSA: { type: "string", minLength: 1, description: "causa técnica confirmada" },
+        CORRECAO: { type: "string", minLength: 1, description: "alterações, branches e commits afetados, ou “nenhuma” (header aceita CORREÇÃO)" },
+        VALIDACAO: { type: "string", minLength: 1, description: "comandos executados e resultados (header aceita VALIDAÇÃO)" },
+        DEPLOY: { type: "string", minLength: 1, description: "deploy executado e resultado, ou “não se aplica”" },
+        RETOMADA: { type: "string", minLength: 1, description: "o que a tarefa/o motor deve fazer em seguida" },
+        MENSAGEM_CHAT: { type: "string", minLength: 1, description: "mensagem para o chat da tarefa" },
+        ERRO_RESUMIDO: { type: "string", maxLength: 500, description: "novo (task-p2-1180): resumo do erro em linguagem simples, ~200 caracteres, contendo a causa; sem segredos e sem logs brutos. Ausente, o parser cai na truncagem de CAUSA (≤500)." },
+        SOLUCAO_RESUMIDA: { type: "string", maxLength: 1000, description: "novo (task-p2-1180): resumo da solução em linguagem simples, ~200 caracteres, contendo a correção aplicada; sem segredos e sem logs brutos. Ausente, o parser cai na truncagem de CORREÇÃO (≤1000)." },
+        SOLUCAO_UTILIZADA_ID: { anyOf: [{ type: "integer", minimum: 1 }, { const: "NENHUMA" }], description: "novo (task-p2-1180): id numérico da solução reaproveitada do catálogo (motor_error_solutions.id) ou NENHUMA. Valor não numérico/ausente ⇒ usado_existing=false no registro." },
+      },
+    },
+    example: {
+      STATUS: "RESOLVIDO",
+      ORIGEM: "MOTOR",
+      CAUSA: "Job de gate órfão após troca blue-green travava isMotorIdle().",
+      CORRECAO: "Reconciliador de jobs obsoletos no boot do motor (commit 1f19ed1).",
+      VALIDACAO: "npx vitest run test/test-gate-reconciler.test.ts — verde.",
+      DEPLOY: "não se aplica",
+      RETOMADA: "Retomar subtarefa de deploy da tarefa 886.",
+      MENSAGEM_CHAT: "Bloqueio causado por job órfão; reconciliador reenfileira e a tarefa segue.",
+      ERRO_RESUMIDO: "Deploy travava porque um teste de gate antigo ficava claimado por worker morto; nada avançava e a fila entrava em retry infinito.",
+      SOLUCAO_RESUMIDA: "No boot, um reconciliador detecta jobs claimados há mais de 20 min e os reenfileira; deploy volta a andar sem intervenção.",
+      SOLUCAO_UTILIZADA_ID: "NENHUMA",
+    },
+    instructions: 'Responda em texto simples (não JSON), com um header por bloco e exatamente nesta ordem: STATUS, ORIGEM, CAUSA, CORREÇÃO, VALIDAÇÃO, DEPLOY, RETOMADA, MENSAGEM_CHAT, ERRO_RESUMIDO, SOLUCAO_RESUMIDA e SOLUCAO_UTILIZADA_ID. ERRO_RESUMIDO e SOLUCAO_RESUMIDA são obrigatórios em todo veredito final (inclusive NAO_RESOLVIDO): linguagem simples, no máximo ~200 caracteres cada, contendo a causa e a correção, sem segredos e sem logs brutos/pilhas — eles alimentam o catálogo de soluções (motor_error_solutions). SOLUCAO_UTILIZADA_ID traz o id numérico da solução registrada reaproveitada (listada no bloco de soluções conhecidas da missão) ou NENHUMA quando nenhuma se aplicou.',
+  },
 ]
 
 export function outputContractDefault(key: string | undefined): OutputContractDefault | undefined {

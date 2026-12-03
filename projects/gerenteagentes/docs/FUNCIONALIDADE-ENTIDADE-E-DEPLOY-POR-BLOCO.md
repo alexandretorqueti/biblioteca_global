@@ -7,7 +7,9 @@
 > v2 (01/12): decisões D10–D12 abaixo; resync temporal substituído por varredura
 > disparada por deploy (sugestão do Alexandre).
 > Atualização (02/12, task-p2-1164): **GF5 implementada** — ver status por etapa no §9.
+> Atualização (02/12, task-p2-1165): **GF6 implementada** — tarefa vinculada passa a herdar criação/sync da linhagem de `feat/<slug>`; ver §3 e status no §9.
 > Atualização (02/12, task-p2-1162): **GF3 implementada** — tela documentada em `UI-PAINEL-FUNCIONALIDADES.md`; ver status por etapa no §9.
+> Atualização (03/12, task-p2-1167): **GF8 implementada** — executor `runFeatureSyncSweep` + hook isolado no `DeployConsumer` (receiveResult/reconcile) + alerta real de conflito no chat da tarefa (`alertFeatureSyncConflict`, dedup por funcionalidade+SHA da base; autofix segue GF14); ver status por etapa no §9.
 
 ## 0. Decisões do Alexandre (01/12)
 
@@ -63,7 +65,20 @@ base-desenvolvimento            (= verdade de produção, sempre deployável)
   Sem vínculo, o alvo continua a base e a sequência git permanece byte a byte a histórica.
 - **Subtarefas herdam da funcionalidade** automaticamente: a branch da tarefa é
   criada/sincronizada a partir de `feat/<slug>`, e os worktrees de subtarefa saem
-  dela (mecânica atual intacta).
+  dela (mecânica atual intacta). **Como (GF6, implementada):** a decisão é pura em
+  `resolveTaskLineageBase` (`motor-v3/src/features/lineage-base.ts`) — com
+  `funcionalidade_id`, a base efetiva vira `feat/<slug>` (slug validado pela whitelist
+  da GF4; slug inválido falha explícito, nunca cai silencioso para a base); sem vínculo,
+  retorna `null` e o fluxo da base segue byte a byte. O ref **local** `feat/<slug>` é
+  garantido por ensure idempotente (`ensureFeatureLineageRef`): ref existente nunca é
+  resetado/movido; ausente, é criado da `base_branch` da entidade (`lineageFallbackBase`)
+  ou, na impossibilidade, de `origin/feat/<slug>` (fetch best-effort). No sync da
+  linhagem, a fonte do merge é `origin/feat/<slug>` quando o fetch a disponibiliza;
+  sem origin, degrada para o ref local sem exceção nem bloqueio de preflight (conflito
+  no modo degradado vira `skipped/lineage_local_conflict`; com origin, mantém a
+  semântica histórica `IntegrationBaseSyncConflictError`). O avanço do worktree da
+  subtarefa é sempre **fast-forward** e commits próprios da subtarefa nunca são
+  descartados (`skipped/subtask_has_commits`).
 - **A base não recebe nada da funcionalidade até o deploy autorizado** — isso é o
   que garante que funcionalidade incompleta nunca chega a produção.
 
@@ -249,7 +264,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 |---|--------|--------|--------|
 | GF4 **[M]** | Branch `feat/<slug>` | Criar a branch a partir de `base_branch` ao iniciar a funcionalidade; gravar SHA; idempotente | Teste com repo git temporário: cria 1x; re-execução não duplica; aponta para HEAD da base |
 | GF5 **[M]** ✅ | Promote com alvo na feat | **Implementada (task-p2-1164):** commits de integração `451d4a2f`→`f28dbd2d` em `motor-v3-work/integration-task-p2-1164` (merge final registrado pelo promote da própria tarefa). No motor-v3 o promote vive em `DeployConsumer.tryIntegrateOnVerified`/`IntegrateOnVerify` (`promoteTaskBranch` é o nome do motor-v2): tarefa com `funcionalidade_id` → merge na `feat/<slug>` sob lease `project:<slug>:integration:<feat-slug>`; sem funcionalidade → fluxo atual intocado | Teste: com feat, base não muda; sem feat, comportamento atual (testes existentes verdes) — coberto por `promotion-target`, `integrate-on-verify`, `deploy-consumer-feature-target`, `integration-lease`, `integrate-on-verify-feature` |
-| GF6 **[M]** | Tarefa herda da feat | Integration branch da tarefa criada/sincronizada a partir de `feat/<slug>` quando houver funcionalidade | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat |
+| GF6 **[M]** ✅ | Tarefa herda da feat | **Implementada (task-p2-1165):** commits `b1686294`→`21c5f785` (subtarefas 1–3). Decisão pura em `src/features/lineage-base.ts` (`resolveTaskLineageBase`); `GitWorktreePreparer` ganha `ensureFeatureLineageRef` (idempotente, ref local/origin), `syncFeatureLineageWithBase` (fonte `origin/feat/<slug>`, degradação para ref local sem exceção) e `lineageRef` na saída; consumidores alinhados (`SubtaskExecutionConsumer`, `MonitorResolutionConsumer`, `TestRecoveryConsumer`, `GitVerificationIntegrator`, `DeployRepository`/`DeployConsumer` no sync de integração, `DevelopmentExecutionRepository` expondo `funcionalidade_id`/slug). Tarefa sem funcionalidade: comportamento atual intocado | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat — coberto por `gf6-topologia-branches.test.ts` (aceite: ancestridade das irmãs na integration branch e no worktree, sync com fast-forward e preservação de commits próprios, controle negativo sem vínculo), `feature-lineage-base`, `git-worktree-feature-lineage`, `feature-lineage-consumers`, `deploy-integration-branch-sync` |
 
 > **Interação conhecida (GF5 × GF10/GF11):** até a GF10, `deploy_requests` de tarefas com
 > funcionalidade ainda podem drenar no **lote oportunista** — a GF5 altera apenas o alvo do
@@ -261,7 +276,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 | # | Tarefa | Escopo | Aceite |
 |---|--------|--------|--------|
 | GF7 **[P]** | `planFeatureSync` (pura) | Função pura: features (status, sync_state, last_synced_base_sha) + baseHead → lista a mergear; ignora `concluida`, `conflict` e já sincronizadas | Suíte unitária: nenhuma pendente, sha igual/diferente, conflict ignorado, concluida ignorada |
-| GF8 **[M]** | Executor + hook pós-deploy | Após deploy confirmado: `merge base→feat` por feature do plano + atualiza `last_synced_base_sha`; conflito → `merge --abort` + `sync_state='conflict'` + alerta chat (autofix só na GF14); nunca afeta o deploy disparador | Teste com repo temporário: merge limpo atualiza sha; conflito aborta limpo e marca; falha no meio não suja repo; deploy segue `deployed` |
+| GF8 **[M]** ✅ | Executor + hook pós-deploy | **Implementada (task-p2-1167):** subtarefa 1 (commit `a9bed565`) — executor `runFeatureSyncSweep` em `src/features/feature-sync-exec.ts`: plano GF7 por projeto, merge `base→feat` sob lease escopado (`featureIntegrationResourceKey`), sucesso → `last_synced_base_sha`+`sync_state='ok'`, conflito → `merge --abort` + `sync_state='conflict'` + alerta no chat da tarefa (dedup por funcionalidade+SHA da base; autofix GF14), falha por feature isolada, scratch nunca sobrevive, flag `MOTOR_FEATURES_ENABLED` via `createGovernanceFlagResolver`. Subtarefa 2 — hook no `DeployConsumer`: nos caminhos de SUCESSO confirmado de `receiveResult()` (após `completeBatch(true)` + `syncInterruptedIntegrations`/`cleanupWorktrees`) e `reconcile()` (sucesso terminal), chama `sweepFeaturesAfterDeploy(batchId, taskIds)`: projeto resolvido por `DeployRepository.batchProjectForFeatureSync` (mesma fonte `deploy_requests.repo_path`/cleanup + `projetos_captados.slug` + mapeamento container↔host `projeto_motor_config`), wrapper 100% try/catch (`feature_sync_sweep_completed/skipped/failed` estruturados, nunca propaga), failure path do deploy não varre, `completeBatch`/`deploy_requests`/`tarefas` intocados; `start.ts` injeta `{ pool }` (sem pool = skip estruturado, construtores legados intactos). Subtarefa 3 — alerta real no chat: `src/features/feature-sync-alert.ts` (`alertFeatureSyncConflict`) grava mensagem 'assistant' em `tarefa_chats` via `insertDeduplicatedChatMessage` (padrão tarefa 1043) com âncora `feature-sync-conflict:<func>:<shaBase>` — reexecução do mesmo conflito não duplica, deploy novo (sha muda) gera mensagem nova; texto com slug, arquivos em conflito, SHA da base × SHA da feat e aviso de que o autofix chega na GF14; hook usa a primeira tarefa do lote como contexto e mantém o eco estruturado `feature_sync_conflict`; falha do alerta (DB) é logada e nunca propaga à varredura nem ao deploy; nenhum evento de catálogo (GF13) nem tarefa de correção (GF14) | Teste com repo temporário: merge limpo atualiza sha; conflito aborta limpo e marca; falha no meio não suja repo; deploy segue `deployed` — coberto por `feature-sync-exec` (executor) e `deploy-consumer-feature-sweep` (hook: spy 1x em receiveResult/reconcile, failed/reagendamento não disparam, throw isolado no log, e2e git real via hook com conflito/falha injetada); suítes de regressão `deploy-consumer-*`, `integrate-on-verify`, `deploy-integration-branch-sync` verdes; subtarefa 3 coberta por `feature-sync-alert.test.ts` (12 casos: 1 mensagem com slug/arquivos/SHAs, dedup por âncora, baseSha novo soma, INSERT injetado não altera `sync_state` nem derruba varredura/deploy, sem tarefa de correção/evento de catálogo — incl. e2e git real via hook) |
 | GF9 | Reconciliador de boot | Boot+ciclo: `em_andamento` com sha divergente e sem varredura ativa → refaz (claim idempotente no padrão dos reconciliadores existentes) | Teste: crash simulado no meio → boot completa sem duplicar merge |
 
 ### Fase 3 — Deploy por bloco

@@ -39,7 +39,42 @@ export interface MonitorHumanNotifyInput {
 
 export interface MonitorHumanNotifier {
   notify(input: MonitorHumanNotifyInput): Promise<void>
+  /**
+   * Mensagem de resolução no chat da tarefa (task-p2-1180, subtarefa 7): linha
+   * curta com o resumo da solução registrada no catálogo e âncora para a tela
+   * "Erros e Soluções do Monitor". Opcional na interface — consumidores devem
+   * tratar ausência como "sem mensagem de resolução" (notificação é
+   * melhor-esforço, nunca impede o desbloqueio).
+   */
+  notifyResolution?(input: MonitorHumanResolutionInput): Promise<void>
 }
+
+/**
+ * Entrada da mensagem de resolução (catálogo de soluções).
+ * Preenchida pelo `MonitorResolutionConsumer.persistResolution` somente quando
+ * há application efetivamente registrada (`recordApplication` true).
+ */
+export interface MonitorHumanResolutionInput {
+  /** Id externo/legível da tarefa ou id numérico (mesma convenção de notify). */
+  taskId: string
+  /** Id da solução no catálogo (`motor_error_solutions.id`). */
+  solutionId: number
+  /** Resumo da solução registrada (SOLUCAO_RESUMIDA / fallback do veredito). */
+  solutionSummary: string
+  /** Resumo do erro associado (ERRO_RESUMIDO / causa). */
+  errorSummary?: string | null
+  /** true quando a resolução reaproveitou solução já catalogada. */
+  usedExisting?: boolean | null
+  /** Id do bloqueio resolvido — ancora a deduplicação quando disponível. */
+  blockId?: number | string | null
+  /** Agente que resolveu (contexto opcional na mensagem). */
+  agent?: string | null
+  /** Modelo usado na resolução (contexto opcional na mensagem). */
+  model?: string | null
+}
+
+/** Caminho da tela "Erros e Soluções do Monitor" no menu do projeto (âncora da mensagem). */
+export const MONITOR_SOLUCOES_SCREEN_PATH = 'motor-v3/solucoes'
 
 /**
  * Marcador estável de deduplicação embutido no texto da mensagem:
@@ -58,6 +93,46 @@ export function monitorNotifyMarker(input: MonitorHumanNotifyInput): string {
     .digest('hex')
     .slice(0, 32)
   return `[motor-v3:monitor-notify:${digest}]`
+}
+
+/**
+ * Marcador da mensagem de resolução: `[motor-v3:monitor-resolved:block:<id>:sol:<id>]`
+ * com blockId válido; sem blockId, digest de taskId+solutionId. Redelivery do
+ * mesmo bloqueio/solução não duplica a mensagem no chat.
+ */
+export function monitorResolutionMarker(input: MonitorHumanResolutionInput): string {
+  const blockId = Number(input.blockId)
+  if (input.blockId != null && Number.isInteger(blockId) && blockId > 0) {
+    return `[motor-v3:monitor-resolved:block:${blockId}:sol:${input.solutionId}]`
+  }
+  const digest = createHash('sha256')
+    .update(`${input.taskId}|${input.solutionId}`)
+    .digest('hex')
+    .slice(0, 32)
+  return `[motor-v3:monitor-resolved:${digest}]`
+}
+
+function resumoUmaLinha(value: unknown, max: number): string {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim()
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s
+}
+
+/**
+ * Texto da mensagem de resolução: linha curta com o resumo da solução
+ * registrada, referência ao catálogo e âncora para a tela Erros e Soluções.
+ */
+export function buildMonitorResolutionText(input: MonitorHumanResolutionInput): string {
+  const resumo = resumoUmaLinha(input.solutionSummary, 300)
+  const erro = resumoUmaLinha(input.errorSummary, 200)
+  return [
+    `🧩 **Monitor: solução registrada no catálogo #${input.solutionId}**`,
+    erro ? `**Erro:** ${erro}` : null,
+    resumo ? `**Solução:** ${resumo}` : null,
+    input.usedExisting ? 'A solução já era conhecida — reaproveitada nesta ocorrência.' : null,
+    `**Registro completo:** tela "Erros e Soluções do Monitor" (menu Motor v3 → /${MONITOR_SOLUCOES_SCREEN_PATH})`,
+    '',
+    monitorResolutionMarker(input),
+  ].filter(Boolean).join('\n').slice(0, 4_000)
 }
 
 /** Texto do alerta ao operador: causa, evidência e ação recomendada + marcador. */
@@ -116,6 +191,37 @@ export class TaskChatHumanNotifier implements MonitorHumanNotifier {
     }
   }
 
+  /**
+   * Mensagem de resolução no chat da tarefa: resumo da solução registrada +
+   * âncora para a tela Erros e Soluções. Deduplicada por marcador estável e
+   * melhor-esforço — falha aqui jamais compromete o desbloqueio já efetuado.
+   */
+  async notifyResolution(input: MonitorHumanResolutionInput): Promise<void> {
+    console.warn(
+      `[Monitor] ✅ tarefa=${input.taskId} bloqueio=${input.blockId ?? '—'} resolvido — solução registrada no catálogo #${input.solutionId}`,
+    )
+    try {
+      const databaseTaskId = await this.resolveDatabaseTaskId(input.taskId)
+      if (databaseTaskId == null) {
+        console.warn(`[Monitor] TaskChatHumanNotifier: tarefa ${input.taskId} não encontrada; mensagem de resolução não gravada.`)
+        return
+      }
+      const texto = buildMonitorResolutionText(input)
+      const marker = monitorResolutionMarker(input)
+      const created = await insertDeduplicatedChatMessage(this.pool, databaseTaskId, marker, texto)
+      if (!created) {
+        console.warn(`[Monitor] TaskChatHumanNotifier: mensagem de resolução já existente (marcador ${marker}) — deduplicada.`)
+        return
+      }
+      await this.enqueueRealtime(databaseTaskId, created)
+    } catch (error) {
+      console.warn(
+        '[Monitor] TaskChatHumanNotifier: falha ao gravar mensagem de resolução no chat:',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
   /** Resolve o id numérico de `tarefas` a partir do taskId externo ou numérico. */
   private async resolveDatabaseTaskId(taskId: string): Promise<number | null> {
     const numeric = /^\d+$/.test(taskId)
@@ -152,5 +258,11 @@ export class ConsoleHumanNotifier implements MonitorHumanNotifier {
   async notify(input: MonitorHumanNotifyInput): Promise<void> {
     console.warn(`[Monitor] ⚠️ tarefa=${input.taskId} bloqueio=${input.blockReason} NÃO resolvido (notificador log-only)`)
     console.warn(`[Monitor] Resumo: ${input.summary}`)
+  }
+
+  async notifyResolution(input: MonitorHumanResolutionInput): Promise<void> {
+    console.warn(
+      `[Monitor] ✅ tarefa=${input.taskId} resolvido — solução #${input.solutionId}: ${resumoUmaLinha(input.solutionSummary, 300)} (notificador log-only)`,
+    )
   }
 }

@@ -6,6 +6,7 @@ import PromptsScreen, { componentId as promptsId } from "./PromptsScreen"
 import OperationMapScreen, { componentId as operationMapId } from "./OperationMapScreen"
 import ConfiguracoesScreen, { componentId as configuracoesId } from "./ConfiguracoesScreen"
 import MotorV3TablesScreen, { componentId as motorV3TablesId } from "./MotorV3TablesScreen"
+import MonitorSolucoesScreen, { componentId as monitorSolucoesId } from "./MonitorSolucoesScreen"
 import PlanoProjetoScreen, { componentId as planoProjetoId } from "./PlanoProjetoScreen"
 import RelatoriosModelosScreen, { componentId as relatoriosModelosId } from "./RelatoriosModelosScreen"
 import TestHistoryScreen, { componentId as testHistoryId } from "./TestHistoryScreen"
@@ -20,6 +21,7 @@ export const customScreens = {
   [operationMapId]: OperationMapScreen,
   [configuracoesId]: ConfiguracoesScreen,
   [motorV3TablesId]: MotorV3TablesScreen,
+  [monitorSolucoesId]: MonitorSolucoesScreen,
   [planoProjetoId]: PlanoProjetoScreen,
   [relatoriosModelosId]: RelatoriosModelosScreen,
   [testHistoryId]: TestHistoryScreen,

@@ -20,6 +20,13 @@ const REQUIRED_COLUMNS: Record<string, string[]> = {
   motor_patterns: ['id', 'event_id', 'pattern', 'match_type', 'match_target', 'active'],
   motor_primitives: ['id', 'code', 'name', 'domain'],
   motor_reactions: ['id', 'event_id', 'occurrence', 'action_id', 'active'],
+  // Catálogo de soluções do Monitor (task-p2-1180, migration 0014). Não entram
+  // em CATALOG_TABLES: o check de "schema parcial" compara o catálogo núcleo
+  // antes das migrations rodarem e bancas existentes falhariam no primeiro
+  // boot. REQUIRED_COLUMNS é validado depois do apply por hash, então a
+  // presença das tabelas é garantida pela migration idempotente.
+  motor_error_solutions: ['id', 'error_signature', 'error_summary', 'solution_summary', 'category', 'resolved_by_agent', 'resolved_by_model', 'resolved_count', 'first_seen_at', 'last_resolved_at', 'created_at', 'updated_at'],
+  motor_solution_applications: ['id', 'solution_id', 'task_id', 'subtask_id', 'used_existing', 'agent_name', 'model', 'applied_at'],
 }
 
 const MIGRATION_LOCK = 'gerenteagentes_motor_v3_schema_preflight'

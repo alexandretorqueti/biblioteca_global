@@ -228,6 +228,48 @@ describe('MigrationJournalIntegrity', () => {
     await expect(assertAddedMigrationsHaveJournalEntries(root, base)).rejects.toThrow(/bloco VAZIO/)
   })
 
+  it('gate aceita migration adicionada no formato nativo do drizzle-kit com breakpoints inline (incidente b3632)', async () => {
+    const root = await fixture({
+      alpha: {
+        migrations: ['0001_ok.sql'],
+        tags: ['0001_ok'],
+        whens: [1000],
+      },
+    })
+    await git(root, ['init', '-b', 'base-desenvolvimento'])
+    await git(root, ['config', 'user.email', 'motor@example.test'])
+    await git(root, ['config', 'user.name', 'Motor Test'])
+    await git(root, ['add', '.'])
+    await git(root, ['commit', '-m', 'baseline'])
+    const base = (await git(root, ['rev-parse', 'HEAD'])).trim()
+
+    // Formato real do drizzle-kit 0.31 para MySQL: CREATEs com separador em
+    // linha própria e bloco de ALTERs de FK com separador inline após o `;`
+    // (marketingglobal 0000_naive_ozymandias era reprovado injustamente).
+    const drizzleNativeSql = [
+      'CREATE TABLE `t1` (',
+      '\t`id` bigint unsigned AUTO_INCREMENT NOT NULL,',
+      '\tCONSTRAINT `t1_id` PRIMARY KEY(`id`)',
+      ');',
+      '--> statement-breakpoint',
+      'CREATE TABLE `t2` (',
+      '\t`id` bigint unsigned AUTO_INCREMENT NOT NULL,',
+      '\t`t1_id` bigint unsigned,',
+      '\tCONSTRAINT `t2_id` PRIMARY KEY(`id`)',
+      ');',
+      '--> statement-breakpoint',
+      'ALTER TABLE `t2` ADD CONSTRAINT `t2_t1_id_fk` FOREIGN KEY (`t1_id`) REFERENCES `t1`(`id`) ON DELETE no action ON UPDATE no action;--> statement-breakpoint',
+      'ALTER TABLE `t1` ADD CONSTRAINT `t1_self_fk` FOREIGN KEY (`id`) REFERENCES `t1`(`id`) ON DELETE no action ON UPDATE no action;',
+    ].join('\n')
+    await writeFile(join(root, 'projects/alpha/migrations/0002_drizzle_native.sql'), drizzleNativeSql)
+    const journalPath = join(root, 'projects/alpha/migrations/meta/_journal.json')
+    const journal = JSON.parse(await readFile(journalPath, 'utf8'))
+    journal.entries.push({ tag: '0002_drizzle_native', when: 2000, breakpoints: true })
+    await writeFile(journalPath, JSON.stringify(journal))
+
+    await expect(assertAddedMigrationsHaveJournalEntries(root, base)).resolves.toBeUndefined()
+  })
+
   it('preflight avisa sem falhar e separa múltiplos projetos', async () => {
     const root = await fixture({
       alpha: { migrations: ['0001_orphan.sql'], tags: [], whens: [] },
@@ -459,6 +501,58 @@ describe('analyzeStatementBreakpoints', () => {
       'INSERT INTO `t1` (`id`) VALUES (1);',
     ].join('\n')
     const result = analyzeStatementBreakpoints(sql)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBeNull()
+  })
+
+  it('aceita separador inline após o ";" (formato nativo do drizzle-kit — incidente b3632)', () => {
+    const sql = [
+      'ALTER TABLE `a` ADD CONSTRAINT `a_fk` FOREIGN KEY (`x`) REFERENCES `b`(`id`) ON DELETE no action ON UPDATE no action;--> statement-breakpoint',
+      'ALTER TABLE `c` ADD CONSTRAINT `c_fk` FOREIGN KEY (`x`) REFERENCES `d`(`id`) ON DELETE no action ON UPDATE no action;--> statement-breakpoint',
+      'ALTER TABLE `e` ADD CONSTRAINT `e_fk` FOREIGN KEY (`x`) REFERENCES `f`(`id`) ON DELETE no action ON UPDATE no action;',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(3)
+    expect(result.breakpointCount).toBe(2)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBeNull()
+  })
+
+  it('aceita formato misto: CREATEs com linha própria + ALTERs com breakpoint inline', () => {
+    const sql = [
+      'CREATE TABLE `t1` (`id` INT NOT NULL);',
+      '--> statement-breakpoint',
+      'CREATE TABLE `t2` (`id` INT NOT NULL, `t1_id` INT);',
+      '--> statement-breakpoint',
+      'ALTER TABLE `t2` ADD CONSTRAINT `t2_t1_fk` FOREIGN KEY (`t1_id`) REFERENCES `t1`(`id`);--> statement-breakpoint',
+      'ALTER TABLE `t2` ADD CONSTRAINT `t2_self_fk` FOREIGN KEY (`id`) REFERENCES `t2`(`id`);',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(4)
+    expect(result.breakpointCount).toBe(3)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBeNull()
+  })
+
+  it('detecta breakpoint inline pendurado no fim do arquivo (bloco vazio)', () => {
+    const sql = [
+      'CREATE TABLE `t1` (`id` INT NOT NULL);--> statement-breakpoint',
+      '',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(1)
+    expect(result.breakpointCount).toBe(1)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBe(1) // último bloco sem statement
+  })
+
+  it('não conta marcador dentro de string como breakpoint', () => {
+    const sql = [
+      "INSERT INTO `t1` (`v`) VALUES ('texto com --> statement-breakpoint embutido');",
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(1)
+    expect(result.breakpointCount).toBe(0)
     expect(result.violationLine).toBeNull()
     expect(result.emptySegmentLine).toBeNull()
   })

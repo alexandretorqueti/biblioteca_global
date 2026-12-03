@@ -4,7 +4,9 @@ import {
   ConsoleHumanNotifier,
   TaskChatHumanNotifier,
   buildMonitorAlertText,
+  buildMonitorResolutionText,
   monitorNotifyMarker,
+  monitorResolutionMarker,
 } from '../src/monitor/HumanNotifier.js'
 
 // ---------------------------------------------------------------------------
@@ -184,6 +186,87 @@ describe('ConsoleHumanNotifier — fallback log-only (interface plugável)', () 
 
     await expect(notifier.notify({ taskId: 'task-p2-1043', blockReason: 'r', summary: 's', blockId: 45 })).resolves.toBeUndefined()
     expect(warn).toHaveBeenCalled()
+    warn.mockRestore()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// task-p2-1180 (subtarefa 7): mensagem de resolução no chat da tarefa — linha
+// curta com o resumo da solução registrada e âncora para a tela
+// "Erros e Soluções do Monitor". Deduplicação pelo mesmo padrão do alerta.
+// ---------------------------------------------------------------------------
+
+describe('monitorResolutionMarker — marcador da mensagem de resolução', () => {
+  it('usa blockId + solutionId quando o bloqueio é conhecido', () => {
+    expect(monitorResolutionMarker({ taskId: 'task-1', solutionId: 7, solutionSummary: 's', blockId: 45 }))
+      .toBe('[motor-v3:monitor-resolved:block:45:sol:7]')
+  })
+
+  it('sem blockId: digest determinístico de taskId+solutionId', () => {
+    const a = monitorResolutionMarker({ taskId: 'task-1', solutionId: 7, solutionSummary: 's' })
+    const b = monitorResolutionMarker({ taskId: 'task-1', solutionId: 7, solutionSummary: 'outro resumo' })
+    expect(a).toBe(b)
+    expect(a).toMatch(/^\[motor-v3:monitor-resolved:[0-9a-f]{32}\]$/)
+  })
+})
+
+describe('buildMonitorResolutionText — resumo da solução + âncora da tela', () => {
+  it('inclui catálogo, resumo da solução, caminho da tela e marcador', () => {
+    const text = buildMonitorResolutionText({
+      taskId: 'task-p2-1180', solutionId: 7, solutionSummary: 'reinstalou o trigger com log_bin_trust_function_creators',
+      errorSummary: 'deploy falhou no CREATE TRIGGER', blockId: 45,
+    })
+    expect(text).toContain('catálogo #7')
+    expect(text).toContain('reinstalou o trigger com log_bin_trust_function_creators')
+    expect(text).toContain('deploy falhou no CREATE TRIGGER')
+    expect(text).toContain('Erros e Soluções do Monitor')
+    expect(text).toContain('motor-v3/solucoes')
+    expect(text).toContain('[motor-v3:monitor-resolved:block:45:sol:7]')
+  })
+
+  it('marca reaproveitamento quando usedExisting e não lança erro sem resumo de erro', () => {
+    const text = buildMonitorResolutionText({ taskId: 't', solutionId: 8, solutionSummary: 's', usedExisting: true })
+    expect(text).toContain('já era conhecida')
+    expect(text).not.toContain('**Erro:**')
+  })
+})
+
+describe('TaskChatHumanNotifier.notifyResolution — resolução no chat da tarefa', () => {
+  it('grava mensagem assistant com marcador próprio e resumo da solução', async () => {
+    const { pool, queries } = makePool()
+    const notifier = new TaskChatHumanNotifier(pool)
+
+    await notifier.notifyResolution({
+      taskId: 'task-p2-1180', solutionId: 7, solutionSummary: 'limpou o registry e reexecutou o gate',
+      errorSummary: 'gate falhou por label duplicado', blockId: 45,
+    })
+
+    const inserts = chatInserts(queries)
+    expect(inserts).toHaveLength(1)
+    expect(String(inserts[0].params[1])).toContain('limpou o registry e reexecutou o gate')
+    expect(String(inserts[0].params[1])).toContain('motor-v3/solucoes')
+    expect(inserts[0].params[3]).toBe('%[motor-v3:monitor-resolved:block:45:sol:7]%')
+  })
+
+  it('redelivery do mesmo bloqueio/solução repete o marcador (deduplicação no banco)', async () => {
+    const { pool, queries } = makePool()
+    const notifier = new TaskChatHumanNotifier(pool)
+    const input = { taskId: 'task-p2-1180', solutionId: 7, solutionSummary: 's', blockId: 45 }
+
+    await notifier.notifyResolution(input)
+    await notifier.notifyResolution(input)
+
+    const inserts = chatInserts(queries)
+    expect(inserts).toHaveLength(2)
+    expect(inserts[0].params[3]).toBe(inserts[1].params[3])
+  })
+
+  it('falha de banco não propaga (mensagem de resolução é melhor-esforço)', async () => {
+    const pool = { query: vi.fn().mockRejectedValue(new Error('banco fora do ar')) } as never
+    const notifier = new TaskChatHumanNotifier(pool)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    await expect(notifier.notifyResolution({ taskId: 't', solutionId: 1, solutionSummary: 's' })).resolves.toBeUndefined()
     warn.mockRestore()
   })
 })

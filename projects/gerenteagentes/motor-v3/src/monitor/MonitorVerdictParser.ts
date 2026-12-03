@@ -7,10 +7,16 @@
  *   ORIGEM: DEV | TESTES_DEV | MOTOR | EXTERNO
  *   CAUSA: ... CORREÇÃO: ... VALIDAÇÃO: ... DEPLOY: ... RETOMADA: ...
  *   MENSAGEM_CHAT: ...
+ *   ERRO_RESUMIDO: ... SOLUCAO_RESUMIDA: ... SOLUCAO_UTILIZADA_ID: ... (opcionais)
  *
  * O parser é tolerante: aceita variações sem acento, headers em qualquer
  * caixa, cercas de código e texto extra antes/depois. Resposta sem STATUS
  * é `parseable=false` e tratada de forma conservadora (bloqueio permanece).
+ *
+ * task-p2-1180 (documentação de soluções): os headers opcionais alimentam o
+ * catálogo do Monitor. Ausentes, `errorSummary`/`solutionSummary` caem na
+ * truncagem de CAUSA/CORREÇÃO e `usedSolutionId` é `null` (used_existing=false
+ * no registro).
  */
 
 export type MonitorVerdictStatus = 'RESOLVIDO' | 'PARCIALMENTE_RESOLVIDO' | 'NAO_RESOLVIDO'
@@ -26,13 +32,19 @@ export interface MonitorVerdict {
   resumption: string
   /** Mensagem destinada ao chat da tarefa (MENSAGEM_CHAT ou síntese). */
   chatMessage: string
+  /** ERRO_RESUMIDO; fallback: CAUSA truncada (registro no catálogo). */
+  errorSummary: string
+  /** SOLUCAO_RESUMIDA; fallback: CORREÇÃO truncada (registro no catálogo). */
+  solutionSummary: string
+  /** SOLUCAO_UTILIZADA_ID numérico quando presente; null caso contrário. */
+  usedSolutionId: number | null
   /** Resposta bruta do worker. */
   raw: string
   /** false quando não foi possível extrair STATUS (resposta fora do contrato). */
   parseable: boolean
 }
 
-const SECTION_HEADERS = ['CAUSA', 'CORREÇÃO', 'CORRECAO', 'VALIDAÇÃO', 'VALIDACAO', 'DEPLOY', 'RETOMADA', 'MENSAGEM_CHAT'] as const
+const SECTION_HEADERS = ['CAUSA', 'CORREÇÃO', 'CORRECAO', 'VALIDAÇÃO', 'VALIDACAO', 'DEPLOY', 'RETOMADA', 'MENSAGEM_CHAT', 'ERRO_RESUMIDO', 'SOLUCAO_RESUMIDA', 'SOLUCAO_UTILIZADA_ID'] as const
 
 const STATUS_VALUES: MonitorVerdictStatus[] = ['RESOLVIDO', 'PARCIALMENTE_RESOLVIDO', 'NAO_RESOLVIDO']
 const ORIGIN_VALUES: MonitorVerdictOrigin[] = ['DEV', 'TESTES_DEV', 'MOTOR', 'EXTERNO']
@@ -49,16 +61,40 @@ export function parseMonitorVerdict(response: string): MonitorVerdict {
   const deploy = sections.get('DEPLOY') ?? ''
   const resumption = sections.get('RETOMADA') ?? ''
   const explicitChat = (sections.get('MENSAGEM_CHAT') ?? '').trim()
+  const errorSummary = summarize(sections.get('ERRO_RESUMIDO'), cause, ERROR_SUMMARY_MAX)
+  const solutionSummary = summarize(sections.get('SOLUCAO_RESUMIDA'), correction, SOLUTION_SUMMARY_MAX)
+  const usedSolutionId = parseSolutionId(sections.get('SOLUCAO_UTILIZADA_ID'))
   if (status == null) {
     return {
       status: 'NAO_RESOLVIDO', origin: 'DESCONHECIDA',
       cause, correction, validation, deploy, resumption,
+      errorSummary, solutionSummary, usedSolutionId,
       chatMessage: explicitChat || 'O Monitor executou a missão, mas a resposta não seguiu o contrato de veredito (STATUS ausente). O bloqueio permanece para revisão.',
       raw, parseable: false,
     }
   }
   const chatMessage = explicitChat || synthesizeChatMessage({ status, origin, cause, correction, validation })
-  return { status, origin, cause, correction, validation, deploy, resumption, chatMessage, raw, parseable: true }
+  return { status, origin, cause, correction, validation, deploy, resumption, errorSummary, solutionSummary, usedSolutionId, chatMessage, raw, parseable: true }
+}
+
+/** Mesma capacidade da coluna `error_summary` (motor_error_solutions). */
+const ERROR_SUMMARY_MAX = 500
+/** Truncagem do resumo de solução derivado de CORREÇÃO (coluna é TEXT, mas o registro pede síntese). */
+const SOLUTION_SUMMARY_MAX = 1000
+
+/** Header opcional com fallback truncado (CAUSA/CORREÇÃO) para os resumos do catálogo. */
+function summarize(primary: string | undefined, fallback: string, max: number): string {
+  const value = (primary ?? '').trim()
+  if (value) return value
+  const derived = (fallback ?? '').trim()
+  return derived.length > max ? `${derived.slice(0, max - 1)}…` : derived
+}
+
+function parseSolutionId(raw: string | undefined): number | null {
+  const match = (raw ?? '').match(/\d+/)
+  if (!match) return null
+  const value = Number(match[0])
+  return Number.isSafeInteger(value) && value > 0 ? value : null
 }
 
 function stripCodeFences(text: string): string {
