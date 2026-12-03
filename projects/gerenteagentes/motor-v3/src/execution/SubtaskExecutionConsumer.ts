@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import { access } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+import { buildPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
 import type { OperationLogEntry, OperationLogger } from '../commands/OperationLogger.js'
 import type { PrimitiveContext } from '../primitives/types.js'
@@ -112,6 +113,11 @@ export class SubtaskExecutionConsumer {
       await this.log(operationId, 2, message, { phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'subtask_not_running' })
       return
     }
+    // Registra as bases conhecidas desta execução (namespaces host e container do
+    // mesmo diretório físico) para a guarda anti-violação de worktree
+    // (incidente 2026-12-03 — subtarefa 1740).
+    registerBaseRepositoryPath(execution.repoPath)
+    registerBaseRepositoryPath(execution.repoPathHost)
     // Duplicata de execução em andamento: lease 'development' vivo com o MESMO
     // executionId (worker heartbeating). A cópia reentregue pela fila não pode
     // adiar nem criar sessão — o worker vivo é o dono do ciclo de vida da
@@ -774,7 +780,14 @@ export class SubtaskExecutionConsumer {
           subtaskId: context.subtaskId,
         })
         if (resolved.text) {
-          return { header: resolved.text, context: hardcoded.context, scopeEvidence: this.scopeEvidence(context) }
+          // A restrição absoluta de caminho é invariante de segurança (incidente
+          // 2026-12-03): garantida mesmo quando o template gerenciado substitui
+          // o header hardcoded.
+          const restriction = buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
+          const header = resolved.text.includes('RESTRICAO ABSOLUTA DE CAMINHO')
+            ? resolved.text
+            : `${resolved.text}\n${restriction}`
+          return { header, context: hardcoded.context, scopeEvidence: this.scopeEvidence(context) }
         }
       } catch (error) {
         // Resolver failure — fall through to hardcoded prompt
@@ -802,6 +815,7 @@ export class SubtaskExecutionConsumer {
       `Critérios de aceite: ${context.acceptanceCriteria.join('; ') || 'validar o resultado solicitado'}`,
       `Workspace autorizado: ${workspacePath}`,
       `Edite exclusivamente o workspace autorizado acima. É proibido editar o checkout principal em ${context.repoPath}.`,
+      buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost]),
       'Preserve mudanças existentes, não altere outros projetos e não faça push ou deploy.',
       'Siga a disciplina de leitura de código do seu AGENTS.md: grep primeiro, read com offset/limit depois, nunca reler arquivo inteiro.',
       ...generationNote,
