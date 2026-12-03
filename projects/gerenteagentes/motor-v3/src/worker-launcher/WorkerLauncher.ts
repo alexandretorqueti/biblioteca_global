@@ -352,6 +352,10 @@ export class WorkerLauncher {
             if (allowNoChanges) {
               return { success: true, response, hasChanges: false, buildPassed: true, attempts, ...(model ? { model } : {}) }
             }
+            if (await isDeliveredCommittedBase(context)) {
+              context.logger?.info('Base do worktree já é a entrega commitada desta subtarefa; ::DONE:: sem diff é válido', { attempts })
+              return { success: true, response, hasChanges: false, noChangesNeeded: true, buildPassed: true, attempts, ...(model ? { model } : {}) }
+            }
             wrongCheckoutDiagnostic = await inspectMainRepository(context, normalizePrompt(taskDescription))
             // completion_kind NULL é legado. Só permite a conclusão sem diff
             // quando o checkout principal também está limpo e o DEV documenta
@@ -511,6 +515,9 @@ export class WorkerLauncher {
       return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
     }
     if (!hasChanges && !allowNoChanges) {
+      if (await isDeliveredCommittedBase(context)) {
+        return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
+      }
       const wrongCheckoutDiagnostic = await inspectMainRepository(context, { header: '', context: null, scopeEvidence })
       if (allowLegacyNoCodeEvidence && !wrongCheckoutDiagnostic && await isMainRepositoryClean(context) && hasValidationEvidence(response)) {
         return {
@@ -751,6 +758,35 @@ async function hasCommittedBaselineCorrection(context: PrimitiveContext): Promis
       maxBuffer: DIAGNOSTIC_LIMIT,
     })
     return stdout.trim() !== context.baseCommitSha.trim()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Laço do re-run pós-entrega externa (b3631/b3634): quando o workspace é
+ * re-preparado com base = tip da branch do dev, que já É a entrega commitada
+ * desta subtarefa, toda sessão correta produz zero alterações — o `git status`
+ * do verify_git fica invisível à entrega e o gate de "não alterou o worktree"
+ * bloqueia para sempre. Reconhecimento conservador: HEAD exatamente igual à
+ * base registrada, branch do workspace vinculada a esta subtarefa e assunto do
+ * commit seguindo a convenção de entrega do motor. A conclusão sem diff então
+ * é legítima e fecha como no-code (a entrega já está no histórico do workspace).
+ */
+async function isDeliveredCommittedBase(context: PrimitiveContext): Promise<boolean> {
+  if (!context.baseCommitSha || !context.subtaskId || !context.branchName) return false
+  if (!context.branchName.includes(`-${context.subtaskId}-`)) return false
+  try {
+    const { stdout: headOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
+      cwd: context.worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    if (headOut.trim() !== context.baseCommitSha.trim()) return false
+    const { stdout: subjectOut } = await execFileAsync('git', ['log', '-1', '--format=%s', 'HEAD'], {
+      cwd: context.worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    return /^motor-v3: tarefa .*, subtarefa \d+/.test(subjectOut.trim())
   } catch {
     return false
   }
