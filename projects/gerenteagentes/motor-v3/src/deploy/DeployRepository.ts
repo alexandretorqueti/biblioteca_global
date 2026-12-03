@@ -52,6 +52,12 @@ export interface DeployBatch {
   startedAt: Date | string | null
   workspacePath: string | null
   gateJobId: number | null
+  /**
+   * GF11: vínculo do lote com a funcionalidade (`deploy_batches.funcionalidade_id`,
+   * migration 0114). NULL = lote avulso/oportunista (fluxo atual). A gravação do
+   * vínculo na formação do lote pertence à subtarefa de deploy do bloco.
+   */
+  funcionalidadeId?: number | null
   projectLayout?: 'monorepo' | 'standalone'
   repoPathHost?: string | null
   gitRemote?: string | null
@@ -118,6 +124,7 @@ interface ContextRow extends RowDataPacket {
 interface BatchRow extends RowDataPacket {
   batch_id: string; repo_path: string; base_branch: string; expected_commit: string; status: DeployBatch['status']
   remote_pid: string | null; remote_status_path: string | null; started_at: Date | string | null; workspace_path: string | null; gate_job_id: number | null
+  funcionalidade_id?: number | string | null
   project_layout?: 'monorepo' | 'standalone' | null; repo_path_host?: string | null; git_remote?: string | null
   deploy_kind?: DeployTaskContext['deployKind'] | null; deploy_script?: string | null
 }
@@ -1299,6 +1306,9 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       await connection.commit()
       return {
         batch: { batchId, repoPath, baseBranch, expectedCommit, status: 'pending', remotePid: null, remoteStatusPath: null, startedAt: null, workspacePath: null, gateJobId: null,
+          // GF11: o INSERT do lote ainda não grava vínculo (coluna NULL = avulso); a
+          // persistência do funcionalidade_id no batch chega com o deploy do bloco.
+          funcionalidadeId: null,
           projectLayout: seed.project_layout === 'standalone' ? 'standalone' : 'monorepo', repoPathHost: seed.repo_path_host,
           gitRemote: seed.git_remote, deployKind: seed.deploy_kind ?? 'blue-green-api', deployScript: seed.deploy_script },
         members: effective.map(row => ({ databaseTaskId: Number(row.task_id), taskId: String(row.external_id ?? row.task_id), requestedCommit: String(row.requested_commit), projectId: Number(row.project_id), buildCommand: String(row.build_command), testCommand: String(row.test_command) })),
@@ -1363,7 +1373,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   private batchSelect(condition: string): string {
-    return `SELECT db.batch_id,db.repo_path,db.base_branch,db.expected_commit,db.status,db.remote_pid,db.remote_status_path,db.started_at,db.workspace_path,db.gate_job_id,
+    return `SELECT db.batch_id,db.funcionalidade_id,db.repo_path,db.base_branch,db.expected_commit,db.status,db.remote_pid,db.remote_status_path,db.started_at,db.workspace_path,db.gate_job_id,
       pmc.project_layout,pmc.repo_path_host,pmc.git_remote,pmc.deploy_kind,pmc.deploy_script
       FROM deploy_batches db
       LEFT JOIN deploy_requests dr ON dr.batch_id=db.batch_id
@@ -1929,7 +1939,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   private mapBatch(row: BatchRow): DeployBatch {
-    return { batchId: row.batch_id, repoPath: row.repo_path, baseBranch: row.base_branch, expectedCommit: row.expected_commit, status: row.status, remotePid: row.remote_pid, remoteStatusPath: row.remote_status_path, startedAt: row.started_at, workspacePath: row.workspace_path, gateJobId: row.gate_job_id == null ? null : Number(row.gate_job_id),
+    return { batchId: row.batch_id, repoPath: row.repo_path, baseBranch: row.base_branch, expectedCommit: row.expected_commit, status: row.status, remotePid: row.remote_pid, remoteStatusPath: row.remote_status_path, startedAt: row.started_at, workspacePath: row.workspace_path, gateJobId: row.gate_job_id == null ? null : Number(row.gate_job_id), funcionalidadeId: row.funcionalidade_id == null ? null : Number(row.funcionalidade_id),
       projectLayout: row.project_layout === 'standalone' ? 'standalone' : 'monorepo', repoPathHost: row.repo_path_host ?? null,
       gitRemote: row.git_remote ?? null, deployKind: row.deploy_kind ?? 'blue-green-api', deployScript: row.deploy_script ?? null }
   }
