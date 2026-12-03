@@ -1,0 +1,1066 @@
+/**
+ * Config BASE versionada do projeto `marketingglobal` — Marketing Global
+ * (subtarefa 4 da tarefa macro "Modelo de dados, spec CRUD e provisionamento",
+ * plano geracoes_projeto #11, posição 1/14).
+ *
+ * Fonte de verdade das telas: ./docs/ESPEC-CRUD.md (15 entidades, menus e
+ * máscaras); fonte do modelo: ./schema.ts. Padrão operacional:
+ * projects/vitrine-ia-loja-de-atendentes-virtuais/config.ts — grupos
+ * explícitos com telas, fields com label/type/required, defaultOrderBy e
+ * insertable/editable; `montarConfigInicial` (packages/schema-tools) atua
+ * apenas como FALLBACK: injeta a tela sistêmica de Usuários (PoC §8) e gera
+ * telas de tabelas ainda não referenciadas quando o schema crescer — nada
+ * disso substitui as telas escritas abaixo.
+ *
+ * Nomes de campo = PROPRIEDADE TS do schema (camelCase), o contrato das
+ * linhas retornadas pelo CRUD genérico e aceito no body via normalizarChaves
+ * (mesma regra da vitrine e de projects/sistema-adm-global).
+ *
+ * Decisões (ESPEC-CRUD):
+ * - Grupos (8): Dashboard e Analytics são grupos custom — telas custom NÃO
+ *   entram nesta subtarefa (ficam em `items: []`; plano #11 as materializa em
+ *   subtarefas próprias). Planejamento (Campanhas, Briefs, Séries), Produção
+ *   (Jobs, Peças), Biblioteca (Assets), Publicação (Canais, Contas,
+ *   Publicações), Configurações (Agentes, Provedores & Modelos, Parâmetros &
+ *   Brand Kit), Governança (Orçamentos, Auditoria).
+ * - `comentarios_peca` NÃO tem item de menu: é tela child de Peças via
+ *   `childRoutes` com `filterField: "pecaId"` (15 telas no total).
+ * - `audit_log` é SOMENTE LEITURA: todos os campos com insertable/editable
+ *   false (nenhum formulário de criação/edição) e nenhuma ação de exclusão
+ *   declarada — a grade apenas lista (REQ-D-014). A recisão de escrita/DELETE
+ *   no backend pertence ao escopo da API (escopo do projeto), espelhando o
+ *   padrão "config no front + rejeição no body" de
+ *   apps/api/src/modules/crud/escopo/gestao-tarefas-global.escopo.ts.
+ * - Segredos só como PONTEIRO do cofre: `credencialRef` (contas) e
+ *   `chaveRef` (provedores_modelos) nunca entram em formulário de
+ *   criação/edição (insertable/editable false); a grade exibe o ponteiro com
+ *   helperText de esclarecimento (REQ-D-010, REQ-D-004).
+ * - Campos de fluxo (transições por telas custom/orquestrador, NÃO pelo
+ *   CRUD): briefs.status, jobs.status e demais colunas do orquestrador
+ *   (provider/modelo/promptFinal/custoReal/attempt/rev/logs/inicio/fim/
+ *   tokensUsados/duracaoSegundos), pecas.status (só kanban/aprovação),
+ *   publicacoes.status/tentativas/urlPublicada/shortlink/shortCode/métricas,
+ *   contas.statusCredencial/verificadoEm, orcamentos.gastoAtual — todos com
+ *   insertable/editable false (a máquina de estados nunca é editável pelo
+ *   painel).
+ * - Enums de status/objetivo/formato com VALORES EXATOS da spec §9/§10
+ *   (options abaixo espelham o mysqlEnum do schema.ts; labels apenas
+ *   humanizados).
+ * - Money BRL pt-BR nos campos de centavos: custoEstimadoCentavos,
+ *   custoRealCentavos, limiteCentavos, gastoAtualCentavos e
+ *   custoUnitarioCentavos usam type "money" + currency "BRL" +
+ *   currencyLocale "pt-BR"; as colunas armazenam CENTAVOS (inteiro —
+ *   convenção `*_centavos` do schema), informado no helperText.
+ * - `pecas.autoPublishAllowed` é switch com trueLabel "Liberada" /
+ *   falseLabel "Bloqueada" e default false (REQ-D-006).
+ * - `jobs` com defaultOrderBy inicio:desc (mais recentes primeiro).
+ * - `prazo` (briefs) e `agendadoPara` (publicacoes): a regra minDate
+ *   hoje/agora é dinâmica e a config é serializável (sem funções) — marcada
+ *   como anotação/helper no campo; validação dura pertence às telas custom
+ *   do fluxo (transições NÃO entram nesta subtarefa).
+ * - Required da spec: nome/utmCampaign (campanhas); titulo/tema/objetivo/
+ *   formato (briefs); temaMestre/nBriefs com min 2 max 50 (series);
+ *   briefId/formato/status (pecas); pecaId/autor/texto (comentarios_peca);
+ *   label/canalTipo (contas); tipo/nome (canais); nome/agenteId
+ *   (agentes_config); limite (orcamentos); pecaId/canalId (publicacoes);
+ *   url (assets); chave (configuracoes); semanaIso (orcamentos);
+ *   agendadoPara opcional.
+ * - Único (dedup) de assets.hash, orcamentos.semanaIso,
+ *   agentes_config.agenteId, configuracoes.chave e publicacoes.shortCode é
+ *   garantido pelo backend (índice único no schema); helperText orienta o
+ *   operador.
+ * - SYNC DE CONFIG (regra das duas fontes): esta config é a fonte;
+ *   projects/marketingglobal/config.json é a SERIALIZAÇÃO versionada
+ *   (precedente projects/sistema-adm-global/config.json) para materialização
+ *   em core.projetos.config — regenerate o JSON sempre que editar este
+ *   arquivo (nunca edite os dois à mão separadamente).
+ * - Ícones restritos ao mapa resolveIcon() do front (packages/ui/src/
+ *   icons.tsx: dashboard, home, people, groups, accounts, documentacao,
+ *   description, folder, grid, table, list, viewlist, settings).
+ */
+import {
+  geradorSistemaConfigSchema,
+  type GeradorSistemaConfig,
+} from "@biblioteca-global/shared"
+
+/** Enums da ESPEC-CRUD §9/§10 — valores exatos; labels só humanizados. */
+const OBJETIVOS = [
+  { label: "Atrair", value: "atrair" },
+  { label: "Vender", value: "vender" },
+  { label: "Provar", value: "provar" },
+  { label: "Educar", value: "educar" },
+]
+
+const FORMATOS = [
+  { label: "Arte", value: "arte" },
+  { label: "Vídeo 30s", value: "video_30s" },
+  { label: "Vídeo 60s", value: "video_60s" },
+  { label: "Short", value: "short" },
+  { label: "Carrossel", value: "carrossel" },
+]
+
+const STATUS_BRIEF = [
+  { label: "Rascunho", value: "rascunho" },
+  { label: "Aprovado (geração)", value: "aprovado_geracao" },
+  { label: "Em produção", value: "em_producao" },
+  { label: "Concluído", value: "concluido" },
+  { label: "Cancelado", value: "cancelado" },
+]
+
+const STATUS_SERIE = [
+  { label: "Rascunho", value: "rascunho" },
+  { label: "Gerada", value: "gerada" },
+  { label: "Concluída", value: "concluida" },
+]
+
+const TIPOS_JOB = [
+  { label: "Roteiro", value: "roteiro" },
+  { label: "Imagem", value: "imagem" },
+  { label: "TTS", value: "tts" },
+  { label: "Render", value: "render" },
+  { label: "Montagem", value: "montagem" },
+  { label: "Verificação", value: "verificacao" },
+]
+
+const STATUS_JOB = [
+  { label: "Fila", value: "fila" },
+  { label: "Gerando", value: "gerando" },
+  { label: "Pronto", value: "pronto" },
+  { label: "Falho", value: "falho" },
+  { label: "Cancelado", value: "cancelado" },
+]
+
+const STATUS_PECA = [
+  { label: "Fila", value: "fila" },
+  { label: "Gerando", value: "gerando" },
+  { label: "Pronta", value: "pronta" },
+  { label: "Em revisão", value: "em_revisao" },
+  { label: "Aprovada", value: "aprovada" },
+  { label: "Agendada", value: "agendada" },
+  { label: "Publicando", value: "publicando" },
+  { label: "Publicada", value: "publicada" },
+  { label: "Analisando", value: "analisando" },
+  { label: "Falho", value: "falho" },
+  { label: "Falha de publicação", value: "falha_publish" },
+  { label: "Cancelado", value: "cancelado" },
+]
+
+const TIPOS_ASSET = [
+  { label: "Imagem", value: "imagem" },
+  { label: "Vídeo", value: "video" },
+  { label: "Áudio", value: "audio" },
+  { label: "Roteiro", value: "roteiro" },
+  { label: "Slide HTML", value: "slide_html" },
+  { label: "Outro", value: "outro" },
+]
+
+const ORIGENS_ASSET = [
+  { label: "Job", value: "job" },
+  { label: "Upload", value: "upload" },
+]
+
+const TIPOS_CANAL = [
+  { label: "YouTube", value: "youtube" },
+  { label: "Instagram", value: "instagram" },
+  { label: "TikTok", value: "tiktok" },
+  { label: "LinkedIn", value: "linkedin" },
+]
+
+const STATUS_CREDENCIAL = [
+  { label: "Desconectada", value: "desconectada" },
+  { label: "Conectada", value: "conectada" },
+  { label: "Expirada", value: "expirada" },
+  { label: "Erro", value: "erro" },
+]
+
+const STATUS_PUBLICACAO = [
+  { label: "Agendada", value: "agendada" },
+  { label: "Publicando", value: "publicando" },
+  { label: "Publicada", value: "publicada" },
+  { label: "Falha de publicação", value: "falha_publish" },
+  { label: "Manual pendente", value: "manual_pendente" },
+  { label: "Cancelada", value: "cancelada" },
+]
+
+const TIPOS_PROVEDOR = [
+  { label: "LLM", value: "llm" },
+  { label: "Imagem", value: "image" },
+  { label: "Vídeo", value: "video" },
+  { label: "TTS", value: "tts" },
+]
+
+const configBase: GeradorSistemaConfig = {
+  app: { name: "Marketing Global", logo: "grid" },
+  groups: [
+    // ========================================================================
+    // GRUPO: Dashboard (custom — telas do plano #11 em subtarefa própria;
+    // sem itens de CRUD aqui por definição da ESPEC-CRUD)
+    // ========================================================================
+    {
+      id: "dashboard",
+      label: "Dashboard",
+      items: [],
+    },
+
+    // ========================================================================
+    // GRUPO: Planejamento — Campanhas, Briefs, Séries
+    // ========================================================================
+    {
+      id: "planejamento",
+      label: "Planejamento",
+      items: [
+        {
+          id: "campanhas",
+          label: "Campanhas",
+          path: "campanhas",
+          icon: "folder",
+          screen: {
+            kind: "cadastro",
+            resource: "campanhas",
+            title: "Campanhas",
+            description: "Campanhas de marketing (agrupam briefs e assets; carregam UTM)",
+            fields: [
+              { name: "nome", label: "Nome", type: "text", required: true, fullWidth: true },
+              {
+                name: "utmCampaign",
+                label: "UTM campaign",
+                type: "text",
+                required: true,
+                helperText: "Valor do parâmetro utm_campaign aplicado aos links",
+              },
+              { name: "ativo", label: "Ativa", type: "switch", required: false, defaultValue: true },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", utmCampaign: "UTM" },
+              newLabel: "Nova campanha",
+            },
+          },
+        },
+        {
+          id: "briefs",
+          label: "Briefs",
+          path: "briefs",
+          icon: "description",
+          screen: {
+            kind: "cadastro",
+            resource: "briefs",
+            title: "Briefs",
+            description: "Briefs de criação — unidade de trabalho aprovada para geração",
+            fields: [
+              { name: "titulo", label: "Título", type: "text", required: true, fullWidth: true },
+              { name: "tema", label: "Tema", type: "text", required: true, fullWidth: true },
+              { name: "objetivo", label: "Objetivo", type: "select", required: true, options: OBJETIVOS },
+              { name: "formato", label: "Formato", type: "select", required: true, options: FORMATOS },
+              {
+                name: "campanhaId",
+                label: "Campanha",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "campanhas", idField: "id", displayField: "nome" },
+                helperText: "Selecione a campanha vinculada",
+              },
+              {
+                name: "canalId",
+                label: "Canal",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "canais", idField: "id", displayField: "nome" },
+                helperText: "Canal de destino pretendido",
+              },
+              {
+                name: "prazo",
+                label: "Prazo",
+                type: "date",
+                required: false,
+                // Regra "minDate hoje" é dinâmica; a config serializável não
+                // carrega funções — validação dura no fluxo custom (plano #11).
+                helperText: "Data mínima: hoje",
+              },
+              {
+                name: "agenteId",
+                label: "Agente",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "agentes_config", idField: "id", displayField: "nome" },
+                helperText: "Agente executor do brief",
+              },
+              {
+                name: "modeloOverrides",
+                label: "Overrides de modelo",
+                type: "json",
+                required: false,
+                helperText: "JSON com substituições de modelo/prompt para este brief",
+              },
+              {
+                // Transições SOMENTE pelo fluxo de aprovação (backend).
+                name: "status",
+                label: "Status",
+                type: "select",
+                required: false,
+                insertable: false,
+                editable: false,
+                options: STATUS_BRIEF,
+                helperText: "Transições somente pelo fluxo de aprovação (backend)",
+              },
+              { name: "observacoes", label: "Observações", type: "textarea", required: false, fullWidth: true },
+              { name: "criadoPor", label: "Criado por", type: "text", required: false },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", campanhaId: "Campanha", canalId: "Canal", criadoPor: "Criado por" },
+              newLabel: "Novo brief",
+            },
+          },
+        },
+        {
+          id: "series",
+          label: "Séries",
+          path: "series",
+          icon: "viewlist",
+          screen: {
+            kind: "cadastro",
+            resource: "series",
+            title: "Séries",
+            description: "Séries de briefs derivadas de um tema mestre (geração em cadeia)",
+            fields: [
+              { name: "temaMestre", label: "Tema mestre", type: "text", required: true, fullWidth: true },
+              {
+                name: "nBriefs",
+                label: "Nº de briefs",
+                type: "number",
+                required: true,
+                min: 2,
+                max: 50,
+                helperText: "Entre 2 e 50 briefs por série",
+              },
+              {
+                name: "briefOrigemId",
+                label: "Brief de origem",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "briefs", idField: "id", displayField: "titulo" },
+              },
+              { name: "status", label: "Status", type: "select", required: false, options: STATUS_SERIE },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", temaMestre: "Tema mestre", nBriefs: "Briefs", briefOrigemId: "Origem" },
+              newLabel: "Nova série",
+            },
+          },
+        },
+      ],
+    },
+
+    // ========================================================================
+    // GRUPO: Produção — Jobs (orchestrador), Peças (com Comentários como
+    // tela child via childRoutes)
+    // ========================================================================
+    {
+      id: "producao",
+      label: "Produção",
+      items: [
+        {
+          id: "jobs",
+          label: "Jobs",
+          path: "jobs",
+          icon: "list",
+          screen: {
+            kind: "cadastro",
+            resource: "jobs",
+            title: "Jobs",
+            description: "Jobs de geração — progresso e resultados escritas pelo orquestrador (a UI acompanha)",
+            fields: [
+              {
+                name: "briefId",
+                label: "Brief",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "briefs", idField: "id", displayField: "titulo" },
+              },
+              { name: "tipo", label: "Tipo", type: "select", required: false, options: TIPOS_JOB },
+              {
+                name: "provider",
+                label: "Provider",
+                type: "text",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Definido pelo orquestrador",
+              },
+              {
+                name: "modelo",
+                label: "Modelo",
+                type: "text",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Definido pelo orquestrador",
+              },
+              { name: "prompt", label: "Prompt", type: "textarea", required: false, fullWidth: true },
+              {
+                name: "promptFinal",
+                label: "Prompt final",
+                type: "textarea",
+                required: false,
+                fullWidth: true,
+                insertable: false,
+                editable: false,
+                helperText: "Prompt efetivo montado pelo orquestrador",
+              },
+              {
+                name: "custoEstimadoCentavos",
+                label: "Custo estimado",
+                type: "money",
+                required: false,
+                currency: "BRL",
+                currencyLocale: "pt-BR",
+                helperText: "Valor em centavos de BRL (coluna inteira)",
+              },
+              {
+                name: "custoRealCentavos",
+                label: "Custo real",
+                type: "money",
+                required: false,
+                currency: "BRL",
+                currencyLocale: "pt-BR",
+                insertable: false,
+                editable: false,
+                helperText: "Apurado pelo orquestrador ao concluir o job — valores em centavos de BRL",
+              },
+              {
+                // Escrita via orquestrador — o painel não transiciona status.
+                name: "status",
+                label: "Status",
+                type: "select",
+                required: false,
+                insertable: false,
+                editable: false,
+                options: STATUS_JOB,
+                helperText: "Escrita via orquestrador",
+              },
+              { name: "attempt", label: "Tentativa", type: "number", required: false, insertable: false, editable: false },
+              { name: "rev", label: "Revisão", type: "number", required: false, insertable: false, editable: false },
+              {
+                name: "logs",
+                label: "Logs",
+                type: "json",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "JSON de log da execução",
+              },
+              { name: "inicio", label: "Início", type: "date", required: false, insertable: false, editable: false },
+              { name: "fim", label: "Fim", type: "date", required: false, insertable: false, editable: false },
+              { name: "tokensUsados", label: "Tokens usados", type: "number", required: false, insertable: false, editable: false },
+              { name: "duracaoSegundos", label: "Duração (segundos)", type: "number", required: false, insertable: false, editable: false },
+            ],
+            // ESPEC-CRUD: jobs ordenam por início decrescente (mais recentes primeiro).
+            defaultOrderBy: [{ campo: "inicio", direction: "desc" }],
+            overrides: {
+              columnLabels: {
+                id: "ID",
+                briefId: "Brief",
+                custoEstimadoCentavos: "Custo estimado",
+                custoRealCentavos: "Custo real",
+                tokensUsados: "Tokens",
+                duracaoSegundos: "Duração (s)",
+              },
+              newLabel: "Novo job",
+            },
+          },
+        },
+        {
+          id: "pecas",
+          label: "Peças",
+          path: "pecas",
+          icon: "grid",
+          screen: {
+            kind: "cadastro",
+            resource: "pecas",
+            title: "Peças",
+            description: "Peças geradas (revisáveis por rev) — status transita só pelo kanban/aprovação",
+            fields: [
+              {
+                name: "briefId",
+                label: "Brief",
+                type: "multipleChoice",
+                required: true,
+                multipleChoice: { resource: "briefs", idField: "id", displayField: "titulo" },
+              },
+              {
+                name: "rev",
+                label: "Revisão",
+                type: "number",
+                required: false,
+                defaultValue: 1,
+                helperText: "Versão da peça (inicia em 1)",
+              },
+              { name: "formato", label: "Formato", type: "select", required: true, options: FORMATOS },
+              {
+                // Exigida pela spec, mas SOMENTE o kanban/aprovação transiciona.
+                name: "status",
+                label: "Status",
+                type: "select",
+                required: true,
+                insertable: false,
+                editable: false,
+                options: STATUS_PECA,
+                helperText: "Transições somente pelo kanban/aprovação",
+              },
+              {
+                name: "canalId",
+                label: "Canal",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "canais", idField: "id", displayField: "nome" },
+              },
+              { name: "artefinalUrl", label: "URL da arte final", type: "text", required: false, fullWidth: true },
+              { name: "thumbnailUrl", label: "URL da thumbnail", type: "text", required: false, fullWidth: true },
+              {
+                name: "metadados",
+                label: "Metadados",
+                type: "json",
+                required: false,
+                helperText: "JSON livre de metadados técnicos",
+              },
+              {
+                name: "autoPublishAllowed",
+                label: "Liberada para publish automático",
+                type: "switch",
+                required: false,
+                defaultValue: false,
+                trueLabel: "Liberada",
+                falseLabel: "Bloqueada",
+                helperText: "Liberada = pode ser publicada sem revisão manual; padrão Bloqueada",
+              },
+              {
+                name: "pecaOrigemId",
+                label: "Peça de origem",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "pecas", idField: "id", displayField: "id" },
+                helperText: "Versão anterior da mesma peça",
+              },
+              { name: "duracaoSegundos", label: "Duração (segundos)", type: "number", required: false },
+            ],
+            // Comentários de Peça: tela CHILD de Peças (ESPEC-CRUD — sem item
+            // de menu próprio). Navega filtrando comentarios_peca.pecaId.
+            childRoutes: [
+              {
+                id: "comentarios_peca",
+                label: "Comentários",
+                icon: "groups",
+                targetResource: "comentarios_peca",
+                filterField: "pecaId",
+                title: "Comentários da peça",
+                fields: [
+                  {
+                    name: "pecaId",
+                    label: "Peça",
+                    type: "multipleChoice",
+                    required: true,
+                    multipleChoice: { resource: "pecas", idField: "id", displayField: "id" },
+                  },
+                  { name: "autor", label: "Autor", type: "text", required: true },
+                  { name: "texto", label: "Comentário", type: "textarea", required: true, fullWidth: true },
+                  {
+                    name: "criadoEm",
+                    label: "Criado em",
+                    type: "date",
+                    required: false,
+                    insertable: false,
+                    editable: false,
+                  },
+                ],
+                overrides: {
+                  columnLabels: { id: "ID", pecaId: "Peça", criadoEm: "Criado em" },
+                  newLabel: "Novo comentário",
+                },
+              },
+            ],
+            overrides: {
+              columnLabels: {
+                id: "ID",
+                briefId: "Brief",
+                artefinalUrl: "Arte final",
+                thumbnailUrl: "Thumbnail",
+                autoPublishAllowed: "Auto-publish",
+                pecaOrigemId: "Origem",
+                duracaoSegundos: "Duração (s)",
+              },
+              newLabel: "Nova peça",
+            },
+          },
+        },
+      ],
+    },
+
+    // ========================================================================
+    // GRUPO: Biblioteca — Assets
+    // ========================================================================
+    {
+      id: "biblioteca",
+      label: "Biblioteca",
+      items: [
+        {
+          id: "assets",
+          label: "Assets",
+          path: "assets",
+          icon: "folder",
+          screen: {
+            kind: "cadastro",
+            resource: "assets",
+            title: "Assets",
+            description: "Mídias reutilizáveis (dedup por hash; tags para busca)",
+            fields: [
+              { name: "tipo", label: "Tipo", type: "select", required: false, options: TIPOS_ASSET },
+              { name: "url", label: "URL", type: "text", required: true, fullWidth: true },
+              {
+                name: "hash",
+                label: "Hash",
+                type: "text",
+                required: false,
+                helperText: "Assinatura única do conteúdo (dedup) — não repetir",
+              },
+              { name: "tags", label: "Tags", type: "json", required: false, helperText: "Lista JSON de tags para busca" },
+              { name: "origem", label: "Origem", type: "select", required: false, options: ORIGENS_ASSET },
+              {
+                name: "jobId",
+                label: "Job",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "jobs", idField: "id", displayField: "id" },
+              },
+              {
+                name: "pecaOrigemId",
+                label: "Peça de origem",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "pecas", idField: "id", displayField: "id" },
+              },
+              { name: "tema", label: "Tema", type: "text", required: false },
+              {
+                name: "campanhaId",
+                label: "Campanha",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "campanhas", idField: "id", displayField: "nome" },
+              },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", jobId: "Job", pecaOrigemId: "Peça de origem", campanhaId: "Campanha" },
+              newLabel: "Novo asset",
+            },
+          },
+        },
+      ],
+    },
+
+    // ========================================================================
+    // GRUPO: Publicação — Canais, Contas, Publicações
+    // ========================================================================
+    {
+      id: "publicacao",
+      label: "Publicação",
+      items: [
+        {
+          id: "canais",
+          label: "Canais",
+          path: "canais",
+          icon: "grid",
+          screen: {
+            kind: "cadastro",
+            resource: "canais",
+            title: "Canais",
+            description: "Canais de destino de publicação (vínculo canal↔conta)",
+            fields: [
+              { name: "tipo", label: "Tipo", type: "select", required: true, options: TIPOS_CANAL },
+              { name: "nome", label: "Nome", type: "text", required: true, fullWidth: true },
+              {
+                name: "contaId",
+                label: "Conta",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "contas", idField: "id", displayField: "label" },
+                helperText: "Conta de publicação vinculada",
+              },
+              {
+                name: "janelaPadrao",
+                label: "Janela padrão",
+                type: "text",
+                required: false,
+                helperText: "Faixa/horário padrão de publicação",
+              },
+              { name: "canalPadrao", label: "Canal padrão", type: "switch", required: false },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", contaId: "Conta", janelaPadrao: "Janela", canalPadrao: "Padrão" },
+              newLabel: "Novo canal",
+            },
+          },
+        },
+        {
+          id: "contas",
+          label: "Contas",
+          path: "contas",
+          icon: "accounts",
+          screen: {
+            kind: "cadastro",
+            resource: "contas",
+            title: "Contas",
+            description: "Contas externas de publicação — o segredo OAuth vive só no cofre (ponteiro)",
+            fields: [
+              { name: "canalTipo", label: "Tipo de canal", type: "select", required: true, options: TIPOS_CANAL },
+              { name: "label", label: "Rótulo", type: "text", required: true, fullWidth: true },
+              { name: "scopes", label: "Scopes", type: "text", required: false, helperText: "Escopos OAuth aprovados" },
+              {
+                name: "statusCredencial",
+                label: "Status da credencial",
+                type: "select",
+                required: false,
+                insertable: false,
+                editable: false,
+                options: STATUS_CREDENCIAL,
+                helperText: "Atualizado pelo fluxo de conexão com o provedor",
+              },
+              {
+                name: "verificadoEm",
+                label: "Verificado em",
+                type: "date",
+                required: false,
+                insertable: false,
+                editable: false,
+              },
+              {
+                // PONTEIRO DO COFRE — nunca o segredo em si (REQ-D-010).
+                name: "credencialRef",
+                label: "Referência no cofre",
+                type: "text",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Ponteiro do cofre — o segredo nunca é exibido nem armazenado aqui",
+              },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", canalTipo: "Tipo", label: "Rótulo", statusCredencial: "Status", credencialRef: "Cofre" },
+              newLabel: "Nova conta",
+            },
+          },
+        },
+        {
+          id: "publicacoes",
+          label: "Publicações",
+          path: "publicacoes",
+          icon: "viewlist",
+          screen: {
+            kind: "cadastro",
+            resource: "publicacoes",
+            title: "Publicações",
+            description: "Publicações agendadas/realizadas — métricas de shortlink retornam aqui",
+            fields: [
+              {
+                name: "pecaId",
+                label: "Peça",
+                type: "multipleChoice",
+                required: true,
+                multipleChoice: { resource: "pecas", idField: "id", displayField: "id" },
+              },
+              {
+                name: "canalId",
+                label: "Canal",
+                type: "multipleChoice",
+                required: true,
+                multipleChoice: { resource: "canais", idField: "id", displayField: "nome" },
+              },
+              {
+                name: "agendadoPara",
+                label: "Agendado para",
+                type: "date",
+                required: false,
+                // Regra "minDate agora" é dinâmica; a config serializável não
+                // carrega funções — validação dura no fluxo de agendamento.
+                helperText: "Data mínima: agora (somente peça aprovada pode ser agendada)",
+              },
+              { name: "tentativas", label: "Tentativas", type: "number", required: false, insertable: false, editable: false },
+              {
+                name: "status",
+                label: "Status",
+                type: "select",
+                required: false,
+                insertable: false,
+                editable: false,
+                options: STATUS_PUBLICACAO,
+                helperText: "Somente peça aprovada agenda; transições pelo fluxo",
+              },
+              { name: "urlPublicada", label: "URL publicada", type: "text", required: false, fullWidth: true, insertable: false, editable: false },
+              { name: "shortlink", label: "Shortlink", type: "text", required: false, insertable: false, editable: false },
+              {
+                name: "shortCode",
+                label: "Short code",
+                type: "text",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Código único do shortlink (rastreamento)",
+              },
+              { name: "cliques", label: "Cliques", type: "number", required: false, insertable: false, editable: false },
+              { name: "contatos", label: "Contatos", type: "number", required: false, insertable: false, editable: false },
+              { name: "metrics", label: "Métricas", type: "json", required: false, insertable: false, editable: false, helperText: "JSON de métricas de retorno" },
+            ],
+            overrides: {
+              columnLabels: {
+                id: "ID",
+                pecaId: "Peça",
+                canalId: "Canal",
+                agendadoPara: "Agendado para",
+                urlPublicada: "URL",
+                shortCode: "Short code",
+              },
+              newLabel: "Nova publicação",
+            },
+          },
+        },
+      ],
+    },
+
+    // ========================================================================
+    // GRUPO: Analytics (custom — telas do plano #11 em subtarefa própria)
+    // ========================================================================
+    {
+      id: "analytics",
+      label: "Analytics",
+      items: [],
+    },
+
+    // ========================================================================
+    // GRUPO: Configurações — Agentes, Provedores & Modelos, Parâmetros &
+    // Brand Kit
+    // ========================================================================
+    {
+      id: "configuracoes",
+      label: "Configurações",
+      items: [
+        {
+          id: "agentes_config",
+          label: "Agentes",
+          path: "agentes_config",
+          icon: "people",
+          screen: {
+            kind: "cadastro",
+            resource: "agentes_config",
+            title: "Agentes",
+            description: "Agentes executores cadastrados na plataforma",
+            fields: [
+              { name: "nome", label: "Nome", type: "text", required: true, fullWidth: true },
+              {
+                name: "agenteId",
+                label: "ID do agente",
+                type: "text",
+                required: true,
+                helperText: "Identificador externo único (ex.: slug no motor)",
+              },
+              {
+                name: "modeloDefaultId",
+                label: "Modelo padrão",
+                type: "multipleChoice",
+                required: false,
+                multipleChoice: { resource: "provedores_modelos", idField: "id", displayField: "nome" },
+                helperText: "Provedor/modelo default do agente",
+              },
+              { name: "ativo", label: "Ativo", type: "switch", required: false },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", agenteId: "ID externo", modeloDefaultId: "Modelo padrão" },
+              newLabel: "Novo agente",
+            },
+          },
+        },
+        {
+          id: "provedores_modelos",
+          label: "Provedores & Modelos",
+          path: "provedores_modelos",
+          icon: "settings",
+          screen: {
+            kind: "cadastro",
+            resource: "provedores_modelos",
+            title: "Provedores & Modelos",
+            description: "Provedores/modelos de geração — a chave de API cifrada vive fora do formulário (cofre)",
+            fields: [
+              { name: "nome", label: "Nome", type: "text", required: true, fullWidth: true },
+              { name: "tipo", label: "Tipo", type: "select", required: false, options: TIPOS_PROVEDOR },
+              { name: "endpoint", label: "Endpoint", type: "text", required: false, fullWidth: true },
+              { name: "ativo", label: "Ativo", type: "switch", required: false },
+              {
+                name: "custoUnitarioCentavos",
+                label: "Custo unitário",
+                type: "money",
+                required: false,
+                currency: "BRL",
+                currencyLocale: "pt-BR",
+                helperText: "Custo por unidade, em centavos de BRL",
+              },
+              {
+                name: "unidadeCusto",
+                label: "Unidade de custo",
+                type: "text",
+                required: false,
+                helperText: "Ex.: token, imagem, segundo",
+              },
+              {
+                // PONTEIRO DO COFRE — a chave cifrada jamais aparece no
+                // formulário (REQ-D-004).
+                name: "chaveRef",
+                label: "Chave no cofre",
+                type: "text",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Ponteiro do cofre — a chave cifrada jamais aparece no formulário",
+              },
+            ],
+            overrides: {
+              columnLabels: {
+                id: "ID",
+                custoUnitarioCentavos: "Custo unitário",
+                unidadeCusto: "Unidade",
+                chaveRef: "Chave (cofre)",
+              },
+              newLabel: "Novo provedor",
+            },
+          },
+        },
+        {
+          id: "configuracoes",
+          label: "Parâmetros & Brand Kit",
+          path: "configuracoes",
+          icon: "description",
+          screen: {
+            kind: "cadastro",
+            resource: "configuracoes",
+            title: "Parâmetros & Brand Kit",
+            description: "Registros chave/valor do sistema (brandkit, voz_tts_padrao, termos_bloqueados, …)",
+            fields: [
+              {
+                name: "chave",
+                label: "Chave",
+                type: "text",
+                required: true,
+                helperText: "Única — ex.: brandkit, voz_tts_padrao, termos_bloqueados",
+              },
+              { name: "valor", label: "Valor", type: "json", required: false, helperText: "JSON livre conforme a chave" },
+              { name: "descricao", label: "Descrição", type: "text", required: false, fullWidth: true },
+            ],
+            overrides: {
+              columnLabels: { id: "ID" },
+              newLabel: "Nova configuração",
+            },
+          },
+        },
+      ],
+    },
+
+    // ========================================================================
+    // GRUPO: Governança — Orçamentos, Auditoria (somente leitura)
+    // ========================================================================
+    {
+      id: "governanca",
+      label: "Governança",
+      items: [
+        {
+          id: "orcamentos",
+          label: "Orçamentos",
+          path: "orcamentos",
+          icon: "table",
+          screen: {
+            kind: "cadastro",
+            resource: "orcamentos",
+            title: "Orçamentos",
+            description: "Orçamento semanal de geração (limites em centavos de BRL)",
+            fields: [
+              {
+                name: "semanaIso",
+                label: "Semana (ISO)",
+                type: "text",
+                required: true,
+                helperText: "Semana no formato ISO (ex.: 2026-W49) — única por registro",
+              },
+              {
+                name: "limiteCentavos",
+                label: "Limite semanal",
+                type: "money",
+                required: true,
+                currency: "BRL",
+                currencyLocale: "pt-BR",
+                helperText: "Valor em centavos de BRL (coluna inteira)",
+              },
+              {
+                name: "gastoAtualCentavos",
+                label: "Gasto atual",
+                type: "money",
+                required: false,
+                currency: "BRL",
+                currencyLocale: "pt-BR",
+                insertable: false,
+                editable: false,
+                helperText: "Consolidado pelos fluxos de geração — valores em centavos de BRL",
+              },
+              {
+                name: "alertas",
+                label: "Alertas",
+                type: "json",
+                required: false,
+                helperText: "JSON de avisos de estouro já emitidos",
+              },
+              { name: "confirmacaoAdmin", label: "Confirmação do administrador", type: "switch", required: false },
+            ],
+            overrides: {
+              columnLabels: { id: "ID", semanaIso: "Semana", limiteCentavos: "Limite", gastoAtualCentavos: "Gasto atual" },
+              newLabel: "Novo orçamento",
+            },
+          },
+        },
+        {
+          id: "audit_log",
+          label: "Auditoria",
+          path: "audit_log",
+          icon: "documentacao",
+          screen: {
+            kind: "cadastro",
+            resource: "audit_log",
+            title: "Auditoria",
+            description: "Trilha de auditoria — SOMENTE LEITURA: sem criação, edição ou exclusão pela UI (REQ-D-014)",
+            fields: [
+              { name: "ator", label: "Ator", type: "text", required: false, insertable: false, editable: false },
+              { name: "acao", label: "Ação", type: "text", required: false, insertable: false, editable: false },
+              { name: "entidade", label: "Entidade", type: "text", required: false, insertable: false, editable: false },
+              { name: "entidadeId", label: "ID da entidade", type: "number", required: false, insertable: false, editable: false },
+              {
+                name: "payload",
+                label: "Payload",
+                type: "json",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "JSON do evento",
+              },
+              { name: "em", label: "Data/hora", type: "date", required: false, insertable: false, editable: false },
+            ],
+            // Somente leitura: nenhum campo entra em formulário (insertable/
+            // editable false acima) e nenhuma ação de exclusão é declarada.
+            overrides: {
+              columnLabels: { id: "ID", entidadeId: "ID entidade", em: "Quando" },
+            },
+          },
+        },
+      ],
+    },
+  ],
+}
+
+/**
+ * Validação em runtime da mesma fonte que o registry da web consome.
+ * A tela sistêmica de Usuários é injetada pela plataforma (fallback do
+ * montarConfigInicial no seed — PoC §8) e, por isso, não pertence aos
+ * grupos de negócio deste projeto.
+ */
+export const config = geradorSistemaConfigSchema.parse(configBase)
