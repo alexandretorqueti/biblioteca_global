@@ -465,7 +465,12 @@ async function start() {
     const operationLogger = new MySqlOperationLogger(pool)
     const taskEvents = new MySqlTaskEventRecorder(pool)
     const worktreePreparer = new GitWorktreePreparer(process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees')
-    const deployRepository = new DeployRepository(pool, process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees')
+    // GF10: resolver de flag governante injetado no repositório de deploy
+    // (mesmo padrão GF8 de `deps` opcionais); o HEAD da base usa o default
+    // best-effort de `resolveBaseHeadForDeploy` (feature-sync-exec).
+    const deployRepository = new DeployRepository(pool, process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees', {
+      flagResolver: createGovernanceFlagResolver(pool),
+    })
     const coordinator = new TaskCoordinator(repository, analyst, bus!, {
       commandPolicies: new MySqlCommandPolicyRepository(pool),
       operationLogger,

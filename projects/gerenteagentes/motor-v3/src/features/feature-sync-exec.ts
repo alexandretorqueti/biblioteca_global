@@ -201,6 +201,40 @@ async function resolveBaseHead(
 }
 
 /**
+ * GF10: resolve o HEAD da base para a decisão de drenagem do deploy
+ * (`evaluateBlockDrain` na retenção `aguardando_bloco`). Reaproveita
+ * exatamente os helpers da varredura GF8: `resolveAccessibleRepo` (namespace
+ * container↔host) e `resolveBaseHead` (fetch best-effort → `origin/<base>`,
+ * fallback ref local). Qualquer falha de I/O retorna `null` — a política
+ * trata base desconhecida como `base_dessincronizada` (retém, nunca libera
+ * às cegas).
+ */
+export async function resolveBaseHeadForDeploy(
+  repoPath: string,
+  baseBranch: string,
+  deps: { runGit?: FeatureSyncGitRunner } = {},
+): Promise<string | null> {
+  const runGit = deps.runGit ?? defaultRunGit
+  const logger: FeatureSyncLogger = {
+    warn: (message: string) => console.warn(message),
+    info: (message: string) => console.log(message),
+  }
+  try {
+    const accessible = await resolveAccessibleRepo(
+      { repoPath, repoPathHost: null, projectLayout: null },
+      runGit,
+    )
+    return await resolveBaseHead(accessible, baseBranch, 'origin', runGit, logger)
+  } catch (error) {
+    logger.warn(JSON.stringify({
+      event: 'block_retention_base_head_unavailable', repoPath, baseBranch,
+      detail: error instanceof Error ? error.message : String(error),
+    }))
+    return null
+  }
+}
+
+/**
  * Ponto atual de `feat/<slug>` para iniciar o merge: ref local, com avanço
  * best-effort para o remoto quando há lag puro (mesma semântica de
  * `syncBaseBranchWithOrigin`: só ancestralidade direta; divergência real é
