@@ -1883,7 +1883,7 @@ export class GerenteAgentesService {
   async listarMediasModelos(_projeto: ProjetoResumo) {
     const db = await this.dbDoMotor();
     const [resultado] = await db.execute(sql`
-      SELECT s.modelo AS modelo,
+      SELECT s.model AS modelo,
              s.subtarefa_id AS subtarefaId,
              s.closed_at AS sessaoFechadaEm,
              COALESCE(st.duracao_segundos,
