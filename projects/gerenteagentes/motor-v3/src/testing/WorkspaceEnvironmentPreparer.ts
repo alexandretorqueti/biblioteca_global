@@ -3,6 +3,9 @@ import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'n
 import { hostname } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { assertSafeNpmDirectory } from '../shared/worktreeGuard.js'
+
+export { WorktreeViolationError, isWorktreeViolation } from '../shared/worktreeGuard.js'
 
 const execFileAsync = promisify(execFile)
 const INSTALL_LOCK_DIRECTORY = '.motor-v3-npm-install.lock'
@@ -269,6 +272,9 @@ async function ensureCleanWorkspace(directory: string): Promise<void> {
 export class WorkspaceEnvironmentPreparer {
   constructor(
     private readonly install: (directory: string) => Promise<void> = async directory => {
+      // Defesa em profundidade: o default installer nunca roda npm na base ou
+      // em worktree com node_modules simbólico fora do próprio caminho.
+      await assertSafeNpmDirectory(directory, { command: 'npm ci' })
       await execFileAsync('npm', ['ci', '--include=dev', '--prefer-offline', '--no-audit', '--no-fund', '--loglevel=error'], {
         cwd: directory,
         timeout: Number(process.env.MOTOR_TEST_GATE_INSTALL_TIMEOUT_MS || 900_000),
@@ -279,11 +285,18 @@ export class WorkspaceEnvironmentPreparer {
   ) {}
 
   async prepare(workspacePath: string): Promise<string[]> {
+    // Guarda anti-violação de worktree (incidente 2026-12-03): recusa a PASTA
+    // BASE e worktree cujo node_modules é symlink para fora dele ANTES de criar
+    // o lock e antes de QUALQUER npm — o installer nunca é invocado.
+    await assertSafeNpmDirectory(workspacePath, { command: 'npm ci (preparação de ambiente do worktree)' })
     return withWorkspaceInstallLock(workspacePath, async () => {
       const lockfiles = await this.findLockfiles(workspacePath)
       const prepared: string[] = []
       for (const lockfile of lockfiles) {
         const directory = dirname(lockfile)
+        // Cada diretório com lockfile próprio (ex.: motor-v3) passa pela mesma
+        // guarda: npm em subdiretório do checkout principal também viola o isolamento.
+        await assertSafeNpmDirectory(directory, { command: 'npm ci (preparação de ambiente do worktree)' })
         // Garante que o worktree está limpo antes de npm ci
         // (modificações locais em package.json/lock causam EUSAGE)
         await ensureCleanWorkspace(directory)
