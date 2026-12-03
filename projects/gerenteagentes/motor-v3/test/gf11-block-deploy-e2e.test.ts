@@ -656,7 +656,7 @@ describe('GF11 — E2E do deploy por bloco (git real + pool stateful)', () => {
         payload: { phase: 'pre_deploy', status: 'passed', jobId: GATE_JOB_ID, testRunId: 901 },
       }))
 
-      // O push publicou exatamente M — 1 merge commit na ponta da base
+      // AC1-a — o push publicou exatamente M: 1 merge commit do bloco na ponta da base
       expect(git(['rev-parse', `origin/${BASE_BRANCH}`], fixture.repo)).toBe(M)
       expect(git(['rev-list', '--first-parent', '--count', `${fixture.baseHeadBefore}..origin/${BASE_BRANCH}`], fixture.repo)).toBe('1')
       // evidência do promote gravada p/ rollback: facts.merge_commit_sha = M
@@ -679,7 +679,7 @@ describe('GF11 — E2E do deploy por bloco (git real + pool stateful)', () => {
         payload: { batchId: batch.batch_id, status: 'success' },
       }))
 
-      // estado final do trio batch/requests/funcionalidade
+      // AC1-d — estado final do trio batch/requests/funcionalidade
       expect(batch.status).toBe('succeeded')
       expect(st.requests.map(r => r.status)).toEqual(['succeeded', 'succeeded'])
       expect(st.fn.status).toBe('concluida')
@@ -705,7 +705,7 @@ describe('GF11 — E2E do deploy por bloco (git real + pool stateful)', () => {
       const completed = console_.find('feature_block_completed')
       expect(completed).toMatchObject({ funcionalidadeId: FN_ID, batchId: batch.batch_id, mergeCommitSha: M, featureStatusUpdated: true })
 
-      // ── Fase 4: status derivado das tarefas envolvidas = deployed ────────
+      // ── Fase 4 (AC1-c): status derivado das tarefas envolvidas = deployed ──
       const resolver = new DerivedTaskStatusResolver(pool as never)
       expect(await resolver.resolve('task-101')).toBe('deployed')
       expect(await resolver.resolve('task-102')).toBe('deployed')
@@ -718,6 +718,24 @@ describe('GF11 — E2E do deploy por bloco (git real + pool stateful)', () => {
       }))
       expect(st.txLog.slice(before).filter(e => e.sql?.includes('UPDATE funcionalidades'))).toHaveLength(0)
       expect(console_.events.filter(e => e.event === 'feature_block_completed')).toHaveLength(1)
+
+      // ── Fase 5 (AC1-b): rollback do bloco pelo revert único (§8.2) ──────
+      // `git revert -m 1 <M>` aplicado à ponta publicada da base: nenhum
+      // arquivo do bloco sobrevive e a base volta ao estado exato de antes
+      // do deploy (diff vazio contra base_before; conteúdo da base preservado).
+      const side = await makeTempDir('motor-gf11-e2e-revert-')
+      git(['clone', '-b', BASE_BRANCH, fixture.origin, side], side)
+      git(['config', 'user.email', 'motor@test.local'], side)
+      git(['config', 'user.name', 'Motor Test'], side)
+      git(['revert', '-m', '1', '--no-edit', M], side)
+      const treeAfter = git(['ls-tree', '-r', '--name-only', 'HEAD'], side)
+      expect(treeAfter).not.toMatch(/task-a\.ts/)
+      expect(treeAfter).not.toMatch(/task-b\.ts/)
+      expect(treeAfter).toMatch(/base-note\.ts/) // conteúdo pré-bloco intacto
+      expect(git(['diff', '--name-only', fixture.baseHeadBefore, 'HEAD'], side)).toBe('')
+      // desfazer o bloco é UM comando: revert com pai único = M
+      expect(git(['rev-list', '--parents', '-n', '1', 'HEAD'], side).split(/\s+/).slice(1)).toEqual([M])
+      await rm(side, { recursive: true, force: true })
     } finally {
       console_.restore()
       await rm(fixture.repo, { recursive: true, force: true })
