@@ -55,6 +55,18 @@ export interface DeployBatch {
   deployScript?: string | null
 }
 
+/**
+ * GF8: identidade do projeto do lote confirmado, resolvida para a varredura
+ * pós-deploy (`runFeatureSyncSweep`). `repoPathHost`/`projectLayout` seguem o
+ * mesmo shape de `DeployTaskContext` (mapeamento container↔host).
+ */
+export interface BatchProjectForFeatureSync {
+  projectSlug: string
+  repoPath: string
+  repoPathHost: string | null
+  projectLayout: 'monorepo' | 'standalone'
+}
+
 export interface DeployBatchMember {
   databaseTaskId: number
   taskId: string
@@ -1439,6 +1451,38 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       `SELECT dr.repo_path FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
         WHERE t.external_id=? OR CAST(t.id AS CHAR)=? ORDER BY dr.id DESC LIMIT 1`, [taskId, taskId])
     return rows[0]?.repo_path ? String(rows[0].repo_path) : null
+  }
+
+  /**
+   * GF8: projeto do lote com deploy CONFIRMADO, para a varredura base→feat.
+   * Mesma fonte do cleanup/repoPathForTask: `deploy_requests.repo_path` do lote
+   * (o pedido mais novo determina o projeto; o lote é agrupado por repo/base,
+   * portanto todas as tarefas compartilham o mesmo repositório). O slug vem de
+   * `projetos_captados.slug` — a mesma origem de `funcionalidades.project_slug`
+   * (GF2) — e o mapeamento container↔host de `projeto_motor_config`, respeitando
+   * o padrão de feature-provision (repoPath + repoPathHost + projectLayout).
+   * Somente leitura: nenhuma escrita em deploy_requests/tarefas.
+   */
+  async batchProjectForFeatureSync(batchId: string): Promise<BatchProjectForFeatureSync | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      project_slug: string | null; repo_path: string | null
+      repo_path_host: string | null; project_layout: string | null
+    }>>(
+      `SELECT pc.slug AS project_slug,dr.repo_path,pmc.repo_path_host,pmc.project_layout
+         FROM deploy_requests dr
+         INNER JOIN tarefas t ON t.id=dr.tarefa_id
+         INNER JOIN projetos_captados pc ON pc.id=t.projeto_id
+         LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
+        WHERE dr.batch_id=? AND dr.repo_path IS NOT NULL AND pc.slug IS NOT NULL
+        ORDER BY dr.id DESC LIMIT 1`, [batchId])
+    const row = rows[0]
+    if (!row?.project_slug || !row.repo_path) return null
+    return {
+      projectSlug: String(row.project_slug),
+      repoPath: String(row.repo_path),
+      repoPathHost: row.repo_path_host ? String(row.repo_path_host) : null,
+      projectLayout: row.project_layout === 'standalone' ? 'standalone' : 'monorepo',
+    }
   }
 
   /**
