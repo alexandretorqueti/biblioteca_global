@@ -1,0 +1,1594 @@
+{
+  "app": {
+    "name": "Marketing Global",
+    "logo": "grid"
+  },
+  "groups": [
+    {
+      "id": "dashboard",
+      "label": "Dashboard",
+      "items": []
+    },
+    {
+      "id": "planejamento",
+      "label": "Planejamento",
+      "items": [
+        {
+          "id": "campanhas",
+          "label": "Campanhas",
+          "path": "campanhas",
+          "icon": "folder",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "campanhas",
+            "title": "Campanhas",
+            "description": "Campanhas de marketing (agrupam briefs e assets; carregam UTM)",
+            "fields": [
+              {
+                "name": "nome",
+                "label": "Nome",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "utmCampaign",
+                "label": "UTM campaign",
+                "type": "text",
+                "required": true,
+                "helperText": "Valor do parâmetro utm_campaign aplicado aos links"
+              },
+              {
+                "name": "ativo",
+                "label": "Ativa",
+                "type": "switch",
+                "required": false,
+                "defaultValue": true
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "utmCampaign": "UTM"
+              },
+              "newLabel": "Nova campanha"
+            }
+          }
+        },
+        {
+          "id": "briefs",
+          "label": "Briefs",
+          "path": "briefs",
+          "icon": "description",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "briefs",
+            "title": "Briefs",
+            "description": "Briefs de criação — unidade de trabalho aprovada para geração",
+            "fields": [
+              {
+                "name": "titulo",
+                "label": "Título",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "tema",
+                "label": "Tema",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "objetivo",
+                "label": "Objetivo",
+                "type": "select",
+                "required": true,
+                "options": [
+                  {
+                    "label": "Atrair",
+                    "value": "atrair"
+                  },
+                  {
+                    "label": "Vender",
+                    "value": "vender"
+                  },
+                  {
+                    "label": "Provar",
+                    "value": "provar"
+                  },
+                  {
+                    "label": "Educar",
+                    "value": "educar"
+                  }
+                ]
+              },
+              {
+                "name": "formato",
+                "label": "Formato",
+                "type": "select",
+                "required": true,
+                "options": [
+                  {
+                    "label": "Arte",
+                    "value": "arte"
+                  },
+                  {
+                    "label": "Vídeo 30s",
+                    "value": "video_30s"
+                  },
+                  {
+                    "label": "Vídeo 60s",
+                    "value": "video_60s"
+                  },
+                  {
+                    "label": "Short",
+                    "value": "short"
+                  },
+                  {
+                    "label": "Carrossel",
+                    "value": "carrossel"
+                  }
+                ]
+              },
+              {
+                "name": "campanhaId",
+                "label": "Campanha",
+                "type": "multipleChoice",
+                "required": false,
+                "helperText": "Selecione a campanha vinculada",
+                "multipleChoice": {
+                  "resource": "campanhas",
+                  "idField": "id",
+                  "displayField": "nome"
+                }
+              },
+              {
+                "name": "canalId",
+                "label": "Canal",
+                "type": "multipleChoice",
+                "required": false,
+                "helperText": "Canal de destino pretendido",
+                "multipleChoice": {
+                  "resource": "canais",
+                  "idField": "id",
+                  "displayField": "nome"
+                }
+              },
+              {
+                "name": "prazo",
+                "label": "Prazo",
+                "type": "date",
+                "required": false,
+                "helperText": "Data mínima: hoje"
+              },
+              {
+                "name": "agenteId",
+                "label": "Agente",
+                "type": "multipleChoice",
+                "required": false,
+                "helperText": "Agente executor do brief",
+                "multipleChoice": {
+                  "resource": "agentes_config",
+                  "idField": "id",
+                  "displayField": "nome"
+                }
+              },
+              {
+                "name": "modeloOverrides",
+                "label": "Overrides de modelo",
+                "type": "json",
+                "required": false,
+                "helperText": "JSON com substituições de modelo/prompt para este brief"
+              },
+              {
+                "name": "status",
+                "label": "Status",
+                "type": "select",
+                "required": false,
+                "helperText": "Transições somente pelo fluxo de aprovação (backend)",
+                "options": [
+                  {
+                    "label": "Rascunho",
+                    "value": "rascunho"
+                  },
+                  {
+                    "label": "Aprovado (geração)",
+                    "value": "aprovado_geracao"
+                  },
+                  {
+                    "label": "Em produção",
+                    "value": "em_producao"
+                  },
+                  {
+                    "label": "Concluído",
+                    "value": "concluido"
+                  },
+                  {
+                    "label": "Cancelado",
+                    "value": "cancelado"
+                  }
+                ],
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "observacoes",
+                "label": "Observações",
+                "type": "textarea",
+                "required": false,
+                "fullWidth": true
+              },
+              {
+                "name": "criadoPor",
+                "label": "Criado por",
+                "type": "text",
+                "required": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "campanhaId": "Campanha",
+                "canalId": "Canal",
+                "criadoPor": "Criado por"
+              },
+              "newLabel": "Novo brief"
+            }
+          }
+        },
+        {
+          "id": "series",
+          "label": "Séries",
+          "path": "series",
+          "icon": "viewlist",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "series",
+            "title": "Séries",
+            "description": "Séries de briefs derivadas de um tema mestre (geração em cadeia)",
+            "fields": [
+              {
+                "name": "temaMestre",
+                "label": "Tema mestre",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "nBriefs",
+                "label": "Nº de briefs",
+                "type": "number",
+                "required": true,
+                "helperText": "Entre 2 e 50 briefs por série",
+                "min": 2,
+                "max": 50
+              },
+              {
+                "name": "briefOrigemId",
+                "label": "Brief de origem",
+                "type": "multipleChoice",
+                "required": false,
+                "multipleChoice": {
+                  "resource": "briefs",
+                  "idField": "id",
+                  "displayField": "titulo"
+                }
+              },
+              {
+                "name": "status",
+                "label": "Status",
+                "type": "select",
+                "required": false,
+                "options": [
+                  {
+                    "label": "Rascunho",
+                    "value": "rascunho"
+                  },
+                  {
+                    "label": "Gerada",
+                    "value": "gerada"
+                  },
+                  {
+                    "label": "Concluída",
+                    "value": "concluida"
+                  }
+                ]
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "temaMestre": "Tema mestre",
+                "nBriefs": "Briefs",
+                "briefOrigemId": "Origem"
+              },
+              "newLabel": "Nova série"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "producao",
+      "label": "Produção",
+      "items": [
+        {
+          "id": "jobs",
+          "label": "Jobs",
+          "path": "jobs",
+          "icon": "list",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "jobs",
+            "title": "Jobs",
+            "description": "Jobs de geração — progresso e resultados escritas pelo orquestrador (a UI acompanha)",
+            "fields": [
+              {
+                "name": "briefId",
+                "label": "Brief",
+                "type": "multipleChoice",
+                "required": false,
+                "multipleChoice": {
+                  "resource": "briefs",
+                  "idField": "id",
+                  "displayField": "titulo"
+                }
+              },
+              {
+                "name": "tipo",
+                "label": "Tipo",
+                "type": "select",
+                "required": false,
+                "options": [
+                  {
+                    "label": "Roteiro",
+                    "value": "roteiro"
+                  },
+                  {
+                    "label": "Imagem",
+                    "value": "imagem"
+                  },
+                  {
+                    "label": "TTS",
+                    "value": "tts"
+                  },
+                  {
+                    "label": "Render",
+                    "value": "render"
+                  },
+                  {
+                    "label": "Montagem",
+                    "value": "montagem"
+                  },
+                  {
+                    "label": "Verificação",
+                    "value": "verificacao"
+                  }
+                ]
+              },
+              {
+                "name": "provider",
+                "label": "Provider",
+                "type": "text",
+                "required": false,
+                "helperText": "Definido pelo orquestrador",
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "modelo",
+                "label": "Modelo",
+                "type": "text",
+                "required": false,
+                "helperText": "Definido pelo orquestrador",
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "prompt",
+                "label": "Prompt",
+                "type": "textarea",
+                "required": false,
+                "fullWidth": true
+              },
+              {
+                "name": "promptFinal",
+                "label": "Prompt final",
+                "type": "textarea",
+                "required": false,
+                "helperText": "Prompt efetivo montado pelo orquestrador",
+                "fullWidth": true,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "custoEstimadoCentavos",
+                "label": "Custo estimado",
+                "type": "money",
+                "required": false,
+                "helperText": "Valor em centavos de BRL (coluna inteira)",
+                "currency": "BRL",
+                "currencyLocale": "pt-BR"
+              },
+              {
+                "name": "custoRealCentavos",
+                "label": "Custo real",
+                "type": "money",
+                "required": false,
+                "helperText": "Apurado pelo orquestrador ao concluir o job — valores em centavos de BRL",
+                "currency": "BRL",
+                "currencyLocale": "pt-BR",
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "status",
+                "label": "Status",
+                "type": "select",
+                "required": false,
+                "helperText": "Escrita via orquestrador",
+                "options": [
+                  {
+                    "label": "Fila",
+                    "value": "fila"
+                  },
+                  {
+                    "label": "Gerando",
+                    "value": "gerando"
+                  },
+                  {
+                    "label": "Pronto",
+                    "value": "pronto"
+                  },
+                  {
+                    "label": "Falho",
+                    "value": "falho"
+                  },
+                  {
+                    "label": "Cancelado",
+                    "value": "cancelado"
+                  }
+                ],
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "attempt",
+                "label": "Tentativa",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "rev",
+                "label": "Revisão",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "logs",
+                "label": "Logs",
+                "type": "json",
+                "required": false,
+                "helperText": "JSON de log da execução",
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "inicio",
+                "label": "Início",
+                "type": "date",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "fim",
+                "label": "Fim",
+                "type": "date",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "tokensUsados",
+                "label": "Tokens usados",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "duracaoSegundos",
+                "label": "Duração (segundos)",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "briefId": "Brief",
+                "custoEstimadoCentavos": "Custo estimado",
+                "custoRealCentavos": "Custo real",
+                "tokensUsados": "Tokens",
+                "duracaoSegundos": "Duração (s)"
+              },
+              "newLabel": "Novo job"
+            },
+            "defaultOrderBy": [
+              {
+                "campo": "inicio",
+                "direction": "desc"
+              }
+            ]
+          }
+        },
+        {
+          "id": "pecas",
+          "label": "Peças",
+          "path": "pecas",
+          "icon": "grid",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "pecas",
+            "title": "Peças",
+            "description": "Peças geradas (revisáveis por rev) — status transita só pelo kanban/aprovação",
+            "fields": [
+              {
+                "name": "briefId",
+                "label": "Brief",
+                "type": "multipleChoice",
+                "required": true,
+                "multipleChoice": {
+                  "resource": "briefs",
+                  "idField": "id",
+                  "displayField": "titulo"
+                }
+              },
+              {
+                "name": "rev",
+                "label": "Revisão",
+                "type": "number",
+                "required": false,
+                "helperText": "Versão da peça (inicia em 1)",
+                "defaultValue": 1
+              },
+              {
+                "name": "formato",
+                "label": "Formato",
+                "type": "select",
+                "required": true,
+                "options": [
+                  {
+                    "label": "Arte",
+                    "value": "arte"
+                  },
+                  {
+                    "label": "Vídeo 30s",
+                    "value": "video_30s"
+                  },
+                  {
+                    "label": "Vídeo 60s",
+                    "value": "video_60s"
+                  },
+                  {
+                    "label": "Short",
+                    "value": "short"
+                  },
+                  {
+                    "label": "Carrossel",
+                    "value": "carrossel"
+                  }
+                ]
+              },
+              {
+                "name": "status",
+                "label": "Status",
+                "type": "select",
+                "required": true,
+                "helperText": "Transições somente pelo kanban/aprovação",
+                "options": [
+                  {
+                    "label": "Fila",
+                    "value": "fila"
+                  },
+                  {
+                    "label": "Gerando",
+                    "value": "gerando"
+                  },
+                  {
+                    "label": "Pronta",
+                    "value": "pronta"
+                  },
+                  {
+                    "label": "Em revisão",
+                    "value": "em_revisao"
+                  },
+                  {
+                    "label": "Aprovada",
+                    "value": "aprovada"
+                  },
+                  {
+                    "label": "Agendada",
+                    "value": "agendada"
+                  },
+                  {
+                    "label": "Publicando",
+                    "value": "publicando"
+                  },
+                  {
+                    "label": "Publicada",
+                    "value": "publicada"
+                  },
+                  {
+                    "label": "Analisando",
+                    "value": "analisando"
+                  },
+                  {
+                    "label": "Falho",
+                    "value": "falho"
+                  },
+                  {
+                    "label": "Falha de publicação",
+                    "value": "falha_publish"
+                  },
+                  {
+                    "label": "Cancelado",
+                    "value": "cancelado"
+                  }
+                ],
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "canalId",
+                "label": "Canal",
+                "type": "multipleChoice",
+                "required": false,
+                "multipleChoice": {
+                  "resource": "canais",
+                  "idField": "id",
+                  "displayField": "nome"
+                }
+              },
+              {
+                "name": "artefinalUrl",
+                "label": "URL da arte final",
+                "type": "text",
+                "required": false,
+                "fullWidth": true
+              },
+              {
+                "name": "thumbnailUrl",
+                "label": "URL da thumbnail",
+                "type": "text",
+                "required": false,
+                "fullWidth": true
+              },
+              {
+                "name": "metadados",
+                "label": "Metadados",
+                "type": "json",
+                "required": false,
+                "helperText": "JSON livre de metadados técnicos"
+              },
+              {
+                "name": "autoPublishAllowed",
+                "label": "Liberada para publish automático",
+                "type": "switch",
+                "required": false,
+                "helperText": "Liberada = pode ser publicada sem revisão manual; padrão Bloqueada",
+                "defaultValue": false,
+                "trueLabel": "Liberada",
+                "falseLabel": "Bloqueada"
+              },
+              {
+                "name": "pecaOrigemId",
+                "label": "Peça de origem",
+                "type": "multipleChoice",
+                "required": false,
+                "helperText": "Versão anterior da mesma peça",
+                "multipleChoice": {
+                  "resource": "pecas",
+                  "idField": "id",
+                  "displayField": "id"
+                }
+              },
+              {
+                "name": "duracaoSegundos",
+                "label": "Duração (segundos)",
+                "type": "number",
+                "required": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "briefId": "Brief",
+                "artefinalUrl": "Arte final",
+                "thumbnailUrl": "Thumbnail",
+                "autoPublishAllowed": "Auto-publish",
+                "pecaOrigemId": "Origem",
+                "duracaoSegundos": "Duração (s)"
+              },
+              "newLabel": "Nova peça"
+            },
+            "childRoutes": [
+              {
+                "id": "comentarios_peca",
+                "label": "Comentários",
+                "icon": "groups",
+                "targetResource": "comentarios_peca",
+                "filterField": "pecaId",
+                "title": "Comentários da peça",
+                "fields": [
+                  {
+                    "name": "pecaId",
+                    "label": "Peça",
+                    "type": "multipleChoice",
+                    "required": true,
+                    "multipleChoice": {
+                      "resource": "pecas",
+                      "idField": "id",
+                      "displayField": "id"
+                    }
+                  },
+                  {
+                    "name": "autor",
+                    "label": "Autor",
+                    "type": "text",
+                    "required": true
+                  },
+                  {
+                    "name": "texto",
+                    "label": "Comentário",
+                    "type": "textarea",
+                    "required": true,
+                    "fullWidth": true
+                  },
+                  {
+                    "name": "criadoEm",
+                    "label": "Criado em",
+                    "type": "date",
+                    "required": false,
+                    "insertable": false,
+                    "editable": false
+                  }
+                ],
+                "overrides": {
+                  "columnLabels": {
+                    "id": "ID",
+                    "pecaId": "Peça",
+                    "criadoEm": "Criado em"
+                  },
+                  "newLabel": "Novo comentário"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "biblioteca",
+      "label": "Biblioteca",
+      "items": [
+        {
+          "id": "assets",
+          "label": "Assets",
+          "path": "assets",
+          "icon": "folder",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "assets",
+            "title": "Assets",
+            "description": "Mídias reutilizáveis (dedup por hash; tags para busca)",
+            "fields": [
+              {
+                "name": "tipo",
+                "label": "Tipo",
+                "type": "select",
+                "required": false,
+                "options": [
+                  {
+                    "label": "Imagem",
+                    "value": "imagem"
+                  },
+                  {
+                    "label": "Vídeo",
+                    "value": "video"
+                  },
+                  {
+                    "label": "Áudio",
+                    "value": "audio"
+                  },
+                  {
+                    "label": "Roteiro",
+                    "value": "roteiro"
+                  },
+                  {
+                    "label": "Slide HTML",
+                    "value": "slide_html"
+                  },
+                  {
+                    "label": "Outro",
+                    "value": "outro"
+                  }
+                ]
+              },
+              {
+                "name": "url",
+                "label": "URL",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "hash",
+                "label": "Hash",
+                "type": "text",
+                "required": false,
+                "helperText": "Assinatura única do conteúdo (dedup) — não repetir"
+              },
+              {
+                "name": "tags",
+                "label": "Tags",
+                "type": "json",
+                "required": false,
+                "helperText": "Lista JSON de tags para busca"
+              },
+              {
+                "name": "origem",
+                "label": "Origem",
+                "type": "select",
+                "required": false,
+                "options": [
+                  {
+                    "label": "Job",
+                    "value": "job"
+                  },
+                  {
+                    "label": "Upload",
+                    "value": "upload"
+                  }
+                ]
+              },
+              {
+                "name": "jobId",
+                "label": "Job",
+                "type": "multipleChoice",
+                "required": false,
+                "multipleChoice": {
+                  "resource": "jobs",
+                  "idField": "id",
+                  "displayField": "id"
+                }
+              },
+              {
+                "name": "pecaOrigemId",
+                "label": "Peça de origem",
+                "type": "multipleChoice",
+                "required": false,
+                "multipleChoice": {
+                  "resource": "pecas",
+                  "idField": "id",
+                  "displayField": "id"
+                }
+              },
+              {
+                "name": "tema",
+                "label": "Tema",
+                "type": "text",
+                "required": false
+              },
+              {
+                "name": "campanhaId",
+                "label": "Campanha",
+                "type": "multipleChoice",
+                "required": false,
+                "multipleChoice": {
+                  "resource": "campanhas",
+                  "idField": "id",
+                  "displayField": "nome"
+                }
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "jobId": "Job",
+                "pecaOrigemId": "Peça de origem",
+                "campanhaId": "Campanha"
+              },
+              "newLabel": "Novo asset"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "publicacao",
+      "label": "Publicação",
+      "items": [
+        {
+          "id": "canais",
+          "label": "Canais",
+          "path": "canais",
+          "icon": "grid",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "canais",
+            "title": "Canais",
+            "description": "Canais de destino de publicação (vínculo canal↔conta)",
+            "fields": [
+              {
+                "name": "tipo",
+                "label": "Tipo",
+                "type": "select",
+                "required": true,
+                "options": [
+                  {
+                    "label": "YouTube",
+                    "value": "youtube"
+                  },
+                  {
+                    "label": "Instagram",
+                    "value": "instagram"
+                  },
+                  {
+                    "label": "TikTok",
+                    "value": "tiktok"
+                  },
+                  {
+                    "label": "LinkedIn",
+                    "value": "linkedin"
+                  }
+                ]
+              },
+              {
+                "name": "nome",
+                "label": "Nome",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "contaId",
+                "label": "Conta",
+                "type": "multipleChoice",
+                "required": false,
+                "helperText": "Conta de publicação vinculada",
+                "multipleChoice": {
+                  "resource": "contas",
+                  "idField": "id",
+                  "displayField": "label"
+                }
+              },
+              {
+                "name": "janelaPadrao",
+                "label": "Janela padrão",
+                "type": "text",
+                "required": false,
+                "helperText": "Faixa/horário padrão de publicação"
+              },
+              {
+                "name": "canalPadrao",
+                "label": "Canal padrão",
+                "type": "switch",
+                "required": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "contaId": "Conta",
+                "janelaPadrao": "Janela",
+                "canalPadrao": "Padrão"
+              },
+              "newLabel": "Novo canal"
+            }
+          }
+        },
+        {
+          "id": "contas",
+          "label": "Contas",
+          "path": "contas",
+          "icon": "accounts",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "contas",
+            "title": "Contas",
+            "description": "Contas externas de publicação — o segredo OAuth vive só no cofre (ponteiro)",
+            "fields": [
+              {
+                "name": "canalTipo",
+                "label": "Tipo de canal",
+                "type": "select",
+                "required": true,
+                "options": [
+                  {
+                    "label": "YouTube",
+                    "value": "youtube"
+                  },
+                  {
+                    "label": "Instagram",
+                    "value": "instagram"
+                  },
+                  {
+                    "label": "TikTok",
+                    "value": "tiktok"
+                  },
+                  {
+                    "label": "LinkedIn",
+                    "value": "linkedin"
+                  }
+                ]
+              },
+              {
+                "name": "label",
+                "label": "Rótulo",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "scopes",
+                "label": "Scopes",
+                "type": "text",
+                "required": false,
+                "helperText": "Escopos OAuth aprovados"
+              },
+              {
+                "name": "statusCredencial",
+                "label": "Status da credencial",
+                "type": "select",
+                "required": false,
+                "helperText": "Atualizado pelo fluxo de conexão com o provedor",
+                "options": [
+                  {
+                    "label": "Desconectada",
+                    "value": "desconectada"
+                  },
+                  {
+                    "label": "Conectada",
+                    "value": "conectada"
+                  },
+                  {
+                    "label": "Expirada",
+                    "value": "expirada"
+                  },
+                  {
+                    "label": "Erro",
+                    "value": "erro"
+                  }
+                ],
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "verificadoEm",
+                "label": "Verificado em",
+                "type": "date",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "credencialRef",
+                "label": "Referência no cofre",
+                "type": "text",
+                "required": false,
+                "helperText": "Ponteiro do cofre — o segredo nunca é exibido nem armazenado aqui",
+                "insertable": false,
+                "editable": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "canalTipo": "Tipo",
+                "label": "Rótulo",
+                "statusCredencial": "Status",
+                "credencialRef": "Cofre"
+              },
+              "newLabel": "Nova conta"
+            }
+          }
+        },
+        {
+          "id": "publicacoes",
+          "label": "Publicações",
+          "path": "publicacoes",
+          "icon": "viewlist",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "publicacoes",
+            "title": "Publicações",
+            "description": "Publicações agendadas/realizadas — métricas de shortlink retornam aqui",
+            "fields": [
+              {
+                "name": "pecaId",
+                "label": "Peça",
+                "type": "multipleChoice",
+                "required": true,
+                "multipleChoice": {
+                  "resource": "pecas",
+                  "idField": "id",
+                  "displayField": "id"
+                }
+              },
+              {
+                "name": "canalId",
+                "label": "Canal",
+                "type": "multipleChoice",
+                "required": true,
+                "multipleChoice": {
+                  "resource": "canais",
+                  "idField": "id",
+                  "displayField": "nome"
+                }
+              },
+              {
+                "name": "agendadoPara",
+                "label": "Agendado para",
+                "type": "date",
+                "required": false,
+                "helperText": "Data mínima: agora (somente peça aprovada pode ser agendada)"
+              },
+              {
+                "name": "tentativas",
+                "label": "Tentativas",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "status",
+                "label": "Status",
+                "type": "select",
+                "required": false,
+                "helperText": "Somente peça aprovada agenda; transições pelo fluxo",
+                "options": [
+                  {
+                    "label": "Agendada",
+                    "value": "agendada"
+                  },
+                  {
+                    "label": "Publicando",
+                    "value": "publicando"
+                  },
+                  {
+                    "label": "Publicada",
+                    "value": "publicada"
+                  },
+                  {
+                    "label": "Falha de publicação",
+                    "value": "falha_publish"
+                  },
+                  {
+                    "label": "Manual pendente",
+                    "value": "manual_pendente"
+                  },
+                  {
+                    "label": "Cancelada",
+                    "value": "cancelada"
+                  }
+                ],
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "urlPublicada",
+                "label": "URL publicada",
+                "type": "text",
+                "required": false,
+                "fullWidth": true,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "shortlink",
+                "label": "Shortlink",
+                "type": "text",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "shortCode",
+                "label": "Short code",
+                "type": "text",
+                "required": false,
+                "helperText": "Código único do shortlink (rastreamento)",
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "cliques",
+                "label": "Cliques",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "contatos",
+                "label": "Contatos",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "metrics",
+                "label": "Métricas",
+                "type": "json",
+                "required": false,
+                "helperText": "JSON de métricas de retorno",
+                "insertable": false,
+                "editable": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "pecaId": "Peça",
+                "canalId": "Canal",
+                "agendadoPara": "Agendado para",
+                "urlPublicada": "URL",
+                "shortCode": "Short code"
+              },
+              "newLabel": "Nova publicação"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "analytics",
+      "label": "Analytics",
+      "items": []
+    },
+    {
+      "id": "configuracoes",
+      "label": "Configurações",
+      "items": [
+        {
+          "id": "agentes_config",
+          "label": "Agentes",
+          "path": "agentes_config",
+          "icon": "people",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "agentes_config",
+            "title": "Agentes",
+            "description": "Agentes executores cadastrados na plataforma",
+            "fields": [
+              {
+                "name": "nome",
+                "label": "Nome",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "agenteId",
+                "label": "ID do agente",
+                "type": "text",
+                "required": true,
+                "helperText": "Identificador externo único (ex.: slug no motor)"
+              },
+              {
+                "name": "modeloDefaultId",
+                "label": "Modelo padrão",
+                "type": "multipleChoice",
+                "required": false,
+                "helperText": "Provedor/modelo default do agente",
+                "multipleChoice": {
+                  "resource": "provedores_modelos",
+                  "idField": "id",
+                  "displayField": "nome"
+                }
+              },
+              {
+                "name": "ativo",
+                "label": "Ativo",
+                "type": "switch",
+                "required": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "agenteId": "ID externo",
+                "modeloDefaultId": "Modelo padrão"
+              },
+              "newLabel": "Novo agente"
+            }
+          }
+        },
+        {
+          "id": "provedores_modelos",
+          "label": "Provedores & Modelos",
+          "path": "provedores_modelos",
+          "icon": "settings",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "provedores_modelos",
+            "title": "Provedores & Modelos",
+            "description": "Provedores/modelos de geração — a chave de API cifrada vive fora do formulário (cofre)",
+            "fields": [
+              {
+                "name": "nome",
+                "label": "Nome",
+                "type": "text",
+                "required": true,
+                "fullWidth": true
+              },
+              {
+                "name": "tipo",
+                "label": "Tipo",
+                "type": "select",
+                "required": false,
+                "options": [
+                  {
+                    "label": "LLM",
+                    "value": "llm"
+                  },
+                  {
+                    "label": "Imagem",
+                    "value": "image"
+                  },
+                  {
+                    "label": "Vídeo",
+                    "value": "video"
+                  },
+                  {
+                    "label": "TTS",
+                    "value": "tts"
+                  }
+                ]
+              },
+              {
+                "name": "endpoint",
+                "label": "Endpoint",
+                "type": "text",
+                "required": false,
+                "fullWidth": true
+              },
+              {
+                "name": "ativo",
+                "label": "Ativo",
+                "type": "switch",
+                "required": false
+              },
+              {
+                "name": "custoUnitarioCentavos",
+                "label": "Custo unitário",
+                "type": "money",
+                "required": false,
+                "helperText": "Custo por unidade, em centavos de BRL",
+                "currency": "BRL",
+                "currencyLocale": "pt-BR"
+              },
+              {
+                "name": "unidadeCusto",
+                "label": "Unidade de custo",
+                "type": "text",
+                "required": false,
+                "helperText": "Ex.: token, imagem, segundo"
+              },
+              {
+                "name": "chaveRef",
+                "label": "Chave no cofre",
+                "type": "text",
+                "required": false,
+                "helperText": "Ponteiro do cofre — a chave cifrada jamais aparece no formulário",
+                "insertable": false,
+                "editable": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "custoUnitarioCentavos": "Custo unitário",
+                "unidadeCusto": "Unidade",
+                "chaveRef": "Chave (cofre)"
+              },
+              "newLabel": "Novo provedor"
+            }
+          }
+        },
+        {
+          "id": "configuracoes",
+          "label": "Parâmetros & Brand Kit",
+          "path": "configuracoes",
+          "icon": "description",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "configuracoes",
+            "title": "Parâmetros & Brand Kit",
+            "description": "Registros chave/valor do sistema (brandkit, voz_tts_padrao, termos_bloqueados, …)",
+            "fields": [
+              {
+                "name": "chave",
+                "label": "Chave",
+                "type": "text",
+                "required": true,
+                "helperText": "Única — ex.: brandkit, voz_tts_padrao, termos_bloqueados"
+              },
+              {
+                "name": "valor",
+                "label": "Valor",
+                "type": "json",
+                "required": false,
+                "helperText": "JSON livre conforme a chave"
+              },
+              {
+                "name": "descricao",
+                "label": "Descrição",
+                "type": "text",
+                "required": false,
+                "fullWidth": true
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID"
+              },
+              "newLabel": "Nova configuração"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "governanca",
+      "label": "Governança",
+      "items": [
+        {
+          "id": "orcamentos",
+          "label": "Orçamentos",
+          "path": "orcamentos",
+          "icon": "table",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "orcamentos",
+            "title": "Orçamentos",
+            "description": "Orçamento semanal de geração (limites em centavos de BRL)",
+            "fields": [
+              {
+                "name": "semanaIso",
+                "label": "Semana (ISO)",
+                "type": "text",
+                "required": true,
+                "helperText": "Semana no formato ISO (ex.: 2026-W49) — única por registro"
+              },
+              {
+                "name": "limiteCentavos",
+                "label": "Limite semanal",
+                "type": "money",
+                "required": true,
+                "helperText": "Valor em centavos de BRL (coluna inteira)",
+                "currency": "BRL",
+                "currencyLocale": "pt-BR"
+              },
+              {
+                "name": "gastoAtualCentavos",
+                "label": "Gasto atual",
+                "type": "money",
+                "required": false,
+                "helperText": "Consolidado pelos fluxos de geração — valores em centavos de BRL",
+                "currency": "BRL",
+                "currencyLocale": "pt-BR",
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "alertas",
+                "label": "Alertas",
+                "type": "json",
+                "required": false,
+                "helperText": "JSON de avisos de estouro já emitidos"
+              },
+              {
+                "name": "confirmacaoAdmin",
+                "label": "Confirmação do administrador",
+                "type": "switch",
+                "required": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "semanaIso": "Semana",
+                "limiteCentavos": "Limite",
+                "gastoAtualCentavos": "Gasto atual"
+              },
+              "newLabel": "Novo orçamento"
+            }
+          }
+        },
+        {
+          "id": "audit_log",
+          "label": "Auditoria",
+          "path": "audit_log",
+          "icon": "documentacao",
+          "screen": {
+            "kind": "cadastro",
+            "resource": "audit_log",
+            "title": "Auditoria",
+            "description": "Trilha de auditoria — SOMENTE LEITURA: sem criação, edição ou exclusão pela UI (REQ-D-014)",
+            "fields": [
+              {
+                "name": "ator",
+                "label": "Ator",
+                "type": "text",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "acao",
+                "label": "Ação",
+                "type": "text",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "entidade",
+                "label": "Entidade",
+                "type": "text",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "entidadeId",
+                "label": "ID da entidade",
+                "type": "number",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "payload",
+                "label": "Payload",
+                "type": "json",
+                "required": false,
+                "helperText": "JSON do evento",
+                "insertable": false,
+                "editable": false
+              },
+              {
+                "name": "em",
+                "label": "Data/hora",
+                "type": "date",
+                "required": false,
+                "insertable": false,
+                "editable": false
+              }
+            ],
+            "overrides": {
+              "columnLabels": {
+                "id": "ID",
+                "entidadeId": "ID entidade",
+                "em": "Quando"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
