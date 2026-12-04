@@ -294,6 +294,23 @@ Mecânica real de `feat/<slug> → base` `--no-ff` + gate do conjunto + blue-gre
   `base_dessincronizada`). **Revogar nunca valida**; flag desligada/ausente =
   comportamento GF2 anterior intocado. A retenção `aguardando_bloco` do motor
   permanece como guarda final entre a autorização e o dreno.
+- **Re-autorização resolve o bloqueio do bloco (API, GF12 subtarefa 5):** quando o
+  NOVO valor do toggle é `true` **e** `MOTOR_FEATURES_ENABLED` está ligada (após a
+  validação de pré-condições GF10 — tarefa de correção aberta mantém o bloco
+  incompleto e recusa 400 até a correção, fechando o ciclo §8.2.5), a API resolve os
+  bloqueios de BLOCO da funcionalidade (`UPDATE bloqueios SET resolved_at=NOW() WHERE
+  funcionalidade_id=? AND resolved_at IS NULL AND tarefa_id IS NULL`) e devolve a
+  contagem no payload (`bloqueios_resolvidos`). Revogação e flag desligada nunca
+  resolvem nada (contrato GF2/GF10 inalterado, sem campo novo). **`desbloquearTarefa`
+  não muda**: bloqueio de bloco (`tarefa_id NULL`) só é resolvível pela
+  re-autorização. Exposição à UI: `GET /gerenteagentes/funcionalidades` (lista e item)
+  passa a incluir `bloqueios_ativos: [{ block_reason, blocked_at, block_excerpt }]`
+  por funcionalidade (apenas ativos de `tarefa_id NULL`; excerpt truncado a 500), e o
+  detalhe da tarefa (`motorDetailTarefa`) inclui o campo SEPARADO
+  `bloqueios_funcionalidade_ativos` (mesmo shape) somente quando a tarefa tem
+  `funcionalidade_id` — o map legado `subtasks[].blockInfo` não muda. Follow-up
+  documentado (não bloqueia GF12): badge/coluna visual consumindo esses campos em
+  `FuncionalidadesPanel.tsx`.
 
 ## 6. Integrações com o que já está desenhado
 
