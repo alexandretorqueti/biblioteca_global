@@ -5,6 +5,7 @@ import {
   Button,
   Chip,
   CircularProgress,
+  IconButton,
   InputAdornment,
   Paper,
   Stack,
@@ -17,6 +18,7 @@ import {
   TableRow,
   TableSortLabel,
   TextField,
+  Tooltip,
   Typography,
 } from "@mui/material"
 import { useTheme } from "@mui/material/styles"
@@ -25,6 +27,7 @@ import {
   EditRounded,
   SearchRounded,
   ArrowForwardRounded,
+  OpenInNewRounded,
 } from "@mui/icons-material"
 import FieldGridData, {
   type GridDateFormat,
@@ -40,8 +43,32 @@ type SortDirection = "asc" | "desc"
 
 export type JsonRecord = Record<string, JsonValue>
 
+/** Cores de Chip aceitas pelo MUI (config de cor inválida cai em "default"). */
+const CORES_CHIP = new Set([
+  "default",
+  "primary",
+  "secondary",
+  "error",
+  "info",
+  "success",
+  "warning",
+])
+
+/**
+ * Link de ação de um badge (subtask 1774): ao clicar, dispara `bg:navigate`
+ * com o tarefaId resolvido por `idFrom` na linha — mesmo contrato de
+ * NotificacoesSino.tsx e MonitorSolucoesScreen.tsx (consumido pelo shell
+ * GeradorSistema e pela tela de destino).
+ */
+export interface JsonGridColumnLinkConfig {
+  label?: string
+  path: string
+  /** Caminho pontuado na linha (ex.: "setupEvidence.blocked.tarefaId"). */
+  idFrom: string
+}
+
 export interface JsonGridColumnConfig {
-  type?: "text" | "date" | "boolean" | "json" | "money"
+  type?: "text" | "date" | "boolean" | "json" | "money" | "badge"
   label?: string
   dateFormat?: GridDateFormat
   hidden?: boolean
@@ -51,6 +78,12 @@ export interface JsonGridColumnConfig {
   currencyLocale?: string
   minimumFractionDigits?: number
   maximumFractionDigits?: number
+  /** type "badge": cor do Chip por valor da célula (fallback "default"). */
+  colors?: Record<string, string>
+  /** type "badge": coluna cujo valor (não vazio) vira tooltip do Chip. */
+  tooltipFrom?: string
+  /** type "badge": ícone de ação exibido quando `idFrom` resolve na linha. */
+  link?: JsonGridColumnLinkConfig
 }
 
 interface JsonGridProps<T extends JsonRecord = JsonRecord> {
@@ -131,10 +164,108 @@ const searchableValue = (value: JsonValue): string => {
   return String(value)
 }
 
+/** Resolve caminho pontuado (ex.: "a.b.c") sobre o objeto da linha. */
+const resolverCaminhoLinha = (row: JsonRecord, caminho: string): JsonValue => {
+  let atual: unknown = row
+  for (const parte of caminho.split(".")) {
+    if (atual === null || typeof atual !== "object") {
+      return undefined
+    }
+    atual = (atual as Record<string, unknown>)[parte]
+  }
+  if (
+    typeof atual === "string" ||
+    typeof atual === "number" ||
+    typeof atual === "boolean" ||
+    atual === null ||
+    atual === undefined
+  ) {
+    return atual
+  }
+  return atual as JsonValue
+}
+
+/**
+ * Badge de status (subtask 1774): Chip colorido por valor + tooltip com o
+ * motivo (outra coluna da linha) + ícone de navegação quando o link resolve
+ * um identificador. Sem `type: "badge"` na config nada aqui é alcançado.
+ */
+const renderBadge = (
+  value: JsonValue,
+  config: JsonGridColumnConfig,
+  row: JsonRecord,
+) => {
+  if (value === null || value === undefined || value === "") {
+    return null
+  }
+
+  const corConfigurada = config.colors?.[String(value)] ?? "default"
+  const chip = (
+    <Chip
+      label={String(value)}
+      size="small"
+      color={CORES_CHIP.has(corConfigurada) ? corConfigurada as "default" : "default"}
+    />
+  )
+
+  const tooltip = config.tooltipFrom
+    ? String(row[config.tooltipFrom] ?? "").trim()
+    : ""
+
+  const idDoLink = config.link
+    ? resolverCaminhoLinha(row, config.link.idFrom)
+    : undefined
+  const linkVisivel =
+    config.link !== undefined &&
+    idDoLink !== null &&
+    idDoLink !== undefined &&
+    String(idDoLink).trim() !== ""
+
+  return (
+    <Stack direction="row" spacing={0.5} alignItems="center">
+      {tooltip ? (
+        <Tooltip title={tooltip}>
+          <Box component="span" sx={{ display: "inline-flex" }}>
+            {chip}
+          </Box>
+        </Tooltip>
+      ) : (
+        chip
+      )}
+      {linkVisivel && config.link && (
+        <Tooltip title={config.link.label ?? "Abrir"}>
+          <IconButton
+            size="small"
+            aria-label={config.link.label ?? "Abrir"}
+            onClick={(event) => {
+              event.stopPropagation()
+              window.dispatchEvent(
+                new CustomEvent("bg:navigate", {
+                  detail: {
+                    path: config.link?.path,
+                    tarefaId: String(idDoLink),
+                  },
+                }),
+              )
+            }}
+          >
+            <OpenInNewRounded fontSize="small" />
+          </IconButton>
+        </Tooltip>
+      )}
+    </Stack>
+  )
+}
+
 const renderValue = (
   value: JsonValue,
-  config?: JsonGridColumnConfig,
+  config: JsonGridColumnConfig | undefined,
+  row: JsonRecord,
 ) => {
+  if (config?.type === "badge") {
+    return renderBadge(value, config, row)
+  }
+
   if (config?.type === "date") {
     return (
       <FieldGridData
@@ -481,6 +612,7 @@ export default function JsonGrid<T extends JsonRecord>({
                         {renderValue(
                           row[column],
                           columnConfig[column],
+                          row,
                         )}
                       </TableCell>
                     ))}

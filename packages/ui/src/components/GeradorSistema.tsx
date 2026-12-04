@@ -22,6 +22,7 @@ import type {
 } from "@biblioteca-global/shared"
 import type { EntityRecord } from "@biblioteca-global/shared"
 import Cadastro from "./Cadastro"
+import type { JsonGridColumnConfig } from "./JsonGrid"
 import ExternalScreen from "./ExternalScreen"
 import SistemaBarraSuperior from "./SistemaBarraSuperior"
 import SistemaMenu from "./SistemaMenu"
@@ -193,6 +194,10 @@ function montarTelaCadastro(
     fields,
     columnLabels: screen.overrides?.columnLabels,
     hiddenColumns: screen.overrides?.hiddenColumns,
+    // subtask 1774: overrides.gridColumns → colunas da grid (badge etc.).
+    gridColumns: screen.overrides?.gridColumns as
+      | Record<string, JsonGridColumnConfig>
+      | undefined,
     columns: screen.overrides?.columns,
     newLabel: screen.overrides?.newLabel,
     children: childrenDataSource.length > 0 ? childrenDataSource : undefined,

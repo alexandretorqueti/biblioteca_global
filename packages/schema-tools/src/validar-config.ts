@@ -80,6 +80,29 @@ export function validarConfigContraSchema(
           )
         }
       }
+      // gridColumns (subtask 1774): a chave é coluna da grid; tooltipFrom e a
+      // raiz do caminho pontuado de link.idFrom também precisam existir como
+      // coluna/propriedade da linha devolvida pelo CRUD.
+      for (const [colunaGrid, cfgColuna] of Object.entries(
+        tela.overrides?.gridColumns ?? {},
+      )) {
+        if (!colunas.has(colunaGrid)) {
+          problemas.push(
+            `item "${item.id}": gridColumn "${colunaGrid}" não existe na tabela "${resource}"`,
+          )
+        }
+        if (cfgColuna?.tooltipFrom && !colunas.has(cfgColuna.tooltipFrom)) {
+          problemas.push(
+            `item "${item.id}": gridColumn "${colunaGrid}" tooltipFrom "${cfgColuna.tooltipFrom}" não existe na tabela "${resource}"`,
+          )
+        }
+        const raizIdFrom = cfgColuna?.link?.idFrom?.split(".")[0]
+        if (raizIdFrom && !colunas.has(raizIdFrom)) {
+          problemas.push(
+            `item "${item.id}": gridColumn "${colunaGrid}" link.idFrom "${raizIdFrom}" não existe na tabela "${resource}"`,
+          )
+        }
+      }
     }
   }
 
