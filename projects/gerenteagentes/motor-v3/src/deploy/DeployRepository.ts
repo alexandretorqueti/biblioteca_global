@@ -1942,7 +1942,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         // Idempotente por external_id (espelho PostDeployVerifier, transação única).
         const [taskInsert] = await connection.query<ResultSetHeader>(
           `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,status,funcionalidade_id,paused_at,created_at,updated_at)
-           SELECT ?,?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
+           SELECT ?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
              WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
           [externalId, projetoId, `Correção do deploy do bloco: ${resumo}`.slice(0, 200), descricao, funcionalidadeId, externalId],
         )
