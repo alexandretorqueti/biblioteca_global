@@ -48,7 +48,7 @@ import { ConfigService } from '@nestjs/config';
 import { eq, and } from 'drizzle-orm';
 import { getTableConfig } from 'drizzle-orm/mysql-core';
 import { MySqlDialect } from 'drizzle-orm/mysql-core';
-import { tarefas, projetosCaptados, funcionalidades } from '../../schema';
+import { tarefas, projetosCaptados, funcionalidades, bloqueios, motorConfiguracoes } from '../../schema';
 
 type Row = Record<string, unknown>;
 
@@ -59,7 +59,7 @@ interface FakeDbOptions {
 
 // O service usa os objetos Drizzle reais como marcadores de tabela —
 // `getTableConfig` (drizzle-orm/mysql-core) resolve o nome físico.
-const TABELAS = [funcionalidades, tarefas, projetosCaptados] as const;
+const TABELAS = [funcionalidades, tarefas, projetosCaptados, bloqueios, motorConfiguracoes] as const;
 const nomePorTabela = new Map<unknown, string>();
 for (const tabela of TABELAS) {
   nomePorTabela.set(tabela, getTableConfig(tabela as any).name);
@@ -125,7 +125,17 @@ function createFakeDb(options: FakeDbOptions = {}) {
     funcionalidades: [] as Row[],
     tarefas: [] as Row[],
     projetos_captados: [] as Row[],
-    nextIds: { funcionalidades: 1, tarefas: 1, projetos_captados: 1 } as Record<string, number>,
+    // GF12 (subtarefa 5): bloqueios com funcionalidade_id/tarefa_id NULL e a
+    // flag de governança lida por `motorFeaturesEnabled` via `.from()`.
+    bloqueios: [] as Row[],
+    motor_configuracoes: [] as Row[],
+    nextIds: {
+      funcionalidades: 1,
+      tarefas: 1,
+      projetos_captados: 1,
+      bloqueios: 1,
+      motor_configuracoes: 1,
+    } as Record<string, number>,
   };
 
   // O where do Drizzle (drizzle-orm) é opaco, mas `clause.toQuery(config)`
@@ -133,61 +143,106 @@ function createFakeDb(options: FakeDbOptions = {}) {
   // SQL para um predicate in-memory simples (igualdade; `and(...)` = interseção).
   // Suficiente para o CRUD da GF2.
   const dialect = new MySqlDialect();
+  const camelizar = (col: string) => col.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+  // Leitura tolerante ao formato da linha: estado bruto em snake_case (seed/
+  // update) ou mesclado em camelCase (mergeDefaults).
+  const valorDaColuna = (row: Row, col: string): unknown =>
+    Object.prototype.hasOwnProperty.call(row, col) ? row[col] : row[camelizar(col)];
+
+  // Operadores suportados (GF12): igualdade, comparação, LIKE, IN/NOT IN e
+  // IS [NOT] NULL — na ordem em que o Drizzle os emite para MySQL.
+  const OP_REGEX =
+    /`[^`]+`\.`([^`]+)`\s*(is\s+not\s+null\b|is\s+null\b|not\s+in\s*\(((?:[^()]|\([^()]*\))*)\)|in\s*\(((?:[^()]|\([^()]*\))*)\)|>=|<=|<>|!=|=|like\b|>|<)/gi;
+
   function parseWhere(whereClause: any): ((row: Row) => boolean) | undefined {
     if (!whereClause || typeof whereClause !== 'object') return undefined;
-    let sql: string;
+    let sqlText: string;
     let params: unknown[];
     try {
       const built = dialect.sqlToQuery(whereClause, { inlineParams: false, placeholderPrefix: '?' });
-      sql = built.sql;
+      sqlText = built.sql;
       params = built.params ?? [];
     } catch {
       return undefined;
     }
-    // Colunas: extrair apenas o identificador de COLUNA (2ª parte do
-    // `` `tabela`.`coluna` ``). O Drizzle sempre envolve em backticks.
-    const columns: string[] = [];
-    const tableColPattern = /`[^`]+`\.`([^`]+)`/g;
+    const preds: Array<(row: Row) => boolean> = [];
+    let paramIdx = 0;
+    OP_REGEX.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = tableColPattern.exec(sql)) !== null) {
-      columns.push(m[1]);
-    }
-    // Fallback: se não houve `tabela.coluna`, pega backticks isolados.
-    if (columns.length === 0) {
-      const simpleBacktick = /`([^`]+)`/g;
-      while ((m = simpleBacktick.exec(sql)) !== null) {
-        columns.push(m[1]);
+    while ((m = OP_REGEX.exec(sqlText)) !== null) {
+      const col = m[1];
+      const op = m[2].toLowerCase().replace(/\s+/g, ' ');
+      if (op === 'is null') {
+        preds.push((row) => valorDaColuna(row, col) == null);
+        continue;
+      }
+      if (op === 'is not null') {
+        preds.push((row) => valorDaColuna(row, col) != null);
+        continue;
+      }
+      if (op === 'in' || op.startsWith('in (')) {
+        const grupo = m[3] ?? m[4] ?? m[2];
+        const buracos = (grupo.match(/\?/g) ?? []).length;
+        const valores = params.slice(paramIdx, paramIdx + Math.max(1, buracos));
+        paramIdx += Math.max(1, buracos);
+        preds.push((row) => valores.some((v) => valorDaColuna(row, col) === v));
+        continue;
+      }
+      if (op.startsWith('not in')) {
+        const grupo = m[3] ?? m[4] ?? '';
+        const buracos = (grupo.match(/\?/g) ?? []).length;
+        const valores = params.slice(paramIdx, paramIdx + Math.max(1, buracos));
+        paramIdx += Math.max(1, buracos);
+        preds.push((row) => !valores.some((v) => valorDaColuna(row, col) === v));
+        continue;
+      }
+      // Operadores binários com um placeholder: =, <>, !=, >, <, >=, <=, LIKE.
+      const alvo = params[paramIdx];
+      paramIdx += 1;
+      if (op === '=') {
+        preds.push((row) => valorDaColuna(row, col) === alvo);
+      } else if (op === '<>' || op === '!=') {
+        preds.push((row) => valorDaColuna(row, col) !== alvo);
+      } else if (op === 'like') {
+        const pattern = String(alvo ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*');
+        const re = new RegExp(`^${pattern}$`, 'i');
+        preds.push((row) => re.test(String(valorDaColuna(row, col) ?? '')));
+      } else {
+        preds.push((row) => {
+          const v = valorDaColuna(row, col) as number | string | Date | null | undefined;
+          if (v == null || alvo == null) return false;
+          const a = v as never;
+          const b = alvo as never;
+          if (op === '>') return a > b;
+          if (op === '<') return a < b;
+          if (op === '>=') return a >= b;
+          if (op === '<=') return a <= b;
+          return false;
+        });
       }
     }
-    if (columns.length === 0 || params.length === 0) return undefined;
-    // Igualdade simples: cada coluna comparada com o parâmetro correspondente
-    // (ordem das colunas = ordem dos parâmetros em `and(...)`/`eq(...)`).
-    // A coluna vem em snake_case (SQL); a row pode estar em snake_case
-    // (seed) ou camelCase (mergeDefaults). Verificamos ambos os formatos.
-    const preds = columns.map(
-      (col, i) => (row: Row) => {
-        const camel = col.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
-        return row[camel] === params[i] || row[col] === params[i];
-      },
-    );
+    if (preds.length === 0) return undefined;
+    // `and(...)` = interseção (semântica usada pelo service; `or` não aparece
+    // nas queries cobertas por este fake).
     return (row: Row) => preds.every((p) => p(row));
   }
 
   function makeSelect(tabela: unknown, columns?: any, tableOverride?: string) {
-    // Inferir a tabela do where clause se `tabela` é undefined.
-    // O Drizzle envolve a tabela em backticks no SQL gerado.
-    let table = tableOverride ?? nomePorTabela.get(tabela) ?? 'funcionalidades';
-    if (!tabela && !tableOverride) {
-      // Sem referência de tabela — o fake db não tem acesso ao where clause
-      // aqui. Usamos um fallback simples: 'tarefas' se o estado tem tarefas
-      // E o parâmetro do where não existe em funcionalidades.
-      // (Em produção, o Drizzle resolve a tabela corretamente.)
-      // Nota: esta limitação faz o teste de vincularTarefa falhar quando
-      // o parâmetro (id da funcionalidade) não existe em tarefas.
-      table = state.tarefas.length > 0 ? 'tarefas' : 'funcionalidades';
-    }
     return {
-      from: () => {
+      // GF12 (subtarefa 5): a tabela canônica vem do argumento de `.from()`
+      // (os objetos Drizzle reais são marcadores registrados em `nomePorTabela`).
+      // Sem marcador (fake antigo), caí nas heurísticas legadas byte a byte.
+      from: (fromArg?: unknown) => {
+        let table =
+          nomePorTabela.get(fromArg) ??
+          tableOverride ??
+          nomePorTabela.get(tabela) ??
+          'funcionalidades';
+        if (!nomePorTabela.has(fromArg) && !tabela && !tableOverride) {
+          // Sem referência de tabela — heurística legada (vincularTarefa e
+          // afins dependem da ordem): 'tarefas' se o estado tem tarefas.
+          table = state.tarefas.length > 0 ? 'tarefas' : 'funcionalidades';
+        }
         const allRows = () =>
           (state as any)[table].map((row: Row) => mergeDefaults(tabela, row));
         return {
@@ -389,6 +444,61 @@ function seedTarefa(db: any, id = 100, extra: Row = {}) {
     createdAt: new Date('2026-12-01T12:00:00Z'),
     ...extra,
   }));
+}
+
+/** camelCase → snake_case (padrão do schema Drizzle/MySQL) — compartilhado pelos seeds. */
+function paraSnake(obj: Row): Row {
+  const result: Row = {};
+  for (const [k, v] of Object.entries(obj)) {
+    const snake = k.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+    result[snake] = v;
+  }
+  return result;
+}
+
+/**
+ * GF12 (subtarefa 5): semeia bloqueio no estado. Default = bloqueio de BLOCO
+ * (tarefa_id NULL, funcionalidade_id preenchido, resolved_at NULL) — exatamente
+ * a forma gravada pelo motor em `failBlockBatchAtomically`.
+ */
+function seedBloqueio(db: any, extra: Row = {}): number {
+  const id = db.__state.bloqueios.length + 1;
+  db.__state.bloqueios.push(paraSnake({
+    id,
+    tarefaId: null,
+    subtarefaId: null,
+    funcionalidadeId: 1,
+    blockReason: 'feature_deploy_failed_code',
+    blockCommand: 'motor-v3:deploy:b1',
+    blockExcerpt: 'Gate pre_deploy do commit composto falhou (exit=1)',
+    blockedAt: new Date('2026-12-04T10:00:00Z'),
+    resolvedAt: null,
+    createdAt: new Date('2026-12-04T10:00:00Z'),
+    ...extra,
+  }));
+  return id;
+}
+
+/** Liga MOTOR_FEATURES_ENABLED pela tabela real (caminho true de `motorFeaturesEnabled`). */
+function seedFlagMotorOn(db: any) {
+  db.__state.motor_configuracoes.push(paraSnake({
+    chave: 'MOTOR_FEATURES_ENABLED',
+    valor: '1',
+  }));
+}
+
+/** Funcionalidade padrão para os testes de toggle/bloqueios do GF12. */
+function seedFuncionalidadeToggle(db: any, extra: Row = {}) {
+  db.__state.funcionalidades.push({
+    id: 1,
+    project_slug: 'p',
+    slug: 's',
+    nome: 'N',
+    deploy_autorizado: false,
+    autorizado_por: null,
+    autorizado_em: null,
+    ...extra,
+  });
 }
 
 describe('GerenteAgentesService — CRUD de funcionalidades (GF2)', () => {
@@ -674,6 +784,130 @@ describe('GerenteAgentesService — CRUD de funcionalidades (GF2)', () => {
       // o toggle é aceito (GF2 não valida pré-condições).
       const estado = await service.toggleDeployAutorizado(PROJETO, 1, { autorizadoPor: 'x' });
       expect(estado.deployAutorizado).toBe(true);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // GF12 (subtarefa 5, §8.2.5): re-autorização resolve os bloqueios do BLOCO e
+  // a API expõe os bloqueios ativos à UI (listagem/get de funcionalidades).
+  // -------------------------------------------------------------------------
+  describe('GF12 — re-autorização resolve bloqueios do bloco e os expõe (subtarefa 5)', () => {
+    // A cadeia GF10 (`avaliarPrecondicoesAutorizacaoBloco`) usa LEFT JOIN não
+    // modelado por este fake stateful; as recusas 400 canônicas são cobertas no
+    // spec do controller (fila). Aqui ela é aprovada para focar o contrato de
+    // resolução/contagem da re-autorização.
+    const semRecusa = { avaliarPrecondicoesAutorizacaoBloco: async () => [] };
+
+    it('autorizar com flag LIGADA resolve bloqueios ativos do bloco (tarefa_id NULL) e traz a contagem no payload', async () => {
+      const { service, db } = buildService(semRecusa);
+      seedFuncionalidadeToggle(db);
+      seedFlagMotorOn(db);
+      const b1 = seedBloqueio(db); // de bloco, ativo
+      const b2 = seedBloqueio(db, { blockReason: 'feature_deploy_failed_infra' }); // de bloco, ativo
+      const bTarefa = seedBloqueio(db, { tarefaId: 55 }); // vinculado a tarefa — intocável
+      const resolvidoAntes = new Date('2026-12-01T08:00:00Z');
+      const bResolvido = seedBloqueio(db, { resolvedAt: resolvidoAntes }); // já fechado — intocável
+
+      const estado = await service.toggleDeployAutorizado(PROJETO, 1, { autorizadoPor: 'alexandre' });
+      const payload = estado as Row;
+
+      expect(payload.deployAutorizado).toBe(true);
+      expect(payload.bloqueios_resolvidos).toBe(2);
+      const rows = db.__state.bloqueios;
+      expect(rows.find((r) => r.id === b1)!.resolved_at).toBeInstanceOf(Date);
+      expect(rows.find((r) => r.id === b2)!.resolved_at).toBeInstanceOf(Date);
+      // Bloqueios de tarefa (desbloquearTarefa) e já resolvidos não mudam.
+      expect(rows.find((r) => r.id === bTarefa)!.resolved_at).toBeNull();
+      expect(rows.find((r) => r.id === bResolvido)!.resolved_at).toBe(resolvidoAntes);
+      // A flag da funcionalidade foi persistida.
+      expect(db.__state.funcionalidades[0].deploy_autorizado).toBe(true);
+    });
+
+    it('flag LIGADA sem bloqueios ativos → contagem 0 e nenhum UPDATE em bloqueios', async () => {
+      const { service, db } = buildService(semRecusa);
+      seedFuncionalidadeToggle(db);
+      seedFlagMotorOn(db);
+
+      const payload = (await service.toggleDeployAutorizado(PROJETO, 1, {
+        autorizadoPor: 'alexandre',
+      })) as Row;
+
+      expect(payload.bloqueios_resolvidos).toBe(0);
+      expect(db.__state.bloqueios).toEqual([]);
+    });
+
+    it('revogação (novo valor false) NUNCA resolve bloqueios — nem com a flag ligada', async () => {
+      const { service, db } = buildService(semRecusa);
+      seedFuncionalidadeToggle(db, {
+        deploy_autorizado: true,
+        autorizado_por: 'alexandre',
+        autorizado_em: new Date('2026-12-03T10:00:00Z'),
+      });
+      seedFlagMotorOn(db);
+      const b = seedBloqueio(db);
+
+      const payload = (await service.toggleDeployAutorizado(PROJETO, 1)) as Row;
+
+      expect(payload.deployAutorizado).toBe(false);
+      expect(payload.bloqueios_resolvidos).toBeUndefined();
+      expect(db.__state.bloqueios.find((r) => r.id === b)!.resolved_at).toBeNull();
+    });
+
+    it('flag DESLIGADA = comportamento GF2/GF10 anterior (sem contagem, sem resolução, sem validar pré-condições)', async () => {
+      const validar = vi.fn();
+      const { service, db } = buildService({ avaliarPrecondicoesAutorizacaoBloco: validar });
+      seedFuncionalidadeToggle(db);
+      const b = seedBloqueio(db);
+
+      const payload = (await service.toggleDeployAutorizado(PROJETO, 1, {
+        autorizadoPor: 'x',
+      })) as Row;
+
+      expect(payload.deployAutorizado).toBe(true);
+      expect(payload.bloqueios_resolvidos).toBeUndefined();
+      expect(db.__state.bloqueios.find((r) => r.id === b)!.resolved_at).toBeNull();
+      // Com a flag desligada nem a validação GF10 é avaliada (byte a byte).
+      expect(validar).not.toHaveBeenCalled();
+    });
+
+    it('listagem de funcionalidades inclui bloqueios_ativos do bloco (excerpt ≤ 500; resolvidos e de tarefa fora)', async () => {
+      const { service, db } = buildService();
+      db.__state.funcionalidades.push({ id: 1, projectSlug: 'p', slug: 'a', nome: 'A' });
+      db.__state.funcionalidades.push({ id: 2, projectSlug: 'p', slug: 'b', nome: 'B' });
+      seedBloqueio(db, { funcionalidadeId: 1, blockExcerpt: 'x'.repeat(600) });
+      seedBloqueio(db, { funcionalidadeId: 1, tarefaId: 77 }); // de tarefa — excluído
+      seedBloqueio(db, { funcionalidadeId: 1, resolvedAt: new Date('2026-12-02T00:00:00Z') }); // resolvido — excluído
+      seedBloqueio(db, { funcionalidadeId: 2, blockReason: 'feature_deploy_failed_infra' });
+
+      const lista = await service.listarFuncionalidades(PROJETO);
+      expect(lista).toHaveLength(2);
+      expect(lista[0].bloqueios_ativos).toHaveLength(1);
+      const resumo = lista[0].bloqueios_ativos[0];
+      expect(Object.keys(resumo).sort()).toEqual(['block_excerpt', 'block_reason', 'blocked_at']);
+      expect(resumo.block_reason).toBe('feature_deploy_failed_code');
+      expect(resumo.block_excerpt).toHaveLength(500); // truncarTexto limita a 500
+      expect(resumo.block_excerpt!.endsWith('…')).toBe(true);
+      expect(lista[1].bloqueios_ativos).toHaveLength(1);
+      expect(lista[1].bloqueios_ativos[0].block_reason).toBe('feature_deploy_failed_infra');
+    });
+
+    it('get por id inclui bloqueios_ativos (array vazio quando não há) e mantém o 404', async () => {
+      const { service, db } = buildService();
+      db.__state.funcionalidades.push({ id: 9, projectSlug: 'p', slug: 's', nome: 'N' });
+      seedBloqueio(db, { funcionalidadeId: 9, blockReason: 'feature_deploy_failed_infra' });
+
+      const obtida = (await service.obterFuncionalidade(PROJETO, 9)) as Row;
+      expect(obtida.slug).toBe('s');
+      expect(obtida.bloqueios_ativos).toHaveLength(1);
+      expect(obtida.bloqueios_ativos[0].block_reason).toBe('feature_deploy_failed_infra');
+
+      db.__state.funcionalidades.push({ id: 10, projectSlug: 'p', slug: 'vazio', nome: 'V' });
+      const vazio = (await service.obterFuncionalidade(PROJETO, 10)) as Row;
+      expect(vazio.bloqueios_ativos).toEqual([]);
+
+      await expect(service.obterFuncionalidade(PROJETO, 999)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
     });
   });
 });
