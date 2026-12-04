@@ -353,7 +353,7 @@ export class WorkerLauncher {
             if (allowNoChanges) {
               return { success: true, response, hasChanges: false, buildPassed: true, attempts, ...(model ? { model } : {}) }
             }
-            if (await isDeliveredCommittedBase(context, response)) {
+            if (await isDeliveredCommittedBase(context, response, normalizePrompt(taskDescription))) {
               context.logger?.info('Base do worktree já é a entrega commitada desta subtarefa; ::DONE:: sem diff é válido', { attempts })
               return { success: true, response, hasChanges: false, noChangesNeeded: true, buildPassed: true, attempts, ...(model ? { model } : {}) }
             }
@@ -534,7 +534,7 @@ export class WorkerLauncher {
       return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
     }
     if (!hasChanges && !allowNoChanges) {
-      if (await isDeliveredCommittedBase(context, response)) {
+      if (await isDeliveredCommittedBase(context, response, { header: '', context: null, scopeEvidence })) {
         return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
       }
       const wrongCheckoutDiagnostic = await inspectMainRepository(context, { header: '', context: null, scopeEvidence })
@@ -872,32 +872,86 @@ async function hasCommittedBaselineCorrection(context: PrimitiveContext): Promis
  * Nesse caso o resgate exige suporte duplo: um commit de entrega na convenção
  * do motor no histórico alcançável E evidência de validação (comando +
  * resultado) na resposta do DEV. Sem um dos dois, o gate segue bloqueando.
+ *
+ * Porta cross-task (incidente 1718, 2026-12-03): quando o check específico
+ * desta subtarefa falha (branch sem `-<subtaskId>-`, ou HEAD cujo assunto não
+ * é a entrega desta subtarefa — ex.: base re-preparada cujo tip é um merge/sync
+ * posterior), a entrega pode ainda ser legítima: outra tarefa do motor já
+ * commitou na base exatamente os paths do escopo desta subtarefa (bootstrap
+ * idempotente já satisfeito). Aceitar esse caso é decisão de risco calculado:
+ * o falso-positivo fecha uma subtarefa sem diff próprio quando a entrega já
+ * está na base e passa pelos gates de deploy/testes; o falso-negativo — o que
+ * ocorreu no incidente — produz bloqueios terminais em loop numa subtarefa cujo
+ * DEV está certo. Por isso as três condições são cumulativas e conservadoras:
+ * (1) HEAD == baseCommitSha; (2) o briefing/scopeEvidence cita ao menos um path
+ * e CADA path citado já foi commitado na base por commit com assunto
+ * 'motor-v3:' (git log <base> --format=%s -- <path>); (3) a resposta traz
+ * evidência de validação (comando + resultado). Escopo de evidência vazio,
+ * excesso de paths (não verificável em custo razoável) ou qualquer falha de
+ * git mantém o bloqueio existente — a porta nunca amplia o gate por erro.
  */
-async function isDeliveredCommittedBase(context: PrimitiveContext, response = ''): Promise<boolean> {
-  if (!context.baseCommitSha || !context.subtaskId || !context.branchName) return false
-  if (!context.branchName.includes(`-${context.subtaskId}-`)) return false
+async function isDeliveredCommittedBase(context: PrimitiveContext, response = '', prompt?: DevelopmentPrompt): Promise<boolean> {
+  if (!context.baseCommitSha) return false
   try {
     const { stdout: headOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
       cwd: context.worktreePath,
       maxBuffer: DIAGNOSTIC_LIMIT,
     })
     if (headOut.trim() !== context.baseCommitSha.trim()) return false
-    const { stdout: subjectOut } = await execFileAsync('git', ['log', '-1', '--format=%s', 'HEAD'], {
-      cwd: context.worktreePath,
-      maxBuffer: DIAGNOSTIC_LIMIT,
-    })
-    const subject = subjectOut.trim()
-    if (/^motor-v3: tarefa .*, subtarefa \d+/.test(subject)) return true
-    if (!/^Merge\b/.test(subject)) return false
-    if (!hasValidationEvidence(response)) return false
-    const { stdout: ancestryOut } = await execFileAsync('git', ['log', '--format=%s', '-n', '80', 'HEAD'], {
-      cwd: context.worktreePath,
-      maxBuffer: DIAGNOSTIC_LIMIT,
-    })
-    return ancestryOut.split('\n').some(line => /^motor-v3: tarefa .*, subtarefa \d+/.test(line.trim()))
+    if (await isDeliveredByThisSubtask(context, response)) return true
+    return await isEquivalentCrossTaskDelivery(context, response, prompt)
   } catch {
     return false
   }
+}
+
+/** Porta original: branch vinculada a esta subtarefa + entrega na convenção do motor no HEAD. */
+async function isDeliveredByThisSubtask(context: PrimitiveContext, response: string): Promise<boolean> {
+  if (!context.subtaskId || !context.branchName) return false
+  if (!context.branchName.includes(`-${context.subtaskId}-`)) return false
+  const { stdout: subjectOut } = await execFileAsync('git', ['log', '-1', '--format=%s', 'HEAD'], {
+    cwd: context.worktreePath,
+    maxBuffer: DIAGNOSTIC_LIMIT,
+  })
+  const subject = subjectOut.trim()
+  if (/^motor-v3: tarefa .*, subtarefa \d+/.test(subject)) return true
+  if (!/^Merge\b/.test(subject)) return false
+  if (!hasValidationEvidence(response)) return false
+  const { stdout: ancestryOut } = await execFileAsync('git', ['log', '--format=%s', '-n', '80', 'HEAD'], {
+    cwd: context.worktreePath,
+    maxBuffer: DIAGNOSTIC_LIMIT,
+  })
+  return ancestryOut.split('\n').some(line => /^motor-v3: tarefa .*, subtarefa \d+/.test(line.trim()))
+}
+
+/**
+ * Acima de CROSS_TASK_MAX_PATHS a verificação deixa de ser barata e o "escopo"
+ * citado provavelmente é ruído do briefing, não evidência de entrega: rejeita.
+ */
+const CROSS_TASK_MAX_PATHS = 40
+
+/** Entrega equivalente cross-task: paths do escopo já commitados na base por OUTRA tarefa motor-v3. */
+async function isEquivalentCrossTaskDelivery(context: PrimitiveContext, response: string, prompt?: DevelopmentPrompt): Promise<boolean> {
+  // A regex de citação engole pontuação final de frase (ex.: 'path.ts.'), que
+  // nunca casaria com pathspec do git; remove e re-deduplica antes de verificar.
+  const citedPaths = [...new Set(extractCitedPaths([prompt?.header ?? '', prompt?.context ?? '', ...(prompt?.scopeEvidence ?? [])].join('\n'))
+    .map(path => path.replace(/[.,;:]+$/, ''))
+    .filter(path => path.includes('/')))]
+  if (citedPaths.length === 0 || citedPaths.length > CROSS_TASK_MAX_PATHS) return false
+  if (!hasValidationEvidence(response)) return false
+  const baseCommitSha = context.baseCommitSha?.trim()
+  if (!baseCommitSha) return false
+  for (const path of citedPaths) {
+    // Path relativo à raiz do repositório do worktree; path que não existe na
+    // base retorna log vazio e rejeita (comportamento conservador intencional).
+    const { stdout } = await execFileAsync('git', ['log', baseCommitSha, '--format=%s', '--', path], {
+      cwd: context.worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    const delivered = stdout.split('\n').some(line => /^motor-v3:/.test(line.trim()))
+    if (!delivered) return false
+  }
+  return true
 }
 
 function extractCitedPaths(text: string): string[] {

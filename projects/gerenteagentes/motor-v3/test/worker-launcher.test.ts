@@ -267,6 +267,144 @@ describe('WorkerLauncher', () => {
     }
   })
 
+  // Entrega equivalente cross-task (incidente 1718, 2026-12-03): OUTRA tarefa
+  // motor-v3 já commitou na base exatamente os paths do escopo desta subtarefa
+  // (bootstrap idempotente já satisfeito). O tip da base é um commit avulso
+  // posterior — a porta original (branch/subject desta subtarefa) falha e a
+  // porta cross-task conservadora é a única via de aceitação.
+  const makeCrossTaskWorkspace = () => {
+    const repo = mkdtempSync(`${tmpdir()}/motor-crosstask-base-`)
+    execFileSync('git', ['init'], { cwd: repo })
+    mkdirSync(`${repo}/apps/web`, { recursive: true })
+    writeFileSync(`${repo}/apps/web/Bootstrap.ts`, 'export const ready = true\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-m', 'motor-v3: tarefa macro-x, subtarefa 900 — bootstrap idempotente da estrutura'], { cwd: repo })
+    writeFileSync(`${repo}/README.md`, 'sync posterior avulso\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-m', 'sync de base sem convenção de entrega'], { cwd: repo })
+    return { repo, commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo }).toString().trim() }
+  }
+
+  it('aceita ::DONE:: sem diff como entrega cross-task quando os paths do escopo já estão na base por outra tarefa motor-v3 (recuperação, incidente 1718)', async () => {
+    const { repo, commit } = makeCrossTaskWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-y-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedDone, undefined, false, ['Escopo: apps/web/Bootstrap.ts'])
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('aceita entrega cross-task equivalente no fluxo normal (função compartilhada entre os laços)', async () => {
+    const { repo, commit } = makeCrossTaskWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-y-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: evidencedDone } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, {
+        header: 'Validar estrutura já entregue; escopo: apps/web/Bootstrap.ts.',
+        context: null,
+        scopeEvidence: ['apps/web/Bootstrap.ts'],
+      })
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true })
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém o bloqueio cross-task quando path citado do escopo está ausente da base (gate intacto)', async () => {
+    const { repo, commit } = makeCrossTaskWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-y-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedDone, undefined, false, ['Escopo: apps/web/NaoExisteNaBase.ts'])
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém o bloqueio cross-task quando a resposta não traz evidência de validação', async () => {
+    const { repo, commit } = makeCrossTaskWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-y-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::', undefined, false, ['Escopo: apps/web/Bootstrap.ts'])
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('rejeita entrega cross-task com escopo de evidência vazio (porta conservadora)', async () => {
+    const { repo, commit } = makeCrossTaskWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-setup-y-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = commit
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedDone)
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('falha de git em qualquer check novo retorna bloqueio simples sem lançar exceção', async () => {
+    const dir = mkdtempSync(`${tmpdir()}/motor-crosstask-nogit-`)
+    try {
+      mockContext.worktreePath = dir
+      mockContext.branchName = 'motor-v3-work/subtask-setup-y-1718-a1'
+      mockContext.subtaskId = 1718
+      mockContext.baseCommitSha = 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef'
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedDone, undefined, false, ['apps/web/Bootstrap.ts'])
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('envia o contexto longo antes do header e aguarda somente após o header', async () => {
     mocks.createSession.handler.mockResolvedValue({ success: true })
     mocks.sendMessage.handler.mockResolvedValue({ success: true })
