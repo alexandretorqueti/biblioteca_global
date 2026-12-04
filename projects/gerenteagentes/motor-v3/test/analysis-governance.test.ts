@@ -126,7 +126,9 @@ describe('governança do fluxo de análise', () => {
       releaseAnalysisClaim: vi.fn(async () => undefined),
       persistAnalysis: vi.fn(async () => undefined),
     }
-    const runner = { start: vi.fn(async () => { throw new Error('Console indisponível') }) }
+    // Erro do TRABALHO: erros capacity/infra não chegam mais à governança de
+    // falha de modelo nem ao bloqueio (block 3650 — ver task-coordinator.test).
+    const runner = { start: vi.fn(async () => { throw new Error('Contrato do analista violado: subtasks ausentes') }) }
     const analysisFailure = { blockForAnalysisFailure: vi.fn(async () => undefined) }
     const terminalHandler = {
       handleFailure: vi.fn(async () => ({
@@ -141,7 +143,7 @@ describe('governança do fluxo de análise', () => {
       governedFailureHandler: terminalHandler as unknown as GovernedFailureHandler,
     })
 
-    await expect(coordinator.handle({ ...createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: task.taskId, payload: {} }), attempt: 1 })).rejects.toThrow('Console indisponível')
+    await expect(coordinator.handle({ ...createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: task.taskId, payload: {} }), attempt: 1 })).rejects.toThrow('Contrato do analista violado: subtasks ausentes')
     expect(terminalHandler.handleFailure).toHaveBeenCalledWith('analysis_terminal', expect.objectContaining({ taskId: task.taskId }), expect.objectContaining({ code: 'ANALYSIS_FAILED' }))
     expect(analysisFailure.blockForAnalysisFailure).not.toHaveBeenCalled()
   })
