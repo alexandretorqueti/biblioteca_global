@@ -28,15 +28,26 @@
  * 6. `finally` por feature: rm da worktree scratch + `git worktree prune`; a
  *    liberação do lease é garantida pelo `withIntegrationLease`.
  *
- * Invariantes (§6.2/§9 GF8):
+ * Invariantes (§6.2/§9 GF8, fechamento GF14 §8.1.4):
  * - a varredura NUNCA afeta o deploy disparador — o hook (subtarefa seguinte)
  *   chama esta função depois do deploy confirmado e ignora seus erros;
  * - falha em qualquer ponto após o merge aborta limpo e NÃO grava nada
  *   parcial (nenhum UPDATE de sha/conflict em erro operacional);
- * - crash-safe/idempotente: só mergeia quando o plano pede (sha divergente);
- *   se a base já é ancestral do ponto atual da feat (ex.: push bem-sucedido
- *   com UPDATE perdido), apenas reconcilia o registro no banco, sem recriar
- *   merge commit (zero duplicação);
+ * - crash-safe/idempotente: só mergeia quando o plano pede; se a base já é
+ *   ancestral do ponto atual da feat (ex.: push bem-sucedido com UPDATE
+ *   perdido, OU resolução do conflito mergeada na feat por fora — tarefa de
+ *   correção da GF14), apenas reconcilia o registro no banco
+ *   (`last_synced_base_sha=baseHead`, `sync_state='ok'`, `reconciled:true`)
+ *   sem recriar merge commit (zero duplicação). Desde a GF14 §8.1.4 este ramo
+ *   é também o FECHAMENTO level-triggered do ciclo de conflito: o plano
+ *   (GF7) re-entra features `conflict` a cada passagem e o ancestor-check
+ *   decide entre reconciliar (resolvido) e re-detectar (persistente) —
+ *   nenhum comando git novo é necessário para fechar o ciclo;
+ * - conflito recorrente com o MESMO baseSha é idempotente: o caminho de
+ *   conflito grava apenas `sync_state='conflict'` (re-grava o mesmo valor),
+ *   nunca toca `last_synced_base_sha`, aborta a feat de volta ao pré-merge e
+ *   re-dispara efeitos apenas deduplicados a jusante (âncora de chat
+ *   func+baseSha, tarefa de correção max-1-aberta);
  * - nenhuma migration nova; nenhuma escrita em `deploy_requests`/`tarefas`;
  *   em `funcionalidades` grava apenas `sync_state`/`last_synced_base_sha`.
  */
@@ -297,8 +308,13 @@ async function syncFeatureUnderLease(
       throw new Error(`feat_inexistente: ${branchRef} não resolve em ${repoPath} (nem local nem ${remote})`)
     }
 
-    // Crash-safe: base já integrada na feat (ex.: push ok com UPDATE perdido) →
-    // apenas reconcilia o registro, sem recriar merge commit.
+    // Crash-safe: base já integrada na feat → apenas reconcilia o registro,
+    // sem recriar merge commit. Casos: (a) push ok com UPDATE perdido (GF8);
+    // (b) FECHAMENTO GF14 §8.1.4 — a tarefa de correção (ou humano) mergeou a
+    // resolução em `feat/<slug>` por fora e a varredura, ao re-planejar o
+    // `sync_state='conflict'` (retry level-triggered do plano GF7/GF14),
+    // detecta a base ancestral e flipa conflict→ok + sha aqui, sem nenhum
+    // comando git novo.
     if (await isAncestor(baseHead, featSha, repoPath, runGit)) {
       await pool.query('UPDATE funcionalidades SET last_synced_base_sha = ?, sync_state = ? WHERE id = ?', [baseHead, 'ok', row.id])
       return {
@@ -340,6 +356,9 @@ async function syncFeatureUnderLease(
         await runGit(['merge', '--abort'], worktreePath).catch(() => undefined)
         if (arquivos.length === 0) throw mergeError // erro operacional: zero UPDATE
         const featSide = asSha(await runGit(['rev-parse', 'HEAD'], worktreePath).catch(() => '')) ?? featSha
+        // Idempotente (§8.1.4): único write do caminho de conflito — re-detecção
+        // do mesmo baseSha re-grava o mesmo valor, não toca o sha sincronizado e
+        // não avança a feat; efeitos (chat/autofix) deduplicam a jusante.
         await pool.query('UPDATE funcionalidades SET sync_state = ? WHERE id = ?', ['conflict', row.id])
         const alert: FeatureSyncConflictAlert = {
           funcionalidadeId: row.id, slug, projectSlug: ctx.projectSlug, branch: branchRef,
