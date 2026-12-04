@@ -114,6 +114,61 @@ export class EnvService {
     )
   }
 
+  /**
+   * Rate-limit BASE da infra (macro #11, subtarefa 3 — REQ-NF-005): guard
+   * aplicado aos prefixes de fila/storage/cofre; estouro responde 429 com
+   * Retry-After em segundos. Default ligado.
+   */
+  get rateLimitEnabled(): boolean {
+    const valor = this.config.get<string>("RATE_LIMIT_ENABLED");
+    if (valor == null || String(valor).trim() === "") return true
+    return String(valor).trim().toLowerCase() !== "false"
+  }
+
+  /** Requisições permitidas por chave (IP ou usuário) na janela BASE. */
+  get rateLimitMax(): number {
+    return Number(this.config.get<string>("RATE_LIMIT_MAX") ?? "100")
+  }
+
+  /** Janela do rate-limit BASE, em ms (padrão 60s). */
+  get rateLimitWindowMs(): number {
+    return Number(this.config.get<string>("RATE_LIMIT_WINDOW_MS") ?? "60000")
+  }
+
+  /**
+   * Prefixos de rota (relativos ao global prefix /api) sujeitos ao limite
+   * base da infra. Default: fila, storage, cofre — os endpoints da
+   * "Fundação" já nascem limitados.
+   */
+  get rateLimitInfraPaths(): string[] {
+    const bruto =
+      this.config.get<string>("RATE_LIMIT_INFRA_PATHS") ?? "fila,storage,cofre"
+    return String(bruto)
+      .split(",")
+      .map((s) => s.trim().replace(/^\/+/, "").replace(/\/+$/, ""))
+      .filter((s) => s.length > 0)
+  }
+
+  /**
+   * Chave do cofre de segredos server-side (macro #11, subtarefa 4 —
+   * REQ-NF-005): 32 bytes em hex (64 chars), NUNCA no repositório. Lida por
+   * chamada pelo `CofreCrypto` (rotação via env + restart tem efeito
+   * imediato). O valor desta env jamais aparece em log/resposta — a redação
+   * global a registra como segredo.
+   */
+  get cofreEncryptionKey(): string {
+    return this.required("COFRE_ENCRYPTION_KEY")
+  }
+
+  /**
+   * Chave anterior, opcional, válida apenas durante a janela de rotação de
+   * `COFRE_ENCRYPTION_KEY`: cifras antigas continuam legíveis e são
+   * re-cifradas com a chave nova sob demanda (coluna `versao` incrementa).
+   */
+  get cofreEncryptionKeyAnterior(): string {
+    return this.config.get<string>("COFRE_ENCRYPTION_KEY_ANTERIOR") ?? ""
+  }
+
   /** TTL do token efêmero emitido no verify-code (1ª vez, sem senha). */
   get authVerifyTokenTtl(): string {
     return this.config.get<string>("AUTH_VERIFY_TOKEN_TTL") ?? "5m"
@@ -449,6 +504,71 @@ export class EnvService {
 
   get telegramDlqChatId(): string {
     return this.config.get<string>("TELEGRAM_DLQ_CHAT_ID") ?? ""
+  }
+
+  // ------------------------------------------------------------- storage
+  // (macro #11, subtarefa 5 — REQ-NF-004: object storage imutável peca/rev_N)
+
+  /**
+   * Driver do object storage: `s3` (minIO no compose) ou `local`
+   * (fallback de pasta para dev/teste). Default `local` — o compose
+   * sobrescreve para `s3` explicitamente.
+   */
+  get storageDriver(): "s3" | "local" {
+    const v = (this.config.get<string>("STORAGE_DRIVER") ?? "local")
+      .trim()
+      .toLowerCase()
+    if (v !== "s3" && v !== "local") {
+      throw new Error(`STORAGE_DRIVER inválido: ${v} (esperado s3|local)`)
+    }
+    return v
+  }
+
+  /** Pasta raiz do driver local (volume persistente no compose). */
+  get storageDir(): string {
+    return this.config.get<string>("STORAGE_DIR") ?? "./storage-obj"
+  }
+
+  /** Endpoint S3 (path-style), ex.: http://minio:9000. */
+  get storageS3Endpoint(): string {
+    return this.required("STORAGE_S3_ENDPOINT")
+  }
+
+  /** Bucket de peças/assets — default canônico do produto. */
+  get storageS3Bucket(): string {
+    return this.config.get<string>("STORAGE_S3_BUCKET") || "marketing-global"
+  }
+
+  get storageS3Region(): string {
+    return this.config.get<string>("STORAGE_S3_REGION") || "us-east-1"
+  }
+
+  /** Credenciais do bucket — nunca aparecem em log/resposta (redação global). */
+  get storageS3AccessKeyId(): string {
+    return this.required("STORAGE_S3_ACCESS_KEY_ID")
+  }
+
+  get storageS3SecretAccessKey(): string {
+    return this.required("STORAGE_S3_SECRET_ACCESS_KEY")
+  }
+
+  /** Limite duro por objeto: 500 MiB (524288000 bytes) por REQ-NF-004. */
+  get storageMaxBytes(): number {
+    return Number(
+      this.config.get<string>("STORAGE_MAX_BYTES") ?? String(500 * 1024 * 1024),
+    )
+  }
+
+  /** Tamanho de parte do multipart S3 (memória do upload = O disto). */
+  get storagePartBytes(): number {
+    return Number(
+      this.config.get<string>("STORAGE_PART_BYTES") ?? String(16 * 1024 * 1024),
+    )
+  }
+
+  /** TTL (segundos) das URLs assinadas de download. */
+  get storagePresignedTtlSegundos(): number {
+    return Number(this.config.get<string>("STORAGE_PRESIGNED_TTL") ?? "3600")
   }
 
   private required(key: string): string {

@@ -9,6 +9,13 @@
  * orcamentos, agentes_config, provedores_modelos, configuracoes e audit_log.
  * Requisitos: REQ-D-001..014.
  *
+ * Fundação (tarefa macro "fila persistente, storage S3 e cofre cifrado",
+ * posição 2/14): `jobs` ganhou colunas de fila resiliente (locked_by,
+ * locked_at, next_retry_at, max_attempts def 2, idempotency_key varchar(128)
+ * UNIQUE — REQ-NF-003/004) e foi criada a tabela `cofre` (cifras
+ * aes-256-gcm server-side, REQ-NF-005/REQ-I-006/REQ-F-027) — 16ª tabela,
+ * fora das 15 entidades de CRUD da ESPEC-CRUD; segredo nunca em plaintext.
+ *
  * Convenções aplicadas (padrão projects/vitrine-ia-loja-de-atendentes-virtuais):
  * - Chaves das `annotations` = nome REAL da coluna no banco (snake_case): o
  *   gerarFields consulta `anotacoes[coluna.name]` — chaves camelCase são
@@ -25,7 +32,8 @@
  *   REQ-D-010 é materializado como ponteiro, conforme critérios de aceite.
  * - Sem tabela `users`: usuários vêm da auth única da plataforma (PoC §8).
  * - Colunas com UNIQUE (assets.hash, orcamentos.semana_iso,
- *   agentes_config.agente_id, configuracoes.chave, publicacoes.short_code)
+ *   agentes_config.agente_id, configuracoes.chave, publicacoes.short_code,
+ *   jobs.idempotency_key, cofre.chave)
  *   usam varchar, não text: MySQL rejeita índice único em TEXT sem prefixo
  *   (erro 1170). Demais campos `text` da spec são text().
  * - Defaults da spec: campanhas.ativo=true, pecas.rev=1,
@@ -128,44 +136,64 @@ export const series = mysqlTable("series", {
  * Job de geração (etapa do orquestrador). Custos em centavos (REQ-D-005);
  * escrita de progresso/resultados via orquestrador — UI apenas acompanha.
  */
-export const jobs = mysqlTable("jobs", {
-  id: bigint("id", { mode: "number", unsigned: true })
-    .primaryKey()
-    .autoincrement(),
-  briefId: bigint("brief_id", { mode: "number", unsigned: true })
-    .references(() => briefs.id),
-  tipo: mysqlEnum("tipo", [
-    "roteiro",
-    "imagem",
-    "tts",
-    "render",
-    "montagem",
-    "verificacao",
-  ]),
-  provider: text("provider"),
-  modelo: text("modelo"),
-  prompt: text("prompt"),
-  promptFinal: text("prompt_final"),
-  /** Custo estimado do job em centavos de BRL (inteiro — sem float). */
-  custoEstimadoCentavos: int("custo_estimado_centavos", { unsigned: true }),
-  /** Custo real apurado pelo orquestrador, em centavos de BRL. */
-  custoRealCentavos: int("custo_real_centavos", { unsigned: true }),
-  status: mysqlEnum("status", [
-    "fila",
-    "gerando",
-    "pronto",
-    "falho",
-    "cancelado",
-  ]),
-  attempt: int("attempt"),
-  rev: int("rev"),
-  /** Log da execução (JSON livre, exigido para auditoria de geração). */
-  logs: json("logs"),
-  inicio: datetime("inicio"),
-  fim: datetime("fim"),
-  tokensUsados: int("tokens_usados"),
-  duracaoSegundos: int("duracao_segundos"),
-})
+export const jobs = mysqlTable(
+  "jobs",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    briefId: bigint("brief_id", { mode: "number", unsigned: true })
+      .references(() => briefs.id),
+    tipo: mysqlEnum("tipo", [
+      "roteiro",
+      "imagem",
+      "tts",
+      "render",
+      "montagem",
+      "verificacao",
+    ]),
+    provider: text("provider"),
+    modelo: text("modelo"),
+    prompt: text("prompt"),
+    promptFinal: text("prompt_final"),
+    /** Custo estimado do job em centavos de BRL (inteiro — sem float). */
+    custoEstimadoCentavos: int("custo_estimado_centavos", { unsigned: true }),
+    /** Custo real apurado pelo orquestrador, em centavos de BRL. */
+    custoRealCentavos: int("custo_real_centavos", { unsigned: true }),
+    status: mysqlEnum("status", [
+      "fila",
+      "gerando",
+      "pronto",
+      "falho",
+      "cancelado",
+    ]),
+    attempt: int("attempt"),
+    rev: int("rev"),
+    /** Log da execução (JSON livre, exigido para auditoria de geração). */
+    logs: json("logs"),
+    inicio: datetime("inicio"),
+    fim: datetime("fim"),
+    tokensUsados: int("tokens_usados"),
+    duracaoSegundos: int("duracao_segundos"),
+    // Fila resiliente (tarefa macro "Fundação: fila persistente, storage S3 e
+    // cofre cifrado", REQ-NF-003/004). Todas NULL-able/defaultadas: inserts
+    // existentes do CRUD continuam válidos. Escrita exclusiva do orquestrador.
+    /** Lease: worker que detém o job no momento (claim atômico). */
+    lockedBy: varchar("locked_by", { length: 191 }),
+    /** Momento do lock — permite retomar jobs de worker morto (timeout). */
+    lockedAt: datetime("locked_at"),
+    /** Data/hora mínima da próxima tentativa (retry com backoff). */
+    nextRetryAt: datetime("next_retry_at"),
+    /** Limite de tentativas do job (política do projeto: máx. 2 automáticas). */
+    maxAttempts: int("max_attempts").default(2),
+    /**
+     * Chave de retomada idempotente (REQ-NF-004): UNIQUE — reprocessar o
+     * mesmo job após restart encontra a chave e não duplica custo.
+     */
+    idempotencyKey: varchar("idempotency_key", { length: 128 }),
+  },
+  (tabela) => [unique("jobs_idempotency_key_unico").on(tabela.idempotencyKey)],
+)
 
 /**
  * Peça gerada (artefato revisável). `rev` versiona a peça; status transita
@@ -453,6 +481,42 @@ export const configuracoes = mysqlTable(
 )
 
 // ============================================================================
+// INFRA — cofre (cofre cifrado server-side)
+// ============================================================================
+
+/**
+ * Cofre cifrado server-side (tarefa macro "Fundação: fila persistente, storage
+ * S3 e cofre cifrado"; REQ-NF-005/REQ-I-006/REQ-F-027). Armazena APENAS
+ * ciphertext — plaintext jamais é persistido aqui (e o serviço que escreve
+ * nesta tabela nunca expõe o valor em API, log ou front). Consumers: os
+ * ponteiros `contas.credencial_ref` e `provedores_modelos.chave_ref`
+ * (REQ-D-004/010) guardam a `chave` deste cofre, nunca o segredo.
+ * `chave` é UNIQUE; rotação de segredo incrementa `versao`.
+ */
+export const cofre = mysqlTable(
+  "cofre",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    /** Identificador do segredo (ex.: `conta/<id>/oauth`, `provedor/<id>/chave`). */
+    chave: varchar("chave", { length: 128 }).notNull(),
+    /** Valor CIFRADO (aes-256-gcm, serializado) — nunca plaintext. */
+    valorEncrypted: text("valor_encrypted").notNull(),
+    /** Algoritmo de cifra usado (agora: aes-256-gcm). */
+    algoritmo: varchar("algoritmo", { length: 64 }).default("aes-256-gcm"),
+    /** Versão do segredo (rotação incrementa; 1 = primeira gravação). */
+    versao: int("versao").default(1),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+    atualizadoEm: timestamp("atualizado_em")
+      .notNull()
+      .defaultNow()
+      .onUpdateNow(),
+  },
+  (tabela) => [unique("cofre_chave_unica").on(tabela.chave)],
+)
+
+// ============================================================================
 // RELATIONS (drizzle) — joins para selects tipados
 // ============================================================================
 
@@ -627,6 +691,27 @@ export const annotations: FormAnnotationsPorTabela = {
     fim: { label: "Fim", disabled: true },
     tokens_usados: { label: "Tokens usados", disabled: true },
     duracao_segundos: { label: "Duração (segundos)", disabled: true },
+    locked_by: {
+      label: "Worker (lock)",
+      disabled: true,
+      helperText: "Lease do job pelo worker — escrita do orquestrador",
+    },
+    locked_at: { label: "Bloqueado em", disabled: true },
+    next_retry_at: {
+      label: "Próxima tentativa",
+      disabled: true,
+      helperText: "Janela de retry da fila (backoff)",
+    },
+    max_attempts: {
+      label: "Tentativas máximas",
+      disabled: true,
+      helperText: "Limite automático de retries da fila (default 2)",
+    },
+    idempotency_key: {
+      label: "Chave de idempotência",
+      disabled: true,
+      helperText: "Retomada da fila sem duplicar custo",
+    },
   },
   pecas: {
     brief_id: { label: "Brief", required: true },
@@ -772,5 +857,22 @@ export const annotations: FormAnnotationsPorTabela = {
     entidade_id: { label: "ID da entidade", disabled: true },
     payload: { label: "Payload", disabled: true, helperText: "JSON do evento" },
     em: { label: "Data/hora", disabled: true },
+  },
+  cofre: {
+    chave: {
+      label: "Chave do segredo",
+      disabled: true,
+      helperText: "Referência usada por credencial_ref/chave_ref",
+    },
+    valor_encrypted: {
+      label: "Valor cifrado",
+      disabled: true,
+      sensitive: true,
+      helperText: "Ciphertext aes-256-gcm — plaintext nunca existe nesta tabela",
+    },
+    algoritmo: { label: "Algoritmo", disabled: true },
+    versao: { label: "Versão", disabled: true, helperText: "Rotação incrementa" },
+    criado_em: { label: "Criado em", disabled: true },
+    atualizado_em: { label: "Atualizado em", disabled: true },
   },
 }
