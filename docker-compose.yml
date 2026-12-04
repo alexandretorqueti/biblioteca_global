@@ -126,8 +126,22 @@ services:
       VENDAS_DOCUMENTOS_MAX_BYTES: ${VENDAS_DOCUMENTOS_MAX_BYTES:-10485760}
       ANEXOS_DIR: ${ANEXOS_DIR:-/data/gestao-tarefas-anexos}
       ANEXOS_MAX_BYTES: ${ANEXOS_MAX_BYTES:-10485760}
+      # Object storage S3-compatível (macro #11, subtarefa 5 — REQ-NF-004):
+      # minIO local no compose; `STORAGE_DRIVER=local` é o fallback de
+      # dev/teste (mesma interface, pasta em STORAGE_DIR). Credenciais vêm do
+      # MINIO_ROOT_USER/PASSWORD — nunca valores no repositório.
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-s3}
+      STORAGE_S3_ENDPOINT: ${STORAGE_S3_ENDPOINT:-http://minio:9000}
+      STORAGE_S3_BUCKET: ${STORAGE_S3_BUCKET:-marketing-global}
+      STORAGE_S3_REGION: ${STORAGE_S3_REGION:-us-east-1}
+      STORAGE_S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-}
+      STORAGE_S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-}
+      STORAGE_MAX_BYTES: ${STORAGE_MAX_BYTES:-524288000}
+      STORAGE_DIR: ${STORAGE_DIR:-/data/storage-obj}
     depends_on:
       mysql:
+        condition: service_healthy
+      minio:
         condition: service_healthy
     ports:
       - "${API_HOST_PORT:-3003}:3001"
@@ -136,6 +150,9 @@ services:
       - ${VENDAS_DOCUMENTOS_HOST_DIR:-./data/vendas-documentos}:/data/vendas-documentos:rw
       # Anexos de tarefas (gestao-de-tarefas-global): chave lógica por org/tarefa.
       - ${ANEXOS_HOST_DIR:-./data/gestao-tarefas-anexos}:/data/gestao-tarefas-anexos:rw
+      # Fallback do object storage (STORAGE_DRIVER=local) — pasta persistente,
+      # mesmas garantias de imutabilidade do bucket minIO.
+      - ${STORAGE_OBJ_HOST_DIR:-./data/storage-obj}:/data/storage-obj:rw
       # Caminhos fixos dentro do container: o banco guarda paths do namespace
       # do OpenClaw, que precisam existir também no slot blue/green.
       - ${REPO_PATH:-/run/media/alexandre/12T/codigofonte/biblioteca-global}:/data/workspace/projects/codigofonte/biblioteca-global:rw
@@ -248,9 +265,57 @@ services:
       - "8080:80"
     # Usa a rede Docker padrão para resolver nomes dos containers
 
+  # ── Object storage da Fábrica de conteúdo (macro #11, subtarefa 5) ──
+  # S3-compatível com versionamento de objeto: o bucket `marketing-global`
+  # é criado pelo minio-init com versionamento HABILITADO (dupla proteção da
+  # imutabilidade peca/rev_N — a API já recusa sobrescrita por contrato).
+  # Dados vivem no volume `minio-data`: restart do serviço não torna nenhum
+  # objeto inacessível (chave estável).
+  minio:
+    image: minio/minio:latest
+    container_name: biblioteca-global-minio
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "${MINIO_HOST_PORT:-9000}:9000"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # Provisionamento idempotente do bucket (roda uma vez e termina):
+  # `mc mb --ignore-existing` + `mc version enable`.
+  minio-init:
+    image: minio/mc:latest
+    container_name: biblioteca-global-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+        mc mb --ignore-existing local/$${STORAGE_S3_BUCKET:-marketing-global} &&
+        mc version enable local/$${STORAGE_S3_BUCKET:-marketing-global}
+
 volumes:
   biblioteca-global_mysql-data:
     external: true
+  # Dados do minIO (object storage peca/rev_N) — volume interno da stack,
+  # sobrevive a recriação dos containers.
+  minio-data:
 
 networks:
   openclaw_default:
