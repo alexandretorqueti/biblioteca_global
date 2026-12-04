@@ -149,6 +149,26 @@ export class EnvService {
       .filter((s) => s.length > 0)
   }
 
+  /**
+   * Chave do cofre de segredos server-side (macro #11, subtarefa 4 —
+   * REQ-NF-005): 32 bytes em hex (64 chars), NUNCA no repositório. Lida por
+   * chamada pelo `CofreCrypto` (rotação via env + restart tem efeito
+   * imediato). O valor desta env jamais aparece em log/resposta — a redação
+   * global a registra como segredo.
+   */
+  get cofreEncryptionKey(): string {
+    return this.required("COFRE_ENCRYPTION_KEY")
+  }
+
+  /**
+   * Chave anterior, opcional, válida apenas durante a janela de rotação de
+   * `COFRE_ENCRYPTION_KEY`: cifras antigas continuam legíveis e são
+   * re-cifradas com a chave nova sob demanda (coluna `versao` incrementa).
+   */
+  get cofreEncryptionKeyAnterior(): string {
+    return this.config.get<string>("COFRE_ENCRYPTION_KEY_ANTERIOR") ?? ""
+  }
+
   /** TTL do token efêmero emitido no verify-code (1ª vez, sem senha). */
   get authVerifyTokenTtl(): string {
     return this.config.get<string>("AUTH_VERIFY_TOKEN_TTL") ?? "5m"

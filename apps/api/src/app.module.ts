@@ -34,6 +34,7 @@ import { GestaoTarefasGlobalAnexosModule } from "./modules/gestao-tarefas-global
 import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-global-recorrencia/gestao-tarefas-global-recorrencia.module"
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
+import { CofreModule } from "./modules/cofre/cofre.module"
 import { GestaoOrganizacoesModule } from "./modules/gestao-organizacoes/gestao-organizacoes.module"
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
 import { VitrinePedidosEmailModule } from "./modules/vitrine-publica/vitrine-pedidos-email.module"
@@ -138,6 +139,13 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // Visões por área/categoria (gestao-de-tarefas-global): rotas
     // :slug/visoes/... mais específicas que o CRUD — casadas antes.
     GestaoTarefasGlobalVisoesModule,
+    // Cofre cifrado server-side (macro #11 "Fundação", subtarefa 4): rotas
+    // estáticas `cofre/segredos*` — registradas ANTES do CrudModule para
+    // vencer o padrão `:slug/:resource` (o CRUD genérico ainda existe para as
+    // 15 entidades; o resource `cofre` é vetado na extensão de escopo do
+    // marketingglobal). O guard BASE de rate-limit já cobre o prefixo `cofre`.
+    // Não importa CrudModule: PROJECT_DB_FACTORY chega via @Global.
+    CofreModule,
     // CrudModule por último: rotas :resource não podem sombrear as
     // específicas (auth/usuarios/projetos/gerenteagentes/encomendas-registro/painel-portaria/ocorrencias).
     CrudModule,

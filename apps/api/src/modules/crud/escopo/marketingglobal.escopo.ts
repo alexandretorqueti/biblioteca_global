@@ -27,6 +27,12 @@
  * Registrada em crud.module no token CRUD_ESCOPO_EXTENSIONS — o CrudService
  * só a consulta quando o slug da sessão é `marketingglobal`; os demais
  * projetos permanecem 100% inalterados (extensão keyed por slug).
+ *
+ * Atualização (macro #11, subtarefa 4 — cofre): `operacaoBloqueada` também
+ * veta QUALQUER operação do CRUD genérico sobre a tabela infra `cofre` — a
+ * coluna `valor_encrypted` é ciphertext e não deve transitar por rotas
+ * `:slug/:resource`; a única superfície do cofre é o módulo dedicado
+ * `/api/cofre` (gravação admin + listagem de metadados, nunca plaintext).
  */
 import { getTableName, type SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
@@ -48,6 +54,11 @@ export class MarketingglobalEscopo implements ExtensaoEscopoCrud {
   /** Trilha de auditoria — nome real da tabela no schema (fonte única). */
   private static readonly TABELA_AUDIT_LOG = getTableName(
     schemaMarketingglobal.auditLog,
+  )
+
+  /** Cofre de segredos (infra da macro #11) — vetado no CRUD genérico. */
+  private static readonly TABELA_COFRE = getTableName(
+    schemaMarketingglobal.cofre,
   )
 
   /**
@@ -103,12 +114,17 @@ export class MarketingglobalEscopo implements ExtensaoEscopoCrud {
   /**
    * `audit_log` é somente leitura (REQ-D-014): nenhuma escrita — create,
    * update e delete são vetados para todos os perfis, antes de tocar o
-   * banco. Demais resources seguem a regra nativa da plataforma.
+   * banco. `cofre` é vetado por completo (subtarefa 4): segredos cifrados só
+   * se manipulam pelo módulo dedicado `/api/cofre`, que nunca expõe
+   * plaintext. Demais resources seguem a regra nativa da plataforma.
    */
   operacaoBloqueada(
     resource: string,
     operacao: OperacaoEscopoCrud,
   ): string | undefined {
+    if (resource === MarketingglobalEscopo.TABELA_COFRE) {
+      return `${MarketingglobalEscopo.TABELA_COFRE} é gerenciado pelo módulo dedicado do cofre: o CRUD genérico não lê nem escreve segredos`
+    }
     if (resource !== MarketingglobalEscopo.TABELA_AUDIT_LOG) return undefined
     const acao =
       operacao === "create"
