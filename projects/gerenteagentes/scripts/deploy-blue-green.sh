@@ -192,9 +192,37 @@ materialize_host_node_modules() {
       node_modules|projects/gerenteagentes/motor-v3/node_modules) critical=1 ;;
     esac
     if [ -f "$rel/.package-lock.json" ]; then
-      n=$(find "$rel" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
-      echo "[deploy-blue-green] node_modules do host ja presente ($rel: $n itens); preservando"
-      continue
+      # Regressão task-p2-1176 (batch deploy-5a3a0df4, 2026-12-04): o marcador
+      # .package-lock.json prova que o diretório veio de um npm install, mas NÃO
+      # prova que ele corresponde ao checkout ATUAL. Quando a branch adiciona um
+      # novo workspace (ex.: packages/storage), o node_modules da raiz preservado
+      # fica sem o symlink do pacote e a API nova entra em crash loop com
+      # MODULE_NOT_FOUND ('@biblioteca-global/storage'). Para a raiz, valida
+      # também que todo workspace do package.json está linkado; se faltar algum,
+      # materializa a raiz a partir da imagem (que foi construída do mesmo commit).
+      preserve=1
+      if [ "$rel" = "node_modules" ] && [ -f package.json ]; then
+        missing_ws=""
+        for ws_pat in $(grep -o '"[^"]*/\*"' package.json 2>/dev/null | tr -d '"' || true); do
+          case "$ws_pat" in */*) ;; *) continue ;; esac
+          for ws_dir in $ws_pat; do
+            [ -f "$ws_dir/package.json" ] || continue
+            ws_name=$(grep -m1 -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' "$ws_dir/package.json" \
+              | sed 's/.*:[[:space:]]*"//; s/"$//' || true)
+            [ -n "$ws_name" ] || continue
+            [ -e "node_modules/$ws_name" ] || missing_ws="${missing_ws:+$missing_ws }$ws_name"
+          done
+        done
+        if [ -n "$missing_ws" ]; then
+          echo "[deploy-blue-green] ALERTA NM: node_modules da raiz sem link(s) de workspace ($missing_ws); materializando a partir da imagem $target" >&2
+          preserve=0
+        fi
+      fi
+      if [ "$preserve" = "1" ]; then
+        n=$(find "$rel" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+        echo "[deploy-blue-green] node_modules do host ja presente ($rel: $n itens); preservando"
+        continue
+      fi
     fi
     materialize_one "$rel" "$critical" || { docker rm "$nm_container" >/dev/null 2>&1 || true; return 1; }
   done <<< "$dirs"
