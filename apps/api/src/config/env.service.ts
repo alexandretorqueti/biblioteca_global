@@ -506,6 +506,71 @@ export class EnvService {
     return this.config.get<string>("TELEGRAM_DLQ_CHAT_ID") ?? ""
   }
 
+  // ------------------------------------------------------------- storage
+  // (macro #11, subtarefa 5 — REQ-NF-004: object storage imutável peca/rev_N)
+
+  /**
+   * Driver do object storage: `s3` (minIO no compose) ou `local`
+   * (fallback de pasta para dev/teste). Default `local` — o compose
+   * sobrescreve para `s3` explicitamente.
+   */
+  get storageDriver(): "s3" | "local" {
+    const v = (this.config.get<string>("STORAGE_DRIVER") ?? "local")
+      .trim()
+      .toLowerCase()
+    if (v !== "s3" && v !== "local") {
+      throw new Error(`STORAGE_DRIVER inválido: ${v} (esperado s3|local)`)
+    }
+    return v
+  }
+
+  /** Pasta raiz do driver local (volume persistente no compose). */
+  get storageDir(): string {
+    return this.config.get<string>("STORAGE_DIR") ?? "./storage-obj"
+  }
+
+  /** Endpoint S3 (path-style), ex.: http://minio:9000. */
+  get storageS3Endpoint(): string {
+    return this.required("STORAGE_S3_ENDPOINT")
+  }
+
+  /** Bucket de peças/assets — default canônico do produto. */
+  get storageS3Bucket(): string {
+    return this.config.get<string>("STORAGE_S3_BUCKET") || "marketing-global"
+  }
+
+  get storageS3Region(): string {
+    return this.config.get<string>("STORAGE_S3_REGION") || "us-east-1"
+  }
+
+  /** Credenciais do bucket — nunca aparecem em log/resposta (redação global). */
+  get storageS3AccessKeyId(): string {
+    return this.required("STORAGE_S3_ACCESS_KEY_ID")
+  }
+
+  get storageS3SecretAccessKey(): string {
+    return this.required("STORAGE_S3_SECRET_ACCESS_KEY")
+  }
+
+  /** Limite duro por objeto: 500 MiB (524288000 bytes) por REQ-NF-004. */
+  get storageMaxBytes(): number {
+    return Number(
+      this.config.get<string>("STORAGE_MAX_BYTES") ?? String(500 * 1024 * 1024),
+    )
+  }
+
+  /** Tamanho de parte do multipart S3 (memória do upload = O disto). */
+  get storagePartBytes(): number {
+    return Number(
+      this.config.get<string>("STORAGE_PART_BYTES") ?? String(16 * 1024 * 1024),
+    )
+  }
+
+  /** TTL (segundos) das URLs assinadas de download. */
+  get storagePresignedTtlSegundos(): number {
+    return Number(this.config.get<string>("STORAGE_PRESIGNED_TTL") ?? "3600")
+  }
+
   private required(key: string): string {
     const valor = this.config.get<string>(key)
     if (!valor) {
