@@ -31,12 +31,31 @@
  * (aviso inline, sem derrubar o componente). Ações em voo desabilitam os controles
  * correspondentes (sem duplo clique).
  *
+ * Ações da GF17 (subtarefa 6) — ambiente de testes por funcionalidade, apenas para
+ * itens `em_andamento` (pré-condições são da API; nenhum negócio validado aqui):
+ *  - `POST /gerenteagentes/funcionalidades/:id/ambiente` sobe o compose dedicado
+ *    (resposta async: 'subindo'); `DELETE .../:id/ambiente` derruba.
+ *  - Badge de estado: 'subindo'/'derrubando' com spinner, 'ativo' com link da
+ *    `ambienteTesteUrl` abrindo em nova aba (link só aparece com url preenchida),
+ *    'erro' com tooltip do motivo. Sem ambiente = nenhuma poluição visual (só o
+ *    botão 'Subir ambiente').
+ *  - Polling leve: `GET .../:id/ambiente` a cada 5s enquanto houver estado
+ *    transitório ('subindo'/'derrubando'); para ao estado terminal ('ativo',
+ *    'erro') ou quando o ambiente some (null). Falha do GET encerra o transitório
+ *    com o motivo inline (sem loop infinito contra motor morto).
+ *  - O estado inicial vem das colunas persistidas no payload da própria lista
+ *    (`ambienteTesteStatus`/`ambienteTesteUrl`), sem requisição extra de bootstrap;
+ *    itens já em 'erro' ganham um GET único para buscar o diagnóstico (`progresso`).
+ *  - 400/404/503 exibidos inline com o motivo canônico traduzido (mesma treatment
+ *    do 400 de autorização da GF10).
+ *
  * Autocontido: nenhuma dependência de contexto global além da prop `request`.
  */
-import { useCallback, useEffect, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
-  FormControl, IconButton, NativeSelect, Stack, Switch, TextField, Typography,
+  FormControl, IconButton, NativeSelect, Stack, Switch, TextField, Tooltip,
+  Typography,
 } from "@mui/material"
 import { AddRounded, CloseRounded, LinkRounded } from "@mui/icons-material"
 
@@ -50,6 +69,54 @@ export interface Task {
   status: string
   /** Vínculo com a funcionalidade — devolvido por /gerenteagentes/tarefas-com-status. */
   funcionalidadeId?: number | null
+}
+
+/** GF17: estado persistido do ambiente de testes (colunas ambiente_teste_*). */
+export type AmbienteTesteStatus = "subindo" | "ativo" | "derrubando" | "erro"
+
+interface AmbienteEstadoUI {
+  status: AmbienteTesteStatus | null
+  url: string | null
+  /** Diagnóstico do processo remoto ('erro'/transitórios); null = desconhecido. */
+  progresso: string | null
+}
+
+/** Intervalo do polling de status do ambiente (aceite GF17: 5s, para ao terminal). */
+const AMBIENTE_POLL_MS = 5000
+
+/**
+ * Motivos canônicos do motor (`AmbienteMotivo` em ambiente-teste-exec.ts) +
+ * `motor_indisponivel` da API. A mensagem chega como `motivo — detalhe` (ou
+ * `motor_indisponivel: <erro>`); `traduzErroAmbiente` torna legível mantendo o
+ * detalhe técnico quando existir.
+ */
+const MOTIVOS_AMBIENTE: Record<string, string> = {
+  flag_desligada: "Ambiente de testes desligado no motor",
+  funcionalidade_nao_encontrada: "Funcionalidade não encontrada",
+  funcionalidade_nao_em_andamento: "Ambiente de testes só existe para funcionalidades em andamento",
+  ambiente_ja_ativo: "Esta funcionalidade já tem ambiente de testes",
+  sem_ambiente: "Esta funcionalidade não tem ambiente de testes ativo",
+  limite_ambientes: "Limite de ambientes de testes simultâneos atingido",
+  sem_porta_livre: "Nenhuma porta livre no host para um novo ambiente",
+  slug_invalido: "Slug inválido para ambiente de testes",
+  branch_nao_resolvivel: "A branch da funcionalidade não pôde ser resolvida no repositório",
+  execucao_remota_falhou: "Falha na execução remota do ambiente no host",
+  motor_indisponivel: "Motor indisponível no momento",
+}
+
+function traduzErroAmbiente(mensagem: string): string {
+  const match = mensagem.trim().match(/^([a-z][a-z0-9_]*)(?:\s+—|:)\s*([\s\S]*)$/)
+  if (!match) {
+    // Mensagem sem motivo canônico (ex.: 'HTTP 500 ...') — exibir como veio.
+    const motivoSozinho = MOTIVOS_AMBIENTE[mensagem.trim()]
+    return motivoSozinho ?? mensagem
+  }
+  const motivo = match[1]
+  if (!motivo) return mensagem
+  const traduzido = MOTIVOS_AMBIENTE[motivo]
+  if (!traduzido) return mensagem
+  const detalhe = match[2]?.trim()
+  return detalhe ? `${traduzido} — ${detalhe}` : traduzido
 }
 
 /** Linha do GET /gerenteagentes/funcionalidades (camelCase do drizzle — nunca snake_case no front). */
@@ -68,6 +135,9 @@ export interface Funcionalidade {
   autorizadoEm?: string | null
   createdAt?: string | null
   updatedAt?: string | null
+  /** GF17: estado/url do ambiente de testes (a lista já traz as colunas). */
+  ambienteTesteStatus?: AmbienteTesteStatus | null
+  ambienteTesteUrl?: string | null
 }
 
 /** Função de requisição injetada (mesma assinatura do http.request da plataforma). */
@@ -177,6 +247,52 @@ export default function FuncionalidadesPanel({
   /** Seleção do seletor de tarefa por funcionalidade (string do <select>). */
   const [vinculoSelecao, setVinculoSelecao] = useState<Record<number, string>>({})
 
+  // --- ambiente de testes (GF17) ---
+  /** Estado consolidado por funcionalidade (seed da lista + POST/DELETE/polling). */
+  const [ambiente, setAmbiente] = useState<Record<number, AmbienteEstadoUI>>({})
+  /** Erro inline (400/404/503) com motivo canônico traduzido, keyed por id. */
+  const [ambienteErro, setAmbienteErro] = useState<Record<number, string>>({})
+  /** Espelho para o setInterval ler o estado mais novo sem recriar o timer. */
+  const ambienteRef = useRef(ambiente)
+  useEffect(() => {
+    ambienteRef.current = ambiente
+  }, [ambiente])
+
+  const limparErroAmbiente = useCallback((id: number) => {
+    setAmbienteErro(prev => {
+      if (!(id in prev)) return prev
+      const proximo = { ...prev }
+      delete proximo[id]
+      return proximo
+    })
+  }, [])
+
+  /**
+   * GET .../:id/ambiente — atualiza o estado consolidado. Sucesso limpa o erro
+   * inline; falha encerra o transitório (status null) com o motivo traduzido —
+   * polling não pode virar loop infinito contra motor indisponível.
+   */
+  const consultarAmbientes = useCallback(async (ids: number[]) => {
+    for (const id of ids) {
+      try {
+        const corpo = await request<{
+          status?: AmbienteTesteStatus | null
+          url?: string | null
+          progresso?: string | null
+        }>("GET", `/gerenteagentes/funcionalidades/${id}/ambiente`)
+        const status = (corpo?.status ?? null) as AmbienteTesteStatus | null
+        setAmbiente(prev => ({
+          ...prev,
+          [id]: { status, url: corpo?.url ?? null, progresso: corpo?.progresso ?? null },
+        }))
+        limparErroAmbiente(id)
+      } catch (e) {
+        setAmbiente(prev => ({ ...prev, [id]: { status: null, url: null, progresso: null } }))
+        setAmbienteErro(prev => ({ ...prev, [id]: traduzErroAmbiente(mensagemDeErro(e)) }))
+      }
+    }
+  }, [request, limparErroAmbiente])
+
   const carregar = useCallback(async () => {
     setLoading(true)
     setErro(null)
@@ -189,7 +305,26 @@ export default function FuncionalidadesPanel({
         "/gerenteagentes/funcionalidades",
         temFiltro ? { query: { managedProjectId } } : undefined,
       )
-      setFuncionalidades(Array.isArray(result) ? result : result?.items ?? [])
+      const lista = Array.isArray(result) ? result : result?.items ?? []
+      setFuncionalidades(lista)
+      // GF17: o payload da lista já traz ambienteTesteStatus/Url persistidos —
+      // seed sem requisição extra. 'erro' ganha um GET único pelo diagnóstico
+      // (progresso), pois a migration 0116 não guarda motivo na tabela.
+      setAmbiente(prev => {
+        const proximo = { ...prev }
+        for (const item of lista) {
+          proximo[item.id] = {
+            status: item.ambienteTesteStatus ?? null,
+            url: item.ambienteTesteUrl ?? null,
+            progresso: null,
+          }
+        }
+        return proximo
+      })
+      const comErro = lista
+        .filter(item => item.status === "em_andamento" && item.ambienteTesteStatus === "erro")
+        .map(item => item.id)
+      if (comErro.length > 0) void consultarAmbientes(comErro)
     } catch (e) {
       // Falha (401/500/rede) vira aviso inline; o componente continua montado.
       setFuncionalidades(null)
@@ -197,11 +332,30 @@ export default function FuncionalidadesPanel({
     } finally {
       setLoading(false)
     }
-  }, [request, managedProjectId])
+  }, [request, managedProjectId, consultarAmbientes])
 
   useEffect(() => {
     if (open) void carregar()
   }, [open, carregar])
+
+  /**
+   * GF17: polling leve enquanto houver ambiente em estado transitório
+   * ('subindo'/'derrubando'). A dependência `ambiente` reavalia a cada
+   * atualização: ao chegar em estado terminal ('ativo'/'erro'/null) o efeito
+   * limpa o interval — 'para ao terminal' sem timer órfão.
+   */
+  useEffect(() => {
+    if (!open) return undefined
+    const transitorios = () => Object.entries(ambienteRef.current)
+      .filter(([, estado]) => estado?.status === "subindo" || estado?.status === "derrubando")
+      .map(([id]) => Number(id))
+    if (transitorios().length === 0) return undefined
+    const timer = setInterval(() => {
+      const ids = transitorios()
+      if (ids.length > 0) void consultarAmbientes(ids)
+    }, AMBIENTE_POLL_MS)
+    return () => clearInterval(timer)
+  }, [open, ambiente, consultarAmbientes])
 
   const nomeProjeto = useCallback((slug: string) => (
     projects.find(project => project.slug === slug)?.nome ?? slug
@@ -277,6 +431,54 @@ export default function FuncionalidadesPanel({
       setEmVoo(null)
     }
   }, [emVoo, request])
+
+  /**
+   * POST .../:id/ambiente — sobe o ambiente dedicado. Guarda contra duplo envio:
+   * `emVoo` + estado transitório/ativo (botão também fica desabilitado aqui).
+   * Resposta é async: o badge entra em 'subindo' e o polling confirma o resto.
+   */
+  const subirAmbiente = useCallback(async (funcionalidade: Funcionalidade) => {
+    if (emVoo !== null) return
+    const atual = ambiente[funcionalidade.id]?.status
+    if (atual === "subindo" || atual === "ativo" || atual === "derrubando") return
+    setEmVoo(`subir-ambiente:${funcionalidade.id}`)
+    limparErroAmbiente(funcionalidade.id)
+    try {
+      await request("POST", `/gerenteagentes/funcionalidades/${funcionalidade.id}/ambiente`)
+      setAmbiente(prev => ({
+        ...prev,
+        [funcionalidade.id]: { status: "subindo", url: null, progresso: null },
+      }))
+    } catch (e) {
+      // 400 com motivo canônico (flag_desligada, ambiente_ja_ativo, limite...) —
+      // mesma treatment do 400 de autorização da GF10: inline no item, traduzido.
+      setAmbienteErro(prev => ({ ...prev, [funcionalidade.id]: traduzErroAmbiente(mensagemDeErro(e)) }))
+    } finally {
+      setEmVoo(null)
+    }
+  }, [emVoo, ambiente, request, limparErroAmbiente])
+
+  /** DELETE .../:id/ambiente — derruba o ambiente; 'derrubando' até o GET confirmar null. */
+  const derrubarAmbiente = useCallback(async (funcionalidade: Funcionalidade) => {
+    if (emVoo !== null) return
+    setEmVoo(`derrubar-ambiente:${funcionalidade.id}`)
+    limparErroAmbiente(funcionalidade.id)
+    try {
+      await request("DELETE", `/gerenteagentes/funcionalidades/${funcionalidade.id}/ambiente`)
+      setAmbiente(prev => ({
+        ...prev,
+        [funcionalidade.id]: {
+          status: "derrubando",
+          url: prev[funcionalidade.id]?.url ?? null,
+          progresso: null,
+        },
+      }))
+    } catch (e) {
+      setAmbienteErro(prev => ({ ...prev, [funcionalidade.id]: traduzErroAmbiente(mensagemDeErro(e)) }))
+    } finally {
+      setEmVoo(null)
+    }
+  }, [emVoo, request, limparErroAmbiente])
 
   /** POST vincular — sucesso avisa o pai (onTaskLinked) para o progresso recomputar. */
   const vincularTarefa = useCallback(async (funcionalidade: Funcionalidade) => {
@@ -486,6 +688,18 @@ export default function FuncionalidadesPanel({
               const tarefasDisponiveis = tasks.filter(task => task.funcionalidadeId !== funcionalidade.id)
               const vincularEmVoo = emVoo === `vincular:${funcionalidade.id}`
               const autorizadoEmFormatado = formatarDataHora(funcionalidade.autorizadoEm)
+              // GF17: ambiente de testes só faz sentido em funcionalidade em_andamento.
+              const estadoAmbiente = ambiente[funcionalidade.id] ?? null
+              const statusAmbiente = funcionalidade.status === "em_andamento"
+                ? (estadoAmbiente?.status ?? null)
+                : null
+              const ambienteOcupado = statusAmbiente === "subindo"
+                || statusAmbiente === "ativo"
+                || statusAmbiente === "derrubando"
+              const motivoAmbienteErro = estadoAmbiente?.progresso
+                ?? ambienteErro[funcionalidade.id]
+                ?? "Motivo indisponível — derrube e suba novamente"
+              const erroAmbiente = ambienteErro[funcionalidade.id]
               return (
                 <Box
                   key={funcionalidade.id}
@@ -598,6 +812,90 @@ export default function FuncionalidadesPanel({
                       </Typography>
                     )}
                   </Stack>
+
+                  {/* ---- ambiente de testes (GF17 subtarefa 6) ---- */}
+                  {funcionalidade.status === "em_andamento" && (
+                    <Stack
+                      direction="row"
+                      spacing={1}
+                      alignItems="center"
+                      useFlexGap
+                      sx={{ mt: 0.75, flexWrap: "wrap" }}
+                    >
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        onClick={() => void subirAmbiente(funcionalidade)}
+                        disabled={ocupada || ambienteOcupado}
+                        data-testid="funcionalidade-ambiente-subir"
+                      >
+                        Subir ambiente
+                      </Button>
+
+                      {(statusAmbiente === "subindo" || statusAmbiente === "derrubando") && (
+                        <Chip
+                          size="small"
+                          icon={<CircularProgress size={14} />}
+                          label={statusAmbiente === "subindo" ? "Subindo…" : "Derrubando…"}
+                          data-testid="funcionalidade-ambiente-badge"
+                        />
+                      )}
+                      {statusAmbiente === "ativo" && (
+                        <Chip
+                          size="small"
+                          color="success"
+                          label="Ambiente ativo"
+                          data-testid="funcionalidade-ambiente-badge"
+                        />
+                      )}
+                      {statusAmbiente === "erro" && (
+                        <Tooltip title={motivoAmbienteErro}>
+                          <Chip
+                            size="small"
+                            color="error"
+                            label="Erro no ambiente"
+                            data-testid="funcionalidade-ambiente-badge"
+                          />
+                        </Tooltip>
+                      )}
+
+                      {statusAmbiente === "ativo" && estadoAmbiente?.url && (
+                        <Typography
+                          component="a"
+                          href={estadoAmbiente.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          variant="caption"
+                          data-testid="funcionalidade-ambiente-link"
+                        >
+                          {estadoAmbiente.url}
+                        </Typography>
+                      )}
+
+                      {(statusAmbiente === "ativo" || statusAmbiente === "erro") && (
+                        <Button
+                          size="small"
+                          color="error"
+                          variant="text"
+                          onClick={() => void derrubarAmbiente(funcionalidade)}
+                          disabled={ocupada}
+                          data-testid="funcionalidade-ambiente-derrubar"
+                        >
+                          Derrubar
+                        </Button>
+                      )}
+                    </Stack>
+                  )}
+
+                  {funcionalidade.status === "em_andamento" && erroAmbiente && (
+                    <Alert
+                      severity="error"
+                      sx={{ mt: 0.75 }}
+                      data-testid="funcionalidade-ambiente-erro"
+                    >
+                      {erroAmbiente}
+                    </Alert>
+                  )}
 
                   {erroAcao[funcionalidade.id] && (
                     <Alert

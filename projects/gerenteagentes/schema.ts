@@ -1155,6 +1155,20 @@ export const funcionalidades = mysqlTable(
     autorizadoEm: timestamp("autorizado_em"),
     // §7 (fase futura, já provisionada no desenho).
     ambienteTesteUrl: varchar("ambiente_teste_url", { length: 300 }),
+    // GF17 (migration 0116): estado do ambiente de testes por funcionalidade.
+    // subindo | ativo | derrubando | erro; NULL = sem ambiente.
+    ambienteTesteStatus: varchar("ambiente_teste_status", { length: 20 }),
+    ambienteTestePortaApi: int("ambiente_teste_porta_api"),
+    ambienteTestePortaFront: int("ambiente_teste_porta_front"),
+    // Compose project dedicado (`biblioteca-test-<slug>`) — nunca blue/green.
+    ambienteTesteComposeProject: varchar("ambiente_teste_compose_project", { length: 120 }),
+    // SHA do feat/<slug> buildado no ambiente.
+    ambienteTesteCommit: char("ambiente_teste_commit", { length: 40 }),
+    // Prazo final do ambiente (§7: carência de N dias após concluir).
+    ambienteTesteTeardownApos: timestamp("ambiente_teste_teardown_apos"),
+    // Último transition de status do ambiente (escrito pelo motor na fase GF17
+    // de provisioning; sem default/onUpdate — colunas 100% NULL-able).
+    ambienteTesteUpdatedAt: timestamp("ambiente_teste_updated_at"),
     createdAt: timestamp("created_at").notNull().defaultNow(),
     updatedAt: timestamp("updated_at")
       .notNull()
