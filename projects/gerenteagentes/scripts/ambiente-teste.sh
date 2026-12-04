@@ -150,6 +150,19 @@ services:
       FORJADOR_TOKEN: \${FORJADOR_TOKEN:-}
       ISA_VERIFICATION_SECRET: \${ISA_VERIFICATION_SECRET:-}
       LIBRARY_REALTIME_EVENTS_TOKEN: \${LIBRARY_REALTIME_EVENTS_TOKEN:-}
+      # Variáveis REQUIRED pelo EnvService da API (billing/vitrine/tenant) que o
+      # compose de produção (infra/docker/compose.biblioteca.yaml) também
+      # encaminha. Sem elas o AppModule falha no boot e o healthcheck nunca
+      # passa — validação GF17 em staging (04/12) expôs a whitelist incompleta.
+      PSP_PROVIDER: \${PSP_PROVIDER:-mercadopago}
+      PSP_ACCESS_TOKEN: \${PSP_ACCESS_TOKEN:-}
+      PSP_WEBHOOK_SECRET: \${PSP_WEBHOOK_SECRET:-}
+      TENANT_INGEST_TOKEN: \${TENANT_INGEST_TOKEN:-}
+      VITRINE_PERSONALIDADE_AGENT_ID: \${VITRINE_PERSONALIDADE_AGENT_ID:-definicaopersonalidadeagentes}
+      VITRINE_PERSONALIDADE_BFF_UPSTREAM: \${VITRINE_PERSONALIDADE_BFF_UPSTREAM:-}
+      VITRINE_WHATSAPP_BFF_UPSTREAM: \${VITRINE_WHATSAPP_BFF_UPSTREAM:-}
+      VITRINE_INTEGRACOES_ENCRYPTION_KEY: \${VITRINE_INTEGRACOES_ENCRYPTION_KEY:-}
+      VITRINE_AGENTE_WORKSPACE_ROOT: \${VITRINE_AGENTE_WORKSPACE_ROOT:-/data/workspace/projects/agentes}
       OPENCLAW_CONSOLE_URL: \${OPENCLAW_CONSOLE_URL:-http://host.docker.internal:6280}
       API_PORT: 3001
     ports:
@@ -251,12 +264,21 @@ cmd_up() {
   git -C "$repo_abs" worktree add --detach "$WORKTREE_DIR" "$sha" >/dev/null 2>&1 \
     || fail "git worktree add falhou: ${WORKTREE_DIR} @ ${sha:0:10}"
 
-  # 3) npm ci do worktree (árvore pronta; falha é blocking — código quebrado
-  #    não sobe ambiente de teste).
+  # 3) Dependências do worktree: quando o host tem npm, `npm ci` valida a
+  #    árvore antes do build (código quebrado não sobe ambiente de teste). Em
+  #    hosts sem node (ServerIA de produção: só docker/git no PATH), a
+  #    instalação e a validação acontecem DENTRO das imagens — os Dockerfiles
+  #    rodam `npm ci --include=dev` e o build do passo 5 é o gate equivalente
+  #    (contexto .dockerignore já exclui node_modules, o npm do host nunca é
+  #    consumido pelo build). Ausência de npm é avisada, nunca decisiva.
   local npm_log="${AMBIENTE_DIR}/npm-ci.log"
-  if ! ( cd "$WORKTREE_DIR" && npm ci ) >"$npm_log" 2>&1; then
-    tail -n 20 "$npm_log" >&2 || true
-    fail "npm ci falhou no worktree ${WORKTREE_DIR} (detalhes: ${npm_log})"
+  if command -v npm >/dev/null 2>&1; then
+    if ! ( cd "$WORKTREE_DIR" && npm ci ) >"$npm_log" 2>&1; then
+      tail -n 20 "$npm_log" >&2 || true
+      fail "npm ci falhou no worktree ${WORKTREE_DIR} (detalhes: ${npm_log})"
+    fi
+  else
+    log "aviso: npm ausente no host — instalação/validação de dependências será feita dentro do build das imagens"
   fi
 
   # 4) Segredos do compose: .env do repoRoot no ambiente (best-effort — sem
