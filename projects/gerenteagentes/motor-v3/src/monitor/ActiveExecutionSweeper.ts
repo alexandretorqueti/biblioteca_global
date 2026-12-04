@@ -10,9 +10,24 @@ import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
  */
 const SWEEP_PHASES_SQL = "phase IN ('monitor', 'postdeploy_monitor')"
 
+/**
+ * Leases de worker (análise/DEV) com heartbeat. A remoção de linhas VENCIDAS
+ * fecha o buraco do incidente 2026-12-04: um worker que morre no meio da
+ * execução deixa o lease zumbi — o sweeper antigo nunca varria essas fases, e
+ * leituras sem filtro de expiração (ex.: fila do gate de deploy) podiam enxergar
+ * execução fantasma. Uma janela de graça (`workerLeaseGraceMs`) protege contra
+ * renovação de heartbeat concorrente com o DELETE.
+ */
+const WORKER_LEASE_PHASES_SQL = "phase IN ('analysis', 'development')"
+
 export interface ActiveExecutionSweeperConfig {
   /** Intervalo do ciclo periódico. Default: 5 minutos. */
   intervalMs?: number
+  /**
+   * Margem (ms) após `expires_at` antes de remover leases de worker
+   * (analysis/development). Default: 120 segundos.
+   */
+  workerLeaseGraceMs?: number
 }
 
 export interface ActiveExecutionSweepSummary {
@@ -20,18 +35,24 @@ export interface ActiveExecutionSweepSummary {
   swept: number
   /** Linhas ainda expiradas após o ciclo (esperado: 0). */
   remainingExpired: number
+  /** Leases vencidos de analysis/development removidos (com janela de graça). */
+  workerLeasesSwept: number
 }
 
 /**
- * Sweeper de execuções expiradas de monitor/postdeploy_monitor.
+ * Sweeper de execuções expiradas em `motor_active_executions`.
  *
- * Remove de `motor_active_executions` SOMENTE linhas com
- * `phase IN ('monitor','postdeploy_monitor') AND expires_at <= NOW()`.
- * Execuções vigentes (expires_at futuro) e leases de 'analysis'/'development'
- * (geridos por heartbeat e pelos reconciliadores próprios) nunca são alvo.
+ * Remove duas classes, sempre por expiração real do TTL:
  *
- * Operação idempotente: o DELETE casa apenas registros já expirados; ciclos
- * repetidos sem linhas expiradas retornam `swept = 0` sem erro. Falhas de
+ * 1. `phase IN ('monitor','postdeploy_monitor') AND expires_at <= NOW()`
+ *    (fases sem heartbeat, tarefa 1026).
+ * 2. `phase IN ('analysis','development') AND expires_at` vencido há mais de
+ *    `workerLeaseGraceMs` — leases de worker cujo processo morreu sem
+ *    liberar a linha (incidente 2026-12-04). Execuções vigentes (heartbeat em
+ *    dia ou dentro da janela) nunca são alvo.
+ *
+ * Operação idempotente: os DELETEs casam apenas registros já vencidos; ciclos
+ * repetidos sem linhas expiradas retornam contadores 0 sem erro. Falhas de
  * banco são registradas em log sem derrubar o processo nem o timer.
  *
  * Padrão de lifecycle/guarda seguido de `MonitorBlockerReconciler` e do
@@ -39,6 +60,7 @@ export interface ActiveExecutionSweepSummary {
  */
 export class ActiveExecutionSweeper {
   private readonly intervalMs: number
+  private readonly workerLeaseGraceMs: number
   private timer: NodeJS.Timeout | null = null
   private reconciling = false
 
@@ -47,6 +69,7 @@ export class ActiveExecutionSweeper {
     config: ActiveExecutionSweeperConfig = {},
   ) {
     this.intervalMs = config.intervalMs ?? 300_000
+    this.workerLeaseGraceMs = Math.max(0, config.workerLeaseGraceMs ?? 120_000)
   }
 
   /**
@@ -54,7 +77,7 @@ export class ActiveExecutionSweeper {
    * anti-reentrância: um ciclo em andamento não sobrepõe outro.
    */
   async reconcile(): Promise<ActiveExecutionSweepSummary> {
-    const summary: ActiveExecutionSweepSummary = { swept: 0, remainingExpired: 0 }
+    const summary: ActiveExecutionSweepSummary = { swept: 0, remainingExpired: 0, workerLeasesSwept: 0 }
     if (this.reconciling) return summary
     this.reconciling = true
     try {
@@ -72,6 +95,17 @@ export class ActiveExecutionSweeper {
             AND expires_at <= NOW()`,
       )
       summary.remainingExpired = Number(rows[0]?.remaining ?? 0)
+
+      // Leases de worker vencidos (análise/DEV): só cai fora da janela de
+      // graça, que protege um heartbeat em renovação no mesmo instante.
+      const graceSeconds = Math.ceil(this.workerLeaseGraceMs / 1000)
+      const [workerResult] = await this.pool.query<ResultSetHeader>(
+        `DELETE FROM motor_active_executions
+          WHERE ${WORKER_LEASE_PHASES_SQL}
+            AND expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`,
+        [graceSeconds],
+      )
+      summary.workerLeasesSwept = Number((workerResult as { affectedRows?: number } | undefined)?.affectedRows ?? 0)
 
       console.log(JSON.stringify({ event: 'active_execution_sweep', ...summary }))
     } catch (error) {
