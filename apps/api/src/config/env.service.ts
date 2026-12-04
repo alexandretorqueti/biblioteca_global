@@ -114,6 +114,41 @@ export class EnvService {
     )
   }
 
+  /**
+   * Rate-limit BASE da infra (macro #11, subtarefa 3 — REQ-NF-005): guard
+   * aplicado aos prefixes de fila/storage/cofre; estouro responde 429 com
+   * Retry-After em segundos. Default ligado.
+   */
+  get rateLimitEnabled(): boolean {
+    const valor = this.config.get<string>("RATE_LIMIT_ENABLED");
+    if (valor == null || String(valor).trim() === "") return true
+    return String(valor).trim().toLowerCase() !== "false"
+  }
+
+  /** Requisições permitidas por chave (IP ou usuário) na janela BASE. */
+  get rateLimitMax(): number {
+    return Number(this.config.get<string>("RATE_LIMIT_MAX") ?? "100")
+  }
+
+  /** Janela do rate-limit BASE, em ms (padrão 60s). */
+  get rateLimitWindowMs(): number {
+    return Number(this.config.get<string>("RATE_LIMIT_WINDOW_MS") ?? "60000")
+  }
+
+  /**
+   * Prefixos de rota (relativos ao global prefix /api) sujeitos ao limite
+   * base da infra. Default: fila, storage, cofre — os endpoints da
+   * "Fundação" já nascem limitados.
+   */
+  get rateLimitInfraPaths(): string[] {
+    const bruto =
+      this.config.get<string>("RATE_LIMIT_INFRA_PATHS") ?? "fila,storage,cofre"
+    return String(bruto)
+      .split(",")
+      .map((s) => s.trim().replace(/^\/+/, "").replace(/\/+$/, ""))
+      .filter((s) => s.length > 0)
+  }
+
   /** TTL do token efêmero emitido no verify-code (1ª vez, sem senha). */
   get authVerifyTokenTtl(): string {
     return this.config.get<string>("AUTH_VERIFY_TOKEN_TTL") ?? "5m"

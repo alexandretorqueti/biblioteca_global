@@ -4,6 +4,7 @@ import { ConfigModule } from "@nestjs/config"
 import { ThrottlerGuard, ThrottlerModule } from "@nestjs/throttler"
 import { resolve } from "node:path"
 import { ApiExceptionFilter } from "./common/filters/api-exception.filter"
+import { RateLimitBaseGuard, RateLimitModule } from "./common/rate-limit"
 import { EnvModule } from "./config/env.module"
 import { DatabaseModule } from "./database/database.module"
 import { AuthModule } from "./modules/auth/auth.module"
@@ -86,6 +87,9 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // Limite global folgado; o login tem limite próprio mais rígido.
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 1000 }]),
     EnvModule,
+    // Rate-limit BASE da infra (macro #11, subtarefa 3): sem rotas; o guard é
+    // ligado como APP_GUARD abaixo, depois do ThrottlerGuard global.
+    RateLimitModule,
     DatabaseModule,
     AuthModule,
     UsuariosModule,
@@ -140,6 +144,10 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
   ],
   providers: [
     { provide: APP_GUARD, useClass: ThrottlerGuard },
+    // Guard base de fila/storage/cofre (429 + Retry-After). DEPOIS do
+    // ThrottlerGuard: o limite global folgado (1000/min) continua rede de
+    // segurança; o base-guard só age nos prefixes RATE_LIMIT_INFRA_PATHS.
+    { provide: APP_GUARD, useExisting: RateLimitBaseGuard },
     { provide: APP_FILTER, useClass: ApiExceptionFilter },
   ],
 })
