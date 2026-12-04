@@ -15,9 +15,10 @@ import { cooldownModel, escalateModel } from './model.js'
 import { createWorktree, removeWorktree, installDependencies, verifyGit, runBuild, commitChanges, mergeBranch, revertMerge, publishBranch, promoteToBase, checkPaths, renumberMigration } from './git.js'
 import { persistPlan, createSubtasks, checkCommits, blockTask, blockSubtask, persistBlocker, unblockSubtask, createTask } from './db.js'
 import { pauseAgentQueue, resumeAgentQueue, enqueueDeploy } from './queue.js'
+import { featureRevokeAuthorization, featureCreateFixTask, featureBlock, chatNotify } from './feature.js'
 
 /**
- * Lista completa de todas as 33 primitivas
+ * Lista completa de todas as primitivas registradas
  */
 export const ALL_PRIMITIVES: PrimitiveDefinition[] = [
   // Controle (2)
@@ -65,6 +66,12 @@ export const ALL_PRIMITIVES: PrimitiveDefinition[] = [
   pauseAgentQueue,
   resumeAgentQueue,
   enqueueDeploy,
+  
+  // Feature / catálogo §8.3 — GF13 (4)
+  featureRevokeAuthorization,
+  featureCreateFixTask,
+  featureBlock,
+  chatNotify,
 ]
 
 /**
@@ -93,3 +100,4 @@ export * from './model.js'
 export * from './git.js'
 export * from './db.js'
 export * from './queue.js'
+export * from './feature.js'
