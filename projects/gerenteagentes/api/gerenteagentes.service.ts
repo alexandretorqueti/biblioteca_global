@@ -1,4 +1,4 @@
-import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, Optional } from '@nestjs/common';
+import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, ServiceUnavailableException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { eq, desc, and, asc, lt, or, isNull, inArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
@@ -5521,6 +5521,62 @@ export class GerenteAgentesService {
       return { ...atualizada, bloqueios_resolvidos: bloqueiosResolvidos };
     }
     return atualizada;
+  }
+
+  /**
+   * GF17 (subtarefa 4): ambiente de testes sob demanda. A orquestração mora no
+   * motor (`motor-v3/src/features/ambiente-teste-exec.ts`); a API expõe as três
+   * rotas do painel e proxia para `/api/motor/funcionalidade/:id/ambiente`
+   * (padrão das demais ações de tarefa que exigem o motor). Motivos canônicos
+   * do motor viram a mensagem do exceção Nest: 404 para
+   * `funcionalidade_nao_encontrada`/`sem_ambiente`, 400 para o resto
+   * (flag_desligada, funcionalidade_nao_em_andamento, ambiente_ja_ativo,
+   * limite_ambientes, sem_porta_livre, ...). Motor inacessível → 503 honesto.
+   */
+  private async proxyAmbienteTeste(
+    method: 'GET' | 'POST' | 'DELETE',
+    funcionalidadeId: number,
+  ): Promise<Record<string, unknown>> {
+    const resp = await this.motorRequest(
+      method,
+      `/api/motor/funcionalidade/${funcionalidadeId}/ambiente`,
+      undefined,
+      this.motorHttpUrl,
+    ).catch((err: unknown) => {
+      const detalhe = err instanceof Error ? err.message : String(err);
+      throw new ServiceUnavailableException(`motor_indisponivel: ${detalhe.slice(0, 200)}`);
+    });
+    let body: Record<string, unknown> = {};
+    try {
+      body = resp.body ? (JSON.parse(resp.body) as Record<string, unknown>) : {};
+    } catch {
+      body = {};
+    }
+    if (resp.ok) return body;
+    const motivo =
+      typeof body.motivo === 'string' && body.motivo
+        ? body.motivo
+        : `motor_${resp.status}`;
+    const detalhe = typeof body.detalhe === 'string' && body.detalhe ? ` — ${body.detalhe}` : '';
+    if (resp.status === 404 || motivo === 'funcionalidade_nao_encontrada' || motivo === 'sem_ambiente') {
+      throw new NotFoundException(`${motivo}${detalhe}`);
+    }
+    throw new BadRequestException(`${motivo}${detalhe}`);
+  }
+
+  /** POST funcionalidades/:id/ambiente — sobe o ambiente dedicado (async: 'subindo'). */
+  async subirAmbienteFuncionalidade(_projeto: ProjetoResumo, funcionalidadeId: number) {
+    return this.proxyAmbienteTeste('POST', funcionalidadeId);
+  }
+
+  /** GET funcionalidades/:id/ambiente — status consolidado (reconcilia 'subindo'). */
+  async statusAmbienteFuncionalidade(_projeto: ProjetoResumo, funcionalidadeId: number) {
+    return this.proxyAmbienteTeste('GET', funcionalidadeId);
+  }
+
+  /** DELETE funcionalidades/:id/ambiente — derruba sob demanda (limpa colunas na confirmação). */
+  async derrubarAmbienteFuncionalidade(_projeto: ProjetoResumo, funcionalidadeId: number) {
+    return this.proxyAmbienteTeste('DELETE', funcionalidadeId);
   }
 
   /**

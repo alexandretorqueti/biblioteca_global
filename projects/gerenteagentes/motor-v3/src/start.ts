@@ -60,6 +60,7 @@ import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandl
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
+import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
@@ -1105,6 +1106,14 @@ async function start() {
 
   // 9. Inicia API HTTP (http nativo)
   console.log('[Motor v3] Iniciando API HTTP...')
+
+  // GF17 (subtarefa 4): bridge HTTP para o AmbienteTesteService — a API da
+  // Biblioteca Global (NestJS) não importa motor-v3 (ESM/TS), ela proxia para
+  // cá via motorRequest. Criação preguiçosa: com a flag desligada o serviço
+  // nunca toca o pool além da própria leitura de motor_configuracoes.
+  let ambienteTesteService: AmbienteTesteService | undefined
+  const getAmbienteTesteService = (): AmbienteTesteService =>
+    ambienteTesteService ?? (ambienteTesteService = new AmbienteTesteService(pool))
   
   const http = await import('http')
   
@@ -1730,6 +1739,36 @@ async function start() {
         return
       }
       
+      // ------------------------------------------------------------------
+      // GF17 (subtarefa 4) — /api/motor/funcionalidade/:id/ambiente
+      // POST subir | GET status consolidado (reconcilia) | DELETE derrubar.
+      // Motivos canônicos no corpo; 404 só para funcionalidade inexistente e
+      // "sem ambiente"; demais recusas 400. Flag desligada = 400 flag_desligada
+      // e ZERO I/O em funcionalidades/ssh (gate dentro do serviço).
+      // ------------------------------------------------------------------
+      const ambienteMatch = path.match(/^\/api\/motor\/funcionalidade\/(\d+)\/ambiente$/)
+      if (ambienteMatch && (req.method === 'POST' || req.method === 'GET' || req.method === 'DELETE')) {
+        const ambienteFuncId = Number(ambienteMatch[1])
+        const svc = getAmbienteTesteService()
+        let resultado: { ok: boolean; motivo?: string; detalhe?: string }
+        if (req.method === 'POST') {
+          // body presente é ignorado por ora (motivo do teardown vem no DELETE
+          // futuro via query); drena o stream para não deixar socket pendurado.
+          await new Promise<void>((resolve) => { req.on('data', () => undefined); req.on('end', () => resolve()) })
+          resultado = await svc.subirAmbiente(ambienteFuncId)
+        } else if (req.method === 'GET') {
+          resultado = await svc.statusAmbiente(ambienteFuncId)
+        } else {
+          resultado = await svc.derrubarAmbiente(ambienteFuncId, { motivo: 'usuario' })
+        }
+        const naoEncontrado = resultado.motivo === 'funcionalidade_nao_encontrada' || resultado.motivo === 'sem_ambiente'
+        const status = resultado.ok ? 200 : naoEncontrado ? 404 : 400
+        console.log(`[Motor v3] Ambiente func=${ambienteFuncId} ${req.method} -> ${status}${resultado.ok ? '' : ` ${resultado.motivo}`}`)
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(resultado))
+        return
+      }
+
       // 404
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'Not found' }))
