@@ -53,7 +53,18 @@ export class TaskExecutionReconciler {
     return enqueued
   }
 
-  async reconcileTask(taskId: string, reason = 'task_changed'): Promise<ReconciliationResult> {
+  /**
+   * `options.causationId` marca a mensagem antiga que motivou a repostagem
+   * (rastreabilidade cross-task). A correlação NUNCA é herdada: sem
+   * `correlationId` explícito, `insertOutboxMessage` grava
+   * `correlation_id = messageId` da nova mensagem (raiz própria — regra do
+   * incidente 1070).
+   */
+  async reconcileTask(
+    taskId: string,
+    reason = 'task_changed',
+    options?: { causationId?: string },
+  ): Promise<ReconciliationResult> {
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
@@ -144,6 +155,7 @@ export class TaskExecutionReconciler {
           taskId: canonicalTaskId,
           executionId: `reconcile-orphan-${orphanRunning[0].id}-${Date.now()}`,
           payload: { reason: 'orphan_running_subtask', subtaskId: Number(orphanRunning[0].id), seq: Number(orphanRunning[0].seq), recovered: true },
+          ...(options?.causationId ? { causationId: options.causationId } : {}),
         })
         await insertOutboxMessage(connection, message)
         return this.finish(connection, { enqueued: true, type: 'TASK_READY_FOR_PROGRAMMING', taskId: canonicalTaskId })
@@ -219,6 +231,7 @@ export class TaskExecutionReconciler {
           taskId: canonicalTaskId,
           executionId: `reconcile-ready-${canonicalTaskId}-${Date.now()}`,
           payload: { reason, subtaskId: Number(subtasks[0].id), seq: Number(subtasks[0].seq), recovered: true },
+          ...(options?.causationId ? { causationId: options.causationId } : {}),
         })
         await insertOutboxMessage(connection, message)
         return this.finish(connection, { enqueued: true, type: 'TASK_READY_FOR_PROGRAMMING', taskId: canonicalTaskId })
@@ -237,6 +250,7 @@ export class TaskExecutionReconciler {
         taskId: canonicalTaskId,
         executionId: `reconcile-analysis-${canonicalTaskId}-${Date.now()}`,
         payload: { reason, recovered: true },
+        ...(options?.causationId ? { causationId: options.causationId } : {}),
       })
       await insertOutboxMessage(connection, message)
       return this.finish(connection, { enqueued: true, type: 'TASK_RESUME_REQUESTED', taskId: canonicalTaskId })
