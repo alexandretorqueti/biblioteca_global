@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GerenteAgentesController } from '../gerenteagentes.controller';
 import { GerenteAgentesService } from '../gerenteagentes.service';
@@ -519,5 +519,160 @@ describe('GerenteAgentesService — toggleDeployAutorizado valida pré-condiçõ
 
     expect(resultado).toMatchObject({ deployAutorizado: true });
     expect(capturado.updates).toHaveLength(1);
+  });
+});
+
+// GF17 (subtarefa 4) — ADITIVO: três rotas novas do ambiente de testes.
+// Controller delega ao serviço com (projeto, id); serviço proxia o motor e
+// mapeia motivos canônicos: 404 (funcionalidade_nao_encontrada/sem_ambiente),
+// 400 (flag_desligada, funcionalidade_nao_em_andamento, ambiente_ja_ativo,
+// limite_ambientes, sem_porta_livre, branch_nao_resolvivel) e 503
+// (motor_indisponivel). Rotas GF2/GF10 acima permanecem intactas.
+describe('GerenteAgentesController/Service — ambiente de testes sob demanda (GF17)', () => {
+  const projeto = { id: 640, slug: 'gerenteagentes' } as never;
+
+  function controller(service: Record<string, unknown>) {
+    return new GerenteAgentesController(service as never, {} as never, {} as never, {} as never);
+  }
+
+  function montarServicoComMotor(resposta: { ok: boolean; status: number; body?: string } | (() => never)) {
+    const config = { get: (key: string) => (key === 'MOTOR_VERSION' ? 'v3' : undefined) } as never;
+    const service = new GerenteAgentesService(
+      { obter: async () => ({}) } as never,
+      {} as never,
+      {} as never,
+      config,
+    );
+    const chamadas: Array<{ method: string; path: string }> = [];
+    const motorRequest = vi.fn(async (method: string, path: string) => {
+      if (typeof resposta === 'function') resposta();
+      chamadas.push({ method, path });
+      return resposta as { ok: boolean; status: number; body?: string };
+    });
+    (service as unknown as { motorRequest: unknown }).motorRequest = motorRequest;
+    return { service, chamadas, motorRequest };
+  }
+
+  // ---- controller → serviço (delegação das três rotas) ----
+
+  it('POST funcionalidades/:id/ambiente delega subida com (projeto, id) e devolve o payload', async () => {
+    const subirAmbienteFuncionalidade = vi.fn().mockResolvedValue({ ok: true, status: 'subindo', composeProject: 'biblioteca-test-gf17' });
+    const instance = controller({ subirAmbienteFuncionalidade });
+
+    const resultado = await instance.subirAmbienteFuncionalidade(projeto, 7);
+
+    expect(subirAmbienteFuncionalidade).toHaveBeenCalledWith(projeto, 7);
+    expect(resultado).toMatchObject({ ok: true, status: 'subindo' });
+  });
+
+  it('GET funcionalidades/:id/ambiente delega status consolidado (inclusive status null)', async () => {
+    const statusAmbienteFuncionalidade = vi.fn().mockResolvedValue({ ok: true, status: null, url: null });
+    const instance = controller({ statusAmbienteFuncionalidade });
+
+    const resultado = await instance.statusAmbienteFuncionalidade(projeto, 7);
+
+    expect(statusAmbienteFuncionalidade).toHaveBeenCalledWith(projeto, 7);
+    expect(resultado).toEqual({ ok: true, status: null, url: null });
+  });
+
+  it('DELETE funcionalidades/:id/ambiente delega derrubada', async () => {
+    const derrubarAmbienteFuncionalidade = vi.fn().mockResolvedValue({ ok: true, status: 'derrubando' });
+    const instance = controller({ derrubarAmbienteFuncionalidade });
+
+    const resultado = await instance.derrubarAmbienteFuncionalidade(projeto, 7);
+
+    expect(derrubarAmbienteFuncionalidade).toHaveBeenCalledWith(projeto, 7);
+    expect(resultado).toMatchObject({ ok: true, status: 'derrubando' });
+  });
+
+  // ---- serviço → motor (proxy + mapeamento de motivos canônicos) ----
+
+  it('subida 200: chama POST /api/motor/funcionalidade/7/ambiente e passa o corpo', async () => {
+    const { service, chamadas } = montarServicoComMotor({
+      ok: true,
+      status: 200,
+      body: JSON.stringify({ ok: true, status: 'subindo', portaFront: 3201 }),
+    });
+
+    const resultado = await service.subirAmbienteFuncionalidade(projeto, 7);
+
+    expect(chamadas).toEqual([{ method: 'POST', path: '/api/motor/funcionalidade/7/ambiente' }]);
+    expect(resultado).toMatchObject({ ok: true, status: 'subindo', portaFront: 3201 });
+  });
+
+  it('GET consolidado: progresso de "subindo" do motor passa sem reescrita', async () => {
+    const { service } = montarServicoComMotor({
+      ok: true,
+      status: 200,
+      body: JSON.stringify({ ok: true, status: 'subindo', url: null, progresso: { state: 'active' }, reconciliado: false }),
+    });
+
+    const resultado = await service.statusAmbienteFuncionalidade(projeto, 7);
+
+    expect(resultado).toMatchObject({ status: 'subindo', url: null, progresso: { state: 'active' } });
+  });
+
+  it.each(['flag_desligada', 'funcionalidade_nao_em_andamento', 'ambiente_ja_ativo', 'limite_ambientes', 'sem_porta_livre'] as const)(
+    'recusa canônica 400 %s preservada na mensagem',
+    async (motivo) => {
+      const { service } = montarServicoComMotor({
+        ok: false,
+        status: 400,
+        body: JSON.stringify({ ok: false, motivo }),
+      });
+
+      await expect(service.subirAmbienteFuncionalidade(projeto, 7)).rejects.toThrow(BadRequestException);
+      await expect(
+        montarServicoComMotor({ ok: false, status: 400, body: JSON.stringify({ ok: false, motivo }) })
+          .service.subirAmbienteFuncionalidade(projeto, 7),
+      ).rejects.toThrow(motivo);
+    },
+  );
+
+  it('funcionalidade inexistente → 404 com motivo funcionalidade_nao_encontrada', async () => {
+    const { service } = montarServicoComMotor({
+      ok: false,
+      status: 404,
+      body: JSON.stringify({ ok: false, motivo: 'funcionalidade_nao_encontrada' }),
+    });
+
+    await expect(service.subirAmbienteFuncionalidade(projeto, 999)).rejects.toThrow(NotFoundException);
+    await expect(service.subirAmbienteFuncionalidade(projeto, 999)).rejects.toThrow('funcionalidade_nao_encontrada');
+  });
+
+  it('DELETE sem ambiente → 404 sem_ambiente (motivo do motor, mesmo com HTTP 400)', async () => {
+    const { service } = montarServicoComMotor({
+      ok: false,
+      status: 400,
+      body: JSON.stringify({ ok: false, motivo: 'sem_ambiente' }),
+    });
+
+    await expect(service.derrubarAmbienteFuncionalidade(projeto, 7)).rejects.toThrow(NotFoundException);
+    await expect(service.derrubarAmbienteFuncionalidade(projeto, 7)).rejects.toThrow('sem_ambiente');
+  });
+
+  it('detalhe do motor acompanha o motivo canônico', async () => {
+    const { service } = montarServicoComMotor({
+      ok: false,
+      status: 400,
+      body: JSON.stringify({ ok: false, motivo: 'ambiente_ja_ativo', detalhe: 'status atual: ativo' }),
+    });
+
+    await expect(service.subirAmbienteFuncionalidade(projeto, 7)).rejects.toThrow(/ambiente_ja_ativo — status atual: ativo/);
+  });
+
+  it('motor inacessível → 503 motor_indisponivel (nunca 400/500 cru)', async () => {
+    const { service } = montarServicoComMotor(() => {
+      throw new Error('ECONNREFUSED 127.0.0.1:3010');
+    });
+
+    await expect(service.subirAmbienteFuncionalidade(projeto, 7)).rejects.toThrow(ServiceUnavailableException);
+    await expect(service.subirAmbienteFuncionalidade(projeto, 7)).rejects.toThrow(/motor_indisponivel/);
+  });
+
+  it('corpo inválido do motor não quebra o proxy (vazio → motivo por status)', async () => {
+    const { service } = montarServicoComMotor({ ok: false, status: 500, body: '<html>boom</html>' });
+
+    await expect(service.subirAmbienteFuncionalidade(projeto, 7)).rejects.toThrow('motor_500');
   });
 });
