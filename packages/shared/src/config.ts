@@ -29,6 +29,36 @@ export type GeradorSistemaAppConfig = z.infer<
  * gerado pelo schema do projeto. Nunca inventar campo inexistente
  * (validado contra o schema no salvamento — PoC §7.4).
  */
+/**
+ * Configuração de coluna avulsa da grid (subtask 1774 — visibilidade de
+ * setup bloqueado). Por ora só o tipo `badge`: Chip MUI com cor por valor,
+ * tooltip opcional vindo de outra coluna da linha e link de ação que dispara
+ * `bg:navigate` quando `idFrom` resolve um identificador na linha
+ * (caminho pontuado, ex.: `setupEvidence.blocked.tarefaId`).
+ */
+export const gridColumnOverrideConfigSchema = z
+  .object({
+    type: z.literal("badge"),
+    /** Cor do Chip por valor da coluna (fallback: "default"). */
+    colors: z.record(z.string().min(1), z.string().min(1)).optional(),
+    /** Coluna da linha cujo valor vira tooltip do badge (se não vazio). */
+    tooltipFrom: z.string().min(1).optional(),
+    link: z
+      .object({
+        label: z.string().min(1).optional(),
+        path: z.string().min(1),
+        /** Caminho pontuado na linha que resolve o tarefaId do destino. */
+        idFrom: z.string().min(1),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+
+export type GridColumnOverrideConfig = z.infer<
+  typeof gridColumnOverrideConfigSchema
+>
+
 export const cadastroOverridesConfigSchema = z
   .object({
     fields: z.array(dynamicFieldConfigSchema).optional(),
@@ -37,6 +67,10 @@ export const cadastroOverridesConfigSchema = z
     columnLabels: z.record(z.string().min(1), z.string().min(1)).optional(),
     columns: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
     newLabel: z.string().min(1).optional(),
+    /** Renderização por coluna da grid (chave = nome do campo). */
+    gridColumns: z
+      .record(z.string().min(1), gridColumnOverrideConfigSchema)
+      .optional(),
   })
   .strict()
 

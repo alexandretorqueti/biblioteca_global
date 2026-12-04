@@ -877,9 +877,15 @@ export class MySqlDevelopmentExecutionRepository {
   }
 
   async recordWorkspace(subtaskId: number, workspacePath: string, branchName: string, baseCommit: string): Promise<void> {
+    // A base registrada na primeira preparação é o marco da faixa de integração
+    // (base..tip). Reuso de worktree (attempt 2+ depois de requeue) não pode
+    // movê-la: o HEAD atual da branch pode ser um commit da própria entrega
+    // ainda não integrado, e gravá-lo como base enxuga a faixa ao tip, que então
+    // conflita modify/delete no cherry-pick da verificação (b3649, família b3633).
     await this.pool.query(
       `UPDATE subtarefas
-          SET workspace_path = ?, workspace_branch = ?, workspace_base_commit = ?,
+          SET workspace_path = ?, workspace_branch = ?,
+              workspace_base_commit = COALESCE(workspace_base_commit, ?),
               workspace_status = 'active', workspace_created_at = COALESCE(workspace_created_at, NOW()), updated_at = NOW()
         WHERE id = ? AND status = 'running'`,
       [workspacePath, branchName, baseCommit, subtaskId],
@@ -1888,7 +1894,50 @@ export class MySqlDevelopmentExecutionRepository {
    * a retomada delas é temporal (OrphanCapacityQueueReconciler), não por
    * liberação de vaga.
    */
-  private async wakeCapacityWaiters(connection: PoolConnection, source: QueueMessage): Promise<void> {
+  /**
+   * Libera o lease de desenvolvimento de uma sessão encerrada e reacorda os
+   * waiters de capacidade (incidente 2026-12-04, família tasks 1200-1202).
+   *
+   * Quando um worker morre ou o protocolo de conclusão se esgota, o
+   * reconciliador fechava sessão/contexto mas NÃO deletava a linha em
+   * `motor_active_executions` nem emitia wake — os waiters de
+   * `provider_limit`/`global_limit`/`project_limit` ficavam sem evento de
+   * liberação e a fila parava (starvation por gatilho de borda perdido).
+   *
+   * Idempotente: sem lease (caminho canônico de conclusão já deletou), não
+   * apaga nada e não wake — evita duplicar comandos no outbox.
+   */
+  async releaseDevelopmentLeaseAndWake(subtaskId: number): Promise<{ deleted: number; woken: number }> {
+    if (!Number.isInteger(subtaskId) || subtaskId <= 0) return { deleted: 0, woken: 0 }
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [deleted] = await connection.query<ResultSetHeader>(
+        `DELETE FROM motor_active_executions
+          WHERE subtarefa_id = ? AND phase = 'development'`,
+        [subtaskId],
+      )
+      if (!deleted.affectedRows) {
+        await connection.rollback()
+        return { deleted: 0, woken: 0 }
+      }
+      const woken = await this.wakeCapacityWaiters(connection, {
+        messageId: `lease-release-${subtaskId}-${Date.now()}`,
+      })
+      await connection.commit()
+      return { deleted: deleted.affectedRows, woken }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
+  private async wakeCapacityWaiters(
+    connection: PoolConnection,
+    source: { messageId: string },
+  ): Promise<number> {
     const [rows] = await connection.query<Array<RowDataPacket & { tarefa_id: number; task_id: string }>>(
       `SELECT q.tarefa_id, COALESCE(t.external_id, CAST(t.id AS CHAR)) AS task_id
          FROM motor_execution_wait_queue q
@@ -1951,6 +2000,7 @@ export class MySqlDevelopmentExecutionRepository {
         [row.tarefa_id],
       )
     }
+    return rows.length
   }
 
   private async insertOutbox(connection: PoolConnection, message: QueueMessage): Promise<void> {

@@ -68,26 +68,137 @@ wait_http_200() {
 }
 
 materialize_host_node_modules() {
-  # Incidente 2026-12-03: um npm ci interrompido esvaziou o node_modules do
-  # checkout do host (06:11 UTC). O entrypoint da API roda 'npm run db:migrate'
-  # em modo bind-mount e ficou sem drizzle-kit -> crash loop do container novo.
-  # Quando o diretório está ausente/vazio, materializa /app/node_modules da
-  # imagem da nova stack usando o mesmo padrão do dist do motor
-  # (docker create + docker cp | tar --no-same-owner -xf -). Preservando o
-  # conteúdo existente quando saudável, o script não sobrescreve nada.
-  local image="$1" target="$2" n
-  if [ -d node_modules ] && [ -n "$(ls -A node_modules 2>/dev/null)" ]; then
-    n=$(find node_modules -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
-    echo "[deploy-blue-green] node_modules do host ja presente ($n itens); preservando"
+  # Incidente 2026-12-03 (06:11 UTC): um npm ci interrompido esvaziou os
+  # node_modules do checkout do host. O entrypoint da API roda
+  # 'npm run db:migrate' em modo bind-mount e ficou sem drizzle-kit.
+  # Regressão do batch deploy-651691b3: a 1ª versão desta função checava só o
+  # node_modules da RAIZ. A raiz estava saudável, mas
+  # projects/gerenteagentes/motor-v3/node_modules tinha apenas restos de
+  # build (.vite/.vite-temp) sem nenhum pacote -> o bind-mount subiu sem
+  # 'amqplib' e a API nova entrou em crash loop.
+  # Agora: descobre TODOS os node_modules da imagem (raiz + workspaces npm),
+  # considera saudável apenas diretório com o marcador de instalação completa
+  # do npm (.package-lock.json) e materializa cada um dos demais a partir da
+  # imagem, no mesmo padrão do dist (docker create + docker cp |
+  # tar --no-same-owner -xf -). Conteúdo saudável é sempre preservado.
+  # Batch deploy-83092a9a (2026-12-03, tarefa 1198): o host tinha resíduos de
+  # 20/11 em projects/{isa,alpha}-chat, projects/chat-universal e packages/ui —
+  # node_modules de PROPRIEDADE root (npm rodado dentro de container via
+  # bind-mount) SEM o marcador .package-lock.json. O 'tar -xf' direto sobre
+  # esses resíduos falhou com "Arquivo existe"/"Operação não permitida" e, sob
+  # 'set -e', abortou o blue-green inteiro. A extração agora vai para um
+  # staging IRMÃO do alvo e é promovida por rename(2): exige escrita apenas no
+  # diretório PAI do alvo, nunca no alvo. Diretórios essenciais ao boot da API
+  # em bind-mount (raiz e motor-v3) são fatais quando intraduzíveis; os demais
+  # emitem ALERTA e seguem.
+  local image="$1" target="$2" dirs_override="${3:-}"
+  local dirs rel n critical nm_container="biblioteca-global-node-modules-$$"
+
+  # materialize_one <rel> <1-se-essencial>: extrai /app/<rel> da imagem para
+  # <rel> no host com troca atômica resiliente a resíduos de outro dono.
+  materialize_one() {
+    local rel="$1" critical="$2" parent staged old stale
+    parent=$(dirname "$rel")
+    mkdir -p "$parent" 2>/dev/null || true
+    staged="$parent/.nm-staging.$$"
+    old="$parent/.nm-old.$$"
+    rm -rf "$staged" 2>/dev/null || true
+    if ! mkdir -p "$staged" 2>/dev/null; then
+      if [ "$critical" = "1" ]; then
+        echo "[deploy-blue-green] FATAL: sem acesso para criar staging de $rel" >&2
+        return 1
+      fi
+      echo "[deploy-blue-green] ALERTA NM: sem acesso para criar staging de $rel; host mantido como esta" >&2
+      return 0
+    fi
+    if ! docker cp "$nm_container:/app/$rel/." - \
+      | tar --no-same-owner -xf - -C "$staged" 2>/dev/null; then
+      rm -rf "$staged" 2>/dev/null || true
+      if [ "$critical" = "1" ]; then
+        echo "[deploy-blue-green] FATAL: nao foi possivel extrair $rel da imagem" >&2
+        return 1
+      fi
+      echo "[deploy-blue-green] ALERTA NM: falha ao extrair $rel da imagem; host mantido como esta" >&2
+      return 0
+    fi
+    if [ -z "$(ls -A "$staged" 2>/dev/null)" ]; then
+      rm -rf "$staged" 2>/dev/null || true
+      if [ "$critical" = "1" ]; then
+        echo "[deploy-blue-green] FATAL: $rel esta vazio dentro da imagem" >&2
+        return 1
+      fi
+      echo "[deploy-blue-green] ALERTA NM: $rel vazio na imagem; host mantido como esta" >&2
+      return 0
+    fi
+    rm -rf "$rel" 2>/dev/null || true
+    if [ -e "$rel" ]; then
+      # Destino inamovivel por delete (resíduo de outro dono): troca atômica.
+      rm -rf "$old" 2>/dev/null || true
+      if ! mv -T "$rel" "$old" 2>/dev/null; then
+        rm -rf "$staged" 2>/dev/null || true
+        if [ "$critical" = "1" ]; then
+          echo "[deploy-blue-green] FATAL: destino $rel nao removivel nem movivel (residuo de outro usuario)" >&2
+          return 1
+        fi
+        echo "[deploy-blue-green] ALERTA NM: destino $rel intocavel (residuo de outro usuario); host mantido" >&2
+        return 0
+      fi
+    else
+      old=""
+    fi
+    if ! mv -T "$staged" "$rel" 2>/dev/null; then
+      if [ -n "$old" ]; then mv -T "$old" "$rel" 2>/dev/null || true; fi
+      rm -rf "$staged" 2>/dev/null || true
+      if [ "$critical" = "1" ]; then
+        echo "[deploy-blue-green] FATAL: nao foi possivel promover o staging para $rel" >&2
+        return 1
+      fi
+      echo "[deploy-blue-green] ALERTA NM: nao foi possivel promover o staging para $rel; host mantido" >&2
+      return 0
+    fi
+    echo "[deploy-blue-green] node_modules do host materializado a partir da imagem $target ($rel)"
+    if [ ! -f "$rel/.package-lock.json" ]; then
+      echo "[deploy-blue-green] ALERTA NM: $rel materializado SEM marcador .package-lock.json" >&2
+    fi
+    if [ -n "$old" ]; then
+      rm -rf "$old" 2>/dev/null \
+        || echo "[deploy-blue-green] ALERTA NM: $old nao removivel (limpeza manual com root)" >&2
+    fi
+    # Varre staging/old de execuções interrompidas (best-effort; nunca o atual).
+    for stale in "$parent"/.nm-staging.* "$parent"/.nm-old.*; do
+      [ -e "$stale" ] || continue
+      case "$stale" in
+        "$staged"|"$old") continue ;;
+      esac
+      rm -rf "$stale" 2>/dev/null || true
+    done
     return 0
+  }
+
+  dirs=$(docker run --rm --entrypoint sh "$image" -lc \
+    "find /app -maxdepth 5 -type d -name node_modules -not -path '*/node_modules/*' | sed 's#^/app/##'" 2>/dev/null || true)
+  if [ -n "$dirs_override" ]; then
+    dirs="$dirs_override"
   fi
-  local nm_container="biblioteca-global-node-modules-$$"
+  if [ -z "$dirs" ]; then
+    # Descoberta indisponível: mantém o comportamento mínimo histórico (raiz).
+    dirs="node_modules"
+  fi
   docker create --name "$nm_container" "$image" >/dev/null
-  mkdir -p node_modules
-  docker cp "$nm_container:/app/node_modules/." - \
-    | tar --no-same-owner -xf - -C node_modules
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    critical=0
+    case "$rel" in
+      node_modules|projects/gerenteagentes/motor-v3/node_modules) critical=1 ;;
+    esac
+    if [ -f "$rel/.package-lock.json" ]; then
+      n=$(find "$rel" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+      echo "[deploy-blue-green] node_modules do host ja presente ($rel: $n itens); preservando"
+      continue
+    fi
+    materialize_one "$rel" "$critical" || { docker rm "$nm_container" >/dev/null 2>&1 || true; return 1; }
+  done <<< "$dirs"
   docker rm "$nm_container" >/dev/null
-  echo "[deploy-blue-green] node_modules do host materializado a partir da imagem $target"
 }
 
 materialize_motor_v3_node_modules() {
@@ -99,21 +210,53 @@ materialize_motor_v3_node_modules() {
   # entrypoint derruba a API e o slot novo entra em crash loop -> o blue-green
   # marca o lote como falho sem reparar o host. Quando ausente/vazio,
   # materializa /app/projects/gerenteagentes/motor-v3/node_modules da imagem da
-  # nova stack usando o mesmo padrão da raiz. Conteúdo saudável é preservado.
-  local image="$1" target="$2" n
+  # nova stack. Conteúdo saudável é preservado.
+  # Batch deploy-83092a9a (2026-12-03): o critério era 'ls -A' (qualquer resto
+  # contava como saudável — .vite sozinho passava). Agora usa o marcador npm
+  # (.package-lock.json) e a mesma troca atômica por staging irmão, resistente
+  # a resíduos de outro dono como os que abortaram este lote.
+  local image="$1" target="$2" n old staged rc
   local dir="projects/gerenteagentes/motor-v3/node_modules"
-  if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+  if [ -f "$dir/.package-lock.json" ]; then
     n=$(find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
     echo "[deploy-blue-green] motor-v3 node_modules do host ja presente ($n itens); preservando"
     return 0
   fi
   local nm_container="biblioteca-global-motor-v3-node-modules-$$"
   docker create --name "$nm_container" "$image" >/dev/null
-  mkdir -p "$dir"
-  docker cp "$nm_container:/app/projects/gerenteagentes/motor-v3/node_modules/." - \
-    | tar --no-same-owner -xf - -C "$dir"
+  staged="$(dirname "$dir")/.nm-motor-staging.$$"
+  old="$(dirname "$dir")/.nm-motor-old.$$"
+  rm -rf "$staged" 2>/dev/null || true
+  mkdir -p "$(dirname "$dir")" "$staged" 2>/dev/null || { docker rm "$nm_container" >/dev/null 2>&1 || true; echo "[deploy-blue-green] FATAL: sem acesso ao staging de motor-v3" >&2; return 1; }
+  rc=0
+  if docker cp "$nm_container:/app/projects/gerenteagentes/motor-v3/node_modules/." - \
+    | tar --no-same-owner -xf - -C "$staged" 2>/dev/null \
+    && [ -n "$(ls -A "$staged" 2>/dev/null)" ]; then
+    rm -rf "$dir" 2>/dev/null || true
+    if [ -e "$dir" ]; then
+      rm -rf "$old" 2>/dev/null || true
+      if mv -T "$dir" "$old" 2>/dev/null; then
+        mv -T "$staged" "$dir" 2>/dev/null || { rc=1; mv -T "$old" "$dir" 2>/dev/null || true; }
+      else
+        rc=1
+      fi
+      [ -e "$old" ] && rm -rf "$old" 2>/dev/null || true
+    else
+      mv -T "$staged" "$dir" 2>/dev/null || rc=1
+    fi
+  else
+    rc=1
+  fi
+  rm -rf "$staged" 2>/dev/null || true
   docker rm "$nm_container" >/dev/null
+  if [ "$rc" != "0" ]; then
+    echo "[deploy-blue-green] FATAL: nao foi possivel materializar motor-v3 node_modules no host" >&2
+    return 1
+  fi
   echo "[deploy-blue-green] motor-v3 node_modules do host materializado a partir da imagem $target"
+  if [ ! -f "$dir/.package-lock.json" ]; then
+    echo "[deploy-blue-green] ALERTA: motor-v3 materializado SEM marcador .package-lock.json" >&2
+  fi
 }
 
 slot_values() {

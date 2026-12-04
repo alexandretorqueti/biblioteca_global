@@ -83,6 +83,21 @@ describe('deriveSetupGateHold — sub-motivos canônicos', () => {
     expect(hold.error).toBeNull()
   })
 
+  it("setup_status='blocked' → setup_bloqueado com motivo do bloqueio (prioridade sobre geração falha)", () => {
+    const hold = deriveSetupGateHold(facts({
+      setupStatus: 'blocked',
+      setupError: 'Bloqueio 3631 (subtask_terminal_failure) na missão setup-marketingglobal (tarefa 1181)',
+      lastGenerationStatus: 'failed',
+      lastGenerationError: 'erro residual de geração anterior',
+    }))
+    expect(hold.state).toBe('setup_bloqueado')
+    expect(hold.error).toBe('Bloqueio 3631 (subtask_terminal_failure) na missão setup-marketingglobal (tarefa 1181)')
+    expect(hold.detail).toContain('BLOQUEADO')
+    expect(hold.detail).toContain('intervenção humana')
+    expect(hold.detail).toContain('Bloqueio 3631')
+    expect(hold.detail).not.toContain('re-disparo automático: tentativa')
+  })
+
   it("setup_status queued/running/pending sem falha → setup_em_andamento", () => {
     for (const setupStatus of ['queued', 'running', 'pending']) {
       const hold = deriveSetupGateHold(facts({ setupStatus, setupError: null, lastGenerationStatus: null }))
@@ -143,6 +158,44 @@ describe('handleSetupGateRecovery — re-disparo idempotente (B.4)', () => {
     expect(result.redispatched).toBe(false)
     expect(result.redispatchSkippedReason).toBe('setup_active')
     expect(calls.some(call => call.sql.includes('INSERT INTO motor_outbox'))).toBe(false)
+  })
+
+  it("blocked com bloqueio aberto → NUNCA re-dispara (UPDATE blocked->queued jamais emitido)", async () => {
+    const { pool, calls } = fakePool()
+    const holdFacts = facts({
+      setupStatus: 'blocked',
+      setupError: 'Bloqueio 3631 em aberto na missão setup-marketingglobal',
+      lastGenerationStatus: 'completed',
+      lastGenerationError: null,
+    })
+    const result = await handleSetupGateRecovery(pool as unknown as Pool, {
+      ...baseInput, facts: holdFacts, hold: deriveSetupGateHold(holdFacts),
+      config: { alertAfterMinutes: 999 },
+    })
+
+    expect(result.redispatched).toBe(false)
+    expect(result.redispatchSkippedReason).toBe('setup_active')
+    // Guarda anti-re-disparo: nenhuma escrita 'SET setup_status = queued' é
+    // quer emitida neste processo (com bloqueio aberto o UPDATE seria no-op
+    // por WHERE — camada extra de defesa).
+    expect(calls.some(call => call.sql.includes("SET setup_status = 'queued'"))).toBe(false)
+    expect(calls.some(call => call.sql.includes('INSERT INTO motor_outbox'))).toBe(false)
+  })
+
+  it('guarda anti-re-disparo no SQL: UPDATE de re-disparo recusa blocked no WHERE (no-op com bloqueio aberto)', async () => {
+    const { pool, calls } = fakePool()
+    // Estado lido 'failed' (caminho normal de re-disparo): a sentinela é o
+    // WHERE — se a corrida trocar para 'blocked' entre a leitura e o UPDATE,
+    // o affectedRows vem 0 e o blocked nunca vira queued.
+    const result = await handleSetupGateRecovery(pool as unknown as Pool, {
+      ...baseInput, facts: facts(), hold: deriveSetupGateHold(facts()),
+      config: { alertAfterMinutes: 999 },
+    })
+
+    expect(result.redispatched).toBe(true)
+    const update = calls.find(call => call.sql.includes('setup_redispatch_count = setup_redispatch_count + 1'))
+    expect(update).toBeDefined()
+    expect(update!.sql).toMatch(/setup_status NOT IN \([^)]*'blocked'[^)]*\)/)
   })
 
   it('teto de tentativas atingido → permanece em espera sem re-disparo (alerta humano)', async () => {
@@ -221,6 +274,28 @@ describe('handleSetupGateRecovery — alerta único por janela (A.3)', () => {
     expect(String(chat!.params[1])).toContain('Setup reprovado na reconciliação de conclusão')
   })
 
+  it('espera persistente em setup_bloqueado → alerta no chat com motivo e ação humana (sem re-disparo)', async () => {
+    const { pool, calls } = fakePool({ waitSince: new Date('2026-12-03T13:00:00Z') })
+    const holdFacts = facts({ setupStatus: 'blocked', setupError: 'Bloqueio 3631 (subtask_terminal_failure) na missão setup-marketingglobal' })
+    const result = await handleSetupGateRecovery(pool as unknown as Pool, {
+      ...baseInput, facts: holdFacts, hold: deriveSetupGateHold(holdFacts),
+      config: { now: () => new Date('2026-12-03T18:00:00Z'), alertAfterMinutes: 30, alertWindowMinutes: 60 },
+    })
+
+    expect(result.redispatched).toBe(false)
+    expect(result.redispatchSkippedReason).toBe('setup_active')
+    expect(result.alerted).toBe(true)
+    const chat = calls.filter(call => call.sql.includes('INSERT INTO tarefa_chats'))
+      .find(call => String(call.params[1]).includes('setup-gate-alert'))
+    expect(chat).toBeDefined()
+    expect(String(chat!.params[1])).toContain('BLOQUEADA')
+    expect(String(chat!.params[1])).toContain('Bloqueio 3631 (subtask_terminal_failure) na missão setup-marketingglobal')
+    expect(String(chat!.params[1])).toContain('Mapa de agentes')
+    expect(String(chat!.params[1])).toContain('acompanhe em Projetos')
+    // O alerta de bloqueio não deve sugerir re-disparo/refazer setup manual.
+    expect(String(chat!.params[1])).not.toContain('Iniciar desenvolvimento')
+  })
+
   it('janela de dedupe: alerta recente no projeto → não repete (sem spam)', async () => {
     const { pool, calls } = fakePool({ waitSince: waitedSince, alertAffected: 0 })
     const result = await handleSetupGateRecovery(pool as unknown as Pool, {
@@ -255,6 +330,22 @@ describe('buildSetupGateAlertText — conteúdo legível', () => {
     expect(text).toContain('Setup do projeto FALHOU')
     expect(text).toContain('artefato ausente')
     expect(text).toContain('Projetos → Iniciar desenvolvimento')
+    expect(text).toContain(marker)
+  })
+
+  it('setup_bloqueado → cabeçalho de bloqueio, motivo e ação no Mapa de agentes', () => {
+    const marker = setupGateAlertMarker(12, 'setup_bloqueado', 498_000)
+    const text = buildSetupGateAlertText({
+      taskExternalId: 'task-p2-1198', slug: 'marketingglobal', projectId: 12,
+      state: 'setup_bloqueado', error: 'Bloqueio 3631 em aberto na missão setup-marketingglobal (tarefa 1181)',
+      waitSince: new Date('2026-12-03T13:00:00Z').toISOString(),
+      redispatched: false, redispatchCount: 0, maxAttempts: 3, marker,
+    })
+    expect(text).toContain('Missão de setup BLOQUEADA')
+    expect(text).toContain('Bloqueio 3631 em aberto na missão setup-marketingglobal (tarefa 1181)')
+    expect(text).toContain('resolva o bloqueio da missão de setup no Mapa de agentes')
+    expect(text).toContain('acompanhe em Projetos')
+    expect(text).not.toContain('Iniciar desenvolvimento')
     expect(text).toContain(marker)
   })
 

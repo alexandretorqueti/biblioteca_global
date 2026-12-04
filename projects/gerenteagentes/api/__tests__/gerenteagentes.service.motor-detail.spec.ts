@@ -38,6 +38,7 @@ const STATUS_DEPENDE = [
 function novoService(
   tarefaRow?: Record<string, unknown>,
   ligacoesDependencia: Array<{ dependeDeTarefaId: number }> = [],
+  bloqueiosBloco: Array<Record<string, unknown>> = [],
 ): GerenteAgentesService {
   let orderedSelects = 0;
   const task = { id: 1, externalId: 'task-1', titulo: 'Tarefa', ...(tarefaRow ?? {}) };
@@ -74,7 +75,14 @@ function novoService(
         then: (onfulfilled: (valor: unknown) => void) => void Promise.resolve(resultado).then(onfulfilled),
         toQuery: () => ({ sql: '', params: [] }),
         limit: () => Promise.resolve([task]),
-        orderBy: () => { const n = ++orderedSelects; return Promise.resolve(n === 1 ? subtaskRows : n === 2 ? blockRows : sessionRows); },
+        orderBy: () => {
+          // Ordem canônica dos selects com orderBy em `motorDetailTarefa`:
+          // 1=subtarefas, 2=bloqueios por subtarefa, 3=sessões,
+          // 4=bloqueios ATIVOS do BLOCO (GF12/ subtarefa 5 — só quando a
+          // tarefa tem funcionalidade_id; casos antigos nunca chegam aqui).
+          const n = ++orderedSelects;
+          return Promise.resolve(n === 1 ? subtaskRows : n === 2 ? blockRows : n === 3 ? sessionRows : bloqueiosBloco);
+        },
       };
     } }) }),
     execute: vi.fn(async () => [STATUS_DEPENDE, []]),
@@ -164,5 +172,42 @@ describe('GerenteAgentesService — motor-detail', () => {
     expect(detail.task).toMatchObject({ dependsOnTaskIds: [], dependencias: [] });
     expect(detail.task).toHaveProperty('dependsOnTaskIds');
     expect(detail.task).toHaveProperty('dependencias');
+  });
+
+  // GF12 (subtarefa 5): bloqueios ATIVOS do BLOCO (tarefa_id NULL) em campo
+  // SEPARADO no detalhe da tarefa — o payload legado de bloqueios por subtarefa
+  // (subtasks[].blockInfo / task.blockInfo) não muda.
+  it('expõe bloqueios_funcionalidade_ativos quando a tarefa tem funcionalidade_id (excerpt ≤ 500)', async () => {
+    const detalhe = await novoService(
+      { funcionalidadeId: 42 },
+      [],
+      [
+        { blockReason: 'feature_deploy_failed_code', blockedAt: '2026-12-04T10:00:00Z', blockExcerpt: 'Gate pre_deploy do commit composto falhou (exit=1)' },
+        { blockReason: 'feature_deploy_failed_infra', blockedAt: '2026-12-04T11:00:00Z', blockExcerpt: 'x'.repeat(600) },
+      ],
+    ).motorDetailTarefa({} as never, 1);
+    const payload = detalhe as unknown as Record<string, unknown>;
+
+    expect(payload.bloqueios_funcionalidade_ativos).toEqual([
+      { block_reason: 'feature_deploy_failed_code', blocked_at: '2026-12-04T10:00:00Z', block_excerpt: 'Gate pre_deploy do commit composto falhou (exit=1)' },
+      { block_reason: 'feature_deploy_failed_infra', blocked_at: '2026-12-04T11:00:00Z', block_excerpt: `${'x'.repeat(499)}…` },
+    ]);
+    // Render legado intacto: o map por subtarefa continua vindo só dos
+    // bloqueios com subtarefa_id (2º select ordenado).
+    const subtasksLegado = (detalhe as unknown as { subtasks?: Array<Record<string, unknown>> }).subtasks;
+    expect(subtasksLegado?.[0]).toMatchObject({ id: 10, blockInfo: { reason: 'Dependência indisponível' } });
+  });
+
+  it('não inclui bloqueios_funcionalidade_ativos quando a tarefa não tem funcionalidade_id', async () => {
+    const detalhe = await novoService(
+      undefined,
+      [],
+      [{ blockReason: 'feature_deploy_failed_code', blockedAt: '2026-12-04T10:00:00Z', blockExcerpt: 'não deve ser lido' }],
+    ).motorDetailTarefa({} as never, 1);
+
+    expect(detalhe).not.toHaveProperty('bloqueios_funcionalidade_ativos');
+    // Payload legado inalterado (mesmos selects de antes).
+    const subtasksSemVinculo = (detalhe as unknown as { subtasks?: Array<Record<string, unknown>> }).subtasks;
+    expect(subtasksSemVinculo?.[0]).toMatchObject({ id: 10, blockInfo: { reason: 'Dependência indisponível' } });
   });
 });

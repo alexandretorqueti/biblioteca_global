@@ -1808,3 +1808,69 @@ describe("tela Tarefas externa do gerenteagentes (st-9)", () => {
     expect(result.success).toBe(true)
   })
 })
+
+// Subtask 1774 — overrides.gridColumns (badge de setup_status na grid).
+describe("cadastroOverridesConfigSchema.gridColumns", () => {
+  const telaComGridColumns = (gridColumns: unknown) => ({
+    kind: "cadastro",
+    resource: "projetos_captados",
+    overrides: { gridColumns },
+  })
+
+  it("aceita badge com colors, tooltipFrom e link (path + idFrom pontuado)", () => {
+    const result = screenConfigSafeParse(
+      telaComGridColumns({
+        setupStatus: {
+          type: "badge",
+          colors: { blocked: "error", verified: "success" },
+          tooltipFrom: "setupError",
+          link: {
+            label: "Ver tarefa no mapa",
+            path: "mapa-agentes",
+            idFrom: "setupEvidence.blocked.tarefaId",
+          },
+        },
+      }),
+    )
+    expect(result.success).toBe(true)
+  })
+
+  it("aceita badge mínimo (só type)", () => {
+    expect(
+      screenConfigSafeParse(telaComGridColumns({ setupStatus: { type: "badge" } }))
+        .success,
+    ).toBe(true)
+  })
+
+  it("rejeita tipo diferente de badge (chave aditiva é específica)", () => {
+    expect(
+      screenConfigSafeParse(
+        telaComGridColumns({ setupStatus: { type: "text" } }),
+      ).success,
+    ).toBe(false)
+  })
+
+  it("rejeita link sem path (strict no objeto de link)", () => {
+    expect(
+      screenConfigSafeParse(
+        telaComGridColumns({
+          setupStatus: { type: "badge", link: { idFrom: "setupEvidence.blocked.tarefaId" } },
+        }),
+      ).success,
+    ).toBe(false)
+  })
+
+  it("rejeita chave desconhecida no override de coluna (strict)", () => {
+    expect(
+      screenConfigSafeParse(
+        telaComGridColumns({
+          setupStatus: { type: "badge", tamanho: 12 },
+        }),
+      ).success,
+    ).toBe(false)
+  })
+})
+
+function screenConfigSafeParse(screen: Record<string, unknown>) {
+  return cadastroScreenConfigSchema.safeParse(screen)
+}

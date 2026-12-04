@@ -104,6 +104,25 @@ const DEFAULT_SESSION_PAGE_SIZE = 50;
 const MAX_SESSION_PAGE_SIZE = 500;
 
 /**
+ * GF12 (subtarefa 5): resumo canônico de bloqueio ATIVO do BLOCO exposto à UI
+ * (listagem/get de funcionalidades e detalhe de tarefa). Shape fixo —
+ * `block_excerpt` nunca excede 500 caracteres.
+ */
+interface IBloqueioResumoBloco {
+  block_reason: string | null;
+  blocked_at: unknown;
+  block_excerpt: string | null;
+}
+
+function montarBloqueioResumoBloco(linha: Record<string, unknown>): IBloqueioResumoBloco {
+  return {
+    block_reason: linha.blockReason == null ? null : String(linha.blockReason),
+    blocked_at: linha.blockedAt ?? null,
+    block_excerpt: linha.blockExcerpt == null ? null : truncarTexto(String(linha.blockExcerpt), 500),
+  };
+}
+
+/**
  * Status "ativos" da geração macro para idempotência do start
  * (docs/PROPOSTA-GERACAO-MACRO-TAREFAS.md §2): enquanto houver geração nestes
  * estados, iniciarGeracaoProjeto não cria outra.
@@ -3712,6 +3731,33 @@ export class GerenteAgentesService {
         status: string; phase: string; comparisonStatus: string;
         regressions: number | string; preExisting: number | string; projectStatus: string | null; recoveryStatus: string | null;
       }>)[0];
+
+      // GF12 (subtarefa 5): bloqueios de BLOCO (tarefa_id NULL, funcionalidade_id
+      // da tarefa, resolved_at NULL) em campo SEPARADO — o mapa por subtarefa
+      // (`subtasks[].blockInfo`) e o `task.blockInfo` legado não mudam. Só existe
+      // quando a tarefa tem vínculo com funcionalidade; shape idêntico ao das
+      // listagens de funcionalidades (bloqueios_ativos).
+      const funcionalidadeIdDaTarefa =
+        tarefa.funcionalidadeId == null ? null : Number(tarefa.funcionalidadeId);
+      let bloqueiosFuncionalidadeAtivos: IBloqueioResumoBloco[] | undefined;
+      if (funcionalidadeIdDaTarefa != null && Number.isSafeInteger(funcionalidadeIdDaTarefa) && funcionalidadeIdDaTarefa > 0) {
+        const linhasBloco = await db
+          .select({
+            blockReason: bloqueios.blockReason,
+            blockedAt: bloqueios.blockedAt,
+            blockExcerpt: bloqueios.blockExcerpt,
+          })
+          .from(bloqueios)
+          .where(and(
+            eq(bloqueios.funcionalidadeId, funcionalidadeIdDaTarefa),
+            isNull(bloqueios.tarefaId),
+            isNull(bloqueios.resolvedAt),
+          ))
+          .orderBy(desc(bloqueios.blockedAt), desc(bloqueios.createdAt));
+        bloqueiosFuncionalidadeAtivos = (linhasBloco as Array<Record<string, unknown>>).map(
+          montarBloqueioResumoBloco,
+        );
+      }
       
       return { 
         motorId, 
@@ -3743,6 +3789,9 @@ export class GerenteAgentesService {
         },
         subtasks,
         currentSubTask,
+        ...(bloqueiosFuncionalidadeAtivos !== undefined
+          ? { bloqueios_funcionalidade_ativos: bloqueiosFuncionalidadeAtivos }
+          : {}),
         events: [], // Motor não tem eventos detalhados ainda
         errors: [],
         models: [],
@@ -5280,11 +5329,13 @@ export class GerenteAgentesService {
       condicoes.push(eq(funcionalidades.projectSlug, managedProject.slug));
     }
     const onde = condicoes.length > 0 ? and(...condicoes) : undefined;
-    return db
+    const linhas = (await db
       .select()
       .from(funcionalidades)
       .where(onde)
-      .orderBy(asc(funcionalidades.id));
+      .orderBy(asc(funcionalidades.id))) as Array<typeof funcionalidades.$inferSelect>;
+    // GF12 (subtarefa 5): cada item traz os bloqueios ativos do bloco.
+    return this.anexarBloqueiosAtivosDoBloco(db, linhas);
   }
 
   /** Obtém funcionalidade por id. Id inexistente → 404. */
@@ -5296,7 +5347,9 @@ export class GerenteAgentesService {
       .where(eq(funcionalidades.id, id))
       .limit(1);
     if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
-    return funcionalidade;
+    // GF12 (subtarefa 5): get inclui os bloqueios ativos do bloco.
+    const [comBloqueios] = await this.anexarBloqueiosAtivosDoBloco(db, [funcionalidade]);
+    return comBloqueios ?? funcionalidade;
   }
 
   /**
@@ -5430,7 +5483,10 @@ export class GerenteAgentesService {
     const novoValor = !funcionalidade.deployAutorizado;
 
     // Retenção do bloco na autorização (GF10): revogação nunca valida.
-    if (novoValor && (await this.motorFeaturesEnabled(db))) {
+    // GF12 (subtarefa 5): o mesmo estado da flag governa a resolução dos
+    // bloqueios do bloco após a autorização (ciclo fechado do §8.2.5).
+    const autorizacaoGovernada = novoValor && (await this.motorFeaturesEnabled(db));
+    if (autorizacaoGovernada) {
       const motivos = await this.avaliarPrecondicoesAutorizacaoBloco(db, funcionalidade);
       if (motivos.length > 0) {
         throw new BadRequestException(montarMensagemRecusaAutorizacao(motivos));
@@ -5452,7 +5508,103 @@ export class GerenteAgentesService {
       .from(funcionalidades)
       .where(eq(funcionalidades.id, id))
       .limit(1);
+
+    // GF12 (subtarefa 5, §8.2.5): ao RE-AUTORIZAR com MOTOR_FEATURES_ENABLED
+    // ligada (pré-condições GF10 já validadas acima — tarefa de correção aberta
+    // mantém o bloco incompleto e recusa 400 antes daqui), resolve os bloqueios
+    // ativos do BLOCO da funcionalidade (tarefa_id NULL). Revogação e flag
+    // desligada nunca resolvem nada (comportamento GF2/GF10 byte a byte, payload
+    // inalterado). Bloqueios vinculados a tarefa (tarefa_id NOT NULL) ficam de
+    // fora — esses pertencem a `desbloquearTarefa`.
+    if (autorizacaoGovernada) {
+      const bloqueiosResolvidos = await this.resolverBloqueiosAtivosDoBloco(db, id);
+      return { ...atualizada, bloqueios_resolvidos: bloqueiosResolvidos };
+    }
     return atualizada;
+  }
+
+  /**
+   * GF12 (subtarefa 5): `UPDATE bloqueios SET resolved_at=NOW() WHERE
+   * funcionalidade_id=? AND resolved_at IS NULL AND tarefa_id IS NULL` — devolve
+   * a contagem resolvida. SELECT no mesmo predicado antes do UPDATE (o UPDATE é
+   * idempotente); bloqueios de bloco têm tarefa_id NULL e não são enxergados por
+   * igualdade estrita em `desbloquearTarefa` — só esta re-autorização os resolve.
+   */
+  private async resolverBloqueiosAtivosDoBloco(db: any, funcionalidadeId: number): Promise<number> {
+    const ativos = await db
+      .select({ id: bloqueios.id })
+      .from(bloqueios)
+      .where(and(
+        eq(bloqueios.funcionalidadeId, funcionalidadeId),
+        isNull(bloqueios.tarefaId),
+        isNull(bloqueios.resolvedAt),
+      ));
+    const total = Array.isArray(ativos) ? ativos.length : 0;
+    if (total === 0) return 0;
+    await db
+      .update(bloqueios)
+      .set({ resolvedAt: new Date() })
+      .where(and(
+        eq(bloqueios.funcionalidadeId, funcionalidadeId),
+        isNull(bloqueios.tarefaId),
+        isNull(bloqueios.resolvedAt),
+      ));
+    return total;
+  }
+
+  /**
+   * GF12 (subtarefa 5): bloqueios ATIVOS do bloco (funcionalidade_id preenchido,
+   * tarefa_id NULL, resolved_at NULL) agrupados por funcionalidade, no shape do
+   * painel: `{ block_reason, blocked_at, block_excerpt (≤500) }`. Só leitura.
+   */
+  private async maparBloqueiosAtivosDoBloco(
+    db: any,
+    funcionalidadeIds: number[],
+  ): Promise<Map<number, IBloqueioResumoBloco[]>> {
+    const mapa = new Map<number, IBloqueioResumoBloco[]>();
+    const ids = [...new Set(funcionalidadeIds)].filter((n) => Number.isSafeInteger(n) && n > 0);
+    if (ids.length === 0) return mapa;
+    const linhas = await db
+      .select({
+        funcionalidadeId: bloqueios.funcionalidadeId,
+        blockReason: bloqueios.blockReason,
+        blockedAt: bloqueios.blockedAt,
+        blockExcerpt: bloqueios.blockExcerpt,
+      })
+      .from(bloqueios)
+      .where(and(
+        inArray(bloqueios.funcionalidadeId, ids),
+        isNull(bloqueios.tarefaId),
+        isNull(bloqueios.resolvedAt),
+      ))
+      .orderBy(desc(bloqueios.blockedAt), desc(bloqueios.createdAt));
+    for (const linha of linhas as Array<Record<string, unknown>>) {
+      const fid = Number(linha.funcionalidadeId);
+      if (!Number.isSafeInteger(fid) || fid <= 0) continue;
+      const lista = mapa.get(fid) ?? [];
+      lista.push(montarBloqueioResumoBloco(linha));
+      mapa.set(fid, lista);
+    }
+    return mapa;
+  }
+
+  /**
+   * GF12 (subtarefa 5): enriquece linhas de listagem/get de funcionalidades com
+   * `bloqueios_ativos` do bloco (array vazio quando não há bloqueio ativo —
+   * campo aditivo; os campos existentes do contrato não mudam).
+   */
+  private async anexarBloqueiosAtivosDoBloco<T extends { id: number | string }>(
+    db: any,
+    linhas: T[],
+  ): Promise<Array<T & { bloqueios_ativos: IBloqueioResumoBloco[] }>> {
+    const mapa = await this.maparBloqueiosAtivosDoBloco(
+      db,
+      linhas.map((linha) => Number(linha.id)),
+    );
+    return linhas.map((linha) => ({
+      ...linha,
+      bloqueios_ativos: mapa.get(Number(linha.id)) ?? [],
+    }));
   }
 
   /**

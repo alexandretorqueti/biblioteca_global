@@ -10,8 +10,10 @@
  * 2. recondução (batch já terminal) → no-op idempotente: não reverte, não
  *    duplica UPDATE nem TASK_DEPLOYED; vínculo já `concluida` (0 rows no guard
  *    `AND status='em_andamento'`) → nenhuma escrita extra;
- * 3. falha do batch → zero escrita em `funcionalidades`; `deploy_autorizado`,
- *    `sync_state`, `last_synced_base_sha` intocados; sem evento;
+ * 3. falha do lote AVULSO → zero escrita em `funcionalidades`; `deploy_autorizado`,
+ *    `sync_state`, `last_synced_base_sha` intocados; sem evento (falha de lote
+ *    VINCULADO passou a revogar/bloquear a funcionalidade com a GF12 — provada em
+ *    `deploy-repository-block-failure-gf12.test.ts`);
  * 4. lote sem vínculo (avulso/oportunista) → fluxo byte a byte, sem queries
  *    extras de bloco;
  * 5. mergeCommitSha: evidência do promote (`task_runtime_facts.merge_commit_sha`
@@ -246,8 +248,8 @@ describe('GF11 subtarefa 5 — completeBatch encerra o bloco atomicamente', () =
     expect(blockEvents(logSpy)[0].featureStatusUpdated).toBe(false)
   })
 
-  it('falha do batch: zero escrita em funcionalidades, deploy_autorizado intacto, sem TASK_DEPLOYED e sem evento', async () => {
-    const state = fakeState()
+  it('falha de lote AVULSO (sem vínculo): zero escrita em funcionalidades, deploy_autorizado intacto, sem TASK_DEPLOYED e sem evento (falha de lote vinculado é GF12 — ver deploy-repository-block-failure-gf12.test.ts)', async () => {
+    const state = fakeState({ requestRows: createRequestRows(false) })
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     const taskIds = await makeRepo(state).completeBatch(BATCH, false, 'script blue-green informou falha', sourceMessage())
     expect(taskIds).toEqual(['task-a', 'task-b'])

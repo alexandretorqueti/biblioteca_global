@@ -1,0 +1,34 @@
+-- GF12 (task-p2-1171): falha definitiva de deploy do bloco — o bloqueio passa a
+-- ser DA FUNCIONALIDADE, não de uma tarefa. Prepara a tabela `bloqueios`:
+-- Doc canônico: docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md §8.2 e §9 GF12
+-- (commit b4696581).
+--
+-- Escopo SÓ deste arquivo (zero mudança de comportamento no motor):
+-- 1) `bloqueios.tarefa_id` bigint unsigned passa a ADMITIR NULL — bloqueio de
+--    funcionalidade (deploy do bloco) não pertence a nenhuma tarefa. A FK física
+--    `bloqueios_tarefa_id_tarefas_id_fk` permanece válida: o MySQL trata NULL em
+--    coluna de FK como "sem referência" (sem violação, sem cascade).
+-- 2) Índice `bloqueios_funcionalidade_active_idx` (`funcionalidade_id`,
+--    `resolved_at`) — espelho do `bloqueios_active_task_idx` para as leituras de
+--    bloqueio ativo por bloco (monitor/UI de desbloqueio). A coluna
+--    `funcionalidade_id` já existe desde a GF1 (migration 0112) — nenhuma coluna
+--    nova aqui.
+--
+-- Leitura existente é segura com NULL: todas as consultas usam igualdade estrita
+-- (`b.tarefa_id = ?` / INNER JOIN tarefas) — linhas NULL simplesmente não
+-- aparecem; `evaluateDrain` usa NOT EXISTS por tarefa_id — idem.
+--
+-- Rollback (down) — sequência comprovada na base local (2026-12-04):
+--   ALTER TABLE `bloqueios` ADD INDEX `fk_bloqueios_funcionalidade` (`funcionalidade_id`);
+--   DROP INDEX `bloqueios_funcionalidade_active_idx` ON `bloqueios`;
+--   ALTER TABLE `bloqueios` MODIFY `tarefa_id` bigint unsigned NOT NULL;
+-- Porque: ao criar o índice composto, o InnoDB remove sozinho o índice interno
+-- que havia criado para a FK `fk_bloqueios_funcionalidade` (0112) por redundância
+-- de prefixo; o DROP direto do composto falha 1553 ("needed in a foreign key
+-- constraint"). Recriar o índice simples da FK primeiro devolve à FK um índice
+-- alternativo e o DROP passa. (atenção: o MODIFY de volta a NOT NULL falha se já
+-- existirem bloqueios de funcionalidade com tarefa_id NULL — expurgar/atribuir
+-- as linhas antes)
+ALTER TABLE `bloqueios` MODIFY `tarefa_id` bigint unsigned NULL;
+--> statement-breakpoint
+CREATE INDEX `bloqueios_funcionalidade_active_idx` ON `bloqueios` (`funcionalidade_id`, `resolved_at`);
