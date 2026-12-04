@@ -47,7 +47,6 @@ import * as schema from '../db/schema.js'
 import { ActionExecutor, type ActionResult } from '../executor/ActionExecutor.js'
 import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
 import { RuleEvaluator, type RuleContext } from '../governance/RuleEvaluator.js'
-import { registerAllPrimitives } from '../primitives/index.js'
 import type { MotorContext } from '../shared/context.js'
 import { featureSyncConflictMarker } from './feature-sync-alert.js'
 import { MOTOR_FEATURES_AUTOFIX_ENABLED_FLAG, MOTOR_FEATURES_ENABLED_FLAG } from './feature-provision.js'
@@ -55,6 +54,26 @@ import { MOTOR_FEATURES_AUTOFIX_ENABLED_FLAG, MOTOR_FEATURES_ENABLED_FLAG } from
 /** Mínimo estrutural aceito nos deps (Pool real, connection ou mock de teste). */
 export interface FeatureEventQueryable {
   query: (sql: string, params?: readonly unknown[]) => Promise<unknown>
+}
+
+/**
+ * Executor default construído LAZY: `primitives/index` importa as primitivas
+ * de git, que dependem de `node:child_process` em tempo de carga
+ * (`promisify(exec)`). Importar esse grafo estaticamente (a) incha todo
+ * módulo que apenas importa o emissor (DeployConsumer/DeployRepository) e
+ * (b) quebra testes que mockam `node:child_process` parcialmente. O carregamento
+ * ocorre somente quando não há executor injetado — único momento em que as
+ * primitivas reais são de fato usadas — e falha vira eco `feature_event_failed`
+ * como qualquer outro defeito de dependência.
+ */
+async function createDefaultExecutor(
+  db: ConstructorParameters<typeof ActionExecutor>[0],
+  loader: CatalogLoader | null,
+): Promise<FeatureEventExecutorLike> {
+  const { registerAllPrimitives } = await import('../primitives/index.js')
+  const executor = new ActionExecutor(db, loader as never)
+  registerAllPrimitives(executor)
+  return executor
 }
 
 /** Superfície do CatalogLoader usada pelo emitter (permite fake em teste). */
@@ -364,11 +383,7 @@ export async function emitFeatureEvent(input: FeatureEventInput): Promise<Featur
     let executor: FeatureEventExecutorLike
     try {
       catalog = deps.loader ?? new CatalogLoader(ensureDb())
-      executor = deps.executor ?? (() => {
-        const ex = new ActionExecutor(ensureDb(), (deps.loader ?? null) as unknown as CatalogLoader)
-        registerAllPrimitives(ex)
-        return ex
-      })()
+      executor = deps.executor ?? await createDefaultExecutor(ensureDb(), (deps.loader ?? null) as CatalogLoader | null)
     } catch (cause) {
       const error = cause instanceof Error ? cause.message : String(cause)
       echo(deps, 'error', 'feature_event_failed', { ...echoBase(), stage: 'pool_indisponivel', error })
