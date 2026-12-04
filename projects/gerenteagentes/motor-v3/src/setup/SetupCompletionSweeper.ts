@@ -9,6 +9,12 @@ export interface SetupCompletionSweeperConfig {
   /** fs injetável para testes (padrão: node:fs/promises via ProjectSetupGate). */
   fs?: FsLike
   intervalMs?: number
+  /**
+   * Limiar do alerta de estagnação do setup em horas (tarefa 1202,
+   * subtarefa 3). Default: 6h (`MOTOR_SETUP_STAGNATION_HOURS` — lido em
+   * start.ts e injetado aqui no estilo das demais configs MOTOR_*).
+   */
+  stagnationHours?: number
 }
 
 /**
@@ -56,7 +62,10 @@ export interface SetupCompletionSweeperConfig {
  * falha terminal pendente, restaura automaticamente quando o bloqueio é
  * resolvido e dá progresso ('queued' → 'running' com execução ativa). Executa
  * em bloco isolado (padrão GF8): falha da visibilidade nunca derruba o loop
- * do sweeper nem da reconciliação de conclusão.
+ * do sweeper nem da reconciliação de conclusão. A mesma passagem avalia
+ * ESTAGNAÇÃO (subtarefa 3): projeto parado ha `stagnationHours` (default 6h,
+ * `MOTOR_SETUP_STAGNATION_HOURS`) em queued/running/blocked recebe alerta
+ * deduplicado no chat da missao de setup + evento `setup_stagnation_alerted`.
  */
 export class SetupCompletionSweeper {
   private timer: NodeJS.Timeout | null = null
@@ -84,6 +93,7 @@ export class SetupCompletionSweeper {
         origin,
         taskEvents: this.config.taskEvents,
         fs: this.config.fs,
+        stagnationHours: this.config.stagnationHours,
       })
     } catch (error) {
       console.error('[SetupCompletionSweeper] falha na visibilidade de setup bloqueado:', error instanceof Error ? error.message : error)
