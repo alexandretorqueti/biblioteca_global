@@ -60,6 +60,7 @@ import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandl
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
+import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
 import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
@@ -708,6 +709,11 @@ async function start() {
         handoffSessionOnTimeout: true,
         sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
         governedFailureHandler,
+        // GF14 §8.1.5: worker_exhausted em tarefa de correção (syncfix-*/
+        // deployfix-*) emite feature_fix_exhausted via catálogo (gate
+        // MOTOR_FEATURES_ENABLED no emissor). Hook isolado: falha vira eco,
+        // nunca altera o resultado do worker.
+        onFeatureFixExhausted: createFeatureFixExhaustedHook({ pool }),
         loopGuards: readLoopGuards ?? undefined,
       }),
       developmentConsole,
