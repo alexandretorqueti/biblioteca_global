@@ -1338,6 +1338,26 @@ describe("capacityWait — sub-motivos de setup_not_verified", () => {
     expect(capacityWaitSetupLabel(wait)).toBe("Setup em andamento")
   })
 
+  it("setup_bloqueado: mensagem com motivo do bloqueio + ação humana; rótulo próprio; sem regressão dos demais", () => {
+    const wait: CapacityWaitProjection = {
+      ...base, setupState: "setup_bloqueado",
+      setupError: "Bloqueio 3631 (subtask_terminal_failure) na missão de setup setup-marketingglobal (tarefa 1181)",
+    }
+    const message = capacityWaitMessage(wait)
+    expect(message).toContain("BLOQUEADO")
+    expect(message).toContain("Bloqueio 3631 (subtask_terminal_failure) na missão de setup setup-marketingglobal (tarefa 1181)")
+    expect(message).toContain("Aguardando intervenção humana no Mapa de agentes")
+    expect(message).toContain("acompanhe em Projetos")
+    // Sem sugerir re-disparo/refazer setup manual enquanto há bloqueio aberto.
+    expect(message).not.toContain("Iniciar desenvolvimento")
+    expect(capacityWaitSetupLabel(wait)).toBe("Setup BLOQUEADO")
+    expect(capacityWaitSeverity(wait)).toBe("warning")
+    // Sem setupError: mensagem permanece legível (sem resumo pendurado).
+    expect(capacityWaitMessage({ ...base, setupState: "setup_bloqueado" })).toBe(
+      "⛔ Setup do projeto está BLOQUEADO: Aguardando intervenção humana no Mapa de agentes; acompanhe em Projetos.",
+    )
+  })
+
   it("projeção legada sem sub-motivo: mantém frase genérica e severidade warning", () => {
     const wait: CapacityWaitProjection = { ...base }
     expect(capacityWaitMessage(wait)).toContain("Aguardando o setup do projeto ser verificado")
@@ -1364,6 +1384,18 @@ describe("capacityWait — sub-motivos de setup_not_verified", () => {
     expect(chip).toHaveAttribute("aria-label", "Espera de capacidade: Setup FALHOU")
     // Ícone da ampulheta permanece com data-testid estável.
     expect(screen.getByTestId("flow-task-capacity-wait-900")).toBeInTheDocument()
+  })
+
+  it("renderiza chip 'Setup BLOQUEADO' para setup_bloqueado", () => {
+    view([
+      {
+        id: 903, titulo: "Setup bloqueado", status: "ready", projetoId: 1,
+        capacityWait: { ...base, setupState: "setup_bloqueado", setupError: "Bloqueio 3631 em aberto" },
+      },
+    ])
+    const chip = screen.getByTestId("flow-task-capacity-wait-chip-903")
+    expect(chip).toHaveTextContent("Setup BLOQUEADO")
+    expect(chip).toHaveAttribute("aria-label", "Espera de capacidade: Setup BLOQUEADO")
   })
 
   it("renderiza chip warning para setup_faltando e sem chip para espera legada sem sub-motivo", () => {

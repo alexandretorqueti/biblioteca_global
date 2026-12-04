@@ -21,6 +21,7 @@ import {
   handleSetupGateRecovery,
   type SetupGateHold,
   type SetupGateRecoveryConfig,
+  type SetupGateSubReason,
 } from '../setup/SetupGateRecovery.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { applyVerificationRouting, insertVerificationChatMessage, type VerificationRoutingResult } from './VerificationRouting.js'
@@ -65,7 +66,7 @@ interface TaskRow extends RowDataPacket {
   capacity_wait_limit_value: number | string | null
   capacity_wait_provider: string | null
   capacity_wait_retry_at: Date | string | null
-  capacity_wait_setup_state: 'setup_faltando' | 'setup_failed' | 'setup_em_andamento' | null
+  capacity_wait_setup_state: SetupGateSubReason | null
   capacity_wait_setup_error: string | null
   capacity_wait_detail: string | null
 }
