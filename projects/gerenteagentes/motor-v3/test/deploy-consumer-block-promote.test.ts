@@ -258,6 +258,11 @@ describe('DeployConsumer.startPreparedBatch — promote do bloco (mock)', () => 
       expect(harness.repository.requeueForDeployRetry).toHaveBeenCalledTimes(1)
       expect(harness.repository.requeueForDeployRetry.mock.calls[0]![1]).toBe('block_promote_stale_base')
       expect(harness.repository.releaseDeployLock).not.toHaveBeenCalled()
+      // GF12 (§8.2.1): adiamento por base avançada é falha TRANSITÓRIA — nunca
+      // passa por completeBatch(false). Sem revogação de deploy_autorizado e sem
+      // bloqueio da funcionalidade (o caminho definitivo vive na transação de
+      // completeBatch; batch/funcionalidade ficam intocados neste ciclo).
+      expect(harness.repository.completeBatch).not.toHaveBeenCalled()
 
       // Log estruturado com os dois lados da divergência.
       expect(console_.find('block_promote_stale_base')).toMatchObject({

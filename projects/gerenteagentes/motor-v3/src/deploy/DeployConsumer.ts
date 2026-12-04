@@ -261,10 +261,13 @@ export class DeployConsumer {
     const timedOut = batch.startedAt && Date.now() - new Date(batch.startedAt).getTime() > this.timeoutMs
     if (remoteResult.state === 'success' || remoteResult.state === 'failed' || remoteResult.state === 'invalid' || remoteResult.state === 'absent' && timedOut) {
       const success = remoteResult.state === 'success'
+      // GF12 (§8.2.3): o reason já embute remoteResult.diagnostic (marcadores de
+      // build/código no log do script vencem o marcador 'script blue-green' no
+      // classificador); corte em 500 chars — mesmo limite de last_error/excerto.
       const reason = success ? null : [
         remoteResult.state === 'failed' ? `script blue-green retornou ${remoteResult.status}` : remoteResult.state === 'invalid' ? `status remoto inválido: ${remoteResult.status}` : 'processo remoto não produziu resultado dentro do timeout',
         remoteResult.diagnostic,
-      ].filter(Boolean).join('; ')
+      ].filter(Boolean).join('; ').slice(0, 500)
       const taskIds = await this.repository.completeBatch(batchId, success, reason, message)
       if (!success && taskIds.length > 0) await this.routeGovernedFailure(message, 'deploy_failed', 'DEPLOY_FAILED', reason ?? 'Falha no deploy')
       await this.log(operationId, 3, success ? 'completed' : 'failed', success ? 'succeeded' : 'failed', message, { actionCode: 'A32_RECONCILE_DEPLOY_BATCH', primitiveCode: success ? 'complete_deploy_batch_atomic' : 'fail_deploy_batch_atomic', result: { batchId, taskIds, reason, remoteState: remoteResult.state, diagnostic: remoteResult.diagnostic } })
@@ -292,8 +295,14 @@ export class DeployConsumer {
     const batchId = String(message.payload.batchId ?? '')
     const success = message.payload.status === 'success'
     if (!batchId || (message.payload.status !== 'success' && message.payload.status !== 'failed')) throw new Error('Resultado de deploy inválido')
-    const taskIds = await this.repository.completeBatch(batchId, success, success ? null : 'script blue-green informou falha', message)
-    if (!success && taskIds.length > 0) await this.routeGovernedFailure(message, 'deploy_failed', 'DEPLOY_FAILED', 'script blue-green informou falha')
+    // GF12 (subtarefa 4, §8.2.3): o reason carrega o diagnóstico disponível na
+    // mensagem (payload.diagnostic / cauda de output, quando presentes) para o
+    // classificador distinguir quebra de build no script (marcadores 'código' no
+    // diagnóstico) de host/marcador (texto-base 'script blue-green' → infra).
+    // Sem diagnóstico na mensagem, o texto fixo histórico preserva o comportamento.
+    const failureReason = success ? null : this.composeDeployResultReason(message)
+    const taskIds = await this.repository.completeBatch(batchId, success, failureReason, message)
+    if (!success && taskIds.length > 0 && failureReason) await this.routeGovernedFailure(message, 'deploy_failed', 'DEPLOY_FAILED', failureReason)
     const operationId = randomUUID()
     await this.log(operationId, 1, success ? 'completed' : 'failed', success ? 'succeeded' : 'failed', message, { actionCode: 'A33_RECEIVE_DEPLOY_RESULT', primitiveCode: success ? 'complete_deploy_batch_atomic' : 'fail_deploy_batch_atomic', result: { batchId, taskIds } })
     // Deploy bem-sucedido: os worktrees/branches da tarefa já não servem para debug e
@@ -645,6 +654,10 @@ export class DeployConsumer {
    *    inocentes inequívocos, isola os culpados e devolve os inocentes à fila.
    * Regra conservadora: qualquer ambiguidade → comportamento histórico
    * (bloquear o batch inteiro), apenas com diagnóstico melhor.
+   *
+   * GF12 (§8.2): exceção para lote VINCULADO a funcionalidade — o bloco não se
+   * divide. A atribuição/isolamento por cherry-pick é só de lote avulso; em lote
+   * de bloco o gate vermelho é falha definitiva do bloco inteiro.
    */
   private async handleComposedGateFailure(batch: DeployBatch, testRunId: number, message: QueueMessage): Promise<{ isolated: boolean; reason: string }> {
     const baseReason = 'Gate pre_deploy do commit composto falhou'
@@ -658,6 +671,13 @@ export class DeployConsumer {
       if (outputTail) details.push(outputTail.replace(/\s+/g, ' '))
       if (details.length > 0) reason = `${baseReason} (${details.join(' | ')})`
     }
+    // GF12 (subtarefa 4, §8.2): bloco não se divide — ANTES de qualquer
+    // atribuição/isolamento, lote com funcionalidadeId devolve falha não isolada
+    // com a evidência carregada no reason. O throw subsequente do chamador cai em
+    // completeBatch(false) e `classificarFalhaDeployBloco` mapeia o marcador
+    // 'Gate pre_deploy do commit composto' para a classe 'codigo' (revoga
+    // deploy_autorizado + bloqueio da funcionalidade; tarefas permanecem completed).
+    if (batch.funcionalidadeId != null) return { isolated: false, reason }
     if (!evidence) return { isolated: false, reason }
     const members = await this.repository.batchMembers(batch.batchId).catch(() => [])
     // Membro único: bloquear a tarefa é exatamente o comportamento desejado.
@@ -1262,6 +1282,25 @@ export class DeployConsumer {
       return [commandError.message, commandError.stderr, commandError.stdout].filter(Boolean).join(' ').trim()
     }
     return String(error)
+  }
+
+  /**
+   * GF12 (subtarefa 4, §8.2.3): compõe o reason de falha do
+   * `DEPLOY_BATCH_RESULT_RECEIVED` com o diagnóstico disponível na mensagem —
+   * `payload.diagnostic` e/ou a cauda de `payload.output` (últimas 5 linhas),
+   * quando presentes. O texto-base histórico ('script blue-green informou
+   * falha') é mantido como marcador de canal/infra; o diagnóstico anexado pode
+   * conter marcadores de código (build/tsc/npm ci), que vencem a classificação.
+   * Corte em 500 chars (mesmo limite de `last_error`/`block_excerpt`).
+   */
+  private composeDeployResultReason(message: QueueMessage): string {
+    const base = 'script blue-green informou falha'
+    const read = (value: unknown): string => typeof value === 'string' ? value.trim() : ''
+    const diagnostic = read(message.payload?.diagnostic)
+    const outputLines = read(message.payload?.output).split(/\n+/).map(line => line.trim()).filter(Boolean)
+    const outputTail = outputLines.slice(-5).join(' | ')
+    const evidence = [diagnostic, outputTail].filter(Boolean).join(' | ').replace(/\s+/g, ' ').trim()
+    return evidence ? `${base}: ${evidence}`.slice(0, 500) : base
   }
 
   private async routeGovernedFailure(message: QueueMessage, point: string, code: string, detail: string): Promise<void> {

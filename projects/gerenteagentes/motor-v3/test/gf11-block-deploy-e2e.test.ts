@@ -21,8 +21,11 @@
  * 4. base avançada desde o compose → NENHUM push: lote adiado (requests de
  *    volta a pending, dispatch reenfileirado com `block_promote_stale_base`,
  *    worktree removido, lock liberado), funcionalidade intocada;
- * 5. merge em conflito → abort limpo: lote falha com bloqueios, base não é
- *    publicada, funcionalidade permanece `em_andamento` (nunca conclui por fora);
+ * 5. merge em conflito → abort limpo: falha DEFINITIVA do bloco (GF12): lote
+ *    falha, `deploy_autorizado` revogado, bloqueio na FUNCIONALIDADE
+ *    (tarefa_id NULL), requests reenfileirados a pending (retenção GF10 assume),
+ *    tarefa de correção criada na feat, base não publicada e funcionalidade
+ *    permanece `em_andamento` (nunca conclui por fora);
  * 6. flag `MOTOR_FEATURES_ENABLED` desligada → comportamento oportunista
  *    byte a byte: claim sem vínculo, sem queries de bloco, sem escrita em
  *    `funcionalidades`.
@@ -243,6 +246,8 @@ interface St {
   batches: BatchRow[]
   outbox: Array<{ type: string; taskId: string; payload?: Record<string, unknown> }>
   bloqueios: number
+  fixTasks: Array<Record<string, unknown>>
+  chats: number
   testRun: { status: string; commit_sha: string; failures: number } | null
   txLog: TxEntry[]
 }
@@ -272,6 +277,8 @@ function seedState(fixture: BlockFixture): St {
     batches: [],
     outbox: [],
     bloqueios: 0,
+    fixTasks: [],
+    chats: 0,
     testRun: null,
     txLog: [],
   }
@@ -314,6 +321,7 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
       .map(s => ({ status: s.status, completion_kind: s.completion_kind, workspace_status: s.workspace_status }))], []]
   }
   if (nsql.includes('SELECT slug FROM funcionalidades')) return [[{ slug: st.fn.slug }], []]
+  if (nsql.includes('SELECT slug,base_branch FROM funcionalidades')) return [[{ slug: st.fn.slug, base_branch: st.fn.base_branch }], []]
   if (nsql.includes('id,status,sync_state,last_synced_base_sha,deploy_autorizado,base_branch FROM funcionalidades')) {
     return [[{ ...st.fn }], []]
   }
@@ -398,6 +406,7 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
     const rows = st.requests.filter(r => r.batch_id === batchId).map(r => ({
       external_id: r.external_id, task_id: r.tarefa_id, requested_at: new Date(), started_at: new Date(),
       batch_funcionalidade_id: batch?.funcionalidade_id ?? null, batch_expected_commit: batch?.expected_commit ?? null,
+      projeto_id: st.tasks.find(t => t.id === r.tarefa_id)?.projeto_id ?? null,
     }))
     return [rows, []]
   }
@@ -440,6 +449,15 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
   if (nsql.includes('INSERT INTO bloqueios')) {
     st.bloqueios++
     return [{ affectedRows: 1, insertId: st.bloqueios }, []]
+  }
+  // GF12: tarefa de correção da funcionalidade (deployfix-<batchId>) e alertas de chat
+  if (nsql.includes('INSERT INTO tarefas')) {
+    st.fixTasks.push({ external_id: String(params[0]), projeto_id: Number(params[1]), funcionalidade_id: Number(params[4]) })
+    return [{ affectedRows: 1, insertId: 900 + st.fixTasks.length }, []]
+  }
+  if (nsql.includes('INSERT INTO tarefa_chats')) {
+    st.chats++
+    return [{ affectedRows: 1, insertId: st.chats }, []]
   }
   if (nsql.includes('INSERT INTO motor_deploy_lock')) return [{ affectedRows: 1, insertId: 1 }, []]
   if (nsql.includes('INSERT INTO')) return [{ affectedRows: 1, insertId: 1 }, []]
@@ -526,6 +544,12 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
       if (facts) { facts.merge_commit_sha = sha; affected++ }
     }
     return [{ affectedRows: affected }, []]
+  }
+  // GF12: revogação da autorização de deploy do bloco (só a flag; guard por 1)
+  if (nsql.includes('UPDATE funcionalidades SET deploy_autorizado=0')) {
+    const before = st.fn.deploy_autorizado
+    st.fn.deploy_autorizado = 0
+    return [{ affectedRows: before === 1 ? 1 : 0 }, []]
   }
   if (nsql.includes("UPDATE funcionalidades SET status='concluida'")) {
     if (st.fn.status === 'em_andamento') { st.fn.status = 'concluida'; return [{ affectedRows: 1 }, []] }
@@ -802,7 +826,7 @@ describe('GF11 — E2E do deploy por bloco (git real + pool stateful)', () => {
     }
   }, 240_000)
 
-  it('merge do bloco em conflito: compose aborta limpo, lote falha com bloqueio por membro e a base nunca é publicada', async () => {
+  it('merge do bloco em conflito: compose aborta limpo, falha definitiva do bloco (GF12) revoga/bloqueia a funcionalidade e a base nunca é publicada', async () => {
     const fixture = await buildBlockFixture({ conflict: true })
     currentRepoPath = fixture.repo
     const st = seedState(fixture)
@@ -816,16 +840,36 @@ describe('GF11 — E2E do deploy por bloco (git real + pool stateful)', () => {
 
       // base intocada: conflito aborta ANTES de qualquer push
       expect(git(['rev-parse', `origin/${BASE_BRANCH}`], fixture.repo)).toBe(fixture.baseHeadBefore)
-      // lote falhou pelo fluxo vigente: pedidos failed, bloqueios por membro
+      // GF12 (falha definitiva de lote vinculado): batch failed, bloqueio DA
+      // FUNCIONALIDADE (nunca por tarefa), autorização revogada, requests
+      // reenfileirados a pending sem batch para a retenção GF10 (§8.2.5)
       expect(st.batches[0].status).toBe('failed')
-      expect(st.requests.every(r => r.status === 'failed')).toBe(true)
-      expect(outboxTypes(st).filter(t => t === 'TASK_BLOCKED')).toHaveLength(2)
-      expect(st.bloqueios).toBeGreaterThan(0)
-      // gate nunca enfileirado; funcionalidade permanece em_andamento
+      expect(st.requests.every(r => r.status === 'pending' && r.batch_id === null)).toBe(true)
+      expect(st.requests.every(r => String(r.last_error ?? '').startsWith('deploy_bloco_codigo:'))).toBe(true)
+      expect(sqlsWith(st, 'INSERT INTO bloqueios (tarefa_id,subtarefa_id,funcionalidade_id')).toHaveLength(1)
+      expect(sqlsWith(st, "SELECT tarefa_id,NULL,'deploy_failed'")).toHaveLength(0)
+      expect(st.bloqueios).toBe(1)
+      // tarefas do bloco permanecem completed: nenhum TASK_BLOCKED; eventos de
+      // falha por membro mantidos com o motivo canônico do bloco no payload
+      expect(outboxTypes(st).filter(t => t === 'TASK_BLOCKED')).toHaveLength(0)
+      expect(outboxTypes(st).filter(t => t === 'TASK_DEPLOY_BLOCKED')).toHaveLength(2)
+      expect(outboxTypes(st).filter(t => t === 'DEPLOY_BATCH_FAILED')).toHaveLength(1)
+      // §8.2.3 código: tarefa de correção na funcionalidade + created/resume no
+      // outbox; alerta deduplicado no chat de cada membro
+      expect(st.fixTasks).toHaveLength(1)
+      expect(st.fixTasks[0]).toMatchObject({ funcionalidade_id: FN_ID })
+      expect(outboxTypes(st).filter(t => t === 'TASK_CREATED')).toHaveLength(1)
+      expect(outboxTypes(st).filter(t => t === 'TASK_RESUME_REQUESTED')).toHaveLength(1)
+      expect(st.chats).toBe(2)
+      // gate nunca enfileirado; funcionalidade permanece em_andamento com a
+      // autorização revogada (nunca conclui por fora; fix-forward, §8.2.4)
       expect(gate.enqueue).not.toHaveBeenCalled()
       expect(st.fn.status).toBe('em_andamento')
-      expect(sqlsWith(st, 'UPDATE funcionalidades')).toHaveLength(0)
+      expect(st.fn.deploy_autorizado).toBe(0)
+      expect(sqlsWith(st, 'UPDATE funcionalidades SET deploy_autorizado=0')).toHaveLength(1)
+      expect(sqlsWith(st, "status='concluida'")).toHaveLength(0)
       expect(console_.has('block_batch_merge_conflict')).toBe(true)
+      expect(console_.has('feature_deploy_failed_code')).toBe(true)
     } finally {
       console_.restore()
       await rm(fixture.repo, { recursive: true, force: true })
