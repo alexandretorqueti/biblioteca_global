@@ -291,16 +291,44 @@ describe('TaskCoordinator', () => {
       const eventos: { evento: string; payload?: Record<string, unknown> | null }[] = []
       const taskEvents = { record: vi.fn(async (_taskId: string, evento: string, _ator?: string, payload?: Record<string, unknown> | null) => { eventos.push({ evento, payload }) }) }
       const { coordinator, runner } = setup(task(), { analysisFailure, taskEvents, maxAnalysisAttempts: 3 })
-      vi.mocked(runner.start).mockRejectedValue(new Error('Console indisponível'))
+      // Erro do TRABALHO (não infra/capacidade): único tipo que pode bloquear
+      // na tentativa final (block 3650 — ErrorTaxonomy "bloqueio é exceção").
+      vi.mocked(runner.start).mockRejectedValue(new Error('Analista não produziu um plano válido após a correção'))
 
-      await expect(coordinator.handle({ ...command(), attempt: 3 })).rejects.toThrow('Console indisponível')
+      await expect(coordinator.handle({ ...command(), attempt: 3 })).rejects.toThrow('Analista não produziu um plano válido após a correção')
 
       // Terceiro argumento (blockReason) undefined preserva o default
       // 'analysis_failed' — a razão dedicada 'setup_faltando' só entra quando
       // o erro marca config do motor ausente (task-p2-1149 subtarefa 2).
-      expect(analysisFailure.blockForAnalysisFailure).toHaveBeenCalledWith('task-1', expect.objectContaining({ attempt: 3, error: 'Console indisponível' }), undefined)
+      expect(analysisFailure.blockForAnalysisFailure).toHaveBeenCalledWith('task-1', expect.objectContaining({ attempt: 3, error: 'Analista não produziu um plano válido após a correção' }), undefined)
       expect(eventos.map(e => e.evento)).toEqual(['analysis_started', 'analysis_failed'])
-      expect(eventos[1].payload).toMatchObject({ final: true, attempt: 3 })
+      expect(eventos[1].payload).toMatchObject({ final: true, attempt: 3, errorKind: 'work' })
+    })
+
+    it('tentativa final com erro de CAPACIDADE do Console NÃO bloqueia (block 3650) — adiamento é do QueueConsumer', async () => {
+      const analysisFailure = { blockForAnalysisFailure: vi.fn(async () => {}) }
+      const eventos: { evento: string; payload?: Record<string, unknown> | null }[] = []
+      const taskEvents = { record: vi.fn(async (_taskId: string, evento: string, _ator?: string, payload?: Record<string, unknown> | null) => { eventos.push({ evento, payload }) }) }
+      const { coordinator, runner } = setup(task(), { analysisFailure, taskEvents, maxAnalysisAttempts: 3 })
+      // Assinatura exata do incidente (reboot do host em 04/12): Console 503
+      // "Gateway connection closed" no create_session — capacidade, não trabalho.
+      vi.mocked(runner.start).mockRejectedValue(new Error('[analysis task=task-1 execution=exec-analyze-task-1-6b8af44f-attempt-3 model=qwen3.8-max phase=create_session] Console HTTP 503: {"error":{"code":"UNAVAILABLE","message":"Gateway connection closed"}}'))
+
+      await expect(coordinator.handle({ ...command(), attempt: 3 })).rejects.toThrow(/Console HTTP 503/)
+
+      expect(analysisFailure.blockForAnalysisFailure).not.toHaveBeenCalled()
+      expect(eventos.map(e => e.evento)).toEqual(['analysis_started', 'analysis_failed'])
+      expect(eventos[1].payload).toMatchObject({ final: true, attempt: 3, errorKind: 'capacity' })
+    })
+
+    it('tentativa final com erro de INFRA do Console (ECONNREFUSED) NÃO bloqueia', async () => {
+      const analysisFailure = { blockForAnalysisFailure: vi.fn(async () => {}) }
+      const { coordinator, runner } = setup(task(), { analysisFailure, maxAnalysisAttempts: 3 })
+      vi.mocked(runner.start).mockRejectedValue(new Error('fetch failed: connect ECONNREFUSED 127.0.0.1:6280'))
+
+      await expect(coordinator.handle({ ...command(), attempt: 3 })).rejects.toThrow(/ECONNREFUSED/)
+
+      expect(analysisFailure.blockForAnalysisFailure).not.toHaveBeenCalled()
     })
 
     it('tentativa transitória não bloqueia: segue para o retry do broker', async () => {
@@ -316,9 +344,9 @@ describe('TaskCoordinator', () => {
     it('falha ao persistir o bloqueio não esconde o erro original da análise', async () => {
       const analysisFailure = { blockForAnalysisFailure: vi.fn(async () => { throw new Error('db indisponível') }) }
       const { coordinator, runner } = setup(task(), { analysisFailure, maxAnalysisAttempts: 1 })
-      vi.mocked(runner.start).mockRejectedValue(new Error('Console indisponível'))
+      vi.mocked(runner.start).mockRejectedValue(new Error('Contrato do analista violado: subtasks ausentes'))
 
-      await expect(coordinator.handle(command())).rejects.toThrow('Console indisponível')
+      await expect(coordinator.handle(command())).rejects.toThrow('Contrato do analista violado: subtasks ausentes')
 
       expect(analysisFailure.blockForAnalysisFailure).toHaveBeenCalled()
     })
