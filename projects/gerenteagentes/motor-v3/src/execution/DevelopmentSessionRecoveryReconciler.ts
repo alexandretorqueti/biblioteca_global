@@ -426,6 +426,19 @@ export class DevelopmentSessionRecoveryReconciler {
         WHERE subtarefa_id=? AND sessao_chave=? AND estado!='closed'`,
       [row.subtarefa_id, row.session_key],
     )
+    // Incidente 2026-12-04: sessão fechada por falha/exaustão de protocolo
+    // deixava o lease 'development' vivo-zumbi em motor_active_executions e
+    // nenhum evento de liberação acordava os waiters de capacidade. Fecha
+    // qualquer close (inclusive os canônicos, onde o DELETE é no-op) libera o
+    // lease remanescente e reemite o wake, deduplicado por comando pendente.
+    try {
+      await this.repository.releaseDevelopmentLeaseAndWake(Number(row.subtarefa_id))
+    } catch (error) {
+      console.warn(
+        `[Motor v3] Falha ao liberar lease de desenvolvimento no fechamento da sessão ${row.session_id}:`,
+        this.errorMessage(error),
+      )
+    }
   }
 
   private async touch(sessionId: number): Promise<void> {
