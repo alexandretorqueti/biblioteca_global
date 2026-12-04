@@ -34,6 +34,13 @@ export interface PrimitiveContext {
 export interface PrimitiveResult {
   success: boolean
   error?: string
+  /**
+   * Mensagem de falha no contrato do ActionExecutor (`result.message ?? fallback`).
+   * Aditivo (GF13): primitivas que compõem reações do catálogo deviam preencher
+   * para que o `on_partial_failure` registre a causa real; as existentes não
+   * usam o campo e permanecem inalteradas.
+   */
+  message?: string
   data?: any
 }
 
