@@ -7,7 +7,9 @@
  * provisionamento" na parte de especificação:
  *
  * - `DynamicSchemaRegistry` descobre as 15 tabelas de marketingglobal via
- *   boot real (autodescoberta de `projects/<slug>/schema.ts`);
+ *   boot real (autodescoberta de `projects/<slug>/schema.ts`), mais a tabela
+ *   de infraestrutura `cofre` (macro "Fundação: fila persistente, storage S3
+ *   e cofre cifrado", subtarefa 1 — fora do escopo CRUD da ESPEC-CRUD);
  * - enums do banco batem 1:1 com a lista da ESPEC-CRUD (schema + DDL da
  *   migration gerada);
  * - uniques ativos (assets.hash, orcamentos.semana_iso,
@@ -79,6 +81,17 @@ const TABELAS_ESPEC = [
   "series",
 ]
 
+/**
+ * Tabelas de infraestrutura fora do escopo CRUD da ESPEC-CRUD, adicionadas
+ * pela macro "Fundação: fila persistente, storage S3 e cofre cifrado"
+ * (subtarefa 1): `cofre` guarda ciphertext server-side (aes-256-gcm) —
+ * REQ-NF-005/REQ-I-006/REQ-F-027; nunca plaintext, sem tela no config.ts.
+ */
+const TABELAS_INFRA = ["cofre"]
+
+/** Universo esperado no schema/registry/banco: ESPEC-CRUD + infraestrutura. */
+const TABELAS_TODAS = [...TABELAS_ESPEC, ...TABELAS_INFRA].sort()
+
 const ENUMS_ESPEC: Record<string, readonly string[]> = {
   "briefs.objetivo": ["atrair", "vender", "provar", "educar"],
   "briefs.formato": ["arte", "video_30s", "video_60s", "short", "carrossel"],
@@ -123,6 +136,20 @@ const UNIKES_ESPEC: Record<string, ReadonlyArray<{ nome: string; coluna: string 
   orcamentos: [{ nome: "orcamentos_semana_iso_unica", coluna: "semana_iso" }],
   agentes_config: [{ nome: "agentes_config_agente_id_unico", coluna: "agente_id" }],
   configuracoes: [{ nome: "configuracoes_chave_unica", coluna: "chave" }],
+}
+
+/**
+ * Uniques de infraestrutura (macro "Fundação", subtarefa 1): idempotência da
+ * fila resiliente (REQ-NF-003/004) e chave do segredo no cofre (REQ-NF-005).
+ */
+const UNIKES_INFRA: Record<string, ReadonlyArray<{ nome: string; coluna: string }>> = {
+  jobs: [{ nome: "jobs_idempotency_key_unico", coluna: "idempotency_key" }],
+  cofre: [{ nome: "cofre_chave_unica", coluna: "chave" }],
+}
+
+const UNIKES_TODAS: Record<string, ReadonlyArray<{ nome: string; coluna: string }>> = {
+  ...UNIKES_ESPEC,
+  ...UNIKES_INFRA,
 }
 
 const CENTAVOS_ESPEC: Record<string, readonly string[]> = {
@@ -210,13 +237,13 @@ describe("marketingglobal — DynamicSchemaRegistry descobre o projeto", () => {
     expect(registry.projetosCarregados()).toContain(SLUG_MARKETINGGLOBAL)
   })
 
-  it("registra exatamente as 15 tabelas da ESPEC-CRUD (nem mais, nem menos)", () => {
+  it("registra exatamente as 15 tabelas da ESPEC-CRUD + a infra `cofre` (nem mais, nem menos)", () => {
     const doRegistry = registry.tabelasDoProjeto(SLUG_MARKETINGGLOBAL)
     expect(doRegistry).toBeDefined()
-    expect(Object.keys(doRegistry!).sort()).toEqual(TABELAS_ESPEC)
+    expect(Object.keys(doRegistry!).sort()).toEqual(TABELAS_TODAS)
     // o import estático das specs e o import dinâmico do registry concordam
-    expect(Object.keys(tabelas).sort()).toEqual(TABELAS_ESPEC)
-    for (const nome of TABELAS_ESPEC) {
+    expect(Object.keys(tabelas).sort()).toEqual(TABELAS_TODAS)
+    for (const nome of TABELAS_TODAS) {
       expect(getTableName(doRegistry![nome]!)).toBe(nome)
     }
   })
@@ -264,10 +291,10 @@ describe("marketingglobal — enums 1:1 com a ESPEC-CRUD", () => {
 // ============================================================================
 
 describe("marketingglobal — uniques ativos da ESPEC-CRUD", () => {
-  it("schema declara exatamente os 5 uniques, cada um na coluna certa", () => {
+  it("schema declara exatamente os 5 uniques da ESPEC-CRUD + os 2 de infra, cada um na coluna certa", () => {
     const brutos = uniquesDoSchema()
     const esperado: Record<string, Array<{ nome: string; colunas: string[] }>> = {}
-    for (const [tabela, lista] of Object.entries(UNIKES_ESPEC)) {
+    for (const [tabela, lista] of Object.entries(UNIKES_TODAS)) {
       esperado[tabela] = lista.map((u) => ({ nome: u.nome, colunas: [u.coluna] }))
     }
     expect(brutos).toEqual(esperado)
@@ -283,14 +310,14 @@ describe("marketingglobal — uniques ativos da ESPEC-CRUD", () => {
     }
   })
 
-  it("DDL da migration cria exatamente as 5 CONSTRAINT ... UNIQUE nomeadas", () => {
+  it("DDL das migrations cria exatamente as 7 CONSTRAINT ... UNIQUE nomeadas (5 ESPEC-CRUD + 2 infra)", () => {
     const sql = sqlDaMigration()
-    for (const lista of Object.values(UNIKES_ESPEC)) {
+    for (const lista of Object.values(UNIKES_TODAS)) {
       for (const u of lista) {
         expect(sql, u.nome).toContain(`CONSTRAINT \`${u.nome}\` UNIQUE(\`${u.coluna}\`)`)
       }
     }
-    expect(sql.match(/\bUNIQUE\(/g)).toHaveLength(5)
+    expect(sql.match(/\bUNIQUE\(/g)).toHaveLength(7)
   })
 })
 
@@ -420,7 +447,7 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
     }
   }, 60_000)
 
-  it("15 tabelas materializadas no banco efêmero", async () => {
+  it("15 tabelas da ESPEC-CRUD + `cofre` materializadas no banco efêmero", async () => {
     const [linhas] = await con!.query<ResultSetHeader & Array<{ t: string }>>(
       "SELECT TABLE_NAME AS t FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
       [SCRATCH],
@@ -429,7 +456,7 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
       .map((l) => l.t)
       .filter((t) => t !== "__drizzle_migrations")
       .sort()
-    expect(nomes).toEqual(TABELAS_ESPEC)
+    expect(nomes).toEqual(TABELAS_TODAS)
   })
 
   it("assets.hash duplicado → ER_DUP_ENTRY; valores distintos e NULL seguem livres", async () => {
