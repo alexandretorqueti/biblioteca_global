@@ -134,6 +134,46 @@ describe('TaskExecutionReconciler', () => {
     expect(fixture.inserted.length).toBe(0) // mas não enfileira novo comando
   })
 
+  it('usa causationId informado sem herdar correlação (raiz própria — regra 1070)', async () => {
+    const fixture = makePool({
+      subtasks: [{ id: 1101, seq: 6, titulo: 'Corrigir tarefa', scope: 'escopo' }],
+    })
+
+    const result = await new TaskExecutionReconciler(fixture.pool).reconcileTask('task-p1-828', 'orphan_wake', {
+      causationId: 'msg-origem-1185',
+    })
+
+    expect(result).toMatchObject({ enqueued: true, type: 'TASK_READY_FOR_PROGRAMMING' })
+    expect(fixture.inserted).toHaveLength(1)
+    const params = fixture.inserted[0]?.params as unknown[]
+    // INSERT motor_outbox: [message_id, type, destination, task_id, execution_id, payload, correlation_id, causation_id]
+    const messageId = params[0] as string
+    expect(messageId).toBeTruthy()
+    expect(messageId).not.toBe('msg-origem-1185')
+    // correlação é a raiz da própria mensagem nova (nunca herdada da origem)
+    expect(params[6]).toBe(messageId)
+    // causationId aponta para a mensagem antiga
+    expect(params[7]).toBe('msg-origem-1185')
+  })
+
+  it('propaga causationId também para TASK_RESUME_REQUESTED e omite quando não informado', async () => {
+    const withCausation = makePool()
+    await new TaskExecutionReconciler(withCausation.pool).reconcileTask('828', 'orphan_wake', {
+      causationId: 'msg-origem-analise',
+    })
+    expect(withCausation.inserted).toHaveLength(1)
+    const params = withCausation.inserted[0]?.params as unknown[]
+    expect(params[1]).toBe('TASK_RESUME_REQUESTED')
+    expect(params[6]).toBe(params[0])
+    expect(params[7]).toBe('msg-origem-analise')
+
+    const withoutOptions = makePool()
+    await new TaskExecutionReconciler(withoutOptions.pool).reconcileTask('828')
+    const paramsSem = withoutOptions.inserted[0]?.params as unknown[]
+    expect(paramsSem[6]).toBe(paramsSem[0])
+    expect(paramsSem[7]).toBeNull()
+  })
+
   it('consulta sessões ativas antes de considerar a subtarefa elegível', async () => {
     const fixture = makePool({ subtasks: [{ id: 1101, seq: 6, titulo: 'Corrigir tarefa', scope: 'escopo' }] })
 
