@@ -142,5 +142,46 @@ describe('GitVerificationIntegrator', () => {
     expect(await readFile(join(integration.path, 'docs/parcial.md'), 'utf8')).toBe('parte1\nparte2\n')
     expect(result.integrationCommitSha).toMatch(/^[a-f0-9]{40}$/)
   })
+
+  it('reintegra a faixa quando a base registrada é um commit da própria entrega (reuso de worktree — b3649)', async () => {
+    // Reproduz b3649: attempt 1 falha depois do primeiro commit; o prepare do
+    // attempt 2 reusou o worktree e gravou o HEAD da própria entrega como
+    // workspace_base_commit. A verificação não pode reduzir a faixa ao tip — o
+    // tip sozinho conflita modify/delete porque os arquivos do commit anterior
+    // nunca chegaram à integração.
+    const root = await mkdtemp(join(tmpdir(), 'motor-v3-integrator-reuse-'))
+    const repo = join(root, 'repo')
+    const preparer = new GitWorktreePreparer(join(root, 'worktrees'))
+    await execFileAsync('git', ['init', '-b', 'base-desenvolvimento', repo])
+    await execFileAsync('git', ['config', 'user.email', 'motor@example.test'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.name', 'Motor Test'], { cwd: repo })
+    await writeFile(join(repo, 'README.md'), 'base\n')
+    await execFileAsync('git', ['add', 'README.md'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repo })
+    const workspace = await preparer.prepare({ taskId: 'task-reuse', subtaskId: 14, repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    await mkdir(join(workspace.path, 'pkg'), { recursive: true })
+    await writeFile(join(workspace.path, 'pkg/mod.ts'), 'export const mod = 1\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: workspace.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'entrega'], { cwd: workspace.path })
+    const { stdout: midSha } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspace.path })
+    await writeFile(join(workspace.path, 'pkg/mod.ts'), 'export const mod = 2\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: workspace.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'correcao pos-requeue'], { cwd: workspace.path })
+    const context = {
+      taskId: 'task-reuse', databaseTaskId: 1, subtaskId: 14, seq: 5, taskTitle: 'T', taskDescription: '', title: 'S', scope: '', acceptanceCriteria: [], deliverables: [],
+      projectSlug: 'p', repoPath: repo, baseBranch: 'base-desenvolvimento', buildCommand: 'true', testCommand: 'true',
+      agentId: 'a', workspacePath: workspace.path, workspaceBranch: workspace.branch, workspaceBaseCommit: midSha.trim(),
+    }
+
+    const result = await new GitVerificationIntegrator(preparer).verifyAndIntegrate(context)
+
+    const integration = await preparer.prepareIntegration({ taskId: 'task-reuse', repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    expect(await readFile(join(integration.path, 'pkg/mod.ts'), 'utf8')).toBe('export const mod = 2\n')
+    const { stdout: picks } = await execFileAsync('git', ['rev-list', '--count', `${workspace.baseCommit}..${result.integrationCommitSha}`], { cwd: repo })
+    expect(Number(picks.trim())).toBe(2)
+    // Redelivery continua idempotente mesmo com a base corrompida no registro.
+    const retried = await new GitVerificationIntegrator(preparer).verifyAndIntegrate(context)
+    expect(retried.integrationCommitSha).toBe(result.integrationCommitSha)
+  })
 })
 // @vitest-environment node
