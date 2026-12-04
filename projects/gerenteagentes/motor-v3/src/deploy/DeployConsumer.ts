@@ -18,6 +18,7 @@ import { resolvePromotionTarget, type PromotionTarget } from '../features/promot
 import { ensureFeatureBranch } from '../features/feature-branch.js'
 import { runFeatureSyncSweep, type FeatureSyncConflictAlert } from '../features/feature-sync-exec.js'
 import { alertFeatureSyncConflict } from '../features/feature-sync-alert.js'
+import { emitFeatureEvent, type FeatureEventDeps, type FeatureEventQueryable } from '../features/feature-event-emitter.js'
 import { assertSafeNpmDirectory, isWorktreeViolation } from '../shared/worktreeGuard.js'
 import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
@@ -38,6 +39,17 @@ export interface FeatureSweepDeps {
   runSweep?: typeof runFeatureSyncSweep
   /** Override do alerta de conflito (default: alerta real no chat da tarefa; log puro em testes). */
   onConflict?: (alert: FeatureSyncConflictAlert) => void | Promise<void>
+  /**
+   * GF13 (subtarefa 4): emissor do evento de catálogo `feature_sync_conflict`
+   * (§8.3) após o eco/alerta existentes (default: `emitFeatureEvent`).
+   * Injetável para teste; o wiring jamais altera varredura, alerta ou deploy.
+   */
+  emitFeatureEvent?: typeof emitFeatureEvent
+  /**
+   * GF13 (subtarefa 4): deps extras do emissor (loader/executor/flagResolver de
+   * teste). `pool` é sempre o pool da varredura — não substituível.
+   */
+  featureEventDeps?: Omit<FeatureEventDeps, 'pool'>
 }
 
 /** Consumidor governado: comandos de deploy -> primitives auditáveis. */
@@ -437,6 +449,45 @@ export class DeployConsumer {
             console.warn(JSON.stringify({
               event: 'feature_sync_conflict_alert_skipped', batchId, reason: 'sem_contexto_tarefa',
               funcionalidadeId: alert.funcionalidadeId, baseSha: alert.baseSha,
+            }))
+          }
+          // GF13 (subtarefa 4) — §8.3/§9: envelope do evento de catálogo no
+          // ponto preparado, pós-commit (o executor já confirmou o UPDATE
+          // sync_state='conflict' antes de chamar onConflict; este hook roda
+          // depois do eco e do alerta, sem alterar nenhum dos dois). O emitter
+          // é gateado por flag ANTES de qualquer query de catálogo (AUTOFIX
+          // desligada = zero efeito) e por contrato nunca lança; o try/catch é
+          // o duplo cinto — varredura, alerta e deploy jamais quebram. A
+          // âncora de chat derivada do baseSha é a MESMA do alerta direto
+          // (featureSyncConflictMarker), e a tarefa de correção dedupa por
+          // external_id — com a flag ligada não há duplicação (primitivas T2).
+          // `feature_fix_exhausted` NÃO tem emissor (seed-only §8.3/§9): o
+          // ponto de esgotamento de orçamento é decisão das GF14/GF15.
+          try {
+            const emit = this.featureSweep.emitFeatureEvent ?? emitFeatureEvent
+            await emit({
+              eventCode: 'feature_sync_conflict',
+              funcionalidadeId: alert.funcionalidadeId,
+              batchId,
+              baseSha: alert.baseSha,
+              taskId: taskIdContext || undefined,
+              databaseTaskId: outcome.status === 'created' || outcome.status === 'deduplicated' ? outcome.databaseTaskId : null,
+              diagnostico: `${alert.branch}: ${alert.arquivos.length} arquivo(s) em conflito ao integrar base ${alert.baseSha} (feat antes do merge abortado: ${alert.featSha})`,
+              metadata: {
+                slug: alert.slug,
+                featSha: alert.featSha,
+                arquivos: alert.arquivos,
+                branch: alert.branch,
+                projectSlug: alert.projectSlug,
+                contexto: 'gf8-post-deploy-sweep',
+              },
+              deps: { pool: pool as unknown as FeatureEventQueryable, ...(this.featureSweep.featureEventDeps ?? {}) },
+            })
+          } catch (error) {
+            console.error(JSON.stringify({
+              event: 'feature_event_emit_failed', batchId,
+              funcionalidadeId: alert.funcionalidadeId,
+              error: error instanceof Error ? error.message : String(error),
             }))
           }
         }),
