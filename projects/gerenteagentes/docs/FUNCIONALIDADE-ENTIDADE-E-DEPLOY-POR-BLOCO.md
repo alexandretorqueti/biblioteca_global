@@ -1,6 +1,6 @@
 # Funcionalidade — entidade, branch por funcionalidade e deploy por bloco
 
-> Status: **MÉTODO ATIVO — GF1–GF12 + GF17 implementadas** (conjunto mínimo do piloto [M] completo + falha definitiva do deploy do bloco §8.2 + ambiente de testes por funcionalidade §7; GF13–GF16 pendentes — ver §8/§9)
+> Status: **MÉTODO ATIVO — GF1–GF13 + GF17 implementadas** (conjunto mínimo do piloto [M] completo + falha definitiva do deploy do bloco §8.2 + catálogo de eventos/reações §8.3 — inerte por default, flags desligadas — + ambiente de testes por funcionalidade §7; GF14–GF16 pendentes — ver §8/§9)
 > Origem: ideia do Alexandre (conversa anterior + retomada em 01/12): entidade
 > `funcionalidade`, tarefas criadas dentro dela, branch única por funcionalidade,
 > flag `deploy_autorizado`, e no futuro ambiente de testes por funcionalidade.
@@ -12,9 +12,10 @@
 > Atualização (03/12, task-p2-1167): **GF8 implementada** — executor `runFeatureSyncSweep` + hook isolado no `DeployConsumer` (receiveResult/reconcile) + alerta real de conflito no chat da tarefa (`alertFeatureSyncConflict`, dedup por funcionalidade+SHA da base; autofix segue GF14); ver status por etapa no §9.
 > Atualização (03/12, task-p2-1169): **GF10 implementada** — `DeployDrainPolicy.evaluateBlockDrain` (pura) + retenção `aguardando_bloco` no `DeployRepository` (migration 0113) + toggle da API validando pré-condições e recusando com 400/motivos; ver §5.1 e status por etapa no §9.
 > Atualização (03/12, task-p2-1168): **GF9 implementada** — reconciliador `FeatureSyncReconciler` (boot + ciclo, claim `project:<slug>:feature-sync-reconciler`, `reconcile()` com barreira que nunca lança) costurado em `motor-v3/src/start.ts` com `MOTOR_FEATURE_SYNC_RECONCILER_INTERVAL_MS` (default 300000) e `stop()` no shutdown; com `MOTOR_FEATURES_ENABLED` desligada o ciclo inteiro é no-op estruturado (zero SELECT de entidade/git/lease); ver status por etapa no §9.
-> Atualização (03/12, task-p2-1170): **GF11 implementada** — deploy do bloco como 1 item de lote dedicado: merge único `feat/<slug> → base` com `--no-ff` (`composeBlockBatch`), promote do merge M sem segundo merge (`promoteBlockMerge`), conclusão atômica da funcionalidade na transação do lote (funcionalidade → `concluida`, eventos `TASK_DEPLOYED`); ver §5.2 e status por etapa no §9. **Revogação/bloqueio de falha de deploy (GF12, §8.2) implementada em 04/12 (task-p2-1171, ver abaixo); autofix de conflito/deploy via catálogo (GF13/GF14/GF15, §8/§8.1) segue pendente.**
+> Atualização (03/12, task-p2-1170): **GF11 implementada** — deploy do bloco como 1 item de lote dedicado: merge único `feat/<slug> → base` com `--no-ff` (`composeBlockBatch`), promote do merge M sem segundo merge (`promoteBlockMerge`), conclusão atômica da funcionalidade na transação do lote (funcionalidade → `concluida`, eventos `TASK_DEPLOYED`); ver §5.2 e status por etapa no §9. **Revogação/bloqueio de falha de deploy (GF12, §8.2) implementada em 04/12 (task-p2-1171, ver abaixo); catálogo de eventos/reações (GF13, §8.3) implementado em 04/12 (task-p2-1172, ver abaixo); autofix de conflito/deploy (GF14/GF15, §8.1) segue pendente.**
 > Atualização (04/12, task-p2-1171): **GF12 implementada** — falha DEFINITIVA do deploy do bloco (§8.2): classificador puro `classificarFalhaDeployBloco` (`motor-v3/src/deploy/block-failure.ts`) com block_reasons canônicas `feature_deploy_failed_code`/`feature_deploy_failed_infra` e default conservador `infraestrutura` para diagnóstico indeterminado; caminho atômico `failBlockBatchAtomically` na transação de `completeBatch` (falha, lote vinculado) — revoga `deploy_autorizado`, grava **um** bloqueio DA FUNCIONALIDADE (`tarefa_id`/`subtarefa_id` NULL, migration 0115), mantém as tarefas do bloco `completed` (sem `TASK_BLOCKED` por membro), devolve requests a `pending` sem batch (retenção GF10 os marca `aguardando_bloco`; re-autorização humana reenfileira — §8.2.5), cria tarefa de correção `deployfix-<batchId>` SOMENTE na classe código, alerta deduplicado no chat de cada membro (`[motor-v3:feature-deploy-failed:<func>:<batch>]`), base mantém o merge (fix-forward, nenhum git nesse caminho). Lote de bloco **nunca isola membros** (`handleComposedGateFailure`); lote avulso segue o caminho histórico byte a byte; falha transitória mantém o retry atual (`deferBatchForDrain`/`requeueForDeployRetry`). Ver §8.2, §5.2 e a linha GF12 no §9.
 > Atualização (04/12, task-p2-1176): **GF17 implementada** — ambiente de testes por funcionalidade (§7): sob demanda (`POST /api/motor/funcionalidade/:id/ambiente`), o motor sobe um **compose project dedicado** `biblioteca-test-<slug>` (portas próprias 3200–3299, volumes prefixados, MySQL compartilhado **sem migrations e sem Motor** — entrypoint da imagem API substituído), buildado de `feat/<slug>`, **sem nunca tocar blue/green** (R5). URL registrada em `ambiente_teste_url` (visível no Mapa de agentes), `GET` consolida o estado lendo o arquivo remoto, `DELETE` derruba. Reconciliador periódico (`AmbienteTesteReconciler`, boot + ciclo, claim `project:<slug>:ambiente-teste-reconciler`, barreira que nunca lança) faz teardown automático ao virar `concluida` (carência `GRACE_DAYS` default 2), renova/respeita vida máxima (`MAX_AGE_DAYS` default 7) e reaproveita `subindo`/`derrubando` órfãos (`OP_TIMEOUT` default 20 min). Flag `MOTOR_AMBIENTE_TESTE_ENABLED` (governança em `motor_configuracoes`, leitura por operação) desligada = 400 e zero I/O. Plano puro `ambiente-teste-plan.ts` (`RESERVADAS_PROD` hardcoded: 3003/3004/3010/3011/3306/3308/5174/5175/6280/8080/8084 — ambiente jamais colide com produção). Ver §7 e `docs/AMBIENTE-TESTE-FUNCIONALIDADE.md`.
+> Atualização (04/12, task-p2-1172): **GF13 implementada** — catálogo §8.3 registrado e **inerte por default**: seed migration `0117_gf13_catalogo_eventos_feature.sql` (4 eventos `feature_sync_conflict`/`feature_deploy_failed_code`/`feature_deploy_failed_infra`/`feature_fix_exhausted` + 1 padrão `exact`/`code` por evento + 4 primitivas + 4 ações compostas + 10 reações na ordem estrita do §8.3 + flags `MOTOR_FEATURES_ENABLED`/`MOTOR_FEATURES_AUTOFIX_ENABLED` via INSERT IGNORE com default desligado `'0'`; zero DDL; a análise reservava 0116, já publicado pela GF17) + primitivas canônicas em `motor-v3/src/primitives/feature.ts` (`createFeaturePrimitives` → `featureRevokeAuthorization`/`featureCreateFixTask`/`featureBlock`/`chatNotify`, registradas em `FEATURE_PRIMITIVES`; espelho byte a byte das chamadas diretas da GF12: revogação condicionada, tarefa `deployfix-<batchId>` idempotente por `external_id`, bloqueio com `funcionalidade_id`/tarefa NULL, chat dedup pelas âncoras existentes) + emitter `emitFeatureEvent` (`motor-v3/src/features/feature-event-emitter.ts`: gate de flag **antes de qualquer query de catálogo**, reações em ordem 1→2→3, nunca lança) costurado nos pontos já preparados da GF8/GF12 (`DeployConsumer` → `feature_sync_conflict` no hook de conflito da varredura; `DeployRepository.completeBatch` → `blockFailure.blockReason` no caminho de falha de lote vinculado, estritamente pós-commit; com flags ligadas, **zero duplicação** de efeito). `feature_fix_exhausted` nasce **seedado sem emitter** — o ponto de esgotamento de orçamento é decisão GF14/GF15. Ver §8.2/§8.3 e a linha GF13 no §9.
 
 ## 0. Decisões do Alexandre (01/12)
 
@@ -276,8 +277,9 @@ Mecânica real de `feat/<slug> → base` `--no-ff` + gate do conjunto + blue-gre
   featureStatusUpdated) ecoado somente após o commit. O caminho de falha jamais passa
   aqui — revogação de `deploy_autorizado`, bloqueio com `funcionalidade_id` e
   classificação código/infra são **GF12** (implementada 04/12, task-p2-1171 — falha
-  definitiva, §8.2); autofix via catálogo é **GF13/GF14** (pendentes, §8/§8.1 —
-  envelopam a chamada direta da GF12). Lote sem vínculo = no-op byte a byte.
+  definitiva, §8.2); o catálogo que envelopa a chamada direta foi registrado pela
+  **GF13** (implementada 04/12, task-p2-1172 — §8.3/§9; flags desligadas = inerte); o
+  autofix em si segue **GF14/GF15** (pendentes, §8.1). Lote sem vínculo = no-op byte a byte.
 - **Testes:** `deploy-block-claim-batch` (claim dedicado), `deploy-consumer-block-compose`
   (compose --no-ff, contenção, conflito), `deploy-consumer-block-promote` +
   `deploy-consumer-block-promote-git` (promote idempotente/stale-base/push único),
@@ -346,7 +348,7 @@ Como cada funcionalidade = 1 branch, o ambiente individual fica trivial:
 - Evolução possível: 1 ambiente efêmero por funcionalidade ativa sob demanda,
   com dados de seed — decisão adiada até o fluxo principal estar rodando.
 
-## 8. Gestão de falhas — conflito de merge e deploy falho (§8.2 **IMPLEMENTADA** — GF12, task-p2-1171, 04/12; §8.1 autofix e §8.3 catálogo seguem PROPOSTA — GF14/GF13)
+## 8. Gestão de falhas — conflito de merge e deploy falho (§8.2 **IMPLEMENTADA** — GF12, task-p2-1171, 04/12; §8.3 catálogo **IMPLEMENTADO** — GF13, task-p2-1172, 04/12, flags desligadas por default = inerte; §8.1 autofix segue PROPOSTA — GF14/GF15)
 
 Princípio unificador: o motor se autocorrige criando **tarefa de correção dentro da
 própria funcionalidade**; bloqueio só no nível de **funcionalidade** (nunca das
@@ -404,18 +406,23 @@ promote × tarefa de correção).
 - **Bloco não se divide (gate):** `handleComposedGateFailure` devolve `{ isolated: false }` ANTES de qualquer atribuição/isolamento por cherry-pick quando `batch.funcionalidadeId != null` — em lote de bloco o gate vermelho é falha definitiva do bloco inteiro (isolamento por membro é só de lote avulso). `composeDeployResultReason` anexa `payload.diagnostic`/cauda do output (5 últimas linhas, corte em 500) ao reason do `DEPLOY_BATCH_RESULT_RECEIVED` para o classificador distinguir build quebrado no script (código) de host caído (infra).
 - **API (subtarefa 5):** exposição `bloqueios_ativos` (lista/item de funcionalidade) e `bloqueios_funcionalidade_ativos` (detalhe da tarefa) + resolução de bloqueios na re-autorização — ver §5.2.
 
-> **Fronteira GF12 × GF13/GF14 (decisão registrada 04/12):** os eventos/reações do
-> §8.3 ainda não existem em catálogo — a GF12 implementou as reações de
+> **Fronteira GF12 × GF13/GF14 (decisão registrada 04/12; envelopada pela GF13 — task-p2-1172, 04/12):** os eventos/reações do
+> §8.3 ainda não existiam em catálogo quando a GF12 implementou as reações de
 > `feature_deploy_failed_code`/`feature_deploy_failed_infra` (revogar autorização,
 > criar tarefa de correção, bloquear, notificar) por **chamada direta** no
 > `DeployRepository`/`DeployConsumer`, atrás do vínculo de lote + flag
-> `MOTOR_FEATURES_ENABLED` já existente. A GF13 (seed do catálogo §8.3 +
-> `MOTOR_FEATURES_AUTOFIX_ENABLED`) e a GF14 (autofix de conflito §8.1) devem
-> **envelopar** esse comportamento — migrar a decisão para o catálogo sem mudar a
-> semântica — porque catálogo e flags estavam pendentes e não podiam travar o aceite
-> do piloto [M].
+> `MOTOR_FEATURES_ENABLED` já existente — catálogo e flags pendentes não podiam travar o aceite
+> do piloto [M]. **Estado atual:** a GF13 **envelopou** essa decisão no catálogo (seed `0117` +
+> primitivas `src/primitives/feature.ts` + emitter `emitFeatureEvent` costurado nos mesmos pontos
+> pós-commit da GF8/GF12), **sem nenhuma mudança de semântica na GF12**: a chamada direta permanece
+> byte a byte e, com as flags do evento ligadas, as reações do catálogo usam as primitivas
+> idempotentes (revogação condicionada → 0 rows na reentrega, dedup por
+> `external_id=deployfix-<batchId>`, âncoras de chat `featureSyncConflictMarker`/
+> `markerAlertaFalhaDeployBloco`) — zero duplicação de efeito. `feature_fix_exhausted` está
+> **seedado sem emitter** até GF14/GF15 definirem o ponto de esgotamento de orçamento; o autofix
+> de conflito (§8.1) segue GF14.
 
-### 8.3 Catálogo — novos eventos/reações
+### 8.3 Catálogo — novos eventos/reações — **IMPLEMENTADO (GF13, task-p2-1172, 04/12)**
 
 | Evento | Reações (occurrence) | Flag |
 |---|---|---|
@@ -425,9 +432,14 @@ promote × tarefa de correção).
 | `feature_fix_exhausted` | 1 → `feature_block` (bloqueios + `funcionalidade_id`) · 2 → `chat_notify` (decisão humana) | `MOTOR_FEATURES_ENABLED` |
 
 > Desde a GF12 (04/12, task-p2-1171) as duas linhas de `feature_deploy_failed_*`
-> estão **implementadas por chamada direta** (sem catálogo/reações configuráveis —
-> ver fronteira no §8.2); a GF13 registra esses eventos no catálogo e os converte em
-> reações governadas por flag, preservando a semântica entregue.
+> têm execução por chamada direta; a GF13 (04/12, task-p2-1172) **registrou os 4 eventos
+> acima no catálogo** (seed `0117_gf13_catalogo_eventos_feature.sql`) e os converteu em
+> reações governadas por flag (`emitFeatureEvent` nos pontos preparados da GF8/GF12 —
+> ver fronteira no §8.2 e linha GF13 no §9), preservando integralmente a semântica
+> entregue. A tabela é o conteúdo real seedado (1 padrão `exact`/`code` por evento,
+> 10 reações na ordem exata, ações compostas com eco `log`); `feature_fix_exhausted`
+> permanece **seedado sem emitter** até GF14/GF15. Com as duas flags desligadas
+> (default da seed), nenhuma linha tem efeito.
 
 ## 9. Fatiamento em tarefas pequenas e verificáveis (planejamento operacional)
 
@@ -483,13 +495,14 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 
 > **Fronteira com a GF12 (entregue 04/12):** a GF12 implementou as reações de falha de
 > deploy do bloco (§8.2) por chamada direta no motor, porque catálogo e flags ainda não
-> existem. GF13 deve registrar `feature_deploy_failed_*` no catálogo envelopando a
-> chamada direta (sem mudança de semântica); GF14/GF15 tratam dos autofix de conflito
-> (§8.1) e de deploy por código em catálogo, respectivamente.
+> existiam. A GF13 registrou `feature_deploy_failed_*` no catálogo envelopando a chamada
+> direta, sem mudança de semântica (**implementada 04/12, task-p2-1172**); GF14/GF15 tratam
+> dos autofix de conflito (§8.1) e de deploy por código em catálogo, respectivamente —
+> `feature_fix_exhausted` está seedado na 0117 sem emitter até lá.
 
 | # | Tarefa | Escopo | Aceite |
 |---|--------|--------|--------|
-| GF13 | Seed do catálogo | Eventos/reações §8.3 + flags `MOTOR_FEATURES_ENABLED` / `MOTOR_FEATURES_AUTOFIX_ENABLED` (seed migration + flagResolver nos pontos) | Teste do catálogo: eventos classificam e disparam ações na ordem; flags desligadas = zero efeito |
+| GF13 ✅ | Seed do catálogo + flags | **Implementada (task-p2-1172, subtarefas 1–5; commits `61bff3ad`→`39d8b9aa`, 04/12):** Subtarefa 1 — seed migration `0117_gf13_catalogo_eventos_feature.sql` (a análise reservava 0116, já publicado pela GF17/task-p2-1176 — decisão registrada no cabeçalho do arquivo): INSERT puro sem DDL; 4 eventos §8.3 em `motor_events` (category 'erro', scope 'projeto' — o enum não tem 'funcionalidade' e estendê-lo seria DDL; prioridades 62–65, livres após a 0106), 1 padrão `exact`/`code` por evento, 4 primitivas em `motor_primitives`, 4 ações compostas em `motor_actions` (primitiva canônica + eco `log`; `on_partial_failure='continue'`, não-terminal), 10 reações em `motor_reactions` na ordem exata do §8.3 (occurrence 1→2→3; `params_json.flag` documenta a flag governante) e as 2 flags em `motor_configuracoes` via INSERT IGNORE (nunca sobrescreve valor existente) com **default desligado ('0')**. Subtarefa 2 — primitivas canônicas em `motor-v3/src/primitives/feature.ts` (`createFeaturePrimitives`; instâncias `featureRevokeAuthorization`/`featureCreateFixTask`/`featureBlock`/`chatNotify` registradas no índice `FEATURE_PRIMITIVES`; `PrimitiveResult` ganha campo `message` aditivo para a causa registrada no `on_partial_failure`): espelho da semântica GF8/GF12 — revogação condicionada (`deploy_autorizado=1` como condição; reentrega → 0 rows), tarefa de correção idempotente por `external_id=deployfix-<batchId>` com TASK_CREATED/TASK_RESUME_REQUESTED apenas no INSERT real e classe infraestrutura nunca gera tarefa, bloqueio com `funcionalidade_id`+`tarefa_id` NULL (0115) dedup por `block_command`, chat via `insertDeduplicatedChatMessage` com as âncoras existentes. Subtarefa 3 — emitter `emitFeatureEvent` (`motor-v3/src/features/feature-event-emitter.ts`): gate de flag **antes de qualquer query de catálogo** (`feature_sync_conflict`/`feature_deploy_failed_code` → `MOTOR_FEATURES_AUTOFIX_ENABLED`, constante nova exportada por `feature-provision.ts`; `feature_deploy_failed_infra`/`feature_fix_exhausted` → `MOTOR_FEATURES_ENABLED`; desligada/ausente/ilegível ou evento sem flag mapeada = no-op imediato sem query), modelo **ordenado** occurrence 1→2→3 (não o progressivo do `EventClassifier` — preserva a cascata entregue da GF12), respeita `condition`/`version`/`active` das reações, **nunca lança** para o chamador (resultados/eco `feature_event_emitted`/`feature_event_skipped`/`feature_event_failed`); reusa `CatalogLoader`/`ActionExecutor`/`RuleEvaluator`/`createGovernanceFlagResolver`. Subtarefa 4 — wiring nos pontos já preparados (emissor injetável p/ teste): `DeployConsumer` — hook de conflito da varredura GF8, após eco e alerta existentes → `feature_sync_conflict`; `DeployRepository.completeBatch` — caminho de falha de lote vinculado, estritamente pós-commit → `blockFailure.blockReason` (`feature_deploy_failed_code`/`feature_deploy_failed_infra`); efeitos diretos GF8/GF12 intocados e, com a flag ligada, **zero duplicação** (primitivas idempotentes + mesmas âncoras/`external_id`); `feature_fix_exhausted` **sem emissor** (seed-only — ponto de esgotamento é decisão GF14/GF15). Subtarefa 5 — aceite do catálogo contra o seed real aplicado em MySQL | Teste do catálogo: eventos classificam e disparam ações na ordem; flags desligadas = zero efeito — coberto por `primitives-feature-gf13` (22 casos: idempotência e semântica de cada primitiva, paridade com a chamada direta da GF12), `feature-event-emitter` (25: gate de flag antes de query, evento sem flag = zero query, ordem 1→2→3, reação inativa/condição falsa pulada sem quebrar a ordem, falha de catálogo/SQL nunca lança), `gf13-feature-event-wiring-e2e` (9: hooks reais `DeployConsumer`/`DeployRepository`, emissão pós-commit, flag desligada = no-op byte a byte, sem duplicação com flag ligada, GF8/GF12 intactos), `feature-catalog-gf13` (MySQL real scratch: 0117 é seed puro, catálogo carregado pelo `CatalogLoader` real — 4 eventos/10 reações na ordem exata —, reexecução idempotente, e cada evento classifica e dispara as ações na ordem com resolver real lendo `motor_configuracoes`) e `feature-flags-inert-gf13` (default '0' do seed: `flag_desativada` com o SELECT da flag como única query vista — zero query de catálogo, zero efeito colateral) — as duas últimas seguem o padrão `mysql-regression-support` do projeto e exigem `MOTOR_MYSQL_*`; regressões `feature-sync-exec`, `feature-sync-alert`, `deploy-consumer-feature-sweep`, `deploy-repository-block-failure-gf12`, `deploy-consumer-block-failure-gf12`, `gf12-block-deploy-failure-e2e`, `gf11-block-deploy-e2e`, `rollout-policy`, `governed-failure-handler` |
 | GF14 | Autofix de conflito (§8.1) | Criação automática de tarefa de correção na feat (máx. 1 aberta) com briefing: arquivos, lado base, lado feat, SHAs; resolução validada por gate + revisão do analista | Teste: conflito gera 1 tarefa com briefing completo; conflito adicional com tarefa aberta não duplica |
 | GF15 | Autofix de deploy por código | Mesma mecânica da GF14 com diagnóstico do deploy no briefing | Teste análogo |
 
@@ -503,7 +516,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 ### Ordem, paralelismo e piloto
 
 - **Conjunto mínimo do piloto [M]:** GF1 → GF2 → GF4 → GF5 → GF6 → GF7 → GF8 → GF10 → GF11.
-- Sequência completa: mínimo, depois GF12 → GF9 → GF13 → GF14 → GF15 → GF3 → GF16 → GF17. *(status real 04/12: GF1–GF12 + GF17 entregues — GF9/GF3 anteciparam na prática e GF17 veio antes das GF13–GF16; faltam GF13–GF16.)*
+- Sequência completa: mínimo, depois GF12 → GF9 → GF13 → GF14 → GF15 → GF3 → GF16 → GF17. *(status real 04/12: GF1–GF13 + GF17 entregues — GF9/GF3 anteciparam na prática e GF17/GF13 vieram antes das GF14–GF16; faltam GF14–GF16.)*
 - **Paralelizáveis (DEV local):** GF7 (pura) e a policy da GF10; GF3 (UI) liberada após GF2.
 - **As tarefas GF rodam no fluxo ATUAL** (avulsas, lote oportunista). O mecanismo de
   blocos só passa a ser usado no piloto: a funcionalidade "Revisão do Analista"
