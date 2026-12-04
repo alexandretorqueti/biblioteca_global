@@ -482,8 +482,12 @@ export class WorkerLauncher {
 
   /**
    * Finaliza uma execução cuja sessão sobreviveu ao restart do Motor.
-   * Não envia prompt e não cria sessão: valida exatamente a resposta já
-   * produzida pelo Console e executa os mesmos gates do fluxo normal.
+   * Não cria sessão nem reenvia o briefing: valida exatamente a resposta já
+   * produzida pelo Console e executa os mesmos gates do fluxo normal. Antes de
+   * bloquear por "conclusão sem diff", emite exatamente um re-brief corretivo
+   * na MESMA sessão, ensinando o marcador ::NO_CHANGES:: e os caminhos de
+   * evidência aceitos (espelha o correctiveContext do laço principal —
+   * incidente 1718, 2026-12-03).
    */
   async recoverCompletedTask(
     context: PrimitiveContext,
@@ -540,9 +544,31 @@ export class WorkerLauncher {
           buildPassed: true, ...(context.model ? { model: context.model } : {}),
         }
       }
+      const blockError = wrongCheckoutDiagnostic?.summary
+        ?? 'A sessão recuperada declarou conclusão, mas não alterou o worktree autorizado'
+      // Re-brief corretivo único (incidente 1718, 2026-12-03): o caminho de
+      // sessão recuperada era de tentativa única e bloqueava sem jamais
+      // re-orientar o DEV — que podia não ter recebido o ensino do marcador
+      // ::NO_CHANGES::. Antes do bloqueio, pergunta-se UMA vez à MESMA sessão
+      // (nunca se cria outra). Sessão inativa/erro de envio mantém o bloqueio
+      // simples; diagnóstico de checkout errado já tem orientação própria e
+      // não se re-briefa.
+      if (!wrongCheckoutDiagnostic && context.sessionId) {
+        const rebriefedResponse = await this.rebriefRecoveredSessionForNoChanges(context, blockError)
+        if (rebriefedResponse) {
+          context.logger?.info('Sessão recuperada concluiu com ::NO_CHANGES:: após re-brief corretivo', {
+            sessionId: context.sessionId,
+            attempts: 1,
+          })
+          return {
+            success: true, response: rebriefedResponse, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true,
+            ...(context.model ? { model: context.model } : {}),
+          }
+        }
+      }
       return {
         success: false,
-        error: wrongCheckoutDiagnostic?.summary ?? 'A sessão recuperada declarou conclusão, mas não alterou o worktree autorizado',
+        error: blockError,
         attempts: 1,
         hasChanges: false,
         ...(wrongCheckoutDiagnostic ? { wrongCheckoutDiagnostic } : {}),
@@ -578,6 +604,55 @@ export class WorkerLauncher {
       ...('runId' in gate && gate.runId ? { postDevRunId: gate.runId } : {}),
       ...('preExistingFailureCount' in gate && gate.preExistingFailureCount ? { preExistingFailureCount: gate.preExistingFailureCount } : {}),
       ...('resolvedFailureCount' in gate && gate.resolvedFailureCount ? { resolvedFailureCount: gate.resolvedFailureCount } : {}),
+    }
+  }
+
+  /**
+   * Re-brief corretivo único na sessão recuperada (sem loop, sem sessão nova).
+   * Espelha o correctiveContext do laço principal de executeTask: explica o
+   * marcador ::NO_CHANGES:: (regex /::NO_CHANGES::/i em parseReply), exige o
+   * relatório de validação por extenso e lista os caminhos de evidência
+   * aceitos pelo gate. Re-parseia e re-verifica o git com a nova resposta.
+   * Retorna a nova resposta somente quando ela conclui com ::DONE::
+   * ::NO_CHANGES:: e o worktree continua sem alterações; qualquer outro
+   * resultado (envio falho, timeout, sessão morta, resposta sem marcador,
+   * erro de parse/git) devolve null e o chamador mantém o bloqueio original.
+   */
+  private async rebriefRecoveredSessionForNoChanges(
+    context: PrimitiveContext,
+    blockError: string,
+  ): Promise<string | null> {
+    const failed = (motivo: string, extra?: Record<string, unknown>): null => {
+      context.logger?.warn('Re-brief corretivo da sessão recuperada não concluiu; mantendo bloqueio original', {
+        sessionId: context.sessionId,
+        motivo,
+        ...extra,
+      })
+      return null
+    }
+    try {
+      const message = [
+        `${blockError}.`,
+        ...buildNoChangesInstruction(),
+        `Entregas sem diff aceitas pelo gate: (a) relatório de validação por extenso + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada na base — aponte o commit.`,
+        'Esta é uma reorientação corretiva única nesta sessão. Não repita o trabalho nem altere código apenas para produzir diff: se não havia alteração legítima a fazer, responda agora com o relatório de validação (comandos e resultados) e finalize com ::DONE:: ::NO_CHANGES:: na última linha.',
+      ].join('\n')
+      const sendResult = await sendMessage.handler(context, { message })
+      if (!sendResult.success) return failed('envio', { error: sendResult.error })
+      const waitResult = await waitForCompletion.handler(context, { timeoutMs: this.config.timeoutMs })
+      if (!waitResult.success) return failed('aguardar', { error: waitResult.error })
+      const newResponse = waitResult.data?.response ?? ''
+      if (!newResponse.trim()) return failed('resposta vazia')
+      const parseResult = await parseReply.handler(context, { response: newResponse })
+      if (!parseResult.success) return failed('parse', { error: parseResult.error })
+      if (!parseResult.data?.hasDoneMarker || !parseResult.data?.noChangesNeeded) return failed('resposta sem ::NO_CHANGES::')
+      const verifyResult = await verifyGit.handler(context, {})
+      if (!verifyResult.success) return failed('git', { error: verifyResult.error })
+      const hasNewChanges = (verifyResult.data?.hasChanges ?? false) || await hasCommittedBaselineCorrection(context)
+      if (hasNewChanges) return failed('worktree passou a ter alterações após o re-brief')
+      return newResponse
+    } catch (error: unknown) {
+      return failed('exceção', { error: error instanceof Error ? error.message : String(error) })
     }
   }
 

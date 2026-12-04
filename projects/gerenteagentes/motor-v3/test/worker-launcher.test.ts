@@ -709,6 +709,132 @@ describe('WorkerLauncher', () => {
     ])
     expect(onModelFailure).toHaveBeenCalledWith('modelo-sem-cota', 'Run falhou: 429 quota exhausted')
   })
+
+  // ── Re-brief corretivo único na sessão recuperada (incidente 1718, 2026-12-03) ──
+  describe('recoverCompletedTask: re-brief corretivo ::NO_CHANGES:: na sessão recuperada', () => {
+    const recoveredDoneNoDiff = { success: true, data: { hasDoneMarker: true, noChangesNeeded: false } }
+    const recoveredDoneNoChanges = { success: true, data: { hasDoneMarker: true, noChangesNeeded: true } }
+    const noChangesReply = 'Relatório de validação: npm test → exit 0; git status limpo; bootstrap já satisfeito na base. ::DONE:: ::NO_CHANGES::'
+
+    it('DONE sem diff na recuperada recebe exatamente 1 re-brief na mesma sessão e é aceito após o marcador', async () => {
+      mockContext.sessionId = 'sessao-recuperada-1718'
+      mockContext.consoleApi = { sendMessage: vi.fn(), getSessionStatus: vi.fn() }
+      mocks.parseReply.handler
+        .mockResolvedValueOnce(recoveredDoneNoDiff)
+        .mockResolvedValueOnce(recoveredDoneNoChanges)
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: noChangesReply } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::')
+
+      expect(result).toMatchObject({
+        success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true,
+      })
+      expect(result.response).toContain('::NO_CHANGES::')
+      // um único re-brief, na MESMA sessão (sessionId original preservado)
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.sendMessage.handler).toHaveBeenCalledWith(mockContext, { message: expect.stringContaining('::NO_CHANGES::') })
+      expect(mockContext.sessionId).toBe('sessao-recuperada-1718')
+      expect(mocks.waitForCompletion.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+      // o re-brief espelha o correctiveContext do laço principal: ensina o marcador
+      // e lista os caminhos de evidência aceitos pelo gate
+      const rebriefText = String(mocks.sendMessage.handler.mock.calls[0][1].message)
+      expect(rebriefText).toContain('relatório de validação')
+      expect(rebriefText).toContain('Entregas sem diff aceitas pelo gate')
+      expect(rebriefText).toContain('reorientação corretiva única')
+    })
+
+    it('DONE + ::NO_CHANGES:: já na primeira resposta recuperada é aceito direto, sem re-brief (worktree limpo)', async () => {
+      mockContext.sessionId = 'sessao-recuperada-com-marcador'
+      mockContext.consoleApi = { sendMessage: vi.fn(), getSessionStatus: vi.fn() }
+      mocks.parseReply.handler.mockResolvedValue(recoveredDoneNoChanges)
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, noChangesReply)
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.sendMessage.handler).not.toHaveBeenCalled()
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+    })
+
+    it('sem sessionId (sessão morta/ausente) mantém bloqueio simples, sem re-brief e sem nova sessão', async () => {
+      // mockContext NÃO tem sessionId — recuperação de sessão que não sobreviveu
+      mocks.parseReply.handler.mockResolvedValue(recoveredDoneNoDiff)
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+      expect(mocks.sendMessage.handler).not.toHaveBeenCalled()
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+    })
+
+    it('envio falho na sessão inativa mantém o bloqueio original sem segundo re-brief', async () => {
+      mockContext.sessionId = 'sessao-inativa'
+      mocks.parseReply.handler.mockResolvedValue(recoveredDoneNoDiff)
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: false, error: 'Erro ao enviar mensagem: sessão não encontrada' })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+    })
+
+    it('segunda resposta sem marcador leva bloqueio imediato — nunca há 2º re-brief', async () => {
+      mockContext.sessionId = 'sessao-recuperada-teimosa'
+      mocks.parseReply.handler.mockResolvedValue(recoveredDoneNoDiff)
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Achei tudo pronto. ::DONE::' } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('não alterou o worktree autorizado')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.waitForCompletion.handler).toHaveBeenCalledTimes(1)
+      // parseReply: primeira resposta + resposta do re-brief (sem nova rodada)
+      expect(mocks.parseReply.handler).toHaveBeenCalledTimes(2)
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+    })
+
+    it('diagnóstico de checkout errado mantém bloqueio direto, sem re-brief', async () => {
+      const mainRepo = mkdtempSync(`${tmpdir()}/motor-wrong-checkout-`)
+      const worktree = mkdtempSync(`${tmpdir()}/motor-wrong-checkout-wt-`)
+      try {
+        execFileSync('git', ['init'], { cwd: mainRepo })
+        writeFileSync(`${mainRepo}/fora-do-escopo.txt`, 'alteração no repositório principal\n')
+        mockContext.sessionId = 'sessao-checkout-errado'
+        mockContext.repoPath = mainRepo
+        mockContext.worktreePath = worktree
+        mocks.parseReply.handler.mockResolvedValue(recoveredDoneNoDiff)
+        mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+        const result = await launcher.recoverCompletedTask(mockContext, 'Concluí sem alterar nada ::DONE::')
+
+        expect(result.success).toBe(false)
+        expect(result.wrongCheckoutDiagnostic).toBeDefined()
+        expect(result.error).toContain('não alterou o worktree autorizado')
+        // guard: wrongCheckout → bloqueio direto, nenhum re-brief enviado
+        expect(mocks.sendMessage.handler).not.toHaveBeenCalled()
+        expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+        expect(mocks.createSession.handler).not.toHaveBeenCalled()
+      } finally {
+        rmSync(mainRepo, { recursive: true, force: true })
+        rmSync(worktree, { recursive: true, force: true })
+      }
+    })
+  })
 })
 
 describe('hasExternalOperationEvidence', () => {
