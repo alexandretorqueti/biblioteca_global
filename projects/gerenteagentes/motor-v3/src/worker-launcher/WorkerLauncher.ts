@@ -12,6 +12,7 @@ import type { PrimitiveContext } from '../primitives/types.js'
 import { createSession, sendMessage, waitForCompletion, parseReply, verifyGit, runBuild } from '../primitives/index.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { LoopAbortSignal } from '../execution/ReadLoopGuard.js'
+import { buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
@@ -383,9 +384,23 @@ export class WorkerLauncher {
             lastError = wrongCheckoutDiagnostic?.summary
               ?? 'O programador declarou conclusão, mas não alterou o worktree autorizado'
             failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
-            correctiveContext = wrongCheckoutDiagnostic
-              ? `${lastError}\nMova ou refaça as alterações exclusivamente no worktree autorizado: ${context.worktreePath}. Não edite o checkout principal (${context.repoPath}).`
-              : ''
+            if (wrongCheckoutDiagnostic) {
+              correctiveContext = `${lastError}\nMova ou refaça as alterações exclusivamente no worktree autorizado: ${context.worktreePath}. Não edite o checkout principal (${context.repoPath}).`
+            } else {
+              // Re-orientação corretiva (incidente 1718, 2026-12-03): conclusão sem
+              // diff pode ser legítima e o DEV pode nunca ter recebido o ensino do
+              // marcador. Em vez de apenas repetir "não alterou o worktree" (ou
+              // seguir sem contexto algum), explica o ::NO_CHANGES:: e as portas de
+              // evidência do gate: marcador, base já entregue e evidência legacy.
+              correctiveContext = [
+                `${lastError}.`,
+                ...buildNoChangesInstruction(),
+                `Entregas sem diff aceitas pelo gate: (a) relatório de validação + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada na base — aponte o commit; (c) subtarefa legada sem completion_kind: validação documentada nesta sessão com o repositório principal limpo.`,
+              ].join('\n')
+              // O re-brief só é útil à sessão que executou a validação; uma sessão
+              // nova repetiria o trabalho e o mesmo mal-entendido.
+              reusableSessionModel = model
+            }
             context.generation++
             continue
           }
@@ -678,8 +693,10 @@ export function hasExternalOperationEvidence(response: string): boolean {
  * Pedido de continuação enviado à MESMA sessão DEV: o trabalho e o contexto já
  * estão lá; o agente só precisa concluir, validar e responder com ::DONE::.
  * Usado quando o run para sem resposta final ou sem o marcador de conclusão.
+ * Inclui o ensino do ::NO_CHANGES:: (incidente 1718): se não havia alteração a
+ * fazer, a conclusão válida é relatório por extenso + ::DONE:: ::NO_CHANGES::.
  */
-function buildContinuationPrompt(taskDescription: string | DevelopmentPrompt, context: PrimitiveContext): string {
+export function buildContinuationPrompt(taskDescription: string | DevelopmentPrompt, context: PrimitiveContext): string {
   const original = normalizePrompt(taskDescription)
   return [
     original.context,
@@ -688,6 +705,7 @@ function buildContinuationPrompt(taskDescription: string | DevelopmentPrompt, co
     'A execução anterior foi encerrada sem o protocolo de conclusão.',
     `Revise o trabalho já feito no workspace ${context.worktreePath}, conclua as validações necessárias e responda com um resumo final.`,
     'Inclua obrigatoriamente o marcador ::DONE:: na resposta final.',
+    ...buildNoChangesInstruction(),
   ].filter((part): part is string => Boolean(part)).join('\n')
 }
 
