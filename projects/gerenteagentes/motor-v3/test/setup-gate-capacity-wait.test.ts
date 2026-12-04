@@ -171,6 +171,37 @@ describe('gate de setup — espera de capacidade, nunca bloqueio', () => {
     expect(wait?.params[9]).toContain('tentativa 3 de 3')
   })
 
+  it('sub-motivo setup_bloqueado: projeto com bloqueio aberto persiste state/error/detail e nunca re-dispara', async () => {
+    const { connection, calls } = connectionMock(
+      lockedRow({ setup_status: 'blocked' }),
+      {
+        slug: 'marketingglobal',
+        setup_status: 'blocked',
+        setup_error: 'Bloqueio 3631 (subtask_terminal_failure) na missão de setup setup-marketingglobal (tarefa 1181)',
+        geracoes_ativas: 0,
+        ultima_geracao_status: 'completed',
+        ultima_geracao_erro: null,
+        setup_redispatch_count: 0,
+        setup_redispatch_last_at: null,
+      },
+    )
+    const repository = repositoryWith(connection)
+
+    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe('capacity_waiting')
+
+    const wait = calls.find(call => call.sql.includes('capacity_wait_setup_state=?'))
+    expect(wait).toBeDefined()
+    expect(wait!.params[7]).toBe('setup_bloqueado')
+    expect(wait!.params[8]).toContain('Bloqueio 3631')
+    expect(wait!.params[9]).toContain('BLOQUEADO')
+    expect(wait!.params[9]).toContain('intervenção humana')
+    // Guarda anti-re-disparo (blocked->queued proibido): nenhum UPDATE de
+    // re-disparo e nenhum TASK_ENQUEUED no outbox nesta passagem.
+    expect(calls.some(call => call.sql.includes("SET setup_status = 'queued'"))).toBe(false)
+    expect(calls.some(call => call.sql.includes('INSERT INTO motor_outbox'))).toBe(false)
+    expect(calls.some(call => call.sql.includes('INSERT INTO bloqueios'))).toBe(false)
+  })
+
   it('projeção capacityWait expõe setupState/setupError/detail quando presentes (GET /api/motor/task/:id)', async () => {
     const repository = new MySqlTaskCoordinatorRepository({
       getConnection: vi.fn(),
@@ -210,6 +241,48 @@ describe('gate de setup — espera de capacidade, nunca bloqueio', () => {
       setupError: 'artefato ausente',
       detail: "setup do projeto 'gestao-de-tarefas-global' FALHOU",
     })
+  })
+
+  it('projeção capacityWait aceita o sub-motivo setup_bloqueado com setupError do bloqueio (GET /api/motor/task/:id)', async () => {
+    const bloqueio = 'Bloqueio 3631 (subtask_terminal_failure) na missão de setup setup-marketingglobal (tarefa 1181)'
+    const repository = new MySqlTaskCoordinatorRepository({
+      getConnection: vi.fn(),
+      query: vi.fn(async (sql: string) => {
+        const text = String(sql)
+        if (text.includes('f.capacity_wait_setup_state') && text.includes('FROM tarefas t')) {
+          return [[{
+            id: 42, external_id: 'task-1', titulo: 't', descricao: null, tipo: 'desenvolvimento',
+            repo_path: null, project_layout: 'monorepo', paused_at: null, auto_start: 1,
+            setup_status: 'blocked', analysis_started_at: null, analysis_execution_id: null,
+            projeto_id: 7, terminal_status: null, subtask_count: 0, blocked_count: 0,
+            project_slug: 'marketingglobal', agente_id: 'a',
+            capacity_wait_phase: 'analysis', capacity_wait_reason_code: 'setup_not_verified',
+            capacity_wait_limit_scope: 'project', capacity_wait_limit_value: 0,
+            capacity_wait_provider: null, capacity_wait_retry_at: null,
+            capacity_wait_setup_state: 'setup_bloqueado',
+            capacity_wait_setup_error: bloqueio,
+            capacity_wait_detail: "setup do projeto 'marketingglobal' BLOQUEADO aguardando intervenção humana",
+          }], []]
+        }
+        if (text.includes('resource_wait_key')) {
+          return [[{
+            id: 42, task_type: 'desenvolvimento', paused_at: null, resource_wait_key: null,
+            analysis_started_at: null, clarification_pending_at: null, integration_confirmed_at: null,
+            terminal_status: null, awaiting_interaction: 0, has_active_blocker: 0,
+            deploy_succeeded: 0, deploy_failed: 0, administrative_deploy_cancelled: 0, active_monitor_fix: 0,
+          }], []]
+        }
+        return [[], []]
+      }),
+    } as unknown as Pool)
+
+    const snapshot = await repository.getTask('task-1')
+    expect(snapshot!.capacityWait).toMatchObject({
+      reasonCode: 'setup_not_verified',
+      setupState: 'setup_bloqueado',
+      setupError: bloqueio,
+    })
+    expect(snapshot!.capacityWait!.detail).toContain('BLOQUEADO')
   })
 
   it('migration 0099 resolve bloqueios legados setup_not_verified de forma idempotente e o código não os cria mais', async () => {
