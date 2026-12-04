@@ -26,7 +26,10 @@ const LIMITE_CHAVE = 1024
  */
 export function nomeArquivoSeguro(nome: string): string {
   const semCaminho = basename((nome ?? "").replace(/\\/g, "/"))
-  const sanitizado = semCaminho.replace(/[^A-Za-z0-9._-]/g, "_")
+  // Pontos à esquerda viram '_': nada de "..foo"/".." como nome final.
+  const sanitizado = semCaminho
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/^\.+/, "_")
   return (sanitizado.length > 0 ? sanitizado : "arquivo").slice(0, 255)
 }
 
