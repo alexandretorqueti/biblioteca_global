@@ -14,6 +14,11 @@
  *   `external_id=deployfix-<batchId>` (`externalIdTarefaCorrecaoDeploy`),
  *   briefing igual ao da GF12 (diagnóstico + merge commit M + fix-forward);
  *   só classe 'codigo' (infraestrutura nunca gera tarefa).
+ *   GF14 (task-p2-1173, subtarefa 2): quando o contexto/metadata traz
+ *   `eventCode='feature_sync_conflict'` (injeção do emitter), o MESMO código
+ *   atende §8.1 — ramo `syncfix-<func>-<baseSha>` com portão "máximo 1
+ *   aberta por funcionalidade" e briefing de conflito
+ *   (`features/sync-fix-task.ts`); sem o eventCode, caminho GF12 byte a byte.
  * - `feature_block`: §8.2 item 2 — UM bloqueio da funcionalidade
  *   (tarefa_id/subtarefa_id NULL, migration 0115), dedup por `block_command`
  *   ativo ainda não resolvido.
@@ -29,6 +34,12 @@
 
 import { externalIdTarefaCorrecaoDeploy, markerAlertaFalhaDeployBloco } from '../deploy/block-failure.js'
 import { featureSyncConflictMarker } from '../features/feature-sync-alert.js'
+import {
+  CLAUSULA_SQL_TAREFA_ABERTA,
+  PREFIXO_EXTERNAL_ID_SYNC_FIX,
+  buildFeatureSyncFixBriefing,
+  externalIdTarefaCorrecaoSync,
+} from '../features/sync-fix-task.js'
 import { insertDeduplicatedChatMessage, type ChatAlertConnection } from '../execution/blockerChatAlert.js'
 import { createQueueMessage } from '../queue/QueueMessage.js'
 import { insertOutboxMessage } from '../queue/outboxInsert.js'
@@ -155,6 +166,132 @@ export function buildFeatureFixBriefing(input: {
 }
 
 /**
+ * GF14 (§8.1, task-p2-1173, subtarefa 2) — ramo de origem `feature_sync_conflict`
+ * do `feature_create_fix_task`. Executado DENTRO do try/catch do handler: qualquer
+ * erro de SQL vira falha estruturada (invariante de falha do gate do executor).
+ *
+ * Ordem canônica §8.1 item 2:
+ * 1. Dedup primário "máximo 1 tarefa syncfix ABERTA por funcionalidade" —
+ *    predicado `CLAUSULA_SQL_TAREFA_ABERTA` da subtarefa 1 (LEFT JOIN
+ *    `task_runtime_facts`); existente → sucesso estruturado
+ *    `{ created:false, skipped:'open_fix_task_exists', existingTaskId }` sem
+ *    INSERT e sem eventos. O prefixo `syncfix-` limita o portão à família do
+ *    conflito §8.1: tarefas `deployfix-` (§8.2) nunca bloqueiam a criação de
+ *    correção de conflito, nem o inverso.
+ * 2. `projeto_id`: params → fallback `projetos_captados` via `project_slug`
+ *    da funcionalidade (mesmo join da varredura GF8); sem projeto, skip
+ *    estruturado `sem_projeto_id` como na GF12 (zero INSERT, zero outbox).
+ * 3. Inputs do briefing vindos do envelope do emitter
+ *    (`metadata.arquivos/baseSha/featSha/slug/branch`, propagados pelo
+ *    DeployConsumer da GF13) + `slug/base_branch` do banco (fonte canônica
+ *    quando o metadata não traz); briefing
+ *    `buildFeatureSyncFixBriefing` (arquivos, lado base@SHA, lado feat@SHA).
+ * 4. `external_id = externalIdTarefaCorrecaoSync(funcId, baseSha)` com INSERT
+ *    `WHERE NOT EXISTS` por external_id (reentrega do MESMO conflito →
+ *    `duplicate:true`, zero efeito).
+ * 5. TASK_CREATED + TASK_RESUME_REQUESTED no outbox SOMENTE no INSERT real
+ *    (padrão canônico GF12: `taskId=externalId`, payload com
+ *    databaseTaskId/funcionalidadeId/falhaClasse='conflito_sync').
+ */
+async function runFeatureSyncFixTask(
+  ctx: ContextWithExtras,
+  params: Record<string, any> | undefined,
+  pool: FeatureQueryable,
+  logger: FeaturePrimitiveLogger | undefined,
+  funcionalidadeId: number,
+): Promise<FeaturePrimitiveResult> {
+  // (1) Portão "máximo 1 aberta" ANTES de qualquer escrita.
+  const openRows = rowsOf(await pool.query(
+    `SELECT t.id,t.external_id FROM tarefas t
+       LEFT JOIN task_runtime_facts f ON f.tarefa_id=t.id
+      WHERE t.funcionalidade_id=? AND t.external_id LIKE ?
+        AND ${CLAUSULA_SQL_TAREFA_ABERTA}
+      ORDER BY t.id LIMIT 1`,
+    [funcionalidadeId, `${PREFIXO_EXTERNAL_ID_SYNC_FIX}%`],
+  ))
+  if (openRows.length > 0) {
+    const existingExternalId = String(openRows[0]?.external_id ?? '').trim() || null
+    const existingTaskId = positiveIdOf(openRows[0]?.id) ?? existingExternalId
+    logger?.info?.('gf14_feature_primitive:feature_create_fix_task sync dedup', {
+      funcionalidadeId, skipped: 'open_fix_task_exists', existingTaskId, existingExternalId,
+    })
+    return {
+      success: true,
+      data: { created: false, skipped: 'open_fix_task_exists', existingTaskId, existingExternalId, funcionalidadeId },
+    }
+  }
+
+  // (2) projeto_id — params → fallback por slug (tarefas.projeto_id NOT NULL;
+  // sem projeto a entidade fica sem tarefa, decisão humana via alerta/bloqueio).
+  let projetoId = positiveIdOf(pick(ctx, params, 'projetoId', 'projectId'))
+  if (!projetoId) {
+    const pcRows = rowsOf(await pool.query(
+      `SELECT pc.id FROM funcionalidades f JOIN projetos_captados pc ON pc.slug=f.project_slug WHERE f.id=?`,
+      [funcionalidadeId],
+    ))
+    projetoId = positiveIdOf(pcRows[0]?.id)
+  }
+  if (!projetoId) {
+    logger?.warn?.('gf14_feature_primitive:feature_create_fix_task sem projeto_id', { funcionalidadeId })
+    return { success: true, data: { created: false, skipped: 'sem_projeto_id', funcionalidadeId } }
+  }
+
+  // (3) Inputs do briefing: envelope do emitter + banco (fallback canônico).
+  const baseSha = String(pick(ctx, params, 'baseSha') ?? '').trim()
+  const featSha = String(pick(ctx, params, 'featSha') ?? '').trim()
+  const arquivosRaw = pick(ctx, params, 'arquivos')
+  const arquivos = Array.isArray(arquivosRaw) ? arquivosRaw.map((file) => String(file ?? '')) : []
+  const fnRows = rowsOf(await pool.query(`SELECT slug,base_branch FROM funcionalidades WHERE id=?`, [funcionalidadeId]))
+  const slug = String(pick(ctx, params, 'slug') ?? fnRows[0]?.slug ?? '').trim()
+  const baseBranch = String(fnRows[0]?.base_branch ?? '').trim()
+  const branch = String(pick(ctx, params, 'branch') ?? '').trim()
+  const briefing = buildFeatureSyncFixBriefing({ funcionalidadeId, slug, baseBranch, branch, baseSha, featSha, arquivos })
+
+  // (4) external_id canônico + INSERT idempotente (mesma forma SQL da GF12).
+  const externalId = externalIdTarefaCorrecaoSync(funcionalidadeId, baseSha)
+  const insertResult = await pool.query(
+    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,status,funcionalidade_id,paused_at,created_at,updated_at)
+     SELECT ?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
+       WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
+    [externalId, projetoId, briefing.titulo, briefing.descricao, funcionalidadeId, externalId],
+  )
+  const { affectedRows, insertId } = headerOf(insertResult)
+  if (affectedRows === 0) {
+    // Reentrega do MESMO conflito: tarefa já inserida; nenhum evento adicional.
+    logger?.info?.('gf14_feature_primitive:feature_create_fix_task external_id dedup', { funcionalidadeId, externalId })
+    return { success: true, data: { created: false, duplicate: true, externalId, funcionalidadeId } }
+  }
+
+  // (5) Eventos SOMENTE no INSERT real (padrão GF12; taskId=externalId).
+  const databaseTaskId = insertId || null
+  const batchIdRaw = pick(ctx, params, 'batchId')
+  const batchId = batchIdRaw === undefined || batchIdRaw === null || batchIdRaw === '' ? null : String(batchIdRaw)
+  const correlationId = String(pick(ctx, params, 'correlationId') ?? ctx.correlationId ?? ctx.executionId ?? externalId)
+  const causationId = String(pick(ctx, params, 'causationId') ?? ctx.causationId ?? ctx.executionId ?? correlationId)
+  const createdEvent = createQueueMessage({
+    type: 'TASK_CREATED', taskId: externalId,
+    executionId: `syncfix-${funcionalidadeId}`,
+    correlationId, causationId,
+    payload: {
+      databaseTaskId, funcionalidadeId, baseSha: baseSha || null,
+      ...(batchId !== null ? { batchId } : {}),
+      actor: 'motor-v3-feature-sync-conflict', falhaClasse: 'conflito_sync',
+    },
+  })
+  await insertOutboxMessage(pool as unknown as OutboxTarget, createdEvent, 'motor.commands')
+  const resumeEvent = createQueueMessage({
+    type: 'TASK_RESUME_REQUESTED', taskId: externalId,
+    executionId: `syncfix-resume-${funcionalidadeId}`,
+    correlationId, causationId: createdEvent.messageId,
+    payload: { databaseTaskId, funcionalidadeId, baseSha: baseSha || null, resumedBy: 'motor-v3-feature-sync-conflict' },
+  })
+  await insertOutboxMessage(pool as unknown as OutboxTarget, resumeEvent, 'motor.commands')
+
+  logger?.info?.('gf14_feature_primitive:feature_create_fix_task sync', { funcionalidadeId, externalId, databaseTaskId, baseSha })
+  return { success: true, data: { created: true, externalId, databaseTaskId, funcionalidadeId, origin: 'sync_conflict' } }
+}
+
+/**
  * Fábrica das 4 primitivas de feature com dependências injetadas.
  * A instância padrão exportada resolve pool/logger do contexto em tempo de
  * execução (wiring da GF13 injeta via `context.pool` / `context.logger`).
@@ -196,10 +333,20 @@ export function createFeaturePrimitives(deps: FeaturePrimitiveDeps = {}) {
   }
 
   /* ──────────────────────────────────────────────────────────────────────
-   * feature_create_fix_task — §8.2 item 3 (classe código) / §8.1.
-   * Idempotente por external_id `deployfix-<batchId>`; briefing canônico
-   * da GF12; TASK_CREATED + TASK_RESUME_REQUESTED no outbox SOMENTE quando
-   * a tarefa é de fato inserida (reentrega → 0 rows → nenhum evento).
+   * feature_create_fix_task — DUAS origens, uma primitiva.
+   * Fronteiras §8.1 × §8.2 (GF14, task-p2-1173, subtarefa 2):
+   * - §8.2 (falha de deploy do bloco, classe código — GF12/GF13): origem SEM
+   *   `eventCode='feature_sync_conflict'`. `batchId` é obrigatório SOMENTE
+   *   aqui; external_id `deployfix-<batchId>`; briefing GF12; caminho
+   *   inalterado byte a byte abaixo.
+   * - §8.1 (conflito da varredura base→feat — GF14): origem com
+   *   `eventCode='feature_sync_conflict'` no contexto/metadata (injetado pelo
+   *   emitter `feature-event-emitter.ts`). Ramo próprio ANTES das validações
+   *   §8.2: portão "máximo 1 syncfix aberta por funcionalidade", external_id
+   *   `syncfix-<func>-<baseSha>`, briefing de conflito (arquivos, lados,
+   *   SHAs), batchId opcional. Ver `runFeatureSyncFixTask`.
+   * Compartilham apenas o envelope: idempotência por external_id e
+   * TASK_CREATED + TASK_RESUME_REQUESTED no outbox SOMENTE no INSERT real.
    * ────────────────────────────────────────────────────────────────────── */
   const featureCreateFixTask: PrimitiveDefinition = {
     code: 'feature_create_fix_task',
@@ -211,6 +358,17 @@ export function createFeaturePrimitives(deps: FeaturePrimitiveDeps = {}) {
         const logger = resolveLogger(ctx, deps)
         const funcionalidadeId = positiveIdOf(pick(ctx, params, 'funcionalidadeId'))
         if (!funcionalidadeId) return failure('feature_create_fix_task: parâmetro "funcionalidadeId" (positivo) é obrigatório')
+
+        // Ramificação por origem (§8.1 vs §8.2) ANTES das validações do
+        // deployfix: o emitter injeta metadata.eventCode; sem o código sync,
+        // o comportamento abaixo permanece byte a byte (GF12/GF13).
+        const eventCode = String(pick(ctx, params, 'eventCode') ?? '').trim()
+        if (eventCode === 'feature_sync_conflict') {
+          const syncPool = resolvePool(ctx, deps)
+          if (!syncPool) return failure('feature_create_fix_task: pool não disponível no contexto (injeção ausente)')
+          return await runFeatureSyncFixTask(ctx, params, syncPool, logger, funcionalidadeId)
+        }
+
         const batchIdRaw = pick(ctx, params, 'batchId')
         const batchId = batchIdRaw === undefined || batchIdRaw === null || batchIdRaw === '' ? null : String(batchIdRaw)
         if (!batchId) return failure('feature_create_fix_task: parâmetro "batchId" é obrigatório (external_id canônico deployfix-<batchId>)')
