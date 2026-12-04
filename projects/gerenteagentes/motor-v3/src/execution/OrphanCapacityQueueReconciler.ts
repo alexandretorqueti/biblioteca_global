@@ -2,6 +2,7 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
+import { providerCapacityDecision, providerFromModel } from './ProviderCapacity.js'
 
 // ---------------------------------------------------------------------------
 // Row interfaces
@@ -42,6 +43,22 @@ interface CooldownWaitRow extends RowDataPacket {
   alert_at: Date | string | null
 }
 
+type LimitWaitReasonCode = 'provider_limit' | 'global_limit' | 'project_limit'
+
+interface LimitWaitRow extends RowDataPacket {
+  tarefa_id: number
+  projeto_id: number | null
+  task_external_id: string | null
+  wait_since: Date | string | null
+  requested_at: Date | string | null
+  retry_at: Date | string | null
+  alert_at: Date | string | null
+  wait_phase: string | null
+  wait_provider: string | null
+  reason_code: string
+  status?: string
+}
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -62,6 +79,8 @@ export interface OrphanCleanupSummary {
   duplicateCommandsSuppressed: number
   cooldownWaitsResumed: number
   cooldownAlertsEmitted: number
+  limitWaitsResumed: number
+  limitWaitAlertsEmitted: number
 }
 
 /**
@@ -92,6 +111,14 @@ export interface OrphanCleanupSummary {
  *    (retomada temporal: nenhuma liberação de vaga dispara esse gatilho) e
  *    emite um único alerta durável quando a indisponibilidade excede o limite
  *    configurado, sem transformar a espera temporária em falha.
+ *
+ * 5. **Espera por limite de capacidade (nivelada)** — reavalia periodicamente
+ *    as esperas `provider_limit`/`global_limit`/`project_limit` contra a
+ *    capacidade atual. Sem esta verificação, a retomada depende exclusivamente
+ *    do evento de liberação de vaga (`wakeCapacityWaiters`); se o worker que
+ *    ocupava a capacidade morre sem emitir evento (incidente de 2026-12-04),
+ *    os waiters entram em starvation e o motor para a noite inteira. O wake é
+ *    level-triggered: enquanto houver vaga e comando ausente, reemite.
  */
 export class OrphanCapacityQueueReconciler {
   private readonly intervalMs: number
@@ -123,6 +150,8 @@ export class OrphanCapacityQueueReconciler {
       duplicateCommandsSuppressed: 0,
       cooldownWaitsResumed: 0,
       cooldownAlertsEmitted: 0,
+      limitWaitsResumed: 0,
+      limitWaitAlertsEmitted: 0,
     }
     try {
       summary.orphanSessionsClosed = await this.closeOrphanedTerminalSessions()
@@ -132,6 +161,9 @@ export class OrphanCapacityQueueReconciler {
       const cooldownResult = await this.resumeDevModelCooldownWaits()
       summary.cooldownWaitsResumed = cooldownResult.resumed
       summary.cooldownAlertsEmitted = cooldownResult.alerts
+      const limitResult = await this.resumeCapacityLimitWaits()
+      summary.limitWaitsResumed = limitResult.resumed
+      summary.limitWaitAlertsEmitted = limitResult.alerts
       await this.observeDeployDrain()
       await this.resumeDeployDrainWaits()
     } catch (error) {
@@ -384,6 +416,163 @@ export class OrphanCapacityQueueReconciler {
     return { resumed, alerts }
   }
 
+  // ---------------------------------------------------------------------------
+  // 3b. Espera de capacidade por LIMITE — retomada level-triggered
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Reacorda waiters de `provider_limit`/`global_limit`/`project_limit` cuja
+   * capacidade voltou a existir, sem depender do evento de liberação.
+   *
+   * O `wakeCapacityWaiters` é edge-triggered: só roda quando uma execução
+   * terminal libera a vaga. Se o dono da capacidade morre sem emitir o evento
+   * (incidente 2026-12-04: worker DEV morto 00:50, sem liberação, fila parada
+   * ~9h), os waiters entram em starvation mesmo com a vaga livre. Esta
+   * reavaliação periódica fecha o buraco: a cada ciclo, quem está parked por
+   * limite é reconsultado contra a capacidade atual e o gatilho é reemitido
+   * (deduplicado contra comando pendente no outbox).
+   */
+  private async resumeCapacityLimitWaits(): Promise<{ resumed: number; alerts: number }> {
+    const result = { resumed: 0, alerts: 0 }
+    let rows: LimitWaitRow[] = []
+    try {
+      ;[rows] = await this.pool.query<LimitWaitRow[]>(`
+        SELECT q.tarefa_id, q.projeto_id, q.requested_at, q.status,
+               COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) AS task_external_id,
+               f.capacity_wait_since AS wait_since,
+               f.capacity_wait_retry_at AS retry_at,
+               f.capacity_wait_alert_at AS alert_at,
+               f.capacity_wait_phase AS wait_phase,
+               f.capacity_wait_provider AS wait_provider,
+               f.capacity_wait_reason_code AS reason_code
+          FROM motor_execution_wait_queue q
+          INNER JOIN tarefas t ON t.id = q.tarefa_id
+          INNER JOIN task_runtime_facts f ON f.tarefa_id = q.tarefa_id
+         WHERE q.status = 'waiting'
+           AND f.capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit')
+           AND f.terminal_status IS NULL
+           AND t.paused_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL)
+           AND (f.capacity_wait_retry_at IS NULL OR f.capacity_wait_retry_at <= NOW())
+         ORDER BY q.requested_at ASC, q.id ASC
+         LIMIT 100
+      `)
+    } catch (error) {
+      console.error('[Motor v3] Falha ao listar esperas por limite de capacidade:', this.errorMessage(error))
+      return result
+    }
+    for (const row of rows) {
+      try {
+        if (await this.hasCapacityForWait(row)) {
+          if (await this.requeueCapacityWait(row, row.reason_code as LimitWaitReasonCode, 'capacity_limit_resumed')) {
+            result.resumed++
+            // Damping: se o claim re-parkar a tarefa (corrida por vaga), o
+            // próximo ciclo só reavalia após a janela — evita ping-pong
+            // wake/re-park a cada ciclo. Um novo park sobrescreve retry_at.
+            await this.pool.query(
+              `UPDATE task_runtime_facts
+                  SET capacity_wait_retry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE), updated_at = NOW()
+                WHERE tarefa_id = ?`,
+              [row.tarefa_id],
+            )
+          }
+          continue
+        }
+        if (await this.maybeAlertProlongedLimitWait(row)) result.alerts++
+      } catch (error) {
+        console.error(`[Motor v3] Falha ao reavaliar espera por limite da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
+      }
+    }
+    return result
+  }
+
+  /**
+   * Reavalia a capacidade do escopo da espera espelhando a SQL do próprio
+   * claim (sem bloquear configuração): contagens de subtarefas DEV ativas ou
+   * análises em andamento para global/project, e `providerCapacityDecision`
+   * para provider. Um falso-positivo apenas causa um claim que re-parka a
+   * espera (deduplicado); um falso-negativo é corrigido no próximo ciclo.
+   */
+  private async hasCapacityForWait(row: LimitWaitRow): Promise<boolean> {
+    const isAnalysis = String(row.wait_phase ?? 'development') === 'analysis'
+    if (row.reason_code === 'global_limit' || row.reason_code === 'project_limit') {
+      const [limitRows] = await this.pool.query<Array<RowDataPacket & { chave: string; limite: number | string }>>(
+        `SELECT chave, CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite
+           FROM motor_configuracoes
+          WHERE chave IN ('motor.max_workers', 'motor.max_workers_per_project')`,
+      )
+      const limits = new Map(limitRows.map(limit => [limit.chave, Math.max(1, Number(limit.limite ?? 1))]))
+      const limit = row.reason_code === 'project_limit'
+        ? limits.get('motor.max_workers_per_project') ?? 1
+        : limits.get('motor.max_workers') ?? 1
+      const scoped = row.reason_code === 'project_limit'
+      const countSql = isAnalysis
+        ? `SELECT COUNT(*) AS total
+             FROM task_runtime_facts f
+             INNER JOIN tarefas active_task ON active_task.id = f.tarefa_id
+            WHERE f.analysis_started_at IS NOT NULL
+              AND f.analysis_execution_id IS NOT NULL
+              AND f.terminal_status IS NULL
+              ${scoped ? 'AND active_task.projeto_id = ?' : ''}`
+        : `SELECT COUNT(*) AS total
+             FROM subtarefas s
+             INNER JOIN tarefas active_task ON active_task.id = s.tarefa_id
+            WHERE active_task.tipo = 'desenvolvimento'
+              AND s.status IN ('running', 'delivered', 'verifying')
+              ${scoped ? 'AND active_task.projeto_id = ?' : ''}`
+      const [countRows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+        countSql, scoped ? [row.projeto_id] : [],
+      )
+      return Number(countRows[0]?.total ?? 0) < limit
+    }
+    let provider = row.wait_provider ? String(row.wait_provider) : null
+    if (!provider && row.projeto_id != null) {
+      const [modelRows] = await this.pool.query<Array<RowDataPacket & { model: string | null; provider: string | null }>>(
+        `SELECT model, provider FROM project_model_selection
+          WHERE project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
+            AND tipo = ? AND enabled = 1 ORDER BY ordem ASC LIMIT 1`,
+        [row.projeto_id, isAnalysis ? 'ANALYST' : 'DEV'],
+      )
+      provider = modelRows[0]?.provider || providerFromModel(modelRows[0]?.model)
+    }
+    // Sem provider identificável não há cota configurável — o claim decide.
+    if (!provider) return true
+    const connection = await this.pool.getConnection()
+    try {
+      const decision = await providerCapacityDecision(connection, provider, isAnalysis ? 'analysis' : 'development')
+      return decision.available
+    } finally {
+      connection.release()
+    }
+  }
+
+  /** Alerta único e durável para espera por limite prolongada (mesmo relógio do cooldown). */
+  private async maybeAlertProlongedLimitWait(row: LimitWaitRow): Promise<boolean> {
+    if (row.alert_at) return false
+    const since = row.wait_since ?? row.requested_at
+    if (!since) return false
+    const waitedMs = Date.now() - new Date(since).getTime()
+    if (!Number.isFinite(waitedMs) || waitedMs < this.cooldownAlertMs) return false
+    const [result] = await this.pool.query<RowDataPacket[]>(
+      `UPDATE task_runtime_facts
+          SET capacity_wait_alert_at = NOW(), updated_at = NOW()
+        WHERE tarefa_id = ?
+          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit')
+          AND capacity_wait_alert_at IS NULL`,
+      [row.tarefa_id],
+    )
+    if (Number((result as { affectedRows?: number | string }).affectedRows ?? 0) === 0) return false
+    const taskId = String(row.task_external_id ?? row.tarefa_id)
+    console.warn(`[Motor v3] Tarefa ${taskId} aguardando capacidade (${row.reason_code}) há ${Math.round(waitedMs / 60_000)} min`)
+    await this.record(taskId, 'capacity_limit_wait_alert', {
+      reasonCode: row.reason_code,
+      waitedMs,
+      phase: row.wait_phase ?? 'development',
+      provider: row.wait_provider ?? null,
+    })
+    return true
+  }
+
   private async observeDeployDrain(): Promise<void> {
     const decision = await evaluateDeployDrain(this.pool)
     if (this.previousDeployDrainActive === decision.active) return
@@ -445,7 +634,11 @@ export class OrphanCapacityQueueReconciler {
     return this.requeueCapacityWait(row, 'model_cooldown', 'dev_model_cooldown_resumed')
   }
 
-  private async requeueCapacityWait(row: CooldownWaitRow, reasonCode: 'model_cooldown' | 'deploy_drain', event: string): Promise<boolean> {
+  private async requeueCapacityWait(
+    row: CooldownWaitRow | LimitWaitRow,
+    reasonCode: 'model_cooldown' | 'deploy_drain' | LimitWaitReasonCode,
+    event: string,
+  ): Promise<boolean> {
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
@@ -472,7 +665,14 @@ export class OrphanCapacityQueueReconciler {
         type: 'TASK_READY_FOR_PROGRAMMING',
         taskId,
         executionId: `exec-cooldown-${task.id}-${Date.now()}`,
-        payload: { reason: reasonCode === 'model_cooldown' ? 'dev_model_cooldown_expired' : 'deploy_drain_released', recovered: true },
+        payload: {
+          reason: reasonCode === 'model_cooldown'
+            ? 'dev_model_cooldown_expired'
+            : reasonCode === 'deploy_drain'
+              ? 'deploy_drain_released'
+              : 'capacity_available',
+          recovered: true,
+        },
       })
       await insertOutboxMessage(connection, message)
       await connection.query(
