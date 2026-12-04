@@ -14,12 +14,14 @@ import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.j
 import type { RealtimeMutationPublisher } from '../realtime/RealtimeMutationPublisher.js'
 import { providerFromModel, providerCapacityDecision } from '../execution/ProviderCapacity.js'
 import { validateSetupCompletion, resolveSetupProjectDir as resolveSetupProjectDirShared, type SetupGateResult } from '../setup/ProjectSetupGate.js'
+import { parseJsonObjectCandidates, hasValidSmokeTest } from '../setup/SetupCompletionConsumer.js'
 import {
   collectSetupGateHoldFacts,
   deriveSetupGateHold,
   handleSetupGateRecovery,
   type SetupGateHold,
   type SetupGateRecoveryConfig,
+  type SetupGateSubReason,
 } from '../setup/SetupGateRecovery.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { applyVerificationRouting, insertVerificationChatMessage, type VerificationRoutingResult } from './VerificationRouting.js'
@@ -64,7 +66,7 @@ interface TaskRow extends RowDataPacket {
   capacity_wait_limit_value: number | string | null
   capacity_wait_provider: string | null
   capacity_wait_retry_at: Date | string | null
-  capacity_wait_setup_state: 'setup_faltando' | 'setup_failed' | 'setup_em_andamento' | null
+  capacity_wait_setup_state: SetupGateSubReason | null
   capacity_wait_setup_error: string | null
   capacity_wait_detail: string | null
 }
@@ -424,38 +426,76 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       } else if (outcome.kind === 'verification') {
         await supersedePendingClarificationCheckpoints(connection, databaseTaskId)
         if (String(taskRows[0]?.external_id ?? taskId).startsWith('setup-')) {
-          const projectSlug = String(taskId).replace(/^setup-/, '')
-          const candidate = outcome.evidence.map(value => {
-            try { return JSON.parse(value) as unknown } catch { return null }
-          }).find(value => value !== null)
-          // task-p2-1072: o setup só vira `verified` quando a evidência JSON E
-          // os artefatos em disco (docs/CONTEXTO-ANALISTA.md, exigido pelo
-          // preflight do ConsoleAnalystRunner) passam. Sem isso, tarefas
-          // dependentes são liberadas para falhar no preflight (caso 1020→1063).
-          let gate: SetupGateResult
-          try {
-            const projectDir = await this.resolveSetupProjectDir(taskRows[0]?.repo_path ?? null, projectSlug, taskRows[0]?.project_layout ?? 'monorepo')
-            gate = await validateSetupCompletion({
-              evidence: candidate,
-              projectDir,
-              layout: taskRows[0]?.project_layout ?? 'monorepo',
-            })
-          } catch (error) {
-            gate = { ok: false, reasons: [error instanceof Error ? error.message : String(error)] }
+          // (setup-hardening 2026-12-04, incidente marketingglobal) O slug é SEMPRE
+          // derivado de external_id; taskId numérico só entra como fallback legado
+          // (logado) quando external_id está ausente — antes, String(taskId)
+          // gravava setup_status no slug errado quando a claim vinha por id.
+          const setupExternalId = String(taskRows[0]?.external_id ?? '').trim()
+          let projectSlug: string
+          if (setupExternalId) {
+            projectSlug = setupExternalId.replace(/^setup-/, '')
+          } else {
+            projectSlug = String(taskId).replace(/^setup-/, '')
+            console.warn(`[persistAnalysis] tarefa setup sem external_id — fallback de slug para taskId '${projectSlug}' (legado)`)
           }
-          if (!gate.ok) {
-            await connection.query(
-              `UPDATE projetos_captados SET setup_status='failed', setup_error=?, updated_at=NOW()
-                WHERE id=?`, [`Setup rejeitado pelo gate: ${gate.reasons.join('; ')}`, taskRows[0]?.projeto_id],
+          // Guarda de idempotência (setup-hardening): re-avaliação NÃO pode reverter
+          // um 'verified' antigo por evidência tardia/fraca (o sweeper mitigava, mas
+          // gerava churn e falso negativo transitorio na tela). Lê o estado atual na
+          // MESMA transação; linha ausente/projeto null segue o comportamento atual.
+          let setupAlreadyVerified = false
+          if (taskRows[0]?.projeto_id != null) {
+            const [statusRows] = await connection.query<Array<RowDataPacket & { setup_status: string | null }>>(
+              `SELECT setup_status FROM projetos_captados WHERE id = ? FOR UPDATE`,
+              [Number(taskRows[0].projeto_id)],
             )
-            throw new Error(`Setup rejeitado pelo gate: ${gate.reasons.join('; ')}`)
+            setupAlreadyVerified = statusRows[0]?.setup_status === 'verified'
           }
-          await connection.query(
-            `UPDATE projetos_captados SET setup_status='verified', setup_error=NULL,
-                    setup_verified_at=NOW(), setup_evidence=?, updated_at=NOW()
-              WHERE slug = ?`, [JSON.stringify(gate.evidence), projectSlug],
-          )
-          await this.releaseProjectTasksAfterSetup(connection, Number(taskRows[0]?.projeto_id), projectSlug)
+          if (setupAlreadyVerified) {
+            console.warn(`[persistAnalysis] setup-${projectSlug} ja verified — re-avaliacao ignorada (external_id '${setupExternalId || taskId}')`)
+          } else {
+            // Evidência robusta (setup-hardening): mesma seleção do
+            // SetupCompletionConsumer — aceita JSON embutido em prosa
+            // (parseJsonObjectCandidates) e promove o PRIMEIRO candidato com
+            // smoke_test válido, não o primeiro JSON parseável.
+            let candidate: unknown = null
+            for (const value of outcome.evidence) {
+              for (const parsed of parseJsonObjectCandidates(value)) {
+                if (hasValidSmokeTest((parsed as { smoke_test?: unknown }).smoke_test)) {
+                  candidate = parsed
+                  break
+                }
+              }
+              if (candidate !== null) break
+            }
+            // task-p2-1072: o setup só vira `verified` quando a evidência JSON E
+            // os artefatos em disco (docs/CONTEXTO-ANALISTA.md, exigido pelo
+            // preflight do ConsoleAnalystRunner) passam. Sem isso, tarefas
+            // dependentes são liberadas para falhar no preflight (caso 1020→1063).
+            let gate: SetupGateResult
+            try {
+              const projectDir = await this.resolveSetupProjectDir(taskRows[0]?.repo_path ?? null, projectSlug, taskRows[0]?.project_layout ?? 'monorepo')
+              gate = await validateSetupCompletion({
+                evidence: candidate,
+                projectDir,
+                layout: taskRows[0]?.project_layout ?? 'monorepo',
+              })
+            } catch (error) {
+              gate = { ok: false, reasons: [error instanceof Error ? error.message : String(error)] }
+            }
+            if (!gate.ok) {
+              await connection.query(
+                `UPDATE projetos_captados SET setup_status='failed', setup_error=?, updated_at=NOW()
+                  WHERE id=?`, [`Setup rejeitado pelo gate: ${gate.reasons.join('; ')}`, taskRows[0]?.projeto_id],
+              )
+              throw new Error(`Setup rejeitado pelo gate: ${gate.reasons.join('; ')}`)
+            }
+            await connection.query(
+              `UPDATE projetos_captados SET setup_status='verified', setup_error=NULL,
+                      setup_verified_at=NOW(), setup_evidence=?, updated_at=NOW()
+                WHERE slug = ?`, [JSON.stringify(gate.evidence), projectSlug],
+            )
+            await this.releaseProjectTasksAfterSetup(connection, Number(taskRows[0]?.projeto_id), projectSlug)
+          }
         }
         // Veredito cross-project (task-p2-1047, caso 1029): com routing, cria a
         // tarefa proposta no projeto de destino na MESMA transação (pausada,

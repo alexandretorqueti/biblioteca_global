@@ -38,10 +38,12 @@ export interface CapacityWaitProjection {
    * Sub-motivo da espera `setup_not_verified` (tarefa
    * motor-visibilidade-setup-not-verified): `setup_faltando` (sem setup
    * concluído e sem missão ativa), `setup_failed` (setup/última geração
-   * falhou — exige ação) ou `setup_em_andamento` (transitório normal).
+   * falhou — exige ação), `setup_em_andamento` (transitório normal) ou
+   * `setup_bloqueado` (missão de setup com bloqueio em aberto — exige
+   * intervenção humana no Mapa de agentes; nunca re-disparado pelo gate).
    * Null/ausente para os demais reason codes.
    */
-  setupState?: 'setup_faltando' | 'setup_failed' | 'setup_em_andamento' | null
+  setupState?: SetupGateSubReason | null
   /** Resumo do erro real do setup (LEFT 300 de geracoes_projeto.erro/setup_error). */
   setupError?: string | null
   /** Detalhe legível da espera (inclui estado do re-disparo automático). */

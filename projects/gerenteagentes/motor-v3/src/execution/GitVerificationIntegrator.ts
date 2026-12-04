@@ -66,7 +66,12 @@ export class GitVerificationIntegrator {
     // `git cherry` continua sendo o atalho de idempotência quando todos os
     // patches já estão na integração.
     if (!alreadyIntegrated) {
-      const pending = await this.pendingCommits(integration.path, context.workspaceBaseCommit, commit.trim())
+      // A faixa de integração parte da base registrada; se o registro estiver
+      // corrompido (reuso de worktree gravou um commit da própria entrega como
+      // base — b3649), a faixa efetiva é o fork point real entre o tip da
+      // entrega e a integração, nunca o tip sozinho.
+      const rangeStart = await this.resolveRangeStart(integration.path, context.workspaceBaseCommit, commit.trim())
+      const pending = await this.pendingCommits(integration.path, rangeStart, commit.trim())
       if (pending.length) {
         await this.operationState.recover(integration.path)
         for (const sha of pending) {
@@ -89,6 +94,21 @@ export class GitVerificationIntegrator {
     }
     const { stdout: integrated } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: integration.path })
     return { commitSha: commit.trim(), integrationCommitSha: integrated.trim() }
+  }
+
+  /**
+   * Início honesto da faixa base..tip. A base registrada só é confiável se ela
+   * já está na integração (ancestral de HEAD); caso contrário o registro foi
+   * avançado para um commit da própria entrega (reuso de worktree, b3649) e o
+   * ponto de fork `merge-base tip HEAD` é o único marco que preserva todos os
+   * commits pendentes. Sem fork point resolvível, mantém a base registrada
+   * (comportamento histórico) para o erro aparecer alto, nunca silencioso.
+   */
+  private async resolveRangeStart(integrationPath: string, recordedBase: string, tipCommit: string): Promise<string> {
+    const stillAncestor = await execFileAsync('git', ['merge-base', '--is-ancestor', recordedBase, 'HEAD'], { cwd: integrationPath }).then(() => true, () => false)
+    if (stillAncestor) return recordedBase
+    const { stdout } = await execFileAsync('git', ['merge-base', tipCommit, 'HEAD'], { cwd: integrationPath }).catch(() => ({ stdout: '' }))
+    return stdout.trim() || recordedBase
   }
 
   /**

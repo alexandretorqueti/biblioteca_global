@@ -12,6 +12,7 @@ import type { PrimitiveContext } from '../primitives/types.js'
 import { createSession, sendMessage, waitForCompletion, parseReply, verifyGit, runBuild } from '../primitives/index.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { LoopAbortSignal } from '../execution/ReadLoopGuard.js'
+import { buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
@@ -352,7 +353,7 @@ export class WorkerLauncher {
             if (allowNoChanges) {
               return { success: true, response, hasChanges: false, buildPassed: true, attempts, ...(model ? { model } : {}) }
             }
-            if (await isDeliveredCommittedBase(context, response)) {
+            if (await isDeliveredCommittedBase(context, response, normalizePrompt(taskDescription))) {
               context.logger?.info('Base do worktree já é a entrega commitada desta subtarefa; ::DONE:: sem diff é válido', { attempts })
               return { success: true, response, hasChanges: false, noChangesNeeded: true, buildPassed: true, attempts, ...(model ? { model } : {}) }
             }
@@ -383,9 +384,23 @@ export class WorkerLauncher {
             lastError = wrongCheckoutDiagnostic?.summary
               ?? 'O programador declarou conclusão, mas não alterou o worktree autorizado'
             failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
-            correctiveContext = wrongCheckoutDiagnostic
-              ? `${lastError}\nMova ou refaça as alterações exclusivamente no worktree autorizado: ${context.worktreePath}. Não edite o checkout principal (${context.repoPath}).`
-              : ''
+            if (wrongCheckoutDiagnostic) {
+              correctiveContext = `${lastError}\nMova ou refaça as alterações exclusivamente no worktree autorizado: ${context.worktreePath}. Não edite o checkout principal (${context.repoPath}).`
+            } else {
+              // Re-orientação corretiva (incidente 1718, 2026-12-03): conclusão sem
+              // diff pode ser legítima e o DEV pode nunca ter recebido o ensino do
+              // marcador. Em vez de apenas repetir "não alterou o worktree" (ou
+              // seguir sem contexto algum), explica o ::NO_CHANGES:: e as portas de
+              // evidência do gate: marcador, base já entregue e evidência legacy.
+              correctiveContext = [
+                `${lastError}.`,
+                ...buildNoChangesInstruction(),
+                `Entregas sem diff aceitas pelo gate: (a) relatório de validação + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada na base — aponte o commit; (c) subtarefa legada sem completion_kind: validação documentada nesta sessão com o repositório principal limpo.`,
+              ].join('\n')
+              // O re-brief só é útil à sessão que executou a validação; uma sessão
+              // nova repetiria o trabalho e o mesmo mal-entendido.
+              reusableSessionModel = model
+            }
             context.generation++
             continue
           }
@@ -467,8 +482,12 @@ export class WorkerLauncher {
 
   /**
    * Finaliza uma execução cuja sessão sobreviveu ao restart do Motor.
-   * Não envia prompt e não cria sessão: valida exatamente a resposta já
-   * produzida pelo Console e executa os mesmos gates do fluxo normal.
+   * Não cria sessão nem reenvia o briefing: valida exatamente a resposta já
+   * produzida pelo Console e executa os mesmos gates do fluxo normal. Antes de
+   * bloquear por "conclusão sem diff", emite exatamente um re-brief corretivo
+   * na MESMA sessão, ensinando o marcador ::NO_CHANGES:: e os caminhos de
+   * evidência aceitos (espelha o correctiveContext do laço principal —
+   * incidente 1718, 2026-12-03).
    */
   async recoverCompletedTask(
     context: PrimitiveContext,
@@ -515,7 +534,7 @@ export class WorkerLauncher {
       return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
     }
     if (!hasChanges && !allowNoChanges) {
-      if (await isDeliveredCommittedBase(context, response)) {
+      if (await isDeliveredCommittedBase(context, response, { header: '', context: null, scopeEvidence })) {
         return { success: true, response, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true, ...(context.model ? { model: context.model } : {}) }
       }
       const wrongCheckoutDiagnostic = await inspectMainRepository(context, { header: '', context: null, scopeEvidence })
@@ -525,9 +544,31 @@ export class WorkerLauncher {
           buildPassed: true, ...(context.model ? { model: context.model } : {}),
         }
       }
+      const blockError = wrongCheckoutDiagnostic?.summary
+        ?? 'A sessão recuperada declarou conclusão, mas não alterou o worktree autorizado'
+      // Re-brief corretivo único (incidente 1718, 2026-12-03): o caminho de
+      // sessão recuperada era de tentativa única e bloqueava sem jamais
+      // re-orientar o DEV — que podia não ter recebido o ensino do marcador
+      // ::NO_CHANGES::. Antes do bloqueio, pergunta-se UMA vez à MESMA sessão
+      // (nunca se cria outra). Sessão inativa/erro de envio mantém o bloqueio
+      // simples; diagnóstico de checkout errado já tem orientação própria e
+      // não se re-briefa.
+      if (!wrongCheckoutDiagnostic && context.sessionId) {
+        const rebriefedResponse = await this.rebriefRecoveredSessionForNoChanges(context, blockError)
+        if (rebriefedResponse) {
+          context.logger?.info('Sessão recuperada concluiu com ::NO_CHANGES:: após re-brief corretivo', {
+            sessionId: context.sessionId,
+            attempts: 1,
+          })
+          return {
+            success: true, response: rebriefedResponse, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true,
+            ...(context.model ? { model: context.model } : {}),
+          }
+        }
+      }
       return {
         success: false,
-        error: wrongCheckoutDiagnostic?.summary ?? 'A sessão recuperada declarou conclusão, mas não alterou o worktree autorizado',
+        error: blockError,
         attempts: 1,
         hasChanges: false,
         ...(wrongCheckoutDiagnostic ? { wrongCheckoutDiagnostic } : {}),
@@ -563,6 +604,55 @@ export class WorkerLauncher {
       ...('runId' in gate && gate.runId ? { postDevRunId: gate.runId } : {}),
       ...('preExistingFailureCount' in gate && gate.preExistingFailureCount ? { preExistingFailureCount: gate.preExistingFailureCount } : {}),
       ...('resolvedFailureCount' in gate && gate.resolvedFailureCount ? { resolvedFailureCount: gate.resolvedFailureCount } : {}),
+    }
+  }
+
+  /**
+   * Re-brief corretivo único na sessão recuperada (sem loop, sem sessão nova).
+   * Espelha o correctiveContext do laço principal de executeTask: explica o
+   * marcador ::NO_CHANGES:: (regex /::NO_CHANGES::/i em parseReply), exige o
+   * relatório de validação por extenso e lista os caminhos de evidência
+   * aceitos pelo gate. Re-parseia e re-verifica o git com a nova resposta.
+   * Retorna a nova resposta somente quando ela conclui com ::DONE::
+   * ::NO_CHANGES:: e o worktree continua sem alterações; qualquer outro
+   * resultado (envio falho, timeout, sessão morta, resposta sem marcador,
+   * erro de parse/git) devolve null e o chamador mantém o bloqueio original.
+   */
+  private async rebriefRecoveredSessionForNoChanges(
+    context: PrimitiveContext,
+    blockError: string,
+  ): Promise<string | null> {
+    const failed = (motivo: string, extra?: Record<string, unknown>): null => {
+      context.logger?.warn('Re-brief corretivo da sessão recuperada não concluiu; mantendo bloqueio original', {
+        sessionId: context.sessionId,
+        motivo,
+        ...extra,
+      })
+      return null
+    }
+    try {
+      const message = [
+        `${blockError}.`,
+        ...buildNoChangesInstruction(),
+        `Entregas sem diff aceitas pelo gate: (a) relatório de validação por extenso + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada na base — aponte o commit.`,
+        'Esta é uma reorientação corretiva única nesta sessão. Não repita o trabalho nem altere código apenas para produzir diff: se não havia alteração legítima a fazer, responda agora com o relatório de validação (comandos e resultados) e finalize com ::DONE:: ::NO_CHANGES:: na última linha.',
+      ].join('\n')
+      const sendResult = await sendMessage.handler(context, { message })
+      if (!sendResult.success) return failed('envio', { error: sendResult.error })
+      const waitResult = await waitForCompletion.handler(context, { timeoutMs: this.config.timeoutMs })
+      if (!waitResult.success) return failed('aguardar', { error: waitResult.error })
+      const newResponse = waitResult.data?.response ?? ''
+      if (!newResponse.trim()) return failed('resposta vazia')
+      const parseResult = await parseReply.handler(context, { response: newResponse })
+      if (!parseResult.success) return failed('parse', { error: parseResult.error })
+      if (!parseResult.data?.hasDoneMarker || !parseResult.data?.noChangesNeeded) return failed('resposta sem ::NO_CHANGES::')
+      const verifyResult = await verifyGit.handler(context, {})
+      if (!verifyResult.success) return failed('git', { error: verifyResult.error })
+      const hasNewChanges = (verifyResult.data?.hasChanges ?? false) || await hasCommittedBaselineCorrection(context)
+      if (hasNewChanges) return failed('worktree passou a ter alterações após o re-brief')
+      return newResponse
+    } catch (error: unknown) {
+      return failed('exceção', { error: error instanceof Error ? error.message : String(error) })
     }
   }
 
@@ -678,8 +768,10 @@ export function hasExternalOperationEvidence(response: string): boolean {
  * Pedido de continuação enviado à MESMA sessão DEV: o trabalho e o contexto já
  * estão lá; o agente só precisa concluir, validar e responder com ::DONE::.
  * Usado quando o run para sem resposta final ou sem o marcador de conclusão.
+ * Inclui o ensino do ::NO_CHANGES:: (incidente 1718): se não havia alteração a
+ * fazer, a conclusão válida é relatório por extenso + ::DONE:: ::NO_CHANGES::.
  */
-function buildContinuationPrompt(taskDescription: string | DevelopmentPrompt, context: PrimitiveContext): string {
+export function buildContinuationPrompt(taskDescription: string | DevelopmentPrompt, context: PrimitiveContext): string {
   const original = normalizePrompt(taskDescription)
   return [
     original.context,
@@ -688,6 +780,7 @@ function buildContinuationPrompt(taskDescription: string | DevelopmentPrompt, co
     'A execução anterior foi encerrada sem o protocolo de conclusão.',
     `Revise o trabalho já feito no workspace ${context.worktreePath}, conclua as validações necessárias e responda com um resumo final.`,
     'Inclua obrigatoriamente o marcador ::DONE:: na resposta final.',
+    ...buildNoChangesInstruction(),
   ].filter((part): part is string => Boolean(part)).join('\n')
 }
 
@@ -779,32 +872,86 @@ async function hasCommittedBaselineCorrection(context: PrimitiveContext): Promis
  * Nesse caso o resgate exige suporte duplo: um commit de entrega na convenção
  * do motor no histórico alcançável E evidência de validação (comando +
  * resultado) na resposta do DEV. Sem um dos dois, o gate segue bloqueando.
+ *
+ * Porta cross-task (incidente 1718, 2026-12-03): quando o check específico
+ * desta subtarefa falha (branch sem `-<subtaskId>-`, ou HEAD cujo assunto não
+ * é a entrega desta subtarefa — ex.: base re-preparada cujo tip é um merge/sync
+ * posterior), a entrega pode ainda ser legítima: outra tarefa do motor já
+ * commitou na base exatamente os paths do escopo desta subtarefa (bootstrap
+ * idempotente já satisfeito). Aceitar esse caso é decisão de risco calculado:
+ * o falso-positivo fecha uma subtarefa sem diff próprio quando a entrega já
+ * está na base e passa pelos gates de deploy/testes; o falso-negativo — o que
+ * ocorreu no incidente — produz bloqueios terminais em loop numa subtarefa cujo
+ * DEV está certo. Por isso as três condições são cumulativas e conservadoras:
+ * (1) HEAD == baseCommitSha; (2) o briefing/scopeEvidence cita ao menos um path
+ * e CADA path citado já foi commitado na base por commit com assunto
+ * 'motor-v3:' (git log <base> --format=%s -- <path>); (3) a resposta traz
+ * evidência de validação (comando + resultado). Escopo de evidência vazio,
+ * excesso de paths (não verificável em custo razoável) ou qualquer falha de
+ * git mantém o bloqueio existente — a porta nunca amplia o gate por erro.
  */
-async function isDeliveredCommittedBase(context: PrimitiveContext, response = ''): Promise<boolean> {
-  if (!context.baseCommitSha || !context.subtaskId || !context.branchName) return false
-  if (!context.branchName.includes(`-${context.subtaskId}-`)) return false
+async function isDeliveredCommittedBase(context: PrimitiveContext, response = '', prompt?: DevelopmentPrompt): Promise<boolean> {
+  if (!context.baseCommitSha) return false
   try {
     const { stdout: headOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
       cwd: context.worktreePath,
       maxBuffer: DIAGNOSTIC_LIMIT,
     })
     if (headOut.trim() !== context.baseCommitSha.trim()) return false
-    const { stdout: subjectOut } = await execFileAsync('git', ['log', '-1', '--format=%s', 'HEAD'], {
-      cwd: context.worktreePath,
-      maxBuffer: DIAGNOSTIC_LIMIT,
-    })
-    const subject = subjectOut.trim()
-    if (/^motor-v3: tarefa .*, subtarefa \d+/.test(subject)) return true
-    if (!/^Merge\b/.test(subject)) return false
-    if (!hasValidationEvidence(response)) return false
-    const { stdout: ancestryOut } = await execFileAsync('git', ['log', '--format=%s', '-n', '80', 'HEAD'], {
-      cwd: context.worktreePath,
-      maxBuffer: DIAGNOSTIC_LIMIT,
-    })
-    return ancestryOut.split('\n').some(line => /^motor-v3: tarefa .*, subtarefa \d+/.test(line.trim()))
+    if (await isDeliveredByThisSubtask(context, response)) return true
+    return await isEquivalentCrossTaskDelivery(context, response, prompt)
   } catch {
     return false
   }
+}
+
+/** Porta original: branch vinculada a esta subtarefa + entrega na convenção do motor no HEAD. */
+async function isDeliveredByThisSubtask(context: PrimitiveContext, response: string): Promise<boolean> {
+  if (!context.subtaskId || !context.branchName) return false
+  if (!context.branchName.includes(`-${context.subtaskId}-`)) return false
+  const { stdout: subjectOut } = await execFileAsync('git', ['log', '-1', '--format=%s', 'HEAD'], {
+    cwd: context.worktreePath,
+    maxBuffer: DIAGNOSTIC_LIMIT,
+  })
+  const subject = subjectOut.trim()
+  if (/^motor-v3: tarefa .*, subtarefa \d+/.test(subject)) return true
+  if (!/^Merge\b/.test(subject)) return false
+  if (!hasValidationEvidence(response)) return false
+  const { stdout: ancestryOut } = await execFileAsync('git', ['log', '--format=%s', '-n', '80', 'HEAD'], {
+    cwd: context.worktreePath,
+    maxBuffer: DIAGNOSTIC_LIMIT,
+  })
+  return ancestryOut.split('\n').some(line => /^motor-v3: tarefa .*, subtarefa \d+/.test(line.trim()))
+}
+
+/**
+ * Acima de CROSS_TASK_MAX_PATHS a verificação deixa de ser barata e o "escopo"
+ * citado provavelmente é ruído do briefing, não evidência de entrega: rejeita.
+ */
+const CROSS_TASK_MAX_PATHS = 40
+
+/** Entrega equivalente cross-task: paths do escopo já commitados na base por OUTRA tarefa motor-v3. */
+async function isEquivalentCrossTaskDelivery(context: PrimitiveContext, response: string, prompt?: DevelopmentPrompt): Promise<boolean> {
+  // A regex de citação engole pontuação final de frase (ex.: 'path.ts.'), que
+  // nunca casaria com pathspec do git; remove e re-deduplica antes de verificar.
+  const citedPaths = [...new Set(extractCitedPaths([prompt?.header ?? '', prompt?.context ?? '', ...(prompt?.scopeEvidence ?? [])].join('\n'))
+    .map(path => path.replace(/[.,;:]+$/, ''))
+    .filter(path => path.includes('/')))]
+  if (citedPaths.length === 0 || citedPaths.length > CROSS_TASK_MAX_PATHS) return false
+  if (!hasValidationEvidence(response)) return false
+  const baseCommitSha = context.baseCommitSha?.trim()
+  if (!baseCommitSha) return false
+  for (const path of citedPaths) {
+    // Path relativo à raiz do repositório do worktree; path que não existe na
+    // base retorna log vazio e rejeita (comportamento conservador intencional).
+    const { stdout } = await execFileAsync('git', ['log', baseCommitSha, '--format=%s', '--', path], {
+      cwd: context.worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    const delivered = stdout.split('\n').some(line => /^motor-v3:/.test(line.trim()))
+    if (!delivered) return false
+  }
+  return true
 }
 
 function extractCitedPaths(text: string): string[] {

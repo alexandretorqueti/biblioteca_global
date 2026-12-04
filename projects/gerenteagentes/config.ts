@@ -121,6 +121,11 @@ export const config: GeradorSistemaConfig = {
               { name: "contatoId", label: "Contato responsável", type: "number", gridVisible: false, helperText: "ID do contato em projeto_640.contatos." },
               { name: "ativo", label: "Ativo", type: "switch", defaultValue: true, gridVisible: true },
               { name: "plataformaProjetoId", label: "ID na plataforma (core.projetos)", type: "number", gridVisible: false, helperText: "Vínculo com core.projetos.id. Usado pela biblioteca para rotear API." },
+              // Subtask 1774 (tarefa 1170): visibilidade do setup do Motor.
+              // Colunas reais de projetos_captados (schema.ts) devolvidas pelo
+              // CRUD genérico em camelCase; read-only (gerenciadas pelo Motor).
+              { name: "setupStatus", label: "Situação do setup", type: "text", gridVisible: true, insertable: false, editable: false, helperText: "Estado do setup obrigatório do projeto no Motor v3." },
+              { name: "setupError", label: "Motivo do setup", type: "text", gridVisible: false, insertable: false, editable: false, helperText: "Resumo do motivo quando o setup está bloqueado ou falhou." },
             ],
             overrides: {
               hiddenColumns: ["createdAt", "updatedAt"],
@@ -136,6 +141,27 @@ export const config: GeradorSistemaConfig = {
                 plataformaProjetoId: "Plataforma",
                 branchTrabalho: "Branch",
                 repoPath: "Repositório",
+                setupStatus: "Situação do setup",
+                setupError: "Motivo do setup",
+              },
+              gridColumns: {
+                setupStatus: {
+                  type: "badge",
+                  colors: {
+                    blocked: "error",
+                    failed: "error",
+                    verified: "success",
+                    running: "info",
+                    queued: "warning",
+                    pending: "default",
+                  },
+                  tooltipFrom: "setupError",
+                  link: {
+                    path: "mapa-agentes",
+                    idFrom: "setupEvidence.blocked.tarefaId",
+                    label: "Ver tarefa no mapa",
+                  },
+                },
               },
               newLabel: "Novo projeto",
             },

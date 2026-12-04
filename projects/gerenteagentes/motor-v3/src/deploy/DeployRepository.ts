@@ -12,6 +12,14 @@ import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
 import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
 import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { resolveBaseHeadForDeploy } from '../features/feature-sync-exec.js'
+import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
+import {
+  classificarFalhaDeployBloco,
+  externalIdTarefaCorrecaoDeploy,
+  markerAlertaFalhaDeployBloco,
+  type BlockReasonFalhaDeployBloco,
+  type ClasseFalhaDeployBloco,
+} from './block-failure.js'
 
 export interface DeployTaskContext {
   taskId: string
@@ -1683,13 +1691,23 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       // compose do bloco) para a conclusão atômica abaixo. Colunas apenas ao fim
       // do SELECT: mocks/leituras antigas que casam por prefixo permanecem válidas
       // e lotes sem vínculo seguem o fluxo byte a byte.
-      const [requests] = await connection.query<Array<RowDataPacket & { external_id: string | null; task_id: number; requested_at: Date | string | null; started_at: Date | string | null; batch_funcionalidade_id: number | string | null; batch_expected_commit: string | null }>>(`SELECT t.external_id,dr.tarefa_id AS task_id,dr.requested_at,dr.started_at,db.funcionalidade_id AS batch_funcionalidade_id,db.expected_commit AS batch_expected_commit FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id INNER JOIN deploy_batches db ON db.batch_id=dr.batch_id WHERE dr.batch_id=? FOR UPDATE`, [batchId])
-      await connection.query(`UPDATE deploy_requests SET status=?,last_error=?,finished_at=NOW(),updated_at=NOW() WHERE batch_id=? AND status='running'`, [finalStatus, reason, batchId])
-      if (!success) await connection.query(`INSERT INTO bloqueios (tarefa_id,subtarefa_id,block_reason,block_command,block_excerpt,blocked_at)
-        SELECT tarefa_id,NULL,'deploy_failed',?, ?,NOW() FROM deploy_requests WHERE batch_id=?`, [`motor-v3:deploy:${batchId}`, String(reason ?? 'Falha no deploy').slice(0, 500), batchId])
+      const [requests] = await connection.query<Array<RowDataPacket & { external_id: string | null; task_id: number; requested_at: Date | string | null; started_at: Date | string | null; batch_funcionalidade_id: number | string | null; batch_expected_commit: string | null; projeto_id: number | string | null }>>(`SELECT t.external_id,dr.tarefa_id AS task_id,dr.requested_at,dr.started_at,db.funcionalidade_id AS batch_funcionalidade_id,db.expected_commit AS batch_expected_commit,t.projeto_id FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id INNER JOIN deploy_batches db ON db.batch_id=dr.batch_id WHERE dr.batch_id=? FOR UPDATE`, [batchId])
+      // GF12 (subtarefa 3, §8.2): falha DEFINITIVA de lote VINCULADO a funcionalidade —
+      // revogação de `deploy_autorizado` + bloqueio DA FUNCIONALIDADE + tarefa de
+      // correção (classe código) na MESMA transação, substituindo os bloqueios por
+      // tarefa. Tarefas do bloco permanecem completed; requests voltam a 'pending'
+      // sem batch para a retenção GF10 os marcar `aguardando_bloco` (re-autorização
+      // humana reenfileira sozinha — §8.2.5). Lote avulso (vínculo NULL) segue o
+      // caminho de falha abaixo byte a byte.
+      const blockFailure = success ? null : await this.failBlockBatchAtomically(connection, batchId, reason, requests, source)
+      if (!blockFailure) {
+        await connection.query(`UPDATE deploy_requests SET status=?,last_error=?,finished_at=NOW(),updated_at=NOW() WHERE batch_id=? AND status='running'`, [finalStatus, reason, batchId])
+        if (!success) await connection.query(`INSERT INTO bloqueios (tarefa_id,subtarefa_id,block_reason,block_command,block_excerpt,blocked_at)
+          SELECT tarefa_id,NULL,'deploy_failed',?, ?,NOW() FROM deploy_requests WHERE batch_id=?`, [`motor-v3:deploy:${batchId}`, String(reason ?? 'Falha no deploy').slice(0, 500), batchId])
+      }
       const batchEvent = createQueueMessage({ type: success ? 'DEPLOY_BATCH_SUCCEEDED' : 'DEPLOY_BATCH_FAILED', taskId: source.taskId,
         executionId: source.executionId, correlationId: source.correlationId ?? source.messageId, causationId: source.messageId,
-        payload: { batchId, reason, deployKind: deployKind ?? 'blue-green-api' } })
+        payload: { batchId, reason, deployKind: deployKind ?? 'blue-green-api', ...(blockFailure ? { blockReason: blockFailure.blockReason, falhaClasse: blockFailure.classe } : {}) } })
       await this.insertOutbox(connection, batchEvent)
       for (const request of requests) {
         const taskId = String(request.external_id ?? request.task_id)
@@ -1698,6 +1716,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           payload: {
             batchId,
             reason,
+            ...(blockFailure ? { blockReason: blockFailure.blockReason, falhaClasse: blockFailure.classe } : {}),
             queueDurationMs: request.requested_at && request.started_at
               ? Math.max(0, new Date(request.started_at).getTime() - new Date(request.requested_at).getTime())
               : null,
@@ -1706,7 +1725,10 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
               : null,
           } })
         await this.insertOutbox(connection, event)
-        if (!success) {
+        // GF12: falha de bloco NÃO bloqueia tarefas (elas permanecem completed) — o
+        // bloqueio é da funcionalidade; TASK_BLOCKED por tarefa é suprimido no lote
+        // vinculado e mantido byte a byte no avulso.
+        if (!success && !blockFailure) {
           // Evento canônico para o Monitor-Resolvedor: todo bloqueio gera TASK_BLOCKED.
           const blocked = createTaskBlockedMessage({
             taskId,
@@ -1759,6 +1781,19 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       if (blockCompletion) {
         console.log(JSON.stringify({ event: 'feature_block_completed', ...blockCompletion }))
       }
+      // Eco estruturado da falha definitiva do bloco (GF12): mesmo padrão de
+      // feature_block_completed — publicado somente com a transação confirmada;
+      // rollback → nenhum eco.
+      if (blockFailure) {
+        console.log(JSON.stringify({
+          event: blockFailure.blockReason,
+          funcionalidadeId: blockFailure.funcionalidadeId,
+          batchId,
+          blockId: blockFailure.blockId,
+          fixTaskExternalId: blockFailure.fixTaskExternalId,
+          requestsReenfileirados: blockFailure.requestsReenfileirados,
+        }))
+      }
       return requests.map(row => String(row.external_id ?? row.task_id))
     } catch (error) { await connection.rollback(); throw error } finally { connection.release() }
   }
@@ -1801,6 +1836,165 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       [funcionalidadeId],
     )
     return { funcionalidadeId, batchId, mergeCommitSha, featureStatusUpdated: Number(updated?.affectedRows ?? 0) > 0 }
+  }
+
+  /**
+   * GF12 (subtarefa 3, §8.2): falha DEFINITIVA de lote VINCULADO a funcionalidade,
+   * na MESMA transação de `completeBatch` (!success). Regras:
+   * - lote sem vínculo (`deploy_batches.funcionalidade_id` NULL) → devolve `null`
+   *   sem nenhuma query extra: o caminho de falha vigente segue byte a byte
+   *   (requests failed, bloqueios por tarefa, TASK_BLOCKED por membro);
+   * - revogação condicionada a `deploy_autorizado=1` (espelho do guard de
+   *   `completeFeatureBlock`): nada mais da entidade é tocado —
+   *   `sync_state`/`last_synced_base_sha`/`status`/branch permanecem (§4);
+   * - UM único registro em `bloqueios` com `funcionalidade_id` e
+   *   `tarefa_id`/`subtarefa_id` NULL (migration 0115) — as tarefas do bloco
+   *   PERMANECEM completed (§8.2.2; nenhum TASK_BLOCKED é emitido no lote vinculado);
+   * - classificação pelo diagnóstico (subtarefa 2, `classificarFalhaDeployBloco`):
+   *   `codigo` → tarefa de correção na funcionalidade (idempotente por
+   *   `external_id=deployfix-<batchId>`, espelhando
+   *   `PostDeployVerifier.createCorrectionTask`; a linhagem GF6 do vínculo leva o
+   *   DEV para `feat/<slug>`); `infraestrutura` → alerta + bloqueio para decisão
+   *   humana, SEM tarefa (§8.2.3);
+   * - requests voltam a `pending` sem batch (padrão `deferBatchForDrain`) para que
+   *   a transição de retenção GF10 os marque `aguardando_bloco`
+   *   (`autorizacao_pendente`) e a re-autorização humana os reenfileire sozinha
+   *   (§8.2.5); o batch permanece `failed` com `last_error` (guardado no topo da
+   *   transação) e a base mantém o merge — fix-forward (nenhum comando git aqui);
+   * - o resumo é devolvido ao chamador e ecoado (`feature_deploy_failed_*`) somente
+   *   após o commit — rollback → nenhum eco.
+   */
+  private async failBlockBatchAtomically(
+    connection: PoolConnection,
+    batchId: string,
+    reason: string | null,
+    requests: Array<RowDataPacket & { external_id: string | null; task_id: number; projeto_id: number | string | null; batch_funcionalidade_id: number | string | null; batch_expected_commit: string | null }>,
+    source: QueueMessage,
+  ): Promise<{ funcionalidadeId: number; classe: ClasseFalhaDeployBloco; blockReason: BlockReasonFalhaDeployBloco; blockId: number | null; fixTaskExternalId: string | null; requestsReenfileirados: number } | null> {
+    const linked = requests.find(row => row.batch_funcionalidade_id != null)
+    if (!linked) return null
+    const funcionalidadeId = Number(linked.batch_funcionalidade_id)
+    if (!Number.isFinite(funcionalidadeId) || funcionalidadeId <= 0) return null
+
+    const diagnostico = String(reason ?? 'Falha no deploy')
+    const { classe, blockReason } = classificarFalhaDeployBloco(diagnostico)
+
+    // §8.2.2 — a autorização é consumida pela tentativa: revoga condicionada
+    // (reentrega → 0 rows, nunca duplica estado). Só a flag; nada da entidade.
+    await connection.query(
+      `UPDATE funcionalidades SET deploy_autorizado=0,updated_at=NOW() WHERE id=? AND deploy_autorizado=1`,
+      [funcionalidadeId],
+    )
+    const [fnRows] = await connection.query<Array<RowDataPacket & { slug: string; base_branch: string | null }>>(
+      `SELECT slug,base_branch FROM funcionalidades WHERE id=?`, [funcionalidadeId],
+    )
+    const slug = String(fnRows[0]?.slug ?? '').trim() || `#${funcionalidadeId}`
+    const baseBranch = String(fnRows[0]?.base_branch ?? '').trim()
+
+    // §8.2.2 — o bloqueio é DA FUNCIONALIDADE: tarefa_id/subtarefa_id NULL.
+    const [blockInsert] = await connection.query<ResultSetHeader>(
+      `INSERT INTO bloqueios (tarefa_id,subtarefa_id,funcionalidade_id,block_reason,block_command,block_excerpt,blocked_at)
+       VALUES (NULL,NULL,?,?,?,?,NOW())`,
+      [funcionalidadeId, blockReason, `motor-v3:deploy:${batchId}`, diagnostico.slice(0, 500)],
+    )
+    const blockId = Number(blockInsert?.insertId ?? 0) || null
+
+    // §8.2.5 — reenfileiramento: pending sem batch (padrão deferBatchForDrain);
+    // a retenção GF10 assume a partir daqui até a re-autorização humana.
+    const [requeued] = await connection.query<ResultSetHeader>(
+      `UPDATE deploy_requests SET status='pending', batch_id=NULL, started_at=NULL, last_error=?, updated_at=NOW()
+        WHERE batch_id=? AND status='running'`,
+      [`deploy_bloco_${classe}:${diagnostico}`.slice(0, 500), batchId],
+    )
+
+    // §8.2.3 — classe 'codigo' cria tarefa de correção na funcionalidade;
+    // 'infraestrutura' jamais gera tarefa de código (decisão humana).
+    let fixTaskExternalId: string | null = null
+    if (classe === 'codigo') {
+      const externalId = externalIdTarefaCorrecaoDeploy(batchId)
+      const projetoId = Number(requests[0]?.projeto_id ?? 0)
+      if (Number.isInteger(projetoId) && projetoId > 0) {
+        // Merge commit M: mesma evidência do encerramento GF11 (facts do promote,
+        // fallback ao expected_commit do compose do bloco).
+        const [factRows] = await connection.query<Array<RowDataPacket & { merge_commit_sha: string | null }>>(
+          `SELECT f.merge_commit_sha FROM task_runtime_facts f
+             INNER JOIN deploy_requests dr ON dr.tarefa_id = f.tarefa_id
+            WHERE dr.batch_id=? AND f.merge_commit_sha IS NOT NULL
+            ORDER BY dr.id LIMIT 1`, [batchId])
+        const mergeCommitSha = String(factRows[0]?.merge_commit_sha ?? linked.batch_expected_commit ?? '').trim() || null
+        const resumo = diagnostico.split('\n')[0]!.slice(0, 120)
+        const descricao = [
+          `## Correção do deploy do bloco (falha definitiva — GF12, §8.2)`,
+          ``,
+          `**Funcionalidade:** \`${slug}\` (id ${funcionalidadeId}) · **Base:** ${baseBranch || '—'}`,
+          `**Batch:** ${batchId}`,
+          `**Classe da causa:** código (gate/build) — autorização de deploy revogada automaticamente; a base mantém o merge (fix-forward, §8.2.4).`,
+          mergeCommitSha ? `**Merge commit (M):** ${mergeCommitSha}` : `**Merge commit (M):** não registrado neste lote`,
+          ``,
+          `### Diagnóstico da falha`,
+          diagnostico,
+          ``,
+          `### Instruções`,
+          `1. Corrija a causa na branch \`feat/${slug}\` (a tarefa herda a linhagem da funcionalidade — GF6).`,
+          `2. NÃO faça revert do merge na base: a correção segue fix-forward pela própria feature; revert do merge-commit é só por comando humano explícito.`,
+          `3. Após a correção, o re-deploy do bloco exige RE-AUTORIZAÇÃO humana (§8.2.5).`,
+        ].join('\n')
+        // Idempotente por external_id (espelho PostDeployVerifier, transação única).
+        const [taskInsert] = await connection.query<ResultSetHeader>(
+          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,status,funcionalidade_id,paused_at,created_at,updated_at)
+           SELECT ?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
+             WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
+          [externalId, projetoId, `Correção do deploy do bloco: ${resumo}`.slice(0, 200), descricao, funcionalidadeId, externalId],
+        )
+        if (Number(taskInsert?.affectedRows ?? 0) > 0) {
+          const databaseTaskId = Number(taskInsert?.insertId ?? 0) || null
+          fixTaskExternalId = externalId
+          const createdEvent = createQueueMessage({
+            type: 'TASK_CREATED', taskId: externalId,
+            executionId: `deployfix-${batchId}`,
+            correlationId: source.correlationId ?? source.messageId,
+            causationId: source.messageId,
+            payload: { databaseTaskId, funcionalidadeId, batchId, actor: 'motor-v3-deploy-failure', falhaClasse: classe },
+          })
+          await this.insertOutbox(connection, createdEvent)
+          const resumeEvent = createQueueMessage({
+            type: 'TASK_RESUME_REQUESTED', taskId: externalId,
+            executionId: `deployfix-resume-${batchId}`,
+            correlationId: source.correlationId ?? source.messageId,
+            causationId: createdEvent.messageId,
+            payload: { databaseTaskId, funcionalidadeId, batchId, resumedBy: 'motor-v3-deploy-failure' },
+          })
+          await this.insertOutbox(connection, resumeEvent)
+        }
+      } else {
+        // Sem projeto_id legível: mantém bloqueio canônico e alerta; a ausência da
+        // tarefa fica explícita no eco (fixTaskExternalId null) para decisão humana.
+        console.warn(`[DeployRepository] Falha de bloco ${batchId} sem projeto_id válido nos membros: tarefa de correção não criada (bloqueio registrado)`) 
+      }
+    }
+
+    // §8.2.3 — alerta deduplicado por âncora do módulo block-failure, no chat de
+    // cada tarefa membro, com o próximo passo por classe.
+    const marker = markerAlertaFalhaDeployBloco(funcionalidadeId, batchId)
+    const proximoPasso = classe === 'codigo'
+      ? `Tarefa de correção \`${fixTaskExternalId ?? externalIdTarefaCorrecaoDeploy(batchId)}\` criada na funcionalidade \`${slug}\`. Corrige na branch \`feat/${slug}\` e re-autoriza o deploy do bloco (decisão humana).`
+      : `Causa de infraestrutura: nenhuma tarefa de código foi criada. Corrige a infraestrutura e re-autoriza o deploy do bloco (decisão humana).`
+    const textoAlerta = [
+      `🚨 **Falha definitiva no deploy do bloco — autorização revogada**`,
+      ``,
+      `**Funcionalidade:** \`${slug}\` (id ${funcionalidadeId})`,
+      `**Batch:** ${batchId}`,
+      `**Classe da causa:** ${classe === 'codigo' ? 'código (gate/build)' : 'infraestrutura'}`,
+      `**Diagnóstico:** ${diagnostico.slice(0, 500)}`,
+      `**Próximo passo:** ${proximoPasso}`,
+      ``,
+      marker,
+    ].join('\n')
+    for (const request of requests) {
+      await insertDeduplicatedChatMessage(connection, Number(request.task_id), marker, textoAlerta)
+    }
+
+    return { funcionalidadeId, classe, blockReason, blockId, fixTaskExternalId, requestsReenfileirados: Number(requeued?.affectedRows ?? 0) }
   }
 
   /**

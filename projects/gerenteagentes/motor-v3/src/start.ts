@@ -909,6 +909,11 @@ async function start() {
     setupCompletionSweeper = new SetupCompletionSweeper(pool, {
       taskEvents,
       intervalMs: Number(process.env.MOTOR_SETUP_COMPLETION_SWEEP_INTERVAL_MS || 300000),
+      // Tarefa 1202 (subtarefa 3): alerta de estagnacao do setup — projeto
+      // parado ha mais de N horas em queued/running/blocked recebe alerta
+      // deduplicado no chat da missao + evento setup_stagnation_alerted.
+      // Limiar configuravel via MOTOR_SETUP_STAGNATION_HOURS; default 6h.
+      stagnationHours: positiveInt(process.env.MOTOR_SETUP_STAGNATION_HOURS, 6),
     })
     const setupSwept = await setupCompletionSweeper.reconcile('boot_sweep')
     if (setupSwept.length > 0) {

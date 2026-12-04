@@ -877,9 +877,15 @@ export class MySqlDevelopmentExecutionRepository {
   }
 
   async recordWorkspace(subtaskId: number, workspacePath: string, branchName: string, baseCommit: string): Promise<void> {
+    // A base registrada na primeira preparação é o marco da faixa de integração
+    // (base..tip). Reuso de worktree (attempt 2+ depois de requeue) não pode
+    // movê-la: o HEAD atual da branch pode ser um commit da própria entrega
+    // ainda não integrado, e gravá-lo como base enxuga a faixa ao tip, que então
+    // conflita modify/delete no cherry-pick da verificação (b3649, família b3633).
     await this.pool.query(
       `UPDATE subtarefas
-          SET workspace_path = ?, workspace_branch = ?, workspace_base_commit = ?,
+          SET workspace_path = ?, workspace_branch = ?,
+              workspace_base_commit = COALESCE(workspace_base_commit, ?),
               workspace_status = 'active', workspace_created_at = COALESCE(workspace_created_at, NOW()), updated_at = NOW()
         WHERE id = ? AND status = 'running'`,
       [workspacePath, branchName, baseCommit, subtaskId],

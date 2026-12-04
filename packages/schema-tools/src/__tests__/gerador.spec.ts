@@ -299,3 +299,82 @@ describe("validarConfigContraSchema", () => {
     expect(() => validarConfigContraSchema(gerada, { pedidos })).not.toThrow()
   })
 })
+
+// Subtask 1774 — gridColumns aceito pelo validarConfigContraSchema (defesa em
+// profundidade: chave, tooltipFrom e raiz de link.idFrom apontam para colunas
+// reais da tabela, como hiddenColumns).
+describe("validarConfigContraSchema — overrides.gridColumns", () => {
+  const telaComGridColumns = (
+    gridColumns: unknown,
+  ): GeradorSistemaConfig => ({
+    app: { name: "X" },
+    groups: [
+      {
+        id: "g",
+        label: "G",
+        items: [
+          {
+            id: "i",
+            label: "I",
+            path: "p",
+            screen: {
+              kind: "cadastro",
+              resource: "pedidos",
+              overrides: { gridColumns: gridColumns as never },
+            },
+          },
+        ],
+      },
+    ],
+  })
+
+  it("aceita nova chave gridColumns com referência a colunas existentes", () => {
+    expect(() =>
+      validarConfigContraSchema(
+        telaComGridColumns({
+          situacao: {
+            type: "badge",
+            colors: { aberto: "warning", cancelado: "error" },
+            tooltipFrom: "observacao",
+            link: { path: "mapa-agentes", idFrom: "metadata.bloqueio.tarefaId" },
+          },
+        }),
+        { pedidos },
+      ),
+    ).not.toThrow()
+  })
+
+  it("rejeita gridColumn que não existe na tabela", () => {
+    expect(() =>
+      validarConfigContraSchema(
+        telaComGridColumns({ setupStatus: { type: "badge" } }),
+        { pedidos },
+      ),
+    ).toThrow(/setupStatus/)
+  })
+
+  it("rejeita tooltipFrom apontando para coluna inexistente", () => {
+    expect(() =>
+      validarConfigContraSchema(
+        telaComGridColumns({
+          situacao: { type: "badge", tooltipFrom: "motivoFantasma" },
+        }),
+        { pedidos },
+      ),
+    ).toThrow(/motivoFantasma/)
+  })
+
+  it("rejeita raiz de link.idFrom inexistente na tabela", () => {
+    expect(() =>
+      validarConfigContraSchema(
+        telaComGridColumns({
+          situacao: {
+            type: "badge",
+            link: { path: "mapa-agentes", idFrom: "evidenciaFantasma.tarefaId" },
+          },
+        }),
+        { pedidos },
+      ),
+    ).toThrow(/evidenciaFantasma/)
+  })
+})

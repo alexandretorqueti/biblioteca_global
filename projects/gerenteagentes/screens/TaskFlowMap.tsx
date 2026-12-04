@@ -65,8 +65,8 @@ export interface CapacityWaitProjection {
   limitValue: number
   provider: string | null
   retryAt?: string | null
-  /** Sub-motivo da espera setup_not_verified (motor-visibilidade-setup-not-verified). */
-  setupState?: "setup_faltando" | "setup_failed" | "setup_em_andamento" | null
+  /** Sub-motivo da espera setup_not_verified (motor-visibilidade-setup-not-verified); `setup_bloqueado` = missão de setup com bloqueio em aberto (tarefa setup-status-visibility-blocked). */
+  setupState?: "setup_faltando" | "setup_failed" | "setup_em_andamento" | "setup_bloqueado" | null
   /** Resumo do erro real do setup (geracoes_projeto.erro / projetos_captados.setup_error). */
   setupError?: string | null
   /** Detalhe legível vindo do motor (inclui estado do re-disparo automático). */
@@ -80,6 +80,7 @@ export function capacityWaitSetupLabel(wait: CapacityWaitProjection): string | n
     setup_failed: "Setup FALHOU",
     setup_faltando: "Sem setup ativo",
     setup_em_andamento: "Setup em andamento",
+    setup_bloqueado: "Setup BLOQUEADO",
   }
   return labels[wait.setupState]
 }
@@ -98,6 +99,10 @@ export function capacityWaitMessage(wait: CapacityWaitProjection): string {
     return `Deploy aguardando dreno: existe pedido de deploy na fila há mais de ${wait.limitValue} minuto${wait.limitValue === 1 ? "" : "s"} — o motor pausou o início de novas execuções até despachar o batch.`
   }
   if (wait.reasonCode === "setup_not_verified") {
+    if (wait.setupState === "setup_bloqueado") {
+      const motivo = wait.setupError ? ` (${wait.setupError})` : ""
+      return `⛔ Setup do projeto está BLOQUEADO:${motivo} Aguardando intervenção humana no Mapa de agentes; acompanhe em Projetos.`
+    }
     if (wait.setupState === "setup_failed") {
       const erro = wait.setupError ? ` ${wait.setupError}` : ""
       return `⚠ Setup do projeto FALHOU:${erro} A fila está retida. Refaça o setup em Projetos → Iniciar desenvolvimento.`

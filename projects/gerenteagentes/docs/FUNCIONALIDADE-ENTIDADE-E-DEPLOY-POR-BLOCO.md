@@ -1,6 +1,6 @@
 # Funcionalidade — entidade, branch por funcionalidade e deploy por bloco
 
-> Status: **MÉTODO ATIVO — GF1–GF10 + GF11 implementadas** (conjunto mínimo do piloto [M] completo; GF12/GF13/GF14 seguem pendentes — ver §8)
+> Status: **MÉTODO ATIVO — GF1–GF12 implementadas** (conjunto mínimo do piloto [M] completo + falha definitiva do deploy do bloco §8.2; GF13–GF17 pendentes — ver §8/§9)
 > Origem: ideia do Alexandre (conversa anterior + retomada em 01/12): entidade
 > `funcionalidade`, tarefas criadas dentro dela, branch única por funcionalidade,
 > flag `deploy_autorizado`, e no futuro ambiente de testes por funcionalidade.
@@ -12,7 +12,8 @@
 > Atualização (03/12, task-p2-1167): **GF8 implementada** — executor `runFeatureSyncSweep` + hook isolado no `DeployConsumer` (receiveResult/reconcile) + alerta real de conflito no chat da tarefa (`alertFeatureSyncConflict`, dedup por funcionalidade+SHA da base; autofix segue GF14); ver status por etapa no §9.
 > Atualização (03/12, task-p2-1169): **GF10 implementada** — `DeployDrainPolicy.evaluateBlockDrain` (pura) + retenção `aguardando_bloco` no `DeployRepository` (migration 0113) + toggle da API validando pré-condições e recusando com 400/motivos; ver §5.1 e status por etapa no §9.
 > Atualização (03/12, task-p2-1168): **GF9 implementada** — reconciliador `FeatureSyncReconciler` (boot + ciclo, claim `project:<slug>:feature-sync-reconciler`, `reconcile()` com barreira que nunca lança) costurado em `motor-v3/src/start.ts` com `MOTOR_FEATURE_SYNC_RECONCILER_INTERVAL_MS` (default 300000) e `stop()` no shutdown; com `MOTOR_FEATURES_ENABLED` desligada o ciclo inteiro é no-op estruturado (zero SELECT de entidade/git/lease); ver status por etapa no §9.
-> Atualização (03/12, task-p2-1170): **GF11 implementada** — deploy do bloco como 1 item de lote dedicado: merge único `feat/<slug> → base` com `--no-ff` (`composeBlockBatch`), promote do merge M sem segundo merge (`promoteBlockMerge`), conclusão atômica da funcionalidade na transação do lote (funcionalidade → `concluida`, eventos `TASK_DEPLOYED`); ver §5.2 e status por etapa no §9. **Revogação/bloqueio de falha de deploy (GF12, §8.2) e autofix de conflito/deploy (GF13/GF14, §8/§8.1) seguem pendentes.**
+> Atualização (03/12, task-p2-1170): **GF11 implementada** — deploy do bloco como 1 item de lote dedicado: merge único `feat/<slug> → base` com `--no-ff` (`composeBlockBatch`), promote do merge M sem segundo merge (`promoteBlockMerge`), conclusão atômica da funcionalidade na transação do lote (funcionalidade → `concluida`, eventos `TASK_DEPLOYED`); ver §5.2 e status por etapa no §9. **Revogação/bloqueio de falha de deploy (GF12, §8.2) implementada em 04/12 (task-p2-1171, ver abaixo); autofix de conflito/deploy via catálogo (GF13/GF14/GF15, §8/§8.1) segue pendente.**
+> Atualização (04/12, task-p2-1171): **GF12 implementada** — falha DEFINITIVA do deploy do bloco (§8.2): classificador puro `classificarFalhaDeployBloco` (`motor-v3/src/deploy/block-failure.ts`) com block_reasons canônicas `feature_deploy_failed_code`/`feature_deploy_failed_infra` e default conservador `infraestrutura` para diagnóstico indeterminado; caminho atômico `failBlockBatchAtomically` na transação de `completeBatch` (falha, lote vinculado) — revoga `deploy_autorizado`, grava **um** bloqueio DA FUNCIONALIDADE (`tarefa_id`/`subtarefa_id` NULL, migration 0115), mantém as tarefas do bloco `completed` (sem `TASK_BLOCKED` por membro), devolve requests a `pending` sem batch (retenção GF10 os marca `aguardando_bloco`; re-autorização humana reenfileira — §8.2.5), cria tarefa de correção `deployfix-<batchId>` SOMENTE na classe código, alerta deduplicado no chat de cada membro (`[motor-v3:feature-deploy-failed:<func>:<batch>]`), base mantém o merge (fix-forward, nenhum git nesse caminho). Lote de bloco **nunca isola membros** (`handleComposedGateFailure`); lote avulso segue o caminho histórico byte a byte; falha transitória mantém o retry atual (`deferBatchForDrain`/`requeueForDeployRetry`). Ver §8.2, §5.2 e a linha GF12 no §9.
 
 ## 0. Decisões do Alexandre (01/12)
 
@@ -273,16 +274,20 @@ Mecânica real de `feat/<slug> → base` `--no-ff` + gate do conjunto + blue-gre
   `feature_block_completed` (funcionalidadeId, batchId, mergeCommitSha,
   featureStatusUpdated) ecoado somente após o commit. O caminho de falha jamais passa
   aqui — revogação de `deploy_autorizado`, bloqueio com `funcionalidade_id` e
-  classificação código/infra são **GF12** (pendente, §8.2); autofix é **GF13/GF14**
-  (pendentes, §8/§8.1). Lote sem vínculo = no-op byte a byte.
+  classificação código/infra são **GF12** (implementada 04/12, task-p2-1171 — falha
+  definitiva, §8.2); autofix via catálogo é **GF13/GF14** (pendentes, §8/§8.1 —
+  envelopam a chamada direta da GF12). Lote sem vínculo = no-op byte a byte.
 - **Testes:** `deploy-block-claim-batch` (claim dedicado), `deploy-consumer-block-compose`
   (compose --no-ff, contenção, conflito), `deploy-consumer-block-promote` +
   `deploy-consumer-block-promote-git` (promote idempotente/stale-base/push único),
   `deploy-repository-block-completion` (conclusão atômica), e a e2e `gf11-block-deploy-e2e`
   (git real + pool stateful): fluxo completo claim→compose→gate→promote→conclusão→
   `deployed`, base avançada (adiamento sem push + requeue + pump reenfileira), conflito
-  (abort limpo, lote falha com bloqueios, funcionalidade intocada) e flag desligada
-  (oportunista byte a byte, zero queries de bloco).
+  (abort limpo; **pós-GF12 (task-p2-1171) este cenário virou falha definitiva do
+  bloco** — revogação + bloqueio da FUNCIONALIDADE (`tarefa_id NULL`) + requests a
+  `pending`/`aguardando_bloco` + tarefa de correção na feat, sem bloqueio por membro;
+  a suíte foi ajustada junto) e flag desligada (oportunista byte a byte, zero queries
+  de bloco).
 - **Pré-condição validada no toggle (API, GF2 × GF10):** `POST
   /gerenteagentes/funcionalidades/:id/toggle-deploy-autorizado`, ao **autorizar**
   com `MOTOR_FEATURES_ENABLED` ligada, valida o bloco com
@@ -294,6 +299,24 @@ Mecânica real de `feat/<slug> → base` `--no-ff` + gate do conjunto + blue-gre
   `base_dessincronizada`). **Revogar nunca valida**; flag desligada/ausente =
   comportamento GF2 anterior intocado. A retenção `aguardando_bloco` do motor
   permanece como guarda final entre a autorização e o dreno.
+- **Re-autorização resolve o bloqueio do bloco (API, GF12 subtarefa 5):** quando o
+  NOVO valor do toggle é `true` **e** `MOTOR_FEATURES_ENABLED` está ligada (após a
+  validação de pré-condições GF10 — tarefa de correção aberta mantém o bloco
+  incompleto e recusa 400 até a correção, fechando o ciclo §8.2.5), a API resolve os
+  bloqueios de BLOCO da funcionalidade (`UPDATE bloqueios SET resolved_at=NOW() WHERE
+  funcionalidade_id=? AND resolved_at IS NULL AND tarefa_id IS NULL`) e devolve a
+  contagem no payload (`bloqueios_resolvidos`). Revogação e flag desligada nunca
+  resolvem nada (contrato GF2/GF10 inalterado, sem campo novo). **`desbloquearTarefa`
+  não muda**: bloqueio de bloco (`tarefa_id NULL`) só é resolvível pela
+  re-autorização. Exposição à UI: `GET /gerenteagentes/funcionalidades` (lista e item)
+  passa a incluir `bloqueios_ativos: [{ block_reason, blocked_at, block_excerpt }]`
+  por funcionalidade (apenas ativos de `tarefa_id NULL`; excerpt truncado a 500), e o
+  detalhe da tarefa (`motorDetailTarefa`) inclui o campo SEPARADO
+  `bloqueios_funcionalidade_ativos` (mesmo shape) somente quando a tarefa tem
+  `funcionalidade_id` — o map legado `subtasks[].blockInfo` não muda. **Follow-up
+  registrado (04/12, não bloqueia GF12):** badge/coluna visual de bloqueios em
+  `FuncionalidadesPanel.tsx` — os dados já estão expostos pela API
+  (`bloqueios_ativos`/`bloqueios_funcionalidade_ativos`); falta apenas a renderização.
 
 ## 6. Integrações com o que já está desenhado
 
@@ -322,7 +345,7 @@ Como cada funcionalidade = 1 branch, o ambiente individual fica trivial:
 - Evolução possível: 1 ambiente efêmero por funcionalidade ativa sob demanda,
   com dados de seed — decisão adiada até o fluxo principal estar rodando.
 
-## 8. Gestão de falhas — conflito de merge e deploy falho (PROPOSTA, aguardando confirmação)
+## 8. Gestão de falhas — conflito de merge e deploy falho (§8.2 **IMPLEMENTADA** — GF12, task-p2-1171, 04/12; §8.1 autofix e §8.3 catálogo seguem PROPOSTA — GF14/GF13)
 
 Princípio unificador: o motor se autocorrige criando **tarefa de correção dentro da
 própria funcionalidade**; bloqueio só no nível de **funcionalidade** (nunca das
@@ -346,7 +369,7 @@ Enquanto `conflict` aberto: autorização de deploy recusada na pré-condição;
 desenvolvimento das demais tarefas continua (lock de integração da feat serializa
 promote × tarefa de correção).
 
-### 8.2 Falha no deploy do bloco
+### 8.2 Falha no deploy do bloco — **IMPLEMENTADA (GF12, task-p2-1171, 04/12)**
 
 1. **Transitória** (host, script, timeout) → retry/reconciliação do fluxo de deploy
    atual; nada bloqueia.
@@ -365,6 +388,32 @@ promote × tarefa de correção).
 5. Corrigida a causa → Alexandre re-autoriza → novo deploy do bloco. Correção que
    estourar orçamento → funcionalidade segue bloqueada, decisão humana.
 
+**Nomes canônicos do que foi implementado (task-p2-1171, commits `0bef6a8e`→`f65fa2f4`):**
+
+- **Classificador (item 3):** `classificarFalhaDeployBloco(razao)` em `motor-v3/src/deploy/block-failure.ts` — 100% pura (sem fs/child_process/pool/relógio). Classes `codigo` | `infraestrutura`; marcadores derivados dos 4 pontos de falha reais (`composeBlockBatch`, `handleComposedGateFailure`, `reconcile`, `receiveResult`); **precedência: marcadores de CÓDIGO vencem os de INFRAESTRUTURA** (gate/build/merge/npm ci/tsc/vitest; paridade com `isPromotionFailure`); **default conservador `infraestrutura`** quando o diagnóstico é vazio/ilegível/não catalogado — nunca gera tarefa automática de código sobre evidência incerta (decisão humana).
+- **block_reason do bloqueio:** `feature_deploy_failed_code` (classe código) | `feature_deploy_failed_infra` (classe infraestrutura).
+- **Transação:** `DeployRepository.failBlockBatchAtomically`, executada dentro da MESMA transação de `completeBatch(batchId, false, reason)` e **somente para lote vinculado** (`deploy_batches.funcionalidade_id` NOT NULL). Lote avulso: caminho de falha vigente byte a byte (requests `failed`, bloqueios por tarefa, `TASK_BLOCKED` por membro) — `failBlockBatchAtomically` devolve `null` sem nenhuma query extra.
+- **Revogação (item 2):** `UPDATE funcionalidades SET deploy_autorizado=0 WHERE id=? AND deploy_autorizado=1` (condicionada; reentrega → 0 rows). Só a flag — `status`/`sync_state`/`last_synced_base_sha`/branch intocados (§4).
+- **Bloqueio da funcionalidade (item 2):** **UM** registro em `bloqueios` com `funcionalidade_id`, `tarefa_id`/`subtarefa_id` NULL, `block_command=motor-v3:deploy:<batchId>`, `block_excerpt` = diagnóstico truncado a 500. Coluna nova nenhuma: `funcionalidade_id` existe desde a GF1 (0112); a **migration 0115** (`0115_bloqueios_tarefa_nullable_gf12.sql`) torna `bloqueios.tarefa_id` NULL-able e cria o índice `bloqueios_funcionalidade_active_idx (funcionalidade_id, resolved_at)`. Leituras existentes são seguras com NULL (igualdade estrita/INNER JOIN; `evaluateDrain` usa NOT EXISTS).
+- **Tarefas do bloco (item 2 / §8.2.2):** permanecem `completed`; `TASK_BLOCKED` por tarefa é **suprimido** no lote vinculado — o bloqueio é da entidade, não das tarefas.
+- **Re-deploy (item 5):** requests `running` voltam a `pending` com `batch_id=NULL` e `last_error=deploy_bloco_<classe>:<diagnóstico>` (padrão `deferBatchForDrain`); a retenção GF10 os marca `aguardando_bloco` (`autorizacao_pendente`) e o toggle de **re-autorização** (§5.2, subtarefa 5 da própria task-p2-1171) resolve os bloqueios de bloco (`resolved_at=NOW()` em linhas `tarefa_id NULL`) e os reenfileira — ciclo §8.2.5 fechado sem intervenção SQL. O batch permanece `failed` com `last_error`; a base mantém o merge (**fix-forward**, item 4 — nenhum comando git no caminho de falha; revert `-m 1` só por humano explícito).
+- **Tarefa de correção (item 3, só classe código):** `tarefas` com `external_id=deployfix-<batchId>` (`externalIdTarefaCorrecaoDeploy`, idempotente por external_id), `tipo='desenvolvimento'`/`status='planned'`, vinculada à funcionalidade (linhagem GF6 leva o DEV para `feat/<slug>`), briefing com diagnóstico, merge commit M (facts do promote, fallback `expected_commit`) e instruções (corrigir na feat, NÃO reverter a base, re-autorizar após). Eventos `TASK_CREATED` + `TASK_RESUME_REQUESTED` na mesma transação. Classe infraestrutura: **nenhuma tarefa** — alerta + bloqueio para decisão humana.
+- **Alerta (itens 3, infraestrutura):** âncora de dedup `[motor-v3:feature-deploy-failed:<funcionalidadeId>:<batchId>]` (`markerAlertaFalhaDeployBloco`) via `insertDeduplicatedChatMessage`, no chat de CADA tarefa membro, com próximo passo por classe.
+- **Eco estruturado:** log `feature_deploy_failed_code`/`feature_deploy_failed_infra` (funcionalidadeId, batchId, blockId, fixTaskExternalId, requestsReenfileirados) somente após commit da transação — rollback → nenhum eco; payload do `DEPLOY_FAILED` ganha `blockReason`/`falhaClasse`.
+- **Bloco não se divide (gate):** `handleComposedGateFailure` devolve `{ isolated: false }` ANTES de qualquer atribuição/isolamento por cherry-pick quando `batch.funcionalidadeId != null` — em lote de bloco o gate vermelho é falha definitiva do bloco inteiro (isolamento por membro é só de lote avulso). `composeDeployResultReason` anexa `payload.diagnostic`/cauda do output (5 últimas linhas, corte em 500) ao reason do `DEPLOY_BATCH_RESULT_RECEIVED` para o classificador distinguir build quebrado no script (código) de host caído (infra).
+- **API (subtarefa 5):** exposição `bloqueios_ativos` (lista/item de funcionalidade) e `bloqueios_funcionalidade_ativos` (detalhe da tarefa) + resolução de bloqueios na re-autorização — ver §5.2.
+
+> **Fronteira GF12 × GF13/GF14 (decisão registrada 04/12):** os eventos/reações do
+> §8.3 ainda não existem em catálogo — a GF12 implementou as reações de
+> `feature_deploy_failed_code`/`feature_deploy_failed_infra` (revogar autorização,
+> criar tarefa de correção, bloquear, notificar) por **chamada direta** no
+> `DeployRepository`/`DeployConsumer`, atrás do vínculo de lote + flag
+> `MOTOR_FEATURES_ENABLED` já existente. A GF13 (seed do catálogo §8.3 +
+> `MOTOR_FEATURES_AUTOFIX_ENABLED`) e a GF14 (autofix de conflito §8.1) devem
+> **envelopar** esse comportamento — migrar a decisão para o catálogo sem mudar a
+> semântica — porque catálogo e flags estavam pendentes e não podiam travar o aceite
+> do piloto [M].
+
 ### 8.3 Catálogo — novos eventos/reações
 
 | Evento | Reações (occurrence) | Flag |
@@ -373,6 +422,11 @@ promote × tarefa de correção).
 | `feature_deploy_failed_code` | 1 → `feature_revoke_authorization` · 2 → `feature_create_fix_task` · 3 → `chat_notify` | idem |
 | `feature_deploy_failed_infra` | 1 → `feature_revoke_authorization` · 2 → `feature_block` · 3 → `chat_notify` | `MOTOR_FEATURES_ENABLED` |
 | `feature_fix_exhausted` | 1 → `feature_block` (bloqueios + `funcionalidade_id`) · 2 → `chat_notify` (decisão humana) | `MOTOR_FEATURES_ENABLED` |
+
+> Desde a GF12 (04/12, task-p2-1171) as duas linhas de `feature_deploy_failed_*`
+> estão **implementadas por chamada direta** (sem catálogo/reações configuráveis —
+> ver fronteira no §8.2); a GF13 registra esses eventos no catálogo e os converte em
+> reações governadas por flag, preservando a semântica entregue.
 
 ## 9. Fatiamento em tarefas pequenas e verificáveis (planejamento operacional)
 
@@ -421,10 +475,16 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 | # | Tarefa | Escopo | Aceite |
 |---|--------|--------|--------|
 | GF10 **[M]** **[P-parcial]** ✅ | Retenção + pré-condições | **Implementada (task-p2-1169):** commits `5a37023f`→`e16682d0` em `motor-v3-work/integration-task-p2-1169` (subtarefas 1–4, 03/12). Subtarefa 1 — migration `0113_deploy_requests_aguardando_bloco.sql` adiciona o valor de ENUM `aguardando_bloco` em `deploy_requests.status` (aditivo; `schema.ts` alinhado; down exige transicionar linhas retidas sob STRICT). Subtarefa 2 — policy pura `evaluateBlockDrain` + `MOTIVO_BLOCO_ROTULOS` em `motor-v3/src/deploy/DeployDrainPolicy.ts` (motivos `autorizacao_pendente`/`bloco_incompleto`/`sync_conflict`/`base_dessincronizada`; avulso e bloco `concluida` drenam). Subtarefa 3 — integração em `DeployRepository`: `reconcileBlockRetention` na transação de `enqueuePendingDispatches` (pending↔`aguardando_bloco`, motivos em `last_error`; §5.1), guarda `applyBlockClaimGuard` no `claimBatch` (all-or-nothing), `funcionalidade_id` persistido no `acceptRequest`, `resolveBaseHeadForDeploy` (`feature-sync-exec`), `flagResolver` injetado no `start.ts`, `aguardando_bloco` somado às queries de pedido em voo (finalizer, stale-commit, unblocked-consumer, coordinator). Subtarefa 4 — toggle da API valida ao **autorizar** (`api/deploy-bloco-motivos.ts`: espelho fiel da política + motivo próprio `base_head_indisponivel` fail-closed; **400** com motivos canônicos sem gravar; revogar nunca valida; `FuncionalidadesPanel` exibe o 400 inline) | Testes da policy (pura): `motor-v3/test/deploy-block-drain-policy.test.ts` (17 casos — bloco incompleto retido `aguardando_bloco`, completo+autorizado+sincronizado drena, sem funcionalidade = lote atual, irmã cancelled excluída, motivos múltiplos em ordem canônica, pureza); integração: `motor-v3/test/deploy-block-retention.test.ts` (12 casos — funcionalidade_id no aceite, transições com liberação no mesmo ciclo, flag off byte-identical, guarda de profundidade all-or-nothing); API: `api/__tests__/deploy-bloco-paridade.spec.ts` (tabela de motivos motor×API, parse da flag) e `api/__tests__/gerenteagentes.controller.funcionalidades.spec.ts` (11 casos novos GF10 — 400 por motivo, todos os motivos simultâneos, tudo verde autoriza, revogação não valida, flag off/ausente = GF2, bloco concluído autoriza, controller propaga o 400 ao painel); dependência de flag: `MOTOR_FEATURES_ENABLED` (default desligado até o piloto D11; desligada = zero efeito) |
-| GF11 **[M]** ✅ | Deploy do bloco | **Implementada (task-p2-1170, subtarefas 2–6; commits `28482a12`→`c0e38b2d` em `motor-v3-work/integration-task-p2-1170`, 03/12):** Subtarefa 2 — claim dedicado: `claimBatch` forma lote **apenas com os pedidos da funcionalidade do pedido pendente mais antigo** quando a guarda `applyBlockClaimGuard` (GF10) está ativa (`blockAware`), INSERTando `deploy_batches` com `funcionalidade_id`; avulsos/outras feats seguem `pending` (re-disparo no ciclo seguinte). Subtarefa 3 — compose: `blockComposeFeatureSlug` (fail-closed: vínculo sem registro lança) + `composeBlockBatch` no `DeployConsumer` — fetch melhor esforço de `origin/feat/<slug>` (degrada p/ ref local), contenção fail-closed (`requested_commit` ancestral da feat, `block_batch_missing_commit`), sync da base, worktree destacado, **UM** `merge --no-ff feat/<slug>` → merge commit M (dois pais), conflito → `merge --abort` + `block_batch_merge_conflict` + falha do lote (nunca isola membro), `npm ci` do workspace do gate; `setBatchPrepared(expected_commit=M)`. Subtarefa 4 — promote: `promoteBlockMerge` — **sem segundo merge** (M já é o merge `feat→base` validado pelo gate): 1º pai de M == `origin/<base>` → ref local da base → M + UM push `HEAD:<base>`; M já contido → idempotente; base avançada → `deferBatchForDrain` (pedidos a `pending` + lock liberado) + `requeueForDeployRetry` (backoff) + `block_promote_stale_base` (nenhum push); serialização por `motor_deploy_lock` + drenagem (sem lease da feat); `recordBatchMergeCommit(batchId, M)` no `task_runtime_facts` (rollback `git revert -m 1 M`). Subtarefa 5 — conclusão atômica: `completeFeatureBlock` na MESMA transação de `completeBatch` (sucesso) — funcionalidade → `concluida` (condicionada a `em_andamento`; nada mais da entidade tocado — `deploy_autorizado`/`sync_state`/branch preservados, §4), batch/requests `succeeded`, `TASK_DEPLOYED` por membro, `TASK_RESUME_REQUESTED` aos dependentes, eco `feature_block_completed` só após commit; caminho de falha jamais conclui (GF12). Subtarefa 6 — e2e `gf11-block-deploy-e2e` (git real + pool stateful, 4 cenários: fluxo completo claim→compose→gate→promote→conclusão→`deployed`; base avançada → adiamento sem push, requests a `pending`, dispatch reenfileirado, funcionalidade intocada; conflito → abort limpo, lote falha com bloqueios por membro, base nunca publicada; flag desligada → lote oportunista sem vínculo e zero queries de bloco) | Integração: bloco vira 1 merge commit (`revert -m 1` único remove o bloco inteiro da base; M gravado em `task_runtime_facts.merge_commit_sha`) — coberto por `deploy-block-claim-batch`, `deploy-consumer-block-compose`, `deploy-consumer-block-promote` + `-git`, `deploy-repository-block-completion` e `gf11-block-deploy-e2e`; tarefas do bloco ficam `deployed` (status derivado via `TASK_DEPLOYED`); funcionalidade → `concluida` (sai da varredura GF7/GF8 — `planFeatureSync` ignora `concluida`) |
-| GF12 | Falha de deploy (§8.2) | Definitiva: revoga `deploy_autorizado` + `bloqueios.funcionalidade_id` (tarefas seguem completed) + classificação código/infra | Teste: falha código → flag revogada + bloqueio na funcionalidade, tarefas intactas; infra → bloqueio sem tarefa de correção |
+| GF11 **[M]** ✅ | Deploy do bloco | **Implementada (task-p2-1170, subtarefas 2–6; commits `28482a12`→`c0e38b2d` em `motor-v3-work/integration-task-p2-1170`, 03/12):** Subtarefa 2 — claim dedicado: `claimBatch` forma lote **apenas com os pedidos da funcionalidade do pedido pendente mais antigo** quando a guarda `applyBlockClaimGuard` (GF10) está ativa (`blockAware`), INSERTando `deploy_batches` com `funcionalidade_id`; avulsos/outras feats seguem `pending` (re-disparo no ciclo seguinte). Subtarefa 3 — compose: `blockComposeFeatureSlug` (fail-closed: vínculo sem registro lança) + `composeBlockBatch` no `DeployConsumer` — fetch melhor esforço de `origin/feat/<slug>` (degrada p/ ref local), contenção fail-closed (`requested_commit` ancestral da feat, `block_batch_missing_commit`), sync da base, worktree destacado, **UM** `merge --no-ff feat/<slug>` → merge commit M (dois pais), conflito → `merge --abort` + `block_batch_merge_conflict` + falha do lote (nunca isola membro), `npm ci` do workspace do gate; `setBatchPrepared(expected_commit=M)`. Subtarefa 4 — promote: `promoteBlockMerge` — **sem segundo merge** (M já é o merge `feat→base` validado pelo gate): 1º pai de M == `origin/<base>` → ref local da base → M + UM push `HEAD:<base>`; M já contido → idempotente; base avançada → `deferBatchForDrain` (pedidos a `pending` + lock liberado) + `requeueForDeployRetry` (backoff) + `block_promote_stale_base` (nenhum push); serialização por `motor_deploy_lock` + drenagem (sem lease da feat); `recordBatchMergeCommit(batchId, M)` no `task_runtime_facts` (rollback `git revert -m 1 M`). Subtarefa 5 — conclusão atômica: `completeFeatureBlock` na MESMA transação de `completeBatch` (sucesso) — funcionalidade → `concluida` (condicionada a `em_andamento`; nada mais da entidade tocado — `deploy_autorizado`/`sync_state`/branch preservados, §4), batch/requests `succeeded`, `TASK_DEPLOYED` por membro, `TASK_RESUME_REQUESTED` aos dependentes, eco `feature_block_completed` só após commit; caminho de falha jamais conclui (GF12). Subtarefa 6 — e2e `gf11-block-deploy-e2e` (git real + pool stateful, 4 cenários: fluxo completo claim→compose→gate→promote→conclusão→`deployed`; base avançada → adiamento sem push, requests a `pending`, dispatch reenfileirado, funcionalidade intocada; conflito → abort limpo, lote falha com bloqueios por membro, base nunca publicada *(pós-GF12, task-p2-1171: este cenário virou falha DEFINITIVA do bloco — bloqueio da funcionalidade sem bloqueio por membro; suíte ajustada, ver linha GF12)*; flag desligada → lote oportunista sem vínculo e zero queries de bloco) | Integração: bloco vira 1 merge commit (`revert -m 1` único remove o bloco inteiro da base; M gravado em `task_runtime_facts.merge_commit_sha`) — coberto por `deploy-block-claim-batch`, `deploy-consumer-block-compose`, `deploy-consumer-block-promote` + `-git`, `deploy-repository-block-completion` e `gf11-block-deploy-e2e`; tarefas do bloco ficam `deployed` (status derivado via `TASK_DEPLOYED`); funcionalidade → `concluida` (sai da varredura GF7/GF8 — `planFeatureSync` ignora `concluida`) |
+| GF12 ✅ | Falha de deploy (§8.2) | **Implementada (task-p2-1171, subtarefas 1–6; commits `0bef6a8e`→`f65fa2f4`, 04/12):** Subtarefa 1 — migration `0115_bloqueios_tarefa_nullable_gf12.sql`: `bloqueios.tarefa_id` passa a admitir NULL + índice `bloqueios_funcionalidade_active_idx` (nenhuma coluna nova — `funcionalidade_id` desde a GF1/0112; `schema.ts` alinhado; down documentado e comprovado). Subtarefa 2 — classificador puro `classificarFalhaDeployBloco` em `motor-v3/src/deploy/block-failure.ts`: classes `codigo`/`infraestrutura`, block_reasons `feature_deploy_failed_code`/`feature_deploy_failed_infra`, precedência código>infra, **default conservador `infraestrutura`** (diagnóstico indeterminado nunca gera tarefa), marcadores `deployfix-<batchId>` e âncora de alerta `markerAlertaFalhaDeployBloco`. Subtarefa 3 — `DeployRepository.failBlockBatchAtomically` na MESMA transação de `completeBatch` (falha, lote vinculado): revogação condicionada de `deploy_autorizado`, UM bloqueio da funcionalidade (`tarefa_id`/`subtarefa_id` NULL), tarefas permanecem `completed` (TASK_BLOCKED por membro suprimido), requests → `pending`/`batch_id=NULL` → retenção GF10 (`aguardando_bloco`), tarefa de correção só para código (idempotente, briefing com diagnóstico + M + fix-forward, TASK_CREATED/TASK_RESUME_REQUESTED), alerta dedup por membro, eco `feature_deploy_failed_*` pós-commit; avulso byte a byte. Subtarefa 4 — `DeployConsumer`: gate de lote vinculado **nunca isola membros** (`{ isolated: false }` antes da atribuição) + `composeDeployResultReason` anexa diagnóstico/output ao reason. Subtarefa 5 — API: re-autorização resolve bloqueios de bloco (`bloqueios_resolvidos`) + exposição `bloqueios_ativos`/`bloqueios_funcionalidade_ativos` (§5.2). Subtarefa 6 — e2e de 4 cenários + ajuste do INSERT da tarefa de correção (placeholders) achado no e2e | Testes: `block-failure-classifier` (tabela de marcadores, precedência, default conservador, pureza), `deploy-repository-block-failure-gf12` (386 linhas: revogação + bloqueio funcionalidade + pending + tarefa código / infra SEM tarefa, avulso byte a byte, rollback → sem eco), `deploy-consumer-block-failure-gf12` (gate não isola lote vinculado, reason com diagnóstico), **`gf12-block-deploy-failure-e2e`** (git real + pool stateful, 4 cenários: A código → revogação+bloqueio+tarefa+retenção e re-autorização re-dispatcha e conclui fix-forward sem revert; B infra → bloqueio+alerta sem tarefa, base mantém merge; C transitória → defer+requeue, funcionalidade intocada; D avulso/flag off → bloqueios por tarefa byte a byte), `bloqueios-tarefa-nullable-gf12` (apply/revert da 0115 + leituras seguras com NULL), `funcionalidades-crud` + `gerenteagentes.service.motor-detail.spec` (API); ajustes GF11 (semântica de conflito do lote vinculado mudou de bloqueio-por-membro para falha definitiva): `gf11-block-deploy-e2e`, `deploy-repository-block-completion`, `deploy-consumer-block-promote` |
 
 ### Fase 4 — Autofix e catálogo (§8)
+
+> **Fronteira com a GF12 (entregue 04/12):** a GF12 implementou as reações de falha de
+> deploy do bloco (§8.2) por chamada direta no motor, porque catálogo e flags ainda não
+> existem. GF13 deve registrar `feature_deploy_failed_*` no catálogo envelopando a
+> chamada direta (sem mudança de semântica); GF14/GF15 tratam dos autofix de conflito
+> (§8.1) e de deploy por código em catálogo, respectivamente.
 
 | # | Tarefa | Escopo | Aceite |
 |---|--------|--------|--------|
@@ -442,7 +502,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 ### Ordem, paralelismo e piloto
 
 - **Conjunto mínimo do piloto [M]:** GF1 → GF2 → GF4 → GF5 → GF6 → GF7 → GF8 → GF10 → GF11.
-- Sequência completa: mínimo, depois GF12 → GF9 → GF13 → GF14 → GF15 → GF3 → GF16 → GF17.
+- Sequência completa: mínimo, depois GF12 → GF9 → GF13 → GF14 → GF15 → GF3 → GF16 → GF17. *(status real 04/12: GF1–GF12 entregues — GF9/GF3 anteciparam na prática; faltam GF13–GF17.)*
 - **Paralelizáveis (DEV local):** GF7 (pura) e a policy da GF10; GF3 (UI) liberada após GF2.
 - **As tarefas GF rodam no fluxo ATUAL** (avulsas, lote oportunista). O mecanismo de
   blocos só passa a ser usado no piloto: a funcionalidade "Revisão do Analista"

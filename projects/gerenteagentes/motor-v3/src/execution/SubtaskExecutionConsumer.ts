@@ -4,6 +4,7 @@ import { access } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { buildPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
+import { NO_CHANGES_MARKER_SENTENCE, buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
 import type { OperationLogEntry, OperationLogger } from '../commands/OperationLogger.js'
 import type { PrimitiveContext } from '../primitives/types.js'
@@ -823,7 +824,8 @@ export class SubtaskExecutionConsumer {
       ...(['analysis', 'no_code_change'].includes(context.completionKind ?? '')
         ? [
             'Esta subtarefa é analítica/sem alteração de código. Entregue o resultado solicitado sem modificar o Git.',
-            'Quando a subtarefa não exigir alteração no código-fonte (ex: apenas executar testes, verificar configuração, confirmar comportamento), use ::DONE:: acompanhado de ::NO_CHANGES:: na resposta final.',
+            NO_CHANGES_MARKER_SENTENCE,
+            'Entregue o relatório de validação por extenso (comandos executados e respectivos resultados) e finalize com ::DONE:: ::NO_CHANGES:: na última linha.',
           ]
         : context.completionKind === 'external_operation'
           ? [
@@ -831,7 +833,10 @@ export class SubtaskExecutionConsumer {
               'Antes de ::DONE::, responda obrigatoriamente com evidência estruturada em duas linhas: "O que foi feito: <ação executada>" e "Como verificar: <passos, comando, URL, estado ou outro critério observável>".',
               '::DONE:: sozinho, ou sem os dois campos preenchidos, será recusado e a subtarefa será reenviada para retry.',
             ]
-        : []),
+        // code_change e legado/NULL: o gate aceita entrega sem diff (marcador,
+        // base já entregue, evidência legacy), então o briefing precisa ensinar
+        // o protocolo — incidente 1718: o gate cobrava um marcador nunca ensinado.
+        : buildNoChangesInstruction()),
       'Ao terminar e validar, inclua o marcador ::DONE:: na resposta final.',
     ].join('\n')
     if (description.length > 12_000) {

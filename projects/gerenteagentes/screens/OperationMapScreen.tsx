@@ -117,6 +117,33 @@ function sanitizeDetailCapacityWait(detail: Detail): Detail {
   return { ...detail, task: { ...detail.task, capacityWait: nextCapacityWait(detail.task.capacityWait, detail.task.status) } }
 }
 
+/**
+ * Subtask 1774 — pedido "abrir tarefa no mapa" vindo de `bg:navigate` com
+ * `detail.tarefaId` (ex.: badge de setup_status blocked na grid de Projetos).
+ * O disparo acontece ANTES desta tela montar (o shell troca a rota), então um
+ * listener só no componente perderia o pedido: o listener de módulo (executado
+ * no import do bundle) guarda o tarefaId pendente e o componente consome a
+ * pendência assim que a tarefa chega na lista (guarda pendingTarefaId até a
+ * carga). Mesma direção de caminho de NotificacoesSino/MonitorSolucoes.
+ */
+let pendingTarefaMapaId: number | null = null
+
+function lerTarefaIdDoEvento(event: Event): number | null {
+  const detail = (event as CustomEvent<{ path?: string; tarefaId?: string | number }>).detail
+  if (detail?.path !== "mapa-agentes") return null
+  const raw = detail.tarefaId
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null
+  const id = Number(raw)
+  return Number.isFinite(id) ? id : null
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("bg:navigate", (event) => {
+    const id = lerTarefaIdDoEvento(event)
+    if (id !== null) pendingTarefaMapaId = id
+  })
+}
+
 function selectInitialTask(tasks: Task[]): number | "" {
   if (!tasks.length) return ""
   const awaiting = tasks.filter(t => AWAITING_STATUSES.has(t.status)).sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime())
@@ -202,6 +229,9 @@ export default function OperationMapScreen() {
   const detailResize = useDetailPanelResize(480)
   const activeTask = useRef<number | "">(""); const requestId = useRef(0)
   const initialSelectionDone = useRef(false)
+  // Subtask 1774: espelho do openTask para os efeitos de bg:navigate (o
+  // ref é sincronizado após a definição de openTask no corpo do componente).
+  const openTaskRef = useRef<((id: number, options?: { resetTab?: boolean }) => void) | null>(null)
   const chatHistoryRef = useRef<HTMLDivElement | null>(null)
 
   const renderSubtaskExecutionInfo = (sub: MotorSubtask) => <>
@@ -360,6 +390,26 @@ export default function OperationMapScreen() {
   // Carga inicial (REST) — projetos, tarefas, atividade do motor
   // A atualização posterior acontece exclusivamente por WebSocket.
   useEffect(() => { void loadTasks(); void loadProjects(); void loadActivity(); void loadMotorState(); void loadTimezone() }, [loadTasks, loadProjects, loadActivity, loadMotorState, loadTimezone])
+
+  // Subtask 1774: auto-seleção de tarefa pedida via bg:navigate (badge
+  // "Ver tarefa no mapa" na grid de Projetos, sino, telas irmãs). Enquanto a
+  // tarefa não está na lista, o pedido fica guardado em pendingTarefaMapaId
+  // (listener de módulo) e é consumido a cada recarga da lista.
+  useEffect(() => {
+    const seleccionar = (id: number) => {
+      if (!tasks.some(t => t.id === id)) return false
+      if (pendingTarefaMapaId === id) pendingTarefaMapaId = null
+      openTaskRef.current?.(id)
+      return true
+    }
+    const handler = (event: Event) => {
+      const id = lerTarefaIdDoEvento(event)
+      if (id !== null) void seleccionar(id)
+    }
+    window.addEventListener("bg:navigate", handler)
+    if (pendingTarefaMapaId !== null) void seleccionar(pendingTarefaMapaId)
+    return () => window.removeEventListener("bg:navigate", handler)
+  }, [tasks])
 
   // Canal "map" — atualização da lista de tarefas e contadores por WebSocket
   // Substitui o polling de 5s. O snapshot inicial vem do servidor; eventos
@@ -955,6 +1005,8 @@ export default function OperationMapScreen() {
     if (options?.resetTab) setTab(0)
     setDetailMinimized(false)
   }
+  // Subtask 1774: espelho consumido pelos efeitos de bg:navigate.
+  useEffect(() => { openTaskRef.current = openTask })
   const createTask = async (values: TarefaFormValues) => {
     if (!bundle) return
     setNewTaskLoading(true)

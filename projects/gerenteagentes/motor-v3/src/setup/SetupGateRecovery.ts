@@ -17,7 +17,7 @@ import { SETUP_TASK_PREFIX } from './SetupCompletionConsumer.js'
  *
  * A. diagnóstico rico: sub-motivo derivado de `geracoes_projeto` +
  *    `projetos_captados.setup_status` (`setup_faltando` | `setup_failed` |
- *    `setup_em_andamento`), persistido em `task_runtime_facts` e projetado em
+ *    `setup_em_andamento` | `setup_bloqueado`), persistido em `task_runtime_facts` e projetado em
  *    `GET /api/motor/task/:id` (`capacityWait.{setupState,setupError,detail}`);
  * B. alerta único: se o sub-motivo problemático persistir além de um marco
  *    (`capacity_wait_since`), alerta legível no chat da tarefa retida com
@@ -34,8 +34,16 @@ import { SETUP_TASK_PREFIX } from './SetupCompletionConsumer.js'
  * as guardas do TaskCoordinator).
  */
 
-/** Sub-motivos canônicos da espera `setup_not_verified` (enum fixo — o app classifica a partir dele). */
-export const SETUP_GATE_SUB_REASONS = ['setup_faltando', 'setup_failed', 'setup_em_andamento'] as const
+/**
+ * Sub-motivos canônicos da espera `setup_not_verified` (enum fixo — o app classifica a partir dele).
+ *
+ * `setup_bloqueado` (tarefa setup-status-visibility-blocked, incidente 2026-12-03):
+ * a missão de setup tem bloqueio em aberto (`bloqueios.resolved_at IS NULL`) ou
+ * falha terminal pendente — `setup_status='blocked'` espelhado em
+ * `projetos_captados` por `SetupBlockedVisibility.ts`. Exige intervenção humana
+ * no Mapa de agentes; o gate NUNCA re-dispara o setup enquanto persistir.
+ */
+export const SETUP_GATE_SUB_REASONS = ['setup_faltando', 'setup_failed', 'setup_em_andamento', 'setup_bloqueado'] as const
 export type SetupGateSubReason = (typeof SETUP_GATE_SUB_REASONS)[number]
 
 /** Configuração da recuperação (tudo opcional; defaults conservadores). */
@@ -134,6 +142,10 @@ export async function collectSetupGateHoldFacts(
  * Deriva o sub-motivo da retenção (função pura — coberta por testes unitários).
  *
  * Regras do brief (A.1), em ordem:
+ * - `setup_bloqueado`: `setup_status='blocked'` (missão de setup com bloqueio
+ *   em aberto/falha terminal pendente) — prioridade sobre as demais: o
+ *   `setup_error` (resumo do bloqueio + tarefa vinculada) acompanha como
+ *   motivo; retido aguardando intervenção humana, jamais re-disparado;
  * - `setup_failed`: `setup_status='failed'` OU última geração falha — o erro
  *   real (LEFT 300) acompanha (preferência: erro da geração, fallback
  *   `setup_error` do projeto);
@@ -147,10 +159,21 @@ export function deriveSetupGateHold(
   config: SetupGateRecoveryConfig = {},
 ): SetupGateHold {
   const maxAttempts = config.redispatchMaxAttempts ?? SETUP_GATE_RECOVERY_DEFAULTS.redispatchMaxAttempts
+  const blocked = facts.setupStatus === 'blocked'
   const failed = facts.setupStatus === 'failed' || facts.lastGenerationStatus === 'failed'
-  const setupActive = facts.setupStatus === 'queued' || facts.setupStatus === 'running' || facts.setupStatus === 'pending'
+  // 'blocked' integra o conjunto de setup ativo: enquanto houver bloqueio
+  // aberto o gate trata como espera retida por intervenção humana — nunca
+  // cai em `setup_faltando` e nunca vira re-disparo (blocked->queued).
+  const setupActive = blocked || facts.setupStatus === 'queued' || facts.setupStatus === 'running' || facts.setupStatus === 'pending'
   const emAndamento = setupActive || facts.activeGenerations > 0
   const redispatchDetail = `re-disparo automático: tentativa ${Math.min(facts.redispatchCount + 1, maxAttempts)} de ${maxAttempts}`
+  if (blocked) {
+    return {
+      state: 'setup_bloqueado',
+      error: facts.setupError,
+      detail: `setup do projeto '${facts.slug ?? facts.projectId}' BLOQUEADO aguardando intervenção humana${facts.setupError ? `: ${facts.setupError}` : ''} (fila retida; sem re-disparo automático enquanto o bloqueio estiver aberto)`,
+    }
+  }
   if (failed) {
     const error = (facts.setupStatus === 'failed' ? facts.setupError : null) ?? facts.lastGenerationError ?? facts.setupError
     return {
@@ -219,9 +242,11 @@ export function buildSetupGateAlertText(input: {
   const desde = input.waitSince ? new Date(input.waitSince).toISOString() : 'desconhecido'
   const projeto = input.slug ?? `#${input.projectId}`
   const lines = [
-    input.state === 'setup_failed'
-      ? '🚨 **Setup do projeto FALHOU — fila de tarefas retida (ação necessária)**'
-      : '🚨 **Projeto sem setup concluído e sem missão de setup ativa — fila retida**',
+    input.state === 'setup_bloqueado'
+      ? '🚨 **Missão de setup BLOQUEADA — aguardando intervenção humana (fila retida)**'
+      : input.state === 'setup_failed'
+        ? '🚨 **Setup do projeto FALHOU — fila de tarefas retida (ação necessária)**'
+        : '🚨 **Projeto sem setup concluído e sem missão de setup ativa — fila retida**',
     '',
     `**Tarefa retida:** ${input.taskExternalId}`,
     `**Projeto:** ${projeto}`,
@@ -229,7 +254,9 @@ export function buildSetupGateAlertText(input: {
     `**Em espera desde:** ${desde}`,
   ]
   if (input.error) lines.push(`**Erro do setup:** ${input.error}`)
-  if (input.state === 'setup_failed') {
+  if (input.state === 'setup_bloqueado') {
+    lines.push('', '**Ação:** resolva o bloqueio da missão de setup no Mapa de agentes (acompanhe em Projetos). O motor não re-dispara o setup enquanto houver bloqueio aberto; ao resolver, o estado e a fila se retomam automaticamente.')
+  } else if (input.state === 'setup_failed') {
     lines.push('', '**Ação:** corrija a causa do erro e refaça o setup em Projetos → Iniciar desenvolvimento.')
   } else if (input.redispatched) {
     lines.push('', `**Auto-recuperação:** missão de setup re-disparada pelo motor (tentativa ${input.redispatchCount} de ${input.maxAttempts}).`)
@@ -278,9 +305,11 @@ export async function handleSetupGateRecovery(
   let redispatchAttempt = facts.redispatchCount
   if (!setupExternalId) {
     result.redispatchSkippedReason = 'setup_task_missing'
-  } else if (facts.setupStatus === 'queued' || facts.setupStatus === 'running' || facts.setupStatus === 'pending') {
+  } else if (facts.setupStatus === 'queued' || facts.setupStatus === 'running' || facts.setupStatus === 'pending' || facts.setupStatus === 'blocked') {
     // Rede de segurança: o sub-motivo problemático exige setup inativo, mas a
     // decisão final é do UPDATE condicional (estado pode ter mudado).
+    // 'blocked' também é tratável como ativo aqui: bloqueio aberto jamais
+    // consome tentativa de re-disparo (blocked->queued é proibido).
     result.redispatchSkippedReason = 'setup_active'
   } else if (facts.redispatchCount >= redispatchMaxAttempts) {
     result.redispatchSkippedReason = 'attempts_exhausted'
@@ -303,7 +332,7 @@ export async function handleSetupGateRecovery(
                 setup_redispatch_count = setup_redispatch_count + 1,
                 setup_redispatch_last_at = NOW(), updated_at = NOW()
           WHERE id = ?
-            AND setup_status NOT IN ('queued','running','pending','verified')
+            AND setup_status NOT IN ('queued','running','pending','verified','blocked')
             AND setup_redispatch_count < ?
             AND (setup_redispatch_last_at IS NULL OR setup_redispatch_last_at <= NOW() - INTERVAL ? MINUTE)`,
         [facts.projectId, redispatchMaxAttempts, redispatchBackoffMinutes],
