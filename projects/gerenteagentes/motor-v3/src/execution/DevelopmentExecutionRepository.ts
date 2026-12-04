@@ -1888,7 +1888,50 @@ export class MySqlDevelopmentExecutionRepository {
    * a retomada delas é temporal (OrphanCapacityQueueReconciler), não por
    * liberação de vaga.
    */
-  private async wakeCapacityWaiters(connection: PoolConnection, source: QueueMessage): Promise<void> {
+  /**
+   * Libera o lease de desenvolvimento de uma sessão encerrada e reacorda os
+   * waiters de capacidade (incidente 2026-12-04, família tasks 1200-1202).
+   *
+   * Quando um worker morre ou o protocolo de conclusão se esgota, o
+   * reconciliador fechava sessão/contexto mas NÃO deletava a linha em
+   * `motor_active_executions` nem emitia wake — os waiters de
+   * `provider_limit`/`global_limit`/`project_limit` ficavam sem evento de
+   * liberação e a fila parava (starvation por gatilho de borda perdido).
+   *
+   * Idempotente: sem lease (caminho canônico de conclusão já deletou), não
+   * apaga nada e não wake — evita duplicar comandos no outbox.
+   */
+  async releaseDevelopmentLeaseAndWake(subtaskId: number): Promise<{ deleted: number; woken: number }> {
+    if (!Number.isInteger(subtaskId) || subtaskId <= 0) return { deleted: 0, woken: 0 }
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [deleted] = await connection.query<ResultSetHeader>(
+        `DELETE FROM motor_active_executions
+          WHERE subtarefa_id = ? AND phase = 'development'`,
+        [subtaskId],
+      )
+      if (!deleted.affectedRows) {
+        await connection.rollback()
+        return { deleted: 0, woken: 0 }
+      }
+      const woken = await this.wakeCapacityWaiters(connection, {
+        messageId: `lease-release-${subtaskId}-${Date.now()}`,
+      })
+      await connection.commit()
+      return { deleted: deleted.affectedRows, woken }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
+  private async wakeCapacityWaiters(
+    connection: PoolConnection,
+    source: { messageId: string },
+  ): Promise<number> {
     const [rows] = await connection.query<Array<RowDataPacket & { tarefa_id: number; task_id: string }>>(
       `SELECT q.tarefa_id, COALESCE(t.external_id, CAST(t.id AS CHAR)) AS task_id
          FROM motor_execution_wait_queue q
@@ -1951,6 +1994,7 @@ export class MySqlDevelopmentExecutionRepository {
         [row.tarefa_id],
       )
     }
+    return rows.length
   }
 
   private async insertOutbox(connection: PoolConnection, message: QueueMessage): Promise<void> {

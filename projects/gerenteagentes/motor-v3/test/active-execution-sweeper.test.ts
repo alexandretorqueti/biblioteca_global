@@ -4,32 +4,63 @@ import { describe, expect, it, vi } from 'vitest'
 import { ActiveExecutionSweeper } from '../src/monitor/ActiveExecutionSweeper.js'
 
 // ---------------------------------------------------------------------------
-// Helpers (padrão de mock de pool de orphan-capacity-queue-reconciler.test.ts)
+// Helpers — roteador de SQL (o ciclo executa três statements: DELETE monitor,
+// COUNT remaining, DELETE leases de worker).
 // ---------------------------------------------------------------------------
 
 type QueryMock = ReturnType<typeof vi.fn>
+
+interface MockOptions {
+  monitorDeleted?: number
+  remaining?: number
+  workerDeleted?: number
+  failOn?: 'monitor-delete' | 'count' | 'worker-delete'
+}
+
+function buildRouter(options: MockOptions = {}) {
+  return vi.fn().mockImplementation((sql: string, params?: unknown[]) => {
+    const isDelete = sql.includes('DELETE FROM motor_active_executions')
+    const isWorkerDelete = isDelete && sql.includes("phase IN ('analysis', 'development')")
+    const isMonitorDelete = isDelete && sql.includes("phase IN ('monitor', 'postdeploy_monitor')")
+    if (isMonitorDelete) {
+      if (options.failOn === 'monitor-delete') return Promise.reject(new Error('ER_LOCK_wait_timeout'))
+      return Promise.resolve([{ affectedRows: options.monitorDeleted ?? 0 }])
+    }
+    if (isWorkerDelete) {
+      if (options.failOn === 'worker-delete') return Promise.reject(new Error('ER_LOCK_wait_timeout'))
+      return Promise.resolve([{ affectedRows: options.workerDeleted ?? 0 }])
+    }
+    if (sql.includes('COUNT(*) AS remaining')) {
+      if (options.failOn === 'count') return Promise.reject(new Error('mysql down'))
+      return Promise.resolve([[{ remaining: options.remaining ?? 0 }]])
+    }
+    return Promise.resolve([[]])
+  }) as QueryMock
+}
 
 function buildPool(queryMock: QueryMock) {
   return { query: queryMock } as any
 }
 
-function deleteCall(queryMock: QueryMock): string {
-  const call = queryMock.mock.calls.find(
-    (c: any[]) => typeof c[0] === 'string' && c[0].includes('DELETE FROM motor_active_executions'),
-  )
-  expect(call, 'expected a DELETE against motor_active_executions').toBeDefined()
-  return call![0] as string
+function deleteCalls(queryMock: QueryMock): string[] {
+  return queryMock.mock.calls
+    .filter((c: any[]) => typeof c[0] === 'string' && c[0].includes('DELETE FROM motor_active_executions'))
+    .map((c: any[]) => c[0] as string)
+}
+
+function workerDeleteCall(queryMock: QueryMock): string {
+  const call = deleteCalls(queryMock).find(sql => sql.includes("phase IN ('analysis', 'development')"))
+  expect(call, 'expected a DELETE against worker lease phases').toBeDefined()
+  return call!
 }
 
 // ---------------------------------------------------------------------------
-// (a) Remoção de linhas expiradas das duas fases com a SQL correta
+// (a) Monitor/postdeploy: remoção restrita às fases com TTL fixo
 // ---------------------------------------------------------------------------
 
-describe('ActiveExecutionSweeper — remoção de expiradas', () => {
+describe('ActiveExecutionSweeper — fases de monitor', () => {
   it('emite DELETE restrito às fases monitor/postdeploy_monitor com expires_at <= NOW()', async () => {
-    const queryMock = vi.fn()
-      .mockResolvedValueOnce([{ affectedRows: 37 }]) // DELETE
-      .mockResolvedValueOnce([[{ remaining: 0 }]])   // COUNT remaining
+    const queryMock = buildRouter({ monitorDeleted: 37 })
     const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
     const summary = await sweeper.reconcile()
@@ -37,28 +68,31 @@ describe('ActiveExecutionSweeper — remoção de expiradas', () => {
     expect(summary.swept).toBe(37)
     expect(summary.remainingExpired).toBe(0)
 
-    const sql = deleteCall(queryMock)
+    const sql = deleteCalls(queryMock)[0]!
     expect(sql).toContain("phase IN ('monitor', 'postdeploy_monitor')")
     expect(sql).toContain('expires_at <= NOW()')
-    // Parâmetros: a query usa apenas literais SQL seguros (sem interpolação
-    // dinâmica), então o array de params do pool.query é omitido.
+    // Fases de lease nunca entram neste DELETE.
+    expect(sql).not.toContain("'analysis'")
+    expect(sql).not.toContain("'development'")
+    // Parâmetros: a query usa apenas literais SQL seguros.
     expect(queryMock.mock.calls[0]![1]).toBeUndefined()
   })
 
-  it('telemetria: cada ciclo emite log estruturado com swept e remainingExpired', async () => {
+  it('telemetria: cada ciclo emite log estruturado com swept, remainingExpired e workerLeasesSwept', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
-      const queryMock = vi.fn()
-        .mockResolvedValueOnce([{ affectedRows: 4 }])
-        .mockResolvedValueOnce([[{ remaining: 0 }]])
+      const queryMock = buildRouter({ monitorDeleted: 4, workerDeleted: 2 })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
       await sweeper.reconcile()
 
       const line = logSpy.mock.calls.map(c => String(c[0])).find(l => l.includes('active_execution_sweep'))
       expect(line).toBeDefined()
-      expect(JSON.parse(line!)).toMatchObject({ event: 'active_execution_sweep', swept: 4, remainingExpired: 0 })
+      expect(JSON.parse(line!)).toMatchObject({
+        event: 'active_execution_sweep', swept: 4, remainingExpired: 0, workerLeasesSwept: 2,
+      })
+      expect(warnSpy).not.toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
       logSpy.mockRestore()
@@ -67,48 +101,50 @@ describe('ActiveExecutionSweeper — remoção de expiradas', () => {
 })
 
 // ---------------------------------------------------------------------------
-// (b) Lease válido nunca é alvo do DELETE
+// (b) Leases de worker (analysis/development): varridos por expiração com
+//     janela de graça — incidente 2026-12-04 (lease zumbi de worker morto)
 // ---------------------------------------------------------------------------
 
-describe('ActiveExecutionSweeper — proteção de execuções vigentes e leases', () => {
-  it('DELETE nunca casa expires_at futuro nem fases analysis/development', async () => {
-    const queryMock = vi.fn()
-      .mockResolvedValueOnce([{ affectedRows: 0 }])
-      .mockResolvedValueOnce([[{ remaining: 0 }]])
+describe('ActiveExecutionSweeper — leases de worker vencidos', () => {
+  it('remove leases analysis/development vencidos além da janela de graça e reporta workerLeasesSwept', async () => {
+    const queryMock = buildRouter({ workerDeleted: 3 })
     const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
-    await sweeper.reconcile()
+    const summary = await sweeper.reconcile()
 
-    const sql = deleteCall(queryMock)
-    // Só remove o que venceu: a condição de expiração é <= NOW(), nunca >.
-    expect(sql).toContain('expires_at <= NOW()')
-    expect(sql).not.toContain('expires_at > NOW()')
-    expect(sql).not.toMatch(/expires_at\s*(IS NULL|>=)/)
-    // Fases de lease (heartbeat/reconciliadores próprios) jamais são alvo.
-    expect(sql).not.toContain("'analysis'")
-    expect(sql).not.toContain("'development'")
+    expect(summary.workerLeasesSwept).toBe(3)
+    const sql = workerDeleteCall(queryMock)
+    expect(sql).toContain("phase IN ('analysis', 'development')")
+    // Só remove o que venceu além da janela: nunca `expires_at <= NOW()` cru
+    // nem `> NOW()` (protege heartbeat em renovação concorrente).
+    expect(sql).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
     expect(sql).not.toContain('heartbeat_at')
-    // DELETE é restrito por phase + expires_at no mesmo WHERE (sem variante
-    // sem filtro): o texto da query contém a restrição de fase ANTES da
-    // condição de expiração e não há DELETE adicional sem phase IN.
-    const phaseIdx = sql.indexOf("phase IN ('monitor', 'postdeploy_monitor')")
-    const expiryIdx = sql.indexOf('expires_at <= NOW()')
-    expect(phaseIdx).toBeGreaterThan(-1)
-    expect(expiryIdx).toBeGreaterThan(phaseIdx)
+    // Janela de graça default: 120s.
+    const params = queryMock.mock.calls.find(c => String(c[0]).includes("phase IN ('analysis', 'development')"))![1]
+    expect(params).toEqual([120])
   })
 
-  it('DELETE sem parâmetros extras e único por ciclo', async () => {
-    const queryMock = vi.fn()
-      .mockResolvedValueOnce([{ affectedRows: 2 }])
-      .mockResolvedValueOnce([[{ remaining: 0 }]])
+  it('janela de graça é configurável e arredondada para segundos inteiros', async () => {
+    const queryMock = buildRouter()
+    const sweeper = new ActiveExecutionSweeper(buildPool(queryMock), { workerLeaseGraceMs: 45_000 })
+
+    await sweeper.reconcile()
+
+    const params = queryMock.mock.calls.find(c => String(c[0]).includes("phase IN ('analysis', 'development')"))![1]
+    expect(params).toEqual([45])
+  })
+
+  it('DELETE de worker é restrito por phase + expiração no mesmo WHERE', async () => {
+    const queryMock = buildRouter()
     const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
     await sweeper.reconcile()
 
-    const deletes = queryMock.mock.calls.filter(
-      (c: any[]) => typeof c[0] === 'string' && c[0].includes('DELETE'),
-    )
-    expect(deletes).toHaveLength(1)
+    const sql = workerDeleteCall(queryMock)
+    const phaseIdx = sql.indexOf("phase IN ('analysis', 'development')")
+    const expiryIdx = sql.indexOf('DATE_SUB')
+    expect(phaseIdx).toBeGreaterThan(-1)
+    expect(expiryIdx).toBeGreaterThan(phaseIdx)
   })
 })
 
@@ -117,26 +153,20 @@ describe('ActiveExecutionSweeper — proteção de execuções vigentes e leases
 // ---------------------------------------------------------------------------
 
 describe('ActiveExecutionSweeper — idempotência', () => {
-  it('ciclo repetido sem linhas expiradas retorna swept=0 sem erro (duas passagens = restart)', async () => {
+  it('ciclo repetido sem linhas expiradas retorna contadores zero sem erro (boot + ciclo)', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
-      const queryMock = vi.fn()
-        .mockResolvedValueOnce([{ affectedRows: 3 }]) // boot: expurga legadas
-        .mockResolvedValueOnce([[{ remaining: 0 }]])
-        .mockResolvedValueOnce([{ affectedRows: 0 }]) // segundo ciclo: nada expirado
-        .mockResolvedValueOnce([[{ remaining: 0 }]])
+      const queryMock = buildRouter({ monitorDeleted: 3, workerDeleted: 1 })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
-
       const first = await sweeper.reconcile()
-      const second = await sweeper.reconcile()
+      expect(first).toEqual({ swept: 3, remainingExpired: 0, workerLeasesSwept: 1 })
 
-      expect(first.swept).toBe(3)
-      expect(second.swept).toBe(0)
-      expect(second.remainingExpired).toBe(0)
+      // Segundo ciclo com nada vencido.
+      queryMock.mockImplementation(buildRouterImplementation({ monitorDeleted: 0, workerDeleted: 0 }))
+      const second = await sweeper.reconcile()
+      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0 })
       expect(warnSpy).not.toHaveBeenCalled()
-      // Ambos os ciclos emitem DELETE idêntico — operação é a mesma passada.
-      expect(deleteCall(queryMock)).toContain("phase IN ('monitor', 'postdeploy_monitor')")
     } finally {
       warnSpy.mockRestore()
       logSpy.mockRestore()
@@ -148,42 +178,52 @@ describe('ActiveExecutionSweeper — idempotência', () => {
     try {
       let release: (value: [{ affectedRows: number }]) => void = () => {}
       const deleteGate = new Promise<[{ affectedRows: number }]>(resolve => { release = resolve })
-      const queryMock = vi.fn()
-        .mockImplementationOnce(() => deleteGate) // DELETE bloqueado
-        .mockResolvedValueOnce([[{ remaining: 0 }]]) // COUNT do 1º ciclo
+      const queryMock = vi.fn().mockImplementationOnce(() => deleteGate)
+        .mockResolvedValueOnce([[{ remaining: 0 }]])
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
       const first = sweeper.reconcile()
       const second = await sweeper.reconcile() // entra enquanto o 1º está em andamento
 
-      expect(second).toEqual({ swept: 0, remainingExpired: 0 })
+      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0 })
 
       release([{ affectedRows: 5 }])
       const firstSummary = await first
+      // O ciclo foi abortado no COUNT? Não: DELETE ok, COUNT ok, worker delete
+      // recebe mock exaurido (undefined) → catch registra warn e o resumo
+      // parcial mantém swept=5.
       expect(firstSummary.swept).toBe(5)
-      // Apenas um DELETE executado (o ciclo concorrente foi ignorado).
-      const deletes = queryMock.mock.calls.filter(
-        (c: any[]) => typeof c[0] === 'string' && c[0].includes('DELETE'),
-      )
-      expect(deletes).toHaveLength(1)
+      // Apenas um DELETE de monitor executado (ciclo concorrente ignorado).
+      expect(deleteCalls(queryMock).filter(s => s.includes("'monitor'"))).toHaveLength(1)
     } finally {
       logSpy.mockRestore()
     }
   })
 })
 
+function buildRouterImplementation(options: { monitorDeleted: number; workerDeleted: number }) {
+  return (sql: string) => {
+    if (sql.includes('DELETE FROM motor_active_executions')) {
+      if (sql.includes("phase IN ('monitor', 'postdeploy_monitor')")) return Promise.resolve([{ affectedRows: options.monitorDeleted }])
+      return Promise.resolve([{ affectedRows: options.workerDeleted }])
+    }
+    if (sql.includes('COUNT(*) AS remaining')) return Promise.resolve([[{ remaining: 0 }]])
+    return Promise.resolve([[]])
+  }
+}
+
 // ---------------------------------------------------------------------------
-// (d) Falha de banco não propaga
+// (d) Tolerância a falha
 // ---------------------------------------------------------------------------
 
 describe('ActiveExecutionSweeper — tolerância a falha', () => {
-  it('erro no DELETE é logado via console.warn e não derruba o ciclo', async () => {
+  it('erro no DELETE de monitor é logado via console.warn e não derruba o ciclo', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
-      const queryMock = vi.fn().mockRejectedValueOnce(new Error('ER_LOCK_wait_timeout'))
+      const queryMock = buildRouter({ failOn: 'monitor-delete' })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 0, remainingExpired: 0 })
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0 })
       expect(warnSpy).toHaveBeenCalled()
       expect(String(warnSpy.mock.calls[0]![1])).toContain('ER_LOCK_wait_timeout')
     } finally {
@@ -195,14 +235,27 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
-      const queryMock = vi.fn()
-        .mockResolvedValueOnce([{ affectedRows: 7 }])
-        .mockRejectedValueOnce(new Error('mysql down'))
+      const queryMock = buildRouter({ monitorDeleted: 7, failOn: 'count' })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
-      // O DELETE de fato removeu 7 linhas antes do COUNT falhar; o resumo
-      // preserva o sucesso parcial e apenas remainingExpired fica 0.
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 7, remainingExpired: 0 })
+      // O DELETE removeu 7 linhas antes do COUNT falhar; o resumo preserva o
+      // sucesso parcial e apenas os contadores posteriores ficam 0.
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 7, remainingExpired: 0, workerLeasesSwept: 0 })
+      expect(warnSpy).toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+  })
+
+  it('erro no DELETE de worker não perde o resultado do DELETE de monitor', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const queryMock = buildRouter({ monitorDeleted: 2, failOn: 'worker-delete' })
+      const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
+
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 2, remainingExpired: 0, workerLeasesSwept: 0 })
       expect(warnSpy).toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
@@ -214,16 +267,15 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
-      const queryMock = vi.fn()
-        .mockRejectedValueOnce(new Error('transient'))
-        .mockResolvedValueOnce([{ affectedRows: 1 }])
-        .mockResolvedValueOnce([[{ remaining: 0 }]])
+      const queryMock = vi.fn().mockRejectedValueOnce(new Error('transient'))
+        .mockImplementation(buildRouterImplementation({ monitorDeleted: 1, workerDeleted: 1 }))
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
       const failed = await sweeper.reconcile()
       const recovered = await sweeper.reconcile()
       expect(failed.swept).toBe(0)
       expect(recovered.swept).toBe(1)
+      expect(recovered.workerLeasesSwept).toBe(1)
     } finally {
       warnSpy.mockRestore()
       logSpy.mockRestore()
@@ -237,7 +289,7 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
 
 describe('ActiveExecutionSweeper — lifecycle', () => {
   it('start cria timer periódico, stop limpa e duplo stop é seguro', async () => {
-    const queryMock = vi.fn().mockResolvedValue([{ affectedRows: 0 }])
+    const queryMock = buildRouter()
     const sweeper = new ActiveExecutionSweeper(buildPool(queryMock), { intervalMs: 10_000 })
 
     sweeper.start()
@@ -251,15 +303,13 @@ describe('ActiveExecutionSweeper — lifecycle', () => {
     vi.useFakeTimers()
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
-      const queryMock = vi.fn()
-        .mockResolvedValueOnce([{ affectedRows: 0 }])
-        .mockResolvedValueOnce([[{ remaining: 0 }]])
+      const queryMock = buildRouter()
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock), { intervalMs: 300_000 })
 
       sweeper.start()
       await vi.advanceTimersByTimeAsync(300_000)
 
-      expect(deleteCall(queryMock)).toContain('motor_active_executions')
+      expect(deleteCalls(queryMock).length).toBeGreaterThan(0)
       sweeper.stop()
     } finally {
       logSpy.mockRestore()
