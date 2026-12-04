@@ -26,9 +26,21 @@
  *     funcionalidade), chama POST .../:id/tarefas/:taskId/vincular, invoca
  *     onTaskLinked e o progresso 'N/M' reflete o vínculo imediatamente;
  * (l) 404 de vínculo exibido inline no item, painel continua montado.
+ *
+ * E os casos de aceite da GF17 (subtarefa 6 — ambiente de testes):
+ * (m) POST .../:id/ambiente → badge 'subindo' (spinner) → polling GET (5s)
+ *     reconcilia 'ativo' com link da url em nova aba; polling para ao terminal;
+ * (n) sem ambiente = só o botão 'Subir ambiente' (sem poluição); concluída não
+ *     ganha ações de ambiente;
+ * (o) 'ativo' sem url → badge sem link; seed ativo não dispara requisição extra;
+ * (p) DELETE .../:id/ambiente → badge 'derrubando' → GET null limpa a UI;
+ * (q) 400 renderiza o motivo canônico traduzido inline (detalhe preservado);
+ * (r) duplo clique não dispara dois POSTs (botão desabilitado em voo/subindo);
+ * (s) 'erro' mostra tooltip com o motivo (progresso do GET único de diagnóstico);
+ * (t) falha do GET de polling encerra o transitório com o motivo inline.
  */
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import "@testing-library/jest-dom/vitest"
 import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
 
@@ -407,5 +419,293 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     // Painel continua montado; nenhum callback de sucesso é disparado.
     expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
     expect(onTaskLinked).not.toHaveBeenCalled()
+  })
+})
+
+// ============================================================================
+// GF17 (subtarefa 6) — ambiente de testes: subir/derrubar, badge, link e polling
+// ============================================================================
+
+/**
+ * Controlador determinístico do polling: intercepta APENAS setInterval com
+ * ms === 5000 (o do painel) e delega os demais à implementação real (RTL usa
+ * setInterval interno no waitFor). Cada callback capturado lê o estado vivo do
+ * painel via ref, então um `tick` equivale a um disparo do timer real.
+ */
+function controladorDePolling() {
+  const ativos = new Map<number, () => void>()
+  let proximoId = 1_000_000
+  const realSet = globalThis.setInterval.bind(globalThis)
+  const realClear = globalThis.clearInterval.bind(globalThis)
+  vi.spyOn(globalThis, "setInterval").mockImplementation(((cb: unknown, ms?: number) => {
+    if (typeof cb === "function" && ms === 5000) {
+      const id = proximoId++
+      ativos.set(id, cb as () => void)
+      return id as unknown as NodeJS.Timeout
+    }
+    return realSet(cb as (...args: unknown[]) => void, ms)
+  }) as typeof setInterval)
+  vi.spyOn(globalThis, "clearInterval").mockImplementation(((id: unknown) => {
+    if (typeof id === "number" && ativos.delete(id)) return
+    realClear(id as NodeJS.Timeout)
+  }) as typeof clearInterval)
+  return {
+    /** Intervalos de 5s vivos (0 = polling parado). */
+    vivos: () => ativos.size,
+    async tick() {
+      const callbacks = [...ativos.values()]
+      await act(async () => {
+        callbacks.forEach(callback => callback())
+        await new Promise<void>(resolve => realSet(resolve, 0))
+      })
+    },
+  }
+}
+
+const AMBIENTE_PATH = (id: number) => `/gerenteagentes/funcionalidades/${id}/ambiente`
+
+function chamadasDe(request: FuncionalidadesRequest, method: string, path: string) {
+  return (request as unknown as { mock: { calls: Array<[string, string]> } }).mock.calls
+    .filter(call => call[0] === method && call[1] === path)
+}
+
+describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it("(m) POST sobe → badge 'subindo' com spinner → polling GET confirma 'ativo' com link em nova aba e para ao terminal", async () => {
+    const controller = controladorDePolling()
+    const url = "http://192.168.1.13:7101"
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [funcionalidadeFactory({ id: 3, nome: "Ambiente A" })]
+      }
+      if (path === AMBIENTE_PATH(3)) {
+        if (method === "POST") return { ok: true, status: "subindo" }
+        if (method === "GET") {
+          const ja = chamadasDe(request, "GET", AMBIENTE_PATH(3)).length
+          return ja <= 1
+            ? { ok: true, status: "subindo", url: null, progresso: null }
+            : { ok: true, status: "ativo", url, progresso: null }
+        }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    const botao = await screen.findByTestId("funcionalidade-ambiente-subir")
+    fireEvent.click(botao)
+
+    // POST da rota correta, badge 'subindo' e botão desabilitado (sem duplo up).
+    await screen.findByTestId("funcionalidade-ambiente-badge")
+    expect(screen.getByTestId("funcionalidade-ambiente-badge")).toHaveTextContent(/Subindo/)
+    expect(screen.getByTestId("funcionalidade-ambiente-subir")).toBeDisabled()
+    expect(chamadasDe(request, "POST", AMBIENTE_PATH(3))).toHaveLength(1)
+    expect(screen.queryByTestId("funcionalidade-ambiente-link")).not.toBeInTheDocument()
+
+    // 1º tick: ainda transitório → polling continua vivo e nenhum novo POST sai.
+    await controller.tick()
+    expect(chamadasDe(request, "GET", AMBIENTE_PATH(3))).toHaveLength(1)
+    expect(controller.vivos()).toBe(1)
+    expect(chamadasDe(request, "POST", AMBIENTE_PATH(3))).toHaveLength(1)
+
+    // 2º tick: GET reconcilia 'ativo' → url vira link clicável em nova aba.
+    await controller.tick()
+    const link = screen.getByTestId("funcionalidade-ambiente-link")
+    expect(link).toHaveAttribute("href", url)
+    expect(link).toHaveAttribute("target", "_blank")
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"))
+    expect(screen.getByTestId("funcionalidade-ambiente-badge")).toHaveTextContent(/Ambiente ativo/i)
+    expect(screen.getByTestId("funcionalidade-ambiente-derrubar")).toBeInTheDocument()
+
+    // Terminal: o intervalo é destruído e nenhum GET extra sai mesmo se o tempo passar.
+    expect(controller.vivos()).toBe(0)
+    await controller.tick()
+    expect(chamadasDe(request, "GET", AMBIENTE_PATH(3))).toHaveLength(2)
+  })
+
+  it("(n) sem ambiente = só o botão 'Subir ambiente'; funcionalidade concluída não ganha ações de ambiente", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [
+          funcionalidadeFactory({ id: 3, nome: "Em andamento" }),
+          funcionalidadeFactory({ id: 4, slug: "feita", nome: "Concluída", status: "concluida", ambienteTesteStatus: "ativo", ambienteTesteUrl: "http://192.168.1.13:7104" }),
+        ]
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
+    // Item em_andamento sem ambiente: apenas o botão de subida — nada de badge/link/derrubar.
+    expect(screen.getAllByTestId("funcionalidade-ambiente-subir")).toHaveLength(1)
+    expect(screen.queryByTestId("funcionalidade-ambiente-badge")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-ambiente-link")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-ambiente-derrubar")).not.toBeInTheDocument()
+    // Concluída não renderiza nem o botão (mesmo com ambiente persistido na linha).
+    const itemConcluida = screen.getAllByTestId("funcionalidade-item")[1]!
+    expect(itemConcluida.querySelector('[data-testid="funcionalidade-ambiente-subir"]')).toBeNull()
+    expect(itemConcluida.querySelector('[data-testid="funcionalidade-ambiente-link"]')).toBeNull()
+    // Nenhuma requisição de ambiente no bootstrap (seed vem da própria lista).
+    expect(chamadasDe(request, "GET", AMBIENTE_PATH(3))).toHaveLength(0)
+    expect(chamadasDe(request, "GET", AMBIENTE_PATH(4))).toHaveLength(0)
+  })
+
+  it("(o) 'ativo' vindo da lista sem url mostra badge sem link, sem nenhuma requisição extra", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [funcionalidadeFactory({ id: 5, ambienteTesteStatus: "ativo", ambienteTesteUrl: null })]
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const controller = controladorDePolling()
+    renderPanel({ request })
+
+    await screen.findByTestId("funcionalidade-ambiente-badge")
+    expect(screen.getByTestId("funcionalidade-ambiente-badge")).toHaveTextContent(/Ambiente ativo/i)
+    // Aceite: link visível só com url preenchida.
+    expect(screen.queryByTestId("funcionalidade-ambiente-link")).not.toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidade-ambiente-derrubar")).toBeEnabled()
+    expect(chamadasDe(request, "GET", AMBIENTE_PATH(5))).toHaveLength(0)
+    expect(controller.vivos()).toBe(0)
+  })
+
+  it("(p) DELETE derruba → badge 'derrubando' → GET null limpa a UI sem refetch da lista", async () => {
+    const controller = controladorDePolling()
+    const url = "http://192.168.1.13:7105"
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [funcionalidadeFactory({ id: 5, ambienteTesteStatus: "ativo", ambienteTesteUrl: url })]
+      }
+      if (path === AMBIENTE_PATH(5)) {
+        if (method === "DELETE") return { ok: true, status: "derrubando" }
+        if (method === "GET") return { ok: true, status: null, url: null, progresso: null }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    // Seed ativo: link presente, nenhum POST/GET de ambiente até aqui.
+    expect(await screen.findByTestId("funcionalidade-ambiente-link")).toHaveAttribute("href", url)
+    fireEvent.click(screen.getByTestId("funcionalidade-ambiente-derrubar"))
+
+    await waitFor(() => expect(chamadasDe(request, "DELETE", AMBIENTE_PATH(5))).toHaveLength(1))
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-ambiente-badge")).toHaveTextContent(/Derrubando/))
+    expect(chamadasDe(request, "POST", AMBIENTE_PATH(5))).toHaveLength(0)
+
+    // Terminal do teardown: GET devolve status null → UI volta ao estado limpo.
+    await controller.tick()
+    expect(screen.queryByTestId("funcionalidade-ambiente-badge")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-ambiente-link")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-ambiente-derrubar")).not.toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidade-ambiente-subir")).toBeEnabled()
+    expect(controller.vivos()).toBe(0)
+    // Sem refetch da lista: polling usa só a rota de ambiente.
+    expect(chamadasDe(request, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1)
+  })
+
+  it("(q) 400 com motivo canônico é exibido inline traduzido, sem badge e com retry disponível", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [funcionalidadeFactory({ id: 6 })]
+      }
+      if (path === AMBIENTE_PATH(6) && method === "POST") {
+        throw new Error("limite_ambientes — máximo de 2 ambientes simultâneos")
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-ambiente-subir"))
+
+    const alerta = await screen.findByTestId("funcionalidade-ambiente-erro")
+    expect(alerta).toHaveTextContent("Limite de ambientes de testes simultâneos atingido")
+    expect(alerta).toHaveTextContent("máximo de 2 ambientes simultâneos")
+    // Estado não muda: sem badge, botão segue habilitado para nova tentativa.
+    expect(screen.queryByTestId("funcionalidade-ambiente-badge")).not.toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidade-ambiente-subir")).toBeEnabled()
+    expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
+  })
+
+  it("(r) duplo clique não dispara dois POSTs — botão desabilitado enquanto a subida não é confirmada", async () => {
+    let liberar: (valor: unknown) => void = () => {}
+    const pendente = new Promise<unknown>(resolve => { liberar = resolve })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [funcionalidadeFactory({ id: 7 })]
+      }
+      if (path === AMBIENTE_PATH(7) && method === "POST") return pendente
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    const botao = await screen.findByTestId("funcionalidade-ambiente-subir")
+    fireEvent.click(botao)
+    await waitFor(() => expect(botao).toBeDisabled())
+    fireEvent.click(botao) // segundo clique ignorado (controle desabilitado em voo)
+
+    expect(chamadasDe(request, "POST", AMBIENTE_PATH(7))).toHaveLength(1)
+
+    liberar({ ok: true, status: "subindo" })
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-ambiente-badge")).toHaveTextContent(/Subindo/))
+    // 'subindo' mantém o botão desabilitado — sem segundo up enquanto transitório.
+    expect(screen.getByTestId("funcionalidade-ambiente-subir")).toBeDisabled()
+  })
+
+  it("(s) 'erro' da lista mostra badge com tooltip do motivo (GET único de diagnóstico, sem loop)", async () => {
+    const controller = controladorDePolling()
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [funcionalidadeFactory({ id: 8, ambienteTesteStatus: "erro", ambienteTesteUrl: null })]
+      }
+      if (path === AMBIENTE_PATH(8) && method === "GET") {
+        return { ok: true, status: "erro", url: null, progresso: "falha: build do compose abortado" }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    const badge = await screen.findByTestId("funcionalidade-ambiente-badge")
+    expect(badge).toHaveTextContent(/Erro no ambiente/i)
+    // GET único para buscar o diagnóstico — 'erro' é terminal, sem polling contínuo.
+    await waitFor(() => expect(chamadasDe(request, "GET", AMBIENTE_PATH(8))).toHaveLength(1))
+    expect(controller.vivos()).toBe(0)
+
+    fireEvent.mouseOver(badge)
+    const tooltip = await screen.findByRole("tooltip")
+    expect(tooltip).toHaveTextContent("falha: build do compose abortado")
+
+    // Derrubar disponível no 'erro' (o motor aceita teardown neste estado).
+    expect(screen.getByTestId("funcionalidade-ambiente-derrubar")).toBeEnabled()
+  })
+
+  it("(t) falha do GET de polling encerra o transitório com o motivo traduzido inline (sem loop)", async () => {
+    const controller = controladorDePolling()
+    let posts = 0
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [funcionalidadeFactory({ id: 9 })]
+      }
+      if (path === AMBIENTE_PATH(9)) {
+        if (method === "POST") { posts += 1; return { ok: true, status: "subindo" } }
+        if (method === "GET") throw new Error("motor_indisponivel: connect ECONNREFUSED 192.168.1.13:3010")
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-ambiente-subir"))
+    await screen.findByTestId("funcionalidade-ambiente-badge")
+
+    await controller.tick()
+
+    const alerta = await screen.findByTestId("funcionalidade-ambiente-erro")
+    expect(alerta).toHaveTextContent("Motor indisponível no momento")
+    expect(alerta).toHaveTextContent("connect ECONNREFUSED 192.168.1.13:3010")
+    // Transitório encerrado honestamente: badge sai e o polling é destruído.
+    expect(screen.queryByTestId("funcionalidade-ambiente-badge")).not.toBeInTheDocument()
+    expect(controller.vivos()).toBe(0)
+    expect(posts).toBe(1)
   })
 })
