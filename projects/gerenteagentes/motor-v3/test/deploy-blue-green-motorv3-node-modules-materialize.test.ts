@@ -92,6 +92,7 @@ beforeAll(() => {
   const fixture = join(root, 'fixture')
   mkdirSync(join(fixture, 'amqplib', 'lib'), { recursive: true })
   writeFileSync(join(fixture, 'marker.txt'), 'materializado-da-imagem\n')
+  writeFileSync(join(fixture, '.package-lock.json'), '{"name":"motor-v3"}\n')
   writeFileSync(join(fixture, 'amqplib', 'package.json'), '{"name":"amqplib"}\n')
   writeFileSync(join(fixture, 'amqplib', 'lib', 'connection.js'), 'module.exports = {}\n')
 
@@ -105,7 +106,7 @@ afterAll(() => {
 })
 
 /** Prepara workspace novo (repositório fake) com o estado pedido no node_modules do motor-v3. */
-function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy'): string {
+function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy' | 'residue-no-marker' | 'foreign-residue'): string {
   const h = H()
   writeFileSync(h.log, '')
   const work = join(h.root, name)
@@ -113,7 +114,24 @@ function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy'): stri
   if (seed !== 'absent') {
     const nm = join(work, MOTOR_NM_TARGET)
     mkdirSync(nm, { recursive: true })
-    if (seed === 'healthy') writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+    if (seed === 'healthy') {
+      // Saudável = instalado pelo npm de verdade: marcador .package-lock.json presente.
+      writeFileSync(join(nm, '.package-lock.json'), '{"name":"motor-v3"}\n')
+      writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+    }
+    if (seed === 'residue-no-marker') {
+      // Regressão 651691b3: restos de build sem nenhum pacote nem marcador.
+      mkdirSync(join(nm, '.vite-temp'), { recursive: true })
+      writeFileSync(join(nm, '.vite-temp', 'resto.txt'), 'resto de build\n')
+    }
+    if (seed === 'foreign-residue') {
+      // Batch 83092a9a: resíduo de OUTRO dono — conteúdo que rm -rf não
+      // remove. chmod 555 barra usuários não-root; como root exige chattr +i
+      // (se indisponível, o cenário é pulado — nunca falha espúria).
+      mkdirSync(join(nm, 'residuo-externo'), { recursive: true })
+      writeFileSync(join(nm, 'residuo-externo', 'arquivo.txt'), 'raiz\n')
+      chmodSync(join(nm, 'residuo-externo'), 0o555)
+    }
   }
   return work
 }
@@ -191,7 +209,7 @@ describe.skipIf(!hasShellTools)('materialize_motor_v3_node_modules (deploy-blue-
     expect(stubCalls()).toMatch(/docker cp /)
   })
 
-  it('cenario 3: motor-v3 node_modules saudavel → preserva conteudo e NAO invoca docker', async () => {
+  it('cenario 3: motor-v3 node_modules saudavel (com marcador npm) → preserva conteudo e NAO invoca docker', async () => {
     const work = makeWorkspace('saudavel', 'healthy')
     const result = await runMaterialize(work)
 
@@ -203,5 +221,68 @@ describe.skipIf(!hasShellTools)('materialize_motor_v3_node_modules (deploy-blue-
     expect(existsSync(join(work, MOTOR_NM_TARGET, 'marker.txt'))).toBe(false)
     expect(stubCalls()).not.toContain('docker cp')
     expect(stubCalls()).not.toContain('docker create')
+  })
+
+  it('cenario 4 (regressao 651691b3): restos de build SEM marcador npm → materializa', async () => {
+    const work = makeWorkspace('sem-marcador', 'residue-no-marker')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    expect(result.stdout).toContain('[deploy-blue-green] motor-v3 node_modules do host materializado a partir da imagem blue')
+    expect(existsSync(join(work, MOTOR_NM_TARGET, 'amqplib', 'package.json'))).toBe(true)
+    expect(existsSync(join(work, MOTOR_NM_TARGET, '.package-lock.json'))).toBe(true)
+    expect(existsSync(join(work, MOTOR_NM_TARGET, '.vite-temp', 'resto.txt'))).toBe(false)
+    expect(stubCalls()).toMatch(/docker cp .*\/app\/projects\/gerenteagentes\/motor-v3\/node_modules\/\./)
+  })
+
+  it('cenario 5 (batch 83092a9a): destino inamovivel → troca atomica por staging promove imagem', async () => {
+    // como root, chmod não barra rm; exige chattr +i. não-root: chmod 555 basta.
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
+    const work0 = join(H().root, 'chattr-probe')
+    let chattrOk = false
+    if (isRoot) {
+      mkdirSync(work0, { recursive: true })
+      const probe = join(work0, 'p.txt')
+      writeFileSync(probe, '')
+      try {
+        execFileSync('chattr', ['+i', probe], { stdio: 'ignore' })
+        execFileSync('chattr', ['-i', probe], { stdio: 'ignore' })
+        chattrOk = true
+      } catch {
+        chattrOk = false
+      }
+      rmSync(work0, { recursive: true, force: true })
+      if (!chattrOk) return // root sem CAP_LINUX_IMMUTABLE — pulado explicitamente
+    }
+
+    const work = makeWorkspace('estrangeiro', 'foreign-residue')
+    const residuoDir = join(work, MOTOR_NM_TARGET, 'residuo-externo')
+    if (chattrOk) execFileSync('chattr', ['+i', join(residuoDir, 'arquivo.txt')])
+    try {
+      const result = await runMaterialize(work)
+
+      expect(result.stderr).not.toContain('FATAL')
+      expect(result.code).toBe(0)
+      expect(result.stdout).toContain('motor-v3 node_modules do host materializado a partir da imagem blue')
+      expect(existsSync(join(work, MOTOR_NM_TARGET, 'amqplib', 'package.json'))).toBe(true)
+      expect(existsSync(join(work, MOTOR_NM_TARGET, '.package-lock.json'))).toBe(true)
+      // resíduo antigo saiu do caminho promovido (foi para .nm-motor-old.*)
+      expect(existsSync(join(work, MOTOR_NM_TARGET, 'residuo-externo', 'arquivo.txt'))).toBe(false)
+    } finally {
+      if (chattrOk) {
+        try {
+          execFileSync('chattr', ['-R', '-i', work], { stdio: 'ignore' })
+        } catch {
+          /* melhor esforço */
+        }
+      }
+      try {
+        chmodSync(residuoDir, 0o755)
+        chmodSync(join(work, MOTOR_NM_TARGET), 0o755)
+      } catch {
+        /* melhor esforço */
+      }
+      rmSync(work, { recursive: true, force: true })
+    }
   })
 })

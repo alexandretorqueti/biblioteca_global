@@ -27,6 +27,20 @@ FN_SRC="$(awk '/^materialize_host_node_modules\(\) \{/{flag=1} flag{print} flag 
 [ -n "$FN_SRC" ] || { echo "FALHA: função materialize_host_node_modules não encontrada em $SCRIPT" >&2; exit 1; }
 
 MOTOR_REL="projects/gerenteagentes/motor-v3/node_modules"
+CHAT_REL="projects/isa-chat/node_modules"
+
+# Resíduo "de outro dono" precisa ser INAMOVÍVEL mesmo quando o teste roda as
+# root (chmod não barra root). Usa chattr +i quando disponível; sem suporte,
+# os casos de resíduo são PULADOS (nunca falha espúria).
+chattr_ok=0
+if command -v chattr >/dev/null 2>&1; then
+  _probe=$(mktemp 2>/dev/null) && chattr +i "$_probe" 2>/dev/null && { chattr -i "$_probe" 2>/dev/null; chattr_ok=1; }
+  rm -f "$_probe" 2>/dev/null || true
+fi
+#chmod 555 já barra um usuário NÃO-root (cenário do gate/host); chattr só é
+# obrigatório quando o teste roda como root.
+residue_ok=0
+if [ "$(id -u)" != "0" ]; then residue_ok=1; elif [ "$chattr_ok" = "1" ]; then residue_ok=1; fi
 
 pass=0
 fail=0
@@ -42,7 +56,7 @@ check() { # check <desc> <rc>  (rc 0 = ok)
 
 # run_case <absent|empty|healthy|root-ok-motor-dirty> -> imprime o workdir
 run_case() {
-  local modo="$1" work docker_log fake_root fake_motor
+  local modo="$1" work docker_log fake_root fake_motor fake_chat extra_dir=""
   work="$(mktemp -d)"
   docker_log="$work/docker.log"
   fake_root="$work/fake_img_root"
@@ -53,6 +67,10 @@ run_case() {
   mkdir -p "$fake_motor/amqplib/lib"
   echo "{}" > "$fake_motor/.package-lock.json"
   echo "module" > "$fake_motor/amqplib/index.js"
+  fake_chat="$work/fake_img_chat"
+  mkdir -p "$fake_chat/isa-pkg"
+  echo "{}" > "$fake_chat/.package-lock.json"
+  echo "module" > "$fake_chat/isa-pkg/index.js"
 
   case "$modo" in
     absent) ;;
@@ -74,6 +92,30 @@ run_case() {
       echo "{}" > "$work/node_modules/.package-lock.json"
       echo "resto" > "$work/$MOTOR_REL/.vite-temp/arquivo"
       ;;
+    motor-foreign-residue)
+      # Cenário real do batch deploy-83092a9a: workspace essencial (motor-v3)
+      # com resíduo de OUTRO dono (conteúdo que rm -rf não remove) e sem
+      # marcador npm. Antes o tar gravava em cima e abortava o deploy; agora a
+      # extração vai para staging irmão e é promovida por rename(2).
+      mkdir -p "$work/node_modules/pacote-sadio" "$work/$MOTOR_REL/residuo-externo"
+      echo "sentinela" > "$work/node_modules/pacote-sadio/arquivo.js"
+      echo "{}" > "$work/node_modules/.package-lock.json"
+      echo "resto" > "$work/$MOTOR_REL/residuo-externo/arquivo"
+      chmod 555 "$work/$MOTOR_REL/residuo-externo"
+      [ "$chattr_ok" = "1" ] && chattr +i "$work/$MOTOR_REL/residuo-externo/arquivo" 2>/dev/null
+      ;;
+    workspace-untouchable)
+      # Classe chat-universal do batch 83092a9a: workspace NÃO essencial com o
+      # próprio destino inamovível (rm e rename falham). A função deve ALERTAR
+      # e continuar — nunca abortar o lote.
+      mkdir -p "$work/node_modules/pacote-sadio" "$work/$CHAT_REL/residuo"
+      echo "sentinela" > "$work/node_modules/pacote-sadio/arquivo.js"
+      echo "{}" > "$work/node_modules/.package-lock.json"
+      echo "resto" > "$work/$CHAT_REL/residuo/arquivo"
+      chmod 555 "$work/$CHAT_REL/residuo"
+      [ "$chattr_ok" = "1" ] && chattr +i "$work/$CHAT_REL" 2>/dev/null
+      extra_dir="$CHAT_REL"
+      ;;
   esac
 
   (
@@ -83,17 +125,21 @@ run_case() {
     DOCKER_LOG="$docker_log"
     FAKE_ROOT="$fake_root"
     FAKE_MOTOR="$fake_motor"
+    FAKE_CHAT="$fake_chat"
+    CHAT_REL_PATH="$extra_dir"
     # shellcheck disable=SC2317 # mock invocado indiretamente pela função testada
     docker() {
       echo "docker $*" >> "$DOCKER_LOG"
       case "$1" in
         run)
           printf 'node_modules\n%s\n' "$MOTOR_REL"
+          if [ -n "${CHAT_REL_PATH:-}" ]; then printf '%s\n' "$CHAT_REL_PATH"; fi
           ;;
         cp)
           case "$2" in
             *":/app/node_modules/."|*":./node_modules/.") (cd "$FAKE_ROOT" && tar cf - .) ;;
             *":/app/$MOTOR_REL/."|*":./$MOTOR_REL/.") (cd "$FAKE_MOTOR" && tar cf - .) ;;
+            *":/app/$CHAT_REL/."|*":./$CHAT_REL/.") (cd "$FAKE_CHAT" && tar cf - .) ;;
             *) echo "docker-mock: cp inesperado: $*" >&2; return 1 ;;
           esac
           ;;
@@ -157,6 +203,42 @@ printf '%s\n' "$out" | grep -qF "node_modules do host ja presente (node_modules:
 if printf '%s\n' "$out" | grep -q "EXEC_ERROR"; then rc=1; else rc=0; fi
 check "função terminou com sucesso" $rc
 rm -rf "$work"
+
+# --- Caso 5: resíduo de outro dono em workspace essencial (83092a9a) ---------
+if [ "$residue_ok" = "1" ]; then
+work="$(run_case motor-foreign-residue)"
+out="$(cat "$work/out.log")"
+echo "Caso 5 (motor-v3 com resíduo de outro dono sem marcador):"
+if printf '%s\n' "$out" | grep -q "EXEC_ERROR"; then rc=1; else rc=0; fi
+check "função NÃO abortou (troca atômica por staging)" $rc
+[ -f "$work/$MOTOR_REL/amqplib/index.js" ]; check "amqplib materializado por cima do resíduo" $?
+[ -f "$work/$MOTOR_REL/.package-lock.json" ]; check "marcador npm presente após materializar" $?
+[ ! -e "$work/$MOTOR_REL/residuo-externo" ]; check "resíduo antigo saiu do caminho promovido" $?
+printf '%s\n' "$out" | grep -qF "node_modules do host materializado a partir da imagem green ($MOTOR_REL)"; check "log canônico de materialização do workspace" $?
+[ "$(cat "$work/node_modules/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "raiz saudável intacta" $?
+chattr -R -i "$work" 2>/dev/null; chmod -R u+rwX "$work" 2>/dev/null; rm -rf "$work"
+
+# --- Caso 6: destino inamovível em workspace não essencial (83092a9a) ---------
+work="$(run_case workspace-untouchable)"
+out="$(cat "$work/out.log")"
+echo "Caso 6 (workspace não essencial com resíduo externo):"
+if printf '%s\n' "$out" | grep -q "EXEC_ERROR"; then rc=1; else rc=0; fi
+check "função NÃO abortou o lote por resíduo externo" $rc
+printf '%s\n' "$out" | grep -q "ALERTA NM"; check "ALERTA NM visível no log" $?
+# Estados válidos: (a) swap promoveu a imagem e vazou .nm-old com ALERTA; ou
+# (b) destino realmente inamovível (root+chattr) e o host foi mantido intacto.
+if [ -f "$work/$CHAT_REL/isa-pkg/index.js" ] || [ "$(cat "$work/$CHAT_REL/residuo/arquivo" 2>/dev/null)" = "resto" ]; then rc=0; else rc=1; fi
+check "destino final coerente (promovido ou preservado, nunca corrompido)" $?
+if [ "$(id -u)" = "0" ] && [ "$chattr_ok" = "1" ]; then
+  printf '%s\n' "$out" | grep -qF "destino $CHAT_REL"; check "ALERTA nomeia o destino inamovível" $?
+  [ "$(cat "$work/$CHAT_REL/residuo/arquivo" 2>/dev/null)" = "resto" ]; check "resíduo preservado quando intocável" $?
+fi
+[ -f "$work/$MOTOR_REL/amqplib/index.js" ]; check "demais workspaces materializados normalmente" $?
+printf '%s\n' "$out" | grep -qF "node_modules do host materializado a partir da imagem green ($MOTOR_REL)"; check "log canônico do workspace essencial" $?
+chattr -R -i "$work" 2>/dev/null; chmod -R u+rwX "$work" 2>/dev/null; rm -rf "$work"
+else
+  echo "Caso 5/6: ambiente sem suporte a destino inamovivel (root sem chattr) — resíduos pulados"
+fi
 
 echo "Resultado: $pass ok, $fail falhas"
 if [ "$fail" -eq 0 ]; then echo "PASSOU"; else echo "FALHOU" >&2; exit 1; fi
