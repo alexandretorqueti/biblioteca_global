@@ -2,6 +2,7 @@ import type { Pool, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { FsLike } from './ProjectSetupGate.js'
 import { reconcileSetupCompletion, SETUP_TASK_PREFIX, type SetupReconciliationResult } from './SetupCompletionConsumer.js'
+import { reconcileSetupBlockedVisibility } from './SetupBlockedVisibility.js'
 
 export interface SetupCompletionSweeperConfig {
   taskEvents?: TaskEventSink
@@ -47,6 +48,15 @@ export interface SetupCompletionSweeperConfig {
  *
  * Idempotente: a função de reconciliação trata 'verified' como no-op
  * auditado e o alerta de chat é deduplicado por marcador.
+ *
+ * VISIBILIDADE DE SETUP BLOQUEADO (tarefa 1202, incidente 2026-12-03 /
+ * marketingglobal 1181): cada passagem também executa
+ * `reconcileSetupBlockedVisibility` no MESMO timer — reflete
+ * `setup_status='blocked'` quando a missão de setup tem bloqueio em aberto ou
+ * falha terminal pendente, restaura automaticamente quando o bloqueio é
+ * resolvido e dá progresso ('queued' → 'running' com execução ativa). Executa
+ * em bloco isolado (padrão GF8): falha da visibilidade nunca derruba o loop
+ * do sweeper nem da reconciliação de conclusão.
  */
 export class SetupCompletionSweeper {
   private timer: NodeJS.Timeout | null = null
@@ -60,11 +70,28 @@ export class SetupCompletionSweeper {
   }
 
   /**
-   * Uma passagem: retorna os resultados das reconciliações executadas.
-   * Erros não propagam (barreira, como nos demais reconciliadores) — a
-   * próxima passagem tenta de novo.
+   * Uma passagem: retorna os resultados das reconciliações de conclusão
+   * executadas. Erros não propagam (barreira, como nos demais
+   * reconciliadores) — a próxima passagem tenta de novo.
    */
   async reconcile(origin = 'periodic_sweep'): Promise<SetupReconciliationResult[]> {
+    const results = await this.reconcileCompletions(origin)
+    // Visibilidade de bloqueio (tarefa 1202): bloco isolado — a função já
+    // captura as próprias falhas; o try extra é cinto-e-suspensórios para o
+    // loop nunca morrer (padrão GF8).
+    try {
+      await reconcileSetupBlockedVisibility(this.pool, {
+        origin,
+        taskEvents: this.config.taskEvents,
+        fs: this.config.fs,
+      })
+    } catch (error) {
+      console.error('[SetupCompletionSweeper] falha na visibilidade de setup bloqueado:', error instanceof Error ? error.message : error)
+    }
+    return results
+  }
+
+  private async reconcileCompletions(origin: string): Promise<SetupReconciliationResult[]> {
     try {
       // Tarefas setup-* concluídas cujo projeto alvo ainda não convergiu.
       // O slug do projeto alvo é o external_id sem o prefixo 'setup-'
