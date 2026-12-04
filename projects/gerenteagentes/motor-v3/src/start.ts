@@ -44,7 +44,7 @@ import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentP
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
-import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings } from './execution/index.js'
+import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings } from './execution/index.js'
 import { WorkerLauncher } from './worker-launcher/WorkerLauncher.js'
 import { ReadLoopGuardRegistry } from './execution/ReadLoopGuard.js'
 import { getDeployDiagnostics } from './deploy/DeployDiagnostics.js'
@@ -126,6 +126,7 @@ let developmentSessionRecovery: DevelopmentSessionRecoveryReconciler | null = nu
 let taskAdjustmentConsumer: TaskAdjustmentConsumer | null = null
 let postDeployVerifier: PostDeployVerifier | null = null
 let orphanCapacityQueueReconciler: OrphanCapacityQueueReconciler | null = null
+let orphanWorkWakeReconciler: OrphanWorkWakeReconciler | null = null
 let activeExecutionSweeper: ActiveExecutionSweeper | null = null
 let projectGenerationWorker: ProjectGenerationWorker | null = null
 let generationClaimReconciler: GenerationClaimReconciler | null = null
@@ -905,6 +906,20 @@ async function start() {
     })
     await orphanCapacityQueueReconciler.reconcile()
     orphanCapacityQueueReconciler.start()
+    // Wake nivelado de tarefas ociosas com trabalho acionável invisíveis à fila
+    // (incidente 2026-12-04 tarde: 1185 pending, sem lease, sem linha waiting —
+    // os reconciliadores existentes só varrem a wait queue). Republica via
+    // TaskExecutionReconciler (mesma função do POST /task/:id/enqueue), com
+    // damping por (tarefa, fase), raiz própria de correlação (regra 1070) e
+    // alerta durável de loop de rejeição. Nunca insere na wait queue.
+    orphanWorkWakeReconciler = new OrphanWorkWakeReconciler(pool, {
+      taskEvents,
+      intervalMs: Number(process.env.MOTOR_ORPHAN_WORK_INTERVAL_MS || 60000),
+      idleMs: Number(process.env.MOTOR_ORPHAN_WORK_IDLE_MS || 600000),
+      dampingMs: Number(process.env.MOTOR_ORPHAN_WORK_DAMPING_MS || 120000),
+    })
+    await orphanWorkWakeReconciler.reconcile()
+    orphanWorkWakeReconciler.start()
     // task-p2-1072 (subtarefa 2): rede de segurança durável do setup_status
     // (regra MEMORY 2026-09-25: reconciliador de órfãos no boot). Varre
     // tarefas setup-* concluídas (task_runtime_facts.terminal_status=
@@ -1850,6 +1865,7 @@ async function stopDurableServices(): Promise<void> {
   readLoopGuards?.closeAll()
   readLoopGuards = null
   orphanCapacityQueueReconciler?.stop()
+  orphanWorkWakeReconciler?.stop()
   setupCompletionSweeper?.stop()
   activeExecutionSweeper?.stop()
   projectGenerationWorker?.stop()
