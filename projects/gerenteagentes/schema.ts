@@ -1075,8 +1075,11 @@ export const bloqueios = mysqlTable("bloqueios", {
   id: bigint("id", { mode: "number", unsigned: true })
     .primaryKey()
     .autoincrement(),
+  // GF12 (migration 0115): bloqueio de funcionalidade (deploy do bloco) não
+  // pertence a uma tarefa — tarefa_id NULL. A FK física permanece válida (NULL =
+  // sem referência no MySQL); leituras por tarefa usam igualdade estrita e
+  // simplesmente não enxergam linhas NULL.
   tarefaId: bigint("tarefa_id", { mode: "number", unsigned: true })
-    .notNull()
     .references(() => tarefas.id, { onDelete: "cascade" }),
   // Bloqueio por subtarefa (migração §4.13): opcional quando o bloqueio é da tarefa.
   subtarefaId: bigint("subtarefa_id", { mode: "number", unsigned: true })
