@@ -39,6 +39,14 @@
  * consumidor que cria o worker do projeto
  * (`pipelineArte.registrarNo(workerService.paraProjeto(...))`) — o worker é
  * por projeto, o pipeline é singleton e resolve repositório por `projetoId`.
+ *
+ * Subtarefa 5 (pipeline de vídeo A): `PipelineVideo` — job `roteiro` (adapter
+ * llm → shot list tipada do Manual §1) e job `render` (RenderExecutor local/
+ * ssh/fake via env `RENDER_TRANSPORT`, slides HTML identidade versionada,
+ * B-roll via adapter image, demo real §3b via `DEMO_URL`); cada artefato
+ * (roteiro.json, slideN.html, PNG, broll, demo) vira row em `assets` com
+ * hash único e origem=job. Mesmo padrão de wiring do arte: `registrarNo(worker)`
+ * pelo consumidor; transporte/binários/host só por env — nada hardcoded.
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
@@ -74,6 +82,7 @@ import {
   type ResolvedorDeRepositorioArte,
 } from "./pipelines/arte.repositorio"
 import { PipelineArte, type GanchoPreGeracaoArte } from "./pipelines/arte"
+import { PipelineVideo } from "./pipelines/video"
 import {
   ORQUESTRADOR_NOTIFICADOR,
   NotificadorFalhaAdmin,
@@ -161,6 +170,21 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
         ganchos: GanchoPreGeracaoArte[],
       ) => new PipelineArte({ arte, enfileirador, registry, storage, ganchos: ganchos ?? [] }),
     },
+    {
+      provide: PipelineVideo,
+      inject: [
+        ORQUESTRADOR_ARTE_RESOLVEDOR,
+        EnfileiradorService,
+        ProvedorRegistry,
+        StorageService,
+      ],
+      useFactory: (
+        arte: ResolvedorDeRepositorioArte,
+        enfileirador: EnfileiradorService,
+        registry: ProvedorRegistry,
+        storage: StorageService,
+      ) => new PipelineVideo({ arte, enfileirador, registry, storage }),
+    },
     EnfileiradorService,
     OrquestradorWorkerService,
   ],
@@ -169,6 +193,7 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
     EnfileiradorService,
     OrquestradorWorkerService,
     PipelineArte,
+    PipelineVideo,
     ORQUESTRADOR_FILA_RESOLVEDOR,
     ORQUESTRADOR_JOBS_RESOLVEDOR,
     ORQUESTRADOR_NOTIFICADOR,
