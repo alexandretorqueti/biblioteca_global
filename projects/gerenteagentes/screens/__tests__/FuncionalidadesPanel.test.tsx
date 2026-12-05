@@ -504,14 +504,27 @@ describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () =>
     expect(chamadasDe(request, "POST", AMBIENTE_PATH(3))).toHaveLength(1)
     expect(screen.queryByTestId("funcionalidade-ambiente-link")).not.toBeInTheDocument()
 
+    // Flake do gate (baseline run 2011): em React 18 o efeito passivo que cria o
+    // setInterval é flushado depois do commit que pinta o badge; sob carga, um
+    // único tick podia snapshotar a lista de intervals vazia e virar no-op →
+    // "expected [] to have a length of 1". Repetir o tick até o GET sair não
+    // afrouxa a aceitação: a contagem esperada continua exata (o loop para no
+    // primeiro GET) e o guard terminal (vivos=0) limita os ticks seguintes.
+    const tickAteGet = async (esperado: number) => {
+      for (let tentativa = 0; tentativa < 25; tentativa++) {
+        await controller.tick()
+        if (chamadasDe(request, "GET", AMBIENTE_PATH(3)).length >= esperado) return
+      }
+    }
+
     // 1º tick: ainda transitório → polling continua vivo e nenhum novo POST sai.
-    await controller.tick()
+    await tickAteGet(1)
     expect(chamadasDe(request, "GET", AMBIENTE_PATH(3))).toHaveLength(1)
     expect(controller.vivos()).toBe(1)
     expect(chamadasDe(request, "POST", AMBIENTE_PATH(3))).toHaveLength(1)
 
     // 2º tick: GET reconcilia 'ativo' → url vira link clicável em nova aba.
-    await controller.tick()
+    await tickAteGet(2)
     const link = screen.getByTestId("funcionalidade-ambiente-link")
     expect(link).toHaveAttribute("href", url)
     expect(link).toHaveAttribute("target", "_blank")
