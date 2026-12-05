@@ -264,7 +264,12 @@ describe('GF14 — fronteira com o caminho GF12 (deployfix)', () => {
     expect(pool.calls).toHaveLength(0)
   })
 
-  it('eventCode de OUTRO evento (deploy_failed_code) NÃO cai no ramo sync', async () => {
+  it('eventCode de OUTRO evento sem ramo (deploy_failed_infra) NÃO cai no ramo sync', async () => {
+    // GF15 (task-p2-1174): `feature_deploy_failed_code` passou a ter ramo
+    // próprio (`runFeatureDeployFixTask`, porta de entrada da família
+    // deployfix) — coberto em primitives-feature-gf15.test.ts. Aqui o objetivo
+    // é manter a prova de que um eventCode sem ramo cai no caminho GF12
+    // default byte a byte (nenhuma query de portão `external_id LIKE`).
     const pool = fakePool()
     pool.setRule(/SELECT slug,base_branch FROM funcionalidades/, () => rows([{ slug: 'checkout', base_branch: 'main' }]))
     pool.setRule(/task_runtime_facts/, () => rows([{ merge_commit_sha: 'MSHA' }]))
@@ -272,7 +277,7 @@ describe('GF14 — fronteira com o caminho GF12 (deployfix)', () => {
     pool.setRule(/INSERT INTO motor_outbox/, () => header(1))
     const { featureCreateFixTask: createFix } = createFeaturePrimitives({ pool })
     const result = await createFix.handler(
-      syncCtx(pool, { eventCode: 'feature_deploy_failed_code', funcionalidadeId: 5, batchId: 42, projetoId: 3, diagnostico: 'build quebrou' }),
+      syncCtx(pool, { eventCode: 'feature_deploy_failed_infra', funcionalidadeId: 5, batchId: 42, projetoId: 3, diagnostico: 'build quebrou' }),
       undefined,
     )
     expect(result.success).toBe(true)
