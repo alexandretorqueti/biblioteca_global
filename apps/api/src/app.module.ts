@@ -35,6 +35,7 @@ import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-g
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { CofreModule } from "./modules/cofre/cofre.module"
+import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { StorageModule } from "./modules/storage/storage.module"
 import { GestaoOrganizacoesModule } from "./modules/gestao-organizacoes/gestao-organizacoes.module"
@@ -157,6 +158,13 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // dinâmico lido de provedores_modelos. NÃO expõe rotas próprias (sem
     // controller) — ordem aqui é irrelevante para o stack do Express.
     OrquestradorModule,
+    // Máquina de estados pura §10/FR-01.4 (macro #11, "Painel de produção",
+    // subtarefa 1): FluxoModule é provider-only (sem controller, sem rotas,
+    // sem DB) — `MaquinaFluxoService` valida transições como função pura;
+    // o kanban `/producao` (subtarefa seguinte) consome por injeção e grava
+    // o audit_log na persistência. Ordem irrelevante (mesma regra do
+    // OrquestradorModule); fica antes do CrudModule por convenção.
+    FluxoModule,
     // CrudModule por último: rotas :resource não podem sombrear as
     // específicas (auth/usuarios/projetos/gerenteagentes/encomendas-registro/painel-portaria/ocorrencias).
     CrudModule,
