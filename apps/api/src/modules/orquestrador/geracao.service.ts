@@ -19,7 +19,7 @@
  * Fora do escopo (outras subtarefas): faceless/orçamento (t4 — ganchos já
  * acoplados nos pipelines), kanban UI (t5), publicação (M2).
  */
-import { Inject, Injectable } from "@nestjs/common"
+import { Inject, Injectable, Logger } from "@nestjs/common"
 
 import type { FilaRepositorio, JobFila } from "../../common/fila/tipos"
 import { ProvedorRegistry } from "./adapters/registry"
@@ -32,7 +32,7 @@ import type {
   RepositorioPipelineArte,
   ResolvedorDeRepositorioArte,
 } from "./pipelines/arte.repositorio"
-import { PipelineArte } from "./pipelines/arte"
+import { PipelineArte, lerMetaPipelineArte } from "./pipelines/arte"
 import { PipelineCarrossel, TELAS_MAXIMAS, TELAS_MINIMAS } from "./pipelines/carrossel"
 import { PipelineVideo, type PreferenciasModeloAgente } from "./pipelines/video"
 import { PipelineVideoTts } from "./pipelines/video/tts"
@@ -40,6 +40,8 @@ import { PipelineVideoMontagem } from "./pipelines/video/montagem"
 import { PipelineVerificacao } from "./pipelines/verificacao/pipeline-verificacao"
 import { montarPromptArte } from "./pipelines/arte"
 import type { OrquestradorWorker, HandlerJob } from "./orquestrador-worker"
+
+const logger = new Logger("GeracaoService")
 
 /** Formatos aceitos pela fachada (arte + carrossel + formatos de vídeo). */
 export const FORMATOS_GERACAO = ["arte", "carrossel", "video_30s", "video_60s", "short"] as const
@@ -336,6 +338,28 @@ export class GeracaoService {
         throw new Error("GeracaoService: handler do pipeline de arte não registrado (imagem)")
       }
       return daArte(ctx)
+    })
+
+    // Cadeia do aceite UC-01 ("1 imagem + 1 verificacao"): além do gate
+    // inline no job `imagem`, a fachada encadeia um job `verificacao` de
+    // re-check para peças de arte. O guard `lerMetaPipelineArte` deixa
+    // carrossel e B-roll (meta própria/ausente) de fora — e hook que falha
+    // nunca trava a fila (o endpoint de re-check recupera).
+    worker.registrarAposSucesso("imagem", async (ctx) => {
+      const meta = lerMetaPipelineArte(ctx.entradaBase)
+      if (!meta) return
+      try {
+        await this.verificacao.reexecutarVerificacao({
+          projetoId: ctx.projetoId,
+          pecaId: meta.pecaId,
+        })
+      } catch (erro) {
+        logger.warn(
+          `re-check pós-arte não enfileirado (peça ${String(meta.pecaId)}): ${
+            erro instanceof Error ? erro.message : String(erro)
+          }`,
+        )
+      }
     })
   }
 

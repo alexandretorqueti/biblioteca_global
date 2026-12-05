@@ -617,7 +617,7 @@ describe("GeracaoService.solicitarGeracao — guards", () => {
 // ============================================================================
 
 describe("UC-01 e2e — brief arte → peça pronta com custo", () => {
-  it("1 job imagem com custo estimado ANTES de executar; execução → pronta + custo real + status consolidado", async () => {
+  it("1 imagem + 1 verificacao encadeado; custo estimado ANTES de executar; execução → pronta + custo real + status consolidado", async () => {
     const c = cenarioGeracao({ briefs: [briefBase({ id: 10, formato: "arte" })] })
     await semear(c, { imagens: 1 })
 
@@ -641,11 +641,21 @@ describe("UC-01 e2e — brief arte → peça pronta com custo", () => {
     expect(jobFinal.custoRealCentavos).not.toBeNull()
     expect(jobFinal.custoRealCentavos).toBeGreaterThanOrEqual(0)
 
+    // Cadeia do aceite (arte): 1 `imagem` + 1 `verificacao` encadeado pela
+    // fachada — o re-check roda depois do gate inline e mantém a peça pronta.
+    const cadeia = c.fila.listar()
+    expect(cadeia.map((j) => j.tipo)).toEqual(["imagem", "verificacao"])
+    const recheck = (await c.fila.obterJob(cadeia[1]!.id))!
+    expect(recheck.status).toBe("pronto")
+    expect(recheck.custoEstimadoCentavos).not.toBeNull()
+    expect(recheck.custoRealCentavos).not.toBeNull()
+
     const peca = await pecaUnica(c, 10)
     expect(peca.status).toBe("pronta")
     expect(peca.artefinalUrl).toBeTruthy()
-    // verificação da arte é INLINE no job imagem (origem inline_arte, t4/t7):
-    // o espelho do checklist fica nos metadados da peça.
+    // verificação da arte é INLINE no job imagem (origem inline_arte, t4/t7;
+    // o espelho do checklist fica nos metadados) + job `verificacao` de
+    // re-check encadeado pela fachada no aceite UC-01.
     const meta = peca.metadados as { checklist?: { ok: boolean; itens: Array<{ pass: boolean }> } }
     expect(meta.checklist?.ok).toBe(true)
     expect(meta.checklist?.itens.every((i) => i.pass)).toBe(true)
@@ -655,7 +665,7 @@ describe("UC-01 e2e — brief arte → peça pronta com custo", () => {
     const st = await c.service.statusConsolidado({ projetoId: PROJETO, briefId: 10 })
     expect(st.brief).toMatchObject({ id: 10, formato: "arte" })
     expect(st.pecas).toHaveLength(1)
-    expect(st.jobs).toHaveLength(1)
+    expect(st.jobs).toHaveLength(2)
     expect(st.jobs[0]).toMatchObject({ tipo: "imagem", status: "pronto", rev: 1 })
     expect(st.custo.realCentavos).toBeGreaterThan(0)
     expect(st.custo.acumuladoCentavos).toBe(st.custo.realCentavos)
@@ -742,6 +752,50 @@ describe("Precedência de modelos (modeloOverrides > agentes_config > 1ª ativa)
     const r = await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 53 })
     expect(r.precedencia.modeloDefaultAgenteId).toBeNull()
     expect(detalheJob(c, c.fila.listar()[0]!.id).provider).toBe(String(imagens[0]!.id))
+  })
+
+  it("proveniência da escolha nos metadados da peça (auditoria da precedência)", async () => {
+    const c = cenarioGeracao({
+      briefs: [briefBase({ id: 55, formato: "arte", agenteId: 5 })],
+    })
+    const { imagens } = await semear(c, { imagens: 2 })
+    c.arte.agentesConfig.set(5, imagens[1]!.id)
+    const r = await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 55 })
+    expect(r.precedencia).toEqual({
+      agenteId: 5,
+      modeloDefaultAgenteId: imagens[1]!.id,
+      modeloOverridePresente: false,
+    })
+  })
+
+  it("adapter/modelo NOVO só via /config: INSERT em provedores_modelos atende sem tocar em código", async () => {
+    const c = cenarioGeracao({
+      briefs: [briefBase({ id: 56, formato: "arte", agenteId: 9 })],
+    })
+    await semear(c, { imagens: 1 })
+
+    // O Admin cadastrou um provedor novo — somente INSERT na tabela de config
+    // (protocolo preexistente atende a linha por nome; zero código).
+    const novo = await c.provedores.inserir({
+      nome: "stub-img",
+      tipo: "image",
+      endpoint: "https://stub.exemplo.com/img",
+      custoUnitarioCentavos: 30,
+      unidadeCusto: "imagem",
+    })
+    c.arte.agentesConfig.set(9, novo.id)
+
+    const r = await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 56 })
+    expect(r.precedencia.modeloDefaultAgenteId).toBe(novo.id)
+    const job = c.fila.listar()[0]!
+    expect(detalheJob(c, job.id).provider).toBe(String(novo.id))
+    // custo estimado vem da LINHA nova (config), não de código.
+    expect(job.custoEstimadoCentavos).toBe(30)
+
+    await ateAcabar(c)
+    expect((await c.fila.obterJob(job.id))!.status).toBe("pronto")
+    expect((await pecaUnica(c, 56)).status).toBe("pronta")
+    expect(c.chamadas.imagens[0]!.linha.id).toBe(novo.id)
   })
 })
 
