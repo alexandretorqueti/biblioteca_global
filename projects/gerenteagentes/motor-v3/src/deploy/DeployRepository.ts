@@ -13,6 +13,7 @@ import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
 import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { resolveBaseHeadForDeploy } from '../features/feature-sync-exec.js'
 import { emitFeatureEvent, type FeatureEventDeps, type FeatureEventQueryable } from '../features/feature-event-emitter.js'
+import { CLAUSULA_SQL_TAREFA_ABERTA, PREFIXO_EXTERNAL_ID_DEPLOY_FIX } from '../features/sync-fix-task.js'
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
 import {
   classificarFalhaDeployBloco,
@@ -1813,6 +1814,10 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           batchId,
           blockId: blockFailure.blockId,
           fixTaskExternalId: blockFailure.fixTaskExternalId,
+          // GF15 (subtarefa 2): portão antipilha — presente SOMENTE quando a
+          // criação foi pulada por deployfix já aberta (caminho normal da GF12
+          // permanece byte a byte, sem chaves extras no eco).
+          ...(blockFailure.skipped ? { skipped: blockFailure.skipped, existingTaskId: blockFailure.existingTaskId } : {}),
           requestsReenfileirados: blockFailure.requestsReenfileirados,
         }))
         // GF13 (subtarefa 4) — §8.3/§9: envelope do evento de catálogo NO ponto
@@ -1925,7 +1930,17 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    *   (§8.2.5); o batch permanece `failed` com `last_error` (guardado no topo da
    *   transação) e a base mantém o merge — fix-forward (nenhum comando git aqui);
    * - o resumo é devolvido ao chamador e ecoado (`feature_deploy_failed_*`) somente
-   *   após o commit — rollback → nenhum eco.
+   *   após o commit — rollback → nenhum eco;
+   * - GF15 (subtarefa 2, §8.2/§9): na classe `codigo`, o INSERT da tarefa
+   *   `deployfix-<batchId>` só acontece quando NÃO há tarefa deployfix ABERTA na
+   *   funcionalidade (portão "máximo 1 aberta" na MESMA transação — predicado
+   *   canônico `CLAUSULA_SQL_TAREFA_ABERTA`, reusado de
+   *   `features/sync-fix-task.ts` sem duplicar SQL; espelho do gate da primitiva
+   *   `feature_create_fix_task` da ST1). Havendo tarefa aberta → zero
+   *   INSERT/zero eventos de tarefa, eco
+   *   com `skipped='open_fix_task_exists'` + tarefa existente; os demais efeitos
+   *   (bloqueio, revogação, reenfileiramento, alerta, supressão de TASK_BLOCKED)
+   *   permanecem inalterados.
    */
   private async failBlockBatchAtomically(
     connection: PoolConnection,
@@ -1933,7 +1948,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     reason: string | null,
     requests: Array<RowDataPacket & { external_id: string | null; task_id: number; projeto_id: number | string | null; batch_funcionalidade_id: number | string | null; batch_expected_commit: string | null }>,
     source: QueueMessage,
-  ): Promise<{ funcionalidadeId: number; classe: ClasseFalhaDeployBloco; blockReason: BlockReasonFalhaDeployBloco; blockId: number | null; fixTaskExternalId: string | null; requestsReenfileirados: number } | null> {
+  ): Promise<{ funcionalidadeId: number; classe: ClasseFalhaDeployBloco; blockReason: BlockReasonFalhaDeployBloco; blockId: number | null; fixTaskExternalId: string | null; skipped: 'open_fix_task_exists' | null; existingTaskId: number | null; requestsReenfileirados: number } | null> {
     const linked = requests.find(row => row.batch_funcionalidade_id != null)
     if (!linked) return null
     const funcionalidadeId = Number(linked.batch_funcionalidade_id)
@@ -1973,10 +1988,38 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     // §8.2.3 — classe 'codigo' cria tarefa de correção na funcionalidade;
     // 'infraestrutura' jamais gera tarefa de código (decisão humana).
     let fixTaskExternalId: string | null = null
+    let skipped: 'open_fix_task_exists' | null = null
+    let existingTaskId: number | null = null
     if (classe === 'codigo') {
       const externalId = externalIdTarefaCorrecaoDeploy(batchId)
+      // GF15 (subtarefa 2) — portão antipilha "máximo 1 deployfix ABERTA por
+      // funcionalidade", dentro da MESMA transação do completeBatch (sem janela
+      // TOCTOU entre checar e inserir): predicado canônico
+      // `CLAUSULA_SQL_TAREFA_ABERTA` + família `deployfix-` (reuso das constantes
+      // de `features/sync-fix-task.ts` — mesma cláusula do gate da ST1 no
+      // primitivo `feature_create_fix_task`; `syncfix-` nunca trava deployfix).
+      // Tarefa aberta existente → pula INSERT e TASK_CREATED/
+      // TASK_RESUME_REQUESTED; o eco carrega o external_id da tarefa existente com
+      // skipped='open_fix_task_exists'. Sem tarefa aberta, o INSERT abaixo é byte
+      // a byte o da GF12, com `WHERE NOT EXISTS` por external_id como segunda
+      // barreira.
+      const [openFixRows] = await connection.query<Array<RowDataPacket & { id: number | string; external_id: string | null }>>(
+        `SELECT t.id,t.external_id FROM tarefas t
+           LEFT JOIN task_runtime_facts f ON f.tarefa_id=t.id
+          WHERE t.funcionalidade_id=? AND t.external_id LIKE ?
+            AND ${CLAUSULA_SQL_TAREFA_ABERTA}
+          ORDER BY t.id LIMIT 1`,
+        [funcionalidadeId, `${PREFIXO_EXTERNAL_ID_DEPLOY_FIX}%`],
+      )
+      const openFix = openFixRows.length > 0 ? openFixRows[0] : undefined
       const projetoId = Number(requests[0]?.projeto_id ?? 0)
-      if (Number.isInteger(projetoId) && projetoId > 0) {
+      if (openFix) {
+        // Antipilha: reusa a tarefa de correção já aberta (nenhuma escrita em
+        // `tarefas`, nenhum evento de tarefa no outbox desta transação).
+        fixTaskExternalId = String(openFix.external_id ?? '').trim() || null
+        skipped = 'open_fix_task_exists'
+        existingTaskId = Number(openFix.id ?? 0) || null
+      } else if (Number.isInteger(projetoId) && projetoId > 0) {
         // Merge commit M: mesma evidência do encerramento GF11 (facts do promote,
         // fallback ao expected_commit do compose do bloco).
         const [factRows] = await connection.query<Array<RowDataPacket & { merge_commit_sha: string | null }>>(
@@ -2057,7 +2100,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       await insertDeduplicatedChatMessage(connection, Number(request.task_id), marker, textoAlerta)
     }
 
-    return { funcionalidadeId, classe, blockReason, blockId, fixTaskExternalId, requestsReenfileirados: Number(requeued?.affectedRows ?? 0) }
+    return { funcionalidadeId, classe, blockReason, blockId, fixTaskExternalId, skipped, existingTaskId, requestsReenfileirados: Number(requeued?.affectedRows ?? 0) }
   }
 
   /**
