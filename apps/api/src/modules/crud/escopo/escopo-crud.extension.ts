@@ -184,6 +184,23 @@ export interface ExtensaoEscopoCrud {
   exclusaoCascata?(tabela: MySqlTable): ReadonlyArray<readonly [MySqlTable, Column]> | undefined
 
   /**
+   * Motivo de bloqueio da EXCLUSÃO de um registro específico, avaliado com o
+   * registro atual em mãos e o banco aberto (depois do 404 de escopo, ANTES
+   * da `exclusaoCascata` e do DELETE) — o `CrudService` converte o motivo em
+   * 409 (ConflictException). Regras de integridade de vínculo sobre o registro
+   * (ex.: conta com canais vinculados não se exclui pelo CRUD genérico) pertencem
+   * aqui, não ao `CrudService`. undefined = permitida. Opcional: extensões sem o
+   * hook mantêm o fluxo de DELETE do CrudService 100% inalterado (aditivo —
+   * nenhum projeto existente é afetado; no-op default).
+   */
+  motivoBloqueioExclusao?(
+    db: ProjetoDb,
+    tabela: MySqlTable,
+    linhaAtual: Record<string, unknown>,
+    ctx: ContextoEscopoCrud,
+  ): Promise<string | undefined> | string | undefined
+
+  /**
    * Rejeição de campos sensíveis no corpo de escrita ANTES do Zod
    * (chaves snake_case = nome de coluna). Deve lançar `BadRequestException`
    * com erro claro quando o perfil da sessão não pode gravar esses campos.
