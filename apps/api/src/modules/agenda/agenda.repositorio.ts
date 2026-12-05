@@ -38,6 +38,11 @@ import {
   ENTIDADE_PECAS,
   montarPayloadAuditPeca,
 } from "../fluxo/fluxo.repositorio"
+import {
+  inserirAuditLog,
+  type ExecutorAuditSql,
+  type EventoAuditoriaLog,
+} from "../../common/logs/audit-sql"
 import type { ProjectDbFactory } from "../crud/project-db.factory"
 
 export const AGENDA_REPOSITORIO_RESOLVEDOR = Symbol("AGENDA_REPOSITORIO_RESOLVEDOR")
@@ -156,6 +161,30 @@ export interface ResultadoReagendamento {
   agendadoParaAnterior: Date | null
 }
 
+/**
+ * Publicação vencida para o tick do agendador (subtarefa 3): linha de
+ * `publicacoes` `status='agendada'` com `agendado_para <= agora` e
+ * tentativas abaixo do limite. Projeção mínima — o pack reconsulta a
+ * verdade completa via `PackService` (st2).
+ */
+export interface PublicacaoVencida {
+  id: number
+  pecaId: number
+  canalId: number
+  status: string
+  tentativas: number
+  agendadoPara: Date | null
+}
+
+export interface ResultadoTentativaFalha {
+  /** `false` = a publicação não era mais `agendada` (concorrência). */
+  gravado: boolean
+  /** Valor de `tentativas` após o incremento (`null` quando não gravado). */
+  tentativas: number | null
+  /** `true` = limite atingido e flip `falha_publish` gravado nesta chamada. */
+  esgotada: boolean
+}
+
 export interface RepositorioAgenda {
   /** `null` = peça inexistente OU de outro projeto (banco é por projeto). */
   obterPeca(id: number): Promise<PecaAgenda | null>
@@ -183,6 +212,36 @@ export interface RepositorioAgenda {
    * peça aprovada corrente.
    */
   revAprovadaCorrenteDaLinhagem(briefId: number): Promise<number | null>
+  /**
+   * Tick do agendador de publicação (subtarefa 3): vencidas `agendada` com
+   * `agendado_para <= agora` e `COALESCE(tentativas,0) < maxTentativas`,
+   * ordem determinística (`agendado_para, id`), lote limitado.
+   */
+  listarPublicacoesVencidas(
+    agora: Date,
+    maxTentativas: number,
+    limite?: number,
+  ): Promise<PublicacaoVencida[]>
+  /**
+   * `agendada → manual_pendente` condicionado a `status='agendada'`:
+   * `false` = estado mudou em paralelo (guarda de idempotência do tick —
+   * quem não ganhou a corrida não notifica).
+   */
+  marcarManualPendente(publicacaoId: number): Promise<boolean>
+  /**
+   * Falha transitória: `tentativas++` condicionado a `agendada` (transação);
+   * ao esgotar `maxTentativas`, flip atômico para `falha_publish` na mesma
+   * transação (FR-05.5). Sem mudança de schema: só as colunas existentes.
+   */
+  registrarTentativaFalha(
+    publicacaoId: number,
+    maxTentativas: number,
+  ): Promise<ResultadoTentativaFalha>
+  /**
+   * Auditoria de NOTIFICAÇÃO do agendador (fallback do push in-app). Não é
+   * audit de publicação — o worker v1 não publica nada.
+   */
+  registrarAudit(evento: EventoAuditoriaLog): Promise<void>
 }
 
 // ============================================================================
@@ -505,6 +564,97 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
     } finally {
       conexao.release()
     }
+  }
+
+  // ==========================================================================
+  // Agendador de publicação (subtarefa 3)
+  //
+  // Leituras de vencidas e escritas condicionais de `publicacoes`
+  // (`manual_pendente`, `tentativas`, `falha_publish`) + audit de NOTIFICAÇÃO
+  // (fallback do push). Nenhuma escrita aqui toca `pecas` ou grava status de
+  // publicação automática — v1 é manual (auto_publish_allowed default OFF).
+  // ==========================================================================
+
+  async listarPublicacoesVencidas(
+    agora: Date,
+    maxTentativas: number,
+    limite = 50,
+  ): Promise<PublicacaoVencida[]> {
+    // `limite` é inteiros saneados in-line (LIMIT não é parametrizável em
+    // todo driver); o guard do worker sempre passa lote pequeno.
+    const lote = Math.min(Math.max(1, Math.trunc(limite) || 1), 200)
+    const tentativasMax = Math.max(1, Math.trunc(maxTentativas) || 1)
+    const [linhas] = await this.pool.execute(
+      `SELECT id, peca_id, canal_id, status, tentativas, agendado_para
+         FROM publicacoes
+        WHERE status = 'agendada' AND agendado_para IS NOT NULL
+          AND agendado_para <= ? AND COALESCE(tentativas, 0) < ?
+        ORDER BY agendado_para, id
+        LIMIT ${String(lote)}`,
+      [paraMysqlDateTime(agora), tentativasMax],
+    )
+    return (linhas as Record<string, unknown>[]).map((bruto) => ({
+      id: Number(bruto.id),
+      pecaId: Number(bruto.peca_id),
+      canalId: Number(bruto.canal_id),
+      status: comoTexto(bruto.status) ?? "",
+      tentativas: comoNumero(bruto.tentativas) ?? 0,
+      agendadoPara: comoDate(bruto.agendado_para),
+    }))
+  }
+
+  async marcarManualPendente(publicacaoId: number): Promise<boolean> {
+    const [upd] = await this.pool.execute<ResultSetHeader>(
+      `UPDATE publicacoes SET status = 'manual_pendente'
+        WHERE id = ? AND status = 'agendada'`,
+      [publicacaoId],
+    )
+    return Number(upd?.affectedRows ?? 0) === 1
+  }
+
+  async registrarTentativaFalha(
+    publicacaoId: number,
+    maxTentativas: number,
+  ): Promise<ResultadoTentativaFalha> {
+    const alvo = Math.max(1, Math.trunc(maxTentativas) || 1)
+    const conexao = await this.pool.getConnection()
+    try {
+      await conexao.query("BEGIN")
+      const [upd] = await conexao.query<ResultSetHeader>(
+        `UPDATE publicacoes SET tentativas = COALESCE(tentativas, 0) + 1
+          WHERE id = ? AND status = 'agendada'`,
+        [publicacaoId],
+      )
+      if (Number(upd?.affectedRows ?? 0) !== 1) {
+        await conexao.query("ROLLBACK")
+        return { gravado: false, tentativas: null, esgotada: false }
+      }
+      const [linhas] = await conexao.query<RowDataPacket[]>(
+        `SELECT tentativas FROM publicacoes WHERE id = ? LIMIT 1`,
+        [publicacaoId],
+      )
+      const tentativas = comoNumero(linhas[0]?.tentativas) ?? 0
+      let esgotada = false
+      if (tentativas >= alvo) {
+        const [flip] = await conexao.query<ResultSetHeader>(
+          `UPDATE publicacoes SET status = 'falha_publish'
+            WHERE id = ? AND status = 'agendada'`,
+          [publicacaoId],
+        )
+        esgotada = Number(flip?.affectedRows ?? 0) === 1
+      }
+      await conexao.query("COMMIT")
+      return { gravado: true, tentativas, esgotada }
+    } catch (erro) {
+      await conexao.query("ROLLBACK").catch(() => undefined)
+      throw erro
+    } finally {
+      conexao.release()
+    }
+  }
+
+  async registrarAudit(evento: EventoAuditoriaLog): Promise<void> {
+    await inserirAuditLog(this.pool as unknown as ExecutorAuditSql, evento)
   }
 }
 
