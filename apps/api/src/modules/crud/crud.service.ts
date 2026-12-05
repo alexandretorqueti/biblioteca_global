@@ -1285,6 +1285,19 @@ export class CrudService {
     // O registro é necessário para determinar o projeto/pai do evento de
     // exclusão (com escopo, id de outra organização é 404 antes do DELETE).
     const linha = await this.detalhar(projeto, resource, id, escopoOrganizacao)
+    // Integridade de vínculo por registro (extensão de escopo): motivo → 409
+    // claro ANTES de qualquer remoção (espelho do `motivoBloqueioAtualizacao`
+    // no update; ex.: conta com canais vinculados no Marketing Global). Hook
+    // opcional: sem hook, o DELETE segue exatamente como antes.
+    if (escopo) {
+      const motivoExclusao = await escopo.extensao.motivoBloqueioExclusao?.(
+        db,
+        tabela,
+        linha,
+        escopo.ctx,
+      )
+      if (motivoExclusao) throw new ConflictException(motivoExclusao)
+    }
     // Cascata declarada pela extensão do projeto (hook opcional — sem hook o
     // DELETE abaixo permanece simples, inalterado para os demais slugs): os
     // filhos apontam FK para a linha-mãe e, sem ON DELETE CASCADE no schema,

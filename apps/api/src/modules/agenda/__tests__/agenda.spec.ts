@@ -524,6 +524,36 @@ describe("POST /api/agenda/agendar", () => {
     }
   })
 
+  it("peça vinculada a OUTRO canal → 409 canal_diferente_da_peca, nenhum write; no canal da peça agenda", async () => {
+    // Vínculo peça→canal (Contas e canais, st4): peça 1 pertence ao canal 5.
+    const banco = semearBasico()
+    banco.canais.push({ id: 6, tipo: "youtube", nome: "Canal secundário", janela_padrao: "19:00" })
+    const res = await chamarAgendar({ pecaId: 1, canalId: 6 })
+    expect(res.status).toBe(409)
+    expect(res.body.details?.codigo).toBe("canal_diferente_da_peca")
+    expect(res.body.details?.canalDaPeca).toBe(5)
+    expect(res.body.details?.canalSolicitado).toBe(6)
+    expect(res.body.message).toMatch(/vinculada ao canal 5/)
+    expect(banco.pecas[0]?.status).toBe("aprovada")
+    expect(banco.publicacoes).toHaveLength(0)
+    expect(banco.auditoria).toHaveLength(0)
+    // Rejeita ANTES de abrir transação.
+    expect(banco.transacoes).toEqual({ commit: 0, rollback: 0 })
+    // Comportamento t7/14 preservado: no canal da própria peça, agenda normal.
+    const ok = await chamarAgendar({ pecaId: 1, canalId: 5 })
+    expect(ok.status).toBe(201)
+    expect(banco.publicacoes).toHaveLength(1)
+  })
+
+  it("peça SEM vínculo (canalId null) agenda em qualquer canal (vínculo opcional)", async () => {
+    const banco = semearBasico()
+    banco.pecas[0]!.canal_id = null
+    const res = await chamarAgendar({ pecaId: 1, canalId: 5 })
+    expect(res.status).toBe(201)
+    expect(banco.publicacoes[0]?.canal_id).toBe(5)
+    expect(banco.pecas[0]?.status).toBe("agendada")
+  })
+
   it("agendadoPara no passado → 409 sem nenhuma escrita", async () => {
     const banco = semearBasico()
     const res = await chamarAgendar({
@@ -773,6 +803,50 @@ describe("POST /api/agenda/reagendar", () => {
 // ============================================================================
 
 describe("POST /api/agenda/proxima-janela", () => {
+  it("lote defensivo (st4): peça que chega ao lote com OUTRO canal vinculado é ignorada e registrada em falhas", async () => {
+    // A query real já filtra por canal; a barreira server-side não depende só
+    // dela — exercita o guard com repositório stub entregando peça de outro
+    // canal (e uma sem vínculo, que deve entrar).
+    const gravadas: Array<{ pecaId: number; canalId: number }> = []
+    const repo = {
+      obterCanal: async () => ({ id: 5, tipo: "youtube", nome: "Canal", janelaPadrao: "19:00" }),
+      listarPecasAprovadasPorCanal: async () => [
+        { id: 10, briefId: 70, rev: 1, status: "aprovada", canalId: 5 },
+        { id: 14, briefId: 74, rev: 1, status: "aprovada", canalId: 6 },
+        { id: 15, briefId: 75, rev: 1, status: "aprovada", canalId: null },
+      ],
+      idsComPublicacaoAtiva: async () => new Set<number>(),
+      obterBaseShortlink: async () => null,
+      obterCampanhaDoBrief: async () => null,
+      shortCodeEmUso: async () => false,
+      aplicarAgendamento: async (args: { pecaId: number; canalId: number }) => {
+        gravadas.push({ pecaId: args.pecaId, canalId: args.canalId })
+        return { gravado: true, publicacaoId: 900 + args.pecaId }
+      },
+    }
+    const service = new AgendaService(
+      new MaquinaFluxoService(),
+      {} as FluxoService,
+      { paraProjeto: async () => repo } as unknown as ResolvedorDeRepositorioAgenda,
+    )
+    service.agora = () => AGORA
+    const res = await service.agendarProximaJanela({
+      projetoId: PROJETO_A,
+      canalId: 5,
+      ator: null,
+    })
+    expect(res.agendadas.map((a) => a.pecaId)).toEqual([10, 15])
+    expect(res.ignoradas).toHaveLength(0)
+    expect(res.falhas).toHaveLength(1)
+    expect(res.falhas[0]).toMatchObject({
+      pecaId: 14,
+      codigo: "canal_diferente_da_peca",
+    })
+    expect(res.falhas[0]?.motivo).toMatch(/vinculada ao canal 6/)
+    // A peça de outro canal jamais foi escrita no canal do lote.
+    expect(gravadas.map((g) => g.pecaId)).toEqual([10, 15])
+  })
+
   it("lote: agenda TODAS as aprovadas do canal na próxima janela, ignora ativas, não toca outras", async () => {
     const banco = semearBasico()
     banco.pecas.length = 0

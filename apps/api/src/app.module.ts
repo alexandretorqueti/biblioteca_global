@@ -38,6 +38,7 @@ import { CofreModule } from "./modules/cofre/cofre.module"
 import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { AgendaModule } from "./modules/agenda/agenda.module"
 import { AnalyticsModule } from "./modules/analytics/analytics.module"
+import { ContasModule } from "./modules/contas/contas.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { AprovacaoModule } from "./modules/aprovacao/aprovacao.module"
 import { StorageModule } from "./modules/storage/storage.module"
@@ -141,6 +142,15 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // o catch-all `:slug/:resource` do CrudModule quando registradas antes
     // do HelpDesk (primeiro importador do CrudModule).
     AnalyticsModule,
+    // Contas e canais (macro #11, subtarefa 1): POST /api/contas/:id/{conectar,
+    // desconectar} — credencial só no cofre (ponteiro `conta/<id>/oauth`).
+    // Ordem IMPORTANTE: ANTES do HelpDeskModule, primeiro importador do
+    // CrudModule — mesma regra das estáticas de AgendaModule acima (o DFS do
+    // HelpDesk injeta o CrudModule no stack; registrado depois, o padrão
+    // `:slug/:resource` sombreia a rota). CofreModule é importado pelo
+    // ContasModule (CofreService exportado); a instância é a mesma do item
+    // próprio abaixo — Nest deduplica módulos por classe.
+    ContasModule,
     HelpDeskModule,
     LgpdModule,
     LogsLoginModule,
