@@ -12,6 +12,7 @@ import {
 } from "@nestjs/common"
 import type { ApiError } from "@biblioteca-global/shared"
 import { EnvService } from "../../config/env.service"
+import { redagirTexto, redagirValor } from "../logs"
 import { GESTAO_GLOBAL_TASKS_REPOSITORY } from "../types"
 import type { ApiRequest } from "../types"
 
@@ -61,7 +62,10 @@ export class ApiExceptionFilter implements ExceptionFilter {
 
     if (exception instanceof HttpException) {
       const status = exception.getStatus()
-      const corpo = exception.getResponse()
+      // Redação preventiva: o payload de erro NUNCA pode serializar conteúdo
+      // do cofre (body de POST `cofre/segredos`, mensagens de cifra, segredos
+      // registrados em runtime). Campos/valores sensíveis viram [REDACTED].
+      const corpo = redagirValor(exception.getResponse())
       const mensagem =
         typeof corpo === "string"
           ? corpo
@@ -81,11 +85,11 @@ export class ApiExceptionFilter implements ExceptionFilter {
 
       const erro: ApiError = {
         code: CODIGOS_POR_STATUS[status] ?? `HTTP_${status}`,
-        message: typeof mensagem === "string" ? mensagem : "Erro",
+        message: typeof mensagem === "string" ? redagirTexto(mensagem) : "Erro",
         details: exporDetalhes
           ? {
               response: corpo,
-              stack: exception.stack,
+              stack: redagirTexto(exception.stack ?? ""),
             }
           : details,
       }
@@ -94,12 +98,17 @@ export class ApiExceptionFilter implements ExceptionFilter {
       return
     }
 
-    console.error("Exceção não tratada:", exception)
-    const mensagemReal =
-      exception instanceof Error ? exception.message : String(exception)
+    console.error("Exceção não tratada:", redagirValor(exception))
+    const mensagemReal = redagirTexto(
+      exception instanceof Error ? exception.message : String(exception),
+    )
     const detalhesReais = exception instanceof Error
-      ? { name: exception.name, message: exception.message, stack: exception.stack }
-      : { value: String(exception) }
+      ? {
+          name: exception.name,
+          message: mensagemReal,
+          stack: redagirTexto(exception.stack ?? ""),
+        }
+      : { value: redagirTexto(String(exception)) }
     const erro: ApiError = {
       code: "INTERNAL_ERROR",
       message: exporDetalhes

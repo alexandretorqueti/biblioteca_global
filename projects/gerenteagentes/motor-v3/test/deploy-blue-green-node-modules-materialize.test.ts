@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -113,6 +113,11 @@ beforeAll(() => {
   mkdirSync(join(fixture, MOTOR_REL, 'amqplib'), { recursive: true })
   writeFileSync(join(fixture, MOTOR_REL, 'amqplib', 'index.js'), 'module.exports = 1\n')
   writeFileSync(join(fixture, MOTOR_REL, '.package-lock.json'), '{}\n')
+  // A imagem é construída do mesmo commit do checkout: contém o link do
+  // workspace novo (regressão deploy-5a3a0df4). Link relativo resolves no
+  // destino da extração (work/packages/storage).
+  mkdirSync(join(fixture, 'node_modules', '@biblioteca-global'), { recursive: true })
+  symlinkSync('../../packages/storage', join(fixture, 'node_modules', '@biblioteca-global', 'storage'))
 
   writeFileSync(join(root, 'func.sh'), extractMaterializeFunction())
 
@@ -123,7 +128,7 @@ afterAll(() => {
   if (harness) rmSync(harness.root, { recursive: true, force: true })
 })
 
-type Seed = 'absent' | 'empty' | 'healthy' | 'root-ok-motor-dirty'
+type Seed = 'absent' | 'empty' | 'healthy' | 'root-ok-motor-dirty' | 'root-stale-newworkspace' | 'root-link-ok'
 
 /** Prepara um workspace novo (com o estado pedido nos node_modules) e zera o log do stub. */
 function makeWorkspace(name: string, seed: Seed): string {
@@ -149,6 +154,24 @@ function makeWorkspace(name: string, seed: Seed): string {
       writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
       mkdirSync(join(work, MOTOR_REL, '.vite-temp'), { recursive: true })
       writeFileSync(join(work, MOTOR_REL, '.vite-temp', 'resto'), 'lixo-de-build\n')
+    }
+    if (seed === 'root-stale-newworkspace' || seed === 'root-link-ok') {
+      // Cenário real do batch deploy-5a3a0df4 (task-p2-1176, 2026-12-04): a
+      // branch adicionou um workspace npm novo (packages/storage). O
+      // node_modules da raiz no host tem o marcador .package-lock.json mas NÃO
+      // tem o symlink do pacote novo → MODULE_NOT_FOUND na API green em crash
+      // loop. 'root-link-ok' é o controle: marcador + link presentes.
+      writeFileSync(join(nm, '.package-lock.json'), '{}\n')
+      writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+      mkdirSync(join(work, MOTOR_REL), { recursive: true })
+      writeFileSync(join(work, MOTOR_REL, '.package-lock.json'), '{}\n')
+      writeFileSync(join(work, 'package.json'), JSON.stringify({ name: 'biblioteca-global', workspaces: ['packages/*'] }, null, 2) + '\n')
+      mkdirSync(join(work, 'packages', 'storage'), { recursive: true })
+      writeFileSync(join(work, 'packages', 'storage', 'package.json'), JSON.stringify({ name: '@biblioteca-global/storage', version: '1.0.0' }, null, 2) + '\n')
+      if (seed === 'root-link-ok') {
+        mkdirSync(join(nm, '@biblioteca-global'), { recursive: true })
+        symlinkSync(join(work, 'packages', 'storage'), join(nm, '@biblioteca-global', 'storage'))
+      }
     }
   }
   return work
@@ -279,5 +302,35 @@ describe.skipIf(!hasShellTools)('materialize_host_node_modules (deploy-blue-gree
     expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(true)
     // Nenhum cp para workspace: a lista descoberta vazia colapsou para raiz.
     expect(stubCalls()).not.toContain(`:/app/${MOTOR_REL}`)
+  })
+
+  it('regressao deploy-5a3a0df4 (task-p2-1176): raiz com marcador mas SEM link do workspace novo → materializa a raiz', async () => {
+    const work = makeWorkspace('raiz-sem-link-workspace', 'root-stale-newworkspace')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    expect(result.stderr).toContain('node_modules da raiz sem link(s) de workspace (@biblioteca-global/storage)')
+    // A raiz NÃO pode ser preservada: o bind-mount precisa do symlink novo.
+    expect(result.stdout).not.toContain('node_modules do host ja presente (node_modules:')
+    expect(result.stdout).toContain('node_modules do host materializado a partir da imagem blue (node_modules)')
+    expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(true)
+    expect(existsSync(join(work, 'node_modules', '@biblioteca-global', 'storage'))).toBe(true)
+    // motor-v3 segue saudável → preservado, sem cp extra.
+    expect(result.stdout).toContain(`node_modules do host ja presente (${MOTOR_REL}: 1 itens); preservando`)
+    const cpLines = stubCalls().split('\n').filter(line => line.includes('docker cp'))
+    expect(cpLines).toHaveLength(1)
+    expect(cpLines[0]).toContain(':/app/node_modules/.')
+  })
+
+  it('raiz com marcador E link do workspace novo → preserva (sem custo de re-materialização)', async () => {
+    const work = makeWorkspace('raiz-com-link-workspace', 'root-link-ok')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    expect(result.stdout).toContain('node_modules do host ja presente (node_modules:')
+    expect(result.stderr).not.toContain('sem link(s) de workspace')
+    expect(existsSync(join(work, 'node_modules', 'sentinela.json'))).toBe(true)
+    expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(false)
+    expect(stubCalls()).not.toContain('docker cp')
   })
 })

@@ -12,6 +12,7 @@ import type { ClarificationCheckpointStore, ClarificationResumeInput } from './C
 import type { SetupGateSubReason } from '../setup/SetupGateRecovery.js'
 import type { ResumeRejectionNotifier } from './ResumeTerminalGuard.js'
 import { deriveResumeRejection } from './ResumeTerminalGuard.js'
+import { classifyMotorErrorDetail } from '../queue/ErrorTaxonomy.js'
 
 export type TaskLifecycleStatus = DerivedTaskStatus
 export type AnalysisClaimResult = boolean | 'capacity_waiting'
@@ -490,11 +491,26 @@ export class TaskCoordinator {
       // a falha precisa virar bloqueio persistente — status derivado `blocked`
       // (estação Atenção) em vez de voltar silenciosamente para `planned`.
       // Tentativas anteriores seguem para o retry do broker sem bloqueio.
+      //
+      // Incidente block 3650 (macro-marketingglobal-3, 04/12): o reboot do
+      // host derrubou Console/Gateway e `Console HTTP 503: ... Gateway
+      // connection closed` no create_session consumiu as 3 tentativas do
+      // broker (o defer de capacidade falhou porque o MySQL também estava
+      // subindo) — a "tentativa final" bloqueou a tarefa por um erro que não
+      // é do trabalho. A taxonomia ("bloqueio é exceção", ErrorTaxonomy de
+      // 30/10) também vale aqui: erros `infra`/`capacity` nunca geram bloqueio
+      // analysis_failed nem passam pela governança de falha de modelo (que
+      // poderia resfriar modelos saudáveis); o adiamento com backoff é do
+      // QueueConsumer, que classifica o MESMO erro antes de qualquer DLQ.
+      const errorKind = classifyMotorErrorDetail(error).kind
       const finalAttempt = analysisAttempt >= this.maxAnalysisAttempts
-      const governedTerminal = finalAttempt
+      const governedTerminal = finalAttempt && errorKind === 'work'
         ? await this.handleGovernedFailure(task, executionId, analysisAttempt, errorMessage)
         : false
-      if (finalAttempt && !governedTerminal && this.analysisFailure) {
+      if (finalAttempt && errorKind !== 'work') {
+        await this.log(operationId, sequence++, 'primitive', 'succeeded', message, { primitiveCode: 'block_task_for_analysis_failure', result: { executionId, analysisAttempt, skipped: 'transient_error', errorKind } })
+      }
+      if (finalAttempt && errorKind === 'work' && !governedTerminal && this.analysisFailure) {
         try {
           // Config do motor ausente é um bloqueio de setup, não falha de análise.
           const blockReason = errorMessage.includes('projeto_motor_config ausente') ? MOTOR_CONFIG_MISSING_BLOCK_REASON : undefined
@@ -506,7 +522,7 @@ export class TaskCoordinator {
           await this.log(operationId, sequence++, 'primitive', 'failed', message, { primitiveCode: 'block_task_for_analysis_failure', reasonCode: 'block_persistence_failed', result: { error: blockErrorMessage } })
         }
       }
-      await this.recordEvent(task.taskId, 'analysis_failed', { executionId, attempt: analysisAttempt, final: finalAttempt, error: errorMessage.slice(0, 1800) })
+      await this.recordEvent(task.taskId, 'analysis_failed', { executionId, attempt: analysisAttempt, final: finalAttempt, errorKind, error: errorMessage.slice(0, 1800) })
 
       await this.log(operationId, sequence++, 'failed', 'failed', message, { result: { executionId, analysisAttempt, error: errorMessage }, reasonCode: 'analyst_failed' })
       await this.emit('ANALYSIS_FAILED', message, {

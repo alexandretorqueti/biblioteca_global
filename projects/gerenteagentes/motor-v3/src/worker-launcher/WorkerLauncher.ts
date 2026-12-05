@@ -11,6 +11,7 @@
 import type { PrimitiveContext } from '../primitives/types.js'
 import { createSession, sendMessage, waitForCompletion, parseReply, verifyGit, runBuild } from '../primitives/index.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
+import type { FeatureFixExhaustedHook } from '../features/feature-fix-exhausted.js'
 import type { LoopAbortSignal } from '../execution/ReadLoopGuard.js'
 import { buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
 import { execFile } from 'node:child_process'
@@ -44,6 +45,17 @@ export interface WorkerLauncherConfig {
   sandboxRoot: string // Raiz de worktrees montada (opção a)
   /** Roteia a decisão terminal H6/H7 pelo catálogo quando fornecido. */
   governedFailureHandler?: GovernedFailureHandler
+  /**
+   * GF14 §8.1.5 (task-p2-1173, subtarefa 4): hook isolado e opcional chamado no
+   * ponto canônico de `worker_exhausted`, APÓS o roteamento governado existente.
+   * Default no-op (ausente = nunca chamado; comportamento byte a byte com o
+   * atual). A implementação real (`createFeatureFixExhaustedHook`, injetada pelo
+   * start.ts com pool) emite `feature_fix_exhausted` para tarefas de correção da
+   * funcionalidade (prefixos syncfix- e deployfix-). O launcher envolve a chamada em
+   * try/catch com eco `feature_fix_exhausted_hook_failed`: NUNCA altera o
+   * resultado de falha do worker nem o fluxo governado vigente.
+   */
+  onFeatureFixExhausted?: FeatureFixExhaustedHook
   /** Guardrail anti-releitura (ReadLoopGuard) — presente no launcher de DEV. */
   loopGuards?: LoopGuardHooks
 }
@@ -112,6 +124,7 @@ export class WorkerLauncher {
       maxNoAnswerNudges: config.maxNoAnswerNudges ?? 2,
       sandboxRoot: config.sandboxRoot ?? '/data/workspace/agentes/motor-v3/worktrees',
       governedFailureHandler: config.governedFailureHandler,
+      onFeatureFixExhausted: config.onFeatureFixExhausted,
       loopGuards: config.loopGuards,
     }
   }
@@ -664,30 +677,47 @@ export class WorkerLauncher {
     wrongCheckoutDiagnostic?: WrongCheckoutDiagnostic,
   ): Promise<void> {
     const handler = this.config.governedFailureHandler
-    if (!handler) return
+    if (handler) {
+      try {
+        await handler.handleFailure('worker_exhausted', {
+          taskId: context.taskId,
+          subtaskId: context.subtaskId ?? null,
+          executionId: context.executionId,
+          generation: context.generation,
+          repoPath: context.repoPath,
+          model: context.model,
+          metadata: {
+            attempts,
+            maxAttempts,
+            phase: attempts > 1 ? 'rework' : 'worker',
+            wrongCheckout: wrongCheckoutDiagnostic,
+          },
+        }, {
+          code: wrongCheckoutDiagnostic?.kind === 'main_repo_related_changes' ? 'INVALID_DELIVERY_WRONG_CHECKOUT' : 'WORKER_EXHAUSTED',
+          message: errorMessage,
+          actionResult: JSON.stringify({ attempts, maxAttempts, wrongCheckout: wrongCheckoutDiagnostic }),
+        })
+      } catch (error) {
+        // O roteamento governado é best-effort; o resultado de falha do worker
+        // continua sendo devolvido ao consumidor para preservar a paridade.
+        context.logger?.warn('Falha ao rotear esgotamento do worker pelo catálogo', {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
+
+    // GF14 §8.1.5 — hook 100% isolado: roda depois do roteamento governado,
+    // nunca lança, nunca altera o resultado de falha do worker. Sem injeção
+    // (default) nenhum custo além da checagem de presença.
+    const hook = this.config.onFeatureFixExhausted
+    if (!hook) return
     try {
-      await handler.handleFailure('worker_exhausted', {
+      await hook({ context, errorMessage })
+    } catch (error) {
+      context.logger?.warn('feature_fix_exhausted_hook_failed', {
         taskId: context.taskId,
         subtaskId: context.subtaskId ?? null,
         executionId: context.executionId,
-        generation: context.generation,
-        repoPath: context.repoPath,
-        model: context.model,
-        metadata: {
-          attempts,
-          maxAttempts,
-          phase: attempts > 1 ? 'rework' : 'worker',
-          wrongCheckout: wrongCheckoutDiagnostic,
-        },
-      }, {
-        code: wrongCheckoutDiagnostic?.kind === 'main_repo_related_changes' ? 'INVALID_DELIVERY_WRONG_CHECKOUT' : 'WORKER_EXHAUSTED',
-        message: errorMessage,
-        actionResult: JSON.stringify({ attempts, maxAttempts, wrongCheckout: wrongCheckoutDiagnostic }),
-      })
-    } catch (error) {
-      // O roteamento governado é best-effort; o resultado de falha do worker
-      // continua sendo devolvido ao consumidor para preservar a paridade.
-      context.logger?.warn('Falha ao rotear esgotamento do worker pelo catálogo', {
         error: error instanceof Error ? error.message : String(error),
       })
     }

@@ -1,0 +1,14 @@
+{
+  "name": "@biblioteca-global/storage",
+  "version": "0.0.0",
+  "private": true,
+  "type": "commonjs",
+  "description": "Object storage S3-compatível com versionamento imutável peca/rev_N (macro #11, subtarefa 5) — drivers minIO/S3 e fallback local, mesma interface",
+  "main": "src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

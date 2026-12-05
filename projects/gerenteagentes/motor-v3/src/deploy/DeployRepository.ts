@@ -12,6 +12,7 @@ import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
 import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
 import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { resolveBaseHeadForDeploy } from '../features/feature-sync-exec.js'
+import { emitFeatureEvent, type FeatureEventDeps, type FeatureEventQueryable } from '../features/feature-event-emitter.js'
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
 import {
   classificarFalhaDeployBloco,
@@ -81,6 +82,9 @@ export interface DeployBatch {
  */
 export interface BatchProjectForFeatureSync {
   projectSlug: string
+  /** GF14 (§8.1.2): projeto do batch — o happy path do autofix recebe o id
+   * explícito; o fallback da primitiva (slug) só cobre resolução ausente. */
+  projetoId: number
   repoPath: string
   repoPathHost: string | null
   projectLayout: 'monorepo' | 'standalone'
@@ -148,6 +152,17 @@ export interface DeployRepositoryBlockDeps {
   flagResolver?: (key: string) => Promise<boolean>
   /** HEAD da base por (repoPath, baseBranch); default: git best-effort via `resolveBaseHeadForDeploy`. */
   baseHeadResolver?: (repoPath: string, baseBranch: string) => Promise<string | null>
+  /**
+   * GF13 (subtarefa 4): emissor do evento de catálogo §8.3 no ponto pós-commit
+   * de `completeBatch` (default: `emitFeatureEvent`). Injetável para teste sem
+   * catálogo real; o wiring jamais altera o retorno/efeito do deploy.
+   */
+  featureEventEmitter?: typeof emitFeatureEvent
+  /**
+   * GF13 (subtarefa 4): deps extras do emissor (flagResolver/loader/executor de
+   * teste). `pool` é sempre preenchido pelo repositório — não substituível.
+   */
+  featureEventDeps?: Omit<FeatureEventDeps, 'pool'>
 }
 
 /**
@@ -158,11 +173,15 @@ export class DeployRepository {
   private readonly realtime: RealtimeMutationBoundary
   private readonly flagResolver: (key: string) => Promise<boolean>
   private readonly baseHeadResolver: (repoPath: string, baseBranch: string) => Promise<string | null>
+  private readonly featureEventEmitter: typeof emitFeatureEvent
+  private readonly featureEventDeps: Omit<FeatureEventDeps, 'pool'>
 
   constructor(private readonly pool: Pool, private readonly worktreeRoot: string, deps: DeployRepositoryBlockDeps = {}) {
     this.realtime = new RealtimeMutationBoundary(pool)
     this.flagResolver = deps.flagResolver ?? createGovernanceFlagResolver(pool)
     this.baseHeadResolver = deps.baseHeadResolver ?? ((repoPath, baseBranch) => resolveBaseHeadForDeploy(repoPath, baseBranch))
+    this.featureEventEmitter = deps.featureEventEmitter ?? emitFeatureEvent
+    this.featureEventDeps = deps.featureEventDeps ?? {}
   }
 
   /**
@@ -1600,8 +1619,9 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     const [rows] = await this.pool.query<Array<RowDataPacket & {
       project_slug: string | null; repo_path: string | null
       repo_path_host: string | null; project_layout: string | null
+      projeto_id: number | string | null
     }>>(
-      `SELECT pc.slug AS project_slug,dr.repo_path,pmc.repo_path_host,pmc.project_layout
+      `SELECT pc.slug AS project_slug,t.projeto_id,dr.repo_path,pmc.repo_path_host,pmc.project_layout
          FROM deploy_requests dr
          INNER JOIN tarefas t ON t.id=dr.tarefa_id
          INNER JOIN projetos_captados pc ON pc.id=t.projeto_id
@@ -1610,8 +1630,10 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         ORDER BY dr.id DESC LIMIT 1`, [batchId])
     const row = rows[0]
     if (!row?.project_slug || !row.repo_path) return null
+    const projetoId = Number(row.projeto_id)
     return {
       projectSlug: String(row.project_slug),
+      projetoId: Number.isSafeInteger(projetoId) && projetoId > 0 ? projetoId : 0,
       repoPath: String(row.repo_path),
       repoPathHost: row.repo_path_host ? String(row.repo_path_host) : null,
       projectLayout: row.project_layout === 'standalone' ? 'standalone' : 'monorepo',
@@ -1793,6 +1815,47 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           fixTaskExternalId: blockFailure.fixTaskExternalId,
           requestsReenfileirados: blockFailure.requestsReenfileirados,
         }))
+        // GF13 (subtarefa 4) — §8.3/§9: envelope do evento de catálogo NO ponto
+        // preparado, estritamente pós-commit (o eco acima já atesta o commit;
+        // rollback/early-return jamais chegam aqui). O emitter NÃO altera os
+        // efeitos diretos da GF12: revogação, bloqueio, tarefa de correção e
+        // reenfileiramento permanecem byte a byte; com a flag do evento ligada,
+        // as reações (§8.3) usam as primitivas idempotentes da T2 — revogação
+        // condicionada (0 rows), dedup por `external_id` da tarefa
+        // `deployfix-<batchId>` e âncora de chat
+        // `markerAlertaFalhaDeployBloco` — portanto nenhuma duplicação.
+        // `feature_fix_exhausted` NÃO tem emissor aqui (seed-only §8.3/§9): o
+        // ponto de esgotamento de orçamento é decisão das GF14/GF15.
+        try {
+          await this.featureEventEmitter({
+            eventCode: blockFailure.blockReason,
+            funcionalidadeId: blockFailure.funcionalidadeId,
+            batchId,
+            classe: blockFailure.classe,
+            projetoId: Number(requests[0]?.projeto_id ?? 0) || null,
+            tarefaIds: requests.map(row => Number(row.task_id)),
+            databaseTaskId: Number(requests[0]?.task_id ?? 0) || null,
+            diagnostico: reason ?? 'Falha no deploy',
+            correlationId: source.correlationId ?? source.messageId,
+            causationId: source.messageId,
+            metadata: {
+              blockId: blockFailure.blockId,
+              fixTaskExternalId: blockFailure.fixTaskExternalId,
+              requestsReenfileirados: blockFailure.requestsReenfileirados,
+              contexto: 'gf12-complete-batch',
+            },
+            deps: { pool: this.pool as unknown as FeatureEventQueryable, ...this.featureEventDeps },
+          })
+        } catch (error) {
+          // Duplo cinto de segurança: o contrato do emitter é nunca lançar, mas
+          // um defeito imprevisto jamais pode derrubar/alterar a conclusão do
+          // deploy (taskIds já commitados precisam ser retornados).
+          console.error(JSON.stringify({
+            event: 'feature_event_emit_failed', batchId,
+            funcionalidadeId: blockFailure.funcionalidadeId,
+            error: error instanceof Error ? error.message : String(error),
+          }))
+        }
       }
       return requests.map(row => String(row.external_id ?? row.task_id))
     } catch (error) { await connection.rollback(); throw error } finally { connection.release() }

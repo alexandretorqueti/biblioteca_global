@@ -44,7 +44,7 @@ import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentP
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
-import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings } from './execution/index.js'
+import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings } from './execution/index.js'
 import { WorkerLauncher } from './worker-launcher/WorkerLauncher.js'
 import { ReadLoopGuardRegistry } from './execution/ReadLoopGuard.js'
 import { getDeployDiagnostics } from './deploy/DeployDiagnostics.js'
@@ -60,6 +60,9 @@ import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandl
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
+import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
+import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
+import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
@@ -124,6 +127,7 @@ let developmentSessionRecovery: DevelopmentSessionRecoveryReconciler | null = nu
 let taskAdjustmentConsumer: TaskAdjustmentConsumer | null = null
 let postDeployVerifier: PostDeployVerifier | null = null
 let orphanCapacityQueueReconciler: OrphanCapacityQueueReconciler | null = null
+let orphanWorkWakeReconciler: OrphanWorkWakeReconciler | null = null
 let activeExecutionSweeper: ActiveExecutionSweeper | null = null
 let projectGenerationWorker: ProjectGenerationWorker | null = null
 let generationClaimReconciler: GenerationClaimReconciler | null = null
@@ -131,6 +135,12 @@ let generationClaimReconciler: GenerationClaimReconciler | null = null
 // janela de crash entre deploy confirmado e varredura completa (reexecuta
 // `em_andamento` com last_synced_base_sha != HEAD da base sob claim próprio).
 let featureSyncReconciler: FeatureSyncReconciler | null = null
+// task-p2-1176 (GF17, subtarefa 5): reconciliador boot+ciclo do ambiente de
+// testes. Cobre carencia pos-conclusao (grace), vencimento do prazo maximo e
+// orfaos de 'subindo'/'derrubando' (motor morreu no meio da operacao remota).
+// Derrubada/reconciliacao passam exclusivamente pelo AmbienteTesteService
+// (subtarefa 4) — nenhum docker direto, blue/green de producao intocado.
+let ambienteTesteReconciler: AmbienteTesteReconciler | null = null
 let readLoopGuards: ReadLoopGuardRegistry | null = null
 let queueLeadership: QueueLeadership | null = null
 
@@ -699,6 +709,11 @@ async function start() {
         handoffSessionOnTimeout: true,
         sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
         governedFailureHandler,
+        // GF14 §8.1.5: worker_exhausted em tarefa de correção (syncfix-*/
+        // deployfix-*) emite feature_fix_exhausted via catálogo (gate
+        // MOTOR_FEATURES_ENABLED no emissor). Hook isolado: falha vira eco,
+        // nunca altera o resultado do worker.
+        onFeatureFixExhausted: createFeatureFixExhaustedHook({ pool }),
         loopGuards: readLoopGuards ?? undefined,
       }),
       developmentConsole,
@@ -897,6 +912,20 @@ async function start() {
     })
     await orphanCapacityQueueReconciler.reconcile()
     orphanCapacityQueueReconciler.start()
+    // Wake nivelado de tarefas ociosas com trabalho acionável invisíveis à fila
+    // (incidente 2026-12-04 tarde: 1185 pending, sem lease, sem linha waiting —
+    // os reconciliadores existentes só varrem a wait queue). Republica via
+    // TaskExecutionReconciler (mesma função do POST /task/:id/enqueue), com
+    // damping por (tarefa, fase), raiz própria de correlação (regra 1070) e
+    // alerta durável de loop de rejeição. Nunca insere na wait queue.
+    orphanWorkWakeReconciler = new OrphanWorkWakeReconciler(pool, {
+      taskEvents,
+      intervalMs: Number(process.env.MOTOR_ORPHAN_WORK_INTERVAL_MS || 60000),
+      idleMs: Number(process.env.MOTOR_ORPHAN_WORK_IDLE_MS || 600000),
+      dampingMs: Number(process.env.MOTOR_ORPHAN_WORK_DAMPING_MS || 120000),
+    })
+    await orphanWorkWakeReconciler.reconcile()
+    orphanWorkWakeReconciler.start()
     // task-p2-1072 (subtarefa 2): rede de segurança durável do setup_status
     // (regra MEMORY 2026-09-25: reconciliador de órfãos no boot). Varre
     // tarefas setup-* concluídas (task_runtime_facts.terminal_status=
@@ -999,6 +1028,31 @@ async function start() {
       failures: featureSyncBoot.projects.reduce((n, p) => n + (p.failures?.length ?? 0), 0),
     }))
     featureSyncReconciler.start()
+    // GF17 (subtarefa 5): reconciliador do ambiente de testes. A passada única
+    // no boot cobre a instância anterior (operacao remota destacada que ficou
+    // em 'subindo'/'derrubando' sem observador) e materializa carencia/prazo
+    // vencidos; o ciclo periódico cobre quedas futuras. Claim
+    // `project:<slug>:ambiente-teste-reconciler` (lease TTL 30s, release em
+    // finally) e guarda inFlight intra-processo. Com MOTOR_AMBIENTE_TESTE_ENABLED
+    // desligada o ciclo inteiro é no-op estruturado (zero SELECT de entidade,
+    // zero lease, zero SSH). reconcile() nunca lança (barreira coberta por
+    // ambiente-teste-reconciler.test) — o await do boot não derruba o motor.
+    ambienteTesteReconciler = new AmbienteTesteReconciler(pool, {
+      intervalMs: Number(process.env.MOTOR_AMBIENTE_TESTE_RECONCILER_INTERVAL_MS || 300000),
+    })
+    const ambienteTesteBoot = await ambienteTesteReconciler.reconcile()
+    console.log(JSON.stringify({
+      event: 'ambiente_teste_boot_reconcile',
+      enabled: ambienteTesteBoot.enabled,
+      ...(!ambienteTesteBoot.enabled ? { skipped: ambienteTesteBoot.skipped } : {}),
+      environments: ambienteTesteBoot.environments.length,
+      carenciaDefinida: ambienteTesteBoot.environments.filter((e) => e.status === 'carencia_definida').length,
+      prazoMaximoDefinido: ambienteTesteBoot.environments.filter((e) => e.status === 'prazo_maximo_definido').length,
+      teardownsSolicitados: ambienteTesteBoot.environments.filter((e) => e.status === 'teardown_solicitado').length,
+      orfaosReconciliados: ambienteTesteBoot.environments.filter((e) => e.status === 'orfao_reconciliado').length,
+      falhas: ambienteTesteBoot.environments.filter((e) => e.status === 'falha').length,
+    }))
+    ambienteTesteReconciler.start()
     let deployOrphanBatchReconcilerRunning = false
     if (!deployOrphanReconcilerCycle) {
       deployOrphanReconcilerCycle = new DeployOrphanBatchReconcilerCycle(
@@ -1105,6 +1159,14 @@ async function start() {
 
   // 9. Inicia API HTTP (http nativo)
   console.log('[Motor v3] Iniciando API HTTP...')
+
+  // GF17 (subtarefa 4): bridge HTTP para o AmbienteTesteService — a API da
+  // Biblioteca Global (NestJS) não importa motor-v3 (ESM/TS), ela proxia para
+  // cá via motorRequest. Criação preguiçosa: com a flag desligada o serviço
+  // nunca toca o pool além da própria leitura de motor_configuracoes.
+  let ambienteTesteService: AmbienteTesteService | undefined
+  const getAmbienteTesteService = (): AmbienteTesteService =>
+    ambienteTesteService ?? (ambienteTesteService = new AmbienteTesteService(pool))
   
   const http = await import('http')
   
@@ -1730,6 +1792,36 @@ async function start() {
         return
       }
       
+      // ------------------------------------------------------------------
+      // GF17 (subtarefa 4) — /api/motor/funcionalidade/:id/ambiente
+      // POST subir | GET status consolidado (reconcilia) | DELETE derrubar.
+      // Motivos canônicos no corpo; 404 só para funcionalidade inexistente e
+      // "sem ambiente"; demais recusas 400. Flag desligada = 400 flag_desligada
+      // e ZERO I/O em funcionalidades/ssh (gate dentro do serviço).
+      // ------------------------------------------------------------------
+      const ambienteMatch = path.match(/^\/api\/motor\/funcionalidade\/(\d+)\/ambiente$/)
+      if (ambienteMatch && (req.method === 'POST' || req.method === 'GET' || req.method === 'DELETE')) {
+        const ambienteFuncId = Number(ambienteMatch[1])
+        const svc = getAmbienteTesteService()
+        let resultado: { ok: boolean; motivo?: string; detalhe?: string }
+        if (req.method === 'POST') {
+          // body presente é ignorado por ora (motivo do teardown vem no DELETE
+          // futuro via query); drena o stream para não deixar socket pendurado.
+          await new Promise<void>((resolve) => { req.on('data', () => undefined); req.on('end', () => resolve()) })
+          resultado = await svc.subirAmbiente(ambienteFuncId)
+        } else if (req.method === 'GET') {
+          resultado = await svc.statusAmbiente(ambienteFuncId)
+        } else {
+          resultado = await svc.derrubarAmbiente(ambienteFuncId, { motivo: 'usuario' })
+        }
+        const naoEncontrado = resultado.motivo === 'funcionalidade_nao_encontrada' || resultado.motivo === 'sem_ambiente'
+        const status = resultado.ok ? 200 : naoEncontrado ? 404 : 400
+        console.log(`[Motor v3] Ambiente func=${ambienteFuncId} ${req.method} -> ${status}${resultado.ok ? '' : ` ${resultado.motivo}`}`)
+        res.writeHead(status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(resultado))
+        return
+      }
+
       // 404
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'Not found' }))
@@ -1779,11 +1871,13 @@ async function stopDurableServices(): Promise<void> {
   readLoopGuards?.closeAll()
   readLoopGuards = null
   orphanCapacityQueueReconciler?.stop()
+  orphanWorkWakeReconciler?.stop()
   setupCompletionSweeper?.stop()
   activeExecutionSweeper?.stop()
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
   featureSyncReconciler?.stop()
+  ambienteTesteReconciler?.stop()
 }
 
 async function shutdown() {

@@ -1,4 +1,4 @@
-import { Delete, Patch, Put } from '@nestjs/common';
+import { Delete, HttpCode, Patch, Put } from '@nestjs/common';
 import {
   Controller,
   Get,
@@ -147,6 +147,43 @@ export class GerenteAgentesController {
       autorizadoPor:
         body?.autorizadoPor ?? (usuario?.email || usuario?.username) ?? undefined,
     });
+  }
+
+  /**
+   * GF17 (subtarefa 4): ambiente de testes sob demanda da funcionalidade.
+   * Orquestração no motor; a API proxia. POST → 'subindo' (200; url só no GET
+   * após confirmação remota); recusas 400 com motivos canônicos
+   * (flag_desligada, funcionalidade_nao_em_andamento, ambiente_ja_ativo,
+   * limite_ambientes, sem_porta_livre); funcionalidade inexistente → 404.
+   */
+  @Post('funcionalidades/:id/ambiente')
+  @HttpCode(200)
+  @Roles('admin', 'gerente')
+  subirAmbienteFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.subirAmbienteFuncionalidade(projeto, id);
+  }
+
+  /** GET → status consolidado (null = sem ambiente; reconcilia 'subindo'/'derrubando'). */
+  @Get('funcionalidades/:id/ambiente')
+  @Roles('admin', 'gerente')
+  statusAmbienteFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.statusAmbienteFuncionalidade(projeto, id);
+  }
+
+  /** DELETE → derruba sob demanda; sem ambiente → 404 (sem_ambiente). */
+  @Delete('funcionalidades/:id/ambiente')
+  @Roles('admin', 'gerente')
+  derrubarAmbienteFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.derrubarAmbienteFuncionalidade(projeto, id);
   }
 
   // ============================================================================

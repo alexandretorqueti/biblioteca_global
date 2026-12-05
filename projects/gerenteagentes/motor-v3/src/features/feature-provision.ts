@@ -60,6 +60,14 @@ import { withIntegrationLease } from './integration-lease.js'
 /** Chave da flag de features em `motor_configuracoes` (§9 GF13; default desligado). */
 export const MOTOR_FEATURES_ENABLED_FLAG = 'MOTOR_FEATURES_ENABLED'
 
+/**
+ * Chave da flag de autofix em `motor_configuracoes` (§8.3, seed 0117; default
+ * desligado). Governada pelo emitter do catálogo: `feature_sync_conflict` e
+ * `feature_deploy_failed_code` só têm efeito com ela ligada
+ * (`feature-event-emitter.ts`, GF13).
+ */
+export const MOTOR_FEATURES_AUTOFIX_ENABLED_FLAG = 'MOTOR_FEATURES_AUTOFIX_ENABLED'
+
 export interface ProvisionFeatureBranchInput {
   /** `funcionalidades.id` recém-criada/iniciada (entidade é a fonte de verdade). */
   funcionalidadeId: number
