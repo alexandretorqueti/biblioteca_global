@@ -13,16 +13,25 @@
  * - `ORQUESTRADOR_CREDENCIAIS`: porta estrutural para
  *   `CofreService.resolverPonteiro` — a chave é resolvida em tempo de
  *   execução e jamais devolvida por qualquer método do registry.
+ *
+ * Subtarefa 2: o registry é montado via factory para registrar, em tempo de
+ * bootstrap, os ADAPTERS CONCRETOS (rotas específicas de LLM/imagem/vídeo/
+ * áudio) na frente dos protocolos genéricos. A lista de protocolos vive em
+ * `./adapters/concretos`; aqui não há nome, endpoint ou segredo de fornecedor
+ * — adicionar modelo continua sendo apenas INSERT em `provedores_modelos`.
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CofreModule } from "../cofre/cofre.module"
 import { CofreService } from "../cofre/cofre.service"
+import { registrarAdaptersConcretos } from "./adapters/concretos"
 import {
   ORQUESTRADOR_CREDENCIAIS,
   ORQUESTRADOR_REPOSITORIO_RESOLVER,
   ProvedorRegistry,
   criarResolvedorProvedoresPadrao,
+  type ResolvedorDeCredenciais,
+  type ResolvedorRepositorioProvedores,
 } from "./adapters/registry"
 
 @Module({
@@ -37,7 +46,18 @@ import {
       provide: ORQUESTRADOR_CREDENCIAIS,
       useExisting: CofreService,
     },
-    ProvedorRegistry,
+    {
+      provide: ProvedorRegistry,
+      useFactory: (
+        resolvedor: ResolvedorRepositorioProvedores,
+        credenciais: ResolvedorDeCredenciais,
+      ) => {
+        const registry = new ProvedorRegistry(resolvedor, credenciais)
+        registrarAdaptersConcretos(registry)
+        return registry
+      },
+      inject: [ORQUESTRADOR_REPOSITORIO_RESOLVER, ORQUESTRADOR_CREDENCIAIS],
+    },
   ],
   exports: [ProvedorRegistry],
 })
