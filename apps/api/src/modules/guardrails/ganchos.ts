@@ -27,13 +27,17 @@
  *     UC-09 (gasto, limite, previsto, percentual). Gasto ≥ 100% → bloqueio
  *     absoluto (`orcamento_esgotado_bloqueado`), sem saída: a confirmação do
  *     Admin da semana não dribla o esgotamento.
- *  3. Confirmação UC-09: o gancho NUNCA passa `confirmarEstouro=true` ao
- *     serviço (a auditoria de confirmação pertence ao Admin, via endpoint do
- *     modal — subtarefa própria). Quando a semana já tem confirmação
- *     registrada (`orcamentos.confirmacao_admin=1`, ou trilha de
+ *  3. Confirmação UC-09 (subtarefa 5): o gancho só passa `confirmarEstouro=
+ *     true` ao serviço quando a CONFIRMAÇÃO EXPLÍCITA viaje no contexto do
+ *     pedido (Admin na sessão → `POST /geracao/solicitar|revisao` com
+ *     `confirmarEstouro: true`); nesse caso `avaliarGeracao` grava
+ *     `orcamentos.confirmacao_admin=1` + auditoria com o ator da sessão.
+ *     Sem confirmação no pedido, o gancho consulta a confirmação já
+ *     registrada da semana (`orcamentos.confirmacao_admin=1`, ou trilha de
  *     `orcamento_estouro_confirmado` em `audit_log` quando não há linha da
- *     semana — mesmo padrão de deduplicação do t2), o estouro previsto passa
- *     sem reauditar nada.
+ *     semana — mesmo padrão de deduplicação do t2) e passa sem reauditar.
+ *     Esgotado (≥ 100%) nunca passa: bloqueio absoluto, confirmação não
+ *     dribla.
  *
  * Sem Nest aqui: fábricas puras de closure + portas injetadas
  * (`ResolvedorTermosBloqueados`, `OrcamentoSemanalService`,
@@ -343,9 +347,12 @@ export function criarGanchoOrcamentoPreGeracao(
       // O ÚNICO número previsto é o custo estimado já resolvido pelo
       // pipeline no contexto — o gancho não reconsulta providers.
       previstoCentavos: ctx.custoEstimadoCentavos,
-      // O gancho jamais confirma em nome do Admin (UC-09): a confirmação é
-      // escrita pelo fluxo do modal e apenas consultada aqui.
-      confirmarEstouro: false,
+      // UC-09 (t5): a confirmação é do Admin NA SESSÃO — o gancho apenas
+      // transporta o flag explícito do pedido (nunca confirma por conta
+      // própria; ausente = false). Confirmado, `avaliarGeracao` grava
+      // `confirmacao_admin` + auditoria com o ator informado.
+      confirmarEstouro: ctx.confirmarEstouro === true,
+      ator: ctx.confirmarEstouroAtor,
     })
     if (avaliacao.decisao !== "bloqueado") return undefined
 

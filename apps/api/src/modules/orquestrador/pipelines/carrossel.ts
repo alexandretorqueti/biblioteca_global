@@ -118,6 +118,13 @@ export interface IniciarCarrosselArgs {
   totalTelas?: number
   /** Linha de imagem preferida (default do agente na fachada, t8). */
   provedorPreferido?: number | null
+  /**
+   * Confirmação UC-09 (subtarefa 5): mesmo contrato da arte — libera o
+   * estouro previsto no gancho com auditoria do ator e viaja nos jobs.
+   */
+  confirmarEstouro?: boolean
+  /** Usuário da sessão que confirmou (ator da auditoria). */
+  confirmarEstouroAtor?: string
 }
 
 export interface ResultadoInicioCarrossel {
@@ -247,6 +254,8 @@ export class PipelineCarrossel {
           canal,
           campanha,
           especificacao,
+          confirmarEstouro: args.confirmarEstouro === true,
+          confirmarEstouroAtor: args.confirmarEstouroAtor,
         } satisfies ContextoGanchoPreGeracaoArte)
       } catch (erro) {
         if (erro instanceof ErroPreGeracaoArte) throw erro
@@ -324,6 +333,11 @@ export class PipelineCarrossel {
           entrada: {
             ...this.montarEntrada(brief, linha, especificacao, promptTela),
             [CHAVE_META_PIPELINE]: meta,
+            // UC-09 (t5): confirmação registrada em cada job da tela — mesmo
+            // contrato da arte (ausente = não confirmado).
+            ...(args.confirmarEstouro === true
+              ? { guardrails: { confirmarEstouro: true } }
+              : {}),
           } as NonNullable<Parameters<EnfileiradorService["enfileirarJob"]>[1]["entrada"]>,
         })
         jobIds.push(enfileirado.job.id)
