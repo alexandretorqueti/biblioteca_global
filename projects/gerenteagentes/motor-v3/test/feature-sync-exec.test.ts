@@ -12,11 +12,15 @@
  * 3. falha injetada após o merge, antes de commit/UPDATE → worktree removida,
  *    `git status` limpo, nenhum UPDATE; reexecução refaz o merge sem duplicar;
  * 4. reexecução após sucesso → zero operações git por feature e zero UPDATE
- *    (planFeatureSync filtra sincronizadas);
+ *    (planFeatureSync filtra sincronizadas com sync_state='ok');
  * 5. flag `MOTOR_FEATURES_ENABLED` desligada → nenhum git/SELECT de
  *    entidade/lease (deps espiãs);
- * 6. isolamento: features `concluida`/`conflict`/já-sincronizadas não são
- *    tocadas; lease ocupado em uma feature não interrompe as demais.
+ * 6. isolamento: features `concluida`/já-sincronizadas não são tocadas; lease
+ *    ocupado em uma feature não interrompe as demais;
+ * 7. GF14 (§8.1.4) fechamento level-triggered: conflito → resolução mergeada
+ *    na feat por fora → varredura seguinte reconcilia conflict→ok + sha sem
+ *    merge commit duplicado; conflito persistente re-detectado é idempotente
+ *    (só `sync_state='conflict'` gravado; sha/feat intocados).
  */
 import { execFile } from 'node:child_process'
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
@@ -200,6 +204,28 @@ async function originFeatSha(env: GitEnv, slug: string): Promise<string> {
 
 async function statusPorcelain(cwd: string): Promise<string> {
   return git(['status', '--porcelain'], cwd)
+}
+
+/**
+ * Simula a resolução do conflito "por fora" (tarefa de correção da GF14 ou
+ * humano): worktree em `feat/<slug>`, merge da base, resolução manual do
+ * arquivo em conflito e push — exatamente o estado que a próxima passagem da
+ * varredura deve encontrar.
+ */
+async function resolveConflictOnFeat(env: GitEnv, slug: string, baseSha: string, resolvedContent: string): Promise<string> {
+  const branch = `feat/${slug}`
+  const wt = join(env.root, `wt-resolve-${slug}`)
+  await git(['worktree', 'add', '--quiet', wt, branch], env.repo)
+  await git(['config', 'user.email', 'test@example.invalid'], wt)
+  await git(['config', 'user.name', 'Motor v3 test'], wt)
+  await git(['merge', '--no-ff', '--no-commit', baseSha], wt).catch(() => undefined) // conflito esperado
+  await writeFile(join(wt, 'shared.txt'), resolvedContent)
+  await git(['add', 'shared.txt'], wt)
+  await git(['commit', '--no-edit'], wt)
+  await git(['push', '--quiet', 'origin', branch], wt)
+  const tip = await git(['rev-parse', 'HEAD'], wt)
+  await git(['worktree', 'remove', '--force', wt], env.repo)
+  return tip
 }
 
 // ---------------------------------------------------------------------------
@@ -405,19 +431,22 @@ describe('runFeatureSyncSweep (GF8 executor)', () => {
     expect(novas.some(call => call.sql.startsWith('UPDATE funcionalidades'))).toBe(false)
   }, 120_000)
 
-  it('filtro sempre via planFeatureSync: concluída/conflict/já-sincronizadas não são tocadas; só a pendente mergeia', async () => {
+  it('filtro sempre via planFeatureSync: concluida/ja-sincronizadas nao sao tocadas; pendente mergeia; conflict re-entra (retry GF14 §8.1.4)', async () => {
     const env = await createEnv()
     const featTip = await addFeature(env, 'pendente', { 'feat.txt': 'x\n' })
     await addFeature(env, 'sincronizada', { 'ok.txt': 'y\n' })
+    // add/add em base-novo.txt: o retry deste conflito vai conflitar de novo
+    await addFeature(env, 'em-conflito', { 'base-novo.txt': 'lado-11\n' })
     const newBase = await advanceBase(env, 'base-novo.txt', 'deploy\n')
     const sincronizadaSha = await originFeatSha(env, 'sincronizada')
 
+    const emConflito = makeFuncionalidade({ id: 11, slug: 'em-conflito', last_synced_base_sha: env.baseTip, sync_state: 'conflict' })
     const db = createFakeDb({
       flag: '1',
       funcionalidades: [
         makeFuncionalidade({ id: 10, slug: 'pendente', last_synced_base_sha: env.baseTip }),
-        makeFuncionalidade({ id: 11, slug: 'em-conflito', last_synced_base_sha: env.baseTip, sync_state: 'conflict' }),
-        // já sincronizada com o HEAD atual da base: fora do plano (sha == baseHead)
+        emConflito,
+        // já sincronizada com o HEAD atual da base: fora do plano (sha == baseHead, ok)
         makeFuncionalidade({ id: 12, slug: 'sincronizada', last_synced_base_sha: newBase }),
         makeFuncionalidade({ id: 13, slug: 'concluida-antiga', last_synced_base_sha: env.baseTip, status: 'concluida' }),
         // outro projeto: fora da varredura deste project_slug
@@ -429,21 +458,134 @@ describe('runFeatureSyncSweep (GF8 executor)', () => {
       projectSlug: PROJECT, repoPath: env.repo,
     }, sweepDeps()))
 
-    expect(result.planned).toBe(1)
+    // retry GF14 §8.1.4: a feature em conflito re-entra no plano junto da pendente
+    expect(result.planned).toBe(2)
     expect(result.synced).toHaveLength(1)
     expect(result.synced[0].slug).toBe('pendente')
     expect(result.synced[0].featShaAnterior).toBe(featTip)
     expect(result.synced[0].baseSha).toBe(newBase)
+    expect(result.conflicts).toHaveLength(1)
+    expect(result.conflicts[0]).toMatchObject({ funcionalidadeId: 11, slug: 'em-conflito', baseSha: newBase })
+    expect(result.failures).toHaveLength(0)
     expect(sincronizadaSha).not.toBe('')
 
-    // lease/UPDATE exclusivamente para a feature pendente
+    // lease/UPDATE apenas para pendente + retry do conflito (nunca 12/13/14)
     const leaseKeys = [...new Set(db.calls
       .filter(call => call.sql.startsWith('INSERT INTO motor_queue_leadership'))
       .map(call => String(call.params[0])))]
-    expect(leaseKeys).toEqual([`project:${PROJECT}:integration:pendente`])
+    expect(leaseKeys).toEqual([
+      `project:${PROJECT}:integration:pendente`,
+      `project:${PROJECT}:integration:em-conflito`,
+    ])
     const updates = db.calls.filter(call => call.sql.startsWith('UPDATE funcionalidades'))
-    expect(updates).toHaveLength(1)
+    expect(updates).toHaveLength(2)
     expect(updates[0].params).toEqual([newBase, 'ok', 10])
+    expect(updates[1].params).toEqual(['conflict', 11])
+    // o retry do conflito não avançou o sha da entidade
+    expect(emConflito.last_synced_base_sha).toBe(env.baseTip)
+    expect(emConflito.sync_state).toBe('conflict')
+  }, 120_000)
+
+  it('GF14 §8.1.4 e2e: conflito → resolucao mergeada na feat por fora → varredura seguinte fecha o ciclo (reconciled=true, zero merge duplicado)', async () => {
+    const env = await createEnv()
+    const featTip = await addFeature(env, 'piloto', { 'shared.txt': 'lado-feat\n' })
+    const newBase = await advanceBase(env, 'shared.txt', 'lado-base\n')
+    const entidade = makeFuncionalidade({ last_synced_base_sha: env.baseTip })
+    const db = createFakeDb({ flag: '1', funcionalidades: [entidade] })
+
+    // 1ª passagem: conflito → sync_state='conflict', sha intacto
+    const primeira = expectEnabled(await runFeatureSyncSweep(db as unknown as never, {
+      projectSlug: PROJECT, repoPath: env.repo,
+    }, sweepDeps()))
+    expect(primeira.conflicts).toHaveLength(1)
+    expect(entidade.sync_state).toBe('conflict')
+    expect(entidade.last_synced_base_sha).toBe(env.baseTip)
+
+    // Resolução por fora (tarefa de correção GF14): merge da base na feat,
+    // conflito resolvido manualmente, push.
+    const resolvedTip = await resolveConflictOnFeat(env, 'piloto', newBase, 'resolvido\n')
+    const callsAfterPrimeira = db.calls.length
+
+    // 2ª passagem (mesmo baseHead): retry do plano fecha o ciclo via ramo
+    // crash-safe — reconciled=true, sem nenhum comando git de escrita novo.
+    const gitCalls: Array<string[]> = []
+    const runGitSpy = async (args: string[], cwd: string): Promise<string> => {
+      gitCalls.push(args)
+      return git(args, cwd)
+    }
+    const segunda = expectEnabled(await runFeatureSyncSweep(db as unknown as never, {
+      projectSlug: PROJECT, repoPath: env.repo,
+    }, { ...sweepDeps(), runGit: runGitSpy }))
+
+    expect(segunda.planned).toBe(1)
+    expect(segunda.synced).toHaveLength(1)
+    expect(segunda.conflicts).toHaveLength(0)
+    expect(segunda.failures).toHaveLength(0)
+    expect(segunda.synced[0]).toMatchObject({
+      slug: 'piloto', baseSha: newBase, featShaAnterior: resolvedTip, mergeSha: resolvedTip, reconciled: true,
+    })
+
+    // entidade fechada: ok + sha da base; nenhum outro write na 2ª passagem
+    expect(entidade.sync_state).toBe('ok')
+    expect(entidade.last_synced_base_sha).toBe(newBase)
+    const updatesSegunda = db.calls.slice(callsAfterPrimeira).filter(call => call.sql.startsWith('UPDATE funcionalidades'))
+    expect(updatesSegunda).toHaveLength(1)
+    expect(updatesSegunda[0].sql).toContain('last_synced_base_sha')
+    expect(updatesSegunda[0].params).toEqual([newBase, 'ok', 1])
+
+    // feat no remoto é exatamente a resolução: a varredura não criou merge commit
+    expect(await originFeatSha(env, 'piloto')).toBe(resolvedTip)
+    // exatamente UM merge commit desde o tip pré-conflito (o da resolução)
+    expect(await git(['rev-list', '--count', '--merges', `${featTip}..${resolvedTip}`], env.repo)).toBe('1')
+    // zero operações de escrita git na 2ª passagem (sem merge/commit/push/worktree)
+    expect(gitCalls.filter(args => ['merge', 'commit', 'push', 'worktree'].includes(args[0]))).toHaveLength(0)
+    expect(await statusPorcelain(env.repo)).toBe('')
+  }, 120_000)
+
+  it('GF14 §8.1.4 e2e: conflito persistente re-detectado nao corrompe estado (retry idempotente, mesmo baseSha)', async () => {
+    const env = await createEnv()
+    const featTip = await addFeature(env, 'piloto', { 'shared.txt': 'lado-feat\n' })
+    const newBase = await advanceBase(env, 'shared.txt', 'lado-base\n')
+    const entidade = makeFuncionalidade({ last_synced_base_sha: env.baseTip })
+    const db = createFakeDb({ flag: '1', funcionalidades: [entidade] })
+    const onConflict = vi.fn()
+
+    const primeira = expectEnabled(await runFeatureSyncSweep(db as unknown as never, {
+      projectSlug: PROJECT, repoPath: env.repo,
+    }, { ...sweepDeps(), onConflict }))
+    expect(primeira.conflicts).toHaveLength(1)
+    const writesPrimeira = db.calls.filter(call => call.sql.startsWith('UPDATE funcionalidades')).length
+
+    // 2ª passagem sem resolução (mesmo baseHead): re-entra (retry), re-conflita
+    const segunda = expectEnabled(await runFeatureSyncSweep(db as unknown as never, {
+      projectSlug: PROJECT, repoPath: env.repo,
+    }, { ...sweepDeps(), onConflict }))
+
+    expect(segunda.planned).toBe(1)
+    expect(segunda.conflicts).toHaveLength(1)
+    expect(segunda.synced).toHaveLength(0)
+    expect(segunda.failures).toHaveLength(0)
+    expect(segunda.conflicts[0]).toMatchObject({ funcionalidadeId: 1, slug: 'piloto', baseSha: newBase, featSha: featTip })
+    expect(segunda.conflicts[0].arquivos).toContain('shared.txt')
+    // callback re-disparado (a deduplicação de alerta/chat é a jusante, GF8/GF14)
+    expect(onConflict).toHaveBeenCalledTimes(2)
+
+    // estado não corrompido: sync_state permanece 'conflict', sha intocado
+    expect(entidade.sync_state).toBe('conflict')
+    expect(entidade.last_synced_base_sha).toBe(env.baseTip)
+
+    // gravações idempotentes: apenas `UPDATE funcionalidades SET sync_state`
+    // (mesmo valor) em cada passagem — nunca o sha
+    const updates = db.calls.filter(call => call.sql.startsWith('UPDATE funcionalidades'))
+    expect(updates).toHaveLength(writesPrimeira + 1)
+    expect(updates.every(call => call.sql.startsWith('UPDATE funcionalidades SET sync_state'))).toBe(true)
+    expect(updates.at(-1)?.params).toEqual(['conflict', 1])
+
+    // feat intacta (abort limpo, nenhum merge commit na ref local ou remota)
+    expect(await git(['rev-parse', 'feat/piloto'], env.repo)).toBe(featTip)
+    expect(await originFeatSha(env, 'piloto')).toBe(featTip)
+    expect(await statusPorcelain(env.repo)).toBe('')
+    expect((await git(['worktree', 'list'], env.repo)).trim().split('\n')).toHaveLength(1)
   }, 120_000)
 
   it('isolamento sequencial: lease ocupado em uma feature falha limpo (lease_indisponivel) e as demais continuam', async () => {
