@@ -1054,6 +1054,25 @@ const configBase: GeradorSistemaConfig = {
         },
       ],
     },
+
+    // ========================================================================
+    // GRUPO: Manual — descrição de cada tela e como usá-la. Tela custom
+    // (mesmo padrão de documentacao/taqui): componentId resolve no registry
+    // de telas custom do front (projects/marketingglobal/screens/registry.ts).
+    // ========================================================================
+    {
+      id: "manual",
+      label: "Manual",
+      items: [
+        {
+          id: "manual",
+          label: "Manual",
+          path: "manual",
+          icon: "menu_book",
+          screen: { kind: "custom", componentId: "marketingglobal-manual" },
+        },
+      ],
+    },
   ],
 }
 
