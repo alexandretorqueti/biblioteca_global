@@ -8,8 +8,10 @@
  * necessária para registrar novas telas deste projeto.
  */
 import ManualScreen, { componentId as manualId } from "./ManualScreen"
+import ProducaoScreen, { componentId as producaoId } from "./ProducaoScreen"
 
 /** Telas customizadas do marketingglobal, indexadas pelo componentId. */
 export const customScreens = {
   [manualId]: ManualScreen,
+  [producaoId]: ProducaoScreen,
 }

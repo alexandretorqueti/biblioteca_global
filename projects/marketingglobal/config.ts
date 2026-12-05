@@ -359,6 +359,13 @@ const configBase: GeradorSistemaConfig = {
       label: "Produção",
       items: [
         {
+          id: "kanban",
+          label: "Kanban",
+          path: "producao",
+          icon: "viewlist",
+          screen: { kind: "custom", componentId: "marketingglobal-producao" },
+        },
+        {
           id: "jobs",
           label: "Jobs",
           path: "jobs",
