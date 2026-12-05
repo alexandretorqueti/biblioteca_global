@@ -82,6 +82,9 @@ export interface DeployBatch {
  */
 export interface BatchProjectForFeatureSync {
   projectSlug: string
+  /** GF14 (§8.1.2): projeto do batch — o happy path do autofix recebe o id
+   * explícito; o fallback da primitiva (slug) só cobre resolução ausente. */
+  projetoId: number
   repoPath: string
   repoPathHost: string | null
   projectLayout: 'monorepo' | 'standalone'
@@ -1616,8 +1619,9 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     const [rows] = await this.pool.query<Array<RowDataPacket & {
       project_slug: string | null; repo_path: string | null
       repo_path_host: string | null; project_layout: string | null
+      projeto_id: number | string | null
     }>>(
-      `SELECT pc.slug AS project_slug,dr.repo_path,pmc.repo_path_host,pmc.project_layout
+      `SELECT pc.slug AS project_slug,t.projeto_id,dr.repo_path,pmc.repo_path_host,pmc.project_layout
          FROM deploy_requests dr
          INNER JOIN tarefas t ON t.id=dr.tarefa_id
          INNER JOIN projetos_captados pc ON pc.id=t.projeto_id
@@ -1626,8 +1630,10 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         ORDER BY dr.id DESC LIMIT 1`, [batchId])
     const row = rows[0]
     if (!row?.project_slug || !row.repo_path) return null
+    const projetoId = Number(row.projeto_id)
     return {
       projectSlug: String(row.project_slug),
+      projetoId: Number.isSafeInteger(projetoId) && projetoId > 0 ? projetoId : 0,
       repoPath: String(row.repo_path),
       repoPathHost: row.repo_path_host ? String(row.repo_path_host) : null,
       projectLayout: row.project_layout === 'standalone' ? 'standalone' : 'monorepo',
