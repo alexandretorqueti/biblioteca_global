@@ -175,6 +175,15 @@ export class MySqlFilaRepositorio implements FilaRepositorio {
     return linhas[0] ? mapearJob(linhas[0]) : null;
   }
 
+  async listarPorBrief(briefId: number): Promise<JobFila[]> {
+    const linhas = await this.consultar<LinhaJob>(
+      `SELECT ${COLUNAS_JOB}
+         FROM \`${this.tabela}\` WHERE brief_id = ? ORDER BY id ASC`,
+      [briefId],
+    );
+    return linhas.map(mapearJob);
+  }
+
   /**
    * Claim atômico: transação com SELECT candidato FOR UPDATE SKIP LOCKED +
    * UPDATE condicionado. Se outra transação já lockou/levou o candidato,

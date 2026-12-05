@@ -423,6 +423,7 @@ describe("EnfileiradorService + worker — custo estimado antes, real depois", (
       reagendarRetry: (a: never) => c.fila.reagendarRetry(a),
       marcarFalho: (a: never) => c.fila.marcarFalho(a),
       devolverClaim: (a: never) => c.fila.devolverClaim(a),
+      listarPorBrief: (a: never) => c.fila.listarPorBrief(a),
       cancelarJob: (a: never) => c.fila.cancelarJob(a),
       registrarCusto: () => Promise.reject(new Error("custo estimado não coube")),
     }

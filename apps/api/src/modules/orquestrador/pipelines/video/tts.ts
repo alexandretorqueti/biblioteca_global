@@ -56,6 +56,7 @@ import {
 import {
   lerMetaPipelineVideo,
   type MetaPipelineVideo,
+  type PreferenciasModeloAgente,
 } from "../video"
 import {
   criarRenderExecutor,
@@ -262,6 +263,7 @@ export class PipelineVideoTts {
       render?: { concluido?: boolean }
       tts?: TtsEstado
       utm?: UtmArte
+      preferencias?: PreferenciasModeloAgente | null
     }
     if (metaPeca.tts && metaPeca.tts.nFrases != null) {
       return { jobIds: [], jaEnfileirado: true, voz: metaPeca.tts.voz }
@@ -288,7 +290,11 @@ export class PipelineVideoTts {
     }
     const brief = await repo.obterBrief(peca.briefId)
     const voz = vozDaConfiguracao(await repo.obterConfiguracao("voz_tts_padrao"))
-    const linha = await this.resolverLinhaTts(projetoId, brief?.modeloOverrides ?? null)
+    const linha = await this.resolverLinhaTts(
+      projetoId,
+      brief?.modeloOverrides ?? null,
+      metaPeca.preferencias?.tts ?? null,
+    )
 
     const baseMeta: Omit<MetaPipelineVideo, "frases" | "shots" | "roteiroAssetId"> = {
       origem: "video",
@@ -360,6 +366,7 @@ export class PipelineVideoTts {
   private async resolverLinhaTts(
     projetoId: number,
     overrides: Record<string, unknown> | null,
+    preferencia?: number | null,
   ): Promise<ResumoProvedor> {
     const override = (overrides?.tts ?? null) as Record<string, unknown> | null
     const todos = await this.deps.registry.listarResumos(projetoId)
@@ -378,6 +385,11 @@ export class PipelineVideoTts {
         (l) => l.nome.trim().toLowerCase() === String(override.modelo).trim().toLowerCase(),
       )
       if (alvo) return alvo
+    }
+    // Default do agente (t8): vale se ativo e do tipo; senão cai no padrão.
+    if (preferencia != null) {
+      const pref = ativas.find((l) => l.id === Number(preferencia))
+      if (pref) return pref
     }
     const alvo = ativas[0]
     if (!alvo) {

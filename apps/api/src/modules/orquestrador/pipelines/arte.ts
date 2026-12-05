@@ -291,6 +291,11 @@ export interface IniciarArteArgs {
   pecaOrigemId?: number | null
   /** Prompt explícito do pedido (vence sobre brief/prompt do override). */
   prompt?: string
+  /**
+   * Linha de imagem preferida (default do agente na fachada de geração, t8).
+   * Precedência: `briefs.modeloOverrides.imagem` > preferido > 1ª ativa.
+   */
+  provedorPreferido?: number | null
 }
 
 export interface ResultadoInicioArte {
@@ -379,7 +384,7 @@ export class PipelineArte {
     const campanha = await repo.obterCampanha(brief.campanhaId)
 
     // Provedor/modelo SEM hardcode: override do brief → 1ª linha image ativa.
-    const linha = await this.resolverLinhaImagem(args.projetoId, brief)
+    const linha = await this.resolverLinhaImagem(args.projetoId, brief, args.provedorPreferido ?? null)
     const especificacao = await resolverEspecificacaoCanal(canal, (chave) =>
       repo.obterConfiguracao(chave),
     )
@@ -760,7 +765,7 @@ export class PipelineArte {
       }
       assetId = criado.id
     }
-    const gravado = await this.gravarComClassificacao(assetId, arquivo, bytes, mime, ctx)
+    const gravado = await this.gravarComClassificacao(assetId, arquivo, bytes, mime)
     await repo.definirUrlAsset(assetId, gravado.chave)
     await this.anexarEvento(repo, ctx.job.id, {
       tipo: "arte.asset_gravado",
@@ -775,7 +780,6 @@ export class PipelineArte {
     arquivo: string,
     bytes: Uint8Array,
     mime: string,
-    ctx: ContextoExecucaoJob,
   ): Promise<{ chave: string }> {
     try {
       return await this.deps.storage.gravarAsset(
@@ -898,7 +902,11 @@ export class PipelineArte {
 
   // ── helpers ──────────────────────────────────────────────────────────────
 
-  private async resolverLinhaImagem(projetoId: number, brief: { modeloOverrides: Record<string, unknown> | null }) {
+  private async resolverLinhaImagem(
+    projetoId: number,
+    brief: { modeloOverrides: Record<string, unknown> | null },
+    preferido?: number | null,
+  ) {
     const override = (brief.modeloOverrides?.imagem ?? null) as Record<string, unknown> | null
     const providerId = override?.providerId
     const todos = await this.deps.registry.listarResumos(projetoId)
@@ -919,7 +927,16 @@ export class PipelineArte {
             l.nome.trim().toLowerCase() === String(override.modelo).trim().toLowerCase(),
         )
       : undefined
-    const alvo = porNome ?? todos.find((l) => l.ativo && l.tipo === "image")
+    if (porNome) return porNome
+    // Default do agente (t8): só vale se a linha existir ativa e for image;
+    // caso contrário cai no resolvedor padrão (1ª ativa) sem quebrar a fila.
+    if (preferido != null) {
+      const pref = todos.find(
+        (l) => l.id === Number(preferido) && l.ativo && l.tipo === "image",
+      )
+      if (pref) return pref
+    }
+    const alvo = todos.find((l) => l.ativo && l.tipo === "image")
     if (!alvo) {
       throw new Error(
         "PipelineArte: nenhum modelo ativo do tipo image em provedores_modelos (/config)",

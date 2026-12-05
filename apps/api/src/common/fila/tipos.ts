@@ -136,6 +136,12 @@ export interface FilaRepositorio {
   obterJob(id: number): Promise<JobFila | null>;
 
   /**
+   * Jobs de um brief em ordem crescente de id — leitura da fachada de
+   * geração (status consolidado jobs+peça+custo, macro #11 subtarefa 8).
+   */
+  listarPorBrief(briefId: number): Promise<JobFila[]>;
+
+  /**
    * Claim atômico do próximo job executável:
    * `status='fila'` AND (`nextRetryAt` NULL ou <= `agora`).
    * Efeitos: status→'gerando', lockedBy/lockedAt definidos, attempt+1,

@@ -99,6 +99,8 @@ export interface MetaPipelineVideo {
   shots?: ShotRoteiro[]
   roteiroAssetId?: number
   alertaRoteiro?: string[]
+  /** Defaults do agente (t8) — fluem para as etapas encadeadas (tts). */
+  preferencias?: PreferenciasModeloAgente | null
 }
 
 export function lerMetaPipelineVideo(
@@ -134,6 +136,19 @@ export interface IniciarVideoArgs {
   pecaOrigemId?: number | null
   /** Prompt override do pedido (roteiro); vence sobre o template. */
   prompt?: string
+  /**
+   * Defaults de modelo do agente executor (fachada de geração, t8) por tipo.
+   * Precedência: `briefs.modeloOverrides.<chave>` > preferência > 1ª ativa.
+   */
+  preferencias?: PreferenciasModeloAgente | null
+}
+
+/** id de linha `provedores_modelos` por tipo, resolvido do agente do brief. */
+export interface PreferenciasModeloAgente {
+  llm?: number | null
+  image?: number | null
+  tts?: number | null
+  video?: number | null
 }
 
 export interface ResultadoInicioVideo {
@@ -235,10 +250,22 @@ export class PipelineVideo {
     const campanha = await repo.obterCampanha(brief.campanhaId)
 
     // Provedores SEM hardcode: overrides do brief → 1ª linha ativa do tipo.
-    const linhaLlm = await this.resolverLinhaAtiva(args.projetoId, brief, "llm", "roteiro")
+    const linhaLlm = await this.resolverLinhaAtiva(
+      args.projetoId,
+      brief,
+      "llm",
+      "roteiro",
+      args.preferencias?.llm ?? null,
+    )
     // B-roll é parte do escopo do render — sem linha image ativa o pipeline
     // nem começa (explícito > fila que "sucessamente" gera vídeo sem imagem).
-    await this.resolverLinhaAtiva(args.projetoId, brief, "image", "imagem")
+    await this.resolverLinhaAtiva(
+      args.projetoId,
+      brief,
+      "image",
+      "imagem",
+      args.preferencias?.image ?? null,
+    )
 
     const promptOverride =
       args.prompt?.trim() ||
@@ -289,6 +316,7 @@ export class PipelineVideo {
         rev,
         formato,
         provedor: { roteiro: { id: linhaLlm.id, modelo: linhaLlm.nome } },
+        preferencias: args.preferencias ?? null,
       },
     })
     const baseShortlink = (await repo.obterConfiguracao("shortlink.base"))?.base
@@ -310,6 +338,7 @@ export class PipelineVideo {
       campanhaId: brief.campanhaId,
       resolucao: estrutura.resolucao,
       utm,
+      preferencias: args.preferencias ?? null,
     }
     let jobId: number
     try {
@@ -476,6 +505,7 @@ export class PipelineVideo {
       { modeloOverrides: brief?.modeloOverrides ?? null },
       "image",
       "imagem",
+      meta.preferencias?.image ?? null,
     )
     const nBrolls = shots.filter((s) => s.tipo === "flux_broll").length
     const promptRender = `render peca ${meta.pecaId} rev ${meta.rev}: ${shots.length} slide(s), ${nBrolls} B-roll(s)`
@@ -870,6 +900,7 @@ export class PipelineVideo {
     brief: { modeloOverrides: Record<string, unknown> | null },
     tipo: "llm" | "image",
     chaveOverride: "roteiro" | "imagem",
+    preferencia?: number | null,
   ): Promise<ResumoProvedor> {
     const override = (brief.modeloOverrides?.[chaveOverride] ?? null) as Record<
       string,
@@ -891,6 +922,11 @@ export class PipelineVideo {
         (l) => l.nome.trim().toLowerCase() === String(override.modelo).trim().toLowerCase(),
       )
       if (alvo) return alvo
+    }
+    // Default do agente (t8): vale se ativo e do tipo; senão cai no padrão.
+    if (preferencia != null) {
+      const pref = ativas.find((l) => l.id === Number(preferencia))
+      if (pref) return pref
     }
     const alvo = ativas[0]
     if (!alvo) {

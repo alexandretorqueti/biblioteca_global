@@ -54,9 +54,21 @@
  * `podeMarcarPronta`, re-enfileira `montagem` em falha regenerável e expõe
  * `reexecutarVerificacao` como re-check interno). Enfileiramento automático
  * pelo hook pós-sucesso de `montagem`; etapa local sem adapter (custo zero).
+ *
+ * Subtarefa 8 (costura de integração): `GeracaoService` — fachada única do
+ * motor (`solicitarGeracao` valida brief, resolve precedência de modelos
+ * `briefs.modeloOverrides` > `agentes_config.modelo_default_id` > 1ª linha
+ * ativa, decide pipeline por formato e enfileira com custo estimado ANTES de
+ * executar; `statusConsolidado` expõe jobs+peça+custo). `PipelineCarrossel` —
+ * formato carrossel: N jobs `imagem` (4–6 telas 1080×1350, mesma identidade),
+ * gate por tela + fechamento `pronta` só com todas. `GeracaoController` é o
+ * PRIMEIRO controller do módulo (`POST /geracao/solicitar|revisao`,
+ * `GET /geracao/status`); o módulo permanece ANTES do CrudModule no
+ * app.module para não ser sombreado pelo padrão `:slug/:resource`.
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
+import { AuthModule } from "../auth/auth.module"
 import { CofreModule } from "../cofre/cofre.module"
 import { CofreService } from "../cofre/cofre.service"
 import { RealtimeModule } from "../realtime/realtime.module"
@@ -89,6 +101,7 @@ import {
   type ResolvedorDeRepositorioArte,
 } from "./pipelines/arte.repositorio"
 import { PipelineArte, type GanchoPreGeracaoArte } from "./pipelines/arte"
+import { PipelineCarrossel } from "./pipelines/carrossel"
 import { PipelineVideo } from "./pipelines/video"
 import { PipelineVideoTts } from "./pipelines/video/tts"
 import { PipelineVideoMontagem } from "./pipelines/video/montagem"
@@ -101,12 +114,18 @@ import {
   type RealtimeNotificacoesPort,
 } from "./notificador-falha"
 import { OrquestradorWorkerService } from "./orquestrador-worker"
+import { GeracaoService } from "./geracao.service"
+import { GeracaoController } from "./geracao.controller"
 
 /** Token dos ganchos pré-geração do pipeline de arte (t4 registra faceless/orçamento aqui). */
 export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
 
 @Module({
-  imports: [CofreModule, RealtimeModule, StorageModule],
+  // AuthModule: JwtService (via JwtModule) e AUTH_REPOSITORY para os guards
+  // de GeracaoController (JwtAuthGuard, ProjectScopeGuard) — mesmo padrão de
+  // VendasModule/CanaisWhatsappModule; sem isso o grafo DI quebra no boot.
+  imports: [AuthModule, CofreModule, RealtimeModule, StorageModule],
+  controllers: [GeracaoController],
   providers: [
     {
       provide: ORQUESTRADOR_REPOSITORIO_RESOLVER,
@@ -240,6 +259,26 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
         filas: ResolvedorDeFilas,
       ) => new PipelineVerificacao({ arte, enfileirador, storage, filas }),
     },
+    {
+      // Subtarefa 8: carrossel — N telas 1080×1350 com identidade compartilhada;
+      // mesmo wiring do pipeline de arte (ganchos t4 incluídos).
+      provide: PipelineCarrossel,
+      inject: [
+        ORQUESTRADOR_ARTE_RESOLVEDOR,
+        EnfileiradorService,
+        ProvedorRegistry,
+        StorageService,
+        ORQUESTRADOR_ARTE_GANCHOS,
+      ],
+      useFactory: (
+        arte: ResolvedorDeRepositorioArte,
+        enfileirador: EnfileiradorService,
+        registry: ProvedorRegistry,
+        storage: StorageService,
+        ganchos: GanchoPreGeracaoArte[],
+      ) => new PipelineCarrossel({ arte, enfileirador, registry, storage, ganchos: ganchos ?? [] }),
+    },
+    GeracaoService,
     EnfileiradorService,
     OrquestradorWorkerService,
   ],
@@ -252,6 +291,8 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
     PipelineVideoTts,
     PipelineVideoMontagem,
     PipelineVerificacao,
+    PipelineCarrossel,
+    GeracaoService,
     ORQUESTRADOR_FILA_RESOLVEDOR,
     ORQUESTRADOR_JOBS_RESOLVEDOR,
     ORQUESTRADOR_NOTIFICADOR,

@@ -32,6 +32,8 @@ export interface BriefArte {
   canalId: number | null
   observacoes: string | null
   modeloOverrides: Record<string, unknown> | null
+  /** Agente executor do brief (`briefs.agente_id` → `agentes_config.id`). */
+  agenteId?: number | null
 }
 
 export interface CanalArte {
@@ -119,8 +121,15 @@ export interface RepositorioPipelineArte {
   obterCampanha(id: number | null): Promise<CampanhaArte | null>
   /** `configuracoes.valor` como objeto (null se chave ausente/não-objeto). */
   obterConfiguracao(chave: string): Promise<Record<string, unknown> | null>
+  /**
+   * `agentes_config.modelo_default_id` do agente (precedência de modelos da
+   * fachada de geração: override do brief > default do agente > 1º ativo).
+   */
+  obterModeloDefaultDoAgente(agenteId: number): Promise<number | null>
   criarPeca(input: NovaPecaArte): Promise<number>
   obterPeca(id: number): Promise<PecaArte | null>
+  /** Peças do brief em ordem crescente de id (status consolidado, t8). */
+  listarPecasPorBrief(briefId: number): Promise<PecaArte[]>
   /** UPDATE condicional por status; `true` quando a transição ocorreu. */
   transicionarPeca(id: number, transicao: TransicaoPecaArte): Promise<boolean>
   /** aprovado_geracao → em_producao (condicional; nunca recua status). */
@@ -217,7 +226,7 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
   async obterBrief(id: number): Promise<BriefArte | null> {
     const [linhas] = await this.executor.execute(
       `SELECT id, titulo, tema, objetivo, formato, status, campanha_id, canal_id,
-              observacoes, modelo_overrides
+              observacoes, modelo_overrides, agente_id
          FROM briefs WHERE id = ?`,
       [id],
     )
@@ -234,6 +243,7 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
       canalId: comoId(bruto.canal_id),
       observacoes: comoTexto(bruto.observacoes),
       modeloOverrides: comoObjeto(bruto.modelo_overrides),
+      agenteId: comoId(bruto.agente_id),
     }
   }
 
@@ -270,6 +280,15 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
     )
     const bruto = (linhas as { valor?: unknown }[])[0]
     return comoObjeto(bruto?.valor)
+  }
+
+  async obterModeloDefaultDoAgente(agenteId: number): Promise<number | null> {
+    const [linhas] = await this.executor.execute(
+      `SELECT modelo_default_id FROM agentes_config WHERE id = ?`,
+      [agenteId],
+    )
+    const bruto = (linhas as Record<string, unknown>[])[0]
+    return bruto ? comoId(bruto.modelo_default_id) : null
   }
 
   async criarPeca(input: NovaPecaArte): Promise<number> {
@@ -311,6 +330,28 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
       metadados: comoObjeto(bruto.metadados),
       pecaOrigemId: comoId(bruto.peca_origem_id),
     }
+  }
+
+  async listarPecasPorBrief(briefId: number): Promise<PecaArte[]> {
+    const [linhas] = await this.executor.execute(
+      `SELECT id, brief_id, rev, formato, status, canal_id, artefinal_url, thumbnail_url,
+              duracao_segundos, metadados, peca_origem_id
+         FROM pecas WHERE brief_id = ? ORDER BY id ASC`,
+      [briefId],
+    )
+    return (linhas as Record<string, unknown>[]).map((bruto) => ({
+      id: Number(bruto.id),
+      briefId: Number(bruto.brief_id),
+      rev: comoNumero(bruto.rev) ?? 1,
+      formato: comoTexto(bruto.formato) ?? "arte",
+      status: comoTexto(bruto.status) ?? "fila",
+      canalId: comoId(bruto.canal_id),
+      artefinalUrl: comoTexto(bruto.artefinal_url),
+      thumbnailUrl: comoTexto(bruto.thumbnail_url),
+      duracaoSegundos: comoNumero(bruto.duracao_segundos),
+      metadados: comoObjeto(bruto.metadados),
+      pecaOrigemId: comoId(bruto.peca_origem_id),
+    }))
   }
 
   async transicionarPeca(id: number, t: TransicaoPecaArte): Promise<boolean> {
@@ -434,6 +475,8 @@ interface SeedMemoria {
   canais?: CanalArte[]
   campanhas?: CampanhaArte[]
   configuracoes?: Record<string, Record<string, unknown>>
+  /** `agentes_config` mínima: id → modelo_default_id (precedência t8). */
+  agentesConfig?: Array<{ id: number; modeloDefaultId: number | null }>
 }
 
 export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
@@ -441,6 +484,7 @@ export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
   readonly canais = new Map<number, CanalArte>()
   readonly campanhas = new Map<number, CampanhaArte>()
   readonly configuracoes = new Map<string, Record<string, unknown>>()
+  readonly agentesConfig = new Map<number, number | null>()
   readonly pecas = new Map<number, PecaArte>()
   readonly assets = new Map<number, AssetArte>()
   /** INSERTs de asset completos (asserts de origem/jobId/peca_origem_id). */
@@ -456,6 +500,9 @@ export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
     for (const p of seed.campanhas ?? []) this.campanhas.set(p.id, { ...p })
     for (const [chave, valor] of Object.entries(seed.configuracoes ?? {})) {
       this.configuracoes.set(chave, valor)
+    }
+    for (const a of seed.agentesConfig ?? []) {
+      this.agentesConfig.set(a.id, a.modeloDefaultId)
     }
   }
 
@@ -481,6 +528,10 @@ export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
     return this.configuracoes.get(chave) ?? null
   }
 
+  async obterModeloDefaultDoAgente(agenteId: number): Promise<number | null> {
+    return this.agentesConfig.get(agenteId) ?? null
+  }
+
   async criarPeca(input: NovaPecaArte): Promise<number> {
     const id = this.proximoIdPeca++
     this.pecas.set(id, {
@@ -501,6 +552,10 @@ export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
 
   async obterPeca(id: number): Promise<PecaArte | null> {
     return this.pecas.get(id) ?? null
+  }
+
+  async listarPecasPorBrief(briefId: number): Promise<PecaArte[]> {
+    return [...this.pecas.values()].filter((p) => p.briefId === briefId).sort((a, b) => a.id - b.id)
   }
 
   async transicionarPeca(id: number, t: TransicaoPecaArte): Promise<boolean> {

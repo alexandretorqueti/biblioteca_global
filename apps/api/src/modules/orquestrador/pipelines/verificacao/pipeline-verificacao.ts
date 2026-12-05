@@ -259,6 +259,10 @@ export class PipelineVerificacao {
   async reexecutarVerificacao(args: {
     projetoId: number
     pecaId: number
+    /** Motivo gravado na meta (default `recheck`; fachada t8 usa o seu). */
+    motivo?: string
+    /** Especificação congelada (carrossel t8); se ausente, resolve do canal. */
+    especificacao?: MetaJobVerificacao["especificacao"]
   }): Promise<{ jobId: number; rev: number }> {
     const repo = await this.deps.arte.paraProjeto(args.projetoId)
     const peca = await repo.obterPeca(args.pecaId)
@@ -272,8 +276,8 @@ export class PipelineVerificacao {
     const metaVideo = ehFormatoVideo(peca.formato)
       ? this.reconstruirMetaVideo(peca)
       : null
-    let especificacao: MetaJobVerificacao["especificacao"] = null
-    if (!ehFormatoVideo(peca.formato)) {
+    let especificacao: MetaJobVerificacao["especificacao"] = args.especificacao ?? null
+    if (especificacao === null && !ehFormatoVideo(peca.formato)) {
       const canal = await repo.obterCanal(peca.canalId)
       especificacao = await resolverEspecificacaoCanal(
         { id: canal?.id ?? peca.canalId, tipo: canal?.tipo ?? null },
@@ -281,7 +285,7 @@ export class PipelineVerificacao {
       )
     }
     const enfileirado = await this.enfileirarParaRev(args.projetoId, peca.id, peca.briefId, {
-      motivo: "recheck",
+      motivo: args.motivo ?? "recheck",
       rev: peca.rev,
       formato: peca.formato,
       video: metaVideo,
