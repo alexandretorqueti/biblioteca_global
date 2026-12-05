@@ -7,6 +7,7 @@
  * um mapa `componentId → componente`. Nenhuma edição de arquivos do core é
  * necessária para registrar novas telas deste projeto.
  */
+import AgendaScreen, { componentId as agendaId } from "./AgendaScreen"
 import AprovacaoScreen, { componentId as aprovacaoId } from "./AprovacaoScreen"
 import DashboardScreen, { componentId as dashboardId } from "./DashboardScreen"
 import ManualScreen, { componentId as manualId } from "./ManualScreen"
@@ -14,6 +15,7 @@ import ProducaoScreen, { componentId as producaoId } from "./ProducaoScreen"
 
 /** Telas customizadas do marketingglobal, indexadas pelo componentId. */
 export const customScreens = {
+  [agendaId]: AgendaScreen,
   [aprovacaoId]: AprovacaoScreen,
   [dashboardId]: DashboardScreen,
   [manualId]: ManualScreen,
