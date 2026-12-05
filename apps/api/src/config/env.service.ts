@@ -512,6 +512,22 @@ export class EnvService {
     return value
   }
 
+  // ── Marketing Global — worker de expiração de credenciais (macro #11, pos. 8) ─
+  // Default literal aqui pela MESMA razão de `agendaPublicacaoIntervaloMs`: o
+  // `ExpiraCredenciaisWorkerService` lê o intervalo no boot (onModuleInit →
+  // setInterval). O default vive também no `.env.example`.
+
+  /** Intervalo do tick do worker de expiração de credenciais (ms). */
+  get contasExpiracaoIntervaloMs(): number {
+    const value = Number(
+      this.config.get<string>("CONTAS_EXPIRACAO_WORKER_INTERVALO_MS") ?? "300000",
+    )
+    if (!Number.isInteger(value) || value < 1000) {
+      throw new Error("CONTAS_EXPIRACAO_WORKER_INTERVALO_MS deve ser um inteiro ≥ 1000 ms")
+    }
+    return value
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }

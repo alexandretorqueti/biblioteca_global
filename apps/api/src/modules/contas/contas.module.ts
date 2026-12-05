@@ -27,9 +27,17 @@
  * `{ provide: TESTADORES_CONEXAO, useExisting: ... }` com `tipos: ["youtube"]`
  * — nenhuma refatoração. `TesteConexaoController` compartilha o prefixo
  * `contas` (padrão agenda/shortlink de dois controllers por módulo).
+ *
+ * Worker de expiração (subtarefa 3): `ExpiraCredenciaisWorkerService` é
+ * provider eager do módulo (mesmo padrão do `AgendadorPublicacaoService`:
+ * `onModuleInit` liga `setInterval(.unref())`, `onModuleDestroy` limpa). Ele
+ * consome o MESMO `RegistryDeTestadoresConexao` da subtarefa 2 — a decisão de
+ * expiração vive num único lugar. `CORE_DB` chega via DatabaseModule @Global
+ * (não se importa); o listador de projetos usa o mesmo slug do agendador.
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
+import { CORE_DB, type CoreDb } from "../../database/database.module"
 import { AuthModule } from "../auth/auth.module"
 import { CofreModule } from "../cofre/cofre.module"
 import { ContasController } from "./contas.controller"
@@ -39,6 +47,12 @@ import {
   criarResolvedorContasPadrao,
   type ResolvedorDeRepositorioContas,
 } from "./contas.repositorio"
+import {
+  CONTAS_PROJETOS_LISTEIRO,
+  criarListadorProjetosContasPadrao,
+  ExpiraCredenciaisWorkerService,
+  type ListadorDeProjetosContas,
+} from "./expira-credenciais.worker"
 import { TesteConexaoController } from "./teste-conexao.controller"
 import { TesteConexaoService } from "./teste-conexao.service"
 import {
@@ -64,6 +78,14 @@ import { TesterCredencial } from "./testadores/tester-credencial"
     { provide: TESTADORES_CONEXAO, useExisting: TesterCredencial },
     RegistryDeTestadoresConexao,
     TesteConexaoService,
+    // ── worker de expiração (subtarefa 3) ────────────────────────────────
+    ExpiraCredenciaisWorkerService,
+    {
+      provide: CONTAS_PROJETOS_LISTEIRO,
+      inject: [CORE_DB],
+      useFactory: (coreDb: CoreDb): ListadorDeProjetosContas =>
+        criarListadorProjetosContasPadrao(coreDb),
+    },
   ],
   exports: [ContasService, CONTAS_REPOSITORIO_RESOLVEDOR],
 })

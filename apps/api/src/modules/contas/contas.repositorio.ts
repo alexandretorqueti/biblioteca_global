@@ -29,6 +29,11 @@ export const ENTIDADE_CONTAS = "contas"
 export const ACAO_CONTA_CONECTADA = "conta_conectada"
 export const ACAO_CONTA_DESCONECTADA = "conta_desconectada"
 export const ACAO_CONTA_TESTE_CONEXAO = "conta_teste_conexao"
+// Flip automático do worker de expiração (subtarefa 3) — auditoria só com
+// metadados estáticos (status + motivo do vocabulário do testador).
+export const ACAO_CONTA_EXPIRACAO_AUTOMATICA = "conta_expiracao_automatica"
+/** `ator` das linhas de auditoria gravadas pelo tick periódico. */
+export const ATOR_WORKER_EXPIRACAO = "worker_expiracao_credenciais"
 
 /** Estados de `status_credencial` escritos por este módulo (schema enum). */
 export const STATUS_CREDENCIAL_CONECTADA = "conectada" as const
@@ -72,6 +77,13 @@ export interface GravacaoStatus {
 
 export interface RepositorioContas {
   obterConta(id: number): Promise<LinhaConta | null>
+  /**
+   * Varredura do worker de expiração (subtarefa 3): contas com um dado
+   * `status_credencial`, em ordem determinística (`id`), lote limitado.
+   * Só leitura — nenhum efeito colateral; o `status` vem do vocabulário do
+   * módulo (constantes), nunca de texto livre.
+   */
+  listarContasComStatusCredencial(status: string, limite?: number): Promise<LinhaConta[]>
   /** UPDATE condicional por id; false se a linha não existe (corrida). */
   gravarCredencial(input: GravacaoCredencial): Promise<boolean>
   /** UPDATE condicional só de status_credencial+verificado_em (teste). */
@@ -122,6 +134,24 @@ export class RepositorioContasMySql implements RepositorioContas {
     return bruto ? projecaConta(bruto) : null
   }
 
+  async listarContasComStatusCredencial(
+    status: string,
+    limite = 100,
+  ): Promise<LinhaConta[]> {
+    // `limite` é inteiro saneado in-line (LIMIT nem sempre é parametrizável);
+    // `status` entra como placeholder — nenhum texto livre do caller.
+    const lote = Math.min(Math.max(1, Math.trunc(limite) || 1), 500)
+    const [linhas] = await this.executor.execute(
+      `SELECT id, canal_tipo, label, scopes, status_credencial, verificado_em, credencial_ref
+         FROM contas
+        WHERE status_credencial = ?
+        ORDER BY id
+        LIMIT ${String(lote)}`,
+      [status],
+    )
+    return (linhas as Record<string, unknown>[]).map(projecaConta)
+  }
+
   async gravarCredencial(input: GravacaoCredencial): Promise<boolean> {
     const [res] = await this.executor.execute(
       `UPDATE contas
@@ -164,6 +194,18 @@ export class RepositorioContasMemoria implements RepositorioContas {
   async obterConta(id: number): Promise<LinhaConta | null> {
     const c = this.contas.get(id)
     return c ? { ...c } : null
+  }
+
+  async listarContasComStatusCredencial(
+    status: string,
+    limite = 100,
+  ): Promise<LinhaConta[]> {
+    const lote = Math.min(Math.max(1, Math.trunc(limite) || 1), 500)
+    return Array.from(this.contas.values())
+      .filter((c) => c.statusCredencial === status)
+      .sort((a, b) => a.id - b.id)
+      .slice(0, lote)
+      .map((c) => ({ ...c }))
   }
 
   async gravarCredencial(input: GravacaoCredencial): Promise<boolean> {
