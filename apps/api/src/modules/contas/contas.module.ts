@@ -1,0 +1,49 @@
+/**
+ * ContasModule — gestão de contas de publicação sobre o cofre (macro #11,
+ * "Contas e canais", subtarefa 1 — REQ-F-027/REQ-F-028/REQ-NF-001).
+ *
+ * Espelha `AprovacaoModule`/`AgendaModule`:
+ * - `AuthModule` nos imports: JwtAuthGuard/ProjectScopeGuard precisam de
+ *   `JwtService`/`AUTH_REPOSITORY` no grafo — sem isso o boot quebra e o
+ *   app-module-di.spec falha em "JwtAuthGuard (?, Reflector)" (lição do gate
+ *   DI; mesma exigência documentada em aprovacao.module).
+ * - `CofreModule` fornece o `CofreService` exportado — única via de gravação
+ *   do segredo (cifrado, chave canônica `conta/<id>/oauth`). O ponteiro vai
+ *   para `contas.credencial_ref`; o valor nunca sai do cofre (REQ-I-006).
+ * - `PROJECT_DB_FACTORY` chega via CrudModule @Global (não se importa — não
+ *   importar CrudModule também preserva a ordem de rotas).
+ * - `CONTAS_REPOSITORIO_RESOLVEDOR` default: banco do projeto; em teste
+ *   sobrescreve-se o token com `ResolvedorContasMemoria` — nenhum MySQL na
+ *   suíte unitária.
+ *
+ * Ordem no `app.module.ts`: registrado ANTES do CrudModule (na prática, antes
+ * do HelpDeskModule, primeiro importador do CRUD) para as rotas `contas/*`
+ * vencerem o padrão `:slug/:resource` — mesma lição de agenda/cofre/aprovacao.
+ */
+import { Module } from "@nestjs/common"
+import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
+import { AuthModule } from "../auth/auth.module"
+import { CofreModule } from "../cofre/cofre.module"
+import { ContasController } from "./contas.controller"
+import { ContasService } from "./contas.service"
+import {
+  CONTAS_REPOSITORIO_RESOLVEDOR,
+  criarResolvedorContasPadrao,
+  type ResolvedorDeRepositorioContas,
+} from "./contas.repositorio"
+
+@Module({
+  imports: [AuthModule, CofreModule],
+  controllers: [ContasController],
+  providers: [
+    ContasService,
+    {
+      provide: CONTAS_REPOSITORIO_RESOLVEDOR,
+      inject: [PROJECT_DB_FACTORY],
+      useFactory: (factory: ProjectDbFactory): ResolvedorDeRepositorioContas =>
+        criarResolvedorContasPadrao(factory),
+    },
+  ],
+  exports: [ContasService, CONTAS_REPOSITORIO_RESOLVEDOR],
+})
+export class ContasModule {}
