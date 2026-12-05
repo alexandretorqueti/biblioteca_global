@@ -19,11 +19,21 @@
  * áudio) na frente dos protocolos genéricos. A lista de protocolos vive em
  * `./adapters/concretos`; aqui não há nome, endpoint ou segredo de fornecedor
  * — adicionar modelo continua sendo apenas INSERT em `provedores_modelos`.
+ *
+ * Subtarefa 3 (motor de execução): `EnfileiradorService` (custo estimado
+ * ANTES de a fila receber o job) e `OrquestradorWorkerService` (consumo da
+ * fila com adapters, variação de prompt no retry, custo real idempotente,
+ * falho + notificação ao Admin — fallback `audit_log`). Os tokens
+ * `ORQUESTRADOR_FILA_RESOLVEDOR`/`ORQUESTRADOR_JOBS_RESOLVEDOR`/
+ * `ORQUESTRADOR_NOTIFICADOR` permitem sobrescrever tudo em teste; nenhum
+ * MySQL é exigido na suíte unitária.
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CofreModule } from "../cofre/cofre.module"
 import { CofreService } from "../cofre/cofre.service"
+import { RealtimeModule } from "../realtime/realtime.module"
+import { RealtimeService } from "../realtime/realtime.service"
 import { registrarAdaptersConcretos } from "./adapters/concretos"
 import {
   ORQUESTRADOR_CREDENCIAIS,
@@ -33,9 +43,28 @@ import {
   type ResolvedorDeCredenciais,
   type ResolvedorRepositorioProvedores,
 } from "./adapters/registry"
+import { EnfileiradorService } from "./enfileirador.service"
+import {
+  ORQUESTRADOR_FILA_RESOLVEDOR,
+  criarResolvedorFilasPadrao,
+  type ResolvedorDeFilas,
+} from "./fila-resolvedor"
+import {
+  ORQUESTRADOR_JOBS_RESOLVEDOR,
+  criarResolvedorJobsPadrao,
+  type ResolvedorDeJobsOrquestrador,
+} from "./jobs-orquestrador.repositorio"
+import {
+  ORQUESTRADOR_NOTIFICADOR,
+  NotificadorFalhaAdmin,
+  resolverAdminUsuarioIdEnv,
+  type NotificadorFalha,
+  type RealtimeNotificacoesPort,
+} from "./notificador-falha"
+import { OrquestradorWorkerService } from "./orquestrador-worker"
 
 @Module({
-  imports: [CofreModule],
+  imports: [CofreModule, RealtimeModule],
   providers: [
     {
       provide: ORQUESTRADOR_REPOSITORIO_RESOLVER,
@@ -58,7 +87,43 @@ import {
       },
       inject: [ORQUESTRADOR_REPOSITORIO_RESOLVER, ORQUESTRADOR_CREDENCIAIS],
     },
+    {
+      provide: ORQUESTRADOR_FILA_RESOLVEDOR,
+      inject: [PROJECT_DB_FACTORY],
+      useFactory: (factory: ProjectDbFactory): ResolvedorDeFilas =>
+        criarResolvedorFilasPadrao(factory),
+    },
+    {
+      provide: ORQUESTRADOR_JOBS_RESOLVEDOR,
+      inject: [PROJECT_DB_FACTORY],
+      useFactory: (factory: ProjectDbFactory): ResolvedorDeJobsOrquestrador =>
+        criarResolvedorJobsPadrao(factory),
+    },
+    {
+      provide: ORQUESTRADOR_NOTIFICADOR,
+      inject: [RealtimeService, ORQUESTRADOR_JOBS_RESOLVEDOR],
+      useFactory: (
+        realtime: RealtimeService,
+        jobs: ResolvedorDeJobsOrquestrador,
+      ): NotificadorFalha =>
+        new NotificadorFalhaAdmin({
+          realtime: realtime as unknown as RealtimeNotificacoesPort,
+          // Admin-alvo do push: env ORQUESTRADOR_ADMIN_USUARIO_ID; sem ele,
+          // o notificador cai no fallback audit_log (config, não código).
+          usuarioAdminId: resolverAdminUsuarioIdEnv,
+          resolvedorJobs: jobs,
+        }),
+    },
+    EnfileiradorService,
+    OrquestradorWorkerService,
   ],
-  exports: [ProvedorRegistry],
+  exports: [
+    ProvedorRegistry,
+    EnfileiradorService,
+    OrquestradorWorkerService,
+    ORQUESTRADOR_FILA_RESOLVEDOR,
+    ORQUESTRADOR_JOBS_RESOLVEDOR,
+    ORQUESTRADOR_NOTIFICADOR,
+  ],
 })
 export class OrquestradorModule {}
