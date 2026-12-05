@@ -101,6 +101,13 @@ export interface MetaPipelineVideo {
   alertaRoteiro?: string[]
   /** Defaults do agente (t8) — fluem para as etapas encadeadas (tts). */
   preferencias?: PreferenciasModeloAgente | null
+  /**
+   * Confirmação UC-09 gravada no enfileiramento (t5): `lerGuardrailsDoJob`
+   * lê daqui (candidato 1). Etapas que espelham o meta inteiro (render via
+   * `{...meta}`) herdam a flag; etapas de encadeamento próprio regem-se pelo
+   * estado da semana no momento da execução.
+   */
+  guardrails?: { confirmarEstouro?: boolean }
 }
 
 export function lerMetaPipelineVideo(
@@ -141,6 +148,12 @@ export interface IniciarVideoArgs {
    * Precedência: `briefs.modeloOverrides.<chave>` > preferência > 1ª ativa.
    */
   preferencias?: PreferenciasModeloAgente | null
+  /**
+   * Confirmação UC-09 (subtarefa 5): vídeo não tem gancho de enfileiramento —
+   * a flag viaja na entrada/meta do job para o gate pré-adapter do worker
+   * (t4) liberar o estouro previsto sem tocar no provider antes da decisão.
+   */
+  confirmarEstouro?: boolean
 }
 
 /** id de linha `provedores_modelos` por tipo, resolvido do agente do brief. */
@@ -339,6 +352,7 @@ export class PipelineVideo {
       resolucao: estrutura.resolucao,
       utm,
       preferencias: args.preferencias ?? null,
+      ...(args.confirmarEstouro === true ? { guardrails: { confirmarEstouro: true } } : {}),
     }
     let jobId: number
     try {
@@ -352,6 +366,11 @@ export class PipelineVideo {
         entrada: {
           ...entradaBase,
           [CHAVE_META_PIPELINE]: meta,
+          // UC-09 (t5): flag também na entrada — segundo candidato do leitor
+          // do worker; redundância defensiva, ausente = não confirmado.
+          ...(args.confirmarEstouro === true
+            ? { guardrails: { confirmarEstouro: true } }
+            : {}),
         } as NonNullable<Parameters<EnfileiradorService["enfileirarJob"]>[1]["entrada"]>,
       })
       jobId = enfileirado.job.id
