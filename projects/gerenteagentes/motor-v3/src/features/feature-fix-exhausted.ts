@@ -125,10 +125,19 @@ export function createFeatureFixExhaustedHook(
       : null
 
     // (4) Emissão governada — flag §8.3, bloqueio e alerta vêm do catálogo (0117).
+    // GF15: identidade do bloqueio é a FUNCIONALIDADE (§8.2.5, contrato §4
+    // deste módulo: `motor-v3:feature:<id>` / `feature_fix_exhausted`). Sem os
+    // overrides explícitos, um evento vindo de `deployfix-<batchId>` (batchId
+    // presente) cairia no default do primitivo `feature_block`
+    // (`motor-v3:deploy:<batchId>` / `feature_deploy_failed_infra`) e o dedup
+    // colidiria com o bloqueio do lote em vez de registrar o bloqueio por
+    // esgotamento. Syncfix (batchId null) é byte a byte o default já canônico.
     const emission = await emit({
       eventCode: 'feature_fix_exhausted',
       funcionalidadeId,
       batchId,
+      blockReason: 'feature_fix_exhausted',
+      blockCommand: `motor-v3:feature:${funcionalidadeId}`,
       taskId: externalId,
       databaseTaskId: input.context.databaseTaskId ?? null,
       diagnostico: input.errorMessage,
