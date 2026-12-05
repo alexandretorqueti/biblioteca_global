@@ -28,10 +28,14 @@ export const CONTAS_REPOSITORIO_RESOLVEDOR = Symbol("CONTAS_REPOSITORIO_RESOLVED
 export const ENTIDADE_CONTAS = "contas"
 export const ACAO_CONTA_CONECTADA = "conta_conectada"
 export const ACAO_CONTA_DESCONECTADA = "conta_desconectada"
+export const ACAO_CONTA_TESTE_CONEXAO = "conta_teste_conexao"
 
 /** Estados de `status_credencial` escritos por este módulo (schema enum). */
 export const STATUS_CREDENCIAL_CONECTADA = "conectada" as const
 export const STATUS_CREDENCIAL_DESCONECTADA = "desconectada" as const
+// Escritos pelo teste de conexão (subtarefa 2) — mesmos valores do enum.
+export const STATUS_CREDENCIAL_EXPIRADA = "expirada" as const
+export const STATUS_CREDENCIAL_ERRO = "erro" as const
 
 // ============================================================================
 // Projeções e portas
@@ -55,10 +59,23 @@ export interface GravacaoCredencial {
   verificadoEm: Date
 }
 
+/**
+ * Grava APENAS o par status+verificação do teste de conexão (subtarefa 2):
+ * `credencial_ref` NÃO é tocado — o ponteiro permanece para nova tentativa
+ * (diferença deliberada vs. `gravarCredencial`, que reescreve o trio).
+ */
+export interface GravacaoStatus {
+  contaId: number
+  statusCredencial: string
+  verificadoEm: Date
+}
+
 export interface RepositorioContas {
   obterConta(id: number): Promise<LinhaConta | null>
   /** UPDATE condicional por id; false se a linha não existe (corrida). */
   gravarCredencial(input: GravacaoCredencial): Promise<boolean>
+  /** UPDATE condicional só de status_credencial+verificado_em (teste). */
+  gravarStatus(input: GravacaoStatus): Promise<boolean>
   /** INSERT append-only em `audit_log` (helper canônico compartilhado). */
   registrarAudit(evento: EventoAuditoriaLog): Promise<void>
 }
@@ -115,6 +132,16 @@ export class RepositorioContasMySql implements RepositorioContas {
     return Number((res as { affectedRows?: number }).affectedRows ?? 0) > 0
   }
 
+  async gravarStatus(input: GravacaoStatus): Promise<boolean> {
+    const [res] = await this.executor.execute(
+      `UPDATE contas
+          SET status_credencial = ?, verificado_em = ?
+        WHERE id = ?`,
+      [input.statusCredencial, input.verificadoEm, input.contaId],
+    )
+    return Number((res as { affectedRows?: number }).affectedRows ?? 0) > 0
+  }
+
   async registrarAudit(evento: EventoAuditoriaLog): Promise<void> {
     await inserirAuditLog(this.executor, evento)
   }
@@ -146,6 +173,18 @@ export class RepositorioContasMemoria implements RepositorioContas {
       ...atual,
       statusCredencial: input.statusCredencial,
       credencialRef: input.credencialRef,
+      verificadoEm: new Date(input.verificadoEm.getTime()),
+    })
+    return true
+  }
+
+  async gravarStatus(input: GravacaoStatus): Promise<boolean> {
+    const atual = this.contas.get(input.contaId)
+    if (!atual) return false
+    // Deliberado: `credencialRef` intocado — o teste não desconecta a conta.
+    this.contas.set(input.contaId, {
+      ...atual,
+      statusCredencial: input.statusCredencial,
       verificadoEm: new Date(input.verificadoEm.getTime()),
     })
     return true

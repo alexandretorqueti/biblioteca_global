@@ -19,6 +19,14 @@
  * Ordem no `app.module.ts`: registrado ANTES do CrudModule (na prática, antes
  * do HelpDeskModule, primeiro importador do CRUD) para as rotas `contas/*`
  * vencerem o padrão `:slug/:resource` — mesma lição de agenda/cofre/aprovacao.
+ *
+ * Teste de conexão (subtarefa 2): `TESTADORES_CONEXAO` é token
+ * multi-provider — cada testador registrado entra na lista injetada no
+ * registry (um por canalTipo; o curinga `tipos: "*"` do TesterCredencial
+ * cobre os 4 tipos hoje). A t13 (OAuth YouTube real) só adiciona aqui mais um
+ * `{ provide: TESTADORES_CONEXAO, useExisting: ... }` com `tipos: ["youtube"]`
+ * — nenhuma refatoração. `TesteConexaoController` compartilha o prefixo
+ * `contas` (padrão agenda/shortlink de dois controllers por módulo).
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
@@ -31,10 +39,17 @@ import {
   criarResolvedorContasPadrao,
   type ResolvedorDeRepositorioContas,
 } from "./contas.repositorio"
+import { TesteConexaoController } from "./teste-conexao.controller"
+import { TesteConexaoService } from "./teste-conexao.service"
+import {
+  RegistryDeTestadoresConexao,
+  TESTADORES_CONEXAO,
+} from "./testadores/testador-conexao"
+import { TesterCredencial } from "./testadores/tester-credencial"
 
 @Module({
   imports: [AuthModule, CofreModule],
-  controllers: [ContasController],
+  controllers: [ContasController, TesteConexaoController],
   providers: [
     ContasService,
     {
@@ -43,6 +58,12 @@ import {
       useFactory: (factory: ProjectDbFactory): ResolvedorDeRepositorioContas =>
         criarResolvedorContasPadrao(factory),
     },
+    // ── teste de conexão (subtarefa 2) ─────────────────────────────────
+    TesterCredencial,
+    // Multi-provider: a t13 acrescenta aqui o testador OAuth do YouTube.
+    { provide: TESTADORES_CONEXAO, useExisting: TesterCredencial },
+    RegistryDeTestadoresConexao,
+    TesteConexaoService,
   ],
   exports: [ContasService, CONTAS_REPOSITORIO_RESOLVEDOR],
 })
