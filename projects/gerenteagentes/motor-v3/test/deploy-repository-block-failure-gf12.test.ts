@@ -21,9 +21,25 @@
  * 6. fix-forward: nenhum comando/código de revert no caminho de falha do bloco
  *    (invariante por ausência — verificado no fonte do método) e nenhuma
  *    referência a git nas queries gravadas.
+ *
+ * Extensão GF15 (task-p2-1174, subtarefa 2) — portão "máximo 1 deployfix
+ * ABERTA por funcionalidade" ANTES do INSERT em `failBlockBatchAtomically`
+ * (mesma transação do `completeBatch`, espelho do gate da ST1 na primitiva
+ * `feature_create_fix_task`):
+ * 7. deployfix aberta de batch anterior → zero INSERT em `tarefas`, zero
+ *    TASK_CREATED/TASK_RESUME_REQUESTED, eco reusa a tarefa existente com
+ *    skipped='open_fix_task_exists' (bloqueio/revogação/reenfileiramento/
+ *    alerta idênticos à GF12);
+ * 8. deployfix anterior RESOLVIDA (completed/cancelled nos facts) → tarefa nova
+ *    criada normalmente (gate só trava abertas);
+ * 9. syncfix aberta na mesma funcionalidade → NÃO interfere: deployfix é
+ *    criada (famílias não colidem — LIKE `deployfix-%`);
+ * 10. classe infraestrutura → nenhum gate executado, nenhuma tarefa (paridade
+ *     GF12: o portão pertence só ao ramo 'codigo').
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DeployRepository } from '../src/deploy/DeployRepository.js'
+import { CLAUSULA_SQL_TAREFA_ABERTA, PREFIXO_EXTERNAL_ID_DEPLOY_FIX, isTarefaAbertaPorTerminalStatus } from '../src/features/sync-fix-task.js'
 import { createQueueMessage, type QueueMessage } from '../src/queue/index.js'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -43,6 +59,12 @@ interface FakeState {
   bloqueioInserts: Array<Record<string, unknown>>
   tarefaInserts: Array<Record<string, unknown>>
   chatInserts: Array<{ tarefaId: number; texto: string }>
+  /**
+   * GF15: candidatos do portão "máximo 1 deployfix aberta" — o roteador aplica o
+   * predicado canônico (família do LIKE + `isTarefaAbertaPorTerminalStatus` +
+   * escopo da funcionalidade), espelhando o SQL emitido sem duplicá-lo.
+   */
+  openFixTaskRows: Array<{ id: number; external_id: string; terminal_status: string | null; funcionalidade_id?: number }>
   failOn?: string
 }
 
@@ -74,6 +96,7 @@ function fakeState(overrides: Partial<FakeState> = {}): FakeState {
     bloqueioInserts: [],
     tarefaInserts: [],
     chatInserts: [],
+    openFixTaskRows: [],
     ...overrides,
   }
 }
@@ -107,6 +130,18 @@ function route(state: FakeState, sql: string, params: unknown[]): [unknown, unkn
     return [{ affectedRows: 1, insertId: state.chatInserts.length }, []]
   }
   if (normalized.includes('INSERT INTO motor_outbox')) return [{ affectedRows: 1, insertId: state.entries.length }, []]
+  if (normalized.includes('FROM tarefas t LEFT JOIN task_runtime_facts')) {
+    // GF15 — portão "máximo 1 deployfix aberta": simula o predicado canônico do
+    // SQL (LIKE da família paramêtrica + tarefa aberta + funcionalidade) usando o
+    // espelho puro de sync-fix-task (a cláusula em si é assertada nos casos).
+    const prefix = String(params[1] ?? '').replace(/%+$/g, '') || PREFIXO_EXTERNAL_ID_DEPLOY_FIX
+    const rows = state.openFixTaskRows
+      .filter(row => row.external_id.startsWith(prefix)
+        && (row.funcionalidade_id ?? FN_ID) === Number(params[0])
+        && isTarefaAbertaPorTerminalStatus(row.terminal_status))
+      .map(row => ({ id: row.id, external_id: row.external_id }))
+    return [rows, []]
+  }
   if (normalized.includes('SELECT f.merge_commit_sha')) return [state.factRows, []]
   if (normalized.includes('depends_on_task_id IN')) return [[], []]
   if (normalized.includes("WHERE dr.status='pending'")) return [[], []]
@@ -382,5 +417,128 @@ describe('GF12 subtarefa 3 — completeBatch falha definitiva do bloco', () => {
     const revertLines = body.split('\n').filter(line => /revert/i.test(line))
     expect(revertLines.length).toBeGreaterThan(0)
     expect(revertLines.every(line => line.includes('NÃO faça revert'))).toBe(true)
+  })
+})
+
+describe('GF15 subtarefa 2 — portão antipilha "máximo 1 deployfix aberta" no failBlockBatchAtomically', () => {
+  const GATE_FRAGMENT = 'FROM tarefas t LEFT JOIN task_runtime_facts'
+
+  it('(a) deployfix aberta de batch anterior: zero INSERT/zero eventos de tarefa + reuso no eco, com bloqueio/revogação/reenfileiramento/alerta idênticos à GF12', async () => {
+    const state = fakeState({
+      openFixTaskRows: [{ id: 777, external_id: 'deployfix-batch-anterior', terminal_status: null }],
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const taskIds = await makeRepo(state).completeBatch(BATCH, false, REASON_CODIGO, sourceMessage())
+    expect(taskIds).toEqual(['task-a', 'task-b'])
+
+    // Gate: predicado canônico reusado (mesma cláusula da ST1), família
+    // deployfix- e escopo da funcionalidade — sem SQL duplicado.
+    const gateSql = sqlsWith(state, GATE_FRAGMENT)
+    expect(gateSql).toHaveLength(1)
+    expect(gateSql[0]).toContain(CLAUSULA_SQL_TAREFA_ABERTA)
+    const gateParams = state.entries[indexOfSql(state, GATE_FRAGMENT)].params as unknown[]
+    expect(gateParams).toEqual([FN_ID, `${PREFIXO_EXTERNAL_ID_DEPLOY_FIX}%`])
+    // Roda DENTRO da transação (mesma conexão: begin < gate < commit).
+    const idxBegin = state.entries.findIndex(entry => entry.kind === 'begin')
+    const idxGate = indexOfSql(state, GATE_FRAGMENT)
+    const idxCommit = state.entries.findIndex(entry => entry.kind === 'commit')
+    expect(idxBegin).toBeLessThan(idxGate)
+    expect(idxGate).toBeLessThan(idxCommit)
+
+    // Antipilha: nenhum INSERT em tarefas, nenhum TASK_CREATED/TASK_RESUME_REQUESTED.
+    expect(state.tarefaInserts).toHaveLength(0)
+    expect(sqlsWith(state, 'INSERT INTO tarefas')).toHaveLength(0)
+    const types = outboxEntries(state)
+    expect(types.filter(t => t.type === 'TASK_CREATED')).toHaveLength(0)
+    expect(types.filter(t => t.type === 'TASK_RESUME_REQUESTED')).toHaveLength(0)
+
+    // Demais efeitos da GF12 inalterados: revogação, UM bloqueio da
+    // funcionalidade, reenfileiramento, alerta por membro, TASK_BLOCKED suprimido.
+    expect(sqlsWith(state, 'UPDATE funcionalidades SET deploy_autorizado=0')).toHaveLength(1)
+    expect(state.bloqueioInserts).toHaveLength(1)
+    expect(state.bloqueioInserts[0]).toMatchObject({
+      funcionalidade_id: FN_ID, block_reason: 'feature_deploy_failed_code', block_command: `motor-v3:deploy:${BATCH}`,
+    })
+    const requeueParams = state.entries[indexOfSql(state, "SET status='pending', batch_id=NULL")].params as unknown[]
+    expect(String(requeueParams[0])).toContain('deploy_bloco_codigo:')
+    expect(state.chatInserts).toHaveLength(2)
+    expect(state.chatInserts.every(c => c.texto.includes(`[motor-v3:feature-deploy-failed:${FN_ID}:${BATCH}]`))).toBe(true)
+    expect(types.filter(t => t.type === 'TASK_BLOCKED')).toHaveLength(0)
+    expect(types.filter(t => t.type === 'DEPLOY_BATCH_FAILED')).toHaveLength(1)
+
+    // Eco: reuso da tarefa existente + marcador de skip.
+    const events = echoed(logSpy, 'feature_deploy_failed_code')
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({
+      funcionalidadeId: FN_ID,
+      batchId: BATCH,
+      fixTaskExternalId: 'deployfix-batch-anterior',
+      skipped: 'open_fix_task_exists',
+      existingTaskId: 777,
+    })
+  })
+
+  it('(b) deployfix anterior resolvida (completed/cancelled nos facts): gate não trava e a tarefa do lote é criada normalmente, sem skipped no eco', async () => {
+    const state = fakeState({
+      openFixTaskRows: [
+        { id: 700, external_id: 'deployfix-batch-passado', terminal_status: 'completed' },
+        { id: 701, external_id: 'deployfix-batch-abortado', terminal_status: 'cancelled' },
+      ],
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    await makeRepo(state).completeBatch(BATCH, false, REASON_CODIGO, sourceMessage())
+
+    expect(sqlsWith(state, GATE_FRAGMENT)).toHaveLength(1)
+    expect(state.tarefaInserts).toHaveLength(1)
+    expect(state.tarefaInserts[0]).toMatchObject({ external_id: `deployfix-${BATCH}`, funcionalidade_id: FN_ID })
+    const types = outboxEntries(state)
+    expect(types.filter(t => t.type === 'TASK_CREATED').map(t => t.taskId)).toEqual([`deployfix-${BATCH}`])
+    expect(types.filter(t => t.type === 'TASK_RESUME_REQUESTED').map(t => t.taskId)).toEqual([`deployfix-${BATCH}`])
+    const events = echoed(logSpy, 'feature_deploy_failed_code')
+    expect(events).toHaveLength(1)
+    expect(events[0].fixTaskExternalId).toBe(`deployfix-${BATCH}`)
+    // Caminho sem tarefa aberta: eco byte a byte o da GF12 (sem chaves extras).
+    expect(events[0]).not.toHaveProperty('skipped')
+    expect(events[0]).not.toHaveProperty('existingTaskId')
+  })
+
+  it('(c) lote com syncfix aberta na mesma funcionalidade: famílias não colidem e a deployfix é criada', async () => {
+    const state = fakeState({
+      openFixTaskRows: [{ id: 800, external_id: 'syncfix-88-abc123', terminal_status: null }],
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    await makeRepo(state).completeBatch(BATCH, false, REASON_CODIGO, sourceMessage())
+
+    // O gate pergunta SÓ a família deployfix- (LIKE paramétrico) — a syncfix
+    // aberta não interfere.
+    const gateParams = state.entries[indexOfSql(state, GATE_FRAGMENT)].params as unknown[]
+    expect(String(gateParams[1])).toBe(`${PREFIXO_EXTERNAL_ID_DEPLOY_FIX}%`)
+    expect(state.tarefaInserts).toHaveLength(1)
+    expect(state.tarefaInserts[0]).toMatchObject({ external_id: `deployfix-${BATCH}`, funcionalidade_id: FN_ID })
+    const types = outboxEntries(state)
+    expect(types.filter(t => t.type === 'TASK_CREATED')).toHaveLength(1)
+    expect(types.filter(t => t.type === 'TASK_RESUME_REQUESTED')).toHaveLength(1)
+    const events = echoed(logSpy, 'feature_deploy_failed_code')
+    expect(events[0]).not.toHaveProperty('skipped')
+  })
+
+  it('(d) classe infraestrutura: continua sem tarefa e sem nenhum gate', async () => {
+    const state = fakeState({
+      // Mesmo com uma deployfix aberta seeded, o ramo infra jamais consulta o gate.
+      openFixTaskRows: [{ id: 777, external_id: 'deployfix-batch-anterior', terminal_status: null }],
+    })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    await makeRepo(state).completeBatch(BATCH, false, REASON_INFRA, sourceMessage())
+
+    expect(sqlsWith(state, GATE_FRAGMENT)).toHaveLength(0)
+    expect(sqlsWith(state, 'INSERT INTO tarefas')).toHaveLength(0)
+    expect(state.tarefaInserts).toHaveLength(0)
+    expect(state.bloqueioInserts).toHaveLength(1)
+    const types = outboxEntries(state)
+    expect(types.filter(t => t.type === 'TASK_CREATED')).toHaveLength(0)
+    const events = echoed(logSpy, 'feature_deploy_failed_infra')
+    expect(events).toHaveLength(1)
+    expect(events[0].fixTaskExternalId).toBeNull()
+    expect(events[0]).not.toHaveProperty('skipped')
   })
 })
