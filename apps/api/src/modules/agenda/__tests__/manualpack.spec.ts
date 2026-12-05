@@ -29,6 +29,7 @@
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Readable } from "node:stream"
 import { promisify } from "node:util"
@@ -416,7 +417,10 @@ function semearArtefatos(): void {
 }
 
 beforeAll(async () => {
-  dirTmp = await mkdtemp(join(process.cwd(), ".tmp-manualpack-"))
+  // tmpdir do SO (como todo o resto da suíte): o diretório de trabalho do
+  // repositório é alvo de operações git/worktree concorrentes — zip temporário
+  // ali pode sumir no meio do `unzip` (falha intermitente do gate, 2026-12-05).
+  dirTmp = await mkdtemp(join(tmpdir(), "manualpack-"))
   const moduleRef = await Test.createTestingModule({
     imports: [JwtModule.register({ secret: SECRET })],
     controllers: [AgendaController],

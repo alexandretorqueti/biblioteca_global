@@ -18,7 +18,10 @@ import { ObjetoExistenteError } from "@biblioteca-global/storage"
 import { StorageService } from "../storage.service"
 import type { EnvService } from "../../../config/env.service"
 
-const RAIZ = resolve(__dirname, "../.tmp-test")
+// Subdiretório PRÓPRIO: o `rm(RAIZ)` do beforeAll/afterAll roda em fork
+// concorrente ao do storage.controller.spec.ts — compartilhar a raiz apaga
+// fixtures um do outro (corrida observada no gate, 2026-12-05).
+const RAIZ = resolve(__dirname, "../.tmp-test/service")
 let diretorio = ""
 
 function envFake(dir: string): EnvService {
