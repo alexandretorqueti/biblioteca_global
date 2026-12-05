@@ -8,9 +8,11 @@
  * VERDADEIRO roda sobre pool mysql2 fake (só SELECTs — ManualPack não escreve
  * no banco) e o `StorageService` é substituído por um fake em memória com a
  * SEMÂNTICA real do driver (put em chave existente → ObjetoExistenteError;
- * etag = sha256 hex). O ZIP é validado por LEITOR INDEPENDENTE (`unzip`
- * Info-ZIP, disponível no container): listagem `-Z1`, teste de CRC `-t` e
- * extração `-p` — nada de parser próprio validando o próprio writer.
+ * etag = sha256 hex). O ZIP é validado por LEITOR INDEPENDENTE (`unzip` do
+ * sistema — Info-ZIP OU BusyBox, usando apenas flags comuns aos dois:
+ * listagem `-l`, teste de CRC `-t`, extração `-p`). Nada de parser próprio
+ * validando o próprio writer. ATENÇÃO: `-Z/-Z1` é exclusivo do Info-ZIP e o
+ * container do gate tem BusyBox unzip (macete do bloqueio macro-7/1843).
  *
  * As asserções provam, critério por critério:
  *  - post.md bate 1:1 com os metadados da peça aprovada (assert literal do
@@ -307,8 +309,21 @@ async function arquivoZip(bytes: Buffer): Promise<string> {
 }
 
 async function unzipLista(arquivo: string): Promise<string[]> {
-  const { stdout } = await execArquivo("unzip", ["-Z1", arquivo])
-  return stdout.split("\n").map((l) => l.trim()).filter(Boolean)
+  // `unzip -Z1` (zipinfo) é opção exclusiva do Info-ZIP: o container do gate
+  // tem BusyBox unzip (`usage: [-lnojpqK]`) e sai com exit code 1 em qualquer
+  // pack — falha determinística, não corrida (bloqueio macro-7/1843, 2026-12-05).
+  // `unzip -l` imprime a tabela "Length Date Time Name" na MESMA ordem do
+  // diretório central (= ordem de gravação) nas duas implementações; ficamos
+  // com as linhas de 4 colunas e descartamos cabeçalho, separadores e resumo
+  // (o resumo tem só 3 tokens). Nomes de entrada do pack são controlados
+  // (`nomeArquivoSeguro`), sem espaços.
+  const { stdout } = await execArquivo("unzip", ["-l", arquivo])
+  const nomes: string[] = []
+  for (const linha of stdout.split("\n")) {
+    const m = /^\s*\d+\s+\S+\s+\S+\s+(\S+)\s*$/.exec(linha)
+    if (m?.[1]) nomes.push(m[1])
+  }
+  return nomes
 }
 
 async function unzipConteudo(arquivo: string, nome: string): Promise<Buffer> {
