@@ -36,6 +36,7 @@
  *    sobe para a política de retry da fila (fail-closed por construção).
  */
 import { Logger } from "@nestjs/common"
+import { SQL_INSERIR_AUDIT_LOG } from "../../common/logs/audit-sql"
 import { validarFaceless } from "../guardrails/faceless"
 import {
   ACAO_AUDIT_BLOQUEIO_ESGOTADO,
@@ -218,9 +219,11 @@ export interface DependenciasGuardrailsWorker {
   logger?: Pick<Logger, "error" | "warn">
 }
 
-const SQL_INSERIR_AUDIT = `
-  INSERT INTO audit_log (ator, acao, entidade, entidade_id, payload)
-  VALUES (?, ?, ?, ?, ?)`
+/**
+ * INSERT de auditoria do gate — SQL canônico compartilhado (extraído para
+ * `common/logs/audit-sql.ts` na subtarefa 6; mesma string, mesmo contrato
+ * append-only). Falha de escrita NÃO libera a geração (fail-closed).
+ */
 
 /**
  * Bloqueio do gate → INSERT em `audit_log` com os MESMOS códigos de t3
@@ -241,7 +244,7 @@ async function auditarBloqueioWorker(
   const log = deps.logger ?? new Logger("GuardrailsWorker")
   try {
     const executor = await deps.resolvedorExecutor.paraProjeto(args.projetoId)
-    await executor.execute(SQL_INSERIR_AUDIT, [
+    await executor.execute(SQL_INSERIR_AUDIT_LOG, [
       ATOR_GUARDRAIL_PREGERACAO,
       args.acao,
       args.entidade,
