@@ -69,6 +69,11 @@ export type CodigoRecusaAgenda =
   | "publicacao_nao_reagendavel"
   | "estado_concorrente"
   | "short_code_esgotado"
+  // ManualPack (subtarefa 2):
+  | "rev_diferente_aprovada"
+  | "artefato_ausente"
+  | "publicacao_nao_embalavel"
+  | "manualpack_esgotado"
 
 /** Agendamento recusado antes/durante a escrita — sempre com motivo legível. */
 export class ErroAgendaRecusada extends Error {

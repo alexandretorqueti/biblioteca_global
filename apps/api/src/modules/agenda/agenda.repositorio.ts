@@ -54,6 +54,18 @@ export const STATUS_PUBLICACAO_ATIVA = [
   "manual_pendente",
 ] as const
 
+/**
+ * Estados da peça que carregam a aprovação do gate (§10: `aprovada` e tudo
+ * que só se alcança POR ela). A rev corrente da linhagem do ManualPack é a
+ * MAIOR `rev` neste conjunto (subtarefa 2 — "a linha DA PEÇA APROVADA").
+ */
+export const STATUS_APROVADAS_LINHAGEM = [
+  "aprovada",
+  "agendada",
+  "publicando",
+  "publicada",
+] as const
+
 // ============================================================================
 // Projeções e portas
 // ============================================================================
@@ -84,6 +96,28 @@ export interface PublicacaoAgenda {
 export interface CampanhaUtm {
   id: number
   utmCampaign: string
+}
+
+/** Projeção da peça para o ManualPack (metadados + artefatos da rev). */
+export interface PecaPack {
+  id: number
+  briefId: number
+  rev: number
+  status: string
+  artefinalUrl: string | null
+  thumbnailUrl: string | null
+  metadados: Record<string, unknown> | null
+  pecaOrigemId: number | null
+}
+
+/** Projeção da publicação para o ManualPack (shortlink do post.md). */
+export interface PublicacaoPack {
+  id: number
+  pecaId: number
+  canalId: number
+  status: string
+  shortlink: string | null
+  shortCode: string | null
 }
 
 /** Args da transação de agendamento (peça aprovada → agendada + publicação). */
@@ -140,6 +174,15 @@ export interface RepositorioAgenda {
   listarPecasAprovadasPorCanal(canalId: number): Promise<PecaAgenda[]>
   /** Ids de peças do canal com publicação ATIVA (idempotência do lote). */
   idsComPublicacaoAtiva(canalId: number): Promise<Set<number>>
+  /** Leituras do ManualPack (subtarefa 2) — só SELECT, sem transação. */
+  obterPublicacaoPack(id: number): Promise<PublicacaoPack | null>
+  obterPecaPack(id: number): Promise<PecaPack | null>
+  /**
+   * Maior `rev` da linhagem (brief) em estado aprovado-ou-posterior
+   * (`STATUS_APROVADAS_LINHAGEM`); `null` quando a linhagem não tem nenhuma
+   * peça aprovada corrente.
+   */
+  revAprovadaCorrenteDaLinhagem(briefId: number): Promise<number | null>
 }
 
 // ============================================================================
@@ -296,6 +339,58 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
       [canalId, ...STATUS_PUBLICACAO_ATIVA],
     )
     return new Set((linhas as Record<string, unknown>[]).map((l) => Number(l.peca_id)))
+  }
+
+  async obterPublicacaoPack(id: number): Promise<PublicacaoPack | null> {
+    const [linhas] = await this.pool.execute(
+      `SELECT id, peca_id, canal_id, status, shortlink, short_code
+         FROM publicacoes WHERE id = ? LIMIT 1`,
+      [id],
+    )
+    const bruto = (linhas as Record<string, unknown>[])[0]
+    if (!bruto) return null
+    return {
+      id: Number(bruto.id),
+      pecaId: Number(bruto.peca_id),
+      canalId: Number(bruto.canal_id),
+      status: comoTexto(bruto.status) ?? "",
+      shortlink: comoTexto(bruto.shortlink),
+      shortCode: comoTexto(bruto.short_code),
+    }
+  }
+
+  async obterPecaPack(id: number): Promise<PecaPack | null> {
+    const [linhas] = await this.pool.execute(
+      `SELECT id, brief_id, rev, status, artefinal_url, thumbnail_url, metadados,
+              peca_origem_id
+         FROM pecas WHERE id = ? LIMIT 1`,
+      [id],
+    )
+    const bruto = (linhas as Record<string, unknown>[])[0]
+    if (!bruto) return null
+    const origem = comoNumero(bruto.peca_origem_id)
+    return {
+      id: Number(bruto.id),
+      briefId: Number(bruto.brief_id),
+      rev: comoNumero(bruto.rev) ?? 1,
+      status: comoTexto(bruto.status) ?? "",
+      artefinalUrl: comoTexto(bruto.artefinal_url),
+      thumbnailUrl: comoTexto(bruto.thumbnail_url),
+      metadados: comoObjeto(bruto.metadados),
+      pecaOrigemId: bruto.peca_origem_id == null ? null : origem,
+    }
+  }
+
+  async revAprovadaCorrenteDaLinhagem(briefId: number): Promise<number | null> {
+    const [linhas] = await this.pool.execute(
+      `SELECT MAX(rev) AS rev FROM pecas
+        WHERE brief_id = ? AND status IN (?, ?, ?, ?)`,
+      [briefId, ...STATUS_APROVADAS_LINHAGEM],
+    )
+    const bruto = (linhas as Record<string, unknown>[])[0]
+    if (!bruto) return null
+    const rev = comoNumero(bruto.rev)
+    return bruto.rev == null || rev === null ? null : rev
   }
 
   async aplicarAgendamento(args: EscritaAgendamento): Promise<ResultadoAgendamento> {
