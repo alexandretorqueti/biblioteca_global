@@ -123,6 +123,9 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // POST /api/agenda/{agendar,reagendar,proxima-janela} — só peça aprovada
     // agenda (MaquinaFluxoService §10 reutilizada), publicação 'agendada' +
     // transição da peça + audit_log com shortlink UTM na MESMA transação.
+    // Desde a subtarefa 5 o módulo também expõe a rota PÚBLICA
+    // GET /api/p/:code (shortlink UTM com contagem de cliques) — 2 segmentos,
+    // mesma regra de ordem abaixo (estática `p/:code` vence `:slug/:resource`).
     // Ordem IMPORTANTE: ANTES do HelpDeskModule — `agenda/agendar` tem 2
     // segmentos e o DFS do HelpDesk injeta o CrudModule (catch-all POST
     // `:slug/:resource`) no stack ~#185; registrado depois, o CRUD sombreia a

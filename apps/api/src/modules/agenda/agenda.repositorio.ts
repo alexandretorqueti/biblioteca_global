@@ -783,8 +783,9 @@ function ehPoolMysql2(cand: unknown): boolean {
 }
 
 // Extrai o pool mysql2 da connection drizzle do projeto (mesma rotina de
-// `fluxo/fluxo.repositorio.ts`; nunca abre pool próprio).
-function poolDoDb(db: unknown): MySqlPool {
+// `fluxo/fluxo.repositorio.ts`; nunca abre pool próprio). Exportado para o
+// repositório do shortlink público (st5) — mesma conexão do projeto, um pool só.
+export function poolDoDb(db: unknown): MySqlPool {
   const bruto = db as { $client?: unknown; promise?: () => unknown } | null
   if (ehPoolMysql2(bruto?.$client)) return bruto?.$client as MySqlPool
   if (typeof bruto?.promise === "function" && ehPoolMysql2(bruto.promise())) {

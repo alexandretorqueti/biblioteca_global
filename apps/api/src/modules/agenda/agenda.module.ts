@@ -16,7 +16,10 @@
  *
  * Ordem no `app.module.ts`: registrado ANTES do CrudModule para as rotas
  * `agenda/*` vencerem o catch-all `:slug/:resource` (3 segmentos; mesma regra
- * documentada de Fluxo/Orquestrador).
+ * documentada de Fluxo/Orquestrador). Desde a subtarefa 5 vale também para a
+ * rota PÚBLICA `p/:code` (2 segmentos, `ShortlinkController`): o módulo já é
+ * importado antes do HelpDesk (primeiro importador do CrudModule), então a
+ * estática `p/:code` registra antes do padrão `:slug/:resource` no Express.
  */
 import { Module } from "@nestjs/common"
 
@@ -27,6 +30,8 @@ import { FluxoModule } from "../fluxo/fluxo.module"
 import { RealtimeModule } from "../realtime/realtime.module"
 import { StorageModule } from "../storage/storage.module"
 import { AgendaController } from "./agenda.controller"
+import { ShortlinkController } from "./shortlink.controller"
+import { ShortlinkService } from "./shortlink.service"
 import {
   AGENDA_REPOSITORIO_RESOLVEDOR,
   criarResolvedorAgendaPadrao,
@@ -43,10 +48,13 @@ import { PackService } from "./pack.service"
 
 @Module({
   imports: [AuthModule, FluxoModule, StorageModule, RealtimeModule],
-  controllers: [AgendaController],
+  controllers: [AgendaController, ShortlinkController],
   providers: [
     AgendaService,
     PackService,
+    // Subtarefa 5: shortlink público (GET /api/p/:code) — resolve projeto pelo
+    // slug fixo no core (mesma porta do worker) e conta cliques best-effort.
+    ShortlinkService,
     // Subtarefa 3: worker "na hora" — instancia junto do módulo (eager como
     // BillingReconciler); onModuleInit liga o setInterval(.unref()).
     AgendadorPublicacaoService,
