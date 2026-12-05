@@ -101,6 +101,14 @@ export interface ContextoGanchoPreGeracaoArte {
   canal: CanalArte
   campanha: CampanhaArte | null
   especificacao: EspecificacaoArte
+  /**
+   * Confirmação UC-09 da sessão (subtarefa 5): `true` somente quando o Admin
+   * confirmou o estouro explicitamente no pedido. Aditivo — fakes antigos da
+   * t4 simplesmente ignoram o campo (e o gancho trata ausente como `false`).
+   */
+  confirmarEstouro?: boolean
+  /** Autor da confirmação (ator da auditoria `audit_log.ator`). */
+  confirmarEstouroAtor?: string
 }
 
 export type ResultadoGanchoPreGeracaoArte =
@@ -296,6 +304,13 @@ export interface IniciarArteArgs {
    * Precedência: `briefs.modeloOverrides.imagem` > preferido > 1ª ativa.
    */
   provedorPreferido?: number | null
+  /**
+   * Confirmação UC-09 (subtarefa 5): viaja do body da request até o contexto
+   * dos ganchos; `true` libera o estouro previsto com auditoria do ator.
+   */
+  confirmarEstouro?: boolean
+  /** Usuário da sessão que confirmou (ator da auditoria). */
+  confirmarEstouroAtor?: string
 }
 
 export interface ResultadoInicioArte {
@@ -421,6 +436,8 @@ export class PipelineArte {
           canal,
           campanha,
           especificacao,
+          confirmarEstouro: args.confirmarEstouro === true,
+          confirmarEstouroAtor: args.confirmarEstouroAtor,
         })
       } catch (erro) {
         if (erro instanceof ErroPreGeracaoArte) throw erro
@@ -479,6 +496,10 @@ export class PipelineArte {
     const entrada = {
       ...this.montarEntrada(brief, linha, especificacao, prompt),
       [CHAVE_META_PIPELINE]: meta,
+      // UC-09 (t5): a confirmação explícita viaja REGISTRADA no job — o gate
+      // do worker (`lerGuardrailsDoJob`) e a trilha de auditoria lêem daqui.
+      // Ausente = não confirmado (contract da t4).
+      ...(args.confirmarEstouro === true ? { guardrails: { confirmarEstouro: true } } : {}),
     } as NonNullable<Parameters<EnfileiradorService["enfileirarJob"]>[1]["entrada"]>
     let jobId: number
     try {

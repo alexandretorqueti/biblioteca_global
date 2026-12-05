@@ -19,9 +19,14 @@
  * Fora do escopo (outras subtarefas): faceless/orçamento (t4 — ganchos já
  * acoplados nos pipelines), kanban UI (t5), publicação (M2).
  */
-import { Inject, Injectable, Logger } from "@nestjs/common"
+import { Inject, Injectable, Logger, Optional } from "@nestjs/common"
 
 import type { FilaRepositorio, JobFila } from "../../common/fila/tipos"
+import {
+  ORCAMENTO_SEMANAL_SERVICE,
+  type OrcamentoSemanalService,
+} from "../guardrails/orcamento.service"
+import type { SituacaoOrcamento } from "../guardrails/orcamento"
 import { ProvedorRegistry } from "./adapters/registry"
 import { ORQUESTRADOR_FILA_RESOLVEDOR } from "./fila-resolvedor"
 import type { ResolvedorDeFilas } from "./fila-resolvedor"
@@ -64,6 +69,13 @@ export interface SolicitarGeracaoArgs {
    * overrides do brief e ACIMA da 1ª linha ativa.
    */
   agenteId?: number | null
+  /**
+   * UC-09 (t5): confirmação explícita de estouro vinda do body da request
+   * (Admin na sessão). Threaded até os ganchos e a entrada/meta dos jobs.
+   */
+  confirmarEstouro?: boolean
+  /** Usuário da sessão que confirmou (ator da auditoria `audit_log.ator`). */
+  confirmarEstouroAtor?: string
 }
 
 export interface ResultadoSolicitacaoGeracao {
@@ -92,6 +104,9 @@ export interface NovaRevisaoArgs {
   prompt?: string
   totalTelas?: number
   agenteId?: number | null
+  /** UC-09 (t5): mesmo contrato de `SolicitarGeracaoArgs` (BodyRevisao). */
+  confirmarEstouro?: boolean
+  confirmarEstouroAtor?: string
 }
 
 export interface StatusConsolidadoJob {
@@ -140,6 +155,13 @@ export class GeracaoService {
     private readonly arteRepo: ResolvedorDeRepositorioArte,
     @Inject(ORQUESTRADOR_FILA_RESOLVEDOR)
     private readonly filas: ResolvedorDeFilas,
+    // UC-09 (t5): GET /geracao/orcamento lê a MESMA fonte dos ganchos
+    // (situação da semana ISO corrente via OrcamentoSemanalService). Opcional
+    // para não quebrar construções unitárias antigas da fachada — quando
+    // ausente, a leitura de situação falha explícita (nunca inventa número).
+    @Optional()
+    @Inject(ORCAMENTO_SEMANAL_SERVICE)
+    private readonly orcamentoSemana?: OrcamentoSemanalService,
   ) {}
 
   // ── UC de solicitação ─────────────────────────────────────────────────────
@@ -172,6 +194,8 @@ export class GeracaoService {
         briefId: brief.id,
         prompt: args.prompt,
         provedorPreferido: preferencias.image ?? null,
+        confirmarEstouro: args.confirmarEstouro,
+        confirmarEstouroAtor: args.confirmarEstouroAtor,
       })
       return this.resultado(brief.formato, r.pecaId, [r.jobId], r.rev, r.custoEstimadoCentavos, r.utm, precedencia)
     }
@@ -183,6 +207,8 @@ export class GeracaoService {
         prompt: args.prompt,
         totalTelas: args.totalTelas,
         provedorPreferido: preferencias.image ?? null,
+        confirmarEstouro: args.confirmarEstouro,
+        confirmarEstouroAtor: args.confirmarEstouroAtor,
       })
       return this.resultado(brief.formato, r.pecaId, r.jobIds, r.rev, r.custoEstimadoCentavos, r.utm, precedencia)
     }
@@ -193,6 +219,7 @@ export class GeracaoService {
       briefId: brief.id,
       prompt: args.prompt,
       preferencias,
+      confirmarEstouro: args.confirmarEstouro === true,
     })
     return this.resultado(r.formato, r.pecaId, [r.jobId], r.rev, r.custoEstimadoCentavos, r.utm, precedencia)
   }
@@ -244,6 +271,8 @@ export class GeracaoService {
         pecaOrigemId: origem.id,
         prompt,
         provedorPreferido: preferencias.image ?? null,
+        confirmarEstouro: args.confirmarEstouro,
+        confirmarEstouroAtor: args.confirmarEstouroAtor,
       })
       return this.resultado(brief.formato, r.pecaId, [r.jobId], r.rev, r.custoEstimadoCentavos, r.utm, precedencia)
     }
@@ -256,6 +285,8 @@ export class GeracaoService {
         prompt,
         totalTelas: args.totalTelas,
         provedorPreferido: preferencias.image ?? null,
+        confirmarEstouro: args.confirmarEstouro,
+        confirmarEstouroAtor: args.confirmarEstouroAtor,
       })
       return this.resultado(brief.formato, r.pecaId, r.jobIds, r.rev, r.custoEstimadoCentavos, r.utm, precedencia)
     }
@@ -266,11 +297,27 @@ export class GeracaoService {
       pecaOrigemId: origem.id,
       prompt,
       preferencias,
+      confirmarEstouro: args.confirmarEstouro === true,
     })
     return this.resultado(r.formato, r.pecaId, [r.jobId], r.rev, r.custoEstimadoCentavos, r.utm, precedencia)
   }
 
   // ── status consolidado (kanban t5 / GET /geracao/:slug/status) ───────────
+
+  /**
+   * UC-09 (t5): situação do orçamento da semana ISO CORRENTE para o modal de
+   * estouro montar-se (`GET /geracao/orcamento`). Mesma fonte das decisões do
+   * gancho: `OrcamentoSemanalService.resolverSituacao` (gasto = SUM de
+   * `custo_real` da janela). Previsto não existe aqui (leitura pura): 0.
+   */
+  async situacaoOrcamentoAtual(projetoId: number): Promise<SituacaoOrcamento> {
+    if (!this.orcamentoSemana) {
+      throw new Error(
+        "GeracaoService: OrcamentoSemanalService não configurado no módulo — GET /geracao/orcamento indisponível",
+      )
+    }
+    return this.orcamentoSemana.resolverSituacao(projetoId)
+  }
 
   async statusConsolidado(args: { projetoId: number; briefId: number }): Promise<StatusConsolidado> {
     const repo = await this.arteRepo.paraProjeto(args.projetoId)

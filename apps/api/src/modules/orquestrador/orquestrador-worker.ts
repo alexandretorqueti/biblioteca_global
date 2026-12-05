@@ -30,8 +30,17 @@
  * Etapas locais do pipeline (render/montagem/verificacao sem adapter) são
  * plugáveis via `registrarHandler(tipo, fn)` — é assim que a subtarefa de
  * pipelines (§FR-02.1) injeta ffmpeg/headless/cheque sem tocar aqui.
+ *
+ * Gate pré-adapter (macro #11, guard-rails — subtarefa 4): antes de
+ * QUALQUER dispatch (handler custom ou adapter), jobs sem meta do pipeline
+ * de arte/carrossel passam por `GuardrailsPreAdapterWorker` (token
+ * `ORQUESTRADOR_GUARDRAILS`, default no-op). Bloqueio faceless/orçamento →
+ * `FalhaPermanenteError` com o motivo nos logs (padrão de erro da fila:
+ * job vai a 'falho', retry não é gasto, a fila não trava). Arte/carrossel
+ * já foram validados pelos ganchos do pipeline no enfileiramento e não são
+ * re-validados aqui.
  */
-import { Inject, Injectable, Logger, OnModuleDestroy } from "@nestjs/common"
+import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from "@nestjs/common"
 import {
   FalhaPermanenteError,
   FalhaTransitoriaError,
@@ -64,6 +73,12 @@ import {
   ORQUESTRADOR_NOTIFICADOR,
   type NotificadorFalha,
 } from "./notificador-falha"
+import {
+  BloqueioGuardrailWorkerError,
+  GUARDRAILS_PRE_ADAPTER_NOOP,
+  ORQUESTRADOR_GUARDRAILS,
+  type GuardrailsPreAdapterWorker,
+} from "./guardrails-worker"
 import { variarPrompt } from "./variacao"
 
 // ============================================================================
@@ -163,6 +178,8 @@ export interface OrquestradorWorkerDeps {
   registry: ProvedorRegistry
   jobs: RepositorioJobsOrquestrador
   notificador?: NotificadorFalha | null
+  /** Gate pré-adapter (guard-rails); ausente → no-op (specs preservadas). */
+  guardrails?: GuardrailsPreAdapterWorker | null
 }
 
 export type OrquestradorWorkerOpcoes = Omit<FilaWorkerOptions, "onEvento"> & {
@@ -193,12 +210,15 @@ export class OrquestradorWorker {
     string,
     Array<(ctx: ContextoExecucaoJob, resultado: ResultadoHandlerJob) => Promise<void>>
   >()
+  /** Guard-rails pré-adapter (subtarefa 4); no-op quando o deps não traz. */
+  private readonly guardrails: GuardrailsPreAdapterWorker
   private readonly filaWorker: FilaWorker
 
   constructor(
     private readonly deps: OrquestradorWorkerDeps,
     opcoes: OrquestradorWorkerOpcoes = {},
   ) {
+    this.guardrails = deps.guardrails ?? GUARDRAILS_PRE_ADAPTER_NOOP
     const { onEvento, ...filaOps } = opcoes
     this.filaWorker = new FilaWorker(
       deps.fila,
@@ -307,6 +327,31 @@ export class OrquestradorWorker {
     // `prompt_final` da tentativa corrente ANTES de chamar qualquer provedor
     // (crash no meio deixa rastro do que foi enviado).
     await this.deps.jobs.gravarPromptFinal(job.id, promptVariado)
+
+    // Gate pré-adapter (guard-rails, subtarefa 4): fecha o vão da cadeia de
+    // vídeo — roteiro/imagem (B-roll)/tts/render/verificacao chegam aqui sem
+    // os ganchos de arte/carrossel. Faceless sobre o prompt/prompt_final da
+    // tentativa (a variação do retry re-passa pelo gate) + orçamento pelo
+    // `meta.guardrails` do job. Bloqueio = falha PERMANENTE: o job vai a
+    // 'falho' com o motivo nos logs, o provider não é tocado, a fila segue.
+    try {
+      await this.guardrails.avaliar({
+        projetoId: this.deps.projetoId,
+        jobId: job.id,
+        jobTipo: job.tipo ?? detalhe?.tipo ?? null,
+        attempt,
+        rev: job.rev ?? detalhe?.rev ?? null,
+        promptBase,
+        promptFinalTentativa: promptVariado,
+        entradaBase: ctx.entradaBase,
+        custoEstimadoCentavos: job.custoEstimadoCentavos,
+      })
+    } catch (erro) {
+      if (erro instanceof BloqueioGuardrailWorkerError) {
+        throw new FalhaPermanenteError(erro.message, { cause: erro })
+      }
+      throw erro
+    }
 
     const custom = this.handlers.get(job.tipo ?? "")
     const resultado: ResultadoHandlerJob = custom
@@ -431,6 +476,11 @@ export class OrquestradorWorkerService implements OnModuleDestroy {
     @Inject(ORQUESTRADOR_JOBS_RESOLVEDOR) private readonly jobs: ResolvedorDeJobsOrquestrador,
     @Inject(ORQUESTRADOR_NOTIFICADOR) private readonly notificador: NotificadorFalha,
     @Inject(ProvedorRegistry) private readonly registry: ProvedorRegistry,
+    // Token novo (subtarefa 4): @Optional + default no-op preserva os specs
+    // existentes que montam o serviço sem o grafo de guard-rails.
+    @Optional()
+    @Inject(ORQUESTRADOR_GUARDRAILS)
+    private readonly guardrails: GuardrailsPreAdapterWorker | null = null,
   ) {}
 
   /**
@@ -448,6 +498,7 @@ export class OrquestradorWorkerService implements OnModuleDestroy {
         registry: this.registry,
         jobs: await this.jobs.paraProjeto(projetoId),
         notificador: this.notificador,
+        guardrails: this.guardrails ?? GUARDRAILS_PRE_ADAPTER_NOOP,
       },
       opcoes,
     )
