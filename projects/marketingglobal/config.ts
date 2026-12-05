@@ -609,6 +609,17 @@ const configBase: GeradorSistemaConfig = {
             },
           },
         },
+        {
+          // Gate humano UC-03 (macro #11, subtarefa 6): aprovação em lote,
+          // recusa com comentário → rev+1, auto-publish admin-only com dupla
+          // confirmação. Tela custom — o componentId resolve no registry de
+          // telas custom do front (screens/registry.ts), sem editar core.
+          id: "aprovacao",
+          label: "Aprovação",
+          path: "aprovacao",
+          icon: "accounts",
+          screen: { kind: "custom", componentId: "marketingglobal-aprovacao" },
+        },
       ],
     },
 

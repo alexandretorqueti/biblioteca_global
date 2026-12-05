@@ -795,6 +795,16 @@
               }
             ]
           }
+        },
+        {
+          "id": "aprovacao",
+          "label": "Aprovação",
+          "path": "aprovacao",
+          "icon": "accounts",
+          "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-aprovacao"
+          }
         }
       ]
     },
