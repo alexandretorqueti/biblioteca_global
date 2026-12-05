@@ -167,13 +167,6 @@ const TIPOS_CANAL = [
   { label: "LinkedIn", value: "linkedin" },
 ]
 
-const STATUS_CREDENCIAL = [
-  { label: "Desconectada", value: "desconectada" },
-  { label: "Conectada", value: "conectada" },
-  { label: "Expirada", value: "expirada" },
-  { label: "Erro", value: "erro" },
-]
-
 const STATUS_PUBLICACAO = [
   { label: "Agendada", value: "agendada" },
   { label: "Publicando", value: "publicando" },
@@ -729,53 +722,18 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // Contas sobre o cofre (macro #11, subtarefa 5): tela custom porque o
+          // fluxo Conectar→Testar→Desconectar manuseia credencial — o segredo
+          // existe por um instante no POST /api/contas/:id/conectar e nunca é
+          // renderizado, persistido em estado após a resposta ou exposto pelo
+          // CRUD (credencialRef aparece só como "no cofre"). Registro via
+          // screens/registry.ts, sem tocar o core. Multi-conta por tipo é
+          // natural: a lista não filtra tipo (duas contas YouTube coexistem).
           id: "contas",
           label: "Contas",
           path: "contas",
           icon: "accounts",
-          screen: {
-            kind: "cadastro",
-            resource: "contas",
-            title: "Contas",
-            description: "Contas externas de publicação — o segredo OAuth vive só no cofre (ponteiro)",
-            fields: [
-              { name: "canalTipo", label: "Tipo de canal", type: "select", required: true, options: TIPOS_CANAL },
-              { name: "label", label: "Rótulo", type: "text", required: true, fullWidth: true },
-              { name: "scopes", label: "Scopes", type: "text", required: false, helperText: "Escopos OAuth aprovados" },
-              {
-                name: "statusCredencial",
-                label: "Status da credencial",
-                type: "select",
-                required: false,
-                insertable: false,
-                editable: false,
-                options: STATUS_CREDENCIAL,
-                helperText: "Atualizado pelo fluxo de conexão com o provedor",
-              },
-              {
-                name: "verificadoEm",
-                label: "Verificado em",
-                type: "date",
-                required: false,
-                insertable: false,
-                editable: false,
-              },
-              {
-                // PONTEIRO DO COFRE — nunca o segredo em si (REQ-D-010).
-                name: "credencialRef",
-                label: "Referência no cofre",
-                type: "text",
-                required: false,
-                insertable: false,
-                editable: false,
-                helperText: "Ponteiro do cofre — o segredo nunca é exibido nem armazenado aqui",
-              },
-            ],
-            overrides: {
-              columnLabels: { id: "ID", canalTipo: "Tipo", label: "Rótulo", statusCredencial: "Status", credencialRef: "Cofre" },
-              newLabel: "Nova conta",
-            },
-          },
+          screen: { kind: "custom", componentId: "marketingglobal-contas" },
         },
         {
           id: "publicacoes",
