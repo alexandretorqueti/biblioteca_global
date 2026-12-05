@@ -36,6 +36,7 @@ import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { CofreModule } from "./modules/cofre/cofre.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
+import { AprovacaoModule } from "./modules/aprovacao/aprovacao.module"
 import { StorageModule } from "./modules/storage/storage.module"
 import { GestaoOrganizacoesModule } from "./modules/gestao-organizacoes/gestao-organizacoes.module"
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
@@ -157,6 +158,11 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // dinâmico lido de provedores_modelos. NÃO expõe rotas próprias (sem
     // controller) — ordem aqui é irrelevante para o stack do Express.
     OrquestradorModule,
+    // Gate humano de aprovação (macro #11, subtarefa 6 — UC-03): rotas
+    // estáticas `aprovacao/aprovar|recusar|auto-publish` registradas ANTES do
+    // CrudModule (mesma regra de `geracao`/`cofre`); importa AuthModule
+    // (guards) e OrquestradorModule (EnfileiradorService da regeneração).
+    AprovacaoModule,
     // CrudModule por último: rotas :resource não podem sombrear as
     // específicas (auth/usuarios/projetos/gerenteagentes/encomendas-registro/painel-portaria/ocorrencias).
     CrudModule,
