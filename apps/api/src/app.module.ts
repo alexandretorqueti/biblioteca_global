@@ -158,12 +158,12 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // dinâmico lido de provedores_modelos. NÃO expõe rotas próprias (sem
     // controller) — ordem aqui é irrelevante para o stack do Express.
     OrquestradorModule,
-    // Máquina de estados pura §10/FR-01.4 (macro #11, "Painel de produção",
-    // subtarefa 1): FluxoModule é provider-only (sem controller, sem rotas,
-    // sem DB) — `MaquinaFluxoService` valida transições como função pura;
-    // o kanban `/producao` (subtarefa seguinte) consome por injeção e grava
-    // o audit_log na persistência. Ordem irrelevante (mesma regra do
-    // OrquestradorModule); fica antes do CrudModule por convenção.
+    // Máquina de estados §10/FR-01.4 + transições auditadas (macro #11,
+    // "Painel de produção", subtarefas 1-2): `MaquinaFluxoService` valida como
+    // função pura; `FluxoController` expõe POST /fluxo/peca/transicao e
+    // POST /fluxo/brief/status (única via de mudança de status pelo painel,
+    // com audit_log na mesma transação). Ordem IMPORTANTE: antes do
+    // CrudModule para as rotas /fluxo/* vencerem o catch-all :slug/:resource.
     FluxoModule,
     // CrudModule por último: rotas :resource não podem sombrear as
     // específicas (auth/usuarios/projetos/gerenteagentes/encomendas-registro/painel-portaria/ocorrencias).

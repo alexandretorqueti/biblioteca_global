@@ -393,7 +393,11 @@ describe("Utilitários de kanban (saidasValidas)", () => {
 })
 
 describe("Pureza: sem DB, sem HTTP (critério de aceite — testes rodam sem infra)", () => {
-  const fontes = ["../maquina-fluxo.service.ts", "../fluxo.module.ts"].map((p) =>
+  // A varredura cobre a MÁQUINA, que é o contrato puro. Desde a subtarefa 2
+  // o `fluxo.module.ts` legamente injeta controller + repositório MySQL
+  // (transições auditadas) — pureza do módulo nunca foi o critério; o do
+  // `MaquinaFluxoService` continua sendo.
+  const fontes = ["../maquina-fluxo.service.ts"].map((p) =>
     readFileSync(resolve(__dirname, p), "utf8"),
   )
 
