@@ -9,26 +9,36 @@
  * + RolesGuard, `@Roles("admin")`) e o tenancy vem DO TOKEN (banco do
  * projeto da sessão), nunca do body.
  *
+ * ManualPack (subtarefa 2; UC-04/REQ-F-023): `POST /api/agenda/manualpack/
+ * :publicacaoId` gera/valida o pack da publicação (rev diferente da aprovada
+ * → 409 com motivo) e `GET /api/agenda/manualpack/:publicacaoId/download`
+ * serve o pack mais recente da rev, autenticado pelos MESMOS guards.
+ *
  * Erros de domínio do serviço viram HTTP: entidade inexistente → 404; canal
  * sem janela e sem data explícita → 400; peça não-aprovada, data no passado,
  * publicação não-agendada e corrida de estado → 409 com `motivo` legível no
  * corpo — nenhuma escrita ocorre nesses casos (a validação precede a
  * transação em `AgendaService`).
  *
- * Fora daqui: ZIP/ManualPack, notificação in-app, worker de publicação,
- * OAuth YouTube (t13) e métricas/cliques (t9) — pertencem às subtarefas
- * seguintes da macro.
+ * Fora daqui: notificação in-app, "marcar como publicado", worker de
+ * publicação, OAuth YouTube (t13) e métricas/cliques (t9).
  */
 import {
   BadRequestException,
   Body,
   ConflictException,
   Controller,
+  Get,
   HttpException,
   NotFoundException,
+  Param,
   Post,
+  Res,
   UseGuards,
 } from "@nestjs/common"
+import type { Response } from "express"
+import { pipeline } from "node:stream/promises"
+import { ObjetoNaoEncontradoError } from "@biblioteca-global/storage"
 import type { ProjetoResumo, UsuarioAutenticado } from "@biblioteca-global/shared"
 
 import { CurrentProject, CurrentUser } from "../../common/decorators/current.decorator"
@@ -42,6 +52,7 @@ import {
   ErroAgendaRecusada,
   ErroAgendaSemJanela,
 } from "./agenda.service"
+import { PackService } from "./pack.service"
 
 interface BodyAgendar {
   pecaId?: unknown
@@ -64,6 +75,11 @@ function inteiroPositivo(valor: unknown, campo: string): number {
     throw new BadRequestException(`${campo} deve ser inteiro >= 1`)
   }
   return n
+}
+
+/** `:publicacaoId` da rota do ManualPack. */
+function idDeParam(bruto: string, campo: string): number {
+  return inteiroPositivo(bruto, campo)
 }
 
 /** Data ISO 8601 (string) ou epoch-ms (number) → Date; inválida → 400. */
@@ -114,11 +130,22 @@ function erroAgendaParaHttp(erro: unknown): HttpException | null {
   return null
 }
 
+/** Erros do storage (download do pack) → HTTP, sem mascarar falha de infra. */
+function erroStorageParaHttp(erro: unknown): HttpException | null {
+  if (erro instanceof ObjetoNaoEncontradoError) {
+    return new NotFoundException({ message: erro.message, codigo: "nao_encontrado" })
+  }
+  return null
+}
+
 @Controller("agenda")
 @UseGuards(JwtAuthGuard, ProjectScopeGuard, RolesGuard)
 @Roles("admin")
 export class AgendaController {
-  constructor(private readonly service: AgendaService) {}
+  constructor(
+    private readonly service: AgendaService,
+    private readonly pack: PackService,
+  ) {}
 
   /** FR-05.1: só peça aprovada agenda; sem data, vale a janela do canal. */
   @Post("agendar")
@@ -185,6 +212,64 @@ export class AgendaController {
     } catch (erro) {
       const http = erroAgendaParaHttp(erro)
       if (http) throw http
+      throw erro
+    }
+  }
+
+  /**
+   * UC-04/REQ-F-023: gera/valida o ManualPack da publicação. Rev diferente
+   * da aprovada na linhagem → 409 com motivo; pack nunca sobrescreve — a
+   * gravação usa chave derivada com sufixo de geração.
+   */
+  @Post("manualpack/:publicacaoId")
+  async manualpack(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param("publicacaoId") publicacaoIdBruta: string,
+  ) {
+    const publicacaoId = idDeParam(publicacaoIdBruta, "publicacaoId")
+    try {
+      return await this.pack.gerarPack({ projetoId: projeto.id, publicacaoId })
+    } catch (erro) {
+      const http = erroAgendaParaHttp(erro) ?? erroStorageParaHttp(erro)
+      if (http) throw http
+      throw erro
+    }
+  }
+
+  /**
+   * Download autenticado do pack da publicação (mesma tríplice de guards).
+   * Serve o stream do storage com content-type/disposition; publicação ou
+   * pack inexistentes → 404 (sem regerar nada aqui).
+   */
+  @Get("manualpack/:publicacaoId/download")
+  async manualpackDownload(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param("publicacaoId") publicacaoIdBruta: string,
+    @Res() res: Response,
+  ): Promise<void> {
+    const publicacaoId = idDeParam(publicacaoIdBruta, "publicacaoId")
+    let pack: Awaited<ReturnType<PackService["resolverDownload"]>>
+    try {
+      pack = await this.pack.resolverDownload({ projetoId: projeto.id, publicacaoId })
+    } catch (erro) {
+      const http = erroAgendaParaHttp(erro) ?? erroStorageParaHttp(erro)
+      if (http) {
+        res.status(http.getStatus()).json(http.getResponse())
+        return
+      }
+      throw erro
+    }
+    res.setHeader("Content-Type", "application/zip")
+    res.setHeader("Content-Disposition", `attachment; filename="${pack.nomeArquivo}"`)
+    res.setHeader("Content-Length", String(pack.meta.byteSize))
+    try {
+      await pipeline(pack.stream, res)
+    } catch (erro) {
+      if (!res.headersSent) {
+        res.status(500).json({ message: "falha ao servir o ManualPack" })
+        return
+      }
+      res.destroy()
       throw erro
     }
   }

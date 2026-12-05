@@ -34,8 +34,10 @@ import { configureApp } from "../../../bootstrap"
 import { AUTH_REPOSITORY } from "../../auth/auth.repository"
 import { MaquinaFluxoService, STATUS_PECA } from "../../fluxo/maquina-fluxo.service"
 import { montarUtmArte } from "../../orquestrador/pipelines/arte"
+import { StorageService } from "../../storage/storage.service"
 import { AgendaController } from "../agenda.controller"
 import { AgendaService } from "../agenda.service"
+import { PackService } from "../pack.service"
 import {
   AGENDA_REPOSITORIO_RESOLVEDOR,
   RepositorioAgendaMySql,
@@ -409,6 +411,11 @@ beforeAll(async () => {
       Reflector,
       MaquinaFluxoService,
       AgendaService,
+      // Subtarefa 2: o controller passou a injetar PackService (rotas de
+      // ManualPack). Este spec não exerce essas rotas — o serviço entra com
+      // storage no-op apenas para a árvore de DI resolver.
+      PackService,
+      { provide: StorageService, useValue: {} },
       { provide: AGENDA_REPOSITORIO_RESOLVEDOR, useValue: resolvedor },
       { provide: AUTH_REPOSITORY, useValue: authFake },
     ],
