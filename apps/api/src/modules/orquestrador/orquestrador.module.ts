@@ -27,6 +27,18 @@
  * `ORQUESTRADOR_FILA_RESOLVEDOR`/`ORQUESTRADOR_JOBS_RESOLVEDOR`/
  * `ORQUESTRADOR_NOTIFICADOR` permitem sobrescrever tudo em teste; nenhum
  * MySQL é exigido na suíte unitária.
+ *
+ * Subtarefa 4 (pipeline de arte, UC-01): `PipelineArte` materializa o
+ * caminho §FR-02.1 de artes — brief aprovado → peça `fila` → job `imagem`
+ * com custo estimado → storage + dedup por hash → verificação mínima do
+ * canal → peça `pronta` com custo por etapa e UTM nos metadados. Os hooks
+ * `preGeracao` (faceless/orçamento, t4) entram pelo token
+ * `ORQUESTRADOR_ARTE_GANCHOS` sem tocar no pipeline; o resolvedor de
+ * repositório (`ORQUESTRADOR_ARTE_RESOLVEDOR`) é sobrescritável em teste.
+ * Nota de wiring: o handler do pipeline é registrado no worker pelo
+ * consumidor que cria o worker do projeto
+ * (`pipelineArte.registrarNo(workerService.paraProjeto(...))`) — o worker é
+ * por projeto, o pipeline é singleton e resolve repositório por `projetoId`.
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
@@ -34,6 +46,8 @@ import { CofreModule } from "../cofre/cofre.module"
 import { CofreService } from "../cofre/cofre.service"
 import { RealtimeModule } from "../realtime/realtime.module"
 import { RealtimeService } from "../realtime/realtime.service"
+import { StorageModule } from "../storage/storage.module"
+import { StorageService } from "../storage/storage.service"
 import { registrarAdaptersConcretos } from "./adapters/concretos"
 import {
   ORQUESTRADOR_CREDENCIAIS,
@@ -55,6 +69,12 @@ import {
   type ResolvedorDeJobsOrquestrador,
 } from "./jobs-orquestrador.repositorio"
 import {
+  ORQUESTRADOR_ARTE_RESOLVEDOR,
+  criarResolvedorArtePadrao,
+  type ResolvedorDeRepositorioArte,
+} from "./pipelines/arte.repositorio"
+import { PipelineArte, type GanchoPreGeracaoArte } from "./pipelines/arte"
+import {
   ORQUESTRADOR_NOTIFICADOR,
   NotificadorFalhaAdmin,
   resolverAdminUsuarioIdEnv,
@@ -63,8 +83,11 @@ import {
 } from "./notificador-falha"
 import { OrquestradorWorkerService } from "./orquestrador-worker"
 
+/** Token dos ganchos pré-geração do pipeline de arte (t4 registra faceless/orçamento aqui). */
+export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
+
 @Module({
-  imports: [CofreModule, RealtimeModule],
+  imports: [CofreModule, RealtimeModule, StorageModule],
   providers: [
     {
       provide: ORQUESTRADOR_REPOSITORIO_RESOLVER,
@@ -114,6 +137,30 @@ import { OrquestradorWorkerService } from "./orquestrador-worker"
           resolvedorJobs: jobs,
         }),
     },
+    {
+      provide: ORQUESTRADOR_ARTE_RESOLVEDOR,
+      inject: [PROJECT_DB_FACTORY],
+      useFactory: (factory: ProjectDbFactory): ResolvedorDeRepositorioArte =>
+        criarResolvedorArtePadrao(factory),
+    },
+    { provide: ORQUESTRADOR_ARTE_GANCHOS, useValue: [] as GanchoPreGeracaoArte[] },
+    {
+      provide: PipelineArte,
+      inject: [
+        ORQUESTRADOR_ARTE_RESOLVEDOR,
+        EnfileiradorService,
+        ProvedorRegistry,
+        StorageService,
+        ORQUESTRADOR_ARTE_GANCHOS,
+      ],
+      useFactory: (
+        arte: ResolvedorDeRepositorioArte,
+        enfileirador: EnfileiradorService,
+        registry: ProvedorRegistry,
+        storage: StorageService,
+        ganchos: GanchoPreGeracaoArte[],
+      ) => new PipelineArte({ arte, enfileirador, registry, storage, ganchos: ganchos ?? [] }),
+    },
     EnfileiradorService,
     OrquestradorWorkerService,
   ],
@@ -121,9 +168,12 @@ import { OrquestradorWorkerService } from "./orquestrador-worker"
     ProvedorRegistry,
     EnfileiradorService,
     OrquestradorWorkerService,
+    PipelineArte,
     ORQUESTRADOR_FILA_RESOLVEDOR,
     ORQUESTRADOR_JOBS_RESOLVEDOR,
     ORQUESTRADOR_NOTIFICADOR,
+    ORQUESTRADOR_ARTE_RESOLVEDOR,
+    ORQUESTRADOR_ARTE_GANCHOS,
   ],
 })
 export class OrquestradorModule {}
