@@ -193,13 +193,24 @@ const configBase: GeradorSistemaConfig = {
   app: { name: "Marketing Global", logo: "grid" },
   groups: [
     // ========================================================================
-    // GRUPO: Dashboard (custom — telas do plano #11 em subtarefa própria;
-    // sem itens de CRUD aqui por definição da ESPEC-CRUD)
+    // GRUPO: Dashboard (custom — ESPEC-CRUD: sem itens de CRUD aqui por
+    // definição). Path raiz: o shell abre em `groups[0].items[0].path`
+    // (GeradorSistema `firstPath`) e o zod de rota exige path não vazio
+    // (`z.string().min(1)`) — por isso a tela raiz é o PRIMEIRO ITEM do
+    // PRIMEIRO GRUPO: `/app` cai direto no dashboard (macro #11, subtarefa 5).
     // ========================================================================
     {
       id: "dashboard",
       label: "Dashboard",
-      items: [],
+      items: [
+        {
+          id: "dashboard",
+          label: "Dashboard",
+          path: "dashboard",
+          icon: "dashboard",
+          screen: { kind: "custom", componentId: "marketingglobal-dashboard" },
+        },
+      ],
     },
 
     // ========================================================================
