@@ -57,6 +57,8 @@ import {
   verificarArte,
 } from "./verificacao-arte"
 import type { DadosImagem, EspecificacaoArte } from "./verificacao-arte"
+import { construirEspelhoChecklist, itensDeResultadoArte } from "./verificacao/contratos"
+import { podeMarcarPronta } from "./verificacao/guarda"
 
 const EXT_POR_FORMATO = { png: "png", jpeg: "jpg", webp: "webp" } as const
 
@@ -589,6 +591,50 @@ export class PipelineArte {
       })
       throw new FalhaTransitoriaError(
         `arte reprovada na verificação mínima: ${verificacao.motivos.join("; ")}`,
+      )
+    }
+
+    // Espelho §11 (subtarefa 7): a verificação inline da arte é registrada na
+    // peça (rev + timestamp + origem) ANTES do `pronta` — o gate lê estado
+    // persistido, não memória. Itens por critério ficam no próprio espelho; o
+    // log por-item em jobs.logs é do job `verificacao` (re-check isolado), para
+    // não alterar a trilha de eventos do UC-01 (subtarefa 4).
+    const itensChecklist = itensDeResultadoArte(verificacao)
+    const espelhoChecklist = construirEspelhoChecklist({
+      pecaRev: peca.rev,
+      origem: "inline_arte",
+      jobId: ctx.job.id,
+      formato: peca.formato,
+      itens: itensChecklist,
+    })
+    await repo.transicionarPeca(peca.id, {
+      de: ["fila", "gerando", "em_revisao"],
+      para: "gerando",
+      metadadosPatch: {
+        checklist: espelhoChecklist,
+        verificacao: {
+          ok: true,
+          verificadoEm: new Date().toISOString(),
+          formato: dados.formato,
+          largura: dados.largura,
+          altura: dados.altura,
+          bytes: dados.bytes,
+        },
+      },
+    })
+    const gatePronta = await podeMarcarPronta({ repo }, peca.id, peca.rev, {
+      jobEmExecucaoId: ctx.job.id,
+    })
+    if (!gatePronta.ok) {
+      await this.anexarEvento(repo, ctx.job.id, {
+        tipo: "verificacao.gate_bloqueou",
+        pecaId: peca.id,
+        rev: meta.rev,
+        attempt: ctx.attempt,
+        motivo: gatePronta.motivos.join("; "),
+      })
+      throw new FalhaPermanenteError(
+        `gate 'pronta' bloqueou a arte ${peca.id}: ${gatePronta.motivos.join("; ")}`,
       )
     }
 

@@ -74,14 +74,16 @@ import { variarPrompt } from "./variacao"
  * `jobs.tipo` (enum do schema) → tipo de adapter em `provedores_modelos`.
  * `montagem` é etapa local (ffmpeg) por padrão — sem adapter; um `provider`
  * numérico na linha do job permite chamá-la via adapter mesmo assim, e
- * `registrarHandler` cobre o caminho custom.
+ * `registrarHandler` cobre o caminho custom. `verificacao` idem (subtarefa 7):
+ * gate §7/§11 mede o MP4/arte localmente via RenderExecutor — custo zero,
+ * sem LLM; `provider` numérico continua permitindo override via adapter.
  */
 export const TIPO_ADAPTER_POR_TIPO_JOB: Readonly<Record<string, TipoAdapter | null>> = {
   roteiro: "llm",
   imagem: "image",
   tts: "tts",
   render: "video",
-  verificacao: "llm",
+  verificacao: null,
   montagem: null,
 }
 

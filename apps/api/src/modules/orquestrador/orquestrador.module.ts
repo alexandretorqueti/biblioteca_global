@@ -47,6 +47,13 @@
  * (roteiro.json, slideN.html, PNG, broll, demo) vira row em `assets` com
  * hash único e origem=job. Mesmo padrão de wiring do arte: `registrarNo(worker)`
  * pelo consumidor; transporte/binários/host só por env — nada hardcoded.
+ *
+ * Subtarefa 7 (gate §7/§11): `PipelineVerificacao` — job `verificacao` por
+ * peça+rev (mede MP4/arte via RenderExecutor, espelha checklist em
+ * `pecas.metadados.checklist`, guarda a transição `pronta` via
+ * `podeMarcarPronta`, re-enfileira `montagem` em falha regenerável e expõe
+ * `reexecutarVerificacao` como re-check interno). Enfileiramento automático
+ * pelo hook pós-sucesso de `montagem`; etapa local sem adapter (custo zero).
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
@@ -85,6 +92,7 @@ import { PipelineArte, type GanchoPreGeracaoArte } from "./pipelines/arte"
 import { PipelineVideo } from "./pipelines/video"
 import { PipelineVideoTts } from "./pipelines/video/tts"
 import { PipelineVideoMontagem } from "./pipelines/video/montagem"
+import { PipelineVerificacao } from "./pipelines/verificacao"
 import {
   ORQUESTRADOR_NOTIFICADOR,
   NotificadorFalhaAdmin,
@@ -213,6 +221,25 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
       useFactory: (arte: ResolvedorDeRepositorioArte, storage: StorageService) =>
         new PipelineVideoMontagem({ arte, storage }),
     },
+    {
+      // Gate §7/§11 (subtarefa 7): job `verificacao` — medição local do artefato,
+      // espelho do checklist em pecas.metadados, gate `podeMarcarPronta` e
+      // re-check interno (`reexecutarVerificacao`). Le a fila para validar a
+      // própria trilha do gate.
+      provide: PipelineVerificacao,
+      inject: [
+        ORQUESTRADOR_ARTE_RESOLVEDOR,
+        EnfileiradorService,
+        StorageService,
+        ORQUESTRADOR_FILA_RESOLVEDOR,
+      ],
+      useFactory: (
+        arte: ResolvedorDeRepositorioArte,
+        enfileirador: EnfileiradorService,
+        storage: StorageService,
+        filas: ResolvedorDeFilas,
+      ) => new PipelineVerificacao({ arte, enfileirador, storage, filas }),
+    },
     EnfileiradorService,
     OrquestradorWorkerService,
   ],
@@ -224,6 +251,7 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
     PipelineVideo,
     PipelineVideoTts,
     PipelineVideoMontagem,
+    PipelineVerificacao,
     ORQUESTRADOR_FILA_RESOLVEDOR,
     ORQUESTRADOR_JOBS_RESOLVEDOR,
     ORQUESTRADOR_NOTIFICADOR,
