@@ -469,6 +469,10 @@ export class DeployConsumer {
               eventCode: 'feature_sync_conflict',
               funcionalidadeId: alert.funcionalidadeId,
               batchId,
+              // GF14 (subtarefa 5, §8.1.2): projeto do batch flui explícito para a
+              // primitiva — o happy path não depende do fallback por slug (que só
+              // cobre resolução ausente, p.ex. envelopes de outras origens).
+              projetoId: project.projetoId,
               baseSha: alert.baseSha,
               taskId: taskIdContext || undefined,
               databaseTaskId: outcome.status === 'created' || outcome.status === 'deduplicated' ? outcome.databaseTaskId : null,

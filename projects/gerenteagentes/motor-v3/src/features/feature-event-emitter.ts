@@ -383,7 +383,10 @@ export async function emitFeatureEvent(input: FeatureEventInput): Promise<Featur
     let executor: FeatureEventExecutorLike
     try {
       catalog = deps.loader ?? new CatalogLoader(ensureDb())
-      executor = deps.executor ?? await createDefaultExecutor(ensureDb(), (deps.loader ?? null) as CatalogLoader | null)
+      // GF14: o executor default recebe o MESMO loader resolvido acima — no
+      // caminho pool-only (o do DeployConsumer em produção) `deps.loader` é
+      // undefined e passar null quebrava toda reação (`getActionById` de null).
+      executor = deps.executor ?? await createDefaultExecutor(ensureDb(), catalog as CatalogLoader)
     } catch (cause) {
       const error = cause instanceof Error ? cause.message : String(cause)
       echo(deps, 'error', 'feature_event_failed', { ...echoBase(), stage: 'pool_indisponivel', error })
