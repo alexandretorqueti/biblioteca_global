@@ -182,6 +182,15 @@ function mensagemErro(erro: unknown): string {
 export class OrquestradorWorker {
   private readonly logger = new Logger(OrquestradorWorker.name)
   private readonly handlers = new Map<string, HandlerJob>()
+  /**
+   * Hooks de pós-sucesso por tipo (encadeamento de pipeline, ex.: render→tts).
+   * Rodam DEPOIS de o job concluir com custo registrado; erro do hook NUNCA
+   * reverte o job (o trabalho dele foi feito) — é logado para o observador.
+   */
+  private readonly aposSucesso = new Map<
+    string,
+    Array<(ctx: ContextoExecucaoJob, resultado: ResultadoHandlerJob) => Promise<void>>
+  >()
   private readonly filaWorker: FilaWorker
 
   constructor(
@@ -213,6 +222,22 @@ export class OrquestradorWorker {
   /** Handlers de tipos SEM handler custom caem no caminho de adapter. */
   handlerRegistrado(tipo: string): boolean {
     return this.handlers.has(tipo)
+  }
+
+  /**
+   * Registra um callback pós-sucesso para jobs de `tipo` (encadeamento
+   * entre etapas — subtarefa 6: quando o `render` conclui, o hook do
+   * pipeline tts enfileira um job `tts` por frase). Aditivo: não altera
+   * o caminho de handler/adapter existente.
+   */
+  registrarAposSucesso(
+    tipo: string,
+    fn: (ctx: ContextoExecucaoJob, resultado: ResultadoHandlerJob) => Promise<void>,
+  ): this {
+    const lista = this.aposSucesso.get(tipo) ?? []
+    lista.push(fn)
+    this.aposSucesso.set(tipo, lista)
+    return this
   }
 
   async start(): Promise<void> {
@@ -301,6 +326,19 @@ export class OrquestradorWorker {
       centavosValidos(job.custoEstimadoCentavos) ??
       0
     await args.registrarCusto({ custoRealCentavos: real })
+
+    // Encadeamento de pipeline (ex.: render→tts): só em sucesso, custo já
+    // registrado. Falha do hook não derruba o job — fica no log.
+    for (const fn of this.aposSucesso.get(job.tipo ?? "") ?? []) {
+      try {
+        await fn(ctx, resultado)
+      } catch (erro) {
+        this.logger.warn(
+          `hook pós-sucesso do tipo "${job.tipo ?? "?"}" falhou no job ${job.id}: ` +
+            mensagemErro(erro),
+        )
+      }
+    }
   }
 
   /** Caminho padrão: adapter resolve → gerar → resultado (com retry variado). */

@@ -83,6 +83,8 @@ import {
 } from "./pipelines/arte.repositorio"
 import { PipelineArte, type GanchoPreGeracaoArte } from "./pipelines/arte"
 import { PipelineVideo } from "./pipelines/video"
+import { PipelineVideoTts } from "./pipelines/video/tts"
+import { PipelineVideoMontagem } from "./pipelines/video/montagem"
 import {
   ORQUESTRADOR_NOTIFICADOR,
   NotificadorFalhaAdmin,
@@ -185,6 +187,32 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
         storage: StorageService,
       ) => new PipelineVideo({ arte, enfileirador, registry, storage }),
     },
+    {
+      // Subtarefa 6 (pipeline de vídeo B): handler `tts` (uma frase por job,
+      // voz da config, ffprobe via RenderExecutor) + encadeamento `render→tts`
+      // via hook pós-sucesso do worker.
+      provide: PipelineVideoTts,
+      inject: [
+        ORQUESTRADOR_ARTE_RESOLVEDOR,
+        EnfileiradorService,
+        ProvedorRegistry,
+        StorageService,
+      ],
+      useFactory: (
+        arte: ResolvedorDeRepositorioArte,
+        enfileirador: EnfileiradorService,
+        registry: ProvedorRegistry,
+        storage: StorageService,
+      ) => new PipelineVideoTts({ arte, enfileirador, registry, storage }),
+    },
+    {
+      // Job `montagem`: timeline §5 + ffmpeg §6 parametrizado (local/ssh),
+      // verificação obrigatória por ffprobe + MP4 atom order antes de `em_revisao`.
+      provide: PipelineVideoMontagem,
+      inject: [ORQUESTRADOR_ARTE_RESOLVEDOR, StorageService],
+      useFactory: (arte: ResolvedorDeRepositorioArte, storage: StorageService) =>
+        new PipelineVideoMontagem({ arte, storage }),
+    },
     EnfileiradorService,
     OrquestradorWorkerService,
   ],
@@ -194,6 +222,8 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
     OrquestradorWorkerService,
     PipelineArte,
     PipelineVideo,
+    PipelineVideoTts,
+    PipelineVideoMontagem,
     ORQUESTRADOR_FILA_RESOLVEDOR,
     ORQUESTRADOR_JOBS_RESOLVEDOR,
     ORQUESTRADOR_NOTIFICADOR,

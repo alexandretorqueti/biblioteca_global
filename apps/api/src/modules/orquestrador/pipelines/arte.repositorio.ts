@@ -54,6 +54,10 @@ export interface PecaArte {
   status: string
   canalId: number | null
   artefinalUrl: string | null
+  /** Thumbnail do vídeo (subtarefa 6) — chave de storage ou null. */
+  thumbnailUrl: string | null
+  /** Duração final medida da peça em segundos (coluna inteira). */
+  duracaoSegundos: number | null
   metadados: Record<string, unknown> | null
   pecaOrigemId: number | null
 }
@@ -103,6 +107,9 @@ export interface TransicaoPecaArte {
   de: string[]
   para: string
   artefinalUrl?: string
+  /** Escrita condicional (idem artefinalUrl) — usada pela montagem de vídeo. */
+  thumbnailUrl?: string
+  duracaoSegundos?: number | null
   metadadosPatch?: Record<string, unknown>
 }
 
@@ -125,6 +132,8 @@ export interface RepositorioPipelineArte {
   inserirAsset(input: NovoAssetArte): Promise<AssetArte | null>
   /** Confirma a url canônica após upload bem-sucedido. */
   definirUrlAsset(id: number, url: string): Promise<void>
+  /** Leitura por id (montagem baixa os PNGs/mp3 gravados pelo pipeline). */
+  obterAssetPorId(id: number): Promise<AssetArte | null>
   /** Rastro do pipeline em `jobs.logs.pipeline_eventos` (cap 50). */
   anexarEventoPipeline(jobId: number, evento: EventoPipelineArte): Promise<void>
 }
@@ -159,6 +168,42 @@ function comoId(v: unknown): number | null {
   if (v == null) return null
   const n = comoNumero(v)
   return n != null && n > 0 ? n : null
+}
+
+/**
+ * Mescla RFC 7386 (JSON Merge Patch) — idêntica à semântica de
+ * `JSON_MERGE_PATCH` do MySQL usada na implementação SQL. Em particular:
+ * objeto de dois jobs paralelos que gravam `metadados.tts.itens.<k>` cada um
+ * PRESERVA os irmãos (shallow replace perderia entradas concorrentes).
+ */
+export function mesclarRfc7386(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const resultado: Record<string, unknown> = { ...base }
+  for (const [chave, valor] of Object.entries(patch)) {
+    if (valor === null) {
+      delete resultado[chave]
+      continue
+    }
+    const anterior = resultado[chave]
+    if (
+      valor &&
+      typeof valor === "object" &&
+      !Array.isArray(valor) &&
+      anterior &&
+      typeof anterior === "object" &&
+      !Array.isArray(anterior)
+    ) {
+      resultado[chave] = mesclarRfc7386(
+        anterior as Record<string, unknown>,
+        valor as Record<string, unknown>,
+      )
+    } else {
+      resultado[chave] = valor
+    }
+  }
+  return resultado
 }
 
 /** URL provisória do asset enquanto o upload não confirma (nunca pública). */
@@ -246,7 +291,8 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
 
   async obterPeca(id: number): Promise<PecaArte | null> {
     const [linhas] = await this.executor.execute(
-      `SELECT id, brief_id, rev, formato, status, canal_id, artefinal_url, metadados, peca_origem_id
+      `SELECT id, brief_id, rev, formato, status, canal_id, artefinal_url, thumbnail_url,
+              duracao_segundos, metadados, peca_origem_id
          FROM pecas WHERE id = ?`,
       [id],
     )
@@ -260,6 +306,8 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
       status: comoTexto(bruto.status) ?? "fila",
       canalId: comoId(bruto.canal_id),
       artefinalUrl: comoTexto(bruto.artefinal_url),
+      thumbnailUrl: comoTexto(bruto.thumbnail_url),
+      duracaoSegundos: comoNumero(bruto.duracao_segundos),
       metadados: comoObjeto(bruto.metadados),
       pecaOrigemId: comoId(bruto.peca_origem_id),
     }
@@ -273,6 +321,14 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
     if (t.artefinalUrl !== undefined) {
       sets.push("artefinal_url = ?")
       params.push(t.artefinalUrl)
+    }
+    if (t.thumbnailUrl !== undefined) {
+      sets.push("thumbnail_url = ?")
+      params.push(t.thumbnailUrl)
+    }
+    if (t.duracaoSegundos !== undefined) {
+      sets.push("duracao_segundos = ?")
+      params.push(t.duracaoSegundos)
     }
     if (t.metadadosPatch !== undefined) {
       sets.push("metadados = JSON_MERGE_PATCH(COALESCE(metadados, JSON_OBJECT()), ?)")
@@ -341,6 +397,20 @@ export class RepositorioPipelineArteMySql implements RepositorioPipelineArte {
 
   async definirUrlAsset(id: number, url: string): Promise<void> {
     await this.executor.execute(`UPDATE assets SET url = ? WHERE id = ?`, [url, id])
+  }
+
+  async obterAssetPorId(id: number): Promise<AssetArte | null> {
+    const [linhas] = await this.executor.execute(
+      `SELECT id, url, hash FROM assets WHERE id = ?`,
+      [id],
+    )
+    const bruto = (linhas as Record<string, unknown>[])[0]
+    if (!bruto) return null
+    return {
+      id: Number(bruto.id),
+      url: comoTexto(bruto.url) ?? "",
+      hash: comoTexto(bruto.hash),
+    }
   }
 
   async anexarEventoPipeline(jobId: number, evento: EventoPipelineArte): Promise<void> {
@@ -421,6 +491,8 @@ export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
       status: input.status,
       canalId: input.canalId,
       artefinalUrl: null,
+      thumbnailUrl: null,
+      duracaoSegundos: null,
       metadados: { ...input.metadados },
       pecaOrigemId: input.pecaOrigemId ?? null,
     })
@@ -436,8 +508,12 @@ export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
     if (!peca || !t.de.includes(peca.status)) return false
     peca.status = t.para
     if (t.artefinalUrl !== undefined) peca.artefinalUrl = t.artefinalUrl
+    if (t.thumbnailUrl !== undefined) peca.thumbnailUrl = t.thumbnailUrl
+    if (t.duracaoSegundos !== undefined) peca.duracaoSegundos = t.duracaoSegundos
     if (t.metadadosPatch !== undefined) {
-      peca.metadados = { ...(peca.metadados ?? {}), ...t.metadadosPatch }
+      // Mesmo semantic do SQL (JSON_MERGE_PATCH): patch profundo, Irmãos
+      // de jobs concorrentes sobrevivem.
+      peca.metadados = mesclarRfc7386(peca.metadados ?? {}, t.metadadosPatch)
     }
     return true
   }
@@ -472,6 +548,10 @@ export class RepositorioPipelineArteMemoria implements RepositorioPipelineArte {
   async definirUrlAsset(id: number, url: string): Promise<void> {
     const asset = this.assets.get(id)
     if (asset) asset.url = url
+  }
+
+  async obterAssetPorId(id: number): Promise<AssetArte | null> {
+    return this.assets.get(id) ?? null
   }
 
   async anexarEventoPipeline(jobId: number, evento: EventoPipelineArte): Promise<void> {

@@ -20,6 +20,15 @@
  *   --headless=new --disable-gpu --hide-scrollbars
  *   --force-device-scale-factor=1 --window-size=W,H --virtual-time-budget=8000
  *   --screenshot=<out.png> <alvo>
+ *
+ * Subtarefa 6 (etapa B do vídeo) acrescenta `executarMidia`: mesma porta de
+ * execução, mesma política de transporte (local/ssh/fake), para rodar
+ * ffmpeg/ffprobe sobre um lote de arquivos temporários (mp3/png/ass → mp4).
+ * Nada de argv passa por aspas de shell no ssh: cada comando vira um blob
+ * NUL-separado em base64 executado via `xargs -0`; arquivos atravessam a
+ * linha de comando sempre em base64 entre marcadores `__MG_*__`.
+ * Env extra: `RENDER_FFMPEG_BIN`, `RENDER_FFPROBE_BIN`,
+ * `RENDER_MONTAGEM_TIMEOUT_MS`.
  */
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -38,14 +47,21 @@ export type TransporteRender = (typeof TRANSPORTES_RENDER)[number]
 
 export const VIRTUAL_TIME_BUDGET_PADRAO_MS = 8000
 const TIMEOUT_PADRAO_MS = 120_000
+const MONTAGEM_TIMEOUT_PADRAO_MS = 600_000
 
 export interface ConfigRenderExecutor {
   transporte: TransporteRender
   /** Nome do binário (PATH) ou caminho vindos de RENDER_CHROME_BIN. */
   chromeBin: string
+  /** Binário ffmpeg (default NOME no PATH — regra do chromeBin também aqui). */
+  ffmpegBin: string
+  /** Binário ffprobe (default NOME no PATH). */
+  ffprobeBin: string
   tmpDir: string
   virtualTimeBudgetMs: number
   timeoutMs: number
+  /** Timeout de comandos de mídia (montagem ffmpeg inteira; default 10min). */
+  montagemTimeoutMs: number
   ssh: { bin: string; host: string; extraArgs: string[] } | null
 }
 
@@ -86,6 +102,8 @@ export function montarConfigRender(
   return {
     transporte,
     chromeBin: env.RENDER_CHROME_BIN?.trim() || "google-chrome",
+    ffmpegBin: env.RENDER_FFMPEG_BIN?.trim() || "ffmpeg",
+    ffprobeBin: env.RENDER_FFPROBE_BIN?.trim() || "ffprobe",
     tmpDir: env.RENDER_TMP_DIR?.trim() || join(tmpdir(), "marketingglobal-render"),
     virtualTimeBudgetMs: inteiroPositivo(
       env.RENDER_VIRTUAL_TIME_BUDGET_MS,
@@ -93,6 +111,11 @@ export function montarConfigRender(
       "RENDER_VIRTUAL_TIME_BUDGET_MS",
     ),
     timeoutMs: inteiroPositivo(env.RENDER_TIMEOUT_MS, TIMEOUT_PADRAO_MS, "RENDER_TIMEOUT_MS"),
+    montagemTimeoutMs: inteiroPositivo(
+      env.RENDER_MONTAGEM_TIMEOUT_MS,
+      MONTAGEM_TIMEOUT_PADRAO_MS,
+      "RENDER_MONTAGEM_TIMEOUT_MS",
+    ),
     ssh:
       transporte === "ssh"
         ? {
@@ -129,6 +152,119 @@ export interface ResultadoCaptura {
 export interface RenderExecutor {
   readonly transporte: TransporteRender
   capturar(pedido: PedidoCaptura): Promise<ResultadoCaptura>
+}
+
+// ============================================================================
+// Mídia (subtarefa 6) — ffmpeg/ffprobe sobre lote de arquivos temporários
+// ============================================================================
+
+export interface ComandoMidia {
+  binaria: "ffmpeg" | "ffprobe"
+  /**
+   * argv SEM o executável (o binário vem da config — `RENDER_FFMPEG_BIN` /
+   * `RENDER_FFPROBE_BIN`, por NOME no PATH, regra do chromeBin). Tokens
+   * `{F:nome}`/`{O:nome}` viram o caminho real do arquivo `nome` na sessão
+   * temporária (input e output, mesmo diretório).
+   */
+  args: string[]
+}
+
+export interface PedidoMidia {
+  rotulo: string
+  /** Arquivos enviados para a sessão de trabalho (nome → bytes). */
+  enviar?: Array<{ nome: string; bytes: Uint8Array }>
+  /** Executados em ordem no MESMO diretório de sessão. */
+  comandos: ComandoMidia[]
+  /** Nomes de arquivos a devolver após os comandos (ex.: promo.mp4). */
+  capturar?: string[]
+  /** Override do timeout por pedido (senão ffmpeg=montageMs, ffprobe=timeoutMs). */
+  timeoutMs?: number
+}
+
+export interface ResultadoMidia {
+  transporte: TransporteRender
+  /** stdout de cada comando, na ordem. */
+  saidas: string[]
+  /** Conteúdo dos arquivos pedidos em `capturar`. */
+  arquivos: Record<string, Uint8Array>
+}
+
+export interface ExecutorMidia {
+  executarMidia(pedido: PedidoMidia): Promise<ResultadoMidia>
+}
+
+export type RenderExecutorMidia = RenderExecutor & ExecutorMidia
+
+const NOME_ARQUIVO_MIDIA = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+/** Nome de arquivo de sessão: só [A-Za-z0-9._-], sem path, sem "..". */
+export function nomeSeguroArquivoMidia(nome: string): string {
+  if (!NOME_ARQUIVO_MIDIA.test(nome) || nome.includes("..")) {
+    throw new FalhaPermanenteError(`midia: nome de arquivo inválido "${nome}"`)
+  }
+  return nome
+}
+
+const TOKEN_ARQUIVO_MIDIA = /\{[FO]:([A-Za-z0-9._-]+)\}/g
+
+const CAMINHO_BINARIO_MIDIA = /^[A-Za-z0-9._/+:@-]+$/
+
+/**
+ * Binário de mídia (ffmpeg/ffprobe) vem da config e entra citado no script
+ * ssh como `$0` do `sh -c`: só caminho com charset conservador, sem aspas,
+ * espaços ou metacaracteres de shell. Conteúdo (args/tokens) jamais passa
+ * por aqui — segue em base64.
+ */
+export function binSeguroMidia(bin: string, rotulo: string): string {
+  if (!bin || !CAMINHO_BINARIO_MIDIA.test(bin)) {
+    throw new FalhaPermanenteError(
+      `midia ${rotulo}: binário da config inválido para shell ("${bin}")`,
+    )
+  }
+  return bin
+}
+
+/** Troca `{F:nome}`/`{O:nome}` pelo caminho `<dir>/<nome>` da sessão. */
+export function resolverTokensMidia(arg: string, dir: string): string {
+  return arg.replace(TOKEN_ARQUIVO_MIDIA, (_m, nome: string) => `${dir}/${nomeSeguroArquivoMidia(nome)}`)
+}
+
+function argvBase64(args: string[]): string {
+  return Buffer.from(args.join("\0"), "utf8").toString("base64")
+}
+
+function decodificarMarcadores(stdout: Buffer, rotulo: string): {
+  rcs: number[]
+  saidas: string[]
+  stderrs: string[]
+  arquivos: Record<string, Uint8Array>
+} {
+  const texto = stdout.toString("utf8")
+  const rcs: number[] = []
+  const saidas: string[] = []
+  const stderrs: string[] = []
+  let i = 0
+  for (;;) {
+    const m = new RegExp(`__MG_RC${i}__(\\d+)__MG_RCF__`).exec(texto)
+    if (!m) break
+    rcs.push(Number(m[1]))
+    const s = new RegExp(`__MG_S${i}__([A-Za-z0-9+/=]*)__MG_SI${i}__`).exec(texto)
+    saidas.push(s ? Buffer.from(s[1] ?? "", "base64").toString("utf8") : "")
+    const e = new RegExp(`__MG_E${i}__([A-Za-z0-9+/=]*)__MG_EI${i}__`).exec(texto)
+    stderrs.push(e ? Buffer.from(e[1] ?? "", "base64").toString("utf8") : "")
+    i += 1
+  }
+  if (rcs.length === 0) {
+    throw new FalhaTransitoriaError(
+      `midia ${rotulo}: transporte ssh não devolveu marcadores de execução`,
+    )
+  }
+  const arquivos: Record<string, Uint8Array> = {}
+  for (const m of texto.matchAll(/__MG_F_([A-Za-z0-9._-]+)__([A-Za-z0-9+/=]*)__MG_FI_\1__/g)) {
+    const bytes = Buffer.from(m[2] ?? "", "base64")
+    if (bytes.length > 0) arquivos[m[1] as string] = new Uint8Array(bytes)
+  }
+  return { rcs, saidas, stderrs, arquivos }
 }
 
 // ============================================================================
@@ -267,7 +403,7 @@ function interpretarBase64Retorno(stdout: Buffer, rotulo: string): Uint8Array {
 // Transporte local (chrome no container)
 // ============================================================================
 
-export class RenderExecutorLocal implements RenderExecutor {
+export class RenderExecutorLocal implements RenderExecutorMidia {
   readonly transporte = "local" as const
 
   constructor(
@@ -321,13 +457,67 @@ export class RenderExecutorLocal implements RenderExecutor {
       await rm(arquivoPng, { force: true }).catch(() => "no-op")
     }
   }
+
+  /** ffmpeg/ffprobe local: sessão temporária própria, sempre limpa no fim. */
+  async executarMidia(pedido: PedidoMidia): Promise<ResultadoMidia> {
+    const dir = join(this.cfg.tmpDir, `midia-${slugAmbiente(pedido.rotulo) || "sess"}-${randomUUID()}`)
+    await mkdir(dir, { recursive: true })
+    try {
+      for (const arquivo of pedido.enviar ?? []) {
+        await writeFile(join(dir, nomeSeguroArquivoMidia(arquivo.nome)), Buffer.from(arquivo.bytes))
+      }
+      const saidas: string[] = []
+      for (const comando of pedido.comandos) {
+        const bin = comando.binaria === "ffprobe" ? this.cfg.ffprobeBin : this.cfg.ffmpegBin
+        if (!Array.isArray(comando.args) || comando.args.length === 0) {
+          throw new FalhaPermanenteError(`midia ${pedido.rotulo}: comando sem argv`)
+        }
+        const argv = [bin, ...comando.args.map((a) => resolverTokensMidia(a, dir))]
+        const timeoutMs =
+          pedido.timeoutMs ??
+          (comando.binaria === "ffprobe" ? this.cfg.timeoutMs : this.cfg.montagemTimeoutMs)
+        const execucao = await this.porta.executar(argv[0] as string, argv.slice(1), {
+          timeoutMs,
+        })
+        if (execucao.timedOut) {
+          throw new FalhaTransitoriaError(
+            `midia ${pedido.rotulo}: ${bin} excedeu ${timeoutMs}ms`,
+          )
+        }
+        if (execucao.code !== 0) {
+          throw new FalhaTransitoriaError(
+            `midia ${pedido.rotulo}: ${bin} exit ${String(execucao.code)}: ` +
+              `${execucao.stderr.toString("utf8").slice(-400)}`,
+          )
+        }
+        saidas.push(execucao.stdout.toString("utf8"))
+      }
+      const arquivos: Record<string, Uint8Array> = {}
+      for (const nome of pedido.capturar ?? []) {
+        const seguro = nomeSeguroArquivoMidia(nome)
+        let bytes: Buffer
+        try {
+          bytes = await readFile(join(dir, seguro))
+        } catch {
+          throw new FalhaTransitoriaError(`midia ${pedido.rotulo}: ${seguro} não foi produzido`)
+        }
+        if (bytes.length === 0) {
+          throw new FalhaTransitoriaError(`midia ${pedido.rotulo}: ${seguro} vazio`)
+        }
+        arquivos[seguro] = new Uint8Array(bytes)
+      }
+      return { transporte: this.transporte, saidas, arquivos }
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => "no-op")
+    }
+  }
 }
 
 // ============================================================================
 // Transporte SSH (chrome no host — falha conhecida §10)
 // ============================================================================
 
-export class RenderExecutorSsh implements RenderExecutor {
+export class RenderExecutorSsh implements RenderExecutorMidia {
   readonly transporte = "ssh" as const
 
   constructor(
@@ -400,6 +590,107 @@ export class RenderExecutorSsh implements RenderExecutor {
       alvo,
     }
   }
+
+  /**
+   * Script remoto de mídia: inputs em base64, cada comando vira um blob
+   * NUL-separado em base64 (só args — o binário vem da config, validado e
+   * citado uma única vez como `$0` do `sh -c`, então comando ausente no
+   * host ainda devolve rc 127). Aspas de shell jamais tocam argv/paths de
+   * conteúdo; stdout/stderr/rc voltam entre marcadores `__MG_*__` e os
+   * outputs pedidos em base64 no stdout.
+   */
+  private montarScriptMidia(pedido: PedidoMidia): string {
+    // Sessão única por pedido (jobs concorrentes nunca compartilham nomes).
+    const dir = `${this.cfg.tmpDir.replace(/'/g, "")}/midia-${slugAmbiente(pedido.rotulo) || "sess"}-${randomUUID()}`
+    const linhas: string[] = ["set +e", `d='${dir}'`, 'mkdir -p "$d" || exit 86']
+    for (const arquivo of pedido.enviar ?? []) {
+      const nome = nomeSeguroArquivoMidia(arquivo.nome)
+      const b64 = Buffer.from(arquivo.bytes).toString("base64")
+      linhas.push(`printf '%s' '${b64}' | base64 -d > "$d/${nome}" || exit 87`)
+    }
+    pedido.comandos.forEach((comando, i) => {
+      if (!Array.isArray(comando.args) || comando.args.length === 0) {
+        throw new FalhaPermanenteError(`midia ${pedido.rotulo}: comando ${i} sem argv`)
+      }
+      const bin = binSeguroMidia(
+        comando.binaria === "ffprobe" ? this.cfg.ffprobeBin : this.cfg.ffmpegBin,
+        pedido.rotulo,
+      )
+      const b64Args = argvBase64(comando.args.map((a) => resolverTokensMidia(a, dir)))
+      linhas.push(
+        `printf '%s' '${b64Args}' | base64 -d | xargs -0 -x sh -c 'exec "$0" "$@"' '${bin}' > "$d/__s${i}.out" 2> "$d/__s${i}.err"`,
+        `rc${i}=$?`,
+      )
+    })
+    pedido.comandos.forEach((_comando, i) => {
+      linhas.push(
+        `printf '__MG_RC${i}__%s__MG_RCF__\\n' "$rc${i}"`,
+        `printf '__MG_S${i}__'; base64 "$d/__s${i}.out" 2>/dev/null | tr -d '\\n'; printf '__MG_SI${i}__\\n'`,
+        `printf '__MG_E${i}__'; tail -c 600 "$d/__s${i}.err" 2>/dev/null | base64 | tr -d '\\n'; printf '__MG_EI${i}__\\n'`,
+      )
+    })
+    for (const nome of (pedido.capturar ?? []).map(nomeSeguroArquivoMidia)) {
+      linhas.push(
+        `printf '__MG_F_${nome}__'; base64 "$d/${nome}" 2>/dev/null | tr -d '\\n'; printf '__MG_FI_${nome}__\\n'`,
+      )
+    }
+    for (const nome of (pedido.capturar ?? []).map(nomeSeguroArquivoMidia)) {
+      linhas.push(`rm -f "$d/${nome}"`)
+    }
+    for (let i = 0; i < pedido.comandos.length; i += 1) {
+      linhas.push(`rm -f "$d/__s${i}.out" "$d/__s${i}.err"`)
+    }
+    linhas.push('rm -rf "$d"', "true")
+    return linhas.join("\n")
+  }
+
+  async executarMidia(pedido: PedidoMidia): Promise<ResultadoMidia> {
+    const ssh = this.cfg.ssh as { bin: string; host: string; extraArgs: string[] }
+    const args = ["-o", "BatchMode=yes", ...ssh.extraArgs, ssh.host, "bash", "-s"]
+    const timeoutMs =
+      pedido.timeoutMs ??
+      (pedido.comandos.some((c) => c.binaria === "ffmpeg")
+        ? this.cfg.montagemTimeoutMs
+        : this.cfg.timeoutMs)
+    const execucao = await this.porta.executar(ssh.bin, args, {
+      stdin: this.montarScriptMidia(pedido),
+      timeoutMs,
+    })
+    if (execucao.timedOut) {
+      throw new FalhaTransitoriaError(
+        `midia ${pedido.rotulo}: ssh/execução excedeu ${timeoutMs}ms`,
+      )
+    }
+    if (execucao.code !== 0) {
+      throw new FalhaTransitoriaError(
+        `midia ${pedido.rotulo}: script remoto falhou (exit ${String(execucao.code)}; ` +
+          `${execucao.stderr.toString("utf8").slice(-200)})`,
+      )
+    }
+    const { rcs, saidas, stderrs, arquivos } = decodificarMarcadores(execucao.stdout, pedido.rotulo)
+    for (let i = 0; i < rcs.length; i += 1) {
+      const rc = rcs[i] as number
+      if (rc === 0) continue
+      const bin = pedido.comandos[i]?.binaria ?? "comando"
+      const detalhe = (stderrs[i] ?? "").slice(-400)
+      if (rc === 127) {
+        throw new FalhaPermanenteError(
+          `midia ${pedido.rotulo}: ${bin} não existe no host ssh (${detalhe})`,
+        )
+      }
+      throw new FalhaTransitoriaError(
+        `midia ${pedido.rotulo}: ${bin} exit ${rc} no host (${detalhe})`,
+      )
+    }
+    for (const nome of (pedido.capturar ?? []).map(nomeSeguroArquivoMidia)) {
+      if (!arquivos[nome] || arquivos[nome]!.length === 0) {
+        throw new FalhaTransitoriaError(
+          `midia ${pedido.rotulo}: ${nome} não foi devolvido pelo host`,
+        )
+      }
+    }
+    return { transporte: this.transporte, saidas, arquivos }
+  }
 }
 
 // ============================================================================
@@ -434,10 +725,18 @@ export function pngSolido(largura: number, altura: number, semente = 0): Uint8Ar
   )
 }
 
-export class RenderExecutorFake implements RenderExecutor {
+export class RenderExecutorFake implements RenderExecutorMidia {
   readonly transporte = "fake" as const
   /** Pedidos recebidos — asserção em teste. */
   readonly pedidos: PedidoCaptura[] = []
+
+  /** Fake é só de captura: ffmpeg/ffprobe determinístico não existe. */
+  async executarMidia(pedido: PedidoMidia): Promise<ResultadoMidia> {
+    void pedido
+    throw new FalhaPermanenteError(
+      "RenderExecutorFake não executa mídia (ffmpeg/ffprobe) — use RENDER_TRANSPORT=local ou ssh",
+    )
+  }
 
   async capturar(pedido: PedidoCaptura): Promise<ResultadoCaptura> {
     const alvo = validarPedido(pedido)
@@ -461,7 +760,7 @@ export class RenderExecutorFake implements RenderExecutor {
 export function criarRenderExecutor(
   env: Record<string, string | undefined> = process.env,
   porta: PortaExecucao = portaExecucaoNode,
-): RenderExecutor {
+): RenderExecutorMidia {
   const cfg = montarConfigRender(env)
   switch (cfg.transporte) {
     case "fake":
