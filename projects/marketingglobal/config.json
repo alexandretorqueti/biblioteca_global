@@ -7,7 +7,18 @@
     {
       "id": "dashboard",
       "label": "Dashboard",
-      "items": []
+      "items": [
+        {
+          "id": "dashboard",
+          "label": "Dashboard",
+          "path": "dashboard",
+          "icon": "dashboard",
+          "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-dashboard"
+          }
+        }
+      ]
     },
     {
       "id": "planejamento",
@@ -314,6 +325,16 @@
       "id": "producao",
       "label": "Produção",
       "items": [
+        {
+          "id": "kanban",
+          "label": "Kanban",
+          "path": "producao",
+          "icon": "viewlist",
+          "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-producao"
+          }
+        },
         {
           "id": "jobs",
           "label": "Jobs",

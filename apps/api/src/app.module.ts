@@ -35,6 +35,7 @@ import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-g
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { CofreModule } from "./modules/cofre/cofre.module"
+import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { AprovacaoModule } from "./modules/aprovacao/aprovacao.module"
 import { StorageModule } from "./modules/storage/storage.module"
@@ -158,6 +159,13 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // dinâmico lido de provedores_modelos. NÃO expõe rotas próprias (sem
     // controller) — ordem aqui é irrelevante para o stack do Express.
     OrquestradorModule,
+    // Máquina de estados §10/FR-01.4 + transições auditadas (macro #11,
+    // "Painel de produção", subtarefas 1-2): `MaquinaFluxoService` valida como
+    // função pura; `FluxoController` expõe POST /fluxo/peca/transicao e
+    // POST /fluxo/brief/status (única via de mudança de status pelo painel,
+    // com audit_log na mesma transação). Ordem IMPORTANTE: antes do
+    // CrudModule para as rotas /fluxo/* vencerem o catch-all :slug/:resource.
+    FluxoModule,
     // Gate humano de aprovação (macro #11, subtarefa 6 — UC-03): rotas
     // estáticas `aprovacao/aprovar|recusar|auto-publish` registradas ANTES do
     // CrudModule (mesma regra de `geracao`/`cofre`); importa AuthModule
