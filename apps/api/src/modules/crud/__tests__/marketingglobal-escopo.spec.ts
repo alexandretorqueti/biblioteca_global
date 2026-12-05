@@ -25,6 +25,12 @@
  * - `jobs`/`pecas`/`assets`: escrita exclusiva do orquestrador (pipeline de
  *   arte, macro #11 subtarefa 4) — CRUD genérico 403 em create/update/delete
  *   para qualquer perfil, leitura livre;
+ * - credenciais de `contas` (Contas e canais, st4): CRUD genérico NÃO escreve
+ *   `credencial_ref`/`status_credencial`/`verificado_em` em nenhum verbo
+ *   (400 claro "gerenciado pelo fluxo /contas", antes do banco e do Zod),
+ *   DELETE de conta com canais vinculados é recusado (409, integridade do
+ *   vínculo) e `canais.contaId` só aceita conta do MESMO tipo (create e
+ *   update, estado final mesclado);
  * - nenhuma tabela `users` no projeto (auth única da plataforma, PoC §8).
  *
  * Fontes: `projects/marketingglobal/docs/ESPEC-CRUD.md` (entidades §11) e o
@@ -36,7 +42,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { existsSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { getTableColumns, getTableName } from "drizzle-orm"
-import { ForbiddenException } from "@nestjs/common"
+import { ForbiddenException, BadRequestException, ConflictException } from "@nestjs/common"
 import type { ConfigService } from "@nestjs/config"
 import type { ResultSetHeader } from "mysql2/promise"
 import mysql from "mysql2/promise"
@@ -632,7 +638,15 @@ interface Escrita {
 function montarHarness(linhasPorTabela?: Partial<Record<string, Array<Record<string, unknown>>>>) {
   const escritas: Escrita[] = []
   const atualizacoes: Array<{ tabela: string; campos: Record<string, unknown> }> = []
+  const remocoes: string[] = []
   let seqInsert = 100
+  // Mapa vivo de linhas (stub inicial + linhas materializadas por insert) —
+  // `criar` faz detalhar pós-insert para montar a resposta; sem materializar,
+  // POST em tabela com stub vazio daria 404 falso.
+  const linhasMap: Record<string, Array<Record<string, unknown>>> = {}
+  for (const [nome, linhas] of Object.entries(linhasPorTabela ?? {})) {
+    if (Array.isArray(linhas)) linhasMap[nome] = linhas
+  }
 
   const cadeia = (linhas: Array<Record<string, unknown>>) => {
     const thenable = {
@@ -657,7 +671,7 @@ function montarHarness(linhasPorTabela?: Partial<Record<string, Array<Record<str
       from: (tabela: MySqlTable) => ({
         where: () => {
           const nome = Object.keys(tabelas).find((k) => tabelas[k] === tabela) ?? "?"
-          return cadeia(linhasPorTabela?.[nome] ?? [{ id: 1 }])
+          return cadeia(linhasMap[nome] ?? [{ id: 1 }])
         },
       }),
     }),
@@ -665,7 +679,10 @@ function montarHarness(linhasPorTabela?: Partial<Record<string, Array<Record<str
       values: async (valores: Record<string, unknown>) => {
         const nome = Object.keys(tabelas).find((k) => tabelas[k] === tabela) ?? "?"
         escritas.push({ tabela: nome, valores })
-        return [{ insertId: ++seqInsert }]
+        const id = ++seqInsert
+        const linhas = (linhasMap[nome] ??= [])
+        linhas.push({ id, ...valores })
+        return [{ insertId: id }]
       },
     }),
     update: (tabela: MySqlTable) => ({
@@ -675,16 +692,22 @@ function montarHarness(linhasPorTabela?: Partial<Record<string, Array<Record<str
         return { where: async () => [{ affectedRows: 1 }] }
       },
     }),
-    delete: () => ({ where: async () => [{ affectedRows: 1 }] }),
+    delete: (tabela: MySqlTable) => ({
+      where: async () => {
+        const nome = Object.keys(tabelas).find((k) => tabelas[k] === tabela) ?? "?"
+        remocoes.push(nome)
+        return [{ affectedRows: 1 }]
+      },
+    }),
   }
 
-  return { db: db as unknown as ProjetoDb, escritas, atualizacoes }
+  return { db: db as unknown as ProjetoDb, escritas, atualizacoes, remocoes }
 }
 
 function serviceHarness(
   linhasPorTabela?: Partial<Record<string, Array<Record<string, unknown>>>>,
 ) {
-  const { db, escritas, atualizacoes } = montarHarness(linhasPorTabela)
+  const { db, escritas, atualizacoes, remocoes } = montarHarness(linhasPorTabela)
   const registry: SchemaRegistry = {
     tabelasDoProjeto: (slug: string) => (slug === SLUG_MARKETINGGLOBAL ? tabelas : undefined),
     projetosCarregados: () => [SLUG_MARKETINGGLOBAL],
@@ -698,7 +721,7 @@ function serviceHarness(
     new RealtimeService(),
     [extensao],
   )
-  return { service, escritas, atualizacoes }
+  return { service, escritas, atualizacoes, remocoes }
 }
 
 /** Service sem DB acessível — prova que a barreira ocorre antes de conectar. */
@@ -855,6 +878,225 @@ describe("CrudService + MarketingglobalEscopo — demais resources graváveis (r
     })
     await service.atualizar(projetoMg("admin"), "briefs", 2, { titulo: "Título novo" })
     expect(atualizacoes.find((a) => a.tabela === "briefs")?.campos.titulo).toBe("Título novo")
+  })
+})
+
+describe("CrudService + MarketingglobalEscopo — credenciais de conta: escrita só pelo fluxo /contas (st4)", () => {
+  // Os três campos de credencial são INESCRITÁVEIS pelo CRUD genérico em
+  // qualquer verbo/rota (a única superfície é /api/contas — seq 1–3). Os
+  // bodies abaixo usam tanto a forma camel (contrato do formulário, que o
+  // CrudService normaliza) quanto a snake (API direta) para fechar as duas
+  // entradas possíveis.
+  const CAMPOS = ["credencialRef", "statusCredencial", "verificadoEm"] as const
+
+  for (const perfil of ["admin", "gerente", "operador"] as const) {
+    for (const campo of CAMPOS) {
+      it(`POST /contas com ${campo} → 400 "gerenciado pelo fluxo /contas" (perfil ${perfil}), sem abrir conexão`, async () => {
+        const service = montarSemDb()
+        await expect(
+          service.criar(projetoMg(perfil), "contas", {
+            canalTipo: "youtube",
+            label: "Conta nova",
+            [campo]: campo === "verificadoEm" ? "2026-12-05 12:00:00" : "qualquer",
+          }),
+        ).rejects.toThrow(BadRequestException)
+        await expect(
+          service.criar(projetoMg(perfil), "contas", {
+            canalTipo: "youtube",
+            label: "Conta nova",
+            [campo]: "x",
+          }),
+        ).rejects.toThrow(/gerenciado pelo fluxo \/contas/)
+      })
+    }
+  }
+
+  for (const campo of CAMPOS) {
+    it(`PUT /contas/:id com ${campo} → 400 antes de qualquer gravação`, async () => {
+      const service = montarSemDb()
+      await expect(
+        service.atualizar(projetoMg("admin"), "contas", 1, { [campo]: "injetado" }),
+      ).rejects.toThrow(/gerenciado pelo fluxo \/contas/)
+    })
+  }
+
+  it("body em snake_case (API direta) é barrado igual", async () => {
+    const service = montarSemDb()
+    await expect(
+      service.atualizar(projetoMg("admin"), "contas", 1, { status_credencial: "conectada" }),
+    ).rejects.toThrow(/gerenciado pelo fluxo \/contas/)
+    await expect(
+      service.criar(projetoMg("admin"), "contas", {
+        canal_tipo: "youtube",
+        label: "C",
+        credencial_ref: "cofre:1",
+      }),
+    ).rejects.toThrow(/gerenciado pelo fluxo \/contas/)
+  })
+
+  it("colunas reais do schema são as vetadas (fonte única, sem hard-code)", () => {
+    // O bloqueio nomeia as colunas do schema (não propriedades inventadas).
+    expect(schemaMarketingglobal.contas.credencialRef.name).toBe("credencial_ref")
+    expect(schemaMarketingglobal.contas.statusCredencial.name).toBe("status_credencial")
+    expect(schemaMarketingglobal.contas.verificadoEm.name).toBe("verificado_em")
+  })
+
+  it("contas sem campos de credencial: create/update seguem normais (regressão)", async () => {
+    const { service, escritas, atualizacoes } = serviceHarness({
+      contas: [{ id: 1, canalTipo: "youtube", label: "Conta", statusCredencial: "conectada" }],
+    })
+    await service.criar(projetoMg("admin"), "contas", {
+      canalTipo: "instagram",
+      label: "Conta nova",
+      scopes: "read-only",
+    })
+    expect(escritas.some((e) => e.tabela === "contas")).toBe(true)
+    await service.atualizar(projetoMg("admin"), "contas", 1, { label: "Renomeada" })
+    expect(atualizacoes.find((a) => a.tabela === "contas")?.campos.label).toBe("Renomeada")
+  })
+})
+
+describe("CrudService + MarketingglobalEscopo — DELETE de conta com canais vinculados (integridade do vínculo, st4)", () => {
+  it("conta com canal vinculado → 409 com motivo, nenhuma remoção executada", async () => {
+    const { service, remocoes } = serviceHarness({
+      contas: [{ id: 1, canalTipo: "youtube", label: "Conta Global" }],
+      canais: [{ id: 5, tipo: "youtube", nome: "Canal", contaId: 1 }],
+    })
+    await expect(service.remover(projetoMg("admin"), "contas", 1)).rejects.toThrow(
+      ConflictException,
+    )
+    await expect(service.remover(projetoMg("admin"), "contas", 1)).rejects.toThrow(
+      /tem canais vinculados/,
+    )
+    expect(remocoes).toHaveLength(0)
+  })
+
+  it("conta sem canais vinculados → DELETE segue normal (regressão)", async () => {
+    const { service, remocoes } = serviceHarness({
+      contas: [{ id: 1, canalTipo: "youtube", label: "Órfã de canais" }],
+      canais: [],
+    })
+    await service.remover(projetoMg("admin"), "contas", 1)
+    expect(remocoes).toContain("contas")
+  })
+
+  it("a barreira é só de conta: DELETE de canal com conta continua permitido", async () => {
+    const { service, remocoes } = serviceHarness({
+      contas: [{ id: 1, canalTipo: "youtube", label: "Conta" }],
+      canais: [{ id: 5, tipo: "youtube", nome: "Canal", contaId: 1 }],
+    })
+    await service.remover(projetoMg("admin"), "canais", 5)
+    expect(remocoes).toContain("canais")
+  })
+
+  it("operacaoBloqueada NÃO veta conta em si (CRUD de label/scopes continua vivo)", () => {
+    for (const operacao of ["create", "update", "delete"] as const) {
+      expect(extensao.operacaoBloqueada("contas", operacao)).toBeUndefined()
+      expect(extensao.operacaoBloqueada("canais", operacao)).toBeUndefined()
+    }
+  })
+})
+
+describe("CrudService + MarketingglobalEscopo — vínculo canal↔conta exige mesmo tipo (st4)", () => {
+  it("POST /canais com conta de OUTRO tipo → 400 (youtube≠instagram)", async () => {
+    const { service, escritas } = serviceHarness({
+      contas: [{ id: 1, canalTipo: "instagram", label: "IG da Global" }],
+      canais: [{ id: 5, tipo: "youtube", nome: "C", contaId: 1 }],
+    })
+    await expect(
+      service.criar(projetoMg("admin"), "canais", {
+        tipo: "youtube",
+        nome: "Canal errado",
+        contaId: 1,
+      }),
+    ).rejects.toThrow(/MESMO tipo/)
+    expect(escritas.some((e) => e.tabela === "canais")).toBe(false)
+  })
+
+  it("POST /canais com conta do MESMO tipo → grava", async () => {
+    const { service, escritas } = serviceHarness({
+      contas: [{ id: 1, canalTipo: "youtube", label: "YT da Global" }],
+      canais: [],
+    })
+    await service.criar(projetoMg("admin"), "canais", {
+      tipo: "youtube",
+      nome: "Canal certo",
+      contaId: 1,
+    })
+    expect(escritas.find((e) => e.tabela === "canais")?.valores.contaId).toBe(1)
+  })
+
+  it("POST /canais sem conta (vínculo opcional) → grava sem consultar contas", async () => {
+    const { service, escritas } = serviceHarness({ contas: [], canais: [] })
+    await service.criar(projetoMg("admin"), "canais", { tipo: "tiktok", nome: "Solto" })
+    expect(escritas.some((e) => e.tabela === "canais")).toBe(true)
+  })
+
+  it("POST /canais com conta inexistente → 400 (vínculo aponta nada)", async () => {
+    const { service, escritas } = serviceHarness({ contas: [], canais: [] })
+    await expect(
+      service.criar(projetoMg("admin"), "canais", {
+        tipo: "youtube",
+        nome: "Fantasma",
+        contaId: 99,
+      }),
+    ).rejects.toThrow(/não existe/)
+    expect(escritas.some((e) => e.tabela === "canais")).toBe(false)
+  })
+
+  it("PUT /canais trocando conta para OUTRO tipo → 400 (mesmo quando só contaId muda)", async () => {
+    const { service, atualizacoes } = serviceHarness({
+      canais: [{ id: 5, tipo: "youtube", nome: "Canal YT", contaId: 1 }],
+      contas: [{ id: 2, canalTipo: "linkedin", label: "LI da Global" }],
+    })
+    await expect(
+      service.atualizar(projetoMg("admin"), "canais", 5, { contaId: 2 }),
+    ).rejects.toThrow(/MESMO tipo/)
+    expect(atualizacoes.some((a) => a.tabela === "canais")).toBe(false)
+  })
+
+  it("PUT /canais trocando TIPO com conta vinculada de outro tipo → 400 (estado final mesclado)", async () => {
+    const { service } = serviceHarness({
+      canais: [{ id: 5, tipo: "youtube", nome: "Canal YT", contaId: 1 }],
+      contas: [{ id: 1, canalTipo: "youtube", label: "YT" }],
+    })
+    // canal youtube + conta 1 (youtube); pedir tipo=instagram → o estado
+    // final (instagram × conta youtube) viola a regra, mesmo sem tocar contaId.
+    await expect(
+      service.atualizar(projetoMg("admin"), "canais", 5, { tipo: "instagram" }),
+    ).rejects.toThrow(/MESMO tipo/)
+  })
+
+  it("PUT /canais mantendo o vínculo coerente → grava; desvincular (contaId null) é livre", async () => {
+    const { service, atualizacoes } = serviceHarness({
+      canais: [{ id: 5, tipo: "youtube", nome: "Canal YT", contaId: 1 }],
+      contas: [{ id: 1, canalTipo: "youtube", label: "YT" }],
+    })
+    await service.atualizar(projetoMg("admin"), "canais", 5, { contaId: 1, nome: "Renomeado" })
+    expect(atualizacoes.find((a) => a.tabela === "canais")?.campos.nome).toBe("Renomeado")
+    await service.atualizar(projetoMg("admin"), "canais", 5, { contaId: null })
+    const doCanal = atualizacoes.filter((a) => a.tabela === "canais")
+    expect(doCanal).toHaveLength(2)
+    expect(doCanal[1]?.campos.contaId).toBeNull()
+  })
+
+  it("PUT /canais que não toca vínculo/tipo não é revalidado (não corrompe regra em dados antigos)", async () => {
+    const { service, atualizacoes } = serviceHarness({
+      // Linha histórica com vínculo incoerente (anterior à regra): janelaPadrao
+      // não toca contaId nem tipo — deve gravar.
+      canais: [{ id: 5, tipo: "youtube", nome: "Legado", contaId: 7 }],
+      contas: [],
+    })
+    await service.atualizar(projetoMg("admin"), "canais", 5, { janelaPadrao: "19:00" })
+    expect(atualizacoes.find((a) => a.tabela === "canais")?.campos.janelaPadrao).toBe("19:00")
+  })
+
+  it("regra não vazou para outras tabelas: PUT /briefs com campos normais segue igual", async () => {
+    const { service, atualizacoes } = serviceHarness({
+      briefs: [{ id: 2, titulo: "T", tema: "Q", objetivo: "atrair", formato: "arte" }],
+    })
+    await service.atualizar(projetoMg("admin"), "briefs", 2, { titulo: "X" })
+    expect(atualizacoes.find((a) => a.tabela === "briefs")?.campos.titulo).toBe("X")
   })
 })
 

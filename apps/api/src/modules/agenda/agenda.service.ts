@@ -24,9 +24,17 @@
  *    `{base}/p/{pecaId}?utm_source=&utm_campaign=&utm_content=`);
  *  - reagendar só aceita publicação `agendada` (a peça permanece
  *    `agendada` — nenhuma escrita em `pecas`);
+ *  - vínculo peça→canal (Contas e canais, st4): peça com `canalId` definido
+ *    só agenda NO SEU canal — `/agendar` em outro canal é recusado
+ *    (`canal_diferente_da_peca`, ANTES de abrir transação); no lote
+ *    (`proxima-janela`) peça de outro canal vinculado é IGNORADA do lote com
+ *    registro no resultado (`falhas`). Peça sem vínculo (`canalId` null)
+ *    agenda em qualquer canal — o vínculo é opcional até a peça ser
+ *    direcionada;
  *  - lote (`proxima-janela`) agenda todas as peças `aprovadas` do canal na
  *    próxima janela, idempotente por peça: peça com publicação ativa do
- *    mesmo canal é ignorada (não duplica).
+ *    mesmo canal é ignorada (não duplica); peça de OUTRO canal vinculado é
+ *    ignorada com registro em `falhas` (`canal_diferente_da_peca`).
  *
  * Fora daqui (deliberadamente): ZIP/ManualPack, notificação in-app, worker
  * de publicação e OAuth YouTube (t13), métricas/cliques (t9).
@@ -81,6 +89,8 @@ export type CodigoRecusaAgenda =
   | "publicacao_imutavel"
   | "publicacao_nao_publicavel"
   | "peca_nao_agendada"
+  // Vínculo peça→canal (Contas e canais, st4):
+  | "canal_diferente_da_peca"
 
 /** Agendamento recusado antes/durante a escrita — sempre com motivo legível. */
 export class ErroAgendaRecusada extends Error {
@@ -164,7 +174,11 @@ export interface ResultadoLoteJanela {
   agendadas: ResultadoAgendar[]
   /** Aprovadas IGNORADAS por já terem publicação ativa no canal (idempotência). */
   ignoradas: number[]
-  /** Corrida de estado/colisão por peça (não desfaz as demais do lote). */
+  /**
+   * Corrida de estado/colisão por peça (não desfaz as demais do lote) e
+   * peças IGNORADAS do lote por vínculo (`canal_diferente_da_peca`, st4 —
+   * registro de que a peça tem OUTRO canal e não foi agendada aqui).
+   */
   falhas: Array<{ pecaId: number; codigo: string; motivo: string }>
 }
 
@@ -210,6 +224,22 @@ export class AgendaService {
     // Regra dura §10 via MÁQUINA (reaproveitada do módulo fluxo): só
     // `aprovada` agenda. Recusa não abre transação — zero escrita/auditoria.
     this.validarPecaAprovada(peca)
+
+    // Vínculo peça→canal (Contas e canais, st4): peça direcionada a um canal
+    // só agenda NELE. Recusa ANTES de abrir transação — zero escrita.
+    if (peca.canalId !== null && peca.canalId !== args.canalId) {
+      throw new ErroAgendaRecusada(
+        "canal_diferente_da_peca",
+        `a peça ${String(peca.id)} está vinculada ao canal ${String(peca.canalId)} — ` +
+          `agendar no canal ${String(args.canalId)} violaria o vínculo peça→canal; ` +
+          `agende no canal da peça ou vincule a peça antes`,
+        {
+          pecaId: peca.id,
+          canalDaPeca: peca.canalId,
+          canalSolicitado: args.canalId,
+        },
+      )
+    }
 
     const agendadoPara = this.resolverData(args.agendadoPara, canal)
 
@@ -426,6 +456,13 @@ export class AgendaService {
    * peça (tudo-ou-nada por peça; falha de concorrência em uma não desfaz as
    * demais). Idempotente: peça com publicação ATIVA do canal é ignorada.
    */
+  /**
+   * Peças `aprovadas` do canal na próxima janela. Vínculo peça→canal (st4):
+   * a query já filtra por canal, mas a barreira é dupla — peça que chegar ao
+   * lote com OUTRO canal vinculado é ignorada (não agendada no canal errado)
+   * e registrada em `falhas` com `canal_diferente_da_peca`; peça sem vínculo
+   * (`canalId` null) não é barrada por esta regra.
+   */
   async agendarProximaJanela(args: {
     projetoId: number
     canalId: number
@@ -454,6 +491,19 @@ export class AgendaService {
     const ignoradas: number[] = []
     const falhas: ResultadoLoteJanela["falhas"] = []
     for (const peca of aprovadas) {
+      if (peca.canalId !== null && peca.canalId !== canal.id) {
+        // Defensivo do vínculo (st4): o lote é DO canal; peça de outro canal
+        // jamais é agendada aqui — fica ignorada do lote com registro no
+        // resultado (a query já filtra, a barreira não depende só do SQL).
+        falhas.push({
+          pecaId: peca.id,
+          codigo: "canal_diferente_da_peca",
+          motivo:
+            `a peça ${String(peca.id)} está vinculada ao canal ${String(peca.canalId)} — ` +
+            `ignorada do lote do canal ${String(canal.id)} (vínculo peça→canal; agende no canal da peça)`,
+        })
+        continue
+      }
       if (comAtiva.has(peca.id)) {
         ignoradas.push(peca.id)
         continue
