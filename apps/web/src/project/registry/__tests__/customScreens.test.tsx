@@ -85,6 +85,7 @@ describe("registry de telas custom", () => {
       "gestao-de-tarefas-global-visoes",
       "gestao-de-tarefas-global-tarefa-fluxo",
       "gestao-de-tarefas-global-colaboradores",
+      "marketingglobal-manual",
       "sistema-adm-global-dashboard",
       "sistema-adm-global-hub-administrativo",
       "sistema-adm-global-hub-rh",
