@@ -51,6 +51,7 @@ import { configureApp } from "../../../bootstrap"
 import { AUTH_REPOSITORY } from "../../auth/auth.repository"
 import { StorageService } from "../../storage/storage.service"
 import { MaquinaFluxoService } from "../../fluxo/maquina-fluxo.service"
+import { FluxoService } from "../../fluxo/fluxo.service"
 import { AgendaController } from "../agenda.controller"
 import { AgendaService } from "../agenda.service"
 import {
@@ -443,6 +444,9 @@ beforeAll(async () => {
       Reflector,
       MaquinaFluxoService,
       AgendaService,
+      // Subtarefa 4: DI de AgendaService exige FluxoService; as rotas deste
+      // spec não o exercem — no-op para resolver a árvore.
+      { provide: FluxoService, useValue: {} },
       PackService,
       { provide: AGENDA_REPOSITORIO_RESOLVEDOR, useValue: resolvedor },
       { provide: AUTH_REPOSITORY, useValue: authFake },

@@ -108,6 +108,18 @@ export interface ResultadoTransicaoBrief {
   status: string
 }
 
+/**
+ * Args do caminho interno do publicador (agenda st4, UC-04). Diferente de
+ * `ArgsTransicaoPeca` porque NÃO há `para`: o destino da cadeia é fixo
+ * (`publicada`) e as arestas intermediárias pertencem à máquina.
+ */
+export interface ArgsTransicaoPublicador {
+  projetoId: number
+  pecaId: number
+  motivo?: string | null
+  ator: string | null
+}
+
 @Injectable()
 export class FluxoService {
   constructor(
@@ -214,5 +226,83 @@ export class FluxoService {
     }
 
     return { briefId: brief.id, de: brief.status, para: args.para, status: args.para }
+  }
+
+  /**
+   * MÉTODO INTERNO DO PUBLICADOR (agenda st4, UC-04) — não tem rota HTTP.
+   *
+   * Percorre a cadeia `origem → publicando → publicada` na MESMA transação
+   * do repositório, com `MaquinaFluxoService` como DONA das arestas: a
+   * barreira v1 (`motivoBarreiraPublicadorV1`) vive só no caminho do kanban
+   * (`transicionarPeca`, rota `POST /fluxo/peca/transicao`) — ela NÃO é
+   * relaxada aqui; este método é a via autorizada que a própria matriz §10
+   * reserva ao publicador. Origens aceitas = as que a máquina liga a
+   * `publicando` (`agendada` na publicação normal; `falha_publish` se o
+   * publicador marcar falha — retry sem violar a matriz).
+   */
+  async transicaoPublicador(args: ArgsTransicaoPublicador): Promise<ResultadoTransicaoPeca> {
+    const repo = await this.resolvedor.paraProjeto(args.projetoId)
+    const peca = await repo.obterPeca(args.pecaId)
+    if (!peca) {
+      throw new ErroFluxoNaoEncontrado(
+        `peça ${String(args.pecaId)} não existe no escopo deste projeto`,
+      )
+    }
+
+    // Aresta 1: origem → publicando — validada na máquina, não aqui.
+    const primeira = this.maquina.validarTransicaoPeca(peca.status, "publicando", {
+      metadados: peca.metadados,
+      rev: peca.rev,
+    })
+    if (!primeira.ok) {
+      throw new ErroTransicaoRecusada(
+        "transicao_invalida",
+        primeira.motivo ?? `transição "${peca.status}" → "publicando" inválida`,
+        peca.status,
+        "publicando",
+      )
+    }
+
+    // Aresta 2: publicando → publicada — também da máquina (defesa contra
+    // regressão da matriz §10 antes de abrir transação).
+    const segunda = this.maquina.validarTransicaoPeca("publicando", "publicada", {
+      metadados: peca.metadados,
+      rev: peca.rev,
+    })
+    if (!segunda.ok) {
+      throw new ErroTransicaoRecusada(
+        "transicao_invalida",
+        segunda.motivo ?? 'transição "publicando" → "publicada" inválida',
+        "publicando",
+        "publicada",
+      )
+    }
+
+    const escrita = await repo.aplicarTransicaoPublicador({
+      pecaId: peca.id,
+      de: peca.status,
+      ator: args.ator,
+      motivo: args.motivo ?? null,
+      briefId: peca.briefId,
+      rev: peca.rev,
+    })
+    if (!escrita.gravado) {
+      throw new ErroTransicaoRecusada(
+        "estado_concorrente",
+        `estado da peça mudou entre a validação e a escrita do publicador — ` +
+          `nenhuma transição foi gravada (tentou-se "${peca.status}" → "publicada")`,
+        peca.status,
+        "publicada",
+      )
+    }
+
+    return {
+      pecaId: peca.id,
+      de: peca.status,
+      para: "publicada",
+      rev: peca.rev,
+      status: "publicada",
+      custoAcumuladoCentavos: escrita.custoAcumuladoCentavos ?? 0,
+    }
   }
 }

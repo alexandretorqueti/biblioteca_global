@@ -1,6 +1,7 @@
 /**
- * AgendaService — agendar/reagendar peça aprovada e lote da próxima janela
- * (macro #11, "Agenda editorial", subtarefa 1; UC-04/FR-05.1/FR-05.2).
+ * AgendaService — agendar/reagendar peça aprovada, lote da próxima janela
+ * (macro #11, "Agenda editorial", subtarefa 1; UC-04/FR-05.1/FR-05.2) e
+ * marcar-publicado (subtarefa 4; UC-04/FR-05.4/FR-05.5).
  *
  * Costura a máquina pura (`MaquinaFluxoService`, reaproveitada do módulo
  * fluxo — a aresta §10 `aprovada → agendada` é a única porta de entrada em
@@ -34,8 +35,10 @@ import { Inject, Injectable } from "@nestjs/common"
 
 import { montarUtmArte } from "../orquestrador/pipelines/arte"
 import { MaquinaFluxoService } from "../fluxo/maquina-fluxo.service"
+import { ErroTransicaoRecusada, FluxoService } from "../fluxo/fluxo.service"
 import {
   AGENDA_REPOSITORIO_RESOLVEDOR,
+  STATUS_PUBLICACAO_MARCAVEL,
   type CanalAgenda,
   type PecaAgenda,
   type RepositorioAgenda,
@@ -74,6 +77,10 @@ export type CodigoRecusaAgenda =
   | "artefato_ausente"
   | "publicacao_nao_embalavel"
   | "manualpack_esgotado"
+  // Marcar-publicado (subtarefa 4):
+  | "publicacao_imutavel"
+  | "publicacao_nao_publicavel"
+  | "peca_nao_agendada"
 
 /** Agendamento recusado antes/durante a escrita — sempre com motivo legível. */
 export class ErroAgendaRecusada extends Error {
@@ -126,6 +133,30 @@ export interface ResultadoReagendar {
   status: "agendada"
 }
 
+export interface ArgsMarcarPublicado {
+  projetoId: number
+  publicacaoId: number
+  /** URL pública já validada pelo controller (http/https). */
+  urlPublicada: string
+  ator: string | null
+}
+
+export interface ResultadoMarcarPublicado {
+  publicacaoId: number
+  pecaId: number
+  canalId: number
+  rev: number
+  statusPeca: "publicada"
+  statusPublicacao: "publicada"
+  /** Estado da publicação antes (agendada | manual_pendente | falha_publish). */
+  statusAnterior: string
+  urlPublicada: string
+  /** Shortlink criado no agendamento (st1) — NÃO reescrito aqui. */
+  shortlink: string | null
+  shortCode: string | null
+  custoAcumuladoCentavos: number
+}
+
 export interface ResultadoLoteJanela {
   canalId: number
   agendadoPara: string
@@ -155,6 +186,7 @@ export class AgendaService {
 
   constructor(
     private readonly maquina: MaquinaFluxoService,
+    private readonly fluxo: FluxoService,
     @Inject(AGENDA_REPOSITORIO_RESOLVEDOR)
     private readonly resolvedor: ResolvedorDeRepositorioAgenda,
   ) {}
@@ -239,6 +271,152 @@ export class AgendaService {
         : null,
       agendadoPara: args.agendadoPara.toISOString(),
       status: "agendada",
+    }
+  }
+
+  /**
+   * UC-04/st4: marcar-publicado grava a URL e fecha a publicação.
+   *
+   * Validações server-side (todas ANTES de qualquer escrita):
+   *  1. publicação existe no projeto (404) e está em estado marcável
+   *     `agendada | manual_pendente | falha_publish` — `publicada` é
+   *     IMUTÁVEL (409 `publicacao_imutavel`); `publicando`/`cancelada`
+   *     recusam (409 `publicacao_nao_publicavel`);
+   *  2. a peça da publicação está `agendada` — única origem do caminho do
+   *     publicador nesta subtarefa (a legalidade da aresta é da máquina §10);
+   *  3. FR-05.5: a peça é a REV CORRENTE da linhagem do brief (mesma regra
+   *     do ManualPack — publicar rev ultrapassada é 409 `rev_diferente_aprovada`).
+   *
+   * Execução: `FluxoService.transicaoPublicador` (método interno — a barreira
+   * v1 do kanban permanece intacta) grava `agendada → publicando → publicada`
+   * com um audit por aresta numa transação; depois esta rota grava
+   * `publicacoes.status='publicada'` + `url_publicada` + audit, em transação
+   * própria, SEM tocar `shortlink`/`short_code` (nascem no agendamento).
+   * Re-agendar/cancelar após publicação já são recusados pelos checks
+   * existentes (`publicacao_nao_reagendavel` exige `agendada`). Nada reagenda
+   * a linhagem automaticamente se ela receber rev+1 depois de publicada.
+   */
+  async marcarPublicado(args: ArgsMarcarPublicado): Promise<ResultadoMarcarPublicado> {
+    const repo = await this.resolvedor.paraProjeto(args.projetoId)
+    const publicacao = await repo.obterPublicacaoPack(args.publicacaoId)
+    if (!publicacao) {
+      throw new ErroAgendaNaoEncontrado(
+        `publicação ${String(args.publicacaoId)} não existe no escopo deste projeto`,
+      )
+    }
+    if (publicacao.status === "publicada") {
+      throw new ErroAgendaRecusada(
+        "publicacao_imutavel",
+        `publicação ${String(publicacao.id)} já está "publicada" — registro publicado é ` +
+          `imutável (§10): url/status não mudam por esta rota; correção de conteúdo é ` +
+          `sempre peça derivada com rev+1`,
+        { publicacaoId: publicacao.id, urlPublicadaAtual: publicacao.urlPublicada ?? null },
+      )
+    }
+    if (!(STATUS_PUBLICACAO_MARCAVEL as readonly string[]).includes(publicacao.status)) {
+      throw new ErroAgendaRecusada(
+        "publicacao_nao_publicavel",
+        `marcar-publicado só aceita "agendada", "manual_pendente" ou "falha_publish" — ` +
+          `a publicação ${String(publicacao.id)} está em "${publicacao.status}" ` +
+          `("publicando" pertence ao worker de publicação automática; "cancelada" não publica)`,
+        { publicacaoId: publicacao.id, status: publicacao.status },
+      )
+    }
+
+    const peca = await repo.obterPeca(publicacao.pecaId)
+    if (!peca) {
+      throw new ErroAgendaNaoEncontrado(
+        `peça ${String(publicacao.pecaId)} da publicação ${String(publicacao.id)} não existe`,
+      )
+    }
+    // Peça precisa estar `agendada`; a legalidade da aresta →publicando é da
+    // máquina (dona da matriz §10) — validação dupla de propósito: a rota
+    // define QUAL origem é aceita, a máquina define QUAIS existem.
+    const aresta = this.maquina.validarTransicaoPeca(peca.status, "publicando", {
+      metadados: null,
+      rev: peca.rev,
+    })
+    if (peca.status !== "agendada" || !aresta.ok) {
+      throw new ErroAgendaRecusada(
+        "peca_nao_agendada",
+        aresta.motivo ??
+          `só peça "agendada" pode ser marcada publicada — a peça ${String(peca.id)} ` +
+            `está em "${peca.status}" (transição "${peca.status}" → "publicando" fora da matriz §10)`,
+        { publicacaoId: publicacao.id, pecaId: peca.id, status: peca.status },
+      )
+    }
+
+    // FR-05.5 (mesma barreira do ManualPack, st2): publicar rev diferente da
+    // corrente da linhagem é bloqueado — rev ultrapassada nunca vira URL canônica.
+    const revCorrente = await repo.revAprovadaCorrenteDaLinhagem(peca.briefId)
+    if (revCorrente === null || revCorrente !== peca.rev) {
+      throw new ErroAgendaRecusada(
+        "rev_diferente_aprovada",
+        `a publicação ${String(publicacao.id)} aponta a rev ${String(peca.rev)} da linhagem ` +
+          `do brief ${String(peca.briefId)}, mas a rev corrente aprovada é ` +
+          `${revCorrente === null ? "nenhuma" : String(revCorrente)} — publicar rev ` +
+          `diferente da aprovada é bloqueado (FR-05.5); gere o pack da rev atual`,
+        {
+          publicacaoId: publicacao.id,
+          pecaId: peca.id,
+          rev: peca.rev,
+          revAprovadaCorrente: revCorrente,
+        },
+      )
+    }
+
+    // Caminho do publicador (FluxoService interno): agendada → publicando →
+    // publicada, MESMA transação, 2 auditorias. Recusa de concorrência aqui
+    // não escreve nada (nem peça, nem publicação, nem audit).
+    let custoAcumuladoCentavos: number
+    try {
+      const transicao = await this.fluxo.transicaoPublicador({
+        projetoId: args.projetoId,
+        pecaId: peca.id,
+        ator: args.ator,
+        motivo: `marcar-publicado (UC-04): ${args.urlPublicada}`,
+      })
+      custoAcumuladoCentavos = transicao.custoAcumuladoCentavos
+    } catch (erro) {
+      if (erro instanceof ErroTransicaoRecusada) {
+        // Projeta a recusa do fluxo na linguagem da agenda (mesmo 409 envelope).
+        throw new ErroAgendaRecusada(
+          erro.codigo === "estado_concorrente" ? "estado_concorrente" : "peca_nao_agendada",
+          erro.motivo,
+          { publicacaoId: publicacao.id, pecaId: peca.id },
+        )
+      }
+      throw erro
+    }
+
+    const escrita = await repo.aplicarMarcarPublicado({
+      publicacaoId: publicacao.id,
+      pecaId: peca.id,
+      canalId: publicacao.canalId,
+      urlPublicada: args.urlPublicada,
+      ator: args.ator,
+    })
+    if (!escrita.gravado) {
+      throw new ErroAgendaRecusada(
+        "estado_concorrente",
+        `a publicação deixou de estar em estado marcável entre a validação e a ` +
+          `escrita — recarregue a agenda e tente novamente`,
+        { publicacaoId: publicacao.id },
+      )
+    }
+
+    return {
+      publicacaoId: publicacao.id,
+      pecaId: peca.id,
+      canalId: publicacao.canalId,
+      rev: peca.rev,
+      statusPeca: "publicada",
+      statusPublicacao: "publicada",
+      statusAnterior: escrita.statusAnterior ?? publicacao.status,
+      urlPublicada: args.urlPublicada,
+      shortlink: publicacao.shortlink,
+      shortCode: publicacao.shortCode,
+      custoAcumuladoCentavos,
     }
   }
 

@@ -7,8 +7,10 @@
  * Estratégia (mesma família dos e2es do orquestrador — stack HTTP real do
  * Nest sobre banco fake, sem MySQL): o teste exercita o `RepositorioFluxoMySql`
  * VERDADEIRO contra um pool mysql2 fake que emula a semântica de transação
- * (BEGIN/COMMIT/ROLLBACK com escrita tudo-ou-nada; SELECTs enxergam apenas o
- * estado confirmado). Assim as asserções provam, e não simulam:
+ * (BEGIN/COMMIT/ROLLBACK com escrita tudo-ou-nada e visibilidade
+ * intra-transação — snapshot do BEGIN restaurado no ROLLBACK, como InnoDB;
+ * leituras fora de transação veem apenas o estado confirmado). Assim as
+ * asserções provam, e não simulam:
  *  - transição válida → status atualizado + EXATAMENTE 1 linha em audit_log
  *    (ator/acao/entidade/entidade_id/payload{de,para[,motivo,custoAcumulado]}/em);
  *  - transição inválida → 409 com motivo legível e NENHUM write (a máquina
@@ -94,6 +96,29 @@ function novoBanco(): Banco {
 }
 
 function criarPoolFake(banco: Banco): MySqlPool {
+  // Semântica de transação VISÍVEL (como InnoDB): o snapshot no BEGIN é
+  // restaurado no ROLLBACK e as escritas valem imediatamente dentro da
+  // transação — necessário para a cadeia multi-UPDATE do publicador
+  // (`agendada → publicando → publicada` na mesma transação, st4).
+  let snapshot: {
+    pecas: PecaRow[]
+    briefs: { id: number; status: string }[]
+    auditoria: AuditRow[]
+    proximoAuditId: number
+  } | null = null
+  const capturar = () => ({
+    pecas: structuredClone(banco.pecas),
+    briefs: structuredClone(banco.briefs),
+    auditoria: structuredClone(banco.auditoria),
+    proximoAuditId: banco.proximoAuditId,
+  })
+  const restaurar = (s: NonNullable<typeof snapshot>) => {
+    banco.pecas.splice(0, banco.pecas.length, ...s.pecas)
+    banco.briefs.splice(0, banco.briefs.length, ...s.briefs)
+    banco.auditoria.splice(0, banco.auditoria.length, ...s.auditoria)
+    banco.proximoAuditId = s.proximoAuditId
+  }
+
   const pool = {
     async execute(sql: string, params?: readonly unknown[]) {
       const args = (params ?? []) as unknown[]
@@ -110,37 +135,37 @@ function criarPoolFake(banco: Banco): MySqlPool {
       throw new Error(`SQL não suportado no pool fake: ${sql}`)
     },
     async getConnection() {
-      let pendentes: Array<() => void> = []
       return {
         async query(sql: string, values?: readonly unknown[]) {
           const args = (values ?? []) as unknown[]
           const s = sql.trim()
           if (/^BEGIN\b/i.test(s)) {
-            pendentes = []
+            snapshot = capturar()
             return [{ affectedRows: 0 }, []]
           }
           if (/^COMMIT\b/i.test(s)) {
-            for (const aplicar of pendentes) aplicar()
-            pendentes = []
+            snapshot = null
             banco.transacoes.commit += 1
             return [{}, []]
           }
           if (/^ROLLBACK\b/i.test(s)) {
-            pendentes = []
+            if (snapshot) restaurar(snapshot)
+            snapshot = null
             banco.transacoes.rollback += 1
             return [{}, []]
           }
           if (/^UPDATE pecas\b/i.test(s)) {
-            // params: [para, id, de] — casamento CONDICIONAL ao estado lido.
+            // params: [para, id, de] — casamento CONDICIONAL ao estado atual
+            // (dentro da transação, escritas próprias já valem).
             const [para, id, de] = [String(args[0]), Number(args[1]), String(args[2])]
             const linha = banco.pecas.find((p) => p.id === id && p.status === de)
-            if (linha) pendentes.push(() => (linha.status = para))
+            if (linha) linha.status = para
             return [{ affectedRows: linha ? 1 : 0 }, []]
           }
           if (/^UPDATE briefs\b/i.test(s)) {
             const [para, id, de] = [String(args[0]), Number(args[1]), String(args[2])]
             const linha = banco.briefs.find((b) => b.id === id && b.status === de)
-            if (linha) pendentes.push(() => (linha.status = para))
+            if (linha) linha.status = para
             return [{ affectedRows: linha ? 1 : 0 }, []]
           }
           if (/^\s*SELECT\b/i.test(s) && /\bFROM jobs\b/i.test(s)) {
@@ -170,7 +195,7 @@ function criarPoolFake(banco: Banco): MySqlPool {
               // DEFAULT CURRENT_TIMESTAMP da coluna `em`.
               em: new Date(),
             }
-            pendentes.push(() => banco.auditoria.push(row))
+            banco.auditoria.push(row)
             return [{ affectedRows: 1, insertId: row.id }, []]
           }
           throw new Error(`SQL não suportado no pool fake: ${sql}`)
@@ -406,6 +431,41 @@ describe("POST /fluxo/peca/transicao", () => {
     expect(banco.pecas[0]?.status).toBe("agendada")
     expect(banco.auditoria).toHaveLength(1) // nenhuma auditoria nova
     expect(banco.transacoes.commit).toBe(1) // só a primeira
+  })
+
+  it("regressão (st4): com o método interno do publicador vivo, o kanban segue sem alcançar 'publicando'", async () => {
+    // Prova os dois lados da moeda: (a) `FluxoService.transicaoPublicador`
+    // — via interna do publicador, sem rota HTTP — percorre a cadeia numa
+    // transação com 2 auditorias; (b) a barreira v1 da rota
+    // `POST /fluxo/peca/transicao` permanece intacta para peça agendada.
+    const banco = semearPecaA("agendada")
+    const fluxo = app.get(FluxoService)
+
+    const r = await fluxo.transicaoPublicador({
+      projetoId: PROJETO_A,
+      pecaId: 1,
+      ator: "Alexandre Produtor",
+      motivo: "marcar-publicado (UC-04): https://youtu.be/interno",
+    })
+    expect(r).toMatchObject({ de: "agendada", para: "publicada", status: "publicada" })
+    expect(banco.pecas[0]?.status).toBe("publicada")
+    const auditsPeca = banco.auditoria.filter((a) => a.entidade === "pecas")
+    expect(auditsPeca).toHaveLength(2)
+    expect(auditsPeca.map((a) => `${String(a.payload.de)}→${String(a.payload.para)}`)).toEqual([
+      "agendada→publicando",
+      "publicando→publicada",
+    ])
+
+    // Kanban continuo cego para o publicador: nem publicando, nem atalho.
+    banco.pecas.push({ id: 2, brief_id: 7, rev: 1, status: "agendada", metadados: null })
+    const paraPublicando = await chamarPeca({ pecaId: 2, para: "publicando" })
+    expect(paraPublicando.status).toBe(409)
+    expect(paraPublicando.body.details?.codigo).toBe("barreira_v1")
+    const paraPublicada = await chamarPeca({ pecaId: 2, para: "publicada" })
+    expect(paraPublicada.status).toBe(409)
+    expect(paraPublicada.body.details?.codigo).toBe("transicao_invalida")
+    expect(banco.pecas[1]?.status).toBe("agendada")
+    expect(banco.auditoria.filter((a) => a.entidade_id === 2)).toHaveLength(0)
   })
 
   it("'só agendada publica' e 'só aprovada agenda' valem de qualquer outra origem (409, zero writes)", async () => {
