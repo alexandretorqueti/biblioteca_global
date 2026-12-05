@@ -45,6 +45,8 @@ function clonar(job: JobFila): JobFila {
 
 export class MemoriaFilaRepositorio implements FilaRepositorio {
   private readonly jobs = new Map<number, JobFila>();
+  /** brief_id por job (a projeção JobFila não carrega o brief — só a linha). */
+  private readonly briefPorJob = new Map<number, number>();
   private proximoId = 1;
 
   /** Snapshot ordenado (inspeção de testes). */
@@ -74,7 +76,17 @@ export class MemoriaFilaRepositorio implements FilaRepositorio {
       fim: null,
     };
     this.jobs.set(job.id, job);
+    if (input.briefId != null) this.briefPorJob.set(job.id, input.briefId);
     return Promise.resolve(clonar(job));
+  }
+
+  listarPorBrief(briefId: number): Promise<JobFila[]> {
+    return Promise.resolve(
+      [...this.jobs.values()]
+        .filter((j) => this.briefPorJob.get(j.id) === briefId)
+        .sort((a, b) => a.id - b.id)
+        .map(clonar),
+    );
   }
 
   obterJob(id: number): Promise<JobFila | null> {

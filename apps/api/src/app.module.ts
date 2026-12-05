@@ -35,6 +35,7 @@ import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-g
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { CofreModule } from "./modules/cofre/cofre.module"
+import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { StorageModule } from "./modules/storage/storage.module"
 import { GestaoOrganizacoesModule } from "./modules/gestao-organizacoes/gestao-organizacoes.module"
 import { VitrinePublicaModule } from "./modules/vitrine-publica/vitrine-publica.module"
@@ -152,6 +153,10 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // registradas ANTES do CrudModule (mesma regra de `cofre`); o guard BASE
     // de rate-limit já cobre o prefixo `storage` (RATE_LIMIT_INFRA_PATHS).
     StorageModule,
+    // Motor de geração (macro #11, subtarefa 1): adapters plugáveis + registry
+    // dinâmico lido de provedores_modelos. NÃO expõe rotas próprias (sem
+    // controller) — ordem aqui é irrelevante para o stack do Express.
+    OrquestradorModule,
     // CrudModule por último: rotas :resource não podem sombrear as
     // específicas (auth/usuarios/projetos/gerenteagentes/encomendas-registro/painel-portaria/ocorrencias).
     CrudModule,

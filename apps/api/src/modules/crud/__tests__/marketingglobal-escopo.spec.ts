@@ -22,6 +22,9 @@
  * - `audit_log` somente leitura: a extensão de escopo veta create/update/
  *   delete para qualquer perfil ANTES de tocar o banco (403), a config não
  *   expõe formulário nem "novo"; leitura segue livre;
+ * - `jobs`/`pecas`/`assets`: escrita exclusiva do orquestrador (pipeline de
+ *   arte, macro #11 subtarefa 4) — CRUD genérico 403 em create/update/delete
+ *   para qualquer perfil, leitura livre;
  * - nenhuma tabela `users` no projeto (auth única da plataforma, PoC §8).
  *
  * Fontes: `projects/marketingglobal/docs/ESPEC-CRUD.md` (entidades §11) e o
@@ -722,17 +725,25 @@ describe("marketingglobal — audit_log somente leitura (extensão de escopo)", 
     expect(extensao.slug).toBe(SLUG_MARKETINGGLOBAL)
   })
 
-  it("vetou apenas audit_log; os outros 14 resources seguem livres", () => {
+  it("vetou audit_log, cofre e a escrita de jobs/pecas/assets; demais resources livres", () => {
+    const orquestrador = new Set(["jobs", "pecas", "assets"])
     for (const resource of TABELAS_ESPEC) {
       for (const operacao of ["create", "update", "delete"] as const) {
         const bloqueio = extensao.operacaoBloqueada(resource, operacao)
         if (resource === "audit_log") {
           expect(bloqueio, `${resource}/${operacao}`).toMatch(/somente leitura/)
           expect(bloqueio, `${resource}/${operacao}`).toMatch(/audit_log/)
+        } else if (orquestrador.has(resource)) {
+          // Pipeline §FR-02.1 (subtarefa 4): escrita exclusiva do orquestrador.
+          expect(bloqueio, `${resource}/${operacao}`).toMatch(/escrita exclusiva do orquestrador/)
+          expect(bloqueio, `${resource}/${operacao}`).toMatch(new RegExp(resource))
         } else {
           expect(bloqueio, `${resource}/${operacao}`).toBeUndefined()
         }
       }
+    }
+    for (const operacao of ["create", "update", "delete"] as const) {
+      expect(extensao.operacaoBloqueada("cofre", operacao)).toMatch(/módulo dedicado do cofre/)
     }
   })
 
@@ -787,6 +798,43 @@ describe("CrudService + MarketingglobalEscopo — escrita em audit_log veta ante
     const linha = await service.detalhar(projetoMg("admin"), "audit_log", 7)
     expect(linha).toHaveProperty("id", 7)
   })
+})
+
+describe("CrudService + MarketingglobalEscopo — escrita direta em jobs/pecas/assets bloqueada (pipeline §FR-02.1)", () => {
+  for (const resource of ["jobs", "pecas", "assets"] as const) {
+    for (const perfil of ["admin", "gerente", "operador", "visualizador"] as const) {
+      it(`POST /${resource} → 403 (perfil ${perfil}), sem abrir conexão`, async () => {
+        const service = montarSemDb()
+        await expect(
+          service.criar(projetoMg(perfil), resource, { status: "pronta" }),
+        ).rejects.toThrow(ForbiddenException)
+      })
+    }
+
+    it(`PUT e DELETE /${resource} → 403 para todos os perfis, com mensagem do orquestrador`, async () => {
+      const service = montarSemDb()
+      await expect(service.atualizar(projetoMg("admin"), resource, 1, { status: "publicada" })).rejects.toThrow(
+        /escrita exclusiva do orquestrador/,
+      )
+      await expect(service.remover(projetoMg("admin"), resource, 1)).rejects.toThrow(
+        ForbiddenException,
+      )
+    })
+
+    it(`GET /${resource} (listar/detalhar) continua livre para o painel`, async () => {
+      const { service } = serviceHarness({
+        [resource]: [{ id: 3, status: "pronta" }],
+      })
+      const pagina = await service.listar(projetoMg("visualizador"), resource, {
+        page: 1,
+        pageSize: 10,
+        filters: {},
+      })
+      expect(pagina.items.length).toBeGreaterThan(0)
+      const linha = await service.detalhar(projetoMg("visualizador"), resource, 3)
+      expect(linha).toHaveProperty("id", 3)
+    })
+  }
 })
 
 describe("CrudService + MarketingglobalEscopo — demais resources graváveis (regressão)", () => {
