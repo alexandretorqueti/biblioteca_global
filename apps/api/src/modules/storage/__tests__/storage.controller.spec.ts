@@ -21,7 +21,10 @@ import { StorageService } from "../storage.service"
 import { StorageController } from "../storage.controller"
 import type { EnvService } from "../../../config/env.service"
 
-const RAIZ = resolve(__dirname, "../.tmp-test")
+// Subdiretório PRÓPRIO: o `rm(RAIZ)` do beforeAll/afterAll roda em fork
+// concorrente ao do storage.service.spec.ts — compartilhar a raiz apaga
+// fixtures um do outro (corrida observada no gate, 2026-12-05).
+const RAIZ = resolve(__dirname, "../.tmp-test/controller")
 let diretorio = ""
 let controller: StorageController
 

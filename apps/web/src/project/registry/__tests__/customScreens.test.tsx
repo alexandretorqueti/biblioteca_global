@@ -88,6 +88,7 @@ describe("registry de telas custom", () => {
       "marketingglobal-dashboard",
       "marketingglobal-producao",
       "marketingglobal-aprovacao",
+      "marketingglobal-agenda",
       "marketingglobal-manual",
       "sistema-adm-global-dashboard",
       "sistema-adm-global-hub-administrativo",

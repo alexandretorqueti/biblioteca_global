@@ -1281,6 +1281,16 @@
               "newLabel": "Nova publicação"
             }
           }
+        },
+        {
+          "id": "agenda",
+          "label": "Agenda",
+          "path": "agenda",
+          "icon": "list",
+          "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-agenda"
+          }
         }
       ]
     },

@@ -87,6 +87,23 @@ export interface EscritaTransicaoBrief {
   ator: string | null
 }
 
+/**
+ * Args da transação do PUBLICADOR (agenda st4, UC-04): a cadeia completa
+ * `agendada → publicando → publicada` cabe numa ÚNICA transação — os dois
+ * UPDATEs condicionais e as duas linhas de `audit_log` são tudo-ou-nada.
+ * `de` é o estado lido na validação (guard otimista da primeira aresta);
+ * a segunda aresta parte sempre de `publicando` escrito por ESTA transação.
+ */
+export interface EscritaTransicaoPublicador {
+  pecaId: number
+  /** Estado esperado no momento da escrita (ex.: `agendada`/`falha_publish`). */
+  de: string
+  ator: string | null
+  motivo: string | null
+  briefId: number
+  rev: number
+}
+
 export interface ResultadoEscritaPeca {
   /** `false` = UPDATE condicionado não casou (estado mudou em paralelo). */
   gravado: boolean
@@ -105,6 +122,13 @@ export interface RepositorioFluxo {
   /** Transação: UPDATE condicionado + custo + INSERT audit_log (tudo-or-nada). */
   aplicarTransicaoPeca(args: EscritaTransicaoPeca): Promise<ResultadoEscritaPeca>
   aplicarTransicaoBrief(args: EscritaTransicaoBrief): Promise<ResultadoEscritaBrief>
+  /**
+   * Transação do publicador (agenda st4): `de → publicando → publicada` com
+   * uma auditoria por aresta, tudo na MESMA transação. `gravado:false` =
+   * qualquer guarda condicional não casou (estado mudou em paralelo) —
+   * ROLLBACK integral, nenhuma linha de auditoria sobrevive.
+   */
+  aplicarTransicaoPublicador(args: EscritaTransicaoPublicador): Promise<ResultadoEscritaPeca>
 }
 
 // ============================================================================
@@ -226,6 +250,86 @@ export class RepositorioFluxoMySql implements RepositorioFluxo {
           ),
         ],
       )
+      await conexao.query("COMMIT")
+      return { gravado: true, custoAcumuladoCentavos: custoAcumulado }
+    } catch (erro) {
+      await conexao.query("ROLLBACK").catch(() => undefined)
+      throw erro
+    } finally {
+      conexao.release()
+    }
+  }
+
+  async aplicarTransicaoPublicador(
+    args: EscritaTransicaoPublicador,
+  ): Promise<ResultadoEscritaPeca> {
+    const conexao = await this.pool.getConnection()
+    try {
+      await conexao.query("BEGIN")
+      // 1) `de → publicando` (arestas validadas na máquina ANTES, no serviço;
+      //    o WHERE condicionado é a guarda de concorrência da primeira).
+      const [upd1] = await conexao.query<ResultSetHeader>(
+        `UPDATE pecas SET status = ? WHERE id = ? AND status = ?`,
+        ["publicando", args.pecaId, args.de],
+      )
+      if (Number(upd1?.affectedRows ?? 0) !== 1) {
+        await conexao.query("ROLLBACK")
+        return { gravado: false }
+      }
+
+      // Custo acumulado da peça (mesma regra conservadora de aplicarTransicaoPeca).
+      const [custos] = await conexao.query<RowDataPacket[]>(
+        `SELECT COALESCE(SUM(custo_real_centavos), 0) AS real_centavos,
+                COALESCE(SUM(custo_estimado_centavos), 0) AS estimado_centavos
+           FROM jobs WHERE brief_id = ? AND rev = ?`,
+        [args.briefId, args.rev],
+      )
+      const linhaCusto = custos[0]
+      const real = comoNumero(linhaCusto?.real_centavos) ?? 0
+      const estimado = comoNumero(linhaCusto?.estimado_centavos) ?? 0
+      const custoAcumulado = real > 0 ? real : estimado
+
+      // 2) auditoria da primeira aresta (vocabulário canônico do kanban).
+      await conexao.query(
+        `INSERT INTO audit_log (ator, acao, entidade, entidade_id, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+          args.ator,
+          ACAO_PECA_TRANSICAO,
+          ENTIDADE_PECAS,
+          args.pecaId,
+          JSON.stringify(
+            montarPayloadAuditPeca(args.de, "publicando", args.motivo, custoAcumulado),
+          ),
+        ],
+      )
+
+      // 3) `publicando → publicada` (condicionada ao estado escrito por ESTA
+      //    transação — sempre casa; a guarda existe para falhas lógicas).
+      const [upd2] = await conexao.query<ResultSetHeader>(
+        `UPDATE pecas SET status = ? WHERE id = ? AND status = ?`,
+        ["publicada", args.pecaId, "publicando"],
+      )
+      if (Number(upd2?.affectedRows ?? 0) !== 1) {
+        await conexao.query("ROLLBACK")
+        return { gravado: false }
+      }
+
+      // 4) auditoria da segunda aresta.
+      await conexao.query(
+        `INSERT INTO audit_log (ator, acao, entidade, entidade_id, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+          args.ator,
+          ACAO_PECA_TRANSICAO,
+          ENTIDADE_PECAS,
+          args.pecaId,
+          JSON.stringify(
+            montarPayloadAuditPeca("publicando", "publicada", args.motivo, custoAcumulado),
+          ),
+        ],
+      )
+
       await conexao.query("COMMIT")
       return { gravado: true, custoAcumuladoCentavos: custoAcumulado }
     } catch (erro) {

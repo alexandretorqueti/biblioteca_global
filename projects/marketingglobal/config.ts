@@ -21,7 +21,8 @@
  *   entram nesta subtarefa (ficam em `items: []`; plano #11 as materializa em
  *   subtarefas próprias). Planejamento (Campanhas, Briefs, Séries), Produção
  *   (Jobs, Peças), Biblioteca (Assets), Publicação (Canais, Contas,
- *   Publicações), Configurações (Agentes, Provedores & Modelos, Parâmetros &
+ *   Publicações + Agenda custom), Configurações (Agentes, Provedores & Modelos,
+ *   Parâmetros &
  *   Brand Kit), Governança (Orçamentos, Auditoria).
  * - `comentarios_peca` NÃO tem item de menu: é tela child de Peças via
  *   `childRoutes` com `filterField: "pecaId"` (15 telas no total).
@@ -848,6 +849,15 @@ const configBase: GeradorSistemaConfig = {
               newLabel: "Nova publicação",
             },
           },
+        },
+        {
+          // UC-04: calendário mês/semana, reagendar, ManualPack e marcar
+          // publicado (subtarefa 6 — tela custom, nunca CRUD direto).
+          id: "agenda",
+          label: "Agenda",
+          path: "agenda",
+          icon: "list",
+          screen: { kind: "custom", componentId: "marketingglobal-agenda" },
         },
       ],
     },

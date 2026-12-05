@@ -36,6 +36,7 @@ import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { CofreModule } from "./modules/cofre/cofre.module"
 import { FluxoModule } from "./modules/fluxo/fluxo.module"
+import { AgendaModule } from "./modules/agenda/agenda.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { AprovacaoModule } from "./modules/aprovacao/aprovacao.module"
 import { StorageModule } from "./modules/storage/storage.module"
@@ -118,6 +119,21 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // @Global. (evidência 2026-12-02: stack Express com import de CrudModule
     // → admin em ~#218 após CRUD em ~#170 → GET `:slug/admin/...` 404).
     GestaoOrganizacoesModule,
+    // Agenda editorial (macro #11, "Agenda editorial", subtarefa 1):
+    // POST /api/agenda/{agendar,reagendar,proxima-janela} — só peça aprovada
+    // agenda (MaquinaFluxoService §10 reutilizada), publicação 'agendada' +
+    // transição da peça + audit_log com shortlink UTM na MESMA transação.
+    // Desde a subtarefa 5 o módulo também expõe a rota PÚBLICA
+    // GET /api/p/:code (shortlink UTM com contagem de cliques) — 2 segmentos,
+    // mesma regra de ordem abaixo (estática `p/:code` vence `:slug/:resource`).
+    // Ordem IMPORTANTE: ANTES do HelpDeskModule — `agenda/agendar` tem 2
+    // segmentos e o DFS do HelpDesk injeta o CrudModule (catch-all POST
+    // `:slug/:resource`) no stack ~#185; registrado depois, o CRUD sombreia a
+    // rota (evidência dump 2026-12-05: agenda idx 246 > crud post idx 185 —
+    // mesma lição do GestaoOrganizacoesModule acima). Fluxo/Orquestrador são
+    // 3 segmentos/sobrevivem à regra própria; este é o precedente das rotas
+    // autenticadas de 2 segmentos deste projeto.
+    AgendaModule,
     HelpDeskModule,
     LgpdModule,
     LogsLoginModule,

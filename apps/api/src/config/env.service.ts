@@ -498,6 +498,20 @@ export class EnvService {
     return value
   }
 
+  // ── Marketing Global — agendador de publicação (macro #11, posição 7/14) ──
+  // Default literal aqui pela MESMA razão de `vitrineProvisionamentoIntervaloMs`:
+  // o `AgendadorPublicacaoService` lê o intervalo NO BOOT (onModuleInit →
+  // setInterval). O default vive também no `.env.example`.
+
+  /** Intervalo do tick do agendador de publicação do Marketing Global (ms). */
+  get agendaPublicacaoIntervaloMs(): number {
+    const value = Number(this.config.get<string>("AGENDA_PUBLICACAO_INTERVALO_MS") ?? "60000")
+    if (!Number.isInteger(value) || value < 1000) {
+      throw new Error("AGENDA_PUBLICACAO_INTERVALO_MS deve ser um inteiro ≥ 1000 ms")
+    }
+    return value
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }
