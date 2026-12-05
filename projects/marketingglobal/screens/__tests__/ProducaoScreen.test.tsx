@@ -436,7 +436,9 @@ it("clique no card abre o detalhe lendo /geracao/status do brief pai", async () 
   )
   const drawer = await screen.findByTestId("detalhe-drawer")
   expect(within(drawer).getByText(/Peça 1 · rev 2/)).toBeInTheDocument()
-  expect(within(drawer).getByText(/R\$\s*19,80/)).toBeInTheDocument()
+  // FR-03.3: o custo aparece em mais de um lugar do detalhe (linhagem de
+  // revisões + acumulado consolidado) — pelo menos um exibe o valor.
+  expect(within(drawer).getAllByText(/R\$\s*19,80/).length).toBeGreaterThan(0)
 })
 
 // ---------------------------------------------------------------------------

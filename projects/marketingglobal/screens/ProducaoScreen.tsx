@@ -17,9 +17,18 @@
  *   peça — mesma regra do back: jobs por brief+rev), tempo
  *   (`duracaoSegundos`, senão elapsed do job em execução), brief pai
  *   (título + chip de status FR-01.4) e `rev`.
- * - Clique no card abre o detalhe (sequeência 4): aqui o drawer é o ponto de
- *   integração; os dados consolidados (`GET /geracao/status?briefId=`) já são
- *   lidos ao abrir, como especificado.
+ * - Clique no card abre o detalhe (FR-03.3, subtarefa 4): player do
+ *   artefato final (`<video>`/`<audio>` por extensão; imagem/thumbnail para
+ *   arte/carrossel), downloads (artefinalUrl + thumbnailUrl), prompts por job
+ *   (CRUD jobs: prompt/promptFinal/modelo/custo da rev da peça), linhagem de
+ *   revisões por briefId/pecaOrigemId (rev antiga nunca sobrescrita),
+ *   comentários via CRUD `comentarios_peca` (autor = usuário logado,
+ *   criadoEm defaultNow do schema) e as ações da máquina: "Aprovar" →
+ *   `POST /fluxo/peca/transicao` (em_revisao→aprovada, auditado) e "Recusar"
+ *   → modal com comentário obrigatório → `POST /geracao/revisao` (rev+1 com
+ *   instrução injetada — a recusa não é reimplementada aqui). Botões só
+ *   aparecem quando a aresta vale no espelho client da matriz §10; o
+ *   servidor é a barreira dura e revalida tudo.
  * - Dados: listas via CRUD genérico do escopo `marketingglobal` (pecas,
  *   briefs, jobs, agentes_config — leitura liberada; escrita de pecas/jobs é
  *   vetada no back por design). Sem polling: botão "Atualizar" (refresh
@@ -34,9 +43,14 @@ import {
   Button,
   Chip,
   CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   Divider,
   Drawer,
   Paper,
+  TextField,
   Typography,
 } from "@mui/material"
 import DragIndicatorRoundedIcon from "@mui/icons-material/DragIndicatorRounded"
@@ -96,6 +110,32 @@ export const COLUNAS_EXCECAO: readonly StatusPeca[] = [
   "cancelado",
 ]
 
+/**
+ * Espelho client da matriz §10 (`TRANSICOES_PECA` de
+ * apps/api/src/modules/fluxo/maquina-fluxo.service.ts) — usado APENAS para
+ * exibir/ocultar ações; o servidor revalida cada transição (barreira dura).
+ * Manter em sincronia com a máquina do back.
+ */
+export const TRANSICOES_PECA: Readonly<Record<StatusPeca, readonly StatusPeca[]>> = {
+  fila: ["gerando", "cancelado"],
+  gerando: ["pronta", "falho", "cancelado"],
+  pronta: ["em_revisao"],
+  em_revisao: ["aprovada", "falho"],
+  aprovada: ["agendada"],
+  agendada: ["publicando"],
+  publicando: ["publicada", "falha_publish"],
+  publicada: [],
+  analisando: [],
+  falho: ["fila", "cancelado"],
+  falha_publish: ["publicando", "publicada"],
+  cancelado: [],
+}
+
+/** Aresta `de → para` existe no espelho client da matriz §10. */
+export function transicaoValida(de: StatusPeca, para: StatusPeca): boolean {
+  return TRANSICOES_PECA[de].includes(para)
+}
+
 const ROTULOS_STATUS: Record<StatusPeca, string> = {
   fila: "Fila",
   gerando: "Gerando",
@@ -140,6 +180,17 @@ interface PecaRow {
   thumbnailUrl: string | null
   artefinalUrl: string | null
   duracaoSegundos: number | null
+  /** Linhagem de revisões: versão anterior da mesma peça (nunca sobrescrita). */
+  pecaOrigemId?: number | null
+}
+
+/** Linha de `comentarios_peca` (criadoEm vem do defaultNow do schema). */
+interface ComentarioRow {
+  id: number
+  pecaId: number
+  autor: string
+  texto: string
+  criadoEm: string | null
 }
 
 interface BriefRow {
@@ -161,6 +212,10 @@ interface JobRow {
   custoRealCentavos: number | null
   duracaoSegundos: number | null
   inicio: string | null
+  fim?: string | null
+  provider?: string | null
+  prompt?: string | null
+  promptFinal?: string | null
 }
 
 interface AgenteRow {
@@ -195,6 +250,14 @@ interface ResultadoTransicao {
   rev: number
   status: string
   custoAcumuladoCentavos: number
+}
+
+/** Resposta de `POST /geracao/revisao` (ResultadoSolicitacaoGeracao). */
+interface ResultadoRevisao {
+  pecaId: number
+  rev: number
+  jobIds: number[]
+  custoEstimadoCentavos: number
 }
 
 const ROTULOS_FORMATO: Record<string, string> = {
@@ -298,6 +361,73 @@ function ehStatusPeca(valor: string): valor is StatusPeca {
     (COLUNAS_FLUXO as readonly string[]).includes(valor) ||
     (COLUNAS_EXCECAO as readonly string[]).includes(valor)
   )
+}
+
+// ============================================================================
+// Helpers do detalhe (FR-03.3)
+// ============================================================================
+
+/**
+ * Classe do artefato final para o player: extensão da URL manda (vídeo/áudio
+ * via `<video>`/`<audio>`); arte/carrossel caem na trilha de imagem
+ * (thumbnail/arte estática).
+ */
+export function classeDoArtefato(
+  url: string | null | undefined,
+  formato: string,
+): "video" | "audio" | "imagem" {
+  const ext =
+    (url ?? "").split("?")[0]?.split("#")[0]?.split(".").pop()?.toLowerCase() ?? ""
+  if (["mp4", "webm", "mov", "m4v", "mkv", "ogv"].includes(ext)) return "video"
+  if (["mp3", "wav", "ogg", "oga", "m4a", "aac", "flac"].includes(ext)) return "audio"
+  if (formato === "arte" || formato === "carrossel") return "imagem"
+  // Formato de vídeo sem extensão reconhecível: melhor tentar <video> do
+  // que exibir nada (degrada para a thumbnail via `poster`).
+  return url ? "video" : "imagem"
+}
+
+/** Data/hora da revisão: último timestamp conhecido dos jobs daquela rev. */
+export function dataDaRevisao(jobs: JobRow[]): string | null {
+  let melhor: number | null = null
+  for (const job of jobs) {
+    for (const cru of [job.fim, job.inicio]) {
+      if (typeof cru !== "string" || cru.length === 0) continue
+      const ms = Date.parse(cru)
+      if (Number.isFinite(ms) && (melhor == null || ms > melhor)) melhor = ms
+    }
+  }
+  return melhor == null ? null : new Date(melhor).toLocaleString("pt-BR")
+}
+
+/** Timestamp persistido (`criadoEm` do defaultNow) em pt-BR legível. */
+function formatarCriadoEm(valor: string | null): string {
+  if (typeof valor !== "string" || valor.length === 0) return "—"
+  const ms = Date.parse(valor)
+  if (!Number.isFinite(ms)) return valor
+  return new Date(ms).toLocaleString("pt-BR")
+}
+
+/**
+ * Ator do comentário — mesmo padrão textual do back (`atorDaSessao` em
+ * fluxo/geracao): nome → username → email → id. O servidor grava o autor da
+ * sessão; a UI rotula e envia em conformidade.
+ */
+function autorDaSessao(usuario: unknown): string {
+  if (usuario && typeof usuario === "object") {
+    const u = usuario as {
+      id?: number | string
+      nome?: unknown
+      username?: unknown
+      email?: unknown
+    }
+    const nome = typeof u.nome === "string" ? u.nome.trim() : ""
+    const username = typeof u.username === "string" ? u.username.trim() : ""
+    const email = typeof u.email === "string" ? u.email.trim() : ""
+    const ator = nome || username || email
+    if (ator) return ator
+    if (u.id != null) return `usuario:${String(u.id)}`
+  }
+  return "usuário"
 }
 
 // ============================================================================
@@ -484,6 +614,14 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
   const [detalheId, setDetalheId] = useState<number | null>(null)
   const [detalheConsolidado, setDetalheConsolidado] = useState<StatusConsolidado | null>(null)
   const [detalheCarregando, setDetalheCarregando] = useState(false)
+  // FR-03.3: comentários, formulário de recusa e erros de ação do detalhe.
+  const [detalheComentarios, setDetalheComentarios] = useState<ComentarioRow[]>([])
+  const [detalheComentariosCarregando, setDetalheComentariosCarregando] = useState(false)
+  const [novoComentario, setNovoComentario] = useState("")
+  const [enviandoComentario, setEnviandoComentario] = useState(false)
+  const [erroDetalhe, setErroDetalhe] = useState<string | null>(null)
+  const [recusaModal, setRecusaModal] = useState<{ pecaId: number; texto: string } | null>(null)
+  const [enviandoRecusa, setEnviandoRecusa] = useState(false)
 
   // ---- Carga (CRUD genérico, leitura liberada do escopo) -------------------
 
@@ -579,6 +717,26 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
 
   const aoFimArraste = useCallback(() => setArrastando(null), [])
 
+  /** FR-01.4: status do brief pai relido do servidor após transição/ação. */
+  const relerBrief = useCallback(
+    async (briefId: number) => {
+      if (!bundle) return
+      try {
+        const briefAtualizado = await bundle.http.request<BriefRow>(
+          "GET",
+          `${prefixo}/briefs/${String(briefId)}`,
+          { auth: "access" },
+        )
+        if (briefAtualizado?.id != null) {
+          setBriefs((atual) => ({ ...atual, [Number(briefAtualizado.id)]: briefAtualizado }))
+        }
+      } catch {
+        /* chip defasado é cosmético; a próxima carga conserta */
+      }
+    },
+    [bundle, prefixo],
+  )
+
   /**
    * Ao soltar: NUNCA move antes. Chama o back; sucesso → o card vai para o
    * estado que o servidor confirmou; 409 → o card fica onde está (snap-back
@@ -614,18 +772,7 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
           ),
         )
         // FR-01.4: o chip do brief pai é relido do servidor após transição.
-        try {
-          const briefAtualizado = await bundle.http.request<BriefRow>(
-            "GET",
-            `${prefixo}/briefs/${String(peca.briefId)}`,
-            { auth: "access" },
-          )
-          if (briefAtualizado?.id != null) {
-            setBriefs((atual) => ({ ...atual, [Number(briefAtualizado.id)]: briefAtualizado }))
-          }
-        } catch {
-          /* chip defasado é cosmético; a próxima carga conserta */
-        }
+        void relerBrief(peca.briefId)
       } catch (erro) {
         const status = (erro as { status?: number })?.status
         if (status === 409 || status === 404) {
@@ -638,7 +785,7 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
         setTransicionandoId(null)
       }
     },
-    [bundle, arrastando, transicionandoId, pecas, prefixo],
+    [bundle, arrastando, transicionandoId, pecas, relerBrief],
   )
 
   const aoPassarSobre = useCallback(
@@ -650,7 +797,32 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
     [arrastando],
   )
 
-  // ---- Detalhe (seq 4): abre com dados consolidados de jobs/custos ---------
+  // ---- Detalhe (FR-03.3): consolidado + comentários da peça ----------------
+
+  /** GET do CRUD `comentarios_peca` filtrado por pecaId (mais novos primeiro). */
+  const carregarComentarios = useCallback(
+    async (pecaId: number) => {
+      if (!bundle) return
+      setDetalheComentariosCarregando(true)
+      try {
+        const resposta = await bundle.http.request<Paginacao<ComentarioRow>>(
+          "GET",
+          `${prefixo}/comentarios_peca`,
+          {
+            query: { pecaId, orderBy: "criadoEm:desc", pageSize: PAGINA_TAM },
+            auth: "access",
+          },
+        )
+        setDetalheComentarios(resposta?.items ?? [])
+      } catch {
+        // Lista vazia é preferível a travar o restante do detalhe.
+        setDetalheComentarios([])
+      } finally {
+        setDetalheComentariosCarregando(false)
+      }
+    },
+    [bundle, prefixo],
+  )
 
   const aoAbrirDetalhe = useCallback(
     async (peca: PecaRow) => {
@@ -658,6 +830,10 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
       setDetalheId(peca.id)
       setDetalheCarregando(true)
       setDetalheConsolidado(null)
+      setDetalheComentarios([])
+      setNovoComentario("")
+      setRecusaModal(null)
+      setErroDetalhe(null)
       try {
         const consolidado = await bundle.http.request<StatusConsolidado>(
           "GET",
@@ -666,14 +842,132 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
         )
         setDetalheConsolidado(consolidado)
       } catch {
-        // Detalhe degradado: mostra o que o card já tem; a seq 4 aprofunda.
+        // Detalhe degradado: mostra o que o card já tem.
         setDetalheConsolidado(null)
       } finally {
         setDetalheCarregando(false)
       }
+      void carregarComentarios(peca.id)
     },
-    [bundle],
+    [bundle, carregarComentarios],
   )
+
+  /**
+   * Comentário → CRUD `comentarios_peca` no escopo do projeto: pecaId, autor
+   * = usuário logado, texto obrigatório; `criadoEm` é persistido pelo
+   * defaultNow do schema (nunca pelo body). Após criar, a lista é relida do
+   * banco — o item aparece com o timestamp que o servidor gravou.
+   */
+  const enviarComentario = useCallback(async () => {
+    if (!bundle || detalheId == null || enviandoComentario) return
+    const texto = novoComentario.trim()
+    if (texto.length === 0) {
+      setErroDetalhe("O comentário é obrigatório.")
+      return
+    }
+    setErroDetalhe(null)
+    setEnviandoComentario(true)
+    try {
+      await bundle.http.request(
+        "POST",
+        `${prefixo}/comentarios_peca`,
+        {
+          body: { pecaId: detalheId, autor: autorDaSessao(auth?.usuario), texto },
+          auth: "access",
+        },
+      )
+      setNovoComentario("")
+      await carregarComentarios(detalheId)
+    } catch (erro) {
+      setErroDetalhe(textoDoErro(erro))
+    } finally {
+      setEnviandoComentario(false)
+    }
+  }, [bundle, detalheId, enviandoComentario, novoComentario, prefixo, auth, carregarComentarios])
+
+  /** Aprovação simples: única aresta em_revisao→aprovada, auditada no back. */
+  const aprovarPeca = useCallback(
+    async (peca: PecaRow) => {
+      if (!bundle || transicionandoId != null) return
+      if (!transicaoValida(peca.status, "aprovada")) return // espelho; back revalida
+      setErroDetalhe(null)
+      setTransicionandoId(peca.id)
+      try {
+        const resultado = await bundle.http.request<ResultadoTransicao>(
+          "POST",
+          "/fluxo/peca/transicao",
+          { body: { pecaId: peca.id, para: "aprovada" }, auth: "access" },
+        )
+        setPecas((atual) =>
+          atual.map((p) =>
+            p.id === peca.id
+              ? {
+                  ...p,
+                  status: (resultado?.status ?? "aprovada") as StatusPeca,
+                  rev: typeof resultado?.rev === "number" ? resultado.rev : p.rev,
+                }
+              : p,
+          ),
+        )
+        void relerBrief(peca.briefId)
+      } catch (erro) {
+        setErroDetalhe(textoDoErro(erro))
+      } finally {
+        setTransicionandoId(null)
+      }
+    },
+    [bundle, transicionandoId, relerBrief],
+  )
+
+  /**
+   * Recusa NÃO reimplementada: modal com comentário obrigatório →
+   * `POST /geracao/revisao` (rev+1 com instrução injetada, peça original
+   * intacta). Sucesso → recarrega o board (nova rev na linhagem).
+   */
+  const enviarRecusa = useCallback(async () => {
+    if (!bundle || recusaModal == null || enviandoRecusa) return
+    const peca = pecas.find((p) => p.id === recusaModal.pecaId)
+    if (!peca) return
+    const comentario = recusaModal.texto.trim()
+    if (comentario.length === 0) {
+      setErroDetalhe("A recusa exige comentário — é a instrução da correção.")
+      return
+    }
+    setErroDetalhe(null)
+    setEnviandoRecusa(true)
+    try {
+      const resultado = await bundle.http.request<ResultadoRevisao>(
+        "POST",
+        "/geracao/revisao",
+        { body: { briefId: peca.briefId, pecaOrigemId: peca.id, comentario }, auth: "access" },
+      )
+      setRecusaModal(null)
+      void carregar()
+      if (resultado?.pecaId != null && resultado.pecaId !== peca.id) {
+        setDetalheId(resultado.pecaId)
+        setDetalheCarregando(true)
+        setDetalheConsolidado(null)
+        setDetalheComentarios([])
+        try {
+          const consolidado = await bundle.http.request<StatusConsolidado>(
+            "GET",
+            "/geracao/status",
+            { query: { briefId: peca.briefId }, auth: "access" },
+          )
+          setDetalheConsolidado(consolidado)
+        } catch {
+          setDetalheConsolidado(null)
+        } finally {
+          setDetalheCarregando(false)
+        }
+        void carregarComentarios(resultado.pecaId)
+      }
+    } catch (erro) {
+      setErroDetalhe(textoDoErro(erro))
+    } finally {
+      setEnviandoRecusa(false)
+    }
+  }, [bundle, recusaModal, enviandoRecusa, pecas, carregar, carregarComentarios])
 
   // ---- Render --------------------------------------------------------------
 
@@ -708,6 +1002,32 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
   )
 
   const detalhePeca = detalheId == null ? null : (pecas.find((p) => p.id === detalheId) ?? null)
+
+  // Derivações do detalhe (FR-03.3) — jobs da rev, linhagem e ações válidas.
+  const detalheArteUrl = detalhePeca?.artefinalUrl ?? null
+  const detalheClasse = detalhePeca
+    ? classeDoArtefato(detalheArteUrl, detalhePeca.formato)
+    : ("imagem" as const)
+  const detalheJobs = detalhePeca
+    ? (jobsPorChave.get(`${String(detalhePeca.briefId)}:${String(detalhePeca.rev)}`) ?? [])
+    : []
+  // Linhagem de revisões: toda rev do mesmo brief é a mesma linha de peças
+  // (cada rev_N é uma linha nova; `pecaOrigemId` aponta a anterior — a
+  // anterior nunca é sobrescrita).
+  const detalheLinhagem = detalhePeca
+    ? pecas
+        .filter((p) => p.briefId === detalhePeca.briefId)
+        .slice()
+        .sort((a, b) => a.rev - b.rev)
+    : []
+  const podeAprovar = detalhePeca ? transicaoValida(detalhePeca.status, "aprovada") : false
+  // Espelho do guard do back (`solicitarNovaRevisao`): recusar só após a
+  // peça existir como produto — pronta | em_revisao | aprovada.
+  const podeRecusar =
+    detalhePeca != null &&
+    (detalhePeca.status === "pronta" ||
+      detalhePeca.status === "em_revisao" ||
+      detalhePeca.status === "aprovada")
 
   return (
     <Box data-testid="producao-screen" sx={{ width: "100%", minWidth: 0 }}>
@@ -798,15 +1118,15 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
         </>
       )}
 
-      {/* Detalhe da peça (seção 4 do plano) — ponto de entrada + dados
-          consolidados de jobs/custos já carregados daqui. */}
+      {/* Detalhe da peça (FR-03.3): player, downloads, prompts por job,
+          linhagem de revisões, comentários persistidos e ações da máquina. */}
       <Drawer
         anchor="right"
         open={detalheId != null}
         onClose={() => setDetalheId(null)}
         data-testid="detalhe-drawer"
       >
-        <Box sx={{ width: { xs: "100%", sm: 420 }, p: 2, minWidth: 280 }}>
+        <Box sx={{ width: { xs: "100%", sm: 460 }, p: 2, minWidth: 280 }}>
           {detalhePeca ? (
             <>
               <Typography variant="h6" sx={{ fontWeight: 700 }}>
@@ -817,18 +1137,199 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
                 {ROTULOS_STATUS[detalhePeca.status] ?? detalhePeca.status} ·{" "}
                 {briefs[detalhePeca.briefId]?.titulo ?? `Brief #${String(detalhePeca.briefId)}`}
               </Typography>
-              {detalhePeca.thumbnailUrl ? (
-                <Box
-                  component="img"
-                  src={detalhePeca.thumbnailUrl}
-                  alt={`Thumbnail da peça ${String(detalhePeca.id)}`}
-                  sx={{ width: "100%", borderRadius: 1.5, mb: 1.5 }}
-                />
-              ) : null}
+
+              {erroDetalhe && (
+                <Alert
+                  severity="error"
+                  data-testid="detalhe-erro"
+                  onClose={() => setErroDetalhe(null)}
+                  sx={{ mb: 1.5 }}
+                >
+                  {erroDetalhe}
+                </Alert>
+              )}
+
+              {/* Player do artefato final + thumbnail para arte/carrossel */}
+              <Box sx={{ mb: 1.5 }} data-testid="detalhe-player">
+                {detalheArteUrl && detalheClasse === "video" ? (
+                  <video
+                    controls
+                    src={detalheArteUrl}
+                    poster={detalhePeca.thumbnailUrl ?? undefined}
+                    data-testid="detalhe-player-video"
+                    style={{ width: "100%", borderRadius: 8, background: "#000" }}
+                  />
+                ) : detalheArteUrl && detalheClasse === "audio" ? (
+                  <audio
+                    controls
+                    src={detalheArteUrl}
+                    data-testid="detalhe-player-audio"
+                    style={{ width: "100%" }}
+                  />
+                ) : detalheArteUrl || detalhePeca.thumbnailUrl ? (
+                  <Box
+                    component="img"
+                    src={detalheArteUrl ?? detalhePeca.thumbnailUrl ?? ""}
+                    alt={`Artefato da peça ${String(detalhePeca.id)}`}
+                    data-testid="detalhe-player-imagem"
+                    sx={{ width: "100%", borderRadius: 1.5 }}
+                  />
+                ) : (
+                  <Typography variant="body2" color="text.secondary" data-testid="detalhe-player-vazio">
+                    Sem artefato final nesta revisão — o player aparece quando o
+                    pipeline publicar a URL do artefato.
+                  </Typography>
+                )}
+              </Box>
+
+              {/* Downloads do artefato e da thumbnail (mesmas URLs do player) */}
+              {(detalheArteUrl || detalhePeca.thumbnailUrl) && (
+                <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", mb: 1.5 }} data-testid="detalhe-downloads">
+                  {detalheArteUrl && (
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      href={detalheArteUrl}
+                      download
+                      data-testid="detalhe-download-artefato"
+                    >
+                      Baixar artefato
+                    </Button>
+                  )}
+                  {detalhePeca.thumbnailUrl && (
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      href={detalhePeca.thumbnailUrl}
+                      download
+                      data-testid="detalhe-download-thumbnail"
+                    >
+                      Baixar thumbnail
+                    </Button>
+                  )}
+                </Box>
+              )}
+
+              {/* Prompts por job da rev (CRUD jobs: modelo + custo por etapa) */}
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                Prompts por job (rev {String(detalhePeca.rev)})
+              </Typography>
+              <Box data-testid="detalhe-prompts" sx={{ mb: 1.5 }}>
+                {detalheJobs.length === 0 ? (
+                  <Typography variant="body2" color="text.secondary">
+                    Nenhum job registrado para esta revisão.
+                  </Typography>
+                ) : (
+                  detalheJobs.map((job) => {
+                    const promptExibido = job.promptFinal ?? job.prompt ?? null
+                    return (
+                      <Paper
+                        key={job.id}
+                        variant="outlined"
+                        data-testid={`detalhe-job-${String(job.id)}`}
+                        sx={{ p: 1, mb: 0.75 }}
+                      >
+                        <Box sx={{ display: "flex", gap: 0.75, alignItems: "center", flexWrap: "wrap" }}>
+                          <Chip size="small" label={job.tipo ?? "job"} sx={{ height: 18, fontSize: 11 }} />
+                          <Typography
+                            variant="caption"
+                            data-testid={`detalhe-job-modelo-${String(job.id)}`}
+                            sx={{ fontFamily: "monospace" }}
+                          >
+                            {job.modelo ?? "—"}
+                          </Typography>
+                          <Box sx={{ flex: 1 }} />
+                          <Typography variant="caption" sx={{ fontFamily: "monospace" }}>
+                            {moedaBRL(job.custoRealCentavos) ?? moedaBRL(job.custoEstimadoCentavos) ?? "—"}
+                          </Typography>
+                        </Box>
+                        {promptExibido ? (
+                          <Typography
+                            variant="caption"
+                            component="p"
+                            data-testid={`detalhe-job-prompt-${String(job.id)}`}
+                            sx={{
+                              display: "block",
+                              mt: 0.5,
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                              color: "text.secondary",
+                              fontFamily: "monospace",
+                            }}
+                          >
+                            {promptExibido}
+                          </Typography>
+                        ) : (
+                          <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 0.5 }}>
+                            sem prompt registrado
+                          </Typography>
+                        )}
+                      </Paper>
+                    )
+                  })
+                )}
+              </Box>
+
+              {/* Histórico de revisões: linhagem por brief/pecaOrigemId */}
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                Histórico de revisões
+              </Typography>
+              <Box data-testid="detalhe-revisoes" sx={{ mb: 1.5 }}>
+                {detalheLinhagem.map((rev) => {
+                  const jobsRev =
+                    jobsPorChave.get(`${String(rev.briefId)}:${String(rev.rev)}`) ?? []
+                  const atual = rev.id === detalhePeca.id
+                  return (
+                    <Box
+                      key={rev.id}
+                      data-testid={`detalhe-revisao-${String(rev.id)}`}
+                      onClick={() => void aoAbrirDetalhe(rev)}
+                      sx={{
+                        display: "flex",
+                        gap: 0.75,
+                        alignItems: "center",
+                        py: 0.5,
+                        borderTop: "1px solid",
+                        borderColor: "divider",
+                        cursor: "pointer",
+                        bgcolor: atual ? "action.selected" : "transparent",
+                      }}
+                    >
+                      <Chip
+                        size="small"
+                        variant={atual ? "filled" : "outlined"}
+                        label={`rev ${String(rev.rev)}`}
+                        sx={{ height: 18, fontSize: 11, fontFamily: "monospace" }}
+                      />
+                      <Typography variant="caption" data-testid={`detalhe-revisao-status-${String(rev.id)}`}>
+                        {ROTULOS_STATUS[rev.status] ?? rev.status}
+                      </Typography>
+                      {rev.pecaOrigemId != null ? (
+                        <Typography variant="caption" color="text.secondary">
+                          origem #{String(rev.pecaOrigemId)}
+                        </Typography>
+                      ) : null}
+                      <Box sx={{ flex: 1 }} />
+                      <Typography
+                        variant="caption"
+                        data-testid={`detalhe-revisao-data-${String(rev.id)}`}
+                        color="text.secondary"
+                      >
+                        {dataDaRevisao(jobsRev) ?? "—"}
+                      </Typography>
+                      <Typography variant="caption" data-testid={`detalhe-revisao-custo-${String(rev.id)}`} sx={{ fontFamily: "monospace" }}>
+                        {moedaBRL(custoRealDaPeca(jobsRev)) ?? "—"}
+                      </Typography>
+                    </Box>
+                  )
+                })}
+              </Box>
+
+              {/* Jobs e custo consolidado do brief (GET /geracao/status) */}
               {detalheCarregando ? (
                 <CircularProgress size={18} data-testid="detalhe-loading" />
               ) : detalheConsolidado ? (
-                <Box data-testid="detalhe-consolidado">
+                <Box data-testid="detalhe-consolidado" sx={{ mb: 1.5 }}>
                   <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
                     Jobs e custo (por brief)
                   </Typography>
@@ -863,20 +1364,169 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
                   )}
                 </Box>
               ) : (
-                <Typography variant="body2" color="text.secondary">
+                <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
                   Sem dados consolidados de geração para esta peça.
                 </Typography>
               )}
-              <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 2 }}>
-                Player, histórico de revisões e comentários (FR-03.3) são a próxima etapa do
-                painel — esta é a entrada do detalhe.
+
+              {/* Comentários (CRUD comentarios_peca — autor da sessão, criadoEm
+                  do defaultNow do schema; lista relida do banco após criar) */}
+              <Divider sx={{ my: 1 }} />
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                Comentários
               </Typography>
+              {detalheComentariosCarregando ? (
+                <CircularProgress size={16} data-testid="comentarios-loading" />
+              ) : null}
+              <Box data-testid="detalhe-comentarios" sx={{ mb: 1 }}>
+                {!detalheComentariosCarregando && detalheComentarios.length === 0 ? (
+                  <Typography variant="body2" color="text.secondary">
+                    Sem comentários nesta peça.
+                  </Typography>
+                ) : (
+                  detalheComentarios.map((c) => (
+                    <Paper
+                      key={c.id}
+                      variant="outlined"
+                      data-testid={`comentario-item-${String(c.id)}`}
+                      sx={{ p: 1, mb: 0.75 }}
+                    >
+                      <Box sx={{ display: "flex", gap: 0.75, alignItems: "baseline" }}>
+                        <Typography variant="caption" sx={{ fontWeight: 700 }}>
+                          {c.autor}
+                        </Typography>
+                        <Box sx={{ flex: 1 }} />
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          data-testid={`comentario-data-${String(c.id)}`}
+                        >
+                          {formatarCriadoEm(c.criadoEm)}
+                        </Typography>
+                      </Box>
+                      <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", mt: 0.25 }}>
+                        {c.texto}
+                      </Typography>
+                    </Paper>
+                  ))
+                )}
+              </Box>
+              <TextField
+                fullWidth
+                size="small"
+                multiline
+                minRows={2}
+                placeholder="Escreva um comentário…"
+                value={novoComentario}
+                onChange={(evento) => setNovoComentario(evento.target.value)}
+                sx={{ mb: 0.75 }}
+              />
+              <Box sx={{ display: "flex", gap: 1, alignItems: "center", mb: 1.5 }}>
+                <Button
+                  size="small"
+                  variant="contained"
+                  data-testid="botao-enviar-comentario"
+                  disabled={enviandoComentario || novoComentario.trim().length === 0}
+                  onClick={() => void enviarComentario()}
+                >
+                  Comentar
+                </Button>
+                {enviandoComentario ? <CircularProgress size={16} /> : null}
+              </Box>
+
+              {/* Ações da máquina (§10): só aparecem quando a aresta vale no
+                  espelho client; o servidor revalida e audita. */}
+              {(podeAprovar || podeRecusar) && (
+                <>
+                  <Divider sx={{ mb: 1 }} />
+                  <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }} data-testid="detalhe-acoes">
+                    {podeAprovar && (
+                      <Button
+                        size="small"
+                        variant="contained"
+                        color="success"
+                        data-testid="botao-aprovar"
+                        disabled={transicionandoId === detalhePeca.id}
+                        onClick={() => void aprovarPeca(detalhePeca)}
+                      >
+                        Aprovar
+                      </Button>
+                    )}
+                    {podeRecusar && (
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        color="warning"
+                        data-testid="botao-recusar"
+                        disabled={transicionandoId === detalhePeca.id}
+                        onClick={() => {
+                          setErroDetalhe(null)
+                          setRecusaModal({ pecaId: detalhePeca.id, texto: "" })
+                        }}
+                      >
+                        Recusar
+                      </Button>
+                    )}
+                    {!podeAprovar && !podeRecusar ? null : (
+                      <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>
+                        transições auditadas pelo servidor
+                      </Typography>
+                    )}
+                  </Box>
+                </>
+              )}
             </>
           ) : (
             <Typography variant="body2">Peça não encontrada.</Typography>
           )}
         </Box>
       </Drawer>
+
+      {/* Modal de recusa: comentário obrigatório → POST /geracao/revisao
+          (rev+1 com instrução injetada; a rev atual nunca é sobrescrita). */}
+      {recusaModal ? (
+        <Dialog open onClose={() => setRecusaModal(null)} maxWidth="xs" fullWidth>
+          <DialogTitle data-testid="recusa-modal-titulo">
+            Recusar peça {String(recusaModal.pecaId)}
+          </DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+              O comentário vira a instrução de correção da próxima revisão
+              (rev+1 via <code>POST /geracao/revisao</code>). A rev atual permanece
+              intacta no histórico.
+            </Typography>
+            <TextField
+              fullWidth
+              size="small"
+              multiline
+              minRows={3}
+              autoFocus
+              placeholder="O que precisa mudar? (obrigatório)"
+              value={recusaModal.texto}
+              onChange={(evento) =>
+                setRecusaModal((atual) =>
+                  atual ? { ...atual, texto: evento.target.value } : atual,
+                )
+              }
+            />
+          </DialogContent>
+          <DialogActions>
+            <Button size="small" onClick={() => setRecusaModal(null)} data-testid="botao-cancelar-recusa">
+              Cancelar
+            </Button>
+            <Button
+              size="small"
+              variant="contained"
+              color="warning"
+              data-testid="botao-confirmar-recusa"
+              disabled={recusaModal.texto.trim().length === 0 || enviandoRecusa}
+              onClick={() => void enviarRecusa()}
+            >
+              Recusar e gerar rev+1
+            </Button>
+          </DialogActions>
+        </Dialog>
+      ) : null}
     </Box>
   )
 }
