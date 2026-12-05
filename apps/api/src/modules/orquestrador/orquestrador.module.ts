@@ -71,6 +71,20 @@ import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.fa
 import { AuthModule } from "../auth/auth.module"
 import { CofreModule } from "../cofre/cofre.module"
 import { CofreService } from "../cofre/cofre.service"
+import {
+  RESOLVEDOR_EXECUTOR_GUARDRAILS,
+  GuardrailsModule,
+} from "../guardrails/guardrails.module"
+import {
+  RESOLVEDOR_TERMOS_BLOQUEADOS,
+} from "../guardrails/termos-bloqueados"
+import type { ResolvedorTermosBloqueados } from "../guardrails/tipos"
+import {
+  ORCAMENTO_SEMANAL_SERVICE,
+  type OrcamentoSemanalService,
+  type ResolvedorExecutorOrcamento,
+} from "../guardrails/orcamento.service"
+import { criarGanchosPreGeracao } from "../guardrails/ganchos"
 import { RealtimeModule } from "../realtime/realtime.module"
 import { RealtimeService } from "../realtime/realtime.service"
 import { StorageModule } from "../storage/storage.module"
@@ -124,7 +138,7 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
   // AuthModule: JwtService (via JwtModule) e AUTH_REPOSITORY para os guards
   // de GeracaoController (JwtAuthGuard, ProjectScopeGuard) — mesmo padrão de
   // VendasModule/CanaisWhatsappModule; sem isso o grafo DI quebra no boot.
-  imports: [AuthModule, CofreModule, RealtimeModule, StorageModule],
+  imports: [AuthModule, CofreModule, GuardrailsModule, RealtimeModule, StorageModule],
   controllers: [GeracaoController],
   providers: [
     {
@@ -181,7 +195,31 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
       useFactory: (factory: ProjectDbFactory): ResolvedorDeRepositorioArte =>
         criarResolvedorArtePadrao(factory),
     },
-    { provide: ORQUESTRADOR_ARTE_GANCHOS, useValue: [] as GanchoPreGeracaoArte[] },
+    {
+      // Guard-rails pré-geração (macro #11, tarefa guard-rails, subtarefa 3):
+      // faceless (veto de prompt, auditado) e orçamento semanal (UC-09) no
+      // contrato de `pipelines/arte.ts` — os pipelines executam a lista antes
+      // de QUALQUER escrita/provider. Ordem contratual: faceless primeiro.
+      // GuardrailsModule é provider-only (sem controller) por causa do
+      // incidente de DI de 2026-11-18 (guard sem módulo importado → crash no
+      // boot; pego pelo app-module-di.spec).
+      provide: ORQUESTRADOR_ARTE_GANCHOS,
+      inject: [
+        RESOLVEDOR_TERMOS_BLOQUEADOS,
+        ORCAMENTO_SEMANAL_SERVICE,
+        RESOLVEDOR_EXECUTOR_GUARDRAILS,
+      ],
+      useFactory: (
+        termos: ResolvedorTermosBloqueados,
+        orcamento: OrcamentoSemanalService,
+        executor: ResolvedorExecutorOrcamento,
+      ): GanchoPreGeracaoArte[] =>
+        criarGanchosPreGeracao({
+          resolvedorTermos: termos,
+          orcamento,
+          resolvedorExecutor: executor,
+        }),
+    },
     {
       provide: PipelineArte,
       inject: [
