@@ -50,6 +50,22 @@ export const AGENDA_REPOSITORIO_RESOLVEDOR = Symbol("AGENDA_REPOSITORIO_RESOLVED
 /** Vocabulário de auditoria específico da agenda (publicação). */
 export const ENTIDADE_PUBLICACOES = "publicacoes"
 export const ACAO_PUBLICACAO_REAGENDADA = "publicacao_reagendada"
+/** Audit da st4: marcar-publicado concluído (URL gravada, status 'publicada'). */
+export const ACAO_PUBLICACAO_MARCADA_PUBLICADA = "publicacao_marcada_publicada"
+
+/**
+ * Estados de publicação que o marcar-publicado aceita (st4): `agendada`
+ * (fluxo normal), `manual_pendente` (pack gerado, subir manual no Studio —
+ * o caso principal do UC-04 v1) e `falha_publish` (retry de publicação
+ * manual — critério de aceite). `publicada` é IMUTÁVEL (qualquer tentativa
+ * posterior → 409) e `publicando` pertence ao worker de publicação
+ * automática (t13, fora de v1) — nenhum dos dois é marcável aqui.
+ */
+export const STATUS_PUBLICACAO_MARCAVEL = [
+  "agendada",
+  "manual_pendente",
+  "falha_publish",
+] as const
 
 /** Estado de publicação ativa: impede duplicação no lote (FR-05.2). */
 export const STATUS_PUBLICACAO_ATIVA = [
@@ -123,6 +139,8 @@ export interface PublicacaoPack {
   status: string
   shortlink: string | null
   shortCode: string | null
+  /** URL gravada na publicação (st4) — usada pela mensagem de imutabilidade. */
+  urlPublicada: string | null
 }
 
 /** Args da transação de agendamento (peça aprovada → agendada + publicação). */
@@ -159,6 +177,29 @@ export interface ResultadoReagendamento {
   gravado: boolean
   /** `agendado_para` anterior (para payload da auditoria). */
   agendadoParaAnterior: Date | null
+}
+
+/**
+ * Args da transação de marcar-publicado (st4): `publicacoes.status →
+ * 'publicada'` + `url_publicada` + audit_log, tudo-ou-nada. SHORTLINK e
+ * SHORT_CODE NÃO SÃO TOCADOS — nascem no agendamento (st1) e a publicação
+ * apenas os referencia; regravá-los quebraria a rastreabilidade histórica
+ * (REQ-F-025). A transição da PEÇA é transação à parte (método interno do
+ * FluxoService), orquestrada pelo AgendaService.
+ */
+export interface EscritaMarcarPublicado {
+  publicacaoId: number
+  pecaId: number
+  canalId: number
+  urlPublicada: string
+  ator: string | null
+}
+
+export interface ResultadoMarcarPublicado {
+  /** `false` = a publicação não estava mais em estado marcável. */
+  gravado: boolean
+  /** Status lido dentro da transação (payload da auditoria). */
+  statusAnterior: string | null
 }
 
 /**
@@ -199,6 +240,8 @@ export interface RepositorioAgenda {
   aplicarAgendamento(args: EscritaAgendamento): Promise<ResultadoAgendamento>
   /** Transação: UPDATE publicacoes condicionado + audit_log. */
   aplicarReagendamento(args: EscritaReagendamento): Promise<ResultadoReagendamento>
+  /** Transação st4: status 'publicada' + url_publicada + audit_log. */
+  aplicarMarcarPublicado(args: EscritaMarcarPublicado): Promise<ResultadoMarcarPublicado>
   /** Peças `status='aprovada'` do canal (lote FR-05.2), ordem determinística. */
   listarPecasAprovadasPorCanal(canalId: number): Promise<PecaAgenda[]>
   /** Ids de peças do canal com publicação ATIVA (idempotência do lote). */
@@ -402,7 +445,7 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
 
   async obterPublicacaoPack(id: number): Promise<PublicacaoPack | null> {
     const [linhas] = await this.pool.execute(
-      `SELECT id, peca_id, canal_id, status, shortlink, short_code
+      `SELECT id, peca_id, canal_id, status, shortlink, short_code, url_publicada
          FROM publicacoes WHERE id = ? LIMIT 1`,
       [id],
     )
@@ -415,6 +458,7 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
       status: comoTexto(bruto.status) ?? "",
       shortlink: comoTexto(bruto.shortlink),
       shortCode: comoTexto(bruto.short_code),
+      urlPublicada: comoTexto(bruto.url_publicada),
     }
   }
 
@@ -558,6 +602,71 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
       )
       await conexao.query("COMMIT")
       return { gravado: true, agendadoParaAnterior: anterior }
+    } catch (erro) {
+      await conexao.query("ROLLBACK").catch(() => undefined)
+      throw erro
+    } finally {
+      conexao.release()
+    }
+  }
+
+  /**
+   * Transação do marcar-publicado (st4): grava `status='publicada'` +
+   * `url_publicada` condicionados ao estado marcável lido DENTRO da
+   * transação (guard de concorrência — duas mãos não publicam a mesma
+   * linha), e a auditoria na mesma transação. `shortlink`/`short_code`/demais
+   * colunas ficam intactos (imutabilidade da origem do clique).
+   */
+  async aplicarMarcarPublicado(
+    args: EscritaMarcarPublicado,
+  ): Promise<ResultadoMarcarPublicado> {
+    const conexao = await this.pool.getConnection()
+    try {
+      await conexao.query("BEGIN")
+      const [atuais] = await conexao.query<RowDataPacket[]>(
+        `SELECT status FROM publicacoes WHERE id = ? LIMIT 1`,
+        [args.publicacaoId],
+      )
+      const statusAnterior =
+        typeof atuais[0]?.status === "string" ? atuais[0].status : null
+      if (!statusAnterior) {
+        await conexao.query("ROLLBACK")
+        return { gravado: false, statusAnterior }
+      }
+      const [upd] = await conexao.query<ResultSetHeader>(
+        `UPDATE publicacoes SET status = 'publicada', url_publicada = ?
+          WHERE id = ? AND status IN (?, ?, ?)`,
+        [
+          args.urlPublicada,
+          args.publicacaoId,
+          STATUS_PUBLICACAO_MARCAVEL[0],
+          STATUS_PUBLICACAO_MARCAVEL[1],
+          STATUS_PUBLICACAO_MARCAVEL[2],
+        ],
+      )
+      if (Number(upd?.affectedRows ?? 0) !== 1) {
+        await conexao.query("ROLLBACK")
+        return { gravado: false, statusAnterior }
+      }
+      await conexao.query(
+        `INSERT INTO audit_log (ator, acao, entidade, entidade_id, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+          args.ator,
+          ACAO_PUBLICACAO_MARCADA_PUBLICADA,
+          ENTIDADE_PUBLICACOES,
+          args.publicacaoId,
+          JSON.stringify({
+            pecaId: args.pecaId,
+            canalId: args.canalId,
+            de: statusAnterior,
+            para: "publicada",
+            urlPublicada: args.urlPublicada,
+          }),
+        ],
+      )
+      await conexao.query("COMMIT")
+      return { gravado: true, statusAnterior }
     } catch (erro) {
       await conexao.query("ROLLBACK").catch(() => undefined)
       throw erro

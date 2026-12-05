@@ -33,6 +33,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
 import { configureApp } from "../../../bootstrap"
 import { AUTH_REPOSITORY } from "../../auth/auth.repository"
 import { MaquinaFluxoService, STATUS_PECA } from "../../fluxo/maquina-fluxo.service"
+import { FluxoService } from "../../fluxo/fluxo.service"
 import { montarUtmArte } from "../../orquestrador/pipelines/arte"
 import { StorageService } from "../../storage/storage.service"
 import { AgendaController } from "../agenda.controller"
@@ -411,6 +412,10 @@ beforeAll(async () => {
       Reflector,
       MaquinaFluxoService,
       AgendaService,
+      // Subtarefa 4: AgendaService passou a injetar FluxoService (método
+      // interno do publicador usado por marcar-publicado). Este spec não
+      // exerce essa rota — no-op basta para a árvore de DI resolver.
+      { provide: FluxoService, useValue: {} },
       // Subtarefa 2: o controller passou a injetar PackService (rotas de
       // ManualPack). Este spec não exerce essas rotas — o serviço entra com
       // storage no-op apenas para a árvore de DI resolver.

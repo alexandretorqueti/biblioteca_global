@@ -14,14 +14,23 @@
  * → 409 com motivo) e `GET /api/agenda/manualpack/:publicacaoId/download`
  * serve o pack mais recente da rev, autenticado pelos MESMOS guards.
  *
+ * Marcar-publicado (subtarefa 4; UC-04/FR-05.4/FR-05.5):
+ * `POST /api/agenda/marcar-publicado` {publicacaoId, urlPublicada} grava a
+ * URL e percorre a aresta do publicador (peça `agendada → publicando →
+ * publicada` na mesma transação, via interna do FluxoService — a barreira v1
+ * do kanban não passa por aqui). URL não-http(s) → 400; recusas de estado
+ * (publicação não-marcável/imutável, peça não-agendada, rev ultrapassada,
+ * corrida) → 409 com motivo, zero escrita.
+ *
  * Erros de domínio do serviço viram HTTP: entidade inexistente → 404; canal
  * sem janela e sem data explícita → 400; peça não-aprovada, data no passado,
  * publicação não-agendada e corrida de estado → 409 com `motivo` legível no
  * corpo — nenhuma escrita ocorre nesses casos (a validação precede a
  * transação em `AgendaService`).
  *
- * Fora daqui: notificação in-app, "marcar como publicado", worker de
- * publicação, OAuth YouTube (t13) e métricas/cliques (t9).
+ * Fora daqui: notificação in-app (st3), worker de publicação automática e
+ * OAuth YouTube (t13), endpoint público do shortlink/cliques (st5),
+ * métricas (t9).
  */
 import {
   BadRequestException,
@@ -69,6 +78,11 @@ interface BodyProximaJanela {
   canalId?: unknown
 }
 
+interface BodyMarcarPublicado {
+  publicacaoId?: unknown
+  urlPublicada?: unknown
+}
+
 function inteiroPositivo(valor: unknown, campo: string): number {
   const n = typeof valor === "string" ? Number(valor) : valor
   if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1) {
@@ -98,6 +112,33 @@ function dataDoBody(valor: unknown, campo: string, obrigatorio: boolean): Date |
     throw new BadRequestException(`${campo} deve ser data ISO 8601 válida`)
   }
   return d
+}
+
+/**
+ * URL pública da peça (marcar-publicado, st4): string não-vazia parseável por
+ * `new URL` com protocolo http/https — senão 400. Server-side (função, não
+ * confiança): é a URL que vira registro canônico do UC-04, então o esquema
+ * importa (link relativo, `javascript:` e FTP não entram).
+ */
+function urlPublicadaValida(valor: unknown): string {
+  if (typeof valor !== "string" || !valor.trim()) {
+    throw new BadRequestException("urlPublicada é obrigatória (URL http(s) da publicação)")
+  }
+  const bruta = valor.trim()
+  let parseada: URL
+  try {
+    parseada = new URL(bruta)
+  } catch {
+    throw new BadRequestException(
+      `urlPublicada não é uma URL válida: "${bruta}" (include o esquema http:// ou https://)`,
+    )
+  }
+  if (parseada.protocol !== "http:" && parseada.protocol !== "https:") {
+    throw new BadRequestException(
+      `urlPublicada precisa ser http(s) — protocolo recebido: "${parseada.protocol}"`,
+    )
+  }
+  return bruta
 }
 
 /** Ator da sessão para auditoria (mesma fonte textual dos demais módulos). */
@@ -207,6 +248,34 @@ export class AgendaController {
       return await this.service.agendarProximaJanela({
         projetoId: projeto.id,
         canalId,
+        ator: atorDaSessao(usuario) ?? null,
+      })
+    } catch (erro) {
+      const http = erroAgendaParaHttp(erro)
+      if (http) throw http
+      throw erro
+    }
+  }
+
+  /**
+   * UC-04/st4: grava a URL da publicação manual e fecha o ciclo
+   * (peça `agendada → publicando → publicada` numa transação, publicação
+   * `→ publicada` com url_publicada na sequência). Publicada é imutável →
+   * 409 em qualquer tentativa posterior; shortlink/short_code não mudam.
+   */
+  @Post("marcar-publicado")
+  async marcarPublicado(
+    @CurrentProject() projeto: ProjetoResumo,
+    @CurrentUser() usuario: UsuarioAutenticado,
+    @Body() body: BodyMarcarPublicado,
+  ) {
+    const publicacaoId = inteiroPositivo(body?.publicacaoId, "publicacaoId")
+    const urlPublicada = urlPublicadaValida(body?.urlPublicada)
+    try {
+      return await this.service.marcarPublicado({
+        projetoId: projeto.id,
+        publicacaoId,
+        urlPublicada,
         ator: atorDaSessao(usuario) ?? null,
       })
     } catch (erro) {
