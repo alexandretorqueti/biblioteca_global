@@ -85,6 +85,11 @@ import {
   type ResolvedorExecutorOrcamento,
 } from "../guardrails/orcamento.service"
 import { criarGanchosPreGeracao } from "../guardrails/ganchos"
+import {
+  ORQUESTRADOR_GUARDRAILS,
+  criarGuardrailsPreAdapterWorker,
+  type GuardrailsPreAdapterWorker,
+} from "./guardrails-worker"
 import { RealtimeModule } from "../realtime/realtime.module"
 import { RealtimeService } from "../realtime/realtime.service"
 import { StorageModule } from "../storage/storage.module"
@@ -221,6 +226,29 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
         }),
     },
     {
+      // Gate pré-adapter do worker (macro #11, guard-rails, subtarefa 4):
+      // fecha o vão da cadeia de vídeo (roteiro/imagem B-roll/tts/render/
+      // verificacao) que não passa pelos ganchos de arte/carrossel. O worker
+      // injeta o token com @Optional + default no-op; aqui vive a
+      // implementação REAL de produção (mesmo núcleo t1+t2 dos ganchos).
+      provide: ORQUESTRADOR_GUARDRAILS,
+      inject: [
+        RESOLVEDOR_TERMOS_BLOQUEADOS,
+        ORCAMENTO_SEMANAL_SERVICE,
+        RESOLVEDOR_EXECUTOR_GUARDRAILS,
+      ],
+      useFactory: (
+        termos: ResolvedorTermosBloqueados,
+        orcamento: OrcamentoSemanalService,
+        executor: ResolvedorExecutorOrcamento,
+      ): GuardrailsPreAdapterWorker =>
+        criarGuardrailsPreAdapterWorker({
+          resolvedorTermos: termos,
+          orcamento,
+          resolvedorExecutor: executor,
+        }),
+    },
+    {
       provide: PipelineArte,
       inject: [
         ORQUESTRADOR_ARTE_RESOLVEDOR,
@@ -336,6 +364,7 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
     ORQUESTRADOR_NOTIFICADOR,
     ORQUESTRADOR_ARTE_RESOLVEDOR,
     ORQUESTRADOR_ARTE_GANCHOS,
+    ORQUESTRADOR_GUARDRAILS,
   ],
 })
 export class OrquestradorModule {}
