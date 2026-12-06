@@ -277,7 +277,7 @@ function comoTags(v: unknown): string[] | null {
   return null
 }
 
-function projecaAsset(bruto: Record<string, unknown>): LinhaAsset {
+export function projecaAsset(bruto: Record<string, unknown>): LinhaAsset {
   return {
     id: Number(bruto.id),
     tipo: comoTexto(bruto.tipo),
@@ -521,8 +521,12 @@ export class ResolvedorAssetsProjectDb implements ResolvedorDeRepositorioAssets 
  * `executorDoDb` (cofre) acoplaria módulos; a superfície é minúscula e o
  * precedente de duplicação proposital está documentado em
  * `analytics.repositorio.ts` (`poolDoDb`).
+ *
+ * Exportado (subtarefa 3): a superfície de escrita (`assets.escrita.ts`)
+ * extrai o executor do MESMO jeito — duplicar a função criaria dois
+ * caminhos de conexão para a mesma tabela.
  */
-function executorDoDbParaAssets(db: unknown): ExecutorSql {
+export function executorDoDbParaAssets(db: unknown): ExecutorSql {
   const client = (db as { $client?: { execute?: ExecutorSql["execute"] } })?.$client
   const exec = client?.execute
   if (typeof exec === "function") {
