@@ -36,6 +36,7 @@ import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { CofreModule } from "./modules/cofre/cofre.module"
 import { ApiKeysModule } from "./modules/apikeys/apikeys.module"
+import { AgenteApiModule } from "./modules/agenteapi/agenteapi.module"
 import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { AgendaModule } from "./modules/agenda/agenda.module"
 import { AnalyticsModule } from "./modules/analytics/analytics.module"
@@ -167,6 +168,18 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // PROJECT_DB_FACTORY chega via @Global; AuthModule entra para a tríade
     // de guards (gate DI do app-module-di.spec).
     AssetsModule,
+    // API de agentes (macro #11, posição 12/14, subtarefa 2 — UC-10/
+    // REQ-F-003/REQ-NF-007): facade do papel Produtor autenticada por API key
+    // (header x-api-key) — POST /api/briefs (sempre rascunho), GET /api/jobs,
+    // GET /api/artefatos (storage somente-leitura) e PATCH /api/jobs/:id
+    // (única aresta exposta: gerando → pronta, via máquina-fluxo + checklist
+    // §11). `GET /api/jobs/:id` e `GET /api/artefatos/stat` têm 2 segmentos:
+    // registrados ANTES do HelpDeskModule (primeiro importador do CrudModule)
+    // para o catch-all `:slug/:resource` não sombrear a facade — mesma lição
+    // de Agenda/Analytics/Assets (dump 2026-12-05). Projeto pinado
+    // server-side em `marketingglobal`; gatilho de geração/aprovação/
+    // publicação seguem JWT-only (ChaveApiKeyNegadaGuard devolve 403 on-key).
+    AgenteApiModule,
     HelpDeskModule,
     LgpdModule,
     LogsLoginModule,

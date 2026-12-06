@@ -53,6 +53,7 @@ import type { ProjetoResumo, UsuarioAutenticado } from "@biblioteca-global/share
 import { CurrentProject, CurrentUser } from "../../common/decorators/current.decorator"
 import { Roles } from "../../common/decorators/roles.decorator"
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard"
+import { ChaveApiKeyNegadaGuard } from "../../common/guards/chave-api-key-negada.guard"
 import { ProjectScopeGuard } from "../../common/guards/project-scope.guard"
 import { RolesGuard } from "../../common/guards/roles.guard"
 import {
@@ -180,7 +181,11 @@ function erroStorageParaHttp(erro: unknown): HttpException | null {
 }
 
 @Controller("agenda")
-@UseGuards(JwtAuthGuard, ProjectScopeGuard, RolesGuard)
+// ChaveApiKeyNegadaGuard ANTES do JWT (macro #11, subtarefa 2 — UC-10):
+// agendamento/publicação são humanos; requisição com header x-api-key recebe
+// 403 antes de qualquer validação de sessão. Sem o header, fluxo JWT normal
+// (a rota pública GET /api/p/:code do shortlink.controller não passa aqui).
+@UseGuards(ChaveApiKeyNegadaGuard, JwtAuthGuard, ProjectScopeGuard, RolesGuard)
 @Roles("admin")
 export class AgendaController {
   constructor(

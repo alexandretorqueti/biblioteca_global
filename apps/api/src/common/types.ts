@@ -38,4 +38,13 @@ export interface ApiRequest {
   url?: string
   route?: { path?: string }
   refreshSession?: RefreshSession
+  /**
+   * Principal da API key de agente (macro #11, subtarefa 2): publicado pelo
+   * ApiKeyGuard da facade; nunca presente em requisições JWT.
+   */
+  apiKey?: {
+    id: number
+    label: string
+    escopos: string[]
+  }
 }

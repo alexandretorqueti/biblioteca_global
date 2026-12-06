@@ -33,6 +33,7 @@ import type { ProjetoResumo, UsuarioAutenticado } from "@biblioteca-global/share
 import { CurrentProject, CurrentUser } from "../../common/decorators/current.decorator"
 import { Roles } from "../../common/decorators/roles.decorator"
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard"
+import { ChaveApiKeyNegadaGuard } from "../../common/guards/chave-api-key-negada.guard"
 import { ProjectScopeGuard } from "../../common/guards/project-scope.guard"
 import { RolesGuard } from "../../common/guards/roles.guard"
 import {
@@ -97,7 +98,10 @@ function atorDaSessao(usuario: UsuarioAutenticado | null | undefined): string {
 }
 
 @Controller("aprovacao")
-@UseGuards(JwtAuthGuard, ProjectScopeGuard, RolesGuard)
+// ChaveApiKeyNegadaGuard ANTES do JWT (macro #11, subtarefa 2 — UC-10):
+// aprovação é gate humano; requisição com header x-api-key recebe 403 antes
+// de qualquer validação de sessão. Sem o header, fluxo JWT inalterado.
+@UseGuards(ChaveApiKeyNegadaGuard, JwtAuthGuard, ProjectScopeGuard, RolesGuard)
 @Roles("admin", "gerente")
 export class AprovacaoController {
   constructor(private readonly service: AprovacaoService) {}
