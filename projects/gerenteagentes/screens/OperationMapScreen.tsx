@@ -23,7 +23,7 @@ import { RealtimeClient } from "@biblioteca-global/api-client"
 import { normalizeChatContent } from "@biblioteca-global/shared"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
 import { resolveApiBaseUrl, resolveRealtimeUrl } from "../../../apps/web/src/api/client"
-import TarefaForm, { type TarefaFormValues } from "./TarefaForm"
+import TarefaForm, { type TarefaFormFuncionalidade, type TarefaFormValues } from "./TarefaForm"
 import OperationMapCanvas from "./OperationMapCanvas"
 import { capacityWaitMessage, capacityWaitSeverity, recoveryEligibilityLabel, RecoveryEligibilityTooltipContent, type CapacityWaitProjection, type FiltrosMapa, type FlowTask, type MotorActivity, type RecoveryEligibility } from "./TaskFlowMap"
 import AgentStatusStrip, { type AgentStatusStripProps } from "./AgentStatusStrip"
@@ -220,6 +220,10 @@ export default function OperationMapScreen() {
   const [durations, setDurations] = useState<TaskDurations | null>(null); const [durationsLoading, setDurationsLoading] = useState(false); const [durationsError, setDurationsError] = useState<string | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false); const [tab, setTab] = useState(0); const [filters, setFilters] = useState<FiltrosMapa>(EMPTY_FILTERS); const [activities, setActivities] = useState<MotorActivity[]>([]); const [diagnostics, setDiagnostics] = useState<DeployDiagnostics | null>(null); const [realtime, setRealtime] = useState<"connecting" | "open" | "closed">("closed"); const [error, setError] = useState<string | null>(null); const [tasksLoading, setTasksLoading] = useState(true); const [tasksError, setTasksError] = useState<string | null>(null); const [bulkMessage, setBulkMessage] = useState<string | null>(null); const [bulkAction, setBulkAction] = useState<string | null>(null)
   const [newTaskOpen, setNewTaskOpen] = useState(false); const [newTaskLoading, setNewTaskLoading] = useState(false); const [newTaskError, setNewTaskError] = useState<string | null>(null); const [newTaskDependencyError, setNewTaskDependencyError] = useState<string | null>(null); const [editOpen, setEditOpen] = useState(false); const [editLoading, setEditLoading] = useState(false); const [editError, setEditError] = useState<string | null>(null); const [acaoTarefa, setAcaoTarefa] = useState<"cancel" | "delete" | null>(null)
+  // Funcionalidades do diálogo "Nova tarefa" (tarefa 1218, subtarefa 2): a lista é
+  // carregada por projeto selecionado; falha (incluindo 403 de operador) degrada para [].
+  const [dialogFuncionalidades, setDialogFuncionalidades] = useState<TarefaFormFuncionalidade[]>([])
+  const dialogFuncReqRef = useRef(0)
   const [sessionOpen, setSessionOpen] = useState(false); const [sessionLoading, setSessionLoading] = useState(false); const [sessionError, setSessionError] = useState<string | null>(null); const [sessions, setSessions] = useState<Session[]>([]); const [sessionTitle, setSessionTitle] = useState(""); const [sessionSubtaskSeq, setSessionSubtaskSeq] = useState<number | null>(null); const [sessionPageLoading, setSessionPageLoading] = useState<Set<string>>(new Set()); const [sessionPageErrors, setSessionPageErrors] = useState<Record<string, string>>({}); const sessionPageLoadingRef = useRef(new Set<string>()); const [expandedHistory, setExpandedHistory] = useState<Set<number>>(new Set()); const [editingSub, setEditingSub] = useState<DbSubtask | null>(null); const [editSubOpen, setEditSubOpen] = useState(false); const [editSubLoading, setEditSubLoading] = useState(false); const [editSubError, setEditSubError] = useState<string | null>(null)
   const [detailMinimized, setDetailMinimized] = useState(false)
   const [codeViewerOpen, setCodeViewerOpen] = useState(false)
@@ -294,6 +298,23 @@ export default function OperationMapScreen() {
   const handleFuncionalidadeLinked = useCallback((taskId: number, funcionalidadeId: number) => {
     setTasks(prev => prev.map(task => (task.id === taskId ? { ...task, funcionalidadeId } : task)))
   }, [])
+  // Tarefa 1218 (subtarefa 2): recarrega as funcionalidades do diálogo "Nova tarefa"
+  // quando o projeto selecionado muda. GET /gerenteagentes/funcionalidades é
+  // @Roles('admin','gerente') — erro/403 vira lista vazia sem bloquear a criação.
+  // O contador de sequência descarta respostas atrasadas de projeto anterior.
+  const handleNovoProjetoDialog = useCallback((projetoId: string) => {
+    const seq = ++dialogFuncReqRef.current
+    setDialogFuncionalidades([])
+    if (!projetoId || !bundle) return
+    void bundle.http.request<TarefaFormFuncionalidade[] | { items?: TarefaFormFuncionalidade[] }>("GET", "/gerenteagentes/funcionalidades", { query: { managedProjectId: Number(projetoId) }, auth: "access" })
+      .then(result => {
+        if (seq !== dialogFuncReqRef.current) return
+        setDialogFuncionalidades(Array.isArray(result) ? result : result?.items ?? [])
+      })
+      .catch(() => {
+        if (seq === dialogFuncReqRef.current) setDialogFuncionalidades([])
+      })
+  }, [bundle])
   const [motorActive, setMotorActive] = useState(true)
   const [monitorActive, setMonitorActive] = useState(true)
   /**
@@ -1013,7 +1034,7 @@ export default function OperationMapScreen() {
     setNewTaskError(null)
     try {
       const created = await bundle.http.request<Record<string, unknown>>("POST", "/gerenteagentes/tarefas", {
-        body: { projeto_id: Number(values.projetoId), titulo: values.titulo, descricao: values.descricao || null, tipo: values.tipo, dependsOnTaskIds: values.dependsOnTaskIds },
+        body: { projeto_id: Number(values.projetoId), titulo: values.titulo, descricao: values.descricao || null, tipo: values.tipo, dependsOnTaskIds: values.dependsOnTaskIds, funcionalidadeId: values.funcionalidadeId ? Number(values.funcionalidadeId) : undefined },
         auth: "access",
       })
       setNewTaskOpen(false)
@@ -1200,7 +1221,7 @@ export default function OperationMapScreen() {
     />
   </Drawer>
 
-  <Dialog open={newTaskOpen} onClose={() => !newTaskLoading && setNewTaskOpen(false)} fullWidth maxWidth="md"><DialogTitle>Nova tarefa</DialogTitle><DialogContent><TarefaForm projetos={projects} tarefas={tasks} loading={newTaskLoading} error={newTaskError} dependencyError={newTaskDependencyError} onSubmit={createTask} /></DialogContent></Dialog>
+  <Dialog open={newTaskOpen} onClose={() => !newTaskLoading && setNewTaskOpen(false)} fullWidth maxWidth="md"><DialogTitle>Nova tarefa</DialogTitle><DialogContent><TarefaForm projetos={projects} tarefas={tasks} loading={newTaskLoading} error={newTaskError} dependencyError={newTaskDependencyError} funcionalidades={dialogFuncionalidades} onProjetoChange={handleNovoProjetoDialog} onSubmit={createTask} /></DialogContent></Dialog>
   <Dialog open={editOpen} onClose={() => !editLoading && setEditOpen(false)} fullWidth maxWidth="md"><DialogTitle>Editar tarefa</DialogTitle><DialogContent>{editError && <Alert severity="error">{editError}</Alert>}{selected && <DynamicForm key={selected.id} fields={editFields} initialValues={{ titulo: selected.titulo, descricao: selected.descricao ?? "", tipo: selected.tipo ?? "desenvolvimento", dependsOnTaskIds: selected.dependsOnTaskIds ?? detail?.task?.dependsOnTaskIds ?? (selected.dependsOnTaskId != null ? [selected.dependsOnTaskId] : []) }} loading={editLoading} actionState="update" submitLabel="Salvar alterações" onSubmit={editTask} onCancel={() => setEditOpen(false)} />}</DialogContent></Dialog>
   <Dialog open={sessionOpen} onClose={() => !sessionLoading && setSessionOpen(false)} fullWidth maxWidth="lg"><DialogTitle>{sessionTitle}</DialogTitle><DialogContent>{sessionLoading && <CircularProgress size={22} />}{sessionError && <Alert severity="error">{sessionError}</Alert>}{!sessionLoading && !sessionError && !sessions.length && <Typography color="text.secondary">Nenhuma sessão disponível.</Typography>}{sessions.map((session, index) => <Paper key={session.sessionKey} variant="outlined" sx={{ p: 1.5, mb: 1.5 }}><Stack direction="row" spacing={1} alignItems="center"><Typography fontWeight={700}>{session.model ?? `Sessão ${index + 1}`}</Typography>{session.status && <Chip size="small" label={session.status} />}</Stack><Box component="pre" onScroll={event => handleSessionScroll(event, session)} sx={{ whiteSpace: "pre-wrap", maxHeight: "45vh", overflow: "auto", bgcolor: "action.hover", p: 1 }}>{session.messages.items.slice().sort((a, b) => b.sequenceNumber - a.sequenceNumber).map(m => `[${m.role}]\n${m.text}\n`).join("\n")}</Box>{sessionPageErrors[session.sessionKey] && <Alert severity="error" sx={{ mt: 1 }}>{sessionPageErrors[session.sessionKey]}</Alert>}{sessionPageLoading.has(session.sessionKey) && <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1 }}><CircularProgress size={16} /><Typography variant="caption">Carregando mensagens…</Typography></Stack>}</Paper>)}</DialogContent></Dialog>
   <Dialog open={editSubOpen} onClose={() => !editSubLoading && setEditSubOpen(false)} fullWidth maxWidth="md"><DialogTitle>Editar subtarefa</DialogTitle><DialogContent>{editSubError && <Alert severity="error">{editSubError}</Alert>}{editingSub && <DynamicForm key={editingSub.id} fields={editSubFields} initialValues={{ titulo: editingSub.titulo, status: editingSub.status, seq: editingSub.seq, scope: editingSub.scope ?? "", acceptance_criteria: criteria(editingSub.acceptanceCriteria).join("\n"), resultado: editingSub.resultado ?? "", dependsOnSubtaskId: editingSub.dependsOnSubtaskId ?? "" }} loading={editSubLoading} actionState="update" submitLabel="Salvar alterações" onSubmit={saveSubtask} onCancel={() => setEditSubOpen(false)} />}</DialogContent></Dialog>
