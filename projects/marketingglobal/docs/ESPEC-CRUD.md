@@ -63,6 +63,7 @@ Campos:
 - `status enum(rascunho,aprovado_geracao,em_producao,concluido,cancelado)`
 - `observacoes textarea`
 - `criadoPor text`
+- `serieId FK→series` *(lacuna registrada — ver série abaixo)*
 
 Máscaras/validações:
 
@@ -73,6 +74,15 @@ Máscaras/validações:
 ### series
 
 - **Menu:** Planejamento › Séries
+
+> **Lacuna registrada (2026-12-06, macro #11 pos. 12/14, subtarefa 4 —
+> UC-06/REQ-F-005):** `briefs.serieId FK→series` não estava no JSON canônico
+> original da geração #11. A série programática precisa vincular cada brief
+> gerado à série que o produziu (numeração, rastreio e derivabilidade da
+> peça); sem a coluna, o vínculo seria inferência por texto de título — frágil.
+> Atualizado em conjunto com `schema.ts`/migration (`0004`) e com o módulo
+> dedicado `POST /api/series` (única escrita do vínculo; formulário exibe a
+> coluna como `disabled`). O JSON do apêndice foi ajustado junto.
 
 Campos:
 
@@ -384,7 +394,8 @@ Usuários vêm da auth única da plataforma (não criar tabela própria). Regist
         "modeloOverrides json",
         "status enum(rascunho,aprovado_geracao,em_producao,concluido,cancelado)",
         "observacoes textarea",
-        "criadoPor text"
+        "criadoPor text",
+        "serieId FK→series (lacuna UC-06 — subtarefa 4, migration 0004)"
       ],
       "mascarasValidacoes": [
         "required titulo/tema/objetivo/formato",
