@@ -946,10 +946,30 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // Parâmetros & Brand Kit com editores estruturados das chaves canônicas
+          // (macro #11, subtarefa 5): tela custom (padrão Provedores/Agentes) porque a
+          // grade genérica não garante `valor` gravado como JSON válido nem dá forma a
+          // brandkit (paleta hex, fontes, tom), voz_tts_padrao (voz pt-BR default —
+          // nunca a voz do fundador) e termos_bloqueados (chips de strings não vazias,
+          // com aviso de efeito imediato no validador — resolvedor sem cache em
+          // guardrails/termos-bloqueados.ts). A tela grava as mesmas colunas do CRUD
+          // genérico; a declaração cadastro de referência abaixo permanece como fonte
+          // de verdade dos campos/máscaras. Registro via screens/registry.ts.
           id: "configuracoes",
           label: "Parâmetros & Brand Kit",
           path: "configuracoes",
           icon: "description",
+          screen: { kind: "custom", componentId: "marketingglobal-configuracoes" },
+        },
+        {
+          // Referência de cadastro genérico de configuracoes (precedente
+          // Provedores/Agentes): chave única (helperText), valor json e descrição.
+          // O CRUD genérico segue servindo qualquer chave; a experiência com
+          // editores estruturados vive na tela custom acima.
+          id: "configuracoes_cadastro",
+          label: "Parâmetros (cadastro)",
+          path: "configuracoes_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "configuracoes",

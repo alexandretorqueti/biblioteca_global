@@ -1258,6 +1258,16 @@
           "path": "configuracoes",
           "icon": "description",
           "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-configuracoes"
+          }
+        },
+        {
+          "id": "configuracoes_cadastro",
+          "label": "Parâmetros (cadastro)",
+          "path": "configuracoes_cadastro",
+          "icon": "list",
+          "screen": {
             "kind": "cadastro",
             "resource": "configuracoes",
             "title": "Parâmetros & Brand Kit",

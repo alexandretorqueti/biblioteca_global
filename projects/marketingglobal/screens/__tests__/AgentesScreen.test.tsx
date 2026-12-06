@@ -236,12 +236,15 @@ it("config declara 'Agentes' no grupo configuracoes como tela custom registrada,
   const ativo = ref.screen.fields?.find((f) => f.name === "ativo")
   expect(ativo?.type).toBe("switch")
 
-  // vizinhos do grupo não foram tocados: Provedores segue custom e
-  // Parâmetros segue cadastro genérico
+  // vizinhos do grupo: Provedores (subtarefa 3) e Parâmetros & Brand Kit
+  // (subtarefa 5) viraram tela custom neste mesmo macro, cada uma mantendo a
+  // declaração cadastro de referência ao lado.
   const provedores = grupo?.items?.find((i) => i.id === "provedores_modelos")
   expect(provedores?.screen).toEqual({ kind: "custom", componentId: "marketingglobal-provedores" })
   const params = grupo?.items?.find((i) => i.id === "configuracoes")
-  expect(params?.screen?.kind).toBe("cadastro")
+  expect(params?.screen).toEqual({ kind: "custom", componentId: "marketingglobal-configuracoes" })
+  const paramsRef = grupo?.items?.find((i) => i.id === "configuracoes_cadastro")
+  expect(paramsRef?.screen?.kind).toBe("cadastro")
 
   // as duas fontes de verdade continuam em sync após a troca da tela
   expect(configJson).toEqual(JSON.parse(JSON.stringify(config)))
