@@ -1,0 +1,2 @@
+ALTER TABLE `briefs` ADD `serie_id` bigint unsigned;--> statement-breakpoint
+ALTER TABLE `briefs` ADD CONSTRAINT `briefs_serie_id_series_id_fk` FOREIGN KEY (`serie_id`) REFERENCES `series`(`id`) ON DELETE no action ON UPDATE no action;

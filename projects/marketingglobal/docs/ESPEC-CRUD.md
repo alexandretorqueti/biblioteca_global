@@ -21,7 +21,20 @@
 - `textarea`/`json`/`date`/`datetime`/`timestamp` controles/tipos de campo
 - Segredos nunca em campo próprio: apenas ponteiro do cofre (`credencialRef`, `chaveRef`)
 
-## Entidades (15)
+## Entidades (16)
+
+> **Lacuna registrada (2026-12-06, macro #11 pos. 12/14, subtarefa 1 —
+> UC-10/REQ-NF-007/REQ-F-003):** `api_keys` é a 16ª entidade, derivada da
+> especificação do produto (API para agentes com key de serviço papel
+> Produtor). Ela NÃO estava no JSON canônico original da geração #11 — é
+> lacuna explícita, não tabela inventada em silêncio: o apêndice abaixo foi
+> atualizado em conjunto com `schema.ts`/migration (`0003`) e com o módulo
+> dedicado `/api/apikeys` (CRUD genérico vetado na extensão de escopo).
+> **Reconfirmada em 2026-12-06 (mesma macro, subtarefa 5 — bateria de aceite
+> e2e):** contenção verificada sem tela/rota de leitura de segredo — nenhum
+> valor de key em respostas, auditoria, storage ou OpenAPI; `token_hash`
+> SHA-256 é a única forma persistente (`tokenHash === sha256(token) !==
+> token`). Evidência: `docs/evidencias/macro-marketingglobal-12-st5-bateria-aceite.md`.
 
 ### campanhas
 
@@ -55,6 +68,7 @@ Campos:
 - `status enum(rascunho,aprovado_geracao,em_producao,concluido,cancelado)`
 - `observacoes textarea`
 - `criadoPor text`
+- `serieId FK→series` *(lacuna registrada — ver série abaixo)*
 
 Máscaras/validações:
 
@@ -65,6 +79,15 @@ Máscaras/validações:
 ### series
 
 - **Menu:** Planejamento › Séries
+
+> **Lacuna registrada (2026-12-06, macro #11 pos. 12/14, subtarefa 4 —
+> UC-06/REQ-F-005):** `briefs.serieId FK→series` não estava no JSON canônico
+> original da geração #11. A série programática precisa vincular cada brief
+> gerado à série que o produziu (numeração, rastreio e derivabilidade da
+> peça); sem a coluna, o vínculo seria inferência por texto de título — frágil.
+> Atualizado em conjunto com `schema.ts`/migration (`0004`) e com o módulo
+> dedicado `POST /api/series` (única escrita do vínculo; formulário exibe a
+> coluna como `disabled`). O JSON do apêndice foi ajustado junto.
 
 Campos:
 
@@ -308,9 +331,41 @@ Máscaras/validações:
 
 - somente leitura (insertable/editable false, sem DELETE)
 
+### api_keys
+
+- **Menu:** Governança › Chaves de API — SEM tela no CRUD genérico: gestão
+  exclusiva pelo módulo dedicado `/api/apikeys` (criação/rotação admin ou
+  gerente; revogação admin), e o `resource` é vetado na extensão de escopo
+  (nem leitura passa por `:slug/:resource`)
+
+Campos:
+
+- `label text req`
+- `tokenHash text req unique` (varchar 64 — SHA-256 hex do token; o texto
+  puro NUNCA é persistido nesta tabela nem devolvido por leitura)
+- `escopos json` (array de identificadores, ex.: `["briefs:criar"]`; os
+  valores autorizáveis são decisão da API para agentes — subtarefa 2+)
+- `ativo boolean def true`
+- `criadoEm timestamp`
+- `ultimoUsoAt datetime` (carimbado pela autenticação da API de agentes)
+- `revogadoAt datetime` (não-nulo ⇒ revogada)
+- `chaveRef text (ponteiro do cofre)` — convenção `apikey/<id>/token`; a
+  cópia cifrada do token vive em `cofre` (AES-256-GCM, REQ-NF-005)
+
+Máscaras/validações:
+
+- required label; tokenHash único (`api_keys_token_hash_unico`)
+- token em texto puro exibido UMA única vez na criação e na rotação; nenhuma
+  leitura posterior devolve valor (criterião canário)
+- rotação substitui o hash — key anterior invalidada imediatamente
+- revogação é soft (`ativo=false` + `revogadoAt`) e exige admin; key
+  revogada não se rotaciona
+- toda operação (criar/rotacionar/revogar) grava `audit_log` com ator
+  identificado e payload de metadados (nunca token/hash)
+
 ## Observações
 
-Usuários vêm da auth única da plataforma (não criar tabela própria). Registrar schemas no schema-registry; migrations via db:generate; config.ts autodescoberta com grupos: Dashboard (custom), Planejamento, Produção, Biblioteca, Publicação, Analytics (custom), Configurações, Governança. Segredos só como ponteiros do cofre. Transições de estado via telas custom. Máscaras/validadores em config.ts E config.json.
+Usuários vêm da auth única da plataforma (não criar tabela própria). Registrar schemas no schema-registry; migrations via db:generate; config.ts autodescoberta com grupos: Dashboard (custom), Planejamento, Produção, Biblioteca, Publicação, Analytics (custom), Configurações, Governança. Segredos só como ponteiros do cofre. Transições de estado via telas custom. Máscaras/validadores em config.ts E config.json. `api_keys` (16ª entidade) é LACUNA registrada em 2026-12-06 (macro #11 pos. 12/14 st1 — UC-10/REQ-NF-007): sem tela no CRUD genérico (veto total na extensão de escopo), superfície única `/api/apikeys`; o valor do token nunca persiste nem sai em leitura — só SHA-256 (`tokenHash`) + ponteiro do cofre (`chaveRef`), exibido uma única vez na criação/rotação.
 
 ## Apêndice — JSON canônico (`tasks.especificacaoCrud`)
 
@@ -344,7 +399,8 @@ Usuários vêm da auth única da plataforma (não criar tabela própria). Regist
         "modeloOverrides json",
         "status enum(rascunho,aprovado_geracao,em_producao,concluido,cancelado)",
         "observacoes textarea",
-        "criadoPor text"
+        "criadoPor text",
+        "serieId FK→series (lacuna UC-06 — subtarefa 4, migration 0004)"
       ],
       "mascarasValidacoes": [
         "required titulo/tema/objetivo/formato",
@@ -571,8 +627,29 @@ Usuários vêm da auth única da plataforma (não criar tabela própria). Regist
       "mascarasValidacoes": [
         "somente leitura (insertable/editable false, sem DELETE)"
       ]
+    },
+    {
+      "menu": "Governança › Chaves de API (sem tela no CRUD genérico — módulo dedicado /api/apikeys)",
+      "nome": "api_keys",
+      "campos": [
+        "label text req",
+        "tokenHash text req unique (SHA-256 hex; valor nunca persistido)",
+        "escopos json",
+        "ativo boolean def true",
+        "criadoEm timestamp",
+        "ultimoUsoAt datetime",
+        "revogadoAt datetime (não-nulo ⇒ revogada)",
+        "chaveRef text (ponteiro do cofre: apikey/<id>/token)"
+      ],
+      "mascarasValidacoes": [
+        "LACUNA registrada 2026-12-06 (macro #11 pos. 12/14 st1 — UC-10/REQ-NF-007): 16ª entidade, fora do JSON original da geração #11",
+        "token exibido uma única vez na criação/rotação; nenhuma leitura devolve valor",
+        "rotação invalida o hash anterior imediatamente; revogação soft admin-only",
+        "toda operação grava audit_log com ator identificado (nunca token/hash no payload)",
+        "CRUD genérico vetado (nem leitura) — superfície única /api/apikeys"
+      ]
     }
   ],
-  "observacoes": "Usuários vêm da auth única da plataforma (não criar tabela própria). Registrar schemas no schema-registry; migrations via db:generate; config.ts autodescoberta com grupos: Dashboard (custom), Planejamento, Produção, Biblioteca, Publicação, Analytics (custom), Configurações, Governança. Segredos só como ponteiros do cofre. Transições de estado via telas custom. Máscaras/validadores em config.ts E config.json."
+  "observacoes": "Usuários vêm da auth única da plataforma (não criar tabela própria). Registrar schemas no schema-registry; migrations via db:generate; config.ts autodescoberta com grupos: Dashboard (custom), Planejamento, Produção, Biblioteca, Publicação, Analytics (custom), Configurações, Governança. Segredos só como ponteiros do cofre. Transições de estado via telas custom. Máscaras/validadores em config.ts E config.json. api_keys (16ª entidade) é LACUNA registrada em 2026-12-06 (macro #11 pos. 12/14 st1 — UC-10/REQ-NF-007): sem tela no CRUD genérico (veto total na extensão de escopo), superfície única /api/apikeys; o valor do token nunca persiste nem sai em leitura — só SHA-256 (tokenHash) + ponteiro do cofre (chaveRef), exibido uma única vez na criação/rotação."
 }
 ```

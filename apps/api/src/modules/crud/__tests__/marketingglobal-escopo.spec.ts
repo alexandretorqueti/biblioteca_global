@@ -6,7 +6,7 @@
  * Cobre os critérios de aceite da tarefa "Modelo de dados, spec CRUD e
  * provisionamento" na parte de especificação:
  *
- * - `DynamicSchemaRegistry` descobre as 15 tabelas de marketingglobal via
+ * - `DynamicSchemaRegistry` descobre as 16 tabelas de marketingglobal via
  *   boot real (autodescoberta de `projects/<slug>/schema.ts`), mais a tabela
  *   de infraestrutura `cofre` (macro "Fundação: fila persistente, storage S3
  *   e cofre cifrado", subtarefa 1 — fora do escopo CRUD da ESPEC-CRUD);
@@ -31,6 +31,10 @@
  *   DELETE de conta com canais vinculados é recusado (409, integridade do
  *   vínculo) e `canais.contaId` só aceita conta do MESMO tipo (create e
  *   update, estado final mesclado);
+ * - `api_keys` (API para agentes, pos. 12/14, st1 — UC-10/REQ-NF-007): veto
+ *   COMPLETO no CRUD genérico (nem leitura) — superfície única `/api/apikeys`,
+ *   `token_hash` (SHA-256) e `chave_ref` (ponteiro do cofre) nunca transitam
+ *   por `:slug/:resource`;
  * - nenhuma tabela `users` no projeto (auth única da plataforma, PoC §8).
  *
  * Fontes: `projects/marketingglobal/docs/ESPEC-CRUD.md` (entidades §11) e o
@@ -74,6 +78,7 @@ const tabelas = coletarTabelas(
 
 const TABELAS_ESPEC = [
   "agentes_config",
+  "api_keys",
   "assets",
   "audit_log",
   "briefs",
@@ -145,6 +150,9 @@ const UNIKES_ESPEC: Record<string, ReadonlyArray<{ nome: string; coluna: string 
   orcamentos: [{ nome: "orcamentos_semana_iso_unica", coluna: "semana_iso" }],
   agentes_config: [{ nome: "agentes_config_agente_id_unico", coluna: "agente_id" }],
   configuracoes: [{ nome: "configuracoes_chave_unica", coluna: "chave" }],
+  // 16ª entidade (lacuna UC-10/REQ-NF-007): o lookup de autenticação é pelo
+  // SHA-256 do token — duplicar hash seria duas keys com o mesmo segredo.
+  api_keys: [{ nome: "api_keys_token_hash_unico", coluna: "token_hash" }],
 }
 
 /**
@@ -232,7 +240,7 @@ function sqlDaMigration(): string {
 }
 
 // ============================================================================
-// A. DynamicSchemaRegistry — autodescoberta das 15 tabelas
+// A. DynamicSchemaRegistry — autodescoberta das 16 tabelas
 // ============================================================================
 
 describe("marketingglobal — DynamicSchemaRegistry descobre o projeto", () => {
@@ -246,7 +254,7 @@ describe("marketingglobal — DynamicSchemaRegistry descobre o projeto", () => {
     expect(registry.projetosCarregados()).toContain(SLUG_MARKETINGGLOBAL)
   })
 
-  it("registra exatamente as 15 tabelas da ESPEC-CRUD + a infra `cofre` (nem mais, nem menos)", () => {
+  it("registra exatamente as 16 tabelas da ESPEC-CRUD + a infra `cofre` (nem mais, nem menos)", () => {
     const doRegistry = registry.tabelasDoProjeto(SLUG_MARKETINGGLOBAL)
     expect(doRegistry).toBeDefined()
     expect(Object.keys(doRegistry!).sort()).toEqual(TABELAS_TODAS)
@@ -300,7 +308,7 @@ describe("marketingglobal — enums 1:1 com a ESPEC-CRUD", () => {
 // ============================================================================
 
 describe("marketingglobal — uniques ativos da ESPEC-CRUD", () => {
-  it("schema declara exatamente os 5 uniques da ESPEC-CRUD + os 2 de infra, cada um na coluna certa", () => {
+  it("schema declara exatamente os 6 uniques da ESPEC-CRUD + os 2 de infra, cada um na coluna certa", () => {
     const brutos = uniquesDoSchema()
     const esperado: Record<string, Array<{ nome: string; colunas: string[] }>> = {}
     for (const [tabela, lista] of Object.entries(UNIKES_TODAS)) {
@@ -319,14 +327,14 @@ describe("marketingglobal — uniques ativos da ESPEC-CRUD", () => {
     }
   })
 
-  it("DDL das migrations cria exatamente as 7 CONSTRAINT ... UNIQUE nomeadas (5 ESPEC-CRUD + 2 infra)", () => {
+  it("DDL das migrations cria exatamente as 8 CONSTRAINT ... UNIQUE nomeadas (6 ESPEC-CRUD + 2 infra)", () => {
     const sql = sqlDaMigration()
     for (const lista of Object.values(UNIKES_TODAS)) {
       for (const u of lista) {
         expect(sql, u.nome).toContain(`CONSTRAINT \`${u.nome}\` UNIQUE(\`${u.coluna}\`)`)
       }
     }
-    expect(sql.match(/\bUNIQUE\(/g)).toHaveLength(7)
+    expect(sql.match(/\bUNIQUE\(/g)).toHaveLength(8)
   })
 })
 
@@ -456,7 +464,7 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
     }
   }, 60_000)
 
-  it("15 tabelas da ESPEC-CRUD + `cofre` materializadas no banco efêmero", async () => {
+  it("16 tabelas da ESPEC-CRUD + `cofre` materializadas no banco efêmero", async () => {
     const [linhas] = await con!.query<ResultSetHeader & Array<{ t: string }>>(
       "SELECT TABLE_NAME AS t FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
       [SCRATCH],
@@ -748,7 +756,7 @@ describe("marketingglobal — audit_log somente leitura (extensão de escopo)", 
     expect(extensao.slug).toBe(SLUG_MARKETINGGLOBAL)
   })
 
-  it("vetou audit_log, cofre e a escrita de jobs/pecas/assets; demais resources livres", () => {
+  it("vetou audit_log, cofre, api_keys e a escrita de jobs/pecas/assets; demais resources livres", () => {
     const orquestrador = new Set(["jobs", "pecas", "assets"])
     for (const resource of TABELAS_ESPEC) {
       for (const operacao of ["create", "update", "delete"] as const) {
@@ -756,6 +764,11 @@ describe("marketingglobal — audit_log somente leitura (extensão de escopo)", 
         if (resource === "audit_log") {
           expect(bloqueio, `${resource}/${operacao}`).toMatch(/somente leitura/)
           expect(bloqueio, `${resource}/${operacao}`).toMatch(/audit_log/)
+        } else if (resource === "api_keys") {
+          // API para agentes (pos. 12/14, st1 — UC-10/REQ-NF-007): veto
+          // COMPLETO (nem leitura) — a superfície única é /api/apikeys; hash e
+          // ponteiro do cofre não transitam pelo CRUD genérico.
+          expect(bloqueio, `${resource}/${operacao}`).toMatch(/módulo dedicado \/api\/apikeys/)
         } else if (orquestrador.has(resource)) {
           // Pipeline §FR-02.1 (subtarefa 4): escrita exclusiva do orquestrador.
           expect(bloqueio, `${resource}/${operacao}`).toMatch(/escrita exclusiva do orquestrador/)

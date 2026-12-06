@@ -35,6 +35,9 @@ import { GestaoTarefasGlobalRecorrenciaModule } from "./modules/gestao-tarefas-g
 import { GestaoTarefasGlobalNotificacoesModule } from "./modules/gestao-tarefas-global-notificacoes/gestao-tarefas-global-notificacoes.module"
 import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global-visoes/gestao-tarefas-global-visoes.module"
 import { CofreModule } from "./modules/cofre/cofre.module"
+import { ApiKeysModule } from "./modules/apikeys/apikeys.module"
+import { AgenteApiModule } from "./modules/agenteapi/agenteapi.module"
+import { SeriesModule } from "./modules/series/series.module"
 import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { AgendaModule } from "./modules/agenda/agenda.module"
 import { AnalyticsModule } from "./modules/analytics/analytics.module"
@@ -166,6 +169,22 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // PROJECT_DB_FACTORY chega via @Global; AuthModule entra para a tríade
     // de guards (gate DI do app-module-di.spec).
     AssetsModule,
+    // API de agentes (macro #11, posição 12/14, subtarefa 2 — UC-10/
+    // REQ-F-003/REQ-NF-007): facade do papel Produtor autenticada por API key
+    // (header x-api-key) — POST /api/briefs (sempre rascunho), GET /api/jobs,
+    // GET /api/artefatos (storage somente-leitura) e PATCH /api/jobs/:id
+    // (única aresta exposta: gerando → pronta, via máquina-fluxo + checklist
+    // §11). `GET /api/jobs/:id` e `GET /api/artefatos/stat` têm 2 segmentos:
+    // registrados ANTES do HelpDeskModule (primeiro importador do CrudModule)
+    // para o catch-all `:slug/:resource` não sombrear a facade — mesma lição
+    // de Agenda/Analytics/Assets (dump 2026-12-05). Projeto pinado
+    // server-side em `marketingglobal`; gatilho de geração/aprovação/
+    // publicação seguem JWT-only (ChaveApiKeyNegadaGuard devolve 403 on-key).
+    AgenteApiModule,
+    // Série programática UC-06 (macro #11 pos. 12/14, subtarefa 4):
+    // `POST /api/series` estático — ANTES do HelpDeskModule/CrudModule para o
+    // catch-all `:slug/:resource` não sombrear (mesma lição de agenda/analytics).
+    SeriesModule,
     HelpDeskModule,
     LgpdModule,
     LogsLoginModule,
@@ -194,10 +213,19 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // Cofre cifrado server-side (macro #11 "Fundação", subtarefa 4): rotas
     // estáticas `cofre/segredos*` — registradas ANTES do CrudModule para
     // vencer o padrão `:slug/:resource` (o CRUD genérico ainda existe para as
-    // 15 entidades; o resource `cofre` é vetado na extensão de escopo do
-    // marketingglobal). O guard BASE de rate-limit já cobre o prefixo `cofre`.
+    // demais entidades; os resources `cofre` e `api_keys` são vetados na
+    // extensão de escopo do marketingglobal). O guard BASE de rate-limit já
+    // cobre o prefixo `cofre`.
     // Não importa CrudModule: PROJECT_DB_FACTORY chega via @Global.
     CofreModule,
+    // API key de serviço para agentes (macro #11, posição 12/14, subtarefa 1
+    // — UC-10/REQ-NF-007): rotas estáticas `apikeys*` registradas ANTES do
+    // CrudModule (mesma regra de `cofre`); o resource `api_keys` é vetado na
+    // extensão de escopo do marketingglobal — esta é a única superfície de
+    // gestão (criação/rotação admin|gerente, revogação admin; token exibido
+    // uma única vez; tudo em audit_log). Importa CofreModule (cofre = cópia
+    // cifrada do ponteiro `apikey/<id>/token`).
+    ApiKeysModule,
     // Object storage S3-compatível com versionamento imutável peca/rev_N
     // (macro #11 "Fundação", subtarefa 5 — REQ-NF-004): rotas `storage/*`
     // registradas ANTES do CrudModule (mesma regra de `cofre`); o guard BASE
