@@ -6,6 +6,7 @@
  * - **um job `tts` por frase** (o CTA é a última frase do roteiro e também
  *   ganha job — é shot do timeline);
  * - **voz vem da config** (`configuracoes.voz_tts_padrao`), nunca do código;
+ *   `modeloOverrides.tts.voz` do brief (override por etapa) vence a config;
  *   o adapter fonon já bloqueia `speed` (§10) e o pipeline nunca envia a
  *   voz do fundador — faceless é política;
  * - o texto enviado ao provedor é a frase EXATA do roteiro — `promptVariado`
@@ -134,6 +135,19 @@ export function vozDaConfiguracao(valor: Record<string, unknown> | null): string
   const bruto = (valor?.voz ?? valor?.voice) as unknown
   if (typeof bruto === "string" && bruto.trim()) return bruto.trim()
   return VOZ_PADRAO_TTS
+}
+
+/**
+ * `briefs.modeloOverrides.tts.voz|voice` — override por etapa (FR-01.2,
+ * subtarefa 7): vence a voz default de /config; ausente → null (config manda).
+ */
+export function vozDoOverrideTts(
+  overrides: Record<string, unknown> | null | undefined,
+): string | null {
+  const tts = (overrides?.tts ?? null) as Record<string, unknown> | null
+  if (!tts || typeof tts !== "object") return null
+  const bruto = (tts.voz ?? tts.voice) as unknown
+  return typeof bruto === "string" && bruto.trim() ? bruto.trim() : null
 }
 
 /** `{F:...}` do mp3 da frase k no executor de mídia. */
@@ -289,7 +303,11 @@ export class PipelineVideoTts {
       throw new FalhaPermanenteError(`tts: formato "${peca.formato}" não é de vídeo`)
     }
     const brief = await repo.obterBrief(peca.briefId)
-    const voz = vozDaConfiguracao(await repo.obterConfiguracao("voz_tts_padrao"))
+    // Voz: override por etapa do brief > `voz_tts_padrao` de /config > constante do
+    // adapter (vozDaConfiguracao). Nunca hardcode direto no job (subtarefa 7).
+    const voz =
+      vozDoOverrideTts(brief?.modeloOverrides ?? null) ??
+      vozDaConfiguracao(await repo.obterConfiguracao("voz_tts_padrao"))
     const linha = await this.resolverLinhaTts(
       projetoId,
       brief?.modeloOverrides ?? null,

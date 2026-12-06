@@ -40,9 +40,11 @@ import { EnfileiradorService } from "../enfileirador.service"
 import { OrquestradorWorker } from "../orquestrador-worker"
 import type { ContextoExecucaoJob, ResultadoHandlerJob } from "../orquestrador-worker"
 import {
+  CHAVE_CONFIG_BRANDKIT,
   CHAVE_META_PIPELINE,
   bytesDoArtefato,
   montarUtmArte,
+  parametrosBrandKit,
   sha256Hex,
   type GravadorArtefato,
   type UtmArte,
@@ -790,8 +792,10 @@ export class PipelineVideo {
     // 3) B-roll §3a via adapter image (1 imagem por frase), com variação
     //    determinística por attempt (FR-02.3). Erro PERMANENTE do provedor de
     //    imagem degrada para slides (Manual §0/§10); transitorio devolve pra
-    //    fila retryar.
+    //    fila retryar. Brand kit de /config entra nos parâmetros (subtarefa 7
+    //    — REQ-F-037); sem brandkit, entrada idêntica à de antes.
     const adapter = ctx.adapter
+    const brandkitParam = parametrosBrandKit(await repo.obterConfiguracao(CHAVE_CONFIG_BRANDKIT))
     let custoBroll = 0
     let nBrollsOk = 0
     for (let i = 0; i < shots.length; i += 1) {
@@ -809,7 +813,10 @@ export class PipelineVideo {
           {
             prompt: promptBroll,
             quantidade: 1,
-            parametros: { size: meta.formato === "short" ? "1024x1536" : "1024x1024" },
+            parametros: {
+              size: meta.formato === "short" ? "1024x1536" : "1024x1024",
+              ...brandkitParam,
+            },
           },
           ctx,
         )
