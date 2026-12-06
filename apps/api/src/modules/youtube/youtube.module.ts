@@ -34,6 +34,7 @@ import { AuthModule } from "../auth/auth.module"
 import { FluxoModule } from "../fluxo/fluxo.module"
 import { StorageModule } from "../storage/storage.module"
 import { RealtimeModule } from "../realtime/realtime.module"
+import { CORE_DB, type CoreDb } from "../../database/database.module"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { YoutubeAutorizaController } from "./youtube-autoriza.controller"
 import { YoutubeCallbackController } from "./youtube-callback.controller"
@@ -50,10 +51,44 @@ import {
   ResolvedorUploaderProjectDb,
   type ResolvedorDeRepositorioUploader,
 } from "./youtube-uploader.repositorio"
+import {
+  ANALYTICS_YT_PROJETOS_LISTEIRO,
+  criarListadorProjetosAnalyticsYouTubePadrao,
+  IngestaoAnalyticsYouTubeService,
+  type ListadorDeProjetosAnalyticsYouTube,
+} from "./analytics/ingestao-analytics-youtube.service"
+import { AnalyticsSyncController } from "./analytics/analytics-sync.controller"
+import {
+  YOUTUBE_ANALYTICS_REPOSITORIO_RESOLVEDOR,
+  criarResolvedorAnalyticsYouTubePadrao,
+  type ResolvedorDeRepositorioAnalyticsYouTube,
+} from "./analytics/analytics.repositorio"
+import { AnalyticsModule } from "../analytics/analytics.module"
 
 @Module({
-  imports: [AuthModule, CofreModule, ContasModule, FluxoModule, StorageModule, RealtimeModule],
-  controllers: [YoutubeAutorizaController, YoutubeCallbackController, YoutubePublicaController],
+  imports: [
+    AuthModule,
+    CofreModule,
+    ContasModule,
+    FluxoModule,
+    StorageModule,
+    RealtimeModule,
+    // St5 (ingestão YT Analytics): o worker consome o `AnalyticsService`
+    // exportado pelo AnalyticsModule (ingestão `fonte=youtube` via contrato
+    // t9 — mesma instância do módulo analytics; Nest deduplica).
+    AnalyticsModule,
+  ],
+  controllers: [
+    YoutubeAutorizaController,
+    YoutubeCallbackController,
+    YoutubePublicaController,
+    // St5: POST /api/analytics/sincronizar — "sincronizar agora" (admin).
+    // 2 segmentos estáticos sob `analytics`; o AnalyticsModule já é
+    // registrado no app.module ANTES do HelpDeskModule, então a estática
+    // vence o catch-all `:slug/:resource` (mesma regra das demais rotas
+    // analytics/*; ordem pinada no spec da st1).
+    AnalyticsSyncController,
+  ],
   providers: [
     YoutubeOAuthService,
     { provide: YOUTUBE_TRANSPORTE, useClass: HttpTransporteYouTube },
@@ -70,6 +105,23 @@ import {
       inject: [PROJECT_DB_FACTORY],
       useFactory: (factory: ProjectDbFactory): ResolvedorDeRepositorioUploader =>
         new ResolvedorUploaderProjectDb(factory),
+    },
+    // St5 (ingestão de métricas YT Analytics — REQ-F-029): worker periódico
+    // (onModuleInit liga o setInterval(.unref()), cadência via env
+    // YOUTUBE_ANALYTICS_INTERVALO_MS, default 6h) + repositório de leitura
+    // por projeto + listador de projetos pelo slug no core.
+    IngestaoAnalyticsYouTubeService,
+    {
+      provide: YOUTUBE_ANALYTICS_REPOSITORIO_RESOLVEDOR,
+      inject: [PROJECT_DB_FACTORY],
+      useFactory: (factory: ProjectDbFactory): ResolvedorDeRepositorioAnalyticsYouTube =>
+        criarResolvedorAnalyticsYouTubePadrao(factory),
+    },
+    {
+      provide: ANALYTICS_YT_PROJETOS_LISTEIRO,
+      inject: [CORE_DB],
+      useFactory: (coreDb: CoreDb): ListadorDeProjetosAnalyticsYouTube =>
+        criarListadorProjetosAnalyticsYouTubePadrao(coreDb),
     },
   ],
   exports: [YoutubeOAuthService, YOUTUBE_TRANSPORTE, UploaderService, YOUTUBE_UPLOAD_TRANSPORTE],

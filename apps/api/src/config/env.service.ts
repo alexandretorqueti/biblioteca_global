@@ -528,6 +528,21 @@ export class EnvService {
     return value
   }
 
+  // ── Marketing Global — ingestão de métricas YT Analytics (macro #11, t13 st5) ─
+  // Default literal pela MESMA razão dos anteriores: o worker lê o intervalo
+  // no boot (onModuleInit → setInterval). Cadência canônica do escopo: 6h.
+
+  /** Intervalo do tick da ingestão de métricas do YouTube Analytics (ms). */
+  get youtubeAnalyticsIntervaloMs(): number {
+    const value = Number(
+      this.config.get<string>("YOUTUBE_ANALYTICS_INTERVALO_MS") ?? "21600000",
+    )
+    if (!Number.isInteger(value) || value < 1000) {
+      throw new Error("YOUTUBE_ANALYTICS_INTERVALO_MS deve ser um inteiro ≥ 1000 ms")
+    }
+    return value
+  }
+
   // ── Marketing Global — OAuth YouTube (macro #11, posição 13/14) ────────
   // RF-22 (sem hardcode): getters `required()` lidos POR CHAMADA pelo módulo
   // `youtube` — a falta nomeia a variável e derruba só o fluxo OAuth, nunca
