@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -128,7 +129,7 @@ afterAll(() => {
   if (harness) rmSync(harness.root, { recursive: true, force: true })
 })
 
-type Seed = 'absent' | 'empty' | 'healthy' | 'root-ok-motor-dirty' | 'root-stale-newworkspace' | 'root-link-ok'
+type Seed = 'absent' | 'empty' | 'healthy' | 'root-ok-motor-dirty' | 'root-stale-newworkspace' | 'root-link-ok' | 'root-stale-newdep' | 'root-lock-fingerprint-ok'
 
 /** Prepara um workspace novo (com o estado pedido nos node_modules) e zera o log do stub. */
 function makeWorkspace(name: string, seed: Seed): string {
@@ -171,6 +172,24 @@ function makeWorkspace(name: string, seed: Seed): string {
       if (seed === 'root-link-ok') {
         mkdirSync(join(nm, '@biblioteca-global'), { recursive: true })
         symlinkSync(join(work, 'packages', 'storage'), join(nm, '@biblioteca-global', 'storage'))
+      }
+    }
+    if (seed === 'root-stale-newdep' || seed === 'root-lock-fingerprint-ok') {
+      // Cenário real do batch deploy-4db941e7 (2026-12-06, macro-marketingglobal-12):
+      // a branch adicionou uma dependência de REGISTRY (@nestjs/swagger), não
+      // um workspace. Marcador npm + links presentes, mas o node_modules do
+      // host não corresponde ao package-lock.json do checkout → crash loop
+      // MODULE_NOT_FOUND. O fingerprint (.deploy-lock.sha256) detecta a
+      // divergência; 'root-lock-fingerprint-ok' é o controle correspondente.
+      writeFileSync(join(nm, '.package-lock.json'), '{}\n')
+      writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+      mkdirSync(join(work, MOTOR_REL), { recursive: true })
+      writeFileSync(join(work, MOTOR_REL, '.package-lock.json'), '{}\n')
+      const lock = join(work, 'package-lock.json')
+      writeFileSync(lock, JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/@nestjs/swagger': { version: '11.4.8' } } }, null, 2) + '\n')
+      if (seed === 'root-lock-fingerprint-ok') {
+        const sha = createHash('sha256').update(readFileSync(lock)).digest('hex')
+        writeFileSync(join(nm, '.deploy-lock.sha256'), sha + '\n')
       }
     }
   }
@@ -329,6 +348,38 @@ describe.skipIf(!hasShellTools)('materialize_host_node_modules (deploy-blue-gree
     expect(result.code).toBe(0)
     expect(result.stdout).toContain('node_modules do host ja presente (node_modules:')
     expect(result.stderr).not.toContain('sem link(s) de workspace')
+    expect(existsSync(join(work, 'node_modules', 'sentinela.json'))).toBe(true)
+    expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(false)
+    expect(stubCalls()).not.toContain('docker cp')
+  })
+
+  it('regressao deploy-4db941e7: dependencia nova no lock sem fingerprint correspondente → materializa a raiz', async () => {
+    const work = makeWorkspace('raiz-lock-divergente', 'root-stale-newdep')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    expect(result.stderr).toContain('node_modules nao corresponde ao package-lock.json atual')
+    expect(result.stdout).not.toContain('node_modules do host ja presente (node_modules:')
+    expect(result.stdout).toContain('node_modules do host materializado a partir da imagem blue (node_modules)')
+    expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(true)
+    // Fingerprint gravado após materializar, correspondente ao lock do checkout.
+    const fp = readFileSync(join(work, 'node_modules', '.deploy-lock.sha256'), 'utf8').trim()
+    const sha = createHash('sha256').update(readFileSync(join(work, 'package-lock.json'))).digest('hex')
+    expect(fp).toBe(sha)
+    // motor-v3 (sem lock próprio no cenário) segue saudável → preservado.
+    expect(result.stdout).toContain(`node_modules do host ja presente (${MOTOR_REL}: 1 itens); preservando`)
+    const cpLines = stubCalls().split('\n').filter(line => line.includes('docker cp'))
+    expect(cpLines).toHaveLength(1)
+    expect(cpLines[0]).toContain(':/app/node_modules/.')
+  })
+
+  it('lock no checkout + fingerprint correspondente → preserva a raiz', async () => {
+    const work = makeWorkspace('raiz-lock-correspondente', 'root-lock-fingerprint-ok')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    expect(result.stdout).toContain('node_modules do host ja presente (node_modules:')
+    expect(result.stderr).not.toContain('nao corresponde ao package-lock.json atual')
     expect(existsSync(join(work, 'node_modules', 'sentinela.json'))).toBe(true)
     expect(existsSync(join(work, 'node_modules', 'marker.txt'))).toBe(false)
     expect(stubCalls()).not.toContain('docker cp')

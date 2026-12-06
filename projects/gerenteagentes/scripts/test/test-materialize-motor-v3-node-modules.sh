@@ -40,6 +40,7 @@ run_case() {
   mkdir -p "$fake_src/amqplib/lib"
   echo "module.exports = {}" > "$fake_src/amqplib/lib/connection.js"
   echo "pkg" > "$fake_src/amqplib/package.json"
+  echo "{}" > "$fake_src/.package-lock.json"
   mdir="$work/projects/gerenteagentes/motor-v3/node_modules"
 
   case "$modo" in
@@ -48,6 +49,20 @@ run_case() {
     healthy)
       mkdir -p "$mdir/pacote-sadio"
       echo "sentinela" > "$mdir/pacote-sadio/arquivo.js"
+      # O critério de preservação exige o marcador npm (desde 83092a9a);
+      # sem ele o caso "saudável" era materializado e o teste falhava.
+      echo "{}" > "$mdir/.package-lock.json"
+      ;;
+    healthy-lock-matching|healthy-lock-stale|healthy-lock-nofp)
+      mkdir -p "$mdir/pacote-sadio"
+      echo "sentinela" > "$mdir/pacote-sadio/arquivo.js"
+      echo "{}" > "$mdir/.package-lock.json"
+      echo '{"lockfileVersion":3,"packages":{}}' > "$work/projects/gerenteagentes/motor-v3/package-lock.json"
+      if [ "$modo" = "healthy-lock-matching" ]; then
+        sha256sum "$work/projects/gerenteagentes/motor-v3/package-lock.json" | cut -d' ' -f1 > "$mdir/.deploy-lock.sha256"
+      elif [ "$modo" = "healthy-lock-stale" ]; then
+        echo "0000000000000000000000000000000000000000000000000000000000000000" > "$mdir/.deploy-lock.sha256"
+      fi
       ;;
   esac
 
@@ -100,9 +115,36 @@ echo "Caso 3 (motor-v3 node_modules saudável):"
 if grep -q "docker cp" "$work/docker.log" 2>/dev/null; then rc=1; else rc=0; fi
 check "NÃO executou docker cp" $rc
 [ "$(cat "$work/projects/gerenteagentes/motor-v3/node_modules/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "conteúdo original preservado" $?
-printf '%s\n' "$out" | grep -qF "[deploy-blue-green] motor-v3 node_modules do host ja presente (1 itens); preservando"; check "log de preservação com contagem de itens" $?
+printf '%s\n' "$out" | grep -qF "[deploy-blue-green] motor-v3 node_modules do host ja presente (2 itens); preservando"; check "log de preservação com contagem de itens" $?
 if printf '%s\n' "$out" | grep -q "EXEC_ERROR"; then rc=1; else rc=0; fi
 check "função terminou com sucesso no caso saudável" $rc
+rm -rf "$work"
+
+# --- Caso 4: lock próprio + fingerprint correspondente -> preserva -----------
+work="$(run_case healthy-lock-matching)"
+out="$(cat "$work/out.log")"
+echo "Caso 4 (motor-v3 saudável + fingerprint do lock correspondente):"
+if grep -q "docker cp" "$work/docker.log" 2>/dev/null; then rc=1; else rc=0; fi
+check "NÃO executou docker cp" $rc
+[ "$(cat "$work/projects/gerenteagentes/motor-v3/node_modules/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "conteúdo original preservado" $?
+rm -rf "$work"
+
+# --- Caso 5: fingerprint divergente -> materializa (deploy-4db941e7) ---------
+work="$(run_case healthy-lock-stale)"
+out="$(cat "$work/out.log")"
+echo "Caso 5 (motor-v3 com marcador mas fingerprint divergente do lock):"
+grep -q "docker cp" "$work/docker.log" 2>/dev/null; check "executou docker cp (materializou)" $?
+[ -f "$work/projects/gerenteagentes/motor-v3/node_modules/amqplib/lib/connection.js" ]; check "conteúdo da imagem materializado (amqplib)" $?
+printf '%s\n' "$out" | grep -qF "ALERTA NM: motor-v3 node_modules nao corresponde ao package-lock.json atual"; check "log de fingerprint divergente" $?
+[ "$(cat "$work/projects/gerenteagentes/motor-v3/node_modules/.deploy-lock.sha256" 2>/dev/null)" = "$(sha256sum "$work/projects/gerenteagentes/motor-v3/package-lock.json" | cut -d' ' -f1)" ]; check "fingerprint atualizado após materializar" $?
+rm -rf "$work"
+
+# --- Caso 6: lock próprio + fingerprint ausente -> materializa ---------------
+work="$(run_case healthy-lock-nofp)"
+out="$(cat "$work/out.log")"
+echo "Caso 6 (motor-v3 com marcador mas SEM fingerprint — legado):"
+grep -q "docker cp" "$work/docker.log" 2>/dev/null; check "executou docker cp (materializou)" $?
+[ -f "$work/projects/gerenteagentes/motor-v3/node_modules/.deploy-lock.sha256" ]; check "fingerprint gravado após materializar" $?
 rm -rf "$work"
 
 echo "Resultado: $pass ok, $fail falhas"

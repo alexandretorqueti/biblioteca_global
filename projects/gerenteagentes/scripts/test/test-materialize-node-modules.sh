@@ -84,6 +84,21 @@ run_case() {
       echo "{}" > "$work/node_modules/.package-lock.json"
       echo "{}" > "$work/$MOTOR_REL/.package-lock.json"
       ;;
+    healthy-lock-matching|healthy-lock-stale|healthy-lock-nofp)
+      # Regressão deploy-4db941e7 (2026-12-06): raiz com marcador npm mas
+      # dependência nova no package-lock do checkout (@nestjs/swagger).
+      mkdir -p "$work/node_modules/pacote-sadio" "$work/$MOTOR_REL/pacote-sadio"
+      echo "sentinela" > "$work/node_modules/pacote-sadio/arquivo.js"
+      echo "sentinela" > "$work/$MOTOR_REL/pacote-sadio/arquivo.js"
+      echo "{}" > "$work/node_modules/.package-lock.json"
+      echo "{}" > "$work/$MOTOR_REL/.package-lock.json"
+      echo '{"lockfileVersion":3,"packages":{"node_modules/@nestjs/swagger":{}}}' > "$work/package-lock.json"
+      if [ "$modo" = "healthy-lock-matching" ]; then
+        sha256sum "$work/package-lock.json" | cut -d' ' -f1 > "$work/node_modules/.deploy-lock.sha256"
+      elif [ "$modo" = "healthy-lock-stale" ]; then
+        echo "0000000000000000000000000000000000000000000000000000000000000000" > "$work/node_modules/.deploy-lock.sha256"
+      fi
+      ;;
     root-ok-motor-dirty)
       # Cenário real do batch 651691b3: raiz restaurada e saudável; workspace
       # com restos de build (sem .package-lock.json, sem pacotes).
@@ -239,6 +254,39 @@ chattr -R -i "$work" 2>/dev/null; chmod -R u+rwX "$work" 2>/dev/null; rm -rf "$w
 else
   echo "Caso 5/6: ambiente sem suporte a destino inamovivel (root sem chattr) — resíduos pulados"
 fi
+
+# --- Caso 7: raiz saudável + fingerprint do lock correspondente -> preserva --
+work="$(run_case healthy-lock-matching)"
+out="$(cat "$work/out.log")"
+echo "Caso 7 (raiz saudável + fingerprint correspondente ao package-lock):"
+if grep -q "docker cp" "$work/docker.log" 2>/dev/null; then rc=1; else rc=0; fi
+check "NÃO executou docker cp" $rc
+[ "$(cat "$work/node_modules/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "conteúdo da raiz preservado" $?
+printf '%s\n' "$out" | grep -qF "node_modules do host ja presente (node_modules:"; check "log de preservação da raiz" $?
+rm -rf "$work"
+
+# --- Caso 8: fingerprint divergente -> materializa a raiz (deploy-4db941e7) --
+work="$(run_case healthy-lock-stale)"
+out="$(cat "$work/out.log")"
+echo "Caso 8 (raiz com marcador npm mas fingerprint divergente do lock):"
+[ "$(cp_count "$work/docker.log")" -eq 1 ]; check "docker cp executado APENAS para a raiz" $?
+grep -q "docker cp .*:/app/node_modules/." "$work/docker.log" 2>/dev/null; check "cp mirou a raiz" $?
+[ -f "$work/node_modules/drizzle-kit/bin/drizzle-kit" ]; check "conteúdo da imagem materializado na raiz" $?
+printf '%s\n' "$out" | grep -qF "ALERTA NM: node_modules nao corresponde ao package-lock.json atual"; check "log de fingerprint divergente" $?
+[ "$(cat "$work/node_modules/.deploy-lock.sha256" 2>/dev/null)" = "$(sha256sum "$work/package-lock.json" | cut -d' ' -f1)" ]; check "fingerprint da raiz atualizado após materializar" $?
+[ "$(cat "$work/$MOTOR_REL/pacote-sadio/arquivo.js" 2>/dev/null)" = "sentinela" ]; check "workspace sem lock próprio preservado" $?
+if printf '%s\n' "$out" | grep -q "EXEC_ERROR"; then rc=1; else rc=0; fi
+check "função terminou com sucesso" $rc
+rm -rf "$work"
+
+# --- Caso 9: lock presente + fingerprint ausente (legado) -> materializa -----
+work="$(run_case healthy-lock-nofp)"
+out="$(cat "$work/out.log")"
+echo "Caso 9 (raiz com marcador npm, lock no checkout, SEM fingerprint):"
+[ "$(cp_count "$work/docker.log")" -eq 1 ]; check "docker cp executado APENAS para a raiz" $?
+[ -f "$work/node_modules/.deploy-lock.sha256" ]; check "fingerprint gravado após materializar" $?
+[ "$(cat "$work/node_modules/.deploy-lock.sha256" 2>/dev/null)" = "$(sha256sum "$work/package-lock.json" | cut -d' ' -f1)" ]; check "fingerprint corresponde ao lock do checkout" $?
+rm -rf "$work"
 
 echo "Resultado: $pass ok, $fail falhas"
 if [ "$fail" -eq 0 ]; then echo "PASSOU"; else echo "FALHOU" >&2; exit 1; fi

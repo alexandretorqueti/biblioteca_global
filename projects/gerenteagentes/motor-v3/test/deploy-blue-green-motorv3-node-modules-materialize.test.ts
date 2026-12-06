@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -106,7 +107,7 @@ afterAll(() => {
 })
 
 /** Prepara workspace novo (repositório fake) com o estado pedido no node_modules do motor-v3. */
-function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy' | 'residue-no-marker' | 'foreign-residue'): string {
+function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy' | 'residue-no-marker' | 'foreign-residue' | 'lock-stale' | 'lock-fingerprint-ok'): string {
   const h = H()
   writeFileSync(h.log, '')
   const work = join(h.root, name)
@@ -118,6 +119,19 @@ function makeWorkspace(name: string, seed: 'absent' | 'empty' | 'healthy' | 'res
       // Saudável = instalado pelo npm de verdade: marcador .package-lock.json presente.
       writeFileSync(join(nm, '.package-lock.json'), '{"name":"motor-v3"}\n')
       writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+    }
+    if (seed === 'lock-stale' || seed === 'lock-fingerprint-ok') {
+      // Regressão deploy-4db941e7 (2026-12-06): marcador npm presente, mas o
+      // package-lock.json do checkout mudou (dependência nova) e o
+      // node_modules preservado não a contém. O fingerprint detecta.
+      writeFileSync(join(nm, '.package-lock.json'), '{"name":"motor-v3"}\n')
+      writeFileSync(join(nm, 'sentinela.json'), '{"importantee":"nao sobrescrever"}\n')
+      const lock = join(work, 'projects', 'gerenteagentes', 'motor-v3', 'package-lock.json')
+      writeFileSync(lock, '{"name":"motor-v3","lockfileVersion":3,"packages":{"node_modules/amqplib":{"version":"0.10.9"}}}\n')
+      if (seed === 'lock-fingerprint-ok') {
+        const sha = createHash('sha256').update(readFileSync(lock)).digest('hex')
+        writeFileSync(join(nm, '.deploy-lock.sha256'), sha + '\n')
+      }
     }
     if (seed === 'residue-no-marker') {
       // Regressão 651691b3: restos de build sem nenhum pacote nem marcador.
@@ -221,6 +235,32 @@ describe.skipIf(!hasShellTools)('materialize_motor_v3_node_modules (deploy-blue-
     expect(existsSync(join(work, MOTOR_NM_TARGET, 'marker.txt'))).toBe(false)
     expect(stubCalls()).not.toContain('docker cp')
     expect(stubCalls()).not.toContain('docker create')
+  })
+
+  it('regressao deploy-4db941e7: marcador npm presente mas lock do checkout sem fingerprint correspondente → materializa', async () => {
+    const work = makeWorkspace('lock-divergente', 'lock-stale')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    expect(result.stderr).toContain('motor-v3 node_modules nao corresponde ao package-lock.json atual')
+    expect(result.stdout).toContain('motor-v3 node_modules do host materializado a partir da imagem blue')
+    expect(existsSync(join(work, MOTOR_NM_TARGET, 'amqplib', 'package.json'))).toBe(true)
+    const fp = readFileSync(join(work, MOTOR_NM_TARGET, '.deploy-lock.sha256'), 'utf8').trim()
+    const sha = createHash('sha256').update(readFileSync(join(work, 'projects', 'gerenteagentes', 'motor-v3', 'package-lock.json'))).digest('hex')
+    expect(fp).toBe(sha)
+    expect(stubCalls()).toMatch(/docker cp /)
+  })
+
+  it('lock do checkout com fingerprint correspondente → preserva sem invocar docker', async () => {
+    const work = makeWorkspace('lock-correspondente', 'lock-fingerprint-ok')
+    const result = await runMaterialize(work)
+
+    expect(result.code).toBe(0)
+    expect(result.stdout).toContain('motor-v3 node_modules do host ja presente')
+    expect(result.stdout).toContain('preservando')
+    expect(result.stderr).not.toContain('nao corresponde ao package-lock.json atual')
+    expect(existsSync(join(work, MOTOR_NM_TARGET, 'sentinela.json'))).toBe(true)
+    expect(stubCalls()).not.toContain('docker cp')
   })
 
   it('cenario 4 (regressao 651691b3): restos de build SEM marcador npm → materializa', async () => {

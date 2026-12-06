@@ -157,6 +157,14 @@ materialize_host_node_modules() {
       return 0
     fi
     echo "[deploy-blue-green] node_modules do host materializado a partir da imagem $target ($rel)"
+    # Fingerprint do package-lock que esta node_modules corresponde (incidente
+    # deploy-4db941e7, 2026-12-06): sem ele, o próximo deploy não tem como
+    # saber se o diretório preservado ainda casa com o checkout atual.
+    local lock_fp
+    lock_fp="$(dirname "$rel")/package-lock.json"
+    if [ -f "$lock_fp" ]; then
+      sha256sum "$lock_fp" 2>/dev/null | cut -d' ' -f1 > "$rel/.deploy-lock.sha256" 2>/dev/null || true
+    fi
     if [ ! -f "$rel/.package-lock.json" ]; then
       echo "[deploy-blue-green] ALERTA NM: $rel materializado SEM marcador .package-lock.json" >&2
     fi
@@ -201,7 +209,25 @@ materialize_host_node_modules() {
       # também que todo workspace do package.json está linkado; se faltar algum,
       # materializa a raiz a partir da imagem (que foi construída do mesmo commit).
       preserve=1
-      if [ "$rel" = "node_modules" ] && [ -f package.json ]; then
+      # Regressão batch deploy-4db941e7 (2026-12-06, macro-marketingglobal-12):
+      # o marcador .package-lock.json + links de workspace provam que o
+      # node_modules veio de um npm install, mas NÃO que ele contém as
+      # dependências do package-lock.json ATUAL. A subtarefa 3 adicionou
+      # '@nestjs/swagger' (deps de registry, não workspace); a raiz foi
+      # preservada sem o pacote e a API nova entrou em crash loop com
+      # MODULE_NOT_FOUND. Agora compara o sha256 do package-lock.json do
+      # checkout com o fingerprint gravado na materialização; divergente ou
+      # ausente (node_modules anterior a este mecanismo) -> materializa.
+      local lock_cur lock_rec
+      lock_cur="$(dirname "$rel")/package-lock.json"
+      if [ -f "$lock_cur" ]; then
+        lock_rec="$(cat "$rel/.deploy-lock.sha256" 2>/dev/null || true)"
+        if [ "$(sha256sum "$lock_cur" 2>/dev/null | cut -d' ' -f1)" != "$lock_rec" ]; then
+          echo "[deploy-blue-green] ALERTA NM: $rel nao corresponde ao package-lock.json atual (fingerprint ausente/divergente); materializando a partir da imagem $target" >&2
+          preserve=0
+        fi
+      fi
+      if [ "$preserve" = "1" ] && [ "$rel" = "node_modules" ] && [ -f package.json ]; then
         missing_ws=""
         for ws_pat in $(grep -o '"[^"]*/\*"' package.json 2>/dev/null | tr -d '"' || true); do
           case "$ws_pat" in */*) ;; *) continue ;; esac
@@ -245,7 +271,22 @@ materialize_motor_v3_node_modules() {
   # a resíduos de outro dono como os que abortaram este lote.
   local image="$1" target="$2" n old staged rc
   local dir="projects/gerenteagentes/motor-v3/node_modules"
+  # Mesmo critério de fingerprint da raiz (incidente deploy-4db941e7): o
+  # motor-v3 tem package-lock próprio; marcador npm sozinho não prova que o
+  # diretório casa com o lock do checkout atual.
+  local lock_cur lock_rec preserve=0
   if [ -f "$dir/.package-lock.json" ]; then
+    preserve=1
+    lock_cur="projects/gerenteagentes/motor-v3/package-lock.json"
+    if [ -f "$lock_cur" ]; then
+      lock_rec="$(cat "$dir/.deploy-lock.sha256" 2>/dev/null || true)"
+      if [ "$(sha256sum "$lock_cur" 2>/dev/null | cut -d' ' -f1)" != "$lock_rec" ]; then
+        echo "[deploy-blue-green] ALERTA NM: motor-v3 node_modules nao corresponde ao package-lock.json atual (fingerprint ausente/divergente); materializando a partir da imagem $target" >&2
+        preserve=0
+      fi
+    fi
+  fi
+  if [ "$preserve" = "1" ]; then
     n=$(find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
     echo "[deploy-blue-green] motor-v3 node_modules do host ja presente ($n itens); preservando"
     return 0
@@ -282,6 +323,9 @@ materialize_motor_v3_node_modules() {
     return 1
   fi
   echo "[deploy-blue-green] motor-v3 node_modules do host materializado a partir da imagem $target"
+  if [ -f "projects/gerenteagentes/motor-v3/package-lock.json" ]; then
+    sha256sum "projects/gerenteagentes/motor-v3/package-lock.json" 2>/dev/null | cut -d' ' -f1 > "$dir/.deploy-lock.sha256" 2>/dev/null || true
+  fi
   if [ ! -f "$dir/.package-lock.json" ]; then
     echo "[deploy-blue-green] ALERTA: motor-v3 materializado SEM marcador .package-lock.json" >&2
   fi
