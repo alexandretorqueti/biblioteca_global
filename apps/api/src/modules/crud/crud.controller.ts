@@ -25,9 +25,18 @@ import {
   Req,
   UseGuards,
 } from "@nestjs/common"
+import {
+  ApiBody,
+  ApiOperation,
+  ApiParam,
+  ApiQuery,
+  ApiSecurity,
+  ApiTags,
+} from "@nestjs/swagger"
 import type { ProjetoResumo } from "@biblioteca-global/shared"
 import type { RequisicaoComEscopoOrganizacao } from "../../../../../projects/gestao-de-tarefas-global/src/tenancy/tipos"
 import { CurrentProject } from "../../common/decorators/current.decorator"
+import { SCHEME_JWT } from "../../openapi"
 import { Roles } from "../../common/decorators/roles.decorator"
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../common/guards/project-scope.guard"
@@ -39,6 +48,8 @@ import {
   VIRTUAL_RESOURCE_OPENCLAW_AGENTES,
 } from "./crud.service"
 
+@ApiTags("CRUD genérico (config por projeto)")
+@ApiSecurity(SCHEME_JWT)
 @Controller()
 @UseGuards(JwtAuthGuard, ProjectScopeGuard, EscopoOrganizacaoPorSlugGuard)
 export class CrudController {
@@ -53,6 +64,19 @@ export class CrudController {
    * enviada pelo front (entity-client/ProjectContext), aplicada no service.
    * `orderBy` é opcional: formato "campo:asc,campo:desc" (validado no service).
    */
+  @ApiOperation({
+    summary: "Listar registros de um resource do projeto",
+    description:
+      "Paginação (`page`, `pageSize`), busca textual (`search`), ordenação " +
+      "(`orderBy` = \"campo:asc,campo:desc\") e filtros por coluna: demais chaves " +
+      "da query são validadas no service contra a tabela do schema do projeto.",
+  })
+  @ApiParam({ name: "slug", description: "Slug do projeto (ex.: marketingglobal)." })
+  @ApiParam({ name: "resource", description: "Resource do schema do projeto (ex.: briefs, jobs, pecas)." })
+  @ApiQuery({ name: "page", required: false, schema: { type: "integer" } })
+  @ApiQuery({ name: "pageSize", required: false, schema: { type: "integer" } })
+  @ApiQuery({ name: "search", required: false, schema: { type: "string" } })
+  @ApiQuery({ name: "orderBy", required: false, schema: { type: "string" } })
   @Get(":slug/:resource")
   listar(
     @CurrentProject() projeto: ProjetoResumo,
@@ -108,6 +132,10 @@ export class CrudController {
     return this.service.listar(projeto, resource, params, req.escopoOrganizacao)
   }
 
+  @ApiOperation({ summary: "Obter um registro por id" })
+  @ApiParam({ name: "slug", description: "Slug do projeto." })
+  @ApiParam({ name: "resource", description: "Resource do schema do projeto." })
+  @ApiParam({ name: "id", schema: { type: "integer" } })
   @Get(":slug/:resource/:id")
   detalhar(
     @CurrentProject() projeto: ProjetoResumo,
@@ -133,6 +161,15 @@ export class CrudController {
    * Sem extensão, o service mantém exatamente a regra padrão
    * (admin/gerente/operador).
    */
+  @ApiOperation({
+    summary: "Criar registro",
+    description:
+      "Payload conforme o schema do resource (validado no service). Regra de " +
+      "perfil aplicada no CrudService (extensões de escopo podem liberar criação).",
+  })
+  @ApiParam({ name: "slug", description: "Slug do projeto." })
+  @ApiParam({ name: "resource", description: "Resource do schema do projeto." })
+  @ApiBody({ schema: { type: "object", additionalProperties: true } })
   @Post(":slug/:resource")
   criar(
     @CurrentProject() projeto: ProjetoResumo,
@@ -153,6 +190,11 @@ export class CrudController {
     return this.service.criar(projeto, resource, corpo, req.escopoOrganizacao)
   }
 
+  @ApiOperation({ summary: "Atualizar registro (perfis admin/gerente/operador)" })
+  @ApiParam({ name: "slug", description: "Slug do projeto." })
+  @ApiParam({ name: "resource", description: "Resource do schema do projeto." })
+  @ApiParam({ name: "id", schema: { type: "integer" } })
+  @ApiBody({ schema: { type: "object", additionalProperties: true } })
   @Put(":slug/:resource/:id")
   @UseGuards(RolesGuard)
   @Roles("admin", "gerente", "operador")
@@ -173,6 +215,10 @@ export class CrudController {
     return this.service.atualizar(projeto, resource, Number(idRaw), corpo, req.escopoOrganizacao)
   }
 
+  @ApiOperation({ summary: "Remover registro (perfis admin/gerente/operador)" })
+  @ApiParam({ name: "slug", description: "Slug do projeto." })
+  @ApiParam({ name: "resource", description: "Resource do schema do projeto." })
+  @ApiParam({ name: "id", schema: { type: "integer" } })
   @Delete(":slug/:resource/:id")
   @UseGuards(RolesGuard)
   @Roles("admin", "gerente", "operador")
