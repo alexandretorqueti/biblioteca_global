@@ -66,6 +66,7 @@ import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
+import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 
 // Config
@@ -618,7 +619,9 @@ async function start() {
              ON DUPLICATE KEY UPDATE runtime_session_id=VALUES(runtime_session_id), model=VALUES(model),
                agent_id=VALUES(agent_id), status='active', opened_at=NOW(), last_activity_at=NOW(),
                closed_at=NULL, close_reason=NULL`,
-            [metadata.subtaskId, session.agentId, input.model ?? 'console-default', session.sessionKey, session.sessionId],
+            // task-p2-1885: nome de modelo normalizado para a forma canônica
+            // (ver shared/modelNameNormalizer.ts) antes de gravar a coluna.
+            [metadata.subtaskId, session.agentId, normalizeModelNameOr(input.model, 'console-default'), session.sessionKey, session.sessionId],
           )
           await developmentRepository.registerDevelopmentLease({
             executionId: metadata.executionId,
@@ -626,8 +629,9 @@ async function start() {
             subtaskId: metadata.subtaskId,
             ttlMs: Number(process.env.MOTOR_DEVELOPMENT_LEASE_TTL_MS || 120000),
             // task-p2-1116: modelo da sessão DEV recém-criada (mesma fonte do
-            // INSERT de motor_agent_sessions acima).
-            model: input.model ?? 'console-default',
+            // INSERT de motor_agent_sessions acima). task-p2-1885: normalizado
+            // junto com a coluna model para manter lease e sessão consistentes.
+            model: normalizeModelNameOr(input.model, 'console-default'),
           })
           await connection.query(
             `UPDATE tarefa_contextos_execucao SET estado='closed', closed_at=NOW(), updated_at=NOW()
@@ -677,7 +681,9 @@ async function start() {
              ON DUPLICATE KEY UPDATE runtime_session_id=VALUES(runtime_session_id), model=VALUES(model),
                agent_id=VALUES(agent_id), status='active', purpose='baseline_fix', opened_at=NOW(), last_activity_at=NOW(),
                closed_at=NULL, close_reason=NULL`,
-            [metadata.subtaskId, session.agentId, input.model ?? 'console-default', session.sessionKey, session.sessionId],
+            // task-p2-1885: nome de modelo normalizado para a forma canônica
+            // (ver shared/modelNameNormalizer.ts) antes de gravar a coluna.
+            [metadata.subtaskId, session.agentId, normalizeModelNameOr(input.model, 'console-default'), session.sessionKey, session.sessionId],
           )
           await connection.query(
             `UPDATE tarefa_contextos_execucao SET estado='closed', closed_at=NOW(), updated_at=NOW()

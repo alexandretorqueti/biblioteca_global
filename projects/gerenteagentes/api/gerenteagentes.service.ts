@@ -99,6 +99,7 @@ import {
   type IntervaloDuracao,
 } from './tarefa-duracoes';
 import { calcularEstatisticasModelo } from './relatorios-medias-modelos';
+import { normalizeModelName } from './model-name-normalizer';
 
 const DEFAULT_SESSION_PAGE_SIZE = 50;
 const MAX_SESSION_PAGE_SIZE = 500;
@@ -1900,17 +1901,46 @@ export class GerenteAgentesService {
   }
 
   /**
-   * Relatório Médias Modelos (tarefa 1100): estatísticas de duração por modelo
-   * a partir de subtarefas 'verified', associadas à sessão de desenvolvimento
-   * que as concluiu. A média exclui outliers (> 2x a média simples); a flag e o
-   * maior desvio informam as execuções excluídas. O cálculo estatístico vive em
-   * função pura (`relatorios-medias-modelos.ts`) com teste unitário próprio.
+   * Relatório Médias Modelos (tarefa 1100; duração via sessões + agregação
+   * canônica reescritas na tarefa 1885, subtarefa 2, 2026-12-06): estatísticas
+   * de duração por modelo a partir de subtarefas 'verified' (qualquer status
+   * de timestamps — o gate de duracao_segundos/iniciada_em foi removido porque
+   * o motor parou de gravar subtarefas.iniciada_em em ~2026-10-05 e
+   * duracao_segundos nunca foi gravado), associadas à sessão de desenvolvimento
+   * que as concluiu.
+   *
+   * Fontes de duração (em ordem de prioridade):
+   *   1. PRIMÁRIA: `closed_at - opened_at` da sessão de desenvolvimento
+   *      escolhida. Seleção (inalterada): com mais de uma sessão da
+   *      subtarefa, a fechada mais recente anterior/equivalente à
+   *      finalização da subtarefa; sem essa sessão, a fechada mais recente;
+   *      a última opção é a própria primeira linha. Sessão ativa (sem
+   *      closed_at) nunca fornece duração — não contribui.
+   *   2. FALLBACK: timestamps da própria subtarefa
+   *      (COALESCE duracao_segundos, finalizada_em - iniciada_em), usados só
+   *      quando a sessão não fornece duração válida (0/ausente/negativa).
+   *
+   * O JOIN exige `s.purpose = 'development'`, logo sessões 'baseline_fix' já
+   * ficam fora do recorte (confirmado; não há outra origem de sessão aqui).
+   *
+   * Agregação: por nome CANÔNICO — `normalizeModelName` (espelho fiel de
+   * motor-v3/src/shared/modelNameNormalizer.ts) aplica-se à leitura, então o
+   * legado fragmentado (aliases com/sem provider, variantes de quantização)
+   * agrega em uma única linha por modelo mesmo antes do backfill histórico
+   * (subtarefa 4 da tarefa 1885).
+   *
+   * A média exclui outliers (> 2x a média simples); a flag e o maior desvio
+   * informam as execuções excluídas. O cálculo estatístico vive em função
+   * pura (`relatorios-medias-modelos.ts`) com teste unitário próprio, e o
+   * shape da resposta { itens: [{modelo, media, temOutlier, maiorDesvio,
+   * totalSubtarefas}] } é o contrato do front (RelatoriosModelosScreen).
    */
   async listarMediasModelos(_projeto: ProjetoResumo) {
     const db = await this.dbDoMotor();
     const [resultado] = await db.execute(sql`
       SELECT s.model AS modelo,
              s.subtarefa_id AS subtarefaId,
+             s.opened_at AS sessaoAbertaEm,
              s.closed_at AS sessaoFechadaEm,
              COALESCE(st.duracao_segundos,
                       TIMESTAMPDIFF(SECOND, st.iniciada_em, st.finalizada_em)) AS duracaoSegundos,
@@ -1919,13 +1949,12 @@ export class GerenteAgentesService {
         JOIN motor_agent_sessions s
           ON s.subtarefa_id = st.id AND s.purpose = 'development'
        WHERE st.status = 'verified'
-         AND (st.duracao_segundos IS NOT NULL
-              OR (st.iniciada_em IS NOT NULL AND st.finalizada_em IS NOT NULL))
        ORDER BY s.subtarefa_id, s.closed_at DESC, s.id DESC
     `);
     const rows = resultado as unknown as Array<{
       modelo: string | null;
       subtarefaId: number;
+      sessaoAbertaEm: string | number | Date | null;
       sessaoFechadaEm: string | number | Date | null;
       duracaoSegundos: number | string | null;
       finalizadaEm: string | number | Date | null;
@@ -1947,7 +1976,7 @@ export class GerenteAgentesService {
     const duracoesPorModelo = new Map<string, number[]>();
     for (const [, candidatas] of porSubtarefa) {
       const primeira = candidatas[0];
-      if (!primeira) continue;
+      if (!primeira || !primeira.modelo) continue;
       const finalizadaEmMs = momento(primeira.finalizadaEm);
       const fechadas = candidatas.filter((c) => c.sessaoFechadaEm != null);
       const anterior = fechadas.find((c) => {
@@ -1955,11 +1984,23 @@ export class GerenteAgentesService {
         return finalizadaEmMs == null || fechadaMs <= finalizadaEmMs;
       });
       const escolhida = anterior ?? fechadas[0] ?? primeira;
-      const duracao = Number(escolhida.duracaoSegundos);
+      // Duração PRIMÁRIA: closed_at - opened_at da sessão escolhida. Sessão
+      // ativa (sem closed_at) não fornece duração — cai no fallback.
+      const abertaMs = momento(escolhida.sessaoAbertaEm);
+      const fechadaMs = momento(escolhida.sessaoFechadaEm);
+      const duracaoSessao =
+        abertaMs != null && fechadaMs != null ? (fechadaMs - abertaMs) / 1000 : NaN;
+      // FALLBACK secundário: timestamps da própria subtarefa (duracao_segundos
+      // ou finalizada_em - iniciada_em via COALESCE no SQL).
+      const duracaoSubtarefa = Number(escolhida.duracaoSegundos);
+      const duracao = Number.isFinite(duracaoSessao) && duracaoSessao > 0
+        ? duracaoSessao
+        : duracaoSubtarefa;
       if (!Number.isFinite(duracao) || duracao <= 0 || !escolhida.modelo) continue;
-      const lista = duracoesPorModelo.get(escolhida.modelo) ?? [];
+      const modelo = normalizeModelName(escolhida.modelo);
+      const lista = duracoesPorModelo.get(modelo) ?? [];
       lista.push(duracao);
-      duracoesPorModelo.set(escolhida.modelo, lista);
+      duracoesPorModelo.set(modelo, lista);
     }
 
     const itens = [...duracoesPorModelo.entries()]

@@ -124,6 +124,28 @@ describe("listarMediasModelos — SQL do relatório (regressão tarefa 1182)", (
     expect(s).toMatch(/st\.status\s*=\s*'verified'/i);
   });
 
+  it("task-p2-1885/2: WHERE exige apenas st.status='verified' — sem gate de timestamps", async () => {
+    // Desde ~2026-10-05 o motor parou de gravar subtarefas.iniciada_em e
+    // duracao_segundos nunca foi gravado; o gate antigo excluía 681/950
+    // subtarefas verified do relatório. A duração primária vem da sessão
+    // (s.opened_at/s.closed_at), então o gate de timestamps foi removido.
+    const { service, execute } = novoServicoComExecute([]);
+
+    await service.listarMediasModelos({} as never);
+
+    const s = textoDaQuery(execute.mock.calls[0]?.[0]).replace(/\s+/g, " ");
+    expect(s).not.toMatch(/duracao_segundos\s+IS\s+NOT\s+NULL/i);
+    expect(s).not.toMatch(/iniciada_em\s+IS\s+NOT\s+NULL/i);
+    expect(s).toMatch(/WHERE\s+st\.status\s*=\s*'verified'/i);
+    // Duração primária exige opened_at na query.
+    expect(s).toMatch(/s\.opened_at\s+AS\s+sessaoAbertaEm/i);
+    // Fallback secundário preservado.
+    expect(s).toMatch(/COALESCE\(st\.duracao_segundos/i);
+    // Recorte de sessões não mudou além do necessário: só development.
+    expect(s).toMatch(/JOIN\s+motor_agent_sessions\s+s\s+ON\s+s\.subtarefa_id\s*=\s*st\.id\s+AND\s+s\.purpose\s*=\s*'development'/i);
+    expect(s).not.toMatch(/baseline_fix/i);
+  });
+
   it("consome as linhas pela chave do alias (modelo) e calcula a média por modelo", async () => {
     // O mock devolve as linhas no formato do MySQL (chave do alias). A linha
     // sem duração válida é ignorada pelo cálculo — média de [100] = 100.
@@ -131,6 +153,7 @@ describe("listarMediasModelos — SQL do relatório (regressão tarefa 1182)", (
       {
         modelo: "openai/gpt-5.6-sol",
         subtarefaId: 10,
+        sessaoAbertaEm: "2026-12-01T09:58:20Z",
         sessaoFechadaEm: "2026-12-01T10:00:00Z",
         duracaoSegundos: 100,
         finalizadaEm: "2026-12-01T10:00:00Z",
@@ -138,6 +161,7 @@ describe("listarMediasModelos — SQL do relatório (regressão tarefa 1182)", (
       {
         modelo: "openai/gpt-5.6-sol",
         subtarefaId: 11,
+        sessaoAbertaEm: null,
         sessaoFechadaEm: "2026-12-01T12:00:00Z",
         duracaoSegundos: null,
         finalizadaEm: "2026-12-01T12:00:00Z",
@@ -147,13 +171,188 @@ describe("listarMediasModelos — SQL do relatório (regressão tarefa 1182)", (
 
     const resultado = await service.listarMediasModelos({} as never);
 
-    // [100] após COALESCE/TIMESTAMPDIFF resolvido no SQL (duracao null fora do
-    // recorte WHERE não chegaria; aqui entra como null e é ignorada no cálculo).
+    // Duração primária da sessão escolhida (100s = closed_at - opened_at);
+    // a segunda linha sem duração válida (sessão sem opened_at e sem
+    // timestamps de subtarefa) é ignorada.
     expect(resultado.itens).toHaveLength(1);
     expect(resultado.itens[0]).toMatchObject({
       modelo: "openai/gpt-5.6-sol",
       media: 100,
       totalSubtarefas: 1,
     });
+  });
+
+  it("caso do incidente: subtarefa verified SEM iniciada_em/duracao_segundos aparece via sessão development", async () => {
+    // Reproduce o cenário de produção documentado na tarefa 1885: o motor
+    // parou de gravar subtarefas.iniciada_em em ~2026-10-05 e duracao_segundos
+    // nunca foi gravado. Antes da correção o gate do WHERE excluía essas
+    // linhas; agora a duração vem de s.opened_at/s.closed_at.
+    const linhas = [
+      {
+        modelo: "qwen4-max",
+        subtarefaId: 42,
+        sessaoAbertaEm: "2026-12-06T12:00:00Z",
+        sessaoFechadaEm: "2026-12-06T12:23:00Z",
+        duracaoSegundos: null,
+        finalizadaEm: "2026-12-06T12:23:00Z",
+      },
+    ];
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never);
+
+    expect(resultado.itens).toHaveLength(1);
+    expect(resultado.itens[0]).toMatchObject({
+      // Canônico: qwen4-max sem provider → alibaba/qwen4-max (subtarefa 1).
+      modelo: "alibaba/qwen4-max",
+      // 23 min = closed_at - opened_at da sessão.
+      media: 23 * 60,
+      totalSubtarefas: 1,
+      temOutlier: false,
+      maiorDesvio: 0,
+    });
+  });
+
+  it("duração primária é a da sessão; timestamps de subtarefa só entram como fallback", async () => {
+    const linhas = [
+      {
+        modelo: "gpt-5.6-luna",
+        subtarefaId: 1,
+        // Sessão: 5 min (300s). Subtarefa: 10 min (600s) — o fallback NÃO deve ser usado.
+        sessaoAbertaEm: "2026-12-06T10:00:00Z",
+        sessaoFechadaEm: "2026-12-06T10:05:00Z",
+        duracaoSegundos: 600,
+        finalizadaEm: "2026-12-06T10:05:00Z",
+      },
+      {
+        modelo: "gpt-5.6-luna",
+        subtarefaId: 2,
+        // Sessão sem closed_at (ativa): não contribui; subtarefa com 120s entra como fallback.
+        sessaoAbertaEm: "2026-12-06T11:00:00Z",
+        sessaoFechadaEm: null,
+        duracaoSegundos: 120,
+        finalizadaEm: "2026-12-06T11:02:00Z",
+      },
+    ];
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never);
+
+    expect(resultado.itens).toHaveLength(1);
+    expect(resultado.itens[0]).toMatchObject({ media: 210, totalSubtarefas: 2 }); // (300 + 120) / 2
+  });
+
+  it("subtarefa sem sessão fechada e sem timestamps de subtarefa não contributes (sem NaN/0 na média)", async () => {
+    const linhas = [
+      {
+        modelo: "alibaba/qwen3.8-flash",
+        subtarefaId: 1,
+        sessaoAbertaEm: "2026-12-06T10:00:00Z",
+        sessaoFechadaEm: null,
+        duracaoSegundos: null,
+        finalizadaEm: "2026-12-06T10:05:00Z",
+      },
+      {
+        modelo: "alibaba/qwen3.8-flash",
+        subtarefaId: 2,
+        sessaoAbertaEm: "2026-12-06T12:00:00Z",
+        sessaoFechadaEm: "2026-12-06T12:10:00Z",
+        duracaoSegundos: null,
+        finalizadaEm: "2026-12-06T12:10:00Z",
+      },
+    ];
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never);
+
+    expect(resultado.itens).toHaveLength(1);
+    expect(resultado.itens[0]).toMatchObject({ media: 600, totalSubtarefas: 1 }); // só a sessão fechada (10 min)
+  });
+
+  it("agrega por nome canônico: aliases fragmentados viram uma linha (defensivo antes do backfill)", async () => {
+    const linhas = [
+      // Mesmo modelo físico gravado com 3 notações diferentes em produção.
+      { modelo: "qwen3.8-flash", subtarefaId: 1, sessaoAbertaEm: "2026-12-06T10:00:00Z", sessaoFechadaEm: "2026-12-06T10:10:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T10:10:00Z" },
+      { modelo: "alibaba/qwen3.8-flash", subtarefaId: 2, sessaoAbertaEm: "2026-12-06T11:00:00Z", sessaoFechadaEm: "2026-12-06T11:20:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T11:20:00Z" },
+      { modelo: "qwen3.8-flash-next:125b-a6b-q8_0", subtarefaId: 3, sessaoAbertaEm: "2026-12-06T13:00:00Z", sessaoFechadaEm: "2026-12-06T13:05:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T13:05:00Z" },
+      { modelo: "qwen3.8-flash-next@q8_0", subtarefaId: 4, sessaoAbertaEm: "2026-12-06T14:00:00Z", sessaoFechadaEm: "2026-12-06T14:15:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T14:15:00Z" },
+    ];
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never);
+
+    expect(resultado.itens.map((i) => i.modelo).sort()).toEqual([
+      "alibaba/qwen3.8-flash",
+      "qwen3.8-flash-next",
+    ]);
+    const flash = resultado.itens.find((i) => i.modelo === "alibaba/qwen3.8-flash");
+    expect(flash).toMatchObject({ media: (600 + 1200) / 2, totalSubtarefas: 2 });
+    const next = resultado.itens.find((i) => i.modelo === "qwen3.8-flash-next");
+    expect(next).toMatchObject({ media: (300 + 900) / 2, totalSubtarefas: 2 });
+  });
+
+  it("seleção de sessão inalterada: fecha mais recente anterior/equivalente à finalização", async () => {
+    // Subtarefa com 2 sessões development: a escolhida é a fechada mais
+    // recente com closed_at <= finalizada_em (não a mais recente de todas).
+    const linhas = [
+      // ORDER BY s.closed_at DESC — a primeira linha é a mais recente (pós-finalização).
+      { modelo: "gpt-5.6-terra", subtarefaId: 7, sessaoAbertaEm: "2026-12-06T12:00:00Z", sessaoFechadaEm: "2026-12-06T13:00:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T11:00:00Z" },
+      { modelo: "gpt-5.6-terra", subtarefaId: 7, sessaoAbertaEm: "2026-12-06T10:00:00Z", sessaoFechadaEm: "2026-12-06T10:30:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T11:00:00Z" },
+    ];
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never);
+
+    // Escolhida: sessão de 10:00→10:30 (30 min), anterior à finalização 11:00.
+    expect(resultado.itens).toHaveLength(1);
+    expect(resultado.itens[0]).toMatchObject({ media: 30 * 60, totalSubtarefas: 1 });
+  });
+
+  it("regressão de outlier: valores > 2x a média simples continuam excluídos do shape", async () => {
+    // [3, 4, 5, 20] min → média 4, outlier 20 (maiorDesvio).
+    const min = 60;
+    // Durações de 3/4/5/20 min representadas como closed_at - opened_at da sessão
+    // (offset fixo de 10h para manter horas válidas em HH:MM).
+    const abrir = (minutos: number) => {
+      const total = 10 * 60 + minutos;
+      return `2026-12-06T${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}:00Z`;
+    };
+    const linhas = [3, 4, 5, 20].map((valor, i) => ({
+      modelo: "gpt-5.6-luna",
+      subtarefaId: 100 + i,
+      sessaoAbertaEm: abrir(i * 60 + 10),
+      sessaoFechadaEm: abrir(i * 60 + 10 + valor),
+      duracaoSegundos: null,
+      finalizadaEm: null,
+    }));
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never);
+
+    expect(resultado.itens).toHaveLength(1);
+    expect(resultado.itens[0]).toMatchObject({
+      modelo: "openai/gpt-5.6-luna",
+      media: 4 * min,
+      temOutlier: true,
+      maiorDesvio: 20 * min,
+      totalSubtarefas: 4,
+    });
+  });
+
+  it("nenhuma linha com média inflada por iniciada_em antigo: média plausível (< 1 dia) nas durações de sessão", async () => {
+    // Cenário do efeito colateral visível na tela (19486min em qwen3.8-flash-next):
+    // com a duração vinda de closed_at-opened_at da sessão, médias ficam em minutos.
+    const linhas = [
+      { modelo: "qwen3.8-flash-next:125b-a6b-q4_K_M", subtarefaId: 1, sessaoAbertaEm: "2026-12-06T08:00:00Z", sessaoFechadaEm: "2026-12-06T08:07:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T08:07:00Z" },
+      { modelo: "qwen3.8-flash-next-q8", subtarefaId: 2, sessaoAbertaEm: "2026-12-06T09:00:00Z", sessaoFechadaEm: "2026-12-06T09:05:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-06T09:05:00Z" },
+    ];
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never);
+
+    expect(resultado.itens).toHaveLength(1);
+    expect(resultado.itens[0]?.modelo).toBe("qwen3.8-flash-next");
+    expect(resultado.itens[0]?.media).toBeLessThan(24 * 60); // < 1440 min (1 dia)
+    expect(resultado.itens[0]?.media).toBeCloseTo((7 * 60 + 5 * 60) / 2);
   });
 });
