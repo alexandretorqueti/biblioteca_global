@@ -81,6 +81,7 @@
  */
 import {
   geradorSistemaConfigSchema,
+  type CadastroScreenConfig,
   type GeradorSistemaConfig,
 } from "@biblioteca-global/shared"
 
@@ -629,51 +630,14 @@ const configBase: GeradorSistemaConfig = {
           label: "Assets",
           path: "assets",
           icon: "folder",
-          screen: {
-            kind: "cadastro",
-            resource: "assets",
-            title: "Assets",
-            description: "Mídias reutilizáveis (dedup por hash; tags para busca)",
-            fields: [
-              { name: "tipo", label: "Tipo", type: "select", required: false, options: TIPOS_ASSET },
-              { name: "url", label: "URL", type: "text", required: true, fullWidth: true },
-              {
-                name: "hash",
-                label: "Hash",
-                type: "text",
-                required: false,
-                helperText: "Assinatura única do conteúdo (dedup) — não repetir",
-              },
-              { name: "tags", label: "Tags", type: "json", required: false, helperText: "Lista JSON de tags para busca" },
-              { name: "origem", label: "Origem", type: "select", required: false, options: ORIGENS_ASSET },
-              {
-                name: "jobId",
-                label: "Job",
-                type: "multipleChoice",
-                required: false,
-                multipleChoice: { resource: "jobs", idField: "id", displayField: "id" },
-              },
-              {
-                name: "pecaOrigemId",
-                label: "Peça de origem",
-                type: "multipleChoice",
-                required: false,
-                multipleChoice: { resource: "pecas", idField: "id", displayField: "id" },
-              },
-              { name: "tema", label: "Tema", type: "text", required: false },
-              {
-                name: "campanhaId",
-                label: "Campanha",
-                type: "multipleChoice",
-                required: false,
-                multipleChoice: { resource: "campanhas", idField: "id", displayField: "nome" },
-              },
-            ],
-            overrides: {
-              columnLabels: { id: "ID", jobId: "Job", pecaOrigemId: "Peça de origem", campanhaId: "Campanha" },
-              newLabel: "Novo asset",
-            },
-          },
+          // Biblioteca pesquisável (macro #11, subtarefa 5 — REQ-F-033/034/035):
+          // busca facetada, "usar como referência", remix com cadeia e
+          // exclusão bloqueada para asset de peça publicada vivem na
+          // BibliotecaScreen (precedente Contas/Agenda/Aprovação). Os campos
+          // de cadastro originais foram preservados abaixo em
+          // `assetsTelaCadastroReferencia` — continuam sendo a referência de
+          // campos do modal "Novo asset" e do CRUD genérico.
+          screen: { kind: "custom", componentId: "marketingglobal-biblioteca" },
         },
       ],
     },
@@ -1080,3 +1044,83 @@ const configBase: GeradorSistemaConfig = {
  * grupos de negócio deste projeto.
  */
 export const config = geradorSistemaConfigSchema.parse(configBase)
+
+/**
+ * Referência de campos — tela de cadastro original de `/assets`.
+ *
+ * A navegação passou a resolver `marketingglobal-biblioteca` (tela custom,
+ * macro #11), mas este bloco permanece como fonte declarativa dos campos
+ * aceitos pelo CRUD genérico (`POST /:slug/assets` — mesmos nomes da
+ * whitelist do back: tipo, url, hash, tags, origem, jobId, pecaOrigemId,
+ * tema, campanhaId, assetOrigemId). Se a tela custom for desligada, basta
+ * devolver este objeto em `screen:` do item `assets`.
+ */
+export const assetsTelaCadastroReferencia: CadastroScreenConfig = {
+  kind: "cadastro",
+  resource: "assets",
+  title: "Assets",
+  description: "Mídias reutilizáveis (dedup por hash; tags para busca)",
+  fields: [
+    { name: "tipo", label: "Tipo", type: "select", required: false, options: TIPOS_ASSET },
+    { name: "url", label: "URL", type: "text", required: true, fullWidth: true },
+    {
+      name: "hash",
+      label: "Hash",
+      type: "text",
+      required: false,
+      helperText: "Assinatura única do conteúdo (dedup) — não repetir",
+    },
+    { name: "tags", label: "Tags", type: "json", required: false, helperText: "Lista JSON de tags para busca" },
+    { name: "origem", label: "Origem", type: "select", required: false, options: ORIGENS_ASSET },
+    {
+      name: "jobId",
+      label: "Job",
+      type: "multipleChoice",
+      required: false,
+      multipleChoice: { resource: "jobs", idField: "id", displayField: "id" },
+    },
+    {
+      name: "pecaOrigemId",
+      label: "Peça de origem",
+      type: "multipleChoice",
+      required: false,
+      multipleChoice: { resource: "pecas", idField: "id", displayField: "id" },
+    },
+    { name: "tema", label: "Tema", type: "text", required: false },
+    {
+      name: "campanhaId",
+      label: "Campanha",
+      type: "multipleChoice",
+      required: false,
+      multipleChoice: { resource: "campanhas", idField: "id", displayField: "nome" },
+    },
+    {
+      name: "assetOrigemId",
+      label: "Asset de origem",
+      type: "multipleChoice",
+      required: false,
+      helperText: "Asset do acervo que originou este remix (cadeia de origem)",
+      multipleChoice: { resource: "assets", idField: "id", displayField: "id" },
+    },
+    {
+      name: "criadoEm",
+      label: "Criado em",
+      type: "date",
+      required: false,
+      helperText: "Data de entrada no acervo (faceta de busca por data) — preenchido pelo sistema",
+      insertable: false,
+      editable: false,
+    },
+  ],
+  overrides: {
+    columnLabels: {
+      id: "ID",
+      jobId: "Job",
+      pecaOrigemId: "Peça de origem",
+      campanhaId: "Campanha",
+      assetOrigemId: "Asset de origem",
+      criadoEm: "Criado em",
+    },
+    newLabel: "Novo asset",
+  },
+}
