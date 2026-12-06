@@ -353,8 +353,9 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
       BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
     volumes:
-      # Script versionado (fonte de verdade) — atualiza sem rebuild da imagem.
+      # Scripts versionados (fonte de verdade) — atualizam sem rebuild da imagem.
       - ./projects/marketingglobal/scripts/backup-marketingglobal.sh:/usr/local/bin/backup-marketingglobal.sh:ro
+      - ./projects/marketingglobal/scripts/restore-marketingglobal.sh:/usr/local/bin/restore-marketingglobal.sh:ro
       # Destino dos backups (bind-mount no host).
       - ${BACKUP_HOST_DIR:-./data/backups-marketingglobal}:/data/backups-marketingglobal:rw
     healthcheck:

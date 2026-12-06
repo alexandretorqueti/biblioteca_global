@@ -25,14 +25,23 @@ RUN set -eux; \
     mc --version
 
 COPY --chmod=0755 projects/marketingglobal/scripts/backup-marketingglobal.sh /usr/local/bin/backup-marketingglobal.sh
+COPY --chmod=0755 projects/marketingglobal/scripts/restore-marketingglobal.sh /usr/local/bin/restore-marketingglobal.sh
 
 # Agendador diário: roda o backup na subida do container e a cada
-# BACKUP_INTERVAL_SECONDS (default 24h). Falha não derruba o container —
-# a tentativa seguinte acontece no próximo ciclo (log estruturado no destino).
+# BACKUP_INTERVAL_SECONDS (default 24h). Em seguida encadeia o teste de
+# restore em SCRATCH (subtarefa 3): restaura o backup mais recente em
+# database/diretório temporários, confere contagens+sha256 contra os
+# metadados gravados no backup e descarta o scratch. Falha não derruba o
+# container — o resultado (OK/FAIL) fica no log de operação e a tentativa
+# seguinte acontece no próximo ciclo (log estruturado no destino).
 CMD ["/bin/sh", "-c", "\
 echo \"[backup] agendador diário do Marketing Global (intervalo ${BACKUP_INTERVAL_SECONDS:-86400}s)\"; \
 while true; do \
-  /usr/local/bin/backup-marketingglobal.sh \
-    || echo \"[backup] FALHOU (nova tentativa no próximo ciclo)\" >&2; \
+  if /usr/local/bin/backup-marketingglobal.sh; then \
+    /usr/local/bin/restore-marketingglobal.sh \
+      || echo \"[backup] RESTORE-VALIDACAO FALHOU (veja logs/restore.log)\" >&2; \
+  else \
+    echo \"[backup] FALHOU (nova tentativa no próximo ciclo)\" >&2; \
+  fi; \
   sleep \"${BACKUP_INTERVAL_SECONDS:-86400}\"; \
 done"]
