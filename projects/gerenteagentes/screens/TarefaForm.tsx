@@ -13,6 +13,16 @@ export interface TarefaFormValues {
   descricao: string
   tipo: "desenvolvimento" | "automacao" | "verificacao"
   dependsOnTaskIds: number[]
+  /** Id da funcionalidade selecionada ("" = sem funcionalidade). */
+  funcionalidadeId: string
+}
+
+/** Linha de funcionalidade exibida no select do formulário (shape do GET /gerenteagentes/funcionalidades). */
+export interface TarefaFormFuncionalidade {
+  id: number
+  nome: string
+  slug: string
+  status: string
 }
 export interface TarefaFormTask { id: number; titulo: string; projetoId: number; status?: string }
 
@@ -33,6 +43,13 @@ interface TarefaFormProps {
   submitLabel?: string
   onSubmit: (values: TarefaFormValues) => void | boolean | Promise<void | boolean>
   tarefas?: TarefaFormTask[]
+  /**
+   * Quando a prop está definida (mesmo array vazio), renderiza o select
+   * "Funcionalidades". Desabilitado até um projeto ser selecionado.
+   */
+  funcionalidades?: TarefaFormFuncionalidade[]
+  /** Chamado quando o usuário troca o projeto no select (permite ao pai recarregar funcionalidades). */
+  onProjetoChange?: (projetoId: string) => void
 }
 
 /** Formulário único de criação de tarefa, usado em tela e em modais. */
@@ -45,8 +62,11 @@ export default function TarefaForm({
   submitLabel = "Criar Tarefa",
   onSubmit,
   tarefas = [],
+  funcionalidades,
+  onProjetoChange,
 }: TarefaFormProps): ReactNode {
   const [projetoId, setProjetoId] = useState("")
+  const [funcionalidadeId, setFuncionalidadeId] = useState("")
   const [titulo, setTitulo] = useState("")
   const [descricao, setDescricao] = useState("")
   const [tipo, setTipo] = useState<TarefaFormValues["tipo"]>("desenvolvimento")
@@ -61,13 +81,21 @@ export default function TarefaForm({
 
   const submit = async () => {
     if (errosCampos.length > 0 || loading) return
-    const result = await onSubmit({ projetoId, titulo: titulo.trim(), descricao: descricao.trim(), tipo, dependsOnTaskIds })
+    const result = await onSubmit({ projetoId, titulo: titulo.trim(), descricao: descricao.trim(), tipo, dependsOnTaskIds, funcionalidadeId })
     if (result === false) return
     setProjetoId("")
     setTitulo("")
     setDescricao("")
     setTipo("desenvolvimento")
     setDependsOnTaskIds([])
+    setFuncionalidadeId("")
+  }
+
+  const trocarProjeto = (novoProjetoId: string) => {
+    setProjetoId(novoProjetoId)
+    // Trocar de projeto descarta a funcionalidade selecionada (as opções pertencem ao projeto anterior).
+    setFuncionalidadeId("")
+    onProjetoChange?.(novoProjetoId)
   }
 
   return (
@@ -77,7 +105,7 @@ export default function TarefaForm({
 
       <Stack direction={{ xs: "column", sm: "row" }} spacing={2}>
         <TextField
-          select label="Projeto" value={projetoId} onChange={(e) => setProjetoId(e.target.value)}
+          select label="Projeto" value={projetoId} onChange={(e) => trocarProjeto(e.target.value)}
           required fullWidth inputProps={{ "data-testid": "input-projeto-id" }}
         >
           <MenuItem value="" disabled>Selecione um projeto</MenuItem>
@@ -91,6 +119,20 @@ export default function TarefaForm({
           {TIPO_TAREFA_OPTIONS.map((opcao) => <MenuItem key={opcao.value} value={opcao.value}>{opcao.label}</MenuItem>)}
         </TextField>
       </Stack>
+
+      {funcionalidades !== undefined && (
+        <TextField
+          select label="Funcionalidades" value={funcionalidadeId}
+          onChange={(e) => setFuncionalidadeId(e.target.value)}
+          SelectProps={{ displayEmpty: true }}
+          fullWidth disabled={!projetoId} inputProps={{ "data-testid": "input-funcionalidade" }}
+        >
+          <MenuItem value="">— Sem funcionalidade —</MenuItem>
+          {funcionalidades.map((funcionalidade) => (
+            <MenuItem key={funcionalidade.id} value={String(funcionalidade.id)}>{funcionalidade.nome} ({funcionalidade.slug})</MenuItem>
+          ))}
+        </TextField>
+      )}
 
       <TextField
         label="Título" value={titulo} onChange={(e) => setTitulo(e.target.value)} required fullWidth

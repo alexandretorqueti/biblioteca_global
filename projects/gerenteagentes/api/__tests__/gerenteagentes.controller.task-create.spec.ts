@@ -42,6 +42,42 @@ describe('GerenteAgentesController — criação de tarefa', () => {
       expect.objectContaining({ managedProjectId: 1 }),
     );
   });
+
+  it('repasses funcionalidadeId para o serviço quando informado', async () => {
+    const { instance, criarTarefa } = controller();
+    await instance.criarTarefa(projeto, {
+      managedProjectId: 2,
+      titulo: 'Tarefa com funcionalidade',
+      funcionalidadeId: 9,
+    });
+
+    expect(criarTarefa).toHaveBeenCalledWith(
+      projeto,
+      expect.objectContaining({ managedProjectId: 2, funcionalidadeId: 9 }),
+    );
+  });
+
+  it('normaliza funcionalidadeId ausente/null para null sem alterar o comportamento', async () => {
+    const { instance, criarTarefa } = controller();
+    await instance.criarTarefa(projeto, {
+      managedProjectId: 2,
+      titulo: 'Tarefa sem funcionalidade',
+    });
+    expect(criarTarefa).toHaveBeenLastCalledWith(
+      projeto,
+      expect.objectContaining({ funcionalidadeId: null }),
+    );
+
+    await instance.criarTarefa(projeto, {
+      managedProjectId: 2,
+      titulo: 'Tarefa com null explícito',
+      funcionalidadeId: null,
+    });
+    expect(criarTarefa).toHaveBeenLastCalledWith(
+      projeto,
+      expect.objectContaining({ funcionalidadeId: null }),
+    );
+  });
 });
 
 describe('GerenteAgentesController — configurações do motor', () => {
