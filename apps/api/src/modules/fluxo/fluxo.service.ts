@@ -120,6 +120,20 @@ export interface ArgsTransicaoPublicador {
   ator: string | null
 }
 
+/**
+ * Resultado DISCRIMINADO do claim (`transicaoPecaPublicador` — macro #13
+ * st4): `gravado:false` nunca lança — o worker decide o fallback (ManualPack
+ * v1) sem try/catch. `motivo` é texto estático de diagnóstico (log apenas).
+ */
+export interface ResultadoClaimPecaPublicando {
+  gravado: boolean
+  /** Estado de origem lido no claim (presente quando `gravado`). */
+  de?: string
+  /** Diagnóstico estático quando `gravado:false` (ex.: `estado_concorrente`). */
+  motivo?: string
+  custoAcumuladoCentavos?: number
+}
+
 @Injectable()
 export class FluxoService {
   constructor(
@@ -302,6 +316,59 @@ export class FluxoService {
       para: "publicada",
       rev: peca.rev,
       status: "publicada",
+      custoAcumuladoCentavos: escrita.custoAcumuladoCentavos ?? 0,
+    }
+  }
+
+  /**
+   * CLAIM do publicador (macro #13, subtarefa 4 — UC-05): percorre SÓ a
+   * primeira aresta (`agendada → publicando`) na MESMA transação do
+   * repositório, com a máquina §10 como dona da validação. Diferente de
+   * `transicaoPublicador` (que anda a cadeia inteira até `publicada`),
+   * aqui o agendador marca a peça ANTES de chamar o uploader — o upload
+   * (st3) conclui depois com `publicando → publicada`.
+   *
+   * Retorno DISCRIMINADO (não lança): `gravado:false` = estado mudou em
+   * paralelo (corrida de tick) OU a peça não está claimável (`agendada`);
+   * o worker decide o fallback (ManualPack v1) sem try/catch.
+   */
+  async transicaoPecaPublicador(args: ArgsTransicaoPublicador): Promise<ResultadoClaimPecaPublicando> {
+    const repo = await this.resolvedor.paraProjeto(args.projetoId)
+    const peca = await repo.obterPeca(args.pecaId)
+    if (!peca) {
+      return { gravado: false, motivo: "peca_inexistente" }
+    }
+    if (peca.status === "publicando") {
+      // Idempotência: claim anterior sobrevivente (crash entre claim e
+      // upload) — trata como já claimado; o retry do tick conclui.
+      return { gravado: true, de: peca.status, motivo: "ja_claimada" }
+    }
+
+    const valida = this.maquina.validarTransicaoPeca(peca.status, "publicando", {
+      metadados: peca.metadados,
+      rev: peca.rev,
+    })
+    if (!valida.ok) {
+      return {
+        gravado: false,
+        motivo: valida.motivo ?? `transição "${peca.status}" → "publicando" inválida`,
+      }
+    }
+
+    const escrita = await repo.claimPublicando({
+      pecaId: peca.id,
+      de: peca.status,
+      ator: args.ator,
+      motivo: args.motivo ?? null,
+      briefId: peca.briefId,
+      rev: peca.rev,
+    })
+    if (!escrita.gravado) {
+      return { gravado: false, motivo: "estado_concorrente" }
+    }
+    return {
+      gravado: true,
+      de: peca.status,
       custoAcumuladoCentavos: escrita.custoAcumuladoCentavos ?? 0,
     }
   }

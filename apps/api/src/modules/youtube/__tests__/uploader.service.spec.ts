@@ -419,6 +419,8 @@ describe("UploaderService — upload Data API v3 (subtarefa 3)", () => {
     const h = criarHarness()
     const pub = h.repo.publicacoes.get(501)
     if (pub) pub.status = "manual_pendente"
-    await expect(h.service.publicarPublicacaoAgendada(ARGS)).rejects.toThrow(/só "agendada" publica/)
+    await expect(h.service.publicarPublicacaoAgendada(ARGS)).rejects.toThrow(
+      /só "agendada" \(caminho direto\) ou "publicando" \(claim do agendador, st4\) publica/,
+    )
   })
 })

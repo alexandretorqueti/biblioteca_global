@@ -215,6 +215,8 @@ export interface PublicacaoVencida {
   status: string
   tentativas: number
   agendadoPara: Date | null
+  /** `pecas.auto_publish_allowed` (gate do caminho automático — st4). */
+  autoPublishAllowed: boolean
 }
 
 export interface ResultadoTentativaFalha {
@@ -224,6 +226,19 @@ export interface ResultadoTentativaFalha {
   tentativas: number | null
   /** `true` = limite atingido e flip `falha_publish` gravado nesta chamada. */
   esgotada: boolean
+}
+
+/**
+ * Leitura do gate da publicação automática (macro #13, st4 — UC-05): a peça
+ * e o canal/vínculo da conta. `contaId`/`statusCredencial` vêm de
+ * `canais.conta_id → contas.status_credencial` (NULL quando não há vínculo).
+ */
+export interface GatePublicacaoAuto {
+  pecaStatus: string | null
+  autoPublishAllowed: boolean
+  canalTipo: string | null
+  contaId: number | null
+  statusCredencial: string | null
 }
 
 export interface RepositorioAgenda {
@@ -258,7 +273,8 @@ export interface RepositorioAgenda {
   /**
    * Tick do agendador de publicação (subtarefa 3): vencidas `agendada` com
    * `agendado_para <= agora` e `COALESCE(tentativas,0) < maxTentativas`,
-   * ordem determinística (`agendado_para, id`), lote limitado.
+   * ordem determinística (`agendado_para, id`), lote limitado. Projeção já
+   * inclui `pecas.auto_publish_allowed` (gate do caminho automático — st4).
    */
   listarPublicacoesVencidas(
     agora: Date,
@@ -281,8 +297,37 @@ export interface RepositorioAgenda {
     maxTentativas: number,
   ): Promise<ResultadoTentativaFalha>
   /**
-   * Auditoria de NOTIFICAÇÃO do agendador (fallback do push in-app). Não é
-   * audit de publicação — o worker v1 não publica nada.
+   * Trava atômica do caminho automático (macro #13 st4): `agendada →
+   * publicando` condicionado a `status='agendada'`. `false` = outro tick
+   * venceu a corrida (idempotência: dois ticks nunca publicam o mesmo id).
+   */
+  marcarPublicando(publicacaoId: number): Promise<boolean>
+  /**
+   * Desfaz o claim da publicação quando o claim da PEÇA falhou (peça mudou
+   * de estado entre o gate e o tick): `publicando → agendada` condicionado.
+   * Best-effort — se não casar (ex.: outra mão já moveu), o próximo tick
+   * revarre e decide de novo.
+   */
+  desfazerClaimPublicando(publicacaoId: number): Promise<boolean>
+  /**
+   * Falha no caminho automático: `tentativas++` condicionado a
+   * `status='publicando'` (o claim já foi ganho); ao esgotar
+   * `maxTentativas`, flip para `falha_publish` na mesma transação
+   * (FR-05.5). Sem mudança de schema: só as colunas existentes.
+   */
+  registrarTentativaFalhaPublicando(
+    publicacaoId: number,
+    maxTentativas: number,
+  ): Promise<ResultadoTentativaFalha>
+  /**
+   * Leitura do gate automático (st4): peça + canal/conta da publicação.
+   * `null` = publicação inexistente. Só SELECT — nenhuma escrita.
+   */
+  obterGatePublicacaoAuto(publicacaoId: number): Promise<GatePublicacaoAuto | null>
+  /**
+   * Auditoria de NOTIFICAÇÃO do agendador (fallback do push in-app).
+   * Cobertura: pack pronto (v1 manual), alerta `falha_publish` e sucesso da
+   * publicação automática (st4).
    */
   registrarAudit(evento: EventoAuditoriaLog): Promise<void>
 }
@@ -676,12 +721,14 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
   }
 
   // ==========================================================================
-  // Agendador de publicação (subtarefa 3)
+  // Agendador de publicação (subtarefa 3; caminho automático — st4)
   //
   // Leituras de vencidas e escritas condicionais de `publicacoes`
-  // (`manual_pendente`, `tentativas`, `falha_publish`) + audit de NOTIFICAÇÃO
-  // (fallback do push). Nenhuma escrita aqui toca `pecas` ou grava status de
-  // publicação automática — v1 é manual (auto_publish_allowed default OFF).
+  // (`manual_pendente`, `publicando`, `publicando → falha_publish`,
+  // `tentativas`) + audit de NOTIFICAÇÃO (fallback do push). O caminho
+  // manual (v1) continua sem tocar `pecas`; a peça em `publicando` é
+  // escrita pelo CLAIM da publicação (st4 — `marcarPublicando` condicionado
+  // a `status='agendada'`) antes de chamar o uploader.
   // ==========================================================================
 
   async listarPublicacoesVencidas(
@@ -694,11 +741,13 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
     const lote = Math.min(Math.max(1, Math.trunc(limite) || 1), 200)
     const tentativasMax = Math.max(1, Math.trunc(maxTentativas) || 1)
     const [linhas] = await this.pool.execute(
-      `SELECT id, peca_id, canal_id, status, tentativas, agendado_para
-         FROM publicacoes
-        WHERE status = 'agendada' AND agendado_para IS NOT NULL
-          AND agendado_para <= ? AND COALESCE(tentativas, 0) < ?
-        ORDER BY agendado_para, id
+      `SELECT pub.id, pub.peca_id, pub.canal_id, pub.status, pub.tentativas, pub.agendado_para,
+              COALESCE(peca.auto_publish_allowed, 0) AS auto_publish_allowed
+         FROM publicacoes pub
+         LEFT JOIN pecas peca ON peca.id = pub.peca_id
+        WHERE pub.status = 'agendada' AND pub.agendado_para IS NOT NULL
+          AND pub.agendado_para <= ? AND COALESCE(pub.tentativas, 0) < ?
+        ORDER BY pub.agendado_para, pub.id
         LIMIT ${String(lote)}`,
       [paraMysqlDateTime(agora), tentativasMax],
     )
@@ -709,6 +758,7 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
       status: comoTexto(bruto.status) ?? "",
       tentativas: comoNumero(bruto.tentativas) ?? 0,
       agendadoPara: comoDate(bruto.agendado_para),
+      autoPublishAllowed: bruto.auto_publish_allowed === 1 || bruto.auto_publish_allowed === true,
     }))
   }
 
@@ -716,6 +766,24 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
     const [upd] = await this.pool.execute<ResultSetHeader>(
       `UPDATE publicacoes SET status = 'manual_pendente'
         WHERE id = ? AND status = 'agendada'`,
+      [publicacaoId],
+    )
+    return Number(upd?.affectedRows ?? 0) === 1
+  }
+
+  async marcarPublicando(publicacaoId: number): Promise<boolean> {
+    const [upd] = await this.pool.execute<ResultSetHeader>(
+      `UPDATE publicacoes SET status = 'publicando'
+        WHERE id = ? AND status = 'agendada'`,
+      [publicacaoId],
+    )
+    return Number(upd?.affectedRows ?? 0) === 1
+  }
+
+  async desfazerClaimPublicando(publicacaoId: number): Promise<boolean> {
+    const [upd] = await this.pool.execute<ResultSetHeader>(
+      `UPDATE publicacoes SET status = 'agendada'
+        WHERE id = ? AND status = 'publicando'`,
       [publicacaoId],
     )
     return Number(upd?.affectedRows ?? 0) === 1
@@ -759,6 +827,75 @@ export class RepositorioAgendaMySql implements RepositorioAgenda {
       throw erro
     } finally {
       conexao.release()
+    }
+  }
+
+  async registrarTentativaFalhaPublicando(
+    publicacaoId: number,
+    maxTentativas: number,
+  ): Promise<ResultadoTentativaFalha> {
+    const alvo = Math.max(1, Math.trunc(maxTentativas) || 1)
+    const conexao = await this.pool.getConnection()
+    try {
+      await conexao.query("BEGIN")
+      // Caminho automático (st4): a publicação está em `publicando` (o claim
+      // foi ganho antes do upload); a falha incrementa a MESMA coluna de
+      // tentativas e, esgotado o limite, faz o flip para `falha_publish`.
+      const [upd] = await conexao.query<ResultSetHeader>(
+        `UPDATE publicacoes SET tentativas = COALESCE(tentativas, 0) + 1
+          WHERE id = ? AND status = 'publicando'`,
+        [publicacaoId],
+      )
+      if (Number(upd?.affectedRows ?? 0) !== 1) {
+        await conexao.query("ROLLBACK")
+        return { gravado: false, tentativas: null, esgotada: false }
+      }
+      const [linhas] = await conexao.query<RowDataPacket[]>(
+        `SELECT tentativas FROM publicacoes WHERE id = ? LIMIT 1`,
+        [publicacaoId],
+      )
+      const tentativas = comoNumero(linhas[0]?.tentativas) ?? 0
+      let esgotada = false
+      if (tentativas >= alvo) {
+        const [flip] = await conexao.query<ResultSetHeader>(
+          `UPDATE publicacoes SET status = 'falha_publish'
+            WHERE id = ? AND status = 'publicando'`,
+          [publicacaoId],
+        )
+        esgotada = Number(flip?.affectedRows ?? 0) === 1
+      }
+      await conexao.query("COMMIT")
+      return { gravado: true, tentativas, esgotada }
+    } catch (erro) {
+      await conexao.query("ROLLBACK").catch(() => undefined)
+      throw erro
+    } finally {
+      conexao.release()
+    }
+  }
+
+  async obterGatePublicacaoAuto(publicacaoId: number): Promise<GatePublicacaoAuto | null> {
+    const [linhas] = await this.pool.execute(
+      `SELECT peca.status AS peca_status, peca.auto_publish_allowed AS auto_publish_allowed,
+              canal.tipo AS canal_tipo, canal.conta_id AS conta_id,
+              conta.status_credencial AS status_credencial
+         FROM publicacoes pub
+         JOIN pecas peca ON peca.id = pub.peca_id
+         JOIN canais canal ON canal.id = pub.canal_id
+         LEFT JOIN contas conta ON conta.id = canal.conta_id
+        WHERE pub.id = ?
+        LIMIT 1`,
+      [publicacaoId],
+    )
+    const bruto = (linhas as Record<string, unknown>[])[0]
+    if (!bruto) return null
+    const contaId = comoNumero(bruto.conta_id)
+    return {
+      pecaStatus: comoTexto(bruto.peca_status),
+      autoPublishAllowed: bruto.auto_publish_allowed === 1 || bruto.auto_publish_allowed === true,
+      canalTipo: comoTexto(bruto.canal_tipo),
+      contaId: contaId !== null ? contaId : null,
+      statusCredencial: comoTexto(bruto.status_credencial),
     }
   }
 

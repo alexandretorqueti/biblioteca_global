@@ -31,10 +31,21 @@
  * (FR-05.5). Uma falha nunca derruba o timer: o tick captura por varredura,
  * por projeto e por publicação.
  *
- * O worker NÃO publica nada (v1 manual): nenhuma escrita em `pecas`, nenhum
- * status `publicando`/`publicada`, nenhuma chamada a provider de publicação.
- * Os únicos INSERTs de `audit_log` feitos aqui são os de NOTIFICAÇÃO
- * (fallback do push) — nunca audit de "publicação realizada".
+ * O worker publica pelo caminho AUTOMÁTICO quando o gate fecha (macro #13,
+ * subtarefa 4 — UC-05): canal `youtube` + conta `conectada` + peça com
+ * `auto_publish_allowed=true` + publicação `agendada` → claim atômico
+ * (`UPDATE … WHERE status='agendada'` em `publicacoes` E na `pecas`, via
+ * `FluxoService.transicaoPecaPublicador` → claim da peça (`agendada →
+ * publicando`, máquina §10 + auditoria) → `UploaderService` (st3) →
+ * `publicada` + notificação in-app de sucesso. Falha transitória:
+ * `tentativas++` com
+ * backoff natural do intervalo (sem coluna nova); esgotadas `maxTentativas`
+ * (3) → `falha_publish` + alerta pela MESMA via de notificação (FR-05.5).
+ * Qualquer condição fora do gate cai no caminho v1 ATUAL (ManualPack +
+ * `manual_pendente`) — sem regressão. Idempotência: duas execuções do tick
+ * nunca publicam o mesmo id duas vezes (trava por UPDATE condicionado).
+ * Regras duras: só publica a peça APROVADA (gate + máquina §10 no claim);
+ * peça `publicada` é imutável (correção = derivada rev+1 — fora daqui).
  */
 import {
   Inject,
@@ -55,6 +66,16 @@ import {
   type RealtimeNotificacoesPort,
 } from "../orquestrador/notificador-falha"
 import { RealtimeService } from "../realtime/realtime.service"
+import { FluxoService } from "../fluxo/fluxo.service"
+import {
+  CONTAS_REPOSITORIO_RESOLVEDOR,
+  STATUS_CREDENCIAL_CONECTADA,
+  type ResolvedorDeRepositorioContas,
+} from "../contas/contas.repositorio"
+import {
+  UploaderService,
+  type ResultadoUpload,
+} from "../youtube/uploader.service"
 import {
   AGENDA_REPOSITORIO_RESOLVEDOR,
   ENTIDADE_PUBLICACOES,
@@ -82,6 +103,8 @@ export const INTERVALO_AGENDADOR_PADRAO_MS = 60_000
 export const ATOR_AGENDADOR_PUBLICACAO = "agendador_publicacao"
 export const ACAO_NOTIFICACAO_MANUAL_PENDENTE = "notificacao_manual_pendente"
 export const ACAO_NOTIFICACAO_FALHA_PUBLISH = "notificacao_falha_publish"
+/** Audit de notificação de publicação automática concluída (st4). */
+export const ACAO_NOTIFICACAO_PUBLICADA_AUTOMATICA = "notificacao_publicada_automatica"
 
 // ============================================================================
 // Listador de projetos (produção: core pelo slug marketingglobal)
@@ -127,7 +150,10 @@ export interface NotificacaoAgendador {
   entidade: string
   entidadeId: number
   projetoId: number
-  tipo: "manualpack_pendente" | "publicacao_falha_publish"
+  tipo:
+    | "manualpack_pendente"
+    | "publicacao_falha_publish"
+    | "publicacao_publicada_automatica"
   [chave: string]: unknown
 }
 
@@ -182,9 +208,39 @@ export function notificacaoFalhaPublish(args: {
   }
 }
 
+/**
+ * Notificação de sucesso do caminho automático (st4 — UC-05): publicação
+ * `publicada` com a URL gravada; `avisos` best-effort (thumbnail/playlist)
+ * entram quando existirem.
+ */
+export function notificacaoPublicadaAutomatica(args: {
+  projetoId: number
+  publicacaoId: number
+  pecaId: number
+  upload: Pick<ResultadoUpload, "urlPublicada" | "videoId" | "privacyStatus" | "avisos">
+}): NotificacaoAgendador {
+  const { upload } = args
+  const avisos = upload.avisos.length > 0 ? ` Avisos: ${upload.avisos.join("; ")}` : ""
+  return {
+    titulo: `Publicação ${String(args.publicacaoId)} publicada automaticamente`,
+    corpo:
+      `Peça ${String(args.pecaId)} publicada no YouTube (${upload.privacyStatus}): ${upload.urlPublicada}.${avisos}`,
+    entidade: ENTIDADE_PUBLICACOES,
+    entidadeId: args.publicacaoId,
+    projetoId: args.projetoId,
+    tipo: "publicacao_publicada_automatica",
+    status: "publicada",
+    pecaId: args.pecaId,
+    urlPublicada: upload.urlPublicada,
+    videoId: upload.videoId,
+    privacyStatus: upload.privacyStatus,
+  }
+}
+
 const ACAO_AUDIT_POR_TIPO: Record<NotificacaoAgendador["tipo"], string> = {
   manualpack_pendente: ACAO_NOTIFICACAO_MANUAL_PENDENTE,
   publicacao_falha_publish: ACAO_NOTIFICACAO_FALHA_PUBLISH,
+  publicacao_publicada_automatica: ACAO_NOTIFICACAO_PUBLICADA_AUTOMATICA,
 }
 
 // ============================================================================
@@ -218,6 +274,15 @@ export class AgendadorPublicacaoService implements OnModuleInit, OnModuleDestroy
     @Optional() @Inject(EnvService)
     private readonly env?: EnvService | null,
     @Optional() optionsInput: AgendadorPublicacaoOptions = {},
+    // ── caminho automático (macro #13, st4 — UC-05) ──────────────────────
+    // @Optional por compatibilidade de assinatura: sem eles (specs legados,
+    // wiring antigo) o gate nunca fecha e o worker permanece 100% v1 manual.
+    @Optional() @Inject(FluxoService)
+    private readonly fluxo?: FluxoService | null,
+    @Optional() @Inject(UploaderService)
+    private readonly uploader?: UploaderService | null,
+    @Optional() @Inject(CONTAS_REPOSITORIO_RESOLVEDOR)
+    private readonly contas?: ResolvedorDeRepositorioContas | null,
   ) {
     // env @Optional: specs constroem direto sem ConfigModule; em produção o
     // EnvService (@Global) resolve e o env define o intervalo.
@@ -287,6 +352,36 @@ export class AgendadorPublicacaoService implements OnModuleInit, OnModuleDestroy
       this.options.batchSize,
     )
     for (const publicacao of vencidas) {
+      // ── gate do caminho automático (macro #13 st4 — UC-05) ─────────────
+      // Falha ao AVALIAR o gate nunca derruba o tick: loga e cai no v1.
+      let auto: boolean
+      try {
+        auto = await this.gatePublicacaoAutomatica(repo, projetoId, publicacao)
+      } catch (erro) {
+        this.logger.warn(
+          `agendador de publicação: gate automático indisponível para a ` +
+            `publicação ${String(publicacao.id)} (${mensagemErro(erro)}); caminho v1 manual`,
+        )
+        auto = false
+      }
+      if (auto) {
+        try {
+          await this.processarPublicacaoAutomatica(repo, projetoId, publicacao)
+          continue
+        } catch (erro) {
+          // Falha do caminho automático: retries com backoff natural do
+          // intervalo (tentativas++); esgotado → falha_publish + alerta.
+          try {
+            await this.tratarFalhaPublicacao(repo, projetoId, publicacao, erro, true)
+          } catch (erroGestao) {
+            this.logger.error(
+              `agendador de publicação: falha ao registrar tentativa da publicação ` +
+                `${String(publicacao.id)}: ${mensagemErro(erroGestao)}`,
+            )
+          }
+          continue
+        }
+      }
       try {
         const pack = await this.pack.gerarPack({
           projetoId,
@@ -324,21 +419,112 @@ export class AgendadorPublicacaoService implements OnModuleInit, OnModuleDestroy
     }
   }
 
+  // ==========================================================================
+  // Caminho automático (macro #13, st4 — UC-05)
+  // ==========================================================================
+
+  /**
+   * Gate da publicação automática (todas as condições, sem curto-circuito
+   * prematuro): canal `youtube` + conta `conectada` + peça com
+   * `auto_publish_allowed=true` + publicação `agendada`. Qualquer ausência
+   * (inclusive dependências não injetadas) → `false` = caminho v1 manual.
+   */
+  private async gatePublicacaoAutomatica(
+    repo: RepositorioAgenda,
+    projetoId: number,
+    publicacao: PublicacaoVencida,
+  ): Promise<boolean> {
+    if (!this.fluxo || !this.uploader || !this.contas) return false
+    if (!publicacao.autoPublishAllowed) return false
+    const gate = await repo.obterGatePublicacaoAuto(publicacao.id)
+    if (!gate || gate.canalTipo !== "youtube") return false
+    if (gate.contaId === null) return false
+    const contasRepo = await this.contas.paraProjeto(projetoId)
+    const conta = await contasRepo.obterConta(gate.contaId)
+    if (!conta || conta.statusCredencial !== STATUS_CREDENCIAL_CONECTADA) return false
+    return true
+  }
+
+  /**
+   * Publicação automática completa: trava atômica da publicação
+   * (`agendada → publicando`), claim da peça (`agendada → publicando` via
+   * `FluxoService` — máquina §10 + auditoria), upload (st3) e notificação
+   * de sucesso. Idempotência: a trava condicionada garante que só UM tick
+   * chega ao upload; quem perde a corrida sai sem efeito.
+   */
+  private async processarPublicacaoAutomatica(
+    repo: RepositorioAgenda,
+    projetoId: number,
+    publicacao: PublicacaoVencida,
+  ): Promise<void> {
+    // Trava atômica da publicação (idempotência do tick: dois ticks
+    // concorrentes publicam o mesmo id UMA vez só).
+    const travada = await repo.marcarPublicando(publicacao.id)
+    if (!travada) {
+      this.logger.debug(
+        `publicação ${String(publicacao.id)}: claim automático perdido (corrida) — sem upload`,
+      )
+      return
+    }
+
+    const claim = await this.fluxo!.transicaoPecaPublicador({
+      projetoId,
+      pecaId: publicacao.pecaId,
+      motivo: `claim do agendador para publicação automática ${String(publicacao.id)}`,
+      ator: ATOR_AGENDADOR_PUBLICACAO,
+    })
+    if (!claim.gravado) {
+      // Peça mudou de estado (ex.: recusada entre o gate e o tick): desfaz o
+      // claim da publicação e segue o v1 no próximo tick.
+      await repo.desfazerClaimPublicando(publicacao.id)
+      this.logger.warn(
+        `publicação ${String(publicacao.id)}: peça ${String(publicacao.pecaId)} não pôde ser ` +
+          `claimada para publicação automática — caminho manual no próximo tick`,
+      )
+      return
+    }
+
+    const upload = await this.uploader!.publicarPublicacaoAgendada({
+      projetoId,
+      publicacaoId: publicacao.id,
+      ator: ATOR_AGENDADOR_PUBLICACAO,
+    })
+
+    await this.entregarNotificacao(
+      repo,
+      notificacaoPublicadaAutomatica({
+        projetoId,
+        publicacaoId: publicacao.id,
+        pecaId: publicacao.pecaId,
+        upload,
+      }),
+    )
+  }
+
   /**
    * Erro transitório: `tentativas++` (coluna existente; backoff = próximo
    * tick). Esgotado o limite, o repositório faz o flip `falha_publish` na
    * mesma transação e o alerta segue pela mesma via de notificação.
+   *
+   * `publicando` = falha no caminho AUTOMÁTICO (o claim já foi ganho — a
+   * trava incrementa sobre `publicando`); `agendada` = caminho v1 manual.
    */
   private async tratarFalhaPublicacao(
     repo: RepositorioAgenda,
     projetoId: number,
     publicacao: PublicacaoVencida,
     erro: unknown,
+    emPublicando = false,
   ): Promise<void> {
-    const resultado = await repo.registrarTentativaFalha(
-      publicacao.id,
-      this.options.maxTentativas,
-    )
+    const resultado = emPublicando
+      ? await repo.registrarTentativaFalhaPublicando(
+          publicacao.id,
+          this.options.maxTentativas,
+        )
+      : await repo.registrarTentativaFalha(
+          publicacao.id,
+          this.options.maxTentativas,
+        )
     const motivo = mensagemErro(erro)
     if (!resultado.gravado) {
       this.logger.warn(
