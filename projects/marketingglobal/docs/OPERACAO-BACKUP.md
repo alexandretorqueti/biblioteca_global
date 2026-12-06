@@ -22,7 +22,11 @@ marketingglobal-<YYYYmmdd-HHMMSS>/
   metadados.json                      timestamp ISO, banco, driver, contagem de
                                       linhas por tabela, tamanhos (dump/assets/
                                       banco)
-  assets-manifest.txt                 sha256 + bytes por artefato
+  assets-manifest.txt                 sha256 + bytes por artefato do diretório
+                                      do backup (dump/assets/metadados)
+  assets-manifest-inner.txt           sha256 + bytes por arquivo DENTRO do
+                                      pacote de assets (usado pelo teste de
+                                      restore — subtarefa 3)
   logs/backup.log                     log estruturado (JSON por linha)
 ```
 
@@ -55,6 +59,8 @@ docker compose up -d backup
 | `BACKUP_GZIP` | `1` | Compacta dump e pacote de assets |
 | `BACKUP_STORAGE_DRIVER` | `STORAGE_DRIVER` | `local` (bind-mount) ou `s3` (mc mirror) |
 | `BACKUP_INTERVAL_SECONDS` | `86400` | Ciclo do agendador |
+| `RESTORE_LOG_DIR` | `<BACKUP_DIR>/logs` | Destino do log de operação do restore (`restore.log` + `restore-latest.txt`) |
+| `RESTORE_DB_NAME` | `<banco>_RESTORE_TEST` | Database scratch do restore (nunca o de produção) |
 
 ## Retenção
 
@@ -63,7 +69,51 @@ docker compose up -d backup
   semanas ISO mais recentes.
 - **Garantia:** o expurgo NUNCA remove o backup mais recente do destino.
 
-## Teste de restore (obrigatório após cada restore real; recomendado mensal)
+## Teste de restore automatizado (subtarefa 3 — encadeado no ciclo diário)
+
+`projects/marketingglobal/scripts/restore-marketingglobal.sh` restaura o
+backup mais recente (ou `--backup-dir DIR`) em **scratch** — database
+`<banco>_RESTORE_TEST` e diretório temporário de assets — **nunca em
+produção**. Valida:
+
+1. integridade física (gzip -t em dump e pacote de assets);
+2. contagem de linhas **por tabela** contra o `metadados.json` gravado pelo
+   backup (divergência ⇒ FAIL com diagnóstico tabela a tabela);
+3. sha256+bytes de cada arquivo do pacote contra o
+   `assets-manifest-inner.txt` (backups antigos sem o manifest interno caem
+   no fallback de manifest externo, com aviso no log);
+4. descarte obrigatório do scratch (database de teste removido, stage de
+   assets removido).
+
+O resultado é persistido em `logs/restore.log` (JSON por linha, no destino
+`RESTORE_LOG_DIR`, default `<BACKUP_DIR>/logs`) e em
+`restore-latest.txt` (relatório texto com timestamp UTC). Saída no stdout:
+`RESTORE_OK ...` ou FAIL com exit ≠ 0.
+
+```bash
+# do host (mesmas credenciais/convenções do backup):
+bash projects/marketingglobal/scripts/restore-marketingglobal.sh
+# backup específico, só assets, ou teste negativo de corrupção:
+bash projects/marketingglobal/scripts/restore-marketingglobal.sh --backup-dir <DIR> --skip-db
+bash projects/marketingglobal/scripts/restore-marketingglobal.sh --negative
+```
+
+**Encadeamento diário:** o CMD do serviço `backup` executa, a cada ciclo,
+`backup → restore-validação → descarte do scratch`. Falha de restore não
+derruba o container; o FAIL fica registrado no log de operação e a tentativa
+seguinte acontece no próximo ciclo.
+
+**Teste negativo:** `--negative` corrompe artificialmente uma CÓPIA do dump
+(o original nunca é tocado) e exige que o restore detecte e sinalize FAIL —
+cobertura automatizada em `projects/marketingglobal/scripts/test-restore-smoke.sh`.
+
+```bash
+bash projects/marketingglobal/scripts/test-restore-smoke.sh
+# esperado: RESTORE_POSITIVO_OK, LOG_E_RELATORIO_OK, NEGATIVE_DETECTADO_OK,
+#           MANIFEST_ADULTERADO_FAIL_OK, SMOKE_RESTORE_OK
+```
+
+## Teste de restore manual (obrigatório após cada restore real; recomendado mensal)
 
 ```bash
 # 1. Banco: restaurar o dump em database de teste

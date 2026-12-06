@@ -216,6 +216,36 @@ log "info" "assets empacotados arquivo=$(basename "$ASSETS_FILE") bytes=$(stat -
 
 log "info" "checksums gravados manifest=assets-manifest.txt artefatos=$(wc -l < "$MANIFEST")"
 
+# --- 4b) Manifest interno dos assets (sha256 por arquivo do pacote) ------------------
+# O restore (subtarefa 3) precisa conferir os ARQUIVOS dentro de assets.tar
+# contra os metadados gravados no backup. Gera assets-manifest-inner.txt com
+# caminho relativo + sha256 + bytes, lido diretamente do pacote (sem extração
+# permanente).
+INNER_MANIFEST="${RUN_DIR}/assets-manifest-inner.txt"
+# Extração única em stage temporário, sha256 por arquivo, stage descartado.
+INNER_STAGE="$(mktemp -d)"
+if [ "$BACKUP_GZIP" = "1" ]; then
+  gunzip -c "$ASSETS_FILE" | tar -xf - -C "$INNER_STAGE" 2>/dev/null || true
+else
+  tar -xf "$ASSETS_FILE" -C "$INNER_STAGE" 2>/dev/null || true
+fi
+{
+  printf '# sha256 + bytes por arquivo DENTRO do pacote de assets %s\n' "$TIMESTAMP"
+  find "$INNER_STAGE" -type f -print0 \
+    | sort -z \
+    | while IFS= read -r -d '' f; do
+        rel="${f#"$INNER_STAGE"/}"
+        printf '%s  %s  %s bytes\n' "$(sha256sum "$f" | awk '{print $1}')" "$rel" "$(stat -c%s "$f")"
+      done
+} > "$INNER_MANIFEST" 2>/dev/null || true
+rm -rf "$INNER_STAGE"
+if [ -s "$INNER_MANIFEST" ]; then
+  log "info" "manifest interno de assets gravado arquivo=assets-manifest-inner.txt entradas=$(( $(wc -l < "$INNER_MANIFEST") - 1 ))"
+else
+  log "aviso" "não foi possível gerar assets-manifest-inner.txt (pacote vazio ou tar indisponível)"
+  rm -f "$INNER_MANIFEST"
+fi
+
 # --- 5) Retenção: N diários + M semanais (preserva sempre o mais recente) ----------
 # Estado compartilhado entre as duas fases do expurgo (evita bug de pipe +
 # variável): atual = backup mais recente (NUNCA removido); keep = caminhos
