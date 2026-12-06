@@ -21,7 +21,11 @@
  * - `validarEscrita`: validação de consistência pós-Zod (chaves = props do
  *   Drizzle) com o banco aberto — FKs precisam pertencer ao mesmo escopo.
  * - `operacaoBloqueada`: operações integralmente vetadas para colaboradores
- *   (retorna o motivo → 403).
+ *   (retorna o motivo → 403). Consultada também com `"read"` em
+ *   listar/detalhar — extensões que bloqueiam o resource para QUALQUER
+ *   operação (ex.: a tabela `cofre` no marketingglobal) vetam a leitura
+ *   pelo CRUD genérico; implementações que só bloqueiam escritas devem
+ *   retornar `undefined` para `"read"`.
  * - `condicaoPivotOposto`: escopo da checagem de existência do lado oposto
  *   de pivôs N:N (ex.: tags da tarefa precisam ser da mesma organização).
  * - `posEscrita` (opcional): ação de negócio após o commit de create/update
@@ -42,7 +46,7 @@ export interface ContextoEscopoCrud {
   perfil: string
 }
 
-export type OperacaoEscopoCrud = "create" | "update" | "delete"
+export type OperacaoEscopoCrud = "create" | "update" | "delete" | "read"
 
 export interface ExtensaoEscopoCrud {
   /** Slug do projeto ao qual a extensão se aplica (1 extensão por slug). */
