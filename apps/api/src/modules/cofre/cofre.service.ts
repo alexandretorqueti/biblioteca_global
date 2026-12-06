@@ -171,6 +171,23 @@ export class CofreService {
     return comoMetadado(linha)
   }
 
+  /**
+   * EXPURGO (t13 — fechar a dívida "expurgo = t13" de `contas.service`):
+   * apaga a cifra da chave do banco do projeto. Desconectar chama isto para
+   * o segredo deixar de existir — depois daqui, `obter` da mesma chave dá
+   * `SegredoNaoEncontradoError` para sempre (nunca recupera o plaintext).
+   * Idempotente: chave ausente devolve `false` sem lançar. Log só metadado.
+   */
+  async expurgar(projetoId: number, chaveBruta: unknown): Promise<boolean> {
+    const chave = chaveValida(chaveBruta)
+    const repo = await this.repo(projetoValido(projetoId))
+    const removido = await repo.expurgar(chave)
+    this.logger.log(
+      `cofre: expurgo chave=${chave} removido=${String(removido)}`,
+    )
+    return removido
+  }
+
   // ── Consumo por ponteiro (REQ-I-006) ──────────────────────────────────
   // Ponteiros gravados em `contas.credencial_ref` e
   // `provedores_modelos.chave_ref` são o nome da chave no cofre; resolver é

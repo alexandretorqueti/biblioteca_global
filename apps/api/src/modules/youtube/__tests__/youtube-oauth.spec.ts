@@ -50,7 +50,6 @@ import { CofreCrypto } from "../../cofre/cofre-crypto"
 import { CofreService } from "../../cofre/cofre.service"
 import { RepositorioCofreMemoria } from "../../cofre/cofre-repositorio"
 import {
-  ACAO_CONTA_CONECTADA,
   ENTIDADE_CONTAS,
   RepositorioContasMemoria,
   ResolvedorContasMemoria,
@@ -910,7 +909,13 @@ describe("HttpTransporteYouTube (camada fetch injetável)", () => {
     try {
       const transporte = new HttpTransporteYouTube(envFixtura())
       const res = await transporte.postForm(OAUTH_URL_TOKEN, { grant_type: "refresh_token" })
-      expect(res).toEqual({ status: 200, corpo: { ok: 1 } })
+      // Subtarefa 2 (UC-08): a resposta passou a expor os cabeçalhos
+      // normalizados — necessários para ler as medidas de quota.
+      expect(res).toEqual({
+        status: 200,
+        corpo: { ok: 1 },
+        headers: { "content-type": "application/json" },
+      })
       expect(String(vistos[0]?.init.body)).toContain("grant_type=refresh_token")
       expect(
         String((vistos[0]?.init.headers as Record<string, string>)["content-type"]),

@@ -56,6 +56,11 @@ export interface RepositorioCofre {
     algoritmo: string
     versao: number
   }): Promise<LinhaCofre>
+  /**
+   * DELETE físico por `chave` (expurgo — t13): `true` quando uma cifra foi
+   * removida, `false` quando não havia nada a apagar. Idiempotente.
+   */
+  expurgar(chave: string): Promise<boolean>
 }
 
 /** Mapeia um projeto para o repositório do seu banco (ProjectDbFactory). */

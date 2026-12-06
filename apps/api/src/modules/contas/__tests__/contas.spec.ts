@@ -25,6 +25,7 @@
  *    do CrudModule e com AuthModule importado (scan estático do app.module —
  *    o grafo completo é do app-module-di.spec).
  */
+import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
@@ -206,11 +207,11 @@ describe("conectar — segredo só no cofre, conta recebe ponteiro", () => {
   })
 })
 
-// ── 2. desconectar: ponteiro removido, órfã permanece, com auditoria ───────
+// ── 2. desconectar: ponteiro removido + EXPURGO da cifra (t13) ────────────
 
-describe("desconectar — status/ponteiro/verificação e auditoria", () => {
-  it("seta desconectada + credencialRef=null + verificadoEm=now e audita", async () => {
-    const { controller, repoContas, repoCofre } = montar([contaFixtura({ id: 1 })])
+describe("desconectar — status/ponteiro/verificação, expurgo e auditoria", () => {
+  it("seta desconectada + credencialRef=null + verificadoEm=now, expurga a cifra e audita", async () => {
+    const { controller, repoContas, repoCofre, cofre } = montar([contaFixtura({ id: 1 })])
     await controller.conectar(PROJETO, USUARIO, "1", { credencial: CANARY })
 
     const antes = Date.now()
@@ -227,7 +228,7 @@ describe("desconectar — status/ponteiro/verificação e auditoria", () => {
     expect(gravada.credencialRef).toBeNull()
 
     // Auditoria append-only: segunda linha, sem conteúdo do segredo; a
-    // `chave_orfa` é o ponteiro (decisão: expurgo é da t13).
+    // `chave_expurgada` é o ponteiro (t13: o expurgo aconteceu aqui).
     expect(repoContas.auditoria).toHaveLength(2)
     const evento = repoContas.auditoria[1]!
     expect(evento.acao).toBe(ACAO_CONTA_DESCONECTADA)
@@ -236,21 +237,48 @@ describe("desconectar — status/ponteiro/verificação e auditoria", () => {
     expect(evento.payload).toEqual({
       credencial_ref: null,
       status_credencial: "desconectada",
-      chave_orfa: "conta/1/oauth",
+      chave_expurgada: "conta/1/oauth",
     })
     expect(JSON.stringify(repoContas.auditoria)).not.toContain(CANARY)
 
-    // Entrada órfã no cofre PERMANECE (expurgo = fluxo OAuth da t13).
-    expect(repoCofre.dump().map((l) => l.chave)).toEqual(["conta/1/oauth"])
+    // CRITÉRIO (t13): a cifra morre com a desconexão — nada recuperável.
+    expect(repoCofre.dump()).toHaveLength(0)
+    await expect(cofre.obter(1, "conta/1/oauth")).rejects.toThrow()
+    await expect(cofre.credencialConta(1, 1)).rejects.toThrow()
+    // Nem o token nem qualquer derivação (sha256) dele sobrevivem no banco.
+    const sha256 = createHash("sha256").update(CANARY).digest("hex")
+    const bruto = JSON.stringify(repoCofre.dump()) + JSON.stringify(repoContas.dump())
+    expect(bruto).not.toContain(CANARY)
+    expect(bruto).not.toContain(sha256)
   })
 
-  it("desconectar conta nunca conectada é idempotente e não inventa órfã", async () => {
+  it("cofre indisponível no expurgo: conta segue desconectada e a auditoria marca a órfã", async () => {
+    const { controller, repoContas, repoCofre } = montar([contaFixtura({ id: 3 })])
+    await controller.conectar(PROJETO, USUARIO, "3", { credencial: CANARY })
+    const espiao = vi.spyOn(repoCofre, "expurgar").mockRejectedValue(new Error("cofre em manutenção"))
+
+    const saida = await controller.desconectar(PROJETO, USUARIO, "3")
+
+    expect(saida.conta.statusCredencial).toBe("desconectada")
+    expect(saida.conta.credencialRef).toBeNull()
+    expect(espiao).toHaveBeenCalledWith("conta/3/oauth")
+    const payload = repoContas.auditoria[1]!.payload as Record<string, unknown>
+    expect(payload).toEqual({
+      credencial_ref: null,
+      status_credencial: "desconectada",
+      chave_orfa: "conta/3/oauth",
+    })
+    espiao.mockRestore()
+  })
+
+  it("desconectar conta nunca conectada é idempotente, não expurga nada nem inventa órfã", async () => {
     const { controller, repoContas, repoCofre } = montar([contaFixtura({ id: 4 })])
     const saida = await controller.desconectar(PROJETO, USUARIO, "4")
     expect(saida.conta.statusCredencial).toBe("desconectada")
     expect(saida.conta.credencialRef).toBeNull()
     expect(repoCofre.dump()).toHaveLength(0)
     expect(repoContas.auditoria[0]!.payload).not.toHaveProperty("chave_orfa")
+    expect(repoContas.auditoria[0]!.payload).not.toHaveProperty("chave_expurgada")
   })
 })
 
