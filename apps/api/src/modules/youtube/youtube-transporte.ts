@@ -24,7 +24,7 @@ import {
 
 /** JSON quando possível; `{ texto }` truncado quando não-JSON. */
 async function lerCorpo(res: Response): Promise<unknown> {
-  let texto = ""
+  let texto: string
   try {
     texto = await res.text()
   } catch {
@@ -74,6 +74,12 @@ export class HttpTransporteYouTube implements TransporteHttpYouTube {
       throw new ErroTransporteYoutube()
     }
     const corpo = await lerCorpo(res)
-    return { status: res.status, corpo }
+    // Cabeçalhos normalizados (minúsculas) — aditivo da subtarefa 2: o teste de
+    // conexão lê daqui as medidas de quota. Nunca contêm segredos.
+    const headers: Record<string, string> = {}
+    res.headers.forEach((valor, nome) => {
+      headers[nome.toLowerCase()] = valor
+    })
+    return { status: res.status, corpo, headers }
   }
 }

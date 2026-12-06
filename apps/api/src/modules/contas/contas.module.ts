@@ -74,7 +74,10 @@ import { TesterCredencial } from "./testadores/tester-credencial"
     },
     // ── teste de conexão (subtarefa 2) ─────────────────────────────────
     TesterCredencial,
-    // Multi-provider: a t13 acrescenta aqui o testador OAuth do YouTube.
+    // Multi-provider: a t13 pluga o testador real do YouTube por
+    // AUTO-REGISTRO (`registry.adicionar(this)` no construtor de
+    // TestadorYoutubeOAuth, fornecido em YoutubeModule) — evita import
+    // circular entre os módulos e mantém o curinga para os outros canais.
     { provide: TESTADORES_CONEXAO, useExisting: TesterCredencial },
     RegistryDeTestadoresConexao,
     TesteConexaoService,
@@ -87,6 +90,6 @@ import { TesterCredencial } from "./testadores/tester-credencial"
         criarListadorProjetosContasPadrao(coreDb),
     },
   ],
-  exports: [ContasService, CONTAS_REPOSITORIO_RESOLVEDOR],
+  exports: [ContasService, CONTAS_REPOSITORIO_RESOLVEDOR, RegistryDeTestadoresConexao],
 })
 export class ContasModule {}

@@ -35,6 +35,7 @@ import { YoutubeAutorizaController } from "./youtube-autoriza.controller"
 import { YoutubeCallbackController } from "./youtube-callback.controller"
 import { YoutubeOAuthService } from "./youtube-oauth.service"
 import { HttpTransporteYouTube } from "./youtube-transporte"
+import { TestadorYoutubeOAuth } from "./testador-conexao-youtube"
 import { YOUTUBE_TRANSPORTE } from "./youtube-tipos"
 
 @Module({
@@ -43,6 +44,10 @@ import { YOUTUBE_TRANSPORTE } from "./youtube-tipos"
   providers: [
     YoutubeOAuthService,
     { provide: YOUTUBE_TRANSPORTE, useClass: HttpTransporteYouTube },
+    // Teste de conexão real (UC-08, subtarefa 2): instancia-se no bootstrap
+    // e se auto-registra no RegistryDeTestadoresConexao (exportado por
+    // ContasModule) — sem import circular entre os módulos.
+    TestadorYoutubeOAuth,
   ],
   exports: [YoutubeOAuthService, YOUTUBE_TRANSPORTE],
 })

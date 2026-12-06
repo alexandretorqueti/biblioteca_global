@@ -249,7 +249,7 @@ export class ExpiraCredenciaisWorkerService implements OnModuleInit, OnModuleDes
     let status: string
     let motivo: string | null
     try {
-      const resultado = await testador.testar(conta, credencialPlana)
+      const resultado = await testador.testar(conta, credencialPlana, { projetoId })
       if (!resultado || !STATUS_TESTE_VALIDOS.includes(resultado.status)) {
         this.logger.warn(
           `expira-credenciais: conta ${String(conta.id)} — resultado inválido do testador; status mantido`,

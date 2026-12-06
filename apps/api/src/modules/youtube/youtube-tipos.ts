@@ -26,6 +26,13 @@ export const YOUTUBE_TRANSPORTE = Symbol("YOUTUBE_TRANSPORTE")
 export interface RespostaHttpYouTube {
   status: number
   corpo: unknown
+  /**
+   * Cabeçalhos da resposta com nomes normalizados em minúsculas (aditivo,
+   * subtarefa 2 — teste de conexão): é daqui que saem as medidas de quota da
+   * Data API (`x-youtube-used-tokens`/`x-youtube-quota-remaining`). Fake de
+   * teste antigo que devolve só `{ status, corpo }` continua válido.
+   */
+  headers?: Record<string, string>
 }
 
 /**
@@ -54,6 +61,26 @@ export const OAUTH_URL_TOKEN = "https://oauth2.googleapis.com/token"
  */
 export const API_URL_CANAL_PROPRIO =
   "https://www.googleapis.com/youtube/v3/channels?part=id&mine=true"
+
+/**
+ * Leitura completa do canal para o teste de conexão (subtarefa 2, UC-08):
+ * valida os escopos concedidos e devolve id/título/avatar do canal
+ * (`snippet`) e a playlist de uploads (`contentDetails`).
+ */
+export const API_URL_CANAL_TESTE_CONEXAO =
+  "https://www.googleapis.com/youtube/v3/channels?part=snippet,contentDetails&mine=true"
+
+/** Cabeçalho de medida de quota consumida pela chamada (minúsculo-canônico). */
+export const HEADER_QUOTA_USADA = "x-youtube-used-tokens"
+/** Cabeçalho de quota diária restante (minúsculo-canônico). */
+export const HEADER_QUOTA_RESTANTE = "x-youtube-quota-remaining"
+
+/**
+ * Custo de `videos.insert` na Data API v3 (1600 unidades) — limiar do aviso
+ * "sem quota hoje" no teste de conexão: quota restante abaixo disso significa
+ * que não há espaço para publicar hoje (conectividade NÃO é afetada).
+ */
+export const CUSTO_UPLOAD_YOUTUBE = 1600
 
 /** Escopos da macro #13: upload + analytics readonly + readonly. */
 export const ESCOPOS_OAUTH_YOUTUBE = [

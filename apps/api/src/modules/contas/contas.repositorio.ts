@@ -73,6 +73,13 @@ export interface GravacaoStatus {
   contaId: number
   statusCredencial: string
   verificadoEm: Date
+  /**
+   * Aditivo da t13 (teste de conexão real): texto de diagnóstico JSON vindo
+   * do testador (canal + quota, sem segredo) vai para a coluna `scopes` — o
+   * texto de diagnóstico já existente do schema. `undefined` = não toca;
+   * nunca há coluna nova.
+   */
+  diagnostico?: string | null
 }
 
 export interface RepositorioContas {
@@ -163,11 +170,20 @@ export class RepositorioContasMySql implements RepositorioContas {
   }
 
   async gravarStatus(input: GravacaoStatus): Promise<boolean> {
+    // `diagnostico` presente → reescreve o texto de diagnóstico (scopes);
+    // ausente → comportamento idêntico ao do curinga v1.
+    const setDiagnostico = input.diagnostico !== undefined
     const [res] = await this.executor.execute(
-      `UPDATE contas
-          SET status_credencial = ?, verificado_em = ?
-        WHERE id = ?`,
-      [input.statusCredencial, input.verificadoEm, input.contaId],
+      setDiagnostico
+        ? `UPDATE contas
+              SET status_credencial = ?, verificado_em = ?, scopes = ?
+            WHERE id = ?`
+        : `UPDATE contas
+              SET status_credencial = ?, verificado_em = ?
+            WHERE id = ?`,
+      setDiagnostico
+        ? [input.statusCredencial, input.verificadoEm, input.diagnostico, input.contaId]
+        : [input.statusCredencial, input.verificadoEm, input.contaId],
     )
     return Number((res as { affectedRows?: number }).affectedRows ?? 0) > 0
   }
@@ -228,6 +244,7 @@ export class RepositorioContasMemoria implements RepositorioContas {
       ...atual,
       statusCredencial: input.statusCredencial,
       verificadoEm: new Date(input.verificadoEm.getTime()),
+      ...(input.diagnostico !== undefined ? { scopes: input.diagnostico } : {}),
     })
     return true
   }

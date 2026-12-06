@@ -13,9 +13,10 @@
  * - `verificadoEm` é sempre carimbado pelo servidor (now()), nas duas pontas
  *   do fluxo — é a base do status de credencial (expiração simulada da
  *   subtarefa 2 atualiza exatamente este par statusCredencial+verificadoEm).
- * - Desconectar NÃO apaga o segredo do cofre: a entrada órfã permanece e o
- *   expurgo pertence ao fluxo OAuth real (t13). Decisão registrada na
- *   auditoria (`chave_orfa`) para o expurgo futuro ter de onde partir.
+ * - Desconectar APAGA o segredo do cofre (dívida "expurgo = t13" fechada
+ *   aqui): `desconectar` expurga a cifra após zerar o ponteiro; se o cofre
+ *   falhar, a auditoria registra a chave órfã (`chave_orfa`) — rastreável,
+ *   nunca um segredo.
  * - Mensagens de erro são estáticas: nenhum eco de body/credencial (padrão
  *   `corpoSegredos` do cofre.controller).
  */
@@ -192,8 +193,12 @@ export class ContasService {
 
   /**
    * DESCONECTAR: status `desconectada`, `credencialRef` null,
-   * `verificadoEm` now. A entrada no cofre NÃO é apagada (expurgo = t13); a
-   * auditoria registra a chave órfã — ponteiro, não segredo.
+   * `verificadoEm` now + EXPURGO da cifra no cofre (data da t13 — a dívida
+   * "expurgo = t13" morre aqui): depois do UPDATE da linha, a chave é
+   * apagada fisicamente e o segredo deixa de existir (`obter` da chave vira
+   * `SegredoNaoEncontradoError` para sempre). Se o cofre falhar, a linha
+   * segue desconectada e a auditoria registra `chave_orfa` — o órfão fica
+   * rastreável para expurgo manual, nunca o segredo.
    */
   async desconectar(entrada: EntradaDesconexao): Promise<{ conta: ContaPublica }> {
     const repo = await this.resolvedor.paraProjeto(entrada.projetoId)
@@ -209,6 +214,18 @@ export class ContasService {
     })
     if (!gravado) throw new ErroCorridaEstado()
 
+    // Expurgo best-effort: a desconexão da conta não pode falhar porque o
+    // cofre está indisponível — nesse caso a cifra sobrevive e a auditoria
+    // marca o órfão (comportamento documentado acima).
+    let expurgoFalhou = false
+    if (atual.credencialRef) {
+      try {
+        await this.cofre.expurgar(entrada.projetoId, atual.credencialRef)
+      } catch {
+        expurgoFalhou = true
+      }
+    }
+
     await repo.registrarAudit({
       ator: entrada.ator,
       acao: ACAO_CONTA_DESCONECTADA,
@@ -217,14 +234,18 @@ export class ContasService {
       payload: {
         credencial_ref: null,
         status_credencial: STATUS_CREDENCIAL_DESCONECTADA,
-        // Decisão documentada: segredo permanece no cofre (expurgo é da
-        // subtarefa de OAuth real — t13). `chave_orfa` marca para o expurgo.
-        ...(atual.credencialRef ? { chave_orfa: atual.credencialRef } : {}),
+        // Sem segredo no payload: só a chave (ponteiro). `chave_orfa` aparece
+        // quando o expurgo não conseguiu apagar a cifra (cofre indisponível).
+        ...(atual.credencialRef
+          ? expurgoFalhou
+            ? { chave_orfa: atual.credencialRef }
+            : { chave_expurgada: atual.credencialRef }
+          : {}),
       },
     })
 
     this.logger.log(
-      `contas: conta ${String(atual.id)} desconectada (ref=${String(atual.credencialRef ?? "null")})`,
+      `contas: conta ${String(atual.id)} desconectada (expurgo=${expurgoFalhou ? "pendente" : "feito"})`,
     )
 
     const conta = await repo.obterConta(atual.id)

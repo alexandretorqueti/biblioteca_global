@@ -12,8 +12,11 @@
  * 3. SEMPRE grava `statusCredencial` + `verificadoEm = now()` na conta —
  *   inclusive nos resultados `erro` (expiração simulada atualiza exatamente
  *   esse par; critérios da subtarefa) — via `gravarStatus`, que NÃO toca o
- *   ponteiro `credencial_ref`;
- * 4. responde apenas `{ status, verificadoEm, motivo }` com motivo estático.
+ *   ponteiro `credencial_ref`; quando o testador traz diagnóstico de canal
+ *   (t13), o texto JSON sem segredo vai para o texto de diagnóstico já
+ *   existente da conta — nenhuma coluna nova;
+ * 4. responde apenas `{ status, verificadoEm, motivo }` com motivo estático
+ *   (+ `canal`/`quotaRestante`/`aviso` quando o testador específico os traz).
  *
  * Exceção do testador, status fora do vocabulário e ausência de testador
  * também viram `erro` persistido — o teste nunca trava a esteira nem deixa a
@@ -58,6 +61,12 @@ export interface RespostaTesteConexao {
   status: StatusTesteConexao
   verificadoEm: Date
   motivo: string | null
+  /** Canal confirmado pelo testador real (t13) — dados públicos, ausente no curinga. */
+  canal?: { id: string; titulo: string; avatar: string | null }
+  /** Quota diária restante medida na chamada (t13), em unidades; null = indisponível. */
+  quotaRestante?: number | null
+  /** Aviso estático que não altera conectividade (t13: "sem quota hoje"). */
+  aviso?: string | null
 }
 
 @Injectable()
@@ -80,7 +89,7 @@ export class TesteConexaoService {
     if (!conta) throw new ErroContaNaoEncontrada()
 
     const credencialPlana = await this.resolverSegredo(entrada.projetoId, conta)
-    const resultado = await this.executarTestador(conta, credencialPlana)
+    const resultado = await this.executarTestador(conta, credencialPlana, entrada.projetoId)
 
     // SEMPRE persiste — inclusive em `erro` (critério da subtarefa). O
     // UPDATE condicional protege de corrida de estado (conta sumiu no meio).
@@ -89,6 +98,11 @@ export class TesteConexaoService {
       contaId: conta.id,
       statusCredencial: resultado.status,
       verificadoEm: agora,
+      // Diagnóstico do testador real (canal + quota, JSON sem segredo) vai
+      // para o texto de diagnóstico já existente — sem coluna nova.
+      ...(typeof resultado.diagnostico === "string" && resultado.diagnostico.length > 0
+        ? { diagnostico: resultado.diagnostico }
+        : {}),
     })
     if (!gravado) throw new ErroCorridaEstado()
 
@@ -109,7 +123,14 @@ export class TesteConexaoService {
       `contas: teste-conexao conta ${String(conta.id)} status=${resultado.status}`,
     )
 
-    return { status: resultado.status, verificadoEm: agora, motivo: resultado.motivo ?? null }
+    return {
+      status: resultado.status,
+      verificadoEm: agora,
+      motivo: resultado.motivo ?? null,
+      ...(resultado.canal ? { canal: resultado.canal } : {}),
+      ...(resultado.quota ? { quotaRestante: resultado.quota.restante } : {}),
+      ...(resultado.aviso ? { aviso: resultado.aviso } : {}),
+    }
   }
 
   /**
@@ -134,6 +155,7 @@ export class TesteConexaoService {
   private async executarTestador(
     conta: LinhaConta,
     credencialPlana: string | null,
+    projetoId: number,
   ): Promise<ResultadoTesteConexao> {
     const testador = this.registry.paraTipo(conta.canalTipo)
     if (!testador) {
@@ -141,7 +163,7 @@ export class TesteConexaoService {
     }
     let resultado: ResultadoTesteConexao
     try {
-      resultado = await testador.testar(conta, credencialPlana)
+      resultado = await testador.testar(conta, credencialPlana, { projetoId })
     } catch {
       return { status: STATUS_TESTE_ERRO, motivo: MOTIVO_FALHA_TESTADOR }
     }
@@ -152,6 +174,14 @@ export class TesteConexaoService {
       status: resultado.status,
       ...(typeof resultado.motivo === "string" && resultado.motivo.length > 0
         ? { motivo: resultado.motivo }
+        : {}),
+      ...(resultado.canal ? { canal: resultado.canal } : {}),
+      ...(resultado.quota ? { quota: resultado.quota } : {}),
+      ...(typeof resultado.aviso === "string" && resultado.aviso.length > 0
+        ? { aviso: resultado.aviso }
+        : {}),
+      ...(typeof resultado.diagnostico === "string" && resultado.diagnostico.length > 0
+        ? { diagnostico: resultado.diagnostico }
         : {}),
     }
   }

@@ -40,6 +40,8 @@ const SQL_GRAVAR = `INSERT INTO ${TABELA} (chave, valor_encrypted, algoritmo, ve
     algoritmo = VALUES(algoritmo),
     versao = VALUES(versao)`
 
+const SQL_EXPURGAR = `DELETE FROM ${TABELA} WHERE chave = ?`
+
 interface LinhaRaw {
   chave: string
   valor_encrypted: string | null
@@ -113,6 +115,11 @@ export class RepositorioCofreMySql implements RepositorioCofre {
     if (!gravado) throw new Error("Falha ao confirmar gravação no cofre")
     return gravado
   }
+
+  async expurgar(chave: string): Promise<boolean> {
+    const [res] = await this.executor.execute(SQL_EXPURGAR, [chave])
+    return Number((res as { affectedRows?: number }).affectedRows ?? 0) > 0
+  }
 }
 
 /** Implementação em memória para testes (mesmo contrato, sem MySQL). */
@@ -153,6 +160,10 @@ export class RepositorioCofreMemoria implements RepositorioCofre {
   /** Inspeção de teste: estado bruto da "tabela". */
   dump(): LinhaCofre[] {
     return Array.from(this.linhas.values()).map((l) => ({ ...l }))
+  }
+
+  async expurgar(chave: string): Promise<boolean> {
+    return this.linhas.delete(chave)
   }
 }
 
