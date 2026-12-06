@@ -36,6 +36,14 @@
  * `:slug/:resource`; a única superfície do cofre é o módulo dedicado
  * `/api/cofre` (gravação admin + listagem de metadados, nunca plaintext).
  *
+ * Atualização (macro #11, posição 12/14, subtarefa 1 — api_keys): o MESMO
+ * veto completo vale para `api_keys` (16ª entidade, lacuna registrada na
+ * ESPEC-CRUD — UC-10/REQ-NF-007): nem a leitura genérica expõe linhas
+ * (`token_hash` não transita por `:slug/:resource`), nem a escrita
+ * genérica cria/altera/revoga keys fora do fluxo auditado — a única
+ * superfície de gestão é o módulo dedicado `/api/apikeys` (token exibido
+ * uma única vez; toda operação gera audit_log).
+ *
  * Atualização (macro #11, subtarefa 4 — pipeline de arte): `jobs`, `pecas`
  * e `assets` têm escrita EXCLUSIVA do orquestrador (máquina de estados
  * `fila → gerando → pronta…`, artefatos imutáveis `rev_N` e dedup por hash).
@@ -92,6 +100,11 @@ export class MarketingglobalEscopo implements ExtensaoEscopoCrud {
   /** Cofre de segredos (infra da macro #11) — vetado no CRUD genérico. */
   private static readonly TABELA_COFRE = getTableName(
     schemaMarketingglobal.cofre,
+  )
+
+  /** API keys de serviço (macro #11, pos. 12/14) — vetado no CRUD genérico. */
+  private static readonly TABELA_API_KEYS = getTableName(
+    schemaMarketingglobal.apiKeys,
   )
 
   /**
@@ -225,6 +238,9 @@ export class MarketingglobalEscopo implements ExtensaoEscopoCrud {
   ): string | undefined {
     if (resource === MarketingglobalEscopo.TABELA_COFRE) {
       return `${MarketingglobalEscopo.TABELA_COFRE} é gerenciado pelo módulo dedicado do cofre: o CRUD genérico não lê nem escreve segredos`
+    }
+    if (resource === MarketingglobalEscopo.TABELA_API_KEYS) {
+      return `${MarketingglobalEscopo.TABELA_API_KEYS} é gerenciado pelo módulo dedicado /api/apikeys: o CRUD genérico não lê nem escreve API keys (hash e ponteiro do cofre só transitam pelo fluxo auditado)`
     }
     if (MarketingglobalEscopo.RECURSOS_ORQUESTRADOR.has(resource)) {
       const acao =
