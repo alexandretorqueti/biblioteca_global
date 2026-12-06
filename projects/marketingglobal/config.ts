@@ -3,7 +3,8 @@
  * (subtarefa 4 da tarefa macro "Modelo de dados, spec CRUD e provisionamento",
  * plano geracoes_projeto #11, posição 1/14).
  *
- * Fonte de verdade das telas: ./docs/ESPEC-CRUD.md (15 entidades, menus e
+ * Fonte de verdade das telas: ./docs/ESPEC-CRUD.md (16 entidades — a 16ª,
+ * `api_keys`, sem tela: gestão pelo módulo dedicado /api/apikeys; menus e
  * máscaras); fonte do modelo: ./schema.ts. Padrão operacional:
  * projects/vitrine-ia-loja-de-atendentes-virtuais/config.ts — grupos
  * explícitos com telas, fields com label/type/required, defaultOrderBy e

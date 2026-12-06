@@ -16,6 +16,15 @@
  * aes-256-gcm server-side, REQ-NF-005/REQ-I-006/REQ-F-027) — 16ª tabela,
  * fora das 15 entidades de CRUD da ESPEC-CRUD; segredo nunca em plaintext.
  *
+ * API para agentes (tarefa macro #11, posição 12/14, subtarefa 1): foi criada
+ * `api_keys` (17ª tabela) — 16ª ENTIDADE da ESPEC-CRUD, derivada de
+ * UC-10/REQ-NF-007 e LACUNA REGISTRADA no documento (não é tabela silenciosa).
+ * Texto puro da key nunca é persistido: `token_hash` (SHA-256, UNIQUE) +
+ * `chave_ref` (ponteiro do cofre para a cópia cifrada do token); o valor é
+ * exibido uma única vez na criação/rotação pelo módulo dedicado
+ * `/api/apikeys` (criação/rotação admin|gerente, revogação admin; tudo em
+ * audit_log).
+ *
  * Convenções aplicadas (padrão projects/vitrine-ia-loja-de-atendentes-virtuais):
  * - Chaves das `annotations` = nome REAL da coluna no banco (snake_case): o
  *   gerarFields consulta `anotacoes[coluna.name]` — chaves camelCase são
@@ -521,6 +530,43 @@ export const cofre = mysqlTable(
   (tabela) => [unique("cofre_chave_unica").on(tabela.chave)],
 )
 
+/**
+ * API key de servico para agentes (tarefa macro #11, posicao 12/14, subtarefa 1
+ * — UC-10/REQ-NF-007; 16a entidade da ESPEC-CRUD, lacuna registrada). O texto
+ * puro da key NUNCA e persistido aqui: `token_hash` e o SHA-256 hex (64 chars,
+ * UNIQUE — lookup de autenticacao) e `chave_ref` e o ponteiro do cofre para a
+ * copia CIFRADA do token (convencao `apikey/<id>/token`, mesma regra de
+ * provedores_modelos.chave_ref — REQ-NF-005/REQ-I-006). O valor e exibido uma
+ * unica vez na criacao/rotacao pelo modulo dedicado `/api/apikeys`; nenhuma
+ * rota de leitura o devolve. `escopos` e array JSON de identificadores (ex.:
+ * `briefs:criar`); `ultimo_uso_at` e carimbado pela autenticacao (subtarefa da
+ * API para agentes, mesmo plano). Ciclo de vida: `ativo` + `revogado_at` —
+ * rotacao invalida o hash anterior imediatamente; revogacao e admin-only.
+ * Toda operacao gera linha em audit_log (ator identificado).
+ */
+export const apiKeys = mysqlTable(
+  "api_keys",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    label: text("label").notNull(),
+    /** SHA-256 hex do token — UNIQUE; o valor em claro jamais aparece aqui. */
+    tokenHash: varchar("token_hash", { length: 64 }).notNull(),
+    /** Escopos concedidos (JSON array de strings — ex.: ["briefs:criar"]). */
+    escopos: json("escopos"),
+    ativo: boolean("ativo").notNull().default(true),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+    /** Carimbado pela autenticacao da API de agentes (leitura no painel). */
+    ultimoUsoAt: timestamp("ultimo_uso_at"),
+    /** Non-null ⇒ revogada (DELETE admin-only do modulo de gestao). */
+    revogadoAt: timestamp("revogado_at"),
+    /** PONTEIRO DO COFRE (`apikey/<id>/token`) — nunca o segredo. */
+    chaveRef: text("chave_ref"),
+  },
+  (tabela) => [unique("api_keys_token_hash_unico").on(tabela.tokenHash)],
+)
+
 // ============================================================================
 // RELATIONS (drizzle) — joins para selects tipados
 // ============================================================================
@@ -889,5 +935,27 @@ export const annotations: FormAnnotationsPorTabela = {
     versao: { label: "Versão", disabled: true, helperText: "Rotação incrementa" },
     criado_em: { label: "Criado em", disabled: true },
     atualizado_em: { label: "Atualizado em", disabled: true },
+  },
+  api_keys: {
+    label: { label: "Rótulo", required: true, fullWidth: true },
+    token_hash: {
+      label: "Hash do token",
+      disabled: true,
+      sensitive: true,
+      helperText: "SHA-256 do token — o texto puro nunca é armazenado nem exibido",
+    },
+    escopos: {
+      label: "Escopos",
+      helperText: "JSON de escopos concedidos (ex.: [\"briefs:criar\"]) — definidos pela API de agentes",
+    },
+    ativo: { label: "Ativa", disabled: true },
+    criado_em: { label: "Criado em", disabled: true },
+    ultimo_uso_at: { label: "Último uso", disabled: true, helperText: "Carimbado pela autenticação de agentes" },
+    revogado_at: { label: "Revogada em", disabled: true },
+    chave_ref: {
+      label: "Chave no cofre",
+      sensitive: true,
+      helperText: "Ponteiro do cofre (apikey/<id>/token) — a cifra jamais aparece no formulário",
+    },
   },
 }
