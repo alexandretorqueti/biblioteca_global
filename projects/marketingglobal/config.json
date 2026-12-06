@@ -1146,6 +1146,16 @@
           "path": "provedores_modelos",
           "icon": "settings",
           "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-provedores"
+          }
+        },
+        {
+          "id": "provedores_modelos_cadastro",
+          "label": "Provedores (cadastro)",
+          "path": "provedores_cadastro",
+          "icon": "list",
+          "screen": {
             "kind": "cadastro",
             "resource": "provedores_modelos",
             "title": "Provedores & Modelos",
@@ -1200,9 +1210,9 @@
                 "label": "Custo unitário",
                 "type": "money",
                 "required": false,
-                "helperText": "Custo por unidade, em centavos de BRL",
                 "currency": "BRL",
-                "currencyLocale": "pt-BR"
+                "currencyLocale": "pt-BR",
+                "helperText": "Custo por unidade, em centavos de BRL"
               },
               {
                 "name": "unidadeCusto",
@@ -1216,9 +1226,9 @@
                 "label": "Chave no cofre",
                 "type": "text",
                 "required": false,
-                "helperText": "Ponteiro do cofre — a chave cifrada jamais aparece no formulário",
                 "insertable": false,
-                "editable": false
+                "editable": false,
+                "helperText": "Ponteiro do cofre — a chave cifrada jamais aparece no formulário"
               }
             ],
             "overrides": {

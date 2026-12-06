@@ -14,6 +14,7 @@ import ContasScreen, { componentId as contasId } from "./ContasScreen"
 import DashboardScreen, { componentId as dashboardId } from "./DashboardScreen"
 import ManualScreen, { componentId as manualId } from "./ManualScreen"
 import ProducaoScreen, { componentId as producaoId } from "./ProducaoScreen"
+import ProvedoresScreen, { componentId as provedoresId } from "./ProvedoresScreen"
 
 /** Telas customizadas do marketingglobal, indexadas pelo componentId. */
 export const customScreens = {
@@ -24,4 +25,5 @@ export const customScreens = {
   [dashboardId]: DashboardScreen,
   [manualId]: ManualScreen,
   [producaoId]: ProducaoScreen,
+  [provedoresId]: ProvedoresScreen,
 }

@@ -34,8 +34,15 @@
  *   apps/api/src/modules/crud/escopo/gestao-tarefas-global.escopo.ts.
  * - Segredos só como PONTEIRO do cofre: `credencialRef` (contas) e
  *   `chaveRef` (provedores_modelos) nunca entram em formulário de
- *   criação/edição (insertable/editable false); a grade exibe o ponteiro com
- *   helperText de esclarecimento (REQ-D-010, REQ-D-004).
+ *   criação/edição (insertable/editable false); a grade genérica exibe o
+ *   ponteiro com helperText de esclarecimento (REQ-D-010, REQ-D-004). Nas
+ *   telas custom que manuseiam segredo (Contas, Provedores & Modelos) nem o
+ *   ponteiro é renderizado: a coluna mostra metadados do cofre
+ *   (definida — vN · data), obtidos por endpoint dedicado, nunca o valor.
+ *   Provedores & Modelos segue o precedente Kanban/Jobs: a tela custom com
+ *   fluxo de chave coexiste com a declaração cadastro de referência
+ *   (`provedores_modelos_cadastro`), que preserva campos/máscaras do CRUD
+ *   genérico (money/BRL/pt-BR em custoUnitarioCentavos).
  * - Campos de fluxo (transições por telas custom/orquestrador, NÃO pelo
  *   CRUD): briefs.status, jobs.status e demais colunas do orquestrador
  *   (provider/modelo/promptFinal/custoReal/attempt/rev/logs/inicio/fim/
@@ -837,10 +844,33 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // Provedores & Modelos com fluxo de chave via cofre (macro #11,
+          // subtarefa 3): tela custom (padrão Contas) porque a grade genérica
+          // não suporta row-action com entrada write-only nem coluna remota —
+          // o status da chave vem do endpoint de metadados
+          // GET /api/cofre/provedores/:id/chave, nunca da linha. A chave é
+          // gravada só por POST /api/cofre/segredos (input type=password,
+          // nunca repopulado/re-buscado); `chaveRef` (insertable/editable
+          // false no schema) não aparece no formulário nem na grade — só
+          // metadados (definida — vN · data). Registro via screens/registry.ts.
           id: "provedores_modelos",
           label: "Provedores & Modelos",
           path: "provedores_modelos",
           icon: "settings",
+          screen: { kind: "custom", componentId: "marketingglobal-provedores" },
+        },
+        {
+          // Referência de cadastro genérico de provedores_modelos (precedente
+          // Kanban/Jobs do grupo Produção): a declaração cadastro permanece
+          // na config como fonte de verdade dos campos/máscaras do CRUD —
+          // custoUnitarioCentavos money/BRL/pt-BR e chaveRef insertable/
+          // editable false (REQ-D-004/REQ-D-010). A experiência com fluxo de
+          // chave via cofre vive na tela custom acima; nesta grade genérica o
+          // ponteiro aparece com helperText, nunca o valor da chave.
+          id: "provedores_modelos_cadastro",
+          label: "Provedores (cadastro)",
+          path: "provedores_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "provedores_modelos",
