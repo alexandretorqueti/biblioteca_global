@@ -650,9 +650,19 @@ it("override salvo aponta para modelo inativo: opção desabilitada exibe o valo
   abrirSelect("select-etapa-imagem")
   const preservada = await screen.findByTestId("opcao-etapa-imagem-preservado")
   expect(preservada.getAttribute("aria-disabled")).toBe("true")
-  // item desabilitado: clique não seleciona nem troca o valor (menu segue aberto)
+  // item desabilitado: clique não seleciona nem troca o valor. No MUI 7 o
+  // Select fecha o menu mesmo no clique em item desabilitado (tabindex=-1
+  // passa no guard de handleItemClick e update(false) roda); aguardamos o
+  // fechamento natural. NÃO disparar Escape aqui: com o listbox em transição
+  // de saída e o modal do menu já removido do ModalManager, o Escape vazava
+  // para o Dialog pai (onClose escapeKeyDown) e fechava o form sem PUT —
+  // flake que bloqueou o gate pre_deploy (bloqueio 3659, 2026-12-06).
   fireEvent.click(preservada)
-  await fecharMenu()
+  await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument())
+  // o valor salvo segue exibido após o clique na opção desabilitada
+  expect(
+    (screen.getByTestId("select-etapa-imagem").querySelector('[role="combobox"]') as HTMLElement).textContent,
+  ).toContain("FLUX dev (inativo)")
   // salvar sem tocar em nada → providerId 204 permanece (não apagamos em silêncio)
   fireEvent.click(screen.getByTestId("botao-confirmar-form"))
   await waitFor(() => expect(screen.queryByTestId("input-titulo")).toBeNull())
