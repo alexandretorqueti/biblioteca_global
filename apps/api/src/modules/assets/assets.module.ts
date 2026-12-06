@@ -29,6 +29,15 @@
  * DFS do grafo e o posicionamento anti-shadow das specs vizinhas). O leitor
  * de conteúdo resolve `StorageService` TARDE via ModuleRef (lazy) para não
  * adicionar aresta de grafo na ordem de inicialização.
+ *
+ * Subtarefa 4 (reuso e remix, REQ-F-034): `AssetsReusoController` soma as
+ * três rotas de 4 segmentos (`:slug/assets/:id/referenciar|remixar|cadeia`)
+ * no MESMO módulo — a mesma ordem de registro cobre o anti-shadowing (o
+ * catch-all do CRUD vai no máximo a 3 segmentos, e nenhuma extensão usa o
+ * 2º segmento literal `assets` com 4 segmentos). A superfície de dados é
+ * `ASSETS_REUSO_RESOLVEDOR` (banco do projeto via PROJECT_DB_FACTORY; em
+ * teste sobrescreve-se o token com `ResolvedorReusoMemoria` — nenhum MySQL
+ * na suíte unitária, mesma regra dos tokens vizinhos).
  */
 import { Module } from "@nestjs/common"
 import { ModuleRef } from "@nestjs/core"
@@ -40,6 +49,13 @@ import { AssetsController } from "./assets.controller"
 import { AssetsService } from "./assets.service"
 import { AssetsEscritaController } from "./assets.escrita.controller"
 import { AssetsEscritaService } from "./assets.escrita.service"
+import { AssetsReusoController } from "./assets.reuso.controller"
+import { AssetsReusoService } from "./assets.reuso.service"
+import {
+  ASSETS_REUSO_RESOLVEDOR,
+  criarResolvedorReusoAssetsPadrao,
+  type ResolvedorDeReusoAssets,
+} from "./assets.reuso"
 import {
   ASSETS_ESCRITA_RESOLVEDOR,
   ASSETS_LEITOR_CONTEUDO,
@@ -56,10 +72,11 @@ import {
 
 @Module({
   imports: [AuthModule],
-  controllers: [AssetsController, AssetsEscritaController],
+  controllers: [AssetsController, AssetsEscritaController, AssetsReusoController],
   providers: [
     AssetsService,
     AssetsEscritaService,
+    AssetsReusoService,
     {
       provide: ASSETS_REPOSITORIO_RESOLVEDOR,
       inject: [PROJECT_DB_FACTORY],
@@ -71,6 +88,14 @@ import {
       inject: [PROJECT_DB_FACTORY],
       useFactory: (factory: ProjectDbFactory): ResolvedorDeEscritaAssets =>
         criarResolvedorEscritaAssetsPadrao(factory),
+    },
+    {
+      // Subtarefa 4: mesma origem de conexão da escrita/leitura; o reuso
+      // compõe `EscritaAssetsMySql` — um único INSERT de assets no módulo.
+      provide: ASSETS_REUSO_RESOLVEDOR,
+      inject: [PROJECT_DB_FACTORY],
+      useFactory: (factory: ProjectDbFactory): ResolvedorDeReusoAssets =>
+        criarResolvedorReusoAssetsPadrao(factory),
     },
     {
       // StorageService resolvido TARDE (no primeiro hash calculado): evita
@@ -88,8 +113,10 @@ import {
   exports: [
     AssetsService,
     AssetsEscritaService,
+    AssetsReusoService,
     ASSETS_REPOSITORIO_RESOLVEDOR,
     ASSETS_ESCRITA_RESOLVEDOR,
+    ASSETS_REUSO_RESOLVEDOR,
     ASSETS_LEITOR_CONTEUDO,
   ],
 })
