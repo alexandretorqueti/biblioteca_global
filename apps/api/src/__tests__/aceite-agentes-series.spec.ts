@@ -236,6 +236,9 @@ function repoFluxoFake(): RepositorioFluxo {
     async aplicarTransicaoPublicador() {
       return { gravado: false }
     },
+    async claimPublicando() {
+      return { gravado: false }
+    },
   }
 }
 

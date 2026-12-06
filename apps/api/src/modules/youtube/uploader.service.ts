@@ -124,9 +124,9 @@ export class UploaderService {
         `publicação ${String(args.publicacaoId)} não existe no escopo deste projeto`,
       )
     }
-    if (publicacao.status !== "agendada") {
+    if (!["agendada", "publicando"].includes(publicacao.status)) {
       throw new Error(
-        `publicação ${String(publicacao.id)} está em "${publicacao.status}" — só "agendada" publica automaticamente`,
+        `publicação ${String(publicacao.id)} está em "${publicacao.status}" — só "agendada" (caminho direto) ou "publicando" (claim do agendador, st4) publica automaticamente`,
       )
     }
 

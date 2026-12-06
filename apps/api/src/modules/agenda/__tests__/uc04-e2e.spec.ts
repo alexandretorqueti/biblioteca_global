@@ -116,6 +116,8 @@ interface PecaRow {
   artefinal_url: string | null
   thumbnail_url: string | null
   peca_origem_id: number | null
+  /** Gate do caminho automático (st4): default false, como o schema. */
+  auto_publish_allowed?: number | boolean | null
 }
 
 interface PublicacaoRow {
@@ -149,6 +151,8 @@ interface CanalRow {
   tipo: string
   nome: string
   janela_padrao: string | null
+  /** Vínculo conta↔canal (gate automático st4); null = sem conta. */
+  conta_id?: number | null
 }
 
 interface AuditRow {
@@ -309,6 +313,59 @@ function criarPoolFake(banco: Banco): MySqlPool {
       }
       return [[{ real_centavos: real, estimado_centavos: estimado }], []]
     }
+    if (/FROM publicacoes pub\s+LEFT JOIN pecas/i.test(s)) {
+      // listarPublicacoesVencidas (agendador, JOIN da peça para o gate
+      // `auto_publish_allowed` — st4).
+      const ate = String(args[0])
+      const tentativasMax = Number(args[1])
+      const limite = Number(/LIMIT (\d+)/i.exec(s)?.[1] ?? "50")
+      const linhas = banco.publicacoes
+        .filter(
+          (p) =>
+            p.status === "agendada" &&
+            p.agendado_para !== null &&
+            p.agendado_para <= ate &&
+            (p.tentativas ?? 0) < tentativasMax,
+        )
+        .sort(
+          (a, b) =>
+            String(a.agendado_para).localeCompare(String(b.agendado_para)) ||
+            a.id - b.id,
+        )
+        .slice(0, limite)
+        .map((p) => {
+          const peca = banco.pecas.find((x) => x.id === p.peca_id)
+          return {
+            id: p.id,
+            peca_id: p.peca_id,
+            canal_id: p.canal_id,
+            status: p.status,
+            tentativas: p.tentativas,
+            agendado_para: p.agendado_para,
+            auto_publish_allowed: peca?.auto_publish_allowed ? 1 : 0,
+          }
+        })
+      return [linhas, []]
+    }
+    if (/FROM publicacoes pub/i.test(s)) {
+      // obterGatePublicacaoAuto (st4): peça + canal + conta (LEFT JOIN).
+      const pub = banco.publicacoes.find((p) => p.id === Number(args[0]))
+      if (!pub) return [[], []]
+      const peca = banco.pecas.find((x) => x.id === pub.peca_id)
+      const canal = banco.canais.find((x) => x.id === pub.canal_id)
+      return [
+        [
+          {
+            peca_status: peca?.status ?? null,
+            auto_publish_allowed: peca?.auto_publish_allowed ? 1 : 0,
+            canal_tipo: canal?.tipo ?? null,
+            conta_id: canal?.conta_id ?? null,
+            status_credencial: null,
+          },
+        ],
+        [],
+      ]
+    }
     if (/\bFROM publicacoes\b/i.test(s)) {
       if (/short_code = \?/i.test(s)) {
         const pub = banco.publicacoes.find((p) => p.short_code === String(args[0]))
@@ -323,7 +380,8 @@ function criarPoolFake(banco: Banco): MySqlPool {
         return [linhas, []]
       }
       if (/agendado_para <= \?/i.test(s)) {
-        // listarPublicacoesVencidas (agendador)
+        // listarPublicacoesVencidas (agendador) — projeta também
+        // `auto_publish_allowed` da peça (gate do caminho automático, st4).
         const ate = String(args[0])
         const tentativasMax = Number(args[1])
         const limite = Number(/LIMIT (\d+)/i.exec(s)?.[1] ?? "50")
@@ -341,7 +399,10 @@ function criarPoolFake(banco: Banco): MySqlPool {
               a.id - b.id,
           )
           .slice(0, limite)
-          .map((p) => ({ ...p }))
+          .map((p) => {
+            const peca = banco.pecas.find((x) => x.id === p.peca_id)
+            return { ...p, auto_publish_allowed: peca?.auto_publish_allowed ? 1 : 0 }
+          })
         return [linhas, []]
       }
       const pub = banco.publicacoes.find((x) => x.id === Number(args[0]))
@@ -374,16 +435,27 @@ function criarPoolFake(banco: Banco): MySqlPool {
         if (pub) pub.status = "manual_pendente"
         return [{ affectedRows: pub ? 1 : 0 }, []]
       }
-      if (/SET tentativas = COALESCE\(tentativas, 0\) \+ 1/i.test(s)) {
+      if (/SET status = 'publicando'/i.test(s)) {
         const pub = banco.publicacoes.find(
           (p) => p.id === Number(args[0]) && p.status === "agendada",
+        )
+        if (pub) pub.status = "publicando"
+        return [{ affectedRows: pub ? 1 : 0 }, []]
+      }
+      if (/SET tentativas = COALESCE\(tentativas, 0\) \+ 1/i.test(s)) {
+        const pub = banco.publicacoes.find(
+          (p) =>
+            p.id === Number(args[0]) &&
+            (p.status === "agendada" || p.status === "publicando"),
         )
         if (pub) pub.tentativas = (pub.tentativas ?? 0) + 1
         return [{ affectedRows: pub ? 1 : 0 }, []]
       }
       if (/SET status = 'falha_publish'/i.test(s)) {
         const pub = banco.publicacoes.find(
-          (p) => p.id === Number(args[0]) && p.status === "agendada",
+          (p) =>
+            p.id === Number(args[0]) &&
+            (p.status === "agendada" || p.status === "publicando"),
         )
         if (pub) pub.status = "falha_publish"
         return [{ affectedRows: pub ? 1 : 0 }, []]
