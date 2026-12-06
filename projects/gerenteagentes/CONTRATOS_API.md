@@ -1,8 +1,14 @@
 # Contratos de API — Gerente Agentes
 
-**Versão:** 1.3 (2026-12-01)
+**Versão:** 1.4 (2026-12-06)
 **Base URL:** `/api/gerenteagentes` (API da plataforma)
 **Auth:** JWT de usuário autenticado (escopo do projeto via token)
+
+> **Nota v1.4 (2026-12-06):** `POST /api/gerenteagentes/tarefas` passa a aceitar
+> o campo **opcional** `funcionalidadeId` (vínculo a funcionalidade — [§8](#8-funcionalidades-gf2)
+> — já na criação da tarefa; ver §3.1). Semântica `NULL` = sem vínculo, fluxo de
+> deploy inalterado. A UI do Mapa de agentes (diálogo *Nova tarefa*) ganhou o
+> campo **Funcionalidades** coberto por `screens/__tests__/OperationMapScreen.novaTarefaFuncionalidade.test.tsx`.
 
 > **Nota v1.3 (2026-12-01):** adicionada a [§8 Funcionalidades (GF2)](#8-funcionalidades-gf2) — CRUD de
 > funcionalidades (blocos de tarefas que deployam juntos), vínculo de tarefa
@@ -330,7 +336,18 @@ compatibilidade temporária com o cadastro hierárquico.
 > motor via `tarefa.projetoId` no momento do start.
 
 ```json
-// Request
+// Request — com vínculo opcional a uma funcionalidade (v1.4)
+{
+  "managedProjectId": 2,
+  "titulo": "Implementar autenticação",
+  "descricao": "Criar sistema de login com email/senha",
+  "dependsOnTaskIds": [12, 13],
+  "dependsOnTaskId": 12,
+  "autoStart": false,
+  "funcionalidadeId": 1
+}
+
+// Request — sem vínculo (comportamento idêntico ao anterior à v1.4)
 {
   "managedProjectId": 2,
   "titulo": "Implementar autenticação",
@@ -351,12 +368,32 @@ compatibilidade temporária com o cadastro hierárquico.
   "hardTimeoutMs": null,
   "dependsOnTaskIds": [12, 13],
   "dependsOnTaskId": 12,
+  "funcionalidadeId": 1,
   "autoStart": false,
   "bootRetryCount": 0,
   "createdAt": "2026-08-18T14:30:00Z",
   "updatedAt": "2026-08-18T14:30:00Z"
 }
 ```
+
+**`funcionalidadeId` (opcional, v1.4):** vínculo da tarefa a uma funcionalidade
+(bloco de deploy — [§8](#8-funcionalidades-gf2)) **já na criação**, gravado em
+`tarefas.funcionalidade_id` na mesma transação do INSERT da tarefa. Semântica:
+
+- **Ausente ou `null`** → `funcionalidade_id = NULL`: tarefa **sem vínculo**,
+  segue o fluxo de deploy atual (lote padrão), sem retenção. O controller
+  normaliza `undefined → null` e o comportamento é **inalterado** em relação
+  à v1.3;
+- **ID válido da mesma funcionalidade do projeto gerenciado** → ID persistido
+  (equivalente a criar sem vínculo e depois chamar a rota de vinculação §8.3);
+- **ID inexistente** → **404** (`Funcionalidade não encontrada`); nenhuma tarefa é criada;
+- **Funcionalidade de outro projeto** (`projectSlug` divergente do
+  `managedProjectId`) → **400** (`Funcionalidade pertence ao projeto "X", não a "Y"`);
+  nenhuma tarefa é criada;
+- **ID não inteiro seguro ou não positivo** → **400** (`funcionalidadeId inválido`).
+
+A validação ocorre **antes** de abrir a transação de criação: em caso de falha,
+nenhum INSERT acontece.
 
 **GET /api/gerenteagentes/tarefas?projetoId=:managedProjectId**
 Lista tarefas do projeto gerenciado.
@@ -819,6 +856,10 @@ atualiza `tarefas.updated_at`. Re-vínculo é permitido (sobrescreve o vínculo
 anterior). **Tarefa sem vínculo (`funcionalidade_id = NULL`) tem comportamento
 de deploy inalterado** — não é afetada por esta rota.
 
+> **Nota v1.4:** o vínculo também pode ser estabelecido **já na criação** da
+> tarefa via `funcionalidadeId` opcional em `POST /api/gerenteagentes/tarefas`
+> (ver §3.1) — mesma semântica e mesmas validações (404/400).
+
 ```json
 // Response 200 — tarefa atualizada + resumo da funcionalidade vinculada
 {
@@ -925,3 +966,14 @@ ausente, usa o e-mail/usuário autenticado (fallback `usuario`).
 | `autorizadoEm` | ISO-8601 \| null | timestamp da última autorização |
 | `ambienteTesteUrl` | string \| null | ambiente de testes por funcionalidade (§7 do doc) |
 | `createdAt` / `updatedAt` | ISO-8601 | |
+
+### 8.8 Testes de referência (criação de tarefa com/sem funcionalidade)
+
+Cobertura automatizada do contrato v1.4 (criação de tarefa e campo
+Funcionalidades no diálogo *Nova tarefa* do Mapa de agentes):
+
+| Arquivo | Escopo |
+|---|---|
+| `projects/gerenteagentes/api/__tests__/gerenteagentes.controller.task-create.spec.ts` | Controller repassa `funcionalidadeId` ao serviço quando informado; normaliza ausente/`null` para `null` sem alterar o comportamento. |
+| `projects/gerenteagentes/api/__tests__/gerenteagentes.service.task-create-funcionalidade.spec.ts` | Serviço: vínculo do mesmo projeto gravado em `tarefas.funcionalidade_id` na MESMA transação; inexistente → 404 sem criar; de outro projeto → 400 sem criar; sem `funcionalidadeId` (ausente/`null`) → `funcionalidade_id = NULL` sem consultar a tabela. |
+| `projects/gerenteagentes/screens/__tests__/OperationMapScreen.novaTarefaFuncionalidade.test.tsx` | Diálogo *Nova tarefa* (Mapa de agentes): seleção de projeto carrega as funcionalidades e o POST envia `funcionalidadeId` numérico; trocar o projeto reseta a seleção; envio sem seleção não envia `funcionalidadeId`; erro/403 na carga degrada para lista vazia sem bloquear a criação; `TarefaForm` sem a prop `funcionalidades` não renderiza o campo (comportamento da `NovaTarefaScreen` preservado). |
