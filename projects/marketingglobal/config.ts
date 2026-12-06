@@ -42,7 +42,10 @@
  *   Provedores & Modelos segue o precedente Kanban/Jobs: a tela custom com
  *   fluxo de chave coexiste com a declaração cadastro de referência
  *   (`provedores_modelos_cadastro`), que preserva campos/máscaras do CRUD
- *   genérico (money/BRL/pt-BR em custoUnitarioCentavos).
+ *   genérico (money/BRL/pt-BR em custoUnitarioCentavos). Agentes segue o
+ *   mesmo precedente (`agentes_config_cadastro`): a tela custom restringe o
+ *   seletor de modelo default aos ativos e traduz o 409 de agenteId único em
+ *   mensagem clara.
  * - Campos de fluxo (transições por telas custom/orquestrador, NÃO pelo
  *   CRUD): briefs.status, jobs.status e demais colunas do orquestrador
  *   (provider/modelo/promptFinal/custoReal/attempt/rev/logs/inicio/fim/
@@ -809,10 +812,32 @@ const configBase: GeradorSistemaConfig = {
       label: "Configurações",
       items: [
         {
+          // Agentes com modelo default (macro #11, subtarefa 4): tela custom
+          // (padrão Provedores/Contas) porque a grade genérica não restringe o
+          // multipleChoice de `modeloDefaultId` aos provedores/modelos ATIVOS
+          // nem traduz o 409 de `agentes_config_agente_id_unico` em mensagem
+          // clara sobre `agenteId`. A tela grava as mesmas colunas do CRUD
+          // genérico e o default alterado aqui vale para novos briefs sem
+          // override (precedência do orquestrador: modeloOverrides >
+          // agentes_config.modeloDefaultId > 1ª linha ativa do catálogo).
+          // Registro via screens/registry.ts.
           id: "agentes_config",
           label: "Agentes",
           path: "agentes_config",
           icon: "people",
+          screen: { kind: "custom", componentId: "marketingglobal-agentes" },
+        },
+        {
+          // Referência de cadastro genérico de agentes_config (precedente
+          // Provedores/Kanban): a declaração cadastro permanece na config como
+          // fonte de verdade dos campos/máscaras do CRUD — nome/agenteId
+          // required, agenteId único (helperText) e modeloDefaultId
+          // multipleChoice de provedores_modelos. A experiência com seletor
+          // restrito a ativos vive na tela custom acima.
+          id: "agentes_config_cadastro",
+          label: "Agentes (cadastro)",
+          path: "agentes_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "agentes_config",

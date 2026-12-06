@@ -1092,6 +1092,16 @@
           "path": "agentes_config",
           "icon": "people",
           "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-agentes"
+          }
+        },
+        {
+          "id": "agentes_config_cadastro",
+          "label": "Agentes (cadastro)",
+          "path": "agentes_cadastro",
+          "icon": "list",
+          "screen": {
             "kind": "cadastro",
             "resource": "agentes_config",
             "title": "Agentes",

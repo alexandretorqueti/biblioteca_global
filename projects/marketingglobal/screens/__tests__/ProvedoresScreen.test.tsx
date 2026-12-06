@@ -332,10 +332,12 @@ it("config declara 'Provedores & Modelos' no grupo configuracoes como tela custo
   expect(chaveRef?.insertable).toBe(false)
   expect(chaveRef?.editable).toBe(false)
 
-  // vizinhos do grupo não foram tocados: Agentes e Parâmetros seguem cadastro
+  // vizinhos do grupo: Agentes virou tela custom na subtarefa 4 deste mesmo
+  // macro (a declaração cadastro permaneceu como referência
+  // 'agentes_config_cadastro'); Parâmetros segue cadastro genérico.
   const agentes = grupo?.items?.find((i) => i.id === "agentes_config")
   const params = grupo?.items?.find((i) => i.id === "configuracoes")
-  expect(agentes?.screen?.kind).toBe("cadastro")
+  expect(agentes?.screen).toEqual({ kind: "custom", componentId: "marketingglobal-agentes" })
   expect(params?.screen?.kind).toBe("cadastro")
 
   // as duas fontes de verdade continuam em sync após a troca da tela
