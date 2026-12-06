@@ -13,13 +13,22 @@
  * - lista multi-conta por tipo (duas YouTube coexistem) com badge de
  *   statusCredencial + verificadoEm formatado; `credencialRef` só vira
  *   "no cofre" — ponteiro e segredo jamais aparecem no DOM;
- * - Conectar: o segredo sai UMA única vez no POST dedicado e some do DOM,
- *   do estado e de qualquer storage após a resposta (inclusive no erro);
- * - Testar conexão: badge/verificadoEm seguem a resposta (expiração
- *   simulada reflete "Expirada" + motivo);
+ * - contas youtube: botão "Conectar com Google" abre o dialog de escolha
+ *   (OAuth por redirect de página — sem pop-up, mobile-first) →
+ *   GET /contas/:id/youtube/authorize → window.location.assign(url);
+ *   entrada manual de credencial mantida como via secundária debug/admin
+ *   (mesma superfície POST /conectar) — o segredo sai UMA única vez e some
+ *   do DOM, do estado e de qualquer storage após a resposta (inclusive no
+ *   erro);
+ * - retorno OAuth (?oauth=done): banner + refetch + teste de conexão
+ *   automático; cartão mostra "Conectada (upload + analytics)", canal
+ *   vinculado (título/avatar) e quota restante vindos do diagnóstico;
+ * - Testar conexão: resultado DETALHADO (canal, quota restante, aviso;
+ *   expirada/erro trazem o motivo estático);
  * - Desconectar: ponteiro removido, badge volta a "Desconectada" e as ações
  *   que exigem credencial desabilitam;
  * - ações habilitadas/desabilitadas por status; não-admin em modo leitura;
+ * - expirada/erro mostram aviso de reconectar (um clique reabre o fluxo);
  * - Nova conta: POST do CRUD genérico só com label/canalTipo/scopes.
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
@@ -67,6 +76,8 @@ const CONTAS_MASSA: ContaMassa[] = [
   // segunda conta YouTube: multi-conta por tipo precisa coexistir na lista
   { id: 12, canalTipo: "youtube", label: "Canal secundário", scopes: null, statusCredencial: "desconectada", verificadoEm: null, credencialRef: null },
   { id: 13, canalTipo: "instagram", label: "Reels da casa", scopes: null, statusCredencial: "expirada", verificadoEm: "2026-11-30T18:30:00.000Z", credencialRef: `${MARCA_DO_PONTEIRO}-13` },
+  // conta instagram desconectada — alvo do teste da via secundária de credencial
+  { id: 16, canalTipo: "instagram", label: "Instagram novo", scopes: null, statusCredencial: "desconectada", verificadoEm: null, credencialRef: null },
   { id: 14, canalTipo: "tiktok", label: "Tik main", scopes: null, statusCredencial: "erro", verificadoEm: "2026-11-29T09:00:00.000Z", credencialRef: `${MARCA_DO_PONTEIRO}-14` },
   { id: 15, canalTipo: "linkedin", label: "Sem credencial", scopes: null, statusCredencial: null, verificadoEm: null, credencialRef: null },
 ]
@@ -74,6 +85,20 @@ const CONTAS_MASSA: ContaMassa[] = [
 const VERIFICADO_POS_CONECTAR = "2026-12-05T14:00:00.000Z"
 const VERIFICADO_POS_TESTE = "2026-12-05T16:00:00.000Z"
 const VERIFICADO_POS_DESCONECTAR = "2026-12-05T17:00:00.000Z"
+const VERIFICADO_POS_OAUTH = "2026-12-06T10:00:00.000Z"
+
+/** Diagnóstico JSON persistido pelo teste de conexão real (canal+quota). */
+const DIAG_CONECTADO = JSON.stringify({
+  verificadoEm: VERIFICADO_POS_OAUTH,
+  origem: "teste-conexao-youtube",
+  escopos: ["https://www.googleapis.com/auth/youtube"],
+  canal: { id: "UC-canario", titulo: "Canal do Canário", avatar: "https://cdn.example/avatar.png" },
+  quota: { restante: 9500, usada: 500, limiteUpload: 1600 },
+  aviso: null,
+})
+
+/** URL de consentimento devolvida pelo authorize (o back nunca devolve token). */
+const URL_CONSENTIMENTO = "https://accounts.google.com/o/oauth2/v2/auth?canario=oauth"
 
 // ---------------------------------------------------------------------------
 // Bundle falso com estado (o status só muda quando o "servidor" aceita)
@@ -81,14 +106,23 @@ const VERIFICADO_POS_DESCONECTAR = "2026-12-05T17:00:00.000Z"
 
 interface Overrides {
   conectarErro?: { status: number; message: string }
-  testeResultado?: { status: string; verificadoEm: string; motivo: string | null }
+  testeResultado?: {
+    status: string
+    verificadoEm: string
+    motivo: string | null
+    canal?: { id: string; titulo: string; avatar: string | null } | null
+    quotaRestante?: number | null
+    aviso?: string | null
+  }
   testeErro?: { status: number; message: string }
   criarErro?: { status: number; message: string }
+  authorizeUrl?: string | null
+  authorizeErro?: { status: number; message: string }
 }
 
 function montarBundle(overrides: Overrides = {}): { request: ReturnType<typeof vi.fn> } {
   const vivas: ContaMassa[] = CONTAS_MASSA.map((c) => ({ ...c }))
-  let proximoId = 16
+  let proximoId = 17
 
   const request = vi.fn(async (method: string, path: string, opts?: { query?: Record<string, string | number>; body?: unknown }) => {
     if (method === "GET" && path === "/marketingglobal/contas") {
@@ -145,7 +179,20 @@ function montarBundle(overrides: Overrides = {}): { request: ReturnType<typeof v
       }
       conta.statusCredencial = resultado.status
       conta.verificadoEm = resultado.verificadoEm
+      // O back persiste o diagnóstico JSON na coluna `scopes` (canal+quota,
+      // sem segredo) — o fake replica para o cartão exibir canal/quota.
+      if (resultado.status === "conectada" && conta.canalTipo === "youtube") {
+        conta.scopes = DIAG_CONECTADO
+      }
       return resultado
+    }
+    const authorize = path.match(/^\/contas\/(\d+)\/youtube\/authorize$/)
+    if (method === "GET" && authorize) {
+      if (overrides.authorizeErro) throw overrides.authorizeErro
+      const conta = vivas.find((c) => c.id === Number(authorize[1]))
+      if (!conta) throw new Error("conta não existe")
+      if (overrides.authorizeUrl === null) return {}
+      return { url: overrides.authorizeUrl ?? URL_CONSENTIMENTO }
     }
     const desconectar = path.match(/^\/contas\/(\d+)\/desconectar$/)
     if (method === "POST" && desconectar) {
@@ -164,6 +211,51 @@ function montarBundle(overrides: Overrides = {}): { request: ReturnType<typeof v
 
 function montarAuth(perfil = "admin"): void {
   globalThis.__contasAuth = { projeto: { slug: "marketingglobal", perfil } }
+}
+
+/**
+ * Stub completo do `window.location` para testes de redirect OAuth: o Location
+ * do jsdom recusa `Object.create` (getter `search` exige instância válida),
+ * então o stub replicá os campos lidos pela tela + `assign` espionado.
+ * Restaurar com `restaurarLocation()` — o `vi.restoreAllMocks` do afterEach
+ * NÃO reverte `Object.defineProperty`; a restauração do descriptor é feita
+ * pelo `restaurarLocation()` que o próprio afterEach chama.
+ */
+// Descriptor físico do `window.location` do jsdom, capturado no carregamento
+// do módulo (antes de qualquer stub). `Object.defineProperty` NÃO é revertido
+// por `vi.restoreAllMocks` — sem isso, o stub do teste de redirect vazaria
+// para os testes seguintes e `?oauth=done|error` nunca apareceria em
+// `window.location.search` (regressão de 2026-12-06).
+const DESCRIPTOR_LOCATION_ORIGINAL = Object.getOwnPropertyDescriptor(window, "location")
+
+function stubLocationComAssign(assign: ReturnType<typeof vi.fn>): void {
+  const stub = {
+    href: "http://localhost/contas",
+    pathname: "/contas",
+    search: "",
+    hash: "",
+    origin: "http://localhost",
+    host: "localhost",
+    hostname: "localhost",
+    protocol: "http:",
+    port: "",
+    ancestorOrigins: {},
+    reload: vi.fn(),
+    replace: vi.fn(),
+    toString: () => "http://localhost/contas",
+    assign,
+  }
+  Object.defineProperty(window, "location", { value: stub, writable: true, configurable: true })
+}
+
+/** Devolve o Location original ao jsdom (fim do stub de redirect). */
+function restaurarLocation(): void {
+  // `delete window.location` deixa o access undefined (o jsdom não recria a
+  // propriedade entre testes do mesmo arquivo) — a restauração correta é
+  // reaplicar o descriptor capturado no carregamento do módulo.
+  if (DESCRIPTOR_LOCATION_ORIGINAL) {
+    Object.defineProperty(window, "location", DESCRIPTOR_LOCATION_ORIGINAL)
+  }
 }
 
 async function renderizar(): Promise<void> {
@@ -189,9 +281,15 @@ function esperarZeroSegredoNoFront(): void {
 
 beforeEach(() => {
   montarAuth()
+  // URL limpa por teste (o retorno OAuth ?oauth=done é lido da URL real).
+  window.history.replaceState(null, "", "/contas")
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
+  // Desfaz stubs de window.location (vi.restoreAllMocks não reverte
+  // Object.defineProperty) — cada teste volta a ver a URL real do jsdom.
+  restaurarLocation()
   delete globalThis.__contasBundle
   delete globalThis.__contasAuth
 })
@@ -298,12 +396,21 @@ it("perfil não-admin fica em modo leitura (sem criar conta nem mexer em credenc
 // 4. Fluxo Conectar → Testar → Desconectar contra os endpoints (seq 1–2)
 // ---------------------------------------------------------------------------
 
-it("Conectar envia o segredo UMA única vez no POST dedicado e o descarta do DOM/estado após a resposta", async () => {
+/**
+ * Abre o dialog de credencial da conta 16 (instagram — sem fluxo OAuth):
+ * o clique em "Conectar" abre direto o dialog de credencial (via secundária
+ * para não-youtube; para youtube haveria o seletor antes).
+ */
+async function abrirDialogoCredencial(): Promise<HTMLElement> {
+  fireEvent.click(screen.getByTestId("botao-conectar-16"))
+  return screen.findByRole("dialog")
+}
+
+it("Conectar (via não-youtube) envia o segredo UMA única vez no POST dedicado e o descarta do DOM/estado após a resposta", async () => {
   const { request } = montarBundle()
   await renderizar()
 
-  fireEvent.click(screen.getByTestId("botao-conectar-12"))
-  const modal = await screen.findByRole("dialog")
+  const modal = await abrirDialogoCredencial()
   fireEvent.change(within(modal).getByPlaceholderText(/cole a credencial/i), { target: { value: CANARY } })
   fireEvent.click(within(modal).getByTestId("botao-confirmar-conectar"))
 
@@ -313,7 +420,7 @@ it("Conectar envia o segredo UMA única vez no POST dedicado e o descarta do DOM
   const conectarCalls = request.mock.calls.filter((c) => String(c[1]).endsWith("/conectar"))
   expect(conectarCalls).toHaveLength(1)
   expect(conectarCalls[0]?.[0]).toBe("POST")
-  expect(conectarCalls[0]?.[1]).toBe("/contas/12/conectar")
+  expect(conectarCalls[0]?.[1]).toBe("/contas/16/conectar")
   expect(conectarCalls[0]?.[2]).toMatchObject({ body: { credencial: CANARY } })
 
   // o canary só viajou NAQUELA chamada — nunca em query, log ou outro body
@@ -321,27 +428,26 @@ it("Conectar envia o segredo UMA única vez no POST dedicado e o descarta do DOM
   expect(chamadasComCanary).toHaveLength(1)
 
   // badge/verificado/update seguem a resposta do servidor (sem otimista)
-  expect(screen.getByTestId("badge-status-12")).toHaveTextContent("Conectada")
-  expect(screen.getByTestId("verificado-conta-12")).toHaveTextContent("05/12/2026")
-  expect(screen.getByTestId("cofre-conta-12")).toHaveTextContent("no cofre")
+  expect(screen.getByTestId("badge-status-16")).toHaveTextContent("Conectada")
+  expect(screen.getByTestId("verificado-conta-16")).toHaveTextContent("05/12/2026")
+  expect(screen.getByTestId("cofre-conta-16")).toHaveTextContent("no cofre")
 
   // após a resposta: nada de segredo (ou ponteiro) em DOM, inputs ou storage
   esperarZeroSegredoNoFront()
   expect(screen.queryByTestId("input-credencial")).toBeNull()
 })
 
-it("Conectar com erro do servidor também fecha o dialog e descarta o segredo (badge não muda otimista)", async () => {
+it("Conectar (não-youtube) com erro do servidor também fecha o dialog e descarta o segredo (badge não muda otimista)", async () => {
   montarBundle({ conectarErro: { status: 500, message: "Cofre indisponível" } })
   await renderizar()
 
-  fireEvent.click(screen.getByTestId("botao-conectar-12"))
-  const modal = await screen.findByRole("dialog")
+  const modal = await abrirDialogoCredencial()
   fireEvent.change(within(modal).getByPlaceholderText(/cole a credencial/i), { target: { value: CANARY } })
   fireEvent.click(within(modal).getByTestId("botao-confirmar-conectar"))
 
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
   expect(screen.getByTestId("feedback-acao")).toHaveTextContent("Cofre indisponível")
-  expect(screen.getByTestId("badge-status-12")).toHaveTextContent("Desconectada")
+  expect(screen.getByTestId("badge-status-16")).toHaveTextContent("Desconectada")
   esperarZeroSegredoNoFront()
 })
 
@@ -358,6 +464,199 @@ it("Testar conexão atualiza badge+verificadoEm com a resposta (expiração simu
   )
   expect(screen.getByTestId("badge-status-13")).toHaveTextContent("Expirada")
   expect(screen.getByTestId("feedback-acao")).toHaveTextContent("Expirada — token_expirado")
+  esperarZeroSegredoNoFront()
+})
+
+it("Testar conexão detalha resultado: canal vinculado + quota restante no feedback e no cartão", async () => {
+  montarBundle({
+    testeResultado: {
+      status: "conectada",
+      verificadoEm: VERIFICADO_POS_TESTE,
+      motivo: "conectado (upload + analytics)",
+      canal: { id: "UC-canario", titulo: "Canal do Canário", avatar: "https://cdn.example/avatar.png" },
+      quotaRestante: 9500,
+      aviso: null,
+    },
+  })
+  await renderizar()
+
+  fireEvent.click(screen.getByTestId("botao-testar-11"))
+  await waitFor(() => expect(screen.getByTestId("feedback-acao")).toBeInTheDocument())
+  expect(screen.getByTestId("feedback-acao")).toHaveTextContent("Conectada — conectado (upload + analytics)")
+  expect(screen.getByTestId("feedback-detalhe")).toHaveTextContent('canal "Canal do Canário"')
+  expect(screen.getByTestId("feedback-detalhe")).toHaveTextContent("quota restante: 9500")
+
+  // cartão reflete o diagnóstico persistido: canal + quota + badge estendido
+  expect(screen.getByTestId("canal-titulo-11")).toHaveTextContent("Canal: Canal do Canário")
+  expect(screen.getByTestId("quota-conta-11")).toHaveTextContent("Quota restante: 9500")
+  expect(screen.getByTestId("badge-status-11")).toHaveTextContent("Conectada (upload + analytics)")
+  expect(screen.getByTestId("avatar-canal")).toBeInTheDocument()
+  esperarZeroSegredoNoFront()
+})
+
+// ---------------------------------------------------------------------------
+// 4b. Fluxo OAuth YouTube (subtarefa 6 — UC-08 ponta a ponta com mocks)
+// ---------------------------------------------------------------------------
+
+it("conta youtube: botão 'Conectar com Google' chama o authorize e sai por redirect de página (sem pop-up, sem credencial no front)", async () => {
+  const { request } = montarBundle()
+  const assign = vi.fn()
+  // jsdom recusa `Object.create` no Location (getter `search` exige
+  // instância válida) — stub completo com assign espionado.
+  stubLocationComAssign(assign)
+
+  await renderizar()
+
+  // conta 12 é youtube desconectada; o botão abre o dialog de escolha
+  expect(screen.getByTestId("botao-conectar-12")).toHaveTextContent("Conectar com Google")
+  fireEvent.click(screen.getByTestId("botao-conectar-12"))
+  const dialog = await screen.findByRole("dialog")
+  expect(within(dialog).getByTestId("botao-conectar-google")).toBeInTheDocument()
+
+  fireEvent.click(within(dialog).getByTestId("botao-conectar-google"))
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(1))
+
+  // GET authorize com auth de sessão — resposta só com a URL de consentimento
+  const authorizeCalls = request.mock.calls.filter((c) =>
+    String(c[1]).endsWith("/youtube/authorize"),
+  )
+  expect(authorizeCalls).toHaveLength(1)
+  expect(authorizeCalls[0]?.[0]).toBe("GET")
+  expect(authorizeCalls[0]?.[1]).toBe("/contas/12/youtube/authorize")
+  expect(authorizeCalls[0]?.[2]).toMatchObject({ auth: "access" })
+
+  // redirect de página inteira (mobile-first, sem pop-up bloqueável)
+  expect(assign).toHaveBeenCalledWith(URL_CONSENTIMENTO)
+
+  // nenhum POST de credencial no fluxo OAuth — zero segredo no front
+  const conectarCalls = request.mock.calls.filter((c) => String(c[1]).endsWith("/conectar"))
+  expect(conectarCalls).toHaveLength(0)
+  esperarZeroSegredoNoFront()
+})
+
+it("YouTube: entrada manual de credencial continua disponível como via secundária (debug/admin, mesma superfície POST /conectar)", async () => {
+  const { request } = montarBundle()
+  await renderizar()
+
+  fireEvent.click(screen.getByTestId("botao-conectar-12"))
+  const dialog = await screen.findByRole("dialog")
+  fireEvent.click(within(dialog).getByTestId("botao-opcao-credencial"))
+
+  // o dialog de credencial abre (mesma superfície de API dos demais tipos)
+  const credencialDialog = await screen.findByRole("dialog")
+  expect(within(credencialDialog).getByTestId("aviso-debug-credencial")).toBeInTheDocument()
+  fireEvent.change(within(credencialDialog).getByPlaceholderText(/cole a credencial/i), { target: { value: CANARY } })
+  fireEvent.click(within(credencialDialog).getByTestId("botao-confirmar-conectar"))
+
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+  const conectarCalls = request.mock.calls.filter((c) => String(c[1]).endsWith("/conectar"))
+  expect(conectarCalls).toHaveLength(1)
+  expect(conectarCalls[0]?.[1]).toBe("/contas/12/conectar")
+  esperarZeroSegredoNoFront()
+})
+
+it("retorno ?oauth=done: banner de sucesso, refetch e teste automático exibem 'conectado (upload + analytics)' + canal + quota", async () => {
+  window.history.replaceState(null, "", "/contas?oauth=done")
+  const { request } = montarBundle({
+    testeResultado: {
+      status: "conectada",
+      verificadoEm: VERIFICADO_POS_OAUTH,
+      motivo: "conectado (upload + analytics)",
+      canal: { id: "UC-canario", titulo: "Canal do Canário", avatar: "https://cdn.example/avatar.png" },
+      quotaRestante: 9500,
+      aviso: null,
+    },
+  })
+  await renderizar()
+
+  // banner de retorno visível
+  expect(screen.getByTestId("banner-oauth-done")).toBeInTheDocument()
+
+  // refetch automático (GET /contas) + teste de conexão automático da(s)
+  // conta(s) youtube com status != desconectada (11 conectada; 12/16 não
+  // entram — desconectadas não são alvo de teste pós-OAuth).
+  await waitFor(() => {
+    const testes = request.mock.calls.filter((c) => String(c[1]).endsWith("/teste-conexao"))
+    expect(testes.length).toBeGreaterThan(0)
+  })
+
+  // status final UC-08: 'conectado (upload + analytics)' + canal + quota no cartão
+  await waitFor(() =>
+    expect(screen.getByTestId("badge-status-11")).toHaveTextContent("Conectada (upload + analytics)"),
+  )
+  expect(screen.getByTestId("canal-titulo-11")).toHaveTextContent("Canal: Canal do Canário")
+  expect(screen.getByTestId("quota-conta-11")).toHaveTextContent("Quota restante: 9500")
+
+  // o parâmetro é limpo da URL após o processamento (não sobrevive a F5)
+  expect(window.location.search).toBe("")
+
+  // nenhum token/segredo trafegou ou foi renderizado
+  const chamadasComToken = request.mock.calls.filter((c) => {
+    const texto = JSON.stringify(c)
+    return texto.includes("access_token") || texto.includes("refresh_token") || texto.includes(CANARY)
+  })
+  expect(chamadasComToken).toHaveLength(0)
+  esperarZeroSegredoNoFront()
+})
+
+it("retorno ?oauth=error: banner de erro orienta reconectar (nada gravado no cofre)", async () => {
+  window.history.replaceState(null, "", "/contas?oauth=error")
+  montarBundle()
+  await renderizar()
+
+  expect(screen.getByTestId("banner-oauth-error")).toBeInTheDocument()
+  expect(window.location.search).toBe("")
+})
+
+it("conta expirada mostra ação de reconectar com um clique que reabre o consentimento OAuth", async () => {
+  const assign = vi.fn()
+  stubLocationComAssign(assign)
+  // Cenário de token expirado: conta 12 (youtube) "expirada" com ponteiro no
+  // cofre. O fake do montarBundle já trata GET /contas e o authorize.
+  const { request } = montarBundle()
+  // sobrescreve só a carga para entregar a conta 12 expirada
+  const requestOriginal = request.getMockImplementation()
+  request.mockImplementation(async (method: string, path: string, opts?: unknown) => {
+    if (method === "GET" && path === "/marketingglobal/contas") {
+      return {
+        items: CONTAS_MASSA.map((c) =>
+          c.id === 12
+            ? {
+                ...c,
+                statusCredencial: "expirada",
+                verificadoEm: "2026-12-04T09:00:00.000Z",
+                credencialRef: `${MARCA_DO_PONTEIRO}-12`,
+              }
+            : { ...c },
+        ),
+        total: CONTAS_MASSA.length,
+        page: 1,
+        pageSize: 100,
+      }
+    }
+    return requestOriginal ? requestOriginal(method, path, opts) : Promise.reject(new Error("sem impl"))
+  })
+
+  await renderizar()
+
+  // aviso visível de reconexão + botão habilitado (expirada ≠ conectada)
+  expect(screen.getByTestId("aviso-reconectar-12")).toBeInTheDocument()
+  expect(screen.getByTestId("botao-conectar-12")).toBeEnabled()
+
+  // um clique reabre o consentimento: dialog de escolha → Google → redirect
+  fireEvent.click(screen.getByTestId("botao-conectar-12"))
+  const dialog = await screen.findByRole("dialog")
+  fireEvent.click(within(dialog).getByTestId("botao-conectar-google"))
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(1))
+  expect(assign).toHaveBeenCalledWith(URL_CONSENTIMENTO)
+
+  const authorizeCalls = request.mock.calls.filter((c) =>
+    String(c[1]).endsWith("/youtube/authorize"),
+  )
+  expect(authorizeCalls).toHaveLength(1)
+  // nenhum POST de credencial no fluxo de reconexão OAuth
+  const conectarCalls = request.mock.calls.filter((c) => String(c[1]).endsWith("/conectar"))
+  expect(conectarCalls).toHaveLength(0)
   esperarZeroSegredoNoFront()
 })
 
@@ -402,9 +701,9 @@ it("Nova conta cria pelo CRUD genérico somente com label/canalTipo/scopes e a c
   const body = (criar[0] as [string, string, { body: Record<string, unknown> }])[2].body
   expect(Object.keys(body).sort()).toEqual(["canalTipo", "label", "scopes"])
 
-  await waitFor(() => expect(screen.getByTestId("cartao-conta-16")).toBeInTheDocument())
-  expect(screen.getByTestId("badge-status-16")).toHaveTextContent("Desconectada")
-  expect(screen.getByTestId("botao-conectar-16")).toBeEnabled()
+  await waitFor(() => expect(screen.getByTestId("cartao-conta-17")).toBeInTheDocument())
+  expect(screen.getByTestId("badge-status-17")).toHaveTextContent("Desconectada")
+  expect(screen.getByTestId("botao-conectar-17")).toBeEnabled()
 })
 
 it("sem sessão (bundle ausente) a tela degrada com aviso, sem crash", async () => {

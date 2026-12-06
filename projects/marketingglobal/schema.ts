@@ -393,6 +393,12 @@ export const publicacoes = mysqlTable(
       "cancelada",
     ]),
     urlPublicada: text("url_publicada"),
+    /**
+     * Id do vídeo no YouTube (Data API v3) — gravado pelo uploader
+     * automático (macro #13, subtarefa 3). Aditivo: NULL para publicações
+     * manuais/ManualPack (v1). Coluna nova exige migration própria.
+     */
+    youtubeVideoId: varchar("youtube_video_id", { length: 32 }),
     shortlink: text("shortlink"),
     shortCode: varchar("short_code", { length: 64 }),
     cliques: int("cliques"),

@@ -104,6 +104,23 @@ export interface EscritaTransicaoPublicador {
   rev: number
 }
 
+/**
+ * Args do CLAIM do publicador (macro #13, subtarefa 4 — UC-05): a primeira
+ * aresta sozinha (`de → publicando`). O agendador marca a peça ANTES de
+ * chamar o uploader — a trava condicionada `WHERE status = ?` garante que
+ * dois ticks concorrentes publicam o mesmo id UMA vez só (a segunda não
+ * casa e o claim é perdido). `gravado:false` = corrida, nada a desfazer.
+ */
+export interface EscritaClaimPublicando {
+  pecaId: number
+  /** Estado esperado no momento do claim (ex.: `agendada`). */
+  de: string
+  ator: string | null
+  motivo: string | null
+  briefId: number
+  rev: number
+}
+
 export interface ResultadoEscritaPeca {
   /** `false` = UPDATE condicionado não casou (estado mudou em paralelo). */
   gravado: boolean
@@ -129,6 +146,14 @@ export interface RepositorioFluxo {
    * ROLLBACK integral, nenhuma linha de auditoria sobrevive.
    */
   aplicarTransicaoPublicador(args: EscritaTransicaoPublicador): Promise<ResultadoEscritaPeca>
+  /**
+   * CLAIM do publicador (macro #13 st4): `de → publicando` na MESMA
+   * transação, com auditoria. Diferente de `aplicarTransicaoPublicador`
+   * (cadeia completa até `publicada`), para aqui na primeira aresta — o
+   * upload (st3) conclui depois com `publicando → publicada`.
+   * `gravado:false` = UPDATE condicionado não casou (corrida) — ROLLBACK.
+   */
+  claimPublicando(args: EscritaClaimPublicando): Promise<ResultadoEscritaPeca>
 }
 
 // ============================================================================
@@ -330,6 +355,56 @@ export class RepositorioFluxoMySql implements RepositorioFluxo {
         ],
       )
 
+      await conexao.query("COMMIT")
+      return { gravado: true, custoAcumuladoCentavos: custoAcumulado }
+    } catch (erro) {
+      await conexao.query("ROLLBACK").catch(() => undefined)
+      throw erro
+    } finally {
+      conexao.release()
+    }
+  }
+
+  async claimPublicando(args: EscritaClaimPublicando): Promise<ResultadoEscritaPeca> {
+    const conexao = await this.pool.getConnection()
+    try {
+      await conexao.query("BEGIN")
+      // Trava de idempotência do tick automático (macro #13 st4): só quem
+      // casou o `de` ganha o claim para `publicando`.
+      const [upd] = await conexao.query<ResultSetHeader>(
+        `UPDATE pecas SET status = ? WHERE id = ? AND status = ?`,
+        ["publicando", args.pecaId, args.de],
+      )
+      if (Number(upd?.affectedRows ?? 0) !== 1) {
+        await conexao.query("ROLLBACK")
+        return { gravado: false }
+      }
+
+      // Custo acumulado da peça (mesma regra conservadora das demais arestas).
+      const [custos] = await conexao.query<RowDataPacket[]>(
+        `SELECT COALESCE(SUM(custo_real_centavos), 0) AS real_centavos,
+                COALESCE(SUM(custo_estimado_centavos), 0) AS estimado_centavos
+           FROM jobs WHERE brief_id = ? AND rev = ?`,
+        [args.briefId, args.rev],
+      )
+      const linhaCusto = custos[0]
+      const real = comoNumero(linhaCusto?.real_centavos) ?? 0
+      const estimado = comoNumero(linhaCusto?.estimado_centavos) ?? 0
+      const custoAcumulado = real > 0 ? real : estimado
+
+      await conexao.query(
+        `INSERT INTO audit_log (ator, acao, entidade, entidade_id, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+          args.ator,
+          ACAO_PECA_TRANSICAO,
+          ENTIDADE_PECAS,
+          args.pecaId,
+          JSON.stringify(
+            montarPayloadAuditPeca(args.de, "publicando", args.motivo, custoAcumulado),
+          ),
+        ],
+      )
       await conexao.query("COMMIT")
       return { gravado: true, custoAcumuladoCentavos: custoAcumulado }
     } catch (erro) {

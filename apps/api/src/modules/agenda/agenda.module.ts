@@ -26,9 +26,11 @@ import { Module } from "@nestjs/common"
 import { AuthModule } from "../auth/auth.module"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
+import { ContasModule } from "../contas/contas.module"
 import { FluxoModule } from "../fluxo/fluxo.module"
 import { RealtimeModule } from "../realtime/realtime.module"
 import { StorageModule } from "../storage/storage.module"
+import { YoutubeModule } from "../youtube/youtube.module"
 import { AgendaController } from "./agenda.controller"
 import { ShortlinkController } from "./shortlink.controller"
 import { ShortlinkService } from "./shortlink.service"
@@ -47,7 +49,7 @@ import { AgendaService } from "./agenda.service"
 import { PackService } from "./pack.service"
 
 @Module({
-  imports: [AuthModule, FluxoModule, StorageModule, RealtimeModule],
+  imports: [AuthModule, FluxoModule, StorageModule, RealtimeModule, ContasModule, YoutubeModule],
   controllers: [AgendaController, ShortlinkController],
   providers: [
     AgendaService,

@@ -528,6 +528,46 @@ export class EnvService {
     return value
   }
 
+  // ── Marketing Global — ingestão de métricas YT Analytics (macro #11, t13 st5) ─
+  // Default literal pela MESMA razão dos anteriores: o worker lê o intervalo
+  // no boot (onModuleInit → setInterval). Cadência canônica do escopo: 6h.
+
+  /** Intervalo do tick da ingestão de métricas do YouTube Analytics (ms). */
+  get youtubeAnalyticsIntervaloMs(): number {
+    const value = Number(
+      this.config.get<string>("YOUTUBE_ANALYTICS_INTERVALO_MS") ?? "21600000",
+    )
+    if (!Number.isInteger(value) || value < 1000) {
+      throw new Error("YOUTUBE_ANALYTICS_INTERVALO_MS deve ser um inteiro ≥ 1000 ms")
+    }
+    return value
+  }
+
+  // ── Marketing Global — OAuth YouTube (macro #11, posição 13/14) ────────
+  // RF-22 (sem hardcode): getters `required()` lidos POR CHAMADA pelo módulo
+  // `youtube` — a falta nomeia a variável e derruba só o fluxo OAuth, nunca
+  // o boot. SOMENTE SERVIDOR: o client secret jamais entra no bundle web
+  // (o web não lê env de Google; o único contato com googleapis.com é a
+  // API). Os tokens resultantes vão cifrados para o cofre (`conta/<id>/oauth`).
+
+  /** Client ID do console OAuth do Google (obrigatório ao usar o fluxo). */
+  get youtubeClientId(): string {
+    return this.required("YOUTUBE_CLIENT_ID")
+  }
+
+  /** Client Secret — nunca logado/respondido (redação global por nome). */
+  get youtubeClientSecret(): string {
+    return this.required("YOUTUBE_CLIENT_SECRET")
+  }
+
+  /**
+   * Redirect URI EXATO cadastrado no console do Google — aponta para a rota
+   * pública da API `GET /api/youtube/oauth/callback` (CSRF via state).
+   */
+  get youtubeOauthRedirectUrl(): string {
+    return this.required("YOUTUBE_OAUTH_REDIRECT_URL")
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }

@@ -42,6 +42,7 @@ import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { AgendaModule } from "./modules/agenda/agenda.module"
 import { AnalyticsModule } from "./modules/analytics/analytics.module"
 import { ContasModule } from "./modules/contas/contas.module"
+import { YoutubeModule } from "./modules/youtube/youtube.module"
 import { AssetsModule } from "./modules/assets/assets.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { AprovacaoModule } from "./modules/aprovacao/aprovacao.module"
@@ -155,6 +156,17 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // ContasModule (CofreService exportado); a instância é a mesma do item
     // próprio abaixo — Nest deduplica módulos por classe.
     ContasModule,
+    // OAuth2 YouTube (macro #11, pos. 13/14, subtarefa 1 — REQ-F-022/REQ-F-024):
+    // GET/POST /api/contas/:id/youtube/authorize (admin) e GET público
+    // /api/youtube/oauth/callback — tokens cifrados no cofre (`conta/<id>/oauth`),
+    // conta recebe ponteiro + status. Ordem: ANTES do HelpDeskModule (primeiro
+    // importador do CrudModule) — `youtube/oauth/callback` tem 3 segmentos e o
+    // catch-all `:slug/:resource/:id` sombrearia (mesma lição de
+    // Agenda/Analytics/Contas, dump 2026-12-05). Posição estável: logo após
+    // ContasModule (sua irmã de credenciais), antes de AssetsModule — as specs
+    // de ordem (assets.spec) pinam Contas < Assets, relação preservada.
+    // Não importa CrudModule: PROJECT_DB_FACTORY chega via @Global.
+    YoutubeModule,
     // Biblioteca de assets (macro #11, "Biblioteca de assets", subtarefa 2):
     // GET /api/:slug/assets/busca — busca facetada paginada (REQ-F-033).
     // A rota começa em `:slug` e tem 3 segmentos: o catch-all
