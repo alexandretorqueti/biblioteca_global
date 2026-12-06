@@ -1382,6 +1382,8 @@ export class GerenteAgentesService {
       dependsOnTaskId?: number | null;
       dependsOnTaskIds?: number[];
       autoStart?: boolean;
+      /** Funcionalidade (bloco de deploy) opcional; NULL se ausente. */
+      funcionalidadeId?: number | null;
       ator?: string;
       /** Banco operacional quando a chamada vem de um tenant externo (HelpDesk). */
       databaseProjectId?: number;
@@ -1428,6 +1430,29 @@ export class GerenteAgentesService {
     if (input.status != null && input.status !== 'planned' && input.status !== 'draft') {
       throw new BadRequestException('Status inicial deve ser planned ou draft');
     }
+
+    // Funcionalidade opcional: quando informada, valida a existência (espelhando
+    // vincularTarefa) e pertencimento ao MESMO projeto gerenciado antes de abrir
+    // a transação — nenhum INSERT acontece se a validação falhar.
+    let funcionalidadeIdParaInserir: number | null = null;
+    if (input.funcionalidadeId != null) {
+      const funcionalidadeId = Number(input.funcionalidadeId);
+      if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
+        throw new BadRequestException('funcionalidadeId inválido');
+      }
+      const [funcionalidade] = await db
+        .select()
+        .from(funcionalidades)
+        .where(eq(funcionalidades.id, funcionalidadeId))
+        .limit(1);
+      if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+      if (funcionalidade.projectSlug !== managedProject.slug) {
+        throw new BadRequestException(
+          `Funcionalidade pertence ao projeto "${funcionalidade.projectSlug}", não a "${managedProject.slug}"`,
+        );
+      }
+      funcionalidadeIdParaInserir = funcionalidadeId;
+    }
     const dependencyIds = input.dependsOnTaskIds ??
       (input.dependsOnTaskId == null ? [] : [input.dependsOnTaskId]);
     this.validarListaDependencias(dependencyIds);
@@ -1447,6 +1472,7 @@ export class GerenteAgentesService {
         descricao: input.descricao?.trim() || null,
         tipo: input.tipo ?? 'desenvolvimento',
         dependsOnTaskId: dependencyIds[0] ?? null,
+        funcionalidadeId: funcionalidadeIdParaInserir,
         autoStart: input.autoStart ?? false,
         // Tarefas novas são criadas em PAUSA (paused_at definido).
         // O status derivado será 'planned', mas a tarefa não executa até ser retomada.
