@@ -5913,4 +5913,105 @@ export class GerenteAgentesService {
       return null;
     }
   }
+
+  /**
+   * Tarefas da Funcionalidade (task-p2-1219, subtarefa 2): pausa/play em lote
+   * do bloco. Carrega as tarefas vinculadas (`funcionalidade_id = id`) com o
+   * status terminal (`taskRuntimeFacts`) e filtra ANTES de chamar a lógica
+   * unitária (`pausarTarefa`/`retomarTarefa` — ponte com o motor, transação
+   * realtimeBoundary e eventos 'paused'/'resumed' preservados; nenhum SQL
+   * direto nas tabelas do motor):
+   *  - pausa: pula tarefas já pausadas (`pausedAt != null`) e terminais;
+   *  - play: pula tarefas não pausadas (`pausedAt == null`) e terminais.
+   * Falha em uma tarefa não aborta o lote (erros listados na resposta). 400
+   * apenas quando o motor está indisponível para TODAS as tarefas elegíveis.
+   */
+  async pausarTarefasFuncionalidade(_projeto: ProjetoResumo, id: number, ator = 'usuario') {
+    return this.acionarLoteTarefasFuncionalidade('pause', id, ator, _projeto);
+  }
+
+  /** Retoma o lote (play) das tarefas vinculadas pausadas da funcionalidade. */
+  async retomarTarefasFuncionalidade(_projeto: ProjetoResumo, id: number, ator = 'usuario') {
+    return this.acionarLoteTarefasFuncionalidade('play', id, ator, _projeto);
+  }
+
+  private async acionarLoteTarefasFuncionalidade(
+    acao: 'pause' | 'play',
+    id: number,
+    ator: string,
+    projeto: ProjetoResumo,
+  ): Promise<{
+    funcionalidadeId: number;
+    acionado: 'pause' | 'play';
+    processadas: number;
+    puladas: number;
+    erros: Array<{ taskId: number; mensagem: string }>;
+  }> {
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, id))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    // Tarefas do bloco + fato de runtime (LEFT JOIN — tarefa sem fato = não-terminal).
+    const linhas = await db
+      .select({ id: tarefas.id, pausedAt: tarefas.pausedAt, terminalStatus: taskRuntimeFacts.terminalStatus })
+      .from(tarefas)
+      .leftJoin(taskRuntimeFacts, eq(taskRuntimeFacts.tarefaId, tarefas.id))
+      .where(eq(tarefas.funcionalidadeId, id))
+      .orderBy(asc(tarefas.id));
+
+    const elegiveis: number[] = [];
+    let puladas = 0;
+    for (const linha of linhas as Array<{ id: number | string; pausedAt: Date | null; terminalStatus: string | null }>) {
+      const taskId = Number(linha.id);
+      if (!Number.isSafeInteger(taskId) || taskId <= 0) continue;
+      const pausada = linha.pausedAt != null;
+      const terminal = Boolean(linha.terminalStatus) && TASK_STATUS_FINAIS.has(String(linha.terminalStatus));
+      if (terminal) {
+        puladas += 1;
+        continue;
+      }
+      if (acao === 'pause' && pausada) {
+        puladas += 1;
+        continue;
+      }
+      if (acao === 'play' && !pausada) {
+        puladas += 1;
+        continue;
+      }
+      elegiveis.push(taskId);
+    }
+
+    let processadas = 0;
+    const erros: Array<{ taskId: number; mensagem: string }> = [];
+    let indisponiveis = 0;
+    for (const taskId of elegiveis) {
+      try {
+        if (acao === 'pause') {
+          await this.pausarTarefa(projeto, taskId, ator);
+        } else {
+          await this.retomarTarefa(projeto, taskId, ator);
+        }
+        processadas += 1;
+      } catch (err) {
+        const mensagem = err instanceof Error ? err.message : String(err);
+        // "Motor indisponível" = o próprio motor não respondeu (catch de
+        // motorRequest); "Motor rejeitou" = motor respondeu com erro.
+        if (/Motor indispon[ií]vel/i.test(mensagem)) indisponiveis += 1;
+        erros.push({ taskId, mensagem });
+      }
+    }
+
+    // 400 apenas quando o motor está indisponível para TODAS as elegíveis.
+    if (elegiveis.length > 0 && erros.length === elegiveis.length && indisponiveis === elegiveis.length) {
+      throw new BadRequestException(
+        `Motor indisponível para todas as ${elegiveis.length} tarefas elegíveis: ${erros[0]?.mensagem ?? ''}`.slice(0, 300),
+      );
+    }
+
+    return { funcionalidadeId: id, acionado: acao, processadas, puladas, erros };
+  }
 }
