@@ -63,6 +63,12 @@ export interface RepositorioApiKeys {
    * rotacionada — o hash antigo deixa de existir na tabela).
    */
   buscarPorTokenHash(tokenHash: string): Promise<LinhaApiKey | null>
+  /**
+   * Carimba `ultimo_uso_at = NOW()` em key viva (autenticação da API de
+   * agentes). False se inexistente/revogada — o chamador NUNCA falha a
+   * request por um carimbo de uso mal-sucedido (disponibilidade > métrica).
+   */
+  marcarUso(id: number): Promise<boolean>
   /** Listagem para gestão/admin — todas as linhas, ordem determinística. */
   listar(): Promise<LinhaApiKey[]>
   /**
@@ -120,6 +126,11 @@ const SQL_ROTACAO = `UPDATE api_keys
 const SQL_REVOGACAO = `UPDATE api_keys
      SET ativo = FALSE, revogado_at = NOW()
    WHERE id = ? AND revogado_at IS NULL`
+
+// Uso (macro #11, subtarefa 2 — API de agentes): `ultimo_uso_at` é carimbado
+// pela autenticação da key (ESPEC-CRUD: "carimbado pela autenticação da API
+// de agentes"). Key revogada nunca é carimbada (guarda `revogado_at IS NULL`).
+const SQL_MARCAR_USO = `UPDATE api_keys SET ultimo_uso_at = NOW() WHERE id = ? AND revogado_at IS NULL`
 
 function comoTexto(v: unknown): string | null {
   return typeof v === "string" ? v : v == null ? null : String(v)
@@ -198,6 +209,11 @@ export class RepositorioApiKeysMySql implements RepositorioApiKeys {
     return bruto ? projecaApiKey(bruto) : null
   }
 
+  async marcarUso(id: number): Promise<boolean> {
+    const [res] = await this.executor.execute(SQL_MARCAR_USO, [id])
+    return Number((res as { affectedRows?: number }).affectedRows ?? 0) > 0
+  }
+
   async listar(): Promise<LinhaApiKey[]> {
     const [linhas] = await this.executor.execute(SQL_LISTAR, [])
     return (linhas as Record<string, unknown>[]).map(projecaApiKey)
@@ -274,6 +290,13 @@ export class RepositorioApiKeysMemoria implements RepositorioApiKeys {
       if (l.tokenHash === tokenHash) return { ...l }
     }
     return null
+  }
+
+  async marcarUso(id: number): Promise<boolean> {
+    const atual = this.linhas.get(id)
+    if (!atual || atual.revogadoAt) return false
+    this.linhas.set(id, { ...atual, ultimoUsoAt: new Date() })
+    return true
   }
 
   async listar(): Promise<LinhaApiKey[]> {
