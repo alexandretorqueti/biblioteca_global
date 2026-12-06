@@ -290,6 +290,11 @@ export const assets = mysqlTable(
     tema: text("tema"),
     campanhaId: bigint("campanha_id", { mode: "number", unsigned: true })
       .references(() => campanhas.id),
+    /** Asset remixado a partir deste (cadeia de origem do remix, REQ-F-034). */
+    assetOrigemId: bigint("asset_origem_id", { mode: "number", unsigned: true })
+      .references((): AnyMySqlColumn => assets.id),
+    /** Data de entrada no acervo (faceta de busca por data, REQ-F-033). */
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
   },
   (tabela) => [unique("assets_hash_unico").on(tabela.hash)],
 )
@@ -579,6 +584,11 @@ export const assetsRelations = relations(assets, ({ one }) => ({
     fields: [assets.campanhaId],
     references: [campanhas.id],
   }),
+  assetOrigem: one(assets, {
+    fields: [assets.assetOrigemId],
+    references: [assets.id],
+    relationName: "assetsOrigem",
+  }),
 }))
 
 export const contasRelations = relations(contas, ({ many }) => ({
@@ -751,6 +761,11 @@ export const annotations: FormAnnotationsPorTabela = {
     peca_origem_id: { label: "Peça de origem" },
     tema: { label: "Tema" },
     campanha_id: { label: "Campanha" },
+    asset_origem_id: {
+      label: "Asset de origem",
+      helperText: "Asset do acervo que originou este remix (cadeia de origem)",
+    },
+    criado_em: { label: "Criado em", disabled: true },
   },
   canais: {
     tipo: { label: "Tipo", required: true },
