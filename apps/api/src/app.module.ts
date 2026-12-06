@@ -37,6 +37,7 @@ import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global
 import { CofreModule } from "./modules/cofre/cofre.module"
 import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { AgendaModule } from "./modules/agenda/agenda.module"
+import { AnalyticsModule } from "./modules/analytics/analytics.module"
 import { ContasModule } from "./modules/contas/contas.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { AprovacaoModule } from "./modules/aprovacao/aprovacao.module"
@@ -135,6 +136,12 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // 3 segmentos/sobrevivem à regra própria; este é o precedente das rotas
     // autenticadas de 2 segmentos deste projeto.
     AgendaModule,
+    // Analytics (macro #11, "Analytics", subtarefa 1): GET /api/analytics/
+    // {pecas,ranking,resumo} e PATCH /api/analytics/publicacoes/:id/metricas
+    // — mesmas regras de ordem da Agenda: estáticas sob `analytics/` vencem
+    // o catch-all `:slug/:resource` do CrudModule quando registradas antes
+    // do HelpDesk (primeiro importador do CrudModule).
+    AnalyticsModule,
     // Contas e canais (macro #11, subtarefa 1): POST /api/contas/:id/{conectar,
     // desconectar} — credencial só no cofre (ponteiro `conta/<id>/oauth`).
     // Ordem IMPORTANTE: ANTES do HelpDeskModule, primeiro importador do

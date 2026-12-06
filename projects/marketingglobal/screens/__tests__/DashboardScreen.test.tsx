@@ -7,9 +7,10 @@
  * `bundle.http.request`, despachado aqui por method+path.
  *
  * Cobertura dos critérios de aceite:
- * - os quatro blocos renderizam DO PAYLOAD (jobs ativos = fila|gerando;
+ * - os blocos renderizam DO PAYLOAD (jobs ativos = fila|gerando;
  *   aprovação = pronta+em_revisao; agenda = agendada com data/canal; gasto =
- *   GET /geracao/orcamento);
+ *   GET /geracao/orcamento; contatos = GET /analytics/resumo — subtarefa 4,
+ *   REQ-F-030);
  * - valores idênticos aos da API, SEM transformação/recálculo local: o
  *   percentual exibido é o do payload mesmo quando incoerente com
  *   gasto/limite, e o alerta de 80% só aparece quando `alerta80` vem true
@@ -87,6 +88,18 @@ const ORCAMENTO = {
   origemLimite: "configuracoes",
 }
 
+// ResumoAnalytics do back (GET /analytics/resumo — REQ-F-030, subtarefa 4).
+const RESUMO = {
+  pecas: 5,
+  publicacoes: 6,
+  views: 1200,
+  curtidas: 87,
+  comentarios: 12,
+  cliques: 45,
+  contatos: 18,
+  contatos7d: 7,
+}
+
 type Overrides = {
   jobs?: typeof JOBS
   pecas?: typeof PECAS
@@ -95,6 +108,9 @@ type Overrides = {
   orcamento?: typeof ORCAMENTO
   /** simula falha do GET /geracao/orcamento (ex.: 403 de não-admin). */
   orcamentoErro?: { status: number; message: string }
+  resumo?: typeof RESUMO
+  /** simula falha do GET /analytics/resumo (mesma tríade de guards). */
+  resumoErro?: { status: number; message: string }
 }
 
 function montarBundle(overrides: Overrides = {}): void {
@@ -107,6 +123,10 @@ function montarBundle(overrides: Overrides = {}): void {
     if (path === "/geracao/orcamento") {
       if (overrides.orcamentoErro) throw overrides.orcamentoErro
       return overrides.orcamento ?? ORCAMENTO
+    }
+    if (path === "/analytics/resumo") {
+      if (overrides.resumoErro) throw overrides.resumoErro
+      return overrides.resumo ?? RESUMO
     }
     throw new Error(`chamada inesperada: ${method} ${path}`)
   })
@@ -266,7 +286,50 @@ it("alerta de 80% é reproduzido visualmente quando o payload traz alerta80 true
 })
 
 // ---------------------------------------------------------------------------
-// 5) Empty states honestos
+// 5) Contatos no dashboard — GET /analytics/resumo (subtarefa 4, REQ-F-030)
+// ---------------------------------------------------------------------------
+
+it("bloco de contatos lê GET /analytics/resumo e exibe total e 7d idênticos ao payload, sem conta paralela", async () => {
+  montarBundle()
+  renderizar()
+  await esperarCarga()
+
+  const request = (globalThis.__dashboardBundle as { http: { request: ReturnType<typeof vi.fn> } }).http
+    .request
+  expect(request).toHaveBeenCalledWith("GET", "/analytics/resumo", { auth: "access" })
+
+  const bloco = screen.getByTestId("bloco-contatos")
+  expect(within(bloco).getByTestId("total-contatos")).toHaveTextContent("18")
+  expect(within(bloco).getByTestId("contatos-7d")).toHaveTextContent("7 nos últimos 7 dias")
+  // a fonte declarada é a mesma do ranking/export — nenhuma aritmética local
+  expect(within(bloco).getByTestId("legenda-contatos")).toHaveTextContent("/analytics/resumo")
+})
+
+it("contatos zero vindos da API são exibidos como zero (dado real, não empty state inventado)", async () => {
+  montarBundle({ resumo: { ...RESUMO, contatos: 0, contatos7d: 0 } })
+  renderizar()
+  await esperarCarga()
+
+  expect(screen.getByTestId("total-contatos")).toHaveTextContent("0")
+  expect(screen.getByTestId("contatos-7d")).toHaveTextContent("0 nos últimos 7 dias")
+  expect(screen.queryByTestId("vazio-contatos")).toBeNull()
+})
+
+it("falha do GET /analytics/resumo mostra erro apenas no bloco de contatos e mantém os demais", async () => {
+  montarBundle({ resumoErro: { status: 403, message: "Somente admin." } })
+  renderizar()
+  await esperarCarga()
+
+  const erro = screen.getByTestId("erro-resumo")
+  expect(erro).toHaveTextContent("Somente admin.")
+  expect(screen.queryByTestId("total-contatos")).toBeNull()
+  // as demais fontes seguem renderizando do payload
+  expect(screen.getByTestId("contagem-jobs-ativos")).toHaveTextContent("2")
+  expect(screen.getByTestId("valor-gasto")).toHaveTextContent(/R\$\s*62,35/)
+})
+
+// ---------------------------------------------------------------------------
+// 6) Empty states honestos
 // ---------------------------------------------------------------------------
 
 it("sem registros os blocos declaram vazio (sem zeros inventados) e o orçamento sem limite é exibido como tal", async () => {
@@ -298,7 +361,7 @@ it("sem registros os blocos declaram vazio (sem zeros inventados) e o orçamento
 })
 
 // ---------------------------------------------------------------------------
-// 6) Degradação por fonte: erro do orçamento não derruba os demais blocos
+// 7) Degradação por fonte: erro do orçamento não derruba os demais blocos
 // ---------------------------------------------------------------------------
 
 it("falha do GET /geracao/orcamento mostra erro apenas no bloco de gasto e mantém os demais", async () => {
@@ -315,7 +378,7 @@ it("falha do GET /geracao/orcamento mostra erro apenas no bloco de gasto e mant�
 })
 
 // ---------------------------------------------------------------------------
-// 7) Registro da tela: registry + config (item custom raiz, sem editar core)
+// 8) Registro da tela: registry + config (item custom raiz, sem editar core)
 // ---------------------------------------------------------------------------
 
 it("registry expõe o componentId e o grupo dashboard declara a tela como item raiz (primeiro grupo, primeiro item)", () => {

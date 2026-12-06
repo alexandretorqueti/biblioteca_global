@@ -14,8 +14,11 @@
  *    guard-rail UC-09 (semana ISO, gasto = SUM custo_real da janela). O
  *    percentual e o alerta de 80% vêm PRONTOS no payload e são apenas
  *    reproduzidos; nada é recalculado no cliente.
+ *  - Contatos gerados ..... `GET /analytics/resumo` (REQ-F-030) — a MESMA
+ *    fonte do ranking e do export CSV; total canônico e contatos 7d vêm
+ *    prontos no payload, sem contagem paralela no cliente.
  *
- * Contatos por UTM NÃO entram (pertencem a t9/analytics). Empty states são
+ * Empty states são
  * honestos: sem registros o bloco diz que não há, sem zeros inventados; erro
  * de uma fonte não derruba os demais blocos. Sem polling: botão "Atualizar"
  * (mesmo padrão do kanban). UI: `@biblioteca-global/ui` + MUI apenas.
@@ -90,6 +93,20 @@ interface CanalRow {
   nome: string
 }
 
+/** Resposta de `GET /analytics/resumo` (ResumoAnalytics do back, REQ-F-030). */
+interface ResumoAnalytics {
+  pecas: number
+  publicacoes: number
+  views: number
+  curtidas: number
+  comentarios: number
+  cliques: number
+  /** Total canônico de contatos (`publicacoes.contatos` — shortlink + manual). */
+  contatos: number
+  /** Contatos registrados na janela móvel de 7 dias (FR-07.2). */
+  contatos7d: number
+}
+
 /** Resposta de `GET /geracao/orcamento` (SituacaoOrcamento do back, UC-09). */
 interface SituacaoOrcamento {
   semanaIso: string
@@ -149,7 +166,7 @@ const ROTULO_JOB_ATIVO: Record<string, string> = {
 }
 
 // ============================================================================
-// Bloco genérico (título + corpo) — paridade visual entre os quatro blocos
+// Bloco genérico (título + corpo) — paridade visual entre os blocos
 // ============================================================================
 
 function Bloco(props: {
@@ -192,8 +209,9 @@ const DashboardScreen: CustomScreenComponent = function DashboardScreen(): React
   const [publicacoes, setPublicacoes] = useState<PublicacaoRow[]>([])
   const [canais, setCanais] = useState<Record<number, string>>({})
   const [orcamento, setOrcamento] = useState<SituacaoOrcamento | null>(null)
+  const [resumo, setResumo] = useState<ResumoAnalytics | null>(null)
   // Erro por fonte: a falha de uma não esconde as demais (empty honesto).
-  const [erros, setErros] = useState<{ lista?: string; orcamento?: string }>({})
+  const [erros, setErros] = useState<{ lista?: string; orcamento?: string; resumo?: string }>({})
   const [carregando, setCarregando] = useState(true)
 
   // ---- Carga (CRUD genérico do escopo + GET /geracao/orcamento) ------------
@@ -221,18 +239,23 @@ const DashboardScreen: CustomScreenComponent = function DashboardScreen(): React
   const carregar = useCallback(async () => {
     if (!bundle) {
       setCarregando(false)
-      setErros({ lista: "Sessão indisponível — faça login para ver o dashboard.", orcamento: "Sessão indisponível." })
+      setErros({
+        lista: "Sessão indisponível — faça login para ver o dashboard.",
+        orcamento: "Sessão indisponível.",
+        resumo: "Sessão indisponível.",
+      })
       return
     }
     setCarregando(true)
-    const [rJobs, rPecas, rPublicacoes, rCanais, rOrcamento] = await Promise.allSettled([
+    const [rJobs, rPecas, rPublicacoes, rCanais, rOrcamento, rResumo] = await Promise.allSettled([
       listar<JobRow>("jobs"),
       listar<PecaRow>("pecas"),
       listar<PublicacaoRow>("publicacoes"),
       listar<CanalRow>("canais"),
       bundle.http.request<SituacaoOrcamento>("GET", "/geracao/orcamento", { auth: "access" }),
+      bundle.http.request<ResumoAnalytics>("GET", "/analytics/resumo", { auth: "access" }),
     ])
-    const novosErros: { lista?: string; orcamento?: string } = {}
+    const novosErros: { lista?: string; orcamento?: string; resumo?: string } = {}
     if (rJobs.status === "fulfilled") setJobs(rJobs.value)
     if (rPecas.status === "fulfilled") setPecas(rPecas.value)
     if (rPublicacoes.status === "fulfilled") setPublicacoes(rPublicacoes.value)
@@ -249,6 +272,10 @@ const DashboardScreen: CustomScreenComponent = function DashboardScreen(): React
     }
     if (rOrcamento.status === "rejected") {
       novosErros.orcamento = textoDoErro(rOrcamento.reason)
+    }
+    if (rResumo.status === "fulfilled") setResumo(rResumo.value)
+    if (rResumo.status === "rejected") {
+      novosErros.resumo = textoDoErro(rResumo.reason)
     }
     setErros(novosErros)
     setCarregando(false)
@@ -524,6 +551,50 @@ const DashboardScreen: CustomScreenComponent = function DashboardScreen(): React
                 <Typography variant="caption" color="text.secondary">
                   Limite efetivo: origem {orcamento.origemLimite}. Previsto em avaliação:{" "}
                   {moedaBRL(orcamento.previstoCentavos) ?? "—"}.
+                </Typography>
+              </Stack>
+            )}
+          </Bloco>
+        </Box>
+
+        {/* ------------------------------------------------------------ */}
+        {/* BLOCO 5 — Contatos gerados (GET /analytics/resumo — REQ-F-030) */}
+        {/* ------------------------------------------------------------ */}
+        <Box sx={{ flex: { md: "1 1 340px" }, minWidth: 0 }}>
+          <Bloco
+            testid="contatos"
+            titulo="Contatos gerados"
+            legenda="Fonte: GET /analytics/resumo — a mesma do ranking e do export CSV; nada é contado aqui."
+          >
+            {erros.resumo ? (
+              <Alert severity="warning" data-testid="erro-resumo">
+                Analytics indisponível: {erros.resumo}
+              </Alert>
+            ) : !resumo ? (
+              <Typography variant="body2" color="text.secondary" data-testid="vazio-contatos">
+                Sem resumo de analytics retornado pela API.
+              </Typography>
+            ) : (
+              <Stack spacing={1}>
+                <Stack direction="row" spacing={1} alignItems="baseline">
+                  <Typography variant="h4" fontWeight={900} data-testid="total-contatos">
+                    {resumo.contatos}
+                  </Typography>
+                  <Typography variant="body2" color="text.secondary">
+                    contato{resumo.contatos === 1 ? "" : "s"} no total
+                  </Typography>
+                </Stack>
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  color="primary"
+                  label={`${resumo.contatos7d} nos últimos 7 dias`}
+                  data-testid="contatos-7d"
+                />
+                <Divider />
+                <Typography variant="caption" color="text.secondary">
+                  Soma canônica da API: cliques do shortlink UTM + ingestão manual
+                  (mesma fonte do ranking — sem contagem paralela).
                 </Typography>
               </Stack>
             )}
