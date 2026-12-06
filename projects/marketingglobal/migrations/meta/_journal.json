@@ -36,6 +36,13 @@
       "when": 1796553286609,
       "tag": "0004_omniscient_genesis",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1796564385725,
+      "tag": "0005_ambitious_pyro",
+      "breakpoints": true
     }
   ]
 }

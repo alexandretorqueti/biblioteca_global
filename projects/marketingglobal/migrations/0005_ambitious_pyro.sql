@@ -1,0 +1,1 @@
+ALTER TABLE `publicacoes` ADD `youtube_video_id` varchar(32);
