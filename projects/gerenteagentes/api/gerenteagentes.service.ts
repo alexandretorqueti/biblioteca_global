@@ -115,6 +115,17 @@ interface IBloqueioResumoBloco {
   block_excerpt: string | null;
 }
 
+/**
+ * Tarefa vinculada a uma funcionalidade exposta no shape de listagem/get
+ * (campo aditivo `tarefas_vinculadas`). Shape fixo — id, titulo e se está
+ * pausada (`paused_at` preenchido = pausada).
+ */
+interface ITarefaVinculadaResumo {
+  id: number;
+  titulo: string;
+  pausada: boolean;
+}
+
 function montarBloqueioResumoBloco(linha: Record<string, unknown>): IBloqueioResumoBloco {
   return {
     block_reason: linha.blockReason == null ? null : String(linha.blockReason),
@@ -5376,7 +5387,9 @@ export class GerenteAgentesService {
       .where(onde)
       .orderBy(asc(funcionalidades.id))) as Array<typeof funcionalidades.$inferSelect>;
     // GF12 (subtarefa 5): cada item traz os bloqueios ativos do bloco.
-    return this.anexarBloqueiosAtivosDoBloco(db, linhas);
+    const comBloqueios = await this.anexarBloqueiosAtivosDoBloco(db, linhas);
+    // Tarefas da Funcionalidade: títulos das tarefas vinculadas (campo aditivo).
+    return this.anexarTarefasVinculadas(db, comBloqueios);
   }
 
   /** Obtém funcionalidade por id. Id inexistente → 404. */
@@ -5390,7 +5403,9 @@ export class GerenteAgentesService {
     if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
     // GF12 (subtarefa 5): get inclui os bloqueios ativos do bloco.
     const [comBloqueios] = await this.anexarBloqueiosAtivosDoBloco(db, [funcionalidade]);
-    return comBloqueios ?? funcionalidade;
+    // Tarefas da Funcionalidade: mesmo campo aditivo da listagem.
+    const [comTarefas] = await this.anexarTarefasVinculadas(db, [comBloqueios ?? funcionalidade]);
+    return comTarefas ?? funcionalidade;
   }
 
   /**
@@ -5701,6 +5716,63 @@ export class GerenteAgentesService {
     return linhas.map((linha) => ({
       ...linha,
       bloqueios_ativos: mapa.get(Number(linha.id)) ?? [],
+    }));
+  }
+
+  /**
+   * Tarefas da Funcionalidade: tarefas vinculadas (tarefas.funcionalidade_id)
+   * agrupadas por funcionalidade — UMA consulta agregada para toda a lista
+   * (mesmo padrão de `maparBloqueiosAtivosDoBloco`). Só leitura.
+   */
+  private async maparTarefasVinculadas(
+    db: any,
+    funcionalidadeIds: number[],
+  ): Promise<Map<number, ITarefaVinculadaResumo[]>> {
+    const mapa = new Map<number, ITarefaVinculadaResumo[]>();
+    const ids = [...new Set(funcionalidadeIds)].filter((n) => Number.isSafeInteger(n) && n > 0);
+    if (ids.length === 0) return mapa;
+    const linhas = await db
+      .select({
+        id: tarefas.id,
+        titulo: tarefas.titulo,
+        pausedAt: tarefas.pausedAt,
+        funcionalidadeId: tarefas.funcionalidadeId,
+      })
+      .from(tarefas)
+      .where(inArray(tarefas.funcionalidadeId, ids))
+      .orderBy(asc(tarefas.id));
+    for (const linha of linhas as Array<Record<string, unknown>>) {
+      const tid = Number(linha.id);
+      const fid = Number(linha.funcionalidadeId);
+      if (!Number.isSafeInteger(tid) || tid <= 0) continue;
+      if (!Number.isSafeInteger(fid) || fid <= 0) continue;
+      const lista = mapa.get(fid) ?? [];
+      lista.push({
+        id: tid,
+        titulo: linha.titulo == null ? '' : String(linha.titulo),
+        pausada: linha.pausedAt != null,
+      });
+      mapa.set(fid, lista);
+    }
+    return mapa;
+  }
+
+  /**
+   * Tarefas da Funcionalidade: enriquece linhas de listagem/get de
+   * funcionalidades com `tarefas_vinculadas` (array vazio quando não há
+   * tarefas — campo aditivo; os campos existentes do contrato não mudam).
+   */
+  private async anexarTarefasVinculadas<T extends { id: number | string }>(
+    db: any,
+    linhas: T[],
+  ): Promise<Array<T & { tarefas_vinculadas: ITarefaVinculadaResumo[] }>> {
+    const mapa = await this.maparTarefasVinculadas(
+      db,
+      linhas.map((linha) => Number(linha.id)),
+    );
+    return linhas.map((linha) => ({
+      ...linha,
+      tarefas_vinculadas: mapa.get(Number(linha.id)) ?? [],
     }));
   }
 
