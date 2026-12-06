@@ -298,6 +298,10 @@ export default function OperationMapScreen() {
   const handleFuncionalidadeLinked = useCallback((taskId: number, funcionalidadeId: number) => {
     setTasks(prev => prev.map(task => (task.id === taskId ? { ...task, funcionalidadeId } : task)))
   }, [])
+  // Play/pause em lote do bloco (task-p2-1219, subtarefa 3): o painel recarrega a
+  // lista de funcionalidades e avisa o mapa — reexecuta o mesmo carregamento de
+  // tarefas usado após vínculo/loadTasks para os status dos cards ficarem coerentes.
+  const handleFuncionalidadesTasksChanged = useCallback(() => { void loadTasks() }, [loadTasks])
   // Tarefa 1218 (subtarefa 2): recarrega as funcionalidades do diálogo "Nova tarefa"
   // quando o projeto selecionado muda. GET /gerenteagentes/funcionalidades é
   // @Roles('admin','gerente') — erro/403 vira lista vazia sem bloquear a criação.
@@ -1218,6 +1222,7 @@ export default function OperationMapScreen() {
       managedProjectId={filters.projetoId !== "" ? Number(filters.projetoId) : undefined}
       request={funcionalidadesRequest}
       onTaskLinked={handleFuncionalidadeLinked}
+      onTasksChanged={handleFuncionalidadesTasksChanged}
     />
   </Drawer>
 
