@@ -45,7 +45,10 @@
  *   genérico (money/BRL/pt-BR em custoUnitarioCentavos). Agentes segue o
  *   mesmo precedente (`agentes_config_cadastro`): a tela custom restringe o
  *   seletor de modelo default aos ativos e traduz o 409 de agenteId único em
- *   mensagem clara.
+ *   mensagem clara. Briefs segue o precedente com a seção "Agente e modelos
+ *   por etapa" (FR-01.2, subtarefa 6): tela custom + declaração
+ *   `briefs_cadastro` de referência; o form grava `modeloOverrides` no shape
+ *   lido pelos pipelines e o especialista mantém o JSON cru sincronizado.
  * - Campos de fluxo (transições por telas custom/orquestrador, NÃO pelo
  *   CRUD): briefs.status, jobs.status e demais colunas do orquestrador
  *   (provider/modelo/promptFinal/custoReal/attempt/rev/logs/inicio/fim/
@@ -253,10 +256,35 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // Briefs com seção "Agente e modelos por etapa" (macro #11, subtarefa 6,
+          // FR-01.2): tela custom (precedente Provedores/Agentes) porque a grade
+          // genérica expõe `modeloOverrides` apenas como textarea de JSON cru —
+          // sem seletores por etapa restritos aos provedores/modelos ATIVOS do
+          // tipo correspondente (llm/image/video/tts). A tela grava o contrato
+          // exato já lido pelos pipelines (`modeloOverrides.<roteiro|imagem|
+          // video|tts> = { providerId, modelo?, prompt? }`, preservando chaves
+          // estranhas como `referencias[]`) e mantém modo especialista (JSON cru)
+          // sincronizado; a precedência de resolução (modeloOverrides > default
+          // do agente > 1ª ativa) é do orquestrador e não muda aqui. `status`
+          // nunca sai do corpo (transições pelo fluxo de aprovação). Registro
+          // via screens/registry.ts.
           id: "briefs",
           label: "Briefs",
           path: "briefs",
           icon: "description",
+          screen: { kind: "custom", componentId: "marketingglobal-briefs" },
+        },
+        {
+          // Referência de cadastro genérico de briefs (precedente Provedores/
+          // Agentes): a declaração cadastro permanece na config como fonte de
+          // verdade dos campos/máscaras do CRUD — titulo/tema/objetivo/formato
+          // required, agenteId multipleChoice de agentes_config, modeloOverrides
+          // json cru e status insertable/editable false. A experiência com
+          // seletor por etapa vive na tela custom acima.
+          id: "briefs_cadastro",
+          label: "Briefs (cadastro)",
+          path: "briefs_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "briefs",

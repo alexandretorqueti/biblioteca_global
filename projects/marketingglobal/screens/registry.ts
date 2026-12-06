@@ -11,6 +11,7 @@ import AgendaScreen, { componentId as agendaId } from "./AgendaScreen"
 import AgentesScreen, { componentId as agentesId } from "./AgentesScreen"
 import AprovacaoScreen, { componentId as aprovacaoId } from "./AprovacaoScreen"
 import BibliotecaScreen, { componentId as bibliotecaId } from "./BibliotecaScreen"
+import BriefsScreen, { componentId as briefsId } from "./BriefsScreen"
 import ContasScreen, { componentId as contasId } from "./ContasScreen"
 import ConfiguracoesScreen, { componentId as configuracoesId } from "./ConfiguracoesScreen"
 import DashboardScreen, { componentId as dashboardId } from "./DashboardScreen"
@@ -24,6 +25,7 @@ export const customScreens = {
   [agentesId]: AgentesScreen,
   [aprovacaoId]: AprovacaoScreen,
   [bibliotecaId]: BibliotecaScreen,
+  [briefsId]: BriefsScreen,
   [contasId]: ContasScreen,
   [configuracoesId]: ConfiguracoesScreen,
   [dashboardId]: DashboardScreen,

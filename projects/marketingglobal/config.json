@@ -72,6 +72,16 @@
           "path": "briefs",
           "icon": "description",
           "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-briefs"
+          }
+        },
+        {
+          "id": "briefs_cadastro",
+          "label": "Briefs (cadastro)",
+          "path": "briefs_cadastro",
+          "icon": "list",
+          "screen": {
             "kind": "cadastro",
             "resource": "briefs",
             "title": "Briefs",
@@ -1220,9 +1230,9 @@
                 "label": "Custo unitário",
                 "type": "money",
                 "required": false,
+                "helperText": "Custo por unidade, em centavos de BRL",
                 "currency": "BRL",
-                "currencyLocale": "pt-BR",
-                "helperText": "Custo por unidade, em centavos de BRL"
+                "currencyLocale": "pt-BR"
               },
               {
                 "name": "unidadeCusto",
@@ -1236,9 +1246,9 @@
                 "label": "Chave no cofre",
                 "type": "text",
                 "required": false,
+                "helperText": "Ponteiro do cofre — a chave cifrada jamais aparece no formulário",
                 "insertable": false,
-                "editable": false,
-                "helperText": "Ponteiro do cofre — a chave cifrada jamais aparece no formulário"
+                "editable": false
               }
             ],
             "overrides": {
