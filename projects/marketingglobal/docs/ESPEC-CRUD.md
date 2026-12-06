@@ -30,6 +30,11 @@
 > lacuna explícita, não tabela inventada em silêncio: o apêndice abaixo foi
 > atualizado em conjunto com `schema.ts`/migration (`0003`) e com o módulo
 > dedicado `/api/apikeys` (CRUD genérico vetado na extensão de escopo).
+> **Reconfirmada em 2026-12-06 (mesma macro, subtarefa 5 — bateria de aceite
+> e2e):** contenção verificada sem tela/rota de leitura de segredo — nenhum
+> valor de key em respostas, auditoria, storage ou OpenAPI; `token_hash`
+> SHA-256 é a única forma persistente (`tokenHash === sha256(token) !==
+> token`). Evidência: `docs/evidencias/macro-marketingglobal-12-st5-bateria-aceite.md`.
 
 ### campanhas
 
