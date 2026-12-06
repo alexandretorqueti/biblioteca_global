@@ -160,6 +160,8 @@ Campos:
 - `pecaOrigemId FK→pecas`
 - `tema text`
 - `campanhaId FK→campanhas`
+- `assetOrigemId FK→assets`
+- `criadoEm timestamp`
 
 Máscaras/validações:
 
@@ -437,7 +439,9 @@ Usuários vêm da auth única da plataforma (não criar tabela própria). Regist
         "jobId FK→jobs",
         "pecaOrigemId FK→pecas",
         "tema text",
-        "campanhaId FK→campanhas"
+        "campanhaId FK→campanhas",
+        "assetOrigemId FK→assets",
+        "criadoEm timestamp"
       ],
       "mascarasValidacoes": [
         "hash único (dedup)"

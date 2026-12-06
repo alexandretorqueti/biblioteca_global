@@ -930,6 +930,27 @@
                   "idField": "id",
                   "displayField": "nome"
                 }
+              },
+              {
+                "name": "assetOrigemId",
+                "label": "Asset de origem",
+                "type": "multipleChoice",
+                "required": false,
+                "helperText": "Asset do acervo que originou este remix (cadeia de origem)",
+                "multipleChoice": {
+                  "resource": "assets",
+                  "idField": "id",
+                  "displayField": "id"
+                }
+              },
+              {
+                "name": "criadoEm",
+                "label": "Criado em",
+                "type": "date",
+                "required": false,
+                "helperText": "Data de entrada no acervo (faceta de busca por data) — preenchido pelo sistema",
+                "insertable": false,
+                "editable": false
               }
             ],
             "overrides": {
@@ -937,7 +958,9 @@
                 "id": "ID",
                 "jobId": "Job",
                 "pecaOrigemId": "Peça de origem",
-                "campanhaId": "Campanha"
+                "campanhaId": "Campanha",
+                "assetOrigemId": "Asset de origem",
+                "criadoEm": "Criado em"
               },
               "newLabel": "Novo asset"
             }
