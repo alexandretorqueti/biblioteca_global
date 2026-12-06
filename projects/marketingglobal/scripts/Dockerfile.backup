@@ -1,0 +1,38 @@
+# ============================================================================
+# Imagem do serviço `backup` do Marketing Global (macro #11, tarefa
+# "Endurecimento operacional", subtarefa 2 — REQ-NF-008).
+#
+# Base mysql:8 — traz mysqldump/mysql compatíveis com o servidor da stack.
+# Adiciona `mc` (MinIO Client) para o mirror do bucket de assets
+# (peca/rev_N e asset/) direto pela rede da stack, sem docker.sock.
+# O script em si é bind-mounted do repositório
+# (projects/marketingglobal/scripts/backup-marketingglobal.sh), então
+# alterações nele não exigem rebuild.
+# ============================================================================
+FROM mysql:8
+
+# MinIO Client (binário único, mesma fonte do serviço minio-init da stack).
+RUN set -eux; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) MC_ARCH="amd64" ;; \
+      aarch64) MC_ARCH="arm64" ;; \
+      *) echo "arquitetura não suportada: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /usr/local/bin/mc \
+      "https://dl.min.io/client/mc/release/linux-${MC_ARCH}/mc"; \
+    chmod +x /usr/local/bin/mc; \
+    mc --version
+
+COPY --chmod=0755 projects/marketingglobal/scripts/backup-marketingglobal.sh /usr/local/bin/backup-marketingglobal.sh
+
+# Agendador diário: roda o backup na subida do container e a cada
+# BACKUP_INTERVAL_SECONDS (default 24h). Falha não derruba o container —
+# a tentativa seguinte acontece no próximo ciclo (log estruturado no destino).
+CMD ["/bin/sh", "-c", "\
+echo \"[backup] agendador diário do Marketing Global (intervalo ${BACKUP_INTERVAL_SECONDS:-86400}s)\"; \
+while true; do \
+  /usr/local/bin/backup-marketingglobal.sh \
+    || echo \"[backup] FALHOU (nova tentativa no próximo ciclo)\" >&2; \
+  sleep \"${BACKUP_INTERVAL_SECONDS:-86400}\"; \
+done"]

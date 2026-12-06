@@ -310,6 +310,55 @@ services:
         mc mb --ignore-existing local/$${STORAGE_S3_BUCKET:-marketing-global} &&
         mc version enable local/$${STORAGE_S3_BUCKET:-marketing-global}
 
+  # ── Backup diário do Marketing Global (macro #11, tarefa Endurecimento
+  # operacional, subtarefa 2 — REQ-NF-008) ─────────────────────────────
+  # Agendamento diário sem cron no host: loop de 24h no container (roda na
+  # subida e a cada BACKUP_INTERVAL_SECONDS). Produz dump lógico do banco
+  # projeto_<id> (mysqldump --single-transaction) + pacote tar dos assets do
+  # minIO (bucket marketing-global — artefatos peca/rev_N e asset/) +
+  # metadados + sha256 + retenção 7 diários/4 semanais. Credenciais SOMENTE
+  # do .env. Imagem própria (mysql:8 + docker-cli + mc): mysqldump alcança o
+  # mysql pela rede da stack; o mirror do bucket usa `mc` direto contra o
+  # minio (sem docker.sock). Script versionado bind-mounted do repositório.
+  backup:
+    build:
+      context: .
+      dockerfile: projects/marketingglobal/scripts/Dockerfile.backup
+    container_name: biblioteca-global-marketingglobal-backup
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      BACKUP_DB_NAME: ${BACKUP_DB_NAME:-}
+      BACKUP_DB_HOST: mysql
+      BACKUP_DB_PORT: "3306"
+      BACKUP_DB_USER: ${BACKUP_DB_USER:-${MYSQL_USER:-biblioteca}}
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:-${MYSQL_PASSWORD}}
+      BACKUP_DIR: /data/backups-marketingglobal
+      BACKUP_RETENTION_DIARIO: ${BACKUP_RETENTION_DIARIO:-7}
+      BACKUP_RETENTION_SEMANAL: ${BACKUP_RETENTION_SEMANAL:-4}
+      BACKUP_GZIP: ${BACKUP_GZIP:-1}
+      BACKUP_STORAGE_DRIVER: ${BACKUP_STORAGE_DRIVER:-s3}
+      BACKUP_S3_ENDPOINT: ${STORAGE_S3_ENDPOINT:-http://minio:9000}
+      BACKUP_S3_BUCKET: ${STORAGE_S3_BUCKET:-marketing-global}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      # Script versionado (fonte de verdade) — atualiza sem rebuild da imagem.
+      - ./projects/marketingglobal/scripts/backup-marketingglobal.sh:/usr/local/bin/backup-marketingglobal.sh:ro
+      # Destino dos backups (bind-mount no host).
+      - ${BACKUP_HOST_DIR:-./data/backups-marketingglobal}:/data/backups-marketingglobal:rw
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$$(ls -A /data/backups-marketingglobal 2>/dev/null | head -1)\""]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+
 volumes:
   biblioteca-global_mysql-data:
     external: true
