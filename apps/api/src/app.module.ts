@@ -39,6 +39,7 @@ import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { AgendaModule } from "./modules/agenda/agenda.module"
 import { AnalyticsModule } from "./modules/analytics/analytics.module"
 import { ContasModule } from "./modules/contas/contas.module"
+import { AssetsModule } from "./modules/assets/assets.module"
 import { OrquestradorModule } from "./modules/orquestrador/orquestrador.module"
 import { AprovacaoModule } from "./modules/aprovacao/aprovacao.module"
 import { StorageModule } from "./modules/storage/storage.module"
@@ -151,6 +152,20 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // ContasModule (CofreService exportado); a instância é a mesma do item
     // próprio abaixo — Nest deduplica módulos por classe.
     ContasModule,
+    // Biblioteca de assets (macro #11, "Biblioteca de assets", subtarefa 2):
+    // GET /api/:slug/assets/busca — busca facetada paginada (REQ-F-033).
+    // A rota começa em `:slug` e tem 3 segmentos: o catch-all
+    // `:slug/:resource/:id` do CrudController sombrearia `…/assets/busca`
+    // (`resource=assets, id=busca`) se este módulo viesse depois. Ordem
+    // IMPORTANTE e ESTÁVEL: depois de ContasModule e ANTES do HelpDeskModule
+    // (primeiro importador do CrudModule) — mesma lição de Agenda/Analytics
+    // (dump 2026-12-05) e lesson-learned macro-9 (specs vizinhas pinam a
+    // ordem com indexOf; mover este registro muda o índice das demais
+    // entradas e exige revalidá-las). Spec anti-shadowing em
+    // `assets/__tests__/assets.spec.ts`. Não importa CrudModule:
+    // PROJECT_DB_FACTORY chega via @Global; AuthModule entra para a tríade
+    // de guards (gate DI do app-module-di.spec).
+    AssetsModule,
     HelpDeskModule,
     LgpdModule,
     LogsLoginModule,

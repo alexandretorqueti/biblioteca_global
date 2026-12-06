@@ -1,0 +1,50 @@
+/**
+ * AssetsModule — biblioteca de assets: busca facetada paginada (macro #11,
+ * "Biblioteca de assets", subtarefa 2; REQ-F-033).
+ *
+ * Espelha `AnalyticsModule`/`AprovacaoModule`:
+ *  - `AuthModule` nos imports: JwtAuthGuard/ProjectScopeGuard precisam de
+ *    `JwtService`/`AUTH_REPOSITORY` no grafo — sem isso o boot quebra e o
+ *    app-module-di.spec falha em "JwtAuthGuard (?, Reflector)" (lição do
+ *    gate DI);
+ *  - NÃO importa CrudModule: `PROJECT_DB_FACTORY` chega via @Global (o
+ *    import mudaria o DFS e empurraria o CrudController no stack —
+ *    precedente GestaoOrganizacoesModule);
+ *  - `ASSETS_REPOSITORIO_RESOLVEDOR` default: banco do projeto via
+ *    PROJECT_DB_FACTORY; em teste sobrescreve-se o token com
+ *    `ResolvedorAssetsMemoria` — nenhum MySQL na suíte unitária.
+ *
+ * Ordem no `app.module.ts`: ANTES do HelpDeskModule (primeiro importador do
+ * CrudModule) — a rota `:slug/assets/busca` (3 segmentos começando em
+ * `:slug`) é sombreada pelo catch-all `:slug/:resource/:id` do CRUD se
+ * registrada depois. Posição estável: logo após ContasModule (lição
+ * macro-9: specs vizinhas usam indexOf na fonte do AppModule). O próprio
+ * spec deste módulo pina a ordem (anti-shadowing).
+ */
+import { Module } from "@nestjs/common"
+
+import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
+import { AuthModule } from "../auth/auth.module"
+import { AssetsController } from "./assets.controller"
+import { AssetsService } from "./assets.service"
+import {
+  ASSETS_REPOSITORIO_RESOLVEDOR,
+  criarResolvedorAssetsPadrao,
+  type ResolvedorDeRepositorioAssets,
+} from "./assets.repositorio"
+
+@Module({
+  imports: [AuthModule],
+  controllers: [AssetsController],
+  providers: [
+    AssetsService,
+    {
+      provide: ASSETS_REPOSITORIO_RESOLVEDOR,
+      inject: [PROJECT_DB_FACTORY],
+      useFactory: (factory: ProjectDbFactory): ResolvedorDeRepositorioAssets =>
+        criarResolvedorAssetsPadrao(factory),
+    },
+  ],
+  exports: [AssetsService, ASSETS_REPOSITORIO_RESOLVEDOR],
+})
+export class AssetsModule {}
