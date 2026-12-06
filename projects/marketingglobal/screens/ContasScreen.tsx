@@ -8,7 +8,11 @@
  * - badge de `statusCredencial` (desconectada/conectada/expirada/erro) +
  *   `verificadoEm` formatado por conta;
  * - ações: Nova conta (CRUD genérico, só label/canalTipo/scopes), Conectar
- *   (dialog com campo único de credencial), Testar conexão, Desconectar;
+ *   (contas youtube → fluxo OAuth por REDIRECT de página — GET
+ *   /contas/:id/youtube/authorize; demais tipos → dialog com campo único de
+ *   credencial, mantido como via secundária de debug/admin), Testar conexão
+ *   (resultado detalhado: escopos, quota restante, canal vinculado),
+ *   Desconectar;
  * - o segredo existe por um instante: sai UMA única vez no
  *   `POST /api/contas/:id/conectar` e nunca é ecoado na tela, mantido em
  *   estado após a resposta ou gravado em storage (`credencialRef` aparece
@@ -19,7 +23,7 @@
  * paginado, ações pelos endpoints dedicados do módulo contas (seq 1–2).
  * Registro via `screens/registry.ts` (autodescoberta, sem tocar o core).
  */
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { ReactNode } from "react"
 import {
   Alert,
@@ -38,6 +42,7 @@ import {
   Typography,
 } from "@mui/material"
 import AddCircleOutlineRoundedIcon from "@mui/icons-material/AddCircleOutlineRounded"
+import LinkRoundedIcon from "@mui/icons-material/LinkRounded"
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded"
 import type { CustomScreenComponent } from "@biblioteca-global/ui"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
@@ -59,6 +64,11 @@ interface ContaRow {
   id: number
   canalTipo: string
   label: string
+  /**
+   * Escopos aprovados OU texto de diagnóstico JSON persistido pelo teste de
+   * conexão real (canal + quota — contrato do TestadorYoutubeOAuth, sem
+   * segredo). Parse defensivo no cartão; nunca é renderizado cru.
+   */
   scopes: string | null
   statusCredencial: string | null
   verificadoEm: string | number | Date | null
@@ -76,11 +86,53 @@ interface ResultadoConectar {
   conta?: Partial<ContaRow>
 }
 
-/** Resposta do POST /api/contas/:id/teste-conexao (status persistido). */
+/** Resposta do POST /api/contas/:id/teste-conexao (status persistido).
+ *  Aditivos t13: canal público confirmado + quota restante + aviso estático. */
 interface ResultadoTeste {
   status: string
   verificadoEm: string | number | Date
   motivo: string | null
+  canal?: { id: string; titulo: string; avatar: string | null } | null
+  quotaRestante?: number | null
+  aviso?: string | null
+}
+
+/** Resposta do GET /api/contas/:id/youtube/authorize (URL de consentimento). */
+interface ResultadoAuthorize {
+  url?: string
+}
+
+/**
+ * Metadados públicos do canal vindos do `diagnostico` persistido na coluna
+ * `scopes` (texto de diagnóstico do teste de conexão — JSON sem segredo,
+ * contrato do TestadorYoutubeOAuth). Parse defensivo: texto inválido/ausente
+ * vira `{}` (a tela nunca quebra por diagnóstico).
+ */
+interface DiagnosticoCanal {
+  canal?: { titulo?: unknown; avatar?: unknown } | null
+  quota?: { restante?: unknown } | null
+  escopos?: unknown
+}
+
+function parseDiagnostico(texto: string | null): DiagnosticoCanal {
+  if (typeof texto !== "string" || texto.trim().length === 0) return {}
+  try {
+    const bruto: unknown = JSON.parse(texto)
+    return bruto && typeof bruto === "object" ? (bruto as DiagnosticoCanal) : {}
+  } catch {
+    return {}
+  }
+}
+
+/** `true` quando o texto é JSON de objeto (diagnóstico persistido pelo back). */
+function parseDiagnosticoContemChaves(texto: string | null): boolean {
+  if (typeof texto !== "string" || texto.trim().length === 0) return false
+  try {
+    const bruto: unknown = JSON.parse(texto)
+    return Boolean(bruto) && typeof bruto === "object" && !Array.isArray(bruto)
+  } catch {
+    return false
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -149,6 +201,8 @@ function textoDoErro(erro: unknown): string {
 interface Feedback {
   tipo: "ok" | "erro" | "info"
   titulo: string
+  /** Linha extra de detalhe (ex.: quota restante, canal vinculado, escopos). */
+  detalhe?: string
 }
 
 interface ModalNovaState {
@@ -158,9 +212,11 @@ interface ModalNovaState {
 }
 
 /**
- * Modal do fluxo Conectar: a credencial mora AQUI enquanto o usuário digita
- * e é destruída quando o modal fecha (sucesso OU erro da resposta) — nada
- * de segredo sobrevivendo em estado, DOM ou storage após a resposta.
+ * Modal do fluxo Conectar (demais tipos): a credencial mora AQUI enquanto o
+ * usuário digita e é destruída quando o modal fecha (sucesso OU erro da
+ * resposta) — nada de segredo sobrevivendo em estado, DOM ou storage após a
+ * resposta. Contas youtube NÃO passam por aqui: conectam via redirect OAuth
+ * de página inteira (sem credencial no front).
  */
 interface ModalConectarState {
   contaId: number
@@ -181,10 +237,49 @@ interface CartaoContaProps {
   onDesconectar: (conta: ContaRow) => void
 }
 
+/**
+ * Avatar público do canal (dados do teste de conexão, nunca credencial).
+ * Só renderiza quando há `avatar` no diagnóstico; a URL vem do Google e não
+ * carrega token — sem segredo algum neste caminho.
+ */
+function AvatarCanal({ src, titulo }: { src: string; titulo: string }) {
+  return (
+    <Box
+      component="img"
+      src={src}
+      alt={`Canal ${titulo}`}
+      sx={{ width: 24, height: 24, borderRadius: "50%", flexShrink: 0 }}
+      data-testid="avatar-canal"
+    />
+  )
+}
+
 function CartaoConta({ conta, ehAdmin, ocupado, onConectar, onTestar, onDesconectar }: CartaoContaProps) {
   const status = conta.statusCredencial ?? "desconectada"
   const cor = COR_STATUS[status] ?? "default"
   const refNoCofre = temCredencial(conta)
+  // Diagnóstico público persistido no teste de conexão (JSON na coluna
+  // `scopes`) — canal vinculado + quota; parse defensivo, nunca quebra a tela.
+  const diag = parseDiagnostico(conta.scopes)
+  // `true` quando o texto é um JSON de diagnóstico (o cartão então exibe
+  // canal/quota estruturados e NÃO ecoa o JSON cru); texto não-JSON (ex.
+  // "youtube.upload" digitado no cadastro) continua exibido como antes.
+  const diagValido = conta.scopes !== null && parseDiagnosticoContemChaves(conta.scopes)
+  const canalTitulo =
+    typeof diag.canal?.titulo === "string" && diag.canal.titulo.trim().length > 0
+      ? diag.canal.titulo.trim()
+      : null
+  const canalAvatar =
+    typeof diag.canal?.avatar === "string" && diag.canal.avatar.trim().length > 0
+      ? diag.canal.avatar.trim()
+      : null
+  const quotaRestante =
+    diag.quota && typeof diag.quota.restante === "number" ? diag.quota.restante : null
+  const statusConectada = status === "conectada"
+  // Contas youtube conectam pelo OAuth (redirect de página, sem credencial no
+  // front); demais tipos mantêm o dialog de credencial como via secundária
+  // (debug/admin). Reconectar (expirada/erro) reabre o consentimento.
+  const ehYoutube = conta.canalTipo === "youtube"
   // Habilita/desabilita por status: reconectar só faz sentido fora de
   // "conectada"; testar/desconectar exigem ponteiro no cofre.
   const podeConectar = ehAdmin && status !== "conectada" && !ocupado
@@ -199,12 +294,42 @@ function CartaoConta({ conta, ehAdmin, ocupado, onConectar, onTestar, onDesconec
         </Typography>
         <Chip
           size="small"
-          label={ROTULO_STATUS[status] ?? status}
+          label={
+            statusConectada && conta.canalTipo === "youtube"
+              ? "Conectada (upload + analytics)"
+              : ROTULO_STATUS[status] ?? status
+          }
           color={cor === "error" ? "error" : cor}
           data-testid={`badge-status-${String(conta.id)}`}
           sx={{ height: 22, fontWeight: 700 }}
         />
       </Stack>
+      {canalTitulo ? (
+        <Stack direction="row" alignItems="center" spacing={0.75} sx={{ mt: 0.5 }} data-testid={`canal-conta-${String(conta.id)}`}>
+          {canalAvatar ? <AvatarCanal src={canalAvatar} titulo={canalTitulo} /> : null}
+          <Typography variant="caption" color="text.secondary" data-testid={`canal-titulo-${String(conta.id)}`}>
+            Canal: {canalTitulo}
+          </Typography>
+        </Stack>
+      ) : null}
+      {quotaRestante !== null ? (
+        <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.25 }} data-testid={`quota-conta-${String(conta.id)}`}>
+          Quota restante: {quotaRestante}
+        </Typography>
+      ) : null}
+      {status === "expirada" || status === "erro" ? (
+        <Typography
+          variant="caption"
+          color={status === "expirada" ? "warning.main" : "error.main"}
+          display="block"
+          sx={{ mt: 0.25 }}
+          data-testid={`aviso-reconectar-${String(conta.id)}`}
+        >
+          {status === "expirada"
+            ? "Credencial expirada — reconecte para continuar publicando."
+            : "Último teste falhou — reconecte para restaurar a conexão."}
+        </Typography>
+      ) : null}
       <Stack direction="row" spacing={1.5} sx={{ mt: 0.5, flexWrap: "wrap", gap: 0.5 }} alignItems="center">
         <Typography variant="caption" color="text.secondary" data-testid={`tipo-conta-${String(conta.id)}`}>
           Tipo: {rotuloTipo(conta.canalTipo)}
@@ -222,7 +347,9 @@ function CartaoConta({ conta, ehAdmin, ocupado, onConectar, onTestar, onDesconec
           />
         ) : null}
       </Stack>
-      {conta.scopes ? (
+      {/* `scopes` cru só quando NÃO é diagnóstico JSON do teste de conexão
+          (nesse caso canal/quota já são exibidos estruturadamente acima). */}
+      {conta.scopes && !diagValido ? (
         <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.25 }} data-testid={`scopes-conta-${String(conta.id)}`}>
           Scopes: {conta.scopes}
         </Typography>
@@ -234,9 +361,10 @@ function CartaoConta({ conta, ehAdmin, ocupado, onConectar, onTestar, onDesconec
           disabled={!podeConectar}
           onClick={() => onConectar(conta)}
           data-testid={`botao-conectar-${String(conta.id)}`}
+          startIcon={ehYoutube ? <LinkRoundedIcon /> : undefined}
           sx={{ minHeight: 40 }}
         >
-          Conectar
+          {ehYoutube ? "Conectar com Google" : "Conectar"}
         </Button>
         <Button
           size="small"
@@ -265,6 +393,33 @@ function CartaoConta({ conta, ehAdmin, ocupado, onConectar, onTestar, onDesconec
 }
 
 // ---------------------------------------------------------------------------
+// Retorno OAuth (redirect de página inteira — mobile-first)
+// ---------------------------------------------------------------------------
+
+/**
+ * Lê `?oauth=done|error` da URL atual. O back só usa redirect de página
+ * (GET :id/youtube/authorize → 302 para o Google → callback → retorno à
+ * /contas), então não há pop-up de janela — funciona no celular sem
+ * bloqueio. O valor é limpo da URL após a leitura (history.replaceState)
+ * para o banner não sobreviver a F5.
+ */
+function leParametroOAuth(): "done" | "error" | null {
+  if (typeof window === "undefined") return null
+  const bruto = new URLSearchParams(window.location.search).get("oauth")
+  return bruto === "done" || bruto === "error" ? bruto : null
+}
+
+function limpaParametroOAuth(): void {
+  if (typeof window === "undefined") return
+  const params = new URLSearchParams(window.location.search)
+  if (!params.has("oauth")) return
+  params.delete("oauth")
+  const query = params.toString()
+  const url = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`
+  window.history.replaceState(null, "", url)
+}
+
+// ---------------------------------------------------------------------------
 // Tela
 // ---------------------------------------------------------------------------
 
@@ -274,6 +429,16 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
   const prefixo = `/${auth?.projeto?.slug ?? SLUG}`
   /** Endpoints de credencial são admin-only no back (@Roles("admin")). */
   const ehAdmin = auth?.projeto?.perfil === "admin"
+  /**
+   * Retorno OAuth (?oauth=done|error) lido UMA única vez no primeiro render
+   * (inicializador de estado — imune ao double-mount do StrictMode) e a URL
+   * é limpa no mesmo passe (replaceState — o banner não sobrevive a F5).
+   */
+  const [retornoOAuth] = useState<{ valor: "done" | "error" | null; limpo: boolean }>(() => {
+    const valor = leParametroOAuth()
+    if (valor !== null) limpaParametroOAuth()
+    return { valor, limpo: valor !== null }
+  })
 
   const [contas, setContas] = useState<ContaRow[]>([])
   const [carregando, setCarregando] = useState(true)
@@ -284,14 +449,20 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
 
   const [modalNova, setModalNova] = useState<ModalNovaState | null>(null)
   const [modalConectar, setModalConectar] = useState<ModalConectarState | null>(null)
+  /**
+   * `true` = o dialog de CONEXÃO da conta em `modalConectar` está no modo
+   * escolha (OAuth Google padrão | credencial manual debug). Contas
+   * não-youtube abrem direto no modo credencial.
+   */
+  const [modalDebug, setModalDebug] = useState(false)
 
   // ---- Carga (CRUD genérico do escopo — leitura; escrita de credencial não passa daqui)
 
-  const carregar = useCallback(async () => {
+  const carregar = useCallback(async (): Promise<ContaRow[]> => {
     if (!bundle) {
       setCarregando(false)
       setErroCarga("Sessão indisponível — faça login para gerenciar contas.")
-      return
+      return []
     }
     setCarregando(true)
     setErroCarga(null)
@@ -311,8 +482,12 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
       // Mais recentes primeiro; multi-conta por tipo convive naturalmente.
       acumulo.sort((a, b) => Number(b.id) - Number(a.id))
       setContas(acumulo)
+      // Retorna a carga fresca — o retorno OAuth usa esta lista (o closure
+      // `contas` do effect está defasado no primeiro render).
+      return acumulo
     } catch (erro) {
       setErroCarga(textoDoErro(erro))
+      return []
     } finally {
       setCarregando(false)
     }
@@ -360,12 +535,68 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
     }
   }, [bundle, carregar, modalNova, ocupado, prefixo])
 
-  // ---- Conectar (única via de entrada de segredo no front)
+  // ---- Conectar -----------------------------------------------------------
+  //
+  // Contas `youtube` conectam pelo fluxo OAuth COMPLETO por redirect de
+  // página inteira (mobile-first, sem pop-up bloqueável):
+  //   1. GET /api/contas/:id/youtube/authorize → { url } de consentimento
+  //      (o state CSRF assinado vive no back — o front nunca vê token);
+  //   2. `window.location.assign(url)` — o Google redireciona de volta ao
+  //      callback público da API, que persiste a credencial cifrada no cofre
+  //      e devolve o usuário à /contas com ?oauth=done|error;
+  //   3. ao voltar com ?oauth=done a tela refaz o GET /contas e dispara o
+  //      teste de conexão da conta para exibir canal vinculado + quota e o
+  //      status "conectado (upload + analytics)".
+  // Demais tipos (e debug/admin do YouTube) mantêm o dialog de credencial —
+  // mesma superfície de API POST /api/contas/:id/conectar.
 
-  const abrirConectar = useCallback((conta: ContaRow) => {
-    setFeedback(null)
-    setModalConectar({ contaId: conta.id, contaLabel: conta.label, credencial: "" })
-  }, [])
+  const abrirConectar = useCallback(
+    (conta: ContaRow) => {
+      setFeedback(null)
+      if (conta.canalTipo === "youtube" && ehAdmin) {
+        // Guard as condições do dialog de escolha: sem alvo não há o que
+        // oferecer (OAuth ou credencial manual).
+        setModalConectar({ contaId: conta.id, contaLabel: conta.label, credencial: "" })
+        setModalDebug(true)
+        return
+      }
+      setModalConectar({ contaId: conta.id, contaLabel: conta.label, credencial: "" })
+    },
+    [ehAdmin],
+  )
+
+  /** OAuth YouTube: resolve a URL de consentimento e sai da página (redirect). */
+  const iniciarOAuthYouTube = useCallback(
+    async (conta: ContaRow) => {
+      if (!bundle || ocupado !== null) return
+      setOcupado(`oauth-${String(conta.id)}`)
+      setFeedback(null)
+      setModalDebug(false)
+      try {
+        const resposta = await bundle.http.request<ResultadoAuthorize>(
+          "GET",
+          `/contas/${String(conta.id)}/youtube/authorize`,
+          { auth: "access" },
+        )
+        const url = typeof resposta?.url === "string" ? resposta.url : ""
+        if (!url) {
+          setFeedback({ tipo: "erro", titulo: "A API não devolveu a URL de consentimento do Google." })
+          return
+        }
+        // Redirect de página inteira (location, não pop-up): funciona em
+        // mobile sem bloqueio; o back registra o retorno em ?oauth=done.
+        window.location.assign(url)
+      } catch (erro) {
+        setFeedback({
+          tipo: "erro",
+          titulo: `Não foi possível iniciar a conexão com o Google: ${textoDoErro(erro)}`,
+        })
+      } finally {
+        setOcupado(null)
+      }
+    },
+    [bundle, ocupado],
+  )
 
   const confirmarConectar = useCallback(async () => {
     if (!bundle || !modalConectar || ocupado !== null) return
@@ -398,6 +629,11 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
   }, [bundle, meslarConta, modalConectar, ocupado])
 
   // ---- Testar conexão (POST teste-conexao → badge segue a resposta)
+  //
+  // Resultado detalhado (critério t13): canal vinculado (título/avatar),
+  // quota restante e aviso estático; erros expirada/erro trazem o motivo
+  // estático do testador. O diagnóstico persistido no back também alimenta
+  // canal+quota no cartão após o refetch.
 
   const testarConexao = useCallback(
     async (conta: ContaRow) => {
@@ -416,9 +652,37 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
           verificadoEm: resposta.verificadoEm,
         })
         const rotulo = ROTULO_STATUS[resposta.status] ?? resposta.status
+        // Diagnóstico público persistido no back (canal+quota, JSON na coluna
+        // `scopes`) — atualiza o cartão para exibir canal vinculado/quota sem
+        // esperar o próximo refetch. Nenhum token/segredo neste caminho.
+        if (resposta.status === "conectada" && conta.canalTipo === "youtube") {
+          meslarConta({
+            id: conta.id,
+            scopes: JSON.stringify({
+              verificadoEm: resposta.verificadoEm,
+              origem: "teste-conexao-youtube",
+              canal: resposta.canal ?? null,
+              quota: {
+                restante: typeof resposta.quotaRestante === "number" ? resposta.quotaRestante : null,
+              },
+              aviso: resposta.aviso ?? null,
+            }),
+          })
+        }
+        // Linha de detalhe: canal + quota + aviso (tudo dado público do
+        // teste — nenhum token/segredo atravessa este caminho).
+        const partes: string[] = []
+        if (resposta.canal?.titulo) partes.push(`canal "${resposta.canal.titulo}"`)
+        if (typeof resposta.quotaRestante === "number") {
+          partes.push(`quota restante: ${String(resposta.quotaRestante)}`)
+        }
+        if (typeof resposta.aviso === "string" && resposta.aviso.length > 0) {
+          partes.push(resposta.aviso)
+        }
         setFeedback({
           tipo: resposta.status === "conectada" ? "ok" : "info",
           titulo: `Teste de conexão: ${rotulo}${resposta.motivo ? ` — ${resposta.motivo}` : ""}.`,
+          ...(partes.length > 0 ? { detalhe: partes.join(" · ") } : {}),
         })
       } catch (erro) {
         setFeedback({ tipo: "erro", titulo: `Teste de conexão falhou: ${textoDoErro(erro)}` })
@@ -456,6 +720,46 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
     },
     [bundle, meslarConta, ocupado],
   )
+
+  // Retorno OAuth (?oauth=done): refetch + teste de conexão automático.
+  //
+  // O callback público da API persiste a credencial cifrada no cofre e devolve
+  // o usuário à /contas com ?oauth=done. Aqui a tela refaz o GET /contas e
+  // dispara o teste de conexão da(s) conta(s) youtube para exibir canal
+  // vinculado + quota e o status "conectado (upload + analytics)".
+  // Nenhuma credencial/token trafega neste caminho — só metadados públicos
+  // do teste. `processadoRef` garante disparo único por retorno.
+  const processadoRef = useRef(false)
+
+  useEffect(() => {
+    if (retornoOAuth.valor !== "done" || processadoRef.current) return
+    processadoRef.current = true
+    if (!bundle || !ehAdmin) return
+    // SEM cleanup/cancelamento: o StrictMode (dev) roda o effect 2x — a ref
+    // garante disparo único; cancelar o async no cleanup mataria o teste
+    // antes de começar (o segundo mount é bloqueado pela ref).
+    void (async () => {
+      try {
+        // A carga fresca vem do RETORNO de carregar() — o closure `contas`
+        // está defasado no primeiro render após o redirect OAuth.
+        const lista = await carregar()
+        // Testa todas as contas youtube conectadas (multi-conta coexiste);
+        // a resposta persistida traz canal+quota para o cartão.
+        const alvos = lista.filter(
+          (c) => c.canalTipo === "youtube" && c.statusCredencial !== "desconectada",
+        )
+        for (const conta of alvos) {
+          await testarConexao(conta)
+        }
+      } catch {
+        // Falha de teste pós-OAuth não derruba a tela: o cartão reflete o que
+        // o GET /contas trouxe; o usuário pode "Testar conexão" manualmente.
+      }
+    })()
+    // Deps mínimas de propósito: dispara uma única vez por retorno OAuth
+    // (`processadoRef`); ignora mutações de `contas`/`testarConexao` para
+    // não re-disparar o teste em loop.
+  }, [retornoOAuth.valor, bundle, ehAdmin])
 
   // ---- Derivados -------------------------------------------------------------
 
@@ -531,6 +835,21 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
         </Alert>
       ) : null}
 
+      {retornoOAuth.valor === "done" && retornoOAuth.limpo ? (
+        <Alert severity="success" sx={{ mb: 1.5 }} data-testid="banner-oauth-done">
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+            Conexão com o Google concluída — verificando canal, escopos e quota…
+          </Typography>
+        </Alert>
+      ) : retornoOAuth.valor === "error" && retornoOAuth.limpo ? (
+        <Alert severity="error" sx={{ mb: 1.5 }} data-testid="banner-oauth-error">
+          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+            A conexão com o Google não foi concluída. Tente reconectar — nada foi
+            gravado no cofre.
+          </Typography>
+        </Alert>
+      ) : null}
+
       {feedback ? (
         <Alert
           severity={feedback.tipo === "ok" ? "success" : feedback.tipo === "erro" ? "error" : "info"}
@@ -541,6 +860,11 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
           <Typography variant="body2" sx={{ fontWeight: 600 }}>
             {feedback.titulo}
           </Typography>
+          {feedback.detalhe ? (
+            <Typography variant="caption" color="text.secondary" display="block" data-testid="feedback-detalhe">
+              {feedback.detalhe}
+            </Typography>
+          ) : null}
         </Alert>
       ) : null}
 
@@ -641,9 +965,11 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
         </DialogActions>
       </Dialog>
 
-      {/* Modal: Conectar — campo ÚNICO de credencial, enviado só no POST. */}
+      {/* Modal: Conectar (via secundária — mesma superfície POST /conectar).
+          Campos ÚNICOS de credencial, enviado só no POST; para contas youtube
+          o fluxo principal é o OAuth (dialog de escolha antes daqui). */}
       <Dialog
-        open={modalConectar !== null}
+        open={modalConectar !== null && modalDebug === false}
         onClose={() => setModalConectar(null)}
         maxWidth="xs"
         fullWidth
@@ -654,6 +980,10 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
             <Stack spacing={1.5} sx={{ mt: 0.5 }}>
               <Typography variant="body2" color="text.secondary" data-testid="conectar-alvo">
                 Conta: {modalConectar.contaLabel}
+              </Typography>
+              <Typography variant="caption" color="text.secondary" data-testid="aviso-debug-credencial">
+                Via secundária de debug/admin — o fluxo normal de contas YouTube é
+                "Conectar com Google" (OAuth, sem credencial no front).
               </Typography>
               <TextField
                 label="Credencial"
@@ -687,10 +1017,63 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
         </DialogActions>
       </Dialog>
 
+      {/* Modal: escolha do fluxo de conexão da conta YouTube — OAuth Google
+          (padrão, redirect de página) ou credencial manual (debug/admin).
+          Abre antes do dialog de credencial; "Colar credencial" troca para o
+          modo credencial (mesma superfície POST /conectar). */}
+      <Dialog
+        open={modalConectar !== null && modalDebug === true}
+        onClose={() => {
+          setModalDebug(false)
+          setModalConectar(null)
+        }}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Conectar conta YouTube</DialogTitle>
+        <DialogContent>
+          {modalConectar && (
+            <Stack spacing={1.5} sx={{ mt: 0.5 }}>
+              <Typography variant="body2" color="text.secondary">
+                Conta: {modalConectar.contaLabel}
+              </Typography>
+              <Button
+                variant="contained"
+                startIcon={<LinkRoundedIcon />}
+                disabled={ocupado !== null}
+                onClick={() => {
+                  const conta = contas.find((c) => c.id === modalConectar.contaId)
+                  if (conta) void iniciarOAuthYouTube(conta)
+                }}
+                data-testid="botao-conectar-google"
+                sx={{ minHeight: 44 }}
+              >
+                {ocupado !== null && ocupado.startsWith("oauth-") ? "Abrindo Google…" : "Conectar com Google"}
+              </Button>
+              <Button
+                variant="text"
+                disabled={ocupado !== null}
+                onClick={() => setModalDebug(false)}
+                data-testid="botao-opcao-credencial"
+                sx={{ minHeight: 40 }}
+              >
+                Colar credencial manualmente (debug/admin)
+              </Button>
+              <Typography variant="caption" color="text.secondary">
+                OAuth por redirect de página — funciona no celular sem pop-up bloqueado.
+                A credencial fica cifrada no cofre; nada dela passa por esta tela.
+              </Typography>
+            </Stack>
+          )}
+        </DialogContent>
+      </Dialog>
+
       <Divider sx={{ my: 2 }} />
       <Typography variant="caption" color="text.secondary" data-testid="rodape-regras">
-        Segredo só via cofre (ponteiro) · expiração atualiza statusCredencial+verificadoEm · OAuth
-        real e publicação automática são da fase seguinte (t13).
+        Segredo só via cofre (ponteiro) · contas YouTube conectam por OAuth (redirect,
+        sem credencial no front); entrada manual é via secundária de debug/admin ·
+        expiração atualiza statusCredencial+verificadoEm · publicação automática é a
+        fase seguinte (UC-05).
       </Typography>
     </Box>
   )
