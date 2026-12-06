@@ -17,6 +17,13 @@
  *    (alimenta o "transformar em série" da tela — subtarefa web);
  *  - `GET /api/analytics/resumo` — totais + contatos dos últimos 7 dias
  *    (dashboard `/`);
+ *  - `GET /api/analytics/export.csv` (subtarefa 2) — CSV UTF-8 com BOM e
+ *    separador `;` (abre em planilha pt-BR sem ajuste de coluna única),
+ *    uma linha por publicação do MESMO corpus do resumo, colunas fixas
+ *    `semana_iso;data_publicacao;peca_id;rev;tema;formato;canal;url_publicada;
+ *    shortlink;short_code;views;curtidas;comentarios;cliques;contatos` —
+ *    compatível com `contatosSemana` da calculadora-funil (contatos por
+ *    semana ISO reproduz o resumo; custo não entra — é do orçamento);
  *  - `PATCH /api/analytics/publicacoes/:id/metricas` — ingestão de
  *    métricas por fonte: body `{views?, curtidas?, comentarios?,
  *    contatos?, fonte?}` com VALORES ABSOLUTOS (NUNCA incrementa — soma é
@@ -37,14 +44,15 @@
  * projeto) → 404; nenhum outro estado de domínio — ingestão não transita
  * máquina de estados nenhuma (não toca `publicacoes.status`).
  *
- * Fora daqui: export CSV (subtarefa web usa ESTES payloads), conexão YT
- * Analytics (pós-t13), telas.
+ * Fora daqui: conexão YT Analytics (pós-t13), telas. (O export CSV saiu de
+ * "fora" na subtarefa 2 — vive nesta controller/service.)
  */
 import {
   BadRequestException,
   Body,
   Controller,
   Get,
+  Header,
   HttpException,
   NotFoundException,
   Param,
@@ -159,6 +167,19 @@ export class AnalyticsController {
   @Get("resumo")
   async resumo(@CurrentProject() projeto: ProjetoResumo) {
     return this.service.resumo(projeto.id)
+  }
+
+  /**
+   * FR-07.2/REQ-F-031 (subtarefa 2): export CSV para a calculadora-funil.
+   * `export.csv` são 2 segmentos estáticos — mesma proteção anti-shadowing
+   * das demais rotas (ordem do AppModule já pinada no spec da subtarefa 1).
+   * BOM + `;` + CRLF vêm prontos do `montarCsvAnalytics` (função pura).
+   */
+  @Get("export.csv")
+  @Header("Content-Type", "text/csv; charset=utf-8")
+  @Header("Content-Disposition", 'attachment; filename="analytics-export.csv"')
+  async exportCsv(@CurrentProject() projeto: ProjetoResumo) {
+    return this.service.exportCsv(projeto.id)
   }
 
   /**

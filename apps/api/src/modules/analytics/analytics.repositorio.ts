@@ -10,7 +10,12 @@
  *
  * Superfície:
  *  - `listarPublicacoesAtivas()`: SELECT único com os JOINs canônicos
- *    (peça → brief → campanha; publicação → canal). `cancelada` fica de
+ *    (peça → brief → campanha; publicação → canal) e a data efetiva de
+ *    publicação derivada da trilha de auditoria (subtarefa 2 — export CSV:
+ *    `MIN(audit_log.em)` da ação `publicacao_marcada_publicada`, lida só,
+ *    nunca escrita aqui; `agendado_para` NÃO é data de publicação). O
+ *    agenda grava status+audit na MESMA transação, então `publicada` sempre
+ *    tem auditoria; `cancelada` fica de
  *    fora — métricas de publicação cancelada não contam no ranking nem no
  *    resumo (mesma semântica do fallback de shortcode em `shortlink.
  *    repositorio.ts`, que ignora cancelada). As agregações
@@ -63,6 +68,14 @@ export interface LinhaAnalyticsPublicacao {
   cliques: number
   /** Coluna canônica de contatos (MAX entre fontes; ver service). */
   contatos: number
+  /**
+   * Momento real de publicação (audit `publicacao_marcada_publicada`,
+   * ISO-8601; subtarefa 2 — export CSV). `null` quando a publicação nunca
+   * foi marcada publicada — a linha sai sem data e fica FORA do agrupamento
+   * semanal do export (critério da subtarefa 2). Opcional por retrocompatibilidade
+   * com projeções semeadas em teste (subtarefa 1).
+   */
+  publicadaEm?: string | null
   metrics: Record<string, unknown> | null
   /** Dimensões do ranking: tema/formato/objetivo do BRIEF de origem. */
   briefId: number
@@ -128,6 +141,17 @@ function comoNumero(v: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
+/**
+ * Data do MySQL (`Date` do driver) ou string ISO → string ISO normalizada;
+ * `null` para ausente/inválida. Usado em `publicada_em` (subtarefa 2).
+ */
+function comoDataIso(v: unknown): string | null {
+  if (v == null) return null
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString()
+  const t = Date.parse(String(v))
+  return Number.isNaN(t) ? null : new Date(t).toISOString()
+}
+
 function comoObjeto(v: unknown): Record<string, unknown> | null {
   if (v && typeof v === "object" && !Array.isArray(v)) return v as Record<string, unknown>
   if (typeof v === "string" && v.trim()) {
@@ -154,6 +178,10 @@ function comoObjeto(v: unknown): Record<string, unknown> | null {
 const SELECT_PUBLICACOES_ATIVAS =
   `SELECT pub.id AS publicacao_id, pub.peca_id, pub.status AS publicacao_status,\n` +
   `              pub.url_publicada, pub.shortlink, pub.short_code,\n` +
+  `              (SELECT MIN(a.em) FROM audit_log a\n` +
+  `                 WHERE a.entidade = 'publicacoes'\n` +
+  `                   AND a.acao = 'publicacao_marcada_publicada'\n` +
+  `                   AND a.entidade_id = pub.id) AS publicada_em,\n` +
   `              pub.cliques, pub.contatos, pub.metrics,\n` +
   `              pc.rev AS peca_rev, pc.status AS peca_status, pc.formato AS peca_formato,\n` +
   `              b.id AS brief_id, b.tema, b.formato, b.objetivo,\n` +
@@ -180,6 +208,7 @@ function linhaParaPublicacao(bruto: Record<string, unknown>): LinhaAnalyticsPubl
     shortCode: comoTexto(bruto.short_code),
     cliques: comoNumero(bruto.cliques) ?? 0,
     contatos: comoNumero(bruto.contatos) ?? 0,
+    publicadaEm: comoDataIso(bruto.publicada_em),
     metrics: comoObjeto(bruto.metrics),
     briefId: Number(bruto.brief_id),
     tema: comoTexto(bruto.tema) ?? "",

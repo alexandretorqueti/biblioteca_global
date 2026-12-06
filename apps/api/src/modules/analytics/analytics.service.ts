@@ -36,13 +36,20 @@
  *    SUM(contatos), SUM(cliques), COUNT(DISTINCT peça) — peças só com
  *    cliques entram (contatos=0); peças sem publicação ficam fora por
  *    construção;
- *  - `construirResumo`: totais + contatos7d (dashboard `/`).
+ *  - `construirResumo`: totais + contatos7d (dashboard `/`);
+ *  - `montarCsvAnalytics` (subtarefa 2): export CSV UTF-8 com BOM e
+ *    separador `;` compatível com `calculadora-funil.html` — uma linha por
+ *    publicação do MESMO corpus do resumo, com `semana_iso` (`AAAA-WSS`,
+ *    utilitário canônico de `guardrails/semana-iso`) e `data_publicacao`
+ *    derivada da auditoria; linhas sem data saem vazias nesses dois campos
+ *    e ficam fora do agrupamento semanal (critério da subtarefa 2).
  *
  * Tenancy: banco do projeto da sessão (nunca do body), via resolvedor —
  * mesma porta dos módulos agenda/fluxo.
  */
 import { Inject, Injectable } from "@nestjs/common"
 
+import { semanaIsoDe } from "../guardrails/semana-iso"
 import {
   ANALYTICS_REPOSITORIO_RESOLVEDOR,
   type EscritaMetricas,
@@ -439,6 +446,106 @@ export function construirResumo(
 }
 
 // ============================================================================
+// Export CSV (subtarefa 2 — FR-07.2/REQ-F-031; compatível calculadora-funil)
+// ============================================================================
+
+/**
+ * Header FIXO do export (contrato da subtarefa 2). `contatos` é a coluna que
+ * a calculadora-funil consome como `contatosSemana` quando agrupada por
+ * `semana_iso`; custo NÃO entra (é do orçamento, não do funil).
+ */
+export const COLUNAS_EXPORT_ANALYTICS = [
+  "semana_iso",
+  "data_publicacao",
+  "peca_id",
+  "rev",
+  "tema",
+  "formato",
+  "canal",
+  "url_publicada",
+  "shortlink",
+  "short_code",
+  "views",
+  "curtidas",
+  "comentarios",
+  "cliques",
+  "contatos",
+] as const
+
+const SEPARADOR_CSV = ";"
+const FIM_DE_LINHA_CSV = "\r\n"
+/** BOM UTF-8: planilha pt-BR abre os acentos certos sem "assistentes". */
+const BOM_UTF8 = "\uFEFF"
+
+/** Célula escapada (precedente `painel-tenant`): aspas e `;` viram texto. */
+function celulaCsv(v: unknown): string {
+  const s = v == null ? "" : String(v)
+  return /[";\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s
+}
+
+/** Contador como inteiro SEM decimais (evita conflito de locale `1.234`). */
+function inteiroCsv(v: number): string {
+  return String(Number.isFinite(v) ? Math.trunc(v) : 0)
+}
+
+/**
+ * Data efetiva (audit) → `data_publicacao` (`AAAA-MM-DD`, dia UTC) e
+ * `semana_iso` (`AAAA-WSS`). Ausente/inválida → ambos vazios: a linha
+ * permanece no CSV mas é ignorada no agrupamento semanal.
+ */
+function datasDoExport(publicadaEm: string | null | undefined): {
+  data: string
+  semanaIso: string
+} {
+  if (!publicadaEm) return { data: "", semanaIso: "" }
+  const t = Date.parse(publicadaEm)
+  if (Number.isNaN(t)) return { data: "", semanaIso: "" }
+  return { data: publicadaEm.slice(0, 10), semanaIso: semanaIsoDe(new Date(t)) }
+}
+
+/**
+ * Uma linha por publicação, no MESMO corpus de `construirResumo`
+ * (`status <> 'cancelada'`) — é isso que permite à soma de `contatos`
+ * agrupada por `semana_iso` bater com `/analytics/resumo` sem ajuste.
+ * Contadores resolvem IDÊNTICO ao resumo: `views/curtidas/comentarios` por
+ * MAX entre fontes, `cliques/contatos` pelas colunas canônicas
+ * (`projetarPublicacao`) — manual e API não duplicam contagem porque o
+ * MAX entre fontes já aconteceu na ingestão; o CSV só lê o canônico.
+ * Peças com múltiplas revs/publicações geram uma linha por publicação
+ * (cada uma traz o próprio `contatos`; nunca se soma por peça).
+ */
+export function montarCsvAnalytics(linhas: LinhaAnalyticsPublicacao[]): string {
+  const corpo = linhas.map((l) => {
+    const pub = projetarPublicacao(l)
+    const datas = datasDoExport(l.publicadaEm)
+    return [
+      datas.semanaIso,
+      datas.data,
+      inteiroCsv(l.pecaId),
+      inteiroCsv(l.pecaRev),
+      l.tema,
+      l.formato,
+      pub.canalNome,
+      pub.urlPublicada,
+      pub.shortlink,
+      pub.shortCode,
+      inteiroCsv(pub.views),
+      inteiroCsv(pub.curtidas),
+      inteiroCsv(pub.comentarios),
+      inteiroCsv(pub.cliques),
+      inteiroCsv(pub.contatos),
+    ]
+      .map(celulaCsv)
+      .join(SEPARADOR_CSV)
+  })
+  return (
+    BOM_UTF8 +
+    [COLUNAS_EXPORT_ANALYTICS.join(SEPARADOR_CSV), ...corpo].join(FIM_DE_LINHA_CSV) +
+    FIM_DE_LINHA_CSV
+  )
+}
+
+// ============================================================================
 // Serviço
 // ============================================================================
 
@@ -472,6 +579,16 @@ export class AnalyticsService {
   async resumo(projetoId: number): Promise<ResumoAnalytics> {
     const repo = await this.repo(projetoId)
     return construirResumo(await repo.listarPublicacoesAtivas(), this.agora())
+  }
+
+  /**
+   * GET /analytics/export.csv (subtarefa 2) — CSV UTF-8 com BOM e `;` para
+   * a calculadora-funil; mesmo corpus do resumo, então `contatos` agrupado
+   * por `semana_iso` reproduz o resumo da API sem nenhum ajuste de formato.
+   */
+  async exportCsv(projetoId: number): Promise<string> {
+    const repo = await this.repo(projetoId)
+    return montarCsvAnalytics(await repo.listarPublicacoesAtivas())
   }
 
   /**
