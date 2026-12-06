@@ -452,7 +452,8 @@ export class MySqlDevelopmentExecutionRepository {
 
       const [updated] = await connection.query<ResultSetHeader>(
         `UPDATE subtarefas
-            SET status = 'running', provider = ?, updated_at = NOW()
+            SET status = 'running', provider = ?, updated_at = NOW(),
+                iniciada_em = COALESCE(iniciada_em, NOW())
           WHERE id = ? AND status = 'pending'`,
         [developmentProvider, subtask.id],
       )
@@ -1730,7 +1731,7 @@ export class MySqlDevelopmentExecutionRepository {
       correlationId: subtaskExecutionCorrelation(source, Number(subtask.id)), causationId: source.messageId, payload,
     }) as QueueMessage<typeof payload>
     const [updated] = await connection.query<ResultSetHeader>(
-      `UPDATE subtarefas SET status = 'running', updated_at = NOW() WHERE id = ? AND status = 'pending'`, [subtask.id],
+      `UPDATE subtarefas SET status = 'running', updated_at = NOW(), iniciada_em = COALESCE(iniciada_em, NOW()) WHERE id = ? AND status = 'pending'`, [subtask.id],
     )
     if (updated.affectedRows !== 1) return null
     await this.insertOutbox(connection, message)
