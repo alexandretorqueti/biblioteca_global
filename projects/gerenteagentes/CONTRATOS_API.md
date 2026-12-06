@@ -10,6 +10,11 @@
 > deploy inalterado. A UI do Mapa de agentes (diálogo *Nova tarefa*) ganhou o
 > campo **Funcionalidades** coberto por `screens/__tests__/OperationMapScreen.novaTarefaFuncionalidade.test.tsx`.
 
+> **Nota v1.4 (2026-12-06):** adicionada a [§8.6.1](#861-pausarretomar-tarefas-do-bloco-playpause) —
+> POST `funcionalidades/:id/pause` e `funcionalidades/:id/play`: play/pause em
+> lote das tarefas vinculadas ao bloco (títulos das tarefas já listados em §8.2/§8.4
+> via `tarefas_vinculadas`), reaproveitando a ponte unitária com o motor.
+
 > **Nota v1.3 (2026-12-01):** adicionada a [§8 Funcionalidades (GF2)](#8-funcionalidades-gf2) — CRUD de
 > funcionalidades (blocos de tarefas que deployam juntos), vínculo de tarefa
 > existente e toggle de `deploy_autorizado`, sem validação de pré-condições
@@ -947,6 +952,49 @@ ausente, usa o e-mail/usuário autenticado (fallback `usuario`).
 
 - `autorizadoPor` limitado a 100 caracteres (truncado);
 - **404** se o id não existir.
+
+### 8.6.1 Pausar/Retomar tarefas do bloco (play/pause)
+
+**POST /api/gerenteagentes/funcionalidades/:id/pause**
+**POST /api/gerenteagentes/funcionalidades/:id/play**
+
+Ação em lote sobre as tarefas vinculadas à funcionalidade
+(`tarefas.funcionalidade_id = id`), reaproveitando a lógica unitária de
+`pausarTarefa`/`retomarTarefa` (ponte com o motor `/api/motor/task/:id/pause|resume`,
+transação `realtimeBoundary` e eventos `paused`/`resumed` — nenhum SQL direto
+nas tabelas do motor). Sem body.
+
+**Filtros aplicados ANTES de acionar cada tarefa:**
+
+| Rota | Pulada quando |
+|---|---|
+| `pause` | `paused_at != null` (já pausada) **ou** `taskRuntimeFacts.terminalStatus ∈ TASK_STATUS_FINAIS` |
+| `play` | `paused_at == null` (não pausada) **ou** terminal |
+
+Falha em uma tarefa **não impede** o processamento das demais — a falha é
+listada em `erros` (por tarefa) e o lote continua.
+
+```json
+// Response 200 — resumo do lote
+{
+  "funcionalidadeId": 7,
+  "acionado": "pause",        // 'pause' | 'play'
+  "processadas": 2,
+  "puladas": 2,               // já pausada/terminal (pause) ou não pausada/terminal (play)
+  "erros": [
+    { "taskId": 42, "mensagem": "Motor rejeitou a pausa (409): ..." }
+  ]
+}
+```
+
+Erros:
+- Funcionalidade inexistente → **404** (`Funcionalidade não encontrada`);
+- Motor indisponível para **todas** as tarefas elegíveis → **400**
+  (falha parcial do motor segue **200** com `erros` por tarefa);
+- `:id` não numérico → **400** (ParseIntPipe).
+
+Ator de auditoria: e-mail/usuário autenticado (fallback `usuario`), mesma
+convenção de `toggle-deploy-autorizado` (§8.6). Papéis: `admin`, `gerente`.
 
 ### 8.7 Shape do objeto funcionalidade
 

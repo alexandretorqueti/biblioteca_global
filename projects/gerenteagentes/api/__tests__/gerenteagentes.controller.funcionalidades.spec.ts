@@ -676,3 +676,258 @@ describe('GerenteAgentesController/Service — ambiente de testes sob demanda (G
     await expect(service.subirAmbienteFuncionalidade(projeto, 7)).rejects.toThrow('motor_500');
   });
 });
+
+// Helper local: nome da tabela drizzle (symbol interno) — mesmo mecanismo do
+// specs tarefas-vinculadas (não reutilizável daqui: cada spec é módulo isolado).
+const DRIZZLE_NAME_LOTE: unique symbol = Symbol.for('drizzle:Name') as never;
+function tabelaName(tabela: unknown): string {
+  const t = tabela as Record<symbol, unknown> | null;
+  return String(t?.[DRIZZLE_NAME_LOTE] ?? '');
+}
+
+
+// ============================================================================
+// Tarefas da Funcionalidade (task-p2-1219, subtarefa 2) — play/pause em lote
+// do bloco: POST funcionalidades/:id/pause e POST funcionalidades/:id/play.
+// ============================================================================
+
+describe('GerenteAgentesController/Service — pause/play em lote do bloco (subtarefa 2)', () => {
+  const projeto = { id: 640, slug: 'gerenteagentes' } as never;
+
+  function controller(service: Record<string, unknown>) {
+    return new GerenteAgentesController(service as never, {} as never, {} as never, {} as never);
+  }
+
+  function novaFuncionalidadeRow(id: number) {
+    return {
+      id,
+      projectSlug: 'gestao-de-tarefas-global',
+      slug: 'bloco-demo',
+      nome: 'Bloco Demo',
+      status: 'em_andamento',
+    };
+  }
+
+  /**
+   * Serviço real com dbDoMotor mockado (builder encadeável no padrão do
+   * specs do diretório) e pausarTarefa/retomarTarefa substituídos por spies —
+   * o lote deve delegar na lógica unitária existente e filtrar ANTES.
+   */
+  function montarServico(opcoes: {
+    funcionalidadeInexistente?: boolean;
+    tarefas?: Array<{ id: number; pausedAt: Date | null; terminalStatus: string | null }>;
+  } = {}) {
+    const config = { get: (key: string) => (key === 'MOTOR_VERSION' ? 'v3' : undefined) } as never;
+    const service = Object.create(GerenteAgentesService.prototype) as GerenteAgentesService & Record<string, unknown>;
+
+    const builder = (resolverFinal: () => Promise<unknown[]>) => {
+      const no: any = {
+        then: (onfulfilled: (v: unknown) => unknown) => Promise.resolve(resolverFinal()).then(onfulfilled),
+        catch: (onrejected: (e: unknown) => unknown) => Promise.resolve(resolverFinal()).catch(onrejected),
+        finally: (fn: () => unknown) => Promise.resolve(resolverFinal()).finally(fn),
+        limit: () => Promise.resolve(resolverFinal()),
+        orderBy: () => Promise.resolve(resolverFinal()),
+        where: () => builder(resolverFinal),
+        from: () => builder(resolverFinal),
+        leftJoin: () => builder(resolverFinal),
+      };
+      return no;
+    };
+
+    const funcRows = opcoes.funcionalidadeInexistente
+      ? []
+      : [novaFuncionalidadeRow(7)];
+    const tarefasRows = opcoes.tarefas ?? [];
+
+    const db = {
+      select: () => ({
+        from: (tabela: unknown) => {
+          const nomeTabela = tabelaName(tabela);
+          if (nomeTabela === 'funcionalidades') {
+            return builder(() => Promise.resolve(funcRows));
+          }
+          if (nomeTabela === 'tarefas') {
+            return builder(() => Promise.resolve(tarefasRows));
+          }
+          return builder(() => Promise.resolve([]));
+        },
+      }),
+    };
+    (service as any).dbDoMotor = () => Promise.resolve(db);
+
+    const pausarTarefa = vi.fn(async (_p: unknown, taskId: number, _ator?: string) => ({ id: taskId, paused: true }));
+    const retomarTarefa = vi.fn(async (_p: unknown, taskId: number, _ator?: string) => ({ id: taskId, paused: false }));
+    (service as any).pausarTarefa = pausarTarefa;
+    (service as any).retomarTarefa = retomarTarefa;
+
+    return { service, pausarTarefa, retomarTarefa };
+  }
+
+  const PAUSADA = new Date('2026-12-05T10:00:00Z');
+
+  // ---- controller → serviço (delegação + ator) ----
+
+  it('POST funcionalidades/:id/pause delega ao serviço com (projeto, id, ator do usuário)', async () => {
+    const pausarTarefasFuncionalidade = vi.fn().mockResolvedValue({ funcionalidadeId: 7, acionado: 'pause', processadas: 0, puladas: 0, erros: [] });
+    const instance = controller({ pausarTarefasFuncionalidade });
+
+    const resultado = await instance.pausarTarefasFuncionalidade(
+      projeto,
+      7,
+      { id: 1, email: 'alex@global.com', username: 'alex' } as never,
+    );
+
+    expect(pausarTarefasFuncionalidade).toHaveBeenCalledWith(projeto, 7, 'alex@global.com');
+    expect(resultado).toMatchObject({ funcionalidadeId: 7, acionado: 'pause' });
+  });
+
+  it('POST funcionalidades/:id/play delega com ator username quando não há email', async () => {
+    const retomarTarefasFuncionalidade = vi.fn().mockResolvedValue({ funcionalidadeId: 7, acionado: 'play', processadas: 1, puladas: 0, erros: [] });
+    const instance = controller({ retomarTarefasFuncionalidade });
+
+    await instance.retomarTarefasFuncionalidade(projeto, 7, { id: 2, username: 'operador' } as never);
+
+    expect(retomarTarefasFuncionalidade).toHaveBeenCalledWith(projeto, 7, 'operador');
+  });
+
+  it('ator ausente → fallback usuario', async () => {
+    const pausarTarefasFuncionalidade = vi.fn().mockResolvedValue({ funcionalidadeId: 7, acionado: 'pause', processadas: 0, puladas: 0, erros: [] });
+    const instance = controller({ pausarTarefasFuncionalidade });
+
+    await instance.pausarTarefasFuncionalidade(projeto, 7, undefined as never);
+
+    expect(pausarTarefasFuncionalidade).toHaveBeenCalledWith(projeto, 7, 'usuario');
+  });
+
+  // ---- serviço: 404 ----
+
+  it('funcionalidade inexistente → 404 em pause e play', async () => {
+    const { service } = montarServico({ funcionalidadeInexistente: true });
+
+    await expect(service.pausarTarefasFuncionalidade(projeto, 999, 'alex')).rejects.toThrow(NotFoundException);
+    await expect(service.retomarTarefasFuncionalidade(projeto, 999, 'alex')).rejects.toThrow(NotFoundException);
+  });
+
+  // ---- serviço: pausa do lote ----
+
+  it('pause: pausa 2 elegíveis; pula 1 já pausada e 1 terminal; resumo correto', async () => {
+    const { service, pausarTarefa, retomarTarefa } = montarServico({
+      tarefas: [
+        { id: 10, pausedAt: null, terminalStatus: null },
+        { id: 11, pausedAt: PAUSADA, terminalStatus: null },      // já pausada → pula
+        { id: 12, pausedAt: null, terminalStatus: 'deployed' },  // terminal → pula
+        { id: 13, pausedAt: null, terminalStatus: null },
+      ],
+    });
+
+    const resultado = await service.pausarTarefasFuncionalidade(projeto, 7, 'alex@global.com');
+
+    expect(resultado).toEqual({
+      funcionalidadeId: 7,
+      acionado: 'pause',
+      processadas: 2,
+      puladas: 2,
+      erros: [],
+    });
+    expect(pausarTarefa).toHaveBeenCalledTimes(2);
+    expect(pausarTarefa.mock.calls.map((c) => c[1])).toEqual([10, 13]);
+    expect(pausarTarefa.mock.calls.every((c) => c[2] === 'alex@global.com')).toBe(true);
+    expect(retomarTarefa).not.toHaveBeenCalled();
+  });
+
+  it('play: retoma só as pausadas; pula não pausadas e terminais', async () => {
+    const { service, pausarTarefa, retomarTarefa } = montarServico({
+      tarefas: [
+        { id: 10, pausedAt: null, terminalStatus: null },       // não pausada → pula
+        { id: 11, pausedAt: PAUSADA, terminalStatus: null },   // elegível
+        { id: 12, pausedAt: PAUSADA, terminalStatus: 'cancelled' }, // terminal → pula
+        { id: 13, pausedAt: PAUSADA, terminalStatus: null },   // elegível
+      ],
+    });
+
+    const resultado = await service.retomarTarefasFuncionalidade(projeto, 7, 'alex@global.com');
+
+    expect(resultado).toEqual({
+      funcionalidadeId: 7,
+      acionado: 'play',
+      processadas: 2,
+      puladas: 2,
+      erros: [],
+    });
+    expect(retomarTarefa).toHaveBeenCalledTimes(2);
+    expect(retomarTarefa.mock.calls.map((c) => c[1])).toEqual([11, 13]);
+    expect(pausarTarefa).not.toHaveBeenCalled();
+  });
+
+  it('falha em uma tarefa não aborta o lote: erros listados por tarefa', async () => {
+    const { service, pausarTarefa } = montarServico({
+      tarefas: [
+        { id: 10, pausedAt: null, terminalStatus: null },
+        { id: 11, pausedAt: null, terminalStatus: null },
+        { id: 12, pausedAt: null, terminalStatus: null },
+      ],
+    });
+    pausarTarefa
+      .mockResolvedValueOnce({ id: 10, paused: true })
+      .mockRejectedValueOnce(new Error('Motor rejeitou a pausa (409): conflito'))
+      .mockResolvedValueOnce({ id: 12, paused: true });
+
+    const resultado = await service.pausarTarefasFuncionalidade(projeto, 7, 'alex');
+
+    expect(resultado.processadas).toBe(2);
+    expect(resultado.puladas).toBe(0);
+    expect(resultado.erros).toEqual([{ taskId: 11, mensagem: 'Motor rejeitou a pausa (409): conflito' }]);
+    expect(pausarTarefa).toHaveBeenCalledTimes(3);
+  });
+
+  it('sem tarefas elegíveis → lote vazio 200 (processadas 0, puladas = vínculos)', async () => {
+    const { service, pausarTarefa } = montarServico({
+      tarefas: [
+        { id: 10, pausedAt: PAUSADA, terminalStatus: null },
+        { id: 11, pausedAt: null, terminalStatus: 'completed' },
+      ],
+    });
+
+    const resultado = await service.pausarTarefasFuncionalidade(projeto, 7, 'alex');
+
+    expect(resultado).toEqual({ funcionalidadeId: 7, acionado: 'pause', processadas: 0, puladas: 2, erros: [] });
+    expect(pausarTarefa).not.toHaveBeenCalled();
+  });
+
+  it('motor indisponível para TODAS as elegíveis → 400; falha mista segue 200', async () => {
+    // Todas indisponíveis → 400
+    const indisponivel = montarServico({
+      tarefas: [
+        { id: 10, pausedAt: null, terminalStatus: null },
+        { id: 11, pausedAt: null, terminalStatus: null },
+      ],
+    });
+    indisponivel.pausarTarefa.mockRejectedValue(new Error('Motor indisponível ao pausar a tarefa: ECONNREFUSED'));
+    await expect(indisponivel.service.pausarTarefasFuncionalidade(projeto, 7, 'alex'))
+      .rejects.toThrow(BadRequestException);
+
+    // Mista: uma rejeição do motor (409) + uma indisponível → 200 com erros
+    const mista = montarServico({
+      tarefas: [
+        { id: 10, pausedAt: null, terminalStatus: null },
+        { id: 11, pausedAt: null, terminalStatus: null },
+      ],
+    });
+    mista.pausarTarefa
+      .mockRejectedValueOnce(new Error('Motor rejeitou a pausa (409): conflito'))
+      .mockRejectedValueOnce(new Error('Motor indisponível ao pausar a tarefa: ECONNREFUSED'));
+    const resultado = await mista.service.pausarTarefasFuncionalidade(projeto, 7, 'alex');
+    expect(resultado.processadas).toBe(0);
+    expect(resultado.erros).toHaveLength(2);
+  });
+
+  it('play: motor indisponível em todas as elegíveis → 400 também', async () => {
+    const { service, retomarTarefa } = montarServico({
+      tarefas: [{ id: 11, pausedAt: PAUSADA, terminalStatus: null }],
+    });
+    retomarTarefa.mockRejectedValue(new Error('Motor indisponível ao retomar a tarefa: ECONNREFUSED'));
+
+    await expect(service.retomarTarefasFuncionalidade(projeto, 7, 'alex'))
+      .rejects.toThrow(BadRequestException);
+  });
+});

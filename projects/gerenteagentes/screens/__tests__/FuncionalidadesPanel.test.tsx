@@ -722,3 +722,167 @@ describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () =>
     expect(posts).toBe(1)
   })
 })
+
+// ============================================================================
+// Tarefas da Funcionalidade (task-p2-1219, subtarefa 3) — títulos das tarefas
+// vinculadas + botão play/pause do bloco e sincronização com o mapa
+// ============================================================================
+
+describe("FuncionalidadesPanel — tarefas do bloco e play/pause (subtarefa 3)", () => {
+  it("(a) lista os títulos das tarefas vinculadas em cada card, com chip 'Pausada'", async () => {
+    const itens = [
+      funcionalidadeFactory({
+        id: 1,
+        nome: "Bloco A",
+        tarefas_vinculadas: [
+          { id: 10, titulo: "Tarefa ativa um", pausada: false },
+          { id: 11, titulo: "Tarefa pausada", pausada: true },
+        ],
+      }),
+      funcionalidadeFactory({
+        id: 2,
+        nome: "Bloco B",
+        tarefas_vinculadas: [{ id: 12, titulo: "Tarefa pausada dois", pausada: true }],
+      }),
+    ]
+    renderPanel({ request: mockRequest(async () => itens) })
+
+    expect(await screen.findAllByTestId("funcionalidade-item")).toHaveLength(2)
+    // Uma seção 'Tarefas do bloco' por card.
+    expect(screen.getAllByText("Tarefas do bloco")).toHaveLength(2)
+    expect(screen.getByText("Tarefa ativa um")).toBeInTheDocument()
+    expect(screen.getByText("Tarefa pausada")).toBeInTheDocument()
+    expect(screen.getByText("Tarefa pausada dois")).toBeInTheDocument()
+    // Chip 'Pausada' apenas nas tarefas com pausada=true.
+    const chips = screen.getAllByTestId("funcionalidade-tarefa-pausada")
+    expect(chips).toHaveLength(2)
+    expect(chips[0]).toHaveTextContent("Pausada")
+    expect(screen.getByText("Tarefa ativa um").closest('[data-testid="funcionalidade-tarefa-vinculada"]'))
+      .not.toHaveTextContent("Pausada")
+  })
+
+  it("(b) sem tarefas vinculadas → empty state e botão play/pause desabilitado", async () => {
+    const request = mockRequest(async () => [
+      funcionalidadeFactory({ id: 1, tarefas_vinculadas: [] }),
+      funcionalidadeFactory({ id: 2 }), // campo ausente → tratado como vazio
+    ])
+    renderPanel({ request })
+
+    expect(await screen.findAllByTestId("funcionalidade-item")).toHaveLength(2)
+    expect(screen.getAllByTestId("funcionalidade-tarefas-vazio")).toHaveLength(2)
+    expect(screen.getAllByText("Nenhuma tarefa vinculada")).toHaveLength(2)
+    for (const botao of screen.getAllByTestId("funcionalidade-play-pause")) {
+      expect(botao).toBeDisabled()
+    }
+    // Nenhum POST sai sem clique.
+    expect(chamadasPost(request, "/gerenteagentes/funcionalidades/1/pause")).toHaveLength(0)
+  })
+
+  it("(c) clique com tarefa ativa não terminal chama POST .../pause, recarrega e avisa onTasksChanged", async () => {
+    const antes = funcionalidadeFactory({
+      id: 1,
+      tarefas_vinculadas: [
+        { id: 10, titulo: "Tarefa ativa um", pausada: false },
+        { id: 11, titulo: "Tarefa pausada", pausada: true },
+      ],
+    })
+    // Depois do pause: todas pausadas (o recarregamento traz o novo estado).
+    const depois = funcionalidadeFactory({
+      id: 1,
+      tarefas_vinculadas: [
+        { id: 10, titulo: "Tarefa ativa um", pausada: true },
+        { id: 11, titulo: "Tarefa pausada", pausada: true },
+      ],
+    })
+    let getChamadas = 0
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        getChamadas += 1
+        return getChamadas === 1 ? [antes] : [depois]
+      }
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades/1/pause") {
+        return { funcionalidadeId: 1, acionado: "pause", processadas: 1, puladas: 1, erros: [] }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const onTasksChanged = vi.fn()
+    renderPanel({ request, onTasksChanged })
+
+    const botao = await screen.findByTestId("funcionalidade-play-pause")
+    // Há tarefa não pausada → mostra PAUSE.
+    expect(botao).toHaveAttribute("aria-label", expect.stringContaining("Pausar tarefas"))
+    fireEvent.click(botao)
+
+    await waitFor(() => expect(request).toHaveBeenCalledWith(
+      "POST",
+      "/gerenteagentes/funcionalidades/1/pause",
+    ))
+    // Re-sincronização: GET recarregado (2º) e pai avisado para o mapa re-sync.
+    await waitFor(() => expect(getChamadas).toBe(2))
+    await waitFor(() => expect(onTasksChanged).toHaveBeenCalledTimes(1))
+    // Novo estado refletido: todas pausadas → botão passa a mostrar PLAY.
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-play-pause"))
+      .toHaveAttribute("aria-label", expect.stringContaining("Retomar")))
+    expect(screen.getAllByTestId("funcionalidade-tarefa-pausada")).toHaveLength(2)
+  })
+
+  it("(d) todas as vinculadas pausadas → botão mostra PLAY e chama POST .../play", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") {
+        return [funcionalidadeFactory({
+          id: 3,
+          tarefas_vinculadas: [
+            { id: 20, titulo: "Tarefa pausada x", pausada: true },
+            { id: 21, titulo: "Tarefa pausada y", pausada: true },
+          ],
+        })]
+      }
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades/3/play") {
+        return { funcionalidadeId: 3, acionado: "play", processadas: 2, puladas: 0, erros: [] }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const onTasksChanged = vi.fn()
+    renderPanel({ request, onTasksChanged })
+
+    const botao = await screen.findByTestId("funcionalidade-play-pause")
+    expect(botao).toBeEnabled()
+    expect(botao).toHaveAttribute("aria-label", expect.stringContaining("Retomar"))
+    fireEvent.click(botao)
+
+    await waitFor(() => expect(request).toHaveBeenCalledWith(
+      "POST",
+      "/gerenteagentes/funcionalidades/3/play",
+    ))
+    await waitFor(() => expect(onTasksChanged).toHaveBeenCalledTimes(1))
+  })
+
+  it("(e) erro da API aparece no card sem quebrar o painel", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") {
+        return [funcionalidadeFactory({
+          id: 4,
+          tarefas_vinculadas: [{ id: 30, titulo: "Tarefa ativa", pausada: false }],
+        })]
+      }
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades/4/pause") {
+        throw new Error("Motor indisponível para todas as 1 tarefas elegíveis: connect ECONNREFUSED")
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const onTasksChanged = vi.fn()
+    renderPanel({ request, onTasksChanged })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-play-pause"))
+
+    // Mensagem inline no card (padrão erroAcao) — painel continua montado.
+    const alerta = await screen.findByTestId("funcionalidade-acao-erro")
+    expect(alerta).toHaveTextContent("Motor indisponível")
+    expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidade-item")).toBeInTheDocument()
+    // Sem sucesso: onTasksChanged não é disparado.
+    expect(onTasksChanged).not.toHaveBeenCalled()
+    // Botão reabilitado para nova tentativa (emVoo liberado no finally).
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-play-pause")).toBeEnabled())
+  })
+})

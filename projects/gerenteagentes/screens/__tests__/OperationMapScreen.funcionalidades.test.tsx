@@ -14,7 +14,10 @@
  *    contra o mock, e o indicador passa a ser o retornado pela API;
  * 4. Filtro de projeto selecionado no mapa → lista pedida com managedProjectId na query;
  * 5. Vínculo pelo painel → onTaskLinked atualiza `tasks` local e o progresso 'N/M'
- *    recomputa SEM refetch (continua 1 único GET) e sem fechar/reabrir o drawer.
+ *    recomputa SEM refetch (continua 1 único GET) e sem fechar/reabrir o drawer;
+ * 6. Play/pause em lote pelo painel → POST .../:id/pause|play no mock, a lista é
+ *    recarregada (novo GET) e o mapa re-sincroniza (onTasksChanged → novo GET de
+ *    /gerenteagentes/tarefas-com-status, o mesmo refresh do loadTasks).
  */
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { fireEvent, render, screen, waitFor } from "@testing-library/react"
@@ -120,6 +123,16 @@ function bundleFalso(opts: {
         }
         const vinculo = path.match(/^\/gerenteagentes\/funcionalidades\/(\d+)\/tarefas\/(\d+)\/vincular$/)
         if (method === "POST" && vinculo) return { id: Number(vinculo[2]), funcionalidadeId: Number(vinculo[1]) }
+        const playPause = path.match(/^\/gerenteagentes\/funcionalidades\/(\d+)\/(pause|play)$/)
+        if (method === "POST" && playPause) {
+          return {
+            funcionalidadeId: Number(playPause[1]),
+            acionado: playPause[2],
+            processadas: 1,
+            puladas: 0,
+            erros: [],
+          }
+        }
         if (path === "/gerenteagentes/motor-activity") return { activities: [], workers: [] }
         if (path === "/gerenteagentes/motor-deploy-diagnostics") return { canStart: true, reasons: [], pendingRequests: 0 }
         if (path === "/gerenteagentes/timezone") return { timezone: "UTC", persistido: false }
@@ -280,6 +293,40 @@ describe("OperationMapScreen — integração do painel de funcionalidades (GF3)
     await waitFor(() => expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("1/1"))
     // Sem refetch: Continua um único GET da lista; drawer permanece aberto.
     expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1)
+    expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
+  })
+
+  it("play/pause do bloco chama a rota correta, recarrega a lista e re-sincroniza o mapa", async () => {
+    const chamadas: Chamada[] = []
+    globalThis.__bundleMapa = bundleFalso({
+      tarefas: [tarefaFactory({ id: 101, titulo: "Tarefa A", status: "running", funcionalidadeId: 5 })],
+      funcionalidades: [funcionalidadeFactory({
+        id: 5,
+        nome: "Bloco A",
+        tarefas_vinculadas: [{ id: 101, titulo: "Tarefa A", pausada: false }],
+      })],
+      chamadas,
+    })
+    renderScreen()
+
+    await abrirDrawer()
+
+    // Há tarefa não pausada no bloco → botão mostra PAUSE.
+    const botao = await screen.findByTestId("funcionalidade-play-pause")
+    expect(botao).toBeEnabled()
+    expect(botao).toHaveAttribute("aria-label", expect.stringContaining("Pausar"))
+    fireEvent.click(botao)
+
+    // POST .../pause no mock…
+    await waitFor(() => expect(chamadas).toContainEqual(expect.objectContaining({
+      method: "POST",
+      path: "/gerenteagentes/funcionalidades/5/pause",
+    })))
+    // …re-sincronização do painel: novo GET da lista de funcionalidades.
+    await waitFor(() => expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(2))
+    // …e do mapa: onTasksChanged reexecuta o loadTasks (novo GET de tarefas).
+    await waitFor(() => expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/tarefas-com-status")).toHaveLength(2))
+    // Drawer permanece aberto e o painel intacto.
     expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
   })
 })

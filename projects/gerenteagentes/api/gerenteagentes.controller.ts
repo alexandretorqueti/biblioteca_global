@@ -186,6 +186,46 @@ export class GerenteAgentesController {
     return this.service.derrubarAmbienteFuncionalidade(projeto, id);
   }
 
+  /**
+   * Tarefas da Funcionalidade (task-p2-1219, subtarefa 2): pausa em lote das
+   * tarefas vinculadas não pausadas e não terminais. Funcionalidade
+   * inexistente → 404. Resumo: { funcionalidadeId, acionado: 'pause',
+   * processadas, puladas, erros }.
+   */
+  @Post('funcionalidades/:id/pause')
+  @HttpCode(200)
+  @Roles('admin', 'gerente')
+  pausarTarefasFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() usuario?: UsuarioAutenticado,
+  ) {
+    return this.service.pausarTarefasFuncionalidade(
+      projeto,
+      id,
+      usuario?.email || usuario?.username || 'usuario',
+    );
+  }
+
+  /**
+   * Retoma em lote as tarefas vinculadas pausadas e não terminais. Mesmo
+   * resumo da rota de pause (acionado: 'play').
+   */
+  @Post('funcionalidades/:id/play')
+  @HttpCode(200)
+  @Roles('admin', 'gerente')
+  retomarTarefasFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() usuario?: UsuarioAutenticado,
+  ) {
+    return this.service.retomarTarefasFuncionalidade(
+      projeto,
+      id,
+      usuario?.email || usuario?.username || 'usuario',
+    );
+  }
+
   // ============================================================================
   // AÇÕES DE TAREFA
   // ============================================================================
