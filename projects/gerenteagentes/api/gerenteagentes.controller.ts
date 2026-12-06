@@ -209,6 +209,7 @@ export class GerenteAgentesController {
       dependsOnTaskId?: number | null;
       dependsOnTaskIds?: number[];
       autoStart?: boolean;
+      funcionalidadeId?: number | null;
     },
     @CurrentUser() usuario?: UsuarioAutenticado,
   ) {
@@ -221,6 +222,7 @@ export class GerenteAgentesController {
       dependsOnTaskId: body.dependsOnTaskId,
       dependsOnTaskIds: body.dependsOnTaskIds,
       autoStart: body.autoStart,
+      funcionalidadeId: body.funcionalidadeId ?? null,
       ator: usuario?.email || usuario?.username || String(usuario?.id ?? 'usuario'),
     });
   }
