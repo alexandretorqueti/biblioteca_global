@@ -29,6 +29,13 @@
       "when": 1796546113951,
       "tag": "0003_lazy_ghost_rider",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1796553286609,
+      "tag": "0004_omniscient_genesis",
+      "breakpoints": true
     }
   ]
 }

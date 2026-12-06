@@ -122,6 +122,18 @@ export const briefs = mysqlTable("briefs", {
   ]),
   observacoes: text("observacoes"),
   criadoPor: text("criado_por"),
+  /**
+   * Vínculo do brief à série programática que o gerou (UC-06 — lacuna
+   * registrada na ESPEC-CRUD em 2026-12-06, subtarefa 4 do plano #12).
+   * Escrita exclusiva do fluxo `POST /api/series`; NULL = brief avulso.
+   *
+   * A FK real vive na migration 0004 (DB é a autoridade de integridade).
+   * Deliberadamente SEM `.references(() => series.id)`: series já referencia
+   * briefs via briefOrigemId, e a referência recíproca no drizzle cria ciclo
+   * de inferência de tipos (TS7022). Padrão do resto do schema: referência
+   * só de um lado + FK SQL.
+   */
+  serieId: bigint("serie_id", { mode: "number", unsigned: true }),
 })
 
 /** Série de briefs derivada de um tema mestre (geração em cadeia). */
@@ -707,6 +719,11 @@ export const annotations: FormAnnotationsPorTabela = {
       fullWidth: true,
     },
     criado_por: { label: "Criado por" },
+    serie_id: {
+      label: "Série",
+      disabled: true,
+      helperText: "Vínculo criado pela série programática (UC-06) — somente o fluxo /api/series escreve",
+    },
   },
   series: {
     tema_mestre: { label: "Tema mestre", required: true, fullWidth: true },

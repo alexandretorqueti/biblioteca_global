@@ -37,6 +37,7 @@ import { GestaoTarefasGlobalVisoesModule } from "./modules/gestao-tarefas-global
 import { CofreModule } from "./modules/cofre/cofre.module"
 import { ApiKeysModule } from "./modules/apikeys/apikeys.module"
 import { AgenteApiModule } from "./modules/agenteapi/agenteapi.module"
+import { SeriesModule } from "./modules/series/series.module"
 import { FluxoModule } from "./modules/fluxo/fluxo.module"
 import { AgendaModule } from "./modules/agenda/agenda.module"
 import { AnalyticsModule } from "./modules/analytics/analytics.module"
@@ -180,6 +181,10 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // server-side em `marketingglobal`; gatilho de geração/aprovação/
     // publicação seguem JWT-only (ChaveApiKeyNegadaGuard devolve 403 on-key).
     AgenteApiModule,
+    // Série programática UC-06 (macro #11 pos. 12/14, subtarefa 4):
+    // `POST /api/series` estático — ANTES do HelpDeskModule/CrudModule para o
+    // catch-all `:slug/:resource` não sombrear (mesma lição de agenda/analytics).
+    SeriesModule,
     HelpDeskModule,
     LgpdModule,
     LogsLoginModule,
