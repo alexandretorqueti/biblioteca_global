@@ -125,7 +125,7 @@ function SecaoTela({ tela }: { tela: (typeof MANUAL_TELAS)[number] }) {
           {tela.label}
         </Typography>
         <Chip size="small" label={tela.grupo} variant="outlined" />
-        <Chip size="small" label={tela.path} variant="outlined" sx={{ fontFamily: "monospace" }} />
+        <Chip size="small" label={tela.path} variant="outlined" sx={{ fontFamily: "monospace", maxWidth: "100%", "& .MuiChip-label": { overflow: "hidden", textOverflow: "ellipsis" } }} />
       </Box>
 
       <Typography variant="body2" sx={{ mb: 1 }}>
@@ -214,7 +214,7 @@ export default function ManualScreen() {
         </Typography>
       </Box>
 
-      <LayoutContainer mode="columns" gap={3} alignItems="flex-start" wrap>
+      <LayoutContainer mode="columns" gap={3} alignItems="flex-start" wrap columns={{ xs: 1, md: 2 }}>
         {/* Índice lateral */}
         <Paper
           elevation={0}
@@ -267,7 +267,7 @@ export default function ManualScreen() {
                         ) : null}
                       </Typography>
                       {item.nota && !item.emBreve ? (
-                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "monospace" }}>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: "monospace", wordBreak: "break-all" }}>
                           {item.nota}
                         </Typography>
                       ) : null}
@@ -280,7 +280,7 @@ export default function ManualScreen() {
         </Paper>
 
         {/* Conteúdo */}
-        <Box sx={{ minWidth: 0, flex: 1 }}>
+        <Box sx={{ minWidth: 0, flex: { xs: "1 1 100%", md: "1 1 0%" } }}>
           {/* Fluxo geral */}
           <Paper
             elevation={0}

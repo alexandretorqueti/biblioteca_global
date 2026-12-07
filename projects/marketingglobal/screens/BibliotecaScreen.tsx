@@ -1062,7 +1062,7 @@ const BibliotecaScreen: CustomScreenComponent = function BibliotecaScreen(): Rea
                 onChange={(e) => setModalNovo((n) => (n ? { ...n, hash: e.target.value } : n))}
                 size="small"
                 fullWidth
-                helperText="Opcional — 64 hex. Hash repetido não duplica: o back devolve o asset existente (dedup)."
+                helperText="Opcional — 64 hex. Hash repetido não duplica: o servidor devolve o asset existente (dedup)."
                 slotProps={{ htmlInput: { "data-testid": "input-novo-hash" } }}
               />
               <TextField
