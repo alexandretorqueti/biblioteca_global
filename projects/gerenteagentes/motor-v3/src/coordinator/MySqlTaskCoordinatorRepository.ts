@@ -43,6 +43,12 @@ interface TaskRow extends RowDataPacket {
   analysis_execution_id: string | null
   projeto_id: number | null
   /**
+   * Presença de funcionalidade vinculada à tarefa (task-p2-1224 subtarefa 2).
+   * Projetado pelo `lockTask` para o gate de prioridade do claim de análise;
+   * SELECTs/fixtures que não projetam a coluna deixam o campo ausente.
+   */
+  funcionalidade_id?: number | string | null
+  /**
    * Presença de linha em `projeto_motor_config` (`pmc.id IS NOT NULL`).
    * Opcional: SELECTs/fixtures que não projetam a coluna deixam o campo
    * ausente e o snapshot permanece sem `motorConfigPresent` (comportamento
@@ -61,7 +67,7 @@ interface TaskRow extends RowDataPacket {
   dependency_terminal_status: string | null
   dependency_deploy_status: string | null
   capacity_wait_phase: 'analysis' | 'development' | null
-  capacity_wait_reason_code: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'setup_not_verified' | 'deploy_drain' | null
+  capacity_wait_reason_code: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'setup_not_verified' | 'deploy_drain' | 'priority_hold' | null
   capacity_wait_limit_scope: 'global' | 'project' | 'provider' | 'model' | null
   capacity_wait_limit_value: number | string | null
   capacity_wait_provider: string | null
@@ -295,6 +301,45 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         await this.recordCapacityWait(connection, row.id, 'analysis', 'provider_limit', 'provider', providerDecision.limitValue ?? 0, analysisProvider)
         await connection.commit()
         return 'capacity_waiting'
+      }
+      // Gate de prioridade (task-p2-1224 subtarefa 2): tarefa COM funcionalidade
+      // não toma a vaga de análise de espera SEM funcionalidade. Roda depois de
+      // todos os checks de capacidade (setup gate, deploy_drain, global, project,
+      // provider) — o adiamento nunca mascara um limite real. Waiter vivo :=
+      // tarefa sem funcionalidade em espera de análise (flags capacity_wait_*),
+      // viva (não terminal, não pausada, sem bloqueio ativo, sem análise em
+      // curso) e com updated_at dentro de 40min (cobre o teto de backoff de
+      // 30min; waiters obsoletos deixam de segurar a vaga — sem starvation
+      // permanente). O hold é unidirecional: tarefa sem funcionalidade nunca é
+      // adiada por este gate. TaskCoordinator requeue com backoff via
+      // requeueForDeployRetry sem consumir attempt; waiters 'priority_hold' de
+      // análise nunca entram em motor_execution_wait_queue (requeue por
+      // mensagem), então os reconcilers level-triggered não precisam filtrar.
+      if (row.funcionalidade_id != null) {
+        const [waiterRows] = await connection.query<Array<RowDataPacket & { total: number | string }>>(
+          `SELECT COUNT(*) AS total
+             FROM tarefas t2
+             INNER JOIN task_runtime_facts f2 ON f2.tarefa_id = t2.id
+            WHERE t2.id <> ?
+              AND t2.funcionalidade_id IS NULL
+              AND f2.capacity_wait_phase = 'analysis'
+              AND f2.capacity_wait_reason_code IS NOT NULL
+              AND f2.terminal_status IS NULL
+              AND t2.paused_at IS NULL
+              AND f2.analysis_started_at IS NULL
+              AND f2.analysis_execution_id IS NULL
+              AND f2.updated_at >= DATE_SUB(NOW(), INTERVAL 40 MINUTE)
+              AND NOT EXISTS (
+                SELECT 1 FROM bloqueios b
+                 WHERE b.tarefa_id = t2.id AND b.resolved_at IS NULL
+              )`,
+          [row.id],
+        )
+        if (Number(waiterRows[0]?.total ?? 0) > 0) {
+          await this.recordCapacityWait(connection, row.id, 'analysis', 'priority_hold', 'global', 0, null)
+          await connection.commit()
+          return 'capacity_waiting'
+        }
       }
       // cannotStart() proves the canonical pre-claim projection is planned;
       // keeping this read-free also preserves the claim's single atomic SQL
@@ -600,7 +645,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   private async lockTask(connection: PoolConnection, taskId: string): Promise<TaskRow | null> {
     const [rows] = await connection.query<TaskRow[]>(`
       SELECT
-        t.id, t.external_id, t.projeto_id, t.paused_at, t.auto_start, pc.setup_status,
+        t.id, t.external_id, t.projeto_id, t.funcionalidade_id, t.paused_at, t.auto_start, pc.setup_status,
         pmc.id IS NOT NULL AS motor_config_present,
         f.analysis_started_at, f.analysis_execution_id, f.terminal_status,
         (SELECT COUNT(*) FROM subtarefas s WHERE s.tarefa_id = t.id) AS subtask_count,
@@ -856,7 +901,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
 
   private async recordCapacityWait(
     connection: PoolConnection, taskId: number, phase: 'analysis' | 'development',
-    reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'setup_not_verified' | 'deploy_drain',
+    reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'setup_not_verified' | 'deploy_drain' | 'priority_hold',
     limitScope: 'global' | 'project' | 'provider', limitValue: number, provider: string | null,
     setupHold?: SetupGateHold | null,
   ): Promise<void> {

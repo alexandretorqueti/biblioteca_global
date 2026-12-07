@@ -1283,6 +1283,16 @@ describe("capacityWaitMessage", () => {
     expect(capacityWaitMessage({ ...wait, limitValue: 1 })).toContain("há mais de 1 minuto")
   })
 
+  it("exibe mensagem legível e severidade warning para priority_hold (vaga de análise para tarefa sem funcionalidade)", () => {
+    const wait: CapacityWaitProjection = { ...base, phase: "analysis", reasonCode: "priority_hold", limitScope: "global", limitValue: 0 }
+    const message = capacityWaitMessage(wait)
+    expect(message).toContain("Segurando vaga de análise")
+    expect(message).toContain("tarefa sem funcionalidade")
+    expect(message).toContain("prioridade")
+    expect(message).not.toContain("Aguardando limite")
+    expect(capacityWaitSeverity(wait)).toBe("warning")
+  })
+
   it("mantém mensagens dos demais reason codes inalteradas", () => {
     expect(capacityWaitMessage({ ...base, reasonCode: "global_limit", limitScope: "global", limitValue: 2 }))
       .toBe("Aguardando limite global: 2 tarefas por vez.")
