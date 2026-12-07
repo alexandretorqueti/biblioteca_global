@@ -2046,9 +2046,11 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           `3. Após a correção, o re-deploy do bloco exige RE-AUTORIZAÇÃO humana (§8.2.5).`,
         ].join('\n')
         // Idempotente por external_id (espelho PostDeployVerifier, transação única).
+        // `tarefas` NÃO tem coluna `status` física — status é derivado
+        // (DerivedTaskStatusResolver); tarefa nova sem subtarefas/facts ⇒ 'planned'.
         const [taskInsert] = await connection.query<ResultSetHeader>(
-          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,status,funcionalidade_id,paused_at,created_at,updated_at)
-           SELECT ?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
+          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
+           SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
              WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
           [externalId, projetoId, `Correção do deploy do bloco: ${resumo}`.slice(0, 200), descricao, funcionalidadeId, externalId],
         )

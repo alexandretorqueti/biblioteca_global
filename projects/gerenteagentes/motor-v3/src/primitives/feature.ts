@@ -257,9 +257,11 @@ async function runFeatureSyncFixTask(
 
   // (4) external_id canônico + INSERT idempotente (mesma forma SQL da GF12).
   const externalId = externalIdTarefaCorrecaoSync(funcionalidadeId, baseSha)
+  // `tarefas` NÃO tem coluna `status` física — status é derivado
+  // (DerivedTaskStatusResolver); tarefa nova sem subtarefas/facts ⇒ 'planned'.
   const insertResult = await pool.query(
-    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,status,funcionalidade_id,paused_at,created_at,updated_at)
-     SELECT ?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
+    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
+     SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
        WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
     [externalId, projetoId, briefing.titulo, briefing.descricao, funcionalidadeId, externalId],
   )
@@ -415,9 +417,10 @@ async function runFeatureDeployFixTask(
   const briefing = buildFeatureFixBriefing({ funcionalidadeId, slug, baseBranch, batchId, diagnostico, mergeCommitSha })
 
   // (6) INSERT idempotente por external_id — mesma forma SQL da GF12.
+  // Sem coluna `status` (inexistente em `tarefas`; status é derivado).
   const insertResult = await pool.query(
-    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,status,funcionalidade_id,paused_at,created_at,updated_at)
-     SELECT ?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
+    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
+     SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
        WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
     [externalId, projetoId, briefing.titulo, briefing.descricao, funcionalidadeId, externalId],
   )
@@ -590,9 +593,10 @@ export function createFeaturePrimitives(deps: FeaturePrimitiveDeps = {}) {
         const briefing = buildFeatureFixBriefing({ funcionalidadeId, slug, baseBranch, batchId, diagnostico, mergeCommitSha })
 
         // INSERT idempotente por external_id — SQL canônico da GF12.
+        // Sem coluna `status` (inexistente em `tarefas`; status é derivado).
         const insertResult = await pool.query(
-          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,status,funcionalidade_id,paused_at,created_at,updated_at)
-           SELECT ?,?,?,?, 'desenvolvimento','planned',?,NOW(),NOW(),NOW()
+          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
+           SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
              WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
           [externalId, projetoId, briefing.titulo, briefing.descricao, funcionalidadeId, externalId],
         )

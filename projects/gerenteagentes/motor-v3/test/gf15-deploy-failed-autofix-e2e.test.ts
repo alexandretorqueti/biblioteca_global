@@ -87,7 +87,6 @@ const SCRATCH_DDL: readonly string[] = [
     \`descricao\` text,
     \`external_id\` varchar(64) DEFAULT NULL,
     \`tipo\` enum('desenvolvimento','automacao','verificacao') NOT NULL DEFAULT 'desenvolvimento',
-    \`status\` varchar(30) DEFAULT NULL,
     \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
     \`paused_at\` datetime(6) DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -377,9 +376,9 @@ async function resetAndSeed(options: SeedOptions = {}): Promise<void> {
   }
   await pool!.query(`INSERT INTO projetos_captados (id, slug) VALUES (?, ?)`, [PROJ_ID, PROJ_SLUG])
   await pool!.query(
-    `INSERT INTO tarefas (id, external_id, projeto_id, titulo, tipo, status, funcionalidade_id)
-     VALUES (101,'gf15-a',?, 'Tarefa A do bloco','desenvolvimento','completed',?),
-            (102,'gf15-b',?, 'Tarefa B do bloco','desenvolvimento','completed',?)`,
+    `INSERT INTO tarefas (id, external_id, projeto_id, titulo, tipo, funcionalidade_id)
+     VALUES (101,'gf15-a',?, 'Tarefa A do bloco','desenvolvimento',?),
+            (102,'gf15-b',?, 'Tarefa B do bloco','desenvolvimento',?)`,
     [PROJ_ID, FN_ID, PROJ_ID, FN_ID],
   )
   await pool!.query(
@@ -533,7 +532,10 @@ describe('gf15-deploy-failed-autofix-e2e — §8.2/§9 (MySQL scratch + catálog
     expect(Number(fix.projeto_id)).toBe(PROJ_ID)
     expect(Number(fix.funcionalidade_id)).toBe(FN_ID)
     expect(String(fix.tipo)).toBe('desenvolvimento')
-    expect(String(fix.status)).toBe('planned')
+    // status é DERIVADO (DerivedTaskStatusResolver) — não há coluna física em
+    // `tarefas`; tarefa nova sem subtarefas/facts ⇒ 'planned'. Guarda contra a
+    // coluna fantasma que existia neste DDL scratch (incidente task-p2-1207).
+    expect(fix).not.toHaveProperty('status')
     expect(String(fix.titulo)).toBe(`Correção do deploy do bloco: ${CODE_REASON.split('\n')[0]!.slice(0, 120)}`)
     const descricao = String(fix.descricao ?? '')
     expect(descricao).toContain(CODE_REASON) // diagnóstico do deploy

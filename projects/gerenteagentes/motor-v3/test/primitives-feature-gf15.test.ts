@@ -6,7 +6,7 @@
  *
  * Provas (critérios de aceite da subtarefa):
  * 1. falha de deploy classe código (contexto/metadata com eventCode do emitter)
- *    cria 1 tarefa `tipo='desenvolvimento'`/`status='planned'` com briefing
+ *    cria 1 tarefa `tipo='desenvolvimento'` (status DERIVADO 'planned') com briefing
  *    canônico GF12 (diagnóstico do envelope, merge commit M, instruções §8.2 —
  *    corrigir na feat, NÃO reverter a base, re-autorizar após) e emite
  *    TASK_CREATED + TASK_RESUME_REQUESTED no outbox com executionIds
@@ -130,9 +130,11 @@ describe('GF15 feature_create_fix_task — origem feature_deploy_failed_code', (
     expect(gate.params).toEqual([77, 'deployfix-%'])
     expect(pool.calls.indexOf(gate)).toBeLessThan(pool.calls.findIndex(c => /INSERT INTO tarefas/.test(c.sql)))
 
-    // INSERT canônico (mesma forma GF12): tipo/status literais, NOT EXISTS por external_id
+    // INSERT canônico (mesma forma GF12): tipo literal, NOT EXISTS por external_id.
+    // `tarefas` NÃO tem coluna `status` física (status derivado ⇒ tarefa nova 'planned').
     const taskInsert = pool.calls.find(c => /INSERT INTO tarefas/.test(c.sql))!
-    expect(taskInsert.sql).toContain("'desenvolvimento','planned'")
+    expect(taskInsert.sql).toContain("'desenvolvimento'")
+    expect(taskInsert.sql).not.toContain('status')
     expect(taskInsert.sql).toContain('WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)')
     expect(taskInsert.params[0]).toBe('deployfix-310')
     expect(taskInsert.params[1]).toBe(9) // projeto resolvido pelo fallback pc.slug=f.project_slug
