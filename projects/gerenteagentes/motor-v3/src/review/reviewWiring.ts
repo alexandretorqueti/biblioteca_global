@@ -211,6 +211,18 @@ export interface ReviewWiringConfig {
   gitDiff?: (worktreePath: string) => Promise<{ material: string; filesChanged: string[]; error?: string }>
   /** Logger dos ecos de auditoria (default: console.warn apenas em falha). */
   logger?: { warn?: (message: string, meta?: Record<string, unknown>) => unknown }
+  /**
+   * T8 — critérios de aceite da subtarefa (V3 + prompt). Injetados pelo
+   * consumer a partir do execution; ausente/vazio → fallback canônico
+   * (`REVIEW_DEFAULT_CRITERION`). Tem precedência sobre o campo homônimo do
+   * `PrimitiveContext` (caminho de teste).
+   */
+  acceptanceCriteria?: readonly string[]
+  /**
+   * T8 — `agent_id` do analista da tarefa (sessões revisoras no Mapa, §5).
+   * Null/ausente → default `'motor-review'` do wiring (nunca o agente DEV).
+   */
+  analystAgentId?: string | null
 }
 
 /**
@@ -268,10 +280,12 @@ export function createReviewWiringCallback(config: ReviewWiringConfig): AnalystR
     }
 
     // ---- (b)/(c) prompt + runner -------------------------------------------
-    // Campos de execution NÃO disponíveis no PrimitiveContext ficam como
-    // defaults seguros; o consumer pode enriquecer via `execution` quando o
-    // wiring for montado no pipeline (ver `createReviewWiringCallbackFromExecution`).
-    const criterios = (context as PrimitiveContext & { acceptanceCriteria?: readonly string[] }).acceptanceCriteria
+    // Critérios: config do consumer (execution.acceptanceCriteria) tem
+    // precedência; sem valor utilizável no config, cai no campo homônimo do
+    // PrimitiveContext (caminho de teste) e, por fim, no fallback canônico.
+    // PONTOS_DE_INCERTEZA é escopo da T12 — deliberadamente NÃO passados aqui.
+    const contextCriterios = (context as PrimitiveContext & { acceptanceCriteria?: readonly string[] }).acceptanceCriteria
+    const criterios = config.acceptanceCriteria ?? contextCriterios
     const effectiveCriterios = Array.isArray(criterios) && criterios.filter(item => String(item).trim() !== '').length > 0
       ? criterios.filter(item => String(item).trim() !== '')
       : [REVIEW_DEFAULT_CRITERION]
@@ -284,7 +298,7 @@ export function createReviewWiringCallback(config: ReviewWiringConfig): AnalystR
 
     const runInput: RunReviewRoundInput = {
       projectSlug: context.projectSlug,
-      agentId: analystAgentIdOf(context),
+      agentId: analystAgentIdOf(context, config),
       subtaskId,
       round: request.round,
       prompt,
@@ -369,7 +383,9 @@ export function createReviewWiringCallback(config: ReviewWiringConfig): AnalystR
   return callback
 }
 
-function analystAgentIdOf(context: PrimitiveContext): string {
+function analystAgentIdOf(context: PrimitiveContext, config?: ReviewWiringConfig): string {
+  const configured = config?.analystAgentId
+  if (typeof configured === 'string' && configured.trim() !== '') return configured.trim()
   const enriched = context as PrimitiveContext & { analystAgentId?: string | null }
   const candidate = enriched.analystAgentId ?? context.agentId
   return typeof candidate === 'string' && candidate.trim() !== '' ? candidate.trim() : 'motor-review'
