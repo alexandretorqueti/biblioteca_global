@@ -837,7 +837,13 @@ export class MySqlDevelopmentExecutionRepository {
 
       const reserved = await this.reserveNextSubtaskInTransaction(connection, context.databaseTaskId, context.taskId, verified)
       let next: QueueMessage
-      if (reserved) {
+      if (reserved === 'held') {
+        // Avanço retido por capacidade/provider: a subtarefa seguinte fica
+        // pending e a espera/bloco vive na MESMA transação do verified.
+        // `next` = o próprio verified (causalidade válida; nenhuma mensagem
+        // de execução é publicada).
+        next = verified
+      } else if (reserved) {
         next = reserved.message
         await this.realtime.append(connection, context.databaseTaskId, beforeStatus, {
           type: 'subtask.status.changed', subtaskId: reserved.subtaskId,
@@ -1661,6 +1667,11 @@ export class MySqlDevelopmentExecutionRepository {
       })
       await this.insertOutbox(connection, completed)
       const reserved = await this.reserveNextSubtaskInTransaction(connection, context.databaseTaskId, context.taskId, completed)
+      if (reserved === 'held') {
+        // Capacidade retida: commit da conclusão sem despachar a sucessora.
+        await connection.commit()
+        return completed
+      }
       if (reserved) {
         await this.realtime.append(connection, context.databaseTaskId, beforeStatus, {
           type: 'subtask.status.changed', subtaskId: context.subtaskId,
@@ -1782,7 +1793,7 @@ export class MySqlDevelopmentExecutionRepository {
 
   private async reserveNextSubtaskInTransaction(
     connection: PoolConnection, databaseTaskId: number, taskId: string, source: QueueMessage,
-  ): Promise<ReservedSubtask | null> {
+  ): Promise<ReservedSubtask | 'held' | null> {
     const [rows] = await connection.query<SubtaskRow[]>(
       `SELECT s.id, s.seq, s.titulo, s.scope FROM subtarefas s
         WHERE s.tarefa_id = ? AND s.status = 'pending'
@@ -1802,14 +1813,73 @@ export class MySqlDevelopmentExecutionRepository {
     )
     const subtask = rows[0]
     if (!subtask) return null
-    const payload = { subtaskId: Number(subtask.id), seq: Number(subtask.seq), title: String(subtask.titulo), scope: String(subtask.scope ?? '') }
+    // Gate do avanço sequencial (regressão 2026-12-07, subtarefa 1957): quando uma
+    // subtarefa verified/no-code avançava direto para a próxima pending, a cadeia de
+    // providers era ignorada — a vaga do antecessor libera o provider e a sucessora
+    // pode ocupar outro par. Sem cota, a próxima subtarefa permanece pending com
+    // wait/bloco durável registrado na MESMA transação; o wake level-triggered
+    // re-claima pelo caminho canônico (`reserveNextSubtask`), que propaga
+    // reserved→runner. `held` = "existe próxima, mas retida" (nunca é terminal).
+    const [taskGateRows] = await connection.query<Array<RowDataPacket & { id: number; external_id: string | null; projeto_id: number | null }>>(
+      `SELECT id, external_id, projeto_id FROM tarefas WHERE id = ?`, [databaseTaskId],
+    )
+    const gateTask = (Array.isArray(taskGateRows) ? taskGateRows : [])[0]
+    const [chainRows] = await connection.query<Array<RowDataPacket & { model: string; provider: string | null; in_cooldown: number | string }>>(
+      `SELECT model, provider,
+              EXISTS (
+                SELECT 1 FROM motor_model_cooldown cooldown
+                 WHERE cooldown.model COLLATE utf8mb4_unicode_ci = selection.model COLLATE utf8mb4_unicode_ci
+                   AND cooldown.until > NOW()
+              ) AS in_cooldown
+         FROM project_model_selection selection
+        WHERE selection.project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
+          AND selection.tipo = 'DEV' AND selection.enabled = 1 ORDER BY selection.ordem ASC`,
+      [gateTask?.projeto_id ?? 0],
+    )
+    const chain: ProviderChainPair[] = (Array.isArray(chainRows) ? chainRows : []).map(row => ({
+      model: String(row.model ?? ''),
+      provider: row.provider ?? null,
+      inCooldown: Number(row.in_cooldown ?? 0) > 0,
+    }))
+    const selection = await selectProviderChainPair(connection, chain, 'development')
+    if (selection.kind === 'provider_limit') {
+      if (gateTask) {
+        await this.enqueueCapacityWait(connection, gateTask as unknown as TaskRow, source, 'provider_limit', selection.limitValue ?? 0, selection.provider)
+      }
+      console.warn(JSON.stringify({ event: 'sequential_advance_capacity_held', reason: 'provider_limit', taskId, subtaskId: Number(subtask.id), provider: selection.provider }))
+      return 'held'
+    }
+    if (selection.kind === 'unresolved_provider' && gateTask) {
+      console.warn(JSON.stringify({
+        event: 'provider_config_unresolved', phase: 'development',
+        taskId: String(gateTask.external_id ?? gateTask.id), models: selection.models,
+      }))
+      await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
+        databaseTaskId: Number(gateTask.id),
+        taskId: String(gateTask.external_id ?? gateTask.id),
+        phase: 'development',
+        models: selection.models,
+        correlationId: source.correlationId ?? source.messageId,
+        causationId: source.messageId,
+      })
+      return 'held'
+    }
+    const reservedProvider = selection.kind === 'selected' ? selection.provider : null
+    const payload = {
+      subtaskId: Number(subtask.id), seq: Number(subtask.seq),
+      title: String(subtask.titulo), scope: String(subtask.scope ?? ''),
+      // Mesma propagação do claim (spec politica-capacidade-provider.md).
+      reservedModel: selection.kind === 'selected' ? selection.model : null,
+      reservedProvider,
+    }
     const message = createQueueMessage({
       type: 'SUBTASK_EXECUTION_REQUESTED', taskId,
       executionId: `exec-subtask-${taskId}-${subtask.id}-${Date.now()}`,
       correlationId: subtaskExecutionCorrelation(source, Number(subtask.id)), causationId: source.messageId, payload,
     }) as QueueMessage<typeof payload>
     const [updated] = await connection.query<ResultSetHeader>(
-      `UPDATE subtarefas SET status = 'running', updated_at = NOW(), iniciada_em = COALESCE(iniciada_em, NOW()) WHERE id = ? AND status = 'pending'`, [subtask.id],
+      `UPDATE subtarefas SET status = 'running', provider = COALESCE(?, provider), updated_at = NOW(), iniciada_em = COALESCE(iniciada_em, NOW()) WHERE id = ? AND status = 'pending'`,
+      [reservedProvider, subtask.id],
     )
     if (updated.affectedRows !== 1) return null
     await this.insertOutbox(connection, message)
