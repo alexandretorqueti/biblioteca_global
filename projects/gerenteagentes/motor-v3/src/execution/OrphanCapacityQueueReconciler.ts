@@ -395,7 +395,7 @@ export class OrphanCapacityQueueReconciler {
          AND f.terminal_status IS NULL
          AND t.paused_at IS NULL
          AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL)
-       ORDER BY q.requested_at ASC, q.id ASC
+       ORDER BY (t.funcionalidade_id IS NULL) DESC, q.requested_at ASC, q.id ASC
     `)
     let resumed = 0
     let alerts = 0
@@ -454,7 +454,7 @@ export class OrphanCapacityQueueReconciler {
            AND t.paused_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL)
            AND (f.capacity_wait_retry_at IS NULL OR f.capacity_wait_retry_at <= NOW())
-         ORDER BY q.requested_at ASC, q.id ASC
+         ORDER BY (t.funcionalidade_id IS NULL) DESC, q.requested_at ASC, q.id ASC
          LIMIT 100
       `)
     } catch (error) {

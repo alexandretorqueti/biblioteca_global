@@ -252,7 +252,7 @@ export class OrphanWorkWakeReconciler {
            f.updated_at,
            COALESCE((SELECT MAX(su2.updated_at) FROM subtarefas su2 WHERE su2.tarefa_id = t.id), f.updated_at)
          ) < DATE_SUB(NOW(), INTERVAL ? MINUTE)
-       ORDER BY last_activity_at ASC
+       ORDER BY (t.funcionalidade_id IS NULL) DESC, last_activity_at ASC
        LIMIT ${this.cycleLimit}
     `, [idleMinutes])
     return rows

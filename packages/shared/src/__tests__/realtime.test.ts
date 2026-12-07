@@ -275,6 +275,27 @@ describe("contrato realtime do Mapa de Agentes", () => {
     expect(invalido.success).toBe(false)
   })
 
+  it("aceita map_snapshot com capacityWait reasonCode priority_hold (prioridade de tarefa sem funcionalidade)", () => {
+    expect(realtimeServerMessageSchema.safeParse({
+      type: "map_snapshot", projectId: 7, currentSequence: 7,
+      snapshot: {
+        projectId: 7,
+        tasks: [{
+          taskId: 42,
+          status: "planned",
+          capacityWait: {
+            phase: "analysis",
+            reasonCode: "priority_hold",
+            limitScope: "global",
+            limitValue: 0,
+            provider: null,
+          },
+        }],
+        counters: { total: 1 },
+      },
+    }).success).toBe(true)
+  })
+
   it("aceita eventos do canal notifications e rejeita payloads inválidos", () => {
     expect(notificationRealtimeEventSchema.safeParse({
       type: "notification.created", eventId: "n-1", sequence: 1,
