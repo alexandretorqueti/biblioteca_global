@@ -27,7 +27,7 @@ import { Avatar, Box, Button, Chip, Collapse, FormControl, IconButton, InputLabe
 import { useTheme } from "@mui/material/styles"
 import { TASK_STATUS_EXECUTING, TASK_STATUS_PAUSABLE, TASK_STATUS_STARTABLE, taskStatusLabel } from "../src/shared/task-statuses"
 import { DEFAULT_TIMEZONE, formatarDataHora } from "../src/shared/timezone"
-import { calcularMetricas, deriveTaskPriority, formatTempoRelativo, projetoAvatar, type Prioridade } from "./taskFlowHelpers"
+import { calcularMetricas, deriveTaskPriority, estacoesFuncionalidades, formatTempoRelativo, projetoAvatar, type Prioridade, type TipoFuncionalidadeResumo } from "./taskFlowHelpers"
 
 export type RecoveryEligibilityState =
   | "eligible"
@@ -60,7 +60,7 @@ export interface RecoveryEligibility {
 
 export interface CapacityWaitProjection {
   phase: "analysis" | "development"
-  reasonCode: "global_limit" | "project_limit" | "provider_limit" | "model_cooldown" | "setup_not_verified" | "deploy_drain"
+  reasonCode: "global_limit" | "project_limit" | "provider_limit" | "model_cooldown" | "setup_not_verified" | "deploy_drain" | "priority_hold"
   limitScope: "global" | "project" | "provider" | "model"
   limitValue: number
   provider: string | null
@@ -97,6 +97,9 @@ export function capacityWaitSeverity(wait: CapacityWaitProjection): "warning" | 
 export function capacityWaitMessage(wait: CapacityWaitProjection): string {
   if (wait.reasonCode === "deploy_drain") {
     return `Deploy aguardando dreno: existe pedido de deploy na fila há mais de ${wait.limitValue} minuto${wait.limitValue === 1 ? "" : "s"} — o motor pausou o início de novas execuções até despachar o batch.`
+  }
+  if (wait.reasonCode === "priority_hold") {
+    return "Segurando vaga de análise: há tarefa sem funcionalidade em espera, e ela tem prioridade de despacho. Sua tarefa retoma automaticamente quando a vaga for liberada."
   }
   if (wait.reasonCode === "setup_not_verified") {
     if (wait.setupState === "setup_bloqueado") {
@@ -179,6 +182,8 @@ export interface FlowTask {
   subtaskCount?: number
   recoveryEligibility?: RecoveryEligibility | null
   capacityWait?: CapacityWaitProjection | null
+  /** Vínculo com funcionalidade (tarefa 1221): dirige os quadros dinâmicos. */
+  funcionalidadeId?: number | null
 }
 
 export interface MotorActivity {
@@ -213,6 +218,12 @@ interface TaskFlowMapProps {
   onPauseTask?: (id: number) => void
   /** Fuso horário IANA para formatação de datas (padrão: America/Sao_Paulo) */
   timezone?: string
+  /**
+   * Funcionalidades (resumo id/nome/status) que permitem derivar os quadros
+   * dinâmicos entre Concluídas e Deployadas (tarefa 1221). Sem a prop, o fluxo
+   * é exatamente o estático de antes.
+   */
+  funcionalidades?: TipoFuncionalidadeResumo[]
 }
 
 interface FlowStation {
@@ -474,7 +485,7 @@ export function getEffectiveStatus(task: FlowTask): string {
 
 const PAGE_SIZE = 10
 
-function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, movingIds, compacto, onSelectTask, taskMatchesLegenda, onStartTask, onPauseTask, timezone }: {
+function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, movingIds, compacto, onSelectTask, taskMatchesLegenda, onStartTask, onPauseTask, timezone, estacaoIncluiTarefa }: {
   station: FlowStation
   tarefas: FlowTask[]
   tarefasFiltradas: FlowTask[]
@@ -487,13 +498,21 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
   onStartTask?: (id: number) => void
   onPauseTask?: (id: number) => void
   timezone?: string
+  /**
+   * Predicado que decide se a tarefa pertence à estação (tarefa 1221).
+   * Padrão: checagem por `station.statuses` + status efetivo (comportamento
+   * histórico). O fluxo principal injeta a variante que exclui de
+   * 'completed' as tarefas alocadas em quadros dinâmicos de funcionalidade.
+   */
+  estacaoIncluiTarefa?: (station: FlowStation, task: FlowTask) => boolean
 }) {
   const [expandida, setExpandida] = useState(false)
   const [compactoLocal, setCompactoLocal] = useState<boolean>(true)
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
-  const stationTasks = tarefas.filter((task) => station.statuses.includes(getEffectiveStatus(task)))
+  const incluir = estacaoIncluiTarefa ?? ((st: FlowStation, task: FlowTask) => st.statuses.includes(getEffectiveStatus(task)))
+  const stationTasks = tarefas.filter((task) => incluir(station, task))
   // Tarefas da estação que passam nos filtros
-  const stationTasksFiltradas = tarefasFiltradas.filter((task) => station.statuses.includes(getEffectiveStatus(task)))
+  const stationTasksFiltradas = tarefasFiltradas.filter((task) => incluir(station, task))
   const normalizedSearch = search.trim().toLocaleLowerCase("pt-BR")
   const filteredVisible = stationTasksFiltradas
     .filter((task) => !normalizedSearch || `#${task.id} ${task.titulo}`.toLocaleLowerCase("pt-BR").includes(normalizedSearch))
@@ -514,7 +533,9 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
     }
   }, [stationTasks.length])
 
-  const StationIcon = STATION_ICONS[station.id]
+  // Quadros dinâmicos de funcionalidade ('func-*') não têm chave fixa: o ícone
+  // é resolvido por prefixo (tarefa 1221 — ampulheta: aguardando deploy).
+  const StationIcon = STATION_ICONS[station.id] ?? (station.id.startsWith("func-") ? HourglassBottomRounded : undefined)
   const borderColor = TONE_BORDER_COLOR[station.tone]
 
   // Handler de teclado no header da estação (Enter/Space expande)
@@ -883,7 +904,7 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
   )
 }
 
-export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", motorActivities = [], onSelectTask, projetos = [], filtros: filtrosExternos, onFiltrosChange, aoVivo = true, carregando = false, onStartTask, onPauseTask, timezone }: TaskFlowMapProps) {
+export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", motorActivities = [], onSelectTask, projetos = [], filtros: filtrosExternos, onFiltrosChange, aoVivo = true, carregando = false, onStartTask, onPauseTask, timezone, funcionalidades = [] }: TaskFlowMapProps) {
   // Injeta keyframes globais na primeira renderização
   ensureKeyframes()
 
@@ -965,6 +986,40 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
 
   const movingIds = useMemo(() => new Set(movements.map((movement) => movement.id)), [movements])
   const activeAiCount = useMemo(() => tarefas.filter((task) => ACTIVE_AI_STATUSES.has(task.status)).length, [tarefas])
+
+  // ── Quadros dinâmicos de funcionalidade (tarefa 1221) ─────────────────────
+  // R1/R2/R5: deriva estações 'func-<id>' a partir das tarefas concluídas ainda
+  // não deployadas de funcionalidades 'em_andamento'. Sem funcionalidades ou sem
+  // tarefas elegíveis, o mapa permanece idêntico ao fluxo estático.
+  const estacoesFunc = useMemo(() => estacoesFuncionalidades(
+    tarefas.map((task) => ({ id: task.id, status: getEffectiveStatus(task), funcionalidadeId: task.funcionalidadeId, updatedAt: task.updatedAt })),
+    funcionalidades,
+  ), [tarefas, funcionalidades])
+
+  // Fluxo principal: [...MAIN_FLOW até 'completed', ...dinâmicas, 'deployed'].
+  const mainFlowStations = useMemo<FlowStation[]>(() => {
+    if (estacoesFunc.estacoes.length === 0) return MAIN_FLOW
+    const idxCompleted = MAIN_FLOW.findIndex((station) => station.id === "completed")
+    const dinamicas: FlowStation[] = estacoesFunc.estacoes.map((estacao) => ({
+      id: estacao.id,
+      label: estacao.label,
+      subtitle: "aguardando deploy",
+      statuses: estacao.statuses,
+      tone: estacao.tone,
+    }))
+    return [...MAIN_FLOW.slice(0, idxCompleted + 1), ...dinamicas, ...MAIN_FLOW.slice(idxCompleted + 1)]
+  }, [estacoesFunc])
+
+  // R3: tarefa de funcionalidade em andamento some de 'completed' e só aparece
+  // no quadro dinâmico correspondente; demais estações seguem por status.
+  const estacaoIncluiTarefa = useCallback((station: FlowStation, task: FlowTask): boolean => {
+    if (!station.statuses.includes(getEffectiveStatus(task))) return false
+    const estacaoDestino = estacoesFunc.tarefaParaEstacao.get(task.id)
+    if (station.id === "completed") return estacaoDestino === undefined
+    if (station.id.startsWith("func-")) return estacaoDestino === station.id
+    return true
+  }, [estacoesFunc])
+  // ──────────────────────────────────────────────────────────────────────────
 
   // Métricas consolidadas para o cabeçalho e dashboard
   const metricas = useMemo(() => calcularMetricas(tarefas, undefined, timezone), [tarefas, timezone])
@@ -1385,7 +1440,7 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
             }),
           }}
         >
-          {MAIN_FLOW.map((station, index) => (
+          {mainFlowStations.map((station, index) => (
             <React.Fragment key={station.id}>
               <Box
                 sx={{
@@ -1409,9 +1464,10 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
                   onStartTask={onStartTask}
                   onPauseTask={onPauseTask}
                   timezone={timezone}
+                  estacaoIncluiTarefa={estacaoIncluiTarefa}
                 />
               </Box>
-              {index < MAIN_FLOW.length - 1 && <FlowConnector direction="horizontal" hasMovement={movingIds.size > 0} />}
+              {index < mainFlowStations.length - 1 && <FlowConnector direction="horizontal" hasMovement={movingIds.size > 0} />}
             </React.Fragment>
           ))}
         </Stack>

@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event"
 import "@testing-library/jest-dom/vitest"
 import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
 import TaskFlowMap, { capacityWaitMessage, capacityWaitSeverity, capacityWaitSetupLabel, type CapacityWaitProjection, type FlowTask, type ProjetoInfo, type FiltrosMapa } from "../TaskFlowMap"
+import type { TipoFuncionalidadeResumo } from "../taskFlowHelpers"
 
 const tarefas: FlowTask[] = [
   { id: 766, titulo: "Registry de telas", status: "running", projetoId: 1 },
@@ -1282,6 +1283,16 @@ describe("capacityWaitMessage", () => {
     expect(capacityWaitMessage({ ...wait, limitValue: 1 })).toContain("há mais de 1 minuto")
   })
 
+  it("exibe mensagem legível e severidade warning para priority_hold (vaga de análise para tarefa sem funcionalidade)", () => {
+    const wait: CapacityWaitProjection = { ...base, phase: "analysis", reasonCode: "priority_hold", limitScope: "global", limitValue: 0 }
+    const message = capacityWaitMessage(wait)
+    expect(message).toContain("Segurando vaga de análise")
+    expect(message).toContain("tarefa sem funcionalidade")
+    expect(message).toContain("prioridade")
+    expect(message).not.toContain("Aguardando limite")
+    expect(capacityWaitSeverity(wait)).toBe("warning")
+  })
+
   it("mantém mensagens dos demais reason codes inalteradas", () => {
     expect(capacityWaitMessage({ ...base, reasonCode: "global_limit", limitScope: "global", limitValue: 2 }))
       .toBe("Aguardando limite global: 2 tarefas por vez.")
@@ -1406,5 +1417,166 @@ describe("capacityWait — sub-motivos de setup_not_verified", () => {
     expect(screen.getByTestId("flow-task-capacity-wait-chip-901")).toHaveTextContent("Sem setup ativo")
     expect(screen.queryByTestId("flow-task-capacity-wait-chip-902")).not.toBeInTheDocument()
     expect(screen.getByTestId("flow-task-capacity-wait-902")).toBeInTheDocument()
+  })
+})
+
+// ── Tarefa 1221: quadros dinâmicos de funcionalidade no fluxo principal ─────
+describe("TaskFlowMap — quadros dinâmicos de funcionalidade", () => {
+  const funcs: TipoFuncionalidadeResumo[] = [
+    { id: 5, nome: "HelpDesk", status: "em_andamento" },
+    { id: 9, nome: "Facturamento", status: "concluida" },
+  ]
+
+  function viewFunc(items: FlowTask[], filtros?: FiltrosMapa) {
+    return render(
+      <BibliotecaThemeProvider>
+        <TaskFlowMap
+          tarefas={items}
+          funcionalidades={funcs}
+          selectedTaskId=""
+          onSelectTask={vi.fn()}
+          filtros={filtros}
+          onFiltrosChange={vi.fn()}
+        />
+      </BibliotecaThemeProvider>,
+    )
+  }
+
+  it("card concluído de funcionalidade em andamento renderiza no quadro com o nome da func e some de Concluídas", () => {
+    viewFunc([
+      { id: 910, titulo: "Entrega com func", status: "completed", projetoId: 1, funcionalidadeId: 5 },
+      { id: 911, titulo: "Entrega sem func", status: "completed", projetoId: 1 },
+    ])
+    const quadro = screen.getByTestId("flow-station-func-5")
+    expect(quadro).toHaveTextContent("HelpDesk")
+    expect(quadro).toHaveTextContent("aguardando deploy")
+    expect(within(quadro).getByTestId("flow-task-910")).toBeInTheDocument()
+    expect(screen.getByTestId("flow-count-func-5")).toHaveTextContent("1")
+    // A tarefa migrou: não permanece em Concluídas; as demais ficam lá (R3).
+    const concluidas = screen.getByTestId("flow-station-completed")
+    expect(within(concluidas).queryByTestId("flow-task-910")).not.toBeInTheDocument()
+    expect(within(concluidas).getByTestId("flow-task-911")).toBeInTheDocument()
+    expect(screen.getByTestId("flow-count-completed")).toHaveTextContent("1")
+  })
+
+  it("status finalizado de func em andamento também migra para o quadro dinâmico", () => {
+    viewFunc([{ id: 912, titulo: "Finalizada com func", status: "finalizada", projetoId: 1, funcionalidadeId: 5 }])
+    expect(within(screen.getByTestId("flow-station-func-5")).getByTestId("flow-task-912")).toBeInTheDocument()
+    expect(within(screen.getByTestId("flow-station-completed")).queryByTestId("flow-task-912")).not.toBeInTheDocument()
+  })
+
+  it("sem funcionalidade, com vínculo anômalo ou func concluída: tarefa fica em Concluídas", () => {
+    viewFunc([
+      { id: 913, titulo: "Anômala (func inexistente)", status: "completed", projetoId: 1, funcionalidadeId: 999 },
+      { id: 914, titulo: "Func concluída", status: "completed", projetoId: 1, funcionalidadeId: 9 },
+      { id: 915, titulo: "Sem vínculo", status: "completed", projetoId: 1, funcionalidadeId: null },
+    ])
+    const concluidas = screen.getByTestId("flow-station-completed")
+    for (const id of [913, 914, 915]) {
+      expect(within(concluidas).getByTestId(`flow-task-${id}`)).toBeInTheDocument()
+    }
+    // Nenhuma estação dinâmica nasce sem tarefas elegíveis (R5).
+    expect(screen.queryByTestId(/^flow-station-func-/)).not.toBeInTheDocument()
+  })
+
+  it("deployed não é afetado: tarefa deployada permanece em Deployadas mesmo com func em andamento", () => {
+    viewFunc([
+      { id: 916, titulo: "Aguardando deploy", status: "completed", projetoId: 1, funcionalidadeId: 5 },
+      { id: 917, titulo: "Já em produção", status: "deployed", projetoId: 1, funcionalidadeId: 5 },
+    ])
+    const deployadas = screen.getByTestId("flow-station-deployed")
+    expect(within(deployadas).getByTestId("flow-task-917")).toBeInTheDocument()
+    const quadro = screen.getByTestId("flow-station-func-5")
+    expect(within(quadro).getByTestId("flow-task-916")).toBeInTheDocument()
+    expect(within(quadro).queryByTestId("flow-task-917")).not.toBeInTheDocument()
+  })
+
+  it("quadro some quando a tarefa vai para deployed ou quando a func é concluída", () => {
+    const rendered = render(
+      <BibliotecaThemeProvider>
+        <TaskFlowMap
+          tarefas={[{ id: 918, titulo: "Aguardando deploy", status: "completed", projetoId: 1, funcionalidadeId: 5 }]}
+          funcionalidades={funcs}
+          selectedTaskId=""
+          onSelectTask={vi.fn()}
+        />
+      </BibliotecaThemeProvider>,
+    )
+    expect(screen.getByTestId("flow-station-func-5")).toBeInTheDocument()
+    // Tarefa deployada → nenhuma tarefa elegível → quadro 'func-5' deixa de existir.
+    rendered.rerender(
+      <BibliotecaThemeProvider>
+        <TaskFlowMap
+          tarefas={[{ id: 918, titulo: "Aguardando deploy", status: "deployed", projetoId: 1, funcionalidadeId: 5 }]}
+          funcionalidades={funcs}
+          selectedTaskId=""
+          onSelectTask={vi.fn()}
+        />
+      </BibliotecaThemeProvider>,
+    )
+    expect(screen.queryByTestId("flow-station-func-5")).not.toBeInTheDocument()
+    expect(within(screen.getByTestId("flow-station-deployed")).getByTestId("flow-task-918")).toBeInTheDocument()
+    // Com a func 'concluida', o mesmo cenário também não gera quadro (R1).
+    rendered.rerender(
+      <BibliotecaThemeProvider>
+        <TaskFlowMap
+          tarefas={[{ id: 918, titulo: "Aguardando deploy", status: "completed", projetoId: 1, funcionalidadeId: 5 }]}
+          funcionalidades={[{ id: 5, nome: "HelpDesk", status: "concluida" }]}
+          selectedTaskId=""
+          onSelectTask={vi.fn()}
+        />
+      </BibliotecaThemeProvider>,
+    )
+    expect(screen.queryByTestId("flow-station-func-5")).not.toBeInTheDocument()
+    expect(within(screen.getByTestId("flow-station-completed")).getByTestId("flow-task-918")).toBeInTheDocument()
+  })
+
+  it("quadros dinâmicos ficam entre Concluídas e Deployadas no fluxo", () => {
+    viewFunc([
+      { id: 919, titulo: "Ordem A", status: "completed", projetoId: 1, funcionalidadeId: 5 },
+    ])
+    const ordem = Array.from(
+      document.querySelectorAll('[data-testid^="flow-station-"]'),
+    ).map((node) => node.getAttribute("data-testid"))
+    const idxCompleted = ordem.indexOf("flow-station-completed")
+    const idxFunc = ordem.indexOf("flow-station-func-5")
+    const idxDeployed = ordem.indexOf("flow-station-deployed")
+    expect(idxCompleted).toBeGreaterThanOrEqual(0)
+    expect(idxFunc).toBeGreaterThan(idxCompleted)
+    expect(idxFunc).toBeLessThan(idxDeployed)
+  })
+
+  it("busca filtra os cards também dentro dos quadros dinâmicos (R5)", () => {
+    viewFunc(
+      [
+        { id: 920, titulo: "Portal do cliente", status: "completed", projetoId: 1, funcionalidadeId: 5 },
+        { id: 921, titulo: "Relatório diário", status: "completed", projetoId: 1, funcionalidadeId: 5 },
+      ],
+      { busca: "Portal", status: [], projetoId: "", prioridade: "" },
+    )
+    const quadro = screen.getByTestId("flow-station-func-5")
+    expect(within(quadro).getByTestId("flow-task-920")).toBeInTheDocument()
+    expect(within(quadro).queryByTestId("flow-task-921")).not.toBeInTheDocument()
+    // O quadro permanece visível com o total por estação (contagem não depende da busca).
+    expect(screen.getByTestId("flow-count-func-5")).toHaveTextContent("2")
+  })
+
+  it("chips de filtro de status funcionam dentro dos quadros dinâmicos", () => {
+    viewFunc(
+      [
+        { id: 922, titulo: "Concluída com func", status: "completed", projetoId: 1, funcionalidadeId: 5 },
+        { id: 923, titulo: "Em execução", status: "running", projetoId: 1 },
+      ],
+      { busca: "", status: ["concluidas"], projetoId: "", prioridade: "" },
+    )
+    expect(within(screen.getByTestId("flow-station-func-5")).getByTestId("flow-task-922")).toBeInTheDocument()
+    expect(within(screen.getByTestId("flow-station-running")).queryByTestId("flow-task-923")).not.toBeInTheDocument()
+  })
+
+  it("métricas e dashboard permanecem por status (R7): func não cria barra própria", () => {
+    viewFunc([{ id: 924, titulo: "Concluída com func", status: "completed", projetoId: 1, funcionalidadeId: 5 }])
+    // Nenhum data-testid de dashboard para 'func-*' — métricas seguem por status.
+    expect(screen.queryByTestId(/^flow-dashboard-func-/)).not.toBeInTheDocument()
+    expect(screen.getByTestId("flow-task-924")).toBeInTheDocument()
   })
 })

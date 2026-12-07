@@ -26,6 +26,7 @@ import { resolveApiBaseUrl, resolveRealtimeUrl } from "../../../apps/web/src/api
 import TarefaForm, { type TarefaFormFuncionalidade, type TarefaFormValues } from "./TarefaForm"
 import OperationMapCanvas from "./OperationMapCanvas"
 import { capacityWaitMessage, capacityWaitSeverity, recoveryEligibilityLabel, RecoveryEligibilityTooltipContent, type CapacityWaitProjection, type FiltrosMapa, type FlowTask, type MotorActivity, type RecoveryEligibility } from "./TaskFlowMap"
+import type { TipoFuncionalidadeResumo } from "./taskFlowHelpers"
 import AgentStatusStrip, { type AgentStatusStripProps } from "./AgentStatusStrip"
 import { SUBTASK_STATUS_OPTIONS, TASK_STATUS_EXECUTING, TASK_STATUS_FINAIS, TASK_STATUS_PAUSABLE, TASK_STATUS_STARTABLE, taskStatusColor, taskStatusLabel } from "../src/shared/task-statuses"
 import { DEFAULT_TIMEZONE, formatarDataHora, resolveTimezone } from "../src/shared/timezone"
@@ -215,6 +216,9 @@ export default function OperationMapScreen() {
   const isWideScreen = useMediaQuery(theme.breakpoints.up("lg"))
   const bundle = useApi()
   const [tasks, setTasks] = useState<Task[]>([]); const [projects, setProjects] = useState<Array<{ id: number; nome: string; slug?: string | null }>>([])
+  // Funcionalidades (tarefa 1221): alimentam os quadros dinâmicos do mapa entre
+  // Concluídas e Deployadas. Recarregada junto de loadTasks (freshness a cada refresh/WS).
+  const [funcionalidades, setFuncionalidades] = useState<TipoFuncionalidadeResumo[]>([])
   const [selectedId, setSelectedId] = useState<number | "">(""); const [detail, setDetail] = useState<Detail | null>(null); const [operations, setOperations] = useState<MotorOperation[]>([]); const [dbSubtasks, setDbSubtasks] = useState<DbSubtask[]>([]); const [taskSolucoes, setTaskSolucoes] = useState<TaskSolutionApplication[]>([])
   const [chat, setChat] = useState<ChatMessage[]>([]); const [chatInput, setChatInput] = useState(""); const [chatLoading, setChatLoading] = useState(false); const [chatSending, setChatSending] = useState(false); const [chatWaiting, setChatWaiting] = useState(false); const [chatError, setChatError] = useState<string | null>(null)
   const [durations, setDurations] = useState<TaskDurations | null>(null); const [durationsLoading, setDurationsLoading] = useState(false); const [durationsError, setDurationsError] = useState<string | null>(null)
@@ -287,7 +291,7 @@ export default function OperationMapScreen() {
     }
   }, [bundle])
 
-  const loadTasks = useCallback(async () => { if (!bundle) { setTasksLoading(false); setTasksError("A conexão com a API ainda não está disponível."); setNewTaskDependencyError("Não foi possível carregar as opções de dependência: a conexão com a API ainda não está disponível."); return } setTasksLoading(true); setTasksError(null); setNewTaskDependencyError(null); try { const result = await bundle.http.request<Task[] | { items?: Task[] }>("GET", "/gerenteagentes/tarefas-com-status", { query: { pageSize: 100 }, auth: "access" }); const payload = Array.isArray(result) ? result : (result.items ?? []); const list = payload.map(t => ({ ...t, capacityWait: nextCapacityWait(t.capacityWait, t.status) })).sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime()); setTasks(list); setSelectedId(current => { if (current !== "" && list.some(t => t.id === current)) return current; if (!initialSelectionDone.current) { initialSelectionDone.current = true; return selectInitialTask(list) } return list.find(t => !FINAL_STATUSES.has(t.status) && t.status !== "draft")?.id ?? list[0]?.id ?? "" }) } catch (e) { const message = e instanceof Error ? e.message : "Não foi possível carregar as tarefas do mapa."; setTasksError(message); setNewTaskDependencyError(`Não foi possível carregar as opções de dependência: ${message}`) } finally { setTasksLoading(false) } }, [bundle])
+  const loadTasks = useCallback(async () => { if (!bundle) { setTasksLoading(false); setTasksError("A conexão com a API ainda não está disponível."); setNewTaskDependencyError("Não foi possível carregar as opções de dependência: a conexão com a API ainda não está disponível."); return } setTasksLoading(true); setTasksError(null); setNewTaskDependencyError(null); void bundle.http.request<Array<{ id: number; nome: string; status: string }> | { items?: Array<{ id: number; nome: string; status: string }> }>("GET", "/gerenteagentes/funcionalidades", { auth: "access", query: {} }).then((payload) => { const lista = Array.isArray(payload) ? payload : (payload.items ?? []); setFuncionalidades(lista.map((item) => ({ id: item.id, nome: item.nome, status: item.status }))) }).catch(() => setFuncionalidades([])); try { const result = await bundle.http.request<Task[] | { items?: Task[] }>("GET", "/gerenteagentes/tarefas-com-status", { query: { pageSize: 100 }, auth: "access" }); const payload = Array.isArray(result) ? result : (result.items ?? []); const list = payload.map(t => ({ ...t, capacityWait: nextCapacityWait(t.capacityWait, t.status) })).sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime()); setTasks(list); setSelectedId(current => { if (current !== "" && list.some(t => t.id === current)) return current; if (!initialSelectionDone.current) { initialSelectionDone.current = true; return selectInitialTask(list) } return list.find(t => !FINAL_STATUSES.has(t.status) && t.status !== "draft")?.id ?? list[0]?.id ?? "" }) } catch (e) { const message = e instanceof Error ? e.message : "Não foi possível carregar as tarefas do mapa."; setTasksError(message); setNewTaskDependencyError(`Não foi possível carregar as opções de dependência: ${message}`) } finally { setTasksLoading(false) } }, [bundle])
   const loadProjects = useCallback(async () => { if (!bundle) return; try { const result = await bundle.http.request<{ items: Array<{ id: number; nome: string; slug?: string | null }> }>("GET", "/gerenteagentes/projetos_captados", { query: { pageSize: 100 }, auth: "access" }); setProjects(result.items ?? []) } catch (e) { setProjects([]); setNewTaskDependencyError(`Não foi possível carregar as opções de dependência: ${e instanceof Error ? e.message : "erro desconhecido"}`) } }, [bundle])
   // Wrapper fino do painel de funcionalidades sobre bundle.http.request — mesma auth do loadTasks.
   const funcionalidadesRequest = useCallback(<T,>(method: string, path: string, options?: { query?: Record<string, string | number>; body?: unknown }): Promise<T> => {
@@ -298,6 +302,10 @@ export default function OperationMapScreen() {
   const handleFuncionalidadeLinked = useCallback((taskId: number, funcionalidadeId: number) => {
     setTasks(prev => prev.map(task => (task.id === taskId ? { ...task, funcionalidadeId } : task)))
   }, [])
+  // Play/pause em lote do bloco (task-p2-1219, subtarefa 3): o painel recarrega a
+  // lista de funcionalidades e avisa o mapa — reexecuta o mesmo carregamento de
+  // tarefas usado após vínculo/loadTasks para os status dos cards ficarem coerentes.
+  const handleFuncionalidadesTasksChanged = useCallback(() => { void loadTasks() }, [loadTasks])
   // Tarefa 1218 (subtarefa 2): recarrega as funcionalidades do diálogo "Nova tarefa"
   // quando o projeto selecionado muda. GET /gerenteagentes/funcionalidades é
   // @Roles('admin','gerente') — erro/403 vira lista vazia sem bloquear a criação.
@@ -776,7 +784,7 @@ export default function OperationMapScreen() {
     return () => { disposed = true; client.close() }
   }, [bundle, feedProjectId, loadOperationalFeed])
 
-  const selected = tasks.find(t => t.id === selectedId); const mapped = useMemo<FlowTask[]>(() => tasks.map(t => ({ ...t, createdAt: t.createdAt ?? null, updatedAt: t.updatedAt ?? null, projetoNome: projects.find(p => p.id === t.projetoId)?.nome ?? null })), [tasks, projects]); const subtasks = detail?.subtasks?.length ? detail.subtasks : dbSubtasks.map(s => ({ id: s.id, seq: s.seq, title: s.titulo, status: s.status, scope: s.scope, acceptanceCriteria: s.acceptanceCriteria, resultado: s.resultado, workspaceStatus: s.workspaceStatus, correctionForSubtaskId: s.correctionForSubtaskId })); const status = detail?.task?.status ?? selected?.status ?? ""; const capacityWaitProjection = nextCapacityWait(detail?.task?.capacityWait ?? selected?.capacityWait ?? null, status); const canStart = status === "paused" || TASK_STATUS_STARTABLE.has(status); const canPause = TASK_STATUS_PAUSABLE.has(status)
+  const selected = tasks.find(t => t.id === selectedId); const mapped = useMemo<FlowTask[]>(() => tasks.map(t => ({ ...t, createdAt: t.createdAt ?? null, updatedAt: t.updatedAt ?? null, projetoNome: projects.find(p => p.id === t.projetoId)?.nome ?? null, funcionalidadeId: t.funcionalidadeId ?? null })), [tasks, projects]); const subtasks = detail?.subtasks?.length ? detail.subtasks : dbSubtasks.map(s => ({ id: s.id, seq: s.seq, title: s.titulo, status: s.status, scope: s.scope, acceptanceCriteria: s.acceptanceCriteria, resultado: s.resultado, workspaceStatus: s.workspaceStatus, correctionForSubtaskId: s.correctionForSubtaskId })); const status = detail?.task?.status ?? selected?.status ?? ""; const capacityWaitProjection = nextCapacityWait(detail?.task?.capacityWait ?? selected?.capacityWait ?? null, status); const canStart = status === "paused" || TASK_STATUS_STARTABLE.has(status); const canPause = TASK_STATUS_PAUSABLE.has(status)
   const execute = useCallback(async (action: "start" | "pause" | "resume" | "unlock" | "sanitize-session", id = selectedId) => {
     if (!bundle || id === "") return
     if (action === "sanitize-session" && !window.confirm("Arquivar a sessão atual do agente e preparar uma continuação com contexto limpo? O histórico será preservado. Depois, desbloqueie a tarefa para retomá-la.")) return
@@ -1142,7 +1150,7 @@ export default function OperationMapScreen() {
     {/* Faixa de status dos agentes */}
     <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} />
     {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
-    <OperationMapCanvas tarefas={mapped} selectedTaskId={selectedId} motorActivities={activities} projetos={projects} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
+    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} projetos={projects} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
     <OperationalFeedPanel items={operationalFeed} connection={feedRealtime} recovered={feedRecovered} onSelectTask={openTask} timezone={timezone} />
     </Stack>
 
@@ -1218,6 +1226,7 @@ export default function OperationMapScreen() {
       managedProjectId={filters.projetoId !== "" ? Number(filters.projetoId) : undefined}
       request={funcionalidadesRequest}
       onTaskLinked={handleFuncionalidadeLinked}
+      onTasksChanged={handleFuncionalidadesTasksChanged}
     />
   </Drawer>
 

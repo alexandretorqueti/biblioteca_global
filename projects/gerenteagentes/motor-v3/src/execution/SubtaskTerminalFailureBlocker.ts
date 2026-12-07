@@ -5,6 +5,7 @@ import { classifyMotorErrorDetail } from '../queue/ErrorTaxonomy.js'
 import { createTaskBlockedMessage } from '../monitor/index.js'
 import type { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { insertBlockerChatAlert, recommendedActionForBlockReason } from './blockerChatAlert.js'
+import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { SUBTASK_VERIFICATION_REQUESTED } from './SubtaskVerificationConsumer.js'
 
 /**
@@ -132,7 +133,7 @@ export class SubtaskTerminalFailureBlocker {
       await connection.query(
         `UPDATE subtarefas SET status='blocked', resultado=?, updated_at=NOW()
           WHERE id=? AND status IN ('running','pending','verifying')`,
-        [errorMessage.slice(0, 60_000), subtaskId],
+        [truncateResultadoUtf8(errorMessage), subtaskId],
       )
 
       // 3. Buscar ids para o evento TASK_BLOCKED

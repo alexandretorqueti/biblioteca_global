@@ -60,6 +60,7 @@ import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandl
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
+import { createReconcilerSyncConflictHook } from './features/feature-sync-reconciler-hook.js'
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
 import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
@@ -1021,6 +1022,11 @@ async function start() {
     // do boot não derruba nem trava o start do motor em erro injetado.
     featureSyncReconciler = new FeatureSyncReconciler(pool, {
       intervalMs: Number(process.env.MOTOR_FEATURE_SYNC_RECONCILER_INTERVAL_MS || 300000),
+      // GF14 gap (incidente 2026-12-07): conflito detectado pelo reconciler
+      // periódico também emite o evento de catálogo — sem isto a reação
+      // feature_sync_conflict→feature_create_fix_task nunca dispara para a
+      // origem mais comum de conflito (varredura base→feat fora de deploy).
+      onConflict: createReconcilerSyncConflictHook({ pool }),
     })
     const featureSyncBoot = await featureSyncReconciler.reconcile()
     console.log(JSON.stringify({

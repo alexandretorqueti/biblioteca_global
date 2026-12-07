@@ -5,7 +5,7 @@
  * do projeto (projetosCaptados.agenteId + project_model_selection) e ponte com o
  * BFF OpenClaw (HelpDeskBridgeService).
  */
-import { Injectable, Inject, Logger, Optional } from "@nestjs/common"
+import { Injectable, Inject, Logger, Optional, type OnModuleInit } from "@nestjs/common"
 import { eq, desc, asc, and, or, like, sql } from "drizzle-orm"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
@@ -13,6 +13,7 @@ import * as coreSchema from "../../../../../database/schema"
 import { agentes, projetosCaptados, tarefas, tarefaEventos, taskRuntimeFacts, subtarefas } from "../../../../../projects/gerenteagentes/schema"
 import { HelpDeskBridgeService } from "./helpdesk.bridge"
 import { RealtimeService } from "../realtime/realtime.service"
+import { type CasoConformidadeContrato } from "@biblioteca-global/shared"
 import { GerenteAgentesService } from "../../../../../projects/gerenteagentes/api/gerenteagentes.service"
 import { TransbordoNotifier, type TransbordoResumo } from "../transbordo/transbordo.notifier"
 import { TransbordoService } from "../transbordo/transbordo.service"
@@ -24,7 +25,12 @@ import {
   MOTIVO_TAREFA_DRAFT_PROJETO_NAO_CADASTRADO,
   textoReutilizacaoTarefa,
   normalizarTituloTarefa,
+  PROMPT_RETRY_CONTRATO_TAREFA,
+  tituloFallbackTarefa,
+  SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE,
+  type ContratoTarefaHelpDesk,
 } from "./helpdesk-tarefa-contrato"
+import { ehSolicitacaoAlteracao } from "./helpdesk-intencao-alteracao"
 
 const { helpdeskSessoes: helpDeskSessionTable, helpdeskMensagens: helpDeskMessageTable, projetos: projectTable, usuarios: userTable } = coreSchema
 /** O catálogo de agentes/modelos do GerenteAgentes vive em projeto_640. */
@@ -36,6 +42,13 @@ const RECONCILER_INTERVAL_MS = 5_000
 const RECONCILER_TETO_MS = 5 * 60_000
 /** Intervalo do reconciler em testes fake (controlado via injetão nos tests). */
 export const RECONCILER_DEFAULTS = { intervalMs: RECONCILER_INTERVAL_MS, tetoMs: RECONCILER_TETO_MS }
+
+/**
+ * Janela da reidratação de reconcilers no boot: só sessões cuja última
+ * mensagem `user` no core chegou há menos que isso são reidratadas (cobre
+ * deploy/restart no meio do processamento sem ressuscitar sessões antigas).
+ */
+export const REIDRATACAO_JANELA_MS = 10 * 60_000
 
 /**
  * Mensagem de sistema inserida imediatamente antes de uma resposta ingerida
@@ -51,7 +64,7 @@ function likePrefixEscape(texto: string): string {
 }
 
 @Injectable()
-export class HelpDeskService {
+export class HelpDeskService implements OnModuleInit {
   private readonly logger = new Logger(HelpDeskService.name)
   private readonly defaultAgentId = "biblioteca-global"
   /** Guarda contra reconcilers duplicados por sessão. */
@@ -266,7 +279,8 @@ export class HelpDeskService {
 
   /**
    * ÚNICO ponto de persistência da resposta do agente:
-   * - resolve pelo cursor (id maior que o cursor persistido);
+   * - resolve por correlação POSICIONAL (resposta após a última pergunta
+   *   persistida; cursor só para dedup — ids do console são aleatórios);
    * - filtra resposta vazia / "(no output)";
    * - evita dupla persistência da mesma resposta;
    * - atualiza o cursor da sessão;
@@ -289,7 +303,22 @@ export class HelpDeskService {
       .limit(1)
     if (!sessao) return { ok: false }
 
-    const respostaBruta = await this.bridge.obterRespostaPorCursor(input.sessionKey, input.cursor)
+    // Âncora da correlação posicional: a última pergunta persistida no core.
+    // O console pode conter várias mensagens user; a resposta procurada é a
+    // que sucede a pergunta que o usuário efetivamente fez (igualdade ou
+    // sufixo — a primeira mensagem viaja com o prefixo de instruções).
+    const [ultimaPerguntaCore] = await db
+      .select({ text: helpDeskMessageTable.text })
+      .from(helpDeskMessageTable)
+      .where(and(
+        eq(helpDeskMessageTable.sessaoId, input.sessaoId),
+        eq(helpDeskMessageTable.role, "user"),
+      ))
+      .orderBy(desc(helpDeskMessageTable.id))
+      .limit(1)
+    const perguntaAncora = typeof ultimaPerguntaCore?.text === "string" ? ultimaPerguntaCore.text.trim() : ""
+
+    const respostaBruta = await this.bridge.obterRespostaPorCursor(input.sessionKey, input.cursor, perguntaAncora || null)
     if (respostaBruta === undefined || ehRespostaInvalida(respostaBruta)) return { ok: false }
 
     // Reingestão de resposta tardia (subtarefa 1): se a última mensagem do
@@ -302,7 +331,7 @@ export class HelpDeskService {
 
     // Ponto único de extração do bloco de contrato emitido pelo agente
     // (`criar_tarefa {...}`): vale para o caminho síncrono, reconciler e /status.
-    const { textoVisivel, contrato } = extrairContratoTarefa(respostaBruta)
+    const { textoVisivel, contrato, tokenPresente } = extrairContratoTarefa(respostaBruta)
     if (!textoVisivel) return { ok: false }
 
     // Guarda de idempotência por PREFIXO (LIKE), avaliada ANTES do contrato:
@@ -330,19 +359,63 @@ export class HelpDeskService {
       return { ok: true, messageId: jaPersistida.id, resposta: jaPersistida.text, reprocessada, tarefa: null }
     }
 
+    // Retry corretivo (subtarefa 3 — task helpdesk-contrato-garantias): quando
+    // a resposta não contém NENHUM token de contrato e a pergunta é solicitação
+    // clara de alteração, pede UMA única vez ao mesmo agente (mesma sessionKey)
+    // que reemita a resposta final com a linha canônica. Guardas: máximo 1 retry
+    // por resposta persistida (sem recursão — o resultado do retry nunca
+    // re-dispara retry); não re-perguntar em turno encerrado (resposta
+    // reprocessada); token presente mesmo inválido pertence a outro caso (o do
+    // retry não dispara). O eco do retry NUNCA é persistido nem enviado ao core:
+    // apenas o contrato recuperado alimenta o caminho canônico abaixo, e o
+    // texto visível permanece o da resposta original. Sem contrato recuperado,
+    // o fluxo segue exatamente como antes (entrada do fallback sem perda).
+    let contratoRecuperado: ContratoTarefaHelpDesk | null = null
+    if (!contrato && !tokenPresente && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)) {
+      contratoRecuperado = await this.tentarRetryContrato(input.sessaoId, input.sessionKey, input.cursor, sessao.projetoId)
+    }
+    const contratoEfetivo = contrato ?? contratoRecuperado
+
     // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
     // persistida com um SUFIXO explícito de falha (TEXTO_FALHA_TAREFA_DRAFT)
     // — nunca em silêncio — e o usuário não perde o texto. A falha também
     // gera um evento consultável (helpdesk.tarefa_draft_falhou, subtarefa 3)
     // — hoje a perda da solicitação só aparece no log do container.
+    //
+    // Fallback sem perda (subtarefa 4 — task helpdesk-contrato-garantias):
+    // persistindo sem contrato válido do agente (parser tolerante + retry
+    // corretivo não recuperaram nada — incluindo o caso token-presente,
+    // onde o retry não se aplica), a solicitação NUNCA pode se perder: se o
+    // detector classifica a pergunta como solicitação de alteração, a tarefa
+    // draft é criada pelo MESMO caminho canônico (criarTarefaDraft →
+    // gerenteAgentes.criarTarefa) com titulo = primeira frase da pergunta
+    // (`tituloFallbackTarefa`), descricao = texto visível + transcrição da
+    // pergunta original, ator `helpdesk:<projetoId>` e confirmação sufixada
+    // com "(registrada automaticamente)". A guarda anti-duplicidade
+    // (`localizarTarefaDraftExistente`) roda dentro de `criarTarefaDraft`
+    // e cobre o fallback. Resposta reprocessada (turno anterior) NÃO cria:
+    // a âncora não é a pergunta daquela resposta. Detector negativo (consulta
+    // pura) → comportamento atual, nenhuma tarefa. Falha na criação → mesmo
+    // comportamento 1177 (aviso + evento tarefa_draft_falhou).
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
     let falhaTarefaDraft = false
-    if (contrato) {
-      const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
+    const usaFallbackSemPerda = !contratoEfetivo && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)
+    if (contratoEfetivo || usaFallbackSemPerda) {
+      const resultado = contratoEfetivo
+        ? await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contratoEfetivo.titulo, contratoEfetivo.descricao)
+        : await this.criarTarefaDraft(
+            sessao.projetoId,
+            textoVisivel,
+            tituloFallbackTarefa(perguntaAncora, textoVisivel),
+            perguntaAncora,
+            SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE,
+          )
       if ("motivoFalha" in resultado) {
         falhaTarefaDraft = true
-        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
+        this.logger.warn(contratoEfetivo
+          ? `Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`
+          : `Fallback sem perda não conseguiu criar a tarefa draft; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
         this.publicarFalhaTarefaDraft(sessao, input.sessaoId, resultado.motivoFalha)
       } else {
         tarefa = resultado.tarefa
@@ -380,7 +453,69 @@ export class HelpDeskService {
       payload: { processing: false, responded: true },
     })
 
+    // Métrica de conformidade do contrato (subtarefa 2 — task
+    // helpdesk-contrato-garantias): UM evento por resposta efetivamente
+    // persistida (a guarda de idempotência acima impede contagem dupla na
+    // reingestão). Mede o CONTRATO emitido pelo agente — é independente de
+    // `helpdesk.tarefa_draft_falhou`, que segue medindo a criação da tarefa.
+    const casoConformidade: CasoConformidadeContrato | null = contrato
+      ? "contrato_valido"
+      : tokenPresente
+        ? "contrato_tenant_rejeitado"
+        : ehSolicitacaoAlteracao(perguntaAncora)
+          ? "contrato_ausente_intencao_alteracao"
+          : null
+    if (casoConformidade) this.publicarConformidadeContrato(sessao, input.sessaoId, casoConformidade)
+
     return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }
+  }
+
+  /**
+   * Retry corretivo (subtarefa 3 — task helpdesk-contrato-garantias): UMA
+   * única re-chamada ao mesmo agente/sessionKey via `bridge.sendWithChain`,
+   * com o prompt curto canônico (`PROMPT_RETRY_CONTRATO_TAREFA`, que cita
+   * `INSTRUCAO_CONTRATO_TAREFA_HELPDESK`), pedindo apenas a reemissão da
+   * resposta final com a linha de contrato — sem re-argumentar o conteúdo.
+   * Sem timeout próprio: usa o padrão do bridge (`sendWithChain` →
+   * `aguardarResposta`, correlação posicional pela âncora do prompt enviado).
+   * Nunca persiste nem reencaminha o eco: devolve o contrato recuperado pelo
+   * parser tolerante ou `null` (!ok, processing, sem resposta textual, sem
+   * contrato válido no eco ou qualquer falha — fluxo segue para o fallback).
+   * O resultado nunca re-dispara retry (chamada única, sem recursão).
+   */
+  private async tentarRetryContrato(
+    sessaoId: number,
+    sessionKey: string,
+    cursor: string | null,
+    projetoId: number,
+  ): Promise<ContratoTarefaHelpDesk | null> {
+    try {
+      if (!this.bridge.isConfigured()) return null
+      const modelChain = await this.obterCadeiaModelos(projetoId, "analysis")
+      if (modelChain.length === 0) return null
+
+      const enviado = await this.bridge.sendWithChain({
+        sessionKey,
+        text: PROMPT_RETRY_CONTRATO_TAREFA,
+        modelChain,
+        cursor,
+      })
+      if (!enviado.ok || enviado.processing || typeof enviado.responseText !== "string") {
+        this.logger.warn(`Retry corretivo sem resposta textual útil (sessao=${sessaoId}); seguindo sem contrato do agente`)
+        return null
+      }
+
+      const recuperado = extrairContratoTarefa(enviado.responseText)
+      if (!recuperado.contrato) {
+        this.logger.warn(`Retry corretivo não emitiu contrato válido (sessao=${sessaoId}, tokenPresente=${recuperado.tokenPresente})`)
+        return null
+      }
+      this.logger.log(`Contrato de tarefa recuperado por retry corretivo (sessao=${sessaoId})`)
+      return recuperado.contrato
+    } catch (err: unknown) {
+      this.logger.warn(`Retry corretivo falhou (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
   }
 
   /**
@@ -394,9 +529,9 @@ export class HelpDeskService {
    *      do console correlacionada à resposta (o usuário já perguntou de novo
    *      e a resposta ingerida é de antes).
    *
-   * A resposta é localizada no histórico com o MESMO predicado de
-   * `obterRespostaPorCursor` (varredura do fim para o início, assistant com
-   * id > cursor e texto válido) + igualdade de texto, garantindo que a
+   * A resposta é localizada no histórico por POSIÇÃO (varredura do fim para o
+   * início, assistant válida não coberta pelo cursor) + igualdade de texto,
+   * garantindo que a
    * análise de turno recai sobre a mensagem efetivamente ingerida. Qualquer
    * falha na leitura trata como turno atual (false) — a persistência segue,
    * apenas sem o indicador de reprocessamento.
@@ -413,15 +548,19 @@ export class HelpDeskService {
 
       const cursorId = (cursor ?? "").trim()
       const alvo = respostaBruta.trim()
+      // Posição do cursor no histórico (ids do console são aleatórios —
+      // comparação lexicográfica de ids é proibida; só igualdade/posição).
+      const cursorPos = cursorId ? history.findIndex((m) => m.id === cursorId) : -1
 
-      // Localização da resposta ingerida: mesma correlação determinística de
-      // obterRespostaPorCursor (primeira assistant válida DO FIM para o
-      // início com id > cursor).
+      // Localização da resposta ingerida: assistant válida mais recente DO FIM
+      // para o início, ignorando o que o cursor já cobriu (id igual ou posição
+      // anterior à do cursor) + igualdade de texto.
       let indexResposta = -1
       for (let i = history.length - 1; i >= 0; i -= 1) {
         const m = history[i]
         if (!m || m.role !== "assistant" || !m.id) continue
-        if (cursorId && m.id <= cursorId) continue
+        if (cursorId && m.id === cursorId) continue
+        if (cursorPos >= 0 && i <= cursorPos) continue
         if (ehRespostaInvalida(m.text)) continue
         indexResposta = m.text.trim() === alvo ? i : -1
         break
@@ -439,11 +578,12 @@ export class HelpDeskService {
         }
       }
       if (indexUserAssoc < 0) return false
-      const idUserAssoc = history[indexUserAssoc]?.id ?? ""
 
-      // (a) Cursor persistido já cobria esse turno (a pergunta está em ou
-      // antes do último id processado) → resposta de turno encerrado.
-      if (cursorId && idUserAssoc && cursorId >= idUserAssoc) return true
+      // (a) Cursor persistido já cobria esse turno: a posição do cursor no
+      // histórico está em ou depois da pergunta correlacionada → resposta de
+      // turno encerrado. Cursor fora do histórico (transcript resetado) não
+      // avalia este sinal — o sinal (b) segue.
+      if (cursorPos >= 0 && cursorPos >= indexUserAssoc) return true
 
       // (b) Última mensagem do usuário no core posterior à user correlacionada:
       // procuramos, no console após essa user, uma mensagem `user` que
@@ -526,6 +666,66 @@ export class HelpDeskService {
     rodar().catch(() => {
       this.reconcilersAtivos.delete(sessao.id)
     })
+  }
+
+  // ===========================================================================
+  // REIDRATAÇÃO NO BOOT (deploy/restart não pode matar resposta pendente)
+  // ===========================================================================
+
+  async onModuleInit(): Promise<void> {
+    try {
+      await this.reidratarReconcilersPendentes()
+    } catch (err) {
+      this.logger.warn(`Reidratação de reconcilers helpdesk no boot falhou: ${err}`)
+    }
+  }
+
+  /**
+   * O reconciler vive só em memória — um deploy/restart no meio do
+   * processamento matava o loop e a resposta nunca era ingerida (incidente
+   * 2026-12-07, deploy blue→green ~14:05Z). No boot, re-agenda o reconciler
+   * das sessões `active` cuja última mensagem no core é `user` (pergunta sem
+   * resposta) dentro da janela de reidratação. A guarda de idempotência por
+   * prefixo em `persistirRespostaAgente` impede duplicidade.
+   */
+  private async reidratarReconcilersPendentes(): Promise<void> {
+    if (!this.bridge.isConfigured()) return
+    const db = await this.getCoreDb()
+    const sessoes = await db
+      .select()
+      .from(helpDeskSessionTable)
+      .where(eq(helpDeskSessionTable.status, "active"))
+    let reidratados = 0
+    for (const sessao of sessoes) {
+      try {
+        const [ultima] = await db
+          .select({ role: helpDeskMessageTable.role, createdAt: helpDeskMessageTable.createdAt })
+          .from(helpDeskMessageTable)
+          .where(eq(helpDeskMessageTable.sessaoId, sessao.id))
+          .orderBy(desc(helpDeskMessageTable.id))
+          .limit(1)
+        if (!ultima || ultima.role !== "user") continue
+        const idadeMs = Date.now() - new Date(ultima.createdAt).getTime()
+        if (!Number.isFinite(idadeMs) || idadeMs > REIDRATACAO_JANELA_MS) continue
+        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+        // Mesmo formato de chave do HelpDeskBridgeService.resolveSession
+        // (`agent:{agenteId}:{projetoId}_{usuarioId}`) — sem POST no console:
+        // a sessão já existe (a pergunta foi enviada por ela).
+        const sessionKey = `agent:${agenteId}:${sessao.projetoId}_${sessao.usuarioId}`
+        this.agendarReconciler(
+          { id: sessao.id, projetoId: sessao.projetoId, usuarioId: sessao.usuarioId },
+          sessao.usuarioId,
+          sessionKey,
+          (sessao.ultimoConsoleMessageId ?? "").trim() || null,
+        )
+        reidratados += 1
+      } catch (err) {
+        this.logger.warn(`Reidratação de reconciler helpdesk falhou (sessao=${sessao.id}): ${err}`)
+      }
+    }
+    if (reidratados > 0) {
+      this.logger.log(`Reconcilers helpdesk reidratados no boot: ${reidratados} sessão(ões) com pergunta pendente`)
+    }
   }
 
   /** Tool server-side: consulta tenant, destino e janela no fuso configurado. */
@@ -842,6 +1042,7 @@ export class HelpDeskService {
     textoVisivel: string,
     titulo: string,
     descricao: string,
+    sufixoConfirmacao?: string,
   ): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string } | { motivoFalha: string }> {
     try {
       const projetoCaptado = await this.obterProjetoCaptado(projetoId)
@@ -885,7 +1086,10 @@ export class HelpDeskService {
       this.logger.log(`Tarefa draft criada no projeto ${projetoId}: "${titulo.substring(0, 80)}..."`)
       return {
         tarefa: { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
-        textoConfirmacao: textoConfirmacaoTarefa({ id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" }),
+        textoConfirmacao: textoConfirmacaoTarefa(
+          { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
+          sufixoConfirmacao,
+        ),
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -918,6 +1122,40 @@ export class HelpDeskService {
       })
     } catch (err: unknown) {
       this.logger.warn(`Falha ao publicar evento helpdesk.tarefa_draft_falhou (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  /**
+   * Publica o evento de conformidade `helpdesk.conformidade_contrato`
+   * (subtarefa 2 — task helpdesk-contrato-garantias) na MESMA base de
+   * `helpdesk.tarefa_draft_falhou` (`publicarHelpDesk`: buffer de replay +
+   * broadcast ao canal helpdesk). Todo caso publicado acompanha uma linha de
+   * log estruturado — `log` para o caso saudável (`contrato_valido`) e `warn`
+   * para os casos anômalos (`contrato_tenant_rejeitado`,
+   * `contrato_ausente_intencao_alteracao`) — para que a métrica fique visível
+   * mesmo se o publish falhar. Falha no publish NUNCA interrompe a persistência
+   * da resposta (try/catch, padrão publicarFalhaTarefaDraft).
+   * Payload: { sessaoId, projetoId, caso, timestamp }.
+   */
+  private publicarConformidadeContrato(sessao: { projetoId: number; usuarioId: number }, sessaoId: number, caso: CasoConformidadeContrato): void {
+    const registro = `helpdesk.conformidade_contrato caso=${caso} sessao=${sessaoId} projeto=${sessao.projetoId}`
+    if (caso === "contrato_valido") this.logger.log(registro)
+    else this.logger.warn(registro)
+    try {
+      this.realtime?.publicarHelpDesk({
+        projectId: sessao.projetoId,
+        userId: sessao.usuarioId,
+        sessionId: sessaoId,
+        type: "helpdesk.conformidade_contrato",
+        payload: {
+          sessaoId,
+          projetoId: sessao.projetoId,
+          caso,
+          timestamp: new Date().toISOString(),
+        },
+      })
+    } catch (err: unknown) {
+      this.logger.warn(`Falha ao publicar evento helpdesk.conformidade_contrato (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 

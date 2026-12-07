@@ -115,6 +115,19 @@ interface IBloqueioResumoBloco {
   block_excerpt: string | null;
 }
 
+/**
+ * Tarefa vinculada a uma funcionalidade exposta no shape de listagem/get
+ * (campo aditivo `tarefas_vinculadas`). Shape fixo — id, titulo, se está
+ * pausada (`paused_at` preenchido = pausada) e `codigo` aditivo
+ * (= `tarefas.external_id`, null quando a tarefa não tem código externo).
+ */
+interface ITarefaVinculadaResumo {
+  id: number;
+  titulo: string;
+  pausada: boolean;
+  codigo: string | null;
+}
+
 function montarBloqueioResumoBloco(linha: Record<string, unknown>): IBloqueioResumoBloco {
   return {
     block_reason: linha.blockReason == null ? null : String(linha.blockReason),
@@ -1928,12 +1941,20 @@ export class GerenteAgentesService {
 
   /**
    * Relatório Médias Modelos (tarefa 1100; duração via sessões + agregação
-   * canônica reescritas na tarefa 1885, subtarefa 2, 2026-12-06): estatísticas
-   * de duração por modelo a partir de subtarefas 'verified' (qualquer status
-   * de timestamps — o gate de duracao_segundos/iniciada_em foi removido porque
-   * o motor parou de gravar subtarefas.iniciada_em em ~2026-10-05 e
-   * duracao_segundos nunca foi gravado), associadas à sessão de desenvolvimento
-   * que as concluiu.
+   * canônica reescritas na tarefa 1885, subtarefa 2, 2026-12-06; janela
+   * temporal de 2 meses na subtarefa 1920, 2026-12-07): estatísticas de
+   * duração por modelo a partir de subtarefas 'verified' concluídas no
+   * período, associadas à sessão de desenvolvimento que as concluiu.
+   *
+   * Janela de seleção ('concluída no período'): o WHERE exige
+   * COALESCE(st.finalizada_em, s.closed_at) >= DATE_SUB(NOW(), INTERVAL 2
+   * MONTH) — consideram-se APENAS subtarefas concluídas nos últimos 2 meses
+   * (calendário), usando o momento de conclusão: finalizada_em da subtarefa e,
+   * quando NULL, o closed_at da sessão de desenvolvimento. NOW() é o relógio
+   * do próprio MySQL. Atenção: isto NÃO é gate de timestamps como FONTE de
+   * duração — o gate de duracao_segundos/iniciada_em continua removido (o
+   * motor parou de gravar subtarefas.iniciada_em em ~2026-10-05 e
+   * duracao_segundos nunca foi gravado), e eles seguem apenas como fallback.
    *
    * Fontes de duração (em ordem de prioridade):
    *   1. PRIMÁRIA: `closed_at - opened_at` da sessão de desenvolvimento
@@ -1975,6 +1996,7 @@ export class GerenteAgentesService {
         JOIN motor_agent_sessions s
           ON s.subtarefa_id = st.id AND s.purpose = 'development'
        WHERE st.status = 'verified'
+         AND COALESCE(st.finalizada_em, s.closed_at) >= DATE_SUB(NOW(), INTERVAL 2 MONTH)
        ORDER BY s.subtarefa_id, s.closed_at DESC, s.id DESC
     `);
     const rows = resultado as unknown as Array<{
@@ -5402,7 +5424,9 @@ export class GerenteAgentesService {
       .where(onde)
       .orderBy(asc(funcionalidades.id))) as Array<typeof funcionalidades.$inferSelect>;
     // GF12 (subtarefa 5): cada item traz os bloqueios ativos do bloco.
-    return this.anexarBloqueiosAtivosDoBloco(db, linhas);
+    const comBloqueios = await this.anexarBloqueiosAtivosDoBloco(db, linhas);
+    // Tarefas da Funcionalidade: títulos das tarefas vinculadas (campo aditivo).
+    return this.anexarTarefasVinculadas(db, comBloqueios);
   }
 
   /** Obtém funcionalidade por id. Id inexistente → 404. */
@@ -5416,7 +5440,9 @@ export class GerenteAgentesService {
     if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
     // GF12 (subtarefa 5): get inclui os bloqueios ativos do bloco.
     const [comBloqueios] = await this.anexarBloqueiosAtivosDoBloco(db, [funcionalidade]);
-    return comBloqueios ?? funcionalidade;
+    // Tarefas da Funcionalidade: mesmo campo aditivo da listagem.
+    const [comTarefas] = await this.anexarTarefasVinculadas(db, [comBloqueios ?? funcionalidade]);
+    return comTarefas ?? funcionalidade;
   }
 
   /**
@@ -5472,6 +5498,60 @@ export class GerenteAgentesService {
   }
 
   /**
+   * Exclusão física de funcionalidade (task-p2-1229): só permite apagar bloco
+   * sem tarefas vinculadas e sem ambiente de testes vivo. Ordem de checagem:
+   * inexistente → 404; ≥1 tarefa com `tarefas.funcionalidade_id = id` → 409
+   * `funcionalidade_tem_tarefas` (nada é apagado); `ambienteTesteStatus` em
+   * ('subindo','ativo') → 409 `ambiente_teste_ativo` (evita vazar compose
+   * project/portas órfãos); caso contrário DELETE físico da linha. As FKs
+   * históricas (tarefas/bloqueios/deploy_requests/deploy_batches) são
+   * ON DELETE SET NULL (migrations 0112–0114) — registros sobrevivem com
+   * funcionalidade_id NULL. Nenhuma migration nova é necessária.
+   */
+  async excluirFuncionalidade(_projeto: ProjetoResumo, id: number) {
+    const funcionalidadeId = Number(id);
+    if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
+      throw new BadRequestException('id de funcionalidade inválido');
+    }
+
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, funcionalidadeId))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    const [tarefaVinculada] = await db
+      .select({ id: tarefas.id })
+      .from(tarefas)
+      .where(eq(tarefas.funcionalidadeId, funcionalidadeId))
+      .limit(1);
+    if (tarefaVinculada) {
+      throw new ConflictException(
+        'funcionalidade_tem_tarefas — funcionalidade possui tarefas vinculadas; desvincule-as antes de excluir',
+      );
+    }
+
+    const statusAmbiente = funcionalidade.ambienteTesteStatus == null
+      ? null
+      : String(funcionalidade.ambienteTesteStatus);
+    if (statusAmbiente === 'subindo' || statusAmbiente === 'ativo') {
+      throw new ConflictException(
+        'ambiente_teste_ativo — derrube o ambiente de testes antes de excluir a funcionalidade',
+      );
+    }
+
+    await db.delete(funcionalidades).where(eq(funcionalidades.id, funcionalidadeId));
+    return {
+      id: funcionalidadeId,
+      slug: funcionalidade.slug,
+      nome: funcionalidade.nome,
+      excluida: true,
+    };
+  }
+
+  /**
    * Vincula tarefa existente a uma funcionalidade (grava tarefas.funcionalidade_id)
    * e devolve o estado atualizado da tarefa. Tarefa sem vínculo continua com NULL.
    * Tarefa ou funcionalidade inexistente → 404.
@@ -5521,6 +5601,61 @@ export class GerenteAgentesService {
         deployAutorizado: funcionalidade.deployAutorizado,
       },
     };
+  }
+
+  /**
+   * Desvincula tarefa de uma funcionalidade (zera `tarefas.funcionalidade_id`).
+   * Espelho do `vincularTarefa`: ids inválidos → 400; tarefa inexistente → 404;
+   * funcionalidade inexistente → 404; vínculo ausente
+   * (`tarefa.funcionalidadeId !== funcionalidadeId`) → 409
+   * `vinculo_inexistente`. Sucesso → UPDATE `funcionalidadeId: null` +
+   * `updatedAt` e retorno da tarefa atualizada.
+   */
+  async desvincularTarefa(
+    _projeto: ProjetoResumo,
+    funcionalidadeId: number,
+    taskId: number,
+  ) {
+    const fid = Number(funcionalidadeId);
+    if (!Number.isSafeInteger(fid) || fid <= 0) {
+      throw new BadRequestException('funcionalidadeId inválido');
+    }
+    const tid = Number(taskId);
+    if (!Number.isSafeInteger(tid) || tid <= 0) {
+      throw new BadRequestException('taskId inválido');
+    }
+
+    const db = await this.dbDoMotor();
+    const [tarefa] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.id, tid))
+      .limit(1);
+    if (!tarefa) throw new NotFoundException('Tarefa não encontrada');
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, fid))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    if (Number(tarefa.funcionalidadeId) !== fid) {
+      throw new ConflictException(
+        'vinculo_inexistente — a tarefa não está vinculada a esta funcionalidade',
+      );
+    }
+
+    await db
+      .update(tarefas)
+      .set({ funcionalidadeId: null, updatedAt: new Date() })
+      .where(eq(tarefas.id, tid));
+
+    const [atualizada] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.id, tid))
+      .limit(1);
+    return atualizada ?? { ...tarefa, funcionalidadeId: null };
   }
 
   /**
@@ -5731,6 +5866,65 @@ export class GerenteAgentesService {
   }
 
   /**
+   * Tarefas da Funcionalidade: tarefas vinculadas (tarefas.funcionalidade_id)
+   * agrupadas por funcionalidade — UMA consulta agregada para toda a lista
+   * (mesmo padrão de `maparBloqueiosAtivosDoBloco`). Só leitura.
+   */
+  private async maparTarefasVinculadas(
+    db: any,
+    funcionalidadeIds: number[],
+  ): Promise<Map<number, ITarefaVinculadaResumo[]>> {
+    const mapa = new Map<number, ITarefaVinculadaResumo[]>();
+    const ids = [...new Set(funcionalidadeIds)].filter((n) => Number.isSafeInteger(n) && n > 0);
+    if (ids.length === 0) return mapa;
+    const linhas = await db
+      .select({
+        id: tarefas.id,
+        titulo: tarefas.titulo,
+        pausedAt: tarefas.pausedAt,
+        externalId: tarefas.externalId,
+        funcionalidadeId: tarefas.funcionalidadeId,
+      })
+      .from(tarefas)
+      .where(inArray(tarefas.funcionalidadeId, ids))
+      .orderBy(asc(tarefas.id));
+    for (const linha of linhas as Array<Record<string, unknown>>) {
+      const tid = Number(linha.id);
+      const fid = Number(linha.funcionalidadeId);
+      if (!Number.isSafeInteger(tid) || tid <= 0) continue;
+      if (!Number.isSafeInteger(fid) || fid <= 0) continue;
+      const lista = mapa.get(fid) ?? [];
+      lista.push({
+        id: tid,
+        titulo: linha.titulo == null ? '' : String(linha.titulo),
+        pausada: linha.pausedAt != null,
+        codigo: linha.externalId == null ? null : String(linha.externalId),
+      });
+      mapa.set(fid, lista);
+    }
+    return mapa;
+  }
+
+  /**
+   * Tarefas da Funcionalidade: enriquece linhas de listagem/get de
+   * funcionalidades com `tarefas_vinculadas` (array vazio quando não há
+   * tarefas — campo aditivo; os campos existentes do contrato não mudam).
+   */
+  private async anexarTarefasVinculadas<T extends { id: number | string }>(
+    db: any,
+    linhas: T[],
+  ): Promise<Array<T & { tarefas_vinculadas: ITarefaVinculadaResumo[] }>> {
+    const mapa = await this.maparTarefasVinculadas(
+      db,
+      linhas.map((linha) => Number(linha.id)),
+    );
+    return linhas.map((linha) => ({
+      ...linha,
+      tarefas_vinculadas: mapa.get(Number(linha.id)) ?? [],
+    }));
+  }
+
+  /**
    * Estado de `MOTOR_FEATURES_ENABLED` lido de `motor_configuracoes` via
    * dbDoMotor. Espelho do resolver do motor (`createGovernanceFlagResolver` /
    * `DeployRepository.featuresEnabled`): falha de leitura, chave ausente ou
@@ -5840,5 +6034,106 @@ export class GerenteAgentesService {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Tarefas da Funcionalidade (task-p2-1219, subtarefa 2): pausa/play em lote
+   * do bloco. Carrega as tarefas vinculadas (`funcionalidade_id = id`) com o
+   * status terminal (`taskRuntimeFacts`) e filtra ANTES de chamar a lógica
+   * unitária (`pausarTarefa`/`retomarTarefa` — ponte com o motor, transação
+   * realtimeBoundary e eventos 'paused'/'resumed' preservados; nenhum SQL
+   * direto nas tabelas do motor):
+   *  - pausa: pula tarefas já pausadas (`pausedAt != null`) e terminais;
+   *  - play: pula tarefas não pausadas (`pausedAt == null`) e terminais.
+   * Falha em uma tarefa não aborta o lote (erros listados na resposta). 400
+   * apenas quando o motor está indisponível para TODAS as tarefas elegíveis.
+   */
+  async pausarTarefasFuncionalidade(_projeto: ProjetoResumo, id: number, ator = 'usuario') {
+    return this.acionarLoteTarefasFuncionalidade('pause', id, ator, _projeto);
+  }
+
+  /** Retoma o lote (play) das tarefas vinculadas pausadas da funcionalidade. */
+  async retomarTarefasFuncionalidade(_projeto: ProjetoResumo, id: number, ator = 'usuario') {
+    return this.acionarLoteTarefasFuncionalidade('play', id, ator, _projeto);
+  }
+
+  private async acionarLoteTarefasFuncionalidade(
+    acao: 'pause' | 'play',
+    id: number,
+    ator: string,
+    projeto: ProjetoResumo,
+  ): Promise<{
+    funcionalidadeId: number;
+    acionado: 'pause' | 'play';
+    processadas: number;
+    puladas: number;
+    erros: Array<{ taskId: number; mensagem: string }>;
+  }> {
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, id))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    // Tarefas do bloco + fato de runtime (LEFT JOIN — tarefa sem fato = não-terminal).
+    const linhas = await db
+      .select({ id: tarefas.id, pausedAt: tarefas.pausedAt, terminalStatus: taskRuntimeFacts.terminalStatus })
+      .from(tarefas)
+      .leftJoin(taskRuntimeFacts, eq(taskRuntimeFacts.tarefaId, tarefas.id))
+      .where(eq(tarefas.funcionalidadeId, id))
+      .orderBy(asc(tarefas.id));
+
+    const elegiveis: number[] = [];
+    let puladas = 0;
+    for (const linha of linhas as Array<{ id: number | string; pausedAt: Date | null; terminalStatus: string | null }>) {
+      const taskId = Number(linha.id);
+      if (!Number.isSafeInteger(taskId) || taskId <= 0) continue;
+      const pausada = linha.pausedAt != null;
+      const terminal = Boolean(linha.terminalStatus) && TASK_STATUS_FINAIS.has(String(linha.terminalStatus));
+      if (terminal) {
+        puladas += 1;
+        continue;
+      }
+      if (acao === 'pause' && pausada) {
+        puladas += 1;
+        continue;
+      }
+      if (acao === 'play' && !pausada) {
+        puladas += 1;
+        continue;
+      }
+      elegiveis.push(taskId);
+    }
+
+    let processadas = 0;
+    const erros: Array<{ taskId: number; mensagem: string }> = [];
+    let indisponiveis = 0;
+    for (const taskId of elegiveis) {
+      try {
+        if (acao === 'pause') {
+          await this.pausarTarefa(projeto, taskId, ator);
+        } else {
+          await this.retomarTarefa(projeto, taskId, ator);
+        }
+        processadas += 1;
+      } catch (err) {
+        const mensagem = err instanceof Error ? err.message : String(err);
+        // "Motor indisponível" = o próprio motor não respondeu (catch de
+        // motorRequest); "Motor rejeitou" = motor respondeu com erro.
+        if (/Motor indispon[ií]vel/i.test(mensagem)) indisponiveis += 1;
+        erros.push({ taskId, mensagem });
+      }
+    }
+
+    // 400 apenas quando o motor está indisponível para TODAS as elegíveis.
+    if (elegiveis.length > 0 && erros.length === elegiveis.length && indisponiveis === elegiveis.length) {
+      throw new BadRequestException(
+        `Motor indisponível para todas as ${elegiveis.length} tarefas elegíveis: ${erros[0]?.mensagem ?? ''}`.slice(0, 300),
+      );
+    }
+
+    return { funcionalidadeId: id, acionado: acao, processadas, puladas, erros };
   }
 }

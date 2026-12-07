@@ -1,14 +1,28 @@
 # Contratos de API — Gerente Agentes
 
-**Versão:** 1.4 (2026-12-06)
+**Versão:** 1.5 (2026-12-07)
 **Base URL:** `/api/gerenteagentes` (API da plataforma)
 **Auth:** JWT de usuário autenticado (escopo do projeto via token)
+
+> **Nota v1.5 (2026-12-07):** adicionadas a [§8.9](#89-desvincular-tarefa-do-bloco) e a
+> [§8.10](#810-excluir-funcionalidade) (task-p2-1229) — DELETE
+> `funcionalidades/:id/tarefas/:taskId/vincular` (desvínculo de UMA tarefa do bloco,
+> espelho do §8.3) e DELETE `funcionalidades/:id` (exclusão física da
+> funcionalidade, com motivos canônicos `funcionalidade_tem_tarefas` /
+> `ambiente_teste_ativo`). O shape de `tarefas_vinculadas` (§8.2) ganhou o campo
+> **aditivo** `codigo` (`tarefas.external_id`), exibido à esquerda de cada tarefa
+> vinculada na tela de funcionalidades.
 
 > **Nota v1.4 (2026-12-06):** `POST /api/gerenteagentes/tarefas` passa a aceitar
 > o campo **opcional** `funcionalidadeId` (vínculo a funcionalidade — [§8](#8-funcionalidades-gf2)
 > — já na criação da tarefa; ver §3.1). Semântica `NULL` = sem vínculo, fluxo de
 > deploy inalterado. A UI do Mapa de agentes (diálogo *Nova tarefa*) ganhou o
 > campo **Funcionalidades** coberto por `screens/__tests__/OperationMapScreen.novaTarefaFuncionalidade.test.tsx`.
+
+> **Nota v1.4 (2026-12-06):** adicionada a [§8.6.1](#861-pausarretomar-tarefas-do-bloco-playpause) —
+> POST `funcionalidades/:id/pause` e `funcionalidades/:id/play`: play/pause em
+> lote das tarefas vinculadas ao bloco (títulos das tarefas já listados em §8.2/§8.4
+> via `tarefas_vinculadas`), reaproveitando a ponte unitária com o motor.
 
 > **Nota v1.3 (2026-12-01):** adicionada a [§8 Funcionalidades (GF2)](#8-funcionalidades-gf2) — CRUD de
 > funcionalidades (blocos de tarefas que deployam juntos), vínculo de tarefa
@@ -845,7 +859,29 @@ Regras e erros:
 - `managedProjectId` (id de `projetos_captados`) → filtra pelo `projectSlug`
   do projeto gerenciado; id inexistente em `projetos_captados` → **400**.
 
-**Response 200:** array de objetos funcionalidade (shape do §8.4).
+**Response 200:** array de objetos funcionalidade (shape do §8.4), cada item
+acompanhado do campo **aditivo** `tarefas_vinculadas` (array vazio quando o
+bloco não tem tarefas) — os campos existentes do contrato não mudam:
+
+```json
+// Item da lista — campos extras além do shape do §8.7
+{
+  // ...objeto funcionalidade completo (§8.7)
+  "tarefas_vinculadas": [
+    {
+      "id": 10,
+      "titulo": "Implementar checkout com Pago",
+      "pausada": false,
+      "codigo": "TASK-10"   // aditivo (task-p2-1229): tarefas.external_id;
+                            // null quando a tarefa não tem código externo
+    }
+  ]
+}
+```
+
+> **Nota v1.5 (task-p2-1229):** `codigo` é campo aditivo — payloads legados
+> sem o campo caem no fallback `#<id>` na tela. O mesmo shape aparece no
+> `GET /gerenteagentes/funcionalidades/:id` (§8.4).
 
 ### 8.3 Vincular tarefa existente
 
@@ -948,7 +984,54 @@ ausente, usa o e-mail/usuário autenticado (fallback `usuario`).
 - `autorizadoPor` limitado a 100 caracteres (truncado);
 - **404** se o id não existir.
 
+### 8.6.1 Pausar/Retomar tarefas do bloco (play/pause)
+
+**POST /api/gerenteagentes/funcionalidades/:id/pause**
+**POST /api/gerenteagentes/funcionalidades/:id/play**
+
+Ação em lote sobre as tarefas vinculadas à funcionalidade
+(`tarefas.funcionalidade_id = id`), reaproveitando a lógica unitária de
+`pausarTarefa`/`retomarTarefa` (ponte com o motor `/api/motor/task/:id/pause|resume`,
+transação `realtimeBoundary` e eventos `paused`/`resumed` — nenhum SQL direto
+nas tabelas do motor). Sem body.
+
+**Filtros aplicados ANTES de acionar cada tarefa:**
+
+| Rota | Pulada quando |
+|---|---|
+| `pause` | `paused_at != null` (já pausada) **ou** `taskRuntimeFacts.terminalStatus ∈ TASK_STATUS_FINAIS` |
+| `play` | `paused_at == null` (não pausada) **ou** terminal |
+
+Falha em uma tarefa **não impede** o processamento das demais — a falha é
+listada em `erros` (por tarefa) e o lote continua.
+
+```json
+// Response 200 — resumo do lote
+{
+  "funcionalidadeId": 7,
+  "acionado": "pause",        // 'pause' | 'play'
+  "processadas": 2,
+  "puladas": 2,               // já pausada/terminal (pause) ou não pausada/terminal (play)
+  "erros": [
+    { "taskId": 42, "mensagem": "Motor rejeitou a pausa (409): ..." }
+  ]
+}
+```
+
+Erros:
+- Funcionalidade inexistente → **404** (`Funcionalidade não encontrada`);
+- Motor indisponível para **todas** as tarefas elegíveis → **400**
+  (falha parcial do motor segue **200** com `erros` por tarefa);
+- `:id` não numérico → **400** (ParseIntPipe).
+
+Ator de auditoria: e-mail/usuário autenticado (fallback `usuario`), mesma
+convenção de `toggle-deploy-autorizado` (§8.6). Papéis: `admin`, `gerente`.
+
 ### 8.7 Shape do objeto funcionalidade
+
+> As seções de exclusão/desvínculo (task-p2-1229) foram adicionadas ao final
+> como [§8.9](#89-desvincular-tarefa-do-bloco) e [§8.10](#810-excluir-funcionalidade) —
+> a numeração §8.7/§8.8 não mudou.
 
 | Campo | Tipo | Observação |
 |---|---|---|
@@ -965,6 +1048,8 @@ ausente, usa o e-mail/usuário autenticado (fallback `usuario`).
 | `autorizadoPor` | string \| null | último autor (preservado em revogações) |
 | `autorizadoEm` | ISO-8601 \| null | timestamp da última autorização |
 | `ambienteTesteUrl` | string \| null | ambiente de testes por funcionalidade (§7 do doc) |
+| `tarefas_vinculadas` | array | **aditivo** (task-p2-1219/1229) — presente no listamento (§8.2) e no get (§8.4); array vazio quando o bloco não tem tarefas |
+| `tarefas_vinculadas[].codigo` | string \| null | **aditivo** (task-p2-1229) — `tarefas.external_id`; null quando a tarefa não tem código externo (tela cai no fallback `#<id>`) |
 | `createdAt` / `updatedAt` | ISO-8601 | |
 
 ### 8.8 Testes de referência (criação de tarefa com/sem funcionalidade)
@@ -975,5 +1060,70 @@ Funcionalidades no diálogo *Nova tarefa* do Mapa de agentes):
 | Arquivo | Escopo |
 |---|---|
 | `projects/gerenteagentes/api/__tests__/gerenteagentes.controller.task-create.spec.ts` | Controller repassa `funcionalidadeId` ao serviço quando informado; normaliza ausente/`null` para `null` sem alterar o comportamento. |
-| `projects/gerenteagentes/api/__tests__/gerenteagentes.service.task-create-funcionalidade.spec.ts` | Serviço: vínculo do mesmo projeto gravado em `tarefas.funcionalidade_id` na MESMA transação; inexistente → 404 sem criar; de outro projeto → 400 sem criar; sem `funcionalidadeId` (ausente/`null`) → `funcionalidade_id = NULL` sem consultar a tabela. |
-| `projects/gerenteagentes/screens/__tests__/OperationMapScreen.novaTarefaFuncionalidade.test.tsx` | Diálogo *Nova tarefa* (Mapa de agentes): seleção de projeto carrega as funcionalidades e o POST envia `funcionalidadeId` numérico; trocar o projeto reseta a seleção; envio sem seleção não envia `funcionalidadeId`; erro/403 na carga degrada para lista vazia sem bloquear a criação; `TarefaForm` sem a prop `funcionalidades` não renderiza o campo (comportamento da `NovaTarefaScreen` preservado). |
+
+### 8.9 Desvincular tarefa do bloco
+
+**DELETE /api/gerenteagentes/funcionalidades/:id/tarefas/:taskId/vincular**
+
+(task-p2-1229). Espelho do §8.3 — zera `tarefas.funcionalidade_id` (a tarefa
+**continua existindo**; apenas o vínculo é removido) e atualiza
+`tarefas.updated_at`. Sem body. Sucesso recarrega a lista de funcionalidades na
+tela (a linha da tarefa some do bloco sem reload da página).
+
+**Response 200:** tarefa atualizada (shape completo da tarefa, como no §8.3 —
+`funcionalidadeId` agora `null`).
+
+Erros:
+- Tarefa inexistente → **404** (`Tarefa não encontrada`);
+- Funcionalidade inexistente → **404** (`Funcionalidade não encontrada`);
+- `:id`/`:taskId` não numéricos ou não positivos → **400**;
+- **409** motivo canônico **`vinculo_inexistente`** — a tarefa não está
+  vinculada a esta funcionalidade (`tarefa.funcionalidade_id !== :id`); nada é
+  alterado;
+
+A tela traduz o 409 canônico para mensagem inline no card (o card permanece
+montado).
+
+### 8.10 Excluir funcionalidade
+
+**DELETE /api/gerenteagentes/funcionalidades/:id**
+
+(task-p2-1229). Exclusão **física** da linha de `funcionalidades`. Sem body.
+
+**Ordem de checagem (e o que cada resposta significa):**
+
+| Condição | Resposta | Corpo/efeito |
+|---|---|---|
+| `:id` não numérico ou ≤ 0 | **400** | `id de funcionalidade inválido` |
+| Funcionalidade inexistente | **404** | `Funcionalidade não encontrada` |
+| ≥1 tarefa com `tarefas.funcionalidade_id = :id` | **409** | motivo canônico **`funcionalidade_tem_tarefas`** — **nada é apagado**; desvincule as tarefas antes (via §8.9 ou §8.3) |
+| `ambienteTesteStatus` ∈ (`subindo`, `ativo`) | **409** | motivo canônico **`ambiente_teste_ativo`** — evita vazar compose project/portas órfãos; derrube o ambiente antes |
+| Caso contrário | **200** | DELETE físico da linha |
+
+```json
+// Response 200
+{
+  "id": 1,
+  "slug": "checkout-pago",
+  "nome": "Checkout com Pago",
+  "excluida": true
+}
+```
+
+> **FKs históricas (migrations 0112–0114):** `tarefas`/`bloqueios`/
+> `deploy_requests`/`deploy_batches` têm `ON DELETE SET NULL` sobre
+> `funcionalidade_id` — registros associados sobrevivem à exclusão com
+> `funcionalidade_id = NULL`. Nenhuma migration nova é necessária.
+
+Na tela (Mapa de agentes → painel de funcionalidades), o botão de excluir só
+aparece quando o bloco **não tem nenhuma tarefa vinculada** (`tarefas_vinculadas`
+vazio); a ação passa por diálogo de confirmação e os 409 canônicos viram
+mensagem inline traduzida no card.
+
+### 8.11 Testes de referência — exclusão/desvínculo (task-p2-1229)
+
+| Arquivo | Escopo |
+|---|---|
+| `projects/gerenteagentes/api/__tests__/gerenteagentes.controller.funcionalidades.spec.ts` | Controller expõe `DELETE funcionalidades/:id` e `DELETE funcionalidades/:id/tarefas/:taskId/vincular` repassando params ao serviço. |
+| `projects/gerenteagentes/api/__tests__/gerenteagentes.service.tarefas-vinculadas.spec.ts` | `tarefas_vinculadas` com campo aditivo `codigo` (= `external_id`, null sem código); exclusão física: 404 inexistente, 409 `funcionalidade_tem_tarefas`, 409 `ambiente_teste_ativo`, 200 sem tarefas/ambiente; desvínculo: 404 tarefa/funcionalidade, 409 `vinculo_inexistente`, 200 zerando `funcionalidade_id`. |
+| `projects/gerenteagentes/screens/__tests__/FuncionalidadesPanel.test.tsx` | Casos (u)–(z): botão excluir aparece **apenas** com `tarefas_vinculadas` vazio; exclusão exige confirmação e dispara DELETE §8.10 (card some ao recarregar); 409 `funcionalidade_tem_tarefas`/`ambiente_teste_ativo` viram mensagem inline traduzida; desvínculo por tarefa dispara DELETE §8.9 com código à esquerda (fallback `#<id>` em payload legado). |

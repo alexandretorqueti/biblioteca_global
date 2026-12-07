@@ -15,6 +15,103 @@ export function providerFromModel(model: string | null | undefined): string | nu
 }
 
 /**
+ * Par modelo+provider da cadeia de um projeto (`project_model_selection`).
+ * `provider` vem da coluna dedicada; quando ausente, deriva do prefixo
+ * `org/model` do modelo (mesma regra do claim histórico).
+ */
+export interface ProviderChainPair {
+  model: string
+  provider?: string | null
+  /** true quando o modelo está em cooldown (não despachável neste instante). */
+  inCooldown?: boolean
+}
+
+/**
+ * Resultado da política de cadeia (spec politica-capacidade-provider.md):
+ * - `selected`: par com capacidade global→min(global,provider) encontrado —
+ *   despachar com provider/model efetivos desse par;
+ * - `provider_limit`: existe par derivável e fora de cooldown, mas todos os
+ *   provedores da cadeia estão saturados → espera `provider_limit` (persistida
+ *   no primeiro provedor avaliado);
+ * - `unresolved_provider`: há modelo habilitado fora de cooldown sem provider
+ *   derivável e nenhum par acionável → erro de configuração DURÁVEL: o dispatch
+ *   deve ser rejeitado com bloqueio explícito (regra de ouro: nunca isentar o
+ *   gate com provider NULL quando existe modelo habilitado);
+ * - `defer_chain`: nada a decidir por provider (nenhum par habilitado, ou todos
+ *   em cooldown) → o chamador segue o fluxo existente (cooldown/terminal).
+ */
+export type ProviderChainSelection =
+  | { kind: 'selected'; model: string; provider: string }
+  | { kind: 'provider_limit'; provider: string; limitValue: number | null }
+  | { kind: 'unresolved_provider'; models: string[] }
+  | { kind: 'defer_chain' }
+
+/** Provider efetivo de um par: coluna `provider` ou prefixo `org/model`. */
+export function derivePairProvider(pair: { model?: string | null; provider?: string | null }): string | null {
+  const column = String(pair.provider ?? '').trim()
+  return column || providerFromModel(pair.model ?? null)
+}
+
+/**
+ * Reordena a cadeia do runner para começar pelo par reservado pelo claim
+ * (spec politica-capacidade-provider.md — propagação reserved→runner).
+ * Mantém a ordem relativa restante (fallback de erro em cascata intacto);
+ * sem reserva, reserva fora da cadeia ou já na cabeça → identidade.
+ */
+export function orderChainFromReserved(models: string[], reservedModel?: string | null): string[] {
+  const target = String(reservedModel ?? '').trim()
+  if (!target) return models
+  const idx = models.findIndex(model => String(model).trim() === target)
+  if (idx <= 0) return models
+  const head = models[idx]
+  if (head === undefined) return models
+  return [head, ...models.slice(0, idx), ...models.slice(idx + 1)]
+}
+
+/**
+ * Percorre a cadeia na ordem configurada (`ordem`) e aplica a política
+ * global→min(global,provider)→troca de provider: seleciona o primeiro par
+ * habilitado, fora de cooldown, com provider derivável e com capacidade em
+ * `motor_provider_limits`. A cota é avaliada por par dentro da MESMA
+ * transação do claim (as linhas de `motor_provider_limits` ficam travadas até
+ * o commit, como no gate histórico de um único par).
+ *
+ * Prioridades quando nada despacha: saturação de pares acionáveis →
+ * `provider_limit` (espera recuperável); resto com modelo habilitado fora de
+ * cooldown sem provider derivável → `unresolved_provider` (bloqueio durável);
+ * cadeia só em cooldown ou vazia → `defer_chain` (semântica existente).
+ */
+export async function selectProviderChainPair(
+  connection: PoolConnection,
+  chain: ProviderChainPair[],
+  phase: ProviderPhase,
+): Promise<ProviderChainSelection> {
+  const pairs = chain
+    .map(pair => ({ ...pair, model: String(pair.model ?? '').trim() }))
+    .filter(pair => pair.model)
+  if (pairs.length === 0) return { kind: 'defer_chain' }
+  const dispatchable: Array<{ model: string; provider: string }> = []
+  const unresolved: string[] = []
+  for (const pair of pairs) {
+    const provider = derivePairProvider(pair)
+    if (!provider) {
+      if (!pair.inCooldown) unresolved.push(pair.model)
+      continue
+    }
+    if (!pair.inCooldown) dispatchable.push({ model: pair.model, provider })
+  }
+  let saturatedFirst: { provider: string; limitValue: number | null } | null = null
+  for (const pair of dispatchable) {
+    const decision = await providerCapacityDecision(connection, pair.provider, phase)
+    if (decision.available) return { kind: 'selected', model: pair.model, provider: pair.provider }
+    saturatedFirst ??= { provider: pair.provider, limitValue: decision.limitValue }
+  }
+  if (saturatedFirst) return { kind: 'provider_limit', ...saturatedFirst }
+  if (unresolved.length > 0) return { kind: 'unresolved_provider', models: unresolved }
+  return { kind: 'defer_chain' }
+}
+
+/**
  * Verifica a cota do provider dentro da transação de reserva.
  * O chamador deve bloquear motor_configuracoes antes desta função; aqui a
  * linha de motor_provider_limits é sempre bloqueada antes das contagens.

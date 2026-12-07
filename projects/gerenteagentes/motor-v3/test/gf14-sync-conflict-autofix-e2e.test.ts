@@ -81,8 +81,9 @@ const BATCH = 'batch-gf14-e2e'
 
 // ---------------------------------------------------------------------------
 // DDL scratch — fiél às colunas usadas pelo fluxo (padrão do projeto: FKs
-// omitidas; `tarefas.status`/`funcionalidade_id` presentes como na base real
-// pós-0112). Catálogo e `motor_configuracoes` espelham `feature-catalog-gf13`.
+// omitidas; `funcionalidade_id` presente como na base real pós-0112; `tarefas`
+// SEM coluna `status` física — o status é derivado, schema fiel ao projeto_640).
+// Catálogo e `motor_configuracoes` espelham `feature-catalog-gf13`.
 // ---------------------------------------------------------------------------
 
 const SCRATCH_DDL: readonly string[] = [
@@ -100,7 +101,6 @@ const SCRATCH_DDL: readonly string[] = [
     \`descricao\` text,
     \`external_id\` varchar(64) DEFAULT NULL,
     \`tipo\` enum('desenvolvimento','automacao','verificacao') NOT NULL DEFAULT 'desenvolvimento',
-    \`status\` varchar(30) DEFAULT NULL,
     \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
     \`paused_at\` datetime(6) DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -395,9 +395,9 @@ async function resetAndSeed(options: SeedOptions = {}): Promise<void> {
   const fnSlug = options.fnProjectSlug ?? PROJ_SLUG
   await pool!.query(`INSERT INTO projetos_captados (id, slug) VALUES (?, ?)`, [PROJ_ID, PROJ_SLUG])
   await pool!.query(
-    `INSERT INTO tarefas (id, external_id, projeto_id, titulo, tipo, status)
-     VALUES (101,'gf14-a',?, 'Tarefa A do lote','desenvolvimento','running'),
-            (102,'gf14-b',?, 'Tarefa B do lote','desenvolvimento','running')`,
+    `INSERT INTO tarefas (id, external_id, projeto_id, titulo, tipo)
+     VALUES (101,'gf14-a',?, 'Tarefa A do lote','desenvolvimento'),
+            (102,'gf14-b',?, 'Tarefa B do lote','desenvolvimento')`,
     [PROJ_ID, PROJ_ID],
   )
   await pool!.query(

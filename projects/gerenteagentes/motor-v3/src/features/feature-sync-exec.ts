@@ -262,7 +262,10 @@ async function resolveFeatureStartPoint(
   let origin: string | null = null
   try {
     await runGit(['fetch', '--quiet', remote, branchRef], repoPath)
-    origin = asSha(await runGit(['rev-parse', '--verify', 'FETCH_HEAD'], repoPath).catch(() => ''))
+    // Ref rastreada por-branch (mesmo padrão de resolveBaseHead): FETCH_HEAD é
+    // global do repositório e um fetch concorrente de outra branch o sobrescreve
+    // entre o fetch e o rev-parse (incidente 0e989d68, 2026-12-07).
+    origin = asSha(await runGit(['rev-parse', '--verify', `${remote}/${branchRef}`], repoPath).catch(() => ''))
   } catch (error) {
     logger.warn(JSON.stringify({
       event: 'feature_sync_feat_fetch_skipped', branchRef,
