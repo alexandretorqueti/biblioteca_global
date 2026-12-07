@@ -303,7 +303,7 @@ Critérios do fatiamento (melhoria sobre a ideia original):
 | T3 | Grounding check (V2) | `review/citationCheck.ts` + testes | Citação válida/inválida/arquivo fora/normalização/sem-código (relatório) |
 | T4 | Cobertura + esforço (V3, V4) | `review/structuralChecks.ts` + testes | Contagem de critérios; flag de esforço por tabela de limiares |
 | T5 | Resolver de rodada (V6) | `review/resolveReviewRound.ts` + testes | Desempate, teto 2, 1 modelo só, 2ª indisponível, rebaixamentos |
-| T6 | `SubtaskReviewRunner` | Sessão Console + cadeia ANALYST (mesma query do start.ts) + retry 3×/modelo + prompt builder (régua V5 + critérios + PONTOS_DE_INCERTEZA) | Testes com `consoleApi` stub: cadeia esgotada→unavailable; cooldown respeitado |
+| T6 ✅ | `SubtaskReviewRunner` | Sessão Console + cadeia ANALYST (mesma query do start.ts) + retry 3×/modelo + prompt builder (régua V5 + critérios + PONTOS_DE_INCERTEZA) | Testes com `consoleApi` stub: cadeia esgotada→unavailable; cooldown respeitado |
 | T7 | Loop no `WorkerLauncher` | Parâmetro `runAnalystReview`, bloco entre gate e sucesso, texto "corrija ou justifique" no `CORREÇÃO OBRIGATÓRIA` | Teste do loop: reprovação→correctiveContext→nova tentativa; aprovação→sucesso; unavailable→fail-open |
 | T8 | Wiring no `SubtaskExecutionConsumer` + auditoria | Callback (independente de `noCode`, D3), chat/feed/operationLogger, flags | Smoke: subtarefa com e sem código passa pela revisão; registros nos 3 destinos |
 | T9 | Catálogo (eventos/reações §6) | Seed migration + flagResolver por ponto | Eventos classificam e disparam as ações esperadas em teste de integração do catálogo |
@@ -316,6 +316,25 @@ T7 ← T8; T9 independente (pode entrar cedo); T10 ← T1; T11 ← T10; T12 ← 
 
 Ordem sugerida: **T1 → T2/T3/T4 (paralelas, modelos locais ok — puras) → T5 → T6 → T9 →
 T7 → T8 → T12 → T10 → T11**.
+
+### Status de implementação (registro vivo)
+
+- **T6 ✅ implementada (2026-12-07, tarefa 1211)** — módulo
+  `motor-v3/src/review/SubtaskReviewRunner.ts`: sessão revisora no Console com a
+  cadeia ANALYST do projeto (mesma query do `start.ts`, cooldown excluído e
+  registrado no padrão `start.ts`), **orçamento de tentativas
+  `MOTOR_REVIEW_ATTEMPTS_PER_MODEL` = 3 por modelo (D1)**, 2ª opinião gated por
+  `MOTOR_REVIEW_SECOND_OPINION_ENABLED` (T5), registro da rodada em
+  `motor_subtask_reviews` + `motor_agent_sessions` com close_reason
+  `review_approved | review_rejected | review_unavailable` e eventos §6
+  best-effort. Gate global exposto por `isSubtaskReviewEnabled(db)` em
+  `src/review/reviewFlags.ts` (`MOTOR_SUBTASK_REVIEW_ENABLED`, padrão H1–H5 via
+  `createGovernanceFlagResolver`: flag habilitada = `true`; ausência, valor
+  ilegível ou erro de leitura = `false`, fail-safe). **Deploy isolado inerte:**
+  nenhum call-site de produção fora de `src/review/` — o wiring liga o gate nas
+  tarefas T7/T8. Integração das 4 rotas canônicas (aprovado direto, reprovado,
+  unavailable por cadeia esgotada, aprovado após 2ª opinião divergente) em
+  `test/review-runner-integration.test.ts`.
 
 ## 8. Riscos e mitigação
 
