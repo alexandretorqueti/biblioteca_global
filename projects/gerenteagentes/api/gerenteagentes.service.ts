@@ -1939,12 +1939,20 @@ export class GerenteAgentesService {
 
   /**
    * Relatório Médias Modelos (tarefa 1100; duração via sessões + agregação
-   * canônica reescritas na tarefa 1885, subtarefa 2, 2026-12-06): estatísticas
-   * de duração por modelo a partir de subtarefas 'verified' (qualquer status
-   * de timestamps — o gate de duracao_segundos/iniciada_em foi removido porque
-   * o motor parou de gravar subtarefas.iniciada_em em ~2026-10-05 e
-   * duracao_segundos nunca foi gravado), associadas à sessão de desenvolvimento
-   * que as concluiu.
+   * canônica reescritas na tarefa 1885, subtarefa 2, 2026-12-06; janela
+   * temporal de 2 meses na subtarefa 1920, 2026-12-07): estatísticas de
+   * duração por modelo a partir de subtarefas 'verified' concluídas no
+   * período, associadas à sessão de desenvolvimento que as concluiu.
+   *
+   * Janela de seleção ('concluída no período'): o WHERE exige
+   * COALESCE(st.finalizada_em, s.closed_at) >= DATE_SUB(NOW(), INTERVAL 2
+   * MONTH) — consideram-se APENAS subtarefas concluídas nos últimos 2 meses
+   * (calendário), usando o momento de conclusão: finalizada_em da subtarefa e,
+   * quando NULL, o closed_at da sessão de desenvolvimento. NOW() é o relógio
+   * do próprio MySQL. Atenção: isto NÃO é gate de timestamps como FONTE de
+   * duração — o gate de duracao_segundos/iniciada_em continua removido (o
+   * motor parou de gravar subtarefas.iniciada_em em ~2026-10-05 e
+   * duracao_segundos nunca foi gravado), e eles seguem apenas como fallback.
    *
    * Fontes de duração (em ordem de prioridade):
    *   1. PRIMÁRIA: `closed_at - opened_at` da sessão de desenvolvimento
@@ -1986,6 +1994,7 @@ export class GerenteAgentesService {
         JOIN motor_agent_sessions s
           ON s.subtarefa_id = st.id AND s.purpose = 'development'
        WHERE st.status = 'verified'
+         AND COALESCE(st.finalizada_em, s.closed_at) >= DATE_SUB(NOW(), INTERVAL 2 MONTH)
        ORDER BY s.subtarefa_id, s.closed_at DESC, s.id DESC
     `);
     const rows = resultado as unknown as Array<{
