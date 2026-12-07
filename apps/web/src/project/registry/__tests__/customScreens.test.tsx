@@ -80,6 +80,7 @@ describe("registry de telas custom", () => {
       "gerenteagentes-test-history",
       "gerenteagentes-monitor-solucoes",
       "gerenteagentes-relatorios-modelos",
+      "gerenteagentes-calibracao-modelos",
       "gerenteagentes-configuracoes",
       "gestao-de-tarefas-global-dashboard",
       "gestao-de-tarefas-global-visoes",
