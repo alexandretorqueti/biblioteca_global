@@ -124,11 +124,35 @@ describe("listarMediasModelos — SQL do relatório (regressão tarefa 1182)", (
     expect(s).toMatch(/st\.status\s*=\s*'verified'/i);
   });
 
-  it("task-p2-1885/2: WHERE exige apenas st.status='verified' — sem gate de timestamps", async () => {
+  it("task-1920/1: WHERE aplica a janela de 2 meses sobre COALESCE(finalizada_em, closed_at)", async () => {
+    // Regressão da janela temporal (subtarefa 1920): a média deve considerar
+    // APENAS subtarefas concluídas nos últimos 2 meses. A filtragem é feita no
+    // SQL — verified antiga fica fora e recente entra — então o texto da query
+    // é a evidência: predicado temporal junto de status='verified' e do JOIN
+    // purpose='development', com NOW() do próprio MySQL como relógio.
+    const { service, execute } = novoServicoComExecute([]);
+
+    await service.listarMediasModelos({} as never);
+
+    const s = textoDaQuery(execute.mock.calls[0]?.[0]).replace(/\s+/g, " ");
+    expect(s).toMatch(/COALESCE\(\s*st\.finalizada_em\s*,\s*s\.closed_at\s*\)\s*>=\s*DATE_SUB\(\s*NOW\(\)\s*,\s*INTERVAL\s+2\s+MONTH\s*\)/i);
+    // O predicado vive no WHERE, entre o gate de status e o ORDER BY.
+    const where = /WHERE([\s\S]*?)ORDER\s+BY/i.exec(s);
+    expect(where?.[1]).toMatch(/st\.status\s*=\s*'verified'/i);
+    expect(where?.[1]).toMatch(/DATE_SUB\(\s*NOW\(\)\s*,\s*INTERVAL\s+2\s+MONTH\s*\)/i);
+    // Demais invariantes do recorte preservados.
+    expect(s).toMatch(/s\.purpose\s*=\s*'development'/i);
+    expect(s).toMatch(/FROM\s+subtarefas\s+st\s+JOIN\s+motor_agent_sessions\s+s/i);
+  });
+
+  it("task-p2-1885/2 (janela 1920): WHERE tem gate temporal de seleção, mas segue sem gate de timestamps como fonte de duração", async () => {
     // Desde ~2026-10-05 o motor parou de gravar subtarefas.iniciada_em e
-    // duracao_segundos nunca foi gravado; o gate antigo excluía 681/950
-    // subtarefas verified do relatório. A duração primária vem da sessão
-    // (s.opened_at/s.closed_at), então o gate de timestamps foi removido.
+    // duracao_segundos nunca foi gravado; o gate antigo de timestamps como
+    // FONTE de duração foi removido (duracao_segundos/iniciada_em seguem só
+    // como fallback). A janela de 2 meses (subtarefa 1920) é outra coisa: um
+    // gate de SELEÇÃO pelo momento de conclusão — COALESCE(finalizada_em,
+    // s.closed_at) >= DATE_SUB(NOW(), INTERVAL 2 MONTH) — que não exige
+    // presença de duracao_segundos/iniciada_em na linha.
     const { service, execute } = novoServicoComExecute([]);
 
     await service.listarMediasModelos({} as never);
@@ -137,6 +161,8 @@ describe("listarMediasModelos — SQL do relatório (regressão tarefa 1182)", (
     expect(s).not.toMatch(/duracao_segundos\s+IS\s+NOT\s+NULL/i);
     expect(s).not.toMatch(/iniciada_em\s+IS\s+NOT\s+NULL/i);
     expect(s).toMatch(/WHERE\s+st\.status\s*=\s*'verified'/i);
+    // Janela de seleção presente (1920) — sem transformar em gate de timestamps.
+    expect(s).toMatch(/COALESCE\(\s*st\.finalizada_em\s*,\s*s\.closed_at\s*\)\s*>=\s*DATE_SUB\(\s*NOW\(\)\s*,\s*INTERVAL\s+2\s+MONTH\s*\)/i);
     // Duração primária exige opened_at na query.
     expect(s).toMatch(/s\.opened_at\s+AS\s+sessaoAbertaEm/i);
     // Fallback secundário preservado.
