@@ -324,6 +324,14 @@ Mecânica real de `feat/<slug> → base` `--no-ff` + gate do conjunto + blue-gre
   `FuncionalidadesPanel.tsx` — os dados já estão expostos pela API
   (`bloqueios_ativos`/`bloqueios_funcionalidade_ativos`); falta apenas a renderização.
 
+> **Mapa de agentes (tarefa 1221, 07/12):** tarefas **concluídas** cuja funcionalidade
+> ainda está `em_andamento` (aguardando deploy do bloco) deixam de aparecer no quadro
+> **Concluídas** e ganham um **quadro dinâmico com o nome da funcionalidade** entre
+> Concluídas e Deployadas no fluxo do Mapa (`screens/TaskFlowMap.tsx` /
+> `screens/OperationMapCanvas.tsx`). O quadro some quando a func vira `concluida` ou
+> quando as tarefas do bloco ficam `deployed`. Comportamento e contratos detalhados em
+> `docs/UI-PAINEL-FUNCIONALIDADES.md` § 8.
+
 ## 6. Integrações com o que já está desenhado
 
 - **Revisão do analista** (`REVISAO-ANALISTA-SUBTAREFAS.md`): sem mudança — a
