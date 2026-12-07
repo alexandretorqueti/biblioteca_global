@@ -26,6 +26,8 @@ import {
   textoReutilizacaoTarefa,
   normalizarTituloTarefa,
   PROMPT_RETRY_CONTRATO_TAREFA,
+  tituloFallbackTarefa,
+  SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE,
   type ContratoTarefaHelpDesk,
 } from "./helpdesk-tarefa-contrato"
 import { ehSolicitacaoAlteracao } from "./helpdesk-intencao-alteracao"
@@ -379,14 +381,41 @@ export class HelpDeskService implements OnModuleInit {
     // — nunca em silêncio — e o usuário não perde o texto. A falha também
     // gera um evento consultável (helpdesk.tarefa_draft_falhou, subtarefa 3)
     // — hoje a perda da solicitação só aparece no log do container.
+    //
+    // Fallback sem perda (subtarefa 4 — task helpdesk-contrato-garantias):
+    // persistindo sem contrato válido do agente (parser tolerante + retry
+    // corretivo não recuperaram nada — incluindo o caso token-presente,
+    // onde o retry não se aplica), a solicitação NUNCA pode se perder: se o
+    // detector classifica a pergunta como solicitação de alteração, a tarefa
+    // draft é criada pelo MESMO caminho canônico (criarTarefaDraft →
+    // gerenteAgentes.criarTarefa) com titulo = primeira frase da pergunta
+    // (`tituloFallbackTarefa`), descricao = texto visível + transcrição da
+    // pergunta original, ator `helpdesk:<projetoId>` e confirmação sufixada
+    // com "(registrada automaticamente)". A guarda anti-duplicidade
+    // (`localizarTarefaDraftExistente`) roda dentro de `criarTarefaDraft`
+    // e cobre o fallback. Resposta reprocessada (turno anterior) NÃO cria:
+    // a âncora não é a pergunta daquela resposta. Detector negativo (consulta
+    // pura) → comportamento atual, nenhuma tarefa. Falha na criação → mesmo
+    // comportamento 1177 (aviso + evento tarefa_draft_falhou).
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
     let falhaTarefaDraft = false
-    if (contratoEfetivo) {
-      const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contratoEfetivo.titulo, contratoEfetivo.descricao)
+    const usaFallbackSemPerda = !contratoEfetivo && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)
+    if (contratoEfetivo || usaFallbackSemPerda) {
+      const resultado = contratoEfetivo
+        ? await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contratoEfetivo.titulo, contratoEfetivo.descricao)
+        : await this.criarTarefaDraft(
+            sessao.projetoId,
+            textoVisivel,
+            tituloFallbackTarefa(perguntaAncora, textoVisivel),
+            perguntaAncora,
+            SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE,
+          )
       if ("motivoFalha" in resultado) {
         falhaTarefaDraft = true
-        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
+        this.logger.warn(contratoEfetivo
+          ? `Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`
+          : `Fallback sem perda não conseguiu criar a tarefa draft; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
         this.publicarFalhaTarefaDraft(sessao, input.sessaoId, resultado.motivoFalha)
       } else {
         tarefa = resultado.tarefa
@@ -1013,6 +1042,7 @@ export class HelpDeskService implements OnModuleInit {
     textoVisivel: string,
     titulo: string,
     descricao: string,
+    sufixoConfirmacao?: string,
   ): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string } | { motivoFalha: string }> {
     try {
       const projetoCaptado = await this.obterProjetoCaptado(projetoId)
@@ -1056,7 +1086,10 @@ export class HelpDeskService implements OnModuleInit {
       this.logger.log(`Tarefa draft criada no projeto ${projetoId}: "${titulo.substring(0, 80)}..."`)
       return {
         tarefa: { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
-        textoConfirmacao: textoConfirmacaoTarefa({ id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" }),
+        textoConfirmacao: textoConfirmacaoTarefa(
+          { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
+          sufixoConfirmacao,
+        ),
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)

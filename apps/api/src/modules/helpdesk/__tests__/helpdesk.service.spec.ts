@@ -709,15 +709,21 @@ describe("HelpDeskService — retry corretivo do contrato (subtarefa 3)", () => 
     expect(insercoes[0]?.text).toBe(resultado.resposta)
   })
 
-  it("NÃO retry quando o token está presente (mesmo com JSON inválido)", async () => {
+  it("NÃO retry quando o token está presente (mesmo com JSON inválido) — mas o fallback sem perda cria a draft", async () => {
     const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
       respostaBruta: 'Vou encaminhar.\ncriar_tarefa {"titulo":"quebrado"',
     })
     const resultado = await persistir()
     expect(resultado.ok).toBe(true)
     expect(sendWithChain).not.toHaveBeenCalled()
-    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    // Subtarefa 4: token irrecuperável em solicitação de alteração → o retry
+    // não se aplica, mas o fallback cria a draft pelo caminho canônico com o
+    // título da solicitação (nunca do JSON quebrado) e sufixo explícito.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
+    expect(args[1].titulo).toBe(PERGUNTA_ALTERACAO)
     expect(insercoes[0]?.text).toContain("Vou encaminhar.")
+    expect(insercoes[0]?.text).toContain("(registrada automaticamente)")
   })
 
   it("NÃO retry em consulta pura sem token (intenção de alteração ausente)", async () => {
@@ -741,48 +747,66 @@ describe("HelpDeskService — retry corretivo do contrato (subtarefa 3)", () => 
     expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
   })
 
-  it("retry !ok → segue sem contrato, exatamente 1 chamada, sem eco persistido e sem tarefa", async () => {
+  it("retry !ok → segue sem contrato, exatamente 1 chamada, sem eco persistido; fallback sem perda cria a draft", async () => {
     const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
       sendResult: { ok: false, retryable: false },
     })
     const resultado = await persistir()
     expect(resultado.ok).toBe(true)
     expect(sendWithChain).toHaveBeenCalledTimes(1)
-    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    // Subtarefa 4: retry esgotado + detector positivo → nenhuma solicitação
+    // perdida — a draft sai do caminho canônico com título da pergunta.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
+    expect(args[1].titulo).toBe(PERGUNTA_ALTERACAO)
+    expect(args[1].ator).toBe("helpdesk:2")
     expect(insercoes).toHaveLength(1)
-    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+    // Texto persistido: a resposta ORIGINAL + confirmação sufixada — nunca o eco.
+    expect(insercoes[0]?.text).toContain(RESPOSTA_SEM_CONTRATO)
+    expect(insercoes[0]?.text).toContain("(registrada automaticamente)")
+    expect(resultado.tarefa).toEqual({ id: 88, externalId: "task-p3-88", status: "draft" })
   })
 
-  it("retry processing (sem resposta textual no tempo do bridge) → segue sem contrato, sem eco", async () => {
+  it("retry processing (sem resposta textual no tempo do bridge) → segue sem contrato, sem eco; fallback cria a draft", async () => {
     const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
       sendResult: { ok: true, processing: true, runId: "run-p" },
     })
     const resultado = await persistir()
     expect(resultado.ok).toBe(true)
     expect(sendWithChain).toHaveBeenCalledTimes(1)
-    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
-    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+    // Subtarefa 4: retry sem resposta útil → fallback sem perda assume.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    expect(insercoes[0]?.text).toContain(RESPOSTA_SEM_CONTRATO)
+    expect(insercoes[0]?.text).toContain("(registrada automaticamente)")
   })
 
-  it("eco do retry sem contrato válido → NÃO re-dispara retry (exatamente 1 chamada) e não cria tarefa", async () => {
+  it("eco do retry sem contrato válido → NÃO re-dispara retry (exatamente 1 chamada); fallback cria a draft", async () => {
     const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
       sendResult: { ok: true, runId: "retry-1", responseText: "Desculpe, não entendi o pedido." },
     })
     const resultado = await persistir()
     expect(resultado.ok).toBe(true)
     expect(sendWithChain).toHaveBeenCalledTimes(1)
-    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
-    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+    // Subtarefa 4: eco inútil → sem recursão no retry, mas o fallback cria.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    expect(insercoes[0]?.text).toContain(RESPOSTA_SEM_CONTRATO)
+    expect(insercoes[0]?.text).not.toContain("Desculpe, não entendi")
+    expect(insercoes[0]?.text).toContain("(registrada automaticamente)")
   })
 
-  it("eco do retry com token apenas inválido → sem contrato aproveitado, sem recursão", async () => {
+  it("eco do retry com token apenas inválido → sem contrato aproveitado, sem recursão; fallback usa a solicitação", async () => {
     const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
       sendResult: { ok: true, runId: "retry-1", responseText: 'criar_tarefa {"titulo":' },
     })
     const resultado = await persistir()
     expect(resultado.ok).toBe(true)
     expect(sendWithChain).toHaveBeenCalledTimes(1)
-    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
-    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+    // Subtarefa 4: o JSON quebrado do eco NÃO é aproveitado; a draft vem do
+    // fallback com o título da solicitação original do usuário.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
+    expect(args[1].titulo).toBe(PERGUNTA_ALTERACAO)
+    expect(insercoes[0]?.text).toContain(RESPOSTA_SEM_CONTRATO)
+    expect(insercoes[0]?.text).toContain("(registrada automaticamente)")
   })
 })

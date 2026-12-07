@@ -323,9 +323,63 @@ export function extrairContratoTarefa(texto: string): ResultadoExtracao {
 /**
  * Confirmação exibida ao usuário quando a tarefa draft foi criada a partir do
  * bloco de contrato (mesma forma usada por `confirmarTarefa`).
+ *
+ * Assinatura aditiva (subtarefa 4 — task helpdesk-contrato-garantias): o
+ * `sufixo` opcional permite explicitar ao usuário a origem do registro (ex.:
+ * `SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE` no fallback sem perda). Sem
+ * sufixo, o texto retornado é exatamente o canônico anterior — chamadas
+ * existentes inalteradas.
  */
-export function textoConfirmacaoTarefa(tarefa: { id: number; externalId: string; status: string }): string {
-  return `Solicitação registrada como tarefa draft ${tarefa.externalId} (id ${tarefa.id}). Estado atual: ${tarefa.status}.`
+export function textoConfirmacaoTarefa(
+  tarefa: { id: number; externalId: string; status: string },
+  sufixo?: string,
+): string {
+  const base = `Solicitação registrada como tarefa draft ${tarefa.externalId} (id ${tarefa.id}). Estado atual: ${tarefa.status}.`
+  const extra = (typeof sufixo === "string" ? sufixo : "").trim()
+  return extra ? `${base} ${extra}` : base
+}
+
+/**
+ * Sufixo de confirmação usado pelo fallback sem perda (subtarefa 4): a tarefa
+ * draft foi criada pelo sistema a partir da solicitação do usuário, sem
+ * contrato `criar_tarefa` emitido pelo agente. Diferencia visualmente o
+ * registro automático do registro originado do contrato do agente.
+ */
+export const SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE = "(registrada automaticamente)"
+
+/**
+ * Título do fallback sem perda (subtarefa 4): a PRIMEIRA FRASE da solicitação
+ * do usuário (`pergunta`), cortada em `.`, `!`, `?` ou nova linha, com espaços
+ * colapsados e teto de 100 characters. O teto é aplicado por code point
+ * (nunca parte um par substituto — sem mojibake; a gravação já é utf8mb4 pelo
+ * service). Pergunta vazia → primeiros 100 chars do `textoVisivel` (colapsados
+ * e com o mesmo teto seguro — a solicitação nunca fica sem título).
+ */
+function limitar100CodePoints(texto: string): string {
+  let titulo = ""
+  for (const codePoint of texto) {
+    if ((titulo + codePoint).length > 100) break
+    titulo += codePoint
+  }
+  return titulo.trim()
+}
+
+export function tituloFallbackTarefa(pergunta: string, textoVisivel: string): string {
+  const origemPergunta = (typeof pergunta === "string" ? pergunta : "").trim()
+  const origemVisivel = (typeof textoVisivel === "string" ? textoVisivel : "").trim()
+  const origem = origemPergunta || origemVisivel
+  if (!origem) return ""
+  if (!origemPergunta) {
+    // Pergunta vazia: primeiros 100 chars do texto visível (sem corte de
+    // frase — é transcrição direta do que o usuário verá).
+    return limitar100CodePoints(origem.replace(/\s+/g, " ").trim())
+  }
+  // Corte na primeira fronteira de frase: nova linha, `!`, `?` ou `.` seguido
+  // de espaço/fim (pontos internos a palavras, como "www.exemplo.br", não
+  // cortam; ".com " no fim de domínio seguido de espaço é ambígua e corta —
+  // aceitável: o título é heurístico e a descrição carrega o texto integral).
+  const primeiraFrase = origemPergunta.split(/[\n!?]|\.(?=\s|$)/)[0]?.trim() || origemPergunta
+  return limitar100CodePoints(primeiraFrase.replace(/\s+/g, " ").trim())
 }
 
 /**

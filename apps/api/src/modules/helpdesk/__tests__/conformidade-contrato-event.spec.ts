@@ -151,7 +151,11 @@ describe("HelpDeskService — evento helpdesk.conformidade_contrato (subtarefa 2
     const resultado = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
 
     expect(resultado.ok).toBe(true)
-    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    // Subtarefa 4 (fallback sem perda): sem contrato recuperável em
+    // solicitação de alteração, a draft é criada pelo fallback pelo caminho
+    // canônico — o evento de conformidade continua medindo o contrato
+    // EMITIDO pelo agente (independente da recuperação pelo sistema).
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
     const eventos = eventosConformidade(publicarHelpDesk)
     expect(eventos).toHaveLength(1)
     expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("contrato_tenant_rejeitado")
@@ -168,7 +172,9 @@ describe("HelpDeskService — evento helpdesk.conformidade_contrato (subtarefa 2
     const resultado = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
 
     expect(resultado.ok).toBe(true)
-    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    // Subtarefa 4 (fallback sem perda): retry esgotado + detector positivo →
+    // a draft é criada pelo fallback; a métrica do contrato do agente não muda.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
     const eventos = eventosConformidade(publicarHelpDesk)
     expect(eventos).toHaveLength(1)
     expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("contrato_ausente_intencao_alteracao")
