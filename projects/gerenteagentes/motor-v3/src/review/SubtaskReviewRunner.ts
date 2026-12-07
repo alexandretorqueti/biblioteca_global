@@ -11,13 +11,30 @@
 // start.ts (UPDATE com fallback INSERT). Cadeia inteira esgotada ou vazia →
 // resultado explícito `unavailable` — NUNCA aprovação silenciosa.
 //
-// Sem call-site de produção nesta subtarefa: a orquestração da rodada
-// (resolveReviewRound/2ª opinião, T5) e a persistência são ligadas por
-// subtarefas subsequentes atrás de flag.
+// ST3 (subtarefa 3) adiciona `runReviewRound`: 1ª opinião + checks V2/V3/V4 +
+// `resolveReviewRound` (T5, única política de desempate/limiar) + 2ª opinião
+// gated por flag `MOTOR_REVIEW_SECOND_OPINION_ENABLED` (flagResolver injetável)
+// + enforcement do protocolo <70 (UM lembrete na mesma sessão; persistindo a
+// ausência, warning `justificativa_ausente` — registra, nunca bloqueia).
+//
+// Sem call-site de produção nesta subtarefa: a persistência (`motor_subtask_reviews`,
+// close_reasons da sessão) é ligada por subtarefas subsequentes atrás de flag.
 // ---------------------------------------------------------------------------
 
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 import { normalizeModelName } from '../shared/modelNameNormalizer.js'
+import { checkReviewCitations, parseReviewDiff } from './citationCheck.js'
+import {
+  REVIEW_ROUND_DEFAULT_THRESHOLD,
+  REVIEW_ROUND_PENALTIES,
+  resolveReviewRound,
+  type ReviewOpinion,
+  type ReviewRoundChainModel,
+  type ReviewRoundResolution,
+  type ReviewSecondOpinionRequest,
+} from './resolveReviewRound.js'
+import { buildSecondOpinionPrompt, type ReviewMaterialKind, type ReviewSecondOpinionPromptContext } from './reviewPrompt.js'
+import { checkCriterionCoverage, checkEffortSize, type ReviewEffortMaterial } from './structuralChecks.js'
 import { parseReviewVerdict, type ParsedVerdict, type ReviewVerdict } from './verdictParser.js'
 
 // ---------------------------------------------------------------------------
@@ -66,6 +83,12 @@ export interface CollectOpinionInput {
   round: number
   /** Prompt já montado pelo caller (ST1: `buildReviewPrompt` / T5: 2ª opinião). */
   prompt: string
+  /**
+   * ST3: restringe a coleta a um único modelo (comparação normalizada).
+   * Usado pela 2ª opinião (`next_model` da resolução V6). Modelo fora da
+   * cadeia ativa (ex.: entrou em cooldown) → `unavailable` explícito.
+   */
+  restrictToModel?: string
 }
 
 /** Resultado da coleta de uma opinião — `available:false` ⇔ `verdict:'unavailable'`. */
@@ -86,6 +109,13 @@ export interface ReviewOpinionOutcome {
   modelsTried: string[]
   /** Mensagem do último erro encontrado (quando indisponível por infraestrutura). */
   error?: string
+  /**
+   * Sessão que produziu a resposta válida (lembrete de protocolo <70 na MESMA
+   * sessão — ST3); `null` quando a cadeia não chegou a uma opinião.
+   */
+  session?: ReviewConsoleSession | null
+  /** Cadeia ANALYST bruta lida do banco (ordem da query; base do `chain` V6). */
+  chain?: string[]
 }
 
 export interface SubtaskReviewRunnerConfig {
@@ -95,6 +125,59 @@ export interface SubtaskReviewRunnerConfig {
   timeoutMs?: number
   /** Intervalo do polling de status; default 3 s. */
   pollIntervalMs?: number
+  /**
+   * ST3: resolver da flag `MOTOR_REVIEW_SECOND_OPINION_ENABLED` (padrão dos
+   * pontos H1–H5: `(key) => boolean | Promise<boolean>`; erro = desligado).
+   * Ausente → leitura em `motor_configuracoes` via `db` (mesma semântica de
+   * `createGovernanceFlagResolver`: ausência/valor inválido/erro = false).
+   */
+  flagResolver?: (key: string) => boolean | Promise<boolean>
+  /** ST3: relógio injetável para a duração V4 (default `Date.now`). */
+  now?: () => number
+}
+
+// ---------------------------------------------------------------------------
+// Contratos da rodada (ST3)
+// ---------------------------------------------------------------------------
+
+/** Entrada de `runReviewRound` — orquestra uma rodada de revisão completa (V6). */
+export interface RunReviewRoundInput {
+  /** Slug do projeto (cadeia ANALYST). */
+  projectSlug: string
+  /** `agent_id` do analista do projeto (sessões aparecem no Mapa). */
+  agentId: string
+  /** Subtarefa revisada. */
+  subtaskId: string | number
+  /** Rodada (1, 2, ... do loop corretivo). */
+  round: number
+  /** Prompt da 1ª opinião (montado pelo caller com `buildReviewPrompt`, ST1). */
+  prompt: string
+  /** Critérios de aceite da subtarefa (V3 + prompt da 2ª opinião). */
+  criterios: readonly string[]
+  /** Material revisado bruto: diff unificado ou relatório do DEV (D3). */
+  material: string
+  /** Natureza do material (default `'diff'`); define evidência V2 e tamanho V4. */
+  materialKind?: ReviewMaterialKind
+  /** PONTOS_DE_INCERTEZA do DEV (D8) — repassados ao resolvedor e ao prompt da 2ª. */
+  pontosDeIncerteza?: readonly string[]
+  /** Limiar de confiança efetiva; default `MOTOR_SUBTASK_REVIEW_MIN_CONFIDENCE` ou 60. */
+  threshold?: number
+}
+
+/** Saída de `runReviewRound` — a resolução V6 é a política; o runner só coleta. */
+export interface ReviewRoundOutcome {
+  /** Resolução final de `resolveReviewRound` (única política de desempate/limiar). */
+  resolution: ReviewRoundResolution
+  /** 1ª opinião coletada (mesmo quando indisponível — `verdict:'unavailable'`). */
+  firstOpinion: ReviewOpinionOutcome
+  /** 2ª opinião quando coletada com sucesso; `null` caso contrário. */
+  secondOpinion: ReviewOpinionOutcome | null
+  /** Warnings do runner (ex.: `justificativa_ausente`) — não duplicam os do T5. */
+  runnerWarnings: string[]
+  /** `resolution.warnings` + `runnerWarnings` (conveniência para auditoria/alerta). */
+  warnings: string[]
+  /** Total de lembretes de protocolo <70 enviados (teto: 1 por opinião coletada). */
+  remindersSent: number
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +189,31 @@ export const REVIEW_MODEL_TIPO = 'ANALYST'
 
 /** Default de tentativas por modelo — mesmo orçamento de erros do motor (D1). */
 export const REVIEW_DEFAULT_ATTEMPTS_PER_MODEL = 3
+
+/** Flag H-style que liga a 2ª opinião (T9/catálogo §6; padrão `review-event-emitter`). */
+export const REVIEW_SECOND_OPINION_FLAG_KEY = 'MOTOR_REVIEW_SECOND_OPINION_ENABLED'
+
+/** Régua V5: abaixo desta confiança declarada o contrato exige JUSTIFICATIVA_DA_CONFIANCA. */
+export const REVIEW_JUSTIFICATION_FLOOR = 70
+
+/** Warning do runner quando a justificativa <70 persiste ausente após o lembrete (D1: registra, nunca bloqueia). */
+export const REVIEW_JUSTIFICATIVA_AUSENTE_WARNING = 'justificativa_ausente'
+
+/** Linha-base do evento de catálogo para confiança <70 sem justificativa (auditável no warning). */
+export const REVIEW_LOW_CONFIDENCE_EVENT_KEY = 'review_low_confidence'
+
+/**
+ * Lembrete de protocolo enviado UMA vez na mesma sessão quando a 1ª resposta
+ * declara confiança < 70 sem JUSTIFICATIVA_DA_CONFIANCA (V5/§4).
+ */
+export const REVIEW_JUSTIFICATIVA_LEMBRETE = [
+  'LEMBRETE DE CONTRATO (V5): sua resposta declarou CONFIANÇA abaixo de 70 sem JUSTIFICATIVA_DA_CONFIANCA.',
+  'Reenvie a resposta COMPLETA no mesmo contrato (mesmos marcadores, mesma ordem), mantendo VEREDITO e os blocos PERGUNTA_POR_CRITERIO, e preencha JUSTIFICATIVA_DA_CONFIANCA explicando a faixa escolhida.',
+  'JUSTIFICATIVA_DA_CONFIANCA é obrigatória quando CONFIANÇA < 70.',
+].join('\n')
+
+/** Valores de flag aceitos como `true` (mesma semântica de `createGovernanceFlagResolver`). */
+const FLAG_TRUE_VALUES: readonly string[] = ['1', 'true', 'on', 'yes', 'sim']
 
 /**
  * Query da cadeia ANALYST — idêntica à montagem do analista em `src/start.ts`
@@ -162,6 +270,8 @@ export class SubtaskReviewRunner {
   private readonly attemptsPerModel: number
   private readonly timeoutMs: number
   private readonly pollIntervalMs: number
+  private readonly flagResolver: ((key: string) => boolean | Promise<boolean>) | null
+  private readonly now: () => number
 
   constructor(consoleApi: ReviewConsoleApi, db: ReviewDb, config: SubtaskReviewRunnerConfig = {}) {
     this.consoleApi = consoleApi
@@ -170,6 +280,8 @@ export class SubtaskReviewRunner {
       ?? positiveInt(process.env.MOTOR_REVIEW_ATTEMPTS_PER_MODEL, REVIEW_DEFAULT_ATTEMPTS_PER_MODEL)
     this.timeoutMs = config.timeoutMs ?? positiveInt(process.env.MOTOR_REVIEW_TIMEOUT_MS, 10 * 60 * 1000)
     this.pollIntervalMs = config.pollIntervalMs ?? positiveInt(process.env.MOTOR_REVIEW_POLL_INTERVAL_MS, 3_000)
+    this.flagResolver = config.flagResolver ?? null
+    this.now = config.now ?? (() => Date.now())
   }
 
   /**
@@ -194,6 +306,21 @@ export class SubtaskReviewRunner {
       return this.unavailableOutcome([], 0, new Error('Cadeia ANALYST vazia ou integralmente em cooldown'))
     }
 
+    // ST3: 2ª opinião pinada em um modelo — restrição comparada pela forma
+    // canônica do projeto (o resolvedor V6 recebe entradas normalizadas).
+    const fullChain = models
+    if (input.restrictToModel) {
+      const target = normalizeModelName(input.restrictToModel)
+      models = models.filter(model => normalizeModelName(model) === target)
+      if (models.length === 0) {
+        return this.unavailableOutcome(
+          [],
+          0,
+          new Error(`Modelo restringido fora da cadeia ANALYST ativa (cooldown/removido?): ${input.restrictToModel}`),
+        )
+      }
+    }
+
     const modelsTried: string[] = []
     let attemptsMade = 0
     let lastError: Error | undefined
@@ -204,7 +331,7 @@ export class SubtaskReviewRunner {
       for (let attempt = 1; attempt <= this.attemptsPerModel; attempt++) {
         attemptsMade++
         try {
-          const parsed = await this.tryOpinion(input, model, attempt)
+          const { parsed, session } = await this.tryOpinion(input, model, attempt)
           if (parsed.verdict === 'unavailable') {
             // Resposta sem VEREDITO válido no contrato: tentativa perdida, não
             // opinião. Regra de segurança do parser V1 — nunca interpretar
@@ -222,6 +349,8 @@ export class SubtaskReviewRunner {
             parsed,
             attemptsMade,
             modelsTried,
+            session,
+            chain: fullChain,
           }
         } catch (error) {
           lastError = asError(error)
@@ -231,7 +360,7 @@ export class SubtaskReviewRunner {
       await this.recordModelCooldown(model, lastError ?? new Error('Tentativas esgotadas'))
     }
 
-    return this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed)
+    return { ...this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed), chain: fullChain }
   }
 
   // -------------------------------------------------------------------------
@@ -265,7 +394,11 @@ export class SubtaskReviewRunner {
   }
 
   /** Uma tentativa: sessão nova → envia o prompt → aguarda → parseia (V1). */
-  private async tryOpinion(input: CollectOpinionInput, model: string, attempt: number): Promise<ParsedVerdict> {
+  private async tryOpinion(
+    input: CollectOpinionInput,
+    model: string,
+    attempt: number,
+  ): Promise<{ parsed: ParsedVerdict; session: ReviewConsoleSession }> {
     const session = await this.consoleApi.createSession({
       // Padrão da session key do analista (`analysis-{model}-{taskId}`), com a
       // rodada de revisão como sufixo para não colidir entre rodadas.
@@ -275,9 +408,9 @@ export class SubtaskReviewRunner {
       metadata: { subtaskId: input.subtaskId, round: input.round, phase: 'review', attempt },
     })
     await this.consoleApi.sendMessage({ session, message: input.prompt })
-    const text = await this.waitForResult(session, input)
+    const text = await this.waitForResult(session, input.subtaskId)
     // FUNÇÃO PURA (T2): nunca lança; texto malformado vira verdict 'unavailable'.
-    return parseReviewVerdict(text)
+    return { parsed: parseReviewVerdict(text), session }
   }
 
   /**
@@ -286,7 +419,7 @@ export class SubtaskReviewRunner {
    * erro consecutivo e só matam a tentativa após `TRANSIENT_POLL_ERROR_LIMIT`;
    * qualquer status bem-sucedido zera o contador.
    */
-  private async waitForResult(session: ReviewConsoleSession, input: CollectOpinionInput): Promise<string> {
+  private async waitForResult(session: ReviewConsoleSession, subtaskId: string | number): Promise<string> {
     const deadline = Date.now() + this.timeoutMs
     let transientPollErrors = 0
     while (Date.now() < deadline) {
@@ -299,14 +432,14 @@ export class SubtaskReviewRunner {
         await sleep(this.pollIntervalMs)
         continue
       }
-      if (status.isFailed) throw new Error(status.error ?? `Sessão de revisão falhou (subtarefa ${input.subtaskId})`)
+      if (status.isFailed) throw new Error(status.error ?? `Sessão de revisão falhou (subtarefa ${subtaskId})`)
       if (status.isComplete) {
         if (!status.lastResponse) throw new Error('Sessão de revisão concluiu sem resposta')
         return status.lastResponse
       }
       await sleep(this.pollIntervalMs)
     }
-    throw new Error(`Timeout aguardando revisão da subtarefa ${input.subtaskId} (sessão ${session.sessionKey})`)
+    throw new Error(`Timeout aguardando revisão da subtarefa ${subtaskId} (sessão ${session.sessionKey})`)
   }
 
   /**
@@ -336,6 +469,320 @@ export class SubtaskReviewRunner {
       // Falha ao registrar cooldown não pode derrubar a coleta da opinião
       // (fail-open de infraestrutura): a cadeia continua e o resultado final
       // continua explícito.
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ST3 — rodada de revisão (V6): checks V2/V3/V4 + resolveReviewRound (T5)
+  // + 2ª opinião gated por flag + enforcement do protocolo <70.
+  //
+  // O resolvedor (T5) é a ÚNICA política de desempate/limiar: o runner coleta
+  // opiniões, calcula os checks alimentadores e repassa; nunca decide veredito.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Executa uma rodada de revisão completa:
+   * 1. 1ª opinião via cadeia ANALYST (`collectOpinion`, ST2) com duração medida.
+   * 2. Enforcement V5 (<70 sem JUSTIFICATIVA_DA_CONFIANCA → UM lembrete na
+   *    MESMA sessão; persistindo a ausência → warning `justificativa_ausente`,
+   *    a opinião vale — D1: registra, nunca bloqueia só por isso).
+   * 3. Checks V2 (`checkReviewCitations`), V3 (`checkCriterionCoverage`) e
+   *    V4 (`checkEffortSize`, duração da própria sessão + linhas do diff ou
+   *    caracteres do relatório) sobre a opinião.
+   * 4. `resolveReviewRound` (T5) com chain `{model, enabled}` normalizada,
+   *    threshold `MOTOR_SUBTASK_REVIEW_MIN_CONFIDENCE || 60`, materialOriginal
+   *    e pontosDeIncerteza.
+   * 5. `second_opinion.required` → flag `MOTOR_REVIEW_SECOND_OPINION_ENABLED`
+   *    via flagResolver injetável; habilitada → 2ª opinião do `next_model` com
+   *    `buildSecondOpinionPrompt` e re-resolução (teto: 2 opiniões); negada por
+   *    flag/infra → re-resolve com `secondOpinionBlocked:true` (warning
+   *    `second_opinion_unavailable`, vale a 1ª — regra 7 do T5).
+   */
+  async runReviewRound(input: RunReviewRoundInput): Promise<ReviewRoundOutcome> {
+    const threshold = positiveInt(
+      input.threshold ?? process.env.MOTOR_SUBTASK_REVIEW_MIN_CONFIDENCE,
+      REVIEW_ROUND_DEFAULT_THRESHOLD,
+    )
+    const materialKind: ReviewMaterialKind = input.materialKind === 'relatorio' ? 'relatorio' : 'diff'
+    const runnerWarnings: string[] = []
+    let remindersSent = 0
+
+    const pushRunnerWarning = (warning: string): void => {
+      if (!runnerWarnings.includes(warning)) runnerWarnings.push(warning)
+    }
+
+    // 1) Primeira opinião (com a duração medida da própria sessão revisora — V4).
+    const startedFirst = this.now()
+    let first = await this.collectOpinion(this.toCollectInput(input))
+    const firstDurationMs = this.elapsedSince(startedFirst)
+
+    // 2) Enforcement <70 na 1ª opinião (um lembrete, mesma sessão).
+    const enforcedFirst = await this.enforceJustification(first, input.subtaskId)
+    first = enforcedFirst.opinion
+    if (enforcedFirst.reminded) remindersSent += 1
+    if (enforcedFirst.justificationMissing) pushRunnerWarning(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)
+
+    // Chain V6: modelos enabled da cadeia ANALYST (a query já exclui cooldown),
+    // na forma canônica do projeto — mesma identidade usada pelo emissor.
+    const chain = this.buildChainEntries(first.chain ?? [])
+    const roundBase = {
+      chain,
+      threshold,
+      materialOriginal: typeof input.material === 'string' ? input.material : '',
+      pontosDeIncerteza: [...(input.pontosDeIncerteza ?? [])],
+    }
+
+    const firstOpinion = this.buildResolverOpinion(first, input, materialKind, firstDurationMs)
+    if (!first.available || !firstOpinion) {
+      // Cadeia esgotada/infra: rodada vazia no T5 → `unavailable` explícito
+      // (nunca aprovação silenciosa — D2). Nenhuma 2ª opinião é tentada.
+      const resolution = resolveReviewRound({ ...roundBase, opinions: [] })
+      return {
+        resolution,
+        firstOpinion: first,
+        secondOpinion: null,
+        runnerWarnings,
+        warnings: [...resolution.warnings, ...runnerWarnings],
+        remindersSent,
+      }
+    }
+
+    // 3/4) Resolução com a 1ª opinião (checks V2/V3/V4 anexados).
+    let resolution = resolveReviewRound({ ...roundBase, opinions: [firstOpinion] })
+    let second: ReviewOpinionOutcome | null = null
+
+    // 5) 2ª opinião requisitada pelo T5 — gated por flag; teto de 2 opiniões.
+    const request = resolution.second_opinion
+    if (request?.required && request.next_model) {
+      const allowed = await this.isSecondOpinionEnabled()
+      if (!allowed) {
+        // Flag desligada/ilegível → regra 7 do T5: vale a 1ª + warning.
+        resolution = resolveReviewRound({ ...roundBase, opinions: [firstOpinion], secondOpinionBlocked: true })
+      } else {
+        const secondPrompt = buildSecondOpinionPrompt(
+          this.mapSecondOpinionContext(request, input, materialKind, resolution, runnerWarnings),
+        )
+        const startedSecond = this.now()
+        second = await this.collectOpinion({
+          ...this.toCollectInput(input),
+          prompt: secondPrompt,
+          restrictToModel: request.next_model,
+        })
+        const secondDurationMs = this.elapsedSince(startedSecond)
+
+        const enforcedSecond = await this.enforceJustification(second, input.subtaskId)
+        second = enforcedSecond.opinion
+        if (enforcedSecond.reminded) remindersSent += 1
+        if (enforcedSecond.justificationMissing) pushRunnerWarning(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)
+
+        const secondOpinion = this.buildResolverOpinion(second, input, materialKind, secondDurationMs)
+        if (secondOpinion) {
+          // Re-resolve com as 2 opiniões (T5: maior efetiva; empate → 1ª; teto).
+          resolution = resolveReviewRound({ ...roundBase, opinions: [firstOpinion, secondOpinion] })
+        } else {
+          // Infra falhou no 2º modelo → regra 7: vale a 1ª + warning.
+          resolution = resolveReviewRound({ ...roundBase, opinions: [firstOpinion], secondOpinionBlocked: true })
+        }
+      }
+    }
+
+    return {
+      resolution,
+      firstOpinion: first,
+      secondOpinion: second,
+      runnerWarnings,
+      warnings: [...resolution.warnings, ...runnerWarnings],
+      remindersSent,
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Helpers da rodada
+  // -------------------------------------------------------------------------
+
+  private toCollectInput(input: RunReviewRoundInput): CollectOpinionInput {
+    return {
+      projectSlug: input.projectSlug,
+      agentId: input.agentId,
+      subtaskId: input.subtaskId,
+      round: input.round,
+      prompt: input.prompt,
+    }
+  }
+
+  private elapsedSince(startedAt: number): number {
+    const elapsed = this.now() - startedAt
+    return Number.isFinite(elapsed) && elapsed > 0 ? elapsed : 0
+  }
+
+  /** Entradas do resolvedor: cadeia ativa = todos habilitados (query já filtra cooldown). */
+  private buildChainEntries(rawChain: readonly string[]): ReviewRoundChainModel[] {
+    const seen = new Set<string>()
+    const entries: ReviewRoundChainModel[] = []
+    for (const raw of rawChain) {
+      const model = normalizeModelName(String(raw ?? ''))
+      if (model === '' || seen.has(model)) continue
+      seen.add(model)
+      entries.push({ model, enabled: true })
+    }
+    return entries
+  }
+
+  /**
+   * Enforcement V5 (ST3): confiança declarada < 70 sem JUSTIFICATIVA_DA_CONFIANCA
+   * → UM lembrete de protocolo na MESMA sessão. Se a re-resposta trouxer o
+   * bloco, a opinião é aceita com o conteúdo atualizado; persistindo a ausência
+   * (ou falhando a re-coleta), mantém-se a opinião original com
+   * `justificationMissing` — nunca se bloqueia só por isso (D1) e nunca se
+   * aprova silenciosamente (a decisão é sempre do T5).
+   */
+  private async enforceJustification(
+    opinion: ReviewOpinionOutcome,
+    subtaskId: string | number,
+  ): Promise<{ opinion: ReviewOpinionOutcome; reminded: boolean; justificationMissing: boolean }> {
+    const parsed = opinion.parsed
+    if (!opinion.available || !parsed || !opinion.session) {
+      return { opinion, reminded: false, justificationMissing: false }
+    }
+    const declared = typeof parsed.confidence === 'number' ? parsed.confidence : null
+    if (declared === null || declared >= REVIEW_JUSTIFICATION_FLOOR) {
+      return { opinion, reminded: false, justificationMissing: false }
+    }
+    if (parsed.confidenceJustification.trim() !== '') {
+      return { opinion, reminded: false, justificationMissing: false }
+    }
+
+    let updated: ParsedVerdict | null = null
+    try {
+      await this.consoleApi.sendMessage({ session: opinion.session, message: REVIEW_JUSTIFICATIVA_LEMBRETE })
+      const text = await this.waitForResult(opinion.session, subtaskId)
+      const reparsed = parseReviewVerdict(text)
+      // Só substitui por resposta dentro do contrato (nunca destrói opinião válida).
+      if (reparsed.verdict !== 'unavailable') updated = reparsed
+    } catch {
+      // Infra do lembrete falhou: opinião original vale; ausência registrada.
+    }
+
+    if (updated) {
+      const merged: ReviewOpinionOutcome = {
+        ...opinion,
+        verdict: updated.verdict,
+        confidence: updated.confidence,
+        parsed: updated,
+      }
+      return {
+        opinion: merged,
+        reminded: true,
+        justificationMissing: updated.confidenceJustification.trim() === '',
+      }
+    }
+    return { opinion, reminded: true, justificationMissing: true }
+  }
+
+  /**
+   * Checks alimentadores do T5 sobre uma opinião: V2 (citações dos blocos
+   * PERGUNTA_POR_CRITERIO vs diff/relatório), V3 (critérios de aceite vs
+   * respostas) e V4 (duração medida da sessão × tamanho do material).
+   */
+  private buildResolverOpinion(
+    opinion: ReviewOpinionOutcome,
+    input: RunReviewRoundInput,
+    materialKind: ReviewMaterialKind,
+    duracaoMs: number,
+  ): ReviewOpinion | null {
+    const parsed = opinion.parsed
+    if (!opinion.available || !parsed || !opinion.model) return null
+    const material = typeof input.material === 'string' ? input.material : ''
+
+    const citations = checkReviewCitations({
+      criteria: parsed.criteria,
+      evidence:
+        materialKind === 'relatorio'
+          ? { kind: 'relatorio', text: material }
+          : { kind: 'diff', files: parseReviewDiff(material) },
+    })
+
+    const coverage = checkCriterionCoverage({
+      subtaskCriteria: input.criterios ?? [],
+      verdictCriteria: parsed.criteria,
+    })
+
+    const sizeMaterial: ReviewEffortMaterial =
+      materialKind === 'relatorio'
+        ? { kind: 'relatorio', caracteres: material.length }
+        : { kind: 'diff', linhas: material === '' ? 0 : material.split(/\r?\n/).length }
+    const effort = checkEffortSize({ duracaoMs, material: sizeMaterial })
+
+    return { model: opinion.model, parsed, citations, coverage, effort }
+  }
+
+  /**
+   * Flag da 2ª opinião (padrão H1–H5): `flagResolver` injetável tem prioridade;
+   * sem ele, leitura em `motor_configuracoes` com a mesma semântica de
+   * `createGovernanceFlagResolver` (ausência/inválido/erro = desligado).
+   */
+  private async isSecondOpinionEnabled(): Promise<boolean> {
+    if (this.flagResolver) {
+      try {
+        return Boolean(await this.flagResolver(REVIEW_SECOND_OPINION_FLAG_KEY))
+      } catch {
+        return false
+      }
+    }
+    try {
+      const result = await this.db.query(
+        'SELECT valor FROM motor_configuracoes WHERE chave = ? LIMIT 1',
+        [REVIEW_SECOND_OPINION_FLAG_KEY],
+      )
+      const row = rowsOf(result)[0]
+      return FLAG_TRUE_VALUES.includes(String(row?.valor ?? '').trim().toLowerCase())
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Mapeia o `prompt_context` do T5 para a entrada de `buildSecondOpinionPrompt`
+   * (ST1), acrescentando ressalvas/motivos de rebaixamento legíveis derivados
+   * das penalizações aplicadas (tabela `REVIEW_ROUND_PENALTIES`).
+   */
+  private mapSecondOpinionContext(
+    request: ReviewSecondOpinionRequest,
+    input: RunReviewRoundInput,
+    materialKind: ReviewMaterialKind,
+    resolution: ReviewRoundResolution,
+    runnerWarnings: readonly string[],
+  ): ReviewSecondOpinionPromptContext {
+    const ctx = request.prompt_context
+    const firstResolution = resolution.opinions[0]
+    const penalties = firstResolution?.penalties_applied
+    const motivos: string[] = []
+    if (penalties) {
+      const fantasmas = Math.round(penalties.citacoes_fantasmas / REVIEW_ROUND_PENALTIES.porCitacaoFantasma)
+      const faltantes = Math.round(penalties.criterios_faltantes / REVIEW_ROUND_PENALTIES.porCriterioFaltante)
+      if (fantasmas > 0) motivos.push(`${fantasmas} citação(ões) fantasma(s) (−${penalties.citacoes_fantasmas})`)
+      if (faltantes > 0) motivos.push(`${faltantes} critério(s) de aceite sem resposta (−${penalties.criterios_faltantes})`)
+      if (penalties.esforco_implausivel > 0) motivos.push(`esforço implausível para o tamanho do material (−${penalties.esforco_implausivel})`)
+    }
+    if (runnerWarnings.includes(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)) {
+      motivos.push('1ª opinião declarou confiança < 70 sem JUSTIFICATIVA_DA_CONFIANCA (lembrete enviado, ausência persistiu)')
+    }
+
+    return {
+      criterios: input.criterios ?? [],
+      material: ctx?.material_original ?? (typeof input.material === 'string' ? input.material : ''),
+      materialKind,
+      pontosDeIncerteza: ctx?.pontos_de_incerteza ?? input.pontosDeIncerteza ?? [],
+      primeiraOpiniao: {
+        veredito: ctx?.primeira_opiniao.verdict,
+        confianca: firstResolution?.declared_confidence ?? null,
+        resumo: ctx?.primeira_opiniao.summary ?? '',
+        ressalvas: motivos,
+        motivos: ctx?.primeira_opiniao.reasons ?? [],
+        orientacoes: ctx?.primeira_opiniao.guidance ?? '',
+      },
+      citacoesFantasma: ctx?.citacoes_fantasmas ?? [],
+      motivosRebaixamento: motivos,
     }
   }
 }
