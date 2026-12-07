@@ -15,3 +15,13 @@
 -- Rollback (down): NÃO reverter para 0900_ai_ci — o legado é unicode_ci e a
 -- conversão para o default do servidor foi o defeito, não o estado desejado.
 ALTER TABLE `funcionalidades` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+--
+-- NOTA DE ORDERING (2026-12-07, reparo auditado): o `when` desta entrada no
+-- journal é 1796550000001 (logo após a 0118), NÃO o horário de criação.
+-- Motivo: a feat/revisao-do-analista carrega 0119_motor_subtask_reviews
+-- (when=1796601298432) e 0120_review_catalogo_governance (when=1796646486356),
+-- ainda NÃO aplicadas. O migrator do drizzle só aplica `when > último
+-- created_at` do banco; um `when` posterior ao delas faria as duas serem
+-- PULADAS silenciosamente na promoção do bloco. A row viva em
+-- __drizzle_migrations (id=194) foi rebaixada para o mesmo valor (UPDATE
+-- auditado 2026-12-07 ~14:55 UTC). Re-execução desta migration é no-op.
