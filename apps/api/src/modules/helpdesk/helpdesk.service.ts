@@ -13,6 +13,7 @@ import * as coreSchema from "../../../../../database/schema"
 import { agentes, projetosCaptados, tarefas, tarefaEventos, taskRuntimeFacts, subtarefas } from "../../../../../projects/gerenteagentes/schema"
 import { HelpDeskBridgeService } from "./helpdesk.bridge"
 import { RealtimeService } from "../realtime/realtime.service"
+import { type CasoConformidadeContrato } from "@biblioteca-global/shared"
 import { GerenteAgentesService } from "../../../../../projects/gerenteagentes/api/gerenteagentes.service"
 import { TransbordoNotifier, type TransbordoResumo } from "../transbordo/transbordo.notifier"
 import { TransbordoService } from "../transbordo/transbordo.service"
@@ -25,6 +26,7 @@ import {
   textoReutilizacaoTarefa,
   normalizarTituloTarefa,
 } from "./helpdesk-tarefa-contrato"
+import { ehSolicitacaoAlteracao } from "./helpdesk-intencao-alteracao"
 
 const { helpdeskSessoes: helpDeskSessionTable, helpdeskMensagens: helpDeskMessageTable, projetos: projectTable, usuarios: userTable } = coreSchema
 /** O catálogo de agentes/modelos do GerenteAgentes vive em projeto_640. */
@@ -325,7 +327,7 @@ export class HelpDeskService implements OnModuleInit {
 
     // Ponto único de extração do bloco de contrato emitido pelo agente
     // (`criar_tarefa {...}`): vale para o caminho síncrono, reconciler e /status.
-    const { textoVisivel, contrato } = extrairContratoTarefa(respostaBruta)
+    const { textoVisivel, contrato, tokenPresente } = extrairContratoTarefa(respostaBruta)
     if (!textoVisivel) return { ok: false }
 
     // Guarda de idempotência por PREFIXO (LIKE), avaliada ANTES do contrato:
@@ -402,6 +404,20 @@ export class HelpDeskService implements OnModuleInit {
       type: "helpdesk.processing.changed",
       payload: { processing: false, responded: true },
     })
+
+    // Métrica de conformidade do contrato (subtarefa 2 — task
+    // helpdesk-contrato-garantias): UM evento por resposta efetivamente
+    // persistida (a guarda de idempotência acima impede contagem dupla na
+    // reingestão). Mede o CONTRATO emitido pelo agente — é independente de
+    // `helpdesk.tarefa_draft_falhou`, que segue medindo a criação da tarefa.
+    const casoConformidade: CasoConformidadeContrato | null = contrato
+      ? "contrato_valido"
+      : tokenPresente
+        ? "contrato_tenant_rejeitado"
+        : ehSolicitacaoAlteracao(perguntaAncora)
+          ? "contrato_ausente_intencao_alteracao"
+          : null
+    if (casoConformidade) this.publicarConformidadeContrato(sessao, input.sessaoId, casoConformidade)
 
     return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }
   }
@@ -1006,6 +1022,40 @@ export class HelpDeskService implements OnModuleInit {
       })
     } catch (err: unknown) {
       this.logger.warn(`Falha ao publicar evento helpdesk.tarefa_draft_falhou (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  /**
+   * Publica o evento de conformidade `helpdesk.conformidade_contrato`
+   * (subtarefa 2 — task helpdesk-contrato-garantias) na MESMA base de
+   * `helpdesk.tarefa_draft_falhou` (`publicarHelpDesk`: buffer de replay +
+   * broadcast ao canal helpdesk). Todo caso publicado acompanha uma linha de
+   * log estruturado — `log` para o caso saudável (`contrato_valido`) e `warn`
+   * para os casos anômalos (`contrato_tenant_rejeitado`,
+   * `contrato_ausente_intencao_alteracao`) — para que a métrica fique visível
+   * mesmo se o publish falhar. Falha no publish NUNCA interrompe a persistência
+   * da resposta (try/catch, padrão publicarFalhaTarefaDraft).
+   * Payload: { sessaoId, projetoId, caso, timestamp }.
+   */
+  private publicarConformidadeContrato(sessao: { projetoId: number; usuarioId: number }, sessaoId: number, caso: CasoConformidadeContrato): void {
+    const registro = `helpdesk.conformidade_contrato caso=${caso} sessao=${sessaoId} projeto=${sessao.projetoId}`
+    if (caso === "contrato_valido") this.logger.log(registro)
+    else this.logger.warn(registro)
+    try {
+      this.realtime?.publicarHelpDesk({
+        projectId: sessao.projetoId,
+        userId: sessao.usuarioId,
+        sessionId: sessaoId,
+        type: "helpdesk.conformidade_contrato",
+        payload: {
+          sessaoId,
+          projetoId: sessao.projetoId,
+          caso,
+          timestamp: new Date().toISOString(),
+        },
+      })
+    } catch (err: unknown) {
+      this.logger.warn(`Falha ao publicar evento helpdesk.conformidade_contrato (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 
