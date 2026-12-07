@@ -364,6 +364,63 @@ T7 → T8 → T12 → T10 → T11**.
   unavailable por cadeia esgotada, aprovado após 2ª opinião divergente) em
   `test/review-runner-integration.test.ts`.
 
+- **T8 ✅ implementada (2026-12-07, tarefa 1213)** — wiring da revisão no
+  pipeline real, independente de `noCode` (D3):
+  - **Ponto exato do wiring:** `SubtaskExecutionConsumer.handle()`
+    (`motor-v3/src/execution/SubtaskExecutionConsumer.ts`), após a revalidação
+    do lease DEV e antes de `worker.executeTask`: o gate global
+    `isSubtaskReviewEnabled(this.db)` (`src/review/reviewFlags.ts`) é lido SEM
+    cache; desligado → o callback nem é construído e o `executeTask` recebe
+    exatamente os argumentos de sempre (paridade byte a byte). Ligado →
+    `buildAnalystReviewCallback` monta `createReviewWiringCallback`
+    (`src/review/reviewWiring.ts`) com o runner REAL
+    (`buildSubtaskReviewRunner`, T6) e auditoria
+    `{ log: operationLogger, recordEvent, humanNotifier }`; o callback é
+    injetado como **10º argumento** de `executeTask` (T7). Com
+    `completion_kind` legado `null`, o 9º argumento é passado como `null`
+    explícito para o callback nunca deslocar de posição.
+    `acceptanceCriteria` e `analystAgentId` do execution são injetados no
+    config do wiring (precedência sobre o `PrimitiveContext`; analista ausente
+    → default `'motor-review'`, nunca o agente DEV).
+  - **D3 — toda subtarefa é revisada:** o `WorkerLauncher` (T7) chama o
+    callback com `materialKind='diff'` no bloco gate→sucesso (git diff real do
+    worktree via `collectGitDiffMaterial`) e com `materialKind='relatorio'`
+    nas saídas antecipadas sem diff (`external_operation`/`no_code_change`/
+    `::NO_CHANGES::`), revisando o relatório do DEV.
+  - **Flags (rollback sem deploy, padrão H1–H5 via
+    `createGovernanceFlagResolver`):** global
+    `MOTOR_SUBTASK_REVIEW_ENABLED` (ausente/ilegível/erro de leitura =
+    desligado, fail-safe); por ponto `MOTOR_REVIEW_REJECTION_ENABLED`
+    (rejeição), `MOTOR_REVIEW_SECOND_OPINION_ENABLED` (2ª opinião, runner) e
+    as flags dos eventos §6 (emissor T9).
+  - **Semântica reprovado→unavailable:** com
+    `MOTOR_REVIEW_REJECTION_ENABLED` desligada, o veredito REAL `reprovado`
+    é persistido na tabela e nos 3 destinos, mas o launcher recebe
+    `{ verdict: 'unavailable', error: 'MOTOR_REVIEW_REJECTION_ENABLED desativada',
+    warnings: ['rejeicao_desativada'] }` — a subtarefa segue, não bloqueia
+    (rollback da rejeição sem deploy).
+  - **Auditoria por rodada nos 3 destinos (D2, melhor-esforço):**
+    `motor_operation_log` (operationId PRÓPRIO da revisão, distinto do
+    pipeline; `primitive_code='analyst_review'`,
+    `message_type='review_audit'`, sequence = rodada), `tarefa_eventos`
+    (evento `subtask_review_recorded`) e `tarefa_chats` (resumo legível
+    deduplicado pelo marcador `[review-<subtaskId>-<round>]`). Falha de
+    auditoria vira warning canônico (`audit_*_failed`) e NUNCA altera o
+    veredito.
+  - **Smoke de aceite:** `test/review-wiring-smoke-integration.test.ts`
+    (consumer REAL + runner REAL + git diff real em worktree temporário +
+    ports reais de auditoria sobre pool fake capturando SQL; worker-capture
+    reproduz o contrato do launcher): subtarefa COM código, SEM código
+    (relatório, D3), legado `null` com gate ligado, paridade flag-off
+    (inclusive erro de leitura da flag) e reprovação com flag de rejeição
+    desligada.
+  - **Limitações documentadas (v1):** sessões recuperadas via
+    `recoverCompletedTask` permanecem SEM revisão (o callback não é injetado
+    no caminho de recuperação); legado `completion_kind null` só é revisado
+    com o gate global ligado (com gate desligado, paridade total com o fluxo
+    atual); `PONTOS_DE_INCERTEZA` não entram no prompt de revisão — dependem
+    da T12.
+
 ## 8. Riscos e mitigação
 
 | Risco | Mitigação |
