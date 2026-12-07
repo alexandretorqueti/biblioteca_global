@@ -75,6 +75,81 @@ export interface ConsoleMessage {
   text: string
 }
 
+/**
+ * Correlação POSICIONAL da resposta do agente no histórico do console.
+ *
+ * Os ids de mensagem do OpenClaw são `randomUUID().slice(0, 8)` — hex
+ * ALEATÓRIO, não ordenável. Comparação lexicográfica de ids (`id > cursor`)
+ * descartava respostas novas cujo id sorteado fosse menor que o cursor
+ * (incidente 2026-12-07: cursor `cb140764` tornava invisível a resposta
+ * `2eefe1d2`). O cursor serve SOMENTE para dedup (igualdade de id ou posição
+ * no histórico), NUNCA para ordenação.
+ *
+ * Algoritmo:
+ * 1. Âncora = última mensagem `user` que casa com a pergunta persistida
+ *    (igualdade ou sufixo — a primeira mensagem viaja com o prefixo de
+ *    instruções); sem match, a última `user` do histórico.
+ * 2. Primeira `assistant` válida DEPOIS da âncora, pulando a que o cursor já
+ *    cobriu (id igual ou posição <= posição do cursor) → resposta do turno
+ *    ancorado.
+ * 3. Fallback (resposta tardia de turno anterior, ex.: reconciler esgotado):
+ *    `assistant` válida mais recente, ignorando a que o cursor já cobriu
+ *    (id igual ou posição <= posição do cursor no histórico). Sem âncora
+ *    nem fallback → undefined (nunca o texto de uma mensagem não-assistant).
+ */
+export function correlacionarRespostaNoHistorico(
+  history: ConsoleMessage[],
+  cursor: string | null | undefined,
+  pergunta?: string | null,
+): string | undefined {
+  const cursorId = (cursor ?? "").trim()
+  const alvoPergunta = (pergunta ?? "").trim()
+  const cursorPos = cursorId ? history.findIndex((m) => m.id === cursorId) : -1
+
+  let ancora = -1
+  if (alvoPergunta) {
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const m = history[i]
+      if (!m || m.role !== "user") continue
+      const t = (m.text ?? "").trim()
+      if (t && (t === alvoPergunta || t.endsWith(alvoPergunta))) {
+        ancora = i
+        break
+      }
+    }
+  }
+  if (ancora < 0) {
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      if (history[i]?.role === "user") {
+        ancora = i
+        break
+      }
+    }
+  }
+
+  const ehAssistantValida = (m: ConsoleMessage | undefined): m is ConsoleMessage =>
+    Boolean(m && m.role === "assistant" && m.id && !ehRespostaInvalida(m.text))
+
+  if (ancora >= 0) {
+    for (let i = ancora + 1; i < history.length; i += 1) {
+      const m = history[i]
+      if (!ehAssistantValida(m)) continue
+      if (cursorId && m.id === cursorId) continue
+      if (cursorPos >= 0 && i <= cursorPos) continue
+      return m.text.trim()
+    }
+  }
+
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const m = history[i]
+    if (!ehAssistantValida(m)) continue
+    if (cursorId && m.id === cursorId) continue
+    if (cursorPos >= 0 && i <= cursorPos) continue
+    return m.text.trim()
+  }
+  return undefined
+}
+
 function bffFetch(
   baseUrl: string,
   token: string | undefined,
@@ -264,7 +339,7 @@ export class HelpDeskBridgeService {
         if (res.ok) {
           const data = await res.json() as Record<string, unknown>
           const runId = typeof data.runId === "string" ? data.runId : undefined
-          const responseText = await this.aguardarResposta(input.sessionKey, input.cursor ?? null)
+          const responseText = await this.aguardarResposta(input.sessionKey, input.cursor ?? null, input.text)
           if (responseText === undefined) {
             this.logger.warn(`Execução ${runId ?? "sem-id"} ainda está sem resposta textual`)
             return { ok: true, runId, processing: true, retryable: true }
@@ -304,14 +379,15 @@ export class HelpDeskBridgeService {
 
   /**
    * `chat.send` retorna somente o runId. A resposta textual chega depois no
-   * histórico da sessão, portanto aguardamos a primeira `assistant` com id
-   * maior que o cursor (correlação determinística).
+   * histórico da sessão, portanto aguardamos a resposta correlacionada
+   * POSICIONALMENTE à mensagem enviada (âncora = texto enviado), com o cursor
+   * usado apenas para dedup — ids do console são aleatórios, não ordenáveis.
    */
-  private async aguardarResposta(sessionKey: string, cursor: string | null): Promise<string | undefined> {
+  private async aguardarResposta(sessionKey: string, cursor: string | null, pergunta?: string | null): Promise<string | undefined> {
     const deadline = Date.now() + 30_000
 
     while (Date.now() < deadline) {
-      const response = await this.obterRespostaPorCursor(sessionKey, cursor)
+      const response = await this.obterRespostaPorCursor(sessionKey, cursor, pergunta)
       if (response !== undefined) return response
 
       await new Promise<void>((resolve) => setTimeout(resolve, 500))
@@ -359,24 +435,15 @@ export class HelpDeskBridgeService {
   }
 
   /**
-   * Correlação determinística: primeira mensagem `assistant` do histórico
-   * com id MAIOR que o cursor informado. Sem match, sem id ou com texto
-   * inválido → undefined (NUNCA o fallback "última mensagem").
+   * Correlação POSICIONAL (ver `correlacionarRespostaNoHistorico`): a resposta
+   * é a primeira `assistant` válida depois da última pergunta do usuário no
+   * histórico do console. O cursor é usado SOMENTE para dedup — ids do
+   * OpenClaw são hex aleatório (`randomUUID().slice(0,8)`), nunca comparados
+   * lexicograficamente. Sem match ou texto inválido → undefined.
    */
-  async obterRespostaPorCursor(sessionKey: string, cursor: string | null | undefined): Promise<string | undefined> {
+  async obterRespostaPorCursor(sessionKey: string, cursor: string | null | undefined, pergunta?: string | null): Promise<string | undefined> {
     const history = await this.getHistory({ sessionKey, limit: 100 })
-    const cursorId = (cursor ?? "").trim()
-    for (let i = history.length - 1; i >= 0; i -= 1) {
-      const message = history[i]
-      if (!message) continue
-      if (message.role !== "assistant") continue
-      if (!message.id) continue
-      if (cursorId && message.id <= cursorId) continue
-      const text = message.text.trim()
-      if (ehRespostaInvalida(text)) continue
-      return text
-    }
-    return undefined
+    return correlacionarRespostaNoHistorico(history, cursor, pergunta)
   }
 
   /**

@@ -30,8 +30,15 @@ function fakePool(hasIntegratedCode: boolean, dependents: Array<{ id: number; ex
         subtaskIsFinal = true
         return [{ affectedRows: 1 }]
       }
+      if (/UPDATE subtarefas\s+SET status = 'verified'/.test(sql)) {
+        if (subtaskIsFinal) return [{ affectedRows: 0 }]
+        subtaskIsFinal = true
+        return [{ affectedRows: 1 }]
+      }
       if (/SELECT s\.id, s\.seq, s\.titulo, s\.scope/.test(sql)) return [[]]
       if (/SELECT COUNT\(\*\) total FROM subtarefas/.test(sql)) return [[{ total: 0 }]]
+      if (/SELECT COUNT\(\*\) AS total FROM subtarefas/.test(sql)) return [[{ total: 0 }]]
+      if (/FROM test_runs tr/.test(sql)) return [[]]
       if (/AS has_integrated_code/.test(sql)) return [[{ has_integrated_code: hasIntegratedCode ? 1 : 0 }]]
       if (/SELECT dependent\.id, dependent\.external_id/.test(sql)) return [dependents]
       if (/UPDATE deploy_requests dr/.test(sql)) return [{ affectedRows: 0 }]
@@ -136,5 +143,36 @@ describe('conclusão — retomada de dependentes sem esperar deploy (tarefa 1121
     const resume = messages.find(message => message.type === 'TASK_RESUME_REQUESTED')
     expect(resume?.payload).toMatchObject({ reason: 'dependency_completion', dependencyTaskId: '963' })
     expect(messages.map(message => message.type)).not.toContain('DEPLOY_REQUESTED')
+  })
+})
+
+describe('conclusão COM código (completeVerification) — wake de dependentes na conclusão (regressão 2026-12-07)', () => {
+  const codeContext: SubtaskExecutionContext = {
+    ...context, completionKind: 'code_change', workspaceBaseCommit: 'base-sha-1',
+  }
+  const evidence = { commitSha: 'commit-sha-1', integrationCommitSha: 'integration-sha-1' }
+
+  it('enfileira TASK_RESUME_REQUESTED (dependency_completion) na MESMA transação do terminal completed', async () => {
+    const fake = fakePool(true, [{ id: 964, external_id: 'task-964' }])
+    await new MySqlDevelopmentExecutionRepository(fake.pool).completeVerification(codeContext, source, evidence)
+
+    const messages = outboxTypes(fake.calls)
+    // O deploy por bloco pode estacionar em aguardando_bloco — o wake NÃO pode depender dele.
+    expect(messages.map(message => message.type)).toContain('DEPLOY_REQUESTED')
+    const resume = messages.find(message => message.type === 'TASK_RESUME_REQUESTED')
+    expect(resume).toBeDefined()
+    expect(resume?.payload).toMatchObject({ reason: 'dependency_completion', dependencyTaskId: '963' })
+  })
+
+  it('o select de dependentes roda antes do commit (mesma transação do terminal)', async () => {
+    const fake = fakePool(true, [])
+    await new MySqlDevelopmentExecutionRepository(fake.pool).completeVerification(codeContext, source, evidence)
+
+    const resumeSelectIndex = fake.calls.findIndex(call => /SELECT dependent\.id, dependent\.external_id/.test(call.sql))
+    expect(resumeSelectIndex).toBeGreaterThanOrEqual(0)
+    const completedIndex = fake.calls.findIndex(call => /INSERT INTO motor_outbox/.test(call.sql) && String(call.params[1]) === 'TASK_EXECUTION_COMPLETED')
+    expect(resumeSelectIndex).toBeGreaterThan(completedIndex)
+    expect(fake.connection.commit).toHaveBeenCalledTimes(1)
+    expect(fake.connection.rollback).not.toHaveBeenCalled()
   })
 })

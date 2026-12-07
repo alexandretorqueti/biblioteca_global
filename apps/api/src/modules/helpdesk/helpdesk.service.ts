@@ -5,7 +5,7 @@
  * do projeto (projetosCaptados.agenteId + project_model_selection) e ponte com o
  * BFF OpenClaw (HelpDeskBridgeService).
  */
-import { Injectable, Inject, Logger, Optional } from "@nestjs/common"
+import { Injectable, Inject, Logger, Optional, type OnModuleInit } from "@nestjs/common"
 import { eq, desc, asc, and, or, like, sql } from "drizzle-orm"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
 import { CORE_DB, type CoreDb } from "../../database/database.module"
@@ -38,6 +38,13 @@ const RECONCILER_TETO_MS = 5 * 60_000
 export const RECONCILER_DEFAULTS = { intervalMs: RECONCILER_INTERVAL_MS, tetoMs: RECONCILER_TETO_MS }
 
 /**
+ * Janela da reidratação de reconcilers no boot: só sessões cuja última
+ * mensagem `user` no core chegou há menos que isso são reidratadas (cobre
+ * deploy/restart no meio do processamento sem ressuscitar sessões antigas).
+ */
+export const REIDRATACAO_JANELA_MS = 10 * 60_000
+
+/**
  * Mensagem de sistema inserida imediatamente antes de uma resposta ingerida
  * que pertence a um TURNO ANTERIOR ao da última pergunta do usuário — evita
  * presentation de resposta antiga como resposta da pergunta atual.
@@ -51,7 +58,7 @@ function likePrefixEscape(texto: string): string {
 }
 
 @Injectable()
-export class HelpDeskService {
+export class HelpDeskService implements OnModuleInit {
   private readonly logger = new Logger(HelpDeskService.name)
   private readonly defaultAgentId = "biblioteca-global"
   /** Guarda contra reconcilers duplicados por sessão. */
@@ -266,7 +273,8 @@ export class HelpDeskService {
 
   /**
    * ÚNICO ponto de persistência da resposta do agente:
-   * - resolve pelo cursor (id maior que o cursor persistido);
+   * - resolve por correlação POSICIONAL (resposta após a última pergunta
+   *   persistida; cursor só para dedup — ids do console são aleatórios);
    * - filtra resposta vazia / "(no output)";
    * - evita dupla persistência da mesma resposta;
    * - atualiza o cursor da sessão;
@@ -289,7 +297,22 @@ export class HelpDeskService {
       .limit(1)
     if (!sessao) return { ok: false }
 
-    const respostaBruta = await this.bridge.obterRespostaPorCursor(input.sessionKey, input.cursor)
+    // Âncora da correlação posicional: a última pergunta persistida no core.
+    // O console pode conter várias mensagens user; a resposta procurada é a
+    // que sucede a pergunta que o usuário efetivamente fez (igualdade ou
+    // sufixo — a primeira mensagem viaja com o prefixo de instruções).
+    const [ultimaPerguntaCore] = await db
+      .select({ text: helpDeskMessageTable.text })
+      .from(helpDeskMessageTable)
+      .where(and(
+        eq(helpDeskMessageTable.sessaoId, input.sessaoId),
+        eq(helpDeskMessageTable.role, "user"),
+      ))
+      .orderBy(desc(helpDeskMessageTable.id))
+      .limit(1)
+    const perguntaAncora = typeof ultimaPerguntaCore?.text === "string" ? ultimaPerguntaCore.text.trim() : ""
+
+    const respostaBruta = await this.bridge.obterRespostaPorCursor(input.sessionKey, input.cursor, perguntaAncora || null)
     if (respostaBruta === undefined || ehRespostaInvalida(respostaBruta)) return { ok: false }
 
     // Reingestão de resposta tardia (subtarefa 1): se a última mensagem do
@@ -394,9 +417,9 @@ export class HelpDeskService {
    *      do console correlacionada à resposta (o usuário já perguntou de novo
    *      e a resposta ingerida é de antes).
    *
-   * A resposta é localizada no histórico com o MESMO predicado de
-   * `obterRespostaPorCursor` (varredura do fim para o início, assistant com
-   * id > cursor e texto válido) + igualdade de texto, garantindo que a
+   * A resposta é localizada no histórico por POSIÇÃO (varredura do fim para o
+   * início, assistant válida não coberta pelo cursor) + igualdade de texto,
+   * garantindo que a
    * análise de turno recai sobre a mensagem efetivamente ingerida. Qualquer
    * falha na leitura trata como turno atual (false) — a persistência segue,
    * apenas sem o indicador de reprocessamento.
@@ -413,15 +436,19 @@ export class HelpDeskService {
 
       const cursorId = (cursor ?? "").trim()
       const alvo = respostaBruta.trim()
+      // Posição do cursor no histórico (ids do console são aleatórios —
+      // comparação lexicográfica de ids é proibida; só igualdade/posição).
+      const cursorPos = cursorId ? history.findIndex((m) => m.id === cursorId) : -1
 
-      // Localização da resposta ingerida: mesma correlação determinística de
-      // obterRespostaPorCursor (primeira assistant válida DO FIM para o
-      // início com id > cursor).
+      // Localização da resposta ingerida: assistant válida mais recente DO FIM
+      // para o início, ignorando o que o cursor já cobriu (id igual ou posição
+      // anterior à do cursor) + igualdade de texto.
       let indexResposta = -1
       for (let i = history.length - 1; i >= 0; i -= 1) {
         const m = history[i]
         if (!m || m.role !== "assistant" || !m.id) continue
-        if (cursorId && m.id <= cursorId) continue
+        if (cursorId && m.id === cursorId) continue
+        if (cursorPos >= 0 && i <= cursorPos) continue
         if (ehRespostaInvalida(m.text)) continue
         indexResposta = m.text.trim() === alvo ? i : -1
         break
@@ -439,11 +466,12 @@ export class HelpDeskService {
         }
       }
       if (indexUserAssoc < 0) return false
-      const idUserAssoc = history[indexUserAssoc]?.id ?? ""
 
-      // (a) Cursor persistido já cobria esse turno (a pergunta está em ou
-      // antes do último id processado) → resposta de turno encerrado.
-      if (cursorId && idUserAssoc && cursorId >= idUserAssoc) return true
+      // (a) Cursor persistido já cobria esse turno: a posição do cursor no
+      // histórico está em ou depois da pergunta correlacionada → resposta de
+      // turno encerrado. Cursor fora do histórico (transcript resetado) não
+      // avalia este sinal — o sinal (b) segue.
+      if (cursorPos >= 0 && cursorPos >= indexUserAssoc) return true
 
       // (b) Última mensagem do usuário no core posterior à user correlacionada:
       // procuramos, no console após essa user, uma mensagem `user` que
@@ -526,6 +554,66 @@ export class HelpDeskService {
     rodar().catch(() => {
       this.reconcilersAtivos.delete(sessao.id)
     })
+  }
+
+  // ===========================================================================
+  // REIDRATAÇÃO NO BOOT (deploy/restart não pode matar resposta pendente)
+  // ===========================================================================
+
+  async onModuleInit(): Promise<void> {
+    try {
+      await this.reidratarReconcilersPendentes()
+    } catch (err) {
+      this.logger.warn(`Reidratação de reconcilers helpdesk no boot falhou: ${err}`)
+    }
+  }
+
+  /**
+   * O reconciler vive só em memória — um deploy/restart no meio do
+   * processamento matava o loop e a resposta nunca era ingerida (incidente
+   * 2026-12-07, deploy blue→green ~14:05Z). No boot, re-agenda o reconciler
+   * das sessões `active` cuja última mensagem no core é `user` (pergunta sem
+   * resposta) dentro da janela de reidratação. A guarda de idempotência por
+   * prefixo em `persistirRespostaAgente` impede duplicidade.
+   */
+  private async reidratarReconcilersPendentes(): Promise<void> {
+    if (!this.bridge.isConfigured()) return
+    const db = await this.getCoreDb()
+    const sessoes = await db
+      .select()
+      .from(helpDeskSessionTable)
+      .where(eq(helpDeskSessionTable.status, "active"))
+    let reidratados = 0
+    for (const sessao of sessoes) {
+      try {
+        const [ultima] = await db
+          .select({ role: helpDeskMessageTable.role, createdAt: helpDeskMessageTable.createdAt })
+          .from(helpDeskMessageTable)
+          .where(eq(helpDeskMessageTable.sessaoId, sessao.id))
+          .orderBy(desc(helpDeskMessageTable.id))
+          .limit(1)
+        if (!ultima || ultima.role !== "user") continue
+        const idadeMs = Date.now() - new Date(ultima.createdAt).getTime()
+        if (!Number.isFinite(idadeMs) || idadeMs > REIDRATACAO_JANELA_MS) continue
+        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+        // Mesmo formato de chave do HelpDeskBridgeService.resolveSession
+        // (`agent:{agenteId}:{projetoId}_{usuarioId}`) — sem POST no console:
+        // a sessão já existe (a pergunta foi enviada por ela).
+        const sessionKey = `agent:${agenteId}:${sessao.projetoId}_${sessao.usuarioId}`
+        this.agendarReconciler(
+          { id: sessao.id, projetoId: sessao.projetoId, usuarioId: sessao.usuarioId },
+          sessao.usuarioId,
+          sessionKey,
+          (sessao.ultimoConsoleMessageId ?? "").trim() || null,
+        )
+        reidratados += 1
+      } catch (err) {
+        this.logger.warn(`Reidratação de reconciler helpdesk falhou (sessao=${sessao.id}): ${err}`)
+      }
+    }
+    if (reidratados > 0) {
+      this.logger.log(`Reconcilers helpdesk reidratados no boot: ${reidratados} sessão(ões) com pergunta pendente`)
+    }
   }
 
   /** Tool server-side: consulta tenant, destino e janela no fuso configurado. */

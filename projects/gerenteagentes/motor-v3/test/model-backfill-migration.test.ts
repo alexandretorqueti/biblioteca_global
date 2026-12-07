@@ -242,8 +242,10 @@ describe('migration 0118 — registro no journal do projeto', () => {
     const position = journal.entries.findIndex(e => e.tag === '0118_motor_agent_sessions_model_backfill')
     expect(position, 'entrada 0118 ausente do journal').toBeGreaterThanOrEqual(0)
     const entry = journal.entries[position]!
-    expect(entry!.idx).toBe(position)
+    // idx sequencial na PRÓPRIA posição (migrations posteriores são legítimas;
+    // 0118 não precisa ser a última — teste atualizado na 0119, 2026-12-07).
+    expect(entry.idx).toBe(position)
     const previous = journal.entries[position - 1]!
-    expect(entry!.when).toBeGreaterThan(previous.when)
+    expect(entry.when).toBeGreaterThan(previous.when)
   })
 })

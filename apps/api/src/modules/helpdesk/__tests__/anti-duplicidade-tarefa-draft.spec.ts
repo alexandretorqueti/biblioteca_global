@@ -5,7 +5,7 @@ import {
   normalizarTituloTarefa,
   textoReutilizacaoTarefa,
 } from "../helpdesk-tarefa-contrato"
-import { HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
+import { correlacionarRespostaNoHistorico, HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
 
@@ -86,6 +86,11 @@ function makeService(options: Opcoes = {}) {
             if (tableName === "helpdesk_sessoes") return [sessao]
             return []
           }),
+          // Âncora da correlação posicional (última pergunta user do core):
+          // sem perguntas persistidas no mock → âncora cai na última user do console.
+          orderBy: vi.fn(() => ({
+            limit: vi.fn(async () => []),
+          })),
         })),
       })),
     })),
@@ -118,17 +123,9 @@ function makeService(options: Opcoes = {}) {
       return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${texto}`
     },
     sendWithChain: vi.fn(async () => ({ ok: true, processing: true, runId: "run-1" })),
-    obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null) => {
-      const history = options.historico ?? []
-      const cursorId = (cursor ?? "").trim()
-      for (let i = history.length - 1; i >= 0; i -= 1) {
-        const m = history[i]
-        if (!m || m.role !== "assistant" || !m.id) continue
-        if (cursorId && m.id <= cursorId) continue
-        return m.text.trim()
-      }
-      return undefined
-    }),
+    obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null, pergunta?: string | null) =>
+      correlacionarRespostaNoHistorico(options.historico ?? [], cursor, pergunta),
+    ),
     getHistory: vi.fn(async () => options.historico ?? []),
     sessaoEmProcessamento: vi.fn(async () => true),
   }
