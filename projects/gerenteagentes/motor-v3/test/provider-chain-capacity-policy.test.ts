@@ -237,7 +237,14 @@ describe('política de cadeia — (c) lease grava o provider efetivo', () => {
     expect(insert).toBeDefined()
     expect(insert!.sql).toContain('provider')
     expect(insert!.sql).toContain('f.provider')
-    expect(insert!.sql).toContain("COALESCE(VALUES(provider), provider)")
+    // Block 3672 (07/12): `provider` sem qualificar no ON DUPLICATE colide com
+    // `f.provider` do SELECT (ambos em "field list") → MySQL 1052 em runtime.
+    // A atribuição precisa qualificar a tabela de destino; a forma antiga é
+    // regressão proibida (prova real em analysis-lease-provider-mysql-regression.test.ts).
+    expect(insert!.sql).toContain(
+      'motor_active_executions.provider = COALESCE(VALUES(provider), motor_active_executions.provider)',
+    )
+    expect(insert!.sql).not.toMatch(/[\s(]provider = COALESCE/) // forma ambígua (block 3672)
   })
 })
 
