@@ -51,7 +51,7 @@ describe('DeployConsumer.syncBaseBranchWithOrigin', () => {
   it('adianta o checkout via merge --ff-only quando a base local está em lag puro e checked-out', async () => {
     gitHandler = baseHandler({
       [`fetch --quiet origin ${BRANCH}`]: { ok: true },
-      'rev-parse FETCH_HEAD': { ok: true, stdout: `${REMOTE}\n` },
+      [`rev-parse --verify refs/remotes/origin/${BRANCH}`]: { ok: true, stdout: `${REMOTE}\n` },
       [`rev-parse ${BRANCH}`]: { ok: true, stdout: `${LOCAL}\n` },
       [`merge-base --is-ancestor ${LOCAL} ${REMOTE}`]: { ok: true },
       'symbolic-ref -q --short HEAD': { ok: true, stdout: `${BRANCH}\n` },
@@ -62,11 +62,16 @@ describe('DeployConsumer.syncBaseBranchWithOrigin', () => {
 
     expect(calls.map(c => c.slice(1).join(' '))).toContain(`merge --ff-only ${REMOTE}`)
     expect(calls.some(c => c[1] === 'update-ref')).toBe(false)
+    // Regressão 0e989d68: o sync NUNCA lê FETCH_HEAD (global do repositório,
+    // sobrescrevível por fetch concorrente de outra branch entre o fetch e o
+    // rev-parse). A fonte é a ref rastreada por-branch.
+    expect(calls.some(c => c.includes('FETCH_HEAD'))).toBe(false)
+    expect(calls.map(c => c.slice(1).join(' '))).toContain(`rev-parse --verify refs/remotes/origin/${BRANCH}`)
   })
 
   it('move apenas o ref (update-ref) quando a branch não está checked-out em nenhum worktree', async () => {
     gitHandler = baseHandler({
-      'rev-parse FETCH_HEAD': { ok: true, stdout: `${REMOTE}\n` },
+      [`rev-parse --verify refs/remotes/origin/${BRANCH}`]: { ok: true, stdout: `${REMOTE}\n` },
       [`rev-parse ${BRANCH}`]: { ok: true, stdout: `${LOCAL}\n` },
       [`merge-base --is-ancestor ${LOCAL} ${REMOTE}`]: { ok: true },
       'symbolic-ref -q --short HEAD': { ok: true, stdout: 'outra-branch\n' },
@@ -81,7 +86,7 @@ describe('DeployConsumer.syncBaseBranchWithOrigin', () => {
 
   it('não toca no ref quando a base local divergiu de origin (não-ff)', async () => {
     gitHandler = baseHandler({
-      'rev-parse FETCH_HEAD': { ok: true, stdout: `${REMOTE}\n` },
+      [`rev-parse --verify refs/remotes/origin/${BRANCH}`]: { ok: true, stdout: `${REMOTE}\n` },
       [`rev-parse ${BRANCH}`]: { ok: true, stdout: `${LOCAL}\n` },
       [`merge-base --is-ancestor ${LOCAL} ${REMOTE}`]: { ok: false },
     })
@@ -102,7 +107,7 @@ describe('DeployConsumer.syncBaseBranchWithOrigin', () => {
 
   it('não mexe em checkout alheio: branch ocupada por outro worktree é ignorada', async () => {
     gitHandler = baseHandler({
-      'rev-parse FETCH_HEAD': { ok: true, stdout: `${REMOTE}\n` },
+      [`rev-parse --verify refs/remotes/origin/${BRANCH}`]: { ok: true, stdout: `${REMOTE}\n` },
       [`rev-parse ${BRANCH}`]: { ok: true, stdout: `${LOCAL}\n` },
       [`merge-base --is-ancestor ${LOCAL} ${REMOTE}`]: { ok: true },
       'symbolic-ref -q --short HEAD': { ok: false, stdout: '' },
@@ -119,12 +124,12 @@ describe('DeployConsumer.promote — sincroniza a base antes de decidir', () => 
   it('após o sync, considera o commit já promovido e pula merge/push', async () => {
     gitHandler = baseHandler({
       'rev-parse --show-toplevel': { ok: true, stdout: '/repo\n' },
-      'rev-parse FETCH_HEAD': { ok: true, stdout: `${REMOTE}\n` },
+      [`rev-parse --verify refs/remotes/origin/${BRANCH}`]: { ok: true, stdout: `${REMOTE}\n` },
       [`rev-parse ${BRANCH}`]: { ok: true, stdout: `${LOCAL}\n` },
       [`merge-base --is-ancestor ${LOCAL} ${REMOTE}`]: { ok: true },
       'symbolic-ref -q --short HEAD': { ok: true, stdout: `${BRANCH}\n` },
       [`merge --ff-only ${REMOTE}`]: { ok: true },
-      [`merge-base --is-ancestor ${EXPECTED} ${BRANCH}`]: { ok: true },
+      [`merge-base --is-ancestor ${EXPECTED} refs/remotes/origin/${BRANCH}`]: { ok: true },
     })
     const consumer = new DeployConsumer({} as never, {} as never, {} as never)
     await expect(consumerPromote(consumer)('/repo', BRANCH, EXPECTED)).resolves.toBeUndefined()
@@ -132,7 +137,7 @@ describe('DeployConsumer.promote — sincroniza a base antes de decidir', () => 
     const joined = calls.map(c => c.slice(1).join(' '))
     expect(joined).toContain('fetch --quiet origin base-desenvolvimento')
     expect(joined.indexOf('merge --ff-only bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'))
-      .toBeLessThan(joined.indexOf(`merge-base --is-ancestor ${EXPECTED} ${BRANCH}`))
+      .toBeLessThan(joined.indexOf(`merge-base --is-ancestor ${EXPECTED} refs/remotes/origin/${BRANCH}`))
     expect(calls.some(c => c[1] === 'worktree' && c[2] === 'add')).toBe(false)
     expect(calls.some(c => c[1] === 'push')).toBe(false)
   })
@@ -158,7 +163,7 @@ describe('DeployConsumer.composeBatch — compõe sobre a base sincronizada', ()
   it('sincroniza antes do worktree add e não reempilha patches já presentes na base', async () => {
     gitHandler = baseHandler({
       'rev-parse --show-toplevel': { ok: true, stdout: '/repo\n' },
-      'rev-parse FETCH_HEAD': { ok: true, stdout: `${REMOTE}\n` },
+      [`rev-parse --verify refs/remotes/origin/${BRANCH}`]: { ok: true, stdout: `${REMOTE}\n` },
       [`rev-parse ${BRANCH}`]: { ok: true, stdout: `${LOCAL}\n` },
       [`merge-base --is-ancestor ${LOCAL} ${REMOTE}`]: { ok: true },
       'symbolic-ref -q --short HEAD': { ok: true, stdout: `${BRANCH}\n` },
