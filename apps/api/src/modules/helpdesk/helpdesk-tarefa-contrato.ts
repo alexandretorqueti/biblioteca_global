@@ -38,6 +38,20 @@ export const TOKEN_CONTRATO_TAREFA = "criar_tarefa"
 export const INSTRUCAO_CONTRATO_TAREFA_HELPDESK =
   'Ao identificar uma solicitação de alteração, responda normalmente ao usuário e, no FINAL da resposta, inclua UMA única linha com o bloco de contrato no formato exato: criar_tarefa {"titulo":"<título objetivo da solicitação>","descricao":"<descrição completa da solicitação>"} — JSON válido em UMA linha única, sem aspas internas nem quebras de linha. O sistema remove essa linha do texto visível e cria a tarefa draft automaticamente.'
 
+/**
+ * Prompt curto do retry corretivo (subtarefa 3 — task
+ * helpdesk-contrato-garantias): usado quando a resposta do agente não contém
+ * nenhum token de contrato e a pergunta é solicitação clara de alteração.
+ * Cita literalmente a instrução canônica (`INSTRUCAO_CONTRATO_TAREFA_HELPDESK`)
+ * e pede apenas a reemissão da MESMA resposta final com a linha de contrato —
+ * sem re-argumentar o conteúdo. O eco dessa chamada nunca é persistido nem
+ * enviado ao core; só o contrato extraído dele é aproveitado.
+ */
+export const PROMPT_RETRY_CONTRATO_TAREFA =
+  "Sua resposta final não incluiu a linha de contrato de tarefa. " +
+  "Reemita a MESMA resposta final que você já deu ao usuário — não altere nem re-argumente o conteúdo — " +
+  `apenas cumprindo agora a seguinte instrução: ${INSTRUCAO_CONTRATO_TAREFA_HELPDESK}`
+
 /** Limite da coluna `text` em helpdesk_mensagens (varchar 10000). */
 export const LIMITE_TEXTO_MENSAGEM = 10_000
 

@@ -25,6 +25,8 @@ import {
   MOTIVO_TAREFA_DRAFT_PROJETO_NAO_CADASTRADO,
   textoReutilizacaoTarefa,
   normalizarTituloTarefa,
+  PROMPT_RETRY_CONTRATO_TAREFA,
+  type ContratoTarefaHelpDesk,
 } from "./helpdesk-tarefa-contrato"
 import { ehSolicitacaoAlteracao } from "./helpdesk-intencao-alteracao"
 
@@ -355,6 +357,23 @@ export class HelpDeskService implements OnModuleInit {
       return { ok: true, messageId: jaPersistida.id, resposta: jaPersistida.text, reprocessada, tarefa: null }
     }
 
+    // Retry corretivo (subtarefa 3 — task helpdesk-contrato-garantias): quando
+    // a resposta não contém NENHUM token de contrato e a pergunta é solicitação
+    // clara de alteração, pede UMA única vez ao mesmo agente (mesma sessionKey)
+    // que reemita a resposta final com a linha canônica. Guardas: máximo 1 retry
+    // por resposta persistida (sem recursão — o resultado do retry nunca
+    // re-dispara retry); não re-perguntar em turno encerrado (resposta
+    // reprocessada); token presente mesmo inválido pertence a outro caso (o do
+    // retry não dispara). O eco do retry NUNCA é persistido nem enviado ao core:
+    // apenas o contrato recuperado alimenta o caminho canônico abaixo, e o
+    // texto visível permanece o da resposta original. Sem contrato recuperado,
+    // o fluxo segue exatamente como antes (entrada do fallback sem perda).
+    let contratoRecuperado: ContratoTarefaHelpDesk | null = null
+    if (!contrato && !tokenPresente && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)) {
+      contratoRecuperado = await this.tentarRetryContrato(input.sessaoId, input.sessionKey, input.cursor, sessao.projetoId)
+    }
+    const contratoEfetivo = contrato ?? contratoRecuperado
+
     // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
     // persistida com um SUFIXO explícito de falha (TEXTO_FALHA_TAREFA_DRAFT)
     // — nunca em silêncio — e o usuário não perde o texto. A falha também
@@ -363,8 +382,8 @@ export class HelpDeskService implements OnModuleInit {
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
     let falhaTarefaDraft = false
-    if (contrato) {
-      const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
+    if (contratoEfetivo) {
+      const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contratoEfetivo.titulo, contratoEfetivo.descricao)
       if ("motivoFalha" in resultado) {
         falhaTarefaDraft = true
         this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
@@ -420,6 +439,54 @@ export class HelpDeskService implements OnModuleInit {
     if (casoConformidade) this.publicarConformidadeContrato(sessao, input.sessaoId, casoConformidade)
 
     return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }
+  }
+
+  /**
+   * Retry corretivo (subtarefa 3 — task helpdesk-contrato-garantias): UMA
+   * única re-chamada ao mesmo agente/sessionKey via `bridge.sendWithChain`,
+   * com o prompt curto canônico (`PROMPT_RETRY_CONTRATO_TAREFA`, que cita
+   * `INSTRUCAO_CONTRATO_TAREFA_HELPDESK`), pedindo apenas a reemissão da
+   * resposta final com a linha de contrato — sem re-argumentar o conteúdo.
+   * Sem timeout próprio: usa o padrão do bridge (`sendWithChain` →
+   * `aguardarResposta`, correlação posicional pela âncora do prompt enviado).
+   * Nunca persiste nem reencaminha o eco: devolve o contrato recuperado pelo
+   * parser tolerante ou `null` (!ok, processing, sem resposta textual, sem
+   * contrato válido no eco ou qualquer falha — fluxo segue para o fallback).
+   * O resultado nunca re-dispara retry (chamada única, sem recursão).
+   */
+  private async tentarRetryContrato(
+    sessaoId: number,
+    sessionKey: string,
+    cursor: string | null,
+    projetoId: number,
+  ): Promise<ContratoTarefaHelpDesk | null> {
+    try {
+      if (!this.bridge.isConfigured()) return null
+      const modelChain = await this.obterCadeiaModelos(projetoId, "analysis")
+      if (modelChain.length === 0) return null
+
+      const enviado = await this.bridge.sendWithChain({
+        sessionKey,
+        text: PROMPT_RETRY_CONTRATO_TAREFA,
+        modelChain,
+        cursor,
+      })
+      if (!enviado.ok || enviado.processing || typeof enviado.responseText !== "string") {
+        this.logger.warn(`Retry corretivo sem resposta textual útil (sessao=${sessaoId}); seguindo sem contrato do agente`)
+        return null
+      }
+
+      const recuperado = extrairContratoTarefa(enviado.responseText)
+      if (!recuperado.contrato) {
+        this.logger.warn(`Retry corretivo não emitiu contrato válido (sessao=${sessaoId}, tokenPresente=${recuperado.tokenPresente})`)
+        return null
+      }
+      this.logger.log(`Contrato de tarefa recuperado por retry corretivo (sessao=${sessaoId})`)
+      return recuperado.contrato
+    } catch (err: unknown) {
+      this.logger.warn(`Retry corretivo falhou (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
   }
 
   /**

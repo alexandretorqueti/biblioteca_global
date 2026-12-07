@@ -8,7 +8,7 @@ import {
   MARCADOR_FALHA_GATEWAY,
   MARCADOR_FALHA_STREAM,
 } from "../helpdesk.bridge"
-import { INSTRUCAO_CONTRATO_TAREFA_HELPDESK, TEXTO_FALHA_TAREFA_DRAFT } from "../helpdesk-tarefa-contrato"
+import { INSTRUCAO_CONTRATO_TAREFA_HELPDESK, PROMPT_RETRY_CONTRATO_TAREFA, TEXTO_FALHA_TAREFA_DRAFT } from "../helpdesk-tarefa-contrato"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
 
@@ -23,6 +23,8 @@ function makeService(options: {
   insercoes?: Array<{ sessaoId: number; role: string; text: string }>
   publicarHelpDesk?: Array<Record<string, unknown>>
   reconcilerConfig?: { intervalMs: number; tetoMs: number }
+  /** Última pergunta do usuário no core (âncora do detector de intenção — subtarefa 3). */
+  ultimaPerguntaCore?: string
 }) {
   const catalogDb = {
     select: () => ({
@@ -63,7 +65,7 @@ function makeService(options: {
           where: vi.fn().mockReturnValue({
             limit: vi.fn().mockResolvedValue([]),
             orderBy: vi.fn().mockReturnValue({
-              limit: vi.fn().mockResolvedValue([]),
+              limit: vi.fn().mockResolvedValue(options.ultimaPerguntaCore ? [{ text: options.ultimaPerguntaCore }] : []),
             }),
           }),
         }),
@@ -609,5 +611,178 @@ describe("Catálogo de prompts — helpdesk_atendimento (subtarefa 2)", () => {
     // completo (sem '\\n' literal, sem tools fictícias) vive em:
     //   projects/gerenteagentes/__tests__/prompts-agentes.spec.ts
     expect(PROMPT_HELPDESK_ESPERADO).toBe('criar_tarefa {"titulo":')
+  })
+})
+
+describe("HelpDeskService — retry corretivo do contrato (subtarefa 3)", () => {
+  const BLOCO_RETRY = 'criar_tarefa {"titulo":"Adicionar exportação CSV","descricao":"Adicionar exportação CSV no relatório"}'
+  const PERGUNTA_ALTERACAO = "adicione um botão de exportação em CSV no relatório"
+  const RESPOSTA_SEM_CONTRATO = "Claro! Vou orientar sobre a exportação em CSV."
+
+  interface RetornoSend {
+    ok: boolean
+    runId?: string
+    responseText?: string
+    processing?: boolean
+    retryable?: boolean
+  }
+
+  function makeServiceRetry(options: {
+    /** Resposta bruta do agente no console (sem contrato, por padrão). */
+    respostaBruta?: string
+    historico?: Array<{ id: string; role: string; text: string }>
+    /** Última pergunta do usuário no core — âncora do detector de intenção. */
+    ultimaPerguntaCore?: string
+    cursor?: string | null
+    /** Resultado devolvido pela (única) chamada de retry via bridge. */
+    sendResult?: RetornoSend
+  } = {}) {
+    const historico = options.historico ?? [
+      { id: "10", role: "user", text: options.ultimaPerguntaCore ?? PERGUNTA_ALTERACAO },
+      { id: "11", role: "assistant", text: options.respostaBruta ?? RESPOSTA_SEM_CONTRATO },
+    ]
+    const base = makeService({
+      historico,
+      cursor: options.cursor ?? null,
+      ultimaPerguntaCore: options.ultimaPerguntaCore ?? PERGUNTA_ALTERACAO,
+    })
+    const sendWithChain = vi.fn(async () =>
+      options.sendResult ?? { ok: true, runId: "retry-1", responseText: `Segue a resposta final reemitida.\n\n${BLOCO_RETRY}` },
+    )
+    ;(base.bridge as Record<string, unknown>).sendWithChain = sendWithChain
+    const gerenteAgentes = {
+      criarTarefa: vi.fn(async () => ({ id: 88, externalId: "task-p3-88", status: "draft" })),
+      resolverPromptAtendimentoHelpDesk: vi.fn(async () => "PROMPT ATIVO"),
+    }
+    const service = new HelpDeskService(
+      base.factory as never,
+      base.coreDb as never,
+      base.bridge as never,
+      gerenteAgentes as never,
+      base.realtime as never,
+      undefined as never,
+      undefined as never,
+    )
+    const persistir = () =>
+      service.persistirRespostaAgente({
+        sessaoId: 1,
+        sessionKey: "agent:agente:2_1",
+        cursor: options.cursor ?? null,
+        usuarioId: 1,
+      })
+    return { service, base, sendWithChain, gerenteAgentes, insercoes: base.insercoes, persistir }
+  }
+
+  it("sem token + solicitação de alteração → EXATAMENTE 1 retry com o prompt canônico; contrato recuperado cria draft pelo caminho canônico", async () => {
+    const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry()
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+
+    // Uma única re-chamada, mesma sessionKey, prompt curto citando a instrução.
+    expect(sendWithChain).toHaveBeenCalledTimes(1)
+    const envio = (sendWithChain as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as {
+      sessionKey?: string; text?: string; modelChain?: unknown; cursor?: string | null
+    }
+    expect(envio.sessionKey).toBe("agent:agente:2_1")
+    expect(envio.text).toBe(PROMPT_RETRY_CONTRATO_TAREFA)
+    expect(envio.text).toContain(INSTRUCAO_CONTRATO_TAREFA_HELPDESK)
+    expect(envio.modelChain).toEqual([{ modelo: "modelo-teste" }])
+    expect(envio.cursor).toBeNull()
+
+    // Draft criada pelo caminho canônico (criarTarefaDraft), com o contrato do retry.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
+    expect(args[1].titulo).toBe("Adicionar exportação CSV")
+    expect(String(args[1].descricao)).toContain(RESPOSTA_SEM_CONTRATO)
+    expect(String(args[1].descricao)).toContain("Solicitação original:")
+    expect(args[1].status).toBe("draft")
+    expect(args[1].autoStart).toBe(false)
+    expect(args[1].ator).toBe("helpdesk:2")
+
+    // Texto persistido: a resposta ORIGINAL + confirmação normal — nunca o eco
+    // do retry, nunca o bloco cru.
+    expect(resultado.resposta).toContain(RESPOSTA_SEM_CONTRATO)
+    expect(resultado.resposta).toContain("Solicitação registrada como tarefa draft task-p3-88 (id 88)")
+    expect(resultado.resposta).not.toContain("criar_tarefa")
+    expect(resultado.resposta).not.toContain("Segue a resposta final reemitida.")
+    expect(insercoes).toHaveLength(1)
+    expect(insercoes[0]?.text).toBe(resultado.resposta)
+  })
+
+  it("NÃO retry quando o token está presente (mesmo com JSON inválido)", async () => {
+    const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
+      respostaBruta: 'Vou encaminhar.\ncriar_tarefa {"titulo":"quebrado"',
+    })
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+    expect(sendWithChain).not.toHaveBeenCalled()
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    expect(insercoes[0]?.text).toContain("Vou encaminhar.")
+  })
+
+  it("NÃO retry em consulta pura sem token (intenção de alteração ausente)", async () => {
+    const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
+      ultimaPerguntaCore: "como faço para consultar clientes?",
+      respostaBruta: "Você pode consultar em Menu > Clientes.",
+    })
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+    expect(sendWithChain).not.toHaveBeenCalled()
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    expect(insercoes[0]?.text).toBe("Você pode consultar em Menu > Clientes.")
+  })
+
+  it("NÃO retry em resposta reprocessada (turno encerrado — não re-perguntar ao agente)", async () => {
+    const { sendWithChain, gerenteAgentes, persistir } = makeServiceRetry({ cursor: "10" })
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+    expect(resultado.reprocessada).toBe(true)
+    expect(sendWithChain).not.toHaveBeenCalled()
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+  })
+
+  it("retry !ok → segue sem contrato, exatamente 1 chamada, sem eco persistido e sem tarefa", async () => {
+    const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
+      sendResult: { ok: false, retryable: false },
+    })
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+    expect(sendWithChain).toHaveBeenCalledTimes(1)
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    expect(insercoes).toHaveLength(1)
+    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+  })
+
+  it("retry processing (sem resposta textual no tempo do bridge) → segue sem contrato, sem eco", async () => {
+    const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
+      sendResult: { ok: true, processing: true, runId: "run-p" },
+    })
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+    expect(sendWithChain).toHaveBeenCalledTimes(1)
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+  })
+
+  it("eco do retry sem contrato válido → NÃO re-dispara retry (exatamente 1 chamada) e não cria tarefa", async () => {
+    const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
+      sendResult: { ok: true, runId: "retry-1", responseText: "Desculpe, não entendi o pedido." },
+    })
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+    expect(sendWithChain).toHaveBeenCalledTimes(1)
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+  })
+
+  it("eco do retry com token apenas inválido → sem contrato aproveitado, sem recursão", async () => {
+    const { sendWithChain, gerenteAgentes, insercoes, persistir } = makeServiceRetry({
+      sendResult: { ok: true, runId: "retry-1", responseText: 'criar_tarefa {"titulo":' },
+    })
+    const resultado = await persistir()
+    expect(resultado.ok).toBe(true)
+    expect(sendWithChain).toHaveBeenCalledTimes(1)
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
   })
 })
