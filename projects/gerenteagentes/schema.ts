@@ -695,6 +695,58 @@ export const motorAgentSessionMessages = mysqlTable("motor_agent_session_message
 })
 
 /**
+ * Revisões de subtarefas (tarefa task-p2-1206, migration 0119).
+ * Espelho do DDL em projects/gerenteagentes/migrations/0119_motor_subtask_reviews.sql
+ * e do contrato em docs/REVISAO-ANALISTA-SUBTAREFAS.md §5. `subtarefa_id` é
+ * referência LÓGICA (sem FK física, por decisão registrada no cabeçalho da
+ * migration). Sessão do revisor usa `motor_agent_sessions` (close_reason
+ * varchar(100) livre aceita review_approved|review_rejected|review_unavailable).
+ */
+export const motorSubtaskReviews = mysqlTable("motor_subtask_reviews", {
+  id: bigint("id", { mode: "number", unsigned: true })
+    .primaryKey()
+    .autoincrement(),
+  subtarefaId: bigint("subtarefa_id", { mode: "number", unsigned: true }).notNull(),
+  executionId: varchar("execution_id", { length: 100 }).notNull(),
+  /** Rodada de revisão (loop corretivo). */
+  round: int("round").notNull(),
+  /** 1 | 2 (segunda opinião). */
+  opinionIndex: int("opinion_index").notNull(),
+  model: varchar("model", { length: 200 }),
+  sessionKey: varchar("session_key", { length: 300 }),
+  /** aprovado | reprovado | unavailable. */
+  verdict: varchar("verdict", { length: 20 }).notNull(),
+  /** Confiança declarada pelo revisor (0-100). */
+  confidence: int("confidence"),
+  /** Confiança após rebaixamentos V2/V3/V4. */
+  confidenceEffective: int("confidence_effective"),
+  summary: text("summary"),
+  reasons: json("reasons"),
+  guidance: text("guidance"),
+  devJustification: text("dev_justification"),
+  criteriaTotal: int("criteria_total"),
+  criteriaAnswered: int("criteria_answered"),
+  citationsTotal: int("citations_total"),
+  citationsValid: int("citations_valid"),
+  citationsInvalid: json("citations_invalid"),
+  effortFlag: boolean("effort_flag").notNull().default(false),
+  /** Veredito da rodada (só na opinião final). */
+  effectiveVerdict: varchar("effective_verdict", { length: 20 }),
+  divergent: boolean("divergent").notNull().default(false),
+  warnings: json("warnings"),
+  /** `git diff --name-only` (insumo V7). */
+  filesChanged: json("files_changed"),
+  mergedAt: timestamp("merged_at"),
+  /** survived | regressed (V7). */
+  outcome: varchar("outcome", { length: 20 }),
+  outcomeEvidence: varchar("outcome_evidence", { length: 400 }),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+}, (table) => ({
+  subtarefaRoundIdx: index("idx_subtarefa_round").on(table.subtarefaId, table.round),
+  outcomePendingIdx: index("idx_outcome_pending").on(table.effectiveVerdict, table.mergedAt, table.outcome),
+}))
+
+/**
  * Histórico persistente de sessões do analista no nível da tarefa.
  * Permite consultar a sessão do analista mesmo após a sessão operacional ser apagada.
  * Suporta múltiplas sessões por tarefa (escalonamento) com ordenação determinística.
