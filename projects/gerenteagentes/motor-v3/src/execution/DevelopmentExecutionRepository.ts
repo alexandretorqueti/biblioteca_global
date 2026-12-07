@@ -861,6 +861,13 @@ export class MySqlDevelopmentExecutionRepository {
           await this.insertOutbox(connection, recoveryMessage)
         }
         await this.wakeCapacityWaiters(connection, next)
+        // Regressão 2026-12-07 (bloco Revisão do Analista): o wake de dependentes
+        // na CONCLUSÃO (tarefa 1121) só existia no caminho sem-código; o caminho
+        // de código dependia da rede pós-deploy. Com deploy por bloco
+        // (aguardando_bloco), o deploy nunca sai antes do bloco fechar e o bloco
+        // nunca fecha sem os dependentes — deadlock circular. A conclusão é o
+        // único fato confiável: acordar dependentes AQUI, na mesma transação.
+        await this.enqueueSatisfiedDependentResumes(connection, context.databaseTaskId, next)
       }
       await this.realtime.append(connection, context.databaseTaskId, beforeStatus, {
         type: 'subtask.status.changed', subtaskId: context.subtaskId,
@@ -1860,6 +1867,9 @@ export class MySqlDevelopmentExecutionRepository {
     await connection.query('DELETE FROM motor_execution_wait_queue WHERE tarefa_id = ?', [task.id])
     await this.clearCapacityWait(connection, task.id)
     await this.wakeCapacityWaiters(connection, taskCompleted)
+    // Mesmo gatilho do caminho canônico (completeVerification/completeNoCodeExecution):
+    // conclusão reconciliada também libera dependentes sem esperar deploy.
+    await this.enqueueSatisfiedDependentResumes(connection, task.id, taskCompleted)
     await this.realtime.append(connection, task.id, beforeStatus, {
       after: await this.taskStatus(connection, task.id),
     })
@@ -2021,6 +2031,10 @@ export class MySqlDevelopmentExecutionRepository {
    * Tarefa 1121: a conclusão (terminal_status='completed') pode liberar
    * dependentes de qualquer tipo conhecido — inclusive desenvolvimento, sem
    * esperar o deploy (o deploy não é mais requisito de satisfação).
+   * Chamado pelos TRÊS caminhos terminais: completeVerification (código),
+   * completeNoCodeExecution (sem código) e completeIfAllSubtasksFinal
+   * (reconciliado) — regressão 2026-12-07: faltar no caminho de código
+   * deadlocked o deploy por bloco (dependentes esperavam pós-deploy).
    */
   private async enqueueSatisfiedDependentResumes(connection: PoolConnection, completedTaskId: number, source: QueueMessage): Promise<void> {
     const [result] = await connection.query<Array<RowDataPacket & { id: number; external_id: string | null }>>(
