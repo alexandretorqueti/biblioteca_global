@@ -58,7 +58,7 @@ export async function loadFeatureContextData(pool: Pool, taskId: string): Promis
   if (!featureRow) return null
 
   const [siblingRows] = await pool.query<RowDataPacket[]>(
-    `SELECT t.id, t.external_id, t.titulo, t.status, t.paused_at, f.terminal_status,
+    `SELECT t.id, t.external_id, t.titulo, t.paused_at, f.terminal_status,
             (SELECT COUNT(*) FROM subtarefas s WHERE s.tarefa_id = t.id) AS subtask_total,
             (SELECT COUNT(*) FROM subtarefas s
               WHERE s.tarefa_id = t.id
@@ -93,7 +93,13 @@ export async function loadFeatureContextData(pool: Pool, taskId: string): Promis
  * 1. `task_runtime_facts.terminal_status` vence (completed/cancelled/failed);
  * 2. `paused_at` → pausada;
  * 3. contagem de subtarefas finais vs. total → progresso aproximado;
- * 4. fallback: `tarefas.status` bruto.
+ * 4. fallback: `desconhecido`.
+ *
+ * ATENÇÃO: `tarefas` NÃO tem coluna `status` (o status de negócio é derivado —
+ * ver `DerivedTaskStatusResolver`). Selecionar `t.status` aqui causa
+ * `ER_BAD_FIELD_ERROR: Unknown column 't.status' in 'field list'` e derruba a
+ * análise de QUALQUER tarefa com `funcionalidade_id` (incidente task-p2-1208,
+ * bloqueio 3664). Regressão: test/feature-context-data-mysql-regression.test.ts.
  */
 function approximateSiblingStatus(row: RowDataPacket): string {
   const terminal = row.terminal_status == null ? null : String(row.terminal_status).trim()
@@ -103,6 +109,5 @@ function approximateSiblingStatus(row: RowDataPacket): string {
   const final = Number(row.subtask_final ?? 0)
   if (total > 0 && final >= total) return `subtarefas finalizadas (${final}/${total})`
   if (total > 0) return `em andamento (${final}/${total} subtarefas finalizadas)`
-  const raw = row.status == null ? null : String(row.status).trim()
-  return raw !== null && raw !== '' ? raw : 'desconhecido'
+  return 'desconhecido'
 }
