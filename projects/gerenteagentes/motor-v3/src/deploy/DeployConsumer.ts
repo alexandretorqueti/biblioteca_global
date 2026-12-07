@@ -988,7 +988,12 @@ export class DeployConsumer {
   private async syncBaseBranchWithOrigin(repo: string, baseBranch: string): Promise<void> {
     try {
       await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repo, encoding: 'utf8', timeout: 120_000 })
-      const { stdout: remoteOut } = await execFileAsync('git', ['rev-parse', 'FETCH_HEAD'], { cwd: repo, encoding: 'utf8' })
+      // FETCH_HEAD é arquivo GLOBAL do repositório: um fetch concorrente de
+      // OUTRA branch (ex.: integração GF5 de feat/<slug>) o sobrescreve entre
+      // o nosso fetch e o rev-parse, e a base seria adiantada para um commit
+      // alheio (incidente 0e989d68, 2026-12-07). A ref remota rastreada é
+      // por-branch e imune a essa corrida.
+      const { stdout: remoteOut } = await execFileAsync('git', ['rev-parse', '--verify', `refs/remotes/origin/${baseBranch}`], { cwd: repo, encoding: 'utf8' })
       const remoteCommit = remoteOut.trim()
       if (!/^[a-f0-9]{7,64}$/i.test(remoteCommit)) return
       const { stdout: localOut } = await execFileAsync('git', ['rev-parse', baseBranch], { cwd: repo, encoding: 'utf8' })
@@ -1017,12 +1022,23 @@ export class DeployConsumer {
 
   private async promote(repoPath: string, baseBranch: string, expectedCommit: string, options: { projectLayout?: 'monorepo' | 'standalone'; gitRemote?: string | null } = {}): Promise<void> {
     const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: repoPath, encoding: 'utf8' }); const repo = stdout.trim()
+    const pushRemote = options.projectLayout === 'standalone'
+      ? String(options.gitRemote ?? '').trim()
+      : 'origin'
     await this.syncBaseBranchWithOrigin(repo, baseBranch)
-    if (await execFileAsync('git', ['merge-base', '--is-ancestor', expectedCommit, baseBranch], { cwd: repo }).then(() => true, () => false)) {
+    // A verdade sobre "já promovido" é o REMOTO, não o ref local: uma base
+    // local contaminada (ff para commit de outra branch) faria o gate pular o
+    // push e o lote morrer em deploy_failed no script remoto (incidente
+    // 0e989d68, 2026-12-07). Com a ref rastreada legível, gate e worktree
+    // partem dela; ilegível (offline/degradado), mantém o comportamento local.
+    const remoteBaseRef = `refs/remotes/${pushRemote || 'origin'}/${baseBranch}`
+    const { stdout: remoteBaseOut } = await execFileAsync('git', ['rev-parse', '--verify', remoteBaseRef], { cwd: repo, encoding: 'utf8' }).catch(() => ({ stdout: '' }))
+    const gateRef = /^[a-f0-9]{7,64}$/i.test(remoteBaseOut.trim()) ? remoteBaseRef : baseBranch
+    if (await execFileAsync('git', ['merge-base', '--is-ancestor', expectedCommit, gateRef], { cwd: repo }).then(() => true, () => false)) {
       return
     }
     const path = `${repo}/.motor-v3-deploy-${expectedCommit.slice(0, 12)}`
-    await execFileAsync('git', ['worktree', 'add', '--detach', path, baseBranch], { cwd: repo })
+    await execFileAsync('git', ['worktree', 'add', '--detach', path, gateRef], { cwd: repo })
     try {
       // A base pode avançar entre o gate do lote e a promoção. Fast-forward
       // rejeita até integrações independentes; um merge explícito preserva as
@@ -1031,9 +1047,6 @@ export class DeployConsumer {
       await execFileAsync('git', ['merge', '--no-ff', '--no-commit', expectedCommit], { cwd: path })
       await execFileAsync('git', ['diff', '--check'], { cwd: path })
       await execFileAsync('git', ['commit', '--no-edit'], { cwd: path })
-      const pushRemote = options.projectLayout === 'standalone'
-        ? String(options.gitRemote ?? '').trim()
-        : 'origin'
       if (options.projectLayout === 'standalone' && !pushRemote) throw new Error('Promoção standalone sem git_remote configurado')
       if (pushRemote === 'origin') await this.preflightGithubRemote(path)
       await execFileAsync('git', ['push', pushRemote, `HEAD:${baseBranch}`], { cwd: path })
@@ -1088,8 +1101,9 @@ export class DeployConsumer {
    * GF11 (subtarefa 4): resolve o estado atual de `origin/<baseBranch>` pelo
    * padrão GF6/GF8: fetch melhor esforço (falha de rede nunca interrompe o
    * lote — o push abaixo continua sendo o árbitro final de fast-forward),
-   * depois FETCH_HEAD, a ref remota rastreada e, em modo degradado, a ref
-   * local. Ilegível em tudo → `''`.
+   * depois a ref remota rastreada (`origin/<base>`, por-branch e imune à
+   * corrida do FETCH_HEAD global — incidente 0e989d68) e, em modo degradado,
+   * a ref local. Ilegível em tudo → `''`.
    */
   private async resolveOriginBaseCommit(repo: string, baseBranch: string, batchId: string): Promise<string> {
     await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repo, encoding: 'utf8', timeout: 120_000 })
@@ -1103,9 +1117,7 @@ export class DeployConsumer {
       execFileAsync('git', ['rev-parse', '--verify', ref], { cwd: repo, encoding: 'utf8' })
         .then(result => result.stdout.trim())
         .catch(() => '')
-    const fetched = await rev('FETCH_HEAD')
-    if (/^[a-f0-9]{7,64}$/i.test(fetched)) return fetched
-    const tracked = await rev(`origin/${baseBranch}`)
+    const tracked = await rev(`refs/remotes/origin/${baseBranch}`)
     if (/^[a-f0-9]{7,64}$/i.test(tracked)) return tracked
     const degraded = await rev(baseBranch)
     if (!/^[a-f0-9]{7,64}$/i.test(degraded)) {
@@ -1576,7 +1588,7 @@ export class DeployConsumer {
    *
    * Fluxo:
    * 1. Fonte do merge pelo padrão GF6/GF8: fetch best-effort de
-   *    `origin feat/<slug>` → FETCH_HEAD; sem origin, degrada para a ref local
+   *    `origin feat/<slug>` → ref remota rastreada (race-safe); sem origin, degrada para a ref local
    *    `feat/<slug>` (nenhuma exceção no modo degradado).
    * 2. Contenção de cada `requested_commit` membro na feat
    *    (`git merge-base --is-ancestor`). Ausência → evento estruturado
@@ -1617,7 +1629,9 @@ export class DeployConsumer {
           detail: error instanceof Error ? error.message : String(error),
         }))
       })
-    const originSha = await execFileAsync('git', ['rev-parse', '--verify', 'FETCH_HEAD'], { cwd: repo, encoding: 'utf8' })
+    // Ref rastreada por-branch em vez de FETCH_HEAD (global, sobrescrevível
+    // por fetch concorrente de outra branch — incidente 0e989d68, 2026-12-07).
+    const originSha = await execFileAsync('git', ['rev-parse', '--verify', `refs/remotes/origin/${branchRef}`], { cwd: repo, encoding: 'utf8' })
       .then(result => result.stdout.trim()).catch(() => '')
     const localSha = await execFileAsync('git', ['rev-parse', '--verify', branchRef], { cwd: repo, encoding: 'utf8' })
       .then(result => result.stdout.trim()).catch(() => '')
