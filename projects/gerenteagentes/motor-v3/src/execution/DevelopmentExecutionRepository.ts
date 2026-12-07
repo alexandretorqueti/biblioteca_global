@@ -9,6 +9,7 @@ import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.j
 import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import { providerFromModel, providerCapacityDecision } from './ProviderCapacity.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
+import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
 
 export interface ReservedSubtask {
@@ -963,7 +964,7 @@ export class MySqlDevelopmentExecutionRepository {
       })
       const [updated] = await connection.query<ResultSetHeader>(
         `UPDATE subtarefas SET status='blocked', resultado=?, updated_at=NOW() WHERE id=? AND status='running'`,
-        [reason.slice(0, 60_000), subtaskId],
+        [truncateResultadoUtf8(reason), subtaskId],
       )
       if (updated.affectedRows === 1) {
         await this.persistBlockerAndNotifyMonitor(connection, {
@@ -1174,7 +1175,7 @@ export class MySqlDevelopmentExecutionRepository {
       if (requeueCount <= maxRequeues) {
         await connection.query(
           `UPDATE subtarefas SET status='pending', resultado=?, updated_at=NOW() WHERE id=? AND status='running'`,
-          [`[read-loop-guard] ${diagnostico} Requeue ${requeueCount}/${maxRequeues}.`, subtaskId],
+          [truncateResultadoUtf8(`[read-loop-guard] ${diagnostico} Requeue ${requeueCount}/${maxRequeues}.`), subtaskId],
         )
         // Sem correlationId herdada (regra de raiz própria — incidente 1070):
         // rastreabilidade fica em causationId; a próxima SUBTASK_EXECUTION_REQUESTED
@@ -1196,7 +1197,7 @@ export class MySqlDevelopmentExecutionRepository {
       const blockReason = abort.reason === 'tool_loop' ? 'tool_loop_exhausted' : 'read_loop_exhausted'
       await connection.query(
         `UPDATE subtarefas SET status='blocked', resultado=?, updated_at=NOW() WHERE id=? AND status='running'`,
-        [`[read-loop-guard] ${diagnostico} Teto de ${maxRequeues} requeues consecutivos atingido — intervenção humana necessária.`, subtaskId],
+        [truncateResultadoUtf8(`[read-loop-guard] ${diagnostico} Teto de ${maxRequeues} requeues consecutivos atingido — intervenção humana necessária.`), subtaskId],
       )
       const message = createQueueMessage({
         type: 'SUBTASK_EXECUTION_BLOCKED',
@@ -1316,7 +1317,7 @@ export class MySqlDevelopmentExecutionRepository {
       const [updated] = await connection.query<ResultSetHeader>(
         `UPDATE subtarefas SET status = ?, resultado = ?, updated_at = NOW()
           WHERE id = ? AND status = 'running'`,
-        [nextStatus, result.response ?? result.error ?? null, context.subtaskId],
+        [nextStatus, truncateResultadoUtf8(result.response ?? result.error), context.subtaskId],
       )
       if (updated.affectedRows !== 1) throw new Error(`Subtarefa ${context.subtaskId} não está em execução`)
       await connection.query(
@@ -1516,7 +1517,7 @@ export class MySqlDevelopmentExecutionRepository {
       const [updated] = await connection.query<ResultSetHeader>(
         `UPDATE subtarefas SET status='blocked', resultado=?, updated_at=NOW()
           WHERE id=? AND status='running'`,
-        [reason.slice(0, 60_000), context.subtaskId],
+        [truncateResultadoUtf8(reason), context.subtaskId],
       )
       if (updated.affectedRows !== 1) throw new Error(`Subtarefa ${context.subtaskId} não está em execução`)
       await this.persistBlockerAndNotifyMonitor(connection, {
@@ -1573,7 +1574,7 @@ export class MySqlDevelopmentExecutionRepository {
                 completion_kind=CASE WHEN completion_kind IS NULL THEN 'no_code_change' ELSE completion_kind END
           WHERE id=? AND status='running'
             AND (completion_kind IN ('analysis','no_code_change','external_operation','code_change') OR (? = 1 AND completion_kind IS NULL))`,
-        [result, context.subtaskId, inferLegacyNoCodeChange ? 1 : 0],
+        [truncateResultadoUtf8(result), context.subtaskId, inferLegacyNoCodeChange ? 1 : 0],
       )
       if (updated.affectedRows !== 1) throw new Error(`Subtarefa analítica ${context.subtaskId} não está em execução`)
       const completed = createQueueMessage({
