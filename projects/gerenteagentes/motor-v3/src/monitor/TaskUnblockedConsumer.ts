@@ -55,6 +55,15 @@ const SUBTASK_TERMINAL_BLOCK_REASONS = new Set([
 ])
 
 /**
+ * Bloqueio durável do gate de capacidade (regra de ouro da spec
+ * politica-capacidade-provider.md): literal local no mesmo padrão dos demais
+ * deste arquivo — o canônico é `PROVIDER_CONFIG_UNRESOLVED_BLOCK_REASON` em
+ * src/execution/ProviderConfigBlock.ts (import direto criaria ciclo com a
+ * estação).
+ */
+const PROVIDER_CONFIG_UNRESOLVED_BLOCK_REASON = 'provider_config_unresolved'
+
+/**
  * Comando durável de retomada da programação. Literal local (mesmo padrão de
  * 'DEPLOY_REQUESTED'/'TASK_RESUME_REQUESTED' neste arquivo) para evitar ciclo
  * de import com src/execution.
@@ -142,6 +151,11 @@ export class TaskUnblockedConsumer {
           subtaskId: outcome.subtaskId ?? null,
           reopened: outcome.reopened,
         })
+        return
+      }
+      if (reason === PROVIDER_CONFIG_UNRESOLVED_BLOCK_REASON) {
+        const action = await this.resumeProviderConfigUnresolved(message, databaseTaskId)
+        await this.safeRecord(message.taskId, 'task_resumed_by_monitor', { blockReason: reason, action })
         return
       }
       await this.safeRecord(message.taskId, 'task_resumed_by_monitor', { blockReason: reason || null, action: 'noop' })
@@ -609,6 +623,43 @@ export class TaskUnblockedConsumer {
       payload: { resumedBy: 'monitor' },
     })
     await insertOutboxMessage(this.pool, resume)
+  }
+
+  /**
+   * Retomada de `provider_config_unresolved`: o bloqueio foi criado pelo claim
+   * quando nenhum par da cadeia tinha provider derivável (política anti-furo
+   * de cota). O operador corrige `project_model_selection.provider` e resolve
+   * o bloqueio no Mapa; a roteirização segue o `block_command` gravado pelo
+   * claim: `SUBTASK_EXECUTION_REQUESTED` → desenvolvimento (a subtarefa nunca
+   * foi claimada — permanece `pending`; publica
+   * `TASK_READY_FOR_PROGRAMMING`, que faz o `reserveNextSubtask` reclamar com
+   * a configuração corrigida), caso contrário → análise
+   * (`TASK_RESUME_REQUESTED`).
+   */
+  private async resumeProviderConfigUnresolved(source: QueueMessage, databaseTaskId: number): Promise<string> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { block_command: string | null }>>(
+      `SELECT block_command FROM bloqueios
+        WHERE tarefa_id = ? AND block_reason = ?
+        ORDER BY id DESC LIMIT 1`,
+      [databaseTaskId, PROVIDER_CONFIG_UNRESOLVED_BLOCK_REASON],
+    )
+    const command = String(rows[0]?.block_command ?? 'TASK_RESUME_REQUESTED')
+    if (command === 'SUBTASK_EXECUTION_REQUESTED') {
+      const connection = await this.pool.getConnection()
+      try {
+        await connection.beginTransaction()
+        await this.enqueueReadyForProgramming(connection, source, { reason: PROVIDER_CONFIG_UNRESOLVED_BLOCK_REASON })
+        await connection.commit()
+        return 'provider_config_ready_for_programming'
+      } catch (error) {
+        await connection.rollback()
+        throw error
+      } finally {
+        connection.release()
+      }
+    }
+    await this.enqueueResumeAnalysis(source, databaseTaskId)
+    return 'provider_config_analysis_resume'
   }
 
   private async resolveDatabaseTaskId(taskId: string): Promise<number | null> {

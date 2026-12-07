@@ -79,6 +79,11 @@ function makePool(options: {
     if (normalizedSql.includes('INSERT INTO motor_outbox')) {
       return [{ affectedRows: 1 }]
     }
+    // Cadeia DEV completa (spec politica-capacidade-provider): seleção por
+    // ordem com flag de cooldown. Cadeia vazia = defer_chain (sem gate).
+    if (normalizedSql.includes('AS in_cooldown')) {
+      return [[]]
+    }
     // Default
     return [{}]
   })
