@@ -2,16 +2,29 @@
  * helpdesk-tarefa-contrato.ts — Contrato machine-readable de criação de tarefa
  * emitido pelo agente HelpDesk na resposta ao usuário.
  *
- * Formato EXATO (linha única, coberto por teste):
+ * Formato canônico (o único ensinado por `INSTRUCAO_CONTRATO_TAREFA_HELPDESK`
+ * — o texto do prompt não muda por causa das tolerâncias abaixo):
  *   criar_tarefa {"titulo":"...","descricao":"..."}
  *
- * A instrução ao agente (catálogo de prompts e fallback do bridge) deve usar
- * este mesmo texto canônico: `INSTRUCAO_CONTRATO_TAREFA_HELPDESK`. O formato
- * é espelhado e testado em ambos os lados (backend e prompt).
+ * `extrairContratoTarefa` é tolerante a variações comuns de emissão do modelo,
+ * para que a solicitação nunca se perca por formatação (tolerâncias (a)-(e),
+ * cada uma coberta por teste unitário em
+ * __tests__/helpdesk-tarefa-contrato.spec.ts):
+ *   (a) bloco dentro de code fence (``` ou ~~~) — o fence que só envolve o
+ *       bloco é removido junto do texto visível;
+ *   (b) JSON multi-linha, desde que a linha inicial comece com o token;
+ *   (c) aspas curvas (“ ” ’ ‘) na estrutura do JSON — normalizadas para
+ *       retas antes do parse (apenas para o parse; nunca no texto visível);
+ *   (d) texto colado após o JSON — o objeto termina na chave de fechamento
+ *       balanceada e o resto da linha é ignorado;
+ *   (e) token em qualquer capitalização (CRIAR_TAREFA, criar_Tarefa ...).
  *
  * O bloco é extraído no ponto único de persistência da resposta do agente
  * (persistirRespostaAgente), removido do texto visível e substituído pela
- * confirmação da tarefa draft criada. Sem bloco → nenhuma tarefa é criada.
+ * confirmação da tarefa draft criada. Sem bloco reconhecido → nenhuma tarefa
+ * é criada e o texto é persistido (com a sanitização padrão). O campo
+ * `tokenPresente` distingue "token com JSON irrecuperável" de "sem token",
+ * servindo de base às métricas de conformidade da resposta.
  */
 
 /** Token do contrato (palavra-chave que abre a linha de contrato). */
@@ -36,72 +49,261 @@ export interface ContratoTarefaHelpDesk {
 interface ResultadoExtracao {
   textoVisivel: string
   contrato: ContratoTarefaHelpDesk | null
+  /**
+   * Verdadeiro quando alguma linha da resposta começa com o token do contrato
+   * (em qualquer capitalização), ainda que o JSON tenha se mostrado
+   * irrecuperável — base para as métricas de conformidade (contrato_válido ×
+   * token_presente_com_JSON_inválido × contrato_ausente).
+   */
+  tokenPresente: boolean
 }
 
 /**
- * Extrai o bloco de contrato de uma linha do texto da resposta do agente.
+ * Tolerância (e): token no início da linha (já aparada), em qualquer
+ * capitalização, seguido de espaço em branco ou de fim de linha —
+ * `criar_tarefaXYZ {...}` não é reconhecido, e `criar_tarefa` sozinho na
+ * linha é aceito como início de JSON na linha seguinte (tolerância (b)).
+ */
+const REGEX_TOKEN_NO_INICIO = /^criar_tarefa(?:\s|$)/iu
+
+/** Comprimento do token fatiado da linha candidata (independe de capitalização). */
+const TAMANHO_TOKEN = TOKEN_CONTRATO_TAREFA.length
+
+/**
+ * Identifica o marcador de code fence no início de uma linha (``` ou ~~~,
+ * com ou sem info string). Usado apenas para a tolerância (a) — remover o
+ * fence que envolve exclusivamente o bloco de contrato.
+ */
+function marcadorFence(linha: string): "```" | "~~~" | null {
+  const correspondencia = /^\s*(`{3,}|~{3,})/.exec(linha)
+  if (!correspondencia) return null
+  return (correspondencia[1] ?? "").startsWith("`") ? "```" : "~~~"
+}
+
+/**
+ * Tolerância (c): converte aspas curvas (“ ” ’ ‘) em retas. Aplicada SOMENTE
+ * ao texto candidato do JSON antes do parse de fallback — nunca ao texto
+ * visível persistido (conteúdo do usuário permanece íntegro).
+ */
+function normalizarAspasCurvas(texto: string): string {
+  return texto
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'")
+}
+
+/**
+ * Localiza o primeiro objeto JSON balanceado em `texto` (implementa as
+ * tolerâncias (b) e (d): varre quebras de linha e para na chave de
+ * fechamento balanceada, ignorando o que vier depois). Respeita strings e
+ * escapes; texto truncado/sem fechamento → `null` (nenhum JSON é
+ * autoconstruído).
+ */
+function localizarObjetoJson(texto: string): { json: string; fim: number } | null {
+  const inicio = texto.indexOf("{")
+  if (inicio === -1) return null
+  let profundidade = 0
+  let dentroString = false
+  let escapando = false
+  for (let i = inicio; i < texto.length; i += 1) {
+    const caractere = texto.charAt(i)
+    if (dentroString) {
+      if (escapando) {
+        escapando = false
+        continue
+      }
+      if (caractere === "\\") {
+        escapando = true
+        continue
+      }
+      if (caractere === '"') dentroString = false
+      continue
+    }
+    if (caractere === '"') {
+      dentroString = true
+      continue
+    }
+    if (caractere === "{") {
+      profundidade += 1
+      continue
+    }
+    if (caractere === "}") {
+      profundidade -= 1
+      if (profundidade === 0) return { json: texto.slice(inicio, i + 1), fim: i + 1 }
+    }
+  }
+  return null
+}
+
+/**
+ * Converte o JSON localizado em contrato válido: primeiro parseia o texto
+ * como está (valores com aspas curvas legítimas preservados); se falhar, nova
+ * tentativa após a normalização da tolerância (c). `titulo` e `descricao`
+ * precisam ser strings não vazias — caso contrário, `null`.
+ */
+function interpretarJsonContrato(json: string): ContratoTarefaHelpDesk | null {
+  const normalizado = normalizarAspasCurvas(json)
+  const candidatos = normalizado === json ? [json] : [json, normalizado]
+  for (const candidato of candidatos) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(candidato)
+    } catch {
+      continue
+    }
+    if (typeof parsed !== "object" || parsed === null) continue
+    const registro = parsed as Record<string, unknown>
+    const titulo = typeof registro.titulo === "string" ? registro.titulo.trim() : ""
+    const descricao = typeof registro.descricao === "string" ? registro.descricao.trim() : ""
+    if (titulo.length > 0 && descricao.length > 0) return { titulo, descricao }
+  }
+  return null
+}
+
+/**
+ * Tenta materializar um contrato a partir da cauda de uma linha-candidata:
+ * 1º) varre e parseia o texto como veio (valores com aspas curvas legítimas
+ * são preservados — o parse as-is tem prioridade); 2º) se não obteve êxito,
+ * normaliza TODAS as aspas curvas (tolerância (c)) e refaz a varredura — com
+ * aspas retas, a varredura de balanceamento também recupera JSONs em que o
+ * texto curvo quebraria a paridade de strings. A substituição curva→reta é
+ * 1:1 em comprimento, então o offset `fim` continua mapeando a mesma linha.
+ */
+function extrairContratoDaCauda(cauda: string): { contrato: ContratoTarefaHelpDesk; fim: number } | null {
+  const localizacaoBruta = localizarObjetoJson(cauda)
+  if (localizacaoBruta) {
+    const valido = interpretarJsonContrato(localizacaoBruta.json)
+    if (valido) return { contrato: valido, fim: localizacaoBruta.fim }
+  }
+  const caudaNormalizada = normalizarAspasCurvas(cauda)
+  if (caudaNormalizada !== cauda) {
+    const localizacaoNormalizada = localizarObjetoJson(caudaNormalizada)
+    if (localizacaoNormalizada) {
+      const valido = interpretarJsonContrato(localizacaoNormalizada.json)
+      if (valido) return { contrato: valido, fim: localizacaoNormalizada.fim }
+    }
+  }
+  return null
+}
+
+/** Sanitização padrão do texto persistido: colapso de linhas em branco e limite da coluna. */
+function sanitizarTextoVisivel(texto: string): string {
+  const normalizado = texto.replace(/\n{3,}/g, "\n\n").trim()
+  return normalizado.length > LIMITE_TEXTO_MENSAGEM ? normalizado.slice(0, LIMITE_TEXTO_MENSAGEM) : normalizado
+}
+
+/**
+ * Extrai o bloco de contrato do texto da resposta do agente.
  *
- * Regras (cobertas por teste):
- * - só é reconhecido quando a linha começa EXATAMENTE com o token
- *   `criar_tarefa` seguido de espaço + objeto JSON;
+ * Regras (cobertas por teste em __tests__/helpdesk-tarefa-contrato.spec.ts):
+ * - é reconhecido quando uma linha começa com o token `criar_tarefa`
+ *   (qualquer capitalização — tolerância (e)) seguido de espaço; o JSON pode
+ *   estar na mesma linha, colado em linhas seguintes (tolerância (b)) ou
+ *   dentro de code fence (tolerância (a));
+ * - o objeto JSON termina na primeira chave de fechamento balanceada; texto
+ *   colado depois é ignorado (tolerância (d)); aspas curvas na estrutura são
+ *   normalizadas antes do parse de fallback (tolerância (c));
  * - o JSON é validado: `titulo` e `descricao` devem ser strings não vazias;
- * - JSON inválido/ausente → `null` (a resposta é persistida inalterada);
- * - o bloco é removido do texto visível (linhas em branco remanescentes são
- *   normalizadas) e o texto final é truncado no limite da coluna.
+ * - sem contrato reconhecido, nenhum bloco é removido (a resposta é
+ *   persistida com a sanitização padrão de linhas em branco e limite da
+ *   coluna), e `tokenPresente` informa se houve token com JSON irrecuperável;
+ * - o bloco removido inclui o code fence que o envolve exclusivamente.
  */
 export function extrairContratoTarefa(texto: string): ResultadoExtracao {
   const limpo = (typeof texto === "string" ? texto : "").trim()
-  if (!limpo) return { textoVisivel: "", contrato: null }
+  if (!limpo) return { textoVisivel: "", contrato: null, tokenPresente: false }
 
   const linhas = limpo.split("\n")
-  let indiceBloco = -1
+
+  // Estado de fence por linha (tolerância (a)): só removemos um ```/~~~
+  // adjacente quando ele é o abridor real do bloco — um fechamento de fence
+  // de outro trecho (ex.: exemplo de código logo antes do contrato) não pode
+  // ser confundido com abridor.
+  const dentroFence: boolean[] = linhas.map(() => false)
+  const abridorFence: number[] = linhas.map(() => -1)
+  let fenceAberto: { indice: number; marcador: "```" | "~~~" } | null = null
+  for (let i = 0; i < linhas.length; i += 1) {
+    const marcador = marcadorFence(linhas[i] ?? "")
+    if (fenceAberto && marcador === fenceAberto.marcador) {
+      fenceAberto = null
+      continue
+    }
+    if (!fenceAberto && marcador) {
+      fenceAberto = { indice: i, marcador }
+      continue
+    }
+    dentroFence[i] = fenceAberto !== null
+    abridorFence[i] = fenceAberto ? fenceAberto.indice : -1
+  }
+
+  let tokenPresente = false
   let contrato: ContratoTarefaHelpDesk | null = null
+  let indiceInicio = -1
+  let indiceFim = -1
 
   for (let i = 0; i < linhas.length; i += 1) {
     const linha = (linhas[i] ?? "").trim()
-    if (!linha.startsWith(`${TOKEN_CONTRATO_TAREFA} `)) continue
+    if (!REGEX_TOKEN_NO_INICIO.test(linha)) continue
+    tokenPresente = true
 
-    const jsonBruto = linha.slice(TOKEN_CONTRATO_TAREFA.length).trim()
-    try {
-      const parsed: unknown = JSON.parse(jsonBruto)
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        typeof (parsed as Record<string, unknown>).titulo === "string" &&
-        ((parsed as Record<string, unknown>).titulo as string).trim().length > 0 &&
-        typeof (parsed as Record<string, unknown>).descricao === "string" &&
-        ((parsed as Record<string, unknown>).descricao as string).trim().length > 0
-      ) {
-        contrato = {
-          titulo: ((parsed as Record<string, unknown>).titulo as string).trim(),
-          descricao: ((parsed as Record<string, unknown>).descricao as string).trim(),
+    // Candidato = do fim do token até o resto da resposta; varredura
+    // balanceada decide quantas linhas o JSON efetivamente ocupou
+    // (tolerâncias (b) e (d)).
+    let cauda = linha.slice(TAMANHO_TOKEN)
+    for (let j = i + 1; j < linhas.length; j += 1) {
+      cauda += `\n${linhas[j] ?? ""}`
+    }
+
+    const localizado = extrairContratoDaCauda(cauda)
+    if (!localizado) continue
+
+    contrato = localizado.contrato
+    indiceInicio = i
+    indiceFim = i + cauda.slice(0, localizado.fim).split("\n").length - 1
+    break
+  }
+
+  if (contrato === null || indiceInicio === -1) {
+    return { textoVisivel: sanitizarTextoVisivel(limpo), contrato: null, tokenPresente }
+  }
+
+  // Tolerância (a): remove o fence delimitador somente quando o bloco de
+  // contrato é o conteúdo exclusivo entre o abridor e o fechamento (linhas
+  // em branco são permitidas). Um fence com outro texto, ou um fechamento de
+  // fence de outro trecho logo antes da linha de contrato, não é removido.
+  if (dentroFence[indiceInicio]) {
+    const indiceAbridor = abridorFence[indiceInicio] ?? -1
+    if (indiceAbridor >= 0) {
+      const marcadorAbridor = marcadorFence(linhas[indiceAbridor] ?? "")
+      let conteudoAntes = false
+      for (let b = indiceAbridor + 1; b < indiceInicio; b += 1) {
+        if ((linhas[b] ?? "").trim() !== "") {
+          conteudoAntes = true
+          break
         }
-        indiceBloco = i
-        break
       }
-    } catch {
-      // Linha com o token mas JSON malformado → ignora (nenhuma tarefa).
-      continue
+      let fechamentoEncontrado = false
+      let k = indiceFim + 1
+      if (!conteudoAntes) {
+        for (; k < linhas.length; k += 1) {
+          const linhaK = linhas[k] ?? ""
+          const marcadorK = marcadorFence(linhaK)
+          if (marcadorK) {
+            fechamentoEncontrado = marcadorK === marcadorAbridor
+            break
+          }
+          if (linhaK.trim() !== "") break
+        }
+        if (k === linhas.length) fechamentoEncontrado = true
+      }
+      if (fechamentoEncontrado) {
+        indiceInicio = indiceAbridor
+        indiceFim = k <= indiceFim ? indiceFim : k
+      }
     }
   }
 
-  if (contrato === null || indiceBloco === -1) {
-    const normalizado = limpo.replace(/\n{3,}/g, "\n\n").trim()
-    return {
-      textoVisivel: normalizado.length > LIMITE_TEXTO_MENSAGEM ? normalizado.slice(0, LIMITE_TEXTO_MENSAGEM) : normalizado,
-      contrato: null,
-    }
-  }
-
-  const visivel = [...linhas.slice(0, indiceBloco), ...linhas.slice(indiceBloco + 1)]
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-
-  return {
-    textoVisivel: visivel.length > LIMITE_TEXTO_MENSAGEM ? visivel.slice(0, LIMITE_TEXTO_MENSAGEM) : visivel,
-    contrato,
-  }
+  const visivel = [...linhas.slice(0, indiceInicio), ...linhas.slice(indiceFim + 1)].join("\n")
+  return { textoVisivel: sanitizarTextoVisivel(visivel), contrato, tokenPresente: true }
 }
 
 /**
