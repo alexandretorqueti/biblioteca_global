@@ -21,6 +21,19 @@ interface MercadoPagoResponse {
   metadata?: unknown
 }
 
+/** Erro de resposta HTTP !=ok do Mercado Pago, com corpo parseado quando possível. */
+export class MercadoPagoApiError extends Error {
+  readonly status: number
+  readonly body: unknown
+
+  constructor(message: string, status: number, body: unknown) {
+    super(message)
+    this.name = "MercadoPagoApiError"
+    this.status = status
+    this.body = body
+  }
+}
+
 /** Adaptador Mercado Pago usando somente fetch nativo e checkout hospedado. */
 @Injectable()
 export class MercadoPagoAdapter implements PspBillingGateway {
@@ -33,14 +46,24 @@ export class MercadoPagoAdapter implements PspBillingGateway {
   }
 
   async createCustomer(input: BillingCustomerInput): Promise<BillingCustomer> {
-    const response = await this.request("/v1/customers", {
-      method: "POST",
-      body: JSON.stringify({
-        email: input.email,
-        ...this.customerName(input.name),
-        external_reference: input.externalReference,
-      }),
-    })
+    let response: Response
+    try {
+      response = await this.request("/v1/customers", {
+        method: "POST",
+        body: JSON.stringify({
+          email: input.email,
+          ...this.customerName(input.name),
+          external_reference: input.externalReference,
+        }),
+      })
+    } catch (error) {
+      // MP code 101: customer já existe para o e-mail — reusa o id via busca.
+      if (this.isCustomerAlreadyExistsError(error)) {
+        const existingId = await this.searchCustomerIdByEmail(input.email)
+        if (existingId) return { id: existingId }
+      }
+      throw error
+    }
     const data = await this.readJson(response)
     const id = this.stringId(data.id)
     if (!id) throw new Error("Mercado Pago não retornou o customer_id")
@@ -152,12 +175,57 @@ export class MercadoPagoAdapter implements PspBillingGateway {
         },
       })
       if (!response.ok) {
-        throw new Error(`Mercado Pago respondeu HTTP ${response.status}`)
+        let body: unknown = undefined
+        try {
+          body = JSON.parse(await response.text())
+        } catch {
+          body = undefined
+        }
+        throw new MercadoPagoApiError(`Mercado Pago respondeu HTTP ${response.status}`, response.status, body)
       }
       return response
     } finally {
       clearTimeout(timeout)
     }
+  }
+
+  /** Busca customer por e-mail (GET /v1/customers/search); falha/ausência ⇒ undefined. */
+  private async searchCustomerIdByEmail(email: string): Promise<string | undefined> {
+    try {
+      const response = await this.request(`/v1/customers/search?email=${encodeURIComponent(email)}`, {
+        method: "GET",
+      })
+      const value: unknown = await response.json()
+      if (!this.isRecord(value)) return undefined
+      const buckets = [value.results, value.elements]
+      for (const bucket of buckets) {
+        if (!Array.isArray(bucket)) continue
+        for (const item of bucket) {
+          if (!this.isRecord(item)) continue
+          const rawId: unknown = item.id
+          const id = typeof rawId === "string" || typeof rawId === "number"
+            ? this.stringId(rawId)
+            : undefined
+          if (id) return id
+        }
+      }
+      return undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** true quando o erro é do MP e o corpo traz cause[].code == 101 (customer já existe). */
+  private isCustomerAlreadyExistsError(error: unknown): boolean {
+    if (!(error instanceof MercadoPagoApiError)) return false
+    if (!this.isRecord(error.body)) return false
+    const cause: unknown = error.body.cause
+    if (!Array.isArray(cause)) return false
+    return cause.some((item) => {
+      if (!this.isRecord(item)) return false
+      const code: unknown = item.code
+      return code !== null && code !== undefined && code !== "" && Number(code) === 101
+    })
   }
 
   private async readJson(response: Response): Promise<MercadoPagoResponse> {
