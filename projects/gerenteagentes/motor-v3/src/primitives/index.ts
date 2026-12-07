@@ -16,6 +16,7 @@ import { createWorktree, removeWorktree, installDependencies, verifyGit, runBuil
 import { persistPlan, createSubtasks, checkCommits, blockTask, blockSubtask, persistBlocker, unblockSubtask, createTask } from './db.js'
 import { pauseAgentQueue, resumeAgentQueue, enqueueDeploy } from './queue.js'
 import { featureRevokeAuthorization, featureCreateFixTask, featureBlock, chatNotify } from './feature.js'
+import { sessionSend, sessionCreate, auditLog, feedEvent } from './review.js'
 
 /**
  * Lista completa de todas as primitivas registradas
@@ -72,6 +73,12 @@ export const ALL_PRIMITIVES: PrimitiveDefinition[] = [
   featureCreateFixTask,
   featureBlock,
   chatNotify,
+
+  // Revisão / catálogo §6 — T9 envelope (4)
+  sessionSend,
+  sessionCreate,
+  auditLog,
+  feedEvent,
 ]
 
 /**
@@ -101,3 +108,4 @@ export * from './git.js'
 export * from './db.js'
 export * from './queue.js'
 export * from './feature.js'
+export * from './review.js'
