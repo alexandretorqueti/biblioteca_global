@@ -416,6 +416,14 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
 
   async acquireAnalysisLease(taskId: string, executionId: string, ttlMs: number): Promise<void> {
     const ttlSeconds = this.leaseSeconds(ttlMs)
+    // Incidente 3672 (2026-12-07): em `INSERT ... SELECT` com JOIN, o MySQL resolve as
+    // colunas do ON DUPLICATE KEY UPDATE também contra o field list do SELECT. Como
+    // `task_runtime_facts` ganhou a coluna `provider` (politica de capacidade, 539b4e1b),
+    // `provider` sem qualificação aqui colidia com `f.provider` do SELECT e a statement
+    // inteira morria em ER_NON_UNIQ_ERROR 1052 ("Column 'provider' in field list is
+    // ambiguous") — toda análise em retomada bloqueava. As atribuições do clause que
+    // referem a linha já gravada precisam do nome do alvo (`motor_active_executions.`);
+    // `VALUES(provider)` continua apontando para o valor recém-selecionado.
     const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT INTO motor_active_executions
          (execution_id, tarefa_id, subtarefa_id, phase, provider, started_at, heartbeat_at, expires_at)
@@ -426,7 +434,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
           AND f.analysis_execution_id = ?
         LIMIT 1
        ON DUPLICATE KEY UPDATE heartbeat_at = NOW(), expires_at = VALUES(expires_at), phase = 'analysis',
-         provider = COALESCE(VALUES(provider), provider)`,
+         motor_active_executions.provider = COALESCE(VALUES(provider), motor_active_executions.provider)`,
       [executionId, ttlSeconds, taskId, taskId, executionId],
     )
     if (result.affectedRows === 0) throw new Error(`Não foi possível adquirir lease de análise para ${taskId}`)
