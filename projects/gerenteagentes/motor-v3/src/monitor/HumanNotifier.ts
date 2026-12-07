@@ -47,6 +47,28 @@ export interface MonitorHumanNotifier {
    * melhor-esforço, nunca impede o desbloqueio).
    */
   notifyResolution?(input: MonitorHumanResolutionInput): Promise<void>
+  /**
+   * Mensagem de rodada de revisão do analista no chat da tarefa (T8/ST3 —
+   * task-p2-1213): resumo legível (veredito + confiança efetiva) deduplicado
+   * pelo marcador estável `review-<subtaskId>-<round>`. Opcional na interface
+   * — ausência é tratada como "sem notificação de revisão" (melhor-esforço,
+   * D2: falha de auditoria nunca altera o fluxo da revisão).
+   */
+  notifyReview?(input: ReviewChatMessageInput): Promise<void>
+}
+
+/**
+ * Entrada da mensagem de rodada de revisão (T8/ST3). O `marker` é estável por
+ * rodada (`[review-<subtaskId>-<round>]`) e ancora a deduplicação no banco:
+ * redelivery da mesma rodada não duplica a mensagem no chat da tarefa.
+ */
+export interface ReviewChatMessageInput {
+  /** Id externo/legível da tarefa (ex.: task-p2-1213) ou id numérico. */
+  taskId: string
+  /** Marcador estável de deduplicação da rodada. */
+  marker: string
+  /** Resumo legível da rodada (texto pronto, já com o marcador embutido). */
+  summary: string
 }
 
 /**
@@ -217,6 +239,32 @@ export class TaskChatHumanNotifier implements MonitorHumanNotifier {
     } catch (error) {
       console.warn(
         '[Monitor] TaskChatHumanNotifier: falha ao gravar mensagem de resolução no chat:',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
+  /**
+   * Mensagem de rodada de revisão do analista no chat da tarefa (T8/ST3):
+   * resumo legível deduplicado pelo marcador estável da rodada e
+   * melhor-esforço — falha jamais altera o fluxo da revisão (D2).
+   */
+  async notifyReview(input: ReviewChatMessageInput): Promise<void> {
+    try {
+      const databaseTaskId = await this.resolveDatabaseTaskId(input.taskId)
+      if (databaseTaskId == null) {
+        console.warn(`[Motor v3] TaskChatHumanNotifier: tarefa ${input.taskId} não encontrada; resumo de revisão não gravado no chat.`)
+        return
+      }
+      const created = await insertDeduplicatedChatMessage(this.pool, databaseTaskId, input.marker, input.summary)
+      if (!created) {
+        console.warn(`[Motor v3] TaskChatHumanNotifier: resumo de revisão já existente (marcador ${input.marker}) — deduplicado.`)
+        return
+      }
+      await this.enqueueRealtime(databaseTaskId, created)
+    } catch (error) {
+      console.warn(
+        '[Motor v3] TaskChatHumanNotifier: falha ao gravar resumo de revisão no chat:',
         error instanceof Error ? error.message : String(error),
       )
     }

@@ -52,6 +52,59 @@ describe('SubtaskExecutionConsumer', () => {
     }))
   })
 
+  it('T8/ST3: expõe WorkerResult.review no log primitive (start_programmer) e no completed', async () => {
+    const review = { verdict: 'aprovado' as const, rounds: 2, confidenceEffective: 88 }
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(context),
+      getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+      recordModelFailure: vi.fn().mockResolvedValue(undefined),
+      recordWorkspace: vi.fn().mockResolvedValue(undefined),
+      finishExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'completed-1', type: 'SUBTASK_EXECUTION_COMPLETED' }),
+    }
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'motor-v3/task/901/a1', baseCommit: 'abc' }) }
+    const worker = { executeTask: vi.fn().mockResolvedValue({ success: true, response: 'Feito ::DONE::', attempts: 2, review }) }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(message)
+
+    const primitive = logger.append.mock.calls
+      .map(call => call[0])
+      .find(entry => entry.phase === 'primitive' && entry.primitiveCode === 'start_programmer')
+    expect(primitive).toBeDefined()
+    expect(primitive.result).toMatchObject({ review })
+    const completed = logger.append.mock.calls
+      .map(call => call[0])
+      .find(entry => entry.phase === 'completed')
+    expect(completed).toBeDefined()
+    expect(completed.result).toMatchObject({ review })
+  })
+
+  it('T8/ST3: sem WorkerResult.review a trilha não ganha a chave (paridade com o fluxo atual)', async () => {
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(context),
+      getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+      recordModelFailure: vi.fn().mockResolvedValue(undefined),
+      recordWorkspace: vi.fn().mockResolvedValue(undefined),
+      finishExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'completed-1', type: 'SUBTASK_EXECUTION_COMPLETED' }),
+    }
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'motor-v3/task/901/a1', baseCommit: 'abc' }) }
+    const worker = { executeTask: vi.fn().mockResolvedValue({ success: true, response: 'Feito ::DONE::', attempts: 1 }) }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(message)
+
+    const primitive = logger.append.mock.calls
+      .map(call => call[0])
+      .find(entry => entry.phase === 'primitive' && entry.primitiveCode === 'start_programmer')
+    expect(primitive.result).not.toHaveProperty('review')
+    const completed = logger.append.mock.calls
+      .map(call => call[0])
+      .find(entry => entry.phase === 'completed')
+    expect(completed.result).not.toHaveProperty('review')
+  })
+
   it('persiste o fallback legado como no_code_change após evidência validada', async () => {
     const legacyContext = { ...context, completionKind: null }
     const repository = {

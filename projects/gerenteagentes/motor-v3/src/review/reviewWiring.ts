@@ -20,6 +20,9 @@
 //     request/threshold default) + `persistRound` com o
 //     `ReviewRoundRecordContext` completo (executionId/taskId/generation/
 //     filesChanged/devJustification — §5);
+//     + auditoria por rodada nos 3 destinos (T8/ST3): operationLogger com
+//     operationId PRÓPRIO, feed `subtask_review_recorded` e chat da tarefa
+//     com marcador estável — tudo melhor-esforço (D2, falha vira warning);
 // (e) flags por ponto SEM bypass global: `MOTOR_REVIEW_REJECTION_ENABLED`
 //     resolvida via `createGovernanceFlagResolver(pool)` (padrão H1–H5). Com
 //     veredito 'reprovado' e flag desligada → o launcher recebe `unavailable`
@@ -36,9 +39,12 @@
 // vira `{ verdict: 'unavailable', error }` (fail-open registrado).
 // ---------------------------------------------------------------------------
 
+import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { Pool } from 'mysql2/promise'
+import type { OperationLogEntry } from '../commands/OperationLogger.js'
+import type { ReviewChatMessageInput } from '../monitor/HumanNotifier.js'
 import type { AnalystReviewCallback, AnalystReviewRequest, AnalystReviewResult } from '../worker-launcher/WorkerLauncher.js'
 import type { PrimitiveContext } from '../primitives/types.js'
 import { buildReviewPrompt, type ReviewMaterialKind } from './reviewPrompt.js'
@@ -65,6 +71,21 @@ export const REVIEW_REJECTION_DISABLED_WARNING = 'rejeicao_desativada'
 /** Error canônico devolvido ao launcher quando 'reprovado' + flag desligada. */
 export const REVIEW_REJECTION_DISABLED_ERROR = `${MOTOR_REVIEW_REJECTION_ENABLED_FLAG} desativada`
 
+// ---- T8/ST3 — auditoria nos 3 destinos (operationLogger, feed, chat) -------
+
+/** Evento canônico do feed (`tarefa_eventos`) por rodada revisada (D3). */
+export const REVIEW_AUDIT_FEED_EVENT = 'subtask_review_recorded'
+/** `primitive_code` da trilha por rodada em `motor_operation_log`. */
+export const REVIEW_AUDIT_PRIMITIVE_CODE = 'analyst_review'
+/** `message_type` da trilha por rodada (convenção da primitiva `audit_log`). */
+export const REVIEW_AUDIT_MESSAGE_TYPE = 'review_audit'
+/** Warnings canônicos quando um destino de auditoria falha (D2 — o veredito não muda). */
+export const REVIEW_AUDIT_LOG_WARNING = 'audit_operation_log_failed'
+export const REVIEW_AUDIT_FEED_WARNING = 'audit_feed_failed'
+export const REVIEW_AUDIT_CHAT_WARNING = 'audit_chat_failed'
+/** Cap do resumo do analista na mensagem de chat (mensagem não pode estourar). */
+export const REVIEW_CHAT_SUMMARY_MAX_CHARS = 2000
+
 /** Resultado do material revisado (diff unificado ou relatório do DEV). */
 export interface ReviewMaterialResult {
   material: string
@@ -88,6 +109,42 @@ export interface ReviewRunnerPort {
  * `createGovernanceFlagResolver(pool)` e com fakes de teste).
  */
 export type ReviewPointFlagResolver = (key: string) => Promise<boolean>
+
+/**
+ * T8/ST3 — porta de append em `motor_operation_log` (compatível com
+ * `OperationLogger`/`MySqlOperationLogger` e com fakes de teste).
+ */
+export interface ReviewAuditLogPort {
+  append(entry: OperationLogEntry): Promise<void> | void
+}
+
+/**
+ * T8/ST3 — porta de notificação do chat da tarefa (compatível com
+ * `TaskChatHumanNotifier.notifyReview` e com fakes de teste).
+ */
+export interface ReviewChatNotifierPort {
+  notifyReview?(input: ReviewChatMessageInput): Promise<void> | void
+}
+
+/**
+ * T8/ST3 — registro de feed (`tarefa_eventos`); o consumer injeta a versão
+ * com `taskId` da mensagem já vinculado (`recordEvent(taskId, ...)`).
+ */
+export type ReviewAuditFeedRecorder = (evento: string, payload: Record<string, unknown>) => Promise<void> | void
+
+/**
+ * T8/ST3 — dependências de auditoria por rodada nos 3 destinos. Todas
+ * melhor-esforço (D2): ausência de uma porta = no-op daquele destino; falha
+ * vira warning canônico no resultado devolvido ao launcher.
+ */
+export interface ReviewAuditConfig {
+  /** (a) `motor_operation_log` — append por rodada com operationId PRÓPRIO. */
+  log?: ReviewAuditLogPort
+  /** (b) `tarefa_eventos` — evento `subtask_review_recorded` por rodada. */
+  recordEvent?: ReviewAuditFeedRecorder
+  /** (c) `tarefa_chats` — resumo legível deduplicado por marcador da rodada. */
+  humanNotifier?: ReviewChatNotifierPort
+}
 
 /**
  * Executa `git diff --no-color` (unificado) e `git diff --name-only` no
@@ -142,6 +199,12 @@ export interface ReviewWiringConfig {
   runner: ReviewRunnerPort
   /** Pool MySQL — persistência do runner, emissor §6 e flags por ponto. */
   pool: Pool
+  /**
+   * Auditoria nos 3 destinos (T8/ST3) — injetada pelo
+   * `SubtaskExecutionConsumer` ({ log, recordEvent, humanNotifier }).
+   * Ausente = no-op (paridade byte a byte com o fluxo sem auditoria).
+   */
+  audit?: ReviewAuditConfig
   /** Flags por ponto (default: `createGovernanceFlagResolver(pool)`). */
   flagResolver?: ReviewPointFlagResolver
   /** Sobrescreve o git diff material (testes sem worktree real). */
@@ -165,6 +228,12 @@ export function createReviewWiringCallback(config: ReviewWiringConfig): AnalystR
   const resolveFlag: ReviewPointFlagResolver =
     config.flagResolver ?? createGovernanceFlagResolver(config.pool)
   const gitDiff = config.gitDiff ?? ((worktreePath: string) => collectGitDiffMaterial(worktreePath))
+  // T8/ST3 — operationId PRÓPRIO desta execução da revisão (randomUUID único
+  // por factory call): NUNCA reutiliza o operationId do pipeline — a trilha de
+  // auditoria convive com a do pipeline na mesma tabela
+  // UNIQUE(operation_id,sequence) sem colisão, e o sequence é a própria
+  // rodada (rodadas múltiplas não colidem).
+  const reviewOperationId = randomUUID()
 
   const callback: AnalystReviewCallback = async (
     request: AnalystReviewRequest,
@@ -254,6 +323,22 @@ export function createReviewWiringCallback(config: ReviewWiringConfig): AnalystR
       })
     }
 
+    // ---- auditoria nos 3 destinos (T8/ST3 — D2: melhor-esforço) ------------
+    // Rodada REAL executada → 1 append no motor_operation_log + 1 evento no
+    // feed + 1 mensagem no chat da tarefa, com subtaskId/round/verdict
+    // consistentes com a linha persistida. Falha em qualquer destino vira
+    // warning canônico no resultado — o veredito devolvido NUNCA muda (D2).
+    const auditWarnings = await recordReviewRoundAudit({
+      audit: config.audit,
+      operationId: reviewOperationId,
+      context,
+      subtaskId,
+      round: request.round,
+      materialKind,
+      outcome,
+      logger: config.logger,
+    })
+
     // ---- (e) flag por ponto: rejeição desligada → unavailable p/ launcher --
     const resolution = outcome.resolution
     if (resolution.effective_verdict === 'reprovado') {
@@ -268,17 +353,17 @@ export function createReviewWiringCallback(config: ReviewWiringConfig): AnalystR
         // o launcher recebe unavailable para não bloquear a entrega
         // (rollback sem deploy).
         const mapped = mapOutcomeToReviewResult(outcome)
-        return {
+        return withAuditWarnings({
           ...mapped,
           verdict: 'unavailable',
           error: REVIEW_REJECTION_DISABLED_ERROR,
           warnings: [...(mapped.warnings ?? []), REVIEW_REJECTION_DISABLED_WARNING],
-        }
+        }, auditWarnings)
       }
     }
 
     // ---- (f) mapeamento efetivo --------------------------------------------
-    return mapOutcomeToReviewResult(outcome)
+    return withAuditWarnings(mapOutcomeToReviewResult(outcome), auditWarnings)
   }
 
   return callback
@@ -292,6 +377,182 @@ function analystAgentIdOf(context: PrimitiveContext): string {
 
 function unavailableResult(error: string): AnalystReviewResult {
   return { verdict: 'unavailable', error }
+}
+
+/** (D2) Falha de auditoria vira warning no resultado — o veredito NÃO muda. */
+function withAuditWarnings(result: AnalystReviewResult, auditWarnings: readonly string[]): AnalystReviewResult {
+  if (auditWarnings.length === 0) return result
+  return { ...result, warnings: [...(result.warnings ?? []), ...auditWarnings] }
+}
+
+/**
+ * Marcador estável de deduplicação do chat por rodada de revisão:
+ * `review-<subtaskId>-<round>`, entre colchetes — a delimitação impede o
+ * LIKE de `%review-5-1%` de colidir com a rodada 10 (`[review-5-10]`), no
+ * padrão de âncoras do `insertDeduplicatedChatMessage`.
+ */
+export function reviewChatMarker(subtaskId: number, round: number): string {
+  return `[review-${subtaskId}-${round}]`
+}
+
+/**
+ * Resumo legível da rodada para o chat da tarefa (tarefa_chats): veredito +
+ * confiança efetiva + resumo do analista. Reprovação também diz que o DEV
+ * foi notificado na própria sessão (D1 — o feedback de correção via
+ * correctiveContext na mesma sessão, fora deste registro).
+ */
+export function buildReviewChatSummary(input: {
+  subtaskId: number
+  round: number
+  verdict: 'aprovado' | 'reprovado' | 'unavailable'
+  confidenceEffective?: number
+  summary?: string
+  divergent?: boolean
+  materialKind: ReviewMaterialKind
+}): string {
+  const confidence = Number.isFinite(input.confidenceEffective)
+    ? `${Math.round(Number(input.confidenceEffective))}%`
+    : '—'
+  const resumo = String(input.summary ?? '').replace(/\s+/g, ' ').trim()
+  const resumoCurto = resumo.length > REVIEW_CHAT_SUMMARY_MAX_CHARS
+    ? `${resumo.slice(0, REVIEW_CHAT_SUMMARY_MAX_CHARS - 1)}…`
+    : resumo
+  const lines = [
+    `🔍 **Revisão do analista — subtarefa ${input.subtaskId} (rodada ${input.round})**`,
+    `**Veredito:** ${input.verdict}`,
+    `**Confiança efetiva:** ${confidence}`,
+    `**Material:** ${input.materialKind === 'diff' ? 'diff do worktree' : 'relatório do DEV'}`,
+    `**Resumo:** ${resumoCurto !== '' ? resumoCurto : '—'}`,
+    input.divergent ? '**Observação:** as duas opiniões da rodada divergiram — desempate registrado na trilha.' : null,
+    input.verdict === 'reprovado' ? '**DEV notificado na própria sessão.**' : null,
+    reviewChatMarker(input.subtaskId, input.round),
+  ]
+  return lines.filter(line => line !== null).join('\n')
+}
+
+/**
+ * T8/ST3 — auditoria da rodada nos 3 destinos: (a) `motor_operation_log`,
+ * (b) `tarefa_eventos`, (c) `tarefa_chats`. Cada destino tem try/catch
+ * próprio: falha vira warning canônico (`audit_*_failed`) + eco em log — o
+ * veredito devolvido ao launcher NUNCA muda (D2). Dependência ausente =
+ * no-op (paridade com o fluxo sem auditoria).
+ */
+export async function recordReviewRoundAudit(params: {
+  audit?: ReviewAuditConfig
+  operationId: string
+  context: PrimitiveContext
+  subtaskId: number
+  round: number
+  materialKind: ReviewMaterialKind
+  outcome: ReviewRoundOutcome
+  logger?: { warn?: (message: string, meta?: Record<string, unknown>) => unknown }
+}): Promise<string[]> {
+  const warnings: string[] = []
+  const audit = params.audit
+  if (!audit) return warnings
+  const resolution = params.outcome.resolution
+  const verdict = resolution.effective_verdict
+  const confidenceEffective = Number.isFinite(resolution.effective_confidence)
+    ? resolution.effective_confidence
+    : undefined
+  const executionId = params.context.executionId
+  const taskId = typeof params.context.taskId === 'string' ? params.context.taskId : ''
+  const round = Number.isFinite(params.round) && params.round >= 1 ? Math.floor(params.round) : 1
+  const echo = (message: string, meta: Record<string, unknown>): void => {
+    try {
+      params.logger?.warn?.(message, meta)
+    } catch {
+      /* eco de auditoria nunca lança */
+    }
+  }
+
+  // (a) motor_operation_log — phase/outcome dentro dos enums validados pela
+  // primitiva `audit_log` (`primitive`/`succeeded`|`failed`); unavailable
+  // (cadeia esgotada/infra) = rodada sem veredito → outcome 'failed'.
+  if (audit.log) {
+    try {
+      const entry: OperationLogEntry = {
+        operationId: params.operationId,
+        sequence: round,
+        phase: 'primitive',
+        outcome: verdict === 'unavailable' ? 'failed' : 'succeeded',
+        messageId: executionId,
+        messageType: REVIEW_AUDIT_MESSAGE_TYPE,
+        taskId: taskId !== '' ? taskId : undefined,
+        subtaskId: params.subtaskId,
+        primitiveCode: REVIEW_AUDIT_PRIMITIVE_CODE,
+        result: {
+          subtaskId: params.subtaskId,
+          executionId,
+          round,
+          verdict,
+          confidenceEffective,
+          warnings: Array.isArray(params.outcome.warnings) ? [...params.outcome.warnings] : [],
+          materialKind: params.materialKind,
+        },
+      }
+      await audit.log.append(entry)
+    } catch (error) {
+      warnings.push(REVIEW_AUDIT_LOG_WARNING)
+      echo('[reviewWiring] Auditoria: falha ao appendar motor_operation_log (veredito não alterado — D2):', {
+        subtaskId: params.subtaskId,
+        round,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  // (b) tarefa_eventos — feed best-effort (a porta injetada pelo consumer já
+  // captura internamente; o try/catch cobre a porta usada diretamente).
+  if (audit.recordEvent) {
+    try {
+      await audit.recordEvent(REVIEW_AUDIT_FEED_EVENT, {
+        subtaskId: params.subtaskId,
+        executionId,
+        round,
+        verdict,
+        confidenceEffective,
+        materialKind: params.materialKind,
+        divergent: Boolean(resolution.divergent),
+      })
+    } catch (error) {
+      warnings.push(REVIEW_AUDIT_FEED_WARNING)
+      echo('[reviewWiring] Auditoria: falha ao registrar tarefa_eventos (veredito não alterado — D2):', {
+        subtaskId: params.subtaskId,
+        round,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  // (c) tarefa_chats — resumo legível, deduplicado pelo marcador estável
+  // `review-<subtaskId>-<round>` da rodada.
+  if (audit.humanNotifier?.notifyReview) {
+    try {
+      await audit.humanNotifier.notifyReview({
+        taskId,
+        marker: reviewChatMarker(params.subtaskId, round),
+        summary: buildReviewChatSummary({
+          subtaskId: params.subtaskId,
+          round,
+          verdict,
+          confidenceEffective,
+          summary: params.outcome.firstOpinion?.parsed?.summary,
+          divergent: Boolean(resolution.divergent),
+          materialKind: params.materialKind,
+        }),
+      })
+    } catch (error) {
+      warnings.push(REVIEW_AUDIT_CHAT_WARNING)
+      echo('[reviewWiring] Auditoria: falha ao notificar tarefa_chats (veredito não alterado — D2):', {
+        subtaskId: params.subtaskId,
+        round,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  return warnings
 }
 
 /**

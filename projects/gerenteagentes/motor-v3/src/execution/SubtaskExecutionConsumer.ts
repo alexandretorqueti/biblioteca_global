@@ -423,7 +423,7 @@ export class SubtaskExecutionConsumer {
       this.loopGuards?.finalizeRun(context.sessionKey)
       await this.log(operationId, workerSequence + 1, message, {
         phase: 'completed', outcome: 'executed', subtaskId, reasonCode: 'development_session_handed_off',
-        result: { sessionId: context.sessionId, sessionKey: context.sessionKey, attempts: result.attempts },
+        result: { sessionId: context.sessionId, sessionKey: context.sessionKey, attempts: result.attempts, ...(result.review ? { review: result.review } : {}) },
       })
       return
     }
@@ -456,7 +456,7 @@ export class SubtaskExecutionConsumer {
       : { logEntries: 0 }
     await this.log(operationId, workerSequence + 1 + artifactCheck.logEntries, message, {
       phase: 'completed', outcome: result.success ? 'succeeded' : 'failed', subtaskId,
-      result: { nextMessageId: next.messageId, nextMessageType: next.type, attempts: result.attempts },
+      result: { nextMessageId: next.messageId, nextMessageType: next.type, attempts: result.attempts, ...(result.review ? { review: result.review } : {}) },
     })
   }
 
@@ -897,6 +897,10 @@ export class SubtaskExecutionConsumer {
       wrongCheckoutDiagnostic: result.wrongCheckoutDiagnostic,
       baselineRunId: result.baselineRunId, postDevRunId: result.postDevRunId,
       preExistingFailureCount: result.preExistingFailureCount, resolvedFailureCount: result.resolvedFailureCount,
+      // T8/ST3 — visibilidade do loop de revisão do analista na trilha da
+      // execução (resumo T7; ausente quando nenhum callback de revisão foi
+      // injetado — paridade byte a byte com o fluxo atual).
+      ...(result.review ? { review: result.review } : {}),
     }
   }
 
