@@ -113,6 +113,9 @@ services:
       VITRINE_PERSONALIDADE_BFF_UPSTREAM: ${VITRINE_PERSONALIDADE_BFF_UPSTREAM:-}
       VITRINE_PERSONALIDADE_BFF_TOKEN: ${VITRINE_PERSONALIDADE_BFF_TOKEN:-}
       VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-120000}
+      # Slug do tenant (vitrine-ia) para vincular a persona forjada pelo Forjador
+      # (PersonalidadeForjadorAdapter — transporte padrão do gerador, D3).
+      VITRINE_PERSONALIDADE_TENANT_SLUG: ${VITRINE_PERSONALIDADE_TENANT_SLUG:-vitrine-ia-loja-de-atendentes-virtuais}
       # Ingest de conhecimento pós-pagamento (vitrine-ia — macro #10, posição
       # 6/11): limites do pipeline de extração PDF/DOCX/TXT + texto livre.
       # RF-22: defaults vivem AQUI e no .env.example, nunca no TypeScript.
