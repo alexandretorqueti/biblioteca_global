@@ -608,7 +608,16 @@ describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () =>
     expect(chamadasDe(request, "POST", AMBIENTE_PATH(5))).toHaveLength(0)
 
     // Terminal do teardown: GET devolve status null → UI volta ao estado limpo.
-    await controller.tick()
+    // Flake do gate (run 2309, caso (t)): sob carga, o efeito passivo que cria o
+    // setInterval do polling é flushado depois do commit que pinta o badge e um
+    // único tick snapshotava a lista de intervals vazia, virando no-op (mesma
+    // raiz corrigida em f21a13e4 para o caso (m)). Repetir o tick até o GET
+    // registrar não afrouxa a aceitação: o loop para no primeiro GET e o guard
+    // terminal (vivos=0) limita os ticks seguintes.
+    for (let tentativa = 0; tentativa < 25; tentativa++) {
+      await controller.tick()
+      if (chamadasDe(request, "GET", AMBIENTE_PATH(5)).length >= 1) break
+    }
     expect(screen.queryByTestId("funcionalidade-ambiente-badge")).not.toBeInTheDocument()
     expect(screen.queryByTestId("funcionalidade-ambiente-link")).not.toBeInTheDocument()
     expect(screen.queryByTestId("funcionalidade-ambiente-derrubar")).not.toBeInTheDocument()
@@ -711,7 +720,14 @@ describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () =>
     fireEvent.click(await screen.findByTestId("funcionalidade-ambiente-subir"))
     await screen.findByTestId("funcionalidade-ambiente-badge")
 
-    await controller.tick()
+    // Mesmo flake do caso (m) (f21a13e4; gate run 2309): o setInterval do polling
+    // pode ainda não estar registrado no primeiro tick sob carga — repetir até o
+    // GET de polling registrar (o loop para no primeiro GET; contagens da
+    // aceitação permanecem exatas: 1 POST, 1 GET, transitório encerrado).
+    for (let tentativa = 0; tentativa < 25; tentativa++) {
+      await controller.tick()
+      if (chamadasDe(request, "GET", AMBIENTE_PATH(9)).length >= 1) break
+    }
 
     const alerta = await screen.findByTestId("funcionalidade-ambiente-erro")
     expect(alerta).toHaveTextContent("Motor indisponível no momento")
