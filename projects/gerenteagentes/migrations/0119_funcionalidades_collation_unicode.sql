@@ -1,0 +1,17 @@
+-- Regressão 2026-12-07 (bloco Revisão do Analista): `funcionalidades` (0112) foi
+-- criada sem CHARSET/COLLATE explícito e herdou o default do MySQL 8
+-- (utf8mb4_0900_ai_ci), enquanto todo o legado do projeto usa utf8mb4_unicode_ci.
+-- O JOIN do feature-sync-reconciler (`pc.slug = f.project_slug`) estoura
+-- "Illegal mix of collations" a cada ciclo (5 min) → sync da branch feat/<slug>
+-- nunca roda → gate de deploy acumula `base_dessincronizada` permanente.
+--
+-- CONVERT TO realinha a tabela E todas as colunas textuais (project_slug, slug,
+-- nome, descricao, base_branch, status, sync_state, autorizado_por,
+-- ambiente_teste_url). FKs que referenciam funcionalidades são numéricas
+-- (funcionalidade_id bigint) — collation não se aplica; nenhuma FK textual
+-- cruza esta tabela. Idempotente: re-execução é no-op (MySQL reaplica o
+-- mesmo charset/collation sem erro).
+--
+-- Rollback (down): NÃO reverter para 0900_ai_ci — o legado é unicode_ci e a
+-- conversão para o default do servidor foi o defeito, não o estado desejado.
+ALTER TABLE `funcionalidades` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
