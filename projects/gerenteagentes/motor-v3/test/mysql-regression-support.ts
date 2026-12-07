@@ -314,6 +314,45 @@ export async function applyScratchSchema(pool: Pool): Promise<void> {
 }
 
 /**
+ * DDL complementar para o loader de contexto da funcionalidade (GF16,
+ * `loadFeatureContextData`). Aplicado DEPOIS de `applyScratchSchema`:
+ * - `tarefas.funcionalidade_id` existe na base real (projeto_640) mas não no
+ *   MOTOR_SCRATCH_DDL original (recortado para o batchSelect); adicionada por
+ *   ALTER para não tocar o DDL compartilhado com os testes de deploy.
+ * - `funcionalidades` derivado de SHOW CREATE TABLE da base real (2026-12-06),
+ *   FKs removidas (mesma redução documentada do MOTOR_SCRATCH_DDL).
+ *
+ * FIDELIDADE CRÍTICA: `tarefas` NÃO tem coluna `status` — nem aqui nem na base
+ * real. É exatamente essa ausência que o teste de regressão do incidente
+ * task-p2-1208 (`Unknown column 't.status' in 'field list'`) exercita.
+ */
+export const FEATURE_CONTEXT_SCRATCH_DDL: readonly string[] = [
+  'ALTER TABLE `tarefas` ADD COLUMN `funcionalidade_id` bigint unsigned DEFAULT NULL',
+  `CREATE TABLE \`funcionalidades\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`project_slug\` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`slug\` varchar(120) COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`nome\` varchar(200) COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`descricao\` text COLLATE utf8mb4_unicode_ci,
+    \`base_branch\` varchar(200) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'base-desenvolvimento',
+    \`status\` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'em_andamento',
+    \`sync_state\` varchar(20) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'ok',
+    \`last_synced_base_sha\` char(40) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    \`deploy_autorizado\` tinyint(1) NOT NULL DEFAULT '0',
+    \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`uq_projeto_slug\` (\`project_slug\`,\`slug\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+]
+
+export async function applyFeatureContextScratchSchema(pool: Pool): Promise<void> {
+  for (const ddl of FEATURE_CONTEXT_SCRATCH_DDL) {
+    await pool.query(ddl)
+  }
+}
+
+/**
  * DDL fiel das tabelas de CATÁLOGO do Motor-v3 (tarefa motor-frente-b-monitor-
  * bridge, subtarefa 2). Derivado de SHOW CREATE TABLE da base real do motor
  * (projeto_640, 2026-11-25) com a MESMA redução do MOTOR_SCRATCH_DDL: FOREIGN
