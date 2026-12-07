@@ -931,3 +931,87 @@ describe('GerenteAgentesController/Service — pause/play em lote do bloco (subt
       .rejects.toThrow(BadRequestException);
   });
 });
+
+// ============================================================================
+// task-p2-1229 (subtarefa 1): DELETE /funcionalidades/:id e
+// DELETE /funcionalidades/:id/tarefas/:taskId/vincular — delegação do
+// controller + propagação dos motivos canônicos do serviço (404/409).
+// ============================================================================
+
+describe('GerenteAgentesController — exclusão de funcionalidade e desvínculo (task-p2-1229)', () => {
+  const projeto = { id: 640, slug: 'gerenteagentes' } as never;
+
+  function controller(service: Record<string, unknown>) {
+    return new GerenteAgentesController(
+      service as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+  }
+
+  it('DELETE funcionalidades/:id delega ao serviço com (projeto, id) e devolve o payload de exclusão', async () => {
+    const excluirFuncionalidade = vi.fn().mockResolvedValue({
+      id: 7,
+      slug: 'alpha',
+      nome: 'Alpha',
+      excluida: true,
+    });
+    const instance = controller({ excluirFuncionalidade });
+
+    const resultado = await instance.excluirFuncionalidade(projeto, 7);
+
+    expect(excluirFuncionalidade).toHaveBeenCalledWith(projeto, 7);
+    expect(resultado).toEqual({ id: 7, slug: 'alpha', nome: 'Alpha', excluida: true });
+  });
+
+  it('DELETE funcionalidade propaga 409 funcionalidade_tem_tarefas sem apagar', async () => {
+    const excluirFuncionalidade = vi.fn().mockRejectedValue(
+      new ConflictException('funcionalidade_tem_tarefas — funcionalidade possui tarefas vinculadas'),
+    );
+    const instance = controller({ excluirFuncionalidade });
+
+    await expect(instance.excluirFuncionalidade(projeto, 7)).rejects.toThrow(ConflictException);
+    await expect(instance.excluirFuncionalidade(projeto, 7)).rejects.toThrow('funcionalidade_tem_tarefas');
+  });
+
+  it('DELETE funcionalidade propaga 409 ambiente_teste_ativo', async () => {
+    const excluirFuncionalidade = vi.fn().mockRejectedValue(
+      new ConflictException('ambiente_teste_ativo — derrube o ambiente antes de excluir'),
+    );
+    const instance = controller({ excluirFuncionalidade });
+
+    await expect(instance.excluirFuncionalidade(projeto, 7)).rejects.toThrow('ambiente_teste_ativo');
+  });
+
+  it('DELETE funcionalidade inexistente propaga 404 do serviço', async () => {
+    const excluirFuncionalidade = vi.fn().mockRejectedValue(new NotFoundException('Funcionalidade não encontrada'));
+    const instance = controller({ excluirFuncionalidade });
+
+    await expect(instance.excluirFuncionalidade(projeto, 999)).rejects.toThrow(NotFoundException);
+  });
+
+  it('DELETE funcionalidades/:id/tarefas/:taskId/vincular delega desvínculo com (projeto, id, taskId)', async () => {
+    const desvincularTarefa = vi.fn().mockResolvedValue({ id: 10, titulo: 'X', funcionalidadeId: null });
+    const instance = controller({ desvincularTarefa });
+
+    const resultado = await instance.desvincularTarefaDaFuncionalidade(projeto, 7, 10);
+
+    expect(desvincularTarefa).toHaveBeenCalledWith(projeto, 7, 10);
+    expect(resultado).toMatchObject({ id: 10, funcionalidadeId: null });
+  });
+
+  it('desvínculo propaga 409 vinculo_inexistente e 404 do serviço', async () => {
+    const instanceConf = controller({
+      desvincularTarefa: vi.fn().mockRejectedValue(new ConflictException('vinculo_inexistente — sem vínculo')),
+    });
+    await expect(instanceConf.desvincularTarefaDaFuncionalidade(projeto, 7, 10))
+      .rejects.toThrow('vinculo_inexistente');
+
+    const instanceNf = controller({
+      desvincularTarefa: vi.fn().mockRejectedValue(new NotFoundException('Tarefa não encontrada')),
+    });
+    await expect(instanceNf.desvincularTarefaDaFuncionalidade(projeto, 7, 10))
+      .rejects.toThrow(NotFoundException);
+  });
+});
