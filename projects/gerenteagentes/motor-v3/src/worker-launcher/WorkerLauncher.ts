@@ -86,6 +86,8 @@ export interface WorkerResult {
    * subtarefa à fila com nota de diagnóstico.
    */
   loopAbort?: LoopAbortSignal
+  /** T7 — resumo do loop de revisão do analista; ausente sem callback injetado. */
+  review?: WorkerReviewSummary
 }
 
 export interface WrongCheckoutDiagnostic {
@@ -103,6 +105,66 @@ export interface DifferentialGateResult {
   preExistingFailureCount?: number
   resolvedFailureCount?: number
   retryableByDeveloper?: boolean
+}
+
+/**
+ * T7 — pedido de uma rodada de revisão do analista. O launcher é agnóstico do
+ * revisor: estes tipos NÃO importam `SubtaskReviewRunner` (T6) nem o parser —
+ * o callback (injetado pela T8) consome o runner e mapeia para este contrato.
+ */
+export interface AnalystReviewRequest {
+  /** Rodada da revisão no loop corretivo (1, 2, ...). */
+  round: number
+  /** Resposta atual do DEV (texto completo entregue nesta tentativa). */
+  devResponse: string
+  /** `verifyGit` detectou alterações no worktree. */
+  hasChanges: boolean
+  /** Natureza do material revisado (launcher entrega `'diff'`). */
+  materialKind: 'diff' | 'relatorio'
+  /** DEV declarou `::NO_CHANGES::` nesta entrega. */
+  noChangesDeclared?: boolean
+  /** Saída de `git diff --stat` (verifyGit). */
+  diffStat?: string
+  /** Saída de `git status --porcelain` (verifyGit). */
+  gitStatus?: string
+  /**
+   * Resposta do DEV quando o fingerprint (status+diff) está inalterado desde a
+   * reprovação anterior — ele discutiu em vez de corrigir; vira
+   * `dev_justification` na persistência (T8). `null` quando o diff mudou.
+   */
+  devJustification?: string | null
+  /** Texto de feedback enviado na reprovação anterior (rodada ≥ 2). */
+  previousFeedback?: string | null
+}
+
+/** T7 — veredito efetivo de uma rodada de revisão (espelha `ReviewVerdict` da T6 sem importar). */
+export interface AnalystReviewResult {
+  verdict: 'aprovado' | 'reprovado' | 'unavailable'
+  summary?: string
+  reasons?: string[]
+  guidance?: string[]
+  confidenceEffective?: number
+  warnings?: string[]
+  error?: string
+  skipped?: string
+}
+
+/** T7 — callback injetado no ponto entre o gate diferencial e o sucesso. */
+export type AnalystReviewCallback = (
+  request: AnalystReviewRequest,
+  context: PrimitiveContext,
+) => AnalystReviewResult | Promise<AnalystReviewResult>
+
+/** Resumo da revisão exposto em `WorkerResult.review` (T7). */
+export interface WorkerReviewSummary {
+  verdict?: 'aprovado' | 'reprovado' | 'unavailable'
+  /** Rodadas de revisão executadas até a conclusão do loop. */
+  rounds: number
+  confidenceEffective?: number
+  warnings?: string[]
+  error?: string
+  /** Revisão pulada por exaustão do orçamento global no ponto da revisão (D1). */
+  skipped?: 'deadline'
 }
 
 /** Missão do programador, com contexto longo separado do comando principal. */
@@ -142,6 +204,7 @@ export class WorkerLauncher {
     deadlineAt?: number,
     allowLegacyNoCodeEvidence = false,
     completionKind: string | null = null,
+    runAnalystReview?: AnalystReviewCallback,
   ): Promise<WorkerResult> {
     // Deve ser menor que o timeout do RabbitMQ. A espera abaixo é limitada ao
     // orçamento restante da entrega, incluindo preparação e baseline.
@@ -159,6 +222,11 @@ export class WorkerLauncher {
     let wrongCheckoutDiagnostic: WrongCheckoutDiagnostic | undefined
     let reusableSessionModel: string | undefined
     let legacyEvidenceRebriefIssued = false
+    // T7 — estado do loop de revisão do analista (usado apenas com callback).
+    let reviewRound = 0
+    let reviewPreviousFeedback: string | null = null
+    let reviewFingerprintAtRejection: string | null = null
+    let reviewSummary: WorkerReviewSummary | undefined
     // Sem configuração explícita, preserva o comportamento do Console. Com
     // cadeia configurada, cada tentativa recebe seu modelo e sua sessão própria.
     const candidates = models.length > 0 ? models : [undefined]
@@ -444,6 +512,120 @@ export class WorkerLauncher {
             continue
           }
 
+          // 7.5. REVISÃO DO ANALISTA (T7) — único ponto em que a sessão DEV ainda
+          // está viva para receber feedback sem recriar contexto. Sem o callback,
+          // nada aqui executa: comportamento byte-idêntico ao fluxo anterior.
+          if (runAnalystReview) {
+            const elapsedAtReviewMs = Date.now() - globalStartTime
+            if (elapsedAtReviewMs > globalTimeoutMs) {
+              // (d) Guard de deadline global: não chama o revisor, registra o
+              // skip e deixa a entrega seguir (sem gastar tentativa extra).
+              context.logger?.warn('[WorkerLauncher] Revisão do analista pulada: deadline global exaurido no ponto da revisão', {
+                elapsedMs: elapsedAtReviewMs,
+                globalTimeoutMs,
+                attempts,
+              })
+              reviewSummary = { rounds: reviewRound, skipped: 'deadline' }
+            } else {
+              const gitStatusText = String(verifyResult.data?.status ?? '')
+              const diffStatText = String(verifyResult.data?.diff ?? '')
+              // (e) Fingerprint status+diff da entrega atual: inalterado desde a
+              // reprovação ⇒ DEV discutiu em vez de corrigir (dev_justification).
+              const reviewFingerprint = `${gitStatusText}\n${diffStatText}`
+              const devJustification =
+                reviewFingerprintAtRejection !== null && reviewFingerprint === reviewFingerprintAtRejection
+                  ? response
+                  : null
+              reviewRound += 1
+              let reviewOutcome: AnalystReviewResult | null = null
+              let reviewError: string | undefined
+              try {
+                reviewOutcome = await runAnalystReview(
+                  {
+                    round: reviewRound,
+                    devResponse: response,
+                    hasChanges,
+                    materialKind: 'diff',
+                    noChangesDeclared: noChangesNeeded,
+                    diffStat: diffStatText,
+                    gitStatus: gitStatusText,
+                    devJustification,
+                    previousFeedback: reviewPreviousFeedback,
+                  },
+                  context,
+                )
+              } catch (error: unknown) {
+                reviewError = error instanceof Error ? error.message : String(error)
+              }
+              const reviewVerdict =
+                reviewOutcome && (reviewOutcome.verdict === 'aprovado' || reviewOutcome.verdict === 'reprovado' || reviewOutcome.verdict === 'unavailable')
+                  ? reviewOutcome.verdict
+                  : null
+              if (reviewVerdict === null) {
+                // Callback lançou/rejeitou ou devolveu veredito inválido:
+                // trata como unavailable (fail-open D2), registrado no WorkerResult.
+                const failOpenError = reviewError ?? 'Resultado inválido ou ausente do callback de revisão'
+                context.logger?.warn('[WorkerLauncher] Revisão do analista indisponível (falha do callback); seguindo em fail-open', {
+                  round: reviewRound,
+                  error: failOpenError,
+                })
+                reviewSummary = { verdict: 'unavailable', rounds: reviewRound, error: failOpenError }
+              } else if (reviewVerdict === 'aprovado') {
+                reviewSummary = {
+                  verdict: 'aprovado',
+                  rounds: reviewRound,
+                  ...(typeof reviewOutcome?.confidenceEffective === 'number' ? { confidenceEffective: reviewOutcome.confidenceEffective } : {}),
+                  ...(Array.isArray(reviewOutcome?.warnings) && reviewOutcome.warnings.length > 0 ? { warnings: [...reviewOutcome.warnings] } : {}),
+                }
+              } else if (reviewVerdict === 'unavailable') {
+                // (D2) Fail-open registrado: persistência (tabela/evento/chat/
+                // operationLogger) é do callback (T8); aqui garante o registro no
+                // WorkerResult sem mensagem extra à sessão DEV.
+                context.logger?.warn('[WorkerLauncher] Revisão do analista indisponível (fail-open registrado)', {
+                  round: reviewRound,
+                  error: reviewOutcome?.error,
+                })
+                reviewSummary = {
+                  verdict: 'unavailable',
+                  rounds: reviewRound,
+                  ...(reviewOutcome?.error ? { error: reviewOutcome.error } : {}),
+                  ...(Array.isArray(reviewOutcome?.warnings) && reviewOutcome.warnings.length > 0 ? { warnings: [...reviewOutcome.warnings] } : {}),
+                }
+              } else {
+                // Reprovado: feedback vira correctiveContext (injetado sob o
+                // cabeçalho CORREÇÃO OBRIGATÓRIA existente) e consome a tentativa
+                // já contada deste while (D1 — sem teto próprio de rodadas).
+                const reasons = (Array.isArray(reviewOutcome?.reasons) ? reviewOutcome.reasons : [])
+                  .map((item) => String(item).trim())
+                  .filter((item) => item.length > 0)
+                const guidance = (Array.isArray(reviewOutcome?.guidance) ? reviewOutcome.guidance : [])
+                  .map((item) => String(item).trim())
+                  .filter((item) => item.length > 0)
+                const summaryText = typeof reviewOutcome?.summary === 'string' && reviewOutcome.summary.trim().length > 0
+                  ? reviewOutcome.summary.trim()
+                  : 'entrega reprovada pelo revisor.'
+                const feedback = [
+                  `Revisão do analista (rodada ${reviewRound}): ${summaryText}`,
+                  ...(reasons.length > 0 ? ['Motivos:', ...reasons.map((item) => `- ${item}`)] : []),
+                  ...(guidance.length > 0 ? ['Orientações do revisor:', ...guidance.map((item) => `- ${item}`)] : []),
+                  'A cada ponto: corrija ou justifique — aplique as correções e conclua com ::DONE::, ou responda na própria sessão com justificativa técnica e evidência para cada item.',
+                ].join('\n')
+                context.logger?.warn('[WorkerLauncher] Revisão do analista reprovou a entrega; DEV corrige/justifica na mesma sessão', {
+                  round: reviewRound,
+                  attempts,
+                })
+                lastError = `Revisão do analista reprovou a entrega (rodada ${reviewRound})`
+                failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
+                correctiveContext = feedback
+                reusableSessionModel = model
+                reviewPreviousFeedback = feedback
+                reviewFingerprintAtRejection = reviewFingerprint
+                context.generation++
+                continue
+              }
+            }
+          }
+
           // Sucesso!
           context.logger?.info('Tarefa executada com sucesso', { attempts })
           return {
@@ -458,6 +640,7 @@ export class WorkerLauncher {
             ...('runId' in buildResult && buildResult.runId ? { postDevRunId: buildResult.runId } : {}),
             ...('preExistingFailureCount' in buildResult && buildResult.preExistingFailureCount ? { preExistingFailureCount: buildResult.preExistingFailureCount } : {}),
             ...('resolvedFailureCount' in buildResult && buildResult.resolvedFailureCount ? { resolvedFailureCount: buildResult.resolvedFailureCount } : {}),
+            ...(reviewSummary ? { review: reviewSummary } : {}),
           }
         } else {
           // A sessão já contém o trabalho e o contexto. Nunca abrir outro DEV
