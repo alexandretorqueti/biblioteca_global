@@ -239,10 +239,13 @@ describe('migration 0118 — registro no journal do projeto', () => {
     const journal = JSON.parse(readFileSync(JOURNAL_PATH, 'utf8')) as {
       entries: Array<{ idx: number; when: number; tag: string }>
     }
-    const entry = journal.entries.find(e => e.tag === '0118_motor_agent_sessions_model_backfill')
-    expect(entry, 'entrada 0118 ausente do journal').toBeTruthy()
-    expect(entry!.idx).toBe(journal.entries.length - 1)
-    const previous = journal.entries[journal.entries.length - 2]!
-    expect(entry!.when).toBeGreaterThan(previous.when)
+    const position = journal.entries.findIndex(e => e.tag === '0118_motor_agent_sessions_model_backfill')
+    expect(position, 'entrada 0118 ausente do journal').toBeGreaterThanOrEqual(0)
+    const entry = journal.entries[position]!
+    // idx sequencial na PRÓPRIA posição (migrations posteriores são legítimas;
+    // 0118 não precisa ser a última — teste atualizado na 0119, 2026-12-07).
+    expect(entry.idx).toBe(position)
+    const previous = journal.entries[position - 1]!
+    expect(entry.when).toBeGreaterThan(previous.when)
   })
 })
