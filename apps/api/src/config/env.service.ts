@@ -4,6 +4,7 @@
  */
 import { Inject, Injectable } from "@nestjs/common"
 import { ConfigService } from "@nestjs/config"
+import { TENANT_SLUG_REGEX } from "@biblioteca-global/shared"
 
 @Injectable()
 export class EnvService {
@@ -389,6 +390,25 @@ export class EnvService {
       throw new Error("VITRINE_PERSONALIDADE_TIMEOUT_MS deve ser um inteiro entre 1000 e 1800000 ms")
     }
     return value
+  }
+
+  /**
+   * Slug do tenant (vitrine-ia) usado pelo `PersonalidadeForjadorAdapter` para
+   * vincular a persona forjada — convenção de `assinaturas.tenant_slug`
+   * (mesmo regex `TENANT_SLUG_REGEX` do contrato shared). Default
+   * `vitrine-ia-loja-de-atendentes-virtuais`, idêntico ao declarado em
+   * `.env.example` e `infra/docker/compose.biblioteca.yaml`; valor inválido
+   * (fora do regex) falha nomeando a variável.
+   */
+  get vitrinePersonalidadeTenantSlug(): string {
+    const valor = this.config.get<string>("VITRINE_PERSONALIDADE_TENANT_SLUG")
+    const slug = (valor && valor.trim()) || "vitrine-ia-loja-de-atendentes-virtuais"
+    if (!TENANT_SLUG_REGEX.test(slug)) {
+      throw new Error(
+        `VITRINE_PERSONALIDADE_TENANT_SLUG inválido: "${slug}" — deve casar com TENANT_SLUG_REGEX (minúsculas, dígitos e hífen, 1-64 chars)`,
+      )
+    }
+    return slug
   }
 
   // ── Vitrine IA — ingest de conhecimento pós-pagamento (macro #10, 6/11) ──

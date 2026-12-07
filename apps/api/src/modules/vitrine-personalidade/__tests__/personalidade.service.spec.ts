@@ -13,7 +13,7 @@
  * - request versionado montado pelo serviço (contratoVersao carimbada);
  * - falha de transporte propaga tipada (sem swallow).
  */
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { Test } from "@nestjs/testing"
 import { ConfigModule, type ConfigService } from "@nestjs/config"
 import { ZodError } from "zod"
@@ -23,8 +23,10 @@ import {
   type PersonalidadeResponseV1,
 } from "@biblioteca-global/shared"
 import { EnvService } from "../../../config/env.service"
+import { ForjadorService } from "../../forjador/forjador.service"
 import { VitrinePersonalidadeModule } from "../vitrine-personalidade.module"
 import { VitrinePersonalidadeService, type GerarPersonalidadeEntrada } from "../personalidade.service"
+import { PersonalidadeForjadorAdapter } from "../personalidade.forjador.adapter"
 import {
   PERSONALIDADE_TRANSPORTE,
   PersonalidadeTransporteError,
@@ -282,7 +284,10 @@ describe("VitrinePersonalidadeService — montagem do request versionado e falha
 })
 
 describe("VitrinePersonalidadeModule — composição Nest", () => {
-  it("compila sozinho e fornece o cliente com transporte HTTP padrão", async () => {
+  it("compila sozinho e fornece o cliente com transporte padrão = PersonalidadeForjadorAdapter (D3)", async () => {
+    // O binding padrão agora é o adapter do Forjador (D3 — 2026-12-07), que
+    // exige ForjadorService no grafo — stub para manter o teste unit sem
+    // banco/console (o adapter real é coberto no spec dedicado).
     const ref = await Test.createTestingModule({
       imports: [
         ConfigModule.forRoot({
@@ -293,10 +298,14 @@ describe("VitrinePersonalidadeModule — composição Nest", () => {
         }),
         VitrinePersonalidadeModule,
       ],
-    }).compile()
+    })
+      .overrideProvider(ForjadorService)
+      .useValue({ forjarPersona: vi.fn() })
+      .compile()
 
     expect(ref.get(VitrinePersonalidadeService)).toBeInstanceOf(VitrinePersonalidadeService)
-    expect(ref.get(PERSONALIDADE_TRANSPORTE)).toBeDefined()
+    // Binding padrão DEVE resolver para a classe do adapter (Forjador).
+    expect(ref.get(PERSONALIDADE_TRANSPORTE)).toBeInstanceOf(PersonalidadeForjadorAdapter)
     await ref.close()
   })
 
@@ -313,6 +322,8 @@ describe("VitrinePersonalidadeModule — composição Nest", () => {
         VitrinePersonalidadeModule,
       ],
     })
+      .overrideProvider(ForjadorService)
+      .useValue({ forjarPersona: vi.fn() })
       .overrideProvider(PERSONALIDADE_TRANSPORTE)
       .useValue(stub satisfies PersonalidadeTransporte)
       .compile()
