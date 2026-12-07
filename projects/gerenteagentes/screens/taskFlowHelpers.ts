@@ -6,6 +6,19 @@
  * - Formatar tempo relativo em português
  * - Gerar avatar de projeto (letra + cor)
  * - Calcular métricas consolidadas do mapa
+ * - Derivar estações dinâmicas de funcionalidades aguardando deploy
+ *
+ * REGRA DE FALLBACK (R3) — estações de funcionalidade:
+ * Uma tarefa concluída só sai do quadro 'Concluídas' quando estiver vinculada a
+ * uma funcionalidade existente e com status 'em_andamento'. Nos demais casos a
+ * tarefa PERMANECE em 'Concluídas':
+ *   - vínculo ausente (funcionalidadeId null/undefined)  → fica em Concluídas;
+ *   - funcionalidade não encontrada na lista informada   → fica em Concluídas;
+ *   - funcionalidade com status 'concluida' (ou qualquer  → fica em Concluídas;
+ *     status que não seja 'em_andamento').
+ * Dessa forma nenhuma tarefa desaparece do mapa por falha de vínculo de
+ * funcionalidade — o quadro dinâmico é sempre uma subdivisão opt-in da
+ * estação Concluídas, nunca um destino obrigatório.
  */
 
 import { ALL_TASK_STATUSES } from "../src/shared/task-statuses"
@@ -289,7 +302,7 @@ export function calcularMetricas(
   // Contagem por estação
   const porEstacao: Record<string, number> = {}
   for (const [estacao, statuses] of Object.entries(ESTACOES)) {
-    porEstacao[estacao] = tarefas.filter((t) => statuses.includes(getEffectiveStatusForMetrics(t))).length
+    porEstacao[estacao] = tarefas.filter((t) => (statuses as readonly string[]).includes(getEffectiveStatusForMetrics(t))).length
   }
 
   return {
@@ -312,4 +325,146 @@ export function calcularMetricas(
  */
 export function validarCoberturaPrioridade(): string[] {
   return ALL_TASK_STATUSES.filter((status) => !(status in PRIORIDADE_POR_STATUS))
+}
+
+// ============================================================================
+// ESTAÇÕES DE FUNCIONALIDADE (Tarefas concluídas aguardando deploy)
+// ============================================================================
+
+/**
+ * Subconjunto estrutural de tarefa usado pela derivação de estações de
+ * funcionalidade. `status` deve ser o status EFETIVO (já normalizado por
+ * getEffectiveStatus). Compatível estruturalmente com FlowTask de
+ * TaskFlowMap.tsx — nenhuma conversão necessária no chamador.
+ */
+export interface FlowTaskLike {
+  id: number
+  status: string
+  funcionalidadeId?: number | null
+  updatedAt?: string | null
+}
+
+/**
+ * Resumo de funcionalidade necessário para a derivação (evita depender do
+ * contrato completo de FuncionalidadesPanel).
+ */
+export interface TipoFuncionalidadeResumo {
+  id: number
+  nome: string
+  status: string
+}
+
+/**
+ * Estação dinâmica derivada para uma funcionalidade com tarefas concluídas
+ * ainda não deployadas.
+ */
+export interface EstacaoFuncionalidade {
+  /** Identificador estável: `func-<idFuncionalidade>`. */
+  id: string
+  /** Nome da funcionalidade (label do quadro). */
+  label: string
+  /** Status efetivos que alimentam esta estação. */
+  statuses: string[]
+  tone: "warning"
+}
+
+export interface ResultadoEstacoesFuncionalidades {
+  estacoes: EstacaoFuncionalidade[]
+  /** Mapeia id da tarefa elegível → id da estação (`func-<idFunc>`). */
+  tarefaParaEstacao: Map<number, string>
+}
+
+/** Status efetivos considerados "quadro Concluídas" para a derivação (R1). */
+const STATUS_CONCLUIDA_PARA_FUNCIONALIDADE = ["completed", "finalizada"] as const
+
+/**
+ * R1/R3: informa se a tarefa concluída deve ir para um quadro de
+ * funcionalidade, isto é, se possui vínculo existente com funcionalidade
+ * 'em_andamento'. Falha em qualquer condição (R3) ⇒ false ⇒ tarefa fica em
+ * 'Concluídas'.
+ */
+export function funcionalidadeAguardandoDeploy(
+  tarefaFunc: FlowTaskLike,
+  funcs: Map<number, TipoFuncionalidadeResumo>,
+): boolean {
+  if (tarefaFunc.funcionalidadeId == null) return false
+  const func = funcs.get(tarefaFunc.funcionalidadeId)
+  if (!func) return false
+  return func.status === "em_andamento"
+}
+
+/** Converte updatedAt para epoch; valores ausentes/inválidos viram -Infinity. */
+function epochUpdatedAt(value?: string | null): number {
+  if (!value) return -Infinity
+  const ms = new Date(value).getTime()
+  return Number.isNaN(ms) ? -Infinity : ms
+}
+
+/**
+ * R1/R2/R5: deriva as estações dinâmicas de funcionalidade a partir das
+ * tarefas e da lista de funcionalidades.
+ *
+ * - Considera APENAS tarefas de quadro Concluídas (status efetivo
+ *   'completed' | 'finalizada') cuja funcionalidade existe e está
+ *   'em_andamento' (R1).
+ * - Cada funcionalidade com ao menos uma tarefa elegível gera exatamente uma
+ *   estação `func-<idFuncionalidade>`; sem tarefas elegíveis não gera estação
+ *   (R5).
+ * - Estações ordenadas da mais recente para a mais antiga pelo MAIOR
+ *   updatedAt entre as tarefas do grupo (R2); desempate por id crescente.
+ * - Tarefas que não atendem R1 seguem ausentes de `tarefaParaEstacao` e, por
+ *   R3, permanecem no quadro Concluídas (fallback documentado no topo).
+ *
+ * Função pura: sem fetch, sem React, sem estado externo.
+ */
+export function estacoesFuncionalidades(
+  tarefas: FlowTaskLike[],
+  funcionalidades: TipoFuncionalidadeResumo[],
+): ResultadoEstacoesFuncionalidades {
+  const funcs = new Map<number, TipoFuncionalidadeResumo>()
+  for (const f of funcionalidades) funcs.set(f.id, f)
+
+  // Agrupa tarefas elegíveis por funcionalidade (R1), preservando a ordem
+  // original das tarefas dentro de cada grupo.
+  const grupos = new Map<number, FlowTaskLike[]>()
+  for (const tarefa of tarefas) {
+    if (!STATUS_CONCLUIDA_PARA_FUNCIONALIDADE.includes(tarefa.status as (typeof STATUS_CONCLUIDA_PARA_FUNCIONALIDADE)[number])) {
+      continue
+    }
+    if (!funcionalidadeAguardandoDeploy(tarefa, funcs)) continue
+    if (tarefa.funcionalidadeId == null) continue
+    const grupo = grupos.get(tarefa.funcionalidadeId)
+    if (grupo) grupo.push(tarefa)
+    else grupos.set(tarefa.funcionalidadeId, [tarefa])
+  }
+
+  const tarefaParaEstacao = new Map<number, string>()
+  const estacoesComData: Array<{ estacao: EstacaoFuncionalidade; maiorUpdatedAt: number }> = []
+  for (const [idFunc, tarefasGrupo] of grupos) {
+    const func = funcs.get(idFunc)!
+    const estacaoId = `func-${idFunc}`
+    for (const tarefa of tarefasGrupo) tarefaParaEstacao.set(tarefa.id, estacaoId)
+    let maiorUpdatedAt = -Infinity
+    for (const tarefa of tarefasGrupo) {
+      const ms = epochUpdatedAt(tarefa.updatedAt)
+      if (ms > maiorUpdatedAt) maiorUpdatedAt = ms
+    }
+    estacoesComData.push({
+      estacao: {
+        id: estacaoId,
+        label: func.nome,
+        statuses: [...STATUS_CONCLUIDA_PARA_FUNCIONALIDADE],
+        tone: "warning",
+      },
+      maiorUpdatedAt,
+    })
+  }
+
+  // R2: mais recente primeiro; desempate por id da funcionalidade (crescente).
+  estacoesComData.sort((a, b) => {
+    if (b.maiorUpdatedAt !== a.maiorUpdatedAt) return b.maiorUpdatedAt - a.maiorUpdatedAt
+    return Number(a.estacao.id.slice("func-".length)) - Number(b.estacao.id.slice("func-".length))
+  })
+
+  return { estacoes: estacoesComData.map((e) => e.estacao), tarefaParaEstacao }
 }

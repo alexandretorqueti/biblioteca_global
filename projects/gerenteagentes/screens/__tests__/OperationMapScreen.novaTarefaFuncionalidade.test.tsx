@@ -132,7 +132,12 @@ async function clicarEnviar(user: ReturnType<typeof userEvent.setup>) {
 }
 
 function chamadasFuncionalidades(opts: BundleOps) {
-  return opts.chamadas.filter(c => c.method === "GET" && c.path === "/gerenteagentes/funcionalidades")
+  // Tarefa 1221: exclui a chamada de freshness do próprio mapa (query:{} sem
+  // managedProjectId), que não faz parte do fluxo do diálogo Nova tarefa.
+  return opts.chamadas.filter(c =>
+    c.method === "GET" && c.path === "/gerenteagentes/funcionalidades" &&
+    !(c.options?.query && c.options.query.managedProjectId === undefined),
+  )
 }
 
 function bodyDoPostTarefas(opts: BundleOps): Record<string, unknown> | undefined {

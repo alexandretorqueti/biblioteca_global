@@ -164,7 +164,12 @@ function renderScreen() {
 }
 
 function chamadasDoPainel(chamadas: Chamada[], method: string, path: string) {
-  return chamadas.filter(c => c.method === method && c.path === path)
+  // Tarefa 1221: o próprio Mapa passou a buscar a lista de funcionalidades a cada
+  // loadTasks (freshness dos quadros dinâmicos). Essa chamada do mapa usa query:{}
+  // explícito e não pertence ao fluxo do painel — fica fora desta contagem.
+  const doMapa = (c: Chamada) =>
+    c.path === "/gerenteagentes/funcionalidades" && !!c.options?.query && c.options.query.managedProjectId === undefined
+  return chamadas.filter(c => c.method === method && c.path === path && !doMapa(c))
 }
 
 /** Abre o drawer pelo botão do header e espera o painel montar. */

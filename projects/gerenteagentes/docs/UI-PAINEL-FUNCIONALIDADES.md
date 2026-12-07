@@ -126,3 +126,46 @@ refetch** e sem fechar/reabrir o painel.
 | Testes de integração | `projects/gerenteagentes/screens/__tests__/OperationMapScreen.funcionalidades.test.tsx` (botão abre drawer + GET; vazio sem erro; toggle contra mock; filtro → `managedProjectId`; vínculo recomputa sem refetch) |
 | API consumida (GF2) | `projects/gerenteagentes/api/gerenteagentes.controller.ts` + `gerenteagentes.service.ts` (seção FUNCIONALIDADES) |
 | Pré-condições do toggle (GF10) | `projects/gerenteagentes/api/deploy-bloco-motivos.ts` (espelho fiel de `motor-v3/src/deploy/DeployDrainPolicy.ts`) — testes: `api/__tests__/deploy-bloco-paridade.spec.ts` e `api/__tests__/gerenteagentes.controller.funcionalidades.spec.ts` (400 com motivos propagado pelo controller) |
+
+## 8. Mapa de agentes — quadros dinâmicos por funcionalidade (tarefa 1221, 07/12)
+
+O fluxo do Mapa de agentes ganha **quadros dinâmicos por funcionalidade** entre
+**Concluídas** e **Deployadas**, para visualizar o lote de deploy pendente de cada bloco.
+
+**Comportamento (R1–R7):**
+
+- Uma tarefa `completed`/`finalizada` **vinculada a uma funcionalidade `em_andamento`** sai do
+  quadro **Concluídas** e renderiza no quadro `func-<id>` com o **nome da funcionalidade**,
+  subtítulo `aguardando deploy`, tom `warning` e ícone de ampulheta
+  (`HourglassBottomRounded`, resolvido por prefixo `func-*`).
+- **Concluídas** continua exibindo: tarefas **sem** vínculo, vínculo **anômalo**
+  (func inexente na lista carregada) e tarefas de funcionalidades já **`concluida`**.
+- **Deployed nunca é afetado** — só `completed`/`finalizada` migram; o quadro dinâmico
+  **some** quando a func passa a `concluida` ou quando não sobra tarefa elegível nele
+  (estação vazia não renderiza).
+- Busca por texto e chips de filtro de status aplicam-se normalmente dentro dos quadros
+  dinâmicos (mesmo pipeline `tarefasFiltradas`); **métricas/dashboard permanecem por
+  status** — o quadro dinâmico é visual, não cria métrica nova.
+- A ordenação do fluxo (`FlowConnector`/`animationDelay`) contempla as estações dinâmicas
+  na posição `[...MAIN_FLOW até 'completed', ...estaçõesDinâmicas, 'deployed']`.
+
+**Dados:** `screens/taskFlowHelpers.ts` exporta `estacoesFuncionalidades(tarefas, funcs)`
+(subtarefa 1) — única fonte da derivação. `OperationMapScreen` busca
+`GET /gerenteagentes/funcionalidades` (sem filtro, `auth: access`) dentro de `loadTasks`,
+recarregando a cada refresh/WS, e propaga `funcionalidades` + `funcionalidadeId` por tarefa.
+A chamada do mapa usa `query: {}` explícito — distinguível das chamadas do painel § 3 nos
+testes de integração.
+
+**Onde renderiza:** os dois fluxos da tela recebem o comportamento —
+`screens/TaskFlowMap.tsx` (prop opcional `funcionalidades`; sem ela, comportamento
+idêntico ao anterior) e `screens/OperationMapCanvas.tsx` (canvas de grade usado hoje pelo
+Mapa de agentes em produção, mesma derivação e semântica).
+
+**Testes (tarefa 1221):**
+
+- Unitários do helper: `screens/__tests__/taskFlowHelpers-funcionalidade.test.ts` (subtarefa 1).
+- Tela: `screens/__tests__/TaskFlowMap.test.tsx` — describe “quadros dinâmicos de
+  funcionalidade” (migração para o quadro com nome da func; ausência de quadro vazio;
+  func concluída/anômala ficam em Concluídas; deployed intacto; quadro some no rerender
+  ao virar deployed/concluída; posição entre Concluídas e Deployadas; busca e chips de
+  status dentro do quadro; métricas seguem por status).
