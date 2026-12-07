@@ -38,6 +38,16 @@ export function clampSubtaskTitle(titulo: string, maxLength: number = SUBTASK_TI
 
 const validationVerb = /\b(?:validar|verificar|checar|conferir|testar)\b/i
 
+// Sinais de alteração de código (verbos de criação/modificação). Incidente
+// subtarefa 1902 / task-p2-1206 (2026-12-07): scopes de DEV quase sempre contêm
+// passos de validação ("conferir", "validar apply/revert"); o verbo de validação
+// sozinho classificava a subtarefa como 'analysis' (noCode), pulando a preparação
+// do ambiente e a integração do código. Verbos de alteração PRECEDEM os de
+// validação: criar/alterar código + validar o resultado = code_change.
+// Falso-positivo para code_change é benigno (gate aceita ::NO_CHANGES:: com
+// evidência); falso-positivo para analysis perde a entrega silenciosamente.
+const codeChangeVerb = /\b(?:criar|crie|adicionar|adicione|acrescentar|acrescente|alterar|altere|implementar|implemente|escrever|escreva|remover|remova|excluir|exclua|atualizar|atualize|corrigir|corrija|refatorar|refatore|modificar|modifique|incluir|inclua|ajustar|ajuste|desenvolver|desenvolva|construir|construa|gerar|gere|renomear|renomeie)\b/i
+
 export interface PlanCoverage {
   requirements: Array<{ id: string; description: string }>
   coverage: Array<{ requirement: string; coveredBy: number[] }>
@@ -226,11 +236,14 @@ function inferMissingCompletionKinds(reply: Record<string, any>): void {
     if (!isRecord(value) || Object.prototype.hasOwnProperty.call(value, 'completion_kind')) continue
     const normalizedText = `${String(value.titulo ?? '')} ${String(value.scope ?? '')}`
       .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    const isValidation = validationVerb.test(normalizedText)
+    const hasCodeChange = codeChangeVerb.test(normalizedText)
+    const isValidation = !hasCodeChange && validationVerb.test(normalizedText)
     value.completion_kind = isValidation ? 'analysis' : 'code_change'
-    value.completion_kind_inference_reason = isValidation
-      ? 'completion_kind ausente; título ou scope contém verbo de validação'
-      : 'completion_kind ausente; título e scope não contêm verbo de validação'
+    value.completion_kind_inference_reason = hasCodeChange
+      ? 'completion_kind ausente; título ou scope contém verbo de alteração de código (precede verbos de validação)'
+      : isValidation
+        ? 'completion_kind ausente; título ou scope contém verbo de validação'
+        : 'completion_kind ausente; título e scope não contêm verbo de validação'
   }
 }
 

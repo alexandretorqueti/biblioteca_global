@@ -73,6 +73,51 @@ describe('parseAnalystReply completion_kind', () => {
       requirements: [{ id: 'REQ-1', description: 'Classificar plano' }],
       coverage: [{ requirement: 'REQ-1', covered_by: [1] }],
     }))
+    expect(result).toMatchObject({ kind: 'plan', subtasks: [{ completionKind: 'code_change', completionKindInference: { reason: expect.stringContaining('verbo de alteração') } }] })
+  })
+
+  it('infere code_change quando o scope mistura criação de código e validação (regressão 1902/task-p2-1206)', () => {
+    // Caso real: o analista omitiu completion_kind; o scope de DEV continha
+    // "conferir"/"validar apply/revert" e a heurística antiga classificava como
+    // 'analysis' (noCode) → ambiente não preparado → falha falsa de testes e
+    // entrega sem integração. Verbos de alteração devem preceder os de validação.
+    const result = parseAnalystReply(JSON.stringify({
+      subtarefas: [{
+        seq: 1,
+        titulo: 'Migration motor_subtask_reviews (§5) + journal + schema.ts + apply/revert local',
+        scope: '(1) Criar projects/gerenteagentes/migrations/0119_motor_subtask_reviews.sql; conferir ls migrations + _journal.json no momento de implementar. (2) Adicionar a tabela ao schema.ts. (3) Validar apply/revert local e testar o boot.',
+        acceptance_criteria: ['Migration aplica e reverte'], deliverables: ['Migration', 'schema.ts'],
+        requirements_covered: ['REQ-1'], depends_on: [],
+      }],
+      requirements: [{ id: 'REQ-1', description: 'Persistência da revisão' }],
+      coverage: [{ requirement: 'REQ-1', covered_by: [1] }],
+    }))
+    expect(result).toMatchObject({ kind: 'plan', subtasks: [{ completionKind: 'code_change', completionKindInference: { reason: expect.stringContaining('verbo de alteração') } }] })
+  })
+
+  it('mantém analysis para validação pura mesmo citando artefatos de código', () => {
+    const result = parseAnalystReply(JSON.stringify({
+      subtarefas: [{
+        seq: 1, titulo: 'Verificar migration aplicada', scope: 'Conferir se a tabela motor_subtask_reviews existe no banco e reportar',
+        acceptance_criteria: ['Parecer objetivo'], deliverables: ['Evidência'],
+        requirements_covered: ['REQ-1'], depends_on: [],
+      }],
+      requirements: [{ id: 'REQ-1', description: 'Verificar aplicação' }],
+      coverage: [{ requirement: 'REQ-1', covered_by: [1] }],
+    }))
+    expect(result).toMatchObject({ kind: 'plan', subtasks: [{ completionKind: 'analysis', completionKindInference: { reason: expect.stringContaining('verbo de validação') } }] })
+  })
+
+  it('usa o ramo padrão (sem verbos) quando não há sinal de validação nem de alteração', () => {
+    const result = parseAnalystReply(JSON.stringify({
+      subtarefas: [{
+        seq: 1, titulo: 'Relatório de cobertura', scope: 'Inspecionar e relatar o estado atual',
+        acceptance_criteria: ['Relatório'], deliverables: ['Diagnóstico'],
+        requirements_covered: ['REQ-1'], depends_on: [],
+      }],
+      requirements: [{ id: 'REQ-1', description: 'Relatar estado' }],
+      coverage: [{ requirement: 'REQ-1', covered_by: [1] }],
+    }))
     expect(result).toMatchObject({ kind: 'plan', subtasks: [{ completionKind: 'code_change', completionKindInference: { reason: expect.stringContaining('não contêm') } }] })
   })
 })
