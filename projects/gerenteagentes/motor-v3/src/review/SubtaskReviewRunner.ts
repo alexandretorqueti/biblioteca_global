@@ -17,8 +17,17 @@
 // + enforcement do protocolo <70 (UM lembrete na mesma sessão; persistindo a
 // ausência, warning `justificativa_ausente` — registra, nunca bloqueia).
 //
-// Sem call-site de produção nesta subtarefa: a persistência (`motor_subtask_reviews`,
-// close_reasons da sessão) é ligada por subtarefas subsequentes atrás de flag.
+// ST4 (subtarefa 4) adiciona o registro da rodada concluída: `persistRound`
+// (uma linha por opinião em `motor_subtask_reviews`, padrão raw-SQL de
+// `src/start.ts`, + eventos §6 via emissor T9 best-effort — falha de emissão
+// nunca altera o resultado da rodada) e `closeReviewSession` (upsert da sessão
+// revisora em `motor_agent_sessions` no padrão development + fechamento com
+// close_reason review_approved | review_rejected | review_unavailable mapeado
+// do veredito EFETIVO da rodada — unavailable inclui cadeia esgotada e falha
+// de infra, D2).
+//
+// Ainda sem call-site de produção: o wiring no pipeline liga a persistência por
+// flag em tarefa posterior (cada tarefa é deployável isoladamente).
 // ---------------------------------------------------------------------------
 
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
@@ -34,6 +43,7 @@ import {
   type ReviewSecondOpinionRequest,
 } from './resolveReviewRound.js'
 import { buildSecondOpinionPrompt, type ReviewMaterialKind, type ReviewSecondOpinionPromptContext } from './reviewPrompt.js'
+import type { ReviewEventInput } from './review-event-emitter.js'
 import { checkCriterionCoverage, checkEffortSize, type ReviewEffortMaterial } from './structuralChecks.js'
 import { parseReviewVerdict, type ParsedVerdict, type ReviewVerdict } from './verdictParser.js'
 
@@ -134,6 +144,13 @@ export interface SubtaskReviewRunnerConfig {
   flagResolver?: (key: string) => boolean | Promise<boolean>
   /** ST3: relógio injetável para a duração V4 (default `Date.now`). */
   now?: () => number
+  /**
+   * ST4: emissor dos eventos §6 (contrato `emitReviewEvent`, T9). Ausente →
+   * o módulo `review-event-emitter.js` é carregado lazy e chamado com
+   * `deps.pool = db`. Erro de emissão (fake que lança, import quebrado,
+   * CatalogLoader ausente) NUNCA altera o resultado da rodada (D2).
+   */
+  emitEvent?: (input: ReviewEventInput) => unknown
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +218,107 @@ export const REVIEW_JUSTIFICATIVA_AUSENTE_WARNING = 'justificativa_ausente'
 
 /** Linha-base do evento de catálogo para confiança <70 sem justificativa (auditável no warning). */
 export const REVIEW_LOW_CONFIDENCE_EVENT_KEY = 'review_low_confidence'
+
+// ---------------------------------------------------------------------------
+// ST4 — registro da rodada (motor_subtask_reviews + motor_agent_sessions +
+// eventos §6 best-effort). Padrão raw-SQL de `src/start.ts` via porta `db`.
+// ---------------------------------------------------------------------------
+
+/** Close_reasons da sessão revisora (§5) — mapeados do veredito EFETIVO da rodada. */
+export type ReviewSessionCloseReason = 'review_approved' | 'review_rejected' | 'review_unavailable'
+
+/** Códigos de evento do §6 aplicáveis ao fim de uma rodada (constantes T9). */
+export const REVIEW_EVENT_CODES = {
+  chainExhausted: 'review_chain_exhausted',
+  verdictRejected: 'review_verdict_rejected',
+  divergentOpinions: 'review_divergent_opinions',
+  citationMismatch: 'review_citation_mismatch',
+  lowConfidence: REVIEW_LOW_CONFIDENCE_EVENT_KEY,
+} as const
+
+/**
+ * Mapeia o veredito efetivo da rodada para o close_reason da sessão revisora.
+ * `unavailable` cobre cadeia esgotada E falha de infraestrutura (D2 — nunca
+ * aprovação silenciosa).
+ */
+export function reviewCloseReasonFor(verdict: ReviewVerdict): ReviewSessionCloseReason {
+  if (verdict === 'aprovado') return 'review_approved'
+  if (verdict === 'reprovado') return 'review_rejected'
+  return 'review_unavailable'
+}
+
+/** Contexto de auditoria que o caller fornece na gravação da rodada (§5). */
+export interface ReviewRoundRecordContext {
+  /** `execution_id` da execução DEV revisada (coluna NOT NULL — obrigatório). */
+  executionId: string
+  /** `taskId` do MotorContext para os eventos §6; ausente → emissor no-op. */
+  taskId?: string | null
+  /** Geração da execução (escopo de occurrence B13; default 1). */
+  generation?: number | null
+  /** `git diff --name-only` da execução (insumo V7) — input do caller. */
+  filesChanged?: readonly string[] | null
+  /** Discussão/justificativa do DEV (coluna `dev_justification`), quando houver. */
+  devJustification?: string | null
+}
+
+/** Entrada de `closeReviewSession` — sessão de uma opinião coletada. */
+export interface ReviewSessionCloseInput {
+  /** `subtarefas.id` revisada. */
+  subtaskId: string | number
+  /** `agent_id` do analista do projeto (aparece no Mapa) — nunca o agente DEV. */
+  agentId: string
+  /** Modelo emissor (será normalizado para a coluna `model`). */
+  model: string | null
+  /** Session key da sessão revisora (chave única de `motor_agent_sessions`). */
+  sessionKey: string | null | undefined
+  /** `sessionId` retornado pelo Console (runtime_session_id). */
+  runtimeSessionId?: string | null
+  /** Close_reason mapeado do veredito efetivo da rodada. */
+  closeReason: ReviewSessionCloseReason
+  /** Default: `completed` para veredito, `failed` para unavailable. */
+  status?: 'completed' | 'failed'
+}
+
+/** Resultado de `persistRound` (conveniência para o futuro call-site e testes). */
+export interface ReviewRoundRecordResult {
+  closeReason: ReviewSessionCloseReason
+  sessionStatus: 'completed' | 'failed'
+  /** Linhas INSERT em `motor_subtask_reviews` (1 por opinião da rodada). */
+  rowsInserted: number
+  /** Session keys efetivamente registradas/fechadas em `motor_agent_sessions`. */
+  sessionKeys: string[]
+  /** Eco de cada emissão best-effort (§6): `{ eventCode, ok, ... }`. */
+  events: Array<{ eventCode: string; ok: boolean; result?: unknown; error?: string }>
+}
+
+/**
+ * Upsert da sessão revisora — padrão development de `src/start.ts`
+ * (`ON DUPLICATE KEY UPDATE` sobre `motor_agent_sessions_key_unique`), com
+ * `purpose='review'`. O `agent_id` gravado é o do analista do projeto (a sessão
+ * aparece no Mapa como atividade do analista).
+ */
+const REVIEW_SESSION_UPSERT_SQL = `INSERT INTO motor_agent_sessions
+  (subtarefa_id, agent_id, model, session_key, runtime_session_id, status, purpose, opened_at, last_activity_at)
+ VALUES (?, ?, ?, ?, ?, 'active', 'review', NOW(), NOW())
+ ON DUPLICATE KEY UPDATE runtime_session_id=VALUES(runtime_session_id), model=VALUES(model),
+   agent_id=VALUES(agent_id), status='active', purpose='review', opened_at=NOW(), last_activity_at=NOW(),
+   closed_at=NULL, close_reason=NULL`
+
+/** Fechamento da sessão revisora (espelha `closeSession` de BaselinePreflightRecovery). */
+const REVIEW_SESSION_CLOSE_SQL = `UPDATE motor_agent_sessions
+     SET status=?, close_reason=?, closed_at=NOW(), last_activity_at=NOW()
+   WHERE session_key=? AND purpose='review' AND status='active'`
+
+/**
+ * INSERT de auditoria por opinião (§5/migration 0119). `merged_at`/`outcome`/
+ * `outcome_evidence` ficam para a T10 (reconciliador V7) — não aparecem aqui.
+ */
+const REVIEW_INSERT_SQL = `INSERT INTO motor_subtask_reviews
+  (subtarefa_id, execution_id, round, opinion_index, model, session_key, verdict,
+   confidence, confidence_effective, summary, reasons, guidance, dev_justification,
+   criteria_total, criteria_answered, citations_total, citations_valid, citations_invalid,
+   effort_flag, effective_verdict, divergent, warnings, files_changed, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`
 
 /**
  * Lembrete de protocolo enviado UMA vez na mesma sessão quando a 1ª resposta
@@ -272,6 +390,7 @@ export class SubtaskReviewRunner {
   private readonly pollIntervalMs: number
   private readonly flagResolver: ((key: string) => boolean | Promise<boolean>) | null
   private readonly now: () => number
+  private readonly emitEvent: ((input: ReviewEventInput) => unknown) | null
 
   constructor(consoleApi: ReviewConsoleApi, db: ReviewDb, config: SubtaskReviewRunnerConfig = {}) {
     this.consoleApi = consoleApi
@@ -282,6 +401,7 @@ export class SubtaskReviewRunner {
     this.pollIntervalMs = config.pollIntervalMs ?? positiveInt(process.env.MOTOR_REVIEW_POLL_INTERVAL_MS, 3_000)
     this.flagResolver = config.flagResolver ?? null
     this.now = config.now ?? (() => Date.now())
+    this.emitEvent = config.emitEvent ?? null
   }
 
   /**
@@ -692,21 +812,9 @@ export class SubtaskReviewRunner {
   ): ReviewOpinion | null {
     const parsed = opinion.parsed
     if (!opinion.available || !parsed || !opinion.model) return null
+    const { citations, coverage } = this.computeRoundChecks(parsed, input, materialKind)
+
     const material = typeof input.material === 'string' ? input.material : ''
-
-    const citations = checkReviewCitations({
-      criteria: parsed.criteria,
-      evidence:
-        materialKind === 'relatorio'
-          ? { kind: 'relatorio', text: material }
-          : { kind: 'diff', files: parseReviewDiff(material) },
-    })
-
-    const coverage = checkCriterionCoverage({
-      subtaskCriteria: input.criterios ?? [],
-      verdictCriteria: parsed.criteria,
-    })
-
     const sizeMaterial: ReviewEffortMaterial =
       materialKind === 'relatorio'
         ? { kind: 'relatorio', caracteres: material.length }
@@ -714,6 +822,34 @@ export class SubtaskReviewRunner {
     const effort = checkEffortSize({ duracaoMs, material: sizeMaterial })
 
     return { model: opinion.model, parsed, citations, coverage, effort }
+  }
+
+  /**
+   * ST4: checks puros V2/V3 compartilhados entre a rodada (buildResolverOpinion)
+   * e o registro de auditoria (persistRound) — mesmas funções determinísticas,
+   * nunca duas políticas paralelas.
+   */
+  private computeRoundChecks(
+    parsed: ParsedVerdict,
+    input: RunReviewRoundInput,
+    materialKind: ReviewMaterialKind,
+  ): {
+    citations: ReturnType<typeof checkReviewCitations>
+    coverage: ReturnType<typeof checkCriterionCoverage>
+  } {
+    const material = typeof input.material === 'string' ? input.material : ''
+    const citations = checkReviewCitations({
+      criteria: parsed.criteria,
+      evidence:
+        materialKind === 'relatorio'
+          ? { kind: 'relatorio', text: material }
+          : { kind: 'diff', files: parseReviewDiff(material) },
+    })
+    const coverage = checkCriterionCoverage({
+      subtaskCriteria: input.criterios ?? [],
+      verdictCriteria: parsed.criteria,
+    })
+    return { citations, coverage }
   }
 
   /**
@@ -783,6 +919,189 @@ export class SubtaskReviewRunner {
       },
       citacoesFantasma: ctx?.citacoes_fantasmas ?? [],
       motivosRebaixamento: motivos,
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // ST4 — registro da rodada concluída (motor_subtask_reviews +
+  // motor_agent_sessions + eventos §6 best-effort). Sem call-site de produção
+  // nesta subtarefa: o caller futuro (wiring gateado por flag) chama
+  // `runReviewRound` e depois `persistRound` com o contexto de execução.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Upsert + fechamento de UMA sessão revisora em `motor_agent_sessions`
+   * (padrão development de `src/start.ts`): INSERT com `purpose='review'`,
+   * `status='active'`, `agent_id` do analista do projeto (aparece no Mapa) e
+   * modelo normalizado; em seguida UPDATE `status`/`close_reason`/`closed_at`
+   * mapeados do veredito efetivo da rodada. Sem session key não há linha a
+   * registrar (cadeia esgotada sem sessão) — retorna `false`.
+   */
+  async closeReviewSession(params: ReviewSessionCloseInput): Promise<boolean> {
+    const sessionKey = typeof params.sessionKey === 'string' ? params.sessionKey.trim() : ''
+    if (sessionKey === '') return false
+    const storedModel = params.model ? normalizeModelName(params.model) : null
+    await this.db.query(REVIEW_SESSION_UPSERT_SQL, [
+      params.subtaskId,
+      params.agentId,
+      storedModel,
+      sessionKey,
+      params.runtimeSessionId ?? null,
+    ])
+    const status = params.status ?? (params.closeReason === 'review_unavailable' ? 'failed' : 'completed')
+    await this.db.query(REVIEW_SESSION_CLOSE_SQL, [status, params.closeReason, sessionKey])
+    return true
+  }
+
+  /**
+   * Grava a rodada concluída (auditoria §5):
+   * 1. Uma INSERT em `motor_subtask_reviews` por opinião (opinion_index 1|2);
+   *    colunas de rodada (`effective_verdict`, `divergent`, `warnings`,
+   *    `files_changed`) apenas na opinião FINAL — `merged_at`/`outcome` são da T10.
+   * 2. `closeReviewSession` por opinião com sessão (close_reason do veredito
+   *    efetivo; unavailable = cadeia esgotada/falha de infra — D2).
+   * 3. Emissão best-effort dos códigos §6 aplicáveis via emissor T9 — falha de
+   *    emissão NUNCA altera o resultado da rodada (registros já gravados).
+   *
+   * Idempotência: a tabela não tem chave lógica de rodada (§5); gravação
+   * repetida produz linhas adicionais — o call-site persiste uma vez por rodada.
+   */
+  async persistRound(
+    input: RunReviewRoundInput,
+    outcome: ReviewRoundOutcome,
+    record: ReviewRoundRecordContext,
+  ): Promise<ReviewRoundRecordResult> {
+    const executionId = typeof record.executionId === 'string' ? record.executionId.trim() : ''
+    if (executionId === '') {
+      throw new Error('persistRound: executionId é obrigatório para o registro da rodada (§5)')
+    }
+
+    const resolution = outcome.resolution
+    const closeReason = reviewCloseReasonFor(resolution.effective_verdict)
+    const sessionStatus: 'completed' | 'failed' = closeReason === 'review_unavailable' ? 'failed' : 'completed'
+    const materialKind: ReviewMaterialKind = input.materialKind === 'relatorio' ? 'relatorio' : 'diff'
+    const threshold = positiveInt(
+      input.threshold ?? process.env.MOTOR_SUBTASK_REVIEW_MIN_CONFIDENCE,
+      REVIEW_ROUND_DEFAULT_THRESHOLD,
+    )
+
+    const slots: Array<ReviewOpinionOutcome | null> = [outcome.firstOpinion, outcome.secondOpinion]
+    const finalSlot = slots[1] ? 1 : 0
+
+    // `resolution.opinions` contém apenas opiniões válidas, na ordem de coleta
+    // (T5) — cursor alinha cada opinião disponível ao seu resultado efetivo.
+    let resolvedCursor = 0
+    let rowsInserted = 0
+    const sessionKeys: string[] = []
+    let citationMismatch = false
+    let lowConfidence = outcome.runnerWarnings.includes(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)
+
+    for (let slot = 0; slot < slots.length; slot++) {
+      const opinion = slots[slot]
+      if (!opinion) continue
+      const resolved = opinion.available ? resolution.opinions[resolvedCursor] : undefined
+      if (opinion.available) resolvedCursor += 1
+      const checks = opinion.available && opinion.parsed
+        ? this.computeRoundChecks(opinion.parsed, input, materialKind)
+        : null
+      if (checks && checks.citations.invalid.length > 0) citationMismatch = true
+      if (resolved && resolved.effective_confidence < threshold) lowConfidence = true
+
+      const parsed = opinion.parsed
+      const isFinal = slot === finalSlot
+      await this.db.query(REVIEW_INSERT_SQL, [
+        input.subtaskId,
+        executionId,
+        input.round,
+        slot + 1,
+        // Modelo sempre na forma canônica do projeto (T1); `null` se a cadeia
+        // não produziu opinião.
+        opinion.model,
+        opinion.session?.sessionKey ?? null,
+        opinion.verdict,
+        opinion.confidence,
+        resolved ? resolved.effective_confidence : null,
+        parsed?.summary || null,
+        parsed ? JSON.stringify(parsed.reasons) : null,
+        parsed?.guidance || null,
+        record.devJustification ?? null,
+        checks ? checks.coverage.criteria_total : null,
+        checks ? checks.coverage.criteria_answered : null,
+        checks ? checks.citations.citations_total : null,
+        checks ? checks.citations.citations_valid : null,
+        checks ? JSON.stringify(checks.citations.invalid) : null,
+        resolved && resolved.penalties_applied.esforco_implausivel > 0 ? 1 : 0,
+        isFinal ? resolution.effective_verdict : null,
+        isFinal ? (resolution.divergent ? 1 : 0) : 0,
+        isFinal ? JSON.stringify(outcome.warnings) : null,
+        isFinal && record.filesChanged ? JSON.stringify([...record.filesChanged]) : null,
+      ])
+      rowsInserted += 1
+
+      if (opinion.session) {
+        const closed = await this.closeReviewSession({
+          subtaskId: input.subtaskId,
+          // Agente do ANALISTA do projeto recebido no input — nunca o agente DEV.
+          agentId: input.agentId,
+          model: opinion.model,
+          sessionKey: opinion.session.sessionKey,
+          runtimeSessionId: opinion.session.sessionId,
+          closeReason,
+          status: sessionStatus,
+        })
+        if (closed) sessionKeys.push(opinion.session.sessionKey)
+      }
+    }
+
+    // ---- Eventos §6 (best-effort, depois dos registros — D2) --------------
+    const eventCodes: string[] = []
+    if (resolution.effective_verdict === 'unavailable') eventCodes.push(REVIEW_EVENT_CODES.chainExhausted)
+    if (resolution.effective_verdict === 'reprovado') eventCodes.push(REVIEW_EVENT_CODES.verdictRejected)
+    if (resolution.divergent) eventCodes.push(REVIEW_EVENT_CODES.divergentOpinions)
+    if (citationMismatch) eventCodes.push(REVIEW_EVENT_CODES.citationMismatch)
+    if (lowConfidence) eventCodes.push(REVIEW_EVENT_CODES.lowConfidence)
+
+    const subtaskIdNum = Number(input.subtaskId)
+    const events: ReviewRoundRecordResult['events'] = []
+    for (const eventCode of eventCodes) {
+      const emission = await this.emitReviewEventBestEffort({
+        eventCode,
+        taskId: record.taskId ?? null,
+        subtaskId: Number.isSafeInteger(subtaskIdNum) ? subtaskIdNum : null,
+        generation: record.generation ?? 1,
+        payload: {
+          round: input.round,
+          executionId,
+          effectiveVerdict: resolution.effective_verdict,
+          effectiveConfidence: resolution.effective_confidence,
+          divergent: resolution.divergent,
+          warnings: outcome.warnings,
+          models: resolution.opinions.map(opinion => opinion.model),
+        },
+        deps: { pool: this.db },
+      })
+      events.push({ eventCode, ...emission })
+    }
+
+    return { closeReason, sessionStatus, rowsInserted, sessionKeys, events }
+  }
+
+  /**
+   * Emissão best-effort de um evento §6: usa o emissor injetável (config) ou
+   * carrega o módulo T9 lazy (padrão GF13 — evita carga pesada no runner).
+   * Qualquer rejeição/throw vira eco `{ ok: false }` — nunca propaga (D2).
+   */
+  private async emitReviewEventBestEffort(
+    input: ReviewEventInput,
+  ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    try {
+      if (this.emitEvent) {
+        return { ok: true, result: await this.emitEvent(input) }
+      }
+      const mod = await import('./review-event-emitter.js')
+      return { ok: true, result: await mod.emitReviewEvent(input) }
+    } catch (error) {
+      return { ok: false, error: asError(error).message }
     }
   }
 }
