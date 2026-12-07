@@ -42,6 +42,11 @@ function makeService(options: Opcoes = {}) {
             if (idx === 1) return [{ id: 1, usuarioId: 1, projetoId: 2, agenteId: "agente", status: "active", ultimoConsoleMessageId: null, createdAt: new Date(), updatedAt: new Date() }]
             return []
           }),
+          // Âncora da correlação posicional (orderBy→limit): sem perguntas
+          // persistidas no mock → âncora cai na última user do console.
+          orderBy: vi.fn(() => ({
+            limit: vi.fn(async () => []),
+          })),
         })),
       })),
     })),

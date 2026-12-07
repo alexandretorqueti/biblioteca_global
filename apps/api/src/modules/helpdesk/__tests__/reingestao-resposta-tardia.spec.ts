@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from "vitest"
 import { HelpDeskService, TEXTO_MENSAGEM_REPROCESSAMENTO } from "../helpdesk.service"
 import { TEXTO_FALHA_TAREFA_DRAFT } from "../helpdesk-tarefa-contrato"
-import { HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
+import { correlacionarRespostaNoHistorico, HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
 import { helpdeskMensagens, helpdeskSessoes } from "../../../../../../database/schema"
@@ -132,17 +132,9 @@ function makeService(options: Opcoes = {}) {
       return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${texto}`
     },
     sendWithChain: vi.fn(async () => ({ ok: true, processing: true, runId: "run-1" })),
-    obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null) => {
-      const history = options.historico ?? []
-      const cursorId = (cursor ?? "").trim()
-      for (let i = history.length - 1; i >= 0; i -= 1) {
-        const m = history[i]
-        if (!m || m.role !== "assistant" || !m.id) continue
-        if (cursorId && m.id <= cursorId) continue
-        return m.text.trim()
-      }
-      return undefined
-    }),
+    obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null, pergunta?: string | null) =>
+      correlacionarRespostaNoHistorico(options.historico ?? [], cursor, pergunta),
+    ),
     getHistory: vi.fn(async () => options.historico ?? []),
     sessaoEmProcessamento: vi.fn(async () => true),
   }
@@ -386,5 +378,67 @@ describe("HelpDeskService — reingestão de resposta tardia (subtarefa 1)", () 
     expect(segunda.tarefa).toBeNull()
     expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
     expect(insercoes).toHaveLength(1)
+  })
+})
+
+describe("Regressão 2026-12-07 — ids aleatórios do console (cursor lexicográfico)", () => {
+  it("incidente real: cursor cb140764 não esconde a resposta 2eefe1d2 (/status ingere como turno atual)", async () => {
+    const { service, insercoes } = makeService({
+      historico: [
+        { id: "1853da13", role: "user", text: "como configuro o frete?" },
+        { id: "2eefe1d2", role: "assistant", text: "Para configurar o frete, acesse Configurações → Frete." },
+      ],
+      // Cursor lexicograficamente MAIOR que o id da resposta e ausente do
+      // histórico (transcript resetado) — a lógica antiga devolvia undefined.
+      cursor: "cb140764",
+      mensagensCore: [{ id: 75, sessaoId: 1, role: "user", text: "como configuro o frete?", createdAt: new Date() }],
+    })
+
+    const resultado = await service.consultarProcessamento({ sessaoId: 1, usuarioId: 1, projetoId: 2 })
+
+    expect(resultado).toEqual({ ok: true, processing: false, responded: true })
+    expect(insercoes).toHaveLength(1)
+    expect(insercoes[0]?.role).toBe("agent")
+    expect(insercoes[0]?.text).toBe("Para configurar o frete, acesse Configurações → Frete.")
+    expect(insercoes[0]?.text).not.toContain(TEXTO_MENSAGEM_REPROCESSAMENTO)
+  })
+
+  it("cursor presente no histórico em posição anterior: resposta com id hex menor é ingerida sem reprocessamento", async () => {
+    const { service, insercoes } = makeService({
+      historico: [
+        { id: "aa000001", role: "user", text: "pergunta 1" },
+        { id: "ff000001", role: "assistant", text: "resposta 1 (já ingerida)" },
+        { id: "1853da13", role: "user", text: "pergunta 2" },
+        { id: "0a1b2c3d", role: "assistant", text: "resposta 2 (nova)" },
+      ],
+      cursor: "ff000001",
+      mensagensCore: [
+        { id: 74, sessaoId: 1, role: "user", text: "pergunta 1", createdAt: new Date() },
+        { id: 75, sessaoId: 1, role: "user", text: "pergunta 2", createdAt: new Date() },
+      ],
+    })
+
+    const resultado = await service.consultarProcessamento({ sessaoId: 1, usuarioId: 1, projetoId: 2 })
+
+    expect(resultado).toEqual({ ok: true, processing: false, responded: true })
+    expect(insercoes).toHaveLength(1)
+    expect(insercoes[0]?.text).toBe("resposta 2 (nova)")
+    expect(insercoes[0]?.text).not.toContain(TEXTO_MENSAGEM_REPROCESSAMENTO)
+  })
+
+  it("dedup: cursor é a própria resposta (id igual) → nada é reingerido", async () => {
+    const { service, insercoes } = makeService({
+      historico: [
+        { id: "1853da13", role: "user", text: "pergunta" },
+        { id: "2eefe1d2", role: "assistant", text: "resposta já ingerida" },
+      ],
+      cursor: "2eefe1d2",
+      mensagensCore: [{ id: 75, sessaoId: 1, role: "user", text: "pergunta", createdAt: new Date() }],
+    })
+
+    const resultado = await service.consultarProcessamento({ sessaoId: 1, usuarioId: 1, projetoId: 2 })
+
+    expect(resultado.ok).toBe(true)
+    expect(insercoes).toHaveLength(0)
   })
 })
