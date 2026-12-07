@@ -60,7 +60,7 @@ export interface RecoveryEligibility {
 
 export interface CapacityWaitProjection {
   phase: "analysis" | "development"
-  reasonCode: "global_limit" | "project_limit" | "provider_limit" | "model_cooldown" | "setup_not_verified" | "deploy_drain"
+  reasonCode: "global_limit" | "project_limit" | "provider_limit" | "model_cooldown" | "setup_not_verified" | "deploy_drain" | "priority_hold"
   limitScope: "global" | "project" | "provider" | "model"
   limitValue: number
   provider: string | null
@@ -97,6 +97,9 @@ export function capacityWaitSeverity(wait: CapacityWaitProjection): "warning" | 
 export function capacityWaitMessage(wait: CapacityWaitProjection): string {
   if (wait.reasonCode === "deploy_drain") {
     return `Deploy aguardando dreno: existe pedido de deploy na fila há mais de ${wait.limitValue} minuto${wait.limitValue === 1 ? "" : "s"} — o motor pausou o início de novas execuções até despachar o batch.`
+  }
+  if (wait.reasonCode === "priority_hold") {
+    return "Segurando vaga de análise: há tarefa sem funcionalidade em espera, e ela tem prioridade de despacho. Sua tarefa retoma automaticamente quando a vaga for liberada."
   }
   if (wait.reasonCode === "setup_not_verified") {
     if (wait.setupState === "setup_bloqueado") {

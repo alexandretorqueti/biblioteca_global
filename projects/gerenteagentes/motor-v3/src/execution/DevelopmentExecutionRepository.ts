@@ -1982,7 +1982,7 @@ export class MySqlDevelopmentExecutionRepository {
               )
             )
           )
-        ORDER BY q.requested_at ASC, q.id ASC
+        ORDER BY (t.funcionalidade_id IS NULL) DESC, q.requested_at ASC, q.id ASC
         LIMIT 25 FOR UPDATE`,
     )
     for (const row of rows) {

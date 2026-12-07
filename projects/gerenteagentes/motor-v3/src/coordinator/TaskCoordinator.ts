@@ -29,7 +29,7 @@ const MOTOR_CONFIG_MISSING_BLOCK_REASON = 'setup_faltando' satisfies SetupGateSu
 
 export interface CapacityWaitProjection {
   phase: 'analysis' | 'development'
-  reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'setup_not_verified' | 'deploy_drain'
+  reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'setup_not_verified' | 'deploy_drain' | 'priority_hold'
   limitScope: 'global' | 'project' | 'provider' | 'model'
   limitValue: number
   provider: string | null

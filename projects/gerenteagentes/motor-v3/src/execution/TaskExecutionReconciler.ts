@@ -43,7 +43,7 @@ export class TaskExecutionReconciler {
              ) AS task_id
         FROM tarefas t
        WHERE t.paused_at IS NULL
-       ORDER BY t.id ASC
+       ORDER BY (t.funcionalidade_id IS NULL) DESC, t.id ASC
     `)
     let enqueued = 0
     for (const row of rows) {
