@@ -13,6 +13,7 @@ import * as coreSchema from "../../../../../database/schema"
 import { agentes, projetosCaptados, tarefas, tarefaEventos, taskRuntimeFacts, subtarefas } from "../../../../../projects/gerenteagentes/schema"
 import { HelpDeskBridgeService } from "./helpdesk.bridge"
 import { RealtimeService } from "../realtime/realtime.service"
+import { type CasoConformidadeContrato } from "@biblioteca-global/shared"
 import { GerenteAgentesService } from "../../../../../projects/gerenteagentes/api/gerenteagentes.service"
 import { TransbordoNotifier, type TransbordoResumo } from "../transbordo/transbordo.notifier"
 import { TransbordoService } from "../transbordo/transbordo.service"
@@ -24,7 +25,12 @@ import {
   MOTIVO_TAREFA_DRAFT_PROJETO_NAO_CADASTRADO,
   textoReutilizacaoTarefa,
   normalizarTituloTarefa,
+  PROMPT_RETRY_CONTRATO_TAREFA,
+  tituloFallbackTarefa,
+  SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE,
+  type ContratoTarefaHelpDesk,
 } from "./helpdesk-tarefa-contrato"
+import { ehSolicitacaoAlteracao } from "./helpdesk-intencao-alteracao"
 
 const { helpdeskSessoes: helpDeskSessionTable, helpdeskMensagens: helpDeskMessageTable, projetos: projectTable, usuarios: userTable } = coreSchema
 /** O catálogo de agentes/modelos do GerenteAgentes vive em projeto_640. */
@@ -325,7 +331,7 @@ export class HelpDeskService implements OnModuleInit {
 
     // Ponto único de extração do bloco de contrato emitido pelo agente
     // (`criar_tarefa {...}`): vale para o caminho síncrono, reconciler e /status.
-    const { textoVisivel, contrato } = extrairContratoTarefa(respostaBruta)
+    const { textoVisivel, contrato, tokenPresente } = extrairContratoTarefa(respostaBruta)
     if (!textoVisivel) return { ok: false }
 
     // Guarda de idempotência por PREFIXO (LIKE), avaliada ANTES do contrato:
@@ -353,19 +359,63 @@ export class HelpDeskService implements OnModuleInit {
       return { ok: true, messageId: jaPersistida.id, resposta: jaPersistida.text, reprocessada, tarefa: null }
     }
 
+    // Retry corretivo (subtarefa 3 — task helpdesk-contrato-garantias): quando
+    // a resposta não contém NENHUM token de contrato e a pergunta é solicitação
+    // clara de alteração, pede UMA única vez ao mesmo agente (mesma sessionKey)
+    // que reemita a resposta final com a linha canônica. Guardas: máximo 1 retry
+    // por resposta persistida (sem recursão — o resultado do retry nunca
+    // re-dispara retry); não re-perguntar em turno encerrado (resposta
+    // reprocessada); token presente mesmo inválido pertence a outro caso (o do
+    // retry não dispara). O eco do retry NUNCA é persistido nem enviado ao core:
+    // apenas o contrato recuperado alimenta o caminho canônico abaixo, e o
+    // texto visível permanece o da resposta original. Sem contrato recuperado,
+    // o fluxo segue exatamente como antes (entrada do fallback sem perda).
+    let contratoRecuperado: ContratoTarefaHelpDesk | null = null
+    if (!contrato && !tokenPresente && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)) {
+      contratoRecuperado = await this.tentarRetryContrato(input.sessaoId, input.sessionKey, input.cursor, sessao.projetoId)
+    }
+    const contratoEfetivo = contrato ?? contratoRecuperado
+
     // Cria a tarefa draft ANTES de persistir: se falhar, a resposta é
     // persistida com um SUFIXO explícito de falha (TEXTO_FALHA_TAREFA_DRAFT)
     // — nunca em silêncio — e o usuário não perde o texto. A falha também
     // gera um evento consultável (helpdesk.tarefa_draft_falhou, subtarefa 3)
     // — hoje a perda da solicitação só aparece no log do container.
+    //
+    // Fallback sem perda (subtarefa 4 — task helpdesk-contrato-garantias):
+    // persistindo sem contrato válido do agente (parser tolerante + retry
+    // corretivo não recuperaram nada — incluindo o caso token-presente,
+    // onde o retry não se aplica), a solicitação NUNCA pode se perder: se o
+    // detector classifica a pergunta como solicitação de alteração, a tarefa
+    // draft é criada pelo MESMO caminho canônico (criarTarefaDraft →
+    // gerenteAgentes.criarTarefa) com titulo = primeira frase da pergunta
+    // (`tituloFallbackTarefa`), descricao = texto visível + transcrição da
+    // pergunta original, ator `helpdesk:<projetoId>` e confirmação sufixada
+    // com "(registrada automaticamente)". A guarda anti-duplicidade
+    // (`localizarTarefaDraftExistente`) roda dentro de `criarTarefaDraft`
+    // e cobre o fallback. Resposta reprocessada (turno anterior) NÃO cria:
+    // a âncora não é a pergunta daquela resposta. Detector negativo (consulta
+    // pura) → comportamento atual, nenhuma tarefa. Falha na criação → mesmo
+    // comportamento 1177 (aviso + evento tarefa_draft_falhou).
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
     let falhaTarefaDraft = false
-    if (contrato) {
-      const resultado = await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contrato.titulo, contrato.descricao)
+    const usaFallbackSemPerda = !contratoEfetivo && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)
+    if (contratoEfetivo || usaFallbackSemPerda) {
+      const resultado = contratoEfetivo
+        ? await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contratoEfetivo.titulo, contratoEfetivo.descricao)
+        : await this.criarTarefaDraft(
+            sessao.projetoId,
+            textoVisivel,
+            tituloFallbackTarefa(perguntaAncora, textoVisivel),
+            perguntaAncora,
+            SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE,
+          )
       if ("motivoFalha" in resultado) {
         falhaTarefaDraft = true
-        this.logger.warn(`Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
+        this.logger.warn(contratoEfetivo
+          ? `Contrato de tarefa presente mas draft não foi criado; resposta persistida com aviso de falha (sessao=${input.sessaoId})`
+          : `Fallback sem perda não conseguiu criar a tarefa draft; resposta persistida com aviso de falha (sessao=${input.sessaoId})`)
         this.publicarFalhaTarefaDraft(sessao, input.sessaoId, resultado.motivoFalha)
       } else {
         tarefa = resultado.tarefa
@@ -403,7 +453,69 @@ export class HelpDeskService implements OnModuleInit {
       payload: { processing: false, responded: true },
     })
 
+    // Métrica de conformidade do contrato (subtarefa 2 — task
+    // helpdesk-contrato-garantias): UM evento por resposta efetivamente
+    // persistida (a guarda de idempotência acima impede contagem dupla na
+    // reingestão). Mede o CONTRATO emitido pelo agente — é independente de
+    // `helpdesk.tarefa_draft_falhou`, que segue medindo a criação da tarefa.
+    const casoConformidade: CasoConformidadeContrato | null = contrato
+      ? "contrato_valido"
+      : tokenPresente
+        ? "contrato_tenant_rejeitado"
+        : ehSolicitacaoAlteracao(perguntaAncora)
+          ? "contrato_ausente_intencao_alteracao"
+          : null
+    if (casoConformidade) this.publicarConformidadeContrato(sessao, input.sessaoId, casoConformidade)
+
     return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }
+  }
+
+  /**
+   * Retry corretivo (subtarefa 3 — task helpdesk-contrato-garantias): UMA
+   * única re-chamada ao mesmo agente/sessionKey via `bridge.sendWithChain`,
+   * com o prompt curto canônico (`PROMPT_RETRY_CONTRATO_TAREFA`, que cita
+   * `INSTRUCAO_CONTRATO_TAREFA_HELPDESK`), pedindo apenas a reemissão da
+   * resposta final com a linha de contrato — sem re-argumentar o conteúdo.
+   * Sem timeout próprio: usa o padrão do bridge (`sendWithChain` →
+   * `aguardarResposta`, correlação posicional pela âncora do prompt enviado).
+   * Nunca persiste nem reencaminha o eco: devolve o contrato recuperado pelo
+   * parser tolerante ou `null` (!ok, processing, sem resposta textual, sem
+   * contrato válido no eco ou qualquer falha — fluxo segue para o fallback).
+   * O resultado nunca re-dispara retry (chamada única, sem recursão).
+   */
+  private async tentarRetryContrato(
+    sessaoId: number,
+    sessionKey: string,
+    cursor: string | null,
+    projetoId: number,
+  ): Promise<ContratoTarefaHelpDesk | null> {
+    try {
+      if (!this.bridge.isConfigured()) return null
+      const modelChain = await this.obterCadeiaModelos(projetoId, "analysis")
+      if (modelChain.length === 0) return null
+
+      const enviado = await this.bridge.sendWithChain({
+        sessionKey,
+        text: PROMPT_RETRY_CONTRATO_TAREFA,
+        modelChain,
+        cursor,
+      })
+      if (!enviado.ok || enviado.processing || typeof enviado.responseText !== "string") {
+        this.logger.warn(`Retry corretivo sem resposta textual útil (sessao=${sessaoId}); seguindo sem contrato do agente`)
+        return null
+      }
+
+      const recuperado = extrairContratoTarefa(enviado.responseText)
+      if (!recuperado.contrato) {
+        this.logger.warn(`Retry corretivo não emitiu contrato válido (sessao=${sessaoId}, tokenPresente=${recuperado.tokenPresente})`)
+        return null
+      }
+      this.logger.log(`Contrato de tarefa recuperado por retry corretivo (sessao=${sessaoId})`)
+      return recuperado.contrato
+    } catch (err: unknown) {
+      this.logger.warn(`Retry corretivo falhou (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
   }
 
   /**
@@ -930,6 +1042,7 @@ export class HelpDeskService implements OnModuleInit {
     textoVisivel: string,
     titulo: string,
     descricao: string,
+    sufixoConfirmacao?: string,
   ): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string } | { motivoFalha: string }> {
     try {
       const projetoCaptado = await this.obterProjetoCaptado(projetoId)
@@ -973,7 +1086,10 @@ export class HelpDeskService implements OnModuleInit {
       this.logger.log(`Tarefa draft criada no projeto ${projetoId}: "${titulo.substring(0, 80)}..."`)
       return {
         tarefa: { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
-        textoConfirmacao: textoConfirmacaoTarefa({ id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" }),
+        textoConfirmacao: textoConfirmacaoTarefa(
+          { id: Number(tarefa.id), externalId: tarefa.externalId ?? `task-${tarefa.id}`, status: tarefa.status ?? "draft" },
+          sufixoConfirmacao,
+        ),
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -1006,6 +1122,40 @@ export class HelpDeskService implements OnModuleInit {
       })
     } catch (err: unknown) {
       this.logger.warn(`Falha ao publicar evento helpdesk.tarefa_draft_falhou (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  /**
+   * Publica o evento de conformidade `helpdesk.conformidade_contrato`
+   * (subtarefa 2 — task helpdesk-contrato-garantias) na MESMA base de
+   * `helpdesk.tarefa_draft_falhou` (`publicarHelpDesk`: buffer de replay +
+   * broadcast ao canal helpdesk). Todo caso publicado acompanha uma linha de
+   * log estruturado — `log` para o caso saudável (`contrato_valido`) e `warn`
+   * para os casos anômalos (`contrato_tenant_rejeitado`,
+   * `contrato_ausente_intencao_alteracao`) — para que a métrica fique visível
+   * mesmo se o publish falhar. Falha no publish NUNCA interrompe a persistência
+   * da resposta (try/catch, padrão publicarFalhaTarefaDraft).
+   * Payload: { sessaoId, projetoId, caso, timestamp }.
+   */
+  private publicarConformidadeContrato(sessao: { projetoId: number; usuarioId: number }, sessaoId: number, caso: CasoConformidadeContrato): void {
+    const registro = `helpdesk.conformidade_contrato caso=${caso} sessao=${sessaoId} projeto=${sessao.projetoId}`
+    if (caso === "contrato_valido") this.logger.log(registro)
+    else this.logger.warn(registro)
+    try {
+      this.realtime?.publicarHelpDesk({
+        projectId: sessao.projetoId,
+        userId: sessao.usuarioId,
+        sessionId: sessaoId,
+        type: "helpdesk.conformidade_contrato",
+        payload: {
+          sessaoId,
+          projetoId: sessao.projetoId,
+          caso,
+          timestamp: new Date().toISOString(),
+        },
+      })
+    } catch (err: unknown) {
+      this.logger.warn(`Falha ao publicar evento helpdesk.conformidade_contrato (sessao=${sessaoId}): ${err instanceof Error ? err.message : String(err)}`)
     }
   }
 

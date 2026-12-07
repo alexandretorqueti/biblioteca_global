@@ -34,7 +34,7 @@ export const realtimeEventTypeSchema = z.enum([
   "chat.message.created", "chat.message.updated",
   "started", "progress", "log", "heartbeat", "completed", "failed", "model_unavailable",
   "developer_branch_integrated", "deployed", "clarifying", "system_alert", "system_recovered",
-  "helpdesk.message.created", "helpdesk.processing.changed", "helpdesk.tarefa_draft_falhou",
+  "helpdesk.message.created", "helpdesk.processing.changed", "helpdesk.tarefa_draft_falhou", "helpdesk.conformidade_contrato",
 ])
 export type RealtimeEventType = z.infer<typeof realtimeEventTypeSchema>
 
@@ -119,6 +119,37 @@ export const helpDeskTarefaDraftFalhouEventSchema = z.object({
 })
 export type HelpDeskTarefaDraftFalhouEvent = z.infer<typeof helpDeskTarefaDraftFalhouEventSchema>
 
+/**
+ * Casos da métrica de conformidade do contrato `criar_tarefa` (subtarefa 2 —
+ * task helpdesk-contrato-garantias): contrato emitido e recuperado pelo
+ * parser; token presente mas JSON irrecuperável; e ausência de token em
+ * resposta a uma solicitação clara de alteração (detector
+ * `ehSolicitacaoAlteracao`, helpdesk-intencao-alteracao.ts).
+ */
+export const CASOS_CONFORMIDADE_CONTRATO = [
+  "contrato_valido",
+  "contrato_tenant_rejeitado",
+  "contrato_ausente_intencao_alteracao",
+] as const
+export type CasoConformidadeContrato = (typeof CASOS_CONFORMIDADE_CONTRATO)[number]
+
+/**
+ * Evento de conformidade publicado a cada resposta de agente efetivamente
+ * persistida no HelpDesk — permite medir qual falha domina (modelo não emite
+ * o contrato, emite quebrado, ou omite em pedido de alteração) antes de
+ * qualquer mudança de prompt. Payload: sessaoId, projetoId, caso, timestamp.
+ */
+export const helpDeskConformidadeContratoEventSchema = z.object({
+  type: z.literal("helpdesk.conformidade_contrato"),
+  payload: z.object({
+    sessaoId: z.number().int().positive(),
+    projetoId: z.number().int().positive(),
+    caso: z.enum(CASOS_CONFORMIDADE_CONTRATO),
+    timestamp: z.string().datetime({ offset: true }),
+  }),
+})
+export type HelpDeskConformidadeContratoEvent = z.infer<typeof helpDeskConformidadeContratoEventSchema>
+
 export const helpDeskRealtimeEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("helpdesk.message.created"),
@@ -129,6 +160,7 @@ export const helpDeskRealtimeEventSchema = z.discriminatedUnion("type", [
     payload: z.object({ processing: z.boolean(), responded: z.boolean() }),
   }),
   helpDeskTarefaDraftFalhouEventSchema,
+  helpDeskConformidadeContratoEventSchema,
 ])
 
 export const taskExecutionEventSchema = taskExecutionPayloadSchema
