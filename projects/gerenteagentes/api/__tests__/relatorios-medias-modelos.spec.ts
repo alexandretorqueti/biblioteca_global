@@ -95,7 +95,8 @@ function textoDaQuery(query: unknown): string {
 }
 
 function novoServicoComExecute(rows: Array<Record<string, unknown>>) {
-  const execute = vi.fn(async () => [rows, []]);
+  // Args tipados (unknown) para que `execute.mock.calls[0][0]` indexe sem TS2493.
+  const execute = vi.fn(async (..._args: unknown[]) => [rows, []]);
   const db = { execute };
   const config = { get: () => undefined } as unknown as ConfigService;
   const service = new GerenteAgentesService(
