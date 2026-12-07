@@ -2,7 +2,7 @@ import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
-import { providerCapacityDecision, providerFromModel } from './ProviderCapacity.js'
+import { providerCapacityDecision, derivePairProvider } from './ProviderCapacity.js'
 
 // ---------------------------------------------------------------------------
 // Row interfaces
@@ -525,25 +525,43 @@ export class OrphanCapacityQueueReconciler {
       )
       return Number(countRows[0]?.total ?? 0) < limit
     }
-    let provider = row.wait_provider ? String(row.wait_provider) : null
-    if (!provider && row.projeto_id != null) {
+    const provider = row.wait_provider ? String(row.wait_provider) : null
+    if (row.projeto_id != null) {
+      // Reavaliação contra a CADEIA INTEIRA (spec politica-capacidade-
+      // provider.md): o claim moderno seleciona qualquer par com capacidade,
+      // então acordar o waiter exige checar todos os provedores deriváveis da
+      // cadeia (mais o provider registrado na espera, que pode ter saído da
+      // cadeia). Antes só o primeiro par era consultado — waiter podia ficar
+      // retido mesmo com o segundo par livre.
       const [modelRows] = await this.pool.query<Array<RowDataPacket & { model: string | null; provider: string | null }>>(
         `SELECT model, provider FROM project_model_selection
           WHERE project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
-            AND tipo = ? AND enabled = 1 ORDER BY ordem ASC LIMIT 1`,
+            AND tipo = ? AND enabled = 1 ORDER BY ordem ASC`,
         [row.projeto_id, isAnalysis ? 'ANALYST' : 'DEV'],
       )
-      provider = modelRows[0]?.provider || providerFromModel(modelRows[0]?.model)
+      const providers = new Set<string>()
+      for (const modelRow of modelRows) {
+        if (!String(modelRow.model ?? '').trim()) continue
+        const derived = derivePairProvider(modelRow)
+        if (derived) providers.add(derived)
+      }
+      if (provider) providers.add(provider)
+      // Sem provider identificável na cadeia nem na espera não há cota
+      // configurável — o claim decide (comportamento histórico).
+      if (providers.size === 0) return true
+      const connection = await this.pool.getConnection()
+      try {
+        for (const candidate of providers) {
+          const decision = await providerCapacityDecision(connection, candidate, isAnalysis ? 'analysis' : 'development')
+          if (decision.available) return true
+        }
+        return false
+      } finally {
+        connection.release()
+      }
     }
-    // Sem provider identificável não há cota configurável — o claim decide.
-    if (!provider) return true
-    const connection = await this.pool.getConnection()
-    try {
-      const decision = await providerCapacityDecision(connection, provider, isAnalysis ? 'analysis' : 'development')
-      return decision.available
-    } finally {
-      connection.release()
-    }
+    // Projeto não resolvido (adaptador legado): sem cadeia — o claim decide.
+    return true
   }
 
   /** Alerta único e durável para espera por limite prolongada (mesmo relógio do cooldown). */

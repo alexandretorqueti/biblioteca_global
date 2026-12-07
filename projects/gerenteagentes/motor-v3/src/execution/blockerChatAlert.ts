@@ -53,6 +53,8 @@ export function recommendedActionForBlockReason(blockReason: string): string {
       return 'A subtarefa atingiu o teto de requeues por releitura repetida do mesmo arquivo (guardrail anti-releitura). Revise a especificação/arquivos envolvidos, ajuste o prompt ou a divisão da subtarefa, e resolva o bloqueio no Mapa de agentes para retomar.'
     case 'tool_loop_exhausted':
       return 'A subtarefa atingiu o teto de requeues por chamadas de ferramenta idênticas repetidas (guardrail anti-loop). Revise a causa (ambiente, permissões ou escopo ambíguo) e resolva o bloqueio no Mapa de agentes para retomar.'
+    case 'provider_config_unresolved':
+      return 'Erro de configuração: há modelo habilitado na cadeia do projeto sem provider derivável (coluna `provider` vazia em project_model_selection e modelo sem prefixo "org/model"). Preencha o provider correto do modelo na cadeia do projeto e resolva o bloqueio no Mapa de agentes para o motor retomar automaticamente.'
     default:
       return 'Falha terminal na execução da subtarefa. Revise a causa e a evidência, corrija o problema e resolva o bloqueio no Mapa de agentes para retomar a partir desta subtarefa.'
   }
