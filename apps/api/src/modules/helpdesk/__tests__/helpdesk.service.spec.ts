@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { HelpDeskService } from "../helpdesk.service"
 import {
+  correlacionarRespostaNoHistorico,
   ehRespostaInvalida,
   HELPDESK_AGENT_INSTRUCTIONS,
   MARCADOR_FALHA_GATEWAY,
@@ -99,17 +100,9 @@ function makeService(options: {
       return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${texto}`
     },
     sendWithChain: vi.fn(async () => ({ ok: true, processing: true, runId: "run-1" })),
-    obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null) => {
-      const history = options.historico ?? []
-      const cursorId = (cursor ?? "").trim()
-      for (let i = history.length - 1; i >= 0; i -= 1) {
-        const m = history[i]
-        if (!m || m.role !== "assistant" || !m.id) continue
-        if (cursorId && m.id <= cursorId) continue
-        return m.text.trim()
-      }
-      return undefined
-    }),
+    obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null, pergunta?: string | null) =>
+      correlacionarRespostaNoHistorico(options.historico ?? [], cursor, pergunta),
+    ),
     getHistory: vi.fn(async () => options.historico ?? []),
     sessaoEmProcessamento: vi.fn(async () => true),
   }
