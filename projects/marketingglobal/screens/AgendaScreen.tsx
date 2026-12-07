@@ -707,7 +707,7 @@ const AgendaScreen: CustomScreenComponent = function AgendaScreen(): ReactNode {
             Janela fixa por canal · ManualPack · marcar publicado (UC-04)
           </Typography>
         </Box>
-        <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" spacing={1} alignItems="center" sx={{ flexWrap: "wrap", rowGap: 0.5 }}>
           <ToggleButtonGroup
             size="small"
             exclusive

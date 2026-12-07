@@ -105,7 +105,7 @@ export const MANUAL_TELAS: ManualTela[] = [
         descricao: "Nome de memória da campanha (obrigatório). É o que aparece nas listas.",
       },
       {
-        label: "UTM campaign",
+        label: "Campanha UTM",
         descricao:
           "Valor exato do parâmetro utm_campaign aplicado aos links curtos da campanha (obrigatório). É este valor que vira contato na calculadora de funil.",
       },
@@ -152,7 +152,7 @@ export const MANUAL_TELAS: ManualTela[] = [
       { label: "Prazo", descricao: "Data-limite; o fluxo valida a regra de data mínima (hoje)." },
       { label: "Agente", descricao: "Agente executor cadastrado em Configurações › Agentes." },
       {
-        label: "Overrides de modelo",
+        label: "Substituições de modelo",
         descricao: "JSON opcional com substituições de modelo/prompt só para este brief.",
       },
       {
@@ -224,7 +224,7 @@ export const MANUAL_TELAS: ManualTela[] = [
         label: "Tipo",
         descricao: "Etapa da esteira: Roteiro, Imagem, TTS, Render, Montagem ou Verificação.",
       },
-      { label: "Provider", descricao: "Provedor usado — definido pelo orquestrador (somente leitura)." },
+      { label: "Provedor", descricao: "Provedor usado — definido pelo orquestrador (somente leitura)." },
       { label: "Modelo", descricao: "Modelo usado — definido pelo orquestrador (somente leitura)." },
       { label: "Prompt", descricao: "Prompt solicitado na abertura do job." },
       { label: "Prompt final", descricao: "Prompt efetivo montado pelo orquestrador (somente leitura)." },
@@ -383,7 +383,7 @@ export const MANUAL_TELAS: ManualTela[] = [
     campos: [
       { label: "Tipo de canal", descricao: "YouTube, Instagram, TikTok ou LinkedIn (obrigatório)." },
       { label: "Rótulo", descricao: "Nome de exibição da conta (obrigatório)." },
-      { label: "Scopes", descricao: "Escopos OAuth aprovados (ex.: upload + analytics)." },
+      { label: "Escopos", descricao: "Escopos OAuth aprovados (ex.: upload + analytics)." },
       {
         label: "Status da credencial",
         descricao: "Desconectada, Conectada, Expirada ou Erro — atualizado pelo fluxo de conexão (somente leitura).",
