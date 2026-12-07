@@ -199,6 +199,34 @@ determinísticos (join de banco / metadado git — zero IA):
 `outcome='survived'|'regressed'` + `outcome_evidence` (ids: deploy, commit revert,
 tarefa de retrabalho, blocker).
 
+> **Nota de implementação (T10, 2026-12-07).** Entregue em
+> `motor-v3/src/review/outcomeSignals.ts` (funções PURAS dos 5 sinais, zero I/O),
+> `motor-v3/src/review/ReviewOutcomeReconciler.ts` (única peça com I/O: SQL direto +
+> git) e registro no boot em `motor-v3/src/start.ts` (padrão GF9/GF17: passada única
+> no boot + ciclo periódico, claim não-bloqueante
+> `project:<slug>:review-outcome-reconciler` com TTL 30s e release em `finally`,
+> guarda `inFlight`, `stop()` no shutdown gracioso). Knobs de config (env, defaults):
+> `MOTOR_REVIEW_OUTCOME_RECONCILER_INTERVAL_MS=300000`,
+> `MOTOR_REVIEW_OUTCOME_MATURITY_DAYS=7`,
+> `MOTOR_REVIEW_OUTCOME_REWORK_WINDOW_DAYS=7`,
+> `MOTOR_REVIEW_OUTCOME_ROLLBACK_WINDOW_HOURS=24`,
+> `MOTOR_REVIEW_OUTCOME_BATCH_SIZE=20`. Gate: flag de governance
+> `MOTOR_REVIEW_OUTCOMES_ENABLED` (resolvida por `createGovernanceFlagResolver`
+> antes de qualquer SELECT/lease — ausente/off = no-op estruturado, deployável
+> isolado sem mudança de comportamento, D9). **Materialização mecânica de
+> `merged_at`:** os writers definitivos de `files_changed`/`merged_at` no ciclo de
+> vida da revisão chegam com T6/T8; enquanto não existem, o reconciliador deriva
+> `merged_at` mecanicamente (commit de entrega da subtarefa ancestral do tip da
+> branch de integração via `git merge-base --is-ancestor`; timestamp do committer)
+> e grava com CAS `WHERE id=? AND merged_at IS NULL` — nunca sobrescreve o valor
+> que os writers de T6/T8 passarão a gravar. Escrita de outcome igualmente CAS
+> (`WHERE id=? AND outcome IS NULL`) → idempotência por construção;
+> `outcome_evidence` limitado a 400 bytes via `utf8Truncate` (regra 2026-12-07).
+> Em `regressed`, emite `review_outcome_regressed` (T9, ação `calibration_record`)
+> após o CAS vitorioso, best-effort. Migration 0119 (`idx_outcome_pending`) já
+> existe — nenhuma alteração de schema. Testes: `review-outcome-signals.test.ts`
+> (sinais) e `review-outcome-reconciler.test.ts` (reconciliador/idempotência).
+
 ---
 
 ### V8 — Calibração por modelo (SQL puro, agrega V2+V5+V7)
