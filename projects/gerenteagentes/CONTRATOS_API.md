@@ -1,8 +1,16 @@
 # Contratos de API — Gerente Agentes
 
-**Versão:** 1.4 (2026-12-06)
+**Versão:** 1.5 (2026-12-07)
 **Base URL:** `/api/gerenteagentes` (API da plataforma)
 **Auth:** JWT de usuário autenticado (escopo do projeto via token)
+
+> **Nota v1.5 (2026-12-07):** adicionada a [§9 Calibração de Modelos (V8)](#9-calibração-de-modelos-v8) —
+> GET `relatorios/calibracao-modelos`: agregação somente leitura de
+> `motor_subtask_reviews` por modelo e faixa de dezena de confiança declarada
+> (sobrevivência pós-merge + citações válidas), consumida pela tela
+> `CalibracaoModelosScreen` (nav *Relatórios → Calibração de Modelos*). v1
+> apenas expõe — política automática (§9 do desenho `REVISAO-ANALISTA-SUBTAREFAS.md`)
+> fica fora de escopo. Referência: [docs/PAINEL-CALIBRACAO-MODELOS.md](docs/PAINEL-CALIBRACAO-MODELOS.md).
 
 > **Nota v1.4 (2026-12-06):** `POST /api/gerenteagentes/tarefas` passa a aceitar
 > o campo **opcional** `funcionalidadeId` (vínculo a funcionalidade — [§8](#8-funcionalidades-gf2)
@@ -40,6 +48,7 @@
 6. [Integração com Console OpenClaw](#6-integração-com-console-openclaw)
 7. [Status](#7-status)
 8. [Funcionalidades (GF2)](#8-funcionalidades-gf2)
+9. [Calibração de Modelos (V8)](#9-calibração-de-modelos-v8)
 
 ---
 
@@ -1025,3 +1034,57 @@ Funcionalidades no diálogo *Nova tarefa* do Mapa de agentes):
 | `projects/gerenteagentes/api/__tests__/gerenteagentes.controller.task-create.spec.ts` | Controller repassa `funcionalidadeId` ao serviço quando informado; normaliza ausente/`null` para `null` sem alterar o comportamento. |
 | `projects/gerenteagentes/api/__tests__/gerenteagentes.service.task-create-funcionalidade.spec.ts` | Serviço: vínculo do mesmo projeto gravado em `tarefas.funcionalidade_id` na MESMA transação; inexistente → 404 sem criar; de outro projeto → 400 sem criar; sem `funcionalidadeId` (ausente/`null`) → `funcionalidade_id = NULL` sem consultar a tabela. |
 | `projects/gerenteagentes/screens/__tests__/OperationMapScreen.novaTarefaFuncionalidade.test.tsx` | Diálogo *Nova tarefa* (Mapa de agentes): seleção de projeto carrega as funcionalidades e o POST envia `funcionalidadeId` numérico; trocar o projeto reseta a seleção; envio sem seleção não envia `funcionalidadeId`; erro/403 na carga degrada para lista vazia sem bloquear a criação; `TarefaForm` sem a prop `funcionalidades` não renderiza o campo (comportamento da `NovaTarefaScreen` preservado). |
+
+---
+
+## 9. Calibração de Modelos (V8)
+
+### 9.1 GET relatorios/calibracao-modelos
+
+**GET `/api/gerenteagentes/relatorios/calibracao-modelos`**
+
+**Roles:** `admin`, `gerente`, `operador` (JWT de usuário com escopo do projeto).
+
+Leitura pura de `motor_subtask_reviews` (uma linha por revisão/rodada/opinião com
+`outcome` reconciliado pela T10), agregando o V5 (confiança declarada) + V2
+(citações) + V7 (outcome pós-merge) do desenho
+([docs/REVISAO-ANALISTA-SUBTAREFAS.md](docs/REVISAO-ANALISTA-SUBTAREFAS.md) §4):
+*"quando o modelo X disse 90%+, quantas vezes tinha razão?"*. A SQL canônica
+(`FLOOR(confidence/10)*10` por modelo, `WHERE outcome IS NOT NULL`, ordem
+`model asc, faixa asc`) vive em `api/calibracao-modelos.ts` e tem paridade
+travada por teste. Executada uma vez por chamada; sem dados (pré-wiring) →
+`itens: []`.
+
+```json
+{
+  "itens": [
+    { "modelo": "testes/modelo-zulu", "faixa": 90, "faixaLabel": "90–100",
+      "total": 4, "taxaSobrevivencia": 0.75, "taxaCitacoesValidas": 0.5 },
+    { "modelo": "testes/modelo-zulu", "faixa": 80, "faixaLabel": "80–90",
+      "total": 2, "taxaSobrevivencia": 1, "taxaCitacoesValidas": null },
+    { "modelo": "desconhecido", "faixa": null, "faixaLabel": "—",
+      "total": 1, "taxaSobrevivencia": 0, "taxaCitacoesValidas": 1 }
+  ],
+  "geradoEm": "2026-12-07T19:30:00.000Z"
+}
+```
+
+Semântica: `modelo` normalizado (`normalizeModelNameOr`; `model NULL` →
+`desconhecido`); `faixa` = dezena inicial da banda (`90` = `[90,100)`; `null`
+quando a confiança não foi declarada); taxas são frações 0–1 do **grupo**
+(agregadas, não média de médias), com `taxaCitacoesValidas: null` quando o
+grupo não tem citações (`SUM(citations_total)=0` — ausência ≠ 0%).
+
+Consumido por `CalibracaoModelosScreen` (nav *Relatórios → Calibração de
+Modelos*, rota `relatorios/calibracao-modelos`; ordenação de exibição com
+faixa descendente por modelo). **Limite v1:** o endpoint apenas expõe os
+números — nenhuma política automática os consome (reordenar a cadeia ANALYST
+por precisão medida é futuro, §9 do desenho). Referência completa (tela,
+estados, fixtures de aceite): [docs/PAINEL-CALIBRACAO-MODELOS.md](docs/PAINEL-CALIBRACAO-MODELOS.md).
+
+Cobertura de contrato: `api/__tests__/calibracao-modelos.spec.ts` (paridade
+SQL + normalização com fixture pré-calculado),
+`api/__tests__/gerenteagentes.service.calibracao-modelos.spec.ts` (shape
+`{ itens, geradoEm }`, rota/roles, pré-wiring),
+`motor-v3/test/review-calibration-v8-mysql.test.ts` (MySQL real com fixture),
+`screens/__tests__/CalibracaoModelosScreen.test.tsx` (tela).
