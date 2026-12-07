@@ -403,12 +403,13 @@ export class PostDeployVerifier {
       // External_id canônico
       const externalId = `postdeploy-${batchId}-${originTask.task_id}-${Date.now()}`
 
-      // Insere tarefa pausada
+      // Insere tarefa pausada. `tarefas` NÃO tem coluna `status` física —
+      // status é derivado (DerivedTaskStatusResolver); tarefa nova ⇒ 'planned'.
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefas
-           (external_id, projeto_id, titulo, descricao, tipo, status, paused_at, created_at, updated_at)
+           (external_id, projeto_id, titulo, descricao, tipo, paused_at, created_at, updated_at)
          VALUES
-           (?, ?, ?, ?, 'desenvolvimento', 'planned', NOW(), NOW(), NOW())`,
+           (?, ?, ?, ?, 'desenvolvimento', NOW(), NOW(), NOW())`,
         [
           externalId,
           originTask.projeto_id,
