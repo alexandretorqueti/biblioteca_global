@@ -19,6 +19,8 @@ interface PoolOptions {
   reconciledCount?: { total: number; finais: number | null }
   /** Disponibilidade da cadeia DEV: enabled_total/available_total. */
   modelAvailability?: { enabled_total: number; available_total: number }
+  /** Pares da cadeia DEV (model, provider, in_cooldown) na ordem configurada. */
+  modelChain?: Array<Record<string, unknown>>
   nextAvailableAt?: Date | string | null
   sessionCount?: number
   parkUpdateAffectedRows?: number
@@ -35,6 +37,7 @@ function makePool(options: PoolOptions = {}) {
   const projectCount = options.projectCount ?? 0
   const reconciledCount = options.reconciledCount ?? { total: 0, finais: null }
   const modelAvailability = options.modelAvailability ?? { enabled_total: 0, available_total: 0 }
+  const modelChain = options.modelChain ?? []
   const sessionCount = options.sessionCount ?? 0
   const parkUpdateAffectedRows = options.parkUpdateAffectedRows ?? 1
 
@@ -56,9 +59,9 @@ function makePool(options: PoolOptions = {}) {
     if (normalizedSql.includes('motor_configuracoes') && normalizedSql.includes('FOR UPDATE')) {
       return [limitRows]
     }
-    // Cadeia DEV: provider da primeira seleção habilitada
-    if (normalizedSql.includes('SELECT model, provider FROM project_model_selection')) {
-      return [[]]
+    // Cadeia DEV completa (claim): provider + flag de cooldown por par
+    if (normalizedSql.includes('AS in_cooldown')) {
+      return [modelChain]
     }
     // Disponibilidade da cadeia DEV (aggregate)
     if (normalizedSql.includes('AS enabled_total')) {
