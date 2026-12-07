@@ -30,6 +30,29 @@ const DEPENDENCIAS_TAREFAS = [
   { id: 3, titulo: 'Tarefa depende três' },
   { id: 5, titulo: 'Tarefa depende cinco' },
 ];
+
+/**
+ * Shape do retorno de `motorDetailTarefa` para os testes: o serviço retorna
+ * uma união (`exists: false` quando a tarefa ainda não foi enviada ao motor,
+ * ou o payload completo). Os testes abaixo sempre mockam o motor com resposta
+ * 200, então o ramo 404 nunca acontece — o cast é seguro e mantém os asserts
+ * tipados sem `any`. Campos opcionais quando o servidor pode omiti-los.
+ */
+type IDetailMotorCompleto = {
+  motorId: string;
+  exists: true;
+  task: Record<string, unknown>;
+  subtasks?: Array<Record<string, unknown>>;
+  currentSubTask?: Record<string, unknown> | null;
+  bloqueios_funcionalidade_ativos?: unknown;
+  events: unknown[];
+  errors: unknown[];
+  models: unknown[];
+};
+
+function novoDetail(service: GerenteAgentesService): Promise<IDetailMotorCompleto> {
+  return service.motorDetailTarefa({} as never, 1) as unknown as Promise<IDetailMotorCompleto>;
+}
 const STATUS_DEPENDE = [
   { taskId: 3, status: 'running' },
   { taskId: 5, status: 'completed' },
@@ -100,7 +123,7 @@ beforeEach(() => {
 
 describe('GerenteAgentesService — motor-detail', () => {
   it('expõe resultado e bloqueio ativo apenas para a subtarefa correspondente', async () => {
-    const detail = await novoService().motorDetailTarefa({} as never, 1);
+    const detail = await novoDetail(novoService());
 
     expect(detail.subtasks?.[0]).toMatchObject({
       id: 10,
@@ -115,19 +138,19 @@ describe('GerenteAgentesService — motor-detail', () => {
   });
 
   it('expõe a descrição persistida em tarefas.descricao no objeto task da resposta', async () => {
-    const detail = await novoService({ descricao: 'Descrição persistida da tarefa' }).motorDetailTarefa({} as never, 1);
+    const detail = await novoDetail(novoService({ descricao: 'Descrição persistida da tarefa' }));
 
     expect(detail.task).toMatchObject({ descricao: 'Descrição persistida da tarefa' });
   });
 
   it('expõe descricao null quando a tarefa não tem descrição persistida', async () => {
-    const detail = await novoService({ descricao: null }).motorDetailTarefa({} as never, 1);
+    const detail = await novoDetail(novoService({ descricao: null }));
 
     expect(detail.task).toMatchObject({ descricao: null });
   });
 
   it('enriquece cada subtarefa com currentModel (sessão ativa) e modelHistory (mais recente primeiro)', async () => {
-    const detail = await novoService().motorDetailTarefa({} as never, 1);
+    const detail = await novoDetail(novoService());
 
     // Subtarefa 10 tem uma sessão ativa → currentModel preenchido.
     expect(detail.subtasks?.[0]).toMatchObject({
@@ -152,10 +175,10 @@ describe('GerenteAgentesService — motor-detail', () => {
   it('expõe dependencias combinando tarefa_dependencias e a coluna legada, deduplicadas e sem auto-referência, com títulos e status do banco', async () => {
     // Tabela: ligações 5 e 3; legado: depends_on_task_id=5 (duplicata) e
     // valor próprio (1) que deve ser descartado.
-    const detail = await novoService(
+    const detail = await novoDetail(novoService(
       { dependsOnTaskId: 5 },
       [{ dependeDeTarefaId: 5 }, { dependeDeTarefaId: 3 }],
-    ).motorDetailTarefa({} as never, 1);
+    ));
 
     expect(detail.task).toMatchObject({
       dependsOnTaskIds: [3, 5],
@@ -167,7 +190,7 @@ describe('GerenteAgentesService — motor-detail', () => {
   });
 
   it('retorna dependsOnTaskIds e dependencias vazios (presentes, não undefined) quando a tarefa não tem dependências', async () => {
-    const detail = await novoService().motorDetailTarefa({} as never, 1);
+    const detail = await novoDetail(novoService());
 
     expect(detail.task).toMatchObject({ dependsOnTaskIds: [], dependencias: [] });
     expect(detail.task).toHaveProperty('dependsOnTaskIds');
@@ -185,7 +208,7 @@ describe('GerenteAgentesService — motor-detail', () => {
         { blockReason: 'feature_deploy_failed_code', blockedAt: '2026-12-04T10:00:00Z', blockExcerpt: 'Gate pre_deploy do commit composto falhou (exit=1)' },
         { blockReason: 'feature_deploy_failed_infra', blockedAt: '2026-12-04T11:00:00Z', blockExcerpt: 'x'.repeat(600) },
       ],
-    ).motorDetailTarefa({} as never, 1);
+    ).motorDetailTarefa({} as never, 1) as unknown as Promise<IDetailMotorCompleto>;
     const payload = detalhe as unknown as Record<string, unknown>;
 
     expect(payload.bloqueios_funcionalidade_ativos).toEqual([
@@ -203,7 +226,7 @@ describe('GerenteAgentesService — motor-detail', () => {
       undefined,
       [],
       [{ blockReason: 'feature_deploy_failed_code', blockedAt: '2026-12-04T10:00:00Z', blockExcerpt: 'não deve ser lido' }],
-    ).motorDetailTarefa({} as never, 1);
+    ).motorDetailTarefa({} as never, 1) as unknown as Promise<IDetailMotorCompleto>;
 
     expect(detalhe).not.toHaveProperty('bloqueios_funcionalidade_ativos');
     // Payload legado inalterado (mesmos selects de antes).
