@@ -338,3 +338,70 @@ describe('propagação reserved→runner (par efetivo da reserva)', () => {
     expect(orderChainFromReserved([], 'c/m3')).toEqual([])
   })
 })
+
+// ── Avanço SEQUENCIAL (regressão 2026-12-07, subtarefa 1957) ─────────────
+// `reserveNextSubtaskInTransaction` é chamado logo após uma subtarefa
+// verified/no-code e precisa obedecer à MESMA política de cadeia do claim:
+// sem gate, o motor despacha às cegas no par 1 (vllm saturado) e o runner
+// colide com o limite — foi a violação observada em produção.
+describe('avanço sequencial — gate de cadeia também na continuação de tarefa', () => {
+  const verifiedSource: QueueMessage = {
+    messageId: 'verified-1956', type: 'SUBTASK_VERIFIED', taskId: 'task-p1-100',
+    executionId: 'exec-chain-0', payload: { subtaskId: 500 }, timestamp: new Date().toISOString(), attempt: 1,
+  }
+
+  function sequentialHarness(modelChain: Array<Record<string, unknown>>) {
+    const routes: Route[] = [
+      { match: ['FROM subtarefas', "status = 'pending'"], result: () => [[{ id: 501, seq: 2, titulo: 'Próxima', scope: 'E' }]] },
+      { match: ['FROM tarefas WHERE id'], result: () => [[{ id: 100, external_id: 'task-p1-100', projeto_id: 1 }]] },
+      { match: ['AS in_cooldown'], result: () => [modelChain] },
+      { match: ['UPDATE subtarefas', "SET status = 'running'"], result: () => [{ affectedRows: 1 }] },
+      { match: ['INSERT INTO motor_outbox'], result: () => [{ affectedRows: 1 }] },
+      ...providerQuotaRoutes(),
+    ]
+    const { fn, calls } = router(routes)
+    const connection = { query: fn } as any
+    const repo = new MySqlDevelopmentExecutionRepository({ query: fn } as any)
+    return { repo, connection, calls }
+  }
+
+  it('par 1 saturado → avança no par 2 gravando provider efetivo + reserved no payload', async () => {
+    const { repo, connection, calls } = sequentialHarness([
+      { model: 'openai/gpt-5.6-sol', provider: 'openai', in_cooldown: 0 },
+      { model: 'qwen4-35b-a3b', provider: 'vllm', in_cooldown: 0 },
+    ])
+    const reserved = await (repo as any).reserveNextSubtaskInTransaction(connection, 100, 'task-p1-100', verifiedSource)
+    expect(reserved).not.toBe('held')
+    expect(reserved.subtaskId).toBe(501)
+    const claim = findCall(calls, 'UPDATE subtarefas', "SET status = 'running'")
+    expect(claim!.params[0]).toBe('vllm')
+    const outbox = findCall(calls, 'INSERT INTO motor_outbox')
+    const blob = JSON.stringify(outbox!.params)
+    expect(blob).toContain('reservedModel')
+    expect(blob).toMatch(/reservedModel[^,]*qwen4-35b-a3b/)
+    expect(blob).toMatch(/reservedProvider[^,]*vllm/)
+  })
+
+  it('todos os pares saturados → held: sem running, sem outbox, espera provider_limit persistida', async () => {
+    const { repo, connection, calls } = sequentialHarness([
+      { model: 'openai/gpt-5.6-sol', provider: 'openai', in_cooldown: 0 },
+      { model: 'openai/gpt-5.6-terra', provider: 'openai', in_cooldown: 0 },
+    ])
+    const reserved = await (repo as any).reserveNextSubtaskInTransaction(connection, 100, 'task-p1-100', verifiedSource)
+    expect(reserved).toBe('held')
+    expect(findCall(calls, 'UPDATE subtarefas', "SET status = 'running'")).toBeUndefined()
+    expect(findCall(calls, 'INSERT INTO motor_outbox')).toBeUndefined()
+    expect(findCall(calls, 'INSERT INTO motor_execution_wait_queue')).toBeDefined()
+  })
+
+  it('sem cadeia configurada (defer) → comportamento histórico: avança sem sobrescrever provider', async () => {
+    const { repo, connection, calls } = sequentialHarness([])
+    const reserved = await (repo as any).reserveNextSubtaskInTransaction(connection, 100, 'task-p1-100', verifiedSource)
+    expect(reserved).not.toBe('held')
+    expect(reserved.subtaskId).toBe(501)
+    const claim = findCall(calls, 'UPDATE subtarefas', "SET status = 'running'")
+    // COALESCE(?, provider): null preserva o provider anterior da subtarefa
+    expect(claim!.params[0]).toBeNull()
+    expect(claim!.sql).toContain('COALESCE')
+  })
+})
