@@ -297,3 +297,37 @@ describe('política de cadeia — reconciliador reavalia waiter provider_limit n
     expect(requeue).toBeDefined()
   })
 })
+
+describe('propagação reserved→runner (par efetivo da reserva)', () => {
+  it('claim no par 2 grava reservedModel/reservedProvider do par 2 no payload da mensagem', async () => {
+    const { pool, calls } = reservePool([
+      { model: 'openai/gpt-5.6-sol', provider: 'openai', in_cooldown: 0 },
+      { model: 'qwen4-35b-a3b', provider: 'vllm', in_cooldown: 0 },
+    ])
+    const repo = new MySqlDevelopmentExecutionRepository(pool)
+
+    const result = await repo.reserveNextSubtask('task-p1-100', source)
+    if (!result || 'kind' in result) throw new Error('esperava ReservedSubtask')
+
+    const outbox = findCall(calls, 'INSERT INTO motor_outbox')
+    expect(outbox).toBeDefined()
+    const payloadParam = outbox!.params.find(
+      p => typeof p === 'string' && p.startsWith('{') && p.includes('subtaskId'),
+    )
+    expect(typeof payloadParam).toBe('string')
+    const payload = JSON.parse(String(payloadParam))
+    // O runner deve começar pelo par cuja cota foi contada (vllm), não o par 1
+    expect(payload.reservedModel).toBe('qwen4-35b-a3b')
+    expect(payload.reservedProvider).toBe('vllm')
+  })
+
+  it('orderChainFromReserved: move o reservado para a cabeça, mantém ordem relativa e é estável', async () => {
+    const { orderChainFromReserved } = await import('../src/execution/ProviderCapacity.js')
+    const chain = ['a/m1', 'b/m2', 'c/m3']
+    expect(orderChainFromReserved(chain, 'c/m3')).toEqual(['c/m3', 'a/m1', 'b/m2'])
+    expect(orderChainFromReserved(chain, 'a/m1')).toEqual(chain)
+    expect(orderChainFromReserved(chain, null)).toEqual(chain)
+    expect(orderChainFromReserved(chain, 'inexistente')).toEqual(chain)
+    expect(orderChainFromReserved([], 'c/m3')).toEqual([])
+  })
+})

@@ -53,6 +53,22 @@ export function derivePairProvider(pair: { model?: string | null; provider?: str
 }
 
 /**
+ * Reordena a cadeia do runner para começar pelo par reservado pelo claim
+ * (spec politica-capacidade-provider.md — propagação reserved→runner).
+ * Mantém a ordem relativa restante (fallback de erro em cascata intacto);
+ * sem reserva, reserva fora da cadeia ou já na cabeça → identidade.
+ */
+export function orderChainFromReserved(models: string[], reservedModel?: string | null): string[] {
+  const target = String(reservedModel ?? '').trim()
+  if (!target) return models
+  const idx = models.findIndex(model => String(model).trim() === target)
+  if (idx <= 0) return models
+  const head = models[idx]
+  if (head === undefined) return models
+  return [head, ...models.slice(0, idx), ...models.slice(idx + 1)]
+}
+
+/**
  * Percorre a cadeia na ordem configurada (`ordem`) e aplica a política
  * global→min(global,provider)→troca de provider: seleciona o primeiro par
  * habilitado, fora de cooldown, com provider derivável e com capacidade em

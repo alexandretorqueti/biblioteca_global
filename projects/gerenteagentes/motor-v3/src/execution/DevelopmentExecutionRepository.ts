@@ -480,6 +480,12 @@ export class MySqlDevelopmentExecutionRepository {
         seq: Number(subtask.seq),
         title: String(subtask.titulo ?? ''),
         scope: String(subtask.scope ?? ''),
+        // Propagação do par reservado pelo claim (spec politica-capacidade-
+        // provider.md): o runner deve COMEÇAR pelo par cuja cota foi contada;
+        // sem reserva (defer_chain/mensagens antigas) = null = comportamento
+        // histórico do runner.
+        reservedModel: chainSelection.kind === 'selected' ? chainSelection.model : null,
+        reservedProvider: chainSelection.kind === 'selected' ? chainSelection.provider : null,
       }
       const message = createQueueMessage({
         type: 'SUBTASK_EXECUTION_REQUESTED',
