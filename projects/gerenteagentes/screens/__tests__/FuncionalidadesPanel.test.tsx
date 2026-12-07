@@ -886,3 +886,227 @@ describe("FuncionalidadesPanel — tarefas do bloco e play/pause (subtarefa 3)",
     await waitFor(() => expect(screen.getByTestId("funcionalidade-play-pause")).toBeEnabled())
   })
 })
+
+// ============================================================================
+// task-p2-1229 — Exclusão de funcionalidades: botão excluir (só sem tarefas
+// vinculadas), desvincular por tarefa com código à esquerda, diálogos de
+// confirmação e tradução dos 409 canônicos.
+// ============================================================================
+
+describe("FuncionalidadesPanel — exclusão de funcionalidade (task-p2-1229)", () => {
+  it("(u) botão 'Excluir' SOME quando há ≥1 tarefa vinculada e APARECE com zero tarefas", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        return [
+          funcionalidadeFactory({ id: 1, nome: "Com tarefas", tarefas_vinculadas: [{ id: 10, titulo: "Tarefa dez", pausada: false, codigo: "GT-10" }] }),
+          funcionalidadeFactory({ id: 2, nome: "Sem tarefas", tarefas_vinculadas: [] }),
+        ]
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
+    const [comTarefas, semTarefas] = screen.getAllByTestId("funcionalidade-item")
+    expect(comTarefas!.querySelector('[data-testid="funcionalidade-excluir-btn"]')).toBeNull()
+    expect(semTarefas!.querySelector('[data-testid="funcionalidade-excluir-btn"]')).toBeInTheDocument()
+    // Nenhuma chamada destrutiva antes de qualquer clique.
+    expect(chamadasDe(request, "DELETE", "/gerenteagentes/funcionalidades/1")).toHaveLength(0)
+  })
+
+  it("(v) excluir exige confirmação; Confirmar dispara DELETE .../:id e recarrega a lista (card some)", async () => {
+    // 1º GET: bloco presente; 2º GET (após o DELETE): lista vazia — o card sai
+    // sem reload da página, exatamente como o backend devolveria após a exclusão.
+    let getChamadas = 0
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        getChamadas += 1
+        return getChamadas === 1
+          ? [funcionalidadeFactory({ id: 1, nome: "Bloco vai embora", tarefas_vinculadas: [] })]
+          : []
+      }
+      if (method === "DELETE" && path === "/gerenteagentes/funcionalidades/1") {
+        return { id: 1, slug: "relatorio-mensal", nome: "Bloco vai embora", excluida: true }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-excluir-btn"))
+
+    // Diálogo aberto com o nome do bloco; nenhum DELETE antes do Confirmar.
+    const dialog = await screen.findByTestId("funcionalidades-confirmacao-dialog")
+    expect(dialog).toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidades-confirmacao-texto")).toHaveTextContent("Bloco vai embora")
+    expect(chamadasDe(request, "DELETE", "/gerenteagentes/funcionalidades/1")).toHaveLength(0)
+
+    fireEvent.click(screen.getByTestId("funcionalidades-confirmacao-ok"))
+
+    await waitFor(() => expect(chamadasDe(request, "DELETE", "/gerenteagentes/funcionalidades/1")).toHaveLength(1))
+    // Sucesso: lista recarregada (2º GET) e o card sai sem reload da página.
+    await waitFor(() => expect(getChamadas).toBe(2))
+    await waitFor(() => expect(screen.queryByTestId("funcionalidade-item")).not.toBeInTheDocument())
+  })
+
+  it("(w) Cancelar fecha o diálogo sem chamar o DELETE", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") return [funcionalidadeFactory({ id: 2, nome: "Fica", tarefas_vinculadas: [] })]
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-excluir-btn"))
+    await screen.findByTestId("funcionalidades-confirmacao-dialog")
+    fireEvent.click(screen.getByTestId("funcionalidades-confirmacao-cancelar"))
+
+    await waitFor(() => expect(screen.queryByTestId("funcionalidades-confirmacao-dialog")).not.toBeInTheDocument())
+    expect(chamadasDe(request, "DELETE", "/gerenteagentes/funcionalidades/2")).toHaveLength(0)
+  })
+
+  it("(x) 409 'funcionalidade_tem_tarefas' vira erro inline traduzido e o card permanece", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") return [funcionalidadeFactory({ id: 3, nome: "Bloco X", tarefas_vinculadas: [] })]
+      if (method === "DELETE" && path === "/gerenteagentes/funcionalidades/3") {
+        throw new Error("funcionalidade_tem_tarefas — funcionalidade possui tarefas vinculadas; desvincule-as antes de excluir")
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-excluir-btn"))
+    fireEvent.click(await screen.findByTestId("funcionalidades-confirmacao-ok"))
+
+    const alerta = await screen.findByTestId("funcionalidade-acao-erro")
+    expect(alerta).toHaveTextContent("A funcionalidade tem tarefas vinculadas.")
+    // Painel e card seguem montados; nenhum GET extra (não houve sucesso).
+    expect(screen.getByTestId("funcionalidade-item")).toBeInTheDocument()
+    expect(chamadasDe(request, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1)
+  })
+
+  it("(y) 409 'ambiente_teste_ativo' e 'vinculo_inexistente' são traduzidos para linguagem clara", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") return [funcionalidadeFactory({ id: 4, nome: "Bloco Y", tarefas_vinculadas: [] })]
+      if (method === "DELETE" && path === "/gerenteagentes/funcionalidades/4") {
+        throw new Error("ambiente_teste_ativo — derrube o ambiente de testes antes de excluir a funcionalidade")
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-excluir-btn"))
+    fireEvent.click(await screen.findByTestId("funcionalidades-confirmacao-ok"))
+
+    expect(await screen.findByTestId("funcionalidade-acao-erro"))
+      .toHaveTextContent("Ambiente de testes ativo — derrube antes de excluir.")
+  })
+})
+
+describe("FuncionalidadesPanel — desvincular tarefa e código à esquerda (task-p2-1229)", () => {
+  it("(z) cada tarefa vinculada exibe código à esquerda (fallback #id em payload legado) e botão de desvincular", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") {
+        return [funcionalidadeFactory({
+          id: 5,
+          nome: "Bloco Z",
+          tarefas_vinculadas: [
+            { id: 101, titulo: "Tarefa com código", pausada: false, codigo: "GT-1229" },
+            // Payload legado: sem o campo 'codigo' → fallback '#102'.
+            { id: 102, titulo: "Tarefa legada", pausada: false, codigo: null },
+          ],
+        })]
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-tarefa-vinculada")).toHaveLength(2))
+    const codigos = screen.getAllByTestId("funcionalidade-tarefa-codigo")
+    expect(codigos).toHaveLength(2)
+    expect(codigos[0]).toHaveTextContent("GT-1229")
+    expect(codigos[1]).toHaveTextContent("#102")
+
+    // Botões de desvincular por linha, com aria-label usando o código exibido.
+    const btn101 = screen.getByTestId("funcionalidade-desvincular-101")
+    const btn102 = screen.getByTestId("funcionalidade-desvincular-102")
+    expect(btn101).toHaveAttribute("aria-label", "Desvincular tarefa GT-1229")
+    expect(btn102).toHaveAttribute("aria-label", "Desvincular tarefa #102")
+  })
+
+  it("(aa) desvincular exige confirmação; Confirmar dispara DELETE .../tarefas/:taskId/vincular e recarrega (vínculo removido, tarefa continua existindo)", async () => {
+    const comVinculo = funcionalidadeFactory({
+      id: 6,
+      nome: "Bloco W",
+      tarefas_vinculadas: [{ id: 201, titulo: "Tarefa duascentas e uma", pausada: false, codigo: "GT-201" }],
+    })
+    const semVinculo = funcionalidadeFactory({ id: 6, nome: "Bloco W", tarefas_vinculadas: [] })
+    let getChamadas = 0
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") {
+        getChamadas += 1
+        return [getChamadas === 1 ? comVinculo : semVinculo]
+      }
+      if (method === "DELETE" && path === "/gerenteagentes/funcionalidades/6/tarefas/201/vincular") {
+        // Tarefa atualizada sem funcionalidadeId — ela CONTINUA existindo.
+        return { id: 201, titulo: "Tarefa duascentas e uma", funcionalidadeId: null }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-desvincular-201"))
+
+    // Diálogo nomeia a tarefa e a tarefa continua existindo; nenhum DELETE antes.
+    await screen.findByTestId("funcionalidades-confirmacao-dialog")
+    expect(screen.getByTestId("funcionalidades-confirmacao-texto")).toHaveTextContent("GT-201")
+    expect(screen.getByTestId("funcionalidades-confirmacao-texto")).toHaveTextContent(/continua existindo/i)
+    expect(chamadasDe(request, "DELETE", "/gerenteagentes/funcionalidades/6/tarefas/201/vincular")).toHaveLength(0)
+
+    fireEvent.click(screen.getByTestId("funcionalidades-confirmacao-ok"))
+
+    await waitFor(() => expect(chamadasDe(request, "DELETE", "/gerenteagentes/funcionalidades/6/tarefas/201/vincular")).toHaveLength(1))
+    // Sucesso: refresh da lista (2º GET) reflete o vínculo removido.
+    await waitFor(() => expect(getChamadas).toBe(2))
+    await waitFor(() => expect(screen.queryByTestId("funcionalidade-tarefa-vinculada")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-tarefas-vazio")).toHaveLength(1))
+  })
+
+  it("(bb) 409 'vinculo_inexistente' na desvinculação vira erro inline traduzido sem remover a linha", async () => {
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET") {
+        return [funcionalidadeFactory({
+          id: 7,
+          nome: "Bloco V",
+          tarefas_vinculadas: [{ id: 301, titulo: "Tarefa trezentos e um", pausada: false, codigo: "GT-301" }],
+        })]
+      }
+      if (method === "DELETE" && path === "/gerenteagentes/funcionalidades/7/tarefas/301/vincular") {
+        throw new Error("vinculo_inexistente — a tarefa não está vinculada a esta funcionalidade")
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    fireEvent.click(await screen.findByTestId("funcionalidade-desvincular-301"))
+    fireEvent.click(await screen.findByTestId("funcionalidades-confirmacao-ok"))
+
+    const alerta = await screen.findByTestId("funcionalidade-acao-erro")
+    expect(alerta).toHaveTextContent("O vínculo não existe mais.")
+    // Linha permanece (sem sucesso → sem refresh que a removesse).
+    expect(screen.getByTestId("funcionalidade-tarefa-vinculada")).toBeInTheDocument()
+    expect(chamadasDe(request, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1)
+  })
+
+  it("(cc) estado vazio 'Nenhuma tarefa vinculada' preservado junto do botão de excluir", async () => {
+    const request = mockRequest(async () => [
+      funcionalidadeFactory({ id: 8, nome: "Vazio", tarefas_vinculadas: [] }),
+      funcionalidadeFactory({ id: 9, nome: "Legado sem campo" }), // tarefas_vinculadas ausente
+    ])
+    renderPanel({ request })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
+    expect(screen.getAllByTestId("funcionalidade-tarefas-vazio")).toHaveLength(2)
+    expect(screen.getAllByText("Nenhuma tarefa vinculada")).toHaveLength(2)
+    // Sem tarefas vinculadas (inclusive payload sem o campo) → botão excluir presente.
+    expect(screen.getAllByTestId("funcionalidade-excluir-btn")).toHaveLength(2)
+  })
+})

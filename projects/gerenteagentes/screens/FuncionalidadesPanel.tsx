@@ -53,11 +53,15 @@
  */
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
-  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
+  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent,
+  DialogContentText, DialogTitle,
   FormControl, IconButton, NativeSelect, Stack, Switch, TextField, Tooltip,
   Typography,
 } from "@mui/material"
-import { AddRounded, CloseRounded, LinkRounded, PauseRounded, PlayArrowRounded } from "@mui/icons-material"
+import {
+  AddRounded, CloseRounded, DeleteRounded, LinkOffRounded, LinkRounded,
+  PauseRounded, PlayArrowRounded,
+} from "@mui/icons-material"
 
 /** Mesma regra do backend (`criarFuncionalidade` no gerenteagentes.service.ts). */
 const SLUG_REGEX = /^[a-z0-9][a-z0-9-]*$/
@@ -128,6 +132,12 @@ export interface FuncionalidadeTarefaVinculada {
   id: number
   titulo: string | null
   pausada: boolean
+  /**
+   * task-p2-1229: código externo da tarefa (`tarefas.external_id`, devolvido
+   * pelo backend como `codigo`). Campo ADITIVO — payloads antigos sem o campo
+   * continuam válidos; a linha cai no fallback `#<id>`.
+   */
+  codigo?: string | null
 }
 
 /** Linha do GET /gerenteagentes/funcionalidades (camelCase do drizzle — nunca snake_case no front). */
@@ -261,6 +271,29 @@ function mensagemDeErro(err: unknown): string {
     : "Não foi possível concluir a operação."
 }
 
+/**
+ * task-p2-1229: traduz os 409 canônicos de exclusão/desvínculo para linguagem
+ * clara. O backend envia `'<motivo> — <detalhe>'` (ex.: `funcionalidade_tem_
+ * tarefas — ...`); o cliente pode envolver em `HTTP 409:` ou um corpo com
+ * `code`. Cobre os três motivos do contrato e devolve a mensagem original
+ * quando não há motivo reconhecido.
+ */
+function traduzErroExclusao(err: unknown): string {
+  const bruto = mensagemDeErro(err)
+  const motivo = bruto.match(/\b(funcionalidade_tem_tarefas|ambiente_teste_ativo|vinculo_inexistente)\b/)?.[1]
+  if (!motivo) return bruto
+  switch (motivo) {
+    case "funcionalidade_tem_tarefas":
+      return "A funcionalidade tem tarefas vinculadas."
+    case "ambiente_teste_ativo":
+      return "Ambiente de testes ativo — derrube antes de excluir."
+    case "vinculo_inexistente":
+      return "O vínculo não existe mais."
+    default:
+      return bruto
+  }
+}
+
 interface ErrosFormulario {
   projeto?: string
   slug?: string
@@ -302,6 +335,17 @@ export default function FuncionalidadesPanel({
   const [erroAcao, setErroAcao] = useState<Record<number, string>>({})
   /** Seleção do seletor de tarefa por funcionalidade (string do <select>). */
   const [vinculoSelecao, setVinculoSelecao] = useState<Record<number, string>>({})
+
+  // --- exclusão de funcionalidade e desvínculo de tarefa (task-p2-1229) ---
+  /**
+   * Diálogo de confirmação de ação destrutiva: `excluir:<id>` (funcionalidade)
+   * ou `desvincular:<id>:<taskId>`. Um por vez — a ação só roda no "Confirmar".
+   */
+  const [confirmacao, setConfirmacao] = useState<{
+    tipo: "excluir" | "desvincular"
+    funcionalidade: Funcionalidade
+    taskId?: number
+  } | null>(null)
 
   // --- ambiente de testes (GF17) ---
   /** Estado consolidado por funcionalidade (seed da lista + POST/DELETE/polling). */
@@ -598,6 +642,61 @@ export default function FuncionalidadesPanel({
     }
   }, [emVoo, request, carregar, onTasksChanged, tasks])
 
+  /**
+   * task-p2-1229: exclusão física da funcionalidade — DELETE
+   * `/gerenteagentes/funcionalidades/:id`. Só é chamada a partir do diálogo de
+   * confirmação (`confirmacao.tipo === 'excluir'`); sucesso recarrega a lista
+   * (`carregar`) para o card sumir sem reload da página. Falha vira mensagem
+   * inline no card (`erroAcao`), com os 409 canônicos traduzidos — o card
+   * permanece montado.
+   */
+  const excluirFuncionalidade = useCallback(async (funcionalidade: Funcionalidade) => {
+    if (emVoo !== null) return
+    setEmVoo(`excluir:${funcionalidade.id}`)
+    setErroAcao(prev => {
+      if (!(funcionalidade.id in prev)) return prev
+      const proximo = { ...prev }
+      delete proximo[funcionalidade.id]
+      return proximo
+    })
+    try {
+      await request("DELETE", `/gerenteagentes/funcionalidades/${funcionalidade.id}`)
+      await carregar()
+    } catch (e) {
+      setErroAcao(prev => ({ ...prev, [funcionalidade.id]: traduzErroExclusao(e) }))
+    } finally {
+      setEmVoo(null)
+    }
+  }, [emVoo, request, carregar])
+
+  /**
+   * task-p2-1229: desvínculo de UMA tarefa do bloco — DELETE
+   * `/gerenteagentes/funcionalidades/:id/tarefas/:taskId/vincular`. Só remove o
+   * vínculo (a tarefa continua existindo); sucesso recarrega a lista para o
+   * sumiir da linha sem reload. 409 `vinculo_inexistente` vira inline traduzido.
+   */
+  const desvincularTarefa = useCallback(async (funcionalidade: Funcionalidade, taskId: number) => {
+    if (emVoo !== null) return
+    setEmVoo(`desvincular:${funcionalidade.id}:${taskId}`)
+    setErroAcao(prev => {
+      if (!(funcionalidade.id in prev)) return prev
+      const proximo = { ...prev }
+      delete proximo[funcionalidade.id]
+      return proximo
+    })
+    try {
+      await request(
+        "DELETE",
+        `/gerenteagentes/funcionalidades/${funcionalidade.id}/tarefas/${taskId}/vincular`,
+      )
+      await carregar()
+    } catch (e) {
+      setErroAcao(prev => ({ ...prev, [funcionalidade.id]: traduzErroExclusao(e) }))
+    } finally {
+      setEmVoo(null)
+    }
+  }, [emVoo, request, carregar])
+
   if (!open) return null
 
   const vazia = !loading && erro === null && funcionalidades !== null && funcionalidades.length === 0
@@ -812,6 +911,21 @@ export default function FuncionalidadesPanel({
                       {funcionalidade.nome}
                     </Typography>
                     <Stack direction="row" spacing={0.5} alignItems="center">
+                      {/* task-p2-1229: excluir funcionalidade — botão destrutivo, só
+                          aparece quando NÃO há tarefas vinculadas (o backend também
+                          recusa com 409 `funcionalidade_tem_tarefas`). */}
+                      {tarefasVinculadas.length === 0 && (
+                        <IconButton
+                          size="small"
+                          color="error"
+                          onClick={() => setConfirmacao({ tipo: "excluir", funcionalidade })}
+                          disabled={ocupada}
+                          aria-label={`Excluir funcionalidade ${funcionalidade.nome}`}
+                          data-testid="funcionalidade-excluir-btn"
+                        >
+                          <DeleteRounded />
+                        </IconButton>
+                      )}
                       <IconButton
                         size="small"
                         onClick={() => void alternarPlayPauseTarefas(funcionalidade)}
@@ -1026,12 +1140,34 @@ export default function FuncionalidadesPanel({
                           useFlexGap
                           data-testid="funcionalidade-tarefa-vinculada"
                         >
+                          {/* task-p2-1229: código da tarefa à esquerda (external_id);
+                              payload legado sem `codigo` cai no fallback `#<id>`. */}
+                          <Typography
+                            variant="caption"
+                            component="span"
+                            sx={{ fontFamily: "monospace", color: "text.secondary", flexShrink: 0 }}
+                            data-testid="funcionalidade-tarefa-codigo"
+                          >
+                            {tarefa.codigo ?? `#${tarefa.id}`}
+                          </Typography>
                           <Typography variant="body2" noWrap title={tarefa.titulo ?? `Tarefa ${tarefa.id}`}>
                             {tarefa.titulo ?? `Tarefa ${tarefa.id}`}
                           </Typography>
                           {tarefa.pausada && (
                             <Chip size="small" label="Pausada" variant="outlined" data-testid="funcionalidade-tarefa-pausada" />
                           )}
+                          {/* task-p2-1229: desvincular esta tarefa do bloco (ação
+                              destrutiva — exige confirmação antes do DELETE). */}
+                          <Box sx={{ flex: 1 }} />
+                          <IconButton
+                            size="small"
+                            onClick={() => setConfirmacao({ tipo: "desvincular", funcionalidade, taskId: tarefa.id })}
+                            disabled={ocupada}
+                            aria-label={`Desvincular tarefa ${tarefa.codigo ?? `#${tarefa.id}`}`}
+                            data-testid={`funcionalidade-desvincular-${tarefa.id}`}
+                          >
+                            <LinkOffRounded />
+                          </IconButton>
                         </Stack>
                       ))
                     )}
@@ -1051,6 +1187,50 @@ export default function FuncionalidadesPanel({
             })}
           </Stack>
         )}
+
+        {/* ---- confirmação de ação destrutiva (task-p2-1229) ---- */}
+        <Dialog
+          open={confirmacao !== null}
+          onClose={() => setConfirmacao(null)}
+          maxWidth="xs"
+          fullWidth
+          data-testid="funcionalidades-confirmacao-dialog"
+        >
+          <DialogTitle>
+            {confirmacao?.tipo === "excluir" ? "Excluir funcionalidade" : "Desvincular tarefa"}
+          </DialogTitle>
+          <DialogContent>
+            <DialogContentText data-testid="funcionalidades-confirmacao-texto">
+              {confirmacao?.tipo === "excluir" &&
+                `Excluir a funcionalidade "${confirmacao.funcionalidade.nome}"? Essa ação não pode ser desfeita.`}
+              {confirmacao?.tipo === "desvincular" &&
+                `Desvincular a tarefa ${confirmacao ? (
+                  (confirmacao.funcionalidade.tarefas_vinculadas ?? []).find(tarefa => tarefa.id === confirmacao.taskId)?.codigo
+                  ?? `#${confirmacao.taskId}`
+                ) : ""} da funcionalidade "${confirmacao?.funcionalidade.nome}"? A tarefa continua existindo.`}
+            </DialogContentText>
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setConfirmacao(null)} disabled={emVoo !== null} data-testid="funcionalidades-confirmacao-cancelar">
+              Cancelar
+            </Button>
+            <Button
+              color="error"
+              variant="contained"
+              disabled={emVoo !== null}
+              onClick={() => {
+                if (confirmacao === null) return
+                const alvo = confirmacao
+                setConfirmacao(null)
+                if (alvo.tipo === "excluir") void excluirFuncionalidade(alvo.funcionalidade)
+                else void desvincularTarefa(alvo.funcionalidade, alvo.taskId ?? 0)
+              }}
+              data-testid="funcionalidades-confirmacao-ok"
+            >
+              Confirmar
+            </Button>
+          </DialogActions>
+        </Dialog>
       </DialogContent>
     </Dialog>
   )
