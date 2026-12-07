@@ -31,7 +31,7 @@ import {
   Tooltip,
   Typography,
 } from "@mui/material"
-import { deriveTaskPriority, type Prioridade } from "./taskFlowHelpers"
+import { deriveTaskPriority, estacoesFuncionalidades, type Prioridade, type TipoFuncionalidadeResumo } from "./taskFlowHelpers"
 import { capacityWaitMessage, type FiltrosMapa, type FlowTask, type MotorActivity } from "./TaskFlowMap"
 
 type StationTone = "neutral" | "active" | "success" | "warning" | "danger"
@@ -85,6 +85,12 @@ const StationConnector = () => (
 
 export interface OperationMapCanvasProps {
   tarefas: FlowTask[]
+  /**
+   * Funcionalidades (tarefa 1221): derivam os quadros dinâmicos 'func-<id>'
+   * entre Concluídas e Deployadas para tarefas concluídas aguardando deploy.
+   * Sem a prop (ou sem funcionalidade elegível), o mapa é o estático de antes.
+   */
+  funcionalidades?: TipoFuncionalidadeResumo[]
   selectedTaskId: number | ""
   projetos: Array<{ id: number; nome: string }>
   motorActivities?: MotorActivity[]
@@ -93,7 +99,7 @@ export interface OperationMapCanvasProps {
   onSelectTask: (id: number) => void
 }
 
-export default function OperationMapCanvas({ tarefas, selectedTaskId, projetos, motorActivities = [], filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
+export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null)
   const markerElementsRef = useRef(new Map<number, HTMLElement>())
   const markerRectsRef = useRef(new Map<number, DOMRect>())
@@ -114,9 +120,28 @@ export default function OperationMapCanvas({ tarefas, selectedTaskId, projetos, 
     if (filters.status.length && !filters.status.flatMap(value => STATUS_FILTERS.find(item => item.value === value)?.statuses ?? []).includes(task.status)) return false
     return true
   }), [tarefas, filters])
+  // Quadros dinâmicos de funcionalidade (tarefa 1221): tarefas concluídas de
+  // funcionalidades 'em_andamento' saem de Concluídas e ganham quadro próprio.
+  const estacoesFunc = useMemo(() => estacoesFuncionalidades(
+    tarefas.map(task => ({ id: task.id, status: task.status, funcionalidadeId: task.funcionalidadeId, updatedAt: task.updatedAt })),
+    funcionalidades,
+  ), [tarefas, funcionalidades])
+  const mainStations = useMemo<Station[]>(() => {
+    if (!estacoesFunc.estacoes.length) return MAIN_STATIONS
+    const idxCompleted = MAIN_STATIONS.findIndex(station => station.id === "completed")
+    const dinamicas: Station[] = estacoesFunc.estacoes.map(estacao => ({ id: estacao.id, label: estacao.label, description: "aguardando deploy", statuses: estacao.statuses, tone: estacao.tone }))
+    return [...MAIN_STATIONS.slice(0, idxCompleted + 1), ...dinamicas, ...MAIN_STATIONS.slice(idxCompleted + 1)]
+  }, [estacoesFunc])
+  const estacaoInclui = (station: Station, task: FlowTask): boolean => {
+    if (!station.statuses.includes(task.status)) return false
+    const destino = estacoesFunc.tarefaParaEstacao.get(task.id)
+    if (station.id === "completed") return destino === undefined
+    if (station.id.startsWith("func-")) return destino === station.id
+    return true
+  }
   const activeFilters = filters.busca || filters.projetoId !== "" || filters.prioridade || filters.status.length > 0
   const taskStation = (task: FlowTask) => ALL_STATIONS.find(station => station.statuses.includes(task.status)) ?? EXCEPTION_STATIONS[2]
-  const byStation = (station: Station) => filtered.filter(task => station.statuses.includes(task.status)).sort((a, b) => b.id - a.id)
+  const byStation = (station: Station) => filtered.filter(task => estacaoInclui(station, task)).sort((a, b) => b.id - a.id)
   const updateFilters = (next: Partial<FiltrosMapa>) => setFilters({ ...filters, ...next })
   const toggleStatus = (value: string) => updateFilters({ status: filters.status.includes(value) ? filters.status.filter(item => item !== value) : [...filters.status, value] })
   const activityCount = new Set(motorActivities.map(activity => activity.taskId)).size
@@ -181,10 +206,10 @@ export default function OperationMapCanvas({ tarefas, selectedTaskId, projetos, 
 
   const StationNode = ({ station }: { station: Station }) => {
     const stationTasks = byStation(station)
-    const allStationTasks = tarefas.filter(task => station.statuses.includes(task.status))
+    const allStationTasks = tarefas.filter(task => estacaoInclui(station, task))
     const isExpanded = expanded.has(station.id)
     const visible = isExpanded ? stationTasks : stationTasks.slice(0, 5)
-    const Icon = ICONS[station.id]
+    const Icon = station.id.startsWith("func-") ? HourglassBottomRounded : ICONS[station.id]
     return <Paper variant="outlined" data-testid={`operation-station-${station.id}`} sx={{ minWidth: { xs: 170, md: 190 }, flex: "1 1 0", display: "flex", flexDirection: "column", p: 1.5, borderRadius: 2, borderTop: 2, borderTopColor: toneColor(station.tone), borderColor: "divider", bgcolor: "background.paper", opacity: stationTasks.length ? 1 : 0.75, transition: "border-color 180ms ease, opacity 180ms ease", '@media (prefers-reduced-motion: reduce)': { transition: "none" } }}>
       <Stack direction="row" spacing={1} alignItems="flex-start"><Box sx={{ display: "flex", alignItems: "center", pt: 0.25 }}><Icon sx={{ color: toneColor(station.tone), fontSize: 20 }} /></Box><Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="caption" component="div" fontWeight={800} textTransform="uppercase" letterSpacing=".06em" noWrap>{station.label}</Typography><Typography variant="caption" color="text.secondary" component="div" sx={{ lineHeight: 1.5, mt: 0.25 }} noWrap>{station.description}</Typography></Box><Typography variant="h6" fontWeight={800} lineHeight={1.1} sx={{ minWidth: "1.5ch", textAlign: "right" }} data-testid={`operation-count-${station.id}`}>{allStationTasks.length}</Typography></Stack>
       <Box sx={{ flex: 1, minHeight: 31, mt: 1.25, display: "flex", gap: .5, alignItems: "center", alignContent: "center", flexWrap: "wrap" }}>{visible.map(task => <Marker key={task.id} task={task} station={station} />)}{!stationTasks.length && <Typography variant="caption" color="text.disabled">vazio</Typography>}{stationTasks.length > 5 && <Button size="small" onClick={() => setExpanded(old => { const next = new Set(old); if (isExpanded) next.delete(station.id); else next.add(station.id); return next })} sx={{ minWidth: 0, p: 0, ml: "auto", color: "text.secondary", fontSize: 11 }}>+{isExpanded ? " recolher" : ` ${stationTasks.length - 5}`}</Button>}</Box>
@@ -203,7 +228,7 @@ export default function OperationMapCanvas({ tarefas, selectedTaskId, projetos, 
         <Stack direction="row" spacing={.5} flexWrap="wrap" useFlexGap>{STATUS_FILTERS.map(item => <Chip key={item.value} size="small" label={item.label} clickable color={filters.status.includes(item.value) ? "primary" : "default"} variant={filters.status.includes(item.value) ? "filled" : "outlined"} onClick={() => toggleStatus(item.value)} />)}{(["alta", "media", "baixa"] as Prioridade[]).map(level => <Chip key={level} size="small" label={`Prioridade ${level}`} clickable color={filters.prioridade === level ? "primary" : "default"} variant={filters.prioridade === level ? "filled" : "outlined"} onClick={() => updateFilters({ prioridade: filters.prioridade === level ? "" : level })} />)}</Stack>
       </Stack></Collapse>
       <Stack direction="row" justifyContent="space-between" alignItems="center"><Tabs value={view} onChange={(_, value) => setView(value)} aria-label="Visualização da operação"><Tab value="map" label="Mapa da operação" /><Tab value="list" label="Lista" /></Tabs>{activeFilters && <Button size="small" onClick={() => setFilters(EMPTY_FILTERS)}>Limpar filtros</Button>}</Stack>
-      {view === "map" ? <Stack spacing={2} sx={{ pb: .5 }}><Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{MAIN_STATIONS.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < MAIN_STATIONS.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack><Stack direction="row" spacing={1.5} alignItems="center" sx={{ flexWrap: "wrap" }}><Typography variant="overline" color="text.secondary" sx={{ letterSpacing: ".12em" }}>Exceções / intervenções</Typography><Box sx={{ height: 1, bgcolor: "divider", flex: 1, minWidth: 100 }} /></Stack><Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{EXCEPTION_STATIONS.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < EXCEPTION_STATIONS.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack></Stack> : <Stack spacing={.5}>{filtered.map(task => <Button key={task.id} onClick={() => onSelectTask(task.id)} sx={{ justifyContent: "flex-start", textTransform: "none", color: "text.primary", borderBottom: 1, borderColor: "divider", borderRadius: 0, py: .75 }}><Box sx={{ width: 9, height: 9, borderRadius: "50%", bgcolor: "primary.main", mr: 1 }} /><Typography variant="body2" noWrap sx={{ flex: 1, textAlign: "left" }}>#{task.id} {task.titulo}</Typography><Chip size="small" label={taskStation(task).label} /></Button>)}{!filtered.length && <Typography color="text.secondary" sx={{ py: 3, textAlign: "center" }}>Nenhuma tarefa corresponde aos filtros.</Typography>}</Stack>}
+      {view === "map" ? <Stack spacing={2} sx={{ pb: .5 }}><Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{mainStations.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < mainStations.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack><Stack direction="row" spacing={1.5} alignItems="center" sx={{ flexWrap: "wrap" }}><Typography variant="overline" color="text.secondary" sx={{ letterSpacing: ".12em" }}>Exceções / intervenções</Typography><Box sx={{ height: 1, bgcolor: "divider", flex: 1, minWidth: 100 }} /></Stack><Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{EXCEPTION_STATIONS.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < EXCEPTION_STATIONS.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack></Stack> : <Stack spacing={.5}>{filtered.map(task => <Button key={task.id} onClick={() => onSelectTask(task.id)} sx={{ justifyContent: "flex-start", textTransform: "none", color: "text.primary", borderBottom: 1, borderColor: "divider", borderRadius: 0, py: .75 }}><Box sx={{ width: 9, height: 9, borderRadius: "50%", bgcolor: "primary.main", mr: 1 }} /><Typography variant="body2" noWrap sx={{ flex: 1, textAlign: "left" }}>#{task.id} {task.titulo}</Typography><Chip size="small" label={taskStation(task).label} /></Button>)}{!filtered.length && <Typography color="text.secondary" sx={{ py: 3, textAlign: "center" }}>Nenhuma tarefa corresponde aos filtros.</Typography>}</Stack>}
     </Stack>
   </Paper>
 }

@@ -12,17 +12,19 @@ import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
 
 import OperationMapCanvas from "../OperationMapCanvas"
 import type { FlowTask } from "../TaskFlowMap"
+import type { TipoFuncionalidadeResumo } from "../taskFlowHelpers"
 
 function tarefa(id: number, titulo: string, status: string): FlowTask {
   return { id, titulo, status, projetoId: 1 }
 }
 
-function renderCanvas(tarefas: FlowTask[]) {
+function renderCanvas(tarefas: FlowTask[], funcionalidades?: TipoFuncionalidadeResumo[]) {
   Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1280 })
   return render(
     <BibliotecaThemeProvider>
       <OperationMapCanvas
         tarefas={tarefas}
+        funcionalidades={funcionalidades}
         selectedTaskId=""
         projetos={[{ id: 1, nome: "Projeto X" }]}
         motorActivities={[]}
@@ -77,5 +79,44 @@ describe("OperationMapCanvas — closed ≠ cancelada (caso 1029)", () => {
     expect(within(encerradas).getByTestId("operation-map-task-2001")).toBeInTheDocument()
     expect(within(encerradas).queryByTestId("operation-map-task-2002")).not.toBeInTheDocument()
     expect(within(encerradas).queryByTestId("operation-map-task-2003")).not.toBeInTheDocument()
+  })
+})
+
+// ── Tarefa 1221: quadros dinâmicos de funcionalidade no canvas do Mapa ──────
+describe("OperationMapCanvas — quadros dinâmicos de funcionalidade (tarefa 1221)", () => {
+  const funcs: TipoFuncionalidadeResumo[] = [
+    { id: 5, nome: "HelpDesk", status: "em_andamento" },
+    { id: 9, nome: "Facturamento", status: "concluida" },
+  ]
+
+  it("concluída de func em andamento migra para o quadro dinâmico com nome da func", () => {
+    renderCanvas(
+      [
+        { ...tarefa(3001, "Entrega bloco HelpDesk", "completed"), funcionalidadeId: 5 },
+        tarefa(3002, "Entrega sem func", "completed"),
+      ],
+      funcs,
+    )
+    const quadro = screen.getByTestId("operation-station-func-5")
+    expect(quadro).toHaveTextContent("HelpDesk")
+    expect(quadro).toHaveTextContent("aguardando deploy")
+    expect(within(quadro).getByTestId("operation-map-task-3001")).toBeInTheDocument()
+    expect(screen.getByTestId("operation-count-func-5")).toHaveTextContent("1")
+    const concluidas = screen.getByTestId("operation-station-completed")
+    expect(within(concluidas).queryByTestId("operation-map-task-3001")).not.toBeInTheDocument()
+    expect(within(concluidas).getByTestId("operation-map-task-3002")).toBeInTheDocument()
+  })
+
+  it("sem tarefas elegíveis (func concluída ou deployed) nenhum quadro dinâmico renderiza", () => {
+    renderCanvas(
+      [
+        { ...tarefa(3003, "Func concluída", "completed"), funcionalidadeId: 9 },
+        { ...tarefa(3004, "Já em produção", "deployed"), funcionalidadeId: 5 },
+      ],
+      funcs,
+    )
+    expect(screen.queryByTestId("operation-station-func-5")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("operation-station-func-9")).not.toBeInTheDocument()
+    expect(within(screen.getByTestId("operation-station-deployed")).getByTestId("operation-map-task-3004")).toBeInTheDocument()
   })
 })
