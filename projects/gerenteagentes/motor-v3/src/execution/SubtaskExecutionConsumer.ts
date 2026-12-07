@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { buildPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
 import { NO_CHANGES_MARKER_SENTENCE, buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
+import { DEV_UNCERTAINTY_INSTRUCTION } from '../shared/devUncertaintyInstruction.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
 import type { OperationLogEntry, OperationLogger } from '../commands/OperationLogger.js'
 import type { PrimitiveContext } from '../primitives/types.js'
@@ -838,6 +839,9 @@ export class SubtaskExecutionConsumer {
         // o protocolo — incidente 1718: o gate cobrava um marcador nunca ensinado.
         : buildNoChangesInstruction()),
       'Ao terminar e validar, inclua o marcador ::DONE:: na resposta final.',
+      // D8/T12: o bloco canônico é o mesmo da versão publicada (migration 0121)
+      // e da gramática parseada por src/review/devUncertainty.ts — fonte única.
+      DEV_UNCERTAINTY_INSTRUCTION,
     ].join('\n')
     if (description.length > 12_000) {
       return { header, context: `Descrição completa da missão:\n\n${description.substring(0, 30_000)}`, scopeEvidence: this.scopeEvidence(context) }
