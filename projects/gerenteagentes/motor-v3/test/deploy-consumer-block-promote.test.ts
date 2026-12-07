@@ -5,7 +5,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 // promote de bloco (subtarefa 4) é decidido por origem/base × primeiro pai de
 // M — cada cenário controla exatamente esses fatos.
 interface GitState {
-  fetchHead: string
   originRef: string
   localBase: string
   firstParent: string
@@ -28,10 +27,9 @@ vi.mock('node:child_process', () => {
     switch (args[0]) {
       case 'rev-parse':
         if (args.includes('--show-toplevel')) return done('/repo\n')
-        if (args.includes('FETCH_HEAD')) return done(state.fetchHead)
         if (target.endsWith('^1')) return done(state.firstParent)
         if (target === 'HEAD') return done(state.workspaceHead)
-        if (target.startsWith('origin/')) return done(state.originRef)
+        if (target.startsWith('origin/') || target.startsWith('refs/remotes/origin/')) return done(state.originRef)
         if (target === 'base-desenvolvimento') return done(state.localBase)
         return done()
       case 'merge-base':
@@ -78,8 +76,7 @@ const NEW_BASE = 'a'.repeat(40)
 
 function freshState(overrides: Partial<GitState> = {}): GitState {
   gitState = {
-    fetchHead: FIRST_PARENT,
-    originRef: '',
+    originRef: FIRST_PARENT,
     localBase: FIRST_PARENT,
     firstParent: FIRST_PARENT,
     workspaceHead: MERGE_COMMIT,
@@ -238,7 +235,7 @@ describe('DeployConsumer.startPreparedBatch — promote do bloco (mock)', () => 
   })
 
   it('base avançada entre compose e promote: sem push, pedidos a pending, dispatch reagendado (block_promote_stale_base)', async () => {
-    const state = freshState({ fetchHead: NEW_BASE, isAncestorOk: false })
+    const state = freshState({ originRef: NEW_BASE, isAncestorOk: false })
     const harness = makeHarness(makeBatch())
     const console_ = captureConsole()
     try {
@@ -280,7 +277,7 @@ describe('DeployConsumer.startPreparedBatch — promote do bloco (mock)', () => 
   })
 
   it('M já contido em origin/base (reexecução pós-crash): idempotente — 0 push, record e start seguem', async () => {
-    const state = freshState({ fetchHead: NEW_BASE, isAncestorOk: true })
+    const state = freshState({ originRef: NEW_BASE, isAncestorOk: true })
     const harness = makeHarness(makeBatch())
     const console_ = captureConsole()
     try {
@@ -312,5 +309,18 @@ describe('DeployConsumer.startPreparedBatch — promote do bloco (mock)', () => 
     } finally {
       vi.restoreAllMocks()
     }
+  })
+})
+
+describe('DeployConsumer.resolveOriginBaseCommit — imune à corrida do FETCH_HEAD (0e989d68)', () => {
+  beforeEach(() => { freshState() })
+
+  it('resolve pela ref rastreada por-branch e NUNCA lê FETCH_HEAD (global, sobrescrevível por fetch concorrente)', async () => {
+    const state = freshState({ originRef: NEW_BASE })
+    const harness = makeHarness(makeBatch())
+    const resolved = await (harness.consumer as any).resolveOriginBaseCommit('/repo', 'base-desenvolvimento', 'batch-race')
+    expect(resolved).toBe(NEW_BASE)
+    expect(state.calls.some(call => call.args.includes('FETCH_HEAD'))).toBe(false)
+    expect(state.calls.some(call => call.args.join(' ') === 'rev-parse --verify refs/remotes/origin/base-desenvolvimento')).toBe(true)
   })
 })
