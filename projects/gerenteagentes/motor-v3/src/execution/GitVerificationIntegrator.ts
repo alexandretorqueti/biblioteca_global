@@ -66,6 +66,34 @@ export class GitVerificationIntegrator {
     // `git cherry` continua sendo o atalho de idempotência quando todos os
     // patches já estão na integração.
     if (!alreadyIntegrated) {
+      // Bloqueio 3677 (subtarefa 1965, syncfix base→feat): quando a ponta
+      // entregue é um MERGE com a base registrada como ancestral, o replay por
+      // cherry-pick é estruturalmente errado — `rev-list --no-merges` descarta
+      // justamente o commit que carrega a resolução dos conflitos (a árvore
+      // mesclada só existe no merge) e a reaplicação linear dos patches
+      // laterais recria o conflito que a entrega resolveu (simulado com os
+      // commits reais de 1965: 2554707b → CONFLICT em
+      // SubtaskExecutionConsumer.ts). O caminho honesto é absorver o merge na
+      // integração (fast-forward quando possível), preservando a resolução e a
+      // linhagem dos dois lados. Fora desse predicado, o replay histórico
+      // segue intacto — erro alto, nunca silencioso.
+      const [isMergeTip, baseIsAncestorOfTip] = await Promise.all([
+        execFileAsync('git', ['rev-parse', '-q', '--verify', `${commit.trim()}^2`], { cwd: integration.path })
+          .then(() => true, () => false),
+        execFileAsync('git', ['merge-base', '--is-ancestor', context.workspaceBaseCommit, commit.trim()], { cwd: integration.path })
+          .then(() => true, () => false),
+      ])
+      if (isMergeTip && baseIsAncestorOfTip) {
+        await this.operationState.recover(integration.path)
+        try {
+          await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'merge', '--no-edit', commit.trim()], { cwd: integration.path })
+        } catch (error) {
+          await this.operationState.recover(integration.path)
+          throw new Error(`Integração não absorveu o merge entregue (${commit.trim().slice(0, 12)}): ${(error instanceof Error ? error.message : String(error)).slice(0, 2_000)}`)
+        }
+        const { stdout: mergedHead } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: integration.path })
+        return { commitSha: commit.trim(), integrationCommitSha: mergedHead.trim() }
+      }
       // A faixa de integração parte da base registrada; se o registro estiver
       // corrompido (reuso de worktree gravou um commit da própria entrega como
       // base — b3649), a faixa efetiva é o fork point real entre o tip da

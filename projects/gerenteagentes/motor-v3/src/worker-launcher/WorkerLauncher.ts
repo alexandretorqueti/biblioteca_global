@@ -354,7 +354,7 @@ export class WorkerLauncher {
           }
 
           const hasChanges = (verifyResult.data?.hasChanges ?? false)
-            || await hasCommittedBaselineCorrection(context)
+            || await hasCommittedDelivery(context)
 
           // Se não tem mudanças, verifica se o DEV informou explicitamente ::NO_CHANGES::
           if (!hasChanges) {
@@ -567,7 +567,7 @@ export class WorkerLauncher {
       }
     }
     const hasChanges = (verifyResult.data?.hasChanges ?? false)
-      || await hasCommittedBaselineCorrection(context)
+      || await hasCommittedDelivery(context)
 
     // DEV informou ::NO_CHANGES:: — tarefa não exigiu alterações de código
     if (!hasChanges && noChangesNeeded) {
@@ -688,7 +688,7 @@ export class WorkerLauncher {
       if (!parseResult.data?.hasDoneMarker || !parseResult.data?.noChangesNeeded) return failed('resposta sem ::NO_CHANGES::')
       const verifyResult = await verifyGit.handler(context, {})
       if (!verifyResult.success) return failed('git', { error: verifyResult.error })
-      const hasNewChanges = (verifyResult.data?.hasChanges ?? false) || await hasCommittedBaselineCorrection(context)
+      const hasNewChanges = (verifyResult.data?.hasChanges ?? false) || await hasCommittedDelivery(context)
       if (hasNewChanges) return failed('worktree passou a ter alterações após o re-brief')
       return newResponse
     } catch (error: unknown) {
@@ -935,19 +935,71 @@ function hasValidationEvidence(response: string): boolean {
 }
 
 /**
- * O Monitor de baseline trabalha diretamente na integração e pode cumprir a
- * orientação "não faça push" deixando a correção já commitada. Nesse caso o
- * verify_git não encontra diff no worktree, mas HEAD diferente do commit-base
- * continua sendo uma entrega válida e será validada pelo gate normalmente.
+ * HEAD adiantado em relação ao commit-base registrado É entrega commitada:
+ * o verify_git só olha a árvore de trabalho, então um `git merge` concluído
+ * (que termina com commit e árvore limpa) é invisível ao gate. Bloqueio 3677
+ * (subtarefa 1965, syncfix): sessões DEV comuns queimaram as três tentativas
+ * porque o programador COMPLETOU o merge pedido e o gate rotulou a entrega
+ * como "não alterou o worktree autorizado".
+ *
+ * Predicado por tipo de sessão:
+ * - `baseline_fix`: comportamento histórico — HEAD != base basta (o Monitor
+ *   trabalha direto na integração e deixa a correção commitada por design).
+ * - sessões normais: exige branch do workspace vinculada a esta subtarefa
+ *   (`-<subtaskId>-`) e que HEAD não esteja contido em nenhum ref além da
+ *   branch atual. A segunda exigência separa entrega de SYNC: a preparação do
+ *   workspace pode adiantar HEAD para o tip de outro ref (ex.: fast-forward
+ *   para o tip da linhagem antes da primeira instrução do DEV — verificado no
+ *   reflog da subtarefa 1965: FF 3ecdbf00→316413c1 às 02:13:07, merge do DEV
+ *   às 02:14:41). Esse estado é ponto de partida, não entrega; sem o filtro,
+ *   um DEV inativo passaria no gate carregando o merge de sync alheio. O
+ *   commit do programador vive apenas na branch do worktree — qualquer outro
+ *   ref contendo HEAD significa estado pré-existente.
  */
-async function hasCommittedBaselineCorrection(context: PrimitiveContext): Promise<boolean> {
-  if (context.sessionKind !== 'baseline_fix' || !context.baseCommitSha) return false
+async function hasCommittedDelivery(context: PrimitiveContext): Promise<boolean> {
+  if (!context.baseCommitSha) return false
+  if (context.sessionKind !== 'baseline_fix') {
+    const tiedToSubtask = !!context.subtaskId
+      && !!context.branchName
+      && context.branchName.includes(`-${context.subtaskId}-`)
+    if (!tiedToSubtask) return false
+  }
   try {
     const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
       cwd: context.worktreePath,
       maxBuffer: DIAGNOSTIC_LIMIT,
     })
-    return stdout.trim() !== context.baseCommitSha.trim()
+    const head = stdout.trim()
+    if (!head || head === context.baseCommitSha.trim()) return false
+    if (context.sessionKind === 'baseline_fix') return true
+    return await isCommitLocalToWorktree(context.worktreePath, head)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * true quando nenhum ref além da branch em checkout contém HEAD — ou seja, o
+ * avanço foi produzido dentro deste worktree (entrega), não importado por
+ * sync/fast-forward de outra branch. Falha de git → false: o gate continua
+ * conservador (erro alto, nunca entrega fantasma).
+ */
+async function isCommitLocalToWorktree(worktreePath: string, head: string): Promise<boolean> {
+  try {
+    const { stdout: current } = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+      cwd: worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    const currentBranch = current.trim()
+    const { stdout: refs } = await execFileAsync(
+      'git',
+      ['for-each-ref', '--contains', head, '--format=%(refname)', 'refs/heads', 'refs/remotes'],
+      { cwd: worktreePath, maxBuffer: DIAGNOSTIC_LIMIT },
+    )
+    return refs.split('\n')
+      .map(ref => ref.trim())
+      .filter(ref => ref && ref !== `refs/heads/${currentBranch}`)
+      .length === 0
   } catch {
     return false
   }
