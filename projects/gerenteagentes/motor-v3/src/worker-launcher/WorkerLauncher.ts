@@ -20,6 +20,16 @@ import { promisify } from 'node:util'
 const execFileAsync = promisify(execFile)
 
 /**
+ * Inteiro positivo a partir de env/config, com fallback (nunca 0/negativo/NaN).
+ * Equivalente local ao helper privado de `src/review/SubtaskReviewRunner.ts`
+ * (lá é module-private; o precedente de semântica é o mesmo).
+ */
+function positiveInt(raw: unknown, fallback: number): number {
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback
+}
+
+/**
  * Interface estrutural do guardrail anti-releitura vista pelo launcher.
  * `startRun` registra o run na criação da sessão; `consumeAbortSignal`
  * devolve (uma vez) o sinal de abort emitido pelo guard para a sessão.
@@ -31,6 +41,20 @@ export interface LoopGuardHooks {
 
 export interface WorkerLauncherConfig {
   maxAttempts: number // Teto de tentativas (D6: local 2, cloud 3)
+  /**
+   * Orçamento de tentativas de revisão (tarefa task-p2-1236, política
+   * `review_attempts_budget`): substitui o D1
+   * original (docs/REVISAO-ANALISTA-SUBTAREFAS.md linha 23 — "sem teto próprio
+   * de rodadas"). A reprovação de revisão passa a ter teto dedicado,
+   * persistido rodada a rodada em `motor_subtask_review_attempts` (migration
+   * 0123), em vez de consumir as tentativas de correção do DEV.
+   * Default via env `MOTOR_REVIEW_MAX_ATTEMPTS` (2). NÃO altera a semântica de
+   * `maxAttempts` (MOTOR_WORKER_MAX_ATTEMPTS) nem a de
+   * `REVIEW_DEFAULT_ATTEMPTS_PER_MODEL` (tentativas internas por modelo da
+   * cadeia de revisão). O consumo do teto (contagem, bloqueio durável
+   * `review_attempts_exhausted` e re-brief) pertence às subtarefas 2 e 3.
+   */
+  reviewMaxAttempts?: number
   timeoutMs: number // Timeout por tentativa
   /** Limite total da execução, sempre menor que o timeout do broker. */
   globalTimeoutMs: number
@@ -180,6 +204,7 @@ export class WorkerLauncher {
   constructor(config: Partial<WorkerLauncherConfig> = {}) {
     this.config = {
       maxAttempts: config.maxAttempts ?? 3,
+      reviewMaxAttempts: config.reviewMaxAttempts ?? positiveInt(process.env.MOTOR_REVIEW_MAX_ATTEMPTS, 2),
       timeoutMs: config.timeoutMs ?? 4_800_000, // 80 minutos
       globalTimeoutMs: config.globalTimeoutMs ?? Number(process.env.MOTOR_WORKER_GLOBAL_TIMEOUT_MS ?? 5_100_000), // 85 minutos
       handoffSessionOnTimeout: config.handoffSessionOnTimeout ?? false,
