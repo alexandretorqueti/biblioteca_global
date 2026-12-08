@@ -750,6 +750,105 @@ describe('WorkerLauncher', () => {
     expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
   })
 
+  // ── Re-brief corretivo único de evidência na sessão recuperada (incidente 3675, 2026-12-08) ──
+  describe('recoverCompletedTask: re-brief corretivo de evidência external_operation na sessão recuperada', () => {
+    const evidencedReply = 'O que foi feito: publiquei a URL no .env do host e re-deployei a stack\nComo verificar: printenv VITRINE_WEB_BASE_URL no container api retorna a URL https\n::DONE:: ::NO_CHANGES::'
+
+    it('DONE seco recuperado recebe exatamente 1 re-brief na mesma sessão e é aceito após a evidência', async () => {
+      mockContext.sessionId = 'sessao-recuperada-3675'
+      mocks.parseReply.handler
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: true, noChangesNeeded: false } })
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: true, noChangesNeeded: true } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: evidencedReply } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      // a resposta aceita (com rótulos) é a que segue para auditoria, não a original
+      expect(result.response).toContain('Como verificar')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      const rebriefText = String(mocks.sendMessage.handler.mock.calls[0][1].message)
+      expect(rebriefText).toContain('O que foi feito')
+      expect(rebriefText).toContain('Como verificar')
+      expect(rebriefText).toContain('reorientação corretiva única')
+      expect(mockContext.sessionId).toBe('sessao-recuperada-3675')
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    })
+
+    it('sem sessionId (sessão morta/ausente) mantém bloqueio simples, sem re-brief', async () => {
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('external_operation exige evidência estruturada')
+      expect(mocks.sendMessage.handler).not.toHaveBeenCalled()
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+      expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
+    })
+
+    it('re-brief ainda sem rótulos de evidência mantém o bloqueio original — nunca há 2º re-brief', async () => {
+      mockContext.sessionId = 'sessao-recuperada-teimosa-3675'
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Achei tudo pronto. ::DONE::' } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('external_operation exige evidência estruturada')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.waitForCompletion.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
+    })
+
+    it('re-brief com evidência mas sem ::DONE:: mantém o bloqueio', async () => {
+      mockContext.sessionId = 'sessao-recuperada-sem-marca-3675'
+      mocks.parseReply.handler
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: true } })
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: false } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({
+        success: true,
+        data: { response: 'O que foi feito: configurei o .env.\nComo verificar: printenv no container.' },
+      })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
+    })
+
+    it('envio falho na sessão inativa mantém o bloqueio sem segundo re-brief', async () => {
+      mockContext.sessionId = 'sessao-inativa-3675'
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: false, error: 'sessão não encontrada' })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('external_operation exige evidência estruturada')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+    })
+
+    it('evidência já presente na primeira resposta recuperada é aceita direto, sem re-brief', async () => {
+      mockContext.sessionId = 'sessao-recuperada-com-evidencia-3675'
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true, noChangesNeeded: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedReply, undefined, true, [], false, 'external_operation')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.sendMessage.handler).not.toHaveBeenCalled()
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+    })
+  })
+
   it('should exhaust max attempts and fail', async () => {
     mocks.createSession.handler.mockResolvedValue({ success: true })
     mocks.sendMessage.handler.mockResolvedValue({ success: true })

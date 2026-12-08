@@ -500,7 +500,10 @@ export class WorkerLauncher {
    * bloquear por "conclusão sem diff", emite exatamente um re-brief corretivo
    * na MESMA sessão, ensinando o marcador ::NO_CHANGES:: e os caminhos de
    * evidência aceitos (espelha o correctiveContext do laço principal —
-   * incidente 1718, 2026-12-03).
+   * incidente 1718, 2026-12-03). O mesmo re-brief único se aplica quando a
+   * resposta de uma external_operation chega sem os rótulos de evidência
+   * estruturada (incidente 3675, 2026-12-08): os rótulos são ensináveis, e
+   * terminava-se o run na primeira tentativa descartando trabalho já feito.
    */
   async recoverCompletedTask(
     context: PrimitiveContext,
@@ -511,7 +514,7 @@ export class WorkerLauncher {
     allowLegacyNoCodeEvidence = false,
     completionKind: string | null = null,
   ): Promise<WorkerResult> {
-    const parseResult = await parseReply.handler(context, { response })
+    let parseResult = await parseReply.handler(context, { response })
     if (!parseResult.success || !parseResult.data?.hasDoneMarker) {
       return {
         success: false,
@@ -521,12 +524,36 @@ export class WorkerLauncher {
       }
     }
     if (completionKind === 'external_operation' && !hasExternalOperationEvidence(response)) {
-      return {
-        success: false,
-        error: 'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.',
-        attempts: 1,
-        ...(context.model ? { model: context.model } : {}),
+      // Incidente 3675 (2026-12-08): o laço principal re-briefa e tenta de novo quando a
+      // evidência estruturada falta (correctiveContext); o caminho de recuperação era de
+      // tentativa única e bloqueava sem jamais reorientar o DEV — colisão sistêmica quando
+      // a própria subtarefa re-deploya a stack e reinicia o Motor no meio do run. Espelha
+      // o re-brief corretivo único do ::NO_CHANGES:: (incidente 1718, 2026-12-03).
+      const evidenceError = 'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.'
+      const rebriefedResponse = context.sessionId
+        ? await this.rebriefRecoveredSessionForExternalEvidence(context)
+        : null
+      if (!rebriefedResponse) {
+        return {
+          success: false,
+          error: evidenceError,
+          attempts: 1,
+          ...(context.model ? { model: context.model } : {}),
+        }
       }
+      const reparsed = await parseReply.handler(context, { response: rebriefedResponse })
+      if (!reparsed.success || !reparsed.data?.hasDoneMarker) {
+        context.logger?.warn('Sessão recuperada respondeu ao re-brief de evidência sem ::DONE::', { sessionId: context.sessionId })
+        return {
+          success: false,
+          error: reparsed.error ?? evidenceError,
+          attempts: 1,
+          ...(context.model ? { model: context.model } : {}),
+        }
+      }
+      context.logger?.info('Sessão recuperada acresceu evidência estruturada após re-brief corretivo', { sessionId: context.sessionId, attempts: 1 })
+      response = rebriefedResponse
+      parseResult = reparsed
     }
     const noChangesNeeded = parseResult.data?.noChangesNeeded ?? false
 
@@ -663,6 +690,46 @@ export class WorkerLauncher {
       if (!verifyResult.success) return failed('git', { error: verifyResult.error })
       const hasNewChanges = (verifyResult.data?.hasChanges ?? false) || await hasCommittedBaselineCorrection(context)
       if (hasNewChanges) return failed('worktree passou a ter alterações após o re-brief')
+      return newResponse
+    } catch (error: unknown) {
+      return failed('exceção', { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /**
+   * Re-brief corretivo único de evidência na sessão recuperada (incidente 3675,
+   * 2026-12-08): ensina o contrato do rotulo "O que foi feito" / "Como verificar"
+   * exatamente como o correctiveContext do laço principal faz, e aceita apenas uma
+   * resposta não vazia que passe em hasExternalOperationEvidence. Não re-executa
+   * trabalho nem cria sessão. Qualquer outro resultado (envio falho, timeout,
+   * sessão morta, resposta sem rótulos) devolve null e o chamador mantém o
+   * bloqueio original.
+   */
+  private async rebriefRecoveredSessionForExternalEvidence(
+    context: PrimitiveContext,
+  ): Promise<string | null> {
+    const failed = (motivo: string, extra?: Record<string, unknown>): null => {
+      context.logger?.warn('Re-brief de evidência external_operation não concluiu na sessão recuperada; mantendo bloqueio original', {
+        sessionId: context.sessionId,
+        motivo,
+        ...extra,
+      })
+      return null
+    }
+    try {
+      const message = [
+        'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.',
+        'Reescreva o relatório final com duas seções rotuladas e não vazias — "O que foi feito" (aceita também "What was done") e "Como verificar" ("How to verify") —, em texto puro, negrito ou cabeçalho Markdown.',
+        'Não refaça o trabalho nem altere código apenas para produzir evidência: liste os comandos e ações já executados nesta sessão e o caminho independente para conferir cada resultado. Mantenha ::DONE:: na última linha.',
+        'Esta é uma reorientação corretiva única nesta sessão.',
+      ].join('\n')
+      const sendResult = await sendMessage.handler(context, { message })
+      if (!sendResult.success) return failed('envio', { error: sendResult.error })
+      const waitResult = await waitForCompletion.handler(context, { timeoutMs: this.config.timeoutMs })
+      if (!waitResult.success) return failed('aguardar', { error: waitResult.error })
+      const newResponse = waitResult.data?.response ?? ''
+      if (!newResponse.trim()) return failed('resposta vazia')
+      if (!hasExternalOperationEvidence(newResponse)) return failed('resposta sem rótulos de evidência')
       return newResponse
     } catch (error: unknown) {
       return failed('exceção', { error: error instanceof Error ? error.message : String(error) })
