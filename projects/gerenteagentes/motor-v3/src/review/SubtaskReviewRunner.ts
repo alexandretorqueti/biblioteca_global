@@ -45,6 +45,8 @@ import {
   heartbeatReviewLease,
   registerReviewLease,
   releaseReviewLease,
+  reviewProjectCapacityDecision,
+  type ReviewProjectCapacityDecision,
 } from '../execution/ReviewExecutionLease.js'
 import { checkReviewCitations, parseReviewDiff } from './citationCheck.js'
 import {
@@ -534,6 +536,13 @@ export class SubtaskReviewRunner {
    *   release). Sem cota: espera com teto reavaliando a cadeia inteira
    *   (level-triggered); teto estourado → FAIL-OPEN com motivo durável
    *   `review_capacity_wait` — revisão nunca bloqueia entrega (preserva D2).
+   *   task-p2-1234/1982: o mesmo gate também avalia a VAGA DO PROJETO
+   *   (`motor.max_workers_per_project`): a sessão revisora conta na capacidade
+   *   do projeto (reservas ativas = subtarefas running/delivered/verifying do
+   *   projeto, excluída a revisada, + leases phase='review' vivos) — sem vaga,
+   *   a espera com teto segue o mesmo caminho e o fail-open é o motivo durável
+   *   `review_capacity_wait`. Sem flags ligadas o callback de revisão nem é
+   *   construído (`isSubtaskReviewEnabled`), logo nenhuma reserva/contagem.
    *   Sem `capacityPort` (legado/testes): paridade byte a byte com o fluxo
    *   anterior — nenhum lease, nenhum gate.
    */
@@ -595,7 +604,7 @@ export class SubtaskReviewRunner {
         // --- gate + lease por tentativa (somente com capacityPort) -----------
         let opinionResult: ReviewOpinionOutcome | null = null
         if (gateActive) {
-          const waited = await this.acquireReviewCapacity(chainPairs)
+          const waited = await this.acquireReviewCapacity(chainPairs, input)
           if (waited.kind === 'exhausted') {
             // FAIL-OPEN (D2): revisão nunca bloqueia entrega — motivo durável
             // e rodada segue sem opinião (unavailable, jamais aprovação).
@@ -784,19 +793,56 @@ export class SubtaskReviewRunner {
    * aqui a retomada periódica cobre a morte do publicador, regra de 2026-12-04);
    * teto estourado → `exhausted` (fail-open com motivo durável, nunca bloqueia).
    *
+   * task-p2-1234/1982 — vaga do projeto no MESMO loop: cada iteração reavalia
+   * primeiro `reviewProjectCapacityDecision` (reservas ativas do projeto passam
+   * a incluir os leases phase='review' vivos — spec politica-capacidade-
+   * provider.md + regra de ouro 2026-12-07: a sessão revisora conta contra
+   * `motor.max_workers_per_project` em vez de exceder a vaga). Sem vaga → mesma
+   * espera com teto (level-triggered); teto estourado → `exhausted` com scope
+   * 'project' → fail-open `review_capacity_wait`. Erro de leitura do teto NÃO é
+   * "sem vaga": fail-open D2 (a revisão segue pelo gate de provider).
+   *
    * `defer_chain`/`unresolved_provider`: nada despacha por provider — a sessão
    * roda sem lease/gate (paridade com o fluxo anterior; a cadeia ANALYST não
    * tem a semântica de bloqueio durável do DEV — revisão é fail-open por D2).
    */
   private async acquireReviewCapacity(
     chain: ProviderChainPair[],
+    input: CollectOpinionInput,
   ): Promise<
     | { kind: 'selected'; model: string; provider: string; unresolved?: boolean }
-    | { kind: 'exhausted'; provider: string | null }
+    | { kind: 'exhausted'; provider: string | null; scope?: 'provider' | 'project' }
   > {
     const deadline = this.now() + this.capacityWaitCeilingMs
     let saturatedProvider: string | null = null
+    let projectSlotLogged = false
     for (;;) {
+      // (task-p2-1234/1982) vaga do projeto ANTES da disputa de provider: sem
+      // slot, esperar cota de provider seria inútil — a reavaliação seguinte
+      // cobre tanto a liberação da vaga quanto a do provider.
+      const projectSlot = await this.reviewProjectSlot(input)
+      if (projectSlot && !projectSlot.available) {
+        if (!projectSlotLogged) {
+          projectSlotLogged = true
+          console.warn(JSON.stringify({
+            event: 'review_project_slot_wait', phase: 'review',
+            subtaskId: String(input.subtaskId), projectSlug: input.projectSlug,
+            limit: projectSlot.limit,
+            activeSubtasks: projectSlot.activeSubtasks,
+            activeReviews: projectSlot.activeReviews,
+          }))
+        }
+        if (this.now() >= deadline) {
+          console.warn(JSON.stringify({
+            event: 'review_capacity_fail_open', phase: 'review', scope: 'project',
+            reason: REVIEW_CAPACITY_WAIT_REASON,
+            subtaskId: String(input.subtaskId), projectSlug: input.projectSlug,
+          }))
+          return { kind: 'exhausted', provider: saturatedProvider, scope: 'project' }
+        }
+        await sleep(Math.min(this.capacityRetryIntervalMs, Math.max(0, deadline - this.now())))
+        continue
+      }
       const selection = await this.reviewChainSelection(chain)
       if (selection.kind === 'selected') return { kind: 'selected', model: selection.model, provider: selection.provider }
       if (selection.kind === 'provider_limit') saturatedProvider = selection.provider
@@ -814,6 +860,30 @@ export class SubtaskReviewRunner {
         return { kind: 'exhausted', provider: saturatedProvider }
       }
       await sleep(Math.min(this.capacityRetryIntervalMs, Math.max(0, deadline - this.now())))
+    }
+  }
+
+  /**
+   * task-p2-1234/1982 — leitura da vaga do projeto para a sessão revisora
+   * (helper da subtarefa 1 estendido: `reviewProjectCapacityDecision`). Falha
+   * de infraestrutura → `null` (fail-open D2: contagem indecifrável nunca
+   * bloqueia revisão nem entrega — o gate de provider segue valendo).
+   */
+  private async reviewProjectSlot(input: CollectOpinionInput): Promise<ReviewProjectCapacityDecision | null> {
+    try {
+      return await reviewProjectCapacityDecision(this.db, {
+        projectSlug: input.projectSlug,
+        subtaskId: input.subtaskId,
+      })
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'review_project_slot_gate_unavailable',
+        phase: 'review',
+        subtaskId: String(input.subtaskId),
+        projectSlug: input.projectSlug,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+      return null
     }
   }
 

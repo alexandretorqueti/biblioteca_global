@@ -105,3 +105,93 @@ export async function releaseReviewLease(db: ReviewLeaseDb, executionId: string)
     [executionId],
   )
 }
+
+// ---------------------------------------------------------------------------
+// task-p2-1234/1982 — vaga do projeto para a sessão revisora
+// (spec specs/politica-capacidade-provider.md; regra de ouro 2026-12-07: quem
+// conta a cota tem que ser quem executa).
+//
+// A revisão do analista abre uma SESSÃO a mais no projeto e, portanto, conta
+// contra `motor.max_workers_per_project` — a reserva 'review' (lease
+// phase='review' em `motor_active_executions`, mesma primitiva de reserva do
+// claim/avanço) entra na contagem de reservas ativas do projeto. Sem vaga, a
+// rodada revisora é FAIL-OPEN com motivo durável `review_capacity_wait`
+// (D2: revisão nunca bloqueia entrega). Com as flags de revisão desligadas
+// nada aqui roda: o gate do runner só existe quando o callback de revisão é
+// construído (isSubtaskReviewEnabled), logo nenhuma reserva e nenhuma
+// contagem extra.
+//
+// A contagem espelha os primitivos vigentes dos gates:
+//  - subtarefas do projeto em ('running','delivered','verifying') — mesmo
+//    domínio do gate de projeto do claim DEV
+//    (`DevelopmentExecutionRepository.reserveNext`);
+//  - leases phase='review' vivos (`expires_at > NOW()`) do projeto.
+// A própria subtarefa em revisão é EXCLUÍDA da contagem: a sessão revisora
+// ocupa a vaga da própria entrega (o DEV está pausado aguardando o veredito),
+// exatamente como o claim exclui a subtarefa que está sendo reclamada. Sem
+// essa exclusão, com o default `max_workers_per_project = 1` nenhuma revisão
+// rodaria jamais.
+// ---------------------------------------------------------------------------
+
+/** Default histórico do teto por projeto quando `motor_configuracoes` não tem a chave. */
+export const REVIEW_PROJECT_LIMIT_DEFAULT = 1
+
+export interface ReviewProjectCapacityDecision {
+  /** `true` quando há vaga para abrir a sessão revisora sem exceder o teto. */
+  available: boolean
+  /** Teto efetivo (`motor.max_workers_per_project`, clamp ≥ 1; default 1). */
+  limit: number
+  /** Subtarefas ativas do projeto (running/delivered/verifying), excluída a revisada. */
+  activeSubtasks: number
+  /** Leases phase='review' vivos do projeto, excluída a própria subtarefa. */
+  activeReviews: number
+}
+
+/**
+ * Decide se o projeto tem vaga para mais uma sessão revisora. Leitura
+ * simples (sem FOR UPDATE): a revisão é fail-open por D2 — a disputa dura de
+ * capacidade é do provider (`selectProviderChainPair`); aqui o objetivo é
+ * impedir que sessões revisoras empilhem além do teto do projeto, e a
+ * reavaliação level-triggered do gate cobre a liberação da vaga.
+ * Erro de infra NÃO é tratado como "sem vaga" — quem chama decide fail-open
+ * (a contagem indecifrável nunca bloqueia a revisão nem a entrega).
+ */
+export async function reviewProjectCapacityDecision(
+  db: ReviewLeaseDb,
+  input: { projectSlug: string; subtaskId: string | number },
+): Promise<ReviewProjectCapacityDecision> {
+  const [limitRows] = await db.query(
+    `SELECT CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite
+       FROM motor_configuracoes
+      WHERE chave = 'motor.max_workers_per_project' LIMIT 1`,
+  ) as [unknown, unknown]
+  const rawLimit = Number(rowsOf(limitRows)[0]?.limite)
+  const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : REVIEW_PROJECT_LIMIT_DEFAULT
+  const [countRows] = await db.query(
+    `SELECT
+       (SELECT COUNT(*) FROM subtarefas s
+          INNER JOIN tarefas t ON t.id = s.tarefa_id
+          INNER JOIN projetos_captados p ON p.id = t.projeto_id
+         WHERE p.slug = ? AND s.status IN ('running', 'delivered', 'verifying')
+           AND s.id <> ?) AS active_subtasks,
+       (SELECT COUNT(*) FROM motor_active_executions e
+          INNER JOIN tarefas t ON t.id = e.tarefa_id
+          INNER JOIN projetos_captados p ON p.id = t.projeto_id
+         WHERE p.slug = ? AND e.phase = 'review' AND e.expires_at > NOW()
+           AND e.subtarefa_id <> ?) AS active_reviews`,
+    [input.projectSlug, input.subtaskId, input.projectSlug, input.subtaskId],
+  ) as [unknown, unknown]
+  const row = rowsOf(countRows)[0] ?? {}
+  const activeSubtasksRaw = Number(row.active_subtasks)
+  const activeReviewsRaw = Number(row.active_reviews)
+  // NaN (fake/inesperado) conta 0 — conservador na direção da revisão (D2:
+  // nunca bloquear); a leitura do teto acima já tem default explícito.
+  const activeSubtasks = Number.isFinite(activeSubtasksRaw) && activeSubtasksRaw >= 0 ? activeSubtasksRaw : 0
+  const activeReviews = Number.isFinite(activeReviewsRaw) && activeReviewsRaw >= 0 ? activeReviewsRaw : 0
+  return {
+    available: activeSubtasks + activeReviews < limit,
+    limit,
+    activeSubtasks,
+    activeReviews,
+  }
+}
