@@ -7,7 +7,8 @@ import { insertBlockerChatAlert, insertDeduplicatedChatMessage, recommendedActio
 import type { RealtimeMutationPublisher } from '../realtime/RealtimeMutationPublisher.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
-import { providerFromModel, providerCapacityDecision } from './ProviderCapacity.js'
+import { providerFromModel, selectProviderChainPair, type ProviderChainPair } from './ProviderCapacity.js'
+import { recordProviderConfigUnresolvedBlock } from './ProviderConfigBlock.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
@@ -321,12 +322,28 @@ export class MySqlDevelopmentExecutionRepository {
         await connection.commit()
         return { kind: 'capacity_waiting', reason: 'deploy_drain' }
       }
-      const [modelRows] = await connection.query<Array<RowDataPacket & { model: string; provider: string | null }>>(
-        `SELECT model, provider FROM project_model_selection
-          WHERE project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
-            AND tipo = 'DEV' AND enabled = 1 ORDER BY ordem ASC LIMIT 1`, [task.projeto_id],
+      // Cadeia DEV completa na ordem configurada (spec politica-capacidade-
+      // provider.md): o gate não usa mais apenas o primeiro par — a seleção
+      // percorre `ordem` aplicando min(global, provider) e trocando de
+      // provider quando o atual está saturado. `in_cooldown` espelha o filtro
+      // do `getDevelopmentModelChain` usado pelo runner, para que o provider
+      // rotulado na reserva seja o do par que realmente executará.
+      const [modelRows] = await connection.query<Array<RowDataPacket & { model: string; provider: string | null; in_cooldown: number | string }>>(
+        `SELECT model, provider,
+                EXISTS (
+                  SELECT 1 FROM motor_model_cooldown cooldown
+                   WHERE cooldown.model COLLATE utf8mb4_unicode_ci = selection.model COLLATE utf8mb4_unicode_ci
+                     AND cooldown.until > NOW()
+                ) AS in_cooldown
+           FROM project_model_selection selection
+          WHERE selection.project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
+            AND selection.tipo = 'DEV' AND selection.enabled = 1 ORDER BY selection.ordem ASC`, [task.projeto_id],
       )
-      const developmentProvider = modelRows[0]?.provider || providerFromModel(modelRows[0]?.model)
+      const developmentChain: ProviderChainPair[] = modelRows.map(row => ({
+        model: String(row.model ?? ''),
+        provider: row.provider ?? null,
+        inCooldown: Number(row.in_cooldown ?? 0) > 0,
+      }))
 
       const [globalRows] = await connection.query<ActiveDevelopmentCountRow[]>(
         `SELECT COUNT(*) AS total
@@ -355,11 +372,33 @@ export class MySqlDevelopmentExecutionRepository {
         await connection.commit()
         return { kind: 'capacity_waiting', reason: 'project_limit' }
       }
-      const providerDecision = await providerCapacityDecision(connection, developmentProvider, 'development')
-      if (!providerDecision.available) {
-        await this.enqueueCapacityWait(connection, task, source, 'provider_limit', providerDecision.limitValue ?? 0, developmentProvider)
+      // Política de cadeia: global→min(global,provider)→troca de provider por
+      // `ordem`. Somente quando TODOS os pares acionáveis estão saturados a
+      // tarefa vai a espera `provider_limit`; provider não derivável com modelo
+      // habilitado presente é erro de configuração DURÁVEL (bloqueio, nunca
+      // isenção do gate — regra de ouro da spec).
+      const chainSelection = await selectProviderChainPair(connection, developmentChain, 'development')
+      const developmentProvider = chainSelection.kind === 'selected' ? chainSelection.provider : null
+      if (chainSelection.kind === 'provider_limit') {
+        await this.enqueueCapacityWait(connection, task, source, 'provider_limit', chainSelection.limitValue ?? 0, chainSelection.provider)
         await connection.commit()
         return { kind: 'capacity_waiting', reason: 'provider_limit' }
+      }
+      if (chainSelection.kind === 'unresolved_provider') {
+        console.warn(JSON.stringify({
+          event: 'provider_config_unresolved', phase: 'development',
+          taskId: String(task.external_id ?? task.id), models: chainSelection.models,
+        }))
+        await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
+          databaseTaskId: Number(task.id),
+          taskId: String(task.external_id ?? task.id),
+          phase: 'development',
+          models: chainSelection.models,
+          correlationId: source.correlationId ?? source.messageId,
+          causationId: source.messageId,
+        })
+        await connection.commit()
+        return null
       }
 
       // Cooldown integral da cadeia DEV é espera de capacidade recuperável:
@@ -445,6 +484,12 @@ export class MySqlDevelopmentExecutionRepository {
         seq: Number(subtask.seq),
         title: String(subtask.titulo ?? ''),
         scope: String(subtask.scope ?? ''),
+        // Propagação do par reservado pelo claim (spec politica-capacidade-
+        // provider.md): o runner deve COMEÇAR pelo par cuja cota foi contada;
+        // sem reserva (defer_chain/mensagens antigas) = null = comportamento
+        // histórico do runner.
+        reservedModel: chainSelection.kind === 'selected' ? chainSelection.model : null,
+        reservedProvider: chainSelection.kind === 'selected' ? chainSelection.provider : null,
       }
       const message = createQueueMessage({
         type: 'SUBTASK_EXECUTION_REQUESTED',
@@ -799,7 +844,13 @@ export class MySqlDevelopmentExecutionRepository {
 
       const reserved = await this.reserveNextSubtaskInTransaction(connection, context.databaseTaskId, context.taskId, verified)
       let next: QueueMessage
-      if (reserved) {
+      if (reserved === 'held') {
+        // Avanço retido por capacidade/provider: a subtarefa seguinte fica
+        // pending e a espera/bloco vive na MESMA transação do verified.
+        // `next` = o próprio verified (causalidade válida; nenhuma mensagem
+        // de execução é publicada).
+        next = verified
+      } else if (reserved) {
         next = reserved.message
         await this.realtime.append(connection, context.databaseTaskId, beforeStatus, {
           type: 'subtask.status.changed', subtaskId: reserved.subtaskId,
@@ -1270,26 +1321,51 @@ export class MySqlDevelopmentExecutionRepository {
     ttlMs: number
     /** Modelo conhecido da sessão no registro (task-p2-1116); NULL = desconhecido. */
     model?: string | null
+    /** Provider efetivo do par da cadeia; NULL deriva do subtask/model (regra de ouro). */
+    provider?: string | null
   }): Promise<void> {
     const ttlSeconds = Math.max(1, Math.ceil(input.ttlMs / 1000))
+    // O lease DEV sempre que possível carrega o provider do par escolhido pelo
+    // claim (verdade da reserva), não apenas o prefixo do modelo da sessão —
+    // modelos sem prefixo (ex.: `qwen4-35b-a3b` no vllm) só têm provider na
+    // coluna `subtarefas.provider` (spec politica-capacidade-provider.md).
+    const provider = input.provider ?? await this.subtaskProvider(input.subtaskId) ?? providerFromModel(input.model ?? null)
     await this.pool.query(
       `INSERT INTO motor_active_executions
-        (execution_id, tarefa_id, subtarefa_id, phase, model, started_at, heartbeat_at, expires_at)
-       VALUES (?, ?, ?, 'development', ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))
+        (execution_id, tarefa_id, subtarefa_id, phase, model, provider, started_at, heartbeat_at, expires_at)
+       VALUES (?, ?, ?, 'development', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))
        ON DUPLICATE KEY UPDATE heartbeat_at=NOW(), expires_at=VALUES(expires_at), phase='development',
-         model=COALESCE(VALUES(model), model)`,
-      [input.executionId, input.taskDatabaseId, input.subtaskId, input.model ?? null, ttlSeconds],
+         model=COALESCE(VALUES(model), model), provider=COALESCE(VALUES(provider), provider)`,
+      [input.executionId, input.taskDatabaseId, input.subtaskId, input.model ?? null, provider ?? null, ttlSeconds],
     )
   }
 
-  async heartbeatDevelopmentLease(executionId: string, ttlMs: number, model?: string | null): Promise<void> {
+  /** Provider gravado pelo claim na subtarefa (NULL quando a cadeia não resolveu). */
+  private async subtaskProvider(subtaskId: number): Promise<string | null> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { provider: string | null }>>(
+        'SELECT provider FROM subtarefas WHERE id = ? LIMIT 1', [subtaskId],
+      )
+      return String(rows[0]?.provider ?? '').trim() || null
+    } catch {
+      return null
+    }
+  }
+
+  async heartbeatDevelopmentLease(
+    executionId: string, ttlMs: number, model?: string | null, provider?: string | null,
+  ): Promise<void> {
     const ttlSeconds = Math.max(1, Math.ceil(ttlMs / 1000))
+    // Fallback do runner pode trocar de modelo no meio do attempt: quando o
+    // modelo novo tem prefixo `org/model`, o provider efetivo acompanha; sem
+    // prefixo, COALESCE preserva o provider registrado no lease.
+    const effectiveProvider = provider ?? providerFromModel(model ?? null)
     await this.pool.query(
       `UPDATE motor_active_executions
           SET heartbeat_at=NOW(), expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND),
-              model=COALESCE(?, model)
+              model=COALESCE(?, model), provider=COALESCE(?, provider)
         WHERE execution_id=? AND phase='development'`,
-      [ttlSeconds, model ?? null, executionId],
+      [ttlSeconds, model ?? null, effectiveProvider ?? null, executionId],
     )
   }
 
@@ -1598,6 +1674,11 @@ export class MySqlDevelopmentExecutionRepository {
       })
       await this.insertOutbox(connection, completed)
       const reserved = await this.reserveNextSubtaskInTransaction(connection, context.databaseTaskId, context.taskId, completed)
+      if (reserved === 'held') {
+        // Capacidade retida: commit da conclusão sem despachar a sucessora.
+        await connection.commit()
+        return completed
+      }
       if (reserved) {
         await this.realtime.append(connection, context.databaseTaskId, beforeStatus, {
           type: 'subtask.status.changed', subtaskId: context.subtaskId,
@@ -1719,7 +1800,7 @@ export class MySqlDevelopmentExecutionRepository {
 
   private async reserveNextSubtaskInTransaction(
     connection: PoolConnection, databaseTaskId: number, taskId: string, source: QueueMessage,
-  ): Promise<ReservedSubtask | null> {
+  ): Promise<ReservedSubtask | 'held' | null> {
     const [rows] = await connection.query<SubtaskRow[]>(
       `SELECT s.id, s.seq, s.titulo, s.scope FROM subtarefas s
         WHERE s.tarefa_id = ? AND s.status = 'pending'
@@ -1739,14 +1820,73 @@ export class MySqlDevelopmentExecutionRepository {
     )
     const subtask = rows[0]
     if (!subtask) return null
-    const payload = { subtaskId: Number(subtask.id), seq: Number(subtask.seq), title: String(subtask.titulo), scope: String(subtask.scope ?? '') }
+    // Gate do avanço sequencial (regressão 2026-12-07, subtarefa 1957): quando uma
+    // subtarefa verified/no-code avançava direto para a próxima pending, a cadeia de
+    // providers era ignorada — a vaga do antecessor libera o provider e a sucessora
+    // pode ocupar outro par. Sem cota, a próxima subtarefa permanece pending com
+    // wait/bloco durável registrado na MESMA transação; o wake level-triggered
+    // re-claima pelo caminho canônico (`reserveNextSubtask`), que propaga
+    // reserved→runner. `held` = "existe próxima, mas retida" (nunca é terminal).
+    const [taskGateRows] = await connection.query<Array<RowDataPacket & { id: number; external_id: string | null; projeto_id: number | null }>>(
+      `SELECT id, external_id, projeto_id FROM tarefas WHERE id = ?`, [databaseTaskId],
+    )
+    const gateTask = (Array.isArray(taskGateRows) ? taskGateRows : [])[0]
+    const [chainRows] = await connection.query<Array<RowDataPacket & { model: string; provider: string | null; in_cooldown: number | string }>>(
+      `SELECT model, provider,
+              EXISTS (
+                SELECT 1 FROM motor_model_cooldown cooldown
+                 WHERE cooldown.model COLLATE utf8mb4_unicode_ci = selection.model COLLATE utf8mb4_unicode_ci
+                   AND cooldown.until > NOW()
+              ) AS in_cooldown
+         FROM project_model_selection selection
+        WHERE selection.project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
+          AND selection.tipo = 'DEV' AND selection.enabled = 1 ORDER BY selection.ordem ASC`,
+      [gateTask?.projeto_id ?? 0],
+    )
+    const chain: ProviderChainPair[] = (Array.isArray(chainRows) ? chainRows : []).map(row => ({
+      model: String(row.model ?? ''),
+      provider: row.provider ?? null,
+      inCooldown: Number(row.in_cooldown ?? 0) > 0,
+    }))
+    const selection = await selectProviderChainPair(connection, chain, 'development')
+    if (selection.kind === 'provider_limit') {
+      if (gateTask) {
+        await this.enqueueCapacityWait(connection, gateTask as unknown as TaskRow, source, 'provider_limit', selection.limitValue ?? 0, selection.provider)
+      }
+      console.warn(JSON.stringify({ event: 'sequential_advance_capacity_held', reason: 'provider_limit', taskId, subtaskId: Number(subtask.id), provider: selection.provider }))
+      return 'held'
+    }
+    if (selection.kind === 'unresolved_provider' && gateTask) {
+      console.warn(JSON.stringify({
+        event: 'provider_config_unresolved', phase: 'development',
+        taskId: String(gateTask.external_id ?? gateTask.id), models: selection.models,
+      }))
+      await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
+        databaseTaskId: Number(gateTask.id),
+        taskId: String(gateTask.external_id ?? gateTask.id),
+        phase: 'development',
+        models: selection.models,
+        correlationId: source.correlationId ?? source.messageId,
+        causationId: source.messageId,
+      })
+      return 'held'
+    }
+    const reservedProvider = selection.kind === 'selected' ? selection.provider : null
+    const payload = {
+      subtaskId: Number(subtask.id), seq: Number(subtask.seq),
+      title: String(subtask.titulo), scope: String(subtask.scope ?? ''),
+      // Mesma propagação do claim (spec politica-capacidade-provider.md).
+      reservedModel: selection.kind === 'selected' ? selection.model : null,
+      reservedProvider,
+    }
     const message = createQueueMessage({
       type: 'SUBTASK_EXECUTION_REQUESTED', taskId,
       executionId: `exec-subtask-${taskId}-${subtask.id}-${Date.now()}`,
       correlationId: subtaskExecutionCorrelation(source, Number(subtask.id)), causationId: source.messageId, payload,
     }) as QueueMessage<typeof payload>
     const [updated] = await connection.query<ResultSetHeader>(
-      `UPDATE subtarefas SET status = 'running', updated_at = NOW(), iniciada_em = COALESCE(iniciada_em, NOW()) WHERE id = ? AND status = 'pending'`, [subtask.id],
+      `UPDATE subtarefas SET status = 'running', provider = COALESCE(?, provider), updated_at = NOW(), iniciada_em = COALESCE(iniciada_em, NOW()) WHERE id = ? AND status = 'pending'`,
+      [reservedProvider, subtask.id],
     )
     if (updated.affectedRows !== 1) return null
     await this.insertOutbox(connection, message)

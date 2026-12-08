@@ -29,6 +29,7 @@ import type { LoopAbortSignal } from './ReadLoopGuard.js'
 import { buildSubtaskReviewRunner, createReviewWiringCallback } from '../review/reviewWiring.js'
 import { isSubtaskReviewEnabled } from '../review/reviewFlags.js'
 import type { AnalystReviewCallback } from '../worker-launcher/WorkerLauncher.js'
+import { orderChainFromReserved } from './ProviderCapacity.js'
 
 /** Interface estrutural do registry de guardrail vista pelo consumidor. */
 export interface SubtaskLoopGuardRegistry {
@@ -168,7 +169,14 @@ export class SubtaskExecutionConsumer {
     // Cadeia de modelos DEV antes de qualquer preparação: cooldown integral é
     // espera de capacidade recuperável (subtarefa volta a pending, sem worktree
     // nem sessão DEV); ausência permanente de configuração segue terminal.
-    const models = await this.repository.getDevelopmentModelChain(execution.projectSlug)
+    // Propagação do par reservado pelo claim (spec politica-capacidade-
+    // provider.md): a cadeia passa a COMEÇAR no par cuja cota foi contada, e o
+    // fallback de erro em cascata mantém a ordem relativa dos demais. Mensagens
+    // sem `reservedModel` (fluxos antigos) preservam o comportamento histórico.
+    const models = orderChainFromReserved(
+      await this.repository.getDevelopmentModelChain(execution.projectSlug),
+      typeof message.payload.reservedModel === 'string' ? message.payload.reservedModel : null,
+    )
     if (models.length === 0) {
       const availability = await this.repository.getDevelopmentModelAvailability?.(execution.projectSlug)
       if (availability && availability.enabledCount > 0 && availability.availableCount === 0) {

@@ -75,6 +75,10 @@ function makePool(options: {
     if (normalizedSql.includes('INSERT INTO motor_outbox')) {
       return [{ affectedRows: 1 }]
     }
+    // Cadeia DEV com flag de cooldown (spec politica-capacidade-provider).
+    if (normalizedSql.includes('AS in_cooldown')) {
+      return [[]]
+    }
     return [{}]
   })
 

@@ -103,6 +103,36 @@ export class GerenteAgentesController {
     return this.service.vincularTarefa(projeto, taskId, { funcionalidadeId: id });
   }
 
+  /**
+   * Desvincula tarefa da funcionalidade (zera funcionalidade_id). Simétrico ao
+   * POST .../vincular (task-p2-1229). Vínculo ausente → 409
+   * `vinculo_inexistente`; tarefa/funcionalidade ausente → 404.
+   */
+  @Delete('funcionalidades/:id/tarefas/:taskId/vincular')
+  @Roles('admin', 'gerente')
+  desvincularTarefaDaFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+  ) {
+    return this.service.desvincularTarefa(projeto, id, taskId);
+  }
+
+  /**
+   * Exclui funcionalidade (task-p2-1229). Com tarefas vinculadas → 409
+   * `funcionalidade_tem_tarefas`; com ambiente de testes 'subindo'/'ativo' →
+   * 409 `ambiente_teste_ativo`; inexistente → 404; sucesso → 200
+   * { id, slug, nome, excluida: true }.
+   */
+  @Delete('funcionalidades/:id')
+  @Roles('admin', 'gerente')
+  excluirFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.excluirFuncionalidade(projeto, id);
+  }
+
   /** Obtém funcionalidade por id. Id inexistente → 404. */
   @Get('funcionalidades/:id')
   @Roles('admin', 'gerente')
