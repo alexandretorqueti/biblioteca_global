@@ -247,6 +247,7 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`analysis_started_at\` timestamp NULL DEFAULT NULL,
     \`analysis_execution_id\` varchar(200) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`provider\` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    \`reserved_model\` varchar(200) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`clarification_pending_at\` timestamp NULL DEFAULT NULL,
     \`integration_confirmed_at\` timestamp NULL DEFAULT NULL,
     \`terminal_status\` varchar(30) COLLATE utf8mb4_unicode_ci DEFAULT NULL,

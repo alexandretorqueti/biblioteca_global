@@ -51,11 +51,11 @@
  *
  * Autocontido: nenhuma dependência de contexto global além da prop `request`.
  */
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent,
   DialogContentText, DialogTitle,
-  FormControl, IconButton, NativeSelect, Stack, Switch, TextField, Tooltip,
+  FormControl, FormControlLabel, IconButton, NativeSelect, Stack, Switch, TextField, Tooltip,
   Typography,
 } from "@mui/material"
 import {
@@ -272,6 +272,32 @@ function mensagemDeErro(err: unknown): string {
 }
 
 /**
+ * task-p2-1238: limite de cards renderizados na lista padrão (as "5 primeiras"
+ * do conjunto filtrado+ordenado; a seleção via combo adiciona no máximo 1).
+ */
+const LIMITE_ITENS_VISIVEIS = 5
+
+/**
+ * Chave de ordenação cronológica (mais novo primeiro): createdAt DESC; valores
+ * null/ausentes/inválidos por último; empate por id DESC. A API devolve por id
+ * ASC — a ordenação nova é client-side (escopo da subtarefa não muda backend).
+ */
+function compararMaisNovaPrimeiro(a: Funcionalidade, b: Funcionalidade): number {
+  const tsA = a.createdAt ? Date.parse(a.createdAt) : NaN
+  const tsB = b.createdAt ? Date.parse(b.createdAt) : NaN
+  const aValido = !Number.isNaN(tsA)
+  const bValido = !Number.isNaN(tsB)
+  if (aValido && bValido && tsA !== tsB) return tsB - tsA
+  if (aValido !== bValido) return aValido ? -1 : 1
+  return b.id - a.id
+}
+
+/** Ordena cópia da lista pela regra "mais nova primeiro" (createdAt DESC, id DESC). */
+function ordenarMaisNovaPrimeiro(lista: readonly Funcionalidade[]): Funcionalidade[] {
+  return [...lista].sort(compararMaisNovaPrimeiro)
+}
+
+/**
  * task-p2-1229: traduz os 409 canônicos de exclusão/desvínculo para linguagem
  * clara. O backend envia `'<motivo> — <detalhe>'` (ex.: `funcionalidade_tem_
  * tarefas — ...`); o cliente pode envolver em `HTTP 409:` ou um corpo com
@@ -317,6 +343,12 @@ export default function FuncionalidadesPanel({
   const [funcionalidades, setFuncionalidades] = useState<Funcionalidade[] | null>(null)
   const [loading, setLoading] = useState(false)
   const [erro, setErro] = useState<string | null>(null)
+
+  // --- task-p2-1238: filtro "Exibir concluídas" + limite de 5 + combo ---
+  /** Checkbox 'Exibir concluídas' — default DESMARCADO (só 'em_andamento' visível). */
+  const [exibirConcluidas, setExibirConcluidas] = useState(false)
+  /** Seleção do combo de busca (id da funcionalidade anterior às 5 exibidas); '' = visão padrão. */
+  const [filtroSelecao, setFiltroSelecao] = useState<number | null>(null)
 
   // --- formulário de criação ---
   const [formAberto, setFormAberto] = useState(false)
@@ -460,6 +492,63 @@ export default function FuncionalidadesPanel({
   const nomeProjeto = useCallback((slug: string) => (
     projects.find(project => project.slug === slug)?.nome ?? slug
   ), [projects])
+
+  /**
+   * task-p2-1238: conjuntos derivados do filtro + ordenação. `filtradas` já vem
+   * mais nova primeiro (createdAt DESC, null/ausentes por último, id DESC no
+   * empate); `visiveis` = as até 5 primeiras; `restantes` = as anteriores às 5
+   * exibidas (o combo lista exatamente estas, já ordenadas).
+   */
+  const filtradas = useMemo(() => {
+    const lista = funcionalidades ?? []
+    const visiveis = exibirConcluidas
+      ? lista
+      : lista.filter(item => item.status === "em_andamento")
+    return ordenarMaisNovaPrimeiro(visiveis)
+  }, [funcionalidades, exibirConcluidas])
+  const visiveis = useMemo(() => filtradas.slice(0, LIMITE_ITENS_VISIVEIS), [filtradas])
+  const restantes = useMemo(() => filtradas.slice(LIMITE_ITENS_VISIVEIS), [filtradas])
+
+  /**
+   * task-p2-1238: item exibido adicional quando o combo seleciona uma opção
+   * anterior às 5; a seleção é revalidada a cada recarga do conjunto — se o
+   * item sumir ou ficar filtrado (checkbox mudou), a seleção é limpa.
+   */
+  const selecionado = useMemo(() => {
+    if (filtroSelecao === null) return null
+    const encontrado = filtradas.find(item => item.id === filtroSelecao) ?? null
+    if (!encontrado) return null
+    return encontrado
+  }, [filtradas, filtroSelecao])
+
+  // Revalidação (após recarga da lista ou troca do checkbox): seleção que não
+  // existe mais ou ficou filtrada é limpa automaticamente.
+  useEffect(() => {
+    if (filtroSelecao === null) return
+    if (!filtradas.some(item => item.id === filtroSelecao)) setFiltroSelecao(null)
+  }, [filtradas, filtroSelecao])
+
+  /** Cards renderizados: as 5 primeiras + o selecionado via combo (após as 5). */
+  const itensRenderizados = useMemo(() => {
+    if (selecionado === null) return visiveis
+    if (visiveis.some(item => item.id === selecionado.id)) return visiveis
+    return [...visiveis, selecionado]
+  }, [visiveis, selecionado])
+
+  /**
+   * task-p2-1238: o filtro escondeu tudo mas existem concluídas ocultas →
+   * mensagem específica (a lista original não está vazia).
+   */
+  const temConcluidasOcultas = useMemo(() => {
+    const lista = funcionalidades ?? []
+    return filtradas.length === 0 && lista.some(item => item.status === "concluida")
+  }, [funcionalidades, filtradas])
+
+  /** Trocar o checkbox reseta a seleção do combo (escopo do filtro muda). */
+  const alternarExibirConcluidas = useCallback(() => {
+    setFiltroSelecao(null)
+    setExibirConcluidas(prev => !prev)
+  }, [])
 
   const fecharFormulario = useCallback(() => {
     setFormAberto(false)
@@ -700,6 +789,8 @@ export default function FuncionalidadesPanel({
   if (!open) return null
 
   const vazia = !loading && erro === null && funcionalidades !== null && funcionalidades.length === 0
+  /** task-p2-1238: lista não vazia, mas o filtro esconde tudo (há concluídas ocultas). */
+  const filtroVazio = !loading && erro === null && !vazia && filtradas.length === 0 && temConcluidasOcultas
   const ocupada = emVoo !== null
 
   return (
@@ -871,9 +962,58 @@ export default function FuncionalidadesPanel({
           </Typography>
         )}
 
-        {!loading && funcionalidades !== null && funcionalidades.length > 0 && (
+        {filtroVazio && (
+          <Typography variant="body2" color="text.secondary" data-testid="funcionalidades-filtro-vazio">
+            Nenhuma funcionalidade em andamento. Marque "Exibir concluídas" para ver as concluídas.
+          </Typography>
+        )}
+
+        {/* ---- task-p2-1238: controles de filtro (checkbox 'Exibir concluídas') ---- */}
+        {!loading && erro === null && funcionalidades !== null && funcionalidades.length > 0 && (
+          <FormControlLabel
+            data-testid="funcionalidades-exibir-concluidas"
+            control={
+              <Switch
+                size="small"
+                checked={exibirConcluidas}
+                onChange={alternarExibirConcluidas}
+              />
+            }
+            label={
+              <Typography variant="body2" color="text.secondary">Exibir concluídas</Typography>
+            }
+            sx={{ mb: 1 }}
+          />
+        )}
+
+        {/* ---- task-p2-1238: combo de filtro das anteriores às 5 exibidas ---- */}
+        {!loading && erro === null && restantes.length > 0 && (
+          <FormControl size="small" fullWidth sx={{ mb: 1 }}>
+            <Typography variant="caption" color="text.secondary" sx={{ px: 0.5, pt: 0.5 }}>
+              Buscar nas anteriores às 5 exibidas
+            </Typography>
+            <NativeSelect
+              value={filtroSelecao === null ? "" : String(filtroSelecao)}
+              data-testid="funcionalidades-filtro-combo"
+              inputProps={{ "aria-label": "Funcionalidades anteriores às cinco exibidas" }}
+              onChange={event => {
+                const valor = event.target.value
+                setFiltroSelecao(valor === "" ? null : Number(valor))
+              }}
+            >
+              <option value="">Selecione…</option>
+              {restantes.map(item => (
+                <option key={item.id} value={String(item.id)}>
+                  {item.nome}
+                </option>
+              ))}
+            </NativeSelect>
+          </FormControl>
+        )}
+
+        {!loading && itensRenderizados.length > 0 && (
           <Stack spacing={1}>
-            {funcionalidades.map(funcionalidade => {
+            {itensRenderizados.map(funcionalidade => {
               const progresso = calcularProgressoBloco(tasks, funcionalidade.id)
               const tarefasDisponiveis = tasks.filter(task => task.funcionalidadeId !== funcionalidade.id)
               const vincularEmVoo = emVoo === `vincular:${funcionalidade.id}`
@@ -899,6 +1039,7 @@ export default function FuncionalidadesPanel({
                 <Box
                   key={funcionalidade.id}
                   data-testid="funcionalidade-item"
+                  data-filtrada-selecionada={selecionado !== null && selecionado.id === funcionalidade.id ? "true" : undefined}
                   sx={{
                     border: theme => `1px solid ${theme.palette.divider}`,
                     borderRadius: 1,
