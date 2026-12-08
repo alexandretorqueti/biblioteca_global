@@ -122,13 +122,15 @@ interface IBloqueioResumoBloco {
 
 /**
  * Tarefa vinculada a uma funcionalidade exposta no shape de listagem/get
- * (campo aditivo `tarefas_vinculadas`). Shape fixo — id, titulo e se está
- * pausada (`paused_at` preenchido = pausada).
+ * (campo aditivo `tarefas_vinculadas`). Shape fixo — id, titulo, se está
+ * pausada (`paused_at` preenchido = pausada) e `codigo` aditivo
+ * (= `tarefas.external_id`, null quando a tarefa não tem código externo).
  */
 interface ITarefaVinculadaResumo {
   id: number;
   titulo: string;
   pausada: boolean;
+  codigo: string | null;
 }
 
 function montarBloqueioResumoBloco(linha: Record<string, unknown>): IBloqueioResumoBloco {
@@ -5520,6 +5522,60 @@ export class GerenteAgentesService {
   }
 
   /**
+   * Exclusão física de funcionalidade (task-p2-1229): só permite apagar bloco
+   * sem tarefas vinculadas e sem ambiente de testes vivo. Ordem de checagem:
+   * inexistente → 404; ≥1 tarefa com `tarefas.funcionalidade_id = id` → 409
+   * `funcionalidade_tem_tarefas` (nada é apagado); `ambienteTesteStatus` em
+   * ('subindo','ativo') → 409 `ambiente_teste_ativo` (evita vazar compose
+   * project/portas órfãos); caso contrário DELETE físico da linha. As FKs
+   * históricas (tarefas/bloqueios/deploy_requests/deploy_batches) são
+   * ON DELETE SET NULL (migrations 0112–0114) — registros sobrevivem com
+   * funcionalidade_id NULL. Nenhuma migration nova é necessária.
+   */
+  async excluirFuncionalidade(_projeto: ProjetoResumo, id: number) {
+    const funcionalidadeId = Number(id);
+    if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
+      throw new BadRequestException('id de funcionalidade inválido');
+    }
+
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, funcionalidadeId))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    const [tarefaVinculada] = await db
+      .select({ id: tarefas.id })
+      .from(tarefas)
+      .where(eq(tarefas.funcionalidadeId, funcionalidadeId))
+      .limit(1);
+    if (tarefaVinculada) {
+      throw new ConflictException(
+        'funcionalidade_tem_tarefas — funcionalidade possui tarefas vinculadas; desvincule-as antes de excluir',
+      );
+    }
+
+    const statusAmbiente = funcionalidade.ambienteTesteStatus == null
+      ? null
+      : String(funcionalidade.ambienteTesteStatus);
+    if (statusAmbiente === 'subindo' || statusAmbiente === 'ativo') {
+      throw new ConflictException(
+        'ambiente_teste_ativo — derrube o ambiente de testes antes de excluir a funcionalidade',
+      );
+    }
+
+    await db.delete(funcionalidades).where(eq(funcionalidades.id, funcionalidadeId));
+    return {
+      id: funcionalidadeId,
+      slug: funcionalidade.slug,
+      nome: funcionalidade.nome,
+      excluida: true,
+    };
+  }
+
+  /**
    * Vincula tarefa existente a uma funcionalidade (grava tarefas.funcionalidade_id)
    * e devolve o estado atualizado da tarefa. Tarefa sem vínculo continua com NULL.
    * Tarefa ou funcionalidade inexistente → 404.
@@ -5569,6 +5625,61 @@ export class GerenteAgentesService {
         deployAutorizado: funcionalidade.deployAutorizado,
       },
     };
+  }
+
+  /**
+   * Desvincula tarefa de uma funcionalidade (zera `tarefas.funcionalidade_id`).
+   * Espelho do `vincularTarefa`: ids inválidos → 400; tarefa inexistente → 404;
+   * funcionalidade inexistente → 404; vínculo ausente
+   * (`tarefa.funcionalidadeId !== funcionalidadeId`) → 409
+   * `vinculo_inexistente`. Sucesso → UPDATE `funcionalidadeId: null` +
+   * `updatedAt` e retorno da tarefa atualizada.
+   */
+  async desvincularTarefa(
+    _projeto: ProjetoResumo,
+    funcionalidadeId: number,
+    taskId: number,
+  ) {
+    const fid = Number(funcionalidadeId);
+    if (!Number.isSafeInteger(fid) || fid <= 0) {
+      throw new BadRequestException('funcionalidadeId inválido');
+    }
+    const tid = Number(taskId);
+    if (!Number.isSafeInteger(tid) || tid <= 0) {
+      throw new BadRequestException('taskId inválido');
+    }
+
+    const db = await this.dbDoMotor();
+    const [tarefa] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.id, tid))
+      .limit(1);
+    if (!tarefa) throw new NotFoundException('Tarefa não encontrada');
+    const [funcionalidade] = await db
+      .select()
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, fid))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    if (Number(tarefa.funcionalidadeId) !== fid) {
+      throw new ConflictException(
+        'vinculo_inexistente — a tarefa não está vinculada a esta funcionalidade',
+      );
+    }
+
+    await db
+      .update(tarefas)
+      .set({ funcionalidadeId: null, updatedAt: new Date() })
+      .where(eq(tarefas.id, tid));
+
+    const [atualizada] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.id, tid))
+      .limit(1);
+    return atualizada ?? { ...tarefa, funcionalidadeId: null };
   }
 
   /**
@@ -5795,6 +5906,7 @@ export class GerenteAgentesService {
         id: tarefas.id,
         titulo: tarefas.titulo,
         pausedAt: tarefas.pausedAt,
+        externalId: tarefas.externalId,
         funcionalidadeId: tarefas.funcionalidadeId,
       })
       .from(tarefas)
@@ -5810,6 +5922,7 @@ export class GerenteAgentesService {
         id: tid,
         titulo: linha.titulo == null ? '' : String(linha.titulo),
         pausada: linha.pausedAt != null,
+        codigo: linha.externalId == null ? null : String(linha.externalId),
       });
       mapa.set(fid, lista);
     }
