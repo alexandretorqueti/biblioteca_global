@@ -34,6 +34,9 @@ import type { PoolConnection } from 'mysql2/promise'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 import { normalizeModelName } from '../shared/modelNameNormalizer.js'
 import {
+  derivePairProvider,
+  orderChainFromReserved,
+  providerFromModel,
   selectProviderChainPair,
   type ProviderChainPair,
   type ProviderChainSelection,
@@ -418,6 +421,21 @@ export interface ReviewCapacityPort {
   connection(): Promise<PoolConnection>
 }
 
+/**
+ * task-p2-1234/1980 — reordena a cadeia de pares colocando o par reservado na
+ * cabeça (`orderChainFromReserved` sobre os nomes; a ordem relativa restante é
+ * preservada como fallback de erro em cascata — mesma primitiva do DEV).
+ * Reserva já na cabeça / fora da cadeia → mesma referência (no-op).
+ */
+function orderChainPairsFromReserved(chain: ProviderChainPair[], reservedModel: string): ProviderChainPair[] {
+  const ordered = orderChainFromReserved(chain.map(pair => pair.model), reservedModel)
+  if (ordered.length === chain.length && ordered[0] === chain[0]?.model) return chain
+  const byModel = new Map(chain.map(pair => [pair.model, pair] as const))
+  return ordered
+    .map(model => byModel.get(model))
+    .filter((pair): pair is ProviderChainPair => pair != null)
+}
+
 // ---------------------------------------------------------------------------
 // Helpers de resultado mysql2 (tolerantes ao formato do fake pool de testes)
 // ---------------------------------------------------------------------------
@@ -533,7 +551,7 @@ export class SubtaskReviewRunner {
     // Sem `capacityPort` o fluxo é idêntico ao anterior: nenhum lease, nenhum
     // gate, nenhum campo novo no outcome.
     const gateActive = this.capacityPort != null
-    const chainPairs: ProviderChainPair[] = pairs.map(pair => ({
+    let chainPairs: ProviderChainPair[] = pairs.map(pair => ({
       model: pair.model,
       provider: pair.provider,
       inCooldown: false, // a query ANALYST já exclui cooldown (NOT EXISTS until > NOW())
@@ -543,6 +561,9 @@ export class SubtaskReviewRunner {
     let attemptsMade = 0
     let lastError: Error | undefined
     let lastParsed: ParsedVerdict | null = null
+    // task-p2-1234/1980: par efetivo da última sessão de revisão do gate —
+    // propagado ao outcome indisponível de cadeia esgotada (auditoria).
+    let lastReserved: { model: string; provider: string | null } | null = null
 
     for (const model of models) {
       modelsTried.push(model)
@@ -575,10 +596,24 @@ export class SubtaskReviewRunner {
           const sessionModel = waited.model !== '' ? waited.model : model
           if (sessionModel !== model && !modelsTried.includes(sessionModel)) modelsTried.push(sessionModel)
           gatedModelsRun.add(sessionModel)
+          // task-p2-1234/1980 (b): o par reservado encabeça a cadeia das
+          // seleções seguintes (ordem relativa preservada no fallback de erro
+          // em cascata — `orderChainFromReserved`, mesma primitiva do DEV).
+          if (waited.model !== '') chainPairs = orderChainPairsFromReserved(chainPairs, waited.model)
+          // task-p2-1234/1980 (a)+(c): par efetivo = selecionado pelo gate ou,
+          // na ausência de seleção, derivável do modelo da sessão (coluna
+          // `provider` do par, prefixo `org/model` e — com `restrictToModel` —
+          // o prefixo do modelo pinado). É esse par que vira lease E payload.
+          const reservedProvider = waited.provider
+            || derivePairProvider(pairs.find(pair => pair.model === sessionModel) ?? { model: sessionModel })
+            || (input.restrictToModel ? providerFromModel(input.restrictToModel) : null)
+            || null
+          const reservedPair = { model: sessionModel, provider: reservedProvider }
+          lastReserved = reservedPair
           const leaseExecutionId = `review-${input.subtaskId}-r${input.round}-a${attempt}`
           try {
-            await this.withReviewLease(leaseExecutionId, input, waited.model, waited.provider, async () => {
-              const { parsed, session } = await this.tryOpinion(input, sessionModel, attempt)
+            await this.withReviewLease(leaseExecutionId, input, reservedPair.model, reservedPair.provider, async () => {
+              const { parsed, session } = await this.tryOpinion(input, sessionModel, attempt, reservedPair)
               if (parsed.verdict === 'unavailable') {
                 // Resposta sem VEREDITO válido no contrato: tentativa perdida, não
                 // opinião. Regra de segurança do parser V1 — nunca interpretar
@@ -599,7 +634,7 @@ export class SubtaskReviewRunner {
                 session,
                 chain: fullChain,
                 reservedModel: normalizeModelName(sessionModel),
-                reservedProvider: waited.provider || null,
+                reservedProvider,
               }
             })
           } catch (error) {
@@ -649,7 +684,18 @@ export class SubtaskReviewRunner {
       }
     }
 
-    return { ...this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed), chain: fullChain }
+    const exhausted: ReviewOpinionOutcome = {
+      ...this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed),
+      chain: fullChain,
+    }
+    // task-p2-1234/1980 (a): com gate ativo, o resultado interno que chega ao
+    // wiring também carrega o par efetivo da última sessão revisora (auditoria
+    // "quem contou a cota"); fluxo legado permanece sem campos novos (paridade).
+    if (gateActive && lastReserved) {
+      exhausted.reservedModel = normalizeModelName(lastReserved.model)
+      exhausted.reservedProvider = lastReserved.provider
+    }
+    return exhausted
   }
 
   // -------------------------------------------------------------------------
@@ -760,7 +806,7 @@ export class SubtaskReviewRunner {
     executionId: string,
     input: CollectOpinionInput,
     model: string,
-    provider: string,
+    provider: string | null,
     run: () => Promise<void>,
   ): Promise<void> {
     // Sem par decidido pelo gate (defer_chain/unresolved_provider): a sessão roda
@@ -814,11 +860,19 @@ export class SubtaskReviewRunner {
     }
   }
 
-  /** Uma tentativa: sessão nova → envia o prompt → aguarda → parseia (V1). */
+  /**
+   * Uma tentativa: sessão nova → envia o prompt → aguarda → parseia (V1).
+   *
+   * task-p2-1234/1980 (a): o payload da sessão carrega `reservedModel`/
+   * `reservedProvider` — o MESMO par gravado no lease `phase='review'` (ou,
+   * sem lease, o par derivado do modelo em execução). Sem `reserved` explícito
+   * (fluxo legado), deriva do prefixo `org/model` do modelo da cadeia.
+   */
   private async tryOpinion(
     input: CollectOpinionInput,
     model: string,
     attempt: number,
+    reserved?: { model: string; provider: string | null },
   ): Promise<{ parsed: ParsedVerdict; session: ReviewConsoleSession }> {
     const session = await this.consoleApi.createSession({
       // Padrão da session key do analista (`analysis-{model}-{taskId}`), com a
@@ -826,7 +880,14 @@ export class SubtaskReviewRunner {
       key: `review-${model}-${input.subtaskId}-r${input.round}`,
       agentId: input.agentId,
       model,
-      metadata: { subtaskId: input.subtaskId, round: input.round, phase: 'review', attempt },
+      metadata: {
+        subtaskId: input.subtaskId,
+        round: input.round,
+        phase: 'review',
+        attempt,
+        reservedModel: reserved?.model ?? model,
+        reservedProvider: reserved?.provider ?? providerFromModel(model) ?? null,
+      },
     })
     await this.consoleApi.sendMessage({ session, message: input.prompt })
     const text = await this.waitForResult(session, input.subtaskId)
