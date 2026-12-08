@@ -1,3 +1,4 @@
+import CalibracaoModelosScreen, { componentId as calibracaoModelosId } from "./CalibracaoModelosScreen"
 import DashboardScreen, { componentId as dashboardId } from "./DashboardScreen"
 import IsaChatScreen, { componentId as isaChatId } from "./IsaChatScreen"
 import ModelSelectionScreen, { componentId as modelSelectionId } from "./ModelSelectionScreen"
@@ -24,5 +25,6 @@ export const customScreens = {
   [monitorSolucoesId]: MonitorSolucoesScreen,
   [planoProjetoId]: PlanoProjetoScreen,
   [relatoriosModelosId]: RelatoriosModelosScreen,
+  [calibracaoModelosId]: CalibracaoModelosScreen,
   [testHistoryId]: TestHistoryScreen,
 }
