@@ -687,3 +687,177 @@ describe('WorkerLauncher — revisão nas saídas sem diff (T7/ST2, D3)', () => 
     expect('review' in r4).toBe(false)
   })
 })
+
+// task-p2-1236 (subtarefa 4) — política configurável do teto dedicado de
+// revisão (D1 revisada): o teto vem de `reviewMaxAttempts` (config explícita)
+// ou do env `MOTOR_REVIEW_MAX_ATTEMPTS` (default 2; valor ilegível/zero cai no
+// default). Prova também que reprovações repetidas dentro do orçamento NÃO
+// consomem as tentativas de correção do DEV mesmo com `maxAttempts=1` (estorno
+// do while) e que cada reprovação emite re-brief corretivo na MESMA sessão.
+describe('WorkerLauncher — política configurável do teto de revisão (task-p2-1236, D1 revisada)', () => {
+  let mockContext: PrimitiveContext
+  let mocks: Record<string, { handler: ReturnType<typeof vi.fn> }>
+
+  // Mesmos helpers do describe principal (escopo local: as consts de lá são
+  // internas ao primeiro describe e não alcançam este bloco novo).
+  const gitOk = (status = ' M src/a.ts\n', diff = ' src/a.ts | 3 ++-\n') => ({
+    success: true,
+    data: { hasChanges: true, status, diff },
+  })
+  const doneWith = (text: string) => ({
+    success: true,
+    data: { response: `${text} ::DONE::` },
+  })
+
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    mocks = await import('../src/primitives/index.js')
+    mockContext = {
+      taskId: 'task-t7-env',
+      subtaskId: 1926,
+      executionId: 'exec-t7-env',
+      generation: 1,
+      projectSlug: 'test-project',
+      repoPath: '/tmp/repo',
+      worktreePath: '/tmp/worktree',
+      branchName: 'motor-v3/task-t7-env/sub-1926/a1',
+      agentId: 'test-agent',
+      db: {},
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    }
+    mocks.createSession.handler.mockImplementation(async (ctx: PrimitiveContext) => {
+      ctx.sessionId = 'sess-t7-env'
+      return { success: true }
+    })
+    mocks.sendMessage.handler.mockResolvedValue({ success: true })
+    mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+    mocks.verifyGit.handler.mockResolvedValue(gitOk())
+    mocks.runBuild.handler.mockResolvedValue({ success: true })
+  })
+
+  const runWith = async (launcher: WorkerLauncher, reviewCb: AnalystReviewCallback) =>
+    launcher.executeTask(
+      mockContext,
+      'Implementar X',
+      [],
+      undefined,
+      undefined,
+      false,
+      undefined,
+      false,
+      null,
+      reviewCb,
+    )
+
+  const rejection = (summary: string): AnalystReviewResult => ({ verdict: 'reprovado', summary, reasons: ['critério não atendido'] })
+
+  it('env MOTOR_REVIEW_MAX_ATTEMPTS=1: primeira reprovação já esgota o teto dedicado — falha única review_attempts_exhausted, sem re-brief terminal, tentativa do DEV intacta', async () => {
+    const previous = process.env.MOTOR_REVIEW_MAX_ATTEMPTS
+    try {
+      process.env.MOTOR_REVIEW_MAX_ATTEMPTS = '1'
+      const launcher = new WorkerLauncher({ maxAttempts: 3, timeoutMs: 1000, globalTimeoutMs: 60_000, sandboxRoot: '/tmp/sandbox' })
+      mocks.waitForCompletion.handler.mockResolvedValue(doneWith('Entrega 1'))
+      const reviewCb = vi.fn<AnalystReviewCallback>(async () => rejection('falta evidência de build'))
+
+      const result = await runWith(launcher, reviewCb)
+
+      expect(reviewCb).toHaveBeenCalledTimes(1)
+      expect(result.success).toBe(false)
+      expect(result.attempts).toBe(1)
+      expect(result.error).toContain('review_attempts_exhausted')
+      expect(result.error).toContain('1 rodada(s) de reprovação')
+      expect(result.error).toContain('reviewMaxAttempts=1')
+      expect(result.error).toContain('Veredito pendente: falta evidência de build')
+      expect(result.review).toEqual({
+        verdict: 'reprovado', rounds: 1, rejections: 1, reviewMaxAttempts: 1, blockReason: 'review_attempts_exhausted',
+      })
+      // Bloqueio único: o run encerra no esgotamento — nenhuma rodada extra, nenhum re-brief.
+      expect(mocks.waitForCompletion.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1) // só o briefing original
+    } finally {
+      if (previous === undefined) delete process.env.MOTOR_REVIEW_MAX_ATTEMPTS
+      else process.env.MOTOR_REVIEW_MAX_ATTEMPTS = previous
+    }
+  })
+
+  it('config explícita reviewMaxAttempts tem precedência sobre o env (env=1, config=2): esgota só na 2ª reprovação, com re-brief na 1ª', async () => {
+    const previous = process.env.MOTOR_REVIEW_MAX_ATTEMPTS
+    try {
+      process.env.MOTOR_REVIEW_MAX_ATTEMPTS = '1'
+      const launcher = new WorkerLauncher({
+        maxAttempts: 3, reviewMaxAttempts: 2, timeoutMs: 1000, globalTimeoutMs: 60_000, sandboxRoot: '/tmp/sandbox',
+      })
+      mocks.waitForCompletion.handler
+        .mockResolvedValueOnce(doneWith('Entrega 1'))
+        .mockResolvedValueOnce(doneWith('Entrega 2'))
+      const reviewCb = vi.fn<AnalystReviewCallback>(async () => rejection('reprovado de novo'))
+
+      const result = await runWith(launcher, reviewCb)
+
+      expect(reviewCb).toHaveBeenCalledTimes(2)
+      expect(result.success).toBe(false)
+      expect(result.review).toMatchObject({ rejections: 2, reviewMaxAttempts: 2, blockReason: 'review_attempts_exhausted' })
+      // 1ª reprovação dentro do orçamento emitiu re-brief corretivo (calls: briefing, re-brief, CORREÇÃO OBRIGATÓRIA).
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(3)
+      expect(String(mocks.sendMessage.handler.mock.calls[1][1].message)).toContain('REPROVADA')
+    } finally {
+      if (previous === undefined) delete process.env.MOTOR_REVIEW_MAX_ATTEMPTS
+      else process.env.MOTOR_REVIEW_MAX_ATTEMPTS = previous
+    }
+  })
+
+  it('env ilegível ("0") cai no default 2: esgota apenas na 2ª reprovação com reviewMaxAttempts=2', async () => {
+    const previous = process.env.MOTOR_REVIEW_MAX_ATTEMPTS
+    try {
+      process.env.MOTOR_REVIEW_MAX_ATTEMPTS = '0'
+      const launcher = new WorkerLauncher({ maxAttempts: 3, timeoutMs: 1000, globalTimeoutMs: 60_000, sandboxRoot: '/tmp/sandbox' })
+      mocks.waitForCompletion.handler
+        .mockResolvedValueOnce(doneWith('Entrega 1'))
+        .mockResolvedValueOnce(doneWith('Entrega 2'))
+      const reviewCb = vi.fn<AnalystReviewCallback>(async () => rejection('sem correção real'))
+
+      const result = await runWith(launcher, reviewCb)
+
+      expect(reviewCb).toHaveBeenCalledTimes(2)
+      expect(result.success).toBe(false)
+      expect(result.review).toMatchObject({ rejections: 2, reviewMaxAttempts: 2, blockReason: 'review_attempts_exhausted' })
+    } finally {
+      if (previous === undefined) delete process.env.MOTOR_REVIEW_MAX_ATTEMPTS
+      else process.env.MOTOR_REVIEW_MAX_ATTEMPTS = previous
+    }
+  })
+
+  it('reprovações repetidas dentro do orçamento NÃO consomem tentativas do DEV (maxAttempts=1) e emitem re-brief a cada reprovação na mesma sessão', async () => {
+    // Teto de DEV apertado de propósito: sem o estorno da política nova,
+    // a 1ª reprovação encerraria o run por esgotamento genérico.
+    const launcher = new WorkerLauncher({
+      maxAttempts: 1, reviewMaxAttempts: 3, timeoutMs: 1000, globalTimeoutMs: 60_000, sandboxRoot: '/tmp/sandbox',
+    })
+    mocks.waitForCompletion.handler
+      .mockResolvedValueOnce(doneWith('Entrega 1'))
+      .mockResolvedValueOnce(doneWith('Entrega 2'))
+      .mockResolvedValueOnce(doneWith('Entrega 3'))
+    // Alterna motivos p/ o fingerprint do re-brief não importar aqui.
+    const reviewCb = vi.fn<AnalystReviewCallback>()
+      .mockResolvedValueOnce(rejection('ponto A pendente'))
+      .mockResolvedValueOnce(rejection('ponto B pendente'))
+      .mockResolvedValueOnce({ verdict: 'aprovado' })
+
+    const result = await runWith(launcher, reviewCb)
+
+    expect(result.success).toBe(true)
+    expect(result.attempts).toBe(1)
+    expect(result.review).toEqual({ verdict: 'aprovado', rounds: 3, rejections: 2 })
+    // MESMA sessão em todo o re-work: nenhuma recriação de sessão.
+    expect(mocks.createSession.handler).toHaveBeenCalledTimes(1)
+    // Sequência: briefing, re-brief 1, CORREÇÃO OBRIGATÓRIA 2, re-brief 2, CORREÇÃO OBRIGATÓRIA 3.
+    expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(5)
+    const sent = mocks.sendMessage.handler.mock.calls.map((call: unknown[]) => String((call[1] as { message: string }).message))
+    expect(sent[1]).toContain('REPROVADA')
+    expect(sent[1]).toContain('ponto A pendente')
+    expect(sent[3]).toContain('REPROVADA')
+    expect(sent[3]).toContain('ponto B pendente')
+    expect(sent[2]).toContain('CORREÇÃO OBRIGATÓRIA')
+    expect(sent[4]).toContain('CORREÇÃO OBRIGATÓRIA')
+  })
+})
