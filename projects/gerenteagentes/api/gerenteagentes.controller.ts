@@ -725,6 +725,18 @@ export class GerenteAgentesController {
     return this.service.listarCalibracaoModelos(projeto);
   }
 
+  /**
+   * Relatório Calibração da Revisão (task-p2-1237): agregados por
+   * funcionalidade de `motor_subtask_reviews` (rodadas, taxas de veredito,
+   * penalidades, score vs desfecho real, fail-opens) + histograma de rodadas
+   * por tarefa. Leitura pura; tabela vazia (pré-wiring) → `itens: []`.
+   */
+  @Get('relatorios/calibracao-revisao')
+  @Roles('admin', 'gerente', 'operador')
+  listarCalibracaoRevisao(@CurrentProject() projeto: ProjetoResumo) {
+    return this.service.listarCalibracaoRevisao(projeto);
+  }
+
   // ============================================================================
   // AGENTES (sincronização com OpenClaw)
   // ============================================================================
