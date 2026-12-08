@@ -141,13 +141,27 @@ describe('migration 0121 publica NOVA versão administrável (padrão 0077, nunc
     expect(migrationSql).toContain('revisão')
   })
 
-  it('journal registra idx 122 / tag 0121_dev_uncertainty_prompt com when > último aplicado', () => {
+  it('journal registra idx 122 / tag 0121_dev_uncertainty_prompt com when > anterior', () => {
+    // Resolve pela tag: novas migrations posteriores (ex.: 0122_analysis_reserved_model)
+    // podem entrar depois na mesma base — o invariante é o registro correto da 0121,
+    // não a posição no fim do array.
     const last = journal.entries[journal.entries.length - 1]
-    expect(last.idx).toBe(122)
-    expect(last.tag).toBe('0121_dev_uncertainty_prompt')
-    expect(last.when).toBeGreaterThan(1796646486356)
-    // Ordem estrita preservada (lição do incidente 0119: drizzle só aplica when > último).
-    const prev = journal.entries[journal.entries.length - 2]
-    expect(last.when).toBeGreaterThan(prev.when)
+    const entry0121 = journal.entries.find((e) => e.tag === '0121_dev_uncertainty_prompt')
+    expect(entry0121).toBeDefined()
+    expect(entry0121!.idx).toBe(122)
+    expect(entry0121!.when).toBeGreaterThan(1796646486356)
+    // Ordem estrita preservada (lição do incidente 0119: drizzle só aplica when > último):
+    // a 0121 vem sempre depois da entrada anterior no journal.
+    const index0121 = journal.entries.indexOf(entry0121!)
+    const prev = journal.entries[index0121 - 1]
+    expect(entry0121!.when).toBeGreaterThan(prev.when)
+    // Entradas posteriores à 0121 (se existirem) também respeitam ordem estrita de when.
+    for (let i = index0121 + 1; i < journal.entries.length; i++) {
+      expect(journal.entries[i].when).toBeGreaterThan(journal.entries[i - 1].when)
+    }
+    // Sanity: o último idx é >= 122 e as tags são distintas (sem colisão de idx).
+    expect(last.idx).toBeGreaterThanOrEqual(122)
+    const tags = journal.entries.map((e) => e.tag)
+    expect(new Set(tags).size).toBe(tags.length)
   })
 })
