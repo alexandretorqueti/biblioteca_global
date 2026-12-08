@@ -1346,3 +1346,143 @@ describe("FuncionalidadesPanel — filtro Exibir concluídas + limite 5 + combo 
     void recarregar
   })
 })
+
+// ============================================================================
+// task-p2-1238 (subtarefa 2) — casos DEDICADOS por critério de aceite do novo
+// filtro do painel de funcionalidades. Mapeamento dos 10 cenários do escopo:
+//  (1) default esconde concluídas ............ (jj) [+ (b), (dd)]
+//  (2) checkbox marcado exibe concluídas ..... (jj) [+ (b)]
+//  (3) ordenação mais nova primeiro, com createdAt distintos e ausente/null
+//      (fallback id DESC) .................... (kk) distintos + (ll) null/ausente [+ (dd)]
+//  (4) limite de 5 com 7+ itens .............. (mm) 8 itens [+ (dd) 7 itens]
+//  (5) combo lista só as anteriores às 5 e a seleção exibe o item (mm) [+ (dd), (ee)]
+//  (6) limpar a seleção retorna à visão padrão ..... (ee)
+//  (7) trocar o checkbox reseta a seleção .......... (gg) liga + (oo) desliga
+//  (8) combo oculto com ≤5 itens ............. (ff) exatamente 5 + (nn) três itens
+//  (9) mensagem específica quando o filtro esconde tudo .... (hh)
+// (10) seleção revalidada após carregar() .... (ii)
+// ============================================================================
+
+describe("FuncionalidadesPanel — task-p2-1238 subtarefa 2: critérios de aceite dedicados", () => {
+  it("(jj) default esconde concluídas mesmo quando são as mais novas; marcar o checkbox as exibe na ordem cronológica", async () => {
+    const itens = [
+      funcionalidadeFactory({ id: 11, slug: "and-11", nome: "And 11", status: "em_andamento", createdAt: "2026-12-01T12:00:00Z" }),
+      funcionalidadeFactory({ id: 12, slug: "and-12", nome: "And 12", status: "em_andamento", createdAt: "2026-12-02T12:00:00Z" }),
+      // As concluídas são as MAIS NOVAS do conjunto — mesmo assim ficam ocultas
+      // por default (o filtro de status precede a ordenação).
+      funcionalidadeFactory({ id: 21, slug: "conc-21", nome: "Conc 21", status: "concluida", createdAt: "2026-12-03T12:00:00Z" }),
+      funcionalidadeFactory({ id: 22, slug: "conc-22", nome: "Conc 22", status: "concluida", createdAt: "2026-12-04T12:00:00Z" }),
+    ]
+    renderPanel({ request: mockRequest(async () => itens) })
+
+    // (1) Default: checkbox desmarcado e nenhuma concluída no DOM.
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
+    expect(exibirConcluidasCheckbox()).not.toBeChecked()
+    expect(cards()).toEqual(["And 12", "And 11"])
+    expect(screen.queryByText("Conc 21")).not.toBeInTheDocument()
+    expect(screen.queryByText("Conc 22")).not.toBeInTheDocument()
+
+    // (2) Marcando o checkbox: as 4 ficam visíveis, ordenadas mais nova primeiro
+    // (createdAt DESC independe do status).
+    fireEvent.click(exibirConcluidasCheckbox())
+    await waitFor(() => expect(cards()).toHaveLength(4))
+    expect(exibirConcluidasCheckbox()).toBeChecked()
+    expect(cards()).toEqual(["Conc 22", "Conc 21", "And 12", "And 11"])
+  })
+
+  it("(kk) ordenação estrita 'mais nova primeiro' com createdAt fora de ordem na resposta da API", async () => {
+    // A API devolve por id ASC; a ordenação cronológica é client-side — as
+    // datas abaixo embaralham a ordem em relação ao id.
+    const itens = [
+      funcionalidadeFactory({ id: 201, slug: "f-201", nome: "F201", createdAt: "2026-11-20T12:00:00Z" }),
+      funcionalidadeFactory({ id: 202, slug: "f-202", nome: "F202", createdAt: "2026-11-25T12:00:00Z" }),
+      funcionalidadeFactory({ id: 203, slug: "f-203", nome: "F203", createdAt: "2026-11-21T12:00:00Z" }),
+      funcionalidadeFactory({ id: 204, slug: "f-204", nome: "F204", createdAt: "2026-11-30T12:00:00Z" }),
+      funcionalidadeFactory({ id: 205, slug: "f-205", nome: "F205", createdAt: "2026-11-15T12:00:00Z" }),
+    ]
+    renderPanel({ request: mockRequest(async () => itens) })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(cards()).toEqual(["F204", "F202", "F203", "F201", "F205"])
+  })
+
+  it("(ll) createdAt null/ausente: itens válidos primeiro (createdAt DESC) e inválidos por último com empate por id DESC", async () => {
+    const itens = [
+      funcionalidadeFactory({ id: 101, slug: "d-101", nome: "D5", createdAt: "2026-12-05T12:00:00Z" }),
+      funcionalidadeFactory({ id: 102, slug: "n-102", nome: "Nulo", createdAt: null }),
+      funcionalidadeFactory({ id: 103, slug: "d-103", nome: "D7", createdAt: "2026-12-07T12:00:00Z" }),
+      funcionalidadeFactory({ id: 104, slug: "a-104", nome: "Ausente", createdAt: undefined }),
+      funcionalidadeFactory({ id: 105, slug: "d-105", nome: "D6", createdAt: "2026-12-06T12:00:00Z" }),
+    ]
+    renderPanel({ request: mockRequest(async () => itens) })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    // Válidos: 103 (07/12) → 105 (06/12) → 101 (05/12). Inválidos (null e
+    // ausente) vão para o fim e empatam por id DESC: 104 antes de 102.
+    expect(cards()).toEqual(["D7", "D6", "D5", "Ausente", "Nulo"])
+  })
+
+  it("(mm) 8 itens em_andamento: exatamente 5 cards e o combo lista exatamente as 3 anteriores; selecionar exibe o card marcado", async () => {
+    const itens = [
+      ...setesFuncionalidades(),
+      funcionalidadeFactory({ id: 8, slug: "func-8", nome: "Func 8", createdAt: "2026-12-08T12:00:00Z" }),
+    ]
+    renderPanel({ request: mockRequest(async () => itens) })
+
+    // (4) Limite: 8 elegíveis → só as 5 mais novas como cards.
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(cards()).toEqual(["Func 8", "Func 7", "Func 6", "Func 5", "Func 4"])
+
+    // (5) Combo com EXATAMENTE as anteriores às 5 exibidas, na mesma ordem
+    // (mais nova primeiro): Func 3, Func 2, Func 1 + placeholder.
+    const opcoes = Array.from(combo().querySelectorAll("option"))
+    expect(opcoes.map(option => option.value)).toEqual(["", "3", "2", "1"])
+    expect(opcoes.map(option => option.textContent)).toEqual(["Selecione…", "Func 3", "Func 2", "Func 1"])
+
+    // Selecionar uma anterior exibe o item adicional ao final, marcado.
+    fireEvent.change(combo(), { target: { value: "1" } })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(6))
+    expect(cards()).toEqual(["Func 8", "Func 7", "Func 6", "Func 5", "Func 4", "Func 1"])
+    const ultimo = screen.getAllByTestId("funcionalidade-item").at(-1)!
+    expect(ultimo.getAttribute("data-filtrada-selecionada")).toBe("true")
+    expect(combo()).toHaveValue("1")
+  })
+
+  it("(nn) 3 itens: todos exibidos e combo permanece oculto", async () => {
+    renderPanel({ request: mockRequest(async () => setesFuncionalidades().slice(0, 3)) })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(3))
+    expect(cards()).toEqual(["Func 3", "Func 2", "Func 1"])
+    expect(screen.queryByTestId("funcionalidades-filtro-combo")).not.toBeInTheDocument()
+  })
+
+  it("(oo) com checkbox marcado, selecionar no combo e DESMARCAR o checkbox reseta a seleção (volta às 5 padrão)", async () => {
+    const itens = [
+      ...setesFuncionalidades(),
+      // Concluída mais nova do conjunto — entra no topo quando o checkbox é marcado.
+      funcionalidadeFactory({ id: 100, slug: "conc-100", nome: "Conc 100", status: "concluida", createdAt: "2026-12-09T12:00:00Z" }),
+    ]
+    renderPanel({ request: mockRequest(async () => itens) })
+
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(cards()).toEqual(["Func 7", "Func 6", "Func 5", "Func 4", "Func 3"])
+
+    fireEvent.click(exibirConcluidasCheckbox())
+    await waitFor(() => expect(cards()).toEqual(["Conc 100", "Func 7", "Func 6", "Func 5", "Func 4"]))
+
+    // Seleciona Func 2 (anterior às 5 do conjunto agora ampliado).
+    fireEvent.change(combo(), { target: { value: "2" } })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(6))
+    expect(cards().at(-1)).toBe("Func 2")
+
+    // Desmarcar o checkbox reseta a seleção MESMO com Func 2 ainda existindo e
+    // ainda estando dentro do conjunto filtrado (o reset é da troca de escopo).
+    fireEvent.click(exibirConcluidasCheckbox())
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(cards()).toEqual(["Func 7", "Func 6", "Func 5", "Func 4", "Func 3"])
+    expect(combo()).toHaveValue("")
+    expect(screen.getAllByTestId("funcionalidade-item").every(item =>
+      item.getAttribute("data-filtrada-selecionada") === null,
+    )).toBe(true)
+  })
+})
