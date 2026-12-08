@@ -44,7 +44,7 @@
               },
               {
                 "name": "utmCampaign",
-                "label": "UTM campaign",
+                "label": "Campanha UTM",
                 "type": "text",
                 "required": true,
                 "helperText": "Valor do parâmetro utm_campaign aplicado aos links"
@@ -188,7 +188,7 @@
               },
               {
                 "name": "modeloOverrides",
-                "label": "Overrides de modelo",
+                "label": "Substituições de modelo",
                 "type": "json",
                 "required": false,
                 "helperText": "JSON com substituições de modelo/prompt para este brief"
@@ -391,7 +391,7 @@
               },
               {
                 "name": "provider",
-                "label": "Provider",
+                "label": "Provedor",
                 "type": "text",
                 "required": false,
                 "helperText": "Definido pelo orquestrador",

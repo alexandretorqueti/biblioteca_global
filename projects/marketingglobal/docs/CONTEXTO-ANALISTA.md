@@ -45,3 +45,19 @@ _Nenhuma registrada._
   auditoria, dump de repositório, storage ou documento OpenAPI; `api_keys`
   guarda só `token_hash` SHA-256 + `chave_ref`. Evidência:
   `docs/evidencias/macro-marketingglobal-12-st5-bateria-aceite.md`.
+- **macro #11 — pos. 14/14 "Endurecimento operacional" subtarefa 3
+  (teste automatizado de restore, 2026-12-06)**:
+  `scripts/restore-marketingglobal.sh` restaura o backup mais recente em
+  scratch (database `<banco>_RESTORE_TEST` + stage temporário de assets —
+  nunca produção), compara contagens por tabela contra `metadados.json` e
+  sha256+bytes dos assets contra `assets-manifest-inner.txt` (novo artefato
+  do backup: sha256 por arquivo interno do pacote de assets). Teste negativo
+  `--negative` (dump corrompido em cópia — original intacto) e manifest
+  interno adulterado são detectados e sinalizados como FAIL. Encadeado no
+  ciclo diário pelo CMD do serviço `backup` (backup → restore-validação →
+  descarte do scratch), com resultado persistido em
+  `<BACKUP_DIR>/logs/restore.log` + `restore-latest.txt` (relatório com
+  timestamp). Smoke sem MySQL real: `scripts/test-restore-smoke.sh`
+  (shims mysql/mysqldump — padrão da subtarefa 2); smoke da subtarefa 2 sem
+  regressão (`TUDO_OK`). Evidência:
+  `docs/evidencias/macro-marketingglobal-14-st3-restore-teste.md`.

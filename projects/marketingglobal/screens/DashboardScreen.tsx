@@ -339,7 +339,7 @@ const DashboardScreen: CustomScreenComponent = function DashboardScreen(): React
         </Alert>
       ) : null}
 
-      <Stack spacing={2} sx={{ flexWrap: "wrap", flexDirection: { xs: "column", md: "row" } }}>
+      <Stack spacing={2} sx={{ flexDirection: { xs: "column", md: "row" }, flexWrap: { xs: "nowrap", md: "wrap" } }}>
         {/* ------------------------------------------------------------ */}
         {/* BLOCO 1 — Jobs ativos (CRUD jobs: fila | gerando)            */}
         {/* ------------------------------------------------------------ */}
@@ -428,7 +428,7 @@ const DashboardScreen: CustomScreenComponent = function DashboardScreen(): React
         </Box>
       </Stack>
 
-      <Stack spacing={2} sx={{ mt: 2, flexWrap: "wrap", flexDirection: { xs: "column", md: "row" } }}>
+      <Stack spacing={2} sx={{ mt: 2, flexDirection: { xs: "column", md: "row" }, flexWrap: { xs: "nowrap", md: "wrap" } }}>
         {/* ------------------------------------------------------------ */}
         {/* BLOCO 3 — Agenda da semana (peças agendada, somente leitura)  */}
         {/* ------------------------------------------------------------ */}
