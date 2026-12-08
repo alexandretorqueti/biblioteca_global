@@ -91,6 +91,10 @@ export interface SubtaskExecutionContext {
   completionKind: string | null
   /** Generation da subtarefa (1 = original, 2+ = ajustes incrementais). */
   generation: number
+  /** T8: ID do agente analista da tarefa (tarefas.agente_id). */
+  analystAgentId?: string | null
+  /** T8: ID numérico da tarefa no banco (databaseTaskId já existe, mas alias explícito). */
+  taskNumericId?: number
 }
 
 interface TaskRow extends RowDataPacket {
@@ -619,6 +623,7 @@ export class MySqlDevelopmentExecutionRepository {
               t.funcionalidade_id, fn.slug AS funcionalidade_slug,
               pmc.build_command, pmc.unit_test_command,
               COALESCE(NULLIF(a.openclaw_agent_id, ''), NULLIF(a.nome, ''), 'biblioteca-global', '') AS agent_id,
+              t.agente_id AS analyst_agent_id,
               s.workspace_path, s.workspace_branch, s.workspace_base_commit
          FROM tarefas t
          INNER JOIN subtarefas s ON s.tarefa_id = t.id
@@ -661,6 +666,8 @@ export class MySqlDevelopmentExecutionRepository {
       workspaceBaseCommit: row.workspace_base_commit ? String(row.workspace_base_commit) : null,
       completionKind: row.completion_kind ? String(row.completion_kind) : null,
       generation: Number(row.generation ?? 1),
+      analystAgentId: row.analyst_agent_id ? String(row.analyst_agent_id) : null,
+      taskNumericId: Number(row.database_task_id),
     }
   }
 
