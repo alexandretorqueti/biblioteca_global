@@ -122,6 +122,11 @@ services:
       PSP_WEBHOOK_SECRET: ${PSP_WEBHOOK_SECRET:-}
       PSP_API_URL: ${PSP_API_URL:-https://api.mercadopago.com}
       PSP_TIMEOUT_MS: ${PSP_TIMEOUT_MS:-10000}
+      # Back_urls do checkout MP da vitrine (tela pública de acompanhamento).
+      # O Mercado Pago exige HTTPS nas back_urls quando auto_return=approved
+      # (senão retorna invalid_auto_return) — em produção VITRINE_WEB_BASE_URL
+      # deve ser https://dominio-publico (ver .env.example).
+      VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
       VENDAS_DOCUMENTOS_DIR: ${VENDAS_DOCUMENTOS_DIR:-/data/vendas-documentos}
       VENDAS_DOCUMENTOS_MAX_BYTES: ${VENDAS_DOCUMENTOS_MAX_BYTES:-10485760}
       ANEXOS_DIR: ${ANEXOS_DIR:-/data/gestao-tarefas-anexos}

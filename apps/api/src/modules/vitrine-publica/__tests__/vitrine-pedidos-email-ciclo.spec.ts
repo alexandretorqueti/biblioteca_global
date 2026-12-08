@@ -51,7 +51,7 @@ import {
 
 type Registro = Record<string, unknown>
 
-const BASE_URL_WEB = "http://localhost:5174"
+const BASE_URL_WEB = "https://vitrine.example.test"
 const TOKEN = "a".repeat(64)
 const EMAIL = "joao@exemplo.com.br"
 
