@@ -40,6 +40,7 @@ import { ConsoleAnalystRunner } from './analysis/ConsoleAnalystRunner.js'
 import { ConsoleHttpApi } from './analysis/ConsoleHttpApi.js'
 import { ContractArtifactStore } from './analysis/ContractArtifactStore.js'
 import { ManagedAnalysisPromptResolver } from './analysis/ManagedAnalysisPromptResolver.js'
+import { createAnalystModelChainResolver } from './analysis/AnalystModelChain.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
@@ -330,21 +331,7 @@ async function start() {
       pollIntervalMs: Number(process.env.MOTOR_ANALYSIS_POLL_INTERVAL_MS || 5000),
       governedFailureHandler,
       promptResolver: new ManagedAnalysisPromptResolver(pool, contractArtifactStore),
-      modelChainResolver: async (task) => {
-        if (!task.projectSlug) return []
-        const [rows] = await pool.query<any[]>(
-          `SELECT selection.model FROM project_model_selection selection
-            WHERE selection.project_slug = ? AND selection.tipo = 'ANALYST' AND selection.enabled = 1
-              AND NOT EXISTS (
-                SELECT 1 FROM motor_model_cooldown cooldown
-                 WHERE cooldown.model COLLATE utf8mb4_unicode_ci = selection.model COLLATE utf8mb4_unicode_ci
-                   AND cooldown.until > NOW()
-              )
-            ORDER BY selection.ordem ASC`,
-          [task.projectSlug],
-        )
-        return rows.map(row => String(row.model)).filter(Boolean)
-      },
+      modelChainResolver: createAnalystModelChainResolver(pool),
       modelFailureRecorder: async (model, error) => {
         const reason = error.message.slice(0, 100)
         const [updated] = await pool.query<any>(
