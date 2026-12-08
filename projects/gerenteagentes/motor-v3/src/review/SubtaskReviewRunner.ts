@@ -30,8 +30,24 @@
 // flag em tarefa posterior (cada tarefa é deployável isoladamente).
 // ---------------------------------------------------------------------------
 
+import type { PoolConnection } from 'mysql2/promise'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 import { normalizeModelName } from '../shared/modelNameNormalizer.js'
+import {
+  derivePairProvider,
+  orderChainFromReserved,
+  providerFromModel,
+  selectProviderChainPair,
+  type ProviderChainPair,
+  type ProviderChainSelection,
+} from '../execution/ProviderCapacity.js'
+import {
+  heartbeatReviewLease,
+  registerReviewLease,
+  releaseReviewLease,
+  reviewProjectCapacityDecision,
+  type ReviewProjectCapacityDecision,
+} from '../execution/ReviewExecutionLease.js'
 import { checkReviewCitations, parseReviewDiff } from './citationCheck.js'
 import {
   REVIEW_ROUND_DEFAULT_THRESHOLD,
@@ -126,6 +142,20 @@ export interface ReviewOpinionOutcome {
   session?: ReviewConsoleSession | null
   /** Cadeia ANALYST bruta lida do banco (ordem da query; base do `chain` V6). */
   chain?: string[]
+  /**
+   * task-p2-1234/1979: motivo durável quando a coleta foi abortada por espera
+   * de capacidade de provider que estourou o teto (`'review_capacity_wait'` —
+   * fail-open: a rodada segue sem opinião, nunca bloqueia a entrega).
+   * Ausente nos demais desfechos.
+   */
+  capacityWaitReason?: string | null
+  /**
+   * task-p2-1234/1979: par modelo/provider efetivo da última sessão de revisão
+   * (seleção por `selectProviderChainPair` phase='review'); `null` quando o
+   * gate não está ativo ou a cadeia não resolveu par.
+   */
+  reservedModel?: string | null
+  reservedProvider?: string | null
 }
 
 export interface SubtaskReviewRunnerConfig {
@@ -135,6 +165,24 @@ export interface SubtaskReviewRunnerConfig {
   timeoutMs?: number
   /** Intervalo do polling de status; default 3 s. */
   pollIntervalMs?: number
+  /**
+   * task-p2-1234/1979: porta de conexão transacional do gate de capacidade de
+   * revisão (seleção de par + lease phase='review'). Ausente → gate/lease
+   * desligados (paridade byte a byte com o fluxo anterior — testes e callers
+   * legados).
+   */
+  capacityPort?: ReviewCapacityPort | null
+  /**
+   * Teto de espera por cota antes do fail-open; default
+   * `MOTOR_REVIEW_CAPACITY_WAIT_MAX_MS` (env, ms) ou 4 min (spec 3–5 min).
+   * task-p2-1234/1981 (a): teto configurável por ambiente para a espera
+   * level-triggered da revisão.
+   */
+  capacityWaitCeilingMs?: number
+  /** Intervalo de reavaliação da cadeia durante a espera; default 15 s. */
+  capacityRetryIntervalMs?: number
+  /** TTL do lease de revisão (renovado no polling); default 120 s. */
+  reviewLeaseTtlMs?: number
   /**
    * ST3: resolver da flag `MOTOR_REVIEW_SECOND_OPINION_ENABLED` (padrão dos
    * pontos H1–H5: `(key) => boolean | Promise<boolean>`; erro = desligado).
@@ -339,7 +387,7 @@ const FLAG_TRUE_VALUES: readonly string[] = ['1', 'true', 'on', 'yes', 'sim']
  * (`until > NOW()`, com COLLATE explícito para o join das tabelas) e ordem
  * crescente de `ordem`). Slug e tipo entram parametrizados.
  */
-const ANALYST_CHAIN_SQL = `SELECT selection.model FROM project_model_selection selection
+const ANALYST_CHAIN_SQL = `SELECT selection.model, selection.provider FROM project_model_selection selection
    WHERE selection.project_slug = ? AND selection.tipo = ? AND selection.enabled = 1
      AND NOT EXISTS (
        SELECT 1 FROM motor_model_cooldown cooldown
@@ -347,6 +395,61 @@ const ANALYST_CHAIN_SQL = `SELECT selection.model FROM project_model_selection s
           AND cooldown.until > NOW()
      )
    ORDER BY selection.ordem ASC`
+
+// ---------------------------------------------------------------------------
+// task-p2-1234/1979 — gate de capacidade de provider para revisões
+// (spec specs/politica-capacidade-provider.md: quem conta a cota é quem
+// executa; regra de ouro de 2026-12-07).
+// ---------------------------------------------------------------------------
+
+/** Motivo durável registrado quando o teto de espera de cota estoura (fail-open). */
+export const REVIEW_CAPACITY_WAIT_REASON = 'review_capacity_wait'
+
+/**
+ * task-p2-1234/1981 (c): motivo durável quando a cadeia ANALYST não tem provider
+ * derivável (`unresolved_provider`) e o pin também não deriva — a rodada fecha em
+ * fail-open SEM dispatch às cegas com provider NULL (espelho do bloqueio durável
+ * `provider_config_unresolved` do DEV, adaptado à semântica fail-open da revisão).
+ */
+export const REVIEW_PROVIDER_UNRESOLVED_REASON = 'review_provider_unresolved'
+
+/** Teto de espera por cota antes do fail-open (spec: ~3–5 min; default 4 min). */
+export const REVIEW_CAPACITY_WAIT_CEILING_MS = 4 * 60 * 1000
+/** Intervalo de reavaliação da cadeia durante a espera (level-triggered). */
+export const REVIEW_CAPACITY_RETRY_INTERVAL_MS = 15_000
+/** TTL do lease de revisão; renovado a cada poll do `waitForResult`. */
+export const REVIEW_LEASE_TTL_MS = 120_000
+
+/** Par model+provider da cadeia ANALYST lido do banco (query com provider). */
+export interface AnalystChainPair {
+  model: string
+  provider: string | null
+}
+
+/**
+ * Porta opcional de conexão transacional do runner — habilita a seleção de
+ * par por `selectProviderChainPair` (que consulta `motor_provider_limits`
+ * FOR UPDATE). Ausente → SEM gate de capacidade e SEM lease (paridade com o
+ * fluxo anterior): o wiring de produção injeta via `buildSubtaskReviewRunner`.
+ */
+export interface ReviewCapacityPort {
+  connection(): Promise<PoolConnection>
+}
+
+/**
+ * task-p2-1234/1980 — reordena a cadeia de pares colocando o par reservado na
+ * cabeça (`orderChainFromReserved` sobre os nomes; a ordem relativa restante é
+ * preservada como fallback de erro em cascata — mesma primitiva do DEV).
+ * Reserva já na cabeça / fora da cadeia → mesma referência (no-op).
+ */
+function orderChainPairsFromReserved(chain: ProviderChainPair[], reservedModel: string): ProviderChainPair[] {
+  const ordered = orderChainFromReserved(chain.map(pair => pair.model), reservedModel)
+  if (ordered.length === chain.length && ordered[0] === chain[0]?.model) return chain
+  const byModel = new Map(chain.map(pair => [pair.model, pair] as const))
+  return ordered
+    .map(model => byModel.get(model))
+    .filter((pair): pair is ProviderChainPair => pair != null)
+}
 
 // ---------------------------------------------------------------------------
 // Helpers de resultado mysql2 (tolerantes ao formato do fake pool de testes)
@@ -391,6 +494,10 @@ export class SubtaskReviewRunner {
   private readonly flagResolver: ((key: string) => boolean | Promise<boolean>) | null
   private readonly now: () => number
   private readonly emitEvent: ((input: ReviewEventInput) => unknown) | null
+  private readonly capacityPort: ReviewCapacityPort | null
+  private readonly capacityWaitCeilingMs: number
+  private readonly capacityRetryIntervalMs: number
+  private readonly reviewLeaseTtlMs: number
 
   constructor(consoleApi: ReviewConsoleApi, db: ReviewDb, config: SubtaskReviewRunnerConfig = {}) {
     this.consoleApi = consoleApi
@@ -402,6 +509,16 @@ export class SubtaskReviewRunner {
     this.flagResolver = config.flagResolver ?? null
     this.now = config.now ?? (() => Date.now())
     this.emitEvent = config.emitEvent ?? null
+    this.capacityPort = config.capacityPort ?? null
+    // task-p2-1234/1981 (a): teto da espera configurável por ambiente
+    // (`MOTOR_REVIEW_CAPACITY_WAIT_MAX_MS`, em ms); config explícita tem
+    // precedência; valor inválido/ausente cai no default (4 min, spec 3–5).
+    this.capacityWaitCeilingMs = positiveInt(
+      config.capacityWaitCeilingMs ?? process.env.MOTOR_REVIEW_CAPACITY_WAIT_MAX_MS,
+      REVIEW_CAPACITY_WAIT_CEILING_MS,
+    )
+    this.capacityRetryIntervalMs = positiveInt(config.capacityRetryIntervalMs, REVIEW_CAPACITY_RETRY_INTERVAL_MS)
+    this.reviewLeaseTtlMs = positiveInt(config.reviewLeaseTtlMs, REVIEW_LEASE_TTL_MS)
   }
 
   /**
@@ -413,15 +530,31 @@ export class SubtaskReviewRunner {
    * - Modelo esgotado → cooldown de 10 min (padrão start.ts) e próximo da cadeia.
    * - Cadeia vazia/esgotada ou falha de infraestrutura → `verdict:'unavailable'`
    *   explícito (nunca aprovação silenciosa — D2/gate).
+   * - task-p2-1234/1979: com `capacityPort` configurado, cada sessão passa pelo
+   *   gate de capacidade (`selectProviderChainPair` phase='review') e roda com
+   *   lease `phase='review'` em `motor_active_executions` (register/heartbeat/
+   *   release). Sem cota: espera com teto reavaliando a cadeia inteira
+   *   (level-triggered); teto estourado → FAIL-OPEN com motivo durável
+   *   `review_capacity_wait` — revisão nunca bloqueia entrega (preserva D2).
+   *   task-p2-1234/1982: o mesmo gate também avalia a VAGA DO PROJETO
+   *   (`motor.max_workers_per_project`): a sessão revisora conta na capacidade
+   *   do projeto (reservas ativas = subtarefas running/delivered/verifying do
+   *   projeto, excluída a revisada, + leases phase='review' vivos) — sem vaga,
+   *   a espera com teto segue o mesmo caminho e o fail-open é o motivo durável
+   *   `review_capacity_wait`. Sem flags ligadas o callback de revisão nem é
+   *   construído (`isSubtaskReviewEnabled`), logo nenhuma reserva/contagem.
+   *   Sem `capacityPort` (legado/testes): paridade byte a byte com o fluxo
+   *   anterior — nenhum lease, nenhum gate.
    */
   async collectOpinion(input: CollectOpinionInput): Promise<ReviewOpinionOutcome> {
-    let models: string[]
+    let pairs: AnalystChainPair[]
     try {
-      models = await this.loadAnalystChain(input.projectSlug)
+      pairs = await this.loadAnalystChain(input.projectSlug)
     } catch (error) {
       // Sem cadeia legível não há como revisar: indisponibilidade explícita.
       return this.unavailableOutcome([], 0, asError(error))
     }
+    let models: string[] = pairs.map(pair => pair.model)
     if (models.length === 0) {
       return this.unavailableOutcome([], 0, new Error('Cadeia ANALYST vazia ou integralmente em cooldown'))
     }
@@ -432,6 +565,7 @@ export class SubtaskReviewRunner {
     if (input.restrictToModel) {
       const target = normalizeModelName(input.restrictToModel)
       models = models.filter(model => normalizeModelName(model) === target)
+      pairs = pairs.filter(pair => normalizeModelName(pair.model) === target)
       if (models.length === 0) {
         return this.unavailableOutcome(
           [],
@@ -441,15 +575,123 @@ export class SubtaskReviewRunner {
       }
     }
 
+    // task-p2-1234/1979 — gate de capacidade de provider (somente com porta).
+    // Sem `capacityPort` o fluxo é idêntico ao anterior: nenhum lease, nenhum
+    // gate, nenhum campo novo no outcome.
+    const gateActive = this.capacityPort != null
+    let chainPairs: ProviderChainPair[] = pairs.map(pair => ({
+      model: pair.model,
+      provider: pair.provider,
+      inCooldown: false, // a query ANALYST já exclui cooldown (NOT EXISTS until > NOW())
+    }))
+
     const modelsTried: string[] = []
     let attemptsMade = 0
     let lastError: Error | undefined
     let lastParsed: ParsedVerdict | null = null
+    // task-p2-1234/1980: par efetivo da última sessão de revisão do gate —
+    // propagado ao outcome indisponível de cadeia esgotada (auditoria).
+    let lastReserved: { model: string; provider: string | null } | null = null
 
     for (const model of models) {
       modelsTried.push(model)
+      // Modelos efetivamente executados na tentativa (gate mode): o par
+      // selecionado pode mudar entre tentativas; o cooldown final alcança
+      // apenas quem realmente rodou e falhou.
+      const gatedModelsRun = new Set<string>()
       for (let attempt = 1; attempt <= this.attemptsPerModel; attempt++) {
         attemptsMade++
+        // --- gate + lease por tentativa (somente com capacityPort) -----------
+        let opinionResult: ReviewOpinionOutcome | null = null
+        if (gateActive) {
+          const waited = await this.acquireReviewCapacity(chainPairs, input)
+          if (waited.kind === 'exhausted') {
+            // FAIL-OPEN (D2): revisão nunca bloqueia entrega — motivo durável
+            // e rodada segue sem opinião (unavailable, jamais aprovação).
+            return {
+              ...this.unavailableOutcome(modelsTried, attemptsMade, new Error(REVIEW_CAPACITY_WAIT_REASON)),
+              chain: fullChain,
+              capacityWaitReason: REVIEW_CAPACITY_WAIT_REASON,
+              reservedModel: null,
+              reservedProvider: waited.provider ?? null,
+            }
+          }
+          // task-p2-1234/1981 (c): `unresolved_provider` sem provider derivável
+          // (nem da linha da cadeia, nem do pin `restrictToModel`) → FAIL-OPEN com
+          // motivo durável próprio: nenhuma sessão é despachada às cegas com
+          // provider NULL. Derivável (ex.: pin com prefixo org/) → paridade com a
+          // subtarefa 2: sessão roda com lease no par derivado.
+          if (waited.unresolved) {
+            const derivable = derivePairProvider(pairs.find(pair => pair.model === model) ?? { model })
+              || (input.restrictToModel ? providerFromModel(input.restrictToModel) : null)
+            if (!derivable) {
+              return {
+                ...this.unavailableOutcome(modelsTried, attemptsMade, new Error(REVIEW_PROVIDER_UNRESOLVED_REASON)),
+                chain: fullChain,
+                capacityWaitReason: REVIEW_PROVIDER_UNRESOLVED_REASON,
+                reservedModel: null,
+                reservedProvider: null,
+              }
+            }
+          }
+          // Regra de ouro (2026-12-07): quem conta a cota é quem executa — a
+          // sessão roda com o PAR EXATO decidido por `selectProviderChainPair`
+          // (lease e console usam model/provider do mesmo par). Sem par decidido
+          // (defer_chain/unresolved_provider) não há provider a reservar:
+          // paridade com o modelo da cadeia e nenhum lease (fail-open D2).
+          const sessionModel = waited.model !== '' ? waited.model : model
+          if (sessionModel !== model && !modelsTried.includes(sessionModel)) modelsTried.push(sessionModel)
+          gatedModelsRun.add(sessionModel)
+          // task-p2-1234/1980 (b): o par reservado encabeça a cadeia das
+          // seleções seguintes (ordem relativa preservada no fallback de erro
+          // em cascata — `orderChainFromReserved`, mesma primitiva do DEV).
+          if (waited.model !== '') chainPairs = orderChainPairsFromReserved(chainPairs, waited.model)
+          // task-p2-1234/1980 (a)+(c): par efetivo = selecionado pelo gate ou,
+          // na ausência de seleção, derivável do modelo da sessão (coluna
+          // `provider` do par, prefixo `org/model` e — com `restrictToModel` —
+          // o prefixo do modelo pinado). É esse par que vira lease E payload.
+          const reservedProvider = waited.provider
+            || derivePairProvider(pairs.find(pair => pair.model === sessionModel) ?? { model: sessionModel })
+            || (input.restrictToModel ? providerFromModel(input.restrictToModel) : null)
+            || null
+          const reservedPair = { model: sessionModel, provider: reservedProvider }
+          lastReserved = reservedPair
+          const leaseExecutionId = `review-${input.subtaskId}-r${input.round}-a${attempt}`
+          try {
+            await this.withReviewLease(leaseExecutionId, input, reservedPair.model, reservedPair.provider, async () => {
+              const { parsed, session } = await this.tryOpinion(input, sessionModel, attempt, reservedPair)
+              if (parsed.verdict === 'unavailable') {
+                // Resposta sem VEREDITO válido no contrato: tentativa perdida, não
+                // opinião. Regra de segurança do parser V1 — nunca interpretar
+                // ambiguidade como aprovação.
+                lastParsed = parsed
+                lastError = new Error(`Resposta do revisor (${sessionModel}) sem VEREDITO válido dentro do contrato`)
+                return
+              }
+              opinionResult = {
+                available: true,
+                verdict: parsed.verdict,
+                confidence: parsed.confidence,
+                // Coluna/identificador de modelo sempre pela forma canônica do projeto.
+                model: normalizeModelName(sessionModel),
+                parsed,
+                attemptsMade,
+                modelsTried,
+                session,
+                chain: fullChain,
+                reservedModel: normalizeModelName(sessionModel),
+                reservedProvider,
+              }
+            })
+          } catch (error) {
+            lastError = asError(error)
+          } finally {
+            await this.releaseReviewLeaseQuiet(leaseExecutionId)
+          }
+          if (opinionResult) return opinionResult
+          continue
+        }
+        // --- fluxo legado (sem capacityPort): paridade byte a byte ------------
         try {
           const { parsed, session } = await this.tryOpinion(input, model, attempt)
           if (parsed.verdict === 'unavailable') {
@@ -477,10 +719,29 @@ export class SubtaskReviewRunner {
         }
       }
       // Modelo esgotou as tentativas: cooldown 10 min (padrão start.ts:343) e segue.
-      await this.recordModelCooldown(model, lastError ?? new Error('Tentativas esgotadas'))
+      // Gate mode: o cooldown pertence aos modelos que REALMENTE rodaram nesta
+      // iteração (o par selecionado pelo gate pode ser outro da cadeia iterada).
+      if (gateActive) {
+        for (const runModel of gatedModelsRun) {
+          await this.recordModelCooldown(runModel, lastError ?? new Error('Tentativas esgotadas'))
+        }
+      } else {
+        await this.recordModelCooldown(model, lastError ?? new Error('Tentativas esgotadas'))
+      }
     }
 
-    return { ...this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed), chain: fullChain }
+    const exhausted: ReviewOpinionOutcome = {
+      ...this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed),
+      chain: fullChain,
+    }
+    // task-p2-1234/1980 (a): com gate ativo, o resultado interno que chega ao
+    // wiring também carrega o par efetivo da última sessão revisora (auditoria
+    // "quem contou a cota"); fluxo legado permanece sem campos novos (paridade).
+    if (gateActive && lastReserved) {
+      exhausted.reservedModel = normalizeModelName(lastReserved.model)
+      exhausted.reservedProvider = lastReserved.provider
+    }
+    return exhausted
   }
 
   // -------------------------------------------------------------------------
@@ -505,19 +766,230 @@ export class SubtaskReviewRunner {
     }
   }
 
-  /** Lê a cadeia ANALYST do projeto (mesma query do analista, em ordem). */
-  private async loadAnalystChain(projectSlug: string): Promise<string[]> {
+  /**
+   * Lê a cadeia ANALYST do projeto (query do analista em ordem) com o provider
+   * de cada par. task-p2-1234/1979: `SELECT selection.model, selection.provider`
+   * — o provider é o MESMO domínio de `project_model_selection` que alimenta o
+   * gate DEV (`selectProviderChainPair`); `NULL` → deriva do prefixo
+   * `org/model` dentro da seleção (regra de ouro da spec).
+   */
+  private async loadAnalystChain(projectSlug: string): Promise<AnalystChainPair[]> {
     const result = await this.db.query(ANALYST_CHAIN_SQL, [projectSlug, REVIEW_MODEL_TIPO])
     return rowsOf(result)
-      .map(row => String(row?.model ?? '').trim())
-      .filter(model => model !== '')
+      .map(row => ({
+        model: String(row?.model ?? '').trim(),
+        provider: String(row?.provider ?? '').trim() || null,
+      }))
+      .filter(pair => pair.model !== '')
   }
 
-  /** Uma tentativa: sessão nova → envia o prompt → aguarda → parseia (V1). */
+  /**
+   * task-p2-1234/1979 — seleção de par para a revisão (gate).
+   *
+   * Percorre a cadeia com `selectProviderChainPair` phase='review' (mesma
+   * primitiva do claim e do avanço sequencial): cota livre → `selected` com o
+   * par efetivo; saturado → espera com teto reavaliando a cadeia INTEIRA
+   * (level-triggered; o wake de liberação é responsabilidade do reconciliador —
+   * aqui a retomada periódica cobre a morte do publicador, regra de 2026-12-04);
+   * teto estourado → `exhausted` (fail-open com motivo durável, nunca bloqueia).
+   *
+   * task-p2-1234/1982 — vaga do projeto no MESMO loop: cada iteração reavalia
+   * primeiro `reviewProjectCapacityDecision` (reservas ativas do projeto passam
+   * a incluir os leases phase='review' vivos — spec politica-capacidade-
+   * provider.md + regra de ouro 2026-12-07: a sessão revisora conta contra
+   * `motor.max_workers_per_project` em vez de exceder a vaga). Sem vaga → mesma
+   * espera com teto (level-triggered); teto estourado → `exhausted` com scope
+   * 'project' → fail-open `review_capacity_wait`. Erro de leitura do teto NÃO é
+   * "sem vaga": fail-open D2 (a revisão segue pelo gate de provider).
+   *
+   * `defer_chain`/`unresolved_provider`: nada despacha por provider — a sessão
+   * roda sem lease/gate (paridade com o fluxo anterior; a cadeia ANALYST não
+   * tem a semântica de bloqueio durável do DEV — revisão é fail-open por D2).
+   */
+  private async acquireReviewCapacity(
+    chain: ProviderChainPair[],
+    input: CollectOpinionInput,
+  ): Promise<
+    | { kind: 'selected'; model: string; provider: string; unresolved?: boolean }
+    | { kind: 'exhausted'; provider: string | null; scope?: 'provider' | 'project' }
+  > {
+    const deadline = this.now() + this.capacityWaitCeilingMs
+    let saturatedProvider: string | null = null
+    let projectSlotLogged = false
+    for (;;) {
+      // (task-p2-1234/1982) vaga do projeto ANTES da disputa de provider: sem
+      // slot, esperar cota de provider seria inútil — a reavaliação seguinte
+      // cobre tanto a liberação da vaga quanto a do provider.
+      const projectSlot = await this.reviewProjectSlot(input)
+      if (projectSlot && !projectSlot.available) {
+        if (!projectSlotLogged) {
+          projectSlotLogged = true
+          console.warn(JSON.stringify({
+            event: 'review_project_slot_wait', phase: 'review',
+            subtaskId: String(input.subtaskId), projectSlug: input.projectSlug,
+            limit: projectSlot.limit,
+            activeSubtasks: projectSlot.activeSubtasks,
+            activeReviews: projectSlot.activeReviews,
+          }))
+        }
+        if (this.now() >= deadline) {
+          console.warn(JSON.stringify({
+            event: 'review_capacity_fail_open', phase: 'review', scope: 'project',
+            reason: REVIEW_CAPACITY_WAIT_REASON,
+            subtaskId: String(input.subtaskId), projectSlug: input.projectSlug,
+          }))
+          return { kind: 'exhausted', provider: saturatedProvider, scope: 'project' }
+        }
+        await sleep(Math.min(this.capacityRetryIntervalMs, Math.max(0, deadline - this.now())))
+        continue
+      }
+      const selection = await this.reviewChainSelection(chain)
+      if (selection.kind === 'selected') return { kind: 'selected', model: selection.model, provider: selection.provider }
+      if (selection.kind === 'provider_limit') saturatedProvider = selection.provider
+      // task-p2-1234/1981 (c): `unresolved_provider` = pares SEM provider
+      // derivável (não há cota em disputa — esperar seria inútil). A decisão é do
+      // chamador: fail-open com motivo durável quando também não há par
+      // derivável (pin/prefixo); NUNCA dispatch às cegas com provider NULL.
+      if (selection.kind === 'unresolved_provider') {
+        return { kind: 'selected', model: '', provider: '', unresolved: true }
+      }
+      // (d) `defer_chain` (cooldown/cadeia vazia/sem porta/falha de infra):
+      // mantém o comportamento atual — roda sem lease (fail-open D2).
+      if (selection.kind !== 'provider_limit') return { kind: 'selected', model: '', provider: '' }
+      if (this.now() >= deadline) {
+        return { kind: 'exhausted', provider: saturatedProvider }
+      }
+      await sleep(Math.min(this.capacityRetryIntervalMs, Math.max(0, deadline - this.now())))
+    }
+  }
+
+  /**
+   * task-p2-1234/1982 — leitura da vaga do projeto para a sessão revisora
+   * (helper da subtarefa 1 estendido: `reviewProjectCapacityDecision`). Falha
+   * de infraestrutura → `null` (fail-open D2: contagem indecifrável nunca
+   * bloqueia revisão nem entrega — o gate de provider segue valendo).
+   */
+  private async reviewProjectSlot(input: CollectOpinionInput): Promise<ReviewProjectCapacityDecision | null> {
+    try {
+      return await reviewProjectCapacityDecision(this.db, {
+        projectSlug: input.projectSlug,
+        subtaskId: input.subtaskId,
+      })
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'review_project_slot_gate_unavailable',
+        phase: 'review',
+        subtaskId: String(input.subtaskId),
+        projectSlug: input.projectSlug,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+      return null
+    }
+  }
+
+  /**
+   * Seleção de par numa conexão curta (FOR UPDATE em `motor_provider_limits`
+   * vale até o commit — o gate de revisão não mantém transação aberta enquanto
+   * a sessão roda; a contagem usa os leases gravados, não a transação).
+   * Falha de infraestrutura → `defer_chain` (fail-open: nunca bloqueia a revisão).
+   */
+  private async reviewChainSelection(chain: ProviderChainPair[]): Promise<ProviderChainSelection> {
+    if (!this.capacityPort) return { kind: 'defer_chain' }
+    let connection: PoolConnection | null = null
+    try {
+      connection = await this.capacityPort.connection()
+      return await selectProviderChainPair(connection, chain, 'review')
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'review_capacity_gate_unavailable',
+        phase: 'review',
+        error: error instanceof Error ? error.message : String(error),
+      }))
+      return { kind: 'defer_chain' }
+    } finally {
+      try { connection?.release() } catch { /* best-effort */ }
+    }
+  }
+
+  /**
+   * Executa `run` sob lease de revisão em `motor_active_executions` phase
+   * ='review': registra o par selecionado (model/provider), renova o TTL por
+   * heartbeat enquanto a sessão roda (intervalo TTL/3 — mesmo padrão do lease
+   * DEV; sessões longas não expiram no meio) e o chamador libera no fim
+   * (sucesso, falha, timeout ou indisponibilidade). Falha de lease NÃO derruba
+   * a sessão (fail-open D2 — registrado em warning).
+   */
+  private async withReviewLease(
+    executionId: string,
+    input: CollectOpinionInput,
+    model: string,
+    provider: string | null,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    // Sem par decidido pelo gate (defer_chain/unresolved_provider): a sessão roda
+    // SEM lease. Gravar phase='review' com provider/model vazios criaria uma
+    // linha fantasma que ninguém conta (o contador usa provider=?) — exatamente a
+    // violação "contagem por uma porta, uso por outra" que a regra de 2026-12-07
+    // proíbe. O chamador ainda chama release (DELETE afetaria 0 linhas).
+    if (!model || !provider) {
+      await run()
+      return
+    }
+    try {
+      await registerReviewLease(this.db, {
+        executionId,
+        subtaskId: input.subtaskId,
+        ttlMs: this.reviewLeaseTtlMs,
+        model,
+        provider,
+      })
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'review_lease_register_failed',
+        phase: 'review',
+        executionId,
+        subtaskId: String(input.subtaskId),
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    }
+    // Heartbeat: renova heartbeat_at/expires_at periodicamente enquanto a
+    // sessão roda (padrão do lease DEV em SubtaskExecutionConsumer — TTL/3).
+    const heartbeat = setInterval(() => {
+      heartbeatReviewLease(this.db, executionId, this.reviewLeaseTtlMs, model, provider).catch(error => {
+        console.warn('[SubtaskReviewRunner] falha ao renovar lease de revisão:', executionId, error instanceof Error ? error.message : String(error))
+      })
+    }, Math.max(1000, Math.floor(this.reviewLeaseTtlMs / 3)))
+    heartbeat.unref?.()
+    try {
+      await run()
+    } finally {
+      clearInterval(heartbeat)
+    }
+  }
+
+  /** Liberação best-effort do lease (falha de DELETE nunca derruba a rodada). */
+  private async releaseReviewLeaseQuiet(executionId: string | null): Promise<void> {
+    if (!executionId) return
+    try {
+      await releaseReviewLease(this.db, executionId)
+    } catch (error) {
+      console.warn('[SubtaskReviewRunner] falha ao liberar lease de revisão:', executionId, error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /**
+   * Uma tentativa: sessão nova → envia o prompt → aguarda → parseia (V1).
+   *
+   * task-p2-1234/1980 (a): o payload da sessão carrega `reservedModel`/
+   * `reservedProvider` — o MESMO par gravado no lease `phase='review'` (ou,
+   * sem lease, o par derivado do modelo em execução). Sem `reserved` explícito
+   * (fluxo legado), deriva do prefixo `org/model` do modelo da cadeia.
+   */
   private async tryOpinion(
     input: CollectOpinionInput,
     model: string,
     attempt: number,
+    reserved?: { model: string; provider: string | null },
   ): Promise<{ parsed: ParsedVerdict; session: ReviewConsoleSession }> {
     const session = await this.consoleApi.createSession({
       // Padrão da session key do analista (`analysis-{model}-{taskId}`), com a
@@ -525,7 +997,14 @@ export class SubtaskReviewRunner {
       key: `review-${model}-${input.subtaskId}-r${input.round}`,
       agentId: input.agentId,
       model,
-      metadata: { subtaskId: input.subtaskId, round: input.round, phase: 'review', attempt },
+      metadata: {
+        subtaskId: input.subtaskId,
+        round: input.round,
+        phase: 'review',
+        attempt,
+        reservedModel: reserved?.model ?? model,
+        reservedProvider: reserved?.provider ?? providerFromModel(model) ?? null,
+      },
     })
     await this.consoleApi.sendMessage({ session, message: input.prompt })
     const text = await this.waitForResult(session, input.subtaskId)
@@ -641,6 +1120,10 @@ export class SubtaskReviewRunner {
     first = enforcedFirst.opinion
     if (enforcedFirst.reminded) remindersSent += 1
     if (enforcedFirst.justificationMissing) pushRunnerWarning(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)
+    // task-p2-1234/1981 (b): o motivo durável da espera de capacidade vira
+    // warning da rodada — chega persistido em motor_subtask_reviews.warnings,
+    // no motor_operation_log (result.warnings) e no payload do evento §6.
+    if (first.capacityWaitReason) pushRunnerWarning(first.capacityWaitReason)
 
     // Chain V6: modelos enabled da cadeia ANALYST (a query já exclui cooldown),
     // na forma canônica do projeto — mesma identidade usada pelo emissor.
@@ -694,6 +1177,9 @@ export class SubtaskReviewRunner {
         second = enforcedSecond.opinion
         if (enforcedSecond.reminded) remindersSent += 1
         if (enforcedSecond.justificationMissing) pushRunnerWarning(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)
+        // task-p2-1234/1981 (b): idem para a 2ª opinião (falha de capacidade na
+        // coleta da 2ª também deixa evidência durável na rodada, sem bloquear).
+        if (second.capacityWaitReason) pushRunnerWarning(second.capacityWaitReason)
 
         const secondOpinion = this.buildResolverOpinion(second, input, materialKind, secondDurationMs)
         if (secondOpinion) {
@@ -1076,6 +1562,9 @@ export class SubtaskReviewRunner {
           effectiveConfidence: resolution.effective_confidence,
           divergent: resolution.divergent,
           warnings: outcome.warnings,
+          // task-p2-1234/1981 (b): motivo durável visível no evento §6 da rodada.
+          capacityWaitReason: outcome.firstOpinion?.capacityWaitReason
+            ?? outcome.secondOpinion?.capacityWaitReason ?? null,
           models: resolution.opinions.map(opinion => opinion.model),
         },
         deps: { pool: this.db },
