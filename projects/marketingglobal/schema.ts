@@ -695,7 +695,7 @@ export const annotations: FormAnnotationsPorTabela = {
   campanhas: {
     nome: { label: "Nome", required: true, fullWidth: true },
     utm_campaign: {
-      label: "UTM campaign",
+      label: "Campanha UTM",
       required: true,
       helperText: "Valor do parâmetro utm_campaign aplicado aos links",
     },
@@ -711,7 +711,7 @@ export const annotations: FormAnnotationsPorTabela = {
     prazo: { label: "Prazo", helperText: "Data mínima: hoje" },
     agente_id: { label: "Agente", helperText: "Agente executor do brief" },
     modelo_overrides: {
-      label: "Overrides de modelo",
+      label: "Substituições de modelo",
       helperText: "JSON com substituições de modelo/prompt para este brief",
     },
     status: {
@@ -740,7 +740,7 @@ export const annotations: FormAnnotationsPorTabela = {
   jobs: {
     brief_id: { label: "Brief" },
     tipo: { label: "Tipo" },
-    provider: { label: "Provider", disabled: true, helperText: "Definido pelo orquestrador" },
+    provider: { label: "Provedor", disabled: true, helperText: "Definido pelo orquestrador" },
     modelo: { label: "Modelo", disabled: true, helperText: "Definido pelo orquestrador" },
     prompt: { label: "Prompt", type: "textarea", fullWidth: true },
     prompt_final: {
@@ -846,7 +846,7 @@ export const annotations: FormAnnotationsPorTabela = {
   contas: {
     canal_tipo: { label: "Tipo de canal", required: true },
     label: { label: "Rótulo", required: true, fullWidth: true },
-    scopes: { label: "Scopes", helperText: "Escopos OAuth aprovados" },
+    scopes: { label: "Escopos", helperText: "Escopos OAuth aprovados" },
     status_credencial: {
       label: "Status da credencial",
       disabled: true,

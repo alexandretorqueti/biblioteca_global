@@ -230,7 +230,7 @@ const configBase: GeradorSistemaConfig = {
               { name: "nome", label: "Nome", type: "text", required: true, fullWidth: true },
               {
                 name: "utmCampaign",
-                label: "UTM campaign",
+                label: "Campanha UTM",
                 type: "text",
                 required: true,
                 helperText: "Valor do parâmetro utm_campaign aplicado aos links",
@@ -293,7 +293,7 @@ const configBase: GeradorSistemaConfig = {
               },
               {
                 name: "modeloOverrides",
-                label: "Overrides de modelo",
+                label: "Substituições de modelo",
                 type: "json",
                 required: false,
                 helperText: "JSON com substituições de modelo/prompt para este brief",
@@ -393,7 +393,7 @@ const configBase: GeradorSistemaConfig = {
               { name: "tipo", label: "Tipo", type: "select", required: false, options: TIPOS_JOB },
               {
                 name: "provider",
-                label: "Provider",
+                label: "Provedor",
                 type: "text",
                 required: false,
                 insertable: false,

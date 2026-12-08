@@ -17,6 +17,13 @@ export default defineConfig({
     timeout: 5000,
   },
   reporter: [["list"], ["html", { open: "never" }]],
+  webServer: {
+    // Sobe o Vite da SPA se já não houver um em 5173 (CI/local).
+    command: "npm run dev --prefix apps/web",
+    url: "http://localhost:5173",
+    reuseExistingServer: true,
+    timeout: 120_000,
+  },
   use: {
     baseURL: "http://localhost:5173",
     browserName: "chromium",

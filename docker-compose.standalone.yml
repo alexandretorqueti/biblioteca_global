@@ -1,0 +1,367 @@
+# ============================================================================
+# Marketing Global — stack STANDALONE (ServerIA / produção local)
+#
+# Sobe a stack completa em um único comando, SEM depender do estado de dev do
+# monorepo (nada de bind-mount do repositório, motor-v3 embutido, rede `host`
+# no build ou volumes externos de outra stack):
+#
+#   cp .env.standalone.example .env
+#   docker compose -f docker-compose.standalone.yml up -d --build
+#
+# Serviços: mysql, minio (+ minio-init), bootstrap (one-shot), api, web e
+# backup (agendador diário + teste de restore encadeado).
+#
+# Fonte de verdade da operação: projects/marketingglobal/docs/OPERACAO.md.
+# Backup (detalhes): projects/marketingglobal/docs/OPERACAO-BACKUP.md.
+#
+# Rede: `backend` (internal, sem rota para fora) para banco/storage/backup e
+# `frontend` (bridge) apenas para api/web — é por ela que a API fala com os
+# providers externos (LLM/imagem/vídeo/TTS/YouTube). A allowlist de egresso é
+# aplicada no host (ver runbook, REQ-NF-009).
+# ============================================================================
+name: marketingglobal-standalone
+
+x-api-build: &api-build
+  build:
+    context: .
+    dockerfile: apps/api/Dockerfile
+    # Sem `network: host`: o build standalone usa a rede padrão do daemon.
+  image: marketingglobal-standalone-api:local
+
+x-mysql-conn: &mysql-conn
+  MYSQL_HOST: mysql
+  MYSQL_PORT: "3306"
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-core}
+  MYSQL_USER: ${MYSQL_USER:-biblioteca}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:?defina MYSQL_PASSWORD no .env}
+
+x-storage: &storage
+  # Object storage (REQ-NF-004): minIO interno com versionamento de objeto.
+  STORAGE_DRIVER: ${STORAGE_DRIVER:-s3}
+  STORAGE_S3_ENDPOINT: http://minio:9000
+  STORAGE_S3_BUCKET: ${STORAGE_S3_BUCKET:-marketing-global}
+  STORAGE_S3_REGION: ${STORAGE_S3_REGION:-us-east-1}
+  STORAGE_S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?defina MINIO_ROOT_USER no .env}
+  STORAGE_S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?defina MINIO_ROOT_PASSWORD no .env}
+  STORAGE_MAX_BYTES: ${STORAGE_MAX_BYTES:-524288000}
+  STORAGE_PART_BYTES: ${STORAGE_PART_BYTES:-16777216}
+  STORAGE_DIR: ${STORAGE_DIR:-/data/storage-obj}
+
+x-service-labels: &service-labels
+  com.global.marketingglobal.stack: standalone
+  com.global.marketingglobal.managed-by: docker-compose
+
+services:
+  # ── Banco da plataforma (core) + database do projeto (projeto_<id>) ─────
+  mysql:
+    image: mysql:8
+    container_name: marketingglobal-standalone-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?defina MYSQL_ROOT_PASSWORD no .env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-core}
+      MYSQL_USER: ${MYSQL_USER:-biblioteca}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?defina MYSQL_PASSWORD no .env}
+      TZ: ${TZ:-America/Sao_Paulo}
+    ports:
+      # Publicado só em loopback (CLI/restore manual no host).
+      - "127.0.0.1:${MYSQL_HOST_PORT:-3408}:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    labels:
+      <<: *service-labels
+      com.global.marketingglobal.component: mysql
+
+  # ── Object storage (peca/rev_N e asset/) ───────────────────────────────
+  minio:
+    image: minio/minio:latest
+    container_name: marketingglobal-standalone-minio
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?defina MINIO_ROOT_USER no .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?defina MINIO_ROOT_PASSWORD no .env}
+    ports:
+      - "127.0.0.1:${MINIO_HOST_PORT:-9100}:9000"
+    volumes:
+      - minio-data:/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    labels:
+      <<: *service-labels
+      com.global.marketingglobal.component: minio
+
+  # Provisionamento idempotente do bucket: `mc mb --ignore-existing` +
+  # `mc version enable` (roda uma vez e termina).
+  minio-init:
+    image: minio/mc:latest
+    container_name: marketingglobal-standalone-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?defina MINIO_ROOT_USER no .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?defina MINIO_ROOT_PASSWORD no .env}
+      STORAGE_S3_BUCKET: ${STORAGE_S3_BUCKET:-marketing-global}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+        mc mb --ignore-existing local/$$STORAGE_S3_BUCKET &&
+        mc version enable local/$$STORAGE_S3_BUCKET
+    networks:
+      - backend
+    labels:
+      <<: *service-labels
+      com.global.marketingglobal.component: minio-init
+
+  # ── Bootstrap do banco (one-shot, idempotente) ─────────────────────────
+  # Core + projeto marketingglobal + admin + database projeto_<id> +
+  # migrations. Grava /data/standalone/ids.env para API e backup.
+  bootstrap:
+    <<: *api-build
+    container_name: marketingglobal-standalone-bootstrap
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "/app/infra/docker/standalone/bootstrap-entrypoint.sh"]
+    environment:
+      <<: *mysql-conn
+      # Além do mysql, é o único serviço com a senha de root: cria o database
+      # do projeto e concede acesso ao usuário da aplicação.
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?defina MYSQL_ROOT_PASSWORD no .env}
+      STANDALONE_STATE_DIR: /data/standalone
+      STANDALONE_ADMIN_USERNAME: ${STANDALONE_ADMIN_USERNAME:-alexandre}
+      STANDALONE_ADMIN_EMAIL: ${STANDALONE_ADMIN_EMAIL:-alexandre.globaltecnologia@gmail.com}
+      STANDALONE_ADMIN_PASSWORD: ${STANDALONE_ADMIN_PASSWORD:-}
+      TZ: ${TZ:-America/Sao_Paulo}
+    volumes:
+      - standalone-state:/data/standalone
+    networks:
+      - backend
+    labels:
+      <<: *service-labels
+      com.global.marketingglobal.component: bootstrap
+
+  # ── API (NestJS) ───────────────────────────────────────────────────────
+  api:
+    <<: *api-build
+    container_name: marketingglobal-standalone-api
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/app/infra/docker/standalone/api-entrypoint.sh"]
+    environment:
+      <<: [*mysql-conn, *storage]
+      API_PORT: "3001"
+      API_EXPOSE_REAL_ERRORS: ${API_EXPOSE_REAL_ERRORS:-false}
+      TZ: ${TZ:-America/Sao_Paulo}
+      STANDALONE_STATE_FILE: /data/standalone/ids.env
+      JWT_SECRET: ${JWT_SECRET:?defina JWT_SECRET no .env}
+      JWT_ACCESS_EXPIRATION: ${JWT_ACCESS_EXPIRATION:-2h}
+      JWT_REFRESH_EXPIRATION: ${JWT_REFRESH_EXPIRATION:-7d}
+      AUTH_CODE_SECRET: ${AUTH_CODE_SECRET:?defina AUTH_CODE_SECRET no .env}
+      AUTH_CODE_TTL_MS: ${AUTH_CODE_TTL_MS:-600000}
+      AUTH_MAX_ATTEMPTS: ${AUTH_MAX_ATTEMPTS:-5}
+      AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-3}
+      AUTH_RATE_LIMIT_WINDOW_MS: ${AUTH_RATE_LIMIT_WINDOW_MS:-900000}
+      AUTH_VERIFY_TOKEN_TTL: ${AUTH_VERIFY_TOKEN_TTL:-5m}
+      AUTH_CODE_DEBUG_LOG: ${AUTH_CODE_DEBUG_LOG:-false}
+      RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+      RATE_LIMIT_MAX: ${RATE_LIMIT_MAX:-100}
+      RATE_LIMIT_WINDOW_MS: ${RATE_LIMIT_WINDOW_MS:-60000}
+      RATE_LIMIT_INFRA_PATHS: ${RATE_LIMIT_INFRA_PATHS:-fila,storage,cofre}
+      HTTP_RETRY_429_MAX_TENTATIVAS: ${HTTP_RETRY_429_MAX_TENTATIVAS:-3}
+      HTTP_RETRY_429_BACKOFF_BASE_MS: ${HTTP_RETRY_429_BACKOFF_BASE_MS:-1000}
+      HTTP_RETRY_429_BACKOFF_FATOR: ${HTTP_RETRY_429_BACKOFF_FATOR:-2}
+      HTTP_RETRY_429_BACKOFF_TETO_MS: ${HTTP_RETRY_429_BACKOFF_TETO_MS:-30000}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-noreply@globaltecnologia.com.br}
+      PROVISION_TOKEN: ${PROVISION_TOKEN:?defina PROVISION_TOKEN no .env}
+      LIBRARY_REALTIME_EVENTS_TOKEN: ${LIBRARY_REALTIME_EVENTS_TOKEN:-}
+      LIBRARY_REALTIME_EVENTS_URL: ${LIBRARY_REALTIME_EVENTS_URL:-http://localhost:3001/api/internal/realtime/events}
+      CPF_ENCRYPTION_KEY: ${CPF_ENCRYPTION_KEY:?defina CPF_ENCRYPTION_KEY no .env}
+      DB_CREDENTIALS_ENCRYPTION_KEY: ${DB_CREDENTIALS_ENCRYPTION_KEY:?defina DB_CREDENTIALS_ENCRYPTION_KEY no .env}
+      COFRE_ENCRYPTION_KEY: ${COFRE_ENCRYPTION_KEY:?defina COFRE_ENCRYPTION_KEY no .env}
+      COFRE_ENCRYPTION_KEY_ANTERIOR: ${COFRE_ENCRYPTION_KEY_ANTERIOR:-}
+      VITRINE_INTEGRACOES_ENCRYPTION_KEY: ${VITRINE_INTEGRACOES_ENCRYPTION_KEY:?defina VITRINE_INTEGRACOES_ENCRYPTION_KEY no .env}
+      PSP_PROVIDER: ${PSP_PROVIDER:-mercadopago}
+      PSP_ACCESS_TOKEN: ${PSP_ACCESS_TOKEN:-}
+      PSP_WEBHOOK_SECRET: ${PSP_WEBHOOK_SECRET:-}
+      PSP_API_URL: ${PSP_API_URL:-https://api.mercadopago.com}
+      PSP_TIMEOUT_MS: ${PSP_TIMEOUT_MS:-10000}
+      VENDAS_DOCUMENTOS_DIR: ${VENDAS_DOCUMENTOS_DIR:-/data/vendas-documentos}
+      VENDAS_DOCUMENTOS_MAX_BYTES: ${VENDAS_DOCUMENTOS_MAX_BYTES:-10485760}
+      ANEXOS_DIR: ${ANEXOS_DIR:-/data/gestao-tarefas-anexos}
+      ANEXOS_MAX_BYTES: ${ANEXOS_MAX_BYTES:-10485760}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_DLQ_CHAT_ID: ${TELEGRAM_DLQ_CHAT_ID:-}
+      AGENDA_PUBLICACAO_INTERVALO_MS: ${AGENDA_PUBLICACAO_INTERVALO_MS:-60000}
+      CONTAS_EXPIRACAO_WORKER_INTERVALO_MS: ${CONTAS_EXPIRACAO_WORKER_INTERVALO_MS:-300000}
+      YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
+      YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
+      YOUTUBE_OAUTH_REDIRECT_URL: ${YOUTUBE_OAUTH_REDIRECT_URL:-http://localhost:3103/api/youtube/oauth/callback}
+      YOUTUBE_ANALYTICS_INTERVALO_MS: ${YOUTUBE_ANALYTICS_INTERVALO_MS:-21600000}
+      # O motor-v3 NÃO faz parte da stack standalone. O fallback de polling do
+      # gerenteagentes fica sem alvo (erro amigável em log, sem derrubar a API).
+      MOTOR_VERSION: ${MOTOR_VERSION:-v1}
+    ports:
+      - "${API_HOST_PORT:-3103}:3001"
+    volumes:
+      # ids.env gravado pelo bootstrap (MARKETINGGLOBAL_DATABASE). Somente
+      # leitura: a API não escreve estado de provisionamento.
+      - standalone-state:/data/standalone:ro
+    networks:
+      - backend
+      - frontend
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          fetch('http://127.0.0.1:3001/api/auth/me')
+          .then((r) => process.exit(r.status < 500 ? 0 : 1))
+          .catch(() => process.exit(1))
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 90s
+    labels:
+      <<: *service-labels
+      com.global.marketingglobal.component: api
+
+  # ── Painel web (nginx) ─────────────────────────────────────────────────
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    image: marketingglobal-standalone-web:local
+    container_name: marketingglobal-standalone-web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_HOST_PORT:-5274}:80"
+    networks:
+      - frontend
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/health | grep -q '^ok$'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    labels:
+      <<: *service-labels
+      com.global.marketingglobal.component: web
+
+  # ── Backup diário + teste de restore (REQ-NF-008) ──────────────────────
+  # CMD da imagem = loop diário (BACKUP_INTERVAL_SECONDS, default 86400):
+  # backup → restore-validação em scratch → descarte. O wrapper resolve
+  # BACKUP_DB_NAME a partir de /data/standalone/ids.env (bootstrap).
+  backup:
+    build:
+      context: .
+      dockerfile: projects/marketingglobal/scripts/Dockerfile.backup
+    image: marketingglobal-standalone-backup:local
+    container_name: marketingglobal-standalone-backup
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      bootstrap:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/opt/standalone/backup-entrypoint.sh"]
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+      STANDALONE_STATE_FILE: /data/standalone/ids.env
+      BACKUP_DB_NAME: ${BACKUP_DB_NAME:-}
+      BACKUP_DB_HOST: mysql
+      BACKUP_DB_PORT: "3306"
+      BACKUP_DB_USER: ${BACKUP_DB_USER:-}
+      # Vazio ⇒ o wrapper usa MYSQL_ROOT_PASSWORD (o restore de validação cria
+      # e descarta o database scratch <db>_RESTORE_TEST, que exige privilégio
+      # global). Sem interpolação aninhada — resolvido no entrypoint.
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:-}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?defina MYSQL_ROOT_PASSWORD no .env}
+      BACKUP_DIR: /data/backups-marketingglobal
+      BACKUP_RETENTION_DIARIO: ${BACKUP_RETENTION_DIARIO:-7}
+      BACKUP_RETENTION_SEMANAL: ${BACKUP_RETENTION_SEMANAL:-4}
+      BACKUP_GZIP: ${BACKUP_GZIP:-1}
+      BACKUP_STORAGE_DRIVER: ${BACKUP_STORAGE_DRIVER:-s3}
+      BACKUP_S3_ENDPOINT: http://minio:9000
+      BACKUP_S3_BUCKET: ${STORAGE_S3_BUCKET:-marketing-global}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?defina MINIO_ROOT_USER no .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?defina MINIO_ROOT_PASSWORD no .env}
+      # Agendamento diário configurável (segundos). O primeiro ciclo roda na
+      # subida do container.
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      RESTORE_LOG_DIR: /data/backups-marketingglobal/logs
+    volumes:
+      # Wrapper do entrypoint (a imagem do backup não copia infra/, que é da
+      # plataforma). Somente leitura.
+      - ./infra/docker/standalone/backup-entrypoint.sh:/opt/standalone/backup-entrypoint.sh:ro
+      - standalone-state:/data/standalone:ro
+      # Destino dos backups no host (sobrevive a recriação dos containers).
+      - ${BACKUP_HOST_DIR:-./data/backups-marketingglobal}:/data/backups-marketingglobal:rw
+    networks:
+      - backend
+    healthcheck:
+      # Saudável quando o primeiro ciclo já produziu um diretório de backup.
+      test: ["CMD-SHELL", "ls -d /data/backups-marketingglobal/marketingglobal-* >/dev/null 2>&1"]
+      interval: 5m
+      timeout: 10s
+      retries: 3
+      start_period: 10m
+    labels:
+      <<: *service-labels
+      com.global.marketingglobal.component: backup
+
+volumes:
+  mysql-data:
+  minio-data:
+  # Estado compartilhado bootstrap → api/backup (ids.env).
+  standalone-state:
+
+networks:
+  # Rede interna: banco, storage, backup e bootstrap nunca falam com a
+  # internet. `internal: true` remove o gateway padrão.
+  backend:
+    internal: true
+  # Rede com saída: só api (providers externos) e web (porta publicada).
+  frontend:
