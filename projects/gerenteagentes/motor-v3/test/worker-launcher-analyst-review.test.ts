@@ -141,7 +141,7 @@ describe('WorkerLauncher — loop de revisão do analista (T7)', () => {
     expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
   })
 
-  it('reprovação com tentativas restantes: CORREÇÃO OBRIGATÓRIA + "corrija ou justifique" + orientações na MESMA sessão; tentativa consumida; round=2 com previousFeedback', async () => {
+  it('reprovação com orçamento de revisão folgado: re-brief + CORREÇÃO OBRIGATÓRIA na MESMA sessão; tentativa do DEV NÃO consumida (task-p2-1236); round=2 com previousFeedback', async () => {
     mocks.waitForCompletion.handler
       .mockResolvedValueOnce(doneWith('Entrega inicial'))
       .mockResolvedValueOnce(doneWith('Corrigi conforme as orientações'))
@@ -157,20 +157,29 @@ describe('WorkerLauncher — loop de revisão do analista (T7)', () => {
 
     const result = await execute(reviewCb)
 
-    // 2ª mensagem vai para a MESMA sessão (createSession não se repete).
+    // 2ª e 3ª mensagens vão para a MESMA sessão (createSession não se repete):
+    // re-brief corretivo (lição 1718) seguido do briefing de CORREÇÃO OBRIGATÓRIA.
     expect(mocks.createSession.handler).toHaveBeenCalledTimes(1)
-    expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(2)
-    const reworkMessage = String(mocks.sendMessage.handler.mock.calls[1][1].message)
+    expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(3)
+    const rebrief = String(mocks.sendMessage.handler.mock.calls[1][1].message)
+    expect(rebrief).toContain('REPROVADA')
+    expect(rebrief).toContain('faltou tratamento de erro no parse')
+    expect(rebrief).toContain('Envolver JSON.parse em try/catch e retornar erro estruturado')
+    expect(rebrief).toContain('::DONE::')
+    expect(rebrief).toContain('::NO_CHANGES::')
+    const reworkMessage = String(mocks.sendMessage.handler.mock.calls[2][1].message)
     expect(reworkMessage).toContain('CORREÇÃO OBRIGATÓRIA')
     expect(reworkMessage).toContain('corrija ou justifique')
     expect(reworkMessage).toContain('Envolver JSON.parse em try/catch e retornar erro estruturado')
     expect(reworkMessage).toContain('faltou tratamento de erro no parse')
 
-    // D1: sem teto próprio — a reprovação consome a tentativa do mesmo while.
+    // task-p2-1236 (subtarefa 2): a reprovação consome o orçamento PRÓPRIO de
+    // revisão (reviewRejections), não `attempts` — a iteração do while é
+    // estornada. Adaptado explicitamente de "tentativa consumida"/attempts=2.
     expect(result.success).toBe(true)
-    expect(result.attempts).toBe(2)
+    expect(result.attempts).toBe(1)
     expect(mockContext.generation).toBe(2)
-    expect(result.review).toEqual({ verdict: 'aprovado', rounds: 2, confidenceEffective: 78 })
+    expect(result.review).toEqual({ verdict: 'aprovado', rounds: 2, rejections: 1, confidenceEffective: 78 })
 
     expect(reviewCb).toHaveBeenCalledTimes(2)
     const second = reviewCb.mock.calls[1][0] as AnalystReviewRequest
@@ -214,10 +223,11 @@ describe('WorkerLauncher — loop de revisão do analista (T7)', () => {
     expect(second.devJustification).toBeNull()
   })
 
-  it('reprovação na última tentativa ⇒ exaustão existente: success:false, worker_exhausted roteado, failures com a reprovação; nunca sucesso silencioso', async () => {
+  it('reprovações esgotam o teto DEDICADO de revisão, não o budget do DEV: falha única review_attempts_exhausted (worker_exhausted NÃO é roteado); nunca sucesso silencioso', async () => {
     const governedFailureHandler = { handleFailure: vi.fn().mockResolvedValue({ governed: true }) }
     const tightLauncher = new WorkerLauncher({
       maxAttempts: 2,
+      reviewMaxAttempts: 2,
       timeoutMs: 1000,
       globalTimeoutMs: 60_000,
       governedFailureHandler,
@@ -245,13 +255,21 @@ describe('WorkerLauncher — loop de revisão do analista (T7)', () => {
       reviewCb,
     )
 
+    // task-p2-1236 (subtarefa 2): com reviewMaxAttempts=2, a 2ª reprovação
+    // encerra o run pelo orçamento de REVISÃO. As tentativas do DEV seguem
+    // intactas (estorno) — o worker nunca chega ao esgotamento genérico.
     expect(reviewCb).toHaveBeenCalledTimes(2)
     expect(result.success).toBe(false)
-    expect(result.attempts).toBe(2)
-    expect(governedFailureHandler.handleFailure).toHaveBeenCalledTimes(1)
-    expect(governedFailureHandler.handleFailure.mock.calls[0][0]).toBe('worker_exhausted')
+    expect(result.attempts).toBe(1)
+    expect(governedFailureHandler.handleFailure).not.toHaveBeenCalled()
+    expect(result.error).toContain('review_attempts_exhausted')
+    expect(result.error).toContain('reviewMaxAttempts=2')
+    expect(result.error).toContain('continua reprovado')
+    expect(result.error).toContain('regressão não tratada')
+    expect(result.review).toEqual({
+      verdict: 'reprovado', rounds: 2, rejections: 2, reviewMaxAttempts: 2, blockReason: 'review_attempts_exhausted',
+    })
     expect(result.failures?.some((f) => /Revisão do analista reprovou a entrega \(rodada 2\)/.test(f.error))).toBe(true)
-    expect(result.error).toContain('Esgotado número máximo de tentativas')
   })
 
   it('unavailable: fail-open imediato — success:true, sem mensagem extra, review {verdict, error} registrado', async () => {
@@ -436,7 +454,7 @@ describe('WorkerLauncher — revisão nas saídas sem diff (T7/ST2, D3)', () => 
     expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
   })
 
-  it('saída 1: reprovado → CORREÇÃO OBRIGATÓRIA com "corrija ou justifique" + ensino explícito de ::DONE:: ::NO_CHANGES::; mesma sessão; tentativa consumida; round=2 com devJustification (fingerprint vazio→vazio)', async () => {
+  it('saída 1: reprovado → re-brief corretivo ensinando ::DONE:: ::NO_CHANGES:: + CORREÇÃO OBRIGATÓRIA; mesma sessão; tentativa do DEV NÃO consumida (task-p2-1236); round=2 com devJustification (fingerprint vazio→vazio)', async () => {
     mocks.parseReply.handler.mockResolvedValue(noChangesParse)
     mocks.waitForCompletion.handler
       .mockResolvedValueOnce(doneWith('Relatório curto'))
@@ -452,19 +470,27 @@ describe('WorkerLauncher — revisão nas saídas sem diff (T7/ST2, D3)', () => 
     const result = await execute(reviewCb)
 
     expect(mocks.createSession.handler).toHaveBeenCalledTimes(1)
-    expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(2)
-    const rework = String(mocks.sendMessage.handler.mock.calls[1][1].message)
+    // briefing → re-brief corretivo (reprovação) → briefing CORREÇÃO OBRIGATÓRIA.
+    expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(3)
+    const rebrief = String(mocks.sendMessage.handler.mock.calls[1][1].message)
+    expect(rebrief).toContain('REPROVADA')
+    expect(rebrief).toContain('relatório sem comandos de validação')
+    expect(rebrief).toContain('listar os comandos executados e os resultados')
+    expect(rebrief).toContain('::DONE::')
+    expect(rebrief).toContain('::NO_CHANGES::')
+    const rework = String(mocks.sendMessage.handler.mock.calls[2][1].message)
     expect(rework).toContain('CORREÇÃO OBRIGATÓRIA')
     expect(rework).toContain('corrija ou justifique')
     expect(rework).toContain('::DONE:: ::NO_CHANGES::')
     expect(rework).toContain('listar os comandos executados e os resultados')
 
-    // D1: a reprovação consome a tentativa do mesmo while.
+    // task-p2-1236 (subtarefa 2): reprovação estorna a iteração do while — o
+    // budget de correção do DEV permanece intacto. Adaptado de attempts=2/D1.
     expect(result.success).toBe(true)
-    expect(result.attempts).toBe(2)
+    expect(result.attempts).toBe(1)
     expect(mockContext.generation).toBe(2)
     expect(result.noChangesNeeded).toBe(true)
-    expect(result.review).toEqual({ verdict: 'aprovado', rounds: 2 })
+    expect(result.review).toEqual({ verdict: 'aprovado', rounds: 2, rejections: 1 })
 
     expect(reviewCb).toHaveBeenCalledTimes(2)
     const second = reviewCb.mock.calls[1][0] as AnalystReviewRequest
@@ -580,9 +606,10 @@ describe('WorkerLauncher — revisão nas saídas sem diff (T7/ST2, D3)', () => 
     expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
   })
 
-  it('reprovado na última tentativa do while: exaustão existente (success:false), nunca sucesso silencioso na saída sem diff', async () => {
+  it('reprovado repetido com maxAttempts=1: esgota o teto de REVISÃO (não o do DEV) e termina em falha única review_attempts_exhausted na saída sem diff', async () => {
     const tightLauncher = new WorkerLauncher({
       maxAttempts: 1,
+      reviewMaxAttempts: 2,
       timeoutMs: 1000,
       globalTimeoutMs: 60_000,
       sandboxRoot: '/tmp/sandbox',
@@ -604,10 +631,18 @@ describe('WorkerLauncher — revisão nas saídas sem diff (T7/ST2, D3)', () => 
       reviewCb,
     )
 
-    expect(reviewCb).toHaveBeenCalledTimes(1)
+    // task-p2-1236 (subtarefa 2): mesmo com budget do DEV = 1, o re-work de
+    // revisão não é limitado por ele (estorno); o que encerra o run é o teto
+    // dedicado reviewMaxAttempts=2 com motivo durável específico.
+    expect(reviewCb).toHaveBeenCalledTimes(2)
     expect(result.success).toBe(false)
-    expect(result.error).toContain('Esgotado número máximo de tentativas')
-    expect(result.failures?.some((f) => /Revisão do analista reprovou a entrega \(rodada 1\)/.test(f.error))).toBe(true)
+    expect(result.attempts).toBe(1)
+    expect(result.error).toContain('review_attempts_exhausted')
+    expect(result.error).toContain('sem evidência')
+    expect(result.review).toEqual({
+      verdict: 'reprovado', rounds: 2, rejections: 2, reviewMaxAttempts: 2, blockReason: 'review_attempts_exhausted',
+    })
+    expect(result.failures?.some((f) => /Revisão do analista reprovou a entrega \(rodada 2\)/.test(f.error))).toBe(true)
   })
 
   it('sem callback: saídas 1 e 2 byte-idênticas (nenhum campo review, mesmos flags)', async () => {
