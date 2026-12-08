@@ -505,6 +505,10 @@ export async function recordReviewRoundAudit(params: {
           confidenceEffective,
           warnings: Array.isArray(params.outcome.warnings) ? [...params.outcome.warnings] : [],
           materialKind: params.materialKind,
+          // task-p2-1234/1981 (b): motivo durável da espera de capacidade (fail-open)
+          // visível na trilha do motor_operation_log — `null` fora do gate.
+          capacityWaitReason: params.outcome.firstOpinion?.capacityWaitReason
+            ?? params.outcome.secondOpinion?.capacityWaitReason ?? null,
         },
       }
       await audit.log.append(entry)
@@ -617,5 +621,12 @@ export function buildSubtaskReviewRunner(config: {
   return new SubtaskReviewRunner(config.consoleApi as never, config.pool as unknown as ReviewDb, {
     ...(config.flagResolver ? { flagResolver: config.flagResolver } : {}),
     ...(config.emitEvent ? { emitEvent: config.emitEvent } : {}),
+    // task-p2-1234/1979 — gate de capacidade de provider para revisões:
+    // porta de conexão transacional (seleção de par com FOR UPDATE em
+    // `motor_provider_limits`). O pool real fornece; fakes de teste que não
+    // injetam `pool` continuam sem gate (paridade com o fluxo anterior).
+    capacityPort: {
+      connection: async () => (await (config.pool as Pool).getConnection()) as never,
+    },
   })
 }

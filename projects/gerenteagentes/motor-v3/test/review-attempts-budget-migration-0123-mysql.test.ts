@@ -82,7 +82,12 @@ describe('migration 0123 — integridade do arquivo e do journal (sem MySQL)', (
     const mine = entries.filter(e => e.tag === '0123_review_attempts_budget')
 
     expect(mine).toHaveLength(1)
-    expect(mine[0]).toMatchObject({ idx: entries.length - 1, tag: '0123_review_attempts_budget' })
+    // Invariante de consistência: o idx do entry coincide com sua posição no array.
+    // (Originalmente `entries.length - 1`: em 2026-12-08 a task-p2-1234 promo
+    // 0123_motor_provider_limits_revisoes para 0124_motor_provider_limits_revisoes
+    // no merge da integração, passando a ocupar a última posição; a assertividade
+    // de unicidade/ordem do 0123 abaixo continua garantindo a decisão 1 do cabeçalho.)
+    expect(mine[0]).toMatchObject({ idx: entries.indexOf(mine[0]), tag: '0123_review_attempts_budget' })
     // Decisão 1 do cabeçalho: 0122 já pertencia a analysis_reserved_model; o
     // número novo é o primeiro livre (0123) — nenhum outro arquivo 0123_ na pasta.
     expect(entries.find(e => e.tag.startsWith('0122_'))?.tag).toBe('0122_analysis_reserved_model')
