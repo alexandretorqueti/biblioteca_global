@@ -104,6 +104,14 @@ import {
   montarItensCalibracao,
   type CalibracaoRow,
 } from './calibracao-modelos';
+import {
+  CALIBRACAO_REVISAO_FUNCIONALIDADE_SQL,
+  CALIBRACAO_REVISAO_DISTRIBUICAO_RODADAS_SQL,
+  montarItensCalibracaoRevisao,
+  montarDistribuicaoRodadasRevisao,
+  type CalibracaoRevisaoRow,
+  type DistribuicaoRodadasRow,
+} from './calibracao-revisao';
 import { normalizeModelName } from './model-name-normalizer';
 
 const DEFAULT_SESSION_PAGE_SIZE = 50;
@@ -2082,6 +2090,35 @@ export class GerenteAgentesService {
     const [resultado] = await db.execute(sql.raw(CALIBRACAO_V8_SQL));
     const rows = resultado as unknown as CalibracaoRow[];
     return { itens: montarItensCalibracao(rows), geradoEm: new Date().toISOString() };
+  }
+
+  /**
+   * Painel de Calibração da Revisão (task-p2-1237, subtarefa 2 —
+   * docs/CALIBRACAO-REVISAO-METRICAS.md §4): agregados de
+   * `motor_subtask_reviews` por funcionalidade (rodadas, taxas de veredito,
+   * ocorrências/pontos das penalidades V6, confiança efetiva vs desfecho real
+   * e fail-opens) + histograma de rodadas por tarefa.
+   *
+   * Mesma família de `listarCalibracaoModelos`: as SQLs canônicas vivem no
+   * módulo puro (`calibracao-revisao.ts`, paridade doc↔SQL travada por teste);
+   * aqui só executa as duas consultas por chamada (sem N+1, sem filtragem em
+   * JS) e normaliza com `montarItensCalibracaoRevisao` /
+   * `montarDistribuicaoRodadasRevisao`. Leitura pura: sem a tabela
+   * (pré-wiring) ou sem dados, responde `itens: []` e `distribuicaoRodadas: []`.
+   */
+  async listarCalibracaoRevisao(_projeto: ProjetoResumo) {
+    const db = await this.dbDoMotor();
+    const [resultado] = await db.execute(sql.raw(CALIBRACAO_REVISAO_FUNCIONALIDADE_SQL));
+    const itens = montarItensCalibracaoRevisao(
+      resultado as unknown as CalibracaoRevisaoRow[],
+    );
+    const [histograma] = await db.execute(
+      sql.raw(CALIBRACAO_REVISAO_DISTRIBUICAO_RODADAS_SQL),
+    );
+    const distribuicaoRodadas = montarDistribuicaoRodadasRevisao(
+      histograma as unknown as DistribuicaoRodadasRow[],
+    );
+    return { itens, distribuicaoRodadas, geradoEm: new Date().toISOString() };
   }
 
   /** Agregação somente leitura das durações observadas pelo Motor. */
