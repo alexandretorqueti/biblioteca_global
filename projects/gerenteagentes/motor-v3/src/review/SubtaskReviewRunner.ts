@@ -170,7 +170,12 @@ export interface SubtaskReviewRunnerConfig {
    * legados).
    */
   capacityPort?: ReviewCapacityPort | null
-  /** Teto de espera por cota antes do fail-open; default 4 min (spec 3–5 min). */
+  /**
+   * Teto de espera por cota antes do fail-open; default
+   * `MOTOR_REVIEW_CAPACITY_WAIT_MAX_MS` (env, ms) ou 4 min (spec 3–5 min).
+   * task-p2-1234/1981 (a): teto configurável por ambiente para a espera
+   * level-triggered da revisão.
+   */
   capacityWaitCeilingMs?: number
   /** Intervalo de reavaliação da cadeia durante a espera; default 15 s. */
   capacityRetryIntervalMs?: number
@@ -398,6 +403,14 @@ const ANALYST_CHAIN_SQL = `SELECT selection.model, selection.provider FROM proje
 /** Motivo durável registrado quando o teto de espera de cota estoura (fail-open). */
 export const REVIEW_CAPACITY_WAIT_REASON = 'review_capacity_wait'
 
+/**
+ * task-p2-1234/1981 (c): motivo durável quando a cadeia ANALYST não tem provider
+ * derivável (`unresolved_provider`) e o pin também não deriva — a rodada fecha em
+ * fail-open SEM dispatch às cegas com provider NULL (espelho do bloqueio durável
+ * `provider_config_unresolved` do DEV, adaptado à semântica fail-open da revisão).
+ */
+export const REVIEW_PROVIDER_UNRESOLVED_REASON = 'review_provider_unresolved'
+
 /** Teto de espera por cota antes do fail-open (spec: ~3–5 min; default 4 min). */
 export const REVIEW_CAPACITY_WAIT_CEILING_MS = 4 * 60 * 1000
 /** Intervalo de reavaliação da cadeia durante a espera (level-triggered). */
@@ -495,7 +508,13 @@ export class SubtaskReviewRunner {
     this.now = config.now ?? (() => Date.now())
     this.emitEvent = config.emitEvent ?? null
     this.capacityPort = config.capacityPort ?? null
-    this.capacityWaitCeilingMs = positiveInt(config.capacityWaitCeilingMs, REVIEW_CAPACITY_WAIT_CEILING_MS)
+    // task-p2-1234/1981 (a): teto da espera configurável por ambiente
+    // (`MOTOR_REVIEW_CAPACITY_WAIT_MAX_MS`, em ms); config explícita tem
+    // precedência; valor inválido/ausente cai no default (4 min, spec 3–5).
+    this.capacityWaitCeilingMs = positiveInt(
+      config.capacityWaitCeilingMs ?? process.env.MOTOR_REVIEW_CAPACITY_WAIT_MAX_MS,
+      REVIEW_CAPACITY_WAIT_CEILING_MS,
+    )
     this.capacityRetryIntervalMs = positiveInt(config.capacityRetryIntervalMs, REVIEW_CAPACITY_RETRY_INTERVAL_MS)
     this.reviewLeaseTtlMs = positiveInt(config.reviewLeaseTtlMs, REVIEW_LEASE_TTL_MS)
   }
@@ -586,6 +605,24 @@ export class SubtaskReviewRunner {
               capacityWaitReason: REVIEW_CAPACITY_WAIT_REASON,
               reservedModel: null,
               reservedProvider: waited.provider ?? null,
+            }
+          }
+          // task-p2-1234/1981 (c): `unresolved_provider` sem provider derivável
+          // (nem da linha da cadeia, nem do pin `restrictToModel`) → FAIL-OPEN com
+          // motivo durável próprio: nenhuma sessão é despachada às cegas com
+          // provider NULL. Derivável (ex.: pin com prefixo org/) → paridade com a
+          // subtarefa 2: sessão roda com lease no par derivado.
+          if (waited.unresolved) {
+            const derivable = derivePairProvider(pairs.find(pair => pair.model === model) ?? { model })
+              || (input.restrictToModel ? providerFromModel(input.restrictToModel) : null)
+            if (!derivable) {
+              return {
+                ...this.unavailableOutcome(modelsTried, attemptsMade, new Error(REVIEW_PROVIDER_UNRESOLVED_REASON)),
+                chain: fullChain,
+                capacityWaitReason: REVIEW_PROVIDER_UNRESOLVED_REASON,
+                reservedModel: null,
+                reservedProvider: null,
+              }
             }
           }
           // Regra de ouro (2026-12-07): quem conta a cota é quem executa — a
@@ -753,15 +790,25 @@ export class SubtaskReviewRunner {
    */
   private async acquireReviewCapacity(
     chain: ProviderChainPair[],
-  ): Promise<{ kind: 'selected'; model: string; provider: string } | { kind: 'exhausted'; provider: string | null }> {
+  ): Promise<
+    | { kind: 'selected'; model: string; provider: string; unresolved?: boolean }
+    | { kind: 'exhausted'; provider: string | null }
+  > {
     const deadline = this.now() + this.capacityWaitCeilingMs
     let saturatedProvider: string | null = null
     for (;;) {
       const selection = await this.reviewChainSelection(chain)
       if (selection.kind === 'selected') return { kind: 'selected', model: selection.model, provider: selection.provider }
       if (selection.kind === 'provider_limit') saturatedProvider = selection.provider
-      // Falta de decisão por provider (cooldown/cadeia vazia/sem provider):
-      // roda sem lease — fail-open deliberado da revisão (D2).
+      // task-p2-1234/1981 (c): `unresolved_provider` = pares SEM provider
+      // derivável (não há cota em disputa — esperar seria inútil). A decisão é do
+      // chamador: fail-open com motivo durável quando também não há par
+      // derivável (pin/prefixo); NUNCA dispatch às cegas com provider NULL.
+      if (selection.kind === 'unresolved_provider') {
+        return { kind: 'selected', model: '', provider: '', unresolved: true }
+      }
+      // (d) `defer_chain` (cooldown/cadeia vazia/sem porta/falha de infra):
+      // mantém o comportamento atual — roda sem lease (fail-open D2).
       if (selection.kind !== 'provider_limit') return { kind: 'selected', model: '', provider: '' }
       if (this.now() >= deadline) {
         return { kind: 'exhausted', provider: saturatedProvider }
@@ -1003,6 +1050,10 @@ export class SubtaskReviewRunner {
     first = enforcedFirst.opinion
     if (enforcedFirst.reminded) remindersSent += 1
     if (enforcedFirst.justificationMissing) pushRunnerWarning(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)
+    // task-p2-1234/1981 (b): o motivo durável da espera de capacidade vira
+    // warning da rodada — chega persistido em motor_subtask_reviews.warnings,
+    // no motor_operation_log (result.warnings) e no payload do evento §6.
+    if (first.capacityWaitReason) pushRunnerWarning(first.capacityWaitReason)
 
     // Chain V6: modelos enabled da cadeia ANALYST (a query já exclui cooldown),
     // na forma canônica do projeto — mesma identidade usada pelo emissor.
@@ -1056,6 +1107,9 @@ export class SubtaskReviewRunner {
         second = enforcedSecond.opinion
         if (enforcedSecond.reminded) remindersSent += 1
         if (enforcedSecond.justificationMissing) pushRunnerWarning(REVIEW_JUSTIFICATIVA_AUSENTE_WARNING)
+        // task-p2-1234/1981 (b): idem para a 2ª opinião (falha de capacidade na
+        // coleta da 2ª também deixa evidência durável na rodada, sem bloquear).
+        if (second.capacityWaitReason) pushRunnerWarning(second.capacityWaitReason)
 
         const secondOpinion = this.buildResolverOpinion(second, input, materialKind, secondDurationMs)
         if (secondOpinion) {
@@ -1438,6 +1492,9 @@ export class SubtaskReviewRunner {
           effectiveConfidence: resolution.effective_confidence,
           divergent: resolution.divergent,
           warnings: outcome.warnings,
+          // task-p2-1234/1981 (b): motivo durável visível no evento §6 da rodada.
+          capacityWaitReason: outcome.firstOpinion?.capacityWaitReason
+            ?? outcome.secondOpinion?.capacityWaitReason ?? null,
           models: resolution.opinions.map(opinion => opinion.model),
         },
         deps: { pool: this.db },

@@ -505,6 +505,10 @@ export async function recordReviewRoundAudit(params: {
           confidenceEffective,
           warnings: Array.isArray(params.outcome.warnings) ? [...params.outcome.warnings] : [],
           materialKind: params.materialKind,
+          // task-p2-1234/1981 (b): motivo durável da espera de capacidade (fail-open)
+          // visível na trilha do motor_operation_log — `null` fora do gate.
+          capacityWaitReason: params.outcome.firstOpinion?.capacityWaitReason
+            ?? params.outcome.secondOpinion?.capacityWaitReason ?? null,
         },
       }
       await audit.log.append(entry)
