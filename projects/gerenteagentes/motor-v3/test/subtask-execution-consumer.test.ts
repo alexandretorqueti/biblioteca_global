@@ -52,6 +52,37 @@ describe('SubtaskExecutionConsumer', () => {
     }))
   })
 
+  it('b3678: ao reutilizar worktree, o DEV recebe a base persistida e nao o HEAD do re-preparo', async () => {
+    // Reuso de worktree (retry pos-desbloqueio): o preparador devolve
+    // baseCommit = HEAD atual da branch — que pode ser a propria entrega
+    // commitada da subtarefa. Se esse valor for ao contexto, hasCommittedDelivery
+    // se autocancela (head === base) e o gate requeima as tentativas (3678/1965).
+    const reusedContext = {
+      ...context,
+      workspacePath: '/worktree',
+      workspaceBranch: 'motor-v3/task/901/a1',
+      workspaceBaseCommit: 'anchor-primeira-preparacao',
+    }
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(reusedContext),
+      getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+      recordModelFailure: vi.fn().mockResolvedValue(undefined),
+      recordWorkspace: vi.fn().mockResolvedValue(undefined),
+      finishExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'completed-1', type: 'SUBTASK_EXECUTION_COMPLETED' }),
+    }
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'motor-v3/task/901/a1', baseCommit: 'head-com-entrega' }) }
+    const worker = { executeTask: vi.fn().mockResolvedValue({ success: true, response: 'Feito ::DONE::', attempts: 1 }) }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(message)
+
+    expect(worker.executeTask).toHaveBeenCalledWith(
+      expect.objectContaining({ baseCommitSha: 'anchor-primeira-preparacao', worktreePath: '/worktree' }),
+      expect.any(Object), ['modelo-a'], expect.any(Function), undefined, false, expect.any(Number), false,
+    )
+  })
+
   it('persiste o fallback legado como no_code_change após evidência validada', async () => {
     const legacyContext = { ...context, completionKind: null }
     const repository = {
