@@ -129,6 +129,102 @@ describe('WorkerLauncher', () => {
     }
   })
 
+  const makeMergedDeliveryWorkspace = () => {
+    const repo = mkdtempSync(`${tmpdir()}/motor-merged-delivery-`)
+    execFileSync('git', ['init', '-b', 'base-desenvolvimento'], { cwd: repo })
+    execFileSync('git', ['config', 'user.name', 'test'], { cwd: repo })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+    writeFileSync(`${repo}/App.ts`, 'BASE\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: repo })
+    const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo }).toString().trim()
+    execFileSync('git', ['checkout', '-b', 'feat-side'], { cwd: repo })
+    writeFileSync(`${repo}/App.ts`, 'FEAT\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'feat side'], { cwd: repo })
+    execFileSync('git', ['checkout', '-b', 'motor-v3-work/subtask-syncfix-x-1965-a1', base], { cwd: repo })
+    writeFileSync(`${repo}/App.ts`, 'BASE+FIX\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'dev side'], { cwd: repo })
+    try {
+      execFileSync('git', ['merge', '--no-ff', '--no-edit', 'feat-side'], { cwd: repo })
+    } catch {
+      // conflito esperado: é exatamente a situação de uma subtarefa de syncfix
+    }
+    writeFileSync(`${repo}/App.ts`, 'RESOLVED\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'merge resolvido'], { cwd: repo })
+    return { repo, base }
+  }
+
+  it('reconhece merge commitado como entrega de sessão DEV comum (bloqueio 3677)', async () => {
+    const { repo, base } = makeMergedDeliveryWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-syncfix-x-1965-a1'
+      mockContext.subtaskId = 1965
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Reproduzi o merge base→feat e resolvi os conflitos. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+
+      const result = await launcher.executeTask(mockContext, 'Resolver conflitos base→feat')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: true, buildPassed: true })
+      expect(mocks.runBuild.handler).toHaveBeenCalledTimes(1)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('não confunde fast-forward de sync com entrega commitada (merge presente em outro ref)', async () => {
+    const { repo, base } = makeMergedDeliveryWorkspace()
+    try {
+      // a preparação pode adiantar HEAD para o tip de outra branch (sync FF);
+      // esse estado é ponto de partida, não entrega desta subtarefa
+      execFileSync('git', ['branch', 'motor-v3-work/integration-syncfix-x', 'HEAD'], { cwd: repo })
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-syncfix-x-1965-a1'
+      mockContext.subtaskId = 1965
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Nada a fazer, o merge já está aqui. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+
+      const result = await launcher.executeTask(mockContext, 'Resolver conflitos base→feat')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toMatch(/não alterou o worktree autorizado/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('aceita entrega commitada também no caminho de sessão recuperada (bloqueio 3677)', async () => {
+    const { repo, base } = makeMergedDeliveryWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-syncfix-x-1965-a1'
+      mockContext.subtaskId = 1965
+      mockContext.baseCommitSha = base
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Sessão perdida confirmou o merge resolvido ::DONE::')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: true, buildPassed: true })
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
   it('aceita ::DONE:: sem diff no fluxo normal quando a base já é a entrega da subtarefa', async () => {
     const { repo, commit } = makeDeliveredWorkspace('motor-v3: tarefa setup-x, subtarefa 1 — estrutura mínima')
     try {

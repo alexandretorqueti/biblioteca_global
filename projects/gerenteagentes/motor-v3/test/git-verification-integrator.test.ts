@@ -47,6 +47,50 @@ describe('GitVerificationIntegrator', () => {
     expect((await execFileAsync('git', ['branch', '--show-current'], { cwd: repo })).stdout.trim()).toBe('base-desenvolvimento')
   })
 
+  it('absorve entrega cuja ponta é um merge de resolução, sem replay por cherry-pick (bloqueio 3677)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'motor-v3-integrator-merge-'))
+    const repo = join(root, 'repo')
+    const preparer = new GitWorktreePreparer(join(root, 'worktrees'))
+    await execFileAsync('git', ['init', '-b', 'base-desenvolvimento', repo])
+    await execFileAsync('git', ['config', 'user.email', 'motor@example.test'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.name', 'Motor Test'], { cwd: repo })
+    await writeFile(join(repo, 'App.ts'), 'BASE\n')
+    await execFileAsync('git', ['add', '.'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'base'], { cwd: repo })
+    await execFileAsync('git', ['checkout', '-b', 'feat-side'], { cwd: repo })
+    await writeFile(join(repo, 'App.ts'), 'FEAT\n')
+    await execFileAsync('git', ['commit', '-am', 'feat side'], { cwd: repo })
+    await execFileAsync('git', ['checkout', 'base-desenvolvimento'], { cwd: repo })
+    await writeFile(join(repo, 'App.ts'), 'BASE2\n')
+    await execFileAsync('git', ['commit', '-am', 'base side concorrente'], { cwd: repo })
+
+    const workspace = await preparer.prepare({ taskId: 'task-sync', subtaskId: 1965, repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    // o DEV reproduz o merge pedido, resolve o conflito e commita — árvore limpa
+    await execFileAsync('git', ['merge', '--no-ff', '--no-edit', 'feat-side'], { cwd: workspace.path }).catch(() => undefined)
+    await writeFile(join(workspace.path, 'App.ts'), 'RESOLVED\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: workspace.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'merge resolvido'], { cwd: workspace.path })
+    const context = {
+      taskId: 'task-sync', databaseTaskId: 1, subtaskId: 1965, seq: 1, taskTitle: 'T', taskDescription: '', title: 'S', scope: '', acceptanceCriteria: [], deliverables: [],
+      projectSlug: 'p', repoPath: repo, baseBranch: 'base-desenvolvimento', buildCommand: 'true', testCommand: 'true',
+      agentId: 'a', workspacePath: workspace.path, workspaceBranch: workspace.branch, workspaceBaseCommit: workspace.baseCommit,
+    }
+
+    const integrator = new GitVerificationIntegrator(preparer)
+    const result = await integrator.verifyAndIntegrate(context)
+
+    const integration = await preparer.prepareIntegration({ taskId: 'task-sync', repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    expect(await readFile(join(integration.path, 'App.ts'), 'utf8')).toBe('RESOLVED\n')
+    // A ponta integrada É o merge do dev (fast-forward), não um replay linear:
+    // `rev-list --no-merges` descartaria a resolução e o replay dos patches
+    // laterais recriaria o conflito que a entrega acabou de resolver.
+    expect(result.integrationCommitSha).toBe(result.commitSha)
+    const retried = await integrator.verifyAndIntegrate(context)
+    expect(retried).toEqual(result)
+    const { stdout: baseHead } = await execFileAsync('git', ['rev-parse', 'base-desenvolvimento'], { cwd: repo })
+    expect(baseHead.trim()).not.toBe(result.commitSha)
+  })
+
   it('rejeita no gate uma migration adicionada sem entrada no journal', async () => {
     const root = await mkdtemp(join(tmpdir(), 'motor-v3-integrator-journal-'))
     const repo = join(root, 'repo')
