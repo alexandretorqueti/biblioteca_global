@@ -91,7 +91,15 @@ export interface SubtaskExecutionContext {
   completionKind: string | null
   /** Generation da subtarefa (1 = original, 2+ = ajustes incrementais). */
   generation: number
-  /** T8: ID do agente analista da tarefa (tarefas.agente_id). */
+  /**
+   * T8: ID do agente analista do projeto (agentes.id = projetos_captados.agente_id).
+   * NÃO existe coluna `tarefas.agente_id` no schema — a coluna foi removida pela
+   * migration 0003 e o vínculo agente↔tarefa é sempre via projeto (incidente
+   * task-p2-1238: `t.agente_id` na query de getExecutionContext derrubava todo
+   * SUBTASK_EXECUTION_REQUESTED com ER_BAD_FIELD_ERROR). Hoje projeta o MESMO
+   * agente do `agentId` (DEV); o campo existe para o dia em houver analista
+   * por tarefa. Teste de regressão: test/development-execution-context-columns.test.ts.
+   */
   analystAgentId?: string | null
   /** T8: ID numérico da tarefa no banco (databaseTaskId já existe, mas alias explícito). */
   taskNumericId?: number
@@ -623,7 +631,7 @@ export class MySqlDevelopmentExecutionRepository {
               t.funcionalidade_id, fn.slug AS funcionalidade_slug,
               pmc.build_command, pmc.unit_test_command,
               COALESCE(NULLIF(a.openclaw_agent_id, ''), NULLIF(a.nome, ''), 'biblioteca-global', '') AS agent_id,
-              t.agente_id AS analyst_agent_id,
+              COALESCE(NULLIF(a.openclaw_agent_id, ''), NULLIF(a.nome, ''), 'biblioteca-global', '') AS analyst_agent_id,
               s.workspace_path, s.workspace_branch, s.workspace_base_commit
          FROM tarefas t
          INNER JOIN subtarefas s ON s.tarefa_id = t.id
