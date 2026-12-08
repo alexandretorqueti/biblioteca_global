@@ -41,6 +41,7 @@ import { ConsoleHttpApi } from './analysis/ConsoleHttpApi.js'
 import { ContractArtifactStore } from './analysis/ContractArtifactStore.js'
 import { ManagedAnalysisPromptResolver } from './analysis/ManagedAnalysisPromptResolver.js'
 import { createAnalystModelChainResolver } from './analysis/AnalystModelChain.js'
+import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderModelMismatchAlert.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
@@ -312,6 +313,10 @@ async function start() {
     const contractArtifactStore = new ContractArtifactStore(process.env.MOTOR_AGENT_WORKSPACES_ROOT, consoleApi)
     const analystSessionRows = new Map<string, number>()
     const analystSessionSequences = new Map<string, number>()
+    // task-p2-1239 subtarefa 5: alerta estruturado de divergência
+    // provider reservado × modelo efetivo da sessão de análise (fail-open,
+    // precedente do canal: `provider_config_unresolved` em console.warn JSON).
+    const analystProviderMismatchAlert = createAnalystProviderModelMismatchAlert(pool)
     const resolveTaskNumericId = async (taskId: string): Promise<number | null> => {
       const [rows] = await pool.query<any[]>('SELECT id FROM tarefas WHERE external_id = ? LIMIT 1', [taskId])
       if (rows[0]?.id) return Number(rows[0].id)
@@ -366,6 +371,16 @@ async function start() {
           `UPDATE motor_active_executions SET model=? WHERE execution_id=? AND phase='analysis'`,
           [context.model ?? 'console-default', context.executionId],
         )
+        // Observabilidade (task-p2-1239 subtarefa 5): se o modelo da sessão
+        // pertence a outro provider além do par reservado pelo gate, logar
+        // `provider_model_mismatch`. O helper nunca lança — a sessão não é
+        // bloqueada em hipótese alguma (fail-open preservado).
+        await analystProviderMismatchAlert({
+          taskId: context.taskId,
+          executionId: context.executionId,
+          tarefaId,
+          effectiveModel: context.model ?? 'console-default',
+        })
       }),
       onSessionResumed: async (session, context) => auditAnalyst(async () => {
         const [rows] = await pool.query<any[]>(`SELECT s.id, COALESCE(MAX(m.sequence_number), 0) AS last_sequence
