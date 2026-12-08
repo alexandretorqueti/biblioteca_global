@@ -355,7 +355,15 @@ export class SubtaskExecutionConsumer {
       repoPath: execution.repoPath,
       worktreePath: workspace.path,
       branchName: workspace.branch,
-      baseCommitSha: workspace.baseCommit,
+      // b3678 (subtarefa 1965, 2ª exaustão): ao reutilizar um worktree existente
+      // (retry pós-desbloqueio), o preparador devolve baseCommit = HEAD atual da
+      // branch — que pode ser a PRÓPRIA entrega commitada da subtarefa. Usá-la no
+      // contexto autocancela o gate de entrega commitada (`head === base` → false)
+      // e o integrador passa a ver faixa base..tip vazia. O marco de gate/integração
+      // é a base PERSISTIDA no claim (mesma fonte do caminho de sessão recuperada,
+      // line ~543); o valor do preparador vale apenas na primeira preparação,
+      // quando nada foi registrado ainda.
+      baseCommitSha: execution.workspaceBaseCommit || workspace.baseCommit,
       baselineRunId,
       buildCommand: execution.buildCommand,
       testCommand: execution.testCommand,
@@ -592,12 +600,12 @@ export class SubtaskExecutionConsumer {
       ...(execution.completionKind ? [execution.completionKind] : []),
     )
     const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
-      ? await this.repository.completeNoCodeExecution(execution, input.message, input.response, result.legacyNoCodeChange === true)
+      ? await this.repository.completeNoCodeExecution(execution, input.message, result.response ?? input.response, result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, input.message, result)
     await this.recordEvent(input.message.taskId, next.type, { subtaskId, executionId: input.message.executionId, success: result.success, recovered: true })
     await this.repository.closeDevelopmentSession?.(subtaskId, input.sessionId, input.sessionKey, result.success)
     const artifactCheck = result.success && execution.completionKind === 'external_operation'
-      ? await this.checkExternalOperationArtifacts(operationId, 2, input.message, execution, context.worktreePath, input.response)
+      ? await this.checkExternalOperationArtifacts(operationId, 2, input.message, execution, context.worktreePath, result.response ?? input.response)
       : { logEntries: 0 }
     await this.log(operationId, 2 + artifactCheck.logEntries, input.message, {
       phase: 'completed', outcome: result.success ? 'succeeded' : 'failed', subtaskId,

@@ -230,7 +230,7 @@ it("renderiza as 9 colunas do fluxo principal e as 3 do raio de exceções", asy
   ]) {
     expect(screen.getByTestId(`kanban-coluna-${status}`)).toBeInTheDocument()
   }
-  expect(screen.getByText("Falha publish")).toBeInTheDocument()
+  expect(screen.getByText("Falha de publicação")).toBeInTheDocument()
 })
 
 // ---------------------------------------------------------------------------

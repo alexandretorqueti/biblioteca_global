@@ -147,7 +147,7 @@ const ROTULOS_STATUS: Record<StatusPeca, string> = {
   publicada: "Publicada",
   analisando: "Analisando",
   falho: "Falho",
-  falha_publish: "Falha publish",
+  falha_publish: "Falha de publicação",
   cancelado: "Cancelado",
 }
 

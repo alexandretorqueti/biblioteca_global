@@ -4,13 +4,28 @@
  * subtarefa 4; REQ-NF-001/002/003). Orquestra o ciclo real em sandbox —
  * criar pedido (API pública) → checkout → webhook 1ª transição →
  * provisionando (worker) → entregue — sobre Nest bootado + MySQL real do
- * projeto `vitrine-ia-loja-de-atendentes-virtuais` + disco, com os três
- * provedores EXTERNOS forjados nos tokens de transporte
- * (`PSP_BILLING_GATEWAY`, `OPENCLAW_CONSOLE_TRANSPORTE`,
- * `PERSONALIDADE_TRANSPORTE`): nenhuma chamada de rede real sai do processo,
+ * projeto `vitrine-ia-loja-de-atendentes-virtuais` + disco, com os DOIS
+ * tokens de transporte externos forjados (`PSP_BILLING_GATEWAY`,
+ * `OPENCLAW_CONSOLE_TRANSPORTE`) e a BRIDGE do Forjador forjada
+ * (`ForjadorBridgeService`): nenhuma chamada de rede real sai do processo,
  * mas toda a lógica de serviço/persistência exercitada é a real. No padrão
  * de `gestao-tarefas-global-fluxo-e2e.functional.spec` (excluída do
  * `npm test`; rodar separadamente).
+ *
+ * A cadeia de personalidade é a de PRODUÇÃO, SEM forja do transporte (D3 —
+ * 2026-12-07): `VitrinePersonalidadeService` → `PersonalidadeForjadorAdapter`
+ * (binding padrão do módulo, nenhum override injetado por esta spec) →
+ * `ForjadorService` real, que persiste a persona em `core.personas_forjadas`.
+ * A ÚNICA costura forjada é a `ForjadorBridge` (sessão/console do agente
+ * `definicaopersonalidadeagentes`): `resolveSession` devolve sessão nova,
+ * `send` captura o prompt, `describe` devolve status 'idle' e `history`
+ * devolve a mensagem do agente com os três blocos delimitados
+ * (`<<<SOUL.md>>>` / `<<<IDENTITY.md>>>` / `<<<AGENTS.md>>>`) que o parser
+ * determinístico do adapter converte em payload v1. O request ao Forjador é
+ * capturado por `vi.spyOn` PASS-THROUGH em `ForjadorService.forjarPersona`
+ * (sem `mockImplementation`): `correlationId`, `tenantSlug`, descrição
+ * composta (nome do negócio + descrição + texto livre) e arquivos são
+ * assertados sobre a chamada real.
  *
  * Cobertura por critério de aceite:
  * 1. e2e criado→pago→provisionado→entregue: cada GET de acompanhamento
@@ -19,15 +34,17 @@
  *    da resposta pública — prova de que o contrato não vaza internos);
  * 2. webhook duplicado NÃO re-dispara ingest nem provisionamento
  *    (`duplicate: true`, contadores de kick e do spy do ingest congelados);
- * 3. saída fora do contrato do provedor de personalidade → retry com backoff
+ * 3. saída fora do contrato do provedor de personalidade (blocos do Forjador
+ *    válidos para `parseForjadorResponse`, mas IDENTITY.md sem rótulo de nome
+ *    → `PersonalidadeContratoError` no parser do adapter) → retry com backoff
  *    exponencial (deadlines 120s → 240s no mapa interno + logs correlacionados)
  *    e, esgotadas as tentativas, pedido `falha` + agente `falha` + alerta
  *    PERSISTIDO em `alertas_falha` (subtarefa 2) + sender chamado exatamente
  *    uma vez; alerta visível à Global via GET `/api/vitrine/admin/alertas`;
  * 4. rastreabilidade pedido↔agente em todas as camadas: linha única em
  *    `agentes_provisionados` por pedido (UNIQUE), nome/workspace do agente no
- *    console carregando o id do pedido, `correlationId` do request de
- *    personalidade, AGENTS.md/MEMORY.md do agente com o número do pedido,
+ *    console carregando o id do pedido, `correlationId`/`tenantSlug` do
+ *    request ao Forjador, AGENTS.md/MEMORY.md do agente com o número do pedido,
  *    carimbo `pedidos.linkAgente` e logs do worker citando pedido+agente;
  * 5. esteira de LGPD (subtarefa 1) no caminho feliz: export → retifica →
  *    elimina sobre o pedido entregue, com auditoria core `tipoDado='pedido'`
@@ -58,6 +75,7 @@
  * intervalo de 120s — determinístico e sem tocar pedidos de outras execuções.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import type { MockInstance } from "vitest"
 import { Test } from "@nestjs/testing"
 import { Logger } from "@nestjs/common"
 import type { INestApplication } from "@nestjs/common"
@@ -82,6 +100,7 @@ import {
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import {
   logsAcessoDadosSensiveis,
+  personasForjadas,
   projetos,
   projetosUsuarios,
   usuarios,
@@ -116,11 +135,6 @@ import {
   type WhatsappVitrineTransporte,
 } from "../../vitrine-whatsapp/whatsapp.tipos"
 import { VitrineIngestService } from "../../vitrine-ingest/vitrine-ingest.service"
-import {
-  PERSONALIDADE_TRANSPORTE,
-  type PersonalidadeTransporte,
-  type PersonalidadeTransporteParams,
-} from "../../vitrine-personalidade/personalidade.tipos"
 import { VitrinePersonalidadeService } from "../../vitrine-personalidade/personalidade.service"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
@@ -130,6 +144,9 @@ import type { ArquivosContexto, CriarAgenteRequest } from "../../vitrine-provisi
 import { VitrineProvisionamentoService } from "../../vitrine-provisionamento/provisionamento.service"
 import { VitrineProvisionamentoWorker } from "../../vitrine-provisionamento/provisionamento.worker"
 import { VitrinePedidosEmailService } from "../vitrine-pedidos-email.service"
+import { ForjadorBridgeService } from "../../forjador/forjador.bridge"
+import { ForjadorService } from "../../forjador/forjador.service"
+import type { ForjadorBridge } from "../../forjador/forjador.types"
 
 const hasMysql = Boolean(process.env.MYSQL_HOST)
 
@@ -141,7 +158,12 @@ process.env.VITRINE_INGEST_TIMEOUT_MS ??= "30000"
 process.env.VITRINE_PERSONALIDADE_AGENT_ID ??= "e2e-agente-personalidade-fake"
 process.env.VITRINE_PERSONALIDADE_TIMEOUT_MS ??= "30000"
 process.env.VITRINE_AGENTE_WORKSPACE_ROOT ??= "/tmp/vitrine-e2e-workspaces"
-process.env.VITRINE_WEB_BASE_URL ??= "https://vitrine-e2e.example.test"
+// Forçada (não `??=`): o ConfigModule do AppModule lê o .env da raiz por
+// cima do process.env — se o ambiente trouxer VITRINE_WEB_BASE_URL=http://…,
+// a guarda HTTPS do checkout MP (bug D2) quebraria o e2e. A base do e2e é
+// sempre https determinística; a guarda em si é coberta no spec unitário
+// (vitrine-pedidos-checkout-webhook).
+process.env.VITRINE_WEB_BASE_URL = "https://vitrine-e2e.example.test"
 process.env.VITRINE_DOCUMENTOS_DIR ??= "/tmp/vitrine-e2e-docs"
 const DIR_DOCUMENTOS = process.env.VITRINE_DOCUMENTOS_DIR ?? "/tmp/vitrine-e2e-docs"
 const BASE_URL = process.env.VITRINE_WEB_BASE_URL ?? "https://vitrine-e2e.example.test"
@@ -153,6 +175,72 @@ const ASSINATURA_E2E = "assinatura-e2e-mp"
 /** Intervalo/backoff do worker dirigido pela suíte (120s → 240s no 2º retry). */
 const INTERVALO_WORKER_MS = 120_000
 const MAX_TENTATIVAS = 3
+
+/**
+ * Tenant com que o adapter carimba o request ao Forjador (default de
+ * `EnvService.vitrinePersonalidadeTenantSlug`, o mesmo do `.env.example`).
+ */
+const TENANT_SLUG_VITRINE = "vitrine-ia-loja-de-atendentes-virtuais"
+
+// ── Documentos que a bridge forjada devolve ao Forjador ────────────────────
+// Blocos VÁLIDOS para o parser do adapter: IDENTITY.md com Nome/Papel/Missão
+// rotulados, SOUL.md com estilo/formalidade/vocabulário e AGENTS.md com
+// regras + transbordo. Conteúdo determinístico (sem datas/aleatoriedade).
+const SOUL_E2E = `# SOUL.md — Persona E2E
+
+## Estilo
+
+Atendimento cordial e direto, focado em resolver o que o cliente precisa.
+
+## Vocabulario
+
+- agenda
+- cliente
+
+## Formalidade
+
+neutro
+
+## Emojis
+
+nao
+`
+const IDENTITY_E2E = `# Identidade
+Nome: Atendente E2e
+Papel: atendente virtual do negocio
+Missao: atender clientes e registrar pedidos.
+## Tracos
+- cordial
+- objetiva
+`
+// Fora do contrato SEMÂNTICO do v1: os blocos são válidos para
+// `parseForjadorResponse`, mas falta o rótulo de nome → o parser do adapter
+// lança `PersonalidadeContratoError`.
+const IDENTITY_SEM_NOME_E2E = `# Identidade
+Papel: atendente virtual do negocio
+Missao: atender clientes e registrar pedidos.
+## Tracos
+- cordial
+- objetiva
+`
+const AGENTS_E2E = `# Regras de Conduta
+Situacao: Cliente pergunta preco
+Acao: Informar a tabela oficial do negocio.
+# Transbordo
+Ativo: sim
+- Cliente pede atendimento humano
+Mensagem: Vou chamar uma pessoa do time.
+`
+
+/** Resposta bruta do agente do Forjador nos três blocos delimitados. */
+function blocosForjador(modo: "valido" | "fora-contrato"): string {
+  const identity = modo === "fora-contrato" ? IDENTITY_SEM_NOME_E2E : IDENTITY_E2E
+  return [
+    `<<<SOUL.md>>>\n${SOUL_E2E}\n<<<END SOUL.md>>>`,
+    `<<<IDENTITY.md>>>\n${identity}\n<<<END IDENTITY.md>>>`,
+    `<<<AGENTS.md>>>\n${AGENTS_E2E}\n<<<END AGENTS.md>>>`,
+  ].join("\n")
+}
 
 function sufixoUnico(): string {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
@@ -247,14 +335,12 @@ describe.skipIf(!hasMysql)(
       criacoes: [] as CriarAgenteRequest[],
       escritas: [] as Array<{ agentId: string; files: ArquivosContexto }>,
     }
-    const personalidadeState = {
-      requests: Array<{
-        nomeNegocio?: string
-        descricaoNegocio?: string
-        textoLivre?: string
-        arquivos?: Array<{ nome: string; conteudo: string }>
-        correlationId?: string
-      }>(),
+    // Estado do Forjador (transporte de personalidade 100% real): a bridge é
+    // a única costura forjada — guarda os prompts recebidos e alterna o modo
+    // da resposta entre blocos válidos e fora do contrato semântico do v1.
+    const forjadorState = {
+      prompts: [] as string[],
+      sessoes: 0,
       modo: "valido" as "valido" | "fora-contrato",
     }
 
@@ -317,42 +403,24 @@ describe.skipIf(!hasMysql)(
       },
     }
 
-    const personalidadeTransporteStub: PersonalidadeTransporte = {
-      async enviar(params: PersonalidadeTransporteParams) {
-        personalidadeState.requests.push(params.request)
-        if (personalidadeState.modo === "fora-contrato") {
-          // Resposta plausível de LLM, mas FORA do contrato v1 — o parse
-          // tipado (PersonalidadeContratoError) deve propagar para o worker.
-          return { resposta: "Oi! Sou um texto livre, não um contrato de personalidade." }
-        }
-        return {
-          contratoVersao: 1,
-          identidade: {
-            nome: "Atendente E2e",
-            papel: "atendente virtual da barbearia",
-            missao: "agendar cortes e informar preços",
-            tracos: ["objetiva", "cordial"],
-          },
-          tom: {
-            estilo: "direto e simpático",
-            formalidade: "neutro",
-            vocabulario: ["cliente", "agenda"],
-            usarEmojis: false,
-          },
-          regras: [
-            {
-              situacao: "cliente pergunta preço",
-              acao: "informa a tabela oficial do negócio",
-            },
-          ],
-          transbordo: {
-            ativo: true,
-            condicoes: ["reclamação não resolvida"],
-            mensagem: "vou chamar uma pessoa do time",
-          },
-          correlationId: params.request.correlationId,
-          geradoEm: "2026-11-29T00:00:00Z",
-        }
+    // Bridge do Forjador forjada (única costura fake do caminho de
+    // personalidade): o `ForjadorService` real roda inteiro — resolve sessão,
+    // envia o prompt (capturado), espera ficar 'idle' e lê o histórico com os
+    // três blocos delimitados. A persona é persistida em `core.personas_forjadas`
+    // e o adapter real a converte em payload v1.
+    const forjadorBridgeStub: ForjadorBridge = {
+      async resolveSession(input) {
+        forjadorState.sessoes += 1
+        return { sessionKey: input.sessionKey, existing: false }
+      },
+      async send(input) {
+        forjadorState.prompts.push(input.text)
+      },
+      async describe() {
+        return { status: "idle", hasActiveRun: false }
+      },
+      async history() {
+        return [{ role: "agent", text: blocosForjador(forjadorState.modo) }]
       },
     }
 
@@ -379,6 +447,12 @@ describe.skipIf(!hasMysql)(
     let worker: VitrineProvisionamentoWorker
     let backoffInterno: Map<number, number>
     let ingestSpy: { mock: { calls: unknown[] } }
+    /**
+     * Spy PASS-THROUGH (sem `mockImplementation`) no método real do
+     * `ForjadorService` obtido do módulo — captura o `ForjarPersonaRequest`
+     * montado pelo adapter (correlationId/tenantSlug/descrição/arquivos).
+     */
+    let forjarPersonaSpy: MockInstance<ForjadorService["forjarPersona"]>
 
     // ═════════════════════════════════ helpers de fluxo ═════════════════════
 
@@ -488,8 +562,11 @@ describe.skipIf(!hasMysql)(
         .useValue(gatewayStub)
         .overrideProvider(OPENCLAW_CONSOLE_TRANSPORTE)
         .useValue(consoleTransporteStub)
-        .overrideProvider(PERSONALIDADE_TRANSPORTE)
-        .useValue(personalidadeTransporteStub)
+        // Personalidade: NENHUM override do transporte — o binding padrão do
+        // módulo (`PersonalidadeForjadorAdapter`) roda de verdade; a única
+        // costura é a bridge do Forjador abaixo.
+        .overrideProvider(ForjadorBridgeService)
+        .useValue(forjadorBridgeStub)
         .overrideProvider(VITRINE_INTEGRACOES_TRANSPORTE)
         .useValue(transporteProibidoIntegracoes)
         .overrideProvider(WHATSAPP_VITRINE_TRANSPORTE)
@@ -569,6 +646,9 @@ describe.skipIf(!hasMysql)(
       )
       backoffInterno = (worker as unknown as { backoff: Map<number, number> }).backoff
       ingestSpy = vi.spyOn(app.get(VitrineIngestService, { strict: false }), "processarPedido")
+      // Pass-through: o adapter chama esta instância real por DI; o Forjador
+      // persiste em core.personas_forjadas e a bridge forjada responde.
+      forjarPersonaSpy = vi.spyOn(app.get(ForjadorService, { strict: false }), "forjarPersona")
 
       // Captura dos logs do pipeline (rastreabilidade pedido↔agente).
       for (const nivel of ["log", "warn", "error"] as const) {
@@ -597,6 +677,17 @@ describe.skipIf(!hasMysql)(
           }
         }
         if (coreDb) {
+          // Personas persistidas pelo Forjador REAL nesta suíte (core) — sem
+          // isso a execução deixaria material do e2e no Forjador.
+          const correlacoes = [pedidoA.id, pedidoB.id]
+            .filter((id) => id > 0)
+            .map((id) => `vitrine-provisionamento:pedido-${id}`)
+          if (correlacoes.length > 0) {
+            await coreDb
+              .delete(personasForjadas)
+              .where(inArray(personasForjadas.correlationId, correlacoes))
+              .catch(() => undefined)
+          }
           for (const u of usuariosCriados) {
             await coreDb.delete(projetosUsuarios).where(eq(projetosUsuarios.usuarioId, u.id))
             await coreDb.delete(usuarios).where(eq(usuarios.id, u.id))
@@ -806,13 +897,22 @@ describe.skipIf(!hasMysql)(
       expect(arquivo("MEMORY.md")).toContain(pedidoA.marcadorTxt)
       expect(arquivo("USER.md")).toContain(pedidoA.nomeNegocio)
 
-      // ── personalidade (serviço real com contrato v1 + transporte forjado) ──
-      expect(personalidadeState.requests).toHaveLength(1)
-      const reqPersonalidade = personalidadeState.requests[0]!
-      expect(reqPersonalidade.correlationId).toBe(`vitrine-provisionamento:pedido-${pedidoA.id}`)
-      expect(reqPersonalidade.descricaoNegocio).toContain(pedidoA.nomeNegocio)
-      expect(reqPersonalidade.textoLivre).toContain(pedidoA.marcadorTextoLivre)
-      expect(reqPersonalidade.arquivos?.[0]?.conteudo).toContain(pedidoA.marcadorTxt)
+      // ── personalidade: cadeia de PRODUÇÃO (adapter do Forjador real) ──
+      // Nenhum override do transporte: o adapter é o binding padrão do módulo,
+      // chama o Forjador por DI e a bridge forjada devolve os três blocos.
+      expect(forjarPersonaSpy.mock.calls, "uma chamada real ao Forjador por pedido").toHaveLength(1)
+      const reqForjador = forjarPersonaSpy.mock.calls[0]![0]
+      expect(reqForjador.correlationId).toBe(`vitrine-provisionamento:pedido-${pedidoA.id}`)
+      expect(reqForjador.tenantSlug).toBe(TENANT_SLUG_VITRINE)
+      // nomeNegocio + texto livre são dobrados em descricaoNegocio pelo adapter.
+      expect(reqForjador.descricaoNegocio).toContain(`Negócio: ${pedidoA.nomeNegocio}`)
+      expect(reqForjador.descricaoNegocio).toContain(pedidoA.marcadorTextoLivre)
+      expect(reqForjador.arquivos?.[0]?.conteudo).toContain(pedidoA.marcadorTxt)
+      // O Forjador abriu UMA sessão e recebeu o prompt com o material do pedido.
+      expect(forjadorState.sessoes).toBe(1)
+      expect(forjadorState.prompts).toHaveLength(1)
+      expect(forjadorState.prompts[0]).toContain(pedidoA.nomeNegocio)
+      expect(forjadorState.prompts[0]).toContain(pedidoA.marcadorTxt)
 
       // ── banco: agente único, ativo, com entregas ──
       const agentes = await pdb
@@ -1090,8 +1190,12 @@ describe.skipIf(!hasMysql)(
       )
     }, 120_000)
 
-    it("e2e-8: provedor fora do contrato → backoff exponencial; esgotado → pedido+agente 'falha', alerta persistido e sender único", async () => {
-      personalidadeState.modo = "fora-contrato"
+    it("e2e-8: Forjador fora do contrato v1 → backoff exponencial; esgotado → pedido+agente 'falha', alerta persistido e sender único", async () => {
+      // A bridge passa a devolver blocos VÁLIDOS para `parseForjadorResponse`
+      // (a persona fica 'completed' em core.personas_forjadas), mas o
+      // IDENTITY.md sem rótulo de nome é semanticamente inválido para o v1 →
+      // `PersonalidadeContratoError` no parser determinístico do adapter.
+      forjadorState.modo = "fora-contrato"
       relogioMs = Date.now()
 
       // ── tentativa 1 ──
@@ -1105,6 +1209,20 @@ describe.skipIf(!hasMysql)(
       // Nenhum agente no console: a personalidade falha ANTES da criação.
       expect(consoleState.criacoes).toHaveLength(1)
       expect(consoleState.criacoes.some((c) => c.name === `vitrine-pedido-${pedidoB.id}`)).toBe(false)
+      // A falha é do CONTRATO v1 (não do transporte): o Forjador respondeu,
+      // persistiu a persona 'completed' sem o rótulo de nome no IDENTITY.md.
+      expect(forjarPersonaSpy.mock.calls).toHaveLength(2) // A + tentativa 1 de B
+      expect(forjadorState.sessoes).toBe(2)
+      expect(forjadorState.prompts).toHaveLength(2)
+      const personaForaDoContrato = (
+        await coreDb
+          .select({ status: personasForjadas.status, identityMd: personasForjadas.identityMd })
+          .from(personasForjadas)
+          .where(eq(personasForjadas.correlationId, `vitrine-provisionamento:pedido-${pedidoB.id}`))
+          .limit(1)
+      ).at(0)
+      expect(personaForaDoContrato?.status).toBe("completed")
+      expect(String(personaForaDoContrato?.identityMd)).not.toContain("Nome:")
       // Backoff agendado (1º retry em 1 intervalo) e nada de alerta ainda.
       expect(backoffInterno.get(pedidoB.id)).toBe(relogioMs + INTERVALO_WORKER_MS)
       expect(
@@ -1227,6 +1345,20 @@ describe.skipIf(!hasMysql)(
       expect(emailsSpy.enviarMudancaStatus).toHaveBeenCalledTimes(7)
       expect(emailsSpy.enviarConfirmacao).toHaveBeenCalledTimes(2)
       expect(statusEmails()[6]).toBe(`${pedidoB.emailOriginal}|provisionando`)
+
+      // Retries 2/3 reusaram a persona 'completed' (idempotência do Forjador
+      // por correlationId+tenantSlug): o método real é chamado 3× para B, mas
+      // NENHUMA sessão/prompt novo vai ao console — o número de tentativas
+      // assertado acima (3) permanece determinístico, com o mesmo payload.
+      expect(forjarPersonaSpy.mock.calls).toHaveLength(4) // A + 3 tentativas de B
+      expect(forjadorState.sessoes).toBe(2)
+      expect(forjadorState.prompts).toHaveLength(2)
+      const correlacoesForjador = forjarPersonaSpy.mock.calls.map((c) => c[0].correlationId)
+      expect(correlacoesForjador.slice(1)).toEqual([
+        `vitrine-provisionamento:pedido-${pedidoB.id}`,
+        `vitrine-provisionamento:pedido-${pedidoB.id}`,
+        `vitrine-provisionamento:pedido-${pedidoB.id}`,
+      ])
     }, 120_000)
 
     it("e2e-9: alerta de falha visível à Global via GET administrativo", async () => {

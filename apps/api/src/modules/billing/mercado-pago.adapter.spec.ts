@@ -102,4 +102,95 @@ describe("MercadoPagoAdapter", () => {
     await expect(adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" }))
       .rejects.toThrow()
   })
+
+  const existingCustomerError = {
+    cause: [{ code: 101, description: "the customer already exist", customer_id: "cus-forjado" }],
+  }
+
+  it("reusa customer por e-mail quando o MP responde code 101 (fonte é a busca, não customer_id da causa)", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(existingCustomerError), { status: 409 }))
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ paging: { total: 1 }, results: [{ id: "cus-antigo", email: "ana@example.com" }] }),
+        { status: 200 },
+      ))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const customer = await adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" })
+
+    expect(customer).toEqual({ id: "cus-antigo" })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("https://api.mercadopago.test/v1/customers/search?email=ana%40example.com")
+    const searchHeaders = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string>
+    expect(searchHeaders.Authorization).toBe("Bearer access-token")
+  })
+
+  it("não busca customer para erro sem code 101 e mantém a mensagem original", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ cause: [{ code: 999, description: "other" }] }), { status: 400 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" }))
+      .rejects.toThrow("Mercado Pago respondeu HTTP 400")
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("relança o erro original quando a busca por e-mail não retorna id", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(existingCustomerError), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ paging: { total: 0 }, results: [] }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" }))
+      .rejects.toThrow("Mercado Pago respondeu HTTP 409")
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it("relança o erro original quando a busca por e-mail falha", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(existingCustomerError), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ message: "search down" }), { status: 500 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" }))
+      .rejects.toThrow("Mercado Pago respondeu HTTP 409")
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it("trata erro com corpo não-JSON como hoje, sem tentar busca", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("<html>Gateway Timeout</html>", { status: 504 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" }))
+      .rejects.toThrow("Mercado Pago respondeu HTTP 504")
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("aciona a busca quando code 101 vem como string", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(
+        JSON.stringify({ cause: [{ code: "101", description: "the customer already exist" }] }),
+        { status: 400 },
+      ))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ results: [{ id: "cus-string-code" }] }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const customer = await adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" })
+
+    expect(customer).toEqual({ id: "cus-string-code" })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it("usa elements como fallback quando results está ausente na busca", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify(existingCustomerError), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ elements: [{ id: "cus-element" }] }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const customer = await adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana", email: "ana@example.com" })
+
+    expect(customer).toEqual({ id: "cus-element" })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
 })

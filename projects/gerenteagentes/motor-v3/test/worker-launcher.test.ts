@@ -129,6 +129,102 @@ describe('WorkerLauncher', () => {
     }
   })
 
+  const makeMergedDeliveryWorkspace = () => {
+    const repo = mkdtempSync(`${tmpdir()}/motor-merged-delivery-`)
+    execFileSync('git', ['init', '-b', 'base-desenvolvimento'], { cwd: repo })
+    execFileSync('git', ['config', 'user.name', 'test'], { cwd: repo })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+    writeFileSync(`${repo}/App.ts`, 'BASE\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: repo })
+    const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo }).toString().trim()
+    execFileSync('git', ['checkout', '-b', 'feat-side'], { cwd: repo })
+    writeFileSync(`${repo}/App.ts`, 'FEAT\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'feat side'], { cwd: repo })
+    execFileSync('git', ['checkout', '-b', 'motor-v3-work/subtask-syncfix-x-1965-a1', base], { cwd: repo })
+    writeFileSync(`${repo}/App.ts`, 'BASE+FIX\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'dev side'], { cwd: repo })
+    try {
+      execFileSync('git', ['merge', '--no-ff', '--no-edit', 'feat-side'], { cwd: repo })
+    } catch {
+      // conflito esperado: é exatamente a situação de uma subtarefa de syncfix
+    }
+    writeFileSync(`${repo}/App.ts`, 'RESOLVED\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'merge resolvido'], { cwd: repo })
+    return { repo, base }
+  }
+
+  it('reconhece merge commitado como entrega de sessão DEV comum (bloqueio 3677)', async () => {
+    const { repo, base } = makeMergedDeliveryWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-syncfix-x-1965-a1'
+      mockContext.subtaskId = 1965
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Reproduzi o merge base→feat e resolvi os conflitos. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+
+      const result = await launcher.executeTask(mockContext, 'Resolver conflitos base→feat')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: true, buildPassed: true })
+      expect(mocks.runBuild.handler).toHaveBeenCalledTimes(1)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('não confunde fast-forward de sync com entrega commitada (merge presente em outro ref)', async () => {
+    const { repo, base } = makeMergedDeliveryWorkspace()
+    try {
+      // a preparação pode adiantar HEAD para o tip de outra branch (sync FF);
+      // esse estado é ponto de partida, não entrega desta subtarefa
+      execFileSync('git', ['branch', 'motor-v3-work/integration-syncfix-x', 'HEAD'], { cwd: repo })
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-syncfix-x-1965-a1'
+      mockContext.subtaskId = 1965
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Nada a fazer, o merge já está aqui. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+
+      const result = await launcher.executeTask(mockContext, 'Resolver conflitos base→feat')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toMatch(/não alterou o worktree autorizado/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('aceita entrega commitada também no caminho de sessão recuperada (bloqueio 3677)', async () => {
+    const { repo, base } = makeMergedDeliveryWorkspace()
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = 'motor-v3-work/subtask-syncfix-x-1965-a1'
+      mockContext.subtaskId = 1965
+      mockContext.baseCommitSha = base
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+
+      const result = await launcher.recoverCompletedTask(mockContext, 'Sessão perdida confirmou o merge resolvido ::DONE::')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: true, buildPassed: true })
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
   it('aceita ::DONE:: sem diff no fluxo normal quando a base já é a entrega da subtarefa', async () => {
     const { repo, commit } = makeDeliveredWorkspace('motor-v3: tarefa setup-x, subtarefa 1 — estrutura mínima')
     try {
@@ -748,6 +844,105 @@ describe('WorkerLauncher', () => {
     expect(result.success).toBe(false)
     expect(result.error).toContain('external_operation exige evidência estruturada')
     expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
+  })
+
+  // ── Re-brief corretivo único de evidência na sessão recuperada (incidente 3675, 2026-12-08) ──
+  describe('recoverCompletedTask: re-brief corretivo de evidência external_operation na sessão recuperada', () => {
+    const evidencedReply = 'O que foi feito: publiquei a URL no .env do host e re-deployei a stack\nComo verificar: printenv VITRINE_WEB_BASE_URL no container api retorna a URL https\n::DONE:: ::NO_CHANGES::'
+
+    it('DONE seco recuperado recebe exatamente 1 re-brief na mesma sessão e é aceito após a evidência', async () => {
+      mockContext.sessionId = 'sessao-recuperada-3675'
+      mocks.parseReply.handler
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: true, noChangesNeeded: false } })
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: true, noChangesNeeded: true } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: evidencedReply } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      // a resposta aceita (com rótulos) é a que segue para auditoria, não a original
+      expect(result.response).toContain('Como verificar')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      const rebriefText = String(mocks.sendMessage.handler.mock.calls[0][1].message)
+      expect(rebriefText).toContain('O que foi feito')
+      expect(rebriefText).toContain('Como verificar')
+      expect(rebriefText).toContain('reorientação corretiva única')
+      expect(mockContext.sessionId).toBe('sessao-recuperada-3675')
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    })
+
+    it('sem sessionId (sessão morta/ausente) mantém bloqueio simples, sem re-brief', async () => {
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('external_operation exige evidência estruturada')
+      expect(mocks.sendMessage.handler).not.toHaveBeenCalled()
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+      expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
+    })
+
+    it('re-brief ainda sem rótulos de evidência mantém o bloqueio original — nunca há 2º re-brief', async () => {
+      mockContext.sessionId = 'sessao-recuperada-teimosa-3675'
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Achei tudo pronto. ::DONE::' } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('external_operation exige evidência estruturada')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.waitForCompletion.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
+    })
+
+    it('re-brief com evidência mas sem ::DONE:: mantém o bloqueio', async () => {
+      mockContext.sessionId = 'sessao-recuperada-sem-marca-3675'
+      mocks.parseReply.handler
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: true } })
+        .mockResolvedValueOnce({ success: true, data: { hasDoneMarker: false } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({
+        success: true,
+        data: { response: 'O que foi feito: configurei o .env.\nComo verificar: printenv no container.' },
+      })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.verifyGit.handler).not.toHaveBeenCalled()
+    })
+
+    it('envio falho na sessão inativa mantém o bloqueio sem segundo re-brief', async () => {
+      mockContext.sessionId = 'sessao-inativa-3675'
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.sendMessage.handler.mockResolvedValue({ success: false, error: 'sessão não encontrada' })
+
+      const result = await launcher.recoverCompletedTask(mockContext, '::DONE::', undefined, true, [], false, 'external_operation')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toContain('external_operation exige evidência estruturada')
+      expect(mocks.sendMessage.handler).toHaveBeenCalledTimes(1)
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+    })
+
+    it('evidência já presente na primeira resposta recuperada é aceita direto, sem re-brief', async () => {
+      mockContext.sessionId = 'sessao-recuperada-com-evidencia-3675'
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true, noChangesNeeded: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.recoverCompletedTask(mockContext, evidencedReply, undefined, true, [], false, 'external_operation')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.sendMessage.handler).not.toHaveBeenCalled()
+      expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+    })
   })
 
   it('should exhaust max attempts and fail', async () => {

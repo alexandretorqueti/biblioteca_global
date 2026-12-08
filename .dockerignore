@@ -6,3 +6,6 @@ node_modules
 biblioteca_old
 coverage
 tmp_test.txt
+# Backups locais (bind do serviço `backup`) — não entram no contexto de build.
+data
+backups

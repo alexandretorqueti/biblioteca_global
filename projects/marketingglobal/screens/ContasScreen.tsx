@@ -351,7 +351,7 @@ function CartaoConta({ conta, ehAdmin, ocupado, onConectar, onTestar, onDesconec
           (nesse caso canal/quota já são exibidos estruturadamente acima). */}
       {conta.scopes && !diagValido ? (
         <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.25 }} data-testid={`scopes-conta-${String(conta.id)}`}>
-          Scopes: {conta.scopes}
+          Escopos: {conta.scopes}
         </Typography>
       ) : null}
       <Stack direction="row" spacing={1} sx={{ mt: 1 }} alignItems="center">
@@ -934,7 +934,7 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
                 slotProps={{ htmlInput: { "data-testid": "input-nova-label" } }}
               />
               <TextField
-                label="Scopes"
+                label="Escopos"
                 value={modalNova.scopes}
                 onChange={(e) => setModalNova((n) => (n ? { ...n, scopes: e.target.value } : n))}
                 size="small"

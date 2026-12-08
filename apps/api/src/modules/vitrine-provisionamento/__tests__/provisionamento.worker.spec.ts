@@ -62,6 +62,7 @@ import { VitrineAlertasService } from "../vitrine-alertas.service"
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../../common/guards/project-scope.guard"
 import { AUTH_REPOSITORY } from "../../auth/auth.repository"
+import { ForjadorService } from "../../forjador/forjador.service"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
   type OpenClawConsoleTransporte,
@@ -1363,6 +1364,10 @@ describe("VitrineProvisionamentoModule — wiring", () => {
         VitrineProvisionamentoModule,
       ],
     })
+      // D3: binding padrão de PERSONALIDADE_TRANSPORTE = adapter do Forjador;
+      // ForjadorService stub p/ manter o wiring unit sem banco.
+      .overrideProvider(ForjadorService)
+      .useValue({ forjarPersona: vi.fn() })
       .overrideProvider(PROVISIONAMENTO_DB)
       .useValue({ obterDbProjeto: async () => db.build() as never } satisfies ProvisionamentoDb)
       .overrideProvider(PROVISIONAMENTO_ALERTAS)

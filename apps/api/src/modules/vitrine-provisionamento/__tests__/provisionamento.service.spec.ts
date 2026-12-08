@@ -27,6 +27,7 @@ import { VitrineProvisionamentoService, type CriarAgenteEntrada } from "../provi
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../../common/guards/project-scope.guard"
 import { AUTH_REPOSITORY } from "../../auth/auth.repository"
+import { ForjadorService } from "../../forjador/forjador.service"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
   OpenClawConsoleError,
@@ -337,10 +338,15 @@ describe("VitrineProvisionamentoModule — composição Nest", () => {
     })
   }
 
-  it("compila sozinho e fornece o serviço com o transporte HTTP padrão", async () => {
+  it("compila sozinho e fornece o serviço com o transporte padrão (adapter do Forjador, D3)", async () => {
     const ref = await Test.createTestingModule({
       imports: [configTeste(), VitrineProvisionamentoModule],
     })
+      // D3: o binding padrão de PERSONALIDADE_TRANSPORTE agora é o
+      // PersonalidadeForjadorAdapter — ForjadorService stub p/ manter o
+      // teste unit sem banco (o adapter real é coberto no spec dedicado).
+      .overrideProvider(ForjadorService)
+      .useValue({ forjarPersona: vi.fn() })
       // Guards da rota administrativa de alertas — auth global só no app real.
       .overrideProvider(AUTH_REPOSITORY)
       .useValue({})
@@ -359,6 +365,8 @@ describe("VitrineProvisionamentoModule — composição Nest", () => {
     const ref = await Test.createTestingModule({
       imports: [configTeste(), VitrineProvisionamentoModule],
     })
+      .overrideProvider(ForjadorService)
+      .useValue({ forjarPersona: vi.fn() })
       .overrideProvider(OPENCLAW_CONSOLE_TRANSPORTE)
       .useValue(fake satisfies OpenClawConsoleTransporte)
       .overrideProvider(AUTH_REPOSITORY)

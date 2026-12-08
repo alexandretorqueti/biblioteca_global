@@ -302,7 +302,7 @@ class GatewayStub implements PspBillingGateway {
 // Harness
 // ============================================================================
 
-const BASE_URL_WEB = "http://localhost:5174"
+const BASE_URL_WEB = "https://vitrine.example.test"
 
 function montar(db: DbFake, gateway: GatewayStub) {
   let chamadasObterDb = 0
@@ -328,7 +328,11 @@ function montar(db: DbFake, gateway: GatewayStub) {
       return mapa
     },
   } as unknown as VitrinePublicaService
-  const env = { vitrineWebBaseUrl: BASE_URL_WEB } as unknown as EnvService
+  // pspProvider: a guarda de HTTPS do checkout só dispara com PSP=mercadopago
+  // (mesma condição de runtime — BillingModule liga o adaptador MP apenas
+  // quando o provider é mercadopago). "outro-psp" exercita o caminho
+  // permissivo; os testes da guarda sobrescrevem via montarComEnv().
+  const env = { vitrineWebBaseUrl: BASE_URL_WEB, pspProvider: "outro-psp" } as unknown as EnvService
   // E-mails (tarefa 1158): vi.fn nos métodos do serviço — spy de contagem
   // sem rede; o service recebe `emails` como 6º arg (posição @Optional).
   const emails = {
@@ -594,6 +598,68 @@ describe("VitrinePedidosService.criarCheckout", () => {
     expect(subCall.checkoutSuccessUrl).toBe(esperado)
     expect(subCall.checkoutFailureUrl).toBe(esperado)
     expect(subCall.checkoutPendingUrl).toBe(esperado)
+  })
+})
+
+// ============================================================================
+// Guarda HTTPS do checkout MP (bug D2 do E2E 2026-12-07)
+// ============================================================================
+
+describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+
+  function montarComEnv(baseUrl: string, pspProvider = "mercadopago") {
+    db = new DbFake()
+    db.seedPlano(10, "p10")
+    db.seedProduto("p10", 9990)
+    gateway = new GatewayStub()
+    const vitrine = {
+      obterDbProjeto: async () => db.build() as never,
+      obterPrecosPlanosProduto: async () =>
+        new Map([
+          ["p10", { precoCentavos: 9990, setupCentavos: null, moeda: "BRL", ciclo: "monthly" as const, ativo: true }],
+        ]),
+    } as unknown as VitrinePublicaService
+    const env = { vitrineWebBaseUrl: baseUrl, pspProvider } as unknown as EnvService
+    const service = new VitrinePedidosService(vitrine, env, gateway, undefined, undefined, undefined)
+    return service
+  }
+
+  it.each([
+    ["http://", "http://vitrine.example.test"],
+    ["localhost", "http://localhost:5174"],
+    ["127.0.0.1", "http://127.0.0.1:5174"],
+    ["IP nu", "http://192.168.1.24:5174"],
+  ])("PSP=mercadopago + base %s → falha citando VITRINE_WEB_BASE_URL sem tocar o gateway", async (_rotulo, base) => {
+    const service = montarComEnv(base)
+    db.seedPedido(pedidoBase({}))
+    const erro = await service.criarCheckout(tokenA).catch((e: unknown) => e)
+    expect(erro).toBeInstanceOf(Error)
+    expect((erro as Error).message).toContain("VITRINE_WEB_BASE_URL")
+    // A guarda falha ANTES de qualquer chamada ao gateway (nenhum 400 opaco do MP).
+    expect(gateway.createCustomerCalls).toHaveLength(0)
+    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(db.updates).toBe(0)
+  })
+
+  it("PSP=mercadopago + base https válida → checkout segue o fluxo normal", async () => {
+    const service = montarComEnv("https://vitrine.example.test")
+    db.seedPedido(pedidoBase({}))
+    const resposta = await service.criarCheckout(tokenA)
+    expect(resposta.status).toBe("aguardando_pagamento")
+    expect(gateway.createSubscriptionCalls).toHaveLength(1)
+    expect(gateway.createSubscriptionCalls[0]!.checkoutSuccessUrl).toBe(
+      `https://vitrine.example.test/vitrine-ia/pedido/${tokenA}`,
+    )
+  })
+
+  it("PSP≠mercadopago + base localhost → guarda não dispara (outro PSP não usa back_urls MP)", async () => {
+    const service = montarComEnv("http://localhost:5174", "outro-psp")
+    db.seedPedido(pedidoBase({}))
+    const resposta = await service.criarCheckout(tokenA)
+    expect(resposta.status).toBe("aguardando_pagamento")
+    expect(gateway.createSubscriptionCalls).toHaveLength(1)
   })
 })
 

@@ -571,7 +571,7 @@ export class WorkerLauncher {
           }
 
           const hasChanges = (verifyResult.data?.hasChanges ?? false)
-            || await hasCommittedBaselineCorrection(context)
+            || await hasCommittedDelivery(context)
 
           // Se não tem mudanças, verifica se o DEV informou explicitamente ::NO_CHANGES::
           if (!hasChanges) {
@@ -756,7 +756,10 @@ export class WorkerLauncher {
    * bloquear por "conclusão sem diff", emite exatamente um re-brief corretivo
    * na MESMA sessão, ensinando o marcador ::NO_CHANGES:: e os caminhos de
    * evidência aceitos (espelha o correctiveContext do laço principal —
-   * incidente 1718, 2026-12-03).
+   * incidente 1718, 2026-12-03). O mesmo re-brief único se aplica quando a
+   * resposta de uma external_operation chega sem os rótulos de evidência
+   * estruturada (incidente 3675, 2026-12-08): os rótulos são ensináveis, e
+   * terminava-se o run na primeira tentativa descartando trabalho já feito.
    */
   async recoverCompletedTask(
     context: PrimitiveContext,
@@ -767,7 +770,7 @@ export class WorkerLauncher {
     allowLegacyNoCodeEvidence = false,
     completionKind: string | null = null,
   ): Promise<WorkerResult> {
-    const parseResult = await parseReply.handler(context, { response })
+    let parseResult = await parseReply.handler(context, { response })
     if (!parseResult.success || !parseResult.data?.hasDoneMarker) {
       return {
         success: false,
@@ -777,12 +780,36 @@ export class WorkerLauncher {
       }
     }
     if (completionKind === 'external_operation' && !hasExternalOperationEvidence(response)) {
-      return {
-        success: false,
-        error: 'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.',
-        attempts: 1,
-        ...(context.model ? { model: context.model } : {}),
+      // Incidente 3675 (2026-12-08): o laço principal re-briefa e tenta de novo quando a
+      // evidência estruturada falta (correctiveContext); o caminho de recuperação era de
+      // tentativa única e bloqueava sem jamais reorientar o DEV — colisão sistêmica quando
+      // a própria subtarefa re-deploya a stack e reinicia o Motor no meio do run. Espelha
+      // o re-brief corretivo único do ::NO_CHANGES:: (incidente 1718, 2026-12-03).
+      const evidenceError = 'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.'
+      const rebriefedResponse = context.sessionId
+        ? await this.rebriefRecoveredSessionForExternalEvidence(context)
+        : null
+      if (!rebriefedResponse) {
+        return {
+          success: false,
+          error: evidenceError,
+          attempts: 1,
+          ...(context.model ? { model: context.model } : {}),
+        }
       }
+      const reparsed = await parseReply.handler(context, { response: rebriefedResponse })
+      if (!reparsed.success || !reparsed.data?.hasDoneMarker) {
+        context.logger?.warn('Sessão recuperada respondeu ao re-brief de evidência sem ::DONE::', { sessionId: context.sessionId })
+        return {
+          success: false,
+          error: reparsed.error ?? evidenceError,
+          attempts: 1,
+          ...(context.model ? { model: context.model } : {}),
+        }
+      }
+      context.logger?.info('Sessão recuperada acresceu evidência estruturada após re-brief corretivo', { sessionId: context.sessionId, attempts: 1 })
+      response = rebriefedResponse
+      parseResult = reparsed
     }
     const noChangesNeeded = parseResult.data?.noChangesNeeded ?? false
 
@@ -796,7 +823,7 @@ export class WorkerLauncher {
       }
     }
     const hasChanges = (verifyResult.data?.hasChanges ?? false)
-      || await hasCommittedBaselineCorrection(context)
+      || await hasCommittedDelivery(context)
 
     // DEV informou ::NO_CHANGES:: — tarefa não exigiu alterações de código
     if (!hasChanges && noChangesNeeded) {
@@ -917,8 +944,48 @@ export class WorkerLauncher {
       if (!parseResult.data?.hasDoneMarker || !parseResult.data?.noChangesNeeded) return failed('resposta sem ::NO_CHANGES::')
       const verifyResult = await verifyGit.handler(context, {})
       if (!verifyResult.success) return failed('git', { error: verifyResult.error })
-      const hasNewChanges = (verifyResult.data?.hasChanges ?? false) || await hasCommittedBaselineCorrection(context)
+      const hasNewChanges = (verifyResult.data?.hasChanges ?? false) || await hasCommittedDelivery(context)
       if (hasNewChanges) return failed('worktree passou a ter alterações após o re-brief')
+      return newResponse
+    } catch (error: unknown) {
+      return failed('exceção', { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /**
+   * Re-brief corretivo único de evidência na sessão recuperada (incidente 3675,
+   * 2026-12-08): ensina o contrato do rotulo "O que foi feito" / "Como verificar"
+   * exatamente como o correctiveContext do laço principal faz, e aceita apenas uma
+   * resposta não vazia que passe em hasExternalOperationEvidence. Não re-executa
+   * trabalho nem cria sessão. Qualquer outro resultado (envio falho, timeout,
+   * sessão morta, resposta sem rótulos) devolve null e o chamador mantém o
+   * bloqueio original.
+   */
+  private async rebriefRecoveredSessionForExternalEvidence(
+    context: PrimitiveContext,
+  ): Promise<string | null> {
+    const failed = (motivo: string, extra?: Record<string, unknown>): null => {
+      context.logger?.warn('Re-brief de evidência external_operation não concluiu na sessão recuperada; mantendo bloqueio original', {
+        sessionId: context.sessionId,
+        motivo,
+        ...extra,
+      })
+      return null
+    }
+    try {
+      const message = [
+        'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.',
+        'Reescreva o relatório final com duas seções rotuladas e não vazias — "O que foi feito" (aceita também "What was done") e "Como verificar" ("How to verify") —, em texto puro, negrito ou cabeçalho Markdown.',
+        'Não refaça o trabalho nem altere código apenas para produzir evidência: liste os comandos e ações já executados nesta sessão e o caminho independente para conferir cada resultado. Mantenha ::DONE:: na última linha.',
+        'Esta é uma reorientação corretiva única nesta sessão.',
+      ].join('\n')
+      const sendResult = await sendMessage.handler(context, { message })
+      if (!sendResult.success) return failed('envio', { error: sendResult.error })
+      const waitResult = await waitForCompletion.handler(context, { timeoutMs: this.config.timeoutMs })
+      if (!waitResult.success) return failed('aguardar', { error: waitResult.error })
+      const newResponse = waitResult.data?.response ?? ''
+      if (!newResponse.trim()) return failed('resposta vazia')
+      if (!hasExternalOperationEvidence(newResponse)) return failed('resposta sem rótulos de evidência')
       return newResponse
     } catch (error: unknown) {
       return failed('exceção', { error: error instanceof Error ? error.message : String(error) })
@@ -1124,19 +1191,71 @@ function hasValidationEvidence(response: string): boolean {
 }
 
 /**
- * O Monitor de baseline trabalha diretamente na integração e pode cumprir a
- * orientação "não faça push" deixando a correção já commitada. Nesse caso o
- * verify_git não encontra diff no worktree, mas HEAD diferente do commit-base
- * continua sendo uma entrega válida e será validada pelo gate normalmente.
+ * HEAD adiantado em relação ao commit-base registrado É entrega commitada:
+ * o verify_git só olha a árvore de trabalho, então um `git merge` concluído
+ * (que termina com commit e árvore limpa) é invisível ao gate. Bloqueio 3677
+ * (subtarefa 1965, syncfix): sessões DEV comuns queimaram as três tentativas
+ * porque o programador COMPLETOU o merge pedido e o gate rotulou a entrega
+ * como "não alterou o worktree autorizado".
+ *
+ * Predicado por tipo de sessão:
+ * - `baseline_fix`: comportamento histórico — HEAD != base basta (o Monitor
+ *   trabalha direto na integração e deixa a correção commitada por design).
+ * - sessões normais: exige branch do workspace vinculada a esta subtarefa
+ *   (`-<subtaskId>-`) e que HEAD não esteja contido em nenhum ref além da
+ *   branch atual. A segunda exigência separa entrega de SYNC: a preparação do
+ *   workspace pode adiantar HEAD para o tip de outro ref (ex.: fast-forward
+ *   para o tip da linhagem antes da primeira instrução do DEV — verificado no
+ *   reflog da subtarefa 1965: FF 3ecdbf00→316413c1 às 02:13:07, merge do DEV
+ *   às 02:14:41). Esse estado é ponto de partida, não entrega; sem o filtro,
+ *   um DEV inativo passaria no gate carregando o merge de sync alheio. O
+ *   commit do programador vive apenas na branch do worktree — qualquer outro
+ *   ref contendo HEAD significa estado pré-existente.
  */
-async function hasCommittedBaselineCorrection(context: PrimitiveContext): Promise<boolean> {
-  if (context.sessionKind !== 'baseline_fix' || !context.baseCommitSha) return false
+async function hasCommittedDelivery(context: PrimitiveContext): Promise<boolean> {
+  if (!context.baseCommitSha) return false
+  if (context.sessionKind !== 'baseline_fix') {
+    const tiedToSubtask = !!context.subtaskId
+      && !!context.branchName
+      && context.branchName.includes(`-${context.subtaskId}-`)
+    if (!tiedToSubtask) return false
+  }
   try {
     const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], {
       cwd: context.worktreePath,
       maxBuffer: DIAGNOSTIC_LIMIT,
     })
-    return stdout.trim() !== context.baseCommitSha.trim()
+    const head = stdout.trim()
+    if (!head || head === context.baseCommitSha.trim()) return false
+    if (context.sessionKind === 'baseline_fix') return true
+    return await isCommitLocalToWorktree(context.worktreePath, head)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * true quando nenhum ref além da branch em checkout contém HEAD — ou seja, o
+ * avanço foi produzido dentro deste worktree (entrega), não importado por
+ * sync/fast-forward de outra branch. Falha de git → false: o gate continua
+ * conservador (erro alto, nunca entrega fantasma).
+ */
+async function isCommitLocalToWorktree(worktreePath: string, head: string): Promise<boolean> {
+  try {
+    const { stdout: current } = await execFileAsync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+      cwd: worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    const currentBranch = current.trim()
+    const { stdout: refs } = await execFileAsync(
+      'git',
+      ['for-each-ref', '--contains', head, '--format=%(refname)', 'refs/heads', 'refs/remotes'],
+      { cwd: worktreePath, maxBuffer: DIAGNOSTIC_LIMIT },
+    )
+    return refs.split('\n')
+      .map(ref => ref.trim())
+      .filter(ref => ref && ref !== `refs/heads/${currentBranch}`)
+      .length === 0
   } catch {
     return false
   }
