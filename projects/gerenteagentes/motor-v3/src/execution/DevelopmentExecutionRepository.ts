@@ -10,6 +10,7 @@ import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/Der
 import { providerFromModel, selectProviderChainPair, type ProviderChainPair } from './ProviderCapacity.js'
 import { recordProviderConfigUnresolvedBlock } from './ProviderConfigBlock.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
+import { REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON } from '../shared/reviewAttemptsBudget.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
 
@@ -1387,7 +1388,20 @@ export class MySqlDevelopmentExecutionRepository {
   async finishExecution(
     context: SubtaskExecutionContext,
     source: QueueMessage,
-    result: { success: boolean; response?: string; error?: string; attempts: number; wrongCheckoutDiagnostic?: unknown },
+    result: {
+      success: boolean
+      response?: string
+      error?: string
+      attempts: number
+      wrongCheckoutDiagnostic?: unknown
+      /**
+       * Sumário do loop de revisão do analista (WorkerResult.review, T7).
+       * Presente no caminho de esgotamento do orçamento de revisão
+       * (task-p2-1236): `blockReason = review_attempts_exhausted`, rodadas e
+       * veredito — consumido por persistTerminalFailureBlocker.
+       */
+      review?: { verdict?: string; rounds?: number; rejections?: number; reviewMaxAttempts?: number; blockReason?: string }
+    },
   ): Promise<QueueMessage> {
     const connection = await this.pool.getConnection()
     try {
@@ -1464,7 +1478,7 @@ export class MySqlDevelopmentExecutionRepository {
     connection: PoolConnection,
     context: SubtaskExecutionContext,
     source: QueueMessage,
-    result: { error?: string; attempts: number },
+    result: { error?: string; attempts: number; review?: { verdict?: string; rounds?: number; rejections?: number; reviewMaxAttempts?: number; blockReason?: string } },
   ): Promise<void> {
     const [correctiveRows] = await connection.query<Array<RowDataPacket & { id: number }>>(
       `SELECT id FROM subtarefas
@@ -1475,18 +1489,37 @@ export class MySqlDevelopmentExecutionRepository {
     )
     if (correctiveRows.length > 0) return
 
-    const exhausted = this.isExhaustedWorkerFailure(result.error)
-    const blockReason = exhausted ? 'worker_exhausted' : 'subtask_terminal_failure'
+    // task-p2-1236 — o esgotamento do orçamento DEDICADO de rodadas de revisão
+    // do analista tem motivo durável próprio, distinto de 'worker_exhausted' e
+    // de 'subtask_terminal_failure'. O reconhecimento é pela constante estável
+    // `REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON` (prefixo do erro canônico do
+    // WorkerLauncher e/ou `review.blockReason`), SEMPRE verificado antes da
+    // regex genérica de tentativas do programador — os dois padrões são
+    // mutuamente exclusivos (a regex é ancorada em "Esgotado número máximo" e
+    // a mensagem de revisão é ancorada na constante), então não há colisão nem
+    // captura do motivo novo pelo genérico. Bloqueio único: a guarda de
+    // corretiva acima e o NOT EXISTS por (tarefa, subtarefa, motivo) de
+    // persistBlockerAndNotifyMonitor permanecem intocados.
+    const reviewExhausted = this.isReviewAttemptsExhaustedFailure(result)
+    const exhausted = !reviewExhausted && this.isExhaustedWorkerFailure(result.error)
+    const blockReason = reviewExhausted
+      ? REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON
+      : exhausted ? 'worker_exhausted' : 'subtask_terminal_failure'
     const reason = result.error
-      ?? (exhausted
-        ? 'Esgotado número máximo de tentativas do programador'
-        : 'Falha terminal do programador sem erro registrado')
+      ?? (reviewExhausted
+        ? 'Esgotado o orçamento de rodadas de revisão do analista com veredito reprovado pendente'
+        : exhausted
+          ? 'Esgotado número máximo de tentativas do programador'
+          : 'Falha terminal do programador sem erro registrado')
     const excerpt = JSON.stringify({
       messageType: source.type,
       executionId: source.executionId,
       subtaskId: context.subtaskId,
       attempts: result.attempts,
       error: reason.slice(0, 4_000),
+      // Veredito pendente estruturado (rodadas/reprovações/teto/modelo do
+      // revisor) para leitura do bloqueio no Mapa de agentes.
+      ...(reviewExhausted && result.review ? { review: result.review } : {}),
       recommendedAction: recommendedActionForBlockReason(blockReason),
     })
     await this.persistBlockerAndNotifyMonitor(connection, {
@@ -1497,11 +1530,28 @@ export class MySqlDevelopmentExecutionRepository {
       blockExcerpt: excerpt,
       taskId: context.taskId,
       executionId: source.executionId,
-      executionIdSuffix: exhausted ? 'worker-exhausted-block' : 'terminal-block',
+      executionIdSuffix: reviewExhausted
+        ? 'review-attempts-exhausted-block'
+        : exhausted ? 'worker-exhausted-block' : 'terminal-block',
       correlationId: source.correlationId ?? source.messageId,
       causationId: source.messageId,
       alertCause: reason,
     })
+  }
+
+  /**
+   * Reconhecimento do motivo durável de esgotamento do orçamento de revisão
+   * (task-p2-1236, subtarefa 3): constante estável — `review.blockReason` ou
+   * prefixo do erro canônico do WorkerLauncher — e nunca regex genérica de
+   * esgotamento. Paralelo ao padrão de `PROVIDER_CONFIG_UNRESOLVED_BLOCK_REASON`
+   * (quem cria e quem consome compartilham a mesma constante).
+   */
+  private isReviewAttemptsExhaustedFailure(result: {
+    error?: string
+    review?: { blockReason?: string }
+  }): boolean {
+    if (result.review?.blockReason === REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON) return true
+    return (result.error ?? '').trimStart().toLowerCase().startsWith(REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON)
   }
 
   /**

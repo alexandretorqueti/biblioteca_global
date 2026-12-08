@@ -1,4 +1,5 @@
 import type { PoolConnection, ResultSetHeader } from 'mysql2/promise'
+import { REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON } from '../shared/reviewAttemptsBudget.js'
 
 /**
  * Alerta deduplicado ao operador no chat da tarefa (`tarefa_chats`) para toda
@@ -43,6 +44,11 @@ export function recommendedActionForBlockReason(blockReason: string): string {
   switch (blockReason) {
     case 'worker_exhausted':
       return 'O programador esgotou as tentativas de execução desta subtarefa. Revise a evidência, corrija a causa raiz e resolva o bloqueio no Mapa de agentes para retomar a partir desta subtarefa.'
+    // task-p2-1236 — esgotamento do orçamento DEDICADO de rodadas de revisão do
+    // analista. Texto específico de revisão: nunca o de "tentativas de execução
+    // do programador" (worker_exhausted), que confundiria o operador.
+    case REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON:
+      return 'O revisor (analista) reprovou a entrega e o orçamento dedicado de rodadas de revisão desta subtarefa esgotou — o veredito reprovado pendente, as rodadas e os motivos estão na evidência deste bloqueio. NÃO é esgotamento das tentativas de execução do programador. No Mapa de agentes, revise o veredito da reprovação: ajuste a entrega da subtarefa aos critérios (ou a especificação, se o veredito for indevido) e resolva o bloqueio para retomar a partir desta subtarefa.'
     case 'subtask_verification_failed':
       return 'A verificação da subtarefa falhou de forma terminal (reentregas esgotadas). Revise a evidência (gates/migrations), corrija a causa e resolva o bloqueio no Mapa de agentes para reexecutar a verificação.'
     case 'baseline_preflight_failed':
@@ -64,8 +70,14 @@ export function recommendedActionForBlockReason(blockReason: string): string {
 export function buildBlockerChatAlertText(input: BlockerChatAlertInput): string {
   const subtask = input.subtaskId != null ? String(input.subtaskId) : '—'
   const nextStep = input.nextStep ?? recommendedActionForBlockReason(input.blockReason)
+  // task-p2-1236 — título específico para esgotamento do orçamento de revisão:
+  // o operador lê desde a primeira linha que foi a revisão que reprovou, não o
+  // programador que esgotou tentativas de execução.
+  const title = input.blockReason === REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON
+    ? '🚨 **Bloqueio automático — orçamento de rodadas de revisão esgotado**'
+    : '🚨 **Bloqueio automático — falha terminal de subtarefa**'
   return [
-    '🚨 **Bloqueio automático — falha terminal de subtarefa**',
+    title,
     '',
     `**Tarefa:** ${input.taskId} (id ${input.databaseTaskId})`,
     `**Subtarefa:** ${subtask}`,
