@@ -146,6 +146,20 @@ export interface TaskSnapshot {
    * caso. Config ausente não é repo inacessível: é setup do motor faltando.
    */
   motorConfigPresent?: boolean
+  /**
+   * Provedor do par reservado pelo claim de análise (`task_runtime_facts.provider`).
+   * Opcional: SELECTs/fixtures que não projetam a coluna deixam o campo ausente
+   * (mesmo padrão de `projetoId`/`motorConfigPresent`). Consumidores usam o par
+   * junto: sem `reservedModel` não há par reservado (fluxo legado).
+   */
+  reservedProvider?: string | null
+  /**
+   * Modelo do par reservado pelo claim de análise (`task_runtime_facts.reserved_model`,
+   * migration 0122). O runner deve começar a cadeia a partir deste par quando
+   * presente (espelho de `orderChainFromReserved` do DEV); NULL/ausente = sem
+   * reserva → comportamento atual.
+   */
+  reservedModel?: string | null
 }
 
 /**

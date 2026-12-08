@@ -76,6 +76,15 @@ interface TaskRow extends RowDataPacket {
   capacity_wait_setup_state: SetupGateSubReason | null
   capacity_wait_setup_error: string | null
   capacity_wait_detail: string | null
+  /**
+   * Par reservado pela análise (task-p2-1239 subtarefa 2): `task_runtime_facts.provider`
+   * (já gravado pelo gate de cadeia) e `task_runtime_facts.reserved_model`
+   * (migration 0122). Projeção opcional: SELECTs/fixtures que não projetam as
+   * colunas deixam os campos ausentes e o snapshot não materializa os campos
+   * (mesmo padrão defensivo de `projeto_id`/`motor_config_present`).
+   */
+  provider?: string | null
+  reserved_model?: string | null
 }
 
 interface DependencyRow extends RowDataPacket {
@@ -107,6 +116,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         COALESCE(NULLIF(a.openclaw_agent_id, ''), NULLIF(a.nome, ''), 'biblioteca-global', '') AS agente_id,
         pc.slug AS project_slug,
         f.analysis_started_at, f.analysis_execution_id, f.terminal_status,
+        f.provider, f.reserved_model,
         f.capacity_wait_phase, f.capacity_wait_reason_code, f.capacity_wait_limit_scope,
         f.capacity_wait_limit_value, f.capacity_wait_provider, f.capacity_wait_retry_at,
         f.capacity_wait_setup_state, f.capacity_wait_setup_error, f.capacity_wait_detail,
@@ -293,6 +303,14 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       // não altera a semântica existente (continua de responsabilidade do
       // runner), portanto os pares entram na avaliação sem filtro de cooldown.
       let analysisProvider: string | null = null
+      // Par reservado (task-p2-1239 subtarefa 2): o modelo selecionado pela
+      // cadeia era descartado aqui — o runner de análise resolvia o modelo por
+      // conta própria e todas as sessões concorrentes caíam no mesmo endpoint
+      // (incidente 08/12 ~11:40). `analysisModel` é persistido junto do
+      // provider no MESMA UPDATE condicional do claim (atômica preservada);
+      // sem par selecionado (defer_chain/projeto sem cadeia) fica NULL e o
+      // fluxo permanece idêntico ao anterior.
+      let analysisModel: string | null = null
       if (row.projeto_id != null) {
         const [modelRows] = await connection.query<Array<RowDataPacket & { model: string | null; provider: string | null }>>(
           `SELECT selection.model, selection.provider
@@ -324,7 +342,10 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
           await connection.commit()
           return 'capacity_waiting'
         }
-        analysisProvider = chainSelection.kind === 'selected' ? chainSelection.provider : null
+        if (chainSelection.kind === 'selected') {
+          analysisProvider = chainSelection.provider
+          analysisModel = chainSelection.model
+        }
       }
       // Gate de prioridade (task-p2-1224 subtarefa 2): tarefa COM funcionalidade
       // não toma a vaga de análise de espera SEM funcionalidade. Roda depois de
@@ -378,11 +399,11 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       )
       const [result] = await connection.query<ResultSetHeader>(
         `UPDATE task_runtime_facts
-         SET analysis_started_at = NOW(), analysis_execution_id = ?, provider = ?, clarification_pending_at = NULL,
+         SET analysis_started_at = NOW(), analysis_execution_id = ?, provider = ?, reserved_model = ?, clarification_pending_at = NULL,
              ${CAPACITY_WAIT_CLEAR_ASSIGNMENTS}, updated_at = NOW()
          WHERE tarefa_id = ? AND analysis_started_at IS NULL
            AND analysis_execution_id IS NULL AND terminal_status IS NULL`,
-        [executionId, analysisProvider, row.id],
+        [executionId, analysisProvider, analysisModel, row.id],
       )
 
       if (result.affectedRows !== 1) {
@@ -407,6 +428,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
        INNER JOIN tarefas t ON t.id = f.tarefa_id
        SET f.analysis_started_at = NULL,
            f.analysis_execution_id = NULL,
+           f.reserved_model = NULL,
            f.updated_at = NOW()
        WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
          AND f.analysis_execution_id = ?`,
@@ -421,13 +443,18 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     // `task_runtime_facts` ganhou a coluna `provider` (politica de capacidade, 539b4e1b),
     // `provider` sem qualificação aqui colidia com `f.provider` do SELECT e a statement
     // inteira morria em ER_NON_UNIQ_ERROR 1052 ("Column 'provider' in field list is
-    // ambiguous") — toda análise em retomada bloqueava. As atribuições do clause que
+    // ambiguous") — toda análise em retomada bloqueava. `f.reserved_model`
+    // (task-p2-1239 subtarefa 2) entra no field list com nome próprio e o clause
+    // NÃO atribui `model`, então nenhuma nova colisão nasce aqui: em INSERT o lease
+    // já nasce semeado com o modelo reservado; em duplicate (re-novação do lease)
+    // o `model` existente é preservado porque o runner grava o modelo efetivo da
+    // sessão após a criação. As atribuições do clause que
     // referem a linha já gravada precisam do nome do alvo (`motor_active_executions.`);
     // `VALUES(provider)` continua apontando para o valor recém-selecionado.
     const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT INTO motor_active_executions
-         (execution_id, tarefa_id, subtarefa_id, phase, provider, started_at, heartbeat_at, expires_at)
-       SELECT ?, t.id, NULL, 'analysis', f.provider, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND)
+         (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
+       SELECT ?, t.id, NULL, 'analysis', f.provider, f.reserved_model, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND)
          FROM tarefas t
          INNER JOIN task_runtime_facts f ON f.tarefa_id = t.id
         WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
@@ -903,6 +930,10 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       terminal,
       analysisStartedAt: row.analysis_started_at ? new Date(row.analysis_started_at).toISOString() : null,
       analysisExecutionId: row.analysis_execution_id ? String(row.analysis_execution_id) : null,
+      // Projeção opcional do par reservado (task-p2-1239 subtarefa 2): só
+      // materializa quando o SELECT projeta as colunas (fixtures legados válido).
+      ...(row.provider !== undefined ? { reservedProvider: row.provider === null ? null : String(row.provider) } : {}),
+      ...(row.reserved_model !== undefined ? { reservedModel: row.reserved_model === null ? null : String(row.reserved_model) } : {}),
       subtaskCount: Number(row.subtask_count ?? 0),
       // Projeção opcional (incidente 27/11): colunas ausentes em SELECTs/
       // fixtures legados NÃO devem materializar campos no snapshot.
