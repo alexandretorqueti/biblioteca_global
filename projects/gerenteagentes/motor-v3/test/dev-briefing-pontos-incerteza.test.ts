@@ -141,13 +141,17 @@ describe('migration 0121 publica NOVA versão administrável (padrão 0077, nunc
     expect(migrationSql).toContain('revisão')
   })
 
-  it('journal registra idx 122 / tag 0121_dev_uncertainty_prompt com when > último aplicado', () => {
-    const last = journal.entries[journal.entries.length - 1]
-    expect(last.idx).toBe(122)
-    expect(last.tag).toBe('0121_dev_uncertainty_prompt')
-    expect(last.when).toBeGreaterThan(1796646486356)
+  it('journal mantém 0121_dev_uncertainty_prompt com idx/when estritos (entrada posterior não reordena o passado)', () => {
+    const entry = journal.entries.find(e => e.tag === '0121_dev_uncertainty_prompt')
+    expect(entry).toBeDefined()
+    expect(entry!.idx).toBe(122)
+    expect(entry!.when).toBeGreaterThan(1796646486356)
     // Ordem estrita preservada (lição do incidente 0119: drizzle só aplica when > último).
-    const prev = journal.entries[journal.entries.length - 2]
-    expect(last.when).toBeGreaterThan(prev.when)
+    const prev = journal.entries[journal.entries.findIndex(e => e.tag === entry!.tag) - 1]
+    expect(entry!.when).toBeGreaterThan(prev.when)
+    // Toda entrada posterior (ex.: 0122 desta task) mantém when estritamente maior.
+    for (const next of journal.entries.slice(journal.entries.findIndex(e => e.tag === entry!.tag) + 1)) {
+      expect(next.when).toBeGreaterThan(entry!.when)
+    }
   })
 })
