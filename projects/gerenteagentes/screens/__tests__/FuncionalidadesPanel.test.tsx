@@ -114,7 +114,7 @@ describe("FuncionalidadesPanel — lista de funcionalidades (GF3)", () => {
     expect(request).toHaveBeenCalledWith("GET", "/gerenteagentes/funcionalidades", undefined)
   })
 
-  it("(b) GET retornando 2 funcionalidades exibe nome, status, syncState e deployAutorizado", async () => {
+  it("(b) GET retornando 2 funcionalidades: default esconde a concluída; marcando 'Exibir concluídas' exibe ambas com status, syncState e deployAutorizado", async () => {
     const itens = [
       funcionalidadeFactory({ id: 1, nome: "Relatório mensal", status: "em_andamento", syncState: "ok", deployAutorizado: true }),
       funcionalidadeFactory({ id: 2, slug: "exportar-csv", nome: "Exportar CSV", status: "concluida", syncState: "conflict", deployAutorizado: false }),
@@ -124,18 +124,35 @@ describe("FuncionalidadesPanel — lista de funcionalidades (GF3)", () => {
       request: mockRequest(async () => itens),
     })
 
+    // Default (checkbox desmarcado): só a 'em_andamento' é renderizada.
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(1))
+    expect(screen.getByTestId("funcionalidades-exibir-concluidas")).toBeInTheDocument()
+    expect(screen.getByText("Relatório mensal")).toBeInTheDocument()
+    expect(screen.queryByText("Exportar CSV")).not.toBeInTheDocument()
+
+    // task-p2-1238: ordenação mais nova primeiro — o checkbox existe e está desmarcado.
+    const checkbox = exibirConcluidasCheckbox()
+    expect(checkbox).not.toBeChecked()
+
+    // Marcando o checkbox → a concluída passa a ser renderizada junto.
+    fireEvent.click(checkbox)
     await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
+    expect(screen.getByText("Exportar CSV")).toBeInTheDocument()
+
     const itensRenderados = screen.getAllByTestId("funcionalidade-item")
     expect(itensRenderados).toHaveLength(2)
 
     expect(screen.getByText("Relatório mensal")).toBeInTheDocument()
     expect(screen.getByText("Exportar CSV")).toBeInTheDocument()
-    expect(screen.getAllByTestId("funcionalidade-status")[0]).toHaveTextContent("Em andamento")
-    expect(screen.getAllByTestId("funcionalidade-status")[1]).toHaveTextContent("Concluída")
-    expect(screen.getAllByTestId("funcionalidade-sync")[0]).toHaveTextContent("Sync ok")
-    expect(screen.getAllByTestId("funcionalidade-sync")[1]).toHaveTextContent("Sync em conflito")
-    expect(screen.getAllByTestId("funcionalidade-deploy")[0]).toHaveTextContent("Deploy autorizado")
-    expect(screen.getAllByTestId("funcionalidade-deploy")[1]).toHaveTextContent("Deploy não autorizado")
+    // Ordenação: id 1 criado em 2026-12-01 e id 2 também — empate de createdAt
+    // → desempate por id DESC colocaria id 2 primeiro; a factory dá o MESMO
+    // createdAt aos dois, então o esperado é [2, 1].
+    expect(screen.getAllByTestId("funcionalidade-status")[0]).toHaveTextContent("Concluída")
+    expect(screen.getAllByTestId("funcionalidade-status")[1]).toHaveTextContent("Em andamento")
+    expect(screen.getAllByTestId("funcionalidade-sync")[0]).toHaveTextContent("Sync em conflito")
+    expect(screen.getAllByTestId("funcionalidade-sync")[1]).toHaveTextContent("Sync ok")
+    expect(screen.getAllByTestId("funcionalidade-deploy")[0]).toHaveTextContent("Deploy não autorizado")
+    expect(screen.getAllByTestId("funcionalidade-deploy")[1]).toHaveTextContent("Deploy autorizado")
 
     // managedProjectId definido → query anexada (backend resolve projetos_captados.id → slug).
     expect(request).toHaveBeenCalledWith("GET", "/gerenteagentes/funcionalidades", { query: { managedProjectId: 7 } })
@@ -295,7 +312,8 @@ describe("FuncionalidadesPanel — toggle de autorização de deploy (GF3 subtar
     })
     renderPanel({ request })
 
-    const checkbox = await screen.findByRole("switch")
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(1))
+    const checkbox = toggleDeployCheckbox()
     expect(screen.getByTestId("funcionalidade-deploy")).toHaveTextContent("Deploy não autorizado")
 
     fireEvent.click(checkbox)
@@ -323,7 +341,8 @@ describe("FuncionalidadesPanel — toggle de autorização de deploy (GF3 subtar
     })
     renderPanel({ request })
 
-    const checkbox = await screen.findByRole("switch")
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(1))
+    const checkbox = toggleDeployCheckbox()
     fireEvent.click(checkbox)
     await waitFor(() => expect(checkbox).toBeDisabled())
     fireEvent.click(checkbox) // segundo clique ignorado (controle desabilitado)
@@ -550,6 +569,9 @@ describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () =>
     })
     renderPanel({ request })
 
+    // task-p2-1238: default esconde a concluída — marca o checkbox para os dois cards.
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(1))
+    fireEvent.click(exibirConcluidasCheckbox())
     await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
     // Item em_andamento sem ambiente: apenas o botão de subida — nada de badge/link/derrubar.
     expect(screen.getAllByTestId("funcionalidade-ambiente-subir")).toHaveLength(1)
@@ -557,7 +579,9 @@ describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () =>
     expect(screen.queryByTestId("funcionalidade-ambiente-link")).not.toBeInTheDocument()
     expect(screen.queryByTestId("funcionalidade-ambiente-derrubar")).not.toBeInTheDocument()
     // Concluída não renderiza nem o botão (mesmo com ambiente persistido na linha).
-    const itemConcluida = screen.getAllByTestId("funcionalidade-item")[1]!
+    const itemConcluida = screen.getAllByTestId("funcionalidade-item").find(item =>
+      item.querySelector('[data-testid="funcionalidade-status"]')?.textContent === "Concluída",
+    )!
     expect(itemConcluida.querySelector('[data-testid="funcionalidade-ambiente-subir"]')).toBeNull()
     expect(itemConcluida.querySelector('[data-testid="funcionalidade-ambiente-link"]')).toBeNull()
     // Nenhuma requisição de ambiente no bootstrap (seed vem da própria lista).
@@ -923,9 +947,16 @@ describe("FuncionalidadesPanel — exclusão de funcionalidade (task-p2-1229)", 
     renderPanel({ request })
 
     await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
-    const [comTarefas, semTarefas] = screen.getAllByTestId("funcionalidade-item")
-    expect(comTarefas!.querySelector('[data-testid="funcionalidade-excluir-btn"]')).toBeNull()
-    expect(semTarefas!.querySelector('[data-testid="funcionalidade-excluir-btn"]')).toBeInTheDocument()
+    // task-p2-1238: ordenação mais nova primeiro (empate de createdAt → id DESC)
+    // pode inverter a ordem dos cards — a busca é por conteúdo, não por posição.
+    const itemComTarefas = screen.getAllByTestId("funcionalidade-item").find(item =>
+      item.textContent?.includes("Com tarefas"),
+    )!
+    const itemSemTarefas = screen.getAllByTestId("funcionalidade-item").find(item =>
+      item.textContent?.includes("Sem tarefas"),
+    )!
+    expect(itemComTarefas.querySelector('[data-testid="funcionalidade-excluir-btn"]')).toBeNull()
+    expect(itemSemTarefas.querySelector('[data-testid="funcionalidade-excluir-btn"]')).toBeInTheDocument()
     // Nenhuma chamada destrutiva antes de qualquer clique.
     expect(chamadasDe(request, "DELETE", "/gerenteagentes/funcionalidades/1")).toHaveLength(0)
   })
@@ -1124,5 +1155,194 @@ describe("FuncionalidadesPanel — desvincular tarefa e código à esquerda (tas
     expect(screen.getAllByText("Nenhuma tarefa vinculada")).toHaveLength(2)
     // Sem tarefas vinculadas (inclusive payload sem o campo) → botão excluir presente.
     expect(screen.getAllByTestId("funcionalidade-excluir-btn")).toHaveLength(2)
+  })
+})
+
+// ============================================================================
+// task-p2-1238 — filtro "Exibir concluídas", ordenação mais nova primeiro,
+// limite de 5 cards e combo de busca nas anteriores às 5 exibidas.
+// ============================================================================
+
+/**
+ * Seleciona uma opção no combo de filtro. O testid do NativeSelect do MUI cai no
+ * wrapper div (sem value setter) — fireEvent.change precisa do <select> interno.
+ */
+function combo(): HTMLSelectElement {
+  return screen.getByTestId("funcionalidades-filtro-combo").querySelector("select") as HTMLSelectElement
+}
+
+/**
+ * Checkbox 'Exibir concluídas'. O testid vive no <label> (FormControlLabel) e o
+ * Switch do MUI não propaga props extras para o input — a query desambigua o
+ * input do filtro entre todos os role=switch do painel (um por card de deploy).
+ */
+function exibirConcluidasCheckbox(): HTMLInputElement {
+  const label = screen.getByTestId("funcionalidades-exibir-concluidas")
+  return label.querySelector("input[role='switch']") as HTMLInputElement
+}
+
+/**
+ * Input do toggle de autorização de deploy. O aria-label vive no <span> wrapper
+ * do Switch do MUI; o listener de change é do <input> interno — clicar no span
+ * não dispara o onChange no jsdom.
+ */
+function toggleDeployCheckbox(): HTMLInputElement {
+  return screen.getByLabelText(/alternar autorização de deploy/i).querySelector("input") as HTMLInputElement
+}
+
+/** Nomes dos cards renderizados (h6), na ordem exibida. */
+function cards(): string[] {
+  return screen.getAllByTestId("funcionalidade-item").map(item => item.querySelector("h6")?.textContent ?? "")
+}
+
+/** 7 funcionalidades em_andamento, criadas em dias distintos (id 1 = mais antiga). */
+function setesFuncionalidades(): Funcionalidade[] {
+  return Array.from({ length: 7 }, (_, i) => funcionalidadeFactory({
+    id: i + 1,
+    slug: `func-${i + 1}`,
+    nome: `Func ${i + 1}`,
+    createdAt: `2026-12-0${i + 1}T12:00:00Z`,
+  }))
+}
+
+describe("FuncionalidadesPanel — filtro Exibir concluídas + limite 5 + combo (task-p2-1238)", () => {
+  it("(dd) default: só 'em_andamento'; ordenação mais nova primeiro; máx. 5 cards; combo lista as anteriores", async () => {
+    const itens = [
+      ...setesFuncionalidades(),
+      funcionalidadeFactory({ id: 100, slug: "concluida", nome: "Concluída X", status: "concluida", createdAt: "2026-12-08T12:00:00Z" }),
+    ]
+    renderPanel({ request: mockRequest(async () => itens) })
+
+    // Default: checkbox desmarcado → concluída NUNCA renderizada.
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(exibirConcluidasCheckbox()).not.toBeChecked()
+    expect(screen.queryByText("Concluída X")).not.toBeInTheDocument()
+
+    // Ordenação: mais nova primeiro — Func 7 (08/12) até Func 3 (04/12).
+    const nomes = screen.getAllByTestId("funcionalidade-item")
+      .map(item => item.querySelector("h6")?.textContent ?? "")
+    expect(nomes.slice(0, 3)).toEqual(
+      expect.arrayContaining([expect.stringContaining("Func 7"), expect.stringContaining("Func 6"), expect.stringContaining("Func 5")]),
+    )
+    // A mais antiga (Func 1) não está entre as 5 exibidas (h6 do card; a opção
+    // do combo também contém o texto — a query se limita aos cards renderizados).
+    expect(cards()).not.toContain("Func 1")
+
+    // Combo visível (7 itens após filtro > 5) listando exatamente as anteriores às 5.
+    const opcoes = Array.from(combo().querySelectorAll("option")).map(option => option.textContent)
+    expect(opcoes).toContain("Selecione…")
+    expect(opcoes).toContain("Func 1")
+    expect(opcoes).toContain("Func 2")
+    expect(opcoes.filter(op => op?.startsWith("Func "))).toHaveLength(2)
+  })
+  it("(ee) selecionar opção do combo exibe o item adicional; limpar a seleção restaura as 5", async () => {
+    renderPanel({ request: mockRequest(async () => setesFuncionalidades()) })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+
+    fireEvent.change(combo(), { target: { value: "1" } })
+
+    // Card adicional após as 5, marcado como selecionado via combo.
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(6))
+    const selecionado = screen.getAllByTestId("funcionalidade-item").find(item =>
+      item.getAttribute("data-filtrada-selecionada") === "true",
+    )
+    expect(selecionado).toBeDefined()
+    expect(selecionado!.querySelector("h6")).toHaveTextContent("Func 1")
+    expect(combo()).toHaveValue("1")
+
+    // Limpar a seleção → volta à visão padrão das 5.
+    fireEvent.change(combo(), { target: { value: "" } })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(cards()).not.toContain("Func 1")
+  })
+
+  it("(ff) combo NÃO aparece com ≤5 itens após o filtro", async () => {
+    renderPanel({ request: mockRequest(async () => setesFuncionalidades().slice(0, 5)) })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(screen.queryByTestId("funcionalidades-filtro-combo")).not.toBeInTheDocument()
+  })
+
+  it("(gg) trocar o checkbox reseta a seleção do combo", async () => {
+    renderPanel({ request: mockRequest(async () => setesFuncionalidades()) })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    fireEvent.change(combo(), { target: { value: "1" } })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(6))
+
+    fireEvent.click(exibirConcluidasCheckbox())
+    await waitFor(() => expect(cards()).not.toContain("Func 1"))
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+  })
+
+  it("(hh) filtro esconde tudo mas há concluídas → mensagem específica; lista realmente vazia mantém a original", async () => {
+    const { rerender } = render(
+      <BibliotecaThemeProvider>
+        <FuncionalidadesPanel
+          open
+          onClose={vi.fn()}
+          tasks={[]}
+          projects={PROJECTOS}
+          request={mockRequest(async () => [
+            funcionalidadeFactory({ id: 50, slug: "so-concluida", nome: "Só Concluída", status: "concluida" }),
+          ])}
+        />
+      </BibliotecaThemeProvider>,
+    )
+
+    await screen.findByTestId("funcionalidades-filtro-vazio")
+    expect(screen.getByTestId("funcionalidades-filtro-vazio")).toHaveTextContent(
+      'Nenhuma funcionalidade em andamento. Marque "Exibir concluídas" para ver as concluídas.',
+    )
+    expect(screen.queryByTestId("funcionalidades-vazio")).not.toBeInTheDocument()
+
+    // Lista realmente vazia → mensagem original preservada.
+    rerender(
+      <BibliotecaThemeProvider>
+        <FuncionalidadesPanel
+          open
+          onClose={vi.fn()}
+          tasks={[]}
+          projects={PROJECTOS}
+          request={mockRequest(async () => [])}
+        />
+      </BibliotecaThemeProvider>,
+    )
+    await waitFor(() => expect(screen.getByTestId("funcionalidades-vazio")).toBeInTheDocument())
+    expect(screen.queryByTestId("funcionalidades-filtro-vazio")).not.toBeInTheDocument()
+  })
+
+  it("(ii) recarga da lista: seleção inválida (item removido) é limpa automaticamente", async () => {
+    let lista = setesFuncionalidades()
+    let recarregar: (() => Promise<unknown>) | null = null
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return lista
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades") {
+        // Criação bem-sucedida → o painel chama carregar() (recarga real).
+        recarregar = async () => lista
+        return { id: 999, projectSlug: PROJECTOS[0].slug, slug: "nova", nome: "Nova", status: "em_andamento", syncState: "ok", deployAutorizado: false }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+
+    // Seleciona Func 2 (anterior às 5 exibidas).
+    fireEvent.change(combo(), { target: { value: "2" } })
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(6))
+
+    // Remove Func 2 da lista e dispara a recarga via criação de funcionalidade.
+    lista = lista.filter(item => item.id !== 2)
+    fireEvent.click(screen.getByTestId("funcionalidades-nova-botao"))
+    fireEvent.change(screen.getByTestId("funcionalidade-form-projeto").querySelector("select") as HTMLSelectElement, { target: { value: PROJECTOS[0].slug ?? "" } })
+    fireEvent.change(screen.getByTestId("funcionalidade-form-slug").querySelector("input") as HTMLInputElement, { target: { value: "nova" } })
+    fireEvent.change(screen.getByTestId("funcionalidade-form-nome").querySelector("input") as HTMLInputElement, { target: { value: "Nova" } })
+    fireEvent.submit(screen.getByTestId("funcionalidade-form"))
+
+    // Seleção revalidada: Func 2 não existe mais → combo volta a "Selecione…" e só as 5 voltam.
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item").filter(item =>
+      item.querySelector("h6")?.textContent === "Func 2",
+    )).toHaveLength(0))
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(5))
+    expect(combo()).toHaveValue("")
+    void recarregar
   })
 })
