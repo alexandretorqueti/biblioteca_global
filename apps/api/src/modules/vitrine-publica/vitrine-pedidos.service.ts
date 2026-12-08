@@ -74,7 +74,10 @@ import { VitrinePublicaService, ehSlugDeTeste } from "./vitrine-publica.service"
 import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
 import { VitrineProvisionamentoWorker } from "../vitrine-provisionamento/provisionamento.worker"
 import { VitrinePedidosEmailService } from "./vitrine-pedidos-email.service"
-import { VITRINE_MAX_ARQUIVOS_POR_PEDIDO } from "./vitrine-pedidos.constantes"
+import {
+  VITRINE_MAX_ARQUIVOS_POR_PEDIDO,
+  validarBaseUrlCheckoutVitrine,
+} from "./vitrine-pedidos.constantes"
 
 /**
  * Arquivo multipart do @nestjs/platform-express (multer memoryStorage).
@@ -624,6 +627,15 @@ export class VitrinePedidosService {
     }
 
     const externalReference = `${VITRINE_EXTERNAL_REFERENCE_PREFIXO}${pedidoId}`
+    // Guarda anti-regressão do checkout MP (bug D2 do E2E 2026-12-07): com
+    // `auto_return: "approved"` o Mercado Pago exige HTTPS nas back_urls —
+    // base http://, localhost ou IP nu faz o gateway responder 400 opaco
+    // (invalid_auto_return). Falha ANTES de criar customer/preferência,
+    // citando a variável responsável. Só para PSP=mercadopago — outro PSP
+    // não usa as back_urls hospedadas do MP.
+    if (this.env.pspProvider === "mercadopago") {
+      validarBaseUrlCheckoutVitrine(this.env.vitrineWebBaseUrl)
+    }
     const backUrl = `${this.env.vitrineWebBaseUrl.replace(/\/+$/, "")}/vitrine-ia/pedido/${token}`
 
     // Customer + subscription no gateway (credenciais só no backend — o

@@ -158,7 +158,12 @@ process.env.VITRINE_INGEST_TIMEOUT_MS ??= "30000"
 process.env.VITRINE_PERSONALIDADE_AGENT_ID ??= "e2e-agente-personalidade-fake"
 process.env.VITRINE_PERSONALIDADE_TIMEOUT_MS ??= "30000"
 process.env.VITRINE_AGENTE_WORKSPACE_ROOT ??= "/tmp/vitrine-e2e-workspaces"
-process.env.VITRINE_WEB_BASE_URL ??= "https://vitrine-e2e.example.test"
+// Forçada (não `??=`): o ConfigModule do AppModule lê o .env da raiz por
+// cima do process.env — se o ambiente trouxer VITRINE_WEB_BASE_URL=http://…,
+// a guarda HTTPS do checkout MP (bug D2) quebraria o e2e. A base do e2e é
+// sempre https determinística; a guarda em si é coberta no spec unitário
+// (vitrine-pedidos-checkout-webhook).
+process.env.VITRINE_WEB_BASE_URL = "https://vitrine-e2e.example.test"
 process.env.VITRINE_DOCUMENTOS_DIR ??= "/tmp/vitrine-e2e-docs"
 const DIR_DOCUMENTOS = process.env.VITRINE_DOCUMENTOS_DIR ?? "/tmp/vitrine-e2e-docs"
 const BASE_URL = process.env.VITRINE_WEB_BASE_URL ?? "https://vitrine-e2e.example.test"
