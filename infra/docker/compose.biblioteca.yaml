@@ -94,6 +94,9 @@ services:
       VITRINE_UPLOAD_MAX_BYTES: ${VITRINE_UPLOAD_MAX_BYTES:-10485760}
       # Back_urls do checkout MP da vitrine (tela pública de acompanhamento).
       VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # notification_url do checkout MP (tarefa 1242): vazio = não envia;
+      # quando definida, https:// público da rota /api/vitrine/pagamentos/webhook.
+      VITRINE_PSP_NOTIFICATION_URL: ${VITRINE_PSP_NOTIFICATION_URL:-}
       # E-mails de pedido da vitrine (tarefa 1158): confirmação pós-criação +
       # notificação por mudança de status REAL (1 e-mail por evento de escrita;
       # leituras/redelivery nunca reenviam). O transporte reusa os SMTP_*

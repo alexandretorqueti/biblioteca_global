@@ -33,6 +33,8 @@
  * - nenhuma credencial/autorização aparece nos logs (spy no Logger).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import fs from "node:fs"
+import path from "node:path"
 import { BadRequestException, ConflictException, Logger, NotFoundException } from "@nestjs/common"
 import { Column, Param, getTableName, type SQL } from "drizzle-orm"
 import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
@@ -41,7 +43,8 @@ import {
   pedidos,
   planos,
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
-import type { EnvService } from "../../../config/env.service"
+import { EnvService } from "../../../config/env.service"
+import type { ConfigService } from "@nestjs/config"
 import type {
   BillingSubscriptionInput,
   PspBillingGateway,
@@ -660,6 +663,135 @@ describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)
     const resposta = await service.criarCheckout(tokenA)
     expect(resposta.status).toBe("aguardando_pagamento")
     expect(gateway.createSubscriptionCalls).toHaveLength(1)
+  })
+})
+
+// ============================================================================
+// notification_url do checkout MP (tarefa 1242 — webhook automático)
+// ============================================================================
+
+/** Valor funcional de exemplo documentado no `.env.example` (rota real do webhook). */
+const URL_WEBHOOK_VITRINE = "https://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook"
+
+/** EnvService real a partir de stub de ConfigService (padrão dos specs de provisionamento). */
+function criarEnvReal(vars: Record<string, string | undefined>): EnvService {
+  const config = { get: (key: string) => vars[key] } as unknown as ConfigService
+  return new EnvService(config)
+}
+
+describe("EnvService.vitrinePspNotificationUrl (VITRINE_PSP_NOTIFICATION_URL)", () => {
+  it("ausente → vazio (não envia — comportamento antigo em ambientes sem hostname público)", () => {
+    expect(criarEnvReal({}).vitrinePspNotificationUrl).toBe("")
+  })
+
+  it("apenas espaços → vazio (não envia)", () => {
+    expect(criarEnvReal({ VITRINE_PSP_NOTIFICATION_URL: "   " }).vitrinePspNotificationUrl).toBe("")
+  })
+
+  it("https absoluta → retorna o valor (com trim)", () => {
+    const env = criarEnvReal({ VITRINE_PSP_NOTIFICATION_URL: `  ${URL_WEBHOOK_VITRINE}  ` })
+    expect(env.vitrinePspNotificationUrl).toBe(URL_WEBHOOK_VITRINE)
+  })
+
+  it.each([
+    ["http://", "http://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook"],
+    ["não-absoluta", "/api/vitrine/pagamentos/webhook"],
+    ["lixo", "not-a-url"],
+  ])("valor %s → erro explícito citando VITRINE_PSP_NOTIFICATION_URL", (_rotulo, valor) => {
+    const env = criarEnvReal({ VITRINE_PSP_NOTIFICATION_URL: valor })
+    expect(() => env.vitrinePspNotificationUrl).toThrowError(/VITRINE_PSP_NOTIFICATION_URL/)
+  })
+})
+
+describe("VitrinePedidosService.criarCheckout — notification_url (tarefa 1242)", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+
+  function montarComEnvReal(extraVars: Record<string, string | undefined> = {}) {
+    db = new DbFake()
+    db.seedPlano(10, "p10")
+    db.seedProduto("p10", 9990)
+    gateway = new GatewayStub()
+    const vitrine = {
+      obterDbProjeto: async () => db.build() as never,
+      obterPrecosPlanosProduto: async () =>
+        new Map([
+          ["p10", { precoCentavos: 9990, setupCentavos: null, moeda: "BRL", ciclo: "monthly" as const, ativo: true }],
+        ]),
+    } as unknown as VitrinePublicaService
+    const env = criarEnvReal({
+      PSP_PROVIDER: "mercadopago",
+      VITRINE_WEB_BASE_URL: "https://vitrine.example.test",
+      ...extraVars,
+    })
+    return new VitrinePedidosService(vitrine, env, gateway, undefined, undefined, undefined)
+  }
+
+  it("VITRINE_PSP_NOTIFICATION_URL definida → createSubscription recebe notificationUrl igual ao valor", async () => {
+    const service = montarComEnvReal({ VITRINE_PSP_NOTIFICATION_URL: URL_WEBHOOK_VITRINE })
+    db.seedPedido(pedidoBase({}))
+    await service.criarCheckout(tokenA)
+    expect(gateway.createSubscriptionCalls).toHaveLength(1)
+    expect(gateway.createSubscriptionCalls[0]!.notificationUrl).toBe(URL_WEBHOOK_VITRINE)
+  })
+
+  it("a URL de exemplo aponta para a ROTA DO WEBHOOK do controller (metadados Nest), não para outra rota", () => {
+    // prefixo global 'api' (bootstrap.ts) + @Controller('vitrine') + @Post('pagamentos/webhook')
+    const prefixo = String(Reflect.getMetadata("path", VitrinePublicaController))
+    const rota = String(Reflect.getMetadata("path", VitrinePublicaController.prototype.receberWebhook))
+    expect(prefixo).toBe("vitrine")
+    expect(rota).toBe("pagamentos/webhook")
+    expect(new URL(URL_WEBHOOK_VITRINE).pathname).toBe(`/api/${prefixo}/${rota}`)
+    // a rota de login NÃO é a webhook (sonda da tarefa: /api/auth/login responde 401 lá)
+    expect(new URL(URL_WEBHOOK_VITRINE).pathname).not.toContain("auth")
+  })
+
+  it("variável ausente → payload SEM a chave notificationUrl (idêntico ao comportamento de hoje)", async () => {
+    const service = montarComEnvReal()
+    db.seedPedido(pedidoBase({}))
+    await service.criarCheckout(tokenA)
+    expect(gateway.createSubscriptionCalls).toHaveLength(1)
+    expect(gateway.createSubscriptionCalls[0]!).not.toHaveProperty("notificationUrl")
+  })
+
+  it.each([
+    ["http://", "http://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook"],
+    ["não-absoluta", "/api/vitrine/pagamentos/webhook"],
+  ])("valor %s → criarCheckout falha citando VITRINE_PSP_NOTIFICATION_URL SEM tocar o gateway", async (_rotulo, valor) => {
+    const service = montarComEnvReal({ VITRINE_PSP_NOTIFICATION_URL: valor })
+    db.seedPedido(pedidoBase({}))
+    const erro = await service.criarCheckout(tokenA).catch((e: unknown) => e)
+    expect(erro).toBeInstanceOf(Error)
+    expect((erro as Error).message).toContain("VITRINE_PSP_NOTIFICATION_URL")
+    // A guarda falha ANTES de qualquer chamada ao MP (nenhum 400 opaco).
+    expect(gateway.createCustomerCalls).toHaveLength(0)
+    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(db.updates).toBe(0)
+  })
+
+  it(".env.example documenta VITRINE_PSP_NOTIFICATION_URL terminando em /api/vitrine/pagamentos/webhook", () => {
+    // sobe do cwd até a raiz do monorepo (o vitest pode rodar de apps/api ou da raiz)
+    let dir = process.cwd()
+    let caminho = ""
+    for (let i = 0; i < 8; i++) {
+      const candidato = path.join(dir, ".env.example")
+      if (fs.existsSync(candidato)) {
+        caminho = candidato
+        break
+      }
+      const pai = path.dirname(dir)
+      if (pai === dir) break
+      dir = pai
+    }
+    expect(caminho).not.toBe("")
+    const linha = fs
+      .readFileSync(caminho, "utf8")
+      .split("\n")
+      .find((l) => l.startsWith("VITRINE_PSP_NOTIFICATION_URL="))
+    expect(linha).toBeDefined()
+    const valor = (linha ?? "").slice("VITRINE_PSP_NOTIFICATION_URL=".length).trim()
+    expect(valor.startsWith("https://")).toBe(true)
+    expect(valor.endsWith("/api/vitrine/pagamentos/webhook")).toBe(true)
   })
 })
 

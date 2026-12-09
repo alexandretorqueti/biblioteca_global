@@ -41,6 +41,55 @@ describe("MercadoPagoAdapter", () => {
     expect(fetchMock.mock.calls[1]?.[0]).toBe("https://api.mercadopago.test/checkout/preferences")
   })
 
+  it("inclui notification_url https no body da preference quando fornecida", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pref-2", init_point: "https://mp.test/checkout" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createSubscription({
+      externalReference: "pedido:208",
+      customerId: "cus-1",
+      planName: "Agente Vitrine",
+      amountInCents: 179700,
+      currency: "BRL",
+      cycle: "monthly",
+      payerEmail: "comprador@testuser.com",
+      checkoutSuccessUrl: "https://app.test/sucesso",
+      checkoutFailureUrl: "https://app.test/falha",
+      checkoutPendingUrl: "https://app.test/pendente",
+      notificationUrl: "https://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook",
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>
+    expect(typeof body.notification_url).toBe("string")
+    expect(String(body.notification_url).startsWith("https://")).toBe(true)
+    expect(body.notification_url).toBe("https://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook")
+  })
+
+  it("omite a chave notification_url quando não fornecida (painel billing inalterado)", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pref-3", init_point: "https://mp.test/checkout" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createSubscription({
+      externalReference: "assinatura:2",
+      customerId: "cus-1",
+      planName: "Pro",
+      amountInCents: 9900,
+      currency: "BRL",
+      cycle: "monthly",
+      payerEmail: "ana@example.com",
+      checkoutSuccessUrl: "https://app.test/sucesso",
+      checkoutFailureUrl: "https://app.test/falha",
+      checkoutPendingUrl: "https://app.test/pendente",
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>
+    expect(body).not.toHaveProperty("notification_url")
+  })
+
   it("divide nome composto em first_name e last_name e busca pagamento por id", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: "cus-1" }), { status: 201 }))
@@ -72,6 +121,47 @@ describe("MercadoPagoAdapter", () => {
 
     expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
       email: "ana@example.com", first_name: "Ana", external_reference: "tenant:t1",
+    })
+  })
+
+  it.each([
+    { nome: "Ana Li", first_name: "Ana Li", last_name: undefined },
+    { nome: "Ana L", first_name: "Ana L", last_name: undefined },
+    { nome: "Jo Li Yu", first_name: "Jo Li Yu", last_name: undefined },
+    { nome: "Ana   Li", first_name: "Ana Li", last_name: undefined },
+    { nome: "Ana Li Silva", first_name: "Ana Li", last_name: "Silva" },
+    { nome: "Maria Fernanda Silva Jose", first_name: "Maria", last_name: "Fernanda Silva Jose" },
+    { nome: "José Ângü Ana", first_name: "José", last_name: "Ângü Ana" },
+    { nome: "Maria    Fernanda  Silva   Jose", first_name: "Maria", last_name: "Fernanda Silva Jose" },
+  ])("sanitiza o nome $nome antes de enviar ao MP (sem fragmento <3 em last_name)", async ({ nome, first_name, last_name }) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "cus-1" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createCustomer({ externalReference: "tenant:t1", name: nome, email: "ana@example.com" })
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>
+    expect(body.first_name).toBe(first_name)
+    if (last_name === undefined) {
+      expect(body).not.toHaveProperty("last_name")
+    } else {
+      expect(body.last_name).toBe(last_name)
+      for (const fragmento of String(body.last_name).split(" ")) {
+        expect(fragmento.length).toBeGreaterThanOrEqual(3)
+      }
+    }
+  })
+
+  it("mantém payload idêntico ao atual para nomes cujas partes já respeitam o mínimo do MP", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "cus-1" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana Maria Silva", email: "ana@example.com" })
+
+    // Mesmo shape do comportamento histórico: primeiro fragmento = first_name, demais = last_name.
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      email: "ana@example.com", first_name: "Ana", last_name: "Maria Silva", external_reference: "tenant:t1",
     })
   })
 
