@@ -98,6 +98,15 @@ export interface BlocoFuncionalidadeFatos {
   lastSyncedBaseSha: string | null
   /** Decisão humana explícita (D10); o chamador converte tinyint → boolean. */
   deployAutorizado: boolean
+  /**
+   * Há bloqueio DA FUNCIONALIDADE (`bloqueios.funcionalidade_id`, tarefa_id
+   * NULL) ainda não resolvido (§8.2.2/GF12). Fato opcional (default false):
+   * quando verdadeiro, o bypass do status `'concluida'` NÃO se aplica — o
+   * bloqueio aberto é, por definição, pendência de decisão humana, e ignorá-lo
+   * reabre o ciclo dispatch→batch→mesma falha→requeue (incidente do bloco
+   * vitrine-ia, conflitos 574/576).
+   */
+  temBloqueioAberto?: boolean
 }
 
 /** Fato de uma tarefa do bloco (campo `terminal_status` de task_runtime_facts). */
@@ -131,7 +140,12 @@ const TAREFAS_ELEGIVEIS = new Set(['completed', 'verified'])
  *
  * Regras (§5, §9 GF10):
  * - sem funcionalidade → `'drain'` (lote oportunista atual, intocado);
- * - funcionalidade `'concluida'` → `'drain'` (não segurar anomalia para sempre);
+ * - funcionalidade `'concluida'` → `'drain'` (não segurar anomalia para sempre),
+ *   SALVO havendo bloqueio da funcionalidade aberto (`temBloqueioAberto`) —
+ *   bloqueio não resolvido exige decisão humana e segura o dreno mesmo com o
+ *   bloco encerrado;
+ * - `temBloqueioAberto` também garante ao menos o motivo `'autorizacao_pendente'`
+ *   quando todas as demais pré-condições passam;
  * - retenção (`'retain'`) quando qualquer pré-condição falha, com múltiplos
  *   motivos simultâneos permitidos, em ordem canônica:
  *   1. `deployAutorizado = false` → `'autorizacao_pendente'`;
@@ -148,8 +162,12 @@ export function evaluateBlockDrain(fatos: BlockDrainFatos): BlockDrainDecision {
   const funcionalidade = fatos.funcionalidade
   // Pedido avulso (sem funcionalidade) → lote oportunista atual.
   if (!funcionalidade) return { decision: 'drain', motivos: [] }
-  // Bloco já encerrado não pode segurar o pedido indefinidamente (anomalia).
-  if (funcionalidade.status === FUNCIONALIDADE_STATUS_CONCLUIDA) {
+  const bloqueioAberto = funcionalidade.temBloqueioAberto === true
+  // Bloco já encerrado não pode segurar o pedido indefinidamente (anomalia) —
+  // mas NUNCA com bloqueio da funcionalidade aberto: bloqueio pendente é
+  // decisão humana em aberto (§8.2.2) e o bypass aqui reabria o loop
+  // dispatch→batch→mesma falha→requeue do incidente do bloco vitrine-ia.
+  if (funcionalidade.status === FUNCIONALIDADE_STATUS_CONCLUIDA && !bloqueioAberto) {
     return { decision: 'drain', motivos: [] }
   }
 
@@ -171,6 +189,10 @@ export function evaluateBlockDrain(fatos: BlockDrainFatos): BlockDrainDecision {
   ) {
     motivos.push('base_dessincronizada')
   }
+
+  // Bloqueio aberto sem nenhuma outra pendência: ainda exige decisão humana
+  // sobre o bloqueio — retenção explícita com o motivo canônico de autorização.
+  if (bloqueioAberto && motivos.length === 0) motivos.push('autorizacao_pendente')
 
   if (motivos.length > 0) return { decision: 'retain', motivos }
   return { decision: 'drain', motivos: [] }
