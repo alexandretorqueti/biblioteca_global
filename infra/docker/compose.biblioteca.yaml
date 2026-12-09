@@ -94,6 +94,9 @@ services:
       VITRINE_UPLOAD_MAX_BYTES: ${VITRINE_UPLOAD_MAX_BYTES:-10485760}
       # Back_urls do checkout MP da vitrine (tela pública de acompanhamento).
       VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # notification_url do checkout MP (tarefa 1242): vazio = não envia;
+      # quando definida, https:// público da rota /api/vitrine/pagamentos/webhook.
+      VITRINE_PSP_NOTIFICATION_URL: ${VITRINE_PSP_NOTIFICATION_URL:-}
       # E-mails de pedido da vitrine (tarefa 1158): confirmação pós-criação +
       # notificação por mudança de status REAL (1 e-mail por evento de escrita;
       # leituras/redelivery nunca reenviam). O transporte reusa os SMTP_*
@@ -112,7 +115,9 @@ services:
       VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicao-personalidade-agentes}
       VITRINE_PERSONALIDADE_BFF_UPSTREAM: ${VITRINE_PERSONALIDADE_BFF_UPSTREAM:-}
       VITRINE_PERSONALIDADE_BFF_TOKEN: ${VITRINE_PERSONALIDADE_BFF_TOKEN:-}
-      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-120000}
+      # Forja real no console leva ~5 min; não baixar de 300000
+      # (pedido 208, 2026-12-09 — docs/VITRINE-PERSONALIDADE-TIMEOUT.md).
+      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-300000}
       # Slug do tenant (vitrine-ia) para vincular a persona forjada pelo Forjador
       # (PersonalidadeForjadorAdapter — transporte padrão do gerador, D3).
       VITRINE_PERSONALIDADE_TENANT_SLUG: ${VITRINE_PERSONALIDADE_TENANT_SLUG:-vitrine-ia-loja-de-atendentes-virtuais}

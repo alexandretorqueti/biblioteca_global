@@ -37,6 +37,9 @@ export class MercadoPagoApiError extends Error {
 /** Adaptador Mercado Pago usando somente fetch nativo e checkout hospedado. */
 @Injectable()
 export class MercadoPagoAdapter implements PspBillingGateway {
+  /** Mínimo de caracteres por fragmento de sobrenome aceito pelo MP (code 108 abaixo disso). */
+  private static readonly MIN_FRAGMENTO_NOME = 3
+
   private readonly baseUrl: string
   private readonly timeoutMs: number
 
@@ -95,6 +98,7 @@ export class MercadoPagoAdapter implements PspBillingGateway {
           pending: input.checkoutPendingUrl,
         },
         auto_return: "approved",
+        ...(input.notificationUrl ? { notification_url: input.notificationUrl } : {}),
         metadata: {
           customer_id: input.customerId,
           cycle: input.cycle,
@@ -236,12 +240,23 @@ export class MercadoPagoAdapter implements PspBillingGateway {
     return value as MercadoPagoResponse
   }
 
+  /**
+   * Sanitiza o nome para o MP: o gateway rejeita fragmentos com menos de
+   * 3 caracteres como last_name (code 108, ex. "Ana Li" → 400 genérico).
+   * Fragmentos curtos são juntados ao first_name; last_name recebe apenas
+   * os fragmentos válidos restantes, e é omitido quando nenhum resta.
+   * Nomes cujas partes já respeitam o mínimo produzem payload idêntico ao
+   * comportamento anterior (primeiro fragmento = first_name, demais = last_name).
+   */
   private customerName(name: string): { first_name: string; last_name?: string } {
     const parts = name.trim().split(/\s+/).filter(Boolean)
     const firstName = parts.shift() ?? name.trim()
-    return parts.length > 0
-      ? { first_name: firstName, last_name: parts.join(" ") }
-      : { first_name: firstName }
+    const curtos = parts.filter((part) => part.length < MercadoPagoAdapter.MIN_FRAGMENTO_NOME)
+    const validos = parts.filter((part) => part.length >= MercadoPagoAdapter.MIN_FRAGMENTO_NOME)
+    const primeiroNome = [firstName, ...curtos].join(" ")
+    return validos.length > 0
+      ? { first_name: primeiroNome, last_name: validos.join(" ") }
+      : { first_name: primeiroNome }
   }
 
   private isRecord(value: unknown): value is Record<string, unknown> {
