@@ -88,6 +88,7 @@ const SCRATCH_DDL: readonly string[] = [
     \`external_id\` varchar(64) DEFAULT NULL,
     \`tipo\` enum('desenvolvimento','automacao','verificacao') NOT NULL DEFAULT 'desenvolvimento',
     \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
+    \`auto_start\` tinyint(1) NOT NULL DEFAULT '0',
     \`paused_at\` datetime(6) DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -557,7 +558,9 @@ describe('gf15-deploy-failed-autofix-e2e — §8.2/§9 (MySQL scratch + catálog
     // TASK_BLOCKED por tarefa é suprimido no lote vinculado (bloqueio é da entidade)
     expect(await rows(`SELECT id FROM motor_outbox WHERE type='TASK_BLOCKED'`)).toHaveLength(0)
 
-    // ── revogação + bloqueio da FUNCIONALIDADE + requests reenfileirados ──
+    // ── revogação + bloqueio da FUNCIONALIDADE + requests RETIDOS na MESMA
+    // transação (§8.2.5 novo): aguardando_bloco com rótulo canônico + diagnóstico
+    // — nunca mais 'pending' despachável (loop 574/576) ──
     const fnRows = await rows(`SELECT deploy_autorizado FROM funcionalidades WHERE id=?`, [FN_ID])
     expect(Number(fnRows[0]!.deploy_autorizado)).toBe(0)
     const blocks = await rows(
@@ -568,8 +571,10 @@ describe('gf15-deploy-failed-autofix-e2e — §8.2/§9 (MySQL scratch + catálog
     expect(blocks[0]!.tarefa_id).toBeNull()
     expect(String(blocks[0]!.block_command)).toBe(`motor-v3:deploy:${BATCH1}`)
     expect(await rows(`SELECT id FROM bloqueios WHERE tarefa_id IN (101,102)`)).toHaveLength(0)
-    const reqs = await rows(`SELECT status, batch_id FROM deploy_requests WHERE tarefa_id=101`)
-    expect(String(reqs[0]!.status)).toBe('pending')
+    const reqs = await rows(`SELECT status, batch_id, last_error FROM deploy_requests WHERE tarefa_id=101`)
+    expect(String(reqs[0]!.status)).toBe('aguardando_bloco')
+    expect(String(reqs[0]!.last_error)).toMatch(/^aguardando_bloco:autorizacao_pendente/)
+    expect(String(reqs[0]!.last_error)).toContain('deploy_bloco_codigo:')
     expect(reqs[0]!.batch_id).toBeNull()
 
     // ── chat ancorado em markerAlertaFalhaDeployBloco, 1× por tarefa membro ──

@@ -13,7 +13,11 @@
  *   retry em caso de colisão.
  * - falhar ALTO (throw) quando o MySQL não está disponível: sem skip silencioso.
  * - DDL fiel derivado de SHOW CREATE TABLE da base real do motor (projeto_640,
- *   2026-11-22), com duas reduções documentadas: (1) FOREIGN KEYs removidas
+ *   2026-11-22; colunas de FUNCIONALIDADE/deploy em blocos sincronizadas em
+ *   2026-12-09 com o estado pós-migrations 0112/0115: deploy_batches/deploy_
+ *   requests/bloqueios/tarefas `funcionalidade_id`, `bloqueios.tarefa_id`
+ *   NULL-able e o valor de enum `aguardando_bloco`), com duas reduções
+ *   documentadas: (1) FOREIGN KEYs removidas
  *   (o scratch não provisiona `projetos_captados` e a ordem de criação não
  *   deve importar); (2) `subtarefas` reduzida às colunas usadas pelo COUNT(*)
  *   de findDependentTasks. As colunas homônimas `status` (deploy_batches,
@@ -126,6 +130,7 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`ultima_mensagem_erro\` text COLLATE utf8mb4_unicode_ci,
     \`tipo\` enum('desenvolvimento','automacao','verificacao') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'desenvolvimento',
     \`plan_coverage\` json DEFAULT NULL,
+    \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`uq_tarefas_external_id\` (\`external_id\`),
     UNIQUE KEY \`tarefas_external_id_unique\` (\`external_id\`),
@@ -162,7 +167,7 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`repo_path\` varchar(1000) COLLATE utf8mb4_unicode_ci NOT NULL,
     \`requested_commit\` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`base_branch\` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-    \`status\` enum('pending','running','succeeded','failed','cancelled') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
+    \`status\` enum('pending','running','succeeded','failed','cancelled','aguardando_bloco') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
     \`batch_id\` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`last_error\` text COLLATE utf8mb4_unicode_ci,
     \`requested_at\` timestamp NOT NULL DEFAULT (now()),
@@ -171,9 +176,11 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`updated_at\` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
     \`generation\` int NOT NULL DEFAULT '1',
     \`parent_generation\` int DEFAULT NULL,
+    \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`deploy_requests_tarefa_generation_unique\` (\`tarefa_id\`,\`generation\`),
-    KEY \`deploy_requests_repository_commit_status_idx\` (\`repo_path\`(255),\`base_branch\`,\`requested_commit\`,\`status\`)
+    KEY \`deploy_requests_repository_commit_status_idx\` (\`repo_path\`(255),\`base_branch\`,\`requested_commit\`,\`status\`),
+    KEY \`fk_deploy_requests_funcionalidade\` (\`funcionalidade_id\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
   `CREATE TABLE \`deploy_batches\` (
@@ -228,7 +235,7 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
 
   `CREATE TABLE \`bloqueios\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
-    \`tarefa_id\` bigint unsigned NOT NULL,
+    \`tarefa_id\` bigint unsigned DEFAULT NULL,
     \`block_reason\` text COLLATE utf8mb4_unicode_ci,
     \`block_command\` text COLLATE utf8mb4_unicode_ci,
     \`block_exit_code\` int DEFAULT NULL,
@@ -237,9 +244,11 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`created_at\` timestamp NOT NULL DEFAULT (now()),
     \`subtarefa_id\` bigint unsigned DEFAULT NULL,
     \`resolved_at\` timestamp NULL DEFAULT NULL,
+    \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
     PRIMARY KEY (\`id\`),
     KEY \`bloqueios_subtarefa_id_subtarefas_id_fk\` (\`subtarefa_id\`),
-    KEY \`bloqueios_active_task_idx\` (\`tarefa_id\`,\`resolved_at\`)
+    KEY \`bloqueios_active_task_idx\` (\`tarefa_id\`,\`resolved_at\`),
+    KEY \`bloqueios_funcionalidade_active_idx\` (\`funcionalidade_id\`,\`resolved_at\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
   `CREATE TABLE \`task_runtime_facts\` (
@@ -317,9 +326,9 @@ export async function applyScratchSchema(pool: Pool): Promise<void> {
 /**
  * DDL complementar para o loader de contexto da funcionalidade (GF16,
  * `loadFeatureContextData`). Aplicado DEPOIS de `applyScratchSchema`:
- * - `tarefas.funcionalidade_id` existe na base real (projeto_640) mas não no
- *   MOTOR_SCRATCH_DDL original (recortado para o batchSelect); adicionada por
- *   ALTER para não tocar o DDL compartilhado com os testes de deploy.
+ * - `tarefas.funcionalidade_id` hoje já vem no MOTOR_SCRATCH_DDL (sincronizado
+ *   com a base real em 2026-12-09; o ALTER provisório foi removido para não
+ *   duplicar a coluna).
  * - `funcionalidades` derivado de SHOW CREATE TABLE da base real (2026-12-06),
  *   FKs removidas (mesma redução documentada do MOTOR_SCRATCH_DDL).
  *
@@ -328,7 +337,6 @@ export async function applyScratchSchema(pool: Pool): Promise<void> {
  * task-p2-1208 (`Unknown column 't.status' in 'field list'`) exercita.
  */
 export const FEATURE_CONTEXT_SCRATCH_DDL: readonly string[] = [
-  'ALTER TABLE `tarefas` ADD COLUMN `funcionalidade_id` bigint unsigned DEFAULT NULL',
   `CREATE TABLE \`funcionalidades\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`project_slug\` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,

@@ -117,3 +117,56 @@ export function markerAlertaFalhaDeployBloco(funcionalidadeId: number | string, 
 export function externalIdTarefaCorrecaoDeploy(batchId: number | string): string {
   return `deployfix-${batchId}`
 }
+
+/** Entrada do diagnóstico de conflito de merge do compose do bloco. */
+export interface BlockMergeConflictDiagnosticoInput {
+  batchId: string | number
+  /** Ref completa do membro-fonte do bloco (`feat/<slug>`). */
+  branchRef: string
+  /** SHA da feat usado no merge (origin quando resolve; senão ref local). */
+  featSha: string
+  /** Branch base do lote (ex.: `base-desenvolvimento`). */
+  baseBranch: string
+  /** SHA da base APÓS sincronização com origin (ponto exato do merge). */
+  baseSha: string
+  /** Arquivos em conflito reportados por `git diff --diff-filter=U`. */
+  conflictFiles: string[]
+}
+
+/**
+ * Diagnóstico canônico do conflito de merge `feat/<slug> → base` no compose do
+ * bloco (loop do batch c0f51cd8, 2026-12-09). 100% puro: mesma entrada → mesma
+ * saída, sem I/O.
+ *
+ * A primeira linha preserva o formato antigo (marcador `block_batch_merge_conflict`
+ * + branch + base + contagem + até 10 arquivos) para compatibilidade com o
+ * classificador (`MARCADORES_CODIGO_FALHA_BLOCO`), com o corte de 500 bytes do
+ * bloqueio/alerta e com os testes existentes. As linhas seguintes carregam a
+ * EVIDÊNCIA COMPLETA exigida pela tarefa de correção — `feat_sha`, `base_sha`,
+ * `branch`, `arquivos_em_conflito` e o próximo passo determinístico — porque o
+ * `reason` do `completeBatch` é reaproveitado integralmente em
+ * `bloqueios.block_excerpt`, `deploy_requests.last_error`, na descrição da
+ * tarefa `deployfix-<batchId>` e no alerta de chat (`markerAlertaFalhaDeployBloco`).
+ *
+ * Não há auto-merge aqui: a resolução determinística (hotspots puramente
+ * aditivos, regra testada de `AdditiveHotspotMerge`) acontece ANTES deste
+ * diagnóstico, no `composeBlockBatch`; chegar aqui significa que nenhum
+ * padrão determinístico cobriu o conflito — o caminho canônico é o bloqueio
+ * explícito com instruções (proibido fundir às cegas e descartar linhas
+ * semânticas de outro membro do bloco).
+ */
+export function buildBlockMergeConflictDiagnostico(input: BlockMergeConflictDiagnosticoInput): string {
+  const files = (Array.isArray(input.conflictFiles) ? input.conflictFiles : [])
+    .map(file => String(file).trim()).filter(Boolean)
+  const featSha = String(input.featSha ?? '').trim() || 'indeterminado'
+  const baseSha = String(input.baseSha ?? '').trim() || 'indeterminado'
+  const branchRef = String(input.branchRef ?? '').trim() || 'feat/indeterminada'
+  const baseBranch = String(input.baseBranch ?? '').trim() || 'base-indeterminada'
+  const fullList = `${files.slice(0, 30).join(', ')}${files.length > 30 ? ` (+${files.length - 30} outros)` : ''}` || 'indeterminado'
+  return [
+    `block_batch_merge_conflict: merge --no-ff ${branchRef} → ${baseBranch} conflita em ${files.length} arquivo(s): ${files.slice(0, 10).join(', ') || 'indeterminado'}`,
+    `merge_conflito: branch=${branchRef} feat_sha=${featSha} base=${baseBranch} base_sha=${baseSha}`,
+    `arquivos_em_conflito: ${fullList}`,
+    `resolucao: nenhuma auto-resolução foi aplicada (o motor só funde hotspots puramente aditivos — gate deterministic_hotspot_merge + lista deploy_additive_hotspots). Próximo passo: (1) reproduzir localmente com \`git merge --no-ff ${featSha}\` sobre ${baseSha}; (2) resolver os arquivos listados preservando as linhas semânticas de TODOS os membros do bloco; (3) commitar a resolução em ${branchRef} e republicar a branch; (4) re-autorizar o deploy do bloco com decisão humana (§8.2.5).`,
+  ].join('\n')
+}

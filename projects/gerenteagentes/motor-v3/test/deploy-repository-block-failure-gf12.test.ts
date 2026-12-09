@@ -8,7 +8,8 @@
  *    `funcionalidade_id` e `tarefa_id`/`subtarefa_id` NULL; ZERO bloqueios por
  *    tarefa do lote; tarefa de correção (`deployfix-<batchId>`) na funcionalidade
  *    com `TASK_CREATED` + `TASK_RESUME_REQUESTED` no outbox da mesma transação;
- *    requests → pending/batch_id NULL (retenção GF10 assume); eco
+ *    requests → `aguardando_bloco`/batch_id NULL na MESMA transação (§8.2.5 novo
+ *    — nunca mais 'pending' despachável; loop 574/576); eco
  *    `feature_deploy_failed_code` só após o commit;
  * 2. falha classe 'infraestrutura' → revogação + bloqueio na funcionalidade +
  *    alerta de chat deduplicado, SEM nenhum INSERT em `tarefas` (negativa);
@@ -258,14 +259,20 @@ describe('GF12 subtarefa 3 — completeBatch falha definitiva do bloco', () => {
     const idxFix = indexOfSql(state, 'INSERT INTO tarefas')
     expect(idxFix).toBeGreaterThan(-1)
     expect(idxFix).toBeLessThan(idxCommit)
-    // pausada: paused_at NOW() no INSERT
-    expect(sqlsWith(state, 'INSERT INTO tarefas')[0]).toContain('paused_at')
+    // intake automático (subtarefa 3, incidente 1247): INSERT NÃO pausa a tarefa
+    // (paused_at NULL explícito) e declara auto_start=1 — o resume publicado
+    // junto precisa ser claimável pelo coordenador; nascendo pausada morria em silêncio.
+    expect(sqlsWith(state, 'INSERT INTO tarefas')[0]).toMatch(
+      /funcionalidade_id,auto_start,paused_at,created_at,updated_at\)\s+SELECT \?,\?,\?,\?, 'desenvolvimento',\?,1,NULL,NOW\(\),NOW\(\)/,
+    )
 
-    // requests → pending sem batch (retenção GF10), batch segue failed com last_error
-    const requeueSql = sqlsWith(state, "SET status='pending', batch_id=NULL")
+    // requests RETIDOS na MESMA transação (§8.2.5 novo): aguardando_bloco sem
+    // batch + motivo canônico; batch segue failed com last_error
+    const requeueSql = sqlsWith(state, "SET status='aguardando_bloco', batch_id=NULL")
     expect(requeueSql).toHaveLength(1)
     expect(requeueSql[0]).toContain('started_at=NULL')
-    const requeueParams = state.entries[indexOfSql(state, "SET status='pending', batch_id=NULL")].params as unknown[]
+    const requeueParams = state.entries[indexOfSql(state, "SET status='aguardando_bloco', batch_id=NULL")].params as unknown[]
+    expect(String(requeueParams[0])).toContain('aguardando_bloco:autorizacao_pendente')
     expect(String(requeueParams[0])).toContain('deploy_bloco_codigo:')
     expect(sqlsWith(state, "UPDATE deploy_requests SET status=?,last_error=?,finished_at=NOW()")).toHaveLength(0)
     expect(state.entries.some(entry => entry.sql?.includes('UPDATE deploy_batches SET status=?') && (entry.params as unknown[])[0] === 'failed')).toBe(true)
@@ -318,8 +325,9 @@ describe('GF12 subtarefa 3 — completeBatch falha definitiva do bloco', () => {
     const events = echoed(logSpy, 'feature_deploy_failed_infra')
     expect(events).toHaveLength(1)
     expect(events[0]).toMatchObject({ funcionalidadeId: FN_ID, batchId: BATCH, fixTaskExternalId: null, requestsReenfileirados: 2 })
-    // reenfileiramento com motivo marcado por classe
-    const requeueParams = state.entries[indexOfSql(state, "SET status='pending', batch_id=NULL")].params as unknown[]
+    // retenção imediata com motivo marcado por classe (rótulo canônico prefixado)
+    const requeueParams = state.entries[indexOfSql(state, "SET status='aguardando_bloco', batch_id=NULL")].params as unknown[]
+    expect(String(requeueParams[0])).toContain('aguardando_bloco:autorizacao_pendente')
     expect(String(requeueParams[0])).toContain('deploy_bloco_infraestrutura:')
   })
 
@@ -459,7 +467,7 @@ describe('GF15 subtarefa 2 — portão antipilha "máximo 1 deployfix aberta" no
     expect(state.bloqueioInserts[0]).toMatchObject({
       funcionalidade_id: FN_ID, block_reason: 'feature_deploy_failed_code', block_command: `motor-v3:deploy:${BATCH}`,
     })
-    const requeueParams = state.entries[indexOfSql(state, "SET status='pending', batch_id=NULL")].params as unknown[]
+    const requeueParams = state.entries[indexOfSql(state, "SET status='aguardando_bloco', batch_id=NULL")].params as unknown[]
     expect(String(requeueParams[0])).toContain('deploy_bloco_codigo:')
     expect(state.chatInserts).toHaveLength(2)
     expect(state.chatInserts.every(c => c.texto.includes(`[motor-v3:feature-deploy-failed:${FN_ID}:${BATCH}]`))).toBe(true)
