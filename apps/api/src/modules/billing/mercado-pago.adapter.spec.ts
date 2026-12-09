@@ -125,6 +125,47 @@ describe("MercadoPagoAdapter", () => {
   })
 
   it.each([
+    { nome: "Ana Li", first_name: "Ana Li", last_name: undefined },
+    { nome: "Ana L", first_name: "Ana L", last_name: undefined },
+    { nome: "Jo Li Yu", first_name: "Jo Li Yu", last_name: undefined },
+    { nome: "Ana   Li", first_name: "Ana Li", last_name: undefined },
+    { nome: "Ana Li Silva", first_name: "Ana Li", last_name: "Silva" },
+    { nome: "Maria Fernanda Silva Jose", first_name: "Maria", last_name: "Fernanda Silva Jose" },
+    { nome: "José Ângü Ana", first_name: "José", last_name: "Ângü Ana" },
+    { nome: "Maria    Fernanda  Silva   Jose", first_name: "Maria", last_name: "Fernanda Silva Jose" },
+  ])("sanitiza o nome $nome antes de enviar ao MP (sem fragmento <3 em last_name)", async ({ nome, first_name, last_name }) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "cus-1" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createCustomer({ externalReference: "tenant:t1", name: nome, email: "ana@example.com" })
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as Record<string, unknown>
+    expect(body.first_name).toBe(first_name)
+    if (last_name === undefined) {
+      expect(body).not.toHaveProperty("last_name")
+    } else {
+      expect(body.last_name).toBe(last_name)
+      for (const fragmento of String(body.last_name).split(" ")) {
+        expect(fragmento.length).toBeGreaterThanOrEqual(3)
+      }
+    }
+  })
+
+  it("mantém payload idêntico ao atual para nomes cujas partes já respeitam o mínimo do MP", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "cus-1" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createCustomer({ externalReference: "tenant:t1", name: "Ana Maria Silva", email: "ana@example.com" })
+
+    // Mesmo shape do comportamento histórico: primeiro fragmento = first_name, demais = last_name.
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      email: "ana@example.com", first_name: "Ana", last_name: "Maria Silva", external_reference: "tenant:t1",
+    })
+  })
+
+  it.each([
     ["válida", true],
     ["ausente", false],
     ["inválida", false],
