@@ -4575,7 +4575,7 @@ export class GerenteAgentesService {
           '     Verifique o registro com: openclaw agents list',
           '',
           '3.3. Delegue a configuração dos arquivos de personalidade ao agente',
-          '     definicaopersonalidadeagentes (Forjador), passando a especificação do',
+          '     definicao-personalidade-agentes (Forjador), passando a especificação do',
           '     projeto, e AGUARDE ele terminar;',
           '',
           '3.4. Registre o agente na tabela projeto_640.agentes (espelho do OpenClaw):',
