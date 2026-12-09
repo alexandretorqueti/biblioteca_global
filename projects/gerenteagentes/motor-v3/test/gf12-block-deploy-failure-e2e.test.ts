@@ -4,14 +4,15 @@
  * pipeline real (git + pool stateful) no mesmo padrão de
  * gf11-block-deploy-e2e.test.ts, costurando classificador (subtarefa 2),
  * repositório (subtarefa 3), consumer (subtarefa 4) e retenção GF10 num
- * único encadeamento. Quatro cenários:
+ * único encadeamento. Cinco cenários:
  *
  * A (código): gate pre_deploy vermelho no commit composto → revogação atômica
  *   de `deploy_autorizado` + bloqueio na FUNCIONALIDADE (tarefa_id NULL) +
  *   tarefa de correção `deployfix-<batchId>` vinculada à funcionalidade +
- *   alertas dedup no chat dos membros + requests reenfileirados → retenção
- *   GF10 marca `aguardando_bloco` (autorizacao_pendente,bloco_incompleto);
- *   re-autorização humana (mesmo caminho da subtarefa 5: resolve bloqueios +
+ *   alertas dedup no chat dos membros + requests RETIDOS na MESMA transação
+ *   (§8.2.5): `aguardando_bloco` com motivo canônico + diagnóstico; os ciclos
+ *   seguintes são idempotentes (zero transições, zero dispatch); re-autorização
+ *   humana (mesmo caminho da subtarefa 5: resolve bloqueios +
  *   religa a flag) libera a retenção e re-dispatcha; o bloco então conclui
  *   fix-forward (base recebe o merge; NENHUM revert em todo o fluxo).
  * B (infraestrutura): script blue-green falha APÓS o promote (diagnóstico de
@@ -24,6 +25,13 @@
  *   `MOTOR_FEATURES_ENABLED` desligada → falha segue o caminho legado por
  *   tarefa (`bloqueios.tarefa_id`, TASK_BLOCKED, requests failed) sem tocar
  *   `funcionalidades`.
+ * E (loop de merge conflict — incidente vitrine-ia 2026-12-09): bloco CONCLUÍDO
+ *   com bloqueio de funcionalidade aberto (o bypass `concluida` era a porta do
+ *   loop 574/576): conflito real no compose → falha retém os requests na MESMA
+ *   transação; 3 ciclos consecutivos de dispatch NÃO criam batch novo (nem pela
+ *   porta vazada com requests artificialmente em pending); a liberação só vem de
+ *   re-autorização humana — um retry por decisão, nunca loop automático, e o
+ *   patch nunca religa `deploy_autorizado` sozinho.
  *
  * O pool é um roteador SQL stateful (mesmo padrão da gf11) estendido para as
  * superfícies da GF12 (bloqueios por funcionalidade com resolved_at, tarefa
@@ -271,11 +279,11 @@ interface St {
   txLog: TxEntry[]
 }
 
-function seedState(fixture: BlockFixture, opts: { linked?: boolean } = {}): St {
+function seedState(fixture: BlockFixture, opts: { linked?: boolean; fnStatus?: string } = {}): St {
   const fnId = opts.linked === false ? null : FN_ID
   return {
     fn: {
-      id: FN_ID, slug: FN_SLUG, status: 'em_andamento', sync_state: 'ok',
+      id: FN_ID, slug: FN_SLUG, status: opts.fnStatus ?? 'em_andamento', sync_state: 'ok',
       last_synced_base_sha: fixture.baseHeadBefore, deploy_autorizado: 1, base_branch: BASE_BRANCH,
     },
     requests: [
@@ -345,8 +353,11 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
   }
   if (nsql.includes('SELECT slug FROM funcionalidades')) return [[{ slug: st.fn.slug }], []]
   if (nsql.includes('SELECT slug,base_branch FROM funcionalidades')) return [[{ slug: st.fn.slug, base_branch: st.fn.base_branch }], []]
-  if (nsql.includes('id,status,sync_state,last_synced_base_sha,deploy_autorizado,base_branch FROM funcionalidades')) {
-    return [[{ ...st.fn }], []]
+  if (nsql.includes('FROM funcionalidades WHERE id IN')) {
+    // Espelha o EXISTS `bloqueio_aberto` do SQL real (bloqueio da FUNCIONALIDADE,
+    // tarefa_id NULL, não resolvido) — §Loop-fix do bypass 'concluida'.
+    const bloqueioAberto = st.bloqueioRows.some(b => b.funcionalidade_id === st.fn.id && b.tarefa_id === null && b.resolved_at === null) ? 1 : 0
+    return [[{ ...st.fn, bloqueio_aberto: bloqueioAberto }], []]
   }
   if (nsql.includes('f.terminal_status FROM tarefas')) {
     const rows = st.tasks.map(t => ({ funcionalidade_id: t.funcionalidade_id, terminal_status: st.facts.get(t.id)?.terminal_status ?? null }))
@@ -397,8 +408,15 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
     return [rows, []]
   }
   if (nsql.includes('MIN(t.id) AS task_id')) {
+    // Espelha os DOIS NOT EXISTS do SQL real: bloqueio por tarefa e bloqueio da
+    // FUNCIONALIDADE (tarefa_id NULL) — pedido só vira dispatch sem nenhum deles.
+    const taskBlocked = (r: RequestRow) => st.bloqueioRows.some(b => b.tarefa_id === r.tarefa_id && b.resolved_at === null)
+    const fnBlocked = (r: RequestRow) => {
+      const fid = r.funcionalidade_id ?? st.tasks.find(t => t.id === r.tarefa_id)?.funcionalidade_id ?? null
+      return fid != null && st.bloqueioRows.some(b => b.funcionalidade_id === fid && b.tarefa_id === null && b.resolved_at === null)
+    }
     const groups = new Map<string, { repo_path: string; base_branch: string; requested_commit: string; task_id: string }>()
-    for (const r of st.requests.filter(x => x.status === 'pending')) {
+    for (const r of st.requests.filter(x => x.status === 'pending' && !taskBlocked(x) && !fnBlocked(x))) {
       const key = `${r.requested_commit}`
       if (!groups.has(key)) groups.set(key, { repo_path: fixtureRepo(), base_branch: BASE_BRANCH, requested_commit: r.requested_commit, task_id: String(r.tarefa_id) })
     }
@@ -538,6 +556,16 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
     let affected = 0
     for (const r of st.requests) {
       if (r.batch_id === batchId && r.status === 'running') { r.status = 'pending'; r.batch_id = null; r.last_error = reason; affected++ }
+    }
+    return [{ affectedRows: affected }, []]
+  }
+  // §8.2.5 novo: failBlockBatchAtomically retém na MESMA transação (não volta a
+  // 'pending' despachável) — estado terminal explícito do loop 574/576.
+  if (nsql.includes("SET status='aguardando_bloco', batch_id=NULL")) {
+    const reason = String(params[0]); const batchId = String(params[1])
+    let affected = 0
+    for (const r of st.requests) {
+      if (r.batch_id === batchId && r.status === 'running') { r.status = 'aguardando_bloco'; r.batch_id = null; r.last_error = reason; affected++ }
     }
     return [{ affectedRows: affected }, []]
   }
@@ -814,9 +842,11 @@ describe('GF12 — E2E da falha definitiva do deploy por bloco (git real + pool 
       expect(st.tasks.some(t => t.external_id === fix.external_id && t.funcionalidade_id === FN_ID)).toBe(true)
       expect(st.facts.get(fix.database_id)?.terminal_status).toBeNull()
 
-      // §8.2.5 — requests reenfileirados a pending sem batch (retenção assume)
-      expect(st.requests.every(r => r.status === 'pending' && r.batch_id === null)).toBe(true)
-      expect(st.requests.every(r => String(r.last_error ?? '').startsWith('deploy_bloco_codigo:'))).toBe(true)
+      // §8.2.5 — requests RETIDOS na MESMA transação: estado terminal explícito
+      // `aguardando_bloco` sem batch (nunca mais 'pending' despachável)
+      expect(st.requests.every(r => r.status === 'aguardando_bloco' && r.batch_id === null)).toBe(true)
+      expect(st.requests.every(r => String(r.last_error ?? '').startsWith('aguardando_bloco:autorizacao_pendente'))).toBe(true)
+      expect(st.requests.every(r => String(r.last_error ?? '').includes('deploy_bloco_codigo:'))).toBe(true)
       expect(batch.status).toBe('failed')
 
       // tarefas membros permanecem completed: sem TASK_BLOCKED, sem bloqueio próprio
@@ -842,7 +872,7 @@ describe('GF12 — E2E da falha definitiva do deploy por bloco (git real + pool 
       // → commit único, na MESMA transação (sem begin intermediário/rollback)
       const idxRevoke = indexOfSql(st, 'UPDATE funcionalidades SET deploy_autorizado=0', failFrom)
       const idxBlock = indexOfSql(st, 'INSERT INTO bloqueios (tarefa_id,subtarefa_id,funcionalidade_id', failFrom)
-      const idxRequeue = indexOfSql(st, "SET status='pending', batch_id=NULL", failFrom)
+      const idxRequeue = indexOfSql(st, "SET status='aguardando_bloco', batch_id=NULL", failFrom)
       const idxFix = indexOfSql(st, 'INSERT INTO tarefas', failFrom)
       const idxChat = indexOfSql(st, 'INSERT INTO tarefa_chats', failFrom)
       expect(idxRevoke).toBeGreaterThan(-1)
@@ -866,12 +896,14 @@ describe('GF12 — E2E da falha definitiva do deploy por bloco (git real + pool 
       expect(git(['rev-parse', `origin/${BASE_BRANCH}`], fixture.repo)).toBe(fixture.baseHeadBefore)
       expect(existsSync(String(batch.workspace_path))).toBe(false)
 
-      // ── Fase 3: retenção GF10 no ciclo seguinte → aguardando_bloco ──────
+      // ── Fase 3: ciclos seguintes são IDEMPOTENTES — a falha já reteu na
+      // transação; nenhum dispatch sai e nenhuma transição de retenção ocorre ──
+      const dispatchesBefore3 = outboxTypes(st).filter(t => t === 'DEPLOY_BATCH_DISPATCH_REQUESTED').length
       await repository.enqueuePendingDispatches()
-      expect(st.requests.every(r => r.status === 'aguardando_bloco')).toBe(true)
-      expect(st.requests.every(r => String(r.last_error).includes('autorizacao_pendente'))).toBe(true)
-      expect(st.requests.every(r => String(r.last_error).includes('bloco_incompleto'))).toBe(true)
-      expect(console_.events.filter(e => e.event === 'block_retention_applied')).toHaveLength(2)
+      expect(st.requests.every(r => r.status === 'aguardando_bloco' && r.batch_id === null)).toBe(true)
+      expect(st.requests.every(r => String(r.last_error).startsWith('aguardando_bloco:autorizacao_pendente'))).toBe(true)
+      expect(console_.events.filter(e => e.event === 'block_retention_applied')).toHaveLength(0)
+      expect(outboxTypes(st).filter(t => t === 'DEPLOY_BATCH_DISPATCH_REQUESTED').length).toBe(dispatchesBefore3)
 
       // ── Fase 4: re-autorização humana (caminho da subtarefa 5) ──────────
       await pool.query('UPDATE bloqueios SET resolved_at=NOW() WHERE funcionalidade_id=? AND resolved_at IS NULL AND tarefa_id IS NULL', [FN_ID])
@@ -989,20 +1021,22 @@ describe('GF12 — E2E da falha definitiva do deploy por bloco (git real + pool 
       expect(st.chatRows.every(c => c.texto.includes('Causa de infraestrutura'))).toBe(true)
       expect(st.chatRows.every(c => c.texto.includes(`[motor-v3:feature-deploy-failed:${FN_ID}:${batch.batch_id}]`))).toBe(true)
 
-      // tarefas intactas; requests de volta a pending com motivo de infra
+      // tarefas intactas; requests retidos na MESMA transação com diagnóstico
+      // de infra (§8.2.5 novo: nunca mais 'pending' despachável)
       expect(st.facts.get(101)?.terminal_status).toBe('completed')
       expect(st.facts.get(102)?.terminal_status).toBe('completed')
       expect(outboxTypes(st).filter(t => t === 'TASK_BLOCKED')).toHaveLength(0)
       expect(outboxTypes(st).filter(t => t === 'TASK_DEPLOY_BLOCKED')).toHaveLength(2)
-      expect(st.requests.every(r => r.status === 'pending' && r.batch_id === null)).toBe(true)
-      expect(st.requests.every(r => String(r.last_error ?? '').startsWith('deploy_bloco_infraestrutura:'))).toBe(true)
+      expect(st.requests.every(r => r.status === 'aguardando_bloco' && r.batch_id === null)).toBe(true)
+      expect(st.requests.every(r => String(r.last_error ?? '').startsWith('aguardando_bloco:'))).toBe(true)
+      expect(st.requests.every(r => String(r.last_error ?? '').includes('deploy_bloco_infraestrutura:'))).toBe(true)
       const batchFailed = st.outbox.find(m => m.type === 'DEPLOY_BATCH_FAILED')
       expect(batchFailed?.payload).toMatchObject({ blockReason: 'feature_deploy_failed_infra', falhaClasse: 'infraestrutura' })
 
       // atomicidade: revogação e bloqueio na mesma transação do requeue
       const idxRevoke = indexOfSql(st, 'UPDATE funcionalidades SET deploy_autorizado=0', failFrom)
       const idxBlock = indexOfSql(st, 'INSERT INTO bloqueios (tarefa_id,subtarefa_id,funcionalidade_id', failFrom)
-      const idxRequeue = indexOfSql(st, "SET status='pending', batch_id=NULL", failFrom)
+      const idxRequeue = indexOfSql(st, "SET status='aguardando_bloco', batch_id=NULL", failFrom)
       const begins = st.txLog.map((e, i) => ({ kind: e.kind, i })).filter(x => x.kind === 'begin' && x.i >= failFrom)
       const beginIdx = begins.filter(x => x.i < idxRevoke).pop()!.i
       const commitIdx = st.txLog.findIndex((e, i) => i > idxRequeue && e.kind === 'commit')
@@ -1026,11 +1060,14 @@ describe('GF12 — E2E da falha definitiva do deploy por bloco (git real + pool 
       expect(st.fn.status).toBe('em_andamento')
       expect(sqlsWith(st, "status='concluida'")).toHaveLength(0)
 
-      // retenção GF10: sem tarefa de correção, o único motivo é a autorização
+      // retenção GF10: pedidos já retidos pela falha; ciclo seguinte é
+      // idempotente — sem tarefa de correção, o único motivo segue sendo a
+      // autorização (nenhum bloco_incompleto entra no rótulo canônico)
       await repository.enqueuePendingDispatches()
       expect(st.requests.every(r => r.status === 'aguardando_bloco')).toBe(true)
       expect(st.requests.every(r => String(r.last_error).includes('autorizacao_pendente'))).toBe(true)
       expect(st.requests.every(r => !String(r.last_error).includes('bloco_incompleto'))).toBe(true)
+      expect(console_.events.filter(e => e.event === 'block_retention_applied')).toHaveLength(0)
     } finally {
       console_.restore()
       await rm(fixture.repo, { recursive: true, force: true })
@@ -1173,4 +1210,95 @@ describe('GF12 — E2E da falha definitiva do deploy por bloco (git real + pool 
       } finally { console_.restore() }
     }
   }, 120_000)
+
+  it('Cenário E (loop de merge conflict — incidente vitrine-ia): concluída + bloqueio aberto retém na falha; 3 ciclos não criam batch novo; liberação só humana', async () => {
+    // Reprodução fiel do incidente: funcionalidade 3 estava CONCLUÍDA (o bypass
+    // 'concluida' do evaluateBlockDrain era a porta do loop 574/576) e o merge
+    // da feat do bloco conflita de verdade com a base.
+    const fixture = await buildBlockFixture({ conflict: true })
+    currentRepoPath = fixture.repo
+    const st = seedState(fixture, { fnStatus: 'concluida' })
+    const console_ = captureConsole()
+    const { consumer, repository, pool } = makeHarness(st, { flagOn: true, baseHead: fixture.baseHeadBefore })
+    const dispatchMsg = (executionId: string) => createQueueMessage({
+      type: 'DEPLOY_BATCH_DISPATCH_REQUESTED', taskId: 'task-101', executionId,
+      payload: { repository: fixture.repo, baseBranch: BASE_BRANCH, expectedCommit: fixture.taskASha },
+    })
+    const dispatchCount = () => outboxTypes(st).filter(t => t === 'DEPLOY_BATCH_DISPATCH_REQUESTED').length
+    try {
+      // 1) dispatch inicial: sem bloqueio ainda, o bypass 'concluida' drena e o
+      //    batch é composto — o merge real da feat conflita com a base.
+      await expect(consumer.handle(dispatchMsg('gf12-e2e-e-dispatch'))).rejects.toThrow(/block_batch_merge_conflict/)
+      expect(st.batches).toHaveLength(1)
+      const batch = st.batches[0]!
+      expect(batch.status).toBe('failed')
+      // GF12 classe código: revogação + bloqueio da FUNCIONALIDADE + tarefa aberta
+      expect(st.fn.deploy_autorizado).toBe(0)
+      expect(st.bloqueioRows).toHaveLength(1)
+      expect(st.bloqueioRows[0]).toMatchObject({
+        tarefa_id: null, funcionalidade_id: FN_ID, block_reason: 'feature_deploy_failed_code',
+      })
+      expect(st.fixTasks).toHaveLength(1)
+      // critério de aceite: requests saem de running para estado terminal
+      // EXPLÍCITO e estável na MESMA transação — nunca 'pending' despachável
+      expect(st.requests.every(r => r.status === 'aguardando_bloco' && r.batch_id === null)).toBe(true)
+      expect(st.requests.every(r => String(r.last_error).startsWith('aguardando_bloco:autorizacao_pendente'))).toBe(true)
+      expect(st.requests.every(r => String(r.last_error).includes('deploy_bloco_codigo:block_batch_merge_conflict'))).toBe(true)
+
+      // 2) TRÊS ciclos consecutivos de dispatch: nenhum batch novo, nenhum
+      //    re-dispatch, nenhum request volta a running/pending.
+      for (let ciclo = 0; ciclo < 3; ciclo++) {
+        const before = dispatchCount()
+        const emitted = await repository.enqueuePendingDispatches()
+        expect(emitted).toBe(0)
+        expect(dispatchCount()).toBe(before)
+        // porta bruta: mensagem de dispatch reentregue/desconhecida → claim não
+        // encontra candidata pendente e nenhum batch é inserido
+        await consumer.handle(dispatchMsg(`gf12-e2e-e-cycle-${ciclo}`))
+        expect(st.batches).toHaveLength(1)
+        expect(st.requests.every(r => r.status === 'aguardando_bloco' && r.batch_id === null)).toBe(true)
+      }
+
+      // 3) Regressão da porta vazada (legado): pedidos artificialmente de volta
+      //    a 'pending' com o bloqueio da funcionalidade ABERTO — a retenção GF10
+      //    segura ANTES do dispatch e o bypass 'concluida' não drena mais.
+      for (const r of st.requests) { r.status = 'pending'; r.last_error = null }
+      const beforeLeak = dispatchCount()
+      await repository.enqueuePendingDispatches()
+      expect(st.requests.every(r => r.status === 'aguardando_bloco')).toBe(true)
+      expect(console_.events.filter(e => e.event === 'block_retention_applied')).toHaveLength(2)
+      expect(dispatchCount()).toBe(beforeLeak)
+      await consumer.handle(dispatchMsg('gf12-e2e-e-leak'))
+      expect(st.batches).toHaveLength(1)
+
+      // 4) Liberação humana (mesmo caminho da fase 4 do cenário A): resolve o
+      //    bloqueio + re-autoriza + tarefa de correção concluída → UM retry por
+      //    decisão humana. O conflito ainda real falha e RETÉM de novo — o loop
+      //    nunca volta a ser automático.
+      await pool.query('UPDATE bloqueios SET resolved_at=NOW() WHERE funcionalidade_id=? AND resolved_at IS NULL AND tarefa_id IS NULL', [FN_ID])
+      await pool.query('UPDATE funcionalidades SET deploy_autorizado=1,updated_at=NOW() WHERE id=?', [FN_ID])
+      const fix = st.fixTasks[0]!
+      st.facts.set(fix.database_id, { terminal_status: 'completed', analysis_started_at: null, clarification_pending_at: null, integration_confirmed_at: null, merge_commit_sha: null })
+      await repository.enqueuePendingDispatches()
+      expect(st.requests.every(r => r.status === 'pending')).toBe(true)
+      expect(console_.events.filter(e => e.event === 'block_released')).toHaveLength(2)
+      expect(dispatchCount()).toBeGreaterThan(beforeLeak)
+      await expect(consumer.handle(dispatchMsg('gf12-e2e-e-human-retry'))).rejects.toThrow(/block_batch_merge_conflict/)
+      expect(st.batches).toHaveLength(2)
+      expect(st.requests.every(r => r.status === 'aguardando_bloco' && r.batch_id === null)).toBe(true)
+
+      // 5) Ciclo pós-retry humano: idempotente de novo — nenhum batch extra sem
+      //    nova decisão humana, e o motor NUNCA religa a autorização sozinho.
+      const afterHuman = dispatchCount()
+      await repository.enqueuePendingDispatches()
+      expect(dispatchCount()).toBe(afterHuman)
+      expect(st.batches).toHaveLength(2)
+      expect(sqlsWith(st, 'UPDATE funcionalidades SET deploy_autorizado=1')).toHaveLength(1)
+      expect(st.fn.deploy_autorizado).toBe(0)
+    } finally {
+      console_.restore()
+      await rm(fixture.repo, { recursive: true, force: true })
+      await rm(fixture.origin, { recursive: true, force: true })
+    }
+  }, 300_000)
 })

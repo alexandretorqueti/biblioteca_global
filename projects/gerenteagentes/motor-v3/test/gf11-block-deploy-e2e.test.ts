@@ -322,8 +322,10 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
   }
   if (nsql.includes('SELECT slug FROM funcionalidades')) return [[{ slug: st.fn.slug }], []]
   if (nsql.includes('SELECT slug,base_branch FROM funcionalidades')) return [[{ slug: st.fn.slug, base_branch: st.fn.base_branch }], []]
-  if (nsql.includes('id,status,sync_state,last_synced_base_sha,deploy_autorizado,base_branch FROM funcionalidades')) {
-    return [[{ ...st.fn }], []]
+  if (nsql.includes('FROM funcionalidades WHERE id IN')) {
+    // Espelha o EXISTS `bloqueio_aberto` do SQL real; gf11 só conta bloqueios
+    // agregados (st.bloqueios) — nenhum cenário reclama bloco concluída.
+    return [[{ ...st.fn, bloqueio_aberto: st.bloqueios > 0 ? 1 : 0 }], []]
   }
   if (nsql.includes('f.terminal_status FROM tarefas')) {
     return [[st.tasks.map(t => ({ funcionalidade_id: t.funcionalidade_id, terminal_status: st.facts.get(t.id)?.terminal_status ?? null }))], []]
@@ -477,6 +479,15 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
     let affected = 0
     for (const r of st.requests) {
       if (r.batch_id === batchId && r.status === 'running') { r.status = 'pending'; r.batch_id = null; r.last_error = reason; affected++ }
+    }
+    return [{ affectedRows: affected }, []]
+  }
+  // §8.2.5 novo: falha definitiva de lote vinculado retém na MESMA transação
+  if (nsql.includes("SET status='aguardando_bloco', batch_id=NULL")) {
+    const reason = String(params[0]); const batchId = String(params[1])
+    let affected = 0
+    for (const r of st.requests) {
+      if (r.batch_id === batchId && r.status === 'running') { r.status = 'aguardando_bloco'; r.batch_id = null; r.last_error = reason; affected++ }
     }
     return [{ affectedRows: affected }, []]
   }
@@ -842,10 +853,12 @@ describe('GF11 — E2E do deploy por bloco (git real + pool stateful)', () => {
       expect(git(['rev-parse', `origin/${BASE_BRANCH}`], fixture.repo)).toBe(fixture.baseHeadBefore)
       // GF12 (falha definitiva de lote vinculado): batch failed, bloqueio DA
       // FUNCIONALIDADE (nunca por tarefa), autorização revogada, requests
-      // reenfileirados a pending sem batch para a retenção GF10 (§8.2.5)
+      // RETIDOS na MESMA transação em `aguardando_bloco` sem batch (§8.2.5 novo
+      // — nunca mais 'pending' despachável; loop 574/576)
       expect(st.batches[0].status).toBe('failed')
-      expect(st.requests.every(r => r.status === 'pending' && r.batch_id === null)).toBe(true)
-      expect(st.requests.every(r => String(r.last_error ?? '').startsWith('deploy_bloco_codigo:'))).toBe(true)
+      expect(st.requests.every(r => r.status === 'aguardando_bloco' && r.batch_id === null)).toBe(true)
+      expect(st.requests.every(r => String(r.last_error ?? '').startsWith('aguardando_bloco:'))).toBe(true)
+      expect(st.requests.every(r => String(r.last_error ?? '').includes('deploy_bloco_codigo:'))).toBe(true)
       expect(sqlsWith(st, 'INSERT INTO bloqueios (tarefa_id,subtarefa_id,funcionalidade_id')).toHaveLength(1)
       expect(sqlsWith(st, "SELECT tarefa_id,NULL,'deploy_failed'")).toHaveLength(0)
       expect(st.bloqueios).toBe(1)
