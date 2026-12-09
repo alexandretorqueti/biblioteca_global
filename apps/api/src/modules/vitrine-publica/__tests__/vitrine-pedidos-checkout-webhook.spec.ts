@@ -40,6 +40,7 @@ import { Column, Param, getTableName, type SQL } from "drizzle-orm"
 import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
 import { vitrineCheckoutRespostaSchema } from "@biblioteca-global/shared"
 import {
+  alertasFalhas,
   pedidos,
   planos,
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
@@ -49,6 +50,8 @@ import type {
   BillingSubscriptionInput,
   PspBillingGateway,
 } from "../../billing/psp-billing.gateway"
+import { MercadoPagoApiError } from "../../billing/mercado-pago.adapter"
+import type { BillingAlertSender } from "../../billing/billing-reconciler"
 import { VitrinePublicaController } from "../vitrine-publica.controller"
 import type { VitrinePublicaService } from "../vitrine-publica.service"
 import { VitrinePedidosService } from "../vitrine-pedidos.service"
@@ -165,6 +168,8 @@ class DbFake {
   /** core.planos_produto fake — fonte única de preço (pricing-ssot). */
   linhasProdutos: Registro[] = []
   updates = 0
+  /** Inserts em alertas_falha (evidência persistida do alerta-Global). */
+  linhasAlertas: Registro[] = []
 
   seedPlano(id: number, planoProdutoSlug: string | null = `p${id}`) {
     this.linhasPlanos.push({ id, nome: `Plano ${id}`, plano_produto_slug: planoProdutoSlug })
@@ -238,6 +243,16 @@ class DbFake {
         }
       },
       insert: (tabela: unknown) => {
+        // alertas_falha: único insert esperado nos specs de webhook 401/403
+        // (evidência persistida do alerta à Global — padrão REQ-NF-002).
+        if (getTableName(tabela as never) === getTableName(alertasFalhas)) {
+          return {
+            values: (linha: Registro) => {
+              this.linhasAlertas.push(linha)
+              return Promise.resolve([{ affectedRows: 1, insertId: 0 }])
+            },
+          }
+        }
         throw new Error(`insert não é usado nestes specs (${getTableName(tabela as never)})`)
       },
     }
@@ -259,6 +274,7 @@ class GatewayStub implements PspBillingGateway {
   pagamentoStatus = "approved"
   pagamentoExternalReference: string | undefined = undefined
   falharGetPayment = false
+  falharGetPaymentComHttp: number | undefined = undefined
   falharCreateSubscription = false
   private seq = 0
 
@@ -283,6 +299,13 @@ class GatewayStub implements PspBillingGateway {
 
   async getPayment(paymentId: string) {
     this.getPaymentCalls.push(paymentId)
+    if (this.falharGetPaymentComHttp !== undefined) {
+      throw new MercadoPagoApiError(
+        `Mercado Pago respondeu HTTP ${String(this.falharGetPaymentComHttp)}`,
+        this.falharGetPaymentComHttp,
+        {},
+      )
+    }
     if (this.falharGetPayment) throw new Error("consulta de pagamento indisponível")
     return {
       id: paymentId,
@@ -307,7 +330,7 @@ class GatewayStub implements PspBillingGateway {
 
 const BASE_URL_WEB = "https://vitrine.example.test"
 
-function montar(db: DbFake, gateway: GatewayStub) {
+function montar(db: DbFake, gateway: GatewayStub, alertas?: BillingAlertSender) {
   let chamadasObterDb = 0
   const vitrine = {
     obterDbProjeto: async () => {
@@ -349,6 +372,7 @@ function montar(db: DbFake, gateway: GatewayStub) {
     undefined,
     undefined,
     emails as unknown as VitrinePedidosEmailService,
+    alertas,
   )
   return { service, emails, chamadasObterDb: () => chamadasObterDb }
 }
@@ -1116,5 +1140,122 @@ describe("vitrineCheckoutRespostaSchema", () => {
         status: "pago",
       }).success,
     ).toBe(false)
+  })
+})
+
+// ============================================================================
+// Webhook — getPayment 401/403 (subtarefa 2: alerta à Global, sem 500)
+// ============================================================================
+
+describe("VitrinePedidosService.receberWebhook — getPayment 401/403 (alerta à Global)", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+  let service: VitrinePedidosService
+  let sendAlertas: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    db = new DbFake()
+    db.seedPlano(10)
+    db.seedProduto("p10", 9990)
+    db.seedPedido(
+      pedidoBase({ id: 200, status: "aguardando_pagamento", pagamento_id: "preferencia-1" }),
+    )
+    gateway = new GatewayStub()
+    gateway.pagamentoExternalReference = "vitrine-pedido:200"
+    sendAlertas = vi.fn(async () => undefined)
+    service = montar(db, gateway, { send: sendAlertas }).service
+  })
+
+  function payloadComReferencia() {
+    return webhookPayload({ external_reference: "vitrine-pedido:200" })
+  }
+
+  it.each([401, 403] as const)(
+    "HTTP %d no getPayment → 200 sem transição, alerta com payment_id + external_reference",
+    async (statusHttp) => {
+      gateway.falharGetPaymentComHttp = statusHttp
+      const { payload, rawBody } = payloadComReferencia()
+      const resposta = await service.receberWebhook(payload, rawBody, "sig-valida", "req-1")
+
+      // sem 500: o retry inútil do MP é encerrado com 200
+      expect(resposta).toEqual({ received: true })
+
+      // nenhuma transição de pedido (regra: só getPayment confirma verdade)
+      expect(db.updates).toBe(0)
+      const linha = db.linhaDe(tokenA)!
+      expect(linha.status).toBe("aguardando_pagamento")
+      expect(linha.pagamento_id).toBe("preferencia-1")
+
+      // evidência persistida em alertas_falha (origem 'pagamento') com os
+      // identificadores exigidos pelo critério de aceite
+      expect(db.linhasAlertas).toHaveLength(1)
+      const alerta = db.linhasAlertas[0]!
+      expect(alerta.origem).toBe("pagamento")
+      expect(String(alerta.mensagem)).toContain("pay-500")
+      expect(String(alerta.mensagem)).toContain("vitrine-pedido:200")
+      expect(String(alerta.mensagem)).toContain(`HTTP ${String(statusHttp)}`)
+
+      // notificação à Global com os mesmos identificadores
+      await vi.waitFor(() => expect(sendAlertas).toHaveBeenCalledTimes(1))
+      expect(sendAlertas.mock.calls[0]![0]).toContain("pay-500")
+      expect(sendAlertas.mock.calls[0]![0]).toContain("vitrine-pedido:200")
+    },
+  )
+
+  it("erro não-401/403 do gateway (rede) propaga para redelivery do PSP, sem alerta", async () => {
+    gateway.falharGetPayment = true
+    const { payload, rawBody } = payloadComReferencia()
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).rejects.toThrow(
+      "consulta de pagamento indisponível",
+    )
+    expect(db.updates).toBe(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+    expect(db.linhasAlertas).toHaveLength(0)
+    expect(sendAlertas).not.toHaveBeenCalled()
+  })
+
+  it("MercadoPagoApiError com HTTP != 401/403 (ex.: 500) propaga inalterado", async () => {
+    gateway.falharGetPaymentComHttp = 500
+    const { payload, rawBody } = payloadComReferencia()
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).rejects.toThrow(
+      MercadoPagoApiError,
+    )
+    expect(db.updates).toBe(0)
+    expect(db.linhasAlertas).toHaveLength(0)
+    expect(sendAlertas).not.toHaveBeenCalled()
+  })
+
+  it("pagamento aprovado continua transicionando para 'pago' sem disparar alerta", async () => {
+    const { payload, rawBody } = payloadComReferencia()
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    expect(db.linhaDe(tokenA)!.status).toBe("pago")
+    expect(db.linhaDe(tokenA)!.pagamento_id).toBe("pay-500")
+    expect(db.linhasAlertas).toHaveLength(0)
+    expect(sendAlertas).not.toHaveBeenCalled()
+  })
+
+  it("401 com alerta seguido de entrega confirmada transiciona na segunda entrega", async () => {
+    gateway.falharGetPaymentComHttp = 401
+    const { payload, rawBody } = payloadComReferencia()
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+
+    gateway.falharGetPaymentComHttp = undefined
+    const segunda = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(segunda).toEqual({ received: true })
+    expect(db.linhaDe(tokenA)!.status).toBe("pago")
+  })
+
+  it("payload sem external_reference ainda alerta com payment_id e 'ausente' (pedido null)", async () => {
+    gateway.falharGetPaymentComHttp = 401
+    const { payload, rawBody } = webhookPayload()
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(resposta).toEqual({ received: true })
+    expect(db.updates).toBe(0)
+    expect(db.linhasAlertas).toHaveLength(1)
+    expect(String(db.linhasAlertas[0]!.mensagem)).toContain("pay-500")
+    expect(String(db.linhasAlertas[0]!.mensagem)).toContain("external_reference=ausente")
+    expect(db.linhasAlertas[0]!.pedidoId).toBeNull()
   })
 })

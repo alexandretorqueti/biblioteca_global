@@ -60,6 +60,7 @@ import {
   type VitrineDocumentoTipoConteudo,
 } from "@biblioteca-global/shared"
 import {
+  alertasFalhas,
   documentos,
   pedidos,
   planos as planosTable,
@@ -68,11 +69,17 @@ import { EnvService } from "../../config/env.service"
 import {
   PSP_BILLING_GATEWAY,
   type BillingCycle,
+  type BillingPayment,
   type PspBillingGateway,
 } from "../billing/psp-billing.gateway"
+import { MercadoPagoApiError } from "../billing/mercado-pago.adapter"
+import type { BillingAlertSender } from "../billing/billing-reconciler"
 import { VitrinePublicaService, ehSlugDeTeste } from "./vitrine-publica.service"
 import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
-import { VitrineProvisionamentoWorker } from "../vitrine-provisionamento/provisionamento.worker"
+import {
+  PROVISIONAMENTO_ALERTAS,
+  VitrineProvisionamentoWorker,
+} from "../vitrine-provisionamento/provisionamento.worker"
 import { VitrinePedidosEmailService } from "./vitrine-pedidos-email.service"
 import {
   VITRINE_MAX_ARQUIVOS_POR_PEDIDO,
@@ -216,6 +223,13 @@ export class VitrinePedidosService {
     @Optional()
     @Inject(VitrinePedidosEmailService)
     private readonly emails?: VitrinePedidosEmailService,
+    // Alerta-Global do webhook (tarefa getPayment 401/403) — @Optional mantém
+    // a construção em 3/4/5/6 args dos specs anteriores; em runtime o proxy
+    // PROVISIONAMENTO_ALERTAS (exportado pelo VitrineProvisionamentoModule,
+    // já importado) resolve o BILLING_ALERT_SENDER do billing.
+    @Optional()
+    @Inject(PROVISIONAMENTO_ALERTAS)
+    private readonly alertas?: BillingAlertSender,
   ) {}
 
   // ==========================================================================
@@ -743,7 +757,10 @@ export class VitrinePedidosService {
    * do pedido (decisão #1698 — 'falha' não é usado por pagamento). Eventos
    * desconhecidos ou external_reference fora do prefixo 'vitrine-pedido:' →
    * 200 sem efeito colateral. Falhas de gateway/BD não são engolidas: o 500
-   * provoca redelivery do PSP, que é segura pela idempotência.
+   * provoca redelivery do PSP, que é segura pela idempotência. Exceção:
+   * HTTP 401/403 no getPayment (credencial recusada pelo PSP) vira alerta
+   * explícito à Global + 200 sem transição — nenhum retry do MP confirma o
+   * payment com credencial inválida, e o loop inútil termina pelo alerta.
    */
   async receberWebhook(
     payload: unknown,
@@ -774,7 +791,22 @@ export class VitrinePedidosService {
 
     // 3) Reconfirmação server-side: o status alegado no evento não é fonte de
     //    verdade — apenas getPayment confirma. Recusado/pendente → mantém.
-    const payment = await this.gateway.getPayment(dataId)
+    //    401/403 (credencial recusada): transicionar é proibido pela regra e o
+    //    retry do MP jamais vai confirmar — alerta-se a Global com payment_id +
+    //    external_reference e responde-se 200 para encerrar o loop inútil
+    //    (recuperação via nova entrega de evento ou ação humana informada pelo
+    //    alerta). Demais erros de gateway (rede/5xx/timeout) seguem propagando
+    //    500 para provocar redelivery, como antes.
+    let payment: BillingPayment
+    try {
+      payment = await this.gateway.getPayment(dataId)
+    } catch (erro) {
+      if (erro instanceof MercadoPagoApiError && (erro.status === 401 || erro.status === 403)) {
+        await this.alertarWebhookSemReconfirmacao(dataId, payload, erro.status)
+        return { received: true }
+      }
+      throw erro
+    }
     if (payment.status !== "approved") {
       return { received: true }
     }
@@ -834,6 +866,67 @@ export class VitrinePedidosService {
       return { received: true }
     }
     return { received: true, duplicate: true }
+  }
+
+  /**
+   * Alerta explícito à Global quando a reconfirmação do webhook é bloqueada
+   * por credencial recusada no PSP (HTTP 401/403 no getPayment). O pedido NÃO
+   * é transicionado (regra inegociável: somente getPayment confirma verdade)
+   * e permanece em 'aguardando_pagamento' até nova entrega do PSP ou ação
+   * humana informada pelo alerta. Padrão do worker de provisionamento:
+   * persistir em `alertas_falha` ANTES da notificação (REQ-NF-002; a tabela é
+   * sem FK justamente para o alerta sobreviver sem pedido resolvido) e nunca
+   * lançar — falha de BD/Telegram termina apenas em log, preservando o 200
+   * devolvido ao PSP.
+   */
+  private async alertarWebhookSemReconfirmacao(
+    dataId: string,
+    payload: Record<string, unknown>,
+    statusHttp: number,
+  ): Promise<void> {
+    const reference = this.externalReferenceDoPayload(payload)
+    const pedidoId = this.pedidoIdDaExternalReference(reference)
+    const mensagem =
+      `Webhook da vitrine: getPayment(${dataId}) respondeu HTTP ${String(statusHttp)} ` +
+      `(credencial recusada) — pagamento não confirmável, pedido NÃO transicionado. ` +
+      `payment_id=${dataId}; external_reference=${reference ?? "ausente"}`
+    this.logger.error(`[ALERTA-GLOBAL] ${mensagem}`)
+    try {
+      const db = await this.vitrine.obterDbProjeto()
+      await db.insert(alertasFalhas).values({
+        pedidoId,
+        agenteId: null,
+        origem: "pagamento",
+        classe: "permanente",
+        mensagem,
+        resolvido: false,
+      })
+    } catch (erroPersistencia) {
+      this.logger.error(
+        `Falha ao persistir alerta do webhook (payment ${dataId}): ` +
+          (erroPersistencia instanceof Error ? erroPersistencia.name : "erro"),
+      )
+    }
+    void this.alertas
+      ?.send(
+        `🚨 Vitrine IA: webhook chegou mas o getPayment do pagamento ${dataId} falhou com ` +
+          `HTTP ${String(statusHttp)} (credencial PSP recusada). ` +
+          `external_reference=${reference ?? "ausente"}; o pedido permanece aguardando_pagamento. ` +
+          `Verificar credencial/rotação no painel do PSP.`,
+      )
+      .catch((erroAlerta) =>
+        this.logger.error(
+          `Falha ao alertar a Global sobre o payment ${dataId}: ` +
+            (erroAlerta instanceof Error ? erroAlerta.name : "erro"),
+        ),
+      )
+  }
+
+  /** Id do pedido a partir do external_reference do evento; null fora do formato. */
+  private pedidoIdDaExternalReference(reference: string | undefined): number | null {
+    if (!reference?.startsWith(VITRINE_EXTERNAL_REFERENCE_PREFIXO)) return null
+    const pedidoId = Number(reference.slice(VITRINE_EXTERNAL_REFERENCE_PREFIXO.length))
+    return Number.isInteger(pedidoId) && pedidoId > 0 ? pedidoId : null
   }
 
   /**
