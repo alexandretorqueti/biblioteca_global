@@ -212,6 +212,9 @@ describe('feature_create_fix_task', () => {
 
     const taskInsert = pool.calls.find(c => /INSERT INTO tarefas/.test(c.sql))!
     expect(taskInsert.sql).toContain('WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)')
+    // intake automático (incidente 1247): nasce NÃO pausada e auto_start=1 —
+    // o TASK_RESUME_REQUESTED publicado junto precisa ser claimável pelo coordenador.
+    expect(taskInsert.sql).toMatch(/funcionalidade_id,auto_start,paused_at,created_at,updated_at\)\s+SELECT \?,\?,\?,\?, 'desenvolvimento',\?,1,NULL,NOW\(\),NOW\(\)/)
     expect(taskInsert.params[0]).toBe('deployfix-42')
     expect(taskInsert.params[1]).toBe(3)
     expect(taskInsert.params[4]).toBe(5)
