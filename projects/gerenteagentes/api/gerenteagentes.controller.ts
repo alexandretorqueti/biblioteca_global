@@ -714,6 +714,17 @@ export class GerenteAgentesController {
     return this.service.listarMediasModelos(projeto);
   }
 
+  /**
+   * Relatório Calibração V8 (Tarefa 11): sobrevivência pós-merge e citações
+   * válidas por modelo e faixa de confiança declarada. Leitura pura de
+   * `motor_subtask_reviews`; tabela vazia (pré-wiring) → `itens: []`.
+   */
+  @Get('relatorios/calibracao-modelos')
+  @Roles('admin', 'gerente', 'operador')
+  listarCalibracaoModelos(@CurrentProject() projeto: ProjetoResumo) {
+    return this.service.listarCalibracaoModelos(projeto);
+  }
+
   // ============================================================================
   // AGENTES (sincronização com OpenClaw)
   // ============================================================================

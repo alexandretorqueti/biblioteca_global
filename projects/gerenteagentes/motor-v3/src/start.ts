@@ -64,6 +64,7 @@ import { createReconcilerSyncConflictHook } from './features/feature-sync-reconc
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
 import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
+import { ReviewOutcomeReconciler } from './review/ReviewOutcomeReconciler.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
@@ -143,6 +144,8 @@ let featureSyncReconciler: FeatureSyncReconciler | null = null
 // Derrubada/reconciliacao passam exclusivamente pelo AmbienteTesteService
 // (subtarefa 4) — nenhum docker direto, blue/green de producao intocado.
 let ambienteTesteReconciler: AmbienteTesteReconciler | null = null
+// T10 (V7): reconciliador de outcomes pós-merge das revisões de subtarefa.
+let reviewOutcomeReconciler: ReviewOutcomeReconciler | null = null
 let readLoopGuards: ReadLoopGuardRegistry | null = null
 let queueLeadership: QueueLeadership | null = null
 
@@ -1065,6 +1068,40 @@ async function start() {
       falhas: ambienteTesteBoot.environments.filter((e) => e.status === 'falha').length,
     }))
     ambienteTesteReconciler.start()
+    // T10/V7 (subtarefa 3): reconciliador de outcomes pós-merge (§4/§5 de
+    // docs/REVISAO-ANALISTA-SUBTAREFAS.md). A passada única no boot cobre a
+    // instância anterior (revisões aprovadas que amadureceram sem observador);
+    // o ciclo periódico (default 5 min) cobre quedas futuras. Claim
+    // `project:<slug>:review-outcome-reconciler` (lease TTL 30s, release em
+    // finally) e guarda inFlight intra-processo. Com
+    // MOTOR_REVIEW_OUTCOMES_ENABLED desligada (flag de governance ausente ou
+    // off) o ciclo inteiro é no-op estruturado (zero SELECT de entidade, zero
+    // lease, zero git) — comportamento idêntico ao atual (D9). reconcile()
+    // nunca lança (barreira coberta por review-outcome-reconciler.test); o
+    // await do boot não derruba o motor. Guarda de instância: restart de
+    // módulo reaproveita o reconciliador já agendado (sem double-start —
+    // start()/stop() da classe também são idempotentes).
+    if (!reviewOutcomeReconciler) {
+      reviewOutcomeReconciler = new ReviewOutcomeReconciler(pool, {
+        intervalMs: Number(process.env.MOTOR_REVIEW_OUTCOME_RECONCILER_INTERVAL_MS || 300000),
+        maturityDays: Number(process.env.MOTOR_REVIEW_OUTCOME_MATURITY_DAYS || 7),
+        reworkWindowDays: Number(process.env.MOTOR_REVIEW_OUTCOME_REWORK_WINDOW_DAYS || 7),
+        rollbackWindowHours: Number(process.env.MOTOR_REVIEW_OUTCOME_ROLLBACK_WINDOW_HOURS || 24),
+        batchSize: Number(process.env.MOTOR_REVIEW_OUTCOME_BATCH_SIZE || 20),
+      })
+    }
+    const reviewOutcomeBoot = await reviewOutcomeReconciler.reconcile()
+    console.log(JSON.stringify({
+      event: 'review_outcome_boot_reconcile',
+      enabled: reviewOutcomeBoot.enabled,
+      ...(!reviewOutcomeBoot.enabled ? { skipped: reviewOutcomeBoot.skipped } : {}),
+      reviews: reviewOutcomeBoot.reviews.length,
+      materializados: reviewOutcomeBoot.reviews.filter((r) => r.status === 'merged_at_materializado').length,
+      survived: reviewOutcomeBoot.reviews.filter((r) => r.outcome === 'survived').length,
+      regressed: reviewOutcomeBoot.reviews.filter((r) => r.outcome === 'regressed').length,
+      falhas: reviewOutcomeBoot.reviews.filter((r) => r.status === 'falha').length,
+    }))
+    reviewOutcomeReconciler.start()
     let deployOrphanBatchReconcilerRunning = false
     if (!deployOrphanReconcilerCycle) {
       deployOrphanReconcilerCycle = new DeployOrphanBatchReconcilerCycle(
@@ -1890,6 +1927,7 @@ async function stopDurableServices(): Promise<void> {
   generationClaimReconciler?.stop()
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
+  reviewOutcomeReconciler?.stop()
 }
 
 async function shutdown() {

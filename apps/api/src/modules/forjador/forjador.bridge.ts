@@ -68,14 +68,20 @@ export class ForjadorBridgeService implements ForjadorBridge {
   }
 
   async history(input: { sessionKey: string; maxChars?: number }): Promise<Array<{ role: "agent" | "user" | "system"; text?: string | null }>> {
-    const query = new URLSearchParams({ sessionKey: input.sessionKey, maxChars: String(input.maxChars ?? 200_000) })
+    // O console valida a query de /api/chat/history em modo strict: aceita
+    // `sessionKey` (e `agentId`) e recusa qualquer outro parâmetro com 400
+    // VALIDATION_ERROR. O limite de tamanho é aplicado localmente, não na URL.
+    const query = new URLSearchParams({ sessionKey: input.sessionKey })
     const response = await requestBff(this.baseUrl, this.token, `/api/chat/history?${query.toString()}`)
     if (!response.ok) throw errorFor(response.status, "/api/chat/history")
     const data = await response.json() as { messages?: Array<{ role?: string; content?: string | null; text?: string | null }> } | Array<{ role?: string; content?: string | null; text?: string | null }>
     const messages = Array.isArray(data) ? data : data.messages ?? []
+    const limit = input.maxChars ?? 200_000
     return messages.flatMap((message) => {
       const role = message.role === "assistant" ? "agent" : message.role
-      return role === "agent" || role === "user" || role === "system" ? [{ role, text: message.content ?? message.text ?? null }] : []
+      if (role !== "agent" && role !== "user" && role !== "system") return []
+      const raw = message.content ?? message.text ?? null
+      return [{ role, text: raw === null ? null : raw.slice(0, limit) }]
     })
   }
 }

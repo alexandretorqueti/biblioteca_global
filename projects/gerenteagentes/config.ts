@@ -19,7 +19,6 @@
  */
 import type { GeradorSistemaConfig } from "@biblioteca-global/shared"
 import {
-  TASK_STATUS_FINAIS,
   SUBTASK_STATUS_OPTIONS,
 } from "./src/shared/task-statuses"
 
@@ -488,6 +487,13 @@ export const config: GeradorSistemaConfig = {
           path: "relatorios/medias-modelos",
           icon: "insights",
           screen: { kind: "custom", componentId: "gerenteagentes-relatorios-modelos" },
+        },
+        {
+          id: "relatorio-calibracao-modelos-view",
+          label: "Calibração de Modelos",
+          path: "relatorios/calibracao-modelos",
+          icon: "query_stats",
+          screen: { kind: "custom", componentId: "gerenteagentes-calibracao-modelos" },
         },
       ],
     },
