@@ -66,13 +66,14 @@ const MOTOR_ACTIVE_EXECUTIONS_DDL = `CREATE TABLE \`motor_active_executions\` (
   KEY \`motor_active_executions_provider_phase_idx\` (\`provider\`,\`phase\`,\`expires_at\`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
 
-// Fiel à migration 0087_motor_provider_limits.sql.
+// Fiel à migration 0087_motor_provider_limits.sql + 0123 (limite_revisoes, task-p2-1234).
 const MOTOR_PROVIDER_LIMITS_DDL = `CREATE TABLE \`motor_provider_limits\` (
   \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
   \`provider\` varchar(100) NOT NULL,
   \`limite_execucao_total\` int unsigned NULL,
   \`limite_analises\` int unsigned NULL,
   \`limite_desenvolvimento\` int unsigned NULL,
+  \`limite_revisoes\` int unsigned NULL,
   \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (\`id\`),
