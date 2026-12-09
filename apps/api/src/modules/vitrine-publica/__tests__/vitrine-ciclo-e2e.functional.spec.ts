@@ -17,7 +17,7 @@
  * (binding padrão do módulo, nenhum override injetado por esta spec) →
  * `ForjadorService` real, que persiste a persona em `core.personas_forjadas`.
  * A ÚNICA costura forjada é a `ForjadorBridge` (sessão/console do agente
- * `definicaopersonalidadeagentes`): `resolveSession` devolve sessão nova,
+ * `definicao-personalidade-agentes`): `resolveSession` devolve sessão nova,
  * `send` captura o prompt, `describe` devolve status 'idle' e `history`
  * devolve a mensagem do agente com os três blocos delimitados
  * (`<<<SOUL.md>>>` / `<<<IDENTITY.md>>>` / `<<<AGENTS.md>>>`) que o parser

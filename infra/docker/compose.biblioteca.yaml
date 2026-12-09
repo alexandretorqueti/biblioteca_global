@@ -75,7 +75,7 @@ services:
       PROVISION_TOKEN: ${PROVISION_TOKEN}
       FORJADOR_BFF_UPSTREAM: ${FORJADOR_BFF_UPSTREAM:-}
       FORJADOR_BFF_TOKEN: ${FORJADOR_BFF_TOKEN:-}
-      FORJADOR_AGENT_ID: ${FORJADOR_AGENT_ID:-definicaopersonalidadeagentes}
+      FORJADOR_AGENT_ID: ${FORJADOR_AGENT_ID:-definicao-personalidade-agentes}
       FORJADOR_TOKEN: ${FORJADOR_TOKEN}
       FORJADOR_TIMEOUT_MS: ${FORJADOR_TIMEOUT_MS:-1740000}
       VENDAS_ACEITE_MANUAL: ${VENDAS_ACEITE_MANUAL:-true}
@@ -109,7 +109,7 @@ services:
       # provedor selecionável sem hardcode (RF-22). Os defaults vivem AQUI e no
       # .env.example — nunca no TypeScript. Chamar o cliente sem upstream/agent
       # configurados falha com erro nomeando a variável ausente.
-      VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicaopersonalidadeagentes}
+      VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicao-personalidade-agentes}
       VITRINE_PERSONALIDADE_BFF_UPSTREAM: ${VITRINE_PERSONALIDADE_BFF_UPSTREAM:-}
       VITRINE_PERSONALIDADE_BFF_TOKEN: ${VITRINE_PERSONALIDADE_BFF_TOKEN:-}
       VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-120000}

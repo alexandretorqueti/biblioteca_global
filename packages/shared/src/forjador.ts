@@ -1,7 +1,7 @@
 /**
  * Contratos do Forjador por API (isas-mt-04): `POST forjar-persona`.
  *
- * A chamada dispara uma sessão do Forjador (agente definicaopersonalidadeagentes)
+ * A chamada dispara uma sessão do Forjador (agente definicao-personalidade-agentes)
  * com o material recebido, aguarda a conclusão (padrão waitForSessionIdle do
  * project-provisioner legado) e retorna a persona gerada — SOUL/IDENTITY/AGENTS —
  * vinculada ao tenant. O vínculo é PROVISÓRIO por `tenantSlug`/`tenantId`

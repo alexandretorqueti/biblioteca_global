@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { WorkerLauncher, hasExternalOperationEvidence } from '../src/worker-launcher/WorkerLauncher.js'
+import type { EscalationCapacityHook } from '../src/worker-launcher/WorkerLauncher.js'
 import type { PrimitiveContext } from '../src/primitives/types.js'
 
 // Mock das primitivas
@@ -1168,6 +1169,168 @@ describe('WorkerLauncher', () => {
       }
     })
   })
+
+  // ── Gate de capacidade na escalada (task-p2-1240, paridade claim/escalada) ──
+  describe('escalationCapacity: gate pré-start no loop de tentativas', () => {
+    // Helper: sucesso completo de um attempt (mocks padrão do fluxo feliz).
+    const stubHappyAttempt = (captured: Array<{ order: string[]; model?: string }>) => {
+      mocks.createSession.handler.mockImplementation(async (context: PrimitiveContext) => {
+        context.sessionId = `sessao-${captured.length + 1}`
+        context.sessionKey = `dev-${String(context.model ?? 'x')}-task-123-s456`
+        captured[0].order.push('session')
+        captured[0].model = context.model
+        return { success: true }
+      })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Feito ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: true } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+    }
+
+    it('provider_limit: gate roda ANTES de qualquer createSession, sem sessão e sem consumir tentativa', async () => {
+      const order: string[] = []
+      const decide = vi.fn(async () => {
+        order.push('decide')
+        return { kind: 'provider_hold', provider: 'alibaba', limitValue: 2 } as const
+      })
+      mocks.createSession.handler.mockImplementation(async () => {
+        order.push('session')
+        return { success: true }
+      })
+      const hook: EscalationCapacityHook = { countedProvider: 'vllm', providerOf: () => 'alibaba', decide }
+      const onModelFailure = vi.fn().mockResolvedValue(undefined)
+
+      const result = await launcher.executeTask(
+        mockContext, 'Implementar feature X', ['alibaba/qwen-escala'], onModelFailure,
+        undefined, false, undefined, false, null, undefined, hook,
+      )
+
+      // Ordem da assinatura: gate → (updates na transação do hook) → createSession.
+      // Com hold, o createSession NUNCA acontece.
+      expect(order).toEqual(['decide'])
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+      expect(onModelFailure).not.toHaveBeenCalled()
+      expect(result).toMatchObject({
+        success: false,
+        attempts: 0,
+        providerHold: { reason: 'provider_limit', provider: 'alibaba', limitValue: 2 },
+      })
+      expect(result.error).toContain('Sem cota no provider de destino da escalada')
+      // A sub-cadeia começa no candidato, na ordem relativa do fixed start.
+      expect(decide).toHaveBeenCalledWith(expect.anything(), 'alibaba/qwen-escala', ['alibaba/qwen-escala'], 'vllm')
+    })
+
+    it('selected com troca efetiva: modelo do par contado é usado ANTES do createSession', async () => {
+      const trace: Array<{ order: string[]; model?: string }> = [{ order: [] }]
+      stubHappyAttempt(trace)
+      const decide = vi.fn(async () => {
+        trace[0].order.push('decide')
+        return { kind: 'selected', model: 'deepseek-ali', provider: 'alibaba' } as const
+      })
+      const hook: EscalationCapacityHook = { countedProvider: 'vllm', providerOf: () => 'alibaba', decide }
+
+      const result = await launcher.executeTask(
+        mockContext, 'Implementar feature X', ['modelo-fora-da-cadeia'], undefined,
+        undefined, false, undefined, false, null, undefined, hook,
+      )
+
+      expect(trace[0].order).toEqual(['decide', 'session'])
+      // O par devolvido pelo gate (não o candidato cru) é o modelo da sessão.
+      expect(trace[0].model).toBe('deepseek-ali')
+      expect(result.success).toBe(true)
+      expect(result.model).toBe('deepseek-ali')
+      expect(result.providerHold).toBeUndefined()
+    })
+
+    it('provider igual ao contado: gate não é invocado e a sessão abre direto', async () => {
+      const trace: Array<{ order: string[]; model?: string }> = [{ order: [] }]
+      stubHappyAttempt(trace)
+      const decide = vi.fn()
+      const hook: EscalationCapacityHook = { countedProvider: 'vllm', providerOf: () => 'vllm', decide }
+
+      const result = await launcher.executeTask(
+        mockContext, 'Implementar feature X', ['vllm/qwen4'], undefined,
+        undefined, false, undefined, false, null, undefined, hook,
+      )
+
+      expect(decide).not.toHaveBeenCalled()
+      expect(mocks.createSession.handler).toHaveBeenCalledTimes(1)
+      expect(result.success).toBe(true)
+    })
+
+    it('unresolved_provider: nenhuma sessão abre e a saída é unresolved_hold (bloqueio é da transação da decisão)', async () => {
+      const decide = vi.fn(async () => ({ kind: 'unresolved_hold' }) as const)
+      const hook: EscalationCapacityHook = { countedProvider: 'vllm', providerOf: () => null, decide }
+      const onModelFailure = vi.fn().mockResolvedValue(undefined)
+
+      const result = await launcher.executeTask(
+        mockContext, 'Implementar feature X', ['sem-provider'], onModelFailure,
+        undefined, false, undefined, false, null, undefined, hook,
+      )
+
+      expect(mocks.createSession.handler).not.toHaveBeenCalled()
+      expect(onModelFailure).not.toHaveBeenCalled()
+      expect(result).toMatchObject({
+        success: false,
+        attempts: 0,
+        providerHold: { reason: 'unresolved_provider' },
+      })
+    })
+
+    it('hold em escalada posterior não infla a contagem de tentativas', async () => {
+      mocks.createSession.handler.mockImplementation(async (context: PrimitiveContext) => {
+        context.sessionId = 'sessao-1'
+        context.sessionKey = 'dev-modelo-a-task-123-s456'
+        return { success: true }
+      })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValueOnce({ success: false, error: 'Run falhou: 429 quota exhausted' })
+      const decide = vi.fn(async () => ({ kind: 'provider_hold', provider: 'alibaba', limitValue: 1 }) as const)
+      const hook: EscalationCapacityHook = { countedProvider: 'vllm', providerOf: (m: string) => (m === 'vllm/a' ? 'vllm' : 'alibaba'), decide }
+      const onModelFailure = vi.fn().mockResolvedValue(undefined)
+
+      const result = await launcher.executeTask(
+        mockContext, 'Implementar feature X', ['vllm/a', 'alibaba/b'], onModelFailure,
+        undefined, false, undefined, false, null, undefined, hook,
+      )
+
+      // 1 tentativa real (falha) + hold: a tentativa retida NÃO foi consumida.
+      expect(result.attempts).toBe(1)
+      expect(mocks.createSession.handler).toHaveBeenCalledTimes(1)
+      expect(onModelFailure).toHaveBeenCalledTimes(1)
+      expect(decide).toHaveBeenCalledWith(expect.anything(), 'alibaba/b', ['alibaba/b'], 'vllm')
+      expect(result.providerHold).toMatchObject({ reason: 'provider_limit', provider: 'alibaba', limitValue: 1 })
+    })
+
+    it('hook sem provider contado (seed NULL/legado) é no-op: cascata histórica intocada', async () => {
+      mocks.createSession.handler.mockImplementation(async (context: PrimitiveContext) => {
+        context.sessionId = 'sessao-1'
+        context.sessionKey = 'dev-x-task-123-s456'
+        return { success: true }
+      })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler
+        .mockResolvedValueOnce({ success: false, error: 'Run falhou: 429 quota exhausted' })
+        .mockResolvedValueOnce({ success: true, data: { response: 'Feito ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: true } })
+      mocks.runBuild.handler.mockResolvedValue({ success: true })
+      const decide = vi.fn()
+      const hook: EscalationCapacityHook = { countedProvider: '', providerOf: () => 'alibaba', decide }
+
+      const result = await launcher.executeTask(
+        mockContext, 'Implementar feature X', ['m-a', 'm-b'], undefined,
+        undefined, false, undefined, false, null, undefined, hook,
+      )
+
+      // Comportamento idêntico ao atual: cascade por falha real, gate jamais consultado.
+      expect(decide).not.toHaveBeenCalled()
+      expect(mocks.createSession.handler).toHaveBeenCalledTimes(2)
+      expect(result.success).toBe(true)
+      expect(result.attempts).toBe(2)
+    })
+  })
 })
 
 describe('hasExternalOperationEvidence', () => {
@@ -1212,5 +1375,6 @@ describe('hasExternalOperationEvidence', () => {
   it('não trata menção em prosa corrida como rótulo de seção', () => {
     expect(hasExternalOperationEvidence('Conforme combinamos o que foi feito e como verificar está no ticket.\n::DONE::')).toBe(false)
   })
+
 })
 // @vitest-environment node

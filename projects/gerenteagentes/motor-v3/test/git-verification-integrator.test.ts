@@ -285,5 +285,64 @@ describe('GitVerificationIntegrator', () => {
     const retried = await integrator.verifyAndIntegrate(context)
     expect(retried.integrationCommitSha).toBe(result.integrationCommitSha)
   })
+
+  it('não reescreve linhagem já promovida à base quando a integração está desatualizada (bloqueio 3692)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'motor-v3-integrator-b3692-'))
+    const repo = join(root, 'repo')
+    const originRepo = join(root, 'origin.git')
+    const preparer = new GitWorktreePreparer(join(root, 'worktrees'))
+    await execFileAsync('git', ['init', '--bare', '-b', 'base-desenvolvimento', originRepo])
+    await execFileAsync('git', ['init', '-b', 'base-desenvolvimento', repo])
+    await execFileAsync('git', ['config', 'user.email', 'motor@example.test'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.name', 'Motor Test'], { cwd: repo })
+    await writeFile(join(repo, 'journal.json'), '{"entries":["a"]}\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'B0 base'], { cwd: repo })
+    const { stdout: b0Sha } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: repo })
+    await execFileAsync('git', ['remote', 'add', 'origin', originRepo], { cwd: repo })
+    await execFileAsync('git', ['push', 'origin', 'base-desenvolvimento'], { cwd: repo })
+
+    // A integração nasce em B0 e recebe o patch de uma irmã (S1) no arquivo
+    // quente — o estado "desatualizada + picks de outras tarefas" do b3692.
+    const integration = await preparer.prepareIntegration({ taskId: 'task-stale', repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    await writeFile(join(integration.path, 'journal.json'), '{"entries":["a","s"]}\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: integration.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'S1 pick de outra tarefa'], { cwd: integration.path })
+    const { stdout: integrationTip } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: integration.path })
+
+    // A base oficial avança com B1 tocando o mesmo arquivo (outra tarefa já
+    // promovida); `git cherry` contra a integração velha marca B1 como `+`.
+    await writeFile(join(repo, 'journal.json'), '{"entries":["a","b"]}\n')
+    await execFileAsync('git', ['commit', '-am', 'B1 promovido à base'], { cwd: repo })
+    await execFileAsync('git', ['push', 'origin', 'base-desenvolvimento'], { cwd: repo })
+
+    // O dev parte de B0 (fork antigo), absorve a base por fast-forward e só
+    // então entrega D1 — como a branch 1997-a1 sobre b4dffb4b.
+    const devPath = join(root, 'dev-a1')
+    await execFileAsync('git', ['worktree', 'add', '-b', 'motor-v3-work/subtask-task-stale-1-a1', devPath, b0Sha.trim()], { cwd: repo })
+    await execFileAsync('git', ['merge', '--ff-only', 'origin/base-desenvolvimento'], { cwd: devPath })
+    await writeFile(join(devPath, 'Dev.ts'), 'export const entrega = true\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: devPath })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'D1 entrega do dev'], { cwd: devPath })
+    const { stdout: devBase } = await execFileAsync('git', ['rev-parse', 'origin/base-desenvolvimento'], { cwd: repo })
+    const context = {
+      taskId: 'task-stale', databaseTaskId: 1, subtaskId: 1, seq: 1, taskTitle: 'T', taskDescription: '', title: 'S', scope: '', acceptanceCriteria: [], deliverables: [],
+      projectSlug: 'p', repoPath: repo, baseBranch: 'base-desenvolvimento', buildCommand: 'true', testCommand: 'true',
+      agentId: 'a', workspacePath: devPath, workspaceBranch: 'motor-v3-work/subtask-task-stale-1-a1', workspaceBaseCommit: devBase.trim(),
+    }
+
+    const integrator = new GitVerificationIntegrator(preparer)
+    const result = await integrator.verifyAndIntegrate(context)
+
+    // Só a entrega do dev entra; a linhagem promovida (B1) chega à integração
+    // pelo merge oficial da base, nunca por replay.
+    expect(await readFile(join(integration.path, 'Dev.ts'), 'utf8')).toBe('export const entrega = true\n')
+    expect(await readFile(join(integration.path, 'journal.json'), 'utf8')).toBe('{"entries":["a","s"]}\n')
+    const { stdout: count } = await execFileAsync('git', ['rev-list', '--count', '--no-merges', `${integrationTip.trim()}..${result.integrationCommitSha}`], { cwd: repo })
+    expect(Number(count.trim())).toBe(1)
+    // Redelivery continua idempotente.
+    const retried = await integrator.verifyAndIntegrate(context)
+    expect(retried.integrationCommitSha).toBe(result.integrationCommitSha)
+  })
 })
 // @vitest-environment node

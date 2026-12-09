@@ -30,3 +30,18 @@ export function parseDatetimeMysql(valor: string | Date): Date {
   if (valor instanceof Date) return valor
   return new Date(valor.includes("T") ? valor : valor.replace(" ", "T"))
 }
+
+// ---------------------------------------------------------------------------
+// Helpers canônicos de colunas date/time (tarefa 1241 — TypeError iso.split).
+// Implementação única em `projects/gestao-de-tarefas-global/src/recorrencia/
+// datetime-colunas.ts`; aqui apenas RE-EXPORTADOS para o módulo da API não
+// importar de `projects/` diretamente. Assinaturas acima INTACTAS.
+// ---------------------------------------------------------------------------
+export {
+  parseColunaData,
+  parseColunaHora,
+  parseColunaDatetime,
+  formatarDataMysql,
+  formatarHoraMysql,
+} from "../../../../../projects/gestao-de-tarefas-global/src/recorrencia/datetime-colunas"
+export type { ColunaHora } from "../../../../../projects/gestao-de-tarefas-global/src/recorrencia/datetime-colunas"

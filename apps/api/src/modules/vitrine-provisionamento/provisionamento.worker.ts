@@ -124,7 +124,17 @@ interface LinhaAgente {
 const BACKOFF_MAXIMO_MS = 30 * 60_000
 
 function resumoDoErro(erro: unknown): string {
-  if (erro instanceof Error) return `${erro.name}: ${erro.message}`.slice(0, 2000)
+  if (erro instanceof Error) {
+    // Causa encadeada (um nível basta): em falhas de rede o undici esconde o
+    // motivo real (ENOTFOUND/ECONNREFUSED...) em `error.cause` sob um
+    // "fetch failed" seco — sem isso o alerta-Global fica sem diagnóstico.
+    const causa = (erro as Error & { cause?: unknown }).cause
+    const textoDaCausa = causa instanceof Error ? causa.message : typeof causa === "string" ? causa : undefined
+    const base = textoDaCausa && !erro.message.includes(textoDaCausa)
+      ? `${erro.name}: ${erro.message}: ${textoDaCausa}`
+      : `${erro.name}: ${erro.message}`
+    return base.slice(0, 2000)
+  }
   return String(erro).slice(0, 2000)
 }
 
