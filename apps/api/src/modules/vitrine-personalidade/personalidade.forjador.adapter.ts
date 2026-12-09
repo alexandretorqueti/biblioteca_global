@@ -42,6 +42,8 @@
  * determinístico da subtarefa 1 (`parsePersonalidadeMdParaResponseV1`) e
  * devolve `JSON.stringify(payload)` para a barreira
  * `parsePersonalidadeResponseV1` do `VitrinePersonalidadeService`.
+ * `params.request.descricaoNegocio` é repassada como `missaoFallback` do
+ * parser (identidades no template OpenClaw não trazem rótulo "Missão").
  * `PersonalidadeContratoError` (payload não parseável) propaga como está —
  * é falha de contrato, não de transporte.
  */
@@ -89,9 +91,14 @@ export class PersonalidadeForjadorAdapter implements PersonalidadeTransporte {
 
     // Conversão determinística Markdown → payload v1; PersonalidadeContratoError
     // (subtarefa 1) propaga como está — decisão é da barreira do serviço.
+    // `descricaoNegocio` do request validado vai como fallback determinístico
+    // de missão: o template padrão do OpenClaw não traz rótulo "Missão"
+    // (tarefa fix-parser-identity-missao-1, E2E pedido 208).
     const payload = parsePersonalidadeMdParaResponseV1(
       { soul: persona.soul, identity: persona.identity, agents: persona.agents },
       request.correlationId,
+      undefined,
+      { missaoFallback: params.request.descricaoNegocio },
     )
     return JSON.stringify(payload)
   }
