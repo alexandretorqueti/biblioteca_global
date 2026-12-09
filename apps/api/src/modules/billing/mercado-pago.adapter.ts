@@ -95,6 +95,7 @@ export class MercadoPagoAdapter implements PspBillingGateway {
           pending: input.checkoutPendingUrl,
         },
         auto_return: "approved",
+        ...(input.notificationUrl ? { notification_url: input.notificationUrl } : {}),
         metadata: {
           customer_id: input.customerId,
           cycle: input.cycle,

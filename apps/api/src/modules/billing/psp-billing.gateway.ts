@@ -24,6 +24,8 @@ export interface BillingSubscriptionInput {
   checkoutSuccessUrl: string
   checkoutFailureUrl: string
   checkoutPendingUrl: string
+  /** notification_url do PSP para webhooks automáticos (ex.: /api/vitrine/pagamentos/webhook). Opcional: o painel billing não envia. */
+  notificationUrl?: string
 }
 
 export interface BillingCheckout {
