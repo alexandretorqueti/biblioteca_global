@@ -15,9 +15,30 @@ export interface BillingReconcilerOptions {
   now?: () => Date
 }
 
+/** Timeout do fetch do alerta-Global: Telegram lento/morto nunca pode pendurar o sender. */
+const ALERTA_TELEGRAM_TIMEOUT_MS_PADRAO = 10_000
+
+/**
+ * Descrição de erro de transporte com a causa encadeada (um nível): o undici
+ * esconde o motivo real (ENOTFOUND/ECONNREFUSED/ETIMEDOUT...) em
+ * `error.cause` sob um `TypeError: fetch failed` seco.
+ */
+function descricaoDoErroDeTransporte(erro: unknown): string {
+  if (typeof erro === "string") return erro
+  const nome = erro instanceof Error ? erro.name : "Erro"
+  const mensagem = erro instanceof Error ? erro.message : String(erro)
+  const causa = (erro as { cause?: unknown }).cause
+  const textoDaCausa = causa instanceof Error ? causa.message : typeof causa === "string" ? causa : undefined
+  const encadeado = textoDaCausa && !mensagem.includes(textoDaCausa) ? `${mensagem}: ${textoDaCausa}` : mensagem
+  return `${nome}: ${encadeado}`
+}
+
 export class BillingTelegramAlertSender implements BillingAlertSender {
   private warnedMissingConfig = false
-  constructor(private readonly botToken?: string, private readonly chatId?: string, private readonly fetchImpl: typeof fetch = fetch) {}
+  private readonly timeoutMs: number
+  constructor(private readonly botToken?: string, private readonly chatId?: string, private readonly fetchImpl: typeof fetch = fetch, timeoutMs?: number) {
+    this.timeoutMs = timeoutMs ?? ALERTA_TELEGRAM_TIMEOUT_MS_PADRAO
+  }
 
   async send(text: string): Promise<void> {
     if (!this.botToken || !this.chatId) {
@@ -28,10 +49,23 @@ export class BillingTelegramAlertSender implements BillingAlertSender {
       console.warn(`[BillingReconciler] alerta (log-only): ${text}`)
       return
     }
-    const response = await this.fetchImpl(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: this.chatId, text, disable_web_page_preview: true }),
-    })
+    let response: Response
+    try {
+      response = await this.fetchImpl(`https://api.telegram.org/bot${this.botToken}/sendMessage`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: this.chatId, text, disable_web_page_preview: true }),
+        // Timeout próprio: AbortSignal derruba o fetch pendurado e o catch
+        // abaixo normaliza o abort como erro explícito de entrega.
+        signal: AbortSignal.timeout(this.timeoutMs),
+      })
+    } catch (erro) {
+      // Normaliza "TypeError: fetch failed" (e abort por timeout) em mensagem
+      // explícita com a causa encadeada, preservando a cadeia em `cause`.
+      throw new Error(
+        `Telegram (alerta-Global): envio falhou — ${descricaoDoErroDeTransporte(erro)}`,
+        { cause: erro },
+      )
+    }
     if (!response.ok) throw new Error(`Telegram respondeu ${response.status}`)
   }
 }

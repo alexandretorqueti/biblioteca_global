@@ -10,7 +10,7 @@ diferentes**. Alpha é o "cliente 2" feito por cópia. Componentes reutilizávei
 
 | Camada | Peça atual | Reuso |
 |---|---|---|
-| Persona | Workspace OpenClaw (SOUL/IDENTITY/AGENTS.md) + Forjador (`definicaopersonalidadeagentes`) | 100% — o Forjador já gera persona a partir de uma descrição |
+| Persona | Workspace OpenClaw (SOUL/IDENTITY/AGENTS.md) + Forjador (`definicao-personalidade-agentes`) | 100% — o Forjador já gera persona a partir de uma descrição |
 | Front | `isa-chat` (React + `AgentChat` da biblioteca) | ~90% — trocar hardcodes por config de tenant |
 | Roteamento | `chat-proxy` (nginx, servidor por `server_name`) | base para resolver tenant por domínio |
 | Backend | API Biblioteca (sessões, histórico, onboarding com verificação, ferramentas) | 100% — falta generalizar o que é específico da Isa |

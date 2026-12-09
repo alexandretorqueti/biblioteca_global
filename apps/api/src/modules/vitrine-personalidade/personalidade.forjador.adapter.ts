@@ -26,7 +26,7 @@
  *    `TENANT_SLUG_REGEX`).
  * 5. `params.agentId` NÃO é usado: o provedor do Forjador é fixo por
  *    configuração do próprio Forjador (`FORJADOR_AGENT_ID` — padrão
- *    `definicaopersonalidadeagentes`). O campo do contrato v1 existe para o
+ *    `definicao-personalidade-agentes`). O campo do contrato v1 existe para o
  *    transporte HTTP externo; o Forjador não o consome.
  * 6. Prazo `params.timeoutMs` aplicado via `Promise.race` com `clearTimeout`
  *    (sem timer órfão) → `PersonalidadeTransporteError` motivo='timeout'.
