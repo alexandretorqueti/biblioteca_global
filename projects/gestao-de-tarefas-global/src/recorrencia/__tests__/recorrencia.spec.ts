@@ -238,3 +238,165 @@ describe("montarInstancia", () => {
     })
   })
 })
+
+// ============================================================================
+// Regressão 2026-12-09 (tarefa fix-recorrencia-iso-split-1, subtarefa 2):
+// mysql2 sem `dateStrings` entrega as colunas date/time como OBJETOS Date,
+// e o parse local fazia `.split` direto → `TypeError: iso.split is not a
+// function`. Os testes abaixo fixam que string e Date EQUIVALENTES produzem
+// resultados idênticos (e que NULL em dataFim continua = sem fim nos dois
+// formatos). Os casts simulam a variação do driver — o contrato do domínio
+// permanece string.
+// ============================================================================
+
+/** Regra com colunas de data/hora como `Date` (cast intencional). */
+function regraDate(
+  overrides: Partial<RegraRecorrencia>,
+  datas: Partial<{
+    dataInicio: Date
+    dataFim: Date | null
+    proximaGeracao: Date | null
+    horaDoDia: Date | null
+  }>,
+): RegraRecorrencia {
+  return { ...regra(overrides), ...datas } as unknown as RegraRecorrencia
+}
+
+describe("calcularProximaGeracao — colunas Date vs string (regressão driver)", () => {
+  it("diária: sequência de 4 avanços é idêntica nos dois formatos (inclusive encerramento por dataFim Date)", () => {
+    const rStr = regra({
+      frequencia: "diaria",
+      dataInicio: "2026-12-01",
+      dataFim: "2026-12-03",
+      horaDoDia: "09:00:00",
+    })
+    const rDate = regraDate({ frequencia: "diaria" }, {
+      dataInicio: new Date(2026, 11, 1),
+      dataFim: new Date(2026, 11, 3),
+      horaDoDia: new Date(1970, 0, 1, 9, 0, 0),
+    })
+    let cursorA: Date = local("2026-12-02T08:00:00")
+    let cursorB: Date = cursorA
+    const sa: (string | null)[] = []
+    const sb: (string | null)[] = []
+    for (let i = 0; i < 3; i++) {
+      const na = calcularProximaGeracao(rStr, cursorA)
+      const nb = calcularProximaGeracao(rDate, cursorB)
+      sa.push(na ? na.toISOString() : null)
+      sb.push(nb ? nb.toISOString() : null)
+      if (na) cursorA = na
+      if (nb) cursorB = nb
+    }
+    // 02/12 09:00 e 03/12 09:00 (próprio dataFim) geram; 04/12 ultrapassa → null.
+    expect(sa).toEqual([
+      "2026-12-02T09:00:00.000Z",
+      "2026-12-03T09:00:00.000Z",
+      null,
+    ])
+    expect(sb).toEqual(sa)
+  })
+
+  it("dataFim Date do aceite (new Date(2026,11,7)): cursor no dia gera, depois null — igual à string", () => {
+    const rDate = regraDate({ frequencia: "diaria" }, {
+      dataInicio: new Date(2026, 11, 1),
+      dataFim: new Date(2026, 11, 7),
+      horaDoDia: new Date(1970, 0, 1, 9, 0, 0),
+    })
+    const rStr = regra({
+      frequencia: "diaria",
+      dataInicio: "2026-12-01",
+      dataFim: "2026-12-07",
+      horaDoDia: "09:00:00",
+    })
+    // Última ocorrência dentro do limite (07/12 09:00) e depois dela → null.
+    expect(calcularProximaGeracao(rDate, local("2026-12-06T09:00:00"))?.toISOString())
+      .toBe("2026-12-07T09:00:00.000Z")
+    expect(calcularProximaGeracao(rDate, local("2026-12-07T09:00:00"))).toBeNull()
+    expect(calcularProximaGeracao(rStr, local("2026-12-07T09:00:00"))).toBeNull()
+  })
+
+  it("semanal: Date e string idênticos (dataInicio/horaDoDia como Date)", () => {
+    const desde = local("2026-11-30T12:00:00")
+    const rStr = regra({
+      frequencia: "semanal",
+      diasSemana: [1, 3, 5],
+      horaDoDia: "08:30:00",
+      dataInicio: "2026-12-01",
+    })
+    const rDate = regraDate({ frequencia: "semanal", diasSemana: [1, 3, 5] }, {
+      dataInicio: new Date(2026, 11, 1),
+      horaDoDia: new Date(1970, 0, 1, 8, 30, 0),
+    })
+    const a = calcularProximaGeracao(rStr, desde)!
+    const b = calcularProximaGeracao(rDate, desde)!
+    expect(a.toISOString()).toBe("2026-12-02T08:30:00.000Z")
+    expect(b.toISOString()).toBe(a.toISOString())
+  })
+
+  it("mensal com clamp: dataInicio Date equivale à string; dataFim Date no clamp encerra", () => {
+    const desde = local("2026-01-31T00:00:00")
+    const rStr = regra({ frequencia: "mensal", dataInicio: "2026-01-31" })
+    const rDate = regraDate({ frequencia: "mensal" }, {
+      dataInicio: new Date(2026, 0, 31),
+    })
+    const a = calcularProximaGeracao(rStr, desde)!
+    const b = calcularProximaGeracao(rDate, desde)!
+    expect(fmtData(a)).toBe("2026-02-28")
+    expect(fmtData(b)).toBe(fmtData(a))
+    expect(b.getTime()).toBe(a.getTime())
+
+    // dataFim Date no dia do clamp (28/02): depois dele → null (igual string).
+    const fimStr = regra({
+      frequencia: "mensal",
+      dataInicio: "2026-01-31",
+      dataFim: "2026-02-28",
+    })
+    const fimDate = regraDate({ frequencia: "mensal" }, {
+      dataInicio: new Date(2026, 0, 31),
+      dataFim: new Date(2026, 1, 28),
+    })
+    const desdeFim = local("2026-02-28T00:00:00")
+    expect(calcularProximaGeracao(fimDate, desdeFim)).toBeNull()
+    expect(calcularProximaGeracao(fimStr, desdeFim)).toBeNull()
+  })
+
+  it("dataFim NULL nos dois formatos = geração contínua idêntica", () => {
+    const desde = local("2027-03-01T00:00:00")
+    const rStr = regra({
+      frequencia: "diaria",
+      dataInicio: "2026-12-01",
+      dataFim: null,
+    })
+    const rDate = regraDate({ frequencia: "diaria" }, {
+      dataInicio: new Date(2026, 11, 1),
+      dataFim: null,
+    })
+    const a = calcularProximaGeracao(rStr, desde)!
+    const b = calcularProximaGeracao(rDate, desde)!
+    expect(a.toISOString()).toBe("2027-03-02T00:00:00.000Z")
+    expect(b.toISOString()).toBe(a.toISOString())
+  })
+
+  it("horaDoDia Date vs string: mesma hora em qualquer frequência (00:00 implícito mantido)", () => {
+    const desde = local("2026-12-01T00:00:01")
+    // "09:00:00" ≡ Date com horas locais 09:00 (mysql2 usa epoch+dia corrente
+    // para colunas TIME; só os componentes de hora importam).
+    const rStr = regra({ frequencia: "diaria", dataInicio: "2026-12-01", horaDoDia: "09:00:00" })
+    const rDate = regraDate({ frequencia: "diaria" }, {
+      dataInicio: new Date(2026, 11, 1),
+      horaDoDia: new Date(2026, 11, 1, 9, 0, 0),
+    })
+    const a = calcularProximaGeracao(rStr, desde)!
+    const b = calcularProximaGeracao(rDate, desde)!
+    expect(a.toISOString()).toBe("2026-12-01T09:00:00.000Z")
+    expect(b.toISOString()).toBe(a.toISOString())
+    // NULL/{0,0,0} nos dois formatos (default 00:00):
+    const nStr = regra({ frequencia: "diaria", dataInicio: "2026-12-01", horaDoDia: null })
+    const nDate = regraDate({ frequencia: "diaria" }, {
+      dataInicio: new Date(2026, 11, 1),
+      horaDoDia: null,
+    })
+    expect(calcularProximaGeracao(nDate, desde)!.toISOString())
+      .toBe(calcularProximaGeracao(nStr, desde)!.toISOString())
+  })
+})
