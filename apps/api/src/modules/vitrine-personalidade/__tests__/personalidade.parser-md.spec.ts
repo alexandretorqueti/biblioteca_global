@@ -179,6 +179,32 @@ const PERSONA_SEM_MISSAO: ForjadorPersonaTexts = {
   agents: "- Regra.",
 }
 
+/**
+ * IDENTITY.md LITERAL da linha 11 de core.personas_forjadas (pedido 208,
+ * 719 code points). Template padrao do OpenClaw: rotulos com bullet
+ * (`- Name:`, `- Creature:`, `- Vibe:`, `- Emoji:`, `- Avatar:`) e o
+ * objetivo como frase `**Objetivo do projeto:**` dentro da secao
+ * `## Projeto` — sem rotulo `Missao`. Transcrito verbatim do banco
+ * (regressao fix-parser-identity-missao-1).
+ */
+const IDENTITY_LINHA_11 = `# IDENTITY.md - Who Am I?
+
+- Name: Amigo Fiel
+- Creature: recepcionista digital de pet shop
+- Vibe: caloroso, prestativo, organizado; fala como um atendente de confiança, nao como um call center
+- Emoji: 🐶
+- Avatar: _(a definir)_
+
+---
+
+## Projeto
+
+Este agente e dedicado ao projeto: **Pet Shop Amigo Fiel** — pet shop de banho, tosa e veterinaria na Rua das Laranjeiras 100, Rio de Janeiro, segunda a sábado das 8h às 18h.
+
+**Objetivo do projeto:** ser o primeiro ponto de contato dos clientes pelo WhatsApp: informar, agendar e fidelizar.
+
+**Meu papel no projeto:** responder tutores, confirmar preços (banho pequeno R$ 60, banho e tosa R$ 120), gerenciar agendamentos e encaminhar duvidas de saude para o veterinario.`;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -187,6 +213,11 @@ const GERADO_EM_FIXO = "2026-12-07T12:00:00Z"
 
 function parseComFixo(texts: ForjadorPersonaTexts, correlationId?: string) {
   return parsePersonalidadeMdParaResponseV1(texts, correlationId, GERADO_EM_FIXO)
+}
+
+/** Identidade sob teste + soul/agents mínimos (já validados pela suíte). */
+function personaComIdentity(identity: string): ForjadorPersonaTexts {
+  return { identity, soul: PERSONA_MINIMA.soul, agents: PERSONA_MINIMA.agents }
 }
 
 // ---------------------------------------------------------------------------
@@ -455,5 +486,184 @@ describe("parsePersonalidadeMdParaJsonV1 — versão JSON", () => {
     const j1 = parsePersonalidadeMdParaJsonV1(PERSONA_COMPLETA, "corr-det", GERADO_EM_FIXO)
     const j2 = parsePersonalidadeMdParaJsonV1(PERSONA_COMPLETA, "corr-det", GERADO_EM_FIXO)
     expect(j1).toBe(j2)
+  })
+
+  it("aceita opcoes (4º arg): missao sai do fallback e JSON passa na barreira", () => {
+    const json = parsePersonalidadeMdParaJsonV1(
+      personaComIdentity("- Nome: Bot\n- Papel: Assistente"),
+      undefined,
+      GERADO_EM_FIXO,
+      { missaoFallback: "Descreve o negócio." },
+    )
+    expect(() => parsePersonalidadeResponseV1(json)).not.toThrow()
+    const validado = parsePersonalidadeResponseV1(json)
+    expect(validado.identidade.missao).toBe("Descreve o negócio.")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Template OpenClaw do IDENTITY.md (bullets) + cadeia de fallbacks de missão
+// (fix-parser-identity-missao-1 — E2E pedido 208, personas_forjadas id=11)
+// ---------------------------------------------------------------------------
+
+/** Identidade completa da linha 11: mesmo soul/agents mínimos do resto da suíte. */
+const IDENTITY_LINHA_11_TEXTS: ForjadorPersonaTexts = personaComIdentity(IDENTITY_LINHA_11)
+
+/** Traços esperados derivados de `- Vibe:` (split por vírgula E ponto-e-vírgula). */
+const TRACOS_DA_LINHA_11 = [
+  "caloroso",
+  "prestativo",
+  "organizado",
+  "fala como um atendente de confiança",
+  "nao como um call center",
+]
+
+describe("parseIdentity — IDENTITY.md template OpenClaw (linha 11 / pedido 208)", () => {
+  it("fixture é literal do banco: 719 code points (= CHAR_LENGTH MySQL; JS length = 720 pelo emoji)", () => {
+    expect(Array.from(IDENTITY_LINHA_11).length).toBe(719)
+  })
+
+  it("nome/papel vêm dos bullets; missao do rótulo 'Objetivo do projeto' (fallback a)", () => {
+    const r = parseComFixo(IDENTITY_LINHA_11_TEXTS)
+    expect(r.identidade.nome).toBe("Amigo Fiel")
+    expect(r.identidade.papel).toBe("recepcionista digital de pet shop")
+    expect(r.identidade.missao).toBe(
+      "ser o primeiro ponto de contato dos clientes pelo WhatsApp: informar, agendar e fidelizar.",
+    )
+  })
+
+  it("tracos derivado de '- Vibe:' (nunca TRACOS_FALLBACK), cada item ≤120", () => {
+    const r = parseComFixo(IDENTITY_LINHA_11_TEXTS)
+    expect(r.identidade.tracos).toEqual(TRACOS_DA_LINHA_11)
+    expect(r.identidade.tracos).not.toEqual(["atencioso", "claro", "objetivo"])
+    for (const t of r.identidade.tracos) expect(t.length).toBeLessThanOrEqual(120)
+  })
+
+  it("primeira ocorrência mantida: '- Creature:' antes de '**Meu papel no projeto:**' define papel", () => {
+    const r = parseComFixo(IDENTITY_LINHA_11_TEXTS)
+    expect(r.identidade.papel).toBe("recepcionista digital de pet shop")
+    expect(r.identidade.papel).not.toContain("responder tutores")
+  })
+
+  it("Emoji/Avatar não interferem no match (bullets antes de Name também)", () => {
+    const identity = [
+      "- Avatar: _(a definir)_",
+      "- Emoji: 🐶",
+      "- Name: Zé Bot",
+      "- Creature: recepcionista",
+      "- Missão: Atender bem.",
+    ].join("\n")
+    const r = parseComFixo(personaComIdentity(identity))
+    expect(r.identidade.nome).toBe("Zé Bot")
+    expect(r.identidade.papel).toBe("recepcionista")
+    expect(r.identidade.missao).toBe("Atender bem.")
+  })
+
+  it("saída da linha 11 passa na barreira real e é idempotente", () => {
+    const r1 = parseComFixo(IDENTITY_LINHA_11_TEXTS, "corr-11")
+    expect(() => parsePersonalidadeResponseV1(r1)).not.toThrow()
+    expect(r1).toEqual(parseComFixo(IDENTITY_LINHA_11_TEXTS, "corr-11"))
+  })
+})
+
+describe("parseIdentity — rótulos com bullet e aliases acento-insensitive", () => {
+  it("'- Missão:' com til + bullet resolve no rótulo principal (normalização NFD)", () => {
+    const r = parseComFixo(personaComIdentity("- Nome: Bot\n- Papel: Assistente\n- Missão: Ajudar clientes."))
+    expect(r.identidade.missao).toBe("Ajudar clientes.")
+  })
+
+  it("formato antigo sem bullet continua funcionando (retrocompatível)", () => {
+    const r = parseComFixo(personaComIdentity("Nome: Ana\nPapel: Atendente\nMissão: Vender bolos."))
+    expect(r.identidade.nome).toBe("Ana")
+    expect(r.identidade.papel).toBe("Atendente")
+    expect(r.identidade.missao).toBe("Vender bolos.")
+  })
+
+  it("variante com bullet + bold '- **Objetivo:** ...' resolve missao", () => {
+    const r = parseComFixo(
+      personaComIdentity("- Nome: Bot\n- Creature: Assistente\n- **Objetivo:** atender clientes do pet shop."),
+    )
+    expect(r.identidade.missao).toBe("atender clientes do pet shop.")
+  })
+})
+
+describe("parseIdentity — fallbacks (b) parágrafo da seção Projeto e (c) missaoFallback", () => {
+  it("sem rótulos de missão: primeiro parágrafo da seção Projeto (fallback b)", () => {
+    const identity = [
+      "- Name: Bot",
+      "- Creature: Assistente",
+      "",
+      "## Projeto",
+      "",
+      "Loja de bolos artesanais em Curitiba, aberta de terça a domingo.",
+      "Atende também pelo WhatsApp.",
+      "",
+      "Segundo parágrafo que não deve ser usado.",
+    ].join("\n")
+    const r = parseComFixo(personaComIdentity(identity))
+    expect(r.identidade.missao).toBe("Loja de bolos artesanais em Curitiba, aberta de terça a domingo. Atende também pelo WhatsApp.")
+  })
+
+  it("sem rótulos e sem seção Projeto: missaoFallback do chamador (fallback c)", () => {
+    const r = parsePersonalidadeMdParaResponseV1(
+      personaComIdentity("- Name: Bot\n- Creature: Assistente"),
+      undefined,
+      GERADO_EM_FIXO,
+      { missaoFallback: "Pet shop de banho e tosa na Rua das Laranjeiras 100." },
+    )
+    expect(r.identidade.missao).toBe("Pet shop de banho e tosa na Rua das Laranjeiras 100.")
+  })
+
+  it("rótulo 'Objetivo do projeto' tem precedência sobre missaoFallback", () => {
+    const r = parsePersonalidadeMdParaResponseV1(IDENTITY_LINHA_11_TEXTS, undefined, GERADO_EM_FIXO, {
+      missaoFallback: "NÃO DEVE SER USADA",
+    })
+    expect(r.identidade.missao).toContain("ser o primeiro ponto de contato")
+  })
+
+  it("seção Projeto tem precedência sobre missaoFallback", () => {
+    const identity = ["- Nome: Bot", "- Papel: Assistente", "", "## Projeto", "", "Pequena clínica veterinária de bairro."].join("\n")
+    const r = parsePersonalidadeMdParaResponseV1(personaComIdentity(identity), undefined, GERADO_EM_FIXO, {
+      missaoFallback: "NÃO DEVE SER USADA",
+    })
+    expect(r.identidade.missao).toBe("Pequena clínica veterinária de bairro.")
+  })
+
+  it("missaoFallback longo é truncado em ≤1000", () => {
+    const r = parsePersonalidadeMdParaResponseV1(
+      personaComIdentity("- Nome: Bot\n- Papel: Assistente"),
+      undefined,
+      GERADO_EM_FIXO,
+      { missaoFallback: "x".repeat(1500) },
+    )
+    expect(r.identidade.missao.length).toBe(1000)
+  })
+
+  it("TODOS os fallbacks falham (seção Projeto sem parágrafo) → erro com problemas preservados", () => {
+    const identity = ["- Nome: Bot", "- Papel: Assistente", "", "## Projeto", "", "---", ""].join("\n")
+    try {
+      parseComFixo(personaComIdentity(identity))
+      expect.unreachable("Deveria ter lançado PersonalidadeContratoError")
+    } catch (e) {
+      expect(e).toBeInstanceOf(PersonalidadeContratoError)
+      const erro = e as PersonalidadeContratoError
+      expect(erro.codigo).toBe("contrato_invalido")
+      expect(erro.message).toBe("Campos obrigatórios de identidade não parseáveis do IDENTITY.md")
+      expect(erro.problemas[0]?.message).toContain("identidade.missao ausente ou vazio")
+    }
+  })
+
+  it("assinatura antiga (3 args) mantém erro quando nada resolve (retrocompatível)", () => {
+    expect(() => parseComFixo(personaComIdentity("- Nome: Bot\n- Papel: Assistente"))).toThrow(
+      PersonalidadeContratoError,
+    )
+  })
+
+  it("nome/papel continuam obrigatórios mesmo com missaoFallback (validação não relaxada)", () => {
+    expect(() =>
+      parsePersonalidadeMdParaResponseV1(personaComIdentity("- Name: Bot"), undefined, GERADO_EM_FIXO, {
+        missaoFallback: "qualquer coisa válida",
+      }),
+    ).toThrow(PersonalidadeContratoError)
   })
 })
