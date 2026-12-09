@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { ENQUEUED_COMMAND_TYPE } from '../src/coordinator/TaskEnqueuedConsumer.js'
+import { TASK_CREATED_COMMAND_TYPE } from '../src/coordinator/TaskCreatedConsumer.js'
 
 /**
  * Contrato estático: nenhum comando despachado pela API HTTP do motor-v3 pode
@@ -41,5 +42,21 @@ describe('contrato dispatch↔consumidor (TASK_ENQUEUED)', () => {
     const consumerSource = readFileSync(resolve(here, '../src/coordinator/TaskEnqueuedConsumer.ts'), 'utf8')
     expect(consumerSource).toContain(`message.type !== ${'ENQUEUED_COMMAND_TYPE'}`)
     expect(ENQUEUED_COMMAND_TYPE).toBe('TASK_ENQUEUED')
+  })
+
+  // TASK_CREATED (incidente 1247, task-p2-1243 subtarefa 3): publicado pelos
+  // fluxos de correção de deploy (GF12–GF15, PostDeployVerifier,
+  // VerificationRouting) via outbox motor.commands — vivia sem consumidor
+  // (ack silencioso). Ganhou consumidor dedicado ligado à mesma cadeia.
+  it('TASK_CREATED tem consumidor registrado e ligado à cadeia do QueueConsumer', () => {
+    expect(TASK_CREATED_COMMAND_TYPE).toBe('TASK_CREATED')
+    expect(startSource).toContain('TaskCreatedConsumer')
+    expect(startSource).toMatch(/taskCreatedConsumer\s*=\s*new TaskCreatedConsumer\(/)
+    expect(startSource).toMatch(/await taskCreatedConsumer\?\.handle\(message\)/)
+  })
+
+  it('o consumidor de TASK_CREATED filtra exatamente o tipo publicado', () => {
+    const consumerSource = readFileSync(resolve(here, '../src/coordinator/TaskCreatedConsumer.ts'), 'utf8')
+    expect(consumerSource).toContain('message.type !== TASK_CREATED_COMMAND_TYPE')
   })
 })

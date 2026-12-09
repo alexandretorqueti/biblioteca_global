@@ -2060,9 +2060,13 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         // Idempotente por external_id (espelho PostDeployVerifier, transação única).
         // `tarefas` NÃO tem coluna `status` física — status é derivado
         // (DerivedTaskStatusResolver); tarefa nova sem subtarefas/facts ⇒ 'planned'.
+        // intake automático da autofix (deployfix-): nasce NÃO pausada (paused_at
+        // NULL) e auto_start=1; nascendo pausada, o TASK_RESUME_REQUESTED publicado
+        // junto era rejeitado pelo coordenador (task_paused) e a correção morria em
+        // silêncio (incidente 1247, 2026-12-09).
         const [taskInsert] = await connection.query<ResultSetHeader>(
-          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
-           SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
+          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,auto_start,paused_at,created_at,updated_at)
+           SELECT ?,?,?,?, 'desenvolvimento',?,1,NULL,NOW(),NOW()
              WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
           [externalId, projetoId, `Correção do deploy do bloco: ${resumo}`.slice(0, 200), descricao, funcionalidadeId, externalId],
         )

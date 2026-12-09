@@ -88,6 +88,7 @@ const SCRATCH_DDL: readonly string[] = [
     \`external_id\` varchar(64) DEFAULT NULL,
     \`tipo\` enum('desenvolvimento','automacao','verificacao') NOT NULL DEFAULT 'desenvolvimento',
     \`funcionalidade_id\` bigint unsigned DEFAULT NULL,
+    \`auto_start\` tinyint(1) NOT NULL DEFAULT '0',
     \`paused_at\` datetime(6) DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
