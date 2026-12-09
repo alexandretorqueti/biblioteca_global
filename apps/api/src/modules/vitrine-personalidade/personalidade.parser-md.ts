@@ -9,15 +9,20 @@
  *
  * DETERMINÍSTICO — sem rede, sem LLM, sem aleatoriedade, sem Date.now():
  * - Parsing por rótulos com aliases pt/en (case-insensitive), seções por
- *   heading Markdown (`#`/`##`) e bullets (`-`/`*`/`•`/numéricos).
+ *   heading Markdown (`#`/`##`) e bullets (`-`/`*`/`•`/numéricos). Rótulos
+ *   toleram marcador de lista inicial (`- Name:`, template OpenClaw).
+ * - `identidade.missao` tem cadeia determinística de fallbacks: rótulo
+ *   `Missão`/`Mission` → rótulo `Objetivo do projeto`/`Objetivo` → primeiro
+ *   parágrafo da seção `Projeto`/`Project` → `opcoes.missaoFallback`.
  * - Truncamento de listas excedentes por corte determinístico preservando
  *   ordem (tracos≤12, vocabulario≤20, regras≤30, condicoes≤10).
  * - `geradoEm` é injetado pelo chamador via parâmetro opcional para manter
  *   idempotência testável (mesma entrada + mesmo geradoEm → mesma saída);
  *   ausente, usa carimbo ISO atual (≤64 chars).
- * - Campos semânticos obrigatórios não parseáveis (identidade.nome/papel/
- *   missao vazios) → `PersonalidadeContratoError` codigo='contrato_invalido'
- *   com problemas (nunca Error crua, nunca payload inválido silencioso).
+ * - Campos semânticos obrigatórios não parseáveis (identidade.nome/papel
+ *   vazios, ou missao vazia mesmo com todos os fallbacks esgotados) →
+ *   `PersonalidadeContratoError` codigo='contrato_invalido' com problemas
+ *   (nunca Error crua, nunca payload inválido silencioso).
  *
  * Defaults conservadores (documentados):
  * - formalidade ausente = 'neutro'; usarEmojis ausente = false;
@@ -78,6 +83,19 @@ interface SecaoMd {
   linhas: string[]
 }
 
+/**
+ * Opções opcionais do parsing (4º parâmetro pós-`geradoEm`, retrocompatível:
+ * chamadas antigas preservam o comportamento de erro quando nada resolve).
+ */
+export interface ParsePersonalidadeOpcoes {
+  /**
+   * Texto de último recurso para `identidade.missao`, usado somente quando
+   * nenhum rótulo/seção do IDENTITY.md resolve (ex.: a `descricao_negocio`
+   * do pedido, disponível ao chamador). Truncado em ≤1000 pelo contrato.
+   */
+  missaoFallback?: string
+}
+
 // ---------------------------------------------------------------------------
 // Funções auxiliares puras
 // ---------------------------------------------------------------------------
@@ -136,15 +154,31 @@ function encontrarSecao(secoes: SecaoMd[], aliases: string[]): SecaoMd | null {
 }
 
 /**
- * Extrai valor de linha rotulada (`Rótulo: valor` ou `**Rótulo**: valor`).
- * Casa com qualquer alias (case-insensitive, sem acentos). Retorna null
- * se não encontrar ou valor vazio.
+ * Remove marcador de lista inicial (`- `, `* `, `• `, `1. `, `1) `) de uma
+ * linha já trimada. O template padrão do OpenClaw rotula campos com bullets
+ * (`- Name:`, `- Creature:`, `- Vibe:`); sem isso, `extrairRotulo` ignoraria
+ * essas linhas (o regex de rótulo exige primeira letra [A-ZÀ-Úa-zà-ú]).
+ */
+function removerMarcadorLista(linha: string): string {
+  const m = /^[-*•]\s+(.+)$/.exec(linha) ?? /^\d+[.)]\s+(.+)$/.exec(linha)
+  return m ? (m[1] ?? "").trim() : linha
+}
+
+/**
+ * Extrai valor de linha rotulada (`Rótulo: valor`, `**Rótulo**: valor` ou
+ * `**Rótulo:** valor` — dois-pontos dentro do negrito, como no template
+ * OpenClaw —, com ou sem marcador de lista no início). Casa com qualquer
+ * alias (case-insensitive, sem acentos). Retorna null se não encontrar ou
+ * valor vazio. A ordem de varredura é a ordem do documento (primeira
+ * ocorrência vence) — inalterada pelo suporte a bullets.
  */
 function extrairRotulo(linhas: string[], aliases: string[]): string | null {
   const normalizados = aliases.map(normalizarRotulo)
   for (const linha of linhas) {
-    // Tenta formato `**Rótulo**: valor` primeiro
-    const mBold = /^\*\*(.+?)\*\*\s*:\s*(.+)$/.exec(linha.trim())
+    const t = removerMarcadorLista(linha.trim())
+    // Tenta formato `**Rótulo**: valor` primeiro; depois `**Rótulo:** valor`
+    // (dois-pontos antes do fechamento do negrito — formato do OpenClaw).
+    const mBold = /^\*\*(.+?)\*\*\s*:\s*(.+)$/.exec(t) ?? /^\*\*(.+?):\*\*\s*(.+)$/.exec(t)
     if (mBold) {
       const chave = normalizarRotulo(mBold[1] ?? "")
       const valor = (mBold[2] ?? "").trim()
@@ -153,7 +187,7 @@ function extrairRotulo(linhas: string[], aliases: string[]): string | null {
       }
     }
     // Tenta formato `Rótulo: valor`
-    const mNormal = /^([A-ZÀ-Úa-zà-ú][\wÀ-ú\s\-/().]*?)\s*:\s+(.+)$/.exec(linha.trim())
+    const mNormal = /^([A-ZÀ-Úa-zà-ú][\wÀ-ú\s\-/().]*?)\s*:\s+(.+)$/.exec(t)
     if (mNormal) {
       const chave = normalizarRotulo(mNormal[1] ?? "")
       const valor = (mNormal[2] ?? "").trim()
@@ -180,6 +214,24 @@ function extrairBullets(linhas: string[]): string[] {
     }
   }
   return resultado
+}
+
+/**
+ * Retorna o primeiro parágrafo não-vazio de um bloco de linhas — sequência
+ * contígua de linhas não-brisadas até uma linha em branco ou régua
+ * horizontal (`---`), unida por espaço. Null se não houver parágrafo.
+ */
+function primeiroParagrafo(linhas: string[]): string | null {
+  const bloco: string[] = []
+  for (const linha of [...linhas, ""]) {
+    const t = linha.trim()
+    if (t === "" || /^[-*_]{3,}$/.test(t)) {
+      if (bloco.length > 0) return bloco.join(" ")
+      continue
+    }
+    bloco.push(t)
+  }
+  return null
 }
 
 /**
@@ -247,16 +299,35 @@ function erroContrato(mensagem: string, detalhes: string[]): PersonalidadeContra
 /**
  * Extrai identidade (nome/papel/missao/tracos) do IDENTITY.md.
  * Rótulos aceitos (aliases pt/en): Nome/Name, Papel/Creature/Role,
- * Missão/Mission, Traços/Traits/Vibe.
- * Seção "Traços" também aceita bullets.
+ * Missão/Mission, Traços/Traits/Vibe — com ou sem marcador de lista
+ * (`- Name:`, template OpenClaw). Seção "Traços" também aceita bullets.
+ * Missão, ausente o rótulo principal, encadeia fallbacks determinísticos:
+ * (a) rótulo "Objetivo do projeto"/"Objetivo"; (b) primeiro parágrafo da
+ * seção "Projeto"/"Project"; (c) `opcoes.missaoFallback`. Nome e papel
+ * permanecem obrigatórios como antes (validação não relaxada).
  */
-function parseIdentity(md: string): PersonalidadeResponseV1["identidade"] {
+function parseIdentity(
+  md: string,
+  opcoes?: ParsePersonalidadeOpcoes,
+): PersonalidadeResponseV1["identidade"] {
   const secoes = dividirSecoes(md)
   const linhas = secoes.flatMap((s) => s.linhas)
 
   const nome = extrairRotulo(linhas, ["nome", "name"]) ?? ""
   const papel = extrairRotulo(linhas, ["papel", "creature", "role"]) ?? ""
-  const missao = extrairRotulo(linhas, ["missao", "mission", "missao"]) ?? ""
+  // Missão: rótulo principal e, na falha, a cadeia (a)→(b)→(c) acima.
+  // Só se TODOS falharem o campo é tratado como ausente (erro preservado).
+  let missao = extrairRotulo(linhas, ["missao", "mission"]) ?? ""
+  if (!missao.trim()) {
+    missao = extrairRotulo(linhas, ["objetivo do projeto", "objetivo"]) ?? ""
+  }
+  if (!missao.trim()) {
+    const secaoProjeto = encontrarSecao(secoes, ["projeto", "project"])
+    if (secaoProjeto) missao = primeiroParagrafo(secaoProjeto.linhas) ?? ""
+  }
+  if (!missao.trim()) {
+    missao = (opcoes?.missaoFallback ?? "").trim()
+  }
 
   // Traços: tenta seção "Traços"/"Traits"/"Vibe" com bullets; senão,
   // rótulo "Traços:" com valores separados por vírgula; senão, fallback.
@@ -522,15 +593,19 @@ function parseAgents(md: string): {
  * @param texts - Os três documentos Markdown do Forjador.
  * @param correlationId - Eco opcional da chave de idempotência (≤100 chars).
  * @param geradoEm - Carimbo ISO opcional (≤64 chars); ausente usa Date.now().
+ * @param opcoes - Opções opcionais (ex.: `missaoFallback` com a
+ *   descricao_negocio do pedido); ausentes, comportamento histórico.
  * @returns Objeto compatível com PersonalidadeResponseV1.
- * @throws PersonalidadeContratoError se identidade.nome/papel/missao não parseáveis.
+ * @throws PersonalidadeContratoError se identidade.nome/papel não parseáveis,
+ *   ou se missao não resolver em nenhum dos fallbacks.
  */
 export function parsePersonalidadeMdParaResponseV1(
   texts: ForjadorPersonaTexts,
   correlationId?: string,
   geradoEm?: string,
+  opcoes?: ParsePersonalidadeOpcoes,
 ): PersonalidadeResponseV1 {
-  const identidade = parseIdentity(texts.identity)
+  const identidade = parseIdentity(texts.identity, opcoes)
   const tom = parseSoul(texts.soul)
   const { regras, transbordo } = parseAgents(texts.agents)
   return montarResponse(identidade, tom, regras, transbordo, correlationId, geradoEm)
@@ -544,6 +619,7 @@ export function parsePersonalidadeMdParaJsonV1(
   texts: ForjadorPersonaTexts,
   correlationId?: string,
   geradoEm?: string,
+  opcoes?: ParsePersonalidadeOpcoes,
 ): string {
-  return JSON.stringify(parsePersonalidadeMdParaResponseV1(texts, correlationId, geradoEm))
+  return JSON.stringify(parsePersonalidadeMdParaResponseV1(texts, correlationId, geradoEm, opcoes))
 }
