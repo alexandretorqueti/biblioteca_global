@@ -138,8 +138,10 @@ services:
       VITRINE_ISA_VENDAS_AGENT_ID: ${VITRINE_ISA_VENDAS_AGENT_ID:-}
       # Gerador de personalidades (D3): transporte padrão é o Forjador
       # interno; agente/timeout/tenant vêm de config (defaults no código).
+      # Timeout: forja real no console leva ~5 min — não baixar de 300000
+      # (docs/VITRINE-PERSONALIDADE-TIMEOUT.md).
       VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicaopersonalidadeagentes}
-      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-120000}
+      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-300000}
       VITRINE_PERSONALIDADE_TENANT_SLUG: ${VITRINE_PERSONALIDADE_TENANT_SLUG:-vitrine-ia-loja-de-atendentes-virtuais}
       # Ingest de conhecimento + worker de provisionamento (vitrine-ia).
       # WORKSPACE_ROOT e INGEST_MAX_CARACTERES são required() no código.
