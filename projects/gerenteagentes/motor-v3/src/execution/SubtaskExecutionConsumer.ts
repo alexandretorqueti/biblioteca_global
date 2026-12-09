@@ -11,7 +11,7 @@ import type { OperationLogEntry, OperationLogger } from '../commands/OperationLo
 import type { PrimitiveContext } from '../primitives/types.js'
 import type { DevelopmentPrompt, WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLauncher.js'
 import type { MySqlDevelopmentExecutionRepository, SubtaskExecutionContext } from './DevelopmentExecutionRepository.js'
-import { GitWorktreePreparer, IntegrationBaseSyncConflictError, IntegrationBranchMissingError } from './GitWorktreePreparer.js'
+import { GitWorktreePreparer, IntegrationBaseSyncConflictError, IntegrationBranchMissingError, StaleIntegrationSeedError } from './GitWorktreePreparer.js'
 import type { PreparedWorktree } from './GitWorktreePreparer.js'
 import { resolveTaskLineageBase, type TaskLineageBase } from '../features/lineage-base.js'
 import type {
@@ -246,6 +246,15 @@ export class SubtaskExecutionConsumer {
         // execução até worker_exhausted com "concluiu sem alterar o worktree".
         if (error instanceof IntegrationBaseSyncConflictError) {
           await this.finishPreflightBlock(operationId, sequence, message, execution, error.message)
+          return
+        }
+        // Semente obsoleta (ref local atrás de origin/<base> sem caminho de
+        // atualização segura): bloqueio acionável de preflight com wait_code
+        // estável — não conta como falha de execução do dev (classe 3678/
+        // 3680/3689-3692).
+        if (error instanceof StaleIntegrationSeedError) {
+          await this.finishPreflightBlock(operationId, sequence, message, execution,
+            `stale_integration_seed: ${error.message} (wait_code=${error.waitCode})`)
           return
         }
         await this.finishPreparationFailure(operationId, message, execution, error)

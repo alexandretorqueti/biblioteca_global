@@ -260,6 +260,39 @@ intervenção manual; integrar com M2/M3 (renumber determinístico).
 
 ---
 
+### M6 — Semente obsoleta de worktree/integração (ref local atrás de origin/<base>) ✅ FIXED (task-p2-1245)
+
+**Sintoma.** 6ª recorrência da classe 3678/3680/3689-3692 (caso prova: task
+1241/subtarefa 1997/bloqueio 3692, 2026-12-09): a branch de funcionalidade
+existe como ref LOCAL atrás do ponteiro real da base; o preparador semeava
+worktree E integração por esse ref obsoleto, o `sync_task_lineage` era pulado
+no boot (`integration_unavailable` — ordem de operações) e o integrador fazia
+replay linear de ~20 commits de linhagem já contidos na base → conflito
+artificial em `migrations/meta/_journal.json` e arquivos já promovidos,
+queimando tentativas de subtarefas que entregaram corretamente.
+
+**Correção (FIXED).** Task-p2-1245/subtarefa 1 (motor-v3):
+- `GitWorktreePreparer.ensureSeedCurrentWithOriginBase` — antes de semear
+  worktree/integração, fetch + verificação contra `origin/<base>`: seed
+  inexistente nasce do tip real quando o ref local está atrás
+  (`stale_seed_ref` logado); sem origin resolvível → degradação explícita ao
+  comportamento histórico com reasonCode logado (`origin_unresolved`);
+- ordem invertida em `prepare`/`prepareIntegration`: a branch de integração é
+  pré-criada ANTES do sync de linhagem → primeiro boot de tarefa nova nunca
+  retorna `skipped/integration_unavailable`;
+- `syncIntegrationBranch` recria o worktree de integração perdido (branch
+  existe) em vez de pular o merge da base;
+- `StaleIntegrationSeedError` (wait_code `stale_integration_seed`) →
+  bloqueio acionável de preflight no `SubtaskExecutionConsumer`, sem queimar
+  tentativas do dev;
+- regressões: `test/git-worktree-stale-seed.test.ts` (cenário (a) com repo
+  git real) + `git-worktree-feature-lineage.test.ts` atualizado
+  (`integration_unavailable` no primeiro boot é agora o bug, não o esperado).
+
+**Evidência.** memory/2026-12-09.md (bloco 3692); HEARTBEAT.md.
+
+---
+
 ## 3. Fila, Claim e Concorrência
 
 ### C1 — ClaimReconciler 300s sem heartbeat → takeover de sessão ✅ FIXED (CRÍTICA)
