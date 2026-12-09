@@ -21,6 +21,7 @@ import {
 } from '../shared/reviewAttemptsBudget.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { derivePairProvider } from '../execution/ProviderCapacity.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -126,6 +127,56 @@ export interface WorkerResult {
   loopAbort?: LoopAbortSignal
   /** T7 — resumo do loop de revisão do analista; ausente sem callback injetado. */
   review?: WorkerReviewSummary
+  /**
+   * Gate de capacidade na escalada (task-p2-1240): a tentativa NÃO iniciou
+   * porque o provider de destino não tem cota contada para esta execução. NÃO
+   * é falha de modelo (sem recordModelFailure/cooldown, sem tentativa
+   * consumida, sem SUBTASK_EXECUTION_FAILED): o consumidor devolve a subtarefa
+   * à fila com wait `provider_limit` ou, em `unresolved_provider`, o bloqueio
+   * durável já foi persistido na transação da decisão.
+   */
+  providerHold?: {
+    reason: 'provider_limit' | 'unresolved_provider'
+    provider?: string | null
+    limitValue?: number | null
+  }
+}
+
+/**
+ * Decisão do gate de capacidade pré-start de uma tentativa de escalada
+ * (task-p2-1240 — paridade claim/escalada, spec politica-capacidade-provider).
+ * Espelha os kinds de `ProviderChainSelection` do claim, com semântica de
+ * saída do loop: `selected` (par com cota — usar model/provider efetivos),
+ * `provider_hold` (sem cota — reter sem sessão), `unresolved_hold` (bloqueio
+ * durável já registrado — encerrar sem sessão) e `defer_chain` (nada a decidir
+ * por provider — seguir o comportamento histórico com o candidato).
+ */
+export type EscalationCapacityDecision =
+  | { kind: 'selected'; model: string; provider: string }
+  | { kind: 'provider_hold'; provider: string; limitValue: number | null }
+  | { kind: 'unresolved_hold' }
+  | { kind: 'defer_chain' }
+
+/**
+ * Hook injetado pelo SubtaskExecutionConsumer como argumento opcional NO FIM
+ * da assinatura de `executeTask` (padrão T7/T8 — posições atuais intocadas).
+ * `countedProvider` é o provider atualmente contado para a execução (semente:
+ * COALESCE payload.reservedProvider → subtarefas.provider); ausente = hook não
+ * é injetado e o loop segue byte-a-byte o comportamento histórico.
+ * `providerOf` resolve o provider efetivo do candidato (coluna `provider` da
+ * cadeia ?? prefixo `org/model`), e `decide` percorre a sub-cadeia a partir do
+ * candidato numa única transação MySQL (contagem + updates + auditoria antes
+ * do retorno — zero janela entre contar e usar).
+ */
+export interface EscalationCapacityHook {
+  countedProvider: string
+  providerOf?: (model: string) => string | null
+  decide: (
+    context: PrimitiveContext,
+    candidate: string,
+    subChain: readonly string[],
+    countedProvider: string,
+  ) => Promise<EscalationCapacityDecision>
 }
 
 export interface WrongCheckoutDiagnostic {
@@ -280,6 +331,7 @@ export class WorkerLauncher {
     allowLegacyNoCodeEvidence = false,
     completionKind: string | null = null,
     runAnalystReview?: AnalystReviewCallback,
+    escalationCapacity?: EscalationCapacityHook,
   ): Promise<WorkerResult> {
     // Deve ser menor que o timeout do RabbitMQ. A espera abaixo é limitada ao
     // orçamento restante da entrega, incluindo preparação e baseline.
@@ -596,6 +648,10 @@ export class WorkerLauncher {
     // o último modelo pode receber o diagnóstico das regressões e corrigi-las
     // até o teto operacional configurado.
     const maximumAttempts = this.config.maxAttempts
+    // Gate de capacidade da escalada (task-p2-1240): provider atualmente contado
+    // para esta execução. `selected` com cota obtida atualiza o valor (quem conta
+    // = quem usa); sem hook, a variável não tem efeito algum no fluxo.
+    let escalationCountedProvider = escalationCapacity?.countedProvider.trim() ?? ''
 
     while (attempts < maximumAttempts) {
       // Verifica timeout global
@@ -607,7 +663,58 @@ export class WorkerLauncher {
         break
       }
       
-      const model = candidates[attempts] ?? candidates[candidates.length - 1]
+      let model = candidates[attempts] ?? candidates[candidates.length - 1]
+      // Gate de capacidade pré-start (task-p2-1240, paridade claim/escalada):
+      // nenhuma tentativa pode abrir sessão em provider cuja cota esta execução
+      // não tem. Só dispara quando o provider efetivo do candidato difere do
+      // contado; hold NÃO consome tentativa, NÃO passa por recordModelFailure e
+      // NÃO publica falha — sai com `providerHold` (precedente: loopAbort).
+      if (escalationCapacity && model && escalationCountedProvider) {
+        const candidateProvider = escalationCapacity.providerOf
+          ? escalationCapacity.providerOf(model)
+          : derivePairProvider({ model })
+        const sameProvider = String(candidateProvider ?? '').trim().toLowerCase() === escalationCountedProvider.toLowerCase()
+        if (!sameProvider) {
+          const subChain = candidates
+            .slice(Math.min(attempts, candidates.length - 1))
+            .filter((candidate): candidate is string => Boolean(candidate))
+          const decision = await escalationCapacity.decide(context, model, subChain, escalationCountedProvider)
+          if (decision.kind === 'provider_hold') {
+            context.logger?.warn('[WorkerLauncher] Escalada retida pelo gate de capacidade do provider', {
+              candidate: model,
+              provider: decision.provider,
+              counted: escalationCountedProvider,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: `Sem cota no provider de destino da escalada (${decision.provider}); subtarefa retida em espera de capacidade`,
+              providerHold: { reason: 'provider_limit', provider: decision.provider, limitValue: decision.limitValue },
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          if (decision.kind === 'unresolved_hold') {
+            context.logger?.warn('[WorkerLauncher] Escalada bloqueada: cadeia com provider não derivável (bloqueio durável registrado)', {
+              candidate: model,
+              counted: escalationCountedProvider,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: 'Escalada bloqueada: provider não derivável na cadeia (bloqueio durável registrado na transação da decisão)',
+              providerHold: { reason: 'unresolved_provider' },
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          if (decision.kind === 'selected') {
+            escalationCountedProvider = decision.provider
+            if (decision.model && decision.model !== model) model = decision.model
+          }
+          // 'defer_chain' → segue comportamento histórico com o candidato.
+        }
+      }
       attempts++
       lastModel = model
       context.model = model

@@ -28,8 +28,8 @@ import type { MonitorHumanNotifier } from '../monitor/HumanNotifier.js'
 import type { LoopAbortSignal } from './ReadLoopGuard.js'
 import { buildSubtaskReviewRunner, createReviewWiringCallback } from '../review/reviewWiring.js'
 import { isSubtaskReviewEnabled } from '../review/reviewFlags.js'
-import type { AnalystReviewCallback } from '../worker-launcher/WorkerLauncher.js'
-import { orderChainFromReserved } from './ProviderCapacity.js'
+import type { AnalystReviewCallback, EscalationCapacityHook } from '../worker-launcher/WorkerLauncher.js'
+import { derivePairProvider, orderChainFromReserved } from './ProviderCapacity.js'
 
 /** Interface estrutural do registry de guardrail vista pelo consumidor. */
 export interface SubtaskLoopGuardRegistry {
@@ -419,31 +419,92 @@ export class SubtaskExecutionConsumer {
     if (await isSubtaskReviewEnabled(this.db as never)) {
       runAnalystReview = this.buildAnalystReviewCallback(execution, message)
     }
+    // Gate de capacidade na escalada (task-p2-1240, paridade claim/escalada):
+    // nenhuma tentativa pode abrir sessão em provider cuja cota esta execução
+    // não tem. O hook só é construído com provider contado (COALESCE
+    // payload.reservedProvider → subtarefas.provider) e repositório capaz —
+    // sem semente (legado sem cadeia / mensagem sem reservedModel) o hook não
+    // existe e o executeTask recebe exatamente os argumentos de sempre
+    // (paridade byte a byte com o fluxo atual).
+    let escalationCapacity: EscalationCapacityHook | undefined
+    const reservedProviderSeed = typeof message.payload.reservedProvider === 'string'
+      ? String(message.payload.reservedProvider).trim()
+      : ''
+    const countedProviderSeed = reservedProviderSeed || String(execution.provider ?? '').trim()
+    if (countedProviderSeed && this.repository.decideEscalationCapacity && this.repository.getDevelopmentModelChainPairs) {
+      const pairRoutes = new Map(
+        (await this.repository.getDevelopmentModelChainPairs(execution.projectSlug))
+          .map(pair => [pair.model, derivePairProvider(pair)]),
+      )
+      escalationCapacity = {
+        countedProvider: countedProviderSeed,
+        providerOf: model => pairRoutes.get(model) ?? derivePairProvider({ model }),
+        decide: (_context, candidate, subChain, countedProvider) => this.repository.decideEscalationCapacity!({
+          databaseTaskId: execution.databaseTaskId,
+          taskId: execution.taskId,
+          subtaskId: execution.subtaskId,
+          executionId: message.executionId,
+          projectSlug: execution.projectSlug,
+          candidate,
+          subChain,
+          countedProvider,
+          source: message,
+        }),
+      }
+    }
+    // Rabo 9→11 da chamada de `executeTask` (task-p2-1240): com o hook
+    // construído, a chamada usa forma explícita de 11 argumentos —
+    // completionKind e review permanecem nas MESMAS posições (undefined ativa os
+    // defaults de sempre) e o hook fecha a assinatura. Sem hook, a chamada é a
+    // expressão ORIGINAL com os spreads condicionais de sempre, preservando a
+    // aridade histórica que as assertions dos testes existentes observam.
+    // (Uma única cadeia de spreads foi abandonada: o TS 5.9 não distribui união
+    // de tuplas de aridades diferentes em chamadas — as posições colapsam.)
     let result: WorkerResult
     try {
-      result = await this.worker.executeTask(
-        context,
-        await this.buildPrompt(execution, workspace.path),
-        models,
-        (model, error) => this.repository.recordModelFailure(model, error),
-        this.testGate && !noCode
-          ? async (gateContext, phase) => {
-            if (this.environmentPreparer) {
-              await this.environmentPreparer.prepare(gateContext.worktreePath)
-            }
-            return this.runDifferentialGate(execution, gateContext, phase, message)
-          } : undefined,
-        noCode,
-        receivedAt
-          + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
-          - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000),
-        execution.completionKind === null,
-        // Com callback de revisão, o 9º argumento (completionKind) é SEMPRE
-        // posicional — inclusive `null` explícito no legado — para o callback
-        // nunca cair na posição do completionKind (10º argumento, T7).
-        ...(execution.completionKind || runAnalystReview ? [execution.completionKind] : []),
-        ...(runAnalystReview ? [runAnalystReview] : []),
-      )
+      const devPrompt = await this.buildPrompt(execution, workspace.path)
+      const onModelFailure = (model: string, error: string) =>
+        this.repository.recordModelFailure(model, error)
+      const runGate = this.testGate && !noCode
+        ? async (gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => {
+          if (this.environmentPreparer) {
+            await this.environmentPreparer.prepare(gateContext.worktreePath)
+          }
+          return this.runDifferentialGate(execution, gateContext, phase, message)
+        }
+        : undefined
+      const ackDeadlineAt = receivedAt
+        + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+        - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000)
+      result = escalationCapacity
+        ? await this.worker.executeTask(
+          context,
+          devPrompt,
+          models,
+          onModelFailure,
+          runGate,
+          noCode,
+          ackDeadlineAt,
+          execution.completionKind === null,
+          execution.completionKind,
+          runAnalystReview,
+          escalationCapacity,
+        )
+        : await this.worker.executeTask(
+          context,
+          devPrompt,
+          models,
+          onModelFailure,
+          runGate,
+          noCode,
+          ackDeadlineAt,
+          execution.completionKind === null,
+          // Com callback de revisão, o 9º argumento (completionKind) é SEMPRE
+          // posicional — inclusive `null` explícito no legado — para o callback
+          // nunca cair na posição do completionKind (10º argumento, T7).
+          ...(execution.completionKind || runAnalystReview ? [execution.completionKind] : []),
+          ...(runAnalystReview ? [runAnalystReview] : []),
+        )
     } finally {
       clearInterval(leaseHeartbeat)
     }
@@ -461,6 +522,15 @@ export class SubtaskExecutionConsumer {
         phase: 'completed', outcome: 'executed', subtaskId, reasonCode: 'development_session_handed_off',
         result: { sessionId: context.sessionId, sessionKey: context.sessionKey, attempts: result.attempts, ...(result.review ? { review: result.review } : {}) },
       })
+      return
+    }
+    // Gate de capacidade na escalada (task-p2-1240): hold NÃO é falha de
+    // modelo — sem SUBTASK_EXECUTION_FAILED, sem tentativa extra consumida, sem
+    // cooldown: a subtarefa volta à fila com wait `provider_limit` (park com
+    // wake level-triggered) ou, em `unresolved_provider`, o bloqueio durável +
+    // pending já foram persistidos na transação da decisão.
+    if (result.providerHold) {
+      await this.handleProviderHold(operationId, workerSequence + 1, message, execution, context, result)
       return
     }
     // Guardrail anti-releitura/anti-loop: run abortado pelo ReadLoopGuard.
@@ -892,6 +962,55 @@ export class SubtaskExecutionConsumer {
     return [context.scope, context.taskDescription, ...context.acceptanceCriteria, ...context.deliverables]
   }
 
+  /**
+   * Desfecho do gate de capacidade na escalada (task-p2-1240). `provider_limit`:
+   * park durável com wait `provider_limit` (subtarefa→pending com provider=NULL,
+   * lease removido com wake na mesma transação) e ack — sem publicar falha.
+   * `unresolved_provider`: bloqueio durável + pending + remoção do lease já
+   * persistidos na MESMA transação da decisão (recordProviderConfigUnresolvedBlock);
+   * aqui só fecha a sessão do último attempt e audita — a retomada é conduzida
+   * pelo TaskUnblockedConsumer quando o operador resolver a configuração. Em
+   * ambos os casos a tentativa em curso não foi consumida e nenhum
+   * SUBTASK_EXECUTION_FAILED entra no outbox.
+   */
+  private async handleProviderHold(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    context: PrimitiveContext,
+    result: WorkerResult,
+  ): Promise<void> {
+    const hold = result.providerHold!
+    this.loopGuards?.finalizeRun(context.sessionKey)
+    // A sessão do último attempt fracassado não pode sobreviver ao park: o
+    // guard de sessão ativa do park protege execução concorrente real, não
+    // resto de tentativa encerrada pelo próprio loop.
+    await this.repository.closeDevelopmentSession?.(execution.subtaskId, context.sessionId, context.sessionKey, false)
+    if (hold.reason === 'provider_limit') {
+      const parked = await this.repository.parkSubtaskForProviderCapacityWait?.(
+        execution, message, hold.provider ?? null, hold.limitValue ?? null,
+      ) ?? false
+      await this.log(operationId, sequence, message, {
+        phase: 'completed', outcome: 'executed', subtaskId: execution.subtaskId,
+        reasonCode: 'provider_limit',
+        result: {
+          queue: 'motor_execution_wait_queue', parked, attempts: result.attempts,
+          provider: hold.provider ?? null, limitValue: hold.limitValue ?? null,
+        },
+      })
+      return
+    }
+    await this.log(operationId, sequence, message, {
+      phase: 'completed', outcome: 'executed', subtaskId: execution.subtaskId,
+      reasonCode: 'provider_config_unresolved',
+      result: {
+        blocked: true, parked: true, attempts: result.attempts,
+        note: 'bloqueio durável + pending persistidos na transação da decisão',
+      },
+    })
+  }
+
   /** Despacha o desfecho de um run abortado pelo guardrail (requeue ou bloqueio). */
   private async handleLoopAbort(
     operationId: string,
@@ -932,6 +1051,7 @@ export class SubtaskExecutionConsumer {
     return {
       success: result.success, attempts: result.attempts, model: result.model, failures: result.failures,
       sessionHandedOff: result.sessionHandedOff, loopAbort: result.loopAbort,
+      ...(result.providerHold ? { providerHold: result.providerHold } : {}),
       hasChanges: result.hasChanges, buildPassed: result.buildPassed, error: result.error,
       wrongCheckoutDiagnostic: result.wrongCheckoutDiagnostic,
       baselineRunId: result.baselineRunId, postDevRunId: result.postDevRunId,

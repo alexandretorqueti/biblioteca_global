@@ -894,5 +894,95 @@ describe('SubtaskExecutionConsumer — verificação pós-conclusão external_op
     expect(repository.completeNoCodeExecution).toHaveBeenCalled()
     expect(logger.append).toHaveBeenCalledWith(expect.objectContaining({ reasonCode: 'external_operation_artifact_check_failed' }))
   })
+
+  // ── Gate de capacidade na escalada (task-p2-1240): resultado providerHold ──
+  const holdMessage: QueueMessage = {
+    ...message,
+    messageId: 'execute-hold-1',
+    payload: { ...message.payload, reservedModel: 'vllm/qwen4', reservedProvider: 'vllm' },
+  }
+  const holdBase = () => ({
+    getExecutionContext: vi.fn().mockResolvedValue(context),
+    getDevelopmentModelChain: vi.fn().mockResolvedValue(['vllm/qwen4']),
+    getDevelopmentModelChainPairs: vi.fn().mockResolvedValue([{ model: 'vllm/qwen4', provider: 'vllm' }]),
+    recordModelFailure: vi.fn().mockResolvedValue(undefined),
+    recordWorkspace: vi.fn().mockResolvedValue(undefined),
+    decideEscalationCapacity: vi.fn(),
+    parkSubtaskForProviderCapacityWait: vi.fn().mockResolvedValue(true),
+    closeDevelopmentSession: vi.fn().mockResolvedValue(undefined),
+    finishExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'completed-hold-1', type: 'SUBTASK_EXECUTION_COMPLETED' }),
+  })
+
+  it('providerHold provider_limit: parka com wait provider_limit, sem publicar falha e sem fechar execução', async () => {
+    const repository = holdBase()
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'b', baseCommit: 'abc' }) }
+    const worker = {
+      executeTask: vi.fn().mockResolvedValue({
+        success: false, attempts: 1, model: 'alibaba/x',
+        error: 'Sem cota no provider de destino da escalada (alibaba); subtarefa retida em espera de capacidade',
+        providerHold: { reason: 'provider_limit', provider: 'alibaba', limitValue: 2 },
+      }),
+    }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(holdMessage)
+
+    // O hook é injetado na 11ª posição com a semente contada da mensagem.
+    expect(worker.executeTask.mock.calls[0][10]).toMatchObject({ countedProvider: 'vllm' })
+    expect(repository.parkSubtaskForProviderCapacityWait).toHaveBeenCalledWith(
+      expect.objectContaining({ subtaskId: 901 }), holdMessage, 'alibaba', 2,
+    )
+    // Hold NÃO é falha: sem SUBTASK_EXECUTION_FAILED, sem finishExecution.
+    expect(repository.finishExecution).not.toHaveBeenCalled()
+    expect(repository.recordModelFailure).not.toHaveBeenCalled()
+    expect(logger.append).toHaveBeenCalledWith(expect.objectContaining({
+      phase: 'completed', outcome: 'executed', reasonCode: 'provider_limit',
+      result: expect.objectContaining({ queue: 'motor_execution_wait_queue', parked: true, provider: 'alibaba', limitValue: 2 }),
+    }))
+  })
+
+  it('providerHold unresolved_provider: não parka (bloqueio durável é da transação da decisão) e loga o motivo', async () => {
+    const repository = holdBase()
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'b', baseCommit: 'abc' }) }
+    const worker = {
+      executeTask: vi.fn().mockResolvedValue({
+        success: false, attempts: 0, model: 'sem-provider',
+        error: 'Escalada bloqueada: provider não derivável na cadeia (bloqueio durável registrado na transação da decisão)',
+        providerHold: { reason: 'unresolved_provider' },
+      }),
+    }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(holdMessage)
+
+    expect(repository.parkSubtaskForProviderCapacityWait).not.toHaveBeenCalled()
+    expect(repository.finishExecution).not.toHaveBeenCalled()
+    expect(logger.append).toHaveBeenCalledWith(expect.objectContaining({
+      phase: 'completed', outcome: 'executed', reasonCode: 'provider_config_unresolved',
+      result: expect.objectContaining({ blocked: true, parked: true }),
+    }))
+  })
+
+  it('legado: repositório sem métodos de gate não constrói o hook e o executeTask mantém a aridade original', async () => {
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(context),
+      getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+      recordModelFailure: vi.fn().mockResolvedValue(undefined),
+      recordWorkspace: vi.fn().mockResolvedValue(undefined),
+      finishExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'completed-1', type: 'SUBTASK_EXECUTION_COMPLETED' }),
+    }
+    const worktrees = { prepare: vi.fn().mockResolvedValue({ path: '/worktree', branch: 'b', baseCommit: 'abc' }) }
+    const worker = { executeTask: vi.fn().mockResolvedValue({ success: true, response: 'Feito ::DONE::', attempts: 1 }) }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await consumer.handle(holdMessage)
+
+    // Sem capacidade de decisão no repositório: mesma chamada de sempre (8 args).
+    expect(worker.executeTask.mock.calls[0]).toHaveLength(8)
+    expect(repository.finishExecution).toHaveBeenCalled()
+  })
 })
 // @vitest-environment node
