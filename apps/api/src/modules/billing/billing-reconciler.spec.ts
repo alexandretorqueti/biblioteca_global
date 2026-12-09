@@ -76,10 +76,68 @@ describe("BillingReconciler", () => {
   it("alerta Telegram usa HTTPS direto e ausência de configuração é log-only", async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }))
     await new BillingTelegramAlertSender("bot", "chat", fetchMock).send("billing dead")
-    expect(fetchMock).toHaveBeenCalledWith("https://api.telegram.org/botbot/sendMessage", expect.objectContaining({ method: "POST" }))
+    expect(fetchMock).toHaveBeenCalledWith("https://api.telegram.org/botbot/sendMessage", expect.objectContaining({
+      method: "POST", signal: expect.any(AbortSignal),
+    }))
 
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined)
     await new BillingTelegramAlertSender(undefined, undefined, fetchMock).send("log-only")
     expect(warn).toHaveBeenCalled()
+  })
+
+  it("alerta Telegram normaliza 'fetch failed' com a causa encadeada (nunca o TypeError seco)", async () => {
+    // Forma real do undici: motivo da falha mora em error.cause, não na mensagem.
+    const original = new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND api.telegram.org") })
+    const fetchMock = vi.fn().mockRejectedValue(original)
+    const sender = new BillingTelegramAlertSender("bot", "chat", fetchMock)
+
+    const erro = await sender.send("billing dead").then(
+      () => {
+        throw new Error("send deveria ter rejeitado")
+      },
+      (e: Error) => e,
+    )
+
+    expect(erro).toBeInstanceOf(Error)
+    expect(erro.message).toContain("Telegram")
+    expect(erro.message).toContain("ENOTFOUND api.telegram.org")
+    expect(erro.message).not.toBe("TypeError: fetch failed")
+    // Cadeia preservada para quem inspecionar o erro, além de visível na mensagem.
+    expect((erro as Error & { cause?: unknown }).cause).toBe(original)
+  })
+
+  it("alerta Telegram tem timeout próprio: fetch que nunca resolve é abortado", async () => {
+    // fetchImpl que NUNCA resolve por conta própria — só rejeita quando o
+    // signal do sender disparar (prova do AbortSignal.timeout sem rede).
+    const fetchMock = vi.fn((_url: string, init?: { signal?: AbortSignal }) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal
+        if (!signal) return
+        if (signal.aborted) {
+          reject(signal.reason)
+          return
+        }
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+      }),
+    )
+    const sender = new BillingTelegramAlertSender("bot", "chat", fetchMock as unknown as typeof fetch, 25)
+
+    const inicio = Date.now()
+    const erro = await sender.send("billing dead").then(
+      () => {
+        throw new Error("send deveria ter rejeitado pelo timeout")
+      },
+      (e: Error) => e,
+    )
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://api.telegram.org/botbot/sendMessage",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    expect(erro).toBeInstanceOf(Error)
+    expect(erro.message).toContain("Telegram")
+    expect(erro.message).toContain("TimeoutError")
+    // Sem timeout o await penduraria para sempre; aqui a rejeição veio do abort.
+    expect(Date.now() - inicio).toBeLessThan(5_000)
   })
 })
