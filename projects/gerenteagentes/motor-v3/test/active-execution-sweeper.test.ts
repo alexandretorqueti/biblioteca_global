@@ -2,24 +2,42 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
 import { ActiveExecutionSweeper } from '../src/monitor/ActiveExecutionSweeper.js'
+import { MySqlDevelopmentExecutionRepository } from '../src/execution/DevelopmentExecutionRepository.js'
 
 // ---------------------------------------------------------------------------
-// Helpers — roteador de SQL (o ciclo executa três statements: DELETE monitor,
-// COUNT remaining, DELETE leases de worker).
+// Helpers — roteador de SQL (o ciclo executa DELETE monitor, COUNT remaining,
+// DELETE leases de worker e — na MESMA transação de uma conexão — SELECT +
+// DELETE de leases 'review').
 // ---------------------------------------------------------------------------
 
 type QueryMock = ReturnType<typeof vi.fn>
+
+interface ReviewLeaseRow {
+  execution_id: string
+  tarefa_id: number
+  subtarefa_id: number | null
+  provider: string | null
+}
 
 interface MockOptions {
   monitorDeleted?: number
   remaining?: number
   workerDeleted?: number
-  failOn?: 'monitor-delete' | 'count' | 'worker-delete'
+  /** Linhas devolvidas pelo SELECT de leases 'review' vencidos. */
+  reviewRows?: ReviewLeaseRow[]
+  /** affectedRows do DELETE de leases 'review' (default: len(reviewRows)). */
+  reviewDeleted?: number
+  failOn?: 'monitor-delete' | 'count' | 'worker-delete' | 'review-select' | 'review-delete' | 'review-connection'
+  /** Rastro de eventos para verificar ordem de transação (begin/select/delete/wake/commit). */
+  trace?: string[]
 }
 
 function buildRouter(options: MockOptions = {}) {
+  const reviewDeleted = options.reviewDeleted ?? options.reviewRows?.length ?? 0
   return vi.fn().mockImplementation((sql: string, params?: unknown[]) => {
     const isDelete = sql.includes('DELETE FROM motor_active_executions')
+    const isReviewDelete = isDelete && sql.includes("phase = 'review'")
+    const isReviewSelect = !isDelete && sql.includes('FROM motor_active_executions') && sql.includes("phase = 'review'")
     const isWorkerDelete = isDelete && sql.includes("phase IN ('analysis', 'development')")
     const isMonitorDelete = isDelete && sql.includes("phase IN ('monitor', 'postdeploy_monitor')")
     if (isMonitorDelete) {
@@ -30,6 +48,16 @@ function buildRouter(options: MockOptions = {}) {
       if (options.failOn === 'worker-delete') return Promise.reject(new Error('ER_LOCK_wait_timeout'))
       return Promise.resolve([{ affectedRows: options.workerDeleted ?? 0 }])
     }
+    if (isReviewSelect) {
+      options.trace?.push('review-select')
+      if (options.failOn === 'review-select') return Promise.reject(new Error('ER_LOCK_wait_timeout review'))
+      return Promise.resolve([options.reviewRows ?? []])
+    }
+    if (isReviewDelete) {
+      options.trace?.push('review-delete')
+      if (options.failOn === 'review-delete') return Promise.reject(new Error('ER_LOCK_wait_timeout review delete'))
+      return Promise.resolve([{ affectedRows: reviewDeleted }])
+    }
     if (sql.includes('COUNT(*) AS remaining')) {
       if (options.failOn === 'count') return Promise.reject(new Error('mysql down'))
       return Promise.resolve([[{ remaining: options.remaining ?? 0 }]])
@@ -38,8 +66,32 @@ function buildRouter(options: MockOptions = {}) {
   }) as QueryMock
 }
 
-function buildPool(queryMock: QueryMock) {
-  return { query: queryMock } as any
+function buildPool(queryMock: QueryMock, options: MockOptions = {}) {
+  const conn = {
+    query: queryMock,
+    beginTransaction: vi.fn(() => {
+      options.trace?.push('begin')
+      return Promise.resolve()
+    }),
+    commit: vi.fn(() => {
+      options.trace?.push('commit')
+      return Promise.resolve()
+    }),
+    rollback: vi.fn(() => {
+      options.trace?.push('rollback')
+      return Promise.resolve()
+    }),
+    release: vi.fn(),
+  }
+  return {
+    query: queryMock,
+    getConnection: vi.fn(() =>
+      options.failOn === 'review-connection'
+        ? Promise.reject(new Error('pool de conexões exaurido'))
+        : Promise.resolve(conn),
+    ),
+    __conn: conn,
+  } as any
 }
 
 function deleteCalls(queryMock: QueryMock): string[] {
@@ -160,12 +212,12 @@ describe('ActiveExecutionSweeper — idempotência', () => {
       const queryMock = buildRouter({ monitorDeleted: 3, workerDeleted: 1 })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
       const first = await sweeper.reconcile()
-      expect(first).toEqual({ swept: 3, remainingExpired: 0, workerLeasesSwept: 1 })
+      expect(first).toEqual({ swept: 3, remainingExpired: 0, workerLeasesSwept: 1, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
 
       // Segundo ciclo com nada vencido.
       queryMock.mockImplementation(buildRouterImplementation({ monitorDeleted: 0, workerDeleted: 0 }))
       const second = await sweeper.reconcile()
-      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0 })
+      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
       expect(warnSpy).not.toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
@@ -185,7 +237,7 @@ describe('ActiveExecutionSweeper — idempotência', () => {
       const first = sweeper.reconcile()
       const second = await sweeper.reconcile() // entra enquanto o 1º está em andamento
 
-      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0 })
+      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
 
       release([{ affectedRows: 5 }])
       const firstSummary = await first
@@ -223,7 +275,7 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
       const queryMock = buildRouter({ failOn: 'monitor-delete' })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0 })
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
       expect(warnSpy).toHaveBeenCalled()
       expect(String(warnSpy.mock.calls[0]![1])).toContain('ER_LOCK_wait_timeout')
     } finally {
@@ -240,7 +292,7 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
 
       // O DELETE removeu 7 linhas antes do COUNT falhar; o resumo preserva o
       // sucesso parcial e apenas os contadores posteriores ficam 0.
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 7, remainingExpired: 0, workerLeasesSwept: 0 })
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 7, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
       expect(warnSpy).toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
@@ -255,7 +307,7 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
       const queryMock = buildRouter({ monitorDeleted: 2, failOn: 'worker-delete' })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 2, remainingExpired: 0, workerLeasesSwept: 0 })
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 2, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
       expect(warnSpy).toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
@@ -339,5 +391,332 @@ describe('ActiveExecutionSweeper — wiring no boot do motor', () => {
   it('motor-v3 default de intervalMs é 5 minutos', async () => {
     const src = await readFile(new URL('../src/monitor/ActiveExecutionSweeper.ts', import.meta.url), 'utf8')
     expect(src).toContain('300_000')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (e) Leases 'review' (task-p2-1235 subtarefa 1991): varridos por expiração
+//     com janela de graça; SELECT + DELETE + wake pela porta injetada na
+//     MESMA transação. Worker revisor morto não segura capacidade além da
+//     janela.
+// ---------------------------------------------------------------------------
+
+const reviewLease = (
+  id: string,
+  taskId: number,
+  subtaskId: number | null,
+  provider: string | null,
+): ReviewLeaseRow => ({ execution_id: id, tarefa_id: taskId, subtarefa_id: subtaskId, provider })
+
+describe('ActiveExecutionSweeper — leases review vencidos', () => {
+  it('SELECT+DELETE restritos a phase = review fora da janela de graça; wake uma vez por ciclo na mesma conexão/transação', async () => {
+    const trace: string[] = []
+    const options: MockOptions = {
+      reviewRows: [
+        reviewLease('rev-1', 11, 101, 'vllm'),
+        reviewLease('rev-2', 12, 102, 'vllm'),
+        reviewLease('rev-3', 13, null, null),
+      ],
+      trace,
+    }
+    const queryMock = buildRouter(options)
+    const pool = buildPool(queryMock, options)
+    const wakePort = vi.fn(() => {
+      trace.push('wake')
+      return Promise.resolve(2)
+    })
+    const sweeper = new ActiveExecutionSweeper(pool, { wakeOnReviewSweep: wakePort as any })
+
+    const summary = await sweeper.reconcile()
+
+    expect(summary.reviewLeasesSwept).toBe(3)
+    expect(summary.reviewWakesEmitted).toBe(2)
+
+    // SELECT: só phase = 'review', vencido além da janela (params [120] default).
+    const select = queryMock.mock.calls.find(
+      c => String(c[0]).includes("phase = 'review'") && String(c[0]).includes('SELECT'),
+    )!
+    expect(String(select[0])).toContain("phase = 'review'")
+    expect(String(select[0])).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
+    expect(select[1]).toEqual([120])
+
+    // DELETE: mesmo WHERE da seleção.
+    const del = queryMock.mock.calls.find(
+      c => String(c[0]).includes('DELETE FROM motor_active_executions') && String(c[0]).includes("phase = 'review'"),
+    )!
+    expect(String(del[0])).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
+    expect(del[1]).toEqual([120])
+
+    // Porta chamada uma única vez no ciclo, com a MESMA conexão da transação
+    // e o contexto completo dos leases varridos (execution/provider/subtarefa).
+    expect(wakePort).toHaveBeenCalledTimes(1)
+    expect(wakePort.mock.calls[0]![0]).toBe(pool.__conn)
+    expect(wakePort.mock.calls[0]![1]).toEqual([
+      { executionId: 'rev-1', taskId: 11, subtaskId: 101, provider: 'vllm' },
+      { executionId: 'rev-2', taskId: 12, subtaskId: 102, provider: 'vllm' },
+      { executionId: 'rev-3', taskId: 13, subtaskId: null, provider: null },
+    ])
+
+    // DELETE + wake dentro da MESMA transação, selada por commit único.
+    expect(trace).toEqual(['begin', 'review-select', 'review-delete', 'wake', 'commit'])
+    expect(pool.__conn.rollback).not.toHaveBeenCalled()
+    expect(pool.__conn.commit).toHaveBeenCalledTimes(1)
+    expect(pool.__conn.release).toHaveBeenCalledTimes(1)
+  })
+
+  it('sem leases vencidos: ciclo é no-op idempotente (sem DELETE, sem wake, contadores 0 em série)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const queryMock = buildRouter({ reviewRows: [] })
+      const pool = buildPool(queryMock)
+      const wakePort = vi.fn(async () => 1)
+      const sweeper = new ActiveExecutionSweeper(pool, { wakeOnReviewSweep: wakePort as any })
+
+      const first = await sweeper.reconcile()
+      const second = await sweeper.reconcile()
+
+      for (const summary of [first, second]) {
+        expect(summary.reviewLeasesSwept).toBe(0)
+        expect(summary.reviewWakesEmitted).toBe(0)
+      }
+      expect(wakePort).not.toHaveBeenCalled()
+      const reviewDeletes = queryMock.mock.calls.filter(
+        c => String(c[0]).includes('DELETE FROM motor_active_executions') && String(c[0]).includes("phase = 'review'"),
+      )
+      expect(reviewDeletes).toHaveLength(0)
+      expect(warnSpy).not.toHaveBeenCalled()
+    } finally {
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+  })
+
+  it('janela de graça: default 120s; workerLeaseGraceMs propaga; reviewLeaseGraceMs tem precedência (arredondada para segundos)', async () => {
+    const paramsOfReviewDelete = (queryMock: QueryMock) => {
+      const call = queryMock.mock.calls.find(
+        c => String(c[0]).includes('DELETE FROM motor_active_executions') && String(c[0]).includes("phase = 'review'"),
+      )
+      return call?.[1]
+    }
+    const rows = [reviewLease('rev-1', 11, 101, null)]
+
+    let queryMock = buildRouter({ reviewRows: rows })
+    await new ActiveExecutionSweeper(buildPool(queryMock)).reconcile()
+    expect(paramsOfReviewDelete(queryMock)).toEqual([120])
+
+    queryMock = buildRouter({ reviewRows: rows })
+    await new ActiveExecutionSweeper(buildPool(queryMock), { workerLeaseGraceMs: 90_000 }).reconcile()
+    expect(paramsOfReviewDelete(queryMock)).toEqual([90])
+
+    queryMock = buildRouter({ reviewRows: rows })
+    await new ActiveExecutionSweeper(buildPool(queryMock), { workerLeaseGraceMs: 90_000, reviewLeaseGraceMs: 30_500 }).reconcile()
+    expect(paramsOfReviewDelete(queryMock)).toEqual([31])
+  })
+
+  it('lease com heartbeat em dia nunca é alvo: predicate é expiração além da janela, nunca NOW() cru', async () => {
+    const queryMock = buildRouter({ reviewRows: [reviewLease('rev-1', 11, 101, 'vllm')] })
+    const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
+    await sweeper.reconcile()
+    const reviewCalls = queryMock.mock.calls.filter(c => String(c[0]).includes("phase = 'review'"))
+    expect(reviewCalls.length).toBeGreaterThanOrEqual(2)
+    for (const c of reviewCalls) {
+      const sql = String(c[0])
+      expect(sql).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
+      expect(sql).not.toContain('expires_at <= NOW()')
+      expect(sql).not.toMatch(/expires_at < NOW\(\)/)
+    }
+  })
+
+  it('sem porta injetada: DELETE de lease vencido ainda libera capacidade; woken 0', async () => {
+    const queryMock = buildRouter({ reviewRows: [reviewLease('rev-1', 11, 101, null)], reviewDeleted: 1 })
+    const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
+    const summary = await sweeper.reconcile()
+    expect(summary.reviewLeasesSwept).toBe(1)
+    expect(summary.reviewWakesEmitted).toBe(0)
+  })
+
+  it('falha no SELECT de review: console.warn sem derrubar ciclo/timer; contadores parciais preservados; rollback e release', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const options: MockOptions = { monitorDeleted: 5, workerDeleted: 2, failOn: 'review-select' }
+      const queryMock = buildRouter(options)
+      const pool = buildPool(queryMock, options)
+      const wakePort = vi.fn(async () => 1)
+      const sweeper = new ActiveExecutionSweeper(pool, { wakeOnReviewSweep: wakePort as any })
+
+      const summary = await sweeper.reconcile()
+      expect(summary).toMatchObject({ swept: 5, workerLeasesSwept: 2, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
+      expect(wakePort).not.toHaveBeenCalled()
+      expect(pool.__conn.rollback).toHaveBeenCalledTimes(1)
+      expect(pool.__conn.commit).not.toHaveBeenCalled()
+      expect(pool.__conn.release).toHaveBeenCalledTimes(1)
+      expect(String(warnSpy.mock.calls.at(-1)![1])).toContain('ER_LOCK_wait_timeout review')
+
+      // Ciclo seguinte continua vivo após a falha.
+      const recovered = await new ActiveExecutionSweeper(buildPool(buildRouter({ reviewRows: [] }))).reconcile()
+      expect(recovered.reviewLeasesSwept).toBe(0)
+    } finally {
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+  })
+
+  it('falha na porta de wake faz rollback da transação inteira (DELETE não é reportado como varrido)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const options: MockOptions = { reviewRows: [reviewLease('rev-1', 11, 101, 'vllm')] }
+      const queryMock = buildRouter(options)
+      const pool = buildPool(queryMock, options)
+      const sweeper = new ActiveExecutionSweeper(pool, {
+        wakeOnReviewSweep: vi.fn(() => Promise.reject(new Error('outbox down'))) as any,
+      })
+
+      const summary = await sweeper.reconcile()
+      expect(summary.reviewLeasesSwept).toBe(0)
+      expect(summary.reviewWakesEmitted).toBe(0)
+      expect(pool.__conn.rollback).toHaveBeenCalledTimes(1)
+      expect(pool.__conn.commit).not.toHaveBeenCalled()
+      expect(String(warnSpy.mock.calls.at(-1)![1])).toContain('outbox down')
+    } finally {
+      warnSpy.mockRestore()
+      logSpy.mockRestore()
+    }
+  })
+
+  it('log estruturado do ciclo inclui reviewLeasesSwept e contagem de woken', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const queryMock = buildRouter({ reviewRows: [reviewLease('rev-1', 11, 101, 'vllm'), reviewLease('rev-2', 12, 102, null)] })
+      const sweeper = new ActiveExecutionSweeper(buildPool(queryMock), { wakeOnReviewSweep: vi.fn(async () => 1) as any })
+      await sweeper.reconcile()
+      const line = logSpy.mock.calls.map(c => String(c[0])).find(l => l.includes('active_execution_sweep'))
+      expect(line).toBeDefined()
+      expect(JSON.parse(line!)).toMatchObject({ reviewLeasesSwept: 2, reviewWakesEmitted: 1 })
+    } finally {
+      logSpy.mockRestore()
+    }
+  })
+
+  it('strings SQL das fases existentes permanecem intactas; review usa constante separada', async () => {
+    const queryMock = buildRouter({
+      monitorDeleted: 1,
+      workerDeleted: 1,
+      reviewRows: [reviewLease('rev-1', 11, 101, null)],
+    })
+    const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
+    await sweeper.reconcile()
+
+    const deletes = deleteCalls(queryMock)
+    const monitorDelete = deletes.find(s => s.includes("'monitor'"))!
+    const workerDelete = deletes.find(s => s.includes("'analysis'"))!
+    const reviewDelete = deletes.find(s => s.includes("'review'"))!
+    expect(monitorDelete).toContain("phase IN ('monitor', 'postdeploy_monitor')")
+    expect(monitorDelete).toContain('expires_at <= NOW()')
+    expect(monitorDelete).not.toContain("'review'")
+    expect(workerDelete).toContain("phase IN ('analysis', 'development')")
+    expect(workerDelete).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
+    expect(workerDelete).not.toContain("'review'")
+    expect(reviewDelete).toContain("phase = 'review'")
+    expect(reviewDelete).not.toContain("'analysis'")
+    expect(reviewDelete).not.toContain("'monitor'")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (f) Porta do sweeper no repositório DEV: wakeCapacityAfterReviewLeaseSweep
+//     reutiliza a primitiva canônica (wakeCapacityWaiters) — dedup contra
+//     comando pendente no outbox, raiz de correlação própria por wake
+//     (incidente 1070) e limpeza canônica dos flags capacity_wait.
+// ---------------------------------------------------------------------------
+
+describe('MySqlDevelopmentExecutionRepository — porta de wake do sweeper (review)', () => {
+  function buildWakeConnection(waiters: Array<{ tarefa_id: number; task_id: string }>) {
+    const queries: Array<{ sql: string; params: unknown[] }> = []
+    const connection = {
+      release: vi.fn(),
+      beginTransaction: vi.fn(async () => {}),
+      commit: vi.fn(async () => {}),
+      rollback: vi.fn(async () => {}),
+      query: vi.fn(async (sql: string, params: unknown[] = []) => {
+        queries.push({ sql, params })
+        if (sql.includes('UPDATE task_runtime_facts')) return [{ affectedRows: 1 }]
+        if (sql.includes('DELETE FROM motor_active_executions')) return [{ affectedRows: 1 }]
+        if (sql.includes('FROM motor_execution_wait_queue q') && sql.includes('LIMIT 25')) return [waiters]
+        if (sql.includes('INSERT INTO motor_outbox')) return [{ affectedRows: 1 }]
+        if (sql.includes('UPDATE motor_execution_wait_queue')) return [{ affectedRows: 1 }]
+        return [[]]
+      }),
+    }
+    return { connection: connection as any, queries }
+  }
+
+  it('limpa flags capacity_wait por tarefa única, acorda cada waiter uma vez, com raiz própria e dedup por outbox', async () => {
+    const { connection, queries } = buildWakeConnection([
+      { tarefa_id: 21, task_id: 'ext-21' },
+      { tarefa_id: 22, task_id: '22' },
+    ])
+    const repository = new MySqlDevelopmentExecutionRepository({} as any)
+
+    const woken = await repository.wakeCapacityAfterReviewLeaseSweep(connection, [
+      { taskId: 11 },
+      { taskId: 11 },
+      { taskId: 12 },
+    ])
+
+    expect(woken).toBe(2)
+
+    // UPDATE canônico (shared/capacityWait.ts) exatamente uma vez por tarefa
+    // varrida (ids duplicados deduplicados antes do UPDATE).
+    const clears = queries.filter(q => q.sql.includes('UPDATE task_runtime_facts') && q.sql.includes('capacity_wait_phase = NULL'))
+    expect(clears).toHaveLength(2)
+    expect(clears.map(c => c.params[0])).toEqual([11, 12])
+
+    // Wake deduplicado contra TASK_READY_FOR_PROGRAMMING pendente/em
+    // processamento no outbox (cláusula opt-in da primitiva).
+    const wakeSelect = queries.find(q => q.sql.includes('FROM motor_execution_wait_queue q') && q.sql.includes('LIMIT 25'))!
+    expect(wakeSelect.sql).toContain('SELECT 1 FROM motor_outbox o')
+    expect(wakeSelect.sql).toContain("o.type = 'TASK_READY_FOR_PROGRAMMING'")
+    expect(wakeSelect.sql).toContain('motor_message_processing_state')
+
+    // Uma mensagem por tarefa acordada; raiz de correlação própria (null →
+    // messageId novo por wake — incidente 1070) e causation do sweep.
+    const inserts = queries.filter(q => q.sql.includes('INSERT INTO motor_outbox'))
+    expect(inserts).toHaveLength(2)
+    for (const ins of inserts) {
+      expect(ins.params[1]).toBe('TASK_READY_FOR_PROGRAMMING')
+      expect(ins.params[6] ?? null).toBeNull()
+      expect(String(ins.params[7])).toMatch(/^review-lease-sweep-\d+$/)
+    }
+    expect(String(inserts[0]!.params[0])).not.toBe(String(inserts[1]!.params[0]))
+
+    // wake_count/last_woken_at por tarefa acordada.
+    expect(queries.filter(q => q.sql.includes('UPDATE motor_execution_wait_queue'))).toHaveLength(2)
+  })
+
+  it('caminho de borda existente (releaseDevelopmentLeaseAndWake) mantém a SQL do wake sem a cláusula de dedup', async () => {
+    const { connection, queries } = buildWakeConnection([{ tarefa_id: 31, task_id: 'ext-31' }])
+    const pool = { getConnection: async () => connection } as any
+    const repository = new MySqlDevelopmentExecutionRepository(pool)
+
+    const result = await repository.releaseDevelopmentLeaseAndWake(77)
+    expect(result).toEqual({ deleted: 1, woken: 1 })
+
+    const wakeSelect = queries.find(q => q.sql.includes('FROM motor_execution_wait_queue q') && q.sql.includes('LIMIT 25'))!
+    // Cláusula de dedup é opt-in: o caminho de borda do DEV não ganha o NOT
+    // EXISTS contra motor_outbox/motor_message_processing_state.
+    expect(wakeSelect.sql).not.toContain('SELECT 1 FROM motor_outbox o')
+    expect(wakeSelect.sql).not.toContain('motor_message_processing_state')
+    const insert = queries.find(q => q.sql.includes('INSERT INTO motor_outbox'))!
+    expect(insert!.params[1]).toBe('TASK_READY_FOR_PROGRAMMING')
+    expect(String(insert!.params[7])).toMatch(/^lease-release-77-/)
+  })
+
+  it('start.ts injeta a porta wakeOnReviewSweep apontando para o repositório do caminho DEV', async () => {
+    const start = await readFile(new URL('../src/start.ts', import.meta.url), 'utf8')
+    expect(start).toContain('wakeOnReviewSweep')
+    expect(start).toContain('developmentRepository.wakeCapacityAfterReviewLeaseSweep')
   })
 })

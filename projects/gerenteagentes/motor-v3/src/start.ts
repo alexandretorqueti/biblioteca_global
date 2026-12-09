@@ -969,9 +969,17 @@ async function start() {
     // analysis/development (geridos por heartbeat pelos reconciliadores próprios).
     activeExecutionSweeper = new ActiveExecutionSweeper(pool, {
       intervalMs: Number(process.env.MOTOR_ACTIVE_EXECUTION_SWEEP_INTERVAL_MS || 300000),
+      // Task-p2-1235/1991: leases 'review' vencidos (gate de capacidade de
+      // revisão) são varridos com a mesma janela de graça dos leases de worker
+      // e liberam capacidade na MESMA transação do wake. A porta aponta para a
+      // primitiva canônica já usada pelo caminho DEV (wakeCapacityWaiters via
+      // repositório de desenvolvimento) — sem segundo emissor e sem novos envs
+      // obrigatórios.
+      wakeOnReviewSweep: (connection, swept) =>
+        developmentRepository.wakeCapacityAfterReviewLeaseSweep(connection, swept),
     })
     const bootSweep = await activeExecutionSweeper.reconcile()
-    console.log(`[Motor v3] Sweep no boot de execuções expiradas (monitor/postdeploy_monitor): removidas=${bootSweep.swept} restantes=${bootSweep.remainingExpired}`)
+    console.log(`[Motor v3] Sweep no boot de execuções expiradas (monitor/postdeploy_monitor): removidas=${bootSweep.swept} restantes=${bootSweep.remainingExpired} reviewRemovidos=${bootSweep.reviewLeasesSwept} woken=${bootSweep.reviewWakesEmitted}`)
     activeExecutionSweeper.start()
     // Reconciliação única no boot: reenfileira tarefas/subtarefas pendentes
     // que não têm mensagem equivalente na fila (incidente 828).

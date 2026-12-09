@@ -45,6 +45,15 @@ interface CooldownWaitRow extends RowDataPacket {
 
 type LimitWaitReasonCode = 'provider_limit' | 'global_limit' | 'project_limit'
 
+/**
+ * Motivo de espera da revisão (task-p2-1235/1992). O valor é o MESMO de
+ * `REVIEW_CAPACITY_WAIT_REASON` em `src/review/SubtaskReviewRunner.ts` — o
+ * reconciler não importa o módulo do runner (peso de carga/ciclo); o contrato
+ * é fixado por teste. Em MySQL a coluna `capacity_wait_phase` é ENUM e só
+ * aceita `'review'` a partir da migration 0125.
+ */
+const REVIEW_CAPACITY_WAIT_REASON_CODE = 'review_capacity_wait'
+
 interface LimitWaitRow extends RowDataPacket {
   tarefa_id: number
   projeto_id: number | null
@@ -119,6 +128,14 @@ export interface OrphanCleanupSummary {
  *    ocupava a capacidade morre sem emitir evento (incidente de 2026-12-04),
  *    os waiters entram em starvation e o motor para a noite inteira. O wake é
  *    level-triggered: enquanto houver vaga e comando ausente, reemite.
+ *
+ * 6. **Espera por capacidade da REVISÃO (task-p2-1235/1992)** — rounds que
+ *    estouram o teto de espera revisora (`review_capacity_wait`) eram
+ *    fail-open visíveis apenas em `motor_subtask_reviews.warnings`. O
+ *    fail-open agora também grava o waiter no domínio `capacity_wait_*` da
+ *    tarefa dona (phase `'review'`), e `resumeCapacityLimitWaits` reavalia
+ *    esses waiters no mesmo ciclo — ver `resumeReviewCapacityWaits` para a
+ *    auditoria completa das superfícies de espera revisora.
  */
 export class OrphanCapacityQueueReconciler {
   private readonly intervalMs: number
@@ -483,6 +500,112 @@ export class OrphanCapacityQueueReconciler {
         console.error(`[Motor v3] Falha ao reavaliar espera por limite da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
       }
     }
+    // Esperas de REVISÃO (task-p2-1235/1992): waiters sem linha no wait-queue,
+    // selecionados direto dos facts da tarefa. Entram nos mesmos contadores —
+    // `limitWaitsResumed`/`limitWaitAlertsEmitted` passam a incluir wake de
+    // round revisor reavaliado level-triggered.
+    const reviewResult = await this.resumeReviewCapacityWaits()
+    result.resumed += reviewResult.resumed
+    result.alerts += reviewResult.alerts
+    return result
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3c. Espera de capacidade da REVISÃO — retomada level-triggered
+  //     (task-p2-1235/1992)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Auditoria das superfícies persistidas de espera de revisão (onde a espera
+   * revisora vive, e o que cada uma diz antes desta subtarefa):
+   *
+   * 1. `task_runtime_facts.capacity_wait_*` — `capacity_wait_phase` era ENUM
+   *    `('analysis','development')` e nenhum escrevedor usava `'review'`; o
+   *    motivo `review_capacity_wait` não existia aqui. DESDE ESTA SUBTAREFA o
+   *    fail-open do round grava phase `'review'` + reason
+   *    `'review_capacity_wait'` (`SubtaskReviewRunner.persistRound`, espelho
+   *    de `recordCapacityWait` do claim) — migration 0125 amplia o ENUM. É a
+   *    superfície-canônica de seleção deste método.
+   * 2. `motor_execution_wait_queue` — só recebe linha quando um CLAIM/avanço
+   *    para a tarefa por falta de cota (dev/analysis). A espera revisora é
+   *    in-process (`SubtaskReviewRunner.acquireReviewCapacity`, com teto) e
+   *    NUNCA criou entrada aqui — por isso a seleção abaixo parte dos facts
+   *    da tarefa, sem exigir linha de fila (um eventual wake re-parkado pelo
+   *    claim passará a ter fila normalmente).
+   * 3. `motor_subtask_reviews.warnings` / veredito `'unavailable'` — evidência
+   *    por round desde task-p2-1234/1981 (`pushRunnerWarning` + auditoria do
+   *    wiring). Persistente e consultável, mas não marca a TAREFA como
+   *    waiters: só dice que aquela rodada falhou aberta.
+   * 4. `motor_active_executions` phase `'review'` — o lease da sessão revisora
+   *    em si (domínio de capacidade, não de espera). Já é contado por
+   *    `providerCapacityDecision` via `review_count` (0124) e varrido pelo
+   *    `ActiveExecutionSweeper` (subtarefa 1 / task-p2-1235-1991).
+   * 5. `OrphanWorkWakeReconciler.WORKER_LEASE_PHASES` — NÃO inclui `'review'`
+   *    por domínio: o reconciler trata sessões de TRABALHO órfãs (dev/analise
+   *    monitor), não rodadas revisoras. Auditado nesta subtarefa, sem mudança
+   *    — a retomada de revisão vive aqui, no reconciler de capacidade.
+   *
+   * Com o waiter visível em (1), este passo reavalia contra o MESMO domínio
+   * que conta leases `'review'` (critério (a): nenhuma contagem paralela) e
+   * reemite o wake canônico (`TASK_READY_FOR_PROGRAMMING`, deduplicado contra
+   * o outbox) com damping ~2min (`capacity_wait_retry_at`, padrão existente)
+   * e alerta durável único após 30min (`capacity_wait_alert_at`). D2
+   * preservado: o wake apenas reacorda o fluxo — nenhuma transição nova
+   * tranca a subtarefa em espera indefinida.
+   */
+  private async resumeReviewCapacityWaits(): Promise<{ resumed: number; alerts: number }> {
+    const result = { resumed: 0, alerts: 0 }
+    let rows: LimitWaitRow[]
+    try {
+      const [rawRows] = await this.pool.query<LimitWaitRow[]>(`
+        SELECT t.id AS tarefa_id, t.projeto_id, NULL AS requested_at, 'waiting' AS status,
+               COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) AS task_external_id,
+               f.capacity_wait_since AS wait_since,
+               f.capacity_wait_retry_at AS retry_at,
+               f.capacity_wait_alert_at AS alert_at,
+               f.capacity_wait_phase AS wait_phase,
+               f.capacity_wait_provider AS wait_provider,
+               f.capacity_wait_reason_code AS reason_code
+          FROM task_runtime_facts f
+          INNER JOIN tarefas t ON t.id = f.tarefa_id
+         WHERE f.capacity_wait_phase = 'review'
+           AND f.capacity_wait_reason_code = '${REVIEW_CAPACITY_WAIT_REASON_CODE}'
+           AND f.terminal_status IS NULL
+           AND t.paused_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL)
+           AND (f.capacity_wait_retry_at IS NULL OR f.capacity_wait_retry_at <= NOW())
+         ORDER BY f.capacity_wait_since ASC, t.id ASC
+         LIMIT 100
+      `)
+      // Fakes/adaptadores podem devolver objeto em vez de tuple; lista não
+      // iterável nunca derruba o ciclo (padrão defensivo dos passos de fila).
+      rows = Array.isArray(rawRows) ? rawRows : []
+    } catch (error) {
+      console.error('[Motor v3] Falha ao listar esperas de capacidade da revisão:', this.errorMessage(error))
+      return result
+    }
+    for (const row of rows) {
+      try {
+        if (await this.hasCapacityForWait(row)) {
+          if (await this.requeueCapacityWait(row, REVIEW_CAPACITY_WAIT_REASON_CODE, 'review_capacity_resumed')) {
+            result.resumed++
+            // Damping no padrão existente: reavaliação seguinte só após a
+            // janela; um novo fail-open sobrescreve retry_at (relógio/since
+            // sobrevivem pelo guarda de reason igual no persistRound).
+            await this.pool.query(
+              `UPDATE task_runtime_facts
+                  SET capacity_wait_retry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE), updated_at = NOW()
+                WHERE tarefa_id = ?`,
+              [row.tarefa_id],
+            )
+          }
+          continue
+        }
+        if (await this.maybeAlertProlongedLimitWait(row)) result.alerts++
+      } catch (error) {
+        console.error(`[Motor v3] Falha ao reavaliar espera de capacidade da revisão da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
+      }
+    }
     return result
   }
 
@@ -494,7 +617,14 @@ export class OrphanCapacityQueueReconciler {
    * espera (deduplicado); um falso-negativo é corrigido no próximo ciclo.
    */
   private async hasCapacityForWait(row: LimitWaitRow): Promise<boolean> {
-    const isAnalysis = String(row.wait_phase ?? 'development') === 'analysis'
+    const waitPhase = String(row.wait_phase ?? 'development')
+    // task-p2-1235/1992: waiters de revisão reavaliam contra o MESMO domínio
+    // que conta leases 'review' — `providerCapacityDecision` já soma
+    // `review_count` ao total do provider (migration 0124/task-p2-1234), então
+    // não há contagem paralela aqui; apenas espelha a fase na decisão e usa a
+    // cadeia correta (revisão pertence à cadeia ANALYST do projeto — D4).
+    const isReview = waitPhase === 'review'
+    const isAnalysis = waitPhase === 'analysis'
     if (row.reason_code === 'global_limit' || row.reason_code === 'project_limit') {
       const [limitRows] = await this.pool.query<Array<RowDataPacket & { chave: string; limite: number | string }>>(
         `SELECT chave, CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite
@@ -537,7 +667,7 @@ export class OrphanCapacityQueueReconciler {
         `SELECT model, provider FROM project_model_selection
           WHERE project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
             AND tipo = ? AND enabled = 1 ORDER BY ordem ASC`,
-        [row.projeto_id, isAnalysis ? 'ANALYST' : 'DEV'],
+        [row.projeto_id, isReview || isAnalysis ? 'ANALYST' : 'DEV'],
       )
       const providers = new Set<string>()
       for (const modelRow of modelRows) {
@@ -552,7 +682,9 @@ export class OrphanCapacityQueueReconciler {
       const connection = await this.pool.getConnection()
       try {
         for (const candidate of providers) {
-          const decision = await providerCapacityDecision(connection, candidate, isAnalysis ? 'analysis' : 'development')
+          const decision = await providerCapacityDecision(
+            connection, candidate, isReview ? 'review' : isAnalysis ? 'analysis' : 'development',
+          )
           if (decision.available) return true
         }
         return false
@@ -575,7 +707,7 @@ export class OrphanCapacityQueueReconciler {
       `UPDATE task_runtime_facts
           SET capacity_wait_alert_at = NOW(), updated_at = NOW()
         WHERE tarefa_id = ?
-          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit')
+          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait')
           AND capacity_wait_alert_at IS NULL`,
       [row.tarefa_id],
     )
@@ -654,7 +786,7 @@ export class OrphanCapacityQueueReconciler {
 
   private async requeueCapacityWait(
     row: CooldownWaitRow | LimitWaitRow,
-    reasonCode: 'model_cooldown' | 'deploy_drain' | LimitWaitReasonCode,
+    reasonCode: 'model_cooldown' | 'deploy_drain' | LimitWaitReasonCode | 'review_capacity_wait',
     event: string,
   ): Promise<boolean> {
     const connection = await this.pool.getConnection()
