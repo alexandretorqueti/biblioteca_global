@@ -111,12 +111,14 @@ describe('GitWorktreePreparer — linhagem feat da funcionalidade (GF6)', () => 
     await commitFile(featWt, 'irma-1.txt', 'trabalho da tarefa irmã\n', 'feat: irmã 1')
     await git(['push', '--quiet', 'origin', 'feat/revisao'], env.repo)
 
-    // Primeira preparação: a integração ainda não existe → a criação parte da feat.
+    // Primeira preparação: a integração ainda não existe → a criação parte da
+    // feat e o sync NÃO é mais pulado (correção task-p2-1245: integração
+    // criada antes do sync → up_to_date, nunca skipped/integration_unavailable).
     const integration = await env.preparer.prepareIntegration({ ...linked('task-gf6-1', 11), repoPath: env.repo })
     expect(integration.integrationBranch).toBe('motor-v3-work/integration-task-gf6-1')
     expect(integration.lineageRef).toBe('feat/revisao')
-    expect(integration.lineage?.status).toBe('skipped')
-    expect(integration.lineage?.reason).toBe('integration_unavailable')
+    expect(integration.lineage?.status).toBe('up_to_date')
+    expect(integration.lineage?.reason).toBeUndefined()
     expect(integration.lineage?.baseRef).toBe('origin/feat/revisao')
 
     const subtask = await env.preparer.prepare({
@@ -165,9 +167,12 @@ describe('GitWorktreePreparer — linhagem feat da funcionalidade (GF6)', () => 
     const featWt = await createFeatureBranch(env, 'local')
     await commitFile(featWt, 'irma-a.txt', 'irmã A local\n', 'feat: irmã A')
 
-    // Cria a integração a partir da feat local (fetch é best-effort).
+    // Cria a integração a partir da feat local (fetch é best-effort). Sem
+    // origin o sync não é mais pulado: integração existe antes do sync →
+    // up_to_date na feat local (correção task-p2-1245).
     const first = await env.preparer.prepareIntegration({ ...linked('task-gf6-3', 31, 'local'), repoPath: env.repo })
-    expect(first.lineage).toEqual({ status: 'skipped', reason: 'integration_unavailable', baseRef: 'feat/local' })
+    expect(first.lineage).toMatchObject({ status: 'up_to_date', baseRef: 'feat/local' })
+    expect(first.lineage?.reason).toBeUndefined()
     expect(first.lineageRef).toBe('feat/local')
 
     // Irmã integra trabalho na feat local após a criação da integração.
@@ -184,8 +189,10 @@ describe('GitWorktreePreparer — linhagem feat da funcionalidade (GF6)', () => 
     const env = await createEnv({ withOrigin: false })
     const featWt = await createFeatureBranch(env, 'local')
 
+    // Integração criada antes do sync (correção task-p2-1245): primeiro boot
+    // não é mais pulado — nasce up_to_date na feat local.
     const first = await env.preparer.prepareIntegration({ ...linked('task-gf6-4', 41, 'local'), repoPath: env.repo })
-    expect(first.lineage?.status).toBe('skipped')
+    expect(first.lineage?.status).toBe('up_to_date')
 
     // Divergência real: feat e integração alteram a mesma linha do mesmo arquivo.
     await commitFile(featWt, 'shared.txt', 'FROM FEAT\n', 'feat: conflito planejado')

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { SubtaskExecutionContext } from './DevelopmentExecutionRepository.js'
-import type { GitWorktreePreparer } from './GitWorktreePreparer.js'
+import { IntegrationBaseSyncConflictError, type GitWorktreePreparer } from './GitWorktreePreparer.js'
 import { GitOperationStateDetector } from './GitOperationStateDetector.js'
 import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import { assertAddedMigrationsHaveJournalEntries } from '../migrations/MigrationJournalIntegrity.js'
@@ -56,6 +56,17 @@ export class GitVerificationIntegrator {
           lineageFallbackBase: context.baseBranch,
         }
       : context)
+    // B3692 / task-p2-1245 (subtarefa 2): antes de qualquer avaliação de replay,
+    // a integração precisa conter a base promovida. Quando a semente ficou atrás
+    // de origin/<base> (re-preparo sobre ref obsoleto, ou base promovida depois
+    // do boot), o replay linear reescreve linhagem já promovida contra a
+    // integração velha — conflito artificial em migrations/meta/_journal.json
+    // (família 3678/3680/3689-3692). O pré-merge traz origin/<base> para a
+    // integração; conflito não é engolido nem re-tentado às cegas: o merge é
+    // abortado e vira {@link IntegrationBaseSyncConflictError} (bloqueio
+    // acionável para o monitor). Ref ausente ou já contida = no-op exato
+    // (comportamento histórico preservado).
+    await this.syncIntegrationWithPromotedBase(integration.path, integration.branch, context)
     const alreadyIntegrated = await execFileAsync('git', ['merge-base', '--is-ancestor', commit.trim(), 'HEAD'], { cwd: integration.path })
       .then(() => true, () => false)
     // O cherry-pick cria um novo SHA, portanto o commit original do worktree
@@ -198,6 +209,38 @@ export class GitVerificationIntegrator {
     // que os pendentes reportados são só linhagem promovida: nada a replay.
     if (promotedBaseRef && !replay.length) return []
     return replay.length ? replay : [tipCommit]
+  }
+
+  /**
+   * Funde `refs/remotes/origin/<baseBranch>` na branch de integração quando o
+   * ref existe e não é ancestral do HEAD da integração. Sem ref resolvível ou
+   * com a base já contida, não faz nada (comportamento histórico intacto).
+   * Falha/conflito do merge: `git merge --abort` best-effort e
+   * {@link IntegrationBaseSyncConflictError} — bloqueio acionável, nunca retry
+   * cego que queima tentativas da subtarefa.
+   */
+  private async syncIntegrationWithPromotedBase(
+    integrationPath: string,
+    integrationBranch: string,
+    context: SubtaskExecutionContext,
+  ): Promise<void> {
+    const promotedBase = await this.resolvePromotedBaseRef(integrationPath, context.baseBranch)
+    if (!promotedBase) return
+    const containsBase = await execFileAsync('git', ['merge-base', '--is-ancestor', promotedBase, 'HEAD'], { cwd: integrationPath })
+      .then(() => true, () => false)
+    if (containsBase) return
+    await this.operationState.recover(integrationPath)
+    try {
+      // Hooks do repositório não participam de merge técnico do Motor (mesma
+      // política do commit de entrega e da absorção de merge-tip).
+      await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'merge', '--no-edit', promotedBase], { cwd: integrationPath })
+    } catch (error) {
+      await execFileAsync('git', ['merge', '--abort'], { cwd: integrationPath }).catch(() => undefined)
+      const detail = `${error instanceof Error ? error.message : String(error)} ${(error as { stderr?: string }).stderr ?? ''}`
+      throw new IntegrationBaseSyncConflictError(
+        context.taskId, integrationBranch, `origin/${context.baseBranch}`, detail.slice(0, 2_000),
+      )
+    }
   }
 
   /**

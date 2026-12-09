@@ -38,6 +38,7 @@
 | M3 | Merge/Conflito | Snapshot Drizzle `prevId` colide entre linhagens paralelas | MÉDIA | 🟡 WORKAROUND (regenerar snapshot) |
 | M4 | Merge/Conflito | Linhagem obsoleta: worktree reusado com `baseCommit=HEAD` sem sincronizar base | ALTA | ✅ FIXED `21b4ed00` (2026-11-18) |
 | M5 | Merge/Conflito | `IntegrationBaseSyncConflictError` no preflight → bloqueio acionável (merge/renumber é trabalho do Monitor) | MÉDIA | 🟢 TRATADO (bloqueio acionável; verificar fluxo Monitor) |
+| **M6** | Merge/Conflito | Semente obsoleta de worktree/integração (ref local atrás de `origin/<base>`) → replay de linhagem já promovida → conflito artificial em `_journal.json` (classe 3678/3680/3689-3692) | **ALTA** | ✅ FIXED (task-p2-1245; `b04a298a`→`243445b1`, merge na base via promote da tarefa) |
 | **C1** | Fila/Claim | `MessageProcessingClaimReconciler` 300s sem heartbeat → consumidor duplicado → takeover de sessão | **CRÍTICA** | ✅ FIXED `39226f3a` (2026-11-19) |
 | C2 | Fila/Claim | Correlação reusada entre gerações → colisão unique em `motor_outbox` → DLQ, subtarefa presa | ALTA | 🔴 ABERTO |
 | C3 | Fila/Claim | Restart com sessão DEV viva → boot-recovery roda `npm install` no MESMO worktree (corrida) | MÉDIA | 🔴 ABERTO (risco latente) |
@@ -257,6 +258,72 @@ em vez de queimar tentativas de DEV até `worker_exhausted`.
 **Ação.** Verificar se o fluxo do Monitor (`PromotionConflictOrchestrator` /
 `PROMOTION-CONFLICT-ANALYSIS.md`) resolve esses bloqueios de ponta a ponta sem
 intervenção manual; integrar com M2/M3 (renumber determinístico).
+
+---
+
+### M6 — Semente obsoleta de worktree/integração (ref local atrás de origin/<base>) ✅ FIXED (task-p2-1245)
+
+**Sintoma.** 6ª recorrência da classe 3678/3680/3689-3692 (caso prova: task
+1241/subtarefa 1997/bloqueio 3692, 2026-12-09): a branch de funcionalidade
+existe como ref LOCAL atrás do ponteiro real da base; o preparador semeava
+worktree E integração por esse ref obsoleto, o `sync_task_lineage` era pulado
+no boot (`integration_unavailable` — ordem de operações) e o integrador fazia
+replay linear de ~20 commits de linhagem já contidos na base → conflito
+artificial em `migrations/meta/_journal.json` e arquivos já promovidos,
+queimando tentativas de subtarefas que entregaram corretamente.
+
+**Causa raiz.** Nenhum ponto do fluxo garantia que a semente (worktree ou
+branch de integração) contivesse o tip de `origin/<base>`: o ref local obsoleto
+era aceito como verdade, a integração era pré-criada DEPOIS do sync de linhagem
+(que por isso pulava `integration_unavailable` no boot de tarefa nova) e o
+replay do integrador partia da premissa de que a integração já continha a base
+— premissa que só valia quando o boot ocorria com a integração existente.
+Resultado: três portas independentes produzindo o mesmo efeito (semente velha +
+sync pulado + replay linear), a classe da 6ª recorrência.
+
+**Correção (FIXED).** Task-p2-1245/subtarefa 1 (motor-v3):
+- `GitWorktreePreparer.ensureSeedCurrentWithOriginBase` — antes de semear
+  worktree/integração, fetch + verificação contra `origin/<base>`: seed
+  inexistente nasce do tip real quando o ref local está atrás
+  (`stale_seed_ref` logado); sem origin resolvível → degradação explícita ao
+  comportamento histórico com reasonCode logado (`origin_unresolved`);
+- ordem invertida em `prepare`/`prepareIntegration`: a branch de integração é
+  pré-criada ANTES do sync de linhagem → primeiro boot de tarefa nova nunca
+  retorna `skipped/integration_unavailable`;
+- `syncIntegrationBranch` recria o worktree de integração perdido (branch
+  existe) em vez de pular o merge da base;
+- `StaleIntegrationSeedError` (wait_code `stale_integration_seed`) →
+  bloqueio acionável de preflight no `SubtaskExecutionConsumer`, sem queimar
+  tentativas do dev;
+- regressões: `test/git-worktree-stale-seed.test.ts` (cenário (a) com repo
+  git real) + `git-worktree-feature-lineage.test.ts` atualizado
+  (`integration_unavailable` no primeiro boot é agora o bug, não o esperado);
+- `ensureFeatureLineageRef` (GF6) também passou por gate de semente: ref local
+  da feat atrás de `origin/<feat>` é avançado via `git branch -f` quando seguro;
+  checkout compartilhado atrás ou feat com checkout em worktree sem caminho de
+  ff → `StaleIntegrationSeedError` (nunca semear de ref obsoleto).
+
+**Correção (FIXED).** Task-p2-1245/subtarefa 2 (motor-v3) — integrador:
+- `GitVerificationIntegrator.syncIntegrationWithPromotedBase` — antes de
+  qualquer avaliação de replay, funde `refs/remotes/origin/<baseBranch>` na
+  integração quando o ref existe e não é ancestral do HEAD; ref ausente ou
+  base já contida = no-op exato (comportamento histórico preservado);
+- conflito do pré-merge: `git merge --abort` + `IntegrationBaseSyncConflictError`
+  → bloqueio acionável para o Monitor, nunca retry cego que queima tentativas;
+- o gate `git cherry` do fix `57f69716` permanece e passa a operar sobre
+  integração que contém a base: commits de linhagem já promovidos jamais entram
+  no replay mesmo quando a semente nasceu atrás;
+- regressão (b): cenário `57f69716` (linhagem já mesclada) sem regressão +
+  cenário "semente atrás da base" aprovado em `git-verification-integrator.test.ts`.
+
+**Evidência.** memory/2026-12-09.md (bloco 3692); HEARTBEAT.md. Reparo manual
+do caso prova (2026-12-09): `git reset --hard b4dffb4b` na branch de
+integração (lossless — blobs das migrations 1207/1208 verificados) +
+external-resolution do bloqueio 3692 → subtarefa 1997 `verified` (`1c0c3bed`).
+Commits da correção em `motor-v3-work/integration-task-p2-1245`:
+`b04a298a` (subtarefa 1) → `243445b1` (subtarefa 2); SHA do merge na
+`base-desenvolvimento` registrado no Histórico de atualizações quando o promote
+da task-p2-1245 concluir.
 
 ---
 
@@ -503,3 +570,10 @@ que interrompa/suspenda worker ativo com segurança (checkpoint).
   `MOTOR_MESSAGE_CLAIM_HEARTBEAT_SECONDS`, suíte motor-v3 1190/1190) e E1 (HTTP
   400 `model_not_found`; report no chat task 1096 id 1277; ação = trocar modelo
   da cadeia ou conta OpenAI). Ambos os incidentes-irmãos (3500 e 3501) encerrados.
+- **2026-12-09** — M6 documentada e FIXED (task-p2-1245): semente obsoleta de
+  worktree/integração com replay sem fundir `origin/<base>` (6ª recorrência da
+  família — caso prova bloqueio 3692 / task 1241 / subtarefa 1997; reparo manual
+  `b4dffb4b` + external-resolution). Correções `b04a298a` (preparer:
+  seed verificado contra origin, integração pré-criada antes do sync,
+  `stale_integration_seed`) e `243445b1` (integrador: pré-merge da base
+  promovida antes do replay).
