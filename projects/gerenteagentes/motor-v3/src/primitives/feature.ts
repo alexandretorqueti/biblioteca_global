@@ -259,9 +259,13 @@ async function runFeatureSyncFixTask(
   const externalId = externalIdTarefaCorrecaoSync(funcionalidadeId, baseSha)
   // `tarefas` NÃO tem coluna `status` física — status é derivado
   // (DerivedTaskStatusResolver); tarefa nova sem subtarefas/facts ⇒ 'planned'.
+  // intake automático da autofix (syncfix-): nasce NÃO pausada (paused_at NULL)
+  // e auto_start=1. O TASK_RESUME_REQUESTED publicado junto é o disparo canônico
+  // da análise; nascendo pausada, o coordenador rejeitava o resume (task_paused)
+  // e a tarefa de correção morria em silêncio (incidente 1247, 2026-12-09).
   const insertResult = await pool.query(
-    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
-     SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
+    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,auto_start,paused_at,created_at,updated_at)
+     SELECT ?,?,?,?, 'desenvolvimento',?,1,NULL,NOW(),NOW()
        WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
     [externalId, projetoId, briefing.titulo, briefing.descricao, funcionalidadeId, externalId],
   )
@@ -418,9 +422,13 @@ async function runFeatureDeployFixTask(
 
   // (6) INSERT idempotente por external_id — mesma forma SQL da GF12.
   // Sem coluna `status` (inexistente em `tarefas`; status é derivado).
+  // intake automático da autofix (deployfix-): nasce NÃO pausada (paused_at NULL)
+  // e auto_start=1 — o TASK_RESUME_REQUESTED publicado junto é o disparo canônico
+  // da análise; nascendo pausada, o resume era rejeitado (task_paused) e a tarefa
+  // de correção morria em silêncio (incidente 1247, 2026-12-09).
   const insertResult = await pool.query(
-    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
-     SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
+    `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,auto_start,paused_at,created_at,updated_at)
+     SELECT ?,?,?,?, 'desenvolvimento',?,1,NULL,NOW(),NOW()
        WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
     [externalId, projetoId, briefing.titulo, briefing.descricao, funcionalidadeId, externalId],
   )
@@ -594,9 +602,13 @@ export function createFeaturePrimitives(deps: FeaturePrimitiveDeps = {}) {
 
         // INSERT idempotente por external_id — SQL canônico da GF12.
         // Sem coluna `status` (inexistente em `tarefas`; status é derivado).
+        // intake automático da autofix (deployfix-): nasce NÃO pausada
+        // (paused_at NULL) e auto_start=1; nascendo pausada, o resume publicado
+        // junto era rejeitado (task_paused) e a correção morria em silêncio
+        // (incidente 1247, 2026-12-09).
         const insertResult = await pool.query(
-          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
-           SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
+          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,auto_start,paused_at,created_at,updated_at)
+           SELECT ?,?,?,?, 'desenvolvimento',?,1,NULL,NOW(),NOW()
              WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
           [externalId, projetoId, briefing.titulo, briefing.descricao, funcionalidadeId, externalId],
         )

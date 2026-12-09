@@ -6,6 +6,7 @@ import { dirname } from 'node:path'
 import { promisify } from 'node:util'
 import type { Pool } from 'mysql2/promise'
 import { CommandPolicyResolver, type CommandPolicyRepository, type OperationLogger, type OperationOutcome, type OperationPhase } from '../commands/index.js'
+import { buildBlockMergeConflictDiagnostico } from './block-failure.js'
 import { GitWorktreePreparer, mapHostRepoPathToContainer, type WorktreeCleanupReport } from '../execution/GitWorktreePreparer.js'
 import type { QueueMessage } from '../queue/index.js'
 import { TestGateOrchestrator } from '../testing/index.js'
@@ -1664,27 +1665,44 @@ export class DeployConsumer {
       //    destacado na base — o merge nunca acontece no checkout principal.
       await this.syncBaseBranchWithOrigin(repo, baseBranch)
       await execFileAsync('git', ['worktree', 'add', '--detach', path, baseBranch], { cwd: repo })
+      // HEAD da base após a sincronização: evidência exata do ponto onde o merge
+      // do bloco aconteceu (persistida no diagnóstico de conflito — subtarefa 2).
+      const baseSha = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })
+        .then(result => result.stdout.trim()).catch(() => '')
 
       // 4. UM merge --no-ff para o bloco inteiro. Conflito nunca é isolamento de
-      //    membro: aborta limpo, emite evento estruturado e falha o lote.
+      //    membro: primeiro tenta a fusão determinística já testada do
+      //    composeBatch (hotspots puramente aditivos, tudo-ou-nada); sem
+      //    resolução determinística completa, aborta limpo, emite evento
+      //    estruturado com feat_sha/base_sha e falha o lote com orientação de
+      //    resolução no diagnóstico (bloqueio canônico com instruções).
       await this.operationState.recover(path)
+      let mergeResolved = true
       try {
         await execFileAsync('git', [
           'merge', '--no-ff', '-m', `motor-v3: deploy do bloco ${branchRef} (batch ${batchId})`, featSha,
         ], { cwd: path, encoding: 'utf8' })
       } catch (mergeError) {
+        mergeResolved = false
         let conflictFiles: string[] = []
         try {
           const { stdout: diffOutput } = await execFileAsync('git', ['diff', '--name-only', '--diff-filter=U'], { cwd: path, encoding: 'utf8' })
           conflictFiles = diffOutput.split('\n').map(file => file.trim()).filter(Boolean)
         } catch { /* best-effort */ }
-        await execFileAsync('git', ['merge', '--abort'], { cwd: path }).catch(() => this.operationState.recover(path))
-        const detail = mergeError instanceof Error ? mergeError.message : String(mergeError)
-        console.error(JSON.stringify({ event: 'block_batch_merge_conflict', batchId, branchRef, featSha, conflictFiles, detail: detail.slice(0, 500) }))
-        for (const member of members) {
-          await this.recordEvent(member.taskId, 'block_batch_merge_conflict', { batchId, branchRef, conflictFiles })
+        if (conflictFiles.length > 0) {
+          mergeResolved = await this.tryDeterministicBlockHotspotMerge(
+            path, conflictFiles, batchId, branchRef, featSha, baseBranch, baseSha, members,
+          )
         }
-        throw new Error(`block_batch_merge_conflict: merge --no-ff ${branchRef} → ${baseBranch} conflita em ${conflictFiles.length} arquivo(s): ${conflictFiles.slice(0, 10).join(', ') || 'indeterminado'}`)
+        if (!mergeResolved) {
+          await execFileAsync('git', ['merge', '--abort'], { cwd: path }).catch(() => this.operationState.recover(path))
+          const detail = mergeError instanceof Error ? mergeError.message : String(mergeError)
+          console.error(JSON.stringify({ event: 'block_batch_merge_conflict', batchId, branchRef, featSha, baseSha, conflictFiles, detail: detail.slice(0, 500) }))
+          for (const member of members) {
+            await this.recordEvent(member.taskId, 'block_batch_merge_conflict', { batchId, branchRef, featSha, baseSha, conflictFiles })
+          }
+          throw new Error(buildBlockMergeConflictDiagnostico({ batchId, branchRef, featSha, baseBranch, baseSha, conflictFiles }))
+        }
       }
 
       const { stdout: merged } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })
@@ -1709,6 +1727,96 @@ export class DeployConsumer {
     } catch (error) {
       await this.removeComposedWorktree(repo, path)
       throw error
+    }
+  }
+
+  /**
+   * GF12/subtarefa-2 — fusão determinística de conflitos do merge ÚNICO do
+   * bloco (`feat/<slug> → base`, `--no-ff`), reaproveitando a MESMA regra
+   * testada do composeBatch: `AdditiveHotspotMerge` só funde inserções não
+   * sobrepostas sobre a base (qualquer edição/deleção de linha torna o
+   * conflito não-aditivo), restrita à lista `deploy_additive_hotspots` e sob o
+   * gate `deterministic_hotspot_merge` — zero configuração nova, zero flag nova.
+   *
+   * Tudo-ou-nada: se qualquer arquivo em conflito não for hotspot puramente
+   * aditivo (ou faltar stage :1 — add/add, modify/delete), nada é resolvido e o
+   * chamador segue o caminho canônico (`merge --abort` + bloqueio explícito com
+   * instruções). É proibido auto-merge que descarte linhas semânticas de outro
+   * membro do bloco — daí a restrição às mesmas primitivas já cobertas por
+   * teste do composeBatch.
+   *
+   * Não lança: qualquer erro devolve false (estado parcial é desfeito pelo
+   * `merge --abort` do chamador, que limpa worktree e índice). Sucesso → o
+   * commit de merge é criado com os dois pais originais (MERGE_HEAD garante
+   * merge commit mesmo se a árvore resolvida coincidir com a da base) e a
+   * auditoria sai em `block_hotspot_merged_deterministic` (log + recordEvent
+   * por membro, best-effort como no hotspot do composeBatch).
+   */
+  private async tryDeterministicBlockHotspotMerge(
+    path: string,
+    conflictFiles: string[],
+    batchId: string,
+    branchRef: string,
+    featSha: string,
+    baseBranch: string,
+    baseSha: string,
+    members: Array<{ taskId: string }>,
+  ): Promise<boolean> {
+    if (typeof this.repository.isDeterministicHotspotMergeEnabled !== 'function'
+      || typeof this.repository.additiveHotspotPaths !== 'function') return false
+    let enabled: boolean
+    let hotspots: string[]
+    try {
+      enabled = await this.repository.isDeterministicHotspotMergeEnabled()
+      if (!enabled) return false
+      hotspots = await this.repository.additiveHotspotPaths()
+    } catch (error) {
+      // Configuração ilegível não pode inventar resolução: segue bloqueio canônico.
+      console.warn('[DeployConsumer] falha ao ler configuração de hotspots no bloco; seguindo com bloqueio:', error instanceof Error ? error.message : String(error))
+      return false
+    }
+    if (hotspots.length === 0) return false
+    const hotspotSet = new Set(hotspots)
+    if (!conflictFiles.every(file => hotspotSet.has(file))) return false
+
+    const mergedFiles: string[] = []
+    try {
+      for (const filePath of conflictFiles) {
+        const showStage = async (stage: number): Promise<string | null> =>
+          execFileAsync('git', ['show', `:${stage}:${filePath}`], { cwd: path, encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 })
+            .then(result => result.stdout)
+            .catch(() => null)
+        const [baseRaw, oursRaw, theirsRaw] = [await showStage(1), await showStage(2), await showStage(3)]
+        // No merge do bloco: ours = base sincronizada, theirs = feat. Stage :1
+        // ausente (add/add, modify/delete) é ambíguo para a primitiva → bloqueio.
+        if (baseRaw === null || oursRaw === null || theirsRaw === null) return false
+        if (detectAdditiveConflict(baseRaw, oursRaw, theirsRaw) !== 'puramente aditivo') return false
+        const merged = mergeAdditive(baseRaw, oursRaw, theirsRaw)
+        if (merged === null) return false
+        await writeFile(`${path}/${filePath}`, merged)
+        await execFileAsync('git', ['add', '--', filePath], { cwd: path })
+        mergedFiles.push(filePath)
+      }
+      await execFileAsync('git', ['-c', 'core.editor=true', 'commit', '-m',
+        `motor-v3: deploy do bloco ${branchRef} (batch ${batchId}) — hotspots aditivos resolvidos deterministicamente`,
+      ], { cwd: path, encoding: 'utf8', env: { ...process.env, GIT_EDITOR: 'true' } })
+      console.log(JSON.stringify({
+        event: 'block_hotspot_merged_deterministic', batchId, branchRef, featSha, baseBranch, baseSha,
+        files: mergedFiles, members: members.map(member => member.taskId),
+      }))
+      for (const member of members) {
+        await this.recordEvent(member.taskId, 'block_hotspot_merged_deterministic', { batchId, branchRef, files: mergedFiles })
+      }
+      return true
+    } catch (error) {
+      // Nunca deixa estado parcial: o chamador executa `merge --abort`, que desfaz
+      // os `git add`/arquivos escritos e devolve o worktree ao estado da base.
+      console.warn(JSON.stringify({
+        event: 'block_hotspot_merge_failed', batchId, branchRef,
+        resolvedBeforeFailure: mergedFiles,
+        detail: error instanceof Error ? error.message : String(error),
+      }))
+      return false
     }
   }
 

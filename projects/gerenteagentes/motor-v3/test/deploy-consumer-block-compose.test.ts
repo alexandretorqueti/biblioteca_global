@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -65,7 +65,7 @@ interface BlockFixture {
  * `origin` é um bare repo real — a feat empurrada lá é a fonte preferida do
  * merge (o compose nunca deve fundir um commit local-only da feat).
  */
-async function buildBlockFixture(options: { conflict?: boolean; advanceLocalFeat?: boolean } = {}): Promise<BlockFixture> {
+async function buildBlockFixture(options: { conflict?: boolean; additiveConflict?: boolean; advanceLocalFeat?: boolean } = {}): Promise<BlockFixture> {
   const origin = await makeTempDir('motor-block-origin-')
   git(['init', '--bare', origin], origin)
   const repo = await makeTempDir('motor-block-repo-')
@@ -108,6 +108,9 @@ async function buildBlockFixture(options: { conflict?: boolean; advanceLocalFeat
   git(['checkout', '-b', 'task-b', mergeBase], repo)
   await write('task-b.ts', 'export const b = 2\n')
   if (options.conflict) await write('shared.ts', "export const value = 'feat-mudou'\n")
+  // Conflito PURAMENTE ADITIVO: feat só INSERE uma linha no EOF (nenhuma linha
+  // da base editada/deletada) — passível da regra determinística testada.
+  if (options.additiveConflict) await write('shared.ts', "export const value = 'original'\nexport const featLine = 2\n")
   git(['add', '-A'], repo)
   git(['commit', '-m', 'tarefa B: código do bloco'], repo)
   const taskBSha = git(['rev-parse', 'HEAD'], repo)
@@ -121,6 +124,9 @@ async function buildBlockFixture(options: { conflict?: boolean; advanceLocalFeat
   git(['checkout', baseBranch], repo)
   await write('base-note.ts', 'export const base = true\n')
   if (options.conflict) await write('shared.ts', "export const value = 'base-mudou'\n")
+  // Base insere OUTRA linha no mesmo âncora (EOF): merge conflita na mesma
+  // posição, mas ambos os lados são puramente aditivos.
+  if (options.additiveConflict) await write('shared.ts', "export const value = 'original'\nexport const baseLine = 1\n")
   git(['add', '-A'], repo)
   git(['commit', '-m', 'base: commit posterior ao merge-base'], repo)
   git(['push', 'origin', baseBranch], repo)
@@ -313,21 +319,37 @@ describe('DeployConsumer.composeBlockBatch — merge único feat→base (git rea
   it('conflito injetado feat×base → merge --abort + block_batch_merge_conflict, sem worktree sujo nem base alterada; membro NUNCA isolado', async () => {
     const fixture = await buildBlockFixture({ conflict: true })
     const console_ = captureConsole()
-    const recorded: Array<{ taskId: string; event: string }> = []
+    const recorded: Array<{ taskId: string; event: string; payload: Record<string, unknown> }> = []
     try {
       const consumer = new DeployConsumer({} as never, {} as never, {} as never,
         undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-        { record: async (taskId: string, event: string) => { recorded.push({ taskId, event }) } } as never)
-      await expect(composeBlockBatch(consumer, fixture)).rejects.toThrow(/block_batch_merge_conflict/)
+        { record: async (taskId: string, event: string, _source: string, payload: Record<string, unknown>) => { recorded.push({ taskId, event, payload }) } } as never)
+      // Subtarefa 2: o diagnóstico carregado na falha traz a EVIDÊNCIA COMPLETA
+      // (branch, feat_sha, base_sha, arquivos, próximo passo) — é esse texto que
+      // vira bloqueio, last_error, descrição da tarefa deployfix e alerta de chat.
+      const failure = await composeBlockBatch(consumer, fixture).then(() => null, (error: Error) => error)
+      expect(failure).not.toBeNull()
+      expect(failure!.message).toMatch(/block_batch_merge_conflict/)
+      expect(failure!.message).toContain(`feat_sha=${fixture.featOriginTip}`)
+      expect(failure!.message).toContain(`base_sha=${fixture.baseHeadBefore}`)
+      expect(failure!.message).toContain('merge_conflito: branch=feat/revisao-analista')
+      expect(failure!.message).toContain('arquivos_em_conflito: shared.ts')
+      expect(failure!.message).toContain('resolucao:')
+      expect(failure!.message.slice(0, 500)).toContain(`feat_sha=${fixture.featOriginTip}`)
 
-      // Evento estruturado com os arquivos em conflito.
-      const conflictEvent = console_.find('block_batch_merge_conflict') as { conflictFiles: string[] }
+      // Evento estruturado com os arquivos em conflito + SHAs (auditoria).
+      const conflictEvent = console_.find('block_batch_merge_conflict') as { conflictFiles: string[]; featSha: string; baseSha: string }
       expect(console_.has('block_batch_merge_conflict')).toBe(true)
       expect(conflictEvent.conflictFiles).toContain('shared.ts')
+      expect(conflictEvent.featSha).toBe(fixture.featOriginTip)
+      expect(conflictEvent.baseSha).toBe(fixture.baseHeadBefore)
 
-      // TODOS os membros recebem o evento (integridade do bloco: nunca isolar).
-      expect(recorded.filter(entry => entry.event === 'block_batch_merge_conflict').map(entry => entry.taskId).sort())
-        .toEqual(['task-101', 'task-102'])
+      // TODOS os membros recebem o evento (integridade do bloco: nunca isolar),
+      // com feat_sha/base_sha também no payload persistido do evento.
+      const conflictEvents = recorded.filter(entry => entry.event === 'block_batch_merge_conflict')
+      expect(conflictEvents.map(entry => entry.taskId).sort()).toEqual(['task-101', 'task-102'])
+      expect(conflictEvents.every(entry =>
+        entry.payload.featSha === fixture.featOriginTip && entry.payload.baseSha === fixture.baseHeadBefore)).toBe(true)
 
       // Sem worktree sujo: o caminho de composição foi removido e só o repo
       // principal permanece registrado; nada em merge state no repo principal.
@@ -337,6 +359,86 @@ describe('DeployConsumer.composeBlockBatch — merge único feat→base (git rea
       expect(git(['status', '--porcelain'], fixture.repo)).toBe('')
 
       // Base e feat intactas (o abort não deixou rastros).
+      expect(git(['rev-parse', fixture.baseBranch], fixture.repo)).toBe(fixture.baseHeadBefore)
+      expect(git(['rev-parse', `feat/${fixture.featSlug}`], fixture.repo)).toBe(fixture.featOriginTip)
+    } finally {
+      console_.restore()
+      await rm(fixture.repo, { recursive: true, force: true })
+      await rm(fixture.origin, { recursive: true, force: true })
+    }
+  })
+
+  it('hotspot puramente aditivo com gate ligado → fusão determinística do merge do bloco (sem bloqueio), ambas as linhas sobrevivem', async () => {
+    // Subtarefa 2: auto-resolução SÓ pela regra determinística testada do
+    // composeBatch (AdditiveHotspotMerge + gate deterministic_hotspot_merge +
+    // lista deploy_additive_hotspots). Conflito aqui é inserção não sobreposta
+    // no mesmo âncora (EOF de shared.ts) — nada é descartado.
+    const fixture = await buildBlockFixture({ additiveConflict: true })
+    const console_ = captureConsole()
+    const recorded: Array<{ taskId: string; event: string; payload: Record<string, unknown> }> = []
+    try {
+      const repository = {
+        isDeterministicHotspotMergeEnabled: async () => true,
+        additiveHotspotPaths: async () => ['shared.ts'],
+      }
+      const consumer = new DeployConsumer(repository as never, {} as never, {} as never,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        { record: async (taskId: string, event: string, _source: string, payload: Record<string, unknown>) => { recorded.push({ taskId, event, payload }) } } as never)
+      const composed = await composeBlockBatch(consumer, fixture)
+
+      // Merge resolvido deterministicamente: um commit M com os DOIS pais originais
+      // (base e feat) e as duas linhas presentes — nenhuma semântica perdida.
+      const parents = git(['rev-list', '--parents', '-n', '1', composed.commit], fixture.repo).split(/\s+/).slice(1)
+      expect(parents).toEqual([fixture.baseHeadBefore, fixture.featOriginTip])
+      const merged = await readFile(join(composed.path, 'shared.ts'), 'utf8')
+      expect(merged).toContain("export const value = 'original'")
+      expect(merged).toContain('export const baseLine = 1')
+      expect(merged).toContain('export const featLine = 2')
+
+      // Auditoria: evento estruturado de fusão + evento por membro; NUNCA o
+      // bloqueio de conflito (o lote seguiu, não foi reencolher).
+      expect(console_.has('block_hotspot_merged_deterministic')).toBe(true)
+      expect(console_.find('block_hotspot_merged_deterministic')).toMatchObject({
+        batchId: 'batch-bloco-1', branchRef: 'feat/revisao-analista',
+        featSha: fixture.featOriginTip, baseSha: fixture.baseHeadBefore, files: ['shared.ts'],
+      })
+      expect(console_.has('block_batch_merge_conflict')).toBe(false)
+      expect(recorded.filter(entry => entry.event === 'block_hotspot_merged_deterministic').map(entry => entry.taskId).sort())
+        .toEqual(['task-101', 'task-102'])
+
+      // Base e feat intactas: a resolução vive só no worktree de composição.
+      expect(git(['rev-parse', fixture.baseBranch], fixture.repo)).toBe(fixture.baseHeadBefore)
+      expect(git(['rev-parse', `feat/${fixture.featSlug}`], fixture.repo)).toBe(fixture.featOriginTip)
+    } finally {
+      console_.restore()
+      await rm(fixture.repo, { recursive: true, force: true })
+      await rm(fixture.origin, { recursive: true, force: true })
+    }
+  })
+
+  it('gate ligado mas conflito NÃO-aditivo em hotspot → tudo-ou-nada: bloqueio canônico com evidência, nenhuma linha fundida às cegas', async () => {
+    // Os dois lados EDITAM a mesma linha de shared.ts (merge semântico
+    // inconclusivo): a regra determinística recusa, e o caminho canônico é o
+    // bloqueio explícito com feat_sha/base_sha/arquivos/próximo passo.
+    const fixture = await buildBlockFixture({ conflict: true })
+    const console_ = captureConsole()
+    try {
+      const repository = {
+        isDeterministicHotspotMergeEnabled: async () => true,
+        additiveHotspotPaths: async () => ['shared.ts'],
+      }
+      const consumer = new DeployConsumer(repository as never, {} as never, {} as never,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined as never)
+      const failure = await composeBlockBatch(consumer, fixture).then(() => null, (error: Error) => error)
+      expect(failure).not.toBeNull()
+      expect(failure!.message).toMatch(/block_batch_merge_conflict/)
+      expect(failure!.message).toContain(`feat_sha=${fixture.featOriginTip}`)
+      expect(failure!.message).toContain(`base_sha=${fixture.baseHeadBefore}`)
+      expect(console_.has('block_hotspot_merged_deterministic')).toBe(false)
+      expect(console_.has('block_batch_merge_conflict')).toBe(true)
+      // Abort limpo: sem worktree sujo, base e feat intactas.
+      expect(existsSync(join(fixture.repo, '.motor-v3-deploy-batch-bloco-1'))).toBe(false)
       expect(git(['rev-parse', fixture.baseBranch], fixture.repo)).toBe(fixture.baseHeadBefore)
       expect(git(['rev-parse', `feat/${fixture.featSlug}`], fixture.repo)).toBe(fixture.featOriginTip)
     } finally {

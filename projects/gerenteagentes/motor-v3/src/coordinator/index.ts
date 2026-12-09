@@ -45,6 +45,7 @@ export { AnalysisClaimReconciler, type OrphanAnalysisClaim } from './AnalysisCla
 export { AnalysisSessionRecoveryReconciler, type AnalysisSessionRecoveryConfig, type OrphanSessionRow } from './AnalysisSessionRecoveryReconciler.js'
 export { TaskCancelConsumer, CANCEL_COMMAND_CODE, CANCEL_ACTION_CODE } from './TaskCancelConsumer.js'
 export { TaskEnqueuedConsumer, ENQUEUED_COMMAND_TYPE } from './TaskEnqueuedConsumer.js'
+export { TaskCreatedConsumer, TASK_CREATED_COMMAND_TYPE } from './TaskCreatedConsumer.js'
 export {
   inspectResumeTerminalState,
   deriveResumeRejection,

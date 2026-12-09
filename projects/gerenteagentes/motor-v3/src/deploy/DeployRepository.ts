@@ -1924,10 +1924,15 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    *   `PostDeployVerifier.createCorrectionTask`; a linhagem GF6 do vínculo leva o
    *   DEV para `feat/<slug>`); `infraestrutura` → alerta + bloqueio para decisão
    *   humana, SEM tarefa (§8.2.3);
-   * - requests voltam a `pending` sem batch (padrão `deferBatchForDrain`) para que
-   *   a transição de retenção GF10 os marque `aguardando_bloco`
-   *   (`autorizacao_pendente`) e a re-autorização humana os reenfileire sozinha
-   *   (§8.2.5); o batch permanece `failed` com `last_error` (guardado no topo da
+   * - requests são RETIDOS na MESMA transação (§8.2.5, loop dos requests
+   *   574/576 do incidente vitrine-ia): `aguardando_bloco` sem batch,
+   *   `last_error` com o formato canônico `aguardando_bloco:<motivos>` +
+   *   diagnóstico `deploy_bloco_<classe>:<causa>` — nunca devolvidos a
+   *   `pending` despachável (o bloqueio é da FUNCIONALIDADE e os filtros por
+   *   tarefa não o veem; requeue reabria o ciclo dispatch→batch→mesmo conflito).
+   *   A liberação vem da retenção GF10 após re-autorização humana
+   *   (flag + bloqueio resolvido), que os devolve a `pending` e reenfileira;
+   *   o batch permanece `failed` com `last_error` (guardado no topo da
    *   transação) e a base mantém o merge — fix-forward (nenhum comando git aqui);
    * - o resumo é devolvido ao chamador e ecoado (`feature_deploy_failed_*`) somente
    *   após o commit — rollback → nenhum eco;
@@ -1939,7 +1944,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    *   `feature_create_fix_task` da ST1). Havendo tarefa aberta → zero
    *   INSERT/zero eventos de tarefa, eco
    *   com `skipped='open_fix_task_exists'` + tarefa existente; os demais efeitos
-   *   (bloqueio, revogação, reenfileiramento, alerta, supressão de TASK_BLOCKED)
+   *   (bloqueio, revogação, retenção, alerta, supressão de TASK_BLOCKED)
    *   permanecem inalterados.
    */
   private async failBlockBatchAtomically(
@@ -1977,12 +1982,19 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     )
     const blockId = Number(blockInsert?.insertId ?? 0) || null
 
-    // §8.2.5 — reenfileiramento: pending sem batch (padrão deferBatchForDrain);
-    // a retenção GF10 assume a partir daqui até a re-autorização humana.
+    // §8.2.5 — retenção imediata na MESMA transação (não 'pending' despachável):
+    // o bloqueio criado acima é DA FUNCIONALIDADE (tarefa_id NULL) e os filtros
+    // por tarefa não o enxergam; devolver a 'pending' reabria o ciclo
+    // dispatch→batch→mesmo conflito (loop dos requests 574/576). O estado
+    // estável é `aguardando_bloco` com motivo canônico; a liberação só vem da
+    // retenção GF10 após re-autorização humana (flag + bloqueio resolvido).
+    // O diagnóstico completo fica no bloqueio, no lote e no alerta — o
+    // last_error preserva o formato canônico `aguardando_bloco:<motivos>` e
+    // anexa a causa para leitura operacional.
     const [requeued] = await connection.query<ResultSetHeader>(
-      `UPDATE deploy_requests SET status='pending', batch_id=NULL, started_at=NULL, last_error=?, updated_at=NOW()
+      `UPDATE deploy_requests SET status='aguardando_bloco', batch_id=NULL, started_at=NULL, last_error=?, updated_at=NOW()
         WHERE batch_id=? AND status='running'`,
-      [`deploy_bloco_${classe}:${diagnostico}`.slice(0, 500), batchId],
+      [`aguardando_bloco:autorizacao_pendente\ndeploy_bloco_${classe}:${diagnostico}`.slice(0, 500), batchId],
     )
 
     // §8.2.3 — classe 'codigo' cria tarefa de correção na funcionalidade;
@@ -2048,9 +2060,13 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         // Idempotente por external_id (espelho PostDeployVerifier, transação única).
         // `tarefas` NÃO tem coluna `status` física — status é derivado
         // (DerivedTaskStatusResolver); tarefa nova sem subtarefas/facts ⇒ 'planned'.
+        // intake automático da autofix (deployfix-): nasce NÃO pausada (paused_at
+        // NULL) e auto_start=1; nascendo pausada, o TASK_RESUME_REQUESTED publicado
+        // junto era rejeitado pelo coordenador (task_paused) e a correção morria em
+        // silêncio (incidente 1247, 2026-12-09).
         const [taskInsert] = await connection.query<ResultSetHeader>(
-          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,paused_at,created_at,updated_at)
-           SELECT ?,?,?,?, 'desenvolvimento',?,NOW(),NOW(),NOW()
+          `INSERT INTO tarefas (external_id,projeto_id,titulo,descricao,tipo,funcionalidade_id,auto_start,paused_at,created_at,updated_at)
+           SELECT ?,?,?,?, 'desenvolvimento',?,1,NULL,NOW(),NOW()
              WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)`,
           [externalId, projetoId, `Correção do deploy do bloco: ${resumo}`.slice(0, 200), descricao, funcionalidadeId, externalId],
         )
@@ -2192,8 +2208,13 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     const fnIds = [...new Set(scopes.map(scope => Number(scope.funcionalidadeId)).filter(id => Number.isInteger(id) && id > 0))]
     if (fnIds.length === 0) return decisions
     const placeholders = fnIds.map(() => '?').join(',')
-    const [fnRows] = await connection.query<Array<RowDataPacket & { id: number; status: string; sync_state: string | null; last_synced_base_sha: string | null; deploy_autorizado: number | string | null; base_branch: string | null }>>(
-      `SELECT id,status,sync_state,last_synced_base_sha,deploy_autorizado,base_branch
+    const [fnRows] = await connection.query<Array<RowDataPacket & { id: number; status: string; sync_state: string | null; last_synced_base_sha: string | null; deploy_autorizado: number | string | null; bloqueio_aberto: number | string | null; base_branch: string | null }>>(
+      `SELECT id,status,sync_state,last_synced_base_sha,deploy_autorizado,
+              EXISTS(SELECT 1 FROM bloqueios bl
+                      WHERE bl.funcionalidade_id=funcionalidades.id
+                        AND bl.tarefa_id IS NULL
+                        AND bl.resolved_at IS NULL) AS bloqueio_aberto,
+              base_branch
          FROM funcionalidades WHERE id IN (${placeholders})`, fnIds)
     const [taskRows] = await connection.query<Array<RowDataPacket & { funcionalidade_id: number; terminal_status: string | null }>>(
       `SELECT t.funcionalidade_id,f.terminal_status
@@ -2217,8 +2238,11 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       // mesma usada pela varredura GF8 — comparar com outro branch daria falso
       // `base_dessincronizada`.
       const baseBranch = String(fn.base_branch ?? scope.baseBranch ?? '')
+      // Fato §Loop-fix: bloqueio da funcionalidade aberto segura o dreno mesmo
+      // com o bloco 'concluida' (ver `evaluateBlockDrain`).
+      const temBloqueioAberto = Number(fn.bloqueio_aberto ?? 0) === 1
       let baseHead: string | null = null
-      if (fn.status !== 'concluida' && baseBranch) {
+      if ((fn.status !== 'concluida' || temBloqueioAberto) && baseBranch) {
         const key = `${scope.repoPath}|${baseBranch}`
         let pending = baseHeadCache.get(key)
         if (!pending) { pending = this.baseHeadResolver(scope.repoPath, baseBranch).catch(() => null); baseHeadCache.set(key, pending) }
@@ -2230,6 +2254,7 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           syncState: String(fn.sync_state ?? ''),
           lastSyncedBaseSha: fn.last_synced_base_sha == null ? null : String(fn.last_synced_base_sha),
           deployAutorizado: Number(fn.deploy_autorizado ?? 0) === 1,
+          temBloqueioAberto,
         },
         tarefas: tasksByFn.get(fnId) ?? [],
         baseHead,
@@ -2335,6 +2360,11 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   private async insertPendingDispatches(connection: PoolConnection): Promise<number> {
+    // Filtro GF10/§Loop-fix: bloqueio DA FUNCIONALIDADE aberto (tarefa_id NULL,
+    // p.ex. `feature_deploy_failed_code` do GF12) segura o dispatch — o
+    // NOT EXISTS por tarefa não vê esse bloqueio e o re-dispatch reabria o
+    // batch que produz o mesmo conflito (loop 574/576). Pedido avulso
+    // (COALESCE NULL) nunca é retido por esta cláusula.
     const [groups] = await connection.query<Array<RowDataPacket & { repo_path: string; base_branch: string; requested_commit: string; task_id: string }>>(`
       SELECT dr.repo_path,dr.base_branch,dr.requested_commit,MIN(t.id) AS task_id
         FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
@@ -2342,6 +2372,12 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
          AND NOT EXISTS (
            SELECT 1 FROM bloqueios b
             WHERE b.tarefa_id=dr.tarefa_id AND b.resolved_at IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM bloqueios fb
+            WHERE fb.funcionalidade_id=COALESCE(dr.funcionalidade_id,t.funcionalidade_id)
+              AND fb.tarefa_id IS NULL
+              AND fb.resolved_at IS NULL
          )
        GROUP BY dr.repo_path,dr.base_branch,dr.requested_commit`)
     for (const group of groups) {

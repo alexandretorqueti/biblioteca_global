@@ -35,7 +35,7 @@ import { MotorActivityGate, OutboxPublisher, MessageProcessingClaimReconciler, Q
 import { SUBTASK_EXECUTION_REQUESTED } from './execution/SubtaskExecutionConsumer.js'
 import { SUBTASK_VERIFICATION_REQUESTED } from './execution/SubtaskVerificationConsumer.js'
 import type { QueueMessage } from './queue/QueueMessage.js'
-import { TaskCoordinator, MySqlTaskCoordinatorRepository, AnalysisClaimReconciler, AnalysisSessionRecoveryReconciler, TaskCancelConsumer, TaskEnqueuedConsumer, MySqlTaskEventRecorder, MySqlAnalysisFailureBlocker, MySqlResumeRejectionNotifier, SanitizeSessionService, RealtimeMutationPublisher, RealtimeOutboxDispatcher, inspectCancelTerminalState, buildAlreadyTerminalCancelResponse, inspectResumeTerminalState, buildAlreadyTerminalResumeResponse } from './coordinator/index.js'
+import { TaskCoordinator, MySqlTaskCoordinatorRepository, AnalysisClaimReconciler, AnalysisSessionRecoveryReconciler, TaskCancelConsumer, TaskEnqueuedConsumer, TaskCreatedConsumer, MySqlTaskEventRecorder, MySqlAnalysisFailureBlocker, MySqlResumeRejectionNotifier, SanitizeSessionService, RealtimeMutationPublisher, RealtimeOutboxDispatcher, inspectCancelTerminalState, buildAlreadyTerminalCancelResponse, inspectResumeTerminalState, buildAlreadyTerminalResumeResponse } from './coordinator/index.js'
 import { ConsoleAnalystRunner } from './analysis/ConsoleAnalystRunner.js'
 import { ConsoleHttpApi } from './analysis/ConsoleHttpApi.js'
 import { ContractArtifactStore } from './analysis/ContractArtifactStore.js'
@@ -123,6 +123,10 @@ let cancelConsumer: TaskCancelConsumer | null = null
 // TASK_ENQUEUED tem consumo real (setup de projeto da Biblioteca) e não pode
 // ser despachado sem consumidor (task-p2-1047, subtarefa 3).
 let taskEnqueuedConsumer: TaskEnqueuedConsumer | null = null
+// TASK_CREATED (fluxos de correção de deploy GF12–GF15, post-deploy, roteamento)
+// ganhou consumidor dedicado no incidente da tarefa 1247: comando auditado e
+// ponte canônica para TASK_RESUME_REQUESTED quando a análise ainda não entrou.
+let taskCreatedConsumer: TaskCreatedConsumer | null = null
 // task-p2-1072 (subtarefa 2): reconciliação de setup_status na conclusão de
 // tarefa setup-* por fluxo de desenvolvimento (consumidor + varredura durável).
 let setupCompletionConsumer: SetupCompletionConsumer | null = null
@@ -821,6 +825,7 @@ async function start() {
 
     cancelConsumer = new TaskCancelConsumer(pool, operationLogger, new MySqlCommandPolicyRepository(pool), taskEvents)
     taskEnqueuedConsumer = new TaskEnqueuedConsumer(pool, operationLogger, taskEvents, mainQueue)
+    taskCreatedConsumer = new TaskCreatedConsumer(pool, operationLogger, taskEvents, mainQueue)
     // task-p2-1072 (subtarefa 2): TASK_EXECUTION_COMPLETED de tarefa setup-*
     // reconcilia projetos_captados.setup_status (verified/failed) com o
     // validador combinado da subtarefa 1 — nunca deixa 'queued' silencioso.
@@ -857,6 +862,7 @@ async function start() {
       await coordinator.handle(message)
       await cancelConsumer?.handle(message)
       await taskEnqueuedConsumer?.handle(message)
+      await taskCreatedConsumer?.handle(message)
       await setupCompletionConsumer?.handle(message)
       await taskAdjustmentConsumer?.handle(message)
       await developmentConsumer?.handle(message)
