@@ -525,7 +525,10 @@ function route(st: St, sql: string, params: unknown[]): [unknown, unknown] {
     if (st.fixTasks.some(t => t.external_id === externalId)) return [{ affectedRows: 0, insertId: 0 }, []]
     const databaseId = 900 + st.fixTasks.length + 1
     st.fixTasks.push({ database_id: databaseId, external_id: externalId, projeto_id: Number(params[1]), titulo: String(params[2]), descricao: String(params[3]), funcionalidade_id: Number(params[4]) })
-    st.tasks.push({ id: databaseId, external_id: externalId, projeto_id: Number(params[1]), tipo: 'desenvolvimento', funcionalidade_id: Number(params[4]), paused_at: new Date().toISOString() })
+    // Subtarefa 3 (task-p2-1243): a autofix nasce NÃO pausada — paused_at NULL é
+    // o que torna o TASK_RESUME_REQUESTED publicado junto claimável pelo
+    // coordenador (antes, paused_at=NOW() fazia o resume nascer rejeitado — 1247).
+    st.tasks.push({ id: databaseId, external_id: externalId, projeto_id: Number(params[1]), tipo: 'desenvolvimento', funcionalidade_id: Number(params[4]), paused_at: null })
     st.facts.set(databaseId, { terminal_status: null, analysis_started_at: null, clarification_pending_at: null, integration_confirmed_at: null, merge_commit_sha: null })
     return [{ affectedRows: 1, insertId: databaseId }, []]
   }

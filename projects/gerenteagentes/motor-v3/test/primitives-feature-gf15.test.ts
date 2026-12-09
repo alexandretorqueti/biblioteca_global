@@ -136,6 +136,9 @@ describe('GF15 feature_create_fix_task — origem feature_deploy_failed_code', (
     expect(taskInsert.sql).toContain("'desenvolvimento'")
     expect(taskInsert.sql).not.toContain('status')
     expect(taskInsert.sql).toContain('WHERE NOT EXISTS (SELECT 1 FROM tarefas existing WHERE existing.external_id=?)')
+    // intake automático (incidente 1247): nasce NÃO pausada e auto_start=1 —
+    // o TASK_RESUME_REQUESTED publicado junto precisa ser claimável pelo coordenador.
+    expect(taskInsert.sql).toMatch(/funcionalidade_id,auto_start,paused_at,created_at,updated_at\)\s+SELECT \?,\?,\?,\?, 'desenvolvimento',\?,1,NULL,NOW\(\),NOW\(\)/)
     expect(taskInsert.params[0]).toBe('deployfix-310')
     expect(taskInsert.params[1]).toBe(9) // projeto resolvido pelo fallback pc.slug=f.project_slug
     expect(taskInsert.params[4]).toBe(77) // funcionalidade_id (linhagem GF6 → feat)

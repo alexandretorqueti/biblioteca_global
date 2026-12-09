@@ -259,8 +259,12 @@ describe('GF12 subtarefa 3 — completeBatch falha definitiva do bloco', () => {
     const idxFix = indexOfSql(state, 'INSERT INTO tarefas')
     expect(idxFix).toBeGreaterThan(-1)
     expect(idxFix).toBeLessThan(idxCommit)
-    // pausada: paused_at NOW() no INSERT
-    expect(sqlsWith(state, 'INSERT INTO tarefas')[0]).toContain('paused_at')
+    // intake automático (subtarefa 3, incidente 1247): INSERT NÃO pausa a tarefa
+    // (paused_at NULL explícito) e declara auto_start=1 — o resume publicado
+    // junto precisa ser claimável pelo coordenador; nascendo pausada morria em silêncio.
+    expect(sqlsWith(state, 'INSERT INTO tarefas')[0]).toMatch(
+      /funcionalidade_id,auto_start,paused_at,created_at,updated_at\)\s+SELECT \?,\?,\?,\?, 'desenvolvimento',\?,1,NULL,NOW\(\),NOW\(\)/,
+    )
 
     // requests RETIDOS na MESMA transação (§8.2.5 novo): aguardando_bloco sem
     // batch + motivo canônico; batch segue failed com last_error
