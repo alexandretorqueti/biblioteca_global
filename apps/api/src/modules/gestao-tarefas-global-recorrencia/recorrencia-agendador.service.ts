@@ -47,6 +47,7 @@ import { montarInstancia } from "../../../../../projects/gestao-de-tarefas-globa
 import { calcularProximaGeracao } from "../../../../../projects/gestao-de-tarefas-global/src/recorrencia/proxima-geracao"
 import {
   formatarDatetimeMysql,
+  parseColunaData,
   parseDatetimeMysql,
 } from "./datetime-mysql"
 import {
@@ -62,15 +63,6 @@ export interface RecorrenciaAgendadorOptions {
   enabled?: boolean
   /** Relógio injetável (determinismo nos testes). */
   now?: () => Date
-}
-
-/** "YYYY-MM-DD" local → `Date` à meia-noite local (comparação com dataFim). */
-function parseDataLocal(iso: string): Date {
-  const partes = iso.split("-").map(Number)
-  const ano = partes[0] ?? 1970
-  const mes = partes[1] ?? 1
-  const dia = partes[2] ?? 1
-  return new Date(ano, mes - 1, dia)
 }
 
 function inicioDoDia(d: Date): Date {
@@ -187,11 +179,10 @@ export class RecorrenciaAgendadorService
       if (vencidaEm.getTime() > agora.getTime()) return
 
       // dataFim editado para trás: a ocorrência vencida caiu depois do fim
-      // — encerra sem gerar.
-      if (
-        regra.dataFim !== null &&
-        inicioDoDia(vencidaEm) > parseDataLocal(regra.dataFim)
-      ) {
+      // — encerra sem gerar. `parseColunaData` aceita string|Date (variação
+      // do driver) e devolve null para NULL — regra sem fim segue gerando.
+      const dataFimEm = parseColunaData(regra.dataFim)
+      if (dataFimEm !== null && inicioDoDia(vencidaEm) > dataFimEm) {
         await tx.encerrarRegra(regra.id)
         return
       }
