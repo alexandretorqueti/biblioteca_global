@@ -31,7 +31,12 @@ import {
   type ProjectDbFactory,
   type ProjetoDb,
 } from "../crud/project-db.factory"
-import { formatarDatetimeMysql } from "./datetime-mysql"
+import {
+  formatarDatetimeMysql,
+  formatarDataMysql,
+  formatarHoraMysql,
+  parseColunaDatetime,
+} from "./datetime-mysql"
 
 export const RECURRENCIA_AGENDADOR_REPOSITORIO = Symbol(
   "RECURRENCIA_AGENDADOR_REPOSITORIO",
@@ -69,7 +74,12 @@ export interface RepositorioRecorrenciaAgendador {
   emTransacao<T>(fn: (tx: TransacaoRecorrencia) => Promise<T>): Promise<T>
 }
 
-/** Linha crua de `regras_recorrencia` no formato do select do repositório. */
+/** Linha crua de `regras_recorrencia` no formato do select do repositório.
+ *
+ * Colunas de data/hora podem chegar como `Date` (mysql2/Drizzle devolvem
+ * objeto Date para colunas `date`/`time` e, mesmo em `datetime mode: "string"`,
+ * pode haver variação do driver — ver `datetime-colunas.ts`). `comoRegra`
+ * normaliza tudo para as strings canônicas do domínio. */
 interface LinhaRegra {
   id: number
   organizacaoId: number
@@ -79,11 +89,11 @@ interface LinhaRegra {
   responsavelId: number
   frequencia: string
   diasSemana: unknown
-  horaDoDia: string | null
-  dataInicio: string
-  dataFim: string | null
+  horaDoDia: string | Date | null
+  dataInicio: string | Date
+  dataFim: string | Date | null
   ativa: boolean
-  proximaGeracao: string | null
+  proximaGeracao: string | Date | null
 }
 
 /** Colunas selecionadas (todas as que `RegraRecorrencia` precisa). */
@@ -103,8 +113,40 @@ const COLUNAS_REGRA = {
   proximaGeracao: regrasRecorrencia.proximaGeracao,
 }
 
-/** Linha → tipo do domínio (json `diasSemana` já vem array do mysql2). */
+/** Linha → tipo do domínio (json `diasSemana` já vem array do mysql2).
+ *
+ * Colunas de data/hora são normalizadas para as strings canônicas do domínio
+ * ("YYYY-MM-DD" / "HH:MM:SS" / "YYYY-MM-DD HH:MM:SS") via helpers de
+ * `datetime-colunas.ts`. Quando o driver já entrega string, o valor é
+ * PRESERVADO exatamente (round-trip); quando entrega `Date`, é formatado.
+ * Null/undefined/valor inválido nunca lançam (o helper trata tudo). */
 function comoRegra(linha: LinhaRegra): RegraRecorrencia {
+  // dataInicio/dataFim: Date → "YYYY-MM-DD"; string é preservada literalmente.
+  const dataInicio =
+    linha.dataInicio instanceof Date
+      ? formatarDataMysql(linha.dataInicio)
+      : linha.dataInicio
+  const dataFim =
+    linha.dataFim === null
+      ? null
+      : linha.dataFim instanceof Date
+        ? formatarDataMysql(linha.dataFim)
+        : linha.dataFim
+  // horaDoDia: Date → "HH:MM:SS" (horas locais); string é preservada.
+  const horaDoDia =
+    linha.horaDoDia === null
+      ? null
+      : linha.horaDoDia instanceof Date
+        ? formatarHoraMysql(linha.horaDoDia)
+        : linha.horaDoDia
+  // proximaGeracao: antes era `String(Date)` que produz "Tue Dec 09..." e
+  // degradava silenciosamente; agora parse tolerante + formato canônico.
+  const proximaGeracao =
+    linha.proximaGeracao === null || linha.proximaGeracao === undefined
+      ? null
+      : typeof linha.proximaGeracao === "string"
+        ? linha.proximaGeracao
+        : formatarDatetimeMysql(parseColunaDatetime(linha.proximaGeracao) ?? new Date(NaN))
   return {
     id: Number(linha.id),
     organizacaoId: Number(linha.organizacaoId),
@@ -116,14 +158,11 @@ function comoRegra(linha: LinhaRegra): RegraRecorrencia {
     diasSemana: Array.isArray(linha.diasSemana)
       ? (linha.diasSemana as number[])
       : null,
-    horaDoDia: linha.horaDoDia,
-    dataInicio: linha.dataInicio,
-    dataFim: linha.dataFim,
+    horaDoDia,
+    dataInicio,
+    dataFim,
     ativa: linha.ativa,
-    proximaGeracao:
-      linha.proximaGeracao === null || linha.proximaGeracao === undefined
-        ? null
-        : String(linha.proximaGeracao),
+    proximaGeracao,
   }
 }
 
