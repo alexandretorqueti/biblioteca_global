@@ -199,6 +199,34 @@ determinísticos (join de banco / metadado git — zero IA):
 `outcome='survived'|'regressed'` + `outcome_evidence` (ids: deploy, commit revert,
 tarefa de retrabalho, blocker).
 
+> **Nota de implementação (T10, 2026-12-07).** Entregue em
+> `motor-v3/src/review/outcomeSignals.ts` (funções PURAS dos 5 sinais, zero I/O),
+> `motor-v3/src/review/ReviewOutcomeReconciler.ts` (única peça com I/O: SQL direto +
+> git) e registro no boot em `motor-v3/src/start.ts` (padrão GF9/GF17: passada única
+> no boot + ciclo periódico, claim não-bloqueante
+> `project:<slug>:review-outcome-reconciler` com TTL 30s e release em `finally`,
+> guarda `inFlight`, `stop()` no shutdown gracioso). Knobs de config (env, defaults):
+> `MOTOR_REVIEW_OUTCOME_RECONCILER_INTERVAL_MS=300000`,
+> `MOTOR_REVIEW_OUTCOME_MATURITY_DAYS=7`,
+> `MOTOR_REVIEW_OUTCOME_REWORK_WINDOW_DAYS=7`,
+> `MOTOR_REVIEW_OUTCOME_ROLLBACK_WINDOW_HOURS=24`,
+> `MOTOR_REVIEW_OUTCOME_BATCH_SIZE=20`. Gate: flag de governance
+> `MOTOR_REVIEW_OUTCOMES_ENABLED` (resolvida por `createGovernanceFlagResolver`
+> antes de qualquer SELECT/lease — ausente/off = no-op estruturado, deployável
+> isolado sem mudança de comportamento, D9). **Materialização mecânica de
+> `merged_at`:** os writers definitivos de `files_changed`/`merged_at` no ciclo de
+> vida da revisão chegam com T6/T8; enquanto não existem, o reconciliador deriva
+> `merged_at` mecanicamente (commit de entrega da subtarefa ancestral do tip da
+> branch de integração via `git merge-base --is-ancestor`; timestamp do committer)
+> e grava com CAS `WHERE id=? AND merged_at IS NULL` — nunca sobrescreve o valor
+> que os writers de T6/T8 passarão a gravar. Escrita de outcome igualmente CAS
+> (`WHERE id=? AND outcome IS NULL`) → idempotência por construção;
+> `outcome_evidence` limitado a 400 bytes via `utf8Truncate` (regra 2026-12-07).
+> Em `regressed`, emite `review_outcome_regressed` (T9, ação `calibration_record`)
+> após o CAS vitorioso, best-effort. Migration 0119 (`idx_outcome_pending`) já
+> existe — nenhuma alteração de schema. Testes: `review-outcome-signals.test.ts`
+> (sinais) e `review-outcome-reconciler.test.ts` (reconciliador/idempotência).
+
 ---
 
 ### V8 — Calibração por modelo (SQL puro, agrega V2+V5+V7)
@@ -303,7 +331,7 @@ Critérios do fatiamento (melhoria sobre a ideia original):
 | T3 | Grounding check (V2) | `review/citationCheck.ts` + testes | Citação válida/inválida/arquivo fora/normalização/sem-código (relatório) |
 | T4 | Cobertura + esforço (V3, V4) | `review/structuralChecks.ts` + testes | Contagem de critérios; flag de esforço por tabela de limiares |
 | T5 | Resolver de rodada (V6) | `review/resolveReviewRound.ts` + testes | Desempate, teto 2, 1 modelo só, 2ª indisponível, rebaixamentos |
-| T6 | `SubtaskReviewRunner` | Sessão Console + cadeia ANALYST (mesma query do start.ts) + retry 3×/modelo + prompt builder (régua V5 + critérios + PONTOS_DE_INCERTEZA) | Testes com `consoleApi` stub: cadeia esgotada→unavailable; cooldown respeitado |
+| T6 ✅ | `SubtaskReviewRunner` | Sessão Console + cadeia ANALYST (mesma query do start.ts) + retry 3×/modelo + prompt builder (régua V5 + critérios + PONTOS_DE_INCERTEZA) | Testes com `consoleApi` stub: cadeia esgotada→unavailable; cooldown respeitado |
 | T7 | Loop no `WorkerLauncher` | Parâmetro `runAnalystReview`, bloco entre gate e sucesso, texto "corrija ou justifique" no `CORREÇÃO OBRIGATÓRIA` | Teste do loop: reprovação→correctiveContext→nova tentativa; aprovação→sucesso; unavailable→fail-open |
 | T8 | Wiring no `SubtaskExecutionConsumer` + auditoria | Callback (independente de `noCode`, D3), chat/feed/operationLogger, flags | Smoke: subtarefa com e sem código passa pela revisão; registros nos 3 destinos |
 | T9 | Catálogo (eventos/reações §6) | Seed migration + flagResolver por ponto | Eventos classificam e disparam as ações esperadas em teste de integração do catálogo |
@@ -316,6 +344,82 @@ T7 ← T8; T9 independente (pode entrar cedo); T10 ← T1; T11 ← T10; T12 ← 
 
 Ordem sugerida: **T1 → T2/T3/T4 (paralelas, modelos locais ok — puras) → T5 → T6 → T9 →
 T7 → T8 → T12 → T10 → T11**.
+
+### Status de implementação (registro vivo)
+
+- **T6 ✅ implementada (2026-12-07, tarefa 1211)** — módulo
+  `motor-v3/src/review/SubtaskReviewRunner.ts`: sessão revisora no Console com a
+  cadeia ANALYST do projeto (mesma query do `start.ts`, cooldown excluído e
+  registrado no padrão `start.ts`), **orçamento de tentativas
+  `MOTOR_REVIEW_ATTEMPTS_PER_MODEL` = 3 por modelo (D1)**, 2ª opinião gated por
+  `MOTOR_REVIEW_SECOND_OPINION_ENABLED` (T5), registro da rodada em
+  `motor_subtask_reviews` + `motor_agent_sessions` com close_reason
+  `review_approved | review_rejected | review_unavailable` e eventos §6
+  best-effort. Gate global exposto por `isSubtaskReviewEnabled(db)` em
+  `src/review/reviewFlags.ts` (`MOTOR_SUBTASK_REVIEW_ENABLED`, padrão H1–H5 via
+  `createGovernanceFlagResolver`: flag habilitada = `true`; ausência, valor
+  ilegível ou erro de leitura = `false`, fail-safe). **Deploy isolado inerte:**
+  nenhum call-site de produção fora de `src/review/` — o wiring liga o gate nas
+  tarefas T7/T8. Integração das 4 rotas canônicas (aprovado direto, reprovado,
+  unavailable por cadeia esgotada, aprovado após 2ª opinião divergente) em
+  `test/review-runner-integration.test.ts`.
+
+- **T8 ✅ implementada (2026-12-07, tarefa 1213)** — wiring da revisão no
+  pipeline real, independente de `noCode` (D3):
+  - **Ponto exato do wiring:** `SubtaskExecutionConsumer.handle()`
+    (`motor-v3/src/execution/SubtaskExecutionConsumer.ts`), após a revalidação
+    do lease DEV e antes de `worker.executeTask`: o gate global
+    `isSubtaskReviewEnabled(this.db)` (`src/review/reviewFlags.ts`) é lido SEM
+    cache; desligado → o callback nem é construído e o `executeTask` recebe
+    exatamente os argumentos de sempre (paridade byte a byte). Ligado →
+    `buildAnalystReviewCallback` monta `createReviewWiringCallback`
+    (`src/review/reviewWiring.ts`) com o runner REAL
+    (`buildSubtaskReviewRunner`, T6) e auditoria
+    `{ log: operationLogger, recordEvent, humanNotifier }`; o callback é
+    injetado como **10º argumento** de `executeTask` (T7). Com
+    `completion_kind` legado `null`, o 9º argumento é passado como `null`
+    explícito para o callback nunca deslocar de posição.
+    `acceptanceCriteria` e `analystAgentId` do execution são injetados no
+    config do wiring (precedência sobre o `PrimitiveContext`; analista ausente
+    → default `'motor-review'`, nunca o agente DEV).
+  - **D3 — toda subtarefa é revisada:** o `WorkerLauncher` (T7) chama o
+    callback com `materialKind='diff'` no bloco gate→sucesso (git diff real do
+    worktree via `collectGitDiffMaterial`) e com `materialKind='relatorio'`
+    nas saídas antecipadas sem diff (`external_operation`/`no_code_change`/
+    `::NO_CHANGES::`), revisando o relatório do DEV.
+  - **Flags (rollback sem deploy, padrão H1–H5 via
+    `createGovernanceFlagResolver`):** global
+    `MOTOR_SUBTASK_REVIEW_ENABLED` (ausente/ilegível/erro de leitura =
+    desligado, fail-safe); por ponto `MOTOR_REVIEW_REJECTION_ENABLED`
+    (rejeição), `MOTOR_REVIEW_SECOND_OPINION_ENABLED` (2ª opinião, runner) e
+    as flags dos eventos §6 (emissor T9).
+  - **Semântica reprovado→unavailable:** com
+    `MOTOR_REVIEW_REJECTION_ENABLED` desligada, o veredito REAL `reprovado`
+    é persistido na tabela e nos 3 destinos, mas o launcher recebe
+    `{ verdict: 'unavailable', error: 'MOTOR_REVIEW_REJECTION_ENABLED desativada',
+    warnings: ['rejeicao_desativada'] }` — a subtarefa segue, não bloqueia
+    (rollback da rejeição sem deploy).
+  - **Auditoria por rodada nos 3 destinos (D2, melhor-esforço):**
+    `motor_operation_log` (operationId PRÓPRIO da revisão, distinto do
+    pipeline; `primitive_code='analyst_review'`,
+    `message_type='review_audit'`, sequence = rodada), `tarefa_eventos`
+    (evento `subtask_review_recorded`) e `tarefa_chats` (resumo legível
+    deduplicado pelo marcador `[review-<subtaskId>-<round>]`). Falha de
+    auditoria vira warning canônico (`audit_*_failed`) e NUNCA altera o
+    veredito.
+  - **Smoke de aceite:** `test/review-wiring-smoke-integration.test.ts`
+    (consumer REAL + runner REAL + git diff real em worktree temporário +
+    ports reais de auditoria sobre pool fake capturando SQL; worker-capture
+    reproduz o contrato do launcher): subtarefa COM código, SEM código
+    (relatório, D3), legado `null` com gate ligado, paridade flag-off
+    (inclusive erro de leitura da flag) e reprovação com flag de rejeição
+    desligada.
+  - **Limitações documentadas (v1):** sessões recuperadas via
+    `recoverCompletedTask` permanecem SEM revisão (o callback não é injetado
+    no caminho de recuperação); legado `completion_kind null` só é revisado
+    com o gate global ligado (com gate desligado, paridade total com o fluxo
+    atual); `PONTOS_DE_INCERTEZA` não entram no prompt de revisão — dependem
+    da T12.
 
 ## 8. Riscos e mitigação
 

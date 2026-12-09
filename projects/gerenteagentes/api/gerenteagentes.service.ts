@@ -99,6 +99,11 @@ import {
   type IntervaloDuracao,
 } from './tarefa-duracoes';
 import { calcularEstatisticasModelo } from './relatorios-medias-modelos';
+import {
+  CALIBRACAO_V8_SQL,
+  montarItensCalibracao,
+  type CalibracaoRow,
+} from './calibracao-modelos';
 import { normalizeModelName } from './model-name-normalizer';
 
 const DEFAULT_SESSION_PAGE_SIZE = 50;
@@ -2058,6 +2063,25 @@ export class GerenteAgentesService {
       }))
       .sort((a, b) => a.modelo.localeCompare(b.modelo));
     return { itens };
+  }
+
+  /**
+   * Relatório Calibração V8 (Tarefa 11, docs/REVISAO-ANALISTA-SUBTAREFAS.md §4):
+   * "quando o modelo X disse 90%+, quantas vezes tinha razão?". Agrega
+   * `motor_subtask_reviews` por modelo e faixa de dezena de confiança
+   * (taxa de sobrevivência pós-merge + taxa de citações válidas).
+   *
+   * Mesma família de `listarMediasModelos`: SQL canônica vive no módulo puro
+   * (`calibracao-modelos.ts`, paridade travada por teste), aqui só executa uma
+   * vez por chamada e normaliza as linhas. Leitura pura: sem a tabela
+   * (pré-wiring) ou sem dados, responde `itens: []`. v1 apenas expõe —
+   * política automática (reordenar cadeia ANALYST) é futura (§9).
+   */
+  async listarCalibracaoModelos(_projeto: ProjetoResumo) {
+    const db = await this.dbDoMotor();
+    const [resultado] = await db.execute(sql.raw(CALIBRACAO_V8_SQL));
+    const rows = resultado as unknown as CalibracaoRow[];
+    return { itens: montarItensCalibracao(rows), geradoEm: new Date().toISOString() };
   }
 
   /** Agregação somente leitura das durações observadas pelo Motor. */

@@ -5,6 +5,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { buildPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
 import { NO_CHANGES_MARKER_SENTENCE, buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
+import { DEV_UNCERTAINTY_INSTRUCTION } from '../shared/devUncertaintyInstruction.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
 import type { OperationLogEntry, OperationLogger } from '../commands/OperationLogger.js'
 import type { PrimitiveContext } from '../primitives/types.js'
@@ -25,6 +26,9 @@ import type { GovernedFailureHandler } from '../governance/GovernedFailureHandle
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { MonitorHumanNotifier } from '../monitor/HumanNotifier.js'
 import type { LoopAbortSignal } from './ReadLoopGuard.js'
+import { buildSubtaskReviewRunner, createReviewWiringCallback } from '../review/reviewWiring.js'
+import { isSubtaskReviewEnabled } from '../review/reviewFlags.js'
+import type { AnalystReviewCallback } from '../worker-launcher/WorkerLauncher.js'
 import { orderChainFromReserved } from './ProviderCapacity.js'
 
 /** Interface estrutural do registry de guardrail vista pelo consumidor. */
@@ -403,6 +407,18 @@ export class SubtaskExecutionConsumer {
       })
     }, Math.max(1000, Math.floor(leaseTtlMs / 3)))
     leaseHeartbeat.unref?.()
+    // T8 — gate global da revisão do analista (D3, flag `MOTOR_SUBTASK_REVIEW_ENABLED`,
+    // padrão H1–H5 via `createGovernanceFlagResolver`; ausente/ilegível/erro =
+    // desligado, fail-safe). Lido ANTES de qualquer preparação de revisão:
+    // desligado → o callback nem é construído e o `executeTask` recebe
+    // exatamente os argumentos de sempre (paridade byte a byte com o fluxo
+    // atual). Ligado → callback injetado como 10º argumento: revisa TODA
+    // subtarefa (D3 — inclusive `external_operation`/sem código, via relatório
+    // do DEV), com persistência (§5) + auditoria nos 3 destinos (T8/ST3).
+    let runAnalystReview: AnalystReviewCallback | undefined
+    if (await isSubtaskReviewEnabled(this.db as never)) {
+      runAnalystReview = this.buildAnalystReviewCallback(execution, message)
+    }
     let result: WorkerResult
     try {
       result = await this.worker.executeTask(
@@ -422,7 +438,11 @@ export class SubtaskExecutionConsumer {
           + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
           - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000),
         execution.completionKind === null,
-        ...(execution.completionKind ? [execution.completionKind] : []),
+        // Com callback de revisão, o 9º argumento (completionKind) é SEMPRE
+        // posicional — inclusive `null` explícito no legado — para o callback
+        // nunca cair na posição do completionKind (10º argumento, T7).
+        ...(execution.completionKind || runAnalystReview ? [execution.completionKind] : []),
+        ...(runAnalystReview ? [runAnalystReview] : []),
       )
     } finally {
       clearInterval(leaseHeartbeat)
@@ -439,7 +459,7 @@ export class SubtaskExecutionConsumer {
       this.loopGuards?.finalizeRun(context.sessionKey)
       await this.log(operationId, workerSequence + 1, message, {
         phase: 'completed', outcome: 'executed', subtaskId, reasonCode: 'development_session_handed_off',
-        result: { sessionId: context.sessionId, sessionKey: context.sessionKey, attempts: result.attempts },
+        result: { sessionId: context.sessionId, sessionKey: context.sessionKey, attempts: result.attempts, ...(result.review ? { review: result.review } : {}) },
       })
       return
     }
@@ -472,7 +492,7 @@ export class SubtaskExecutionConsumer {
       : { logEntries: 0 }
     await this.log(operationId, workerSequence + 1 + artifactCheck.logEntries, message, {
       phase: 'completed', outcome: result.success ? 'succeeded' : 'failed', subtaskId,
-      result: { nextMessageId: next.messageId, nextMessageType: next.type, attempts: result.attempts },
+      result: { nextMessageId: next.messageId, nextMessageType: next.type, attempts: result.attempts, ...(result.review ? { review: result.review } : {}) },
     })
   }
 
@@ -854,6 +874,9 @@ export class SubtaskExecutionConsumer {
         // o protocolo — incidente 1718: o gate cobrava um marcador nunca ensinado.
         : buildNoChangesInstruction()),
       'Ao terminar e validar, inclua o marcador ::DONE:: na resposta final.',
+      // D8/T12: o bloco canônico é o mesmo da versão publicada (migration 0121)
+      // e da gramática parseada por src/review/devUncertainty.ts — fonte única.
+      DEV_UNCERTAINTY_INSTRUCTION,
     ].join('\n')
     if (description.length > 12_000) {
       return { header, context: `Descrição completa da missão:\n\n${description.substring(0, 30_000)}`, scopeEvidence: this.scopeEvidence(context) }
@@ -913,6 +936,10 @@ export class SubtaskExecutionConsumer {
       wrongCheckoutDiagnostic: result.wrongCheckoutDiagnostic,
       baselineRunId: result.baselineRunId, postDevRunId: result.postDevRunId,
       preExistingFailureCount: result.preExistingFailureCount, resolvedFailureCount: result.resolvedFailureCount,
+      // T8/ST3 — visibilidade do loop de revisão do analista na trilha da
+      // execução (resumo T7; ausente quando nenhum callback de revisão foi
+      // injetado — paridade byte a byte com o fluxo atual).
+      ...(result.review ? { review: result.review } : {}),
     }
   }
 
@@ -954,6 +981,36 @@ export class SubtaskExecutionConsumer {
     await this.log(operationId, 3, message, {
       phase: 'completed', outcome: 'failed', subtaskId: execution.subtaskId,
       result: { nextMessageId: next.messageId, nextMessageType: next.type, attempts: result.attempts },
+    })
+  }
+
+  /**
+   * T8 — callback de revisão do analista para o WorkerLauncher (D3): wiring
+   * do `SubtaskReviewRunner` real (T6) com auditoria nos 3 destinos
+   * (T8/ST3): `motor_operation_log` (operationId PRÓPRIO), feed
+   * (`tarefa_eventos`) e chat da tarefa (`tarefa_chats`). Critérios de aceite
+   * da subtarefa e id do agente analista entram via context (enriquecidos no
+   * callback do wiring). Invariantes D2: falha de auditoria nunca altera o
+   * veredito; exceção do runner vira `unavailable` sem propagar.
+   */
+  private buildAnalystReviewCallback(execution: SubtaskExecutionContext, message: QueueMessage): AnalystReviewCallback {
+    return createReviewWiringCallback({
+      runner: buildSubtaskReviewRunner({
+        consoleApi: this.consoleApi,
+        pool: this.db as never,
+      }),
+      pool: this.db as never,
+      audit: {
+        log: this.operationLogger,
+        recordEvent: (evento, payload) => this.recordEvent(message.taskId, evento, payload),
+        humanNotifier: this.humanNotifier,
+      },
+      // Critérios de aceite da subtarefa (V3 + prompt) — o callback do wiring
+      // usa o fallback canônico quando ausente/vazio.
+      acceptanceCriteria: execution.acceptanceCriteria,
+      // Id do analista da tarefa (sessões revisoras no Mapa; §5) — null cai no
+      // default `'motor-review'` do wiring.
+      analystAgentId: execution.analystAgentId ?? null,
     })
   }
 

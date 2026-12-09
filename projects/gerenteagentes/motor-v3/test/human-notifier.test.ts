@@ -270,3 +270,55 @@ describe('TaskChatHumanNotifier.notifyResolution — resolução no chat da tare
     warn.mockRestore()
   })
 })
+
+describe('TaskChatHumanNotifier.notifyReview — resumo de revisão deduplicado (T8/ST3)', () => {
+  it('grava o resumo da rodada em tarefa_chats com o marcador estável review-<subtaskId>-<round>', async () => {
+    const { pool, queries } = makePool()
+    const notifier = new TaskChatHumanNotifier(pool)
+
+    await notifier.notifyReview({
+      taskId: 'task-p2-1213',
+      marker: '[review-1952-1]',
+      summary: '🔍 Revisão do analista — subtarefa 1952 (rodada 1)\n**Veredito:** aprovado\n[review-1952-1]',
+    })
+
+    const inserts = chatInserts(queries)
+    expect(inserts).toHaveLength(1)
+    const insert = inserts[0]
+    expect(insert.sql).toContain('WHERE NOT EXISTS')
+    expect(insert.params[0]).toBe(886)
+    expect(insert.params[2]).toBe(886)
+    expect(insert.params[3]).toBe('%[review-1952-1]%')
+    expect(String(insert.params[1])).toContain('Revisão do analista')
+    expect(String(insert.params[1])).toContain('[review-1952-1]')
+  })
+
+  it('rodadas distintas usam marcadores distintos; redelivery da mesma rodada colide no marcador (dedupe no banco)', async () => {
+    const { pool, queries } = makePool()
+    const notifier = new TaskChatHumanNotifier(pool)
+
+    await notifier.notifyReview({ taskId: 'task-p2-1213', marker: '[review-1952-1]', summary: 'rodada 1' })
+    await notifier.notifyReview({ taskId: 'task-p2-1213', marker: '[review-1952-2]', summary: 'rodada 2' })
+    await notifier.notifyReview({ taskId: 'task-p2-1213', marker: '[review-1952-2]', summary: 'rodada 2 (redelivery)' })
+
+    const inserts = chatInserts(queries)
+    expect(inserts).toHaveLength(3)
+    expect(inserts[0].params[3]).toBe('%[review-1952-1]%')
+    expect(inserts[1].params[3]).toBe('%[review-1952-2]%')
+    // Mesma rodada → mesmo marcador: o WHERE NOT EXISTS impede a duplicação.
+    expect(inserts[1].params[3]).toBe(inserts[2].params[3])
+  })
+
+  it('falha de banco ou tarefa inexistente não propaga (auditoria é melhor-esforço — D2)', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    const poolErro = { query: vi.fn().mockRejectedValue(new Error('banco fora do ar')) } as never
+    await expect(new TaskChatHumanNotifier(poolErro).notifyReview({ taskId: 't', marker: '[review-1-1]', summary: 's' })).resolves.toBeUndefined()
+
+    const { pool: poolVazio, queries: queriesVazio } = makePool({ taskIdFound: false })
+    await expect(new TaskChatHumanNotifier(poolVazio).notifyReview({ taskId: 't', marker: '[review-1-1]', summary: 's' })).resolves.toBeUndefined()
+    expect(chatInserts(queriesVazio)).toHaveLength(0)
+
+    warn.mockRestore()
+  })
+})

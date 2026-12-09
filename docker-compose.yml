@@ -127,6 +127,30 @@ services:
       # (senão retorna invalid_auto_return) — em produção VITRINE_WEB_BASE_URL
       # deve ser https://dominio-publico (ver .env.example).
       VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # Documentos do formulário público da vitrine-ia (mesmo padrão VENDAS_*;
+      # sem mount o diretório é efêmero e os arquivos somem no redeploy).
+      VITRINE_DOCUMENTOS_DIR: ${VITRINE_DOCUMENTOS_DIR:-/data/vitrine-documentos}
+      VITRINE_UPLOAD_MAX_BYTES: ${VITRINE_UPLOAD_MAX_BYTES:-10485760}
+      # E-mails de pedido da vitrine (confirmação + mudança de status) — reusa
+      # o SMTP global. Gate de fase: off por padrão, .env liga quando pronto.
+      VITRINE_EMAIL_PEDIDOS_ENABLED: ${VITRINE_EMAIL_PEDIDOS_ENABLED:-false}
+      # Widget da ISA de vendas na vitrine (vazio ⇒ widget desligado).
+      VITRINE_ISA_VENDAS_AGENT_ID: ${VITRINE_ISA_VENDAS_AGENT_ID:-}
+      # Gerador de personalidades (D3): transporte padrão é o Forjador
+      # interno; agente/timeout/tenant vêm de config (defaults no código).
+      # Timeout: forja real no console leva ~5 min — não baixar de 300000
+      # (docs/VITRINE-PERSONALIDADE-TIMEOUT.md).
+      VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicaopersonalidadeagentes}
+      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-300000}
+      VITRINE_PERSONALIDADE_TENANT_SLUG: ${VITRINE_PERSONALIDADE_TENANT_SLUG:-vitrine-ia-loja-de-atendentes-virtuais}
+      # Ingest de conhecimento + worker de provisionamento (vitrine-ia).
+      # WORKSPACE_ROOT e INGEST_MAX_CARACTERES são required() no código.
+      VITRINE_INGEST_MAX_CARACTERES: ${VITRINE_INGEST_MAX_CARACTERES:-200000}
+      VITRINE_INGEST_TIMEOUT_MS: ${VITRINE_INGEST_TIMEOUT_MS:-30000}
+      VITRINE_AGENTE_WORKSPACE_ROOT: ${VITRINE_AGENTE_WORKSPACE_ROOT:-/data/workspace/projects/agentes}
+      VITRINE_AGENTE_MODEL: ${VITRINE_AGENTE_MODEL:-}
+      VITRINE_PROVISIONAMENTO_INTERVALO_MS: ${VITRINE_PROVISIONAMENTO_INTERVALO_MS:-60000}
+      VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS: ${VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS:-5}
       VENDAS_DOCUMENTOS_DIR: ${VENDAS_DOCUMENTOS_DIR:-/data/vendas-documentos}
       VENDAS_DOCUMENTOS_MAX_BYTES: ${VENDAS_DOCUMENTOS_MAX_BYTES:-10485760}
       ANEXOS_DIR: ${ANEXOS_DIR:-/data/gestao-tarefas-anexos}
@@ -153,6 +177,8 @@ services:
       - "${MOTOR_HOST_PORT:-3010}:3010"
     volumes:
       - ${VENDAS_DOCUMENTOS_HOST_DIR:-./data/vendas-documentos}:/data/vendas-documentos:rw
+      # Documentos dos pedidos da vitrine-ia (persistente entre redeploys).
+      - ${VITRINE_DOCUMENTOS_HOST_DIR:-./data/vitrine-documentos}:/data/vitrine-documentos:rw
       # Anexos de tarefas (gestao-de-tarefas-global): chave lógica por org/tarefa.
       - ${ANEXOS_HOST_DIR:-./data/gestao-tarefas-anexos}:/data/gestao-tarefas-anexos:rw
       # Fallback do object storage (STORAGE_DRIVER=local) — pasta persistente,
