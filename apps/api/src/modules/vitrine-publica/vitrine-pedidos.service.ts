@@ -750,7 +750,12 @@ export class VitrinePedidosService {
    * /api/billing/webhook — o fluxo do motor não é tocado). A autenticação é a
    * assinatura HMAC do gateway, mesmo padrão do BillingWebhookController (sem
    * JWT). Pagamento aprovado é SEMPRE reconfirmado server-side via
-   * getPayment antes de qualquer escrita; o pedido avança por UPDATE
+   * getPayment antes de qualquer escrita — a allowlist inclui
+   * payment.created (prova do painel MP, tarefa payment-created: pagamentos
+   * aprovados por meio instantâneo, ex. saldo em conta, chegam SOMENTE como
+   * created, sem payment.updated posterior; engoli-lo prende o pedido pago em
+   * 'aguardando_pagamento' para sempre), mas o status alegado no evento nunca
+   * é fonte de verdade; o pedido avança por UPDATE
    * condicional ('criado'|'aguardando_pagamento' → 'pago'), o que torna
    * redelivery idempotente (affectedRows=0 → 200 sem nova transição) e impede
    * regressão de 'pago'. Pagamento recusado/pendente mantém o status explícito
@@ -781,11 +786,20 @@ export class VitrinePedidosService {
       throw new BadRequestException("Payload de webhook inválido")
     }
 
-    // 2) Somente eventos de pagamento aprovado podem transicionar pedido da
-    //    vitrine; qualquer outro evento (incluindo subscription.*, refund e
-    //    payment.refused/created) é 200 sem efeito.
+    // 2) Somente eventos de payment (approved/updated/created) seguem para a
+    //    reconfirmação do passo 3 — created entra na allowlist porque o MP
+    //    entrega pagamentos aprovados por meio instantâneo (saldo em conta)
+    //    APENAS como payment.created e considera a notação consumida no 200
+    //    (painel Developers, app 1215931185322475: 3 entregas `created`, zero
+    //    `updated`). A transição continua condicionada ao getPayment approved;
+    //    qualquer outro evento (subscription.*, refund, payment.refused,
+    //    fraude, type/ação ausentes) é 200 sem efeito e SEM getPayment.
     const tipo = this.webhookType(payload)
-    if (tipo !== "payment.approved" && tipo !== "payment.updated") {
+    if (
+      tipo !== "payment.approved" &&
+      tipo !== "payment.updated" &&
+      tipo !== "payment.created"
+    ) {
       return { received: true }
     }
 
