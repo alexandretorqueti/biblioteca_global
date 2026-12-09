@@ -227,5 +227,63 @@ describe('GitVerificationIntegrator', () => {
     const retried = await new GitVerificationIntegrator(preparer).verifyAndIntegrate(context)
     expect(retried.integrationCommitSha).toBe(result.integrationCommitSha)
   })
+  it('não reaplica commits de linhagem já absorvidos pela integração via merge (bloqueio 3691)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'motor-v3-integrator-b3691-'))
+    const repo = join(root, 'repo')
+    const preparer = new GitWorktreePreparer(join(root, 'worktrees'))
+    await execFileAsync('git', ['init', '-b', 'base-desenvolvimento', repo])
+    await execFileAsync('git', ['config', 'user.email', 'motor@example.test'], { cwd: repo })
+    await execFileAsync('git', ['config', 'user.name', 'Motor Test'], { cwd: repo })
+    await writeFile(join(repo, 'journal.json'), '{"entries":["a"]}\n')
+    await writeFile(join(repo, 'Shared.ts'), 'export const v = 1\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'B0 base'], { cwd: repo })
+    // Linhagem (feat): irmã de outra tarefa adiciona "b" ao journal e edita código compartilhado.
+    await execFileAsync('git', ['checkout', '-b', 'feat-lineage'], { cwd: repo })
+    await writeFile(join(repo, 'journal.json'), '{"entries":["a","b"]}\n')
+    await writeFile(join(repo, 'Shared.ts'), 'export const v = 1\nexport const feat = true\n')
+    await execFileAsync('git', ['commit', '-am', 'L1 linhagem (migration + código)'], { cwd: repo })
+    await execFileAsync('git', ['checkout', 'base-desenvolvimento'], { cwd: repo })
+    await writeFile(join(repo, 'README.md'), 'base1\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: repo })
+    await execFileAsync('git', ['commit', '-m', 'B1 base concorrente'], { cwd: repo })
+
+    // A integração absorve a linhagem por merge e a resolução renumera a entrada
+    // "b" para "b2" — é isso que faz o replay de L1 conflitar contra o próprio
+    // conteúdo resolvido (equivalente ao journal 0123 da task-p2-1234 no b3691).
+    const integration = await preparer.prepareIntegration({ taskId: 'task-esc', repoPath: repo, baseBranch: 'base-desenvolvimento' })
+    await execFileAsync('git', ['merge', '--no-ff', '--no-edit', 'feat-lineage'], { cwd: integration.path })
+    await writeFile(join(integration.path, 'journal.json'), '{"entries":["a","b2"]}\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: integration.path })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'M journal renumerado na resolução'], { cwd: integration.path })
+    const { stdout: mergeSha } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: integration.path })
+
+    // Worktree do dev parte do tip da integração (como a1 no b3691); a base
+    // registrada é o tip da branch base (ancestral da integração).
+    const devPath = join(root, 'dev-a1')
+    await execFileAsync('git', ['worktree', 'add', '-b', 'motor-v3-work/subtask-task-esc-1-a1', devPath, mergeSha.trim()], { cwd: repo })
+    await writeFile(join(devPath, 'Escalation.ts'), 'export const gate = true\n')
+    await execFileAsync('git', ['add', '-A'], { cwd: devPath })
+    await execFileAsync('git', ['-c', 'core.hooksPath=/dev/null', 'commit', '-m', 'D1 entrega do dev'], { cwd: devPath })
+    const { stdout: devBase } = await execFileAsync('git', ['rev-parse', 'base-desenvolvimento'], { cwd: repo })
+    const context = {
+      taskId: 'task-esc', databaseTaskId: 1, subtaskId: 1, seq: 1, taskTitle: 'T', taskDescription: '', title: 'S', scope: '', acceptanceCriteria: [], deliverables: [],
+      projectSlug: 'p', repoPath: repo, baseBranch: 'base-desenvolvimento', buildCommand: 'true', testCommand: 'true',
+      agentId: 'a', workspacePath: devPath, workspaceBranch: 'motor-v3-work/subtask-task-esc-1-a1', workspaceBaseCommit: devBase.trim(),
+    }
+
+    const integrator = new GitVerificationIntegrator(preparer)
+    const result = await integrator.verifyAndIntegrate(context)
+
+    // A entrega entra sem conflito e o journal permanece resolvido ("b2", sem "b" replayed).
+    expect(await readFile(join(integration.path, 'Escalation.ts'), 'utf8')).toBe('export const gate = true\n')
+    expect(await readFile(join(integration.path, 'journal.json'), 'utf8')).toBe('{"entries":["a","b2"]}\n')
+    // Exatamente um commit não-merge novo na integração (D1); L1 foi pulado pelo patch-equivalente.
+    const { stdout: count } = await execFileAsync('git', ['rev-list', '--count', '--no-merges', `${mergeSha.trim()}..${result.integrationCommitSha}`], { cwd: repo })
+    expect(Number(count.trim())).toBe(1)
+    // Redelivery continua idempotente.
+    const retried = await integrator.verifyAndIntegrate(context)
+    expect(retried.integrationCommitSha).toBe(result.integrationCommitSha)
+  })
 })
 // @vitest-environment node

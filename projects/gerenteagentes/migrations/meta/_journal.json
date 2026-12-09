@@ -883,6 +883,13 @@
       "when": 1796758521000,
       "tag": "0124_motor_provider_limits_revisoes",
       "breakpoints": true
+    },
+    {
+      "idx": 126,
+      "version": "5",
+      "when": 1796764272893,
+      "tag": "0125_capacity_wait_phase_review",
+      "breakpoints": true
     }
   ]
 }

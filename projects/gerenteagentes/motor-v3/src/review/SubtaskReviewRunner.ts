@@ -150,6 +150,12 @@ export interface ReviewOpinionOutcome {
    */
   capacityWaitReason?: string | null
   /**
+   * task-p2-1235/1992: escopo da cota que estourou o teto na espera revisora
+   * (`'provider'` | `'project'`) — espelho de `capacity_wait_limit_scope` do
+   * claim, persistido no fail-open para o reconciler reavaliar.
+   */
+  capacityWaitScope?: 'provider' | 'project' | null
+  /**
    * task-p2-1234/1979: par modelo/provider efetivo da última sessão de revisão
    * (seleção por `selectProviderChainPair` phase='review'); `null` quando o
    * gate não está ativo ou a cadeia não resolveu par.
@@ -367,6 +373,55 @@ const REVIEW_INSERT_SQL = `INSERT INTO motor_subtask_reviews
    criteria_total, criteria_answered, citations_total, citations_valid, citations_invalid,
    effort_flag, effective_verdict, divergent, warnings, files_changed, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`
+
+/**
+ * task-p2-1235/1992 — durabilização do waiter de revisão no domínio
+ * `capacity_wait_*` da tarefa dona (phase `'review'`). Espelha o UPDATE de
+ * `recordCapacityWait` do claim: relógio (`capacity_wait_since`) e alerta
+ * único (`capacity_wait_alert_at`) sobrevivem a reentradas pelo MESMO motivo;
+ * troca de motivo reinicia ambos (atribuições do MySQL leem o valor anterior
+ * para colunas ainda não atualizadas na mesma lista SET). Sem linha em
+ * `motor_execution_wait_queue` — a espera revisora é in-process com teto, e a
+ * seleção do reconciler parte dos facts (`resumeReviewCapacityWaits`).
+ * `capacity_wait_limit_value` fica NULL de propósito: o runner não conhece o
+ * limite efetivo da cota (domínio do providerCapacityDecision na reavaliação),
+ * e a projeção de UI ignora esperas sem valor — sem contrato novo.
+ * Requer migration 0125 (enum `capacity_wait_phase` + `'review'`).
+ */
+const REVIEW_CAPACITY_WAIT_PERSIST_SQL = `
+  UPDATE task_runtime_facts f
+    INNER JOIN subtarefas s ON s.tarefa_id = f.tarefa_id
+     SET f.capacity_wait_since = IF(f.capacity_wait_reason_code <=> 'review_capacity_wait' AND f.capacity_wait_since IS NOT NULL, f.capacity_wait_since, NOW()),
+         f.capacity_wait_alert_at = IF(f.capacity_wait_reason_code <=> 'review_capacity_wait', f.capacity_wait_alert_at, NULL),
+         f.capacity_wait_phase = 'review',
+         f.capacity_wait_reason_code = 'review_capacity_wait',
+         f.capacity_wait_limit_scope = ?,
+         f.capacity_wait_limit_value = NULL,
+         f.capacity_wait_provider = ?,
+         f.capacity_wait_retry_at = NULL,
+         f.updated_at = NOW()
+   WHERE s.id = ?`
+
+/**
+ * task-p2-1235/1992 — limpeza da espera revisora quando um round entrega
+ * veredito real: o waiter deixou de existir. Guarda pelo reason_code: nunca
+ * toca esperas `'provider_limit'`/`'global_limit'`/`'project_limit'`/cooldown
+ * de outros fluxos (claim/avanço fazem a própria gestão).
+ */
+const REVIEW_CAPACITY_WAIT_CLEAR_SQL = `
+  UPDATE task_runtime_facts f
+    INNER JOIN subtarefas s ON s.tarefa_id = f.tarefa_id
+     SET f.capacity_wait_phase = NULL,
+         f.capacity_wait_reason_code = NULL,
+         f.capacity_wait_limit_scope = NULL,
+         f.capacity_wait_limit_value = NULL,
+         f.capacity_wait_provider = NULL,
+         f.capacity_wait_since = NULL,
+         f.capacity_wait_retry_at = NULL,
+         f.capacity_wait_alert_at = NULL,
+         f.updated_at = NOW()
+   WHERE s.id = ?
+     AND f.capacity_wait_reason_code = 'review_capacity_wait'`
 
 /**
  * Lembrete de protocolo enviado UMA vez na mesma sessão quando a 1ª resposta
@@ -612,6 +667,7 @@ export class SubtaskReviewRunner {
               ...this.unavailableOutcome(modelsTried, attemptsMade, new Error(REVIEW_CAPACITY_WAIT_REASON)),
               chain: fullChain,
               capacityWaitReason: REVIEW_CAPACITY_WAIT_REASON,
+              capacityWaitScope: waited.scope ?? 'provider',
               reservedModel: null,
               reservedProvider: waited.provider ?? null,
             }
@@ -1537,6 +1593,33 @@ export class SubtaskReviewRunner {
         })
         if (closed) sessionKeys.push(opinion.session.sessionKey)
       }
+    }
+
+    // ---- Retomada level-triggered da espera revisora (task-p2-1235/1992) ---
+    // Round morto com teto de capacidade estourado era fail-open visível só em
+    // warnings — invisível ao reconciler, que então não tinha o que reavaliar
+    // sem evento edge. Aqui o waiter entra no domínio `capacity_wait_*` da
+    // tarefa dona (phase 'review'); round com veredito real limpa a espera.
+    // Best-effort absoluto: falha de escrita não altera o veredito nem o round
+    // (D2). Gating: persistRound só roda com a revisão ligada — flag desligada
+    // nunca chega aqui (paridade 1982: zero queries extras).
+    try {
+      const waitReason = outcome.firstOpinion.capacityWaitReason
+        ?? outcome.secondOpinion?.capacityWaitReason ?? null
+      if (resolution.effective_verdict === 'unavailable' && waitReason === REVIEW_CAPACITY_WAIT_REASON) {
+        await this.db.query(REVIEW_CAPACITY_WAIT_PERSIST_SQL, [
+          outcome.firstOpinion.capacityWaitScope
+            ?? outcome.secondOpinion?.capacityWaitScope ?? 'provider',
+          outcome.firstOpinion.reservedProvider
+            ?? outcome.secondOpinion?.reservedProvider ?? null,
+          input.subtaskId,
+        ])
+      } else if (resolution.effective_verdict !== 'unavailable') {
+        await this.db.query(REVIEW_CAPACITY_WAIT_CLEAR_SQL, [input.subtaskId])
+      }
+    } catch (error) {
+      console.warn('[review] Falha ao registrar visibilidade da espera de capacidade (veredito inalterado — D2):',
+        error instanceof Error ? error.message : String(error))
     }
 
     // ---- Eventos §6 (best-effort, depois dos registros — D2) --------------

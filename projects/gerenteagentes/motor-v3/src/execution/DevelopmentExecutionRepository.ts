@@ -2394,10 +2394,56 @@ export class MySqlDevelopmentExecutionRepository {
     }
   }
 
+  /**
+   * Task-p2-1235 subtarefa 1991 — porta de wake do ActiveExecutionSweeper
+   * para leases 'review' varridos. Reutiliza a primitiva canônica deste
+   * repositório (`wakeCapacityWaiters`): nenhum segundo emissor de
+   * TASK_READY_FOR_PROGRAMMING nasce aqui. Na MESMA transação do DELETE do
+   * lease, executado pelo sweeper: (1) limpa os flags `capacity_wait_*`
+   * (UPDATE canônico via shared/capacityWait.ts) das tarefas cujo lease
+   * morreu — flags residuais projetariam ampulheta falsa no Mapa de agentes;
+   * (2) acorda os waiters uma única vez por tarefa, deduplicado contra
+   * comando pendente no outbox, cada mensagem com raiz de correlação própria
+   * (incidente 1070 — não herda a correlação da tarefa-fonte varrida).
+   */
+  async wakeCapacityAfterReviewLeaseSweep(
+    connection: PoolConnection,
+    swept: ReadonlyArray<{ taskId: number }>,
+  ): Promise<number> {
+    const taskIds = [...new Set(swept.map(s => s.taskId).filter(id => Number.isInteger(id) && id > 0))]
+    for (const taskId of taskIds) await this.clearCapacityWait(connection, taskId)
+    return this.wakeCapacityWaiters(connection, {
+      messageId: `review-lease-sweep-${Date.now()}`,
+      dedupePendingOutbox: true,
+    })
+  }
+
   private async wakeCapacityWaiters(
     connection: PoolConnection,
-    source: { messageId: string },
+    source: { messageId: string; dedupePendingOutbox?: boolean },
   ): Promise<number> {
+    // Task-p2-1235/1991: o wake originado de varredura de leases é a repetição
+    // level-triggered do mesmo sinal — se a tarefa acordada já tem um
+    // TASK_READY_FOR_PROGRAMMING pendente/em processamento no outbox, uma nova
+    // mensagem apenas duplicaria a entrega do mesmo claim. A cláusula é
+    // opt-in: sem a flag, a SQL permanece idêntica à dos caminhos de borda
+    // existentes (claim/conclusão/release de lease DEV).
+    const dedupeClause = source.dedupePendingOutbox
+      ? `AND NOT EXISTS (
+            SELECT 1 FROM motor_outbox o
+             WHERE o.type = 'TASK_READY_FOR_PROGRAMMING'
+               AND (o.task_id COLLATE utf8mb4_unicode_ci = COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4)) COLLATE utf8mb4_unicode_ci
+                 OR o.task_id COLLATE utf8mb4_unicode_ci = CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci)
+               AND (
+                 o.status = 'pending'
+                 OR EXISTS (
+                   SELECT 1 FROM motor_message_processing_state mps
+                    WHERE mps.message_id COLLATE utf8mb4_unicode_ci = o.message_id COLLATE utf8mb4_unicode_ci
+                      AND mps.status = 'processing'
+                 )
+               )
+           )`
+      : ''
     const [rows] = await connection.query<Array<RowDataPacket & { tarefa_id: number; task_id: string }>>(
       `SELECT q.tarefa_id, COALESCE(t.external_id, CAST(t.id AS CHAR)) AS task_id
          FROM motor_execution_wait_queue q
@@ -2431,6 +2477,7 @@ export class MySqlDevelopmentExecutionRepository {
             )
           )
         ORDER BY (t.funcionalidade_id IS NULL) DESC, q.requested_at ASC, q.id ASC
+        ${dedupeClause}
         LIMIT 25 FOR UPDATE`,
     )
     for (const row of rows) {

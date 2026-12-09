@@ -257,7 +257,7 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`integration_commit_sha\` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`base_commit_sha\` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`merge_commit_sha\` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
-    \`capacity_wait_phase\` enum('analysis','development') COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    \`capacity_wait_phase\` enum('analysis','development','review') COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`capacity_wait_reason_code\` varchar(40) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`capacity_wait_limit_scope\` enum('global','project','provider','model') COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`capacity_wait_limit_value\` int unsigned DEFAULT NULL,
