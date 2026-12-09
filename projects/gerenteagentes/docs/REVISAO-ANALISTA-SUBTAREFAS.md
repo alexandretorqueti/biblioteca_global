@@ -20,7 +20,8 @@ histórico de outcomes são os sinais primários.
 
 | # | Decisão | Fonte |
 |---|---------|-------|
-| D1 | Reprovação/bloqueio só acontece pela **mesma medida dos erros do motor**: orçamento de tentativas existente (3 tentativas por modelo da cadeia, timeout global ~85 min, `worker_exhausted` → governança). **Sem teto próprio de rodadas.** | Alexandre, 30/11 |
+| D1 | Reprovação/bloqueio só acontece pela **mesma medida dos erros do motor**: orçamento de tentativas existente (3 tentativas por modelo da cadeia, timeout global ~85 min, `worker_exhausted` → governança). **Sem teto próprio de rodadas.** ⚠️ *Revisada — ver D1-rev.* | Alexandre, 30/11 |
+| D1-rev | **Revisão de D1 (08/12/2026, tarefa task-p2-1236):** a reprovação de revisão ganha **teto próprio de rodadas, configurável** (`reviewMaxAttempts`; env `MOTOR_REVIEW_MAX_ATTEMPTS`, default 2; config explícita tem precedência) registrado rodada a rodada em `motor_subtask_review_attempts` (migration 0123). O re-work **estorna a tentativa do DEV** (reprovação não consome mais o orçamento de correção — risco que motivou a revisão: esgotamento silencioso, aula do incidente 1718), cada reprovação emite **re-brief corretivo na mesma sessão**, e o esgotamento termina em **bloqueio único durável `review_attempts_exhausted`** com o veredito pendente — distinto de `worker_exhausted`; nunca loop silencioso. | Alexandre, 08/12 (task-p2-1236) |
 | D2 | Falha de infraestrutura da revisão (sem veredito após esgotar a cadeia) → **fail-open: avança, mas com registro claro** (tabela + evento + chat + operationLogger). | Alexandre, 30/11 |
 | D3 | Revisar **toda** subtarefa, inclusive `external_operation`/sem código (revisa o relatório do DEV mesmo sem diff). Flag global `MOTOR_SUBTASK_REVIEW_ENABLED`. | Alexandre, 30/11 |
 | D4 | Revisão usa a **mesma cadeia de modelos do analista** (`project_model_selection` tipo `ANALYST`, com cooldown e ordem). | Alexandre, 30/11 |
@@ -45,7 +46,8 @@ Fluxo novo (inserção entre 3 e 4):
       ├─ aprovado (confiança ≥ limiar) → passo 4
       ├─ aprovado (confiança < limiar) → 2ª opinião → desempate → passo 4 ou reprovado
       ├─ reprovado → correctiveContext = feedback+orientações → DEV corrige/discute
-      │               (consome tentativa do MESMO while → herda D1)
+      │               (re-brief na MESMA sessão; tentativa do DEV estornada →
+      │                roda sob o teto DEDICADO de revisão → D1-rev)
       └─ unavailable (cadeia esgotada/infra) → fail-open REGISTRADO → passo 4 (D2)
 ```
 
@@ -309,7 +311,9 @@ rollout gradual e rollback sem deploy:
 
 Ações novas seguem `CatalogAction` (primitivas + `onPartialFailure`); nenhuma é
 terminal — bloqueio continua pertencendo exclusivamente ao caminho `worker_exhausted`
-existente (D1).
+existente (D1), **exceto** (D1-rev, task-p2-1236) o esgotamento do teto dedicado de
+rodadas de revisão, que encerra em bloqueio único durável `review_attempts_exhausted`
+criado pelo `finishExecution` do repositório — não por ação do catálogo.
 
 ## 7. Decomposição em tarefas pequenas e verificáveis
 
@@ -420,6 +424,47 @@ T7 → T8 → T12 → T10 → T11**.
     com o gate global ligado (com gate desligado, paridade total com o fluxo
     atual); `PONTOS_DE_INCERTEZA` não entram no prompt de revisão — dependem
     da T12.
+- **D1-rev ✅ implementada (2026-12-08, tarefa task-p2-1236)** — política
+  explícita de orçamento de tentativas de revisão (substitui o "sem teto
+  próprio" original de D1; ver tabela §2):
+  - **Shared:** `motor-v3/src/shared/reviewAttemptsBudget.ts` define a
+    constante única `REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON =
+    'review_attempts_exhausted'` (quem conta e quem consome compartilham a
+    decisão — padrão das recorrências registradas em MEMORY) e
+    `buildReviewRebriefLines` (ensina ao DEV o protocolo exigido pelo gate:
+    `::DONE::`/`::NO_CHANGES::`, evidência, justificativa de fingerprint).
+  - **Contador dedicado:** `WorkerLauncher` lê `reviewMaxAttempts` (config
+    explícita > env `MOTOR_REVIEW_MAX_ATTEMPTS` > default 2; zero/ilegível cai
+    no default). Cada reprovação **estorna a tentativa do while** (o re-work de
+    revisão não consome o orçamento de correção do DEV), envia **re-brief
+    corretivo à mesma sessão** e registra a rodada; atingido o teto, o run
+    encerra em **falha única** cujo erro canônico começa pela constante e traz
+    o **veredito pendente** (resumo, rodadas, teto, modelo) — nunca loop
+    silencioso. Vale para as 4 saídas de revisão (diff e as 3 sem diff).
+  - **Persistência:** migration `0123_review_attempts_budget` cria
+    `motor_subtask_review_attempts` (uma linha por rodada: `subtarefa_id` lógico
+    sem FK, `execution_id`, `round`, `model` nullable, `outcome
+    'approved'|'rejected'|'unavailable'` varchar(20), `feedback`, `created_at`;
+    PK + `idx_subtarefa`, sem UNIQUE — deduplicação é do consumidor; rollback =
+    `DROP TABLE IF EXISTS`).
+  - **Bloqueio durável distinto:** `DevelopmentExecutionRepository.finishExecution`
+    reconhece o esgotamento pela constante (`review.blockReason` ou prefixo do
+    erro) **antes** da regex genérica de `worker_exhausted` e persiste bloqueio
+    único com `block_reason='review_attempts_exhausted'`, `block_excerpt` com o
+    veredito pendente estruturado e `recommendedAction` própria;
+    `blockerChatAlert` renderiza **título específico de revisão** na primeira
+    linha do alerta ao operador. Os dois padrões são mutuamente exclusivos —
+    nenhum motivo existente foi renomeado ou capturado.
+  - **Inalterado:** D2 fail-open (`unavailable` não consome nada), paridade
+    sem-callback, gates de flag (§6/T8), semântica de fingerprint.
+  - **Testes:** `worker-launcher-review-attempts-budget.test.ts` (loop/estorno/
+    re-brief), `worker-launcher-analyst-review.test.ts` (política configurável:
+    env, precedência de config, fallback, re-brief por reprovação com
+    maxAttempts=1), `review-attempts-exhausted-block.test.ts` (repository →
+    bloqueio durável distinto), `review-attempts-exhausted-chat-alert.test.ts`
+    (texto/ação/nao-regressão do alerta) e
+    `review-attempts-budget-migration-0123-mysql.test.ts` (suíte de ambiente,
+    MySQL real: schema, índices, boundaries e rollback).
 
 ## 8. Riscos e mitigação
 
@@ -429,7 +474,7 @@ T7 → T8 → T12 → T10 → T11**.
 | Custo/tempo extra por subtarefa | 2ª opinião só em caso fraco; revisão ~2–10 min; monitorar via `motor_subtask_reviews` |
 | Confiança autoavaliada inflada (modelo local) | V2/V3/V4 rebaixam mecanicamente; V8 calibra e no futuro corrige limiares por modelo |
 | Grounding check falso-negativo (trecho reformatado) | Normalização tolerante + política só rebaixa confiança (nunca reprova sozinha) |
-| Loop infinito DEV↔analista | D1: tentativas limitadas pelo orçamento existente + timeout global |
+| Loop infinito DEV↔analista | D1-rev: teto dedicado de rodadas de revisão (`MOTOR_REVIEW_MAX_ATTEMPTS`, default 2) + timeout global; reprovação não consome tentativas de correção do DEV e esgotamento vira bloqueio durável legível (`review_attempts_exhausted`), nunca loop silencioso |
 
 ## 9. Fora de escopo da v1
 

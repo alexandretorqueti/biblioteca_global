@@ -23,6 +23,39 @@ export class IntegrationBranchMissingError extends Error {
   }
 }
 
+/**
+ * Erro lançado quando o ref usado para semear worktree/integração está
+ * ANTES (ancestral) do tip de `origin/<base>` e a base não pode ser trazida
+ * para ele de forma segura (branch existente divergente sem merge possível,
+ * checkout compartilhado da base sujo, ou reuso sem caminho de merge).
+ *
+ * Semear de ref obsoleto é a raiz da 6ª recorrência da classe de bloqueios
+ * 3678/3680/3689-3692: a integração nascia atrás da base real, o sync de
+ * linhagem era pulado (`integration_unavailable` no primeiro boot) e o replay
+ * linear reaplicava commits de linhagem já contidos na base — conflito
+ * artificial em `migrations/meta/_journal.json` e arquivos já promovidos,
+ * queimando tentativas de subtarefas que entregaram corretamente. O bloqueio
+ * vira erro dedicado com `wait_code` estável para o preflight tratar como
+ * bloqueio acionável (sem contar como falha de execução do dev).
+ */
+export class StaleIntegrationSeedError extends Error {
+  readonly waitCode = 'stale_integration_seed'
+  constructor(
+    public readonly taskId: string,
+    public readonly branch: string,
+    public readonly seedRef: string,
+    public readonly baseRef: string,
+    public readonly detail?: string,
+  ) {
+    super(
+      `Semente obsoleta: ${branch} (ou o ref ${seedRef}) está atrás de ${baseRef} e não pôde ser atualizada com segurança. ` +
+      'A subtarefa não pode ser preparada sobre linhagem obsoleta (o replay de linhagem já promovida geraria conflito artificial em migrations/meta/_journal.json). ' +
+      `Ação: promover/avançar a branch de integração para o tip real de ${baseRef} (ou resolver o merge divergente no worktree exclusivo da integração) e desbloquear a tarefa. Detalhe: ${detail ?? 'merge/advance impossível'}`,
+    )
+    this.name = 'StaleIntegrationSeedError'
+  }
+}
+
 export interface PreparedWorktree {
   path: string
   branch: string
@@ -192,6 +225,9 @@ export class GitWorktreePreparer {
     // uma branch existente (`motor-v3/...`). O runtime usa namespace próprio.
     const taskBranch = `motor-v3-work/integration-${safeTaskId}`
     const integrationPath = resolve(this.root, safeTaskId, 'integration')
+    // Seed verificado contra origin/<base> ANTES de semear (classe 3678/3680/
+    // 3689-3692): sem ref local obsoleto atrás da base promovida.
+    await this.ensureSeedCurrentWithOriginBase({ taskId: input.taskId, repoPath, baseBranch: input.baseBranch, seedBranch: taskBranch, integrationPath })
     const integration = await this.prepareNamedWorktree(repoPath, input.baseBranch, taskBranch, integrationPath, input.taskId)
     const branch = `motor-v3-work/subtask-${safeTaskId}-${input.subtaskId}-a1`
     const path = resolve(this.root, safeTaskId, String(input.subtaskId), 'a1')
@@ -239,6 +275,13 @@ export class GitWorktreePreparer {
     const safeTaskId = input.taskId.replace(/[^a-zA-Z0-9._-]/g, '-')
     const branch = `motor-v3-work/integration-${safeTaskId}`
     const path = resolve(this.root, safeTaskId, 'integration')
+    // Seed verificado contra origin/<base> ANTES do sync de linhagem e da
+    // criação/reuso da integração (classe 3678/3680/3689-3692): se a branch
+    // já existe mas está atrás do tip real, avança com fast-forward; se a
+    // integração ainda não existe, o prepareNamedWorktree abaixo nasce do
+    // ref efetivamente verificado (ou de origin/<base> quando o ref local
+    // ficou obsoleto e foi descartado).
+    await this.ensureSeedCurrentWithOriginBase({ taskId: input.taskId, repoPath, baseBranch: input.baseBranch, seedBranch: branch, integrationPath: path })
     // Outras tarefas promovem código na base enquanto esta ainda está em
     // desenvolvimento. Sem sincronizar a linhagem antes do baseline, a subtarefa
     // é programada (e testada) sobre um checkout que não contém o que já foi
@@ -287,7 +330,83 @@ export class GitWorktreePreparer {
     } catch (error) {
       if (!/already exists/i.test(describeError(error))) throw error
     }
+    // Ref já existente e ANTERIOR ao tip de origin/<feat>: a semente nasceria
+    // obsoleta (classe 3678/3680/3689-3692). Best-effort — jamais movimentar o
+    // checkout compartilhado da base: fast-forward da ref no repositório só
+    // quando a feat não tem worktree registrado; checkout compartilhado atrás
+    // ou ref com checkout em worktree → StaleIntegrationSeedError para o
+    // preflight bloquear com motivo acionável.
+    const originRef = `origin/${baseBranch}`
+    if (await this.refExists(repoPath, originRef) && !(await this.isAncestor(repoPath, originRef, baseBranch))) {
+      const seedCommit = await this.revParse(repoPath, baseBranch)
+      const { stdout: headRef } = await execFileAsync('git', ['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: repoPath }).catch(() => ({ stdout: '' }))
+      if (headRef.trim() === baseBranch) {
+        throw new StaleIntegrationSeedError('feat-lineage', baseBranch, seedCommit, originRef, 'checkout compartilhado da feat está atrás de origin e não pode ser movimentado fora de um worktree exclusivo')
+      }
+      if (await this.branchHasWorktree(repoPath, baseBranch)) {
+        throw new StaleIntegrationSeedError('feat-lineage', baseBranch, seedCommit, originRef, 'feat com checkout em worktree e sem caminho seguro de fast-forward')
+      }
+      try {
+        await execFileAsync('git', ['branch', '-f', baseBranch, originRef], { cwd: repoPath })
+      } catch (error) {
+        throw new StaleIntegrationSeedError('feat-lineage', baseBranch, seedCommit, originRef, describeError(error))
+      }
+      const advanced = await this.revParse(repoPath, baseBranch)
+      if (advanced !== seedCommit) console.warn(`[GitWorktreePreparer] stale_feat_lineage_advanced: ${baseBranch} avançou ${seedCommit.slice(0, 8)} → ${advanced.slice(0, 8)} até ${originRef}`)
+    }
     return baseBranch
+  }
+
+  /**
+   * Garante que o ref usado para semear worktree/integração não nasce atrás
+   * do tip de `origin/<base>` da entidade (classe de bloqueios 3678/3680/
+   * 3689-3692: semente obsoleta + `integration_unavailable` no boot → replay
+   * linear de linhagem já promovida → conflito artificial em
+   * `migrations/meta/_journal.json`).
+   *
+   * Regras:
+   * - sem `origin/<base>` resolvível ou fetch indisponível → degradação
+   *   explícita ao comportamento atual com reasonCode logado (nunca bloqueia
+   *   por falta de remote);
+   * - ref-semente INEXISTENTE: é criado — de `origin/<base>` quando o ref
+   *   local informado está atrás (evita semear de ref obsoleto); ref local
+   *   inexistente → o preparador segue o caminho histórico (com log);
+   * - ref-semente existente ATRÁS do tip da base: a decisão de avançar é do
+   *   sync de linhagem (`syncIntegrationBranch` — avanço implícito quando não
+   *   há trabalho próprio, merge quando há); a verificação de seed não
+   *   movimenta ref com trabalho do programador nem duplica o sync;
+   * - ref-semente existente que CONTÉM a base (tip ou adiante) → nada a fazer.
+   */
+  private async ensureSeedCurrentWithOriginBase(input: { taskId: string; repoPath: string; baseBranch: string; seedBranch: string; integrationPath?: string }): Promise<void> {
+    const { taskId, repoPath, baseBranch, seedBranch } = input
+    const originRef = `origin/${baseBranch}`
+    let fetchAvailable = true
+    try {
+      await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repoPath })
+    } catch (error) {
+      fetchAvailable = false
+      console.warn(`[GitWorktreePreparer] fetch_unavailable ao verificar seed ${seedBranch} contra ${originRef} (taskId=${taskId}): ${describeError(error)}`)
+    }
+    if (!await this.refExists(repoPath, originRef)) {
+      console.warn(`[GitWorktreePreparer] origin_unresolved: ${originRef} ${fetchAvailable ? 'inexistente após fetch' : 'e fetch indisponível'}; seed ${seedBranch} segue sem verificação (taskId=${taskId})`)
+    }
+    if (await this.branchExists(repoPath, seedBranch)) return
+    // Semente inexistente: criar do tip real quando o ref local informado
+    // está atrás — nunca semear de ref obsoleto.
+    // Fonte do seed: tip real de origin/<base> quando resolvível e o ref local
+    // informado está atrás; caso contrário, o ref local (sequência histórica).
+    const hasOrigin = await this.refExists(repoPath, originRef)
+    const localExists = await this.refExists(repoPath, baseBranch)
+    const localBehind = hasOrigin && localExists && !(await this.isAncestor(repoPath, originRef, baseBranch))
+    const seedSource = localBehind ? originRef : baseBranch
+    if (localBehind) {
+      console.warn(`[GitWorktreePreparer] stale_seed_ref: ref local ${baseBranch} atrás de ${originRef}; seed ${seedBranch} criado do tip real (taskId=${taskId})`)
+    }
+    try {
+      await execFileAsync('git', ['branch', seedBranch, seedSource], { cwd: repoPath })
+    } catch (error) {
+      if (!/already exists/i.test(describeError(error))) throw error
+    }
   }
 
   /**
@@ -667,7 +786,19 @@ export class GitWorktreePreparer {
     const path = resolve(this.root, safeTaskId, 'integration')
     const branchExists = await execFileAsync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repo })
       .then(() => true, () => false)
-    if (!branchExists || !await this.isRegisteredWorktree(repo, path) || !await this.exists(path)) return 'skipped'
+    if (!branchExists) return 'skipped'
+    // Branch existe mas o worktree esperado foi perdido (crash/remoção manual):
+    // recriá-lo a partir da branch para que o merge da base não seja pulado
+    // (correção task-p2-1245 — sync nunca mais depende do worktree pré-existente).
+    if (!await this.isRegisteredWorktree(repo, path) || !await this.exists(path)) {
+      try {
+        await execFileAsync('git', ['worktree', 'prune'], { cwd: repo })
+        await execFileAsync('git', ['worktree', 'add', path, branch], { cwd: repo })
+      } catch (error) {
+        console.warn(`[GitWorktreePreparer] syncIntegrationBranch: falha ao recriar worktree de integração ${path} (branch ${branch}): ${describeError(error)}`)
+        return 'skipped'
+      }
+    }
 
     // A promoção faz push a partir de um worktree destacado e não movimenta a
     // ref local da base. Atualizar apenas a tracking ref preserva o checkout

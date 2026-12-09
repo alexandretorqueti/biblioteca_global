@@ -14,10 +14,26 @@ import type { GovernedFailureHandler } from '../governance/GovernedFailureHandle
 import type { FeatureFixExhaustedHook } from '../features/feature-fix-exhausted.js'
 import type { LoopAbortSignal } from '../execution/ReadLoopGuard.js'
 import { buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
+import {
+  REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON,
+  buildReviewRebriefLines,
+  type ReviewAttemptOutcome,
+} from '../shared/reviewAttemptsBudget.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { derivePairProvider } from '../execution/ProviderCapacity.js'
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * Inteiro positivo a partir de env/config, com fallback (nunca 0/negativo/NaN).
+ * Equivalente local ao helper privado de `src/review/SubtaskReviewRunner.ts`
+ * (lá é module-private; o precedente de semântica é o mesmo).
+ */
+function positiveInt(raw: unknown, fallback: number): number {
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback
+}
 
 /**
  * Interface estrutural do guardrail anti-releitura vista pelo launcher.
@@ -31,6 +47,29 @@ export interface LoopGuardHooks {
 
 export interface WorkerLauncherConfig {
   maxAttempts: number // Teto de tentativas (D6: local 2, cloud 3)
+  /**
+   * Orçamento de tentativas de revisão (tarefa task-p2-1236, política
+   * `review_attempts_budget`): substitui o D1
+   * original (docs/REVISAO-ANALISTA-SUBTAREFAS.md linha 23 — "sem teto próprio
+   * de rodadas"). A reprovação de revisão passa a ter teto dedicado,
+   * persistido rodada a rodada em `motor_subtask_review_attempts` (migration
+   * 0123), em vez de consumir as tentativas de correção do DEV.
+   * Default via env `MOTOR_REVIEW_MAX_ATTEMPTS` (2). NÃO altera a semântica de
+   * `maxAttempts` (MOTOR_WORKER_MAX_ATTEMPTS) nem a de
+   * `REVIEW_DEFAULT_ATTEMPTS_PER_MODEL` (tentativas internas por modelo da
+   * cadeia de revisão). O consumo do teto (contagem, bloqueio durável
+   * `review_attempts_exhausted` e re-brief) pertence às subtarefas 2 e 3.
+   */
+  reviewMaxAttempts?: number
+  /**
+   * Hook de persistência de cada rodada de revisão (tarefa task-p2-1236,
+   * subtarefa 2). O launcher é agnóstico de banco: a escrita em
+   * `motor_subtask_review_attempts` (migration 0123) pertence a quem injeta o
+   * hook (wiring no SubtaskExecutionConsumer, subtarefa 3). Ausente → o loop de
+   * revisão funciona, simplesmente sem registro durável adicional. Erros do
+   * hook são registrados e engolidos: nunca derrubam/alteram o run.
+   */
+  onReviewAttempt?: ReviewAttemptHook
   timeoutMs: number // Timeout por tentativa
   /** Limite total da execução, sempre menor que o timeout do broker. */
   globalTimeoutMs: number
@@ -88,6 +127,56 @@ export interface WorkerResult {
   loopAbort?: LoopAbortSignal
   /** T7 — resumo do loop de revisão do analista; ausente sem callback injetado. */
   review?: WorkerReviewSummary
+  /**
+   * Gate de capacidade na escalada (task-p2-1240): a tentativa NÃO iniciou
+   * porque o provider de destino não tem cota contada para esta execução. NÃO
+   * é falha de modelo (sem recordModelFailure/cooldown, sem tentativa
+   * consumida, sem SUBTASK_EXECUTION_FAILED): o consumidor devolve a subtarefa
+   * à fila com wait `provider_limit` ou, em `unresolved_provider`, o bloqueio
+   * durável já foi persistido na transação da decisão.
+   */
+  providerHold?: {
+    reason: 'provider_limit' | 'unresolved_provider'
+    provider?: string | null
+    limitValue?: number | null
+  }
+}
+
+/**
+ * Decisão do gate de capacidade pré-start de uma tentativa de escalada
+ * (task-p2-1240 — paridade claim/escalada, spec politica-capacidade-provider).
+ * Espelha os kinds de `ProviderChainSelection` do claim, com semântica de
+ * saída do loop: `selected` (par com cota — usar model/provider efetivos),
+ * `provider_hold` (sem cota — reter sem sessão), `unresolved_hold` (bloqueio
+ * durável já registrado — encerrar sem sessão) e `defer_chain` (nada a decidir
+ * por provider — seguir o comportamento histórico com o candidato).
+ */
+export type EscalationCapacityDecision =
+  | { kind: 'selected'; model: string; provider: string }
+  | { kind: 'provider_hold'; provider: string; limitValue: number | null }
+  | { kind: 'unresolved_hold' }
+  | { kind: 'defer_chain' }
+
+/**
+ * Hook injetado pelo SubtaskExecutionConsumer como argumento opcional NO FIM
+ * da assinatura de `executeTask` (padrão T7/T8 — posições atuais intocadas).
+ * `countedProvider` é o provider atualmente contado para a execução (semente:
+ * COALESCE payload.reservedProvider → subtarefas.provider); ausente = hook não
+ * é injetado e o loop segue byte-a-byte o comportamento histórico.
+ * `providerOf` resolve o provider efetivo do candidato (coluna `provider` da
+ * cadeia ?? prefixo `org/model`), e `decide` percorre a sub-cadeia a partir do
+ * candidato numa única transação MySQL (contagem + updates + auditoria antes
+ * do retorno — zero janela entre contar e usar).
+ */
+export interface EscalationCapacityHook {
+  countedProvider: string
+  providerOf?: (model: string) => string | null
+  decide: (
+    context: PrimitiveContext,
+    candidate: string,
+    subChain: readonly string[],
+    countedProvider: string,
+  ) => Promise<EscalationCapacityDecision>
 }
 
 export interface WrongCheckoutDiagnostic {
@@ -155,11 +244,46 @@ export type AnalystReviewCallback = (
   context: PrimitiveContext,
 ) => AnalystReviewResult | Promise<AnalystReviewResult>
 
+/**
+ * Registro canônico de uma rodada de revisão para persistência (tarefa
+ * task-p2-1236). Espelha as colunas de `motor_subtask_review_attempts`
+ * (migration 0123): round/model/outcome/feedback; `subtarefa_id` e
+ * `execution_id` vêm do contexto pelo hook.
+ */
+export interface ReviewAttemptRecord {
+  /** Rodada da revisão no loop (mesmo `round` do pedido ao revisor). */
+  round: number
+  outcome: ReviewAttemptOutcome
+  model?: string
+  /** Feedback enviado como correção (reprovação) ou mensagem de erro (fail-open). */
+  feedback?: string
+  /** DEV discutiu em vez de corrigir (fingerprint inalterado na reprovação). */
+  devJustification?: string | null
+  /** true quando ESTA reprovação esgotou o teto dedicado (`reviewMaxAttempts`). */
+  budgetExhausted?: boolean
+}
+
+/** Hook injetável de gravação de tentativa de revisão (launcher sem banco). */
+export type ReviewAttemptHook = (
+  record: ReviewAttemptRecord,
+  context: PrimitiveContext,
+) => void | Promise<void>
+
 /** Resumo da revisão exposto em `WorkerResult.review` (T7). */
 export interface WorkerReviewSummary {
   verdict?: 'aprovado' | 'reprovado' | 'unavailable'
   /** Rodadas de revisão executadas até a conclusão do loop. */
   rounds: number
+  /** Reprovações acumuladas (orçamento de revisão; presente quando > 0, tarefa task-p2-1236). */
+  rejections?: number
+  /** Teto dedicado aplicado (`reviewMaxAttempts`); presente só no sumário de esgotamento. */
+  reviewMaxAttempts?: number
+  /**
+   * Motivo durável canônico quando o run encerrou por esgotamento do orçamento
+   * de revisão (`review_attempts_exhausted`) — distinto do bloqueio genérico de
+   * tentativas do worker. Consumido pela subtarefa 3 (bloqueio único).
+   */
+  blockReason?: string
   confidenceEffective?: number
   warnings?: string[]
   error?: string
@@ -180,6 +304,7 @@ export class WorkerLauncher {
   constructor(config: Partial<WorkerLauncherConfig> = {}) {
     this.config = {
       maxAttempts: config.maxAttempts ?? 3,
+      reviewMaxAttempts: config.reviewMaxAttempts ?? positiveInt(process.env.MOTOR_REVIEW_MAX_ATTEMPTS, 2),
       timeoutMs: config.timeoutMs ?? 4_800_000, // 80 minutos
       globalTimeoutMs: config.globalTimeoutMs ?? Number(process.env.MOTOR_WORKER_GLOBAL_TIMEOUT_MS ?? 5_100_000), // 85 minutos
       handoffSessionOnTimeout: config.handoffSessionOnTimeout ?? false,
@@ -187,6 +312,7 @@ export class WorkerLauncher {
       sandboxRoot: config.sandboxRoot ?? '/data/workspace/agentes/motor-v3/worktrees',
       governedFailureHandler: config.governedFailureHandler,
       onFeatureFixExhausted: config.onFeatureFixExhausted,
+      onReviewAttempt: config.onReviewAttempt,
       loopGuards: config.loopGuards,
     }
   }
@@ -205,6 +331,7 @@ export class WorkerLauncher {
     allowLegacyNoCodeEvidence = false,
     completionKind: string | null = null,
     runAnalystReview?: AnalystReviewCallback,
+    escalationCapacity?: EscalationCapacityHook,
   ): Promise<WorkerResult> {
     // Deve ser menor que o timeout do RabbitMQ. A espera abaixo é limitada ao
     // orçamento restante da entrega, incluindo preparação e baseline.
@@ -227,15 +354,51 @@ export class WorkerLauncher {
     let reviewPreviousFeedback: string | null = null
     let reviewFingerprintAtRejection: string | null = null
     let reviewSummary: WorkerReviewSummary | undefined
+    // task-p2-1236 (subtarefa 2) — contador PRÓPRIO de reprovações de revisão.
+    // Substitui o D1 original: a reprovação não consome mais as tentativas de
+    // correção do DEV (`attempts`/`maxAttempts`); o re-work é limitado só por
+    // `reviewRejections` < `reviewMaxAttempts` + timeout global existente.
+    let reviewRejections = 0
+    // Resultado terminal único quando o orçamento de revisão esgota (motivo
+    // durável `review_attempts_exhausted`); o chamador apenas o devolve.
+    let reviewExhaustedResult: WorkerResult | null = null
+    // Leitura do resultado esgotado nos call sites. O pass SEMPRE popula
+    // `reviewExhaustedResult` antes de devolver 'exhausted'; o fallback só
+    // existe para o tipo (inatingível em runtime) e preserva o motivo durável.
+    const takeReviewExhaustedResult = (): WorkerResult => reviewExhaustedResult ?? {
+      success: false,
+      error: `${REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON}: orçamento de rodadas de revisão esgotado com veredito reprovado pendente (detalhes do pass indisponíveis).`,
+      attempts,
+      failures,
+    }
+    // Hook de gravação da rodada (persistência é de quem injeta; launcher é
+    // agnóstico de banco). Sem hook → no-op. Erros do hook são engolidos com
+    // warn: registro nenhum pode derrubar/desviar o run da revisão.
+    const recordReviewAttempt = async (record: ReviewAttemptRecord): Promise<void> => {
+      const hook = this.config.onReviewAttempt
+      if (!hook) return
+      try {
+        await hook(record, context)
+      } catch (error: unknown) {
+        context.logger?.warn('[WorkerLauncher] Falha no hook onReviewAttempt (registro ignorado; revisão segue)', {
+          round: record.round,
+          outcome: record.outcome,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }
     // T7/D3 — mecanismo ÚNICO de decisão da revisão do analista. É chamado pelo
     // bloco gate→sucesso (materialKind='diff') e pelas quatro saídas antecipadas
     // sem diff do while (materialKind='relatorio'), sem duplicar o bloco. Sem o
     // callback injetado é no-op ('no-review'): todos os retornos originais
     // permanecem byte-idênticos. 'rejected' significa que a reprovação já foi
     // registrada aqui dentro (failure, lastError, correctiveContext para a
-    // MESMA sessão, round++, generation++); a tentativa consumida é a do próprio
-    // while (D1, sem teto próprio) — ao chamador basta `continue`.
-    type AnalystReviewPassOutcome = 'no-review' | 'proceed' | 'rejected'
+    // MESMA sessão, round++, generation++, re-brief corretivo e estorno da
+    // tentativa do while); ao chamador basta `continue`. 'exhausted' significa
+    // que o orçamento dedicado de revisão esgotou: o chamador deve ENCERRAR o
+    // run imediatamente devolvendo `reviewExhaustedResult` (falha única com
+    // motivo durável `review_attempts_exhausted`) — nunca `continue`.
+    type AnalystReviewPassOutcome = 'no-review' | 'proceed' | 'rejected' | 'exhausted'
     const runAnalystReviewPass = async (args: {
       response: string
       hasChanges: boolean
@@ -257,7 +420,7 @@ export class WorkerLauncher {
           globalTimeoutMs,
           attempts: args.attempts,
         })
-        reviewSummary = { rounds: reviewRound, skipped: 'deadline' }
+        reviewSummary = { rounds: reviewRound, ...(reviewRejections > 0 ? { rejections: reviewRejections } : {}), skipped: 'deadline' }
         return 'proceed'
       }
       // (e) Fingerprint status+diff da entrega atual: inalterado desde a
@@ -302,13 +465,30 @@ export class WorkerLauncher {
           round: reviewRound,
           error: failOpenError,
         })
-        reviewSummary = { verdict: 'unavailable', rounds: reviewRound, error: failOpenError }
+        await recordReviewAttempt({
+          round: reviewRound,
+          outcome: 'unavailable',
+          ...(args.model ? { model: args.model } : {}),
+          feedback: failOpenError,
+        })
+        reviewSummary = {
+          verdict: 'unavailable',
+          rounds: reviewRound,
+          ...(reviewRejections > 0 ? { rejections: reviewRejections } : {}),
+          error: failOpenError,
+        }
         return 'proceed'
       }
       if (reviewVerdict === 'aprovado') {
+        await recordReviewAttempt({
+          round: reviewRound,
+          outcome: 'approved',
+          ...(args.model ? { model: args.model } : {}),
+        })
         reviewSummary = {
           verdict: 'aprovado',
           rounds: reviewRound,
+          ...(reviewRejections > 0 ? { rejections: reviewRejections } : {}),
           ...(typeof reviewOutcome?.confidenceEffective === 'number' ? { confidenceEffective: reviewOutcome.confidenceEffective } : {}),
           ...(Array.isArray(reviewOutcome?.warnings) && reviewOutcome.warnings.length > 0 ? { warnings: [...reviewOutcome.warnings] } : {}),
         }
@@ -322,17 +502,26 @@ export class WorkerLauncher {
           round: reviewRound,
           error: reviewOutcome?.error,
         })
+        await recordReviewAttempt({
+          round: reviewRound,
+          outcome: 'unavailable',
+          ...(args.model ? { model: args.model } : {}),
+          ...(reviewOutcome?.error ? { feedback: reviewOutcome.error } : {}),
+        })
         reviewSummary = {
           verdict: 'unavailable',
           rounds: reviewRound,
+          ...(reviewRejections > 0 ? { rejections: reviewRejections } : {}),
           ...(reviewOutcome?.error ? { error: reviewOutcome.error } : {}),
           ...(Array.isArray(reviewOutcome?.warnings) && reviewOutcome.warnings.length > 0 ? { warnings: [...reviewOutcome.warnings] } : {}),
         }
         return 'proceed'
       }
-      // Reprovado: feedback vira correctiveContext (injetado sob o cabeçalho
-      // CORREÇÃO OBRIGATÓRIA existente) e consome a tentativa já contada deste
-      // while (D1 — sem teto próprio de rodadas).
+      // Reprovado: o feedback vira correctiveContext (injetado sob o cabeçalho
+      // CORREÇÃO OBRIGATÓRIA existente) e consome o orçamento PRÓPRIO de
+      // revisão (task-p2-1236, subtarefa 2) — nunca uma tentativa de correção
+      // do DEV: a iteração do while é estornada e o re-work segue limitado só
+      // por `reviewRejections`/`reviewMaxAttempts` + timeout global.
       const reasons = (Array.isArray(reviewOutcome?.reasons) ? reviewOutcome.reasons : [])
         .map((item) => String(item).trim())
         .filter((item) => item.length > 0)
@@ -369,11 +558,87 @@ export class WorkerLauncher {
       })
       lastError = `Revisão do analista reprovou a entrega (rodada ${reviewRound})`
       failures.push({ attempt: args.attempts, ...(args.model ? { model: args.model } : {}), error: lastError })
+      // (a) Contador próprio + registro durável da rodada (hook injetado; o
+      // WorkerLauncher não toca no banco). O registro acontece também na
+      // reprovação terminal do esgotamento — nenhuma rodada fica invisível.
+      reviewRejections += 1
+      const reviewMaxAttempts = this.config.reviewMaxAttempts ?? 2
+      const budgetExhausted = reviewRejections >= reviewMaxAttempts
+      await recordReviewAttempt({
+        round: reviewRound,
+        outcome: 'rejected',
+        ...(args.model ? { model: args.model } : {}),
+        feedback,
+        devJustification,
+        ...(budgetExhausted ? { budgetExhausted: true } : {}),
+      })
+      if (budgetExhausted) {
+        // (a) Esgotado o teto de revisão: NÃO `continue`. O run termina agora
+        // com uma ÚNICA falha de motivo durável específico, trazendo o veredito
+        // pendente, as rodadas e o modelo — nunca loop silencioso, nunca o
+        // bloqueio genérico de tentativas do worker.
+        context.logger?.error('[WorkerLauncher] Orçamento de tentativas de revisão esgotado; encerrando run com motivo durável distinto', {
+          round: reviewRound,
+          rejections: reviewRejections,
+          reviewMaxAttempts,
+          model: args.model ?? null,
+        })
+        const errorText = [
+          `${REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON}: o revisor reprovou a entrega em ${reviewRejections} rodada(s) de reprovação`,
+          `(teto dedicado reviewMaxAttempts=${reviewMaxAttempts}; rodadas totais de revisão: ${reviewRound}; modelo: ${args.model ?? 'indeterminado (modelo único da tentativa)'}).`,
+          `Veredito pendente: ${summaryText}`,
+          ...(reasons.length > 0 ? [`Motivos: ${reasons.join(' | ')}`] : []),
+        ].join(' ')
+        reviewExhaustedResult = {
+          success: false,
+          error: errorText,
+          attempts: args.attempts,
+          ...(args.model ? { model: args.model } : {}),
+          failures,
+          review: {
+            verdict: 'reprovado',
+            rounds: reviewRound,
+            rejections: reviewRejections,
+            reviewMaxAttempts,
+            blockReason: REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON,
+          },
+        }
+        return 'exhausted'
+      }
+      // (b) Dentro do orçamento: rework na MESMA sessão via correctiveContext,
+      // com a tentativa do while estornada (a reprovação não incrementa as
+      // tentativas de correção do DEV).
       correctiveContext = feedback
       reusableSessionModel = args.model
       reviewPreviousFeedback = feedback
       reviewFingerprintAtRejection = reviewFingerprint
+      attempts--
       context.generation++
+      // (c) Re-brief corretivo (lição do incidente 1718: o modelo precisa saber
+      // do protocolo que o gate exige ANTES de ser cobrado): linhas canônicas
+      // do subtask-1 — marcadores ::DONE::/::NO_CHANGES:: (buildNoChangesInstruction),
+      // evidência por item (comandos/resultados) e justificativa técnica —
+      // enviadas imediatamente à MESMA sessão, antes do `continue`.
+      const rebriefMessage = buildReviewRebriefLines({
+        summary: summaryText,
+        guidance: guidance.length > 0 ? guidance.join('; ') : null,
+      }).join('\n')
+      try {
+        const rebriefResult = await sendMessage.handler(context, { message: rebriefMessage })
+        if (!rebriefResult.success) {
+          // Melhor esforço: falha de entrega do re-brief não converte reprovação
+          // em falha de worker; o correctiveContext segue no `continue`.
+          context.logger?.warn('[WorkerLauncher] Re-brief corretivo da revisão não entregue à sessão', {
+            round: reviewRound,
+            error: rebriefResult.error,
+          })
+        }
+      } catch (error: unknown) {
+        context.logger?.warn('[WorkerLauncher] Exceção ao enviar re-brief corretivo da revisão', {
+          round: reviewRound,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
       return 'rejected'
     }
     // Sem configuração explícita, preserva o comportamento do Console. Com
@@ -383,6 +648,10 @@ export class WorkerLauncher {
     // o último modelo pode receber o diagnóstico das regressões e corrigi-las
     // até o teto operacional configurado.
     const maximumAttempts = this.config.maxAttempts
+    // Gate de capacidade da escalada (task-p2-1240): provider atualmente contado
+    // para esta execução. `selected` com cota obtida atualiza o valor (quem conta
+    // = quem usa); sem hook, a variável não tem efeito algum no fluxo.
+    let escalationCountedProvider = escalationCapacity?.countedProvider.trim() ?? ''
 
     while (attempts < maximumAttempts) {
       // Verifica timeout global
@@ -394,7 +663,58 @@ export class WorkerLauncher {
         break
       }
       
-      const model = candidates[attempts] ?? candidates[candidates.length - 1]
+      let model = candidates[attempts] ?? candidates[candidates.length - 1]
+      // Gate de capacidade pré-start (task-p2-1240, paridade claim/escalada):
+      // nenhuma tentativa pode abrir sessão em provider cuja cota esta execução
+      // não tem. Só dispara quando o provider efetivo do candidato difere do
+      // contado; hold NÃO consome tentativa, NÃO passa por recordModelFailure e
+      // NÃO publica falha — sai com `providerHold` (precedente: loopAbort).
+      if (escalationCapacity && model && escalationCountedProvider) {
+        const candidateProvider = escalationCapacity.providerOf
+          ? escalationCapacity.providerOf(model)
+          : derivePairProvider({ model })
+        const sameProvider = String(candidateProvider ?? '').trim().toLowerCase() === escalationCountedProvider.toLowerCase()
+        if (!sameProvider) {
+          const subChain = candidates
+            .slice(Math.min(attempts, candidates.length - 1))
+            .filter((candidate): candidate is string => Boolean(candidate))
+          const decision = await escalationCapacity.decide(context, model, subChain, escalationCountedProvider)
+          if (decision.kind === 'provider_hold') {
+            context.logger?.warn('[WorkerLauncher] Escalada retida pelo gate de capacidade do provider', {
+              candidate: model,
+              provider: decision.provider,
+              counted: escalationCountedProvider,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: `Sem cota no provider de destino da escalada (${decision.provider}); subtarefa retida em espera de capacidade`,
+              providerHold: { reason: 'provider_limit', provider: decision.provider, limitValue: decision.limitValue },
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          if (decision.kind === 'unresolved_hold') {
+            context.logger?.warn('[WorkerLauncher] Escalada bloqueada: cadeia com provider não derivável (bloqueio durável registrado)', {
+              candidate: model,
+              counted: escalationCountedProvider,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: 'Escalada bloqueada: provider não derivável na cadeia (bloqueio durável registrado na transação da decisão)',
+              providerHold: { reason: 'unresolved_provider' },
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          if (decision.kind === 'selected') {
+            escalationCountedProvider = decision.provider
+            if (decision.model && decision.model !== model) model = decision.model
+          }
+          // 'defer_chain' → segue comportamento histórico com o candidato.
+        }
+      }
       attempts++
       lastModel = model
       context.model = model
@@ -583,6 +903,7 @@ export class WorkerLauncher {
                 response, hasChanges: false, materialKind: 'relatorio', noChangesDeclared: true,
                 verifyData: verifyResult.data, attempts, model,
               })
+              if (noDiffReview === 'exhausted') return takeReviewExhaustedResult()
               if (noDiffReview === 'rejected') continue
               return { success: true, response, hasChanges: false, noChangesNeeded: true, buildPassed: true, attempts, ...(model ? { model } : {}), ...(reviewSummary ? { review: reviewSummary } : {}) }
             }
@@ -591,6 +912,7 @@ export class WorkerLauncher {
                 response, hasChanges: false, materialKind: 'relatorio', noChangesDeclared: true,
                 verifyData: verifyResult.data, attempts, model,
               })
+              if (noDiffReview === 'exhausted') return takeReviewExhaustedResult()
               if (noDiffReview === 'rejected') continue
               return { success: true, response, hasChanges: false, buildPassed: true, attempts, ...(model ? { model } : {}), ...(reviewSummary ? { review: reviewSummary } : {}) }
             }
@@ -600,6 +922,7 @@ export class WorkerLauncher {
                 response, hasChanges: false, materialKind: 'relatorio', noChangesDeclared: true,
                 verifyData: verifyResult.data, attempts, model,
               })
+              if (noDiffReview === 'exhausted') return takeReviewExhaustedResult()
               if (noDiffReview === 'rejected') continue
               return { success: true, response, hasChanges: false, noChangesNeeded: true, buildPassed: true, attempts, ...(model ? { model } : {}), ...(reviewSummary ? { review: reviewSummary } : {}) }
             }
@@ -624,6 +947,7 @@ export class WorkerLauncher {
                   response, hasChanges: false, materialKind: 'relatorio', noChangesDeclared: true,
                   verifyData: verifyResult.data, attempts, model,
                 })
+                if (noDiffReview === 'exhausted') return takeReviewExhaustedResult()
                 if (noDiffReview === 'rejected') continue
                 return {
                   success: true, response, hasChanges: false, noChangesNeeded: true, legacyNoCodeChange: true,
@@ -697,6 +1021,7 @@ export class WorkerLauncher {
             attempts,
             model,
           })
+          if (reviewPass === 'exhausted') return takeReviewExhaustedResult()
           if (reviewPass === 'rejected') continue
 
           // Sucesso!

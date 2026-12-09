@@ -8,7 +8,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
-  Divider, Drawer, IconButton, Paper, Stack, Tab, Tabs, TextField, Tooltip, Typography,
+  Divider, Drawer, IconButton, Paper, Stack, Tab, Table, TableBody, TableCell,
+  TableHead, TableRow, Tabs, TextField, Tooltip, Typography,
   LinearProgress, useMediaQuery,
 } from "@mui/material"
 import { useTheme } from "@mui/material/styles"
@@ -35,8 +36,24 @@ import { useDetailPanelResize } from "./DetailPanelResize"
 import OperationalFeedPanel from "./OperationalFeedPanel"
 import FuncionalidadesPanel from "./FuncionalidadesPanel"
 import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot } from "./operational-feed-adapter"
+import { REVIEW_PENALIDADES, type CalibracaoRevisaoItem, type CalibracaoRevisaoPenalidade, type DistribuicaoRodadasItem } from "../api/calibracao-revisao"
+import { formatarPercent } from "../api/calibracao-modelos"
 
 export const componentId = "gerenteagentes-operation-map"
+
+/**
+ * Formata médias numéricas do painel de calibração (score, rodadas/tarefa).
+ * `null`/não-finito vira "—" — mesma convenção visual de `formatarPercent`
+ * (biblioteca/MUI, sem componente próprio).
+ */
+function formatarMediaNumerica(valor: number | null | undefined, digito = 1): string {
+  return valor === null || valor === undefined || !Number.isFinite(valor) ? "—" : valor.toFixed(digito)
+}
+
+/** Célula de penalidade: ocorrências observadas e o rebaixamento derivado (tabela V6). */
+function formatarPenalidadeRevisao(p: CalibracaoRevisaoPenalidade): string {
+  return p.ocorrencias === 0 ? "—" : `${p.ocorrencias}× → −${p.pontos}`
+}
 
 interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null }
 interface DbSubtask { id: number; seq: number; titulo: string; descricao?: string | null; scope?: string | null; acceptanceCriteria?: unknown; status: string; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null }
@@ -280,6 +297,13 @@ export default function OperationMapScreen() {
   const mapProjectRef = useRef<number | null>(null)
   const mapLastSequenceRef = useRef<number | undefined>(undefined)
   const [timezone, setTimezone] = useState<string>(DEFAULT_TIMEZONE)
+  // Calibração da revisão (task-p2-1237, subtarefa 3): agregados de
+  // motor_subtask_reviews lidos de GET /gerenteagentes/relatorios/calibracao-revisao
+  // na carga inicial. A seção é recolhida por padrão para não poluir o mapa.
+  const [calibracaoRevisao, setCalibracaoRevisao] = useState<{ itens: CalibracaoRevisaoItem[]; distribuicaoRodadas: DistribuicaoRodadasItem[] } | null>(null)
+  const [calibracaoRevisaoLoading, setCalibracaoRevisaoLoading] = useState(false)
+  const [calibracaoRevisaoError, setCalibracaoRevisaoError] = useState<string | null>(null)
+  const [calibracaoRevisaoOpen, setCalibracaoRevisaoOpen] = useState(false)
 
   const loadTimezone = useCallback(async () => {
     if (!bundle) return
@@ -396,6 +420,23 @@ export default function OperationMapScreen() {
       if (selectedId === id) setDurationsLoading(false)
     }
   }, [bundle, selectedId])
+  const loadCalibracaoRevisao = useCallback(async () => {
+    if (!bundle) { setCalibracaoRevisaoLoading(false); return }
+    setCalibracaoRevisaoLoading(true)
+    setCalibracaoRevisaoError(null)
+    try {
+      const result = await bundle.http.request<{ itens?: CalibracaoRevisaoItem[]; distribuicaoRodadas?: DistribuicaoRodadasItem[] }>("GET", "/gerenteagentes/relatorios/calibracao-revisao", { auth: "access" })
+      setCalibracaoRevisao({
+        itens: Array.isArray(result?.itens) ? result.itens : [],
+        distribuicaoRodadas: Array.isArray(result?.distribuicaoRodadas) ? result.distribuicaoRodadas : [],
+      })
+    } catch (e) {
+      setCalibracaoRevisao(null)
+      setCalibracaoRevisaoError(e instanceof Error ? e.message : "Não foi possível carregar a calibração da revisão.")
+    } finally {
+      setCalibracaoRevisaoLoading(false)
+    }
+  }, [bundle])
   const refreshSelected = useCallback(async (id: number) => { await Promise.all([loadDetail(id), loadOperations(id), loadSubtasks(id), loadChat(id), loadTaskSolucoes(id)]) }, [loadDetail, loadOperations, loadSubtasks, loadChat, loadTaskSolucoes])
 
   // Rolagem automática do histórico do chat: sempre que mensagens forem
@@ -418,7 +459,7 @@ export default function OperationMapScreen() {
 
   // Carga inicial (REST) — projetos, tarefas, atividade do motor
   // A atualização posterior acontece exclusivamente por WebSocket.
-  useEffect(() => { void loadTasks(); void loadProjects(); void loadActivity(); void loadMotorState(); void loadTimezone() }, [loadTasks, loadProjects, loadActivity, loadMotorState, loadTimezone])
+  useEffect(() => { void loadTasks(); void loadProjects(); void loadActivity(); void loadMotorState(); void loadTimezone(); void loadCalibracaoRevisao() }, [loadTasks, loadProjects, loadActivity, loadMotorState, loadTimezone, loadCalibracaoRevisao])
 
   // Subtask 1774: auto-seleção de tarefa pedida via bg:navigate (badge
   // "Ver tarefa no mapa" na grid de Projetos, sino, telas irmãs). Enquanto a
@@ -1022,6 +1063,156 @@ export default function OperationMapScreen() {
     </Stack>
   }
 
+  // Seção discreta de calibração da revisão (task-p2-1237, subtarefa 3): só
+  // componentes da biblioteca global/MUI já usados no projeto; recolhida por
+  // padrão; estados loading/erro/vazio explícitos.
+  const renderCalibracaoRevisaoSection = () => {
+    const temDados = !!calibracaoRevisao && (calibracaoRevisao.itens.length > 0 || calibracaoRevisao.distribuicaoRodadas.length > 0)
+    return (
+      <Paper variant="outlined" sx={{ p: 1.25 }} data-testid="calibracao-revisao-section">
+        <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+          <Box sx={{ minWidth: 0 }}>
+            <Typography variant="subtitle2">Calibração da revisão</Typography>
+            <Typography variant="caption" color="text.secondary">
+              Rodadas, vereditos, penalidades (−{REVIEW_PENALIDADES.porCitacaoFantasma}/−{REVIEW_PENALIDADES.porCriterioFaltante}/−{REVIEW_PENALIDADES.esforcoImplausivel}), score vs desfecho e fail-opens — insumo para ajustar limiar e penalidades. Somente leitura.
+            </Typography>
+          </Box>
+          <Stack direction="row" spacing={1} alignItems="center" flexShrink={0}>
+            {calibracaoRevisaoLoading && <CircularProgress size={18} aria-label="Carregando calibração da revisão" data-testid="calibracao-revisao-loading" />}
+            {!calibracaoRevisaoLoading && calibracaoRevisaoError && <Typography variant="caption" color="warning.main" data-testid="calibracao-revisao-header-error">erro ao carregar</Typography>}
+            {!calibracaoRevisaoLoading && !calibracaoRevisaoError && temDados && <Chip size="small" variant="outlined" data-testid="calibracao-revisao-badge" label={`${calibracaoRevisao!.itens.length} grupo(s)`} />}
+            <IconButton size="small" aria-label={calibracaoRevisaoOpen ? "Ocultar métricas de calibração da revisão" : "Mostrar métricas de calibração da revisão"} data-testid="calibracao-revisao-toggle" onClick={() => setCalibracaoRevisaoOpen(open => !open)}>
+              {calibracaoRevisaoOpen ? <ExpandLessRounded /> : <ExpandMoreRounded />}
+            </IconButton>
+          </Stack>
+        </Stack>
+        {calibracaoRevisaoOpen && <Box sx={{ mt: 1.25, display: "grid", gap: 1.5 }}>
+          {calibracaoRevisaoError && <Alert severity="error" data-testid="calibracao-revisao-error">{calibracaoRevisaoError}</Alert>}
+          {!calibracaoRevisaoError && calibracaoRevisaoLoading && <Stack alignItems="center" sx={{ py: 2 }}><CircularProgress size={24} /></Stack>}
+          {!calibracaoRevisaoError && !calibracaoRevisaoLoading && !temDados && <Alert severity="info" data-testid="calibracao-revisao-empty">Nenhuma opinião de revisão registrada ainda — as métricas aparecem quando houver dados em motor_subtask_reviews.</Alert>}
+          {!calibracaoRevisaoError && !calibracaoRevisaoLoading && temDados && <>
+            <Box sx={{ overflowX: "auto" }}>
+              <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5 }}>Rodadas e vereditos por funcionalidade</Typography>
+              <Table size="small" data-testid="calibracao-revisao-tabela-vereditos">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Funcionalidade</TableCell>
+                    <TableCell align="right">Opiniões</TableCell>
+                    <TableCell align="right">Rodadas</TableCell>
+                    <TableCell align="right">Média rodadas/tarefa</TableCell>
+                    <TableCell align="right">Aceite</TableCell>
+                    <TableCell align="right">Reprovado</TableCell>
+                    <TableCell align="right">Indisponível</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {calibracaoRevisao!.itens.map((item, index) => (
+                    <TableRow key={`ver-${item.funcionalidade}`} hover data-testid={`calibracao-revisao-row-${index}`}>
+                      <TableCell>{item.funcionalidade}</TableCell>
+                      <TableCell align="right">{item.opinioes}</TableCell>
+                      <TableCell align="right">{item.rodadas}</TableCell>
+                      <TableCell align="right">{formatarMediaNumerica(item.mediaRodadasPorTarefa)}</TableCell>
+                      <TableCell align="right">{formatarPercent(item.taxaAceite)}</TableCell>
+                      <TableCell align="right">{formatarPercent(item.taxaReprovacao)}</TableCell>
+                      <TableCell align="right">{formatarPercent(item.taxaIndisponivel)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Box>
+            <Box sx={{ overflowX: "auto" }}>
+              <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5 }}>Penalidades por tipo e score médio vs desfecho real</Typography>
+              <Table size="small" data-testid="calibracao-revisao-tabela-penalidades">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Funcionalidade</TableCell>
+                    <TableCell align="right">Citações fantasma (−{REVIEW_PENALIDADES.porCitacaoFantasma}/ocorr.)</TableCell>
+                    <TableCell align="right">Critérios faltantes (−{REVIEW_PENALIDADES.porCriterioFaltante}/ocorr.)</TableCell>
+                    <TableCell align="right">Esforço implausível (−{REVIEW_PENALIDADES.esforcoImplausivel}/ocorr.)</TableCell>
+                    <TableCell align="right">Total</TableCell>
+                    <TableCell align="right">Score médio</TableCell>
+                    <TableCell align="right">Score survived</TableCell>
+                    <TableCell align="right">Score regressed</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {calibracaoRevisao!.itens.map(item => (
+                    <TableRow key={`pen-${item.funcionalidade}`} hover>
+                      <TableCell>{item.funcionalidade}</TableCell>
+                      <TableCell align="right">{formatarPenalidadeRevisao(item.penalidades.citacoesFantasma)}</TableCell>
+                      <TableCell align="right">{formatarPenalidadeRevisao(item.penalidades.criteriosFaltantes)}</TableCell>
+                      <TableCell align="right">{formatarPenalidadeRevisao(item.penalidades.esforcoImplausivel)}</TableCell>
+                      <TableCell align="right">{item.penalidades.totalPontos === 0 ? "—" : `−${item.penalidades.totalPontos}`}</TableCell>
+                      <TableCell align="right">{formatarMediaNumerica(item.scores.medio)}</TableCell>
+                      <TableCell align="right">{formatarMediaNumerica(item.scores.medioSurvived)}</TableCell>
+                      <TableCell align="right">{formatarMediaNumerica(item.scores.medioRegressed)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Box>
+            <Box sx={{ overflowX: "auto" }}>
+              <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5 }}>Desfecho real e fail-open por aviso</Typography>
+              <Table size="small" data-testid="calibracao-revisao-tabela-desfecho">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Funcionalidade</TableCell>
+                    <TableCell align="right">Survived</TableCell>
+                    <TableCell align="right">Regressed</TableCell>
+                    <TableCell align="right">Pendente</TableCell>
+                    <TableCell align="right">Indisponíveis</TableCell>
+                    <TableCell align="right">Segunda opinião</TableCell>
+                    <TableCell align="right">Baixa confiança</TableCell>
+                    <TableCell align="right">Mono-modelo</TableCell>
+                    <TableCell align="right">S/ justificativa</TableCell>
+                    <TableCell align="right">Capacity wait</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {calibracaoRevisao!.itens.map(item => (
+                    <TableRow key={`dfo-${item.funcionalidade}`} hover>
+                      <TableCell>{item.funcionalidade}</TableCell>
+                      <TableCell align="right">{item.scores.survived}</TableCell>
+                      <TableCell align="right">{item.scores.regressed}</TableCell>
+                      <TableCell align="right">{item.scores.outcomePendente}</TableCell>
+                      <TableCell align="right">{item.failOpen.unavailable}</TableCell>
+                      <TableCell align="right">{item.failOpen.porAviso.secondOpinionUnavailable}</TableCell>
+                      <TableCell align="right">{item.failOpen.porAviso.baixaConfiancaAmbas}</TableCell>
+                      <TableCell align="right">{item.failOpen.porAviso.singleModelChain}</TableCell>
+                      <TableCell align="right">{item.failOpen.porAviso.justificativaAusente}</TableCell>
+                      <TableCell align="right">{item.failOpen.porAviso.reviewCapacityWait}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Box>
+            {calibracaoRevisao!.distribuicaoRodadas.length > 0 && <Box sx={{ overflowX: "auto" }}>
+              <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5 }}>Histograma de rodadas por tarefa</Typography>
+              <Table size="small" data-testid="calibracao-revisao-tabela-histograma">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Funcionalidade</TableCell>
+                    <TableCell align="right">Rodadas</TableCell>
+                    <TableCell align="right">Tarefas</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {calibracaoRevisao!.distribuicaoRodadas.map(item => (
+                    <TableRow key={`hist-${item.funcionalidade}-${item.rodadas}`} hover>
+                      <TableCell>{item.funcionalidade}</TableCell>
+                      <TableCell align="right">{item.rodadas}</TableCell>
+                      <TableCell align="right">{item.tarefas}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Box>}
+          </>}
+        </Box>}
+      </Paper>
+    )
+  }
+
   const openTask = (id: number, options?: { resetTab?: boolean }) => {
     if (id === selectedId) {
       if (!drawerOpen) setDrawerOpen(true)
@@ -1152,6 +1343,7 @@ export default function OperationMapScreen() {
     {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
     <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} projetos={projects} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
     <OperationalFeedPanel items={operationalFeed} connection={feedRealtime} recovered={feedRecovered} onSelectTask={openTask} timezone={timezone} />
+    {renderCalibracaoRevisaoSection()}
     </Stack>
 
     {isWideScreen && selected && (

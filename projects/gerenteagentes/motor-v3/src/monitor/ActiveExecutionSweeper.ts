@@ -1,4 +1,4 @@
-import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 
 /**
  * Fases com TTL fixo em `motor_active_executions` que dependem exclusivamente
@@ -20,6 +20,17 @@ const SWEEP_PHASES_SQL = "phase IN ('monitor', 'postdeploy_monitor')"
  */
 const WORKER_LEASE_PHASES_SQL = "phase IN ('analysis', 'development')"
 
+/**
+ * Leases da sessão de revisão (phase 'review', gate de capacidade de
+ * revisão). Mesma classe do incidente 2026-12-04: se o chamador revisor morre
+ * no meio da execução, a linha permanece e segura capacidade de provider
+ * silenciosamente. A varredura segue o padrão dos leases de worker — janela de
+ * graça protege heartbeat em renovação concorrente. Constante separada:
+ * as strings SQL das fases anteriores não mudam (testes antigos casam o texto
+ * exato).
+ */
+const REVIEW_LEASE_PHASES_SQL = "phase = 'review'"
+
 export interface ActiveExecutionSweeperConfig {
   /** Intervalo do ciclo periódico. Default: 5 minutos. */
   intervalMs?: number
@@ -28,7 +39,36 @@ export interface ActiveExecutionSweeperConfig {
    * (analysis/development). Default: 120 segundos.
    */
   workerLeaseGraceMs?: number
+  /**
+   * Margem (ms) após `expires_at` antes de remover leases 'review'.
+   * Default: `workerLeaseGraceMs` (120 segundos).
+   */
+  reviewLeaseGraceMs?: number
+  /**
+   * Porta de wake injetada pelo start.ts (task-p2-1235 subtarefa 1991):
+   * recebe a MESMA conexão da transação que removeu os leases 'review'
+   * vencidos e devolve quantas tarefas foram acordadas. A implementação
+   * aponta para a primitiva canônica do caminho DEV
+   * (`wakeCapacityWaiters` via repositório de desenvolvimento) — o sweeper
+   * nunca reimplementa um segundo emissor de wake. Opcional: sem porta, o
+   * ciclo apenas libera o lease varrido.
+   */
+  wakeOnReviewSweep?: ReviewCapacityWakePort
 }
+
+/** Lease 'review' varrido — contexto mínimo para o wake de capacidade. */
+export interface ReviewSweptLease {
+  executionId: string
+  taskId: number
+  subtaskId: number | null
+  provider: string | null
+}
+
+/** Porta de wake de capacidade chamada na mesma transação do DELETE. */
+export type ReviewCapacityWakePort = (
+  connection: PoolConnection,
+  swept: readonly ReviewSweptLease[],
+) => Promise<number>
 
 export interface ActiveExecutionSweepSummary {
   /** Linhas expiradas removidas neste ciclo. */
@@ -37,6 +77,10 @@ export interface ActiveExecutionSweepSummary {
   remainingExpired: number
   /** Leases vencidos de analysis/development removidos (com janela de graça). */
   workerLeasesSwept: number
+  /** Leases vencidos de 'review' removidos (com janela de graça). */
+  reviewLeasesSwept: number
+  /** Tarefas acordadas pelo wake emitido na MESMA transação do DELETE. */
+  reviewWakesEmitted: number
 }
 
 /**
@@ -50,6 +94,12 @@ export interface ActiveExecutionSweepSummary {
  *    `workerLeaseGraceMs` — leases de worker cujo processo morreu sem
  *    liberar a linha (incidente 2026-12-04). Execuções vigentes (heartbeat em
  *    dia ou dentro da janela) nunca são alvo.
+ * 3. `phase = 'review' AND expires_at` vencido além da janela de graça —
+ *    chamador revisor morto no meio da execução (task-p2-1235/1991). O
+ *    SELECT + DELETE + wake dos waiters acontecem numa única transação pela
+ *    porta injetada (`wakeOnReviewSweep`), que reutiliza a primitiva
+ *    canônica do caminho DEV (raiz de correlação própria por wake —
+ *    incidente 1070 — e deduplicação contra comando pendente no outbox).
  *
  * Operação idempotente: os DELETEs casam apenas registros já vencidos; ciclos
  * repetidos sem linhas expiradas retornam contadores 0 sem erro. Falhas de
@@ -61,6 +111,8 @@ export interface ActiveExecutionSweepSummary {
 export class ActiveExecutionSweeper {
   private readonly intervalMs: number
   private readonly workerLeaseGraceMs: number
+  private readonly reviewLeaseGraceMs: number
+  private readonly wakeOnReviewSweep?: ReviewCapacityWakePort
   private timer: NodeJS.Timeout | null = null
   private reconciling = false
 
@@ -70,6 +122,11 @@ export class ActiveExecutionSweeper {
   ) {
     this.intervalMs = config.intervalMs ?? 300_000
     this.workerLeaseGraceMs = Math.max(0, config.workerLeaseGraceMs ?? 120_000)
+    this.reviewLeaseGraceMs = Math.max(
+      0,
+      config.reviewLeaseGraceMs ?? config.workerLeaseGraceMs ?? 120_000,
+    )
+    this.wakeOnReviewSweep = config.wakeOnReviewSweep
   }
 
   /**
@@ -77,7 +134,9 @@ export class ActiveExecutionSweeper {
    * anti-reentrância: um ciclo em andamento não sobrepõe outro.
    */
   async reconcile(): Promise<ActiveExecutionSweepSummary> {
-    const summary: ActiveExecutionSweepSummary = { swept: 0, remainingExpired: 0, workerLeasesSwept: 0 }
+    const summary: ActiveExecutionSweepSummary = {
+      swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0,
+    }
     if (this.reconciling) return summary
     this.reconciling = true
     try {
@@ -107,6 +166,11 @@ export class ActiveExecutionSweeper {
       )
       summary.workerLeasesSwept = Number((workerResult as { affectedRows?: number } | undefined)?.affectedRows ?? 0)
 
+      // Leases 'review' vencidos: SELECT + DELETE + wake numa única
+      // transação (a porta injetada reutiliza a primitiva canônica do
+      // caminho DEV; sem linhas vencidas o bloco é no-op idempotente).
+      await this.sweepReviewLeases(summary)
+
       console.log(JSON.stringify({ event: 'active_execution_sweep', ...summary }))
     } catch (error) {
       // Falha de banco não derruba o processo nem o timer (padrão dos
@@ -116,6 +180,68 @@ export class ActiveExecutionSweeper {
       this.reconciling = false
     }
     return summary
+  }
+
+  /**
+   * Varre leases 'review' vencidos (fora da janela de graça) e acorda os
+   * waiters de capacidade pela porta injetada, tudo na mesma transação:
+   * SELECT ... FOR UPDATE → DELETE pelo mesmo WHERE → wake (uma chamada por
+   * ciclo). Sem linhas vencidas não emite DELETE nem wake (no-op
+   * idempotente). Falha de banco propaga para o catch do ciclo, que loga via
+   * console.warn sem derrubar o timer; o rollback libera os locks da transação.
+   */
+  private async sweepReviewLeases(summary: ActiveExecutionSweepSummary): Promise<void> {
+    const graceSeconds = Math.ceil(this.reviewLeaseGraceMs / 1000)
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [rows] = await connection.query<Array<RowDataPacket & {
+        execution_id: string; tarefa_id: number; subtarefa_id: number | null; provider: string | null
+      }>>(
+        `SELECT execution_id, tarefa_id, subtarefa_id, provider
+           FROM motor_active_executions
+          WHERE ${REVIEW_LEASE_PHASES_SQL}
+            AND expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)
+          FOR UPDATE`,
+        [graceSeconds],
+      )
+      if (rows.length === 0) {
+        await connection.commit()
+        return
+      }
+      const [deleted] = await connection.query<ResultSetHeader>(
+        `DELETE FROM motor_active_executions
+          WHERE ${REVIEW_LEASE_PHASES_SQL}
+            AND expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`,
+        [graceSeconds],
+      )
+      const sweptCount = Number((deleted as { affectedRows?: number } | undefined)?.affectedRows ?? 0)
+      let woken = 0
+      if (sweptCount > 0 && this.wakeOnReviewSweep) {
+        const swept: ReviewSweptLease[] = rows.map(row => ({
+          executionId: String(row.execution_id),
+          taskId: Number(row.tarefa_id),
+          subtaskId: row.subtarefa_id == null ? null : Number(row.subtarefa_id),
+          provider: row.provider == null ? null : String(row.provider),
+        }))
+        woken = await this.wakeOnReviewSweep(connection, swept)
+      }
+      await connection.commit()
+      // Contadores só são expostos após o commit: se a transação falhar e
+      // sofrer rollback, nada foi removido de fato e o resumo não pode
+      // sugerir o contrário.
+      summary.reviewLeasesSwept = sweptCount
+      summary.reviewWakesEmitted = woken
+    } catch (error) {
+      try {
+        await connection.rollback()
+      } catch {
+        // Rollback não pode mascarar a falha original do ciclo.
+      }
+      throw error
+    } finally {
+      connection.release()
+    }
   }
 
   /** Inicia o timer periódico (idempotente; timer não impede o exit do processo). */

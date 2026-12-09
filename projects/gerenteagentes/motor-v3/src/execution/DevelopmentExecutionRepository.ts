@@ -8,8 +8,10 @@ import type { RealtimeMutationPublisher } from '../realtime/RealtimeMutationPubl
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import { providerFromModel, selectProviderChainPair, type ProviderChainPair } from './ProviderCapacity.js'
+import type { EscalationCapacityDecision } from '../worker-launcher/WorkerLauncher.js'
 import { recordProviderConfigUnresolvedBlock } from './ProviderConfigBlock.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
+import { REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON } from '../shared/reviewAttemptsBudget.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
 
@@ -89,6 +91,14 @@ export interface SubtaskExecutionContext {
   workspaceBranch: string | null
   workspaceBaseCommit: string | null
   completionKind: string | null
+  /**
+   * Provider gravado na subtarefa (`subtarefas.provider`) pelo claim/avanço
+   * (task-p2-1240): semente do COALESCE `payload.reservedProvider →
+   * subtarefas.provider` usada pelo gate de capacidade da escalada. NULL
+   * (legado sem cadeia) → o hook de escalada nem é construído e o loop do
+   * runner segue o comportamento histórico.
+   */
+  provider?: string | null
   /** Generation da subtarefa (1 = original, 2+ = ajustes incrementais). */
   generation: number
   /**
@@ -146,6 +156,7 @@ interface ExecutionRow extends RowDataPacket {
   workspace_branch: string | null
   workspace_base_commit: string | null
   completion_kind: string | null
+  subtask_provider: string | null
   generation: number | string | null
 }
 
@@ -205,6 +216,27 @@ export class MySqlDevelopmentExecutionRepository {
       [projectSlug],
     )
     return rows.map(row => String(row.model)).filter(Boolean)
+  }
+
+  /**
+   * Pares (model, provider) da cadeia DEV habilitada do projeto, na ordem
+   * configurada (task-p2-1240). Usado pelo consumidor para resolver o provider
+   * efetivo de cada candidato do runner (coluna `provider` ?? prefixo
+   * `org/model` via derivePairProvider) sem transação — a decisão de cota em
+   * si acontece sempre dentro da transação de `decideEscalationCapacity`.
+   */
+  async getDevelopmentModelChainPairs(projectSlug: string): Promise<Array<{ model: string; provider: string | null }>> {
+    if (!projectSlug) return []
+    const [rows] = await this.pool.query<Array<RowDataPacket & { model: string; provider: string | null }>>(
+      `SELECT selection.model, selection.provider
+         FROM project_model_selection selection
+        WHERE selection.project_slug = ? AND selection.tipo = 'DEV' AND selection.enabled = 1
+        ORDER BY selection.ordem ASC`,
+      [projectSlug],
+    )
+    return rows
+      .map(row => ({ model: String(row.model ?? '').trim(), provider: row.provider ? String(row.provider).trim() : null }))
+      .filter(row => row.model)
   }
 
   /**
@@ -621,12 +653,223 @@ export class MySqlDevelopmentExecutionRepository {
     }
   }
 
+  /**
+   * Gate de capacidade pré-start de uma tentativa de escalada do runner
+   * (task-p2-1240 — paridade claim/escalada, spec politica-capacidade-
+   * provider.md; 6ª recorrência da classe "contar por uma porta, usar por
+   * outra"). Uma única transação MySQL: reconta a sub-cadeia a partir do
+   * candidato com `selectProviderChainPair` (mesma política do claim: global →
+   * min(global,provider) → troca por `ordem`) e, com cota obtida, grava lease
+   * + `subtarefas.provider` + auditoria ANTES do retorno — zero janela entre
+   * contar e usar (o `heartbeatDevelopmentLease` passa a ser só renovação de
+   * TTL nesta trajetória). O chamador (WorkerLauncher via hook injetado) só
+   * abre sessão com `selected`/`defer_chain`; `provider_hold` e
+   * `unresolved_hold` não lançam sessão e não consomem tentativa.
+   */
+  async decideEscalationCapacity(input: {
+    databaseTaskId: number
+    taskId: string
+    subtaskId: number
+    executionId: string
+    projectSlug: string
+    candidate: string
+    subChain: readonly string[]
+    countedProvider: string
+    source: QueueMessage
+  }): Promise<EscalationCapacityDecision> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [rows] = await connection.query<Array<RowDataPacket & { model: string; provider: string | null; in_cooldown: number | string }>>(
+        `SELECT selection.model, selection.provider,
+                EXISTS (
+                  SELECT 1 FROM motor_model_cooldown cooldown
+                   WHERE cooldown.model COLLATE utf8mb4_unicode_ci = selection.model COLLATE utf8mb4_unicode_ci
+                     AND cooldown.until > NOW()
+                ) AS in_cooldown
+           FROM project_model_selection selection
+          WHERE selection.project_slug = ? AND selection.tipo = 'DEV' AND selection.enabled = 1
+          ORDER BY selection.ordem ASC`,
+        [input.projectSlug],
+      )
+      const byModel = new Map(rows.map(row => [String(row.model).trim(), row]))
+      // Sub-cadeia a partir do candidato, na ordem relativa do fixed start do
+      // payload (ordemChainFromReserved já aplicou o fixed start no `models`
+      // do consumidor). Modelo fora da configuração (legado/removido no meio
+      // da execução) fica de fora — sem pares avaliáveis o gate defer e o
+      // comportamento histórico segue (paridade).
+      const subChainPairs: ProviderChainPair[] = []
+      for (const model of input.subChain) {
+        const row = byModel.get(String(model).trim())
+        if (!row) continue
+        subChainPairs.push({
+          model: String(row.model).trim(),
+          provider: row.provider ? String(row.provider) : null,
+          inCooldown: Number(row.in_cooldown ?? 0) > 0,
+        })
+      }
+      const selection = await selectProviderChainPair(connection, subChainPairs, 'development')
+      if (selection.kind === 'selected') {
+        // Quem conta = quem usa: a mesma execução passa a ser contada no
+        // provider efetivo ANTES do createSession — lease (motor_active_
+        // executions) e subtarefa atualizados na MESMA transação da contagem.
+        await connection.query(
+          `UPDATE motor_active_executions
+              SET model = ?, provider = ?, heartbeat_at = NOW()
+            WHERE execution_id = ? AND phase = 'development'`,
+          [selection.model, selection.provider, input.executionId],
+        )
+        await connection.query(
+          `UPDATE subtarefas SET provider = ?, updated_at = NOW() WHERE id = ?`,
+          [selection.provider, input.subtaskId],
+        )
+        await connection.commit()
+        const counted = input.countedProvider.trim().toLowerCase()
+        if (selection.provider.trim().toLowerCase() !== counted) {
+          // Auditoria canônica (precedente analysis/ProviderModelMismatchAlert):
+          // evento JSON estruturado, reservado × efetivo, sem tabela nova.
+          console.warn(JSON.stringify({
+            event: 'provider_model_mismatch', phase: 'development',
+            taskId: input.taskId, subtaskId: input.subtaskId, executionId: input.executionId,
+            reservedProvider: input.countedProvider,
+            effectiveModel: selection.model, effectiveProvider: selection.provider,
+          }))
+        }
+        return { kind: 'selected', model: selection.model, provider: selection.provider }
+      }
+      if (selection.kind === 'provider_limit') {
+        // Sem cota na sub-cadeia: nenhuma sessão é lançada. O park (wait
+        // provider_limit + liberação do lease + wake) é do consumidor, que
+        // conhece a mensagem; o loop sai sem consumir tentativa adicional.
+        await connection.rollback()
+        return { kind: 'provider_hold', provider: selection.provider, limitValue: selection.limitValue ?? null }
+      }
+      if (selection.kind === 'unresolved_provider') {
+        // Espelha o claim: provider não derivável é erro de configuração
+        // DURÁVEL, nunca isenção. Bloqueio + subtarefa de volta a pending
+        // (provider=NULL desocupa a cota antiga) + lease removido com wake, na
+        // MESMA transação do bloqueio — TaskUnblockedConsumer conduz a retomada
+        // quando o operador resolver.
+        console.warn(JSON.stringify({
+          event: 'provider_config_unresolved', phase: 'development',
+          taskId: input.taskId, subtaskId: input.subtaskId, models: selection.models,
+        }))
+        await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
+          databaseTaskId: input.databaseTaskId,
+          taskId: input.taskId,
+          phase: 'development',
+          models: selection.models,
+          correlationId: input.source.correlationId ?? input.source.messageId,
+          causationId: input.source.messageId,
+        })
+        await connection.query(
+          `UPDATE subtarefas SET status = 'pending', provider = NULL, updated_at = NOW()
+            WHERE id = ? AND status = 'running'`,
+          [input.subtaskId],
+        )
+        await connection.query(
+          `DELETE FROM motor_active_executions WHERE subtarefa_id = ? AND phase = 'development'`,
+          [input.subtaskId],
+        )
+        await this.wakeCapacityWaiters(connection, {
+          messageId: `escalation-unresolved-${input.subtaskId}-${Date.now()}`,
+        })
+        await connection.commit()
+        return { kind: 'unresolved_hold' }
+      }
+      // defer_chain: nada a decidir por provider (pares em cooldown/fora da
+      // config) — o candidato segue com o comportamento histórico do loop.
+      await connection.rollback()
+      return { kind: 'defer_chain' }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
+  /**
+   * Park por saturação de provider na escalada (task-p2-1240): precedência
+   * exata de `parkSubtaskForModelCooldown` + liberação do lease com wake
+   * (precedente `releaseDevelopmentLeaseAndWake`). Numa só transação: subtarefa
+   * running→pending com provider=NULL, wait `provider_limit` persistido
+   * (motor_execution_wait_queue + task_runtime_facts — retomada level-triggered
+   * pelo OrphanCapacityQueueReconciler com damping), DELETE do lease DEV +
+   * wake dos waiters e realtime `subtask.status.changed`. NÃO publica falha
+   * (sem SUBTASK_EXECUTION_FAILED): a cota liberada por esta execução fica
+   * imediatamente visível aos espera. Idempotente: subtarefa não-running ou
+   * sessão DEV ativa com vínculo → false, nada muda.
+   */
+  async parkSubtaskForProviderCapacityWait(
+    context: SubtaskExecutionContext,
+    source: QueueMessage,
+    provider: string | null,
+    limitValue: number | null,
+  ): Promise<boolean> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [taskRows] = await connection.query<TaskRow[]>(
+        'SELECT t.id, t.external_id, t.projeto_id, t.tipo FROM tarefas t WHERE t.id = ? LIMIT 1 FOR UPDATE',
+        [context.databaseTaskId],
+      )
+      const task = taskRows[0]
+      if (!task) {
+        await connection.rollback()
+        return false
+      }
+      // Sessão DEV ativa pertence ao reconciliador de recuperação; não parkir
+      // por cima de uma execução concorrente.
+      const [sessionRows] = await connection.query<Array<RowDataPacket & { total: number | string }>>(
+        `SELECT COUNT(*) AS total FROM motor_agent_sessions
+          WHERE subtarefa_id = ? AND status = 'active' AND purpose = 'development' AND runtime_session_id IS NOT NULL`,
+        [context.subtaskId],
+      )
+      if (Number(sessionRows[0]?.total ?? 0) > 0) {
+        await connection.rollback()
+        return false
+      }
+      const beforeStatus = await this.taskStatus(connection, Number(task.id))
+      const [updated] = await connection.query<ResultSetHeader>(
+        `UPDATE subtarefas
+            SET status = 'pending', provider = NULL, updated_at = NOW()
+          WHERE id = ? AND status = 'running'`,
+        [context.subtaskId],
+      )
+      if (updated.affectedRows !== 1) {
+        await connection.rollback()
+        return false
+      }
+      await this.enqueueCapacityWait(connection, task, source, 'provider_limit', limitValue ?? 0, provider)
+      await connection.query(
+        `DELETE FROM motor_active_executions WHERE subtarefa_id = ? AND phase = 'development'`,
+        [context.subtaskId],
+      )
+      await this.wakeCapacityWaiters(connection, {
+        messageId: `provider-hold-${context.subtaskId}-${Date.now()}`,
+      })
+      await this.realtime.append(connection, Number(task.id), beforeStatus, {
+        type: 'subtask.status.changed', subtaskId: context.subtaskId,
+        previousSubtaskStatus: 'running', subtaskStatus: 'pending',
+        after: await this.taskStatus(connection, Number(task.id)),
+      })
+      await connection.commit()
+      return true
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
   async getExecutionContext(taskId: string, subtaskId: number, expectedStatus = 'running'): Promise<SubtaskExecutionContext | null> {
     const [rows] = await this.pool.query<ExecutionRow[]>(
       `SELECT t.id AS database_task_id, t.projeto_id AS project_id, t.external_id, t.titulo AS task_title,
               t.descricao AS task_description, s.id AS subtask_id, s.seq,
               s.titulo AS subtask_title, s.scope, s.acceptance_criteria, s.deliverables, s.completion_kind,
-              s.generation,
+              s.generation, s.provider AS subtask_provider,
               pc.slug AS project_slug, pmc.project_layout, pmc.repo_path, pmc.repo_path_host, pmc.git_remote, pmc.branch_trabalho,
               t.funcionalidade_id, fn.slug AS funcionalidade_slug,
               pmc.build_command, pmc.unit_test_command,
@@ -673,6 +916,7 @@ export class MySqlDevelopmentExecutionRepository {
       workspaceBranch: row.workspace_branch ? String(row.workspace_branch) : null,
       workspaceBaseCommit: row.workspace_base_commit ? String(row.workspace_base_commit) : null,
       completionKind: row.completion_kind ? String(row.completion_kind) : null,
+      provider: row.subtask_provider ? String(row.subtask_provider) : null,
       generation: Number(row.generation ?? 1),
       analystAgentId: row.analyst_agent_id ? String(row.analyst_agent_id) : null,
       taskNumericId: Number(row.database_task_id),
@@ -1387,7 +1631,20 @@ export class MySqlDevelopmentExecutionRepository {
   async finishExecution(
     context: SubtaskExecutionContext,
     source: QueueMessage,
-    result: { success: boolean; response?: string; error?: string; attempts: number; wrongCheckoutDiagnostic?: unknown },
+    result: {
+      success: boolean
+      response?: string
+      error?: string
+      attempts: number
+      wrongCheckoutDiagnostic?: unknown
+      /**
+       * Sumário do loop de revisão do analista (WorkerResult.review, T7).
+       * Presente no caminho de esgotamento do orçamento de revisão
+       * (task-p2-1236): `blockReason = review_attempts_exhausted`, rodadas e
+       * veredito — consumido por persistTerminalFailureBlocker.
+       */
+      review?: { verdict?: string; rounds?: number; rejections?: number; reviewMaxAttempts?: number; blockReason?: string }
+    },
   ): Promise<QueueMessage> {
     const connection = await this.pool.getConnection()
     try {
@@ -1464,7 +1721,7 @@ export class MySqlDevelopmentExecutionRepository {
     connection: PoolConnection,
     context: SubtaskExecutionContext,
     source: QueueMessage,
-    result: { error?: string; attempts: number },
+    result: { error?: string; attempts: number; review?: { verdict?: string; rounds?: number; rejections?: number; reviewMaxAttempts?: number; blockReason?: string } },
   ): Promise<void> {
     const [correctiveRows] = await connection.query<Array<RowDataPacket & { id: number }>>(
       `SELECT id FROM subtarefas
@@ -1475,18 +1732,37 @@ export class MySqlDevelopmentExecutionRepository {
     )
     if (correctiveRows.length > 0) return
 
-    const exhausted = this.isExhaustedWorkerFailure(result.error)
-    const blockReason = exhausted ? 'worker_exhausted' : 'subtask_terminal_failure'
+    // task-p2-1236 — o esgotamento do orçamento DEDICADO de rodadas de revisão
+    // do analista tem motivo durável próprio, distinto de 'worker_exhausted' e
+    // de 'subtask_terminal_failure'. O reconhecimento é pela constante estável
+    // `REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON` (prefixo do erro canônico do
+    // WorkerLauncher e/ou `review.blockReason`), SEMPRE verificado antes da
+    // regex genérica de tentativas do programador — os dois padrões são
+    // mutuamente exclusivos (a regex é ancorada em "Esgotado número máximo" e
+    // a mensagem de revisão é ancorada na constante), então não há colisão nem
+    // captura do motivo novo pelo genérico. Bloqueio único: a guarda de
+    // corretiva acima e o NOT EXISTS por (tarefa, subtarefa, motivo) de
+    // persistBlockerAndNotifyMonitor permanecem intocados.
+    const reviewExhausted = this.isReviewAttemptsExhaustedFailure(result)
+    const exhausted = !reviewExhausted && this.isExhaustedWorkerFailure(result.error)
+    const blockReason = reviewExhausted
+      ? REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON
+      : exhausted ? 'worker_exhausted' : 'subtask_terminal_failure'
     const reason = result.error
-      ?? (exhausted
-        ? 'Esgotado número máximo de tentativas do programador'
-        : 'Falha terminal do programador sem erro registrado')
+      ?? (reviewExhausted
+        ? 'Esgotado o orçamento de rodadas de revisão do analista com veredito reprovado pendente'
+        : exhausted
+          ? 'Esgotado número máximo de tentativas do programador'
+          : 'Falha terminal do programador sem erro registrado')
     const excerpt = JSON.stringify({
       messageType: source.type,
       executionId: source.executionId,
       subtaskId: context.subtaskId,
       attempts: result.attempts,
       error: reason.slice(0, 4_000),
+      // Veredito pendente estruturado (rodadas/reprovações/teto/modelo do
+      // revisor) para leitura do bloqueio no Mapa de agentes.
+      ...(reviewExhausted && result.review ? { review: result.review } : {}),
       recommendedAction: recommendedActionForBlockReason(blockReason),
     })
     await this.persistBlockerAndNotifyMonitor(connection, {
@@ -1497,11 +1773,28 @@ export class MySqlDevelopmentExecutionRepository {
       blockExcerpt: excerpt,
       taskId: context.taskId,
       executionId: source.executionId,
-      executionIdSuffix: exhausted ? 'worker-exhausted-block' : 'terminal-block',
+      executionIdSuffix: reviewExhausted
+        ? 'review-attempts-exhausted-block'
+        : exhausted ? 'worker-exhausted-block' : 'terminal-block',
       correlationId: source.correlationId ?? source.messageId,
       causationId: source.messageId,
       alertCause: reason,
     })
+  }
+
+  /**
+   * Reconhecimento do motivo durável de esgotamento do orçamento de revisão
+   * (task-p2-1236, subtarefa 3): constante estável — `review.blockReason` ou
+   * prefixo do erro canônico do WorkerLauncher — e nunca regex genérica de
+   * esgotamento. Paralelo ao padrão de `PROVIDER_CONFIG_UNRESOLVED_BLOCK_REASON`
+   * (quem cria e quem consome compartilham a mesma constante).
+   */
+  private isReviewAttemptsExhaustedFailure(result: {
+    error?: string
+    review?: { blockReason?: string }
+  }): boolean {
+    if (result.review?.blockReason === REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON) return true
+    return (result.error ?? '').trimStart().toLowerCase().startsWith(REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON)
   }
 
   /**
@@ -2101,10 +2394,56 @@ export class MySqlDevelopmentExecutionRepository {
     }
   }
 
+  /**
+   * Task-p2-1235 subtarefa 1991 — porta de wake do ActiveExecutionSweeper
+   * para leases 'review' varridos. Reutiliza a primitiva canônica deste
+   * repositório (`wakeCapacityWaiters`): nenhum segundo emissor de
+   * TASK_READY_FOR_PROGRAMMING nasce aqui. Na MESMA transação do DELETE do
+   * lease, executado pelo sweeper: (1) limpa os flags `capacity_wait_*`
+   * (UPDATE canônico via shared/capacityWait.ts) das tarefas cujo lease
+   * morreu — flags residuais projetariam ampulheta falsa no Mapa de agentes;
+   * (2) acorda os waiters uma única vez por tarefa, deduplicado contra
+   * comando pendente no outbox, cada mensagem com raiz de correlação própria
+   * (incidente 1070 — não herda a correlação da tarefa-fonte varrida).
+   */
+  async wakeCapacityAfterReviewLeaseSweep(
+    connection: PoolConnection,
+    swept: ReadonlyArray<{ taskId: number }>,
+  ): Promise<number> {
+    const taskIds = [...new Set(swept.map(s => s.taskId).filter(id => Number.isInteger(id) && id > 0))]
+    for (const taskId of taskIds) await this.clearCapacityWait(connection, taskId)
+    return this.wakeCapacityWaiters(connection, {
+      messageId: `review-lease-sweep-${Date.now()}`,
+      dedupePendingOutbox: true,
+    })
+  }
+
   private async wakeCapacityWaiters(
     connection: PoolConnection,
-    source: { messageId: string },
+    source: { messageId: string; dedupePendingOutbox?: boolean },
   ): Promise<number> {
+    // Task-p2-1235/1991: o wake originado de varredura de leases é a repetição
+    // level-triggered do mesmo sinal — se a tarefa acordada já tem um
+    // TASK_READY_FOR_PROGRAMMING pendente/em processamento no outbox, uma nova
+    // mensagem apenas duplicaria a entrega do mesmo claim. A cláusula é
+    // opt-in: sem a flag, a SQL permanece idêntica à dos caminhos de borda
+    // existentes (claim/conclusão/release de lease DEV).
+    const dedupeClause = source.dedupePendingOutbox
+      ? `AND NOT EXISTS (
+            SELECT 1 FROM motor_outbox o
+             WHERE o.type = 'TASK_READY_FOR_PROGRAMMING'
+               AND (o.task_id COLLATE utf8mb4_unicode_ci = COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4)) COLLATE utf8mb4_unicode_ci
+                 OR o.task_id COLLATE utf8mb4_unicode_ci = CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci)
+               AND (
+                 o.status = 'pending'
+                 OR EXISTS (
+                   SELECT 1 FROM motor_message_processing_state mps
+                    WHERE mps.message_id COLLATE utf8mb4_unicode_ci = o.message_id COLLATE utf8mb4_unicode_ci
+                      AND mps.status = 'processing'
+                 )
+               )
+           )`
+      : ''
     const [rows] = await connection.query<Array<RowDataPacket & { tarefa_id: number; task_id: string }>>(
       `SELECT q.tarefa_id, COALESCE(t.external_id, CAST(t.id AS CHAR)) AS task_id
          FROM motor_execution_wait_queue q
@@ -2138,6 +2477,7 @@ export class MySqlDevelopmentExecutionRepository {
             )
           )
         ORDER BY (t.funcionalidade_id IS NULL) DESC, q.requested_at ASC, q.id ASC
+        ${dedupeClause}
         LIMIT 25 FOR UPDATE`,
     )
     for (const row of rows) {
