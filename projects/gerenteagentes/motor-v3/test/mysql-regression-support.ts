@@ -24,7 +24,7 @@
  *   deploy_requests, motor_outbox, subtarefas) são preservadas de propósito:
  *   elas reproduzem a ambiguidade que o fix 58cdc18d corrigiu no batchSelect.
  */
-import { createConnection, createPool, type Connection, type Pool } from 'mysql2/promise'
+import { createConnection, createPool, type Connection, type Pool, type RowDataPacket } from 'mysql2/promise'
 
 export interface MotorMySqlEnv {
   host: string
@@ -475,4 +475,128 @@ export async function applyCatalogScratchSchema(pool: Pool): Promise<void> {
   for (const ddl of MOTOR_CATALOG_SCRATCH_DDL) {
     await pool.query(ddl)
   }
+}
+
+/**
+ * Aplicação IDEMPOTENTE de DDL scratch complementar (correção do gate
+ * pre_deploy do batch deploy-f437788d, 2026-12-09): testes que enriquecem o
+ * MOTOR_SCRATCH_DDL com `ALTER TABLE ... ADD COLUMN`/`CREATE TABLE` próprios
+ * quebravam com ER_DUP_FIELDNAME/ER_TABLE_EXISTS quando o suporte sincronizava
+ * essas mesmas colunas/tabelas com a base real (ex.: `tarefas.funcionalidade_id`
+ * desde fe7c46fe). Regras do helper:
+ * - `CREATE TABLE` sem `IF NOT EXISTS` ganha a cláusula;
+ * - `ALTER TABLE` é decomposto em actions de topo (vírgula fora de parênteses)
+ *   e cada action é guardada por information_schema: `ADD COLUMN` →
+ *   `COLUMNS`, `ADD [UNIQUE|FULLTEXT|SPATIAL] {INDEX|KEY}` → `STATISTICS`
+ *   (exists ⇒ pula só essa action, as demais continuam);
+ * - actions sem guarda (MODIFY/DROP/ADD CONSTRAINT/...) e demais statements
+ *   executam com tolerância CIRÚRGICA apenas a ER_DUP_FIELDNAME /
+ *   ER_TABLE_EXISTS_ERROR; qualquer outro erro propaga — falha ALTA, sem skip.
+ */
+export async function applyScratchDdlIdempotent(
+  pool: Pool,
+  statements: readonly string[],
+): Promise<void> {
+  for (const statement of statements) {
+    await applyScratchDdlStatementIdempotent(pool, statement)
+  }
+}
+
+const SCRATCH_DDL_TOLERATED_CODES: ReadonlySet<string> = new Set([
+  'ER_DUP_FIELDNAME',
+  'ER_TABLE_EXISTS_ERROR',
+])
+
+async function runScratchDdlRaw(
+  pool: Pool,
+  sql: string,
+  tolerate: boolean = false,
+): Promise<void> {
+  try {
+    await pool.query(sql)
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : undefined
+    if (tolerate && code && SCRATCH_DDL_TOLERATED_CODES.has(code)) return
+    throw error
+  }
+}
+
+async function scratchObjectExists(
+  pool: Pool,
+  view: 'COLUMNS' | 'STATISTICS',
+  table: string,
+  object: string,
+): Promise<boolean> {
+  const column = view === 'COLUMNS' ? 'COLUMN_NAME' : 'INDEX_NAME'
+  const [rows] = await pool.query<RowDataPacket[]>(
+    `SELECT 1 FROM information_schema.${view}
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND ${column} = ? LIMIT 1`,
+    [table, object],
+  )
+  return rows.length > 0
+}
+
+/** Separa as actions de um ALTER por vírgulas de topo (fora de parênteses). */
+function splitAlterActions(body: string): string[] {
+  const actions: string[] = []
+  let depth = 0
+  let current = ''
+  for (const ch of body) {
+    if (ch === '(') depth += 1
+    else if (ch === ')') depth -= 1
+    if (ch === ',' && depth === 0) {
+      actions.push(current)
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  actions.push(current)
+  return actions.map(a => a.trim()).filter(Boolean)
+}
+
+async function applyScratchDdlStatementIdempotent(
+  pool: Pool,
+  statement: string,
+): Promise<void> {
+  const create = statement.match(/^\s*CREATE\s+TABLE\s+/i)
+  if (create && !/^\s*CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+/i.test(statement)) {
+    const at = (create.index ?? 0) + create[0].length
+    await runScratchDdlRaw(
+      pool,
+      `${statement.slice(0, at)}IF NOT EXISTS ${statement.slice(at)}`,
+      true,
+    )
+    return
+  }
+
+  const alter = statement.match(/^\s*ALTER\s+TABLE\s+`?([A-Za-z0-9_]+)`?\s+([\s\S]+)$/i)
+  if (alter) {
+    const table = alter[1] as string
+    for (const action of splitAlterActions(alter[2] as string)) {
+      const addIndex = action.match(
+        /^ADD\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?(?:INDEX|KEY)\s+`?([A-Za-z0-9_]+)`?/i,
+      )
+      if (addIndex) {
+        if (await scratchObjectExists(pool, 'STATISTICS', table, addIndex[1] as string)) continue
+        await runScratchDdlRaw(pool, `ALTER TABLE \`${table}\` ${action}`)
+        continue
+      }
+      const addColumn = action.match(/^ADD\s+(?:COLUMN\s+)?`?([A-Za-z0-9_]+)`?/i)
+      if (addColumn) {
+        if (await scratchObjectExists(pool, 'COLUMNS', table, addColumn[1] as string)) continue
+        await runScratchDdlRaw(pool, `ALTER TABLE \`${table}\` ${action}`, true)
+        continue
+      }
+      // MODIFY/CHANGE/DROP/ADD CONSTRAINT etc.: sem guarda estrutural —
+      // toleração apenas os dois códigos cirúrgicos; demais erros falham alto.
+      await runScratchDdlRaw(pool, `ALTER TABLE \`${table}\` ${action}`, true)
+    }
+    return
+  }
+
+  await runScratchDdlRaw(pool, statement)
 }
