@@ -127,6 +127,11 @@ services:
       # (senão retorna invalid_auto_return) — em produção VITRINE_WEB_BASE_URL
       # deve ser https://dominio-publico (ver .env.example).
       VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # notification_url do checkout MP (tarefa 1242 — webhook de pagamento
+      # da vitrine). Vazio = não envia (comportamento antigo); quando
+      # definida, deve ser https:// público da rota /api/vitrine/pagamentos/webhook
+      # (ver .env.example).
+      VITRINE_PSP_NOTIFICATION_URL: ${VITRINE_PSP_NOTIFICATION_URL:-}
       # Documentos do formulário público da vitrine-ia (mesmo padrão VENDAS_*;
       # sem mount o diretório é efêmero e os arquivos somem no redeploy).
       VITRINE_DOCUMENTOS_DIR: ${VITRINE_DOCUMENTOS_DIR:-/data/vitrine-documentos}

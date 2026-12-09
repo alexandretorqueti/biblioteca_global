@@ -637,6 +637,11 @@ export class VitrinePedidosService {
       validarBaseUrlCheckoutVitrine(this.env.vitrineWebBaseUrl)
     }
     const backUrl = `${this.env.vitrineWebBaseUrl.replace(/\/+$/, "")}/vitrine-ia/pedido/${token}`
+    // notification_url do webhook de pagamento (tarefa 1242): lida ANTES do
+    // gateway — valor inválido falha nomeando VITRINE_PSP_NOTIFICATION_URL
+    // sem nenhuma chamada ao MP (mesma posição da guarda de back_urls).
+    // Vazio = payload idêntico ao de antes (comportamento antigo).
+    const notificationUrl = this.env.vitrinePspNotificationUrl
 
     // Customer + subscription no gateway (credenciais só no backend — o
     // adaptador MercadoPago carrega o token; nada disso atravessa aqui).
@@ -659,6 +664,7 @@ export class VitrinePedidosService {
         checkoutSuccessUrl: backUrl,
         checkoutFailureUrl: backUrl,
         checkoutPendingUrl: backUrl,
+        ...(notificationUrl ? { notificationUrl } : {}),
       })
       subscriptionId = checkout.subscriptionId
       checkoutUrl = checkout.checkoutUrl

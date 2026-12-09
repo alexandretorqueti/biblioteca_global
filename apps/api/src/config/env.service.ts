@@ -335,6 +335,37 @@ export class EnvService {
   }
 
   /**
+   * `notification_url` enviada na preferência de checkout da vitrine (tarefa
+   * 1242): sem ela o Mercado Pago nunca entrega a aprovação sozinho — o
+   * webhook precisa ser reentregue manualmente (E2E 2026-12-08, pedido 208).
+   * DEFAULT VAZIO = não envia (comportamento antigo em ambientes sem
+   * hostname público). Quando definida, deve ser URL absoluta https://
+   * apontando para a rota de webhook já existente
+   * (`/api/vitrine/pagamentos/webhook` — VitrinePublicaController
+   * @Post("pagamentos/webhook") sob o prefixo global /api); valor inválido
+   * falha nomeando a variável, ANTES de tocar o gateway (precedente:
+   * `validarBaseUrlCheckoutVitrine` / `vitrineWebBaseUrl`).
+   */
+  get vitrinePspNotificationUrl(): string {
+    const valor = (this.config.get<string>("VITRINE_PSP_NOTIFICATION_URL") ?? "").trim()
+    if (valor === "") return ""
+    let url: URL
+    try {
+      url = new URL(valor)
+    } catch {
+      throw new Error(
+        `VITRINE_PSP_NOTIFICATION_URL inválida ("${valor}") — quando definida, deve ser uma URL absoluta https:// apontando para a rota de webhook da vitrine (ex.: https://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook); deixe vazia para não enviar notification_url.`,
+      )
+    }
+    if (url.protocol !== "https:") {
+      throw new Error(
+        `VITRINE_PSP_NOTIFICATION_URL deve usar https:// (hoje: "${valor}") — o webhook de pagamento da vitrine exige URL pública absoluta (ex.: https://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook); deixe vazia para não enviar notification_url.`,
+      )
+    }
+    return valor
+  }
+
+  /**
    * Gate dos e-mails de pedido da Vitrine IA (tarefa 1158): confirmação
    * pós-criação + notificação por mudança de status real. DEFAULT OFF —
    * com o env ausente/false o serviço não instancia transporte nem faz
