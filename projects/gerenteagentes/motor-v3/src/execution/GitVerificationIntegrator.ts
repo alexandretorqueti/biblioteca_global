@@ -145,12 +145,36 @@ export class GitVerificationIntegrator {
    * nenhum pendente, a entrega já está integrada e nada é aplicado; quando os
    * comandos auxiliares falham, preserva-se o comportamento histórico de
    * aplicar somente o tip (o erro então aparece alto, nunca silencioso).
+   *
+   * B3691 (task-p2-1240, subtarefa 1994): o replay usava a faixa completa do
+   * `rev-list`, incluindo commits já absorvidos pela integração via merge de
+   * linhagem (`git cherry` os marca com `-`). Reaplicar esses commits produz
+   * conflito contra o próprio conteúdo (journal/snapshots de migration e
+   * arquivos tocados duas vezes), o `recover` tenta `cherry-pick --continue`, falha com
+   * "unmerged files" e bloqueia a verificação em loop — mesmo com a entrega
+   * limpa. O replay deve ser a INTERSECÇÃO da faixa com os pendentes (`+`) que
+   * o próprio `git cherry` já identificou.
    */
   private async pendingCommits(integrationPath: string, baseCommit: string, tipCommit: string): Promise<string[]> {
     const { stdout: cherry } = await execFileAsync('git', ['cherry', 'HEAD', tipCommit], { cwd: integrationPath }).catch(() => ({ stdout: null as string | null }))
     if (cherry !== null && !cherry.split('\n').some(line => line.startsWith('+ '))) return []
     const { stdout: revList } = await execFileAsync('git', ['rev-list', '--reverse', '--no-merges', `${baseCommit}..${tipCommit}`], { cwd: integrationPath }).catch(() => ({ stdout: null as string | null }))
     const commits = (revList ?? '').split('\n').map(line => line.trim()).filter(Boolean)
-    return commits.length ? commits : [tipCommit]
+    if (!commits.length) return [tipCommit]
+    if (cherry === null) return commits
+    // Com `git cherry` disponível, só entram no replay patches sem equivalente
+    // na integração. A ordem relativa do rev-list (mais antigo → mais novo) é
+    // preservada pela filtragem.
+    const pending = new Set(
+      cherry
+        .split('\n')
+        .filter(line => line.startsWith('+ '))
+        .map(line => line.slice(2).trim()),
+    )
+    const replay = commits.filter(sha => pending.has(sha))
+    // Faixa sem interseção com os pendentes (ex.: merges absorveram tudo e o
+    // `+` reporta apenas commits fora de `base..tip`): aplicar o tip mantém o
+    // comportamento histórico e faz o erro aparecer alto, nunca silencioso.
+    return replay.length ? replay : [tipCommit]
   }
 }
