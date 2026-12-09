@@ -8,6 +8,7 @@
 > disparada por deploy (sugestão do Alexandre).
 > Atualização (02/12, task-p2-1164): **GF5 implementada** — ver status por etapa no §9.
 > Atualização (02/12, task-p2-1165): **GF6 implementada** — tarefa vinculada passa a herdar criação/sync da linhagem de `feat/<slug>`; ver §3 e status no §9.
+> Atualização (09/12, task-p2-1245): **invariantes de semente fresca** — integração criada antes do sync de linhagem, seed sempre verificado contra `origin/<base>` (`stale_integration_seed` quando irrecuperável) e pré-merge da base antes do replay do integrador; ver §3 (M6 em `ERROS-A-TRATAR-MOTOR.md`).
 > Atualização (02/12, task-p2-1162): **GF3 implementada** — tela documentada em `UI-PAINEL-FUNCIONALIDADES.md`; ver status por etapa no §9.
 > Atualização (03/12, task-p2-1167): **GF8 implementada** — executor `runFeatureSyncSweep` + hook isolado no `DeployConsumer` (receiveResult/reconcile) + alerta real de conflito no chat da tarefa (`alertFeatureSyncConflict`, dedup por funcionalidade+SHA da base; autofix segue GF14); ver status por etapa no §9.
 > Atualização (03/12, task-p2-1169): **GF10 implementada** — `DeployDrainPolicy.evaluateBlockDrain` (pura) + retenção `aguardando_bloco` no `DeployRepository` (migration 0113) + toggle da API validando pré-condições e recusando com 400/motivos; ver §5.1 e status por etapa no §9.
@@ -87,6 +88,30 @@ base-desenvolvimento            (= verdade de produção, sempre deployável)
   semântica histórica `IntegrationBaseSyncConflictError`). O avanço do worktree da
   subtarefa é sempre **fast-forward** e commits próprios da subtarefa nunca são
   descartados (`skipped/subtask_has_commits`).
+- **Invariantes de semente fresca (task-p2-1245, 09/12 — classe 3678/3680/3689-3692):**
+  1. **Integração antes do sync:** `prepare`/`prepareIntegration` pré-criam a branch
+     de integração `motor-v3-work/integration-<task>` ANTES da tentativa de
+     `sync_task_lineage` — o primeiro boot de tarefa nova nunca pula o sync por
+     `integration_unavailable` (ordem de operações era o bug); worktree de
+     integração perdido com branch existente é recriado em vez de pular o merge da base.
+  2. **Seed sempre verificado contra `origin/<base>`:** ao semear worktree ou
+     integração de branch de funcionalidade, `ensureSeedCurrentWithOriginBase` faz
+     fetch e exige que o ref contenha o tip de `origin/<base_branch>`; ref local
+     atrás → semente nasce do tip real (ff/`git branch -f` quando seguro) com log
+     `stale_seed_ref`; sem origin resolvível → degradação explícita ao comportamento
+     histórico (`origin_unresolved`, nunca bloqueio por falta de remote); semente
+     irrecuperável (checkout compartilhado atrás, branch em worktree sem caminho de
+     ff, merge divergente impossível) → `StaleIntegrationSeedError` com wait_code
+     **`stale_integration_seed`** — bloqueio acionável de preflight, sem queimar
+     tentativas do dev. Um ref local obsoleto jamais serve de semente em silêncio.
+  3. **Pré-merge da base antes do replay:** `GitVerificationIntegrator` funde
+     `refs/remotes/origin/<baseBranch>` na integração antes de avaliar o replay
+     linear (`syncIntegrationWithPromotedBase`); ref ausente ou base já contida =
+     no-op; conflito → `git merge --abort` + `IntegrationBaseSyncConflictError`
+     (bloqueio para o Monitor, sem retry cego). Combinado com o gate `git cherry`
+     (`57f69716`), commits de linhagem já promovidos jamais entram no replay mesmo
+     quando a semente ficou atrás — o conflito artificial em
+     `migrations/meta/_journal.json` deixa de existir por construção.
 - **A base não recebe nada da funcionalidade até o deploy autorizado** — isso é o
   que garante que funcionalidade incompleta nunca chega a produção.
 - **Concluída sai da varredura (GF7/GF8):** quando o deploy do bloco conclui, a
@@ -501,7 +526,7 @@ em paralelo); **[M]** = conjunto mínimo para o piloto D11.
 |---|--------|--------|--------|
 | GF4 **[M]** | Branch `feat/<slug>` | Criar a branch a partir de `base_branch` ao iniciar a funcionalidade; gravar SHA; idempotente | Teste com repo git temporário: cria 1x; re-execução não duplica; aponta para HEAD da base |
 | GF5 **[M]** ✅ | Promote com alvo na feat | **Implementada (task-p2-1164):** commits de integração `451d4a2f`→`f28dbd2d` em `motor-v3-work/integration-task-p2-1164` (merge final registrado pelo promote da própria tarefa). No motor-v3 o promote vive em `DeployConsumer.tryIntegrateOnVerified`/`IntegrateOnVerify` (`promoteTaskBranch` é o nome do motor-v2): tarefa com `funcionalidade_id` → merge na `feat/<slug>` sob lease `project:<slug>:integration:<feat-slug>`; sem funcionalidade → fluxo atual intocado | Teste: com feat, base não muda; sem feat, comportamento atual (testes existentes verdes) — coberto por `promotion-target`, `integrate-on-verify`, `deploy-consumer-feature-target`, `integration-lease`, `integrate-on-verify-feature` |
-| GF6 **[M]** ✅ | Tarefa herda da feat | **Implementada (task-p2-1165):** commits `b1686294`→`21c5f785` (subtarefas 1–3). Decisão pura em `src/features/lineage-base.ts` (`resolveTaskLineageBase`); `GitWorktreePreparer` ganha `ensureFeatureLineageRef` (idempotente, ref local/origin), `syncFeatureLineageWithBase` (fonte `origin/feat/<slug>`, degradação para ref local sem exceção) e `lineageRef` na saída; consumidores alinhados (`SubtaskExecutionConsumer`, `MonitorResolutionConsumer`, `TestRecoveryConsumer`, `GitVerificationIntegrator`, `DeployRepository`/`DeployConsumer` no sync de integração, `DevelopmentExecutionRepository` expondo `funcionalidade_id`/slug). Tarefa sem funcionalidade: comportamento atual intocado | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat — coberto por `gf6-topologia-branches.test.ts` (aceite: ancestridade das irmãs na integration branch e no worktree, sync com fast-forward e preservação de commits próprios, controle negativo sem vínculo), `feature-lineage-base`, `git-worktree-feature-lineage`, `feature-lineage-consumers`, `deploy-integration-branch-sync` |
+| GF6 **[M]** ✅ | Tarefa herda da feat | **Implementada (task-p2-1165):** commits `b1686294`→`21c5f785` (subtarefas 1–3). Decisão pura em `src/features/lineage-base.ts` (`resolveTaskLineageBase`); `GitWorktreePreparer` ganha `ensureFeatureLineageRef` (idempotente, ref local/origin), `syncFeatureLineageWithBase` (fonte `origin/feat/<slug>`, degradação para ref local sem exceção) e `lineageRef` na saída; consumidores alinhados (`SubtaskExecutionConsumer`, `MonitorResolutionConsumer`, `TestRecoveryConsumer`, `GitVerificationIntegrator`, `DeployRepository`/`DeployConsumer` no sync de integração, `DevelopmentExecutionRepository` expondo `funcionalidade_id`/slug). Tarefa sem funcionalidade: comportamento atual intocado. **Complemento (09/12, task-p2-1245):** invariantes de semente fresca no §3 — integração pré-criada antes do sync, seed verificado contra `origin/<base>` (wait_code `stale_integration_seed`), pré-merge da base antes do replay (`syncIntegrationWithPromotedBase`); regressões `git-worktree-stale-seed` e `git-verification-integrator` | Teste de topologia: worktree de subtarefa enxerga commits das irmãs já integradas na feat — coberto por `gf6-topologia-branches.test.ts` (aceite: ancestridade das irmãs na integration branch e no worktree, sync com fast-forward e preservação de commits próprios, controle negativo sem vínculo), `feature-lineage-base`, `git-worktree-feature-lineage`, `feature-lineage-consumers`, `deploy-integration-branch-sync` |
 
 > **Interação conhecida (GF5 × GF10/GF11) — resolvida:** até a GF10,
 > `deploy_requests` de tarefas com funcionalidade ainda podiam drenar no **lote
