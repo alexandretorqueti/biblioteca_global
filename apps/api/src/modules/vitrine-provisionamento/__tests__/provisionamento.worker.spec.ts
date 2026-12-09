@@ -457,6 +457,8 @@ function montarWorker(opts: {
   personalidade?: (entrada: GerarPersonalidadeEntrada) => Promise<PersonalidadeResponseV1>
   ingestLancar?: boolean
   alertaFalha?: boolean
+  /** Erro customizado do send (subtarefa 2: forma real 'fetch failed' + cause). */
+  erroAlerta?: () => unknown
   /** Ordem observável: o stub de escrita confere se o agentId já foi persistido. */
   verificarPersistenciaNaEscrita?: boolean
 } = {}): FakesWorker {
@@ -493,6 +495,7 @@ function montarWorker(opts: {
   const enviarAlerta = vi.fn<(texto: string) => Promise<void>>(async () => {
     alertasNoMomentoDoSend.push(db.linhas[NOME_ALERTAS]!.length)
     if (opts.alertaFalha) throw new Error("telegram indisponível")
+    if (opts.erroAlerta) throw opts.erroAlerta()
   })
   // E-mails de pedido (tarefa 1158 — subtarefa 2): spy de contagem sem rede.
   const enviarMudancaStatus = vi.fn<(entrada: unknown) => Promise<unknown>>(async () => ({ enviado: true }))
@@ -794,6 +797,48 @@ describe("VitrineProvisionamentoWorker — retry, falha e alerta", () => {
     // O registro persistido sobrevive à queda do sender (evidência não se perde).
     expect(f.db.alertas(10)).toHaveLength(1)
     expect(f.alertasNoMomentoDoSend).toEqual([1])
+  })
+
+  it("send rejeitando 'fetch failed' com causa: falha limpa, alerta persistido e causa no log", async () => {
+    // Forma real observada em produção (pedido 208, 08/12): TypeError seco do
+    // undici com ENOTFOUND escondido em error.cause.
+    let primeiraTentativa = true
+    const f = montarWorker({
+      maxTentativas: 1,
+      erroAlerta: () => new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND api.telegram.org") }),
+      personalidade: async (entrada) => {
+        // Só o pedido 10 falha na personalidade; o 11 exerce o loop vivo.
+        if (primeiraTentativa) {
+          primeiraTentativa = false
+          throw erroContrato()
+        }
+        return respostaPersonalidade(entrada.nomeNegocio)
+      },
+    })
+    f.db.seedPedido({ id: 10, status: "pago" })
+
+    // O processo nunca lança: falha do alerta é capturada.
+    await expect(f.worker.processarPedido(10)).resolves.toBeUndefined()
+
+    // Desfecho do pedido inalterado pela queda do sender, e REQ-NF-002 viva:
+    // a linha em `alertas_falha` foi persistida ANTES do send.
+    expect(f.db.pedido(10).status).toBe("falha")
+    expect(f.db.agente(10)!.status).toBe("falha")
+    expect(f.db.alertas(10)).toHaveLength(1)
+    expect(f.alertasNoMomentoDoSend).toEqual([1])
+
+    // Log explícito do motivo: 'Falha ao alertar a Global' + causa encadeada
+    // (prova também do resumoDoErro com `cause` — sem a mudança seria só
+    // "TypeError: fetch failed").
+    const logAlerta = logsCapturados.find((m) => m.startsWith("ERROR") && m.includes("Falha ao alertar a Global"))
+    expect(logAlerta).toBeDefined()
+    expect(logAlerta).toContain("fetch failed")
+    expect(logAlerta).toContain("ENOTFOUND api.telegram.org")
+
+    // Loop de reconciliação segue vivo: pedido novo é entregue normalmente.
+    f.db.seedPedido({ id: 11, status: "pago" })
+    await f.worker.reconciliar()
+    expect(f.db.pedido(11).status).toBe("entregue")
   })
 
   it("falha do worker com INSERT do alerta quebrado: send e falha limpa seguem (cinto)", async () => {

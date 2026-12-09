@@ -238,7 +238,7 @@ export class EnvService {
   }
 
   get forjadorAgentId(): string {
-    return this.config.get<string>("FORJADOR_AGENT_ID") || "definicaopersonalidadeagentes"
+    return this.config.get<string>("FORJADOR_AGENT_ID") || "definicao-personalidade-agentes"
   }
 
   /** Limite de espera do forjamento; nunca permite exceder 30 minutos. */
