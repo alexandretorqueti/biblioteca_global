@@ -21,21 +21,15 @@
  *
  * Datas são trabalhadas em horário LOCAL do processo (construtores locais de
  * `Date`); a suíte raiz roda com TZ=UTC (vitest.config.ts).
+ *
+ * Regressão 2026-12-09 (tarefa fix-recorrencia-iso-split-1, subtarefa 2): o
+ * driver (mysql2 sem `dateStrings`) pode entregar as colunas como `Date` em
+ * vez de string — o parse central é `parseColunaData`/`parseColunaHora` de
+ * `datetime-colunas.ts` (arquivo irmão; nunca daqui para `apps/api`), que
+ * aceitam string|Date|null sem `.split` cru.
  */
 import type { RegraRecorrencia } from "./tipos"
-
-/** Desfaz "YYYY-MM-DD" → `Date` à meia-noite LOCAL. */
-function parseDataLocal(iso: string): Date {
-  const [ano = 1970, mes = 1, dia = 1] = iso.split("-").map(Number)
-  return new Date(ano, mes - 1, dia)
-}
-
-/** Desfaz "HH:MM:SS" (ou "HH:MM") → componentes; NULL/vazio = 00:00. */
-function parseHora(iso: string | null): { h: number; m: number; s: number } {
-  if (!iso) return { h: 0, m: 0, s: 0 }
-  const partes = iso.split(":").map(Number)
-  return { h: partes[0] ?? 0, m: partes[1] ?? 0, s: partes[2] ?? 0 }
-}
+import { parseColunaData, parseColunaHora } from "./datetime-colunas"
 
 function inicioDoDia(d: Date): Date {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate())
@@ -53,9 +47,12 @@ function ultimoDiaDoMes(ano: number, mes0: number): number {
 /**
  * Encerramento: ocorrência cujo dia ultrapassa `dataFim` → `null`.
  * Dia da ocorrência (meia-noite local) comparado com `dataFim` (meia-noite).
+ * `parseColunaData` normaliza string|Date e devolve `null` para NULL/inválida
+ * (regra sem fim → geração contínua, sem lançar).
  */
-function encerrada(t: Date, dataFim: string | null): Date | null {
-  if (dataFim !== null && inicioDoDia(t) > parseDataLocal(dataFim)) return null
+function encerrada(t: Date, dataFim: string | Date | null): Date | null {
+  const fim = parseColunaData(dataFim)
+  if (fim !== null && inicioDoDia(t) > fim) return null
   return t
 }
 
@@ -69,8 +66,11 @@ function encerrada(t: Date, dataFim: string | null): Date | null {
  * dia da semana selecionado — impossível após validação).
  */
 export function calcularProximaGeracao(regra: RegraRecorrencia, desde: Date): Date | null {
-  const inicio = parseDataLocal(regra.dataInicio)
-  const hora = parseHora(regra.horaDoDia)
+  // Fallback 1970-01-01 preserva os defaults do parse anterior quando a
+  // coluna vem ausente/inválida (domínio exige dataInicio; o aguentar é só
+  // para não lançar sobre variação do driver).
+  const inicio = parseColunaData(regra.dataInicio) ?? new Date(1970, 0, 1)
+  const hora = parseColunaHora(regra.horaDoDia)
 
   if (regra.frequencia === "diaria") {
     // Primeiro dia em {dataInicio, dia(desde)} com horário na `horaDoDia`,
