@@ -3,6 +3,7 @@ import type { Pool } from 'mysql2/promise'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { MySqlTaskCoordinatorRepository } from '../src/coordinator/MySqlTaskCoordinatorRepository.js'
 import {
+  applyScratchDdlIdempotent,
   applyScratchSchema,
   createScratchDatabase,
   createScratchPool,
@@ -81,7 +82,10 @@ describe('acquireAnalysisLease — regressão MySQL real (provider ambíguo, blo
     database = scratch.database
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
-    await pool.query(MOTOR_ACTIVE_EXECUTIONS_DDL)
+    // DDL complementar idempotente (mesmo padrão do gate de escalada):
+    // `motor_active_executions` pode convergir ao suporte em sincronizações
+    // futuras da schema; sem ER_TABLE_EXISTS, falha continua ALTA no demais.
+    await applyScratchDdlIdempotent(pool, [MOTOR_ACTIVE_EXECUTIONS_DDL])
 
     await pool.query(
       `INSERT INTO tarefas (id, projeto_id, titulo, external_id) VALUES (9301, 1, 'Retomada de análise', 'task-prova-3672')`,

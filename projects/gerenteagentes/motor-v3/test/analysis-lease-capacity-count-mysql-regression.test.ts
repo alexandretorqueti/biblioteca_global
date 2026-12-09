@@ -6,6 +6,7 @@ import {
   selectProviderChainPair,
 } from '../src/execution/ProviderCapacity.js'
 import {
+  applyScratchDdlIdempotent,
   applyScratchSchema,
   createScratchDatabase,
   createScratchPool,
@@ -92,12 +93,17 @@ describe('providerCapacityDecision — análise conta leases vivos (task-p2-1239
     database = scratch.database
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
-    await pool.query(MOTOR_ACTIVE_EXECUTIONS_DDL)
-    await pool.query(MOTOR_PROVIDER_LIMITS_DDL)
-    // Fiel à migration 0088: `subtarefas.provider` existe na base real; o DDL
-    // mínimo do scratch é reduzido, então a coluna do gate de development é
-    // adicionada aqui (F).
-    await pool.query('ALTER TABLE `subtarefas` ADD COLUMN `provider` varchar(100) NULL AFTER `status`')
+    // Mesmo padrão do gate de escalada: DDL complementar idempotente contra o
+    // suporte compartilhado (sem ER_DUP_FIELDNAME se o scratch já trouxer a
+    // coluna; falha continua ALTA para qualquer outro erro).
+    await applyScratchDdlIdempotent(pool, [
+      MOTOR_ACTIVE_EXECUTIONS_DDL,
+      MOTOR_PROVIDER_LIMITS_DDL,
+      // Fiel à migration 0088: `subtarefas.provider` existe na base real; o DDL
+      // mínimo do scratch é reduzido, então a coluna do gate de development é
+      // adicionada aqui (F).
+      'ALTER TABLE `subtarefas` ADD COLUMN `provider` varchar(100) NULL AFTER `status`',
+    ])
     connection = await pool.getConnection()
   })
 

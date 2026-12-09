@@ -34,8 +34,15 @@
  *    pré-requisito do deploy, senão todo gate de capacidade quebra com
  *    ER_BAD_FIELD_ERROR — registrado no relatório da subtarefa);
  *  - FOREIGN KEYs removidas (mesma redução canônica do suporte);
- *  - `subtarefas`/`tarefas` recebem por ALTER as colunas que o caminho de
- *    escalada lê (provider/completion_kind/workspace_status; funcionalidade_id).
+ *  - `subtarefas` recebe por ALTER idempotente (helper `applyScratchDdlIdempotent`)
+ *    as colunas que o caminho de escalada lê (provider/completion_kind/
+ *    workspace_status);
+ *  - `tarefas.funcionalidade_id` NÃO é mais adicionada aqui: desde fe7c46fe a
+ *    coluna já vem no MOTOR_SCRATCH_DDL (sincronizado com a base real) — o ALTER
+ *    duplicado era a causa do ER_DUP_FIELDNAME que reprovou o gate pre_deploy do
+ *    batch deploy-f437788d. `limite_revisoes`/`motor_provider_limits` permanecem
+ *    coerentes com o CREATE local deste teste (a coluna ainda pertence apenas ao
+ *    lineage task-p2-1234).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Connection, Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
@@ -52,6 +59,7 @@ import {
   createScratchPool,
   dropScratchDatabase,
   applyScratchSchema,
+  applyScratchDdlIdempotent,
   resolveMotorMySqlEnv,
   type MotorMySqlEnv,
 } from './mysql-regression-support'
@@ -69,14 +77,16 @@ vi.mock('../src/primitives/index.js', () => ({
 
 const ADDITIONAL_DDL: readonly string[] = [
   // Colunas que o caminho de escalada lê/em subtarefas (base do suporte é
-  // reduzida ao batchSelect histórico).
+  // reduzida ao batchSelect histórico). Aplicadas via helper idempotente —
+  // `funcionalidade_id` em `tarefas` NÃO figura aqui: desde a sincronização do
+  // MOTOR_SCRATCH_DDL com a base real (fe7c46fe) a coluna já é criada pelo
+  // suporte, e o ALTER duplicado derrubava o beforeAll com ER_DUP_FIELDNAME.
   `ALTER TABLE \`subtarefas\`
      ADD COLUMN \`provider\` varchar(100) NULL,
      ADD COLUMN \`completion_kind\` varchar(64) NULL,
      ADD COLUMN \`workspace_status\` varchar(32) NULL`,
-  `ALTER TABLE \`tarefas\` ADD COLUMN \`funcionalidade_id\` bigint unsigned NULL`,
 
-  `CREATE TABLE \`motor_provider_limits\` (
+  `CREATE TABLE IF NOT EXISTS \`motor_provider_limits\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`provider\` varchar(100) NOT NULL,
     \`limite_execucao_total\` int unsigned DEFAULT NULL,
@@ -89,7 +99,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     UNIQUE KEY \`motor_provider_limits_provider_uq\` (\`provider\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  `CREATE TABLE \`project_model_selection\` (
+  `CREATE TABLE IF NOT EXISTS \`project_model_selection\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`project_slug\` varchar(128) NOT NULL,
     \`tipo\` enum('DEV','ANALYST','MONITOR') NOT NULL,
@@ -103,7 +113,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     UNIQUE KEY \`uq_project_model_selection\` (\`project_slug\`,\`tipo\`,\`ordem\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  `CREATE TABLE \`motor_model_cooldown\` (
+  `CREATE TABLE IF NOT EXISTS \`motor_model_cooldown\` (
     \`id\` int NOT NULL AUTO_INCREMENT,
     \`model\` varchar(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL,
     \`reason\` varchar(100) NOT NULL,
@@ -115,7 +125,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     KEY \`motor_model_cooldown_model_until_idx\` (\`model\`,\`until\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  `CREATE TABLE \`motor_active_executions\` (
+  `CREATE TABLE IF NOT EXISTS \`motor_active_executions\` (
     \`execution_id\` varchar(200) NOT NULL,
     \`tarefa_id\` bigint unsigned NOT NULL,
     \`subtarefa_id\` bigint unsigned DEFAULT NULL,
@@ -131,7 +141,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     KEY \`motor_active_executions_provider_phase_idx\` (\`provider\`,\`phase\`,\`expires_at\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  `CREATE TABLE \`motor_execution_wait_queue\` (
+  `CREATE TABLE IF NOT EXISTS \`motor_execution_wait_queue\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`tarefa_id\` bigint unsigned NOT NULL,
     \`projeto_id\` bigint unsigned NOT NULL,
@@ -147,7 +157,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     KEY \`idx_motor_execution_wait_queue_status_requested\` (\`status\`,\`requested_at\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  `CREATE TABLE \`motor_agent_sessions\` (
+  `CREATE TABLE IF NOT EXISTS \`motor_agent_sessions\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`subtarefa_id\` bigint unsigned NOT NULL,
     \`agent_id\` varchar(100) NOT NULL,
@@ -173,7 +183,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     KEY \`motor_agent_sessions_subtask_status_idx\` (\`subtarefa_id\`,\`status\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  `CREATE TABLE \`realtime_event_outbox\` (
+  `CREATE TABLE IF NOT EXISTS \`realtime_event_outbox\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`event_id\` varchar(36) NOT NULL,
     \`task_id\` bigint unsigned NOT NULL,
@@ -195,7 +205,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     KEY \`realtime_event_outbox_task_order_idx\` (\`task_id\`,\`per_task_seq\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  `CREATE TABLE \`tarefa_contextos_execucao\` (
+  `CREATE TABLE IF NOT EXISTS \`tarefa_contextos_execucao\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`tarefa_id\` bigint unsigned NOT NULL,
     \`subtarefa_id\` bigint unsigned DEFAULT NULL,
@@ -230,7 +240,7 @@ beforeAll(async () => {
   database = scratch.database
   pool = createScratchPool(env, database)
   await applyScratchSchema(pool)
-  for (const ddl of ADDITIONAL_DDL) await pool.query(ddl)
+  await applyScratchDdlIdempotent(pool, ADDITIONAL_DDL)
   repo = new MySqlDevelopmentExecutionRepository(pool)
 }, 180_000)
 
