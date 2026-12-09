@@ -63,7 +63,7 @@ services:
       PROVISION_TOKEN: ${PROVISION_TOKEN}
       FORJADOR_BFF_UPSTREAM: ${FORJADOR_BFF_UPSTREAM:-}
       FORJADOR_BFF_TOKEN: ${FORJADOR_BFF_TOKEN:-}
-      FORJADOR_AGENT_ID: ${FORJADOR_AGENT_ID:-definicaopersonalidadeagentes}
+      FORJADOR_AGENT_ID: ${FORJADOR_AGENT_ID:-definicao-personalidade-agentes}
       FORJADOR_TOKEN: ${FORJADOR_TOKEN}
       FORJADOR_TIMEOUT_MS: ${FORJADOR_TIMEOUT_MS:-1740000}
       VENDAS_ACEITE_MANUAL: ${VENDAS_ACEITE_MANUAL:-true}
@@ -145,7 +145,7 @@ services:
       # interno; agente/timeout/tenant vêm de config (defaults no código).
       # Timeout: forja real no console leva ~5 min — não baixar de 300000
       # (docs/VITRINE-PERSONALIDADE-TIMEOUT.md).
-      VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicaopersonalidadeagentes}
+      VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicao-personalidade-agentes}
       VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-300000}
       VITRINE_PERSONALIDADE_TENANT_SLUG: ${VITRINE_PERSONALIDADE_TENANT_SLUG:-vitrine-ia-loja-de-atendentes-virtuais}
       # Ingest de conhecimento + worker de provisionamento (vitrine-ia).

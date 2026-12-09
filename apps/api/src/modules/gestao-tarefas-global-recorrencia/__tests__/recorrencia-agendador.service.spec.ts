@@ -581,3 +581,203 @@ describe("RecorrenciaAgendadorService", () => {
     expect(parseDatetimeMysql(d).getTime()).toBe(d.getTime())
   })
 })
+
+// ============================================================================
+// Regressão 2026-12-09 (tarefa fix-recorrencia-iso-split-1, subtarefa 2):
+// mysql2 sem `dateStrings` pode entregar as colunas date/time/datetime como
+// OBJETOS Date apesar do contrato do domínio declarar strings — o cast
+// abaixo finge exatamente essa variação do driver. Antes do fix, o
+// `parseDataLocal` local fazia `iso.split(...)` sobre o Date e derrubava o
+// tick com `TypeError: iso.split is not a function` a cada minuto
+// (evento `recorrencia_geracao_falhou` em firehose).
+// ============================================================================
+
+/**
+ * Regra com colunas de data/hora como `Date` (cast intencional — simula o
+ * runtime do driver; o tipo declarado permanece string). NULL em `dataFim`
+ * é representável nos dois formatos (regra sem fim).
+ */
+function regraDate(
+  overrides: Partial<RegraRecorrencia> = {},
+  datas: Partial<{
+    dataInicio: Date
+    dataFim: Date | null
+    proximaGeracao: Date | null
+    horaDoDia: Date | null
+  }> = {},
+): RegraRecorrencia {
+  return { ...regra(overrides), ...datas } as unknown as RegraRecorrencia
+}
+
+describe("RecorrenciaAgendadorService — colunas Date do driver (regressão iso.split)", () => {
+  it("bootstrap com dataInicio/horaDoDia Date (cursor NULL) calcula o cursor sem falha", async () => {
+    const f = criarFake()
+    f.regras.set(
+      101,
+      regraDate(
+        { id: 101 },
+        {
+          dataInicio: new Date(2026, 11, 1), // "2026-12-01"
+          horaDoDia: new Date(1970, 0, 1, 9, 0, 0), // "09:00:00"
+          dataFim: null, // regra sem fim — não pode lançar
+        },
+      ),
+    )
+    const service = new RecorrenciaAgendadorService(f.repo, {
+      intervalMs: 999_999,
+      now: () => new Date("2026-12-05T10:00:00"),
+    })
+    const logs = logStub()
+    withLogger(service, logs)
+    await service.tick()
+    // Bootstrap: só o cursor, sem instância e sem evento de erro.
+    expect(f.instancias).toHaveLength(0)
+    expect(f.regras.get(101)!.proximaGeracao).toBe("2026-12-06 09:00:00")
+    expect(logs.lines).toHaveLength(0)
+  })
+
+  it("cursor vencido como Date gera 1 instância e avança o cursor (dataFim Date futuro)", async () => {
+    const f = criarFake()
+    f.regras.set(
+      102,
+      regraDate(
+        { id: 102 },
+        {
+          dataInicio: new Date(2026, 11, 1),
+          dataFim: new Date(2026, 11, 20),
+          proximaGeracao: new Date(2026, 11, 5, 9, 0, 0),
+          horaDoDia: new Date(1970, 0, 1, 9, 0, 0),
+        },
+      ),
+    )
+    const service = new RecorrenciaAgendadorService(f.repo, {
+      intervalMs: 999_999,
+      now: () => new Date("2026-12-05T09:00:30"),
+    })
+    const logs = logStub()
+    withLogger(service, logs)
+    await service.tick()
+    expect(f.instancias).toHaveLength(1)
+    expect(f.regras.get(102)!.proximaGeracao).toBe("2026-12-06 09:00:00")
+    expect(logs.lines.filter((l) => l.level === "error")).toHaveLength(0)
+  })
+
+  it("dataFim Date (ex.: new Date(2026,11,7)) com cursor vencido depois dele: encerra sem gerar", async () => {
+    const f = criarFake()
+    f.regras.set(
+      103,
+      regraDate(
+        { id: 103 },
+        {
+          dataInicio: new Date(2026, 11, 1),
+          dataFim: new Date(2026, 11, 7),
+          proximaGeracao: new Date(2026, 11, 10, 9, 0, 0), // vencida após o fim
+          horaDoDia: new Date(1970, 0, 1, 9, 0, 0),
+        },
+      ),
+    )
+    const service = new RecorrenciaAgendadorService(f.repo, {
+      intervalMs: 999_999,
+      now: () => new Date("2026-12-11T10:00:00"),
+    })
+    const logs = logStub()
+    withLogger(service, logs)
+    await service.tick()
+    expect(f.instancias).toHaveLength(0)
+    expect(f.regras.get(103)!.ativa).toBe(false)
+    expect(f.regras.get(103)!.proximaGeracao).toBeNull()
+    expect(logs.lines).toHaveLength(0)
+  })
+
+  it("ciclo completo Date→string: bootstrap, geração e encerramento no dataFim Date sem nenhum evento de erro", async () => {
+    const f = criarFake()
+    f.regras.set(
+      104,
+      regraDate(
+        { id: 104 },
+        {
+          dataInicio: new Date(2026, 11, 1),
+          dataFim: new Date(2026, 11, 6),
+          horaDoDia: new Date(1970, 0, 1, 9, 0, 0),
+        },
+      ),
+    )
+    const logs = logStub()
+    // 1º tick: bootstrap (cursor NULL) a partir de qui 03/12 10:00.
+    const s1 = new RecorrenciaAgendadorService(f.repo, {
+      intervalMs: 999_999,
+      now: () => new Date("2026-12-04T10:00:00"),
+    })
+    withLogger(s1, logs)
+    await s1.tick()
+    expect(f.instancias).toHaveLength(0)
+    expect(f.regras.get(104)!.proximaGeracao).toBe("2026-12-05 09:00:00")
+
+    // 2º tick: cursor (agora string, gravada pelo serviço) vence → gera dia 05.
+    const s2 = new RecorrenciaAgendadorService(f.repo, {
+      intervalMs: 999_999,
+      now: () => new Date("2026-12-05T09:00:30"),
+    })
+    withLogger(s2, logs)
+    await s2.tick()
+    expect(f.instancias).toHaveLength(1)
+    expect(f.regras.get(104)!.proximaGeracao).toBe("2026-12-06 09:00:00")
+
+    // 3º tick: ocorrência no próprio dataFim (06/12) gera; a próxima
+    // (07/12) ultrapassa o fim Date → encerra com ativa=false, cursor NULL.
+    const s3 = new RecorrenciaAgendadorService(f.repo, {
+      intervalMs: 999_999,
+      now: () => new Date("2026-12-06T09:00:30"),
+    })
+    withLogger(s3, logs)
+    await s3.tick()
+    expect(f.instancias).toHaveLength(2)
+    expect(f.regras.get(104)!.ativa).toBe(false)
+    expect(f.regras.get(104)!.proximaGeracao).toBeNull()
+
+    // Nenhum tick registrou `recorrencia_geracao_falhou` (nem outro erro).
+    expect(
+      logs.lines.filter((l) => l.message.includes("recorrencia_geracao_falhou")),
+    ).toHaveLength(0)
+    expect(logs.lines).toHaveLength(0)
+  })
+
+  it("paridade: mesma regra em strings e em Dates avança para o mesmo cursor", async () => {
+    const f = criarFake()
+    f.regras.set(
+      105,
+      regra({
+        id: 105,
+        dataInicio: "2026-12-01",
+        dataFim: "2026-12-20",
+        proximaGeracao: "2026-12-05 09:00:00",
+        horaDoDia: "09:00:00",
+      }),
+    )
+    f.regras.set(
+      106,
+      regraDate(
+        { id: 106 },
+        {
+          dataInicio: new Date(2026, 11, 1),
+          dataFim: new Date(2026, 11, 20),
+          proximaGeracao: new Date(2026, 11, 5, 9, 0, 0),
+          horaDoDia: new Date(1970, 0, 1, 9, 0, 0),
+        },
+      ),
+    )
+    const service = new RecorrenciaAgendadorService(f.repo, {
+      intervalMs: 999_999,
+      now: () => new Date("2026-12-05T09:00:30"),
+    })
+    const logs = logStub()
+    withLogger(service, logs)
+    await service.tick()
+    expect(f.instancias).toHaveLength(2)
+    expect(f.regras.get(105)!.proximaGeracao).toBe(
+      f.regras.get(106)!.proximaGeracao,
+    )
+    expect(f.regras.get(105)!.proximaGeracao).toBe("2026-12-06 09:00:00")
+    expect(logs.lines).toHaveLength(0)
+  })
+})
