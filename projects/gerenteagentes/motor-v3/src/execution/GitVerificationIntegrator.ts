@@ -99,7 +99,8 @@ export class GitVerificationIntegrator {
       // base — b3649), a faixa efetiva é o fork point real entre o tip da
       // entrega e a integração, nunca o tip sozinho.
       const rangeStart = await this.resolveRangeStart(integration.path, context.workspaceBaseCommit, commit.trim())
-      const pending = await this.pendingCommits(integration.path, rangeStart, commit.trim())
+      const promotedBase = await this.resolvePromotedBaseRef(integration.path, context.baseBranch)
+      const pending = await this.pendingCommits(integration.path, rangeStart, commit.trim(), promotedBase)
       if (pending.length) {
         await this.operationState.recover(integration.path)
         for (const sha of pending) {
@@ -154,12 +155,30 @@ export class GitVerificationIntegrator {
    * "unmerged files" e bloqueia a verificação em loop — mesmo com a entrega
    * limpa. O replay deve ser a INTERSECÇÃO da faixa com os pendentes (`+`) que
    * o próprio `git cherry` já identificou.
+   *
+   * B3692 (fix-forja-personalidade-timeout-120s-1, subtarefa 1997): a
+   * interseção com `git cherry` só exclui patches já presentes na INTEGRAÇÃO.
+   * Quando a integração está desatualizada em relação à base oficial, commits
+   * já promovidos a `origin/<base>` (de outras tarefas concluídas) não estão
+   * lá, o `cherry` os marca `+` e o replay reescreve a linhagem da base sobre
+   * a integração velha — conflito nos mesmos arquivos quentes (journal de
+   * migration e testes de backfill). Commits alcançáveis por
+   * `origin/<baseBranch>` não são entrega desta subtarefa: chegam à
+   * integração pelo merge oficial da base. A faixa passa a ser
+   * `tip ^base ^originBase`; sem a ref resolvível, o comportamento histórico
+   * segue intacto.
    */
-  private async pendingCommits(integrationPath: string, baseCommit: string, tipCommit: string): Promise<string[]> {
+  private async pendingCommits(integrationPath: string, baseCommit: string, tipCommit: string, promotedBaseRef?: string): Promise<string[]> {
     const { stdout: cherry } = await execFileAsync('git', ['cherry', 'HEAD', tipCommit], { cwd: integrationPath }).catch(() => ({ stdout: null as string | null }))
     if (cherry !== null && !cherry.split('\n').some(line => line.startsWith('+ '))) return []
-    const { stdout: revList } = await execFileAsync('git', ['rev-list', '--reverse', '--no-merges', `${baseCommit}..${tipCommit}`], { cwd: integrationPath }).catch(() => ({ stdout: null as string | null }))
+    const revListArgs = ['rev-list', '--reverse', '--no-merges', `${baseCommit}..${tipCommit}`]
+    if (promotedBaseRef) revListArgs.push('--not', promotedBaseRef)
+    const { stdout: revList } = await execFileAsync('git', revListArgs, { cwd: integrationPath }).catch(() => ({ stdout: null as string | null }))
     const commits = (revList ?? '').split('\n').map(line => line.trim()).filter(Boolean)
+    // Exclusão de base ativa e rev-list válido: faixa vazia significa que tudo
+    // o que não é base já está integrado — não há nada a reaplicar. Cair no
+    // fallback do tip reintroduziria o replay da linhagem promovida (b3692).
+    if (promotedBaseRef && revList !== null && !commits.length) return []
     if (!commits.length) return [tipCommit]
     if (cherry === null) return commits
     // Com `git cherry` disponível, só entram no replay patches sem equivalente
@@ -175,6 +194,21 @@ export class GitVerificationIntegrator {
     // Faixa sem interseção com os pendentes (ex.: merges absorveram tudo e o
     // `+` reporta apenas commits fora de `base..tip`): aplicar o tip mantém o
     // comportamento histórico e faz o erro aparecer alto, nunca silencioso.
+    // Com a exclusão de base ativa, `+` sem interseção fora da base significa
+    // que os pendentes reportados são só linhagem promovida: nada a replay.
+    if (promotedBaseRef && !replay.length) return []
     return replay.length ? replay : [tipCommit]
+  }
+
+  /**
+   * SHA de `refs/remotes/origin/<baseBranch>` quando existe no repositório
+   * comum à integração. Usado por `pendingCommits` para manter fora do replay
+   * os commits já promovidos à base oficial (b3692). Ref ausente ou branch não
+   * informada → `undefined` (comportamento histórico preservado).
+   */
+  private async resolvePromotedBaseRef(integrationPath: string, baseBranch?: string): Promise<string | undefined> {
+    if (!baseBranch) return undefined
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${baseBranch}`], { cwd: integrationPath }).catch(() => ({ stdout: '' }))
+    return stdout.trim() || undefined
   }
 }
