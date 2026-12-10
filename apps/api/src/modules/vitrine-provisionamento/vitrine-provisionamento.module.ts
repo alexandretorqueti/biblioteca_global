@@ -22,10 +22,12 @@
  *   BillingModule no momento do envio (mesma técnica; alerta à Global usa o
  *   Telegram já configurado, sem duplicar o provider).
  *
- * `EnvModule` fornece o `EnvService` (RF-22). `AuthModule` é importado só
- * para as dependências dos guards da rota administrativa (JwtService +
- * `AUTH_REPOSITORY` do `ProjectScopeGuard`) — grafo de auth independente da
- * vitrine, sem ciclo. O módulo registra apenas `VitrineAlertasController`.
+ * `EnvModule` fornece o `EnvService` (RF-22). `AuthModule` é importado para as
+ * dependências dos guards da rota administrativa (JwtService + `AUTH_REPOSITORY`
+ * do `ProjectScopeGuard`) e, desde a task-p16-1262, também para o cadastro do
+ * cliente na entrega (o worker usa `AUTH_REPOSITORY`/`USUARIOS_REPOSITORY` como
+ * dependências opcionais — grafo de auth/usuarios independente da vitrine, sem
+ * ciclo). O módulo registra apenas `VitrineAlertasController`.
  */
 import { Module } from "@nestjs/common"
 import { ModuleRef } from "@nestjs/core"
@@ -36,6 +38,7 @@ import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrinePersonalidadeModule } from "../vitrine-personalidade/vitrine-personalidade.module"
 import { VitrinePedidosEmailModule } from "../vitrine-publica/vitrine-pedidos-email.module"
 import { VitrinePublicaService } from "../vitrine-publica/vitrine-publica.service"
+import { UsuariosModule } from "../usuarios/usuarios.module"
 import { VitrineAlertasController } from "./vitrine-alertas.controller"
 import { VitrineAlertasService } from "./vitrine-alertas.service"
 import { HttpOpenClawConsoleTransporte } from "./provisionamento.bridge"
@@ -49,7 +52,7 @@ import {
 } from "./provisionamento.worker"
 
 @Module({
-  imports: [EnvModule, AuthModule, VitrineIngestModule, VitrinePersonalidadeModule, VitrinePedidosEmailModule],
+  imports: [EnvModule, AuthModule, UsuariosModule, VitrineIngestModule, VitrinePersonalidadeModule, VitrinePedidosEmailModule],
   controllers: [VitrineAlertasController],
   providers: [
     VitrineProvisionamentoService,
@@ -59,8 +62,11 @@ import {
     {
       provide: PROVISIONAMENTO_DB,
       inject: [ModuleRef],
-      useFactory: (moduleRef: ModuleRef): ProvisionamentoDb => ({
-        obterDbProjeto: async () => {
+      useFactory: (moduleRef: ModuleRef): ProvisionamentoDb => {
+        // Mesma resolução lazy do serviço canônico (sem importar o módulo):
+        // `obterDbProjeto()` para o banco do projeto e `obterProjetoId()`
+        // para o vínculo do cliente no core (task-p16-1262).
+        const obterVitrine = (): VitrinePublicaService => {
           const vitrine = moduleRef.get(VitrinePublicaService, {
             strict: false,
           }) as VitrinePublicaService | undefined
@@ -69,9 +75,13 @@ import {
               "VitrinePublicaService indisponível — provisionamento não resolveu o banco do projeto",
             )
           }
-          return vitrine.obterDbProjeto()
-        },
-      }),
+          return vitrine
+        }
+        return {
+          obterDbProjeto: async () => obterVitrine().obterDbProjeto(),
+          obterProjetoId: async () => obterVitrine().obterProjetoId(),
+        }
+      },
     },
     {
       provide: PROVISIONAMENTO_ALERTAS,

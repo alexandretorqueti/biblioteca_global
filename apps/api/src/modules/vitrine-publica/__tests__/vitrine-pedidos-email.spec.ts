@@ -159,6 +159,25 @@ describe("vitrine-pedidos-email.template", () => {
     expect(html).toContain("João Silva")
     expect(html).not.toContain("undefined")
   })
+
+  // task-p16-1262 (subtarefa 2): orientação de primeiro acesso SOMENTE em 'entregue'.
+  it("renderMudancaStatus 'entregue' traz a orientação de primeiro acesso; demais statuses não", () => {
+    const html = renderMudancaStatus({ ...MUDANCA, novoStatus: "entregue" })
+    expect(html).toContain("Entre com o código enviado ao seu e-mail")
+    expect(html).toContain("Meus Dados")
+    for (const status of ["pago", "provisionando"] as const) {
+      expect(renderMudancaStatus({ ...MUDANCA, novoStatus: status })).not.toContain(
+        "Entre com o código enviado ao seu e-mail",
+      )
+    }
+  })
+
+  it("textoPlanoMudancaStatus 'entregue' traz a orientação; 'pago' permanece sem ela", () => {
+    const texto = textoPlanoMudancaStatus({ ...MUDANCA, novoStatus: "entregue" })
+    expect(texto).toContain("defina sua senha depois em Meus Dados")
+    expect(texto).toContain("https://vitrine.test")
+    expect(textoPlanoMudancaStatus(MUDANCA)).not.toContain("código enviado")
+  })
 })
 
 // ============================================================================
