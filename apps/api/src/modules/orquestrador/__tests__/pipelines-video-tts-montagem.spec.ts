@@ -107,7 +107,11 @@ class StorageB {
 }
 
 interface ComportamentoStub {
-  gerar(entrada: { prompt: string }, linha: LinhaProvedorModelo, chamada: number): GeracaoBruta
+  gerar(
+    entrada: { prompt: string; parametros?: Record<string, unknown> },
+    linha: LinhaProvedorModelo,
+    chamada: number,
+  ): GeracaoBruta
 }
 
 function protocoloStub(comportamentos: Record<string, ComportamentoStub>) {
@@ -126,6 +130,8 @@ function cenarioB(opts: {
   tts?: ComportamentoStub
   configuracoes?: Record<string, Record<string, unknown>>
   semLinhaTts?: boolean
+  /** FR-01.2 (subtarefa 7): overrides por etapa gravados no brief. */
+  modeloOverrides?: Record<string, unknown> | null
 } = {}) {
   const fila = new MemoriaFilaRepositorio()
   const jobs = new RepositorioJobsOrquestradorMemoria()
@@ -133,6 +139,7 @@ function cenarioB(opts: {
   const cofre: ResolvedorDeCredenciais = { resolverPonteiro: async () => "stub" }
   const registry = new ProvedorRegistry({ paraProjeto: async () => provedores }, cofre)
   const promptsTts: string[] = []
+  const vozesTts: Array<string | undefined> = []
   registry.registrarProtocolo(
     protocoloStub({
       "stub-llm": {
@@ -148,6 +155,7 @@ function cenarioB(opts: {
       "stub-tts": opts.tts ?? {
         gerar: (entrada) => {
           promptsTts.push(entrada.prompt)
+          vozesTts.push(entrada.parametros?.voz as string | undefined)
           return { artefato: b64(MP3_FAKE), duracaoSegundos: 2.4 }
         },
       },
@@ -179,7 +187,7 @@ function cenarioB(opts: {
     campanhaId: 1,
     canalId: 1,
     observacoes: null,
-    modeloOverrides: null,
+    modeloOverrides: opts.modeloOverrides ?? null,
   }
   const arte = new RepositorioPipelineArteMemoria({
     canais: [{ id: 1, tipo: "youtube", nome: "Global Tips" }],
@@ -243,6 +251,7 @@ function cenarioB(opts: {
     worker,
     notificacoes,
     promptsTts,
+    vozesTts,
     avançar: (ms: number) => {
       t += ms
     },
@@ -311,6 +320,35 @@ describe("encadeamento render→tts (worker real, providers stub)", () => {
     // (fake recusa mídia) — o importante aqui é o enqueue único.
     const jobsMontagem = c.fila.listar().filter((j) => j.tipo === "montagem")
     expect(jobsMontagem.length).toBe(1)
+  })
+
+  it("override por etapa: modeloOverrides.tts.voz vence a voz default `voz_tts_padrao` (subtarefa 7)", async () => {
+    const c = cenarioB({
+      configuracoes: { voz_tts_padrao: { voz: "Estentor" } },
+      modeloOverrides: { tts: { voz: "Alice-PT" } },
+    })
+    await semearTts(c)
+    const inicio = await c.pipeline.iniciar({ projetoId: PROJETO, briefId: 10 })
+    await ateAcabar(c)
+
+    // enfileiramento: meta de cada job tts carrega a voz do override.
+    const jobsTts = c.fila.listar().filter((j) => j.tipo === "tts")
+    expect(jobsTts).toHaveLength(N_FRASES_TTS)
+    for (const j of jobsTts) {
+      const meta = lerMetaPipelineVideo(
+        (await c.jobs.obterDetalhe(j.id))?.entrada ?? {},
+      ) as { voz?: string }
+      expect(meta.voz).toBe("Alice-PT")
+    }
+    // prova em execução: a voz que chegou ao adapter é a do override (a
+    // config "Estentor" não valeu onde o brief decidiu por etapa).
+    expect(c.vozesTts).toHaveLength(N_FRASES_TTS)
+    expect(new Set(c.vozesTts)).toEqual(new Set<string | undefined>(["Alice-PT"]))
+
+    // auditoria na peça: metadados.tts registra a voz efetivamente usada.
+    const peca = c.arte.pecas.get(inicio.pecaId)!
+    const ttsMeta = (peca.metadados as { tts?: { voz?: string } }).tts
+    expect(ttsMeta?.voz).toBe("Alice-PT")
   })
 
   it("itens do TTS: medição fallback com alerta, prompt exato e metadados por frase", async () => {

@@ -65,6 +65,29 @@ const EXT_POR_FORMATO = { png: "png", jpeg: "jpg", webp: "webp" } as const
 /** Chave do marcador de pipeline dentro de `jobs.logs.entrada`. */
 export const CHAVE_META_PIPELINE = "pipeline"
 
+/** Chave do brand kit em `configuracoes` (mesma gravada pela tela /config). */
+export const CHAVE_CONFIG_BRANDKIT = "brandkit"
+
+/**
+ * Brand kit de `configuracoes` → parâmetros do adapter (subtarefa 7 —
+ * REQ-F-037). Sem brand kit gravado devolve `{}`: comportamento anterior
+ * intato. `paleta` espelha o sub-objeto de cores quando existe (é o que
+ * flux-comfy lê primeiro em `parametros.paleta`); `brandkit` entrega o kit
+ * completo (fontes/tom) a adapters que quiserem.
+ */
+export function parametrosBrandKit(
+  brandkit: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  if (!brandkit || typeof brandkit !== "object" || Array.isArray(brandkit)) return {}
+  if (Object.keys(brandkit).length === 0) return {}
+  const paletaBruta = brandkit.paleta
+  const paleta =
+    paletaBruta && typeof paletaBruta === "object" && !Array.isArray(paletaBruta)
+      ? (paletaBruta as Record<string, unknown>)
+      : brandkit
+  return { brandkit, paleta }
+}
+
 /** Meta gravada no job — identifica o caminho de arte e carrega o contexto. */
 export interface MetaPipelineArte {
   origem: "arte"
@@ -397,6 +420,10 @@ export class PipelineArte {
     const canal = await repo.obterCanal(brief.canalId)
     if (!canal) throw new Error(`PipelineArte: canal ${String(brief.canalId)} não existe`)
     const campanha = await repo.obterCampanha(brief.campanhaId)
+    // FR-01.2/REQ-F-037: brand kit ativo em /config viaja nos parâmetros do
+    // adapter de imagem (flux-comfy consome `paleta`/`brandkit`). Ausente =
+    // comportamento inalterado.
+    const brandkit = await repo.obterConfiguracao(CHAVE_CONFIG_BRANDKIT)
 
     // Provedor/modelo SEM hardcode: override do brief → 1ª linha image ativa.
     const linha = await this.resolverLinhaImagem(args.projetoId, brief, args.provedorPreferido ?? null)
@@ -412,7 +439,7 @@ export class PipelineArte {
       ""
     let prompt = promptOverride || montarPromptArte(brief)
 
-    const entradaBase = this.montarEntrada(brief, linha, especificacao, prompt)
+    const entradaBase = this.montarEntrada(brief, linha, especificacao, prompt, brandkit)
     const custoEstimadoCentavos = await this.deps.enfileirador.custoEstimadoParaJob(args.projetoId, {
       tipo: "imagem",
       briefId: brief.id,
@@ -494,7 +521,7 @@ export class PipelineArte {
       utm,
     }
     const entrada = {
-      ...this.montarEntrada(brief, linha, especificacao, prompt),
+      ...this.montarEntrada(brief, linha, especificacao, prompt, brandkit),
       [CHAVE_META_PIPELINE]: meta,
       // UC-09 (t5): a confirmação explícita viaja REGISTRADA no job — o gate
       // do worker (`lerGuardrailsDoJob`) e a trilha de auditoria lêem daqui.
@@ -971,13 +998,19 @@ export class PipelineArte {
     linha: { nome: string },
     especificacao: EspecificacaoArte,
     prompt: string,
+    brandkit?: Record<string, unknown> | null,
   ) {
     const tamanho = `${especificacao.larguraMinima}x${especificacao.alturaMinima}`
     return {
       prompt,
       quantidade: 1,
       unidadesEstimadas: 1,
-      parametros: { size: tamanho, modelo: linha.nome, tema: brief.tema },
+      parametros: {
+        size: tamanho,
+        modelo: linha.nome,
+        tema: brief.tema,
+        ...parametrosBrandKit(brandkit),
+      },
     }
   }
 
