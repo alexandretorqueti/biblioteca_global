@@ -61,3 +61,7 @@ export { WhatsappChannelsClient, createWhatsappChannelsClient } from "./whatsapp
 export { VitrinePublicaClient, createVitrinePublicaClient } from "./vitrine-publica-client"
 export type { VitrinePedidoCriacaoInput } from "./vitrine-publica-client"
 export { PlanosProdutoAdminClient, createPlanosProdutoAdminClient } from "./planos-produto-admin-client"
+export {
+  VitrineClienteTreinamentoClient,
+  createVitrineClienteTreinamentoClient,
+} from "./vitrine-cliente-treinamento-client"

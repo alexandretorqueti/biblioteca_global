@@ -1,0 +1,89 @@
+/**
+ * Contratos do ambiente administrativo do CLIENTE da vitrine — tela
+ * «Treinamento» (tarefa "Ambiente Administrativo do Cliente", subtarefa 5;
+ * backend na subtarefa 4). Zod-first: são a forma EXATA de
+ *   GET  /api/vitrine/cliente/treinamentos            (lista dos meus itens)
+ *   POST /api/vitrine/cliente/treinamentos            (texto livre, JSON)
+ *   POST /api/vitrine/cliente/treinamentos/upload     (um arquivo .txt)
+ *   POST /api/vitrine/cliente/treinamentos/sincronizar (retry agradado)
+ *
+ * Regras (espelho do serviço `vitrine-cliente-treinamento.service.ts`):
+ * - o destinatário é sempre o `sub` do token + escopo do projeto; NENHUM
+ *   `pedidoId`/e-mail sai do cliente — o corpo do POST texto carrega apenas
+ *   `conteudo` (`.strict()`: campos extras são rejeitados antes de sair);
+ * - `tipoConteudo`/`statusSync` espelham os enums da tabela
+ *   `treinamentos_cliente` (schema.ts do projeto vitrine);
+ * - a resposta de qualquer mutação é a lista completa (`itens`), sempre
+ *   validada antes de chegar à UI — desvio de forma vira erro explícito no
+ *   api-client, nunca dado inventado.
+ */
+import { z } from "zod"
+import { VITRINE_TEXTO_LIVRE_MAX_CHARS } from "./vitrine-pedidos"
+
+/** Conteúdo de um treinamento: texto livre ou arquivo .txt (whitelist). */
+export const vitrineTreinamentoTipoConteudoSchema = z.enum([
+  "texto_livre",
+  "txt",
+])
+export type VitrineTreinamentoTipoConteudo = z.infer<
+  typeof vitrineTreinamentoTipoConteudoSchema
+>
+
+/** Estado da recomposição dos arquivos do agente para o item. */
+export const vitrineTreinamentoStatusSyncSchema = z.enum([
+  "pendente",
+  "sincronizado",
+  "falha",
+])
+export type VitrineTreinamentoStatusSync = z.infer<
+  typeof vitrineTreinamentoStatusSyncSchema
+>
+
+/** Item projetado para o cliente (conteúdo incluído — é dado do próprio cliente). */
+export const vitrineClienteTreinamentoItemSchema = z
+  .object({
+    id: z.number().int(),
+    pedidoId: z.number().int(),
+    tipoConteudo: vitrineTreinamentoTipoConteudoSchema,
+    conteudo: z.string(),
+    nomeOriginal: z.string().nullable(),
+    statusSync: vitrineTreinamentoStatusSyncSchema,
+    createdAt: z.string(),
+  })
+  .strict()
+export type VitrineClienteTreinamentoItem = z.infer<
+  typeof vitrineClienteTreinamentoItemSchema
+>
+
+/** Resposta das quatro rotas: a lista completa dos meus treinamentos. */
+export const vitrineClienteTreinamentoRespostaSchema = z
+  .object({
+    itens: z.array(vitrineClienteTreinamentoItemSchema),
+  })
+  .strict()
+export type VitrineClienteTreinamentoResposta = z.infer<
+  typeof vitrineClienteTreinamentoRespostaSchema
+>
+
+/**
+ * Corpo de POST /api/vitrine/cliente/treinamentos — único campo `conteudo`.
+ * Non-empty e limite espelhando o backend (`MAX_CARACTERES_TEXTO_LIVRE`); a
+ * autoridade continua server-side.
+ */
+export const vitrineClienteTreinamentoTextoRequestSchema = z
+  .object({
+    conteudo: z
+      .string()
+      .trim()
+      .min(1, "O treinamento não pode ser texto vazio.")
+      .max(
+        VITRINE_TEXTO_LIVRE_MAX_CHARS,
+        `Texto excede o máximo de ${VITRINE_TEXTO_LIVRE_MAX_CHARS} caracteres.`,
+      ),
+  })
+  // `.strict()` barra `pedidoId` e qualquer outra chave: nenhum
+  // identificador de pedido sai do cliente — o escopo vem do token.
+  .strict()
+export type VitrineClienteTreinamentoTextoRequest = z.infer<
+  typeof vitrineClienteTreinamentoTextoRequestSchema
+>
