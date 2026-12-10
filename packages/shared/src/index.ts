@@ -397,6 +397,11 @@ export {
   vitrineClienteTreinamentoItemSchema,
   vitrineClienteTreinamentoRespostaSchema,
   vitrineClienteTreinamentoTextoRequestSchema,
+  vitrineFotoIaMimeSchema,
+  VITRINE_FOTO_IA_MIMES,
+  VITRINE_FOTO_IA_MAX_BYTES,
+  VITRINE_FOTO_IA_DATA_URL_REGEX,
+  vitrineClienteIaSchema,
 } from "./vitrine-cliente-treinamento"
 export type {
   VitrineTreinamentoTipoConteudo,
@@ -404,7 +409,14 @@ export type {
   VitrineClienteTreinamentoItem,
   VitrineClienteTreinamentoResposta,
   VitrineClienteTreinamentoTextoRequest,
+  VitrineFotoIaMime,
+  VitrineClienteIa,
 } from "./vitrine-cliente-treinamento"
+
+// Vitrine agente — identidade pública da IA no chat do cliente (tarefa
+// "Melhorias no chat do atendente virtual", subtarefa 1).
+export { agenteIdentidadePublicaSchema } from "./vitrine-agente-identidade"
+export type { AgenteIdentidadePublica } from "./vitrine-agente-identidade"
 
 // Vitrine ISA — contrato da ponte ISA→formulário (macro #10, fase 2,
 // posição 11/11 — subtarefa 1; REQ-F-003/012/013/014, RF-13/RF-15).

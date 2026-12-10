@@ -1,0 +1,1 @@
+ALTER TABLE `pedidos` ADD `foto_ia` text;

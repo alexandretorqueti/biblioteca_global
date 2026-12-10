@@ -174,6 +174,14 @@ export const pedidos = mysqlTable(
      * coluna permanecem legíveis (o front de acompanhamento nunca exibiu nome).
      */
     nomeAgente: varchar("nome_agente", { length: 60 }),
+    /**
+     * Foto da IA escolhida/enviada pelo cliente (tarefa "Melhorias no chat do
+     * atendente virtual") — data URL de imagem (image/png|jpeg|webp, até 2 MB
+     * pós-crop) gerenciada pelo cliente na tela «Treinamento». NULÁVEL por
+     * compatibilidade: pedidos anteriores à coluna permanecem legíveis (o chat
+     * exibe o robozinho padrão quando ausente).
+     */
+    fotoIa: text("foto_ia"),
     email: varchar("email", { length: 160 }).notNull(),
     telefone: varchar("telefone", { length: 20 }).notNull(),
     planoId: bigint("plano_id", { mode: "number", unsigned: true })
@@ -518,6 +526,12 @@ export const annotations: FormAnnotationsPorTabela = {
       required: true,
       maxLength: 60,
       fullWidth: true,
+    },
+    foto_ia: {
+      label: "Foto da IA",
+      disabled: true,
+      helperText:
+        "Escolhida ou enviada pelo cliente na tela Treinamento (data URL de imagem ≤ 2 MB pós-crop); preenchida pelo fluxo, não editável pelo painel",
     },
     email: { label: "E-mail", type: "email", required: true },
     telefone: {

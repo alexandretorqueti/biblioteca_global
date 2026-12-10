@@ -12,6 +12,11 @@ import {
   vitrineClienteTreinamentoItemSchema,
   vitrineClienteTreinamentoRespostaSchema,
   vitrineClienteTreinamentoTextoRequestSchema,
+  vitrineClienteIaSchema,
+  vitrineFotoIaMimeSchema,
+  VITRINE_FOTO_IA_MIMES,
+  VITRINE_FOTO_IA_MAX_BYTES,
+  VITRINE_FOTO_IA_DATA_URL_REGEX,
 } from "../index"
 
 const ITEM_VALIDO = {
@@ -88,5 +93,83 @@ describe("vitrineClienteTreinamentoTextoRequestSchema", () => {
         pedidoId: 77,
       }).success,
     ).toBe(false)
+  })
+})
+
+describe("vitrineClienteIaSchema", () => {
+  it("aceita nome+foto, ambos nulláveis (não configurado)", () => {
+    expect(
+      vitrineClienteIaSchema.safeParse({
+        nomeAgente: "Isabela",
+        fotoDataUrl: "data:image/png;base64,aW1hZ2Vt==",
+      }).success,
+    ).toBe(true)
+    expect(
+      vitrineClienteIaSchema.safeParse({ nomeAgente: null, fotoDataUrl: null })
+        .success,
+    ).toBe(true)
+  })
+
+  it("rejeita chaves extras (strict) e tipos errados", () => {
+    expect(
+      vitrineClienteIaSchema.safeParse({
+        nomeAgente: null,
+        fotoDataUrl: null,
+        pedidoId: 77,
+      }).success,
+    ).toBe(false)
+    expect(
+      vitrineClienteIaSchema.safeParse({ nomeAgente: 12, fotoDataUrl: null })
+        .success,
+    ).toBe(false)
+    expect(
+      vitrineClienteIaSchema.safeParse({ nomeAgente: null }).success,
+    ).toBe(false)
+  })
+})
+
+describe("validadores de foto da IA", () => {
+  it("MIME final: somente png/jpeg/webp (enum e lista batem)", () => {
+    for (const mime of ["image/png", "image/jpeg", "image/webp"]) {
+      expect(vitrineFotoIaMimeSchema.safeParse(mime).success).toBe(true)
+    }
+    for (const mime of ["image/gif", "image/svg+xml", "", "IMAGE/PNG"]) {
+      expect(vitrineFotoIaMimeSchema.safeParse(mime).success).toBe(false)
+    }
+    expect([...VITRINE_FOTO_IA_MIMES]).toEqual([
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+    ])
+  })
+
+  it("teto de 2 MB pós-crop exposto como constante", () => {
+    expect(VITRINE_FOTO_IA_MAX_BYTES).toBe(2 * 1024 * 1024)
+  })
+
+  it("regex de data URL: aceita base64 válido dos MIMEs permitidos", () => {
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/png;base64,aWQ="))
+      .toBe(true)
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/jpeg;base64,/9j+AB=="))
+      .toBe(true)
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/webp;base64,AAAA"))
+      .toBe(true)
+  })
+
+  it("regex de data URL: rejeita MIME fora, url comum, payload vazio/sujo", () => {
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/gif;base64,AAAA"))
+      .toBe(false)
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/svg+xml;base64,AAAA"))
+      .toBe(false)
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("https://x/y.png")).toBe(false)
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/png;base64,")).toBe(
+      false,
+    )
+    expect(
+      VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/png;base64,AAAA ____"),
+    ).toBe(false)
+    expect(VITRINE_FOTO_IA_DATA_URL_REGEX.test("data:image/png,AAAA")).toBe(
+      false,
+    )
   })
 })

@@ -87,3 +87,50 @@ export const vitrineClienteTreinamentoTextoRequestSchema = z
 export type VitrineClienteTreinamentoTextoRequest = z.infer<
   typeof vitrineClienteTreinamentoTextoRequestSchema
 >
+
+// ----------------------------------------------------------------------------
+// Identidade da IA na tela «Treinamento» (tarefa "Melhorias no chat do
+// atendente virtual", subtarefa 1) — nome + foto que o cliente configura para
+// o próprio agente. A foto é enviada como data URL base64 já pós-crop; a
+// autoridade final (tamanho/MIME) continua server-side, mas o contrato shared
+// fixa os limites para que front e back discordem cedo, em tipos.
+// ----------------------------------------------------------------------------
+
+/** MIMEs finais aceitos para a foto da IA (após recodificação do crop). */
+export const vitrineFotoIaMimeSchema = z.enum([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+])
+export type VitrineFotoIaMime = z.infer<typeof vitrineFotoIaMimeSchema>
+
+/** Lista dos MIMEs finais aceitos (mesma fonte do enum acima). */
+export const VITRINE_FOTO_IA_MIMES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+] as const
+
+/** Tamanho máximo da foto da IA: 2 MB após o recorte (bytes decodificados). */
+export const VITRINE_FOTO_IA_MAX_BYTES = 2 * 1024 * 1024
+
+/**
+ * Data URL base64 de imagem permitida: prefixo `data:image/(png|jpeg|webp);
+ * base64,` + corpo base64 não-vazio. Serve de trip-wire sintático no contrato;
+ * a conferência de bytes/MIME reais é do backend.
+ */
+export const VITRINE_FOTO_IA_DATA_URL_REGEX =
+  /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/
+
+/**
+ * Identidade atual da IA projetada para o cliente na tela «Treinamento»
+ * (nome + foto). `null` em qualquer campo = não configurado (a UI mantém o
+ * padrão); a fonte é `pedidos.nome_agente`/`pedidos.foto_ia`.
+ */
+export const vitrineClienteIaSchema = z
+  .object({
+    nomeAgente: z.string().nullable(),
+    fotoDataUrl: z.string().nullable(),
+  })
+  .strict()
+export type VitrineClienteIa = z.infer<typeof vitrineClienteIaSchema>
