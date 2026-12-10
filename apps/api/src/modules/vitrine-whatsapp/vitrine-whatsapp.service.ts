@@ -20,13 +20,19 @@
  *   string do QR e não ganha uma). Gateway fora do ar não quebra o poll:
  *   devolve o estado persistido (degradação logada, sem efeito no banco).
  * - `definirAlcance(token, corpo)`: valida o request strict
- *   (whitelist exige E.164 não vazio; 'todos' não usa lista), propaga o
- *   bloco ao TOOLS.md do agente via OpenClaw Console (PUT files, aditivo
- *   por arquivo — os 5 contextos do provisionamento permanecem) e SOMENTE
- *   então persiste. Falha de propagação → nada gravado, 502 claro.
+ *   (`whitelist` exige E.164 não vazio; `lista_negra` exige a lista de
+ *   bloqueados; `todos` não usa nenhuma das duas), propaga o bloco v2 ao
+ *   TOOLS.md do agente via OpenClaw Console (PUT files, aditivo por
+ *   arquivo — os 5 contextos do provisionamento permanecem), sincroniza a
+ *   política no BFF (`POST /api/whatsapp/policy`, contrato
+ *   `whatsappPoliticaRequestSchema`) e SOMENTE então persiste. Falha em
+ *   qualquer etapa anterior → nada gravado, 502 claro com o motivo
+ *   (indisponibilidade do gateway ≠ configuração ausente ≠ endpoint
+ *   inexistente no BFF).
  * - `propagarAlcancePorConfig(db, linha)`: hook pós-escrita do CRUD do
- *   painel (REQ-D-009) — mesma regra de validação (`validarAlcanceWhatsapp`)
- *   e mesma propagação do endpoint público, com o db da escrita em mãos
+ *   painel (REQ-D-009) — mesma regra de validação
+ *   (`validarAlcanceWhatsapp`, 3 modos) e mesma propagação do endpoint
+ *   público (TOOLS.md → política BFF), com o db da escrita em mãos
  *   (transições de fluxo seguem bloqueadas pela barreira
  *   `CAMPOS_DE_FLUXO_POR_TABELA`).
  *
@@ -54,6 +60,7 @@ import {
   normalizarListaNumeros,
   whatsappGatewayStatusResponseSchema,
   whatsappLoginStartResponseSchema,
+  whatsappPoliticaRequestSchema,
   whatsappProvisionRequestSchema,
   type VitrineWhatsappAlcance,
   type VitrineWhatsappAlcanceResposta,
@@ -71,6 +78,7 @@ import { VitrinePublicaService } from "../vitrine-publica/vitrine-publica.servic
 import { VitrineProvisionamentoService } from "../vitrine-provisionamento/provisionamento.service"
 import {
   WHATSAPP_VITRINE_TRANSPORTE,
+  WhatsappTransporteError,
   type WhatsappVitrineTransporte,
 } from "./whatsapp.tipos"
 import { ARQUIVO_TOOLS, comporToolsWhatsapp } from "./tools-whatsapp"
@@ -107,7 +115,9 @@ interface LinhaConfig {
   id: number
   statusPareamento: VitrineWhatsappStatusPareamento
   alcance: VitrineWhatsappAlcance
-  numerosPermitidos: unknown
+  /** Listas já normalizadas (`lerConfig` é a barreira — colunas JSON cru). */
+  numerosPermitidos: string[] | null
+  numerosBloqueados: string[] | null
   ultimoQrGeradoEm: Date | string | null
 }
 
@@ -186,6 +196,7 @@ export class VitrineWhatsappService {
         expiresAt: null,
         alcance: "todos",
         numerosPermitidos: null,
+        numerosBloqueados: null,
       })
     }
 
@@ -233,7 +244,8 @@ export class VitrineWhatsappService {
       qr: status === "qr_gerado" ? cacheValida?.qr ?? null : null,
       expiresAt: status === "qr_gerado" ? cacheValida?.expiresAt ?? null : null,
       alcance: config.alcance,
-      numerosPermitidos: normalizarListaNumeros(config.numerosPermitidos) ?? null,
+      numerosPermitidos: config.numerosPermitidos,
+      numerosBloqueados: config.numerosBloqueados,
     })
   }
 
@@ -255,29 +267,37 @@ export class VitrineWhatsappService {
         })),
       })
     }
-    const { alcance, numerosPermitidos } = parse.data
+    const { alcance, numerosPermitidos, numerosBloqueados } = parse.data
+    const permitidos = normalizarListaNumeros(numerosPermitidos) ?? null
+    const bloqueados = normalizarListaNumeros(numerosBloqueados) ?? null
 
     const db = await this.vitrine.obterDbProjeto()
     const agente = await this.resolverAgente(db, token)
     const config = await this.garantirConfig(db, agente.id)
     const openclawAgenteId = this.exigirOpenclawId(agente)
 
-    // Propagação PRIMEIRO: nada é persistido sem o TOOLS.md gravado no
-    // agente (PUT files é aditivo por arquivo; demais contextos intactos).
-    await this.propagarTools(openclawAgenteId, alcance, numerosPermitidos ?? null)
+    // Propagação PRIMEIRO, na ordem TOOLS.md → política BFF → persistência:
+    // nada é gravado sem o TOOLS.md no agente (PUT files é aditivo por
+    // arquivo; demais contextos intactos) e sem o BFF ciente da política
+    // (falha em qualquer etapa → 502 claro com o motivo).
+    await this.propagarTools(openclawAgenteId, alcance, permitidos, bloqueados)
+    await this.propagarPolitica(derivarAccountIdWhatsapp(openclawAgenteId), alcance, bloqueados)
 
     await db
       .update(configuracoesWhatsapp)
       .set({
         alcance,
-        numerosPermitidos: alcance === "whitelist" ? (numerosPermitidos ?? []) : null,
+        // 'todos' limpa as duas listas; cada modo carrega apenas a própria.
+        numerosPermitidos: alcance === "whitelist" ? (permitidos ?? []) : null,
+        numerosBloqueados: alcance === "lista_negra" ? (bloqueados ?? []) : null,
       })
       .where(and(eq(configuracoesWhatsapp.id, config.id), eq(configuracoesWhatsapp.agenteId, agente.id)))
 
-    this.logger.log(`Alcance '${alcance}' propagado e persistido para agente ${agente.id}`)
+    this.logger.log(`Alcance '${alcance}' propagado (TOOLS.md + política) e persistido para agente ${agente.id}`)
     return vitrineWhatsappAlcanceRespostaSchema.parse({
       alcance,
-      numerosPermitidos: alcance === "whitelist" ? [...(numerosPermitidos ?? [])] : null,
+      numerosPermitidos: alcance === "whitelist" ? [...(permitidos ?? [])] : null,
+      numerosBloqueados: alcance === "lista_negra" ? [...(bloqueados ?? [])] : null,
     })
   }
 
@@ -287,10 +307,12 @@ export class VitrineWhatsappService {
 
   /**
    * Propaga o alcance de uma linha JÁ COMITADA de `configuracoes_whatsapp`
-   * (create/update do painel). Tolerante a chaves camel/snake (linha vem do
-   * `detalhar`). Falha de propagação sobe (sem swallow): o registro do
-   * painel já está gravado, mas o agente NÃO recebe a config — o motivo
-   * claro chega ao usuário e a edição pode ser repetida.
+   * (create/update do painel), nos 3 modos (todos|whitelist|lista_negra).
+   * Tolerante a chaves camel/snake (linha vem do `detalhar`). Mesma ordem
+   * do endpoint público (TOOLS.md → política BFF); falha de propagação
+   * sobe (sem swallow): o registro do painel já está gravado, mas o agente
+   * NÃO recebe a config — o motivo claro chega ao usuário e a edição pode
+   * ser repetida.
    */
   async propagarAlcancePorConfig(
     db: ProjetoDb,
@@ -299,17 +321,18 @@ export class VitrineWhatsappService {
     const agenteId = Number(linha.agenteId ?? linha.agente_id)
     const alcance = linha.alcance as VitrineWhatsappAlcance | undefined
     const numeros = linha.numerosPermitidos ?? linha.numeros_permitidos
+    const bloqueadosBrutos = linha.numerosBloqueados ?? linha.numeros_bloqueados
     if (!Number.isSafeInteger(agenteId) || agenteId <= 0) {
       throw new BadRequestException(
         "configuracoes_whatsapp sem agente_id válido — alcance não propagado",
       )
     }
-    if (alcance !== "todos" && alcance !== "whitelist") {
+    if (alcance !== "todos" && alcance !== "whitelist" && alcance !== "lista_negra") {
       // Update parcial que não tocou o alcance: o estado efetivo deste campo
       // não mudou — nada a propagar.
       return
     }
-    const problemas = validarAlcanceWhatsapp(alcance, numeros)
+    const problemas = validarAlcanceWhatsapp(alcance, numeros, bloqueadosBrutos)
     if (problemas.length > 0) {
       throw new BadRequestException(problemas.join("; "))
     }
@@ -329,18 +352,18 @@ export class VitrineWhatsappService {
         `Agente ${agenteId} de configuracoes_whatsapp não encontrado — alcance não propagado`,
       )
     }
-    await this.propagarTools(
-      this.exigirOpenclawId({
-        id: Number(agente.id),
-        openclawAgenteId:
-          typeof agente.openclawAgenteId === "string" && agente.openclawAgenteId.trim()
-            ? agente.openclawAgenteId.trim()
-            : null,
-        nome: typeof agente.nome === "string" ? agente.nome : null,
-      }),
-      alcance,
-      normalizarListaNumeros(numeros) ?? null,
-    )
+    const openclawAgenteId = this.exigirOpenclawId({
+      id: Number(agente.id),
+      openclawAgenteId:
+        typeof agente.openclawAgenteId === "string" && agente.openclawAgenteId.trim()
+          ? agente.openclawAgenteId.trim()
+          : null,
+      nome: typeof agente.nome === "string" ? agente.nome : null,
+    })
+    const permitidos = normalizarListaNumeros(numeros) ?? null
+    const bloqueados = normalizarListaNumeros(bloqueadosBrutos) ?? null
+    await this.propagarTools(openclawAgenteId, alcance, permitidos, bloqueados)
+    await this.propagarPolitica(derivarAccountIdWhatsapp(openclawAgenteId), alcance, bloqueados)
   }
 
   // ==========================================================================
@@ -399,6 +422,7 @@ export class VitrineWhatsappService {
           statusPareamento: configuracoesWhatsapp.statusPareamento,
           alcance: configuracoesWhatsapp.alcance,
           numerosPermitidos: configuracoesWhatsapp.numerosPermitidos,
+          numerosBloqueados: configuracoesWhatsapp.numerosBloqueados,
           ultimoQrGeradoEm: configuracoesWhatsapp.ultimoQrGeradoEm,
         })
         .from(configuracoesWhatsapp)
@@ -410,7 +434,10 @@ export class VitrineWhatsappService {
       id: Number(linha.id),
       statusPareamento: linha.statusPareamento as VitrineWhatsappStatusPareamento,
       alcance: linha.alcance as VitrineWhatsappAlcance,
-      numerosPermitidos: linha.numerosPermitidos,
+      // Normalizado na leitura: `garantirConfig`/`consultar` devolvem lista
+      // ou null — nunca o JSON cru da coluna (driver pode entregar string).
+      numerosPermitidos: normalizarListaNumeros(linha.numerosPermitidos) ?? null,
+      numerosBloqueados: normalizarListaNumeros(linha.numerosBloqueados) ?? null,
       ultimoQrGeradoEm: (linha.ultimoQrGeradoEm as Date | string | null) ?? null,
     }
   }
@@ -513,8 +540,13 @@ export class VitrineWhatsappService {
     openclawAgenteId: string,
     alcance: VitrineWhatsappAlcance,
     numeros: string[] | null,
+    bloqueados: string[] | null,
   ): Promise<void> {
-    const conteudo = comporToolsWhatsapp({ alcance, numerosPermitidos: numeros ?? [] })
+    const conteudo = comporToolsWhatsapp({
+      alcance,
+      numerosPermitidos: numeros ?? [],
+      numerosBloqueados: bloqueados ?? [],
+    })
     try {
       await this.consoleBridge.escreverArquivosContexto({
         agentId: openclawAgenteId,
@@ -523,6 +555,56 @@ export class VitrineWhatsappService {
     } catch (erro) {
       throw new BadGatewayException(
         `Falha ao gravar TOOLS.md no agente (${descreverFalha(erro)}). ` +
+          "O alcance NÃO foi aplicado. Tente novamente.",
+      )
+    }
+  }
+
+  /**
+   * Política de alcance no BFF (POST /api/whatsapp/policy) — etapa entre
+   * TOOLS.md e persistência. O corpo respeita `whatsappPoliticaRequestSchema`
+   * (barreira strict compartilhada, mesmo padrão do subset de
+   * `provisionarVinculo`); fora de `lista_negra` a lista vai vazia, o que
+   * limpa bloqueios residuais no gateway. Qualquer falha sobe como 502 com
+   * motivo DISTINGUÍVEL: configuração local ausente (permanente), endpoint
+   * inexistente no BFF (404/405/501) ou indisponibilidade genérica
+   * (rede/timeout/5xx — «tente novamente»). Sem swallow: falhou, nada é
+   * persistido.
+   */
+  private async propagarPolitica(
+    accountId: string,
+    alcance: VitrineWhatsappAlcance,
+    bloqueados: string[] | null,
+  ): Promise<void> {
+    const entrada = { accountId, bloqueados: bloqueados ?? [], alcance }
+    const contrato = whatsappPoliticaRequestSchema.safeParse(entrada)
+    if (!contrato.success) {
+      throw new BadGatewayException(
+        "Política de alcance fora do contrato do gateway WhatsApp — nada foi gravado. " +
+          contrato.error.issues.map((issue) => issue.message).join("; "),
+      )
+    }
+    try {
+      await this.transporte.sincronizarPolitica(entrada)
+    } catch (erro) {
+      if (erro instanceof WhatsappTransporteError && erro.motivo === "config") {
+        throw new BadGatewayException(
+          `Configuração do gateway WhatsApp ausente (${descreverFalha(erro)}). ` +
+            "O alcance NÃO foi aplicado — ajuste a configuração e tente novamente.",
+        )
+      }
+      if (
+        erro instanceof WhatsappTransporteError &&
+        erro.motivo === "http" &&
+        (erro.status === 404 || erro.status === 405 || erro.status === 501)
+      ) {
+        throw new BadGatewayException(
+          `O gateway WhatsApp não atende /api/whatsapp/policy (HTTP ${erro.status}). ` +
+            "O alcance NÃO foi aplicado — verifique a configuração/versão do BFF.",
+        )
+      }
+      throw new BadGatewayException(
+        `Falha ao sincronizar a política de alcance com o gateway WhatsApp (${descreverFalha(erro)}). ` +
           "O alcance NÃO foi aplicado. Tente novamente.",
       )
     }

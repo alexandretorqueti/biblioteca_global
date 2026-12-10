@@ -8,16 +8,33 @@
  * produz `HttpWhatsappVitrineTransporte` como implementação de produção.
  * O transporte MOVE JSON contra os endpoints já contratados em
  * `@biblioteca-global/shared/canais-whatsapp` (`/api/whatsapp/login/start`,
- * `/api/whatsapp/status`, `/api/whatsapp/provision`) e devolve a resposta
- * BRUTA — a barreira de contrato é do serviço (`parse` strict shared).
+ * `/api/whatsapp/status`, `/api/whatsapp/provision`,
+ * `/api/whatsapp/policy`) e devolve a resposta BRUTA — a barreira de
+ * contrato é do serviço (`parse` strict shared).
  *
  * `login/wait` existe no contrato do gateway mas NÃO é usado pela vitrine:
  * o poll precisa ser não-bloqueante (critério de aceite). O módulo
  * canais-whatsapp (tenants) não é importado nem alterado.
  */
+import type { VitrineWhatsappAlcance } from "@biblioteca-global/shared"
 
 /** Token de DI do transporte — troca a implementação sem tocar no serviço. */
 export const WHATSAPP_VITRINE_TRANSPORTE = Symbol("VITRINE_WHATSAPP_TRANSPORTE")
+
+/**
+ * Parâmetros de `policy` no gateway (subtarefa 3 — endurecimento da
+ * política de alcance no BFF). A forma é o contrato
+ * `whatsappPoliticaRequestSchema` (shared/canais-whatsapp), validado pelo
+ * SERVIÇO antes da chamada — o transporte move JSON cru.
+ */
+export interface SincronizarPoliticaWhatsappEntrada {
+  /** accountId do pareamento (a mesma derivada do `openclaw_agente_id`). */
+  accountId: string
+  /** Números E.164 que o agente NUNCA responde (vazia fora de 'lista_negra'). */
+  bloqueados: string[]
+  /** Alcance efetivo do pedido — espelha a coluna `configuracoes_whatsapp.alcance`. */
+  alcance: VitrineWhatsappAlcance
+}
 
 /** Parâmetros de `provision` no gateway (accountId do pareamento + agente). */
 export interface ProvisionarWhatsappEntrada {
@@ -37,6 +54,13 @@ export interface WhatsappVitrineTransporte {
   gatewayStatus(): Promise<unknown>
   /** POST /api/whatsapp/provision — vincula conta pareada ao agente. */
   provision(entrada: ProvisionarWhatsappEntrada): Promise<unknown>
+  /**
+   * POST /api/whatsapp/policy — sincroniza a política de alcance no BFF
+   * (qualquer alcance; fora de 'lista_negra' a lista vai vazia, o que
+   * LIMPA bloqueios residuais no gateway). Resposta bruta (contrato no
+   * serviço); falha de transporte vira `WhatsappTransporteError` tipado.
+   */
+  sincronizarPolitica(entrada: SincronizarPoliticaWhatsappEntrada): Promise<unknown>
 }
 
 /** Classificação da falha de transporte (anterior à barreira de contrato). */

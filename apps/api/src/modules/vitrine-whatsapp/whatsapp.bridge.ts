@@ -8,14 +8,17 @@
  * mexer só em configuração). Contratos de resposta NÃO são interpretados
  * aqui: a forma é barreira do serviço (parse strict de `canais-whatsapp`).
  *
- * Falhas viram `WhatsappTransporteError` tipado (timeout/rede/http) — sem
- * swallow, sem fallback silencioso.
+ * Falhas viram `WhatsappTransporteError` tipado (timeout/rede/http/config) —
+ * sem swallow, sem fallback silencioso. `config` marca variável de ambiente
+ * ausente (permanente); o serviço usa o motivo para distinguir
+ * indisponibilidade de configuração na mensagem ao usuário.
  */
 import { Inject, Injectable, Logger } from "@nestjs/common"
 import { EnvService } from "../../config/env.service"
 import {
   WhatsappTransporteError,
   type ProvisionarWhatsappEntrada,
+  type SincronizarPoliticaWhatsappEntrada,
   type WhatsappVitrineTransporte,
 } from "./whatsapp.tipos"
 
@@ -40,14 +43,32 @@ export class HttpWhatsappVitrineTransporte implements WhatsappVitrineTransporte 
     return this.request("/api/whatsapp/provision", { method: "POST", body: entrada })
   }
 
+  async sincronizarPolitica(entrada: SincronizarPoliticaWhatsappEntrada): Promise<unknown> {
+    return this.request("/api/whatsapp/policy", { method: "POST", body: entrada })
+  }
+
   private async request(
     caminho: string,
     init: { method: string; body?: unknown },
   ): Promise<unknown> {
     // Lido por chamada (não no construtor): trocar config troca o destino
-    // sem tocar em código (RF-22).
-    const upstream = this.env.vitrineWhatsappBffUpstream.trim().replace(/\/+$/, "")
-    const token = this.env.vitrineWhatsappBffToken
+    // sem tocar em código (RF-22). A leitura pode falhar por variável
+    // ausente (`EnvService.required`) — falha LOCAL permanente vira
+    // `motivo: "config"`, mantendo a mensagem que nomeia a variável.
+    let upstream: string
+    let token: string
+    try {
+      upstream = this.env.vitrineWhatsappBffUpstream.trim().replace(/\/+$/, "")
+      token = this.env.vitrineWhatsappBffToken
+    } catch (causa) {
+      const detalhe = causa instanceof Error ? causa.message : String(causa)
+      this.logger.warn(`Gateway WhatsApp sem configuração válida em ${caminho}: ${detalhe}`)
+      throw new WhatsappTransporteError({
+        motivo: "config",
+        mensagem: detalhe,
+        causa,
+      })
+    }
 
     let response: Response
     try {
