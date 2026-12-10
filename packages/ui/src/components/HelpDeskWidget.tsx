@@ -6,9 +6,13 @@
  *   2. Ao abrir, tenta criar/retomar sessão HelpDesk via driver injetado.
  *   3. Mensagens fluem pelo backend (bridge BFF com fallback em cadeia de agentes).
  *   4. Se a bridge retornar offline: exibe "Suporte indisponível no momento — tente novamente mais tarde".
+ *
+ * O robô é arrastável: a posição {right, bottom} pode ser movida pelo mouse/touch
+ * e é persistida em localStorage (sobrevive a recargas). O painel de chat abre
+ * ancorado junto ao robô, no quadrante em que ele estiver.
  */
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { FormEvent, ReactNode } from "react"
+import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react"
 import { Box, IconButton, Paper, Stack, TextField, Typography, CircularProgress, Alert, Avatar } from "@mui/material"
 import CloseIcon from "@mui/icons-material/Close"
 import SendIcon from "@mui/icons-material/Send"
@@ -74,6 +78,104 @@ type HelpDeskProcessingPayload = { processing: boolean; responded: boolean }
 const POLL_INTERVAL_MS = 1_000
 const POLL_RETRY_INTERVAL_MS = 3_000
 
+// ── Posição persistente do robô (arrastável) ─────────────────────────
+
+/** Chave de localStorage da posição do robô (exportável para personalização/testes). */
+export const HELPDESK_POSICAO_STORAGE_KEY = "bibliotecaglobal:helpdesk:posicao"
+
+/** Offset padrão (px) do canto inferior direito — coincide com o valor histórico hardcoded. */
+const BOTAO_OFFSET_PADRAO = 24
+const BOTAO_ALTURA = 64
+/** Margem mínima que o robô mantém visível dentro do viewport. */
+const BOTAO_MARGEM_MINIMA = 8
+/** Distância mínima (px) para distinguir arrasto de clique. */
+const LIMIAR_ARRASTO_PX = 5
+
+/** Dimensões fixas do painel de chat — ancorado junto ao robô. */
+const CHAT_LARGURA = 320
+const CHAT_ALTURA = 480
+const CHAT_MARGEM = 16
+/** Espaço entre o topo do robô e o painel quando o chat abre ACIMA dele. */
+const CHAT_GAP_ACIMA = 8
+/** Espaço entre a base do robô e o painel quando o chat abre ABAIXO dele. */
+
+interface PosicaoBotao {
+  right: number
+  bottom: number
+}
+
+function posicaoPadrao(): PosicaoBotao {
+  return { right: BOTAO_OFFSET_PADRAO, bottom: BOTAO_OFFSET_PADRAO }
+}
+
+/** Garante que {right, bottom} mantenham o robô inteiro dentro do viewport (com margem mínima). */
+function clampPosicaoBotao(pos: PosicaoBotao, largura: number, altura: number): PosicaoBotao {
+  const margemMaxima = Math.max(BOTAO_MARGEM_MINIMA, largura - BOTAO_MARGEM_MINIMA - 1)
+  const margemMaximaY = Math.max(BOTAO_MARGEM_MINIMA, altura - BOTAO_MARGEM_MINIMA - 1)
+  const right = Math.min(Math.max(pos.right, BOTAO_MARGEM_MINIMA), margemMaxima)
+  const bottom = Math.min(Math.max(pos.bottom, BOTAO_MARGEM_MINIMA), margemMaximaY)
+  if (!Number.isFinite(right) || !Number.isFinite(bottom)) return posicaoPadrao()
+  return { right, bottom }
+}
+
+/** Posição inicial: lazy do localStorage (JSON validado + clamp ao viewport); fallback = padrão. */
+function posicaoInicial(): PosicaoBotao {
+  try {
+    const bruto = globalThis.localStorage?.getItem(HELPDESK_POSICAO_STORAGE_KEY)
+    if (!bruto) return posicaoPadrao()
+    const dado: unknown = JSON.parse(bruto)
+    if (typeof dado !== "object" || dado === null) return posicaoPadrao()
+    const registro = dado as Record<string, unknown>
+    const { right, bottom } = registro
+    if (typeof right !== "number" || typeof bottom !== "number") return posicaoPadrao()
+    if (!Number.isFinite(right) || !Number.isFinite(bottom)) return posicaoPadrao()
+    return clampPosicaoBotao(
+      { right, bottom },
+      globalThis.innerWidth || 0,
+      globalThis.innerHeight || 0,
+    )
+  } catch {
+    // localStorage indisponível (SSR, modo privado) — usa o padrão.
+    return posicaoPadrao()
+  }
+}
+
+/** Persiste a posição ao final do arrasto; silencioso se localStorage não estiver disponível. */
+function salvarPosicao(pos: PosicaoBotao): void {
+  try {
+    globalThis.localStorage?.setItem(HELPDESK_POSICAO_STORAGE_KEY, JSON.stringify(pos))
+  } catch {
+    // Sem persistência disponível — o arrasto continua funcionando na sessão.
+  }
+}
+
+/** Estilo do painel de chat ancorado ao robô no quadrante atual (clampado ao viewport). */
+function estiloChatPainel(pos: PosicaoBotao): {
+  bottom: number
+  right: number
+  width: number
+  height: number
+} {
+  const viewportLargura = globalThis.innerWidth || 0
+  const viewportAltura = globalThis.innerHeight || 0
+  const largura = Math.min(CHAT_LARGURA, Math.max(0, viewportLargura - CHAT_MARGEM * 2))
+  const altura = Math.min(CHAT_ALTURA, Math.max(0, viewportAltura - CHAT_MARGEM * 2))
+  const robotTop = pos.bottom + BOTAO_ALTURA
+  // Quadrante vertical: acima do robô quando há espaço entre o topo do robô e
+  // a borda superior; caso contrário (robô no topo), abaixo — com clamp.
+  const cabeAcima = CHAT_GAP_ACIMA + altura <= robotTop
+  const bottom = cabeAcima
+    ? robotTop + CHAT_GAP_ACIMA
+    : Math.min(CHAT_MARGEM, Math.max(0, viewportAltura - altura))
+  // Quadrante horizontal: alinhado à borda direita do robô, estendendo-se para
+  // a esquerda; clampado para caber no viewport.
+  const right = Math.min(
+    Math.max(pos.right - largura, CHAT_MARGEM),
+    Math.max(CHAT_MARGEM, viewportLargura - CHAT_MARGEM - largura),
+  )
+  return { bottom, right, width: largura, height: altura }
+}
+
 export default function HelpDeskWidget({
   client,
 }: HelpDeskWidgetProps) {
@@ -96,6 +198,72 @@ export default function HelpDeskWidget({
     inFlight: false,
     controller: null,
   })
+
+  // ---- posição arrastável do robô (persistida em localStorage) ----
+
+  const [posicao, setPosicao] = useState<PosicaoBotao>(posicaoInicial)
+  const [arrastando, setArrastando] = useState(false)
+  const dragRef = useRef<{ pointerId: number; startX: number; startY: number; posicaoInicial: PosicaoBotao; moved: boolean } | null>(null)
+
+  // Re-clampa quando a janela muda de tamanho (robô e painel sempre visíveis).
+  useEffect(() => {
+    const aoRedimensionar = () => {
+      setPosicao((atual) => clampPosicaoBotao(atual, window.innerWidth, window.innerHeight))
+    }
+    window.addEventListener("resize", aoRedimensionar)
+    return () => window.removeEventListener("resize", aoRedimensionar)
+  }, [])
+
+  const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!event.isPrimary || event.button !== 0) return
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      posicaoInicial: posicao,
+      moved: false,
+    }
+  }, [posicao])
+
+  const handlePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    const dx = event.clientX - drag.startX
+    const dy = event.clientY - drag.startY
+    if (!drag.moved && Math.hypot(dx, dy) <= LIMIAR_ARRASTO_PX) return
+    drag.moved = true
+    setArrastando(true)
+    setPosicao(
+      clampPosicaoBotao(
+        { right: drag.posicaoInicial.right - dx, bottom: drag.posicaoInicial.bottom - dy },
+        window.innerWidth,
+        window.innerHeight,
+      ),
+    )
+  }, [])
+
+  const finalizarArrasto = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    dragRef.current = null
+    event.currentTarget.releasePointerCapture?.(event.pointerId)
+    if (drag.moved) {
+      // Persiste somente ao final de um arrasto real — clique simples não grava.
+      setPosicao((atual) => {
+        salvarPosicao(atual)
+        return atual
+      })
+    }
+    setArrastando(false)
+  }, [])
+
+  const cancelarArrasto = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    dragRef.current = null
+    setArrastando(false)
+  }, [])
 
   const stopPolling = useCallback(() => {
     const polling = pollingRef.current
@@ -281,6 +449,8 @@ export default function HelpDeskWidget({
   // ---- ao abrir o painel, inicializa a sessão ----
 
   const handleToggle = useCallback(() => {
+    // Após um arrasto real, o pointerup subsequente NÃO deve abrir/fechar o chat.
+    if (dragRef.current?.moved) return
     if (!open) {
       initSession()
     } else {
@@ -344,15 +514,21 @@ export default function HelpDeskWidget({
 
   const floatingBtn = (
     <Box
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finalizarArrasto}
+      onPointerCancel={cancelarArrasto}
       sx={{
         position: "fixed",
-        bottom: 24,
-        right: 24,
+        right: posicao.right,
+        bottom: posicao.bottom,
         zIndex: 1400,
-        cursor: "pointer",
-        transition: "transform 0.2s",
+        cursor: arrastando ? "grabbing" : "grab",
+        transition: arrastando ? "none" : "transform 0.2s",
         filter: open ? "brightness(0.8)" : "none",
-        "&:hover": { transform: "scale(1.15)" },
+        touchAction: "none",
+        userSelect: arrastando ? "none" : undefined,
+        "&:hover": arrastando ? undefined : { transform: "scale(1.15)" },
       }}
       onClick={handleToggle}
       role="button"
@@ -376,10 +552,7 @@ export default function HelpDeskWidget({
     <Box
       sx={{
         position: "fixed",
-        bottom: 100,
-        right: 24,
-        width: 320,
-        height: 480,
+        ...estiloChatPainel(posicao),
         zIndex: 1500,
         display: "flex",
         flexDirection: "column",
