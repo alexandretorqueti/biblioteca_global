@@ -16,9 +16,11 @@ import {
   validarAlcanceWhatsapp,
   vitrineWhatsappAlcanceRequestSchema,
   vitrineWhatsappAlcanceRespostaSchema,
+  vitrineWhatsappAlcanceSchema,
   vitrineWhatsappPollRespostaSchema,
   vitrineWhatsappQrRespostaSchema,
   vitrineWhatsappStatusPareamentoSchema,
+  VITRINE_WHATSAPP_BLACKLIST_MAX,
   VITRINE_WHATSAPP_WHITELIST_MAX,
 } from "../vitrine-whatsapp"
 
@@ -35,9 +37,18 @@ describe("vitrine-whatsapp — enums espelho do schema.ts", () => {
     ])
   })
 
+  it("alcance aceita exatamente 'todos' | 'whitelist' | 'lista_negra'", () => {
+    expect(vitrineWhatsappAlcanceSchema.options).toEqual([
+      "todos",
+      "whitelist",
+      "lista_negra",
+    ])
+  })
+
   it("estados fora do enum são rejeitados", () => {
     expect(vitrineWhatsappStatusPareamentoSchema.safeParse("paireado").success).toBe(false)
     expect(vitrineWhatsappStatusPareamentoSchema.safeParse(null).success).toBe(false)
+    expect(vitrineWhatsappAlcanceSchema.safeParse("blacklist").success).toBe(false)
   })
 })
 
@@ -111,6 +122,87 @@ describe("vitrine-whatsapp — request de alcance (strict + regras)", () => {
       vitrineWhatsappAlcanceRequestSchema.safeParse({ alcance: "whitelist", numerosPermitidos: numeros }).success,
     ).toBe(false)
   })
+
+  it("lista_negra com lista E.164 não vazia é válido", () => {
+    const parse = vitrineWhatsappAlcanceRequestSchema.safeParse({
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5511999998888", "+5521988887777"],
+    })
+    expect(parse.success).toBe(true)
+  })
+
+  it("lista_negra sem lista → issue custom nomeando a regra", () => {
+    const parse = vitrineWhatsappAlcanceRequestSchema.safeParse({ alcance: "lista_negra" })
+    expect(parse.success).toBe(false)
+    expect(parse.error?.issues[0]?.message).toMatch(/lista_negra exige numerosBloqueados/)
+  })
+
+  it("lista_negra com lista vazia → rejeita", () => {
+    expect(
+      vitrineWhatsappAlcanceRequestSchema.safeParse({ alcance: "lista_negra", numerosBloqueados: [] }).success,
+    ).toBe(false)
+  })
+
+  it("lista_negra com número fora de E.164 → rejeita nomeando o formato", () => {
+    const parse = vitrineWhatsappAlcanceRequestSchema.safeParse({
+      alcance: "lista_negra",
+      numerosBloqueados: ["5511999998888"],
+    })
+    expect(parse.success).toBe(false)
+    expect(parse.error?.issues[0]?.message).toMatch(/E\.164/)
+  })
+
+  it("lista_negra acima do máximo é rejeitada", () => {
+    const numeros = Array.from(
+      { length: VITRINE_WHATSAPP_BLACKLIST_MAX + 1 },
+      (_, i) => `+5511${String(90000000 + i)}`,
+    )
+    expect(
+      vitrineWhatsappAlcanceRequestSchema.safeParse({ alcance: "lista_negra", numerosBloqueados: numeros }).success,
+    ).toBe(false)
+  })
+
+  it("lista_negra NÃO aceita numerosPermitidos (e whitelist não aceita numerosBloqueados)", () => {
+    const negada1 = vitrineWhatsappAlcanceRequestSchema.safeParse({
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5511999998888"],
+      numerosPermitidos: ["+5521988887777"],
+    })
+    expect(negada1.success).toBe(false)
+    expect(negada1.error?.issues[0]?.message).toMatch(/não usa numerosPermitidos/)
+    const negada2 = vitrineWhatsappAlcanceRequestSchema.safeParse({
+      alcance: "whitelist",
+      numerosPermitidos: ["+5511999998888"],
+      numerosBloqueados: ["+5521988887777"],
+    })
+    expect(negada2.success).toBe(false)
+    expect(negada2.error?.issues[0]?.message).toMatch(/não usa numerosBloqueados/)
+  })
+
+  it("todos COM qualquer lista (permitida ou bloqueada) → rejeita", () => {
+    const parse1 = vitrineWhatsappAlcanceRequestSchema.safeParse({
+      alcance: "todos",
+      numerosBloqueados: ["+5511999998888"],
+    })
+    expect(parse1.success).toBe(false)
+    expect(parse1.error?.issues[0]?.message).toMatch(/não usa numerosBloqueados/)
+    const parse2 = vitrineWhatsappAlcanceRequestSchema.safeParse({
+      alcance: "todos",
+      numerosPermitidos: [],
+      numerosBloqueados: [],
+    })
+    expect(parse2.success).toBe(true) // listas vazias são equivalentes a ausentes
+  })
+
+  it("lista_negra também barrada pela strictness (chaves extras)", () => {
+    expect(
+      vitrineWhatsappAlcanceRequestSchema.safeParse({
+        alcance: "lista_negra",
+        numerosBloqueados: ["+5511999998888"],
+        id: 3,
+      }).success,
+    ).toBe(false)
+  })
 })
 
 describe("vitrine-whatsapp — respostas (strict)", () => {
@@ -130,13 +222,14 @@ describe("vitrine-whatsapp — respostas (strict)", () => {
     ).toBe(false)
   })
 
-  it("poll: os 5 campos exatos; qr null é permitido; nada interno passa", () => {
+  it("poll: os 6 campos exatos; qr null é permitido; nada interno passa", () => {
     const base = {
       statusPareamento: "qr_gerado",
       qr: "data:image/png;base64,AAA",
       expiresAt: EXPIRES,
       alcance: "todos",
       numerosPermitidos: null,
+      numerosBloqueados: null,
     }
     expect(vitrineWhatsappPollRespostaSchema.safeParse(base).success).toBe(true)
     expect(vitrineWhatsappPollRespostaSchema.safeParse({ ...base, qr: null }).success).toBe(true)
@@ -144,9 +237,29 @@ describe("vitrine-whatsapp — respostas (strict)", () => {
     expect(vitrineWhatsappPollRespostaSchema.safeParse({ ...base, status: "pago" }).success).toBe(false)
   })
 
-  it("alcance resposta: only alcance + numerosPermitidos", () => {
+  it("poll/alcance resposta: formato antigo (sem numerosBloqueados) continua válido — campo é aditivo", () => {
+    const legado = {
+      statusPareamento: "qr_gerado",
+      qr: "data:image/png;base64,AAA",
+      expiresAt: EXPIRES,
+      alcance: "todos",
+      numerosPermitidos: null,
+    }
+    expect(vitrineWhatsappPollRespostaSchema.safeParse(legado).success).toBe(true)
+    expect(
+      vitrineWhatsappPollRespostaSchema.safeParse({ ...legado, numerosBloqueados: ["+5511999998888"] }).success,
+    ).toBe(true)
     expect(
       vitrineWhatsappAlcanceRespostaSchema.safeParse({ alcance: "whitelist", numerosPermitidos: ["+5511999998888"] }).success,
+    ).toBe(true)
+  })
+
+  it("alcance resposta: only alcance + numerosPermitidos + numerosBloqueados", () => {
+    expect(
+      vitrineWhatsappAlcanceRespostaSchema.safeParse({ alcance: "whitelist", numerosPermitidos: ["+5511999998888"], numerosBloqueados: null }).success,
+    ).toBe(true)
+    expect(
+      vitrineWhatsappAlcanceRespostaSchema.safeParse({ alcance: "lista_negra", numerosPermitidos: null, numerosBloqueados: ["+5511999998888"] }).success,
     ).toBe(true)
     expect(
       vitrineWhatsappAlcanceRespostaSchema.safeParse({ alcance: "whitelist", ultimoQrGeradoEm: "x" }).success,
@@ -179,6 +292,39 @@ describe("vitrine-whatsapp — helpers canônicos", () => {
     expect(validarAlcanceWhatsapp("whitelist", undefined)).toHaveLength(1)
     expect(validarAlcanceWhatsapp("todos", ["+5511999998888"])).toHaveLength(1)
     expect(validarAlcanceWhatsapp("qualquer", undefined)[0]).toMatch(/deve ser/)
+  })
+
+  it("validarAlcanceWhatsapp: lista_negra exige E.164 não vazio, dedup e limite", () => {
+    expect(validarAlcanceWhatsapp("lista_negra", undefined)).toHaveLength(1)
+    expect(validarAlcanceWhatsapp("lista_negra", [])).toHaveLength(1)
+    expect(validarAlcanceWhatsapp("lista_negra", undefined, ["+5511999998888"])).toEqual([])
+    expect(validarAlcanceWhatsapp("lista_negra", undefined, ["11999998888"])).toHaveLength(1)
+    // Lista duplicada não é problema de validação (dedup é papel do compositor/normalizador).
+    expect(
+      validarAlcanceWhatsapp("lista_negra", undefined, ["+5511999998888", "+5511999998888"]),
+    ).toEqual([])
+    const acima = Array.from(
+      { length: VITRINE_WHATSAPP_BLACKLIST_MAX + 1 },
+      (_, i) => `+5511${String(90000000 + i)}`,
+    )
+    expect(validarAlcanceWhatsapp("lista_negra", undefined, acima)).toHaveLength(1)
+  })
+
+  it("validarAlcanceWhatsapp: 'todos' rejeita QUALQUER lista; modos não aceitam a lista do outro", () => {
+    expect(validarAlcanceWhatsapp("todos", undefined, ["+5511999998888"])).toHaveLength(1)
+    expect(validarAlcanceWhatsapp("todos", ["+5511999998888"], ["+5521988887777"])).toHaveLength(2)
+    // whitelist com bloqueados / lista_negra com permitidos → problema
+    expect(
+      validarAlcanceWhatsapp("whitelist", ["+5511999998888"], ["+5521988887777"]),
+    ).toHaveLength(1)
+    expect(
+      validarAlcanceWhatsapp("lista_negra", ["+5511999998888"], ["+5521988887777"]),
+    ).toHaveLength(1)
+  })
+
+  it("validarAlcanceWhatsapp aceita as listas como string JSON (driver MySQL)", () => {
+    expect(validarAlcanceWhatsapp("lista_negra", undefined, '["+5511999998888"]')).toEqual([])
+    expect(validarAlcanceWhatsapp("lista_negra", undefined, '["11999998888"]')).toHaveLength(1)
   })
 
   it("validarAlcanceWhatsapp aceita a lista como string JSON (driver MySQL)", () => {

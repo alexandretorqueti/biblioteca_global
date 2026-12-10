@@ -200,6 +200,7 @@ export {
   whatsappGatewayStatusResponseSchema,
   whatsappProvisionRequestSchema,
   whatsappDeleteResponseSchema,
+  whatsappPoliticaRequestSchema,
   normalizeBrPhone,
   isValidBrPhone,
   phoneSlug,
@@ -218,6 +219,7 @@ export type {
   WhatsappGatewayStatusResponse,
   WhatsappProvisionRequest,
   WhatsappDeleteResponse,
+  WhatsappPoliticaRequest,
 } from "./canais-whatsapp"
 
 // Auditoria dos logins bem-sucedidos.
@@ -481,6 +483,7 @@ export {
   vitrineWhatsappAlcanceSchema,
   VITRINE_E164_REGEX,
   VITRINE_WHATSAPP_WHITELIST_MAX,
+  VITRINE_WHATSAPP_BLACKLIST_MAX,
   vitrineWhatsappAlcanceRequestSchema,
   vitrineWhatsappAlcanceRespostaSchema,
   vitrineWhatsappQrRespostaSchema,
