@@ -19,8 +19,8 @@
  *   esses campos não existem (o contrato strict os rejeita) e nada muda.
  * - com `linkAgente` no contrato (pedido entregue), a seção WhatsApp
  *   (macro #10, posição 8/11 — subtarefa 2) permite parear o número por QR
- *   com poll automático e definir o alcance (todos|whitelist E.164) sem
- *   intervenção da Global.
+ *   com poll automático e definir o alcance (todos|whitelist|lista_negra
+ *   E.164) sem intervenção da Global.
  *
  * Nenhum dado é inventado quando a resposta vem fora do contrato: o
  * api-client converte em `ApiClientError` (INVALID_RESPONSE) e a tela
@@ -51,7 +51,11 @@ import type {
   VitrineWhatsappAlcance,
   VitrineWhatsappStatusPareamento,
 } from "@biblioteca-global/shared"
-import { isE164, VITRINE_WHATSAPP_WHITELIST_MAX } from "@biblioteca-global/shared"
+import {
+  isE164,
+  VITRINE_WHATSAPP_BLACKLIST_MAX,
+  VITRINE_WHATSAPP_WHITELIST_MAX,
+} from "@biblioteca-global/shared"
 import { formatTelefone, onlyDigits } from "@biblioteca-global/ui"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
 
@@ -129,7 +133,7 @@ interface SecaoWhatsAppProps {
  * Seção WhatsApp do bloco de entrega: pareamento QR autônomo (gerar →
  * escanear → pareado) com poll limitado ao estado transitório qr_gerado,
  * expiração local do `expiresAt` com regeração, e editor de alcance
- * (todos|whitelist com números E.164). HTTP exclusivamente via
+ * (todos|whitelist|lista_negra com números E.164). HTTP exclusivamente via
  * VitrinePublicaClient — a verdade de estado é sempre a resposta do
  * servidor; nada é inventado quando ela falha.
  */
@@ -144,6 +148,7 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
 
   const [alcance, setAlcance] = useState<VitrineWhatsappAlcance>("todos")
   const [numeros, setNumeros] = useState<string[]>([])
+  const [numerosBloqueados, setNumerosBloqueados] = useState<string[]>([])
   const [novoNumero, setNovoNumero] = useState("")
   const [erroNumeros, setErroNumeros] = useState<string | null>(null)
   const [salvandoAlcance, setSalvandoAlcance] = useState(false)
@@ -187,6 +192,7 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
         aplicarPareamento(dados)
         setAlcance(dados.alcance)
         setNumeros(dados.numerosPermitidos ?? [])
+        setNumerosBloqueados(dados.numerosBloqueados ?? [])
       })
       .catch(() => {
         if (vivo) setAvisoPoll(true)
@@ -253,31 +259,44 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
     }
   }, [token, cliente, atualizarPareamento])
 
-  /** Adiciona o número mascarado à whitelist (validação local espelhada no back). */
+  /**
+   * Adiciona o número mascarado à lista do modo ativo (whitelist ou lista
+   * negra) — validação local espelhada no back: E.164 canônico, dedup e
+   * limite próprio por lista.
+   */
   const aoAdicionarNumero = useCallback(() => {
     setErroNumeros(null)
     setSucessoAlcance(false)
+    const alvoListaNegra = alcance === "lista_negra"
+    const lista = alvoListaNegra ? numerosBloqueados : numeros
+    const limite = alvoListaNegra
+      ? VITRINE_WHATSAPP_BLACKLIST_MAX
+      : VITRINE_WHATSAPP_WHITELIST_MAX
+    const nomeLista = alvoListaNegra ? "lista negra" : "whitelist"
     const e164 = numeroParaE164(novoNumero)
     if (!e164) {
       setErroNumeros("Número incompleto: digite DDD + número (ex.: (11) 99999-8888).")
       return
     }
-    if (numeros.includes(e164)) {
+    if (lista.includes(e164)) {
       setErroNumeros("Este número já está na lista.")
       return
     }
-    if (numeros.length >= VITRINE_WHATSAPP_WHITELIST_MAX) {
-      setErroNumeros(`A whitelist aceita no máximo ${VITRINE_WHATSAPP_WHITELIST_MAX} números.`)
+    if (lista.length >= limite) {
+      setErroNumeros(`A ${nomeLista} aceita no máximo ${limite} números.`)
       return
     }
-    setNumeros((atual) => [...atual, e164])
+    if (alvoListaNegra) setNumerosBloqueados((atual) => [...atual, e164])
+    else setNumeros((atual) => [...atual, e164])
     setNovoNumero("")
-  }, [novoNumero, numeros])
+  }, [novoNumero, numeros, numerosBloqueados, alcance])
 
   /**
    * Salva o alcance (PUT .../whatsapp/alcance): whitelist vazia é recusada
    * localmente com erro claro — nunca vira requisição; 400 do backend tem a
-   * mensagem do servidor exibida tal qual.
+   * mensagem do servidor exibida tal qual. Cada modo carrega apenas a
+   * própria lista (regra shared): a resposta ecoa o estado efetivamente
+   * gravado e a tela adota as duas listas dela.
    */
   const aoSalvarAlcance = useCallback(async () => {
     setErroAlcance(null)
@@ -288,13 +307,21 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
       )
       return
     }
+    if (alcance === "lista_negra" && numerosBloqueados.length === 0) {
+      setErroAlcance(
+        "A lista negra precisa de ao menos um número bloqueado — adicione um número ou escolha \"todos\".",
+      )
+      return
+    }
     setSalvandoAlcance(true)
     try {
       const resposta = await cliente.definirAlcanceWhatsapp(token, {
         alcance,
         numerosPermitidos: alcance === "whitelist" ? numeros : undefined,
+        numerosBloqueados: alcance === "lista_negra" ? numerosBloqueados : undefined,
       })
       setNumeros(resposta.numerosPermitidos ?? [])
+      setNumerosBloqueados(resposta.numerosBloqueados ?? [])
       setSucessoAlcance(true)
     } catch (erro) {
       if (erro instanceof ApiClientError && erro.code === "INVALID_REQUEST") {
@@ -315,7 +342,7 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
     } finally {
       setSalvandoAlcance(false)
     }
-  }, [token, cliente, alcance, numeros])
+  }, [token, cliente, alcance, numeros, numerosBloqueados])
 
   const rotulo = ROTULOS_PAREAMENTO[status]
 
@@ -437,9 +464,16 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
           <RadioGroup
             row
             value={alcance}
-            onChange={(evento) =>
-              setAlcance(evento.target.value === "whitelist" ? "whitelist" : "todos")
-            }
+            onChange={(evento) => {
+              const valor = evento.target.value
+              setAlcance(
+                valor === "whitelist" || valor === "lista_negra" ? valor : "todos",
+              )
+              // Cada modo tem sua própria lista em edição — o campo em aberto
+              // e o erro pendente não atravessam a troca de modo.
+              setNovoNumero("")
+              setErroNumeros(null)
+            }}
             data-testid="grupo-alcance"
           >
             <FormControlLabel
@@ -452,15 +486,23 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
               control={<Radio size="small" />}
               label="Somente minha lista"
             />
+            <FormControlLabel
+              value="lista_negra"
+              control={<Radio size="small" />}
+              label="Lista negra (não responder a estes números)"
+            />
           </RadioGroup>
         </Box>
 
-        {alcance === "whitelist" && (
-          <Stack spacing={1} data-testid="editor-whitelist">
+        {(alcance === "whitelist" || alcance === "lista_negra") && (
+          <Stack
+            spacing={1}
+            data-testid={alcance === "lista_negra" ? "editor-lista-negra" : "editor-whitelist"}
+          >
             <Stack direction="row" spacing={1} alignItems="flex-start">
               <TextField
                 size="small"
-                label="Número autorizado"
+                label={alcance === "lista_negra" ? "Número bloqueado" : "Número autorizado"}
                 placeholder="(11) 99999-8888"
                 value={novoNumero}
                 onChange={(evento) => setNovoNumero(formatTelefone(evento.target.value))}
@@ -477,25 +519,30 @@ function SecaoWhatsApp({ token, cliente }: SecaoWhatsAppProps): ReactNode {
                 Adicionar
               </Button>
             </Stack>
-            {numeros.length === 0 ? (
+            {(alcance === "lista_negra" ? numerosBloqueados : numeros).length === 0 ? (
               <Typography variant="caption" color="text.secondary">
-                Nenhum número na lista ainda — com a whitelist salva, quem não
-                estiver aqui não será atendido.
+                {alcance === "lista_negra"
+                  ? "Nenhum número bloqueado ainda — com a lista negra salva, o atendente responde a qualquer número exceto estes."
+                  : "Nenhum número na lista ainda — com a whitelist salva, quem não estiver aqui não será atendido."}
               </Typography>
             ) : (
               <Stack
                 direction="row"
                 spacing={0.5}
                 sx={{ flexWrap: "wrap" }}
-                data-testid="lista-numeros"
+                data-testid={alcance === "lista_negra" ? "lista-bloqueados" : "lista-numeros"}
               >
-                {numeros.map((numero) => (
+                {(alcance === "lista_negra" ? numerosBloqueados : numeros).map((numero) => (
                   <Chip
                     key={numero}
                     size="small"
                     label={numero}
-                    onDelete={() => setNumeros((atual) => atual.filter((n) => n !== numero))}
-                    data-testid={`chip-numero-${numero}`}
+                    onDelete={() =>
+                      alcance === "lista_negra"
+                        ? setNumerosBloqueados((atual) => atual.filter((n) => n !== numero))
+                        : setNumeros((atual) => atual.filter((n) => n !== numero))
+                    }
+                    data-testid={`chip-${alcance === "lista_negra" ? "bloqueado" : "numero"}-${numero}`}
                   />
                 ))}
               </Stack>
