@@ -574,6 +574,7 @@ const configBase: GeradorSistemaConfig = {
                     options: [
                       { label: "Todos", value: "todos" },
                       { label: "Whitelist", value: "whitelist" },
+                      { label: "Lista negra", value: "lista_negra" },
                     ],
                   },
                   {
@@ -582,6 +583,13 @@ const configBase: GeradorSistemaConfig = {
                     type: "json",
                     required: false,
                     helperText: 'Lista E.164 obrigatória quando o alcance é whitelist. Ex.: ["+5521988161553"]',
+                  },
+                  {
+                    name: "numerosBloqueados",
+                    label: "Números bloqueados",
+                    type: "json",
+                    required: false,
+                    helperText: 'Lista E.164 obrigatória quando o alcance é lista_negra. Ex.: ["+5521988161553"]',
                   },
                   {
                     name: "ultimoQrGeradoEm",
