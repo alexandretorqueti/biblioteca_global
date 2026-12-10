@@ -35,6 +35,17 @@
  *   extensão NÃO libera perfis adicionais (sem `perfilPodeCriar`) — nada é
  *   alterado na plataforma; o aceite é provado por teste.
  *
+ * - Tarefa "Ambiente Administrativo do Cliente" (subtarefa 6): o perfil real
+ *   da sessão (`ProjetoResumo.perfil`, resolvido do token pelo
+ *   ProjectScopeGuard) é exposto em `contextoDaSessao`, e `condicaoLeitura`
+ *   fecha a leitura genérica para o visualizador: nenhum resource da API
+ *   genérica é de uso do cliente (as telas «Meus Dados»/«Treinamento» falam
+ *   exclusivamente com os endpoints dedicados escopados
+ *   `/vitrine/cliente/*`), então a condição falsa (`1 = 0`) vale para todos —
+ *   listar responde vazio e detalhar responde 404 para pedidos/documentos/
+ *   integrais de OUTROS clientes (vazamento emendado). Perfis administrativos
+ *   seguem com leitura livre (projeto single-tenant).
+ *
  * Registrada em crud.module no token CRUD_ESCOPO_EXTENSIONS — o CrudService
  * só a consulta quando o slug da sessão é
  * `vitrine-ia-loja-de-atendentes-virtuais`; os demais projetos (incluindo o
@@ -57,7 +68,7 @@
  * mensagens de erro.
  */
 import { BadRequestException } from "@nestjs/common"
-import { getTableColumns, getTableName, type Column, type SQL } from "drizzle-orm"
+import { getTableColumns, getTableName, sql, type Column, type SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
 import type { CampoPivot } from "@biblioteca-global/schema-tools"
 import { validarAlcanceWhatsapp } from "@biblioteca-global/shared"
@@ -164,25 +175,47 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
 
   /**
    * A Vitrine não resolve tenancy organizacional: `escopoOrganizacao` chega
-   * indefinido e nenhuma regra desta extensão depende de perfil de
+   * indefinido e nenhuma regra de campo desta extensão depende de perfil de
    * colaborador (barreiras de campo valem para todos; o RBAC de escrita é a
    * regra nativa da plataforma, avaliada no CrudService/CrudController).
-   * O contexto devolvido é neutro — os hooks abaixo não o consultam.
+   * O perfil real da sessão (`perfilSessao`, do token via ProjectScopeGuard)
+   * é exposto no contexto para as regras de leitura por perfil
+   * (`condicaoLeitura`); sem o parâmetro (chamada legada/direta), o contexto
+   * cai no valor neutro `"sessao"`, que não ativa nenhuma regra.
    */
-  contextoDaSessao(escopoOrganizacao: unknown): ContextoEscopoCrud {
+  contextoDaSessao(escopoOrganizacao: unknown, perfilSessao?: string): ContextoEscopoCrud {
     void escopoOrganizacao
-    return { organizacaoId: 0, colaboradorId: 0, perfil: "sessao" }
+    return { organizacaoId: 0, colaboradorId: 0, perfil: perfilSessao ?? "sessao" }
   }
 
-  /** Sem restrição row-level (projeto single-tenant). */
+  /**
+   * Resources de uso do cliente (visualizador) pela API GENÉRICA: nenhum —
+   * as telas «Meus Dados» e «Treinamento» consomem apenas os endpoints
+   * dedicados escopados (`/vitrine/cliente/*`, módulos vitrine-cliente /
+   * vitrine-cliente-treinamento). O conjunto existe como ponto único de
+   * extensão futura caso alguma tela passe a ler um resource próprio.
+   */
+  private static readonly RESOURCES_USO_CLIENTE: ReadonlySet<string> = new Set<string>()
+
+  /**
+   * Sem restrição row-level para perfis administrativos (projeto
+   * single-tenant). Visualizador (cliente da vitrine): condição FALSA para
+   * todo resource não listado em `RESOURCES_USO_CLIENTE` — pela API
+   * genérica ele não ver pedidos/documentos/integrações de outros clientes
+   * (tarefa "Ambiente Administrativo do Cliente", subtarefa 6).
+   */
   condicaoLeitura(
     resource: string,
     tabela: MySqlTable,
     ctx: ContextoEscopoCrud,
   ): SQL | undefined {
-    void resource
     void tabela
-    void ctx
+    if (
+      ctx.perfil === "visualizador" &&
+      !VitrineIaEscopo.RESOURCES_USO_CLIENTE.has(resource)
+    ) {
+      return sql`1 = 0`
+    }
     return undefined
   }
 

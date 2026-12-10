@@ -52,8 +52,14 @@ export interface ExtensaoEscopoCrud {
    * Traduz o contexto de organização da request (preenchido pelo guard de
    * tenancy) para o contexto de negócio. Lança `ForbiddenException` quando a
    * sessão não tem acesso a dados de negócio (ex.: master da plataforma).
+   *
+   * `perfilSessao` é o perfil real da sessão resolvido do token
+   * (`ProjetoResumo.perfil`, server-side) — aditivo retrocompatível: extensões
+   * que não o consomem mantêm a assinatura de 1 parâmetro. Extensões sem
+   * tenancy (vitrine) podem usá-lo para regras por perfil
+   * (ex.: condicaoLeitura do visualizador).
    */
-  contextoDaSessao(escopoOrganizacao: unknown): ContextoEscopoCrud
+  contextoDaSessao(escopoOrganizacao: unknown, perfilSessao?: string): ContextoEscopoCrud
 
   /** Condição de leitura (listar/detalhar) para o resource; undefined = livre. */
   condicaoLeitura(
