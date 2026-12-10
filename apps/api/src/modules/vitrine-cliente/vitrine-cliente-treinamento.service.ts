@@ -14,6 +14,14 @@
  * - Upload aceita SOMENTE .txt: extensão do nome sanitizado + MIME declarado
  *   (quando presente, `text/*`) + tamanho máximo via env
  *   (`VITRINE_UPLOAD_MAX_BYTES`, também aplicado pelo interceptor multer);
+ * - Identidade da IA na própria tela (tarefa "Melhorias no chat do atendente
+ *   virtual", subtarefa 2): `GET ia` projeta `{ nomeAgente, fotoDataUrl }` do
+ *   pedido pareado com o token (mesmo `listarMeusPedidos` — nada de pedidoId
+ *   no payload); `POST foto` valida a imagem server-side (extensão + MIME
+ *   declarado + assinatura de bytes PNG/JPEG/WEBP + teto dedicado de 2 MB) e
+ *   persiste o data URL em `pedidos.foto_ia`; `DELETE foto` zera a coluna.
+ *   Escritas atingem todos os pedidos do cliente (mesma regra de escopo dos
+ *   treinamentos) e a leitura projeta o pedido pareado mais antigo;
  * - Após persistir, fire-and-forget: recompor o contexto estendendo
  *   `comporArquivosContexto` (seção `## Treinamento do cliente` no MEMORY.md,
  *   depois dos documentos, truncamento `ARQUIVO_CONTEXTO_MAX`) e
@@ -34,6 +42,14 @@ import {
 } from "@nestjs/common"
 import { eq, inArray } from "drizzle-orm"
 import { VITRINE_TEXTO_LIVRE_MAX_CHARS, type PersonalidadeResponseV1 } from "@biblioteca-global/shared"
+import {
+  VITRINE_FOTO_IA_DATA_URL_REGEX,
+  VITRINE_FOTO_IA_MAX_BYTES,
+  VITRINE_FOTO_IA_MIMES,
+  vitrineClienteIaSchema,
+  type VitrineClienteIa,
+  type VitrineFotoIaMime,
+} from "@biblioteca-global/shared"
 import {
   agentesProvisionados,
   documentos,
@@ -96,6 +112,44 @@ function nomeArquivoSeguro(nomeOriginal: string): string {
 
 function extensaoDe(nomeSanitizado: string): string {
   return extname(nomeSanitizado).replace(/^\./, "").toLowerCase()
+}
+
+/**
+ * Extensões aceitas para a foto da IA (mesma família de MIMEs do contrato
+ * shared `VITRINE_FOTO_IA_MIMES`): whitelist de extensão + MIME declarado +
+ * assinatura real de bytes (autoridade server-side, forjável no cliente).
+ */
+const EXTENSOES_FOTO_IA = ["png", "jpg", "jpeg", "webp"] as const
+
+/** Mensagem única de rejeição da foto — cita o teto e os formatos aceitos. */
+const MENSAGEM_FOTO_IA = `Imagem inválida. Aceito: PNG, JPEG ou WEBP com até ${VITRINE_FOTO_IA_MAX_BYTES} bytes (2 MB) após o recorte.`
+
+/**
+ * Detecta o MIME real pela assinatura de bytes (PNG `\x89PNG`, JPEG
+ * `\xff\xd8\xff`, WEBP `RIFF....WEBP`). É a autoridade contra MIME/extensão
+ * forjados: o prefixo do data URL persistido vem dos bytes, não do header.
+ */
+function mimeDaImagem(buffer: Buffer): VitrineFotoIaMime | null {
+  if (
+    buffer.length >= 4 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return "image/png"
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return "image/jpeg"
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp"
+  }
+  return null
 }
 
 @Injectable()
@@ -272,6 +326,117 @@ export class VitrineClienteTreinamentoService {
       await this.recompor(pedido)
     }
     return this.listar(usuarioId, emailUsuario)
+  }
+
+  // ==========================================================================
+  // Identidade da IA na tela «Treinamento» (tarefa "Melhorias no chat do
+  // atendente virtual" — subtarefa 2): GET ia / POST foto / DELETE foto
+  // ==========================================================================
+
+  /**
+   * Identidade atual (nome + foto) da IA do cliente autenticado. Pareamento
+   * sub→pedido idêntico ao restante do serviço (`resolverMeusPedidos` — sem
+   * pedido entregue → 404); nenhum identificador vem do payload. Projeta o
+   * pedido pareado mais antigo (determinístico; com um pedido — o caso real —
+   * é "a IA do cliente").
+   */
+  async obterIa(usuarioId: number, emailUsuario: string | null): Promise<VitrineClienteIa> {
+    const meus = await this.resolverMeusPedidos(usuarioId, emailUsuario)
+    const db = await this.vitrinePublica.obterDbProjeto()
+    return this.identidadeDosPedidos(db, meus.map((pedido) => pedido.pedidoId))
+  }
+
+  /**
+   * Upload da foto da IA (multipart, campo `arquivo`): valida server-side
+   * (presença, tamanho ≤ 2 MB, extensão, MIME declarado, assinatura real dos
+   * bytes) e persiste o data URL em `pedidos.foto_ia` de TODOS os pedidos do
+   * cliente (mesma regra de escopo de criarTexto/criarUpload). O destino vem
+   * sempre do token. Sem recomposição de contexto: a foto é exibida pelo
+   * widget de chat, não pelos arquivos do agente.
+   */
+  async criarFoto(
+    usuarioId: number,
+    emailUsuario: string | null,
+    arquivo: ArquivoVitrineMultipart | undefined,
+  ): Promise<VitrineClienteIa> {
+    const dataUrl = this.validarFotoIa(arquivo)
+    const meus = await this.resolverMeusPedidos(usuarioId, emailUsuario)
+    const ids = meus.map((pedido) => pedido.pedidoId)
+    const db = await this.vitrinePublica.obterDbProjeto()
+    await db.update(pedidos).set({ fotoIa: dataUrl }).where(inArray(pedidos.id, ids))
+    return this.identidadeDosPedidos(db, ids)
+  }
+
+  /** DELETE foto — zera `pedidos.foto_ia` (o chat volta ao robô padrão). */
+  async excluirFoto(usuarioId: number, emailUsuario: string | null): Promise<VitrineClienteIa> {
+    const meus = await this.resolverMeusPedidos(usuarioId, emailUsuario)
+    const ids = meus.map((pedido) => pedido.pedidoId)
+    const db = await this.vitrinePublica.obterDbProjeto()
+    await db.update(pedidos).set({ fotoIa: null }).where(inArray(pedidos.id, ids))
+    return this.identidadeDosPedidos(db, ids)
+  }
+
+  /**
+   * Validações server-side da foto (400 com mensagem citando formato e teto;
+   * nada de MIME forjado sobrevive — a assinatura de bytes manda). Retorna o
+   * data URL base64 pronto para persistência (prefixo = MIME real).
+   */
+  private validarFotoIa(arquivo: ArquivoVitrineMultipart | undefined): string {
+    if (!arquivo || !arquivo.buffer) {
+      throw new BadRequestException(
+        "Imagem recebida sem conteúdo — reenvie o campo 'arquivo' em multipart/form-data.",
+      )
+    }
+    if (
+      (typeof arquivo.size === "number" && arquivo.size > VITRINE_FOTO_IA_MAX_BYTES) ||
+      arquivo.buffer.length > VITRINE_FOTO_IA_MAX_BYTES
+    ) {
+      throw new BadRequestException(MENSAGEM_FOTO_IA)
+    }
+    const nome = nomeArquivoSeguro(arquivo.originalname ?? arquivo.filename ?? "")
+    if (!EXTENSOES_FOTO_IA.includes(extensaoDe(nome) as (typeof EXTENSOES_FOTO_IA)[number])) {
+      throw new BadRequestException(MENSAGEM_FOTO_IA)
+    }
+    const mime = (arquivo.mimetype ?? "").trim().toLowerCase()
+    if (mime !== "" && !(VITRINE_FOTO_IA_MIMES as readonly string[]).includes(mime)) {
+      throw new BadRequestException(MENSAGEM_FOTO_IA)
+    }
+    const mimeReal = mimeDaImagem(arquivo.buffer)
+    if (mimeReal === null) {
+      throw new BadRequestException(MENSAGEM_FOTO_IA)
+    }
+    const dataUrl = `data:${mimeReal};base64,${arquivo.buffer.toString("base64")}`
+    if (!VITRINE_FOTO_IA_DATA_URL_REGEX.test(dataUrl)) {
+      throw new BadRequestException(MENSAGEM_FOTO_IA)
+    }
+    return dataUrl
+  }
+
+  /**
+   * Projeção `{ nomeAgente, fotoDataUrl }` sobre os pedidos do cliente — fonte
+   * exclusiva `pedidos.nome_agente`/`pedidos.foto_ia` (null = não configurado,
+   * a UI mantém o padrão). Menor id vence quando há mais de um pedido.
+   */
+  private async identidadeDosPedidos(
+    db: Awaited<ReturnType<VitrinePublicaService["obterDbProjeto"]>>,
+    idsPedido: number[],
+  ): Promise<VitrineClienteIa> {
+    const linhas = await db
+      .select({
+        id: pedidos.id,
+        nomeAgente: pedidos.nomeAgente,
+        fotoIa: pedidos.fotoIa,
+      })
+      .from(pedidos)
+      .where(inArray(pedidos.id, idsPedido))
+    const ordenadas = [...linhas].sort(
+      (a, b) => Number(a.id) - Number(b.id),
+    )
+    const alvo = ordenadas.at(0)
+    return vitrineClienteIaSchema.parse({
+      nomeAgente: typeof alvo?.nomeAgente === "string" ? alvo.nomeAgente : null,
+      fotoDataUrl: typeof alvo?.fotoIa === "string" ? alvo.fotoIa : null,
+    })
   }
 
   // ==========================================================================

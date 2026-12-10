@@ -177,11 +177,13 @@ export const pedidos = mysqlTable(
     /**
      * Foto da IA escolhida/enviada pelo cliente (tarefa "Melhorias no chat do
      * atendente virtual") — data URL de imagem (image/png|jpeg|webp, até 2 MB
-     * pós-crop) gerenciada pelo cliente na tela «Treinamento». NULÁVEL por
+     * pós-crop) gerenciada pelo cliente na tela «Treinamento». LONGTEXT: um
+     * data URL de até 2 MB não cabe em TEXT (65.535 bytes) — mesma escolha de
+     * `documentos.texto_extraido` para conteúdo grande. NULÁVEL por
      * compatibilidade: pedidos anteriores à coluna permanecem legíveis (o chat
      * exibe o robozinho padrão quando ausente).
      */
-    fotoIa: text("foto_ia"),
+    fotoIa: longtext("foto_ia"),
     email: varchar("email", { length: 160 }).notNull(),
     telefone: varchar("telefone", { length: 20 }).notNull(),
     planoId: bigint("plano_id", { mode: "number", unsigned: true })

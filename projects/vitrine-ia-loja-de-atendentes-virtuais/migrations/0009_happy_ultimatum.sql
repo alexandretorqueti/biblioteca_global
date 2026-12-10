@@ -1,0 +1,1 @@
+ALTER TABLE `pedidos` MODIFY COLUMN `foto_ia` longtext;

@@ -17,12 +17,18 @@
  * O `MulterError` vem do multer transitivo do @nestjs/platform-express com
  * tipagem local (gestao-tarefas-global-anexos/multer.d.ts) — sem
  * @types/multer (dependência nova proibida).
+ *
+ * Uso sem argumentos (todas as rotas existentes) mantém a mensagem com o
+ * limite geral da vitrine. Rotas com limite dedicado (ex.: foto da IA, 2 MB)
+ * podem instanciá-lo com o próprio teto para que o 400 cite o máximo correto
+ * — acréscimo opcional, nenhuma assinatura existente alterada.
  */
 import {
   ArgumentsHost,
   Catch,
   ExceptionFilter,
   HttpException,
+  Optional,
   HttpStatus,
   PayloadTooLargeException,
 } from "@nestjs/common"
@@ -36,10 +42,19 @@ interface HttpResponse {
 
 @Catch(MulterError, PayloadTooLargeException)
 export class ErroUploadVitrineFilter implements ExceptionFilter {
+  /**
+   * @param limiteBytes teto dedicado da rota (mensagem do 400); ausente →
+   * `limiteUploadVitrineBytes()` (comportamento histórico). `@Optional()` por
+   * segurança de DI: o filter é usado por referência de classe em rotas
+   * antigas (`@UseFilters(ErroUploadVitrineFilter)`) e o container precisa
+   * instanciá-lo sem o escalar.
+   */
+  constructor(@Optional() private readonly limiteBytes?: number) {}
+
   catch(exception: MulterError | PayloadTooLargeException, host: ArgumentsHost): void {
     const http = host.switchToHttp()
     const resposta = http.getResponse<HttpResponse>()
-    const limite = limiteUploadVitrineBytes()
+    const limite = this.limiteBytes ?? limiteUploadVitrineBytes()
 
     let mensagem: string
     let detalhes: string

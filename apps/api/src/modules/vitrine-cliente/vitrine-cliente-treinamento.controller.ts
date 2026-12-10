@@ -10,13 +10,18 @@
  *
  * Identidade = `authClaims.sub` + `scope.usuario.email` (core, fresh por
  * request). Nenhum `pedidoId`/e-mail do payload tem caminho até o serviço —
- * o corpo do POST texto carrega apenas `conteudo`; o upload é multipart com
- * UM campo `arquivo` (.txt; limite por env também aplicado pelo interceptor).
+ * o corpo do POST texto carrega apenas `conteudo`; o upload de treinamento é
+ * multipart com UM campo `arquivo` (.txt; limite por env também aplicado pelo
+ * interceptor). A foto da IA (tarefa "Melhorias no chat do atendente virtual")
+ * é multipart com UM campo `arquivo` (PNG/JPEG/WEBP até 2 MB — constante
+ * própria `VITRINE_FOTO_IA_MAX_BYTES` no interceptor e no service); `DELETE
+ * foto` não tem corpo — o destino é sempre o token.
  */
 import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Post,
   Req,
@@ -26,6 +31,7 @@ import {
   UseInterceptors,
 } from "@nestjs/common"
 import { FileInterceptor } from "@nestjs/platform-express"
+import { VITRINE_FOTO_IA_MAX_BYTES, type VitrineClienteIa } from "@biblioteca-global/shared"
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../common/guards/project-scope.guard"
 import type { ApiRequest } from "../../common/types"
@@ -80,6 +86,41 @@ export class VitrineClienteTreinamentoController {
   sincronizar(@Req() request: ApiRequest): Promise<VitrineClienteTreinamentoResposta> {
     const { usuarioId, emailUsuario } = this.identidade(request)
     return this.service.sincronizar(usuarioId, emailUsuario)
+  }
+
+  /** GET — identidade atual da minha IA (nome + foto; null = não configurado). */
+  @Get("ia")
+  obterIa(@Req() request: ApiRequest): Promise<VitrineClienteIa> {
+    const { usuarioId, emailUsuario } = this.identidade(request)
+    return this.service.obterIa(usuarioId, emailUsuario)
+  }
+
+  /**
+   * POST (multipart) — upload da foto da IA (campo `arquivo`). Limite dedicado
+   * de 2 MB no multer (constante própria, não o env geral) + validação
+   * canônica no service; `ErroUploadVitrineFilter` instanciado com o mesmo
+   * teto para o 400 do parse citar 2 MB.
+   */
+  @Post("foto")
+  @UseFilters(new ErroUploadVitrineFilter(VITRINE_FOTO_IA_MAX_BYTES))
+  @UseInterceptors(
+    FileInterceptor("arquivo", {
+      limits: { fileSize: VITRINE_FOTO_IA_MAX_BYTES, files: 1 },
+    }),
+  )
+  criarFoto(
+    @Req() request: ApiRequest,
+    @UploadedFile() arquivo: ArquivoVitrineMultipart | undefined,
+  ): Promise<VitrineClienteIa> {
+    const { usuarioId, emailUsuario } = this.identidade(request)
+    return this.service.criarFoto(usuarioId, emailUsuario, arquivo)
+  }
+
+  /** DELETE — remove a foto configurada (zera `pedidos.foto_ia`). */
+  @Delete("foto")
+  excluirFoto(@Req() request: ApiRequest): Promise<VitrineClienteIa> {
+    const { usuarioId, emailUsuario } = this.identidade(request)
+    return this.service.excluirFoto(usuarioId, emailUsuario)
   }
 
   /** Só lê token+scope (nunca body/query/params) — contrato da subtarefa 1. */
