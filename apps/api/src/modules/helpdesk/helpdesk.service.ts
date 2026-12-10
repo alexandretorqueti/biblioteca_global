@@ -40,15 +40,40 @@ const GERENTE_AGENTES_PROJECT_ID = 640
 const RECONCILER_INTERVAL_MS = 5_000
 /** Teto do reconciler server-side (ms). */
 const RECONCILER_TETO_MS = 5 * 60_000
-/** Intervalo do reconciler em testes fake (controlado via injetão nos tests). */
-export const RECONCILER_DEFAULTS = { intervalMs: RECONCILER_INTERVAL_MS, tetoMs: RECONCILER_TETO_MS }
+/** Intervalo do polling no MODO ESTENDIDO (console em execução — corridas longas). */
+const RECONCILER_EXTENDED_INTERVAL_MS = 12_500
+/** Teto ABSOLUTO de wall-clock do modo estendido (default 30min — nunca roda indefinidamente). */
+const RECONCILER_TETO_ABSOLUTO_MS = 30 * 60_000
+
+/** Configuração injetável do reconciler (tests e produção via construtor). */
+export type ReconcilerConfig = {
+  intervalMs: number
+  tetoMs: number
+  extendedIntervalMs?: number
+  tetoAbsolutoMs?: number
+}
+
+/**
+ * Defaults de produção: teto-base de 5min (contagem) + modo estendido até
+ * teto ABSOLUTO de 30min enquanto o console reportar execução em andamento
+ * (incidente 2026-12-10: corrida de ~15min estourou o teto-base e a resposta
+ * só entrou via re-ingestão do /status).
+ */
+export const RECONCILER_DEFAULTS: Required<ReconcilerConfig> = {
+  intervalMs: RECONCILER_INTERVAL_MS,
+  tetoMs: RECONCILER_TETO_MS,
+  extendedIntervalMs: RECONCILER_EXTENDED_INTERVAL_MS,
+  tetoAbsolutoMs: RECONCILER_TETO_ABSOLUTO_MS,
+}
 
 /**
  * Janela da reidratação de reconcilers no boot: só sessões cuja última
  * mensagem `user` no core chegou há menos que isso são reidratadas (cobre
  * deploy/restart no meio do processamento sem ressuscitar sessões antigas).
+ * Janela ampliada para 35min (> teto absoluto de corridas longas ~30min) para
+ * que deploy/restart no meio de uma corrida longa não orfe a sessão.
  */
-export const REIDRATACAO_JANELA_MS = 10 * 60_000
+export const REIDRATACAO_JANELA_MS = 35 * 60_000
 
 /**
  * Mensagem de sistema inserida imediatamente antes de uma resposta ingerida
@@ -78,7 +103,7 @@ export class HelpDeskService implements OnModuleInit {
     @Optional() private readonly realtime?: RealtimeService,
     @Optional() private readonly transbordo?: TransbordoService,
     @Optional() private readonly transbordoNotifier?: TransbordoNotifier,
-    @Optional() reconcilerConfig?: { intervalMs: number; tetoMs: number },
+    @Optional() reconcilerConfig?: ReconcilerConfig,
   ) {
     this._reconcilerConfig = reconcilerConfig
     this.realtime?.setHelpDeskSnapshotProvider(async ({ sessionId, userId, projectId }) => {
@@ -97,9 +122,15 @@ export class HelpDeskService implements OnModuleInit {
     return this.coreDb
   }
 
-  private _reconcilerConfig?: { intervalMs: number; tetoMs: number }
-  private get reconcilerConfigValue(): { intervalMs: number; tetoMs: number } {
-    return this._reconcilerConfig ?? RECONCILER_DEFAULTS
+  private _reconcilerConfig?: ReconcilerConfig
+  private get reconcilerConfigValue(): Required<ReconcilerConfig> {
+    const base = this._reconcilerConfig ?? RECONCILER_DEFAULTS
+    return {
+      intervalMs: base.intervalMs,
+      tetoMs: base.tetoMs,
+      extendedIntervalMs: base.extendedIntervalMs ?? RECONCILER_EXTENDED_INTERVAL_MS,
+      tetoAbsolutoMs: base.tetoAbsolutoMs ?? RECONCILER_TETO_ABSOLUTO_MS,
+    }
   }
 
   // ===========================================================================
@@ -230,10 +261,23 @@ export class HelpDeskService implements OnModuleInit {
       model: modelChain[0]?.modelo,
     })
 
-    // Detecção da PRIMEIRA mensagem: cursor vazio/nulo E histórico do console
-    // sem mensagens de usuário.
+    // Detecção da PRIMEIRA mensagem — INDEPENDENTE do cursor do core.
+    // Cursor velho de uma sessão anterior (incidente 2026-12-10: helpdesk 9,
+    // projeto 8509, cursor `59d119b3`) impedia a reinjeção do prefixo quando a
+    // sessão do console era ROTACIONADA: o console novo não tinha nenhuma
+    // mensagem de usuário, mas `!cursorAtual` tornava a conjunção falsa e o
+    // agente atendia sem as [INSTRUÇÕES DE ATENDIMENTO]. Regra:
+    // - prefixa quando o histórico REAL do console está CONFIRMADAMENTE vazio
+    //   (sessão rotacionada/nova) OU quando o resolveSession confirma criação
+    //   da sessão (`novaConfirmada` — só no caminho res.ok);
+    // - NÃO prefixa quando o histórico tem mensagens de usuário confirmadas
+    //   (continuidade) nem quando está `indisponivel` com cursor preenchido
+    //   (comportamento conservador anti-duplicidade).
     const cursorAtual = (sessao.ultimoConsoleMessageId ?? "").trim()
-    const primeiraMensagem = !cursorAtual && !(await this.bridge.temMensagensDeUsuario(resolved.sessionKey))
+    const estadoHistorico = await this.bridge.estadoHistoricoConsole(resolved.sessionKey)
+    const primeiraMensagem =
+      estadoHistorico === "vazio" ||
+      (resolved.novaConfirmada === true && estadoHistorico !== "com_mensagens")
     const textoParaEnviar = this.bridge.prefixarInstrucoes(
       await this.bridge.resolverPromptAtendimento(),
       input.text.trim(),
@@ -620,9 +664,14 @@ export class HelpDeskService implements OnModuleInit {
   // ===========================================================================
 
   /**
-   * Agenda polling no servidor: a cada `intervalMs` (teto `tetoMs`) consulta
+   * Agenda polling no servidor: a cada `intervalMs` (teto-base `tetoMs`) consulta
    * o histórico do console pelo cursor e, ao encontrar a resposta, persiste
    * em core.helpdesk_mensagens e publica realtime — mesmo com o widget fechado.
+   * Tolerante a corridas longas do console (R4): ao esgotar o teto-base por
+   * contagem, NÃO desiste se `bridge.sessaoEmProcessamento` reportar execução
+   * em andamento — estende o polling com intervalo maior (`extendedIntervalMs`)
+   * até (i) a resposta ser persistida, (ii) o console reportar não-running, ou
+   * (iii) o teto ABSOLUTO de wall-clock (`tetoAbsolutoMs`, default 30min).
    * Guarda em memória por sessaoId evita reconcilers duplicados concorrentes.
    */
   private agendarReconciler(
@@ -637,8 +686,13 @@ export class HelpDeskService implements OnModuleInit {
     let tentativas = 0
     const cfg = this.reconcilerConfigValue
     const maxTentativas = Math.max(1, Math.ceil(cfg.tetoMs / cfg.intervalMs))
+    const inicio = Date.now()
+    // Modo estendido: ativado quando o teto-base de contagem esgota MAS o
+    // console ainda reporta execução (corrida longa de forja/agente).
+    let modoEstendido = false
+    let extensaoLogada = false
     const rodar = async (): Promise<void> => {
-      while (tentativas < maxTentativas) {
+      while (true) {
         tentativas += 1
         try {
           const resultado = await this.persistirRespostaAgente({
@@ -648,6 +702,11 @@ export class HelpDeskService implements OnModuleInit {
             usuarioId,
           })
           if (resultado.ok) {
+            if (modoEstendido) {
+              this.logger.warn(
+                `Reconciler helpdesk sessao=${sessao.id} (modo estendido): resposta persistida apos ${tentativas} tentativas e ${Date.now() - inicio}ms decorridos`,
+              )
+            }
             this.reconcilersAtivos.delete(sessao.id)
             return
           }
@@ -656,12 +715,49 @@ export class HelpDeskService implements OnModuleInit {
           this.reconcilersAtivos.delete(sessao.id)
           return
         }
+        const decorridoMs = Date.now() - inicio
+        if (modoEstendido) {
+          // Teto ABSOLUTO de wall-clock — nunca roda indefinidamente.
+          if (decorridoMs >= cfg.tetoAbsolutoMs) {
+            this.reconcilersAtivos.delete(sessao.id)
+            this.logger.warn(
+              `Reconciler helpdesk sessao=${sessao.id} atingiu o teto ABSOLUTO de corridas longas (${cfg.tetoAbsolutoMs}ms, ${tentativas} tentativas, ${decorridoMs}ms decorridos) sem resposta`,
+            )
+            return
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, cfg.extendedIntervalMs))
+          continue
+        }
         if (tentativas < maxTentativas) {
           await new Promise<void>((resolve) => setTimeout(resolve, cfg.intervalMs))
+          continue
         }
+        // Teto-base de contagem esgotado: estende somente se o console
+        // reportar execução em andamento (falha de consulta = não estende).
+        let processando = false
+        try {
+          processando = await this.bridge.sessaoEmProcessamento(sessionKey)
+        } catch (err) {
+          this.logger.warn(`Reconciler helpdesk sessao=${sessao.id}: falha ao consultar sessaoEmProcessamento: ${err}`)
+        }
+        if (processando) {
+          modoEstendido = true
+          if (!extensaoLogada) {
+            extensaoLogada = true
+            this.logger.warn(
+              `Reconciler helpdesk sessao=${sessao.id}: teto-base de ${maxTentativas} tentativas (${cfg.tetoMs}ms) atingido com console EM PROCESSAMENTO — estendendo para corridas longas (intervalo ${cfg.extendedIntervalMs}ms, teto absoluto ${cfg.tetoAbsolutoMs}ms, tempo decorrido ${decorridoMs}ms)`,
+            )
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, cfg.extendedIntervalMs))
+          continue
+        }
+        // Console não está rodando: encerra como antes (teto-base por contagem).
+        this.reconcilersAtivos.delete(sessao.id)
+        this.logger.warn(
+          `Reconciler helpdesk sessao=${sessao.id} atingiu o teto sem resposta (${tentativas} tentativas, console nao em processamento)`,
+        )
+        return
       }
-      this.reconcilersAtivos.delete(sessao.id)
-      this.logger.warn(`Reconciler helpdesk sessao=${sessao.id} atingiu o teto sem resposta (${maxTentativas} tentativas)`)
     }
     rodar().catch(() => {
       this.reconcilersAtivos.delete(sessao.id)
