@@ -26,7 +26,13 @@ function makeService(options: {
   novaConfirmada?: boolean
   insercoes?: Array<{ sessaoId: number; role: string; text: string }>
   publicarHelpDesk?: Array<Record<string, unknown>>
-  reconcilerConfig?: { intervalMs: number; tetoMs: number }
+  reconcilerConfig?: { intervalMs: number; tetoMs: number; extendedIntervalMs?: number; tetoAbsolutoMs?: number }
+  /**
+   * Controla bridge.sessaoEmProcessamento no modo estendido do reconciler.
+   * Default explícito: FALSE (não-rodando) — ao esgotar o teto-base o
+   * reconciler para como antes; os testes de corridas longas ligam explicitamente.
+   */
+  emProcessamento?: boolean
   /** Última pergunta do usuário no core (âncora do detector de intenção — subtarefa 3). */
   ultimaPerguntaCore?: string
 }) {
@@ -113,7 +119,9 @@ function makeService(options: {
       correlacionarRespostaNoHistorico(options.historico ?? [], cursor, pergunta),
     ),
     getHistory: vi.fn(async () => options.historico ?? []),
-    sessaoEmProcessamento: vi.fn(async () => true),
+    // Default NÃO-rodando: comportamento atual (para no teto-base) preservado
+    // para os specs existentes; testes de corridas longas ligam via `emProcessamento`.
+    sessaoEmProcessamento: vi.fn(async () => options.emProcessamento ?? false),
   }
 
   const realtime = {
@@ -335,13 +343,16 @@ describe("HelpDeskService — reconciler server-side", () => {
     expect(serviceInterno.reconcilersAtivos.has(1)).toBe(true)
   })
 
-  it("para após o teto (tetoMs) sem resposta", async () => {
+  it("para após o teto (tetoMs) sem resposta quando o console NÃO está rodando", async () => {
     vi.useFakeTimers()
     const historico = [{ id: "10", role: "user", text: "pergunta" }]
     const { bridge, service } = makeService({
       historico,
       cursor: null,
       reconcilerConfig: { intervalMs: 100, tetoMs: 500 },
+      // EXPLÍCITO: console não-rodando no teto-base → sem modo estendido;
+      // o reconciler para no teto-base por contagem (comportamento pré-R4).
+      emProcessamento: false,
     })
     const obterRespostaPorCursor = (bridge as unknown as { obterRespostaPorCursor: ReturnType<typeof vi.fn> }).obterRespostaPorCursor
     obterRespostaPorCursor.mockResolvedValue(undefined)
@@ -360,6 +371,9 @@ describe("HelpDeskService — reconciler server-side", () => {
     // O reconciler deve ter atingido o teto e removido a sessão do set
     const svcInterno = service as unknown as { reconcilersAtivos: Set<number> }
     expect(svcInterno.reconcilersAtivos.has(1)).toBe(false)
+    // Decisão de NÃO-estensão consultou o estado real do console no teto-base.
+    const sessaoEmProc = (bridge as unknown as { sessaoEmProcessamento: ReturnType<typeof vi.fn> }).sessaoEmProcessamento
+    expect(sessaoEmProc).toHaveBeenCalledWith("agent:agente:2_1")
   }, 10000)
 })
 
