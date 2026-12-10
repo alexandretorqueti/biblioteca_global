@@ -106,6 +106,12 @@ function makeBridge() {
     })),
     resolverPromptAtendimento: vi.fn(async () => "PROMPT ATIVO"),
     temMensagensDeUsuario: vi.fn(async () => false),
+    // Contrato do bridge real após helpdesk-reinjecao-prompt-rotacao-sessao-1:
+    // `enviarMensagem` consulta o estado ternário do histórico do console
+    // (substitui `temMensagensDeUsuario` no cálculo de primeiraMensagem).
+    // "vazio" espelha o mock abaixo (histórico sem mensagens de usuário),
+    // preservando a asserção de prefixo em ambos os serviços (base e composto).
+    estadoHistoricoConsole: vi.fn(async (): Promise<"vazio"> => "vazio"),
     prefixarInstrucoes: vi.fn((instrucoes: string | undefined, texto: string, primeira: boolean) => {
       const l = (instrucoes ?? "").trim()
       if (!primeira || !l) return texto
