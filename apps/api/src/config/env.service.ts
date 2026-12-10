@@ -218,6 +218,16 @@ export class EnvService {
 
   get tenantIngestToken(): string { return this.required("TENANT_INGEST_TOKEN") }
 
+  /**
+   * Token de serviço do ingest de tarefas pelo Motor (task-p2-1267).
+   * Diferente dos demais tokens: NÃO usa `required()` — o getter devolve
+   * `null` quando ausente para que o MotorTaskIngestGuard responda 503
+   * (sem chave configurada a rota fica indisponível, nunca aberta).
+   */
+  get motorTaskIngestToken(): string | null {
+    return this.config.get<string>("MOTOR_TASK_INGEST_TOKEN") ?? null
+  }
+
   /** Token de serviço da API interna de forjamento de personas. */
   get forjadorToken(): string {
     return this.required("FORJADOR_TOKEN")
