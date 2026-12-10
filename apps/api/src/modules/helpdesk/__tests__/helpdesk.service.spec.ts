@@ -20,6 +20,10 @@ const PROMPT_HELPDESK_ESPERADO = "criar_tarefa {\"titulo\":"
 function makeService(options: {
   historico?: Array<{ id: string; role: string; text: string }>
   cursor?: string | null
+  /** Estado do histórico além de `historico`: cobre "indisponivel" (falha de rede/status). */
+  estadoHistorico?: "vazio" | "com_mensagens" | "indisponivel"
+  /** Confirmação de recem-criação real (POST /api/sessions ok, sessão não existia). */
+  novaConfirmada?: boolean
   insercoes?: Array<{ sessaoId: number; role: string; text: string }>
   publicarHelpDesk?: Array<Record<string, unknown>>
   reconcilerConfig?: { intervalMs: number; tetoMs: number }
@@ -91,11 +95,14 @@ function makeService(options: {
 
   const bridge = {
     isConfigured: vi.fn(() => true),
-    resolveSession: vi.fn(async () => ({ sessionKey: "agent:agente:2_1", existing: false })),
+    resolveSession: vi.fn(async () => ({ sessionKey: "agent:agente:2_1", existing: false, novaConfirmada: options.novaConfirmada ?? false })),
     resolverPromptAtendimento: vi.fn(async () => HELPDESK_AGENT_INSTRUCTIONS),
-    temMensagensDeUsuario: vi.fn(async () =>
-      (options.historico ?? []).some((m) => m.role === "user" && m.text.trim().length > 0),
-    ),
+    estadoHistoricoConsole: vi.fn(async () => {
+      if (options.estadoHistorico) return options.estadoHistorico
+      const h = options.historico ?? []
+      const temUsuario = h.some((m) => m.role === "user" && m.text.trim().length > 0)
+      return temUsuario ? "com_mensagens" as const : "vazio" as const
+    }),
     prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean) => {
       const l = (instrucoes ?? "").trim()
       if (!primeira || !l) return texto

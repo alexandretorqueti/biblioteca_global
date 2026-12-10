@@ -230,10 +230,23 @@ export class HelpDeskService implements OnModuleInit {
       model: modelChain[0]?.modelo,
     })
 
-    // Detecção da PRIMEIRA mensagem: cursor vazio/nulo E histórico do console
-    // sem mensagens de usuário.
+    // Detecção da PRIMEIRA mensagem — INDEPENDENTE do cursor do core.
+    // Cursor velho de uma sessão anterior (incidente 2026-12-10: helpdesk 9,
+    // projeto 8509, cursor `59d119b3`) impedia a reinjeção do prefixo quando a
+    // sessão do console era ROTACIONADA: o console novo não tinha nenhuma
+    // mensagem de usuário, mas `!cursorAtual` tornava a conjunção falsa e o
+    // agente atendia sem as [INSTRUÇÕES DE ATENDIMENTO]. Regra:
+    // - prefixa quando o histórico REAL do console está CONFIRMADAMENTE vazio
+    //   (sessão rotacionada/nova) OU quando o resolveSession confirma criação
+    //   da sessão (`novaConfirmada` — só no caminho res.ok);
+    // - NÃO prefixa quando o histórico tem mensagens de usuário confirmadas
+    //   (continuidade) nem quando está `indisponivel` com cursor preenchido
+    //   (comportamento conservador anti-duplicidade).
     const cursorAtual = (sessao.ultimoConsoleMessageId ?? "").trim()
-    const primeiraMensagem = !cursorAtual && !(await this.bridge.temMensagensDeUsuario(resolved.sessionKey))
+    const estadoHistorico = await this.bridge.estadoHistoricoConsole(resolved.sessionKey)
+    const primeiraMensagem =
+      estadoHistorico === "vazio" ||
+      (resolved.novaConfirmada === true && estadoHistorico !== "com_mensagens")
     const textoParaEnviar = this.bridge.prefixarInstrucoes(
       await this.bridge.resolverPromptAtendimento(),
       input.text.trim(),
