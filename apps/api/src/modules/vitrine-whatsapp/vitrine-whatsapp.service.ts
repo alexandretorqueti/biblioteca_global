@@ -82,7 +82,11 @@ import {
 } from "../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import type { ProjetoDb } from "../crud/project-db.factory"
 import { VitrinePublicaService } from "../vitrine-publica/vitrine-publica.service"
-import { VitrineProvisionamentoService } from "../vitrine-provisionamento/provisionamento.service"
+import { VitrineProvisionamentoService, type RecriacaoAgenteAusenteEntrada } from "../vitrine-provisionamento/provisionamento.service"
+import {
+  nomeAgenteDoPedido,
+  subcaminhoDoPedido,
+} from "../vitrine-provisionamento/provisionamento.contexto"
 import {
   WHATSAPP_VITRINE_TRANSPORTE,
   WhatsappTransporteError,
@@ -116,6 +120,12 @@ export interface AgenteContexto {
   id: number
   openclawAgenteId: string | null
   nome: string | null
+  /**
+   * Pedido dono do agente (opcional por compatibilidade): presente quando
+   * o resolveu — é o contexto da auto-recriação no console (subtarefa
+   * 2/1271); ausente, o serviço busca a coluna por PK antes de gravar.
+   */
+  pedidoId?: number
 }
 
 /** Corpo de PUT .../alcance já validado pelo contrato shared (3 modos). */
@@ -337,8 +347,9 @@ export class VitrineWhatsappService {
     // nada é gravado sem o TOOLS.md no agente (PUT files é aditivo por
     // arquivo; demais contextos intactos) e sem o BFF ciente da política
     // (falha em qualquer etapa → 502 claro com o motivo).
-    await this.propagarTools(openclawAgenteId, alcance, permitidos, bloqueados)
-    await this.propagarPolitica(derivarAccountIdWhatsapp(openclawAgenteId), alcance, bloqueados)
+    const recriacao = await this.recriacaoDoAgente(db, agente, openclawAgenteId)
+    const idEfetivo = await this.propagarTools(openclawAgenteId, alcance, permitidos, bloqueados, recriacao)
+    await this.propagarPolitica(derivarAccountIdWhatsapp(idEfetivo), alcance, bloqueados)
 
     await db
       .update(configuracoesWhatsapp)
@@ -399,6 +410,7 @@ export class VitrineWhatsappService {
           id: agentesProvisionados.id,
           openclawAgenteId: agentesProvisionados.openclawAgenteId,
           nome: agentesProvisionados.nome,
+          pedidoId: agentesProvisionados.pedidoId,
         })
         .from(agentesProvisionados)
         .where(eq(agentesProvisionados.id, agenteId))
@@ -409,18 +421,21 @@ export class VitrineWhatsappService {
         `Agente ${agenteId} de configuracoes_whatsapp não encontrado — alcance não propagado`,
       )
     }
-    const openclawAgenteId = this.exigirOpenclawId({
+    const contexto: AgenteContexto = {
       id: Number(agente.id),
       openclawAgenteId:
         typeof agente.openclawAgenteId === "string" && agente.openclawAgenteId.trim()
           ? agente.openclawAgenteId.trim()
           : null,
       nome: typeof agente.nome === "string" ? agente.nome : null,
-    })
+      pedidoId: Number(agente.pedidoId),
+    }
+    const openclawAgenteId = this.exigirOpenclawId(contexto)
     const permitidos = normalizarListaNumeros(numeros) ?? null
     const bloqueados = normalizarListaNumeros(bloqueadosBrutos) ?? null
-    await this.propagarTools(openclawAgenteId, alcance, permitidos, bloqueados)
-    await this.propagarPolitica(derivarAccountIdWhatsapp(openclawAgenteId), alcance, bloqueados)
+    const recriacao = await this.recriacaoDoAgente(db, contexto, openclawAgenteId)
+    const idEfetivo = await this.propagarTools(openclawAgenteId, alcance, permitidos, bloqueados, recriacao)
+    await this.propagarPolitica(derivarAccountIdWhatsapp(idEfetivo), alcance, bloqueados)
   }
 
   // ==========================================================================
@@ -468,6 +483,7 @@ export class VitrineWhatsappService {
           ? agente.openclawAgenteId.trim()
           : null,
       nome: typeof agente.nome === "string" ? agente.nome : null,
+      pedidoId: Number(pedido.id),
     }
   }
 
@@ -592,28 +608,79 @@ export class VitrineWhatsappService {
     }
   }
 
-  /** TOOLS.md do alcance via OpenClaw Console (PUT files aditivo por arquivo). */
+  /**
+   * TOOLS.md do alcance via OpenClaw Console (PUT files aditivo por arquivo).
+   * `recriacao` habilita a auto-cura do agente ausente (subtarefa 2/1271) —
+   * se o console recriou com id novo, a escrita devolve o id EFETIVO para a
+   * política BFF apontar para a conta que existe, não para a fantasma.
+   */
   private async propagarTools(
     openclawAgenteId: string,
     alcance: VitrineWhatsappAlcance,
     numeros: string[] | null,
     bloqueados: string[] | null,
-  ): Promise<void> {
+    recriacao?: RecriacaoAgenteAusenteEntrada,
+  ): Promise<string> {
     const conteudo = comporToolsWhatsapp({
       alcance,
       numerosPermitidos: numeros ?? [],
       numerosBloqueados: bloqueados ?? [],
     })
     try {
-      await this.consoleBridge.escreverArquivosContexto({
+      const resposta = await this.consoleBridge.escreverArquivosContexto({
         agentId: openclawAgenteId,
         arquivos: [{ nome: ARQUIVO_TOOLS, conteudo }],
+        ...(recriacao ? { recriacao } : {}),
       })
+      const devolvido = typeof resposta?.agentId === "string" ? resposta.agentId.trim() : ""
+      return devolvido || openclawAgenteId
     } catch (erro) {
       throw new BadGatewayException(
         `Falha ao gravar TOOLS.md no agente (${descreverFalha(erro)}). ` +
           "O alcance NÃO foi aplicado. Tente novamente.",
       )
+    }
+  }
+
+  /**
+   * Contexto de auto-recriação (subtarefa 2/1271) no payload canônico do
+   * worker: nome persistido (fallback forjado `vitrine-pedido-<id>`),
+   * workspace do pedido e persistência GUARDADA do agentId novo (só a
+   * coluna, só se ela ainda tem o id velho). Sem pedido resolvível → sem
+   * contexto (escrita mantém o comportamento antigo — 502 em falha).
+   */
+  private async recriacaoDoAgente(
+    db: ProjetoDb,
+    agente: AgenteContexto,
+    openclawAgenteId: string,
+  ): Promise<RecriacaoAgenteAusenteEntrada | undefined> {
+    let pedidoId = agente.pedidoId
+    if (pedidoId === undefined) {
+      const linha = (
+        await db
+          .select({ pedidoId: agentesProvisionados.pedidoId })
+          .from(agentesProvisionados)
+          .where(eq(agentesProvisionados.id, agente.id))
+          .limit(1)
+      ).at(0)
+      pedidoId = linha ? Number(linha.pedidoId) : undefined
+    }
+    if (pedidoId === undefined || !Number.isSafeInteger(pedidoId) || pedidoId <= 0) return undefined
+    const nome = (agente.nome ?? "").trim() || nomeAgenteDoPedido(pedidoId)
+    return {
+      nome,
+      subcaminho: subcaminhoDoPedido(pedidoId),
+      aoRecriar: async (novoAgentId) => {
+        await db
+          .update(agentesProvisionados)
+          .set({ openclawAgenteId: novoAgentId })
+          .where(
+            and(
+              eq(agentesProvisionados.id, agente.id),
+              eq(agentesProvisionados.openclawAgenteId, openclawAgenteId),
+            ),
+          )
+      },
     }
   }
 

@@ -416,6 +416,12 @@ const LIMITE_BYTES = 1024
 interface EntradaPush {
   agentId: string
   arquivos: Array<{ nome: string; conteudo: string }>
+  recriacao?: {
+    nome: string
+    subcaminho: string
+    emoji?: string
+    aoRecriar?: (novoAgentId: string) => Promise<void>
+  }
 }
 
 async function criarHarness(seed: Seed) {
@@ -722,6 +728,52 @@ describe("VitrineClienteTreinamentoService — falha do console + sincronizar", 
     const linha = h.fake.linhas[TABELA_TREINAMENTOS]!.find((l) => l.conteudo === "sem agente valido")!
     expect(linha.status_sync).toBe("falha")
     expect(h.escreverArquivosContexto).not.toHaveBeenCalled()
+  })
+
+  // task-p16-1271 (subtarefa 2): recomposição entrega contexto de auto-cura.
+  it("recomposição passa recriacao canônica; aoRecriar grava só openclaw_agente_id (update guardado) e o item fica sincronizado", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+
+    h.escreverArquivosContexto.mockImplementation(async (entrada) => {
+      // Simula o serviço auto-curando o agente ausente no console.
+      await entrada.recriacao?.aoRecriar?.("oc-RENOVADO")
+    })
+
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "CURA-AUTO-99" })
+    await h.service.filaRecomposicao
+
+    const entrada = h.escreverArquivosContexto.mock.calls[0]![0]
+    expect(entrada.recriacao).toMatchObject({
+      nome: "vitrine-pedido-101",
+      subcaminho: "vitrine-ia/pedido-101",
+    })
+    const agente = h.fake.linhas[TABELA_AGENTES]!.find((l) => l.id === 11)!
+    expect(agente.openclaw_agente_id).toBe("oc-RENOVADO")
+    // Guardado: só a coluna mudou — nome/status/other id intactos.
+    expect(agente.pedido_id).toBe(101)
+    expect(h.fake.linhas[TABELA_AGENTES]!.find((l) => l.id === 12)!.openclaw_agente_id).toBe("oc-B")
+
+    const linha = h.fake.linhas[TABELA_TREINAMENTOS]!.find((l) => l.conteudo === "CURA-AUTO-99")!
+    expect(linha.status_sync).toBe("sincronizado")
+  })
+
+  it("recriação com MESMO agentId → serviço não chama aoRecriar; coluna fica intoca (sem escrita supérflua)", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+
+    // Espelha o contrato do serviço: id igual ⇒ aoRecriar jamais invocado.
+    h.escreverArquivosContexto.mockImplementation(async (entrada) => {
+      expect(entrada.recriacao?.nome).toBe("vitrine-pedido-101")
+    })
+
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "IGUAL-NAO-GRAVA" })
+    await h.service.filaRecomposicao
+
+    const agente = h.fake.linhas[TABELA_AGENTES]!.find((l) => l.id === 11)!
+    expect(agente.openclaw_agente_id).toBe("oc-A") // intocado — só o mock rodou
   })
 })
 

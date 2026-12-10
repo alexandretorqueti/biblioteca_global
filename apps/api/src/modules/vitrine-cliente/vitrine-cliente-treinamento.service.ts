@@ -40,7 +40,7 @@ import {
   Logger,
   NotFoundException,
 } from "@nestjs/common"
-import { eq, inArray } from "drizzle-orm"
+import { and, eq, inArray } from "drizzle-orm"
 import { VITRINE_TEXTO_LIVRE_MAX_CHARS, type PersonalidadeResponseV1 } from "@biblioteca-global/shared"
 import {
   VITRINE_FOTO_IA_DATA_URL_REGEX,
@@ -62,6 +62,8 @@ import { normalizarTexto } from "../vitrine-ingest/vitrine-ingest.service"
 import type { ArquivoVitrineMultipart } from "../vitrine-publica/vitrine-pedidos.service"
 import {
   comporArquivosContexto,
+  nomeAgenteDoPedido,
+  subcaminhoDoPedido,
   type DocumentoParaContexto,
   type PedidoParaContexto,
   type TreinamentoParaContexto,
@@ -626,7 +628,29 @@ export class VitrineClienteTreinamentoService {
         documentos: documentosContexto,
         treinamentos,
       })
-      await this.provisionamento.escreverArquivosContexto({ agentId, arquivos })
+      await this.provisionamento.escreverArquivosContexto({
+        agentId,
+        arquivos,
+        // Auto-cura (subtarefa 2/1271): se o agente não existe mais no
+        // console (erro «unknown agent id»), recriar pelo nome canônico do
+        // pedido e persistir o agentId novo (update guardado) — o POST de
+        // treinamento termina 「sincronizado」 sem intervenção manual.
+        recriacao: {
+          nome: nomeAgenteDoPedido(pedido.pedidoId),
+          subcaminho: subcaminhoDoPedido(pedido.pedidoId),
+          aoRecriar: async (novoAgentId) => {
+            await db
+              .update(agentesProvisionados)
+              .set({ openclawAgenteId: novoAgentId })
+              .where(
+                and(
+                  eq(agentesProvisionados.pedidoId, pedido.pedidoId),
+                  eq(agentesProvisionados.openclawAgenteId, agentId),
+                ),
+              )
+          },
+        },
+      })
       await db
         .update(treinamentosCliente)
         .set({ statusSync: "sincronizado" })

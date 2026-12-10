@@ -13,7 +13,14 @@
  *    agente) → POST /api/agents.
  * 2. `escreverArquivosContexto`: rejeição local ANTES do HTTP (restrito ao
  *    enum de nomes do contexto, 1..8 arquivos, content até 1.000.000 —
- *    contrato real do console) → PUT /api/agents/:agentId/files.
+ *    contrato real do console) → PUT /api/agents/:agentId/files. Com
+ *    `recriacao` no contexto (subtarefa 2/1271): se o PUT falhar com
+ *    «agente ausente no console» (unknown agent id — o agente pode ter
+ *    sido removido após a entrega), recria pelo nome canônico (idempotente
+ *    por nome, mesmo payload do worker), re-executa o PUT UMA vez e, se o
+ *    console devolveu agentId diferente, avisa o chamador via `aoRecriar`
+ *    para persistir a coluna. Recriação ou re-tentativa falhando → erro
+ *    claro (nunca swallow). Sem `recriacao`, comportamento antigo exato.
  *
  * Toda rejeição é tipada (`OpenClawConsoleError`): classe "transitoria"
  * (5xx/rede/timeout — o chamador pode retry) vs "permanente" (4xx,
@@ -23,7 +30,7 @@
  * NÃO ENTRA aqui: worker/orquestração do fluxo 'pago' (subtarefa 2),
  * WhatsApp, tools externas, endpoints — o módulo não registra rotas.
  */
-import { Inject, Injectable } from "@nestjs/common"
+import { Inject, Injectable, Logger } from "@nestjs/common"
 import { EnvService } from "../../config/env.service"
 import {
   agentesListagemRespostaSchema,
@@ -31,11 +38,13 @@ import {
   arquivosContextoRespostaSchema,
   criarAgenteRequestSchema,
   criarAgenteRespostaSchema,
+  type ArquivosContexto,
   type ArquivosContextoResposta,
 } from "./provisionamento.contratos"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
   OpenClawConsoleError,
+  erroAgenteAusenteNoConsole,
   type OpenClawConsoleTransporte,
 } from "./provisionamento.tipos"
 
@@ -58,15 +67,43 @@ export interface CriarAgenteResultado {
   workspace: string
 }
 
+/**
+ * Contexto de auto-cura para `escreverArquivosContexto` (subtarefa 2/1271).
+ * Quem tem o pedido (worker, recomposição de treinamento, propagação de
+ * alcance) monta o payload canônico do worker e fornece a persistência do
+ * novo agentId — o serviço NÃO conhece banco, só o console.
+ */
+export interface RecriacaoAgenteAusenteEntrada {
+  /** Nome canônico do agente (chave do dedupe por nome GET→POST). */
+  nome: string
+  /** Subcaminho do workspace (`subcaminhoDoPedido(pedidoId)`). */
+  subcaminho: string
+  /** Emoji do agente (paridade com o POST original; omitido quando desconhecido). */
+  emoji?: string
+  /**
+   * Chamado SOMENTE quando o console devolve agentId diferente do gravado,
+   * antes de a escrita retornar — persistência guardada da coluna
+   * `openclaw_agente_id` (nada mais). Falha aqui sobe para o chamador.
+   */
+  aoRecriar?: (novoAgentId: string) => Promise<void>
+}
+
 /** Entrada da escrita dos arquivos de contexto. */
 export interface EscreverArquivosContextoEntrada {
   agentId: string
   /** 1..8 arquivos, nomes do enum do console, conteúdo até 1.000.000. */
   arquivos: Array<{ nome: string; conteudo: string }>
+  /**
+   * Ausente (default) → comportamento histórico: um PUT, erro propaga.
+   * Presente → auto-cura do agente ausente (ver `RecriacaoAgenteAusenteEntrada`).
+   */
+  recriacao?: RecriacaoAgenteAusenteEntrada
 }
 
 @Injectable()
 export class VitrineProvisionamentoService {
+  private readonly logger = new Logger(VitrineProvisionamentoService.name)
+
   constructor(
     // @Inject explícito: funciona mesmo sem emitDecoratorMetadata (padrão do repo).
     @Inject(EnvService) private readonly env: EnvService,
@@ -121,7 +158,10 @@ export class VitrineProvisionamentoService {
 
   /**
    * Escreve os arquivos de contexto do agente. Rejeição local ANTES do
-   * HTTP (enum de nomes, 1..8 arquivos, 1.000.000 por arquivo).
+   * HTTP (enum de nomes, 1..8 arquivos, 1.000.000 por arquivo). Com
+   * `recriacao`: PUT falhou por agente ausente no console → recria pelo
+   * nome canônico, re-executa o PUT uma única vez e notifica agentId novo
+   * via `aoRecriar`. Qualquer outra falha propaga intacta.
    */
   async escreverArquivosContexto(entrada: EscreverArquivosContextoEntrada): Promise<ArquivosContextoResposta> {
     if (!entrada.agentId.trim()) {
@@ -143,8 +183,21 @@ export class VitrineProvisionamentoService {
       })
     }
 
+    try {
+      return await this.putArquivos(entrada.agentId, validado.data.files)
+    } catch (erro) {
+      const recriacao = entrada.recriacao
+      if (!recriacao || !erroAgenteAusenteNoConsole(erro)) {
+        throw erro
+      }
+      return await this.recriarEreescrever(entrada.agentId, recriacao, validado.data.files)
+    }
+  }
+
+  /** PUT simples + barreira de contrato (mesma do caminho histórico). */
+  private async putArquivos(agentId: string, files: ArquivosContexto): Promise<ArquivosContextoResposta> {
     const resposta = arquivosContextoRespostaSchema.safeParse(
-      await this.transporte.escreverArquivosContexto(entrada.agentId, validado.data.files),
+      await this.transporte.escreverArquivosContexto(agentId, files),
     )
     if (!resposta.success) {
       throw new OpenClawConsoleError({
@@ -155,6 +208,71 @@ export class VitrineProvisionamentoService {
       })
     }
     return resposta.data
+  }
+
+  /**
+   * Auto-cura (subtarefa 2/1271): recria o agente pelo payload canônico
+   * (mesmo do worker — dedupe por nome, model do env) e re-executa o PUT
+   * UMA vez com o id devolvido. Persistência do id novo só quando mudou
+   * (sem escrita supérflua). Recriação ou re-tentativa falhando →
+   * OpenClawConsoleError clara preservando a classificação da causa.
+   */
+  private async recriarEreescrever(
+    agentId: string,
+    recriacao: RecriacaoAgenteAusenteEntrada,
+    files: ArquivosContexto,
+  ): Promise<ArquivosContextoResposta> {
+    this.logger.warn(
+      `Agente ${agentId} ausente no OpenClaw Console — recriando "${recriacao.nome}" antes de reescrever os arquivos de contexto`,
+    )
+
+    let novoAgentId: string
+    try {
+      const criado = await this.criarAgente({
+        nome: recriacao.nome,
+        subcaminho: recriacao.subcaminho,
+        ...(recriacao.emoji ? { emoji: recriacao.emoji } : {}),
+      })
+      novoAgentId = criado.agentId
+    } catch (erroRecriacao) {
+      throw this.erroDeRecuperacao(
+        `Falha ao recriar o agente "${recriacao.nome}" no OpenClaw Console durante a escrita de arquivos de contexto`,
+        erroRecriacao,
+      )
+    }
+
+    if (novoAgentId !== agentId && recriacao.aoRecriar) {
+      // O console devolveu id DIFERENTE do gravado: o chamador persiste a
+      // coluna (update guardado). Falha de persistência sobe como está.
+      await recriacao.aoRecriar(novoAgentId)
+    }
+
+    try {
+      const resposta = await this.putArquivos(novoAgentId, files)
+      this.logger.log(
+        `Contexto reescrito após recriação do agente (${agentId} → ${novoAgentId})`,
+      )
+      return resposta
+    } catch (erroReescrita) {
+      throw this.erroDeRecuperacao(
+        `Reescrita dos arquivos de contexto falhou mesmo após recriar o agente "${recriacao.nome}" (agentId ${novoAgentId})`,
+        erroReescrita,
+      )
+    }
+  }
+
+  /** Erro claro da fase de recuperação, preservando a classificação da causa. */
+  private erroDeRecuperacao(prefixo: string, causa: unknown): OpenClawConsoleError {
+    const origem = causa instanceof OpenClawConsoleError ? causa : undefined
+    return new OpenClawConsoleError({
+      classe: origem?.classe ?? "permanente",
+      motivo: origem?.motivo ?? "http",
+      mensagem: `${prefixo}: ${origem?.message ?? String(causa)}`,
+      ...(origem?.status !== undefined ? { status: origem.status } : {}),
+      ...(origem?.codigo !== undefined ? { codigo: origem.codigo } : {}),
+      ...(origem?.mensagemConsole !== undefined ? { mensagemConsole: origem.mensagemConsole } : {}),
+      causa,
+    })
   }
 
   /** Workspace final = raiz do env (sem barra final) + subcaminho relativo validado. */

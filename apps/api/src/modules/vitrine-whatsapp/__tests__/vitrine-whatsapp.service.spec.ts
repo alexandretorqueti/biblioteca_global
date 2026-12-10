@@ -224,10 +224,32 @@ class DbFake {
         set: (valores: Registro) => ({
           where: (cond: unknown) => {
             const nome = getTableName(tabela as never)
+            const conds = extrairEq(cond)
+            if (nome === getTableName(agentesProvisionados)) {
+              // task-p16-1271 (subtarefa 2): persistência da auto-recriação —
+              // o fake SÓ aceita o update guardado (WHERE id + openclaw_agente_id)
+              // tocando exclusivamente a coluna openclaw_agente_id.
+              const temId = conds.some((c) => c.coluna === "id")
+              const temColuna = conds.some((c) => c.coluna === "openclaw_agente_id")
+              if (!temId || !temColuna) {
+                throw new Error("UPDATE de agentes_provisionados exige WHERE id + openclaw_agente_id")
+              }
+              const campos = Object.keys(valores)
+              if (campos.length !== 1 || campos[0] !== "openclawAgenteId") {
+                throw new Error(`UPDATE de agentes_provisionados só pode tocar openclaw_agente_id (${campos.join(",")})`)
+              }
+              this.journal.push(`update:${nome}`)
+              let afetadas = 0
+              for (const linha of this.linhasDe(nome)) {
+                if (!casa(conds, linha)) continue
+                linha.openclaw_agente_id = valores.openclawAgenteId
+                afetadas += 1
+              }
+              return Promise.resolve([{ affectedRows: afetadas }])
+            }
             if (nome !== getTableName(configuracoesWhatsapp)) {
               throw new Error(`whatsapp alterou tabela inesperada: ${nome}`)
             }
-            const conds = extrairEq(cond)
             // barreira do fake: update de config exige WHERE id + agente_id
             // (nada de update por id solto — isolamento provado na query).
             const temId = conds.some((c) => c.coluna === "id")
@@ -626,6 +648,52 @@ describe("definirAlcance — valida → TOOLS.md → política BFF → só entã
     expect(linha.alcance).toBe("todos")
     expect(linha.numeros_permitidos).toBeNull()
     expect(linha.numeros_bloqueados).toBeNull()
+  })
+
+  it("agente recriado no console: aoRecriar atualiza só a coluna guardada e a política BFF segue o id EFETIVO (task-p16-1271)", async () => {
+    h.console.escreverArquivosContexto.mockImplementation(
+      async (
+        entrada: {
+          agentId: string
+          arquivos: Array<{ nome: string; conteudo: string }>
+          recriacao?: { aoRecriar?: (novo: string) => Promise<void> }
+        },
+      ) => {
+        // Espelha o serviço auto-curado: PUT falhou por agente ausente,
+        // console recriou com id DIFERENTE → callback + resposta com id novo.
+        await entrada.recriacao?.aoRecriar?.("oc-NOVO")
+        return {
+          ok: true,
+          agentId: "oc-NOVO",
+          workspace: "/workspaces/ag",
+          files: entrada.arquivos.map((a) => ({ name: a.nome, missing: false })),
+        }
+      },
+    )
+
+    const resposta = await h.service.definirAlcance(TOKEN, { alcance: "todos" })
+
+    expect(resposta.alcance).toBe("todos")
+    // Contexto de auto-cura chegou à escrita (nome persistido + workspace do pedido).
+    const primeira = h.console.escreverArquivosContexto.mock.calls[0]![0] as unknown as {
+      agentId: string
+      recriacao?: { nome?: string; subcaminho?: string }
+    }
+    expect(primeira.agentId).toBe(OPENCLAW_ID)
+    expect(primeira.recriacao).toMatchObject({
+      nome: "Atendente Loja",
+      subcaminho: "vitrine-ia/pedido-10",
+    })
+    // Coluna atualizada pelo update GUARDADO (o fake valida o WHERE).
+    const agente = h.db.linhasDe(getTableName(agentesProvisionados)).find((l) => l.id === 20)!
+    expect(agente.openclaw_agente_id).toBe("oc-NOVO")
+    expect(h.db.journal).toContain(`update:${getTableName(agentesProvisionados)}`)
+    // Política vai para a conta do id EFETIVO, não para a fantasma.
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: derivarAccountIdWhatsapp("oc-NOVO"),
+      bloqueados: [],
+      alcance: "todos",
+    })
   })
 
   it("'whitelist' com E.164 propaga números e persiste a lista", async () => {

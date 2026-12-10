@@ -31,12 +31,16 @@ export type OpenClawConsoleMotivo = "http" | "rede" | "timeout" | "contrato"
  * decidir retry vs falha limpa + alerta à Global (REQ-NF-001/003).
  * `codigo` preserva o código de erro do console (ex.:
  * `INVALID_WORKSPACE_PATH` — permanente mesmo com HTTP 500).
+ * `mensagemConsole` preserva a mensagem do corpo `{ error: { code,
+ * message } }` — é ela que distingue «unknown agent id» (recuperável por
+ * recriação — subtarefa 2/1271) de outras rejeições do mesmo código.
  */
 export class OpenClawConsoleError extends Error {
   readonly classe: OpenClawConsoleClasse
   readonly motivo: OpenClawConsoleMotivo
   readonly status?: number
   readonly codigo?: string
+  readonly mensagemConsole?: string
 
   constructor(params: {
     classe: OpenClawConsoleClasse
@@ -44,6 +48,7 @@ export class OpenClawConsoleError extends Error {
     mensagem: string
     status?: number
     codigo?: string
+    mensagemConsole?: string
     causa?: unknown
   }) {
     super(params.mensagem, { cause: params.causa })
@@ -56,7 +61,32 @@ export class OpenClawConsoleError extends Error {
     if (params.codigo !== undefined) {
       this.codigo = params.codigo
     }
+    if (params.mensagemConsole !== undefined) {
+      this.mensagemConsole = params.mensagemConsole
+    }
   }
+}
+
+/**
+ * O agente apontado não existe (mais) no console. Fontes reais observadas:
+ * gateway responde `INVALID_REQUEST` + «unknown agent id» / «agent "x" not
+ * found» (o console repassa como HTTP 500 com o código no corpo) e
+ * NOT_FOUND → HTTP 404 nas rotas de agente. A detecção é conservadora:
+ * só `motivo: "http"` conta; rejeição de contrato local ou rede nunca
+ * disparam recriação. INVALID_REQUEST genérico (ex.:
+ * `unsupported file "X"`) só é ausente de agente quando a mensagem do
+ * corpo confirma — sem mensagem, não.
+ */
+const AGENTE_AUSENTE_MENSAGEM = /unknown agent id|\bagent\b.{0,64}\bnot found\b/i
+
+export function erroAgenteAusenteNoConsole(erro: unknown): boolean {
+  if (!(erro instanceof OpenClawConsoleError)) return false
+  if (erro.motivo !== "http") return false
+  if (erro.status === 404) return true
+  if (erro.codigo === "NOT_FOUND" || erro.codigo === "AGENT_NOT_FOUND") return true
+  return (
+    typeof erro.mensagemConsole === "string" && AGENTE_AUSENTE_MENSAGEM.test(erro.mensagemConsole)
+  )
 }
 
 /**
