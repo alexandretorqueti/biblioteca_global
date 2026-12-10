@@ -132,6 +132,20 @@ export interface DocumentoParaContexto {
 }
 
 /**
+ * Item de treinamento do cliente (tabela `treinamentos_cliente`) para a
+ * recomposição de contexto — subtarefa 4 da tarefa "Ambiente Administrativo
+ * do Cliente". `conteudo` já vem normalizado do ingest de upload/texto; a
+ * recomposição é PURA: o MEMORY.md é remontado inteiro a cada execução, de
+ * modo que reexecução nunca duplica a seção.
+ */
+export interface TreinamentoParaContexto {
+  id: number
+  tipoConteudo: "texto_livre" | "txt"
+  nomeOriginal: string | null
+  conteudo: string | null
+}
+
+/**
  * Descrição do negócio para o request v1 do gerador — sempre ≥
  * `VITRINE_PERSONALIDADE_DESCRICAO_MIN` e ≤ MAX, mesmo com
  * `informacoes_negocio` ausente/curta (compõe com os dados fixos do pedido;
@@ -193,14 +207,17 @@ export interface ArquivoContextoComposto {
 
 /**
  * Compõe os 5 arquivos de contexto do agente a partir EXCLUSIVAMENTE do
- * material deste pedido (personalidade + negócio + documentos). Retorna a
- * lista de arquivos já dentro dos limites do console e os nomes dos que
- * foram truncados (para log do worker).
+ * material deste pedido (personalidade + negócio + documentos + treinamentos
+ * do cliente). Retorna a lista de arquivos já dentro dos limites do console
+ * e os nomes dos que foram truncados (para log do worker). `treinamentos` é
+ * opcional (default `[]`) para manter o comportamento do provisionamento
+ * inicial, que ainda não tem itens de treinamento.
  */
 export function comporArquivosContexto(params: {
   personalidade: PersonalidadeResponseV1
   pedido: PedidoParaContexto
   documentos: DocumentoParaContexto[]
+  treinamentos?: TreinamentoParaContexto[]
 }): { arquivos: ArquivoContextoComposto[]; truncados: string[] } {
   const { personalidade, pedido } = params
   const brutos: Array<{ nome: AgenteContextoArquivoNome; conteudo: string }> = [
@@ -208,7 +225,7 @@ export function comporArquivosContexto(params: {
     { nome: "SOUL.md", conteudo: comporSoul(personalidade) },
     { nome: "USER.md", conteudo: comporUser(pedido) },
     { nome: "AGENTS.md", conteudo: comporAgents(pedido) },
-    { nome: "MEMORY.md", conteudo: comporMemory(params.documentos, pedido) },
+    { nome: "MEMORY.md", conteudo: comporMemory(params.documentos, pedido, params.treinamentos ?? []) },
   ]
 
   const truncados: string[] = []
@@ -298,12 +315,23 @@ function comporAgents(pedido: PedidoParaContexto): string {
 function comporMemory(
   documentos: DocumentoParaContexto[],
   pedido: PedidoParaContexto,
+  treinamentos: TreinamentoParaContexto[] = [],
 ): string {
   const blocos = documentos
     .filter((doc) => (doc.textoExtraido ?? "").trim())
     .map((doc) => {
       const rotulo = doc.nomeOriginal?.trim() || `${doc.tipoConteudo}-${doc.id}`
       return `## Fonte: ${rotulo}\n\n${doc.textoExtraido!.trim()}`
+    })
+  // Seção de treinamento DEPOIS dos documentos (ordem fixa do contrato da
+  // subtarefa 4) — blocos por item com rótulo estável, reconstruídos a cada
+  // chamada (pureza ⇒ reexecução nunca duplica).
+  const blocosTreinamento = [...treinamentos]
+    .sort((a, b) => a.id - b.id)
+    .filter((item) => (item.conteudo ?? "").trim())
+    .map((item) => {
+      const rotulo = item.nomeOriginal?.trim() || `${item.tipoConteudo}-${item.id}`
+      return `### ${rotulo} (treinamento ${item.id})\n\n${item.conteudo!.trim()}`
     })
   const cabecalho = [
     `# MEMORY — conhecimento de ${pedido.nomeNegocio} (pedido ${pedido.id})`,
@@ -313,5 +341,14 @@ function comporMemory(
       : "_(nenhum conhecimento ingerido ainda — o cliente pode complementar depois)_",
     "",
   ]
-  return [...cabecalho, ...blocos].join("\n")
+  const secaoTreinamento = blocosTreinamento.length
+    ? [
+        "## Treinamento do cliente",
+        "",
+        "Conhecimentos adicionados pelo cliente na tela Treinamento do painel dele.",
+        "",
+        ...blocosTreinamento,
+      ]
+    : []
+  return [...cabecalho, ...blocos, ...secaoTreinamento].join("\n")
 }

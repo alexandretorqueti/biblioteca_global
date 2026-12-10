@@ -94,6 +94,13 @@ export const CAMPOS_DE_FLUXO_POR_TABELA: Readonly<Record<string, readonly string
     "caminho_armazenamento",
     "texto_extraido",
   ],
+  [getTableName(schemaVitrine.treinamentosCliente)]: [
+    // Conteúdo do treinamento é write exclusivo dos endpoints dedicados
+    // (/vitrine/cliente/treinamentos); o push ao agente é o dono de
+    // status_sync — o painel nunca forja sincronização nem caminho físico.
+    "caminho_armazenamento",
+    "status_sync",
+  ],
   [getTableName(schemaVitrine.agentesProvisionados)]: [
     "openclaw_agente_id",
     "status",

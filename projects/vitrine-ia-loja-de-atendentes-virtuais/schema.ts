@@ -242,6 +242,49 @@ export const documentos = mysqlTable(
   },
 )
 
+/**
+ * Conhecimento adicionado pelo CLIENTE na tela "Treinamento" (tarefa
+ * "Ambiente Administrativo do Cliente" — subtarefa 4). O conteúdo é write
+ * exclusivo dos endpoints dedicados (`/vitrine/cliente/treinamentos` — texto
+ * ou upload .txt) e vai ao MEMORY.md do agente na recomposição de contexto
+ * (seção `## Treinamento do cliente`, depois dos documentos). `status_sync`
+ * é de fluxo: 'pendente' no registro, 'sincronizado' quando o push ao console
+ * incluiu o item, 'falha' caso contrário (retry via POST sincronizar).
+ * `caminho_armazenamento` é a chave LÓGICA do .txt gravado sob
+ * VITRINE_DOCUMENTOS_DIR (padrão `treinamento/{uuid}/{uuid}.txt` — o caminho
+ * físico nunca sai, mesma regra de `documentos`/`pedidos`). Isolamento: as
+ * linhas só existem vinculadas a pedidos resolvidos server-side (nunca pelo
+ * payload), exatamente como o vínculo usuário↔pedido da subtarefa 1.
+ */
+export const treinamentosCliente = mysqlTable(
+  "treinamentos_cliente",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    pedidoId: bigint("pedido_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => pedidos.id),
+    tipoConteudo: mysqlEnum("tipo_conteudo", ["texto_livre", "txt"]).notNull(),
+    /** Texto normalizado (mesma normalização do vitrine-ingest) — fonte da
+     *  recomposição, inclusive para uploads .txt. */
+    conteudo: longtext("conteudo").notNull(),
+    /** Nome enviado pelo cliente no upload (sanitizado); null em texto livre. */
+    nomeOriginal: varchar("nome_original", { length: 255 }),
+    /** Chave lógica do arquivo — write backend, null em texto livre. */
+    caminhoArmazenamento: varchar("caminho_armazenamento", { length: 500 }),
+    statusSync: mysqlEnum("status_sync", [
+      "pendente",
+      "sincronizado",
+      "falha",
+    ])
+      .notNull()
+      .default("pendente"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (tabela) => [index("treinamentos_cliente_pedido_id_idx").on(tabela.pedidoId)],
+)
+
 // ============================================================================
 // AGENTES — provisionamento, integrações e canal WhatsApp
 // ============================================================================
@@ -540,6 +583,30 @@ export const annotations: FormAnnotationsPorTabela = {
       fullWidth: true,
       helperText: "Preenchido pelo ingest de documentos",
     },
+  },
+  treinamentos_cliente: {
+    pedido_id: { label: "Pedido", required: true },
+    tipo_conteudo: { label: "Tipo de conteúdo", required: true },
+    conteudo: {
+      label: "Conteúdo",
+      type: "textarea",
+      required: true,
+      fullWidth: true,
+      helperText: "Normalizado pelo backend; vai ao MEMORY.md do agente na seção de treinamento",
+    },
+    nome_original: { label: "Nome original", maxLength: 255, fullWidth: true },
+    caminho_armazenamento: {
+      label: "Caminho de armazenamento",
+      disabled: true,
+      fullWidth: true,
+      helperText: "Preenchido pelo fluxo de upload .txt",
+    },
+    status_sync: {
+      label: "Status de sincronização",
+      disabled: true,
+      helperText: "Push ao agente controlado pelo backend; retry na tela Treinamento",
+    },
+    created_at: { label: "Criado em", disabled: true },
   },
   agentes_provisionados: {
     pedido_id: { label: "Pedido", required: true },

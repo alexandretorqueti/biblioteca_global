@@ -128,10 +128,13 @@ describe("VitrineIaEscopo — registro e contexto", () => {
 })
 
 describe("VitrineIaEscopo — campos de fluxo nunca graváveis (prepararCorpo)", () => {
-  it("mapa cobre exatamente as 4 tabelas de fluxo do ESPEC-CRUD", () => {
+  it("mapa cobre exatamente as 5 tabelas de fluxo do ESPEC-CRUD", () => {
     expect(Object.keys(CAMPOS_DE_FLUXO_POR_TABELA).sort()).toEqual(
-      ["agentes_provisionados", "configuracoes_whatsapp", "documentos", "pedidos"].sort(),
+      ["agentes_provisionados", "configuracoes_whatsapp", "documentos", "pedidos", "treinamentos_cliente"].sort(),
     )
+    expect(CAMPOS_DE_FLUXO_POR_TABELA.treinamentos_cliente).toEqual([
+      "caminho_armazenamento", "status_sync",
+    ])
     expect(CAMPOS_DE_FLUXO_POR_TABELA.pedidos).toEqual([
       "status", "pagamento_id", "link_agente", "script_embed", "usuario_id",
     ])
