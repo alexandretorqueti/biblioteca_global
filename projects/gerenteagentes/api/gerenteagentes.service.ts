@@ -1402,6 +1402,13 @@ export class GerenteAgentesService {
       ator?: string;
       /** Banco operacional quando a chamada vem de um tenant externo (HelpDesk). */
       databaseProjectId?: number;
+      /**
+       * external_id customizado para idempotência do ingest por token de
+       * serviço (task-p2-1267). Quando informado: repetição devolve a tarefa
+       * existente com `created: false` (sem novo INSERT nem triggers); ausência
+       * preserva a auto-geração `task-p<managedProjectId>-<id>`.
+       */
+      externalId?: string;
     },
   ) {
     // O token seleciona o banco/tenant. A FK abaixo seleciona um projeto
@@ -1415,6 +1422,24 @@ export class GerenteAgentesService {
     }
     const titulo = input.titulo?.trim() ?? '';
     if (!titulo) throw new BadRequestException('Título da tarefa é obrigatório');
+
+    // Idempotência do ingest (task-p2-1267): rotas autenticadas nunca passam
+    // por aqui (não enviam externalId). A consulta prévia ao INSERT garante que
+    // repetição do mesmo external_id devolva a tarefa existente — sem duplicar
+    // e sem re-disparar gatilhos — mesmo que o projeto gerenciado tenha
+    // mudado de estado desde a criação original.
+    const externalIdInformado =
+      input.externalId != null ? String(input.externalId).trim() : '';
+    if (input.externalId != null && !externalIdInformado) {
+      throw new BadRequestException('external_id informado está vazio');
+    }
+    if (externalIdInformado.length > 64) {
+      throw new BadRequestException('external_id deve ter no máximo 64 caracteres');
+    }
+    if (externalIdInformado) {
+      const existente = await this.localizarTarefaPorExternalId(db, externalIdInformado);
+      if (existente) return existente;
+    }
 
     const [managedProject] = await db
       .select({
@@ -1499,7 +1524,9 @@ export class GerenteAgentesService {
       }
       // IDs numéricos mantêm o external_id dentro do limite de 64 caracteres e
       // deixam explícito que ambos pertencem ao namespace operacional.
-      const externalId = `task-p${managedProjectId}-${tarefaId}`;
+      // Quando o ingest trouxe external_id próprio, ele prevalece (idempotência).
+      const externalId =
+        externalIdInformado || `task-p${managedProjectId}-${tarefaId}`;
       await tx
         .update(tarefas)
         .set({ externalId, updatedAt: new Date() })
@@ -1553,9 +1580,52 @@ export class GerenteAgentesService {
         attempts: 0,
       });
       return { ...tarefaCriada, dependsOnTaskIds: dependencyIds };
+    }).catch(async (err: any) => {
+      // Corrida no UNIQUE de tarefas.external_id (schema.ts:365): outra conexão
+      // inseriu o mesmo external_id entre o pré-SELECT e o UPDATE dentro da
+      // transação. A transação foi desfeita (nenhum evento publicado) — re-SELECT
+      // e devolve a existente com created:false em vez de falhar/duplicar.
+      if (externalIdInformado && this.isDuplicateEntryError(err)) {
+        const existente = await this.localizarTarefaPorExternalId(db, externalIdInformado);
+        if (existente) return existente;
+      }
+      throw err;
     });
     if (realtimeEventId && this.realtimeBoundary) await this.realtimeBoundary.despachar(db, Number(created.id), [realtimeEventId]);
     return created;
+  }
+
+  /**
+   * Lookup de idempotência por external_id (task-p2-1267). Devolve a tarefa no
+   * mesmo formato do retorno de criação, com `created: false` e as dependências
+   * persistidas — somente leitura, nenhum evento/gatilho é disparado.
+   */
+  private async localizarTarefaPorExternalId(db: any, externalId: string) {
+    const [row] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.externalId, externalId))
+      .limit(1);
+    if (!row) return null;
+    const deps: Array<{ dependeDeTarefaId: number }> = await db
+      .select({ dependeDeTarefaId: tarefaDependencias.dependeDeTarefaId })
+      .from(tarefaDependencias)
+      .where(eq(tarefaDependencias.tarefaId, Number(row.id)));
+    return {
+      ...row,
+      dependsOnTaskIds: (deps ?? []).map((d) => Number(d.dependeDeTarefaId)),
+      created: false,
+    };
+  }
+
+  /** Colisão de UNIQUE no MySQL/Drizzle (ER_DUP_ENTRY / errno 1062). */
+  private isDuplicateEntryError(err: any): boolean {
+    return (
+      err?.code === 'ER_DUP_ENTRY' ||
+      err?.errno === 1062 ||
+      err?.driverError?.code === 'ER_DUP_ENTRY' ||
+      err?.cause?.code === 'ER_DUP_ENTRY'
+    );
   }
 
   async atualizarStatusTarefa(_projeto: ProjetoResumo, _tarefaId: number, _status?: string) {
