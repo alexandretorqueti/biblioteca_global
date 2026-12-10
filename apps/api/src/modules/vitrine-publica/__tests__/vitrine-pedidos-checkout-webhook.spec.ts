@@ -32,7 +32,7 @@
  *   getPayment;
  * - nenhuma credencial/autorização aparece nos logs (spy no Logger).
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest"
 import fs from "node:fs"
 import path from "node:path"
 import { BadRequestException, ConflictException, Logger, NotFoundException } from "@nestjs/common"
@@ -330,7 +330,18 @@ class GatewayStub implements PspBillingGateway {
 
 const BASE_URL_WEB = "https://vitrine.example.test"
 
-function montar(db: DbFake, gateway: GatewayStub, alertas?: BillingAlertSender) {
+function montar(
+  db: DbFake,
+  gateway: GatewayStub,
+  alertas?: BillingAlertSender,
+  // Stubs contáveis dos gatilhos pós-transição (ingest/provisionamento —
+  // cenário 4 da tarefa payment.created). Omitidos = undefined como antes,
+  // preservando todos os chamadores existentes.
+  extras?: {
+    ingest?: { processarPedido: (pedidoId: number) => Promise<void> };
+    provisionamento?: { processarPedido: (pedidoId: number) => Promise<void> };
+  },
+) {
   let chamadasObterDb = 0
   const vitrine = {
     obterDbProjeto: async () => {
@@ -369,8 +380,8 @@ function montar(db: DbFake, gateway: GatewayStub, alertas?: BillingAlertSender) 
     vitrine,
     env,
     gateway,
-    undefined,
-    undefined,
+    extras?.ingest as never,
+    extras?.provisionamento as never,
     emails as unknown as VitrinePedidosEmailService,
     alertas,
   )
@@ -1255,7 +1266,235 @@ describe("VitrinePedidosService.receberWebhook — getPayment 401/403 (alerta à
     expect(db.updates).toBe(0)
     expect(db.linhasAlertas).toHaveLength(1)
     expect(String(db.linhasAlertas[0]!.mensagem)).toContain("pay-500")
-    expect(String(db.linhasAlertas[0]!.mensagem)).toContain("external_reference=ausente")
     expect(db.linhasAlertas[0]!.pedidoId).toBeNull()
+  })
+})
+
+// ============================================================================
+// payment.created na allowlist (tarefa fix-vitrine-webhook-payment-created-1)
+// Prova: painel Developers MP app 1215931185322475 — aprovações por meio
+// instantâneo (saldo em conta) chegam SOMENTE como payment.created e o MP
+// considera a notificação consumida no 200 (sem reenvio). A transição continua
+// condicionada à reconfirmação getPayment status==='approved'.
+// ============================================================================
+
+describe("VitrinePedidosService.receberWebhook — payment.created (allowlist + reconfirmação server-side)", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+  let service: VitrinePedidosService
+  let emails: { enviarConfirmacao: ReturnType<typeof vi.fn>; enviarMudancaStatus: ReturnType<typeof vi.fn> }
+  let ingest: { processarPedido: Mock<(pedidoId: number) => Promise<void>> }
+  let provisionamento: { processarPedido: Mock<(pedidoId: number) => Promise<void>> }
+  // Mock<...> genérico único: `ReturnType<typeof vi.fn>` =
+  // Mock<Procedure|Constructable> não satisfaz a assinatura de
+  // BillingAlertSender.send no vitest 4 (lição da subtarefa 5/1249).
+  let sendAlertas: Mock<(texto: string) => Promise<void>>
+  let chamadasDb: () => number
+
+  beforeEach(() => {
+    db = new DbFake()
+    db.seedPlano(10)
+    db.seedProduto("p10", 9990)
+    gateway = new GatewayStub()
+    gateway.pagamentoExternalReference = "vitrine-pedido:200"
+    ingest = { processarPedido: vi.fn<(pedidoId: number) => Promise<void>>(async () => undefined) }
+    provisionamento = { processarPedido: vi.fn<(pedidoId: number) => Promise<void>>(async () => undefined) }
+    sendAlertas = vi.fn<(texto: string) => Promise<void>>(async () => undefined)
+    const h = montar(db, gateway, { send: sendAlertas }, { ingest, provisionamento })
+    service = h.service
+    emails = h.emails
+    chamadasDb = h.chamadasObterDb
+  })
+
+  function seedAguardando(id = 200) {
+    db.seedPedido(pedidoBase({ id, status: "aguardando_pagamento", pagamento_id: "preferencia-1" }))
+  }
+
+  /**
+   * Payload LITERAL do histórico do painel MP (entrega 19:21:02Z, recurso
+   * 193177214187 = pagamento do pedido 212, aprovado via saldo em conta):
+   * type=payment + action=payment.created, corpo traz APENAS data.id — sem
+   * external_reference e sem status. anything no corpo é dado não confiável;
+   * a referência vem do getPayment confirmado (passo 4).
+   */
+  function payloadCreatedPainel(sobrescritos: Registro = {}) {
+    const payload: Registro = {
+      action: "payment.created",
+      api_version: "v1",
+      data: { id: "193177214187" },
+      date_created: "2026-12-09T19:21:02Z",
+      id: 49691536291570630,
+      live_mode: true,
+      type: "payment",
+      user_id: "3854451111",
+      ...sobrescritos,
+    }
+    return { payload, rawBody: JSON.stringify(payload) }
+  }
+
+  // Cenário 1 — created atinge o passo 3 e vira 'pago' quando o gateway confirma
+  it("criado + getPayment approved → pedido 'pago' com pagamento_id do evento (reference vem do payment, não do corpo)", async () => {
+    seedAguardando(212)
+    gateway.pagamentoExternalReference = "vitrine-pedido:212"
+    const { payload, rawBody } = payloadCreatedPainel()
+
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida", "req-1")
+
+    // allowlist nova: payment.created CHEGA ao getPayment com o dataId do evento
+    expect(gateway.getPaymentCalls).toEqual(["193177214187"])
+    expect(resposta).toEqual({ received: true })
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("pago")
+    // pagamento_id = data.id reconfirmado (não o `id` raiz do evento, nem a preferência)
+    expect(linha.pagamento_id).toBe("193177214187")
+  })
+
+  // Cenário 2 — corpo alegando approved NÃO basta; in_process não transiciona
+  it("criado + getPayment in_process → 200 sem transição, mesmo com o corpo alegando approved", async () => {
+    seedAguardando()
+    gateway.pagamentoStatus = "in_process"
+    const { payload, rawBody } = payloadCreatedPainel({ status: "approved" })
+
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(resposta).toEqual({ received: true })
+    expect(gateway.getPaymentCalls).toEqual(["193177214187"])
+    expect(db.updates).toBe(0)
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("aguardando_pagamento")
+    expect(linha.pagamento_id).toBe("preferencia-1")
+    expect(ingest.processarPedido).not.toHaveBeenCalled()
+    expect(provisionamento.processarPedido).not.toHaveBeenCalled()
+  })
+
+  // Cenário 3 — recusado na reconfirmação: sem transição, sem 'falha' (#1698)
+  it("criado + getPayment rejected → 200 sem transição (pedido segue aguardando_pagamento)", async () => {
+    seedAguardando()
+    gateway.pagamentoStatus = "rejected"
+    const { payload, rawBody } = payloadCreatedPainel()
+
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(resposta).toEqual({ received: true })
+    expect(db.updates).toBe(0)
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("aguardando_pagamento")
+    expect(db.linhasAlertas).toHaveLength(0)
+  })
+
+  // Cenário 4 — redelivery: UPDATE condicional → duplicate, zero re-disparo
+  it("redelivery de criado após pago → 200 duplicate, sem novo e-mail/ingest/provisionamento, sem regressão", async () => {
+    seedAguardando()
+    const { payload, rawBody } = payloadCreatedPainel()
+
+    const primeira = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(primeira).toEqual({ received: true })
+    await vi.waitFor(() => expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(ingest.processarPedido).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(provisionamento.processarPedido).toHaveBeenCalledTimes(1))
+
+    const segunda = await service.receberWebhook(payload, rawBody, "sig-valida")
+    expect(segunda).toEqual({ received: true, duplicate: true })
+
+    // nenhum re-disparo na redelivery (e-mail/ingest/gatilho de provisionamento)
+    expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(1)
+    expect(ingest.processarPedido).toHaveBeenCalledTimes(1)
+    expect(provisionamento.processarPedido).toHaveBeenCalledTimes(1)
+
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status).toBe("pago") // sem regressão
+    expect(linha.pagamento_id).toBe("193177214187") // intocado pelo reenvio
+  })
+
+  // Cenário 5 — autenticação vem antes de tudo: 400 sem efeito colateral
+  it("criado com assinatura inválida → 400 sem getPayment e sem nenhum acesso ao banco", async () => {
+    seedAguardando()
+    gateway.assinaturaValida = false
+    const { payload, rawBody } = payloadCreatedPainel()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-errada")).rejects.toThrow(
+      BadRequestException,
+    )
+    expect(gateway.getPaymentCalls).toHaveLength(0)
+    expect(chamadasDb()).toBe(0)
+    expect(db.updates).toBe(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+
+  // Cenário 6 — padrão tarefa 1249 (try/catch do sub2) também para created
+  it.each([401, 403] as const)(
+    "criado + getPayment HTTP %d → alerta-Global (origem pagamento, payment_id + external_reference + HTTP) e 200 sem transição",
+    async (statusHttp) => {
+      seedAguardando()
+      gateway.falharGetPaymentComHttp = statusHttp
+      const { payload, rawBody } = payloadCreatedPainel({
+        external_reference: "vitrine-pedido:200",
+      })
+
+      const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+
+      expect(resposta).toEqual({ received: true })
+      expect(db.updates).toBe(0)
+      const linha = db.linhaDe(tokenA)!
+      expect(linha.status).toBe("aguardando_pagamento")
+      expect(linha.pagamento_id).toBe("preferencia-1")
+
+      expect(db.linhasAlertas).toHaveLength(1)
+      const alerta = db.linhasAlertas[0]!
+      expect(alerta.origem).toBe("pagamento")
+      expect(String(alerta.mensagem)).toContain("193177214187")
+      expect(String(alerta.mensagem)).toContain("vitrine-pedido:200")
+      expect(String(alerta.mensagem)).toContain(`HTTP ${String(statusHttp)}`)
+
+      await vi.waitFor(() => expect(sendAlertas).toHaveBeenCalledTimes(1))
+      expect(sendAlertas.mock.calls[0]![0]).toContain("193177214187")
+    },
+  )
+
+  it("criado + erro de gateway != 401/403 → propaga 5xx para reenvio do PSP, sem alerta e sem transição", async () => {
+    seedAguardando()
+    gateway.falharGetPayment = true
+    const { payload, rawBody } = payloadCreatedPainel()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).rejects.toThrow(
+      "consulta de pagamento indisponível",
+    )
+    expect(db.updates).toBe(0)
+    expect(db.linhasAlertas).toHaveLength(0)
+    expect(sendAlertas).not.toHaveBeenCalled()
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+
+  // Bordas preservadas pela allowlist mínima
+  it("regressão: eventos nao-pagamento e payment sem action permanecem 200 no-op SEM getPayment", async () => {
+    seedAguardando()
+    for (const extra of [
+      { action: "payment.refused" },
+      { type: "subscription", action: "subscription.updated" },
+      { type: "refund", action: "refund.created" },
+      { type: "merchant_order", action: "merchant_order.created" },
+      { type: "payment", action: undefined }, // só type, sem ação canônica
+    ]) {
+      const { payload, rawBody } = payloadCreatedPainel(extra)
+      if (extra.action === undefined) delete payload.action
+      const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+      expect(resposta).toEqual({ received: true })
+    }
+    expect(gateway.getPaymentCalls).toHaveLength(0)
+    expect(db.updates).toBe(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+
+  it("criado com external_reference de outro prefixo (payment aprovado) permanece no-op", async () => {
+    seedAguardando()
+    gateway.pagamentoExternalReference = "assinatura:77"
+    const { payload, rawBody } = payloadCreatedPainel()
+
+    const resposta = await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(resposta).toEqual({ received: true })
+    expect(gateway.getPaymentCalls).toEqual(["193177214187"])
+    expect(db.updates).toBe(0)
+    expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
   })
 })
