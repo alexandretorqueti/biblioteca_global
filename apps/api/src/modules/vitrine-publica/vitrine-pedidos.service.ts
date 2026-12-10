@@ -348,6 +348,9 @@ export class VitrinePedidosService {
           const [insercao] = await txDb.insert(pedidos).values({
             nomeNegocio: dados.nomeNegocio,
             nomeContato: dados.nomeContato,
+            // Nome escolhido pelo cliente para a IA (contrato obrigatório desde
+            // a tarefa "Nome da IA"); NULL só existe em linhas anteriores à coluna.
+            nomeAgente: dados.nomeAgente,
             email: dados.email,
             telefone: dados.telefone,
             planoId: Number(plano.id),

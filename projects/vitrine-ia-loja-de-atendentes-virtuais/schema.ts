@@ -168,6 +168,12 @@ export const pedidos = mysqlTable(
       .autoincrement(),
     nomeNegocio: varchar("nome_negocio", { length: 160 }).notNull(),
     nomeContato: varchar("nome_contato", { length: 160 }).notNull(),
+    /**
+     * Nome que o cliente dá ao próprio agente (tarefa "Nome da IA") — a IA se
+     * apresenta com ele. NULÁVEL por compatibilidade: pedidos anteriores à
+     * coluna permanecem legíveis (o front de acompanhamento nunca exibiu nome).
+     */
+    nomeAgente: varchar("nome_agente", { length: 60 }),
     email: varchar("email", { length: 160 }).notNull(),
     telefone: varchar("telefone", { length: 20 }).notNull(),
     planoId: bigint("plano_id", { mode: "number", unsigned: true })
@@ -505,6 +511,12 @@ export const annotations: FormAnnotationsPorTabela = {
       required: true,
       maxLength: 160,
       validator: "nomeCompleto",
+      fullWidth: true,
+    },
+    nome_agente: {
+      label: "Nome do agente",
+      required: true,
+      maxLength: 60,
       fullWidth: true,
     },
     email: { label: "E-mail", type: "email", required: true },

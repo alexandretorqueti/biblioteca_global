@@ -474,6 +474,7 @@ describe("VitrinePedidosService.criar — pedido válido", () => {
     expect(pedido.status).toBe("criado")
     expect(pedido.token_acompanhamento).toBe(resposta.tokenAcompanhamento)
     expect(pedido.plano_id).toBe(2) // "Pro" resolvido por NOME → id (nunca do payload)
+    expect(pedido.nome_agente).toBe("Isabel") // coluna gravada de dados.nomeAgente (tarefa "Nome da IA")
     expect(pedido.consentimento_lgpd).toBe(true)
     expect(pedido.pagamento_id ?? null).toBeNull()
     expect(pedido.link_agente ?? null).toBeNull()
@@ -517,6 +518,12 @@ describe("VitrinePedidosService.criar — pedido válido", () => {
     expect(chamadaEmail.planoNome).toBe("Pro")
     expect(chamadaEmail.token).toBe(resposta.tokenAcompanhamento)
     expect(chamadaEmail.baseWeb).toBe("http://localhost:5174")
+  })
+
+  it("nomeAgente vai à coluna nome_agente com o valor exato após trim do contrato", async () => {
+    await h.service.criar(dadosJson({ nomeAgente: "  Dona Rotinha  " }), undefined, [])
+    expect(h.api.fixture.pedidos).toHaveLength(1)
+    expect(h.api.fixture.pedidos[0]!.nome_agente).toBe("Dona Rotinha")
   })
 
   it("sem arquivos e sem textoLivre: pedido criado com zero documentos", async () => {
@@ -608,6 +615,25 @@ describe("VitrinePedidosService.criar — validação server-side sem efeito", (
       .rejects.toThrow(BadRequestException)
     await expect(h.service.criar(dadosJson(undefined, ["nomeNegocio"]), undefined, []))
       .rejects.toThrow(/nomeNegocio/)
+    expect(h.api.fixture.pedidos).toHaveLength(0)
+  })
+
+  it("payload multipart sem nomeAgente → 400 com a mensagem do contrato e nada persistido", async () => {
+    await expect(
+      h.service.criar(
+        dadosJson(undefined, ["nomeAgente"]),
+        "texto",
+        [arquivo("k.txt", "oi", "text/plain")],
+      ),
+    ).rejects.toThrow(/nomeAgente: Informe o nome do seu agente/)
+    expect(h.api.fixture.pedidos).toHaveLength(0)
+    expect(h.api.eventos.transacoes).toHaveLength(0)
+    expect(await listarArquivosGravados(h.dir)).toEqual([])
+  })
+
+  it("nomeAgente acima de 60 caracteres → 400 do contrato (espelha varchar(60))", async () => {
+    await expect(h.service.criar(dadosJson({ nomeAgente: "A".repeat(61) }), undefined, []))
+      .rejects.toThrow(/Nome do agente deve ter no máximo 60 caracteres/)
     expect(h.api.fixture.pedidos).toHaveLength(0)
   })
 
@@ -757,6 +783,17 @@ describe("VitrinePedidosService.acompanhar — somente o pedido do token", () =>
     expect(corpoB.nomeNegocio).toBe("Concorrente X")
     expect(JSON.stringify(corpoA)).not.toContain("Concorrente X")
     expect(JSON.stringify(corpoB)).not.toContain("Barbearia Navalha de Ouro")
+  })
+
+  it("pedido antigo com nome_agente NULL permanece legível — acompanhamento público inalterado", async () => {
+    // Simula linha anterior à coluna (sem a chave = NULL no banco).
+    const linha = h.api.fixture.pedidos[0]!
+    delete linha.nome_agente
+    const corpo = await h.service.acompanhar(token)
+    expect(() => vitrinePedidoAcompanhamentoSchema.parse(corpo)).not.toThrow()
+    expect(corpo.nomeNegocio).toBe("Barbearia Navalha de Ouro")
+    // O acompanhamento nunca passou a expor o nome do agente.
+    expect(JSON.stringify(corpo)).not.toContain("nomeAgente")
   })
 })
 

@@ -50,6 +50,13 @@
       "when": 1796876538814,
       "tag": "0006_treinamentos_cliente",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "5",
+      "when": 1796886996553,
+      "tag": "0007_stormy_wind_dancer",
+      "breakpoints": true
     }
   ]
 }
