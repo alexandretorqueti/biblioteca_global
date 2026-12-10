@@ -17,10 +17,14 @@
  * - Campos de fluxo (transições só no backend: pagamento → provisionamento →
  *   pareamento) recebem `insertable: false, editable: false` — a máquina de
  *   estados nunca é editável pelo painel: pedidos.status/pagamentoId/
- *   linkAgente/scriptEmbed, documentos.caminhoArmazenamento/textoExtraido,
- *   agentes_provisionados.openclawAgenteId/status/personalidade/linkAcesso/
+ *   linkAgente/scriptEmbed (+ assinaturaId/statusAssinatura/proximaCobranca/
+ *   mesesPagos/inadimplenteDesde/assinaturaCanceladaEm — recorrência,
+ *   tarefa "Vitrine IA — Pagamento recorrente"), documentos.caminhoArmazenamento/
+ *   textoExtraido, agentes_provisionados.openclawAgenteId/status/personalidade/linkAcesso/
  *   scriptEmbed/tentativas/ultimoErro, configuracoes_whatsapp.statusPareamento/
- *   ultimoQrGeradoEm, integracoes_externas.somenteLeitura (fase 1).
+ *   ultimoQrGeradoEm, integracoes_externas.somenteLeitura (fase 1),
+ *   pagamentos_pedido (toda a tabela: lançamentos só webhook/reconciler/
+ *   endpoint admin auditável — o painel lê).
  * - `credenciaisCifradas` é write-only: nunca aparece em grid/detalhe
  *   (hiddenColumns; a projeção que omite a coluna em GET pertence ao CRUD).
  * - Upload de documentos e endpoints públicos NÃO entram aqui (tarefas
@@ -318,6 +322,72 @@ const configBase: GeradorSistemaConfig = {
                 helperText: "Preenchido pelo fluxo de pagamento",
               },
               {
+                // Assinatura recorrente (tarefa "Vitrine IA — Pagamento
+                // recorrente"): estado só nos caminhos dedicados
+                // (checkout/webhook/reconciler/cancelamento) — o painel lê.
+                name: "assinaturaId",
+                label: "ID da assinatura",
+                type: "text",
+                required: false,
+                insertable: false,
+                editable: false,
+                gridVisible: false,
+                helperText: "Preapproval do provedor criado no checkout recorrente",
+              },
+              {
+                name: "statusAssinatura",
+                label: "Status da assinatura",
+                type: "select",
+                required: false,
+                insertable: false,
+                editable: false,
+                options: [
+                  { label: "Ativa", value: "ativa" },
+                  { label: "Inadimplente", value: "inadimplente" },
+                  { label: "Cancelada", value: "cancelada" },
+                  { label: "Expirada", value: "expirada" },
+                ],
+                helperText: "Vazio = pedido sem assinatura (legado/avulso); transições só pelo backend",
+              },
+              {
+                name: "proximaCobranca",
+                label: "Próxima cobrança",
+                type: "date",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Atualizada pelo fluxo de recorrência",
+              },
+              {
+                name: "mesesPagos",
+                label: "Meses pagos",
+                type: "number",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Ciclos aprovados (derivado de pagamentos_pedido)",
+              },
+              {
+                name: "inadimplenteDesde",
+                label: "Inadimplente desde",
+                type: "date",
+                required: false,
+                insertable: false,
+                editable: false,
+                gridVisible: false,
+                helperText: "Suspensão do atendente após o período de graça (backend)",
+              },
+              {
+                name: "assinaturaCanceladaEm",
+                label: "Assinatura cancelada em",
+                type: "date",
+                required: false,
+                insertable: false,
+                editable: false,
+                gridVisible: false,
+                helperText: "Cancelada pelo cliente (token) ou pelo painel; renovações encerradas",
+              },
+              {
                 name: "linkAgente",
                 label: "Link do agente",
                 type: "text",
@@ -428,6 +498,17 @@ const configBase: GeradorSistemaConfig = {
                 targetResource: "agentes_provisionados",
                 filterField: "pedidoId",
                 title: "Agente do pedido",
+              },
+              {
+                // Cobranças da assinatura (R2): grade de leitura por pedido;
+                // fields derivam das annotations (tudo disabled — lançamento
+                // só por webhook/reconciler/endpoint admin auditável).
+                id: "pagamentos",
+                label: "Pagamentos",
+                icon: "description",
+                targetResource: "pagamentos_pedido",
+                filterField: "pedidoId",
+                title: "Cobranças da assinatura do pedido",
               },
             ],
           },

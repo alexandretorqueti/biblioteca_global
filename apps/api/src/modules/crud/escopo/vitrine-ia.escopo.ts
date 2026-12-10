@@ -24,7 +24,12 @@
  *   provisionamento → pareamento) nas tarefas futuras do plano; o painel só
  *   lê. Mesma regra de `status` do gestao-de-tarefas-global (REQ-F-019),
  *   generalizada por tabela. Campos vetados:
- *     · pedidos: status, pagamento_id, link_agente, script_embed
+ *     · pedidos: status, pagamento_id, link_agente, script_embed,
+ *       usuario_id, assinatura_id, status_assinatura, proxima_cobranca,
+ *       meses_pagos, inadimplente_desde, assinatura_cancelada_em
+ *     · pagamentos_pedido: todas as colunas de conteúdo (linhas nascem dos
+ *       caminhos dedicados — webhook/reconciler/lançamento manual
+ *       auditável; o painel só lê)
  *     · documentos: caminho_armazenamento, texto_extraido
  *     · agentes_provisionados: openclaw_agente_id, status, personalidade,
  *       link_acesso, script_embed, tentativas, ultimo_erro
@@ -100,6 +105,32 @@ export const CAMPOS_DE_FLUXO_POR_TABELA: Readonly<Record<string, readonly string
     // Vínculo usuário↔pedido é write exclusivo do backend (GET
     // /vitrine/cliente/me — lazy na primeira resolução por e-mail).
     "usuario_id",
+    // Assinatura recorrente (tarefa "Vitrine IA — Pagamento recorrente",
+    // 2026-12): estado da cobrança vive só nos caminhos dedicados
+    // (checkout/webhook/reconciler/cancelamento) — o painel nunca move a
+    // máquina de estados da assinatura (mesma semântica de pagamento_id).
+    "assinatura_id",
+    "status_assinatura",
+    "proxima_cobranca",
+    "meses_pagos",
+    "inadimplente_desde",
+    "assinatura_cancelada_em",
+  ],
+  [getTableName(schemaVitrine.pagamentosPedido)]: [
+    // Lançamento de cobrança (R2/R4/R7): inserido/confirmado pelo webhook,
+    // pelo reconciler ou pelo endpoint admin auditável — nunca pelo CRUD
+    // genérico (idempotência por payment_id_mp e trilha manual intactas).
+    "pedido_id",
+    "instalamento",
+    "referencia_mes",
+    "valor_centavos",
+    "moeda",
+    "payment_id_mp",
+    "origem",
+    "status",
+    "data_pagamento",
+    "motivo",
+    "asset_comprovante_id",
   ],
   [getTableName(schemaVitrine.documentos)]: [
     "caminho_armazenamento",
