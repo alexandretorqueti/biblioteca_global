@@ -17,6 +17,7 @@ const perfil: PerfilProprioResponse = {
   telefone: "(11) 97777-1234",
   cpf: "***.456.789-**",
   createdAt: new Date("2026-12-01T12:00:00.000Z"),
+  temSenha: true,
 }
 
 describe("AuthClient.getPerfil", () => {
@@ -59,5 +60,32 @@ describe("AuthClient.updatePerfil", () => {
     const body = request.mock.calls[0]?.[2] as { body: Record<string, unknown> }
     expect(body.body).not.toHaveProperty("cpf")
     expect(body.body).not.toHaveProperty("telefone")
+  })
+
+  it("devolve temSenha:false para conta provisionada sem senha (contrato)", async () => {
+    const semSenha: PerfilProprioResponse = { ...perfil, temSenha: false }
+    const request = vi.fn().mockResolvedValue(semSenha)
+    const client = new AuthClient({ request } as never)
+
+    await expect(client.getPerfil()).resolves.toMatchObject({ temSenha: false })
+  })
+})
+
+describe("AuthClient.resetPassword", () => {
+  it("usa POST /auth/reset-password com access token e body só codigo/novaSenha", async () => {
+    const request = vi.fn().mockResolvedValue({ ok: true })
+    const client = new AuthClient({ request } as never)
+
+    await expect(
+      client.resetPassword({ codigo: "123456", novaSenha: "nova-senha-123" }),
+    ).resolves.toEqual({ ok: true })
+    expect(request).toHaveBeenCalledWith("POST", "/auth/reset-password", {
+      body: { codigo: "123456", novaSenha: "nova-senha-123" },
+      auth: "access",
+    })
+    // Nada de e-mail/usuarioId no transporte — destinatário é o sub do token.
+    const body = request.mock.calls[0]?.[2] as { body: Record<string, unknown> }
+    expect(body.body).not.toHaveProperty("email")
+    expect(body.body).not.toHaveProperty("usuarioId")
   })
 })

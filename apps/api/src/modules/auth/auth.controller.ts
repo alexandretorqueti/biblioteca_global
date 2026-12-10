@@ -44,6 +44,7 @@ import { LoginDto } from "./dto/login.dto"
 import { RequestCodeDto } from "./dto/request-code.dto"
 import { SelectProjectDto } from "./dto/select-project.dto"
 import { SetPasswordDto } from "./dto/set-password.dto"
+import { ResetPasswordDto } from "./dto/reset-password.dto"
 import { VerifyCodeDto } from "./dto/verify-code.dto"
 
 function sessaoRefreshDe(req: ApiRequest) {
@@ -175,6 +176,22 @@ export class AuthController {
     @Body() dto: ChangePasswordDto,
   ): Promise<{ ok: boolean }> {
     await this.authService.changePassword(usuario.id, dto)
+    return { ok: true }
+  }
+
+  /**
+   * Redefinir/definir senha por código de e-mail (usuário autenticado).
+   * Mesma assinatura de guards do change-password; o destinatário é o
+   * `sub` do token — o ValidationPipe global barra campos extras
+   * (email/usuarioId no body → 400) e o e-mail alvo vem SEMPRE do core.
+   */
+  @UseGuards(JwtAuthGuard, ProjectScopeGuard)
+  @Post("reset-password")
+  async resetPassword(
+    @CurrentUser() usuario: UsuarioAutenticado,
+    @Body() dto: ResetPasswordDto,
+  ): Promise<{ ok: boolean }> {
+    await this.authService.resetPassword(usuario.id, dto)
     return { ok: true }
   }
 

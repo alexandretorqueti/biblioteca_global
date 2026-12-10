@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { mascararCpf, perfilAtualizacaoRequestSchema } from "../auth"
+import {
+  mascararCpf,
+  perfilAtualizacaoRequestSchema,
+  resetPasswordRequestSchema,
+} from "../auth"
 
 describe("contrato self-service «Meus Dados» (PATCH /auth/perfil)", () => {
   it("aceita payload parcial com nome, telefone e e-mail", () => {
@@ -66,5 +70,48 @@ describe("contrato self-service «Meus Dados» (PATCH /auth/perfil)", () => {
   it("mascararCpf nunca devolve cpf em claro", () => {
     expect(mascararCpf("123.456.789-00")).toBe("***.***.***-**")
     expect(mascararCpf(null)).toBeNull()
+  })
+})
+
+describe("contrato POST /auth/reset-password", () => {
+  it("aceita codigo de 6 dígitos + novaSenha mínima (regras de set/change-password)", () => {
+    expect(
+      resetPasswordRequestSchema.parse({
+        codigo: "123456",
+        novaSenha: "nova-senha-123",
+      }),
+    ).toEqual({ codigo: "123456", novaSenha: "nova-senha-123" })
+  })
+
+  it("strict: rejeita e-mail/usuarioId no payload (destinatário vem do token)", () => {
+    expect(() =>
+      resetPasswordRequestSchema.parse({
+        codigo: "123456",
+        novaSenha: "nova-senha-123",
+        email: "alvo@exemplo.com",
+      }),
+    ).toThrow()
+    expect(() =>
+      resetPasswordRequestSchema.parse({
+        codigo: "123456",
+        novaSenha: "nova-senha-123",
+        usuarioId: 42,
+      }),
+    ).toThrow()
+  })
+
+  it("rejeita código fora de 6 caracteres e senha abaixo do mínimo já usado", () => {
+    expect(() =>
+      resetPasswordRequestSchema.parse({ codigo: "12345", novaSenha: "nova-senha-123" }),
+    ).toThrow()
+    expect(() =>
+      resetPasswordRequestSchema.parse({ codigo: "1234567", novaSenha: "nova-senha-123" }),
+    ).toThrow()
+    expect(() =>
+      resetPasswordRequestSchema.parse({ codigo: "123456", novaSenha: "1234567" }),
+    ).toThrow()
+    expect(() =>
+      resetPasswordRequestSchema.parse({ novaSenha: "nova-senha-123" }),
+    ).toThrow()
   })
 })

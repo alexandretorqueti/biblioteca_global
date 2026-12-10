@@ -75,6 +75,7 @@ export {
   requestCodeRequestSchema,
   verifyCodeRequestSchema,
   setPasswordRequestSchema,
+  resetPasswordRequestSchema,
   perfilAtualizacaoRequestSchema,
 } from "./auth"
 export type {
@@ -86,6 +87,8 @@ export type {
   RequestCodeRequest,
   VerifyCodeRequest,
   SetPasswordRequest,
+  ResetPasswordRequest,
+  ResetPasswordResponse,
   RequestCodeResponse,
   VerifyCodeResponse,
   SetPasswordResponse,
