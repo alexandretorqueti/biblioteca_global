@@ -1402,6 +1402,13 @@ export class GerenteAgentesService {
       ator?: string;
       /** Banco operacional quando a chamada vem de um tenant externo (HelpDesk). */
       databaseProjectId?: number;
+      /**
+       * external_id customizado para idempotência do ingest por token de
+       * serviço (task-p2-1267). Quando informado: repetição devolve a tarefa
+       * existente com `created: false` (sem novo INSERT nem triggers); ausência
+       * preserva a auto-geração `task-p<managedProjectId>-<id>`.
+       */
+      externalId?: string;
     },
   ) {
     // O token seleciona o banco/tenant. A FK abaixo seleciona um projeto
@@ -1415,6 +1422,24 @@ export class GerenteAgentesService {
     }
     const titulo = input.titulo?.trim() ?? '';
     if (!titulo) throw new BadRequestException('Título da tarefa é obrigatório');
+
+    // Idempotência do ingest (task-p2-1267): rotas autenticadas nunca passam
+    // por aqui (não enviam externalId). A consulta prévia ao INSERT garante que
+    // repetição do mesmo external_id devolva a tarefa existente — sem duplicar
+    // e sem re-disparar gatilhos — mesmo que o projeto gerenciado tenha
+    // mudado de estado desde a criação original.
+    const externalIdInformado =
+      input.externalId != null ? String(input.externalId).trim() : '';
+    if (input.externalId != null && !externalIdInformado) {
+      throw new BadRequestException('external_id informado está vazio');
+    }
+    if (externalIdInformado.length > 64) {
+      throw new BadRequestException('external_id deve ter no máximo 64 caracteres');
+    }
+    if (externalIdInformado) {
+      const existente = await this.localizarTarefaPorExternalId(db, externalIdInformado);
+      if (existente) return existente;
+    }
 
     const [managedProject] = await db
       .select({
@@ -1499,7 +1524,9 @@ export class GerenteAgentesService {
       }
       // IDs numéricos mantêm o external_id dentro do limite de 64 caracteres e
       // deixam explícito que ambos pertencem ao namespace operacional.
-      const externalId = `task-p${managedProjectId}-${tarefaId}`;
+      // Quando o ingest trouxe external_id próprio, ele prevalece (idempotência).
+      const externalId =
+        externalIdInformado || `task-p${managedProjectId}-${tarefaId}`;
       await tx
         .update(tarefas)
         .set({ externalId, updatedAt: new Date() })
@@ -1553,9 +1580,172 @@ export class GerenteAgentesService {
         attempts: 0,
       });
       return { ...tarefaCriada, dependsOnTaskIds: dependencyIds };
+    }).catch(async (err: any) => {
+      // Corrida no UNIQUE de tarefas.external_id (schema.ts:365): outra conexão
+      // inseriu o mesmo external_id entre o pré-SELECT e o UPDATE dentro da
+      // transação. A transação foi desfeita (nenhum evento publicado) — re-SELECT
+      // e devolve a existente com created:false em vez de falhar/duplicar.
+      if (externalIdInformado && this.isDuplicateEntryError(err)) {
+        const existente = await this.localizarTarefaPorExternalId(db, externalIdInformado);
+        if (existente) return existente;
+      }
+      throw err;
     });
     if (realtimeEventId && this.realtimeBoundary) await this.realtimeBoundary.despachar(db, Number(created.id), [realtimeEventId]);
     return created;
+  }
+
+  /**
+   * Lookup de idempotência por external_id (task-p2-1267). Devolve a tarefa no
+   * mesmo formato do retorno de criação, com `created: false` e as dependências
+   * persistidas — somente leitura, nenhum evento/gatilho é disparado.
+   */
+  private async localizarTarefaPorExternalId(db: any, externalId: string) {
+    const [row] = await db
+      .select()
+      .from(tarefas)
+      .where(eq(tarefas.externalId, externalId))
+      .limit(1);
+    if (!row) return null;
+    const deps: Array<{ dependeDeTarefaId: number }> = await db
+      .select({ dependeDeTarefaId: tarefaDependencias.dependeDeTarefaId })
+      .from(tarefaDependencias)
+      .where(eq(tarefaDependencias.tarefaId, Number(row.id)));
+    return {
+      ...row,
+      dependsOnTaskIds: (deps ?? []).map((d) => Number(d.dependeDeTarefaId)),
+      created: false,
+    };
+  }
+
+  /**
+   * task-p2-1267 subtarefa 3 — status somente-leitura para o ingest por token
+   * de serviço (GET /api/gerenteagentes/motor/tarefas/:externalId).
+   *
+   * Resolve a tarefa por `tarefas.external_id` no banco operacional do
+   * GerenteAgentes (mesmo tenant `dbDoMotor` da criação) e monta o status
+   * calculado a partir de fatos: `task_runtime_facts.terminal_status` +
+   * contagem de subtarefas agrupadas por status. Nenhum INSERT/UPDATE/
+   * DELETE/transaction — a rota é de consulta pura.
+   *
+   * `null` quando o external_id não existe (a controller traduz em 404).
+   */
+  async obterStatusTarefaIngest(externalId: string): Promise<Record<string, unknown> | null> {
+    const db = await this.dbDoMotor();
+    const [tarefa] = await db
+      .select({
+        id: tarefas.id,
+        externalId: tarefas.externalId,
+        titulo: tarefas.titulo,
+        tipo: tarefas.tipo,
+        pausedAt: tarefas.pausedAt,
+        createdAt: tarefas.createdAt,
+      })
+      .from(tarefas)
+      .where(eq(tarefas.externalId, externalId))
+      .limit(1);
+    if (!tarefa) return null;
+
+    const [fato] = await db
+      .select({
+        terminalStatus: taskRuntimeFacts.terminalStatus,
+        terminalAt: taskRuntimeFacts.terminalAt,
+        integrationConfirmedAt: taskRuntimeFacts.integrationConfirmedAt,
+      })
+      .from(taskRuntimeFacts)
+      .where(eq(taskRuntimeFacts.tarefaId, Number(tarefa.id)))
+      .limit(1);
+
+    // Contagem de subtarefas por status — sempre SELECT (a suíte de testes
+    // verifica que nenhum outro verbo chega aqui).
+    const [linhasContagem] = await db.execute(sql`
+      SELECT status, COUNT(*) AS total
+        FROM subtarefas
+       WHERE tarefa_id = ${Number(tarefa.id)}
+       GROUP BY status
+    `);
+    const contagens = (linhasContagem ?? []) as unknown as Array<{
+      status: string | null;
+      total: number | string;
+    }>;
+    const subtarefasPorStatus: Record<string, number> = {};
+    let totalSubtarefas = 0;
+    for (const linha of contagens) {
+      const status = String(linha.status ?? 'unknown');
+      const total = Number(linha.total) || 0;
+      subtarefasPorStatus[status] = (subtarefasPorStatus[status] ?? 0) + total;
+      totalSubtarefas += total;
+    }
+
+    const terminalStatus = fato?.terminalStatus ?? null;
+    return {
+      id: Number(tarefa.id),
+      externalId: tarefa.externalId,
+      titulo: tarefa.titulo,
+      tipo: tarefa.tipo,
+      status: this.derivarStatusIngest({
+        terminalStatus,
+        pausedAt: tarefa.pausedAt,
+        integrationConfirmedAt: fato?.integrationConfirmedAt ?? null,
+        contagens: subtarefasPorStatus,
+        totalSubtarefas,
+      }),
+      terminal_status: terminalStatus,
+      terminal_at: fato?.terminalAt ?? null,
+      integracao_confirmada: Boolean(fato?.integrationConfirmedAt),
+      subtarefas_por_status: subtarefasPorStatus,
+      total_subtarefas: totalSubtarefas,
+      created_at: tarefa.createdAt,
+    };
+  }
+
+  /**
+   * Projeção simplificada de status para o ingest — NÃO replica o
+   * DerivedTaskStatusResolver do motor (não considera bloqueios operacionais,
+   * deploy_requests, interação humana nem monitor_fix). A fonte canônica de
+   * status de negócio continua sendo o resolver/UI; aqui o consumidor
+   * (IA via token) recebe uma leitura estável dos fatos disponíveis:
+   *   1. terminal_status de task_runtime_facts vence (completed, closed,
+   *      cancelled, failed, deployed…);
+   *   2. tarefa pausada sem fato terminal → 'paused' (tarefas criadas pelo
+   *      ingest nascem pausadas, exatamente como pela UI);
+   *   3-5. há subtarefa failed → 'failed'; blocked → 'blocked';
+   *      running/delivered/verifying → 'running';
+   *   6. todas verified/superseded → 'completed' com integração confirmada,
+   *      senão 'ready' (aguardando fatos de integração/terminal);
+   *   7. há subtarefas pendentes → 'ready'; sem subtarefas → 'planned'.
+   */
+  private derivarStatusIngest(fatos: {
+    terminalStatus: string | null;
+    pausedAt: Date | string | null;
+    integrationConfirmedAt: Date | string | null;
+    contagens: Record<string, number>;
+    totalSubtarefas: number;
+  }): string {
+    if (fatos.terminalStatus) return fatos.terminalStatus;
+    if (fatos.pausedAt) return 'paused';
+    const c = fatos.contagens;
+    if ((c.failed ?? 0) > 0) return 'failed';
+    if ((c.blocked ?? 0) > 0) return 'blocked';
+    if ((c.running ?? 0) + (c.delivered ?? 0) + (c.verifying ?? 0) > 0) return 'running';
+    if (fatos.totalSubtarefas > 0) {
+      const aprovadas = (c.verified ?? 0) + (c.superseded ?? 0);
+      if (aprovadas === fatos.totalSubtarefas) {
+        return fatos.integrationConfirmedAt ? 'completed' : 'ready';
+      }
+      return 'ready';
+    }
+    return 'planned';
+  }
+
+  /** Colisão de UNIQUE no MySQL/Drizzle (ER_DUP_ENTRY / errno 1062). */
+  private isDuplicateEntryError(err: any): boolean {
+    return (
+      err?.code === 'ER_DUP_ENTRY' ||
+      err?.errno === 1062 ||
+      err?.driverError?.code === 'ER_DUP_ENTRY' ||
+      err?.cause?.code === 'ER_DUP_ENTRY'
+    );
   }
 
   async atualizarStatusTarefa(_projeto: ProjetoResumo, _tarefaId: number, _status?: string) {

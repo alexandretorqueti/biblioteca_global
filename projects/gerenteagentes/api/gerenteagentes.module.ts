@@ -7,6 +7,7 @@ import { AuthModule } from '../../../apps/api/src/modules/auth/auth.module';
 import { ProvisionModule } from '../../../apps/api/src/modules/provision/provision.module';
 import { VendasModule } from '../../../apps/api/src/modules/vendas/vendas.module';
 import { IsaChatController, IsaChatService, IsaChatBridgeService } from './isa-chat';
+import { MotorIngestController } from './motor-ingest.controller';
 import { RealtimeModule } from '../../../apps/api/src/modules/realtime/realtime.module';
 import { RealtimeGateway } from '../../../apps/api/src/modules/realtime/realtime.gateway';
 import { OperationalFeedService } from './operational-feed';
@@ -14,7 +15,7 @@ import { RealtimeMutationBoundaryService } from './realtime-mutation-boundary.se
 
 @Module({
   imports: [AuthModule, ProvisionModule, VendasModule, RealtimeModule],
-  controllers: [GerenteAgentesController, IsaChatController],
+  controllers: [GerenteAgentesController, IsaChatController, MotorIngestController],
   providers: [
     GerenteAgentesService,
     TaskStatusPollerService,
