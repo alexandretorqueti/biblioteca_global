@@ -31,6 +31,18 @@ export interface MetadadoSegredo {
   atualizadoEm: Date
 }
 
+/**
+ * Status fino de uma chave para telas de configuração (macro #11, subtarefa
+ * 1): existe/versão/atualizadoEm — nunca valor, nunca cifra, nunca
+ * `valorEncrypted`. Chave ausente responde `existe: false` (sem 404), para
+ * a tela do provedor distinguir "sem chave" de erro.
+ */
+export interface StatusChaveCofre {
+  existe: boolean
+  versao?: number
+  atualizadoEm?: Date
+}
+
 /** Linha lida da tabela `cofre` (valor_encrypted é ciphertext, nunca plaintext). */
 export interface LinhaCofre {
   chave: string
