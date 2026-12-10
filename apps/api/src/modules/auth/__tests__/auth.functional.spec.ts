@@ -225,6 +225,72 @@ describe.skipIf(!hasMysql)("auth — funcional (API + MySQL)", () => {
       .send({ senhaAtual: SENHA_NOVA, novaSenha: SENHA_TESTE })
   })
 
+  it("perfil self-service: GET lê os próprios dados; PATCH edita; extra → 400; e-mail duplicado → 409", async () => {
+    const respostaLogin = await login("alexandre", SENHA_ALEXANDRE)
+    const refreshToken: string = respostaLogin.body.refreshToken
+    const biblioteca = (respostaLogin.body.projetos as Array<{
+      slug: string
+      id: number
+    }>).find((p) => p.slug === "biblioteca-global")
+    const respostaSelect = await request(app.getHttpServer())
+      .post("/api/auth/select-project")
+      .set("Authorization", `Bearer ${refreshToken}`)
+      .send({ projetoId: biblioteca?.id })
+    const accessToken: string = respostaSelect.body.accessToken
+    expect(accessToken).toBeTruthy()
+
+    const leitura = await request(app.getHttpServer())
+      .get("/api/auth/perfil")
+      .set("Authorization", `Bearer ${accessToken}`)
+    expect(leitura.status).toBe(200)
+    expect(leitura.body.nome).toBe("Alexandre")
+    expect(leitura.body).toHaveProperty("createdAt")
+    expect(leitura.body).not.toHaveProperty("passwordHash")
+    expect(leitura.body).not.toHaveProperty("ativo")
+    expect(leitura.body).not.toHaveProperty("perfil")
+    if (leitura.body.cpf) expect(leitura.body.cpf).toBe("***.***.***-**")
+
+    // Payload com campos fora do DTO é rejeitado (strict).
+    const patchEstrito = await request(app.getHttpServer())
+      .patch("/api/auth/perfil")
+      .set("Authorization", `Bearer ${accessToken}`)
+      .send({ nome: "X", cpf: "000.000.000-00" })
+    expect(patchEstrito.status).toBe(400)
+
+    const patchSenha = await request(app.getHttpServer())
+      .patch("/api/auth/perfil")
+      .set("Authorization", `Bearer ${accessToken}`)
+      .send({ senha: "qualquer" })
+    expect(patchSenha.status).toBe(400)
+
+    // E-mail pertencente a outro usuário (teste_funcional) → rejeitado.
+    const patchDuplicado = await request(app.getHttpServer())
+      .patch("/api/auth/perfil")
+      .set("Authorization", `Bearer ${accessToken}`)
+      .send({ email: "teste.funcional@exemplo.com" })
+    expect(patchDuplicado.status).toBe(409)
+
+    // PATCH válido altera apenas o campo enviado; restaura em seguida.
+    const antes = (await db
+      .select({ id: usuarios.id, telefone: usuarios.telefone })
+      .from(usuarios)
+      .where(eq(usuarios.username, "alexandre"))).at(0)
+    const telefoneProbe = `(11) 9${String(Date.now()).slice(-8)}`
+    const patchOk = await request(app.getHttpServer())
+      .patch("/api/auth/perfil")
+      .set("Authorization", `Bearer ${accessToken}`)
+      .send({ telefone: telefoneProbe })
+    expect(patchOk.status).toBe(200)
+    expect(patchOk.body.telefone).toBe(telefoneProbe)
+    expect(patchOk.body.nome).toBe("Alexandre")
+    if (antes) {
+      await db
+        .update(usuarios)
+        .set({ telefone: antes.telefone })
+        .where(eq(usuarios.id, antes.id))
+    }
+  })
+
   it("logout revoga o refresh token (refresh posterior → 401)", async () => {
     const respostaLogin = await login(USUARIO_TESTE, SENHA_TESTE)
     const refreshToken: string = respostaLogin.body.refreshToken

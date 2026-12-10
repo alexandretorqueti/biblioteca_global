@@ -9,6 +9,7 @@ import { mascararCpf } from "@biblioteca-global/shared"
 import type {
   LoginIdentifierType,
   Perfil,
+  PerfilProprioResponse,
   ProjetoResumo,
   UsuarioAutenticado,
 } from "@biblioteca-global/shared"
@@ -82,6 +83,15 @@ export interface AuthRepository {
   findRefreshTokenByHash(tokenHash: string): Promise<RefreshTokenRow | undefined>
   revokeRefreshToken(id: number): Promise<void>
   updatePasswordHash(usuarioId: number, passwordHash: string): Promise<void>
+  /**
+   * Self-service «Meus Dados» — aceita apenas campos da whitelist
+   * (nome/email/telefone); cpf, ativo, perfil e senha são estruturalmente
+   * inatingíveis por esta via (tipagem restrita).
+   */
+  updateUsuarioPerfil(
+    usuarioId: number,
+    campos: Partial<{ nome: string; email: string; telefone: string }>,
+  ): Promise<void>
   createEmailVerification(row: {
     email: string
     codeHash: string
@@ -119,6 +129,18 @@ export function toUsuarioAutenticado(
     email: row.email,
     telefone: row.telefone,
     cpf: mascararCpf(row.cpf),
+  }
+}
+
+/** Projeção do perfil próprio (GET/PATCH /auth/perfil) — sem id/ativo/hash; cpf mascarado. */
+export function toPerfilProprio(row: UsuarioRow): PerfilProprioResponse {
+  return {
+    nome: row.nome,
+    username: row.username ?? null,
+    email: row.email ?? null,
+    telefone: row.telefone ?? null,
+    cpf: mascararCpf(row.cpf),
+    createdAt: row.createdAt,
   }
 }
 
@@ -327,6 +349,13 @@ export class DrizzleAuthRepository implements AuthRepository {
       .update(usuarios)
       .set({ passwordHash })
       .where(eq(usuarios.id, usuarioId))
+  }
+
+  async updateUsuarioPerfil(
+    usuarioId: number,
+    campos: Partial<{ nome: string; email: string; telefone: string }>,
+  ): Promise<void> {
+    await this.db.update(usuarios).set(campos).where(eq(usuarios.id, usuarioId))
   }
 
   async createEmailVerification(row: {

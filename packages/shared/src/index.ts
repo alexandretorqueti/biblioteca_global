@@ -75,6 +75,7 @@ export {
   requestCodeRequestSchema,
   verifyCodeRequestSchema,
   setPasswordRequestSchema,
+  perfilAtualizacaoRequestSchema,
 } from "./auth"
 export type {
   LoginIdentifierType,
@@ -99,6 +100,8 @@ export type {
   UsuarioAutenticado,
   SessionInfo,
   MeResponse,
+  PerfilAtualizacaoRequest,
+  PerfilProprioResponse,
 } from "./auth"
 
 // LGPD — consentimento e direitos do titular

@@ -6,6 +6,7 @@
  */
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -19,6 +20,8 @@ import type {
   LoginResponse,
   MeResponse,
   Perfil,
+  PerfilAtualizacaoRequest,
+  PerfilProprioResponse,
   RefreshResponse,
   RequestCodeResponse,
   SelectProjectResponse,
@@ -26,10 +29,12 @@ import type {
   ConsentimentoStatus,
   VerifyCodeResponse,
 } from "@biblioteca-global/shared"
+import { ehErroDuplicado } from "../../common/erros"
 import { EnvService } from "../../config/env.service"
 import type { ProjectScope } from "../../common/types"
 import {
   AUTH_REPOSITORY,
+  toPerfilProprio,
   toUsuarioAutenticado,
   type AuthRepository,
 } from "./auth.repository"
@@ -381,6 +386,58 @@ export class AuthService {
       projeto: scope.projeto,
       perfil: scope.projeto.perfil,
     }
+  }
+
+  // ── Self-service «Meus Dados» (GET/PATCH /auth/perfil) ────────────────
+
+  /** Perfil próprio do usuário autenticado — id vem SEMPRE do token (sub). */
+  async obterPerfil(usuarioId: number): Promise<PerfilProprioResponse> {
+    const usuario = await this.repo.findUsuarioById(usuarioId)
+    if (!usuario || !usuario.ativo) {
+      throw new UnauthorizedException("Usuário não encontrado ou inativo")
+    }
+    return toPerfilProprio(usuario)
+  }
+
+  /**
+   * Edição do próprio perfil — somente nome/telefone/email (DTO strict em
+   * shared). Senha, cpf, ativo, perfil e id não existem na superfície de
+   * escrita. Unicidade de e-mail validada contra core.usuarios; o índice
+   * único protege contra corrida (ER_DUP_ENTRY → 409).
+   */
+  async atualizarPerfil(
+    usuarioId: number,
+    dados: PerfilAtualizacaoRequest,
+  ): Promise<PerfilProprioResponse> {
+    const usuario = await this.repo.findUsuarioById(usuarioId)
+    if (!usuario || !usuario.ativo) {
+      throw new UnauthorizedException("Usuário não encontrado ou inativo")
+    }
+
+    const campos: Partial<{ nome: string; email: string; telefone: string }> =
+      {}
+    if (dados.nome !== undefined) campos.nome = dados.nome
+    if (dados.telefone !== undefined) campos.telefone = dados.telefone
+    if (dados.email !== undefined && dados.email !== usuario.email) {
+      const dono = await this.repo.findUsuarioByIdentifier("email", dados.email)
+      if (dono && dono.id !== usuarioId) {
+        throw new ConflictException("E-mail já cadastrado")
+      }
+      campos.email = dados.email
+    }
+
+    if (Object.keys(campos).length > 0) {
+      try {
+        await this.repo.updateUsuarioPerfil(usuarioId, campos)
+      } catch (erro: unknown) {
+        if (ehErroDuplicado(erro)) {
+          throw new ConflictException("Identificador já cadastrado")
+        }
+        throw erro
+      }
+    }
+
+    return this.obterPerfil(usuarioId)
   }
 
   async signAccessToken(claims: AccessTokenClaims): Promise<string> {
