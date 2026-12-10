@@ -6,11 +6,12 @@
  * `fetch` stubbado (padrão `provisionamento.bridge.spec.ts`/personaleza):
  * - upstream/token lidos POR CHAMADA (troca de env troca o destino sem
  *   instanciar de novo);
- * - caminhos exatos /api/whatsapp/login/start|status|provision, métodos e
- *   bodies do contrato compartilhado já existente;
+ * - caminhos exatos /api/whatsapp/login/start|status|provision|policy, métodos
+ *   e bodies do contrato compartilhado já existente;
  * - Bearer somente com token configurado;
- * - falhas viram `WhatsappTransporteError` tipado (timeout/rede/http) — sem
- *   swallow; JSON malformado em 2xx é http-classificado;
+ * - falhas viram `WhatsappTransporteError` tipado (timeout/rede/http/config) —
+ *   sem swallow; JSON malformado em 2xx é http-classificado; variável de
+ *   ambiente ausente é `config` (permanente, distingue de indisponibilidade);
  * - resposta volta BRUTA (sem interpretação de forma — barreira do serviço).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -126,6 +127,28 @@ describe("HttpWhatsappVitrineTransporte — chamadas ao gateway", () => {
     })
   })
 
+  it("sincronizarPolitica: POST /api/whatsapp/policy com accountId/bloqueados/alcance; devolve bruto", async () => {
+    const { env } = envStub()
+    const transporte = new HttpWhatsappVitrineTransporte(env)
+    fetchMock.mockResolvedValue(respostaOk({ ok: true }))
+
+    const bruto = await transporte.sincronizarPolitica({
+      accountId: "vitrine-ag-1",
+      bloqueados: ["+5511999998888"],
+      alcance: "lista_negra",
+    })
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, FetchInit]
+    expect(url).toBe("http://gateway.local:3005/api/whatsapp/policy")
+    expect(init.method).toBe("POST")
+    expect(JSON.parse(init.body ?? "")).toEqual({
+      accountId: "vitrine-ag-1",
+      bloqueados: ["+5511999998888"],
+      alcance: "lista_negra",
+    })
+    expect(bruto).toEqual({ ok: true })
+  })
+
   it("env lido POR CHAMADA: trocar upstream no env troca o destino na hora", async () => {
     const { env, state } = envStub()
     const transporte = new HttpWhatsappVitrineTransporte(env)
@@ -152,6 +175,38 @@ describe("HttpWhatsappVitrineTransporte — chamadas ao gateway", () => {
 })
 
 describe("HttpWhatsappVitrineTransporte — classificação de falha", () => {
+  it("upstream ausente no env → motivo config com a variável nomeada (sem fetch)", async () => {
+    const env = {
+      get vitrineWhatsappBffUpstream(): string {
+        throw new Error(
+          "Variável de ambiente ausente: VITRINE_WHATSAPP_BFF_UPSTREAM — copie .env.example para .env e ajuste.",
+        )
+      },
+      vitrineWhatsappBffToken: "",
+    } as unknown as EnvService
+    const transporte = new HttpWhatsappVitrineTransporte(env)
+
+    const erro = await capturarErro(
+      transporte.sincronizarPolitica({ accountId: "c", bloqueados: [], alcance: "todos" }),
+    )
+    expect(erro).toBeInstanceOf(WhatsappTransporteError)
+    expect(erro.motivo).toBe("config")
+    expect(erro.message).toContain("VITRINE_WHATSAPP_BFF_UPSTREAM")
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it("policy com HTTP não-2xx → motivo http com status preservado", async () => {
+    const { env } = envStub()
+    const transporte = new HttpWhatsappVitrineTransporte(env)
+    fetchMock.mockResolvedValue(respostaOk({ error: "not found" }, 404))
+
+    const erro = await capturarErro(
+      transporte.sincronizarPolitica({ accountId: "c", bloqueados: [], alcance: "lista_negra" }),
+    )
+    expect(erro.motivo).toBe("http")
+    expect(erro.status).toBe(404)
+  })
+
   it("HTTP não-2xx → motivo http com status preservado", async () => {
     const { env } = envStub()
     const transporte = new HttpWhatsappVitrineTransporte(env)

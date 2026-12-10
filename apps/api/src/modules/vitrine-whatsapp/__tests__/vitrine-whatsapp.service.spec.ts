@@ -10,10 +10,11 @@
  * ORDEM propagação→persistência é provada no journal, não na palavra.
  *
  * Cobre: máquina de estados pendente→qr_gerado→pareado/expirado, regeração
- * após expiração, provision no pareado, validações whitelist/E.164, 404 por
- * token sem vazar forma, nada persistido sem propagação, poll não-bloqueante
- * com gateway fora do ar e o hook `posEscrita` do painel
- * (`propagarAlcancePorConfig`).
+ * após expiração, provision no pareado, validações whitelist/lista_negra/
+ * E.164, 404 por token sem vazar forma, nada persistido sem propagação
+ * (ordem TOOLS.md → política BFF → persistência provada no journal),
+ * falha do BFF com motivo distinguível, poll não-bloqueante com gateway
+ * fora do ar e o hook `posEscrita` do painel (`propagarAlcancePorConfig`).
  */
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
@@ -126,6 +127,7 @@ class DbFake {
     statusPareamento?: string
     alcance?: string
     numerosPermitidos?: unknown
+    numerosBloqueados?: unknown
     ultimoQrGeradoEm?: Date | null
   }): void {
     this.seed(getTableName(configuracoesWhatsapp), {
@@ -134,6 +136,7 @@ class DbFake {
       status_pareamento: opts.statusPareamento ?? "pendente",
       alcance: opts.alcance ?? "todos",
       numeros_permitidos: opts.numerosPermitidos ?? null,
+      numeros_bloqueados: opts.numerosBloqueados ?? null,
       ultimo_qr_gerado_em: opts.ultimoQrGeradoEm ?? null,
     })
   }
@@ -207,6 +210,7 @@ class DbFake {
             status_pareamento: "pendente",
             alcance: "todos",
             numeros_permitidos: null,
+            numeros_bloqueados: null,
             ultimo_qr_gerado_em: null,
           }
           for (const [campo, valor] of Object.entries(valores)) {
@@ -257,9 +261,10 @@ interface TransporteFake {
   loginStart: ReturnType<typeof vi.fn>
   gatewayStatus: ReturnType<typeof vi.fn>
   provision: ReturnType<typeof vi.fn>
+  sincronizarPolitica: ReturnType<typeof vi.fn>
 }
 
-function montarTransporte(): TransporteFake {
+function montarTransporte(journal: string[]): TransporteFake {
   const chamadas: TransporteFake["chamadas"] = []
   const loginStart = vi.fn(async (accountId: string) => {
     chamadas.push({ endpoint: "login/start", payload: { accountId } })
@@ -273,7 +278,12 @@ function montarTransporte(): TransporteFake {
     chamadas.push({ endpoint: "provision", payload: entrada })
     return { ok: true }
   })
-  return { chamadas, loginStart, gatewayStatus, provision }
+  const sincronizarPolitica = vi.fn(async (entrada: unknown) => {
+    journal.push("gateway:policy")
+    chamadas.push({ endpoint: "policy", payload: entrada })
+    return { ok: true }
+  })
+  return { chamadas, loginStart, gatewayStatus, provision, sincronizarPolitica }
 }
 
 interface ConsoleFake {
@@ -324,7 +334,7 @@ interface Harness {
 
 function montar(): Harness {
   const db = new DbFake()
-  const transporte = montarTransporte()
+  const transporte = montarTransporte(db.journal)
   const consoleBridge = montarConsole(db.journal)
   const vitrineChamadas = { value: 0 }
   const vitrine = {
@@ -439,6 +449,7 @@ describe("consultar — poll via status() (nunca login/wait)", () => {
       expiresAt: null,
       alcance: "todos",
       numerosPermitidos: null,
+      numerosBloqueados: null,
     })
     // Configuração inexistente = pareamento nunca iniciado: nada a refletir
     // do gateway (poll não dispara side-effect para cliente virgem).
@@ -560,13 +571,27 @@ describe("consultar — poll via status() (nunca login/wait)", () => {
     expect(resposta.alcance).toBe("whitelist")
     expect(resposta.numerosPermitidos).toEqual(["+5511999998888"])
   })
+
+  it("numerosBloqueados string JSON no banco sai como lista normalizada no poll", async () => {
+    h.db.seedConfig({
+      id: 5,
+      agenteId: 20,
+      statusPareamento: "pendente",
+      alcance: "lista_negra",
+      numerosBloqueados: '["+5521988887777", "+5511999998888"]',
+    })
+    const resposta = await h.service.consultar(TOKEN)
+    expect(resposta.alcance).toBe("lista_negra")
+    expect(resposta.numerosBloqueados).toEqual(["+5521988887777", "+5511999998888"])
+    expect(resposta.numerosPermitidos).toBeNull()
+  })
 })
 
 // ============================================================================
 // PUT .../whatsapp/alcance
 // ============================================================================
 
-describe("definirAlcance — valida → propaga TOOLS.md → só então persiste", () => {
+describe("definirAlcance — valida → TOOLS.md → política BFF → só então persiste", () => {
   let h: Harness
 
   beforeEach(() => {
@@ -576,7 +601,11 @@ describe("definirAlcance — valida → propaga TOOLS.md → só então persiste
 
   it("'todos' propaga o bloco e grava sem lista", async () => {
     const resposta = await h.service.definirAlcance(TOKEN, { alcance: "todos" })
-    expect(resposta).toEqual({ alcance: "todos", numerosPermitidos: null })
+    expect(resposta).toEqual({
+      alcance: "todos",
+      numerosPermitidos: null,
+      numerosBloqueados: null,
+    })
 
     expect(h.console.chamadas).toHaveLength(1)
     const arquivos = h.console.chamadas[0]!.arquivos
@@ -585,10 +614,18 @@ describe("definirAlcance — valida → propaga TOOLS.md → só então persiste
     expect(arquivos).toHaveLength(1)
     expect(arquivos[0]!.nome).toBe("TOOLS.md")
     expect(arquivos[0]!.conteudo).toContain("**todos**")
+    // BFF ciente da política: fora de lista_negra a lista vai vazia (limpa
+    // bloqueios residuais no gateway).
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      bloqueados: [],
+      alcance: "todos",
+    })
 
     const linha = h.db.config(20)
     expect(linha.alcance).toBe("todos")
     expect(linha.numeros_permitidos).toBeNull()
+    expect(linha.numeros_bloqueados).toBeNull()
   })
 
   it("'whitelist' com E.164 propaga números e persiste a lista", async () => {
@@ -607,17 +644,74 @@ describe("definirAlcance — valida → propaga TOOLS.md → só então persiste
     const linha = h.db.config(20)
     expect(linha.alcance).toBe("whitelist")
     expect(linha.numeros_permitidos).toEqual(["+5521988887777", "+5511999998888"])
+    expect(linha.numeros_bloqueados).toBeNull()
+    expect(resposta.numerosBloqueados).toBeNull()
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      bloqueados: [],
+      alcance: "whitelist",
+    })
   })
 
-  it("ordem provada no journal: console ANTES do update do banco", async () => {
+  it("'lista_negra' grava TOOLS.md v2 + política no BFF + as duas colunas", async () => {
+    const resposta = await h.service.definirAlcance(TOKEN, {
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5521988887777", "+5511999998888"],
+    })
+    expect(resposta).toEqual({
+      alcance: "lista_negra",
+      numerosPermitidos: null,
+      numerosBloqueados: ["+5521988887777", "+5511999998888"],
+    })
+
+    const conteudo = h.console.chamadas[0]!.arquivos[0]!.conteudo
+    expect(conteudo).toContain("vitrine-whatsapp:alcance:v2")
+    expect(conteudo).toContain("**lista_negra**")
+    expect(conteudo).toContain("+5511999998888")
+    expect(conteudo).toContain("+5521988887777")
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      bloqueados: ["+5521988887777", "+5511999998888"],
+      alcance: "lista_negra",
+    })
+
+    const linha = h.db.config(20)
+    expect(linha.alcance).toBe("lista_negra")
+    expect(linha.numeros_bloqueados).toEqual(["+5521988887777", "+5511999998888"])
+    expect(linha.numeros_permitidos).toBeNull()
+  })
+
+  it("'todos' limpa as duas listas (colunas, TOOLS.md e BFF)", async () => {
+    const anterior = h.db.config(20)
+    anterior.alcance = "lista_negra"
+    anterior.numeros_bloqueados = ["+5511999998888"]
+    anterior.numeros_permitidos = ["+5521988887777"]
+
+    const resposta = await h.service.definirAlcance(TOKEN, { alcance: "todos" })
+    expect(resposta.numerosPermitidos).toBeNull()
+    expect(resposta.numerosBloqueados).toBeNull()
+    const linha = h.db.config(20)
+    expect(linha.alcance).toBe("todos")
+    expect(linha.numeros_permitidos).toBeNull()
+    expect(linha.numeros_bloqueados).toBeNull()
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      bloqueados: [],
+      alcance: "todos",
+    })
+  })
+
+  it("ordem provada no journal: console → política BFF → update do banco", async () => {
     await h.service.definirAlcance(TOKEN, { alcance: "todos" })
     const iConsole = h.db.journal.indexOf("console:files")
+    const iPolicy = h.db.journal.indexOf("gateway:policy")
     const iUpdate = h.db.journal.findIndex((j) => j.startsWith("update:"))
     expect(iConsole).toBeGreaterThanOrEqual(0)
-    expect(iUpdate).toBeGreaterThan(iConsole)
+    expect(iPolicy).toBeGreaterThan(iConsole)
+    expect(iUpdate).toBeGreaterThan(iPolicy)
   })
 
-  it("falha do Console → 502 claro e NADA persistido (alcance anterior intacto)", async () => {
+  it("falha do Console → 502 claro, BFF não é chamado e NADA persistido", async () => {
     const anterior = h.db.config(20)
     anterior.alcance = "whitelist"
     anterior.numeros_permitidos = ["+5511999998888"]
@@ -625,9 +719,61 @@ describe("definirAlcance — valida → propaga TOOLS.md → só então persiste
     await expect(
       h.service.definirAlcance(TOKEN, { alcance: "todos" }),
     ).rejects.toThrow(BadGatewayException)
+    expect(h.transporte.sincronizarPolitica).not.toHaveBeenCalled()
     const linha = h.db.config(20)
     expect(linha.alcance).toBe("whitelist")
     expect(linha.numeros_permitidos).toEqual(["+5511999998888"])
+  })
+
+  it("falha do BFF (indisponível) → 502 com motivo, TOOLS.md feito mas NADA persistido", async () => {
+    const anterior = h.db.config(20)
+    anterior.alcance = "whitelist"
+    anterior.numeros_permitidos = ["+5511999998888"]
+    h.transporte.sincronizarPolitica.mockRejectedValueOnce(
+      new WhatsappTransporteError({
+        motivo: "rede",
+        mensagem: "falha de rede ao contatar o gateway WhatsApp (/api/whatsapp/policy)",
+      }),
+    )
+    const erro = await h.service
+      .definirAlcance(TOKEN, { alcance: "lista_negra", numerosBloqueados: ["+5521988887777"] })
+      .then(() => null, (e: unknown) => e as BadGatewayException)
+    expect(erro).toBeInstanceOf(BadGatewayException)
+    expect(erro!.message).toMatch(/gateway WhatsApp/)
+    expect(erro!.message).toMatch(/Tente novamente/)
+    expect(erro!.message).not.toMatch(/VITRINE_WHATSAPP_BFF_UPSTREAM/)
+    expect(h.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
+    const linha = h.db.config(20)
+    expect(linha.alcance).toBe("whitelist")
+    expect(linha.numeros_bloqueados ?? null).toBeNull()
+  })
+
+  it("BFF sem configuração → 502 distingue configuração de indisponibilidade", async () => {
+    h.transporte.sincronizarPolitica.mockRejectedValueOnce(
+      new WhatsappTransporteError({
+        motivo: "config",
+        mensagem:
+          "Variável de ambiente ausente: VITRINE_WHATSAPP_BFF_UPSTREAM — copie .env.example para .env e ajuste.",
+      }),
+    )
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "lista_negra", numerosBloqueados: ["+5521988887777"] }),
+    ).rejects.toThrow(/Configuração do gateway WhatsApp ausente.*VITRINE_WHATSAPP_BFF_UPSTREAM/)
+    expect(h.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
+  })
+
+  it("BFF sem o endpoint de política (404) → 502 com mensagem própria de endpoint", async () => {
+    h.transporte.sincronizarPolitica.mockRejectedValueOnce(
+      new WhatsappTransporteError({
+        motivo: "http",
+        mensagem: "Gateway WhatsApp respondeu HTTP 404 em /api/whatsapp/policy",
+        status: 404,
+      }),
+    )
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "lista_negra", numerosBloqueados: ["+5521988887777"] }),
+    ).rejects.toThrow(/não atende \/api\/whatsapp\/policy/)
+    expect(h.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
   })
 
   it("whitelist sem números → 400 claro, sem propagação nem escrita", async () => {
@@ -658,6 +804,28 @@ describe("definirAlcance — valida → propaga TOOLS.md → só então persiste
   it("'todos' com lista → 400 (estado ambíguo não persiste)", async () => {
     await expect(
       h.service.definirAlcance(TOKEN, { alcance: "todos", numerosPermitidos: ["+5511999998888"] }),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("'lista_negra' sem números → 400 claro, sem propagação nem escrita", async () => {
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "lista_negra" }),
+    ).rejects.toThrow(BadRequestException)
+    expect(h.console.chamadas).toHaveLength(0)
+    expect(h.transporte.sincronizarPolitica).not.toHaveBeenCalled()
+    expect(h.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
+  })
+
+  it("'lista_negra' com número não-E.164 → 400, nada propagado", async () => {
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "lista_negra", numerosBloqueados: ["21988887777"] }),
+    ).rejects.toThrow(BadRequestException)
+    expect(h.console.chamadas).toHaveLength(0)
+  })
+
+  it("'todos' com numerosBloqueados → 400 strict/refine (sem estado ambíguo)", async () => {
+    await expect(
+      h.service.definirAlcance(TOKEN, { alcance: "todos", numerosBloqueados: ["+5511999998888"] }),
     ).rejects.toThrow(BadRequestException)
   })
 
@@ -738,20 +906,59 @@ describe("propagarAlcancePorConfig — REQ-D-009 pelo CRUD do painel", () => {
     expect(conteudo).toContain("**whitelist**")
     expect(conteudo).toContain("+5511999998888")
     expect(h.console.chamadas[0]!.agentId).toBe(OPENCLAW_ID)
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      bloqueados: [],
+      alcance: "whitelist",
+    })
+  })
+
+  it("linha lista_negra → TOOLS.md v2 + política no BFF (mesmo caminho do endpoint)", async () => {
+    await h.service.propagarAlcancePorConfig(db, {
+      id: 5,
+      agenteId: 20,
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5521988887777", "+5511999998888"],
+    })
+    const conteudo = h.console.chamadas[0]!.arquivos[0]!.conteudo
+    expect(conteudo).toContain("vitrine-whatsapp:alcance:v2")
+    expect(conteudo).toContain("**lista_negra**")
+    expect(conteudo).toContain("+5511999998888")
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      bloqueados: ["+5521988887777", "+5511999998888"],
+      alcance: "lista_negra",
+    })
+    // Hook pós-escrita: o CRUD já comitou — o hook NÃO re-escreve a linha.
+    expect(h.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
   })
 
   it("chaves snake_case (API direta) também funcionam", async () => {
     await h.service.propagarAlcancePorConfig(db, {
       id: 5,
       agente_id: 20,
-      alcance: "todos",
+      alcance: "lista_negra",
       numeros_permitidos: null,
+      numeros_bloqueados: '["+5511999998888"]',
     })
-    expect(h.console.chamadas[0]!.arquivos[0]!.conteudo).toContain("**todos**")
+    const conteudo = h.console.chamadas[0]!.arquivos[0]!.conteudo
+    expect(conteudo).toContain("**lista_negra**")
+    expect(conteudo).toContain("+5511999998888")
+    expect(h.transporte.sincronizarPolitica).toHaveBeenCalledWith({
+      accountId: ACCOUNT_ID,
+      bloqueados: ["+5511999998888"],
+      alcance: "lista_negra",
+    })
   })
 
   it("update parcial que não tocou alcance → no-op (nada a propagar)", async () => {
     await h.service.propagarAlcancePorConfig(db, { id: 5, agenteId: 20 })
+    // Mexeu só nas listas sem tocar o alcance efetivo: também no-op.
+    await h.service.propagarAlcancePorConfig(db, {
+      id: 5,
+      agenteId: 20,
+      numeros_bloqueados: ["+5511999998888"],
+    })
     expect(h.console.chamadas).toHaveLength(0)
   })
 
@@ -760,6 +967,40 @@ describe("propagarAlcancePorConfig — REQ-D-009 pelo CRUD do painel", () => {
       h.service.propagarAlcancePorConfig(db, { id: 5, agenteId: 20, alcance: "whitelist" }),
     ).rejects.toThrow(BadRequestException)
     expect(h.console.chamadas).toHaveLength(0)
+  })
+
+  it("lista_negra sem números → 400; com inválido → 400 antes de propagar", async () => {
+    await expect(
+      h.service.propagarAlcancePorConfig(db, { id: 5, agenteId: 20, alcance: "lista_negra" }),
+    ).rejects.toThrow(BadRequestException)
+    await expect(
+      h.service.propagarAlcancePorConfig(db, {
+        id: 5,
+        agenteId: 20,
+        alcance: "lista_negra",
+        numerosBloqueados: ["55 21 98888-7777"],
+      }),
+    ).rejects.toThrow(BadRequestException)
+    expect(h.console.chamadas).toHaveLength(0)
+    expect(h.transporte.sincronizarPolitica).not.toHaveBeenCalled()
+  })
+
+  it("hook: falha do BFF sobe clara (sem swallow), mesmo depois do TOOLS.md", async () => {
+    h.transporte.sincronizarPolitica.mockRejectedValueOnce(
+      new WhatsappTransporteError({
+        motivo: "timeout",
+        mensagem: "timeout ao contatar o gateway WhatsApp (/api/whatsapp/policy)",
+      }),
+    )
+    await expect(
+      h.service.propagarAlcancePorConfig(db, {
+        id: 5,
+        agenteId: 20,
+        alcance: "lista_negra",
+        numerosBloqueados: ["+5511999998888"],
+      }),
+    ).rejects.toThrow(BadGatewayException)
+    expect(h.console.chamadas).toHaveLength(1)
   })
 
   it("agente inexistente → 404 claro; sem openclaw_agente_id → 409 claro", async () => {

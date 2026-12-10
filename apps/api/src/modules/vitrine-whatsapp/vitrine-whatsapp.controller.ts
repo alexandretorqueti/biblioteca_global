@@ -41,7 +41,7 @@ export class VitrineWhatsappController {
     return this.service.consultar(token)
   }
 
-  /** Define o alcance (todos|whitelist) — valida, propaga ao TOOLS.md, persiste. */
+  /** Define o alcance (todos|whitelist|lista_negra) — valida, propaga TOOLS.md + política ao BFF, persiste. */
   @Public()
   @Put("pedidos/:token/whatsapp/alcance")
   definirAlcance(

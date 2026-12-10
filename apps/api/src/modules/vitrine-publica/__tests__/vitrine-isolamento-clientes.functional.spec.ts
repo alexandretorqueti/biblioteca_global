@@ -100,6 +100,7 @@ import { VitrineIntegracoesService } from "../../vitrine-integracoes/vitrine-int
 import {
   WHATSAPP_VITRINE_TRANSPORTE,
   type ProvisionarWhatsappEntrada,
+  type SincronizarPoliticaWhatsappEntrada,
   type WhatsappVitrineTransporte,
 } from "../../vitrine-whatsapp/whatsapp.tipos"
 import { VitrineProvisionamentoService } from "../../vitrine-provisionamento/provisionamento.service"
@@ -151,6 +152,7 @@ describe.skipIf(!hasMysql)(
     const loginStartContas: string[] = []
     const gatewayStatusChamadas: number[] = []
     const provisionamentos: ProvisionarWhatsappEntrada[] = []
+    const politicaSincronizada: Array<SincronizarPoliticaWhatsappEntrada> = []
     const propagacoesTools: Array<{ agentId: string; arquivos: Array<{ nome: string; conteudo: string }> }> = []
 
     const transporteIntegracoesStub: IntegracoesTransporte = {
@@ -178,6 +180,10 @@ describe.skipIf(!hasMysql)(
       },
       async provision(entrada: ProvisionarWhatsappEntrada) {
         provisionamentos.push(entrada)
+        return { ok: true }
+      },
+      async sincronizarPolitica(entrada: SincronizarPoliticaWhatsappEntrada) {
+        politicaSincronizada.push(entrada)
         return { ok: true }
       },
     }
@@ -739,6 +745,14 @@ describe.skipIf(!hasMysql)(
       expect(resB.status).toBe(200)
       expect(propagacoesTools).toHaveLength(2)
       expect(propagacoesTools[1]!.agentId).toBe(`ocw-${sufixo}-beta`)
+
+      // A política no BFF segue o mesmo isolamento: uma chamada por
+      // cliente, sempre na conta derivada do próprio pedido.
+      expect(politicaSincronizada.map((p) => p.accountId)).toEqual([
+        `vitrine-ocw-${sufixo}-alfa`,
+        `vitrine-ocw-${sufixo}-beta`,
+      ])
+      expect(politicaSincronizada.every((p) => p.alcance === "whitelist" && p.bloqueados.length === 0)).toBe(true)
 
       // polls definitivos: cada cliente vê SOMENTE os próprios números.
       const pollA2 = await request(app.getHttpServer()).get(`/api/vitrine/pedidos/${clienteA.token}/whatsapp`)
