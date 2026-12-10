@@ -1618,6 +1618,126 @@ export class GerenteAgentesService {
     };
   }
 
+  /**
+   * task-p2-1267 subtarefa 3 — status somente-leitura para o ingest por token
+   * de serviço (GET /api/gerenteagentes/motor/tarefas/:externalId).
+   *
+   * Resolve a tarefa por `tarefas.external_id` no banco operacional do
+   * GerenteAgentes (mesmo tenant `dbDoMotor` da criação) e monta o status
+   * calculado a partir de fatos: `task_runtime_facts.terminal_status` +
+   * contagem de subtarefas agrupadas por status. Nenhum INSERT/UPDATE/
+   * DELETE/transaction — a rota é de consulta pura.
+   *
+   * `null` quando o external_id não existe (a controller traduz em 404).
+   */
+  async obterStatusTarefaIngest(externalId: string): Promise<Record<string, unknown> | null> {
+    const db = await this.dbDoMotor();
+    const [tarefa] = await db
+      .select({
+        id: tarefas.id,
+        externalId: tarefas.externalId,
+        titulo: tarefas.titulo,
+        tipo: tarefas.tipo,
+        pausedAt: tarefas.pausedAt,
+        createdAt: tarefas.createdAt,
+      })
+      .from(tarefas)
+      .where(eq(tarefas.externalId, externalId))
+      .limit(1);
+    if (!tarefa) return null;
+
+    const [fato] = await db
+      .select({
+        terminalStatus: taskRuntimeFacts.terminalStatus,
+        terminalAt: taskRuntimeFacts.terminalAt,
+        integrationConfirmedAt: taskRuntimeFacts.integrationConfirmedAt,
+      })
+      .from(taskRuntimeFacts)
+      .where(eq(taskRuntimeFacts.tarefaId, Number(tarefa.id)))
+      .limit(1);
+
+    // Contagem de subtarefas por status — sempre SELECT (a suíte de testes
+    // verifica que nenhum outro verbo chega aqui).
+    const [linhasContagem] = await db.execute(sql`
+      SELECT status, COUNT(*) AS total
+        FROM subtarefas
+       WHERE tarefa_id = ${Number(tarefa.id)}
+       GROUP BY status
+    `);
+    const contagens = (linhasContagem ?? []) as unknown as Array<{
+      status: string | null;
+      total: number | string;
+    }>;
+    const subtarefasPorStatus: Record<string, number> = {};
+    let totalSubtarefas = 0;
+    for (const linha of contagens) {
+      const status = String(linha.status ?? 'unknown');
+      const total = Number(linha.total) || 0;
+      subtarefasPorStatus[status] = (subtarefasPorStatus[status] ?? 0) + total;
+      totalSubtarefas += total;
+    }
+
+    const terminalStatus = fato?.terminalStatus ?? null;
+    return {
+      id: Number(tarefa.id),
+      externalId: tarefa.externalId,
+      titulo: tarefa.titulo,
+      tipo: tarefa.tipo,
+      status: this.derivarStatusIngest({
+        terminalStatus,
+        pausedAt: tarefa.pausedAt,
+        integrationConfirmedAt: fato?.integrationConfirmedAt ?? null,
+        contagens: subtarefasPorStatus,
+        totalSubtarefas,
+      }),
+      terminal_status: terminalStatus,
+      terminal_at: fato?.terminalAt ?? null,
+      integracao_confirmada: Boolean(fato?.integrationConfirmedAt),
+      subtarefas_por_status: subtarefasPorStatus,
+      total_subtarefas: totalSubtarefas,
+      created_at: tarefa.createdAt,
+    };
+  }
+
+  /**
+   * Projeção simplificada de status para o ingest — NÃO replica o
+   * DerivedTaskStatusResolver do motor (não considera bloqueios operacionais,
+   * deploy_requests, interação humana nem monitor_fix). A fonte canônica de
+   * status de negócio continua sendo o resolver/UI; aqui o consumidor
+   * (IA via token) recebe uma leitura estável dos fatos disponíveis:
+   *   1. terminal_status de task_runtime_facts vence (completed, closed,
+   *      cancelled, failed, deployed…);
+   *   2. tarefa pausada sem fato terminal → 'paused' (tarefas criadas pelo
+   *      ingest nascem pausadas, exatamente como pela UI);
+   *   3-5. há subtarefa failed → 'failed'; blocked → 'blocked';
+   *      running/delivered/verifying → 'running';
+   *   6. todas verified/superseded → 'completed' com integração confirmada,
+   *      senão 'ready' (aguardando fatos de integração/terminal);
+   *   7. há subtarefas pendentes → 'ready'; sem subtarefas → 'planned'.
+   */
+  private derivarStatusIngest(fatos: {
+    terminalStatus: string | null;
+    pausedAt: Date | string | null;
+    integrationConfirmedAt: Date | string | null;
+    contagens: Record<string, number>;
+    totalSubtarefas: number;
+  }): string {
+    if (fatos.terminalStatus) return fatos.terminalStatus;
+    if (fatos.pausedAt) return 'paused';
+    const c = fatos.contagens;
+    if ((c.failed ?? 0) > 0) return 'failed';
+    if ((c.blocked ?? 0) > 0) return 'blocked';
+    if ((c.running ?? 0) + (c.delivered ?? 0) + (c.verifying ?? 0) > 0) return 'running';
+    if (fatos.totalSubtarefas > 0) {
+      const aprovadas = (c.verified ?? 0) + (c.superseded ?? 0);
+      if (aprovadas === fatos.totalSubtarefas) {
+        return fatos.integrationConfirmedAt ? 'completed' : 'ready';
+      }
+      return 'ready';
+    }
+    return 'planned';
+  }
+
   /** Colisão de UNIQUE no MySQL/Drizzle (ER_DUP_ENTRY / errno 1062). */
   private isDuplicateEntryError(err: any): boolean {
     return (
