@@ -4,10 +4,10 @@
  * do Cliente").
  *
  * Prova os critérios:
- * - visualizador: o DOM do menu contém EXATAMENTE "Meus Dados" e
- *   "Treinamento" (prova negativa: nenhuma das 9 rotas administrativas
- *   aparece, e os grupos Vitrine/Vendas/Agentes desaparecem por ficarem
- *   vazios);
+ * - visualizador: o DOM do menu contém EXATAMENTE "Meus Dados",
+ *   "Treinamento" e "WhatsApp" (prova negativa: nenhuma das 9 rotas
+ *   administrativas aparece, e os grupos Vitrine/Vendas/Agentes desaparecem
+ *   por ficarem vazios);
  * - admin/gerente/operador: menu idêntico ao baseline (os mesmos 9 labels,
  *   sem os itens do cliente — que já eram roleFilter ['visualizador'] desde
  *   as subtarefas 3 e 5);
@@ -42,8 +42,8 @@ const LABELS_ADMIN = [
   "Integrações",
 ] as const
 
-/** Os 2 itens do grupo Cliente (visíveis só ao visualizador). */
-const LABELS_CLIENTE = ["Meus Dados", "Treinamento"] as const
+/** Os 3 itens do grupo Cliente (visíveis só ao visualizador). */
+const LABELS_CLIENTE = ["Meus Dados", "Treinamento", "WhatsApp"] as const
 
 const TODOS_LABELS: string[] = [...LABELS_ADMIN, ...LABELS_CLIENTE]
 
@@ -67,6 +67,7 @@ function registrarStubs(): void {
     "vitrine-planos-produto-admin": stub("planos-produto"),
     "vitrine-cliente-meus-dados": stub("meus-dados"),
     "vitrine-cliente-treinamento": stub("treinamento"),
+    "vitrine-cliente-whatsapp": stub("whatsapp"),
   })
 }
 
@@ -101,13 +102,14 @@ afterEach(() => {
 })
 
 describe("visualizador: menu restrito ao grupo Cliente", () => {
-  it("vê exatamente 'Meus Dados' e 'Treinamento' e nenhuma rota administrativa", async () => {
+  it("vê exatamente 'Meus Dados', 'Treinamento' e 'WhatsApp' e nenhuma rota administrativa", async () => {
     registrarStubs()
     await montarSistema(configVitrine, "visualizador")
 
-    // Positivo: os dois itens do cliente estão no menu.
+    // Positivo: os três itens do cliente estão no menu.
     expect(await screen.findByRole("button", { name: "Meus Dados" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Treinamento" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "WhatsApp" })).toBeInTheDocument()
 
     // Negativa (prova forte): nenhuma das 9 administrativas aparece em lugar
     // algum do DOM (não só como botão — label ausente por completo).
@@ -115,7 +117,7 @@ describe("visualizador: menu restrito ao grupo Cliente", () => {
       expect(screen.queryByText(label), `label "${label}" não deveria existir`).toBeNull()
     }
 
-    // Exatidão: o conjunto de labels de menu no DOM é exatamente os 2 do cliente.
+    // Exatidão: o conjunto de labels de menu no DOM é exatamente os 3 do cliente.
     expect(labelsDeMenuNoDom()).toEqual([...LABELS_CLIENTE].sort())
 
     // Grupos administrativos desapareceram (grupo vazio é removido).
@@ -171,7 +173,7 @@ describe("contrato do config (fonte da prova, sem depender de renderização)", 
 
   it("itens do cliente mantêm roleFilter ['visualizador'] (não regressar)", () => {
     const itens = configVitrine.groups.flatMap((g) => g.items)
-    for (const id of ["meus-dados", "treinamento"]) {
+    for (const id of ["meus-dados", "treinamento", "whatsapp"]) {
       expect(itens.find((i) => i.id === id)?.roleFilter).toEqual(["visualizador"])
     }
   })

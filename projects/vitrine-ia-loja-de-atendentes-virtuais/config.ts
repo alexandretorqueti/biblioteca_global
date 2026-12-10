@@ -690,8 +690,9 @@ const configBase: GeradorSistemaConfig = {
     // ========================================================================
     // CLIENTE — self-service do cliente da vitrine (tarefa "Ambiente
     // Administrativo do Cliente"). Rotas com roleFilter: só o perfil do
-    // cliente vinculado à compra vê este grupo — «Meus Dados» (subtarefa 3)
-    // e «Treinamento» (subtarefa 5), única surface visível deste grupo.
+    // cliente vinculado à compra vê este grupo — «Meus Dados» (subtarefa 3),
+    // «Treinamento» (subtarefa 5) e «WhatsApp» (subtarefa 6), única surface
+    // visível deste grupo.
     // ========================================================================
     {
       id: "cliente",
@@ -712,6 +713,14 @@ const configBase: GeradorSistemaConfig = {
           icon: "description",
           roleFilter: ["visualizador"],
           screen: { kind: "custom", componentId: "vitrine-cliente-treinamento" },
+        },
+        {
+          id: "whatsapp",
+          label: "WhatsApp",
+          path: "whatsapp",
+          icon: "groups",
+          roleFilter: ["visualizador"],
+          screen: { kind: "custom", componentId: "vitrine-cliente-whatsapp" },
         },
       ],
     },
