@@ -58,7 +58,11 @@ export {
 } from "./tenants"
 export type { CreateGlobalUserInput, GlobalUser, GlobalUserDetail, GlobalUserLink, GlobalUserLinkChanges, UpdateGlobalUserInput } from "./global-users-client"
 export { WhatsappChannelsClient, createWhatsappChannelsClient } from "./whatsapp-client"
-export { VitrinePublicaClient, createVitrinePublicaClient } from "./vitrine-publica-client"
+export {
+  VitrinePublicaClient,
+  createVitrinePublicaClient,
+  buscarIdentidadeAgentePublica,
+} from "./vitrine-publica-client"
 export type { VitrinePedidoCriacaoInput } from "./vitrine-publica-client"
 export { PlanosProdutoAdminClient, createPlanosProdutoAdminClient } from "./planos-produto-admin-client"
 export {
