@@ -20,9 +20,19 @@ const PROMPT_HELPDESK_ESPERADO = "criar_tarefa {\"titulo\":"
 function makeService(options: {
   historico?: Array<{ id: string; role: string; text: string }>
   cursor?: string | null
+  /** Estado do histórico além de `historico`: cobre "indisponivel" (falha de rede/status). */
+  estadoHistorico?: "vazio" | "com_mensagens" | "indisponivel"
+  /** Confirmação de recem-criação real (POST /api/sessions ok, sessão não existia). */
+  novaConfirmada?: boolean
   insercoes?: Array<{ sessaoId: number; role: string; text: string }>
   publicarHelpDesk?: Array<Record<string, unknown>>
-  reconcilerConfig?: { intervalMs: number; tetoMs: number }
+  reconcilerConfig?: { intervalMs: number; tetoMs: number; extendedIntervalMs?: number; tetoAbsolutoMs?: number }
+  /**
+   * Controla bridge.sessaoEmProcessamento no modo estendido do reconciler.
+   * Default explícito: FALSE (não-rodando) — ao esgotar o teto-base o
+   * reconciler para como antes; os testes de corridas longas ligam explicitamente.
+   */
+  emProcessamento?: boolean
   /** Última pergunta do usuário no core (âncora do detector de intenção — subtarefa 3). */
   ultimaPerguntaCore?: string
 }) {
@@ -91,11 +101,14 @@ function makeService(options: {
 
   const bridge = {
     isConfigured: vi.fn(() => true),
-    resolveSession: vi.fn(async () => ({ sessionKey: "agent:agente:2_1", existing: false })),
+    resolveSession: vi.fn(async () => ({ sessionKey: "agent:agente:2_1", existing: false, novaConfirmada: options.novaConfirmada ?? false })),
     resolverPromptAtendimento: vi.fn(async () => HELPDESK_AGENT_INSTRUCTIONS),
-    temMensagensDeUsuario: vi.fn(async () =>
-      (options.historico ?? []).some((m) => m.role === "user" && m.text.trim().length > 0),
-    ),
+    estadoHistoricoConsole: vi.fn(async () => {
+      if (options.estadoHistorico) return options.estadoHistorico
+      const h = options.historico ?? []
+      const temUsuario = h.some((m) => m.role === "user" && m.text.trim().length > 0)
+      return temUsuario ? "com_mensagens" as const : "vazio" as const
+    }),
     prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean) => {
       const l = (instrucoes ?? "").trim()
       if (!primeira || !l) return texto
@@ -106,7 +119,9 @@ function makeService(options: {
       correlacionarRespostaNoHistorico(options.historico ?? [], cursor, pergunta),
     ),
     getHistory: vi.fn(async () => options.historico ?? []),
-    sessaoEmProcessamento: vi.fn(async () => true),
+    // Default NÃO-rodando: comportamento atual (para no teto-base) preservado
+    // para os specs existentes; testes de corridas longas ligam via `emProcessamento`.
+    sessaoEmProcessamento: vi.fn(async () => options.emProcessamento ?? false),
   }
 
   const realtime = {
@@ -328,13 +343,16 @@ describe("HelpDeskService — reconciler server-side", () => {
     expect(serviceInterno.reconcilersAtivos.has(1)).toBe(true)
   })
 
-  it("para após o teto (tetoMs) sem resposta", async () => {
+  it("para após o teto (tetoMs) sem resposta quando o console NÃO está rodando", async () => {
     vi.useFakeTimers()
     const historico = [{ id: "10", role: "user", text: "pergunta" }]
     const { bridge, service } = makeService({
       historico,
       cursor: null,
       reconcilerConfig: { intervalMs: 100, tetoMs: 500 },
+      // EXPLÍCITO: console não-rodando no teto-base → sem modo estendido;
+      // o reconciler para no teto-base por contagem (comportamento pré-R4).
+      emProcessamento: false,
     })
     const obterRespostaPorCursor = (bridge as unknown as { obterRespostaPorCursor: ReturnType<typeof vi.fn> }).obterRespostaPorCursor
     obterRespostaPorCursor.mockResolvedValue(undefined)
@@ -353,6 +371,9 @@ describe("HelpDeskService — reconciler server-side", () => {
     // O reconciler deve ter atingido o teto e removido a sessão do set
     const svcInterno = service as unknown as { reconcilersAtivos: Set<number> }
     expect(svcInterno.reconcilersAtivos.has(1)).toBe(false)
+    // Decisão de NÃO-estensão consultou o estado real do console no teto-base.
+    const sessaoEmProc = (bridge as unknown as { sessaoEmProcessamento: ReturnType<typeof vi.fn> }).sessaoEmProcessamento
+    expect(sessaoEmProc).toHaveBeenCalledWith("agent:agente:2_1")
   }, 10000)
 })
 

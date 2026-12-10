@@ -76,6 +76,15 @@ export interface ConsoleMessage {
 }
 
 /**
+ * Estado ternário do histórico do console para a decisão de prefixo do
+ * atendimento. `indisponivel` existe porque `getHistory` retorna `[]` também
+ * em falha de rede/status != 200 — confundir "histórico indisponível" com
+ * "console vazio" reinjetaria instruções duplicadas (incidente 2026-12-10:
+ * sessão do console rotacionada sem reinjeção do prefixo de atendimento).
+ */
+export type EstadoHistoricoConsole = "vazio" | "com_mensagens" | "indisponivel"
+
+/**
  * Correlação POSICIONAL da resposta do agente no histórico do console.
  *
  * Os ids de mensagem do OpenClaw são `randomUUID().slice(0, 8)` — hex
@@ -247,7 +256,7 @@ export class HelpDeskBridgeService {
     usuarioId: number
     projetoId: number
     model?: string
-  }): Promise<{ sessionKey: string; existing: boolean }> {
+  }): Promise<{ sessionKey: string; existing: boolean; novaConfirmada: boolean }> {
     const chatKey = `${input.projetoId}_${input.usuarioId}`
     const key = `agent:${input.agenteId}:${chatKey}`
 
@@ -271,13 +280,17 @@ export class HelpDeskBridgeService {
         return {
           sessionKey: data.key ?? key,
           existing: sessionExisting,
+          // Confirmação real de criação: o POST /api/sessions respondeu ok
+          // (ou descreveu) e a sessão não existia antes. `existing:false` nos
+          // fallbacks abaixo NÃO é confirmação — podem ser falhas de rede.
+          novaConfirmada: !sessionExisting,
         }
       }
       this.logger.warn(`resolveSession fallback: status=${res.status}`)
-      return { sessionKey: key, existing: false }
+      return { sessionKey: key, existing: false, novaConfirmada: false }
     } catch (err) {
       this.logger.warn(`resolveSession failed: ${err}`)
-      return { sessionKey: key, existing: false }
+      return { sessionKey: key, existing: false, novaConfirmada: false }
     }
   }
 
@@ -452,8 +465,39 @@ export class HelpDeskBridgeService {
    * cursor persistido está vazio.
    */
   async temMensagensDeUsuario(sessionKey: string): Promise<boolean> {
-    const history = await this.getHistory({ sessionKey, limit: 100 })
-    return history.some((m) => m.role === "user" && m.text.trim().length > 0)
+    const estado = await this.estadoHistoricoConsole(sessionKey)
+    return estado === "com_mensagens"
+  }
+
+  /**
+   * Estado ternário do histórico do console: `com_mensagens` quando há
+   * mensagem de usuário real (histórico obtido com sucesso), `vazio` quando o
+   * histórico foi obtido com sucesso mas não contém usuário, e `indisponivel`
+   * quando o histórico NÃO pôde ser obtido (falha de rede/status != 200) —
+   * esses dois últimos casos não podem ser confundidos entre si.
+   */
+  async estadoHistoricoConsole(sessionKey: string): Promise<EstadoHistoricoConsole> {
+    try {
+      const query = new URLSearchParams({ sessionKey, limit: "100" })
+      const res = await bffFetch(this.baseUrl, this.token, `/api/chat/history?${query.toString()}`, {
+        method: "GET",
+      })
+      if (!res.ok) {
+        this.logger.warn(`estadoHistoricoConsole: status=${res.status}`)
+        return "indisponivel"
+      }
+      const data = await res.json()
+      const arr = Array.isArray(data) ? data : ((data as Record<string, unknown>).messages ?? []) as Array<Record<string, unknown>>
+      const temUsuario = arr.some((m) => {
+        const role = typeof m.role === "string" ? m.role : ""
+        const text = typeof m.content === "string" ? m.content : typeof m.text === "string" ? m.text : ""
+        return role === "user" && text.trim().length > 0
+      })
+      return temUsuario ? "com_mensagens" : "vazio"
+    } catch (err) {
+      this.logger.warn(`estadoHistoricoConsole: ${err}`)
+      return "indisponivel"
+    }
   }
 
   /** Aborta uma sessão ativa no BFF. */
