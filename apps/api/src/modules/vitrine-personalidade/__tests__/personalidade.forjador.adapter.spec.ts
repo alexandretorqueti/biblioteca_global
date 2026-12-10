@@ -262,6 +262,45 @@ describe("PersonalidadeForjadorAdapter — sucesso via Forjador (sem HTTP)", () 
       name: "PersonalidadeContratoError",
     })
   })
+
+  it("template OpenClaw sem rótulo Missão: descricaoNegocio do request vira o fallback (c)", async () => {
+    // Regressão fix-parser-identity-missao-1 (E2E pedido 208): o forjador
+    // devolve IDENTITY.md no template padrão do OpenClaw (bullets, sem
+    // "Missão", sem seção Projeto) — a descricao_negocio do request
+    // validado deve resolver a missão via adapter, sem re-forjar.
+    const identityOpenClaw = [
+      "# IDENTITY.md - Who Am I?",
+      "",
+      "- Name: Amigo Fiel",
+      "- Creature: recepcionista digital de pet shop",
+      "- Vibe: caloroso, objetivo",
+      "- Emoji: 🐶",
+    ].join("\n")
+    const forjador = new ForjadorStub({ ...RESPOSTA_FORJADOR, identity: identityOpenClaw })
+    const adapter = new PersonalidadeForjadorAdapter(forjador as unknown as ForjadorService, criarEnv())
+    const bruto = await adapter.enviar(params())
+    const payload = parsePersonalidadeResponseV1(bruto)
+    expect(payload.identidade.nome).toBe("Amigo Fiel")
+    expect(payload.identidade.papel).toBe("recepcionista digital de pet shop")
+    expect(payload.identidade.missao).toBe(REQUEST_BASE.descricaoNegocio)
+    expect(payload.identidade.tracos).toEqual(["caloroso", "objetivo"])
+  })
+
+  it("com '**Objetivo do projeto:**' no documento, o fallback do request NÃO sobrepõe (ordem dos fallbacks)", async () => {
+    const identityOpenClaw = [
+      "- Name: Amigo Fiel",
+      "- Creature: recepcionista",
+      "",
+      "## Projeto",
+      "",
+      "**Objetivo do projeto:** informar e agendar pelo WhatsApp.",
+    ].join("\n")
+    const forjador = new ForjadorStub({ ...RESPOSTA_FORJADOR, identity: identityOpenClaw })
+    const adapter = new PersonalidadeForjadorAdapter(forjador as unknown as ForjadorService, criarEnv())
+    const bruto = await adapter.enviar(params())
+    const payload = parsePersonalidadeResponseV1(bruto)
+    expect(payload.identidade.missao).toBe("informar e agendar pelo WhatsApp.")
+  })
 })
 
 // ── Timeout por Promise.race sem timer órfão ───────────────────────────────

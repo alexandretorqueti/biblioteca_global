@@ -127,6 +127,11 @@ services:
       # (senão retorna invalid_auto_return) — em produção VITRINE_WEB_BASE_URL
       # deve ser https://dominio-publico (ver .env.example).
       VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # notification_url do checkout MP (tarefa 1242 — webhook de pagamento
+      # da vitrine). Vazio = não envia (comportamento antigo); quando
+      # definida, deve ser https:// público da rota /api/vitrine/pagamentos/webhook
+      # (ver .env.example).
+      VITRINE_PSP_NOTIFICATION_URL: ${VITRINE_PSP_NOTIFICATION_URL:-}
       # Documentos do formulário público da vitrine-ia (mesmo padrão VENDAS_*;
       # sem mount o diretório é efêmero e os arquivos somem no redeploy).
       VITRINE_DOCUMENTOS_DIR: ${VITRINE_DOCUMENTOS_DIR:-/data/vitrine-documentos}
@@ -138,8 +143,10 @@ services:
       VITRINE_ISA_VENDAS_AGENT_ID: ${VITRINE_ISA_VENDAS_AGENT_ID:-}
       # Gerador de personalidades (D3): transporte padrão é o Forjador
       # interno; agente/timeout/tenant vêm de config (defaults no código).
+      # Timeout: forja real no console leva ~5 min — não baixar de 300000
+      # (docs/VITRINE-PERSONALIDADE-TIMEOUT.md).
       VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicao-personalidade-agentes}
-      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-120000}
+      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-300000}
       VITRINE_PERSONALIDADE_TENANT_SLUG: ${VITRINE_PERSONALIDADE_TENANT_SLUG:-vitrine-ia-loja-de-atendentes-virtuais}
       # Ingest de conhecimento + worker de provisionamento (vitrine-ia).
       # WORKSPACE_ROOT e INGEST_MAX_CARACTERES são required() no código.
