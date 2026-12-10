@@ -47,6 +47,10 @@ interface Opcoes {
   sendResult?: { ok: boolean; runId?: string; responseText?: string; processing?: boolean; retryable?: boolean }
   /** Mock customizado de gerenteAgentes.criarTarefa. */
   criadorTarefa?: ReturnType<typeof vi.fn>
+  /** Veredito do classificador de intenção (subtarefa 2 — tarefa 1258).
+   * Default `nao` — specs desta file testam o fluxo SEM veredito de LLM
+   * (o caminho conservador `indisponivel` tem spec própria: helpdesk-classificador-intencao.spec.ts). */
+  vereditoClassificador?: "sim" | "nao" | "indisponivel"
 }
 
 const PERGUNTA_ALTERACAO = "Adicione a exportação em PDF ao relatório semanal. É urgente para a reunião de sexta!"
@@ -173,6 +177,8 @@ function makeService(options: Opcoes = {}) {
     undefined as never,
     undefined as never,
     undefined as never,
+    undefined as never,
+    async () => options.vereditoClassificador ?? "nao",
   )
 
   const persistir = () =>

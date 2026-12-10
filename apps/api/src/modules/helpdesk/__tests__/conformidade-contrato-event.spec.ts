@@ -28,6 +28,10 @@ interface Opcoes {
   jaPersistida?: boolean
   /** publicarHelpDesk lança quando chamado com o evento de conformidade. */
   falhaPublishConformidade?: boolean
+  /** Veredito do classificador de intenção (subtarefa 2 — tarefa 1258).
+   * Default `nao` — specs desta file testam o evento de conformidade do
+   * contrato, não o veredito de LLM. */
+  vereditoClassificador?: "sim" | "nao" | "indisponivel"
 }
 
 function makeService(options: Opcoes = {}) {
@@ -109,6 +113,8 @@ function makeService(options: Opcoes = {}) {
     undefined as never,
     undefined as never,
     undefined as never,
+    undefined as never,
+    async () => options.vereditoClassificador ?? "nao",
   )
 
   return { service, insercoes, publicarHelpDesk, gerenteAgentes }
@@ -180,16 +186,22 @@ describe("HelpDeskService — evento helpdesk.conformidade_contrato (subtarefa 2
     expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("contrato_ausente_intencao_alteracao")
   })
 
-  it("sem token + consulta pura (contrapositivo do detector) → NENHUM evento de conformidade", async () => {
+  it("sem token + consulta pura (contrapositivo do detector) + veredito NAO → UM evento caso=classifier_nao", async () => {
     const { service, publicarHelpDesk } = makeService({
       resposta: "Basta abrir a tela Clientes e usar a busca.",
       pergunta: PERGUNTA_CONSULTA,
+      vereditoClassificador: "nao",
     })
 
     const resultado = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
 
     expect(resultado.ok).toBe(true)
-    expect(eventosConformidade(publicarHelpDesk)).toHaveLength(0)
+    // R4 (tarefa 1258): o veredito NAO do classificador gera evento próprio
+    // `classifier_nao` — a métrica passa a medir TODOS os desfechos do
+    // vereditor, não só os que disparam ação.
+    const eventos = eventosConformidade(publicarHelpDesk)
+    expect(eventos).toHaveLength(1)
+    expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("classifier_nao")
   })
 
   it("resposta já persistida (guarda de idempotência) → nenhum evento duplicado", async () => {

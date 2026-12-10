@@ -124,12 +124,23 @@ export type HelpDeskTarefaDraftFalhouEvent = z.infer<typeof helpDeskTarefaDraftF
  * task helpdesk-contrato-garantias): contrato emitido e recuperado pelo
  * parser; token presente mas JSON irrecuperável; e ausência de token em
  * resposta a uma solicitação clara de alteração (detector
- * `ehSolicitacaoAlteracao`, helpdesk-intencao-alteracao.ts).
+ * `ehSolicitacaoAlteracao`, helpdesk-intencao-alteracao.ts). Os três casos
+ * `classifier_*` (tarefa helpdesk-classifier-intencao-llm-1, subtarefa 2)
+ * medem o terceiro julgador — o classificador LLM pequeno/stateless
+ * (`classificarIntencaoAlteracaoLlm`, helpdesk-classificador-intencao.ts):
+ * `classifier_sim` = veredito SIM no caso que o regex NÃO capturou (o gate
+ * «regex OU classifier» disparou), `classifier_nao` = veredito NAO (nenhuma
+ * ação), `classifier_indisponivel` = classifier fora do ar/configurado
+ * (caminho conservador: draft criado como suspeito; falso-positivo é
+ * apagável, falso-negativo — perder solicitação — não é).
  */
 export const CASOS_CONFORMIDADE_CONTRATO = [
   "contrato_valido",
   "contrato_tenant_rejeitado",
   "contrato_ausente_intencao_alteracao",
+  "classifier_sim",
+  "classifier_nao",
+  "classifier_indisponivel",
 ] as const
 export type CasoConformidadeContrato = (typeof CASOS_CONFORMIDADE_CONTRATO)[number]
 
