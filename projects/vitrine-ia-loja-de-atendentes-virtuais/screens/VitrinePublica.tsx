@@ -307,6 +307,20 @@ export default function VitrinePublica(): ReactNode {
 
   return (
     <Box component="main" sx={{ pb: 8 }}>
+      {/* 0 — Faixa de marca: logo da Global Tecnologia acima do hero (subtarefa 3). */}
+      <Box data-testid="marca-topo" sx={{ bgcolor: "background.paper", py: 1.75 }}>
+        <Container maxWidth="lg">
+          <Stack direction="row" alignItems="center">
+            <Box
+              component="img"
+              src="/logo-global-tecnologia.svg"
+              alt="Global Tecnologia"
+              sx={{ height: { xs: 32, md: 44 }, width: "auto", display: "block" }}
+            />
+          </Stack>
+        </Container>
+      </Box>
+
       {/* 1 — Hero */}
       {heroTitulos.length > 0 && (
         <Box
@@ -639,6 +653,32 @@ export default function VitrinePublica(): ReactNode {
           </Container>
         </Box>
       )}
+
+      {/* Rodapé de marca (subtarefa 3): logo reduzida + nome da empresa ao final da página. */}
+      <Box
+        component="footer"
+        data-testid="rodape-marca"
+        sx={{ borderTop: 1, borderColor: "divider", py: 3, mt: 2 }}
+      >
+        <Container maxWidth="lg">
+          <Stack
+            direction={{ xs: "column", sm: "row" }}
+            spacing={1.5}
+            alignItems="center"
+            justifyContent="center"
+          >
+            <Box
+              component="img"
+              src="/logo-global-tecnologia.svg"
+              alt="Global Tecnologia"
+              sx={{ height: 24, width: "auto", display: "block" }}
+            />
+            <Typography variant="body2" color="text.secondary">
+              © Global Tecnologia — Consultoria e Outsourcing em TI
+            </Typography>
+          </Stack>
+        </Container>
+      </Box>
 
       {/* Ponte ISA (fase 2): widget só existe com agente publicado — gate de fase. */}
       <WidgetIsaVendas agenteId={conteudo.isaVendasAgenteId} />
