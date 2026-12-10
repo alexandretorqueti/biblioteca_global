@@ -6,6 +6,8 @@ import type {
   LoginRequest,
   LoginResponse,
   MeResponse,
+  PerfilAtualizacaoRequest,
+  PerfilProprioResponse,
   ProvisionProjectRequest,
   ProvisionProjectResponse,
   RefreshResponse,
@@ -100,5 +102,29 @@ export class AuthClient {
 
   me(): Promise<MeResponse> {
     return this.http.request<MeResponse>("GET", "/auth/me", { auth: "access" })
+  }
+
+  /**
+   * Self-service «Meus Dados» — leitura do próprio perfil (GET /auth/perfil).
+   * O destinatário é o `sub` do token; `cpf` vem mascarado e é somente
+   * leitura (tarefa "Ambiente Administrativo do Cliente", subtarefa 2 no back).
+   */
+  getPerfil(): Promise<PerfilProprioResponse> {
+    return this.http.request<PerfilProprioResponse>("GET", "/auth/perfil", {
+      auth: "access",
+    })
+  }
+
+  /**
+   * Self-service «Meus Dados» — edição limitada a nome/telefone/e-mail
+   * (PATCH /auth/perfil). O DTO do backend é strict: campos fora destes
+   * (cpf, senha, perfil, id) retornam 400 — a tipagem aqui já barra o envio
+   * no cliente.
+   */
+  updatePerfil(req: PerfilAtualizacaoRequest): Promise<PerfilProprioResponse> {
+    return this.http.request<PerfilProprioResponse>("PATCH", "/auth/perfil", {
+      body: req,
+      auth: "access",
+    })
   }
 }

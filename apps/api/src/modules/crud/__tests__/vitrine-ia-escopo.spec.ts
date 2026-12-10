@@ -24,7 +24,7 @@
  */
 import { describe, expect, it } from "vitest"
 import { getTableName } from "drizzle-orm"
-import { BadRequestException, ForbiddenException, type ExecutionContext } from "@nestjs/common"
+import { BadRequestException, ForbiddenException, NotFoundException, type ExecutionContext } from "@nestjs/common"
 import { Reflector } from "@nestjs/core"
 import type { ConfigService } from "@nestjs/config"
 import { coletarTabelas } from "@biblioteca-global/schema-tools"
@@ -67,6 +67,31 @@ const RECURSOS = [
   "configuracoes_whatsapp",
 ] as const
 
+/** Achata uma condição SQL em texto cru (padrão StringChunk do drizzle:
+ * literais chegam como `value: string[]`; `queryChunks` para SQL aninhado) —
+ * inspeção de conteúdo no padrão dos specs de vitrine-cliente, sem driver. */
+function textoCondicao(cond: unknown): string {
+  const partes: string[] = []
+  const caminhar = (node: unknown): void => {
+    if (typeof node === "string") {
+      if (node.trim()) partes.push(node.trim())
+      return
+    }
+    if (Array.isArray(node)) {
+      node.forEach(caminhar)
+      return
+    }
+    if (node && typeof node === "object") {
+      const bruto = node as { queryChunks?: unknown; value?: unknown }
+      if (Array.isArray(bruto.queryChunks)) bruto.queryChunks.forEach(caminhar)
+      else if (Array.isArray(bruto.value)) bruto.value.forEach(caminhar)
+      else if (typeof bruto.value === "string") partes.push(bruto.value)
+    }
+  }
+  caminhar(cond)
+  return partes.join(" ")
+}
+
 function linhaBase(resource: string): Record<string, unknown> {
   const comum: Record<string, unknown> = { id: 1 }
   switch (resource) {
@@ -108,12 +133,53 @@ describe("VitrineIaEscopo — registro e contexto", () => {
     })
   })
 
+  // Subtarefa 6 ("Ambiente Administrativo do Cliente"): o perfil REAL da
+  // sessão (ProjetoResumo.perfil, resolvido do token pelo ProjectScopeGuard e
+  // repassado pelo CrudService) passa a chegar à extensão.
+  it("contextoDaSessao expõe o perfil real da sessão (parâmetro aditivo)", () => {
+    for (const perfil of ["admin", "gerente", "operador", "visualizador"] as const) {
+      expect(extensao.contextoDaSessao(undefined, perfil)).toEqual({
+        organizacaoId: 0,
+        colaboradorId: 0,
+        perfil,
+      })
+    }
+    // Chamada legada (sem o parâmetro) mantém o valor neutro — não ativa regras.
+    expect(extensao.contextoDaSessao(undefined).perfil).toBe("sessao")
+    expect(extensao.contextoDaSessao(undefined, undefined).perfil).toBe("sessao")
+  })
+
   it("sem restrição row-level (projeto single-tenant) e sem bloqueio de operação", () => {
     for (const resource of RECURSOS) {
       expect(extensao.condicaoLeitura(resource, tabelas[resource]!, ctx)).toBeUndefined()
       expect(extensao.operacaoBloqueada(resource, "create")).toBeUndefined()
       expect(extensao.operacaoBloqueada(resource, "update")).toBeUndefined()
       expect(extensao.operacaoBloqueada(resource, "delete")).toBeUndefined()
+    }
+  })
+
+  // ANTES da subtarefa 6: `condicaoLeitura` era incondicionalmente
+  // `undefined` — qualquer usuário com perfil visualizador lia, pela API
+  // genérica, pedidos/documentos/integrações de TODOS os clientes (vazamento
+  // de leitura cruzada). DEPOIS: condição falsa para todo resource que não
+  // seja de uso do cliente pela via genérica (nenhum — as telas do cliente
+  // falam só com `/vitrine/cliente/*`).
+  it("visualizador: condição FALSA em todo resource da API genérica (vazamento emendado)", () => {
+    const ctxCliente: ContextoEscopoCrud = { ...ctx, perfil: "visualizador" }
+    const recursos = Object.keys(tabelas)
+    expect(recursos.length).toBeGreaterThanOrEqual(RECURSOS.length)
+    for (const resource of recursos) {
+      const cond = extensao.condicaoLeitura(resource, tabelas[resource]!, ctxCliente)
+      expect(cond, resource).toBeDefined()
+      expect(textoCondicao(cond), resource).toContain("1 = 0")
+    }
+  })
+
+  it("visualizador não tem condição falsa sobre perfis administrativos (sem regressão)", () => {
+    for (const perfil of ["sessao", "admin", "gerente", "operador"]) {
+      for (const resource of Object.keys(tabelas)) {
+        expect(extensao.condicaoLeitura(resource, tabelas[resource]!, { ...ctx, perfil })).toBeUndefined()
+      }
     }
   })
 
@@ -128,12 +194,15 @@ describe("VitrineIaEscopo — registro e contexto", () => {
 })
 
 describe("VitrineIaEscopo — campos de fluxo nunca graváveis (prepararCorpo)", () => {
-  it("mapa cobre exatamente as 4 tabelas de fluxo do ESPEC-CRUD", () => {
+  it("mapa cobre exatamente as 5 tabelas de fluxo do ESPEC-CRUD", () => {
     expect(Object.keys(CAMPOS_DE_FLUXO_POR_TABELA).sort()).toEqual(
-      ["agentes_provisionados", "configuracoes_whatsapp", "documentos", "pedidos"].sort(),
+      ["agentes_provisionados", "configuracoes_whatsapp", "documentos", "pedidos", "treinamentos_cliente"].sort(),
     )
+    expect(CAMPOS_DE_FLUXO_POR_TABELA.treinamentos_cliente).toEqual([
+      "caminho_armazenamento", "status_sync",
+    ])
     expect(CAMPOS_DE_FLUXO_POR_TABELA.pedidos).toEqual([
-      "status", "pagamento_id", "link_agente", "script_embed",
+      "status", "pagamento_id", "link_agente", "script_embed", "usuario_id",
     ])
     expect(CAMPOS_DE_FLUXO_POR_TABELA.documentos).toEqual([
       "caminho_armazenamento", "texto_extraido",
@@ -362,10 +431,14 @@ function montarHarness(linhasPorTabela?: Partial<Record<string, Array<Record<str
   const db = {
     select: () => ({
       from: (tabela: MySqlTable) => ({
-        where: () => {
+        where: (cond?: unknown) => {
           const nome = Object.keys(tabelas).find((k) => tabelas[k] === tabela) ?? "?"
           selectAtual = nome
-          return cadeia(linhasPorTabela?.[nome] ?? [{ id: 1, quantidade: 1 }])
+          // O db fake honra a condição: uma condição FALSA ("1 = 0") devolve
+          // zero linhas como o MySQL faria — é assim que a barreira do
+          // visualizador é provada na via genérica (subtarefa 6).
+          const falsa = cond !== undefined && textoCondicao(cond).includes("1 = 0")
+          return cadeia(falsa ? [] : (linhasPorTabela?.[nome] ?? [{ id: 1, quantidade: 1 }]))
         },
       }),
     }),
@@ -581,16 +654,47 @@ describe("CrudService + VitrineIaEscopo — RBAC nativo (visualizador só lê)",
     ).rejects.toThrow(/Perfil insuficiente/)
   })
 
-  it("visualizador LÊ normalmente (listar/detalhar respondem com a barreira de credenciais)", async () => {
-    const { service } = serviceHarness({ integracoes_externas: [linhaBase("integracoes_externas")] })
+  it("visualizador: leitura genérica EMENDADA (subtarefa 6) — listar vazio, detalhar 404", async () => {
+    // ANTES: sem condição de escopo, o visualizador lia pela API genérica as
+    // linhas de QUALQUER cliente (este teste afirmava «LÊ normalmente»).
+    // DEPOIS: condicaoLeitura falsa → listar responde página vazia e detalhar
+    // responde 404 (registro invisível), inclusive integracoes_externas.
+    const { service } = serviceHarness({
+      integracoes_externas: [linhaBase("integracoes_externas")],
+      pedidos: [linhaBase("pedidos")],
+      documentos: [linhaBase("documentos")],
+    })
     const pagina = await service.listar(projetoVitrine("visualizador"), "integracoes_externas", {
       page: 1,
       pageSize: 10,
       filters: {},
     })
-    expect(pagina.items[0]).not.toHaveProperty("credenciaisCifradas")
-    const linha = await service.detalhar(projetoVitrine("visualizador"), "integracoes_externas", 1)
-    expect(linha).toHaveProperty("nome", "API CRM")
+    expect(pagina.items).toEqual([])
+    await expect(
+      service.detalhar(projetoVitrine("visualizador"), "integracoes_externas", 1),
+    ).rejects.toThrow(NotFoundException)
+    await expect(
+      service.listar(projetoVitrine("visualizador"), "pedidos", { page: 1, pageSize: 10, filters: {} }),
+    ).resolves.toMatchObject({ items: [], total: 0 })
+    await expect(
+      service.detalhar(projetoVitrine("visualizador"), "documentos", 1),
+    ).rejects.toThrow(NotFoundException)
+  })
+
+  it("perfis administrativos LÊM normalmente (baseline preservado pela emenda)", async () => {
+    const { service } = serviceHarness({ integracoes_externas: [linhaBase("integracoes_externas")] })
+    for (const perfil of ["admin", "gerente", "operador"] as const) {
+      const pagina = await service.listar(projetoVitrine(perfil), "integracoes_externas", {
+        page: 1,
+        pageSize: 10,
+        filters: {},
+      })
+      expect(pagina.items).toHaveLength(1)
+      // A barreira de credenciais (write-only) continua valendo para eles.
+      expect(pagina.items[0]).not.toHaveProperty("credenciaisCifradas")
+      const linha = await service.detalhar(projetoVitrine(perfil), "integracoes_externas", 1)
+      expect(linha).toHaveProperty("nome", "API CRM")
+    }
   })
 
   it("operador/gerente/admin podem criar (regra padrão da plataforma preservada)", async () => {

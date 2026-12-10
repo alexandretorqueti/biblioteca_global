@@ -44,7 +44,10 @@ const configBase: GeradorSistemaConfig = {
   app: { name: "Vitrine IA — loja de atendentes virtuais", logo: "grid" },
   groups: [
     // ========================================================================
-    // VITRINE — conteúdo público parametrizável
+    // VITRINE — conteúdo público parametrizável. Todas as rotas deste grupo
+    // (e dos grupos Vendas/Agentes) são administrativas: roleFilter
+    // admin/gerente/operador — o visualizador (cliente da vitrine) vê apenas
+    // o grupo Cliente (subtarefa 6, "Ambiente Administrativo do Cliente").
     // ========================================================================
     {
       id: "vitrine",
@@ -55,6 +58,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Planos",
           path: "planos",
           icon: "grid",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "planos",
@@ -99,6 +103,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Preços (interno)",
           path: "planos-produto",
           icon: "settings",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: { kind: "custom", componentId: "vitrine-planos-produto-admin" },
         },
         {
@@ -106,6 +111,7 @@ const configBase: GeradorSistemaConfig = {
           label: "FAQ",
           path: "itens_faq",
           icon: "description",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "itens_faq",
@@ -129,6 +135,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Métricas",
           path: "metricas_destaque",
           icon: "dashboard",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "metricas_destaque",
@@ -152,6 +159,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Segmentos",
           path: "segmentos",
           icon: "groups",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "segmentos",
@@ -183,6 +191,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Textos",
           path: "textos_vitrine",
           icon: "documentacao",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "textos_vitrine",
@@ -235,6 +244,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Pedidos",
           path: "pedidos",
           icon: "viewlist",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "pedidos",
@@ -437,6 +447,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Agentes Provisionados",
           path: "agentes_provisionados",
           icon: "people",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "agentes_provisionados",
@@ -594,6 +605,7 @@ const configBase: GeradorSistemaConfig = {
           label: "Integrações",
           path: "integracoes_externas",
           icon: "settings",
+          roleFilter: ["admin", "gerente", "operador"],
           screen: {
             kind: "cadastro",
             resource: "integracoes_externas",
@@ -664,6 +676,34 @@ const configBase: GeradorSistemaConfig = {
               newLabel: "Nova integração",
             },
           },
+        },
+      ],
+    },
+    // ========================================================================
+    // CLIENTE — self-service do cliente da vitrine (tarefa "Ambiente
+    // Administrativo do Cliente"). Rotas com roleFilter: só o perfil do
+    // cliente vinculado à compra vê este grupo — «Meus Dados» (subtarefa 3)
+    // e «Treinamento» (subtarefa 5), única surface visível deste grupo.
+    // ========================================================================
+    {
+      id: "cliente",
+      label: "Cliente",
+      items: [
+        {
+          id: "meus-dados",
+          label: "Meus Dados",
+          path: "meus-dados",
+          icon: "people",
+          roleFilter: ["visualizador"],
+          screen: { kind: "custom", componentId: "vitrine-cliente-meus-dados" },
+        },
+        {
+          id: "treinamento",
+          label: "Treinamento",
+          path: "treinamento",
+          icon: "description",
+          roleFilter: ["visualizador"],
+          screen: { kind: "custom", componentId: "vitrine-cliente-treinamento" },
         },
       ],
     },

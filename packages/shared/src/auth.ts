@@ -93,6 +93,38 @@ export const setPasswordRequestSchema = z
 
 export type SetPasswordRequest = z.infer<typeof setPasswordRequestSchema>
 
+// ── Self-service «Meus Dados» (GET/PATCH /auth/perfil) ─────────────────
+
+/**
+ * PATCH /auth/perfil — edição do próprio perfil pelo usuário autenticado.
+ * Único editável: nome, telefone, e-mail. Senha, cpf, ativo, perfil e id
+ * NÃO existem no DTO (strict): alteração deles por esta rota é impossível
+ * estruturalmente, e o destinatário vem sempre do `sub` do token.
+ */
+export const perfilAtualizacaoRequestSchema = z
+  .object({
+    nome: z.string().trim().min(1).max(150).optional(),
+    telefone: z.string().trim().min(1).max(30).optional(),
+    email: z.string().trim().email().max(255).optional(),
+  })
+  .strict()
+
+export type PerfilAtualizacaoRequest = z.infer<typeof perfilAtualizacaoRequestSchema>
+
+/**
+ * Resposta do GET/PATCH /auth/perfil — dados próprios do usuário.
+ * `cpf` é somente leitura e sempre mascarado (nunca em claro, §D4/LGPD);
+ * `createdAt` informational.
+ */
+export interface PerfilProprioResponse {
+  nome: string
+  username: string | null
+  email: string | null
+  telefone: string | null
+  cpf: string | null
+  createdAt: Date
+}
+
 /** Resposta sempre igual do request-code — não revela se a conta existe (D4). */
 export interface RequestCodeResponse {
   ok: true

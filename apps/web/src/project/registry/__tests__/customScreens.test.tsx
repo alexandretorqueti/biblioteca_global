@@ -103,6 +103,8 @@ describe("registry de telas custom", () => {
       "taqui-ocorrencia-devolucao",
       "taqui-notificacoes-morador",
       "vitrine-planos-produto-admin",
+      "vitrine-cliente-meus-dados",
+      "vitrine-cliente-treinamento",
     ])
 
     for (const id of ids) {
