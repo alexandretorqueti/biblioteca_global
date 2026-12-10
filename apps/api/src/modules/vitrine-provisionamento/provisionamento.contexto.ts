@@ -121,6 +121,14 @@ export interface PedidoParaContexto {
   ciclo: "mensal" | "anual"
   /** Nome do plano (resolvido pelo worker via pedidos.plano_id → planos.nome). */
   planoNome: string
+  /**
+   * Nome do agente escolhido pelo cliente (task-p16-1254, coluna
+   * `pedidos.nome_agente`) — `null` em pedidos legados ou sem nome: nesse
+   * caso vale o nome forjado (`personalidade.identidade.nome`). Quando
+   * presente, é imposto deterministicamente em IDENTITY.md/SOUL.md, mesmo
+   * que o parser do Forjador devolva outro nome.
+   */
+  nomeAgente: string | null
 }
 
 export interface DocumentoParaContexto {
@@ -220,9 +228,13 @@ export function comporArquivosContexto(params: {
   treinamentos?: TreinamentoParaContexto[]
 }): { arquivos: ArquivoContextoComposto[]; truncados: string[] } {
   const { personalidade, pedido } = params
+  // task-p16-1254: override determinístico — o nome escolhido pelo cliente
+  // vence o nome forjado na apresentação (IDENTITY/SOUL); sem nome,
+  // comportamento idêntico ao anterior (nome forjado).
+  const nomeApresentacao = pedido.nomeAgente ?? personalidade.identidade.nome
   const brutos: Array<{ nome: AgenteContextoArquivoNome; conteudo: string }> = [
-    { nome: "IDENTITY.md", conteudo: comporIdentidade(personalidade) },
-    { nome: "SOUL.md", conteudo: comporSoul(personalidade) },
+    { nome: "IDENTITY.md", conteudo: comporIdentidade(personalidade, nomeApresentacao) },
+    { nome: "SOUL.md", conteudo: comporSoul(personalidade, nomeApresentacao) },
     { nome: "USER.md", conteudo: comporUser(pedido) },
     { nome: "AGENTS.md", conteudo: comporAgents(pedido) },
     { nome: "MEMORY.md", conteudo: comporMemory(params.documentos, pedido, params.treinamentos ?? []) },
@@ -239,11 +251,11 @@ export function comporArquivosContexto(params: {
   return { arquivos, truncados }
 }
 
-function comporIdentidade(p: PersonalidadeResponseV1): string {
+function comporIdentidade(p: PersonalidadeResponseV1, nomeApresentacao: string): string {
   const linhas = [
     "# IDENTITY — quem eu sou",
     "",
-    `- Nome: ${p.identidade.nome}`,
+    `- Nome: ${nomeApresentacao}`,
     `- Papel: ${p.identidade.papel}`,
     `- Missão: ${p.identidade.missao}`,
     `- Traços: ${p.identidade.tracos.join(", ")}`,
@@ -254,10 +266,10 @@ function comporIdentidade(p: PersonalidadeResponseV1): string {
   return linhas.join("\n")
 }
 
-function comporSoul(p: PersonalidadeResponseV1): string {
+function comporSoul(p: PersonalidadeResponseV1, nomeApresentacao: string): string {
   const regras = p.regras.map((regra, i) => `${i + 1}. **${regra.situacao}** → ${regra.acao}`).join("\n")
   const linhas = [
-    `# SOUL — como eu me comporto (${p.identidade.nome})`,
+    `# SOUL — como eu me comporto (${nomeApresentacao})`,
     "",
     "## Tom de voz",
     `- Estilo: ${p.tom.estilo}`,

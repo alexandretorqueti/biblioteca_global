@@ -739,6 +739,7 @@ describe("comporArquivosContexto — seção de treinamento", () => {
     informacoesNegocio: null,
     ciclo: "mensal",
     planoNome: "Pro",
+    nomeAgente: null,
   }
   const docs: DocumentoParaContexto[] = [
     { id: 91, nomeOriginal: "manual.pdf", tipoConteudo: "pdf", textoExtraido: "texto do manual" },

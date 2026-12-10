@@ -16,6 +16,7 @@
 import { describe, expect, it } from "vitest"
 import { ZodError } from "zod"
 import {
+  VITRINE_NOME_AGENTE_MAX,
   VITRINE_PERSONALIDADE_ARQUIVO_MAX_BYTES,
   VITRINE_PERSONALIDADE_ARQUIVOS_MAX,
   VITRINE_PERSONALIDADE_CONTRATO_VERSAO,
@@ -136,6 +137,29 @@ describe("personalidade v1 — request", () => {
         arquivos: [{ nome: "a.txt", conteudo: "conteudo valido", mime: "text/plain" }],
       }).success,
     ).toBe(false)
+  })
+
+  it("nomeAgente é opcional, com trim e teto de 60 chars (task-p16-1254)", () => {
+    // ausente — comportamento legado (chave omitida ou undefined)
+    expect(personalidadeRequestV1Schema.safeParse(REQUEST_V1_VALIDO).success).toBe(true)
+    expect(
+      personalidadeRequestV1Schema.safeParse({ ...REQUEST_V1_VALIDO, nomeAgente: undefined }).success,
+    ).toBe(true)
+    // no limite exato
+    expect(
+      personalidadeRequestV1Schema.safeParse({ ...REQUEST_V1_VALIDO, nomeAgente: "n".repeat(VITRINE_NOME_AGENTE_MAX) })
+        .success,
+    ).toBe(true)
+    // acima do limite — rejeitado
+    expect(
+      personalidadeRequestV1Schema.safeParse({
+        ...REQUEST_V1_VALIDO,
+        nomeAgente: "n".repeat(VITRINE_NOME_AGENTE_MAX + 1),
+      }).success,
+    ).toBe(false)
+    // trim aplicado no parse
+    const parseado = personalidadeRequestV1Schema.safeParse({ ...REQUEST_V1_VALIDO, nomeAgente: " Cafezinho " })
+    expect(parseado.success && parseado.data.nomeAgente).toBe("Cafezinho")
   })
 
   it("rejeita campo obrigatório ausente", () => {

@@ -76,11 +76,13 @@ import {
   type ProvisionamentoWorkerOptions,
 } from "../provisionamento.worker"
 import {
+  comporArquivosContexto,
   comporDescricaoNegocio,
   montarLinkAcesso,
   montarScriptEmbed,
   truncarPorBytesUtf8,
   truncarPorCodePoints,
+  type PedidoParaContexto,
 } from "../provisionamento.contexto"
 
 // ============================================================================
@@ -225,10 +227,13 @@ class WorkerDbFake {
     informacoesNegocio?: string | null
     planoId?: number
     ciclo?: "mensal" | "anual"
+    /** Nome escolhido pelo cliente (task-p16-1254); `null`/ausente = legado. */
+    nomeAgente?: string | null
   }): void {
     this.linhas[NOME_PEDIDOS]!.push({
       id: p.id,
       nome_negocio: p.nomeNegocio ?? `Negócio ${p.id}`,
+      nome_agente: p.nomeAgente ?? null,
       nome_contato: p.nomeContato ?? `Contato ${p.id}`,
       email: p.email ?? `contato${p.id}@exemplo.com.br`,
       telefone: p.telefone ?? "(21) 98816-1553",
@@ -1334,6 +1339,93 @@ describe("vitrinePedidoAcompanhamentoSchema — linkAgente/scriptEmbed (aditivo)
 // 8) Helpers puros de link/embed/truncamento
 // ============================================================================
 
+// ============================================================================
+// 8b) task-p16-1254 — nome escolhido pelo cliente chega aos arquivos (override
+// determinístico) e ao request do gerador, sem tocar no nome interno do agente
+// ============================================================================
+
+describe("task-p16-1254 — nome do agente escolhido pelo cliente", () => {
+  it("pedido com nomeAgente: IDENTITY/SOUL usam o nome escolhido mesmo com nome forjado divergente", async () => {
+    const f = montarWorker()
+    f.db.seedPedido({ id: 10, status: "pago", nomeNegocio: "Barbearia Navalha", nomeAgente: "Cafezinho" })
+    f.db.seedPlano(3, "Essencial")
+
+    await f.worker.processarPedido(10)
+
+    // Nome repassado ao gerador (frente (a)).
+    const entrada = f.gerarPersonalidade.mock.calls[0]![0]
+    expect(entrada.nomeAgente).toBe("Cafezinho")
+
+    // Override determinístico nos arquivos (frente (b)) — o fixture forja
+    // "Ana de Barbearia Navalha"; o nome escolhido deve vencer.
+    const arquivos = new Map(f.escreverArquivosContexto.mock.calls[0]![0].arquivos.map((a) => [a.nome, a.conteudo]))
+    expect(arquivos.get("IDENTITY.md")).toContain("- Nome: Cafezinho")
+    expect(arquivos.get("IDENTITY.md")).not.toContain("Ana de Barbearia Navalha")
+    expect(arquivos.get("SOUL.md")).toContain("# SOUL — como eu me comporto (Cafezinho)")
+
+    // Nome interno do agente provisionado permanece a chave de dedup.
+    expect(f.criarAgente).toHaveBeenCalledWith({
+      nome: "vitrine-pedido-10",
+      subcaminho: "vitrine-ia/pedido-10",
+    })
+  })
+
+  it("pedido legado sem nomeAgente: comportamento atual preservado (nome forjado)", async () => {
+    const f = montarWorker()
+    f.db.seedPedido({ id: 10, status: "pago", nomeNegocio: "Barbearia Navalha" })
+    f.db.seedPlano(3, "Essencial")
+
+    await f.worker.processarPedido(10)
+
+    const entrada = f.gerarPersonalidade.mock.calls[0]![0]
+    expect(entrada.nomeAgente ?? null).toBeNull()
+
+    const arquivos = new Map(f.escreverArquivosContexto.mock.calls[0]![0].arquivos.map((a) => [a.nome, a.conteudo]))
+    expect(arquivos.get("IDENTITY.md")).toContain("- Nome: Ana de Barbearia Navalha")
+    expect(arquivos.get("SOUL.md")).toContain("# SOUL — como eu me comporto (Ana de Barbearia Navalha)")
+  })
+
+  it("comporArquivosContexto impõe o nome escolhido sobre fixture divergente (função pura)", () => {
+    const personalidade = respostaPersonalidade("Petshop")
+    expect(personalidade.identidade.nome).toBe("Ana de Petshop")
+    const pedido: PedidoParaContexto = {
+      id: 7,
+      nomeNegocio: "Petshop Miau",
+      nomeContato: "Ana",
+      email: "ana@miau.example",
+      telefone: "1",
+      informacoesNegocio: null,
+      ciclo: "mensal",
+      planoNome: "Pro",
+      nomeAgente: "MiauZito",
+    }
+    const { arquivos } = comporArquivosContexto({ personalidade, pedido, documentos: [] })
+    const porNome = new Map(arquivos.map((a) => [a.nome, a.conteudo]))
+    expect(porNome.get("IDENTITY.md")).toContain("- Nome: MiauZito")
+    expect(porNome.get("IDENTITY.md")).not.toContain("Ana de Petshop")
+    expect(porNome.get("SOUL.md")).toContain("(MiauZito)")
+  })
+
+  it("comporArquivosContexto com nomeAgente null mantém o nome forjado (fallback puro)", () => {
+    const personalidade = respostaPersonalidade("Petshop")
+    const pedido: PedidoParaContexto = {
+      id: 7,
+      nomeNegocio: "Petshop Miau",
+      nomeContato: "Ana",
+      email: "ana@miau.example",
+      telefone: "1",
+      informacoesNegocio: null,
+      ciclo: "mensal",
+      planoNome: "Pro",
+      nomeAgente: null,
+    }
+    const { arquivos } = comporArquivosContexto({ personalidade, pedido, documentos: [] })
+    const porNome = new Map(arquivos.map((a) => [a.nome, a.conteudo]))
+    expect(porNome.get("IDENTITY.md")).toContain("- Nome: Ana de Petshop")
+    expect(porNome.get("SOUL.md")).toContain("(Ana de Petshop)")
+  })
+})
+
 describe("provisionamento.contexto — helpers", () => {
   it("montarLinkAcesso normaliza barra final e rejeita >300 chars", () => {
     expect(montarLinkAcesso("http://localhost:5174/", "ag 1")).toBe(
@@ -1366,6 +1458,7 @@ describe("provisionamento.contexto — helpers", () => {
       informacoesNegocio: null,
       ciclo: "mensal",
       planoNome: "X",
+      nomeAgente: null,
     })
     expect(Array.from(descricao).length).toBeGreaterThanOrEqual(10)
     expect(descricao).toContain("Plano: X (mensal)")

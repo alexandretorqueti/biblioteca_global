@@ -38,6 +38,12 @@ import { PERSONALIDADE_TRANSPORTE, type PersonalidadeTransporte } from "./person
 /** Dados do negócio para a geração — os campos do request v1, sem a versão. */
 export interface GerarPersonalidadeEntrada {
   nomeNegocio: string
+  /**
+   * Nome do agente escolhido pelo cliente (task-p16-1254) — opcional;
+   * quando presente, segue no request v1 e orienta o provedor a usar
+   * exatamente este nome na identidade.
+   */
+  nomeAgente?: string
   descricaoNegocio: string
   textoLivre?: string
   arquivos?: PersonalidadeArquivo[]

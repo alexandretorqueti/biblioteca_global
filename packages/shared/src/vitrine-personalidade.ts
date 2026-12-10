@@ -30,7 +30,7 @@
  * aquele módulo.
  */
 import { z, type ZodIssue } from "zod"
-import { VITRINE_TEXTO_LIVRE_MAX_CHARS } from "./vitrine-pedidos"
+import { VITRINE_NOME_AGENTE_MAX, VITRINE_TEXTO_LIVRE_MAX_CHARS } from "./vitrine-pedidos"
 
 /** Versão atual do contrato do gerador de personalidades. */
 export const VITRINE_PERSONALIDADE_CONTRATO_VERSAO = 1
@@ -102,6 +102,14 @@ export const personalidadeRequestV1Schema = z
       .trim()
       .min(1, "Informe o nome do negócio")
       .max(VITRINE_PERSONALIDADE_NOME_NEGOCIO_MAX),
+    /**
+     * Nome do agente escolhido pelo cliente (task-p16-1254) — opcional para
+     * compatibilidade com pedidos legados sem nome; mesmo teto de
+     * `pedidos.nome_agente` (`VITRINE_NOME_AGENTE_MAX`, 60). Quando presente,
+     * o provedor deve usá-lo como nome da identidade e o provisionamento o
+     * impõe deterministicamente nos arquivos de contexto.
+     */
+    nomeAgente: z.string().trim().max(VITRINE_NOME_AGENTE_MAX).optional(),
     /** Descrição do negócio — insumo principal da personalidade. */
     descricaoNegocio: z
       .string()

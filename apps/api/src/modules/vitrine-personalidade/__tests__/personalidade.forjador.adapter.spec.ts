@@ -22,6 +22,7 @@ import { describe, expect, it, vi, afterEach } from "vitest"
 import { BadRequestException, GatewayTimeoutException, InternalServerErrorException } from "@nestjs/common"
 import type { ConfigService } from "@nestjs/config"
 import {
+  FORJAR_PERSONA_DESCRICAO_MAX,
   forjarPersonaRequestSchema,
   parsePersonalidadeResponseV1,
   VITRINE_PERSONALIDADE_CONTRATO_VERSAO,
@@ -177,6 +178,38 @@ describe("PersonalidadeForjadorAdapter — montagem do ForjarPersonaRequest", ()
     const dto = forjador.ultimo!
     expect(dto.correlationId).toBe("pedido-0001")
     expect(dto.arquivos).toEqual(arquivos)
+    expect(forjarPersonaRequestSchema.safeParse(dto).success).toBe(true)
+  })
+
+  it("nomeAgente informado: instrução determinística entra no descricaoNegocio (task-p16-1254)", async () => {
+    const { adapter, forjador } = criarAdapter()
+    await adapter.enviar(params({ request: { ...REQUEST_BASE, nomeAgente: "Cafezinho" } }))
+    const dto = forjador.ultimo!
+    expect(dto.descricaoNegocio).toContain(
+      "Nome do agente escolhido pelo cliente: Cafezinho. A identidade deve usar exatamente este nome.",
+    )
+    expect(forjarPersonaRequestSchema.safeParse(dto).success).toBe(true)
+  })
+
+  it("sem nomeAgente: nenhuma instrução de nome é emitida (comportamento legado preservado)", async () => {
+    const { adapter, forjador } = criarAdapter()
+    await adapter.enviar(params())
+    expect(forjador.ultimo!.descricaoNegocio).not.toContain("Nome do agente escolhido pelo cliente")
+  })
+
+  it("instrução de nome sobrevive à truncagem: fica no prefixo, resultado ≤ MAX e ≥ MIN", async () => {
+    const descricaoLonga = "x".repeat(6000)
+    const { adapter, forjador } = criarAdapter()
+    await adapter.enviar(
+      params({ request: { ...REQUEST_BASE, nomeAgente: "Beltrano", descricaoNegocio: descricaoLonga } }),
+    )
+    const dto = forjador.ultimo!
+    const length = Array.from(dto.descricaoNegocio).length
+    expect(length).toBeLessThanOrEqual(FORJAR_PERSONA_DESCRICAO_MAX)
+    expect(length).toBeGreaterThanOrEqual(10)
+    expect(dto.descricaoNegocio).toContain(
+      "Nome do agente escolhido pelo cliente: Beltrano. A identidade deve usar exatamente este nome.",
+    )
     expect(forjarPersonaRequestSchema.safeParse(dto).success).toBe(true)
   })
 

@@ -12,10 +12,14 @@
  *
  * Fluxo de `enviar(params)`:
  * 1. Compõe `descricaoNegocio` deterministicamente a partir do request v1:
- *    `Negócio: <nomeNegocio>\n\n<descricaoNegocio>[\n\nTexto livre:\n<textoLivre>]`,
+ *    `Negócio: <nomeNegocio>` + bloco opcional `Nome do agente escolhido pelo
+ *    cliente: <nomeAgente>. A identidade deve usar exatamente este nome.` +
+ *    `<descricaoNegocio>` + bloco opcional `Texto livre:\n<textoLivre>`,
  *    sempre ≤ `FORJAR_PERSONA_DESCRICAO_MAX` (5000) — truncagem da cauda com
- *    prioridade nome+descrição, preservando ≥ `FORJAR_PERSONA_DESCRICAO_MIN`
- *    (10) chars.
+ *    prioridade nome+instrução de nome+descrição, preservando ≥
+ *    `FORJAR_PERSONA_DESCRICAO_MIN` (10) chars. A instrução de nome
+ *    (task-p16-1254) entra logo após o cabeçalho justamente para não ser
+ *    cortada pela truncagem da cauda.
  * 2. `request.arquivos` mapeado 1:1 para `forjarArquivoSchema` (limites
  *    idênticos: 10 arquivos, 256 KiB, nome 200 chars).
  * 3. `request.correlationId` repassado (chave de idempotência/retomada do
@@ -140,6 +144,14 @@ export function montarForjarPersonaRequest(
 ): ForjarPersonaRequest {
   const { request } = params
   const partes: string[] = [`Negócio: ${request.nomeNegocio}`]
+  // task-p16-1254: orientação determinística de nome — bloco fixo, antes da
+  // descrição, para sobreviver à truncagem da cauda (prioridade ao prefixo).
+  const nomeEscolhido = request.nomeAgente?.trim()
+  if (nomeEscolhido) {
+    partes.push(
+      `Nome do agente escolhido pelo cliente: ${nomeEscolhido}. A identidade deve usar exatamente este nome.`,
+    )
+  }
   if (request.descricaoNegocio.trim()) partes.push(request.descricaoNegocio.trim())
   if (request.textoLivre?.trim()) partes.push(`Texto livre:\n${request.textoLivre.trim()}`)
   const descricao = truncarCauda(partes.join("\n\n"), FORJAR_PERSONA_DESCRICAO_MAX, FORJAR_PERSONA_DESCRICAO_MIN)

@@ -248,6 +248,30 @@ describe("VitrinePersonalidadeService — montagem do request versionado e falha
     })
   })
 
+  it("repassa nomeAgente ao request v1 quando informado (task-p16-1254)", async () => {
+    const { servico, transporte } = criarServico()
+    await servico.gerarPersonalidade({ ...ENTRADA, nomeAgente: " Cafezinho " })
+    const request = transporte.chamadas[0]?.request
+    expect(request?.nomeAgente).toBe("Cafezinho")
+  })
+
+  it("aceita nomeAgente exatamente no limite de 60 caracteres", async () => {
+    const { servico, transporte } = criarServico()
+    const nome = "n".repeat(60)
+    await servico.gerarPersonalidade({ ...ENTRADA, nomeAgente: nome })
+    expect(transporte.chamadas[0]?.request.nomeAgente).toBe(nome)
+  })
+
+  it("rejeita nomeAgente acima de 60 caracteres antes de tocar o agente", async () => {
+    const { servico, transporte } = criarServico()
+    const erro = await servico
+      .gerarPersonalidade({ ...ENTRADA, nomeAgente: "n".repeat(61) })
+      .catch((e: unknown) => e)
+    expect(erro).toBeInstanceOf(PersonalidadeContratoError)
+    expect(erro).toMatchObject({ codigo: "contrato_invalido" })
+    expect(transporte.chamadas).toHaveLength(0)
+  })
+
   it("entrada fora do contrato do request é rejeitada antes de tocar o agente", async () => {
     const { servico, transporte } = criarServico()
     const entradaInvalida: GerarPersonalidadeEntrada = {
