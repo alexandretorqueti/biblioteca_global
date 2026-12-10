@@ -148,6 +148,11 @@ services:
       TELEGRAM_DLQ_CHAT_ID: ${TELEGRAM_DLQ_CHAT_ID:-}
       OPENCLAW_CONSOLE_URL: ${OPENCLAW_CONSOLE_URL}
       OPENCLAW_CONSOLE_TOKEN: ${OPENCLAW_CONSOLE_TOKEN}
+      # Trava estrutural do atendimento (incidente 2026-12-10): agente OpenClaw
+      # dedicado do helpdesk, sem ferramentas de escrita/exec. Quando definido,
+      # substitui o agente do catálogo em todas as sessões de atendimento.
+      # Vazio = comportamento atual (agente do catálogo, default biblioteca-global).
+      HELPDESK_OPENCLAW_AGENT_ID: ${HELPDESK_OPENCLAW_AGENT_ID:-}
       MOTOR_DEV_URL: ${MOTOR_DEV_URL:-http://192.168.64.1:6282}
       MOTOR_URL_HOST: ${MOTOR_URL_HOST:-api.tarefas.localhost}
       # Motor v3 executa as tarefas do projeto captado em background.
