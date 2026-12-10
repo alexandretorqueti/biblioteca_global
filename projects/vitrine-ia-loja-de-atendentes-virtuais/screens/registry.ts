@@ -4,8 +4,12 @@
  * cada tela exporta seu `componentId` e a config do projeto o referencia em
  * `screen: { kind: "custom", componentId }`.
  */
+import ClienteMeusDadosScreen, { componentId as clienteMeusDadosId } from "./cliente-meus-dados"
+import ClienteTreinamentoScreen, { componentId as clienteTreinamentoId } from "./cliente-treinamento"
 import PlanosProdutoAdminScreen, { componentId as planosProdutoId } from "./PlanosProdutoAdmin"
 
 export const customScreens = {
   [planosProdutoId]: PlanosProdutoAdminScreen,
+  [clienteMeusDadosId]: ClienteMeusDadosScreen,
+  [clienteTreinamentoId]: ClienteTreinamentoScreen,
 }

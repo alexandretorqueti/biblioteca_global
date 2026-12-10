@@ -49,6 +49,7 @@ function makeRepo(scope: ResolvedScope | undefined): AuthRepository {
     findRefreshTokenByHash: async () => undefined,
     revokeRefreshToken: async () => undefined,
     updatePasswordHash: async () => undefined,
+    updateUsuarioPerfil: async () => undefined,
     createEmailVerification: async () => undefined,
     getActiveEmailVerification: async () => undefined,
     incrementVerificationAttempts: async () => undefined,

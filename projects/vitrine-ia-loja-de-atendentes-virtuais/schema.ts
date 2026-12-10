@@ -192,6 +192,14 @@ export const pedidos = mysqlTable(
     consentimentoLgpd: boolean("consentimento_lgpd").notNull(),
     /** Token público de acompanhamento (hex 64 chars, aleatório ≥32 bytes). */
     tokenAcompanhamento: varchar("token_acompanhamento", { length: 64 }),
+    /**
+     * Vínculo com o usuário autenticado da plataforma (core.usuarios.id) —
+     * write LAZY do backend: persistido na primeira resolução bem-sucedida
+     * do e-mail do usuário (`GET /vitrine/cliente/me`). Uma vez persistido,
+     * o vínculo prevalece sobre o matching por e-mail. Nunca editável pelo
+     * painel (campo de fluxo no escopo CRUD).
+     */
+    usuarioId: bigint("usuario_id", { mode: "number", unsigned: true }),
     criadoEm: timestamp("criado_em").notNull().defaultNow(),
     emAtualizacao: timestamp("em_atualizacao")
       .notNull()
@@ -200,6 +208,7 @@ export const pedidos = mysqlTable(
   },
   (tabela) => [
     unique("pedidos_token_acompanhamento_unico").on(tabela.tokenAcompanhamento),
+    index("pedidos_usuario_id_idx").on(tabela.usuarioId),
   ],
 )
 
@@ -231,6 +240,49 @@ export const documentos = mysqlTable(
     /** Texto extraído do documento (ingest) — write backend. */
     textoExtraido: longtext("texto_extraido"),
   },
+)
+
+/**
+ * Conhecimento adicionado pelo CLIENTE na tela "Treinamento" (tarefa
+ * "Ambiente Administrativo do Cliente" — subtarefa 4). O conteúdo é write
+ * exclusivo dos endpoints dedicados (`/vitrine/cliente/treinamentos` — texto
+ * ou upload .txt) e vai ao MEMORY.md do agente na recomposição de contexto
+ * (seção `## Treinamento do cliente`, depois dos documentos). `status_sync`
+ * é de fluxo: 'pendente' no registro, 'sincronizado' quando o push ao console
+ * incluiu o item, 'falha' caso contrário (retry via POST sincronizar).
+ * `caminho_armazenamento` é a chave LÓGICA do .txt gravado sob
+ * VITRINE_DOCUMENTOS_DIR (padrão `treinamento/{uuid}/{uuid}.txt` — o caminho
+ * físico nunca sai, mesma regra de `documentos`/`pedidos`). Isolamento: as
+ * linhas só existem vinculadas a pedidos resolvidos server-side (nunca pelo
+ * payload), exatamente como o vínculo usuário↔pedido da subtarefa 1.
+ */
+export const treinamentosCliente = mysqlTable(
+  "treinamentos_cliente",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    pedidoId: bigint("pedido_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => pedidos.id),
+    tipoConteudo: mysqlEnum("tipo_conteudo", ["texto_livre", "txt"]).notNull(),
+    /** Texto normalizado (mesma normalização do vitrine-ingest) — fonte da
+     *  recomposição, inclusive para uploads .txt. */
+    conteudo: longtext("conteudo").notNull(),
+    /** Nome enviado pelo cliente no upload (sanitizado); null em texto livre. */
+    nomeOriginal: varchar("nome_original", { length: 255 }),
+    /** Chave lógica do arquivo — write backend, null em texto livre. */
+    caminhoArmazenamento: varchar("caminho_armazenamento", { length: 500 }),
+    statusSync: mysqlEnum("status_sync", [
+      "pendente",
+      "sincronizado",
+      "falha",
+    ])
+      .notNull()
+      .default("pendente"),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+  },
+  (tabela) => [index("treinamentos_cliente_pedido_id_idx").on(tabela.pedidoId)],
 )
 
 // ============================================================================
@@ -503,6 +555,12 @@ export const annotations: FormAnnotationsPorTabela = {
       helperText:
         "Gerado pelo backend no pedido público; usado pelo cliente para acompanhar o pedido",
     },
+    usuario_id: {
+      label: "Usuário vinculado",
+      disabled: true,
+      helperText:
+        "Vínculo com core.usuarios estabelecido pelo backend na primeira resolução do e-mail (tela cliente 'Meus Dados'); nunca editável pelo painel",
+    },
     criado_em: { label: "Criado em", disabled: true },
     em_atualizacao: { label: "Atualizado em", disabled: true },
   },
@@ -525,6 +583,30 @@ export const annotations: FormAnnotationsPorTabela = {
       fullWidth: true,
       helperText: "Preenchido pelo ingest de documentos",
     },
+  },
+  treinamentos_cliente: {
+    pedido_id: { label: "Pedido", required: true },
+    tipo_conteudo: { label: "Tipo de conteúdo", required: true },
+    conteudo: {
+      label: "Conteúdo",
+      type: "textarea",
+      required: true,
+      fullWidth: true,
+      helperText: "Normalizado pelo backend; vai ao MEMORY.md do agente na seção de treinamento",
+    },
+    nome_original: { label: "Nome original", maxLength: 255, fullWidth: true },
+    caminho_armazenamento: {
+      label: "Caminho de armazenamento",
+      disabled: true,
+      fullWidth: true,
+      helperText: "Preenchido pelo fluxo de upload .txt",
+    },
+    status_sync: {
+      label: "Status de sincronização",
+      disabled: true,
+      helperText: "Push ao agente controlado pelo backend; retry na tela Treinamento",
+    },
+    created_at: { label: "Criado em", disabled: true },
   },
   agentes_provisionados: {
     pedido_id: { label: "Pedido", required: true },

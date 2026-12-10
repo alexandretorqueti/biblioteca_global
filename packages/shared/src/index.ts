@@ -75,6 +75,7 @@ export {
   requestCodeRequestSchema,
   verifyCodeRequestSchema,
   setPasswordRequestSchema,
+  perfilAtualizacaoRequestSchema,
 } from "./auth"
 export type {
   LoginIdentifierType,
@@ -99,6 +100,8 @@ export type {
   UsuarioAutenticado,
   SessionInfo,
   MeResponse,
+  PerfilAtualizacaoRequest,
+  PerfilProprioResponse,
 } from "./auth"
 
 // LGPD — consentimento e direitos do titular
@@ -385,6 +388,23 @@ export type {
   VitrinePedidoAcompanhamento,
   VitrineCheckoutResposta,
 } from "./vitrine-pedidos"
+
+// Vitrine cliente — contratos da tela «Treinamento» (tarefa "Ambiente
+// Administrativo do Cliente", subtarefa 5; backend na subtarefa 4).
+export {
+  vitrineTreinamentoTipoConteudoSchema,
+  vitrineTreinamentoStatusSyncSchema,
+  vitrineClienteTreinamentoItemSchema,
+  vitrineClienteTreinamentoRespostaSchema,
+  vitrineClienteTreinamentoTextoRequestSchema,
+} from "./vitrine-cliente-treinamento"
+export type {
+  VitrineTreinamentoTipoConteudo,
+  VitrineTreinamentoStatusSync,
+  VitrineClienteTreinamentoItem,
+  VitrineClienteTreinamentoResposta,
+  VitrineClienteTreinamentoTextoRequest,
+} from "./vitrine-cliente-treinamento"
 
 // Vitrine ISA — contrato da ponte ISA→formulário (macro #10, fase 2,
 // posição 11/11 — subtarefa 1; REQ-F-003/012/013/014, RF-13/RF-15).

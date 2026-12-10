@@ -4,27 +4,31 @@
  * me/change-password usam o access token do projeto.
  */
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
   Inject,
   InternalServerErrorException,
+  Patch,
   Post,
   Req,
   Res,
   UseGuards,
 } from "@nestjs/common"
 import { Throttle } from "@nestjs/throttler"
-import type {
-  LoginResponse,
-  MeResponse,
-  ProjetoResumo,
-  RefreshResponse,
-  RequestCodeResponse,
-  SelectProjectResponse,
-  SetPasswordResponse,
-  UsuarioAutenticado,
-  VerifyCodeResponse,
+import {
+  perfilAtualizacaoRequestSchema,
+  type LoginResponse,
+  type MeResponse,
+  type PerfilProprioResponse,
+  type ProjetoResumo,
+  type RefreshResponse,
+  type RequestCodeResponse,
+  type SelectProjectResponse,
+  type SetPasswordResponse,
+  type UsuarioAutenticado,
+  type VerifyCodeResponse,
 } from "@biblioteca-global/shared"
 import { CurrentProject, CurrentUser } from "../../common/decorators/current.decorator"
 import { Public } from "../../common/decorators/public.decorator"
@@ -131,6 +135,37 @@ export class AuthController {
   ): MeResponse {
     const scope: ProjectScope = { usuario, projeto }
     return this.authService.me(scope)
+  }
+
+  /** Self-service «Meus Dados» — leitura do próprio perfil (id vem do token). */
+  @UseGuards(JwtAuthGuard, ProjectScopeGuard)
+  @Get("perfil")
+  perfil(@CurrentUser() usuario: UsuarioAutenticado): Promise<PerfilProprioResponse> {
+    return this.authService.obterPerfil(usuario.id)
+  }
+
+  /**
+   * Self-service «Meus Dados» — edição limitada a nome/telefone/email
+   * (DTO strict do shared; campos fora do DTO → 400). Destinatário sempre
+   * o `sub` do token — afetar outro usuário é impossível por esta via.
+   */
+  @UseGuards(JwtAuthGuard, ProjectScopeGuard)
+  @Patch("perfil")
+  atualizarPerfil(
+    @CurrentUser() usuario: UsuarioAutenticado,
+    @Body() body: unknown,
+  ): Promise<PerfilProprioResponse> {
+    const parsed = perfilAtualizacaoRequestSchema.safeParse(body)
+    if (!parsed.success) {
+      throw new BadRequestException({
+        message: "Dados de perfil inválidos",
+        details: parsed.error.issues.map((issue) => ({
+          caminho: issue.path.join("."),
+          problema: issue.message,
+        })),
+      })
+    }
+    return this.authService.atualizarPerfil(usuario.id, parsed.data)
   }
 
   @UseGuards(JwtAuthGuard, ProjectScopeGuard)

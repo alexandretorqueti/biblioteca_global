@@ -10,6 +10,12 @@
 import { describe, expect, it } from "vitest"
 import { geradorSistemaConfigSchema } from "@biblioteca-global/shared"
 import { config } from "../config"
+// Import estático (não `await import` dentro do `it`): o registry puxa a
+// árvore React inteira (CalculadoraScreen + packages/ui) e a transformação
+// on-demand dentro do teste estourava o testTimeout sob carga de gates
+// concorrentes (baseline task-p16-1256, 2026-12-10). No collection o custo
+// é o mesmo e fica fora do relógio do teste.
+import { customScreens } from "../screens/registry"
 import type { CadastroScreenConfig } from "@biblioteca-global/shared"
 
 describe("configuração do projeto calculadora-de-investimentos-gabriel", () => {
@@ -53,7 +59,7 @@ describe("configuração do projeto calculadora-de-investimentos-gabriel", () =>
     expect(screen.defaultOrderBy).toEqual([{ campo: "ordem", direction: "asc" }])
   })
 
-  it("Calculadora: rota custom via componentId registrado no registry do projeto", async () => {
+  it("Calculadora: rota custom via componentId registrado no registry do projeto", () => {
     const item = config.groups
       .flatMap((g) => g.items)
       .find((i) => i.id === "calculadora-view")
@@ -62,7 +68,6 @@ describe("configuração do projeto calculadora-de-investimentos-gabriel", () =>
     expect(item!.screen.kind).toBe("custom")
     if (item!.screen.kind !== "custom") return
 
-    const { customScreens } = await import("../screens/registry")
     expect(customScreens[item!.screen.componentId]).toBeDefined()
   })
 })

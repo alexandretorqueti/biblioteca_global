@@ -46,6 +46,17 @@ export default defineConfig({
     // "No such built-in module: node:" (ERR_UNKNOWN_BUILTIN_MODULE).
     environment: "jsdom",
     setupFiles: ["./test/setup.ts"],
+    // Teto de workers por run (baseline task-p16-1256, 2026-12-10): o default
+    // do Vitest 4 (`forks` = nº de CPUs → 48) fazia cada gate spawar 48 forks
+    // simultâneos; com 2-3 runs do Motor na mesma máquina (baseline + post_dev
+    // + pre_deploy rodando junto, todos com npm ci/build), o handshake do worker
+    // estourava o START_TIMEOUT interno (60s, fixo) e derrubava ~18 arquivos
+    // com "[vitest-pool]: Failed to start forks worker ... Timeout waiting for
+    // worker to respond" + timeouts de import em carga. 12 por run mantém o
+    // pico total (~4 runs) na mesma ordem do antigo single-run e tira o
+    // starvation do boot sem reduzir o paralelismo efetivo abaixo da
+    // capacidade útil da máquina.
+    maxWorkers: 12,
     // Testes funcionais (etapa 3+) usam MySQL real + argon2.
     testTimeout: 30_000,
     hookTimeout: 60_000,

@@ -141,7 +141,7 @@ export class CrudService {
   ): { extensao: ExtensaoEscopoCrud; ctx: ContextoEscopoCrud } | undefined {
     const extensao = this.extensaoPara(projeto.slug)
     if (!extensao) return undefined
-    return { extensao, ctx: extensao.contextoDaSessao(escopoOrganizacao) }
+    return { extensao, ctx: extensao.contextoDaSessao(escopoOrganizacao, projeto.perfil) }
   }
 
   /** Resolve a tabela na whitelist do projeto; 404 fora dela. */

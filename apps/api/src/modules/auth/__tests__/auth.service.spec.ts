@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
   UnauthorizedException,
@@ -167,6 +168,14 @@ class FakeAuthRepository implements AuthRepository {
   ): Promise<void> {
     const usuario = this.usuarios.find((u) => u.id === usuarioId)
     if (usuario) usuario.passwordHash = passwordHash
+  }
+
+  async updateUsuarioPerfil(
+    usuarioId: number,
+    campos: Partial<{ nome: string; email: string; telefone: string }>,
+  ): Promise<void> {
+    const usuario = this.usuarios.find((u) => u.id === usuarioId)
+    if (usuario) Object.assign(usuario, campos)
   }
 
   async createEmailVerification(row: {
@@ -745,6 +754,87 @@ describe("AuthService", () => {
           }),
         ).rejects.toBeInstanceOf(UnauthorizedException)
       })
+    })
+  })
+
+  describe("perfil self-service (Meus Dados)", () => {
+    it("obterPerfil devolve nome/username/email/telefone/createdAt e cpf mascarado", async () => {
+      repo.usuarios[0]!.cpf = "123.456.789-00"
+      const perfil = await service.obterPerfil(1)
+      expect(perfil).toMatchObject({
+        nome: "Alexandre",
+        username: "alexandre",
+        email: "alexandre@globaltecnologia.com.br",
+      })
+      expect(perfil.cpf).toBe("***.***.***-**")
+      expect(perfil.createdAt).toBeInstanceOf(Date)
+      expect(perfil).not.toHaveProperty("passwordHash")
+      expect(perfil).not.toHaveProperty("ativo")
+      expect(perfil).not.toHaveProperty("id")
+    })
+
+    it("obterPerfil de usuário inexistente/inativo → Unauthorized", async () => {
+      await expect(service.obterPerfil(2)).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      )
+      await expect(service.obterPerfil(9999)).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      )
+    })
+
+    it("atualizarPerfil aceita apenas nome/telefone/email próprios (id do token)", async () => {
+      const atualizado = await service.atualizarPerfil(1, {
+        nome: "Alexandre T.",
+        telefone: "(11) 99999-8888",
+      })
+      expect(atualizado.nome).toBe("Alexandre T.")
+      expect(atualizado.telefone).toBe("(11) 99999-8888")
+      const alvo = repo.usuarios.find((u) => u.id === 1)
+      const outro = repo.usuarios.find((u) => u.id === 2)
+      expect(alvo?.nome).toBe("Alexandre T.")
+      // Nenhum outro usuário foi tocado — o destinatário é o sub do token.
+      expect(outro?.nome).toBe(makeUsuario({}).nome)
+    })
+
+    it("e-mail já pertencente a outro usuário → ConflictException explícito", async () => {
+      await expect(
+        service.atualizarPerfil(1, { email: "inativa@exemplo.com" }),
+      ).rejects.toBeInstanceOf(ConflictException)
+      const alvo = repo.usuarios.find((u) => u.id === 1)
+      expect(alvo?.email).toBe("alexandre@globaltecnologia.com.br")
+    })
+
+    it("reenviar o próprio e-mail não é conflito e não grava nada", async () => {
+      const spy = vi.spyOn(repo, "updateUsuarioPerfil")
+      const perfil = await service.atualizarPerfil(1, {
+        email: "alexandre@globaltecnologia.com.br",
+      })
+      expect(perfil.email).toBe("alexandre@globaltecnologia.com.br")
+      expect(spy).not.toHaveBeenCalled()
+      spy.mockRestore()
+    })
+
+    it("colisão de unicidade no INSERT/UPDATE (corrida) → ConflictException", async () => {
+      vi.spyOn(repo, "updateUsuarioPerfil").mockRejectedValueOnce(
+        Object.assign(new Error("dup"), { code: "ER_DUP_ENTRY" }),
+      )
+      await expect(
+        service.atualizarPerfil(1, { telefone: "(21) 98888-7777" }),
+      ).rejects.toBeInstanceOf(ConflictException)
+    })
+
+    it("atualizarPerfil em usuário inativo → Unauthorized", async () => {
+      await expect(
+        service.atualizarPerfil(2, { nome: "Nada" }),
+      ).rejects.toBeInstanceOf(UnauthorizedException)
+    })
+
+    it("PATCH vazio é no-op e devolve o perfil atual", async () => {
+      const spy = vi.spyOn(repo, "updateUsuarioPerfil")
+      const perfil = await service.atualizarPerfil(1, {})
+      expect(spy).not.toHaveBeenCalled()
+      expect(perfil.nome).toBe("Alexandre")
+      spy.mockRestore()
     })
   })
 })
