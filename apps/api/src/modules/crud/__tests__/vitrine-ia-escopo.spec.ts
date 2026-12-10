@@ -133,7 +133,7 @@ describe("VitrineIaEscopo — campos de fluxo nunca graváveis (prepararCorpo)",
       ["agentes_provisionados", "configuracoes_whatsapp", "documentos", "pedidos"].sort(),
     )
     expect(CAMPOS_DE_FLUXO_POR_TABELA.pedidos).toEqual([
-      "status", "pagamento_id", "link_agente", "script_embed",
+      "status", "pagamento_id", "link_agente", "script_embed", "usuario_id",
     ])
     expect(CAMPOS_DE_FLUXO_POR_TABELA.documentos).toEqual([
       "caminho_armazenamento", "texto_extraido",

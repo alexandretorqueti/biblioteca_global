@@ -86,6 +86,9 @@ export const CAMPOS_DE_FLUXO_POR_TABELA: Readonly<Record<string, readonly string
     "pagamento_id",
     "link_agente",
     "script_embed",
+    // Vínculo usuário↔pedido é write exclusivo do backend (GET
+    // /vitrine/cliente/me — lazy na primeira resolução por e-mail).
+    "usuario_id",
   ],
   [getTableName(schemaVitrine.documentos)]: [
     "caminho_armazenamento",

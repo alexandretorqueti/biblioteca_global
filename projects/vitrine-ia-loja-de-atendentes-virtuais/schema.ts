@@ -192,6 +192,14 @@ export const pedidos = mysqlTable(
     consentimentoLgpd: boolean("consentimento_lgpd").notNull(),
     /** Token público de acompanhamento (hex 64 chars, aleatório ≥32 bytes). */
     tokenAcompanhamento: varchar("token_acompanhamento", { length: 64 }),
+    /**
+     * Vínculo com o usuário autenticado da plataforma (core.usuarios.id) —
+     * write LAZY do backend: persistido na primeira resolução bem-sucedida
+     * do e-mail do usuário (`GET /vitrine/cliente/me`). Uma vez persistido,
+     * o vínculo prevalece sobre o matching por e-mail. Nunca editável pelo
+     * painel (campo de fluxo no escopo CRUD).
+     */
+    usuarioId: bigint("usuario_id", { mode: "number", unsigned: true }),
     criadoEm: timestamp("criado_em").notNull().defaultNow(),
     emAtualizacao: timestamp("em_atualizacao")
       .notNull()
@@ -200,6 +208,7 @@ export const pedidos = mysqlTable(
   },
   (tabela) => [
     unique("pedidos_token_acompanhamento_unico").on(tabela.tokenAcompanhamento),
+    index("pedidos_usuario_id_idx").on(tabela.usuarioId),
   ],
 )
 
@@ -502,6 +511,12 @@ export const annotations: FormAnnotationsPorTabela = {
       disabled: true,
       helperText:
         "Gerado pelo backend no pedido público; usado pelo cliente para acompanhar o pedido",
+    },
+    usuario_id: {
+      label: "Usuário vinculado",
+      disabled: true,
+      helperText:
+        "Vínculo com core.usuarios estabelecido pelo backend na primeira resolução do e-mail (tela cliente 'Meus Dados'); nunca editável pelo painel",
     },
     criado_em: { label: "Criado em", disabled: true },
     em_atualizacao: { label: "Atualizado em", disabled: true },

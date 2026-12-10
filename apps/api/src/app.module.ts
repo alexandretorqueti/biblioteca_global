@@ -56,6 +56,7 @@ import { VitrineProvisionamentoModule } from "./modules/vitrine-provisionamento/
 import { VitrineWhatsappModule } from "./modules/vitrine-whatsapp/vitrine-whatsapp.module"
 import { VitrineIntegracoesModule } from "./modules/vitrine-integracoes/vitrine-integracoes.module"
 import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine-planos-admin.module"
+import { VitrineClienteModule } from "./modules/vitrine-cliente/vitrine-cliente.module"
 
 @Module({
   imports: [
@@ -93,6 +94,10 @@ import { VitrinePlanosAdminModule } from "./modules/vitrine-planos-admin/vitrine
     // (mesma lição de ordem do VitrinePublicaModule: estáticas sob `vitrine/`
     // vencem o padrão `:slug/:resource`).
     VitrinePlanosAdminModule,
+    // Ambiente administrativo do cliente (subtarefa 1): GET `vitrine/cliente/me`
+    // autenticado — ANTES do CrudModule (mesma lição de ordem: estáticas sob
+    // `vitrine/` vencem o padrão `:slug/:resource`).
+    VitrineClienteModule,
     ConfigModule.forRoot({
       isGlobal: true,
       envFilePath: [".env", resolve(__dirname, "..", "..", "..", ".env")],
