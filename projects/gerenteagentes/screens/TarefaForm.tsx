@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react"
 import { AddTaskRounded } from "@mui/icons-material"
 import { Alert, Box, Button, CircularProgress, MenuItem, Stack, TextField } from "@mui/material"
+import { montarOpcoesDependencia } from "../src/shared/tarefa-dependencia-opcoes"
 
 export interface TarefaFormProjeto {
   id: number
@@ -24,9 +25,16 @@ export interface TarefaFormFuncionalidade {
   slug: string
   status: string
 }
-export interface TarefaFormTask { id: number; titulo: string; projetoId: number; status?: string }
-
-const STATUS_FINAIS = new Set(["completed", "cancelled", "closed"])
+export interface TarefaFormTask {
+  id: number
+  titulo: string
+  projetoId: number
+  status?: string
+  /** Código externo da tarefa (payload tarefas-com-status) — exibido antes do título. */
+  externalId?: string | null
+  /** Usado na ordenação das opções de dependência (mais nova primeiro). */
+  createdAt?: string | number | Date | null
+}
 
 export const TIPO_TAREFA_OPTIONS = [
   { value: "desenvolvimento", label: "Desenvolvimento" },
@@ -91,6 +99,14 @@ export default function TarefaForm({
     setFuncionalidadeId("")
   }
 
+  // Opções de dependência via módulo canônico (task-p2-1265): filtro do
+  // projeto + exclusão de status finais + ordem mais-nova→mais-antiga +
+  // código antes do título. A tela é de inclusão, então não há selfId/salvos.
+  const opcoesDependencia = useMemo(
+    () => montarOpcoesDependencia(tarefas.filter((tarefa) => String(tarefa.projetoId) === projetoId)),
+    [tarefas, projetoId],
+  )
+
   const trocarProjeto = (novoProjetoId: string) => {
     setProjetoId(novoProjetoId)
     // Trocar de projeto descarta a funcionalidade selecionada (as opções pertencem ao projeto anterior).
@@ -138,8 +154,8 @@ export default function TarefaForm({
         label="Título" value={titulo} onChange={(e) => setTitulo(e.target.value)} required fullWidth
         error={!titulo.trim() && titulo.length > 0} inputProps={{ "data-testid": "input-titulo" }}
       />
-      <TextField select SelectProps={{ multiple: true }} label="Depende das tarefas" value={dependsOnTaskIds.map(String)} onChange={(e) => setDependsOnTaskIds((e.target.value as unknown as string[]).map(Number).filter((id) => Number.isSafeInteger(id)))} fullWidth error={Boolean(dependencyError)} helperText={dependencyError || "Todas as dependências precisam estar no mesmo projeto."}>
-        {tarefas.filter((tarefa) => String(tarefa.projetoId) === projetoId && !STATUS_FINAIS.has(tarefa.status ?? "")).map((tarefa) => <MenuItem key={tarefa.id} value={String(tarefa.id)}>{tarefa.titulo} (#{tarefa.id})</MenuItem>)}
+      <TextField select SelectProps={{ multiple: true }} label="Depende das tarefas" value={dependsOnTaskIds.map(String)} onChange={(e) => setDependsOnTaskIds((e.target.value as unknown as string[]).map(Number).filter((id) => Number.isSafeInteger(id)))} fullWidth error={Boolean(dependencyError)} helperText={dependencyError || "Todas as dependências precisam estar no mesmo projeto."} inputProps={{ "data-testid": "input-dependencias" }}>
+        {opcoesDependencia.map((opcao) => <MenuItem key={opcao.id} value={String(opcao.id)}>{opcao.display}</MenuItem>)}
       </TextField>
       <TextField
         label="Descrição" value={descricao} onChange={(e) => setDescricao(e.target.value)}

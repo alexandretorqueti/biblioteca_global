@@ -611,3 +611,188 @@ describe("OperationMapScreen — resultado da subtarefa na aba Execução", () =
     expect(screen.queryByTestId("subtask-current-model-1")).not.toBeInTheDocument()
   })
 })
+
+/**
+ * task-p2-1265 / subtarefa 3 — campo "Depende das tarefas" na edição do Mapa.
+ *
+ * Bug reproduzido aqui (causa confirmada): `loadTaskDependencyOptions` era um
+ * useCallback ancorado no objeto `selected`, recriado a cada snapshot/evento
+ * WebSocket (applyTaskUpdate sempre devolve objeto novo). O efeito do
+ * FieldMultipleChoice (packages/ui) tem debounce de 300ms com cleanup
+ * `clearTimeout` sobre `[config.loadOptions, ...]` — com eventos chegando mais
+ * rápido que o debounce, o timer reinava indefinidamente e a requisição
+ * `tarefas-com-status?projetoId=` nunca era emitida: nenhum campo de opção
+ * aparecia. O teste "tempestade" abaixo falha contra o código antigo e passa
+ * com a âncora em primitivos (id/projetoId/salvos joined).
+ */
+describe("OperationMapScreen — campo 'Depende das tarefas' na edição (task-p2-1265)", () => {
+  interface TarefaEdicaoFake extends TarefaFake {
+    externalId: string | null
+    dependsOnTaskIds?: number[]
+  }
+
+  function tarefaEdicao(
+    id: number,
+    titulo: string,
+    status: string,
+    createdAt: string,
+    extra: Partial<TarefaEdicaoFake> = {},
+  ): TarefaEdicaoFake {
+    return {
+      id, titulo, status, projetoId: 1, descricao: null,
+      dependsOnTaskId: null, createdAt, updatedAt: createdAt, externalId: null, ...extra,
+    }
+  }
+
+  /** Bundle fake com filtro de projeto server-side no endpoint tarefas-com-status. */
+  function bundleEdicao(tarefas: TarefaEdicaoFake[], chamadas: string[]) {
+    return {
+      getAccessToken: () => "token-de-teste",
+      http: {
+        request: async (
+          method: string,
+          path: string,
+          config?: { body?: unknown; query?: Record<string, unknown> },
+        ) => {
+          if (path === "/gerenteagentes/tarefas-com-status") {
+            const projetoQuery = config?.query?.projetoId
+            const lista = projetoQuery != null
+              ? tarefas.filter(t => t.projetoId === Number(projetoQuery))
+              : tarefas
+            chamadas.push(`${method} ${path} projetoId=${projetoQuery ?? "-"}`)
+            return lista
+          }
+          if (path === "/gerenteagentes/projetos_captados") return { items: [{ id: 1, nome: "Projeto X" }] }
+          if (path === "/gerenteagentes/funcionalidades") return []
+          if (path === "/gerenteagentes/motor-activity") return { activities: [], workers: [] }
+          if (path === "/gerenteagentes/motor-deploy-diagnostics") return { canStart: true, reasons: [], pendingRequests: 0 }
+          if (path.endsWith("/motor-detail")) return { motorId: "m1", exists: false, message: "Não enviada" }
+          if (path.endsWith("/subtarefas")) return []
+          if (path.endsWith("/chat")) return []
+          if (path.endsWith("/duracoes")) return { tarefaId: 7, geradoEm: "", totalSegundos: 0, atividades: [] }
+          chamadas.push(`${method} ${path} ${JSON.stringify(config?.body ?? {})}`)
+          return {}
+        },
+      },
+    }
+  }
+
+  async function abrirDialogoEdicao(tarefas: TarefaEdicaoFake[], chamadas: string[]) {
+    globalThis.__bundleMapa = bundleEdicao(tarefas, chamadas)
+    renderScreen()
+    await abrirDetalhe(7)
+    await userEvent.click(screen.getByText("Editar"))
+    await screen.findByRole("dialog", { name: "Editar tarefa" })
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete globalThis.__bundleMapa
+    delete globalThis.__mapRealtimeInstances
+  })
+
+  it("lista tarefas não concluídas do projeto, da mais nova para a mais antiga, com código antes do título e sem a própria tarefa", async () => {
+    const chamadas: string[] = []
+    await abrirDialogoEdicao([
+      tarefaEdicao(7, "Tarefa do mapa", "paused", "2026-12-01T12:00:00Z", { externalId: "map-7" }),
+      tarefaEdicao(8, "Nova alfa", "draft", "2026-12-01T11:50:00Z", { externalId: "req-alfa" }),
+      tarefaEdicao(9, "Velha beta", "planned", "2026-12-01T10:00:00Z"),
+      tarefaEdicao(10, "Concluída gama", "completed", "2026-12-01T09:00:00Z", { externalId: "req-gama" }),
+      tarefaEdicao(11, "Fora do projeto", "draft", "2026-12-01T08:00:00Z", { projetoId: 2 }),
+    ], chamadas)
+
+    await userEvent.click(await screen.findByLabelText("Depende das tarefas"))
+    const opcoes = await screen.findAllByRole("option")
+    const rotulos = opcoes.map(o => o.textContent)
+    // ordem mais nova → mais antiga e label "codigo — título"
+    expect(rotulos).toEqual(["req-alfa — Nova alfa", "#9 — Velha beta"])
+    // concluída não-salva, própria tarefa e outros projetos ficam fora
+    expect(rotulos.join("|")).not.toContain("Concluída gama")
+    expect(rotulos.join("|")).not.toContain("Tarefa do mapa")
+    expect(rotulos.join("|")).not.toContain("Fora do projeto")
+    // a chamada de dependência levou o projeto da tarefa selecionada
+    expect(chamadas.some(c => c.includes("tarefas-com-status projetoId=1"))).toBe(true)
+  })
+
+  it("mantém visível e selecionada dependência concluída já salva", async () => {
+    const chamadas: string[] = []
+    await abrirDialogoEdicao([
+      tarefaEdicao(7, "Tarefa do mapa", "paused", "2026-12-01T12:00:00Z", { dependsOnTaskIds: [10] }),
+      tarefaEdicao(10, "Concluída gama", "completed", "2026-12-01T09:00:00Z", { externalId: "req-gama" }),
+    ], chamadas)
+
+    // Chip da já salva aparece sem precisar abrir o popup (opções carregadas).
+    const chip = await screen.findByText("req-gama — Concluída gama", { container: document.querySelector('[role="dialog"]') as HTMLElement })
+    expect(chip).toBeInTheDocument()
+    await userEvent.click(screen.getByLabelText("Depende das tarefas"))
+    const opcoes = await screen.findAllByRole("option")
+    expect(opcoes.map(o => o.textContent)).toContain("req-gama — Concluída gama")
+  })
+
+  it("grava todas as ids selecionadas em dependsOnTaskIds no PUT", async () => {
+    const chamadas: string[] = []
+    await abrirDialogoEdicao([
+      tarefaEdicao(7, "Tarefa do mapa", "paused", "2026-12-01T12:00:00Z"),
+      tarefaEdicao(8, "Nova alfa", "draft", "2026-12-01T11:50:00Z", { externalId: "req-alfa" }),
+      tarefaEdicao(9, "Velha beta", "planned", "2026-12-01T10:00:00Z"),
+    ], chamadas)
+
+    const combo = await screen.findByLabelText("Depende das tarefas")
+    /** Seleciona uma opção abrindo o popup quando estiver fechado. */
+    async function selecionar(nome: string) {
+      if (combo.getAttribute("aria-expanded") !== "true") {
+        await userEvent.click(combo)
+      }
+      await userEvent.click(await screen.findByRole("option", { name: nome }))
+    }
+    await selecionar("req-alfa — Nova alfa")
+    await selecionar("#9 — Velha beta")
+    await userEvent.click(screen.getByRole("button", { name: "Salvar alterações" }))
+
+    await waitFor(() => {
+      const put = chamadas.find(c => c.startsWith("PUT /gerenteagentes/tarefas/7"))
+      expect(put).toBeDefined()
+      const body = JSON.parse(put!.slice(put!.indexOf("{")))
+      expect(body.dependsOnTaskIds).toEqual([8, 9])
+    })
+  })
+
+  it("tempestade de eventos WebSocket não impede o carregamento das opções (causa (i): identidade de loadOptions)", async () => {
+    const chamadas: string[] = []
+    await abrirDialogoEdicao([
+      tarefaEdicao(7, "Tarefa do mapa", "paused", "2026-12-01T12:00:00Z"),
+      tarefaEdicao(8, "Nova alfa", "draft", "2026-12-01T11:50:00Z", { externalId: "req-alfa" }),
+    ], chamadas)
+
+    // Reconecta o canal "map" mais recente (o efeito pode recriar instâncias).
+    const instancias = (globalThis as typeof globalThis & {
+      __mapRealtimeInstances?: Array<{ options: { channel?: string; onMessage?: (m: unknown) => void } }>
+    }).__mapRealtimeInstances ?? []
+    const canalMapa = [...instancias].reverse().find(i => i.options.channel === "map")
+    expect(canalMapa?.options.onMessage).toBeTypeOf("function")
+
+    // Storm: task.updated da própria tarefa a cada 100ms (mais rápido que o
+    // debounce de 300ms). Com a identidade instável antiga, o timer nunca
+    // chegava a disparar e a requisição de dependências não acontecia.
+    const timer = setInterval(() => {
+      canalMapa!.options.onMessage!({
+        type: "event",
+        event: {
+          type: "task.updated", taskId: 7, projectId: 1,
+          occurredAt: new Date().toISOString(),
+          payload: { titulo: "Tarefa do mapa" },
+        },
+      })
+    }, 100)
+    try {
+      await new Promise(r => setTimeout(r, 500))
+      await userEvent.click(await screen.findByLabelText("Depende das tarefas"))
+      // Durante a tempestade as opções já devem estar disponíveis.
+      expect(
+        await screen.findByText("req-alfa — Nova alfa", {}, { timeout: 1500 }),
+      ).toBeInTheDocument()
+    } finally {
+      clearInterval(timer)
+    }
+  })
+})

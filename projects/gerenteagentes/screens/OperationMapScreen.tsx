@@ -30,6 +30,7 @@ import { capacityWaitMessage, capacityWaitSeverity, recoveryEligibilityLabel, Re
 import type { TipoFuncionalidadeResumo } from "./taskFlowHelpers"
 import AgentStatusStrip, { type AgentStatusStripProps } from "./AgentStatusStrip"
 import { SUBTASK_STATUS_OPTIONS, TASK_STATUS_EXECUTING, TASK_STATUS_FINAIS, TASK_STATUS_PAUSABLE, TASK_STATUS_STARTABLE, taskStatusColor, taskStatusLabel } from "../src/shared/task-statuses"
+import { montarOpcoesDependencia } from "../src/shared/tarefa-dependencia-opcoes"
 import { DEFAULT_TIMEZONE, formatarDataHora, resolveTimezone } from "../src/shared/timezone"
 import TaskCodeViewer from "./TaskCodeViewer"
 import { useDetailPanelResize } from "./DetailPanelResize"
@@ -55,7 +56,7 @@ function formatarPenalidadeRevisao(p: CalibracaoRevisaoPenalidade): string {
   return p.ocorrencias === 0 ? "—" : `${p.ocorrencias}× → −${p.pontos}`
 }
 
-interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null }
+interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; /** Vem no payload de tarefas-com-status; exposto para o campo "Depende das tarefas" do TarefaForm (task-p2-1265). */ externalId?: string | null; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null }
 interface DbSubtask { id: number; seq: number; titulo: string; descricao?: string | null; scope?: string | null; acceptanceCriteria?: unknown; status: string; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null }
 interface MotorSubtask { id?: number; seq: number; title: string; status: string; deliverCount?: number; blockInfo?: { reason?: string; command?: string; exitCode?: number | null } | null; scope?: string | null; acceptanceCriteria?: unknown; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null; deliveryHistory?: Array<{ id: number; deliverNumber: number; model: string | null; eventType: string; reason: string | null; createdAt: string }>; currentModel?: string | null; modelHistory?: Array<{ id: number; model: string; purpose: string; status: string; openedAt: string; lastActivityAt: string; closedAt: string | null }> | null }
 interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
@@ -202,6 +203,7 @@ function taskFromCreatedRow(
     dependsOnTaskIds,
     createdAt,
     updatedAt,
+    externalId: text(row?.externalId ?? row?.external_id) ?? null,
   }
 }
 
@@ -1261,21 +1263,30 @@ export default function OperationMapScreen() {
     }
   }
   const getLoadOptions = useCallback((resource: string) => async (search: string) => { if (!bundle) return []; try { const result = await bundle.http.request<{ items: Array<Record<string, unknown>> }>("GET", `/${resource}`, { query: search ? { search, pageSize: 50 } : { pageSize: 100 }, auth: "access" }); return result.items ?? [] } catch { return [] } }, [bundle])
+  // Primitivos ancorados (task-p2-1265 / subtarefa 3): `selected` é recriado a
+  // cada snapshot/evento WebSocket do mapa; usá-lo como dependência do
+  // useCallback regenerava `loadOptions`, e o debounce de 300ms do
+  // FieldMultipleChoice (cleanup clearTimeout) reinava indefinidamente enquanto
+  // houvesse eventos — o campo "Depende das tarefas" nunca listava opções
+  // (causa confirmada em screens/__tests__/OperationMapScreen.test.tsx).
+  const dependencySelfId = selected?.id ?? null
+  const dependencyProjetoId = selected?.projetoId ?? null
+  const dependencySalvosSource = selected ? (selected.dependsOnTaskIds ?? (selected.dependsOnTaskId != null ? [selected.dependsOnTaskId] : [])) : []
+  const dependencySalvosKey = dependencySalvosSource.map(Number).join(",")
   const loadTaskDependencyOptions = useCallback(async (search: string) => {
-    if (!bundle || !selected) return []
-    try {
-      const result = await bundle.http.request<Task[] | { items?: Task[] }>("GET", "/gerenteagentes/tarefas-com-status", { query: { projetoId: selected.projetoId }, auth: "access" })
-      const options = Array.isArray(result) ? result : (result.items ?? [])
-      const query = search.trim().toLocaleLowerCase()
-      const savedIds = new Set((selected.dependsOnTaskIds ?? (selected.dependsOnTaskId != null ? [selected.dependsOnTaskId] : [])).map(Number))
-      return options.filter(task => task.id !== selected.id && (!['completed', 'cancelled', 'closed'].includes(task.status) || savedIds.has(task.id)) && (!query || `${task.titulo} ${task.id}`.toLocaleLowerCase().includes(query)))
-    } catch (error) {
-      throw error instanceof Error
-        ? error
-        : new Error("Não foi possível carregar as tarefas do projeto.")
-    }
-  }, [bundle, selected])
-  const editFields: DynamicField[] = useMemo(() => [{ name: "titulo", label: "Título", type: "text", required: true, maxLength: 200, fullWidth: true }, { name: "descricao", label: "Descrição", type: "textarea", fullWidth: true }, { name: "tipo", label: "Tipo de tarefa", type: "select", options: [{ value: "desenvolvimento", label: "Desenvolvimento" }, { value: "automacao", label: "Automação" }, { value: "verificacao", label: "Verificação" }] }, { name: "dependsOnTaskIds", label: "Depende das tarefas", type: "multipleChoice", multipleChoice: { resource: "tarefas", idField: "id", displayField: "titulo", multiple: true, loadOptions: loadTaskDependencyOptions } }], [loadTaskDependencyOptions])
+    if (!bundle || dependencySelfId == null || dependencyProjetoId == null) return []
+    // Erro de fetch propaga (sem catch): o FieldMultipleChoice exibe a mensagem
+    // via noOptionsText/helperText.
+    const result = await bundle.http.request<Task[] | { items?: Task[] }>("GET", "/gerenteagentes/tarefas-com-status", { query: { projetoId: dependencyProjetoId }, auth: "access" })
+    const rows = Array.isArray(result) ? result : (result.items ?? [])
+    const opcoes = montarOpcoesDependencia(rows, {
+      selfId: dependencySelfId,
+      salvosIds: dependencySalvosKey ? dependencySalvosKey.split(",").map(Number) : [],
+    })
+    const query = search.trim().toLocaleLowerCase()
+    return query ? opcoes.filter((opcao) => `${opcao.display} ${opcao.id}`.toLocaleLowerCase().includes(query)) : opcoes
+  }, [bundle, dependencySelfId, dependencyProjetoId, dependencySalvosKey])
+  const editFields: DynamicField[] = useMemo(() => [{ name: "titulo", label: "Título", type: "text", required: true, maxLength: 200, fullWidth: true }, { name: "descricao", label: "Descrição", type: "textarea", fullWidth: true }, { name: "tipo", label: "Tipo de tarefa", type: "select", options: [{ value: "desenvolvimento", label: "Desenvolvimento" }, { value: "automacao", label: "Automação" }, { value: "verificacao", label: "Verificação" }] }, { name: "dependsOnTaskIds", label: "Depende das tarefas", type: "multipleChoice", multipleChoice: { resource: "tarefas", idField: "id", displayField: "display", multiple: true, loadOptions: loadTaskDependencyOptions } }], [loadTaskDependencyOptions])
   const editTask = async (values: DynamicFormValues) => {
     if (!bundle || !selected) return
     setEditLoading(true)
