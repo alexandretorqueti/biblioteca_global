@@ -54,7 +54,7 @@ export default function NovaTarefaScreen(): ReactNode {
         if (!resposta.ok) throw new Error(`Não foi possível carregar as tarefas do projeto ${p.nome} (HTTP ${resposta.status}).`)
         return resposta.json()
       }))
-      setTarefas(listas.flat().map((t: TarefaFormTask) => ({ id: Number(t.id), titulo: t.titulo, projetoId: Number(t.projetoId), status: t.status })))
+      setTarefas(listas.flat().map((t: TarefaFormTask) => ({ id: Number(t.id), titulo: t.titulo, projetoId: Number(t.projetoId), status: t.status, externalId: t.externalId, createdAt: t.createdAt })))
     } catch (e) {
       setErroDependencias(e instanceof Error ? `Não foi possível carregar as opções de dependência: ${e.message}` : "Não foi possível carregar as opções de dependência.")
     }
