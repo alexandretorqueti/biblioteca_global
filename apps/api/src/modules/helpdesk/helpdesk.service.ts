@@ -1091,6 +1091,15 @@ export class HelpDeskService implements OnModuleInit {
 
   /** O catálogo usa o ID numérico; o console usa o identificador OpenClaw. */
   private async resolverIdentificadorOpenClaw(agenteId: string): Promise<string> {
+    // Trava estrutural do atendimento (incidente 2026-12-10): com
+    // HELPDESK_OPENCLAW_AGENT_ID definido, toda sessão de atendimento passa a
+    // rodar no agente dedicado (sem ferramentas de escrita), para QUALQUER
+    // entrada — id numérico do catálogo, nome ou default. Leitura por chamada
+    // (padrão ORQUESTRADOR_ADMIN_USUARIO_ID). Sem env (ausente/vazia), a
+    // cadeia abaixo permanece idêntica ao comportamento anterior.
+    const agenteRestrito = (process.env.HELPDESK_OPENCLAW_AGENT_ID ?? "").trim()
+    if (agenteRestrito) return agenteRestrito
+
     if (!/^\d+$/.test(agenteId)) return agenteId
 
     const catalogoDb = await this.factory.obter({ id: GERENTE_AGENTES_PROJECT_ID })
