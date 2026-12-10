@@ -13,7 +13,9 @@
  * - `consentimentoLgpd` é literal `true` — sem aceite não há pedido;
  * - `telefone` usa a regra da plataforma (`isValidBrPhone`, DDD + número);
  * - maxLengths espelham `schema.ts` (nome_negocio/nome_contato/email 160,
- *   telefone 20, plano 120 — nome do plano);
+ *   telefone 20, plano 120 — nome do plano, nome_agente 60);
+ * - `nomeAgente` é obrigatório e sem default: o cliente dá o nome do próprio
+ *   agente e a IA se apresenta com ele (tarefa "Nome da IA");
  * - a resposta de criação carrega SOMENTE o token de acompanhamento e dados
  *   de confirmação; a de acompanhamento somente o pedido do cliente
  *   (dados do negócio, nome do plano, ciclo, status, metadados dos
@@ -53,6 +55,9 @@ export type VitrineDocumentoTipoConteudo = z.infer<
   typeof vitrineDocumentoTipoConteudoSchema
 >
 
+/** Limite do nome do agente — espelha `pedidos.nome_agente` (schema.ts). */
+export const VITRINE_NOME_AGENTE_MAX = 60
+
 /**
  * Corpo do campo `dados` no multipart de criação (JSON). Estrito: chaves de
  * fluxo/internos (status, pagamentoId, linkAgente, scriptEmbed, id, planoId)
@@ -70,6 +75,18 @@ export const vitrinePedidoDadosSchema = z
       .trim()
       .min(1, "Informe o nome do contato")
       .max(160, "Nome do contato deve ter no máximo 160 caracteres"),
+    /**
+     * Nome escolhido pelo cliente para o próprio agente (obrigatório, sem
+     * default) — a IA se apresenta com este nome.
+     */
+    nomeAgente: z
+      .string({ error: "Informe o nome do seu agente" })
+      .trim()
+      .min(2, "Informe o nome do seu agente")
+      .max(
+        VITRINE_NOME_AGENTE_MAX,
+        `Nome do agente deve ter no máximo ${VITRINE_NOME_AGENTE_MAX} caracteres`,
+      ),
     email: z
       .string()
       .trim()
