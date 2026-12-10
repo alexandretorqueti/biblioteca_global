@@ -1122,11 +1122,16 @@ export class VitrinePedidosService {
    * proxima_cobranca (do preapproval no PSP; fallback = data + ciclo) e
    * status_assinatura 'ativa' limpando a inadimplência — NUNCA sobre
    * 'cancelada'. `pedidos.status` não é tocado em nenhum caminho.
+   *
+   * `origem` registra quem escreveu o lançamento no razão (tarefa 1268/S5 —
+   * R4): o webhook usa 'webhook' (default, comportamento S4 byte-idêntico) e
+   * o reconciliador de assinaturas usa 'reconciler'; as travas são as mesmas.
    */
   private async registrarRenovacaoAssinatura(
     pedidoId: number,
     paymentId: string,
     payment: BillingPayment,
+    origem: "webhook" | "reconciler" = "webhook",
   ): Promise<"lancado" | "sem-efeito"> {
     const db = await this.vitrine.obterDbProjeto()
     const linha = (
@@ -1211,7 +1216,7 @@ export class VitrinePedidosService {
         referenciaMes,
         valorCentavos: Math.round(valorCentavos),
         paymentIdMp: paymentId,
-        origem: "webhook",
+        origem,
         status: "aprovado",
         dataPagamento,
       })
@@ -1248,9 +1253,24 @@ export class VitrinePedidosService {
         ),
       )
     this.logger.log(
-      `Pedido ${pedidoId}: ciclo ${instalamento} da assinatura lançado via webhook (payment ${paymentId}, ${String(valorCentavos)} centavos)`,
+      `Pedido ${pedidoId}: ciclo ${instalamento} da assinatura lançado via ${origem} (payment ${paymentId}, ${String(valorCentavos)} centavos)`,
     )
     return "lancado"
+  }
+
+  /**
+   * Entrada do reconciliador de assinaturas (tarefa 1268/S5 — R4). Lança no
+   * razão um ciclo RECONFIRMADO no PSP (payment vindo de getPayment — nunca
+   * de lista ou corpo de evento) com origem 'reconciler'. Mesmas travas do
+   * webhook: idempotência pela UNIQUE `payment_id_mp` (executar 2× ≡ 1×),
+   * meses_pagos+1/proxima_cobranca apenas em inserção nova, jamais reativa
+   * 'cancelada' e jamais toca `pedidos.status`.
+   */
+  async lancarCicloAssinaturaReconciliado(
+    pedidoId: number,
+    payment: BillingPayment,
+  ): Promise<"lancado" | "sem-efeito"> {
+    return this.registrarRenovacaoAssinatura(pedidoId, payment.id, payment, "reconciler")
   }
 
   /** Pedido cujo assinatura_id casa com o preapproval confirmado no PSP. */

@@ -559,6 +559,22 @@ export class EnvService {
     return value
   }
 
+  /**
+   * Intervalo do reconciliador de assinaturas da vitrine (ms — tarefa 1268/S5,
+   * R4): resgata webhooks de renovação perdidos reconfirmando pagamentos no
+   * PSP (idempotente por payment_id). Default 5 minutos, a paridade do
+   * `intervalMs` do BillingReconciler do módulo billing.
+   */
+  get vitrineAssinaturasReconcileIntervaloMs(): number {
+    const value = Number(
+      this.config.get<string>("VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS") ?? "300000",
+    )
+    if (!Number.isInteger(value) || value < 1000) {
+      throw new Error("VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS deve ser um inteiro ≥ 1000 ms")
+    }
+    return value
+  }
+
   // ── Marketing Global — agendador de publicação (macro #11, posição 7/14) ──
   // Default literal aqui pela MESMA razão de `vitrineProvisionamentoIntervaloMs`:
   // o `AgendadorPublicacaoService` lê o intervalo NO BOOT (onModuleInit →

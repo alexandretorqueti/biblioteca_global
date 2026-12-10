@@ -135,6 +135,9 @@ services:
       # máximo de tentativas por pedido antes da falha limpa + alerta.
       VITRINE_PROVISIONAMENTO_INTERVALO_MS: ${VITRINE_PROVISIONAMENTO_INTERVALO_MS:-60000}
       VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS: ${VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS:-5}
+      # Reconciliador de assinaturas (tarefa 1268/S5 — R4): intervalo do ciclo
+      # que resgata webhooks de renovação perdidos (idempotente por payment_id).
+      VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS: ${VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS:-300000}
       # Canal WhatsApp da vitrine (macro #10, posição 8/11): gateway BFF do
       # pareamento QR/alcance. RF-22: defaults só aqui; leitura por chamada.
       VITRINE_WHATSAPP_BFF_UPSTREAM: ${VITRINE_WHATSAPP_BFF_UPSTREAM:-}
