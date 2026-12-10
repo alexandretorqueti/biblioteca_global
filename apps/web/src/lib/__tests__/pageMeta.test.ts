@@ -24,7 +24,7 @@ const ROTAS = [
 ] as const
 
 const ROTULAS = [
-  "Vitrine IA — Atendentes Virtuais | Global Soluções",
+  "Vitrine IA Global",
   "Vitrine IA — Comprar Atendente Virtual | Global Soluções",
   "Vitrine IA — Acompanhar Pedido | Global Soluções",
   "Vitrine IA — Fale com seu Atendente Virtual | Global Soluções",
@@ -33,6 +33,11 @@ const ROTULAS = [
 const OUTRAS_ROTAS = ["/", "/login", "/select", "/app", "/painel", "/politica-privacidade"] as const
 
 describe("resolvePageMeta", () => {
+  it("title de /vitrine-ia e exatamente 'Vitrine IA Global'", () => {
+    expect(VITRINE_META["/vitrine-ia"]!.title).toBe("Vitrine IA Global")
+    expect(resolvePageMeta("/vitrine-ia")!.title).toBe("Vitrine IA Global")
+  })
+
   it("resolve cada rota publica da vitrine com title/description distintos", () => {
     ROTAS.forEach((rota, i) => {
       const meta = resolvePageMeta(rota)
@@ -107,6 +112,16 @@ describe("aplicarPageMeta", () => {
     expect(nome("twitter:title")?.getAttribute("content")).toBe(meta.title)
     expect(nome("twitter:description")?.getAttribute("content")).toBe(meta.description)
     expect(nome("twitter:image")?.getAttribute("content")).toBe(meta.image)
+  })
+
+  it("VitrineMeta aplica 'Vitrine IA Global' no document.title", () => {
+    // VitrineMeta (AppRoutes.tsx) = aplicarPageMeta(resolvePageMeta(pathname), document)
+    const meta = resolvePageMeta("/vitrine-ia")!
+    expect(aplicarPageMeta(meta, document)).toBe(true)
+    expect(document.title).toBe("Vitrine IA Global")
+    expect(
+      document.head.querySelector('meta[name="og:title"]')?.getAttribute("content"),
+    ).toBe("Vitrine IA Global")
   })
 
   it("define o favicon da vitrine (sem quebrar o <link> do index.html)", () => {

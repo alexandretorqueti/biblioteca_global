@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest"
-import { render, screen, waitFor } from "@testing-library/react"
+import { render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -229,6 +229,43 @@ describe("VitrinePublica", () => {
   })
 
   // ── Ponte ISA, lado do host (macro #10, fase 2 — subtarefa 2) ──────────
+
+  // ── Faixa de marca e rodapé (subtarefa 3) ────────────────────────────────
+
+  it("exibe a logo da Global Tecnologia acima do hero, com data-testid marca-topo", async () => {
+    renderizarTela()
+    await screen.findByText("Título único do hero")
+
+    const topo = screen.getByTestId("marca-topo")
+    const logo = within(topo).getByRole("img", { name: "Global Tecnologia" })
+    expect(logo).toHaveAttribute("src", "/logo-global-tecnologia.svg")
+
+    // A faixa precede o hero na ordem do DOM.
+    const hero = screen.getByTestId("secao-hero")
+    const principal = topo.parentElement
+    expect(principal).not.toBeNull()
+    const filhos = Array.from(principal!.children)
+    expect(filhos.indexOf(topo)).toBeLessThan(filhos.indexOf(hero))
+  })
+
+  it("rodapé exibe o nome 'Global Tecnologia' ao final da página, antes do widget ISA", async () => {
+    renderizarTela()
+    await screen.findByText("Título único do hero")
+
+    const rodape = screen.getByTestId("rodape-marca")
+    expect(rodape).toHaveTextContent("Global Tecnologia")
+    // Logo reduzida também presente no rodapé.
+    expect(within(rodape).getByRole("img", { name: "Global Tecnologia" })).toHaveAttribute(
+      "src",
+      "/logo-global-tecnologia.svg",
+    )
+    // O rodapé vem depois da seção CTA final.
+    const cta = screen.getByTestId("secao-cta")
+    const principal = rodape.parentElement
+    expect(principal).not.toBeNull()
+    const filhos = Array.from(principal!.children)
+    expect(filhos.indexOf(cta)).toBeLessThan(filhos.indexOf(rodape))
+  })
 
   it("monta o widget da ISA quando o conteúdo publica isaVendasAgenteId", async () => {
     estado.conteudo = { ...CONTEUDO_COMPLETO, isaVendasAgenteId: "isa-vendas-42" }

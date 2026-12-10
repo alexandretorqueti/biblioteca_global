@@ -40,7 +40,7 @@ export const VITRINE_FAVICON = "/vitrine-ia.svg"
 
 export const VITRINE_META: Record<string, PageMeta> = {
   "/vitrine-ia": {
-    title: "Vitrine IA — Atendentes Virtuais | Global Soluções",
+    title: "Vitrine IA Global",
     description:
       "Atendentes virtuais prontos para atender seus clientes no WhatsApp, com IA treinada no seu negócio. Assinatura mensal a partir de R$ 149,90 — sem fidelidade, ativo em até 24h.",
     url: `${VITRINE_URL_BASE}/vitrine-ia`,

@@ -6,7 +6,9 @@
  */
 import { useEffect, type ReactNode } from "react"
 import { Navigate, Route, Routes, useLocation } from "react-router-dom"
+import { ThemeProvider } from "@mui/material"
 import { resolvePageMeta, aplicarPageMeta } from "../lib/pageMeta"
+import { vitrineTheme } from "../theme/vitrineTheme"
 import { useAuth } from "../auth/AuthContext"
 import LoginScreen from "../screens/LoginScreen"
 import ProjectSelectScreen from "../screens/ProjectSelectScreen"
@@ -34,6 +36,16 @@ function VitrineMeta() {
   return null
 }
 
+/**
+ * Tema corporativo das rotas públicas da vitrine (subtarefa 4): ThemeProvider
+ * aninhado dentro do tema do usuário (claro/escuro da plataforma) — veste
+ * hero/CTA, chips e botões com a paleta da Global Tecnologia sem reescrever
+ * as telas e sem tocar em /login, /select, /app.
+ */
+function VitrineTema({ children }: { children: ReactNode }): ReactNode {
+  return <ThemeProvider theme={vitrineTheme}>{children}</ThemeProvider>
+}
+
 /** Raiz: autenticado + sem projeto → seleção; com projeto → sistema. */
 function RootRedirect(): ReactNode {
   const { status, projeto } = useAuth()
@@ -58,10 +70,12 @@ export function AppRoutes(): ReactNode {
       <Route
         path="/vitrine-ia"
         element={
-          <>
-            <VitrineMeta />
-            <VitrinePublicaScreen />
-          </>
+          <VitrineTema>
+            <>
+              <VitrineMeta />
+              <VitrinePublicaScreen />
+            </>
+          </VitrineTema>
         }
       />
       {/* Autoatendimento (macro #10, subtarefa 3): formulário de compra e
@@ -70,19 +84,23 @@ export function AppRoutes(): ReactNode {
       <Route
         path="/vitrine-ia/pedido"
         element={
-          <>
-            <VitrineMeta />
-            <PedidoCompraScreen />
-          </>
+          <VitrineTema>
+            <>
+              <VitrineMeta />
+              <PedidoCompraScreen />
+            </>
+          </VitrineTema>
         }
       />
       <Route
         path="/vitrine-ia/pedido/:token"
         element={
-          <>
-            <VitrineMeta />
-            <PedidoAcompanhamentoScreen />
-          </>
+          <VitrineTema>
+            <>
+              <VitrineMeta />
+              <PedidoAcompanhamentoScreen />
+            </>
+          </VitrineTema>
         }
       />
       {/* Link definitivo do agente provisionado (macro #10, subtarefa 3):
@@ -90,10 +108,12 @@ export function AppRoutes(): ReactNode {
       <Route
         path="/vitrine-ia/agente/:agenteId"
         element={
-          <>
-            <VitrineMeta />
-            <AgentePublicaScreen />
-          </>
+          <VitrineTema>
+            <>
+              <VitrineMeta />
+              <AgentePublicaScreen />
+            </>
+          </VitrineTema>
         }
       />
 
