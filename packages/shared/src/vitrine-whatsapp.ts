@@ -40,7 +40,7 @@ export type VitrineWhatsappStatusPareamento = z.infer<
 >
 
 /** Enum `alcance` de `configuracoes_whatsapp` (schema.ts). */
-export const vitrineWhatsappAlcanceSchema = z.enum(["todos", "whitelist"])
+export const vitrineWhatsappAlcanceSchema = z.enum(["todos", "whitelist", "lista_negra"])
 export type VitrineWhatsappAlcance = z.infer<typeof vitrineWhatsappAlcanceSchema>
 
 /**
@@ -53,24 +53,43 @@ export const VITRINE_E164_REGEX = /^\+[1-9]\d{6,14}$/
 /** Máximo de números na whitelist (limite operacional do bloco propagado). */
 export const VITRINE_WHATSAPP_WHITELIST_MAX = 100
 
+/** Máximo de números na lista negra (espelho do limite da whitelist). */
+export const VITRINE_WHATSAPP_BLACKLIST_MAX = 100
+
+/** Elemento de lista de números E.164 (mesma regra para whitelist e bloqueados). */
+const numeroE164Schema = z
+  .string()
+  .regex(VITRINE_E164_REGEX, "Número inválido: use E.164 (ex.: +5511999998888)")
+
 /** Lista E.164 da whitelist (opcional no request; regra por alcance no refine). */
 const numerosPermitidosSchema = z
-  .array(z.string().regex(VITRINE_E164_REGEX, "Número inválido: use E.164 (ex.: +5511999998888)"))
+  .array(numeroE164Schema)
   .max(VITRINE_WHATSAPP_WHITELIST_MAX, `Whitelist aceita no máximo ${VITRINE_WHATSAPP_WHITELIST_MAX} números`)
+
+/** Lista E.164 de números bloqueados (opcional no request; regra por alcance no refine). */
+const numerosBloqueadosSchema = z
+  .array(numeroE164Schema)
+  .max(VITRINE_WHATSAPP_BLACKLIST_MAX, `Lista negra aceita no máximo ${VITRINE_WHATSAPP_BLACKLIST_MAX} números`)
 
 /**
  * Corpo de PUT .../whatsapp/alcance (strict — chaves extras/de fluxo são
- * rejeitadas com 400). `whitelist` exige lista não vazia; `todos` não pode
- * trazer números (estado ambíguo não persiste).
+ * rejeitadas com 400). `whitelist` exige lista não vazia de permitidos;
+ * `lista_negra` exige lista não vazia de bloqueados; `todos` não pode
+ * trazer nenhuma das duas listas (estado ambíguo não persiste).
  */
 export const vitrineWhatsappAlcanceRequestSchema = z
   .object({
     alcance: vitrineWhatsappAlcanceSchema,
     numerosPermitidos: numerosPermitidosSchema.optional(),
+    numerosBloqueados: numerosBloqueadosSchema.optional(),
   })
   .strict()
   .superRefine((valor, ctx) => {
-    for (const problema of validarAlcanceWhatsapp(valor.alcance, valor.numerosPermitidos)) {
+    for (const problema of validarAlcanceWhatsapp(
+      valor.alcance,
+      valor.numerosPermitidos,
+      valor.numerosBloqueados,
+    )) {
       ctx.addIssue({ code: "custom", message: problema })
     }
   })
@@ -78,11 +97,18 @@ export type VitrineWhatsappAlcanceRequest = z.infer<
   typeof vitrineWhatsappAlcanceRequestSchema
 >
 
-/** Resposta de PUT .../whatsapp/alcance — o estado efetivamente gravado. */
+/**
+ * Resposta de PUT .../whatsapp/alcance — o estado efetivamente gravado.
+ * `numerosBloqueados` é opcional no RESPONSE por compatibilidade aditiva:
+ * consumidores e persistência que ainda não conhecem a coluna (subtarefa de
+ * schema/migration) continuam válidos; quem já conheceu deve sempre emitir
+ * o campo (`null` ou a lista).
+ */
 export const vitrineWhatsappAlcanceRespostaSchema = z
   .object({
     alcance: vitrineWhatsappAlcanceSchema,
     numerosPermitidos: z.array(z.string()).nullable(),
+    numerosBloqueados: z.array(z.string()).nullable().optional(),
   })
   .strict()
 export type VitrineWhatsappAlcanceResposta = z.infer<
@@ -101,8 +127,10 @@ export type VitrineWhatsappQrResposta = z.infer<typeof vitrineWhatsappQrResposta
 /**
  * Resposta de GET .../whatsapp (poll). `qr`/`expiresAt` vêm do cache
  * efêmero enquanto o QR é válido — ausentes após restart do processo ou
- * pareamento; `alcance`/`numerosPermitidos` acompanham para a tela de
- * acompanhamento refletir o estado em uma única chamada.
+ * pareamento; `alcance`/`numerosPermitidos`/`numerosBloqueados` acompanham
+ * para a tela de acompanhamento refletir o estado em uma única chamada.
+ * `numerosBloqueados` é opcional no response (mesmo padrão do contrato de
+ * alcance: aditivo até a coluna `numeros_bloqueados` existir).
  */
 export const vitrineWhatsappPollRespostaSchema = z
   .object({
@@ -111,6 +139,7 @@ export const vitrineWhatsappPollRespostaSchema = z
     expiresAt: z.string().datetime({ offset: true }).nullable(),
     alcance: vitrineWhatsappAlcanceSchema,
     numerosPermitidos: z.array(z.string()).nullable(),
+    numerosBloqueados: z.array(z.string()).nullable().optional(),
   })
   .strict()
 export type VitrineWhatsappPollResposta = z.infer<
@@ -133,44 +162,100 @@ export function isE164(valor: unknown): valor is string {
  * `VitrineIaEscopo.validarEscrita`/`validarAtualizacao`). Devolve a lista
  * de problemas (vazia = válido); nunca lança.
  *
- * Aceita a lista já parseada OU string JSON (coluna `numeros_permitidos`
- * pode chegar dos dois modos conforme o driver).
+ * Regras por alcance:
+ * - `whitelist`: exige `numerosPermitidos` não vazio, E.164, no máximo
+ *   `VITRINE_WHATSAPP_WHITELIST_MAX`; não aceita lista negra.
+ * - `lista_negra`: exige `numerosBloqueados` não vazio, E.164, no máximo
+ *   `VITRINE_WHATSAPP_BLACKLIST_MAX`; não aceita whitelist.
+ * - `todos`: não aceita NENHUMA das duas listas.
+ *
+ * Cada lista pode chegar já parseada OU como string JSON (colunas
+ * `numeros_permitidos`/`numeros_bloqueados` podem chegar dos dois modos
+ * conforme o driver). Chamadores legados de 2 argumentos
+ * (`validarAlcanceWhatsapp(alcance, numeros)`) continuam válidos — o
+ * terceiro parâmetro (lista negra) é opcional.
  */
 export function validarAlcanceWhatsapp(
   alcance: unknown,
-  numeros: unknown,
+  numeros?: unknown,
+  numerosBloqueados?: unknown,
 ): string[] {
   const problemas: string[] = []
-  if (alcance !== "todos" && alcance !== "whitelist") {
-    problemas.push("alcance deve ser 'todos' ou 'whitelist'")
+  if (
+    alcance !== "todos" &&
+    alcance !== "whitelist" &&
+    alcance !== "lista_negra"
+  ) {
+    problemas.push("alcance deve ser 'todos', 'whitelist' ou 'lista_negra'")
     return problemas
   }
-  const lista = normalizarListaNumeros(numeros)
+  const listaPermitidos = normalizarListaNumeros(numeros)
+  const listaBloqueados = normalizarListaNumeros(numerosBloqueados)
+
   if (alcance === "whitelist") {
-    if (!lista) {
+    if (!listaPermitidos) {
       problemas.push(
         "whitelist exige numerosPermitidos: lista não vazia de números E.164 (ex.: +5511999998888)",
       )
-    } else if (lista.length === 0) {
+    } else if (listaPermitidos.length === 0) {
       problemas.push(
         "whitelist exige ao menos um número em numerosPermitidos",
       )
-    } else if (lista.length > VITRINE_WHATSAPP_WHITELIST_MAX) {
+    } else if (listaPermitidos.length > VITRINE_WHATSAPP_WHITELIST_MAX) {
       problemas.push(
         `whitelist aceita no máximo ${VITRINE_WHATSAPP_WHITELIST_MAX} números`,
       )
     } else {
-      const invalidos = lista.filter((n) => !isE164(n))
+      const invalidos = listaPermitidos.filter((n) => !isE164(n))
       if (invalidos.length > 0) {
         problemas.push(
           `números fora do formato E.164: ${invalidos.join(", ")} (use +DDD número, ex.: +5511999998888)`,
         )
       }
     }
-  } else if (lista && lista.length > 0) {
-    problemas.push(
-      "alcance 'todos' não usa numerosPermitidos — remova a lista ou troque o alcance para 'whitelist'",
-    )
+    if (listaBloqueados && listaBloqueados.length > 0) {
+      problemas.push(
+        "alcance 'whitelist' não usa numerosBloqueados — remova a lista ou troque o alcance para 'lista_negra'",
+      )
+    }
+  } else if (alcance === "lista_negra") {
+    if (!listaBloqueados) {
+      problemas.push(
+        "lista_negra exige numerosBloqueados: lista não vazia de números E.164 bloqueados (ex.: +5511999998888)",
+      )
+    } else if (listaBloqueados.length === 0) {
+      problemas.push(
+        "lista_negra exige ao menos um número em numerosBloqueados",
+      )
+    } else if (listaBloqueados.length > VITRINE_WHATSAPP_BLACKLIST_MAX) {
+      problemas.push(
+        `lista_negra aceita no máximo ${VITRINE_WHATSAPP_BLACKLIST_MAX} números`,
+      )
+    } else {
+      const invalidos = listaBloqueados.filter((n) => !isE164(n))
+      if (invalidos.length > 0) {
+        problemas.push(
+          `números fora do formato E.164: ${invalidos.join(", ")} (use +DDD número, ex.: +5511999998888)`,
+        )
+      }
+    }
+    if (listaPermitidos && listaPermitidos.length > 0) {
+      problemas.push(
+        "alcance 'lista_negra' não usa numerosPermitidos — remova a lista ou troque o alcance para 'whitelist'",
+      )
+    }
+  } else {
+    // 'todos': nenhuma lista é aceita.
+    if (listaPermitidos && listaPermitidos.length > 0) {
+      problemas.push(
+        "alcance 'todos' não usa numerosPermitidos — remova a lista ou troque o alcance para 'whitelist'",
+      )
+    }
+    if (listaBloqueados && listaBloqueados.length > 0) {
+      problemas.push(
+        "alcance 'todos' não usa numerosBloqueados — remova a lista ou troque o alcance para 'lista_negra'",
+      )
+    }
   }
   return problemas
 }

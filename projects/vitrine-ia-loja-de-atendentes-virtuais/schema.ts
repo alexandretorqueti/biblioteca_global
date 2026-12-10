@@ -393,11 +393,13 @@ export const configuracoesWhatsapp = mysqlTable(
     ])
       .notNull()
       .default("pendente"),
-    alcance: mysqlEnum("alcance", ["todos", "whitelist"])
+    alcance: mysqlEnum("alcance", ["todos", "whitelist", "lista_negra"])
       .notNull()
       .default("todos"),
     /** Lista de números E.164 permitidos quando alcance = whitelist. */
     numerosPermitidos: json("numeros_permitidos"),
+    /** Lista de números E.164 bloqueados quando alcance = lista_negra. */
+    numerosBloqueados: json("numeros_bloqueados"),
     ultimoQrGeradoEm: datetime("ultimo_qr_gerado_em"),
   },
   (tabela) => [unique("configuracoes_whatsapp_agente_unico").on(tabela.agenteId)],
@@ -740,6 +742,10 @@ export const annotations: FormAnnotationsPorTabela = {
     numeros_permitidos: {
       label: "Números permitidos",
       helperText: "Lista E.164 obrigatória quando o alcance é whitelist",
+    },
+    numeros_bloqueados: {
+      label: "Números bloqueados",
+      helperText: "Lista E.164 obrigatória quando o alcance é lista_negra",
     },
     ultimo_qr_gerado_em: {
       label: "Último QR gerado em",

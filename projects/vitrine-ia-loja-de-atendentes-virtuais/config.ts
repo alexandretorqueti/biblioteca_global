@@ -574,6 +574,7 @@ const configBase: GeradorSistemaConfig = {
                     options: [
                       { label: "Todos", value: "todos" },
                       { label: "Whitelist", value: "whitelist" },
+                      { label: "Lista negra", value: "lista_negra" },
                     ],
                   },
                   {
@@ -582,6 +583,13 @@ const configBase: GeradorSistemaConfig = {
                     type: "json",
                     required: false,
                     helperText: 'Lista E.164 obrigatória quando o alcance é whitelist. Ex.: ["+5521988161553"]',
+                  },
+                  {
+                    name: "numerosBloqueados",
+                    label: "Números bloqueados",
+                    type: "json",
+                    required: false,
+                    helperText: 'Lista E.164 obrigatória quando o alcance é lista_negra. Ex.: ["+5521988161553"]',
                   },
                   {
                     name: "ultimoQrGeradoEm",
@@ -682,8 +690,9 @@ const configBase: GeradorSistemaConfig = {
     // ========================================================================
     // CLIENTE — self-service do cliente da vitrine (tarefa "Ambiente
     // Administrativo do Cliente"). Rotas com roleFilter: só o perfil do
-    // cliente vinculado à compra vê este grupo — «Meus Dados» (subtarefa 3)
-    // e «Treinamento» (subtarefa 5), única surface visível deste grupo.
+    // cliente vinculado à compra vê este grupo — «Meus Dados» (subtarefa 3),
+    // «Treinamento» (subtarefa 5) e «WhatsApp» (subtarefa 6), única surface
+    // visível deste grupo.
     // ========================================================================
     {
       id: "cliente",
@@ -704,6 +713,14 @@ const configBase: GeradorSistemaConfig = {
           icon: "description",
           roleFilter: ["visualizador"],
           screen: { kind: "custom", componentId: "vitrine-cliente-treinamento" },
+        },
+        {
+          id: "whatsapp",
+          label: "WhatsApp",
+          path: "whatsapp",
+          icon: "groups",
+          roleFilter: ["visualizador"],
+          screen: { kind: "custom", componentId: "vitrine-cliente-whatsapp" },
         },
       ],
     },

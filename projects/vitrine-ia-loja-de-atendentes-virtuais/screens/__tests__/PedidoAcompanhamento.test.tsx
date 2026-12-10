@@ -76,8 +76,17 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
             estado.erroAlcance.message,
           )
         }
-        const corpo = opts?.body as { alcance: "todos" | "whitelist"; numerosPermitidos?: string[] }
-        return { alcance: corpo.alcance, numerosPermitidos: corpo.numerosPermitidos ?? null }
+        const corpo = opts?.body as {
+          alcance: "todos" | "whitelist" | "lista_negra"
+          numerosPermitidos?: string[]
+          numerosBloqueados?: string[]
+        }
+        // Eco espelhando o backend: cada modo carrega só a própria lista.
+        return {
+          alcance: corpo.alcance,
+          numerosPermitidos: corpo.numerosPermitidos ?? null,
+          numerosBloqueados: corpo.numerosBloqueados ?? null,
+        }
       }
       if (!sufixo && method === "GET") {
         if (estado.erroWhatsapp) {
@@ -131,8 +140,9 @@ function pollWhatsapp(
     statusPareamento: "pendente" | "qr_gerado" | "pareado" | "expirado"
     qr: string | null
     expiresAt: string | null
-    alcance: "todos" | "whitelist"
+    alcance: "todos" | "whitelist" | "lista_negra"
     numerosPermitidos: string[] | null
+    numerosBloqueados: string[] | null
   }> = {},
 ) {
   return {
@@ -141,6 +151,7 @@ function pollWhatsapp(
     expiresAt: null as string | null,
     alcance: "todos" as const,
     numerosPermitidos: null as string[] | null,
+    numerosBloqueados: null as string[] | null,
     ...parcial,
   }
 }
@@ -679,6 +690,80 @@ describe("PedidoAcompanhamento — seção WhatsApp (pareamento QR e alcance)", 
     })
     renderizar()
     await screen.findByTestId("lista-numeros")
+    await userEvent.type(screen.getByTestId("campo-numero"), "11999998888")
+    await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
+    expect(await screen.findByTestId("erro-adicionar-numero")).toHaveTextContent("já está na lista")
+  })
+
+  it("lista negra: três modos no grupo, editor próprio e body strict no PUT", async () => {
+    pedidoEntregue()
+    renderizar()
+    await esperarCargaInicial()
+
+    // Os três rádios convivem (contrato shared dos três modos).
+    expect(screen.getByLabelText("Todos os números")).toBeInTheDocument()
+    expect(screen.getByLabelText("Somente minha lista")).toBeInTheDocument()
+    expect(
+      screen.getByLabelText("Lista negra (não responder a estes números)"),
+    ).toBeInTheDocument()
+
+    await userEvent.click(
+      screen.getByLabelText("Lista negra (não responder a estes números)"),
+    )
+    expect(screen.getByTestId("editor-lista-negra")).toBeInTheDocument()
+    await userEvent.type(screen.getByTestId("campo-numero"), "11999998888")
+    await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
+    expect(screen.getByTestId("lista-bloqueados")).toHaveTextContent("+5511999998888")
+
+    await userEvent.click(screen.getByTestId("botao-salvar-alcance"))
+    await waitFor(() => expect(estado.alcancesEnviados).toHaveLength(1))
+    expect(estado.alcancesEnviados[0]).toEqual({
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5511999998888"],
+    })
+    expect(await screen.findByTestId("sucesso-alcance")).toBeInTheDocument()
+    // A lista exibida é a persistida no eco da resposta.
+    expect(screen.getByTestId("lista-bloqueados")).toHaveTextContent("+5511999998888")
+  })
+
+  it("lista negra sem números é recusada: erro claro e nenhuma requisição", async () => {
+    pedidoEntregue()
+    renderizar()
+    await esperarCargaInicial()
+
+    await userEvent.click(
+      screen.getByLabelText("Lista negra (não responder a estes números)"),
+    )
+    await userEvent.click(screen.getByTestId("botao-salvar-alcance"))
+    expect(await screen.findByTestId("erro-alcance")).toHaveTextContent(
+      "ao menos um número bloqueado",
+    )
+    expect(estado.alcancesEnviados).toEqual([])
+  })
+
+  it("carga inicial com lista_negra persistida exibe o modo e os chips", async () => {
+    pedidoEntregue()
+    estado.whatsapp = pollWhatsapp({
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5521988887777"],
+    })
+    renderizar()
+    expect(await screen.findByTestId("lista-bloqueados")).toHaveTextContent("+5521988887777")
+    expect(
+      screen.getByLabelText("Lista negra (não responder a estes números)"),
+    ).toBeChecked()
+    // A whitelist local fica vazia — cada modo tem a própria lista em edição.
+    expect(screen.queryByTestId("lista-numeros")).not.toBeInTheDocument()
+  })
+
+  it("número duplicado na lista negra é recusado localmente", async () => {
+    pedidoEntregue()
+    estado.whatsapp = pollWhatsapp({
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5511999998888"],
+    })
+    renderizar()
+    await screen.findByTestId("lista-bloqueados")
     await userEvent.type(screen.getByTestId("campo-numero"), "11999998888")
     await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
     expect(await screen.findByTestId("erro-adicionar-numero")).toHaveTextContent("já está na lista")

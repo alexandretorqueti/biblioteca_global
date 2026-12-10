@@ -1,4 +1,9 @@
 import { z } from "zod"
+import {
+  VITRINE_E164_REGEX,
+  VITRINE_WHATSAPP_BLACKLIST_MAX,
+  vitrineWhatsappAlcanceSchema,
+} from "./vitrine-whatsapp"
 
 export const tenantCanalWhatsappEstadoSchema = z.enum([
   "pareando",
@@ -82,6 +87,31 @@ export type WhatsappProvisionRequest = z.infer<typeof whatsappProvisionRequestSc
 
 export const whatsappDeleteResponseSchema = z.object({ ok: z.literal(true) }).strict()
 export type WhatsappDeleteResponse = z.infer<typeof whatsappDeleteResponseSchema>
+
+/**
+ * Corpo de POST /api/whatsapp/policy — ENDURECIMENTO NO GATEWAY/BFF: a IA
+ * só responde aos números de `bloqueados` NUNCA quando `alcance` é
+ * `lista_negra`; `todos` não traz lista; `whitelist` segue a regra do
+ * contrato público da vitrine. `bloqueados` usa o MESMO padrão E.164 e
+ * limite da whitelist (novo `VITRINE_WHATSAPP_BLACKLIST_MAX` espelhado).
+ */
+export const whatsappPoliticaRequestSchema = z
+  .object({
+    accountId: accountIdSchema,
+    bloqueados: z
+      .array(
+        z
+          .string()
+          .regex(VITRINE_E164_REGEX, "Número inválido: use E.164 (ex.: +5511999998888)"),
+      )
+      .max(
+        VITRINE_WHATSAPP_BLACKLIST_MAX,
+        `Lista negra aceita no máximo ${VITRINE_WHATSAPP_BLACKLIST_MAX} números`,
+      ),
+    alcance: vitrineWhatsappAlcanceSchema,
+  })
+  .strict()
+export type WhatsappPoliticaRequest = z.infer<typeof whatsappPoliticaRequestSchema>
 
 /** Retorna somente dígitos e rejeita números que não sejam BR com DDD. */
 export function normalizeBrPhone(value: string): string {

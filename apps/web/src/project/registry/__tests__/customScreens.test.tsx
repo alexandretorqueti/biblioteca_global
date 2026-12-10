@@ -105,6 +105,7 @@ describe("registry de telas custom", () => {
       "vitrine-planos-produto-admin",
       "vitrine-cliente-meus-dados",
       "vitrine-cliente-treinamento",
+      "vitrine-cliente-whatsapp",
     ])
 
     for (const id of ids) {
