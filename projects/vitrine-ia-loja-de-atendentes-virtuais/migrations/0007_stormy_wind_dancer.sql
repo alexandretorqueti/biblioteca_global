@@ -1,0 +1,1 @@
+ALTER TABLE `pedidos` ADD `nome_agente` varchar(60);

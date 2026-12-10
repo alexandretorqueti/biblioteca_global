@@ -25,6 +25,7 @@ const consolo = () =>
 const PRENDIMENTO_COMPLETO = {
   nomeNegocio: "Barbearia Navalha de Ouro",
   nomeContato: "João da Silva",
+  nomeAgente: "Isabel",
   email: "joao@navalhadeouro.com.br",
   telefone: "(21) 98816-1553",
   plano: "Pro",
@@ -61,6 +62,25 @@ describe("vitrineIsaMensagemSchema — mensagens válidas", () => {
     if (resultado.success) {
       expect(resultado.data).toMatchObject({ campos: { nomeNegocio: "Barbearia" } })
     }
+  })
+
+  it("absorve nomeAgente automaticamente (opcional incremental, espelho de dados)", () => {
+    expect(vitrineIsaCamposSchema.safeParse({ nomeAgente: "Ava" }).success).toBe(true)
+    expect(
+      vitrineIsaMensagemSchema.safeParse({
+        versao: VITRINE_ISA_VERSAO,
+        tipo: "preenchimento",
+        campos: { nomeAgente: "Ava" },
+      }).success,
+    ).toBe(true)
+    // Limites espelhados de vitrine-pedidos: min 2 e max 60.
+    expect(vitrineIsaCamposSchema.safeParse({ nomeAgente: "a" }).success).toBe(false)
+    expect(
+      vitrineIsaCamposSchema.safeParse({ nomeAgente: "a".repeat(61) }).success,
+    ).toBe(false)
+    expect(
+      vitrineIsaCamposSchema.safeParse({ nomeAgente: "a".repeat(60) }).success,
+    ).toBe(true)
   })
 
   it("versão é a constante 'vitrine-isa/v1'", () => {
@@ -149,6 +169,9 @@ describe("vitrineIsaMensagemSchema — rejeições", () => {
     ).toBe(false)
     expect(
       vitrineIsaCamposSchema.safeParse({ plano: "x".repeat(121) }).success,
+    ).toBe(false)
+    expect(
+      vitrineIsaCamposSchema.safeParse({ nomeAgente: "x".repeat(61) }).success,
     ).toBe(false)
     expect(
       vitrineIsaCamposSchema.safeParse({

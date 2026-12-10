@@ -415,6 +415,9 @@ export class VitrineClienteTreinamentoService {
           telefone: pedidos.telefone,
           informacoesNegocio: pedidos.informacoesNegocio,
           ciclo: pedidos.ciclo,
+          // task-p16-1254: recomposição mantém o nome escolhido pelo cliente
+          // (sem isso, o próximo treinamento reverteria para o nome forjado).
+          nomeAgente: pedidos.nomeAgente,
           planoNome: planos.nome,
         })
         .from(pedidos)
@@ -433,6 +436,7 @@ export class VitrineClienteTreinamentoService {
           linhaPedido.informacoesNegocio == null ? null : String(linhaPedido.informacoesNegocio),
         ciclo: linhaPedido.ciclo as PedidoParaContexto["ciclo"],
         planoNome: linhaPedido.planoNome == null ? "plano" : String(linhaPedido.planoNome),
+        nomeAgente: linhaPedido.nomeAgente == null ? null : String(linhaPedido.nomeAgente),
       }
 
       const linhasDocumentos = await db

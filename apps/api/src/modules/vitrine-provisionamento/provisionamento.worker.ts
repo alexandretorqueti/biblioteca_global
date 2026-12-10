@@ -106,6 +106,8 @@ interface LinhaPedido {
   ciclo: "mensal" | "anual"
   planoId: number
   tokenAcompanhamento: string
+  /** Nome escolhido pelo cliente (task-p16-1254; `null` = pedido legado). */
+  nomeAgente: string | null
 }
 
 interface LinhaAgente {
@@ -336,11 +338,14 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
       informacoesNegocio: pedido.informacoesNegocio,
       ciclo: pedido.ciclo,
       planoNome,
+      nomeAgente: pedido.nomeAgente,
     }
 
     // 2) Personalidade via contrato v1 (falha propaga → retry/backoff do worker).
     const personalidade = await this.personalidade.gerarPersonalidade({
       nomeNegocio: pedidoContexto.nomeNegocio,
+      // task-p16-1254: nome escolhido orienta o provedor (quando informado).
+      ...(pedidoContexto.nomeAgente ? { nomeAgente: pedidoContexto.nomeAgente } : {}),
       descricaoNegocio: comporDescricaoNegocio(pedidoContexto),
       ...this.textoLivreDoPedido(documentosDoPedido),
       ...this.arquivosDoPedido(documentosDoPedido),
@@ -577,6 +582,7 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
         informacoesNegocio: pedidos.informacoesNegocio,
         ciclo: pedidos.ciclo,
         planoId: pedidos.planoId,
+        nomeAgente: pedidos.nomeAgente,
         tokenAcompanhamento: pedidos.tokenAcompanhamento,
       })
       .from(pedidos)
@@ -594,6 +600,7 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
       informacoesNegocio: linha.informacoesNegocio == null ? null : String(linha.informacoesNegocio),
       ciclo: linha.ciclo as "mensal" | "anual",
       planoId: Number(linha.planoId),
+      nomeAgente: linha.nomeAgente == null ? null : String(linha.nomeAgente),
       tokenAcompanhamento: String(linha.tokenAcompanhamento ?? ""),
     }
   }
