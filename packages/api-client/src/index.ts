@@ -69,3 +69,8 @@ export {
   VitrineClienteTreinamentoClient,
   createVitrineClienteTreinamentoClient,
 } from "./vitrine-cliente-treinamento-client"
+export {
+  vitrineClienteWhatsappConsultar,
+  vitrineClienteWhatsappDefinirAlcance,
+  vitrineClienteWhatsappGerarQr,
+} from "./vitrine-cliente-whatsapp-client"
