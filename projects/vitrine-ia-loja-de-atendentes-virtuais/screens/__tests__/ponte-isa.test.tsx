@@ -166,6 +166,11 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
     opts?: { body?: unknown },
   ): Promise<unknown> => {
     estado.chamadas.push({ method, path, body: opts?.body })
+    // Identidade pública (subtarefa 5): sem nome/foto configurados — a ponte
+    // é testada com o rótulo genérico, igual ao comportamento anterior.
+    if (path.startsWith("/vitrine/agente/") && path.endsWith("/identidade")) {
+      return { nome: null, fotoDataUrl: null }
+    }
     if (path === "/session") return { chatId: "chat-visitante-1", existing: false }
     if (path === "/chat/send") return { ok: true, messageId: "msg-1" }
     if (path === "/site-visit") return { ok: true }
@@ -201,6 +206,9 @@ const restauracoes: Array<() => void> = []
 
 async function enviarMensagem(texto: string) {
   const campo = await screen.findByPlaceholderText("Digite sua mensagem...")
+  // A tela monta o chat após resolver a identidade; o campo fica habilitado
+  // quando a visita inicial termina — esperar antes de digitar (subtarefa 5).
+  await waitFor(() => expect(campo).toBeEnabled())
   await userEvent.type(campo, texto)
   await userEvent.click(screen.getByRole("button", { name: "Enviar mensagem" }))
 }

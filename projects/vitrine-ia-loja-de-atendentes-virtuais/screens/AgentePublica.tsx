@@ -24,16 +24,29 @@
  * `criarClienteComPonteIsa`, que extrai blocos ```vitrine-isa``` das
  * respostas do agente e os comunica ao host do iframe via postMessage —
  * transparente quando a página roda no topo (autoatendimento preservado).
+ *
+ * Identidade ("Melhorias no chat do atendente virtual", subtarefa 5): ao
+ * montar, a tela busca `GET /vitrine/agente/:id/identidade` via
+ * `buscarIdentidadeAgentePublica` (bundle.http, auth "none") e só então
+ * monta o `AgentChat` com `agent={{ id, name: nome ?? ROTULO, avatarUrl:
+ * fotoDataUrl }}` — o header e a saudação padrão do componente
+ * ("Olá! Eu sou ${agent.name}…") passam a usar o nome/escolha do cliente.
+ * Fallbacks: endpoint indisponível, erro ou `nome: null` → rótulo genérico
+ * sem foto, chat intacto; nunca se inventa dado no cliente.
  */
-import { useMemo, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { useParams } from "react-router-dom"
-import { Box, Container, Typography } from "@mui/material"
+import { Box, CircularProgress, Container, Typography } from "@mui/material"
 import { AgentChat } from "@biblioteca-global/ui"
-import { createAgentChatClient } from "@biblioteca-global/api-client"
+import {
+  buscarIdentidadeAgentePublica,
+  createAgentChatClient,
+} from "@biblioteca-global/api-client"
+import type { AgenteIdentidadePublica } from "@biblioteca-global/shared"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
 import { criarClienteComPonteIsa } from "./ponte-isa"
 
-/** Rótulo genérico do chat — a identidade do agente vive no runtime. */
+/** Rótulo genérico do chat — usado enquanto (ou se) não houver nome escolhido. */
 export const ROTULO_AGENTE_PUBLICO = "Atendente Virtual"
 
 /** UUID sem dependências (crypto quando disponível; senão PRNG local). */
@@ -75,6 +88,33 @@ export function obterVisitorKey(agenteId: string): string {
 export default function AgentePublica(): ReactNode {
   const { agenteId } = useParams<{ agenteId: string }>()
   const bundle = useApi()
+
+  // Identidade pública (nome/foto) carregada uma vez por agente; null =
+  // "não configurado ou endpoint indisponível" → fallbacks do componente.
+  const [identidade, setIdentidade] = useState<AgenteIdentidadePublica | null>(null)
+  const [identidadeCarregada, setIdentidadeCarregada] = useState(false)
+
+  useEffect(() => {
+    if (!agenteId || !bundle) return
+    let vigente = true
+    setIdentidade(null)
+    setIdentidadeCarregada(false)
+    void buscarIdentidadeAgentePublica(bundle.http, agenteId)
+      .then((dados) => {
+        if (vigente) setIdentidade(dados)
+      })
+      .catch(() => {
+        // Fallback silencioso: sem identidade confirmada o chat segue com o
+        // rótulo genérico — a página pública nunca fica quebrada por isso.
+        if (vigente) setIdentidade(null)
+      })
+      .finally(() => {
+        if (vigente) setIdentidadeCarregada(true)
+      })
+    return () => {
+      vigente = false
+    }
+  }, [agenteId, bundle])
 
   const client = useMemo(() => {
     if (!agenteId || !bundle) return undefined
@@ -120,6 +160,20 @@ export default function AgentePublica(): ReactNode {
     )
   }
 
+  // Estado de loading mínimo: o AgentChat só monta após a identidade ser
+  // resolvida (com sucesso ou fallback), para a saudação nascer com o nome
+  // certo e o header nunca "corrigir" o nome depois de exibido.
+  if (!identidadeCarregada) {
+    return (
+      <Box
+        data-testid="agente-carregando"
+        sx={{ height: "100dvh", display: "flex", alignItems: "center", justifyContent: "center" }}
+      >
+        <CircularProgress aria-label="Carregando atendente" />
+      </Box>
+    )
+  }
+
   return (
     <Box
       data-testid="pagina-agente"
@@ -133,7 +187,11 @@ export default function AgentePublica(): ReactNode {
       }}
     >
       <AgentChat
-        agent={{ id: agenteId, name: ROTULO_AGENTE_PUBLICO }}
+        agent={{
+          id: agenteId,
+          name: identidade?.nome ?? ROTULO_AGENTE_PUBLICO,
+          ...(identidade?.fotoDataUrl ? { avatarUrl: identidade.fotoDataUrl } : {}),
+        }}
         client={client}
         placeholder="Digite sua mensagem..."
         historyRefreshIntervalMs={5_000}
