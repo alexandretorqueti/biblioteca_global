@@ -14,6 +14,7 @@ import { agentes, projetosCaptados, tarefas, tarefaEventos, taskRuntimeFacts, su
 import { HelpDeskBridgeService } from "./helpdesk.bridge"
 import { RealtimeService } from "../realtime/realtime.service"
 import { type CasoConformidadeContrato } from "@biblioteca-global/shared"
+import { EnvService } from "../../config/env.service"
 import { GerenteAgentesService } from "../../../../../projects/gerenteagentes/api/gerenteagentes.service"
 import { TransbordoNotifier, type TransbordoResumo } from "../transbordo/transbordo.notifier"
 import { TransbordoService } from "../transbordo/transbordo.service"
@@ -31,6 +32,16 @@ import {
   type ContratoTarefaHelpDesk,
 } from "./helpdesk-tarefa-contrato"
 import { ehSolicitacaoAlteracao } from "./helpdesk-intencao-alteracao"
+import { classificarIntencaoAlteracaoLlm, type VereditoClassificadorIntencao } from "./helpdesk-classificador-intencao"
+
+/**
+ * Assinatura do vereditor de intenção por LLM pequeno (tarefa
+ * helpdesk-classifier-intencao-llm-1, subtarefa 2): recebe a pergunta âncora
+ * e devolve `sim` | `nao` | `indisponivel` — NUNCA lança (contrato de
+ * `classificarIntencaoAlteracaoLlm`). Injetável via construtor (mesmo
+ * padrão do `reconcilerConfig`) para as specs mockarem sem LLM real.
+ */
+export type ClassificadorIntencaoFn = (texto: string) => Promise<VereditoClassificadorIntencao>
 
 const { helpdeskSessoes: helpDeskSessionTable, helpdeskMensagens: helpDeskMessageTable, projetos: projectTable, usuarios: userTable } = coreSchema
 /** O catálogo de agentes/modelos do GerenteAgentes vive em projeto_640. */
@@ -104,6 +115,18 @@ export class HelpDeskService implements OnModuleInit {
     @Optional() private readonly transbordo?: TransbordoService,
     @Optional() private readonly transbordoNotifier?: TransbordoNotifier,
     @Optional() reconcilerConfig?: ReconcilerConfig,
+    // Vereditor de intenção por LLM pequeno (subtarefa 2 — tarefa 1258):
+    // parâmetro OPCIONAL no final (mesmo padrão do `reconcilerConfig`) — a
+    // ordem posicional dos argumentos anteriores fica INTACTA para as specs
+    // existentes. Quando ausente, o default é a chamada real via `EnvService`
+    // (@Inject opcional — specs que não o passam ficam com `undefined` e o
+    // default produz `indisponivel` SEM HTTP, já coberto pelo caminho
+    // conservador). `classificarIntencaoAlteracaoLlm` NUNCA lança.
+    // (Resolução de conflito do rebase sobre a base 2026-12-10: o tipo
+    // posicional do `reconcilerConfig` era literal inline nesta branch e
+    // passou a `ReconcilerConfig` nomeado na base — estruturalmente idêntico.)
+    @Optional() @Inject(EnvService) private readonly env?: EnvService,
+    @Optional() private readonly classificadorIntencao?: ClassificadorIntencaoFn,
   ) {
     this._reconcilerConfig = reconcilerConfig
     this.realtime?.setHelpDeskSnapshotProvider(async ({ sessionId, userId, projectId }) => {
@@ -131,6 +154,26 @@ export class HelpDeskService implements OnModuleInit {
       extendedIntervalMs: base.extendedIntervalMs ?? RECONCILER_EXTENDED_INTERVAL_MS,
       tetoAbsolutoMs: base.tetoAbsolutoMs ?? RECONCILER_TETO_ABSOLUTO_MS,
     }
+  }
+
+  /**
+   * Resolve o vereditor de intenção (subtarefa 2 — tarefa 1258): o injetado
+   * (specs) tem precedência; senão o default é a chamada real
+   * `classificarIntencaoAlteracaoLlm` com os valores do `EnvService`
+   * (getters opcionais com defaults seguros — nunca quebram o boot; URL
+   * vazia ⇒ `indisponivel` sem HTTP). Env ausente (construção sem injeção
+   * fora do runtime Nest) ⇒ também `indisponivel`, o caminho conservador já
+   * coberto pelo gate de fallback.
+   */
+  private resolverClassificadorIntencao(): ClassificadorIntencaoFn {
+    if (this.classificadorIntencao) return this.classificadorIntencao
+    const env = this.env
+    return (texto: string) =>
+      classificarIntencaoAlteracaoLlm(texto, {
+        url: env?.helpdeskClassifierUrl ?? "",
+        model: env?.helpdeskClassifierModel ?? "helpdesk-classifier-intencao-llm-1",
+        timeoutMs: env?.helpdeskClassifierTimeoutMs ?? 3000,
+      })
   }
 
   // ===========================================================================
@@ -403,6 +446,21 @@ export class HelpDeskService implements OnModuleInit {
       return { ok: true, messageId: jaPersistida.id, resposta: jaPersistida.text, reprocessada, tarefa: null }
     }
 
+    // ── Vereditor de intenção por LLM pequeno (subtarefa 2 — tarefa
+    // helpdesk-classifier-intencao-llm-1): UMA ÚNICA chamada por resposta
+    // persistida, logo após o parse do contrato e ANTES do bloco de retry.
+    // Consultado SOMENTE quando o regex trip-wire NÃO capturou
+    // (`!ehSolicitacaoAlteracao`) e as guardas de sempre valem (sem contrato,
+    // sem token, não reprocessada) — regex true NUNCA chama o classificador;
+    // contrato válido NUNCA chama. Memorizado em `vereditoClassificador`
+    // (mesma chamada alimenta o gate de retry, o fallback sem perda e a
+    // métrica — sem dupla consulta entre eles).
+    const regexIntencao = ehSolicitacaoAlteracao(perguntaAncora)
+    let vereditoClassificador: VereditoClassificadorIntencao | null = null
+    if (!contrato && !tokenPresente && !reprocessada && !regexIntencao) {
+      vereditoClassificador = await this.resolverClassificadorIntencao()(perguntaAncora)
+    }
+
     // Retry corretivo (subtarefa 3 — task helpdesk-contrato-garantias): quando
     // a resposta não contém NENHUM token de contrato e a pergunta é solicitação
     // clara de alteração, pede UMA única vez ao mesmo agente (mesma sessionKey)
@@ -414,8 +472,14 @@ export class HelpDeskService implements OnModuleInit {
     // apenas o contrato recuperado alimenta o caminho canônico abaixo, e o
     // texto visível permanece o da resposta original. Sem contrato recuperado,
     // o fluxo segue exatamente como antes (entrada do fallback sem perda).
+    //
+    // Gate estendido (tarefa 1258, subtarefa 2): regex OU veredito === 'sim'.
+    // O veredito `indisponivel` NÃO dispara retry: a ação conservadora exigida
+    // pela spec é criar draft + métrica `classifier_indisponivel`; retry em
+    // massa a cada consulta com o classificador fora do ar seria o custo
+    // evitado por esta decisão (documentada).
     let contratoRecuperado: ContratoTarefaHelpDesk | null = null
-    if (!contrato && !tokenPresente && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)) {
+    if (!contrato && !tokenPresente && !reprocessada && (regexIntencao || vereditoClassificador === "sim")) {
       contratoRecuperado = await this.tentarRetryContrato(input.sessaoId, input.sessionKey, input.cursor, sessao.projetoId)
     }
     const contratoEfetivo = contrato ?? contratoRecuperado
@@ -441,10 +505,19 @@ export class HelpDeskService implements OnModuleInit {
     // a âncora não é a pergunta daquela resposta. Detector negativo (consulta
     // pura) → comportamento atual, nenhuma tarefa. Falha na criação → mesmo
     // comportamento 1177 (aviso + evento tarefa_draft_falhou).
+    //
+    // Gate estendido (tarefa 1258, subtarefa 2): `regex OU veredito sim OU
+    // indisponivel` — o veredito do classificador LLM pequeno fecha a rede
+    // sem furos do trip-wire regex (incidente 2026-12-10: «bug na tela...»
+    // sem verbo imperativo escapou do regex). `indisponivel` entra pelo
+    // caminho CONSERVADOR (draft criado como suspeito — falso-positivo é
+    // apagável; falso-negativo, perder solicitação, não é) mas NÃO dispara
+    // retry (ver comentário do gate acima).
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
     let falhaTarefaDraft = false
-    const usaFallbackSemPerda = !contratoEfetivo && !reprocessada && ehSolicitacaoAlteracao(perguntaAncora)
+    const usaFallbackSemPerda = !contratoEfetivo && !reprocessada &&
+      (regexIntencao || vereditoClassificador === "sim" || vereditoClassificador === "indisponivel")
     if (contratoEfetivo || usaFallbackSemPerda) {
       const resultado = contratoEfetivo
         ? await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contratoEfetivo.titulo, contratoEfetivo.descricao)
@@ -502,13 +575,30 @@ export class HelpDeskService implements OnModuleInit {
     // persistida (a guarda de idempotência acima impede contagem dupla na
     // reingestão). Mede o CONTRATO emitido pelo agente — é independente de
     // `helpdesk.tarefa_draft_falhou`, que segue medindo a criação da tarefa.
+    //
+    // Extensão (tarefa 1258, subtarefa 2): no último ramo — sem contrato e sem
+    // token (caso que antes era `contrato_ausente_intencao_alteracao` quando o
+    // regex capturava, `null` quando não capturava) — o veredito do
+    // classificador mapeia para os novos casos: `sim` → `classifier_sim`,
+    // `nao` → `classifier_nao`, `indisponivel` → `classifier_indisponivel`,
+    // `null` (classificador não consultado: contrato presente, tokenPresente
+    // ou reprocessada) preserva o comportamento atual. Regex true mantém
+    // prioridade sobre o mapeamento (comportamento idêntico ao atual —
+    // `contrato_ausente_intencao_alteracao`; e regex true nunca consulta o
+    // classificador, logo o mapeamento é inatingível nesse ramo).
     const casoConformidade: CasoConformidadeContrato | null = contrato
       ? "contrato_valido"
       : tokenPresente
         ? "contrato_tenant_rejeitado"
-        : ehSolicitacaoAlteracao(perguntaAncora)
+        : regexIntencao
           ? "contrato_ausente_intencao_alteracao"
-          : null
+          : vereditoClassificador === "sim"
+            ? "classifier_sim"
+            : vereditoClassificador === "nao"
+              ? "classifier_nao"
+              : vereditoClassificador === "indisponivel"
+                ? "classifier_indisponivel"
+                : null
     if (casoConformidade) this.publicarConformidadeContrato(sessao, input.sessaoId, casoConformidade)
 
     return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }

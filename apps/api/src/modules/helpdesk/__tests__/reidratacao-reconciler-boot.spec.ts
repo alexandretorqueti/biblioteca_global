@@ -65,6 +65,8 @@ function makeService(
     undefined as never,
     undefined as never,
     undefined as never,
+    undefined as never,
+    async () => "nao",
   )
 
   // Espiona o agendamento (evita timers reais do reconciler no teste).

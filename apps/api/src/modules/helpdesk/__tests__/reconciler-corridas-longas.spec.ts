@@ -169,6 +169,13 @@ function makeReconcilerLong(options: ReconcilerLongOptions = {}) {
     undefined as never,
     undefined as never,
     options.reconcilerConfig,
+    // Vereditor de intenção (subtarefa 2 — tarefa 1258): estas specs testam o
+    // reconciler com `pergunta` neutra (detector negativo). Sem injeção, o
+    // veredito `indisponivel` ativaria o caminho conservador (draft + sufixo
+    // de falha) e mudaria o texto persistido — mesmo padrão das demais specs
+    // adaptadas (reidratacao-reconciler-boot, fallback-sem-perda-tarefa-draft).
+    undefined as never,
+    async () => "nao",
   )
   ;(service as unknown as { logger: { warn: (...a: unknown[]) => void } }).logger.warn = loggerWarn
   return { service, bridge, insercoes, publicarHelpDesk, loggerWarn, historico, coreDb }

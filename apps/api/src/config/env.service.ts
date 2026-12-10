@@ -619,6 +619,41 @@ export class EnvService {
     return this.required("YOUTUBE_OAUTH_REDIRECT_URL")
   }
 
+  // ── HelpDesk — classificador de intenção por LLM pequeno (tarefa 1258) ──
+  // Third julgador «vereditor» do fallback sem perda (incidente 2026-12-10,
+  // sessão helpdesk id 9): endpoint OpenAI-compat stateless, SEM persona e
+  // SEM ferramentas. Getters OPCIONAIS com defaults seguros — nunca
+  // `required()`, para não quebrar o boot quando o classificador está
+  // desligado. URL vazia ⇒ classificador desligado (caminho conservador).
+
+  /**
+   * Base URL do endpoint OpenAI-compat do classificador (ex.
+   * `http://host.docker.internal:1237/v1`). Default vazio = desligado — a
+   * chamada retorna `indisponivel` sem fazer HTTP.
+   */
+  get helpdeskClassifierUrl(): string {
+    return (this.config.get<string>("HELPDESK_CLASSIFIER_URL") ?? "").trim()
+  }
+
+  /** Nome do modelo pequeno/local usado pelo classificador (default canônico). */
+  get helpdeskClassifierModel(): string {
+    return (
+      (this.config.get<string>("HELPDESK_CLASSIFIER_MODEL") ?? "").trim() ||
+      "helpdesk-classifier-intencao-llm-1"
+    )
+  }
+
+  /**
+   * Timeout da chamada ao classificador em ms — default 3000, clamp 250..30000
+   * (mesma escola de validação dos demais getters de timeout). Valor
+   * inválido fora do clamp não derruba o boot: retorna o default.
+   */
+  get helpdeskClassifierTimeoutMs(): number {
+    const bruto = Number(this.config.get<string>("HELPDESK_CLASSIFIER_TIMEOUT_MS") ?? "3000")
+    if (!Number.isInteger(bruto) || bruto < 250 || bruto > 30_000) return 3000
+    return bruto
+  }
+
   get telegramBotToken(): string {
     return this.config.get<string>("TELEGRAM_BOT_TOKEN") ?? ""
   }

@@ -35,6 +35,10 @@ function makeService(options: {
   emProcessamento?: boolean
   /** Última pergunta do usuário no core (âncora do detector de intenção — subtarefa 3). */
   ultimaPerguntaCore?: string
+  /** Veredito do classificador de intenção (subtarefa 2 — tarefa 1258).
+   * Default `nao` — specs desta file testam o fluxo SEM veredito de LLM
+   * (o caminho conservador `indisponivel` tem spec própria: helpdesk-classificador-intencao.spec.ts). */
+  vereditoClassificador?: "sim" | "nao" | "indisponivel"
 }) {
   const catalogDb = {
     select: () => ({
@@ -143,6 +147,8 @@ function makeService(options: {
     undefined as never,
     undefined as never,
     options.reconcilerConfig,
+    undefined as never,
+    async () => options.vereditoClassificador ?? "nao",
   )
 
   return { service, bridge, realtime, insercoes, publicarHelpDesk, coreDb, factory }
@@ -529,6 +535,9 @@ describe("HelpDeskService — contrato de tarefa emitido pelo agente (subtarefa 
       base.realtime as never,
       undefined as never,
       undefined as never,
+      undefined as never,
+      undefined as never,
+      async () => "nao",
     )
     return { service, insercoes: base.insercoes, publicarHelpDesk: base.publicarHelpDesk, coreDb: base.coreDb, gerenteAgentes }
   }
@@ -683,6 +692,9 @@ describe("HelpDeskService — retry corretivo do contrato (subtarefa 3)", () => 
       base.realtime as never,
       undefined as never,
       undefined as never,
+      undefined as never,
+      undefined as never,
+      async () => "nao",
     )
     const persistir = () =>
       service.persistirRespostaAgente({

@@ -25,6 +25,10 @@ interface Opcoes {
   historico?: MensagemConsole[]
   tarefasExistentes?: TarefaExistente[]
   criadorTarefa?: ReturnType<typeof vi.fn>
+  /** Veredito do classificador de intenção (subtarefa 2 — tarefa 1258).
+   * Default `nao` — specs desta file testam anti-duplicidade, não o
+   * veredito de LLM (o caminho conservador `indisponivel` tem spec própria). */
+  vereditoClassificador?: "sim" | "nao" | "indisponivel"
 }
 
 function makeFactoryMock(options: Opcoes) {
@@ -149,6 +153,8 @@ function makeService(options: Opcoes = {}) {
     undefined as never,
     undefined as never,
     undefined as never,
+    undefined as never,
+    async () => options.vereditoClassificador ?? "nao",
   )
 
   return { service, bridge, realtime, insercoes, coreDb, factory, gerenteAgentes }

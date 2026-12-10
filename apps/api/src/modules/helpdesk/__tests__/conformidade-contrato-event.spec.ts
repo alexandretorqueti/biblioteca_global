@@ -4,12 +4,16 @@
 // `contrato_valido` (bloco recuperado pelo parser), `contrato_tenant_rejeitado`
 // (token presente, JSON irrecuperável) e `contrato_ausente_intencao_alteracao`
 // (sem token e última pergunta = solicitação de alteração pelo detector
-// `ehSolicitacaoAlteracao`). Um ÚNICO evento por resposta persistida, na mesma
-// base de `helpdesk.tarefa_draft_falhou` (publicarHelpDesk), com linha de log
-// estruturado correspondente; falha no publish nunca altera o resultado da
-// persistência.
+// `ehSolicitacaoAlteracao`). União EXTENDIDA (subtarefa 3 — tarefa
+// helpdesk-classifier-intencao-llm-1, R4): mais três casos do vereditor LLM
+// pequeno — `classifier_sim` / `classifier_nao` / `classifier_indisponivel` —
+// com os três casos antigos INTACTOS. Um ÚNICO evento por resposta persistida,
+// na mesma base de `helpdesk.tarefa_draft_falhou` (publicarHelpDesk), com
+// linha de log estruturado correspondente; falha no publish nunca altera o
+// resultado da persistência.
 import { describe, expect, it, vi, afterEach } from "vitest"
 import { Logger } from "@nestjs/common"
+import { CASOS_CONFORMIDADE_CONTRATO, helpDeskConformidadeContratoEventSchema } from "@biblioteca-global/shared"
 import { HelpDeskService } from "../helpdesk.service"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import { RealtimeService } from "../../realtime/realtime.service"
@@ -18,6 +22,10 @@ const BLOCO_CONTRATO_VALIDO = 'criar_tarefa {"titulo":"Exportar relatório em PD
 const BLOCO_CONTRATO_QUEBRADO = 'criar_tarefa {"titulo":"Exportar relatório", "descricao": sem aspas e sem fechar'
 const PERGUNTA_ALTERACAO = "adicione um botão de exportação em CSV"
 const PERGUNTA_CONSULTA = "como faço para consultar clientes?"
+/** Caso LITERAL do incidente 2026-12-10 — regex FALSE (ver spec irmã
+ * helpdesk-classificador-gate.spec.ts). */
+const PERGUNTA_INCIDENTE =
+  "bug na tela agente do pedido. ao clicar em editar o formulario de edicao aparece vazio."
 
 interface Opcoes {
   /** Resposta bruta do agente no console. */
@@ -28,6 +36,10 @@ interface Opcoes {
   jaPersistida?: boolean
   /** publicarHelpDesk lança quando chamado com o evento de conformidade. */
   falhaPublishConformidade?: boolean
+  /** Veredito do classificador de intenção (subtarefa 2 — tarefa 1258).
+   * Default `nao` — specs desta file testam o evento de conformidade do
+   * contrato, não o veredito de LLM. */
+  vereditoClassificador?: "sim" | "nao" | "indisponivel"
 }
 
 function makeService(options: Opcoes = {}) {
@@ -109,6 +121,8 @@ function makeService(options: Opcoes = {}) {
     undefined as never,
     undefined as never,
     undefined as never,
+    undefined as never,
+    async () => options.vereditoClassificador ?? "nao",
   )
 
   return { service, insercoes, publicarHelpDesk, gerenteAgentes }
@@ -180,16 +194,88 @@ describe("HelpDeskService — evento helpdesk.conformidade_contrato (subtarefa 2
     expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("contrato_ausente_intencao_alteracao")
   })
 
-  it("sem token + consulta pura (contrapositivo do detector) → NENHUM evento de conformidade", async () => {
+  it("sem token + consulta pura (contrapositivo do detector) + veredito NAO → UM evento caso=classifier_nao", async () => {
     const { service, publicarHelpDesk } = makeService({
       resposta: "Basta abrir a tela Clientes e usar a busca.",
       pergunta: PERGUNTA_CONSULTA,
+      vereditoClassificador: "nao",
     })
 
     const resultado = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
 
     expect(resultado.ok).toBe(true)
-    expect(eventosConformidade(publicarHelpDesk)).toHaveLength(0)
+    // R4 (tarefa 1258): o veredito NAO do classificador gera evento próprio
+    // `classifier_nao` — a métrica passa a medir TODOS os desfechos do
+    // vereditor, não só os que disparam ação.
+    const eventos = eventosConformidade(publicarHelpDesk)
+    expect(eventos).toHaveLength(1)
+    expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("classifier_nao")
+  })
+
+  it("sem token + pergunta do incidente (regex FALSE) + veredito SIM → UM evento caso=classifier_sim", async () => {
+    const { service, publicarHelpDesk, gerenteAgentes } = makeService({
+      resposta: "Entendi. Vou verificar isso com o time técnico.",
+      pergunta: PERGUNTA_INCIDENTE,
+      vereditoClassificador: "sim",
+    })
+
+    const resultado = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
+
+    expect(resultado.ok).toBe(true)
+    // R4 (tarefa 1258): foi o vereditor LLM que capturou o caso que o regex
+    // trip-wire deixou escapar (incidente 2026-12-10) — a métrica mede o
+    // veredito SIM; a draft é criada pelo fallback sem perda.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    const eventos = eventosConformidade(publicarHelpDesk)
+    expect(eventos).toHaveLength(1)
+    expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("classifier_sim")
+  })
+
+  it("sem token + pergunta do incidente + veredito INDISPONIVEL → UM evento caso=classifier_indisponivel", async () => {
+    const { service, publicarHelpDesk, gerenteAgentes } = makeService({
+      resposta: "Entendi. Vou verificar isso com o time técnico.",
+      pergunta: PERGUNTA_INCIDENTE,
+      vereditoClassificador: "indisponivel",
+    })
+
+    const resultado = await service.persistirRespostaAgente({ sessaoId: 1, sessionKey: "agent:agente:2_1", cursor: null, usuarioId: 1 })
+
+    expect(resultado.ok).toBe(true)
+    // R3/R4 (tarefa 1258): classifier fora do ar/configurado ⇒ caminho
+    // conservador (draft criada como suspeito) + caso próprio na métrica.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    const eventos = eventosConformidade(publicarHelpDesk)
+    expect(eventos).toHaveLength(1)
+    expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("classifier_indisponivel")
+  })
+
+  it("união extendida aceita pelo schema shared: 3 casos antigos INTACTOS + 3 novos classifier_*", () => {
+    // Ordem e conteúdo exatos do contrato compartilhado — os três casos
+    // antigos de helpdesk-contrato-garantias permanecem intatos e os três
+    // novos casos do vereditor LLM foram aceitos pelo schema.
+    expect(CASOS_CONFORMIDADE_CONTRATO).toEqual([
+      "contrato_valido",
+      "contrato_tenant_rejeitado",
+      "contrato_ausente_intencao_alteracao",
+      "classifier_sim",
+      "classifier_nao",
+      "classifier_indisponivel",
+    ])
+    // Cada caso (antigo ou novo) valida no schema Zod do evento de
+    // conformidade — prova de que os 3 novos são aceitos pelo contrato.
+    for (const caso of CASOS_CONFORMIDADE_CONTRATO) {
+      const parsed = helpDeskConformidadeContratoEventSchema.safeParse({
+        type: "helpdesk.conformidade_contrato",
+        payload: { sessaoId: 1, projetoId: 2, caso, timestamp: new Date().toISOString() },
+      })
+      expect(parsed.success, `caso=${caso}`).toBe(true)
+    }
+    // Caso fora da união continua rejeitado (a extensão não afrouxou o schema).
+    const invalido = helpDeskConformidadeContratoEventSchema.safeParse({
+      type: "helpdesk.conformidade_contrato",
+      payload: { sessaoId: 1, projetoId: 2, caso: "classifier_talvez", timestamp: new Date().toISOString() },
+    })
+    expect(invalido.success).toBe(false)
   })
 
   it("resposta já persistida (guarda de idempotência) → nenhum evento duplicado", async () => {

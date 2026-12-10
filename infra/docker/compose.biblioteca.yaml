@@ -162,6 +162,12 @@ services:
       MOTOR_API_PORT: ${MOTOR_API_PORT:-3010}
       # Raiz dos worktrees do motor-v3; mesmo local do v2 (workspace do gerente).
       MOTOR_WORKTREE_ROOT: ${MOTOR_WORKTREE_ROOT:-/data/workspace/projects/agentes/gerenteagentes/worktrees}
+      # HelpDesk — classificador de intenção por LLM pequeno (tarefa 1258):
+      # vereditor stateless do fallback sem perda. Vazio default =
+      # desligado (indisponivel → caminho conservador).
+      HELPDESK_CLASSIFIER_URL: ${HELPDESK_CLASSIFIER_URL:-}
+      HELPDESK_CLASSIFIER_MODEL: ${HELPDESK_CLASSIFIER_MODEL:-helpdesk-classifier-intencao-llm-1}
+      HELPDESK_CLASSIFIER_TIMEOUT_MS: ${HELPDESK_CLASSIFIER_TIMEOUT_MS:-3000}
       API_PORT: 3001
     depends_on:
       mysql:
