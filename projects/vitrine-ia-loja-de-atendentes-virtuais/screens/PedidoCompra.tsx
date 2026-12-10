@@ -595,11 +595,10 @@ export default function PedidoCompra(): ReactNode {
           }}
           error={Boolean(erros.nomeAgente)}
           helperText={erros.nomeAgente ?? ajudaCampo("nomeAgente", "Como a sua IA deve se chamar nos atendimentos")}
-          inputProps={{ maxLength: VITRINE_NOME_AGENTE_MAX }}
+          inputProps={{ maxLength: VITRINE_NOME_AGENTE_MAX, "data-testid": "campo-nome-agente" }}
           required
           fullWidth
           autoComplete="off"
-          data-testid="campo-nome-agente"
         />
         <TextField
           label="E-mail"

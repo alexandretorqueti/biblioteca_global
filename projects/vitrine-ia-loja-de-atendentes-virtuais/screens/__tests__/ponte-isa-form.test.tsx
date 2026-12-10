@@ -193,6 +193,34 @@ describe("usePonteIsaFormulario — preenchimento validado", () => {
     // Campo não editado pelo usuário aceita o re-preenchimento.
     expect(screen.getByLabelText(/^E-mail/)).toHaveValue("novo@isa.test")
   })
+
+  // Tarefa "Nome da IA" (subtarefa 3): o nome do agente é campo comum da
+  // ponte — pré-preenchimento editável, dica e prioridade do usuário iguais
+  // aos demais, sem qualquer default "ISA" no estado inicial.
+  it("pré-preenche o Nome do agente e a edição manual desmarca a dica", async () => {
+    const user = userEvent.setup()
+    renderizar()
+    await screen.findByTestId("arquivos-input")
+
+    // Estado inicial: vazio — nada de "ISA" ou default no campo.
+    const campo = screen.getByLabelText(/Nome do agente/)
+    expect(campo).toHaveValue("")
+
+    enviarMensagem(preenchimento({ nomeAgente: "Isabela" }))
+    expect(campo).toHaveValue("Isabela")
+    expect(campo).not.toBeDisabled()
+    expect(campo).not.toHaveAttribute("readonly")
+    expect(screen.getByText(DICA_ISA_CAMPO)).toBeInTheDocument()
+
+    // Edição manual subsequente desliga a dica...
+    await user.clear(campo)
+    await user.type(campo, "Bel")
+    expect(screen.queryByText(DICA_ISA_CAMPO)).not.toBeInTheDocument()
+
+    // ...e torna o campo pegajoso: re-preenchimento da ISA não sobrescreve.
+    enviarMensagem(preenchimento({ nomeAgente: "Nome que a ISA quis impor" }))
+    expect(campo).toHaveValue("Bel")
+  })
 })
 
 describe("usePonteIsaFormulario — descarte silencioso", () => {

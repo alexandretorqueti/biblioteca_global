@@ -182,6 +182,57 @@ describe("PedidoCompra", () => {
     await waitFor(() => expect(botao).toBeEnabled())
   })
 
+  it("bloqueia o envio com nome do agente ausente ou troçado, sem chamar a API", async () => {
+    const user = userEvent.setup()
+    // Último passo envia de verdade — o redirecionamento ao MP é no-op.
+    vi.stubGlobal("location", { ...window.location, assign: () => undefined })
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+
+      const campo = screen.getByLabelText(/Nome do agente/)
+      // Critério: nenhum valor default — o campo nasce vazio (nunca "ISA"),
+      // marcado como obrigatório e com o teto do contrato no input.
+      expect(campo).toHaveValue("")
+      expect(campo).toBeRequired()
+      expect(campo).toHaveAttribute("maxlength", "60")
+
+      await preencherCamposObrigatorios(user)
+      await user.click(screen.getByTestId("checkbox-lgpd"))
+      const botao = screen.getByTestId("botao-enviar")
+
+      // 1) Ausente: apaga o que a helper digitou.
+      await user.clear(campo)
+      await user.click(botao)
+      expect(await screen.findByText("Informe o nome do seu agente")).toBeInTheDocument()
+      expect(campo).toHaveAttribute("aria-invalid", "true")
+      expect(estado.formularios).toHaveLength(0)
+
+      // 2) Troçado curto (<2): mesma mensagem, ainda no próprio campo.
+      await user.type(campo, "A")
+      await user.click(botao)
+      await waitFor(() => expect(campo).toHaveAttribute("aria-invalid", "true"))
+      expect(screen.getByText("Informe o nome do seu agente")).toBeInTheDocument()
+      expect(estado.formularios).toHaveLength(0)
+
+      // 3) Troçado longo (>60): fireEvent contorna o maxLength nativo — a
+      // validação Zod do contrato é quem barra.
+      fireEvent.change(campo, { target: { value: "N".repeat(61) } })
+      await user.click(botao)
+      expect(await screen.findByText(/Nome do agente deve ter no máximo 60 caracteres/)).toBeInTheDocument()
+      expect(estado.formularios).toHaveLength(0)
+
+      // Nome válido destrava o envio (payload coberto no teste de multipart).
+      await user.clear(campo)
+      await user.type(campo, "Isabel")
+      await user.click(botao)
+      await waitFor(() => expect(estado.formularios).toHaveLength(1))
+      expect(screen.queryByText("Informe o nome do seu agente")).not.toBeInTheDocument()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("envia multipart, cria checkout e redireciona para o URL do MP", async () => {
     const user = userEvent.setup()
 
@@ -201,6 +252,10 @@ describe("PedidoCompra", () => {
       await user.click(screen.getByTestId("botao-enviar"))
 
       expect(estado.formularios).toHaveLength(1)
+      // Critério: o nome escolhido integra o JSON `dados` do multipart do POST
+      // /api/vitrine/pedidos (mesmo dado que a IA usará para se apresentar).
+      const dadosPedido = JSON.parse(String(estado.formularios[0].get("dados"))) as Record<string, unknown>
+      expect(dadosPedido.nomeAgente).toBe("Isabel")
       expect(estado.checkoutsCriados).toEqual([TOKEN])
       expect(urlRedirecionada).toBe(
         "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
