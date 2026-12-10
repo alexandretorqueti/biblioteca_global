@@ -1013,3 +1013,103 @@ describe("propagarAlcancePorConfig — REQ-D-009 pelo CRUD do painel", () => {
     ).rejects.toThrow(ConflictException)
   })
 })
+
+// ============================================================================
+// Superfície do CLIENTE autenticado (*PorAgente) — subtarefa 4
+// ============================================================================
+
+describe("superfície *PorAgente — mesmo núcleo sem token de acompanhamento", () => {
+  const AGENTE = { id: 20, openclawAgenteId: OPENCLAW_ID, nome: "Atendente Loja" }
+  let h: Harness
+  beforeEach(() => {
+    h = montar()
+  })
+
+  it("consultarPorAgente sem config: pendente com defaults e NENHUMA consulta a pedidos (zero token)", async () => {
+    const resposta = await h.service.consultarPorAgente(AGENTE)
+    expect(resposta.statusPareamento).toBe("pendente")
+    expect(resposta.qr).toBeNull()
+    expect(resposta.alcance).toBe("todos")
+    expect(resposta.numerosPermitidos).toBeNull()
+    expect(resposta.numerosBloqueados).toBeNull()
+    expect(h.db.journal.filter((j) => j.startsWith("select:pedidos"))).toHaveLength(0)
+  })
+
+  it("consultarPorAgente com config: repassa estado, alcance e as duas listas", async () => {
+    h.db.seedConfig({
+      id: 5,
+      agenteId: 20,
+      statusPareamento: "pareado",
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5511980000001"],
+    })
+    const resposta = await h.service.consultarPorAgente(AGENTE)
+    expect(resposta.statusPareamento).toBe("pareado")
+    expect(resposta.alcance).toBe("lista_negra")
+    expect(resposta.numerosBloqueados).toEqual(["+5511980000001"])
+  })
+
+  it("gerarQrPorAgente: linha idempotente, QR + expiresAt e qr_gerado persistido — sem tocar pedidos", async () => {
+    const resposta = await h.service.gerarQrPorAgente(AGENTE)
+    expect(resposta.qr).toBe("data:image/png;base64,QUJDRA==")
+    expect(typeof resposta.expiresAt).toBe("string")
+    expect(h.db.journal.filter((j) => j.startsWith("insert:"))).toHaveLength(1)
+    expect(h.db.journal.some((j) => j.startsWith("update:configuracoes_whatsapp"))).toBe(true)
+    expect(h.db.journal.filter((j) => j.startsWith("select:pedidos"))).toHaveLength(0)
+
+    // segunda chamada reusa a MESMA linha (idempotência do núcleo)
+    await h.service.gerarQrPorAgente(AGENTE)
+    expect(h.db.journal.filter((j) => j.startsWith("insert:"))).toHaveLength(1)
+  })
+
+  it("gerarQrPorAgente com 'pareado': 409 preservado e nenhum login/start", async () => {
+    h.db.seedConfig({ id: 5, agenteId: 20, statusPareamento: "pareado" })
+    await expect(h.service.gerarQrPorAgente(AGENTE)).rejects.toBeInstanceOf(ConflictException)
+    expect(h.transporte.loginStart).not.toHaveBeenCalled()
+  })
+
+  it("definirAlcancePorAgente com corpo inválido: 400 ANTES de abrir db — journal vazio, nada propaga/persiste", async () => {
+    await expect(
+      h.service.definirAlcancePorAgente(AGENTE, {
+        alcance: "todos",
+        numerosBloqueados: ["+5511980000001"],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException)
+    expect(h.db.journal).toHaveLength(0)
+    expect(h.vitrineChamadas.value).toBe(0)
+    expect(h.console.chamadas).toHaveLength(0)
+    expect(h.transporte.sincronizarPolitica).not.toHaveBeenCalled()
+  })
+
+  it("definirAlcancePorAgente lista_negra: ordem TOOLS.md → política BFF → update, com accountId do agente", async () => {
+    const resposta = await h.service.definirAlcancePorAgente(AGENTE, {
+      alcance: "lista_negra",
+      numerosBloqueados: ["+5511980000001"],
+    })
+    expect(resposta).toEqual({
+      alcance: "lista_negra",
+      numerosPermitidos: null,
+      numerosBloqueados: ["+5511980000001"],
+    })
+    const iConsole = h.db.journal.indexOf("console:files")
+    const iPolicy = h.db.journal.indexOf("gateway:policy")
+    const iUpdate = h.db.journal.findIndex((j) => j.startsWith("update:"))
+    expect(iConsole).toBeGreaterThanOrEqual(0)
+    expect(iPolicy).toBeGreaterThan(iConsole)
+    expect(iUpdate).toBeGreaterThan(iPolicy)
+    expect(h.transporte.sincronizarPolitica.mock.calls[0]?.[0]).toEqual({
+      accountId: derivarAccountIdWhatsapp(OPENCLAW_ID),
+      bloqueados: ["+5511980000001"],
+      alcance: "lista_negra",
+    })
+    // agente sem openclaw id → 409 claro, nada persistido
+    const h2 = montar()
+    await expect(
+      h2.service.definirAlcancePorAgente(
+        { id: 21, openclawAgenteId: null, nome: "Sem id" },
+        { alcance: "todos" },
+      ),
+    ).rejects.toBeInstanceOf(ConflictException)
+    expect(h2.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
+  })
+})

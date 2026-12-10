@@ -39,6 +39,13 @@
  * Máquina de estados (espelho do enum de `schema.ts`):
  *   pendente → qr_gerado → pareado | expirado; expirado → qr_gerado
  *   (regeração via POST); pareado é terminal neste escopo.
+ *
+ * Superfície do cliente autenticado (tarefa "Associação ao WhatsApp" —
+ * subtarefa 4): `gerarQrPorAgente`/`consultarPorAgente`/
+ * `definirAlcancePorAgente` recebem o agente JÁ resolvido servidor-side
+ * pelo `vitrine-cliente` (sub + e-mail do core → pedido entregue → agente
+ * ativo) e reusam o MESMO núcleo dos endpoints públicos — nenhum token de
+ * acompanhamento aparece nesta superfície.
  */
 import {
   BadGatewayException,
@@ -105,10 +112,17 @@ export function derivarAccountIdWhatsapp(openclawAgenteId: string): string {
   return `vitrine-${saneado}`
 }
 
-interface AgenteContexto {
+export interface AgenteContexto {
   id: number
   openclawAgenteId: string | null
   nome: string | null
+}
+
+/** Corpo de PUT .../alcance já validado pelo contrato shared (3 modos). */
+interface AlcanceValidado {
+  alcance: VitrineWhatsappAlcance
+  permitidos: string[] | null
+  bloqueados: string[] | null
 }
 
 interface LinhaConfig {
@@ -147,6 +161,26 @@ export class VitrineWhatsappService {
   async gerarQr(token: string): Promise<VitrineWhatsappQrResposta> {
     const db = await this.abrirDb(token)
     const agente = await this.resolverAgente(db, token)
+    return this.gerarQrComAgente(db, agente)
+  }
+
+  /**
+   * Superfície do CLIENTE autenticado (tarefa "Associação ao WhatsApp" —
+   * subtarefa 4, `vitrine-cliente`): recebe APENAS o agente resolvido
+   * servidor-side por `sub` + e-mail do core — não aceita token de
+   * acompanhamento nem qualquer identificador de payload. Mesmo núcleo do
+   * fluxo público: linha idempotente, 'pareado' não re-gera (409), gateway
+   * persistido + cache efêmero do QR.
+   */
+  async gerarQrPorAgente(agente: AgenteContexto): Promise<VitrineWhatsappQrResposta> {
+    const db = await this.vitrine.obterDbProjeto()
+    return this.gerarQrComAgente(db, agente)
+  }
+
+  private async gerarQrComAgente(
+    db: ProjetoDb,
+    agente: AgenteContexto,
+  ): Promise<VitrineWhatsappQrResposta> {
     const config = await this.garantirConfig(db, agente.id)
 
     if (config.statusPareamento === "pareado") {
@@ -187,6 +221,19 @@ export class VitrineWhatsappService {
   async consultar(token: string): Promise<VitrineWhatsappPollResposta> {
     const db = await this.abrirDb(token)
     const agente = await this.resolverAgente(db, token)
+    return this.consultarComAgente(db, agente)
+  }
+
+  /** Superfície do CLIENTE autenticado — poll do agente resolvido por sessão (sem token). */
+  async consultarPorAgente(agente: AgenteContexto): Promise<VitrineWhatsappPollResposta> {
+    const db = await this.vitrine.obterDbProjeto()
+    return this.consultarComAgente(db, agente)
+  }
+
+  private async consultarComAgente(
+    db: ProjetoDb,
+    agente: AgenteContexto,
+  ): Promise<VitrineWhatsappPollResposta> {
     const config = await this.lerConfig(db, agente.id)
     // Sem linha de configuração: nada foi gerado ainda — estado inicial.
     if (!config) {
@@ -257,22 +304,32 @@ export class VitrineWhatsappService {
     if (!isVitrineTokenAcompanhamento(token)) {
       throw new NotFoundException("Pedido não encontrado.")
     }
-    const parse = vitrineWhatsappAlcanceRequestSchema.safeParse(corpo)
-    if (!parse.success) {
-      throw new BadRequestException({
-        message: "Configuração de alcance inválida",
-        details: parse.error.issues.map((issue) => ({
-          caminho: issue.path.join("."),
-          problema: issue.message,
-        })),
-      })
-    }
-    const { alcance, numerosPermitidos, numerosBloqueados } = parse.data
-    const permitidos = normalizarListaNumeros(numerosPermitidos) ?? null
-    const bloqueados = normalizarListaNumeros(numerosBloqueados) ?? null
-
+    const dados = validarCorpoAlcance(corpo)
     const db = await this.vitrine.obterDbProjeto()
     const agente = await this.resolverAgente(db, token)
+    return this.definirAlcanceComAgente(db, agente, dados)
+  }
+
+  /**
+   * Superfície do CLIENTE autenticado — mesma validação strict shared dos
+   * 3 modos e mesma ordem TOOLS.md → política BFF → persistência; nenhum
+   * token/identificador de payload participa.
+   */
+  async definirAlcancePorAgente(
+    agente: AgenteContexto,
+    corpo: unknown,
+  ): Promise<VitrineWhatsappAlcanceResposta> {
+    const dados = validarCorpoAlcance(corpo)
+    const db = await this.vitrine.obterDbProjeto()
+    return this.definirAlcanceComAgente(db, agente, dados)
+  }
+
+  private async definirAlcanceComAgente(
+    db: ProjetoDb,
+    agente: AgenteContexto,
+    dados: AlcanceValidado,
+  ): Promise<VitrineWhatsappAlcanceResposta> {
+    const { alcance, permitidos, bloqueados } = dados
     const config = await this.garantirConfig(db, agente.id)
     const openclawAgenteId = this.exigirOpenclawId(agente)
 
@@ -618,6 +675,31 @@ export class VitrineWhatsappService {
       )
     }
     return agente.openclawAgenteId
+  }
+}
+
+/**
+ * Validação strict do corpo de alcance (contrato shared dos 3 modos —
+ * todos|whitelist|lista_negra, E.164 e limites) — única entrada das duas
+ * superfícies (token público e agente do cliente autenticado). 400 com o
+ * detalhamento por caminho; normaliza as listas na saída.
+ */
+function validarCorpoAlcance(corpo: unknown): AlcanceValidado {
+  const parse = vitrineWhatsappAlcanceRequestSchema.safeParse(corpo)
+  if (!parse.success) {
+    throw new BadRequestException({
+      message: "Configuração de alcance inválida",
+      details: parse.error.issues.map((issue) => ({
+        caminho: issue.path.join("."),
+        problema: issue.message,
+      })),
+    })
+  }
+  const { alcance, numerosPermitidos, numerosBloqueados } = parse.data
+  return {
+    alcance,
+    permitidos: normalizarListaNumeros(numerosPermitidos) ?? null,
+    bloqueados: normalizarListaNumeros(numerosBloqueados) ?? null,
   }
 }
 

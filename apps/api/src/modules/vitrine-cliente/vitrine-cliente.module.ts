@@ -15,19 +15,33 @@
  * `VitrineProvisionamentoService` (validação de contrato + bridge do console)
  * — direção única vitrine-cliente → vitrine-provisionamento (sem ciclo: o
  * módulo de provisionamento não importa vitrine-cliente nem vitrine-publica).
+ *
+ * Subtarefa 4 da tarefa "Associação ao WhatsApp" (canal do cliente): o
+ * pareamento QR/alcance autenticado reusa o `VitrineWhatsappService` pelas
+ * superfícies `*PorAgente` (agente resolvido por sub+e-mail, nunca token) —
+ * `VitrineWhatsappModule` já exporta o serviço; direção única
+ * vitrine-cliente → vitrine-whatsapp (o módulo de whatsapp não importa
+ * vitrine-cliente), então não há ciclo.
  */
 import { Module } from "@nestjs/common"
 import { AuthModule } from "../auth/auth.module"
 import { VitrinePublicaModule } from "../vitrine-publica/vitrine-publica.module"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento/vitrine-provisionamento.module"
+import { VitrineWhatsappModule } from "../vitrine-whatsapp/vitrine-whatsapp.module"
 import { VitrineClienteController } from "./vitrine-cliente.controller"
 import { VitrineClienteService } from "./vitrine-cliente.service"
 import { VitrineClienteTreinamentoController } from "./vitrine-cliente-treinamento.controller"
 import { VitrineClienteTreinamentoService } from "./vitrine-cliente-treinamento.service"
+import { VitrineClienteWhatsappController } from "./vitrine-cliente-whatsapp.controller"
+import { VitrineClienteWhatsappService } from "./vitrine-cliente-whatsapp.service"
 
 @Module({
-  imports: [AuthModule, VitrinePublicaModule, VitrineProvisionamentoModule],
-  controllers: [VitrineClienteController, VitrineClienteTreinamentoController],
-  providers: [VitrineClienteService, VitrineClienteTreinamentoService],
+  imports: [AuthModule, VitrinePublicaModule, VitrineProvisionamentoModule, VitrineWhatsappModule],
+  controllers: [
+    VitrineClienteController,
+    VitrineClienteTreinamentoController,
+    VitrineClienteWhatsappController,
+  ],
+  providers: [VitrineClienteService, VitrineClienteTreinamentoService, VitrineClienteWhatsappService],
 })
 export class VitrineClienteModule {}
