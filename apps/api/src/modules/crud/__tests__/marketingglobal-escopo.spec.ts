@@ -1113,6 +1113,175 @@ describe("CrudService + MarketingglobalEscopo — vínculo canal↔conta exige m
   })
 })
 
+// ============================================================================
+// Macro #11, subtarefa 1 — superfície segura de chaves de provedor:
+// - `cofre` é injável pelo CRUD genérico também na LEITURA (403 antes do
+//   banco em listar/detalhar — a barreira deixou de ser só de escrita);
+// - `provedores_modelos.chave_ref` só aceita ponteiro canônico do cofre
+//   (`provedor/<id>/chave`), null ou ausência — plaintext é recusado com
+//   400 que não ecoa o valor;
+// - leitura de provedores devolve apenas o ponteiro (spec "key gravada
+//   nunca retorna em leitura" no lado CRUD).
+// ============================================================================
+
+describe("CrudService + MarketingglobalEscopo — cofre: CRUD genérico não lê nem escreve (st1)", () => {
+  for (const operacao of ["create", "update", "delete", "read"] as const) {
+    it(`operacaoBloqueada("cofre", "${operacao}") → motivo de bloqueio total`, () => {
+      expect(extensao.operacaoBloqueada("cofre", operacao)).toMatch(/módulo dedicado do cofre/)
+    })
+  }
+
+  it("leitura de audit_log e dos resources do orquestrador segue livre (barreira é só de escrita)", () => {
+    for (const resource of ["audit_log", "jobs", "pecas", "assets"]) {
+      expect(extensao.operacaoBloqueada(resource, "read")).toBeUndefined()
+    }
+  })
+
+  for (const perfil of ["admin", "gerente", "operador", "visualizador"] as const) {
+    it(`GET /cofre (listar) → 403 (perfil ${perfil}), sem abrir conexão`, async () => {
+      const service = montarSemDb()
+      await expect(
+        service.listar(projetoMg(perfil), "cofre", { filters: {} }),
+      ).rejects.toThrow(ForbiddenException)
+      await expect(
+        service.listar(projetoMg(perfil), "cofre", { filters: {} }),
+      ).rejects.toThrow(/módulo dedicado do cofre/)
+    })
+  }
+
+  it("GET /cofre/:id (detalhar) → 403 antes do banco — cifra nunca sai por rota CRUD", async () => {
+    const service = montarSemDb()
+    await expect(service.detalhar(projetoMg("admin"), "cofre", 1)).rejects.toThrow(
+      /módulo dedicado do cofre/,
+    )
+  })
+
+  it("leitura de provedores_modelos por CRUD genérico: só o ponteiro chaveRef, sem plaintext nem cifra", async () => {
+    const { service } = serviceHarness({
+      provedores_modelos: [
+        {
+          id: 7,
+          nome: "OpenAI gpt-4o",
+          tipo: "llm",
+          ativo: true,
+          custoUnitarioCentavos: 5,
+          unidadeCusto: "token",
+          chaveRef: "provedor/7/chave",
+        },
+      ],
+    })
+    const page = await service.listar(projetoMg("admin"), "provedores_modelos", {
+      filters: {},
+    })
+    const bruto = JSON.stringify(page.items)
+    expect(bruto).toContain("provedor/7/chave")
+    expect(bruto).not.toContain("valorEncrypted")
+    expect(bruto).not.toMatch(/[A-Za-z0-9+/]{16,}={0,2}:[A-Za-z0-9+/]{16,}={0,2}:/)
+    const linha = await service.detalhar(projetoMg("admin"), "provedores_modelos", 7)
+    expect(linha.chaveRef).toBe("provedor/7/chave")
+  })
+})
+
+describe("CrudService + MarketingglobalEscopo — provedores_modelos.chave_ref só aceita ponteiro do cofre (st1)", () => {
+  const PLAINTEXT = "sk-ant-…-key"
+  const CANONICA = "provedor/7/chave"
+
+  it("coluna real do schema é a protegida (fonte única, sem hard-code)", () => {
+    expect(schemaMarketingglobal.provedoresModelos.chaveRef.name).toBe("chave_ref")
+  })
+
+  for (const perfil of ["admin", "gerente", "operador"] as const) {
+    it(`POST com chaveRef em plaintext → 400 (perfil ${perfil}) antes do banco, sem eco do valor`, async () => {
+      const service = montarSemDb()
+      await expect(
+        service.criar(projetoMg(perfil), "provedores_modelos", {
+          nome: "OpenAI",
+          tipo: "llm",
+          chaveRef: PLAINTEXT,
+        }),
+      ).rejects.toThrow(/ponteiro do cofre/)
+    })
+  }
+
+  it("a mensagem de erro não ecoa o segredo tentado", async () => {
+    const service = montarSemDb()
+    try {
+      await service.criar(projetoMg("admin"), "provedores_modelos", {
+        nome: "OpenAI",
+        tipo: "llm",
+        chaveRef: PLAINTEXT,
+      })
+      throw new Error("esperava lançar")
+    } catch (erro) {
+      expect(erro).toBeInstanceOf(BadRequestException)
+      expect(JSON.stringify((erro as BadRequestException).getResponse())).not.toContain(
+        PLAINTEXT,
+      )
+    }
+  })
+
+  it("body em snake_case (chave_ref) é barrado igual", async () => {
+    const service = montarSemDb()
+    await expect(
+      service.criar(projetoMg("admin"), "provedores_modelos", {
+        nome: "OpenAI",
+        tipo: "llm",
+        chave_ref: PLAINTEXT,
+      }),
+    ).rejects.toThrow(/ponteiro do cofre/)
+  })
+
+  it("PUT com chaveRef em plaintext → 400 antes de qualquer gravação (camel e snake)", async () => {
+    const service = montarSemDb()
+    await expect(
+      service.atualizar(projetoMg("admin"), "provedores_modelos", 7, { chaveRef: PLAINTEXT }),
+    ).rejects.toThrow(/ponteiro do cofre/)
+    await expect(
+      service.atualizar(projetoMg("admin"), "provedores_modelos", 7, { chave_ref: PLAINTEXT }),
+    ).rejects.toThrow(/ponteiro do cofre/)
+  })
+
+  it("formas que não são ponteiro canônico são recusadas (plaintext disfarçado)", async () => {
+    const service = montarSemDb()
+    for (const valor of ["cofre:7", "provedor/0/chave", "provedor/abc/chave", "PROVEDOR/7/chave", "", 42]) {
+      await expect(
+        service.criar(projetoMg("admin"), "provedores_modelos", {
+          nome: "X",
+          tipo: "llm",
+          chaveRef: valor as never,
+        }),
+      ).rejects.toThrow(BadRequestException)
+    }
+  })
+
+  it("ponteiro canônico, null e ausência seguem normais (regressão)", async () => {
+    const { service, escritas, atualizacoes } = serviceHarness({
+      provedores_modelos: [{ id: 7, nome: "OpenAI", tipo: "llm", chaveRef: CANONICA }],
+    })
+    await service.criar(projetoMg("admin"), "provedores_modelos", {
+      nome: "FLUX",
+      tipo: "image",
+      chaveRef: CANONICA,
+    })
+    expect(
+      escritas.some((e) => e.tabela === "provedores_modelos" && e.valores.chaveRef === CANONICA),
+    ).toBe(true)
+    await service.criar(projetoMg("admin"), "provedores_modelos", { nome: "Ollama", tipo: "llm" })
+    await service.criar(projetoMg("admin"), "provedores_modelos", {
+      nome: "Local TTS",
+      tipo: "tts",
+      chaveRef: null,
+    })
+    await service.atualizar(projetoMg("admin"), "provedores_modelos", 7, {
+      chaveRef: "provedor/8/chave",
+    })
+    expect(
+      atualizacoes.find((a) => a.tabela === "provedores_modelos")?.campos.chaveRef,
+    ).toBe("provedor/8/chave")
+    await service.atualizar(projetoMg("admin"), "provedores_modelos", 7, { chaveRef: null })
+  })
+})
+
 describe("marketingglobal — config espelha o somente-leitura de audit_log", () => {
   const telas = configMarketingglobal.groups
     .flatMap((g) => g.items)

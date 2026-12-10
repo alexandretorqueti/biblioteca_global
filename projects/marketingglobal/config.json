@@ -72,6 +72,16 @@
           "path": "briefs",
           "icon": "description",
           "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-briefs"
+          }
+        },
+        {
+          "id": "briefs_cadastro",
+          "label": "Briefs (cadastro)",
+          "path": "briefs_cadastro",
+          "icon": "list",
+          "screen": {
             "kind": "cadastro",
             "resource": "briefs",
             "title": "Briefs",
@@ -1092,6 +1102,16 @@
           "path": "agentes_config",
           "icon": "people",
           "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-agentes"
+          }
+        },
+        {
+          "id": "agentes_config_cadastro",
+          "label": "Agentes (cadastro)",
+          "path": "agentes_cadastro",
+          "icon": "list",
+          "screen": {
             "kind": "cadastro",
             "resource": "agentes_config",
             "title": "Agentes",
@@ -1145,6 +1165,16 @@
           "label": "Provedores & Modelos",
           "path": "provedores_modelos",
           "icon": "settings",
+          "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-provedores"
+          }
+        },
+        {
+          "id": "provedores_modelos_cadastro",
+          "label": "Provedores (cadastro)",
+          "path": "provedores_cadastro",
+          "icon": "list",
           "screen": {
             "kind": "cadastro",
             "resource": "provedores_modelos",
@@ -1237,6 +1267,16 @@
           "label": "Parâmetros & Brand Kit",
           "path": "configuracoes",
           "icon": "description",
+          "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-configuracoes"
+          }
+        },
+        {
+          "id": "configuracoes_cadastro",
+          "label": "Parâmetros (cadastro)",
+          "path": "configuracoes_cadastro",
+          "icon": "list",
           "screen": {
             "kind": "cadastro",
             "resource": "configuracoes",

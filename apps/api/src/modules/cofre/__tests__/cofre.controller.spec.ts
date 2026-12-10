@@ -1,8 +1,12 @@
 // @vitest-environment node
 /**
- * CofreController — superfície HTTP nunca expõe valor decifrado (macro #11,
- * subtarefa 4 — critério "leitura pelo service retorna plaintext; leitura por
- * QUALQUER rota HTTP NÃO").
+ * Specs do cofre (macro #11, subtarefa 4 + subtarefa 1 — chaves de provedor):
+ * - POST /cofre/segredos grava a chave canônica `provedor/<id>/chave` e a
+ *   leitura (metadados, GET fino por provedor) nunca devolve plaintext nem
+ *   cifra — "key gravada nunca retorna em leitura";
+ * - substituição incrementa versao sem sobrescrever o registro anterior
+ *   (criadoEm preservado, cifra nova a cada gravação) e a auditoria de log
+ *   registra a operação sem vazar o valor.
  *
  * Exercita o controller real sobre o service real (memória), sem TestModule:
  * guards são os padrão da plataforma (cobertos em guards.spec) e a ordem de
@@ -13,7 +17,7 @@
  * - erros de domínio viram HTTP com mensagens estáticas (sem valor/cifra).
  */
 import { describe, expect, it } from "vitest"
-import { BadRequestException, ConflictException, HttpException } from "@nestjs/common"
+import { BadRequestException, ConflictException, HttpException, Logger } from "@nestjs/common"
 import { CofreController } from "../cofre.controller"
 import { CofreCrypto } from "../cofre-crypto"
 import { CofreService } from "../cofre.service"
@@ -85,11 +89,16 @@ describe("CofreController — nenhuma rota retorna valor decifrado", () => {
     expect(JSON.stringify(substituido)).not.toContain("novo-valor")
   })
 
-  it("o controller NÃO tem rota de leitura de valor (superfície = listar/gravar/rotacionar)", () => {
+  it("o controller NÃO tem rota de leitura de valor (superfície = listar/gravar/rotacionar/status de chave)", () => {
     const nomes = Object.getOwnPropertyNames(CofreController.prototype).filter(
       (n) => n !== "constructor",
     )
-    expect(nomes.sort()).toEqual(["gravar", "listar", "rotacionar"])
+    expect(nomes.sort()).toEqual([
+      "gravar",
+      "listar",
+      "rotacionar",
+      "statusChaveProvedor",
+    ])
     // nenhum método do controller devolve string de segredo — só metadados
     // (garantia estrutural: tipos de retorno são objeto/objeto[]/Promise<obj>)
   })
@@ -161,3 +170,121 @@ async function capturar(fn: () => Promise<unknown>): Promise<HttpException> {
     throw erro
   }
 }
+
+// ============================================================================
+// Macro #11, subtarefa 1 — chave de provedor via cofre (critérios "key
+// gravada nunca retorna em leitura", "substituição incrementa versão sem
+// sobrescrever registro anterior", "auditoria sem vazamento", GET fino de
+// metadados por provedor).
+// ============================================================================
+
+const PADRAO_CIFRA = /[A-Za-z0-9+/]{16,}={0,2}:[A-Za-z0-9+/]{16,}={0,2}:/
+
+describe("CofreController — chave de provedor (subtarefa 1)", () => {
+  const CHAVE_CANONICA = "provedor/3/chave"
+  const API_KEY = "sk-a…-xyz"
+
+  it("key gravada nunca retorna em leitura: POST + GET fino + listagem só expõem metadados", async () => {
+    const { controller, repo } = montar()
+    const meta = await controller.gravar(request(), {
+      chave: CHAVE_CANONICA,
+      valor: API_KEY,
+    })
+    expect(meta.chave).toBe(CHAVE_CANONICA)
+    expect(meta.versao).toBe(1)
+    expect(JSON.stringify(meta)).not.toContain(API_KEY)
+
+    // GET dedicado de metadados por provedor: {existe, versao, atualizadoEm}
+    const status = await controller.statusChaveProvedor(request(), "3")
+    expect(Object.keys(status).sort()).toEqual(["atualizadoEm", "existe", "versao"])
+    expect(status).toMatchObject({ existe: true, versao: 1 })
+    expect(status.atualizadoEm).toBeInstanceOf(Date)
+    const brutoStatus = JSON.stringify(status)
+    expect(brutoStatus).not.toContain(API_KEY)
+    expect(brutoStatus).not.toContain("valorEncrypted")
+    expect(brutoStatus).not.toMatch(PADRAO_CIFRA)
+
+    // listagem geral: ponteiros e versões, nunca valor/cifra
+    const lista = await controller.listar(request())
+    const brutoLista = JSON.stringify(lista)
+    expect(brutoLista).toContain(CHAVE_CANONICA)
+    expect(brutoLista).not.toContain(API_KEY)
+    expect(brutoLista).not.toContain("valorEncrypted")
+    expect(brutoLista).not.toMatch(PADRAO_CIFRA)
+
+    // persistência: a linha guarda apenas ciphertext
+    const linha = repo.dump().find((l) => l.chave === CHAVE_CANONICA)!
+    expect(linha.valorEncrypted).not.toContain(API_KEY)
+    expect(linha.valorEncrypted).toMatch(PADRAO_CIFRA)
+  })
+
+  it("substituição de chave incrementa versao sem sobrescrever o registro anterior", async () => {
+    const { controller, repo } = montar()
+    const primeira = await controller.gravar(request(), {
+      chave: CHAVE_CANONICA,
+      valor: "sk-ant-PRIMEIRA-chave-substituida",
+    })
+    const cifraOriginal = repo.dump().find((l) => l.chave === CHAVE_CANONICA)!.valorEncrypted
+    const criadoOriginal = primeira.criadoEm.getTime()
+
+    // substituição por POST (mesma chave): versao+1, criadoEm preservado
+    const segunda = await controller.gravar(request(), {
+      chave: CHAVE_CANONICA,
+      valor: "sk-ant-SEGUNDA-chave-nova",
+    })
+    expect(segunda.versao).toBe(2)
+    expect(segunda.criadoEm.getTime()).toBe(criadoOriginal)
+
+    // rotação explícita sem valor (reencrypt): versao+1 de novo
+    const rotacionada = await controller.rotacionar(request(), { chave: CHAVE_CANONICA })
+    expect(rotacionada.versao).toBe(3)
+
+    const linhas = repo.dump().filter((l) => l.chave === CHAVE_CANONICA)
+    expect(linhas).toHaveLength(1) // upsert por chave: histórico lógico em `versao`
+    expect(linhas[0]!.valorEncrypted).not.toBe(cifraOriginal) // cifra nova, sem reuso
+    expect(linhas[0]!.versao).toBe(3)
+    expect(JSON.stringify(segunda)).not.toContain("sk-ant-SEGUNDA-chave-nova")
+    expect(JSON.stringify(rotacionada)).not.toContain("sk-ant-SEGUNDA-chave-nova")
+  })
+
+  it("GET fino responde {existe: false} para provedor sem chave (sem 404, sem valor)", async () => {
+    const { controller } = montar()
+    await controller.gravar(request(), { chave: "provedor/9/chave", valor: "sk-qualquer" })
+    const status = await controller.statusChaveProvedor(request(), "3")
+    expect(status).toEqual({ existe: false })
+    expect(JSON.stringify(status)).not.toContain("valorEncrypted")
+  })
+
+  it("GET fino valida o id na porta de entrada: não-numérico → 400 sem eco", async () => {
+    const { controller } = montar()
+    for (const bruto of ["abc", "0", "-2", "1.5", ""]) {
+      const erro = await capturar(() => controller.statusChaveProvedor(request(), bruto))
+      expect(erro.getStatus(), `id ${JSON.stringify(bruto)}`).toBe(400)
+    }
+    await expect(controller.statusChaveProvedor({} as ApiRequest, "3")).rejects.toBeInstanceOf(
+      BadRequestException,
+    )
+  })
+
+  it("auditoria: o log das operações de provedor registra chave/versao e nunca o valor", async () => {
+    const { controller } = montar()
+    const capturas: string[] = []
+    Logger.overrideLogger({
+      log: (m: unknown) => capturas.push(String(m)),
+      error: (m: unknown) => capturas.push(String(m)),
+      warn: () => undefined,
+    } as unknown as Logger)
+    try {
+      await controller.gravar(request(), { chave: CHAVE_CANONICA, valor: API_KEY })
+      await controller.rotacionar(request(), { chave: CHAVE_CANONICA, valor: "sk-ant-NOVA-troca" })
+      await controller.statusChaveProvedor(request(), "3")
+    } finally {
+      Logger.overrideLogger(true as unknown as Logger)
+    }
+    const trilha = capturas.join("\n")
+    expect(trilha).toContain("cofre:") // operação registrada na auditoria de log
+    expect(trilha).toContain(CHAVE_CANONICA) // metadado de chave é útil
+    expect(trilha).not.toContain(API_KEY)
+    expect(trilha).not.toContain("sk-ant-NOVA-troca")
+  })
+})

@@ -93,7 +93,11 @@ class StorageVideoFake implements GravadorArtefato {
 }
 
 interface ComportamentoStub {
-  gerar(entrada: { prompt: string }, linha: LinhaProvedorModelo, chamada: number): GeracaoBruta
+  gerar(
+    entrada: { prompt: string; parametros?: Record<string, unknown> },
+    linha: LinhaProvedorModelo,
+    chamada: number,
+  ): GeracaoBruta
 }
 
 function protocoloStub(comportamentos: Record<string, ComportamentoStub>): ImplementacaoProtocolo {
@@ -108,11 +112,15 @@ function protocoloStub(comportamentos: Record<string, ComportamentoStub>): Imple
 }
 
 /** B-roll com bytes determinísticos do prompt (retry da 1ª chamada ok). */
-function brollStub(behaviour: "ok" | "permanente" | "transitorio1"): ComportamentoStub {
+function brollStub(
+  behaviour: "ok" | "permanente" | "transitorio1",
+  sink?: Array<{ prompt: string; parametros?: Record<string, unknown> }>,
+): ComportamentoStub {
   let chamadas = 0
   return {
     gerar: (entrada) => {
       chamadas += 1
+      sink?.push({ prompt: entrada.prompt, parametros: entrada.parametros })
       if (behaviour === "permanente") {
         throw new FalhaPermanenteError("cota do provedor de imagem estourada (simulado)")
       }
@@ -137,6 +145,7 @@ interface CenarioVideo {
   pipeline: PipelineVideo
   worker: OrquestradorWorker
   notificacoes: NotificacaoFalhaArgs[]
+  chamadasBroll: Array<{ prompt: string; parametros?: Record<string, unknown> }>
   relogio: { agora: () => Date; avançar: (ms: number) => void }
 }
 
@@ -155,6 +164,7 @@ function cenarioVideo(opts: {
   const cofre: ResolvedorDeCredenciais = { resolverPonteiro: async () => "stub-sem-cofre" }
   const registry = new ProvedorRegistry({ paraProjeto: async () => provedores }, cofre)
   let nLlm = 0
+  const chamadasBroll: CenarioVideo["chamadasBroll"] = []
   registry.registrarProtocolo(
     protocoloStub({
       "stub-llm": {
@@ -165,7 +175,7 @@ function cenarioVideo(opts: {
           return { artefato: saida }
         },
       },
-      "stub-broll": brollStub(opts.broll ?? "ok"),
+      "stub-broll": brollStub(opts.broll ?? "ok", chamadasBroll),
     }),
     true,
   )
@@ -224,7 +234,7 @@ function cenarioVideo(opts: {
     } satisfies OrquestradorWorkerOpcoes,
   )
   pipeline.registrarNo(worker)
-  return { fila, jobs, provedores, enfileirador, arte, storage, executor, pipeline, worker, notificacoes, relogio }
+  return { fila, jobs, provedores, enfileirador, arte, storage, executor, pipeline, worker, notificacoes, chamadasBroll, relogio }
 }
 
 function briefVideo(overrides: Partial<BriefArte> = {}): BriefArte {
@@ -454,6 +464,36 @@ describe("PipelineVideo — video_30s roteiro→render (executor fake)", () => {
     expect((c.arte.eventosPipeline.get(jobRender.id) ?? []).map((e) => e.tipo)).toContain(
       "video.render_pronto",
     )
+  })
+
+  it("brand kit de /config entra nos parâmetros do adapter de B-roll; sem brandkit, entrada inalterada (subtarefa 7 — REQ-F-037)", async () => {
+    const BRANDKIT = { paleta: { primaria: "#0E7C7B", destaque: "#F59E0B" }, tom: "direto" }
+    const c = cenarioVideo({
+      briefs: [briefVideo()],
+      configuracoes: { brandkit: BRANDKIT },
+    })
+    await semearLinhas(c)
+    await c.pipeline.iniciar({ projetoId: PROJETO, briefId: 10 })
+    await tick(c) // roteiro → job render
+    await tick(c) // render → B-rolls pelo adapter image
+
+    // video_30s: 3 shots flux_broll — todos recebem o kit do config.
+    expect(c.chamadasBroll).toHaveLength(3)
+    for (const b of c.chamadasBroll) {
+      expect(b.parametros).toMatchObject({ brandkit: BRANDKIT, paleta: BRANDKIT.paleta })
+      expect(b.parametros?.size).toBe("1024x1024") // demais chaves preservadas
+    }
+
+    // Sem brandkit gravado → mesma entrada de antes (comportamento atual).
+    const c2 = cenarioVideo({ briefs: [briefVideo({ id: 11 })] })
+    await semearLinhas(c2)
+    await c2.pipeline.iniciar({ projetoId: PROJETO, briefId: 11 })
+    await tick(c2)
+    await tick(c2)
+    expect(c2.chamadasBroll.length).toBeGreaterThan(0)
+    for (const b of c2.chamadasBroll) {
+      expect(b.parametros).toEqual({ size: "1024x1024" })
+    }
   })
 
   it("artefatos idênticos em duas peças: dedup por hash, zero uploads novos na rev irmã", async () => {

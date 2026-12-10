@@ -17,6 +17,10 @@
  *   (rotação de chave); com `valor` substitui o segredo. Responde metadados.
  * - `GET /api/cofre/segredos`: listagem de METADADOS (chave, algoritmo,
  *   versao, datas) para quem tem acesso ao projeto.
+ * - `GET /api/cofre/provedores/:provedorId/chave` (macro #11, subtarefa 1):
+ *   status FINO da chave canônica `provedor/<id>/chave` para a tela
+ *   `/config` de provedores — responde `{existe, versao, atualizadoEm}`
+ *   (chave ausente = `existe: false`, sem 404). Nunca valor, nunca cifra.
  *
  * Nenhuma rota devolve valor decifrado — não existe rota de leitura de
  * valor; decifração é exclusiva do service em contexto server-side
@@ -31,6 +35,7 @@ import {
   Get,
   HttpException,
   HttpStatus,
+  Param,
   Patch,
   Post,
   Req,
@@ -48,6 +53,7 @@ import {
   SegredoNaoEncontradoError,
   ValorSegredoInvalidoError,
   type MetadadoSegredo,
+  type StatusChaveCofre,
 } from "./cofre-tipos"
 import { CofreService } from "./cofre.service"
 
@@ -89,6 +95,26 @@ export class CofreController {
   async listar(@Req() request: ApiRequest): Promise<MetadadoSegredo[]> {
     try {
       return await this.service.listarMetadados(projetoDoToken(request))
+    } catch (erro) {
+      throw paraHttp(erro)
+    }
+  }
+
+  /**
+   * Status da chave de um provedor (tela provedores_modelos): `{existe,
+   * versao, atualizadoEm}` na convenção canônica `provedor/<id>/chave`.
+   * leitura de metadados — sem valor e sem `valorEncrypted`, para qualquer
+   * perfil autenticado no projeto (edição segue exclusiva de admin via
+   * POST/PATCH). Id inválido → 400 (validação do service, sem eco).
+   */
+  @Get("provedores/:provedorId/chave")
+  async statusChaveProvedor(
+    @Req() request: ApiRequest,
+    @Param("provedorId") provedorIdBruto: unknown,
+  ): Promise<StatusChaveCofre> {
+    try {
+      const chave = CofreService.chaveProvedorModelo(Number(provedorIdBruto))
+      return await this.service.statusChave(projetoDoToken(request), chave)
     } catch (erro) {
       throw paraHttp(erro)
     }

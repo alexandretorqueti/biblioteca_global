@@ -8,20 +8,28 @@
  * necessária para registrar novas telas deste projeto.
  */
 import AgendaScreen, { componentId as agendaId } from "./AgendaScreen"
+import AgentesScreen, { componentId as agentesId } from "./AgentesScreen"
 import AprovacaoScreen, { componentId as aprovacaoId } from "./AprovacaoScreen"
 import BibliotecaScreen, { componentId as bibliotecaId } from "./BibliotecaScreen"
+import BriefsScreen, { componentId as briefsId } from "./BriefsScreen"
 import ContasScreen, { componentId as contasId } from "./ContasScreen"
+import ConfiguracoesScreen, { componentId as configuracoesId } from "./ConfiguracoesScreen"
 import DashboardScreen, { componentId as dashboardId } from "./DashboardScreen"
 import ManualScreen, { componentId as manualId } from "./ManualScreen"
 import ProducaoScreen, { componentId as producaoId } from "./ProducaoScreen"
+import ProvedoresScreen, { componentId as provedoresId } from "./ProvedoresScreen"
 
 /** Telas customizadas do marketingglobal, indexadas pelo componentId. */
 export const customScreens = {
   [agendaId]: AgendaScreen,
+  [agentesId]: AgentesScreen,
   [aprovacaoId]: AprovacaoScreen,
   [bibliotecaId]: BibliotecaScreen,
+  [briefsId]: BriefsScreen,
   [contasId]: ContasScreen,
+  [configuracoesId]: ConfiguracoesScreen,
   [dashboardId]: DashboardScreen,
   [manualId]: ManualScreen,
   [producaoId]: ProducaoScreen,
+  [provedoresId]: ProvedoresScreen,
 }

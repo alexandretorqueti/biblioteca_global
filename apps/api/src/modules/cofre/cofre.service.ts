@@ -33,6 +33,7 @@ import {
   type MetadadoSegredo,
   type RepositorioCofre,
   type ResolvedorRepositorioCofre,
+  type StatusChaveCofre,
 } from "./cofre-tipos"
 import { CofreCrypto } from "./cofre-crypto"
 
@@ -186,6 +187,20 @@ export class CofreService {
       `cofre: expurgo chave=${chave} removido=${String(removido)}`,
     )
     return removido
+  }
+
+  /**
+   * Status fino de uma chave (tela de provedores — macro #11, subtarefa 1):
+   * `{existe, versao, atualizadoEm}`; inexistente responde `existe: false`
+   * (sem 404, sem eco). Nunca toca em `valorEncrypted` — a cifra nem sai do
+   * repositório nesta rota (só `buscar` pontual, campos descartados).
+   */
+  async statusChave(projetoId: number, chaveBruta: unknown): Promise<StatusChaveCofre> {
+    const chave = chaveValida(chaveBruta)
+    const repo = await this.repo(projetoValido(projetoId))
+    const linha = await repo.buscar(chave)
+    if (!linha) return { existe: false }
+    return { existe: true, versao: linha.versao, atualizadoEm: linha.atualizadoEm }
   }
 
   // ── Consumo por ponteiro (REQ-I-006) ──────────────────────────────────

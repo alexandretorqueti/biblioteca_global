@@ -460,6 +460,12 @@ export class CrudService {
     // Tenancy intra-projeto: filtro row-level adicional (extensão por slug).
     const escopo = this.contextoDoEscopo(projeto, escopoOrganizacao)
     if (escopo) {
+      // Barreira de LEITURA por resource (macro #11, chave de provedor):
+      // extensões que vetam o resource para QUALQUER operação (ex.: a
+      // tabela `cofre`) respondem 403 ANTES de abrir conexão — segredos
+      // cifrados jamais saem pelo CRUD genérico.
+      const bloqueioLeitura = escopo.extensao.operacaoBloqueada(resource, "read")
+      if (bloqueioLeitura) throw new ForbiddenException(bloqueioLeitura)
       const condicaoEscopo = escopo.extensao.condicaoLeitura(resource, tabela, escopo.ctx)
       if (condicaoEscopo) condicoes.push(condicaoEscopo as never)
     }
@@ -540,6 +546,12 @@ export class CrudService {
     const tabela = this.resolverTabela(projeto, resource)
     // Tenancy intra-projeto: id de outra organização responde como não encontrado.
     const escopo = this.contextoDoEscopo(projeto, escopoOrganizacao)
+    // Barreira de LEITURA por resource (mesma regra de listar): extensões
+    // que vetam o resource por completo respondem 403 antes do banco.
+    if (escopo) {
+      const bloqueioLeitura = escopo.extensao.operacaoBloqueada(resource, "read")
+      if (bloqueioLeitura) throw new ForbiddenException(bloqueioLeitura)
+    }
     const condicaoEscopo = escopo
       ? escopo.extensao.condicaoLeitura(resource, tabela, escopo.ctx)
       : undefined

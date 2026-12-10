@@ -35,8 +35,21 @@
  *   apps/api/src/modules/crud/escopo/gestao-tarefas-global.escopo.ts.
  * - Segredos só como PONTEIRO do cofre: `credencialRef` (contas) e
  *   `chaveRef` (provedores_modelos) nunca entram em formulário de
- *   criação/edição (insertable/editable false); a grade exibe o ponteiro com
- *   helperText de esclarecimento (REQ-D-010, REQ-D-004).
+ *   criação/edição (insertable/editable false); a grade genérica exibe o
+ *   ponteiro com helperText de esclarecimento (REQ-D-010, REQ-D-004). Nas
+ *   telas custom que manuseiam segredo (Contas, Provedores & Modelos) nem o
+ *   ponteiro é renderizado: a coluna mostra metadados do cofre
+ *   (definida — vN · data), obtidos por endpoint dedicado, nunca o valor.
+ *   Provedores & Modelos segue o precedente Kanban/Jobs: a tela custom com
+ *   fluxo de chave coexiste com a declaração cadastro de referência
+ *   (`provedores_modelos_cadastro`), que preserva campos/máscaras do CRUD
+ *   genérico (money/BRL/pt-BR em custoUnitarioCentavos). Agentes segue o
+ *   mesmo precedente (`agentes_config_cadastro`): a tela custom restringe o
+ *   seletor de modelo default aos ativos e traduz o 409 de agenteId único em
+ *   mensagem clara. Briefs segue o precedente com a seção "Agente e modelos
+ *   por etapa" (FR-01.2, subtarefa 6): tela custom + declaração
+ *   `briefs_cadastro` de referência; o form grava `modeloOverrides` no shape
+ *   lido pelos pipelines e o especialista mantém o JSON cru sincronizado.
  * - Campos de fluxo (transições por telas custom/orquestrador, NÃO pelo
  *   CRUD): briefs.status, jobs.status e demais colunas do orquestrador
  *   (provider/modelo/promptFinal/custoReal/attempt/rev/logs/inicio/fim/
@@ -244,10 +257,35 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // Briefs com seção "Agente e modelos por etapa" (macro #11, subtarefa 6,
+          // FR-01.2): tela custom (precedente Provedores/Agentes) porque a grade
+          // genérica expõe `modeloOverrides` apenas como textarea de JSON cru —
+          // sem seletores por etapa restritos aos provedores/modelos ATIVOS do
+          // tipo correspondente (llm/image/video/tts). A tela grava o contrato
+          // exato já lido pelos pipelines (`modeloOverrides.<roteiro|imagem|
+          // video|tts> = { providerId, modelo?, prompt? }`, preservando chaves
+          // estranhas como `referencias[]`) e mantém modo especialista (JSON cru)
+          // sincronizado; a precedência de resolução (modeloOverrides > default
+          // do agente > 1ª ativa) é do orquestrador e não muda aqui. `status`
+          // nunca sai do corpo (transições pelo fluxo de aprovação). Registro
+          // via screens/registry.ts.
           id: "briefs",
           label: "Briefs",
           path: "briefs",
           icon: "description",
+          screen: { kind: "custom", componentId: "marketingglobal-briefs" },
+        },
+        {
+          // Referência de cadastro genérico de briefs (precedente Provedores/
+          // Agentes): a declaração cadastro permanece na config como fonte de
+          // verdade dos campos/máscaras do CRUD — titulo/tema/objetivo/formato
+          // required, agenteId multipleChoice de agentes_config, modeloOverrides
+          // json cru e status insertable/editable false. A experiência com
+          // seletor por etapa vive na tela custom acima.
+          id: "briefs_cadastro",
+          label: "Briefs (cadastro)",
+          path: "briefs_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "briefs",
@@ -803,10 +841,32 @@ const configBase: GeradorSistemaConfig = {
       label: "Configurações",
       items: [
         {
+          // Agentes com modelo default (macro #11, subtarefa 4): tela custom
+          // (padrão Provedores/Contas) porque a grade genérica não restringe o
+          // multipleChoice de `modeloDefaultId` aos provedores/modelos ATIVOS
+          // nem traduz o 409 de `agentes_config_agente_id_unico` em mensagem
+          // clara sobre `agenteId`. A tela grava as mesmas colunas do CRUD
+          // genérico e o default alterado aqui vale para novos briefs sem
+          // override (precedência do orquestrador: modeloOverrides >
+          // agentes_config.modeloDefaultId > 1ª linha ativa do catálogo).
+          // Registro via screens/registry.ts.
           id: "agentes_config",
           label: "Agentes",
           path: "agentes_config",
           icon: "people",
+          screen: { kind: "custom", componentId: "marketingglobal-agentes" },
+        },
+        {
+          // Referência de cadastro genérico de agentes_config (precedente
+          // Provedores/Kanban): a declaração cadastro permanece na config como
+          // fonte de verdade dos campos/máscaras do CRUD — nome/agenteId
+          // required, agenteId único (helperText) e modeloDefaultId
+          // multipleChoice de provedores_modelos. A experiência com seletor
+          // restrito a ativos vive na tela custom acima.
+          id: "agentes_config_cadastro",
+          label: "Agentes (cadastro)",
+          path: "agentes_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "agentes_config",
@@ -838,10 +898,33 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // Provedores & Modelos com fluxo de chave via cofre (macro #11,
+          // subtarefa 3): tela custom (padrão Contas) porque a grade genérica
+          // não suporta row-action com entrada write-only nem coluna remota —
+          // o status da chave vem do endpoint de metadados
+          // GET /api/cofre/provedores/:id/chave, nunca da linha. A chave é
+          // gravada só por POST /api/cofre/segredos (input type=password,
+          // nunca repopulado/re-buscado); `chaveRef` (insertable/editable
+          // false no schema) não aparece no formulário nem na grade — só
+          // metadados (definida — vN · data). Registro via screens/registry.ts.
           id: "provedores_modelos",
           label: "Provedores & Modelos",
           path: "provedores_modelos",
           icon: "settings",
+          screen: { kind: "custom", componentId: "marketingglobal-provedores" },
+        },
+        {
+          // Referência de cadastro genérico de provedores_modelos (precedente
+          // Kanban/Jobs do grupo Produção): a declaração cadastro permanece
+          // na config como fonte de verdade dos campos/máscaras do CRUD —
+          // custoUnitarioCentavos money/BRL/pt-BR e chaveRef insertable/
+          // editable false (REQ-D-004/REQ-D-010). A experiência com fluxo de
+          // chave via cofre vive na tela custom acima; nesta grade genérica o
+          // ponteiro aparece com helperText, nunca o valor da chave.
+          id: "provedores_modelos_cadastro",
+          label: "Provedores (cadastro)",
+          path: "provedores_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "provedores_modelos",
@@ -892,10 +975,30 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // Parâmetros & Brand Kit com editores estruturados das chaves canônicas
+          // (macro #11, subtarefa 5): tela custom (padrão Provedores/Agentes) porque a
+          // grade genérica não garante `valor` gravado como JSON válido nem dá forma a
+          // brandkit (paleta hex, fontes, tom), voz_tts_padrao (voz pt-BR default —
+          // nunca a voz do fundador) e termos_bloqueados (chips de strings não vazias,
+          // com aviso de efeito imediato no validador — resolvedor sem cache em
+          // guardrails/termos-bloqueados.ts). A tela grava as mesmas colunas do CRUD
+          // genérico; a declaração cadastro de referência abaixo permanece como fonte
+          // de verdade dos campos/máscaras. Registro via screens/registry.ts.
           id: "configuracoes",
           label: "Parâmetros & Brand Kit",
           path: "configuracoes",
           icon: "description",
+          screen: { kind: "custom", componentId: "marketingglobal-configuracoes" },
+        },
+        {
+          // Referência de cadastro genérico de configuracoes (precedente
+          // Provedores/Agentes): chave única (helperText), valor json e descrição.
+          // O CRUD genérico segue servindo qualquer chave; a experiência com
+          // editores estruturados vive na tela custom acima.
+          id: "configuracoes_cadastro",
+          label: "Parâmetros (cadastro)",
+          path: "configuracoes_cadastro",
+          icon: "list",
           screen: {
             kind: "cadastro",
             resource: "configuracoes",

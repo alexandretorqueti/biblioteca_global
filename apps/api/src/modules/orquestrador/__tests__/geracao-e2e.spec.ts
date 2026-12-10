@@ -26,10 +26,12 @@ import { describe, expect, it, vi } from "vitest"
 import { MemoriaFilaRepositorio } from "../../../common/fila"
 import {
   ErroTransitorio,
+  type EntradaGeracao,
   type GeracaoBruta,
   type ImplementacaoProtocolo,
   type LinhaProvedorModelo,
 } from "../adapters/contratos"
+import { montarPromptFlux } from "../adapters/concretos/flux-comfy"
 import {
   ProvedorRegistry,
   RepositorioProvedoresModelosMemoria,
@@ -273,7 +275,11 @@ class StorageE2E implements GravadorArtefato, LeitorArtefato {
 }
 
 interface ComportamentoStub {
-  gerar(entrada: { prompt: string }, linha: LinhaProvedorModelo, chamada: number): GeracaoBruta
+  gerar(
+    entrada: { prompt: string; parametros?: Record<string, unknown> },
+    linha: LinhaProvedorModelo,
+    chamada: number,
+  ): GeracaoBruta
 }
 
 function protocoloStub(comportamentos: Record<string, ComportamentoStub>): ImplementacaoProtocolo {
@@ -288,7 +294,7 @@ function protocoloStub(comportamentos: Record<string, ComportamentoStub>): Imple
 }
 
 interface Chamadas {
-  imagens: Array<{ linha: LinhaProvedorModelo; prompt: string }>
+  imagens: Array<{ linha: LinhaProvedorModelo; prompt: string; parametros?: Record<string, unknown> }>
   llm: number
   tts: number
 }
@@ -326,7 +332,7 @@ function cenarioGeracao(
   const chamadas: Chamadas = { imagens: [], llm: 0, tts: 0 }
   const imagemStub: ComportamentoStub = {
     gerar: (entrada, linha) => {
-      chamadas.imagens.push({ linha, prompt: entrada.prompt })
+      chamadas.imagens.push({ linha, prompt: entrada.prompt, parametros: entrada.parametros })
       if (opts.falhaImagemQuando?.(entrada.prompt)) {
         throw new ErroTransitorio("timeout do provedor de imagem (falha simulada e2e)")
       }
@@ -346,6 +352,18 @@ function cenarioGeracao(
       "stub-img": imagemStub,
       "stub-img-b": imagemStub,
       "stub-img-c": imagemStub,
+      // Flux-comfy SIMULADO sem rede: monta o prompt final com a lógica REAL
+      // do adapter (montarPromptFlux lê `parametros.paleta`/`brandkit`) — é o
+      // contrato que a subtarefa 7 precisa provar ponta a ponta.
+      "stub-flux": {
+        gerar: (entrada, linha) => {
+          chamadas.imagens.push({ linha, prompt: entrada.prompt, parametros: entrada.parametros })
+          return {
+            artefato: b64(pngFake(1280, 720, 64)),
+            promptFinal: montarPromptFlux(entrada as EntradaGeracao),
+          }
+        },
+      },
       "stub-broll": {
         gerar: (entrada) => {
           let seed = 0
@@ -796,6 +814,128 @@ describe("Precedência de modelos (modeloOverrides > agentes_config > 1ª ativa)
     expect((await c.fila.obterJob(job.id))!.status).toBe("pronto")
     expect((await pecaUnica(c, 56)).status).toBe("pronta")
     expect(c.chamadas.imagens[0]!.linha.id).toBe(novo.id)
+  })
+})
+
+// ============================================================================
+// Integração /config → adapter (subtarefa 7 — macro #11)
+// ============================================================================
+
+/** Metadados da peça de arte usados nas asserções (tipado, sem `any`). */
+type MetaPecaArteTeste = {
+  prompt?: string
+  promptFinal?: string
+  provedorId?: number
+  custo?: { porEtapa?: Array<{ estimadoCentavos?: number; provedorId?: number }> }
+}
+
+describe("Integração /config → adapter — overrides, brand kit e custo (subtarefa 7)", () => {
+  it("override de imagem em execução: adapter recebe a linha/prompt do override e a estimativa usa o custoUnitario da linha overrideada", async () => {
+    const c = cenarioGeracao({ briefs: [briefBase({ id: 61, formato: "arte" })] })
+    await semear(c, { imagens: 1 }) // default stub-img @ 12 centavos
+    // Linha do override com custoUnitario DIVERSO — amarração com a subtarefa 2.
+    const linhaOverride = await c.provedores.inserir({
+      nome: "stub-img-b",
+      tipo: "image",
+      endpoint: "https://stub.exemplo.com/img",
+      custoUnitarioCentavos: 30,
+      unidadeCusto: "imagem",
+    })
+    const brief = (await c.arte.obterBrief(61))!
+    const PROMPT_OVERRIDE = "PROMPT DO OVERRIDE — flat vector, sem rosto"
+    brief.modeloOverrides = {
+      imagem: { providerId: linhaOverride.id, prompt: PROMPT_OVERRIDE },
+    }
+
+    await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 61 })
+    const job = c.fila.listar().find((j) => j.tipo === "imagem")!
+    const det = detalheJob(c, job.id)
+    expect(det.provider).toBe(String(linhaOverride.id))
+    expect(det.modelo).toBe("stub-img-b")
+    expect(job.custoEstimadoCentavos).toBe(30) // não o 12 da 1ª ativa
+
+    // Prova em execução (não só na fila): foi ESSA linha que atendeu.
+    await ateAcabar(c)
+    expect(c.chamadas.imagens).toHaveLength(1)
+    expect(c.chamadas.imagens[0]!.linha.id).toBe(linhaOverride.id)
+    expect(c.chamadas.imagens[0]!.prompt).toContain(PROMPT_OVERRIDE)
+
+    const peca = await pecaUnica(c, 61)
+    expect(peca.status).toBe("pronta")
+    const meta = peca.metadados as MetaPecaArteTeste
+    expect(meta.prompt).toBe(PROMPT_OVERRIDE) // override respeitado, não descartado
+    expect(meta.promptFinal).toContain(PROMPT_OVERRIDE)
+    expect(meta.custo?.porEtapa?.[0]).toMatchObject({
+      estimadoCentavos: 30,
+      provedorId: linhaOverride.id,
+    })
+  })
+
+  it("peça de teste com brand kit ativo: pipeline injeta paleta nos parâmetros e promptFinal carrega a paleta (seed fake, custo zero, faceless)", async () => {
+    const BRANDKIT = {
+      paleta: { primaria: "#0E7C7B", destaque: "#F59E0B" },
+      fontes: { titulo: "Space Grotesk", corpo: "Inter" },
+      tom: "direto, sem hype",
+    }
+    const c = cenarioGeracao({
+      briefs: [briefBase({ id: 62, formato: "arte" })],
+      configuracoes: { brandkit: BRANDKIT },
+    })
+    // Seed fake sem provedor pago: custo 0, protocolo stub replicando a
+    // lógica real do flux-comfy (montarPromptFlux consome os parâmetros).
+    const linhaFlux = await c.provedores.inserir({
+      nome: "stub-flux",
+      tipo: "image",
+      endpoint: "https://stub.exemplo.com/comfy",
+      custoUnitarioCentavos: 0,
+      unidadeCusto: "imagem",
+    })
+
+    const r = await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 62 })
+    expect(r.custoEstimadoCentavos).toBe(0)
+    await ateAcabar(c)
+
+    // 1) injeção: brandkit completo + paleta chegam ao adapter.
+    expect(c.chamadas.imagens).toHaveLength(1)
+    const chamada = c.chamadas.imagens[0]!
+    expect(chamada.linha.nome).toBe("stub-flux")
+    expect(chamada.parametros).toMatchObject({ brandkit: BRANDKIT, paleta: BRANDKIT.paleta })
+
+    // 2) peça de teste: promptFinal contém a paleta do kit configurado.
+    const peca = await pecaUnica(c, 62)
+    expect(peca.status).toBe("pronta")
+    const meta = peca.metadados as MetaPecaArteTeste
+    expect(meta.promptFinal).toContain("corporate color palette: #0E7C7B, #F59E0B")
+    // regra faceless/política do flux continua presente (nada relaxado).
+    expect(meta.promptFinal).toMatch(/no real people|generic synthetic/i)
+    expect(meta.provedorId).toBe(linhaFlux.id)
+  })
+
+  it("sem brand kit configurado → parâmetros do adapter e promptFinal inalterados (comportamento atual preservado)", async () => {
+    const c = cenarioGeracao({ briefs: [briefBase({ id: 63, formato: "arte" })] })
+    await c.provedores.inserir({
+      nome: "stub-flux",
+      tipo: "image",
+      endpoint: "https://stub.exemplo.com/comfy",
+      custoUnitarioCentavos: 0,
+      unidadeCusto: "imagem",
+    })
+
+    await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 63 })
+    await ateAcabar(c)
+
+    const chamada = c.chamadas.imagens[0]!
+    expect(chamada.parametros?.brandkit).toBeUndefined()
+    expect(chamada.parametros?.paleta).toBeUndefined()
+    expect(Object.keys(chamada.parametros!).sort()).toEqual(["modelo", "size", "tema"])
+
+    const peca = await pecaUnica(c, 63)
+    expect(peca.status).toBe("pronta")
+    const meta = peca.metadados as MetaPecaArteTeste
+    expect(meta.promptFinal).not.toContain("corporate color palette")
+    // prompt base (sem paleta) segue intacto no prompt final — só a cláusula
+    // do brand kit é que não existe; o colapso de \s+ do flux não corta o título.
+    expect(meta.promptFinal).toContain("A portaria que nunca dorme")
   })
 })
 
