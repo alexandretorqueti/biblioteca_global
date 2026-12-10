@@ -3,7 +3,7 @@
  * (PoC §3/§7.4). Token injetado automaticamente; projetoId nunca sai do
  * cliente.
  */
-export { ApiClientError } from "./errors"
+export { ApiClientError, isApiClientError } from "./errors"
 export {
   ApiHttpClient,
   assertSemProjetoId,
