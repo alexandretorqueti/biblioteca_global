@@ -559,12 +559,15 @@ export class VitrinePedidosService {
   /**
    * Gera checkout Mercado Pago do pedido: valida o token, carrega
    * pedido+plano server-side, calcula o valor pela regra CONFIRMADA (#1698),
-   * cria customer+subscription no gateway com external_reference
-   * 'vitrine-pedido:<pedidoId>' e move criado→aguardando_pagamento em UPDATE
-   * condicional por status. Pedido já em aguardando_pagamento mantém o status
-   * e só atualiza o id da preferência. A resposta passa SEMPRE pelo parse
-   * strict de vitrineCheckoutRespostaSchema — nenhum campo interno vaza e o
-   * corpo da requisição não é entrada (status nunca vem do cliente).
+   * cria customer + ASSINATURA RECORRENTE REAL (preapproval, tarefa 1268/S3)
+   * no gateway com external_reference 'vitrine-pedido:<pedidoId>' e move
+   * criado→aguardando_pagamento em UPDATE condicional por status. O
+   * preapprovalId vai para pedidos.assinatura_id e (por compatibilidade com
+   * consumidores atuais) também para pagamento_id. Pedido já em
+   * aguardando_pagamento mantém o status e só atualiza os ids da assinatura.
+   * A resposta passa SEMPRE pelo parse strict de vitrineCheckoutRespostaSchema
+   * — nenhum campo interno vaza e o corpo da requisição não é entrada (status
+   * nunca vem do cliente).
    */
   async criarCheckout(token: string): Promise<VitrineCheckoutResposta> {
     // Formato inválido → 404 sem tocar no banco (idêntico ao acompanhar).
@@ -629,10 +632,13 @@ export class VitrinePedidosService {
       : null
     // Regra CONFIRMADA (#1698) agora em centavos diretos da tabela interna:
     // (setup ?? 0) + mensal × (anual ? 12 : 1) — sem desconto de anualidade.
-    const valorCentavos =
+    const mensalCentavos =
       preco !== null && preco.ativo && Number.isFinite(preco.precoCentavos)
-        ? Math.round((preco.setupCentavos ?? 0) + preco.precoCentavos * (ciclo === "yearly" ? 12 : 1))
+        ? preco.precoCentavos
         : Number.NaN
+    const valorCentavos = Number.isFinite(mensalCentavos)
+      ? Math.round((preco?.setupCentavos ?? 0) + mensalCentavos * (ciclo === "yearly" ? 12 : 1))
+      : Number.NaN
     if (!Number.isFinite(valorCentavos) || valorCentavos <= 0) {
       // Sem vínculo válido (slug ausente, interno inexistente, inativo ou
       // preço inválido) → 400 claro, NUNCA um valor derivado da tabela do
@@ -660,31 +666,49 @@ export class VitrinePedidosService {
     // Vazio = payload idêntico ao de antes (comportamento antigo).
     const notificationUrl = this.env.vitrinePspNotificationUrl
 
-    // Customer + subscription no gateway (credenciais só no backend — o
-    // adaptador MercadoPago carrega o token; nada disso atravessa aqui).
-    let subscriptionId: string
+    // Recorrência da assinatura REAL (tarefa 1268/S3): a mensalidade do ciclo
+    // — anual = 12 × mensal com frequência de 12 meses (regra de soma vigente
+    // mantida). O setup só integra a PRIMEIRA cobrança (valorCentavos).
+    // DECISÃO registrada: core.planos_produto NÃO tem coluna de desconto hoje
+    // (PrecoPlanoProduto expõe só precoCentavos/setupCentavos); se/quando
+    // existir, o desconto entra aqui (first e recurring descontados) — o
+    // gateway permanece neutro e o preço nunca vem da tabela do projeto.
+    const recorrenteCentavos = Math.round(mensalCentavos * (ciclo === "yearly" ? 12 : 1))
+
+    // Customer + assinatura recorrente (preapproval) no gateway — a
+    // preferência de pagamento único (createSubscription) saiu do checkout da
+    // vitrine (1268/S3); o fluxo legado do painel billing não é tocado.
+    // Credenciais só no backend — o adaptador MercadoPago carrega o token;
+    // nada disso atravessa aqui.
+    let preapprovalId: string
     let checkoutUrl: string
     try {
-      const customer = await this.gateway.createCustomer({
+      await this.gateway.createCustomer({
         externalReference,
         name: linha.nomeContato,
         email: linha.email,
       })
-      const checkout = await this.gateway.createSubscription({
+      if (typeof this.gateway.createPreapproval !== "function") {
+        // Implementação legada do contrato sem recorrência: cai no MESMO 400
+        // genérico de falha de gateway — nunca recai silenciosamente na
+        // preference de pagamento único disfarçada de assinatura.
+        throw new Error("Gateway de pagamento sem suporte a assinatura recorrente")
+      }
+      const assinatura = await this.gateway.createPreapproval({
         externalReference,
-        customerId: customer.id,
-        planName: `Vitrine IA — Pedido ${pedidoId}`,
-        amountInCents: valorCentavos,
-        currency: "BRL",
-        cycle: ciclo,
         payerEmail: linha.email,
+        planName: `Vitrine IA — Pedido ${pedidoId}`,
+        recurringAmountInCents: recorrenteCentavos,
+        cycle: ciclo,
+        firstChargeAmountInCents: valorCentavos,
+        currency: "BRL",
         checkoutSuccessUrl: backUrl,
         checkoutFailureUrl: backUrl,
         checkoutPendingUrl: backUrl,
         ...(notificationUrl ? { notificationUrl } : {}),
       })
-      subscriptionId = checkout.subscriptionId
-      checkoutUrl = checkout.checkoutUrl
+      preapprovalId = assinatura.preapprovalId
+      checkoutUrl = assinatura.checkoutUrl
     } catch (erro) {
       // Sem corpo de resposta do gateway no log (pode conter credencial) —
       // apenas a classe da falha e o id do pedido.
@@ -695,7 +719,7 @@ export class VitrinePedidosService {
     }
 
     // Transição condicional por status: corrida não avança/regride; se já
-    //    estava aguardando_pagamento, só o id da preferência é atualizado.
+    //    estava aguardando_pagamento, só os ids da assinatura são atualizados.
     //    E-mail de 'aguardando pagamento' (tarefa 1158) SOMENTE quando o
     //    UPDATE de fato moveu criado→aguardando_pagamento (affectedRows=1);
     //    checkout repetido em pedido já aguardando NÃO reenvia (R2).
@@ -703,14 +727,18 @@ export class VitrinePedidosService {
     if (statusAtual === "criado") {
       const [resultadoAguardando] = await db
         .update(pedidos)
-        .set({ status: "aguardando_pagamento", pagamentoId: subscriptionId })
+        .set({
+          status: "aguardando_pagamento",
+          pagamentoId: preapprovalId,
+          assinaturaId: preapprovalId,
+        })
         .where(and(eq(pedidos.tokenAcompanhamento, token), eq(pedidos.status, "criado")))
       movidoParaAguardando =
         Number((resultadoAguardando as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0
     } else {
       await db
         .update(pedidos)
-        .set({ pagamentoId: subscriptionId })
+        .set({ pagamentoId: preapprovalId, assinaturaId: preapprovalId })
         .where(
           and(
             eq(pedidos.tokenAcompanhamento, token),

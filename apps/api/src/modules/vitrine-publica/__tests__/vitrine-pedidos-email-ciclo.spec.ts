@@ -39,6 +39,7 @@ import {
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import type { EnvService } from "../../../config/env.service"
 import type {
+  BillingPreapprovalInput,
   BillingSubscriptionInput,
   PspBillingGateway,
 } from "../../billing/psp-billing.gateway"
@@ -246,10 +247,15 @@ class GatewayStub implements PspBillingGateway {
     return { id: `customer-${input.externalReference}` }
   }
 
-  async createSubscription(input: BillingSubscriptionInput) {
+  async createSubscription(input: BillingSubscriptionInput): Promise<never> {
+    void input
+    throw new Error("createSubscription (preference) não deve ser chamado pelo checkout da vitrine")
+  }
+
+  async createPreapproval(input: BillingPreapprovalInput) {
     return {
-      subscriptionId: `pref-${input.externalReference}`,
-      checkoutUrl: `https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=pref-1`,
+      preapprovalId: `pref-${input.externalReference}`,
+      checkoutUrl: `https://www.mercadopago.com.br/preapproval/v1/checkout?id=pref-1`,
     }
   }
 

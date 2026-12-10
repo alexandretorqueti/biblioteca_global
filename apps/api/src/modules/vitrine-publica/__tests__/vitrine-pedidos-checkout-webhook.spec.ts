@@ -47,6 +47,7 @@ import {
 import { EnvService } from "../../../config/env.service"
 import type { ConfigService } from "@nestjs/config"
 import type {
+  BillingPreapprovalInput,
   BillingSubscriptionInput,
   PspBillingGateway,
 } from "../../billing/psp-billing.gateway"
@@ -265,7 +266,7 @@ class DbFake {
 
 class GatewayStub implements PspBillingGateway {
   createCustomerCalls: Array<Record<string, unknown>> = []
-  createSubscriptionCalls: Array<Record<string, unknown>> = []
+  createPreapprovalCalls: Array<Record<string, unknown>> = []
   getPaymentCalls: string[] = []
   validateCalls = 0
 
@@ -275,7 +276,7 @@ class GatewayStub implements PspBillingGateway {
   pagamentoExternalReference: string | undefined = undefined
   falharGetPayment = false
   falharGetPaymentComHttp: number | undefined = undefined
-  falharCreateSubscription = false
+  falharCreatePreapproval = false
   private seq = 0
 
   async createCustomer(input: { externalReference: string; name: string; email: string }) {
@@ -283,13 +284,21 @@ class GatewayStub implements PspBillingGateway {
     return { id: `customer-${input.externalReference}` }
   }
 
-  async createSubscription(input: BillingSubscriptionInput) {
-    this.createSubscriptionCalls.push(input as unknown as Record<string, unknown>)
-    if (this.falharCreateSubscription) throw new Error("gateway indisponível")
+  async createSubscription(input: BillingSubscriptionInput): Promise<never> {
+    // Tripwire anti-regressão (1268/S3): o checkout da vitrine usa assinatura
+    // recorrente real (preapproval). Se algo voltar a criar preference aqui,
+    // os specs de checkout falham com clareza.
+    void input
+    throw new Error("createSubscription (preference) não deve ser chamado pelo checkout da vitrine")
+  }
+
+  async createPreapproval(input: BillingPreapprovalInput) {
+    this.createPreapprovalCalls.push(input as unknown as Record<string, unknown>)
+    if (this.falharCreatePreapproval) throw new Error("gateway indisponível")
     this.seq += 1
     return {
-      subscriptionId: `preferencia-${this.seq}`,
-      checkoutUrl: `https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=preferencia-${this.seq}`,
+      preapprovalId: `assinatura-${this.seq}`,
+      checkoutUrl: `https://www.mercadopago.com.br/preapproval/v1/checkout?id=assinatura-${this.seq}`,
     }
   }
 
@@ -463,7 +472,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
     chamadasDb = h.chamadasObterDb
   })
 
-  it("move criado→aguardando_pagamento, grava o id da preferência e responde no contrato strict", async () => {
+  it("move criado→aguardando_pagamento, grava os ids da assinatura e responde no contrato strict", async () => {
     db.seedPedido(pedidoBase({}))
     const resposta = await service.criarCheckout(tokenA)
 
@@ -472,36 +481,45 @@ describe("VitrinePedidosService.criarCheckout", () => {
     expect(resposta.status).toBe("aguardando_pagamento")
     expect(vitrineCheckoutRespostaSchema.safeParse(resposta).success).toBe(true)
 
-    const subCall = gateway.createSubscriptionCalls[0]!
+    const preCall = gateway.createPreapprovalCalls[0]!
     expect(gateway.createCustomerCalls[0]).toMatchObject({
       externalReference: "vitrine-pedido:100",
       name: "João Silva",
       email: "joao@exemplo.com.br",
     })
-    expect(subCall.externalReference).toBe("vitrine-pedido:100")
-    expect(subCall.amountInCents).toBe(9990)
-    expect(subCall.currency).toBe("BRL")
-    expect(subCall.cycle).toBe("monthly")
-    expect(subCall.customerId).toBe("customer-vitrine-pedido:100")
+    expect(preCall.externalReference).toBe("vitrine-pedido:100")
+    // Assinatura recorrente REAL (1268/S3): primeira = setup + 1ª mensal;
+    // recorrência = mensalidade, frequência mensal (ciclo mensal sem setup).
+    expect(preCall.firstChargeAmountInCents).toBe(9990)
+    expect(preCall.recurringAmountInCents).toBe(9990)
+    expect(preCall.currency).toBe("BRL")
+    expect(preCall.cycle).toBe("monthly")
+    expect(preCall.payerEmail).toBe("joao@exemplo.com.br")
 
     const linha = db.linhaDe(tokenA)!
     expect(linha.status).toBe("aguardando_pagamento")
-    // pagamento_id = id da preferência do gateway (NUNCA o external_reference)
-    expect(linha.pagamento_id).toBe("preferencia-1")
+    // assinatura_id = preapproval do gateway; pagamento_id continua gravado
+    // (compatibilidade com consumidores atuais — NUNCA o external_reference)
+    expect(linha.assinatura_id).toBe("assinatura-1")
+    expect(linha.pagamento_id).toBe("assinatura-1")
   })
 
   it("valor anual CONFIRMADO (#1698): mensal × 12 sem desconto, em centavos", async () => {
     db.seedPedido(pedidoBase({ id: 101, token_acompanhamento: tokenB, ciclo: "anual" }))
     await service.criarCheckout(tokenB)
-    const subCall = gateway.createSubscriptionCalls[0]!
-    expect(subCall.amountInCents).toBe(119880) // 99.90 × 12 × 100
-    expect(subCall.cycle).toBe("yearly")
+    const preCall = gateway.createPreapprovalCalls[0]!
+    // anual = recorrência de 12 meses pelo total anual (regra de soma vigente);
+    // primeira cobrança idêntica à regra #1698 (sem setup neste plano).
+    expect(preCall.firstChargeAmountInCents).toBe(119880) // 99.90 × 12 × 100
+    expect(preCall.recurringAmountInCents).toBe(119880)
+    expect(preCall.cycle).toBe("yearly")
   })
 
   it("setup soma no valor: mensal com e sem setup, anual com setup", async () => {
     db.seedPedido(pedidoBase({ id: 102, plano_id: 11, token_acompanhamento: tokenC }))
     await service.criarCheckout(tokenC)
-    expect(gateway.createSubscriptionCalls[0]!.amountInCents).toBe(14990) // (50 + 99.90) × 100
+    expect(gateway.createPreapprovalCalls[0]!.firstChargeAmountInCents).toBe(14990) // (50 + 99.90) × 100
+    expect(gateway.createPreapprovalCalls[0]!.recurringAmountInCents).toBe(9990) // recorrência exclui o setup
 
     // R1/R2: 1 e-mail de 'aguardando pagamento' por transição REAL de status
     await vi.waitFor(() => expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(1))
@@ -515,18 +533,19 @@ describe("VitrinePedidosService.criarCheckout", () => {
       pedidoBase({ id: 103, plano_id: 11, ciclo: "anual", token_acompanhamento: tokenD }),
     )
     await service.criarCheckout(tokenD)
-    expect(gateway.createSubscriptionCalls[1]!.amountInCents).toBe(124880) // (50 + 99.90×12) × 100
+    expect(gateway.createPreapprovalCalls[1]!.firstChargeAmountInCents).toBe(124880) // (50 + 99.90×12) × 100
+    expect(gateway.createPreapprovalCalls[1]!.recurringAmountInCents).toBe(119880) // 12 × mensal
   })
 
   it("checkout repetido em pedido já aguardando_pagamento NÃO reenvia e-mail (idempotência a clique)", async () => {
     db.seedPedido(pedidoBase({ id: 104, status: "aguardando_pagamento", pagamento_id: "p0", token_acompanhamento: tokenE }))
     await service.criarCheckout(tokenE)
     await service.criarCheckout(tokenE)
-    await vi.waitFor(() => expect(gateway.createSubscriptionCalls).toHaveLength(2))
+    await vi.waitFor(() => expect(gateway.createPreapprovalCalls).toHaveLength(2))
     expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(0)
   })
 
-  it("re-checkout em aguardando_pagamento mantém o status e atualiza o id da preferência", async () => {
+  it("re-checkout em aguardando_pagamento mantém o status e atualiza os ids da assinatura", async () => {
     db.seedPedido(
       pedidoBase({ status: "aguardando_pagamento", pagamento_id: "preferencia-antiga" }),
     )
@@ -534,7 +553,8 @@ describe("VitrinePedidosService.criarCheckout", () => {
     expect(resposta.status).toBe("aguardando_pagamento")
     const linha = db.linhaDe(tokenA)!
     expect(linha.status).toBe("aguardando_pagamento")
-    expect(linha.pagamento_id).toBe("preferencia-1")
+    expect(linha.pagamento_id).toBe("assinatura-1")
+    expect(linha.assinatura_id).toBe("assinatura-1")
   })
 
   it.each(["pago", "provisionando", "entregue", "falha"] as const)(
@@ -543,7 +563,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
       db.seedPedido(pedidoBase({ status, pagamento_id: "pay-anterior" }))
       await expect(service.criarCheckout(tokenA)).rejects.toThrow(ConflictException)
       expect(gateway.createCustomerCalls).toHaveLength(0)
-      expect(gateway.createSubscriptionCalls).toHaveLength(0)
+      expect(gateway.createPreapprovalCalls).toHaveLength(0)
       expect(db.updates).toBe(0)
       expect(db.linhaDe(tokenA)!.status).toBe(status)
     },
@@ -563,7 +583,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
 
   it("falha do gateway → 400 e o pedido permanece 'criado' (sem transição)", async () => {
     db.seedPedido(pedidoBase({}))
-    gateway.falharCreateSubscription = true
+    gateway.falharCreatePreapproval = true
     await expect(service.criarCheckout(tokenA)).rejects.toThrow(BadRequestException)
     expect(db.linhaDe(tokenA)!.status).toBe("criado")
     expect(db.updates).toBe(0)
@@ -572,7 +592,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
   it("plano com valor zerado → 400 e nenhuma chamada de subscription", async () => {
     db.seedPedido(pedidoBase({ plano_id: 12 }))
     await expect(service.criarCheckout(tokenA)).rejects.toThrow(BadRequestException)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.linhaDe(tokenA)!.status).toBe("criado")
   })
 
@@ -591,7 +611,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
       const msg = await service.criarCheckout(token).catch((e: unknown) => (e as Error).message)
       expect(msg).toBe("Plano sem preço interno.")
     }
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
   })
 
   it("plano com slug de teste (R5) → 400 'plano sem preço interno' SEM consultar o core (nunca cobrar plano de teste)", async () => {
@@ -604,7 +624,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
       expect(msg).toContain("Plano sem preço interno")
     }
     expect(gateway.createCustomerCalls).toHaveLength(0)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.updates).toBe(0)
   })
 
@@ -617,25 +637,27 @@ describe("VitrinePedidosService.criarCheckout", () => {
     db.seedProduto("pro", 59700, 250000)
     db.seedPedido(pedidoBase({ id: 500, plano_id: 20, token_acompanhamento: tokenPro }))
     await service.criarCheckout(tokenPro)
-    expect(gateway.createSubscriptionCalls[0]!.amountInCents).toBe(309700)
-    expect(gateway.createSubscriptionCalls[0]!.cycle).toBe("monthly")
-    // anual: (250000 + 59700 × 12) = 966400 centavos
+    expect(gateway.createPreapprovalCalls[0]!.firstChargeAmountInCents).toBe(309700)
+    expect(gateway.createPreapprovalCalls[0]!.recurringAmountInCents).toBe(59700)
+    expect(gateway.createPreapprovalCalls[0]!.cycle).toBe("monthly")
+    // anual: (250000 + 59700 × 12) = 966400 centavos; recorrência = 12 × mensal
     db.seedPedido(
       pedidoBase({ id: 501, plano_id: 20, ciclo: "anual", token_acompanhamento: tokenProAnual }),
     )
     await service.criarCheckout(tokenProAnual)
-    expect(gateway.createSubscriptionCalls[1]!.amountInCents).toBe(966400)
-    expect(gateway.createSubscriptionCalls[1]!.cycle).toBe("yearly")
+    expect(gateway.createPreapprovalCalls[1]!.firstChargeAmountInCents).toBe(966400)
+    expect(gateway.createPreapprovalCalls[1]!.recurringAmountInCents).toBe(716400)
+    expect(gateway.createPreapprovalCalls[1]!.cycle).toBe("yearly")
   })
 
   it("back_urls apontam para a tela de acompanhamento com o token", async () => {
     db.seedPedido(pedidoBase({ token_acompanhamento: tokenF }))
     await service.criarCheckout(tokenF)
     const esperado = `${BASE_URL_WEB}/vitrine-ia/pedido/${tokenF}`
-    const subCall = gateway.createSubscriptionCalls[0]!
-    expect(subCall.checkoutSuccessUrl).toBe(esperado)
-    expect(subCall.checkoutFailureUrl).toBe(esperado)
-    expect(subCall.checkoutPendingUrl).toBe(esperado)
+    const preCall = gateway.createPreapprovalCalls[0]!
+    expect(preCall.checkoutSuccessUrl).toBe(esperado)
+    expect(preCall.checkoutFailureUrl).toBe(esperado)
+    expect(preCall.checkoutPendingUrl).toBe(esperado)
   })
 })
 
@@ -677,7 +699,7 @@ describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)
     expect((erro as Error).message).toContain("VITRINE_WEB_BASE_URL")
     // A guarda falha ANTES de qualquer chamada ao gateway (nenhum 400 opaco do MP).
     expect(gateway.createCustomerCalls).toHaveLength(0)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.updates).toBe(0)
   })
 
@@ -686,8 +708,8 @@ describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)
     db.seedPedido(pedidoBase({}))
     const resposta = await service.criarCheckout(tokenA)
     expect(resposta.status).toBe("aguardando_pagamento")
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
-    expect(gateway.createSubscriptionCalls[0]!.checkoutSuccessUrl).toBe(
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls[0]!.checkoutSuccessUrl).toBe(
       `https://vitrine.example.test/vitrine-ia/pedido/${tokenA}`,
     )
   })
@@ -697,7 +719,7 @@ describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)
     db.seedPedido(pedidoBase({}))
     const resposta = await service.criarCheckout(tokenA)
     expect(resposta.status).toBe("aguardando_pagamento")
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
   })
 })
 
@@ -762,12 +784,12 @@ describe("VitrinePedidosService.criarCheckout — notification_url (tarefa 1242)
     return new VitrinePedidosService(vitrine, env, gateway, undefined, undefined, undefined)
   }
 
-  it("VITRINE_PSP_NOTIFICATION_URL definida → createSubscription recebe notificationUrl igual ao valor", async () => {
+  it("VITRINE_PSP_NOTIFICATION_URL definida → createPreapproval recebe notificationUrl igual ao valor", async () => {
     const service = montarComEnvReal({ VITRINE_PSP_NOTIFICATION_URL: URL_WEBHOOK_VITRINE })
     db.seedPedido(pedidoBase({}))
     await service.criarCheckout(tokenA)
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
-    expect(gateway.createSubscriptionCalls[0]!.notificationUrl).toBe(URL_WEBHOOK_VITRINE)
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls[0]!.notificationUrl).toBe(URL_WEBHOOK_VITRINE)
   })
 
   it("a URL de exemplo aponta para a ROTA DO WEBHOOK do controller (metadados Nest), não para outra rota", () => {
@@ -785,8 +807,8 @@ describe("VitrinePedidosService.criarCheckout — notification_url (tarefa 1242)
     const service = montarComEnvReal()
     db.seedPedido(pedidoBase({}))
     await service.criarCheckout(tokenA)
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
-    expect(gateway.createSubscriptionCalls[0]!).not.toHaveProperty("notificationUrl")
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls[0]!).not.toHaveProperty("notificationUrl")
   })
 
   it.each([
@@ -800,7 +822,7 @@ describe("VitrinePedidosService.criarCheckout — notification_url (tarefa 1242)
     expect((erro as Error).message).toContain("VITRINE_PSP_NOTIFICATION_URL")
     // A guarda falha ANTES de qualquer chamada ao MP (nenhum 400 opaco).
     expect(gateway.createCustomerCalls).toHaveLength(0)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.updates).toBe(0)
   })
 
