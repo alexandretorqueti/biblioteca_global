@@ -41,6 +41,7 @@ import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
 import { vitrineCheckoutRespostaSchema } from "@biblioteca-global/shared"
 import {
   alertasFalhas,
+  pagamentosPedido,
   pedidos,
   planos,
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
@@ -157,6 +158,7 @@ function criarColunaPorCampo(tabela: unknown): Map<string, string> {
 const COLUNA_POR_CAMPO: Record<string, Map<string, string>> = {
   [getTableName(pedidos)]: criarColunaPorCampo(pedidos),
   [getTableName(planos)]: criarColunaPorCampo(planos),
+  [getTableName(pagamentosPedido)]: criarColunaPorCampo(pagamentosPedido),
 }
 
 // ============================================================================
@@ -171,6 +173,8 @@ class DbFake {
   updates = 0
   /** Inserts em alertas_falha (evidência persistida do alerta-Global). */
   linhasAlertas: Registro[] = []
+  /** Razão de cobranças (1268/S4) — UNIQUE payment_id_mp simulada de verdade. */
+  linhasPagamentos: Registro[] = []
 
   seedPlano(id: number, planoProdutoSlug: string | null = `p${id}`) {
     this.linhasPlanos.push({ id, nome: `Plano ${id}`, plano_produto_slug: planoProdutoSlug })
@@ -215,10 +219,30 @@ class DbFake {
           },
         })
         return {
-          from: () => ({
-            innerJoin: () => ({ where: cadeias }),
-            where: cadeias,
-          }),
+          from: (tabela: unknown) => {
+            // pagamentos_pedido (1268/S4): consulta do razão por pedido_id.
+            if (getTableName(tabela as never) === getTableName(pagamentosPedido)) {
+              const cadeiasPag = (cond: unknown) => ({
+                limit: (n: number) => {
+                  const filtradas = this.linhasPagamentos.filter((l) => casaWhere(cond, l))
+                  return Promise.resolve(
+                    filtradas.slice(0, n).map((l) => {
+                      const saida: Registro = {}
+                      for (const [alias, coluna] of Object.entries(proj)) {
+                        saida[alias] = l[(coluna as Column).name] ?? null
+                      }
+                      return saida
+                    }),
+                  )
+                },
+              })
+              return { where: cadeiasPag }
+            }
+            return {
+              innerJoin: () => ({ where: cadeias }),
+              where: cadeias,
+            }
+          },
           where: cadeias,
         }
       },
@@ -254,6 +278,43 @@ class DbFake {
             },
           }
         }
+        if (getTableName(tabela as never) === getTableName(pagamentosPedido)) {
+          // pagamentos_pedido (1268/S4): UNIQUE payment_id_mp real — insert novo
+          // affectedRows 1; colisão aplica o set (0 = nada mudou, 2 = mudou),
+          // exatamente como o mysql2 devolve ao driver.
+          const mapa = COLUNA_POR_CAMPO[getTableName(pagamentosPedido)]!
+          const prometer = (affectedRows: number) =>
+            Promise.resolve([{ affectedRows, insertId: 0 }])
+          return {
+            values: (linhaCamel: Registro) => {
+              const registro: Registro = {}
+              for (const [campo, valor] of Object.entries(linhaCamel)) {
+                registro[mapa.get(campo) ?? campo] = valor
+              }
+              const existente =
+                registro.payment_id_mp == null
+                  ? undefined
+                  : this.linhasPagamentos.find(
+                      (l) => String(l.payment_id_mp) === String(registro.payment_id_mp),
+                    )
+              if (existente) {
+                return {
+                  onDuplicateKeyUpdate: (clausula: { set?: Registro }) => {
+                    let mudou = false
+                    for (const [campo, valor] of Object.entries(clausula?.set ?? {})) {
+                      const chave = mapa.get(campo) ?? campo
+                      if (existente[chave] !== valor) mudou = true
+                      existente[chave] = valor
+                    }
+                    return prometer(mudou ? 2 : 0)
+                  },
+                }
+              }
+              this.linhasPagamentos.push(registro)
+              return { onDuplicateKeyUpdate: () => prometer(1) }
+            },
+          }
+        }
         throw new Error(`insert não é usado nestes specs (${getTableName(tabela as never)})`)
       },
     }
@@ -277,6 +338,11 @@ class GatewayStub implements PspBillingGateway {
   falharGetPayment = false
   falharGetPaymentComHttp: number | undefined = undefined
   falharCreatePreapproval = false
+  /** Campos extras do payment reconfirmado (1268/S4: renovação usa valor/datas/assinatura). */
+  pagamentoExtras: Record<string, unknown> = {}
+  /** next_payment_date informado pelo PSP (ausente → fallback de ciclo). */
+  proximaCobrancaPsp: string | undefined = undefined
+  falharGetPreapprovalState = false
   private seq = 0
 
   async createCustomer(input: { externalReference: string; name: string; email: string }) {
@@ -306,6 +372,15 @@ class GatewayStub implements PspBillingGateway {
     return { id: subscriptionId, status: "active" }
   }
 
+  async getPreapprovalState(preapprovalId: string) {
+    if (this.falharGetPreapprovalState) throw new Error("consulta de assinatura indisponível")
+    return {
+      id: preapprovalId,
+      status: "authorized",
+      ...(this.proximaCobrancaPsp !== undefined ? { nextPaymentDate: this.proximaCobrancaPsp } : {}),
+    }
+  }
+
   async getPayment(paymentId: string) {
     this.getPaymentCalls.push(paymentId)
     if (this.falharGetPaymentComHttp !== undefined) {
@@ -322,6 +397,7 @@ class GatewayStub implements PspBillingGateway {
       ...(this.pagamentoExternalReference !== undefined
         ? { externalReference: this.pagamentoExternalReference }
         : {}),
+      ...this.pagamentoExtras,
     }
   }
 
@@ -1518,5 +1594,313 @@ describe("VitrinePedidosService.receberWebhook — payment.created (allowlist + 
     expect(gateway.getPaymentCalls).toEqual(["193177214187"])
     expect(db.updates).toBe(0)
     expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+})
+
+// ============================================================================
+// Renovação de assinatura via webhook (tarefa 1268/S4) — lançamento mensal
+// idempotente por payment_id_mp + estado da assinatura, SEM tocar pedidos.status
+// ============================================================================
+
+describe("VitrinePedidosService.receberWebhook — renovação de assinatura (1268/S4)", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+  let service: VitrinePedidosService
+  let emails: { enviarConfirmacao: ReturnType<typeof vi.fn>; enviarMudancaStatus: ReturnType<typeof vi.fn> }
+  let ingest: { processarPedido: ReturnType<typeof vi.fn<(pedidoId: number) => Promise<void>>> }
+  let provisionamento: { processarPedido: ReturnType<typeof vi.fn<(pedidoId: number) => Promise<void>>> }
+
+  const ASSINATURA = "preapproval-42"
+  const VALOR = 8900
+  const DATA_APROVACAO = "2026-12-05T15:00:00.000Z"
+
+  beforeEach(() => {
+    db = new DbFake()
+    db.seedPlano(10)
+    db.seedProduto("p10", 9990)
+    gateway = new GatewayStub()
+    gateway.pagamentoExternalReference = "vitrine-pedido:200"
+    gateway.pagamentoExtras = {
+      preapprovalId: ASSINATURA,
+      transactionAmountInCents: VALOR,
+      dateApproved: DATA_APROVACAO,
+    }
+    gateway.proximaCobrancaPsp = "2027-01-05T15:00:00.000Z"
+    ingest = { processarPedido: vi.fn<(pedidoId: number) => Promise<void>>(async () => undefined) }
+    provisionamento = { processarPedido: vi.fn<(pedidoId: number) => Promise<void>>(async () => undefined) }
+    const h = montar(db, gateway, undefined, { ingest, provisionamento })
+    service = h.service
+    emails = h.emails
+  })
+
+  function pedidoPagoAssinado(overrides: Registro = {}) {
+    db.seedPedido(
+      pedidoBase({
+        id: 200,
+        status: "pago",
+        pagamento_id: "pay-100",
+        assinatura_id: ASSINATURA,
+        meses_pagos: 0,
+        ...overrides,
+      }),
+    )
+  }
+
+  function evento(paymentId = "pay-200") {
+    return webhookPayload({ data: { id: paymentId } })
+  }
+
+  it("renovação aprovada lança o ciclo com dados reconfirmados e avança o estado da assinatura", async () => {
+    pedidoPagoAssinado()
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida", "req-1")).resolves.toEqual({
+      received: true,
+    })
+
+    // Lançamento SEMPRE com o status reconfirmado do getPayment (nunca o alegado).
+    expect(gateway.getPaymentCalls).toEqual(["pay-200"])
+    expect(db.linhasPagamentos).toHaveLength(1)
+    const lancamento = db.linhasPagamentos[0]!
+    expect(lancamento).toMatchObject({
+      pedido_id: 200,
+      instalamento: 1,
+      valor_centavos: VALOR,
+      payment_id_mp: "pay-200",
+      origem: "webhook",
+      status: "aprovado",
+    })
+    expect(lancamento.referencia_mes).toEqual(new Date(Date.UTC(2026, 11, 5)))
+    expect(lancamento.data_pagamento).toEqual(new Date(DATA_APROVACAO))
+
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.meses_pagos).toBe(1)
+    expect(linha.proxima_cobranca).toEqual(new Date("2027-01-05T15:00:00.000Z"))
+    expect(linha.status_assinatura).toBe("ativa")
+    // Selos R9: pedidos.status e pagamento_id intocados; zero e-mail/ingest/kick.
+    expect(linha.status).toBe("pago")
+    expect(linha.pagamento_id).toBe("pay-100")
+    expect(emails.enviarMudancaStatus).not.toHaveBeenCalled()
+    expect(emails.enviarConfirmacao).not.toHaveBeenCalled()
+    expect(ingest.processarPedido).not.toHaveBeenCalled()
+    expect(provisionamento.processarPedido).not.toHaveBeenCalled()
+  })
+
+  it("inserção dupla pelo payment_id_mp não duplica o lançamento nem incrementa meses_pagos", async () => {
+    pedidoPagoAssinado()
+    const { payload, rawBody } = evento()
+
+    const primeira = await service.receberWebhook(payload, rawBody, "sig-valida", "req-1")
+    const segunda = await service.receberWebhook(payload, rawBody, "sig-valida", "req-2")
+
+    expect(primeira).toEqual({ received: true })
+    expect(segunda).toEqual({ received: true, duplicate: true })
+    expect(db.linhasPagamentos).toHaveLength(1)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(1)
+  })
+
+  it("payment sem external_reference casa pedidos.assinatura_id via preapproval_id reconfirmado", async () => {
+    pedidoPagoAssinado()
+    gateway.pagamentoExternalReference = undefined
+    const { payload, rawBody } = evento("pay-300")
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    expect(db.linhasPagamentos).toHaveLength(1)
+    expect(db.linhasPagamentos[0]!.payment_id_mp).toBe("pay-300")
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(1)
+  })
+
+  it("preapproval_id de outra assinatura não lança nada (200 duplicate)", async () => {
+    pedidoPagoAssinado()
+    gateway.pagamentoExtras = { ...gateway.pagamentoExtras, preapprovalId: "preapproval-999" }
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(0)
+  })
+
+  it("pedido legado (sem assinatura_id) mantém o duplicate de sempre e nenhuma linha no razão", async () => {
+    db.seedPedido(pedidoBase({ id: 200, status: "pago", pagamento_id: "pay-100" }))
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+  })
+
+  it("redelivery do payment que fechou o pedido não vira lançamento mesmo com assinatura real", async () => {
+    pedidoPagoAssinado()
+    const { payload, rawBody } = evento("pay-100")
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(0)
+  })
+
+  it("assinatura cancelada recebe o lançamento do dinheiro mas jamais reativa", async () => {
+    pedidoPagoAssinado({ status_assinatura: "cancelada" })
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    expect(db.linhasPagamentos).toHaveLength(1)
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status_assinatura).toBe("cancelada")
+    expect(linha.meses_pagos).toBe(1)
+  })
+
+  it("regularização reativa: inadimplente → ativa, inadimplente_desde limpa, provisionando intacto", async () => {
+    pedidoPagoAssinado({
+      status: "provisionando",
+      status_assinatura: "inadimplente",
+      inadimplente_desde: new Date("2026-11-20T00:00:00.000Z"),
+    })
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status_assinatura).toBe("ativa")
+    expect(linha.inadimplente_desde).toBeNull()
+    expect(linha.status).toBe("provisionando")
+  })
+
+  it("instalamento segue o maior existente no razão (lançamento manual não colide)", async () => {
+    pedidoPagoAssinado({ meses_pagos: 1 })
+    db.linhasPagamentos.push({
+      pedido_id: 200,
+      instalamento: 1,
+      referencia_mes: "2026-11-05",
+      valor_centavos: VALOR,
+      payment_id_mp: null,
+      origem: "manual",
+      status: "aprovado",
+      data_pagamento: new Date("2026-11-05T10:00:00.000Z"),
+    })
+    const { payload, rawBody } = evento()
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(db.linhasPagamentos).toHaveLength(2)
+    expect(db.linhasPagamentos[1]!.instalamento).toBe(2)
+    expect(db.linhasPagamentos[1]!.payment_id_mp).toBe("pay-200")
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(2)
+  })
+
+  it("anual sem next_payment_date: proxima_cobranca = data do payment + 12 meses; competência cai para date_created", async () => {
+    pedidoPagoAssinado({ ciclo: "anual" })
+    gateway.proximaCobrancaPsp = undefined
+    gateway.pagamentoExtras = {
+      preapprovalId: ASSINATURA,
+      transactionAmountInCents: 106800,
+      dateCreated: "2026-10-31T12:00:00.000Z",
+    }
+    const { payload, rawBody } = evento("pay-777")
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    const lancamento = db.linhasPagamentos[0]!
+    expect(lancamento.referencia_mes).toEqual(new Date(Date.UTC(2026, 9, 31)))
+    expect(lancamento.valor_centavos).toBe(106800)
+    expect(lancamento.data_pagamento).toEqual(new Date("2026-10-31T12:00:00.000Z"))
+    expect(db.linhaDe(tokenA)!.proxima_cobranca).toEqual(new Date("2027-10-31T12:00:00.000Z"))
+  })
+
+  it("valor do lançamento é o do payment reconfirmado, não o do plano", async () => {
+    pedidoPagoAssinado()
+    // plano p10 custa 9990; o payment reconfirmado traz 8900 (ex.: desconto).
+    const { payload, rawBody } = evento()
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(db.linhasPagamentos[0]!.valor_centavos).toBe(VALOR)
+  })
+
+  it("payment sem valor cai para a recorrência do plano no ciclo do pedido", async () => {
+    pedidoPagoAssinado({ ciclo: "anual" })
+    gateway.pagamentoExtras = { preapprovalId: ASSINATURA, dateApproved: DATA_APROVACAO }
+    const { payload, rawBody } = evento()
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(db.linhasPagamentos[0]!.valor_centavos).toBe(9990 * 12)
+  })
+
+  it("sem valor no payment e sem preço de plano: erro em log, 200 duplicate e NENHUM lançamento", async () => {
+    db.seedPlano(12, "p12-orfao") // sem linha em core.planos_produto
+    db.seedPedido(
+      pedidoBase({
+        id: 200,
+        plano_id: 12,
+        status: "pago",
+        pagamento_id: "pay-100",
+        assinatura_id: ASSINATURA,
+        meses_pagos: 0,
+      }),
+    )
+    gateway.pagamentoExtras = { preapprovalId: ASSINATURA, dateApproved: DATA_APROVACAO }
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(0)
+    expect(logsCapturados.some((m) => m.includes("lançamento adiado"))).toBe(true)
+  })
+
+  it("falha na consulta do preapproval não impede o lançamento: fallback mensal com log de erro", async () => {
+    pedidoPagoAssinado()
+    gateway.falharGetPreapprovalState = true
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    expect(db.linhasPagamentos).toHaveLength(1)
+    expect(db.linhaDe(tokenA)!.proxima_cobranca).toEqual(new Date("2027-01-05T15:00:00.000Z"))
+    expect(logsCapturados.some((m) => m.includes("Próxima cobrança indisponível"))).toBe(true)
+  })
+
+  it("pedido em 'falha' não recebe lançamento de renovação", async () => {
+    pedidoPagoAssinado({ status: "falha" })
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+  })
+
+  it("evento sem vínculo (sem referência e sem preapproval) segue 200 sem efeito e sem tocar o banco", async () => {
+    pedidoPagoAssinado()
+    gateway.pagamentoExternalReference = undefined
+    gateway.pagamentoExtras = { transactionAmountInCents: VALOR }
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.updates).toBe(0)
   })
 })

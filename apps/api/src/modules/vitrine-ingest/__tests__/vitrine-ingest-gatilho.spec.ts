@@ -61,6 +61,14 @@ class PedidosDbFake {
     const affected = this.affectedSeq[Math.min(this.updates, this.affectedSeq.length - 1)]
     this.updates += 1
     return {
+      // Leitura da renovação (1268/S4): o caminho duplicate consulta o pedido;
+      // sem assinatura no fake, nenhuma linha → comportamento duplicate intacto.
+      select: () => ({
+        from: () => ({
+          innerJoin: () => ({ where: () => ({ limit: () => Promise.resolve([]) }) }),
+          where: () => ({ limit: () => Promise.resolve([]) }),
+        }),
+      }),
       update: () => ({
         set: () => ({
           where: () => Promise.resolve([{ affectedRows: affected }]),

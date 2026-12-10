@@ -43,6 +43,18 @@ export interface BillingPayment {
   status: string
   externalReference?: string
   metadata?: Record<string, unknown>
+  /**
+   * Assinatura (preapproval) que originou a cobrança (tarefa 1268/S4). É o
+   * vínculo do evento de renovação com `pedidos.assinatura_id` — presente
+   * somente em pagamentos de assinatura recorrente.
+   */
+  preapprovalId?: string
+  /** Valor reconfirmado da cobrança em centavos (fonte do lançamento). */
+  transactionAmountInCents?: number
+  /** Data ISO de aprovação do pagamento (competência do mês). */
+  dateApproved?: string
+  /** Data ISO de criação do pagamento (fallback de competência). */
+  dateCreated?: string
 }
 
 /**

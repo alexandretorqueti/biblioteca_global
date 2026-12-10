@@ -23,6 +23,11 @@ interface MercadoPagoResponse {
   external_reference?: string
   metadata?: unknown
   next_payment_date?: string
+  prepayment_id?: string | number
+  preapproval_id?: string | number
+  transaction_amount?: number
+  date_approved?: string
+  date_created?: string
 }
 
 /** Erro de resposta HTTP !=ok do Mercado Pago, com corpo parseado quando possível. */
@@ -232,11 +237,21 @@ export class MercadoPagoAdapter implements PspBillingGateway {
     if (!id || typeof data.status !== "string") {
       throw new Error("Mercado Pago retornou pagamento inválido")
     }
+    const preapprovalId = this.stringId(data.prepayment_id) ?? this.stringId(data.preapproval_id)
     return {
       id,
       status: data.status,
       ...(typeof data.external_reference === "string" ? { externalReference: data.external_reference } : {}),
       ...(this.isRecord(data.metadata) ? { metadata: data.metadata } : {}),
+      // Vínculo de renovação + campos reconfirmados para o lançamento do
+      // ciclo (tarefa 1268/S4): valor, aprovação e criação vêm do payment
+      // consultado — nunca do corpo do evento.
+      ...(preapprovalId ? { preapprovalId } : {}),
+      ...(typeof data.transaction_amount === "number" && Number.isFinite(data.transaction_amount)
+        ? { transactionAmountInCents: Math.round(data.transaction_amount * 100) }
+        : {}),
+      ...(typeof data.date_approved === "string" ? { dateApproved: data.date_approved } : {}),
+      ...(typeof data.date_created === "string" ? { dateCreated: data.date_created } : {}),
     }
   }
 
