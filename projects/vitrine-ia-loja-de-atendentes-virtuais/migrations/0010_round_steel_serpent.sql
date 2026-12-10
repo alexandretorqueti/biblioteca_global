@@ -1,0 +1,2 @@
+ALTER TABLE `configuracoes_whatsapp` MODIFY COLUMN `alcance` enum('todos','whitelist','lista_negra') NOT NULL DEFAULT 'todos';--> statement-breakpoint
+ALTER TABLE `configuracoes_whatsapp` ADD `numeros_bloqueados` json;
