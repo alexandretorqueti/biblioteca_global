@@ -51,6 +51,7 @@ import type { ChangePasswordDto } from "./dto/change-password.dto"
 import type { RequestCodeDto } from "./dto/request-code.dto"
 import type { VerifyCodeDto } from "./dto/verify-code.dto"
 import type { SetPasswordDto } from "./dto/set-password.dto"
+import type { ResetPasswordDto } from "./dto/reset-password.dto"
 
 const CREDENCIAIS_INVALIDAS = "Credenciais inválidas"
 const CODIGO_INVALIDO = "Código inválido ou expirado"
@@ -378,6 +379,56 @@ export class AuthService {
       type: argon2.argon2id,
     })
     await this.repo.updatePasswordHash(usuarioId, novoHash)
+  }
+
+  /**
+   * Redefine (ou define, em conta sem senha) a senha do usuário
+   * AUTENTICADO com código de e-mail — POST /auth/reset-password.
+   * - O e-mail é resolvido SEMPRE no core pelo `sub` do token
+   *   (nunca da requisição); sem e-mail cadastrado não há código válido.
+   * - Validação do código reusa a infra de email_verification
+   *   (HMAC + TTL + tentativas; estouro invalida — mesmo padrão do
+   *   verify-code). Rate-limit de envio é o do POST /auth/request-code.
+   * - Funciona tanto para redefinir senha existente quanto para definir a
+   *   primeira (contas provisionadas sem senha).
+   * - markVerificationUsed somente após o sucesso na gravação do hash.
+   */
+  async resetPassword(
+    usuarioId: number,
+    dto: ResetPasswordDto,
+  ): Promise<{ ok: true }> {
+    const usuario = await this.repo.findUsuarioById(usuarioId)
+    if (!usuario || !usuario.ativo) {
+      throw new UnauthorizedException(CODIGO_INVALIDO)
+    }
+    const email = (usuario.email ?? "").trim().toLowerCase()
+    if (!email) {
+      // Sem e-mail não há como emitir/validar código — mesma resposta
+      // genérica; nada é revelado sobre o cadastro (D4).
+      throw new UnauthorizedException(CODIGO_INVALIDO)
+    }
+
+    const linha = await this.repo.getActiveEmailVerification(email)
+    if (!linha) {
+      throw new UnauthorizedException(CODIGO_INVALIDO)
+    }
+
+    const hash = hashCode(dto.codigo, email, this.env.authCodeSecret)
+    if (!safeCompare(hash, linha.codeHash)) {
+      await this.repo.incrementVerificationAttempts(linha.id)
+      // Estourou o máximo de tentativas → invalida o código.
+      if (linha.attempts + 1 >= this.env.authMaxAttempts) {
+        await this.repo.markVerificationUsed(linha.id)
+      }
+      throw new UnauthorizedException(CODIGO_INVALIDO)
+    }
+
+    const novoHash = await argon2.hash(dto.novaSenha, {
+      type: argon2.argon2id,
+    })
+    await this.repo.updatePasswordHash(usuario.id, novoHash)
+    await this.repo.markVerificationUsed(linha.id)
+    return { ok: true }
   }
 
   me(scope: ProjectScope): MeResponse {

@@ -27,6 +27,7 @@ import { VitrineProvisionamentoService, type CriarAgenteEntrada } from "../provi
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../../common/guards/project-scope.guard"
 import { AUTH_REPOSITORY } from "../../auth/auth.repository"
+import { USUARIOS_REPOSITORY } from "../../usuarios/usuarios.repository"
 import { ForjadorService } from "../../forjador/forjador.service"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
@@ -350,6 +351,10 @@ describe("VitrineProvisionamentoModule — composição Nest", () => {
       // Guards da rota administrativa de alertas — auth global só no app real.
       .overrideProvider(AUTH_REPOSITORY)
       .useValue({})
+      // Cadastro do cliente na entrega (task-p16-1262): USUARIOS_REPOSITORY
+      // real exige CORE_DB — indisponível no grafo isolado deste teste.
+      .overrideProvider(USUARIOS_REPOSITORY)
+      .useValue({})
       .overrideGuard(JwtAuthGuard)
       .useValue({ canActivate: () => true })
       .overrideGuard(ProjectScopeGuard)
@@ -370,6 +375,8 @@ describe("VitrineProvisionamentoModule — composição Nest", () => {
       .overrideProvider(OPENCLAW_CONSOLE_TRANSPORTE)
       .useValue(fake satisfies OpenClawConsoleTransporte)
       .overrideProvider(AUTH_REPOSITORY)
+      .useValue({})
+      .overrideProvider(USUARIOS_REPOSITORY)
       .useValue({})
       .overrideGuard(JwtAuthGuard)
       .useValue({ canActivate: () => true })

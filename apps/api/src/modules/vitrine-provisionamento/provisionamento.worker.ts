@@ -40,7 +40,7 @@
  * (proxy lazy `PROVISIONAMENTO_DB`) — o database nunca vem de payload.
  */
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from "@nestjs/common"
-import { and, eq } from "drizzle-orm"
+import { and, eq, isNull } from "drizzle-orm"
 import {
   VITRINE_PERSONALIDADE_CORRELATION_ID_MAX,
   type PersonalidadeResponseV1,
@@ -53,6 +53,9 @@ import {
   planos,
 } from "../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import { EnvService } from "../../config/env.service"
+import { AUTH_REPOSITORY, type AuthRepository } from "../auth/auth.repository"
+import { isValidEmail } from "../auth/verification"
+import { USUARIOS_REPOSITORY, type UsuariosRepository } from "../usuarios/usuarios.repository"
 import type { ProjetoDb } from "../crud/project-db.factory"
 import type { BillingAlertSender } from "../billing/billing-reconciler"
 import { VitrineIngestService } from "../vitrine-ingest/vitrine-ingest.service"
@@ -81,6 +84,13 @@ export const PROVISIONAMENTO_DB = Symbol("VITRINE_PROVISIONAMENTO_DB")
 
 export interface ProvisionamentoDb {
   obterDbProjeto(): Promise<ProjetoDb>
+  /**
+   * Id do projeto da vitrine resolvido no core (slug canônico
+   * `SLUG_VITRINE_IA` — mesma resolução cacheada de `VitrinePublicaService`).
+   * Opcional: construções de spec anteriores seguem válidas; sem ele, a
+   * etapa de cadastro do cliente (task-p16-1262) é pulada com log.
+   */
+  obterProjetoId?: () => Promise<number>
 }
 
 /** Token do sender de alertas à Global (proxy lazy do `BILLING_ALERT_SENDER`). */
@@ -169,6 +179,14 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
     @Optional() @Inject(VitrinePedidosEmailService)
     private readonly emails?: VitrinePedidosEmailService,
     @Optional() optionsInput: ProvisionamentoWorkerOptions = {},
+    // Cadastro do cliente na entrega (task-p16-1262): repositórios do core.
+    // @Optional mantém as construções posicionais anteriores (specs e
+    // funcionais) íntegras; em runtime os tokens vêm de AuthModule/
+    // UsuariosModule importados pelo módulo. Falha/ausência é log-only (R3).
+    @Optional() @Inject(AUTH_REPOSITORY)
+    private readonly authRepo?: AuthRepository,
+    @Optional() @Inject(USUARIOS_REPOSITORY)
+    private readonly usuariosRepo?: UsuariosRepository,
   ) {
     this.options = {
       intervalMs: optionsInput.intervalMs ?? env.vitrineProvisionamentoIntervaloMs,
@@ -520,11 +538,88 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
       linkAgente: link,
       scriptEmbed: script,
     })
-    // E-mail de 'pronto/entregue' (tarefa 1158): SOMENTE quando este
-    // processo fez a transição real provisionando→entregue (affectedRows=1).
-    // Retomada pós-crash (pedido já entregue) não reenvia. Fire-and-forget.
+    // Cadastro do cliente no core (task-p16-1262): SOMENTE na transição real
+    // provisionando→entregue — reprocessamento não reexecuta, e a própria
+    // etapa é idempotente (usuário existente reaproveitado, vínculo upsert,
+    // pedido atualizado só quando usuario_id é NULL). Nunca lança (R3): fica
+    // AGUARDADA antes do e-mail para o e-mail já refletir o acesso habilitado.
     if (alterou) {
+      await this.registrarClienteDaEntrega(db, pedidoId)
       void this.enviarMudancaStatusEmail(pedidoId, "entregue")
+    }
+  }
+
+  /**
+   * Cadastro do cliente na entrega do pedido (task-p16-1262, subtarefa 2):
+   * usuário SEM senha no core (primeiro acesso por código — auth única, mesmo
+   * padrão de `ProvisionService.provisionProject`, a referência canônica) +
+   * vínculo `visualizador` no projeto da vitrine (slug canônico resolvido no
+   * core — nenhum projeto novo) + persistência de `pedidos.usuario_id` quando
+   * NULL (o matching lazy por e-mail de `VitrineClienteService.listarMeusPedidos`
+   * permanece como fallback; vínculo existente vence).
+   *
+   * Idempotente e NUNCA lançável (padrão R3 do próprio worker): falha em
+   * qualquer passo termina em log e a entrega segue íntegra.
+   */
+  private async registrarClienteDaEntrega(db: ProjetoDb, pedidoId: number): Promise<void> {
+    try {
+      if (!this.authRepo || !this.usuariosRepo) {
+        this.logger.warn(
+          `Cadastro do cliente do pedido ${pedidoId} pulado: repositórios do core indisponíveis`,
+        )
+        return
+      }
+      const pedido = await this.carregarPedido(db, pedidoId)
+      if (!pedido) return
+      const email = pedido.email.trim().toLowerCase()
+      if (!isValidEmail(email)) {
+        this.logger.warn(
+          `Cadastro do cliente do pedido ${pedidoId} pulado: e-mail do pedido inválido`,
+        )
+        return
+      }
+
+      // 1) Usuário no core: reaproveita o existente; cria sem senha quando não há.
+      const existente = await this.authRepo.findUsuarioByIdentifier("email", email)
+      let usuarioId: number
+      if (existente) {
+        usuarioId = Number(existente.id)
+      } else {
+        const nome =
+          (pedido.nomeContato.trim() || pedido.nomeNegocio.trim()) || email.split("@")[0] || email
+        usuarioId = Number(
+          await this.usuariosRepo.criarUsuario({ nome, email, passwordHash: null }),
+        )
+      }
+      if (!Number.isInteger(usuarioId) || usuarioId <= 0) {
+        throw new Error(`id de usuário inválido após cadastro no core (pedido ${pedidoId})`)
+      }
+
+      // 2) Vínculo 'visualizador' no projeto da vitrine (upsert idempotente).
+      const projetoId = await this.resolutorDb.obterProjetoId?.()
+      if (!projetoId) {
+        this.logger.warn(
+          `Cadastro do cliente do pedido ${pedidoId} incompleto: projeto da vitrine não resolvido no core`,
+        )
+        return
+      }
+      await this.usuariosRepo.criarVinculo(usuarioId, Number(projetoId), "visualizador")
+
+      // 3) Pedido vinculado — só quando ainda sem vínculo (nunca sobrescreve).
+      await db
+        .update(pedidos)
+        .set({ usuarioId })
+        .where(and(eq(pedidos.id, pedidoId), isNull(pedidos.usuarioId)))
+
+      this.logger.log(
+        `Cliente do pedido ${pedidoId} cadastrado no core (usuário ${usuarioId}, visualizador do projeto ${String(projetoId)})`,
+      )
+    } catch (erro) {
+      // R3: cadastro é etapa acessória da entrega — nunca altera o status do
+      // pedido nem derruba o pipeline do provisionamento.
+      this.logger.error(
+        `Cadastro do cliente do pedido ${pedidoId} falhou (sem efeito na entrega): ${resumoDoErro(erro)}`,
+      )
     }
   }
 

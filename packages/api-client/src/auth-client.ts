@@ -13,6 +13,8 @@ import type {
   RefreshResponse,
   RequestCodeRequest,
   RequestCodeResponse,
+  ResetPasswordRequest,
+  ResetPasswordResponse,
   SelectProjectRequest,
   SelectProjectResponse,
   SetPasswordRequest,
@@ -56,6 +58,19 @@ export class AuthClient {
 
   changePassword(req: ChangePasswordRequest): Promise<{ ok: boolean }> {
     return this.http.request<{ ok: boolean }>("POST", "/auth/change-password", {
+      body: req,
+      auth: "access",
+    })
+  }
+
+  /**
+   * Redefinir/definir senha por código de e-mail (POST /auth/reset-password).
+   * Autenticado pelo access token do projeto; o body leva apenas
+   * codigo/novaSenha — o e-mail alvo é resolvido no back pelo `sub` do
+   * token. O código chega pelo fluxo existente de request-code.
+   */
+  resetPassword(req: ResetPasswordRequest): Promise<ResetPasswordResponse> {
+    return this.http.request<ResetPasswordResponse>("POST", "/auth/reset-password", {
       body: req,
       auth: "access",
     })
