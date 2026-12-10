@@ -2,11 +2,13 @@
  * VitrinePublicaClient (macro #10, posições 2/11, 3/11 e 8/11 — subtarefas
  * 2, 3 e a superfície de WhatsApp da subtarefa 2/8).
  *
- * Cliente público da vitrine: consome `GET /api/vitrine/conteudo` e as
+ * Cliente público da vitrine: consome `GET /api/vitrine/conteudo`, as
  * rotas de pedido (`POST /api/vitrine/pedidos` multipart, criação
  * autoatendida; `GET /api/vitrine/pedidos/:token`, acompanhamento;
  * `POST/GET/PUT .../whatsapp[...]`, pareamento QR e alcance — REQ-F-018/
- * REQ-F-019) — todas
+ * REQ-F-019) e a identidade pública do agente
+ * (`GET /api/vitrine/agente/:agenteId/identidade` — "Melhorias no chat do
+ * atendente virtual", subtarefa 3) — todas
  * `@Public()` da API, SEM token: `auth: "none"`, mesmo precedente de
  * `TenantsChatClient`. A UI nunca faz fetch cru: o transporte passa pelo
  * ApiHttpClient e a resposta é validada contra os contratos Zod-first
@@ -20,6 +22,8 @@
  * define o boundary do FormData.
  */
 import {
+  agenteIdentidadePublicaSchema,
+  type AgenteIdentidadePublica,
   vitrineCheckoutRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
@@ -250,4 +254,35 @@ export class VitrinePublicaClient {
 
 export function createVitrinePublicaClient(http: ApiHttpClient): VitrinePublicaClient {
   return new VitrinePublicaClient(http)
+}
+
+/**
+ * Identidade pública do agente (nome + foto) para o widget de chat —
+ * `GET /api/vitrine/agente/:agenteId/identidade`, rota `@Public()` sem
+ * token (`auth: "none"`, mesmo precedente das rotas acima). A resposta é
+ * sempre validada por `agenteIdentidadePublicaSchema`: desvio de forma vira
+ * `ApiClientError` INVALID_RESPONSE; campos `null` significam "não
+ * configurado" (o widget mantém o padrão robô/nome do negócio) — nunca dado
+ * inventado no cliente. Agente desconhecido responde 200 com `null`s (a
+ * rota não enumera existência), então não há tratamento de 404 aqui.
+ */
+export async function buscarIdentidadeAgentePublica(
+  http: ApiHttpClient,
+  agenteId: string,
+): Promise<AgenteIdentidadePublica> {
+  const dados = await http.request<unknown>(
+    "GET",
+    `/vitrine/agente/${encodeURIComponent(agenteId)}/identidade`,
+    { auth: "none" },
+  )
+  const resultado = agenteIdentidadePublicaSchema.safeParse(dados)
+  if (!resultado.success) {
+    throw new ApiClientError(
+      500,
+      "INVALID_RESPONSE",
+      "Resposta inválida na identidade pública do agente",
+      resultado.error.issues,
+    )
+  }
+  return resultado.data
 }

@@ -95,6 +95,74 @@ function mergeHistory(serverMessages: ChatMessage[], current: ChatMessage[]): Ch
   return [...serverMessages, ...optimistic]
 }
 
+/**
+ * Conta respostas do agente originadas do servidor. Placeholders locais
+ * (ids `local-`) ficam de fora porque o merge do histórico os descarta quando
+ * o servidor traz uma mensagem de agente; incluí-los na linha de base deixaria
+ * a contagem mesclada incapaz de superá-la e o indicador preso para sempre.
+ */
+function countAgentReplies(messages: ChatMessage[]): number {
+  return messages.filter((message) => message.role === "agent" && !message.id.startsWith("local-")).length
+}
+
+const TYPING_DOT_COUNT = 3
+
+/**
+ * Bolha de "digitando" com três pontinhos animados (@keyframes nativo via sx,
+ * sem dependência nova). Conserva o texto acessível "Digitando…" e o aria-label
+ * "Agente respondendo" para leitores de tela e testes.
+ */
+function TypingIndicator() {
+  return (
+    <Stack
+      direction="row"
+      spacing={1}
+      alignItems="center"
+      role="status"
+      aria-label="Agente respondendo"
+      data-testid="agent-chat-typing"
+      sx={{ py: 1 }}
+    >
+      <Paper
+        elevation={0}
+        sx={{
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 0.75,
+          px: 1.5,
+          py: 1.25,
+          borderRadius: 999,
+          bgcolor: "background.paper",
+          border: 1,
+          borderColor: "divider",
+          "@keyframes agentChatTypingDot": {
+            "0%, 60%, 100%": { transform: "translateY(0)", opacity: 0.35 },
+            "30%": { transform: "translateY(-4px)", opacity: 1 },
+          },
+        }}
+      >
+        {Array.from({ length: TYPING_DOT_COUNT }, (_, index) => (
+          <Box
+            key={index}
+            component="span"
+            data-testid="agent-chat-typing-dot"
+            sx={{
+              display: "inline-block",
+              width: 7,
+              height: 7,
+              borderRadius: "50%",
+              bgcolor: "text.secondary",
+              animation: "agentChatTypingDot 1.2s infinite ease-in-out",
+              animationDelay: `${index * 0.16}s`,
+            }}
+          />
+        ))}
+      </Paper>
+      <Typography variant="body2" color="text.secondary">Digitando…</Typography>
+    </Stack>
+  )
+}
+
 export default function AgentChat({
   agent,
   client,
@@ -152,8 +220,9 @@ export default function AgentChat({
     const history = await client.loadHistory()
     setMessages((current) => {
       const merged = mergeHistory(history.messages, current)
-      // Conta quantas mensagens do agente existem
-      const currentAgentCount = merged.filter((m) => m.role === "agent").length
+      // Conta as respostas do agente no array MESCLADO, na mesma base usada por
+      // send() para a linha de base (somente mensagens originadas do servidor).
+      const currentAgentCount = countAgentReplies(merged)
       // Se aumentou a contagem de mensagens do agente, chegou resposta
       if (waitingAgentRef.current && currentAgentCount > agentReplyCountRef.current) {
         waitingAgentRef.current = false
@@ -223,16 +292,18 @@ export default function AgentChat({
       role: "user",
       text: text || "[anexo]",
     }
-    setMessages((current) => [...current, optimistic])
+    // Linha de base contada no array mais recente (resultado do último merge),
+    // nunca em closure obsoleta do estado renderizado.
+    setMessages((current) => {
+      agentReplyCountRef.current = countAgentReplies(current)
+      return [...current, optimistic]
+    })
     setDraft("")
     setAttachments([])
     setSending(true)
     setError(null)
     waitingAgentRef.current = true
     setWaitingAgent(true)
-    // Conta quantas mensagens do agente existem antes do envio
-    const currentAgentCount = messages.filter((m) => m.role === "agent").length
-    agentReplyCountRef.current = currentAgentCount
     try {
       const result = await client.sendMessage(text, validAttachments)
       // A sessão é criada pelo cliente durante o primeiro envio. Só então
@@ -245,6 +316,11 @@ export default function AgentChat({
       }
       // Recarrega o histórico sempre (a mensagem pode ter sido persistida mesmo com erro)
       await load().catch(() => undefined)
+    } catch {
+      // Exceção do transporte: o indicador de digitação nunca pode ficar preso.
+      setError(offlineMessage)
+      waitingAgentRef.current = false
+      setWaitingAgent(false)
     } finally {
       setSending(false)
     }
@@ -308,12 +384,7 @@ export default function AgentChat({
                 </Stack>
               )
             })}
-            {waitingAgent && (
-              <Stack direction="row" spacing={1} alignItems="center" sx={{ py: 1 }}>
-                <CircularProgress size={18} aria-label="Agente respondendo" />
-                <Typography variant="body2" color="text.secondary">Digitando…</Typography>
-              </Stack>
-            )}
+            {waitingAgent && <TypingIndicator />}
           </Stack>
         )}
       </Box>

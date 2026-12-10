@@ -19,9 +19,17 @@
  * - «Sincronizar» por item e «Sincronizar todos» refletem o status devolvido
  *   pelo servidor;
  * - visualizador vê "Treinamento" no menu; admin NÃO vê.
+ *
+ * Seção «Imagem da sua IA» (subtarefa 6): seleção de preset com destaque e
+ * salvamento via definirFoto (blob válido), bloqueio client-side de arquivo
+ * cru > 5 MB e de formato não-imagem (sem nenhuma requisição), fluxo
+ * upload→crop (arrastar/redimensionar por Pointer Events)→definirFoto com blob
+ * ≤ 2 MB, remoção via DELETE e preview persistido vindo do GET ia. Canvas,
+ * Image e object URL são stubados no ambiente (jsdom não decodifica imagens);
+ * nenhuma dependência nova é necessária.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import "@testing-library/jest-dom/vitest"
 import {
@@ -32,6 +40,7 @@ import {
 import { ApiClientError } from "@biblioteca-global/api-client"
 import {
   geradorSistemaConfigSchema,
+  VITRINE_FOTO_IA_MAX_BYTES,
   type VitrineClienteTreinamentoItem,
 } from "@biblioteca-global/shared"
 import type { CadastroDataSource } from "@biblioteca-global/shared"
@@ -70,6 +79,9 @@ const estado = vi.hoisted(() => ({
   itens: [] as unknown[],
   /** Quando true, o próximo /sincronizar marca 'falha' (caminho de erro). */
   sincronizarFalha: false,
+  /** Identidade da IA no backend fake (subtarefa 6): GET ia / POST / DELETE foto. */
+  nomeAgente: null as string | null,
+  fotoIa: null as string | null,
 }))
 
 // Backend fake de /vitrine/cliente/treinamentos (subtask 4) — mesma forma de
@@ -148,6 +160,35 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
       }
       return listar()
     }
+    // Identidade da IA (subtarefa 2/3 no backend; aqui o espelho do contrato):
+    // GET ia devolve { nomeAgente, fotoDataUrl }; POST foto exige multipart
+    // com Blob png/jpg/webp ≤ 2 MB; DELETE zera a foto.
+    if (path === "/vitrine/cliente/treinamentos/ia" && method === "GET") {
+      return { nomeAgente: estado.nomeAgente, fotoDataUrl: estado.fotoIa }
+    }
+    if (path === "/vitrine/cliente/treinamentos/foto" && method === "POST") {
+      const form = opts?.body
+      if (!(form instanceof FormData)) {
+        throw new ApiClientError(400, "HTTP_400", "Imagem recebida sem conteúdo — reenvie o campo 'arquivo' em multipart/form-data.")
+      }
+      const arquivo = form.get("arquivo")
+      if (!(arquivo instanceof Blob)) {
+        throw new ApiClientError(400, "HTTP_400", "Imagem recebida sem conteúdo")
+      }
+      const nome = (arquivo as File).name ?? ""
+      if (!/\.(png|jpe?g|webp)$/i.test(nome)) {
+        throw new ApiClientError(400, "HTTP_400", "Formato de imagem não permitido. Aceito: PNG, JPEG ou WEBP.")
+      }
+      if (arquivo.size > VITRINE_FOTO_IA_MAX_BYTES) {
+        throw new ApiClientError(400, "HTTP_400", "A foto da IA deve ter no máximo 2 MB.")
+      }
+      estado.fotoIa = `data:${arquivo.type || "image/webp"};base64,FOTASALVA`
+      return { nomeAgente: estado.nomeAgente, fotoDataUrl: estado.fotoIa }
+    }
+    if (path === "/vitrine/cliente/treinamentos/foto" && method === "DELETE") {
+      estado.fotoIa = null
+      return { nomeAgente: estado.nomeAgente, fotoDataUrl: null }
+    }
     throw new Error(`rota inesperada no teste: ${method} ${path}`)
   }
   return { useApi: () => (bundle ??= { http: { request } }) }
@@ -179,10 +220,65 @@ async function abrirTreinamento(perfil: "admin" | "visualizador"): Promise<void>
   await screen.findByRole("heading", { name: "Treinamento" })
 }
 
-function arquivoInput(): HTMLInputElement {
-  const input = document.querySelector<HTMLInputElement>('input[type="file"]')
-  if (!input) throw new Error("input[type=file] ausente na tela Treinamento")
+function arquivoInput(testid = "input-upload-txt"): HTMLInputElement {
+  const input = document.querySelector<HTMLInputElement>(
+    `input[type="file"][data-testid="${testid}"]`,
+  )
+  if (!input) throw new Error(`input ${testid} ausente na tela Treinamento`)
   return input
+}
+
+// ── Ambiente de imagem (subtarefa 6) ──────────────────────────────────────
+// jsdom não decodifica imagens nem implementa canvas: Image, getContext,
+// toDataURL e object URL são stubados por teste. A base64 abaixo é válida e
+// decodifica para um Blob pequeno (≤ 2 MB) — o restante do contrato (nome
+// vindo do MIME, tamanho, formato) é exercitado de verdade pelo api-client.
+const B64_FOTO = "aGVsbG8tZm90by1kZS1pYS1kYS12aXRyaW5lLTIwMjY="
+
+function dataUrlStub(mime: string): string {
+  return `data:${mime};base64,${B64_FOTO}`
+}
+
+class ImageStub {
+  onload: (() => void) | null = null
+  onerror: (() => void) | null = null
+  naturalWidth = 800
+  naturalHeight = 600
+  private _src = ""
+  get src(): string {
+    return this._src
+  }
+  set src(valor: string) {
+    this._src = valor
+    setTimeout(() => this.onload?.(), 0)
+  }
+}
+
+let ctxCanvasFake: { drawImage: ReturnType<typeof vi.fn>; clearRect: ReturnType<typeof vi.fn> }
+
+function mockAmbienteImagem(): void {
+  ctxCanvasFake = { drawImage: vi.fn(), clearRect: vi.fn() }
+  const proto = HTMLCanvasElement.prototype as unknown as {
+    getContext: (id: string) => unknown
+    toDataURL: (mime?: string) => string
+  }
+  vi.spyOn(proto, "getContext").mockImplementation((id: string) =>
+    id === "2d" ? ctxCanvasFake : null,
+  )
+  vi.spyOn(proto, "toDataURL").mockImplementation((mime?: string) =>
+    mime && mime.startsWith("image/") ? dataUrlStub(mime) : dataUrlStub("image/png"),
+  )
+  vi.stubGlobal("Image", ImageStub)
+  Object.defineProperty(URL, "createObjectURL", {
+    value: vi.fn(() => "blob:foto-ia-stub"),
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(URL, "revokeObjectURL", {
+    value: vi.fn(),
+    configurable: true,
+    writable: true,
+  })
 }
 
 let fetchSpy: ReturnType<typeof vi.fn>
@@ -191,15 +287,19 @@ beforeEach(() => {
   estado.chamadas.length = 0
   estado.itens.length = 0
   estado.sincronizarFalha = false
+  estado.nomeAgente = null
+  estado.fotoIa = null
   registerCustomScreens(customScreens)
   fetchSpy = vi.fn()
   vi.stubGlobal("fetch", fetchSpy)
+  mockAmbienteImagem()
 })
 
 afterEach(() => {
   clearCustomScreens()
   cleanup()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   estado.chamadas.length = 0
 })
 
@@ -365,5 +465,185 @@ describe("roleFilter do grupo Cliente", () => {
     expect(
       screen.queryByRole("button", { name: "Treinamento" }),
     ).not.toBeInTheDocument()
+  })
+})
+
+describe("Seção «Imagem da sua IA» (subtarefa 6)", () => {
+  function postFoto(): Chamada | undefined {
+    return estado.chamadas.find(
+      (c) => c.method === "POST" && c.path === "/vitrine/cliente/treinamentos/foto",
+    )
+  }
+
+  function blobDoPost(form: unknown): File {
+    expect(form).toBeInstanceOf(FormData)
+    const arquivo = (form as FormData).get("arquivo")
+    expect(arquivo).toBeInstanceOf(Blob)
+    return arquivo as File
+  }
+
+  it("preview inicial vem do GET ia (estado persiste ao recarregar a tela)", async () => {
+    estado.fotoIa = "data:image/webp;base64,ATUALPERSISTIDA"
+    await abrirTreinamento("visualizador")
+
+    const get = await screen.findByTestId("preview-foto-ia")
+    expect(
+      within(get).getByRole("img", { name: "Imagem atual da sua IA" }),
+    ).toHaveAttribute("src", estado.fotoIa ?? "")
+    expect(
+      estado.chamadas.find(
+        (c) => c.method === "GET" && c.path === "/vitrine/cliente/treinamentos/ia",
+      ),
+    ).toMatchObject({ auth: "access" })
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it("sem foto configurada, preview mostra a imagem padrão e Remover fica desabilitado", async () => {
+    await abrirTreinamento("visualizador")
+    const preview = await screen.findByTestId("preview-foto-ia")
+    expect(within(preview).getByText("Imagem padrão")).toBeInTheDocument()
+    expect(within(preview).queryByRole("img")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Remover foto" })).toBeDisabled()
+  })
+
+  it("seleciona preset com destaque visual e salvar envia blob válido via definirFoto", async () => {
+    await abrirTreinamento("visualizador")
+    const presetBtn = await screen.findByTestId("preset-robo-classico")
+
+    expect(screen.getByRole("button", { name: "Salvar imagem escolhida" })).toBeDisabled()
+    expect(presetBtn).toHaveAttribute("aria-pressed", "false")
+
+    await userEvent.click(presetBtn)
+    expect(presetBtn).toHaveAttribute("aria-pressed", "true")
+    expect(screen.getByRole("button", { name: "Salvar imagem escolhida" })).toBeEnabled()
+
+    await userEvent.click(screen.getByRole("button", { name: "Salvar imagem escolhida" }))
+    expect(await screen.findByText("Foto da IA atualizada.")).toBeInTheDocument()
+
+    const arquivo = blobDoPost(postFoto()?.body)
+    expect(arquivo.size).toBeGreaterThan(0)
+    expect(arquivo.size).toBeLessThanOrEqual(VITRINE_FOTO_IA_MAX_BYTES)
+    expect(arquivo.type).toBe("image/webp")
+    expect(arquivo.name).toBe("foto.webp")
+    // A prévia passa a ser a resposta validada do servidor (nunca input ecoado).
+    expect(
+      within(screen.getByTestId("preview-foto-ia")).getByRole("img"),
+    ).toHaveAttribute("src", "data:image/webp;base64,FOTASALVA")
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it("arquivo cru acima de 5 MB é bloqueado com mensagem objetiva e NENHUMA requisição", async () => {
+    await abrirTreinamento("visualizador")
+    await screen.findByTestId("input-foto-ia")
+
+    const grande = new File(["x"], "muito-grande.png", { type: "image/png" })
+    Object.defineProperty(grande, "size", { value: 6 * 1024 * 1024 })
+    fireEvent.change(arquivoInput("input-foto-ia"), { target: { files: [grande] } })
+
+    expect(
+      await screen.findByText(/O limite para upload é 5 MB/),
+    ).toBeInTheDocument()
+    expect(postFoto()).toBeUndefined()
+    expect(
+      estado.chamadas.some((c) => c.path === "/vitrine/cliente/treinamentos/foto"),
+    ).toBe(false)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it("formato não-imagem (GIF) é rejeitado com a whitelist objetiva, sem requisição", async () => {
+    await abrirTreinamento("visualizador")
+    await screen.findByTestId("input-foto-ia")
+
+    const gif = new File(["GIF89a"], "animacao.gif", { type: "image/gif" })
+    fireEvent.change(arquivoInput("input-foto-ia"), { target: { files: [gif] } })
+
+    expect(
+      await screen.findByText(/Formato de imagem não permitido\. Aceito: PNG, JPEG ou WEBP\./),
+    ).toBeInTheDocument()
+    expect(postFoto()).toBeUndefined()
+  })
+
+  it("fluxo upload→crop: modal abre, seleção é arrastável/redimensionável e Aplicar chama definirFoto com blob ≤ 2 MB", async () => {
+    await abrirTreinamento("visualizador")
+    await screen.findByTestId("input-foto-ia")
+
+    const png = new File(["fake-png"], "minha-foto.png", { type: "image/png" })
+    fireEvent.change(arquivoInput("input-foto-ia"), { target: { files: [png] } })
+
+    // Modal com seleção quadrada inicial: fonte 800×600 → escala 0.4 →
+    // lado 600 px de fonte = 240 px de tela, centrado em x (100 → 40 px).
+    const dialog = await screen.findByRole("dialog")
+    const selecao = within(dialog).getByTestId("selecao-crop")
+    expect(selecao).toHaveStyle({ width: "240px", height: "240px", left: "40px", top: "0px" })
+
+    // Redimensionar pela alça SE: ponteiro em (200,200) de tela → (500,500)
+    // de fonte → lado mínimo(px-x, py-y)=400 de fonte = 160 px de tela.
+    fireEvent.pointerDown(within(dialog).getByTestId("ala-crop-se"), {
+      clientX: 280,
+      clientY: 240,
+      pointerId: 1,
+    })
+    fireEvent.pointerMove(within(dialog).getByTestId("ala-crop-se"), {
+      clientX: 200,
+      clientY: 200,
+      pointerId: 1,
+    })
+    expect(selecao).toHaveStyle({ width: "160px" })
+    fireEvent.pointerUp(within(dialog).getByTestId("ala-crop-se"), { pointerId: 1 })
+
+    // Arrastar o corpo: +40 px de tela = +100 px de fonte → x 100→200 = 80 px.
+    fireEvent.pointerDown(selecao, { clientX: 150, clientY: 80, pointerId: 1 })
+    fireEvent.pointerMove(selecao, { clientX: 190, clientY: 80, pointerId: 1 })
+    expect(selecao).toHaveStyle({ left: "80px" })
+    fireEvent.pointerUp(selecao, { pointerId: 1 })
+
+    await userEvent.click(within(dialog).getByRole("button", { name: "Aplicar recorte" }))
+
+    expect(await screen.findByText("Foto da IA atualizada.")).toBeInTheDocument()
+    const arquivo = blobDoPost(postFoto()?.body)
+    expect(arquivo.type).toBe("image/webp")
+    expect(arquivo.name).toBe("foto.webp")
+    expect(arquivo.size).toBeGreaterThan(0)
+    expect(arquivo.size).toBeLessThanOrEqual(VITRINE_FOTO_IA_MAX_BYTES)
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    expect(
+      within(screen.getByTestId("preview-foto-ia")).getByRole("img"),
+    ).toHaveAttribute("src", "data:image/webp;base64,FOTASALVA")
+    // O crop exportado é quadrado de 512: o canvas recebe drawImage com o
+    // lado pedido (seleção final 200,0,400 → destino 512×512).
+    expect(ctxCanvasFake.drawImage).toHaveBeenLastCalledWith(
+      expect.anything(),
+      200,
+      0,
+      400,
+      400,
+      0,
+      0,
+      512,
+      512,
+    )
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it("remover foto chama DELETE e o preview volta ao padrão", async () => {
+    estado.fotoIa = "data:image/webp;base64,ATUALPERSISTIDA"
+    await abrirTreinamento("visualizador")
+    await screen.findByRole("img", { name: "Imagem atual da sua IA" })
+
+    await userEvent.click(screen.getByRole("button", { name: "Remover foto" }))
+
+    expect(
+      await screen.findByText("Foto da IA removida — o chat voltou à imagem padrão."),
+    ).toBeInTheDocument()
+    expect(
+      estado.chamadas.find(
+        (c) => c.method === "DELETE" && c.path === "/vitrine/cliente/treinamentos/foto",
+      ),
+    ).toMatchObject({ auth: "access" })
+    expect(estado.fotoIa).toBeNull()
+    expect(
+      within(screen.getByTestId("preview-foto-ia")).getByText("Imagem padrão"),
+    ).toBeInTheDocument()
+    expect(fetchSpy).not.toHaveBeenCalled()
   })
 })

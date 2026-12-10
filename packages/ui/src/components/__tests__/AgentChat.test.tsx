@@ -4,7 +4,7 @@ import { render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { describe, expect, it } from "vitest"
 import AgentChat from "../AgentChat"
-import type { AgentChatDataSource, ChatMessage } from "@biblioteca-global/shared"
+import type { AgentChatDataSource, ChatMessage, SendChatMessageResult } from "@biblioteca-global/shared"
 
 function createClient(): AgentChatDataSource {
   return {
@@ -53,6 +53,131 @@ describe("AgentChat", () => {
     await waitFor(() => expect(screen.getByText("Olá! Eu sou Isa. Como posso ajudar?")).toBeInTheDocument())
     await userEvent.click(screen.getByRole("button", { name: "Nova conversa" }))
     expect(onNewConversation).toHaveBeenCalledOnce()
+  })
+
+  describe("indicador de digitação — bolha com pontinhos (subtarefa 4)", () => {
+    /** Cliente com envio sob controle do teste (gate manual para `sendMessage`). */
+    function createGatedClient(initialHistory: ChatMessage[] = []) {
+      const history: ChatMessage[] = [...initialHistory]
+      let sequence = 0
+      const nextId = () => `srv-${++sequence}`
+      let settleSend: (result: SendChatMessageResult | (() => never)) => void = () => undefined
+      const client: AgentChatDataSource = {
+        chatId: "chat-1",
+        visitorKey: "visitor-1",
+        startSession: async () => ({ chatId: "chat-1", existing: true }),
+        loadHistory: async () => ({ chatId: "chat-1", messages: [...history] }),
+        sendMessage: async (text) => {
+          history.push({ id: nextId(), role: "user", text })
+          return new Promise<SendChatMessageResult>((resolve, reject) => {
+            settleSend = (result) => {
+              if (typeof result === "function") reject(new Error("falha de transporte simulada"))
+              else resolve(result)
+            }
+          })
+        },
+      }
+      return {
+        client,
+        history,
+        nextId,
+        // Delega ao fechador atual (reatribuído pelo executor da Promise no
+        // momento do envio; retornar a variável diretamente congelaria o no-op).
+        settleSend: (result: SendChatMessageResult | (() => never)) => settleSend(result),
+      }
+    }
+
+    async function typeAndSend(text: string) {
+      await userEvent.type(screen.getByLabelText("Digite sua mensagem..."), text)
+      await userEvent.click(screen.getByLabelText("Enviar mensagem"))
+    }
+
+    it("pontinhos aparecem após o envio com bolha acessível (3 dots, texto e aria-label)", async () => {
+      const { client } = createGatedClient([{ id: "srv-welcome", role: "agent", text: "Olá, visitante!" }])
+      render(<AgentChat agent={{ id: "isa", name: "Isa" }} client={client} welcomeMessage="Olá, visitante!" />)
+      await waitFor(() => expect(screen.getByText("Olá, visitante!")).toBeInTheDocument())
+
+      await typeAndSend("Preciso de um sistema")
+
+      await waitFor(() => expect(screen.getByTestId("agent-chat-typing")).toBeInTheDocument())
+      expect(screen.getAllByTestId("agent-chat-typing-dot")).toHaveLength(3)
+      expect(screen.getByText("Digitando…")).toBeInTheDocument()
+      expect(screen.getByRole("status", { name: "Agente respondendo" })).toBeInTheDocument()
+      // Substituiu o antigo spinner: nenhum progressbar durante a espera.
+      expect(screen.queryByRole("progressbar")).not.toBeInTheDocument()
+    })
+
+    it("pontinhos somem quando a resposta chega pelo load do próprio envio", async () => {
+      const { client, history, nextId, settleSend } = createGatedClient([
+        { id: "srv-welcome", role: "agent", text: "Olá, visitante!" },
+      ])
+      render(<AgentChat agent={{ id: "isa", name: "Isa" }} client={client} welcomeMessage="Olá, visitante!" />)
+      await waitFor(() => expect(screen.getByText("Olá, visitante!")).toBeInTheDocument())
+
+      await typeAndSend("Preciso de um sistema")
+      await waitFor(() => expect(screen.getByTestId("agent-chat-typing")).toBeInTheDocument())
+
+      history.push({ id: nextId(), role: "agent", text: "Já vou verificar isso!" })
+      settleSend({ ok: true, messageId: "srv-reply" })
+
+      await waitFor(() => expect(screen.queryByTestId("agent-chat-typing")).not.toBeInTheDocument())
+      expect(screen.getByText("Já vou verificar isso!")).toBeInTheDocument()
+      expect(screen.queryByText("Digitando…")).not.toBeInTheDocument()
+    })
+
+    it("pontinhos desaparecem em falha de envio (ok:false)", async () => {
+      const { client, settleSend } = createGatedClient([{ id: "srv-welcome", role: "agent", text: "Olá, visitante!" }])
+      render(<AgentChat agent={{ id: "isa", name: "Isa" }} client={client} welcomeMessage="Olá, visitante!" />)
+      await waitFor(() => expect(screen.getByText("Olá, visitante!")).toBeInTheDocument())
+
+      await typeAndSend("Oi")
+      await waitFor(() => expect(screen.getByTestId("agent-chat-typing")).toBeInTheDocument())
+
+      settleSend({ ok: false, reason: "offline", retryable: true })
+
+      await waitFor(() => expect(screen.queryByTestId("agent-chat-typing")).not.toBeInTheDocument())
+      expect(screen.getByText(/Não foi possível conectar ao agente/)).toBeInTheDocument()
+    })
+
+    it("pontinhos desaparecem quando o envio lança exceção", async () => {
+      const { client, settleSend } = createGatedClient([{ id: "srv-welcome", role: "agent", text: "Olá, visitante!" }])
+      render(<AgentChat agent={{ id: "isa", name: "Isa" }} client={client} welcomeMessage="Olá, visitante!" />)
+      await waitFor(() => expect(screen.getByText("Olá, visitante!")).toBeInTheDocument())
+
+      await typeAndSend("Oi")
+      await waitFor(() => expect(screen.getByTestId("agent-chat-typing")).toBeInTheDocument())
+
+      settleSend(() => { throw new Error("transporte caiu") })
+
+      await waitFor(() => expect(screen.queryByTestId("agent-chat-typing")).not.toBeInTheDocument())
+      expect(screen.getByText(/Não foi possível conectar ao agente/)).toBeInTheDocument()
+    })
+
+    it("resposta assíncrona trazida pelo polling do histórico libera o indicador (array mesclado)", async () => {
+      // Cenário do bug de estado obsoleto: servidor sem saudação persistida; a
+      // saudação local (id `local-`) é descartada do merge quando a resposta
+      // assíncrona chega. A contagem precisa usar o array mesclado.
+      const { client, history, nextId, settleSend } = createGatedClient([])
+      render(
+        <AgentChat
+          agent={{ id: "isa", name: "Isa" }}
+          client={client}
+          historyRefreshIntervalMs={50}
+        />,
+      )
+      await waitFor(() => expect(screen.getByText("Olá! Eu sou Isa. Como posso ajudar?")).toBeInTheDocument())
+
+      await typeAndSend("Oi")
+      await waitFor(() => expect(screen.getByTestId("agent-chat-typing")).toBeInTheDocument())
+      // O envio resolve imediatamente e o primeiro load ainda não tem resposta do agente.
+      settleSend({ ok: true, messageId: "srv-user" })
+
+      // Resposta do worker chega depois, apenas via polling.
+      history.push({ id: nextId(), role: "agent", text: "Resposta assíncrona do worker" })
+
+      await waitFor(() => expect(screen.queryByTestId("agent-chat-typing")).not.toBeInTheDocument(), { timeout: 3000 })
+      expect(screen.getByText("Resposta assíncrona do worker")).toBeInTheDocument()
+    })
   })
 
   describe("saudação no merge do histórico (tarefa 1019)", () => {
@@ -111,8 +236,8 @@ describe("AgentChat", () => {
       // Reprodução do bug: a saudação local (id local-) não pode reaparecer no rodapé.
       expect(screen.getAllByText(welcome)).toHaveLength(1)
       expect(messageTexts()).toEqual([welcome, "Preciso de um sistema", "Resposta da Isa"])
-      // Indicador de espera resolve quando a resposta real chega.
-      expect(screen.queryByRole("progressbar", { name: "Agente respondendo" })).not.toBeInTheDocument()
+      // Indicador de espera (bolha de pontinhos) resolve quando a resposta real chega.
+      expect(screen.queryByTestId("agent-chat-typing")).not.toBeInTheDocument()
     })
 
     it("histórico do servidor sem mensagem de agente mantém a saudação local visível", async () => {

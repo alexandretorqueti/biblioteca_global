@@ -3,6 +3,8 @@
  *
  * Rotas PÚBLICAS (prefixo /api/vitrine), sempre sob o controle deste módulo:
  * - `GET /vitrine/conteudo`  — conteúdo ativo da vitrine (posição 2/11);
+ * - `GET /vitrine/agente/:agenteId/identidade` — nome/foto públicos do
+ *   agente no chat (tarefa "Melhorias no chat do atendente virtual");
  * - `POST /vitrine/pedidos`  — criação pública do pedido (multipart: campo
  *   `dados` JSON + 0..N arquivos `arquivos` + campo `textoLivre`);
  * - `GET /vitrine/pedidos/:token` — acompanhamento do pedido pelo token.
@@ -43,6 +45,7 @@ import {
 import { FilesInterceptor } from "@nestjs/platform-express"
 import type { Request } from "express"
 import type {
+  AgenteIdentidadePublica,
   VitrineCheckoutResposta,
   VitrinePedidoAcompanhamento,
   VitrinePedidoCriacaoResposta,
@@ -71,6 +74,20 @@ export class VitrinePublicaController {
   @Get("conteudo")
   conteudo(): Promise<VitrinePublicaConteudo> {
     return this.service.obterConteudo()
+  }
+
+  /**
+   * Identidade pública do agente (nome + foto) para o widget de chat.
+   * Sem login; resposta sempre 200 — agente desconhecido devolve campos
+   * `null` (sem enumerar existência). Nenhum dado de cliente sai da rota
+   * (allow-list + zod strict no service).
+   */
+  @Public()
+  @Get("agente/:agenteId/identidade")
+  identidadeAgente(
+    @Param("agenteId") agenteId: string,
+  ): Promise<AgenteIdentidadePublica> {
+    return this.service.obterIdentidadeAgente(agenteId)
   }
 
   /**

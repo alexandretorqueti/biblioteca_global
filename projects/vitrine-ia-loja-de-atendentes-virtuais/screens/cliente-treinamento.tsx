@@ -23,6 +23,12 @@
  *
  * Menu: grupo "Cliente" do config da vitrine com `roleFilter:
  * ["visualizador"]` — o perfil do cliente vinculado à compra.
+ *
+ * Seção «Imagem da sua IA» (tarefa "Melhorias no chat do atendente virtual",
+ * subtarefa 6): `SeletorFotoIa` abaixo da tabela — presets, upload com limite
+ * e recorte — falando com as rotas de identidade do MESMO api-client
+ * (`obterIa`/`definirFoto`/`removerFoto`); alertas da seção usam o par
+ * erro/sucesso já existente da tela.
  */
 import { useCallback, useEffect, useMemo, useState } from "react"
 import {
@@ -50,6 +56,7 @@ import {
   type VitrineTreinamentoStatusSync,
 } from "@biblioteca-global/shared"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
+import SeletorFotoIa from "./seletor-foto-ia"
 
 export const componentId = "vitrine-cliente-treinamento"
 
@@ -225,6 +232,22 @@ export default function ClienteTreinamento() {
 
   const ocupado = enviandoTexto || enviandoUpload || sincronizando
 
+  // Alertas compartilhados com a seção de imagem (padrão da própria tela).
+  const notificarErro = useCallback(
+    (mensagem: string) => {
+      setSucesso(null)
+      setErro(mensagem)
+    },
+    [],
+  )
+  const notificarSucesso = useCallback(
+    (mensagem: string) => {
+      setErro(null)
+      setSucesso(mensagem)
+    },
+    [],
+  )
+
   return (
     <Stack spacing={2} sx={{ maxWidth: 960 }}>
       <Box>
@@ -270,6 +293,7 @@ export default function ClienteTreinamento() {
             <input
               type="file"
               accept=".txt,text/plain"
+              data-testid="input-upload-txt"
               hidden
               onChange={(event) => {
                 const arquivo = event.target.files?.[0]
@@ -347,6 +371,13 @@ export default function ClienteTreinamento() {
           </TableBody>
         </Table>
       )}
+
+      <SeletorFotoIa
+        cliente={cliente}
+        desabilitado={ocupado}
+        onErro={notificarErro}
+        onSucesso={notificarSucesso}
+      />
     </Stack>
   )
 }

@@ -889,7 +889,15 @@ describe("VitrinePublicaController — rotas públicas de pedido", () => {
     for (const [, caminho] of rotasGet) {
       expect(caminho).not.toBe("pedidos")
     }
-    expect(rotasGet.map(([, caminho]) => caminho).sort()).toEqual(["conteudo", "pedidos/:token"])
+    // Inventory vigente: conteúdo da vitrine, acompanhamento por token (não
+    // lista) e identidade pública do agente (rota fixa que nunca enumera
+    // pedidos nem agentes — desconhecido responde null). Tarefa "Melhorias no
+    // chat do atendente virtual", subtarefa 2.
+    expect(rotasGet.map(([, caminho]) => caminho).sort()).toEqual([
+      "agente/:agenteId/identidade",
+      "conteudo",
+      "pedidos/:token",
+    ])
   })
 
   it("classe do controller não tem guard (rotas públicas por construção)", () => {

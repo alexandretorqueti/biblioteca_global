@@ -39,7 +39,9 @@
 import { Inject, Injectable, Logger, NotFoundException } from "@nestjs/common"
 import { asc, eq, inArray } from "drizzle-orm"
 import {
+  agenteIdentidadePublicaSchema,
   vitrinePublicaConteudoSchema,
+  type AgenteIdentidadePublica,
   type VitrinePublicaConteudo,
   type VitrinePublicaFaq,
   type VitrinePublicaMetrica,
@@ -51,8 +53,10 @@ import { CORE_DB, type CoreDb } from "../../database/database.module"
 import { EnvService } from "../../config/env.service"
 import { planosProduto, projetos } from "../../../../../database/schema"
 import {
+  agentesProvisionados,
   itensFaq,
   metricasDestaque,
+  pedidos as pedidosTable,
   planos as planosTable,
   segmentos,
   textosVitrine,
@@ -303,6 +307,48 @@ export class VitrinePublicaService {
       })
     }
     return mapa
+  }
+
+  /**
+   * Identidade pública do agente (tarefa "Melhorias no chat do atendente
+   * virtual", subtarefa 2) — APENAS nome e foto com os quais a IA se
+   * apresenta no chat. Resolução 100% server-side: `agentes_provisionados.
+   * openclaw_agente_id` → JOIN `pedidos` no database físico do projeto.
+   * Allow-list por construção: a projeção SELECT carrega só as 3 colunas de
+   * exibição (`nome_agente`, `foto_ia`, `nome` do agente) — nenhum dado de
+   * cliente (e-mail, negócio, telefone) sai, e a resposta é validada no zod
+   * strict `agenteIdentidadePublicaSchema` antes de voltar.
+   *
+   * Agente desconhecido/param vazio responde 200 com campos `null` (o widget
+   * mantém o padrão) — nunca 404 enumerável: a rota não confirma nem nega a
+   * existência de um agentId.
+   */
+  async obterIdentidadeAgente(agenteId: string | undefined): Promise<AgenteIdentidadePublica> {
+    const identidadeVazia: AgenteIdentidadePublica = { nome: null, fotoDataUrl: null }
+    const id = typeof agenteId === "string" ? agenteId.trim() : ""
+    if (id === "") return identidadeVazia
+
+    const db = await this.obterDbProjeto()
+    const linhas = (await db
+      .select({
+        nomeAgente: pedidosTable.nomeAgente,
+        fotoIa: pedidosTable.fotoIa,
+        nomeProvisionado: agentesProvisionados.nome,
+      })
+      .from(agentesProvisionados)
+      .leftJoin(pedidosTable, eq(pedidosTable.id, agentesProvisionados.pedidoId))
+      .where(eq(agentesProvisionados.openclawAgenteId, id))
+      .limit(1)) as Array<Record<string, unknown>>
+
+    const linha = linhas.at(0)
+    if (!linha) return identidadeVazia
+    const identidade: AgenteIdentidadePublica = {
+      // Preferência do contrato: nome escolhido pelo cliente > nome do
+      // provisionamento > null (robô genérico do widget).
+      nome: comoTexto(linha.nomeAgente) ?? comoTexto(linha.nomeProvisionado),
+      fotoDataUrl: comoTexto(linha.fotoIa),
+    }
+    return agenteIdentidadePublicaSchema.parse(identidade)
   }
 
   /**
