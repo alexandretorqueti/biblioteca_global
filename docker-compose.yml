@@ -61,6 +61,9 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: ${SMTP_FROM:-noreply@globaltecnologia.com.br}
       PROVISION_TOKEN: ${PROVISION_TOKEN}
+      # Token de serviço do ingest de tarefas por IAs (task-p2-1267). Sem valor,
+      # as rotas /api/gerenteagentes/motor/* respondem 503 — nunca ficam abertas.
+      MOTOR_TASK_INGEST_TOKEN: ${MOTOR_TASK_INGEST_TOKEN:-}
       FORJADOR_BFF_UPSTREAM: ${FORJADOR_BFF_UPSTREAM:-}
       FORJADOR_BFF_TOKEN: ${FORJADOR_BFF_TOKEN:-}
       FORJADOR_AGENT_ID: ${FORJADOR_AGENT_ID:-definicao-personalidade-agentes}
