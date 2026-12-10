@@ -132,7 +132,7 @@ export function toUsuarioAutenticado(
   }
 }
 
-/** Projeção do perfil próprio (GET/PATCH /auth/perfil) — sem id/ativo/hash; cpf mascarado. */
+/** Projeção do perfil próprio (GET/PATCH /auth/perfil) — sem id/ativo/hash; cpf mascarado. `temSenha` revela apenas se há senha definida, nunca o hash. */
 export function toPerfilProprio(row: UsuarioRow): PerfilProprioResponse {
   return {
     nome: row.nome,
@@ -141,6 +141,7 @@ export function toPerfilProprio(row: UsuarioRow): PerfilProprioResponse {
     telefone: row.telefone ?? null,
     cpf: mascararCpf(row.cpf),
     createdAt: row.createdAt,
+    temSenha: row.passwordHash !== null,
   }
 }
 

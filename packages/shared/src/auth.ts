@@ -61,6 +61,26 @@ export const changePasswordRequestSchema = z
 
 export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>
 
+/**
+ * POST /auth/reset-password — redefine (ou define, em conta sem senha)
+ * a senha do usuário AUTENTICADO usando código de e-mail já pedido via
+ * request-code. O e-mail alvo NUNCA faz parte do payload — o backend o
+ * resolve no core pelo `sub` do token (D4/LGPD). Strict: `usuarioId`,
+ * `email` e quaisquer outros campos são rejeitados.
+ */
+export const resetPasswordRequestSchema = z
+  .object({
+    codigo: z.string().length(6),
+    novaSenha: z.string().min(8),
+  })
+  .strict()
+
+export type ResetPasswordRequest = z.infer<typeof resetPasswordRequestSchema>
+
+export interface ResetPasswordResponse {
+  ok: true
+}
+
 // ── Auth por código (passwordless — auth única, 2026-08-15) ────────────
 
 /** POST /auth/request-code — pedido de código por e-mail. */
@@ -114,7 +134,9 @@ export type PerfilAtualizacaoRequest = z.infer<typeof perfilAtualizacaoRequestSc
 /**
  * Resposta do GET/PATCH /auth/perfil — dados próprios do usuário.
  * `cpf` é somente leitura e sempre mascarado (nunca em claro, §D4/LGPD);
- * `createdAt` informational.
+ * `createdAt` informational. `temSenha` informa se a conta já possui
+ * senha (senhaHash não-nulo no core) — a tela usa para escolher entre
+ * "redefinir senha" e "definir senha" sem expor o hash.
  */
 export interface PerfilProprioResponse {
   nome: string
@@ -123,6 +145,7 @@ export interface PerfilProprioResponse {
   telefone: string | null
   cpf: string | null
   createdAt: Date
+  temSenha: boolean
 }
 
 /** Resposta sempre igual do request-code — não revela se a conta existe (D4). */

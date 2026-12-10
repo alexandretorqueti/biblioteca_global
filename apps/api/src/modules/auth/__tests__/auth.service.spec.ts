@@ -755,6 +755,129 @@ describe("AuthService", () => {
         ).rejects.toBeInstanceOf(UnauthorizedException)
       })
     })
+
+    describe("resetPassword (autenticado — redefinir/definir por código)", () => {
+      const NOVA = "nova-senha-reset-123"
+
+      it("código válido redefine a senha e queima o código", async () => {
+        const antes = repo.usuarios.find((u) => u.id === 20)!.passwordHash!
+        criarVerificacao(EMAIL, CODIGO)
+
+        const resposta = await service.resetPassword(20, {
+          codigo: CODIGO,
+          novaSenha: NOVA,
+        })
+        expect(resposta).toEqual({ ok: true })
+        const depois = repo.usuarios.find((u) => u.id === 20)!.passwordHash!
+        expect(depois).not.toBe(antes)
+        expect(await argon2.verify(depois, NOVA)).toBe(true)
+        expect(await argon2.verify(depois, SENHA)).toBe(false)
+        // Código usado somente após o sucesso na gravação.
+        expect(repo.emailVerifications[0]?.usedAt).not.toBeNull()
+      })
+
+      it("código errado → 401 com contagem de tentativas e senha intacta", async () => {
+        const antes = repo.usuarios.find((u) => u.id === 20)!.passwordHash!
+        criarVerificacao(EMAIL, CODIGO)
+
+        await expect(
+          service.resetPassword(20, { codigo: "999999", novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+        expect(repo.emailVerifications[0]?.attempts).toBe(1)
+        expect(repo.emailVerifications[0]?.usedAt).toBeNull()
+        expect(repo.usuarios.find((u) => u.id === 20)!.passwordHash).toBe(antes)
+      })
+
+      it("código expirado → 401", async () => {
+        const antes = repo.usuarios.find((u) => u.id === 20)!.passwordHash!
+        criarVerificacao(EMAIL, CODIGO, -60_000)
+        await expect(
+          service.resetPassword(20, { codigo: CODIGO, novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+        expect(repo.usuarios.find((u) => u.id === 20)!.passwordHash).toBe(antes)
+      })
+
+      it("sem verificação ativa → 401", async () => {
+        await expect(
+          service.resetPassword(20, { codigo: CODIGO, novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+      })
+
+      it("estouro de tentativas (5ª) invalida o código", async () => {
+        criarVerificacao(EMAIL, CODIGO)
+        for (let i = 0; i < 5; i++) {
+          await expect(
+            service.resetPassword(20, { codigo: "999999", novaSenha: NOVA }),
+          ).rejects.toBeInstanceOf(UnauthorizedException)
+        }
+        expect(repo.emailVerifications[0]?.usedAt).not.toBeNull()
+        // Mesmo o código certo não vale mais.
+        await expect(
+          service.resetPassword(20, { codigo: CODIGO, novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+      })
+
+      it("conta sem senha consegue DEFINIR a primeira senha", async () => {
+        const EMAIL_NO_SENHA = "sem-senha@exemplo.com"
+        repo.usuarios.push(
+          makeUsuario({
+            id: 30,
+            email: EMAIL_NO_SENHA,
+            passwordHash: null,
+          }),
+        )
+        criarVerificacao(EMAIL_NO_SENHA, CODIGO)
+
+        await expect(
+          service.resetPassword(30, { codigo: CODIGO, novaSenha: NOVA }),
+        ).resolves.toEqual({ ok: true })
+        const hash = repo.usuarios.find((u) => u.id === 30)!.passwordHash!
+        expect(await argon2.verify(hash, NOVA)).toBe(true)
+      })
+
+      it("e-mail vem SEMPRE do core — verificação de outro endereço não vale", async () => {
+        // Usuário 20 não tem verificação no próprio e-mail; existe uma
+        // verificação válida (código certo) para OUTRO e-mail. Sem
+        // parâmetro de e-mail na request, o back procura só o do core.
+        criarVerificacao("intruso@exemplo.com", CODIGO)
+        await expect(
+          service.resetPassword(20, { codigo: CODIGO, novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+        expect(repo.usuarios.find((u) => u.id === 20)!.passwordHash).not.toBe(
+          "",
+        )
+      })
+
+      it("usuário sem e-mail cadastrado → 401 (não há para onde enviar)", async () => {
+        repo.usuarios.push(
+          makeUsuario({ id: 31, email: null, passwordHash: null }),
+        )
+        await expect(
+          service.resetPassword(31, { codigo: CODIGO, novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+      })
+
+      it("usuário inexistente/inativo → 401", async () => {
+        criarVerificacao("inativa@exemplo.com", CODIGO)
+        await expect(
+          service.resetPassword(2, { codigo: CODIGO, novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+        await expect(
+          service.resetPassword(9999, { codigo: CODIGO, novaSenha: NOVA }),
+        ).rejects.toBeInstanceOf(UnauthorizedException)
+      })
+
+      it("e-mail do core em case diferente ainda resolve o código (normalização)", async () => {
+        repo.usuarios.push(
+          makeUsuario({ id: 32, email: "Cliente@Exemplo.com", passwordHash: null }),
+        )
+        // requestCode normaliza para lowercase ao persistir.
+        criarVerificacao("cliente@exemplo.com", CODIGO)
+        await expect(
+          service.resetPassword(32, { codigo: CODIGO, novaSenha: NOVA }),
+        ).resolves.toEqual({ ok: true })
+      })
+    })
   })
 
   describe("perfil self-service (Meus Dados)", () => {
@@ -771,6 +894,20 @@ describe("AuthService", () => {
       expect(perfil).not.toHaveProperty("passwordHash")
       expect(perfil).not.toHaveProperty("ativo")
       expect(perfil).not.toHaveProperty("id")
+    })
+
+    it("temSenha: true quando há senhaHash; false quando null (GET e PATCH)", async () => {
+      // GET /auth/perfil — conta com senha.
+      expect((await service.obterPerfil(1)).temSenha).toBe(true)
+      // Conta provisionada sem senha.
+      repo.usuarios.push(
+        makeUsuario({ id: 40, email: "semhash@exemplo.com", passwordHash: null }),
+      )
+      expect((await service.obterPerfil(40)).temSenha).toBe(false)
+      // PATCH /auth/perfil — mesma projeção, permanece sem senha.
+      const atualizado = await service.atualizarPerfil(40, { nome: "Sem Hash" })
+      expect(atualizado.temSenha).toBe(false)
+      expect(atualizado.nome).toBe("Sem Hash")
     })
 
     it("obterPerfil de usuário inexistente/inativo → Unauthorized", async () => {
