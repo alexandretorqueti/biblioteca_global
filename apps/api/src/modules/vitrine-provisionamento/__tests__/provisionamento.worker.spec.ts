@@ -61,7 +61,11 @@ import { VitrineAlertasController } from "../vitrine-alertas.controller"
 import { VitrineAlertasService } from "../vitrine-alertas.service"
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../../common/guards/project-scope.guard"
-import { AUTH_REPOSITORY } from "../../auth/auth.repository"
+import { AUTH_REPOSITORY, type AuthRepository } from "../../auth/auth.repository"
+import {
+  USUARIOS_REPOSITORY,
+  type UsuariosRepository,
+} from "../../usuarios/usuarios.repository"
 import { ForjadorService } from "../../forjador/forjador.service"
 import {
   OPENCLAW_CONSOLE_TRANSPORTE,
@@ -456,6 +460,69 @@ interface FakesWorker {
   avancar: (ms: number) => void
 }
 
+/**
+ * Fakes dos repositórios do core para a etapa de cadastro do cliente na
+ * entrega (task-p16-1262, subtarefa 2). Comportamento espelhado do real:
+ * `findUsuarioByIdentifier` por e-mail, `criarUsuario` devolve insertId e
+ * `criarVinculo` é upsert por (usuarioId, projetoId) — sem duplicar linha.
+ */
+interface CoreFakes {
+  auth: AuthRepository
+  usuarios: UsuariosRepository
+  projetoId: number
+  usuariosCore: Array<{ id: number; nome: string; email: string; passwordHash: string | null }>
+  vinculos: Array<{ usuarioId: number; projetoId: number; perfil: string }>
+  spies: {
+    findUsuarioByIdentifier: ReturnType<typeof vi.fn>
+    criarUsuario: ReturnType<typeof vi.fn>
+    criarVinculo: ReturnType<typeof vi.fn>
+  }
+}
+
+function montarFakesCore(opts: {
+  usuarioExistente?: { id: number; email: string }
+  projetoId?: number
+  /** Simula core fora do ar: a busca do usuário rejeita (teste R3). */
+  falhaBusca?: boolean
+} = {}): CoreFakes {
+  const usuariosCore: CoreFakes["usuariosCore"] = opts.usuarioExistente
+    ? [
+        {
+          id: opts.usuarioExistente.id,
+          nome: "Cliente Existente",
+          email: opts.usuarioExistente.email,
+          passwordHash: "hash-argon2-preexistente",
+        },
+      ]
+    : []
+  const vinculos: CoreFakes["vinculos"] = []
+  let sequencial = 900
+
+  const findUsuarioByIdentifier = vi.fn(async (campo: string, valor: string) => {
+    if (opts.falhaBusca) throw new Error("core fora do ar")
+    return campo === "email" ? usuariosCore.find((u) => u.email === valor) : undefined
+  })
+  const criarUsuario = vi.fn(async (row: { nome: string; email: string; passwordHash: string | null }) => {
+    const id = sequencial++
+    usuariosCore.push({ id, ...row })
+    return id
+  })
+  const criarVinculo = vi.fn(async (usuarioId: number, projetoId: number, perfil: string) => {
+    const linha = vinculos.find((v) => v.usuarioId === usuarioId && v.projetoId === projetoId)
+    if (linha) linha.perfil = perfil
+    else vinculos.push({ usuarioId, projetoId, perfil })
+  })
+
+  return {
+    auth: { findUsuarioByIdentifier } as unknown as AuthRepository,
+    usuarios: { criarUsuario, criarVinculo } as unknown as UsuariosRepository,
+    projetoId: opts.projetoId ?? 77,
+    usuariosCore,
+    vinculos,
+    spies: { findUsuarioByIdentifier, criarUsuario, criarVinculo },
+  }
+}
+
 function montarWorker(opts: {
   maxTentativas?: number
   intervalMs?: number
@@ -466,6 +533,8 @@ function montarWorker(opts: {
   erroAlerta?: () => unknown
   /** Ordem observável: o stub de escrita confere se o agentId já foi persistido. */
   verificarPersistenciaNaEscrita?: boolean
+  /** Fakes dos repositórios do core (task-p16-1262 — cadastro na entrega). */
+  core?: CoreFakes
 } = {}): FakesWorker {
   const db = new WorkerDbFake()
   let agora = 1_700_000_000_000
@@ -510,7 +579,10 @@ function montarWorker(opts: {
     vitrineAgenteModel: "",
   } as unknown as EnvService
 
-  const resolutor: ProvisionamentoDb = { obterDbProjeto: async () => db.build() as never }
+  const resolutor: ProvisionamentoDb = {
+    obterDbProjeto: async () => db.build() as never,
+    ...(opts.core ? { obterProjetoId: async () => opts.core!.projetoId } : {}),
+  }
   const worker = new VitrineProvisionamentoWorker(
     env,
     resolutor,
@@ -525,6 +597,8 @@ function montarWorker(opts: {
       batchSize: 25,
       now: () => new Date(agora),
     } satisfies ProvisionamentoWorkerOptions,
+    opts.core?.auth,
+    opts.core?.usuarios,
   )
   return {
     db,
@@ -1519,6 +1593,8 @@ describe("VitrineProvisionamentoModule — wiring", () => {
       // Guards da rota administrativa de alertas (auth global só no app real).
       .overrideProvider(AUTH_REPOSITORY)
       .useValue({})
+      .overrideProvider(USUARIOS_REPOSITORY)
+      .useValue({})
       .overrideGuard(JwtAuthGuard)
       .useValue({ canActivate: () => true })
       .overrideGuard(ProjectScopeGuard)
@@ -1567,3 +1643,115 @@ function VitrineIngestModuleRef(): unknown {
 import { VitrinePersonalidadeModule as personalityModule } from "../../vitrine-personalidade/vitrine-personalidade.module"
 import { VitrineIngestModule as ingestModule } from "../../vitrine-ingest/vitrine-ingest.module"
 import { EnvService as EnvServiceParaTeste } from "../../../config/env.service"
+
+// ============================================================================
+// Cadastro do cliente no core na entrega (task-p16-1262 — subtarefa 2)
+// ============================================================================
+
+describe("VitrineProvisionamentoWorker — cadastro do cliente no core na entrega", () => {
+  const contagemEntregue = (f: FakesWorker): number =>
+    f.enviarMudancaStatus.mock.calls.filter(
+      (chamada) => (chamada[0] as { novoStatus?: string }).novoStatus === "entregue",
+    ).length
+
+  it("transição real provisionando→entregue: usuário sem senha, vínculo 'visualizador' e pedido.usuario_id", async () => {
+    const core = montarFakesCore()
+    const f = montarWorker({ core })
+    f.db.seedPedido({ id: 10, status: "pago", nomeNegocio: "Barbearia Navalha", nomeContato: "João" })
+    f.db.seedPlano(3, "Essencial")
+
+    await f.worker.processarPedido(10)
+
+    expect(f.db.pedido(10).status).toBe("entregue")
+    const usuario = core.usuariosCore.find((u) => u.email === "contato10@exemplo.com.br")
+    expect(usuario).toBeDefined()
+    // Login por código no primeiro acesso: senha NÃO é criada aqui.
+    expect(usuario!.passwordHash).toBeNull()
+    expect(usuario!.nome).toBe("João")
+    // Vínculo no projeto da vitrine resolvido pelo slug canônico (id fake 77).
+    expect(core.vinculos).toEqual([{ usuarioId: usuario!.id, projetoId: 77, perfil: "visualizador" }])
+    expect(f.db.pedido(10).usuario_id).toBe(usuario!.id)
+  })
+
+  it("usuário existente para o e-mail é reaproveitado — sem criar conta duplicada", async () => {
+    const core = montarFakesCore({ usuarioExistente: { id: 55, email: "contato10@exemplo.com.br" } })
+    const f = montarWorker({ core })
+    f.db.seedPedido({ id: 10, status: "pago", nomeContato: "João" })
+
+    await f.worker.processarPedido(10)
+
+    expect(core.spies.criarUsuario).not.toHaveBeenCalled()
+    expect(core.usuariosCore).toHaveLength(1)
+    expect(core.usuariosCore[0]!.passwordHash).toBe("hash-argon2-preexistente")
+    expect(core.vinculos).toEqual([{ usuarioId: 55, projetoId: 77, perfil: "visualizador" }])
+    expect(f.db.pedido(10).usuario_id).toBe(55)
+  })
+
+  it("reprocessamento: segunda execução encurta em 'entregue' sem tocar o core nem reenviar e-mail", async () => {
+    const core = montarFakesCore()
+    const f = montarWorker({ core })
+    f.db.seedPedido({ id: 10, status: "pago", nomeContato: "João" })
+    await f.worker.processarPedido(10)
+    await vi.waitFor(() => expect(contagemEntregue(f)).toBe(1))
+    const chamadasBusca = core.spies.findUsuarioByIdentifier.mock.calls.length
+    const emailsAntes = contagemEntregue(f)
+
+    await f.worker.processarPedido(10)
+
+    expect(core.spies.findUsuarioByIdentifier.mock.calls.length).toBe(chamadasBusca)
+    expect(core.spies.criarUsuario).toHaveBeenCalledTimes(1)
+    await vi.waitFor(() => expect(contagemEntregue(f)).toBe(emailsAntes))
+    expect(f.db.pedido(10).usuario_id).toBe(900)
+  })
+
+  it("crash entre o UPDATE de entrega e o cadastro: reexecução conclui sem duplicar usuário/vínculo", async () => {
+    const core = montarFakesCore()
+    const f = montarWorker({ core })
+    f.db.seedPedido({ id: 10, status: "pago", nomeContato: "João" })
+    await f.worker.processarPedido(10)
+
+    // Simula queda do processo depois de 'entregue' persistido e antes do
+    // cadastro: religação força a transição de novo (agente 'ativo' é a
+    // retomada canônica do worker).
+    f.db.pedido(10).status = "provisionando"
+    f.db.pedido(10).usuario_id = null
+    await f.worker.processarPedido(10)
+
+    expect(f.db.pedido(10).status).toBe("entregue")
+    expect(core.usuariosCore).toHaveLength(1)
+    expect(core.spies.criarUsuario).toHaveBeenCalledTimes(1)
+    expect(core.vinculos).toHaveLength(1)
+    expect(core.spies.criarVinculo).toHaveBeenCalledTimes(2) // upsert idempotente
+    expect(f.db.pedido(10).usuario_id).toBe(900)
+  })
+
+  it("falha no core não interfere na entrega: pedido segue 'entregue', e-mail sai, worker não lança (R3)", async () => {
+    const core = montarFakesCore({ falhaBusca: true })
+    const f = montarWorker({ core })
+    f.db.seedPedido({ id: 10, status: "pago", nomeContato: "João" })
+
+    await expect(f.worker.processarPedido(10)).resolves.toBeUndefined()
+
+    expect(f.db.pedido(10).status).toBe("entregue")
+    await vi.waitFor(() => expect(contagemEntregue(f)).toBe(1))
+    expect(f.db.pedido(10).usuario_id ?? null).toBeNull()
+    expect(
+      logsCapturados.some(
+        (m) => m.startsWith("ERROR") && m.includes("falhou (sem efeito na entrega)"),
+      ),
+    ).toBe(true)
+  })
+
+  it("worker sem repositórios do core (construção legada) apenas loga e mantém a entrega", async () => {
+    const f = montarWorker()
+    f.db.seedPedido({ id: 10, status: "pago", nomeContato: "João" })
+
+    await f.worker.processarPedido(10)
+
+    expect(f.db.pedido(10).status).toBe("entregue")
+    await vi.waitFor(() => expect(contagemEntregue(f)).toBe(1))
+    expect(
+      logsCapturados.some((m) => m.startsWith("WARN") && m.includes("repositórios do core indisponíveis")),
+    ).toBe(true)
+  })
+})

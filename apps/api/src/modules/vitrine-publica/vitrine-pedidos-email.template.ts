@@ -69,6 +69,16 @@ export function linkAcompanhamentoPedido(baseWeb: string, token: string): string
   return `${base}/vitrine-ia/pedido/${token}`
 }
 
+/**
+ * Orientação de primeiro acesso incluída SOMENTE no e-mail 'entregue'
+ * (task-p16-1262, subtarefa 2 — aditivo: demais statuses permanecem com o
+ * mesmo corpo). O cadastro do cliente no core acontece na mesma transição
+ * de entrega; o login é o padrão da biblioteca (código por e-mail na
+ * primeira vez; senha opcional depois em Meus Dados).
+ */
+export const ORIENTACAO_PRIMEIRO_ACESSO_ENTREGUE =
+  "Entre com o código enviado ao seu e-mail — defina sua senha depois em Meus Dados."
+
 // ── Base comum (coluna única, estilos inline, mobile-first) ─────────────
 
 const COR_PRIMARIA = "#2563eb"
@@ -213,6 +223,9 @@ export function renderMudancaStatus(dados: DadosMudancaStatusEmail): string {
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${COR_FUNDO};border:1px solid ${COR_BORDA};border-radius:8px;margin:16px 0;padding:12px 16px;">
   ${linhaResumo("Novo status", rotulo)}
 </table>
+${dados.novoStatus === "entregue"
+    ? `<p style="margin:0 0 8px;font-size:14px;color:${COR_TEXTO};">${esc(ORIENTACAO_PRIMEIRO_ACESSO_ENTREGUE)}</p>`
+    : ""}
 ${botao(link, "Ver situação do pedido")}
 <p style="margin:8px 0 0;font-size:12px;color:${COR_SUAVE};text-align:center;">
   <a href="${esc(link)}" style="color:${COR_SUAVE};">${esc(link)}</a>
@@ -263,6 +276,7 @@ export function textoPlanoMudancaStatus(dados: DadosMudancaStatusEmail): string 
     "",
     `Olá, ${dados.nomeContato}!`,
     `Seu pedido do plano ${dados.planoNome} mudou de status: ${rotulo}.`,
+    ...(dados.novoStatus === "entregue" ? ["", ORIENTACAO_PRIMEIRO_ACESSO_ENTREGUE] : []),
     "",
     `Acompanhe seu pedido: ${link}`,
     "",
