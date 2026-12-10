@@ -65,6 +65,7 @@ import {
 import CloseIcon from "@mui/icons-material/Close"
 import { ApiClientError, VitrinePublicaClient } from "@biblioteca-global/api-client"
 import {
+  VITRINE_NOME_AGENTE_MAX,
   VITRINE_TEXTO_LIVRE_MAX_CHARS,
   vitrineIsaMensagemSchema,
   vitrinePedidoDadosSchema,
@@ -145,7 +146,7 @@ export function revisarArquivos(
   return { aceitos, rejeicoes, estourouLimite }
 }
 
-type ErrosCampo = Partial<Record<"nomeNegocio" | "nomeContato" | "email" | "telefone" | "plano" | "ciclo" | "consentimentoLgpd", string>>
+type ErrosCampo = Partial<Record<"nomeNegocio" | "nomeContato" | "nomeAgente" | "email" | "telefone" | "plano" | "ciclo" | "consentimentoLgpd", string>>
 
 /**
  * Campos que a ISA pode preencher — projeção da whitelist do contrato
@@ -295,6 +296,7 @@ export default function PedidoCompra(): ReactNode {
   // ── campos do formulário ────────────────────────────────────────────────
   const [nomeNegocio, setNomeNegocio] = useState("")
   const [nomeContato, setNomeContato] = useState("")
+  const [nomeAgente, setNomeAgente] = useState("")
   const [email, setEmail] = useState("")
   const [telefone, setTelefone] = useState("")
   const [plano, setPlano] = useState("")
@@ -323,6 +325,9 @@ export default function PedidoCompra(): ReactNode {
         break
       case "nomeContato":
         setNomeContato(valor)
+        break
+      case "nomeAgente":
+        setNomeAgente(valor)
         break
       case "email":
         setEmail(valor)
@@ -395,6 +400,7 @@ export default function PedidoCompra(): ReactNode {
     const tentativa: Record<string, unknown> = {
       nomeNegocio,
       nomeContato,
+      nomeAgente,
       email,
       telefone: telefoneParaEnvio(telefone),
       plano,
@@ -579,6 +585,21 @@ export default function PedidoCompra(): ReactNode {
           required
           fullWidth
           autoComplete="name"
+        />
+        <TextField
+          label="Nome do agente"
+          value={nomeAgente}
+          onChange={(e) => {
+            setNomeAgente(e.target.value)
+            marcarEdicaoManual("nomeAgente")
+          }}
+          error={Boolean(erros.nomeAgente)}
+          helperText={erros.nomeAgente ?? ajudaCampo("nomeAgente", "Como a sua IA deve se chamar nos atendimentos")}
+          inputProps={{ maxLength: VITRINE_NOME_AGENTE_MAX }}
+          required
+          fullWidth
+          autoComplete="off"
+          data-testid="campo-nome-agente"
         />
         <TextField
           label="E-mail"

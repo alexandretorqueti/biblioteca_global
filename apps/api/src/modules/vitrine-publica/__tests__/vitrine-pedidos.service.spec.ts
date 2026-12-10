@@ -380,6 +380,7 @@ async function montarHarness(opcoes?: { maxBytes?: number }): Promise<Harness> {
 const DADOS_VALIDOS = {
   nomeNegocio: "Barbearia Navalha de Ouro",
   nomeContato: "João da Silva",
+  nomeAgente: "Isabel",
   email: "joao@navalhadeouro.com.br",
   telefone: "(21) 98816-1553",
   plano: "Pro",

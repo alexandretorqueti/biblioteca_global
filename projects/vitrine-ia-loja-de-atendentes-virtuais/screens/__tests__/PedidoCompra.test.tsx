@@ -114,6 +114,7 @@ function renderizarFormulario(entry = "/vitrine-ia/pedido") {
 async function preencherCamposObrigatorios(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText(/Nome do negócio/), "Padaria do Bairro")
   await user.type(screen.getByLabelText(/Nome do contato/), "Ana Souza")
+  await user.type(screen.getByLabelText(/Nome do agente/), "Isabel")
   await user.type(screen.getByLabelText(/^E-mail/), "ana@padaria.test")
   await user.type(screen.getByLabelText(/Telefone/), "11999998888")
   const combobox = await screen.findByRole("combobox", { name: /Plano/i })

@@ -366,6 +366,7 @@ export {
   vitrinePedidoStatusSchema,
   vitrineDocumentoTipoConteudoSchema,
   vitrinePedidoDadosSchema,
+  VITRINE_NOME_AGENTE_MAX,
   vitrinePedidoTextoLivreSchema,
   VITRINE_TEXTO_LIVRE_MAX_CHARS,
   VITRINE_TOKEN_ACOMPANHAMENTO_REGEX,

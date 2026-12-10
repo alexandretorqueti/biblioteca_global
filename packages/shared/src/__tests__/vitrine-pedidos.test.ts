@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from "vitest"
 import {
+  VITRINE_NOME_AGENTE_MAX,
   VITRINE_TEXTO_LIVRE_MAX_CHARS,
   vitrineDocumentoTipoConteudoSchema,
   vitrinePedidoAcompanhamentoSchema,
@@ -22,6 +23,7 @@ import {
 const DADOS_VALIDOS = {
   nomeNegocio: "Barbearia Navalha de Ouro",
   nomeContato: "João da Silva",
+  nomeAgente: "Isabel",
   email: "joao@navalhadeouro.com.br",
   telefone: "(21) 98816-1553",
   plano: "Pro",
@@ -68,6 +70,19 @@ describe("vitrinePedidoDadosSchema — payload válido", () => {
       vitrinePedidoDadosSchema.parse({ ...DADOS_VALIDOS, nomeNegocio: "  X  " }).nomeNegocio,
     ).toBe("X")
   })
+
+  it("nomeAgente é obrigatório, sem default, e normaliza espaços (trim)", () => {
+    expect(
+      vitrinePedidoDadosSchema.parse({ ...DADOS_VALIDOS, nomeAgente: "  Ava  " }).nomeAgente,
+    ).toBe("Ava")
+    // Na fronteira exata do maxLength, passa.
+    expect(
+      vitrinePedidoDadosSchema.parse({
+        ...DADOS_VALIDOS,
+        nomeAgente: "a".repeat(VITRINE_NOME_AGENTE_MAX),
+      }).nomeAgente,
+    ).toHaveLength(VITRINE_NOME_AGENTE_MAX)
+  })
 })
 
 describe("vitrinePedidoDadosSchema — validação server-side (400 claro)", () => {
@@ -80,6 +95,8 @@ describe("vitrinePedidoDadosSchema — validação server-side (400 claro)", () 
     ["telefone alfabético", { telefone: "oi tudo bem" }],
     ["telefone longo demais (>20)", { telefone: "55 21 98816-1553 ramal 123456" }],
     ["plano vazio", { plano: "  " }],
+    ["nomeAgente com menos de 2 caracteres", { nomeAgente: "a" }],
+    ["nomeAgente só espaços", { nomeAgente: "   " }],
     ["ciclo fora de mensal|anual", { ciclo: "semanal" }],
   ])("rejeita %s", (_rotulo, mutacao) => {
     expect(() => vitrinePedidoDadosSchema.parse({ ...DADOS_VALIDOS, ...mutacao })).toThrow()
@@ -97,6 +114,15 @@ describe("vitrinePedidoDadosSchema — validação server-side (400 claro)", () 
     ).toThrowError(/consentimento LGPD é obrigatório/i)
   })
 
+  it("nomeAgente ausente ou curto reprova com mensagem pt-BR clara", () => {
+    expect(() => vitrinePedidoDadosSchema.parse(semChave(DADOS_VALIDOS, "nomeAgente"))).toThrow(
+      /Informe o nome do seu agente/,
+    )
+    expect(() => vitrinePedidoDadosSchema.parse({ ...DADOS_VALIDOS, nomeAgente: "a" })).toThrow(
+      /Informe o nome do seu agente/,
+    )
+  })
+
   it("maxLengths do schema.ts são impostos", () => {
     expect(() =>
       vitrinePedidoDadosSchema.parse({ ...DADOS_VALIDOS, nomeNegocio: "n".repeat(161) }),
@@ -110,6 +136,12 @@ describe("vitrinePedidoDadosSchema — validação server-side (400 claro)", () 
     expect(() =>
       vitrinePedidoDadosSchema.parse({ ...DADOS_VALIDOS, plano: "p".repeat(121) }),
     ).toThrow(/120/)
+    expect(() =>
+      vitrinePedidoDadosSchema.parse({
+        ...DADOS_VALIDOS,
+        nomeAgente: "a".repeat(VITRINE_NOME_AGENTE_MAX + 1),
+      }),
+    ).toThrow(/Nome do agente deve ter no máximo 60 caracteres/)
   })
 })
 
