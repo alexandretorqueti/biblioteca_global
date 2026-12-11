@@ -15,6 +15,7 @@ import { detectAdditiveConflict, mergeAdditive } from './AdditiveHotspotMerge.js
 import { attributeGateFailure, extractFailurePaths } from './GateFailureAttribution.js'
 import { isMigrationIndexOnlyConflict, mergeJournals } from './MigrationJournalMerge.js'
 import { integrateCommitIntoBase, shouldAttemptIntegration } from './IntegrateOnVerify.js'
+import { integrationResourceKey } from '../execution/GitWorktreePreparer.js'
 import { resolvePromotionTarget, type PromotionTarget } from '../features/promotion-target.js'
 import { ensureFeatureBranch } from '../features/feature-branch.js'
 import { runFeatureSyncSweep, type FeatureSyncConflictAlert } from '../features/feature-sync-exec.js'
@@ -596,14 +597,33 @@ export class DeployConsumer {
         await this.integrateOnFeatureTarget(message, context, remote, worktreePath, target)
         return
       }
-      const outcome = await integrateCommitIntoBase({
-        repoPath: context.repoPath,
-        baseBranch: context.baseBranch,
-        integrationCommit: context.integrationCommit,
-        worktreePath,
-        remote,
-        syncBase: () => this.syncBaseBranchWithOrigin(context.repoPath, context.baseBranch),
-      })
+      // Fila de integrações held (task-p2-1272/2117): quando o lock de
+      // integração está tomado por um batch, a integração vira estado `held`
+      // (evento TASK_INTEGRATION_HELD + log estruturado) e o verified NÃO
+      // falha — nada é empurrado para a base. A persistência da linha na
+      // mesma transação do verified é feita no caminho de aceitação
+      // (`DeployRepository.continueAfterPreDeployGate`), atrás da flag
+      // `motor.deploy.drain.integrationQueue`.
+      if (await this.integrationHeldByBatch()) {
+        await this.recordHeldIntegration(message, context)
+        return
+      }
+      // Fechamento da lacuna do "lock natural do consumidor único": a
+      // integração na base agora roda sob o lease de integração do projeto
+      // (mesma chave usada pelo lote/provisão e pelo promote de feat),
+      // serializando com o promote. `lease_indisponivel` cai no catch do
+      // chamador (warn) — o lote legado continua responsável.
+      const outcome = await this.repository.withIntegrationLease(
+        integrationResourceKey({ projectLayout: context.projectLayout ?? null, repoPath: context.repoPath, projectSlug: context.projectSlug ?? null }),
+        () => integrateCommitIntoBase({
+          repoPath: context.repoPath,
+          baseBranch: context.baseBranch,
+          integrationCommit: context.integrationCommit,
+          worktreePath,
+          remote,
+          syncBase: () => this.syncBaseBranchWithOrigin(context.repoPath, context.baseBranch),
+        }),
+      )
       if (outcome.ok) {
         await this.repository.markTaskIntegrated(context.databaseTaskId, outcome.baseCommit)
         await this.recordEvent(message.taskId, 'TASK_INTEGRATED_TO_BASE', {
@@ -629,6 +649,55 @@ export class DeployConsumer {
         error: error instanceof Error ? error.message : String(error),
       }))
     }
+  }
+
+  /**
+   * Fila de integrações held (task-p2-1272/2117): a integração na base deve
+   * esperar quando a flag `motor.deploy.drain.integrationQueue` está ativa E o
+   * lock de deploy/integração está tomado por um batch (janela crítica do
+   * snapshot/promote). Flag ausente/desligada ou erro de leitura → `false`
+   * (falha segura: o fluxo legado permanece byte a byte, sem queries extras
+   * além da própria flag).
+   */
+  private async integrationHeldByBatch(): Promise<boolean> {
+    try {
+      if (!await this.repository.isIntegrationQueueEnabled()) return false
+      return await this.repository.isDeployLocked()
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Persiste (idempotentemente, via UNIQUE tarefa_id + INSERT IGNORE) o item
+   * `held` e registra o evento de chat `TASK_INTEGRATION_HELD`. Nunca lança:
+   * o verified NÃO falha por indisponibilidade da fila, e nada é empurrado
+   * para a base — o reconciler (outra subtarefa) reaplica na janela livre.
+   */
+  private async recordHeldIntegration(message: QueueMessage, context: DeployTaskContext): Promise<void> {
+    try {
+      await this.repository.holdIntegrationForTask({
+        tarefaId: context.databaseTaskId,
+        subtarefaId: this.subtaskId(message),
+        integracaoCommit: context.integrationCommit,
+        branchAlvo: context.baseBranch,
+        baseCommitEsperada: context.integrationCommit,
+        motivo: `lock de integração tomado por batch no verified (tarefa ${message.taskId})`,
+      })
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'integration_hold_persist_failed', taskId: message.taskId,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    }
+    await this.recordEvent(message.taskId, 'TASK_INTEGRATION_HELD', {
+      commit: context.integrationCommit, baseBranch: context.baseBranch,
+      reason: 'integration_lock_held_by_batch',
+    })
+    console.log(JSON.stringify({
+      event: 'integrate_on_verified_held', taskId: message.taskId,
+      commit: context.integrationCommit, baseBranch: context.baseBranch,
+    }))
   }
 
   /**
