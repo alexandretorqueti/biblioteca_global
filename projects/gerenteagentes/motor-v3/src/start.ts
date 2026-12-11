@@ -573,6 +573,12 @@ async function start() {
       undefined, // reconcileRetrySeconds: default do construtor (env)
       // GF8: varredura pós-deploy usa o pool do motor (executor default).
       { pool },
+      // task-p2-1272/2120: janela crítica do batch — TTL/espera do portão via
+      // env (defaults no construtor); alerta persistente de lock stale (R7)
+      // reusa o sender Telegram dos helds/DLQ.
+      undefined, // batchWindowTtlMs: default do construtor (env)
+      undefined, // batchWindowAcquireWaitMs: default do construtor (env)
+      new TelegramDlqAlertSender(process.env.TELEGRAM_BOT_TOKEN, process.env.TELEGRAM_DLQ_CHAT_ID),
     )
     const gateTransport = new RabbitMqTransport({
       url: rabbitUrl, exchange: process.env.MOTOR_RABBITMQ_EXCHANGE || 'motor',
