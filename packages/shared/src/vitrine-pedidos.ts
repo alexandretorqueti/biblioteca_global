@@ -281,3 +281,28 @@ export const vitrineCheckoutRespostaSchema = z
   })
   .strict()
 export type VitrineCheckoutResposta = z.infer<typeof vitrineCheckoutRespostaSchema>
+
+/**
+ * Resposta do cancelamento da assinatura recorrente (tarefa 1268/S7 — R6).
+ * Mesmo corpo para o cliente (rota pública por token
+ * `POST /api/vitrine/pedidos/:token/assinatura/cancelar`) e para o painel
+ * (`POST /api/vitrine/assinaturas/:pedidoId/cancelar`, admin).
+ *
+ * Só sai daqui o estado terminal de cobrança — nenhum id do PSP, valor ou
+ * campo interno do pedido atravessa (strict). A `mensagem` documenta a regra
+ * do cancelamento: renovações cessam, pagamentos já confirmados NÃO são
+ * estornados (devolução é manual no admin, R6).
+ */
+export const vitrineAssinaturaCancelarRespostaSchema = z
+  .object({
+    /** Estado gravado após confirmação do cancelamento no PSP. */
+    statusAssinatura: z.literal("cancelada"),
+    /** Data/hora ISO do cancelamento (mesmo valor gravado em `pedidos`). */
+    assinaturaCanceladaEm: z.string().datetime(),
+    /** Texto claro ao cliente sobre estorno e lançamentos existentes (R6). */
+    mensagem: z.string().min(1).max(600),
+  })
+  .strict()
+export type VitrineAssinaturaCancelarResposta = z.infer<
+  typeof vitrineAssinaturaCancelarRespostaSchema
+>

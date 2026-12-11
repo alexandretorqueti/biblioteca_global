@@ -382,6 +382,7 @@ export {
   vitrinePedidoDocumentoSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrineCheckoutRespostaSchema,
+  vitrineAssinaturaCancelarRespostaSchema,
 } from "./vitrine-pedidos"
 export type {
   VitrinePedidoCiclo,
@@ -392,6 +393,7 @@ export type {
   VitrinePedidoDocumento,
   VitrinePedidoAcompanhamento,
   VitrineCheckoutResposta,
+  VitrineAssinaturaCancelarResposta,
 } from "./vitrine-pedidos"
 
 // Vitrine cliente — contratos da tela «Treinamento» (tarefa "Ambiente

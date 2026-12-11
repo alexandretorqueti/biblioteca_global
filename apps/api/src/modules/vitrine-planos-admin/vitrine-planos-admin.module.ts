@@ -3,6 +3,12 @@
  * (tarefa pricing-ssot, R3 — subtarefa 3): CRUD de `core.planos_produto` +
  * vínculo `plano_produto_slug` das `planos` da vitrine.
  *
+ * Registra também o `VitrineAssinaturasAdminController` (tarefa 1268/S7 —
+ * R6): cancelamento de assinatura pelo painel sob os mesmos guards admin, no
+ * MESMO módulo porque a direção de dependência já existe
+ * (vitrine-planos-admin → vitrine-publica, que exporta o
+ * `VitrinePedidosService` dono do fluxo de cancelamento).
+ *
  * `CORE_DB` é global (DatabaseModule) — injetado direto. `AuthModule` fornece
  * `AUTH_REPOSITORY` ao `ProjectScopeGuard` e o `JwtModule` ao `JwtAuthGuard`
  * (mesmo wiring do VendasModule para o aceite de pedido). O db físico do
@@ -16,11 +22,12 @@ import {
   PlanosProdutoAdminController,
   VitrinePlanosVinculoController,
 } from "./planos-produto-admin.controller"
+import { VitrineAssinaturasAdminController } from "./vitrine-assinaturas-admin.controller"
 import { PlanosProdutoAdminService } from "./planos-produto-admin.service"
 
 @Module({
   imports: [AuthModule, VitrinePublicaModule],
-  controllers: [PlanosProdutoAdminController, VitrinePlanosVinculoController],
+  controllers: [PlanosProdutoAdminController, VitrinePlanosVinculoController, VitrineAssinaturasAdminController],
   providers: [PlanosProdutoAdminService],
 })
 export class VitrinePlanosAdminModule {}

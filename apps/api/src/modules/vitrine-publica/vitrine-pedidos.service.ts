@@ -49,11 +49,13 @@ import { and, asc, eq, inArray } from "drizzle-orm"
 import { ZodError } from "zod"
 import {
   VITRINE_TOKEN_ACOMPANHAMENTO_REGEX,
+  vitrineAssinaturaCancelarRespostaSchema,
   vitrineCheckoutRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDadosSchema,
   vitrinePedidoTextoLivreSchema,
+  type VitrineAssinaturaCancelarResposta,
   type VitrineCheckoutResposta,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
@@ -844,6 +846,144 @@ export class VitrinePedidosService {
     return vitrineCheckoutRespostaSchema.parse({
       checkoutUrl,
       status: "aguardando_pagamento",
+    })
+  }
+
+  // ==========================================================================
+  // Cancelamento da assinatura (tarefa 1268/S7 — R6)
+  // ==========================================================================
+
+  /**
+   * Cancelamento pela página de acompanhamento (token é a credencial — mesma
+   * regra das rotas de token da vitrine: formato inválido ou inexistente →
+   * 404 idêntico, sem enumerar existência e sem tocar no gateway).
+   */
+  async cancelarAssinaturaPorToken(token: string): Promise<VitrineAssinaturaCancelarResposta> {
+    if (!VITRINE_TOKEN_ACOMPANHAMENTO_REGEX.test(token ?? "")) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    const db = await this.vitrine.obterDbProjeto()
+    const linha = (
+      await db
+        .select({ id: pedidos.id })
+        .from(pedidos)
+        .where(eq(pedidos.tokenAcompanhamento, token))
+        .limit(1)
+    ).at(0)
+    if (!linha) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    return this.cancelarAssinaturaDoPedido(Number(linha.id), "cliente")
+  }
+
+  /**
+   * Cancelamento pelo painel admin (R6). `pedidoId` vem da rota dedicada —
+   * inteiro positivo ou 400 claro; pedido inexistente responde 404 como na
+   * rota pública (mesma core do cancelamento adiante).
+   */
+  async cancelarAssinaturaPorPedidoId(
+    pedidoId: string | number,
+  ): Promise<VitrineAssinaturaCancelarResposta> {
+    const n = Number(pedidoId)
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new BadRequestException("id de pedido inválido")
+    }
+    return this.cancelarAssinaturaDoPedido(n, "admin")
+  }
+
+  /**
+   * Fluxo único do cancelamento (S7 — R6): valida o estado local, cancela o
+   * preapproval no gateway PRIMEIRO e só então persiste
+   * `status_assinatura='cancelada'` + `assinatura_cancelada_em`. Falha ou
+   * timeout do PSP → 400 claro SEM gravar 'cancelada' (nunca estado local
+   * divergente; o admin pode relançar). Sem estorno e sem apagamento de
+   * lançamentos — renovações cessam; pagamentos já confirmados valem até o
+   * fim do ciclo (mensagem registra a regra; lançamento manual segue
+   * possível). Provisionamento intacto: `pedidos.status` não é tocado e o
+   * atendente do pedido cancelado NÃO é suspenso nem excluído. Renovação que
+   * chegar depois (MP pode emitir a última) é lançada no razão sem reativar
+   * — trava já existente em `registrarRenovacaoAssinatura` ('cancelada' nunca
+   * vira 'ativa').
+   *
+   * Transições recusadas ANTES de qualquer chamada ao PSP: pedido sem
+   * `assinatura_id` → 409 claro; já 'cancelada' → 409 (idempotência por
+   * recusa — re-cancelar não re-chama o gateway); 'expirada' → 409 (ciclo
+   * encerrado pelo reconciliador — renovações já cessaram). Estado NULL com
+   * assinatura real (checkout criado, primeiro ciclo ainda não aprovado) é
+   * cancelável: encerra o preapproval antes de qualquer cobrança.
+   */
+  private async cancelarAssinaturaDoPedido(
+    pedidoId: number,
+    canal: "cliente" | "admin",
+  ): Promise<VitrineAssinaturaCancelarResposta> {
+    const db = await this.vitrine.obterDbProjeto()
+    const linha = (
+      await db
+        .select({
+          assinaturaId: pedidos.assinaturaId,
+          statusAssinatura: pedidos.statusAssinatura,
+        })
+        .from(pedidos)
+        .where(eq(pedidos.id, pedidoId))
+        .limit(1)
+    ).at(0)
+    if (!linha) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    const assinaturaId =
+      typeof linha.assinaturaId === "string" && linha.assinaturaId !== ""
+        ? linha.assinaturaId
+        : null
+    if (!assinaturaId) {
+      throw new ConflictException(
+        "Este pedido não possui assinatura de pagamento recorrente — nada para cancelar.",
+      )
+    }
+    if (linha.statusAssinatura === "cancelada") {
+      throw new ConflictException("A assinatura deste pedido já está cancelada.")
+    }
+    if (linha.statusAssinatura === "expirada") {
+      throw new ConflictException(
+        "A assinatura deste pedido já está encerrada — nada para cancelar.",
+      )
+    }
+    if (!this.gateway.cancelSubscription) {
+      throw new BadRequestException(
+        "Gateway de pagamento sem suporte a cancelamento de assinatura.",
+      )
+    }
+
+    // 1) PSP primeiro: sem confirmação do gateway nada é gravado.
+    try {
+      await this.gateway.cancelSubscription(assinaturaId)
+    } catch (erro) {
+      this.logger.error(
+        `Pedido ${pedidoId}: cancelamento da assinatura ${assinaturaId} falhou no gateway (${canal}): ${erro instanceof Error ? erro.message : "erro"}`,
+      )
+      throw new BadRequestException(
+        "Não foi possível cancelar a assinatura no gateway de pagamento. " +
+          "Nenhum cancelamento foi registrado — tente novamente.",
+      )
+    }
+
+    // 2) Persistência só depois do PSP. `pedidos.status` fica intacto (R9);
+    // nenhum efeito no provisionamento ou na inadimplência daqui.
+    const agora = new Date()
+    await db
+      .update(pedidos)
+      .set({ statusAssinatura: "cancelada", assinaturaCanceladaEm: agora })
+      .where(eq(pedidos.id, pedidoId))
+    this.logger.log(
+      `Pedido ${pedidoId}: assinatura ${assinaturaId} cancelada no gateway (${canal}) — status_assinatura 'cancelada'.`,
+    )
+
+    return vitrineAssinaturaCancelarRespostaSchema.parse({
+      statusAssinatura: "cancelada",
+      assinaturaCanceladaEm: agora.toISOString(),
+      mensagem:
+        "Assinatura cancelada. As próximas cobranças estão encerradas. " +
+        "Pagamentos já confirmados não são estornados e continuam válidos até o fim do ciclo pago. " +
+        "Para qualquer ajuste posterior, fale com o atendimento — lançamentos manuais seguem possíveis.",
     })
   }
 
