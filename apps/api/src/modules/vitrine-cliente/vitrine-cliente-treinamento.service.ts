@@ -40,7 +40,7 @@ import {
   Logger,
   NotFoundException,
 } from "@nestjs/common"
-import { eq, inArray } from "drizzle-orm"
+import { and, eq, inArray } from "drizzle-orm"
 import { VITRINE_TEXTO_LIVRE_MAX_CHARS, type PersonalidadeResponseV1 } from "@biblioteca-global/shared"
 import {
   VITRINE_FOTO_IA_DATA_URL_REGEX,
@@ -62,11 +62,17 @@ import { normalizarTexto } from "../vitrine-ingest/vitrine-ingest.service"
 import type { ArquivoVitrineMultipart } from "../vitrine-publica/vitrine-pedidos.service"
 import {
   comporArquivosContexto,
+  nomeAgenteDoPedido,
+  subcaminhoDoPedido,
   type DocumentoParaContexto,
   type PedidoParaContexto,
   type TreinamentoParaContexto,
 } from "../vitrine-provisionamento/provisionamento.contexto"
 import { VitrineProvisionamentoService } from "../vitrine-provisionamento/provisionamento.service"
+import {
+  OpenClawConsoleError,
+  erroAgenteAusenteNoConsole,
+} from "../vitrine-provisionamento/provisionamento.tipos"
 import { VitrinePublicaService } from "../vitrine-publica/vitrine-publica.service"
 import { VitrineClienteService, type VitrineClienteMePedido } from "./vitrine-cliente.service"
 
@@ -150,6 +156,93 @@ function mimeDaImagem(buffer: Buffer): VitrineFotoIaMime | null {
     return "image/webp"
   }
   return null
+}
+
+/**
+ * Motivos distinguíveis de falha da recomposição de treinamento
+ * (task-p16-1271 subtarefa 3) — espelha a classificação de transporte do
+ * `vitrine-whatsapp` (`WhatsappTransporteError.motivo` / CODIGOS_ERRO_*):
+ * cada `Logger.error` do catch de `recompor` carrega `motivo=<código>` para
+ * que um item em `statusSync='falha'` seja diagnosticável no log sem
+ * achismo. O motivo é INTERNO (somente log): nada de campo novo na resposta
+ * ao cliente (contrato intocado — lição 2026-12-10 das regressões strict).
+ *
+ * Semântica:
+ * - `config` — configuração local ausente/inválida (ex.:
+ *   `OPENCLAW_CONSOLE_URL` não definida, ou console respondendo 401/403 por
+ *   token ausente/inválido);
+ * - `transporte` — console inacessível ou recusando a escrita (rede,
+ *   timeout, HTTP 4xx/5xx não mapeado acima);
+ * - `agente-inexistente` — sem agente utilizável: local (pedido sem
+ *   agentId/personalidade) ou ausente no console mesmo após a auto-cura
+ *   (subtarefa 2) tentar recriá-lo;
+ * - `contrato-local` — composição/validação local falhou
+ *   (`comporArquivosContexto`, barreira strict de arquivos, pedido
+ *   inexistente);
+ * - `persistencia` — o banco do projeto falhou (leituras, gravação de
+ *   `status_sync`, gravação do agentId recriado).
+ *
+ * Nenhum VALOR de env (token/URL) entra no log: a mensagem de
+ * `EnvService.required` nomeia a variável, nunca o valor.
+ */
+export const CODIGOS_ERRO_RECOMPOSICAO = {
+  CONFIG: "config",
+  TRANSPORTE: "transporte",
+  AGENTE_INEXISTENTE: "agente-inexistente",
+  CONTRATO_LOCAL: "contrato-local",
+  PERSISTENCIA: "persistencia",
+} as const
+
+export type MotivoFalhaRecomposicao =
+  (typeof CODIGOS_ERRO_RECOMPOSICAO)[keyof typeof CODIGOS_ERRO_RECOMPOSICAO]
+
+/** Falha de fonte conhecida em `recompor` — carrega o motivo exato. */
+export class FalhaRecomposicaoError extends Error {
+  readonly motivo: MotivoFalhaRecomposicao
+
+  constructor(motivo: MotivoFalhaRecomposicao, mensagem: string, causa?: unknown) {
+    super(mensagem, causa === undefined ? undefined : { cause: causa })
+    this.name = "FalhaRecomposicaoError"
+    this.motivo = motivo
+  }
+}
+
+/**
+ * Mensagem do `EnvService.required` (nomeia a variável, nunca o valor) —
+ * detectável como config de qualquer ponto da recomposição onde a leitura de
+ * env falhe (bridge do console, workspace, modelo).
+ */
+const REGEX_FALHA_CONFIG = /vari[aá]vel de ambiente ausente/i
+
+/**
+ * Mapeia o erro capturado pelo catch de `recompor` para um motivo
+ * distinguível. Precedência: fonte tipada explícita
+ * (`FalhaRecomposicaoError`) → erro tipado da bridge do console
+ * (`OpenClawConsoleError`, a mesma classificação que o serviço usa para
+ * retry vs permanente) → config de ambiente ausente → `fase` (a fase em que
+ * o `throw` aconteceu, acompanhada pelo chamador). Retorna só a categoria —
+ * nunca acrescenta valores de configuração ao resultado.
+ */
+export function classificarMotivoRecomposicao(
+  erro: unknown,
+  fase: MotivoFalhaRecomposicao = CODIGOS_ERRO_RECOMPOSICAO.CONTRATO_LOCAL,
+): MotivoFalhaRecomposicao {
+  if (erro instanceof FalhaRecomposicaoError) return erro.motivo
+  if (erro instanceof OpenClawConsoleError) {
+    if (erro.motivo === "contrato") return CODIGOS_ERRO_RECOMPOSICAO.CONTRATO_LOCAL
+    if (erro.motivo === "rede" || erro.motivo === "timeout") {
+      return CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE
+    }
+    // motivo "http": 401/403 denuncia token ausente/inválido (config);
+    // agente ausente (a auto-cura não resolveu) tem motivo próprio; o resto
+    // é o console recusando a escrita (transporte).
+    if (erro.status === 401 || erro.status === 403) return CODIGOS_ERRO_RECOMPOSICAO.CONFIG
+    if (erroAgenteAusenteNoConsole(erro)) return CODIGOS_ERRO_RECOMPOSICAO.AGENTE_INEXISTENTE
+    return CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE
+  }
+  const mensagem = erro instanceof Error ? erro.message : String(erro)
+  if (REGEX_FALHA_CONFIG.test(mensagem)) return CODIGOS_ERRO_RECOMPOSICAO.CONFIG
+  return fase
 }
 
 @Injectable()
@@ -529,11 +622,16 @@ export class VitrineClienteTreinamentoService {
    * Recomposição de UM pedido: lê treinamento+pedido+documentos+agente do
    * banco, remonta os 5 arquivos do zero (pureza ⇒ idempotência) e empurra ao
    * console. Sucesso → `status_sync='sincronizado'` nos itens considerados;
-   * qualquer falha (leitura, contrato, console) → `'falha'` + log. Nunca lança.
+   * qualquer falha (leitura, contrato, console) → `'falha'` + log com
+   * `motivo` distinguível (task-p16-1271/3 — só log, nunca a resposta).
+   * Nunca lança.
    */
   private async recompor(pedido: VitrineClienteMePedido): Promise<void> {
     const db = await this.vitrinePublica.obterDbProjeto()
     let idsItens: number[] = []
+    // Fase da falha enquanto nada mais específico for conhecido: as primeiras
+    // operações do try são todas do banco do projeto.
+    let fase: MotivoFalhaRecomposicao = CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA
     try {
       const linhasTreinamento = await db
         .select({
@@ -568,7 +666,10 @@ export class VitrineClienteTreinamentoService {
           : pedido.agente?.openclawAgenteId
       const personalidade = (agente?.personalidade ?? null) as PersonalidadeResponseV1 | null
       if (!agentId || !personalidade) {
-        throw new Error(`agente do pedido ${pedido.pedidoId} indisponível para escrita de contexto`)
+        throw new FalhaRecomposicaoError(
+          CODIGOS_ERRO_RECOMPOSICAO.AGENTE_INEXISTENTE,
+          `agente do pedido ${pedido.pedidoId} indisponível para escrita de contexto`,
+        )
       }
 
       const linhasPedido = await db
@@ -590,7 +691,12 @@ export class VitrineClienteTreinamentoService {
         .where(eq(pedidos.id, pedido.pedidoId))
         .limit(1)
       const linhaPedido = linhasPedido[0]
-      if (!linhaPedido) throw new Error(`pedido ${pedido.pedidoId} não encontrado`)
+      if (!linhaPedido) {
+        throw new FalhaRecomposicaoError(
+          CODIGOS_ERRO_RECOMPOSICAO.CONTRATO_LOCAL,
+          `pedido ${pedido.pedidoId} não encontrado`,
+        )
+      }
       const pedidoContexto: PedidoParaContexto = {
         id: Number(linhaPedido.id),
         nomeNegocio: String(linhaPedido.nomeNegocio),
@@ -620,29 +726,74 @@ export class VitrineClienteTreinamentoService {
         textoExtraido: linha.textoExtraido == null ? null : String(linha.textoExtraido),
       }))
 
+      fase = CODIGOS_ERRO_RECOMPOSICAO.CONTRATO_LOCAL
       const { arquivos } = comporArquivosContexto({
         personalidade,
         pedido: pedidoContexto,
         documentos: documentosContexto,
         treinamentos,
       })
-      await this.provisionamento.escreverArquivosContexto({ agentId, arquivos })
+      fase = CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE
+      await this.provisionamento.escreverArquivosContexto({
+        agentId,
+        arquivos,
+        // Auto-cura (subtarefa 2/1271): se o agente não existe mais no
+        // console (erro «unknown agent id»), recriar pelo nome canônico do
+        // pedido e persistir o agentId novo (update guardado) — o POST de
+        // treinamento termina 「sincronizado」 sem intervenção manual.
+        recriacao: {
+          nome: nomeAgenteDoPedido(pedido.pedidoId),
+          subcaminho: subcaminhoDoPedido(pedido.pedidoId),
+          aoRecriar: async (novoAgentId) => {
+            try {
+              await db
+                .update(agentesProvisionados)
+                .set({ openclawAgenteId: novoAgentId })
+                .where(
+                  and(
+                    eq(agentesProvisionados.pedidoId, pedido.pedidoId),
+                    eq(agentesProvisionados.openclawAgenteId, agentId),
+                  ),
+                )
+            } catch (erroPersistencia) {
+              // O console respondeu (agente recriado); o que falhou foi a
+              // gravação do id novo — persistência, não transporte.
+              throw new FalhaRecomposicaoError(
+                CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA,
+                `falha ao persistir o novo agentId ${novoAgentId} do pedido ${pedido.pedidoId}`,
+                erroPersistencia,
+              )
+            }
+          },
+        },
+      })
+      fase = CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA
       await db
         .update(treinamentosCliente)
         .set({ statusSync: "sincronizado" })
         .where(inArray(treinamentosCliente.id, idsItens))
     } catch (erro) {
+      const motivo = classificarMotivoRecomposicao(erro, fase)
       this.logger.error(
-        `Recomposição de treinamento falhou para o pedido ${pedido.pedidoId}: ${
+        `Recomposição de treinamento falhou para o pedido ${pedido.pedidoId} [motivo=${motivo}]: ${
           erro instanceof Error ? erro.message : String(erro)
         }`,
       )
       if (idsItens.length > 0) {
-        await db
-          .update(treinamentosCliente)
-          .set({ statusSync: "falha" })
-          .where(inArray(treinamentosCliente.id, idsItens))
-          .catch(() => undefined)
+        try {
+          await db
+            .update(treinamentosCliente)
+            .set({ statusSync: "falha" })
+            .where(inArray(treinamentosCliente.id, idsItens))
+        } catch (erroMarca) {
+          this.logger.error(
+            `Recomposição de treinamento falhou para o pedido ${pedido.pedidoId}` +
+              ` [motivo=${CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA}]: ` +
+              `não foi possível marcar os itens como "falha" — sincronize manualmente (${
+                erroMarca instanceof Error ? erroMarca.message : String(erroMarca)
+              })`,
+          )
+        }
       }
     }
   }

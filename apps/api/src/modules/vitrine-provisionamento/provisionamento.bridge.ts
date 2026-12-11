@@ -95,6 +95,7 @@ export class HttpOpenClawConsoleTransporte implements OpenClawConsoleTransporte 
 
     if (!response.ok) {
       const codigo = extrairCodigoErro(corpo)
+      const mensagemConsole = extrairMensagemErro(corpo)
       // 4xx é permanente; 5xx é transitório — EXCETO INVALID_WORKSPACE_PATH,
       // que o console responde com 500 mas é permanente (código no corpo).
       const permanente =
@@ -108,6 +109,7 @@ export class HttpOpenClawConsoleTransporte implements OpenClawConsoleTransporte 
         mensagem: `OpenClaw Console respondeu HTTP ${response.status} em ${caminho}`,
         status: response.status,
         ...(codigo !== undefined ? { codigo } : {}),
+        ...(mensagemConsole !== undefined ? { mensagemConsole } : {}),
       })
     }
 
@@ -123,4 +125,17 @@ function extrairCodigoErro(corpo: unknown): string | undefined {
   if (typeof error !== "object" || error === null) return undefined
   const code = (error as { code?: unknown }).code
   return typeof code === "string" && code.length > 0 ? code : undefined
+}
+
+/**
+ * Extrai `error.message` do corpo de erro do console — é o texto que
+ * distingue «unknown agent id» (recriável) de outras rejeições do mesmo
+ * código (subtarefa 2/1271). Sem mensagem útil → campo ausente.
+ */
+function extrairMensagemErro(corpo: unknown): string | undefined {
+  if (typeof corpo !== "object" || corpo === null) return undefined
+  const error = (corpo as { error?: unknown }).error
+  if (typeof error !== "object" || error === null) return undefined
+  const message = (error as { message?: unknown }).message
+  return typeof message === "string" && message.trim().length > 0 ? message.trim() : undefined
 }

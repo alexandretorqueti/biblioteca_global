@@ -19,6 +19,10 @@
  * - falha do console marca statusSync='falha' e POST sincronizar repõe para
  *   'sincronizado' sem duplicar conteúdo (idempotência provada por contagem
  *   de ocorrências da seção no MEMORY empurrado);
+ * - cada causa injetável de falha da recomposição gera linha de log com
+ *   motivo distinguível (task-p16-1271/3 — config, transporte,
+ *   agente-inexistente, contrato-local, persistencia), sem VALOR de
+ *   token/console no log e sem campo novo na resposta (contrato intocado);
  * - recomposição pura: duas execuções produzem bytes idênticos; sem
  *   treinamentos o comportamento é o anterior (nenhuma seção).
  */
@@ -26,7 +30,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { BadRequestException, NotFoundException } from "@nestjs/common"
+import { BadRequestException, Logger, NotFoundException } from "@nestjs/common"
 import { Column, Param, getTableName, type SQL } from "drizzle-orm"
 import {
   agentesProvisionados,
@@ -40,7 +44,14 @@ import type { ProjetoDb } from "../../crud/project-db.factory"
 import type { EnvService } from "../../../config/env.service"
 import { VitrineClienteService } from "../vitrine-cliente.service"
 import { VitrineClienteTreinamentoController } from "../vitrine-cliente-treinamento.controller"
-import { VitrineClienteTreinamentoService } from "../vitrine-cliente-treinamento.service"
+import {
+  CODIGOS_ERRO_RECOMPOSICAO,
+  FalhaRecomposicaoError,
+  VitrineClienteTreinamentoService,
+  classificarMotivoRecomposicao,
+  type MotivoFalhaRecomposicao,
+} from "../vitrine-cliente-treinamento.service"
+import { OpenClawConsoleError } from "../../vitrine-provisionamento/provisionamento.tipos"
 import {
   comporArquivosContexto,
   type DocumentoParaContexto,
@@ -416,6 +427,12 @@ const LIMITE_BYTES = 1024
 interface EntradaPush {
   agentId: string
   arquivos: Array<{ nome: string; conteudo: string }>
+  recriacao?: {
+    nome: string
+    subcaminho: string
+    emoji?: string
+    aoRecriar?: (novoAgentId: string) => Promise<void>
+  }
 }
 
 async function criarHarness(seed: Seed) {
@@ -425,6 +442,10 @@ async function criarHarness(seed: Seed) {
     vitrineUploadMaxBytes: LIMITE_BYTES,
     vitrineIngestMaxCaracteres: 200_000,
     vitrineDocumentosDir: dir,
+    // Sentinelas (task-p16-1271/3): nenhum VALOR de config do console pode
+    // aparecer em log — os specs de motivo asserem a ausência delas.
+    openclawConsoleUrl: "http://SENTINELA-URL:9999",
+    openclawConsoleToken: "SENTINELA-TOKEN-NAO-VAI-PRO-LOG",
   } as unknown as EnvService
   const escreverArquivosContexto = vi.fn<(entrada: EntradaPush) => Promise<void>>(async () => undefined)
   const provisionamento = {
@@ -722,6 +743,364 @@ describe("VitrineClienteTreinamentoService — falha do console + sincronizar", 
     const linha = h.fake.linhas[TABELA_TREINAMENTOS]!.find((l) => l.conteudo === "sem agente valido")!
     expect(linha.status_sync).toBe("falha")
     expect(h.escreverArquivosContexto).not.toHaveBeenCalled()
+  })
+
+  // task-p16-1271 (subtarefa 2): recomposição entrega contexto de auto-cura.
+  it("recomposição passa recriacao canônica; aoRecriar grava só openclaw_agente_id (update guardado) e o item fica sincronizado", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+
+    h.escreverArquivosContexto.mockImplementation(async (entrada) => {
+      // Simula o serviço auto-curando o agente ausente no console.
+      await entrada.recriacao?.aoRecriar?.("oc-RENOVADO")
+    })
+
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "CURA-AUTO-99" })
+    await h.service.filaRecomposicao
+
+    const entrada = h.escreverArquivosContexto.mock.calls[0]![0]
+    expect(entrada.recriacao).toMatchObject({
+      nome: "vitrine-pedido-101",
+      subcaminho: "vitrine-ia/pedido-101",
+    })
+    const agente = h.fake.linhas[TABELA_AGENTES]!.find((l) => l.id === 11)!
+    expect(agente.openclaw_agente_id).toBe("oc-RENOVADO")
+    // Guardado: só a coluna mudou — nome/status/other id intactos.
+    expect(agente.pedido_id).toBe(101)
+    expect(h.fake.linhas[TABELA_AGENTES]!.find((l) => l.id === 12)!.openclaw_agente_id).toBe("oc-B")
+
+    const linha = h.fake.linhas[TABELA_TREINAMENTOS]!.find((l) => l.conteudo === "CURA-AUTO-99")!
+    expect(linha.status_sync).toBe("sincronizado")
+  })
+
+  it("recriação com MESMO agentId → serviço não chama aoRecriar; coluna fica intoca (sem escrita supérflua)", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+
+    // Espelha o contrato do serviço: id igual ⇒ aoRecriar jamais invocado.
+    h.escreverArquivosContexto.mockImplementation(async (entrada) => {
+      expect(entrada.recriacao?.nome).toBe("vitrine-pedido-101")
+    })
+
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "IGUAL-NAO-GRAVA" })
+    await h.service.filaRecomposicao
+
+    const agente = h.fake.linhas[TABELA_AGENTES]!.find((l) => l.id === 11)!
+    expect(agente.openclaw_agente_id).toBe("oc-A") // intocado — só o mock rodou
+  })
+})
+
+// ============================================================================
+// Motivo diagnóstico no log de falha da recomposição (task-p16-1271/3)
+// ============================================================================
+
+describe("VitrineClienteTreinamentoService — motivos distinguíveis no log (task-p16-1271/3)", () => {
+  let dir: string | null = null
+  let spyErro: { mockRestore: () => void } | null = null
+
+  afterEach(async () => {
+    if (dir) await limpar(dir)
+    dir = null
+    spyErro?.mockRestore()
+    spyErro = null
+  })
+
+  /** Captura (e silencia) os Logger.error globais durante a recomposição. */
+  function espiarErro() {
+    const linhas: string[] = []
+    spyErro = vi
+      .spyOn(Logger.prototype, "error")
+      .mockImplementation((...args: unknown[]) => {
+        linhas.push(args.map((a) => String(a)).join(" "))
+      }) as unknown as { mockRestore: () => void }
+    return linhas
+  }
+
+  /** Harness com pedido de A pareado e texto criado com falha injetada no push. */
+  async function comFalhaNoPush(
+    erro: unknown,
+    conteudo = "MOTIVO-LOG-1",
+  ): Promise<{ linhas: string[]; fake: Awaited<ReturnType<typeof criarHarness>>["fake"] }> {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+    h.escreverArquivosContexto.mockRejectedValueOnce(erro)
+    const linhas = espiarErro()
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo })
+    await h.service.filaRecomposicao
+    return { linhas, fake: h.fake }
+  }
+
+  it("config: variável de ambiente ausente no push → [motivo=config], sem valor de env no log", async () => {
+    const { linhas, fake } = await comFalhaNoPush(
+      new Error(
+        "Variável de ambiente ausente: OPENCLAW_CONSOLE_URL — copie .env.example para .env e ajuste.",
+      ),
+    )
+    const linha = linhas.find((l) => l.includes("[motivo=config]"))
+    expect(linha).toBeDefined()
+    // mensagem atual permanece legível (prefixo histórico + texto do erro)
+    expect(linha).toContain("Recomposição de treinamento falhou para o pedido 101")
+    expect(linha).toContain("Variável de ambiente ausente: OPENCLAW_CONSOLE_URL")
+    // nenhum VALOR de config vazou no log (só o NOME da variável)
+    expect(linhas.join("\n")).not.toContain("SENTINELA-TOKEN-NAO-VAI-PRO-LOG")
+    expect(linhas.join("\n")).not.toContain("SENTINELA-URL")
+    // status persistido como antes
+    expect(fake.linhas[TABELA_TREINAMENTOS]!.find((l) => l.conteudo === "MOTIVO-LOG-1")!.status_sync).toBe("falha")
+  })
+
+  it("transporte: OpenClawConsoleError de rede → [motivo=transporte]", async () => {
+    const { linhas } = await comFalhaNoPush(
+      new OpenClawConsoleError({
+        classe: "transitoria",
+        motivo: "rede",
+        mensagem: "Falha de rede ao contatar o OpenClaw Console (/api/agents/oc-A/files)",
+      }),
+      "MOTIVO-REDE-2",
+    )
+    expect(linhas.some((l) => l.includes("[motivo=transporte]"))).toBe(true)
+    expect(linhas.some((l) => l.includes("Falha de rede ao contatar o OpenClaw Console"))).toBe(true)
+  })
+
+  it("transporte: erro puro na fase do console ('console fora do ar') → [motivo=transporte]", async () => {
+    const { linhas } = await comFalhaNoPush(new Error("console fora do ar"), "MOTIVO-PURO-3")
+    expect(linhas.some((l) => l.includes("[motivo=transporte]") && l.includes("console fora do ar"))).toBe(
+      true,
+    )
+  })
+
+  it("agente-inexistente: console sem o agente mesmo após a auto-cura → [motivo=agente-inexistente]", async () => {
+    const { linhas } = await comFalhaNoPush(
+      new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "http",
+        mensagem: "Reescrita dos arquivos de contexto falhou mesmo após recriar o agente",
+        status: 500,
+        codigo: "INVALID_REQUEST",
+        mensagemConsole: "unknown agent id",
+      }),
+      "MOTIVO-AUSENTE-4",
+    )
+    expect(linhas.some((l) => l.includes("[motivo=agente-inexistente]"))).toBe(true)
+  })
+
+  it("agente-inexistente: pedido sem agente local utilizável → [motivo=agente-inexistente]", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+    h.fake.linhas[TABELA_AGENTES]![0]!.personalidade = null
+    const linhas = espiarErro()
+
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "MOTIVO-LOCAL-5" })
+    await h.service.filaRecomposicao
+
+    expect(
+      linhas.some(
+        (l) =>
+          l.includes("[motivo=agente-inexistente]") &&
+          l.includes("indisponível para escrita de contexto"),
+      ),
+    ).toBe(true)
+    expect(h.escreverArquivosContexto).not.toHaveBeenCalled()
+  })
+
+  it("contrato-local: rejeição da barreira strict de arquivos → [motivo=contrato-local]", async () => {
+    const { linhas } = await comFalhaNoPush(
+      new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "contrato",
+        mensagem: "Arquivos de contexto fora do contrato do OpenClaw Console",
+      }),
+      "MOTIVO-CONTRATO-6",
+    )
+    expect(linhas.some((l) => l.includes("[motivo=contrato-local]"))).toBe(true)
+  })
+
+  it("persistencia: gravação de 'sincronizado' falha → [motivo=persistencia] e itens em 'falha'", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+    // só a marcação de 'sincronizado' cai; a de 'falha' segue funcionando
+    const dbAlvo = h.fake.db as unknown as { update: (t: unknown) => unknown }
+    const updateOriginal = dbAlvo.update.bind(h.fake.db)
+    dbAlvo.update = (tabela: unknown) => {
+      const cadeia = updateOriginal(tabela) as unknown as {
+        set: (v: Registro) => unknown
+      }
+      const setOriginal = cadeia.set.bind(cadeia)
+      return {
+        ...cadeia,
+        set: (valores: Registro) => {
+          if (valores.statusSync === "sincronizado") {
+            throw new Error("ER_LOCK_DEADLOCK: transação abortada pelo MySQL")
+          }
+          return setOriginal(valores)
+        },
+      }
+    }
+    const linhas = espiarErro()
+
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "MOTIVO-PERSIST-7" })
+    await h.service.filaRecomposicao
+
+    const alvo = linhas.filter((l) => l.includes("[motivo=persistencia]"))
+    expect(alvo.length).toBe(1)
+    expect(alvo[0]).toContain("ER_LOCK_DEADLOCK")
+    expect(alvo[0]).toContain("Recomposição de treinamento falhou para o pedido 101")
+    expect(
+      h.fake.linhas[TABELA_TREINAMENTOS]!.find((l) => l.conteudo === "MOTIVO-PERSIST-7")!.status_sync,
+    ).toBe("falha")
+  })
+
+  it("persistencia: marcar 'falha' também cai → segunda linha [motivo=persistencia] (sem swallow)", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+    const dbAlvo = h.fake.db as unknown as { update: (t: unknown) => unknown }
+    dbAlvo.update = () => {
+      throw new Error("ER_DB_SINK: banco de escrita indisponível")
+    }
+    const linhas = espiarErro()
+
+    await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "MOTIVO-PERSIST-8" })
+    await h.service.filaRecomposicao
+
+    const alvo = linhas.filter((l) => l.includes("[motivo=persistencia]"))
+    expect(alvo.length).toBe(2)
+    expect(alvo[0]).toContain("ER_DB_SINK")
+    expect(alvo[1]).toContain('não foi possível marcar os itens como "falha"')
+  })
+
+  it("contrato de resposta intocado: item em falha não ganha campo novo", async () => {
+    const h = await criarHarness(seedDoisClientes())
+    dir = h.dir
+    h.fake.linhas[TABELA_PEDIDOS]![0]!.usuario_id = USUARIO_A
+    h.escreverArquivosContexto.mockRejectedValueOnce(new Error("falha qualquer"))
+    espiarErro()
+
+    const resposta = await h.service.criarTexto(USUARIO_A, EMAIL_A, { conteudo: "SEM-CAMPO-NOVO-9" })
+    await h.service.filaRecomposicao
+
+    const item = resposta.itens.find((i) => i.conteudo === "SEM-CAMPO-NOVO-9")!
+    expect(Object.keys(item).sort()).toEqual(
+      ["id", "pedidoId", "tipoConteudo", "conteudo", "nomeOriginal", "statusSync", "createdAt"].sort(),
+    )
+  })
+})
+
+// ============================================================================
+// Classificador de motivo (unidade pura — task-p16-1271/3)
+// ============================================================================
+
+describe("classificarMotivoRecomposicao — mapeamento de causas", () => {
+  const casos: Array<[rotulo: string, erro: unknown, esperado: MotivoFalhaRecomposicao]> = [
+    [
+      "config/env ausente",
+      new Error("Variável de ambiente ausente: OPENCLAW_CONSOLE_URL — ajuste."),
+      CODIGOS_ERRO_RECOMPOSICAO.CONFIG,
+    ],
+    [
+      "config/token recusado (401)",
+      new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "http",
+        mensagem: "OpenClaw Console respondeu HTTP 401",
+        status: 401,
+      }),
+      CODIGOS_ERRO_RECOMPOSICAO.CONFIG,
+    ],
+    [
+      "transporte/rede",
+      new OpenClawConsoleError({ classe: "transitoria", motivo: "rede", mensagem: "x" }),
+      CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE,
+    ],
+    [
+      "transporte/timeout",
+      new OpenClawConsoleError({ classe: "transitoria", motivo: "timeout", mensagem: "x" }),
+      CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE,
+    ],
+    [
+      "transporte/http genérico (502)",
+      new OpenClawConsoleError({
+        classe: "transitoria",
+        motivo: "http",
+        mensagem: "x",
+        status: 502,
+      }),
+      CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE,
+    ],
+    [
+      "agente ausente no console (404)",
+      new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "http",
+        mensagem: "x",
+        status: 404,
+      }),
+      CODIGOS_ERRO_RECOMPOSICAO.AGENTE_INEXISTENTE,
+    ],
+    [
+      "agente ausente por mensagem (auto-cura não resolveu)",
+      new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "http",
+        mensagem: "x",
+        status: 500,
+        codigo: "INVALID_REQUEST",
+        mensagemConsole: 'agent "vitrine-pedido-101" not found',
+      }),
+      CODIGOS_ERRO_RECOMPOSICAO.AGENTE_INEXISTENTE,
+    ],
+    [
+      "contrato local (barreira strict)",
+      new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "contrato",
+        mensagem: "Arquivos de contexto fora do contrato",
+      }),
+      CODIGOS_ERRO_RECOMPOSICAO.CONTRATO_LOCAL,
+    ],
+    [
+      "persistência marcada por fonte conhecida",
+      new FalhaRecomposicaoError(CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA, "boom", new Error("ER_x")),
+      CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA,
+    ],
+  ]
+
+  it.each(casos)("%s → motivo expected", (_rotulo, erro, esperado) => {
+    expect(classificarMotivoRecomposicao(erro)).toBe(esperado)
+  })
+
+  it("fase da chamada decide erros sem fonte tipada", () => {
+    expect(
+      classificarMotivoRecomposicao(new Error("console fora do ar"), CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE),
+    ).toBe(CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE)
+    expect(
+      classificarMotivoRecomposicao(new Error("select faliu"), CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA),
+    ).toBe(CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA)
+    // config vence a fase quando a mensagem denuncia env ausente
+    expect(
+      classificarMotivoRecomposicao(
+        new Error("Variável de ambiente ausente: MYSQL_HOST — ajuste."),
+        CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA,
+      ),
+    ).toBe(CODIGOS_ERRO_RECOMPOSICAO.CONFIG)
+  })
+
+  it("as cinco causas canônicas produzem motivos TODOS distintos", () => {
+    const motivos = casos.map(([, erro]) => classificarMotivoRecomposicao(erro))
+    expect(new Set(motivos).size).toBe(5)
+    expect(new Set(motivos)).toEqual(
+      new Set([
+        CODIGOS_ERRO_RECOMPOSICAO.CONFIG,
+        CODIGOS_ERRO_RECOMPOSICAO.TRANSPORTE,
+        CODIGOS_ERRO_RECOMPOSICAO.AGENTE_INEXISTENTE,
+        CODIGOS_ERRO_RECOMPOSICAO.CONTRATO_LOCAL,
+        CODIGOS_ERRO_RECOMPOSICAO.PERSISTENCIA,
+      ]),
+    )
   })
 })
 

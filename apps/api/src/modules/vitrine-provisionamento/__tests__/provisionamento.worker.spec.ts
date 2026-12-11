@@ -444,7 +444,11 @@ interface FakesWorker {
   db: WorkerDbFake
   worker: VitrineProvisionamentoWorker
   criarAgente: ReturnType<typeof vi.fn<(entrada: unknown) => Promise<{ agentId: string; criado: boolean; workspace: string }>>>
-  escreverArquivosContexto: ReturnType<typeof vi.fn<(entrada: { agentId: string; arquivos: Array<{ nome: string; conteudo: string }> }) => Promise<unknown>>>
+  escreverArquivosContexto: ReturnType<typeof vi.fn<(entrada: {
+    agentId: string
+    arquivos: Array<{ nome: string; conteudo: string }>
+    recriacao?: { nome: string; subcaminho: string; emoji?: string; aoRecriar?: (novoAgentId: string) => Promise<void> }
+  }) => Promise<unknown>>>
   gerarPersonalidade: ReturnType<typeof vi.fn<(entrada: GerarPersonalidadeEntrada) => Promise<PersonalidadeResponseV1>>>
   processarIngest: ReturnType<typeof vi.fn<(pedidoId: number) => Promise<void>>>
   enviarAlerta: ReturnType<typeof vi.fn<(texto: string) => Promise<void>>>
@@ -538,7 +542,11 @@ function montarWorker(opts: {
 } = {}): FakesWorker {
   const db = new WorkerDbFake()
   let agora = 1_700_000_000_000
-  const escrever = vi.fn<(entrada: { agentId: string; arquivos: Array<{ nome: string; conteudo: string }> }) => Promise<unknown>>(
+  const escrever = vi.fn<(entrada: {
+    agentId: string
+    arquivos: Array<{ nome: string; conteudo: string }>
+    recriacao?: { nome: string; subcaminho: string; emoji?: string; aoRecriar?: (novoAgentId: string) => Promise<void> }
+  }) => Promise<unknown>>(
     async (entrada) => {
       if (opts.verificarPersistenciaNaEscrita !== false) {
         // PROVA DA EXIGÊNCIA: antes de qualquer escrita de arquivos o
@@ -725,6 +733,31 @@ describe("VitrineProvisionamentoWorker — fluxo pago → entregue", () => {
     expect(arquivos.get("USER.md")).toContain("(21) 98816-1553")
     expect(arquivos.get("MEMORY.md")).toContain("PROCEDIMENTO PADRÃO DA BARBEARIA")
     expect(arquivos.get("AGENTS.md")).toContain("EXCLUSIVAMENTE Barbearia Navalha")
+  })
+
+  // task-p16-1271 (subtarefa 2): o worker entrega o contexto de auto-cura.
+  it("entrega passa recriacao (nome/subcaminho canônicos) e aoRecriar grava SOMENTE a coluna com update guardado", async () => {
+    const f = montarWorker()
+    f.db.seedPedido({ id: 10, status: "pago", nomeNegocio: "Barbearia Navalha" })
+    f.db.seedPlano(3, "Essencial")
+    // Simula o serviço auto-curado: console recriou com id novo → callback.
+    f.escreverArquivosContexto.mockImplementation(async (entrada) => {
+      await entrada.recriacao?.aoRecriar?.("ag-renovado")
+      return { ok: true, agentId: "ag-renovado", files: [], workspace: "/x" }
+    })
+
+    await f.worker.processarPedido(10)
+
+    const escrita = f.escreverArquivosContexto.mock.calls[0]![0]
+    expect(escrita.recriacao).toMatchObject({
+      nome: "vitrine-pedido-10",
+      subcaminho: "vitrine-ia/pedido-10",
+    })
+    expect(typeof escrita.recriacao?.aoRecriar).toBe("function")
+    // Persistência guardada: só openclaw_agente_id mudou (WHERE pedido + id velho).
+    expect(f.db.agente(10)!.openclaw_agente_id).toBe("ag-renovado")
+    expect(f.db.agente(10)!.nome).toBe("vitrine-pedido-10")
+    expect(f.db.pedido(10).status).toBe("entregue")
   })
 })
 

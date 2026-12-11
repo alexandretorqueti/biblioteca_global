@@ -399,7 +399,28 @@ export class VitrineProvisionamentoWorker implements OnModuleInit, OnModuleDestr
         `Arquivo ${nomeArquivo} do agente do pedido ${pedidoId} truncado ao limite do console (${String(1_000_000)} caracteres)`,
       )
     }
-    await this.consoleBridge.escreverArquivosContexto({ agentId, arquivos })
+    await this.consoleBridge.escreverArquivosContexto({
+      agentId,
+      arquivos,
+      // Auto-cura (subtarefa 2/1271): agente sumiu do console → recria pelo
+      // nome canônico (idempotente) e re-tenta o PUT uma vez; id novo vai
+      // para a coluna com update guardado (só ela, só se ainda está velha).
+      recriacao: {
+        nome,
+        subcaminho: subcaminhoDoPedido(pedidoId),
+        aoRecriar: async (novoAgentId) => {
+          await db
+            .update(agentesProvisionados)
+            .set({ openclawAgenteId: novoAgentId })
+            .where(
+              and(
+                eq(agentesProvisionados.pedidoId, pedidoId),
+                eq(agentesProvisionados.openclawAgenteId, agentId),
+              ),
+            )
+        },
+      },
+    })
 
     // 5) Sucesso: agente ativo (com personalidade e entregas) e pedido entregue.
     const link = montarLinkAcesso(this.env.vitrineWebBaseUrl, agentId)

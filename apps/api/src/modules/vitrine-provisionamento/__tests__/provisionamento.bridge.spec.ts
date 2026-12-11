@@ -18,7 +18,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import type { ConfigService } from "@nestjs/config"
 import { EnvService } from "../../../config/env.service"
 import { HttpOpenClawConsoleTransporte } from "../provisionamento.bridge"
-import { OpenClawConsoleError } from "../provisionamento.tipos"
+import { OpenClawConsoleError, erroAgenteAusenteNoConsole } from "../provisionamento.tipos"
 
 function criarEnv(vars: Record<string, string | undefined> = VARS_BASE): EnvService {
   const config = { get: (key: string) => vars[key] } as unknown as ConfigService
@@ -219,6 +219,45 @@ describe("HttpOpenClawConsoleTransporte — classificação das falhas (sem swal
 
     expect(erro).toBeInstanceOf(OpenClawConsoleError)
     expect(erro).toMatchObject({ classe: "transitoria", motivo: "http", status: 500, codigo: "INTERNAL_ERROR" })
+  })
+
+  // task-p16-1271 (subtarefa 2): a mensagem do corpo do erro é preservada —
+  // é ela que permite ao serviço classificar «unknown agent id» e auto-curar.
+  it("unknown agent id: mensagem do corpo do erro viaja em mensagemConsole (código+status intactos)", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({
+        ok: false,
+        status: 500,
+        text: async () => '{"error":{"code":"INVALID_REQUEST","message":"unknown agent id"}}',
+      })
+    vi.stubGlobal("fetch", fetchMock)
+    const transporte = new HttpOpenClawConsoleTransporte(criarEnv())
+
+    const erro = await erroDe(transporte.escreverArquivosContexto("ag-sumido", [{ name: "SOUL.md", content: "x" }]))
+
+    expect(erro).toBeInstanceOf(OpenClawConsoleError)
+    expect(erro).toMatchObject({
+      motivo: "http",
+      status: 500,
+      codigo: "INVALID_REQUEST",
+      mensagemConsole: "unknown agent id",
+    })
+    expect(erroAgenteAusenteNoConsole(erro)).toBe(true)
+  })
+
+  it("corpo sem error.message não inventa mensagemConsole", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: false, status: 400, text: async () => '{"error":{"code":"VALIDATION_ERROR"}}' })
+    vi.stubGlobal("fetch", fetchMock)
+    const transporte = new HttpOpenClawConsoleTransporte(criarEnv())
+
+    const erro = await erroDe(transporte.escreverArquivosContexto("a1", [{ name: "SOUL.md", content: "x" }]))
+
+    expect(erro).toBeInstanceOf(OpenClawConsoleError)
+    expect((erro as OpenClawConsoleError).mensagemConsole).toBeUndefined()
+    expect(erroAgenteAusenteNoConsole(erro)).toBe(false)
   })
 
   it("falha de rede vira OpenClawConsoleError transitória (motivo rede, causa preservada)", async () => {
