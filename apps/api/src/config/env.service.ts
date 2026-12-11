@@ -599,6 +599,31 @@ export class EnvService {
     return value
   }
 
+  /**
+   * Vesting do crédito de cupom em dias (tarefa 1269/S3 — C5): lançamento em
+   * `cupons_creditos` libera com `liberado_em = data da venda + N`. Default 30;
+   * exige inteiro POSITIVO (1..3650) — diferente da carência de inadimplência,
+   * que aceita 0 legítimo. Valor vazio/inválido = erro NOMEANDO a env (nunca
+   * default silencioso), padrão VITRINE_UPLOAD_MAX_BYTES. Lido por chamada pelo
+   * VitrineCuponsCreditoService (RF-22: defaults vivem no compose/.env.example,
+   * não no TypeScript).
+   */
+  get vitrineCupomVestingDias(): number {
+    const bruto = this.config.get<string>("VITRINE_CUPOM_VESTING_DIAS")
+    if (bruto !== undefined && bruto.trim() === "") {
+      throw new Error(
+        "VITRINE_CUPOM_VESTING_DIAS definido vazio — informe um inteiro entre 1 e 3650 dias (vazio não é default)",
+      )
+    }
+    const dias = Number(bruto ?? "30")
+    if (!Number.isInteger(dias) || dias <= 0 || dias > 3650) {
+      throw new Error(
+        "VITRINE_CUPOM_VESTING_DIAS deve ser um inteiro entre 1 e 3650 dias",
+      )
+    }
+    return dias
+  }
+
   // ── Marketing Global — agendador de publicação (macro #11, posição 7/14) ──
   // Default literal aqui pela MESMA razão de `vitrineProvisionamentoIntervaloMs`:
   // o `AgendadorPublicacaoService` lê o intervalo NO BOOT (onModuleInit →

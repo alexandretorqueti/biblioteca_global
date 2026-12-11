@@ -98,6 +98,7 @@ import {
   type CupomRegistro,
   type ResultadoPlanoCupom,
 } from "./vitrine-cupons.service"
+import { VitrineCuponsCreditoService } from "./vitrine-cupons-credito.service"
 import {
   VITRINE_MAX_ARQUIVOS_POR_PEDIDO,
   validarBaseUrlCheckoutVitrine,
@@ -283,6 +284,14 @@ export class VitrinePedidosService {
     @Optional()
     @Inject(VitrineCuponsService)
     private readonly cupons?: VitrineCuponsService,
+    // Créditos do dono do cupom (tarefa 1269/S3 — C5) — @Optional mantém
+    // válidas as construções posicionais em 3..9 args dos specs anteriores;
+    // em runtime o provider vem do próprio VitrinePublicaModule. Uso aqui:
+    // geração na primeira transição paga (webhook e parcela-zero) e
+    // cancelamento por estorno/chargeback reconfirmados no PSP.
+    @Optional()
+    @Inject(VitrineCuponsCreditoService)
+    private readonly cuponsCredito?: VitrineCuponsCreditoService,
   ) {}
 
   // ==========================================================================
@@ -1273,9 +1282,16 @@ export class VitrinePedidosService {
     //    APENAS como payment.created e considera a notação consumida no 200
     //    (painel Developers, app 1215931185322475: 3 entregas `created`, zero
     //    `updated`). A transição continua condicionada ao getPayment approved;
-    //    qualquer outro evento (subscription.*, refund, payment.refused,
-    //    fraude, type/ação ausentes) é 200 sem efeito e SEM getPayment.
+    //    qualquer outro evento (subscription.*, payment.refused, fraude,
+    //    type/ação ausentes) é 200 sem efeito e SEM getPayment.
     const tipo = this.webhookType(payload)
+    // Estorno/chargeback (tarefa 1269/S3 — C5): eventos que eram ignorados
+    // cancelam os créditos do pedido. Mesma doutrina da transição paga: o
+    // status alegado no evento não é fonte de verdade — só getPayment
+    // reconfirma — e a resposta é sempre 200 (redelivery não duplica efeito).
+    if (tipo === "payment.refunded" || tipo === "payment.charged_back") {
+      return this.tratarEventoEstorno(dataId, payload, tipo)
+    }
     if (
       tipo !== "payment.approved" &&
       tipo !== "payment.updated" &&
@@ -1367,6 +1383,27 @@ export class VitrinePedidosService {
             `Gatilho do provisionamento do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
           ),
         )
+      // Crédito ao dono do cupom (tarefa 1269/S3 — C5): lançamentos em
+      // `cupons_creditos` SOMENTE na primeira transição — o UPDATE condicional
+      // acima é o guard de «1× por venda» (redelivery cai em duplicate e
+      // jamais re-dispara aqui); ainda assim a geração é idempotente por
+      // (pedido, tipo, mês). Awaited: o ledger é local (sem PSP) e falha de
+      // crédito jamais vira 500 ao PSP — o erro é logado para recuperação
+      // humana (a transição paga já está registrada e seus efeitos seguem).
+      if (this.cuponsCredito) {
+        const dataVenda = this.parseDataIso(
+          payment.dateApproved ?? payment.dateCreated,
+        )
+        try {
+          await this.cuponsCredito.gerarCreditosPrimeiraVenda(
+            dataVenda ? { pedidoId, dataVenda } : { pedidoId },
+          )
+        } catch (erro) {
+          this.logger.error(
+            `Créditos do cupom do pedido ${pedidoId} falharam ao gerar (sem efeito na transição): ${erro instanceof Error ? erro.message : "erro"}`,
+          )
+        }
+      }
       return { received: true }
     }
     // 5b) Renovação de assinatura (tarefa 1268/S4): payment RECONFIRMADO
@@ -1386,6 +1423,50 @@ export class VitrinePedidosService {
       return { received: true }
     }
     return { received: true, duplicate: true }
+  }
+
+  /**
+   * Estorno/chargeback reconfirmado no PSP (tarefa 1269/S3 — C5): cancela os
+   * lançamentos de crédito do pedido via UPDATE condicional (redelivery afeta
+   * 0 linhas; resgates pagos NÃO são revertidos automaticamente — decisão).
+   * Sem vínculo `external_reference` reconhecido ou sem service de créditos
+   * (specs posicionais) o evento é 200 sem efeito. 401/403 no getPayment
+   * alertam a Global e encerram o loop inútil como na transição paga; demais
+   * erros de gateway propagam 500 para provocar redelivery.
+   */
+  private async tratarEventoEstorno(
+    dataId: string,
+    payload: Record<string, unknown>,
+    tipo: string,
+  ): Promise<{ received: true }> {
+    let payment: BillingPayment
+    try {
+      payment = await this.gateway.getPayment(dataId)
+    } catch (erro) {
+      if (erro instanceof MercadoPagoApiError && (erro.status === 401 || erro.status === 403)) {
+        await this.alertarWebhookSemReconfirmacao(dataId, payload, erro.status)
+        return { received: true }
+      }
+      throw erro
+    }
+    if (payment.status !== "refunded" && payment.status !== "charged_back") {
+      return { received: true }
+    }
+    const reference =
+      payment.externalReference ?? this.externalReferenceDoPayload(payload)
+    const pedidoId = this.pedidoIdDaExternalReference(reference)
+    if (pedidoId === null || !this.cuponsCredito) {
+      return { received: true }
+    }
+    const motivo = `${tipo === "payment.charged_back" ? "Chargeback" : "Estorno"} confirmado no PSP (payment ${payment.id || dataId})`
+    const { cancelados } = await this.cuponsCredito.estornarCreditosPedido({
+      pedidoId,
+      motivo,
+    })
+    this.logger.log(
+      `Pedido ${pedidoId}: ${cancelados} crédito(s) de cupom cancelado(s) por ${tipo} (redelivery não duplica)`,
+    )
+    return { received: true }
   }
 
   /**
@@ -1594,6 +1675,22 @@ export class VitrinePedidosService {
           `Gatilho do provisionamento do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
         ),
       )
+    // Crédito ao dono no caminho parcela-zero (tarefa 1269/S3 — C5): mesmo
+    // guard de transição única — o UPDATE condicional acima afetou 1 linha e
+    // corrida duplicada lança 409 antes daqui. A receita efetiva aqui é ZERO
+    // por definição (o cupom cobriu a parcela), então o ledger nasce vazio —
+    // «cupom 100% ⇒ crédito 0» é regra testada; a chamada explícita registra
+    // a origem e mantém os dois caminhos de primeira transição simétricos.
+    // Falha de crédito jamais bloqueia a compra paga por cupom.
+    if (this.cuponsCredito) {
+      try {
+        await this.cuponsCredito.gerarCreditosPrimeiraVenda({ pedidoId })
+      } catch (erro) {
+        this.logger.error(
+          `Créditos do cupom do pedido ${pedidoId} falharam no checkout parcela-zero (sem efeito na venda): ${erro instanceof Error ? erro.message : "erro"}`,
+        )
+      }
+    }
     return this.respostaCheckoutCupomPago()
   }
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Motor de cupons no checkout público (tarefa 1269/S2 — C3/C4/R6).
  *

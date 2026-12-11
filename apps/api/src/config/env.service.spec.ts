@@ -35,6 +35,10 @@ function novoEnvService(vars: Record<string, string> = {}): EnvService {
   return new EnvService(config)
 }
 
+/** Lê um arquivo do repositório a partir da raiz (cwd do vitest). */
+const ler = (arquivo: string): string =>
+  readFileSync(resolve(process.cwd(), arquivo), "utf8")
+
 describe("EnvService — default de forjadorAgentId", () => {
   it("devolve o agente com hífens quando FORJADOR_AGENT_ID está ausente do ambiente", () => {
     expect(novoEnvService().forjadorAgentId).toBe(AGENTE_CORRETO)
@@ -46,9 +50,6 @@ describe("EnvService — default de forjadorAgentId", () => {
 })
 
 describe("Guard anti-typo — fontes de config e literal do código", () => {
-  const ler = (arquivo: string): string =>
-    readFileSync(resolve(process.cwd(), arquivo), "utf8")
-
   it.each([
     "docker-compose.yml",
     "infra/docker/compose.biblioteca.yaml",
@@ -76,5 +77,44 @@ describe("Guard anti-typo — fontes de config e literal do código", () => {
   it(".env.example traz o agente correto no valor de VITRINE_PERSONALIDADE_AGENT_ID", () => {
     const linha = ler(".env.example").match(/^VITRINE_PERSONALIDADE_AGENT_ID=(.*)$/m)
     expect(linha?.[1]).toBe(AGENTE_CORRETO)
+  })
+})
+
+// ============================================================================
+// Vesting do crédito de cupom (tarefa task-p16-1269/S3 — C5)
+// ============================================================================
+
+describe("EnvService.vitrineCupomVestingDias (VITRINE_CUPOM_VESTING_DIAS)", () => {
+  it("ausente → default 30 dias", () => {
+    expect(novoEnvService().vitrineCupomVestingDias).toBe(30)
+  })
+
+  it("valor válido → inteiro informado (RF-22: env vencendo o default)", () => {
+    expect(novoEnvService({ VITRINE_CUPOM_VESTING_DIAS: "45" }).vitrineCupomVestingDias).toBe(45)
+  })
+
+  it("definida vazia → lança erro NOMEANDO a variável (vazio não é default)", () => {
+    expect(() => novoEnvService({ VITRINE_CUPOM_VESTING_DIAS: "" }).vitrineCupomVestingDias).toThrow(
+      /VITRINE_CUPOM_VESTING_DIAS/,
+    )
+  })
+
+  it.each(["0", "-5", "3.5", "abc", "3651"])("valor inválido '%s' → lança erro nomeando a variável", (bruto) => {
+    expect(() => novoEnvService({ VITRINE_CUPOM_VESTING_DIAS: bruto }).vitrineCupomVestingDias).toThrow(
+      /VITRINE_CUPOM_VESTING_DIAS/,
+    )
+  })
+
+  it("paridade de repasse: os 2 composes + .env.example trazem VITRINE_CUPOM_VESTING_DIAS com default 30", () => {
+    const conteudo = ler("docker-compose.yml").match(
+      /^\s*VITRINE_CUPOM_VESTING_DIAS:\s*\$\{VITRINE_CUPOM_VESTING_DIAS:-([^}]*)\}/m,
+    )
+    expect(conteudo?.[1]).toBe("30")
+    const infra = ler("infra/docker/compose.biblioteca.yaml").match(
+      /^\s*VITRINE_CUPOM_VESTING_DIAS:\s*\$\{VITRINE_CUPOM_VESTING_DIAS:-([^}]*)\}/m,
+    )
+    expect(infra?.[1]).toBe("30")
+    const exemplo = ler(".env.example").match(/^VITRINE_CUPOM_VESTING_DIAS=(.*)$/m)
+    expect(exemplo?.[1]).toBe("30")
   })
 })
