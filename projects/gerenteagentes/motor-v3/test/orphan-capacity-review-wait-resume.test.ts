@@ -190,8 +190,9 @@ describe('waiter de revisão é reavaliado contra o domínio que conta leases re
     const alertUpdate = findCall(poolCalls, 'SET capacity_wait_alert_at = NOW()')
     expect(alertUpdate).toBeDefined()
     // WHERE estendido cobre o motivo da revisão SEM perder os motivos
-    // existentes (padrão maybeAlertProlongedLimitWait).
-    expect(alertUpdate!.sql).toContain("IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait')")
+    // existentes (padrão maybeAlertProlongedLimitWait). 'deploy_swap' entrou na
+    // lista com o gate de janela de swap (task-p2-1272/2121).
+    expect(alertUpdate!.sql).toContain("IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap')")
     expect(alertUpdate!.params).toContain(500)
     alertFired = true
 

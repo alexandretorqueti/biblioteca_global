@@ -1,4 +1,5 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
+import { DEPLOY_SWAP_LEASE_KEY } from './BatchIntegrationWindow.js'
 
 export interface DeployDrainDecision {
   active: boolean
@@ -52,6 +53,106 @@ export async function evaluateDeployDrain(
     thresholdMinutes,
     oldestPendingAgeMinutes,
     oldestRequestId: oldest ? Number(oldest.id) : null,
+  }
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * task-p2-1272 / subtarefa 5 — dreno com fila de integração no CLAIM.
+ *
+ * Com a flag `motor.deploy.drain.integrationQueue` ativa (mesma flag da
+ * migration 0126; ausente/ilegível = legado fail-safe), o claim de NOVAS
+ * subtarefas deixa de ser segurado pelo dreno histórico
+ * (`evaluateDeployDrain`) e passa a ser segurado APENAS enquanto o lease de
+ * swap da subtarefa 4 (`global:deploy-swap`, holder `deploy-batch:*`,
+ * `motor_queue_leadership`) está vivo — a única janela em que o restart
+ * blue-green corta workers e o snapshot promove. Fora dela, claims seguem
+ * normalmente mesmo com `deploy_requests` pendentes (regressão direta do
+ * cenário 600/601: tarefas pequenas presas atrás de execuções-monstro em
+ * modelos locais).
+ *
+ * A espera usa motivo dedicado `'deploy_swap'` (mesma coluna varchar(40)
+ * `task_runtime_facts.capacity_wait_reason_code` da migration 0091 — nenhum
+ * DDL novo; o enum TS físico é espelhado em todas as uniões do contrato).
+ * A retomada é level-triggered no `OrphanCapacityQueueReconciler`
+ * (swap-off → reemite wake deduplicado), nunca exclusivamente edge-triggered.
+ * ────────────────────────────────────────────────────────────────────────── */
+
+/** Motivo de espera de capacidade dedicado à janela de swap (subtarefa 5). */
+export const DEPLOY_SWAP_WAIT_REASON = 'deploy_swap'
+
+/**
+ * Chave da flag lida no claim (mesma string de `DRAIN_INTEGRATION_QUEUE_FLAG`
+ * em IntegrateOnVerify.ts — fonte única do contrato fixada por teste em
+ * test/claim-swap-window-1272.test.ts; duplicar a string aqui evita puxar o
+ * módulo de git para o domínio de configuração do claim).
+ */
+export const DRAIN_INTEGRATION_QUEUE_CONFIG_KEY = 'motor.deploy.drain.integrationQueue'
+
+/** Parsing tolerante do `valor` de motor_configuracoes (boolean/number/string). */
+export function parseIntegrationQueueFlag(raw: unknown): boolean {
+  if (raw == null) return false
+  if (typeof raw === 'boolean') return raw
+  if (typeof raw === 'number') return raw !== 0
+  const text = String(raw).trim().toLowerCase()
+  return text === 'true' || text === '1'
+}
+
+/**
+ * Flag da fila de integração lida das linhas de configuração já bloqueadas
+ * pelo claim (`chave` + `valor_texto` do `JSON_UNQUOTE(valor)`). Sem linha =
+ * desligada (legado). Zero queries novas: o claim estende o IN-list e o
+ * `SELECT` que já executa sob `FOR UPDATE`.
+ */
+export function integrationQueueFlagFromConfigRows(
+  rows: ReadonlyArray<{ chave: string; valor_texto?: unknown }>,
+): boolean {
+  const row = rows.find(candidate => candidate.chave === DRAIN_INTEGRATION_QUEUE_CONFIG_KEY)
+  return parseIntegrationQueueFlag(row?.valor_texto)
+}
+
+/**
+ * Flag da fila de integração (`motor.deploy.drain.integrationQueue`).
+ * Leitura aceita os formatos do driver (boolean/number/string). Qualquer
+ * erro = `false` (legado, mesmo contrato do resolver da subtarefa 1).
+ */
+export async function isDrainIntegrationQueueEnabled(
+  database: Pool | PoolConnection,
+): Promise<boolean> {
+  try {
+    const [rows] = await database.query<Array<RowDataPacket & { valor: unknown }>>(
+      `SELECT valor FROM motor_configuracoes
+        WHERE chave = '${DRAIN_INTEGRATION_QUEUE_CONFIG_KEY}'
+        LIMIT 1`,
+    )
+    return parseIntegrationQueueFlag(rows[0]?.valor)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * `true` quando o lease de swap da subtarefa 4 está VIVO nas mãos de um batch
+ * (`global:deploy-swap`, holder `deploy-batch:*`). Erro de leitura → `false`
+ * (falha segura na direção do fluxo novo: o claim segue e, se o promote
+ * estiver ativo, o sweeper/reconciler cobre o corte — nunca deploy pela
+ * metade depende do caminho do batch, não do claim).
+ */
+export async function isDeploySwapWindowActive(
+  database: Pool | PoolConnection,
+): Promise<boolean> {
+  try {
+    const [rows] = await database.query<Array<RowDataPacket & { active: number | string }>>(
+      `SELECT EXISTS(
+         SELECT 1 FROM motor_queue_leadership
+          WHERE leadership_key = ?
+            AND holder_id LIKE 'deploy-batch:%'
+            AND lease_expires_at > NOW(3)
+       ) AS active`,
+      [DEPLOY_SWAP_LEASE_KEY],
+    )
+    return Number(rows[0]?.active ?? 0) !== 0
+  } catch {
+    return false
   }
 }
 
