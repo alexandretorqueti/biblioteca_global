@@ -350,6 +350,10 @@ export class DeployRepository {
    * pump adia essas tarefas justamente para liberar o deploy; contá-las como
    * bloqueio criava espera circular — o deploy aguardava a tarefa drenar e a
    * tarefa aguardava o deploy sair (deadlock request 437 × tarefa 1107).
+   * O motivo irmão 'deploy_swap' (task-p2-1272/2121 — claim segurado só na
+   * janela de swap do modo fila) recebe o MESMO tratamento: tarefa presa pelo
+   * próprio gate jamais pode bloquear o deploy que o encerraria (inclusive em
+   * rollback de flag, quando waiters 'deploy_swap' coexistem com o legado).
    * Quando o deploy é claimado, o pedido sai de 'pending', o dreno desativa e
    * o OrphanCapacityQueueReconciler retoma a tarefa (resumeDeployDrainWaits).
    * Tarefas BLOQUEADAS (bloqueios.resolved_at IS NULL sem missão de monitor
@@ -409,12 +413,12 @@ export class DeployRepository {
         (SELECT COUNT(*) FROM motor_execution_wait_queue q
            LEFT JOIN task_runtime_facts fw ON fw.tarefa_id = q.tarefa_id
           WHERE q.status='waiting'
-            AND COALESCE(fw.capacity_wait_reason_code, '') <> 'deploy_drain') AS fila_execucao,
+            AND COALESCE(fw.capacity_wait_reason_code, '') NOT IN ('deploy_drain', 'deploy_swap')) AS fila_execucao,
         (SELECT COUNT(*) FROM subtarefas s
            JOIN tarefas t ON t.id = s.tarefa_id
            LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id
           WHERE s.status='pending' AND t.paused_at IS NULL AND f.terminal_status IS NULL
-            AND COALESCE(f.capacity_wait_reason_code, '') <> 'deploy_drain'
+            AND COALESCE(f.capacity_wait_reason_code, '') NOT IN ('deploy_drain', 'deploy_swap')
             AND NOT EXISTS (
               SELECT 1 FROM bloqueios b
                WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL
