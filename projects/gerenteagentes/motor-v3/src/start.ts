@@ -623,6 +623,9 @@ async function start() {
       developmentRepository,
       operationLogger,
       deployRepository,
+      // task-p2-1272/2122: DEPLOY_DRAIN_MODE no chat quando o claim DEV é
+      // segurado pelo portão de swap/dreno (motivo canônico, melhor-esforço).
+      taskEvents,
     )
     const environmentPreparer = new WorkspaceEnvironmentPreparer()
     const developmentConsole = new WorkerConsoleAdapter(consoleApi, {

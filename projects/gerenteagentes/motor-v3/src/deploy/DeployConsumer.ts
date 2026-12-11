@@ -27,6 +27,7 @@ import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
+import { DEPLOY_DRAIN_MODE_EVENT } from './DeployDiagnostics.js'
 import {
   BATCH_WINDOW_ALERT_DAMPING_MS,
   BATCH_WINDOW_LEASE_RETRY_MS,
@@ -569,6 +570,21 @@ export class DeployConsumer {
     // ficar ocioso: dispatches pendentes cujo skip "motor ocupado" confirmou a
     // mensagem precisam de nova chance (o claim é atômico e o skip é idempotente).
     await this.repository.enqueuePendingDispatches()
+    // task-p2-1272/2122: hold produzido na MESMA transação do gate (subtarefa 1,
+    // `continueAfterPreDeployGate`) não passa pelo `recordHeldIntegration` — o
+    // espelho canônico `TASK_INTEGRATION_HELD` é gravado aqui, pós-commit, para
+    // a retenção ter rastro legível no chat da tarefa. Melhor-esforço: leitura
+    // indisponível = silêncio (jamais derruba o gate).
+    if (result.accepted && typeof this.repository.findHeldIntegrationForTask === 'function') {
+      const heldGate = await this.repository.findHeldIntegrationForTask(message.taskId).catch(() => null)
+      if (heldGate) {
+        await this.recordEvent(message.taskId, 'TASK_INTEGRATION_HELD', {
+          commit: heldGate.integracaoCommit,
+          reason: 'integration_lock_held_by_batch_pre_deploy_gate',
+          ...(heldGate.motivo ? { note: heldGate.motivo } : {}),
+        })
+      }
+    }
     const jobId = Number(message.payload.jobId)
     if (!Number.isInteger(jobId) || jobId <= 0) return
     const batch = await this.repository.findPendingBatchByGateJob(jobId)
@@ -885,6 +901,13 @@ export class DeployConsumer {
         })))
         if (batch.workspacePath) await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
         await this.repository.requeueForDeployRetry(message, reason).catch(() => undefined)
+        // task-p2-1272/2122: o chat da tarefa registra o motivo do adiamento
+        // (nome canônico DEPLOY_DRAIN_MODE; irmão de TASK_INTEGRATION_HELD).
+        await this.recordEvent(message.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+          mode: 'swap-window', action: 'batch_deferred', reasonCode: reason,
+          leaseKey: key, batchId: batch.batchId,
+          note: 'lease de integração/swap ocupado por outro lote; requests voltam a pending com retry/backoff',
+        })
         await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
           batchId: batch.batchId, reasonCode: reason, result: { key, note: 'janela crítica: lease de integração/swap ocupado; lote adiado com retry/backoff' },
         }).catch(() => undefined)
@@ -1162,6 +1185,14 @@ export class DeployConsumer {
           await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
         }
         await this.repository.requeueForDeployRetry(message, 'pipeline_not_drained')
+        // task-p2-1272/2122: motivo legível no chat da tarefa — o modo informa
+        // qual portão produziu o defer (fila de integração: só gates de monitor;
+        // legado: drenagem completa do pipeline).
+        await this.recordEvent(message.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+          mode: (await this.integrationQueueActive()) ? 'integration-queue' : 'legacy-drain',
+          action: 'batch_deferred', reasonCode: 'pipeline_not_drained',
+          batchId: batch.batchId, blockers: drainBlockers,
+        })
         await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
           batchId: batch.batchId, reasonCode: 'pipeline_not_drained', result: { blockers: drainBlockers },
         })
@@ -1599,6 +1630,13 @@ export class DeployConsumer {
           await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
         }
         await this.repository.requeueForDeployRetry(message, 'block_promote_stale_base')
+        // task-p2-1272/2122: defer por base avançada dentro da janela crítica —
+        // registrado no chat com o modo vigente (o promote é o próprio swap).
+        await this.recordEvent(message.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+          mode: 'swap-window', action: 'batch_deferred', reasonCode: 'block_promote_stale_base',
+          batchId: batch.batchId, baseBranch: batch.baseBranch,
+          note: `origin/${batch.baseBranch} avançou desde o compose; lote adiado sem tocar o remote`,
+        })
         console.log(JSON.stringify({
           event: 'block_promote_stale_base', batchId: batch.batchId, baseBranch: batch.baseBranch,
           mergeCommit, expectedFirstParent: firstParent, remoteBase,

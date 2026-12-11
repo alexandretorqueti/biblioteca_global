@@ -1333,6 +1333,35 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   /**
+   * task-p2-1272/2122 (observabilidade): item `held` ainda pendente da tarefa,
+   * usado pelo consumer para espelhar no chat a retenção produzida na MESMA
+   * transação do gate pre_deploy (`continueAfterPreDeployGate`), que não tem
+   * acesso ao sink de eventos. Sem linha/erro de leitura = `null` — diagnóstico
+   * jamais derruba o fluxo do gate.
+   */
+  async findHeldIntegrationForTask(
+    taskId: string,
+  ): Promise<{ integracaoCommit: string; motivo: string | null } | null> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { integracao_commit: string | null; motivo: string | null }>>(
+        `SELECT hi.integracao_commit, hi.motivo
+           FROM motor_held_integrations hi
+           JOIN tarefas t ON t.id = hi.tarefa_id
+          WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+            AND hi.status = 'held'
+          ORDER BY hi.created_at DESC
+          LIMIT 1`,
+        [taskId, taskId],
+      )
+      const commit = String(rows[0]?.integracao_commit ?? '').trim()
+      if (!commit) return null
+      return { integracaoCommit: commit, motivo: rows[0]?.motivo != null ? String(rows[0].motivo) : null }
+    } catch {
+      return null
+    }
+  }
+
+  /**
    * GF5: executa `fn` sob o lease de integração `key` (mesmo contrato do loop
    * da GF4 — extraído para `features/integration-lease.ts`). A chave é composta
    * pelo chamador (`resolvePromotionTarget` → `project:<slug>:integration:<feat>`).
