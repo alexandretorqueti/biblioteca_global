@@ -977,6 +977,30 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     }
   }
 
+  /**
+   * task-p2-1272/2122 — motivo persistido da última retenção de claim
+   * (`task_runtime_facts.capacity_wait_reason_code`). Lido pelo TaskCoordinator
+   * logo após o commit de um `capacity_waiting` para o espelho canônico no
+   * chat (`DEPLOY_DRAIN_MODE`). Sem linha/sem motivo/erro de leitura = `null`
+   * (nunca derruba o fluxo de claim).
+   */
+  async getCapacityWaitReason(taskId: string): Promise<string | null> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { reason: string | null }>>(
+        `SELECT f.capacity_wait_reason_code AS reason
+           FROM tarefas t
+           JOIN task_runtime_facts f ON f.tarefa_id = t.id
+          WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+          LIMIT 1`,
+        [taskId, taskId],
+      )
+      const reason = rows[0]?.reason
+      return typeof reason === 'string' && reason.trim() ? reason.trim() : null
+    } catch {
+      return null
+    }
+  }
+
   private async recordCapacityWait(
     connection: PoolConnection, taskId: number, phase: 'analysis' | 'development',
     reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'setup_not_verified' | 'deploy_drain' | 'deploy_swap' | 'priority_hold',
