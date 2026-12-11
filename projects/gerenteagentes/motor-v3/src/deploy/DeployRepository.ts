@@ -352,9 +352,43 @@ export class DeployRepository {
    * continua bloqueando o dreno (via blocos_abertos + monitor_ativo).
    * Reversível sem deploy: motor.deploy.require_pipeline_drained=false em
    * motor_configuracoes volta ao comportamento antigo (só in-flight).
+   *
+   * DRENO COM FILA DE INTEGRAÇÃO (task-p2-1272/2119) — flag
+   * `motor.deploy.drain.integrationQueue` ATIVA (modo `snapshot`): os dois
+   * contadores de trabalho acionável (fila_execucao, dev_pendente) DEIXAM de
+   * bloquear o lote. Motivo: o dreno protegia duas coisas distintas que hoje
+   * estão desacopladas — (a) a serialização da integração na base, garantida
+   * pela fila de integrações held (subtarefa 1: verified durante a janela do
+   * batch vira `held` na MESMA transação do gate; subtarefa 2: reconciler
+   * reaplica na primeira janela livre, já sobre a base nova, journal
+   * single-writer preservado) e (b) a virada blue-green, cujo corte de workers
+   * vivos é recuperado pelos reconcilers existentes (ActiveExecutionSweeper,
+   * AnalysisSessionRecoveryReconciler, resumes level-triggered) sem perda de
+   * entrega. Manter trabalho acionável no dreno significaria esperar
+   * tarefas-monstro em modelos locais (horas) por um motivo que não existe
+   * mais: o batch compõe a partir do snapshot ATUAL da base (conteúdo verified
+   * já integrado ou enfileirado), não do pipeline vazio.
+   *
+   * BLOQUEIOS QUE PERMANECEM MESMO COM A FLAG LIGADA (e por quê):
+   * - `blocos_pendentes_correcao`: bloqueio em aberto COM monitor trabalhando é
+   *   uma correção em voo sobre a mesma base/estado do batch; deployar nesse
+   *   intervalo publicaria metade de uma correção (o veredito do monitor pode
+   *   reverificar/reeintegrar commits que o snapshot ainda não contém). A
+   *   serialização com a correção ativa é barata (missões duram minutos) e é a
+   *   única garantia de que o snapshot promovido é coerente com o veredito.
+   * - `missoes_monitor_ativas`: missão de monitor ativa escreve bloqueios,
+   *   re-rota subtarefas e pode disparar integrações exatamente durante a
+   *   janela crítica do batch; o monitor é o single-writer do estado de
+   *   falha/correção da casa — nunca se deploya competindo com ele.
+   * Flag ausente/desligada/erro de leitura → predicado legado idêntico (todos
+   * os quatro contadores), fail-safe por construção.
    */
-  async pipelineDrainBlockers(): Promise<string[]> {
+  async pipelineDrainBlockers(integrationQueue?: boolean): Promise<string[]> {
     if (!await this.pipelineDrainRequired()) return []
+    // Quem conta e quem usa compartilham a MESMA decisão da flag (padrão
+    // 2026-12-07): deployClearance resolve uma vez e passa o valor; chamadores
+    // diretos (re-checagem sob o lock no consumer) resolvem aqui.
+    const queueMode = integrationQueue ?? await this.isIntegrationQueueEnabled()
     const [rows] = await this.pool.query<Array<RowDataPacket & {
       fila_execucao: number | string; dev_pendente: number | string
       blocos_abertos: number | string; monitor_ativo: number | string
@@ -382,8 +416,10 @@ export class DeployRepository {
         (SELECT COUNT(*) FROM motor_active_executions WHERE phase='monitor') AS monitor_ativo`)
     const row = rows[0]
     const blockers: string[] = []
-    if (Number(row?.fila_execucao ?? 0) > 0) blockers.push('tarefas_aguardando_execucao')
-    if (Number(row?.dev_pendente ?? 0) > 0) blockers.push('subtarefas_pendentes_desenvolvimento')
+    if (!queueMode) {
+      if (Number(row?.fila_execucao ?? 0) > 0) blockers.push('tarefas_aguardando_execucao')
+      if (Number(row?.dev_pendente ?? 0) > 0) blockers.push('subtarefas_pendentes_desenvolvimento')
+    }
     if (Number(row?.blocos_abertos ?? 0) > 0) blockers.push('blocos_pendentes_correcao')
     if (Number(row?.monitor_ativo ?? 0) > 0) blockers.push('missoes_monitor_ativas')
     return blockers
@@ -393,11 +429,20 @@ export class DeployRepository {
    * Liberação de deploy: execuções em voo + drenagem do pipeline. Usado no
    * claimBatch (portão estrito, enquanto o pump ainda decide trabalho); o
    * subconjunto de drenagem é re-verificado sob o lock no startPreparedBatch.
+   *
+   * Dreno com fila de integração (task-p2-1272/2119): com a flag
+   * `motor.deploy.drain.integrationQueue` ativa, execuções DEV em voo
+   * (`execucoes_ativas`/isMotorIdle) NÃO contam — o lote é composto pelo
+   * snapshot atual da base (conteúdo verified já integrado; verifieds da
+   * janela viram `held` na transação do gate e o reconciler os aplica sobre a
+   * base nova). Os gates de monitor permanecem, documentados em
+   * `pipelineDrainBlockers`. Flag desligada = predicado legado idêntico.
    */
   async deployClearance(): Promise<{ clear: boolean; blockers: string[] }> {
     const blockers: string[] = []
-    if (!await this.isMotorIdle()) blockers.push('execucoes_ativas')
-    blockers.push(...await this.pipelineDrainBlockers())
+    const queueMode = await this.isIntegrationQueueEnabled()
+    if (!queueMode && !await this.isMotorIdle()) blockers.push('execucoes_ativas')
+    blockers.push(...await this.pipelineDrainBlockers(queueMode))
     return { clear: blockers.length === 0, blockers }
   }
 
@@ -509,6 +554,9 @@ export class DeployRepository {
   /**
    * Aguarda todas as execuções ativas terminarem (análises, subtarefas, test gates).
    * Poll isMotorIdle() em intervalos de 5s até timeout.
+   * Caminho LEGADO do startPreparedBatch: com a fila de integrações held ativa
+   * (task-p2-1272/2119) esta espera é pulada — execuções DEV em voo não
+   * aguardam o snapshot (ver DeployConsumer.startPreparedBatch, passo 2).
    * Retorna {completed: boolean, forced: boolean}:
    * - completed=true: motor ficou ocioso antes do timeout
    * - completed=false, forced=true: timeout expirou, deploy deve prosseguir forçadamente
@@ -1381,11 +1429,16 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     const baseBranch = String(source.payload.baseBranch ?? '')
     const expectedCommit = String(source.payload.expectedCommit ?? '')
     if (!repoPath || !baseBranch || !expectedCommit) throw new Error('Comando de lote de deploy incompleto')
-    // Portão estrito (Alexandre 2026-11-20): só claima com pipeline drenado —
+    // Portão estrito (Alexandre 2026-11-20; snapshot mode task-p2-1272/2119):
+    // com a fila de integrações held desligada, só claima com pipeline drenado —
     // sem execuções em voo, sem tarefas aguardando análise/desenvolvimento e
-    // sem correções do monitor pendentes/ativas. Skip aqui é benigno: os
-    // pedidos seguem 'pending' e os ciclos enqueuePendingDispatches (boot,
-    // TASK_EXECUTION_COMPLETED, reconciliador) re-disparam depois.
+    // sem correções do monitor pendentes/ativas. Com a flag LIGADA, o claim
+    // dispensa execuções DEV em voo e trabalho acionável (o batch usa o
+    // snapshot atual da base; verifieds da janela viram held, workers cortados
+    // pelo restart retomam pelos reconcilers), mantendo só os gates de monitor.
+    // Skip aqui é benigno: os pedidos seguem 'pending' e os ciclos
+    // enqueuePendingDispatches (boot, TASK_EXECUTION_COMPLETED, reconciliador)
+    // re-disparam depois.
     const clearance = await this.deployClearance()
     if (!clearance.clear) {
       console.warn(`[DeployRepository] Dispatch adiado — pipeline não drenado: ${clearance.blockers.join(', ')}`)
