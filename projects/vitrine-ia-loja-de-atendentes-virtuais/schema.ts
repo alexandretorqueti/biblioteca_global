@@ -280,8 +280,14 @@ export const pedidos = mysqlTable(
  * admite múltiplos NULL.
  *
  * `asset_comprovante_id` é vínculo FRACO com o módulo de assets da
- * plataforma (tabela em database `core` — sem FK física cross-database,
- * mesmo padrão de `planoProdutoSlug`/`usuarioId`).
+ * plataforma — no padrão do próprio módulo (macro #11), a tabela `assets`
+ * vive no database físico deste projeto (sem FK física, mesmo padrão de
+ * `planoProdutoSlug`/`usuarioId`); o binário do comprovante mora no módulo
+ * de storage sob a chave canônica `asset/<id>/<arquivo>`.
+ *
+ * `lancado_por` registra a identidade de quem executou um lançamento manual
+ * (trilha de auditoria R7 — preenchida apenas pelo endpoint admin; webhook
+ * e reconciler nunca escrevem nesta coluna).
  *
  * Todas as colunas de conteúdo são de fluxo: gravação apenas nos caminhos
  * dedicados (webhook/reconciler/endpoint admin auditável); o painel lê.
@@ -310,11 +316,13 @@ export const pagamentosPedido = mysqlTable(
     dataPagamento: timestamp("data_pagamento").notNull().defaultNow(),
     /** Justificativa do lançamento manual / observação auditável (R7). */
     motivo: varchar("motivo", { length: 255 }),
-    /** Comprovante anexado ao lançamento manual (assets do core). */
+    /** Comprovante anexado ao lançamento manual (assets deste projeto). */
     assetComprovanteId: bigint("asset_comprovante_id", {
       mode: "number",
       unsigned: true,
     }),
+    /** Auditoria R7: quem lançou (endpoint admin); NULL em webhook/reconciler. */
+    lancadoPor: varchar("lancado_por", { length: 120 }),
     criadoEm: timestamp("criado_em").notNull().defaultNow(),
   },
   (tabela) => [
@@ -324,6 +332,55 @@ export const pagamentosPedido = mysqlTable(
       tabela.instalamento,
     ),
   ],
+)
+
+/**
+ * Acervo de assets deste projeto (tarefa 1268/S8 — R7): superfície local do
+ * módulo de assets da plataforma (macro #11), aqui usada para os COMPROVANTES
+ * de lançamento manual — `pagamentos_pedido.asset_comprovante_id` aponta para
+ * esta tabela. Espelha o modelo canônico (`marketingglobal`) sem as FKs de
+ * campanha/job/peça (inexistentes neste projeto):
+ *
+ * - `url` guarda a CHAVE CANÔNICA do storage (`asset/<id>/<arquivo>`) e é
+ *   escrita apenas pelo fluxo de upload admin — ingravável pelo painel
+ *   (campos de fluxo no escopo CRUD), como `caminho_armazenamento` de
+ *   `documentos`;
+ * - `hash` (SHA-256 do binário) NÃO recebe UNIQUE aqui: o mesmo comprovante
+ *   pode legitimamente anexar dois lançamentos distintos (diferente do
+ *   acervo editorial de marketingglobal, onde dedup é recurso);
+ * - `origem` mantém o enum canônico do módulo — neste projeto só 'upload'.
+ */
+export const assets = mysqlTable(
+  "assets",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    tipo: mysqlEnum("tipo", [
+      "imagem",
+      "video",
+      "audio",
+      "roteiro",
+      "slide_html",
+      "outro",
+    ]),
+    /** Chave canônica do storage (fluxo de upload); vazia até a gravação. */
+    url: text("url").notNull(),
+    /** SHA-256 (hex) do binário — auditoria (sem UNIQUE, ver doc acima). */
+    hash: varchar("hash", { length: 64 }),
+    tags: json("tags"),
+    origem: mysqlEnum("origem", ["job", "upload"]),
+    /** Descrição humana (ex.: "comprovante lançamento manual pedido 123"). */
+    tema: text("tema"),
+    /** MIME informado no upload (preview do admin). */
+    mimeType: varchar("mime_type", { length: 120 }),
+    /** Nome do arquivo como enviado pelo admin (auditoria R7). */
+    nomeOriginal: varchar("nome_original", { length: 255 }),
+    /** Bytes gravados no storage (auditáveis sem ler o objeto). */
+    byteSize: int("byte_size"),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+  },
+  (tabela) => [index("assets_origem_idx").on(tabela.origem)],
 )
 
 /**
@@ -757,8 +814,30 @@ export const annotations: FormAnnotationsPorTabela = {
     asset_comprovante_id: {
       label: "Comprovante (asset)",
       disabled: true,
-      helperText: "Anexo do lançamento manual (módulo de assets da plataforma)",
+      helperText: "Anexo do lançamento manual (tabela `assets` deste projeto)",
     },
+    lancado_por: {
+      label: "Lançado por",
+      disabled: true,
+      helperText: "Auditoria R7: identidade do admin no lançamento manual; vazio em webhook/reconciler",
+    },
+    criado_em: { label: "Criado em", disabled: true },
+  },
+  assets: {
+    tipo: { label: "Tipo", disabled: true },
+    url: {
+      label: "Chave no storage",
+      disabled: true,
+      fullWidth: true,
+      helperText: "Gravada pelo fluxo de upload (asset/<id>/<arquivo>); nunca editável pelo painel",
+    },
+    hash: { label: "SHA-256", disabled: true },
+    tags: { label: "Tags", disabled: true },
+    origem: { label: "Origem", disabled: true },
+    tema: { label: "Tema", fullWidth: true },
+    mime_type: { label: "Tipo MIME", disabled: true },
+    nome_original: { label: "Nome original", disabled: true, fullWidth: true },
+    byte_size: { label: "Tamanho (bytes)", disabled: true },
     criado_em: { label: "Criado em", disabled: true },
   },
   documentos: {

@@ -29,7 +29,10 @@
  *       meses_pagos, inadimplente_desde, assinatura_cancelada_em
  *     · pagamentos_pedido: todas as colunas de conteúdo (linhas nascem dos
  *       caminhos dedicados — webhook/reconciler/lançamento manual
- *       auditável; o painel só lê)
+ *       auditável; o painel só lê; `lancado_por` idem, R7)
+ *     · assets: url/hash/origem/mime_type/nome_original/byte_size (escrita
+ *       exclusiva do fluxo de upload admin; painel edita tema/tags e lê —
+ *       R7)
  *     · documentos: caminho_armazenamento, texto_extraido
  *     · agentes_provisionados: openclaw_agente_id, status, personalidade,
  *       link_acesso, script_embed, tentativas, ultimo_erro
@@ -131,6 +134,22 @@ export const CAMPOS_DE_FLUXO_POR_TABELA: Readonly<Record<string, readonly string
     "data_pagamento",
     "motivo",
     "asset_comprovante_id",
+    // Trilha de auditoria do lançamento manual (R7): escrita exclusiva do
+    // endpoint admin — o painel nunca forja "quem lançou".
+    "lancado_por",
+  ],
+  [getTableName(schemaVitrine.assets)]: [
+    // Asset do módulo (comprovantes R7): chave de storage, hash, MIME, nome
+    // original e tamanho nascem APENAS do fluxo de upload admin autenticado
+    // (POST /vitrine/assinaturas/comprovantes) — o painel edita só os
+    // metadados humanos (tema/tags) e lê o resto, como
+    // `documentos.caminho_armazenamento`.
+    "url",
+    "hash",
+    "origem",
+    "mime_type",
+    "nome_original",
+    "byte_size",
   ],
   [getTableName(schemaVitrine.documentos)]: [
     "caminho_armazenamento",

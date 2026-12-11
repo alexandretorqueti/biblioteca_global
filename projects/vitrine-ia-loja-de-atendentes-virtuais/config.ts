@@ -111,6 +111,17 @@ const configBase: GeradorSistemaConfig = {
           screen: { kind: "custom", componentId: "vitrine-planos-produto-admin" },
         },
         {
+          // Tela de assinaturas (tarefa 1268/S8 — R7): lista + lançamento
+          // manual de PIX avulso com comprovante (assets). Admin estrito —
+          // a rota da API exige Roles('admin') e o menu espelha a guarda.
+          id: "assinaturas",
+          label: "Assinaturas",
+          path: "assinaturas",
+          icon: "subscriptions",
+          roleFilter: ["admin"],
+          screen: { kind: "custom", componentId: "vitrine-assinaturas-admin" },
+        },
+        {
           id: "itens_faq",
           label: "FAQ",
           path: "itens_faq",

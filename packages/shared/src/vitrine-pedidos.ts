@@ -306,3 +306,153 @@ export const vitrineAssinaturaCancelarRespostaSchema = z
 export type VitrineAssinaturaCancelarResposta = z.infer<
   typeof vitrineAssinaturaCancelarRespostaSchema
 >
+
+/**
+ * ── Tela admin de assinaturas (tarefa 1268/S8 — R7) ──────────────────────
+ * Contratos da superfície `/api/vitrine/assinaturas*` (JWT + ProjectScope +
+ * Roles('admin')): lista paginada, lançamento manual de pagamento (PIX
+ * avulso) e comprovante anexado via módulo de assets.
+ *
+ * Regras de forma: strict em entrada E saída (nada interno vaza — o
+ * `token_acompanhamento` e os ids do PSP jamais aparecem na lista; preço é
+ * EXIBIDO do core, nunca regravado aqui). Datas saem em ISO string.
+ */
+
+/** Linha da lista admin de assinaturas (pedido com assinatura/lançamentos). */
+export const vitrineAssinaturaAdminItemSchema = z
+  .object({
+    pedidoId: z.number().int().positive(),
+    nomeNegocio: z.string(),
+    nomeContato: z.string(),
+    email: z.string(),
+    /** Ciclo escolhido na compra (mensal|anual) — define a recorrência. */
+    ciclo: vitrinePedidoCicloSchema,
+    /** Status do pedido (provisionamento) — nunca derivado da assinatura. */
+    statusPedido: vitrinePedidoStatusSchema,
+    /** Nome do plano da vitrine (join `planos` do projeto). */
+    planoNome: z.string(),
+    /** Slug do plano interno (core) para o preço exibido; null sem vínculo. */
+    planoProdutoSlug: z.string().nullable(),
+    /** Estado da assinatura (null = checkout criado, 1º ciclo não aprovado). */
+    statusAssinatura: vitrineAssinaturaStatusSchema.nullable(),
+    /** ISO da próxima cobrança prevista (null enquanto desconhecida). */
+    proximaCobranca: z.string().nullable(),
+    /** Ciclos aprovados lançados no razão (R2/R3). */
+    mesesPagos: z.number().int().nonnegative(),
+    /** true quando 'inadimplente' OU 'ativa' com cobrança vencida (R7). */
+    atrasada: z.boolean(),
+    /**
+     * Valor do ciclo em centavos lido do core PARA EXIBIÇÃO (pricing-ssot —
+     * join só leitura; null quando o plano não tem vínculo/preço).
+     */
+    valorCicloCentavos: z.number().int().nonnegative().nullable(),
+    /** Devido agora em centavos (0 quando não atrasada; exibição). */
+    valorDevidoCentavos: z.number().int().nonnegative(),
+  })
+  .strict()
+export type VitrineAssinaturaAdminItem = z.infer<
+  typeof vitrineAssinaturaAdminItemSchema
+>
+
+/** Resposta da lista paginada de assinaturas do admin. */
+export const vitrineAssinaturaAdminListaSchema = z
+  .object({
+    itens: z.array(vitrineAssinaturaAdminItemSchema),
+    /** Total de assinaturas que passam pelo filtro (antes da paginação). */
+    total: z.number().int().nonnegative(),
+    page: z.number().int().positive(),
+    pageSize: z.number().int().positive(),
+  })
+  .strict()
+export type VitrineAssinaturaAdminLista = z.infer<
+  typeof vitrineAssinaturaAdminListaSchema
+>
+
+/**
+ * Entrada do lançamento manual (PIX avulso recebido, R7). `instalamento`
+ * é OPCIONAL — sem ele o service usa o ciclo em aberto (máximo lançado + 1);
+ * quando enviado, precisa casar com ele (trava do razão). `referenciaMes`
+ * (YYYY-MM) é a competência; ausente, cai no mês da `dataPagamento`.
+ * `assetComprovanteId` vem da rota de upload de comprovante (assets).
+ */
+export const vitrineLancamentoManualInputSchema = z
+  .object({
+    pedidoId: z.number().int().positive(),
+    instalamento: z.number().int().positive().optional(),
+    referenciaMes: z
+      .string()
+      .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "referenciaMes deve ser YYYY-MM")
+      .optional(),
+    valorCentavos: z.number().int().positive(),
+    /** ISO datetime da data do PIX; ausente = agora. */
+    dataPagamento: z.string().datetime().optional(),
+    /** Justificativa auditável (coluna `motivo`) — obrigatória no manual. */
+    motivo: z.string().trim().min(3).max(255),
+    assetComprovanteId: z.number().int().positive().optional(),
+  })
+  .strict()
+export type VitrineLancamentoManualInput = z.infer<
+  typeof vitrineLancamentoManualInputSchema
+>
+
+/** Resposta do lançamento manual (estado efetivo após a escrita). */
+export const vitrineLancamentoManualRespostaSchema = z
+  .object({
+    pagamentoId: z.number().int().positive(),
+    pedidoId: z.number().int().positive(),
+    /** Ciclo efetivamente lançado no razão. */
+    instalamento: z.number().int().positive(),
+    /** Competência gravada (ISO date UTC). */
+    referenciaMes: z.string(),
+    valorCentavos: z.number().int().positive(),
+    /** Estado da assinatura APÓS o lançamento ('cancelada' jamais figura aqui). */
+    statusAssinatura: vitrineAssinaturaStatusSchema,
+    /**
+     * true quando o lançamento partiu de 'inadimplente' e a reativação do
+     * console foi ACIONADA (fire-and-forget — o ciclo S6 re-tenta se o
+     * console falhar; nenhuma chamada ao PSP é feita no caminho manual).
+     */
+    reativacaoAcionada: z.boolean(),
+    /** Asset anexado, quando informado e válido. */
+    assetComprovanteId: z.number().int().positive().nullable(),
+    mensagem: z.string().min(1).max(600),
+  })
+  .strict()
+export type VitrineLancamentoManualResposta = z.infer<
+  typeof vitrineLancamentoManualRespostaSchema
+>
+
+/**
+ * Comprovante anexado a um lançamento manual — metadados do asset criado
+ * pela rota `POST /api/vitrine/assinaturas/comprovantes` (multipart). A
+ * `chave` é o endereço canônico no módulo de storage da plataforma
+ * (`asset/<id>/<arquivo>`); o binário nunca trafega por aqui.
+ */
+export const vitrineComprovanteAssetSchema = z
+  .object({
+    assetId: z.number().int().positive(),
+    tipo: z.enum(["imagem", "video", "audio", "roteiro", "slide_html", "outro"]),
+    mime: z.string(),
+    nomeOriginal: z.string(),
+    byteSize: z.number().int().nonnegative(),
+    chave: z.string(),
+  })
+  .strict()
+export type VitrineComprovanteAsset = z.infer<
+  typeof vitrineComprovanteAssetSchema
+>
+
+/**
+ * Leitura do comprovante pelo admin (preview): metadados + conteúdo em
+ * base64. A rota exige a trilogia admin; o conteúdo vem do storage da
+ * plataforma pela chave gravada no upload.
+ */
+export const vitrineComprovanteConteudoSchema = z
+  .object({
+    asset: vitrineComprovanteAssetSchema,
+    conteudoBase64: z.string(),
+  })
+  .strict()
+export type VitrineComprovanteConteudo = z.infer<
+  typeof vitrineComprovanteConteudoSchema
+>

@@ -383,6 +383,14 @@ export {
   vitrinePedidoAcompanhamentoSchema,
   vitrineCheckoutRespostaSchema,
   vitrineAssinaturaCancelarRespostaSchema,
+  vitrineAssinaturaStatusSchema,
+  // Tela admin de assinaturas (tarefa 1268/S8 — R7)
+  vitrineAssinaturaAdminItemSchema,
+  vitrineAssinaturaAdminListaSchema,
+  vitrineLancamentoManualInputSchema,
+  vitrineLancamentoManualRespostaSchema,
+  vitrineComprovanteAssetSchema,
+  vitrineComprovanteConteudoSchema,
 } from "./vitrine-pedidos"
 export type {
   VitrinePedidoCiclo,
@@ -394,6 +402,14 @@ export type {
   VitrinePedidoAcompanhamento,
   VitrineCheckoutResposta,
   VitrineAssinaturaCancelarResposta,
+  VitrineAssinaturaStatus,
+  // Tela admin de assinaturas (tarefa 1268/S8 — R7)
+  VitrineAssinaturaAdminItem,
+  VitrineAssinaturaAdminLista,
+  VitrineLancamentoManualInput,
+  VitrineLancamentoManualResposta,
+  VitrineComprovanteAsset,
+  VitrineComprovanteConteudo,
 } from "./vitrine-pedidos"
 
 // Vitrine cliente — contratos da tela «Treinamento» (tarefa "Ambiente

@@ -122,9 +122,11 @@ const VITRINE_EXTERNAL_REFERENCE_PREFIXO = "vitrine-pedido:"
 /**
  * Soma meses a uma data com clamp de fim de mês (31/01 + 1 mês → 28/02 ou
  * 29/02). Usado no fallback determinístico de `proxima_cobranca` quando o PSP
- * não informa a data da próxima cobrança (tarefa 1268/S4).
+ * não informa a data da próxima cobrança (tarefa 1268/S4). Exportado para o
+ * lançamento manual do admin (tarefa 1268/S8 — R7) usar a MESMA regra de
+ * ciclo do webhook/reconciler sem chamar o PSP.
  */
-function somarMeses(data: Date, meses: number): Date {
+export function somarMeses(data: Date, meses: number): Date {
   const resultado = new Date(data.getTime())
   const dia = resultado.getUTCDate()
   resultado.setUTCDate(1)

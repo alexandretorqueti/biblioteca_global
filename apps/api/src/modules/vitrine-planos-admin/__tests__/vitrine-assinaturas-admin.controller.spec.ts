@@ -7,7 +7,10 @@
  * pública. Verifica metadados (a ordem importa: Jwt popula `authClaims`;
  * ProjectScope popula `req.scope`; Roles lê `req.scope.projeto.perfil`) e o
  * comportamento do RolesGuard sobre eles, mais o roteamento POST
- * `/api/vitrine/assinaturas/:pedidoId/cancelar` delegado ao service.
+ * `/api/vitrine/assinaturas/:pedidoId/cancelar` delegado ao service. A S8
+ * (R7) estende a MESMA classe com lista, lançamento manual e comprovantes —
+ * os guards de classe cobrem todas as rotas novas (verificado abaixo rota a
+ * rota, com as estáticas registradas antes da parametrizada).
  */
 import { describe, expect, it, vi } from "vitest"
 import { ForbiddenException, RequestMethod, type ExecutionContext } from "@nestjs/common"
@@ -84,8 +87,92 @@ describe("VitrineAssinaturasAdminController — guards admin (R6)", () => {
     }))
     const controller = new VitrineAssinaturasAdminController({
       cancelarAssinaturaPorPedidoId: chamado,
+    } as never, {
+      listarAssinaturas: async () => ({}),
     } as never)
     await controller.cancelar("400")
     expect(chamado).toHaveBeenCalledWith("400")
+  })
+
+  // ── S8 (R7): superfície da tela de assinaturas ─────────────────────────
+
+  it("rotas novas declaram os caminhos corretos e as estáticas vêm ANTES da parametrizada", () => {
+    const listar = proto.listar!
+    const lancar = proto.lancar!
+    const enviar = proto.enviarComprovante!
+    const obter = proto.obterComprovante!
+    const cancelar = proto.cancelar!
+    expect([Reflect.getMetadata(METHOD_METADATA, listar), Reflect.getMetadata(PATH_METADATA, listar)]).toEqual([
+      RequestMethod.GET,
+      "/",
+    ])
+    expect([Reflect.getMetadata(METHOD_METADATA, lancar), Reflect.getMetadata(PATH_METADATA, lancar)]).toEqual([
+      RequestMethod.POST,
+      "lancar-pagamento",
+    ])
+    expect([Reflect.getMetadata(METHOD_METADATA, enviar), Reflect.getMetadata(PATH_METADATA, enviar)]).toEqual([
+      RequestMethod.POST,
+      "comprovantes",
+    ])
+    expect([Reflect.getMetadata(METHOD_METADATA, obter), Reflect.getMetadata(PATH_METADATA, obter)]).toEqual([
+      RequestMethod.GET,
+      "comprovantes/:assetId",
+    ])
+    // Ordem de registro (Express casa na ordem): estáticas antes de `:pedidoId/cancelar`.
+    const ordem = [listar, lancar, enviar, obter, cancelar].map(
+      (h) => Reflect.getMetadata(PATH_METADATA, h) as string,
+    )
+    expect(ordem.indexOf("lancar-pagamento")).toBeLessThan(ordem.indexOf(":pedidoId/cancelar"))
+    expect(ordem.indexOf("comprovantes")).toBeLessThan(ordem.indexOf(":pedidoId/cancelar"))
+  })
+
+  it("lancar usa o `sub` das claims (nunca o body) e repassa ao service", async () => {
+    const chamado = vi.fn(async () => ({}) as Record<string, unknown>)
+    const controller = new VitrineAssinaturasAdminController({} as never, {
+      lancarPagamentoManual: chamado,
+      listarAssinaturas: async () => ({}),
+    } as never)
+    await controller.lancar(
+      { authClaims: { sub: 42, projetoId: 8509, perfil: "admin" } } as never,
+      { pedidoId: 7 },
+    )
+    expect(chamado).toHaveBeenCalledWith({ pedidoId: 7 }, 42)
+    await controller.lancar({} as never, { pedidoId: 7 })
+    expect(chamado).toHaveBeenLastCalledWith({ pedidoId: 7 }, null)
+  })
+
+  it("listar repassa a query; upload extrai ator das claims; preview repassa assetId", async () => {
+    const Chamados: {
+      lista: unknown
+      comprovante: unknown
+      asset: unknown
+      ator: unknown
+    } = { lista: undefined, comprovante: undefined, asset: undefined, ator: undefined }
+    const controller = new VitrineAssinaturasAdminController({} as never, {
+      listarAssinaturas: async (q: unknown) => {
+        Chamados.lista = q
+        return { itens: [], total: 0, page: 1, pageSize: 20 }
+      },
+      criarComprovante: async (arquivo: unknown, ator: string) => {
+        Chamados.comprovante = arquivo
+        Chamados.ator = ator
+        return { assetId: 1, tipo: "imagem", mime: "image/png", nomeOriginal: "a", byteSize: 1, chave: "k" }
+      },
+      obterComprovante: async (id: string) => {
+        Chamados.asset = id
+        return { asset: {}, conteudoBase64: "" }
+      },
+    } as never)
+    await controller.listar({ somenteAtrasadas: "true" })
+    expect(Chamados.lista).toEqual({ somenteAtrasadas: "true" })
+    const arquivo = { buffer: Buffer.from("x"), originalname: "a.png", mimetype: "image/png", size: 1 }
+    await controller.enviarComprovante(
+      { authClaims: { sub: 9, projetoId: 1, perfil: "admin" } } as never,
+      [arquivo],
+    )
+    expect(Chamados.comprovante).toBe(arquivo)
+    expect(Chamados.ator).toBe("usuario:9")
+    await controller.obterComprovante("77")
+    expect(Chamados.asset).toBe("77")
   })
 })

@@ -65,6 +65,12 @@ export {
 } from "./vitrine-publica-client"
 export type { VitrinePedidoCriacaoInput } from "./vitrine-publica-client"
 export { PlanosProdutoAdminClient, createPlanosProdutoAdminClient } from "./planos-produto-admin-client"
+// Tela admin de assinaturas (tarefa 1268/S8 — R7)
+export {
+  VitrineAssinaturasAdminClient,
+  createVitrineAssinaturasAdminClient,
+  type ListarAssinaturasQuery,
+} from "./vitrine-assinaturas-admin-client"
 export {
   VitrineClienteTreinamentoClient,
   createVitrineClienteTreinamentoClient,

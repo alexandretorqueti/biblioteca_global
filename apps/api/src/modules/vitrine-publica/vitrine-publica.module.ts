@@ -64,6 +64,6 @@ import { VitrinePedidosService } from "./vitrine-pedidos.service"
   imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
   controllers: [VitrinePublicaController],
   providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService],
-  exports: [VitrinePublicaService, VitrinePedidosService],
+  exports: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasInadimplenciaService],
 })
 export class VitrinePublicaModule {}
