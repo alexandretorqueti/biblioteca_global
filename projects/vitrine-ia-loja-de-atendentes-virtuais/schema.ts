@@ -9,7 +9,9 @@
  *
  * Fonte de verdade das 10 entidades do ESPEC-CRUD + `alertas_falha`
  * (evidência operacional da subtarefa 2 da posição 10/11 do plano macro #10;
- * registro dinâmico da plataforma). Requisitos: REQ-D-001..009 e a
+ * registro dinâmico da plataforma) + `pagamentos_pedido`
+ * (cobranças da assinatura recorrente — tarefa "Vitrine IA — Pagamento
+ * recorrente", 2026-12). Requisitos: REQ-D-001..009 e a
  * camada de dados dos REQ-F citados no plano.
  *
  * Convenções aplicadas:
@@ -29,6 +31,7 @@ import type { FormAnnotationsPorTabela } from "@biblioteca-global/schema-tools"
 import {
   bigint,
   boolean,
+  date,
   datetime,
   index,
   int,
@@ -216,6 +219,42 @@ export const pedidos = mysqlTable(
      * painel (campo de fluxo no escopo CRUD).
      */
     usuarioId: bigint("usuario_id", { mode: "number", unsigned: true }),
+    /**
+     * Identificador da assinatura recorrente no provedor (preapproval do
+     * Mercado Pago) criada no checkout — write exclusivo do backend
+     * (tarefa "Vitrine IA — Pagamento recorrente", 2026-12). NULÁVEL:
+     * pedidos anteriores à recorrência (e checkouts avulsos) não têm
+     * assinatura.
+     */
+    assinaturaId: varchar("assinatura_id", { length: 120 }),
+    /**
+     * Estado da cobrança recorrente do pedido. NULÁVEL por design —
+     * `null` = pedido sem assinatura (legado/avulso): jamais um "ativa"
+     * fantasma em linhas anteriores à coluna. Transições só pelo backend
+     * (webhook/reconciler/rotas de assinatura), nunca pelo painel.
+     */
+    statusAssinatura: mysqlEnum("status_assinatura", [
+      "ativa",
+      "inadimplente",
+      "cancelada",
+      "expirada",
+    ]),
+    /** Próxima cobrança esperada da assinatura — write do backend. */
+    proximaCobranca: timestamp("proxima_cobranca"),
+    /**
+     * Ciclos aprovados na assinatura (contagem derivada de
+     * `pagamentos_pedido`, mantida pelo backend a cada webhook/reconciler).
+     * DEFAULT 0: legado não ganha contagem fantasma.
+     */
+    mesesPagos: int("meses_pagos").notNull().default(0),
+    /**
+     * Início da condição de inadimplência (cobrança do ciclo falhou) — a
+     * suspensão do atendente ocorre após o período de graça configurável
+     * por env (R5); regularização reativa limpa o marcador (backend).
+     */
+    inadimplenteDesde: timestamp("inadimplente_desde"),
+    /** Data do cancelamento da assinatura (cliente pelo token, ou painel). */
+    assinaturaCanceladaEm: timestamp("assinatura_cancelada_em"),
     criadoEm: timestamp("criado_em").notNull().defaultNow(),
     emAtualizacao: timestamp("em_atualizacao")
       .notNull()
@@ -226,6 +265,122 @@ export const pedidos = mysqlTable(
     unique("pedidos_token_acompanhamento_unico").on(tabela.tokenAcompanhamento),
     index("pedidos_usuario_id_idx").on(tabela.usuarioId),
   ],
+)
+
+/**
+ * Cobranças da assinatura do pedido (tarefa "Vitrine IA — Pagamento
+ * recorrente", 2026-12 — R2): uma linha por ciclo registrado — o webhook de
+ * renovação aprovado insere/confirma a linha do mês, o reconciler reconfirma
+ * ciclos quando o webhook se perde (R4) e o lançamento manual do admin
+ * registra mês pago fora do provedor (PIX avulso, R7).
+ *
+ * `payment_id_mp` é a CHAVE DE IDEMPOTÊNCIA (UNIQUE real no MySQL): webhook
+ * duplicado do mesmo payment nunca gera dois lançamentos (R2/R4). NULÁVEL —
+ * lançamento manual não tem payment do provedor, e o índice único do MySQL
+ * admite múltiplos NULL.
+ *
+ * `asset_comprovante_id` é vínculo FRACO com o módulo de assets da
+ * plataforma — no padrão do próprio módulo (macro #11), a tabela `assets`
+ * vive no database físico deste projeto (sem FK física, mesmo padrão de
+ * `planoProdutoSlug`/`usuarioId`); o binário do comprovante mora no módulo
+ * de storage sob a chave canônica `asset/<id>/<arquivo>`.
+ *
+ * `lancado_por` registra a identidade de quem executou um lançamento manual
+ * (trilha de auditoria R7 — preenchida apenas pelo endpoint admin; webhook
+ * e reconciler nunca escrevem nesta coluna).
+ *
+ * Todas as colunas de conteúdo são de fluxo: gravação apenas nos caminhos
+ * dedicados (webhook/reconciler/endpoint admin auditável); o painel lê.
+ */
+export const pagamentosPedido = mysqlTable(
+  "pagamentos_pedido",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    pedidoId: bigint("pedido_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => pedidos.id),
+    /** Número do ciclo na assinatura (1 = primeira cobrança). */
+    instalamento: int("instalamento").notNull(),
+    /** Mês de competência da cobrança (data; dia irrelevante p/ o fluxo). */
+    referenciaMes: date("referencia_mes").notNull(),
+    valorCentavos: int("valor_centavos").notNull(),
+    moeda: varchar("moeda", { length: 8 }).notNull().default("BRL"),
+    /** Identificador do payment no Mercado Pago — UNIQUE (idempotência). */
+    paymentIdMp: varchar("payment_id_mp", { length: 120 }),
+    origem: mysqlEnum("origem", ["webhook", "reconciler", "manual"]).notNull(),
+    status: mysqlEnum("status", ["aprovado", "recusado", "pendente"])
+      .notNull()
+      .default("aprovado"),
+    dataPagamento: timestamp("data_pagamento").notNull().defaultNow(),
+    /** Justificativa do lançamento manual / observação auditável (R7). */
+    motivo: varchar("motivo", { length: 255 }),
+    /** Comprovante anexado ao lançamento manual (assets deste projeto). */
+    assetComprovanteId: bigint("asset_comprovante_id", {
+      mode: "number",
+      unsigned: true,
+    }),
+    /** Auditoria R7: quem lançou (endpoint admin); NULL em webhook/reconciler. */
+    lancadoPor: varchar("lancado_por", { length: 120 }),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+  },
+  (tabela) => [
+    unique("pagamentos_pedido_payment_id_mp_unico").on(tabela.paymentIdMp),
+    index("pagamentos_pedido_pedido_instalamento_idx").on(
+      tabela.pedidoId,
+      tabela.instalamento,
+    ),
+  ],
+)
+
+/**
+ * Acervo de assets deste projeto (tarefa 1268/S8 — R7): superfície local do
+ * módulo de assets da plataforma (macro #11), aqui usada para os COMPROVANTES
+ * de lançamento manual — `pagamentos_pedido.asset_comprovante_id` aponta para
+ * esta tabela. Espelha o modelo canônico (`marketingglobal`) sem as FKs de
+ * campanha/job/peça (inexistentes neste projeto):
+ *
+ * - `url` guarda a CHAVE CANÔNICA do storage (`asset/<id>/<arquivo>`) e é
+ *   escrita apenas pelo fluxo de upload admin — ingravável pelo painel
+ *   (campos de fluxo no escopo CRUD), como `caminho_armazenamento` de
+ *   `documentos`;
+ * - `hash` (SHA-256 do binário) NÃO recebe UNIQUE aqui: o mesmo comprovante
+ *   pode legitimamente anexar dois lançamentos distintos (diferente do
+ *   acervo editorial de marketingglobal, onde dedup é recurso);
+ * - `origem` mantém o enum canônico do módulo — neste projeto só 'upload'.
+ */
+export const assets = mysqlTable(
+  "assets",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    tipo: mysqlEnum("tipo", [
+      "imagem",
+      "video",
+      "audio",
+      "roteiro",
+      "slide_html",
+      "outro",
+    ]),
+    /** Chave canônica do storage (fluxo de upload); vazia até a gravação. */
+    url: text("url").notNull(),
+    /** SHA-256 (hex) do binário — auditoria (sem UNIQUE, ver doc acima). */
+    hash: varchar("hash", { length: 64 }),
+    tags: json("tags"),
+    origem: mysqlEnum("origem", ["job", "upload"]),
+    /** Descrição humana (ex.: "comprovante lançamento manual pedido 123"). */
+    tema: text("tema"),
+    /** MIME informado no upload (preview do admin). */
+    mimeType: varchar("mime_type", { length: 120 }),
+    /** Nome do arquivo como enviado pelo admin (auditoria R7). */
+    nomeOriginal: varchar("nome_original", { length: 255 }),
+    /** Bytes gravados no storage (auditáveis sem ler o objeto). */
+    byteSize: int("byte_size"),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+  },
+  (tabela) => [index("assets_origem_idx").on(tabela.origem)],
 )
 
 /**
@@ -591,8 +746,99 @@ export const annotations: FormAnnotationsPorTabela = {
       helperText:
         "Vínculo com core.usuarios estabelecido pelo backend na primeira resolução do e-mail (tela cliente 'Meus Dados'); nunca editável pelo painel",
     },
+    assinatura_id: {
+      label: "ID da assinatura",
+      disabled: true,
+      helperText: "Preapproval do provedor criado no checkout recorrente; preenchido pelo fluxo",
+    },
+    status_assinatura: {
+      label: "Status da assinatura",
+      disabled: true,
+      helperText:
+        "Transições somente pelo backend (webhook/reconciler/cancelamento); vazio = pedido sem assinatura (legado/avulso)",
+    },
+    proxima_cobranca: {
+      label: "Próxima cobrança",
+      disabled: true,
+      helperText: "Atualizada pelo fluxo de recorrência a cada ciclo aprovado",
+    },
+    meses_pagos: {
+      label: "Meses pagos",
+      disabled: true,
+      helperText: "Contagem de ciclos aprovados, derivada de pagamentos_pedido",
+    },
+    inadimplente_desde: {
+      label: "Inadimplente desde",
+      disabled: true,
+      helperText: "Início da inadimplência; suspensão do atendente após o período de graça (backend)",
+    },
+    assinatura_cancelada_em: {
+      label: "Assinatura cancelada em",
+      disabled: true,
+      helperText: "Cancelada pelo cliente (token) ou pelo painel; renovações encerradas",
+    },
     criado_em: { label: "Criado em", disabled: true },
     em_atualizacao: { label: "Atualizado em", disabled: true },
+  },
+  pagamentos_pedido: {
+    pedido_id: {
+      label: "Pedido",
+      disabled: true,
+      helperText: "Vínculo criado pelo fluxo de pagamento/lançamento",
+    },
+    instalamento: {
+      label: "Instalamento",
+      disabled: true,
+      helperText: "Número do ciclo na assinatura (1 = primeira cobrança)",
+    },
+    referencia_mes: { label: "Mês de referência", disabled: true },
+    valor_centavos: { label: "Valor (centavos)", disabled: true },
+    moeda: { label: "Moeda", disabled: true },
+    payment_id_mp: {
+      label: "ID do pagamento (MP)",
+      disabled: true,
+      helperText: "Chave de idempotência do lançamento; vazia em lançamento manual",
+    },
+    origem: {
+      label: "Origem",
+      disabled: true,
+      helperText: "webhook (tempo real), reconciler (resgate) ou manual (admin)",
+    },
+    status: { label: "Status", disabled: true },
+    data_pagamento: { label: "Data do pagamento", disabled: true },
+    motivo: {
+      label: "Motivo",
+      disabled: true,
+      helperText: "Justificativa do lançamento manual (auditável)",
+    },
+    asset_comprovante_id: {
+      label: "Comprovante (asset)",
+      disabled: true,
+      helperText: "Anexo do lançamento manual (tabela `assets` deste projeto)",
+    },
+    lancado_por: {
+      label: "Lançado por",
+      disabled: true,
+      helperText: "Auditoria R7: identidade do admin no lançamento manual; vazio em webhook/reconciler",
+    },
+    criado_em: { label: "Criado em", disabled: true },
+  },
+  assets: {
+    tipo: { label: "Tipo", disabled: true },
+    url: {
+      label: "Chave no storage",
+      disabled: true,
+      fullWidth: true,
+      helperText: "Gravada pelo fluxo de upload (asset/<id>/<arquivo>); nunca editável pelo painel",
+    },
+    hash: { label: "SHA-256", disabled: true },
+    tags: { label: "Tags", disabled: true },
+    origem: { label: "Origem", disabled: true },
+    tema: { label: "Tema", fullWidth: true },
+    mime_type: { label: "Tipo MIME", disabled: true },
+    nome_original: { label: "Nome original", disabled: true, fullWidth: true },
+    byte_size: { label: "Tamanho (bytes)", disabled: true },
+    criado_em: { label: "Criado em", disabled: true },
   },
   documentos: {
     pedido_id: { label: "Pedido", required: true },

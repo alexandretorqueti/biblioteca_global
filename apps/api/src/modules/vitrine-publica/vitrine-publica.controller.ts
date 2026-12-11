@@ -7,7 +7,9 @@
  *   agente no chat (tarefa "Melhorias no chat do atendente virtual");
  * - `POST /vitrine/pedidos`  — criação pública do pedido (multipart: campo
  *   `dados` JSON + 0..N arquivos `arquivos` + campo `textoLivre`);
- * - `GET /vitrine/pedidos/:token` — acompanhamento do pedido pelo token.
+ * - `GET /vitrine/pedidos/:token` — acompanhamento do pedido pelo token;
+ * - `POST /vitrine/pedidos/:token/assinatura/cancelar` — cancelamento da
+ *   assinatura pelo cliente (tarefa 1268/S7 — R6; token é a credencial).
  *
  * Sem guard de auth (padrão `@Public()` do módulo vendas; o ThrottlerGuard
  * global já protege contra abuso). A resolução do banco é 100% server-side
@@ -46,6 +48,7 @@ import { FilesInterceptor } from "@nestjs/platform-express"
 import type { Request } from "express"
 import type {
   AgenteIdentidadePublica,
+  VitrineAssinaturaCancelarResposta,
   VitrineCheckoutResposta,
   VitrinePedidoAcompanhamento,
   VitrinePedidoCriacaoResposta,
@@ -128,6 +131,21 @@ export class VitrinePublicaController {
     @Param("token") token: string,
   ): Promise<VitrineCheckoutResposta> {
     return this.pedidosService.criarCheckout(token)
+  }
+
+  /**
+   * Cancelamento da assinatura pelo cliente (tarefa 1268/S7 — R6). Token é a
+   * credencial (mesma regra das rotas de token: sem JWT, throttler global;
+   * token inválido/inexistente → 404 uniforme). O service cancela o
+   * preapproval no PSP antes de gravar 'cancelada' — falha do gateway nunca
+   * deixa estado local divergente.
+   */
+  @Public()
+  @Post("pedidos/:token/assinatura/cancelar")
+  cancelarAssinatura(
+    @Param("token") token: string,
+  ): Promise<VitrineAssinaturaCancelarResposta> {
+    return this.pedidosService.cancelarAssinaturaPorToken(token)
   }
 
   /**

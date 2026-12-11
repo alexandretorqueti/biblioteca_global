@@ -27,6 +27,24 @@
  * worker resolve o banco por proxy lazy (padrão VITRINE_INGEST_DB), nunca
  * importa este módulo de volta.
  *
+ * Registra o VitrineAssinaturasReconciler (tarefa 1268/S5 — R4): job
+ * periódico no MESMO padrão de ciclo de vida do worker de provisionamento
+ * (OnModuleInit/OnModuleDestroy + setInterval unref). Reconcilia assinaturas
+ * da vitrine (resgate de webhooks de renovação via PSP) usando o
+ * PSP_BILLING_GATEWAY e o BILLING_ALERT_SENDER já exportados pelo
+ * BillingModule importado acima — nenhuma rota nova e nenhuma mudança no
+ * billing do motor.
+ *
+ * Registra o VitrineAssinaturasInadimplenciaService (tarefa 1268/S6 — R5):
+ * máquina de estado da inadimplência — ciclo periódico próprio (mesmo padrão
+ * OnModuleInit/OnModuleDestroy + setInterval unref do reconciler) que
+ * suspende/reativa o atendente no OpenClaw Console e é encadeado no fim da
+ * reconciliação S5 (injeção @Optional; trava/idempotência próprias — falha de
+ * um não derruba o outro). Injeta VitrineProvisionamentoService (exportado
+ * pelo VitrineProvisionamentoModule acima) para ler/escrever os arquivos de
+ * contexto; suspensão JAMAIS exclui agente (R5). Cancelamento (R6) e tela
+ * admin (R7) são de outras subtarefas — nenhuma rota nova aqui.
+ *
  * Registro: PRIMEIRO import do AppModule — rotas estáticas sob `vitrine/`
  * precisam ser descobertas antes de `:slug/:resource` do CrudModule
  * (lição verificada na subtarefa 1 da posição 2/11; manter).
@@ -35,6 +53,8 @@ import { Module } from "@nestjs/common"
 import { BillingModule } from "../billing/billing.module"
 import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento/vitrine-provisionamento.module"
+import { VitrineAssinaturasReconciler } from "./vitrine-assinaturas-reconciler"
+import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
 import { VitrinePedidosEmailModule } from "./vitrine-pedidos-email.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
 import { VitrinePublicaService } from "./vitrine-publica.service"
@@ -43,7 +63,7 @@ import { VitrinePedidosService } from "./vitrine-pedidos.service"
 @Module({
   imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
   controllers: [VitrinePublicaController],
-  providers: [VitrinePublicaService, VitrinePedidosService],
-  exports: [VitrinePublicaService, VitrinePedidosService],
+  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService],
+  exports: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasInadimplenciaService],
 })
 export class VitrinePublicaModule {}

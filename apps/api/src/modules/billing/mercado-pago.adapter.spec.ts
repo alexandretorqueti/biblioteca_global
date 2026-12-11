@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { createHmac } from "node:crypto"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { MercadoPagoAdapter } from "./mercado-pago.adapter"
+import { MercadoPagoAdapter, MercadoPagoApiError } from "./mercado-pago.adapter"
 import type { EnvService } from "../../config/env.service"
 
 const env = {
@@ -282,5 +282,220 @@ describe("MercadoPagoAdapter", () => {
 
     expect(customer).toEqual({ id: "cus-element" })
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  // ── Assinatura recorrente real (preapproval — tarefa 1268) ──────────────
+
+  const basePreapprovalInput = {
+    externalReference: "vitrine-pedido:42",
+    payerEmail: "comprador@example.com",
+    planName: "Atendente Virtual — Pro",
+    recurringAmountInCents: 4990,
+    cycle: "monthly" as const,
+    firstChargeAmountInCents: 14980,
+    checkoutSuccessUrl: "https://app.test/vitrine-ia/pedido/tok-1",
+    checkoutFailureUrl: "https://app.test/vitrine-ia/pedido/tok-1?erro=falha",
+    checkoutPendingUrl: "https://app.test/vitrine-ia/pedido/tok-1?estado=pendente",
+  }
+
+  it("cria preapproval mensal com payload exato: mensalidade recorrente, primeira cobrança isolada e back_urls", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-1", init_point: "https://mp.test/preapproval" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const checkout = await adapter.createPreapproval!(basePreapprovalInput)
+
+    expect(checkout).toEqual({ preapprovalId: "pre-1", checkoutUrl: "https://mp.test/preapproval" })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.mercadopago.test/preapproval")
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit
+    expect(init.method).toBe("POST")
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer access-token")
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>
+    expect(body).toEqual({
+      payer_email: "comprador@example.com",
+      reason: "Atendente Virtual — Pro",
+      external_reference: "vitrine-pedido:42",
+      back_url: "https://app.test/vitrine-ia/pedido/tok-1",
+      back_urls: {
+        success: "https://app.test/vitrine-ia/pedido/tok-1",
+        failure: "https://app.test/vitrine-ia/pedido/tok-1?erro=falha",
+        pending: "https://app.test/vitrine-ia/pedido/tok-1?estado=pendente",
+      },
+      auto_recurring: {
+        frequency: 1,
+        frequency_type: "months",
+        transaction_amount: 49.9,
+        currency_id: "BRL",
+      },
+      first_charge_amount: 149.8,
+    })
+    // Sem notificationUrl → chave ausente (payload do painel/fluxo legado intacto).
+    expect(body).not.toHaveProperty("notification_url")
+  })
+
+  it("pré-aprovação anual recorrre em frequência de 12 meses mantendo a soma mensal", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-2", init_point: "https://mp.test/preapproval" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    // Regra vigente: anual = 12 × mensalidade no recorrência; 1ª cobrança = setup + 1ª.
+    await adapter.createPreapproval!({
+      ...basePreapprovalInput,
+      cycle: "yearly",
+      recurringAmountInCents: 4990 * 12,
+      firstChargeAmountInCents: 10000 + 4990,
+      currency: "BRL",
+    })
+
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body)) as Record<string, unknown>
+    const autoRecurring = body.auto_recurring as Record<string, unknown>
+    expect(autoRecurring.frequency).toBe(12)
+    expect(autoRecurring.frequency_type).toBe("months")
+    expect(autoRecurring.transaction_amount).toBeCloseTo(4990 * 12 / 100, 2)
+    expect(body.first_charge_amount).toBeCloseTo(149.9, 2)
+  })
+
+  it("inclui notification_url no preapproval quando definida", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-3", init_point: "https://mp.test/pa" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createPreapproval!({
+      ...basePreapprovalInput,
+      notificationUrl: "https://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook",
+    })
+
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body)) as Record<string, unknown>
+    expect(body.notification_url).toBe("https://biblioteca-api.webconnect.com.br/api/vitrine/pagamentos/webhook")
+  })
+
+  it("aceita sandbox_init_point como checkout hospedado da pré-aprovação", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-4", sandbox_init_point: "https://sandbox.mp.test/pa" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const checkout = await adapter.createPreapproval!(basePreapprovalInput)
+    expect(checkout).toEqual({ preapprovalId: "pre-4", checkoutUrl: "https://sandbox.mp.test/pa" })
+  })
+
+  it("falha quando o preapproval não retorna id ou checkout hospedado", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-5" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.createPreapproval!(basePreapprovalInput))
+      .rejects.toThrow("Mercado Pago não retornou checkout de assinatura recorrente")
+  })
+
+  it("consulta estado do preapproval com próxima cobrança e codifica o id na rota", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: "pre-9", status: "authorized", next_payment_date: "2026-12-20T12:00:00.000-03:00",
+      }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const state = await adapter.getPreapprovalState!("pre/9")
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.mercadopago.test/preapproval/pre%2F9")
+    expect(state).toEqual({ id: "pre-9", status: "authorized", nextPaymentDate: "2026-12-20T12:00:00.000-03:00" })
+  })
+
+  it("omite nextPaymentDate quando o PSP não informa a data e mantém status textual", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-10", status: "pending" }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const state = await adapter.getPreapprovalState!("pre-10")
+    expect(state).toEqual({ id: "pre-10", status: "pending" })
+    expect(state).not.toHaveProperty("nextPaymentDate")
+  })
+
+  it("lança em estado de preapproval com shape inválido", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "authorized" }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.getPreapprovalState!("pre-x")).rejects.toThrow("Mercado Pago retornou assinatura recorrente inválida")
+  })
+
+  it("cancela preapproval enviando status cancelled no PUT", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-11", status: "cancelled" }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const state = await adapter.cancelSubscription!("pre-11")
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.mercadopago.test/preapproval/pre-11")
+    const init = fetchMock.mock.calls[0]?.[1] as RequestInit
+    expect(init.method).toBe("PUT")
+    expect(JSON.parse(String(init.body))).toEqual({ status: "cancelled" })
+    expect(state).toEqual({ id: "pre-11", status: "cancelled" })
+  })
+
+  it.each([
+    { status: 404, label: "inexistente" },
+    { status: 401, label: "não autorizada" },
+  ])("mapeia cancelamento com HTTP $status ($label) como MercadoPagoApiError tipado", async ({ status }) => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ message: "not found" }), { status }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const promise = adapter.cancelSubscription!("pre-404")
+    await expect(promise).rejects.toBeInstanceOf(MercadoPagoApiError)
+    await expect(promise).rejects.toMatchObject({ status, name: "MercadoPagoApiError" })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("lista pagamentos do preapproval para o reconciler (query preapproval_id, shape defensivo)", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        paging: { total: 3, limit: 30, offset: 0 },
+        results: [
+          { id: 111, status: "approved", external_reference: "vitrine-pedido:42", metadata: { preapproval_id: "pre-1" } },
+          { id: "112", status: "pending" },
+          { status: "approved" },
+          "lixo",
+          null,
+        ],
+      }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    const payments = await adapter.listPaymentsByPreapproval!("pre-1")
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.mercadopago.test/v1/payments?preapproval_id=pre-1")
+    // Entradas sem id/sem status são descartadas; numérico vira string; extras preservados.
+    expect(payments).toEqual([
+      { id: "111", status: "approved", externalReference: "vitrine-pedido:42", metadata: { preapproval_id: "pre-1" } },
+      { id: "112", status: "pending" },
+    ])
+  })
+
+  it("retorna lista vazia quando a busca de pagamentos vem sem results (sem lançar)", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ paging: { total: 0 } }), { status: 200 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.listPaymentsByPreapproval!("pre-empty")).resolves.toEqual([])
+  })
+
+  it("lança MercadoPagoApiError quando a busca de pagamentos falha no transporte (reconciler distingue indisponibilidade)", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ message: "down" }), { status: 503 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await expect(adapter.listPaymentsByPreapproval!("pre-1")).rejects.toBeInstanceOf(MercadoPagoApiError)
+  })
+
+  it("não envia dados sensíveis nem chama outro endpoint na criação do preapproval", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ id: "pre-12", init_point: "https://mp.test/pa" }), { status: 201 }))
+    const adapter = new MercadoPagoAdapter(env)
+
+    await adapter.createPreapproval!(basePreapprovalInput)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const sentBody = String((fetchMock.mock.calls[0]?.[1] as RequestInit).body)
+    expect(sentBody).not.toMatch(/number|cvv|security_code|expiration/i)
   })
 })

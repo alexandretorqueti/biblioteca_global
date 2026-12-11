@@ -194,15 +194,33 @@ describe("VitrineIaEscopo — registro e contexto", () => {
 })
 
 describe("VitrineIaEscopo — campos de fluxo nunca graváveis (prepararCorpo)", () => {
-  it("mapa cobre exatamente as 5 tabelas de fluxo do ESPEC-CRUD", () => {
+  it("mapa cobre exatamente as 7 tabelas de fluxo do ESPEC-CRUD", () => {
     expect(Object.keys(CAMPOS_DE_FLUXO_POR_TABELA).sort()).toEqual(
-      ["agentes_provisionados", "configuracoes_whatsapp", "documentos", "pedidos", "treinamentos_cliente"].sort(),
+      ["agentes_provisionados", "assets", "configuracoes_whatsapp", "documentos", "pagamentos_pedido", "pedidos", "treinamentos_cliente"].sort(),
     )
     expect(CAMPOS_DE_FLUXO_POR_TABELA.treinamentos_cliente).toEqual([
       "caminho_armazenamento", "status_sync",
     ])
     expect(CAMPOS_DE_FLUXO_POR_TABELA.pedidos).toEqual([
       "status", "pagamento_id", "link_agente", "script_embed", "usuario_id",
+      // Assinatura recorrente (tarefa "Vitrine IA — Pagamento recorrente"):
+      // o painel nunca move a máquina de estados da assinatura.
+      "assinatura_id", "status_assinatura", "proxima_cobranca", "meses_pagos",
+      "inadimplente_desde", "assinatura_cancelada_em",
+    ])
+    expect(CAMPOS_DE_FLUXO_POR_TABELA.pagamentos_pedido).toEqual([
+      // Tabela de lançamentos: inteiramente de fluxo (webhook/reconciler/
+      // lançamento manual auditável); o painel só lê. `lancado_por` idem —
+      // identidade da auditoria R7 nasce só do endpoint admin.
+      "pedido_id", "instalamento", "referencia_mes", "valor_centavos", "moeda",
+      "payment_id_mp", "origem", "status", "data_pagamento", "motivo",
+      "asset_comprovante_id", "lancado_por",
+    ])
+    expect(CAMPOS_DE_FLUXO_POR_TABELA.assets).toEqual([
+      // Asset do módulo (comprovantes R7): chave de storage, hash, MIME,
+      // nome, tamanho e origem nascem APENAS do fluxo de upload admin —
+      // o painel edita só tema/tags e lê o resto.
+      "url", "hash", "origem", "mime_type", "nome_original", "byte_size",
     ])
     expect(CAMPOS_DE_FLUXO_POR_TABELA.documentos).toEqual([
       "caminho_armazenamento", "texto_extraido",

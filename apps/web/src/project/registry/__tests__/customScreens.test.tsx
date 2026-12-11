@@ -107,6 +107,7 @@ describe("registry de telas custom", () => {
       "taqui-ocorrencia-devolucao",
       "taqui-notificacoes-morador",
       "vitrine-planos-produto-admin",
+      "vitrine-assinaturas-admin",
       "vitrine-cliente-meus-dados",
       "vitrine-cliente-treinamento",
       "vitrine-cliente-whatsapp",

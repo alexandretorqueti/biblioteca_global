@@ -103,4 +103,14 @@ export interface OpenClawConsoleTransporte {
   criarAgente(body: CriarAgenteRequest): Promise<unknown>
   /** PUT /api/agents/:agentId/files — body é `{ files }` (a rota injeta o agentId). */
   escreverArquivosContexto(agentId: string, files: ArquivosContexto): Promise<unknown>
+  /**
+   * GET /api/agents/:agentId/files — leitura dos arquivos de contexto COM
+   * conteúdo (tarefa 1268/S6 — R5). É a operação que torna a suspensão por
+   * inadimplência IDEMPOTENTE e REVERSÍVEL: o ciclo consulta o estado real
+   * do agente antes de escrever (nunco duplica suspensão/reativação) e o
+   * restore recompoõe os arquivos a partir das fontes do projeto.
+   * Nenhuma operação de exclusão (agente ou dados) existe nesta interface —
+   * por decisão de escopo (R5: suspender JAMAIS excluir).
+   */
+  lerArquivosContexto(agentId: string): Promise<unknown>
 }

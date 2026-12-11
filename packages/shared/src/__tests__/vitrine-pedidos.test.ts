@@ -14,6 +14,7 @@ import {
   VITRINE_TEXTO_LIVRE_MAX_CHARS,
   vitrineDocumentoTipoConteudoSchema,
   vitrinePedidoAcompanhamentoSchema,
+  vitrinePedidoCobrancaSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDadosSchema,
   vitrinePedidoTextoLivreSchema,
@@ -295,5 +296,118 @@ describe("vitrinePedidoAcompanhamentoSchema — resposta do GET", () => {
     expect(
       vitrinePedidoAcompanhamentoSchema.parse({ ...PEDIDO_VALIDO, status: "entregue" }).status,
     ).toBe("entregue")
+  })
+})
+
+// ── Campos da assinatura na resposta de acompanhamento (1268/S6+S9 — R8) ───
+describe("vitrinePedidoAcompanhamentoSchema — assinatura e histórico (S9)", () => {
+  const BASE = {
+    nomeNegocio: "Barbearia Navalha de Ouro",
+    nomeContato: "João da Silva",
+    email: "joao@navalhadeouro.com.br",
+    telefone: "(21) 98816-1553",
+    informacoesNegocio: null,
+    planoNome: "Pro",
+    ciclo: "mensal" as const,
+    status: "entregue" as const,
+    criadoEm: "2026-11-28T12:00:00.000Z",
+    documentos: [],
+  }
+
+  const COBRANCA_VALIDA = {
+    instalamento: 1,
+    referenciaMes: "2026-11",
+    valorCentavos: 49900,
+    dataPagamento: "2026-11-10T12:00:00.000Z",
+    status: "aprovado" as const,
+  }
+
+  it("pedido sem assinatura (legado) parseia sem nenhum campo novo", () => {
+    expect(() => vitrinePedidoAcompanhamentoSchema.parse(BASE)).not.toThrow()
+  })
+
+  it("aceita o conjunto completo (ativa + valor + próxima + histórico)", () => {
+    const parseado = vitrinePedidoAcompanhamentoSchema.parse({
+      ...BASE,
+      statusAssinatura: "ativa",
+      proximaCobranca: "2026-12-10T09:00:00.000Z",
+      valorCicloCentavos: 49900,
+      historicoCobrancas: [COBRANCA_VALIDA, { ...COBRANCA_VALIDA, instalamento: 2, referenciaMes: "2026-12" }],
+    })
+    expect(parseado.historicoCobrancas).toHaveLength(2)
+    expect(parseado.historicoCobrancas?.[1]?.instalamento).toBe(2)
+  })
+
+  it("histórico vazio é válido (assinatura sem lançamento ainda)", () => {
+    expect(
+      vitrinePedidoAcompanhamentoSchema.parse({
+        ...BASE,
+        statusAssinatura: "ativa",
+        historicoCobrancas: [],
+      }).historicoCobrancas,
+    ).toEqual([])
+  })
+
+  it("recusa qualquer campo de assinatura sem statusAssinatura (refine)", () => {
+    for (const extra of [
+      { proximaCobranca: "2026-12-10T09:00:00.000Z" },
+      { valorCicloCentavos: 49900 },
+      { historicoCobrancas: [COBRANCA_VALIDA] },
+    ]) {
+      const resultado = vitrinePedidoAcompanhamentoSchema.safeParse({ ...BASE, ...extra })
+      expect(resultado.success).toBe(false)
+    }
+  })
+
+  it("aviso de inadimplência só existe com status 'inadimplente' (refine do S6)", () => {
+    expect(
+      vitrinePedidoAcompanhamentoSchema.safeParse({
+        ...BASE,
+        statusAssinatura: "ativa",
+        avisoInadimplencia: "aviso indevido",
+      }).success,
+    ).toBe(false)
+    expect(
+      vitrinePedidoAcompanhamentoSchema.safeParse({
+        ...BASE,
+        statusAssinatura: "inadimplente",
+        avisoInadimplencia: "Regularize para retomar o atendimento.",
+      }).success,
+    ).toBe(true)
+  })
+
+  it("linha do histórico é strict: paymentIdMp/origem/motivo nunca passam", () => {
+    for (const veneno of [
+      { paymentIdMp: "mp-1" },
+      { origem: "manual" },
+      { motivo: "reconciliacao" },
+      { assetComprovanteId: 7 },
+    ]) {
+      expect(
+        vitrinePedidoAcompanhamentoSchema.safeParse({
+          ...BASE,
+          statusAssinatura: "ativa",
+          historicoCobrancas: [{ ...COBRANCA_VALIDA, ...veneno }],
+        }).success,
+      ).toBe(false)
+    }
+  })
+
+  it("valida o conteúdo da linha: competência, instalamento, status e data", () => {
+    expect(
+      vitrinePedidoCobrancaSchema.safeParse({ ...COBRANCA_VALIDA, referenciaMes: "11/2026" })
+        .success,
+    ).toBe(false)
+    expect(
+      vitrinePedidoCobrancaSchema.safeParse({ ...COBRANCA_VALIDA, instalamento: 0 }).success,
+    ).toBe(false)
+    expect(
+      vitrinePedidoCobrancaSchema.safeParse({ ...COBRANCA_VALIDA, status: "estornado" }).success,
+    ).toBe(false)
+    expect(
+      vitrinePedidoCobrancaSchema.safeParse({ ...COBRANCA_VALIDA, dataPagamento: "ontem" })
+        .success,
+    ).toBe(false)
+    expect(vitrinePedidoCobrancaSchema.safeParse(COBRANCA_VALIDA).success).toBe(true)
   })
 })

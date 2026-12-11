@@ -6,6 +6,9 @@ import type {
   BillingCustomer,
   BillingCustomerInput,
   BillingPayment,
+  BillingPreapprovalCheckout,
+  BillingPreapprovalInput,
+  BillingPreapprovalState,
   BillingSubscriptionInput,
   BillingSubscriptionState,
   PspBillingGateway,
@@ -19,6 +22,12 @@ interface MercadoPagoResponse {
   status?: string
   external_reference?: string
   metadata?: unknown
+  next_payment_date?: string
+  prepayment_id?: string | number
+  preapproval_id?: string | number
+  transaction_amount?: number
+  date_approved?: string
+  date_created?: string
 }
 
 /** Erro de resposta HTTP !=ok do Mercado Pago, com corpo parseado quando possível. */
@@ -126,6 +135,99 @@ export class MercadoPagoAdapter implements PspBillingGateway {
     return { id, status: data.status }
   }
 
+  /**
+   * Assinatura recorrente real (API de Preapproval /preapproval): o MP
+   * cobra a mensalidade automaticamente a cada ciclo no cartão. A primeira
+   * cobrança isolada vai em `first_charge_amount`; a recorrência em
+   * `auto_recurring.transaction_amount` com frequência 1 mês (mensal) ou
+   * 12 meses (anual — mantém a regra de soma mensal vigente). `back_url` é o
+   * campo nativo do preapproval; `back_urls` (success/failure/pending) é
+   * enviado por paridade com o checkout hospedado de preferência. O
+   * `init_point` retornado é a página hospedada de adesão.
+   */
+  async createPreapproval(input: BillingPreapprovalInput): Promise<BillingPreapprovalCheckout> {
+    const response = await this.request("/preapproval", {
+      method: "POST",
+      body: JSON.stringify({
+        payer_email: input.payerEmail,
+        reason: input.planName,
+        external_reference: input.externalReference,
+        back_url: input.checkoutSuccessUrl,
+        back_urls: {
+          success: input.checkoutSuccessUrl,
+          failure: input.checkoutFailureUrl,
+          pending: input.checkoutPendingUrl,
+        },
+        auto_recurring: {
+          frequency: input.cycle === "yearly" ? 12 : 1,
+          frequency_type: "months",
+          transaction_amount: input.recurringAmountInCents / 100,
+          currency_id: input.currency ?? "BRL",
+        },
+        first_charge_amount: input.firstChargeAmountInCents / 100,
+        ...(input.notificationUrl ? { notification_url: input.notificationUrl } : {}),
+      }),
+    })
+    const data = await this.readJson(response)
+    const id = this.stringId(data.id)
+    const checkoutUrl = data.init_point ?? data.sandbox_init_point
+    if (!id || typeof checkoutUrl !== "string" || checkoutUrl.length === 0) {
+      throw new Error("Mercado Pago não retornou checkout de assinatura recorrente")
+    }
+    return { preapprovalId: id, checkoutUrl }
+  }
+
+  async getPreapprovalState(preapprovalId: string): Promise<BillingPreapprovalState> {
+    const response = await this.request(`/preapproval/${encodeURIComponent(preapprovalId)}`, {
+      method: "GET",
+    })
+    return this.parsePreapprovalState(await this.readJson(response))
+  }
+
+  /**
+   * Cancela o preapproval (encerra renovações no PSP): PUT /preapproval
+   * {status:'cancelled']. Não estorna lançamentos existentes — devolução é
+   * manual no admin. O id aceito é o da assinatura recorrente (preapproval),
+   * não a preference do painel billing (createSubscription legado segue intacto).
+   */
+  async cancelSubscription(subscriptionId: string): Promise<BillingPreapprovalState> {
+    const response = await this.request(`/preapproval/${encodeURIComponent(subscriptionId)}`, {
+      method: "PUT",
+      body: JSON.stringify({ status: "cancelled" }),
+    })
+    return this.parsePreapprovalState(await this.readJson(response))
+  }
+
+  /**
+   * Pagamentos gerados por uma assinatura (renovações) via consulta direta —
+   * base do reconciler que resgata webhooks perdidos, idempotente por
+   * payment id. Resultados malformados são descartados; HTTP !=ok lança
+   * MercadoPagoApiError (o reconciler distingue indisponibilidade de lista vazia).
+   */
+  async listPaymentsByPreapproval(preapprovalId: string): Promise<BillingPayment[]> {
+    const response = await this.request(`/v1/payments?preapproval_id=${encodeURIComponent(preapprovalId)}`, {
+      method: "GET",
+    })
+    const value: unknown = await response.json()
+    if (!this.isRecord(value) || !Array.isArray(value.results)) return []
+    const payments: BillingPayment[] = []
+    for (const item of value.results) {
+      if (!this.isRecord(item)) continue
+      const rawId: unknown = item.id
+      const id = typeof rawId === "string" || typeof rawId === "number"
+        ? this.stringId(rawId)
+        : undefined
+      if (!id || typeof item.status !== "string") continue
+      payments.push({
+        id,
+        status: item.status,
+        ...(typeof item.external_reference === "string" ? { externalReference: item.external_reference } : {}),
+        ...(this.isRecord(item.metadata) ? { metadata: item.metadata } : {}),
+      })
+    }
+    return payments
+  }
+
   async getPayment(paymentId: string): Promise<BillingPayment> {
     const response = await this.request(`/v1/payments/${encodeURIComponent(paymentId)}`, {
       method: "GET",
@@ -135,11 +237,21 @@ export class MercadoPagoAdapter implements PspBillingGateway {
     if (!id || typeof data.status !== "string") {
       throw new Error("Mercado Pago retornou pagamento inválido")
     }
+    const preapprovalId = this.stringId(data.prepayment_id) ?? this.stringId(data.preapproval_id)
     return {
       id,
       status: data.status,
       ...(typeof data.external_reference === "string" ? { externalReference: data.external_reference } : {}),
       ...(this.isRecord(data.metadata) ? { metadata: data.metadata } : {}),
+      // Vínculo de renovação + campos reconfirmados para o lançamento do
+      // ciclo (tarefa 1268/S4): valor, aprovação e criação vêm do payment
+      // consultado — nunca do corpo do evento.
+      ...(preapprovalId ? { preapprovalId } : {}),
+      ...(typeof data.transaction_amount === "number" && Number.isFinite(data.transaction_amount)
+        ? { transactionAmountInCents: Math.round(data.transaction_amount * 100) }
+        : {}),
+      ...(typeof data.date_approved === "string" ? { dateApproved: data.date_approved } : {}),
+      ...(typeof data.date_created === "string" ? { dateCreated: data.date_created } : {}),
     }
   }
 
@@ -238,6 +350,17 @@ export class MercadoPagoAdapter implements PspBillingGateway {
       throw new Error("Resposta inválida do Mercado Pago")
     }
     return value as MercadoPagoResponse
+  }
+
+  /** Parse do estado do preapproval (GET/PUT /preapproval/:id); shape inválido lança. */
+  private parsePreapprovalState(data: MercadoPagoResponse): BillingPreapprovalState {
+    const id = this.stringId(data.id)
+    if (!id || typeof data.status !== "string") {
+      throw new Error("Mercado Pago retornou assinatura recorrente inválida")
+    }
+    return typeof data.next_payment_date === "string" && data.next_payment_date.length > 0
+      ? { id, status: data.status, nextPaymentDate: data.next_payment_date }
+      : { id, status: data.status }
   }
 
   /**

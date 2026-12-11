@@ -380,8 +380,18 @@ export {
   VITRINE_TOKEN_ACOMPANHAMENTO_REGEX,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDocumentoSchema,
+  vitrinePedidoCobrancaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrineCheckoutRespostaSchema,
+  vitrineAssinaturaCancelarRespostaSchema,
+  vitrineAssinaturaStatusSchema,
+  // Tela admin de assinaturas (tarefa 1268/S8 — R7)
+  vitrineAssinaturaAdminItemSchema,
+  vitrineAssinaturaAdminListaSchema,
+  vitrineLancamentoManualInputSchema,
+  vitrineLancamentoManualRespostaSchema,
+  vitrineComprovanteAssetSchema,
+  vitrineComprovanteConteudoSchema,
 } from "./vitrine-pedidos"
 export type {
   VitrinePedidoCiclo,
@@ -390,8 +400,18 @@ export type {
   VitrinePedidoDados,
   VitrinePedidoCriacaoResposta,
   VitrinePedidoDocumento,
+  VitrinePedidoCobranca,
   VitrinePedidoAcompanhamento,
   VitrineCheckoutResposta,
+  VitrineAssinaturaCancelarResposta,
+  VitrineAssinaturaStatus,
+  // Tela admin de assinaturas (tarefa 1268/S8 — R7)
+  VitrineAssinaturaAdminItem,
+  VitrineAssinaturaAdminLista,
+  VitrineLancamentoManualInput,
+  VitrineLancamentoManualResposta,
+  VitrineComprovanteAsset,
+  VitrineComprovanteConteudo,
 } from "./vitrine-pedidos"
 
 // Vitrine cliente — contratos da tela «Treinamento» (tarefa "Ambiente

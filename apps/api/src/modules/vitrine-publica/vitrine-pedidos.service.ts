@@ -49,11 +49,13 @@ import { and, asc, eq, inArray } from "drizzle-orm"
 import { ZodError } from "zod"
 import {
   VITRINE_TOKEN_ACOMPANHAMENTO_REGEX,
+  vitrineAssinaturaCancelarRespostaSchema,
   vitrineCheckoutRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDadosSchema,
   vitrinePedidoTextoLivreSchema,
+  type VitrineAssinaturaCancelarResposta,
   type VitrineCheckoutResposta,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
@@ -62,6 +64,7 @@ import {
 import {
   alertasFalhas,
   documentos,
+  pagamentosPedido,
   pedidos,
   planos as planosTable,
 } from "../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
@@ -81,6 +84,7 @@ import {
   VitrineProvisionamentoWorker,
 } from "../vitrine-provisionamento/provisionamento.worker"
 import { VitrinePedidosEmailService } from "./vitrine-pedidos-email.service"
+import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
 import {
   VITRINE_MAX_ARQUIVOS_POR_PEDIDO,
   validarBaseUrlCheckoutVitrine,
@@ -114,6 +118,25 @@ const EXTENSOES_PERMITIDAS = new Set<string>(["pdf", "docx", "txt"])
  * eventos com este prefixo).
  */
 const VITRINE_EXTERNAL_REFERENCE_PREFIXO = "vitrine-pedido:"
+
+/**
+ * Soma meses a uma data com clamp de fim de mês (31/01 + 1 mês → 28/02 ou
+ * 29/02). Usado no fallback determinístico de `proxima_cobranca` quando o PSP
+ * não informa a data da próxima cobrança (tarefa 1268/S4). Exportado para o
+ * lançamento manual do admin (tarefa 1268/S8 — R7) usar a MESMA regra de
+ * ciclo do webhook/reconciler sem chamar o PSP.
+ */
+export function somarMeses(data: Date, meses: number): Date {
+  const resultado = new Date(data.getTime())
+  const dia = resultado.getUTCDate()
+  resultado.setUTCDate(1)
+  resultado.setUTCMonth(resultado.getUTCMonth() + meses)
+  const ultimoDia = new Date(
+    Date.UTC(resultado.getUTCFullYear(), resultado.getUTCMonth() + 1, 0),
+  ).getUTCDate()
+  resultado.setUTCDate(Math.min(dia, ultimoDia))
+  return resultado
+}
 
 const MENSAGEM_TIPO_NAO_PERMITIDO =
   "Tipo de arquivo não permitido. Aceitos: PDF (application/pdf), " +
@@ -230,6 +253,15 @@ export class VitrinePedidosService {
     @Optional()
     @Inject(PROVISIONAMENTO_ALERTAS)
     private readonly alertas?: BillingAlertSender,
+    // Máquina de estado da inadimplência (tarefa 1268/S6 — R5) — @Optional
+    // mantém válidas as construções posicionais em 3..7 args dos specs
+    // anteriores; em runtime o provider vem do próprio VitrinePublicaModule.
+    // Uso aqui: reativação automática do atendente quando um lançamento
+    // aprovado regulariza a assinatura (fire-and-forget — falha de console
+    // Jamais atrapalha o lançamento; o ciclo S6 é o retry).
+    @Optional()
+    @Inject(VitrineAssinaturasInadimplenciaService)
+    private readonly inadimplencia?: VitrineAssinaturasInadimplenciaService,
   ) {}
 
   // ==========================================================================
@@ -487,8 +519,12 @@ export class VitrinePedidosService {
           telefone: pedidos.telefone,
           informacoesNegocio: pedidos.informacoesNegocio,
           planoNome: planosTable.nome,
+          planoProdutoSlug: planosTable.planoProdutoSlug,
           ciclo: pedidos.ciclo,
           status: pedidos.status,
+          statusAssinatura: pedidos.statusAssinatura,
+          proximaCobranca: pedidos.proximaCobranca,
+          inadimplenteDesde: pedidos.inadimplenteDesde,
           criadoEm: pedidos.criadoEm,
         })
         .from(pedidos)
@@ -512,6 +548,53 @@ export class VitrinePedidosService {
 
     // Barreira final: nada interno (id, caminhoArmazenamento, textoExtraido,
     // pagamentoId, linkAgente, scriptEmbed) sobrevive ao contrato strict.
+    // Bloco "minha assinatura" (tarefa 1268/S6 — R5/R8, ADITIVO): pedido
+    // legado/avulso (status_assinatura NULL) responde sem nenhum campo novo
+    // — exatamente como antes. O valor do ciclo vem de core.planos_produto
+    // (pricing-ssot, mesma fonte do checkout), nunca da tabela do projeto.
+    const assinatura: Record<string, unknown> = {}
+    if (linha.statusAssinatura) {
+      assinatura.statusAssinatura = linha.statusAssinatura
+      const proxima = this.parseDataAssinatura(linha.proximaCobranca)
+      if (proxima) assinatura.proximaCobranca = proxima.toISOString()
+      const valorCiclo = await this.valorRecorrenteDoPlano(
+        typeof linha.planoProdutoSlug === "string" ? linha.planoProdutoSlug : "",
+        linha.ciclo as "mensal" | "anual",
+      )
+      if (valorCiclo !== null) assinatura.valorCicloCentavos = valorCiclo
+      if (linha.statusAssinatura === "inadimplente") {
+        assinatura.avisoInadimplencia = this.avisoInadimplencia(linha.inadimplenteDesde)
+      }
+      // Histórico de cobranças (tarefa 1268/S9 — R8): linhas de
+      // `pagamentos_pedido` reduzidas ao contrato do cliente (ciclo,
+      // competência, valor, data, status). `payment_id_mp`, origem, motivo,
+      // operador e comprovante NÃO saem daqui — auditoria é da tela admin
+      // (S8). Ausente enquanto não há lançamento (pedido pago ainda sem ciclo
+      // registrado ou contrato antigo), exatamente como antes da coluna.
+      const lancamentos = await db
+        .select({
+          instalamento: pagamentosPedido.instalamento,
+          referenciaMes: pagamentosPedido.referenciaMes,
+          valorCentavos: pagamentosPedido.valorCentavos,
+          dataPagamento: pagamentosPedido.dataPagamento,
+          status: pagamentosPedido.status,
+        })
+        .from(pagamentosPedido)
+        .where(eq(pagamentosPedido.pedidoId, Number(linha.id)))
+      if (lancamentos.length > 0) {
+        assinatura.historicoCobrancas = lancamentos
+          .map((lancamento) => ({
+            instalamento: Number(lancamento.instalamento),
+            referenciaMes: this.referenciaMesParaAnoMes(lancamento.referenciaMes),
+            valorCentavos: Number(lancamento.valorCentavos),
+            dataPagamento:
+              (this.parseDataAssinatura(lancamento.dataPagamento) ??
+                new Date(0)).toISOString(),
+            status: lancamento.status as "aprovado" | "recusado" | "pendente",
+          }))
+          .sort((a, b) => a.instalamento - b.instalamento)
+      }
+    }
     return vitrinePedidoAcompanhamentoSchema.parse({
       nomeNegocio: linha.nomeNegocio,
       nomeContato: linha.nomeContato,
@@ -527,7 +610,49 @@ export class VitrinePedidosService {
         tipoConteudo: doc.tipoConteudo,
         tamanhoBytes: doc.tamanhoBytes == null ? null : Number(doc.tamanhoBytes),
       })),
+      ...assinatura,
     })
+  }
+
+  /** Data de coluna timestamp (Date real ou string ISO em fixtures). */
+  private parseDataAssinatura(valor: unknown): Date | null {
+    if (valor == null) return null
+    const data = valor instanceof Date ? valor : new Date(String(valor))
+    return Number.isNaN(data.getTime()) ? null : data
+  }
+
+  /**
+   * Competência da coluna `date` (Date real, string YYYY-MM-DD em fixtures ou
+   * null) no formato exibível YYYY-MM do contrato. A coluna é NOT NULL no
+   * schema; o "1970-01" é último recurso determinístico para valor ilegível
+   * em fixture — dado corrompido nunca vira data inventada plausível.
+   */
+  private referenciaMesParaAnoMes(valor: unknown): string {
+    if (typeof valor === "string" && /^\d{4}-\d{2}/.test(valor)) {
+      return valor.slice(0, 7)
+    }
+    const data = this.parseDataAssinatura(valor)
+    if (!data) return "1970-01"
+    return `${String(data.getUTCFullYear()).padStart(4, "0")}-${String(
+      data.getUTCMonth() + 1,
+    ).padStart(2, "0")}`
+  }
+
+  /**
+   * Aviso exibido enquanto a assinatura está inadimplente (R5): suspensão do
+   * atendimento SEM exclusão, regularização reativa automaticamente. Texto
+   * claro para o cliente, limitado pelo contrato shared (600).
+   */
+  private avisoInadimplencia(desde: unknown): string {
+    const data = this.parseDataAssinatura(desde)
+    const desdeTexto = data
+      ? ` desde ${new Intl.DateTimeFormat("pt-BR", { dateStyle: "short" }).format(data)}`
+      : ""
+    return (
+      `Sua assinatura está inadimplente${desdeTexto}. O atendimento do seu agente está ` +
+      "suspenso (nenhum dado foi excluído) até a regularização do pagamento. " +
+      "Assim que o pagamento for aprovado, a reativação é automática."
+    )
   }
 
   // ==========================================================================
@@ -559,12 +684,15 @@ export class VitrinePedidosService {
   /**
    * Gera checkout Mercado Pago do pedido: valida o token, carrega
    * pedido+plano server-side, calcula o valor pela regra CONFIRMADA (#1698),
-   * cria customer+subscription no gateway com external_reference
-   * 'vitrine-pedido:<pedidoId>' e move criado→aguardando_pagamento em UPDATE
-   * condicional por status. Pedido já em aguardando_pagamento mantém o status
-   * e só atualiza o id da preferência. A resposta passa SEMPRE pelo parse
-   * strict de vitrineCheckoutRespostaSchema — nenhum campo interno vaza e o
-   * corpo da requisição não é entrada (status nunca vem do cliente).
+   * cria customer + ASSINATURA RECORRENTE REAL (preapproval, tarefa 1268/S3)
+   * no gateway com external_reference 'vitrine-pedido:<pedidoId>' e move
+   * criado→aguardando_pagamento em UPDATE condicional por status. O
+   * preapprovalId vai para pedidos.assinatura_id e (por compatibilidade com
+   * consumidores atuais) também para pagamento_id. Pedido já em
+   * aguardando_pagamento mantém o status e só atualiza os ids da assinatura.
+   * A resposta passa SEMPRE pelo parse strict de vitrineCheckoutRespostaSchema
+   * — nenhum campo interno vaza e o corpo da requisição não é entrada (status
+   * nunca vem do cliente).
    */
   async criarCheckout(token: string): Promise<VitrineCheckoutResposta> {
     // Formato inválido → 404 sem tocar no banco (idêntico ao acompanhar).
@@ -629,10 +757,13 @@ export class VitrinePedidosService {
       : null
     // Regra CONFIRMADA (#1698) agora em centavos diretos da tabela interna:
     // (setup ?? 0) + mensal × (anual ? 12 : 1) — sem desconto de anualidade.
-    const valorCentavos =
+    const mensalCentavos =
       preco !== null && preco.ativo && Number.isFinite(preco.precoCentavos)
-        ? Math.round((preco.setupCentavos ?? 0) + preco.precoCentavos * (ciclo === "yearly" ? 12 : 1))
+        ? preco.precoCentavos
         : Number.NaN
+    const valorCentavos = Number.isFinite(mensalCentavos)
+      ? Math.round((preco?.setupCentavos ?? 0) + mensalCentavos * (ciclo === "yearly" ? 12 : 1))
+      : Number.NaN
     if (!Number.isFinite(valorCentavos) || valorCentavos <= 0) {
       // Sem vínculo válido (slug ausente, interno inexistente, inativo ou
       // preço inválido) → 400 claro, NUNCA um valor derivado da tabela do
@@ -660,31 +791,49 @@ export class VitrinePedidosService {
     // Vazio = payload idêntico ao de antes (comportamento antigo).
     const notificationUrl = this.env.vitrinePspNotificationUrl
 
-    // Customer + subscription no gateway (credenciais só no backend — o
-    // adaptador MercadoPago carrega o token; nada disso atravessa aqui).
-    let subscriptionId: string
+    // Recorrência da assinatura REAL (tarefa 1268/S3): a mensalidade do ciclo
+    // — anual = 12 × mensal com frequência de 12 meses (regra de soma vigente
+    // mantida). O setup só integra a PRIMEIRA cobrança (valorCentavos).
+    // DECISÃO registrada: core.planos_produto NÃO tem coluna de desconto hoje
+    // (PrecoPlanoProduto expõe só precoCentavos/setupCentavos); se/quando
+    // existir, o desconto entra aqui (first e recurring descontados) — o
+    // gateway permanece neutro e o preço nunca vem da tabela do projeto.
+    const recorrenteCentavos = Math.round(mensalCentavos * (ciclo === "yearly" ? 12 : 1))
+
+    // Customer + assinatura recorrente (preapproval) no gateway — a
+    // preferência de pagamento único (createSubscription) saiu do checkout da
+    // vitrine (1268/S3); o fluxo legado do painel billing não é tocado.
+    // Credenciais só no backend — o adaptador MercadoPago carrega o token;
+    // nada disso atravessa aqui.
+    let preapprovalId: string
     let checkoutUrl: string
     try {
-      const customer = await this.gateway.createCustomer({
+      await this.gateway.createCustomer({
         externalReference,
         name: linha.nomeContato,
         email: linha.email,
       })
-      const checkout = await this.gateway.createSubscription({
+      if (typeof this.gateway.createPreapproval !== "function") {
+        // Implementação legada do contrato sem recorrência: cai no MESMO 400
+        // genérico de falha de gateway — nunca recai silenciosamente na
+        // preference de pagamento único disfarçada de assinatura.
+        throw new Error("Gateway de pagamento sem suporte a assinatura recorrente")
+      }
+      const assinatura = await this.gateway.createPreapproval({
         externalReference,
-        customerId: customer.id,
-        planName: `Vitrine IA — Pedido ${pedidoId}`,
-        amountInCents: valorCentavos,
-        currency: "BRL",
-        cycle: ciclo,
         payerEmail: linha.email,
+        planName: `Vitrine IA — Pedido ${pedidoId}`,
+        recurringAmountInCents: recorrenteCentavos,
+        cycle: ciclo,
+        firstChargeAmountInCents: valorCentavos,
+        currency: "BRL",
         checkoutSuccessUrl: backUrl,
         checkoutFailureUrl: backUrl,
         checkoutPendingUrl: backUrl,
         ...(notificationUrl ? { notificationUrl } : {}),
       })
-      subscriptionId = checkout.subscriptionId
-      checkoutUrl = checkout.checkoutUrl
+      preapprovalId = assinatura.preapprovalId
+      checkoutUrl = assinatura.checkoutUrl
     } catch (erro) {
       // Sem corpo de resposta do gateway no log (pode conter credencial) —
       // apenas a classe da falha e o id do pedido.
@@ -695,7 +844,7 @@ export class VitrinePedidosService {
     }
 
     // Transição condicional por status: corrida não avança/regride; se já
-    //    estava aguardando_pagamento, só o id da preferência é atualizado.
+    //    estava aguardando_pagamento, só os ids da assinatura são atualizados.
     //    E-mail de 'aguardando pagamento' (tarefa 1158) SOMENTE quando o
     //    UPDATE de fato moveu criado→aguardando_pagamento (affectedRows=1);
     //    checkout repetido em pedido já aguardando NÃO reenvia (R2).
@@ -703,14 +852,18 @@ export class VitrinePedidosService {
     if (statusAtual === "criado") {
       const [resultadoAguardando] = await db
         .update(pedidos)
-        .set({ status: "aguardando_pagamento", pagamentoId: subscriptionId })
+        .set({
+          status: "aguardando_pagamento",
+          pagamentoId: preapprovalId,
+          assinaturaId: preapprovalId,
+        })
         .where(and(eq(pedidos.tokenAcompanhamento, token), eq(pedidos.status, "criado")))
       movidoParaAguardando =
         Number((resultadoAguardando as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0
     } else {
       await db
         .update(pedidos)
-        .set({ pagamentoId: subscriptionId })
+        .set({ pagamentoId: preapprovalId, assinaturaId: preapprovalId })
         .where(
           and(
             eq(pedidos.tokenAcompanhamento, token),
@@ -741,6 +894,144 @@ export class VitrinePedidosService {
     return vitrineCheckoutRespostaSchema.parse({
       checkoutUrl,
       status: "aguardando_pagamento",
+    })
+  }
+
+  // ==========================================================================
+  // Cancelamento da assinatura (tarefa 1268/S7 — R6)
+  // ==========================================================================
+
+  /**
+   * Cancelamento pela página de acompanhamento (token é a credencial — mesma
+   * regra das rotas de token da vitrine: formato inválido ou inexistente →
+   * 404 idêntico, sem enumerar existência e sem tocar no gateway).
+   */
+  async cancelarAssinaturaPorToken(token: string): Promise<VitrineAssinaturaCancelarResposta> {
+    if (!VITRINE_TOKEN_ACOMPANHAMENTO_REGEX.test(token ?? "")) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    const db = await this.vitrine.obterDbProjeto()
+    const linha = (
+      await db
+        .select({ id: pedidos.id })
+        .from(pedidos)
+        .where(eq(pedidos.tokenAcompanhamento, token))
+        .limit(1)
+    ).at(0)
+    if (!linha) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    return this.cancelarAssinaturaDoPedido(Number(linha.id), "cliente")
+  }
+
+  /**
+   * Cancelamento pelo painel admin (R6). `pedidoId` vem da rota dedicada —
+   * inteiro positivo ou 400 claro; pedido inexistente responde 404 como na
+   * rota pública (mesma core do cancelamento adiante).
+   */
+  async cancelarAssinaturaPorPedidoId(
+    pedidoId: string | number,
+  ): Promise<VitrineAssinaturaCancelarResposta> {
+    const n = Number(pedidoId)
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new BadRequestException("id de pedido inválido")
+    }
+    return this.cancelarAssinaturaDoPedido(n, "admin")
+  }
+
+  /**
+   * Fluxo único do cancelamento (S7 — R6): valida o estado local, cancela o
+   * preapproval no gateway PRIMEIRO e só então persiste
+   * `status_assinatura='cancelada'` + `assinatura_cancelada_em`. Falha ou
+   * timeout do PSP → 400 claro SEM gravar 'cancelada' (nunca estado local
+   * divergente; o admin pode relançar). Sem estorno e sem apagamento de
+   * lançamentos — renovações cessam; pagamentos já confirmados valem até o
+   * fim do ciclo (mensagem registra a regra; lançamento manual segue
+   * possível). Provisionamento intacto: `pedidos.status` não é tocado e o
+   * atendente do pedido cancelado NÃO é suspenso nem excluído. Renovação que
+   * chegar depois (MP pode emitir a última) é lançada no razão sem reativar
+   * — trava já existente em `registrarRenovacaoAssinatura` ('cancelada' nunca
+   * vira 'ativa').
+   *
+   * Transições recusadas ANTES de qualquer chamada ao PSP: pedido sem
+   * `assinatura_id` → 409 claro; já 'cancelada' → 409 (idempotência por
+   * recusa — re-cancelar não re-chama o gateway); 'expirada' → 409 (ciclo
+   * encerrado pelo reconciliador — renovações já cessaram). Estado NULL com
+   * assinatura real (checkout criado, primeiro ciclo ainda não aprovado) é
+   * cancelável: encerra o preapproval antes de qualquer cobrança.
+   */
+  private async cancelarAssinaturaDoPedido(
+    pedidoId: number,
+    canal: "cliente" | "admin",
+  ): Promise<VitrineAssinaturaCancelarResposta> {
+    const db = await this.vitrine.obterDbProjeto()
+    const linha = (
+      await db
+        .select({
+          assinaturaId: pedidos.assinaturaId,
+          statusAssinatura: pedidos.statusAssinatura,
+        })
+        .from(pedidos)
+        .where(eq(pedidos.id, pedidoId))
+        .limit(1)
+    ).at(0)
+    if (!linha) {
+      throw new NotFoundException("Pedido não encontrado.")
+    }
+    const assinaturaId =
+      typeof linha.assinaturaId === "string" && linha.assinaturaId !== ""
+        ? linha.assinaturaId
+        : null
+    if (!assinaturaId) {
+      throw new ConflictException(
+        "Este pedido não possui assinatura de pagamento recorrente — nada para cancelar.",
+      )
+    }
+    if (linha.statusAssinatura === "cancelada") {
+      throw new ConflictException("A assinatura deste pedido já está cancelada.")
+    }
+    if (linha.statusAssinatura === "expirada") {
+      throw new ConflictException(
+        "A assinatura deste pedido já está encerrada — nada para cancelar.",
+      )
+    }
+    if (!this.gateway.cancelSubscription) {
+      throw new BadRequestException(
+        "Gateway de pagamento sem suporte a cancelamento de assinatura.",
+      )
+    }
+
+    // 1) PSP primeiro: sem confirmação do gateway nada é gravado.
+    try {
+      await this.gateway.cancelSubscription(assinaturaId)
+    } catch (erro) {
+      this.logger.error(
+        `Pedido ${pedidoId}: cancelamento da assinatura ${assinaturaId} falhou no gateway (${canal}): ${erro instanceof Error ? erro.message : "erro"}`,
+      )
+      throw new BadRequestException(
+        "Não foi possível cancelar a assinatura no gateway de pagamento. " +
+          "Nenhum cancelamento foi registrado — tente novamente.",
+      )
+    }
+
+    // 2) Persistência só depois do PSP. `pedidos.status` fica intacto (R9);
+    // nenhum efeito no provisionamento ou na inadimplência daqui.
+    const agora = new Date()
+    await db
+      .update(pedidos)
+      .set({ statusAssinatura: "cancelada", assinaturaCanceladaEm: agora })
+      .where(eq(pedidos.id, pedidoId))
+    this.logger.log(
+      `Pedido ${pedidoId}: assinatura ${assinaturaId} cancelada no gateway (${canal}) — status_assinatura 'cancelada'.`,
+    )
+
+    return vitrineAssinaturaCancelarRespostaSchema.parse({
+      statusAssinatura: "cancelada",
+      assinaturaCanceladaEm: agora.toISOString(),
+      mensagem:
+        "Assinatura cancelada. As próximas cobranças estão encerradas. " +
+        "Pagamentos já confirmados não são estornados e continuam válidos até o fim do ciclo pago. " +
+        "Para qualquer ajuste posterior, fale com o atendimento — lançamentos manuais seguem possíveis.",
     })
   }
 
@@ -833,12 +1124,21 @@ export class VitrinePedidosService {
     //    campo — o status já foi reconfirmado acima).
     const reference =
       payment.externalReference ?? this.externalReferenceDoPayload(payload)
-    if (!reference?.startsWith(VITRINE_EXTERNAL_REFERENCE_PREFIXO)) {
-      return { received: true }
-    }
-    const pedidoId = Number(reference.slice(VITRINE_EXTERNAL_REFERENCE_PREFIXO.length))
-    if (!Number.isInteger(pedidoId) || pedidoId <= 0) {
-      return { received: true }
+    let pedidoId = this.pedidoIdDaExternalReference(reference)
+    if (pedidoId === null) {
+      // Vínculo alternativo (tarefa 1268/S4): pagamento de assinatura cujo
+      // external_reference não chega na entrega — o prepayment_id (id da
+      // assinatura) confirmado no payment casa com pedidos.assinatura_id.
+      // Sem nenhum vínculo reconhecido, o evento segue 200 sem efeito.
+      const preapprovalId =
+        payment.preapprovalId ?? this.preapprovalIdDoPayload(payload)
+      if (!preapprovalId) {
+        return { received: true }
+      }
+      pedidoId = await this.pedidoIdDaAssinatura(preapprovalId)
+      if (pedidoId === null) {
+        return { received: true }
+      }
     }
 
     // 5) Transição idempotente por UPDATE condicional.
@@ -880,6 +1180,22 @@ export class VitrinePedidosService {
             `Gatilho do provisionamento do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
           ),
         )
+      return { received: true }
+    }
+    // 5b) Renovação de assinatura (tarefa 1268/S4): payment RECONFIRMADO
+    //     approved num pedido que já está pago/provisionado/entregue
+    //     (transição afetou 0 linhas). Com vínculo de assinatura real, o ciclo
+    //     entra no razão `pagamentos_pedido` (idempotente por payment_id_mp) e
+    //     o estado da assinatura avança — SEMPRE sem tocar `pedidos.status`
+    //     (selo R9 intacto: nada aqui re-dispara e-mail/ingest/kick). Sem
+    //     vínculo, redelivery do payment que fechou o pedido ou colisão no
+    //     unique, o comportamento é o duplicate de sempre (200 sem efeito).
+    const renovacao = await this.registrarRenovacaoAssinatura(
+      pedidoId,
+      payment.id || dataId,
+      payment,
+    )
+    if (renovacao === "lancado") {
       return { received: true }
     }
     return { received: true, duplicate: true }
@@ -1037,6 +1353,247 @@ export class VitrinePedidosService {
         ),
       )
     return Number((resultado as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0
+  }
+
+  /**
+   * Lançamento mensal idempotente da renovação (tarefa 1268/S4 — R2/R3).
+   * Só produz efeito quando: o pedido está na família 'pago' (jamais
+   * 'criado'/'aguardando_pagamento'/'falha'), tem `assinatura_id` real (legado
+   * e pagamento avulso nunca geram lançamento), o payment reconfirmado não é
+   * o que fechou o pedido (redelivery da primeira aprovação) e o vínculo,
+   * quando informado, casa com a assinatura do pedido. A inserção no razão é
+   * um upsert pela UNIQUE `payment_id_mp`: redelivery → affectedRows ≠ 1 →
+   * nenhum incremento. Na primeira inserção, `pedidos` ganha meses_pagos+1,
+   * proxima_cobranca (do preapproval no PSP; fallback = data + ciclo) e
+   * status_assinatura 'ativa' limpando a inadimplência — NUNCA sobre
+   * 'cancelada'. `pedidos.status` não é tocado em nenhum caminho.
+   *
+   * `origem` registra quem escreveu o lançamento no razão (tarefa 1268/S5 —
+   * R4): o webhook usa 'webhook' (default, comportamento S4 byte-idêntico) e
+   * o reconciliador de assinaturas usa 'reconciler'; as travas são as mesmas.
+   */
+  private async registrarRenovacaoAssinatura(
+    pedidoId: number,
+    paymentId: string,
+    payment: BillingPayment,
+    origem: "webhook" | "reconciler" = "webhook",
+  ): Promise<"lancado" | "sem-efeito"> {
+    const db = await this.vitrine.obterDbProjeto()
+    const linha = (
+      await db
+        .select({
+          status: pedidos.status,
+          assinaturaId: pedidos.assinaturaId,
+          pagamentoId: pedidos.pagamentoId,
+          mesesPagos: pedidos.mesesPagos,
+          statusAssinatura: pedidos.statusAssinatura,
+          ciclo: pedidos.ciclo,
+          planoProdutoSlug: planosTable.planoProdutoSlug,
+        })
+        .from(pedidos)
+        .innerJoin(planosTable, eq(planosTable.id, pedidos.planoId))
+        .where(eq(pedidos.id, pedidoId))
+        .limit(1)
+    ).at(0)
+    if (!linha) return "sem-efeito"
+    if (
+      linha.status !== "pago" &&
+      linha.status !== "provisionando" &&
+      linha.status !== "entregue"
+    ) {
+      return "sem-efeito"
+    }
+    const assinaturaId =
+      typeof linha.assinaturaId === "string" && linha.assinaturaId !== ""
+        ? linha.assinaturaId
+        : null
+    if (!assinaturaId) return "sem-efeito"
+    if (payment.preapprovalId && payment.preapprovalId !== assinaturaId) {
+      return "sem-efeito"
+    }
+    if (paymentId === linha.pagamentoId) return "sem-efeito"
+
+    // Valor do lançamento: SEMPRE o payment reconfirmado; sem valor no
+    // payment (raro — anomalia de resposta), cai para a recorrência do plano
+    // no ciclo do pedido (pricing-ssot). Sem nenhum dos dois, o lançamento é
+    // adiado com erro em log: o redelivery do PSP e o reconciliador (R4)
+    // recuperam — dinheiro nunca se registra com valor inventado.
+    let valorCentavos: number | null = payment.transactionAmountInCents ?? null;
+    if (valorCentavos == null || !Number.isFinite(valorCentavos) || valorCentavos <= 0) {
+      valorCentavos = await this.valorRecorrenteDoPlano(
+        typeof linha.planoProdutoSlug === "string" ? linha.planoProdutoSlug : "",
+        linha.ciclo,
+      )
+    }
+    if (valorCentavos == null || !Number.isFinite(valorCentavos) || valorCentavos <= 0) {
+      this.logger.error(
+        `Pedido ${pedidoId}: renovação sem valor reconfirmado no payment ${paymentId} e sem preço de plano — lançamento adiado (redelivery/reconciliador recupera)`,
+      )
+      return "sem-efeito"
+    }
+
+    const dataPagamento =
+      this.parseDataIso(payment.dateApproved ?? payment.dateCreated) ?? new Date()
+    // Competência do mês em UTC-meia-noite: a coluna `date` do drizzle exige
+    // Date e o dia é irrelevante para o fluxo (tarefa 1268/S1).
+    const referenciaMes = new Date(
+      Date.UTC(
+        dataPagamento.getUTCFullYear(),
+        dataPagamento.getUTCMonth(),
+        dataPagamento.getUTCDate(),
+      ),
+    )
+    const existentes = await db
+      .select({ instalamento: pagamentosPedido.instalamento })
+      .from(pagamentosPedido)
+      .where(eq(pagamentosPedido.pedidoId, pedidoId))
+      .limit(1000)
+    const instalamento = existentes.reduce(
+      (max, l) => Math.max(max, Number(l.instalamento) || 0),
+      0,
+    ) + 1
+
+    const [cabecalho] = await db
+      .insert(pagamentosPedido)
+      .values({
+        pedidoId,
+        instalamento,
+        referenciaMes,
+        valorCentavos: Math.round(valorCentavos),
+        paymentIdMp: paymentId,
+        origem,
+        status: "aprovado",
+        dataPagamento,
+      })
+      .onDuplicateKeyUpdate({ set: { status: "aprovado" } })
+    const afetadas = Number(
+      (cabecalho as { affectedRows?: number } | undefined)?.affectedRows ?? 0,
+    )
+    if (afetadas !== 1) {
+      // Redelivery de renovação: a UNIQUE payment_id_mp segurou o duplicado.
+      return "sem-efeito"
+    }
+
+    const proximaCobranca = await this.proximaCobrancaDaAssinatura(
+      assinaturaId,
+      dataPagamento,
+      linha.ciclo,
+    )
+    const cancelada = linha.statusAssinatura === "cancelada"
+    await db
+      .update(pedidos)
+      .set({
+        mesesPagos: Number(linha.mesesPagos ?? 0) + 1,
+        proximaCobranca,
+        // Regularização reativa (R5): 'ativa' + limpa a inadimplência — só
+        // quando o estado não é 'cancelada' (jamais reativa cancelada).
+        ...(cancelada
+          ? {}
+          : { statusAssinatura: "ativa" as const, inadimplenteDesde: null }),
+      })
+      .where(
+        and(
+          eq(pedidos.id, pedidoId),
+          inArray(pedidos.status, ["pago", "provisionando", "entregue"]),
+        ),
+      )
+    this.logger.log(
+      `Pedido ${pedidoId}: ciclo ${instalamento} da assinatura lançado via ${origem} (payment ${paymentId}, ${String(valorCentavos)} centavos)`,
+    )
+    // Reativação automática (tarefa 1268/S6 — R5): o lançamento aprovado que
+    // acabou de limpar a inadimplência ('inadimplente' → 'ativa' logo acima)
+    // devolve o atendente ao ar. Fire-and-forget: o estado de cobrança já
+    // está garantido no DB; se o console falhar, o ciclo S6 re-tenta e o
+    // GET idempotente evita escrita duplicada. 'cancelada' nunca reativa.
+    if (!cancelada && linha.statusAssinatura === "inadimplente") {
+      void this.inadimplencia?.reativarAposRegularizacao(pedidoId)
+    }
+    return "lancado"
+  }
+
+  /**
+   * Entrada do reconciliador de assinaturas (tarefa 1268/S5 — R4). Lança no
+   * razão um ciclo RECONFIRMADO no PSP (payment vindo de getPayment — nunca
+   * de lista ou corpo de evento) com origem 'reconciler'. Mesmas travas do
+   * webhook: idempotência pela UNIQUE `payment_id_mp` (executar 2× ≡ 1×),
+   * meses_pagos+1/proxima_cobranca apenas em inserção nova, jamais reativa
+   * 'cancelada' e jamais toca `pedidos.status`.
+   */
+  async lancarCicloAssinaturaReconciliado(
+    pedidoId: number,
+    payment: BillingPayment,
+  ): Promise<"lancado" | "sem-efeito"> {
+    return this.registrarRenovacaoAssinatura(pedidoId, payment.id, payment, "reconciler")
+  }
+
+  /** Pedido cujo assinatura_id casa com o preapproval confirmado no PSP. */
+  private async pedidoIdDaAssinatura(assinaturaId: string): Promise<number | null> {
+    const db = await this.vitrine.obterDbProjeto()
+    const linha = (
+      await db
+        .select({ id: pedidos.id })
+        .from(pedidos)
+        .where(eq(pedidos.assinaturaId, assinaturaId))
+        .limit(1)
+    ).at(0)
+    const id = Number(linha?.id)
+    return Number.isInteger(id) && id > 0 ? id : null
+  }
+
+  /**
+   * Próxima cobrança do ciclo: a fonte é o preapproval no PSP (reconfirmado);
+   * indisponível/sem dados → fallback determinístico data do pagamento +
+   * duração do ciclo (anual = 12 meses).
+   */
+  private async proximaCobrancaDaAssinatura(
+    assinaturaId: string,
+    base: Date,
+    ciclo: "mensal" | "anual",
+  ): Promise<Date> {
+    try {
+      const estado = await this.gateway.getPreapprovalState?.(assinaturaId)
+      const parseada = this.parseDataIso(estado?.nextPaymentDate)
+      if (parseada) return parseada
+    } catch (erro) {
+      this.logger.error(
+        `Próxima cobrança indisponível no PSP (pedido assinatura ${assinaturaId}): ${erro instanceof Error ? erro.name : "erro"} — usado fallback de ciclo`,
+      )
+    }
+    return somarMeses(base, ciclo === "anual" ? 12 : 1)
+  }
+
+  /** Recorrência do plano em centavos (fallback do valor do lançamento). */
+  private async valorRecorrenteDoPlano(
+    slug: string,
+    ciclo: "mensal" | "anual",
+  ): Promise<number | null> {
+    const precos = await this.precoDoPlanoParaEmail(slug)
+    if (!precos) return null
+    const mensal = Math.round(precos.precoMensal * 100)
+    if (!Number.isFinite(mensal) || mensal <= 0) return null
+    return ciclo === "anual" ? mensal * 12 : mensal
+  }
+
+  /** Data ISO interpretável (date_approved/date_created/next_payment_date). */
+  private parseDataIso(valor: string | undefined | null): Date | null {
+    if (valor == null || valor === "") return null
+    const data = new Date(valor)
+    return Number.isNaN(data.getTime()) ? null : data
+  }
+
+  /** preapproval/prepayment id no corpo do evento (fallback simétrico à referência). */
+  private preapprovalIdDoPayload(payload: Record<string, unknown>): string | undefined {
+    const data = this.isRecord(payload.data) ? payload.data : undefined
+    for (const candidata of [
+      payload.preapproval_id,
+      payload.prepayment_id,
+      data?.preapproval_id,
+      data?.prepayment_id,
+    ]) {
+      if (typeof candidata === "string" && candidata.trim() !== "") return candidata.trim()
+      if (typeof candidata === "number" && Number.isFinite(candidata)) return String(candidata)
+    }
+    return undefined
   }
 
   /** data do evento (ou id raiz) — extração idêntica ao billing do motor. */

@@ -129,6 +129,25 @@ export const arquivosContextoRespostaSchema = z
 export type ArquivosContextoResposta = z.infer<typeof arquivosContextoRespostaSchema>
 
 /**
+ * AgentContextFilesResponseSchema — resposta de GET /api/agents/:agentId/files
+ * (VERIFICADO contra `openclaw-console/packages/contracts/src/index.ts`:
+ * `{ agentId, workspace, files }` strict, sem `ok`; `content` presente quando
+ * o arquivo existe). Espelho usado pela leitura de suspensão/reativação da
+ * inadimplência (tarefa 1268/S6 — R5): é a operação que consulta o estado
+ * real do agente antes de escrever — nenhuma exclusão existe no contrato.
+ */
+export const arquivosContextoLeituraRespostaSchema = z
+  .object({
+    agentId: nonEmpty,
+    workspace: nonEmpty,
+    files: z.array(arquivoContextoRespostaSchema),
+  })
+  .strict()
+export type ArquivosContextoLeituraResposta = z.infer<
+  typeof arquivosContextoLeituraRespostaSchema
+>
+
+/**
  * Código de erro do console para workspace fora da raiz do gateway. O
  * console mapeia códigos desconhecidos para HTTP 500, então
  * INVALID_WORKSPACE_PATH chega com status 500 — e ainda assim é PERMANENTE

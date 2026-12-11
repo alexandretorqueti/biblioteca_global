@@ -159,6 +159,12 @@ services:
       VITRINE_AGENTE_MODEL: ${VITRINE_AGENTE_MODEL:-}
       VITRINE_PROVISIONAMENTO_INTERVALO_MS: ${VITRINE_PROVISIONAMENTO_INTERVALO_MS:-60000}
       VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS: ${VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS:-5}
+      # Reconciliador de assinaturas (tarefa 1268/S5 — R4): resgate de webhooks
+      # de renovação perdidos, idempotente por payment_id.
+      VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS: ${VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS:-300000}
+      # Inadimplência da assinatura (tarefa 1268/S6 — R5): dias de carência
+      # após vencimento sem pagamento aprovado antes de suspender o atendente.
+      VITRINE_ASSINATURA_DIAS_GRACA: ${VITRINE_ASSINATURA_DIAS_GRACA:-7}
       VENDAS_DOCUMENTOS_DIR: ${VENDAS_DOCUMENTOS_DIR:-/data/vendas-documentos}
       VENDAS_DOCUMENTOS_MAX_BYTES: ${VENDAS_DOCUMENTOS_MAX_BYTES:-10485760}
       ANEXOS_DIR: ${ANEXOS_DIR:-/data/gestao-tarefas-anexos}

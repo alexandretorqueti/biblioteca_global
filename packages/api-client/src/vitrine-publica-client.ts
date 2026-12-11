@@ -24,6 +24,7 @@
 import {
   agenteIdentidadePublicaSchema,
   type AgenteIdentidadePublica,
+  vitrineAssinaturaCancelarRespostaSchema,
   vitrineCheckoutRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
@@ -33,6 +34,7 @@ import {
   vitrineWhatsappPollRespostaSchema,
   vitrineWhatsappQrRespostaSchema,
   type VitrineCheckoutResposta,
+  type VitrineAssinaturaCancelarResposta,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
   type VitrinePedidoDados,
@@ -156,6 +158,36 @@ export class VitrinePublicaClient {
         500,
         "INVALID_RESPONSE",
         "Resposta inválida na criação do checkout da vitrine",
+        resultado.error.issues,
+      )
+    }
+    return resultado.data
+  }
+
+  /**
+   * Cancela a assinatura recorrente do pedido pela página de acompanhamento
+   * (POST, auth "none" — o token é a credencial, tarefa 1268/S7/S9). A
+   * resposta é validada por `vitrineAssinaturaCancelarRespostaSchema` (strict:
+   * nenhum id do PSP ou campo interno atravessa). Recusas claras do backend
+   * chegam como `ApiClientError`: 409 (sem assinatura / já cancelada /
+   * expirada) e 400 (gateway sem suporte ou falha no PSP — nada foi
+   * gravado). Sem estorno automático: a `mensagem` do contrato explica a
+   * regra dos lançamentos já confirmados (R6).
+   */
+  async cancelarAssinatura(
+    token: string,
+  ): Promise<VitrineAssinaturaCancelarResposta> {
+    const dados = await this.http.request<unknown>(
+      "POST",
+      `/vitrine/pedidos/${encodeURIComponent(token)}/assinatura/cancelar`,
+      { auth: "none" },
+    )
+    const resultado = vitrineAssinaturaCancelarRespostaSchema.safeParse(dados)
+    if (!resultado.success) {
+      throw new ApiClientError(
+        500,
+        "INVALID_RESPONSE",
+        "Resposta inválida no cancelamento da assinatura da vitrine",
         resultado.error.issues,
       )
     }

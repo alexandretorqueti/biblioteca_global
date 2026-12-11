@@ -44,6 +44,20 @@ export const vitrinePedidoStatusSchema = z.enum([
 ])
 export type VitrinePedidoStatus = z.infer<typeof vitrinePedidoStatusSchema>
 
+/**
+ * Estado da assinatura recorrente — espelha o enum `status_assinatura` de
+ * pedidos (schema.ts, tarefa 1268/S1). Exposição read-only na página de
+ * acompanhamento (tarefa 1268/S6 — R5): pedidos legados/avulsos nunca
+ * ganham campo (a coluna é NULL e os campos opcionais ficam AUSENTES).
+ */
+export const vitrineAssinaturaStatusSchema = z.enum([
+  "ativa",
+  "inadimplente",
+  "cancelada",
+  "expirada",
+])
+export type VitrineAssinaturaStatus = z.infer<typeof vitrineAssinaturaStatusSchema>
+
 /** Tipo de conteúdo de documento — espelha o enum `tipo_conteudo` (schema.ts). */
 export const vitrineDocumentoTipoConteudoSchema = z.enum([
   "pdf",
@@ -163,6 +177,35 @@ export type VitrinePedidoDocumento = z.infer<
 >
 
 /**
+ * Linha do histórico de cobranças da assinatura (tarefa 1268/S9 — R8,
+ * ampliação ADITIVA da resposta de acompanhamento). Espelha as linhas de
+ * `pagamentos_pedido` reduzidas ao que interessa ao cliente: ciclo
+ * (`instalamento`), competência (`referenciaMes`, YYYY-MM), valor, data e
+ * status. Ids internos do razão ficam de fora por construção (strict):
+ * `payment_id_mp` nunca aparece (mesma regra da lista admin — nenhum id do
+ * PSP atravessa), assim como origem, operador, motivo e comprovante, que são
+ * material de auditoria do painel (S8), não da página do cliente.
+ */
+export const vitrinePedidoCobrancaSchema = z
+  .object({
+    /** Número do ciclo na assinatura (1 = primeira cobrança). */
+    instalamento: z.number().int().positive(),
+    /** Competência da cobrança (YYYY-MM — dia irrelevante para o cliente). */
+    referenciaMes: z
+      .string()
+      .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "referenciaMes deve ser YYYY-MM"),
+    valorCentavos: z.number().int().nonnegative(),
+    /** Data/hora do lançamento (ISO). */
+    dataPagamento: z
+      .string()
+      .min(1, "dataPagamento vazia")
+      .refine((v) => !Number.isNaN(Date.parse(v)), "dataPagamento deve ser data ISO"),
+    status: z.enum(["aprovado", "recusado", "pendente"]),
+  })
+  .strict()
+export type VitrinePedidoCobranca = z.infer<typeof vitrinePedidoCobrancaSchema>
+
+/**
  * Resposta de GET /api/vitrine/pedidos/:token — exclusivamente o pedido do
  * token: dados do negócio, nome do plano, ciclo, status e metadados dos
  * documentos. Nenhum id interno, caminho de armazenamento, texto extraído
@@ -173,6 +216,22 @@ export type VitrinePedidoDocumento = z.infer<
  * não seja 'entregue' — o cliente só recebe as entregas finais quando o
  * agente existe em produção (REQ-F-017/REQ-F-020). Maxlengths espelham
  * `schema.ts` (link_agente varchar 300).
+ *
+ * Campos da assinatura (tarefa 1268/S6 — R5/R8, ampliação ADITIVA):
+ * `statusAssinatura`, `proximaCobranca`, `valorCicloCentavos` (recorrência
+ * do ciclo lida de core.planos_produto — pricing-ssot; nunca da tabela do
+ * projeto) e `avisoInadimplencia` (texto claro exibido enquanto a assinatura
+ * está inadimplente — atendimento suspenso, NUNCA excluído). Todos
+ * OPCIONAIS: pedido legado/avulso (status_assinatura NULL) responde sem
+ * nenhum deles, exatamente como antes. O refine trava consistência: nada de
+ * assinatura aparece sem `statusAssinatura`, e o aviso só existe com
+ * status 'inadimplente'.
+ *
+ * `historicoCobrancas` (tarefa 1268/S9 — R8, mesma ampliação aditiva): linhas
+ * lançadas em `pagamentos_pedido` (mês, valor, data, status) na ordem dos
+ * ciclos. Ausente quando o pedido não tem assinatura OU quando ainda não há
+ * lançamento algum — a tela trata "sem histórico" como o comportamento
+ * anterior à coluna.
  */
 export const vitrinePedidoAcompanhamentoSchema = z
   .object({
@@ -193,6 +252,19 @@ export const vitrinePedidoAcompanhamentoSchema = z
       .max(300, "linkAgente excede o limite")
       .optional(),
     scriptEmbed: z.string().min(1, "scriptEmbed vazio").optional(),
+    statusAssinatura: vitrineAssinaturaStatusSchema.optional(),
+    proximaCobranca: z
+      .string()
+      .min(1, "proximaCobranca vazia")
+      .refine((v) => !Number.isNaN(Date.parse(v)), "proximaCobranca deve ser data ISO")
+      .optional(),
+    valorCicloCentavos: z.number().int().nonnegative().optional(),
+    avisoInadimplencia: z
+      .string()
+      .min(1, "avisoInadimplencia vazio")
+      .max(600, "avisoInadimplencia excede o limite")
+      .optional(),
+    historicoCobrancas: z.array(vitrinePedidoCobrancaSchema).optional(),
   })
   .strict()
   .superRefine((valor, ctx) => {
@@ -203,6 +275,26 @@ export const vitrinePedidoAcompanhamentoSchema = z
       ctx.addIssue({
         code: "custom",
         message: "linkAgente/scriptEmbed só acompanham pedidos com status 'entregue'",
+      })
+    }
+    // Consistência da assinatura (S6): os demais campos de cobrança nunca
+    // aparecem sozinhos — sem `statusAssinatura` (legado/avulso), nenhum
+    // outro campo de assinatura pode vir no response.
+    const temExtras =
+      valor.proximaCobranca !== undefined ||
+      valor.valorCicloCentavos !== undefined ||
+      valor.avisoInadimplencia !== undefined ||
+      valor.historicoCobrancas !== undefined
+    if (temExtras && valor.statusAssinatura === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message: "campos de assinatura exigem statusAssinatura (pedido legado/avulso não os tem)",
+      })
+    }
+    if (valor.avisoInadimplencia !== undefined && valor.statusAssinatura !== "inadimplente") {
+      ctx.addIssue({
+        code: "custom",
+        message: "avisoInadimplencia só acompanha assinatura com status 'inadimplente'",
       })
     }
   })
@@ -226,3 +318,178 @@ export const vitrineCheckoutRespostaSchema = z
   })
   .strict()
 export type VitrineCheckoutResposta = z.infer<typeof vitrineCheckoutRespostaSchema>
+
+/**
+ * Resposta do cancelamento da assinatura recorrente (tarefa 1268/S7 — R6).
+ * Mesmo corpo para o cliente (rota pública por token
+ * `POST /api/vitrine/pedidos/:token/assinatura/cancelar`) e para o painel
+ * (`POST /api/vitrine/assinaturas/:pedidoId/cancelar`, admin).
+ *
+ * Só sai daqui o estado terminal de cobrança — nenhum id do PSP, valor ou
+ * campo interno do pedido atravessa (strict). A `mensagem` documenta a regra
+ * do cancelamento: renovações cessam, pagamentos já confirmados NÃO são
+ * estornados (devolução é manual no admin, R6).
+ */
+export const vitrineAssinaturaCancelarRespostaSchema = z
+  .object({
+    /** Estado gravado após confirmação do cancelamento no PSP. */
+    statusAssinatura: z.literal("cancelada"),
+    /** Data/hora ISO do cancelamento (mesmo valor gravado em `pedidos`). */
+    assinaturaCanceladaEm: z.string().datetime(),
+    /** Texto claro ao cliente sobre estorno e lançamentos existentes (R6). */
+    mensagem: z.string().min(1).max(600),
+  })
+  .strict()
+export type VitrineAssinaturaCancelarResposta = z.infer<
+  typeof vitrineAssinaturaCancelarRespostaSchema
+>
+
+/**
+ * ── Tela admin de assinaturas (tarefa 1268/S8 — R7) ──────────────────────
+ * Contratos da superfície `/api/vitrine/assinaturas*` (JWT + ProjectScope +
+ * Roles('admin')): lista paginada, lançamento manual de pagamento (PIX
+ * avulso) e comprovante anexado via módulo de assets.
+ *
+ * Regras de forma: strict em entrada E saída (nada interno vaza — o
+ * `token_acompanhamento` e os ids do PSP jamais aparecem na lista; preço é
+ * EXIBIDO do core, nunca regravado aqui). Datas saem em ISO string.
+ */
+
+/** Linha da lista admin de assinaturas (pedido com assinatura/lançamentos). */
+export const vitrineAssinaturaAdminItemSchema = z
+  .object({
+    pedidoId: z.number().int().positive(),
+    nomeNegocio: z.string(),
+    nomeContato: z.string(),
+    email: z.string(),
+    /** Ciclo escolhido na compra (mensal|anual) — define a recorrência. */
+    ciclo: vitrinePedidoCicloSchema,
+    /** Status do pedido (provisionamento) — nunca derivado da assinatura. */
+    statusPedido: vitrinePedidoStatusSchema,
+    /** Nome do plano da vitrine (join `planos` do projeto). */
+    planoNome: z.string(),
+    /** Slug do plano interno (core) para o preço exibido; null sem vínculo. */
+    planoProdutoSlug: z.string().nullable(),
+    /** Estado da assinatura (null = checkout criado, 1º ciclo não aprovado). */
+    statusAssinatura: vitrineAssinaturaStatusSchema.nullable(),
+    /** ISO da próxima cobrança prevista (null enquanto desconhecida). */
+    proximaCobranca: z.string().nullable(),
+    /** Ciclos aprovados lançados no razão (R2/R3). */
+    mesesPagos: z.number().int().nonnegative(),
+    /** true quando 'inadimplente' OU 'ativa' com cobrança vencida (R7). */
+    atrasada: z.boolean(),
+    /**
+     * Valor do ciclo em centavos lido do core PARA EXIBIÇÃO (pricing-ssot —
+     * join só leitura; null quando o plano não tem vínculo/preço).
+     */
+    valorCicloCentavos: z.number().int().nonnegative().nullable(),
+    /** Devido agora em centavos (0 quando não atrasada; exibição). */
+    valorDevidoCentavos: z.number().int().nonnegative(),
+  })
+  .strict()
+export type VitrineAssinaturaAdminItem = z.infer<
+  typeof vitrineAssinaturaAdminItemSchema
+>
+
+/** Resposta da lista paginada de assinaturas do admin. */
+export const vitrineAssinaturaAdminListaSchema = z
+  .object({
+    itens: z.array(vitrineAssinaturaAdminItemSchema),
+    /** Total de assinaturas que passam pelo filtro (antes da paginação). */
+    total: z.number().int().nonnegative(),
+    page: z.number().int().positive(),
+    pageSize: z.number().int().positive(),
+  })
+  .strict()
+export type VitrineAssinaturaAdminLista = z.infer<
+  typeof vitrineAssinaturaAdminListaSchema
+>
+
+/**
+ * Entrada do lançamento manual (PIX avulso recebido, R7). `instalamento`
+ * é OPCIONAL — sem ele o service usa o ciclo em aberto (máximo lançado + 1);
+ * quando enviado, precisa casar com ele (trava do razão). `referenciaMes`
+ * (YYYY-MM) é a competência; ausente, cai no mês da `dataPagamento`.
+ * `assetComprovanteId` vem da rota de upload de comprovante (assets).
+ */
+export const vitrineLancamentoManualInputSchema = z
+  .object({
+    pedidoId: z.number().int().positive(),
+    instalamento: z.number().int().positive().optional(),
+    referenciaMes: z
+      .string()
+      .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "referenciaMes deve ser YYYY-MM")
+      .optional(),
+    valorCentavos: z.number().int().positive(),
+    /** ISO datetime da data do PIX; ausente = agora. */
+    dataPagamento: z.string().datetime().optional(),
+    /** Justificativa auditável (coluna `motivo`) — obrigatória no manual. */
+    motivo: z.string().trim().min(3).max(255),
+    assetComprovanteId: z.number().int().positive().optional(),
+  })
+  .strict()
+export type VitrineLancamentoManualInput = z.infer<
+  typeof vitrineLancamentoManualInputSchema
+>
+
+/** Resposta do lançamento manual (estado efetivo após a escrita). */
+export const vitrineLancamentoManualRespostaSchema = z
+  .object({
+    pagamentoId: z.number().int().positive(),
+    pedidoId: z.number().int().positive(),
+    /** Ciclo efetivamente lançado no razão. */
+    instalamento: z.number().int().positive(),
+    /** Competência gravada (ISO date UTC). */
+    referenciaMes: z.string(),
+    valorCentavos: z.number().int().positive(),
+    /** Estado da assinatura APÓS o lançamento ('cancelada' jamais figura aqui). */
+    statusAssinatura: vitrineAssinaturaStatusSchema,
+    /**
+     * true quando o lançamento partiu de 'inadimplente' e a reativação do
+     * console foi ACIONADA (fire-and-forget — o ciclo S6 re-tenta se o
+     * console falhar; nenhuma chamada ao PSP é feita no caminho manual).
+     */
+    reativacaoAcionada: z.boolean(),
+    /** Asset anexado, quando informado e válido. */
+    assetComprovanteId: z.number().int().positive().nullable(),
+    mensagem: z.string().min(1).max(600),
+  })
+  .strict()
+export type VitrineLancamentoManualResposta = z.infer<
+  typeof vitrineLancamentoManualRespostaSchema
+>
+
+/**
+ * Comprovante anexado a um lançamento manual — metadados do asset criado
+ * pela rota `POST /api/vitrine/assinaturas/comprovantes` (multipart). A
+ * `chave` é o endereço canônico no módulo de storage da plataforma
+ * (`asset/<id>/<arquivo>`); o binário nunca trafega por aqui.
+ */
+export const vitrineComprovanteAssetSchema = z
+  .object({
+    assetId: z.number().int().positive(),
+    tipo: z.enum(["imagem", "video", "audio", "roteiro", "slide_html", "outro"]),
+    mime: z.string(),
+    nomeOriginal: z.string(),
+    byteSize: z.number().int().nonnegative(),
+    chave: z.string(),
+  })
+  .strict()
+export type VitrineComprovanteAsset = z.infer<
+  typeof vitrineComprovanteAssetSchema
+>
+
+/**
+ * Leitura do comprovante pelo admin (preview): metadados + conteúdo em
+ * base64. A rota exige a trilogia admin; o conteúdo vem do storage da
+ * plataforma pela chave gravada no upload.
+ */
+export const vitrineComprovanteConteudoSchema = z
+  .object({
+    asset: vitrineComprovanteAssetSchema,
+    conteudoBase64: z.string(),
+  })
+  .strict()
+export type VitrineComprovanteConteudo = z.infer<
+  typeof vitrineComprovanteConteudoSchema
+>

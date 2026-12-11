@@ -309,6 +309,97 @@ describe("VitrinePublicaClient — criarCheckout", () => {
   })
 })
 
+// ── Assinatura: cancelar pela página de acompanhamento (tarefa 1268/S9) ───
+
+const respostaCancelarValida = {
+  statusAssinatura: "cancelada" as const,
+  assinaturaCanceladaEm: "2026-12-11T10:00:00.000Z",
+  mensagem: "Assinatura cancelada. Pagamentos já confirmados não são estornados.",
+}
+
+describe("VitrinePublicaClient — cancelarAssinatura (S9)", () => {
+  it("chama POST /vitrine/pedidos/:token/assinatura/cancelar sem token de sessão", async () => {
+    const request = vi.fn().mockResolvedValue(respostaCancelarValida)
+    const client = createVitrinePublicaClient({ request } as never)
+
+    await expect(client.cancelarAssinatura(TOKEN)).resolves.toEqual(respostaCancelarValida)
+    expect(request).toHaveBeenCalledWith(
+      "POST",
+      `/vitrine/pedidos/${TOKEN}/assinatura/cancelar`,
+      { auth: "none" },
+    )
+  })
+
+  it("codifica o token no path (sem injeção de rota)", async () => {
+    const request = vi.fn().mockResolvedValue(respostaCancelarValida)
+    const client = createVitrinePublicaClient({ request } as never)
+
+    await client.cancelarAssinatura("a/b?c")
+    expect(request).toHaveBeenCalledWith(
+      "POST",
+      "/vitrine/pedidos/a%2Fb%3Fc/assinatura/cancelar",
+      { auth: "none" },
+    )
+  })
+
+  it("resposta fora do contrato (chave extra) vira ApiClientError INVALID_RESPONSE", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValue({ ...respostaCancelarValida, paymentIdMp: "mp-999" })
+    const client = createVitrinePublicaClient({ request } as never)
+
+    await expect(client.cancelarAssinatura(TOKEN)).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    })
+  })
+
+  it("propaga 409 (sem assinatura / já cancelada) como ApiClientError do backend", async () => {
+    const request = vi
+      .fn()
+      .mockRejectedValue(
+        new ApiClientError(409, "CONFLICT", "Este pedido não tem assinatura recorrente."),
+      )
+    const client = createVitrinePublicaClient({ request } as never)
+
+    await expect(client.cancelarAssinatura(TOKEN)).rejects.toMatchObject({
+      status: 409,
+      message: "Este pedido não tem assinatura recorrente.",
+    })
+  })
+
+  it("acompanhar aceita historicoCobrancas (S9 aditivo) e rejeita linha com id do PSP", async () => {
+    const historico = [
+      {
+        instalamento: 1,
+        referenciaMes: "2026-11",
+        valorCentavos: 49900,
+        dataPagamento: "2026-11-10T12:00:00.000Z",
+        status: "aprovado" as const,
+      },
+    ]
+    const aceito = vi.fn().mockResolvedValue({
+      ...respostaAcompanhamentoValida,
+      statusAssinatura: "ativa",
+      historicoCobrancas: historico,
+    })
+    const clienteOk = createVitrinePublicaClient({ request: aceito } as never)
+    await expect(clienteOk.obterPedidoPorToken(TOKEN)).resolves.toMatchObject({
+      historicoCobrancas: historico,
+    })
+
+    // payment_id_mp jamais atravessa para o cliente: strict rejeita a linha.
+    const recusado = vi.fn().mockResolvedValue({
+      ...respostaAcompanhamentoValida,
+      statusAssinatura: "ativa",
+      historicoCobrancas: [{ ...historico[0], paymentIdMp: "mp-123" }],
+    })
+    const clienteRuim = createVitrinePublicaClient({ request: recusado } as never)
+    await expect(clienteRuim.obterPedidoPorToken(TOKEN)).rejects.toMatchObject({
+      code: "INVALID_RESPONSE",
+    })
+  })
+})
+
 // ── WhatsApp: pareamento QR e alcance (macro #10, posição 8/11 — subtarefa 2)
 
 const qrRespostaValida = {

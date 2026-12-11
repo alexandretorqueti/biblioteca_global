@@ -123,7 +123,7 @@ import {
 import {
   PSP_BILLING_GATEWAY,
   type BillingPayment,
-  type BillingSubscriptionInput,
+  type BillingPreapprovalInput,
   type PspBillingGateway,
 } from "../../billing/psp-billing.gateway"
 import {
@@ -302,7 +302,7 @@ describe.skipIf(!hasMysql)(
 
     // ── captures dos fakes ──
     const pagamentosStub = new Map<string, BillingPayment>()
-    const subscriptionsCriadas: BillingSubscriptionInput[] = []
+    const subscriptionsCriadas: BillingPreapprovalInput[] = []
     const kicksWorker: number[] = []
     // E-mails de pedido (tarefa 1158 — subtarefa 3): spy de contagem do ciclo
     // completo. O serviço real é substituído por este mock (zero SMTP), mas os
@@ -349,10 +349,14 @@ describe.skipIf(!hasMysql)(
         return { id: "cus-e2e-1" }
       },
       async createSubscription(input) {
+        void input
+        throw new Error("createSubscription (preference) não deve ser chamado pelo checkout da vitrine")
+      },
+      async createPreapproval(input) {
         subscriptionsCriadas.push(input)
         const n = subscriptionsCriadas.length
         return {
-          subscriptionId: `sub-e2e-${n}`,
+          preapprovalId: `sub-e2e-${n}`,
           checkoutUrl: `https://mp-sandbox.fake/checkout/sub-e2e-${n}`,
         }
       },
@@ -399,6 +403,20 @@ describe.skipIf(!hasMysql)(
           agentId,
           workspace: consoleState.agents.find((a) => a.id === agentId)?.workspace ?? "",
           files: files.map((file) => ({ name: file.name, missing: false })),
+        }
+      },
+      // GET .../files (tarefa 1268/S6): espelho do último estado escrito —
+      // nenhuma exclusão existe no stub (a interface não expõe delete).
+      async lerArquivosContexto(agentId) {
+        const ultima = [...consoleState.escritas].reverse().find((e) => e.agentId === agentId)
+        return {
+          agentId,
+          workspace: consoleState.agents.find((a) => a.id === agentId)?.workspace ?? "",
+          files: (ultima?.files ?? []).map((file) => ({
+            name: file.name,
+            missing: false,
+            content: file.content,
+          })),
         }
       },
     }
@@ -516,6 +534,7 @@ describe.skipIf(!hasMysql)(
             email: pedidos.email,
             telefone: pedidos.telefone,
             pagamentoId: pedidos.pagamentoId,
+            assinaturaId: pedidos.assinaturaId,
             linkAgente: pedidos.linkAgente,
             scriptEmbed: pedidos.scriptEmbed,
           })
@@ -779,12 +798,16 @@ describe.skipIf(!hasMysql)(
       const sub = subscriptionsCriadas[0]!
       expect(sub.externalReference).toBe(`vitrine-pedido:${pedidoA.id}`)
       expect(sub.cycle).toBe("monthly")
-      expect(sub.amountInCents).toBeGreaterThan(0)
+      // Assinatura recorrente real (1268/S3): primeira cobrança e recorrência
+      // positivas — recorrência exclui o setup do plano.
+      expect(sub.firstChargeAmountInCents).toBeGreaterThan(0)
+      expect(sub.recurringAmountInCents).toBeGreaterThan(0)
       expect(sub.checkoutSuccessUrl).toContain(`/vitrine-ia/pedido/${pedidoA.token}`)
 
       const linha = await linhaPedido(pedidoA.id)
       expect(linha?.status).toBe("aguardando_pagamento")
       expect(linha?.pagamentoId).toBe("sub-e2e-1")
+      expect(linha?.assinaturaId).toBe("sub-e2e-1")
 
       const acompanharRes = await acompanhar(pedidoA.token)
       expect(vitrinePedidoAcompanhamentoSchema.parse(acompanharRes.body).status).toBe(

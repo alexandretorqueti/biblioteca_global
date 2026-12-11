@@ -41,12 +41,14 @@ import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
 import { vitrineCheckoutRespostaSchema } from "@biblioteca-global/shared"
 import {
   alertasFalhas,
+  pagamentosPedido,
   pedidos,
   planos,
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import { EnvService } from "../../../config/env.service"
 import type { ConfigService } from "@nestjs/config"
 import type {
+  BillingPreapprovalInput,
   BillingSubscriptionInput,
   PspBillingGateway,
 } from "../../billing/psp-billing.gateway"
@@ -156,6 +158,7 @@ function criarColunaPorCampo(tabela: unknown): Map<string, string> {
 const COLUNA_POR_CAMPO: Record<string, Map<string, string>> = {
   [getTableName(pedidos)]: criarColunaPorCampo(pedidos),
   [getTableName(planos)]: criarColunaPorCampo(planos),
+  [getTableName(pagamentosPedido)]: criarColunaPorCampo(pagamentosPedido),
 }
 
 // ============================================================================
@@ -170,6 +173,8 @@ class DbFake {
   updates = 0
   /** Inserts em alertas_falha (evidência persistida do alerta-Global). */
   linhasAlertas: Registro[] = []
+  /** Razão de cobranças (1268/S4) — UNIQUE payment_id_mp simulada de verdade. */
+  linhasPagamentos: Registro[] = []
 
   seedPlano(id: number, planoProdutoSlug: string | null = `p${id}`) {
     this.linhasPlanos.push({ id, nome: `Plano ${id}`, plano_produto_slug: planoProdutoSlug })
@@ -214,10 +219,30 @@ class DbFake {
           },
         })
         return {
-          from: () => ({
-            innerJoin: () => ({ where: cadeias }),
-            where: cadeias,
-          }),
+          from: (tabela: unknown) => {
+            // pagamentos_pedido (1268/S4): consulta do razão por pedido_id.
+            if (getTableName(tabela as never) === getTableName(pagamentosPedido)) {
+              const cadeiasPag = (cond: unknown) => ({
+                limit: (n: number) => {
+                  const filtradas = this.linhasPagamentos.filter((l) => casaWhere(cond, l))
+                  return Promise.resolve(
+                    filtradas.slice(0, n).map((l) => {
+                      const saida: Registro = {}
+                      for (const [alias, coluna] of Object.entries(proj)) {
+                        saida[alias] = l[(coluna as Column).name] ?? null
+                      }
+                      return saida
+                    }),
+                  )
+                },
+              })
+              return { where: cadeiasPag }
+            }
+            return {
+              innerJoin: () => ({ where: cadeias }),
+              where: cadeias,
+            }
+          },
           where: cadeias,
         }
       },
@@ -253,6 +278,43 @@ class DbFake {
             },
           }
         }
+        if (getTableName(tabela as never) === getTableName(pagamentosPedido)) {
+          // pagamentos_pedido (1268/S4): UNIQUE payment_id_mp real — insert novo
+          // affectedRows 1; colisão aplica o set (0 = nada mudou, 2 = mudou),
+          // exatamente como o mysql2 devolve ao driver.
+          const mapa = COLUNA_POR_CAMPO[getTableName(pagamentosPedido)]!
+          const prometer = (affectedRows: number) =>
+            Promise.resolve([{ affectedRows, insertId: 0 }])
+          return {
+            values: (linhaCamel: Registro) => {
+              const registro: Registro = {}
+              for (const [campo, valor] of Object.entries(linhaCamel)) {
+                registro[mapa.get(campo) ?? campo] = valor
+              }
+              const existente =
+                registro.payment_id_mp == null
+                  ? undefined
+                  : this.linhasPagamentos.find(
+                      (l) => String(l.payment_id_mp) === String(registro.payment_id_mp),
+                    )
+              if (existente) {
+                return {
+                  onDuplicateKeyUpdate: (clausula: { set?: Registro }) => {
+                    let mudou = false
+                    for (const [campo, valor] of Object.entries(clausula?.set ?? {})) {
+                      const chave = mapa.get(campo) ?? campo
+                      if (existente[chave] !== valor) mudou = true
+                      existente[chave] = valor
+                    }
+                    return prometer(mudou ? 2 : 0)
+                  },
+                }
+              }
+              this.linhasPagamentos.push(registro)
+              return { onDuplicateKeyUpdate: () => prometer(1) }
+            },
+          }
+        }
         throw new Error(`insert não é usado nestes specs (${getTableName(tabela as never)})`)
       },
     }
@@ -265,7 +327,7 @@ class DbFake {
 
 class GatewayStub implements PspBillingGateway {
   createCustomerCalls: Array<Record<string, unknown>> = []
-  createSubscriptionCalls: Array<Record<string, unknown>> = []
+  createPreapprovalCalls: Array<Record<string, unknown>> = []
   getPaymentCalls: string[] = []
   validateCalls = 0
 
@@ -275,7 +337,12 @@ class GatewayStub implements PspBillingGateway {
   pagamentoExternalReference: string | undefined = undefined
   falharGetPayment = false
   falharGetPaymentComHttp: number | undefined = undefined
-  falharCreateSubscription = false
+  falharCreatePreapproval = false
+  /** Campos extras do payment reconfirmado (1268/S4: renovação usa valor/datas/assinatura). */
+  pagamentoExtras: Record<string, unknown> = {}
+  /** next_payment_date informado pelo PSP (ausente → fallback de ciclo). */
+  proximaCobrancaPsp: string | undefined = undefined
+  falharGetPreapprovalState = false
   private seq = 0
 
   async createCustomer(input: { externalReference: string; name: string; email: string }) {
@@ -283,18 +350,35 @@ class GatewayStub implements PspBillingGateway {
     return { id: `customer-${input.externalReference}` }
   }
 
-  async createSubscription(input: BillingSubscriptionInput) {
-    this.createSubscriptionCalls.push(input as unknown as Record<string, unknown>)
-    if (this.falharCreateSubscription) throw new Error("gateway indisponível")
+  async createSubscription(input: BillingSubscriptionInput): Promise<never> {
+    // Tripwire anti-regressão (1268/S3): o checkout da vitrine usa assinatura
+    // recorrente real (preapproval). Se algo voltar a criar preference aqui,
+    // os specs de checkout falham com clareza.
+    void input
+    throw new Error("createSubscription (preference) não deve ser chamado pelo checkout da vitrine")
+  }
+
+  async createPreapproval(input: BillingPreapprovalInput) {
+    this.createPreapprovalCalls.push(input as unknown as Record<string, unknown>)
+    if (this.falharCreatePreapproval) throw new Error("gateway indisponível")
     this.seq += 1
     return {
-      subscriptionId: `preferencia-${this.seq}`,
-      checkoutUrl: `https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=preferencia-${this.seq}`,
+      preapprovalId: `assinatura-${this.seq}`,
+      checkoutUrl: `https://www.mercadopago.com.br/preapproval/v1/checkout?id=assinatura-${this.seq}`,
     }
   }
 
   async getSubscription(subscriptionId: string) {
     return { id: subscriptionId, status: "active" }
+  }
+
+  async getPreapprovalState(preapprovalId: string) {
+    if (this.falharGetPreapprovalState) throw new Error("consulta de assinatura indisponível")
+    return {
+      id: preapprovalId,
+      status: "authorized",
+      ...(this.proximaCobrancaPsp !== undefined ? { nextPaymentDate: this.proximaCobrancaPsp } : {}),
+    }
   }
 
   async getPayment(paymentId: string) {
@@ -313,6 +397,7 @@ class GatewayStub implements PspBillingGateway {
       ...(this.pagamentoExternalReference !== undefined
         ? { externalReference: this.pagamentoExternalReference }
         : {}),
+      ...this.pagamentoExtras,
     }
   }
 
@@ -463,7 +548,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
     chamadasDb = h.chamadasObterDb
   })
 
-  it("move criado→aguardando_pagamento, grava o id da preferência e responde no contrato strict", async () => {
+  it("move criado→aguardando_pagamento, grava os ids da assinatura e responde no contrato strict", async () => {
     db.seedPedido(pedidoBase({}))
     const resposta = await service.criarCheckout(tokenA)
 
@@ -472,36 +557,45 @@ describe("VitrinePedidosService.criarCheckout", () => {
     expect(resposta.status).toBe("aguardando_pagamento")
     expect(vitrineCheckoutRespostaSchema.safeParse(resposta).success).toBe(true)
 
-    const subCall = gateway.createSubscriptionCalls[0]!
+    const preCall = gateway.createPreapprovalCalls[0]!
     expect(gateway.createCustomerCalls[0]).toMatchObject({
       externalReference: "vitrine-pedido:100",
       name: "João Silva",
       email: "joao@exemplo.com.br",
     })
-    expect(subCall.externalReference).toBe("vitrine-pedido:100")
-    expect(subCall.amountInCents).toBe(9990)
-    expect(subCall.currency).toBe("BRL")
-    expect(subCall.cycle).toBe("monthly")
-    expect(subCall.customerId).toBe("customer-vitrine-pedido:100")
+    expect(preCall.externalReference).toBe("vitrine-pedido:100")
+    // Assinatura recorrente REAL (1268/S3): primeira = setup + 1ª mensal;
+    // recorrência = mensalidade, frequência mensal (ciclo mensal sem setup).
+    expect(preCall.firstChargeAmountInCents).toBe(9990)
+    expect(preCall.recurringAmountInCents).toBe(9990)
+    expect(preCall.currency).toBe("BRL")
+    expect(preCall.cycle).toBe("monthly")
+    expect(preCall.payerEmail).toBe("joao@exemplo.com.br")
 
     const linha = db.linhaDe(tokenA)!
     expect(linha.status).toBe("aguardando_pagamento")
-    // pagamento_id = id da preferência do gateway (NUNCA o external_reference)
-    expect(linha.pagamento_id).toBe("preferencia-1")
+    // assinatura_id = preapproval do gateway; pagamento_id continua gravado
+    // (compatibilidade com consumidores atuais — NUNCA o external_reference)
+    expect(linha.assinatura_id).toBe("assinatura-1")
+    expect(linha.pagamento_id).toBe("assinatura-1")
   })
 
   it("valor anual CONFIRMADO (#1698): mensal × 12 sem desconto, em centavos", async () => {
     db.seedPedido(pedidoBase({ id: 101, token_acompanhamento: tokenB, ciclo: "anual" }))
     await service.criarCheckout(tokenB)
-    const subCall = gateway.createSubscriptionCalls[0]!
-    expect(subCall.amountInCents).toBe(119880) // 99.90 × 12 × 100
-    expect(subCall.cycle).toBe("yearly")
+    const preCall = gateway.createPreapprovalCalls[0]!
+    // anual = recorrência de 12 meses pelo total anual (regra de soma vigente);
+    // primeira cobrança idêntica à regra #1698 (sem setup neste plano).
+    expect(preCall.firstChargeAmountInCents).toBe(119880) // 99.90 × 12 × 100
+    expect(preCall.recurringAmountInCents).toBe(119880)
+    expect(preCall.cycle).toBe("yearly")
   })
 
   it("setup soma no valor: mensal com e sem setup, anual com setup", async () => {
     db.seedPedido(pedidoBase({ id: 102, plano_id: 11, token_acompanhamento: tokenC }))
     await service.criarCheckout(tokenC)
-    expect(gateway.createSubscriptionCalls[0]!.amountInCents).toBe(14990) // (50 + 99.90) × 100
+    expect(gateway.createPreapprovalCalls[0]!.firstChargeAmountInCents).toBe(14990) // (50 + 99.90) × 100
+    expect(gateway.createPreapprovalCalls[0]!.recurringAmountInCents).toBe(9990) // recorrência exclui o setup
 
     // R1/R2: 1 e-mail de 'aguardando pagamento' por transição REAL de status
     await vi.waitFor(() => expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(1))
@@ -515,18 +609,19 @@ describe("VitrinePedidosService.criarCheckout", () => {
       pedidoBase({ id: 103, plano_id: 11, ciclo: "anual", token_acompanhamento: tokenD }),
     )
     await service.criarCheckout(tokenD)
-    expect(gateway.createSubscriptionCalls[1]!.amountInCents).toBe(124880) // (50 + 99.90×12) × 100
+    expect(gateway.createPreapprovalCalls[1]!.firstChargeAmountInCents).toBe(124880) // (50 + 99.90×12) × 100
+    expect(gateway.createPreapprovalCalls[1]!.recurringAmountInCents).toBe(119880) // 12 × mensal
   })
 
   it("checkout repetido em pedido já aguardando_pagamento NÃO reenvia e-mail (idempotência a clique)", async () => {
     db.seedPedido(pedidoBase({ id: 104, status: "aguardando_pagamento", pagamento_id: "p0", token_acompanhamento: tokenE }))
     await service.criarCheckout(tokenE)
     await service.criarCheckout(tokenE)
-    await vi.waitFor(() => expect(gateway.createSubscriptionCalls).toHaveLength(2))
+    await vi.waitFor(() => expect(gateway.createPreapprovalCalls).toHaveLength(2))
     expect(emails.enviarMudancaStatus).toHaveBeenCalledTimes(0)
   })
 
-  it("re-checkout em aguardando_pagamento mantém o status e atualiza o id da preferência", async () => {
+  it("re-checkout em aguardando_pagamento mantém o status e atualiza os ids da assinatura", async () => {
     db.seedPedido(
       pedidoBase({ status: "aguardando_pagamento", pagamento_id: "preferencia-antiga" }),
     )
@@ -534,7 +629,8 @@ describe("VitrinePedidosService.criarCheckout", () => {
     expect(resposta.status).toBe("aguardando_pagamento")
     const linha = db.linhaDe(tokenA)!
     expect(linha.status).toBe("aguardando_pagamento")
-    expect(linha.pagamento_id).toBe("preferencia-1")
+    expect(linha.pagamento_id).toBe("assinatura-1")
+    expect(linha.assinatura_id).toBe("assinatura-1")
   })
 
   it.each(["pago", "provisionando", "entregue", "falha"] as const)(
@@ -543,7 +639,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
       db.seedPedido(pedidoBase({ status, pagamento_id: "pay-anterior" }))
       await expect(service.criarCheckout(tokenA)).rejects.toThrow(ConflictException)
       expect(gateway.createCustomerCalls).toHaveLength(0)
-      expect(gateway.createSubscriptionCalls).toHaveLength(0)
+      expect(gateway.createPreapprovalCalls).toHaveLength(0)
       expect(db.updates).toBe(0)
       expect(db.linhaDe(tokenA)!.status).toBe(status)
     },
@@ -563,7 +659,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
 
   it("falha do gateway → 400 e o pedido permanece 'criado' (sem transição)", async () => {
     db.seedPedido(pedidoBase({}))
-    gateway.falharCreateSubscription = true
+    gateway.falharCreatePreapproval = true
     await expect(service.criarCheckout(tokenA)).rejects.toThrow(BadRequestException)
     expect(db.linhaDe(tokenA)!.status).toBe("criado")
     expect(db.updates).toBe(0)
@@ -572,7 +668,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
   it("plano com valor zerado → 400 e nenhuma chamada de subscription", async () => {
     db.seedPedido(pedidoBase({ plano_id: 12 }))
     await expect(service.criarCheckout(tokenA)).rejects.toThrow(BadRequestException)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.linhaDe(tokenA)!.status).toBe("criado")
   })
 
@@ -591,7 +687,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
       const msg = await service.criarCheckout(token).catch((e: unknown) => (e as Error).message)
       expect(msg).toBe("Plano sem preço interno.")
     }
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
   })
 
   it("plano com slug de teste (R5) → 400 'plano sem preço interno' SEM consultar o core (nunca cobrar plano de teste)", async () => {
@@ -604,7 +700,7 @@ describe("VitrinePedidosService.criarCheckout", () => {
       expect(msg).toContain("Plano sem preço interno")
     }
     expect(gateway.createCustomerCalls).toHaveLength(0)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.updates).toBe(0)
   })
 
@@ -617,25 +713,27 @@ describe("VitrinePedidosService.criarCheckout", () => {
     db.seedProduto("pro", 59700, 250000)
     db.seedPedido(pedidoBase({ id: 500, plano_id: 20, token_acompanhamento: tokenPro }))
     await service.criarCheckout(tokenPro)
-    expect(gateway.createSubscriptionCalls[0]!.amountInCents).toBe(309700)
-    expect(gateway.createSubscriptionCalls[0]!.cycle).toBe("monthly")
-    // anual: (250000 + 59700 × 12) = 966400 centavos
+    expect(gateway.createPreapprovalCalls[0]!.firstChargeAmountInCents).toBe(309700)
+    expect(gateway.createPreapprovalCalls[0]!.recurringAmountInCents).toBe(59700)
+    expect(gateway.createPreapprovalCalls[0]!.cycle).toBe("monthly")
+    // anual: (250000 + 59700 × 12) = 966400 centavos; recorrência = 12 × mensal
     db.seedPedido(
       pedidoBase({ id: 501, plano_id: 20, ciclo: "anual", token_acompanhamento: tokenProAnual }),
     )
     await service.criarCheckout(tokenProAnual)
-    expect(gateway.createSubscriptionCalls[1]!.amountInCents).toBe(966400)
-    expect(gateway.createSubscriptionCalls[1]!.cycle).toBe("yearly")
+    expect(gateway.createPreapprovalCalls[1]!.firstChargeAmountInCents).toBe(966400)
+    expect(gateway.createPreapprovalCalls[1]!.recurringAmountInCents).toBe(716400)
+    expect(gateway.createPreapprovalCalls[1]!.cycle).toBe("yearly")
   })
 
   it("back_urls apontam para a tela de acompanhamento com o token", async () => {
     db.seedPedido(pedidoBase({ token_acompanhamento: tokenF }))
     await service.criarCheckout(tokenF)
     const esperado = `${BASE_URL_WEB}/vitrine-ia/pedido/${tokenF}`
-    const subCall = gateway.createSubscriptionCalls[0]!
-    expect(subCall.checkoutSuccessUrl).toBe(esperado)
-    expect(subCall.checkoutFailureUrl).toBe(esperado)
-    expect(subCall.checkoutPendingUrl).toBe(esperado)
+    const preCall = gateway.createPreapprovalCalls[0]!
+    expect(preCall.checkoutSuccessUrl).toBe(esperado)
+    expect(preCall.checkoutFailureUrl).toBe(esperado)
+    expect(preCall.checkoutPendingUrl).toBe(esperado)
   })
 })
 
@@ -677,7 +775,7 @@ describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)
     expect((erro as Error).message).toContain("VITRINE_WEB_BASE_URL")
     // A guarda falha ANTES de qualquer chamada ao gateway (nenhum 400 opaco do MP).
     expect(gateway.createCustomerCalls).toHaveLength(0)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.updates).toBe(0)
   })
 
@@ -686,8 +784,8 @@ describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)
     db.seedPedido(pedidoBase({}))
     const resposta = await service.criarCheckout(tokenA)
     expect(resposta.status).toBe("aguardando_pagamento")
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
-    expect(gateway.createSubscriptionCalls[0]!.checkoutSuccessUrl).toBe(
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls[0]!.checkoutSuccessUrl).toBe(
       `https://vitrine.example.test/vitrine-ia/pedido/${tokenA}`,
     )
   })
@@ -697,7 +795,7 @@ describe("VitrinePedidosService.criarCheckout — guarda HTTPS (PSP=mercadopago)
     db.seedPedido(pedidoBase({}))
     const resposta = await service.criarCheckout(tokenA)
     expect(resposta.status).toBe("aguardando_pagamento")
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
   })
 })
 
@@ -762,12 +860,12 @@ describe("VitrinePedidosService.criarCheckout — notification_url (tarefa 1242)
     return new VitrinePedidosService(vitrine, env, gateway, undefined, undefined, undefined)
   }
 
-  it("VITRINE_PSP_NOTIFICATION_URL definida → createSubscription recebe notificationUrl igual ao valor", async () => {
+  it("VITRINE_PSP_NOTIFICATION_URL definida → createPreapproval recebe notificationUrl igual ao valor", async () => {
     const service = montarComEnvReal({ VITRINE_PSP_NOTIFICATION_URL: URL_WEBHOOK_VITRINE })
     db.seedPedido(pedidoBase({}))
     await service.criarCheckout(tokenA)
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
-    expect(gateway.createSubscriptionCalls[0]!.notificationUrl).toBe(URL_WEBHOOK_VITRINE)
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls[0]!.notificationUrl).toBe(URL_WEBHOOK_VITRINE)
   })
 
   it("a URL de exemplo aponta para a ROTA DO WEBHOOK do controller (metadados Nest), não para outra rota", () => {
@@ -785,8 +883,8 @@ describe("VitrinePedidosService.criarCheckout — notification_url (tarefa 1242)
     const service = montarComEnvReal()
     db.seedPedido(pedidoBase({}))
     await service.criarCheckout(tokenA)
-    expect(gateway.createSubscriptionCalls).toHaveLength(1)
-    expect(gateway.createSubscriptionCalls[0]!).not.toHaveProperty("notificationUrl")
+    expect(gateway.createPreapprovalCalls).toHaveLength(1)
+    expect(gateway.createPreapprovalCalls[0]!).not.toHaveProperty("notificationUrl")
   })
 
   it.each([
@@ -800,7 +898,7 @@ describe("VitrinePedidosService.criarCheckout — notification_url (tarefa 1242)
     expect((erro as Error).message).toContain("VITRINE_PSP_NOTIFICATION_URL")
     // A guarda falha ANTES de qualquer chamada ao MP (nenhum 400 opaco).
     expect(gateway.createCustomerCalls).toHaveLength(0)
-    expect(gateway.createSubscriptionCalls).toHaveLength(0)
+    expect(gateway.createPreapprovalCalls).toHaveLength(0)
     expect(db.updates).toBe(0)
   })
 
@@ -1496,5 +1594,313 @@ describe("VitrinePedidosService.receberWebhook — payment.created (allowlist + 
     expect(gateway.getPaymentCalls).toEqual(["193177214187"])
     expect(db.updates).toBe(0)
     expect(db.linhaDe(tokenA)!.status).toBe("aguardando_pagamento")
+  })
+})
+
+// ============================================================================
+// Renovação de assinatura via webhook (tarefa 1268/S4) — lançamento mensal
+// idempotente por payment_id_mp + estado da assinatura, SEM tocar pedidos.status
+// ============================================================================
+
+describe("VitrinePedidosService.receberWebhook — renovação de assinatura (1268/S4)", () => {
+  let db: DbFake
+  let gateway: GatewayStub
+  let service: VitrinePedidosService
+  let emails: { enviarConfirmacao: ReturnType<typeof vi.fn>; enviarMudancaStatus: ReturnType<typeof vi.fn> }
+  let ingest: { processarPedido: ReturnType<typeof vi.fn<(pedidoId: number) => Promise<void>>> }
+  let provisionamento: { processarPedido: ReturnType<typeof vi.fn<(pedidoId: number) => Promise<void>>> }
+
+  const ASSINATURA = "preapproval-42"
+  const VALOR = 8900
+  const DATA_APROVACAO = "2026-12-05T15:00:00.000Z"
+
+  beforeEach(() => {
+    db = new DbFake()
+    db.seedPlano(10)
+    db.seedProduto("p10", 9990)
+    gateway = new GatewayStub()
+    gateway.pagamentoExternalReference = "vitrine-pedido:200"
+    gateway.pagamentoExtras = {
+      preapprovalId: ASSINATURA,
+      transactionAmountInCents: VALOR,
+      dateApproved: DATA_APROVACAO,
+    }
+    gateway.proximaCobrancaPsp = "2027-01-05T15:00:00.000Z"
+    ingest = { processarPedido: vi.fn<(pedidoId: number) => Promise<void>>(async () => undefined) }
+    provisionamento = { processarPedido: vi.fn<(pedidoId: number) => Promise<void>>(async () => undefined) }
+    const h = montar(db, gateway, undefined, { ingest, provisionamento })
+    service = h.service
+    emails = h.emails
+  })
+
+  function pedidoPagoAssinado(overrides: Registro = {}) {
+    db.seedPedido(
+      pedidoBase({
+        id: 200,
+        status: "pago",
+        pagamento_id: "pay-100",
+        assinatura_id: ASSINATURA,
+        meses_pagos: 0,
+        ...overrides,
+      }),
+    )
+  }
+
+  function evento(paymentId = "pay-200") {
+    return webhookPayload({ data: { id: paymentId } })
+  }
+
+  it("renovação aprovada lança o ciclo com dados reconfirmados e avança o estado da assinatura", async () => {
+    pedidoPagoAssinado()
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida", "req-1")).resolves.toEqual({
+      received: true,
+    })
+
+    // Lançamento SEMPRE com o status reconfirmado do getPayment (nunca o alegado).
+    expect(gateway.getPaymentCalls).toEqual(["pay-200"])
+    expect(db.linhasPagamentos).toHaveLength(1)
+    const lancamento = db.linhasPagamentos[0]!
+    expect(lancamento).toMatchObject({
+      pedido_id: 200,
+      instalamento: 1,
+      valor_centavos: VALOR,
+      payment_id_mp: "pay-200",
+      origem: "webhook",
+      status: "aprovado",
+    })
+    expect(lancamento.referencia_mes).toEqual(new Date(Date.UTC(2026, 11, 5)))
+    expect(lancamento.data_pagamento).toEqual(new Date(DATA_APROVACAO))
+
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.meses_pagos).toBe(1)
+    expect(linha.proxima_cobranca).toEqual(new Date("2027-01-05T15:00:00.000Z"))
+    expect(linha.status_assinatura).toBe("ativa")
+    // Selos R9: pedidos.status e pagamento_id intocados; zero e-mail/ingest/kick.
+    expect(linha.status).toBe("pago")
+    expect(linha.pagamento_id).toBe("pay-100")
+    expect(emails.enviarMudancaStatus).not.toHaveBeenCalled()
+    expect(emails.enviarConfirmacao).not.toHaveBeenCalled()
+    expect(ingest.processarPedido).not.toHaveBeenCalled()
+    expect(provisionamento.processarPedido).not.toHaveBeenCalled()
+  })
+
+  it("inserção dupla pelo payment_id_mp não duplica o lançamento nem incrementa meses_pagos", async () => {
+    pedidoPagoAssinado()
+    const { payload, rawBody } = evento()
+
+    const primeira = await service.receberWebhook(payload, rawBody, "sig-valida", "req-1")
+    const segunda = await service.receberWebhook(payload, rawBody, "sig-valida", "req-2")
+
+    expect(primeira).toEqual({ received: true })
+    expect(segunda).toEqual({ received: true, duplicate: true })
+    expect(db.linhasPagamentos).toHaveLength(1)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(1)
+  })
+
+  it("payment sem external_reference casa pedidos.assinatura_id via preapproval_id reconfirmado", async () => {
+    pedidoPagoAssinado()
+    gateway.pagamentoExternalReference = undefined
+    const { payload, rawBody } = evento("pay-300")
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    expect(db.linhasPagamentos).toHaveLength(1)
+    expect(db.linhasPagamentos[0]!.payment_id_mp).toBe("pay-300")
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(1)
+  })
+
+  it("preapproval_id de outra assinatura não lança nada (200 duplicate)", async () => {
+    pedidoPagoAssinado()
+    gateway.pagamentoExtras = { ...gateway.pagamentoExtras, preapprovalId: "preapproval-999" }
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(0)
+  })
+
+  it("pedido legado (sem assinatura_id) mantém o duplicate de sempre e nenhuma linha no razão", async () => {
+    db.seedPedido(pedidoBase({ id: 200, status: "pago", pagamento_id: "pay-100" }))
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+  })
+
+  it("redelivery do payment que fechou o pedido não vira lançamento mesmo com assinatura real", async () => {
+    pedidoPagoAssinado()
+    const { payload, rawBody } = evento("pay-100")
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(0)
+  })
+
+  it("assinatura cancelada recebe o lançamento do dinheiro mas jamais reativa", async () => {
+    pedidoPagoAssinado({ status_assinatura: "cancelada" })
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    expect(db.linhasPagamentos).toHaveLength(1)
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status_assinatura).toBe("cancelada")
+    expect(linha.meses_pagos).toBe(1)
+  })
+
+  it("regularização reativa: inadimplente → ativa, inadimplente_desde limpa, provisionando intacto", async () => {
+    pedidoPagoAssinado({
+      status: "provisionando",
+      status_assinatura: "inadimplente",
+      inadimplente_desde: new Date("2026-11-20T00:00:00.000Z"),
+    })
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    const linha = db.linhaDe(tokenA)!
+    expect(linha.status_assinatura).toBe("ativa")
+    expect(linha.inadimplente_desde).toBeNull()
+    expect(linha.status).toBe("provisionando")
+  })
+
+  it("instalamento segue o maior existente no razão (lançamento manual não colide)", async () => {
+    pedidoPagoAssinado({ meses_pagos: 1 })
+    db.linhasPagamentos.push({
+      pedido_id: 200,
+      instalamento: 1,
+      referencia_mes: "2026-11-05",
+      valor_centavos: VALOR,
+      payment_id_mp: null,
+      origem: "manual",
+      status: "aprovado",
+      data_pagamento: new Date("2026-11-05T10:00:00.000Z"),
+    })
+    const { payload, rawBody } = evento()
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(db.linhasPagamentos).toHaveLength(2)
+    expect(db.linhasPagamentos[1]!.instalamento).toBe(2)
+    expect(db.linhasPagamentos[1]!.payment_id_mp).toBe("pay-200")
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(2)
+  })
+
+  it("anual sem next_payment_date: proxima_cobranca = data do payment + 12 meses; competência cai para date_created", async () => {
+    pedidoPagoAssinado({ ciclo: "anual" })
+    gateway.proximaCobrancaPsp = undefined
+    gateway.pagamentoExtras = {
+      preapprovalId: ASSINATURA,
+      transactionAmountInCents: 106800,
+      dateCreated: "2026-10-31T12:00:00.000Z",
+    }
+    const { payload, rawBody } = evento("pay-777")
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    const lancamento = db.linhasPagamentos[0]!
+    expect(lancamento.referencia_mes).toEqual(new Date(Date.UTC(2026, 9, 31)))
+    expect(lancamento.valor_centavos).toBe(106800)
+    expect(lancamento.data_pagamento).toEqual(new Date("2026-10-31T12:00:00.000Z"))
+    expect(db.linhaDe(tokenA)!.proxima_cobranca).toEqual(new Date("2027-10-31T12:00:00.000Z"))
+  })
+
+  it("valor do lançamento é o do payment reconfirmado, não o do plano", async () => {
+    pedidoPagoAssinado()
+    // plano p10 custa 9990; o payment reconfirmado traz 8900 (ex.: desconto).
+    const { payload, rawBody } = evento()
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(db.linhasPagamentos[0]!.valor_centavos).toBe(VALOR)
+  })
+
+  it("payment sem valor cai para a recorrência do plano no ciclo do pedido", async () => {
+    pedidoPagoAssinado({ ciclo: "anual" })
+    gateway.pagamentoExtras = { preapprovalId: ASSINATURA, dateApproved: DATA_APROVACAO }
+    const { payload, rawBody } = evento()
+
+    await service.receberWebhook(payload, rawBody, "sig-valida")
+
+    expect(db.linhasPagamentos[0]!.valor_centavos).toBe(9990 * 12)
+  })
+
+  it("sem valor no payment e sem preço de plano: erro em log, 200 duplicate e NENHUM lançamento", async () => {
+    db.seedPlano(12, "p12-orfao") // sem linha em core.planos_produto
+    db.seedPedido(
+      pedidoBase({
+        id: 200,
+        plano_id: 12,
+        status: "pago",
+        pagamento_id: "pay-100",
+        assinatura_id: ASSINATURA,
+        meses_pagos: 0,
+      }),
+    )
+    gateway.pagamentoExtras = { preapprovalId: ASSINATURA, dateApproved: DATA_APROVACAO }
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.linhaDe(tokenA)!.meses_pagos).toBe(0)
+    expect(logsCapturados.some((m) => m.includes("lançamento adiado"))).toBe(true)
+  })
+
+  it("falha na consulta do preapproval não impede o lançamento: fallback mensal com log de erro", async () => {
+    pedidoPagoAssinado()
+    gateway.falharGetPreapprovalState = true
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+
+    expect(db.linhasPagamentos).toHaveLength(1)
+    expect(db.linhaDe(tokenA)!.proxima_cobranca).toEqual(new Date("2027-01-05T15:00:00.000Z"))
+    expect(logsCapturados.some((m) => m.includes("Próxima cobrança indisponível"))).toBe(true)
+  })
+
+  it("pedido em 'falha' não recebe lançamento de renovação", async () => {
+    pedidoPagoAssinado({ status: "falha" })
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+      duplicate: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+  })
+
+  it("evento sem vínculo (sem referência e sem preapproval) segue 200 sem efeito e sem tocar o banco", async () => {
+    pedidoPagoAssinado()
+    gateway.pagamentoExternalReference = undefined
+    gateway.pagamentoExtras = { transactionAmountInCents: VALOR }
+    const { payload, rawBody } = evento()
+
+    await expect(service.receberWebhook(payload, rawBody, "sig-valida")).resolves.toEqual({
+      received: true,
+    })
+    expect(db.linhasPagamentos).toHaveLength(0)
+    expect(db.updates).toBe(0)
   })
 })

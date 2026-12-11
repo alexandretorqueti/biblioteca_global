@@ -54,6 +54,7 @@ function fakeTransporte(listagem: unknown = { agents: [] }): OpenClawConsoleTran
   listarAgentes: ReturnType<typeof vi.fn<() => Promise<unknown>>>
   criarAgente: ReturnType<typeof vi.fn<(body: CriarAgenteRequest) => Promise<unknown>>>
   escreverArquivosContexto: ReturnType<typeof vi.fn<(agentId: string, files: ArquivosContexto) => Promise<unknown>>>
+  lerArquivosContexto: ReturnType<typeof vi.fn<(agentId: string) => Promise<unknown>>>
 } {
   return {
     listarAgentes: vi.fn<() => Promise<unknown>>().mockResolvedValue(listagem),
@@ -62,6 +63,15 @@ function fakeTransporte(listagem: unknown = { agents: [] }): OpenClawConsoleTran
       .fn<(agentId: string, files: ArquivosContexto) => Promise<unknown>>()
       .mockResolvedValue({
         ok: true,
+        agentId: "agente-novo",
+        workspace: "/data/agentes/demo",
+        files: [{ name: "SOUL.md", missing: false, content: "oi" }],
+      }),
+    // Espelho do GET .../files (tarefa 1268/S6): estado padrão com SOUL.md
+    // legível — specs que dependem da leitura sobrescrevem o mock.
+    lerArquivosContexto: vi
+      .fn<(agentId: string) => Promise<unknown>>()
+      .mockResolvedValue({
         agentId: "agente-novo",
         workspace: "/data/agentes/demo",
         files: [{ name: "SOUL.md", missing: false, content: "oi" }],

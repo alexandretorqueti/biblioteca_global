@@ -559,6 +559,46 @@ export class EnvService {
     return value
   }
 
+  /**
+   * Intervalo do reconciliador de assinaturas da vitrine (ms — tarefa 1268/S5,
+   * R4): resgata webhooks de renovação perdidos reconfirmando pagamentos no
+   * PSP (idempotente por payment_id). Default 5 minutos, a paridade do
+   * `intervalMs` do BillingReconciler do módulo billing.
+   */
+  get vitrineAssinaturasReconcileIntervaloMs(): number {
+    const value = Number(
+      this.config.get<string>("VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS") ?? "300000",
+    )
+    if (!Number.isInteger(value) || value < 1000) {
+      throw new Error("VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS deve ser um inteiro ≥ 1000 ms")
+    }
+    return value
+  }
+
+  /**
+   * Dias de graça da inadimplência (tarefa 1268/S6 — R5): `proxima_cobranca`
+   * vencida há MAIS de N dias sem lançamento aprovado → status_assinatura
+   * 'inadimplente' + suspensão do atendente no console. Default 7; 0 é
+   * legítimo (suspende no dia seguinte ao vencimento). Paridade com os
+   * getters de intervalo da casa: variável AUSENTE cai no default; string
+   * VAZIA (`VAR=` no .env) é erro de configuração, nunca default.
+   */
+  get vitrineAssinaturaDiasGraca(): number {
+    const bruto = this.config.get<string>("VITRINE_ASSINATURA_DIAS_GRACA")
+    if (bruto === undefined || bruto === null) return 7
+    const texto = bruto.trim()
+    if (texto === "") {
+      throw new Error(
+        "VITRINE_ASSINATURA_DIAS_GRACA definido vazio — informe um inteiro entre 0 e 3650 dias (vazio não é default)",
+      )
+    }
+    const value = Number(texto)
+    if (!Number.isInteger(value) || value < 0 || value > 3650) {
+      throw new Error("VITRINE_ASSINATURA_DIAS_GRACA deve ser um inteiro entre 0 e 3650 dias")
+    }
+    return value
+  }
+
   // ── Marketing Global — agendador de publicação (macro #11, posição 7/14) ──
   // Default literal aqui pela MESMA razão de `vitrineProvisionamentoIntervaloMs`:
   // o `AgendadorPublicacaoService` lê o intervalo NO BOOT (onModuleInit →
