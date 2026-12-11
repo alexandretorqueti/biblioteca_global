@@ -43,13 +43,16 @@ import {
   UploadedFiles,
   UseFilters,
   UseInterceptors,
+  Optional,
+  ServiceUnavailableException,
 } from "@nestjs/common"
 import { FilesInterceptor } from "@nestjs/platform-express"
 import type { Request } from "express"
 import type {
   AgenteIdentidadePublica,
   VitrineAssinaturaCancelarResposta,
-  VitrineCheckoutResposta,
+  VitrineCheckoutRespostaPossivel,
+  VitrineCupomValidacaoResposta,
   VitrinePedidoAcompanhamento,
   VitrinePedidoCriacaoResposta,
   VitrinePublicaConteudo,
@@ -60,6 +63,7 @@ import {
   VitrinePedidosService,
   type ArquivoVitrineMultipart,
 } from "./vitrine-pedidos.service"
+import { VitrineCuponsService } from "./vitrine-cupons.service"
 import {
   VITRINE_MAX_ARQUIVOS_POR_PEDIDO,
   limiteUploadVitrineBytes,
@@ -71,6 +75,11 @@ export class VitrinePublicaController {
   constructor(
     private readonly service: VitrinePublicaService,
     private readonly pedidosService: VitrinePedidosService,
+    // Motor de cupons (tarefa 1269/S2 — rota POST /vitrine/cupons/validar).
+    // @Optional preserva as construções posicionais em 2 args dos specs
+    // anteriores; em runtime o provider vem do VitrinePublicaModule.
+    @Optional()
+    private readonly cuponsService?: VitrineCuponsService,
   ) {}
 
   @Public()
@@ -129,8 +138,30 @@ export class VitrinePublicaController {
   @Post("pedidos/:token/checkout")
   criarCheckout(
     @Param("token") token: string,
-  ): Promise<VitrineCheckoutResposta> {
+  ): Promise<VitrineCheckoutRespostaPossivel> {
     return this.pedidosService.criarCheckout(token)
+  }
+
+  /**
+   * Preview público de cupom (tarefa 1269/S2 — C3): valida o código digitado
+   * (ativo + validade + usos derivados + anti-abuso pelo e-mail informado) e
+   * devolve os descontos/duração e, com `plano`+`ciclo`, o total resultante.
+   * Cupom inválido NÃO é erro HTTP — responde `valido=false` com motivo
+   * enumerado e mensagem clara; a compra sem cupom jamais é bloqueada. Só
+   * entrada fora do contrato (formato) vira 400.
+   */
+  @Public()
+  @HttpCode(200)
+  @Post("cupons/validar")
+  validarCupom(
+    @Body() body: unknown,
+  ): Promise<VitrineCupomValidacaoResposta> {
+    if (!this.cuponsService) {
+      throw new ServiceUnavailableException(
+        "Validação de cupom indisponível no momento. A compra pode seguir sem cupom.",
+      );
+    }
+    return this.cuponsService.validarPublico(body)
   }
 
   /**

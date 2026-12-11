@@ -28,6 +28,7 @@
  */
 import { z } from "zod"
 import { isValidBrPhone } from "./canais-whatsapp"
+import { vitrineCupomMotivoValidacaoSchema } from "./vitrine-cupons"
 
 /** Ciclo de cobrança — espelha o enum `ciclo` de pedidos (schema.ts). */
 export const vitrinePedidoCicloSchema = z.enum(["mensal", "anual"])
@@ -119,6 +120,15 @@ export const vitrinePedidoDadosSchema = z
       .min(1, "Selecione um plano")
       .max(120, "Nome do plano deve ter no máximo 120 caracteres"),
     ciclo: vitrinePedidoCicloSchema,
+    /**
+     * Código de cupom digitado no formulário (tarefa 1269/S2 — C3/C4).
+     * Opcional: ausente ou vazio = compra sem cupom (fluxo legado
+     * byte-idêntico). A normalização/validação é do motor de cupons — aqui o
+     * campo só tem teto defensivo de tamanho; código inválido NUNCA bloqueia
+     * o pedido (ele segue sem desconto e o motivo volta em `cupom` na
+     * resposta).
+     */
+    cupom: z.string().trim().max(80).optional(),
     /** `text` no schema — sem maxLength; trim defensivo. */
     informacoesNegocio: z.string().trim().max(50_000).optional(),
     consentimentoLgpd: z.literal(true, {
@@ -158,6 +168,22 @@ export const vitrinePedidoCriacaoRespostaSchema = z
     status: z.literal("criado"),
     criadoEm: z.string().min(1),
     mensagem: z.string().min(1),
+    /**
+     * Resultado do cupom digitado (tarefa 1269/S2): presente SOMENTE quando
+     * o formulário enviou um código. `aplicado=true` ⇒ desconto válido
+     * registrado no pedido (uso contado + snapshot congelado das regras);
+     * `aplicado=false` ⇒ o pedido seguiu SEM desconto e `motivo`/`mensagem`
+     * explicam por quê (compra nunca bloqueada). Ausente = nenhum cupom foi
+     * digitado — corpo idêntico ao legado.
+     */
+    cupom: z
+      .object({
+        aplicado: z.boolean(),
+        motivo: vitrineCupomMotivoValidacaoSchema,
+        mensagem: z.string().min(1).max(300),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 export type VitrinePedidoCriacaoResposta = z.infer<
@@ -318,6 +344,37 @@ export const vitrineCheckoutRespostaSchema = z
   })
   .strict()
 export type VitrineCheckoutResposta = z.infer<typeof vitrineCheckoutRespostaSchema>
+
+/**
+ * Resposta do checkout quando o cupom zera a parcela (tarefa 1269/S2 —
+ * decisão do Alexandre: parcela zero pula o Mercado Pago): SEM `checkoutUrl`
+ * (strict rejeita a chave — não há para onde redirecionar) e com a indicação
+ * inequívoca de venda paga por cupom. O contrato legado
+ * (`vitrineCheckoutRespostaSchema`) permanece intacto: o fluxo com cobrança
+ * MP continua respondendo exatamente `checkoutUrl` + `aguardando_pagamento`.
+ */
+export const vitrineCheckoutCupomPagoRespostaSchema = z
+  .object({
+    status: z.literal("pago"),
+    /** Selo da origem: o PSP jamais foi chamado para este pedido. */
+    vendaPagaPorCupom: z.literal(true),
+    origemPagamento: z.literal("cupom"),
+    mensagem: z.string().min(1).max(300),
+  })
+  .strict()
+export type VitrineCheckoutCupomPagoResposta = z.infer<
+  typeof vitrineCheckoutCupomPagoRespostaSchema
+>
+
+/**
+ * União das respostas possíveis de `POST /vitrine/pedidos/:token/checkout`
+ * (disponibilizador discriminável pelo `status`): fluxo MP normal ou parcela
+ * zero paga por cupom. Consumidores devem tratar `status === "pago"` sem
+ * redirecionar (a venda já está paga e o provisionamento assume).
+ */
+export type VitrineCheckoutRespostaPossivel =
+  | VitrineCheckoutResposta
+  | VitrineCheckoutCupomPagoResposta
 
 /**
  * Resposta do cancelamento da assinatura recorrente (tarefa 1268/S7 — R6).

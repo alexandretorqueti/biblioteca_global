@@ -55,6 +55,7 @@ import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrineAssinaturasReconciler } from "./vitrine-assinaturas-reconciler"
 import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
+import { VitrineCuponsService } from "./vitrine-cupons.service"
 import { VitrinePedidosEmailModule } from "./vitrine-pedidos-email.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
 import { VitrinePublicaService } from "./vitrine-publica.service"
@@ -63,7 +64,7 @@ import { VitrinePedidosService } from "./vitrine-pedidos.service"
 @Module({
   imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
   controllers: [VitrinePublicaController],
-  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService],
-  exports: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasInadimplenciaService],
+  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService, VitrineCuponsService],
+  exports: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasInadimplenciaService, VitrineCuponsService],
 })
 export class VitrinePublicaModule {}

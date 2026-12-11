@@ -383,10 +383,30 @@ export type VitrineCupomSnapshotRegras = z.infer<
 // C3 — validação pública do código no formulário do pedido
 // ============================================================================
 
-/** Entrada da validação pública: somente o código digitado (demais dados do pedido seguem no multipart). */
+/**
+ * Entrada da validação pública: o código digitado (+ contexto opcional do
+ * formulário — tarefa 1269/S2). `email` habilita o preview anti-abuso
+ * (auto_cupom pelo canal de e-mail); `plano`+`ciclo` habilitam o total
+ * resultante do preview. Os três são opcionais por design: sem eles a
+ * resposta permanece o contrato original de `codigo` — a barreira
+ * definitiva de identidade continua na criação do pedido e no checkout.
+ */
 export const vitrineCupomValidacaoInputSchema = z
   .object({
     codigo: z.string().min(1, "Informe o código do cupom").max(80),
+    email: z
+      .string()
+      .trim()
+      .email("E-mail inválido")
+      .max(160, "E-mail deve ter no máximo 160 caracteres")
+      .optional(),
+    plano: z
+      .string()
+      .trim()
+      .min(1, "Selecione um plano")
+      .max(120, "Nome do plano deve ter no máximo 120 caracteres")
+      .optional(),
+    ciclo: z.enum(["mensal", "anual"]).optional(),
   })
   .strict()
 export type VitrineCupomValidacaoInput = z.infer<
@@ -409,6 +429,21 @@ export const vitrineCupomValidacaoRespostaSchema = z
     descontoSetupPct: vitrineCupomPercentualSchema.nullable(),
     descontoMensalidadePct: vitrineCupomPercentualSchema.nullable(),
     duracaoMeses: z.number().int().min(1).nullable(),
+    /**
+     * Preview monetário (tarefa 1269/S2): presente SOMENTE quando a entrada
+     * traz `plano`+`ciclo` e o preço-base resolve em core.planos_produto
+     * (pricing-ssot — nunca na tabela do projeto). `totalComDescontoCentavos`
+     * é a parcela cobrada AGORA (setup efetivo + mensalidades vigentes do
+     * ciclo); 0 ⇒ o checkout pula o PSP. `planoPrecos` é o plano mês a mês
+     * (C4) que a tarefa de recorrência consome. Sem contexto/preço, campos
+     * ficam ausentes (contrato original intacto).
+     */
+    precoSetupCentavos: z.number().int().nonnegative().nullable().optional(),
+    precoMensalCentavos: z.number().int().nonnegative().nullable().optional(),
+    totalOriginalCentavos: z.number().int().nonnegative().nullable().optional(),
+    totalComDescontoCentavos: z.number().int().nonnegative().nullable().optional(),
+    descontoTotalCentavos: z.number().int().nonnegative().nullable().optional(),
+    planoPrecos: vitrineCupomPlanoPrecosSchema.nullable().optional(),
   })
   .strict()
 export type VitrineCupomValidacaoResposta = z.infer<

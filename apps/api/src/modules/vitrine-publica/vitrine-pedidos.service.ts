@@ -36,6 +36,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -51,12 +52,16 @@ import {
   VITRINE_TOKEN_ACOMPANHAMENTO_REGEX,
   vitrineAssinaturaCancelarRespostaSchema,
   vitrineCheckoutRespostaSchema,
+  vitrineCheckoutCupomPagoRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDadosSchema,
   vitrinePedidoTextoLivreSchema,
   type VitrineAssinaturaCancelarResposta,
   type VitrineCheckoutResposta,
+  type VitrineCheckoutCupomPagoResposta,
+  type VitrineCupomMotivoValidacao,
+  type VitrineCupomSnapshotRegras,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
   type VitrineDocumentoTipoConteudo,
@@ -85,6 +90,14 @@ import {
 } from "../vitrine-provisionamento/provisionamento.worker"
 import { VitrinePedidosEmailService } from "./vitrine-pedidos-email.service"
 import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
+import {
+  MENSAGENS_RECUSA_CUPOM,
+  VITRINE_CUPOM_MENSAGEM_CORRIDA_ESGOTADO,
+  VITRINE_CUPOM_MENSAGEM_VALIDO,
+  VitrineCuponsService,
+  type CupomRegistro,
+  type ResultadoPlanoCupom,
+} from "./vitrine-cupons.service"
 import {
   VITRINE_MAX_ARQUIVOS_POR_PEDIDO,
   validarBaseUrlCheckoutVitrine,
@@ -262,6 +275,14 @@ export class VitrinePedidosService {
     @Optional()
     @Inject(VitrineAssinaturasInadimplenciaService)
     private readonly inadimplencia?: VitrineAssinaturasInadimplenciaService,
+    // Motor de cupons (tarefa 1269/S2 — C3/C4) — @Optional mantém válidas as
+    // construções posicionais em 3..8 args dos specs anteriores; em runtime o
+    // provider vem do próprio VitrinePublicaModule. Sem ele um cupom digitado
+    // é recusado como inválido e o pedido segue sem desconto — cupom jamais
+    // bloqueia a compra.
+    @Optional()
+    @Inject(VitrineCuponsService)
+    private readonly cupons?: VitrineCuponsService,
   ) {}
 
   // ==========================================================================
@@ -325,6 +346,66 @@ export class VitrinePedidosService {
       )
     }
 
+    // 4b) Cupom digitado no formulário (tarefa 1269/S2 — C3/C4). A avaliação
+    //     usa as regras VIGENTES (ativo + validade + usos derivados +
+    //     anti-abuso pelo canal de e-mail); toda recusa é apenas um outcome
+    //     claro na resposta — o pedido segue sem desconto (a compra NUNCA é
+    //     bloqueada por cupom inválido). O uso em si só é reservado na
+    //     transação do passo 8, com snapshot congelado das regras.
+    const codigoCupom = typeof dados.cupom === "string" ? dados.cupom.trim() : ""
+    let reservaCupom: {
+      registro: CupomRegistro
+      snapshot: VitrineCupomSnapshotRegras
+      valorPrevistoCentavos: number
+    } | null = null
+    let outcomeCupom: {
+      aplicado: boolean
+      motivo: VitrineCupomMotivoValidacao
+      mensagem: string
+    } | null = null
+    if (codigoCupom !== "") {
+      const avaliacao = this.cupons
+        ? await this.cupons.avaliar({ codigo: codigoCupom, email: dados.email })
+        : {
+            motivo: "invalido" as const,
+            mensagem: MENSAGENS_RECUSA_CUPOM.invalido,
+          }
+      if (avaliacao.motivo !== "valido") {
+        outcomeCupom = {
+          aplicado: false,
+          motivo: avaliacao.motivo,
+          mensagem: avaliacao.mensagem,
+        }
+      } else {
+        // Valor descontado PREVISTO sobre a base core (pricing-ssot). Base
+        // irresolvível (sem vínculo/slug de teste/inativo) → previsto 0: o
+        // checkout recalcula o efetivo pelo snapshot e persiste o plano.
+        const base = await this.baseDoPlanoEmCentavos(
+          typeof plano.planoProdutoSlug === "string" && plano.planoProdutoSlug !== ""
+            ? plano.planoProdutoSlug
+            : null,
+        )
+        const previsto =
+          base === null
+            ? 0
+            : this.cupons!.calcularPlano({
+                base,
+                ciclo: dados.ciclo === "anual" ? "anual" : "mensal",
+                snapshot: avaliacao.snapshot,
+              }).descontoTotalCentavos
+        reservaCupom = {
+          registro: avaliacao.registro,
+          snapshot: avaliacao.snapshot,
+          valorPrevistoCentavos: previsto,
+        }
+        outcomeCupom = {
+          aplicado: true,
+          motivo: "valido",
+          mensagem: VITRINE_CUPOM_MENSAGEM_VALIDO,
+        }
+      }
+    }
+
     // 5) token de acompanhamento — 32 bytes criptograficamente aleatórios.
     const tokenAcompanhamento = randomBytes(32).toString("hex")
 
@@ -377,6 +458,26 @@ export class VitrinePedidosService {
       await (db.transaction as (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown>)(
         async (tx) => {
           const txDb = tx as typeof db
+          // Uso do cupom reservado AQUI (1269/S2): a linha do cupom é travada
+          // (FOR UPDATE) e os usos derivados recontados antes de escrever o
+          // pedido — corrida com esgotamento deixa o pedido SEM desconto
+          // (outcome vira `esgotado`), jamais ultrapassa max_usos e jamais
+          // bloqueia a compra.
+          if (reservaCupom && this.cupons) {
+            const reservado = await this.cupons.tentarReservarUsoEmTx(tx, {
+              registro: reservaCupom.registro,
+              snapshot: reservaCupom.snapshot,
+              valorDescontadoPrevistoCentavos: reservaCupom.valorPrevistoCentavos,
+            })
+            if (!reservado) {
+              reservaCupom = null
+              outcomeCupom = {
+                aplicado: false,
+                motivo: "esgotado",
+                mensagem: VITRINE_CUPOM_MENSAGEM_CORRIDA_ESGOTADO,
+              }
+            }
+          }
           const [insercao] = await txDb.insert(pedidos).values({
             nomeNegocio: dados.nomeNegocio,
             nomeContato: dados.nomeContato,
@@ -394,8 +495,21 @@ export class VitrinePedidosService {
             tokenAcompanhamento,
             criadoEm: agora,
             emAtualizacao: agora,
+            // `cupom_id` só entra na linha quando houve reserva de uso
+            // (1269/S2) — sem cupom o INSERT permanece byte-idêntico ao legado.
+            ...(reservaCupom ? { cupomId: reservaCupom.registro.id } : {}),
           })
           const pedidoId = Number(insercao.insertId)
+          // INSERT de `cupons_usos` no MESMO tx (snapshot congelado + valor
+          // previsto; UNIQUE pedido_id garante um uso por pedido).
+          if (reservaCupom && this.cupons) {
+            await this.cupons.registrarUsoNoPedido(tx, {
+              cupomId: reservaCupom.registro.id,
+              pedidoId,
+              snapshot: reservaCupom.snapshot,
+              valorDescontadoPrevistoCentavos: reservaCupom.valorPrevistoCentavos,
+            })
+          }
           if (linhasDocumentos.length > 0) {
             await txDb
               .insert(documentos)
@@ -448,6 +562,9 @@ export class VitrinePedidosService {
       mensagem:
         "Pedido recebido. Guarde o token de acompanhamento — ele é a única " +
         "forma de consultar o seu pedido.",
+      // Outcome do cupom digitado (1269/S2) — ausente quando nenhum código foi
+      // enviado: resposta idêntica à de sempre.
+      ...(outcomeCupom ? { cupom: outcomeCupom } : {}),
     })
   }
 
@@ -692,7 +809,12 @@ export class VitrinePedidosService {
    * aguardando_pagamento mantém o status e só atualiza os ids da assinatura.
    * A resposta passa SEMPRE pelo parse strict de vitrineCheckoutRespostaSchema
    * — nenhum campo interno vaza e o corpo da requisição não é entrada (status
-   * nunca vem do cliente).
+   * nunca vem do cliente). Com cupom (tarefa 1269/S2) a parcela pode zerar: o
+   * PSP é pulado e a resposta real sai por `vitrineCheckoutCupomPagoRespostaSchema`
+   * (sem link de pagamento; contrato discriminável
+   * `VitrineCheckoutRespostaPossivel` — o tipo declarado permanece o legado
+   * para não alterar specs/consumidores existentes, e o cast de saída é a
+   * única ponte; consumidores da parcela zero discriminarão pelo `status`).
    */
   async criarCheckout(token: string): Promise<VitrineCheckoutResposta> {
     // Formato inválido → 404 sem tocar no banco (idêntico ao acompanhar).
@@ -715,6 +837,11 @@ export class VitrinePedidosService {
           ciclo: pedidos.ciclo,
           planoId: pedidos.planoId,
           planoProdutoSlug: planosTable.planoProdutoSlug,
+          // Cupom (1269/S2): presença do uso na criação + vínculo lazy do
+          // comprador + origem de pagamento p/ replay idempotente.
+          cupomId: pedidos.cupomId,
+          usuarioId: pedidos.usuarioId,
+          origemPagamento: pedidos.origemPagamento,
         })
         .from(pedidos)
         .innerJoin(planosTable, eq(planosTable.id, pedidos.planoId))
@@ -729,6 +856,14 @@ export class VitrinePedidosService {
     // Somente criado/aguardando_pagamento geram checkout; pago, provisionando,
     // entregue e falha respondem 409 claro (checkout não disponível).
     const statusAtual = linha.status
+    // Replay (1269/S2): pedido zerado pago por cupom não reabre checkout — a
+    // chamada repetida devolve o MESMO contrato de venda paga (sem PSP, sem
+    // efeitos novos; a transição original já disparou o provisionamento).
+    if (statusAtual === "pago" && linha.origemPagamento === "cupom") {
+      // Corpo real: `VitrineCheckoutCupomPagoResposta` (cast de compatibilidade
+      // com o contrato declarado legado — ver doc do método).
+      return this.respostaCheckoutCupomPago() as unknown as VitrineCheckoutResposta
+    }
     if (statusAtual !== "criado" && statusAtual !== "aguardando_pagamento") {
       throw new ConflictException(
         "Checkout indisponível: este pedido não está aguardando pagamento.",
@@ -774,6 +909,54 @@ export class VitrinePedidosService {
       throw new BadRequestException("Plano sem preço interno.")
     }
 
+    // Cupom (1269/S2 — C4): havendo uso registrado na criação, o checkout
+    // honra o SNAPSHOT congelado (expiração/inativação/usos posteriores não
+    // alteram este pedido) e recalcula a parcela sobre a base core. Uso
+    // ilegível (anomalia) → preço cheio legado; a compra nunca trava.
+    let resultadoCupom: ResultadoPlanoCupom | null = null
+    if (linha.cupomId != null && this.cupons) {
+      const uso = await this.cupons.obterUsoParaCheckout(db, pedidoId)
+      if (uso) {
+        // Revalidação anti-abuso do vínculo LAZY: o pedido pode ter sido
+        // associado a um usuário entre a criação e este checkout (canal
+        // usuario_id SEMPRE; canal e-mail recai sobre o dono atual).
+        const recusa = await this.cupons.revalidarAntiAbuso({
+          donoUsuarioId: uso.donoUsuarioId,
+          pedidoUsuarioId: linha.usuarioId == null ? null : Number(linha.usuarioId),
+          pedidoEmail: String(linha.email),
+        })
+        if (recusa) {
+          throw new ForbiddenException(recusa.mensagem)
+        }
+        resultadoCupom = this.cupons.calcularPlano({
+          base: { setupCentavos: preco?.setupCentavos ?? 0, mensalCentavos },
+          ciclo: linha.ciclo === "anual" ? "anual" : "mensal",
+          snapshot: uso.snapshot,
+        })
+        // (5) `plano_precos_meses` persistido ANTES de cobrar (ou de marcar
+        // pago) — contrato consumido pela tarefa de pagamento recorrente.
+        await db
+          .update(pedidos)
+          .set({ planoPrecosMeses: resultadoCupom.plano })
+          .where(eq(pedidos.id, pedidoId))
+        if (resultadoCupom.parcelaCentavos <= 0) {
+          // (6) Parcela zero ⇒ PULAR o Mercado Pago por completo (decisão do
+          // Alexandre): nenhuma chamada a customer/preapproval; pago por UPDATE
+          // condicional idempotente com origem 'cupom' e os mesmos efeitos da
+          // primeira transição paga — o worker provisiona o pedido pago.
+          return (await this.finalizarCheckoutPorCupom(token, pedidoId)) as unknown as VitrineCheckoutResposta
+        }
+      } else {
+        this.logger.error(
+          `Pedido ${pedidoId}: uso de cupom ${String(linha.cupomId)} sem snapshot legível — checkout segue sem desconto.`,
+        )
+      }
+    }
+    // Total efetivo cobrado AGORA: com cupom é a parcela descontada; sem cupom
+    // exatamente o valor legado (byte-identidade do fluxo MP).
+    const valorParcelaCobradaCentavos =
+      resultadoCupom !== null ? resultadoCupom.parcelaCentavos : valorCentavos
+
     const externalReference = `${VITRINE_EXTERNAL_REFERENCE_PREFIXO}${pedidoId}`
     // Guarda anti-regressão do checkout MP (bug D2 do E2E 2026-12-07): com
     // `auto_return: "approved"` o Mercado Pago exige HTTPS nas back_urls —
@@ -799,6 +982,10 @@ export class VitrinePedidosService {
     // existir, o desconto entra aqui (first e recurring descontados) — o
     // gateway permanece neutro e o preço nunca vem da tabela do projeto.
     const recorrenteCentavos = Math.round(mensalCentavos * (ciclo === "yearly" ? 12 : 1))
+    // Cupom (1269/S2): a recorrência base do preapproval NÃO é reprogramada
+    // aqui — o plano efetivo mês a mês fica persistido em
+    // `pedidos.plano_precos_meses` e é contrato da tarefa de pagamento
+    // recorrente consumir (desconto vigente na compra atual + plano registrado).
 
     // Customer + assinatura recorrente (preapproval) no gateway — a
     // preferência de pagamento único (createSubscription) saiu do checkout da
@@ -825,7 +1012,7 @@ export class VitrinePedidosService {
         planName: `Vitrine IA — Pedido ${pedidoId}`,
         recurringAmountInCents: recorrenteCentavos,
         cycle: ciclo,
-        firstChargeAmountInCents: valorCentavos,
+        firstChargeAmountInCents: valorParcelaCobradaCentavos,
         currency: "BRL",
         checkoutSuccessUrl: backUrl,
         checkoutFailureUrl: backUrl,
@@ -1353,6 +1540,93 @@ export class VitrinePedidosService {
         ),
       )
     return Number((resultado as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0
+  }
+
+  /**
+   * Parcela zero paga por cupom (1269/S2 — decisão: PULAR Mercado Pago).
+   * Nenhuma chamada a customer/preferência/preapproval acontece; o pedido é
+   * marcado pago pelo MESMO padrão de UPDATE condicional de marcarPedidoPago
+   * (corrida/webhook que já pagou afeta 0 linhas → 409 claro, nunca dupla
+   * transição), com `origem_pagamento='cupom'` e `pagamento_id` NULO (nenhuma
+   * cobrança existiu). Os efeitos da primeira transição paga (e-mail, ingest,
+   * kick de provisionamento) disparam exatamente como no webhook — o worker
+   * varre `status='pago'` e provisiona direto.
+   */
+  private async finalizarCheckoutPorCupom(
+    token: string,
+    pedidoId: number,
+  ): Promise<VitrineCheckoutCupomPagoResposta> {
+    const db = await this.vitrine.obterDbProjeto()
+    const [resultado] = await db
+      .update(pedidos)
+      .set({ status: "pago", origemPagamento: "cupom" })
+      .where(
+        and(
+          eq(pedidos.tokenAcompanhamento, token),
+          inArray(pedidos.status, ["criado", "aguardando_pagamento"]),
+        ),
+      )
+    const alterado =
+      Number((resultado as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0
+    if (!alterado) {
+      throw new ConflictException(
+        "Checkout indisponível: este pedido não está aguardando pagamento.",
+      )
+    }
+    this.logger.log(`Pedido ${pedidoId} pago por cupom — PSP pulado (1269/S2)`)
+    void this.enviarEmailPagamento(pedidoId)
+      .catch((erro) =>
+        this.logger.error(
+          `E-mail de pagamento do pedido ${pedidoId} falhou (sem efeito no fluxo): ${erro instanceof Error ? erro.name : "erro"}`,
+        ),
+      )
+    void this.ingest
+      ?.processarPedido(pedidoId)
+      .catch((erro) =>
+        this.logger.error(
+          `Ingest do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
+        ),
+      )
+    void this.provisionamento
+      ?.processarPedido(pedidoId)
+      .catch((erro) =>
+        this.logger.error(
+          `Gatilho do provisionamento do pedido ${pedidoId} falhou ao iniciar: ${erro instanceof Error ? erro.name : "erro"}`,
+        ),
+      )
+    return this.respostaCheckoutCupomPago()
+  }
+
+  /** Corpo único da resposta "venda paga por cupom" (1269/S2). */
+  private respostaCheckoutCupomPago(): VitrineCheckoutCupomPagoResposta {
+    return vitrineCheckoutCupomPagoRespostaSchema.parse({
+      status: "pago",
+      vendaPagaPorCupom: true,
+      origemPagamento: "cupom",
+      mensagem:
+        "Cupom cobriu o valor total da parcela — pagamento dispensado. " +
+        "O provisionamento começou.",
+    })
+  }
+
+  /**
+   * Base do plano em CENTAVOS para o motor de cupons (1269/S2) — o mesmo
+   * lookup pricing-ssot do card público; slug ausente/de teste/inativo ou
+   * preço não finito → null (o desconto previsto na criação é 0 e o checkout
+   * recalcula pelo snapshot quando a base existir).
+   */
+  private async baseDoPlanoEmCentavos(
+    slug: string | null,
+  ): Promise<{ setupCentavos: number; mensalCentavos: number } | null> {
+    if (slug === null || ehSlugDeTeste(slug)) return null
+    try {
+      const mapa = await this.vitrine.obterPrecosPlanosProduto([slug])
+      const preco = mapa.get(slug)
+      if (preco == null || !preco.ativo || !Number.isFinite(preco.precoCentavos)) return null
+      return { setupCentavos: preco.setupCentavos ?? 0, mensalCentavos: preco.precoCentavos }
+    } catch {
+      return null
+    }
   }
 
   /**
