@@ -21,6 +21,13 @@
  *   (macro #10, posição 8/11 — subtarefa 2) permite parear o número por QR
  *   com poll automático e definir o alcance (todos|whitelist|lista_negra
  *   E.164) sem intervenção da Global.
+ * - com `statusAssinatura` no contrato (assinatura recorrente — tarefa
+ *   1268/S6/S9), a seção «Minha assinatura» exibe valor do ciclo, próxima
+ *   cobrança, histórico de cobranças, aviso destacado de inadimplência e o
+ *   botão de cancelamento com confirmação em duas etapas (rota tokenizada
+ *   do S7). Pedido legado/avulso (sem os campos) não vê a seção — nada muda
+ *   para ele; para entregues, o conteúdo de entrega permanece prioritário
+ *   (a seção vem depois).
  *
  * Nenhum dado é inventado quando a resposta vem fora do contrato: o
  * api-client converte em `ApiClientError` (INVALID_RESPONSE) e a tela
@@ -36,6 +43,11 @@ import {
   Chip,
   CircularProgress,
   Container,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
   Divider,
   FormControlLabel,
   Radio,
@@ -46,6 +58,7 @@ import {
 } from "@mui/material"
 import { ApiClientError, isApiClientError, VitrinePublicaClient } from "@biblioteca-global/api-client"
 import type {
+  VitrineAssinaturaStatus,
   VitrinePedidoAcompanhamento,
   VitrinePedidoStatus,
   VitrineWhatsappAlcance,
@@ -72,6 +85,46 @@ export const ROTULOS_STATUS: Record<
   provisionando: { rotulo: "Provisionando seu atendente", cor: "info" },
   entregue: { rotulo: "Atendente entregue", cor: "success" },
   falha: { rotulo: "Falha no processamento", cor: "error" },
+}
+
+/**
+ * Rótulos do estado da assinatura (tarefa 1268/S9 — R8; espelham o enum
+ * `vitrineAssinaturaStatusSchema`, UI fixa). O chip nunca deriva do status do
+ * pedido (provisionamento) — os dois estados são independentes (R3/R9).
+ */
+export const ROTULOS_ASSINATURA: Record<
+  VitrineAssinaturaStatus,
+  { rotulo: string; cor: "default" | "success" | "warning" }
+> = {
+  ativa: { rotulo: "Assinatura ativa", cor: "success" },
+  inadimplente: { rotulo: "Inadimplente", cor: "warning" },
+  cancelada: { rotulo: "Cancelada", cor: "default" },
+  expirada: { rotulo: "Expirada", cor: "default" },
+}
+
+/** Rótulos por lançamento do histórico de cobranças (S9 — R8). */
+export const ROTULOS_COBRANCA: Record<
+  "aprovado" | "recusado" | "pendente",
+  { rotulo: string; cor: "default" | "success" | "warning" | "error" }
+> = {
+  aprovado: { rotulo: "Aprovada", cor: "success" },
+  recusado: { rotulo: "Recusada", cor: "error" },
+  pendente: { rotulo: "Pendente", cor: "warning" },
+}
+
+/** Valor em centavos no formato BRL do cliente (mesma régua da tela admin). */
+export function formatarCentavos(centavos: number): string {
+  return (centavos / 100).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  })
+}
+
+/** Data curta pt-BR para linhas do histórico; ISO ilegível sai como veio. */
+export function formatarDataCurta(iso: string): string {
+  const data = new Date(iso)
+  if (Number.isNaN(data.getTime())) return iso
+  return data.toLocaleDateString("pt-BR")
 }
 
 /** Data/hora pt-BR; string fora do formato ISO não é inventada — sai como veio. */
@@ -603,6 +656,12 @@ export default function PedidoAcompanhamento(): ReactNode {
   const [erroCheckout, setErroCheckout] = useState<string | null>(null)
   const [scriptCopiado, setScriptCopiado] = useState(false)
   const [falhaCopiar, setFalhaCopiar] = useState(false)
+  // «Minha assinatura» (tarefa 1268/S9 — R8): cancelamento em duas etapas.
+  const [dialogoCancelarAberto, setDialogoCancelarAberto] = useState(false)
+  const [etapaConfirmacao, setEtapaConfirmacao] = useState<1 | 2>(1)
+  const [cancelando, setCancelando] = useState(false)
+  const [erroCancelar, setErroCancelar] = useState<string | null>(null)
+  const [sucessoCancelar, setSucessoCancelar] = useState<string | null>(null)
 
   useEffect(() => {
     if (!token || !cliente) {
@@ -678,6 +737,70 @@ export default function PedidoAcompanhamento(): ReactNode {
     }
   }, [token, cliente])
 
+  /**
+   * Abre o modal de cancelamento sempre na 1ª etapa, sem resíduo de
+   * tentativa anterior (R6: exigir confirmação explícita do cliente).
+   */
+  const abrirDialogoCancelar = useCallback(() => {
+    setDialogoCancelarAberto(true)
+    setEtapaConfirmacao(1)
+    setErroCancelar(null)
+  }, [])
+
+  const fecharDialogoCancelar = useCallback(() => {
+    setDialogoCancelarAberto(false)
+    setEtapaConfirmacao(1)
+    setErroCancelar(null)
+  }, [])
+
+  /**
+   * Executa o cancelamento (rota tokenizada do S7) após a DUPLA confirmação.
+   * Sucesso: a `mensagem` do contrato (sem estorno, R6) é exibida e o estado
+   * 'cancelada' vem da verdade do servidor — re-GET por token, mesma régua do
+   * fluxo de pagamento; se o re-GET falhar, a UI reflete o estado terminal
+   * confirmado pelo POST sem apagar o resto do pedido. Erro: 409/400 chegam
+   * com a mensagem clara do servidor (nada foi gravado em 400 de gateway);
+   * falha de transporte nunca confunde com recusa do backend.
+   */
+  const confirmarCancelamento = useCallback(async () => {
+    if (!token || !cliente) return
+    setCancelando(true)
+    setErroCancelar(null)
+    try {
+      const resposta = await cliente.cancelarAssinatura(token)
+      setSucessoCancelar(resposta.mensagem)
+      setDialogoCancelarAberto(false)
+      setEtapaConfirmacao(1)
+      try {
+        setPedido(await cliente.obterPedidoPorToken(token))
+      } catch {
+        setPedido((atual) =>
+          atual
+            ? {
+                ...atual,
+                statusAssinatura: "cancelada",
+                avisoInadimplencia: undefined,
+              }
+            : atual,
+        )
+      }
+    } catch (erro) {
+      if (isApiClientError(erro) && erro.code === "INVALID_RESPONSE") {
+        setErroCancelar(
+          "Resposta inesperada do servidor ao cancelar a assinatura. Tente novamente.",
+        )
+      } else if (isApiClientError(erro)) {
+        setErroCancelar(erro.message)
+      } else {
+        setErroCancelar(
+          "Erro de conexão ao cancelar a assinatura. Verifique sua internet e tente novamente.",
+        )
+      }
+    } finally {
+      setCancelando(false)
+    }
+  }, [token, cliente])
+
   if (estado === "carregando") {
     return (
       <Box
@@ -728,6 +851,13 @@ export default function PedidoAcompanhamento(): ReactNode {
   }
 
   const status = ROTULOS_STATUS[pedido.status]
+  // «Minha assinatura» (S9): só existe quando o contrato traz o estado da
+  // assinatura — pedido legado/avulso não vê a seção (nem o botão).
+  const assinaturaRotulo = pedido.statusAssinatura
+    ? ROTULOS_ASSINATURA[pedido.statusAssinatura]
+    : null
+  const assinaturaCancelavel =
+    pedido.statusAssinatura === "ativa" || pedido.statusAssinatura === "inadimplente"
 
   return (
     <Container maxWidth="sm" sx={{ py: 6 }}>
@@ -894,6 +1024,101 @@ export default function PedidoAcompanhamento(): ReactNode {
               </Stack>
             )}
 
+          {assinaturaRotulo !== null && (
+            <Stack spacing={1.5} data-testid="bloco-minha-assinatura">
+              <Divider />
+              <Box>
+                <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                  Minha assinatura
+                </Typography>
+                <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 0.5 }}>
+                  <Chip
+                    size="small"
+                    label={assinaturaRotulo.rotulo}
+                    color={assinaturaRotulo.cor}
+                    data-testid="chip-status-assinatura"
+                    sx={{ fontWeight: 700 }}
+                  />
+                </Stack>
+              </Box>
+
+              {pedido.avisoInadimplencia !== undefined && (
+                <Alert severity="warning" data-testid="aviso-inadimplencia">
+                  {pedido.avisoInadimplencia}
+                </Alert>
+              )}
+
+              <Stack spacing={0.5}>
+                {pedido.valorCicloCentavos !== undefined && (
+                  <Typography variant="body2" data-testid="valor-ciclo-assinatura">
+                    <strong>Valor do ciclo:</strong>{" "}
+                    {formatarCentavos(pedido.valorCicloCentavos)} (
+                      {pedido.ciclo === "anual" ? "por ano" : "por mês"})
+                  </Typography>
+                )}
+                {pedido.proximaCobranca !== undefined && (
+                  <Typography variant="body2" data-testid="proxima-cobranca">
+                    <strong>Próxima cobrança:</strong>{" "}
+                    {formatarDataHora(pedido.proximaCobranca)}
+                  </Typography>
+                )}
+              </Stack>
+
+              {pedido.historicoCobrancas !== undefined &&
+                pedido.historicoCobrancas.length > 0 && (
+                  <Box data-testid="lista-cobrancas">
+                    <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                      Histórico de cobranças
+                    </Typography>
+                    <Stack spacing={0.5}>
+                      {pedido.historicoCobrancas.map((cobranca) => (
+                        <Stack
+                          key={`${cobranca.instalamento}-${cobranca.referenciaMes}`}
+                          direction="row"
+                          alignItems="center"
+                          spacing={1}
+                          data-testid={`cobranca-${cobranca.instalamento}`}
+                        >
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            label={ROTULOS_COBRANCA[cobranca.status].rotulo}
+                            color={ROTULOS_COBRANCA[cobranca.status].cor}
+                          />
+                          <Typography variant="body2" sx={{ flexGrow: 1 }}>
+                            Ciclo {cobranca.instalamento} · competência{" "}
+                            {cobranca.referenciaMes.replace("-", "/")} ·{" "}
+                            {formatarDataCurta(cobranca.dataPagamento)}
+                          </Typography>
+                          <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                            {formatarCentavos(cobranca.valorCentavos)}
+                          </Typography>
+                        </Stack>
+                      ))}
+                    </Stack>
+                  </Box>
+                )}
+
+              {assinaturaCancelavel && (
+                <Button
+                  variant="outlined"
+                  color="error"
+                  onClick={abrirDialogoCancelar}
+                  sx={{ alignSelf: "flex-start", borderRadius: 999, px: 3 }}
+                  data-testid="botao-cancelar-assinatura"
+                >
+                  Cancelar assinatura
+                </Button>
+              )}
+
+              {sucessoCancelar !== null && (
+                <Alert severity="success" data-testid="resultado-cancelamento">
+                  {sucessoCancelar}
+                </Alert>
+              )}
+            </Stack>
+          )}
+
           {erroCheckout !== null && (
             <Alert severity="error" data-testid="erro-checkout">
               {erroCheckout}
@@ -927,6 +1152,97 @@ export default function PedidoAcompanhamento(): ReactNode {
           </Button>
         </Stack>
       </Card>
+
+      {/*
+        Cancelamento em DUPLA confirmação (S9 — R6/R8): a 1ª etapa explica o
+        efeito (renovações cessam; sem estorno; ativo até o fim do ciclo
+        pago), a 2ª exige a confirmação definitiva. Durante a requisição o
+        modal fica fechado a si mesmo (sem fechar por clique externo) para o
+        cliente ver o resultado — sucesso reflete 'cancelada' via re-GET,
+        erro aparece dentro do modal sem perder o estado.
+      */}
+      <Dialog
+        open={dialogoCancelarAberto}
+        onClose={cancelando ? undefined : fecharDialogoCancelar}
+        aria-labelledby="titulo-dialog-cancelar"
+        data-testid="dialog-cancelar-assinatura"
+      >
+        {etapaConfirmacao === 1 ? (
+          <>
+            <DialogTitle id="titulo-dialog-cancelar">Cancelar assinatura?</DialogTitle>
+            <DialogContent>
+              <DialogContentText>
+                Seu atendente continua ativo até o fim do ciclo já pago, mas as
+                cobranças futuras deixam de ser geradas. Pagamentos já
+                confirmados não são estornados. Se você confirmar, a próxima
+                etapa pede a confirmação definitiva.
+              </DialogContentText>
+            </DialogContent>
+            <DialogActions>
+              <Button onClick={fecharDialogoCancelar} data-testid="botao-manter-assinatura">
+                Manter assinatura
+              </Button>
+              <Button
+                variant="contained"
+                color="error"
+                onClick={() => setEtapaConfirmacao(2)}
+                data-testid="botao-avancar-cancelar"
+              >
+                Continuar
+              </Button>
+            </DialogActions>
+          </>
+        ) : (
+          <>
+            <DialogTitle id="titulo-dialog-cancelar">
+              Confirmar cancelamento definitivo
+            </DialogTitle>
+            <DialogContent>
+              <Stack spacing={1.5}>
+                <DialogContentText>
+                  Esta ação encerra as renovações da sua assinatura e não pode
+                  ser desfeita por você — para voltar a assinar, será preciso
+                  fazer um novo pedido. Nenhum valor já pago é devolvido; as
+                  cobranças lançadas continuam no histórico.
+                </DialogContentText>
+                {erroCancelar !== null && (
+                  <Alert severity="error" data-testid="erro-cancelar-assinatura">
+                    {erroCancelar}
+                  </Alert>
+                )}
+              </Stack>
+            </DialogContent>
+            <DialogActions>
+              <Button
+                onClick={() => {
+                  setEtapaConfirmacao(1)
+                  setErroCancelar(null)
+                }}
+                disabled={cancelando}
+                data-testid="botao-voltar-cancelar"
+              >
+                Voltar
+              </Button>
+              <Button
+                variant="contained"
+                color="error"
+                onClick={() => void confirmarCancelamento()}
+                disabled={cancelando}
+                data-testid="botao-confirmar-cancelar"
+              >
+                {cancelando ? (
+                  <Stack direction="row" spacing={1.5} alignItems="center">
+                    <CircularProgress size={18} color="inherit" />
+                    <span>Cancelando…</span>
+                  </Stack>
+                ) : (
+                  "Cancelar assinatura em definitivo"
+                )}
+              </Button>
+            </DialogActions>
+          </>
+        )}
+      </Dialog>
     </Container>
   )
 }

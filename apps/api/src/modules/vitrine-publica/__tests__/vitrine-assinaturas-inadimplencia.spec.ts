@@ -1103,6 +1103,104 @@ describe("VitrinePedidosService.acompanhar — bloco da assinatura (S6)", () => 
     expect(corpo.statusAssinatura).toBe("ativa")
     expect(corpo.valorCicloCentavos).toBeUndefined()
   })
+
+  // ── Histórico de cobranças na resposta (tarefa 1268/S9 — R8) ────────────
+
+  it("assinatura com lançamentos: histórico em ordem de ciclo, só campos do cliente (S9)", async () => {
+    const db = new CicloDb()
+    db.seedPlano()
+    db.seedPedido({ proxima_cobranca: new Date(AGORA.getTime() + 20 * DIA_MS) })
+    // Semear fora de ordem de propósito: a resposta é ordenada por ciclo.
+    db.linhasPagamentos.push(
+      {
+        id: 3,
+        pedido_id: 200,
+        instalamento: 2,
+        referencia_mes: new Date("2026-12-05T00:00:00Z"),
+        valor_centavos: 4990,
+        payment_id_mp: "mp-222",
+        origem: "webhook",
+        status: "aprovado",
+        data_pagamento: new Date("2026-12-05T12:00:00Z"),
+        motivo: null,
+        lancado_por: null,
+      },
+      {
+        id: 4,
+        pedido_id: 200,
+        instalamento: 1,
+        referencia_mes: new Date("2026-11-05T00:00:00Z"),
+        valor_centavos: 6990,
+        payment_id_mp: "mp-111",
+        origem: "manual",
+        status: "recusado",
+        data_pagamento: new Date("2026-11-06T09:00:00Z"),
+        motivo: "PIX avulso recebido",
+        lancado_por: "admin@global",
+      },
+    )
+    const svc = montarPedidos(db)
+
+    const corpo = await svc.acompanhar(TOKEN)
+
+    expect(corpo.historicoCobrancas).toEqual([
+      {
+        instalamento: 1,
+        referenciaMes: "2026-11",
+        valorCentavos: 6990,
+        dataPagamento: new Date("2026-11-06T09:00:00Z").toISOString(),
+        status: "recusado",
+      },
+      {
+        instalamento: 2,
+        referenciaMes: "2026-12",
+        valorCentavos: 4990,
+        dataPagamento: new Date("2026-12-05T12:00:00Z").toISOString(),
+        status: "aprovado",
+      },
+    ])
+    // Nenhum campo interno do razão (auditoria S8) atravessa para o cliente.
+    for (const linha of corpo.historicoCobrancas ?? []) {
+      expect(Object.keys(linha).sort()).toEqual(
+        ["dataPagamento", "instalamento", "referenciaMes", "status", "valorCentavos"],
+      )
+    }
+    expect(vitrinePedidoAcompanhamentoSchema.safeParse(corpo).success).toBe(true)
+  })
+
+  it("assinatura sem lançamento ainda → historicoCobrancas ausente (não inventa lista)", async () => {
+    const db = new CicloDb()
+    db.seedPlano()
+    db.seedPedido({ proxima_cobranca: new Date(AGORA.getTime() + 20 * DIA_MS) })
+    const svc = montarPedidos(db)
+
+    const corpo = await svc.acompanhar(TOKEN)
+
+    expect(Object.keys(corpo)).not.toContain("historicoCobrancas")
+  })
+
+  it("pedido legado não vaza histórico mesmo havendo linhas na tabela (refine do contrato)", async () => {
+    const db = new CicloDb()
+    db.seedPlano()
+    db.seedPedido({ status_assinatura: null, assinatura_id: null, proxima_cobranca: null })
+    db.linhasPagamentos.push({
+      id: 9,
+      pedido_id: 200,
+      instalamento: 1,
+      referencia_mes: new Date("2026-11-05T00:00:00Z"),
+      valor_centavos: 4990,
+      payment_id_mp: "mp-9",
+      origem: "webhook",
+      status: "aprovado",
+      data_pagamento: new Date("2026-11-05T10:00:00Z"),
+    })
+    const svc = montarPedidos(db)
+
+    const corpo = await svc.acompanhar(TOKEN)
+
+    expect(Object.keys(corpo)).not.toContain("historicoCobrancas")
+    expect(vitrinePedidoAcompanhamentoSchema.safeParse(corpo).success).toBe(true)
+  })
 })
 
 // ============================================================================

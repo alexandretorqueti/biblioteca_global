@@ -565,6 +565,35 @@ export class VitrinePedidosService {
       if (linha.statusAssinatura === "inadimplente") {
         assinatura.avisoInadimplencia = this.avisoInadimplencia(linha.inadimplenteDesde)
       }
+      // Histórico de cobranças (tarefa 1268/S9 — R8): linhas de
+      // `pagamentos_pedido` reduzidas ao contrato do cliente (ciclo,
+      // competência, valor, data, status). `payment_id_mp`, origem, motivo,
+      // operador e comprovante NÃO saem daqui — auditoria é da tela admin
+      // (S8). Ausente enquanto não há lançamento (pedido pago ainda sem ciclo
+      // registrado ou contrato antigo), exatamente como antes da coluna.
+      const lancamentos = await db
+        .select({
+          instalamento: pagamentosPedido.instalamento,
+          referenciaMes: pagamentosPedido.referenciaMes,
+          valorCentavos: pagamentosPedido.valorCentavos,
+          dataPagamento: pagamentosPedido.dataPagamento,
+          status: pagamentosPedido.status,
+        })
+        .from(pagamentosPedido)
+        .where(eq(pagamentosPedido.pedidoId, Number(linha.id)))
+      if (lancamentos.length > 0) {
+        assinatura.historicoCobrancas = lancamentos
+          .map((lancamento) => ({
+            instalamento: Number(lancamento.instalamento),
+            referenciaMes: this.referenciaMesParaAnoMes(lancamento.referenciaMes),
+            valorCentavos: Number(lancamento.valorCentavos),
+            dataPagamento:
+              (this.parseDataAssinatura(lancamento.dataPagamento) ??
+                new Date(0)).toISOString(),
+            status: lancamento.status as "aprovado" | "recusado" | "pendente",
+          }))
+          .sort((a, b) => a.instalamento - b.instalamento)
+      }
     }
     return vitrinePedidoAcompanhamentoSchema.parse({
       nomeNegocio: linha.nomeNegocio,
@@ -590,6 +619,23 @@ export class VitrinePedidosService {
     if (valor == null) return null
     const data = valor instanceof Date ? valor : new Date(String(valor))
     return Number.isNaN(data.getTime()) ? null : data
+  }
+
+  /**
+   * Competência da coluna `date` (Date real, string YYYY-MM-DD em fixtures ou
+   * null) no formato exibível YYYY-MM do contrato. A coluna é NOT NULL no
+   * schema; o "1970-01" é último recurso determinístico para valor ilegível
+   * em fixture — dado corrompido nunca vira data inventada plausível.
+   */
+  private referenciaMesParaAnoMes(valor: unknown): string {
+    if (typeof valor === "string" && /^\d{4}-\d{2}/.test(valor)) {
+      return valor.slice(0, 7)
+    }
+    const data = this.parseDataAssinatura(valor)
+    if (!data) return "1970-01"
+    return `${String(data.getUTCFullYear()).padStart(4, "0")}-${String(
+      data.getUTCMonth() + 1,
+    ).padStart(2, "0")}`
   }
 
   /**

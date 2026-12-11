@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest"
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -23,6 +23,12 @@ const estado = vi.hoisted(() => ({
     status: "aguardando_pagamento" as const,
   },
   erroCheckout: null as { status: number; code: string; message: string } | null,
+  // «Minha assinatura» (tarefa 1268/S9 — R8): cancelamento tokenizado (S7)
+  cancelamentos: [] as string[],
+  respostaCancelar: null as unknown,
+  erroCancelar: null as { status: number; code: string; message: string } | null,
+  /** Simula rejeição de transporte (TypeError de fetch) no cancelamento. */
+  erroCancelarTransporte: false,
   // WhatsApp (macro #10, posição 8/11 — subtarefa 2)
   whatsapp: null as unknown,
   filaWhatsapp: [] as unknown[],
@@ -57,6 +63,19 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
         throw new ApiClientError(estado.erroCheckout.status, estado.erroCheckout.code, estado.erroCheckout.message)
       }
       return estado.respostaCheckout
+    }
+    // Cancelamento da assinatura (tarefa 1268/S9 — rota tokenizada do S7).
+    const rotaCancelar = path.match(/^\/vitrine\/pedidos\/([^/]+)\/assinatura\/cancelar$/)
+    if (method === "POST" && rotaCancelar) {
+      estado.cancelamentos.push(decodeURIComponent(rotaCancelar[1]!))
+      if (estado.erroCancelarTransporte) {
+        throw new TypeError("Failed to fetch")
+      }
+      if (estado.erroCancelar) {
+        const { ApiClientError } = await import("@biblioteca-global/api-client")
+        throw new ApiClientError(estado.erroCancelar.status, estado.erroCancelar.code, estado.erroCancelar.message)
+      }
+      return estado.respostaCancelar
     }
     // Superfície WhatsApp do acompanhamento: GET .../whatsapp (poll),
     // POST .../whatsapp/qr (gerar/regerar) e PUT .../whatsapp/alcance.
@@ -205,6 +224,16 @@ beforeEach(() => {
     status: "aguardando_pagamento" as const,
   }
   estado.erroCheckout = null
+  estado.cancelamentos.length = 0
+  estado.respostaCancelar = {
+    statusAssinatura: "cancelada" as const,
+    assinaturaCanceladaEm: "2026-12-11T10:00:00.000Z",
+    mensagem:
+      "Assinatura cancelada. As próximas cobranças estão encerradas. " +
+      "Pagamentos já confirmados não são estornados e continuam válidos até o fim do ciclo pago.",
+  }
+  estado.erroCancelar = null
+  estado.erroCancelarTransporte = false
   estado.whatsapp = pollWhatsapp()
   estado.filaWhatsapp.length = 0
   estado.erroWhatsapp = null
@@ -814,5 +843,199 @@ describe("PedidoAcompanhamento — seção WhatsApp (pareamento QR e alcance)", 
     await userEvent.type(screen.getByTestId("campo-numero"), "11999998888")
     await userEvent.click(screen.getByTestId("botao-adicionar-numero"))
     expect(await screen.findByTestId("erro-adicionar-numero")).toHaveTextContent("já está na lista")
+  })
+})
+
+// ── «Minha assinatura» (tarefa 1268/S9 — R8): seção, aviso e cancelar ──────
+
+describe("PedidoAcompanhamento — seção «Minha assinatura» (S9)", () => {
+  /** Pedido 'entregue' com assinatura recorrente no contrato (S6/S9). */
+  function pedidoAssinatura(parcial: Partial<VitrinePedidoAcompanhamento> = {}) {
+    estado.resposta = {
+      ...PEDIDO,
+      status: "entregue",
+      linkAgente: LINK_ENTREGUE,
+      statusAssinatura: "ativa" as const,
+      proximaCobranca: "2027-01-10T09:00:00.000Z",
+      valorCicloCentavos: 49900,
+      historicoCobrancas: [
+        {
+          instalamento: 1,
+          referenciaMes: "2026-10",
+          valorCentavos: 54900,
+          dataPagamento: "2026-10-10T12:00:00.000Z",
+          status: "aprovado" as const,
+        },
+        {
+          instalamento: 2,
+          referenciaMes: "2026-11",
+          valorCentavos: 49900,
+          dataPagamento: "2026-11-10T12:00:00.000Z",
+          status: "aprovado" as const,
+        },
+      ],
+      ...parcial,
+    }
+  }
+
+  /** Abre o modal e avança até a 2ª etapa (a confirmação definitiva). */
+  async function abrirConfirmacaoDupla() {
+    fireEvent.click(await screen.findByTestId("botao-cancelar-assinatura"))
+    const dialog = await screen.findByTestId("dialog-cancelar-assinatura")
+    expect(dialog).toBeInTheDocument()
+    // Dupla confirmação (R6): o botão definitivo NÃO existe na 1ª etapa.
+    expect(screen.queryByTestId("botao-confirmar-cancelar")).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId("botao-avancar-cancelar"))
+    expect(await screen.findByTestId("botao-confirmar-cancelar")).toBeInTheDocument()
+    return dialog
+  }
+
+  it("pedido sem assinatura (legado/avulso) não exibe a seção nem o botão", async () => {
+    renderizar()
+    await screen.findByTestId("chip-status")
+    expect(screen.queryByTestId("bloco-minha-assinatura")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("botao-cancelar-assinatura")).not.toBeInTheDocument()
+  })
+
+  it("ativa exibe chip, valor do ciclo, próxima cobrança e histórico em ordem", async () => {
+    pedidoAssinatura()
+    renderizar()
+    expect(await screen.findByTestId("chip-status-assinatura")).toHaveTextContent(
+      "Assinatura ativa",
+    )
+    expect(screen.getByTestId("valor-ciclo-assinatura")).toHaveTextContent("R$ 499,00")
+    expect(screen.getByTestId("valor-ciclo-assinatura")).toHaveTextContent("por mês")
+    expect(screen.getByTestId("proxima-cobranca")).toBeInTheDocument()
+    const lista = screen.getByTestId("lista-cobrancas")
+    const ciclo1 = screen.getByTestId("cobranca-1")
+    const ciclo2 = screen.getByTestId("cobranca-2")
+    expect(lista).toContainElement(ciclo1)
+    expect(lista).toContainElement(ciclo2)
+    expect(ciclo1).toHaveTextContent("Ciclo 1")
+    expect(ciclo1).toHaveTextContent("2026/10")
+    expect(ciclo1).toHaveTextContent("R$ 549,00")
+    expect(ciclo2).toHaveTextContent("Aprovada")
+    // Sem inadimplência, nenhum aviso inventado aparece.
+    expect(screen.queryByTestId("aviso-inadimplencia")).not.toBeInTheDocument()
+  })
+
+  it("ciclo anual mostra o valor com a periodicidade certa", async () => {
+    pedidoAssinatura({ ciclo: "anual", valorCicloCentavos: 598800 })
+    renderizar()
+    expect(await screen.findByTestId("valor-ciclo-assinatura")).toHaveTextContent("por ano")
+  })
+
+  it("assinatura ativa sem lançamentos não exibe lista de histórico vazia", async () => {
+    pedidoAssinatura({ historicoCobrancas: undefined })
+    renderizar()
+    await screen.findByTestId("chip-status-assinatura")
+    expect(screen.queryByTestId("lista-cobrancas")).not.toBeInTheDocument()
+  })
+
+  it("inadimplente exibe aviso destacado do servidor e mantém o botão de cancelar", async () => {
+    pedidoAssinatura({
+      statusAssinatura: "inadimplente",
+      avisoInadimplencia:
+        "Sua assinatura está inadimplente. Regularize o pagamento para retomar o atendimento.",
+    })
+    renderizar()
+    expect(await screen.findByTestId("chip-status-assinatura")).toHaveTextContent("Inadimplente")
+    expect(screen.getByTestId("aviso-inadimplencia")).toHaveTextContent(
+      "Regularize o pagamento para retomar o atendimento.",
+    )
+    expect(screen.getByTestId("botao-cancelar-assinatura")).toBeInTheDocument()
+  })
+
+  it("cancelada e expirada não exibem botão de cancelar nem aviso", async () => {
+    for (const statusAssinatura of ["cancelada", "expirada"] as const) {
+      pedidoAssinatura({ statusAssinatura, avisoInadimplencia: undefined })
+      const { unmount } = renderizar()
+      expect(await screen.findByTestId("chip-status-assinatura")).toHaveTextContent(
+        statusAssinatura === "cancelada" ? "Cancelada" : "Expirada",
+      )
+      expect(screen.queryByTestId("botao-cancelar-assinatura")).not.toBeInTheDocument()
+      expect(screen.queryByTestId("aviso-inadimplencia")).not.toBeInTheDocument()
+      unmount()
+    }
+  })
+
+  it("para entregue, a entrega permanece prioritária: bloco-entrega antes da assinatura", async () => {
+    pedidoAssinatura({ scriptEmbed: `<script src="${LINK_ENTREGUE}/embed.js"></script>` })
+    renderizar()
+    const entrega = await screen.findByTestId("bloco-entrega")
+    const assinatura = await screen.findByTestId("bloco-minha-assinatura")
+    // O documento já montado; a nova seção vem depois do conteúdo de entrega.
+    expect(
+      entrega.compareDocumentPosition(assinatura) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
+  it("cancelar exige dupla confirmação, chama a rota uma vez e reflete 'cancelada' com a mensagem do S7", async () => {
+    pedidoAssinatura()
+    renderizar()
+    const dialog = await abrirConfirmacaoDupla()
+
+    // Servidor confirma o cancelamento: o re-GET pós-POST devolve o pedido
+    // cancelado (é dele que a UI lê o estado, mesma régua do checkout).
+    estado.resposta = {
+      ...(estado.resposta as VitrinePedidoAcompanhamento),
+      statusAssinatura: "cancelada",
+      proximaCobranca: undefined,
+      avisoInadimplencia: undefined,
+    }
+    fireEvent.click(screen.getByTestId("botao-confirmar-cancelar"))
+
+    await waitFor(() => expect(estado.cancelamentos).toEqual([TOKEN]))
+    expect(estado.cancelamentos).toHaveLength(1)
+    await waitFor(() =>
+      expect(within(dialog).queryByText(/Confirmar cancelamento definitivo/)).toBeNull(),
+    )
+    expect(await screen.findByTestId("chip-status-assinatura")).toHaveTextContent("Cancelada")
+    expect(screen.queryByTestId("botao-cancelar-assinatura")).not.toBeInTheDocument()
+    expect(screen.getByTestId("resultado-cancelamento")).toHaveTextContent(
+      "Pagamentos já confirmados não são estornados",
+    )
+  })
+
+  it("recusa 409 do servidor aparece no modal com a mensagem clara, sem fingir cancelamento", async () => {
+    pedidoAssinatura()
+    renderizar()
+    await abrirConfirmacaoDupla()
+    estado.erroCancelar = {
+      status: 409,
+      code: "ASSINATURA_JA_CANCELADA",
+      message: "A assinatura deste pedido já está cancelada.",
+    }
+    fireEvent.click(screen.getByTestId("botao-confirmar-cancelar"))
+    expect(await screen.findByTestId("erro-cancelar-assinatura")).toHaveTextContent(
+      "A assinatura deste pedido já está cancelada.",
+    )
+    expect(screen.getByTestId("botao-confirmar-cancelar")).toBeInTheDocument()
+    expect(screen.getByTestId("chip-status-assinatura")).toHaveTextContent("Assinatura ativa")
+    expect(screen.queryByTestId("resultado-cancelamento")).not.toBeInTheDocument()
+  })
+
+  it("falha de transporte no cancelar nunca se disfarça de recusa do backend", async () => {
+    pedidoAssinatura()
+    renderizar()
+    await abrirConfirmacaoDupla()
+    estado.erroCancelarTransporte = true
+    fireEvent.click(screen.getByTestId("botao-confirmar-cancelar"))
+    expect(await screen.findByTestId("erro-cancelar-assinatura")).toHaveTextContent(
+      "Verifique sua internet",
+    )
+    expect(screen.getByTestId("chip-status-assinatura")).toHaveTextContent("Assinatura ativa")
+  })
+
+  it("'Manter assinatura' fecha o modal sem nenhuma requisição de cancelamento", async () => {
+    pedidoAssinatura()
+    renderizar()
+    fireEvent.click(await screen.findByTestId("botao-cancelar-assinatura"))
+    fireEvent.click(await screen.findByTestId("botao-manter-assinatura"))
+    await waitFor(() =>
+      expect(screen.queryByTestId("dialog-cancelar-assinatura")).not.toBeInTheDocument(),
+    )
+    expect(estado.cancelamentos).toEqual([])
+    expect(screen.getByTestId("chip-status-assinatura")).toHaveTextContent("Assinatura ativa")
   })
 })

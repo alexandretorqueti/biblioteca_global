@@ -177,6 +177,35 @@ export type VitrinePedidoDocumento = z.infer<
 >
 
 /**
+ * Linha do histórico de cobranças da assinatura (tarefa 1268/S9 — R8,
+ * ampliação ADITIVA da resposta de acompanhamento). Espelha as linhas de
+ * `pagamentos_pedido` reduzidas ao que interessa ao cliente: ciclo
+ * (`instalamento`), competência (`referenciaMes`, YYYY-MM), valor, data e
+ * status. Ids internos do razão ficam de fora por construção (strict):
+ * `payment_id_mp` nunca aparece (mesma regra da lista admin — nenhum id do
+ * PSP atravessa), assim como origem, operador, motivo e comprovante, que são
+ * material de auditoria do painel (S8), não da página do cliente.
+ */
+export const vitrinePedidoCobrancaSchema = z
+  .object({
+    /** Número do ciclo na assinatura (1 = primeira cobrança). */
+    instalamento: z.number().int().positive(),
+    /** Competência da cobrança (YYYY-MM — dia irrelevante para o cliente). */
+    referenciaMes: z
+      .string()
+      .regex(/^\d{4}-(0[1-9]|1[0-2])$/, "referenciaMes deve ser YYYY-MM"),
+    valorCentavos: z.number().int().nonnegative(),
+    /** Data/hora do lançamento (ISO). */
+    dataPagamento: z
+      .string()
+      .min(1, "dataPagamento vazia")
+      .refine((v) => !Number.isNaN(Date.parse(v)), "dataPagamento deve ser data ISO"),
+    status: z.enum(["aprovado", "recusado", "pendente"]),
+  })
+  .strict()
+export type VitrinePedidoCobranca = z.infer<typeof vitrinePedidoCobrancaSchema>
+
+/**
  * Resposta de GET /api/vitrine/pedidos/:token — exclusivamente o pedido do
  * token: dados do negócio, nome do plano, ciclo, status e metadados dos
  * documentos. Nenhum id interno, caminho de armazenamento, texto extraído
@@ -197,6 +226,12 @@ export type VitrinePedidoDocumento = z.infer<
  * nenhum deles, exatamente como antes. O refine trava consistência: nada de
  * assinatura aparece sem `statusAssinatura`, e o aviso só existe com
  * status 'inadimplente'.
+ *
+ * `historicoCobrancas` (tarefa 1268/S9 — R8, mesma ampliação aditiva): linhas
+ * lançadas em `pagamentos_pedido` (mês, valor, data, status) na ordem dos
+ * ciclos. Ausente quando o pedido não tem assinatura OU quando ainda não há
+ * lançamento algum — a tela trata "sem histórico" como o comportamento
+ * anterior à coluna.
  */
 export const vitrinePedidoAcompanhamentoSchema = z
   .object({
@@ -229,6 +264,7 @@ export const vitrinePedidoAcompanhamentoSchema = z
       .min(1, "avisoInadimplencia vazio")
       .max(600, "avisoInadimplencia excede o limite")
       .optional(),
+    historicoCobrancas: z.array(vitrinePedidoCobrancaSchema).optional(),
   })
   .strict()
   .superRefine((valor, ctx) => {
@@ -247,7 +283,8 @@ export const vitrinePedidoAcompanhamentoSchema = z
     const temExtras =
       valor.proximaCobranca !== undefined ||
       valor.valorCicloCentavos !== undefined ||
-      valor.avisoInadimplencia !== undefined
+      valor.avisoInadimplencia !== undefined ||
+      valor.historicoCobrancas !== undefined
     if (temExtras && valor.statusAssinatura === undefined) {
       ctx.addIssue({
         code: "custom",
