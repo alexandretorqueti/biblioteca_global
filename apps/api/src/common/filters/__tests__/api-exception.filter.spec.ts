@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { BadRequestException } from "@nestjs/common"
+import { BadGatewayException, BadRequestException } from "@nestjs/common"
 import type { ConfigService } from "@nestjs/config"
 import { ApiExceptionFilter } from "../api-exception.filter"
 import { EnvService } from "../../../config/env.service"
@@ -204,6 +204,35 @@ describe("ApiExceptionFilter", () => {
       message: "Registro inválido",
       details: [{ caminho: "slug", problema: "Too big" }],
     })
+  })
+
+  it("usa o `code` específico trazido pela HttpException no corpo (contrato de módulo)", () => {
+    const response = criarResponse()
+    const filtro = new ApiExceptionFilter(criarEnv(false))
+
+    filtro.catch(
+      new BadGatewayException({ code: "WHATSAPP_GATEWAY_CONFIG", message: "Configuração do gateway ausente" }),
+      criarHost(response),
+    )
+
+    expect(response.status).toHaveBeenCalledWith(502)
+    expect(response.json).toHaveBeenCalledWith({
+      code: "WHATSAPP_GATEWAY_CONFIG",
+      message: "Configuração do gateway ausente",
+      details: "Configuração do gateway ausente",
+    })
+  })
+
+  it("ignora `code` vazio ou não-string da HttpException e cai na tabela por status", () => {
+    const response = criarResponse()
+    const filtro = new ApiExceptionFilter(criarEnv(false))
+
+    filtro.catch(new BadGatewayException({ code: "   ", message: "Sem code útil" }), criarHost(response))
+    expect(response.json.mock.calls[0]?.[0]).toMatchObject({ code: "HTTP_502" })
+
+    const outra = criarResponse()
+    filtro.catch(new BadGatewayException({ code: 42, message: "Code numérico" } as never), criarHost(outra))
+    expect(outra.json.mock.calls[0]?.[0]).toMatchObject({ code: "HTTP_502" })
   })
 
   it("registra o erro no projeto do escopo sem alterar a resposta", async () => {
