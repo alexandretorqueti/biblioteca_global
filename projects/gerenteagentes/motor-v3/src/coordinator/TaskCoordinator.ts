@@ -13,6 +13,7 @@ import type { SetupGateSubReason } from '../setup/SetupGateRecovery.js'
 import type { ResumeRejectionNotifier } from './ResumeTerminalGuard.js'
 import { deriveResumeRejection } from './ResumeTerminalGuard.js'
 import { classifyMotorErrorDetail } from '../queue/ErrorTaxonomy.js'
+import { DEPLOY_DRAIN_MODE_EVENT } from '../deploy/DeployDiagnostics.js'
 
 export type TaskLifecycleStatus = DerivedTaskStatus
 export type AnalysisClaimResult = boolean | 'capacity_waiting'
@@ -29,7 +30,7 @@ const MOTOR_CONFIG_MISSING_BLOCK_REASON = 'setup_faltando' satisfies SetupGateSu
 
 export interface CapacityWaitProjection {
   phase: 'analysis' | 'development'
-  reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'setup_not_verified' | 'deploy_drain' | 'priority_hold'
+  reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'setup_not_verified' | 'deploy_drain' | 'deploy_swap' | 'priority_hold'
   limitScope: 'global' | 'project' | 'provider' | 'model'
   limitValue: number
   provider: string | null
@@ -174,6 +175,14 @@ export interface TaskCoordinatorRepository {
   claimAnalysis(taskId: string, executionId: string): Promise<AnalysisClaimResult>
   releaseAnalysisClaim(taskId: string, executionId: string): Promise<void>
   persistAnalysis(taskId: string, executionId: string, outcome: AnalysisOutcome): Promise<void>
+  /**
+   * task-p2-1272/2122 (observabilidade): motivo persistido da última retenção
+   * de claim (`task_runtime_facts.capacity_wait_reason_code`), lido APÓS o
+   * commit do claim para o espelho canônico no chat (DEPLOY_DRAIN_MODE).
+   * Opcional — fakes/testes antigos permanecem válidos; implementação deve
+   * retornar `null` quando não houver espera registrada.
+   */
+  getCapacityWaitReason?(taskId: string): Promise<string | null>
 }
 
 /** Presença durável da análise enquanto o processo a executa. */
@@ -431,6 +440,22 @@ export class TaskCoordinator {
         result: capacityWaitPayload,
       })
       await this.recordEvent(task.taskId, 'capacity_waiting', capacityWaitPayload)
+      // task-p2-1272/2122: quando a retenção vem do portão de dreno/swap
+      // (subtarefas 5/4), o chat ganha o motivo canônico DEPLOY_DRAIN_MODE com
+      // o modo vigente lido do FATO persistido (nunca re-derivado). A leitura é
+      // pós-commit: o claim devolveu 'capacity_waiting' após gravar os flags
+      // capacity_wait_*. Melhor-esforço: nunca derruba o fluxo de requeue.
+      try {
+        const waitReason = this.repository.getCapacityWaitReason
+          ? await this.repository.getCapacityWaitReason(task.taskId)
+          : null
+        if (waitReason === 'deploy_swap' || waitReason === 'deploy_drain') {
+          await this.recordEvent(task.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+            mode: waitReason === 'deploy_swap' ? 'swap-window' : 'legacy-drain',
+            action: 'claim_held', reasonCode: waitReason, phase: 'analysis',
+          })
+        }
+      } catch { /* espelho de chat jamais trava o claim */ }
       await (this.analysisCapacity ?? this.deployLock)?.requeueForDeployRetry(message, 'analysis_capacity_waiting')
       return
     }

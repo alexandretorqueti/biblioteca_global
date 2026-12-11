@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { QueueMessage } from '../queue/QueueMessage.js'
 import type { OperationLogger } from '../commands/OperationLogger.js'
+import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
+import { DEPLOY_DRAIN_MODE_EVENT } from '../deploy/DeployDiagnostics.js'
 import { MySqlDevelopmentExecutionRepository } from './DevelopmentExecutionRepository.js'
 
 export const TASK_READY_FOR_PROGRAMMING = 'TASK_READY_FOR_PROGRAMMING'
@@ -13,6 +15,10 @@ export class DevelopmentExecutionConsumer {
     private readonly repository: MySqlDevelopmentExecutionRepository,
     private readonly operationLogger?: OperationLogger,
     deployLock?: { isDeployLocked(): Promise<boolean>; requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> },
+    // task-p2-1272/2122: espelho canônico no chat da tarefa das retenções de
+    // claim produzidas pelo dreno novo (deploy_swap/deploy_drain). Opcional:
+    // chamadores/testes antigos continuam válidos; nunca trava o claim.
+    private readonly taskEvents?: TaskEventSink,
   ) {
     this.deployLock = deployLock
   }
@@ -63,6 +69,16 @@ export class DevelopmentExecutionConsumer {
         taskId: message.taskId, reasonCode: reserved.reason,
         result: { queue: 'motor_execution_wait_queue' },
       })
+      // task-p2-1272/2122: retenção pelo portão de dreno/swap ganha motivo
+      // canônico no chat (DEPLOY_DRAIN_MODE), não só no operation log.
+      if (reserved.reason === 'deploy_swap' || reserved.reason === 'deploy_drain') {
+        try {
+          await this.taskEvents?.record(message.taskId, DEPLOY_DRAIN_MODE_EVENT, 'motor', {
+            mode: reserved.reason === 'deploy_swap' ? 'swap-window' : 'legacy-drain',
+            action: 'claim_held', reasonCode: reserved.reason, phase: 'development',
+          })
+        } catch { /* chat é melhor-esforço: jamais derruba o claim */ }
+      }
       return
     }
     if ('kind' in reserved && reserved.kind === 'task_completed') {

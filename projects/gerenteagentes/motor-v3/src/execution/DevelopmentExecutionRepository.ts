@@ -13,7 +13,7 @@ import { recordProviderConfigUnresolvedBlock } from './ProviderConfigBlock.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
 import { REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON } from '../shared/reviewAttemptsBudget.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
-import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
+import { evaluateDeployDrain, integrationQueueFlagFromConfigRows, isDeploySwapWindowActive } from '../deploy/DeployDrainPolicy.js'
 
 export interface ReservedSubtask {
   message: QueueMessage<{ subtaskId: number; seq: number; title: string; scope: string }>
@@ -24,7 +24,7 @@ export interface ReservedSubtask {
 /** A tarefa permanece em fila; uma liberação de capacidade publicará novo gatilho. */
 export interface CapacityWaiting {
   kind: 'capacity_waiting'
-  reason: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain'
+  reason: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain' | 'deploy_swap'
 }
 
 /**
@@ -163,6 +163,13 @@ interface ExecutionRow extends RowDataPacket {
 interface MotorLimitRow extends RowDataPacket {
   chave: string
   limite: number | string | null
+  /**
+   * Projeção opcional `JSON_UNQUOTE(valor)` (task-p2-1272/2121): usada só para
+   * ler a flag booleana `motor.deploy.drain.integrationQueue` na MESMA query
+   * de limites já bloqueada. Fakes/fixtures que não projetam o campo = flag
+   * desligada (legado).
+   */
+  valor_texto?: unknown
 }
 
 interface ActiveDevelopmentCountRow extends RowDataPacket {
@@ -343,9 +350,9 @@ export class MySqlDevelopmentExecutionRepository {
       // Sem este lock, duas mensagens podem contar o mesmo número de workers e
       // ultrapassar o limite antes de ambas alterarem pending -> running.
       const [limitRows] = await connection.query<MotorLimitRow[]>(
-        `SELECT chave, CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite
+        `SELECT chave, CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite, JSON_UNQUOTE(valor) AS valor_texto
            FROM motor_configuracoes
-          WHERE chave IN ('deploy_drain_threshold_minutes', 'motor.max_workers', 'motor.max_workers_per_project')
+          WHERE chave IN ('deploy_drain_threshold_minutes', 'motor.max_workers', 'motor.max_workers_per_project', 'motor.deploy.drain.integrationQueue')
           ORDER BY chave
           FOR UPDATE`,
       )
@@ -356,7 +363,24 @@ export class MySqlDevelopmentExecutionRepository {
       const deployDrain = limits.has('deploy_drain_threshold_minutes')
         ? await evaluateDeployDrain(connection, Math.max(0, Number(deployDrainThreshold ?? 0)))
         : null
-      if (deployDrain?.active) {
+      // task-p2-1272/2121 — dreno com fila de integração no claim DEV: com a
+      // flag ativa, a reserva de NOVA execução é segurada APENAS enquanto o
+      // lease de swap (`global:deploy-swap`, subtarefa 4) está vivo — a única
+      // janela em que o restart blue-green corta workers. `deploy_requests`
+      // pendentes fora da janela não pausam mais o dispatch (regressão dos
+      // pedidos 600/601 presos atrás das execuções 2094/2102). A flag vem da
+      // MESMA query de limites (zero queries novas no legado — lição 2120).
+      // Execuções DEV já vivas permanecem intocadas; se o restart cortar um
+      // worker, ActiveExecutionSweeper/AnalysisSessionRecoveryReconciler e os
+      // resumes level-triggered retomam a sessão (coberto na suíte 2119/2120).
+      if (integrationQueueFlagFromConfigRows(limitRows)) {
+        if (await isDeploySwapWindowActive(connection)) {
+          console.warn(JSON.stringify({ event: 'deploy_swap_rejected_claim', phase: 'development', taskId }))
+          await this.enqueueCapacityWait(connection, task, source, 'deploy_swap', 1, null)
+          await connection.commit()
+          return { kind: 'capacity_waiting', reason: 'deploy_swap' }
+        }
+      } else if (deployDrain?.active) {
         console.warn(JSON.stringify({ event: 'deploy_drain_rejected_claim', phase: 'development', taskId, ...deployDrain }))
         await this.enqueueCapacityWait(connection, task, source, 'deploy_drain', deployDrain.thresholdMinutes, null)
         await connection.commit()
@@ -2198,7 +2222,7 @@ export class MySqlDevelopmentExecutionRepository {
     connection: PoolConnection,
     task: TaskRow,
     source: QueueMessage,
-    reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain',
+    reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain' | 'deploy_swap',
     limitValue: number,
     provider: string | null,
     retryAt: Date | string | null = null,
@@ -2230,7 +2254,7 @@ export class MySqlDevelopmentExecutionRepository {
               capacity_wait_retry_at = ?, updated_at = NOW()
         WHERE tarefa_id = ?`,
       [reasonCode, reasonCode, reasonCode,
-       reasonCode === 'global_limit' || reasonCode === 'deploy_drain' ? 'global' : reasonCode === 'project_limit' ? 'project' : reasonCode === 'model_cooldown' ? 'model' : 'provider',
+       reasonCode === 'global_limit' || reasonCode === 'deploy_drain' || reasonCode === 'deploy_swap' ? 'global' : reasonCode === 'project_limit' ? 'project' : reasonCode === 'model_cooldown' ? 'model' : 'provider',
        limitValue, provider, retryAt ? new Date(retryAt) : null, task.id],
     )
   }

@@ -52,6 +52,7 @@ import { ReadLoopGuardRegistry } from './execution/ReadLoopGuard.js'
 import { getDeployDiagnostics } from './deploy/DeployDiagnostics.js'
 import { DeployConsumer } from './deploy/DeployConsumer.js'
 import { DeployOrphanBatchReconcilerCycle } from './deploy/DeployOrphanBatchReconcilerCycle.js'
+import { HeldIntegrationQueueReconciler } from './deploy/HeldIntegrationQueueReconciler.js'
 import { SetupCompletionConsumer } from './setup/SetupCompletionConsumer.js'
 import { SetupCompletionSweeper } from './setup/SetupCompletionSweeper.js'
 import { DeployRepository } from './deploy/DeployRepository.js'
@@ -119,6 +120,11 @@ let deployOrphanBatchReconcilerTimer: NodeJS.Timeout | null = null
 // alerta Telegram. Instância única de processo (sobrevive a trocas de
 // liderança para o /api/motor/stats continuar enxergando a contagem).
 let deployOrphanReconcilerCycle: DeployOrphanBatchReconcilerCycle | null = null
+// task-p2-1272 (subtarefa 2): reconciler level-triggered da fila de integrações
+// held (motor_held_integrations). Instância única de processo; o stop() só
+// pausa o timer (a contagem de damping de alerta sobrevive a trocas de
+// liderança, como o ciclo de batches órfãos).
+let heldIntegrationQueueReconciler: HeldIntegrationQueueReconciler | null = null
 let cancelConsumer: TaskCancelConsumer | null = null
 // TASK_ENQUEUED tem consumo real (setup de projeto da Biblioteca) e não pode
 // ser despachado sem consumidor (task-p2-1047, subtarefa 3).
@@ -567,6 +573,12 @@ async function start() {
       undefined, // reconcileRetrySeconds: default do construtor (env)
       // GF8: varredura pós-deploy usa o pool do motor (executor default).
       { pool },
+      // task-p2-1272/2120: janela crítica do batch — TTL/espera do portão via
+      // env (defaults no construtor); alerta persistente de lock stale (R7)
+      // reusa o sender Telegram dos helds/DLQ.
+      undefined, // batchWindowTtlMs: default do construtor (env)
+      undefined, // batchWindowAcquireWaitMs: default do construtor (env)
+      new TelegramDlqAlertSender(process.env.TELEGRAM_BOT_TOKEN, process.env.TELEGRAM_DLQ_CHAT_ID),
     )
     const gateTransport = new RabbitMqTransport({
       url: rabbitUrl, exchange: process.env.MOTOR_RABBITMQ_EXCHANGE || 'motor',
@@ -611,6 +623,9 @@ async function start() {
       developmentRepository,
       operationLogger,
       deployRepository,
+      // task-p2-1272/2122: DEPLOY_DRAIN_MODE no chat quando o claim DEV é
+      // segurado pelo portão de swap/dreno (motivo canônico, melhor-esforço).
+      taskEvents,
     )
     const environmentPreparer = new WorkspaceEnvironmentPreparer()
     const developmentConsole = new WorkerConsoleAdapter(consoleApi, {
@@ -1133,6 +1148,26 @@ async function start() {
         },
       )
     }
+    // task-p2-1272 (subtarefa 2): dreno com fila de integração — reaplica as
+    // integrações `held` na primeira janela livre (lock de deploy livre e sem
+    // swap em curso), já sobre a base nova (sync origin), sob o MESMO lease de
+    // integração do caminho imediato. Level-triggered (regra MEMORY 2026-12-04):
+    // nunca depende só do evento de liberação do lock. Lock stale → alerta com
+    // damping e o caminho legado assume (nunca integra pela metade).
+    if (!heldIntegrationQueueReconciler) {
+      heldIntegrationQueueReconciler = new HeldIntegrationQueueReconciler(pool, {
+        repository: deployRepository,
+        taskEvents,
+        governedFailureHandler,
+        alertSender: new TelegramDlqAlertSender(process.env.TELEGRAM_BOT_TOKEN, process.env.TELEGRAM_DLQ_CHAT_ID),
+        intervalMs: Number(process.env.MOTOR_HELD_INTEGRATION_RECONCILER_INTERVAL_MS || 60000),
+        batchSize: Number(process.env.MOTOR_HELD_INTEGRATION_RECONCILER_BATCH_SIZE || 10),
+      })
+    }
+    // Primeira passada no boot sem bloquear o health check (o git pode levar
+    // minutos); depois disso o timer cobre janelas que abrem a qualquer hora.
+    void heldIntegrationQueueReconciler.reconcile()
+    heldIntegrationQueueReconciler.start()
     // Alvo da observabilidade de DLQ: filas mortas acumulam em silêncio
     // (incidente 2026-10-23: 45 mensagens em motor.commands.dlq sem alerta).
     const dlqWatchTargets: Array<{ name: string; probe: RabbitMqTransport }> = [
@@ -1908,6 +1943,10 @@ async function stopDurableServices(): Promise<void> {
     clearInterval(deployOrphanBatchReconcilerTimer)
     deployOrphanBatchReconcilerTimer = null
   }
+
+  // task-p2-1272/2118: pausa o ciclo de reaplicação held (a instância
+  // permanece para retomada em nova liderança; nada de git em slot órfão).
+  heldIntegrationQueueReconciler?.stop()
 
   if (queueConsumer) {
     await queueConsumer.stop()

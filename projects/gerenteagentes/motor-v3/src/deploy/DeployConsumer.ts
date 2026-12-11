@@ -15,6 +15,7 @@ import { detectAdditiveConflict, mergeAdditive } from './AdditiveHotspotMerge.js
 import { attributeGateFailure, extractFailurePaths } from './GateFailureAttribution.js'
 import { isMigrationIndexOnlyConflict, mergeJournals } from './MigrationJournalMerge.js'
 import { integrateCommitIntoBase, shouldAttemptIntegration } from './IntegrateOnVerify.js'
+import { integrationResourceKey } from '../execution/GitWorktreePreparer.js'
 import { resolvePromotionTarget, type PromotionTarget } from '../features/promotion-target.js'
 import { ensureFeatureBranch } from '../features/feature-branch.js'
 import { runFeatureSyncSweep, type FeatureSyncConflictAlert } from '../features/feature-sync-exec.js'
@@ -26,6 +27,26 @@ import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
+import { DEPLOY_DRAIN_MODE_EVENT } from './DeployDiagnostics.js'
+import {
+  BATCH_WINDOW_ALERT_DAMPING_MS,
+  BATCH_WINDOW_LEASE_RETRY_MS,
+  DEPLOY_SWAP_LEASE_KEY,
+  batchIdFromLeaseHolder,
+  deployBatchLeaseHolderId,
+  isDeployBatchLeaseHolder,
+} from './BatchIntegrationWindow.js'
+import type { HeldIntegrationAlertSender } from './HeldIntegrationQueueReconciler.js'
+
+/**
+ * Superfície que a janela crítica do batch (task-p2-1272/2120) exige do
+ * repositório. Ausência = repositório/mock legado: janela desligada sem erro
+ * (mesmo padrão dos resolvedores opcionais de GF11/subtarefa 3).
+ */
+type BatchWindowRepositoryMethods = Pick<DeployRepository,
+  | 'tryAcquireLeaseOnce' | 'renewBatchLeases' | 'releaseBatchLeases'
+  | 'batchIntegrationLeaseKeys' | 'inspectLease' | 'batchWindowOwnerStatus'
+  | 'forceExpireDeadBatchLease' | 'isBatchIntegrationWindowActive'>
 
 const execFileAsync = promisify(execFile)
 
@@ -76,7 +97,16 @@ export class DeployConsumer {
     private readonly reconcileRetrySeconds = Number(process.env.MOTOR_DEPLOY_RECONCILE_RETRY_SECONDS || 300),
     // GF8: deps da varredura pós-deploy (pool do motor + executor injetável).
     private readonly featureSweep: FeatureSweepDeps = {},
+    // task-p2-1272/2120: janela crítica do batch — TTL do lease da janela
+    // (renovado a cada transição), espera máxima do portão duro pré-promote e
+    // sender de alerta persistente para lock stale (R7).
+    private readonly batchWindowTtlMs = Number(process.env.MOTOR_BATCH_WINDOW_LEASE_TTL_MS || 1_200_000),
+    private readonly batchWindowAcquireWaitMs = Number(process.env.MOTOR_BATCH_WINDOW_ACQUIRE_WAIT_MS || 30_000),
+    private readonly windowAlert?: HeldIntegrationAlertSender,
   ) {}
+
+  /** Damping do alerta de janela stale (mesma base do reconciler de helds). */
+  private windowStaleAlertAt = 0
 
   async handle(message: QueueMessage): Promise<void> {
     if (message.type === 'DEPLOY_REQUESTED') return this.accept(message)
@@ -171,6 +201,16 @@ export class DeployConsumer {
     // (operation_id, sequence) e transformaria o skip benigno em retry infinito.
     if (!claimed) return this.log(operationId, 3, 'completed', 'skipped', message, { reasonCode: 'motor_busy_or_no_compatible_pending_batch' })
     try {
+      // task-p2-1272/2120: desde o compose (snapshot das pendências iniciais)
+      // o batch passa a segurar o lock de integração — mesmas chaves da
+      // subtarefa 1, holder `deploy-batch:<batchId>`, TTL renovável. Melhor
+      // esforço: lease ocupado NÃO trava o compose (ele não escreve na base);
+      // `startPreparedBatch` re-adquire com portão duro antes de qualquer
+      // escrita e adia o lote se não conseguir. Flag desligada ou repositório
+      // sem os métodos (mocks legados) = legado byte a byte, sem queries novas.
+      if (await this.integrationQueueActive()) {
+        await this.acquireBatchIntegrationLeasesSoft(claimed.batch)
+      }
       // GF11 (deploy do bloco): lote com vínculo de funcionalidade e flag
       // MOTOR_FEATURES_ENABLED ligada é composto pelo merge ÚNICO
       // feat/<slug> → base (--no-ff), nunca por cherry-picks parciais
@@ -298,6 +338,10 @@ export class DeployConsumer {
       const stamp = Date.now()
       const nextExecutionId = `deploy-reconcile-${batchId}-${stamp}`
       const correlationId = `deploy-reconcile-cycle-${batchId}-${stamp}`
+      // task-p2-1272/2120: script ainda em execução = janela do lote aberta —
+      // renova o TTL a cada ciclo para o lease não expirar num deploy longo
+      // (a liberação continua sendo dos chokepoints terminais).
+      await this.renewBatchWindowLeases(batchId)
       await this.repository.scheduleReconciliation(message, batchId, nextExecutionId, correlationId, this.reconcileRetrySeconds * 1000)
       console.log(JSON.stringify({ event: 'deploy_reconciliation_rescheduled', batchId, remoteState: remoteResult.state, nextExecutionId, correlationId, deferSeconds: this.reconcileRetrySeconds, diagnostic: remoteResult.diagnostic }))
       await this.log(operationId, 4, 'action', 'succeeded', message, { actionCode: 'A32_RECONCILE_DEPLOY_BATCH', primitiveCode: 'deploy_reconciliation_rescheduled', result: { batchId, remoteState: remoteResult.state, deferSeconds: this.reconcileRetrySeconds, nextExecutionId, correlationId } })
@@ -526,6 +570,21 @@ export class DeployConsumer {
     // ficar ocioso: dispatches pendentes cujo skip "motor ocupado" confirmou a
     // mensagem precisam de nova chance (o claim é atômico e o skip é idempotente).
     await this.repository.enqueuePendingDispatches()
+    // task-p2-1272/2122: hold produzido na MESMA transação do gate (subtarefa 1,
+    // `continueAfterPreDeployGate`) não passa pelo `recordHeldIntegration` — o
+    // espelho canônico `TASK_INTEGRATION_HELD` é gravado aqui, pós-commit, para
+    // a retenção ter rastro legível no chat da tarefa. Melhor-esforço: leitura
+    // indisponível = silêncio (jamais derruba o gate).
+    if (result.accepted && typeof this.repository.findHeldIntegrationForTask === 'function') {
+      const heldGate = await this.repository.findHeldIntegrationForTask(message.taskId).catch(() => null)
+      if (heldGate) {
+        await this.recordEvent(message.taskId, 'TASK_INTEGRATION_HELD', {
+          commit: heldGate.integracaoCommit,
+          reason: 'integration_lock_held_by_batch_pre_deploy_gate',
+          ...(heldGate.motivo ? { note: heldGate.motivo } : {}),
+        })
+      }
+    }
     const jobId = Number(message.payload.jobId)
     if (!Number.isInteger(jobId) || jobId <= 0) return
     const batch = await this.repository.findPendingBatchByGateJob(jobId)
@@ -596,14 +655,33 @@ export class DeployConsumer {
         await this.integrateOnFeatureTarget(message, context, remote, worktreePath, target)
         return
       }
-      const outcome = await integrateCommitIntoBase({
-        repoPath: context.repoPath,
-        baseBranch: context.baseBranch,
-        integrationCommit: context.integrationCommit,
-        worktreePath,
-        remote,
-        syncBase: () => this.syncBaseBranchWithOrigin(context.repoPath, context.baseBranch),
-      })
+      // Fila de integrações held (task-p2-1272/2117): quando o lock de
+      // integração está tomado por um batch, a integração vira estado `held`
+      // (evento TASK_INTEGRATION_HELD + log estruturado) e o verified NÃO
+      // falha — nada é empurrado para a base. A persistência da linha na
+      // mesma transação do verified é feita no caminho de aceitação
+      // (`DeployRepository.continueAfterPreDeployGate`), atrás da flag
+      // `motor.deploy.drain.integrationQueue`.
+      if (await this.integrationHeldByBatch()) {
+        await this.recordHeldIntegration(message, context)
+        return
+      }
+      // Fechamento da lacuna do "lock natural do consumidor único": a
+      // integração na base agora roda sob o lease de integração do projeto
+      // (mesma chave usada pelo lote/provisão e pelo promote de feat),
+      // serializando com o promote. `lease_indisponivel` cai no catch do
+      // chamador (warn) — o lote legado continua responsável.
+      const outcome = await this.repository.withIntegrationLease(
+        integrationResourceKey({ projectLayout: context.projectLayout ?? null, repoPath: context.repoPath, projectSlug: context.projectSlug ?? null }),
+        () => integrateCommitIntoBase({
+          repoPath: context.repoPath,
+          baseBranch: context.baseBranch,
+          integrationCommit: context.integrationCommit,
+          worktreePath,
+          remote,
+          syncBase: () => this.syncBaseBranchWithOrigin(context.repoPath, context.baseBranch),
+        }),
+      )
       if (outcome.ok) {
         await this.repository.markTaskIntegrated(context.databaseTaskId, outcome.baseCommit)
         await this.recordEvent(message.taskId, 'TASK_INTEGRATED_TO_BASE', {
@@ -629,6 +707,274 @@ export class DeployConsumer {
         error: error instanceof Error ? error.message : String(error),
       }))
     }
+  }
+
+  /**
+   * Fila de integrações held ativa (task-p2-1272/2119): mesma leitura
+   * fail-safe do repositório — flag ausente/desligada/erro de método ou de
+   * consulta = `false` (fluxo legado de espera, comportamento byte a byte).
+   */
+  private async integrationQueueActive(): Promise<boolean> {
+    try {
+      return await this.repository.isIntegrationQueueEnabled()
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Fila de integrações held (task-p2-1272/2117): a integração na base deve
+   * esperar quando a flag `motor.deploy.drain.integrationQueue` está ativa E o
+   * lock de deploy/integração está tomado por um batch (janela crítica do
+   * snapshot/promote). Flag ausente/desligada ou erro de leitura → `false`
+   * (falha segura: o fluxo legado permanece byte a byte, sem queries extras
+   * além da própria flag).
+   */
+  private async integrationHeldByBatch(): Promise<boolean> {
+    try {
+      if (!await this.repository.isIntegrationQueueEnabled()) return false
+      if (await this.repository.isDeployLocked()) return true
+      // task-p2-1272/2120: a janela de integração (compose→finalize) é mais
+      // ampla que o lock de deploy (liberado no passo 4, logo após o
+      // remote.start) — enquanto o lote detém leases `deploy-batch:*`, o
+      // verified vira `held`. Erro/método ausente = decisão legada (lock).
+      return await this.repository.isBatchIntegrationWindowActive()
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Repositório com a superfície da janela crítica (task-p2-1272/2120).
+   * Mocks/repositórios legados sem os métodos = `null` (janela desligada sem
+   * erro — mesmo padrão dos resolvedores opcionais de GF11/subtarefa 3).
+   */
+  private batchWindowRepository(): (DeployRepository & BatchWindowRepositoryMethods) | null {
+    const repo = this.repository as DeployRepository & Partial<BatchWindowRepositoryMethods>
+    if (typeof repo.tryAcquireLeaseOnce !== 'function'
+      || typeof repo.releaseBatchLeases !== 'function'
+      || typeof repo.batchIntegrationLeaseKeys !== 'function'
+      || typeof repo.inspectLease !== 'function') return null
+    return repo as DeployRepository & BatchWindowRepositoryMethods
+  }
+
+  /**
+   * Alerta persistente (R7) de lease stale da janela, com damping — console
+   * JSON sempre; sender opcional (chat/operador) no máximo a cada
+   * BATCH_WINDOW_ALERT_DAMPING_MS. Nunca lança.
+   */
+  private alertStaleWindowLease(key: string, holderId: string, why: string): void {
+    console.warn(JSON.stringify({ event: 'batch_window_stale_lock', key, holderId, why }))
+    const now = Date.now()
+    if (now - this.windowStaleAlertAt < BATCH_WINDOW_ALERT_DAMPING_MS) return
+    this.windowStaleAlertAt = now
+    if (!this.windowAlert) return
+    void Promise.resolve(this.windowAlert.send(
+      `⚠️ Motor: lease obsoleto na janela de deploy (${why}) — chave \`${key}\`, dono \`${holderId}\`. Takeover com fallback legado aplicado; inspecionar \`motor_queue_leadership\`/\`deploy_batches\`.`,
+    )).catch(() => undefined)
+  }
+
+  /**
+   * Adquire uma chave da janela com espera limitada + takeover stale (R7):
+   * 1. o upsert do lease assume linha expirada ou do próprio holder;
+   * 2. ocupado: se o holder é outro batch e sua linha em `deploy_batches`
+   *    NÃO está viva (pendente/execute) ou sumiu ⇒ alerta persistente +
+   *    expiração forçada + `staleFallback` (força a espera legado no passo 2);
+   * 3. persistindo o bloqueio até o prazo, `acquired:false` (portão duro ⇒
+   *    o lote é adiado; aquisição soft ⇒ só registra).
+   */
+  private async acquireWindowLease(
+    repo: DeployRepository & BatchWindowRepositoryMethods,
+    key: string,
+    holder: string,
+    waitMs: number,
+  ): Promise<{ acquired: boolean; staleFallback: boolean; infraUnavailable: boolean }> {
+    const deadline = Date.now() + Math.max(0, waitMs)
+    let staleFallback = false
+    // Detecção de infraestrutura inoperante (R4): num MySQL real, o upsert do
+    // lease SEMPRE deixa uma linha viva do holder após tentativa — adquirir
+    // falhando com linha ausente/expirada duas vezes seguidas significa que a
+    // tabela não persiste semântica de lease (pool fake de testes legados,
+    // tabela ausente, route genérico). Nesse caso a janela NÃO pode proteger
+    // nada: adiar o batch eternamente seria PIOR que o fluxo legado.
+    let deadRowStreak = 0
+    for (;;) {
+      if (await repo.tryAcquireLeaseOnce(key, holder, this.batchWindowTtlMs)) {
+        return { acquired: true, staleFallback, infraUnavailable: false }
+      }
+      const info = await repo.inspectLease(key)
+      if (info && info.live && info.holderId !== holder && isDeployBatchLeaseHolder(info.holderId)) {
+        const ownerStatus = await repo.batchWindowOwnerStatus(batchIdFromLeaseHolder(info.holderId))
+        if (ownerStatus !== 'pending' && ownerStatus !== 'running') {
+          this.alertStaleWindowLease(key, info.holderId, ownerStatus === null ? 'batch-ausente' : `batch-${ownerStatus}`)
+          await repo.forceExpireDeadBatchLease(key, info.holderId).catch(() => undefined)
+          staleFallback = true
+          deadRowStreak = 0
+          continue
+        }
+      }
+      if (!info || !info.live) {
+        // Re- confirma imediatamente (sem sleep): num MySQL real a única forma
+        // de a linha seguir ausente/expirada após o nosso upsert é infra de
+        // lease inoperante — corrida de release resolve na própria retomada.
+        if (++deadRowStreak >= 2) return { acquired: false, staleFallback, infraUnavailable: true }
+        continue
+      }
+      if (Date.now() >= deadline) return { acquired: false, staleFallback, infraUnavailable: false }
+      await new Promise(resolve => setTimeout(resolve, BATCH_WINDOW_LEASE_RETRY_MS))
+    }
+  }
+
+  /**
+   * Aquisição best-effort no compose (sem espera, sem adiamento): o snapshot
+   * não escreve na base, então um lease ocupado aqui apenas atrasa a abertura
+   * da janela — o portão duro de `openCriticalIntegrationWindow` re-adquire
+   * antes de qualquer escrita.
+   */
+  private async acquireBatchIntegrationLeasesSoft(batch: DeployBatch): Promise<void> {
+    const repo = this.batchWindowRepository()
+    if (!repo) return
+    const holder = deployBatchLeaseHolderId(batch.batchId)
+    const keys = await repo.batchIntegrationLeaseKeys(batch.batchId).catch(() => null)
+    if (keys === null) return
+    for (const key of keys) {
+      try {
+        const outcome = await this.acquireWindowLease(repo, key, holder, 0)
+        if (!outcome.acquired) {
+          console.warn(JSON.stringify({
+            event: 'batch_integration_lease_busy_at_compose', batchId: batch.batchId, key,
+            note: 'compose não escreve na base; portão duro re-adquire antes do promote',
+          }))
+        }
+      } catch (error) {
+        console.warn(JSON.stringify({
+          event: 'batch_window_soft_acquire_failed', batchId: batch.batchId, key,
+          error: error instanceof Error ? error.message : String(error),
+        }))
+      }
+    }
+  }
+
+  /**
+   * Portão duro pré-escrita na base: adquire TODAS as chaves de integração dos
+   * membros + o lease global de swap (`global:deploy-swap`, única janela que
+   * pausa claims novos — subtarefa 5). Insucesso ⇒ defer com requeue/backoff
+   * (`deferBatchForDrain` libera o que já foi adquirido na mesma transação) —
+   * nunca promove base parcial.
+   */
+  private async openCriticalIntegrationWindow(
+    batch: DeployBatch,
+    message: QueueMessage,
+    operationId: string,
+  ): Promise<{ status: 'ok' | 'deferred' | 'skipped'; staleFallback: boolean }> {
+    const repo = this.batchWindowRepository()
+    if (!repo) return { status: 'skipped', staleFallback: false }
+    const holder = deployBatchLeaseHolderId(batch.batchId)
+    const keys = await repo.batchIntegrationLeaseKeys(batch.batchId).catch(() => [] as string[])
+    let staleFallback = false
+    const deadline = Date.now() + Math.max(0, this.batchWindowAcquireWaitMs)
+    for (const key of [...keys, DEPLOY_SWAP_LEASE_KEY]) {
+      const outcome = await this.acquireWindowLease(repo, key, holder, Math.max(0, deadline - Date.now())).catch(error => {
+        console.warn(JSON.stringify({
+          event: 'batch_window_acquire_error', batchId: batch.batchId, key,
+          error: error instanceof Error ? error.message : String(error),
+        }))
+        return null
+      })
+      if (outcome === null) {
+        // erro de infraestrutura de lease = janela inoperante (R4): segue legado
+        // com o que já foi adquirido (os chokepoints terminais liberam no fim).
+        return { status: 'skipped', staleFallback }
+      }
+      if (!outcome.acquired) {
+        if (outcome.infraUnavailable) {
+          console.warn(JSON.stringify({
+            event: 'batch_window_infra_unavailable', batchId: batch.batchId, key,
+            note: 'lease não persistiu linha viva — fallback ao fluxo sem janela (R4); motor_deploy_lock segue garantindo exclusão mutua de lotes',
+          }))
+          return { status: 'skipped', staleFallback }
+        }
+        const reason = 'integration_window_busy'
+        await this.repository.deferBatchForDrain(batch.batchId, reason).catch(deferError => console.warn(JSON.stringify({
+          event: 'batch_window_defer_failed', batchId: batch.batchId,
+          error: deferError instanceof Error ? deferError.message : String(deferError),
+        })))
+        if (batch.workspacePath) await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
+        await this.repository.requeueForDeployRetry(message, reason).catch(() => undefined)
+        // task-p2-1272/2122: o chat da tarefa registra o motivo do adiamento
+        // (nome canônico DEPLOY_DRAIN_MODE; irmão de TASK_INTEGRATION_HELD).
+        await this.recordEvent(message.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+          mode: 'swap-window', action: 'batch_deferred', reasonCode: reason,
+          leaseKey: key, batchId: batch.batchId,
+          note: 'lease de integração/swap ocupado por outro lote; requests voltam a pending com retry/backoff',
+        })
+        await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
+          batchId: batch.batchId, reasonCode: reason, result: { key, note: 'janela crítica: lease de integração/swap ocupado; lote adiado com retry/backoff' },
+        }).catch(() => undefined)
+        return { status: 'deferred', staleFallback: false }
+      }
+      staleFallback = staleFallback || outcome.staleFallback
+    }
+    return { status: 'ok', staleFallback }
+  }
+
+  /**
+   * Renova o TTL de todos os leases vivos do holder-batch (integração + swap).
+   * 0 linhas = janela perdida (TTL expirou ou foi tomada): alerta, NUNCA
+   * aborta um deploy em curso — a liberação terminal segue idempotente.
+   */
+  private async renewBatchWindowLeases(batchId: string): Promise<void> {
+    // Flag desligada/ilegível = zero queries novas (fluxo legado byte a byte).
+    if (!await this.integrationQueueActive()) return
+    const repo = this.repository as DeployRepository & Partial<Pick<DeployRepository, 'renewBatchLeases'>>
+    if (typeof repo.renewBatchLeases !== 'function') return
+    try {
+      const renewed = await repo.renewBatchLeases(deployBatchLeaseHolderId(batchId), this.batchWindowTtlMs)
+      if (renewed === 0) {
+        console.warn(JSON.stringify({
+          event: 'batch_window_lease_lost_on_renew', batchId,
+          note: 'TTL expirado ou takeover; liberação terminal permanece idempotente',
+        }))
+        this.alertStaleWindowLease(`janela do batch ${batchId}`, deployBatchLeaseHolderId(batchId), 'lease-perdido-na-renovacao')
+      }
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'batch_window_renew_failed', batchId,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    }
+  }
+
+  /**
+   * Persiste (idempotentemente, via UNIQUE tarefa_id + INSERT IGNORE) o item
+   * `held` e registra o evento de chat `TASK_INTEGRATION_HELD`. Nunca lança:
+   * o verified NÃO falha por indisponibilidade da fila, e nada é empurrado
+   * para a base — o reconciler (outra subtarefa) reaplica na janela livre.
+   */
+  private async recordHeldIntegration(message: QueueMessage, context: DeployTaskContext): Promise<void> {
+    try {
+      await this.repository.holdIntegrationForTask({
+        tarefaId: context.databaseTaskId,
+        subtarefaId: this.subtaskId(message),
+        integracaoCommit: context.integrationCommit,
+        branchAlvo: context.baseBranch,
+        baseCommitEsperada: context.integrationCommit,
+        motivo: `lock de integração tomado por batch no verified (tarefa ${message.taskId})`,
+      })
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'integration_hold_persist_failed', taskId: message.taskId,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+    }
+    await this.recordEvent(message.taskId, 'TASK_INTEGRATION_HELD', {
+      commit: context.integrationCommit, baseBranch: context.baseBranch,
+      reason: 'integration_lock_held_by_batch',
+    })
+    console.log(JSON.stringify({
+      event: 'integrate_on_verified_held', taskId: message.taskId,
+      commit: context.integrationCommit, baseBranch: context.baseBranch,
+    }))
   }
 
   /**
@@ -826,6 +1172,11 @@ export class DeployConsumer {
       // (corrida da composição), adia o lote em vez de deployar com pipeline sujo.
       // Adiamento = requests de volta a pending + retry do dispatch com backoff
       // (requeueForDeployRetry 30s·2^n, teto 30min — sem tempestade).
+      // Task-p2-1272/2119: o MESMO predicado do claim (pipelineDrainBlockers
+      // resolve a fila de integrações held internamente) — com a flag ativa,
+      // apenas os gates de monitor (correção em voo / missão ativa) adiam
+      // o lote; trabalho acionável e DEV em voo não são bloqueio no modo
+      // snapshot.
       const drainBlockers = await this.repository.pipelineDrainBlockers()
       if (drainBlockers.length > 0) {
         const reason = `pipeline_not_drained: ${drainBlockers.join(',')}`
@@ -834,26 +1185,65 @@ export class DeployConsumer {
           await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
         }
         await this.repository.requeueForDeployRetry(message, 'pipeline_not_drained')
+        // task-p2-1272/2122: motivo legível no chat da tarefa — o modo informa
+        // qual portão produziu o defer (fila de integração: só gates de monitor;
+        // legado: drenagem completa do pipeline).
+        await this.recordEvent(message.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+          mode: (await this.integrationQueueActive()) ? 'integration-queue' : 'legacy-drain',
+          action: 'batch_deferred', reasonCode: 'pipeline_not_drained',
+          batchId: batch.batchId, blockers: drainBlockers,
+        })
         await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
           batchId: batch.batchId, reasonCode: 'pipeline_not_drained', result: { blockers: drainBlockers },
         })
         return
       }
 
-      // 2. Aguarda execuções ativas terminarem (timeout: 10 min)
-      const waitTimeoutMs = 600_000 // 10 minutos
-      const waitResult = await this.repository.waitForActiveExecutionsToComplete(waitTimeoutMs)
-      await this.log(operationId, 2, 'deploy_wait_completed', 'succeeded', message, {
-        batchId: batch.batchId,
-        completed: waitResult.completed,
-        forced: waitResult.forced,
-      })
-      if (!waitResult.completed && waitResult.forced) {
-        // Timeout expirou — registra evento de pausa forçada mas continua o deploy
-        await this.log(operationId, 3, 'forced_pause_for_deploy', 'succeeded', message, {
+      // 1.7 Janela crítica do batch (task-p2-1272/2120): o lote assume o lease
+      // de integração de todos os membros e o lease global de swap ANTES de
+      // qualquer escrita na base. Portão duro: holder vivo legítimo de outro
+      // lote ⇒ adia o batch (deferBatchForDrain libera o que foi adquirido +
+      // requests voltam a pending com retry/backoff) — nunca promove base
+      // parcial. Holder morto/TTL expirado ⇒ alerta persistente (R7) + takeover
+      // + fallback legado de espera no passo 2.
+      const queueActive = await this.integrationQueueActive()
+      const window = queueActive
+        ? await this.openCriticalIntegrationWindow(batch, message, operationId)
+        : { status: 'inactive' as const, staleFallback: false }
+      if (window.status === 'deferred') return
+
+      // 2. Aguarda execuções ativas terminarem (timeout: 10 min) — SOMENTE no
+      // fluxo legado. Dreno com fila de integração (task-p2-1272/2119): com a
+      // flag ativa, execuções DEV em voo NÃO aguardam o batch — o lote usa o
+      // snapshot atual da base (verifieds da janela viram `held`, subtarefa 1,
+      // e o reconciler os aplica sobre a base nova, subtarefa 2); a janela
+      // curta de promote/swap corre sob o lock de deploy já adquirido acima
+      // (subtarefa 4); um worker cortado pelo restart retoma a sessão pelos
+      // reconcilers existentes (ActiveExecutionSweeper,
+      // AnalysisSessionRecoveryReconciler) sem perda de entrega. Flag
+      // desligada/ilegível = espera legado byte a byte (fallback seguro).
+      if (queueActive && !window.staleFallback) {
+        await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
           batchId: batch.batchId,
-          timeoutMs: waitTimeoutMs,
+          reasonCode: 'integration_queue_snapshot',
+          result: { note: 'execuções DEV em voo não aguardam o snapshot; swap protegido pelo lock de integração; workers cortados retomam por sweeper/reconciler' },
         })
+      } else {
+        const waitTimeoutMs = 600_000 // 10 minutos
+        const waitResult = await this.repository.waitForActiveExecutionsToComplete(waitTimeoutMs)
+        await this.log(operationId, 2, 'deploy_wait_completed', 'succeeded', message, {
+          batchId: batch.batchId,
+          completed: waitResult.completed,
+          forced: waitResult.forced,
+          ...(window.staleFallback ? { reasonCode: 'batch_window_stale_fallback_legado' } : {}),
+        })
+        if (!waitResult.completed && waitResult.forced) {
+          // Timeout expirou — registra evento de pausa forçada mas continua o deploy
+          await this.log(operationId, 3, 'forced_pause_for_deploy', 'succeeded', message, {
+            batchId: batch.batchId,
+            timeoutMs: waitTimeoutMs,
+          })
+        }
       }
 
       // 3. Promove a branch correta do repositório correto. Para standalone o
@@ -913,6 +1303,12 @@ export class DeployConsumer {
             ? await this.remote.startContainerRebuild({ batchId: batch.batchId, hostRepoRoot })
             : await this.remote.start({ batchId: batch.batchId, expectedCommit: batch.expectedCommit, baseBranch: batch.baseBranch, hostRepoRoot: this.hostRepoRoot ?? hostRepoRoot, deployScript: this.script })
         await this.repository.markRemoteStarted(batch.batchId, remote.pid, remote.statusPath, message)
+        // task-p2-1272/2120: a janela sobrevive à liberação do lock de deploy
+        // (passo 4) — renova o TTL dos leases do batch; o script e a virada
+        // blue-green correm sob o swap até o chokepoint terminal (receiveResult
+        // /reconcile ⇒ completeBatch). Perda aqui = alerta, nunca aborta um
+        // deploy já em curso (a base foi promovida de forma atômica).
+        await this.renewBatchWindowLeases(batch.batchId)
       }
 
       // 4. Libera lock de deploy
@@ -930,6 +1326,19 @@ export class DeployConsumer {
       await this.repository.releaseDeployLock(batch.batchId).catch(releaseError => {
         console.error('[Motor v3] Falha ao liberar lock de deploy após erro:', releaseError)
       })
+      // task-p2-1272/2120: liberação DEFENSIVA da janela crítica (integração +
+      // swap) — os chokepoints terminais (completeBatch/defer) liberam de novo
+      // sem efeito, mas uma falha antes deles não pode deixar a janela aberta
+      // segurando `held` indevidamente (padrão do incidente task-p2-898).
+      const windowRepo = this.batchWindowRepository()
+      if (windowRepo && await this.integrationQueueActive()) {
+        await windowRepo.releaseBatchLeases(deployBatchLeaseHolderId(batch.batchId)).catch(releaseError => {
+          console.warn(JSON.stringify({
+            event: 'batch_window_release_failed', batchId: batch.batchId, path: 'startPreparedBatch.catch',
+            error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+          }))
+        })
+      }
       await this.log(operationId, 99, 'deploy_lock_released', 'failed', message, {
         batchId: batch.batchId,
         error: error instanceof Error ? error.message : String(error),
@@ -1221,6 +1630,13 @@ export class DeployConsumer {
           await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
         }
         await this.repository.requeueForDeployRetry(message, 'block_promote_stale_base')
+        // task-p2-1272/2122: defer por base avançada dentro da janela crítica —
+        // registrado no chat com o modo vigente (o promote é o próprio swap).
+        await this.recordEvent(message.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+          mode: 'swap-window', action: 'batch_deferred', reasonCode: 'block_promote_stale_base',
+          batchId: batch.batchId, baseBranch: batch.baseBranch,
+          note: `origin/${batch.baseBranch} avançou desde o compose; lote adiado sem tocar o remote`,
+        })
         console.log(JSON.stringify({
           event: 'block_promote_stale_base', batchId: batch.batchId, baseBranch: batch.baseBranch,
           mergeCommit, expectedFirstParent: firstParent, remoteBase,
