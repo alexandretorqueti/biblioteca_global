@@ -652,6 +652,19 @@ export class DeployConsumer {
   }
 
   /**
+   * Fila de integrações held ativa (task-p2-1272/2119): mesma leitura
+   * fail-safe do repositório — flag ausente/desligada/erro de método ou de
+   * consulta = `false` (fluxo legado de espera, comportamento byte a byte).
+   */
+  private async integrationQueueActive(): Promise<boolean> {
+    try {
+      return await this.repository.isIntegrationQueueEnabled()
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * Fila de integrações held (task-p2-1272/2117): a integração na base deve
    * esperar quando a flag `motor.deploy.drain.integrationQueue` está ativa E o
    * lock de deploy/integração está tomado por um batch (janela crítica do
@@ -895,6 +908,11 @@ export class DeployConsumer {
       // (corrida da composição), adia o lote em vez de deployar com pipeline sujo.
       // Adiamento = requests de volta a pending + retry do dispatch com backoff
       // (requeueForDeployRetry 30s·2^n, teto 30min — sem tempestade).
+      // Task-p2-1272/2119: o MESMO predicado do claim (pipelineDrainBlockers
+      // resolve a fila de integrações held internamente) — com a flag ativa,
+      // apenas os gates de monitor (correção em voo / missão ativa) adiam
+      // o lote; trabalho acionável e DEV em voo não são bloqueio no modo
+      // snapshot.
       const drainBlockers = await this.repository.pipelineDrainBlockers()
       if (drainBlockers.length > 0) {
         const reason = `pipeline_not_drained: ${drainBlockers.join(',')}`
@@ -909,20 +927,37 @@ export class DeployConsumer {
         return
       }
 
-      // 2. Aguarda execuções ativas terminarem (timeout: 10 min)
-      const waitTimeoutMs = 600_000 // 10 minutos
-      const waitResult = await this.repository.waitForActiveExecutionsToComplete(waitTimeoutMs)
-      await this.log(operationId, 2, 'deploy_wait_completed', 'succeeded', message, {
-        batchId: batch.batchId,
-        completed: waitResult.completed,
-        forced: waitResult.forced,
-      })
-      if (!waitResult.completed && waitResult.forced) {
-        // Timeout expirou — registra evento de pausa forçada mas continua o deploy
-        await this.log(operationId, 3, 'forced_pause_for_deploy', 'succeeded', message, {
+      // 2. Aguarda execuções ativas terminarem (timeout: 10 min) — SOMENTE no
+      // fluxo legado. Dreno com fila de integração (task-p2-1272/2119): com a
+      // flag ativa, execuções DEV em voo NÃO aguardam o batch — o lote usa o
+      // snapshot atual da base (verifieds da janela viram `held`, subtarefa 1,
+      // e o reconciler os aplica sobre a base nova, subtarefa 2); a janela
+      // curta de promote/swap corre sob o lock de deploy já adquirido acima
+      // (subtarefa 4); um worker cortado pelo restart retoma a sessão pelos
+      // reconcilers existentes (ActiveExecutionSweeper,
+      // AnalysisSessionRecoveryReconciler) sem perda de entrega. Flag
+      // desligada/ilegível = espera legado byte a byte (fallback seguro).
+      if (await this.integrationQueueActive()) {
+        await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
           batchId: batch.batchId,
-          timeoutMs: waitTimeoutMs,
+          reasonCode: 'integration_queue_snapshot',
+          result: { note: 'execuções DEV em voo não aguardam o snapshot; swap protegido pelo lock de integração; workers cortados retomam por sweeper/reconciler' },
         })
+      } else {
+        const waitTimeoutMs = 600_000 // 10 minutos
+        const waitResult = await this.repository.waitForActiveExecutionsToComplete(waitTimeoutMs)
+        await this.log(operationId, 2, 'deploy_wait_completed', 'succeeded', message, {
+          batchId: batch.batchId,
+          completed: waitResult.completed,
+          forced: waitResult.forced,
+        })
+        if (!waitResult.completed && waitResult.forced) {
+          // Timeout expirou — registra evento de pausa forçada mas continua o deploy
+          await this.log(operationId, 3, 'forced_pause_for_deploy', 'succeeded', message, {
+            batchId: batch.batchId,
+            timeoutMs: waitTimeoutMs,
+          })
+        }
       }
 
       // 3. Promove a branch correta do repositório correto. Para standalone o
