@@ -91,11 +91,13 @@ import {
   type GenerationTransitionNotifier,
 } from './generation-telegram-notifier';
 import {
+  dividirIntervalosPorGrupo,
   intervalSeconds,
   iso,
   limitarAoProximoInicio,
   mergeIntervals,
   subtractIntervals,
+  type IntervaloComGrupo,
   type IntervaloDuracao,
 } from './tarefa-duracoes';
 import { calcularEstatisticasModelo } from './relatorios-medias-modelos';
@@ -2351,18 +2353,24 @@ export class GerenteAgentesService {
       const fim = aberto(inicio, date(row.closedAt), date(row.lastActivityAt), row.status);
       return [{ inicio, fim: fim.fim, detalhe: row.modelo ? `modelo ${String(row.modelo)}` : undefined, estimado: fim.estimado, emAndamento: fim.emAndamento }];
     });
-    const desenvolvimento: IntervaloDuracao[] = [];
+    const desenvolvimento: Array<IntervaloComGrupo<number>> = [];
+    const metaSubtarefa = new Map<number, { titulo: string | null; status: string | null }>();
+    const modeloSubtarefa = new Map<number, string>();
     for (const row of subtarefasRows) {
+      const seq = Number(row.seq);
+      metaSubtarefa.set(seq, { titulo: row.titulo == null ? null : String(row.titulo), status: row.status == null ? null : String(row.status) });
       const inicio = date(row.iniciadaEm); if (!inicio) continue;
       const finalizada = date(row.finalizadaEm);
       const andamento = !finalizada && row.duracaoSegundos == null && row.status === 'running';
       const fim = finalizada ?? (andamento ? agora : row.duracaoSegundos != null ? new Date(inicio.getTime() + Number(row.duracaoSegundos) * 1000) : date(row.updatedAt) ?? agora);
-      desenvolvimento.push({ inicio, fim, detalhe: `subtarefa ${row.seq}${row.titulo ? ` — ${row.titulo}` : ''}`, estimado: !finalizada && !andamento && row.duracaoSegundos == null, emAndamento: andamento });
+      desenvolvimento.push({ grupo: seq, inicio, fim, detalhe: `subtarefa ${row.seq}${row.titulo ? ` — ${row.titulo}` : ''}`, estimado: !finalizada && !andamento && row.duracaoSegundos == null, emAndamento: andamento });
     }
     for (const row of sessoesDev) {
+      const seq = Number(row.seq);
+      if (row.modelo != null && !Number.isNaN(seq)) modeloSubtarefa.set(seq, String(row.modelo));
       const inicio = date(row.openedAt); if (!inicio) continue;
       const fim = aberto(inicio, date(row.closedAt), date(row.lastActivityAt) ?? date(row.updatedAt), row.status);
-      desenvolvimento.push({ inicio, fim: fim.fim, detalhe: `subtarefa ${row.seq}${row.titulo ? ` — ${row.titulo}` : ''}${row.modelo ? `; modelo ${row.modelo}` : ''}`, estimado: fim.estimado, emAndamento: fim.emAndamento });
+      desenvolvimento.push({ grupo: seq, inicio, fim: fim.fim, detalhe: `subtarefa ${row.seq}${row.titulo ? ` — ${row.titulo}` : ''}${row.modelo ? `; modelo ${row.modelo}` : ''}`, estimado: fim.estimado, emAndamento: fim.emAndamento });
     }
     const testes: IntervaloDuracao[] = gates.flatMap((row) => {
       const inicio = date(row.startedAt); if (!inicio) return [];
@@ -2405,9 +2413,29 @@ export class GerenteAgentesService {
       if (row.evento === 'resumed') ultimaRetomada = quando;
       if (ultimaRetomada && primeiro && primeiro > ultimaRetomada) { fila.push({ inicio: ultimaRetomada, fim: primeiro, detalhe: 'aguardando retomada' }); ultimaRetomada = undefined; }
     }
-    const blocos: Array<{ tipo: string; rotulo: string; intervalos: IntervaloDuracao[] }> = [
+    // Duração individual por subtarefa (task-p2-1274): mesma deduplicação do bloco
+    // — cada instante contado uma vez, pausas descontadas — então a soma dos
+    // `segundos` coincide com o `segundos` de `desenvolvimento_ia`.
+    const subtarefasDuracao = dividirIntervalosPorGrupo(desenvolvimento, pausas, agora)
+      .sort((a, b) => a.grupo - b.grupo)
+      .map((item) => {
+        const meta = metaSubtarefa.get(item.grupo);
+        const modelo = modeloSubtarefa.get(item.grupo);
+        return {
+          seq: item.grupo,
+          titulo: meta?.titulo ?? null,
+          status: meta?.status ?? null,
+          segundos: item.segundos,
+          inicio: item.inicio ? iso(item.inicio) : null,
+          fim: item.fim ? iso(item.fim) : null,
+          ...(item.emAndamento ? { emAndamento: true } : {}),
+          ...(item.estimado ? { estimado: true } : {}),
+          ...(modelo ? { modelo } : {}),
+        };
+      });
+    const blocos: Array<{ tipo: string; rotulo: string; intervalos: IntervaloDuracao[]; subtarefas?: typeof subtarefasDuracao }> = [
       { tipo: 'analise_ia', rotulo: 'IA analisando', intervalos: processar(analiseLimitada) },
-      { tipo: 'desenvolvimento_ia', rotulo: 'IA programando', intervalos: processar(desenvolvimento) },
+      { tipo: 'desenvolvimento_ia', rotulo: 'IA programando', intervalos: processar(desenvolvimento), subtarefas: subtarefasDuracao },
       { tipo: 'testes', rotulo: 'Testes', intervalos: processar(testes) },
       { tipo: 'deploy', rotulo: 'Deploy', intervalos: processar(deploy) },
       { tipo: 'fila', rotulo: 'Fila/espera', intervalos: processar(fila) },
@@ -2418,6 +2446,7 @@ export class GerenteAgentesService {
       rotulo: bloco.rotulo,
       segundos: intervalSeconds(bloco.intervalos),
       intervalos: bloco.intervalos.map((item) => ({ inicio: iso(item.inicio), fim: iso(item.fim), ...(item.detalhe ? { detalhe: item.detalhe } : {}), ...(item.phase ? { phase: item.phase } : {}), ...(item.estimado ? { estimado: true } : {}), ...(item.emAndamento ? { emAndamento: true } : {}) })),
+      ...(bloco.subtarefas ? { subtarefas: bloco.subtarefas } : {}),
     }));
     return { tarefaId, geradoEm: agora.toISOString(), atividades, totalSegundos: atividades.reduce((total, item) => total + item.segundos, 0) };
   }

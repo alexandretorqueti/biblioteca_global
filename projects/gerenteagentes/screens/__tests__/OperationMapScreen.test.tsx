@@ -11,12 +11,13 @@
  *   DELETE /gerenteagentes/tarefas/:id         → exclusão definitiva
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import "@testing-library/jest-dom/vitest"
 import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
 
 import OperationMapScreen from "../OperationMapScreen"
+import { DEFAULT_TIMEZONE, formatarDataHora } from "../../src/shared/timezone"
 
 vi.mock("../../../../apps/web/src/hooks/useApi", () => ({
   useApi: () => globalThis.__bundleMapa ?? undefined,
@@ -68,7 +69,7 @@ function tarefaFactory(id: number, titulo: string, status: string): TarefaFake {
 }
 
 /** Bundle fake: registra as chamadas e devolve payloads mínimos válidos. */
-function bundleFalso(tarefas: TarefaFake[], chamadas: string[]) {
+function bundleFalso(tarefas: TarefaFake[], chamadas: string[], duracoes?: unknown) {
   return {
     getAccessToken: () => "token-de-teste",
     http: {
@@ -91,14 +92,27 @@ function bundleFalso(tarefas: TarefaFake[], chamadas: string[]) {
         }
         if (path.endsWith("/subtarefas")) return []
         if (path.endsWith("/chat")) return []
-        if (path.endsWith("/duracoes")) return {
+        if (path.endsWith("/duracoes"))
+          return duracoes ?? {
           tarefaId: 7,
           geradoEm: "2026-09-13T13:00:00Z",
-          totalSegundos: 6045,
+          totalSegundos: 6665,
           atividades: [
             { tipo: "analise_ia", rotulo: "IA analisando", segundos: 4820, intervalos: [{ inicio: "2026-09-13T12:00:00Z", fim: "2026-09-13T13:20:20Z", detalhe: "modelo X" }] },
-            { tipo: "testes", rotulo: "Testes", segundos: 600, intervalos: [{ inicio: "2026-09-13T13:20:20Z", fim: "2026-09-13T13:30:20Z", phase: "post_dev" }] },
-            { tipo: "fila", rotulo: "Fila/espera", segundos: 45, intervalos: [{ inicio: "2026-09-13T13:30:20Z", fim: "2026-09-13T13:31:05Z", subtarefa: "Subtarefa 1", estimado: true }] },
+            // task-p2-1274 subtarefa 3: o fixture padrão passa a cobrir o contrato
+            // estruturado `subtarefas` do bloco 'IA programando' (duas subtarefas).
+            {
+              tipo: "desenvolvimento_ia",
+              rotulo: "IA programando",
+              segundos: 1200,
+              intervalos: [{ inicio: "2026-09-13T13:20:20Z", fim: "2026-09-13T13:40:20Z", detalhe: "subtarefa 1 — Backend: durações por subtarefa" }],
+              subtarefas: [
+                { seq: 1, titulo: "Backend: durações por subtarefa", status: "verified", segundos: 780, inicio: "2026-09-13T13:20:20Z", fim: "2026-09-13T13:33:20Z", modelo: "openai/gpt-x" },
+                { seq: 2, titulo: "Front: tooltip do mapa", status: "verified", segundos: 420, inicio: "2026-09-13T13:33:20Z", fim: "2026-09-13T13:40:20Z" },
+              ],
+            },
+            { tipo: "testes", rotulo: "Testes", segundos: 600, intervalos: [{ inicio: "2026-09-13T13:40:20Z", fim: "2026-09-13T13:50:20Z", phase: "post_dev" }] },
+            { tipo: "fila", rotulo: "Fila/espera", segundos: 45, intervalos: [{ inicio: "2026-09-13T13:50:20Z", fim: "2026-09-13T13:51:05Z", subtarefa: "Subtarefa 1", estimado: true }] },
           ],
         }
         return {}
@@ -340,11 +354,131 @@ describe("OperationMapScreen — aba de durações", () => {
 
     expect(await screen.findByTestId("operation-durations")).toBeInTheDocument()
     expect(chamadas.filter(c => c.includes("/duracoes"))).toHaveLength(1)
-    expect(screen.getByText("Total: 1h 40min")).toBeInTheDocument()
+    expect(screen.getByText("Total: 1h 51min")).toBeInTheDocument()
     expect(screen.getByText("1h 20min")).toBeInTheDocument()
+    expect(screen.getByText("20min")).toBeInTheDocument()
     expect(screen.getByText("10min")).toBeInTheDocument()
     expect(screen.getByText("45s")).toBeInTheDocument()
-    expect(screen.getAllByRole("progressbar")).toHaveLength(3)
+    expect(screen.getAllByRole("progressbar")).toHaveLength(4)
+  })
+
+  // task-p2-1274 subtarefa 3: com o contrato estruturado no fixture padrão, abrir o
+  // tooltip de 'IA programando' deve listar todas as subtarefas com suas durações.
+  it("exibe no tooltip de 'IA programando' todas as subtarefas com suas durações", async () => {
+    globalThis.__bundleMapa = bundleFalso([tarefaFactory(7, "Tarefa do mapa", "completed")], [])
+    renderScreen()
+    await abrirDetalhe(7)
+    fireEvent.click(screen.getByRole("tab", { name: "Durações" }))
+    const aba = await screen.findByTestId("operation-durations")
+
+    fireEvent.mouseOver(within(aba).getByText("IA programando"))
+    const tooltip = await screen.findByRole("tooltip")
+    const linhas = within(tooltip).getAllByText(/subtarefa #/)
+    expect(linhas).toHaveLength(2)
+    expect(linhas[0]).toHaveTextContent("subtarefa #1 — Backend: durações por subtarefa")
+    expect(linhas[0]).toHaveTextContent("13min")
+    expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-09-13T13:20:20Z", DEFAULT_TIMEZONE))
+    expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-09-13T13:33:20Z", DEFAULT_TIMEZONE))
+    expect(linhas[0]).toHaveTextContent("modelo openai/gpt-x")
+    expect(linhas[1]).toHaveTextContent("subtarefa #2 — Front: tooltip do mapa")
+    expect(linhas[1]).toHaveTextContent("7min")
+    expect(linhas[1]).toHaveTextContent(formatarDataHora("2026-09-13T13:40:20Z", DEFAULT_TIMEZONE))
+    // As durações individuais fecham com o total do bloco exibido na aba (20min).
+    expect(aba).toHaveTextContent("20min")
+  })
+
+  // task-p2-1274 subtarefa 2: o tooltip de 'IA programando' passa a listar uma
+  // linha por subtarefa (campo estruturado `subtarefas` da subtarefa 1), mantendo
+  // os demais blocos e o fallback para contrato antigo sem o campo.
+  describe("tooltip de 'IA programando' por subtarefa", () => {
+    const duracoesEstruturadas = {
+      tarefaId: 7,
+      geradoEm: "2026-12-11T13:00:00Z",
+      totalSegundos: 6600,
+      atividades: [
+        { tipo: "analise_ia", rotulo: "IA analisando", segundos: 4800, intervalos: [{ inicio: "2026-12-11T10:00:00Z", fim: "2026-12-11T11:20:00Z", detalhe: "modelo X" }] },
+        {
+          tipo: "desenvolvimento_ia",
+          rotulo: "IA programando",
+          segundos: 1200,
+          intervalos: [{ inicio: "2026-12-11T11:20:00Z", fim: "2026-12-11T11:40:00Z", detalhe: "subtarefa 1 — Backend: durações" }],
+          subtarefas: [
+            { seq: 1, titulo: "Backend: durações", status: "verified", segundos: 900, inicio: "2026-12-11T11:20:00Z", fim: "2026-12-11T11:35:00Z", modelo: "openai/gpt-x" },
+            { seq: 2, titulo: "Front: tooltip", status: "running", segundos: 300, inicio: "2026-12-11T11:35:00Z", fim: null, emAndamento: true },
+          ],
+        },
+        { tipo: "testes", rotulo: "Testes", segundos: 600, intervalos: [{ inicio: "2026-12-11T11:40:00Z", fim: "2026-12-11T11:50:00Z", phase: "post_dev" }] },
+      ],
+    }
+
+    async function abrirAbaDuracoes(duracoes: unknown) {
+      globalThis.__bundleMapa = bundleFalso([tarefaFactory(7, "Tarefa do mapa", "completed")], [], duracoes)
+      renderScreen()
+      await abrirDetalhe(7)
+      fireEvent.click(screen.getByRole("tab", { name: "Durações" }))
+      return await screen.findByTestId("operation-durations")
+    }
+
+    it("lista uma linha por subtarefa com duração e timestamps, e marca a em andamento", async () => {
+      const aba = await abrirAbaDuracoes(duracoesEstruturadas)
+      fireEvent.mouseOver(within(aba).getByText("IA programando"))
+      const tooltip = await screen.findByRole("tooltip")
+      const linhas = within(tooltip).getAllByText(/subtarefa #/)
+      expect(linhas).toHaveLength(2)
+      expect(linhas[0]).toHaveTextContent("subtarefa #1 — Backend: durações")
+      expect(linhas[0]).toHaveTextContent("15min")
+      expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-12-11T11:20:00Z", DEFAULT_TIMEZONE))
+      expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-12-11T11:35:00Z", DEFAULT_TIMEZONE))
+      expect(linhas[0]).toHaveTextContent("modelo openai/gpt-x")
+      expect(linhas[1]).toHaveTextContent("subtarefa #2 — Front: tooltip")
+      expect(linhas[1]).toHaveTextContent("5min")
+      expect(linhas[1]).toHaveTextContent("agora")
+      expect(linhas[1]).toHaveTextContent("em andamento")
+      // A linha consolidada do bloco não substitui a lista estruturada.
+      expect(linhas[0]).not.toHaveTextContent("subtarefa 1 — Backend")
+    })
+
+    it("mantém o tooltip dos demais blocos como lista de intervalos atual", async () => {
+      const aba = await abrirAbaDuracoes(duracoesEstruturadas)
+      fireEvent.mouseOver(within(aba).getByText("IA analisando"))
+      const tooltip = await screen.findByRole("tooltip")
+      const linhas = within(tooltip).getAllByText(/modelo X/)
+      expect(linhas).toHaveLength(1)
+      expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-12-11T10:00:00Z", DEFAULT_TIMEZONE))
+      expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-12-11T11:20:00Z", DEFAULT_TIMEZONE))
+      expect(tooltip).not.toHaveTextContent(/subtarefa #/)
+    })
+
+    it("degrada para os intervalos atuais quando a resposta não traz o campo estruturado", async () => {
+      const contratoAntigo = {
+        ...duracoesEstruturadas,
+        atividades: duracoesEstruturadas.atividades.map(a =>
+          a.tipo === "desenvolvimento_ia"
+            ? { tipo: a.tipo, rotulo: a.rotulo, segundos: a.segundos, intervalos: a.intervalos }
+            : a,
+        ),
+      }
+      await abrirAbaDuracoes(contratoAntigo)
+      const aba = await screen.findByTestId("operation-durations")
+      fireEvent.mouseOver(within(aba).getByText("IA programando"))
+      const tooltip = await screen.findByRole("tooltip")
+      expect(tooltip).toHaveTextContent("subtarefa 1 — Backend: durações")
+      expect(tooltip).not.toHaveTextContent(/subtarefa #/)
+    })
+
+    it("não quebra a tela quando o bloco estruturado vem vazio", async () => {
+      const semNada = {
+        tarefaId: 7,
+        geradoEm: "2026-12-11T13:00:00Z",
+        totalSegundos: 1200,
+        atividades: [{ tipo: "desenvolvimento_ia", rotulo: "IA programando", segundos: 1200, intervalos: [], subtarefas: [] }],
+      }
+      const aba = await abrirAbaDuracoes(semNada)
+      expect(within(aba).getByText("Total: 20min")).toBeInTheDocument()
+      fireEvent.mouseOver(within(aba).getByText("IA programando"))
+      const tooltip = await screen.findByRole("tooltip")
+      expect(tooltip).toHaveTextContent("Nenhum intervalo detalhado.")
+    })
   })
 })
 

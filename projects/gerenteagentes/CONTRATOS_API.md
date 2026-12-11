@@ -654,6 +654,15 @@ pausas. Sobreposições são unidas e janelas pausadas são descontadas das dema
 atividades; sessões abertas podem trazer `emAndamento: true` e sessões
 estimadas podem trazer `estimado: true`.
 
+O bloco `desenvolvimento_ia` traz além dos `intervalos` consolidados uma lista
+`subtarefas` com a duração individual de cada subtarefa que possui intervalo de
+desenvolvimento: `seq`, `titulo`, `status`, `segundos`, `inicio`, `fim` (ISO),
+flags `estimado`/`emAndamento` (omitidas quando falsas) e `modelo` quando
+disponível (sessões dev). A mesma deduplicação do bloco é aplicada entre
+subtarefas/sessões — cada instante conta uma única vez (a sobreposição é
+atribuída a quem começou primeiro) — de modo que a soma dos `segundos` coincide
+com o `segundos` do bloco e o tempo de pausa permanece descontado.
+
 ```json
 {
   "tarefaId": 123,
@@ -661,7 +670,13 @@ estimadas podem trazer `estimado: true`.
   "atividades": [
     { "tipo": "analise_ia", "rotulo": "IA analisando", "segundos": 600,
       "intervalos": [{ "inicio": "...", "fim": "...", "detalhe": "modelo X" }] },
-    { "tipo": "desenvolvimento_ia", "rotulo": "IA programando", "segundos": 1200, "intervalos": [] },
+    { "tipo": "desenvolvimento_ia", "rotulo": "IA programando", "segundos": 1200, "intervalos": [],
+      "subtarefas": [
+        { "seq": 1, "titulo": "Backend: expor durações", "status": "verified", "segundos": 900,
+          "inicio": "...", "fim": "...", "modelo": "openai/gpt-x" },
+        { "seq": 2, "titulo": "Front: tooltip", "status": "running", "segundos": 300,
+          "inicio": "...", "fim": "...", "emAndamento": true }
+      ] },
     { "tipo": "testes", "rotulo": "Testes", "segundos": 600, "intervalos": [] },
     { "tipo": "deploy", "rotulo": "Deploy", "segundos": 240, "intervalos": [] },
     { "tipo": "fila", "rotulo": "Fila/espera", "segundos": 900, "intervalos": [] },
