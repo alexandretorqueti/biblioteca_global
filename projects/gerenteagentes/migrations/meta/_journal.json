@@ -890,6 +890,13 @@
       "when": 1796764272893,
       "tag": "0125_capacity_wait_phase_review",
       "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "5",
+      "when": 1796919900000,
+      "tag": "0126_motor_held_integrations",
+      "breakpoints": true
     }
   ]
 }

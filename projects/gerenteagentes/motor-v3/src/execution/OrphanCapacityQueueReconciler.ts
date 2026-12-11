@@ -1,7 +1,7 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
-import { evaluateDeployDrain } from '../deploy/DeployDrainPolicy.js'
+import { evaluateDeployDrain, isDeploySwapWindowActive, isDrainIntegrationQueueEnabled, DEPLOY_SWAP_WAIT_REASON } from '../deploy/DeployDrainPolicy.js'
 import { providerCapacityDecision, derivePairProvider } from './ProviderCapacity.js'
 
 // ---------------------------------------------------------------------------
@@ -41,6 +41,8 @@ interface CooldownWaitRow extends RowDataPacket {
   requested_at: Date | string | null
   retry_at: Date | string | null
   alert_at: Date | string | null
+  /** Motivo persistido na linha (task-p2-1272/2121: distingue `deploy_swap` de `deploy_drain`). */
+  wait_reason?: string | null
 }
 
 type LimitWaitReasonCode = 'provider_limit' | 'global_limit' | 'project_limit'
@@ -707,7 +709,7 @@ export class OrphanCapacityQueueReconciler {
       `UPDATE task_runtime_facts
           SET capacity_wait_alert_at = NOW(), updated_at = NOW()
         WHERE tarefa_id = ?
-          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait')
+          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap')
           AND capacity_wait_alert_at IS NULL`,
       [row.tarefa_id],
     )
@@ -731,32 +733,92 @@ export class OrphanCapacityQueueReconciler {
   }
 
   private async resumeDeployDrainWaits(): Promise<number> {
-    const decision = await evaluateDeployDrain(this.pool)
-    if (decision.active) return 0
+    // task-p2-1272/2121 — retomada LEVEL-TRIGGERED das esperas de dreno.
+    // Modo fila (flag `motor.deploy.drain.integrationQueue` ativa): o wait
+    // `'deploy_swap'` só é legítimo enquanto o lease `global:deploy-swap`
+    // está vivo; swap-off reemite o wake (deduplicado contra comando pendente
+    // no outbox — sem tempestade mesmo com ciclos consecutivos). Requests
+    // pendentes fora da janela também retomam waits `'deploy_drain'`/herdados,
+    // porque o claim do modo fila não os segura mais. Modo legado (flag off):
+    // `evaluateDeployDrain` intacto como critério único.
+    const queueEnabled = await isDrainIntegrationQueueEnabled(this.pool)
+    if (queueEnabled) {
+      if (await isDeploySwapWindowActive(this.pool)) {
+        await this.observeSwapWindowWaits()
+        return 0
+      }
+    } else {
+      const decision = await evaluateDeployDrain(this.pool)
+      if (decision.active) return 0
+    }
     const [rows] = await this.pool.query<CooldownWaitRow[]>(`
       SELECT q.tarefa_id, q.projeto_id, q.requested_at,
              COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) AS task_external_id,
              f.capacity_wait_since AS wait_since,
              f.capacity_wait_retry_at AS retry_at,
-             f.capacity_wait_alert_at AS alert_at
+             f.capacity_wait_alert_at AS alert_at,
+             f.capacity_wait_reason_code AS wait_reason
         FROM motor_execution_wait_queue q
         INNER JOIN tarefas t ON t.id = q.tarefa_id
         INNER JOIN task_runtime_facts f ON f.tarefa_id = q.tarefa_id
        WHERE q.status = 'waiting'
-         AND f.capacity_wait_reason_code = 'deploy_drain'
+         AND f.capacity_wait_reason_code IN ('deploy_drain', '${DEPLOY_SWAP_WAIT_REASON}')
          AND f.terminal_status IS NULL
          AND t.paused_at IS NULL
          AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL)
     `)
     let resumed = 0
     for (const row of rows) {
+      const reasonCode = row.wait_reason === DEPLOY_SWAP_WAIT_REASON ? DEPLOY_SWAP_WAIT_REASON : 'deploy_drain'
       try {
-        if (await this.requeueCapacityWait(row, 'deploy_drain', 'deploy_drain_resumed')) resumed++
+        if (await this.requeueCapacityWait(
+          row,
+          reasonCode,
+          reasonCode === DEPLOY_SWAP_WAIT_REASON ? 'deploy_swap_resumed' : 'deploy_drain_resumed',
+        )) resumed++
       } catch (error) {
-        console.error(`[Motor v3] Falha ao retomar dreno da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
+        console.error(`[Motor v3] Falha ao retomar ${reasonCode} da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
       }
     }
     return resumed
+  }
+
+  /**
+   * Janela de swap ativa: lista os waiters `'deploy_swap'` e aplica o alerta
+   * durável único (mesmo padrão de damping de limite — `capacity_wait_alert_at`
+   * em NULL e um só UPDATE atômico por tarefa). O registro sobrevive a ciclos
+   * de swap porque `recordCapacityWait` preserva `capacity_wait_since`/`_alert_at`
+   * quando o motivo se repete. Nunca depende de evento edge-triggered: a
+   * retomada é a varredura acima.
+   */
+  private async observeSwapWindowWaits(): Promise<void> {
+    const [rows] = await this.pool.query<CooldownWaitRow[]>(`
+      SELECT q.tarefa_id, q.projeto_id, q.requested_at,
+             COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) AS task_external_id,
+             f.capacity_wait_since AS wait_since,
+             f.capacity_wait_retry_at AS retry_at,
+             f.capacity_wait_alert_at AS alert_at,
+             f.capacity_wait_phase AS wait_phase,
+             f.capacity_wait_provider AS wait_provider,
+             f.capacity_wait_reason_code AS reason_code
+        FROM motor_execution_wait_queue q
+        INNER JOIN tarefas t ON t.id = q.tarefa_id
+        INNER JOIN task_runtime_facts f ON f.tarefa_id = q.tarefa_id
+       WHERE q.status = 'waiting'
+         AND f.capacity_wait_reason_code = '${DEPLOY_SWAP_WAIT_REASON}'
+         AND f.terminal_status IS NULL
+         AND t.paused_at IS NULL
+    `)
+    if (rows.length === 0) return
+    let alerted = 0
+    for (const row of rows) {
+      try {
+        if (await this.maybeAlertProlongedLimitWait(row as unknown as LimitWaitRow)) alerted++
+      } catch (error) {
+        console.error(`[Motor v3] Falha ao alertar espera de swap da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
+      }
+    }
+    console.log(JSON.stringify({ event: 'deploy_swap_holding_claims', waiters: rows.length, alerted }))
   }
 
   /** Existe ao menos um modelo DEV habilitado fora de cooldown para o projeto? */
@@ -786,7 +848,7 @@ export class OrphanCapacityQueueReconciler {
 
   private async requeueCapacityWait(
     row: CooldownWaitRow | LimitWaitRow,
-    reasonCode: 'model_cooldown' | 'deploy_drain' | LimitWaitReasonCode | 'review_capacity_wait',
+    reasonCode: 'model_cooldown' | 'deploy_drain' | 'deploy_swap' | LimitWaitReasonCode | 'review_capacity_wait',
     event: string,
   ): Promise<boolean> {
     const connection = await this.pool.getConnection()
@@ -820,7 +882,9 @@ export class OrphanCapacityQueueReconciler {
             ? 'dev_model_cooldown_expired'
             : reasonCode === 'deploy_drain'
               ? 'deploy_drain_released'
-              : 'capacity_available',
+              : reasonCode === DEPLOY_SWAP_WAIT_REASON
+                ? 'deploy_swap_released'
+                : 'capacity_available',
           recovered: true,
         },
       })

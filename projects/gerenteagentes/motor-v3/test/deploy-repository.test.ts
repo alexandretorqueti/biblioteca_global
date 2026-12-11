@@ -627,13 +627,16 @@ describe('DeployRepository — liberação de deploy com pipeline drenado (2026-
       countsSql.indexOf('AS fila_execucao'),
     )
     expect(waitQueueSubquery).toContain('task_runtime_facts')
-    expect(waitQueueSubquery).toMatch(/COALESCE\(\s*\w+\.capacity_wait_reason_code,\s*''\s*\)\s*<>\s*'deploy_drain'/)
-    // Subtarefas pendentes: mesma exclusão
+    // task-p2-1272/2121: a exclusão virou lista — 'deploy_swap' (motivo do gate
+    // de claim na janela de swap) recebe o mesmo tratamento anti-circular do
+    // irmão 'deploy_drain'.
+    expect(waitQueueSubquery).toMatch(/COALESCE\(\s*\w+\.capacity_wait_reason_code,\s*''\s*\)\s*NOT IN \('deploy_drain', 'deploy_swap'\)/)
+    // Subtarefas pendentes: mesma exclusão (lista anti-circular, 2121)
     const devPendenteSubquery = countsSql.slice(
       countsSql.indexOf('FROM subtarefas'),
       countsSql.indexOf('AS dev_pendente'),
     )
-    expect(devPendenteSubquery).toMatch(/COALESCE\(\s*\w+\.capacity_wait_reason_code,\s*''\s*\)\s*<>\s*'deploy_drain'/)
+    expect(devPendenteSubquery).toMatch(/COALESCE\(\s*\w+\.capacity_wait_reason_code,\s*''\s*\)\s*NOT IN \('deploy_drain', 'deploy_swap'\)/)
   })
 
   it('contagens de drenagem excluem tarefas bloqueadas aguardando humano (incidente 1181, 2026-12-03)', async () => {
