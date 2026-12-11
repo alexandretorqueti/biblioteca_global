@@ -46,7 +46,7 @@ import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentP
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
-import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings } from './execution/index.js'
+import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
 import { WorkerLauncher } from './worker-launcher/WorkerLauncher.js'
 import { ReadLoopGuardRegistry } from './execution/ReadLoopGuard.js'
 import { getDeployDiagnostics } from './deploy/DeployDiagnostics.js'
@@ -637,17 +637,19 @@ async function start() {
         const connection = await pool.getConnection()
         try {
           await connection.beginTransaction()
-          await connection.query(
-            `INSERT INTO motor_agent_sessions
-              (subtarefa_id, agent_id, model, session_key, runtime_session_id, status, opened_at, last_activity_at)
-             VALUES (?, ?, ?, ?, ?, 'active', NOW(), NOW())
-             ON DUPLICATE KEY UPDATE runtime_session_id=VALUES(runtime_session_id), model=VALUES(model),
-               agent_id=VALUES(agent_id), status='active', opened_at=NOW(), last_activity_at=NOW(),
-               closed_at=NULL, close_reason=NULL`,
-            // task-p2-1885: nome de modelo normalizado para a forma canônica
-            // (ver shared/modelNameNormalizer.ts) antes de gravar a coluna.
-            [metadata.subtaskId, session.agentId, normalizeModelNameOr(input.model, 'console-default'), session.sessionKey, session.sessionId],
-          )
+          // task-p2-1273 (incidente 2109): registra a sessão DEV via helper
+          // compartilhado — fecha na MESMA transação a sessão 'development'
+          // active anterior da mesma subtarefa (chave distinta = escalada de
+          // modelo) antes do upsert, com close_reason 'superseded_by:<chave>'
+          // e purpose explícito. Retry na mesma chave NÃO fecha a linha.
+          await registerAgentSession(connection, {
+            subtaskId: metadata.subtaskId,
+            agentId: session.agentId,
+            model: normalizeModelNameOr(input.model, 'console-default'),
+            sessionKey: session.sessionKey,
+            runtimeSessionId: session.sessionId,
+            purpose: 'development',
+          })
           await developmentRepository.registerDevelopmentLease({
             executionId: metadata.executionId,
             taskDatabaseId: metadata.databaseTaskId,
@@ -699,17 +701,18 @@ async function start() {
         const connection = await pool.getConnection()
         try {
           await connection.beginTransaction()
-          await connection.query(
-            `INSERT INTO motor_agent_sessions
-              (subtarefa_id, agent_id, model, session_key, runtime_session_id, status, purpose, opened_at, last_activity_at)
-             VALUES (?, ?, ?, ?, ?, 'active', 'baseline_fix', NOW(), NOW())
-             ON DUPLICATE KEY UPDATE runtime_session_id=VALUES(runtime_session_id), model=VALUES(model),
-               agent_id=VALUES(agent_id), status='active', purpose='baseline_fix', opened_at=NOW(), last_activity_at=NOW(),
-               closed_at=NULL, close_reason=NULL`,
-            // task-p2-1885: nome de modelo normalizado para a forma canônica
-            // (ver shared/modelNameNormalizer.ts) antes de gravar a coluna.
-            [metadata.subtaskId, session.agentId, normalizeModelNameOr(input.model, 'console-default'), session.sessionKey, session.sessionId],
-          )
+          // task-p2-1273 (incidente 2109): mesmo padrão do hook DEV — fecha na
+          // MESMA transação a sessão 'baseline_fix' active anterior da mesma
+          // subtarefa (chave distinta) antes do upsert; retry na mesma chave
+          // não fecha a linha reativada.
+          await registerAgentSession(connection, {
+            subtaskId: metadata.subtaskId,
+            agentId: session.agentId,
+            model: normalizeModelNameOr(input.model, 'console-default'),
+            sessionKey: session.sessionKey,
+            runtimeSessionId: session.sessionId,
+            purpose: 'baseline_fix',
+          })
           await connection.query(
             `UPDATE tarefa_contextos_execucao SET estado='closed', closed_at=NOW(), updated_at=NOW()
               WHERE subtarefa_id=? AND fase='baseline_fix' AND estado!='closed'`, [metadata.subtaskId],
