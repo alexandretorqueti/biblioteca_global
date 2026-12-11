@@ -8,8 +8,10 @@
  *   lease e ANTES do merge (base_branch da entidade), e `integrateCommitIntoBase`
  *   recebe `targetBranch='feat/<slug>'`; sucesso marca integração com o SHA do
  *   ALVO e publica `TASK_INTEGRATED_TO_BASE` com targetBranch/funcionalidadeId;
- * - tarefa SEM vínculo: nenhum lease novo adquirido e a chamada de
- *   `integrateCommitIntoBase` não carrega targetBranch (sequência histórica);
+ * - tarefa SEM vínculo: a integração na base roda sob o lease de integração do
+ *   projeto (`project::integration`, task-p2-1272/2117 — serializa com
+ *   provisão/lote) e a chamada de `integrateCommitIntoBase` não carrega
+ *   targetBranch; com a fila de held desligada, nenhum outro efeito colateral;
  * - conflito no alvo: roteamento `integration_conflict`/`DEPLOY_FAILED` com os
  *   dados do alvo, sem marcar integração;
  * - `lease_indisponivel`: nunca lança para o chamador (lote legado assume);
@@ -101,6 +103,9 @@ function createHarness(withFeature: boolean, leaseImpl?: (key: string, fn: () =>
   const raw = makeRaw(withFeature)
   const repository = {
     isIntegrateOnVerifyEnabled: vi.fn(async () => true),
+    isIntegrationQueueEnabled: vi.fn(async () => false),
+    isDeployLocked: vi.fn(async () => false),
+    holdIntegrationForTask: vi.fn(async () => undefined),
     getEligibleTask: vi.fn(async () => raw),
     withIntegration: vi.fn((context: object) => ({
       ...context, integrationCommit: '',
@@ -218,8 +223,8 @@ describe('GF5 — tryIntegrateOnVerified com vínculo de funcionalidade', () => 
   })
 })
 
-describe('GF5 — tarefa sem vínculo mantém o fluxo atual', () => {
-  it('nenhum lease novo; integrateCommitIntoBase sem targetBranch; payload histórico', async () => {
+describe('GF5 — tarefa sem vínculo', () => {
+  it('integração na base roda sob o lease do projeto (chave `project::integration`); integrateCommitIntoBase sem targetBranch; payload histórico', async () => {
     gitHandler = args => baseGitHandler()[args.join(' ')] ?? { ok: true, stdout: '' }
     integrateMock.mockResolvedValue({
       ok: true, alreadyContained: false, targetCommit: TARGET_SHA, baseCommit: BASE_SHA,
@@ -228,7 +233,14 @@ describe('GF5 — tarefa sem vínculo mantém o fluxo atual', () => {
 
     await runTry(h.consumer)
 
-    expect(h.repository.withIntegrationLease).not.toHaveBeenCalled()
+    // task-p2-1272/2117: fechamento da lacuna do "lock natural do consumidor
+    // único" — a integração base passou a rodar sob o lease de integração do
+    // projeto, serializando com provisão/lote. A flag da fila desligada não
+    // adiciona nenhum outro efeito colateral (sem lock query, sem fila).
+    expect(h.repository.withIntegrationLease).toHaveBeenCalledTimes(1)
+    expect(h.leaseKeys).toEqual(['project::integration'])
+    expect(h.repository.isDeployLocked).not.toHaveBeenCalled()
+    expect(h.repository.holdIntegrationForTask).not.toHaveBeenCalled()
     expect(ensureMock).not.toHaveBeenCalled()
     const integrateArgs = integrateMock.mock.calls[0][0] as Record<string, unknown>
     expect('targetBranch' in integrateArgs).toBe(false)
@@ -236,6 +248,16 @@ describe('GF5 — tarefa sem vínculo mantém o fluxo atual', () => {
     expect(h.repository.markTaskIntegrated).toHaveBeenCalledWith(42, BASE_SHA)
     const evt = h.taskEvents.record.mock.calls.find(call => call[1] === 'TASK_INTEGRATED_TO_BASE')
     expect(evt![3]).toEqual({ commit: BASE_SHA, alreadyContained: false, baseBranch: BASE })
-    expect(seq).toEqual(['integrate', 'mark'])
+    expect(seq).toEqual(['lease', 'integrate', 'lease-release', 'mark'])
+  })
+
+  it('lease indisponível no caminho base: nada é integrado, verified não lança (lote legado assume)', async () => {
+    gitHandler = args => baseGitHandler()[args.join(' ')] ?? { ok: true, stdout: '' }
+    const h = createHarness(false, async () => { throw new Error('lease_indisponivel: lease de integração ocupado') })
+
+    await expect(runTry(h.consumer)).resolves.toBeUndefined()
+
+    expect(integrateMock).not.toHaveBeenCalled()
+    expect(h.repository.markTaskIntegrated).not.toHaveBeenCalled()
   })
 })

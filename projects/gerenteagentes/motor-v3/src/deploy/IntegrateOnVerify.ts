@@ -35,6 +35,33 @@ const execFileAsync = promisify(execFile)
 /** Chave em `motor_configuracoes`. Ausente/ilegível = desligado (fail-safe). */
 export const INTEGRATE_ON_VERIFY_FLAG = 'motor.integration.onVerified'
 
+/**
+ * Flag da fila de integrações held (task-p2-1272/2117 — dreno com fila de
+ * integração). Ausente/ilegível = desligado (fail-safe): o fluxo de integração
+ * permanece byte a byte o histórico.
+ */
+export const DRAIN_INTEGRATION_QUEUE_FLAG = 'motor.deploy.drain.integrationQueue'
+
+/**
+ * Item da fila `motor_held_integrations` (migration 0126). Uma linha por
+ * tarefa (UNIQUE `tarefa_id`): a re-aplicação é feita pelo reconciler periódico
+ * (escopo de outra subtarefa) na primeira janela livre, já sobre a base nova.
+ */
+export interface HeldIntegration {
+  /** `tarefas.id` (bigint) da tarefa cujo gate pre_deploy passou. */
+  tarefaId: number
+  /** Subtarefa de entrega, quando o contexto a expõe (nullable na fila). */
+  subtarefaId?: number | null
+  /** SHA do commit de integração a aplicar na base. */
+  integracaoCommit: string
+  /** Branch-alvo da integração (`base_branch` do pedido). */
+  branchAlvo: string
+  /** SHA do commit validado pelo gate pre_deploy (referência da janela). */
+  baseCommitEsperada: string
+  /** Motivo da espera (truncado por bytes antes de gravar). */
+  motivo: string
+}
+
 export interface FlagPool {
   query(sql: string, values?: unknown[]): Promise<unknown>
 }

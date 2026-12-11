@@ -4,11 +4,12 @@ import { createQueueMessage, insertOutboxMessage, type QueueMessage } from '../q
 import { createTaskBlockedMessage } from '../monitor/index.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { buildRetryExecutionId } from './retryExecutionId.js'
-import { isIntegrateOnVerifyEnabled } from './IntegrateOnVerify.js'
+import { DRAIN_INTEGRATION_QUEUE_FLAG, isIntegrateOnVerifyEnabled, type HeldIntegration } from './IntegrateOnVerify.js'
 import { withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
 import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import { evaluateBlockDrain, type BlockDrainDecision } from './DeployDrainPolicy.js'
 import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
+import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
 import { normalizeFeatureSlug } from '../features/feature-slug.js'
 import { resolveBaseHeadForDeploy } from '../features/feature-sync-exec.js'
@@ -1177,6 +1178,47 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   /**
+   * Flag da fila de integrações held (`motor.deploy.drain.integrationQueue`,
+   * migration 0126). Ausente/ilegível = desligado (fail-safe): o fluxo legado
+   * de integração permanece byte a byte inalterado.
+   */
+  async isIntegrationQueueEnabled(): Promise<boolean> {
+    try { return Boolean(await this.flagResolver(DRAIN_INTEGRATION_QUEUE_FLAG)) }
+    catch { return false }
+  }
+
+  /**
+   * Fila de integrações held (task-p2-1272/2117): grava a integração de uma
+   * tarefa como `held` quando o lock de integração/deploy está tomado por um
+   * batch. Chamado na MESMA transação do gate aprovado — o verified não falha
+   * e nada é empurrado para a base. Idempotente por tarefa (UNIQUE
+   * `motor_held_integrations.tarefa_id` + INSERT IGNORE); motivo truncado por
+   * BYTES (regra 2026-12-07: coluna TEXT mede-se em bytes, nunca `.length`).
+   */
+  async holdIntegration(connection: PoolConnection, held: HeldIntegration): Promise<void> {
+    await connection.query(
+      `INSERT IGNORE INTO motor_held_integrations
+         (tarefa_id, subtarefa_id, integracao_commit, branch_alvo, base_commit_esperada, status, motivo)
+       VALUES (?, ?, ?, ?, ?, 'held', ?)`,
+      [held.tarefaId, held.subtarefaId ?? null, held.integracaoCommit, held.branchAlvo,
+       held.baseCommitEsperada, truncateResultadoUtf8(held.motivo, 4_000)],
+    )
+  }
+
+  /**
+   * Fallback idempotente do caminho do consumidor (task-p2-1272/2117): a fila é
+   * gravada primeiramente na MESMA transação do gate (`continueAfterPreDeployGate`);
+   * se o consumidor constatar o lock tomado sem a linha persistida (ex.: verified
+   * sem transação de gate associada), esta chamada garante a entrada. UNIQUE
+   * `tarefa_id` + INSERT IGNORE tornam as duas rotas comutativas — jamais
+   * duplicam ou sobrescrevem item já aplicado pelo reconciler.
+   */
+  async holdIntegrationForTask(held: HeldIntegration): Promise<void> {
+    const connection = await this.pool.getConnection()
+    try { await this.holdIntegration(connection, held) } finally { connection.release() }
+  }
+
+  /**
    * GF5: executa `fn` sob o lease de integração `key` (mesmo contrato do loop
    * da GF4 — extraído para `features/integration-lease.ts`). A chave é composta
    * pelo chamador (`resolvePromotionTarget` → `project:<slug>:integration:<feat>`).
@@ -1288,6 +1330,40 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         correlationId: source.correlationId ?? source.messageId, causationId: source.messageId,
         payload: { repository: request.repo_path, baseBranch: request.base_branch, expectedCommit: request.requested_commit } })
       await this.insertOutbox(connection, dispatch)
+      // Fila de integrações held (flag `motor.deploy.drain.integrationQueue`,
+      // migration 0126): quando o lock de integração/deploy está tomado por um
+      // batch, a integração do membro verificado é ENFILEIRADA aqui — na MESMA
+      // transação de aceitação do verified — em vez de esperar o dreno. O
+      // reconciler periódico (escopo de outra subtarefa) a reaplica na primeira
+      // janela livre, já sobre a base nova. Falta de lock → comportamento
+      // histórico (a integração imediata do tryIntegrateOnVerified segue dona).
+      // Flag ausente/desligada → zero queries extras (legado inalterado).
+      if (await this.isIntegrationQueueEnabled()) {
+        const [lockRows] = await connection.query<Array<RowDataPacket & { locked: number | string }>>(
+          `SELECT locked FROM motor_deploy_lock WHERE id = 1 LIMIT 1`,
+        )
+        if (Number(lockRows[0]?.locked ?? 0) === 1) {
+          const [taskRows] = await connection.query<Array<RowDataPacket & { id: number }>>(
+            `SELECT id FROM tarefas WHERE (external_id=? OR CAST(id AS CHAR)=?) LIMIT 1 FOR UPDATE`, [taskId, taskId],
+          )
+          const databaseTaskId = Number(taskRows[0]?.id ?? 0)
+          if (databaseTaskId > 0) {
+            const [factRows] = await connection.query<Array<RowDataPacket & { integration_commit_sha: string | null }>>(
+              `SELECT integration_commit_sha FROM task_runtime_facts WHERE tarefa_id=? LIMIT 1`, [databaseTaskId],
+            )
+            const integracaoCommit = String(factRows[0]?.integration_commit_sha ?? '').trim()
+            if (/^[a-f0-9]{7,64}$/i.test(integracaoCommit)) {
+              await this.holdIntegration(connection, {
+                tarefaId: databaseTaskId,
+                integracaoCommit,
+                branchAlvo: request.base_branch,
+                baseCommitEsperada: String(run.commit_sha ?? '').trim(),
+                motivo: `lock de integração tomado por batch no gate pre_deploy (tarefa ${taskId})`,
+              })
+            }
+          }
+        }
+      }
       await connection.commit()
       return { accepted: true }
     } catch (error) { await connection.rollback(); throw error } finally { connection.release() }

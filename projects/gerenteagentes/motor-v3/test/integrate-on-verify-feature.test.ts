@@ -23,7 +23,9 @@
  *      commit), SHA da base inalterado, markTaskIntegrated gravado, evento com
  *      targetBranch;
  *  (b) tarefa sem funcionalidade_id → merge na base exatamente como hoje
- *      (regressivo: sem lease novo, payload histórico sem targetBranch);
+ *      (regressivo: integração na base sob o lease do projeto — task-p2-1272/
+ *      2117 —, payload histórico sem targetBranch; fila held desligada = zero
+ *      efeitos colaterais; fila ligada + lock tomado = linha held sem tocar a base);
  *  (c) dois promotes concorrentes na mesma funcionalidade serializam pelo lease
  *      (holder ocupado → retry; chaves de funcionalidades diferentes não se
  *      bloqueiam);
@@ -85,17 +87,30 @@ interface FuncionalidadeFix { id: number; project_slug: string; slug: string; ba
 interface TaskState { dbId: number; repoPath: string; funcionalidade: FuncionalidadeFix | null }
 interface LeaseLogEntry { action: 'acquire' | 'release'; key: string; holder: string; ok: boolean }
 
-function createFakeDb(options: { flag?: string | null } = {}) {
+function createFakeDb(options: { flag?: string | null; queueFlag?: string | null; deployLocked?: boolean } = {}) {
   // flag default ligada: o caminho de integração imediata é o objeto do aceite.
   const flag = options.flag === undefined ? 'true' : options.flag
+  // Fila held (task-p2-1272/2117): ausente por padrão = legado fail-safe.
+  const queueFlag = options.queueFlag ?? null
+  const deployLocked = options.deployLocked === true
   const tasks: Record<string, TaskState> = {}
   const holders = new Map<string, { holder: string; expiresAtMs: number }>()
   const leaseLog: LeaseLogEntry[] = []
   const marks: Array<{ databaseTaskId: number; sha: string }> = []
+  const held: Array<Record<string, unknown>> = []
   const query = vi.fn(async (sql: string, params: unknown[] = []) => {
     const s = String(sql).trim()
     if (s.startsWith('SELECT valor FROM motor_configuracoes')) {
-      return [flag == null ? [] : [{ valor: flag }], []]
+      const chave = String(params[0] ?? '')
+      const f = chave === 'motor.deploy.drain.integrationQueue' ? queueFlag : flag
+      return [f == null ? [] : [{ valor: f }], []]
+    }
+    if (s.startsWith('SELECT locked FROM motor_deploy_lock')) {
+      return [[{ locked: deployLocked ? 1 : 0 }], []]
+    }
+    if (s.startsWith('INSERT IGNORE INTO motor_held_integrations')) {
+      held.push({ tarefa_id: params[0], subtarefa_id: params[1], integracao_commit: params[2], branch_alvo: params[3], base_commit_esperada: params[4], motivo: params[5] })
+      return [{ affectedRows: 1 }, []]
     }
     if (s.includes('FROM tarefas t')) {
       const externalId = String(params[0])
@@ -141,7 +156,12 @@ function createFakeDb(options: { flag?: string | null } = {}) {
     }
     throw new Error(`SQL inesperado no mock: ${s.slice(0, 90)}`)
   })
-  return { query, tasks, holders, leaseLog, marks }
+  return {
+    query, tasks, holders, leaseLog, marks, held,
+    // pool mínimo para `holdIntegrationForTask` (task-p2-1272/2117): mesma query
+    // do fake, sem transação — o caminho do consumidor usa INSERT IGNORE idempotente.
+    getConnection: async () => ({ query, release: () => undefined }),
+  }
 }
 type FakeDb = ReturnType<typeof createFakeDb>
 
@@ -232,6 +252,9 @@ function createConsumer(env: Env, db: FakeDb, instanceId: string) {
   const failures: Array<{ point: string; context: Record<string, unknown>; error: { code: string; message: string } }> = []
   const repository = {
     isIntegrateOnVerifyEnabled: (...args: Parameters<typeof real.isIntegrateOnVerifyEnabled>) => real.isIntegrateOnVerifyEnabled(...args),
+    isIntegrationQueueEnabled: (...args: Parameters<typeof real.isIntegrationQueueEnabled>) => real.isIntegrationQueueEnabled(...args),
+    isDeployLocked: (...args: Parameters<typeof real.isDeployLocked>) => real.isDeployLocked(...args),
+    holdIntegrationForTask: (...args: Parameters<typeof real.holdIntegrationForTask>) => real.holdIntegrationForTask(...args),
     getEligibleTask: (...args: Parameters<typeof real.getEligibleTask>) => real.getEligibleTask(...args),
     withIntegration: (...args: Parameters<typeof real.withIntegration>) => real.withIntegration(...args),
     markTaskIntegrated: (...args: Parameters<typeof real.markTaskIntegrated>) => real.markTaskIntegrated(...args),
@@ -351,7 +374,7 @@ describe('GF5 (a) — tarefa com funcionalidade: merge na feat, base intocada', 
 // (b) tarefa sem funcionalidade_id — fluxo atual byte a byte (regressivo)
 // ---------------------------------------------------------------------------
 describe('GF5 (b) — tarefa sem funcionalidade: merge na base exatamente como hoje', () => {
-  it('b1 — integra na base com merge --no-ff; nenhum lease novo; payload histórico sem targetBranch', async () => {
+  it('b1 — integra na base sob o lease do projeto; merge --no-ff; payload histórico sem targetBranch', async () => {
     const env = await createEnv()
     const db = createFakeDb()
     const baseBefore = await remoteSha(env, 'main')
@@ -374,8 +397,14 @@ describe('GF5 (b) — tarefa sem funcionalidade: merge na base exatamente como h
     expect(await remoteSha(env, 'feat/login-sso')).toBe('')
     expect(await localSha(env, 'feat/login-sso')).toBe('')
 
-    // nenhum lease novo foi adquirido (lock escopado só existe com vínculo)
-    expect(db.leaseLog).toEqual([])
+    // task-p2-1272/2117 — fim do "lock natural do consumidor único": a
+    // integração na base roda sob o lease de integração do projeto (chave
+    // `project::integration` para monorepo sem slug), adquirido e liberado 1x.
+    const baseLease = db.leaseLog.filter(e => e.key === 'project::integration')
+    expect(baseLease.map(e => e.action)).toEqual(['acquire', 'release'])
+    expect(baseLease.every(e => e.ok)).toBe(true)
+    // fila held intocada com a flag desligada (legado)
+    expect(db.held).toEqual([])
 
     expect(db.marks).toEqual([{ databaseTaskId: 601, sha: baseAfter }])
     const integrated = c.events.filter(e => e.event === 'TASK_INTEGRATED_TO_BASE')
@@ -402,6 +431,38 @@ describe('GF5 (b) — tarefa sem funcionalidade: merge na base exatamente como h
     expect(await isAncestor(env, taskCommit, 'main')).toBe(true)
     expect(db.marks).toEqual([{ databaseTaskId: 602, sha: baseAfterFirst }])
     expect(c.events.filter(e => e.event === 'TASK_INTEGRATED_TO_BASE')[0].payload).toMatchObject({ alreadyContained: true })
+    // cada execução adquiriu o lease do projeto (nunca concorrentes entre si)
+    expect(db.leaseLog.filter(e => e.key === 'project::integration' && e.action === 'acquire').length).toBe(2)
+  }, 40_000)
+
+  it('b3 — flag da fila ativa + lock tomado: verified NÃO falha, nada vai à base, linha held persistida', async () => {
+    const env = await createEnv()
+    const db = createFakeDb({ queueFlag: 'true', deployLocked: true })
+    const baseBefore = await remoteSha(env, 'main')
+    const taskCommit = await stageTask(env, db, 'task-sem-feat-b3', {
+      dbId: 603, funcionalidade: null, file: 'novo-b3.txt', content: 'sem feat 3\n',
+    })
+
+    const c = createConsumer(env, db, 'task-sem-feat-b3@test')
+    await expect(c.run('task-sem-feat-b3')).resolves.toBeUndefined()
+
+    // nada empurrado para a base; nenhum lease adquirido (a janela do batch é protegida pelo lock)
+    expect(await remoteSha(env, 'main')).toBe(baseBefore)
+    expect(db.leaseLog).toEqual([])
+    expect(db.marks).toEqual([])
+    expect(c.failures).toEqual([])
+    // fila held: linha persistida via repositório REAL + pool fake (INSERT IGNORE idempotente)
+    expect(db.held).toEqual([expect.objectContaining({
+      tarefa_id: 603, subtarefa_id: 1, integracao_commit: taskCommit, branch_alvo: 'main',
+    })])
+    expect(String(db.held[0].base_commit_esperada)).toBe(taskCommit)
+    // evento de chat registrado; nenhum TASK_INTEGRATED_TO_BASE
+    expect(c.events.map(e => e.event)).toEqual(['TASK_INTEGRATION_HELD'])
+    expect(c.events[0].payload).toMatchObject({ commit: taskCommit, baseBranch: 'main', reason: 'integration_lock_held_by_batch' })
+
+    // reentrega do mesmo verified: UNIQUE tarefa_id torna o INSERT IGNORE no-op
+    await c.run('task-sem-feat-b3')
+    expect(await remoteSha(env, 'main')).toBe(baseBefore)
   }, 40_000)
 })
 
