@@ -6,6 +6,8 @@
 
 > Obs.: os merges citados acima referenciavam este arquivo nas mensagens de commit, mas ele nunca havia sido commitado no monorepo. Este documento foi escrito a partir do código vigente (não de intenção de projeto): toda afirmação abaixo tem correspondência em função/arquivo reais do `motor-v3`.
 
+> **Fronteira (task-p2-1272, 2026-12-11):** o dreno com fila de integração ([`docs/DRENO-FILA-INTEGRACAO.md`](../docs/DRENO-FILA-INTEGRACAO.md)) **não altera esta política de capacidade**. Os motivos de espera `'deploy_drain'`/`'deploy_swap'` continuam waits globais da §4.1, avaliados à margem da cadeia de provider: `selectProviderChainPair`, cotas por fase, reserva reserved→runner e retomada do §6 permanecem exatamente como descrito aqui. Qualquer menção a capacidade no doc de dreno é nota de fronteira, não mudança.
+
 ---
 
 ## 1. Invariante central

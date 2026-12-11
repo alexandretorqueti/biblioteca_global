@@ -1,3 +1,20 @@
+/**
+ * Políticas de dreno de deploy — dois regimes convivem atrás de flag
+ * (doc viva: `docs/DRENO-FILA-INTEGRACAO.md` do projeto).
+ *
+ * - `motor.deploy.drain.integrationQueue` DESLIGADA (default): dreno
+ *   histórico por threshold — `evaluateDeployDrain` governa dispatch/claims e
+ *   as execuções DEV em andamento seguram o lote até terminarem.
+ * - Flag LIGADA (task-p2-1272): o batch é composto pelo snapshot atual da
+ *   base e claims novos ficam segurados APENAS na janela de swap
+ *   (`isDeploySwapWindowActive`, motivo `'deploy_swap'`); neste regime
+ *   `evaluateDeployDrain` NÃO governa claims — continua servindo às
+ *   diagnósticas e ao fallback de lock stale.
+ *
+ * Erro de leitura em qualquer ponto = flag desligada (fail-safe legado).
+ * `evaluateBlockDrain`: tarefa segurada pelo próprio dreno ou bloqueada
+ * aguardando humano nunca é bloqueio do dreno (incidentes b3535, 1181).
+ */
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 import { DEPLOY_SWAP_LEASE_KEY } from './BatchIntegrationWindow.js'
 
@@ -15,9 +32,11 @@ interface PendingRow extends RowDataPacket {
 }
 
 /**
- * Avalia o dreno contra a mesma definição de pedido elegível usada pelo
- * despacho. O threshold pode ser fornecido pelo chamador quando a linha de
- * configuração já foi bloqueada na transação do claim.
+ * Avalia o dreno LEGADO (por threshold) contra a mesma definição de pedido
+ * elegível usada pelo despacho. O threshold pode ser fornecido pelo chamador
+ * quando a linha de configuração já foi bloqueada na transação do claim.
+ * Com `motor.deploy.drain.integrationQueue` ativa, este resultado NÃO pausa
+ * claims (ver cabeçalho do módulo e `isDeploySwapWindowActive`).
  */
 export async function evaluateDeployDrain(
   database: Pool | PoolConnection,

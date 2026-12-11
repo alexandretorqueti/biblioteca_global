@@ -1,3 +1,19 @@
+/**
+ * Repositório de deploy — desde a task-p2-1272 abriga os dois portões do
+ * dreno com fila de integração (doc viva: `docs/DRENO-FILA-INTEGRACAO.md`
+ * do projeto). Com `motor.deploy.drain.integrationQueue` ativa,
+ * `deployClearance`/`pipelineDrainBlockers` NÃO esperam execuções DEV longas:
+ * o lote é composto pelo snapshot atual da base (permanecem os gates de
+ * monitor e correções em aberto) e verifieds da janela crítica viram linhas
+ * `held` em `motor_held_integrations`, persistidas na MESMA transação de
+ * `continueAfterPreDeployGate` (`holdIntegration`) e reaplicadas pelo
+ * `HeldIntegrationQueueReconciler` na primeira janela livre. Os leases da
+ * janela (`global:deploy-swap` + chaves por membro em
+ * `motor_queue_leadership`) são liberados em todos os chokepoints terminais,
+ * protegidos por `windowReleaseEnabled()` (contrato antigo sem wiring ⇒ zero
+ * queries extras). Flag desligada/ilegível = comportamento legado
+ * byte a byte; lock stale = fallback legado, nunca deploy pela metade (R7).
+ */
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import { createQueueMessage, insertOutboxMessage, type QueueMessage } from '../queue/index.js'
