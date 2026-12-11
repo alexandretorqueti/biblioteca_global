@@ -75,6 +75,12 @@ export {
   VitrineClienteTreinamentoClient,
   createVitrineClienteTreinamentoClient,
 } from "./vitrine-cliente-treinamento-client"
+// Área do dono de cupons (tarefa 1269/S4)
+export {
+  VitrineClienteCuponsClient,
+  createVitrineClienteCuponsClient,
+  type VitrineClienteCuponsExtratoParams,
+} from "./vitrine-cliente-cupons-client"
 export {
   vitrineClienteWhatsappConsultar,
   vitrineClienteWhatsappDefinirAlcance,

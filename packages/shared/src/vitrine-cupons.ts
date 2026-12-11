@@ -673,6 +673,39 @@ export const vitrineCupomMinhaListaSchema = z
   .strict()
 export type VitrineCupomMinhaLista = z.infer<typeof vitrineCupomMinhaListaSchema>
 
+/**
+ * Corpo da atualização da chave PIX pelo DONO
+ * (`PUT /vitrine/cliente/cupons/:id/chave-pix`, subtarefa 4): só a chave,
+ * validada quanto a formato básico; `null` remove a cadastrada. Nenhum campo
+ * de identidade existe no corpo — dono e cupom são do TOKEN, e cupom alheio
+ * responde 404 no serviço (sem vazar existência).
+ */
+export const vitrineCupomChavePixAtualizacaoSchema = z
+  .object({
+    chavePix: vitrineCupomChavePixSchema.nullable(),
+  })
+  .strict()
+export type VitrineCupomChavePixAtualizacao = z.infer<
+  typeof vitrineCupomChavePixAtualizacaoSchema
+>
+
+/**
+ * Histórico de resgates do dono (`GET /vitrine/cliente/cupons/resgates`,
+ * subtarefa 4). Mesma linha da fila administrativa, mas o serviço projeta
+ * `aprovadoPor` como `null` na visão do dono (identidade do admin não é
+ * exposta) e `comprovanteAssetId` apenas quando `status='pago'` (download
+ * pelo módulo de assets do projeto — `GET /:slug/assets/:id`).
+ */
+export const vitrineCupomResgateHistoricoSchema = z
+  .object({
+    itens: z.array(vitrineCupomResgateItemSchema),
+    total: z.number().int().nonnegative(),
+  })
+  .strict()
+export type VitrineCupomResgateHistorico = z.infer<
+  typeof vitrineCupomResgateHistoricoSchema
+>
+
 // ============================================================================
 // C7 — visão de usos por cupom (admin)
 // ============================================================================

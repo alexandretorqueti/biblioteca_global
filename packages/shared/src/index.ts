@@ -457,6 +457,8 @@ export {
   vitrineCupomSaldoSchema,
   vitrineCupomMeuItemSchema,
   vitrineCupomMinhaListaSchema,
+  vitrineCupomChavePixAtualizacaoSchema,
+  vitrineCupomResgateHistoricoSchema,
   vitrineCupomUsoItemSchema,
   vitrineCupomUsoListaSchema,
 } from "./vitrine-cupons"
@@ -489,6 +491,8 @@ export type {
   VitrineCupomSaldo,
   VitrineCupomMeuItem,
   VitrineCupomMinhaLista,
+  VitrineCupomChavePixAtualizacao,
+  VitrineCupomResgateHistorico,
   VitrineCupomUsoItem,
   VitrineCupomUsoLista,
 } from "./vitrine-cupons"

@@ -14,6 +14,8 @@ import { describe, expect, it } from "vitest"
 import {
   isValidChavePix,
   normalizarCodigoCupom,
+  vitrineCupomChavePixAtualizacaoSchema,
+  vitrineCupomResgateHistoricoSchema,
   vitrineCupomCodigoSchema,
   vitrineCupomCriacaoSchema,
   vitrineCupomEdicaoSchema,
@@ -657,5 +659,51 @@ describe("área do dono — saldo derivado e extrato (C6)", () => {
     expect(
       vitrineCupomMinhaListaSchema.parse({ itens: [meu], total: 1 }).itens,
     ).toHaveLength(1)
+  })
+})
+
+describe("área do dono (st4) — corpo de PIX e histórico de resgates", () => {
+  it("PUT chave-pix: só a chave (formato básico) ou null; extras são rejeitados", () => {
+    expect(
+      vitrineCupomChavePixAtualizacaoSchema.parse({ chavePix: "dono@exemplo.test" })
+        .chavePix,
+    ).toBe("dono@exemplo.test")
+    expect(vitrineCupomChavePixAtualizacaoSchema.parse({ chavePix: null }).chavePix).toBeNull()
+    expect(() => vitrineCupomChavePixAtualizacaoSchema.parse({ chavePix: "cpf: 12ab" })).toThrow()
+    expect(() => vitrineCupomChavePixAtualizacaoSchema.parse({})).toThrow()
+    expect(() =>
+      vitrineCupomChavePixAtualizacaoSchema.parse({
+        chavePix: "dono@exemplo.test",
+        donoUsuarioId: 999,
+      }),
+    ).toThrow()
+  })
+
+  it("histórico de resgates: container strict com linhas do contrato da fila", () => {
+    const item = {
+      resgateId: 800,
+      cupomId: 7,
+      codigoCupom: "PROMO10",
+      valorCentavos: 1000,
+      status: "pendente" as const,
+      solicitadoEm: "2026-12-10T12:00:00.000Z",
+      atualizadoEm: "2026-12-10T12:00:00.000Z",
+      aprovadoPor: null,
+      comprovanteAssetId: null,
+      motivoRecusa: null,
+    }
+    expect(vitrineCupomResgateHistoricoSchema.parse({ itens: [item], total: 1 }).itens).toHaveLength(1)
+    expect(() =>
+      vitrineCupomResgateHistoricoSchema.parse({ itens: [item], total: -1 }),
+    ).toThrow()
+    expect(() =>
+      vitrineCupomResgateHistoricoSchema.parse({ itens: [item], total: 1, extra: true }),
+    ).toThrow()
+    expect(() =>
+      vitrineCupomResgateHistoricoSchema.parse({
+        itens: [{ ...item, subPago: true }],
+        total: 1,
+      }),
+    ).toThrow()
   })
 })
