@@ -175,6 +175,12 @@ services:
       STORAGE_S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-}
       STORAGE_MAX_BYTES: ${STORAGE_MAX_BYTES:-524288000}
       STORAGE_DIR: ${STORAGE_DIR:-/data/storage-obj}
+      # YouTube OAuth (Marketing Global): valores reais apenas no .env do host
+      # (nunca no repositorio). Sem valores, as variaveis chegam vazias e a
+      # funcionalidade permanece desligada — blue/green nasce fiado em todo deploy.
+      YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
+      YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
+      YOUTUBE_OAUTH_REDIRECT_URL: ${YOUTUBE_OAUTH_REDIRECT_URL:-}
     depends_on:
       mysql:
         condition: service_healthy
