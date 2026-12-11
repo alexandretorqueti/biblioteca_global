@@ -255,6 +255,33 @@ export const pedidos = mysqlTable(
     inadimplenteDesde: timestamp("inadimplente_desde"),
     /** Data do cancelamento da assinatura (cliente pelo token, ou painel). */
     assinaturaCanceladaEm: timestamp("assinatura_cancelada_em"),
+    /**
+     * Cupom aplicado ao pedido (tarefa 1269/S1 — C4). NULÁVEL por
+     * compatibilidade: pedidos sem cupom permanecem legíveis e o fluxo sem
+     * cupom é byte-idêntico. Vínculo com `cupons.id` SEM FK física: o cupom
+     * pode ser inativado/removido do admin sem quebrar histórico de venda
+     * (as regras vigentes ficam congeladas em `cupons_usos.snapshot_regras`).
+     * Write exclusivo do checkout — nunca editável pelo painel.
+     */
+    cupomId: bigint("cupom_id", { mode: "number", unsigned: true }),
+    /**
+     * Origem do pagamento deste pedido: `psp` (cobrança no Mercado Pago) ou
+     * `cupom` (parcela zerada pelo cupom — pula o PSP, registra venda paga e
+     * provisiona direto; decisão do Alexandre, tarefa 1269). NULÁVEL por
+     * compatibilidade: pedidos anteriores à coluna ficam com origem
+     * desconhecida (nunca um "psp" fantasma em linhas legadas). Write do
+     * checkout/backend.
+     */
+    origemPagamento: varchar("origem_pagamento", { length: 20 }),
+    /**
+     * Plano de preços por mês após descontos do cupom (contrato C4 —
+     * array de `vitrineCupomPlanoPrecosMesSchema` em
+     * `@biblioteca-global/shared`): mês 1..N com valor efetivo em centavos.
+     * A tarefa de pagamento recorrente consome; enquanto ela não existe, o
+     * desconto vale na compra atual e o plano fica apenas registrado.
+     * NULÁVEL: pedidos sem cupom nunca ganham plano.
+     */
+    planoPrecosMeses: json("plano_precos_meses"),
     criadoEm: timestamp("criado_em").notNull().defaultNow(),
     emAtualizacao: timestamp("em_atualizacao")
       .notNull()
@@ -590,6 +617,226 @@ export const alertasFalhas = mysqlTable("alertas_falha", {
 })
 
 // ============================================================================
+// CUPONS DE DESCONTO (tarefa 1269 — "Vitrine IA — Cupons de desconto com
+// redistribuição e resgate").
+//
+// Invariantemente estrutural (decisão do Alexandre):
+// - SALDO E CONTADORES SÃO SEMPRE DERIVADOS — proibido coluna mutável de
+//   saldo/contador em `cupons`: usos contam de `cupons_usos`, crédito do
+//   dono nasce de `cupons_creditos` (ledger imutável; estorno/cancelamento
+//   marca `status='cancelado'`, nunca apaga a linha), saldo de resgate é a
+//   soma dos créditos ativos liberados menos resgates em curso;
+// - `dono_usuario_id` é vínculo LÓGICO com core.usuarios (sem FK
+//   cross-database — mesmo padrão de `pedidos.usuario_id`); a identidade do
+//   dono é sempre resolvida do token pelas camadas superiores, jamais do
+//   payload;
+// - limites numéricos (percentuais 0–100, duração 1–12, meses ≥1) são
+//   validados nos contratos shared (`vitrine-cupons.ts`) — o banco não usa
+//   CHECKs, coerente com o restante deste schema;
+// - `snapshot_regras` congela as regras vigentes no momento do uso: editar
+//   o cupom depois jamais reescreve o histórico de uma venda.
+// ============================================================================
+
+/**
+ * Cupom de desconto com redistribuição de receita. `codigo` é UNIQUE e
+ * normalizado maiúsculo (trim+uppercase escritos pelo backend antes do
+ * persistir — a coluna não tem default, a normalização é regra de serviço).
+ * Validade e máximos usos são OPCIONAIS (`null` = sem limite); vale o que
+ * acabar primeiro. Contadores de uso NÃO existem aqui (derivação via
+ * `cupons_usos`).
+ */
+export const cupons = mysqlTable(
+  "cupons",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    /** Código público de resgate do cupom — UNIQUE, normalizado MAIÚSCULO. */
+    codigo: varchar("codigo", { length: 64 }).notNull(),
+    /**
+     * Dono do cupom (core.usuarios.id) — vínculo LÓGICO sem FK cross-database
+     * (mesmo padrão de `pedidos.usuario_id`). Quem recebe a redistribuição.
+     */
+    donoUsuarioId: bigint("dono_usuario_id", { mode: "number", unsigned: true })
+      .notNull(),
+    /** % de desconto na implantação (one-time), inteiro 0–100 (contrato). */
+    descontoSetupPct: int("desconto_setup_pct").notNull(),
+    /** % de desconto na mensalidade, inteiro 0–100 (contrato). */
+    descontoMensalidadePct: int("desconto_mensalidade_pct").notNull(),
+    /**
+     * Duração do desconto mensal em meses (1–12, padrão 1). Só a mensalidade
+     * tem duração; implantação é ganho único por venda.
+     */
+    duracaoMeses: int("duracao_meses").notNull().default(1),
+    /** Forma da redistribuição da implantação: % do valor ou valor fixo. */
+    redistributionSetupTipo: mysqlEnum("redistribution_setup_tipo", [
+      "percentual",
+      "fixo",
+    ]).notNull(),
+    /**
+     * Valor da redistribuição da implantação: percentual 0–100 quando
+     * `redistribution_setup_tipo='percentual'`; CENTAVOS ≥0 quando 'fixo'
+     * (coerência validada no contrato shared, não no banco).
+     */
+    redistributionSetupValor: int("redistribution_setup_valor").notNull(),
+    /** % da mensalidade creditado ao dono por ciclo, inteiro 0–100. */
+    redistributionMensalidadePct: int("redistribution_mensalidade_pct").notNull(),
+    /**
+     * Nº de meses de redistribuição da mensalidade (≥1). Teto NÃO é
+     * fixado na decisão do Alexandre — não inventar cap.
+     */
+    redistributionMeses: int("redistribution_meses").notNull().default(1),
+    /** Chave PIX do dono para resgate (validação de formato no contrato). */
+    chavePix: varchar("chave_pix", { length: 200 }),
+    /** Fim da vigência (datetime do servidor); NULL = sem validade. */
+    validade: datetime("validade"),
+    /** Máximo de usos; NULL = sem limite. O que acabar primeiro vence. */
+    maxUsos: int("max_usos"),
+    status: mysqlEnum("status", ["ativo", "inativo"])
+      .notNull()
+      .default("ativo"),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+    emAtualizacao: timestamp("em_atualizacao")
+      .notNull()
+      .defaultNow()
+      .onUpdateNow(),
+  },
+  (tabela) => [
+    unique("cupons_codigo_unico").on(tabela.codigo),
+    index("cupons_dono_usuario_id_idx").on(tabela.donoUsuarioId),
+    index("cupons_status_idx").on(tabela.status),
+  ],
+)
+
+/**
+ * Uso de cupom em pedido (uma linha por pedido — `pedido_id` UNIQUE):
+ * registra o desconto efetivamente aplicado e CONGELA as regras vigentes no
+ * momento do uso (`snapshot_regras`), tornando a linha imune a edições
+ * posteriores do cupom. Contador de usos do cupom = COUNT(*) desta tabela
+ * (nenhum contador materializado em `cupons`).
+ */
+export const cuponsUsos = mysqlTable(
+  "cupons_usos",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    cupomId: bigint("cupom_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => cupons.id),
+    /** UNIQUE: um cupom por pedido — reutilizar o mesmo pedido é impossível. */
+    pedidoId: bigint("pedido_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => pedidos.id),
+    /** Total descontado no checkout (setup + mensalidades vigentes), centavos. */
+    valorDescontadoCentavos: int("valor_descontado_centavos").notNull(),
+    /**
+     * Regras vigentes no uso (contrato `vitrineCupomSnapshotRegrasSchema`):
+     * percentuais, duração, redistribuições e limites congelados.
+     */
+    snapshotRegras: json("snapshot_regras").notNull(),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+  },
+  (tabela) => [
+    unique("cupons_usos_pedido_id_unico").on(tabela.pedidoId),
+    index("cupons_usos_cupom_id_idx").on(tabela.cupomId),
+  ],
+)
+
+/**
+ * Resgate de saldo pelo dono do cupom — fila administrativa (decisão do
+ * Alexandre: pagamento manual é o mecanismo vigente, sem payout automático).
+ * Ciclo de vida: `pendente` → `aprovado` → `pago` (comprovante anexado via
+ * módulo de assets) ou `recusado` (motivo obrigatório). Todas as transições
+ * são write exclusivo do backend (endpoints admin do token; nunca painel).
+ *
+ * `comprovante_asset_id` é vínculo FRACO com `assets` deste projeto (mesmo
+ * padrão de `pagamentos_pedido.asset_comprovante_id` — sem FK física).
+ */
+export const cuponsResgates = mysqlTable(
+  "cupons_resgates",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    cupomId: bigint("cupom_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => cupons.id),
+    valorCentavos: int("valor_centavos").notNull(),
+    status: mysqlEnum("status", [
+      "pendente",
+      "aprovado",
+      "pago",
+      "recusado",
+    ])
+      .notNull()
+      .default("pendente"),
+    /** Sub do token de quem aprovou/recusou/pagou (auditoria); NULL pendente. */
+    aprovadoPor: bigint("aprovado_por", { mode: "number", unsigned: true }),
+    /** Comprovante do PIX manual (tabela `assets` deste projeto). */
+    comprovanteAssetId: bigint("comprovante_asset_id", {
+      mode: "number",
+      unsigned: true,
+    }),
+    /** Justificativa obrigatória da recusa (contrato). */
+    motivoRecusa: varchar("motivo_recusa", { length: 255 }),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+    emAtualizacao: timestamp("em_atualizacao")
+      .notNull()
+      .defaultNow()
+      .onUpdateNow(),
+  },
+  (tabela) => [
+    index("cupons_resgates_cupom_status_idx").on(tabela.cupomId, tabela.status),
+  ],
+)
+
+/**
+ * Ledger de créditos ao dono (C5/C6) — o saldo é SEMPRE a soma derivada
+ * destas linhas, nunca uma coluna mutável. Cada lançamento:
+ * - nasce `ativo` com `liberado_em = venda + vesting` (vesting configurável
+ *   por env; decisão: 30 dias default);
+ * - estorno/cancelamento da venda ANTES da liberação marca `cancelado` com
+ *   `motivo_cancelamento` (a linha permanece — trilha auditável);
+ * - `origem` distingue a venda inicial (`venda`: implantação e/ou 1ª
+ *   mensalidade) dos ciclos futuros gerados pela recorrência (`renovacao`,
+ *   conforme `redistribution_meses`).
+ */
+export const cuponsCreditos = mysqlTable(
+  "cupons_creditos",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    cupomId: bigint("cupom_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => cupons.id),
+    pedidoId: bigint("pedido_id", { mode: "number", unsigned: true })
+      .notNull()
+      .references(() => pedidos.id),
+    /** Tipo do crédito: implantação (one-time) ou mensalidade (por ciclo). */
+    tipo: mysqlEnum("tipo", ["setup", "mensalidade"]).notNull(),
+    /** Número do ciclo (1 = 1ª mensalidade); NULL em setup. */
+    mesReferencia: int("mes_referencia"),
+    valorCentavos: int("valor_centavos").notNull(),
+    /** Data de liberação (venda + vesting); antes disso o crédito vinga. */
+    liberadoEm: datetime("liberado_em").notNull(),
+    status: mysqlEnum("status", ["ativo", "cancelado"])
+      .notNull()
+      .default("ativo"),
+    /** Motivo do estorno/cancelamento (trilha; NULL enquanto ativo). */
+    motivoCancelamento: varchar("motivo_cancelamento", { length: 255 }),
+    origem: mysqlEnum("origem", ["venda", "renovacao"]).notNull(),
+    criadoEm: timestamp("criado_em").notNull().defaultNow(),
+  },
+  (tabela) => [
+    index("cupons_creditos_cupom_status_idx").on(tabela.cupomId, tabela.status),
+    index("cupons_creditos_pedido_id_idx").on(tabela.pedidoId),
+    index("cupons_creditos_cupom_tipo_idx").on(tabela.cupomId, tabela.tipo),
+  ],
+)
+
+// ============================================================================
 // ANNOTATIONS DE FORMULÁRIO (PoC §7.2 — consumidas por coletarAnnotations /
 // gerarFields). Chaves = nome REAL da coluna no banco (snake_case).
 // readOnly/fluxo → disabled: true (transições só no backend);
@@ -776,6 +1023,25 @@ export const annotations: FormAnnotationsPorTabela = {
       label: "Assinatura cancelada em",
       disabled: true,
       helperText: "Cancelada pelo cliente (token) ou pelo painel; renovações encerradas",
+    },
+    cupom_id: {
+      label: "Cupom aplicado",
+      disabled: true,
+      helperText:
+        "Vínculo gravado pelo checkout quando o cliente informa cupom válido; nunca editável pelo painel",
+    },
+    origem_pagamento: {
+      label: "Origem do pagamento",
+      disabled: true,
+      helperText:
+        "psp (cobrança no provedor) ou cupom (parcela zerada — pula o PSP e provisiona direto); vazio em pedidos legados",
+    },
+    plano_precos_meses: {
+      label: "Plano de preços por mês",
+      disabled: true,
+      fullWidth: true,
+      helperText:
+        "Valores efetivos mês a mês após descontos do cupom (contrato da recorrência); registrado pelo checkout, consumo pela tarefa de pagamento recorrente",
     },
     criado_em: { label: "Criado em", disabled: true },
     em_atualizacao: { label: "Atualizado em", disabled: true },
@@ -997,5 +1263,134 @@ export const annotations: FormAnnotationsPorTabela = {
       label: "Último QR gerado em",
       disabled: true,
     },
+  },
+  cupons: {
+    codigo: {
+      label: "Código",
+      required: true,
+      maxLength: 64,
+      helperText: "Único; normalizado para maiúsculas pelo backend",
+    },
+    dono_usuario_id: {
+      label: "Usuário dono",
+      required: true,
+      helperText:
+        "core.usuarios.id de quem indica clientes e recebe a redistribuição (identidade nunca aceita do payload nas rotas do dono)",
+    },
+    desconto_setup_pct: { label: "Desconto implantação (%)", required: true, min: 0, max: 100 },
+    desconto_mensalidade_pct: {
+      label: "Desconto mensalidade (%)",
+      required: true,
+      min: 0,
+      max: 100,
+    },
+    duracao_meses: {
+      label: "Duração do desconto mensal (meses)",
+      min: 1,
+      max: 12,
+      helperText: "1–12 (padrão 1); implantação é sempre ganho único",
+    },
+    redistribution_setup_tipo: {
+      label: "Redistribuição implantação (forma)",
+      required: true,
+      helperText: "percentual (0–100) ou fixo (centavos)",
+    },
+    redistribution_setup_valor: {
+      label: "Redistribuição implantação (valor)",
+      required: true,
+      helperText: "% quando percentual; centavos quando fixo",
+    },
+    redistribution_mensalidade_pct: {
+      label: "Redistribuição mensalidade (%)",
+      required: true,
+      min: 0,
+      max: 100,
+    },
+    redistribution_meses: {
+      label: "Meses de redistribuição",
+      min: 1,
+      helperText: "Quantos ciclos de mensalidade geram crédito ao dono (≥1; sem teto fixado)",
+    },
+    chave_pix: {
+      label: "Chave PIX do dono",
+      maxLength: 200,
+      fullWidth: true,
+      helperText: "Formato validado (e-mail/CPF/CNPJ/telefone/EVP); usada no resgate manual",
+    },
+    validade: {
+      label: "Validade",
+      type: "date",
+      helperText: "Fim da vigência (vazio = sem prazo); usos após expiram em 'expirado'",
+    },
+    max_usos: {
+      label: "Máximo de usos",
+      min: 1,
+      helperText: "Vazio = sem limite; vale o que acabar primeiro (validade ou usos)",
+    },
+    status: { label: "Status" },
+    criado_em: { label: "Criado em", disabled: true },
+    em_atualizacao: { label: "Atualizado em", disabled: true },
+  },
+  cupons_usos: {
+    cupom_id: { label: "Cupom", disabled: true },
+    pedido_id: {
+      label: "Pedido",
+      disabled: true,
+      helperText: "Um uso por pedido (único); gravado pelo checkout",
+    },
+    valor_descontado_centavos: {
+      label: "Descontado (centavos)",
+      disabled: true,
+    },
+    snapshot_regras: {
+      label: "Regras no uso (snapshot)",
+      type: "textarea",
+      disabled: true,
+      fullWidth: true,
+      helperText: "Regras vigentes congeladas no momento do uso; imune a edições do cupom",
+    },
+    criado_em: { label: "Criado em", disabled: true },
+  },
+  cupons_resgates: {
+    cupom_id: { label: "Cupom", disabled: true },
+    valor_centavos: { label: "Valor (centavos)", disabled: true },
+    status: {
+      label: "Status",
+      disabled: true,
+      helperText: "pendente → aprovado → pago (com comprovante) ou recusado; transições só no backend",
+    },
+    aprovado_por: {
+      label: "Aprovado por",
+      disabled: true,
+      helperText: "Sub do token do admin (auditoria)",
+    },
+    comprovante_asset_id: {
+      label: "Comprovante (asset)",
+      disabled: true,
+      helperText: "Anexo do PIX manual (tabela `assets` deste projeto)",
+    },
+    motivo_recusa: { label: "Motivo da recusa", disabled: true, fullWidth: true },
+    criado_em: { label: "Solicitado em", disabled: true },
+    em_atualizacao: { label: "Atualizado em", disabled: true },
+  },
+  cupons_creditos: {
+    cupom_id: { label: "Cupom", disabled: true },
+    pedido_id: { label: "Pedido (venda geradora)", disabled: true },
+    tipo: { label: "Tipo", disabled: true, helperText: "setup (único por venda) ou mensalidade (por ciclo)" },
+    mes_referencia: { label: "Mês de referência", disabled: true },
+    valor_centavos: { label: "Valor (centavos)", disabled: true },
+    liberado_em: {
+      label: "Liberação",
+      disabled: true,
+      helperText: "Venda + vesting (env); antes disso o crédito não compõe saldo disponível",
+    },
+    status: {
+      label: "Status",
+      disabled: true,
+      helperText: "cancelado por estorno/cancelamento da venda antes da liberação (linha preservada)",
+    },
+    motivo_cancelamento: { label: "Motivo do cancelamento", disabled: true, fullWidth: true },
+    origem: { label: "Origem", disabled: true, helperText: "venda (checkout) ou renovacao (recorrência futura)" },
+    criado_em: { label: "Lançado em", disabled: true },
   },
 }
