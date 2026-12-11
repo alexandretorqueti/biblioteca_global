@@ -99,7 +99,8 @@ interface SessionsResponse { available: boolean; sessions: Session[] }
 interface DeployDiagnostics { canStart: boolean; reasons: string[]; pendingRequests: number }
 interface MotorState { active: boolean; monitorActive?: boolean }
 interface DurationInterval { inicio: string; fim?: string | null; detalhe?: string | null; phase?: string | null; subtarefa?: string | null; estimado?: boolean; emAndamento?: boolean }
-interface DurationActivity { tipo: string; rotulo: string; segundos: number; intervalos?: DurationInterval[] }
+interface DurationSubtask { seq: number; titulo?: string | null; status?: string | null; segundos: number; inicio?: string | null; fim?: string | null; emAndamento?: boolean; estimado?: boolean; modelo?: string | null }
+interface DurationActivity { tipo: string; rotulo: string; segundos: number; intervalos?: DurationInterval[]; subtarefas?: DurationSubtask[] }
 interface TaskDurations { tarefaId: number; geradoEm: string; atividades: DurationActivity[]; totalSegundos: number }
 
 const EMPTY_FILTERS: FiltrosMapa = { busca: "", status: [], projetoId: "", prioridade: "" }
@@ -1052,8 +1053,16 @@ export default function OperationMapScreen() {
       {!durations.atividades.length && <Typography color="text.secondary">Nenhuma atividade registrada.</Typography>}
       {durations.atividades.map(activity => {
         const width = total > 0 ? Math.min(100, Math.max(0, activity.segundos / total * 100)) : 0
-        return <Tooltip key={activity.tipo} arrow placement="top" title={<Stack spacing={.5} sx={{ p: .5, maxWidth: 360 }}>{(activity.intervalos ?? []).length ? activity.intervalos!.map((interval, index) => <Typography key={`${interval.inicio}-${index}`} variant="caption">{formatarDataHora(interval.inicio, timezone)} → {interval.fim ? formatarDataHora(interval.fim, timezone) : "agora"}{interval.detalhe ? ` · ${interval.detalhe}` : ""}{interval.phase ? ` · phase: ${interval.phase}` : ""}{interval.subtarefa ? ` · subtarefa: ${interval.subtarefa}` : ""}{interval.estimado ? " · estimado" : ""}{interval.emAndamento ? " · em andamento" : ""}</Typography>) : <Typography variant="caption">Nenhum intervalo detalhado.</Typography>}</Stack>}>
-          <Box sx={{ cursor: (activity.intervalos ?? []).length ? "help" : "default" }}>
+        // task-p2-1274: o bloco 'IA programando' passa a listar uma linha por subtarefa
+        // (contrato estruturado da subtarefa 1). Sem o campo (contrato antigo/erro), o
+        // tooltip degrada para os intervalos atuais.
+        const subtarefas = activity.tipo === "desenvolvimento_ia" ? (activity.subtarefas ?? []) : []
+        const intervalos = activity.intervalos ?? []
+        const tooltipTitle = subtarefas.length
+          ? <Stack spacing={.5} sx={{ p: .5, maxWidth: 360 }}>{subtarefas.map(sub => <Typography key={`sub-${sub.seq}`} variant="caption">subtarefa #{sub.seq}{sub.titulo ? ` — ${sub.titulo}` : ""} · {formatDuration(sub.segundos)} · {sub.inicio ? formatarDataHora(sub.inicio, timezone) : "sem início"} → {sub.fim ? formatarDataHora(sub.fim, timezone) : sub.emAndamento ? "agora" : "sem fim"}{sub.modelo ? ` · modelo ${sub.modelo}` : ""}{sub.estimado ? " · estimado" : ""}{sub.emAndamento ? " · em andamento" : ""}</Typography>)}</Stack>
+          : <Stack spacing={.5} sx={{ p: .5, maxWidth: 360 }}>{intervalos.length ? intervalos.map((interval, index) => <Typography key={`${interval.inicio}-${index}`} variant="caption">{formatarDataHora(interval.inicio, timezone)} → {interval.fim ? formatarDataHora(interval.fim, timezone) : "agora"}{interval.detalhe ? ` · ${interval.detalhe}` : ""}{interval.phase ? ` · phase: ${interval.phase}` : ""}{interval.subtarefa ? ` · subtarefa: ${interval.subtarefa}` : ""}{interval.estimado ? " · estimado" : ""}{interval.emAndamento ? " · em andamento" : ""}</Typography>) : <Typography variant="caption">Nenhum intervalo detalhado.</Typography>}</Stack>
+        return <Tooltip key={activity.tipo} arrow placement="top" title={tooltipTitle}>
+          <Box sx={{ cursor: (subtarefas.length || intervalos.length) ? "help" : "default" }}>
             <Stack direction="row" justifyContent="space-between" spacing={1} sx={{ mb: .5 }}>
               <Typography variant="body2">{activity.rotulo}</Typography>
               <Typography variant="body2" fontWeight={600}>{formatDuration(activity.segundos)}</Typography>
