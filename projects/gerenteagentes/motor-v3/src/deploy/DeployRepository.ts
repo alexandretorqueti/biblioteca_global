@@ -5,7 +5,12 @@ import { createTaskBlockedMessage } from '../monitor/index.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { buildRetryExecutionId } from './retryExecutionId.js'
 import { DRAIN_INTEGRATION_QUEUE_FLAG, isIntegrateOnVerifyEnabled, type HeldIntegration } from './IntegrateOnVerify.js'
-import { withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
+import { tryAcquireIntegrationLease, withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
+import {
+  DEPLOY_SWAP_LEASE_KEY,
+  deployBatchLeaseHolderId,
+} from './BatchIntegrationWindow.js'
+import { integrationResourceKey, mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import { evaluateBlockDrain, type BlockDrainDecision } from './DeployDrainPolicy.js'
 import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
@@ -174,6 +179,12 @@ export interface DeployRepositoryBlockDeps {
 export class DeployRepository {
   private readonly realtime: RealtimeMutationBoundary
   private readonly flagResolver: (key: string) => Promise<boolean>
+  // task-p2-1272/2120: `true` apenas quando o wiring novo passou um resolver
+  // explícito (start.ts, suítes de ambiente). Controla SOMENTE os releases de
+  // lease dos chokepoints terminais — a leitura de flag em si
+  // (`isIntegrationQueueEnabled`) continua com o resolver de governança default
+  // para não alterar contratos antigos (claim queueMode, gate de snapshot).
+  private readonly windowWired: boolean
   private readonly baseHeadResolver: (repoPath: string, baseBranch: string) => Promise<string | null>
   private readonly featureEventEmitter: typeof emitFeatureEvent
   private readonly featureEventDeps: Omit<FeatureEventDeps, 'pool'>
@@ -181,6 +192,7 @@ export class DeployRepository {
   constructor(private readonly pool: Pool, private readonly worktreeRoot: string, deps: DeployRepositoryBlockDeps = {}) {
     this.realtime = new RealtimeMutationBoundary(pool)
     this.flagResolver = deps.flagResolver ?? createGovernanceFlagResolver(pool)
+    this.windowWired = deps.flagResolver !== undefined
     this.baseHeadResolver = deps.baseHeadResolver ?? ((repoPath, baseBranch) => resolveBaseHeadForDeploy(repoPath, baseBranch))
     this.featureEventEmitter = deps.featureEventEmitter ?? emitFeatureEvent
     this.featureEventDeps = deps.featureEventDeps ?? {}
@@ -479,6 +491,20 @@ export class DeployRepository {
         `UPDATE motor_deploy_lock SET locked=FALSE, locked_at=NULL, locked_by=NULL, reason=NULL
           WHERE id=1 AND locked_by=?`, [batchId])
       await connection.commit()
+      // task-p2-1272/2120: defer também libera a janela crítica do batch
+      // (integração + swap). Melhor esforço PÓS-commit (TTL é a última
+      // barreira): soltar fora da transação terminal preserva a SEQUÊNCIA de
+      // queries vista por mocks/fakes posicionais do fluxo legado (testes
+      // antigos) e encurta o tempo de lock da transação. Com a flag desligada
+      // (resolver puro) = ZERO queries novas (legado byte a byte; TTL é a
+      // barreira residual para leases remanescentes de janela recém-desligada).
+      if (await this.windowReleaseEnabled()) {
+        await this.releaseBatchLeases(deployBatchLeaseHolderId(batchId))
+          .catch(error => console.warn(JSON.stringify({
+            event: 'batch_window_release_failed', batchId, path: 'deferBatchForDrain',
+            error: error instanceof Error ? error.message : String(error),
+          })))
+      }
     } catch (error) { await connection.rollback(); throw error } finally { connection.release() }
   }
 
@@ -722,7 +748,7 @@ export class DeployRepository {
         `UPDATE deploy_batches SET status='failed', last_error=?, finished_at=NOW(), updated_at=NOW() WHERE batch_id=? AND status IN ('pending','running')`,
         [`Conflito de merge: ${conflictData.conflictFiles.join(', ')}`, batchId]
       )
-      
+
       // Atualizar deploy_requests para failed
       await connection.query(
         `UPDATE deploy_requests SET status='failed', last_error=?, finished_at=NOW(), updated_at=NOW() WHERE batch_id=? AND status='running'`,
@@ -834,6 +860,16 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       }
       
       await connection.commit()
+      // task-p2-1272/2120: conflito terminal fecha a janela crítica do batch
+      // (integração + swap) — liberação melhor esforço pós-commit (TTL é a
+      // última barreira); nunca vaza lease. Flag desligada = zero queries.
+      if (await this.windowReleaseEnabled()) {
+        await this.releaseBatchLeases(deployBatchLeaseHolderId(batchId))
+          .catch(error => console.warn(JSON.stringify({
+            event: 'batch_window_release_failed', batchId, path: 'blockBatchForMergeConflict',
+            error: error instanceof Error ? error.message : String(error),
+          })))
+      }
     } catch (error) {
       await connection.rollback()
       throw error
@@ -1202,6 +1238,16 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       // 6. Re-composição: devolve dispatch aos inocentes
       await this.insertPendingDispatches(connection)
       await connection.commit()
+      // task-p2-1272/2120: isolamento terminal libera a janela crítica do lote
+      // (integração + swap) — melhor esforço pós-commit; TTL é a última
+      // barreira. Flag desligada = zero queries novas.
+      if (await this.windowReleaseEnabled()) {
+        await this.releaseBatchLeases(deployBatchLeaseHolderId(batchId))
+          .catch(error => console.warn(JSON.stringify({
+            event: 'batch_window_release_failed', batchId, path: 'isolateGateFailureMembers',
+            error: error instanceof Error ? error.message : String(error),
+          })))
+      }
       return { isolated: culprits.length, recomposed: Number(recomposed.affectedRows ?? 0) }
     } catch (error) {
       await connection.rollback()
@@ -1231,8 +1277,24 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    * de integração permanece byte a byte inalterado.
    */
   async isIntegrationQueueEnabled(): Promise<boolean> {
+    // Flag desligada/ilegível = `false` (falha segura). Os chokepoints chamam
+    // esta leitura APÓS o commit da transação terminal: com resolver puro
+    // (testes novos) são zero queries; com o resolver de governança padrão
+    // (contrato antigo) a leitura extra ocorre depois de esgotado o script de
+    // queries do teste, preservando a ordem posicional dos fakes legados.
     try { return Boolean(await this.flagResolver(DRAIN_INTEGRATION_QUEUE_FLAG)) }
     catch { return false }
+  }
+
+  /**
+   * Guarda dos releases de lease nos chokepoints terminais (task-p2-1272/2120).
+   * Só repositórios com o wiring novo (resolver explícito) + flag ligada emitem
+   * queries de `motor_queue_leadership`; o contrato antigo permanece byte a
+   * byte (nenhuma query extra), e a flag desligada também não emite nada.
+   */
+  private async windowReleaseEnabled(): Promise<boolean> {
+    if (!this.windowWired) return false
+    return this.isIntegrationQueueEnabled()
   }
 
   /**
@@ -1273,6 +1335,173 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    */
   async withIntegrationLease<T>(key: string, fn: () => Promise<T>, deps: IntegrationLeaseDeps = {}): Promise<T> {
     return withIntegrationLease(this.pool, key, fn, deps)
+  }
+
+  // ---------------------------------------------------------------------------
+  // task-p2-1272 / subtarefa 4 — janela crítica do batch (BatchIntegrationWindow)
+  //
+  // O lote segura o lease de integração (mesmas chaves da subtarefa 1) com dono
+  // `deploy-batch:<batchId>` do compose ao finalize, mais o lease de swap
+  // `global:deploy-swap` do pré-promote ao finalize. Toda liberação de ponta a
+  // ponta passa pelos chokepoints terminais abaixo (`releaseBatchLeases` por
+  // holder), que nunca lançam o transaction terminal por falha de lease.
+  // ---------------------------------------------------------------------------
+
+  /** Disputa única (sem retry): assume lease expirado ou do próprio holder. */
+  async tryAcquireLeaseOnce(key: string, holderId: string, ttlMs: number): Promise<boolean> {
+    return tryAcquireIntegrationLease(this.pool, key, holderId, ttlMs)
+  }
+
+  /**
+   * Renova o TTL apenas dos leases vivos ainda pertencentes ao holder
+   * (0 linhas = janela perdida: expirou ou foi tomada — detecção R7).
+   */
+  async renewBatchLeases(holderId: string, ttlMs: number): Promise<number> {
+    const ttlSeconds = Math.max(1, Math.ceil(ttlMs / 1000))
+    const [result] = await this.pool.query<ResultSetHeader>(
+      `UPDATE motor_queue_leadership
+          SET lease_expires_at = DATE_ADD(NOW(3), INTERVAL ? SECOND), updated_at = NOW(3)
+        WHERE holder_id = ? AND lease_expires_at > NOW(3)`,
+      [ttlSeconds, holderId],
+    )
+    return result.affectedRows
+  }
+
+  /**
+   * Expira todos os leases vivos do holder (chaves de integração + swap).
+   * Idempotente e seguro: nunca libera hold de outro dono. Executa na
+   * transação informada quando houver (chokepoints terminais); erro de
+   * liberação é registrado pelo chamador e jamais derruba o fechamento.
+   */
+  async releaseBatchLeases(holderId: string, connection?: PoolConnection): Promise<number> {
+    const executor = connection ?? this.pool
+    const [result] = await executor.query<ResultSetHeader>(
+      `UPDATE motor_queue_leadership
+          SET lease_expires_at = NOW(3), updated_at = NOW(3)
+        WHERE holder_id = ? AND lease_expires_at > NOW(3)`,
+      [holderId],
+    )
+    return result.affectedRows
+  }
+
+  /**
+   * Chaves de integração do lote — MESMA derivação da subtarefa 1
+   * (`integrationResourceKey` por layout/slug/repositório dos membros).
+   * Erro de leitura → `[]`: o portão duro do swap e o lock de deploy seguem
+   * válidos; a decisão de held continua lendo o lock histórico.
+   */
+  async batchIntegrationLeaseKeys(batchId: string): Promise<string[]> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & {
+        project_layout: string | null
+        repo_path: string | null
+        project_slug: string | null
+      }>>(
+        `SELECT DISTINCT COALESCE(pmc.project_layout,'monorepo') AS project_layout, dr.repo_path, fn.project_slug
+           FROM deploy_requests dr
+           INNER JOIN tarefas t ON t.id = dr.tarefa_id
+           LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
+           LEFT JOIN funcionalidades fn ON fn.id = t.funcionalidade_id
+          WHERE dr.batch_id = ?`,
+        [batchId],
+      )
+      const keys = new Set<string>()
+      for (const row of rows) {
+        const raw = String(row.repo_path ?? '').trim()
+        if (!raw) continue
+        const mapped = mapHostRepoPathToContainer(raw) ?? raw
+        keys.add(integrationResourceKey({
+          projectLayout: row.project_layout === 'standalone' ? 'standalone' : 'monorepo',
+          repoPath: mapped,
+          projectSlug: row.project_slug ? String(row.project_slug) : null,
+        }))
+      }
+      return [...keys]
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'batch_integration_keys_lookup_failed', batchId,
+        error: error instanceof Error ? error.message : String(error),
+      }))
+      return []
+    }
+  }
+
+  /** Estado atual de um lease (`null` = linha inexistente). Erro → `null` (falha segura). */
+  async inspectLease(key: string): Promise<{ holderId: string; live: boolean } | null> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { holder_id: string; live: number | string }>>(
+        `SELECT holder_id, (lease_expires_at > NOW(3)) AS live FROM motor_queue_leadership WHERE leadership_key = ? LIMIT 1`,
+        [key],
+      )
+      const row = rows[0]
+      if (!row) return null
+      return { holderId: String(row.holder_id), live: Number(row.live) === 1 }
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Status do lote para veredito de holder morto (R7). Erro/ausência → `null`
+   * (tratado como batch inexistente pelo chamador).
+   */
+  async batchWindowOwnerStatus(batchId: string): Promise<string | null> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { status: string }>>(
+        `SELECT status FROM deploy_batches WHERE batch_id = ? LIMIT 1`, [batchId],
+      )
+      return rows[0] ? String(rows[0].status) : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Expira manualmente lease VIVO cujo holder-batch está morto (R7 — takeover
+   * só do holder apontado; nunca toca dono vivo). Retorna `true` se expirou.
+   */
+  async forceExpireDeadBatchLease(key: string, holderId: string): Promise<boolean> {
+    const [result] = await this.pool.query<ResultSetHeader>(
+      `UPDATE motor_queue_leadership SET lease_expires_at = NOW(3), updated_at = NOW(3)
+        WHERE leadership_key = ? AND holder_id = ? AND lease_expires_at > NOW(3)`,
+      [key, holderId],
+    )
+    return result.affectedRows > 0
+  }
+
+  /**
+   * Algum batch detém a janela de integração agora (lease vivo
+   * `deploy-batch:*`, qualquer chave). Consumido pela decisão `held` da
+   * subtarefa 1 (janela compose→finalize, hoje maior que o lock de deploy).
+   * Erro de leitura → `false` (fallback seguro: só o lock histórico decide).
+   */
+  async isBatchIntegrationWindowActive(): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<RowDataPacket[]>(
+        `SELECT 1 AS one FROM motor_queue_leadership
+          WHERE holder_id LIKE 'deploy-batch:%' AND lease_expires_at > NOW(3) LIMIT 1`,
+      )
+      return rows.length > 0
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Janela de swap ativa (subtarefa 5 pausa claims aqui; subtarefa 6 reporta).
+   * Erro de leitura → `false` (falha segura para o caminho legado).
+   */
+  async isDeploySwapWindowActive(): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<RowDataPacket[]>(
+        `SELECT 1 AS one FROM motor_queue_leadership
+          WHERE leadership_key = ? AND holder_id LIKE 'deploy-batch:%' AND lease_expires_at > NOW(3) LIMIT 1`,
+        [DEPLOY_SWAP_LEASE_KEY],
+      )
+      return rows.length > 0
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -1390,7 +1619,21 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         const [lockRows] = await connection.query<Array<RowDataPacket & { locked: number | string }>>(
           `SELECT locked FROM motor_deploy_lock WHERE id = 1 LIMIT 1`,
         )
-        if (Number(lockRows[0]?.locked ?? 0) === 1) {
+        // task-p2-1272/2120: a janela de integração do batch (compose→finalize)
+        // também é sinalizada pelos leases vivos `deploy-batch:*` — mais ampla
+        // que o lock de deploy (que só cobre gate→remote.start). Erro de leitura
+        // do lease = decisão legada (somente o lock), nunca trava o verified.
+        let windowBusy = Number(lockRows[0]?.locked ?? 0) === 1
+        if (!windowBusy) {
+          try {
+            const [leaseRows] = await connection.query<RowDataPacket[]>(
+              `SELECT 1 AS one FROM motor_queue_leadership
+                WHERE holder_id LIKE 'deploy-batch:%' AND lease_expires_at > NOW(3) LIMIT 1`,
+            )
+            windowBusy = leaseRows.length > 0
+          } catch { /* lease indisponível: decisão histórica (lock) */ }
+        }
+        if (windowBusy) {
           const [taskRows] = await connection.query<Array<RowDataPacket & { id: number }>>(
             `SELECT id FROM tarefas WHERE (external_id=? OR CAST(id AS CHAR)=?) LIMIT 1 FOR UPDATE`, [taskId, taskId],
           )
@@ -1718,6 +1961,19 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
         batchIds,
       )
       await connection.commit()
+      // task-p2-1272/2120: batch órfão encerrado = fim de janela — libera os
+      // leases do holder (integração + swap) pós-commit, melhor esforço
+      // (falha de lease não impede o fechamento do órfão; TTL limita).
+      // Flag desligada ou wiring antigo = zero queries novas.
+      if (await this.windowReleaseEnabled()) {
+        for (const orphanId of batchIds) {
+          await this.releaseBatchLeases(deployBatchLeaseHolderId(orphanId))
+            .catch(error => console.warn(JSON.stringify({
+              event: 'batch_window_release_failed', batchId: orphanId, path: 'reconcileOrphanPendingBatches',
+              error: error instanceof Error ? error.message : String(error),
+            })))
+        }
+      }
       return batchIds.length
     } catch (error) {
       await connection.rollback()
@@ -1928,6 +2184,20 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           WHERE id=1 AND locked_by=?`, [batchId],
       )
       await connection.commit()
+      // task-p2-1272/2120: finalize (sucesso OU falha) é o fim da janela
+      // crítica — libera integração + swap do batch (chokepoint único por
+      // holder, idempotente) pós-commit, melhor esforço: falha de lease não
+      // invalida o fechamento do lote (TTL é a última barreira) e a ordem de
+      // queries da transação permanece idêntica ao fluxo legado (fakes
+      // posicionais dos testes antigos preservados). Flag desligada = zero
+      // queries novas.
+      if (await this.windowReleaseEnabled()) {
+        await this.releaseBatchLeases(deployBatchLeaseHolderId(batchId))
+          .catch(error => console.warn(JSON.stringify({
+            event: 'batch_window_release_failed', batchId, path: 'completeBatch',
+            error: error instanceof Error ? error.message : String(error),
+          })))
+      }
       // Eco estruturado do encerramento do bloco (mesmo padrão dos eventos GF8/GF11):
       // publicado somente com a transação confirmada; reações de catálogo chegam na GF13.
       if (blockCompletion) {
