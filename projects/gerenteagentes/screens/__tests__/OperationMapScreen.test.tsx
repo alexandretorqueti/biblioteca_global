@@ -96,11 +96,23 @@ function bundleFalso(tarefas: TarefaFake[], chamadas: string[], duracoes?: unkno
           return duracoes ?? {
           tarefaId: 7,
           geradoEm: "2026-09-13T13:00:00Z",
-          totalSegundos: 6045,
+          totalSegundos: 6665,
           atividades: [
             { tipo: "analise_ia", rotulo: "IA analisando", segundos: 4820, intervalos: [{ inicio: "2026-09-13T12:00:00Z", fim: "2026-09-13T13:20:20Z", detalhe: "modelo X" }] },
-            { tipo: "testes", rotulo: "Testes", segundos: 600, intervalos: [{ inicio: "2026-09-13T13:20:20Z", fim: "2026-09-13T13:30:20Z", phase: "post_dev" }] },
-            { tipo: "fila", rotulo: "Fila/espera", segundos: 45, intervalos: [{ inicio: "2026-09-13T13:30:20Z", fim: "2026-09-13T13:31:05Z", subtarefa: "Subtarefa 1", estimado: true }] },
+            // task-p2-1274 subtarefa 3: o fixture padrão passa a cobrir o contrato
+            // estruturado `subtarefas` do bloco 'IA programando' (duas subtarefas).
+            {
+              tipo: "desenvolvimento_ia",
+              rotulo: "IA programando",
+              segundos: 1200,
+              intervalos: [{ inicio: "2026-09-13T13:20:20Z", fim: "2026-09-13T13:40:20Z", detalhe: "subtarefa 1 — Backend: durações por subtarefa" }],
+              subtarefas: [
+                { seq: 1, titulo: "Backend: durações por subtarefa", status: "verified", segundos: 780, inicio: "2026-09-13T13:20:20Z", fim: "2026-09-13T13:33:20Z", modelo: "openai/gpt-x" },
+                { seq: 2, titulo: "Front: tooltip do mapa", status: "verified", segundos: 420, inicio: "2026-09-13T13:33:20Z", fim: "2026-09-13T13:40:20Z" },
+              ],
+            },
+            { tipo: "testes", rotulo: "Testes", segundos: 600, intervalos: [{ inicio: "2026-09-13T13:40:20Z", fim: "2026-09-13T13:50:20Z", phase: "post_dev" }] },
+            { tipo: "fila", rotulo: "Fila/espera", segundos: 45, intervalos: [{ inicio: "2026-09-13T13:50:20Z", fim: "2026-09-13T13:51:05Z", subtarefa: "Subtarefa 1", estimado: true }] },
           ],
         }
         return {}
@@ -342,11 +354,37 @@ describe("OperationMapScreen — aba de durações", () => {
 
     expect(await screen.findByTestId("operation-durations")).toBeInTheDocument()
     expect(chamadas.filter(c => c.includes("/duracoes"))).toHaveLength(1)
-    expect(screen.getByText("Total: 1h 40min")).toBeInTheDocument()
+    expect(screen.getByText("Total: 1h 51min")).toBeInTheDocument()
     expect(screen.getByText("1h 20min")).toBeInTheDocument()
+    expect(screen.getByText("20min")).toBeInTheDocument()
     expect(screen.getByText("10min")).toBeInTheDocument()
     expect(screen.getByText("45s")).toBeInTheDocument()
-    expect(screen.getAllByRole("progressbar")).toHaveLength(3)
+    expect(screen.getAllByRole("progressbar")).toHaveLength(4)
+  })
+
+  // task-p2-1274 subtarefa 3: com o contrato estruturado no fixture padrão, abrir o
+  // tooltip de 'IA programando' deve listar todas as subtarefas com suas durações.
+  it("exibe no tooltip de 'IA programando' todas as subtarefas com suas durações", async () => {
+    globalThis.__bundleMapa = bundleFalso([tarefaFactory(7, "Tarefa do mapa", "completed")], [])
+    renderScreen()
+    await abrirDetalhe(7)
+    fireEvent.click(screen.getByRole("tab", { name: "Durações" }))
+    const aba = await screen.findByTestId("operation-durations")
+
+    fireEvent.mouseOver(within(aba).getByText("IA programando"))
+    const tooltip = await screen.findByRole("tooltip")
+    const linhas = within(tooltip).getAllByText(/subtarefa #/)
+    expect(linhas).toHaveLength(2)
+    expect(linhas[0]).toHaveTextContent("subtarefa #1 — Backend: durações por subtarefa")
+    expect(linhas[0]).toHaveTextContent("13min")
+    expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-09-13T13:20:20Z", DEFAULT_TIMEZONE))
+    expect(linhas[0]).toHaveTextContent(formatarDataHora("2026-09-13T13:33:20Z", DEFAULT_TIMEZONE))
+    expect(linhas[0]).toHaveTextContent("modelo openai/gpt-x")
+    expect(linhas[1]).toHaveTextContent("subtarefa #2 — Front: tooltip do mapa")
+    expect(linhas[1]).toHaveTextContent("7min")
+    expect(linhas[1]).toHaveTextContent(formatarDataHora("2026-09-13T13:40:20Z", DEFAULT_TIMEZONE))
+    // As durações individuais fecham com o total do bloco exibido na aba (20min).
+    expect(aba).toHaveTextContent("20min")
   })
 
   // task-p2-1274 subtarefa 2: o tooltip de 'IA programando' passa a listar uma
