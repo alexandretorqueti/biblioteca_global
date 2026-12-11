@@ -12,7 +12,7 @@
  * ancorado junto ao robô, no quadrante em que ele estiver.
  */
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react"
+import type { DragEvent as ReactDragEvent, FormEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react"
 import { Box, IconButton, Paper, Stack, TextField, Typography, CircularProgress, Alert, Avatar } from "@mui/material"
 import CloseIcon from "@mui/icons-material/Close"
 import SendIcon from "@mui/icons-material/Send"
@@ -534,7 +534,16 @@ export default function HelpDeskWidget({
       role="button"
       aria-label="Abrir HelpDesk"
     >
-      <Box component="img" src={`data:image/svg+xml,${encodeURIComponent(ROBOT_SVG)}`} width={64} height={64} sx={{ display: "block" }} />
+      <Box
+        component="img"
+        src={`data:image/svg+xml,${encodeURIComponent(ROBOT_SVG)}`}
+        width={64}
+        height={64}
+        alt=""
+        draggable={false}
+        onDragStart={(event: ReactDragEvent<HTMLImageElement>) => event.preventDefault()}
+        sx={{ display: "block", userSelect: "none" }}
+      />
     </Box>
   )
 
