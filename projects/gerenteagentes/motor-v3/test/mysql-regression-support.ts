@@ -362,6 +362,56 @@ export async function applyFeatureContextScratchSchema(pool: Pool): Promise<void
 }
 
 /**
+ * DDL fiel de `motor_agent_sessions` (SHOW CREATE TABLE na base real do motor,
+ * 2026-12-11; AUTO_INCREMENT de runtime removido). Espelha a evolução das
+ * migrations do projeto: 0026_motor_session_continuity (tabela, close_reason
+ * varchar(100), UNIQUE session_key, índices subtask_status/activity),
+ * 0074_motor_development_completion_protocol (completion_nudge_count /
+ * completion_nudged_at), 0092 (no_progress_touch_count),
+ * 0111_motor_read_loop_guard (tool_result_chars_total /
+ * estimated_prompt_tokens_max) e motor-v3 drizzle 0007_motor_baseline_fix_
+ * sessions (purpose varchar(30) NOT NULL DEFAULT 'development' + índice
+ * purpose/status/subtarefa_id). A tabela não tem FK física.
+ *
+ * Aplicação idempotente (via `applyScratchDdlIdempotent`): se amanhã a tabela
+ * entrar no MOTOR_SCRATCH_DDL, testes que chamam este helper não quebram com
+ * ER_TABLE_EXISTS.
+ */
+export const MOTOR_AGENT_SESSIONS_SCRATCH_DDL: readonly string[] = [
+  `CREATE TABLE \`motor_agent_sessions\` (
+  \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+  \`subtarefa_id\` bigint unsigned NOT NULL,
+  \`agent_id\` varchar(100) COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`model\` varchar(200) COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`session_key\` varchar(300) COLLATE utf8mb4_unicode_ci NOT NULL,
+  \`runtime_session_id\` varchar(300) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`status\` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'active',
+  \`purpose\` varchar(30) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'development',
+  \`opened_at\` timestamp NOT NULL DEFAULT (now()),
+  \`last_activity_at\` timestamp NOT NULL DEFAULT (now()),
+  \`no_progress_touch_count\` int unsigned NOT NULL DEFAULT '0',
+  \`completion_nudge_count\` int unsigned NOT NULL DEFAULT '0',
+  \`completion_nudged_at\` timestamp NULL DEFAULT NULL,
+  \`approved_at\` timestamp NULL DEFAULT NULL,
+  \`closed_at\` timestamp NULL DEFAULT NULL,
+  \`close_reason\` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  \`tool_result_chars_total\` bigint unsigned DEFAULT NULL,
+  \`estimated_prompt_tokens_max\` bigint unsigned DEFAULT NULL,
+  \`created_at\` timestamp NOT NULL DEFAULT (now()),
+  \`updated_at\` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`),
+  UNIQUE KEY \`motor_agent_sessions_key_unique\` (\`session_key\`),
+  KEY \`motor_agent_sessions_subtask_status_idx\` (\`subtarefa_id\`,\`status\`),
+  KEY \`motor_agent_sessions_activity_idx\` (\`last_activity_at\`),
+  KEY \`motor_agent_sessions_purpose_status_idx\` (\`purpose\`,\`status\`,\`subtarefa_id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+]
+
+export async function applyAgentSessionsScratchSchema(pool: Pool): Promise<void> {
+  await applyScratchDdlIdempotent(pool, MOTOR_AGENT_SESSIONS_SCRATCH_DDL)
+}
+
+/**
  * DDL fiel das tabelas de CATÁLOGO do Motor-v3 (tarefa motor-frente-b-monitor-
  * bridge, subtarefa 2). Derivado de SHOW CREATE TABLE da base real do motor
  * (projeto_640, 2026-11-25) com a MESMA redução do MOTOR_SCRATCH_DDL: FOREIGN
