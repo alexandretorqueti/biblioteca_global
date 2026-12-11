@@ -229,4 +229,18 @@ describe("HelpDeskWidget — robô arrastável com posição persistida", () => 
     expect(lerOffset(el, "right")).toBeLessThanOrEqual(191)
     expect(lerOffset(el, "right")).toBeGreaterThanOrEqual(8)
   })
+
+  it("trava de drag nativo: img do robô é draggable=false e dragstart é preventDefault", () => {
+    // Browser real: um <img> com draggable default (true) faz o Chrome sequestrar
+    // o arrasto como drag de imagem (dragstart→pointercancel), e o robô não segue
+    // o mouse nem persiste. jsdom não simula isso — a trava é travada por contrato.
+    const client = makeClient()
+    render(<HelpDeskWidget client={client} />)
+    const img = botao().querySelector("img") as HTMLImageElement
+    expect(img).not.toBeNull()
+    expect(img.getAttribute("draggable")).toBe("false")
+    const dragEvent = new Event("dragstart", { bubbles: true, cancelable: true })
+    img.dispatchEvent(dragEvent)
+    expect(dragEvent.defaultPrevented).toBe(true)
+  })
 })

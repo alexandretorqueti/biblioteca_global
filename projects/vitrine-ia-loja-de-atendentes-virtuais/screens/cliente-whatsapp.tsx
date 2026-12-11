@@ -50,6 +50,7 @@ import {
 } from "@mui/material"
 import {
   ApiClientError,
+  isApiClientError,
   vitrineClienteWhatsappConsultar,
   vitrineClienteWhatsappDefinirAlcance,
   vitrineClienteWhatsappGerarQr,
@@ -213,13 +214,16 @@ export default function ClienteWhatsApp(): ReactNode {
       setStatus("qr_gerado")
       setErroQr(null)
     } catch (erro) {
-      if (erro instanceof ApiClientError && erro.status === 409) {
+      // Guard estrutural (isApiClientError) em vez de `instanceof` cru: um
+      // 4xx/5xx do servidor jamais pode cair no ramo de «falha de transporte»
+      // por duplicação do módulo entre chunks do bundle.
+      if (isApiClientError(erro) && erro.status === 409) {
         // Já pareado: mostra o motivo e sincroniza com a verdade do servidor.
         setErroQr(erro.message)
         void atualizarPareamento()
-      } else if (erro instanceof ApiClientError && erro.code === "INVALID_RESPONSE") {
+      } else if (isApiClientError(erro) && erro.code === "INVALID_RESPONSE") {
         setErroQr("Resposta inesperada do servidor ao gerar o QR. Tente novamente.")
-      } else if (erro instanceof ApiClientError) {
+      } else if (isApiClientError(erro)) {
         setErroQr(`Não foi possível gerar o QR agora (${erro.status}). Tente novamente mais tarde.`)
       } else {
         setErroQr("Erro de conexão ao gerar o QR. Verifique sua internet e tente novamente.")

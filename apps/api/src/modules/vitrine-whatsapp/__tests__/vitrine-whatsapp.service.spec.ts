@@ -30,7 +30,7 @@ import {
   pedidos,
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import type { ProjetoDb } from "../../crud/project-db.factory"
-import { VitrineWhatsappService, derivarAccountIdWhatsapp } from "../vitrine-whatsapp.service"
+import { VitrineWhatsappService, derivarAccountIdWhatsapp, CODIGOS_ERRO_WHATSAPP } from "../vitrine-whatsapp.service"
 import { WhatsappTransporteError } from "../whatsapp.tipos"
 
 type Registro = Record<string, unknown>
@@ -1179,5 +1179,156 @@ describe("superfície *PorAgente — mesmo núcleo sem token de acompanhamento",
       ),
     ).rejects.toBeInstanceOf(ConflictException)
     expect(h2.db.journal.some((j) => j.startsWith("update:"))).toBe(false)
+  })
+})
+
+// ============================================================================
+// task-p16-1266 — 502 do fluxo QR/alcance seguem ApiError com `code` por causa
+// ============================================================================
+
+describe("502 com corpo {code,message} por causa (task-p16-1266)", () => {
+  let h: Harness
+  beforeEach(() => {
+    h = montar()
+  })
+
+  /** Extração do corpo do BadGatewayException + invariantes do contrato. */
+  function corpo502(erro: unknown): { code: string; message: string } {
+    expect(erro).toBeInstanceOf(BadGatewayException)
+    const e = erro as BadGatewayException
+    expect(e.getStatus()).toBe(502)
+    const corpo = e.getResponse() as { code?: unknown; message?: unknown }
+    expect(typeof corpo.code).toBe("string")
+    expect(typeof corpo.message).toBe("string")
+    return corpo as { code: string; message: string }
+  }
+
+  const gerarQrComFalha = async (erro: unknown): Promise<{ code: string; message: string }> => {
+    h.transporte.loginStart.mockRejectedValueOnce(erro)
+    const capturado = await h.service.gerarQr(TOKEN).then(() => null, (e: unknown) => e)
+    return corpo502(capturado)
+  }
+
+  it("QR com config ausente → WHATSAPP_GATEWAY_CONFIG citando a variável", async () => {
+    const corpo = await gerarQrComFalha(
+      new WhatsappTransporteError({
+        motivo: "config",
+        mensagem:
+          "Variável de ambiente ausente: VITRINE_WHATSAPP_BFF_UPSTREAM — copie .env.example para .env e ajuste.",
+      }),
+    )
+    expect(corpo.code).toBe(CODIGOS_ERRO_WHATSAPP.CONFIG)
+    expect(corpo.code).toBe("WHATSAPP_GATEWAY_CONFIG")
+    expect(corpo.message).toMatch(/VITRINE_WHATSAPP_BFF_UPSTREAM/)
+    expect(corpo.message).toMatch(/configuração do gateway WhatsApp ausente/)
+  })
+
+  it("QR com falha de rede → WHATSAPP_GATEWAY_UNAVAILABLE sem citar variável", async () => {
+    const corpo = await gerarQrComFalha(
+      new WhatsappTransporteError({ motivo: "rede", mensagem: "Falha de rede ao contatar o gateway WhatsApp (/api/whatsapp/login/start)" }),
+    )
+    expect(corpo.code).toBe("WHATSAPP_GATEWAY_UNAVAILABLE")
+    expect(corpo.message).toMatch(/Falha de rede/)
+    expect(corpo.message).toMatch(/Tente novamente/)
+    expect(corpo.message).not.toMatch(/VITRINE_WHATSAPP_BFF_UPSTREAM/)
+  })
+
+  it("QR com timeout → WHATSAPP_GATEWAY_UNAVAILABLE", async () => {
+    const corpo = await gerarQrComFalha(
+      new WhatsappTransporteError({ motivo: "timeout", mensagem: "Gateway WhatsApp não respondeu em 30000 ms (/api/whatsapp/login/start)" }),
+    )
+    expect(corpo.code).toBe("WHATSAPP_GATEWAY_UNAVAILABLE")
+    expect(corpo.message).toMatch(/30000 ms/)
+  })
+
+  it("QR com 404 do BFF → WHATSAPP_GATEWAY_ENDPOINT_AUSENTE (mensagem acionável)", async () => {
+    const corpo = await gerarQrComFalha(
+      new WhatsappTransporteError({
+        motivo: "http",
+        mensagem: "Gateway WhatsApp respondeu HTTP 404 em /api/whatsapp/login/start",
+        status: 404,
+      }),
+    )
+    expect(corpo.code).toBe("WHATSAPP_GATEWAY_ENDPOINT_AUSENTE")
+    expect(corpo.message).toMatch(/não atende o endpoint/)
+    expect(corpo.message).toMatch(/404/)
+    expect(corpo.message).toMatch(/BFF/)
+  })
+
+  it("QR com 5xx do BFF → indisponibilidade (não é endpoint ausente)", async () => {
+    const corpo = await gerarQrComFalha(
+      new WhatsappTransporteError({
+        motivo: "http",
+        mensagem: "Gateway WhatsApp respondeu HTTP 502 em /api/whatsapp/login/start",
+        status: 502,
+      }),
+    )
+    expect(corpo.code).toBe("WHATSAPP_GATEWAY_UNAVAILABLE")
+  })
+
+  it("QR fora do contrato (gateway respondeu lixo) → WHATSAPP_GATEWAY_RESPOSTA_INVALIDA", async () => {
+    h.transporte.loginStart.mockResolvedValueOnce({ qr: "https://exemplo/qr.png", expiresAt: isoFutura() })
+    const capturado = await h.service.gerarQr(TOKEN).then(() => null, (e: unknown) => e)
+    const corpo = corpo502(capturado)
+    expect(corpo.code).toBe("WHATSAPP_GATEWAY_RESPOSTA_INVALIDA")
+    expect(corpo.message).toMatch(/fora do contrato/)
+  })
+
+  it("erro nunca carrega cabeçalho/token: corpo sem «Bearer», «authorization» ou stack", async () => {
+    const corpo = await gerarQrComFalha(
+      new WhatsappTransporteError({ motivo: "rede", mensagem: "connect ECONNREFUSED 127.0.0.1:6280 (/api/whatsapp/login/start)" }),
+    )
+    const serial = JSON.stringify(corpo)
+    expect(serial).not.toMatch(/Bearer/i)
+    expect(serial).not.toMatch(/authorization/i)
+    expect(serial).not.toMatch(/at .*\.ts:\d+/)
+  })
+
+  it("alcance: config/404/rede na política → codes distintos com mensagens atuais preservadas", async () => {
+    const casos: Array<[WhatsappTransporteError, string, RegExp]> = [
+      [
+        new WhatsappTransporteError({
+          motivo: "config",
+          mensagem:
+            "Variável de ambiente ausente: VITRINE_WHATSAPP_BFF_UPSTREAM — copie .env.example para .env e ajuste.",
+        }),
+        "WHATSAPP_GATEWAY_CONFIG",
+        /Configuração do gateway WhatsApp ausente/,
+      ],
+      [
+        new WhatsappTransporteError({
+          motivo: "http",
+          mensagem: "Gateway WhatsApp respondeu HTTP 404 em /api/whatsapp/policy",
+          status: 404,
+        }),
+        "WHATSAPP_GATEWAY_ENDPOINT_AUSENTE",
+        /não atende \/api\/whatsapp\/policy/,
+      ],
+      [
+        new WhatsappTransporteError({ motivo: "rede", mensagem: "falha de rede ao contatar o gateway WhatsApp (/api/whatsapp/policy)" }),
+        "WHATSAPP_GATEWAY_UNAVAILABLE",
+        /Falha ao sincronizar a política/,
+      ],
+    ]
+    for (const [erro, code, msgRe] of casos) {
+      h.transporte.sincronizarPolitica.mockRejectedValueOnce(erro)
+      const capturado = await h.service
+        .definirAlcance(TOKEN, { alcance: "whitelist", numerosPermitidos: ["+5511999998888"] })
+        .then(() => null, (e: unknown) => e)
+      const corpo = corpo502(capturado)
+      expect(corpo.code).toBe(code)
+      expect(corpo.message).toMatch(msgRe)
+    }
+  })
+
+  it("falha do Console (TOOLS.md) → WHATSAPP_CONSOLE_INDISPONIVEL, mensagem própria", async () => {
+    h.console.falhar = true
+    const capturado = await h.service
+      .definirAlcance(TOKEN, { alcance: "todos" })
+      .then(() => null, (e: unknown) => e)
+    const corpo = corpo502(capturado)
+    expect(corpo.code).toBe("WHATSAPP_CONSOLE_INDISPONIVEL")
+    expect(corpo.message).toMatch(/Falha ao gravar TOOLS.md/)
+    expect(h.transporte.sincronizarPolitica).not.toHaveBeenCalled()
   })
 })

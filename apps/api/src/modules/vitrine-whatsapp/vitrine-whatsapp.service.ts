@@ -101,6 +101,67 @@ import { ARQUIVO_TOOLS, comporToolsWhatsapp } from "./tools-whatsapp"
  */
 export const VITRINE_WHATSAPP_QR_TTL_FALLBACK_MS = 120_000
 
+/**
+ * Códigos ApiError por causa dos 502 do fluxo WhatsApp (task-p16-1266).
+ * O front discrimina a orientação ao usuário pelo `code`; a `message`
+ * nomeia a causa SEM internals — o token do BFF jamais entra em
+ * mensagem (a bridge nunca o inclui nos erros que fabrica).
+ *
+ * - `WHATSAPP_GATEWAY_CONFIG`: variável de ambiente ausente/inválida
+ *   (permanente — o nome da variável aparece na mensagem);
+ * - `WHATSAPP_GATEWAY_UNAVAILABLE`: rede/timeout/5xx («tente novamente»);
+ * - `WHATSAPP_GATEWAY_ENDPOINT_AUSENTE`: o BFF não atende o endpoint
+ *   (HTTP 404/405/501 — diferenciação da subtarefa 3/1264 mantida);
+ * - os demais nomeiam falhas estruturais do próprio fluxo.
+ */
+export const CODIGOS_ERRO_WHATSAPP = {
+  CONFIG: "WHATSAPP_GATEWAY_CONFIG",
+  INDISPONIVEL: "WHATSAPP_GATEWAY_UNAVAILABLE",
+  ENDPOINT_AUSENTE: "WHATSAPP_GATEWAY_ENDPOINT_AUSENTE",
+  RESPOSTA_INVALIDA: "WHATSAPP_GATEWAY_RESPOSTA_INVALIDA",
+  CONTRATO_LOCAL: "WHATSAPP_GATEWAY_CONTRATO",
+  CONSOLE: "WHATSAPP_CONSOLE_INDISPONIVEL",
+  PERSISTENCIA: "WHATSAPP_CONFIG_PERSISTENCIA_FALHOU",
+} as const
+
+/** 404/405/501 do BFF — endpoint que o gateway não atende (mesma regra da política 1264). */
+function ehEndpointAusenteWhatsapp(erro: unknown): boolean {
+  return (
+    erro instanceof WhatsappTransporteError &&
+    erro.motivo === "http" &&
+    (erro.status === 404 || erro.status === 405 || erro.status === 501)
+  )
+}
+
+/**
+ * Falha de transporte tipada → 502 com corpo `{code, message}` por causa
+ * (QR, política e demais chamadas ao gateway). A mensagem do ramo de
+ * indisponibilidade permanece a composição anterior — só ganha `code`;
+ * config/endpoint ganham orientação própria acionável.
+ */
+function erroTransporte502(erro: unknown, descricao: string): BadGatewayException {
+  if (ehEndpointAusenteWhatsapp(erro)) {
+    return new BadGatewayException({
+      code: CODIGOS_ERRO_WHATSAPP.ENDPOINT_AUSENTE,
+      message:
+        `Não foi possível ${descricao}: o gateway WhatsApp não atende o endpoint ` +
+        `(${descreverFalha(erro)}). Verifique a configuração/versão do BFF.`,
+    })
+  }
+  if (erro instanceof WhatsappTransporteError && erro.motivo === "config") {
+    return new BadGatewayException({
+      code: CODIGOS_ERRO_WHATSAPP.CONFIG,
+      message:
+        `Não foi possível ${descricao}: configuração do gateway WhatsApp ausente ` +
+        `(${descreverFalha(erro)}). Ajuste o ambiente e tente novamente.`,
+    })
+  }
+  return new BadGatewayException({
+    code: CODIGOS_ERRO_WHATSAPP.INDISPONIVEL,
+    message: `Não foi possível ${descricao} agora (${descreverFalha(erro)}). Tente novamente.`,
+  })
+}
+
 /** Fallback de displayName do provisionamento quando `nome` é nulo. */
 function displayNameDoAgente(agente: { id: number; nome: string | null }): string {
   const nome = (agente.nome ?? "").trim()
@@ -208,9 +269,10 @@ export class VitrineWhatsappService {
     )
     const parse = whatsappLoginStartResponseSchema.safeParse(bruto)
     if (!parse.success) {
-      throw new BadGatewayException(
-        "Gateway WhatsApp respondeu um QR fora do contrato (qr/expiresAt). Tente novamente.",
-      )
+      throw new BadGatewayException({
+        code: CODIGOS_ERRO_WHATSAPP.RESPOSTA_INVALIDA,
+        message: "Gateway WhatsApp respondeu um QR fora do contrato (qr/expiresAt). Tente novamente.",
+      })
     }
     const { qr, expiresAt } = parse.data
 
@@ -527,9 +589,10 @@ export class VitrineWhatsappService {
     }
     const criada = await this.lerConfig(db, agenteId)
     if (!criada) {
-      throw new BadGatewayException(
-        "Não foi possível criar a configuração de WhatsApp do atendente. Tente novamente.",
-      )
+      throw new BadGatewayException({
+        code: CODIGOS_ERRO_WHATSAPP.PERSISTENCIA,
+        message: "Não foi possível criar a configuração de WhatsApp do atendente. Tente novamente.",
+      })
     }
     return criada
   }
@@ -545,14 +608,12 @@ export class VitrineWhatsappService {
     return null
   }
 
-  /** Chamada ao gateway com falha tipada → 502 claro (sem vazar internals). */
+  /** Chamada ao gateway com falha tipada → 502 `{code,message}` por causa (sem vazar internals). */
   private async chamarGateway<T>(chamada: () => Promise<T>, descricao: string): Promise<T> {
     try {
       return await chamada()
     } catch (erro) {
-      throw new BadGatewayException(
-        `Não foi possível ${descricao} agora (${descreverFalha(erro)}). Tente novamente.`,
-      )
+      throw erroTransporte502(erro, descricao)
     }
   }
 
@@ -635,10 +696,12 @@ export class VitrineWhatsappService {
       const devolvido = typeof resposta?.agentId === "string" ? resposta.agentId.trim() : ""
       return devolvido || openclawAgenteId
     } catch (erro) {
-      throw new BadGatewayException(
-        `Falha ao gravar TOOLS.md no agente (${descreverFalha(erro)}). ` +
+      throw new BadGatewayException({
+        code: CODIGOS_ERRO_WHATSAPP.CONSOLE,
+        message:
+          `Falha ao gravar TOOLS.md no agente (${descreverFalha(erro)}). ` +
           "O alcance NÃO foi aplicado. Tente novamente.",
-      )
+      })
     }
   }
 
@@ -703,34 +766,42 @@ export class VitrineWhatsappService {
     const entrada = { accountId, bloqueados: bloqueados ?? [], alcance }
     const contrato = whatsappPoliticaRequestSchema.safeParse(entrada)
     if (!contrato.success) {
-      throw new BadGatewayException(
-        "Política de alcance fora do contrato do gateway WhatsApp — nada foi gravado. " +
+      throw new BadGatewayException({
+        code: CODIGOS_ERRO_WHATSAPP.CONTRATO_LOCAL,
+        message:
+          "Política de alcance fora do contrato do gateway WhatsApp — nada foi gravado. " +
           contrato.error.issues.map((issue) => issue.message).join("; "),
-      )
+      })
     }
     try {
       await this.transporte.sincronizarPolitica(entrada)
     } catch (erro) {
       if (erro instanceof WhatsappTransporteError && erro.motivo === "config") {
-        throw new BadGatewayException(
-          `Configuração do gateway WhatsApp ausente (${descreverFalha(erro)}). ` +
+        throw new BadGatewayException({
+          code: CODIGOS_ERRO_WHATSAPP.CONFIG,
+          message:
+            `Configuração do gateway WhatsApp ausente (${descreverFalha(erro)}). ` +
             "O alcance NÃO foi aplicado — ajuste a configuração e tente novamente.",
-        )
+        })
       }
       if (
         erro instanceof WhatsappTransporteError &&
         erro.motivo === "http" &&
         (erro.status === 404 || erro.status === 405 || erro.status === 501)
       ) {
-        throw new BadGatewayException(
-          `O gateway WhatsApp não atende /api/whatsapp/policy (HTTP ${erro.status}). ` +
+        throw new BadGatewayException({
+          code: CODIGOS_ERRO_WHATSAPP.ENDPOINT_AUSENTE,
+          message:
+            `O gateway WhatsApp não atende /api/whatsapp/policy (HTTP ${erro.status}). ` +
             "O alcance NÃO foi aplicado — verifique a configuração/versão do BFF.",
-        )
+        })
       }
-      throw new BadGatewayException(
-        `Falha ao sincronizar a política de alcance com o gateway WhatsApp (${descreverFalha(erro)}). ` +
+      throw new BadGatewayException({
+        code: CODIGOS_ERRO_WHATSAPP.INDISPONIVEL,
+        message:
+          `Falha ao sincronizar a política de alcance com o gateway WhatsApp (${descreverFalha(erro)}). ` +
           "O alcance NÃO foi aplicado. Tente novamente.",
-      )
+      })
     }
   }
 

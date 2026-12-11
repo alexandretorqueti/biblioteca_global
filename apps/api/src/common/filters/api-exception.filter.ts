@@ -83,8 +83,20 @@ export class ApiExceptionFilter implements ExceptionFilter {
                 : exception.message
               : exception.message
 
+      // A exceção pode trazer `code` específico no próprio corpo (contrato de
+      // módulo — ex.: 502 do gateway WhatsApp distingue config/indisponibilidade/
+      // endpoint). Quando presente e não vazio, vence a tabela por status;
+      // ausente, o comportamento é idêntico ao anterior (nenhum lançador hoje
+      // usa a chave `code` em corpo de HttpException).
+      const codeDoCorpo =
+        typeof corpo === "object" && corpo !== null && "code" in corpo
+          ? (corpo as { code: unknown }).code
+          : undefined
       const erro: ApiError = {
-        code: CODIGOS_POR_STATUS[status] ?? `HTTP_${status}`,
+        code:
+          typeof codeDoCorpo === "string" && codeDoCorpo.trim() !== ""
+            ? redagirTexto(codeDoCorpo)
+            : CODIGOS_POR_STATUS[status] ?? `HTTP_${status}`,
         message: typeof mensagem === "string" ? redagirTexto(mensagem) : "Erro",
         details: exporDetalhes
           ? {

@@ -29,6 +29,10 @@ const estado = vi.hoisted(() => ({
   erroWhatsapp: null as { status: number; code: string; message: string } | null,
   qrResposta: null as unknown,
   erroQr: null as { status: number; code: string; message: string } | null,
+  /** Simula erro fabricado por OUTRA cópia do módulo (instanceof cru falha). */
+  erroQrForaDaClasse: null as { status: number; code: string; message: string } | null,
+  /** Simula rejeição de transporte (TypeError de fetch). */
+  erroQrTransporte: false,
   alcancesEnviados: [] as unknown[],
   erroAlcance: null as { status: number; code: string; message: string } | null,
 }))
@@ -60,6 +64,20 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
     if (rotaWhatsapp) {
       const sufixo = rotaWhatsapp[2]
       if (sufixo === "/qr" && method === "POST") {
+        if (estado.erroQrForaDaClasse) {
+          // Instância de uma «segunda cópia» da classe: mesmo name/status/code,
+          // protótipo diferente → `instanceof ApiClientError` cru devolveria
+          // false (bug do texto «Verifique sua internet» para 5xx do servidor).
+          const c = estado.erroQrForaDaClasse
+          throw Object.assign(new Error(c.message), {
+            name: "ApiClientError",
+            status: c.status,
+            code: c.code,
+          })
+        }
+        if (estado.erroQrTransporte) {
+          throw new TypeError("Failed to fetch")
+        }
         if (estado.erroQr) {
           const { ApiClientError } = await import("@biblioteca-global/api-client")
           throw new ApiClientError(estado.erroQr.status, estado.erroQr.code, estado.erroQr.message)
@@ -195,6 +213,8 @@ beforeEach(() => {
     expiresAt: new Date(Date.now() + 60_000).toISOString(),
   }
   estado.erroQr = null
+  estado.erroQrForaDaClasse = null
+  estado.erroQrTransporte = false
   estado.alcancesEnviados.length = 0
   estado.erroAlcance = null
 })
@@ -592,6 +612,33 @@ describe("PedidoAcompanhamento — seção WhatsApp (pareamento QR e alcance)", 
     await userEvent.click(screen.getByTestId("botao-gerar-qr"))
     expect(await screen.findByTestId("erro-qr")).toHaveTextContent("já está pareado")
     expect(await screen.findByTestId("chip-whatsapp")).toHaveTextContent("WhatsApp pareado")
+  })
+
+  it("502 (inclusive instância de 'outra cópia' da classe) nunca mostra 'Verifique sua internet'", async () => {
+    pedidoEntregue()
+    estado.erroQrForaDaClasse = {
+      status: 502,
+      code: "HTTP_502",
+      message: "Bad gateway",
+    }
+    renderizar()
+    await esperarCargaInicial()
+    await userEvent.click(screen.getByTestId("botao-gerar-qr"))
+    const erro = await screen.findByTestId("erro-qr")
+    expect(erro).toHaveTextContent("Não foi possível gerar o QR agora (502)")
+    expect(erro.textContent).not.toContain("Verifique sua internet")
+    expect(screen.queryByText(/Verifique sua internet/)).not.toBeInTheDocument()
+  })
+
+  it("só rejeição de transporte (TypeError de fetch) produz 'Verifique sua internet'", async () => {
+    pedidoEntregue()
+    estado.erroQrTransporte = true
+    renderizar()
+    await esperarCargaInicial()
+    await userEvent.click(screen.getByTestId("botao-gerar-qr"))
+    expect(await screen.findByTestId("erro-qr")).toHaveTextContent(
+      "Erro de conexão ao gerar o QR. Verifique sua internet e tente novamente.",
+    )
   })
 
   it("poll fora do contrato vira aviso honesto com nova tentativa", async () => {
