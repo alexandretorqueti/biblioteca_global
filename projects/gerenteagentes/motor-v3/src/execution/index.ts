@@ -11,3 +11,4 @@ export { TaskExecutionReconciler, type ReconciliationResult } from './TaskExecut
 export { SubtaskTerminalFailureBlocker } from './SubtaskTerminalFailureBlocker.js'
 export { OrphanCapacityQueueReconciler, type OrphanCleanupSummary } from './OrphanCapacityQueueReconciler.js'
 export { OrphanWorkWakeReconciler, type OrphanWorkWakeReconcilerConfig, type OrphanWorkWakeSummary } from './OrphanWorkWakeReconciler.js'
+export { registerAgentSession, closeSupersededAgentSessions, buildSupersededCloseReason, SUPERSEDED_BY_PREFIX, CLOSE_REASON_MAX_CHARS, type AgentSessionPurpose, type AgentSessionDb, type RegisterAgentSessionInput } from './AgentSessionRegistry.js'
