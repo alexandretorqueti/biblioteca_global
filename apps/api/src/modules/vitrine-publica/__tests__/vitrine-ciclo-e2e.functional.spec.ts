@@ -405,6 +405,20 @@ describe.skipIf(!hasMysql)(
           files: files.map((file) => ({ name: file.name, missing: false })),
         }
       },
+      // GET .../files (tarefa 1268/S6): espelho do último estado escrito —
+      // nenhuma exclusão existe no stub (a interface não expõe delete).
+      async lerArquivosContexto(agentId) {
+        const ultima = [...consoleState.escritas].reverse().find((e) => e.agentId === agentId)
+        return {
+          agentId,
+          workspace: consoleState.agents.find((a) => a.id === agentId)?.workspace ?? "",
+          files: (ultima?.files ?? []).map((file) => ({
+            name: file.name,
+            missing: false,
+            content: file.content,
+          })),
+        }
+      },
     }
 
     // Bridge do Forjador forjada (única costura fake do caminho de

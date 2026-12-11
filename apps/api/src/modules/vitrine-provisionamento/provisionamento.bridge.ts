@@ -48,6 +48,16 @@ export class HttpOpenClawConsoleTransporte implements OpenClawConsoleTransporte 
     return await this.request(`/api/agents/${encodeURIComponent(agentId)}/files`, { method: "PUT", body: { files } })
   }
 
+  /**
+   * GET /api/agents/:agentId/files (tarefa 1268/S6 — R5): leitura do estado
+   * real dos arquivos de contexto para suspensão/reativação idempotentes.
+   * Somente leitura — nenhuma exclusão de agente ou arquivo passa por aqui
+   * (a interface não expõe delete e esta implementação jamais emite DELETE).
+   */
+  async lerArquivosContexto(agentId: string): Promise<unknown> {
+    return await this.request(`/api/agents/${encodeURIComponent(agentId)}/files`, { method: "GET" })
+  }
+
   private async request(caminho: string, init: { method: string; body?: unknown }): Promise<unknown> {
     // Lido por chamada (não no construtor): trocar config troca o destino
     // sem tocar em código nem reinventar wiring.

@@ -27,9 +27,10 @@
  * PSP, nunca toca `pedidos.status` (provisionamento intacto), nunca reativa
  * assinatura 'cancelada' e não re-regride o selo do webhook — o caminho de
  * lançamento é o MESMO do webhook de renovação (S4), mudando só a origem.
- * A inadimplência/suspensão (R5) pertence ao ciclo do worker de
- * provisionamento/outros subtarefas — nada aqui suspende ou reativa
- * atendente.
+ * A inadimplência/suspensão (R5) NÃO é decidida aqui — pertence à máquina de
+ * estado `VitrineAssinaturasInadimplenciaService` (S6), que este ciclo apenas
+ * ACORRENTA no fim da varredura (@Optional; trava própria; falha de um não
+ * derruba o outro). Nada aqui suspende ou reativa atendente.
  */
 import {
   Inject,
@@ -55,6 +56,7 @@ import type { BillingAlertSender } from "../billing/billing-reconciler"
 import type { ProjetoDb } from "../crud/project-db.factory"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VitrinePedidosService } from "./vitrine-pedidos.service"
+import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
 
 export interface VitrineAssinaturasReconcilerOptions {
   intervalMs?: number
@@ -107,6 +109,12 @@ export class VitrineAssinaturasReconciler implements OnModuleInit, OnModuleDestr
     @Optional() @Inject("BILLING_ALERT_SENDER")
     private readonly alertas?: BillingAlertSender,
     @Optional() optionsInput: VitrineAssinaturasReconcilerOptions = {},
+    // Encadeamento S6 (R5): o ciclo de inadimplência roda no fim de cada
+    // reconciliação (@Optional + parâmetro por último para não deslocar as
+    // construções posicionais dos specs; a máquina tem trava/idempotência
+    // próprias — a chamada aqui é só um segundo gatilho do mesmo job).
+    @Optional() @Inject(VitrineAssinaturasInadimplenciaService)
+    private readonly inadimplencia?: VitrineAssinaturasInadimplenciaService,
   ) {
     this.options = {
       intervalMs: optionsInput.intervalMs ?? env.vitrineAssinaturasReconcileIntervaloMs,
@@ -144,6 +152,15 @@ export class VitrineAssinaturasReconciler implements OnModuleInit, OnModuleDestr
             `falha reconciliando assinatura do pedido ${String(linha.id)}: ${resumoDoErro(erro)}`,
           )
         }
+      }
+      // R5/S6: após o resgate/caducidade, varre a inadimplência no mesmo
+      // tick. `avaliarCiclo` nunca lança (trava própria + catches internos);
+      // o guarda-chuva abaixo é só para defeito de estruturação futura — a
+      // reconciliação já concluída não é desfeita por falha alheia.
+      try {
+        await this.inadimplencia?.avaliarCiclo()
+      } catch (erro) {
+        this.logger.warn(`ciclo de inadimplência encadeado falhou: ${resumoDoErro(erro)}`)
       }
     } catch (erro) {
       this.logger.error(`falha no ciclo de reconciliação de assinaturas: ${resumoDoErro(erro)}`)

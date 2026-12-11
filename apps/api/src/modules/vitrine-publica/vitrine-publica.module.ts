@@ -35,6 +35,16 @@
  * BillingModule importado acima — nenhuma rota nova e nenhuma mudança no
  * billing do motor.
  *
+ * Registra o VitrineAssinaturasInadimplenciaService (tarefa 1268/S6 — R5):
+ * máquina de estado da inadimplência — ciclo periódico próprio (mesmo padrão
+ * OnModuleInit/OnModuleDestroy + setInterval unref do reconciler) que
+ * suspende/reativa o atendente no OpenClaw Console e é encadeado no fim da
+ * reconciliação S5 (injeção @Optional; trava/idempotência próprias — falha de
+ * um não derruba o outro). Injeta VitrineProvisionamentoService (exportado
+ * pelo VitrineProvisionamentoModule acima) para ler/escrever os arquivos de
+ * contexto; suspensão JAMAIS exclui agente (R5). Cancelamento (R6) e tela
+ * admin (R7) são de outras subtarefas — nenhuma rota nova aqui.
+ *
  * Registro: PRIMEIRO import do AppModule — rotas estáticas sob `vitrine/`
  * precisam ser descobertas antes de `:slug/:resource` do CrudModule
  * (lição verificada na subtarefa 1 da posição 2/11; manter).
@@ -44,6 +54,7 @@ import { BillingModule } from "../billing/billing.module"
 import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrineAssinaturasReconciler } from "./vitrine-assinaturas-reconciler"
+import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
 import { VitrinePedidosEmailModule } from "./vitrine-pedidos-email.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
 import { VitrinePublicaService } from "./vitrine-publica.service"
@@ -52,7 +63,7 @@ import { VitrinePedidosService } from "./vitrine-pedidos.service"
 @Module({
   imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
   controllers: [VitrinePublicaController],
-  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler],
+  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService],
   exports: [VitrinePublicaService, VitrinePedidosService],
 })
 export class VitrinePublicaModule {}

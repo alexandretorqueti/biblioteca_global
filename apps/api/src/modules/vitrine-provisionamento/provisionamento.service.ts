@@ -34,11 +34,13 @@ import { Inject, Injectable, Logger } from "@nestjs/common"
 import { EnvService } from "../../config/env.service"
 import {
   agentesListagemRespostaSchema,
+  arquivosContextoLeituraRespostaSchema,
   arquivosContextoRequestSchema,
   arquivosContextoRespostaSchema,
   criarAgenteRequestSchema,
   criarAgenteRespostaSchema,
   type ArquivosContexto,
+  type ArquivosContextoLeituraResposta,
   type ArquivosContextoResposta,
 } from "./provisionamento.contratos"
 import {
@@ -273,6 +275,35 @@ export class VitrineProvisionamentoService {
       ...(origem?.mensagemConsole !== undefined ? { mensagemConsole: origem.mensagemConsole } : {}),
       causa,
     })
+  }
+
+  /**
+   * Lê os arquivos de contexto do agente COM conteúdo (GET .../files —
+   * tarefa 1268/S6 — R5). É a base da suspensão/reativação idempotentes do
+   * ciclo de assinaturas: consulta-se o estado real no console antes de
+   * qualquer escrita, e o restore nunca depende de memória de processo.
+   * Somente leitura — nenhuma exclusão de agente ou arquivo existe aqui.
+   */
+  async lerArquivosContexto(agentId: string): Promise<ArquivosContextoLeituraResposta> {
+    if (!agentId.trim()) {
+      throw new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "contrato",
+        mensagem: "agentId ausente na leitura de arquivos de contexto",
+      })
+    }
+    const resposta = arquivosContextoLeituraRespostaSchema.safeParse(
+      await this.transporte.lerArquivosContexto(agentId),
+    )
+    if (!resposta.success) {
+      throw new OpenClawConsoleError({
+        classe: "permanente",
+        motivo: "contrato",
+        mensagem: "Resposta do OpenClaw Console fora do contrato (leitura de arquivos de contexto)",
+        causa: resposta.error,
+      })
+    }
+    return resposta.data
   }
 
   /** Workspace final = raiz do env (sem barra final) + subcaminho relativo validado. */

@@ -1630,6 +1630,7 @@ describe("VitrineProvisionamentoModule — wiring", () => {
         listarAgentes: async () => ({ agents: [] }),
         criarAgente: async () => ({ ok: true, agentId: "ag" }),
         escreverArquivosContexto: async () => ({ ok: true, agentId: "ag", files: [], workspace: "/x" }),
+        lerArquivosContexto: async () => ({ agentId: "ag", workspace: "/x", files: [] }),
       } satisfies OpenClawConsoleTransporte)
       // Guards da rota administrativa de alertas (auth global só no app real).
       .overrideProvider(AUTH_REPOSITORY)

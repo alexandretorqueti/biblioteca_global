@@ -82,6 +82,7 @@ import {
   VitrineProvisionamentoWorker,
 } from "../vitrine-provisionamento/provisionamento.worker"
 import { VitrinePedidosEmailService } from "./vitrine-pedidos-email.service"
+import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
 import {
   VITRINE_MAX_ARQUIVOS_POR_PEDIDO,
   validarBaseUrlCheckoutVitrine,
@@ -248,6 +249,15 @@ export class VitrinePedidosService {
     @Optional()
     @Inject(PROVISIONAMENTO_ALERTAS)
     private readonly alertas?: BillingAlertSender,
+    // Máquina de estado da inadimplência (tarefa 1268/S6 — R5) — @Optional
+    // mantém válidas as construções posicionais em 3..7 args dos specs
+    // anteriores; em runtime o provider vem do próprio VitrinePublicaModule.
+    // Uso aqui: reativação automática do atendente quando um lançamento
+    // aprovado regulariza a assinatura (fire-and-forget — falha de console
+    // Jamais atrapalha o lançamento; o ciclo S6 é o retry).
+    @Optional()
+    @Inject(VitrineAssinaturasInadimplenciaService)
+    private readonly inadimplencia?: VitrineAssinaturasInadimplenciaService,
   ) {}
 
   // ==========================================================================
@@ -505,8 +515,12 @@ export class VitrinePedidosService {
           telefone: pedidos.telefone,
           informacoesNegocio: pedidos.informacoesNegocio,
           planoNome: planosTable.nome,
+          planoProdutoSlug: planosTable.planoProdutoSlug,
           ciclo: pedidos.ciclo,
           status: pedidos.status,
+          statusAssinatura: pedidos.statusAssinatura,
+          proximaCobranca: pedidos.proximaCobranca,
+          inadimplenteDesde: pedidos.inadimplenteDesde,
           criadoEm: pedidos.criadoEm,
         })
         .from(pedidos)
@@ -530,6 +544,24 @@ export class VitrinePedidosService {
 
     // Barreira final: nada interno (id, caminhoArmazenamento, textoExtraido,
     // pagamentoId, linkAgente, scriptEmbed) sobrevive ao contrato strict.
+    // Bloco "minha assinatura" (tarefa 1268/S6 — R5/R8, ADITIVO): pedido
+    // legado/avulso (status_assinatura NULL) responde sem nenhum campo novo
+    // — exatamente como antes. O valor do ciclo vem de core.planos_produto
+    // (pricing-ssot, mesma fonte do checkout), nunca da tabela do projeto.
+    const assinatura: Record<string, unknown> = {}
+    if (linha.statusAssinatura) {
+      assinatura.statusAssinatura = linha.statusAssinatura
+      const proxima = this.parseDataAssinatura(linha.proximaCobranca)
+      if (proxima) assinatura.proximaCobranca = proxima.toISOString()
+      const valorCiclo = await this.valorRecorrenteDoPlano(
+        typeof linha.planoProdutoSlug === "string" ? linha.planoProdutoSlug : "",
+        linha.ciclo as "mensal" | "anual",
+      )
+      if (valorCiclo !== null) assinatura.valorCicloCentavos = valorCiclo
+      if (linha.statusAssinatura === "inadimplente") {
+        assinatura.avisoInadimplencia = this.avisoInadimplencia(linha.inadimplenteDesde)
+      }
+    }
     return vitrinePedidoAcompanhamentoSchema.parse({
       nomeNegocio: linha.nomeNegocio,
       nomeContato: linha.nomeContato,
@@ -545,7 +577,32 @@ export class VitrinePedidosService {
         tipoConteudo: doc.tipoConteudo,
         tamanhoBytes: doc.tamanhoBytes == null ? null : Number(doc.tamanhoBytes),
       })),
+      ...assinatura,
     })
+  }
+
+  /** Data de coluna timestamp (Date real ou string ISO em fixtures). */
+  private parseDataAssinatura(valor: unknown): Date | null {
+    if (valor == null) return null
+    const data = valor instanceof Date ? valor : new Date(String(valor))
+    return Number.isNaN(data.getTime()) ? null : data
+  }
+
+  /**
+   * Aviso exibido enquanto a assinatura está inadimplente (R5): suspensão do
+   * atendimento SEM exclusão, regularização reativa automaticamente. Texto
+   * claro para o cliente, limitado pelo contrato shared (600).
+   */
+  private avisoInadimplencia(desde: unknown): string {
+    const data = this.parseDataAssinatura(desde)
+    const desdeTexto = data
+      ? ` desde ${new Intl.DateTimeFormat("pt-BR", { dateStyle: "short" }).format(data)}`
+      : ""
+    return (
+      `Sua assinatura está inadimplente${desdeTexto}. O atendimento do seu agente está ` +
+      "suspenso (nenhum dado foi excluído) até a regularização do pagamento. " +
+      "Assim que o pagamento for aprovado, a reativação é automática."
+    )
   }
 
   // ==========================================================================
@@ -1255,6 +1312,14 @@ export class VitrinePedidosService {
     this.logger.log(
       `Pedido ${pedidoId}: ciclo ${instalamento} da assinatura lançado via ${origem} (payment ${paymentId}, ${String(valorCentavos)} centavos)`,
     )
+    // Reativação automática (tarefa 1268/S6 — R5): o lançamento aprovado que
+    // acabou de limpar a inadimplência ('inadimplente' → 'ativa' logo acima)
+    // devolve o atendente ao ar. Fire-and-forget: o estado de cobrança já
+    // está garantido no DB; se o console falhar, o ciclo S6 re-tenta e o
+    // GET idempotente evita escrita duplicada. 'cancelada' nunca reativa.
+    if (!cancelada && linha.statusAssinatura === "inadimplente") {
+      void this.inadimplencia?.reativarAposRegularizacao(pedidoId)
+    }
     return "lancado"
   }
 

@@ -44,6 +44,20 @@ export const vitrinePedidoStatusSchema = z.enum([
 ])
 export type VitrinePedidoStatus = z.infer<typeof vitrinePedidoStatusSchema>
 
+/**
+ * Estado da assinatura recorrente — espelha o enum `status_assinatura` de
+ * pedidos (schema.ts, tarefa 1268/S1). Exposição read-only na página de
+ * acompanhamento (tarefa 1268/S6 — R5): pedidos legados/avulsos nunca
+ * ganham campo (a coluna é NULL e os campos opcionais ficam AUSENTES).
+ */
+export const vitrineAssinaturaStatusSchema = z.enum([
+  "ativa",
+  "inadimplente",
+  "cancelada",
+  "expirada",
+])
+export type VitrineAssinaturaStatus = z.infer<typeof vitrineAssinaturaStatusSchema>
+
 /** Tipo de conteúdo de documento — espelha o enum `tipo_conteudo` (schema.ts). */
 export const vitrineDocumentoTipoConteudoSchema = z.enum([
   "pdf",
@@ -173,6 +187,16 @@ export type VitrinePedidoDocumento = z.infer<
  * não seja 'entregue' — o cliente só recebe as entregas finais quando o
  * agente existe em produção (REQ-F-017/REQ-F-020). Maxlengths espelham
  * `schema.ts` (link_agente varchar 300).
+ *
+ * Campos da assinatura (tarefa 1268/S6 — R5/R8, ampliação ADITIVA):
+ * `statusAssinatura`, `proximaCobranca`, `valorCicloCentavos` (recorrência
+ * do ciclo lida de core.planos_produto — pricing-ssot; nunca da tabela do
+ * projeto) e `avisoInadimplencia` (texto claro exibido enquanto a assinatura
+ * está inadimplente — atendimento suspenso, NUNCA excluído). Todos
+ * OPCIONAIS: pedido legado/avulso (status_assinatura NULL) responde sem
+ * nenhum deles, exatamente como antes. O refine trava consistência: nada de
+ * assinatura aparece sem `statusAssinatura`, e o aviso só existe com
+ * status 'inadimplente'.
  */
 export const vitrinePedidoAcompanhamentoSchema = z
   .object({
@@ -193,6 +217,18 @@ export const vitrinePedidoAcompanhamentoSchema = z
       .max(300, "linkAgente excede o limite")
       .optional(),
     scriptEmbed: z.string().min(1, "scriptEmbed vazio").optional(),
+    statusAssinatura: vitrineAssinaturaStatusSchema.optional(),
+    proximaCobranca: z
+      .string()
+      .min(1, "proximaCobranca vazia")
+      .refine((v) => !Number.isNaN(Date.parse(v)), "proximaCobranca deve ser data ISO")
+      .optional(),
+    valorCicloCentavos: z.number().int().nonnegative().optional(),
+    avisoInadimplencia: z
+      .string()
+      .min(1, "avisoInadimplencia vazio")
+      .max(600, "avisoInadimplencia excede o limite")
+      .optional(),
   })
   .strict()
   .superRefine((valor, ctx) => {
@@ -203,6 +239,25 @@ export const vitrinePedidoAcompanhamentoSchema = z
       ctx.addIssue({
         code: "custom",
         message: "linkAgente/scriptEmbed só acompanham pedidos com status 'entregue'",
+      })
+    }
+    // Consistência da assinatura (S6): os demais campos de cobrança nunca
+    // aparecem sozinhos — sem `statusAssinatura` (legado/avulso), nenhum
+    // outro campo de assinatura pode vir no response.
+    const temExtras =
+      valor.proximaCobranca !== undefined ||
+      valor.valorCicloCentavos !== undefined ||
+      valor.avisoInadimplencia !== undefined
+    if (temExtras && valor.statusAssinatura === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message: "campos de assinatura exigem statusAssinatura (pedido legado/avulso não os tem)",
+      })
+    }
+    if (valor.avisoInadimplencia !== undefined && valor.statusAssinatura !== "inadimplente") {
+      ctx.addIssue({
+        code: "custom",
+        message: "avisoInadimplencia só acompanha assinatura com status 'inadimplente'",
       })
     }
   })
