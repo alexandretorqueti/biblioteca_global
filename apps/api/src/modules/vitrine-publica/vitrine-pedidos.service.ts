@@ -53,6 +53,9 @@ import {
   vitrineAssinaturaCancelarRespostaSchema,
   vitrineCheckoutRespostaSchema,
   vitrineCheckoutCupomPagoRespostaSchema,
+  vitrineCupomCodigoSchema,
+  vitrineCupomPlanoPrecosSchema,
+  vitrineCupomSnapshotRegrasSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePedidoDadosSchema,
@@ -68,6 +71,8 @@ import {
 } from "@biblioteca-global/shared"
 import {
   alertasFalhas,
+  cupons as cuponsTabela,
+  cuponsUsos,
   documentos,
   pagamentosPedido,
   pedidos,
@@ -652,6 +657,11 @@ export class VitrinePedidosService {
           proximaCobranca: pedidos.proximaCobranca,
           inadimplenteDesde: pedidos.inadimplenteDesde,
           criadoEm: pedidos.criadoEm,
+          // Cupom (tarefa 1269/S6 — ADITIVO): vínculo do uso e plano de
+          // preços persistido pelo checkout. NULL em pedidos legados/sem
+          // cupom — o bloco de resposta nem nasce (corpo byte-idêntico).
+          cupomId: pedidos.cupomId,
+          planoPrecosMeses: pedidos.planoPrecosMeses,
         })
         .from(pedidos)
         .innerJoin(planosTable, eq(planosTable.id, pedidos.planoId))
@@ -737,7 +747,72 @@ export class VitrinePedidosService {
         tamanhoBytes: doc.tamanhoBytes == null ? null : Number(doc.tamanhoBytes),
       })),
       ...assinatura,
+      // Cupom (tarefa 1269/S6 — ADITIVO): presente SOMENTE quando o pedido
+      // tem uso registrado (`cupons_usos.pedido_id` UNIQUE). O código vem
+      // do snapshot CONGELADO no uso (edição posterior do cupom jamais
+      // reescreve o histórico); `aplicado` é sempre true aqui — o outcome
+      // de recusa na criação (motivo ≠ valido) NÃO reserva uso, então não
+      // há linha e o pedido responde sem o campo (byte-idêntico ao legado).
+      // `planoPrecos` é o plano mês a mês gravado pelo checkout — ausente
+      // enquanto ele não gravou (cupom aplicado na criação, checkout ainda
+      // não executado). Snapshot ilegível (anomalia) omite o bloco inteiro:
+      // acompanhamento nunca quebra por dado de cupom corrompido.
+      ...(await this.blocoCupomAcompanhamento(Number(linha.id))),
     })
+  }
+
+  /**
+   * Bloco `cupom` do acompanhamento (tarefa 1269/S6): NULL quando o pedido
+   * não tem uso, o snapshot é ilegível ou o código não normaliza — o spread
+   * na resposta omite a chave e o corpo permanece idêntico ao legado.
+   */
+  private async blocoCupomAcompanhamento(
+    pedidoId: number,
+  ): Promise<Record<string, unknown>> {
+    try {
+      const db = await this.vitrine.obterDbProjeto()
+      const [uso] = (await db
+        .select({
+          snapshotRegras: cuponsUsos.snapshotRegras,
+          codigo: cuponsTabela.codigo,
+        })
+        .from(cuponsUsos)
+        .innerJoin(cuponsTabela, eq(cuponsTabela.id, cuponsUsos.cupomId))
+        .where(eq(cuponsUsos.pedidoId, pedidoId))
+        .limit(1)) as Array<{
+        snapshotRegras: unknown
+        codigo: unknown
+      }>
+      if (!uso) return {}
+      const snapshot = vitrineCupomSnapshotRegrasSchema.safeParse(uso.snapshotRegras)
+      if (!snapshot.success) return {}
+      const codigo = vitrineCupomCodigoSchema.safeParse(uso.codigo)
+      if (!codigo.success) return {}
+      // Plano de preços persistido pelo checkout (C4) — opcional: ausente
+      // até o checkout gravar (cupom aplicado na criação, cobrança pendente).
+      const linha = (await db
+        .select({ planoPrecosMeses: pedidos.planoPrecosMeses })
+        .from(pedidos)
+        .where(eq(pedidos.id, pedidoId))
+        .limit(1)) as Array<{ planoPrecosMeses: unknown }>
+      const planoBruto = linha.at(0)?.planoPrecosMeses
+      const plano =
+        planoBruto == null
+          ? undefined
+          : vitrineCupomPlanoPrecosSchema.safeParse(planoBruto)
+      const bloco: Record<string, unknown> = {
+        codigo: codigo.data,
+        aplicado: true,
+        motivo: "valido" as const,
+        mensagem: VITRINE_CUPOM_MENSAGEM_VALIDO,
+      }
+      if (plano?.success) bloco.planoPrecos = plano.data
+      return { cupom: bloco }
+    } catch {
+      // Falha de leitura NUNCA derruba o acompanhamento (estado honesto do
+      // pedido sem o bloco de cupom — mesma régua dos campos assinaturas).
+      return {}
+    }
   }
 
   /** Data de coluna timestamp (Date real ou string ISO em fixtures). */

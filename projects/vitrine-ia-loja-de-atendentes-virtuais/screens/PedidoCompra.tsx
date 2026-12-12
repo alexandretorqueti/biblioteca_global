@@ -69,6 +69,8 @@ import {
   VITRINE_TEXTO_LIVRE_MAX_CHARS,
   vitrineIsaMensagemSchema,
   vitrinePedidoDadosSchema,
+  type VitrineCupomMotivoValidacao,
+  type VitrineCupomValidacaoResposta,
   type VitrineIsaCampos,
   type VitrinePedidoCiclo,
   type VitrinePedidoCriacaoResposta,
@@ -158,6 +160,42 @@ export type CampoPreenchivelIsa = keyof VitrineIsaCampos
 
 /** Aviso discreto exibido no helperText de campo preenchido pela ISA. */
 export const DICA_ISA_CAMPO = "Preenchido pela atendente — revise e edite à vontade"
+
+/**
+ * Rótulos por motivo de recusa do cupom (tarefa 1269/S2 — C3). A mensagem
+ * canônica vem SEMPRE do servidor (`mensagem` do contrato); estes rótulos
+ * apenas categorizam o Alert por severidade — o motivo enumerado nunca é
+ * texto livre.
+ */
+export const ROTULO_MOTIVO_CUPOM: Record<VitrineCupomMotivoValidacao, string> = {
+  valido: "Cupom aplicado",
+  invalido: "Cupom inválido",
+  inativo: "Cupom inativo",
+  expirado: "Cupom expirado",
+  esgotado: "Cupom esgotado",
+  auto_cupom: "Cupom do próprio comprador",
+}
+
+/** Severidade do Alert por motivo (valido=success; demais=warning). */
+export const SEVERIDADE_MOTIVO_CUPOM: Record<
+  VitrineCupomMotivoValidacao,
+  "success" | "warning"
+> = {
+  valido: "success",
+  invalido: "warning",
+  inativo: "warning",
+  expirado: "warning",
+  esgotado: "warning",
+  auto_cupom: "warning",
+}
+
+/** Formata centavos como BRL pt-BR (29700 → "R$ 297,00"). */
+export function formatarCentavosCupom(centavos: number): string {
+  return (centavos / 100).toLocaleString("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  })
+}
 
 export interface PonteIsaFormularioResultado {
   /** Campos ainda com valor vindo da ISA (feedback visual "editável"). */
@@ -312,6 +350,19 @@ export default function PedidoCompra(): ReactNode {
   const [enviando, setEnviando] = useState(false)
   const [confirmacao, setConfirmacao] = useState<VitrinePedidoCriacaoResposta | null>(null)
   const [avisoCheckout, setAvisoCheckout] = useState<string | null>(null)
+  /** Feedback de venda paga por cupom (parcela zero — PSP pulado). */
+  const [vendaPagaPorCupom, setVendaPagaPorCupom] = useState<string | null>(null)
+
+  // ── Cupom de desconto (tarefa 1269/S6 — C3) ──────────────────────────
+  // Campo OPCIONAL: validação via POST /vitrine/cupons/validar (blur/botão
+  // aplicar) com preview do total; motivos claros NUNCA bloqueiam a compra
+  // sem cupom. O código viaja no `dados` do multipart na criação do pedido.
+  const [cupom, setCupom] = useState("")
+  const [validandoCupom, setValidandoCupom] = useState(false)
+  const [resultadoCupom, setResultadoCupom] = useState<VitrineCupomValidacaoResposta | null>(null)
+  const [erroCupom, setErroCupom] = useState<string | null>(null)
+  /** Código já validado contra o servidor — o que de fato vai no pedido. */
+  const [cupomAplicado, setCupomAplicado] = useState<string | null>(null)
 
   // ── Ponte ISA→formulário (fase 2 — subtarefa 2; REQ-F-003/012/013) ──────
   const formularioRef = useRef<HTMLFormElement | null>(null)
@@ -386,6 +437,45 @@ export default function PedidoCompra(): ReactNode {
     setArquivos((lista) => lista.filter((_, i) => i !== indice))
   }
 
+  // ── Cupom (tarefa 1269/S6 — C3): validação + preview ────────────────────
+  /**
+   * Valida o código digitado no MESMO endpoint público do checkout
+   * (`POST /vitrine/cupons/validar` via `validarCupom` do api-client). O
+   * contexto (e-mail + plano + ciclo) habilita o preview anti-abuso e o
+   * total com desconto; sem plano selecionado a validação roda só pelo
+   * código. ERRO de transporte NUNCA bloqueia a compra: vira mensagem
+   * discreta e o formulário segue sem cupom.
+   */
+  const aplicarCupom = useCallback(async (): Promise<void> => {
+    if (!cliente) return
+    const codigo = cupom.trim()
+    setErroCupom(null)
+    setResultadoCupom(null)
+    setCupomAplicado(null)
+    if (codigo === "") return
+    setValidandoCupom(true)
+    try {
+      const resposta = await cliente.validarCupom({
+        codigo,
+        ...(email.trim() !== "" ? { email: email.trim() } : {}),
+        ...(plano !== "" ? { plano } : {}),
+        ...(plano !== "" ? { ciclo } : {}),
+      })
+      setResultadoCupom(resposta)
+      if (resposta.valido) setCupomAplicado(codigo)
+    } catch (erro) {
+      if (erro instanceof ApiClientError && erro.status >= 500) {
+        setErroCupom(
+          "Não foi possível validar o cupom agora. Você pode enviar o pedido sem cupom — o desconto não será aplicado.",
+        )
+      } else {
+        setErroCupom(erro instanceof ApiClientError ? erro.message : "Falha inesperada ao validar o cupom.")
+      }
+    } finally {
+      setValidandoCupom(false)
+    }
+  }, [cliente, cupom, email, plano, ciclo])
+
   const aoEnviar = async (evento: FormEvent) => {
     evento.preventDefault()
     setErroGlobal(null)
@@ -397,6 +487,9 @@ export default function PedidoCompra(): ReactNode {
     // Validação de cliente com o MESMO contrato do backend (strict): campos
     // obrigatórios, e-mail, telefone (isValidBrPhone), maxLengths, ciclo,
     // consentimento literal. A autoridade continua sendo o servidor.
+    // Cupom (tarefa 1269/S6): SOMENTE o código já validado contra o servidor
+    // (`cupomAplicado`) entra no payload — código digitado mas nunca aplicado
+    // viaja vazio (a compra segue sem desconto; jamais bloqueada por ele).
     const tentativa: Record<string, unknown> = {
       nomeNegocio,
       nomeContato,
@@ -407,6 +500,7 @@ export default function PedidoCompra(): ReactNode {
       ciclo,
       informacoesNegocio: informacoesNegocio.trim() === "" ? undefined : informacoesNegocio,
       consentimentoLgpd: consentido,
+      ...(cupomAplicado !== null ? { cupom: cupomAplicado } : {}),
     }
     const resultado = vitrinePedidoDadosSchema.safeParse(tentativa)
     if (!resultado.success) {
@@ -436,8 +530,19 @@ export default function PedidoCompra(): ReactNode {
       // com token + link para acompanhamento onde o pagamento pode ser retomado.
       try {
         const checkout = await cliente.criarCheckout(resposta.tokenAcompanhamento)
-        window.location.assign(checkout.checkoutUrl)
-        return
+        // Parcela zero paga por cupom (tarefa 1269/S2): SEM checkoutUrl —
+        // a venda já está paga (PSP pulado). Nada para redirecionar:
+        // confirmação com feedback claro de venda paga por cupom.
+        if (checkout.status === "pago" && checkout.origemPagamento === "cupom") {
+          setVendaPagaPorCupom(checkout.mensagem)
+          setConfirmacao(resposta)
+          setAvisoCheckout(null)
+          return
+        }
+        if (checkout.status === "aguardando_pagamento") {
+          window.location.assign(checkout.checkoutUrl)
+          return
+        }
       } catch (checkoutErro) {
         let aviso: string | null = null
         if (
@@ -486,6 +591,12 @@ export default function PedidoCompra(): ReactNode {
             <Alert severity="success" data-testid="confirmacao-mensagem">
               {confirmacao.mensagem}
             </Alert>
+            {vendaPagaPorCupom !== null && (
+              <Alert severity="success" data-testid="venda-paga-por-cupom">
+                {vendaPagaPorCupom} O desconto do cupom cobriu a parcela deste pedido — não há
+                cobrança pendente no provedor de pagamento.
+              </Alert>
+            )}
             <Typography variant="body2" color="text.secondary">
               Guarde o código de acompanhamento abaixo. Ele é a única forma de consultar o
               seu pedido:
@@ -682,6 +793,93 @@ export default function PedidoCompra(): ReactNode {
             preenchidosPorIsa.has("ciclo") && <FormHelperText>{DICA_ISA_CAMPO}</FormHelperText>
           )}
         </FormControl>
+
+        {/* ── Cupom de desconto (tarefa 1269/S6 — C3) ──────────────────────
+           Campo OPCIONAL: código validado via POST /vitrine/cupons/validar
+           (blur ou botão «Aplicar») com preview do total; motivos claros
+           NUNCA bloqueiam a compra sem cupom. O código só entra no pedido
+           quando o servidor o marcou como válido (cupomAplicado). */}
+        <Stack direction="row" spacing={1} alignItems="flex-start">
+          <TextField
+            label="Cupom (opcional)"
+            value={cupom}
+            onChange={(e) => {
+              setCupom(e.target.value.toUpperCase())
+              // Editar o código invalida qualquer validação anterior.
+              setResultadoCupom(null)
+              setCupomAplicado(null)
+              setErroCupom(null)
+            }}
+            onBlur={() => {
+              if (cupom.trim() !== "" && resultadoCupom === null) void aplicarCupom()
+            }}
+            disabled={enviando}
+            error={Boolean(erroCupom) || (resultadoCupom !== null && !resultadoCupom.valido)}
+            inputProps={{ maxLength: 80, "data-testid": "campo-cupom" }}
+            fullWidth
+            helperText={
+              erroCupom ??
+              (resultadoCupom === null
+                ? "Tem um código de desconto? Aplique antes de enviar — comprar sem cupom nunca é bloqueado."
+                : undefined)
+            }
+          />
+          <Button
+            variant="outlined"
+            onClick={() => void aplicarCupom()}
+            disabled={enviando || validandoCupom || cupom.trim() === ""}
+            sx={{ mt: 1, minWidth: 110 }}
+            data-testid="botao-aplicar-cupom"
+          >
+            {validandoCupom ? "Validando…" : "Aplicar"}
+          </Button>
+        </Stack>
+
+        {resultadoCupom !== null && (
+          <Alert
+            severity={SEVERIDADE_MOTIVO_CUPOM[resultadoCupom.motivo]}
+            data-testid="resultado-cupom"
+          >
+            <Typography variant="body2" fontWeight={700} data-testid="resultado-cupom-titulo">
+              {ROTULO_MOTIVO_CUPOM[resultadoCupom.motivo]}
+            </Typography>
+            <Typography variant="body2" data-testid="resultado-cupom-mensagem">
+              {resultadoCupom.mensagem}
+            </Typography>
+            {resultadoCupom.valido &&
+              resultadoCupom.totalComDescontoCentavos !== null &&
+              resultadoCupom.totalComDescontoCentavos !== undefined && (
+                <Typography variant="body2" data-testid="resultado-cupom-preview">
+                  Total com desconto:{" "}
+                  <strong>{formatarCentavosCupom(resultadoCupom.totalComDescontoCentavos)}</strong>
+                  {resultadoCupom.descontoTotalCentavos != null &&
+                  resultadoCupom.descontoTotalCentavos > 0 ? (
+                    <>
+                      {" "}
+                      (economia de{" "}
+                      {formatarCentavosCupom(resultadoCupom.descontoTotalCentavos)})
+                    </>
+                  ) : null}
+                  {resultadoCupom.totalComDescontoCentavos === 0
+                    ? " — parcela zero: a venda será confirmada como paga por cupom, sem cobrança no provedor."
+                    : ""}
+                </Typography>
+              )}
+            {resultadoCupom.valido &&
+              resultadoCupom.planoPrecos != null &&
+              resultadoCupom.planoPrecos.length > 1 && (
+                <Typography variant="caption" color="text.secondary" data-testid="resultado-cupom-plano">
+                  Desconto vigente por {resultadoCupom.duracaoMeses ?? "?"}mês(es); meses fora da
+                  vigência pagam o valor cheio.
+                </Typography>
+              )}
+          </Alert>
+        )}
+        {cupomAplicado !== null && resultadoCupom?.valido && (
+          <Typography variant="caption" color="text.success" data-testid="cupom-confirmado">
+            Cupom {cupomAplicado} será aplicado ao pedido.
+          </Typography>
+        )}
 
         <TextField
           label="Informações do negócio (opcional)"

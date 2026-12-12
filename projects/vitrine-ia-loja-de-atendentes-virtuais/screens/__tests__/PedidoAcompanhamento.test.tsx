@@ -1039,3 +1039,99 @@ describe("PedidoAcompanhamento — seção «Minha assinatura» (S9)", () => {
     expect(screen.getByTestId("chip-status-assinatura")).toHaveTextContent("Assinatura ativa")
   })
 })
+
+// ── Cupom de desconto (tarefa 1269/S6 — ADITIVO ao acompanhar) ─────────────
+describe("PedidoAcompanhamento — cupom no acompanhamento (S6 aditivo)", () => {
+  const PLANO_PRECOS = [
+    { mes: 1, valorOriginalCentavos: 29700, descontoPct: 50, valorCentavos: 14850 },
+    { mes: 2, valorOriginalCentavos: 29700, descontoPct: 50, valorCentavos: 14850 },
+    { mes: 3, valorOriginalCentavos: 29700, descontoPct: 0, valorCentavos: 29700 },
+  ]
+
+  it("pedido LEGADO sem cupom: nenhum bloco novo — corpo byte-idêntico ao anterior", async () => {
+    renderizar()
+    await screen.findByTestId("chip-status")
+    expect(screen.queryByTestId("bloco-cupom")).toBeNull()
+    // A única GET é a do contrato legacy (nenhum endpoint novo foi chamado).
+    expect(estado.chamadas.filter((c) => c.startsWith("GET"))).toHaveLength(1)
+  })
+
+  it("cupom aplicado exibe código, aviso de desconto e plano mês a mês (C4)", async () => {
+    estado.resposta = {
+      ...PEDIDO,
+      status: "pago",
+      cupom: {
+        codigo: "PARCEIRO50",
+        aplicado: true,
+        motivo: "valido",
+        mensagem: "Cupom PARCEIRO50 aplicado a este pedido.",
+        planoPrecos: PLANO_PRECOS,
+      },
+    }
+    renderizar()
+    const bloco = await screen.findByTestId("bloco-cupom")
+    expect(within(bloco).getByTestId("cupom-codigo")).toHaveTextContent("PARCEIRO50")
+    expect(within(bloco).getByTestId("cupom-aplicado")).toHaveTextContent(
+      "Desconto aplicado a este pedido.",
+    )
+    expect(within(bloco).queryByTestId("cupom-nao-aplicado")).toBeNull()
+    // Plano de preços efetivo registrado (mês a mês, com % e valor).
+    const plano = within(bloco).getByTestId("cupom-plano-precos")
+    expect(within(plano).getByTestId("cupom-plano-mes-1")).toHaveTextContent("R$ 148,50")
+    expect(within(plano).getByTestId("cupom-plano-mes-1")).toHaveTextContent("50% de desconto")
+    expect(within(plano).getByTestId("cupom-plano-mes-3")).toHaveTextContent("R$ 297,00")
+    expect(within(plano).getByTestId("cupom-plano-mes-3")).not.toHaveTextContent("de desconto")
+  })
+
+  it("cupom não aplicado mostra a mensagem canônica do servidor (ou o fallback)", async () => {
+    estado.resposta = {
+      ...PEDIDO,
+      cupom: { codigo: "SEMUSO", aplicado: false, motivo: "esgotado" },
+    }
+    renderizar()
+    const bloco = await screen.findByTestId("bloco-cupom")
+    expect(within(bloco).getByTestId("cupom-nao-aplicado")).toHaveTextContent(
+      "Cupom não aplicado a este pedido.",
+    )
+    expect(within(bloco).queryByTestId("cupom-aplicado")).toBeNull()
+    expect(within(bloco).queryByTestId("cupom-plano-precos")).toBeNull()
+  })
+
+  it("parcela zero paga por cupom: 'Retomar/Pagar' SEM redirect — recarrega a verdade do servidor", async () => {
+    estado.resposta = { ...PEDIDO, status: "criado" }
+    estado.respostaCheckout = {
+      status: "pago",
+      vendaPagaPorCupom: true,
+      origemPagamento: "cupom",
+      mensagem: "Pagamento confirmado pelo cupom.",
+    }
+    const assignSpy = vi.fn()
+    vi.stubGlobal("location", { ...window.location, assign: assignSpy })
+    try {
+      renderizar()
+      await userEvent.click(await screen.findByTestId("botao-pagar-agora"))
+      // Nenhum redirect ao PSP — o checkout foi pulado (venda já paga).
+      expect(assignSpy).not.toHaveBeenCalled()
+      expect(estado.checkoutsCriados).toEqual([TOKEN])
+      // A tela re-consulta o estado por token (verdade do servidor).
+      await waitFor(() =>
+        expect(
+          estado.chamadas.filter((c) => c === `GET /vitrine/pedidos/${TOKEN}`).length,
+        ).toBeGreaterThanOrEqual(2),
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("cupom fora do contrato (chave desconhecida) vira estado de erro, não dado inventado", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined)
+    estado.resposta = {
+      ...PEDIDO,
+      cupom: { codigo: "PARCEIRO50", aplicado: true, motivo: "valido", senha: "x" },
+    }
+    renderizar()
+    expect(await screen.findByTestId("acompanhamento-erro")).toBeInTheDocument()
+    expect(screen.queryByTestId("bloco-cupom")).toBeNull()
+  })
+})

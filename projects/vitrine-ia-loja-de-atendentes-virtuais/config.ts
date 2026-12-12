@@ -10,7 +10,7 @@
  * normalizarChaves (mesma regra de projects/gestao-de-tarefas-global/config.ts).
  *
  * Decisões (ESPEC-CRUD):
- * - Grupos: Vitrine (Planos, FAQ, Métricas, Segmentos, Textos) · Vendas
+ * - Grupos: Vitrine (Planos, FAQ, Métricas, Segmentos, Textos) · Vendas · Cupons
  *   (Pedidos com childRoutes Documentos/Agente) · Agentes (Agentes
  *   Provisionados com childRoute WhatsApp + Integrações como tela própria do
  *   grupo, conforme menus do ESPEC-CRUD).
@@ -528,6 +528,187 @@ const configBase: GeradorSistemaConfig = {
     },
 
     // ========================================================================
+    // CUPONS — gestão administrativa de cupons, resgates e usos (1269/S6).
+    // Leitura/gestão [admin, gerente, operador] (espelho das guards GET da
+    // st5); as AÇÕES de escrita (aprovar/recusar/marcar pago/estornar) são
+    // exclusivas de admin — a tela `vitrine-cupons-admin` espelha a guarda
+    // Roles('admin') do backend via useAuth (o roleFilter do menu NÃO é a
+    // única barreira). O cadastro usa o CRUD genérico com o hook do escopo
+    // (st5): código normalizado/UNIQUE server-side e contadores derivados
+    // readOnly (`usosCount`/saldos do ledger — nunca coluna materializada).
+    // ========================================================================
+    {
+      id: "cupons",
+      label: "Cupons",
+      items: [
+        {
+          id: "cupons_gestao",
+          label: "Cupons",
+          path: "cupons_gestao",
+          icon: "local_offer",
+          roleFilter: ["admin", "gerente", "operador"],
+          screen: {
+            kind: "cadastro",
+            resource: "cupons",
+            title: "Cupons de desconto",
+            description:
+              "CRUD de cupons (C7): descontos independentes de implantação e mensalidade, redistribuição ao dono e contadores derivados somente leitura",
+            fields: [
+              {
+                name: "codigo",
+                label: "Código",
+                type: "text",
+                required: true,
+                maxLength: 64,
+                helperText: "Único; apenas letras/números (maiúsculas automáticas), 4–64 caracteres",
+              },
+              {
+                name: "donoUsuarioId",
+                label: "Dono (ID do usuário)",
+                type: "number",
+                required: true,
+                helperText: "core.usuarios.id de quem recebe a redistribuição — identidade do dono nunca vem da UI autenticada",
+              },
+              {
+                name: "descontoSetupPct",
+                label: "Desconto implantação (%)",
+                type: "number",
+                required: true,
+                helperText: "Inteiro 0–100; ganho único por venda (100 = implantação zerada)",
+              },
+              {
+                name: "descontoMensalidadePct",
+                label: "Desconto mensalidade (%)",
+                type: "number",
+                required: true,
+                helperText: "Inteiro 0–100; aplicado durante duracaoMeses (mês fora paga cheio)",
+              },
+              {
+                name: "duracaoMeses",
+                label: "Duração do desconto mensal (meses)",
+                type: "number",
+                required: false,
+                defaultValue: 1,
+                helperText: "1–12 (padrão 1) — só a mensalidade tem duração",
+              },
+              {
+                name: "redistributionSetupTipo",
+                label: "Redistribuição da implantação (forma)",
+                type: "select",
+                required: true,
+                options: [
+                  { label: "Percentual do valor", value: "percentual" },
+                  { label: "Valor fixo (centavos)", value: "fixo" },
+                ],
+                helperText: "Ganho único do dono por venda; forma e valor formam par obrigatório",
+              },
+              {
+                name: "redistributionSetupValor",
+                label: "Redistribuição da implantação (valor)",
+                type: "number",
+                required: true,
+                helperText: "Percentual 0–100 quando forma=percentual; CENTAVOS ≥ 0 quando forma=fixo",
+              },
+              {
+                name: "redistributionMensalidadePct",
+                label: "Redistribuição da mensalidade (%)",
+                type: "number",
+                required: true,
+                helperText: "Inteiro 0–100 creditado ao dono por ciclo dentro de redistributionMeses",
+              },
+              {
+                name: "redistributionMeses",
+                label: "Meses de redistribuição",
+                type: "number",
+                required: false,
+                defaultValue: 1,
+                helperText: "≥ 1, sem teto (decisão do Alexandre)",
+              },
+              {
+                name: "chavePix",
+                label: "Chave PIX do dono",
+                type: "text",
+                required: false,
+                maxLength: 200,
+                fullWidth: true,
+                helperText: "Usada no resgate manual; formato validado pelo contrato",
+              },
+              {
+                name: "validade",
+                label: "Validade (ISO datetime)",
+                type: "text",
+                required: false,
+                helperText: "Ex.: 2026-12-31T23:59:00-03:00 · vazio = sem validade (o que acabar primeiro: validade ou usos)",
+              },
+              {
+                name: "maxUsos",
+                label: "Máximo de usos",
+                type: "number",
+                required: false,
+                helperText: "≥ 1; vazio = sem limite",
+              },
+              {
+                name: "status",
+                label: "Status",
+                type: "select",
+                required: false,
+                defaultValue: "ativo",
+                options: [
+                  { label: "Ativo", value: "ativo" },
+                  { label: "Inativo", value: "inativo" },
+                ],
+              },
+              {
+                name: "usosCount",
+                label: "Usos (derivado)",
+                type: "number",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "COUNT de cupons_usos — sempre derivado, nunca editável",
+              },
+              {
+                name: "saldoTotalCentavos",
+                label: "Saldo total (centavos, derivado)",
+                type: "number",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Somado do ledger de créditos — saldo nunca é coluna mutável",
+              },
+              {
+                name: "saldoDisponivelCentavos",
+                label: "Saldo disponível (centavos, derivado)",
+                type: "number",
+                required: false,
+                insertable: false,
+                editable: false,
+                helperText: "Desconta vesting pendente e resgates em fila",
+              },
+            ],
+            overrides: {
+              columnLabels: {
+                id: "ID",
+                donoUsuarioId: "Dono",
+                usosCount: "Usos",
+                saldoDisponivelCentavos: "Saldo disponível",
+              },
+              newLabel: "Novo cupom",
+            },
+          },
+        },
+        {
+          id: "cupons_resgates",
+          label: "Resgates e Usos",
+          path: "cupons_resgates",
+          icon: "inventory_2",
+          roleFilter: ["admin", "gerente", "operador"],
+          screen: { kind: "custom", componentId: "vitrine-cupons-admin" },
+        },
+      ],
+    },
+
+    // ========================================================================
     // AGENTES — provisionamento, integrações e canal WhatsApp
     // ========================================================================
     {
@@ -813,6 +994,14 @@ const configBase: GeradorSistemaConfig = {
           icon: "groups",
           roleFilter: ["visualizador"],
           screen: { kind: "custom", componentId: "vitrine-cliente-whatsapp" },
+        },
+        {
+          id: "cupons",
+          label: "Meus Cupons",
+          path: "cupons",
+          icon: "local_offer",
+          roleFilter: ["visualizador"],
+          screen: { kind: "custom", componentId: "vitrine-cliente-cupons" },
         },
       ],
     },

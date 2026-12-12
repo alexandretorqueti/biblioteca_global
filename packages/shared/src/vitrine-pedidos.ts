@@ -28,7 +28,11 @@
  */
 import { z } from "zod"
 import { isValidBrPhone } from "./canais-whatsapp"
-import { vitrineCupomMotivoValidacaoSchema } from "./vitrine-cupons"
+import {
+  vitrineCupomCodigoSchema,
+  vitrineCupomMotivoValidacaoSchema,
+  vitrineCupomPlanoPrecosSchema,
+} from "./vitrine-cupons"
 
 /** Ciclo de cobrança — espelha o enum `ciclo` de pedidos (schema.ts). */
 export const vitrinePedidoCicloSchema = z.enum(["mensal", "anual"])
@@ -291,6 +295,30 @@ export const vitrinePedidoAcompanhamentoSchema = z
       .max(600, "avisoInadimplencia excede o limite")
       .optional(),
     historicoCobrancas: z.array(vitrinePedidoCobrancaSchema).optional(),
+    /**
+     * Cupom de desconto do pedido (tarefa 1269 — subtarefa 6, ADITIVO):
+     * presente SOMENTE quando o pedido foi criado com um código.
+     * `aplicado=true` ⇒ desconto vigente registrado (uso congelado no
+     * pedido); `aplicado=false` ⇒ o pedido seguiu sem desconto e `motivo`
+     * explica por quê. `planoPrecos` (opcional) é o plano mês a mês
+     * persistido pelo checkout (`pedidos.plano_precos_meses`) — ausente em
+     * pedidos legados e enquanto o checkout não gravou o plano. Pedido sem
+     * cupom responde sem NENHUM campo novo — corpo byte-idêntico ao legado.
+     */
+    cupom: z
+      .object({
+        codigo: vitrineCupomCodigoSchema,
+        aplicado: z.boolean(),
+        motivo: vitrineCupomMotivoValidacaoSchema,
+        /**
+         * Texto claro do motivo (opcional — presente quando o backend o
+         * projeta; ausente em respostas legadas). Nunca bloqueia a tela.
+         */
+        mensagem: z.string().min(1).max(300).optional(),
+        planoPrecos: vitrineCupomPlanoPrecosSchema.optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
   .superRefine((valor, ctx) => {
@@ -364,6 +392,25 @@ export const vitrineCheckoutCupomPagoRespostaSchema = z
   .strict()
 export type VitrineCheckoutCupomPagoResposta = z.infer<
   typeof vitrineCheckoutCupomPagoRespostaSchema
+>
+
+/**
+ * Resposta do estorno administrativo da venda (tarefa 1269/S3/S5 —
+ * `POST /vitrine/admin/pedidos/:id/estorno`): créditos da venda marcados
+ * como cancelados (trilha preservada — a linha nunca é apagada). Idempotente:
+ * segunda chamada responde `cancelados: 0`. Resgate já PAGO não é revertido
+ * automaticamente (decisão registrada — devolução é manual).
+ */
+export const vitrineCupomEstornoRespostaSchema = z
+  .object({
+    ok: z.literal(true),
+    pedidoId: z.number().int().positive(),
+    cancelados: z.number().int().nonnegative(),
+    motivo: z.string().min(1).max(400),
+  })
+  .strict()
+export type VitrineCupomEstornoResposta = z.infer<
+  typeof vitrineCupomEstornoRespostaSchema
 >
 
 /**

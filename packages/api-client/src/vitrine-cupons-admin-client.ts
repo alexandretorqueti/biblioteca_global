@@ -22,6 +22,7 @@
  * readOnly) usa o cliente genérico de resources (`cupons`) — não mora aqui.
  */
 import {
+  vitrineCupomEstornoRespostaSchema,
   vitrineCupomResgateAprovacaoSchema,
   vitrineCupomResgateFilaSchema,
   vitrineCupomResgateItemSchema,
@@ -29,6 +30,7 @@ import {
   vitrineCupomResgateRecusaSchema,
   vitrineCupomResgateStatusSchema,
   vitrineCupomUsoListaSchema,
+  type VitrineCupomEstornoResposta,
   type VitrineCupomResgateFila,
   type VitrineCupomResgateItem,
   type VitrineCupomResgateStatus,
@@ -175,6 +177,27 @@ export class VitrineCuponsAdminClient {
       { auth: "access", query },
     )
     return validar(vitrineCupomUsoListaSchema, dados, "na lista de usos do cupom")
+  }
+
+  /**
+   * POST — estorno administrativo da venda (tarefa 1269/S3/S5):
+   * `POST /vitrine/admin/pedidos/:id/estorno` — cancela os créditos de
+   * cupom da venda (idempotente; resgate já pago não é revertido
+   * automaticamente). Rota `Roles('admin')` no backend — o front espelha
+   * a guarda; identidade nunca sai do cliente (operador = `sub` do token).
+   * Resposta validada por `vitrineCupomEstornoRespostaSchema`.
+   */
+  async estornarPedido(
+    pedidoId: number,
+    corpo: { motivo?: string } = {},
+  ): Promise<VitrineCupomEstornoResposta> {
+    exigirId(pedidoId, "pedidoId")
+    const dados = await this.http.request<unknown>(
+      "POST",
+      `/vitrine/admin/pedidos/${encodeURIComponent(String(pedidoId))}/estorno`,
+      { auth: "access", body: corpo },
+    )
+    return validar(vitrineCupomEstornoRespostaSchema, dados, "no estorno do pedido")
   }
 }
 

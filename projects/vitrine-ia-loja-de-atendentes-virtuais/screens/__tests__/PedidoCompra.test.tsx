@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest"
-import { fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter } from "react-router-dom"
 import { beforeEach, describe, expect, it, vi } from "vitest"
@@ -48,11 +48,13 @@ const estado = vi.hoisted(() => ({
   respostaPedido: null as unknown,
   erroPedido: null as { status: number; code: string; message: string } | null,
   checkoutsCriados: [] as string[],
-  respostaCheckout: {
-    checkoutUrl: "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
-    status: "aguardando_pagamento" as const,
-  },
+  respostaCheckout: null as unknown,
   erroCheckout: null as { status: number; code: string; message: string } | null,
+  // Cupom (tarefa 1269/S6 — C3): corpo recebido em /vitrine/cupons/validar e
+  // resposta devolvida ao cliente (contrato strict de validação).
+  validacoes: [] as Array<Record<string, unknown>>,
+  respostaValidacao: null as unknown,
+  erroValidacao: null as { status: number; code: string; message: string } | null,
 }))
 
 vi.mock("../../../../apps/web/src/hooks/useApi", () => {
@@ -92,6 +94,18 @@ vi.mock("../../../../apps/web/src/hooks/useApi", () => {
         )
       }
       return estado.respostaCheckout
+    }
+    if (method === "POST" && path === "/vitrine/cupons/validar") {
+      estado.validacoes.push((opts?.body ?? {}) as Record<string, unknown>)
+      if (estado.erroValidacao) {
+        const { ApiClientError } = await import("@biblioteca-global/api-client")
+        throw new ApiClientError(
+          estado.erroValidacao.status,
+          estado.erroValidacao.code,
+          estado.erroValidacao.message,
+        )
+      }
+      return estado.respostaValidacao
     }
     throw new Error(`rota não esperada: ${method} ${path}`)
   }
@@ -141,6 +155,9 @@ beforeEach(() => {
   }
   estado.erroPedido = null
   estado.erroCheckout = null
+  estado.validacoes.length = 0
+  estado.respostaValidacao = null
+  estado.erroValidacao = null
 })
 
 describe("PedidoCompra", () => {
@@ -370,6 +387,223 @@ describe("PedidoCompra", () => {
     renderizarFormulario()
     expect(await screen.findByText(/Não foi possível carregar os planos/)).toBeInTheDocument()
     expect(screen.getByTestId("botao-enviar")).toBeDisabled()
+  })
+})
+
+describe("cupom de desconto na compra (tarefa 1269/S6 — C3)", () => {
+  const VALIDO: Record<string, unknown> = {
+    valido: true,
+    motivo: "valido",
+    mensagem: "Cupom PARCEIRO50 aplicado a este pedido.",
+    descontoSetupPct: 50,
+    descontoMensalidadePct: 50,
+    duracaoMeses: 3,
+    totalOriginalCentavos: 59700,
+    totalComDescontoCentavos: 29850,
+    descontoTotalCentavos: 29850,
+  }
+  const ESGOTADO: Record<string, unknown> = {
+    valido: false,
+    motivo: "esgotado",
+    mensagem: "Este cupom atingiu o limite de usos.",
+    descontoSetupPct: null,
+    descontoMensalidadePct: null,
+    duracaoMeses: null,
+  }
+  const ZERO: Record<string, unknown> = {
+    valido: true,
+    motivo: "valido",
+    mensagem: "Cupom 100% — nada a pagar neste pedido.",
+    descontoSetupPct: 100,
+    descontoMensalidadePct: 100,
+    duracaoMeses: 1,
+    totalOriginalCentavos: 59700,
+    totalComDescontoCentavos: 0,
+    descontoTotalCentavos: 59700,
+  }
+
+  async function marcarConsentimentoEEnviar(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+    await user.click(screen.getByTestId("checkbox-lgpd"))
+    await user.click(screen.getByTestId("botao-enviar"))
+  }
+
+  it("campo é opcional: comprar sem tocar no cupom não valida nada e não envia a chave", async () => {
+    const user = userEvent.setup()
+    let url: string | null = null
+    vi.stubGlobal("location", { ...window.location, assign: (u: string) => { url = u } })
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+      expect(screen.getByTestId("campo-cupom")).toHaveValue("")
+      await preencherCamposObrigatorios(user)
+      await user.click(screen.getByTestId("checkbox-lgpd"))
+      await user.click(screen.getByTestId("botao-enviar"))
+      await waitFor(() => expect(estado.formularios).toHaveLength(1))
+      const dados = JSON.parse(String(estado.formularios[0].get("dados"))) as Record<string, unknown>
+      expect("cupom" in dados).toBe(false)
+      expect(estado.validacoes).toHaveLength(0)
+      expect(url).toBe(
+        "https://sandbox.mercadopago.com.br/checkout/v2/payment?pref_id=teste",
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("cupom válido aplica preview com total e o código segue no payload do pedido", async () => {
+    const user = userEvent.setup()
+    estado.respostaValidacao = VALIDO
+    let url: string | null = null
+    vi.stubGlobal("location", { ...window.location, assign: (u: string) => { url = u } })
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+      await preencherCamposObrigatorios(user)
+      await user.type(screen.getByTestId("campo-cupom"), "parceiro50")
+      await user.click(screen.getByTestId("botao-aplicar-cupom"))
+
+      const resultado = await screen.findByTestId("resultado-cupom")
+      expect(within(resultado).getByTestId("resultado-cupom-titulo")).toHaveTextContent(
+        "Cupom aplicado",
+      )
+      expect(within(resultado).getByTestId("resultado-cupom-preview")).toHaveTextContent(
+        "R$ 298,50",
+      )
+      expect(screen.getByTestId("cupom-confirmado")).toHaveTextContent("PARCEIRO50")
+      // O corpo da validação leva APENAS código + contexto público (nunca identidade).
+      await waitFor(() => expect(estado.validacoes.length).toBeGreaterThan(0))
+      expect(estado.validacoes[0]).toEqual({
+        codigo: "PARCEIRO50",
+        email: "ana@padaria.test",
+        plano: "Plano Gama",
+        ciclo: "mensal",
+      })
+      await marcarConsentimentoEEnviar(user)
+      await waitFor(() => expect(estado.formularios).toHaveLength(1))
+      const dados = JSON.parse(String(estado.formularios[0].get("dados"))) as Record<string, unknown>
+      expect(dados.cupom).toBe("PARCEIRO50")
+      expect(url).toContain("mercadopago")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("cupom esgotado mostra o motivo canônico e NUNCA bloqueia a compra sem cupom", async () => {
+    const user = userEvent.setup()
+    estado.respostaValidacao = ESGOTADO
+    let url: string | null = null
+    vi.stubGlobal("location", { ...window.location, assign: (u: string) => { url = u } })
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+      await preencherCamposObrigatorios(user)
+      await user.type(screen.getByTestId("campo-cupom"), "SEMUSO")
+      await user.click(screen.getByTestId("botao-aplicar-cupom"))
+      const resultado = await screen.findByTestId("resultado-cupom")
+      expect(within(resultado).getByTestId("resultado-cupom-titulo")).toHaveTextContent(
+        "Cupom esgotado",
+      )
+      expect(within(resultado).getByTestId("resultado-cupom-mensagem")).toHaveTextContent(
+        "Este cupom atingiu o limite de usos.",
+      )
+      expect(screen.queryByTestId("cupom-confirmado")).toBeNull()
+      // Enviar é plenamente possível — sem cupom no payload.
+      await marcarConsentimentoEEnviar(user)
+      await waitFor(() => expect(estado.formularios).toHaveLength(1))
+      const dados = JSON.parse(String(estado.formularios[0].get("dados"))) as Record<string, unknown>
+      expect("cupom" in dados).toBe(false)
+      expect(url).toContain("mercadopago")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("parcela zero: sem redirecionamento ao MP — confirmação exibe venda paga por cupom", async () => {
+    const user = userEvent.setup()
+    estado.respostaValidacao = ZERO
+    estado.respostaCheckout = {
+      status: "pago",
+      vendaPagaPorCupom: true,
+      origemPagamento: "cupom",
+      mensagem: "Pagamento confirmado pelo cupom.",
+    }
+    const assignSpy = vi.fn()
+    vi.stubGlobal("location", { ...window.location, assign: assignSpy })
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+      await preencherCamposObrigatorios(user)
+      await user.type(screen.getByTestId("campo-cupom"), "TUDODESOFF")
+      await user.click(screen.getByTestId("botao-aplicar-cupom"))
+      const preview = await screen.findByTestId("resultado-cupom-preview")
+      expect(preview).toHaveTextContent("R$ 0,00")
+      expect(preview).toHaveTextContent(/parcela zero/)
+      await user.click(screen.getByTestId("checkbox-lgpd"))
+      await user.click(screen.getByTestId("botao-enviar"))
+      expect(await screen.findByTestId("venda-paga-por-cupom")).toHaveTextContent(
+        "Pagamento confirmado pelo cupom.",
+      )
+      expect(screen.getByTestId("confirmacao-sucesso")).toBeInTheDocument()
+      expect(assignSpy).not.toHaveBeenCalled()
+      const dados = JSON.parse(String(estado.formularios[0].get("dados"))) as Record<string, unknown>
+      expect(dados.cupom).toBe("TUDODESOFF")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("editar o código após validar remove o preview — nada de cupom fantasma no payload", async () => {
+    const user = userEvent.setup()
+    estado.respostaValidacao = VALIDO
+    const assignSpy = vi.fn()
+    vi.stubGlobal("location", { ...window.location, assign: assignSpy })
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+      await preencherCamposObrigatorios(user)
+      const campo = screen.getByTestId("campo-cupom")
+      await user.type(campo, "parceiro50")
+      await user.click(screen.getByTestId("botao-aplicar-cupom"))
+      await screen.findByTestId("cupom-confirmado")
+      // Limpar o campo invalida a aplicação anterior imediatamente.
+      await user.clear(campo)
+      expect(screen.queryByTestId("resultado-cupom")).toBeNull()
+      expect(screen.queryByTestId("cupom-confirmado")).toBeNull()
+      await user.click(screen.getByTestId("checkbox-lgpd"))
+      await user.click(screen.getByTestId("botao-enviar"))
+      await waitFor(() => expect(estado.formularios).toHaveLength(1))
+      const dados = JSON.parse(String(estado.formularios[0].get("dados"))) as Record<string, unknown>
+      expect("cupom" in dados).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it("falha de infraestrutura na validação (500) avisa sem bloquear e compra segue sem cupom", async () => {
+    const user = userEvent.setup()
+    estado.erroValidacao = { status: 500, code: "INTERNAL", message: "Erro interno" }
+    const assignSpy = vi.fn()
+    vi.stubGlobal("location", { ...window.location, assign: assignSpy })
+    try {
+      renderizarFormulario()
+      await screen.findByTestId("arquivos-input")
+      await preencherCamposObrigatorios(user)
+      await user.type(screen.getByTestId("campo-cupom"), "PARCEIRO50")
+      await user.click(screen.getByTestId("botao-aplicar-cupom"))
+      expect(await screen.findByTestId("campo-cupom")).toHaveAttribute("aria-invalid", "true")
+      expect(
+        await screen.findByText(/Não foi possível validar o cupom agora/),
+      ).toBeInTheDocument()
+      expect(screen.queryByTestId("cupom-confirmado")).toBeNull()
+      await user.click(screen.getByTestId("checkbox-lgpd"))
+      await user.click(screen.getByTestId("botao-enviar"))
+      await waitFor(() => expect(estado.formularios).toHaveLength(1))
+      const dados = JSON.parse(String(estado.formularios[0].get("dados"))) as Record<string, unknown>
+      expect("cupom" in dados).toBe(false)
+      expect(assignSpy).toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
 

@@ -384,6 +384,7 @@ export {
   vitrinePedidoAcompanhamentoSchema,
   vitrineCheckoutRespostaSchema,
   vitrineCheckoutCupomPagoRespostaSchema,
+  vitrineCupomEstornoRespostaSchema,
   vitrineAssinaturaCancelarRespostaSchema,
   vitrineAssinaturaStatusSchema,
   // Tela admin de assinaturas (tarefa 1268/S8 — R7)
@@ -406,6 +407,7 @@ export type {
   VitrineCheckoutResposta,
   VitrineCheckoutCupomPagoResposta,
   VitrineCheckoutRespostaPossivel,
+  VitrineCupomEstornoResposta,
   VitrineAssinaturaCancelarResposta,
   VitrineAssinaturaStatus,
   // Tela admin de assinaturas (tarefa 1268/S8 — R7)
