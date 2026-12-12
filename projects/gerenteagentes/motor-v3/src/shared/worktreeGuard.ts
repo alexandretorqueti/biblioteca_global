@@ -132,6 +132,16 @@ export interface WorktreeGuardOptions {
    * de execução — mesma fonte do `GitWorktreePreparer`), sem depender de registro global.
    */
   extraBasePaths?: (string | null | undefined)[]
+  /**
+   * Modo urgente (2026-12-12): o workspace autorizado É o diretório-base da
+   * tarefa (sem worktree), sob a lock única `urgente-<taskId>`. Neste regime os
+   * controles 1 e 2 (`base_repository_cwd`) não protegem nada — são o próprio
+   * workspace — e travariam a execução em loop (incidente da subtarefa 2143:
+   * 3 modelos queimados no gate de build). O controle 3 (symlink escapando do
+   * workspace) permanece ativo: continuar protegido contra node_modules
+   * simbólico fora do diretório de trabalho.
+   */
+  allowBaseWorkspace?: boolean
 }
 
 /**
@@ -165,6 +175,11 @@ export async function assertSafeNpmDirectory(directory: string, options: Worktre
   }
 
   // 1) Igualdade direta com a pasta base (qualquer namespace).
+  // No regime urgente (allowBaseWorkspace) o workspace É a base:_checks 1 e 2
+  // são structuralmente insatisfazíveis e o caller declara a exceção — ela só
+  // deve ser passada quando worktreePath === repoPath e a lock `urgente-*` está
+  // adquirida.
+  if (!options.allowBaseWorkspace) {
   for (const realBase of realBases) {
     if (realDir === realBase) {
       throw new WorktreeViolationError(
@@ -205,6 +220,7 @@ export async function assertSafeNpmDirectory(directory: string, options: Worktre
     const parent = dirname(current)
     if (parent === current) break
     current = parent
+    }
   }
 
   // 3) node_modules simbólico escapando do isolamento (vetor exato do incidente).
@@ -230,6 +246,27 @@ export async function assertSafeNpmDirectory(directory: string, options: Worktre
       )
     }
   }
+}
+
+/**
+ * Variante do briefing de restrição para o MODO URGENTE (workspace === base,
+ * lock única `urgente-<taskId>`). Mantém o cabeçalho estável
+ * `RESTRICAO ABSOLUTA DE CAMINHO` (o template dev.primeira_rodada_tarefa o
+ * procura), mas troca a proibição de escrever na base pelas regras do regime
+ * urgente: editar só dentro dela, nunca destruir o ambiente compartilhado,
+ * nunca publicar (push pertence ao Motor).
+ */
+export function buildUrgentPathRestrictionBriefing(workspacePath: string, basePaths: (string | null | undefined)[]): string {
+  const bases = [...new Set(basePaths.map(value => String(value ?? '').trim()).filter(Boolean))]
+  const baseList = bases.length > 0 ? bases.join(' e ') : workspacePath
+  return [
+    'RESTRICAO ABSOLUTA DE CAMINHO (modo urgente — workspace e base sao o mesmo diretorio):',
+    `- Este trabalho ocorre diretamente no diretorio-base \`${workspacePath}\` (equivalentes: ${baseList}). Todo o trabalho (leitura, edicao, git, npm, install, build, testes) acontece SOMENTE aqui; nada de criar worktree ou branch nova.`,
+    '- Proibido DENTRO da base: `rm -rf node_modules`, `npm cache clean`, apagar artefatos de build compartilhados, reverter/limpar mudancas de terceiros (git checkout/restore/reset), `git push` (quem publica e o Motor no final).',
+    '- Proibido FORA da base: editar qualquer outro projeto, pasta ou arquivo fora de ' + baseList + '.',
+    '- Instalacoes de dependencia (npm ci/install) sao permitidas neste regime, mas prefira os node_modules ja presentes; nunca aponte node_modules para fora do diretorio de trabalho.',
+    '- Mudancas pre-existentas no dirty tree fazem parte da entrega: preserve-as e trabalhe por cima.',
+  ].join('\n')
 }
 
 /**

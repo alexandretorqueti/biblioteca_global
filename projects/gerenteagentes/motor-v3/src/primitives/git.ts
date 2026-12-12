@@ -181,7 +181,7 @@ export const installDependencies: PrimitiveDefinition = {
 
       // Guarda anti-violação de worktree (incidente 2026-12-03): recusa npm na
       // pasta base ou com node_modules simbólico fora do worktree ANTES do spawn.
-      await assertSafeNpmDirectory(worktreePath, { command, extraBasePaths: [context.repoPath] })
+      await assertSafeNpmDirectory(worktreePath, { command, extraBasePaths: [context.repoPath], allowBaseWorkspace: context.allowBaseWorkspace })
 
       const { stdout, stderr } = await execAsync(command, {
         cwd: worktreePath,
@@ -245,7 +245,7 @@ export const runBuild: PrimitiveDefinition = {
       // npm run build`) com cwd no worktree; se o worktree for a base ou tiver
       // node_modules symlink para fora, o npm destrói o destino do link — o
       // guard falha ANTES de qualquer spawn, com mensagem WORKTREE_VIOLATION.
-      await assertSafeNpmDirectory(worktreePath, { command: buildCommand, extraBasePaths: [context.repoPath] })
+      await assertSafeNpmDirectory(worktreePath, { command: buildCommand, extraBasePaths: [context.repoPath], allowBaseWorkspace: context.allowBaseWorkspace })
 
       // Build
       const { stdout: buildOut, stderr: buildErr } = await execAsync(buildCommand, {

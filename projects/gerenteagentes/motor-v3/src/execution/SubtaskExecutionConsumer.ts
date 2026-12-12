@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { access } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { buildPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
+import { buildPathRestrictionBriefing, buildUrgentPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
 import { NO_CHANGES_MARKER_SENTENCE, buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
 import { DEV_UNCERTAINTY_INSTRUCTION } from '../shared/devUncertaintyInstruction.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
@@ -698,6 +698,10 @@ export class SubtaskExecutionConsumer {
       projectSlug: execution.projectSlug,
       repoPath: execution.repoPath,
       worktreePath: execution.repoPath,
+      // Modo urgente: o workspace É o diretório-base (lock única `urgente-*`).
+      // Sem isto, o worktreeGuard mata o gate de build em loop e o WorkerLauncher
+      // queima a cadeia de modelos (incidente da subtarefa 2143, 2026-12-12).
+      allowBaseWorkspace: true,
       branchName: execution.baseBranch,
       baseCommitSha: execution.workspaceBaseCommit ?? baseHead,
       buildCommand: execution.buildCommand,
@@ -834,7 +838,7 @@ export class SubtaskExecutionConsumer {
     const subtaskId = execution.subtaskId
     if (this.environmentPreparer) {
       try {
-        await this.environmentPreparer.prepare(execution.repoPath)
+        await this.environmentPreparer.prepare(execution.repoPath, { allowBaseWorkspace: true })
       } catch (error) {
         console.warn('[UrgentLane] preparador de ambiente falhou (gate ainda rodará):', error instanceof Error ? error.message : String(error))
       }
@@ -1320,8 +1324,13 @@ export class SubtaskExecutionConsumer {
         if (resolved.text) {
           // A restrição absoluta de caminho é invariante de segurança (incidente
           // 2026-12-03): garantida mesmo quando o template gerenciado substitui
-          // o header hardcoded.
-          const restriction = buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
+          // o header hardcoded. No modo urgente (workspace === repoPath) vale a
+          // variante do regime — a base é o workspace autorizado, não SOMENTE-LEITURA.
+          const urgentWorkspace = Boolean(workspacePath) && Boolean(context.repoPath)
+            && resolve(workspacePath) === resolve(context.repoPath)
+          const restriction = urgentWorkspace
+            ? buildUrgentPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
+            : buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
           const header = resolved.text.includes('RESTRICAO ABSOLUTA DE CAMINHO')
             ? resolved.text
             : `${resolved.text}\n${restriction}`
@@ -1344,6 +1353,11 @@ export class SubtaskExecutionConsumer {
           'Faça apenas mudanças incrementais para o ajuste solicitado. Não refaça o que já foi feito.',
         ]
       : []
+    // Modo urgente: workspace e diretório-base são o mesmo caminho — a linha de
+    // proibição do checkout principal e o briefing SOMENTE-LEITURA contrariam o
+    // próprio regime (incidente 2143: agente recebia instruções opostas).
+    const urgentWorkspace = Boolean(workspacePath) && Boolean(context.repoPath)
+      && resolve(workspacePath) === resolve(context.repoPath)
     const header = [
       'Execute somente a subtarefa abaixo no workspace autorizado.',
       `Tarefa: ${context.taskTitle}`,
@@ -1352,8 +1366,12 @@ export class SubtaskExecutionConsumer {
       `Entregáveis: ${context.deliverables.join('; ') || 'conforme o escopo'}`,
       `Critérios de aceite: ${context.acceptanceCriteria.join('; ') || 'validar o resultado solicitado'}`,
       `Workspace autorizado: ${workspacePath}`,
-      `Edite exclusivamente o workspace autorizado acima. É proibido editar o checkout principal em ${context.repoPath}.`,
-      buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost]),
+      urgentWorkspace
+        ? 'Este workspace, neste modo urgente, É o próprio diretório-base da tarefa: edite exclusivamente dentro dele e preserve o dirty tree pré-existente.'
+        : `Edite exclusivamente o workspace autorizado acima. É proibido editar o checkout principal em ${context.repoPath}.`,
+      urgentWorkspace
+        ? buildUrgentPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
+        : buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost]),
       'Preserve mudanças existentes, não altere outros projetos e não faça push ou deploy.',
       'Siga a disciplina de leitura de código do seu AGENTS.md: grep primeiro, read com offset/limit depois, nunca reler arquivo inteiro.',
       ...generationNote,

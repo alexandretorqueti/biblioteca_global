@@ -272,9 +272,9 @@ async function ensureCleanWorkspace(directory: string): Promise<void> {
 export class WorkspaceEnvironmentPreparer {
   constructor(
     private readonly install: (directory: string) => Promise<void> = async directory => {
-      // Defesa em profundidade: o default installer nunca roda npm na base ou
-      // em worktree com node_modules simbólico fora do próprio caminho.
-      await assertSafeNpmDirectory(directory, { command: 'npm ci' })
+      // A guarda anti-violação vive no `prepare` (que conhece o regime da
+      // execução) — o installer default não roda npm sem a validação prévia de
+      // cada diretório-alvo feita pelo loop de preparação.
       await execFileAsync('npm', ['ci', '--include=dev', '--prefer-offline', '--no-audit', '--no-fund', '--loglevel=error'], {
         cwd: directory,
         timeout: Number(process.env.MOTOR_TEST_GATE_INSTALL_TIMEOUT_MS || 900_000),
@@ -284,11 +284,17 @@ export class WorkspaceEnvironmentPreparer {
     private readonly installLockLogger: InstallLockLogger = consoleInstallLockLogger,
   ) {}
 
-  async prepare(workspacePath: string): Promise<string[]> {
+  async prepare(workspacePath: string, options: { allowBaseWorkspace?: boolean } = {}): Promise<string[]> {
     // Guarda anti-violação de worktree (incidente 2026-12-03): recusa a PASTA
     // BASE e worktree cujo node_modules é symlink para fora dele ANTES de criar
     // o lock e antes de QUALQUER npm — o installer nunca é invocado.
-    await assertSafeNpmDirectory(workspacePath, { command: 'npm ci (preparação de ambiente do worktree)' })
+    // No modo urgente (allowBaseWorkspace) o workspace É a base, sob a lock
+    // única `urgente-<taskId>`: os controles de cwd-base são liberados; o de
+    // symlink escapando do workspace permanece (via opção no guard).
+    await assertSafeNpmDirectory(workspacePath, {
+      command: 'npm ci (preparação de ambiente do worktree)',
+      allowBaseWorkspace: options.allowBaseWorkspace,
+    })
     return withWorkspaceInstallLock(workspacePath, async () => {
       const lockfiles = await this.findLockfiles(workspacePath)
       const prepared: string[] = []
@@ -296,7 +302,10 @@ export class WorkspaceEnvironmentPreparer {
         const directory = dirname(lockfile)
         // Cada diretório com lockfile próprio (ex.: motor-v3) passa pela mesma
         // guarda: npm em subdiretório do checkout principal também viola o isolamento.
-        await assertSafeNpmDirectory(directory, { command: 'npm ci (preparação de ambiente do worktree)' })
+        await assertSafeNpmDirectory(directory, {
+          command: 'npm ci (preparação de ambiente do worktree)',
+          allowBaseWorkspace: options.allowBaseWorkspace,
+        })
         // Garante que o worktree está limpo antes de npm ci
         // (modificações locais em package.json/lock causam EUSAGE)
         await ensureCleanWorkspace(directory)
