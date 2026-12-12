@@ -1,0 +1,110 @@
+/**
+ * Classificador determinístico de assinaturas de falha de run DEV
+ * (incidente da subtarefa 2134 / tarefa task-p16-1269, 2026-12-12).
+ *
+ * Contexto: três sessões DEV da mesma subtarefa morreram por três paredes
+ * físicas diferentes — (1) estouro de contexto com auto-compaction falha,
+ * (2) `stop=length` no meio de uma frase, (3) timeout de request do Gateway
+ * (`agents.defaults.timeoutSeconds`) com a sessão ativa trabalhando. O
+ * WorkerLauncher tratava as três como violação de protocolo de conclusão e
+ * promovia o modelo pela cadeia — queimando slots de capacidade sem que o
+ * gargalo fosse o modelo. Assinatura é barata de detectar em texto/fonte
+ * estruturada; decisão de LLM (monitor) só é necessária onde há ambiguidade.
+ *
+ * Regra de ouro derivada do incidente: falha de ORÇAMENTO (contexto, saída,
+ * tempo) pertence à MESMA sessão (continuação), não à promoção de modelo.
+ * `provider_unavailable`/`unknown` mantêm o comportamento histórico
+ * conservador (a cadeia pode evoluir).
+ */
+
+export type FailureSignature =
+  /** Parede de contexto: overflow / auto-compaction não recuperou o turno. */
+  | 'context_compaction'
+  /** Parede de saída: run parou em `stop=length` (maxTokens estourado). */
+  | 'output_limit'
+  /** Parede de tempo: timeout de run do Gateway com sessão provavelmente ativa. */
+  | 'run_timeout'
+  /** Falha atribuível ao provedor/modelo: 429/5xx/overloaded/conexão. */
+  | 'provider_unavailable'
+  /** Sem assinatura reconhecível — comportamento histórico conservador. */
+  | 'unknown'
+
+export interface FailureSignatureInput {
+  /** Texto disponível: resposta do agente, erro do run, errorMessage do describe. */
+  text?: string | null
+  /** `stopReason` da última mensagem assistant (ex.: 'length'). */
+  finishReason?: string | null
+}
+
+/** Padrões em ordem de precedência: paredes físicas antes de provedor. */
+const COMPACTION_PATTERN = /auto-?compaction|context limit exceeded|could not recover this turn|maximum context length|prompt is too long|context overflow|janela de contexto/i
+const OUTPUT_LIMIT_PATTERN = /stop[_ -]?reason[:= ]+\s*length|\bstop=length\b|max[_ -]?tokens.{0,40}(exceed|estour|limite)/i
+const RUN_TIMEOUT_PATTERN = /\btimed out\b|request timeout|deadline exceeded|timeoutSeconds|limite de tempo (?:do|da) (?:run|gateway|execu[cç][aã]o)/i
+const PROVIDER_PATTERN = /\b429\b|\b50[234]\b|rate.?limit|overloaded|no available (?:model|route)|connection (?:refused|reset|closed)|ECONNRESET|ECONNREFUSED|socket hang up|provider (?:down|unavailable)|fallback deepseek/i
+
+const BUDGET_SIGNATURES: ReadonlySet<FailureSignature> = new Set<FailureSignature>([
+  'context_compaction',
+  'output_limit',
+  'run_timeout',
+])
+
+/**
+ * Classifica determinísticamente o término anômalo de um run. `finishReason`
+ * tem precedência sobre heurísticas de texto: é fato estruturado do
+ * provedor (histórico preserva `stopReason`).
+ */
+export function classifyFailureSignature(input: FailureSignatureInput): FailureSignature {
+  if (String(input.finishReason ?? '').toLowerCase() === 'length') return 'output_limit'
+  const text = (input.text ?? '').trim()
+  if (!text) return 'unknown'
+  if (COMPACTION_PATTERN.test(text)) return 'context_compaction'
+  if (OUTPUT_LIMIT_PATTERN.test(text)) return 'output_limit'
+  if (RUN_TIMEOUT_PATTERN.test(text)) return 'run_timeout'
+  if (PROVIDER_PATTERN.test(text)) return 'provider_unavailable'
+  return 'unknown'
+}
+
+/** Verdadeiro quando a falha é de orçamento (continuação na MESMA sessão). */
+export function isBudgetFailureSignature(signature: FailureSignature): boolean {
+  return BUDGET_SIGNATURES.has(signature)
+}
+
+/**
+ * Linhas de remediação injetadas no pedido de continuação. Cada parede exige
+ * um comportamento diferente do agente — ensinar isso no nudge é o que evita
+ * que a mesma parede derrube a sessão de novo na retomada.
+ */
+export function budgetResumeLines(signature: FailureSignature): string[] {
+  switch (signature) {
+    case 'context_compaction':
+      return [
+        'A execução anterior atingiu a parede de contexto (a janela de contexto estourou e a compactação automática não recuperou o turno).',
+        'Ao retomar, NÃO releia arquivos inteiros: localize com grep e leia apenas janelas pequenas em torno do alvo.',
+        'Escreva o resultado em múltiplos arquivos pequenos, um por vez, em vez de produzir uma resposta longa única.',
+      ]
+    case 'output_limit':
+      return [
+        'A execução anterior foi cortada no limite de tokens de saída (a resposta parou no meio).',
+        'Retome exatamente de onde parou, sem repetir o que já foi escrito ou executado.',
+        'Divida o trabalho restante em múltiplas ações curtas (arquivos/edições pequenas) em vez de uma saída longa única.',
+      ]
+    case 'run_timeout':
+      return [
+        'A execução anterior atingiu o limite de tempo do Gateway enquanto trabalhava (não foi falha de protocolo).',
+        'Retome o trabalho pendente no mesmo workspace, priorizando concluir e validar o que já foi feito antes de iniciar algo novo.',
+      ]
+    default:
+      return []
+  }
+}
+
+/** Descrição humana da parede, para logs, falências e bloqueios. */
+export function failureSignatureLabel(signature: FailureSignature): string {
+  switch (signature) {
+    case 'context_compaction': return 'estouro de contexto com compactação não recuperada'
+    case 'output_limit': return 'resposta cortada pelo limite de tokens de saída'
+    case 'run_timeout': return 'timeout de run do Gateway com sessão em atividade'
+    case 'provider_unavailable': return 'indisponibilidade do provedor/modelo'
+    case 'unknown': return 'término não classificado'
+  }
+}

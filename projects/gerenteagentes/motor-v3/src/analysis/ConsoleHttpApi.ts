@@ -116,7 +116,13 @@ export class ConsoleHttpApi implements AnalystConsole {
       // sessão, em vez de queimar todo o tempo até o timeout do waitForResult.
       if (failureFromCurrentRun && assistant && !this.isErrorAssistant(assistant)) {
         this.pendingResponses.delete(this.sessionKey(session))
-        return { isComplete: true, lastResponse: await this.resolveFullContent(session, assistant) }
+        return {
+          isComplete: true,
+          lastResponse: await this.resolveFullContent(session, assistant),
+          // Paredes anômalas de saída são fato estruturado do provedor; 'stop'/
+          // 'toolUse' são normativos e não interessam ao consumidor (subtarefa 2134).
+          ...(assistant.stopReason === 'length' ? { finishReason: 'length' as const } : {}),
+        }
       }
       // O Console por vezes expõe apenas status=failed. O histórico pode trazer
       // o detalhe do provedor ou apenas uma falha genérica com stopReason=error.
@@ -167,10 +173,22 @@ export class ConsoleHttpApi implements AnalystConsole {
       )
       if (marker && !hasAgentActivityAfterSend) return { isComplete: false, ...laneSignal }
       const terminalCompleted = stopped || status.status === 'done' || status.state === 'done' || status.endedAt !== undefined
-      return terminalCompleted ? { isComplete: true } : { isComplete: false, ...laneSignal }
+      // Parede de tempo com sessão viva (subtarefa 2134, 2026-12-12): o
+      // describe expõe `errorMessage`/`message` do run abortado (ex.:
+      // 'request timed out') e o caminho completo sem assistente descartava
+      // essa evidência, forçando o reconciliador a tratar tudo como
+      // violação de protocolo.
+      const runNote = this.stringValue(status.errorMessage) ?? this.stringValue(status.message) ?? this.stringValue(status.errorCode)
+      return terminalCompleted
+        ? { isComplete: true, ...(runNote ? { lastRunError: runNote.slice(0, 400) } : {}) }
+        : { isComplete: false, ...laneSignal }
     }
     this.pendingResponses.delete(this.sessionKey(session))
-    return { isComplete: true, lastResponse: await this.resolveFullContent(session, assistant) }
+    return {
+      isComplete: true,
+      lastResponse: await this.resolveFullContent(session, assistant),
+      ...(assistant.stopReason === 'length' ? { finishReason: 'length' as const } : {}),
+    }
   }
 
   /**

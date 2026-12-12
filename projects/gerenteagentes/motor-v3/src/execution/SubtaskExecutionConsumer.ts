@@ -39,6 +39,21 @@ export interface SubtaskLoopGuardRegistry {
 
 export const SUBTASK_EXECUTION_REQUESTED = 'SUBTASK_EXECUTION_REQUESTED'
 
+/**
+ * Porta de trava de deploy vista pelo consumidor. A lane urgente (Fase B)
+ * adiciona acquire/release/owner; implementações legadas (doubles de testes)
+ * podem não ter os opcionais — nesse caso a urgente falha explicitamente,
+ * nunca cai silenciosamente no fluxo normal.
+ */
+export interface SubtaskDeployLockPort {
+  isDeployLocked(): Promise<boolean>
+  requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void>
+  /** Reentrante para o MESMO owner (contrato de DeployRepository.acquireDeployLock). */
+  acquireDeployLock?(owner: string, reason: string): Promise<boolean>
+  releaseDeployLock?(owner: string): Promise<void>
+  getDeployLockOwner?(): Promise<string | null>
+}
+
 const EXTERNAL_OPERATION_EVIDENCE = /(?:^|\n)\s*(?:O que foi feito|What was done|Como verificar|How to verify)\s*:\s*([\s\S]*?)(?=\n\s*(?:O que foi feito|What was done|Como verificar|How to verify)\s*:|\n\s*::DONE::|$)/gi
 const PATH_TOKEN = /(?:^|[\s`"'([{])((?:\.{0,2}\/|\/)?[A-Za-z0-9_.@+-]+(?:\/[A-Za-z0-9_.@+~-]+)*\.[A-Za-z0-9][A-Za-z0-9_-]*)(?=$|[\s`"'\])},;:])/g
 
@@ -70,7 +85,7 @@ function lineageBaseFor(execution: SubtaskExecutionContext): TaskLineageBase | n
 }
 
 export class SubtaskExecutionConsumer {
-  private readonly deployLock?: { isDeployLocked(): Promise<boolean>; requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> }
+  private readonly deployLock?: SubtaskDeployLockPort
 
   constructor(
     private readonly repository: MySqlDevelopmentExecutionRepository,
@@ -82,7 +97,7 @@ export class SubtaskExecutionConsumer {
     private readonly testGate?: TestGateOrchestrator,
     private readonly environmentPreparer?: WorkspaceEnvironmentPreparer,
     private readonly baselineRecovery?: BaselinePreflightRecovery,
-    deployLock?: { isDeployLocked(): Promise<boolean>; requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> },
+    deployLock?: SubtaskDeployLockPort,
     private readonly promptResolver?: ManagedDevelopmentPromptResolver,
     private readonly governedFailureHandler?: GovernedFailureHandler,
     private readonly taskEvents?: TaskEventSink,
@@ -101,10 +116,18 @@ export class SubtaskExecutionConsumer {
     if (this.deployLock) {
       const locked = await this.deployLock.isDeployLocked()
       if (locked) {
-        const operationId = randomUUID()
-        await this.log(operationId, 1, message, { phase: 'rejected', outcome: 'skipped', reasonCode: 'deploy_in_progress' })
-        await this.deployLock.requeueForDeployRetry(message, 'deploy_in_progress')
-        return
+        // Modo urgente (Fase B): a reentrega da PRÓPRIA tarefa urgente não pode
+        // ser barrada pelo lock que ela mesma detém (sem isso, um redispatch da
+        // fila morreria em requeue eterno — deadlock por autoexclusão). Donos
+        // externos (batch de deploy ou outra urgente) continuam retidos, que é
+        // justamente a barreira de merges na base pedida pelo Alexandre.
+        const owner = await this.deployLock.getDeployLockOwner?.() ?? null
+        if (owner !== `urgente-${message.taskId}`) {
+          const operationId = randomUUID()
+          await this.log(operationId, 1, message, { phase: 'rejected', outcome: 'skipped', reasonCode: 'deploy_in_progress' })
+          await this.deployLock.requeueForDeployRetry(message, 'deploy_in_progress')
+          return
+        }
       }
     }
 
@@ -193,6 +216,15 @@ export class SubtaskExecutionConsumer {
         execution,
         'Nenhum modelo DEV habilitado/configurado para o projeto (configuração ausente: sem registro tipo=DEV habilitado em project_model_selection)',
       )
+      return
+    }
+
+    // ── Modo urgente (Fase B) ──────────────────────────────────────────────
+    // Subtarefa sintética de tarefa urgente: sem integração/baseline/worktree.
+    // O workspace É o diretório-base, sob a lock `urgente-<taskId>`, com gate
+    // de qualidade mínimo (build+typecheck) e push feitos pelo Motor.
+    if (execution.urgente) {
+      await this.runUrgentLane(operationId, 2, message, execution, models, receivedAt)
       return
     }
 
@@ -581,6 +613,353 @@ export class SubtaskExecutionConsumer {
    * uma cópia durável foi gravada no outbox; caso contrário a mensagem de
    * recuperação é perdida na janela entre o fechamento e a expiração do lease.
    */
+  // ══════════════════════════════════════════════════════════════
+  // Modo urgente (Fase B) — lane direta no diretório-base
+  // ══════════════════════════════════════════════════════════════
+
+  private urgentLockOwner(message: QueueMessage): string {
+    return `urgente-${message.taskId}`
+  }
+
+  /**
+   * Entrada da lane urgente. A lock `urgente-<taskId>` (motor_deploy_lock) é a
+   * trava única pedida pelo Alexandre: enquanto a urgente vive, qualquer outro
+   * caminho que mude a base fica retido pelos gates de entrada (coordinator/
+   * consumidores). Na conclusão a lock é liberada ANTES da transação terminal
+   * para o DeployConsumer compor o próprio batch (janela mínima tolerada —
+   * decisão registrada). Em handoff de sessão a lock PERMANECE com a urgente:
+   * `recoverCompletedSession` reentra por acquire reentrante e o
+   * ActiveExecutionSweeper libera donos zumbis.
+   */
+  private async runUrgentLane(
+    operationId: string,
+    startSequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    models: string[],
+    receivedAt: number,
+  ): Promise<void> {
+    const owner = this.urgentLockOwner(message)
+    const lock = this.deployLock
+    if (!lock?.acquireDeployLock || !lock.releaseDeployLock) {
+      await this.finishExecutionFailure(operationId, message, execution, 'Lane urgente indisponível: repositório de deploy lock sem acquireDeployLock/releaseDeployLock')
+      return
+    }
+    const acquired = await lock.acquireDeployLock(owner, `urgente:${execution.taskTitle.slice(0, 180)}`)
+    if (!acquired) {
+      // Batch de deploy ou outra urgente no lock: requeue com delay (o gate de
+      // entrada já deixou passar porque o dono era... outro — corrida inofensiva).
+      await this.log(operationId, startSequence, message, { phase: 'rejected', outcome: 'skipped', subtaskId: execution.subtaskId, reasonCode: 'urgent_lock_busy_external' })
+      await lock.requeueForDeployRetry(message, 'urgent_lock_busy_external')
+      return
+    }
+    let handedOff = false
+    try {
+      handedOff = await this.runUrgentExecution(operationId, startSequence + 1, message, execution, models, receivedAt)
+    } finally {
+      if (!handedOff) await lock.releaseDeployLock(owner)
+    }
+  }
+
+  /** @returns true quando a sessão DEV passou ao reconciliador (lock permanece). */
+  private async runUrgentExecution(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    models: string[],
+    receivedAt: number,
+  ): Promise<boolean> {
+    const subtaskId = execution.subtaskId
+    // Guardas canônicos preservados: duplicata com lease vivo (mesmo
+    // executionId descarta; outro adia) e heartbeat de lease durante o worker.
+    const leaseBeforeWorker = await this.repository.getLiveDevelopmentLease?.(subtaskId)
+    if (leaseBeforeWorker) {
+      if (leaseBeforeWorker.executionId === message.executionId) {
+        await this.log(operationId, sequence, message, { phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'worker_already_running_for_execution', result: { leaseExecutionId: leaseBeforeWorker.executionId } })
+        return false
+      }
+      await this.log(operationId, sequence, message, { phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'duplicate_pipeline_before_worker', result: { leaseExecutionId: leaseBeforeWorker.executionId } })
+      await this.deferConflictingExecution(operationId, message, execution, 'live_lease_conflict_before_worker')
+      return false
+    }
+    const baseHead = await this.gitRevParseHead(execution.repoPath)
+    // recordWorkspace grava o marco-base original (COALESCE: primeira
+    // preparação vence e sobrevive a requeues) — é a referência da faixa de
+    // entrega e do commit de emergência do gate.
+    await this.repository.recordWorkspace(subtaskId, execution.repoPath, execution.baseBranch, baseHead)
+    const context: PrimitiveContext = {
+      taskId: execution.taskId,
+      databaseTaskId: execution.databaseTaskId,
+      projectId: execution.projectId,
+      subtaskId,
+      executionId: message.executionId,
+      generation: execution.generation ?? 1,
+      projectSlug: execution.projectSlug,
+      repoPath: execution.repoPath,
+      worktreePath: execution.repoPath,
+      branchName: execution.baseBranch,
+      baseCommitSha: execution.workspaceBaseCommit ?? baseHead,
+      buildCommand: execution.buildCommand,
+      testCommand: execution.testCommand,
+      agentId: execution.agentId,
+      db: this.db,
+      consoleApi: this.consoleApi,
+      logger: console,
+    }
+    const leaseTtlMs = Number(process.env.MOTOR_DEVELOPMENT_LEASE_TTL_MS || 120000)
+    const leaseHeartbeat = setInterval(() => {
+      void this.repository.heartbeatDevelopmentLease?.(message.executionId, leaseTtlMs, context.model ?? models[0] ?? null).catch(error => {
+        console.warn('[SubtaskExecutionConsumer] falha ao renovar lease DEV (urgente):', error instanceof Error ? error.message : String(error))
+      })
+    }, Math.max(1000, Math.floor(leaseTtlMs / 3)))
+    leaseHeartbeat.unref?.()
+    // Gate de capacidade na escalada: paridade com o fluxo canônico — a cota
+    // de provider vale também para a urgente (política 2026-12-07).
+    let escalationCapacity: EscalationCapacityHook | undefined
+    const reservedProviderSeed = typeof message.payload.reservedProvider === 'string'
+      ? String(message.payload.reservedProvider).trim()
+      : ''
+    const countedProviderSeed = reservedProviderSeed || String(execution.provider ?? '').trim()
+    if (countedProviderSeed && this.repository.decideEscalationCapacity && this.repository.getDevelopmentModelChainPairs) {
+      const pairRoutes = new Map(
+        (await this.repository.getDevelopmentModelChainPairs(execution.projectSlug))
+          .map(pair => [pair.model, derivePairProvider(pair)]),
+      )
+      escalationCapacity = {
+        countedProvider: countedProviderSeed,
+        providerOf: model => pairRoutes.get(model) ?? derivePairProvider({ model }),
+        decide: (_context, candidate, subChain, countedProvider) => this.repository.decideEscalationCapacity!({
+          databaseTaskId: execution.databaseTaskId,
+          taskId: execution.taskId,
+          subtaskId: execution.subtaskId,
+          executionId: message.executionId,
+          projectSlug: execution.projectSlug,
+          candidate,
+          subChain,
+          countedProvider,
+          source: message,
+        }),
+      }
+    }
+    const ackDeadlineAt = receivedAt
+      + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+      - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000)
+    const devPrompt = await this.buildPrompt(execution, execution.repoPath)
+    devPrompt.header += this.urgentPromptAddendum(execution)
+    const onModelFailure = (model: string, error: string) => this.repository.recordModelFailure(model, error)
+    let result: WorkerResult
+    try {
+      result = escalationCapacity
+        ? await this.worker.executeTask(
+          context, devPrompt, models, onModelFailure, undefined, false, ackDeadlineAt,
+          false, 'code_change', undefined, escalationCapacity,
+        )
+        : await this.worker.executeTask(
+          context, devPrompt, models, onModelFailure, undefined, false, ackDeadlineAt,
+          false, 'code_change',
+        )
+    } finally {
+      clearInterval(leaseHeartbeat)
+    }
+    await this.log(operationId, sequence, message, {
+      phase: 'primitive', outcome: result.success ? 'succeeded' : result.sessionHandedOff ? 'executed' : 'failed', subtaskId,
+      primitiveCode: 'start_programmer', result: this.resultForLog(result),
+    })
+    if (result.sessionHandedOff) {
+      const adapter = this.consoleApi as { releaseLocalOwnership?: (sessionId: string | undefined) => void }
+      adapter.releaseLocalOwnership?.(context.sessionId)
+      this.loopGuards?.finalizeRun(context.sessionKey)
+      await this.log(operationId, sequence + 1, message, {
+        phase: 'completed', outcome: 'executed', subtaskId, reasonCode: 'development_session_handed_off',
+        result: { sessionId: context.sessionId, sessionKey: context.sessionKey, attempts: result.attempts, urgente: true },
+      })
+      return true
+    }
+    if (result.providerHold) {
+      await this.handleProviderHold(operationId, sequence + 1, message, execution, context, result)
+      return false
+    }
+    if (result.loopAbort) {
+      await this.handleLoopAbort(operationId, sequence + 1, message, execution, context.sessionKey, result.loopAbort)
+      return false
+    }
+    if (!result.success) {
+      const failed = await this.repository.finishExecution(execution, message, result)
+      await this.recordEvent(message.taskId, failed.type, { subtaskId, executionId: message.executionId, success: false, urgente: true })
+      await this.repository.closeDevelopmentSession?.(
+        subtaskId, context.sessionId, context.sessionKey, false,
+        this.loopGuards ? this.loopGuards.snapshot(context.sessionKey) ?? undefined : undefined,
+      )
+      this.loopGuards?.finalizeRun(context.sessionKey)
+      await this.log(operationId, sequence + 1, message, {
+        phase: 'completed', outcome: 'failed', subtaskId,
+        result: { nextMessageId: failed.messageId, nextMessageType: failed.type, attempts: result.attempts, urgente: true },
+      })
+      return false
+    }
+    try {
+      await this.finalizeUrgentDelivery(operationId, sequence + 1, message, execution, context, result.response ?? '')
+    } catch (error) {
+      // Falha operacional da finalização (git/gate/push inesperado): a urgente
+      // morre honestamente — nada de deixar subtarefa `running` fantasma.
+      const reason = error instanceof Error ? error.message : String(error)
+      const failed = await this.repository.finishExecution(execution, message, {
+        success: false, error: `Finalização urgente falhou (alterações podem estar locais no diretório-base): ${reason}`.slice(0, 4000),
+        attempts: result.attempts,
+      })
+      await this.recordEvent(message.taskId, failed.type, { subtaskId, executionId: message.executionId, success: false, urgente: true, stage: 'finalization' })
+      await this.log(operationId, sequence + 2, message, { phase: 'failed', outcome: 'failed', subtaskId, reasonCode: 'urgent_finalization_failed', result: { error: reason.slice(0, 500) } })
+    } finally {
+      this.loopGuards?.finalizeRun(context.sessionKey)
+    }
+    return false
+  }
+
+  /**
+   * Finalização urgente (decisões Alexandre 2026-12-12): (1) gate mínimo
+   * obrigatório build+typecheck; (2) `git add -A` + commit de TUDO que estiver
+   * no diretório-base; (3) push na branch de trabalho; (4) transação terminal
+   * `completeUrgentExecution` (verified + deploy de urgência armado). Falha em
+   * qualquer etapa → subtarefa `failed` com evidência, sem push parcial.
+   */
+  private async finalizeUrgentDelivery(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    context: PrimitiveContext,
+    responseText: string,
+  ): Promise<void> {
+    const subtaskId = execution.subtaskId
+    if (this.environmentPreparer) {
+      try {
+        await this.environmentPreparer.prepare(execution.repoPath)
+      } catch (error) {
+        console.warn('[UrgentLane] preparador de ambiente falhou (gate ainda rodará):', error instanceof Error ? error.message : String(error))
+      }
+    }
+    const gate = await this.runUrgentQualityGate(execution)
+    await this.log(operationId, sequence, message, {
+      phase: 'primitive', outcome: gate.passed ? 'succeeded' : 'failed', subtaskId,
+      primitiveCode: 'urgent_quality_gate', result: { passed: gate.passed, detail: gate.detail.slice(0, 500) },
+    })
+    if (!gate.passed) {
+      const failed = await this.repository.finishExecution(execution, message, {
+        success: false, error: `Gate de qualidade da urgente falhou: ${gate.detail.slice(0, 3000)}`,
+        attempts: 1,
+      })
+      await this.recordEvent(message.taskId, failed.type, { subtaskId, executionId: message.executionId, success: false, urgente: true, stage: 'quality_gate' })
+      await this.repository.closeDevelopmentSession?.(subtaskId, context.sessionId, context.sessionKey, false)
+      await this.log(operationId, sequence + 1, message, { phase: 'completed', outcome: 'failed', subtaskId, reasonCode: 'urgent_gate_failed' })
+      return
+    }
+    await this.runGit(execution.repoPath, ['add', '-A'])
+    const headNow = await this.gitRevParseHead(execution.repoPath)
+    const baseCommit = execution.workspaceBaseCommit ?? headNow
+    let dirty = false
+    try {
+      await this.runGit(execution.repoPath, ['diff', '--cached', '--quiet'])
+    } catch {
+      dirty = true
+    }
+    if (!dirty && headNow === baseCommit) {
+      const failed = await this.repository.finishExecution(execution, message, {
+        success: false, error: 'Tarefa urgente não produziu alteração no diretório-base e não há commit novo — nada a publicar.',
+        attempts: 1,
+      })
+      await this.recordEvent(message.taskId, failed.type, { subtaskId, executionId: message.executionId, success: false, urgente: true, stage: 'no_changes' })
+      await this.repository.closeDevelopmentSession?.(subtaskId, context.sessionId, context.sessionKey, false)
+      await this.log(operationId, sequence + 1, message, { phase: 'completed', outcome: 'failed', subtaskId, reasonCode: 'urgent_no_changes' })
+      return
+    }
+    if (dirty) {
+      await this.runGit(execution.repoPath, [
+        '-c', 'user.name=motor-urgente', '-c', 'user.email=motor@gerenteagentes.local',
+        'commit', '-m', `motor(urgente): ${execution.taskTitle.slice(0, 200)} [tarefa ${execution.taskId} / subtarefa ${subtaskId}]`,
+      ])
+    }
+    const remote = execution.gitRemote || 'origin'
+    // Publica na branch efetivamente checkoutada no diretório-base (fallback:
+    // baseBranch) — nunca reescreve uma branch diferente da que foi testada.
+    const currentBranch = await this.gitCurrentBranch(execution.repoPath)
+    const targetBranch = currentBranch && currentBranch !== 'HEAD' ? currentBranch : execution.baseBranch
+    await this.runGit(execution.repoPath, ['push', remote, `HEAD:${targetBranch}`], Number(process.env.MOTOR_URGENT_PUSH_TIMEOUT_MS || 180_000))
+    const finalHead = await this.gitRevParseHead(execution.repoPath)
+    const completion = await this.repository.completeUrgentExecution(execution, message, { commitSha: finalHead, responseText })
+    await this.recordEvent(message.taskId, completion.next.type, { subtaskId, executionId: message.executionId, success: true, urgente: true, commitSha: finalHead, ...(completion.alreadyVerified ? { alreadyVerified: true } : {}) })
+    await this.repository.closeDevelopmentSession?.(subtaskId, context.sessionId, context.sessionKey, true)
+    if (!completion.alreadyVerified) await this.repository.clearReadLoopIncidents?.(subtaskId)
+    await this.log(operationId, sequence + 1, message, {
+      phase: 'completed', outcome: 'succeeded', subtaskId, reasonCode: 'urgent_delivered',
+      result: { commitSha: finalHead, nextMessageType: completion.next.type, alreadyVerified: completion.alreadyVerified === true },
+    })
+  }
+
+  /**
+   * Gate mínimo da urgente (decisão #2 — "tem que estar buildando e não pode
+   * ficar fora do ar"): build configurado + typecheck (`tsconfig.json`
+   * presente). Sem os dois meios disponíveis o gate FALHA — a urgente não pode
+   * ir ao ar às cegas.
+   */
+  private async runUrgentQualityGate(execution: SubtaskExecutionContext): Promise<{ passed: boolean; detail: string }> {
+    const cwd = execution.repoPath
+    const timeoutMs = Number(process.env.MOTOR_URGENT_GATE_TIMEOUT_MS || 900_000)
+    const steps: Array<{ label: string; file: string; args: string[] }> = []
+    const buildCommand = String(execution.buildCommand ?? '').trim()
+    if (buildCommand) steps.push({ label: 'build', file: '/bin/sh', args: ['-c', buildCommand] })
+    let tsconfigPresent = false
+    try {
+      await access(resolve(cwd, 'tsconfig.json'))
+      tsconfigPresent = true
+    } catch { /* sem tsconfig raiz */ }
+    if (tsconfigPresent) steps.push({ label: 'typecheck', file: 'npx', args: ['--no-install', 'tsc', '--noEmit'] })
+    if (steps.length === 0) {
+      return { passed: false, detail: 'sem build_command configurado nem tsconfig.json no diretório-base — gate mínimo não pode ser garantido' }
+    }
+    const execFileAsync = promisify(execFile)
+    for (const step of steps) {
+      try {
+        await execFileAsync(step.file, step.args, { cwd, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, CI: 'true' } })
+      } catch (error) {
+        const output = [
+          (error as { stdout?: string }).stdout ?? '',
+          (error as { stderr?: string }).stderr ?? '',
+          error instanceof Error ? error.message : String(error),
+        ].join('\n').trim()
+        return { passed: false, detail: `${step.label}: ${output.slice(-4000)}` }
+      }
+    }
+    return { passed: true, detail: `${steps.map(step => step.label).join(' + ')} verdes` }
+  }
+
+  private async runGit(cwd: string, args: string[], timeoutMs = 120_000): Promise<string> {
+    const execFileAsync = promisify(execFile)
+    const { stdout } = await execFileAsync('git', args, { cwd, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 })
+    return String(stdout ?? '').trim()
+  }
+
+  private async gitRevParseHead(cwd: string): Promise<string> {
+    return this.runGit(cwd, ['rev-parse', 'HEAD'])
+  }
+
+  private async gitCurrentBranch(cwd: string): Promise<string> {
+    return this.runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
+  }
+
+  private urgentPromptAddendum(execution: SubtaskExecutionContext): string {
+    return [
+      '',
+      '## ⚠️ MODO URGENTE — EXECUÇÃO DIRETA NA BASE',
+      `Este trabalho ocorre diretamente no diretório-base \`${execution.repoPath}\` (branch \`${execution.baseBranch}\`), sem worktree e sem análise em etapas.`,
+      '- NÃO crie worktree nem branch nova; o workspace autorizado acima é o único diretório de trabalho.',
+      '- NÃO execute `git push`: quem publica a entrega é o Motor, após o gate de qualidade (build + typecheck).',
+      '- Commits locais são permitidos mas opcionais: ao final o Motor faz `git add -A` e commita TUDO o que estiver alterado no diretório (decisão explícita do proprietário).',
+      '- NÃO reverta nem descarte alterações pré-existentes de terceiros no diretório: elas fazem parte da entrega desta urgente.',
+      '- Cumpra os critérios de aceitação e termine a resposta com o marcador padrão ::DONE:: (ou ::NO_CHANGES:: se, e somente se, nada precisar mudar).',
+    ].join('\n')
+  }
+
   private async deferConflictingExecution(
     operationId: string,
     message: QueueMessage,
@@ -678,6 +1057,10 @@ export class SubtaskExecutionConsumer {
       execution.completionKind === null,
       ...(execution.completionKind ? [execution.completionKind] : []),
     )
+    if (execution.urgente) {
+      await this.recoverUrgentCompletion(operationId, input, execution, context, result)
+      return
+    }
     const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
       ? await this.repository.completeNoCodeExecution(execution, input.message, result.response ?? input.response, result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, input.message, result)
@@ -690,6 +1073,45 @@ export class SubtaskExecutionConsumer {
       phase: 'completed', outcome: result.success ? 'succeeded' : 'failed', subtaskId,
       result: { recovered: true, nextMessageId: next.messageId, nextMessageType: next.type },
     })
+  }
+
+  /**
+   * Recuperação de urgente (sessão concluída que o motor não viu fechar):
+   * reentra pela própria lane via acquire reentrante do lock
+   * `urgente-<taskId>` e finaliza com o mesmo `finalizeUrgentDelivery` do
+   * caminho vivo — gate, add -A, commit, push e transação terminal.
+   */
+  private async recoverUrgentCompletion(
+    operationId: string,
+    input: { message: QueueMessage; response: string; sessionId?: string; sessionKey?: string },
+    execution: SubtaskExecutionContext,
+    context: PrimitiveContext,
+    result: WorkerResult,
+  ): Promise<void> {
+    const subtaskId = execution.subtaskId
+    const owner = this.urgentLockOwner(input.message)
+    const lock = this.deployLock
+    if (!lock?.acquireDeployLock || !lock.releaseDeployLock) {
+      throw new Error('Lane urgente indisponível durante recuperação: deployLock sem acquireDeployLock/releaseDeployLock')
+    }
+    const acquired = await lock.acquireDeployLock(owner, `urgente-recuperacao:${execution.taskTitle.slice(0, 160)}`)
+    if (!acquired) {
+      // Lock nas mãos de um batch de deploy: lança para o reconciler tentar de
+      // novo no próximo ciclo — melhor atraso honesto que publicar às cegas.
+      throw new Error('urgent lock ocupado durante recuperação; nova tentativa no próximo ciclo do reconciler')
+    }
+    try {
+      if (!result.success) {
+        const next = await this.repository.finishExecution(execution, input.message, result)
+        await this.recordEvent(input.message.taskId, next.type, { subtaskId, executionId: input.message.executionId, success: false, urgente: true, recovered: true })
+        await this.repository.closeDevelopmentSession?.(subtaskId, input.sessionId ?? context.sessionId, input.sessionKey ?? context.sessionKey, false)
+        await this.log(operationId, 2, input.message, { phase: 'completed', outcome: 'failed', subtaskId, reasonCode: 'urgent_recovered_failed' })
+        return
+      }
+      await this.finalizeUrgentDelivery(operationId, 2, input.message, execution, context, result.response ?? input.response)
+    } finally {
+      await lock.releaseDeployLock(owner)
+    }
   }
 
   /** Conclui uma sessão de correção de baseline entregue pelo timeout local. */

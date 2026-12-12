@@ -1,5 +1,12 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { AnalystConsole, AnalystSession } from '../analysis/ConsoleAnalystRunner.js'
+import {
+  classifyFailureSignature,
+  isBudgetFailureSignature,
+  budgetResumeLines,
+  failureSignatureLabel,
+  type FailureSignature,
+} from '../shared/failureSignature.js'
 import { createQueueMessage, type QueueMessage } from '../queue/QueueMessage.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { MySqlDevelopmentExecutionRepository } from './DevelopmentExecutionRepository.js'
@@ -23,6 +30,7 @@ interface RecoveryRow extends RowDataPacket {
   subtask_status: string
   completion_nudge_count: number | string
   completion_nudged_at: Date | string | null
+  budget_resume_count: number | string
   no_progress_touch_count: number | string
 }
 
@@ -32,6 +40,12 @@ export interface DevelopmentSessionRecoveryConfig {
   loopRepeatThreshold?: number
   maxCompletionNudges?: number
   completionNudgeCooldownMs?: number
+  /**
+   * Teto de retomadas por parede de orçamento (contexto/saída/timeout) sem
+   * consumir o protocolo de conclusão nem promover modelo (subtarefa 2134,
+   * 2026-12-12). Env `MOTOR_BUDGET_RESUMES`, default 2.
+   */
+  budgetResumeLimit?: number
   maxNoProgressTouches?: number
   noProgressAlertThreshold?: number
   taskEvents?: TaskEventSink
@@ -45,6 +59,7 @@ export class DevelopmentSessionRecoveryReconciler {
   private readonly loopRepeatThreshold: number
   private readonly maxCompletionNudges: number
   private readonly completionNudgeCooldownSeconds: number
+  private readonly budgetResumeLimit: number
   private readonly maxNoProgressTouches: number
   private readonly noProgressAlertThreshold: number
   private timer: NodeJS.Timeout | null = null
@@ -62,6 +77,7 @@ export class DevelopmentSessionRecoveryReconciler {
     this.loopRepeatThreshold = config.loopRepeatThreshold ?? 5
     this.maxCompletionNudges = config.maxCompletionNudges ?? 2
     this.completionNudgeCooldownSeconds = Math.max(1, Math.round((config.completionNudgeCooldownMs ?? 300_000) / 1000))
+    this.budgetResumeLimit = Math.max(1, Math.floor(config.budgetResumeLimit ?? Number(process.env.MOTOR_BUDGET_RESUMES ?? 2)))
     this.maxNoProgressTouches = Math.max(1, Math.floor(config.maxNoProgressTouches ?? 30))
     this.noProgressAlertThreshold = Math.min(
       this.maxNoProgressTouches,
@@ -90,7 +106,8 @@ export class DevelopmentSessionRecoveryReconciler {
                   WHERE e.subtarefa_id = s.id AND e.phase = 'development'
                     AND e.expires_at > NOW()
                ) AS development_lease_alive,
-               mas.completion_nudge_count, mas.completion_nudged_at, mas.no_progress_touch_count,
+               mas.completion_nudge_count, mas.completion_nudged_at, mas.budget_resume_count,
+               mas.no_progress_touch_count,
                (SELECT tr.id FROM test_runs tr
                  WHERE tr.tarefa_id = s.tarefa_id AND tr.subtarefa_id = s.id AND tr.phase = 'baseline'
                  ORDER BY tr.finished_at DESC, tr.id DESC LIMIT 1) AS baseline_run_id
@@ -215,6 +232,15 @@ export class DevelopmentSessionRecoveryReconciler {
       return
     }
     if (status.isFailed) {
+      // Parede de orçamento registrada como falha do run (ex.: 'request timed
+      // out'): a sessão preserva contexto/worktree — retomar na MESMA sessão
+      // com orçamento próprio, em vez de requeue com outro modelo
+      // (subtarefa 2134, 2026-12-12).
+      const failedSignature = classifyFailureSignature({ text: status.error })
+      if (isBudgetFailureSignature(failedSignature) && row.subtask_status === 'running') {
+        await this.requestBudgetResume(row, taskId, session, failedSignature, status.error ?? undefined)
+        return
+      }
       if (row.subtask_status === 'running') await this.requeue(row, taskId, `development_session_failed:${status.error ?? 'unknown'}`)
       else await this.close(row, 'failed', 'legacy_development_session_failed')
       return
@@ -241,7 +267,20 @@ export class DevelopmentSessionRecoveryReconciler {
     }
 
     if (!status.lastResponse || !/::DONE::/i.test(status.lastResponse)) {
-      await this.requestCompletionProtocol(row, taskId, session, status.lastResponse ? 'missing_done_marker' : 'missing_final_response')
+      // Classificação determinística antes de acusar violação de protocolo:
+      // parede de orçamento (compactação, stop=length visível via
+      // finishReason, timeout do Gateway em lastRunError) pertence à mesma
+      // sessão com contador próprio — não queima os nudges de protocolo nem
+      // promove modelo (subtarefa 2134, 2026-12-12).
+      const signature = classifyFailureSignature({
+        text: status.lastResponse ?? status.lastRunError ?? undefined,
+        finishReason: status.finishReason,
+      })
+      if (isBudgetFailureSignature(signature)) {
+        await this.requestBudgetResume(row, taskId, session, signature, status.lastRunError ?? status.lastResponse ?? undefined)
+        return
+      }
+      await this.requestCompletionProtocol(row, taskId, session, status.lastResponse ? 'missing_done_marker' : 'missing_final_response', signature)
       return
     }
 
@@ -287,13 +326,15 @@ export class DevelopmentSessionRecoveryReconciler {
     taskId: string,
     session: AnalystSession,
     reason: 'missing_done_marker' | 'missing_final_response',
+    signature?: FailureSignature,
   ): Promise<void> {
     if (Number(row.completion_nudge_count ?? 0) >= this.maxCompletionNudges) {
-      const message = `Sessão DEV encerrada ${this.maxCompletionNudges} vez(es) sem ::DONE:: (${reason}); intervenção humana necessária.`
+      const message = `Sessão DEV encerrada ${this.maxCompletionNudges} vez(es) sem ::DONE:: (${reason}${signature ? `; última assinatura: ${failureSignatureLabel(signature)}` : ''}); intervenção humana necessária.`
       await this.repository.blockIncompleteDevelopmentSession(taskId, Number(row.subtarefa_id), String(row.execution_id), message)
       await this.close(row, 'failed', 'development_completion_protocol_exhausted')
       await this.record(taskId, 'development_completion_protocol_exhausted', {
         sessionId: row.session_id, subtaskId: row.subtarefa_id, reason, attempts: Number(row.completion_nudge_count),
+        ...(signature ? { signature } : {}),
       })
       return
     }
@@ -329,6 +370,75 @@ export class DevelopmentSessionRecoveryReconciler {
       await this.pool.query(
         `UPDATE motor_agent_sessions
             SET completion_nudge_count=GREATEST(completion_nudge_count-1, 0), completion_nudged_at=NULL
+          WHERE id=? AND status='active'`,
+        [row.session_id],
+      )
+      throw error
+    }
+  }
+
+  /**
+   * Retomada por parede de orçamento (subtarefa 2134, 2026-12-12): o run parou
+   * por contexto/compactação, limite de saída ou timeout do Gateway — o
+   * trabalho e o contexto sobreviveram na sessão. Não confunde com o
+   * protocolo de conclusão: contador próprio (`budget_resume_count`,
+   * migration 0127) com o mesmo cooldown, mensagem com a remediação
+   * específica da parede, e esgotamento vira bloqueio HONESTO (diagnóstico da
+   * parede + evidência) para triagem do monitor — não acusação genérica de
+   * "sem ::DONE::".
+   */
+  private async requestBudgetResume(
+    row: RecoveryRow,
+    taskId: string,
+    session: AnalystSession,
+    signature: FailureSignature,
+    evidence?: string,
+  ): Promise<void> {
+    if (Number(row.budget_resume_count ?? 0) >= this.budgetResumeLimit) {
+      const message = `Sessão DEV esgotou ${this.budgetResumeLimit} retomada(s) por parede de orçamento (${failureSignatureLabel(signature)}); última evidência: ${String(evidence ?? 'sem mensagem').replace(/\s+/g, ' ').slice(0, 240)}; intervenção necessária.`
+      await this.repository.blockIncompleteDevelopmentSession(taskId, Number(row.subtarefa_id), String(row.execution_id), message)
+      await this.close(row, 'failed', 'development_budget_exhausted')
+      await this.record(taskId, 'development_budget_exhausted', {
+        sessionId: row.session_id, subtaskId: row.subtarefa_id, signature,
+        budgetResumes: Number(row.budget_resume_count), protocolNudges: Number(row.completion_nudge_count ?? 0),
+      })
+      return
+    }
+    const [claim] = await this.pool.query<ResultSetHeader>(
+      `UPDATE motor_agent_sessions
+          SET budget_resume_count=budget_resume_count+1,
+              budget_resumed_at=NOW(),
+              last_failure_signature=?,
+              last_activity_at=NOW()
+        WHERE id=? AND status='active'
+          AND budget_resume_count < ?
+          AND (budget_resumed_at IS NULL OR budget_resumed_at <= DATE_SUB(NOW(), INTERVAL ? SECOND))`,
+      [signature, row.session_id, this.budgetResumeLimit, this.completionNudgeCooldownSeconds],
+    )
+    if (claim.affectedRows !== 1) {
+      await this.touch(row.session_id)
+      return
+    }
+    try {
+      await this.consoleAdapter.sendMessage({
+        sessionId: session.sessionId,
+        message: [
+          `A execução anterior foi encerrada por uma limitação de infraestrutura (${failureSignatureLabel(signature)}), não por escolha sua.`,
+          ...budgetResumeLines(signature),
+          'Retome o trabalho já realizado neste mesmo worktree, conclua as validações necessárias e responda com um resumo final.',
+          'Inclua obrigatoriamente o marcador ::DONE:: na resposta final.',
+        ].join('\n'),
+      })
+      await this.record(taskId, 'development_budget_resume', {
+        sessionId: row.session_id, subtaskId: row.subtarefa_id, signature,
+        attempt: Number(row.budget_resume_count) + 1,
+      })
+    } catch (error) {
+      // Mesma semântica do protocolo: a reserva evita duplicidade; em falha de
+      // transporte devolve o contador para o próximo ciclo tentar a mesma sessão.
+      await this.pool.query(
+        `UPDATE motor_agent_sessions
+            SET budget_resume_count=GREATEST(budget_resume_count-1, 0), budget_resumed_at=NULL
           WHERE id=? AND status='active'`,
         [row.session_id],
       )

@@ -78,12 +78,14 @@ const CONTRATO_INGEST = {
         tipo: `string, opcional — um de: ${TIPOS_TAREFA.join(', ')} (default: desenvolvimento)`,
         external_id: 'string, opcional (máx. 64) — chave de idempotência; repetição devolve a tarefa existente com created:false',
         autoStart: 'boolean, opcional — default false (tarefa nasce pausada; iniciar é ação humana pela UI)',
+        urgente: 'boolean, opcional — default false. true = modo urgente: pula análise/subtarefas, executa direto na branch base segurando a trava única de deploy (bloqueia merges enquanto roda), com piso mínimo build+tsc antes de commit e deploy de urgência. Apenas uma urgente não terminal por projeto (segunda → 409); exige tipo="desenvolvimento" omitido ou explícito (outro tipo → 400, pois o deploy de urgência só aceita desenvolvimento).',
         funcionalidadeId: 'number, opcional — vincula a tarefa a uma funcionalidade (bloco de deploy) do mesmo projeto',
       },
       respostas: {
         '201': 'tarefa criada ({ created: true, ...tarefa })',
         '200': 'external_id já existia — tarefa devolvida sem duplicar ({ created: false, ...tarefa })',
         '400': 'validação (título ausente, managedProjectId inválido/inativo, tipo fora do enum, external_id > 64)',
+        '409': 'já existe uma tarefa urgente não terminal no projeto (trava de urgência única)',
         '401': 'token ausente/inválido',
         '503': 'MOTOR_TASK_INGEST_TOKEN não configurado no servidor',
       },
@@ -177,6 +179,7 @@ export class MotorIngestController {
       tipo?: string;
       external_id?: string;
       autoStart?: boolean;
+      urgente?: boolean;
       funcionalidadeId?: number | null;
     },
   ) {
@@ -199,6 +202,7 @@ export class MotorIngestController {
       tipo: body?.tipo as (typeof TIPOS_TAREFA)[number] | undefined,
       externalId: body?.external_id,
       autoStart: body?.autoStart,
+      urgente: body?.urgente,
       funcionalidadeId: body?.funcionalidadeId ?? null,
       ator: 'motor-ingest',
     });

@@ -1411,6 +1411,14 @@ export class GerenteAgentesService {
        * preserva a auto-geração `task-p<managedProjectId>-<id>`.
        */
       externalId?: string;
+      /**
+       * Modo urgente (task-p16, 2026-12-12): a tarefa pula a análise com
+       * subtarefas e executa direto na branch base, segurando a trava única
+       * de deploy durante toda a execução. Apenas UMA urgente não terminal
+       * pode existir por projeto gerenciado — a criação da segunda é
+       * rejeitada enquanto a primeira não for concluída/cancelada/falhou.
+       */
+      urgente?: boolean;
     },
   ) {
     // O token seleciona o banco/tenant. A FK abaixo seleciona um projeto
@@ -1424,6 +1432,40 @@ export class GerenteAgentesService {
     }
     const titulo = input.titulo?.trim() ?? '';
     if (!titulo) throw new BadRequestException('Título da tarefa é obrigatório');
+
+    // Trava de urgência única (task-p16): urgente demais é só mais um jeito
+    // de furar fila. A serialização dura é o motor_deploy_lock (dono
+    // `urgente-<external_id>`) durante a execução; esta checagem recusa a
+    // CRIAÇÃO de uma segunda urgente não terminal no mesmo projeto gerenciado
+    // (concluída/cancelada/falhou liberam o slot).
+    if (input.urgente === true) {
+      // Deploy de urgência passa pelo DeployConsumer, que só aceita tarefas
+      // `tipo='desenvolvimento'` (getEligibleTask). Recusar na entrada é mais
+      // honesto do que entregar uma urgente que verified e nunca deploya.
+      if (input.tipo !== undefined && input.tipo !== null && input.tipo !== 'desenvolvimento') {
+        throw new BadRequestException(
+          'Tarefa urgente exige tipo "desenvolvimento" — o deploy de urgência só é elegível para tarefas de desenvolvimento.',
+        );
+      }
+      const [urgenteAtiva] = await db
+        .select({ id: tarefas.id, externalId: tarefas.externalId, titulo: tarefas.titulo })
+        .from(tarefas)
+        .leftJoin(taskRuntimeFacts, eq(taskRuntimeFacts.tarefaId, tarefas.id))
+        .where(
+          and(
+            eq(tarefas.projetoId, managedProjectId),
+            eq(tarefas.urgente, true),
+            sql`(${taskRuntimeFacts.terminalStatus} IS NULL)`,
+          ),
+        )
+        .limit(1);
+      if (urgenteAtiva) {
+        throw new ConflictException(
+          `Já existe uma tarefa urgente não terminal (id=${urgenteAtiva.id}, external_id=${urgenteAtiva.externalId}, "${urgenteAtiva.titulo.slice(0, 60)}"). ` +
+            'Conclua ou cancele a urgente ativa antes de criar outra.',
+        );
+      }
+    }
 
     // Idempotência do ingest (task-p2-1267): rotas autenticadas nunca passam
     // por aqui (não enviam externalId). A consulta prévia ao INSERT garante que
@@ -1516,6 +1558,7 @@ export class GerenteAgentesService {
         dependsOnTaskId: dependencyIds[0] ?? null,
         funcionalidadeId: funcionalidadeIdParaInserir,
         autoStart: input.autoStart ?? false,
+        urgente: input.urgente === true,
         // Tarefas novas são criadas em PAUSA (paused_at definido).
         // O status derivado será 'planned', mas a tarefa não executa até ser retomada.
         pausedAt: new Date(),

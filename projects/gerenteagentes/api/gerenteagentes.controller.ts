@@ -279,6 +279,8 @@ export class GerenteAgentesController {
       dependsOnTaskId?: number | null;
       dependsOnTaskIds?: number[];
       autoStart?: boolean;
+      /** Modo urgente (task-p16): execução direta na base com trava única. */
+      urgente?: boolean;
       funcionalidadeId?: number | null;
     },
     @CurrentUser() usuario?: UsuarioAutenticado,
@@ -292,6 +294,7 @@ export class GerenteAgentesController {
       dependsOnTaskId: body.dependsOnTaskId,
       dependsOnTaskIds: body.dependsOnTaskIds,
       autoStart: body.autoStart,
+      urgente: body.urgente,
       funcionalidadeId: body.funcionalidadeId ?? null,
       ator: usuario?.email || usuario?.username || String(usuario?.id ?? 'usuario'),
     });

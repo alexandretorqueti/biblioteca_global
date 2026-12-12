@@ -45,6 +45,13 @@ export interface ActiveExecutionSweeperConfig {
    */
   reviewLeaseGraceMs?: number
   /**
+   * Modo urgente (Fase B): janela de graça (ms) antes de liberar a lock
+   * `urgente-<taskId>` cujo ciclo não tem mais subtarefa `running` na tarefa
+   * (crash entre terminal/push, bloqueio, ou finalização manual). Default:
+   * 120 segundos. Zero desliga a varredura.
+   */
+  urgentLockGraceMs?: number
+  /**
    * Porta de wake injetada pelo start.ts (task-p2-1235 subtarefa 1991):
    * recebe a MESMA conexão da transação que removeu os leases 'review'
    * vencidos e devolve quantas tarefas foram acordadas. A implementação
@@ -112,6 +119,7 @@ export class ActiveExecutionSweeper {
   private readonly intervalMs: number
   private readonly workerLeaseGraceMs: number
   private readonly reviewLeaseGraceMs: number
+  private readonly urgentLockGraceMs: number
   private readonly wakeOnReviewSweep?: ReviewCapacityWakePort
   private timer: NodeJS.Timeout | null = null
   private reconciling = false
@@ -126,6 +134,7 @@ export class ActiveExecutionSweeper {
       0,
       config.reviewLeaseGraceMs ?? config.workerLeaseGraceMs ?? 120_000,
     )
+    this.urgentLockGraceMs = Math.max(0, config.urgentLockGraceMs ?? 120_000)
     this.wakeOnReviewSweep = config.wakeOnReviewSweep
   }
 
@@ -171,6 +180,12 @@ export class ActiveExecutionSweeper {
       // caminho DEV; sem linhas vencidas o bloco é no-op idempotente).
       await this.sweepReviewLeases(summary)
 
+      // Modo urgente (Fase B): lock `urgente-<taskId>` órfã (dono morreu entre
+      // o terminal e o release, ou a tarefa foi bloqueada/encerrada com a
+      // subtarefa fora de `running`). Sem esta varredura, a trava única da
+      // urgente viraria barreira eterna contra todo o pipeline.
+      await this.sweepUrgentDeployLock()
+
       console.log(JSON.stringify({ event: 'active_execution_sweep', ...summary }))
     } catch (error) {
       // Falha de banco não derruba o processo nem o timer (padrão dos
@@ -190,6 +205,39 @@ export class ActiveExecutionSweeper {
    * idempotente). Falha de banco propaga para o catch do ciclo, que loga via
    * console.warn sem derrubar o timer; o rollback libera os locks da transação.
    */
+  /**
+   * Libera a lock singleton de deploy quando o dono é uma urgente órfã:
+   * `locked_by = 'urgente-<taskId>'` e a tarefa não tem mais nenhuma subtarefa
+   * `running`. O join aceita tanto o `external_id` quanto o id numérico no
+   * sufixo (o dono é montado a partir do taskId da mensagem). A janela de
+   * graça evita caçar uma lock adquirida neste exato segundo. Idempotente e
+   * silencioso quando nada casa.
+   */
+  private async sweepUrgentDeployLock(): Promise<void> {
+    if (this.urgentLockGraceMs <= 0) return
+    const graceSeconds = Math.ceil(this.urgentLockGraceMs / 1000)
+    const [result] = await this.pool.query<ResultSetHeader>(
+      `UPDATE motor_deploy_lock l
+         JOIN tarefas t
+           ON t.external_id = SUBSTRING(l.locked_by, 9)
+           OR CAST(t.id AS CHAR) = SUBSTRING(l.locked_by, 9)
+         SET l.locked = FALSE, l.locked_at = NULL, l.locked_by = NULL, l.reason = NULL
+       WHERE l.id = 1
+         AND l.locked = TRUE
+         AND l.locked_by LIKE 'urgente-%'
+         AND (l.locked_at IS NULL OR l.locked_at < DATE_SUB(NOW(), INTERVAL ? SECOND))
+         AND NOT EXISTS (
+           SELECT 1 FROM subtarefas s
+            WHERE s.tarefa_id = t.id AND s.status = 'running'
+         )`,
+      [graceSeconds],
+    )
+    const released = Number((result as { affectedRows?: number } | undefined)?.affectedRows ?? 0)
+    if (released > 0) {
+      console.log(JSON.stringify({ event: 'urgent_deploy_lock_swept', released }))
+    }
+  }
+
   private async sweepReviewLeases(summary: ActiveExecutionSweepSummary): Promise<void> {
     const graceSeconds = Math.ceil(this.reviewLeaseGraceMs / 1000)
     const connection = await this.pool.getConnection()
