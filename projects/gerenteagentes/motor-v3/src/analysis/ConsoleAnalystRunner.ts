@@ -41,6 +41,19 @@ export interface ConsoleSessionStatus {
   error?: string
   activity?: { fingerprint?: string; repeatedToolCalls: number }
   /**
+   * `stopReason` da última mensagem assistant quando o run concluiu (ex.:
+   * 'length' = resposta cortada pelo limite de saída — subtarefa 2134,
+   * 2026-12-12). Consumidores de continuação distinguem parede de orçamento
+   * de violação de protocolo sem reconsultar o histórico.
+   */
+  finishReason?: string
+  /**
+   * Nota de erro do próprio describe quando o run terminou SEM resposta final
+   * (ex.: 'request timed out' do Gateway). Preserva a evidência da parede de
+   * tempo no estado completo, onde antes só existia `{ isComplete: true }`.
+   */
+  lastRunError?: string
+  /**
    * Lane da sessão ocupada: o Console expõe um run ainda em execução
    * (`hasActiveRun === true`). Sinal já detectado internamente por
    * `getSessionStatus` e antes descartado. Consumidores de retomada (ex.:

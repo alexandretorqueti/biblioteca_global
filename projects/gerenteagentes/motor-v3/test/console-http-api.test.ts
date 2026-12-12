@@ -396,7 +396,9 @@ describe('ConsoleHttpApi', () => {
 
     // A resposta truncada é recuperada e entregue ao parser; o fluxo de
     // correção do runner cuida de pedir o reenvio se o JSON estiver inválido.
-    await expect(api.getSessionStatus(session)).resolves.toEqual({ isComplete: true, lastResponse: '{"subtarefas":[{"seq":1' })
+    // A parede de saída agora é um fato exposto no status (subtarefa 2134):
+    // consumidores de continuação distinguem 'length' de violação de protocolo.
+    await expect(api.getSessionStatus(session)).resolves.toEqual({ isComplete: true, lastResponse: '{"subtarefas":[{"seq":1', finishReason: 'length' })
   })
 
   it('consome falha terminal do run atual sem resposta final mesmo dentro da tolerância', async () => {

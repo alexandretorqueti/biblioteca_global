@@ -191,7 +191,7 @@ export const waitForCompletion: PrimitiveDefinition = {
       let transientPollErrors = 0
 
       while (Date.now() - startTime < timeout) {
-        let status: { isComplete?: boolean; isFailed?: boolean; error?: string; lastResponse?: string }
+        let status: { isComplete?: boolean; isFailed?: boolean; error?: string; lastResponse?: string; finishReason?: string; lastRunError?: string }
         try {
           status = await context.consoleApi.getSessionStatus(context.sessionId)
           transientPollErrors = 0
@@ -220,7 +220,14 @@ export const waitForCompletion: PrimitiveDefinition = {
 
         if (status.isComplete) {
           context.logger?.info('Run completado', { sessionId: context.sessionId })
-          return { success: true, data: { response: status.lastResponse } }
+          return {
+            success: true,
+            data: {
+              response: status.lastResponse,
+              ...(status.finishReason ? { finishReason: status.finishReason } : {}),
+              ...(status.lastRunError ? { lastRunError: status.lastRunError } : {}),
+            },
+          }
         }
 
         if (status.isFailed) {

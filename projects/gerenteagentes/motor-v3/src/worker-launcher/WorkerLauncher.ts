@@ -15,6 +15,13 @@ import type { FeatureFixExhaustedHook } from '../features/feature-fix-exhausted.
 import type { LoopAbortSignal } from '../execution/ReadLoopGuard.js'
 import { buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
 import {
+  classifyFailureSignature,
+  isBudgetFailureSignature,
+  budgetResumeLines,
+  failureSignatureLabel,
+  type FailureSignature,
+} from '../shared/failureSignature.js'
+import {
   REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON,
   buildReviewRebriefLines,
   type ReviewAttemptOutcome,
@@ -81,6 +88,15 @@ export interface WorkerLauncherConfig {
    * tentativa da cadeia. Ao exceder, a tentativa volta a ser consumida.
    */
   maxNoAnswerNudges?: number
+  /**
+   * Orçamento de retomadas na MESMA sessão quando o run para por parede de
+   * orçamento (contexto/compaction, `stop=length`, timeout do Gateway) — a
+   * falha NÃO é do modelo e promover pela cadeia só queima slots de
+   * capacidade (incidente subtarefa 2134, 2026-12-12). Ao exceder, a
+   * tentativa volta a ser consumida e a cadeia pode evoluir (comportamento
+   * histórico). Default via env `MOTOR_BUDGET_RECOVERIES` (2).
+   */
+  maxBudgetRecoveries?: number
   sandboxRoot: string // Raiz de worktrees montada (opção a)
   /** Roteia a decisão terminal H6/H7 pelo catálogo quando fornecido. */
   governedFailureHandler?: GovernedFailureHandler
@@ -309,6 +325,7 @@ export class WorkerLauncher {
       globalTimeoutMs: config.globalTimeoutMs ?? Number(process.env.MOTOR_WORKER_GLOBAL_TIMEOUT_MS ?? 5_100_000), // 85 minutos
       handoffSessionOnTimeout: config.handoffSessionOnTimeout ?? false,
       maxNoAnswerNudges: config.maxNoAnswerNudges ?? 2,
+      maxBudgetRecoveries: config.maxBudgetRecoveries ?? positiveInt(process.env.MOTOR_BUDGET_RECOVERIES, 2),
       sandboxRoot: config.sandboxRoot ?? '/data/workspace/agentes/motor-v3/worktrees',
       governedFailureHandler: config.governedFailureHandler,
       onFeatureFixExhausted: config.onFeatureFixExhausted,
@@ -346,6 +363,10 @@ export class WorkerLauncher {
     let correctiveContext = ''
     let continuationPrompt: string | null = null
     let noAnswerNudges = 0
+    // Contador próprio de retomadas por parede de orçamento (não confunde com
+    // nudges de protocolo nem consome tentativas da cadeia enquanto houver
+    // orçamento — subtarefa 2134).
+    let budgetRecoveries = 0
     let wrongCheckoutDiagnostic: WrongCheckoutDiagnostic | undefined
     let reusableSessionModel: string | undefined
     let legacyEvidenceRebriefIssued = false
@@ -826,6 +847,30 @@ export class WorkerLauncher {
           }
           context.logger?.error('Timeout ou erro ao aguardar', { error: waitResult.error })
           lastError = waitResult.error ?? 'Falha aguardando o programador'
+          // Parede de orçamento no erro do run (ex.: 'request timed out' do
+          // Gateway, compactação não recuperada): a sessão preserva contexto e
+          // worktree, e o modelo NÃO é o culpado — não registra falha de modelo
+          // (sem cooldown) e transfere o acompanhamento ao reconciliador, que
+          // retoma a MESMA sessão (subtarefa 2134, 2026-12-12).
+          const waitFailureSignature = classifyFailureSignature({ text: waitResult.error })
+          if (
+            this.config.handoffSessionOnTimeout
+            && isBudgetFailureSignature(waitFailureSignature)
+            && context.sessionId
+          ) {
+            context.logger?.warn('Falha de orçamento de execução no run DEV; transferindo retomada ao reconciliador (sem promover modelo)', {
+              sessionId: context.sessionId,
+              signature: waitFailureSignature,
+            })
+            failures.push({ attempt: attempts, ...(model ? { model } : {}), error: `Falha de orçamento (${failureSignatureLabel(waitFailureSignature)}): ${lastError}` })
+            return {
+              success: false,
+              sessionHandedOff: true,
+              error: lastError,
+              attempts,
+              ...(model ? { model } : {}),
+            }
+          }
           failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
           await this.recordModelFailure(model, lastError, onModelFailure)
           context.generation++
@@ -850,7 +895,13 @@ export class WorkerLauncher {
           noAnswerNudges++
           context.logger?.warn('Sessão encerrou sem resposta final; pedindo conclusão na mesma sessão', { attempts, noAnswerNudges })
           lastError = 'A sessão encerrou sem resposta final'
-          continuationPrompt = buildContinuationPrompt(taskDescription, context)
+          // Paredes sem resposta (ex.: timeout do Gateway registrado no
+          // describe como `lastRunError`): ensinar a remediação no nudge.
+          const noAnswerSignature = classifyFailureSignature({
+            text: typeof waitResult.data?.lastRunError === 'string' ? waitResult.data.lastRunError : undefined,
+            finishReason: typeof waitResult.data?.finishReason === 'string' ? waitResult.data.finishReason : undefined,
+          })
+          continuationPrompt = buildContinuationPrompt(taskDescription, context, isBudgetFailureSignature(noAnswerSignature) ? noAnswerSignature : undefined)
           reusableSessionModel = model
           attempts--
           continue
@@ -1044,6 +1095,33 @@ export class WorkerLauncher {
           // A sessão já contém o trabalho e o contexto. Nunca abrir outro DEV
           // apenas porque ele encerrou sem cumprir o protocolo de conclusão.
           // A próxima tentativa envia um pedido explícito à mesma sessão.
+          //
+          // Paredes de orçamento (subtarefa 2134, 2026-12-12): quando a
+          // resposta é o aviso de compactação não recuperada, o run parou em
+          // `stop=length` ou o texto denuncia timeout do Gateway, promover de
+          // modelo é inócuo — a parede é de contexto/saída/tempo, não de
+          // qualidade do agente. Pede-se continuação na MESMA sessão (com a
+          // remediação ensinada), estourando o orçamento de retomadas antes de
+          // voltar a consumir a cadeia.
+          const budgetSignature = classifyFailureSignature({
+            text: response,
+            finishReason: typeof waitResult.data?.finishReason === 'string' ? waitResult.data.finishReason : undefined,
+          })
+          if (isBudgetFailureSignature(budgetSignature) && budgetRecoveries < (this.config.maxBudgetRecoveries ?? 2)) {
+            budgetRecoveries++
+            lastError = `Parede de orçamento de execução (${failureSignatureLabel(budgetSignature)}); continuação pedida na mesma sessão`
+            context.logger?.warn('Run DEV parou por parede de orçamento; pedindo continuação na mesma sessão (tentativa não consumida)', {
+              attempts,
+              signature: budgetSignature,
+              budgetRecoveries,
+              maxBudgetRecoveries: this.config.maxBudgetRecoveries ?? 2,
+            })
+            failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
+            continuationPrompt = buildContinuationPrompt(taskDescription, context, budgetSignature)
+            reusableSessionModel = model
+            attempts--
+            continue
+          }
           context.logger?.info('Agente encerrou sem ::DONE::; solicitando conclusão na mesma sessão', { attempts })
           lastError = 'O programador encerrou sem o marcador ::DONE::'
           failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
@@ -1449,13 +1527,20 @@ export function hasExternalOperationEvidence(response: string): boolean {
  * Inclui o ensino do ::NO_CHANGES:: (incidente 1718): se não havia alteração a
  * fazer, a conclusão válida é relatório por extenso + ::DONE:: ::NO_CHANGES::.
  */
-export function buildContinuationPrompt(taskDescription: string | DevelopmentPrompt, context: PrimitiveContext): string {
+export function buildContinuationPrompt(
+  taskDescription: string | DevelopmentPrompt,
+  context: PrimitiveContext,
+  signature?: FailureSignature,
+): string {
   const original = normalizePrompt(taskDescription)
   return [
     original.context,
     original.header,
     '',
     'A execução anterior foi encerrada sem o protocolo de conclusão.',
+    // Quando a parede é conhecida (orçamento), ensinar a remediação específica
+    // é o que evita que a retomada esbarre na mesma parede (subtarefa 2134).
+    ...(signature ? budgetResumeLines(signature) : []),
     `Revise o trabalho já feito no workspace ${context.worktreePath}, conclua as validações necessárias e responda com um resumo final.`,
     'Inclua obrigatoriamente o marcador ::DONE:: na resposta final.',
     ...buildNoChangesInstruction(),
