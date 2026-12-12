@@ -710,6 +710,24 @@ export type VitrineCupomResgateHistorico = z.infer<
 // C7 — visão de usos por cupom (admin)
 // ============================================================================
 
+/**
+ * Status do pedido na visão de usos (1269/S5 — C7). Espelha o enum
+ * `pedidos.status` do schema do projeto; `optional()` porque é coluna de
+ * JOIN (o uso em si nunca depende dela) — consumidores antigos do contrato
+ * permanecem byte-compatíveis.
+ */
+export const vitrineCupomUsoStatusPedidoSchema = z.enum([
+  "criado",
+  "aguardando_pagamento",
+  "pago",
+  "provisionando",
+  "entregue",
+  "falha",
+])
+export type VitrineCupomUsoStatusPedido = z.infer<
+  typeof vitrineCupomUsoStatusPedidoSchema
+>
+
 /** Linha da visão de usos de um cupom (admin). */
 export const vitrineCupomUsoItemSchema = z
   .object({
@@ -719,6 +737,8 @@ export const vitrineCupomUsoItemSchema = z
     valorDescontadoCentavos: z.number().int().nonnegative(),
     snapshotRegras: vitrineCupomSnapshotRegrasSchema,
     criadoEm: z.string(),
+    /** `cupons_usos ⋈ pedidos` (1269/S5): status atual do pedido consumidor. */
+    statusPedido: vitrineCupomUsoStatusPedidoSchema.optional(),
   })
   .strict()
 export type VitrineCupomUsoItem = z.infer<typeof vitrineCupomUsoItemSchema>

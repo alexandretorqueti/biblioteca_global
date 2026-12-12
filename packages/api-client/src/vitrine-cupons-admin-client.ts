@@ -8,7 +8,7 @@
  *   POST /api/vitrine/admin/cupons/resgates/aprovar    → aprovarResgate (JSON strict)
  *   POST /api/vitrine/admin/cupons/resgates/recusar    → recusarResgate (JSON strict, motivo obrigatório)
  *   POST /api/vitrine/admin/cupons/resgates/marcar-pago→ marcarResgatePago (JSON strict, comprovante obrigatório)
- *   GET  /api/vitrine/admin/cupons/:id/usos            → listarUsos (?page=&pageSize=)
+ *   GET  /api/vitrine/admin/cupons/:id/usos            → listarUsos (?page=&pageSize=) — inclui statusPedido (join)
  *
  * Todas as rotas exigem o access token do projeto (`auth: "access"` —
  * JwtAuthGuard + ProjectScopeGuard + RolesGuard no backend; transições são
@@ -160,7 +160,7 @@ export class VitrineCuponsAdminClient {
     return validar(vitrineCupomResgateItemSchema, dados, "no pagamento do resgate")
   }
 
-  /** GET — usos do cupom (snapshot de regras congelado + pedidoId), paginado. */
+  /** GET — usos do cupom (snapshot de regras congelado + pedidoId + statusPedido), paginado. */
   async listarUsos(
     cupomId: number,
     params: VitrineCuponsAdminUsosParams = {},

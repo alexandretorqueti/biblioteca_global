@@ -49,6 +49,7 @@ const USO_ITEM = {
     capturadoEm: "2026-12-01T12:00:00.000Z",
   },
   criadoEm: "2026-12-10T12:00:00.000Z",
+  statusPedido: "entregue",
 }
 
 const USOS = { itens: [USO_ITEM], total: 1, page: 1, pageSize: 20 }
@@ -168,6 +169,7 @@ describe("VitrineCuponsAdminClient.listarUsos", () => {
       query: { page: 2, pageSize: 5 },
     })
     expect(lista.itens[0]?.snapshotRegras.codigo).toBe("PROMO10")
+    expect(lista.itens[0]?.statusPedido).toBe("entregue")
   })
 
   it("cupomId inválido ⇒ 400 local; resposta fora do contrato ⇒ INVALID_RESPONSE", async () => {

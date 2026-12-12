@@ -16,8 +16,9 @@
  * - POST marcar-pago — `aprovado → pago`, comprovante OBRIGATÓRIO: o asset
  *   precisa existir na tabela `assets` DESTE projeto (o database vem do
  *   token — existência no `projeto_<id>` = pertence ao projeto).
- * - GET usos por cupom — `cupons_usos` paginado com o snapshot de regras
- *   congelado no uso (contrato `vitrineCupomUsoListaSchema`).
+ * - GET usos por cupom — `cupons_usos ⋈ pedidos` paginado com o snapshot de
+ *   regras congelado no uso e o status atual do pedido consumidor
+ *   (contrato `vitrineCupomUsoListaSchema`).
  *
  * Máquina de estados ESTRITA: transição fora do permitido ⇒ 409 claro com o
  * status atual; resgate inexistente ⇒ 404. Cada mutação roda em transação
@@ -57,6 +58,7 @@ import {
   cupons,
   cuponsResgates,
   cuponsUsos,
+  pedidos,
 } from "../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VitrineCuponsCreditoService } from "./vitrine-cupons-credito.service"
@@ -350,11 +352,11 @@ export class VitrineCuponsAdminService {
   // ==========================================================================
 
   /**
-   * Usos do cupom (`cupons_usos`), mais recentes primeiro, com o snapshot de
-   * regras congelado no uso e o `pedidoId` do pedido que consumiu o desconto
-   * (o detalhe/status do pedido é lido pelo resource `pedidos` — o contrato
-   * `vitrineCupomUsoItemSchema` é strict e não carrega colunas do pedido).
-   * Cupom inexistente ⇒ 404.
+   * Usos do cupom (`cupons_usos ⋈ pedidos`), mais recentes primeiro, com o
+   * snapshot de regras congelado no uso, o `pedidoId` e o status atual do
+   * pedido que consumiu o desconto (critério C7 — a join é segura: a FK
+   * física `cupons_usos.pedido_id → pedidos.id` garante o par). Cupom
+   * inexistente ⇒ 404.
    */
   async listarUsos(params: {
     cupomIdBruto: unknown
@@ -388,8 +390,10 @@ export class VitrineCuponsAdminService {
         valorDescontadoCentavos: cuponsUsos.valorDescontadoCentavos,
         snapshotRegras: cuponsUsos.snapshotRegras,
         criadoEm: cuponsUsos.criadoEm,
+        statusPedido: pedidos.status,
       })
       .from(cuponsUsos)
+      .innerJoin(pedidos, eq(cuponsUsos.pedidoId, pedidos.id))
       .where(eq(cuponsUsos.cupomId, cupomId))
       .orderBy(desc(cuponsUsos.criadoEm), desc(cuponsUsos.id))
       .limit(pageSize)
@@ -406,6 +410,9 @@ export class VitrineCuponsAdminService {
               ? JSON.parse(linha.snapshotRegras)
               : linha.snapshotRegras,
           criadoEm: paraIso(linha.criadoEm) ?? new Date(0).toISOString(),
+          ...(linha.statusPedido != null
+            ? { statusPedido: String(linha.statusPedido) }
+            : {}),
         }),
       ),
       total,

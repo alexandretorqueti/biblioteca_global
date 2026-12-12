@@ -29,6 +29,7 @@ import {
   cuponsCreditos,
   cuponsResgates,
   cuponsUsos,
+  pedidos,
 } from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import { usuarios } from "../../../../../../database/schema"
 import type {
@@ -393,11 +394,27 @@ const usoRow = (over: Registro = {}): Registro => ({
   ...over,
 })
 
+/**
+ * Pedido mínimo para a join da visão de usos (1269/S5 — statusPedido).
+ * Ids 42..46 cobrem os usos semeados nos cenários.
+ */
+const pedidoRow = (id: number, status = "entregue"): Registro => ({
+  id,
+  nome_negocio: `negocio-${id}`,
+  status,
+})
+
 function seedPadrao(db: AdminDb): void {
   db.seed(cupons, [cupomRow()])
   db.seed(cuponsResgates, [resgateRow()])
   db.seed(cuponsCreditos, [creditoRow()])
   db.seed(cuponsUsos, [])
+  db.seed(
+    pedidos,
+    [42, 43, 44, 45, 46].map((id, i) =>
+      pedidoRow(id, i === 4 ? "aguardando_pagamento" : "entregue"),
+    ),
+  )
   db.seed(assets, [{ id: 300, tipo: "imagem" }])
 }
 
@@ -760,7 +777,7 @@ describe("VitrineCuponsAdminService.marcarResgatePago", () => {
 // ============================================================================
 
 describe("VitrineCuponsAdminService.listarUsos", () => {
-  it("lista usos com snapshot congelado + pedidoId, contrato strict, mais recentes primeiro", async () => {
+  it("lista usos com snapshot congelado + pedidoId + statusPedido (join), contrato strict, mais recentes primeiro", async () => {
     const db = new AdminDb()
     seedPadrao(db)
     db.seed(cuponsUsos, [
@@ -775,6 +792,7 @@ describe("VitrineCuponsAdminService.listarUsos", () => {
       cupomId: 7,
       pedidoId: 42,
       valorDescontadoCentavos: 15_000,
+      statusPedido: "entregue",
     })
     expect(lista.itens[1]?.snapshotRegras).toMatchObject({ codigo: "PROMO10", duracaoMeses: 6 })
     expect(lista.itens[0]?.criadoEm).toMatch(/^\d{4}-\d{2}-\d{2}T/)
