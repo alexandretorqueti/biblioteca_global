@@ -822,3 +822,345 @@ export const MANUAL_GRUPOS_EMBREVE: ManualGrupoEmBreve[] = [
       "cliques e contatos já são coletados na tela Publicações.",
   },
 ]
+
+// ============================================================================
+// FLUXO DE CAMPANHA — passo a passo end-to-end para colocar uma campanha no ar
+// (fonte: docs/marketing-global.md UC-01..UC-10/FR-01..FR-09 e máquina de
+// estados §10; projects/marketingglobal/docs/ESPEC-CRUD.md; fluxo v1 ManualPack).
+// Toda tela citada existe no menu do config.ts com o mesmo label e path.
+// ============================================================================
+
+/** Tela envolvida em uma etapa do fluxo de campanha. */
+export interface ManualFluxoEtapaTela {
+  /** Label do menu — idêntico ao `label` do config.ts. */
+  label: string
+  /** Rota da tela no painel (ex.: "/campanhas"). */
+  path: string
+  /** O que se faz nessa tela dentro desta etapa. */
+  acao: string
+}
+
+/** Uma etapa numerada do fluxo (a numeração é a ordem no array). */
+export interface ManualFluxoCampanha {
+  /** id da etapa (base da âncora na tela; ex.: "manualpack"). */
+  id: string
+  /** Título curto da etapa. */
+  titulo: string
+  /** O que acontece na etapa e por que ela existe (regras vigentes). */
+  descricao: string
+  /** Telas/rotas usadas nesta etapa (todas existem no menu do config.ts). */
+  telas: ManualFluxoEtapaTela[]
+  /** Quem executa: Alexandre aprova/opera; o sistema executa e registra. */
+  responsavel: string
+}
+
+export const MANUAL_FLUXO_CAMPANHA_TITULO = "Fluxo de campanha"
+
+export const MANUAL_FLUXO_CAMPANHA_RESUMO =
+  "O caminho completo de uma campanha no ar, da primeira tela à última: " +
+  "configurar o estúdio, abrir a campanha com UTM, escrever o brief, deixar " +
+  "o sistema gerar, aprovar, agendar, publicar com ManualPack e fechar o ciclo " +
+  "com o retorno dos contatos. Alexandre aprova; o sistema executa."
+
+/** Etapas na ordem de execução — não reordenar sem revisar as âncoras. */
+export const MANUAL_FLUXO_CAMPANHA: ManualFluxoCampanha[] = [
+  {
+    id: "configuracoes",
+    titulo: "Configurações (pré-requisitos)",
+    descricao:
+      "Antes da primeira campanha rodar, o estúdio precisa estar pronto: " +
+      "agentes com modelo default, provedores com chave ativa no cofre e " +
+      "custo unitário cadastrado (sem custo cadastrado não há orçamento " +
+      "confiável), brand kit com voz TTS pt-BR padrão e termos bloqueados " +
+      "(a regra faceless é aplicada como código, não como confiança) e o " +
+      "orçamento semanal da linha de produção. Esta etapa é feita uma vez e " +
+      "revisada só quando a operação muda.",
+    telas: [
+      {
+        label: "Agentes",
+        path: "/agentes_config",
+        acao:
+          "Cadastrar o agente de produção (ex.: comercial-global) com o " +
+          "modelo default — restrito a provedores/modelos ativos.",
+      },
+      {
+        label: "Provedores & Modelos",
+        path: "/provedores_modelos",
+        acao:
+          "Cadastrar cada provedor por tipo (LLM, imagem, vídeo, TTS) com " +
+          "custo unitário e chave no cofre; a chave é gravada uma vez e " +
+          "nunca aparece na tela.",
+      },
+      {
+        label: "Parâmetros & Brand Kit",
+        path: "/configuracoes",
+        acao:
+          "Definir cores, logo, assinatura de descrição, voz TTS padrão " +
+          "(nunca a voz do fundador) e os termos bloqueados do validador.",
+      },
+      {
+        label: "Orçamentos",
+        path: "/orcamentos",
+        acao:
+          "Fixar limite e gasto por semana ISO: alerta em 80% e bloqueio " +
+          "com confirmação em 100% (UC-09).",
+      },
+    ],
+    responsavel: "Alexandre (o sistema só aplica os guard-rails)",
+  },
+  {
+    id: "canais-contas",
+    titulo: "Canais e contas (rastreabilidade)",
+    descricao:
+      "Conecta-se a conta que vai receber o conteúdo e cadastra-se o canal " +
+      "de destino. É o canal que define a janela padrão de publicação e o " +
+      "utm_source do shortlink de cada peça — a rastreabilidade que vira " +
+      "contato na calculadora nasce aqui, antes de qualquer peça.",
+    telas: [
+      {
+        label: "Contas",
+        path: "/contas",
+        acao:
+          "Conectar a conta (YouTube na v1), rodar o teste de conexão e " +
+          "acompanhar o status da credencial; o token vive no cofre, nunca " +
+          "na tela.",
+      },
+      {
+        label: "Canais",
+        path: "/canais",
+        acao:
+          "Cadastrar o canal destino, vinculado à conta, com a janela " +
+          "padrão (ex.: 19h diário) que será respeitada na Agenda.",
+      },
+    ],
+    responsavel: "Alexandre",
+  },
+  {
+    id: "campanhas",
+    titulo: "Campanha",
+    descricao:
+      "Abre-se o guarda-chuva que agrupa as peças do mesmo esforço. O campo " +
+      "Campanha UTM (obrigatório) é o utm_campaign de todo link gerado no " +
+      "fluxo — sem campanha criada, depois não há como atribuir cliques e " +
+      "contatos a este esforço. Se o esforço já existe, reutilize a campanha " +
+      "ativa em vez de criar outra.",
+    telas: [
+      {
+        label: "Campanhas",
+        path: "/campanhas",
+        acao:
+          "Criar com Nome e Campanha UTM e manter Ativa; a UTM vale para " +
+          "todas as peças dos briefs ligados a esta campanha.",
+      },
+    ],
+    responsavel: "Alexandre",
+  },
+  {
+    id: "briefs",
+    titulo: "Brief",
+    descricao:
+      "O brief é a ordem de produção: objetivo (atrair, vender, provar, " +
+      "educar), formato (arte, vídeo 30s, vídeo 60s, short, carrossel), " +
+      "campanha, canal, prazo e agente — com substituições de modelo por " +
+      "etapa quando necessário. Todo brief entra como rascunho e a geração " +
+      "só é liberada depois da aprovação (status aprovado_geracao); nem " +
+      "brief criado por agente via API (UC-10) dispara geração sem " +
+      "aprovação.",
+    telas: [
+      {
+        label: "Briefs",
+        path: "/briefs",
+        acao:
+          "Tela custom com seletor de modelo por etapa (roteiro, imagem, " +
+          "vídeo, TTS), escrevendo o contrato modeloOverrides.",
+      },
+      {
+        label: "Briefs (cadastro)",
+        path: "/briefs_cadastro",
+        acao:
+          "Formulário genérico: título, tema, objetivo, formato, campanha, " +
+          "canal, prazo e agente; o status não é editável aqui — quem o " +
+          "transiciona é o fluxo de aprovação.",
+      },
+      {
+        label: "Séries",
+        path: "/series",
+        acao:
+          "Entrada alternativa: a série gera N briefs a partir de um tema " +
+          "mestre (UC-06) — caminho natural do topo do ranking.",
+      },
+    ],
+    responsavel: "Alexandre (agente via API entra como rascunho)",
+  },
+  {
+    id: "jobs",
+    titulo: "Geração (jobs e custo)",
+    descricao:
+      "Com o brief aprovado, o orquestrador encadeia os jobs do formato " +
+      "(roteiro → slides/B-roll → TTS → render → montagem → verificação). " +
+      "Cada job registra provedor, modelo, prompt final, tokens/segundos, " +
+      "custo estimado e real — é isso que vira gasto semanal e, depois, CAC. " +
+      "Falha de provider recebe retry automático (máx. 2) com variação de " +
+      "prompt; depois disso o job vai para falho com notificação, e a fila " +
+      "nunca trava.",
+    telas: [
+      {
+        label: "Jobs",
+        path: "/jobs",
+        acao:
+          "Acompanhar a execução por etapa: tipo, modelo, prompt, custo " +
+          "estimado × real, status e logs.",
+      },
+      {
+        label: "Kanban",
+        path: "/producao",
+        acao:
+          "Quadro da esteira: jobs ativos, peças em cada estado e exceções " +
+          "— o pulso da linha de produção.",
+      },
+    ],
+    responsavel: "Sistema executa; Alexandre acompanha",
+  },
+  {
+    id: "pecas",
+    titulo: "Peça (pronta → em revisão)",
+    descricao:
+      "O resultado da montagem vira peça. Ela só aparece como pronta depois " +
+      "da verificação obrigatória (checklist do Manual Global: duração, " +
+      "sincronismo narração×shot, legibilidade, áudio presente) — sem " +
+      "checklist, não vai para aprovação. Durante a revisão o status é " +
+      "em_revisao. Recusa nunca sobrescreve: cada correção gera rev+1 e as " +
+      "versões anteriores ficam no histórico.",
+    telas: [
+      {
+        label: "Peças",
+        path: "/pecas",
+        acao:
+          "Lista com rev, formato, status, canal e flag de publish automático " +
+          "(default OFF); os comentários da peça (recusas e correções) são " +
+          "tela child desta.",
+      },
+      {
+        label: "Kanban",
+        path: "/producao",
+        acao:
+          "Revisão card a card: preview, prompts usados, histórico de " +
+          "revisões e download de artefato.",
+      },
+    ],
+    responsavel: "Sistema gera; Alexandre revisa",
+  },
+  {
+    id: "aprovacao",
+    titulo: "Aprovação",
+    descricao:
+      "Etapa que só o Alexandre faz (gate humano UC-03). Aprova-se as peças " +
+      "prontas individualmente ou em lote (1 clique, audit log por peça) ou " +
+      "recusa-se com comentário obrigatório — o comentário vira instrução de " +
+      "correção do job rev+1. Aprovação ≠ publicação: aprovar libera a peça " +
+      "para agenda. Auto-publicação não é caminho padrão: exige a flag " +
+      "auto_publish_allowed (default OFF) com dupla confirmação.",
+    telas: [
+      {
+        label: "Aprovação",
+        path: "/aprovacao",
+        acao:
+          "Selecionar em lote, aprovar selecionadas, recusar com comentário " +
+          "e, para quem é admin, liberar auto-publish por peça com dupla " +
+          "confirmação.",
+      },
+    ],
+    responsavel: "Alexandre",
+  },
+  {
+    id: "agenda",
+    titulo: "Agendamento",
+    descricao:
+      "A peça aprovada entra no calendário do canal. A máquina de estados é " +
+      "rigorosa: só peça aprovada pode ser agendada, e só peça agendada é " +
+      "publicada. O agendamento respeita a janela padrão do canal (ex.: 19h " +
+      "diário), com modo em lote “próxima janela” para agendar tudo o que já " +
+      "está aprovado.",
+    telas: [
+      {
+        label: "Agenda",
+        path: "/agenda",
+        acao:
+          "Calendário mês/semana: agendar novo (data/hora + canal), " +
+          "reagendar e agendar lote pela próxima janela.",
+      },
+      {
+        label: "Canais",
+        path: "/canais",
+        acao: "Consultar/ajustar a janela padrão usada pelo agendamento.",
+      },
+    ],
+    responsavel: "Alexandre",
+  },
+  {
+    id: "manualpack",
+    titulo: "Publicação com ManualPack (v1)",
+    descricao:
+      "Na v1 a publicação é semiautomática (UC-04): na hora agendada o " +
+      "sistema gera o ManualPack — ZIP com vídeo, thumbnail e post.md " +
+      "(título, descrição, tags, link UTM) — e notifica. O Alexandre sobe o " +
+      "pacote no YouTube Studio e cola o link em “marcar como publicado”. O " +
+      "sistema então grava a URL e o shortlink UTM único da peça " +
+      "(utm_source=canal, utm_campaign=campanha, utm_content=peça). Regra " +
+      "dura: nunca publicar versão diferente da aprovada; publicada é " +
+      "imutável (correção = peça derivada).",
+    telas: [
+      {
+        label: "Agenda",
+        path: "/agenda",
+        acao:
+          "Baixar o pack na janela e colar a URL publicada em “marcar como " +
+          "publicado”.",
+      },
+      {
+        label: "Publicações",
+        path: "/publicacoes",
+        acao:
+          "A publicação confirmada entra no registro com status, URL e " +
+          "short code.",
+      },
+    ],
+    responsavel: "Alexandre sobe; sistema gera o pack e grava URL/shortlink",
+  },
+  {
+    id: "metricas",
+    titulo: "Acompanhamento e retorno (UTM → funil)",
+    descricao:
+      "O ciclo fecha com dado. Em Publicações acompanha-se o status de cada " +
+      "registro (agendada → publicando → publicada; falha passa por retries " +
+      "e vira falha_publish com alerta) e o retorno do shortlink: cliques e " +
+      "contatos gerados. Esse retorno alimenta o Dashboard (gasto semanal × " +
+      "contatos) e o export CSV compatível com a calculadora-funil. O que " +
+      "funciona vira série: o topo do ranking tema × formato é transformado " +
+      "em série programática, e a próxima campanha começa na etapa 3.",
+    telas: [
+      {
+        label: "Publicações",
+        path: "/publicacoes",
+        acao:
+          "Por peça: status, URL publicada, short code e retorno de " +
+          "cliques/contatos.",
+      },
+      {
+        label: "Dashboard",
+        path: "/dashboard",
+        acao:
+          "Visão semanal da linha: jobs ativos, aprovação pendente, agenda, " +
+          "gasto e contatos gerados.",
+      },
+      {
+        label: "Séries",
+        path: "/series",
+        acao:
+          "Transformar o tema de melhor desempenho em série programática " +
+          "(UC-06/UC-07).",
+      },
+    ],
+    responsavel: "Sistema coleta; Alexandre decide o próximo esforço",
+  },
+]

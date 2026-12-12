@@ -1,15 +1,18 @@
 /**
  * ManualScreen — tela custom "Manual" do Marketing Global.
  *
- * Apresentação do Manual de Uso: descreve cada tela do sistema (nome idêntico
- * ao label do menu em config.ts) com objetivo, passo a passo, campos/ações
- * relevantes e dicas, além de nota honesta sobre os grupos do menu que ainda
- * não têm telas (Dashboard e Analytics).
+ * Apresentação do Manual de Uso em duas abas internas (estado local, sem
+ * dependência nova): "Telas" (padrão) descreve cada tela do sistema (nome
+ * idêntico ao label do menu em config.ts) com objetivo, passo a passo,
+ * campos/ações relevantes e dicas, além de nota honesta sobre os grupos do
+ * menu que ainda não têm telas; "Fluxo de campanha" percorre as etapas
+ * numeradas para colocar uma campanha no ar (da configuração prévia ao
+ * retorno de UTM/contatos), com telas/rotas e responsável por etapa.
  *
  * O conteúdo vive em `manual-conteudo.ts` (dados); este arquivo só renderiza,
- * com navegação interna: índice lateral → seção ancorada da tela. Usa
- * primitivas já exportadas por `@biblioteca-global/ui` (LayoutContainer) e
- * componentes de base do MUI — nenhum componente paralelo é criado na UI e
+ * com navegação interna: índice lateral → seção ancorada (telas ou etapa).
+ * Usa primitivas já exportadas por `@biblioteca-global/ui` (LayoutContainer)
+ * e componentes de base do MUI — nenhum componente paralelo é criado na UI e
  * nenhuma dependência nova é adicionada.
  */
 import { useMemo, useState } from "react"
@@ -19,16 +22,21 @@ import {
   Chip,
   Divider,
   Paper,
+  Tab,
+  Tabs,
   Typography,
 } from "@mui/material"
 import { LayoutContainer } from "@biblioteca-global/ui"
 import {
   MANUAL_FLUXO,
+  MANUAL_FLUXO_CAMPANHA,
+  MANUAL_FLUXO_CAMPANHA_RESUMO,
   MANUAL_GRUPOS_EMBREVE,
   MANUAL_NOTA_GERAL,
   MANUAL_RESUMO,
   MANUAL_TELAS,
   MANUAL_TITULO,
+  type ManualFluxoCampanha,
 } from "./manual-conteudo"
 
 /** Convenção de registro: slug-do-projeto + nome da tela. */
@@ -36,6 +44,7 @@ export const componentId = "marketingglobal-manual"
 
 const ANCORRA_TELA = "manual-tela-"
 const ANCORRA_EMBREVE = "manual-em-breve-"
+const ANCORRA_ETAPA = "manual-etapa-"
 
 interface ItemIndice {
   /** Rótulo exibido no índice (label idêntico ao do config.ts). */
@@ -165,11 +174,79 @@ function SecaoTela({ tela }: { tela: (typeof MANUAL_TELAS)[number] }) {
   )
 }
 
+// ----------------------------------------------------------------------------
+// Etapa do fluxo de campanha (dados em manual-conteudo.ts; aqui só render)
+// ----------------------------------------------------------------------------
+
+function SecaoEtapa({ etapa, numero }: { etapa: ManualFluxoCampanha; numero: number }) {
+  return (
+    <Paper
+      elevation={0}
+      sx={{
+        p: { xs: 2, md: 3 },
+        borderRadius: 2,
+        border: "1px solid",
+        borderColor: "divider",
+      }}
+    >
+      <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap", mb: 0.5 }}>
+        <Chip size="small" color="primary" label={numero} sx={{ fontWeight: 700 }} />
+        <Typography variant="h6" component="h2" sx={{ fontWeight: 700 }}>
+          {etapa.titulo}
+        </Typography>
+        <Chip
+          size="small"
+          variant="outlined"
+          label={`Responsável: ${etapa.responsavel}`}
+          sx={{ ml: { md: "auto" }, maxWidth: "100%", "& .MuiChip-label": { overflow: "hidden", textOverflow: "ellipsis" } }}
+        />
+      </Box>
+
+      <Typography variant="body2" sx={{ mb: 1.5 }}>
+        {etapa.descricao}
+      </Typography>
+
+      <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
+        Telas desta etapa
+      </Typography>
+      <LayoutContainer mode="grid" columns={1} minColumnWidth={280} gap={1.5}>
+        {etapa.telas.map((tela) => (
+          <Box
+            key={`${etapa.id}-${tela.path}`}
+            sx={{
+              p: 1.25,
+              borderRadius: 1.5,
+              bgcolor: "action.hover",
+              minWidth: 0,
+            }}
+          >
+            <Box sx={{ display: "flex", alignItems: "center", gap: 1, flexWrap: "wrap", mb: 0.5 }}>
+              <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                {tela.label}
+              </Typography>
+              <Chip
+                size="small"
+                variant="outlined"
+                label={tela.path}
+                sx={{ fontFamily: "monospace", height: 20, "& .MuiChip-label": { px: 0.75 } }}
+              />
+            </Box>
+            <Typography variant="body2" color="text.secondary">
+              {tela.acao}
+            </Typography>
+          </Box>
+        ))}
+      </LayoutContainer>
+    </Paper>
+  )
+}
+
 // ============================================================================
-// TELA
+// ABAS DA TELA
 // ============================================================================
 
-export default function ManualScreen() {
+/** Aba "Telas": índice lateral ancorado + uma seção por tela do menu. */
+function AbaTelas() {
   const [ativa, setAtiva] = useState<string | null>(null)
 
   /** Índice do menu agrupa as telas na ordem de `MANUAL_TELAS`. */
@@ -203,17 +280,6 @@ export default function ManualScreen() {
   }
 
   return (
-    <Box sx={{ width: "100%", minWidth: 0 }}>
-      {/* Cabeçalho */}
-      <Box sx={{ mb: 2 }}>
-        <Typography variant="h5" component="h1" sx={{ fontWeight: 800 }}>
-          {MANUAL_TITULO}
-        </Typography>
-        <Typography variant="body2" color="text.secondary" sx={{ maxWidth: "72ch" }}>
-          {MANUAL_RESUMO}
-        </Typography>
-      </Box>
-
       <LayoutContainer mode="columns" gap={3} alignItems="flex-start" wrap columns={{ xs: 1, md: 2 }}>
         {/* Índice lateral */}
         <Paper
@@ -341,6 +407,163 @@ export default function ManualScreen() {
           </Box>
         </Box>
       </LayoutContainer>
+  )
+}
+
+/**
+ * Aba "Fluxo de campanha": índice lateral das etapas numeradas + cartões de
+ * cada etapa com telas/rotas (todas existentes no menu do config.ts) e
+ * responsável.
+ */
+function AbaFluxoCampanha() {
+  const [ativa, setAtiva] = useState<string | null>(null)
+
+  const irPara = (anchor: string) => {
+    setAtiva(anchor)
+    irAte(anchor)
+  }
+
+  return (
+    <LayoutContainer mode="columns" gap={3} alignItems="flex-start" wrap columns={{ xs: 1, md: 2 }}>
+      {/* Índice das etapas */}
+      <Paper
+        elevation={0}
+        sx={{
+          p: 1.5,
+          borderRadius: 2,
+          border: "1px solid",
+          borderColor: "divider",
+          position: { md: "sticky" },
+          top: { md: 16 },
+          flex: "0 0 240px",
+          minWidth: 0,
+        }}
+      >
+        <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
+          Etapas do fluxo
+        </Typography>
+        <Box sx={{ display: "flex", flexDirection: "column" }}>
+          {MANUAL_FLUXO_CAMPANHA.map((etapa, indice) => {
+            const anchor = sectionId(etapa.id, ANCORRA_ETAPA)
+            return (
+              <ButtonBase
+                key={etapa.id}
+                onClick={() => irPara(anchor)}
+                sx={{
+                  textAlign: "left",
+                  px: 1,
+                  py: 0.6,
+                  borderRadius: 1,
+                  bgcolor: ativa === anchor ? "action.selected" : "transparent",
+                  "&:hover": { bgcolor: "action.hover" },
+                }}
+              >
+                <Box sx={{ display: "flex", alignItems: "flex-start", gap: 1, minWidth: 0 }}>
+                  <Chip
+                    size="small"
+                    label={indice + 1}
+                    sx={{ fontWeight: 700, height: 20, minWidth: 20 }}
+                  />
+                  <Box sx={{ minWidth: 0 }}>
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      {etapa.titulo}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      {etapa.telas.map((tela) => tela.path).join(" · ")}
+                    </Typography>
+                  </Box>
+                </Box>
+              </ButtonBase>
+            )
+          })}
+        </Box>
+      </Paper>
+
+      {/* Conteúdo das etapas */}
+      <Box sx={{ minWidth: 0, flex: { xs: "1 1 100%", md: "1 1 0%" } }}>
+        <Paper
+          elevation={0}
+          sx={{ p: 2, mb: 2, borderRadius: 2, border: "1px solid", borderColor: "divider" }}
+        >
+          <TituloSecao
+            titulo="Da configuração ao retorno: colocar uma campanha no ar"
+            subtitulo={MANUAL_FLUXO_CAMPANHA_RESUMO}
+          />
+          <Divider sx={{ my: 1.5 }} />
+          <Typography variant="body2" color="text.secondary">
+            As etapas seguem a máquina de estados da peça (fila → gerando → pronta →
+            em_revisao → aprovada → agendada → publicando → publicada → analisando):
+            só peça aprovada agenda, só agendada publica e publicada é imutável.
+            Cada transição fica registrada na Auditoria.
+          </Typography>
+        </Paper>
+        <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          {MANUAL_FLUXO_CAMPANHA.map((etapa, indice) => (
+            <Box key={etapa.id} id={sectionId(etapa.id, ANCORRA_ETAPA)} sx={{ scrollMarginTop: 16 }}>
+              <SecaoEtapa etapa={etapa} numero={indice + 1} />
+            </Box>
+          ))}
+        </Box>
+      </Box>
+    </LayoutContainer>
+  )
+}
+
+export default function ManualScreen() {
+  const [aba, setAba] = useState<"telas" | "fluxo">("telas")
+
+  return (
+    <Box sx={{ width: "100%", minWidth: 0 }}>
+      {/* Cabeçalho */}
+      <Box sx={{ mb: 1 }}>
+        <Typography variant="h5" component="h1" sx={{ fontWeight: 800 }}>
+          {MANUAL_TITULO}
+        </Typography>
+        <Typography variant="body2" color="text.secondary" sx={{ maxWidth: "72ch" }}>
+          {MANUAL_RESUMO}
+        </Typography>
+      </Box>
+
+      <Tabs
+        value={aba}
+        onChange={(_evento, valor: "telas" | "fluxo") => setAba(valor)}
+        variant="fullWidth"
+        aria-label="Seções do manual"
+        sx={{ borderBottom: 1, borderColor: "divider", mb: 2 }}
+      >
+        <Tab
+          value="telas"
+          label="Telas"
+          id="manual-aba-telas"
+          aria-controls="manual-painel-telas"
+        />
+        <Tab
+          value="fluxo"
+          label="Fluxo de campanha"
+          id="manual-aba-fluxo"
+          aria-controls="manual-painel-fluxo"
+        />
+      </Tabs>
+
+      {aba === "telas" ? (
+        <Box
+          role="tabpanel"
+          id="manual-painel-telas"
+          aria-labelledby="manual-aba-telas"
+          sx={{ minWidth: 0 }}
+        >
+          <AbaTelas />
+        </Box>
+      ) : (
+        <Box
+          role="tabpanel"
+          id="manual-painel-fluxo"
+          aria-labelledby="manual-aba-fluxo"
+          sx={{ minWidth: 0 }}
+        >
+          <AbaFluxoCampanha />
+        </Box>
+      )}
     </Box>
   )
 }
