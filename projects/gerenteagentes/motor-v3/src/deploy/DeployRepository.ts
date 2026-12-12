@@ -598,6 +598,21 @@ export class DeployRepository {
   }
 
   /**
+   * Dono atual do lock (NULL quando destravado). Necessário para a lane
+   * urgente reconhecer a PRÓPRIA trava em reentregas de mensagem — sem isso,
+   * o gate de entrada dos consumidores requeue-aria a urgente para sempre
+   * (deadlock por autoexclusão).
+   */
+  async getDeployLockOwner(): Promise<string | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { locked: number | string; locked_by: string | null }>>(
+      `SELECT locked, locked_by FROM motor_deploy_lock WHERE id = 1`
+    )
+    const row = rows[0]
+    if (!row || Number(row.locked) !== 1) return null
+    return row.locked_by ? String(row.locked_by) : null
+  }
+
+  /**
    * Aguarda todas as execuções ativas terminarem (análises, subtarefas, test gates).
    * Poll isMotorIdle() em intervalos de 5s até timeout.
    * Caminho LEGADO do startPreparedBatch: com a fila de integrações held ativa

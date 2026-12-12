@@ -384,6 +384,9 @@ export const tarefas = mysqlTable("tarefas", {
   dependsOnTaskId: bigint("depends_on_task_id", { mode: "number", unsigned: true }),
   // FK self-reference criada na migration (tarefas.depends_on_task_id → tarefas.id)
   autoStart: boolean("auto_start").notNull().default(false),
+  // Modo urgente (migration 0128): execução direta na branch base sem plano
+  // de subtarefas, segurando a trava única de deploy durante toda a execução.
+  urgente: boolean("urgente").notNull().default(false),
   planCoverage: json("plan_coverage"), // requisitos identificados e matriz de cobertura do analista
   // Pausa é um fato operacional; não deve disputar a fonte de verdade com o
   // status derivado da tarefa.

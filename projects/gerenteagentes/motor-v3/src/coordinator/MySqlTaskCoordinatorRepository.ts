@@ -56,6 +56,7 @@ interface TaskRow extends RowDataPacket {
    * legado).
    */
   motor_config_present?: number | string | bigint | null
+  urgente?: number | string | bigint | null
   auto_start: number | boolean
   setup_status: string | null
   terminal_status: string | null
@@ -113,6 +114,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         t.id, t.external_id, t.titulo, t.descricao, t.tipo, pmc.repo_path, pmc.project_layout, t.paused_at,
         t.auto_start, pc.setup_status, t.projeto_id, pmc.id IS NOT NULL AS motor_config_present,
         t.depends_on_task_id,
+        t.urgente,
         COALESCE(NULLIF(a.openclaw_agent_id, ''), NULLIF(a.nome, ''), 'biblioteca-global', '') AS agente_id,
         pc.slug AS project_slug,
         f.analysis_started_at, f.analysis_execution_id, f.terminal_status,
@@ -920,6 +922,58 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     return resolveSetupProjectDirShared(repoPath, projectSlug, layout)
   }
 
+  /**
+   * Modo urgente (Fase B): garante que uma tarefa urgente tenha UMA subtarefa
+   * sintética (seq 1, completion_kind='code_change') sem passar pela análise.
+   * Idempotente: reentregas detectam o plano existente e não duplicam linhas.
+   * A subtarefa nasce `pending` — o claim canônico (`reserveNextSubtask`) a
+   * leva a `running` mantendo o gate de capacidade de provider intacto.
+   */
+  async ensureUrgentPlan(taskId: string): Promise<{ subtaskCount: number; created: boolean }> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [rows] = await connection.query<TaskRow[]>(
+        `SELECT t.id, t.external_id, t.titulo, t.descricao,
+                (SELECT COUNT(*) FROM subtarefas s WHERE s.tarefa_id = t.id) AS subtask_count
+           FROM tarefas t
+          WHERE t.external_id = ? OR CAST(t.id AS CHAR) = ?
+          LIMIT 1 FOR UPDATE`,
+        [taskId, taskId],
+      )
+      const row = rows[0]
+      if (!row) throw new Error(`Tarefa urgente não encontrada: ${taskId}`)
+      const existing = Number(row.subtask_count ?? 0)
+      if (existing > 0) {
+        await connection.commit()
+        return { subtaskCount: existing, created: false }
+      }
+      const titulo = String(row.titulo ?? '')
+      const descricao = String(row.descricao ?? '')
+      await connection.query<ResultSetHeader>(
+        `INSERT INTO subtarefas
+          (tarefa_id, seq, titulo, scope, acceptance_criteria, deliverables, requirements_covered, depends_on_subtask_ids, completion_kind, status, created_at, updated_at)
+         VALUES (?, 1, ?, ?, ?, ?, ?, ?, 'code_change', 'pending', NOW(), NOW())`,
+        [
+          row.id,
+          `URGENTE: ${titulo}`,
+          descricao || titulo,
+          JSON.stringify(['Alteração entregue diretamente na branch-base com build e typecheck verdes, sem etapas intermediárias de análise/verificação.']),
+          JSON.stringify(['Commit pushado na branch de trabalho + deploy de urgência concluído.']),
+          JSON.stringify([]),
+          JSON.stringify([]),
+        ],
+      )
+      await connection.commit()
+      return { subtaskCount: 1, created: true }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
   private mapTask(row: TaskRow): TaskSnapshot {
     const terminal = row.terminal_status != null
     const paused = row.paused_at != null
@@ -953,6 +1007,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       // fixtures legados NÃO devem materializar campos no snapshot.
       ...(row.projeto_id !== undefined ? { projetoId: row.projeto_id === null ? null : Number(row.projeto_id) } : {}),
       ...(row.motor_config_present !== undefined ? { motorConfigPresent: Number(row.motor_config_present) > 0 } : {}),
+      ...(row.urgente !== undefined ? { urgente: Number(row.urgente) > 0 } : {}),
     }
   }
 

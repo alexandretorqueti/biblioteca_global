@@ -7,14 +7,27 @@ import { MySqlDevelopmentExecutionRepository } from './DevelopmentExecutionRepos
 
 export const TASK_READY_FOR_PROGRAMMING = 'TASK_READY_FOR_PROGRAMMING'
 
+/**
+ * Porta de trava vista pelo claim. `getDeployLockOwner` é opcional (doubles
+ * legados): quando presente, permite que a PRÓPRIA tarefa urgente passe pelo
+ * gate com sua lock ativa — sem isso, uma reentrega de TASK_READY após crash
+ * no meio da lane requeue-aria para sempre contra a própria trava (a subtarefa
+ * fica `running` e o sweeper de locks órfãs não libera enquanto `running`).
+ */
+interface DevelopmentClaimLockPort {
+  isDeployLocked(): Promise<boolean>
+  requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void>
+  getDeployLockOwner?(): Promise<string | null>
+}
+
 /** Consome o fim da análise e transforma-o no primeiro comando de execução. */
 export class DevelopmentExecutionConsumer {
-  private readonly deployLock?: { isDeployLocked(): Promise<boolean>; requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> }
+  private readonly deployLock?: DevelopmentClaimLockPort
 
   constructor(
     private readonly repository: MySqlDevelopmentExecutionRepository,
     private readonly operationLogger?: OperationLogger,
-    deployLock?: { isDeployLocked(): Promise<boolean>; requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> },
+    deployLock?: DevelopmentClaimLockPort,
     // task-p2-1272/2122: espelho canônico no chat da tarefa das retenções de
     // claim produzidas pelo dreno novo (deploy_swap/deploy_drain). Opcional:
     // chamadores/testes antigos continuam válidos; nunca trava o claim.
@@ -31,15 +44,20 @@ export class DevelopmentExecutionConsumer {
     if (this.deployLock) {
       const locked = await this.deployLock.isDeployLocked()
       if (locked) {
-        const operationId = randomUUID()
-        await this.operationLogger?.append({
-          operationId, sequence: 1, phase: 'rejected', outcome: 'skipped',
-          messageId: message.messageId, messageType: message.type,
-          correlationId: message.correlationId, causationId: message.causationId,
-          taskId: message.taskId, reasonCode: 'deploy_in_progress',
-        })
-        await this.deployLock.requeueForDeployRetry(message, 'deploy_in_progress')
-        return
+        const owner = await this.deployLock.getDeployLockOwner?.() ?? null
+        if (owner !== `urgente-${message.taskId}`) {
+          const operationId = randomUUID()
+          await this.operationLogger?.append({
+            operationId, sequence: 1, phase: 'rejected', outcome: 'skipped',
+            messageId: message.messageId, messageType: message.type,
+            correlationId: message.correlationId, causationId: message.causationId,
+            taskId: message.taskId, reasonCode: 'deploy_in_progress',
+          })
+          await this.deployLock.requeueForDeployRetry(message, 'deploy_in_progress')
+          return
+        }
+        // Reentrega da própria urgente: o claim adiante é seguro — a lane é
+        // idempotente (lease vivo guarda duplicata; acquire reentrante).
       }
     }
 

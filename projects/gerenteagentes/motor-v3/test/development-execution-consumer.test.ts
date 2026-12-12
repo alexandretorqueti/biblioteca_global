@@ -117,4 +117,53 @@ describe('DevelopmentExecutionConsumer', () => {
     expect(logger.append).not.toHaveBeenCalled()
   })
 })
+
+describe('DevelopmentExecutionConsumer — gate de lock ciente da lane urgente (Fase B)', () => {
+  function reserveNull() {
+    return { reserveNextSubtask: vi.fn().mockResolvedValue(null) }
+  }
+  function lockWithOwner(owner: string | null) {
+    return {
+      isDeployLocked: async () => owner !== null,
+      requeueForDeployRetry: vi.fn().mockResolvedValue(undefined),
+      getDeployLockOwner: async () => owner,
+    }
+  }
+
+  it('lock da PRÓPRIA urgente passa pelo gate (sem isso, reentrega pós-crash requeue-ia para sempre)', async () => {
+    const repository = reserveNull()
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const lock = lockWithOwner('urgente-task-p6-845')
+    const consumer = new DevelopmentExecutionConsumer(repository as never, logger, lock as never)
+
+    await consumer.handle(readyMessage())
+
+    expect(lock.requeueForDeployRetry).not.toHaveBeenCalled()
+    expect(repository.reserveNextSubtask).toHaveBeenCalled()
+  })
+
+  it('lock de batch externo continua barrando o claim', async () => {
+    const repository = reserveNull()
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const lock = lockWithOwner('batch-deploy-3')
+    const consumer = new DevelopmentExecutionConsumer(repository as never, logger, lock as never)
+
+    await consumer.handle(readyMessage())
+
+    expect(lock.requeueForDeployRetry).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'ready-1' }), 'deploy_in_progress')
+    expect(repository.reserveNextSubtask).not.toHaveBeenCalled()
+  })
+
+  it('double legado sem getDeployLockOwner preserva o comportamento antigo (barreira total)', async () => {
+    const repository = reserveNull()
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const lock = { isDeployLocked: async () => true, requeueForDeployRetry: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new DevelopmentExecutionConsumer(repository as never, logger, lock as never)
+
+    await consumer.handle(readyMessage())
+
+    expect(lock.requeueForDeployRetry).toHaveBeenCalled()
+    expect(repository.reserveNextSubtask).not.toHaveBeenCalled()
+  })
+})
 // @vitest-environment node

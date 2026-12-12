@@ -126,6 +126,11 @@ export interface TaskSnapshot {
   analysisStartedAt: string | null
   analysisExecutionId?: string | null
   subtaskCount: number
+  /**
+   * Modo urgente (tarefas.urgente — Fase B): lane direta na base sem análise.
+   * Opcional para snapshots/fixtures legados (undefined = não urgente).
+   */
+  urgente?: boolean
   /** ID da tarefa da qual esta depende (null = sem dependência). */
   dependsOnTaskId?: string | null
   /** Estado da dependência (carregado pelo repositório). */
@@ -172,6 +177,13 @@ export interface TaskSnapshot {
  */
 export interface TaskCoordinatorRepository {
   getTask(taskId: string): Promise<TaskSnapshot | null>
+  /**
+   * Modo urgente (Fase B): garante o plano sintético único (uma subtarefa
+   * seq 1, code_change) sem análise. Opcional: fixtures/implementações legadas
+   * não o têm — o coordinator falha explicitamente se uma urgente chegar a um
+   * motor sem capacidade (nunca cai silenciosamente no fluxo de análise).
+   */
+  ensureUrgentPlan?(taskId: string): Promise<{ subtaskCount: number; created: boolean }>
   claimAnalysis(taskId: string, executionId: string): Promise<AnalysisClaimResult>
   releaseAnalysisClaim(taskId: string, executionId: string): Promise<void>
   persistAnalysis(taskId: string, executionId: string, outcome: AnalysisOutcome): Promise<void>
@@ -409,6 +421,27 @@ export class TaskCoordinator {
       await this.log(operationId, sequence++, 'rejected', 'rejected', message, { reasonCode: task.subtaskCount > 0 ? 'task_has_plan' : 'analysis_already_claimed' })
       if (task.subtaskCount > 0) await this.emitTaskReady(message, { reason: 'plan_exists', subtaskCount: task.subtaskCount })
       else await this.emit('TASK_IGNORED', message, { reason: 'analysis_recovery_in_progress' })
+      return
+    }
+
+    // Modo urgente (Fase B): pula a análise por completo — o plano é UMA
+    // subtarefa sintética e a execução acontece na lane urgente do
+    // SubtaskExecutionConsumer (direto no diretório-base, sob o lock
+    // `urgente-<taskId>`). Reentregas desta mensagem caem no ramo
+    // `task_has_plan` acima e apenas reemitem TASK_READY — idempotência
+    // natural. O gate de lock de deploy abaixo NÃO se aplica: a urgente É o
+    // dono do lock quando executar; enquanto ela espera, o fluxo normal fica
+    // retido pelos gates dos próprios consumidores (bloqueio de merges na
+    // base exigido pelo Alexandre).
+    if (task.urgente) {
+      if (!this.repository.ensureUrgentPlan) {
+        await this.log(operationId, sequence++, 'rejected', 'failed', message, { reasonCode: 'urgent_capability_missing' })
+        throw new Error('Tarefa urgente exige repositório com ensureUrgentPlan (motor desatualizado?)')
+      }
+      const plan = await this.repository.ensureUrgentPlan(task.taskId)
+      await this.log(operationId, sequence++, 'decision', 'executed', message, { reasonCode: 'urgent_direct_lane', result: plan })
+      await this.recordEvent(task.taskId, 'urgent_plan_ensured', plan)
+      await this.emitTaskReady(message, { reason: 'urgent_direct', subtaskCount: plan.subtaskCount, urgente: true })
       return
     }
 

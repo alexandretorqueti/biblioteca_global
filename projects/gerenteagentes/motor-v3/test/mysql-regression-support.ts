@@ -113,6 +113,7 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`hard_timeout_ms\` bigint DEFAULT NULL,
     \`depends_on_task_id\` bigint unsigned DEFAULT NULL,
     \`auto_start\` tinyint(1) NOT NULL DEFAULT '1',
+    \`urgente\` tinyint(1) NOT NULL DEFAULT '0',
     \`boot_retry_count\` int NOT NULL DEFAULT '0',
     \`created_at\` timestamp NOT NULL DEFAULT (now()),
     \`updated_at\` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,

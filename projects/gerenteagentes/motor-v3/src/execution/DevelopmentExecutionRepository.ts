@@ -102,6 +102,13 @@ export interface SubtaskExecutionContext {
   /** Generation da subtarefa (1 = original, 2+ = ajustes incrementais). */
   generation: number
   /**
+   * Modo urgente (tarefas.urgente — Fase B): a subtarefa é sintética (seq 1),
+   * pula análise/worktree/baseline e o workspace É o diretório-base da branch
+   * de trabalho. A lane de execução no SubtaskExecutionConsumer roteia por
+   * esta flag; consumidores/filhos que re-derivam contexto devem respeitar.
+   */
+  urgente?: boolean
+  /**
    * T8: ID do agente analista do projeto (agentes.id = projetos_captados.agente_id).
    * NÃO existe coluna `tarefas.agente_id` no schema — a coluna foi removida pela
    * migration 0003 e o vínculo agente↔tarefa é sempre via projeto (incidente
@@ -135,6 +142,7 @@ interface ExecutionRow extends RowDataPacket {
   external_id: string | null
   task_title: string
   task_description: string | null
+  urgente?: number | string
   subtask_id: number
   seq: number
   subtask_title: string
@@ -891,7 +899,8 @@ export class MySqlDevelopmentExecutionRepository {
   async getExecutionContext(taskId: string, subtaskId: number, expectedStatus = 'running'): Promise<SubtaskExecutionContext | null> {
     const [rows] = await this.pool.query<ExecutionRow[]>(
       `SELECT t.id AS database_task_id, t.projeto_id AS project_id, t.external_id, t.titulo AS task_title,
-              t.descricao AS task_description, s.id AS subtask_id, s.seq,
+              t.descricao AS task_description, t.urgente,
+              s.id AS subtask_id, s.seq,
               s.titulo AS subtask_title, s.scope, s.acceptance_criteria, s.deliverables, s.completion_kind,
               s.generation, s.provider AS subtask_provider,
               pc.slug AS project_slug, pmc.project_layout, pmc.repo_path, pmc.repo_path_host, pmc.git_remote, pmc.branch_trabalho,
@@ -942,6 +951,7 @@ export class MySqlDevelopmentExecutionRepository {
       completionKind: row.completion_kind ? String(row.completion_kind) : null,
       provider: row.subtask_provider ? String(row.subtask_provider) : null,
       generation: Number(row.generation ?? 1),
+      urgente: Number(row.urgente ?? 0) > 0,
       analystAgentId: row.analyst_agent_id ? String(row.analyst_agent_id) : null,
       taskNumericId: Number(row.database_task_id),
     }
@@ -1206,6 +1216,121 @@ export class MySqlDevelopmentExecutionRepository {
       await this.realtime.append(connection, context.databaseTaskId, beforeStatus, {
         type: 'subtask.status.changed', subtaskId: context.subtaskId,
         previousSubtaskStatus: 'verifying', subtaskStatus: 'verified',
+        after: await this.taskStatus(connection, context.databaseTaskId),
+      })
+      await connection.commit()
+      return { verified, next }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      await this.clearCompletionGuard(connection)
+      connection.release()
+    }
+  }
+
+  /**
+   * Finalização da lane urgente (modo urgente — Fase B): leva a subtarefa
+   * sintética de `running` direto a `verified` na MESMA transação do fato
+   * terminal — espelhando o ramo terminal de `completeVerification`.
+   *
+   * Por que não reusar `completeVerification`: ela exige status `verifying`
+   * e o caminho até lá dispara SUBTASK_VERIFICATION_REQUESTED, que mandaria o
+   * VerificationConsumer fazer cherry-pick na integração — redundante e
+   * perigoso na urgente, cuja "integração" É o próprio diretório-base (o
+   * gate de qualidade + commit + push já aconteceram na lane antes desta
+   * chamada; `commitSha` é o HEAD final já publicado).
+   *
+   * Idempotência: reentrega de subtarefa já `verified` devolve
+   * `alreadyVerified: true` sem reescrever nada (crash entre push e
+   * conclusão, ou ACK perdido).
+   */
+  async completeUrgentExecution(
+    context: SubtaskExecutionContext,
+    source: QueueMessage,
+    evidence: { commitSha: string; responseText?: string | null },
+  ): Promise<{ verified: QueueMessage; next: QueueMessage; alreadyVerified?: boolean }> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const beforeStatus = await this.taskStatus(connection, context.databaseTaskId)
+      // Suprime a rede de segurança do trigger: esta transação é o caminho
+      // canônico da urgente e grava fatos + outbox por conta própria
+      // (mesmo contrato de `completeVerification`).
+      await connection.query('SET @motor_completing := 1')
+      const [updated] = await connection.query<ResultSetHeader>(
+        `UPDATE subtarefas
+            SET status = 'verified', resultado = ?, workspace_commit_sha = ?,
+                workspace_status = 'integrated', finalizada_em = NOW(), updated_at = NOW()
+          WHERE id = ? AND status = 'running'`,
+        [evidence.responseText ? truncateResultadoUtf8(evidence.responseText) : null, evidence.commitSha, context.subtaskId],
+      )
+      if (updated.affectedRows !== 1) {
+        const [current] = await connection.query<Array<RowDataPacket & { status: string }>>(
+          'SELECT status FROM subtarefas WHERE id = ?', [context.subtaskId],
+        )
+        await connection.rollback()
+        if (String(current[0]?.status ?? '') === 'verified') {
+          const noop = createQueueMessage({
+            type: 'SUBTASK_VERIFIED', taskId: context.taskId, executionId: source.executionId,
+            correlationId: source.correlationId ?? source.messageId, causationId: source.messageId,
+            payload: { subtaskId: context.subtaskId, seq: context.seq, commitSha: evidence.commitSha, duplicate: true },
+          })
+          return { verified: noop, next: noop, alreadyVerified: true }
+        }
+        throw new Error(`Subtarefa ${context.subtaskId} não está em execução (status=${String(current[0]?.status ?? 'desconhecido')})`)
+      }
+
+      const verified = createQueueMessage({
+        type: 'SUBTASK_VERIFIED', taskId: context.taskId, executionId: source.executionId,
+        correlationId: source.correlationId ?? source.messageId, causationId: source.messageId,
+        payload: { subtaskId: context.subtaskId, seq: context.seq, commitSha: evidence.commitSha, integrationCommitSha: evidence.commitSha, urgente: true },
+      })
+      await this.insertOutbox(connection, verified)
+
+      // Guarda de completude: o plano urgente é UMA subtarefa sintética; se
+      // algo além dela permanece aberto (reprocessamento de analista,
+      // escrita externa), a conclusão terminal está errada — aborta.
+      const [pending] = await connection.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS total FROM subtarefas
+          WHERE tarefa_id = ? AND status NOT IN ('verified', 'superseded')`, [context.databaseTaskId],
+      )
+      if (Number(pending[0]?.total ?? 0) > 0) throw new Error('Tarefa urgente possui subtarefas não concluídas; conclusão terminal abortada')
+
+      await cancelUnstartedDeployRequests(connection, context.databaseTaskId, {
+        blocker: 'task_completed', resolvedBy: 'motor-v3', motivo: 'Conclusão de tarefa urgente; pedidos anteriores foram substituídos pelo deploy de urgência.',
+      })
+      await connection.query(
+        `INSERT INTO task_runtime_facts
+           (tarefa_id, terminal_status, terminal_at, integration_confirmed_at,
+            integration_commit_sha, base_commit_sha, created_at, updated_at)
+         VALUES (?, 'completed', NOW(), NOW(), ?, ?, NOW(), NOW())
+         ON DUPLICATE KEY UPDATE terminal_status = 'completed', terminal_at = NOW(),
+           integration_confirmed_at = NOW(), integration_commit_sha = VALUES(integration_commit_sha),
+           base_commit_sha = VALUES(base_commit_sha),
+           ${CAPACITY_WAIT_CLEAR_ASSIGNMENTS}, updated_at = NOW()`,
+        [context.databaseTaskId, evidence.commitSha, context.workspaceBaseCommit ?? null],
+      )
+      const next = createQueueMessage({
+        type: 'TASK_EXECUTION_COMPLETED', taskId: context.taskId, executionId: source.executionId,
+        correlationId: source.correlationId ?? source.messageId, causationId: verified.messageId,
+        payload: { integrationCommitSha: evidence.commitSha, urgente: true },
+      })
+      await this.insertOutbox(connection, next)
+      // O deploy de urgência entra no MESMO outbox/transação (contrato canônico):
+      // o DeployConsumer compõe o batch e adquire o próprio lock — a lane urgente
+      // libera o lock `urgente-*` ANTES desta chamada.
+      const deployRequest = createQueueMessage({
+        type: 'DEPLOY_REQUESTED', taskId: context.taskId, executionId: source.executionId,
+        correlationId: source.correlationId ?? source.messageId, causationId: next.messageId,
+        payload: { integrationCommitSha: evidence.commitSha, urgente: true },
+      })
+      await this.insertOutbox(connection, deployRequest)
+      await this.wakeCapacityWaiters(connection, next)
+      await this.enqueueSatisfiedDependentResumes(connection, context.databaseTaskId, next)
+      await this.realtime.append(connection, context.databaseTaskId, beforeStatus, {
+        type: 'subtask.status.changed', subtaskId: context.subtaskId,
+        previousSubtaskStatus: 'running', subtaskStatus: 'verified',
         after: await this.taskStatus(connection, context.databaseTaskId),
       })
       await connection.commit()
