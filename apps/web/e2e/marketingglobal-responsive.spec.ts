@@ -48,7 +48,7 @@ const TELAS: Tela[] = [
   { rota: "configuracoes", nome: "08-configuracoes", ancora: { texto: "Nova configuração" } },
   { rota: "agentes_config", nome: "09-agentes", ancora: { texto: "Novo agente" } },
   { rota: "provedores_modelos", nome: "10-provedores", ancora: { texto: "Novo provedor" } },
-  { rota: "manual", nome: "11-manual", ancora: { css: "h2" } },
+  { rota: "manual", nome: "11-manual", ancora: { testid: "manual-screen" } },
 ]
 
 // ---------------------------------------------------------------------------
@@ -305,6 +305,41 @@ test.describe("Marketing Global — st4 revisão responsiva e pt-BR", () => {
 
     const decorridoMs = Date.now() - inicio
     expect(decorridoMs, "ciclo completo deve ficar abaixo de 60s").toBeLessThan(60_000)
+  })
+
+  test("manual — abas Telas/Fluxo de campanha alternam e renderizam (desktop)", async ({ page }) => {
+    const db = criarMockDb()
+    await abrirApp(page, db, DESKTOP)
+    await navegar(page, TELAS[TELAS.length - 1])
+    await esperarEstavel(page)
+
+    const telaTab = page.getByRole("tab", { name: "Telas" })
+    const fluxoTab = page.getByRole("tab", { name: "Fluxo de campanha" })
+    await expect(telaTab).toBeVisible()
+    await expect(fluxoTab).toBeVisible()
+    await expect(telaTab).toHaveAttribute("aria-selected", "true")
+
+    // aba padrão (Telas) — evidência do manual com as abas visíveis
+    await capturar(page, "desktop-11-manual")
+
+    // alternar para "Fluxo de campanha": painel troca e o conteúdo do fluxo renderiza
+    await fluxoTab.click()
+    await expect(fluxoTab).toHaveAttribute("aria-selected", "true")
+    const painel = page.getByRole("tabpanel")
+    await expect(painel).toBeVisible()
+    await expect(painel.getByText("Da configuração ao retorno", { exact: false }).first()).toBeVisible({
+      timeout: 10_000,
+    })
+    await expect(painel.getByText("Etapas do fluxo", { exact: false }).first()).toBeVisible()
+    assertSemOverflow(await medirOverflow(page), "manual aba Fluxo de campanha (desktop)")
+    await capturar(page, "desktop-11-manual-fluxo")
+
+    // voltar para "Telas" sem quebrar
+    await telaTab.click()
+    await expect(page.getByTestId("manual-screen")).toBeVisible()
+    await expect(page.getByRole("tabpanel").getByText("O fluxo, em sete passos", { exact: false }).first()).toBeVisible({
+      timeout: 10_000,
+    })
   })
 
   test("dashboard renderiza KPIs e orçamento nos dois viewports", async ({ page }) => {
