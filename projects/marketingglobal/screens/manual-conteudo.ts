@@ -16,7 +16,7 @@ export interface ManualCampo {
   descricao: string
 }
 
-/** Uma entrada por tela CRUD do menu do sistema. */
+/** Uma entrada por tela do menu que já existe (cadastro ou custom). */
 export interface ManualTela {
   /** id do item de menu no config.ts (ex.: "campanhas"). */
   id: string
@@ -57,17 +57,18 @@ export const MANUAL_RESUMO =
   "e aprovar. Cada tela deste manual descreve o menu correspondente: para " +
   "que serve, como usar e quais campos importam."
 
-/** Fluxo geral do sistema, na ordem dos grupos do menu. */
+/** Fluxo geral do sistema, na ordem dos grupos do menu que já têm tela. */
 export const MANUAL_FLUXO: string[] = [
+  "Dashboard: abra o painel e leia o estado da linha — jobs ativos, aprovação pendente, agenda da semana, gasto e contatos gerados.",
   "Planejamento: defina Campanhas, escreva Briefs e agrupe temas vitoriosos em Séries.",
-  "Produção: acompanhe a esteira em Jobs e revise as Peças geradas até aprovar.",
+  "Produção: acompanhe a esteira no Kanban e em Jobs, revise as Peças e aprove em lote na Aprovação.",
   "Biblioteca: reutilize Assets (imagem, vídeo, áudio, roteiro, slide).",
-  "Publicação: configure Canais e Contas, agende e acompanhe Publicações.",
+  "Publicação: configure Canais e Contas, agende na Agenda (ManualPack) e acompanhe Publicações.",
   "Configurações: mantenha Agentes, Provedores & Modelos e Parâmetros & Brand Kit.",
   "Governança: controle o dinheiro em Orçamentos e a trilha em Auditoria.",
 ]
 
-/** Regra comum às telas geradas (cadastro): grid, filtro, paginação e ações. */
+/** Regra comum às telas geradas (cadastro); telas custom têm layout próprio. */
 export const MANUAL_NOTA_GERAL =
   "Todas as telas de cadastro seguem o mesmo desenho: uma lista paginada com " +
   "o campo \"Filtrar registros...\" no topo, o botão de criação no canto " +
@@ -75,13 +76,71 @@ export const MANUAL_NOTA_GERAL =
   "Ações de cada linha. Campos marcados como obrigatórios bloqueiam o " +
   "envio do formulário; campos de fluxo (status, custos apurados, logs) " +
   "aparecem preenchidos, mas não são editáveis aqui — quem os escreve é o " +
-  "orquestrador ou o fluxo de aprovação."
+  "orquestrador ou o fluxo de aprovação. As telas de operação do fluxo " +
+  "(Dashboard, Kanban, Aprovação e Agenda) não seguem esse padrão: têm layout " +
+  "próprio e cada uma está documentada individualmente abaixo."
 
 // ============================================================================
-// TELAS (14 itens de menu do config.ts, na ordem do menu)
+// TELAS (18 itens de menu do config.ts, na ordem do menu)
 // ============================================================================
 
 export const MANUAL_TELAS: ManualTela[] = [
+  // ------------------------------------------------------------------ Dashboard
+  {
+    id: "dashboard",
+    label: "Dashboard",
+    grupo: "Dashboard",
+    path: "/dashboard",
+    objetivo:
+      "Tela de abertura do painel: visão operacional lida direto das mesmas " +
+      "fontes que decidem no sistema — jobs ativos, peças aguardando aprovação, " +
+      "agenda da semana, gasto semanal e contatos gerados. Nenhum número é " +
+      "recalculado aqui; a tela reproduz o payload da API.",
+    comoUsar: [
+      "O painel abre no Dashboard (é a primeira tela do menu); a carga acontece uma vez por abertura — o selo diz \"lido do banco nesta abertura\".",
+      "Não há atualização automática: clique em \"Atualizar\" no topo para reler todas as fontes.",
+      "Bloco \"Jobs ativos\": contagem e lista dos jobs em fila ou rodando (tipo, brief, rev e custo); o progresso completo se vê no kanban.",
+      "Bloco \"Aguardando aprovação\": peças Pronta + Em revisão; o botão \"Revisar no kanban\" leva direto ao board — aprovar e recusar acontecem lá ou na tela Aprovação.",
+      "Bloco \"Agenda da semana\": peças Agendadas com data, formato e canal — somente leitura; reagendar é na tela Agenda.",
+      "Bloco \"Gasto semanal\": semana ISO, gasto, limite e percentual vindos de GET /geracao/orcamento — a mesma fonte do guard-rail; alerta de 80% e bloqueio por esgotamento aparecem aqui.",
+      "Bloco \"Contatos gerados\": total canônico e últimos 7 dias vindos de GET /analytics/resumo (cliques do shortlink UTM + ingestão manual).",
+    ],
+    campos: [
+      {
+        label: "Atualizar",
+        descricao: "Relê tudo (CRUD de jobs, peças, publicações e canais + GET /geracao/orcamento + GET /analytics/resumo). Sem polling.",
+      },
+      {
+        label: "Jobs ativos",
+        descricao: "Jobs com status Fila ou Gerando; cada linha traz tipo, job, brief, rev e custo (real, senão estimado).",
+      },
+      {
+        label: "Aguardando aprovação",
+        descricao: "Somatório de peças Pronta e Em revisão, com o detalhe \"N prontas · M em revisão\".",
+      },
+      {
+        label: "Revisar no kanban",
+        descricao: "Navega para /producao — o board já abre nas colunas Pronta/Em revisão.",
+      },
+      {
+        label: "Agenda da semana",
+        descricao: "Peças Agendadas com data/hora da publicação, formato, rev e canal — leitura pura.",
+      },
+      {
+        label: "Gasto semanal",
+        descricao: "Gasto, limite, percentual e semana ISO da situação orçamentária; cor da barra segue os estados do guard-rail (alerta 80%, esgotado).",
+      },
+      {
+        label: "Contatos gerados",
+        descricao: "Total canônico de contatos e o chip dos últimos 7 dias, no mesmo número que alimenta o ranking e o export CSV.",
+      },
+    ],
+    dicas: [
+      "Se um bloco divergir de outra tela, a API está certa: o Dashboard não inventa conta paralela — e erro em uma fonte não esconde as demais.",
+      "Sem registros, os blocos dizem que não há (empty state honesto): zero exibido é zero real.",
+      "Aprovação em lote não acontece aqui: use a tela Aprovação; o Dashboard só navigationa ao kanban.",
+    ],
+  },
   // ------------------------------------------------------------------ Planejamento
   {
     id: "campanhas",
@@ -203,6 +262,68 @@ export const MANUAL_TELAS: ManualTela[] = [
   },
   // ------------------------------------------------------------------ Produção
   {
+    id: "kanban",
+    label: "Kanban",
+    grupo: "Produção",
+    path: "/producao",
+    objetivo:
+      "A esteira visual das peças: nove colunas do fluxo principal (Fila, " +
+      "Gerando, Pronta, Em revisão, Aprovada, Agendada, Publicando, Publicada, " +
+      "Analisando) mais o raio de exceções (Falho, Falha de publicação, " +
+      "Cancelado). É onde se acompanha a execução e se movimenta o estado.",
+    comoUsar: [
+      "Abra Produção › Kanban — as peças vêm do CRUD do escopo; sem atualização automática, use \"Atualizar\".",
+      "Arraste um card para outra coluna: o estado só muda quando o servidor aceita a transição (a máquina de estados vive no back); transição inválida volta sozinha (snap-back) com o motivo visível.",
+      "Clique no card para abrir o detalhe: player do artefato final, downloads (arte final e thumbnail), prompts e custos por job, linhagem de revisões e comentários.",
+      "No detalhe, \"Aprovar\" faz a transição Em revisão → Aprovada (auditada); \"Recusar\" abre modal com comentário obrigatório e gera a próxima revisão (rev+1) com a instrução injetada.",
+      "Os botões de transição só aparecem quando a aresta vale para o estado atual da peça.",
+    ],
+    campos: [
+      {
+        label: "Exceções",
+        descricao:
+          "Chip do raio de exceções ao lado das nove colunas principais — Falho, Falha de " +
+          "publicação e Cancelado. As colunas do fluxo são Fila, Gerando, Pronta, Em revisão, " +
+          "Aprovada, Agendada, Publicando, Publicada e Analisando; o cabeçalho de cada uma é o nome do estado.",
+      },
+      {
+        label: "Agente",
+        descricao:
+          "Campos do card da peça: Agente, Modelo, Custo (real, senão estimado) e Tempo, além do " +
+          "formato, do brief pai (título + status) e da revisão (rev).",
+      },
+      {
+        label: "Atualizar",
+        descricao: "Relê peças, briefs e jobs — não há polling.",
+      },
+      {
+        label: "Aprovar",
+        descricao: "No detalhe: transição Em revisão → Aprovada pelo endpoint de transição, com trilha em Auditoria.",
+      },
+      {
+        label: "Recusar",
+        descricao:
+          "No detalhe: modal \"Recusar peça\" exige comentário (\"O que precisa mudar? (obrigatório)\"); " +
+          "\"Recusar e gerar rev+1\" cancela a rev atual e cria a peça derivada com a instrução injetada — a anterior nunca é sobrescrita.",
+      },
+      {
+        label: "Baixar artefato",
+        descricao:
+          "No detalhe: player do artefato final, downloads (\"Baixar artefato\" / \"Baixar thumbnail\"), " +
+          "\"Prompts por job\", \"Histórico de revisões\" e \"Jobs e custo (por brief)\".",
+      },
+      {
+        label: "Comentários",
+        descricao: "No detalhe: comentários persistidos (autor e data) com campo \"Escreva um comentário…\" e botão \"Comentar\".",
+      },
+    ],
+    dicas: [
+      "Sem arrastar para \"empurrar\" o fluxo: se o servidor recusa (409), o card volta e o motivo aparece — a barreira dura é do back.",
+      "Peça Publicada não volta de arraste: correção nasce como peça derivada, nunca como edição do registro publicado.",
+      "Para aprovar muitas peças de uma vez pelo celular, use a tela Aprovação — o kanban approve uma a uma no detalhe.",
+    ],
+  },
+  {
     id: "jobs",
     label: "Jobs",
     grupo: "Produção",
@@ -303,6 +424,54 @@ export const MANUAL_TELAS: ManualTela[] = [
       "Sem checklist cumprido a peça não chega como Pronta: duração, sincronismo, legibilidade e áudio já foram verificados na produção.",
       "Peça Publicada é imutável: correção de publicada nasce como peça derivada (\"Peça de origem\"), nunca como edição.",
       "Mantenha \"Liberada para publish automático\" desligada até decidir a política de auto-publicação — aprovação do Alexandre precede qualquer publicação.",
+    ],
+  },
+  {
+    id: "aprovacao",
+    label: "Aprovação",
+    grupo: "Produção",
+    path: "/aprovacao",
+    objetivo:
+      "O gate humano de aprovação, desenhado mobile-first (coluna única, alvos " +
+      "de toque grandes): revisar as peças Pronta/Em revisão, aprovar em lote " +
+      "num único clique e recusar com comentário que vira instrução de correção.",
+    comoUsar: [
+      "Abra Produção › Aprovação — a lista traz só as peças do gate (Pronta e Em revisão); \"Atualizar\" relê o gate.",
+      "Toque nos cartões para selecionar cada peça, ou use \"Selecionar todas\".",
+      "Clique em \"Aprovar selecionadas (N)\": uma chamada única aprova tudo (all-or-nothing) — se alguma peça saiu do gate, o servidor devolve a lista das inválidas com o estado real e nada é escrito.",
+      "Para recusar, use \"Recusar\" no cartão: o modal exige comentário (confirmar fica bloqueado enquanto vazio) e \"Recusar e gerar rev+1\" cancela a rev atual e enfileira a peça derivada com o feedback injetado.",
+      "Admins veem o switch \"auto-publish\" por peça: ligar exige dupla confirmação na UI e o estado só muda quando o servidor confirma (tudo auditado no back).",
+    ],
+    campos: [
+      {
+        label: "Selecionar todas",
+        descricao: "Marca todas as peças do gate de uma vez (a seleção é limpa quando uma peça sai do gate).",
+      },
+      {
+        label: "Aprovar selecionadas (N)",
+        descricao: "Botão do lote de aprovação (N = peças marcadas); feedback peça a peça no sucesso, lista de inválidas no 409.",
+      },
+      {
+        label: "Recusar",
+        descricao: "Por peça: modal \"Recusar peça\" com comentário obrigatório → \"Recusar e gerar rev+1\".",
+      },
+      {
+        label: "auto-publish",
+        descricao: "Chip quando a peça está liberada; switch (visível só para admin) que liga/desliga a liberação — dupla confirmação para ligar.",
+      },
+      {
+        label: "Custo",
+        descricao: "O cartão mostra \"Custo:\" real (soma do custoReal dos jobs da peça por brief+rev — mesma regra do kanban), chip de rev, formato e brief pai.",
+      },
+      {
+        label: "Atualizar",
+        descricao: "Relê o gate — sem polling.",
+      },
+    ],
+    dicas: [
+      "Feita para o celular: abrir → selecionar → aprovar leva poucos toques por lote.",
+      "Recusa sem comentário não existe — o texto é a instrução que a próxima revisão recebe.",
+      "Aprovar aqui não publica: a peça fica Aprovada e segue para o agendamento na Agenda.",
     ],
   },
   // ------------------------------------------------------------------ Biblioteca
@@ -436,6 +605,55 @@ export const MANUAL_TELAS: ManualTela[] = [
       "Nada é publicado sem aprovação: a agenda recusa peça fora de Aprovada.",
       "Antes de publicar, confirme a política de \"Liberada para publish automático\" na peça — com chave desligada, o caminho é o ManualPack.",
       "Cadastre peça e canal na mesma campanha/UTM para o shortlink herdar a rastreabilidade correta.",
+    ],
+  },
+  {
+    id: "agenda",
+    label: "Agenda",
+    grupo: "Publicação",
+    path: "/agenda",
+    objetivo:
+      "O calendário de publicações (mês/semana) do fluxo v1 (UC-04): agendar " +
+      "peça aprovada na janela do canal, baixar o ManualPack, reagendar e " +
+      "fechar o ciclo marcando como publicado com a URL real.",
+    comoUsar: [
+      "Abra Publicação › Agenda — o calendário mostra as publicações com chips por status (Agendada, Manual pendente, Publicada, Falha de publicação, Cancelada); alterne \"Mês\"/\"Semana\" e use \"Atualizar\" para reler.",
+      "\"Agendar novo\": escolha a peça (a lista só traz Aprovadas — fora disso o servidor recusa com o motivo), o \"Canal\" e a \"Data/hora\"; deixada vazia, o servidor usa a próxima janela do canal.",
+      "Ícone \"Baixar pack\": gera/baixa o ManualPack — ZIP com o vídeo/artefato da rev aprovada, a thumbnail e o post.md (título, descrição, tags e link UTM). Suba o pacote no YouTube Studio.",
+      "\"Marcar como publicado\": cole a \"URL publicada\" e confirme em \"Marcar publicado\" — a publicação vira Publicada e o registro fica imutável.",
+      "\"Reagendar\" (ícone de relógio) muda a data/hora de publicações ainda Agendada; \"Postar aprovado · <canal>\" agenda em lote as aprovadas do canal na próxima janela.",
+      "Em \"Manual pendente\" ou \"Falha de publicação\" também dá para baixar o pack e marcar publicado; o calendário só mostra o que o servidor confirmou (sem otimista, 409 com motivo).",
+    ],
+    campos: [
+      {
+        label: "Agendar novo",
+        descricao: "Modal de agendamento: peça aprovada (seleção por chips), Canal, Data/hora — default \"próxima janela do canal\".",
+      },
+      {
+        label: "Mês",
+        descricao: "ToggleButton que alterna a visão do calendário com \"Semana\"; as setas navegam por período.",
+      },
+      {
+        label: "Baixar pack",
+        descricao: "ManualPack da publicação (ZIP imutável por rev; regeneração não sobrescreve a anterior).",
+      },
+      {
+        label: "Marcar como publicado",
+        descricao: "Modal com campo \"URL publicada\" (só aceita http/https) que fecha o ciclo agendada → publicada.",
+      },
+      {
+        label: "Reagendar",
+        descricao: "Somente publicações Agendada são reagendáveis no servidor.",
+      },
+      {
+        label: "Lote por canal — próxima janela",
+        descricao: "Botões \"Postar aprovado · <canal>\": agenda todas as aprovadas do canal; o resultado mostra agendadas, ignoradas e falhas.",
+      },
+    ],
+    dicas: [
+      "Só peça Aprovada entra na agenda — a barreira dura é do servidor; a tela apenas filtra a seleção.",
+      "Publicação Publicada não tem botão de ação: é o registro canônico; correção vira peça derivada.",
+      "A janela usada no default vem de Publicação › Canais (\"Janela padrão\") — canal sem janela exige data explícita.",
     ],
   },
   // ------------------------------------------------------------------ Configurações
@@ -590,26 +808,17 @@ export const MANUAL_TELAS: ManualTela[] = [
 
 export const MANUAL_GRUPOS_EMBREVE: ManualGrupoEmBreve[] = [
   {
-    id: "dashboard",
-    label: "Dashboard",
-    estado:
-      "O grupo já existe no menu, mas ainda não há telas nele: as telas de " +
-      "Dashboard serão criadas em subtarefa própria do plano.",
-    intencao:
-      "Intenção documentada (docs/marketing-global.md): visão de abertura com " +
-      "jobs ativos, peças aguardando aprovação, agenda da semana, gasto semanal " +
-      "e contatos gerados por UTM.",
-  },
-  {
     id: "analytics",
     label: "Analytics",
     estado:
-      "O grupo já existe no menu, mas ainda não há telas nele: as telas de " +
-      "Analytics serão criadas em subtarefa própria do plano.",
+      "O grupo existe no menu, mas ainda não tem telas: os dados já estão " +
+      "na API (GET /analytics/resumo, ranking e export CSV) e hoje quem os " +
+      "consome é o bloco \"Contatos gerados\" do Dashboard; as telas vêm em " +
+      "subtarefa própria do plano.",
     intencao:
       "Intenção documentada (docs/marketing-global.md): desempenho por peça " +
       "(views, curtidas, comentários, cliques) e ranking tema × formato × " +
-      "contatos, com caminho do topo do ranking para Série. Hoje os dados de "
-      + "cliques e contatos já são coletados na tela Publicações.",
+      "contatos, com caminho do topo do ranking para Série. Hoje os dados de " +
+      "cliques e contatos já são coletados na tela Publicações.",
   },
 ]

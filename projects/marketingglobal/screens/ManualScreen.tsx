@@ -286,7 +286,7 @@ export default function ManualScreen() {
             elevation={0}
             sx={{ p: 2, mb: 2, borderRadius: 2, border: "1px solid", borderColor: "divider" }}
           >
-            <TituloSecao titulo="O fluxo, em seis passos" />
+            <TituloSecao titulo="O fluxo, em sete passos" />
             <BlocoLista titulo="" itens={MANUAL_FLUXO} ordenada />
             <Divider sx={{ my: 1.5 }} />
             <Typography variant="body2" color="text.secondary">
