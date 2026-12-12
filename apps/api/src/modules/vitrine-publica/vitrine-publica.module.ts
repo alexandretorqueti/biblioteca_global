@@ -59,6 +59,13 @@
  * é importado para o `JwtAuthGuard` do controller admin de estorno (mesma
  * necessidade do `VitrineProvisionamentoModule` para o controller de alertas;
  * o `BillingModule` importa mas não reexporta o `AuthModule`).
+ *
+ * Registra o VitrineCuponsAdminService + o controller admin de cupons
+ * (tarefa 1269/S5 — C7): fila de resgates (aprovar/recusar/marcar-pago,
+ * perfil admin) e visão de usos por cupom sob `vitrine/admin/cupons/*`.
+ * O CRUD de cupons vive no resource genérico (extensão VitrineIaEscopo).
+ * Nenhuma importação nova: o service injeta VitrinePublicaService +
+ * VitrineCuponsCreditoService, ambos já providers deste módulo.
  */
 import { Module } from "@nestjs/common"
 import { AuthModule } from "../auth/auth.module"
@@ -69,6 +76,8 @@ import { VitrineAssinaturasReconciler } from "./vitrine-assinaturas-reconciler"
 import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
 import { VitrineCuponsService } from "./vitrine-cupons.service"
 import { VitrineCuponsCreditoService } from "./vitrine-cupons-credito.service"
+import { VitrineCuponsAdminService } from "./vitrine-cupons-admin.service"
+import { VitrineCuponsAdminController } from "./vitrine-cupons-admin.controller"
 import { VitrineCuponsEstornoController } from "./vitrine-cupons-estorno.controller"
 import { VitrinePedidosEmailModule } from "./vitrine-pedidos-email.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
@@ -77,8 +86,8 @@ import { VitrinePedidosService } from "./vitrine-pedidos.service"
 
 @Module({
   imports: [AuthModule, BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
-  controllers: [VitrinePublicaController, VitrineCuponsEstornoController],
-  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService, VitrineCuponsService, VitrineCuponsCreditoService],
+  controllers: [VitrinePublicaController, VitrineCuponsEstornoController, VitrineCuponsAdminController],
+  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService, VitrineCuponsService, VitrineCuponsCreditoService, VitrineCuponsAdminService],
   exports: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasInadimplenciaService, VitrineCuponsService, VitrineCuponsCreditoService],
 })
 export class VitrinePublicaModule {}

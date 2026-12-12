@@ -179,6 +179,23 @@ export interface ExtensaoEscopoCrud {
   ): string[]
 
   /**
+   * Campos DERIVADOS readOnly acrescentados à linha serializada em
+   * listar/detalhar (tarefa 1269/S5 — C7: contadores de uso e saldos de
+   * cupons, que NÃO existem como colunas no schema). Muta `linhas` in-place
+   * acrescentando chaves calculadas a partir do banco — jamais valores
+   * graváveis: o Zod strict derivado do Drizzle rejeita as mesmas chaves em
+   * create/update (nunca editáveis). Recebe o db do projeto já aberto.
+   * Opcional: extensões sem o hook mantêm o fluxo do CrudService 100%
+   * inalterado (aditivo — nenhum projeto existente é afetado; no-op default).
+   */
+  camposDerivadosNaLeitura?(
+    db: ProjetoDb,
+    tabela: MySqlTable,
+    linhas: Record<string, unknown>[],
+    ctx: ContextoEscopoCrud,
+  ): Promise<void>
+
+  /**
    * Cascata de exclusão para o resource: lista de [tabela, coluna-filho →
    * id do pai] que a extensão deve remover ANTES do DELETE da linha-mãe
    * (ordem = ordem de remoção). Vazia/undefined = sem filhos; o DELETE do

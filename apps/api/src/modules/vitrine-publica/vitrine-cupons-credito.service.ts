@@ -106,6 +106,7 @@ interface LinhaCredito {
 
 /** Linha de `cupons_resgates` para a derivação de saldo. */
 interface LinhaResgate {
+  id: number
   valorCentavos: number
   status: string
 }
@@ -494,10 +495,17 @@ export class VitrineCuponsCreditoService {
    * resgate acima do liberado (bloqueado na solicitação pelas telas) e é
    * reportado como 0 aqui, com os valores brutos logados para auditoria.
    * Retorna `null` quando o cupom não existe (a tela decide o erro).
+   *
+   * `excluirResgateId` (st5 — recheck da aprovação): computa o saldo COMO SE
+   * o resgate informado não existisse (nem debita nem soma em pendentes).
+   * Necessário porque a fórmula já debita resgates `pendente`: na aprovação
+   * o próprio resgate ainda é pendente e o recheck «valor ≤ disponível» sem
+   * exclusão contaria o valor duas vezes. Ausente = comportamento legado
+   * byte-idêntico.
    */
   async obterSaldoCupom(
     cupomId: number,
-    params: { agora?: Date; db?: unknown } = {},
+    params: { agora?: Date; db?: unknown; excluirResgateId?: number } = {},
   ): Promise<VitrineCupomSaldo | null> {
     const db = (params.db as DbLike | undefined) ?? ((await this.vitrine.obterDbProjeto()) as unknown as DbLike)
     const agora = params.agora ?? new Date()
@@ -531,6 +539,12 @@ export class VitrineCuponsCreditoService {
     let pendentes = 0
     for (const linha of resgates) {
       if (linha.status === "recusado") continue
+      if (
+        params.excluirResgateId !== undefined &&
+        Number(linha.id) === params.excluirResgateId
+      ) {
+        continue
+      }
       const valor = centavosValidos(linha.valorCentavos) ?? 0
       debitados += valor
       if (linha.status === "pendente") pendentes += valor
@@ -797,6 +811,7 @@ export class VitrineCuponsCreditoService {
   private async lerResgates(db: DbLike, cupomId: number): Promise<LinhaResgate[]> {
     const linhas = (await db
       .select({
+        id: cuponsResgates.id,
         valorCentavos: cuponsResgates.valorCentavos,
         status: cuponsResgates.status,
       })

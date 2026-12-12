@@ -523,8 +523,10 @@ export class CrudService {
         resource,
         itemsNormalizados,
       )
+      const itemsVisiveis = this.ocultarCamposSensiveis(escopo, resource, tabela, itemsComPivots)
+      await this.anexarCamposDerivados(escopo, db, tabela, itemsVisiveis)
       return {
-        items: this.ocultarCamposSensiveis(escopo, resource, tabela, itemsComPivots),
+        items: itemsVisiveis,
         total: Number(total.at(0)?.quantidade ?? 0),
         page,
         pageSize,
@@ -574,7 +576,31 @@ export class CrudService {
         ? (await this.anexarDependencias(db, [resultado]))[0]!
         : resultado
     const comPivots = (await this.anexarPivots(db, projeto, resource, [base]))[0]!
-    return this.ocultarCamposSensiveis(escopo, resource, tabela, [comPivots])[0]!
+    const visivel = this.ocultarCamposSensiveis(escopo, resource, tabela, [comPivots])
+    await this.anexarCamposDerivados(escopo, db, tabela, visivel)
+    return visivel[0]!
+  }
+
+  /**
+   * Campos derivados readOnly da extensão (tarefa 1269/S5 — C7): acrescenta
+   * às linhas serializadas valores CALCULADOS do banco (ex.: usosCount e
+   * saldos de cupons, que não existem como colunas). Aplicado depois da
+   * barreira de campos sensíveis; hook opcional — sem hook, resposta
+   * byte-idêntica à anterior (demais slugs inalterados).
+   */
+  private async anexarCamposDerivados(
+    escopo: { extensao: ExtensaoEscopoCrud; ctx: ContextoEscopoCrud } | undefined,
+    db: unknown,
+    tabela: MySqlTable,
+    linhas: Record<string, unknown>[],
+  ): Promise<void> {
+    if (!escopo?.extensao.camposDerivadosNaLeitura || linhas.length === 0) return
+    await escopo.extensao.camposDerivadosNaLeitura(
+      db as never,
+      tabela,
+      linhas,
+      escopo.ctx,
+    )
   }
 
   /**

@@ -22,9 +22,9 @@
  *   comportamento 100% inalterado;
  * - CRUD genérico responde pelas 10 tabelas do schema (listar/detalhar).
  */
-import { describe, expect, it } from "vitest"
-import { getTableName } from "drizzle-orm"
-import { BadRequestException, ForbiddenException, NotFoundException, type ExecutionContext } from "@nestjs/common"
+import { describe, expect, it, vi } from "vitest"
+import { getTableName, Param } from "drizzle-orm"
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, type ExecutionContext } from "@nestjs/common"
 import { Reflector } from "@nestjs/core"
 import type { ConfigService } from "@nestjs/config"
 import { coletarTabelas } from "@biblioteca-global/schema-tools"
@@ -1152,5 +1152,317 @@ describe("CrudService + VitrineIaEscopo — cascata de exclusão de pedidos", ()
     // path de cascata é pulado no CrudService (comportamento nativo).
     const gestao = new GestaoTarefasGlobalEscopo()
     expect((gestao as ExtensaoEscopoCrud).exclusaoCascata).toBeUndefined()
+  })
+})
+
+// ============================================================================
+// Cupons — CRUD admin pelo resource genérico (tarefa 1269/S5 — C7)
+// ============================================================================
+
+const TABELA_CUPONS = schemaVitrine.cupons
+
+/** Valores pós-Zod (chaves camelCase = props do schema) de um cupom válido. */
+const CUPOM_VALIDO: Record<string, unknown> = {
+  codigo: "PROMO10",
+  donoUsuarioId: 5,
+  descontoSetupPct: 100,
+  descontoMensalidadePct: 50,
+  duracaoMeses: 6,
+  redistributionSetupTipo: "percentual",
+  redistributionSetupValor: 50,
+  redistributionMensalidadePct: 50,
+  redistributionMeses: 12,
+  chavePix: null,
+  validade: null,
+  maxUsos: null,
+  status: "ativo",
+}
+
+/** Coleta os valores Param de uma condição drizzle (eq/inArray). */
+function paramsDe(node: unknown): unknown[] {
+  if (node == null) return []
+  if (Array.isArray(node)) return node.flatMap(paramsDe)
+  if (node instanceof Param) return [(node as { value: unknown }).value]
+  const bruto = node as { queryChunks?: unknown }
+  if (Array.isArray(bruto.queryChunks)) return bruto.queryChunks.flatMap(paramsDe)
+  return []
+}
+
+/** Db fake condition-aware mínimo para UNIQUE de código + contagem de usos. */
+function dbCuponsFake(seeds: { cupons?: Array<Record<string, unknown>>; usos?: Array<Record<string, unknown>> } = {}) {
+  const cuponsLinhas = seeds.cupons ?? []
+  const usosLinhas = seeds.usos ?? []
+  const consultas: string[] = []
+  const db = {
+    select: () => ({
+      from: (tabela: unknown) => {
+        const nome = getTableName(tabela as never)
+        const filtros: unknown[] = []
+        const cadeia: Record<string, unknown> = {
+          where: (cond: unknown) => {
+            filtros.push(cond)
+            return cadeia
+          },
+          groupBy: async () => {
+            consultas.push(`groupBy:${nome}`)
+            const ids = filtros.flatMap(paramsDe).map(Number)
+            const contagem = new Map<number, number>()
+            for (const uso of usosLinhas) {
+              const cid = Number(uso.cupomId)
+              if (ids.includes(cid)) contagem.set(cid, (contagem.get(cid) ?? 0) + 1)
+            }
+            return [...contagem.entries()].map(([cupomId, quantidade]) => ({ cupomId, quantidade }))
+          },
+          limit: async (n: number) => {
+            consultas.push(`limit:${nome}`)
+            const valores = filtros.flatMap(paramsDe)
+            const fonte = nome === "cupons" ? cuponsLinhas : usosLinhas
+            const filtradas =
+              valores.length === 0
+                ? fonte
+                : fonte.filter((l) => valores.some((v) => l.codigo === v || Number(l.id) === Number(v)))
+            return filtradas.slice(0, n)
+          },
+        }
+        return cadeia
+      },
+    }),
+  }
+  return { db: db as unknown as ProjetoDb, consultas }
+}
+
+describe("VitrineIaEscopo — cupons: normalização de código (prepararCorpo)", () => {
+  it.each(["create", "update"] as const)("%s: trim+uppercase ANTES do Zod/UNIQUE", (operacao) => {
+    const corpo: Record<string, unknown> = { codigo: "  promo10 " }
+    extensao.prepararCorpo(TABELA_CUPONS, corpo, ctx, operacao)
+    expect(corpo.codigo).toBe("PROMO10")
+  })
+
+  it("codigo não-string fica intacto (Zod decide)", () => {
+    const corpo: Record<string, unknown> = { codigo: 123 }
+    extensao.prepararCorpo(TABELA_CUPONS, corpo, ctx, "create")
+    expect(corpo.codigo).toBe(123)
+  })
+})
+
+describe("VitrineIaEscopo — cupons: criação espelha o contrato shared (validarEscrita)", () => {
+  it("cupom válido completo passa sem colisão", async () => {
+    const { db } = dbCuponsFake()
+    await expect(
+      extensao.validarEscrita(db, TABELA_CUPONS, { ...CUPOM_VALIDO }, ctx, "create"),
+    ).resolves.toBeUndefined()
+  })
+
+  it("UNIQUE: código existente ⇒ 409 claro nomeando o código, ANTES do INSERT", async () => {
+    const { db } = dbCuponsFake({ cupons: [{ id: 1, codigo: "PROMO10" }] })
+    await expect(
+      extensao.validarEscrita(db, TABELA_CUPONS, { ...CUPOM_VALIDO }, ctx, "create"),
+    ).rejects.toThrow(new ConflictException('Já existe um cupom com o código "PROMO10" — o código é único.'))
+  })
+
+  it("colisão case-insensitive: «promo10» normalizado no prepararCorpo colide com «PROMO10»", async () => {
+    const { db } = dbCuponsFake({ cupons: [{ id: 1, codigo: "PROMO10" }] })
+    const corpo: Record<string, unknown> = { ...CUPOM_VALIDO, codigo: "promo10" }
+    extensao.prepararCorpo(TABELA_CUPONS, corpo, ctx, "create")
+    await expect(
+      extensao.validarEscrita(db, TABELA_CUPONS, corpo, ctx, "create"),
+    ).rejects.toThrow(ConflictException)
+  })
+
+  it.each([
+    { descontoSetupPct: 101 },
+    { descontoMensalidadePct: -1 },
+    { duracaoMeses: 13 },
+    { duracaoMeses: 0 },
+    { redistributionSetupValor: 150 },
+    { redistributionMeses: 0 },
+    { maxUsos: 0 },
+    { donoUsuarioId: 0 },
+    { codigo: "ab" },
+  ])("campo fora do contrato (%j) ⇒ 400 com issues", async (over) => {
+    const { db } = dbCuponsFake()
+    await expect(
+      extensao.validarEscrita(db, TABELA_CUPONS, { ...CUPOM_VALIDO, ...over }, ctx, "create"),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("update parcial NÃO passa pela validação de criação (estado final é regra do validarAtualizacao)", async () => {
+    const { db, consultas } = dbCuponsFake({ cupons: [{ id: 1, codigo: "PROMO10" }] })
+    await expect(
+      extensao.validarEscrita(db, TABELA_CUPONS, { descontoSetupPct: 80 }, ctx, "update"),
+    ).resolves.toBeUndefined()
+    expect(consultas).toHaveLength(0)
+  })
+})
+
+describe("VitrineIaEscopo — cupons: edição com estado final mesclado (validarAtualizacao)", () => {
+  const linhaAtual = { id: 1, ...CUPOM_VALIDO }
+
+  it.each([
+    { redistributionSetupTipo: "fixo" },
+    { redistributionSetupValor: 5000 },
+  ])("par tipo+valor anda JUNTO — enviar só um (%j) ⇒ 400", async (campos) => {
+    const { db } = dbCuponsFake()
+    await expect(
+      extensao.validarAtualizacao!(db, TABELA_CUPONS, campos, linhaAtual, ctx),
+    ).rejects.toThrow(/juntos/)
+  })
+
+  it("par completo passa (fixo + centavos)", async () => {
+    const { db } = dbCuponsFake()
+    await expect(
+      extensao.validarAtualizacao!(
+        db,
+        TABELA_CUPONS,
+        { redistributionSetupTipo: "fixo", redistributionSetupValor: 5000 },
+        linhaAtual,
+        ctx,
+      ),
+    ).resolves.toBeUndefined()
+  })
+
+  it("estado FINAL mesclado é validado: pct enviado 150 ⇒ 400 mesmo com linha atual válida", async () => {
+    const { db } = dbCuponsFake()
+    await expect(
+      extensao.validarAtualizacao!(db, TABELA_CUPONS, { descontoSetupPct: 150 }, linhaAtual, ctx),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("update parcial válido passa sem tocar o UNIQUE (codigo ausente)", async () => {
+    const { db, consultas } = dbCuponsFake()
+    await expect(
+      extensao.validarAtualizacao!(db, TABELA_CUPONS, { descontoMensalidadePct: 20 }, linhaAtual, ctx),
+    ).resolves.toBeUndefined()
+    expect(consultas).toHaveLength(0)
+  })
+
+  it("trocar para código de OUTRO cupom ⇒ 409", async () => {
+    const { db } = dbCuponsFake({
+      cupons: [
+        { id: 1, codigo: "PROMO10" },
+        { id: 2, codigo: "OUTRO20" },
+      ],
+    })
+    await expect(
+      extensao.validarAtualizacao!(db, TABELA_CUPONS, { codigo: "OUTRO20" }, linhaAtual, ctx),
+    ).rejects.toThrow(ConflictException)
+  })
+
+  it("manter o próprio código (normalizado) NÃO colide consigo mesmo", async () => {
+    const { db } = dbCuponsFake({ cupons: [{ id: 1, codigo: "PROMO10" }] })
+    await expect(
+      extensao.validarAtualizacao!(db, TABELA_CUPONS, { codigo: "promo10" }, linhaAtual, ctx),
+    ).resolves.toBeUndefined()
+  })
+
+  it("validade Date do driver é convertida para ISO antes do contrato", async () => {
+    const { db } = dbCuponsFake()
+    await expect(
+      extensao.validarAtualizacao!(
+        db,
+        TABELA_CUPONS,
+        { validade: new Date("2027-01-01T00:00:00.000Z") },
+        linhaAtual,
+        ctx,
+      ),
+    ).resolves.toBeUndefined()
+  })
+})
+
+describe("VitrineIaEscopo — cupons: campos derivados readOnly (camposDerivadosNaLeitura)", () => {
+  it("usosCount agrupado + saldos pela fórmula st3 via colaborador lazy (sequencial por linha)", async () => {
+    const chamadas: number[] = []
+    const escopoComSaldo = new VitrineIaEscopo(undefined, undefined, async (_db, cupomId) => {
+      chamadas.push(cupomId)
+      return cupomId === 7
+        ? { saldoTotalCentavos: 12_000, saldoDisponivelCentavos: 8000 }
+        : null
+    })
+    const { db, consultas } = dbCuponsFake({
+      usos: [{ cupomId: 7 }, { cupomId: 7 }, { cupomId: 9 }],
+    })
+    const linhas = [
+      { id: 7, codigo: "PROMO10" },
+      { id: 8, codigo: "OUTRO20" },
+    ]
+    await escopoComSaldo.camposDerivadosNaLeitura(db, TABELA_CUPONS, linhas, ctx)
+    expect(linhas[0]).toMatchObject({ usosCount: 2, saldoTotalCentavos: 12_000, saldoDisponivelCentavos: 8000 })
+    expect(linhas[1]).toMatchObject({ usosCount: 0, saldoTotalCentavos: 0, saldoDisponivelCentavos: 0 })
+    expect(consultas.filter((c) => c.startsWith("groupBy:"))).toHaveLength(1)
+    expect(chamadas).toEqual([7, 8])
+  })
+
+  it("sem colaborador instalado (instância de teste) ⇒ no-op, linhas intactas", async () => {
+    const { db, consultas } = dbCuponsFake()
+    const linhas = [{ id: 7, codigo: "PROMO10" }]
+    await extensao.camposDerivadosNaLeitura!(db, TABELA_CUPONS, linhas, ctx)
+    expect(linhas[0]).toEqual({ id: 7, codigo: "PROMO10" })
+    expect(consultas).toHaveLength(0)
+  })
+
+  it("outra tabela ⇒ no-op; linhas vazias ⇒ sem consulta", async () => {
+    const escopoComSaldo = new VitrineIaEscopo(undefined, undefined, async () => ({
+      saldoTotalCentavos: 1,
+      saldoDisponivelCentavos: 1,
+    }))
+    const { db, consultas } = dbCuponsFake()
+    const linhas = [{ id: 1 }]
+    await escopoComSaldo.camposDerivadosNaLeitura(db, schemaVitrine.pedidos, linhas, ctx)
+    await escopoComSaldo.camposDerivadosNaLeitura(db, TABELA_CUPONS, [], ctx)
+    expect(linhas[0]).toEqual({ id: 1 })
+    expect(consultas).toHaveLength(0)
+  })
+
+  it("campos derivados NÃO são colunas — o Zod strict derivado do Drizzle os rejeita em escrita", () => {
+    const colunas = Object.keys(schemaVitrine.cupons)
+    expect(colunas).not.toContain("usosCount")
+    expect(colunas).not.toContain("saldoTotalCentavos")
+    expect(colunas).not.toContain("saldoDisponivelCentavos")
+  })
+})
+
+describe("CrudService + VitrineIaEscopo — cupons na via genérica (1269/S5)", () => {
+  const linhaCupomCamel = { id: 1, ...CUPOM_VALIDO }
+
+  it("listar/detalhar cupons funciona; hook de derivados é chamado pelo CrudService", async () => {
+    const hook = vi.fn(async (_db: unknown, _tabela: unknown, linhas: Array<Record<string, unknown>>) => {
+      for (const linha of linhas) linha.usosCount = 42
+    })
+    const extComHook = Object.assign(Object.create(Object.getPrototypeOf(extensao)), extensao, {
+      camposDerivadosNaLeitura: hook,
+    }) as ExtensaoEscopoCrud
+    const { service } = serviceHarness({ cupons: [linhaCupomCamel] }, SLUG_VITRINE_IA, [extComHook])
+    const pagina = await service.listar(projetoVitrine("admin"), "cupons", { page: 1, pageSize: 10, filters: {} })
+    expect(pagina.items[0]).toMatchObject({ id: 1, usosCount: 42 })
+    const linha = await service.detalhar(projetoVitrine("admin"), "cupons", 1)
+    expect(linha).toMatchObject({ id: 1, usosCount: 42 })
+    expect(hook).toHaveBeenCalledTimes(2)
+  })
+
+  it("update parcial válido grava (estado final mesclado passa pelo contrato)", async () => {
+    const { service, atualizacoes } = serviceHarness({ cupons: [linhaCupomCamel] })
+    await service.atualizar(projetoVitrine("admin"), "cupons", 1, { desconto_setup_pct: 80 })
+    expect(atualizacoes).toHaveLength(1)
+    expect(atualizacoes[0]?.tabela).toBe("cupons")
+    expect(atualizacoes[0]?.campos).toMatchObject({ descontoSetupPct: 80 })
+  })
+
+  it("campo derivado no corpo de escrita ⇒ 400 do Zod strict (nunca editável)", async () => {
+    const { service, atualizacoes } = serviceHarness({ cupons: [linhaCupomCamel] })
+    await expect(
+      service.atualizar(projetoVitrine("admin"), "cupons", 1, { usos_count: 5 }),
+    ).rejects.toThrow(BadRequestException)
+    await expect(
+      service.atualizar(projetoVitrine("admin"), "cupons", 1, { saldo_disponivel_centavos: 999 }),
+    ).rejects.toThrow(BadRequestException)
+    expect(atualizacoes).toHaveLength(0)
+  })
+
+  it("update com par incompleto da redistribuição ⇒ 400 claro (regra de edição)", async () => {
+    const { service, atualizacoes } = serviceHarness({ cupons: [linhaCupomCamel] })
+    await expect(
+      service.atualizar(projetoVitrine("admin"), "cupons", 1, { redistribution_setup_tipo: "fixo" }),
+    ).rejects.toThrow(/juntos/)
+    expect(atualizacoes).toHaveLength(0)
   })
 })
