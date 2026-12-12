@@ -513,7 +513,7 @@ export default function ManualScreen() {
   const [aba, setAba] = useState<"telas" | "fluxo">("telas")
 
   return (
-    <Box sx={{ width: "100%", minWidth: 0 }}>
+    <Box data-testid="manual-screen" sx={{ width: "100%", minWidth: 0 }}>
       {/* Cabeçalho */}
       <Box sx={{ mb: 1 }}>
         <Typography variant="h5" component="h1" sx={{ fontWeight: 800 }}>
