@@ -656,14 +656,15 @@ export class DeployConsumer {
         return
       }
       // Fila de integrações held (task-p2-1272/2117): quando o lock de
-      // integração está tomado por um batch, a integração vira estado `held`
-      // (evento TASK_INTEGRATION_HELD + log estruturado) e o verified NÃO
-      // falha — nada é empurrado para a base. A persistência da linha na
-      // mesma transação do verified é feita no caminho de aceitação
-      // (`DeployRepository.continueAfterPreDeployGate`), atrás da flag
-      // `motor.deploy.drain.integrationQueue`.
-      if (await this.integrationHeldByBatch()) {
-        await this.recordHeldIntegration(message, context)
+      // integração está tomado, a integração vira estado `held` (evento
+      // TASK_INTEGRATION_HELD + log estruturado) e o verified NÃO falha — nada
+      // é empurrado para a base. Task-p2-1278/2156 (item 3): sob lock
+      // `urgente-*` a retenção vale INDEPENDENTE da flag — a lane urgente
+      // escreve direto no diretório-base (git add -A) e um verified normal
+      // integrando concorrentemente escreveria no mesmo merge-base.
+      const holdReason = await this.integrationHoldReason()
+      if (holdReason) {
+        await this.recordHeldIntegration(message, context, holdReason)
         return
       }
       // Fechamento da lacuna do "lock natural do consumidor único": a
@@ -723,25 +724,40 @@ export class DeployConsumer {
   }
 
   /**
-   * Fila de integrações held (task-p2-1272/2117): a integração na base deve
-   * esperar quando a flag `motor.deploy.drain.integrationQueue` está ativa E o
-   * lock de deploy/integração está tomado por um batch (janela crítica do
-   * snapshot/promote). Flag ausente/desligada ou erro de leitura → `false`
-   * (falha segura: o fluxo legado permanece byte a byte, sem queries extras
-   * além da própria flag).
+   * Fila de integrações held (task-p2-1272/2117 + task-p2-1278/2156): motivo
+   * da retenção da integração na base no verified, ou `null` para integrar:
+   * - `'urgente'` — o motor_deploy_lock está segurado pela lane urgente
+   *   (dono `urgente-<taskId>`). A checagem do dono PRECEDE o early-return da
+   *   flag `motor.deploy.drain.integrationQueue` porque a lane urgente roda
+   *   exatamente no estado live da flag desligada (integrationQueue=0): com o
+   *   check atrás da flag, verified normais integrariam na base durante o
+   *   `git add -A` da urgente.
+   * - `'batch'` — flag ativa E lock tomado por lote (janela crítica do
+   *   snapshot/promote, task-p2-1272/2120).
+   * Flag ausente/desligada (sem lock urgente) ou erro de leitura → `null`
+   * (falha segura: o fluxo legado permanece byte a byte, sem regressão).
    */
-  private async integrationHeldByBatch(): Promise<boolean> {
+  private async integrationHoldReason(): Promise<'urgente' | 'batch' | null> {
     try {
-      if (!await this.repository.isIntegrationQueueEnabled()) return false
-      if (await this.repository.isDeployLocked()) return true
+      const owner = typeof this.repository.getDeployLockOwner === 'function'
+        ? await this.repository.getDeployLockOwner()
+        : null
+      if (owner && owner.startsWith('urgente-')) return 'urgente'
+      if (!await this.repository.isIntegrationQueueEnabled()) return null
+      if (await this.repository.isDeployLocked()) return 'batch'
       // task-p2-1272/2120: a janela de integração (compose→finalize) é mais
       // ampla que o lock de deploy (liberado no passo 4, logo após o
       // remote.start) — enquanto o lote detém leases `deploy-batch:*`, o
       // verified vira `held`. Erro/método ausente = decisão legada (lock).
-      return await this.repository.isBatchIntegrationWindowActive()
+      return await this.repository.isBatchIntegrationWindowActive() ? 'batch' : null
     } catch {
-      return false
+      return null
     }
+  }
+
+  /** Wrapper booleano histórico do motivo de retenção (mesma falha segura). */
+  private async integrationHeldByBatch(): Promise<boolean> {
+    return (await this.integrationHoldReason()) !== null
   }
 
   /**
@@ -951,7 +967,11 @@ export class DeployConsumer {
    * o verified NÃO falha por indisponibilidade da fila, e nada é empurrado
    * para a base — o reconciler (outra subtarefa) reaplica na janela livre.
    */
-  private async recordHeldIntegration(message: QueueMessage, context: DeployTaskContext): Promise<void> {
+  private async recordHeldIntegration(
+    message: QueueMessage,
+    context: DeployTaskContext,
+    reason: 'urgente' | 'batch' = 'batch',
+  ): Promise<void> {
     try {
       await this.repository.holdIntegrationForTask({
         tarefaId: context.databaseTaskId,
@@ -959,7 +979,9 @@ export class DeployConsumer {
         integracaoCommit: context.integrationCommit,
         branchAlvo: context.baseBranch,
         baseCommitEsperada: context.integrationCommit,
-        motivo: `lock de integração tomado por batch no verified (tarefa ${message.taskId})`,
+        motivo: reason === 'urgente'
+          ? `lock de deploy tomado pela lane urgente no verified (tarefa ${message.taskId})`
+          : `lock de integração tomado por batch no verified (tarefa ${message.taskId})`,
       })
     } catch (error) {
       console.warn(JSON.stringify({
@@ -969,11 +991,11 @@ export class DeployConsumer {
     }
     await this.recordEvent(message.taskId, 'TASK_INTEGRATION_HELD', {
       commit: context.integrationCommit, baseBranch: context.baseBranch,
-      reason: 'integration_lock_held_by_batch',
+      reason: reason === 'urgente' ? 'integration_lock_held_by_urgent' : 'integration_lock_held_by_batch',
     })
     console.log(JSON.stringify({
       event: 'integrate_on_verified_held', taskId: message.taskId,
-      commit: context.integrationCommit, baseBranch: context.baseBranch,
+      commit: context.integrationCommit, baseBranch: context.baseBranch, hold: reason,
     }))
   }
 

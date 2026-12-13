@@ -813,6 +813,38 @@ export class MySqlDevelopmentExecutionRepository {
   }
 
   /**
+   * Item 3 (task-p2-1278/2156): existe subtarefa NORMAL em voo
+   * (`running`/`delivered`/`verifying` — o mesmo conjunto canônico do gate de
+   * capacidade) em qualquer tarefa do MESMO projeto? É o inverso do
+   * `hasUrgentInFlight`: a lane urgente escreve direto no diretório-base sob o
+   * lock `urgente-<taskId>`, portanto só pode iniciar quando não houver DEV
+   * normal em andamento. Tarefas pausadas ou com bloqueio aberto não contam
+   * (mesma razão do gate-irmão: não progridem e não podem tomar a urgente de
+   * refém); a tarefa consultada é excluída de si mesma (isenção por dono —
+   * a própria urgente e irmãs suas jamais se retêm).
+   */
+  async hasNormalSubtaskInFlight(context: SubtaskExecutionContext): Promise<boolean> {
+    if (context.projectId == null) return false
+    const [rows] = await this.pool.query<Array<RowDataPacket & { in_flight: number | string }>>(
+      `SELECT EXISTS(
+         SELECT 1
+           FROM subtarefas s
+           INNER JOIN tarefas t ON t.id = s.tarefa_id
+          WHERE t.projeto_id = ?
+            AND t.id <> ?
+            AND COALESCE(t.urgente, 0) = 0
+            AND t.paused_at IS NULL
+            AND s.status IN ('running','delivered','verifying')
+            AND NOT EXISTS (
+              SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL
+            )
+       ) AS in_flight`,
+      [context.projectId, context.databaseTaskId],
+    )
+    return Number(rows[0]?.in_flight ?? 0) > 0
+  }
+
+  /**
    * Gate de capacidade pré-start de uma tentativa de escalada do runner
    * (task-p2-1240 — paridade claim/escalada, spec politica-capacidade-
    * provider.md; 6ª recorrência da classe "contar por uma porta, usar por
@@ -2717,6 +2749,21 @@ export class MySqlDevelopmentExecutionRepository {
     // mensagem apenas duplicaria a entrega do mesmo claim. A cláusula é
     // opt-in: sem a flag, a SQL permanece idêntica à dos caminhos de borda
     // existentes (claim/conclusão/release de lease DEV).
+    // task-p2-1278/2156 (item 3): urgente adiada esperando o dreno do DEV
+    // normal (requeue `urgent_waiting_dev_drain`) não depende do teto de
+    // backoff (até 30min) para retomar — este wake é o evento terminal da
+    // lane normal que a prendia: rearma a linha pendente para publicar agora.
+    // A redelivery reavalia o banco (level-triggered): se ainda houver normal
+    // em voo, adiada de novo com backoff próprio. Somente linhas futuras
+    // (esperando backoff) — não toca o que já está publicável/processando.
+    await connection.query(
+      `UPDATE motor_outbox
+          SET timestamp = NOW(), defer_count = 0
+        WHERE status = 'pending'
+          AND type = 'SUBTASK_EXECUTION_REQUESTED'
+          AND timestamp > NOW()
+          AND JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.deferredReason')) = 'urgent_waiting_dev_drain'`,
+    )
     const dedupeClause = source.dedupePendingOutbox
       ? `AND NOT EXISTS (
             SELECT 1 FROM motor_outbox o
