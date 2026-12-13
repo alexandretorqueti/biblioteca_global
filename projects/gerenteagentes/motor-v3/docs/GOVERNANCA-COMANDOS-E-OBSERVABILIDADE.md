@@ -301,3 +301,20 @@ acionadas automaticamente pelo Motor v3.
 - Testes: `test/event-log-db-sink.test.ts` (6 casos, MySQL real em database
   scratch, DDL fiel a SHOW CREATE da base de produção) + `test/bus.test.ts`
   (17) verdes; typecheck limpo.
+
+### 13/12/2026 — higiene do catálogo: 19 eventos-túmulo da 0075 desativados (migration 0129, task-p2-1279 / subtarefa 2149)
+
+- Execução do §4 da `AUDITORIA-CATALOGO-EVENTOS-REACOES.md` (§7 da auditoria):
+  `0129_motor_catalogo_higiene_eventos_mortos` faz soft-disable (`active=0`,
+  zero DELETE) dos 19 eventos E36–E47/E48/E51/E52/E54–E57 da família de
+  planejamento da 0075 que nunca foram conectados — 0 reações ativas, 0
+  emissões, 0 ocorrências históricas — com os patterns e um marcador no `name`.
+- Preservados: E49/E50/E53 (reações ativas da 0106; aguardam emissão — subtarefa
+  2150/D4a), famílias governada (ids 58–64), November (E58–E61), feature_*/review_*.
+- Colisão de prefixo E36–E42 resolvida no espaço ativo; regra nova para as irmãs:
+  eventos D1–D7 nascem de **E62+** com cadeia atômica (evento+pattern+ação+reações
+  ativas+emissão), nunca evento ativo sem reação ("meio-registrado").
+- Evidência: `test/catalog-hygiene-migration-0129-mysql.test.ts` (estático + MySQL
+  real em scratch: dano prévio no `motor_occurrences`, desativação exata, vivos
+  intocados, idempotência, rollback). Produção recebe pelo pipeline de deploy
+  (drizzle via journal) — nenhuma escrita manual em banco.

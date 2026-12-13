@@ -1,6 +1,6 @@
 # AUDITORIA — Catálogo de Eventos e Reações (lógica em tabela vs. código hardcoded)
 
-- **Data:** 13/12/2026 · **Autor:** Gerente de Agentes · **Status:** apenas leitura — **nenhum código alterado**
+- **Data:** 13/12/2026 · **Autor:** Gerente de Agentes · **Status:** higiene do §4 **executada** (subtarefa 2149, migration 0129 — ver §7); D1–D8 seguem com as irmãs da task-p2-1279
 - **Escopo:** `motor-v3/src/**` × catálogo real no banco de produção (`motor_events`, `motor_patterns`, `motor_reactions`, `motor_actions`, `motor_primitives`) × documentação canônica.
 
 ## 1. O padrão de referência (como o sistema deve funcionar)
@@ -141,7 +141,7 @@ const terminalFailureRouter = new TerminalFailureRouter({
 
 **Como deveria ser:** um sink `MySqlEventLogger implements LogSink` com append-only em `motor_event_log` (taskId/eventCode/occurrence/payload/created_at) injetado em `start.ts`; sem isso, "consultar as tabelas para saber o que aconteceu" não fecha o ciclo de observabilidade do catálogo.
 
-## 4. Higiene do catálogo (banco real, projeto 640)
+## 4. Higiene do catálogo (banco real, projeto 640) — ✅ EXECUTADA (subtarefa 2149, migration 0129 — ver §7)
 
 **Eventos seedados mortos** (0 reações ativas **e** 0 referências no código): `E36_VERIFICATION_TERMINAL_FAILURE`, `E39_ANALYSIS_TERMINAL_FAILURE`, `E40_DEVELOPMENT_SESSION_LOST`, `E41_DEVELOPMENT_SESSION_LOOP`, `E42_DEVELOPMENT_PROTOCOL_EXHAUSTED`, `E43_DEVELOPMENT_ORPHAN_EXECUTION`, `E44_TEST_GATE_ORPHAN_JOB`, `E45_TEST_GATE_EXECUTION_FAILURE`, `E46_BASELINE_PREEXISTING_FAILURE`, `E47_TEST_RECOVERY_EXHAUSTED`, `E37_QUEUE_INVALID_MESSAGE`, `E38_QUEUE_UNEXPECTED_PROCESSING_STATE`. (Os eventos de estado E30–E35 com 0 reações são **ok** — observação pura.)
 
@@ -153,10 +153,22 @@ const terminalFailureRouter = new TerminalFailureRouter({
 2. **D3 + D2 + D1** — os três produzem bloqueios de tarefa/subtarefa hoje; seed + roteamento + fallback preservado (padrão 0117, flags default `'0'`).
 3. **D4/D5** — deploy e análise: converter gravações diretas em primitivas nomeadas e reações.
 4. **D6/D7** — alertas de chat e setup.
-5. **Higiene** — desativar/conectar os 12 eventos mortos e resolver colisões de prefixo.
+5. **Higiene** — desativar/conectar os 12 eventos mortos e resolver colisões de prefixo. → **feita em 13/12/2026 pela subtarefa 2149 (migration 0129): eram 19, não 12 — detalhes no §7.**
 
 ## 6. Metodologia e limites desta auditoria
 
 - `grep` direcionado por símbolo (`handleFailure`, `routeGovernedFailure`, `INSERT INTO bloqueios`, `insertDeduplicatedChatMessage`, códigos de evento) + leitura das janelas citadas; catálogo real consultado via `motor_events/patterns/reactions/actions` no banco de produção (somente SELECT); documentação lida: GOVERNANCA-COMANDOS-E-OBSERVABILIDADE.md (inteiro), FUNCIONALIDADE… §8.1–§9, memória do workspace (regras 2026-12-04/07/12).
 - **Nada foi alterado** — nenhum arquivo de código, migração, config ou dado. Este documento é o único artefato criado.
 - Testes citados como evidência de conformidade (não executados nesta auditoria): `primitives-feature-gf13`, `feature-event-emitter`, `gf13-feature-event-wiring-e2e`, `feature-catalog-gf13`, `governed-failure-handler`, `rollout-policy`.
+
+## 7. Registro de execução — higiene do catálogo (subtarefa 2149, 13/12/2026)
+
+> Este §7 é escrito pela própria subtarefa de higiene; §1–§6 permanecem o registro de auditoria original (read-only na data em que foi feita).
+
+- **Migration `0129_motor_catalogo_higiene_eventos_mortos`** (journal idx 130) desativa (`active=0`, soft-disable, zero DELETE) **19** eventos da família de planejamento semeada pela 0075 em 28/09/2026 — a contagem da §4 (12) ficou aquém: E48_OUTBOX_PUBLISH_FAILURE, E51_WORKSPACE_ENVIRONMENT_FAILURE, E52_GIT_INTEGRATION_FAILURE, E54_ANALYSIS_SESSION_ORPHAN, E55_WORKER_TIMEOUT, E56_INVALID_SUBTASK_COMMAND e E57_UNHANDLED_TERMINAL_MESSAGE_FAILURE (reação A24 semeada inativa pela própria 0075) são da mesma classe e foram incluídos.
+- **Preservados ativos**: E49_DEPLOY_INVARIANT_FAILURE, E50_DEPLOY_REMOTE_FAILURE e E53_DEPLOY_LOCK_BUSY — cadeia 0106 com reações ATIVAS, falta só o ponto de emissão (trabalho de D4a/subtarefa 2150); famílias governada (ids 58–64), November (E58–E61), feature_*/review_* e E01–E35 intocadas.
+- **Colisão de prefixo E36–E42 resolvida no espaço ativo**: a partir de 0129 cada prefixo tem um único dono (a família roteada de fato). As linhas desativadas ficam como túmulos auditáveis com marcador no `name` (`[higiene 13/12/2026: planejamento 0075 nunca conectado]`).
+- **Regra de numeração para as irmãs (D1–D7)**: eventos novos nascem a partir de **E62** (E48–E61 já ocupados em produção — nota de handoff da subtarefa 2148), com seed **atômica** no formato 0117 (evento + pattern + ação + reações ativas + emissão no código na mesma entrega). É proibido deixar evento ativo com 0 reações efetivas — "meio-registrado" é exatamente o que esta higiene eliminou.
+- **Mecanismo**: migration determinística (e não proposta via `motor_catalog_proposals`), porque o catálogo é seedado por migrations e a mudança precisa ser replicável/deployável com o código; o CatalogAdminService segue sendo o caminho para ajustes ad-hoc em produção.
+- **Evidência**: `motor-v3/test/catalog-hygiene-migration-0129-mysql.test.ts` — metade estática (statements puramente UPDATE com guards de idempotência; 19 códigos nos 3 UPDATEs; nenhum código vivo em statement; rollback documentado; journal íntegro) + metade MySQL real contra scratch: dano prévio provado (classifier alcançava a família morta e poluía `motor_occurrences` de evento sem ação), aplicação limpa, desativação exata, vivos intocados (reações inativas A23/A24/A25 permanecem inativas; reações ativas permanecem ativas), `CatalogLoader` real ignora túmulos, pós-higiene zero nova poluição e cadeia governada viva (E49→A06_RETRY) continua classificando, dupla reexecução é no-op e o rollback restaura o estado prévio.
+- **Aplicação em produção**: pelo pipeline padrão de deploy do motor (drizzle migrator via journal) — esta subtarefa não toca o banco de produção.
