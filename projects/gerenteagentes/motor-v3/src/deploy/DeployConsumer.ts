@@ -1189,6 +1189,12 @@ export class DeployConsumer {
       // phase' travou motor_deploy_lock e todos os deploys seguintes).
       await this.log(operationId, 1, 'deploy_lock_acquired', 'succeeded', message, { batchId: batch.batchId })
 
+      // Fast-path da urgência (task-p2-1278/2157, item 4): lote com membro
+      // urgente não espera drenagem nem janela de execuções em voo. O que NÃO é
+      // dispensado: o lock acabado de adquirir, a re-checagem da janela de
+      // batch (1.7) e o gate pre_deploy (build+tsc) — exclusão mútua intacta.
+      const urgentBatch = await this.batchHasUrgentMemberGuard(batch)
+
       // 1.5. Re-checagem de drenagem SOB O LOCK (Alexandre 2026-11-20): o lock já
       // parou o pump; se trabalho novo aguardando surgiu entre o claim e aqui
       // (corrida da composição), adia o lote em vez de deployar com pipeline sujo.
@@ -1199,7 +1205,10 @@ export class DeployConsumer {
       // apenas os gates de monitor (correção em voo / missão ativa) adiam
       // o lote; trabalho acionável e DEV em voo não são bloqueio no modo
       // snapshot.
-      const drainBlockers = await this.repository.pipelineDrainBlockers()
+      // Task-p2-1278/2157 (item 4): lote urgente dispensa a re-checagem — o
+      // portão já foi liberado no claim pelo fast-path, e adiar aqui
+      // recriaria exatamente a espera de ~100min observada com a 1277.
+      const drainBlockers = urgentBatch ? [] : await this.repository.pipelineDrainBlockers()
       if (drainBlockers.length > 0) {
         const reason = `pipeline_not_drained: ${drainBlockers.join(',')}`
         await this.repository.deferBatchForDrain(batch.batchId, reason)
@@ -1242,9 +1251,18 @@ export class DeployConsumer {
       // curta de promote/swap corre sob o lock de deploy já adquirido acima
       // (subtarefa 4); um worker cortado pelo restart retoma a sessão pelos
       // reconcilers existentes (ActiveExecutionSweeper,
-      // AnalysisSessionRecoveryReconciler) sem perda de entrega. Flag
-      // desligada/ilegível = espera legado byte a byte (fallback seguro).
-      if (queueActive && !window.staleFallback) {
+      // AnalysisSessionRecoveryReconciler) sem perda de entrega.
+      // Task-p2-1278/2157 (item 4): lote urgente também não aguarda a janela
+      // de 10min do fluxo legado — mesmo fundamento do modo snapshot (o lote é
+      // o snapshot atual da base; o swap corre sob o lock).
+      // Flag desligada/ilegível = espera legado byte a byte (fallback seguro).
+      if (urgentBatch) {
+        await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
+          batchId: batch.batchId,
+          reasonCode: 'urgent_fast_path',
+          result: { note: 'urgente no lote: drenagem, gates de monitor e janela de execuções em voo dispensados; lock de deploy e janela de batch preservados' },
+        })
+      } else if (queueActive && !window.staleFallback) {
         await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
           batchId: batch.batchId,
           reasonCode: 'integration_queue_snapshot',
@@ -1368,6 +1386,23 @@ export class DeployConsumer {
         console.error('[Motor v3] Falha ao registrar deploy_lock_released:', logError)
       })
       throw error
+    }
+  }
+
+  /**
+   * Gate do fast-path urgente no consumidor (task-p2-1278/2157): o lote
+   * contém request de tarefa urgente? Repositórios legados sem o método e
+   * falha transitória de leitura devolvem false — o fluxo segue o predicado
+   * legado completo (fail-safe por construção: nunca se dispensa dreno sem o
+   * fato persistido da urgência).
+   */
+  private async batchHasUrgentMemberGuard(batch: import('./DeployRepository.js').DeployBatch): Promise<boolean> {
+    const repository = this.repository as DeployRepository & { batchHasUrgentMember?: (batchId: string) => Promise<boolean> }
+    if (typeof repository.batchHasUrgentMember !== 'function') return false
+    try {
+      return await repository.batchHasUrgentMember(batch.batchId)
+    } catch {
+      return false
     }
   }
 
