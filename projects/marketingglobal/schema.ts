@@ -493,6 +493,14 @@ export const provedoresModelos = mysqlTable("provedores_modelos", {
   unidadeCusto: text("unidade_custo"),
   /** PONTEIRO DO COFRE — chave de API cifrada fora do schema (REQ-D-004). */
   chaveRef: text("chave_ref"),
+  /**
+   * Parâmetros da linha canalizados pelo pipeline até o adapter (task p17 —
+   * comfyui local): JSON nullable com, ex., `workflow` (grafo API-format),
+   * `noPrompt`, `clientId`, `pollIntervalMs`, `largura`/`altura`. Segredo
+   * NUNCA aqui — chave vive exclusivamente no cofre via `chave_ref`. Linha
+   * sem parâmetros = comportamento anterior intato.
+   */
+  parametros: json("parametros"),
 })
 
 /**

@@ -88,6 +88,31 @@ export function parametrosBrandKit(
   return { brandkit, paleta }
 }
 
+/**
+ * Merge de precedência dos parâmetros do adapter de imagem (task p17 —
+ * canalização `provedores_modelos.parametros` → `entrada.parametros`):
+ *
+ * `linha.parametros` (base: workflow, noPrompt, clientId, pollIntervalMs,
+ * largura/altura…) < campos computados do pipeline (`size`, `modelo`, `tema`) <
+ * brand kit (`paleta`/`brandkit` da config vencem a paleta do row).
+ *
+ * Linha sem `parametros` = exatamente o comportamento anterior (base vazia).
+ * O merge NÃO filtra chaves: é o cadastro da linha que decide o que viaja —
+ * adapters ignoram o que não conhecem (ex.: openai_compat usa só `size`; o
+ * `workflow` só aparece em linhas que o cadastraram).
+ */
+export function mesclarParametrosArte(
+  linhaParametros: Record<string, unknown> | null | undefined,
+  computados: Record<string, unknown>,
+  brandkit: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  const base =
+    linhaParametros && typeof linhaParametros === "object" && !Array.isArray(linhaParametros)
+      ? linhaParametros
+      : {}
+  return { ...base, ...computados, ...parametrosBrandKit(brandkit) }
+}
+
 /** Meta gravada no job — identifica o caminho de arte e carrega o contexto. */
 export interface MetaPipelineArte {
   origem: "arte"
@@ -995,7 +1020,7 @@ export class PipelineArte {
 
   private montarEntrada(
     brief: { tema: string },
-    linha: { nome: string },
+    linha: { nome: string; parametros?: Record<string, unknown> | null },
     especificacao: EspecificacaoArte,
     prompt: string,
     brandkit?: Record<string, unknown> | null,
@@ -1005,12 +1030,14 @@ export class PipelineArte {
       prompt,
       quantidade: 1,
       unidadesEstimadas: 1,
-      parametros: {
-        size: tamanho,
-        modelo: linha.nome,
-        tema: brief.tema,
-        ...parametrosBrandKit(brandkit),
-      },
+      // Precedência (mesclarParametrosArte): linha.parametros < computados <
+      // brandkit. É assim que o `workflow` cadastrado no provedor chega ao
+      // adapter comfyui sem que nenhum host/graph seja hardcoded.
+      parametros: mesclarParametrosArte(
+        linha.parametros,
+        { size: tamanho, modelo: linha.nome, tema: brief.tema },
+        brandkit,
+      ),
     }
   }
 

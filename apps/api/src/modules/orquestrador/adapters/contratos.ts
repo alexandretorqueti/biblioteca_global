@@ -224,6 +224,15 @@ export interface LinhaProvedorModelo {
   unidadeCusto: string
   /** Ponteiro do cofre (`provedor/<id>/chave`); null = endpoint sem credencial. */
   chaveRef: string | null
+  /**
+   * Parâmetros cadastrados na linha (`provedores_modelos.parametros`) — o
+   * pipeline os mergeia como base em `entrada.parametros` (precedência:
+   * linha < campos computados < brandkit). Ex.: `workflow` do ComfyUI,
+   * `noPrompt`, `clientId`, `pollIntervalMs`, `largura`/`altura`. Null =
+   * linha sem parâmetros (comportamento anterior intato). Segredo jamais
+   * viaja aqui — chave é exclusiva do cofre (`chaveRef`).
+   */
+  parametros?: Record<string, unknown> | null
 }
 
 /** Resultado bruto de um protocolo, antes do custo real ser computado. */

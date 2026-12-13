@@ -68,6 +68,8 @@ export interface NovaLinhaProvedorModelo {
   custoUnitarioCentavos?: number | null
   unidadeCusto?: string | null
   chaveRef?: string | null
+  /** Parâmetros do pipeline (ex.: `workflow` comfyui); null = sem parâmetros. */
+  parametros?: Record<string, unknown> | null
 }
 
 /**
@@ -83,6 +85,8 @@ export interface ResumoProvedor {
   custoUnitarioCentavos: number
   unidadeCusto: string
   chaveRef: string | null
+  /** Parâmetros da linha (base do merge em `entrada.parametros`); null = ausente. */
+  parametros: Record<string, unknown> | null
   /** Protocolo que atenderia esta linha hoje (`openai_compat` etc.). */
   protocolo: string
 }
@@ -90,6 +94,27 @@ export interface ResumoProvedor {
 // ============================================================================
 // Validação compartilhada de linha
 // ============================================================================
+
+/**
+ * `parametros` de qualquer fonte (body CRUD, linha MySQL, fake) → objeto plano
+ * ou null. Aceita string JSON (coluna `json` do mysql2 pode vir serializada);
+ * array/primitivo/JSON inválido = null (nunca estoura a fila).
+ */
+export function asParametros(bruto: unknown): Record<string, unknown> | null {
+  let valor = bruto
+  if (typeof valor === "string") {
+    const texto = valor.trim()
+    if (!texto) return null
+    try {
+      valor = JSON.parse(texto)
+    } catch {
+      return null
+    }
+  }
+  if (valor === null || valor === undefined) return null
+  if (typeof valor !== "object" || Array.isArray(valor)) return null
+  return valor as Record<string, unknown>
+}
 
 function linhaValida(bruto: NovaLinhaProvedorModelo): {
   nome: string
@@ -99,6 +124,7 @@ function linhaValida(bruto: NovaLinhaProvedorModelo): {
   custoUnitarioCentavos: number
   unidadeCusto: string
   chaveRef: string | null
+  parametros: Record<string, unknown> | null
 } {
   const nome = typeof bruto.nome === "string" ? bruto.nome.trim() : ""
   if (!nome) throw new ErroPermanente("linha de provedores_modelos sem nome")
@@ -127,6 +153,8 @@ function linhaValida(bruto: NovaLinhaProvedorModelo): {
       typeof bruto.chaveRef === "string" && bruto.chaveRef.trim()
         ? bruto.chaveRef.trim()
         : null,
+    // Objeto plano só: lista/primitivo/lixo vira null (linha sem parâmetros).
+    parametros: asParametros(bruto.parametros),
   }
 }
 
@@ -143,13 +171,13 @@ function exigirAtiva(linha: LinhaProvedorModelo | undefined, id: number): LinhaP
 
 const TABELA = "provedores_modelos"
 const COLUNAS =
-  "id, nome, tipo, endpoint, ativo, custo_unitario_centavos, unidade_custo, chave_ref"
+  "id, nome, tipo, endpoint, ativo, custo_unitario_centavos, unidade_custo, chave_ref, parametros"
 
 const SQL_BUSCAR = `SELECT ${COLUNAS} FROM ${TABELA} WHERE id = ? LIMIT 1`
 const SQL_LISTAR_ATIVOS = `SELECT ${COLUNAS} FROM ${TABELA} WHERE ativo = 1 ORDER BY id`
 const SQL_INSERIR = `INSERT INTO ${TABELA}
-  (nome, tipo, endpoint, ativo, custo_unitario_centavos, unidade_custo, chave_ref)
-  VALUES (?, ?, ?, ?, ?, ?, ?)`
+  (nome, tipo, endpoint, ativo, custo_unitario_centavos, unidade_custo, chave_ref, parametros)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 
 interface LinhaRaw {
   id: number | string
@@ -160,6 +188,7 @@ interface LinhaRaw {
   custo_unitario_centavos: number | string | null
   unidade_custo: string | null
   chave_ref: string | null
+  parametros?: unknown
 }
 
 function comoLinha(raw: LinhaRaw): LinhaProvedorModelo | undefined {
@@ -174,6 +203,7 @@ function comoLinha(raw: LinhaRaw): LinhaProvedorModelo | undefined {
     custoUnitarioCentavos: Number(raw.custo_unitario_centavos ?? 0) || 0,
     unidadeCusto: String(raw.unidade_custo ?? "chamada"),
     chaveRef: raw.chave_ref === null || raw.chave_ref === undefined ? null : String(raw.chave_ref),
+    parametros: asParametros(raw.parametros),
   }
 }
 
@@ -216,6 +246,7 @@ export class RepositorioProvedoresModelosMySql implements RepositorioProvedoresM
       valida.custoUnitarioCentavos,
       valida.unidadeCusto,
       valida.chaveRef,
+      valida.parametros === null ? null : JSON.stringify(valida.parametros),
     ])
     // INSERT: primeiro elemento é ResultSetHeader (insertId), não linhas.
     const insertId = Number((resultado as { insertId?: number | string } | null)?.insertId ?? 0)
@@ -415,6 +446,7 @@ export class ProvedorRegistry {
       custoUnitarioCentavos: linha.custoUnitarioCentavos,
       unidadeCusto: linha.unidadeCusto,
       chaveRef: linha.chaveRef,
+      parametros: asParametros(linha.parametros),
       protocolo: this.detectarProtocolo(linha).nome,
     }
   }
