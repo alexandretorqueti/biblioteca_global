@@ -505,6 +505,60 @@ não um evento dedicado de "resolvido".
 > `WorkerLauncher` no esgotamento de worker de tarefa `syncfix-`/`deployfix-` (§8.1.5). Com as duas flags desligadas
 > (default da seed), nenhuma linha tem efeito.
 
+#### 8.3.1 Expansão do catálogo — auditoria de 13/12/2026 (task-p2-1279, D1–D8) — **IMPLEMENTADA**
+
+> A auditoria `motor-v3/docs/AUDITORIA-CATALOGO-EVENTOS-REACOES.md` (13/12/2026) mapeou
+> os desvios entre o padrão de catálogo e o código hardcoded e as correções D1–D8 foram
+> executadas nas subtarefas 2148–2153 (commits `f91d8c03` e anteriores na
+> `base-desenvolvimento`). Estado final pós-entrega:
+>
+> - **D1** `provider_config_unresolved` → evento **E68_PROVIDER_CONFIG_UNRESOLVED**
+>   (seed `0131`), roteado em 4 pontos de detecção
+>   (`MySqlTaskCoordinatorRepository`/`DevelopmentExecutionRepository`) com fallback
+>   legado preservado; flag `governed_failure_provider_config_unresolved` (default '0').
+> - **D2** `development_budget_exhausted` → evento **E69_DEVELOPMENT_BUDGET_EXHAUSTED**
+>   (seed `0131`), roteado no `DevelopmentSessionRecoveryReconciler`; flag
+>   `governed_failure_development_budget_exhausted` (default '0').
+> - **D3** terminalidade de subtarefa → eventos **E62/E63** (seed `0130`);
+>   `SubtaskTerminalFailureBlocker` roteado antes do legado; flags
+>   `governed_failure_verification_terminal_failure`/`..._subtask_terminal_failure`.
+> - **D4** conflitos/isolamento/bloqueio de deploy → eventos **E65/E66/E67**
+>   (seed `0130`) + emissão best-effort no `DeployConsumer`; primitivas de deploy
+>   nomeadas (`deploy_block_task`/`deploy_isolate_gate_members`/`deploy_block_batch`).
+> - **D5** terminalidade de análise → **E39_ANALYSIS_TERMINAL_FAILURE** reconectada
+>   com reações ativas (a higiene da 0129 a havia tombstonado; a 0130/0131 a
+>   ressuscitou como **E64_ANALYSIS_TERMINAL_FAILURE**); `TaskCoordinator` emite o
+>   código catalogado após o roteamento primário.
+> - **D6** módulo `setup/` → eventos **E70/E71/E72** (seed `0132`) +
+>   `GovernedSetupRouter` best-effort nos 3 pontos de setup; flags
+>   `governed_failure_setup_*`.
+> - **D7** notificações diretas de chat mantidas como fallback documentado (5 pontos,
+>   notas de contrato) — roteadas por evento quando os códigos dos D3/D4/D6 existirem.
+> - **D8** observabilidade → `MySqlEventLogger` (sink append-only em
+>   `motor_event_log`) injetado no `EventLogger` do `start.ts`; desligável com
+>   `MOTOR_EVENT_LOG_DB_SINK=0`.
+> - **Higiene** (0129): 19 eventos-irmãos da família de planejamento 0075 tombstonados
+>   (`active=0`, nome com marcador); colisões de prefixo E36–E42 resolvidas no espaço
+>   ativo; novos eventos nascem a partir de E62. **0135**: reações-candidato da 0075
+>   sobre os túmulos (E36/E39/E57) desativadas explicitamente + defesa genérica
+>   (nenhuma reação ativa aponta para evento desativado).
+>
+> **Migrations da expansão:** `0129` (higiene), `0130` (terminal/deploy), `0131`
+> (provider/budget), `0132` (setup/alertas), `0133` (unique de escopo em
+> `motor_occurrences` — fecha o contrato B13 e torna as reações de occurrence ≥ 2
+> alcançáveis), `0134` (flags dos 15 pontos legado faltantes), `0135` (higiene das
+> reações-túmulo). Todas idempotentes, formato 0117 (INSERT…SELECT WHERE NOT EXISTS /
+> INSERT IGNORE), sem DDL exceto a 0133 (procedimento-guardado, padrão 0003).
+>
+> **Rollout:** todas as flags `governed_failure_*` nascem `'0'` (desligadas) —
+> comportamento byte a byte idêntico ao legado até a ativação individual em
+> `motor_configuracoes` (rollback imediato via `valor='0'`). Evidência de paridade
+> flag-off/on e da trilha `motor_event_log`: `catalogo-governanca-integracao.test.ts`
+> (14 casos, MySQL real scratch) + `event-log-db-sink.test.ts` +
+> `governed-failure-routing-points.test.ts` + `primitives-governance-block.test.ts`.
+> Query de consistência do catálogo (prod, 13/12): 0 patterns órfãos, 0 reações
+> órfãs, 0 reações ativas em evento desativado, 0 eventos E62–E72 meio-registrados.
+
 ## 9. Fatiamento em tarefas pequenas e verificáveis (planejamento operacional)
 
 Critérios: cada tarefa = 1 módulo/migração; funções puras com suíte unitária antes de

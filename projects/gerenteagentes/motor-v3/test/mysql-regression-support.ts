@@ -523,6 +523,24 @@ export const MOTOR_CATALOG_SCRATCH_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`),
     KEY \`motor_catalog_proposals_event_id_motor_events_id_fk\` (\`event_id\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // Tabela de configurações do motor (flags governed_failure_* — migration 0027,
+  // semeada pelas seeds 0117/0130–0132/0134). DDL fiel a information_schema da
+  // base real projeto_640 (2026-12-13): chave varchar(150) UNIQUE, tipo enum,
+  // valor/valor_padrao JSON, regra_validacao varchar(500), descricao text.
+  `CREATE TABLE \`motor_configuracoes\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`chave\` varchar(150) COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`tipo\` enum('number','string','boolean') COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`valor\` json NOT NULL,
+    \`valor_padrao\` json NOT NULL,
+    \`regra_validacao\` varchar(500) COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`descricao\` text COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`motor_configuracoes_chave_unique\` (\`chave\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ]
 
 export async function applyCatalogScratchSchema(pool: Pool): Promise<void> {

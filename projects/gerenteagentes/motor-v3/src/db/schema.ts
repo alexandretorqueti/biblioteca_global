@@ -7,7 +7,7 @@
  * ou SQL puro no repositório).
  */
 
-import { mysqlTable, int, bigint, varchar, text, json, timestamp, tinyint, mysqlEnum, index } from 'drizzle-orm/mysql-core'
+import { mysqlTable, int, bigint, varchar, text, json, timestamp, tinyint, mysqlEnum, index, uniqueIndex } from 'drizzle-orm/mysql-core'
 import { sql } from 'drizzle-orm'
 
 // ============================================================
@@ -86,6 +86,11 @@ export const motorReactions = mysqlTable('motor_reactions', {
 
 // ============================================================
 // motor_occurrences — contagem ativa por evento/tarefa/subtarefa/geração (B13)
+// Migration 0133: `subtarefa_key` (gerada, STORED) + índice único de escopo.
+// Sem o índice, o INSERT...ON DUPLICATE do EventClassifier nunca incrementa e
+// reações de occurrence ≥ 2 ficam inalcançáveis (probe projeto_640 2026-12-13).
+// subtarefa_id NULL entra como -1 via coluna gerada — NULLs não colidem em
+// índice comum, e os pontos analysis/provider usam escopo nulo.
 // ============================================================
 export const motorOccurrences = mysqlTable('motor_occurrences', {
   id: int('id').primaryKey().autoincrement(),
@@ -96,7 +101,10 @@ export const motorOccurrences = mysqlTable('motor_occurrences', {
   count: int('count').notNull().default(1),
   lastOccurredAt: timestamp('last_occurred_at').notNull().default(sql`CURRENT_TIMESTAMP`),
   createdAt: timestamp('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
-})
+  subtarefaKey: int('subtarefa_key').generatedAlwaysAs(sql.raw('IFNULL(`subtarefa_id`, -1)'), { mode: 'stored' }),
+}, (table) => [
+  uniqueIndex('motor_occurrences_scope_unique').on(table.eventId, table.tarefaId, table.subtarefaKey, table.generation),
+])
 
 // ============================================================
 // motor_promotion_state — compensação B20 (dirty flag)

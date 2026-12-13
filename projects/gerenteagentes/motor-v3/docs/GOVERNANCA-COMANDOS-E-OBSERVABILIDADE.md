@@ -318,3 +318,47 @@ acionadas automaticamente pelo Motor v3.
   real em scratch: dano prévio no `motor_occurrences`, desativação exata, vivos
   intocados, idempotência, rollback). Produção recebe pelo pipeline de deploy
   (drizzle via journal) — nenhuma escrita manual em banco.
+
+### 13/12/2026 — validação integrada D1–D8: paridade flag-off, E2E governed e consistência (task-p2-1279 / subtarefa 2153)
+
+- Escopo: validação ponta-a-ponta do conjunto de correções da
+  `AUDITORIA-CATALOGO-EVENTOS-REACOES.md` (D1–D8 + higiene), sem mudança de
+  comportamento além das subtarefas anteriores.
+- **E2E governed (MySQL real, scratch pré/pós-0133):**
+  `test/catalogo-governanca-integracao.test.ts` (14 casos) prova a cadeia
+  E68_PROVIDER_CONFIG_UNRESOLVED no writer canônico
+  `recordProviderConfigUnresolvedBlock`: flag OFF → legado byte a byte com zero
+  ocorrências; flag ON occ1 → bloqueio via primitiva `provider_config_block`
+  SEM dupla escrita (terminal); flag ON occ2 → escaloc `chat_notify` alcançada
+  (antes inalcançável sem a 0133) com o legado deduplicando; trilha
+  `motor_occurrences` com count correto; `motor_event_log` recebendo as linhas
+  do bus (D8 fecha o ciclo de observabilidade).
+- **Buraco crítico descoberto e corrigido (0133):** a base real (projeto_640)
+  NÃO tinha índice único em `motor_occurrences`, então o
+  `INSERT ... ON DUPLICATE KEY UPDATE` do `EventClassifier` nunca incrementou
+  (108 linhas / 54 escopos / MAX(count)=1) e TODAS as reações de occurrence ≥ 2
+  eram inalcançáveis. `0133_motor_occurrences_escopo_unico` adiciona a coluna
+  gerada `subtarefa_key = IFNULL(subtarefa_id,-1)` (NULLs não colidem em índice
+  único) + dedupe agregador + UNIQUE (event_id, tarefa_id, subtarefa_key,
+  generation), em procedimento-guardado (padrão 0003). O teste reproduz a base
+  PRÉ-0133 no scratch e aplica a migration dentro do teste — prova de que a
+  correção age sobre o defeito real.
+- **Flags faltantes (0134):** 15 dos 30 `GOVERNED_FAILURE_POINTS` não tinham
+  chave `governed_failure_<point>` em `motor_configuracoes` — permanentemente
+  não-ativáveis. `0134` semeia as 15 com default '0' (behavioralmente idêntico
+  à ausência: `parseFlag(undefined)→false`).
+- **Higiene das reações-túmulo (0135):** a 0075 tinha semeado reações
+  candidato-inativas (E36/E39/E57) e a 0129 tombstonou os eventos mas não as
+  reações. `0135_motor_catalogo_higiene_reacoes_tumulo` desativa
+  explicitamente essas reações + defesa genérica (nenhuma reação ativa aponta
+  para evento desativado). Soft-disable auditável, sem DELETE.
+- **Query de consistência do catálogo (prod, 13/12, somente SELECT):** 0
+  patterns órfãos, 0 reações órfãs, 0 reações ativas em evento desativado, 0
+  eventos E62–E72 meio-registrados, túmulos da 0129 desativados.
+- **Suíte completa:** 320 arquivos / 3321 testes verdes + `tsc --noEmit` limpo
+  na base da entrega. Evidências citadas pela auditoria
+  (`primitives-feature-gf13`, `feature-event-emitter`,
+  `gf13-feature-event-wiring-e2e`, `feature-catalog-gf13`,
+  `governed-failure-handler`, `rollout-policy`) todas verdes.
+- **Docs:** `docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md` §8.3.1
+  registrado com o estado final D1–D8 + migrations 0129–0135 + rollout por flag.

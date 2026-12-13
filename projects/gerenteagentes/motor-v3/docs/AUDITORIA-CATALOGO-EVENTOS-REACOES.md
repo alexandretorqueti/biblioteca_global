@@ -1,6 +1,6 @@
 # AUDITORIA — Catálogo de Eventos e Reações (lógica em tabela vs. código hardcoded)
 
-- **Data:** 13/12/2026 · **Autor:** Gerente de Agentes · **Status:** higiene do §4 **executada** (subtarefa 2149, migration 0129 — ver §7); D1–D8 seguem com as irmãs da task-p2-1279
+- **Data:** 13/12/2026 · **Autor:** Gerente de Agentes · **Status:** D1–D8 **executados** (subtarefas 2148–2153, migrations 0129–0135) + validação integrada (subtarefa 2153, §11); higiene §4 executada (0129, §7)
 - **Escopo:** `motor-v3/src/**` × catálogo real no banco de produção (`motor_events`, `motor_patterns`, `motor_reactions`, `motor_actions`, `motor_primitives`) × documentação canônica.
 
 ## 1. O padrão de referência (como o sistema deve funcionar)
@@ -288,3 +288,116 @@ const terminalFailureRouter = new TerminalFailureRouter({
 ### Aplicação em produção
 
 - Migration 0132 entra pelo pipeline padrão (drizzle via journal) no próximo deploy; flags permanecem `'0'` — rollout ponto a ponto é decisão operacional posterior (ligar via `motor_configuracoes`, sem restart), começando por `setup_gate_recovered` (evento mais raro/marcador único) e `setup_reconciled`, deixando estagnação/bloqueio por último (mais sensíveis a ruído de janela).
+
+## 11. Registro de execução — validação integrada D1–D8 (subtarefa 2153, 13/12/2026)
+
+> Última faixa da §5: validação ponta-a-ponta do conjunto, sem mudança de
+> comportamento além das subtarefas anteriores. Esta subtarefa NÃO reescreveu
+> código de roteamento — provou a cadeia governada contra MySQL real, fechou dois
+> buracos estruturais descobertos na verificação (0133/0134), completou a higiene
+> das reações-túmulo (0135) e registrou o estado final na documentação canônica.
+
+### Buraco estrutural descoberto: occurrence ≥ 2 inalcançável (migration 0133)
+
+- **Sintoma na base real (projeto_640, probe read-only 13/12):** `motor_occurrences`
+  com 108 linhas para 54 escopos distintos e `MAX(count)=1` em toda a tabela — o
+  `INSERT ... ON DUPLICATE KEY UPDATE` do `EventClassifier` nunca incrementou.
+- **Causa raiz:** não existia índice único em `(event_id, tarefa_id, escopo de
+  subtarefa, generation)`. Sem unique, o `ON DUPLICATE KEY UPDATE` nunca dispara e
+  cada falha insere uma linha nova com count=1. Consequência: TODAS as reações de
+  occurrence ≥ 2 (E68→chat_notify, E37→A03_BLOCK, E62/E64→alertas, etc.) eram
+  **inalcançáveis em produção** — o modelo progressivo do catálogo estava
+  "meio-registrado" (aceitação §7/§4 proíbe).
+- **Por que coluna gerada:** `subtarefa_id` NULL (pontos analysis/provider/D1) não
+  colide em índice único comum — no MySQL NULLs são sempre distintos.
+  `subtarefa_key = IFNULL(subtarefa_id,-1)` STORED torna o escopo nulo contável e
+  único junto com os demais.
+- **Migration `0133_motor_occurrences_escopo_unico`** (journal idx 134):
+  procedimento-guardado (padrão 0003, 3 statements: CREATE PROCEDURE | CALL | DROP)
+  com guardas por `information_schema` (coluna + índice). Dedupe agregador
+  preserva a semântica: `SUM(count)` no remetente (MIN id), `MAX(last_occurred_at)`,
+  `created_at` do MIN(id). Granularidade por-linha dos timestamps históricos é
+  irreversível (documentado). Rollback documentado no cabeçalho.
+- **Prova no teste:** `catalogo-governanca-integracao.test.ts` reproduz a base
+  PRÉ-0133 no scratch (sem unique, como a produção de hoje), prova que occurrence
+  ≥ 2 é inalcançável (teste 0), aplica a migration dentro do teste (teste 1) e
+  prova que a escaloc occ2→chat_notify agora é alcançável (teste 4).
+
+### Flags faltantes: 15 pontos não-ativáveis (migration 0134)
+
+- **Sintoma:** 15 dos 30 `GOVERNED_FAILURE_POINTS` não tinham chave
+  `governed_failure_<point>` em `motor_configuracoes` — `parseFlag(undefined)→false`
+  permanente, ou seja, pontos que NUNCA poderiam ser ativados sem INSERT manual.
+- **Migration `0134_motor_catalogo_flags_pontos_legado`** (journal idx 135): semeia
+  as 15 faltantes com `INSERT IGNORE`, default `'0'`/`'0'` (behavioralmente
+  idêntico à ausência). Os 15 pontos: `analysis_terminal`, `analysis_model_fallback`,
+  `analysis_invalid_reply`, `analysis_timeout`, `worker_exhausted`, `baseline_red`,
+  `gate_result`, `monitor_recovery_failed`, `deploy_dispatch_failed`, `deploy_failed`,
+  `deploy_pre_gate_failed`, `promotion_conflict`, `queue_invalid_message`,
+  `queue_max_attempts`, `queue_unexpected_state`.
+
+### Higiene das reações-túmulo (migration 0135)
+
+- **Sintoma:** a 0075 (28/09) semeou reações CANDIDATO-inativas (active=0) para os
+  túmulos da família de planejamento (E36→A23, E39→A25, E57→A24). A 0129 tombstonou
+  os EVENTS e os PATTERNS, mas não tocou as REAÇÕES — nenhuma migration as desativou.
+  No banco real as 3 já estão active=0 (da própria 0075), mas a ausência de uma
+  garantia explícita deixa o invariante "zero túmulo ativo" dependente de sorte.
+- **Migration `0135_motor_catalogo_higiene_reacoes_tumulo`** (journal idx 136):
+  (1) desativa explicitamente as reações-candidato da 0075 sobre os túmulos
+  E36/E39/E57; (2) defesa genérica — nenhuma reação ativa sobrevive para um evento
+  desativado. Soft-disable auditável (zero DELETE), rollback documentado.
+
+### Query de consistência do catálogo (prod, 13/12, somente SELECT)
+
+| Verificação | Resultado |
+|---|---|
+| patterns órfãos (`event_id` sem evento) | **0** |
+| reações órfãs (`action_id` sem ação) | **0** |
+| reações ativas em evento desativado (túmulo ativo) | **0** |
+| eventos E62–E72 ativos sem reação ativa (meio-registrado) | **0** |
+| túmulos da 0129 ainda ativos | **0** (E36/E39/E37 verificados) |
+| flags `governed_failure_*` presentes | 3 (produção ainda sem 0130–0134; chegam no deploy) |
+| escopos duplicados em `motor_occurrences` (pós-0133) | 28 pré-0133 (a 0133 deduplica no deploy) |
+
+> Nota: a produção ainda não recebeu as migrations 0129–0135 (aguardam o deploy
+> autorizado). A query reflete o estado ATUAL da base; o teste de integração prova
+> que a frota completa (0129→0135) leva a base ao estado consistente.
+
+### E2E governed — paridade flag-off/on e trilha motor_event_log
+
+- `test/catalogo-governanca-integracao.test.ts` (14 casos, MySQL real em scratch):
+  - **Teste 0 (pré-correção):** occurrence ≥ 2 inalcançável sem a 0133 (prova do defeito real).
+  - **Teste 1:** a 0133 aplica e transforma a tabela (guards + dedupe + unique).
+  - **Teste 2 (flag OFF):** paridade com o legado — writer grava bloqueio e o catálogo nem é tocado (zero ocorrências).
+  - **Teste 3 (flag ON, occ1):** política de tabela bloqueia via primitiva `provider_config_block`, SEM dupla escrita (terminal).
+  - **Teste 4 (flag ON, occ2):** escaloc `chat_notify` ALCANÇADA — o que a base real nunca conseguiu; legado deduplica.
+  - **Teste 5:** escopo com subtarefa — unique separa (101 × 102) sem colidir com o escopo NULL.
+  - **Teste 6 (D8):** trilha de eventos do bus chega ao `motor_event_log` (sink best-effort; 2 emits × sent/received = 4 linhas; isolamento de falha quando a tabela morre).
+  - **Teste 7:** idempotência da frota completa (0129→0135 reaplicadas): nada muda, nada quebra.
+  - **Teste 8:** consistência do catálogo — zero órfãos, zero túmulo ativo, 30/30 flags, sem escopo duplicado.
+  - **Teste 9:** boot-parity — `validateCatalogPrimitives` sem divergência.
+- `test/event-log-db-sink.test.ts` (6 casos) + `test/governed-failure-routing-points.test.ts` (5) + `test/primitives-governance-block.test.ts` (17) verdes.
+
+### Suíte completa e typecheck
+
+- **320 arquivos / 3321 testes verdes** + `tsc --noEmit` limpo na base da entrega.
+- Evidências citadas pela auditoria (`primitives-feature-gf13`, `feature-event-emitter`,
+  `gf13-feature-event-wiring-e2e`, `feature-catalog-gf13`, `governed-failure-handler`,
+  `rollout-policy`) todas verdes.
+
+### Documentação atualizada
+
+- `docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md` §8.3.1 — estado final D1–D8,
+  migrations 0129–0135, rollout por flag, query de consistência.
+- `motor-v3/docs/GOVERNANCA-COMANDOS-E-OBSERVABILIDADE.md` — registro 13/12 da
+  validação integrada (D8 sink, 0133/0134/0135, consistência, suíte).
+- Este §11 — registro de execução da subtarefa 2153.
+
+### Aplicação em produção
+
+- Migrations 0129–0135 entram pelo pipeline padrão (drizzle via journal) no próximo
+  deploy autorizado. Flags `governed_failure_*` permanecem `'0'` — rollout ponto a
+  ponto é decisão operacional posterior (ligar via `motor_configuracoes`, sem
+  restart). A 0133 é a única com DDL (procedimento-guardado) e precisa de janela
+  limpa (motor pausado) por tocar `motor_occurrences`.

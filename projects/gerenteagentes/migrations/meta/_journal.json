@@ -939,6 +939,27 @@
       "when": 1797561600000,
       "tag": "0132_motor_catalogo_setup_alertas",
       "breakpoints": true
+    },
+    {
+      "idx": 134,
+      "version": "5",
+      "when": 1797648000000,
+      "tag": "0133_motor_occurrences_escopo_unico",
+      "breakpoints": true
+    },
+    {
+      "idx": 135,
+      "version": "5",
+      "when": 1797734400000,
+      "tag": "0134_motor_catalogo_flags_pontos_legado",
+      "breakpoints": true
+    },
+    {
+      "idx": 136,
+      "version": "5",
+      "when": 1797820800000,
+      "tag": "0135_motor_catalogo_higiene_reacoes_tumulo",
+      "breakpoints": true
     }
   ]
 }
