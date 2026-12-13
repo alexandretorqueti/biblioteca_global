@@ -30,3 +30,9 @@ biblioteca_old/**/node_modules/
 # Lock efêmero de instalação npm do motor-v3 (runtime, nunca versionar —
 # o git add -A do persistBaselineCorrection já o commitou por engano: 67337a7c)
 .motor-v3-npm-install.lock/
+
+# Dados de runtime na raiz (fontes dos bind-mounts dos containers: anexos,
+# documentos de pedidos/vendas, storage local). Nunca versionar — o gate da
+# lane urgente faz `git add -A` na base e commitaria documentos privados
+# (bloqueio 5302 / subtarefa 2143, 2026-12-13).
+/data/
