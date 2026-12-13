@@ -163,6 +163,24 @@ export class SubtaskExecutionConsumer {
       })
       return
     }
+    // Gate "urgente em voo" no claim do desenvolvimento (task-p2-1278/2155,
+    // itens 2 e 3): subtarefa NORMAL não inicia worker enquanto existir
+    // urgente do mesmo projeto sem fato terminal. O park devolve a subtarefa
+    // a pending + wait queue 'urgent_in_flight' (retomada level-triggered:
+    // wake na conclusão da urgente + varredura do OrphanCapacityQueueReconciler).
+    // A urgente é isenta (isenção por dono); sessão DEV viva não é parqueada —
+    // a execução atual termina (item 3). Retorno false = nada parkado
+    // (sem urgente em voo, dono urgente, ou worker vivo) e o fluxo segue.
+    if (!execution.urgente) {
+      const parkedUrgent = await this.repository.parkSubtaskForUrgentInFlight?.(execution, message) ?? false
+      if (parkedUrgent) {
+        await this.log(operationId, 2, message, {
+          phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'urgent_in_flight',
+          result: { queue: 'motor_execution_wait_queue', parked: true },
+        })
+        return
+      }
+    }
     // Após restart, a mensagem original pode ser reentregue pelo RabbitMQ.
     // A sessão persistida pertence ao reconciliador; não crie outro worker.
     if (await this.repository.hasActiveDevelopmentSession?.(subtaskId)) {
