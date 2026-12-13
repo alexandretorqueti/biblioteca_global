@@ -45,3 +45,11 @@ export {
   type TerminalFailureHandler,
   type TerminalFailureMessageHandler,
 } from './TerminalFailureHandler.js'
+export {
+  createGovernedTerminalFailureHandler,
+  createGovernedAnalysisRecoveryBlocker,
+  type GovernedFailureBridgeLike,
+  type SubtaskTerminalBlockerLike,
+  type GovernedTerminalFailureBridgeDeps,
+  type GovernedAnalysisRecoveryBlockerDeps,
+} from './GovernedTerminalFailureBridge.js'

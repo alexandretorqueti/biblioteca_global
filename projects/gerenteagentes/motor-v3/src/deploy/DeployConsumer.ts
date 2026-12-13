@@ -23,7 +23,7 @@ import { alertFeatureSyncConflict } from '../features/feature-sync-alert.js'
 import { emitFeatureEvent, type FeatureEventDeps, type FeatureEventQueryable } from '../features/feature-event-emitter.js'
 import { assertSafeNpmDirectory, isWorktreeViolation } from '../shared/worktreeGuard.js'
 import { normalizeFeatureSlug } from '../features/feature-slug.js'
-import { RemoteBlueGreenDeployer } from './RemoteBlueGreenDeployer.js'
+import { RemoteBlueGreenDeployer, type RemoteDeploymentHandle } from './RemoteBlueGreenDeployer.js'
 import { GitOperationStateDetector } from '../execution/GitOperationStateDetector.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
@@ -1157,6 +1157,11 @@ export class DeployConsumer {
       : `Deploy batch ${batch.batchId}`
     const acquired = await this.repository.acquireDeployLock(batch.batchId, lockReason)
     if (!acquired) {
+      // D4a (E53, padrão exact/code da 0075): lock ocupado ganha trilha de
+      // catálogo. Trilha pura — o throw abaixo continua sendo o mecanismo de
+      // retry do legado (reação occ-1 A06_RETRY não tem efeito físico aqui).
+      await this.routeGovernedFailure(message, 'deploy_lock_busy', 'deploy_lock_busy',
+        `Lock de deploy ja adquirido por outro batch (batchId=${batch.batchId})`)
       throw new Error(`Lock de deploy já adquirido por outro batch (batchId=${batch.batchId})`)
     }
 
@@ -1297,11 +1302,23 @@ export class DeployConsumer {
       } else {
         const hostRepoRoot = batch.repoPathHost ?? this.hostRepoRoot
         if (!hostRepoRoot) throw new Error('Caminho host do deploy não configurado')
-        const remote = deployKind === 'script'
-          ? await this.remote.startScript({ batchId: batch.batchId, hostRepoRoot, deployScript: batch.deployScript })
-          : deployKind === 'container-rebuild'
-            ? await this.remote.startContainerRebuild({ batchId: batch.batchId, hostRepoRoot })
-            : await this.remote.start({ batchId: batch.batchId, expectedCommit: batch.expectedCommit, baseBranch: batch.baseBranch, hostRepoRoot: this.hostRepoRoot ?? hostRepoRoot, deployScript: this.script })
+        let remote: RemoteDeploymentHandle
+        try {
+          remote = deployKind === 'script'
+            ? await this.remote.startScript({ batchId: batch.batchId, hostRepoRoot, deployScript: batch.deployScript })
+            : deployKind === 'container-rebuild'
+              ? await this.remote.startContainerRebuild({ batchId: batch.batchId, hostRepoRoot })
+              : await this.remote.start({ batchId: batch.batchId, expectedCommit: batch.expectedCommit, baseBranch: batch.baseBranch, hostRepoRoot: this.hostRepoRoot ?? hostRepoRoot, deployScript: this.script })
+        } catch (remoteError) {
+          // D4a (E50, padrão exact/code da 0075): falha de infra remota do worker
+          // de deploy passa a ter código próprio (prioridade 26, antes dos
+          // contains '503'/'provider error' de E60). Roteamento best-effort;
+          // o rethrow preserva byte a byte o catch legado (libera lock, loga,
+          // nack/retry).
+          await this.routeGovernedFailure(message, 'deploy_remote_failure', 'deploy_remote_failure',
+            `Falha ao iniciar worker remoto de deploy do lote ${batch.batchId}: ${remoteError instanceof Error ? remoteError.message : String(remoteError)}`.slice(0, 500))
+          throw remoteError
+        }
         await this.repository.markRemoteStarted(batch.batchId, remote.pid, remote.statusPath, message)
         // task-p2-1272/2120: a janela sobrevive à liberação do lock de deploy
         // (passo 4) — renova o TTL dos leases do batch; o script e a virada
