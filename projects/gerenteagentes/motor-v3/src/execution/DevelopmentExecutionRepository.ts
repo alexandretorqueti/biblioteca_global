@@ -24,7 +24,7 @@ export interface ReservedSubtask {
 /** A tarefa permanece em fila; uma liberação de capacidade publicará novo gatilho. */
 export interface CapacityWaiting {
   kind: 'capacity_waiting'
-  reason: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain' | 'deploy_swap'
+  reason: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain' | 'deploy_swap' | 'urgent_in_flight'
 }
 
 /**
@@ -127,6 +127,8 @@ interface TaskRow extends RowDataPacket {
   external_id: string | null
   projeto_id: number
   tipo: string
+  /** Modo urgente (tarefas.urgente — task-p2-1278/2155): isenta a tarefa do gate 'urgente em voo'. */
+  urgente?: number | string
 }
 
 interface SubtaskRow extends RowDataPacket {
@@ -326,7 +328,7 @@ export class MySqlDevelopmentExecutionRepository {
       await connection.beginTransaction()
 
       const [taskRows] = await connection.query<TaskRow[]>(
-        `SELECT t.id, t.external_id, t.projeto_id, t.tipo
+        `SELECT t.id, t.external_id, t.projeto_id, t.tipo, t.urgente
            FROM tarefas t
           WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
             AND t.paused_at IS NULL
@@ -352,6 +354,23 @@ export class MySqlDevelopmentExecutionRepository {
       if (reconciled) {
         await connection.commit()
         return reconciled
+      }
+
+      // Gate "urgente em voo" (task-p2-1278/2155, item 2): enquanto existir
+      // tarefa urgente do MESMO projeto sem fato terminal (criada→verified),
+      // nenhum claim NORMAL de desenvolvimento avança — a tarefa é retida no
+      // wait queue com motivo 'urgent_in_flight'. A própria urgente é isenta
+      // (isenção por dono, análoga à do deploy-lock). Retenção level-triggered:
+      // a conclusão da urgente chama wakeCapacityWaiters, e o
+      // OrphanCapacityQueueReconciler reavalia o motivo periodicamente — a
+      // retomada nunca depende só do evento de borda. O gate não toca na cota
+      // de provider (selectProviderChainPair intacta): prioridade muda ordem,
+      // não capacidade.
+      if (Number(task.urgente ?? 0) === 0 && await this.hasUrgentInFlight(connection, task)) {
+        console.warn(JSON.stringify({ event: 'urgent_in_flight_rejected_claim', phase: 'development', taskId }))
+        await this.enqueueCapacityWait(connection, task, source, 'urgent_in_flight', 0, null)
+        await connection.commit()
+        return { kind: 'capacity_waiting', reason: 'urgent_in_flight' }
       }
 
       // Serialize reservas concorrentes nos próprios registros de configuração.
@@ -683,6 +702,146 @@ export class MySqlDevelopmentExecutionRepository {
     } finally {
       connection.release()
     }
+  }
+
+  /**
+   * Item 2 (task-p2-1278/2155): existe tarefa URGENTE do MESMO projeto criada
+   * e ainda sem fato terminal (`task_runtime_facts.terminal_status IS NULL`, i.e.
+   * no intervalo criada→verified)? Urgentes pausadas ou bloqueadas não contam
+   * — não podem progredir e não podem refém do projeto (mesmo filtro de saúde
+   * do wakeCapacityWaiters). A tarefa consultada é excluída de si mesma
+   * (isenção por dono). Sem `FOR UPDATE`: é leitura de avaliação de gate; a
+   * serialização do claim vem do lock da tarefa chamadora.
+   */
+  private async hasUrgentInFlight(connection: PoolConnection, task: TaskRow): Promise<boolean> {
+    if (task.projeto_id == null) return false
+    const [rows] = await connection.query<Array<RowDataPacket & { in_flight: number | string }>>(
+      `SELECT EXISTS(
+         SELECT 1
+           FROM tarefas u
+           LEFT JOIN task_runtime_facts uf ON uf.tarefa_id = u.id
+          WHERE u.projeto_id = ?
+            AND u.id <> ?
+            AND u.urgente = 1
+            AND u.paused_at IS NULL
+            AND uf.terminal_status IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM bloqueios b WHERE b.tarefa_id = u.id AND b.resolved_at IS NULL
+            )
+       ) AS in_flight`,
+      [task.projeto_id, task.id],
+    )
+    return Number(rows[0]?.in_flight ?? 0) > 0
+  }
+
+  /**
+   * Gate "urgente em voo" no ponto de início do desenvolvimento
+   * (task-p2-1278/2155, itens 2 e 3). Chamado pelo SubtaskExecutionConsumer
+   * antes de lançar worker: se existe urgente do mesmo projeto sem fato
+   * terminal, a subtarefa NORMAL volta a pending e a espera
+   * 'urgent_in_flight' entra no wait queue na MESMA transação (mesmo
+   * mecanismo do cooldown de modelo — retomar passa pelo claim atômico
+   * quando a urgente concluir). Diferença deliberada em relação ao
+   * requeue-only: devolver a subtarefa a pending libera a contagem de
+   * capacidade do projeto, senão a tarefa presa seguraria a vaga que a
+   * própria urgente precisa (estouro de limite com zumbi = deadlock). A
+   * urgente é isenta; sessão DEV ativa não é parqueada — a execução atual
+   * termina (item 3). Idempotente: se a subtarefa já não está running,
+   * retorna false.
+   */
+  async parkSubtaskForUrgentInFlight(
+    context: SubtaskExecutionContext,
+    source: QueueMessage,
+  ): Promise<boolean> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [taskRows] = await connection.query<TaskRow[]>(
+        'SELECT t.id, t.external_id, t.projeto_id, t.tipo, t.urgente FROM tarefas t WHERE t.id = ? LIMIT 1 FOR UPDATE',
+        [context.databaseTaskId],
+      )
+      const task = taskRows[0]
+      if (!task) {
+        await connection.rollback()
+        return false
+      }
+      // Isenção por dono: a própria urgente nunca se retém.
+      if (Number(task.urgente ?? 0) > 0) {
+        await connection.rollback()
+        return false
+      }
+      if (!await this.hasUrgentInFlight(connection, task)) {
+        await connection.rollback()
+        return false
+      }
+      // Sessão DEV ativa pertence ao worker em andamento; o item 3 manda a
+      // subtarefa atual terminar — não parque por cima de execução viva.
+      const [sessionRows] = await connection.query<Array<RowDataPacket & { total: number | string }>>(
+        `SELECT COUNT(*) AS total FROM motor_agent_sessions
+          WHERE subtarefa_id = ? AND status = 'active' AND purpose = 'development' AND runtime_session_id IS NOT NULL`,
+        [context.subtaskId],
+      )
+      if (Number(sessionRows[0]?.total ?? 0) > 0) {
+        await connection.rollback()
+        return false
+      }
+      const beforeStatus = await this.taskStatus(connection, Number(task.id))
+      const [updated] = await connection.query<ResultSetHeader>(
+        `UPDATE subtarefas
+            SET status = 'pending', provider = NULL, updated_at = NOW()
+          WHERE id = ? AND status = 'running'`,
+        [context.subtaskId],
+      )
+      if (updated.affectedRows !== 1) {
+        await connection.rollback()
+        return false
+      }
+      await this.enqueueCapacityWait(connection, task, source, 'urgent_in_flight', 0, null)
+      await this.realtime.append(connection, Number(task.id), beforeStatus, {
+        type: 'subtask.status.changed', subtaskId: context.subtaskId,
+        previousSubtaskStatus: 'running', subtaskStatus: 'pending',
+        after: await this.taskStatus(connection, Number(task.id)),
+      })
+      await connection.commit()
+      return true
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
+  /**
+   * Item 3 (task-p2-1278/2156): existe subtarefa NORMAL em voo
+   * (`running`/`delivered`/`verifying` — o mesmo conjunto canônico do gate de
+   * capacidade) em qualquer tarefa do MESMO projeto? É o inverso do
+   * `hasUrgentInFlight`: a lane urgente escreve direto no diretório-base sob o
+   * lock `urgente-<taskId>`, portanto só pode iniciar quando não houver DEV
+   * normal em andamento. Tarefas pausadas ou com bloqueio aberto não contam
+   * (mesma razão do gate-irmão: não progridem e não podem tomar a urgente de
+   * refém); a tarefa consultada é excluída de si mesma (isenção por dono —
+   * a própria urgente e irmãs suas jamais se retêm).
+   */
+  async hasNormalSubtaskInFlight(context: SubtaskExecutionContext): Promise<boolean> {
+    if (context.projectId == null) return false
+    const [rows] = await this.pool.query<Array<RowDataPacket & { in_flight: number | string }>>(
+      `SELECT EXISTS(
+         SELECT 1
+           FROM subtarefas s
+           INNER JOIN tarefas t ON t.id = s.tarefa_id
+          WHERE t.projeto_id = ?
+            AND t.id <> ?
+            AND COALESCE(t.urgente, 0) = 0
+            AND t.paused_at IS NULL
+            AND s.status IN ('running','delivered','verifying')
+            AND NOT EXISTS (
+              SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL
+            )
+       ) AS in_flight`,
+      [context.projectId, context.databaseTaskId],
+    )
+    return Number(rows[0]?.in_flight ?? 0) > 0
   }
 
   /**
@@ -2277,10 +2436,23 @@ export class MySqlDevelopmentExecutionRepository {
     // wait/bloco durável registrado na MESMA transação; o wake level-triggered
     // re-claima pelo caminho canônico (`reserveNextSubtask`), que propaga
     // reserved→runner. `held` = "existe próxima, mas retida" (nunca é terminal).
-    const [taskGateRows] = await connection.query<Array<RowDataPacket & { id: number; external_id: string | null; projeto_id: number | null }>>(
-      `SELECT id, external_id, projeto_id FROM tarefas WHERE id = ?`, [databaseTaskId],
+    const [taskGateRows] = await connection.query<Array<RowDataPacket & { id: number; external_id: string | null; projeto_id: number | null; urgente?: number | string }>>(
+      `SELECT id, external_id, projeto_id, urgente FROM tarefas WHERE id = ?`, [databaseTaskId],
     )
     const gateTask = (Array.isArray(taskGateRows) ? taskGateRows : [])[0]
+    // Gate irmão do avanço sequencial (task-p2-1278/2155; lição 1957 — todo
+    // caminho que coloca subtarefa em running precisa do MESMO gate, sob pena
+    // de "contar por uma porta e usar por outra"): o veredito de uma subtarefa
+    // verified não pode claimar a sucessora de uma tarefa NORMAL enquanto
+    // houver urgente do projeto em voo. Sem cota de urgência, a sucessora
+    // permanece pending com wait 'urgent_in_flight' na MESMA transação;
+    // `held` nunca é terminal e o wake level-triggered re-claima pelo caminho
+    // canônico (`reserveNextSubtask`). A tarefa urgente é isenta (dono).
+    if (gateTask && Number(gateTask.urgente ?? 0) === 0 && await this.hasUrgentInFlight(connection, gateTask as unknown as TaskRow)) {
+      await this.enqueueCapacityWait(connection, gateTask as unknown as TaskRow, source, 'urgent_in_flight', 0, null)
+      console.warn(JSON.stringify({ event: 'sequential_advance_capacity_held', reason: 'urgent_in_flight', taskId, subtaskId: Number(subtask.id) }))
+      return 'held'
+    }
     const [chainRows] = await connection.query<Array<RowDataPacket & { model: string; provider: string | null; in_cooldown: number | string }>>(
       `SELECT model, provider,
               EXISTS (
@@ -2347,7 +2519,7 @@ export class MySqlDevelopmentExecutionRepository {
     connection: PoolConnection,
     task: TaskRow,
     source: QueueMessage,
-    reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain' | 'deploy_swap',
+    reasonCode: 'global_limit' | 'project_limit' | 'provider_limit' | 'model_cooldown' | 'deploy_drain' | 'deploy_swap' | 'urgent_in_flight',
     limitValue: number,
     provider: string | null,
     retryAt: Date | string | null = null,
@@ -2379,7 +2551,7 @@ export class MySqlDevelopmentExecutionRepository {
               capacity_wait_retry_at = ?, updated_at = NOW()
         WHERE tarefa_id = ?`,
       [reasonCode, reasonCode, reasonCode,
-       reasonCode === 'global_limit' || reasonCode === 'deploy_drain' || reasonCode === 'deploy_swap' ? 'global' : reasonCode === 'project_limit' ? 'project' : reasonCode === 'model_cooldown' ? 'model' : 'provider',
+       reasonCode === 'global_limit' || reasonCode === 'deploy_drain' || reasonCode === 'deploy_swap' ? 'global' : reasonCode === 'project_limit' || reasonCode === 'urgent_in_flight' ? 'project' : reasonCode === 'model_cooldown' ? 'model' : 'provider',
        limitValue, provider, retryAt ? new Date(retryAt) : null, task.id],
     )
   }
@@ -2577,6 +2749,21 @@ export class MySqlDevelopmentExecutionRepository {
     // mensagem apenas duplicaria a entrega do mesmo claim. A cláusula é
     // opt-in: sem a flag, a SQL permanece idêntica à dos caminhos de borda
     // existentes (claim/conclusão/release de lease DEV).
+    // task-p2-1278/2156 (item 3): urgente adiada esperando o dreno do DEV
+    // normal (requeue `urgent_waiting_dev_drain`) não depende do teto de
+    // backoff (até 30min) para retomar — este wake é o evento terminal da
+    // lane normal que a prendia: rearma a linha pendente para publicar agora.
+    // A redelivery reavalia o banco (level-triggered): se ainda houver normal
+    // em voo, adiada de novo com backoff próprio. Somente linhas futuras
+    // (esperando backoff) — não toca o que já está publicável/processando.
+    await connection.query(
+      `UPDATE motor_outbox
+          SET timestamp = NOW(), defer_count = 0
+        WHERE status = 'pending'
+          AND type = 'SUBTASK_EXECUTION_REQUESTED'
+          AND timestamp > NOW()
+          AND JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.deferredReason')) = 'urgent_waiting_dev_drain'`,
+    )
     const dedupeClause = source.dedupePendingOutbox
       ? `AND NOT EXISTS (
             SELECT 1 FROM motor_outbox o
@@ -2625,7 +2812,7 @@ export class MySqlDevelopmentExecutionRepository {
               )
             )
           )
-        ORDER BY (t.funcionalidade_id IS NULL) DESC, q.requested_at ASC, q.id ASC
+        ORDER BY t.urgente DESC, (t.funcionalidade_id IS NULL) DESC, q.requested_at ASC, q.id ASC
         ${dedupeClause}
         LIMIT 25 FOR UPDATE`,
     )

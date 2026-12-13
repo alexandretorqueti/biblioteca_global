@@ -163,6 +163,24 @@ export class SubtaskExecutionConsumer {
       })
       return
     }
+    // Gate "urgente em voo" no claim do desenvolvimento (task-p2-1278/2155,
+    // itens 2 e 3): subtarefa NORMAL não inicia worker enquanto existir
+    // urgente do mesmo projeto sem fato terminal. O park devolve a subtarefa
+    // a pending + wait queue 'urgent_in_flight' (retomada level-triggered:
+    // wake na conclusão da urgente + varredura do OrphanCapacityQueueReconciler).
+    // A urgente é isenta (isenção por dono); sessão DEV viva não é parqueada —
+    // a execução atual termina (item 3). Retorno false = nada parkado
+    // (sem urgente em voo, dono urgente, ou worker vivo) e o fluxo segue.
+    if (!execution.urgente) {
+      const parkedUrgent = await this.repository.parkSubtaskForUrgentInFlight?.(execution, message) ?? false
+      if (parkedUrgent) {
+        await this.log(operationId, 2, message, {
+          phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'urgent_in_flight',
+          result: { queue: 'motor_execution_wait_queue', parked: true },
+        })
+        return
+      }
+    }
     // Após restart, a mensagem original pode ser reentregue pelo RabbitMQ.
     // A sessão persistida pertence ao reconciliador; não crie outro worker.
     if (await this.repository.hasActiveDevelopmentSession?.(subtaskId)) {
@@ -645,6 +663,17 @@ export class SubtaskExecutionConsumer {
       await this.finishExecutionFailure(operationId, message, execution, 'Lane urgente indisponível: repositório de deploy lock sem acquireDeployLock/releaseDeployLock')
       return
     }
+    // Dreno do DEV normal (task-p2-1278/2156, item 3): antes de tomar o lock e
+    // escrever no diretório-base, aguarda qualquer subtarefa NORMAL do projeto
+    // em running/delivered/verifying terminar. Adiar NÃO queima tentativa nem
+    // promove modelo: a subtarefa segue `running`, nenhum worker é chamado, e a
+    // retomada é level-triggered — o requeue entrega com backoff e cada evento
+    // terminal normal (wakeCapacityWaiters) re-arma a linha pendente.
+    if (await this.repository.hasNormalSubtaskInFlight?.(execution)) {
+      await this.log(operationId, startSequence, message, { phase: 'rejected', outcome: 'skipped', subtaskId: execution.subtaskId, reasonCode: 'urgent_waiting_dev_drain' })
+      await lock.requeueForDeployRetry(message, 'urgent_waiting_dev_drain')
+      return
+    }
     const acquired = await lock.acquireDeployLock(owner, `urgente:${execution.taskTitle.slice(0, 180)}`)
     if (!acquired) {
       // Batch de deploy ou outra urgente no lock: requeue com delay (o gate de
@@ -864,7 +893,18 @@ export class SubtaskExecutionConsumer {
       await this.log(operationId, sequence + 1, message, { phase: 'completed', outcome: 'failed', subtaskId, reasonCode: 'urgent_gate_failed' })
       return
     }
-    await this.runGit(execution.repoPath, ['add', '-A'])
+    // `git add -A` de TUDO permanece a regra (decisão do proprietário), mas os
+    // worktrees efêmeros de integração/deploy do próprio motor vivem na RAIZ do
+    // diretório-base (`.motor-v3-integrate-*`, `.motor-v3-held-int-*`,
+    // `.motor-v3-deploy-*`): capturá-los como gitlink contaminaria a base com
+    // repositório aninhado de terceiros (task-p2-1278/2156, item 3). Os
+    // pathspecs de exclusão são autoaplicáveis — não dependem do `.gitignore`
+    // estar presente no checkout (a entrada no .gitignore é redundância).
+    await this.runGit(execution.repoPath, ['add', '-A', '--',
+      ':(exclude,glob,top).motor-v3-integrate-*', ':(exclude,glob,top).motor-v3-integrate-*/**',
+      ':(exclude,glob,top).motor-v3-held-int-*', ':(exclude,glob,top).motor-v3-held-int-*/**',
+      ':(exclude,glob,top).motor-v3-deploy-*', ':(exclude,glob,top).motor-v3-deploy-*/**',
+    ])
     const headNow = await this.gitRevParseHead(execution.repoPath)
     const baseCommit = execution.workspaceBaseCommit ?? headNow
     let dirty = false

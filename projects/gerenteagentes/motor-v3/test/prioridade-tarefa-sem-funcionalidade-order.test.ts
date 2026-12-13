@@ -15,6 +15,9 @@ import { OrphanWorkWakeReconciler } from '../src/execution/OrphanWorkWakeReconci
  * Asserta a presença e a POSIÇÃO (primeiro critério) do termo
  * `(t.funcionalidade_id IS NULL) DESC` nos cinco ORDER BY do roteamento:
  *  (a) DevelopmentExecutionRepository.wakeCapacityWaiters
+ *      (desde task-p2-1278/2155 o wake abre com `t.urgente DESC` — a urgência
+ *       prioriza antes de todas as demais chaves; o termo sem-funcionalidade
+ *       permanece como segundo critério, preservando o FIFO desta classe)
  *  (b) OrphanCapacityQueueReconciler.resumeDevModelCooldownWaits
  *  (c) OrphanCapacityQueueReconciler.resumeCapacityLimitWaits
  *  (d) TaskExecutionReconciler.reconcileAll
@@ -49,7 +52,7 @@ function buildRecorder() {
 }
 
 describe('prioridade de tarefas sem funcionalidade nos ORDER BY de seleção', () => {
-  it('(a) wakeCapacityWaiters prioriza sem-funcionalidade e preserva requested_at/id + LIMIT 25 FOR UPDATE', async () => {
+  it('(a) wakeCapacityWaiters prioriza urgente, depois sem-funcionalidade, e preserva requested_at/id + LIMIT 25 FOR UPDATE', async () => {
     const { queries, recorder } = buildRecorder()
     const connection = {
       query: vi.fn().mockImplementation(async (sql: string, params?: unknown[]) => {
@@ -72,7 +75,11 @@ describe('prioridade de tarefas sem funcionalidade nos ORDER BY de seleção', (
       q => q.sql.includes('FROM motor_execution_wait_queue q') && q.sql.includes('LIMIT 25'),
     )
     expect(wake, 'SELECT do wakeCapacityWaiters deve ser emitido').toBeDefined()
-    expectPriorityFirst(wake!.sql, 'q.requested_at ASC, q.id ASC')
+    // task-p2-1278/2155 — item 1: a urgência abre o ORDER BY do wake; os
+    // critérios legados permanecem na mesma ordem relativa logo depois.
+    const wakeOrder = orderByClause(wake!.sql)
+    expect(wakeOrder.startsWith('t.urgente DESC, ')).toBe(true)
+    expect(wakeOrder.slice('t.urgente DESC, '.length).startsWith(`${PRIORITY}, q.requested_at ASC, q.id ASC`)).toBe(true)
     // demais cláusulas intactas
     expect(wake!.sql).toContain('LIMIT 25 FOR UPDATE')
     expect(wake!.sql).toContain("INNER JOIN tarefas t ON t.id = q.tarefa_id")

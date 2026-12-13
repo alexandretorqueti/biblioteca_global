@@ -92,6 +92,8 @@ export interface OrphanCleanupSummary {
   cooldownAlertsEmitted: number
   limitWaitsResumed: number
   limitWaitAlertsEmitted: number
+  /** Retomas level-triggered de esperas 'urgent_in_flight' (task-p2-1278/2155). */
+  urgentWaitsResumed: number
 }
 
 /**
@@ -171,6 +173,7 @@ export class OrphanCapacityQueueReconciler {
       cooldownAlertsEmitted: 0,
       limitWaitsResumed: 0,
       limitWaitAlertsEmitted: 0,
+      urgentWaitsResumed: 0,
     }
     try {
       summary.orphanSessionsClosed = await this.closeOrphanedTerminalSessions()
@@ -183,6 +186,7 @@ export class OrphanCapacityQueueReconciler {
       const limitResult = await this.resumeCapacityLimitWaits()
       summary.limitWaitsResumed = limitResult.resumed
       summary.limitWaitAlertsEmitted = limitResult.alerts
+      summary.urgentWaitsResumed = await this.resumeUrgentInFlightWaits()
       await this.observeDeployDrain()
       await this.resumeDeployDrainWaits()
     } catch (error) {
@@ -512,6 +516,77 @@ export class OrphanCapacityQueueReconciler {
     return result
   }
 
+  /**
+   * Espera "urgente em voo" (task-p2-1278/2155, item 5): retomada
+   * level-triggered das tarefas retidas com motivo 'urgent_in_flight'. A
+   * conclusão da urgente emite wake por borda (`wakeCapacityWaiters`), mas —
+   * regra durável do incidente 2026-12-04 — retomada só por evento morre de
+   * starvation se o publicador do evento morrer sem emitir. Este ciclo
+   * reavalia contra o banco: sem urgente não-terminal no projeto, reemite o
+   * gatilho canônico (dedup contra outbox/processing) com damping de 2 min,
+   * exatamente como os resumes de limite. Enquanto a urgente vive, nenhum
+   * wake é reemitido — a retenção é o comportamento desejado.
+   */
+  private async resumeUrgentInFlightWaits(): Promise<number> {
+    let rows: LimitWaitRow[] = []
+    try {
+      ;[rows] = await this.pool.query<LimitWaitRow[]>(`
+        SELECT q.tarefa_id, q.projeto_id, q.requested_at, q.status,
+               COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) AS task_external_id,
+               f.capacity_wait_since AS wait_since,
+               f.capacity_wait_retry_at AS retry_at,
+               f.capacity_wait_alert_at AS alert_at,
+               f.capacity_wait_phase AS wait_phase,
+               f.capacity_wait_provider AS wait_provider,
+               f.capacity_wait_reason_code AS reason_code
+          FROM motor_execution_wait_queue q
+          INNER JOIN tarefas t ON t.id = q.tarefa_id
+          INNER JOIN task_runtime_facts f ON f.tarefa_id = q.tarefa_id
+         WHERE q.status = 'waiting'
+           AND f.capacity_wait_reason_code = 'urgent_in_flight'
+           AND f.terminal_status IS NULL
+           AND t.paused_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL)
+           AND (f.capacity_wait_retry_at IS NULL OR f.capacity_wait_retry_at <= NOW())
+           AND NOT EXISTS (
+             SELECT 1
+               FROM tarefas u
+               LEFT JOIN task_runtime_facts uf ON uf.tarefa_id = u.id
+              WHERE u.projeto_id = q.projeto_id
+                AND u.urgente = 1
+                AND u.paused_at IS NULL
+                AND uf.terminal_status IS NULL
+                AND NOT EXISTS (SELECT 1 FROM bloqueios b2 WHERE b2.tarefa_id = u.id AND b2.resolved_at IS NULL)
+           )
+         ORDER BY q.requested_at ASC, q.id ASC
+         LIMIT 100
+      `)
+    } catch (error) {
+      console.error('[Motor v3] Falha ao listar esperas de urgente em voo:', this.errorMessage(error))
+      return 0
+    }
+    let resumed = 0
+    for (const row of rows) {
+      try {
+        if (await this.requeueCapacityWait(row, 'urgent_in_flight', 'urgent_in_flight_resumed')) {
+          resumed++
+          // Damping padrão dos resumes: se outro claim re-parkar a tarefa
+          // (urgente nova no intervalo), o próximo ciclo só reavalia após a
+          // janela — evita ping-pong wake/re-park a cada ciclo.
+          await this.pool.query(
+            `UPDATE task_runtime_facts
+                SET capacity_wait_retry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE), updated_at = NOW()
+              WHERE tarefa_id = ?`,
+            [row.tarefa_id],
+          )
+        }
+      } catch (error) {
+        console.error(`[Motor v3] Falha ao retomar espera de urgente da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
+      }
+    }
+    return resumed
+  }
+
   // ---------------------------------------------------------------------------
   // 3c. Espera de capacidade da REVISÃO — retomada level-triggered
   //     (task-p2-1235/1992)
@@ -709,7 +784,7 @@ export class OrphanCapacityQueueReconciler {
       `UPDATE task_runtime_facts
           SET capacity_wait_alert_at = NOW(), updated_at = NOW()
         WHERE tarefa_id = ?
-          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap')
+          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap', 'urgent_in_flight')
           AND capacity_wait_alert_at IS NULL`,
       [row.tarefa_id],
     )
@@ -848,7 +923,7 @@ export class OrphanCapacityQueueReconciler {
 
   private async requeueCapacityWait(
     row: CooldownWaitRow | LimitWaitRow,
-    reasonCode: 'model_cooldown' | 'deploy_drain' | 'deploy_swap' | LimitWaitReasonCode | 'review_capacity_wait',
+    reasonCode: 'model_cooldown' | 'deploy_drain' | 'deploy_swap' | 'urgent_in_flight' | LimitWaitReasonCode | 'review_capacity_wait',
     event: string,
   ): Promise<boolean> {
     const connection = await this.pool.getConnection()
@@ -884,7 +959,9 @@ export class OrphanCapacityQueueReconciler {
               ? 'deploy_drain_released'
               : reasonCode === DEPLOY_SWAP_WAIT_REASON
                 ? 'deploy_swap_released'
-                : 'capacity_available',
+                : reasonCode === 'urgent_in_flight'
+                  ? 'urgent_released'
+                  : 'capacity_available',
           recovered: true,
         },
       })
