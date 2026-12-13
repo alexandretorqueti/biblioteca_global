@@ -637,7 +637,7 @@ describe('SubtaskExecutionConsumer', () => {
       response: 'Feito ::DONE::', baselineRunId: 80,
     })
 
-    expect(environment.prepare).toHaveBeenCalledWith('/worktree-recovered')
+    expect(environment.prepare).toHaveBeenCalledWith('/worktree-recovered', { allowBaseWorkspace: undefined })
     expect(environment.prepare.mock.invocationCallOrder[0]).toBeLessThan(testGate.request.mock.invocationCallOrder[0])
   })
 

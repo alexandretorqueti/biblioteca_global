@@ -683,11 +683,17 @@ export class SubtaskExecutionConsumer {
       await this.deferConflictingExecution(operationId, message, execution, 'live_lease_conflict_before_worker')
       return false
     }
+    // A lane urgente trabalha no diretório-base, mas o workspace efetivo é a
+    // RAIZ do repositório git: os comandos de build/teste configurados (ex.:
+    // `cd projects/gerenteagentes/motor-v3 && …`) são relativos à raiz — no
+    // fluxo normal o worktree É a raiz; reusar repo_path (subpasta do projeto)
+    // quebrava o gate com "can't cd" (2ª parede da 2143, 2026-12-12).
+    const urgentWorkspace = await this.gitTopLevel(execution.repoPath)
     const baseHead = await this.gitRevParseHead(execution.repoPath)
     // recordWorkspace grava o marco-base original (COALESCE: primeira
     // preparação vence e sobrevive a requeues) — é a referência da faixa de
     // entrega e do commit de emergência do gate.
-    await this.repository.recordWorkspace(subtaskId, execution.repoPath, execution.baseBranch, baseHead)
+    await this.repository.recordWorkspace(subtaskId, urgentWorkspace, execution.baseBranch, baseHead)
     const context: PrimitiveContext = {
       taskId: execution.taskId,
       databaseTaskId: execution.databaseTaskId,
@@ -696,8 +702,8 @@ export class SubtaskExecutionConsumer {
       executionId: message.executionId,
       generation: execution.generation ?? 1,
       projectSlug: execution.projectSlug,
-      repoPath: execution.repoPath,
-      worktreePath: execution.repoPath,
+      repoPath: urgentWorkspace,
+      worktreePath: urgentWorkspace,
       // Modo urgente: o workspace É o diretório-base (lock única `urgente-*`).
       // Sem isto, o worktreeGuard mata o gate de build em loop e o WorkerLauncher
       // queima a cadeia de modelos (incidente da subtarefa 2143, 2026-12-12).
@@ -749,7 +755,7 @@ export class SubtaskExecutionConsumer {
     const ackDeadlineAt = receivedAt
       + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
       - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000)
-    const devPrompt = await this.buildPrompt(execution, execution.repoPath)
+    const devPrompt = await this.buildPrompt(execution, urgentWorkspace)
     devPrompt.header += this.urgentPromptAddendum(execution)
     const onModelFailure = (model: string, error: string) => this.repository.recordModelFailure(model, error)
     let result: WorkerResult
@@ -838,12 +844,12 @@ export class SubtaskExecutionConsumer {
     const subtaskId = execution.subtaskId
     if (this.environmentPreparer) {
       try {
-        await this.environmentPreparer.prepare(execution.repoPath, { allowBaseWorkspace: true })
+        await this.environmentPreparer.prepare(context.worktreePath ?? execution.repoPath, { allowBaseWorkspace: true })
       } catch (error) {
         console.warn('[UrgentLane] preparador de ambiente falhou (gate ainda rodará):', error instanceof Error ? error.message : String(error))
       }
     }
-    const gate = await this.runUrgentQualityGate(execution)
+    const gate = await this.runUrgentQualityGate(execution, context.worktreePath ?? execution.repoPath)
     await this.log(operationId, sequence, message, {
       phase: 'primitive', outcome: gate.passed ? 'succeeded' : 'failed', subtaskId,
       primitiveCode: 'urgent_quality_gate', result: { passed: gate.passed, detail: gate.detail.slice(0, 500) },
@@ -906,8 +912,7 @@ export class SubtaskExecutionConsumer {
    * presente). Sem os dois meios disponíveis o gate FALHA — a urgente não pode
    * ir ao ar às cegas.
    */
-  private async runUrgentQualityGate(execution: SubtaskExecutionContext): Promise<{ passed: boolean; detail: string }> {
-    const cwd = execution.repoPath
+  private async runUrgentQualityGate(execution: SubtaskExecutionContext, cwd: string): Promise<{ passed: boolean; detail: string }> {
     const timeoutMs = Number(process.env.MOTOR_URGENT_GATE_TIMEOUT_MS || 900_000)
     const steps: Array<{ label: string; file: string; args: string[] }> = []
     const buildCommand = String(execution.buildCommand ?? '').trim()
@@ -945,6 +950,16 @@ export class SubtaskExecutionConsumer {
 
   private async gitRevParseHead(cwd: string): Promise<string> {
     return this.runGit(cwd, ['rev-parse', 'HEAD'])
+  }
+
+  /** Raiz absoluta do repositório git que contém `cwd` (fallback: o próprio cwd). */
+  private async gitTopLevel(cwd: string): Promise<string> {
+    try {
+      const out = await this.runGit(cwd, ['rev-parse', '--show-toplevel'])
+      return out || cwd
+    } catch {
+      return cwd
+    }
   }
 
   private async gitCurrentBranch(cwd: string): Promise<string> {
@@ -1019,6 +1034,13 @@ export class SubtaskExecutionConsumer {
     if (!execution.workspacePath || !execution.workspaceBranch || !execution.workspaceBaseCommit) {
       throw new Error(`Subtarefa ${subtaskId} sem worktree persistido para recuperação`)
     }
+    // Urgente recuperada: o workspace persistido pode ser a subpasta do projeto
+    // (legado do registro pré-fix) — normalize para a raiz do repo e preserve
+    // o regime base-workspace no contexto e no gate.
+    const urgentRecovered = Boolean(execution.urgente)
+    const recoveredWorkspace = urgentRecovered
+      ? await this.gitTopLevel(execution.workspacePath)
+      : execution.workspacePath
     const context: PrimitiveContext = {
       taskId: execution.taskId,
       databaseTaskId: execution.databaseTaskId,
@@ -1027,8 +1049,9 @@ export class SubtaskExecutionConsumer {
       executionId: input.message.executionId,
       generation: execution.generation ?? 1,
       projectSlug: execution.projectSlug,
-      repoPath: execution.repoPath,
-      worktreePath: execution.workspacePath,
+      repoPath: urgentRecovered ? recoveredWorkspace : execution.repoPath,
+      worktreePath: recoveredWorkspace,
+      ...(urgentRecovered ? { allowBaseWorkspace: true } : {}),
       branchName: execution.workspaceBranch,
       baseCommitSha: execution.workspaceBaseCommit,
       ...(input.baselineRunId ? { baselineRunId: input.baselineRunId } : {}),
@@ -1052,7 +1075,7 @@ export class SubtaskExecutionConsumer {
       input.response,
       this.testGate && !noCode ? async (gateContext, phase) => {
         if (this.environmentPreparer) {
-          await this.environmentPreparer.prepare(gateContext.worktreePath)
+          await this.environmentPreparer.prepare(gateContext.worktreePath, { allowBaseWorkspace: gateContext.allowBaseWorkspace })
         }
         return this.runDifferentialGate(execution, gateContext, phase, input.message)
       } : undefined,
@@ -1326,8 +1349,9 @@ export class SubtaskExecutionConsumer {
           // 2026-12-03): garantida mesmo quando o template gerenciado substitui
           // o header hardcoded. No modo urgente (workspace === repoPath) vale a
           // variante do regime — a base é o workspace autorizado, não SOMENTE-LEITURA.
-          const urgentWorkspace = Boolean(workspacePath) && Boolean(context.repoPath)
-            && resolve(workspacePath) === resolve(context.repoPath)
+          const urgentWorkspace = context.urgente === true
+            || (Boolean(workspacePath) && Boolean(context.repoPath)
+              && resolve(workspacePath) === resolve(context.repoPath))
           const restriction = urgentWorkspace
             ? buildUrgentPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
             : buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
@@ -1356,8 +1380,9 @@ export class SubtaskExecutionConsumer {
     // Modo urgente: workspace e diretório-base são o mesmo caminho — a linha de
     // proibição do checkout principal e o briefing SOMENTE-LEITURA contrariam o
     // próprio regime (incidente 2143: agente recebia instruções opostas).
-    const urgentWorkspace = Boolean(workspacePath) && Boolean(context.repoPath)
-      && resolve(workspacePath) === resolve(context.repoPath)
+    const urgentWorkspace = context.urgente === true
+      || (Boolean(workspacePath) && Boolean(context.repoPath)
+        && resolve(workspacePath) === resolve(context.repoPath))
     const header = [
       'Execute somente a subtarefa abaixo no workspace autorizado.',
       `Tarefa: ${context.taskTitle}`,

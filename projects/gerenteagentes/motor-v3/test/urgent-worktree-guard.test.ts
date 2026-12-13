@@ -134,4 +134,38 @@ describe('briefing do prompt no modo urgente (sem instruções contraditórias)'
     expect(prompt.header).toContain('SOMENTE-LEITURA')
     expect(prompt.header).not.toContain('modo urgente')
   })
+
+  it('urgente=true → variante urgente mesmo com workspace na RAIZ do repo (≠ repo_path)', () => {
+    // 2ª parede da 2143: o workspace urgente é a raiz do git repo (comandos de
+    // build são relativos a ela), não o repo_path (subpasta do projeto) — a
+    // detecção não pode depender de igualdade de caminhos.
+    const root = '/data/workspace/projects/codigofonte/biblioteca-global'
+    const prompt = consumer.buildHardcodedPrompt({ ...executionContext, urgente: true }, root)
+    expect(prompt.header).toContain('modo urgente')
+    expect(prompt.header).not.toContain('SOMENTE-LEITURA')
+  })
+})
+
+describe('normalização do workspace urgente para a raiz do repositório', () => {
+  it('gitTopLevel resolve a raiz a partir de subpasta do projeto', async () => {
+    const { execFile } = await import('node:child_process')
+    const { promisify } = await import('node:util')
+    const run = promisify(execFile)
+    const repo = await mkdtemp(join(tmpdir(), 'urgente-root-'))
+    await run('git', ['init', '-q', repo])
+    await run('git', ['-C', repo, 'config', 'user.email', 'teste@local'])
+    await run('git', ['-C', repo, 'config', 'user.name', 'teste'])
+    const sub = join(repo, 'projects', 'gerenteagentes')
+    await mkdir(sub, { recursive: true })
+    await writeFile(join(repo, 'package.json'), '{"name":"raiz"}')
+    await run('git', ['-C', repo, 'add', '-A'])
+    await run('git', ['-C', repo, 'commit', '-qm', 'base'])
+    const instance = new SubtaskExecutionConsumer(
+      {}, {}, {}, {}, {}, { append: async () => undefined }, undefined, undefined, undefined, {},
+    ) as any
+    const top = await instance.gitTopLevel(sub)
+    // macOS resolve /var → /private/var; compara via realpath do esperado.
+    const { realpath } = await import('node:fs/promises')
+    expect(await realpath(top)).toBe(await realpath(repo))
+  }, 30_000)
 })
