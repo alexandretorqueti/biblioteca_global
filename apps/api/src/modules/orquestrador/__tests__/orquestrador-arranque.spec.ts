@@ -25,7 +25,7 @@
  *     projeto liga e consome o job dele (a fila não trava); o projeto
  *     quebrado vira warn, sem log de worker ativo, e mantém o job em fila.
  */
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Logger } from "@nestjs/common"
 
 import { MemoriaFilaRepositorio } from "../../../common/fila"
@@ -204,6 +204,16 @@ async function consumir(cena: Cena, ...workersEsperados: OrquestradorWorker[]) {
   await sleep(15)
   await Promise.all(workersEsperados.map((w) => w.aguardarExecuções()))
 }
+
+// Precondição hermética: o gate pre_deploy roda sob o env do Motor, que
+// carrega o .env da raiz (dotenv/config) — onde a flag pode estar LIGADA por
+// decisão de deploy do slot (ex.: aceite da subtarefa 2147 no green). O
+// cenário (a) "env ausente, process.env limpo" precisa GARANTIR a ausência,
+// não supô-la (mesmo padrão de arranque.spec.ts: delete antes do boot sem
+// token). Cada teste que quer a flag ligada a injeta explicitamente.
+beforeEach(() => {
+  delete process.env[ENV_ORQUESTRADOR_WORKER_ENABLED]
+})
 
 afterEach(async () => {
   // Shutdown pelo caminho de produção (onModuleDestroy do serviço real).
