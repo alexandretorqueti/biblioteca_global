@@ -17,6 +17,20 @@ export const GOVERNED_FAILURE_POINTS = [
   'queue_invalid_message',
   'queue_max_attempts',
   'queue_unexpected_state',
+  // AUDITORIA-CATALOGO §7 (task-p2-1279/2150): D3 — terminalidade de verificação/
+  // execução de subtarefa roteada por catálogo com o blocker como fallback.
+  'verification_terminal_failure',
+  'subtask_terminal_failure',
+  // D5 — falha terminal de recuperação de análise (E64; blocker vira fallback).
+  'analysis_terminal_failure',
+  // D4a — consequências de deploy gravadas direto pelo DeployRepository/Consumer
+  // passam a ter código de evento próprio (E65/E66/E67 + E49/E50/E53).
+  'deploy_member_conflict',
+  'deploy_gate_isolation',
+  'deploy_batch_blocked',
+  'deploy_invariant_failure',
+  'deploy_remote_failure',
+  'deploy_lock_busy',
 ] as const
 
 export type GovernedFailurePoint = typeof GOVERNED_FAILURE_POINTS[number]

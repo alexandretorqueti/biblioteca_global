@@ -172,3 +172,40 @@ const terminalFailureRouter = new TerminalFailureRouter({
 - **Mecanismo**: migration determinística (e não proposta via `motor_catalog_proposals`), porque o catálogo é seedado por migrations e a mudança precisa ser replicável/deployável com o código; o CatalogAdminService segue sendo o caminho para ajustes ad-hoc em produção.
 - **Evidência**: `motor-v3/test/catalog-hygiene-migration-0129-mysql.test.ts` — metade estática (statements puramente UPDATE com guards de idempotência; 19 códigos nos 3 UPDATEs; nenhum código vivo em statement; rollback documentado; journal íntegro) + metade MySQL real contra scratch: dano prévio provado (classifier alcançava a família morta e poluía `motor_occurrences` de evento sem ação), aplicação limpa, desativação exata, vivos intocados (reações inativas A23/A24/A25 permanecem inativas; reações ativas permanecem ativas), `CatalogLoader` real ignora túmulos, pós-higiene zero nova poluição e cadeia governada viva (E49→A06_RETRY) continua classificando, dupla reexecução é no-op e o rollback restaura o estado prévio.
 - **Aplicação em produção**: pelo pipeline padrão de deploy do motor (drizzle migrator via journal) — esta subtarefa não toca o banco de produção.
+
+## 8. Registro de execução — D3 + D5 + D4a (subtarefa 2150, 13/12/2026)
+
+> Escopo desta subtarefa na ordem da §5: **D3, D5 e D4a**. D8 (sink `motor_event_log`) já vive na base; higiene (0129) foi a §7. D1/D2 (provider_config_unresolved, development_budget_exhausted) e D6/D7 seguem pendentes — candidatar como próximas tarefas.
+
+### Migration `0130_motor_catalogo_terminal_e_deploy` (journal idx 131)
+
+- Seed **aditiva e idempotente** no formato 0117 (só `INSERT…SELECT WHERE NOT EXISTS` / `INSERT IGNORE`, zero DDL, rollback `DELETE` documentado no cabeçalho).
+- **Eventos novos** (regra da §7: a partir de E62): `E62_VERIFICATION_TERMINAL_FAILURE` (p500), `E63_SUBTASK_TERMINAL_FAILURE` (p501), `E64_ANALYSIS_TERMINAL_FAILURE` (p502), `E65_DEPLOY_MEMBER_CONFLICT` (p20), `E66_DEPLOY_GATE_ISOLATION` (p21), `E67_DEPLOY_BATCH_BLOCKED` (p22). Padrões `exact/code` com os códigos canônicos emitidos pelo código (`VERIFICATION_TERMINAL_FAILURE`, `SUBTASK_TERMINAL_FAILURE`, `ANALYSIS_TERMINAL_FAILURE`, `deploy_member_conflict`, `deploy_gate_isolation`, `deploy_batch_blocked`).
+- **Por que 20/21/22**: os padrões `contains/message` da família deploy (E58 '_journal.json'=24, E59 'deploy_failed'=25, E60 '503'=61) seriam testados ANTES de qualquer prioridade ≥24, e o `reason`/detalhe de um lote carrega texto arbitrário (hash/uuid pode conter '503'). O `exact/code` do D4a precisa vencer determinísticamente → faixa livre 20–22. D3/D5 ficam na esteira da família roteada (após E41=460), como os pontos já governados.
+- **Reações**: E62 espelha E37_WORKER_EXHAUSTED (1→A06_RETRY, 2→A03_BLOCK, 3→chat_notify); E63/E64 preservam a semântica atual de bloqueio imediato (1→A03_BLOCK, 2→chat_notify). **Nenhum evento ativo com 0 reações** (regra anti-'meio-registrado' da §7).
+- **Ações/primitivas novas**: `A_DEPLOY_ISOLATE_GATE_MEMBERS` / `A_DEPLOY_BLOCK_BATCH_CONFLICT` / `A_DEPLOY_BLOCK_TASK_BATCH` (`is_terminal=1`, `on_partial_failure='continue'`) compostas pelas primitivas nomeadas `deploy_block_task`, `deploy_block_batch`, `deploy_isolate_gate_members` (domain `db` — o enum da coluna não tem 'deploy').
+- **Flags** (`INSERT IGNORE`, default `'0'`): `governed_failure_{verification,subtask,analysis}_terminal_failure` + `governed_failure_deploy_{member_conflict,gate_isolation,batch_blocked,invariant_failure,remote_failure,lock_busy}`. Ausência/desligada = caminho legado exato.
+
+### Código
+
+- **D3** — `src/queue/GovernedTerminalFailureBridge.ts` (`createGovernedTerminalFailureHandler`): o `TerminalFailureRouter` do start.ts agora recebe a ponte nos dois tipos de mensagem; ela emite `handleFailure('verification_terminal_failure'|'subtask_terminal_failure', …)` e mantém `SubtaskTerminalFailureBlocker` como **fallback registrado**. Skip do legado SOMENTE com `governed && action.success && isTerminal` (precedente `TaskCoordinator.handleGovernedFailure`); erro no roteamento = warn + blocker roda (a fila nunca perde o bloqueio).
+- **D5** — mesma ponte (`createGovernedAnalysisRecoveryBlocker`): o `recoveryFailureBlocker` do `AnalysisSessionRecoveryReconciler` (sumidouro de terminalidade de análise sem roteamento — `analysis_recovery_failed`) emite `ANALYSIS_TERMINAL_FAILURE` (E64) e mantém o `MySqlAnalysisFailureBlocker` como fallback. E39 permanece túmulo da 0129 (opção 'desativar' da D5); a terminalidade principal de análise segue E41 no TaskCoordinator — sem duplicação de política.
+- **D4a** — `src/deploy/DeployRepository.ts`: novo dep opcional `governedFailure` + helper privado `routeDeployFailure` (mesma semântica de skip). `blockBatchForMergeConflict` (E65) e `isolateGateFailureMembers` (E66) roteiam ANTES da transação e aceitam o guard `governedRouted` — a primitiva reentra pelo caminho de escrita sem reemitir (sem loop, escrita única). O ponto de bloqueio do `completeBatch` (E67) roteia **pós-commit como trilha**: o INSERT `deploy_failed` por tarefa é atômico à transação do lote (adiá-lo para a primitiva quebraria batch/requests/outbox); a primitiva `deploy_block_task` dedupa por `hasActiveBloqueio` (COUNT de bloqueio ativo tarefa+motivo — o INSERT legado não tem NOT EXISTS), então occ-1 nunca duplica e occ-2 (chat_notify) vira política de tabela. `continueAfterPreDeployGate` (E49) emite no ramo de invariante (gate ausente para o commit de integração) após o commit e antes do `blockTask` legado — trilha pura, throw/bloqueio intocados.
+- **D4a** — `src/deploy/DeployConsumer.ts`: E53 emitido no ramo de lock ocupado (antes do throw que o legado usa para retry) e E50 em volta dos `remote.start*` num try/catch que roteia e **rethrow** (o catch legado de liberação de lock segue byte a byte).
+- **D4a** — `src/primitives/deploy.ts` + start.ts: `registerDeployPrimitives` com holder late-bound (`deployRepositoryForPrimitives`), registrado junto das primitivas da boot; `validateCatalogPrimitives` não vê divergência e runtime sem fila devolve `success:false` (trilha, nunca exceção).
+- **Pontos** — `src/governance/RolloutPolicy.ts`: os 9 pontos novos entram em `GOVERNED_FAILURE_POINTS` (flag key canônica `governed_failure_<ponto>`).
+
+### Paridade e riscos aceitos
+
+- Flag desligada/handler ausente: **zero** diferença observável — nenhuma emissão extra, mesmas queries, mesma ordem.
+- Flag ligada sem evento padrão que case (classification undefined): proposta registrada pelo handler, ação não executada, legado decide — paridade preservada.
+- Riscos residuais documentados: (1) mensagem D3/D5 pode conter texto que casa com `contains` de prioridade menor (ex. 'Unknown column' → E36 p410 < 500) — exposição idêntica à dos pontos roteados existentes (E37 p420), aceita; (2) o ramo "gate vermelho" de `continueAfterPreDeployGate` NÃO roteia E49 de propósito — esse ramo já é roteado pelo ponto `deploy_pre_gate_failed` da 0106; ligar os dois duplicaria ocorrências para a mesma falha.
+
+### Testes
+
+- `motor-v3/test/catalogo-terminal-deploy-2150.test.ts` (17 casos): paridade sem handler/flag off; ponto/código corretos por tipo de mensagem (E62×E63); skip só em terminal-success; retry mantém fallback; exceção no roteamento nunca perde bloqueio; D5 idem para `analysis_recovery_failed`; primitivas com dedupe, `governedRouted` e metadata incompleto; `DeployRepository` real (pool stub) — terminal pula gravação (zero queries), legado grava, reentrada não reemite, isolamento devolve resultado sem escrita duplicada.
+- Suíte completa com MySQL/Rabbit reais: **311 arquivos / 3212 testes passed** (13/12/2026), incluindo as regressões que aplicam o journal de migrations contra scratch — migration 0130 validada em MySQL real.
+
+### Aplicação em produção
+
+- Migration 0130 entra pelo pipeline padrão (drizzle via journal) no próximo deploy; flags permanecem `'0'` — rollout ponto a ponto é decisão operacional posterior (ligar via `motor_configuracoes`, sem redeploy), começando pelos pontos de observação e só depois D3/D4a.

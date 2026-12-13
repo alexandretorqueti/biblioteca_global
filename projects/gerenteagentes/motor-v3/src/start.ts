@@ -26,13 +26,14 @@ import { CatalogAdminService, CatalogNotFoundError, CatalogValidationError, type
 import { EventClassifier } from './classifier/EventClassifier.js'
 import { ActionExecutor } from './executor/ActionExecutor.js'
 import { registerAllPrimitives } from './primitives/index.js'
+import { registerDeployPrimitives, type DeployPrimitiveRepository } from './primitives/deploy.js'
 import { Scheduler } from './scheduler/Scheduler.js'
 import { MonitorBridge } from './monitor-bridge/MonitorBridge.js'
 import { GovernedFailureHandler } from './governance/GovernedFailureHandler.js'
 import { createGovernanceFlagResolver } from './governance/RolloutPolicy.js'
 import { QueueConsumer } from './queue/QueueConsumer.js'
 import { RabbitMqTransport, normalizeRabbitMqPrefetch } from './queue/RabbitMqTransport.js'
-import { MotorActivityGate, OutboxPublisher, MessageProcessingClaimReconciler, QueueLeadership, TerminalFailureRouter, createQueueMessage, DlqReconciler, TelegramDlqAlertSender } from './queue/index.js'
+import { MotorActivityGate, OutboxPublisher, MessageProcessingClaimReconciler, QueueLeadership, TerminalFailureRouter, createGovernedTerminalFailureHandler, createGovernedAnalysisRecoveryBlocker, createQueueMessage, DlqReconciler, TelegramDlqAlertSender } from './queue/index.js'
 import { SUBTASK_EXECUTION_REQUESTED } from './execution/SubtaskExecutionConsumer.js'
 import { SUBTASK_VERIFICATION_REQUESTED } from './execution/SubtaskVerificationConsumer.js'
 import type { QueueMessage } from './queue/QueueMessage.js'
@@ -245,6 +246,12 @@ async function start() {
   console.log('[Motor v3] Registrando primitivas...')
   const executor = new ActionExecutor(db, catalogLoader)
   registerAllPrimitives(executor)
+  // D4a (subtarefa 2150): primitivas de deploy são wrappers finos sobre o
+  // DeployRepository, que só nasce junto da fila. O holder late-binding mantém
+  // `validateCatalogPrimitives` da boot sem divergência e devolve success:false
+  // (trilha, nunca exceção) se o catálogo chamar fora de um runtime com fila.
+  let deployRepositoryForPrimitives: DeployPrimitiveRepository | null = null
+  registerDeployPrimitives(executor, { getRepository: () => deployRepositoryForPrimitives })
   const catalogAdmin = new CatalogAdminService(db, catalogLoader, executor, bus)
   const primitiveDivergences = await executor.validateCatalogPrimitives()
   if (primitiveDivergences.length > 0) {
@@ -509,7 +516,12 @@ async function start() {
     // best-effort de `resolveBaseHeadForDeploy` (feature-sync-exec).
     const deployRepository = new DeployRepository(pool, process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees', {
       flagResolver: createGovernanceFlagResolver(pool),
+      // D4a: dá código de catálogo (E65/E66/E67/E49) às consequências de lote;
+      // handler presente + flag do ponto ligada = política em tabela, senão o
+      // caminho direto de sempre.
+      governedFailure: governedFailureHandler,
     })
+    deployRepositoryForPrimitives = deployRepository
     const coordinator = new TaskCoordinator(repository, analyst, bus!, {
       commandPolicies: new MySqlCommandPolicyRepository(pool),
       operationLogger,
@@ -877,10 +889,20 @@ async function start() {
     // 'subtask_verification_failed' (reason escolhido pelo blocker pelo tipo
     // da mensagem). Sem isso, falha terminal de verificação ia à DLQ deixando
     // a subtarefa em 'verifying' sem heartbeat nem bloqueio (incidente 1017).
+    //
+    // D3 (AUDITORIA-CATALOGO §7, subtarefa 2150): a consequência passa a ser
+    // decisão do catálogo (E62/E63, seed 0130) quando a flag correspondente
+    // estiver ligada; o blocker legado é o fallback registrado na ponte e o
+    // skip só ocorre em ação terminal executada com sucesso (precedente
+    // TaskCoordinator.handleGovernedFailure). Flag desligada = rota exata de hoje.
+    const governedTerminalBlocker = createGovernedTerminalFailureHandler({
+      governedFailureHandler,
+      blocker: subtaskTerminalBlocker,
+    })
     const terminalFailureRouter = new TerminalFailureRouter(
       {
-        [SUBTASK_EXECUTION_REQUESTED]: subtaskTerminalBlocker.handle,
-        [SUBTASK_VERIFICATION_REQUESTED]: subtaskTerminalBlocker.handle,
+        [SUBTASK_EXECUTION_REQUESTED]: governedTerminalBlocker,
+        [SUBTASK_VERIFICATION_REQUESTED]: governedTerminalBlocker,
       },
     )
     queueConsumer = new QueueConsumer(transport, async message => {
@@ -918,7 +940,12 @@ async function start() {
       // Incidente 1137 (2026-11-27): falha terminal de recuperação vira bloqueio
       // 'analysis_recovery_failed' (estação Atenção + TASK_BLOCKED no monitor),
       // retomado pelo caminho canônico no TaskUnblockedConsumer.
-      recoveryFailureBlocker: new MySqlAnalysisFailureBlocker(pool),
+      // D5 (subtarefa 2150): ponte governada emite E64_ANALYSIS_TERMINAL_FAILURE
+      // antes do blocker; flag desligada = só o blocker legado roda.
+      recoveryFailureBlocker: createGovernedAnalysisRecoveryBlocker({
+        governedFailureHandler,
+        blocker: new MySqlAnalysisFailureBlocker(pool),
+      }),
       intervalMs: Number(process.env.MOTOR_ANALYSIS_RECOVERY_INTERVAL_MS || 300000),
       leaseTtlMs: Number(process.env.MOTOR_ANALYSIS_LEASE_TTL_MS || 90000),
       motorActivityGate,

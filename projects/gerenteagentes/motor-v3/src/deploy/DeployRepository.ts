@@ -30,6 +30,7 @@ import { integrationResourceKey, mapHostRepoPathToContainer } from '../execution
 import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import { evaluateBlockDrain, type BlockDrainDecision } from './DeployDrainPolicy.js'
 import { createGovernanceFlagResolver } from '../governance/RolloutPolicy.js'
+import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { MOTOR_FEATURES_ENABLED_FLAG } from '../features/feature-provision.js'
 import { normalizeFeatureSlug } from '../features/feature-slug.js'
@@ -196,6 +197,13 @@ export interface DeployRepositoryBlockDeps {
    * teste). `pool` é sempre preenchido pelo repositório — não substituível.
    */
   featureEventDeps?: Omit<FeatureEventDeps, 'pool'>
+  /**
+   * D4a (AUDITORIA-CATALOGO §3/§7, subtarefa 2150): handler governado que dá
+   * código de evento às consequências de lote (E65/E66/E67, seed 0130). Quando
+   * ausente ou com flag desligada, nenhuma emissão acontece e as gravações
+   * diretas seguem como único caminho (paridade byte a byte com o legado).
+   */
+  governedFailure?: GovernedFailureHandler
 }
 
 /**
@@ -214,6 +222,7 @@ export class DeployRepository {
   private readonly baseHeadResolver: (repoPath: string, baseBranch: string) => Promise<string | null>
   private readonly featureEventEmitter: typeof emitFeatureEvent
   private readonly featureEventDeps: Omit<FeatureEventDeps, 'pool'>
+  private readonly governedFailure?: GovernedFailureHandler
 
   constructor(private readonly pool: Pool, private readonly worktreeRoot: string, deps: DeployRepositoryBlockDeps = {}) {
     this.realtime = new RealtimeMutationBoundary(pool)
@@ -222,6 +231,53 @@ export class DeployRepository {
     this.baseHeadResolver = deps.baseHeadResolver ?? ((repoPath, baseBranch) => resolveBaseHeadForDeploy(repoPath, baseBranch))
     this.featureEventEmitter = deps.featureEventEmitter ?? emitFeatureEvent
     this.featureEventDeps = deps.featureEventDeps ?? {}
+    this.governedFailure = deps.governedFailure
+  }
+
+  /**
+   * D4a: roteia uma consequência de deploy pelo catálogo e devolve `true`
+   * somente quando a ação terminal foi executada com sucesso — neste caso o
+   * chamador PODE pular a gravação direta (a primitiva nomeada já a fez).
+   * Best-effort por contrato: qualquer erro no roteamento retorna `false` e o
+   * caminho legado permanece intacto (precedente TaskCoordinator).
+   */
+  private async routeDeployFailure(
+    point: 'deploy_member_conflict' | 'deploy_gate_isolation' | 'deploy_batch_blocked' | 'deploy_invariant_failure',
+    code: string,
+    message: string,
+    context: { taskId: string; executionId?: string; generation?: number; metadata: Record<string, unknown> },
+  ): Promise<boolean> {
+    if (!this.governedFailure) return false
+    try {
+      const result = await this.governedFailure.handleFailure(point, {
+        taskId: context.taskId,
+        subtaskId: null,
+        executionId: context.executionId ?? `deploy-${point}-${Date.now()}`,
+        generation: context.generation ?? 1,
+        metadata: context.metadata,
+      }, { code, message: message.slice(0, 500) })
+      return Boolean(result?.governed && result?.action?.success && result?.classification?.action.isTerminal)
+    } catch (error) {
+      console.warn('[DeployRepository] roteamento governado de falha de deploy best-effort falhou', {
+        point,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return false
+    }
+  }
+
+  /**
+   * D4a: dedupe usado pela primitiva `deploy_block_task` — bloqueio ativo
+   * equivalente já gravado pelo caminho atômico do `completeBatch` não pode
+   * gerar segunda linha em `bloqueios` (o INSERT legado não tem NOT EXISTS).
+   */
+  async hasActiveBloqueio(databaseTaskId: number, blockReason: string): Promise<boolean> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { found: number }>>(
+      `SELECT COUNT(*) AS found FROM bloqueios
+        WHERE tarefa_id=? AND block_reason=? AND resolved_at IS NULL`,
+      [databaseTaskId, blockReason],
+    )
+    return Number(rows[0]?.found ?? 0) > 0
   }
 
   /**
@@ -785,7 +841,27 @@ export class DeployRepository {
       command: string
     },
     source: QueueMessage,
+    options: { governedRouted?: boolean } = {},
   ): Promise<void> {
+    // D4a (E65, seed 0130): a política de bloqueio do lote por conflito de merge
+    // passa a ser decisão de tabela quando a flag `deploy_member_conflict` estiver
+    // ligada. A primitiva `deploy_block_batch` reentra neste método com
+    // `governedRouted=true` para gravar sem loop; fora disso o caminho legado é
+    // exatamente o de antes (paridade com flag desligada).
+    if (!options.governedRouted) {
+      const governed = await this.routeDeployFailure(
+        'deploy_member_conflict',
+        'deploy_member_conflict',
+        `Lote ${batchId} rejeitado na composicao por conflito de merge em ${conflictData.conflictFiles.length} arquivo(s)`,
+        {
+          taskId: source.taskId,
+          executionId: source.executionId,
+          generation: Number(source.attempt ?? 1) || 1,
+          metadata: { batchId, conflictData, source, code: 'deploy_member_conflict' },
+        },
+      )
+      if (governed) return
+    }
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
@@ -1192,9 +1268,29 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     excerpt: string
     evidence: Array<{ databaseTaskId: number; evidencePath: string; memberFile: string }>
     source: QueueMessage
+    /** D4a: primitiva `deploy_isolate_gate_members` reentra pelo caminho de escrita. */
+    governedRouted?: boolean
   }): Promise<{ isolated: number; recomposed: number }> {
     const { batchId, culprits, reason, excerpt, evidence, source } = params
     if (culprits.length === 0) return { isolated: 0, recomposed: 0 }
+    // D4a (E66, seed 0130): isolamento de membros por falha de gate como política
+    // de catálogo. Com a flag ligada e a ação terminal executada, a primitiva já
+    // gravou (reentrando com governedRouted); pular a escrita direta evita
+    // duplicar bloqueios/re-composição. Flag desligada = fluxo de hoje.
+    if (!params.governedRouted) {
+      const governed = await this.routeDeployFailure(
+        'deploy_gate_isolation',
+        'deploy_gate_isolation',
+        `Lote ${batchId}: ${culprits.length} membro(s) isolado(s) por falha no gate pre-deploy`,
+        {
+          taskId: source.taskId,
+          executionId: source.executionId,
+          generation: Number(source.attempt ?? 1) || 1,
+          metadata: { batchId, isolationParams: params, code: 'deploy_gate_isolation' },
+        },
+      )
+      if (governed) return { isolated: culprits.length, recomposed: 0 }
+    }
     const culpritIds = culprits.map(member => member.databaseTaskId)
     const connection = await this.pool.getConnection()
     try {
@@ -1659,6 +1755,17 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       const run = runs[0]
       if (!run) {
         await connection.commit()
+        // D4a (E49, padrão exact/code da 0075; seed 0130 só liga a flag): o gate
+        // ausente para o commit de integração é violação de invariante pré-deploy.
+        // A emissão é pós-commit e TRILHA PURA — blockTask abaixo continua sendo a
+        // consequência executada (mesma semântica do legado; com a flag do ponto
+        // ligada, as reações de catálogo se somam como política observável).
+        await this.routeDeployFailure(
+          'deploy_invariant_failure',
+          'deploy_invariant_failure',
+          `Gate pre_deploy ausente para o commit de integracao da tarefa ${taskId}`,
+          { taskId, executionId: source.executionId, generation: Number(source.attempt ?? 1) || 1, metadata: { testRunId, point: 'deploy_invariant_failure' } },
+        )
         await this.blockTask(taskId, 'pre_deploy_gate_failed', 'Gate pre_deploy falhou', source)
         return { accepted: false, reason: 'pre_deploy_gate_failed' }
       }
@@ -2260,6 +2367,35 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
           WHERE id=1 AND locked_by=?`, [batchId],
       )
       await connection.commit()
+      // D4a (E67, seed 0130): lote avulso com falha definitiva — o bloqueio por
+      // tarefa é atômico à transação acima (adiá-lo para a primitiva quebraria a
+      // atomicidade batch/requests/outbox). O catálogo entra pós-commit como
+      // trilha + política ajustável: a primitiva `deploy_block_task` dedupa por
+      // `hasActiveBloqueio`, então a reação occ-1 não duplica o que a transação
+      // já gravou; recorrências (occ 2 → chat_notify) passam a viver na tabela.
+      // Flag desligada/handler ausente = nenhuma emissão (paridade com o legado).
+      if (!success && !blockFailure && requests.length > 0) {
+        await this.routeDeployFailure(
+          'deploy_batch_blocked',
+          'deploy_batch_blocked',
+          `Lote ${batchId} encerrou com falha definitiva — ${requests.length} tarefa(s) do bloco retida(s) no caminho legado`,
+          {
+            taskId: source.taskId,
+            executionId: source.executionId,
+            generation: Number(source.attempt ?? 1) || 1,
+            metadata: {
+              batchId,
+              code: 'deploy_batch_blocked',
+              blockReason: 'deploy_failed',
+              blockDetail: String(reason ?? 'Falha no deploy').slice(0, 500),
+              blockedTasks: requests.map(row => ({
+                taskId: String(row.external_id ?? row.task_id),
+                databaseTaskId: Number(row.task_id),
+              })),
+            },
+          },
+        )
+      }
       // task-p2-1272/2120: finalize (sucesso OU falha) é o fim da janela
       // crítica — libera integração + swap do batch (chokepoint único por
       // holder, idempotente) pós-commit, melhor esforço: falha de lease não

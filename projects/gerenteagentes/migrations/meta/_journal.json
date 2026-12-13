@@ -918,6 +918,13 @@
       "when": 1797302400000,
       "tag": "0129_motor_catalogo_higiene_eventos_mortos",
       "breakpoints": true
+    },
+    {
+      "idx": 131,
+      "version": "5",
+      "when": 1797388800000,
+      "tag": "0130_motor_catalogo_terminal_e_deploy",
+      "breakpoints": true
     }
   ]
 }
