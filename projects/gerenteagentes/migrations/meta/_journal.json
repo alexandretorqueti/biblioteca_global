@@ -925,6 +925,13 @@
       "when": 1797388800000,
       "tag": "0130_motor_catalogo_terminal_e_deploy",
       "breakpoints": true
+    },
+    {
+      "idx": 132,
+      "version": "5",
+      "when": 1797475200000,
+      "tag": "0131_motor_catalogo_provider_budget",
+      "breakpoints": true
     }
   ]
 }

@@ -27,6 +27,7 @@ import { EventClassifier } from './classifier/EventClassifier.js'
 import { ActionExecutor } from './executor/ActionExecutor.js'
 import { registerAllPrimitives } from './primitives/index.js'
 import { registerDeployPrimitives, type DeployPrimitiveRepository } from './primitives/deploy.js'
+import { registerProviderBudgetPrimitives, type DevBudgetPrimitiveRepository } from './primitives/providerBudget.js'
 import { Scheduler } from './scheduler/Scheduler.js'
 import { MonitorBridge } from './monitor-bridge/MonitorBridge.js'
 import { GovernedFailureHandler } from './governance/GovernedFailureHandler.js'
@@ -252,6 +253,15 @@ async function start() {
   // (trilha, nunca exceção) se o catálogo chamar fora de um runtime com fila.
   let deployRepositoryForPrimitives: DeployPrimitiveRepository | null = null
   registerDeployPrimitives(executor, { getRepository: () => deployRepositoryForPrimitives })
+  // D1/D2 (subtarefa 2151): primitivas de capacidade/orçamento. A de provider é
+  // autocontida (reentra no writer canônico com a conexão do claim, levada no
+  // metadata); a de orçamento precisa do repositório DEV, que só nasce junto da
+  // fila — holder late-bound como em 2150.
+  let developmentRepositoryForBudgetPrimitives: DevBudgetPrimitiveRepository | null = null
+  registerProviderBudgetPrimitives(executor, {
+    pool,
+    getRepository: () => developmentRepositoryForBudgetPrimitives,
+  })
   const catalogAdmin = new CatalogAdminService(db, catalogLoader, executor, bus)
   const primitiveDivergences = await executor.validateCatalogPrimitives()
   if (primitiveDivergences.length > 0) {
@@ -319,7 +329,7 @@ async function start() {
       alertWindowMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_ALERT_WINDOW_MINUTES, 60),
       redispatchBackoffMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_REDISPATCH_BACKOFF_MINUTES, 30),
       redispatchMaxAttempts: positiveInt(process.env.MOTOR_SETUP_GATE_REDISPATCH_MAX_ATTEMPTS, 3),
-    })
+    }, governedFailureHandler)
     // Guardrail anti-releitura/anti-loop (task-p2-1151): monitora tool calls do
     // run DEV via SSE do Console (fonte primária) + polling de histórico como
     // rede de proteção; no 6º read do mesmo path ou 5 chamadas idênticas
@@ -571,7 +581,8 @@ async function start() {
         }))
       },
     })
-    const developmentRepository = new MySqlDevelopmentExecutionRepository(pool, realtime)
+    const developmentRepository = new MySqlDevelopmentExecutionRepository(pool, realtime, governedFailureHandler)
+    developmentRepositoryForBudgetPrimitives = developmentRepository
     const testGateService = new TestGateService(pool)
     const testGate = new TestGateOrchestrator(pool, gateQueue)
     deployConsumer = new DeployConsumer(
@@ -795,6 +806,9 @@ async function start() {
         loopRepeatThreshold: Number(process.env.MOTOR_DEVELOPMENT_LOOP_REPEAT_THRESHOLD || 5),
         maxNoProgressTouches: Number(process.env.MOTOR_DEVELOPMENT_RECOVERY_MAX_NO_PROGRESS_TOUCHES || 30),
         noProgressAlertThreshold: Number(process.env.MOTOR_DEVELOPMENT_RECOVERY_NO_PROGRESS_ALERT_THRESHOLD || 5),
+        // D2 (subtarefa 2151): esgotamento de orçamento roteado pelo catálogo (E69);
+        // flag desligada = reconciler bloqueia direto como hoje.
+        governedFailureHandler,
       },
     )
     subtaskVerificationConsumer = new SubtaskVerificationConsumer(

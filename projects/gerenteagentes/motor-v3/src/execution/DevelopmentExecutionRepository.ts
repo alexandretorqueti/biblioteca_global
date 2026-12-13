@@ -10,6 +10,7 @@ import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/Der
 import { providerFromModel, selectProviderChainPair, type ProviderChainPair } from './ProviderCapacity.js'
 import type { EscalationCapacityDecision } from '../worker-launcher/WorkerLauncher.js'
 import { recordProviderConfigUnresolvedBlock } from './ProviderConfigBlock.js'
+import type { GovernedFailureBridgeLike } from '../queue/GovernedTerminalFailureBridge.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
 import { REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON } from '../shared/reviewAttemptsBudget.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
@@ -202,7 +203,13 @@ export interface DevelopmentModelAvailability {
  */
 export class MySqlDevelopmentExecutionRepository {
   private readonly realtime: RealtimeMutationBoundary
-  constructor(private readonly pool: Pool, realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher) {
+  constructor(
+    private readonly pool: Pool,
+    realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher,
+    // D1 (subtarefa 2151): ponte do catálogo governado para provider_config_unresolved
+    // (E68). Opcional — ausente/desligada mantém o caminho legado exato.
+    private readonly governedFailure?: GovernedFailureBridgeLike,
+  ) {
     // O segundo argumento legado é aceito para não alterar os consumidores;
     // a escrita canônica usa exclusivamente o outbox transacional.
     this.realtime = realtime instanceof RealtimeMutationBoundary ? realtime : new RealtimeMutationBoundary(pool)
@@ -468,6 +475,8 @@ export class MySqlDevelopmentExecutionRepository {
           models: chainSelection.models,
           correlationId: source.correlationId ?? source.messageId,
           causationId: source.messageId,
+          pool: this.pool,
+          governedFailure: this.governedFailure,
         })
         await connection.commit()
         return null
@@ -793,6 +802,8 @@ export class MySqlDevelopmentExecutionRepository {
           models: selection.models,
           correlationId: input.source.correlationId ?? input.source.messageId,
           causationId: input.source.messageId,
+          pool: this.pool,
+          governedFailure: this.governedFailure,
         })
         await connection.query(
           `UPDATE subtarefas SET status = 'pending', provider = NULL, updated_at = NOW()
@@ -2318,6 +2329,8 @@ export class MySqlDevelopmentExecutionRepository {
         models: selection.models,
         correlationId: source.correlationId ?? source.messageId,
         causationId: source.messageId,
+        pool: this.pool,
+        governedFailure: this.governedFailure,
       })
       return 'held'
     }

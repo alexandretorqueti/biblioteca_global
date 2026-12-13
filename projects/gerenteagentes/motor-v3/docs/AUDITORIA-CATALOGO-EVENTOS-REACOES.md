@@ -209,3 +209,35 @@ const terminalFailureRouter = new TerminalFailureRouter({
 ### Aplicação em produção
 
 - Migration 0130 entra pelo pipeline padrão (drizzle via journal) no próximo deploy; flags permanecem `'0'` — rollout ponto a ponto é decisão operacional posterior (ligar via `motor_configuracoes`, sem redeploy), começando pelos pontos de observação e só depois D3/D4a.
+
+## 9. Registro de execução — D1 + D2 (subtarefa 2151, 13/12/2026)
+
+> Escopo desta subtarefa na ordem da §5 (após D8=§7 e D3/D5/D4a=§8): **D1 e D2** — os dois bloqueios de gate/orçamento que ainda gravavam consequência sem evento no catálogo. D6/D7 permanecem candidatas.
+
+### Migration `0131_motor_catalogo_provider_budget` (journal idx 132)
+
+- Seed **aditiva e idempotente** no formato 0117/0130 (só `INSERT…SELECT WHERE NOT EXISTS` / `INSERT IGNORE`, zero DDL, rollback `DELETE` documentado no cabeçalho).
+- **Eventos novos**: `E68_PROVIDER_CONFIG_UNRESOLVED` (infra/projeto, p16) e `E69_DEVELOPMENT_BUDGET_EXHAUSTED` (infra/subtarefa, p17), ambos com padrão `exact/code` dos códigos canônicos `PROVIDER_CONFIG_UNRESOLVED` / `DEVELOPMENT_BUDGET_EXHAUSTED`. **Por que 16/17**: faixas livres no banco real (verificado por SELECT sobre `motor_events.priority`) e ANTES de qualquer pattern `contains` concorrente (E02 p20 'model_unavailable', E58 p24 '_journal.json', E59 p25 'deploy_failed', E60 p61 '503') — roteamento determinístico; E01 (p10, contains em inglês) nunca casa com as mensagens emitidas (PT-BR determinística, sem evidência crua no texto que o classifier lê).
+- **Primitivas nomeadas** (domain `db`): `provider_config_block` e `dev_budget_block` — wrappers finos que **reentram nos escritores canônicos existentes** (nenhuma SQL reescrita): `recordProviderConfigUnresolvedBlock` e `MySqlDevelopmentExecutionRepository.blockIncompleteDevelopmentSession`.
+- **Ações**: `A_PROVIDER_CONFIG_BLOCK` [provider_config_block, log], `A_DEV_BUDGET_BLOCK` [dev_budget_block, log] e `A_DEV_BUDGET_BLOCK_ALERT` [dev_budget_block, chat_notify, log] — todas `is_terminal=1` e **`on_partial_failure='mark_dirty'`**. Diferente de 2150 de propósito: com `'continue'`, uma primitiva que falha ainda devolveria `action.success=true` e o chamador dispensaria o fallback legado = perda silenciosa do bloqueio. Com `mark_dirty`, falha → aborta com `success:false` → legado roda (paridade); e os dois escritores são idempotentes (NOT EXISTS por block_reason ativo / guard `status='running'`), então reexecução nunca duplica.
+- **Reações**: E68: 1→`A_PROVIDER_CONFIG_BLOCK`, 2→`chat_notify` (não-terminal → o writer legado roda e deduplica; alerta humano vira política de tabela). E69: 1→`A_DEV_BUDGET_BLOCK`, 2→`A_DEV_BUDGET_BLOCK_ALERT` — deliberadamente NÃO espelha 2150 aqui: se a 2ª exaustão (após resolução manual) fosse só chat_notify, o bloqueio dependeria do acaso; bloquear sempre + alertar em recorrência é a semântica atual do reconciler. occurrences escopam por (event, task, subtask, generation=1).
+- **Flags** (`INSERT IGNORE`, default `'0'`): `governed_failure_provider_config_unresolved`, `governed_failure_development_budget_exhausted`.
+
+### Código
+
+- **D1** — `src/execution/ProviderConfigBlock.ts`: params ganham `pool?` + `governedFailure?` (interface `GovernedFailureBridgeLike`). Roteamento ANTES do INSERT; skip do legado só com `governed && action.success && isTerminal` (idioma de `GovernedTerminalFailureBridge`). O metadata carrega a **conexão da transação do claim** → a primitiva grava bloqueio+outbox+alerta no MESMO commit da fase (atomicidade preservada; sem pool, abre conexão própria com TX). Os **4 call sites** passam `pool` + ponte: `MySqlTaskCoordinatorRepository` (claim de análise — construtor ganhou o 4º parâmetro opcional) e `DevelopmentExecutionRepository` 464/789/2314 (reserva DEV; construtor ganhou o 3º parâmetro opcional) — regra da classe "gate numa porta, uso na outra": um único choke point cobre todos os caminhos que produzem o bloqueio.
+- **D2** — `src/execution/DevelopmentSessionRecoveryReconciler.ts`: config ganhou `governedFailureHandler?`; o ramo de esgotamento do orçamento em `requestBudgetResume` chama `routeDevelopmentBudgetExhausted` (função exportada — testável sem instanciar o reconciler) e só pula `blockIncompleteDevelopmentSession` em terminal-success. `close(row,'failed','development_budget_exhausted')` e o `record()` permanecem **inalterados** (são trilha/estado, não consequência de bloqueio). O `block_reason` gravado continua `development_completion_protocol_exhausted` — compartilhado com o esgotamento de protocolo para não quebrar o roteio de retomada do `TaskUnblockedConsumer` (`SUBTASK_TERMINAL_BLOCK_REASONS`); segregar esse motivo fica como residual candidato (2153).
+- **Primitivas** — `src/primitives/providerBudget.ts` (`createProviderBudgetPrimitives`/`registerProviderBudgetPrimitives`): reentrância SEM `governedFailure` nos params (nunca reemite o evento, mesmo princípio do guard `governedRouted` de 2150); `dev_budget_block` recebe o repositório DEV **late-bound** (holder em start.ts, registrado junto das primitivas de deploy).
+- **Fiação** — `src/start.ts`: `registerProviderBudgetPrimitives(executor, { pool, getRepository })` na etapa 4; ponte injetada em `MySqlTaskCoordinatorRepository` (@317), `MySqlDevelopmentExecutionRepository` (@574) e no config do reconciler (@785). `governedFailureHandler` concreto é aceita pelas interfaces dos construtores (método bivariante).
+- **Pontos** — `src/governance/RolloutPolicy.ts`: `provider_config_unresolved` e `development_budget_exhausted` entram em `GOVERNED_FAILURE_POINTS` (chaves de flag canônicas).
+
+### Paridade e riscos aceitos
+
+- Flag desligada/ponte ausente: **zero** diferença observável — nenhuma emissão, mesmas queries, mesma ordem (asserts no teste cobrem os 3 resultados não-terminais: governed:false, success:false, throw).
+- Flag ligada sem padrão que case (classification undefined): handler registra proposta, ação não executa, legado decide.
+- Evidência crua do provider/última mensagem do modelo nunca vai ao `error.message` roteado (só `metadata`/`blockMessage`) — evita colisão de `contains` por substring fortuita.
+- Resíduos documentados: (1) `block_reason` D2 compartilhado com protocolo (segregar exige migrar o roteio de retomada no `TaskUnblockedConsumer` — 2153); (2) `chat_notify` da ocorrência 2 de E68 depende do `pool` no contexto (levado pelo ponto de emissão; sem ele a primitiva falha → mark_dirty → legado, nunca perda).
+
+### Testes
+
+- `motor-v3/test/catalogo-provider-budget-2151.test.ts` (23 casos): seed estático (códigos canônicos, idempotência por construção, mark_dirty sem `continue`, flags '0', journal idx 132 único); D1 com ponte fake nos 5 resultados possíveis (sem ponte, terminal-skip com zero queries, governed:false, success:false, não-terminal dedup, throw) + primitiva (reentrância atômica, pool próprio com begin/commit/release, metadata incompleto); D2 (argumentos do wrapper, sem repositório, skip só em terminal, mensagem determinística sem evidência); fiação do start.ts e chaves de flag.

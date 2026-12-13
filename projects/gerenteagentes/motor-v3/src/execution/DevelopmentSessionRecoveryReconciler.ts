@@ -8,6 +8,7 @@ import {
   type FailureSignature,
 } from '../shared/failureSignature.js'
 import { createQueueMessage, type QueueMessage } from '../queue/QueueMessage.js'
+import type { GovernedFailureBridgeLike } from '../queue/GovernedTerminalFailureBridge.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { MySqlDevelopmentExecutionRepository } from './DevelopmentExecutionRepository.js'
 import type { SubtaskExecutionConsumer } from './SubtaskExecutionConsumer.js'
@@ -49,6 +50,75 @@ export interface DevelopmentSessionRecoveryConfig {
   maxNoProgressTouches?: number
   noProgressAlertThreshold?: number
   taskEvents?: TaskEventSink
+  /**
+   * D2 (subtarefa 2151): ponte do catálogo governado para o esgotamento de
+   * orçamento por parede (E69). Opcional — ausente/desligada mantém o caminho
+   * legado exato (blockIncompleteDevelopmentSession direto).
+   */
+  governedFailureHandler?: GovernedFailureBridgeLike
+}
+
+/**
+ * D2 (AUDITORIA-CATALOGO-EVENTOS-REACOES §3, subtarefa 2151): emite
+ * `development_budget_exhausted` (E69, seed 0131) e devolve true quando o
+ * catálogo assumiu o bloqueio (`governed && action.success && isTerminal` —
+ * idioma de GovernedTerminalFailureBridge/TaskCoordinator). A primitiva
+ * `dev_budget_block` reentra no método existente do repositório (idempotente por
+ * status 'running'), então recorrência da reação — ou falha dela, que com
+ * `mark_dirty` devolve success:false e religa o legado — nunca duplica nem perde
+ * o bloqueio. Erro no roteamento é sempre trilha: o legado decide.
+ */
+export interface BudgetExhaustedRoutingInput {
+  handler: GovernedFailureBridgeLike
+  pool: Pool
+  row: Pick<RecoveryRow, 'tarefa_id' | 'subtarefa_id' | 'execution_id' | 'budget_resume_count' | 'completion_nudge_count'>
+  taskId: string
+  message: string
+  signature: FailureSignature
+  budgetResumeLimit: number
+}
+
+export async function routeDevelopmentBudgetExhausted(input: BudgetExhaustedRoutingInput): Promise<boolean> {
+  const { handler, row, taskId, message, signature, budgetResumeLimit } = input
+  try {
+    const subtaskId = Number(row.subtarefa_id)
+    const result = await handler.handleFailure(
+      'development_budget_exhausted',
+      {
+        taskId,
+        subtaskId: Number.isInteger(subtaskId) ? subtaskId : null,
+        executionId: String(row.execution_id),
+        generation: 1,
+        pool: input.pool,
+        metadata: {
+          databaseTaskId: Number(row.tarefa_id),
+          taskId,
+          subtaskId,
+          executionId: String(row.execution_id),
+          blockMessage: message,
+          signature,
+          marker: `dev-budget-exhausted-${subtaskId}`,
+          mensagem: message,
+        },
+      },
+      {
+        code: 'DEVELOPMENT_BUDGET_EXHAUSTED',
+        // Texto determinístico SEM evidência crua: é o que o classifier casa;
+        // a evidência completa vive só em metadata (bloqueio/chat).
+        message: `Sessão DEV esgotou ${budgetResumeLimit} retomada(s) por parede de orçamento (assinatura ${signature}); subtarefa ${subtaskId}; intervenção necessária.`,
+        actionResult: JSON.stringify({
+          signature,
+          budgetResumes: Number(row.budget_resume_count ?? 0),
+          protocolNudges: Number(row.completion_nudge_count ?? 0),
+        }),
+      },
+    )
+    return Boolean(
+      result?.governed && result?.action?.success && result?.classification?.action?.isTerminal,
+    )
+  } catch {
+    return false
+  }
 }
 
 /** Reconcilia sessões DEV persistidas que perderam o worker durante restart. */
@@ -396,7 +466,17 @@ export class DevelopmentSessionRecoveryReconciler {
   ): Promise<void> {
     if (Number(row.budget_resume_count ?? 0) >= this.budgetResumeLimit) {
       const message = `Sessão DEV esgotou ${this.budgetResumeLimit} retomada(s) por parede de orçamento (${failureSignatureLabel(signature)}); última evidência: ${String(evidence ?? 'sem mensagem').replace(/\s+/g, ' ').slice(0, 240)}; intervenção necessária.`
-      await this.repository.blockIncompleteDevelopmentSession(taskId, Number(row.subtarefa_id), String(row.execution_id), message)
+      // D2 (AUDITORIA-CATALOGO §3, subtarefa 2151): a consequência vira política
+      // de tabela (E69_DEVELOPMENT_BUDGET_EXHAUSTED, seed 0131) quando roteada.
+      // O skip só ocorre com `governed && action.success && isTerminal`; qualquer
+      // outro resultado mantém o bloqueio legado abaixo, byte a byte. O
+      // block_reason gravado permanece `development_completion_protocol_exhausted`
+      // (compartilhado com o esgotamento de protocolo) para não quebrar o roteio
+      // de retomada do TaskUnblockedConsumer (SUBTASK_TERMINAL_BLOCK_REASONS).
+      const routed = await this.routeBudgetExhausted(row, taskId, message, signature)
+      if (!routed) {
+        await this.repository.blockIncompleteDevelopmentSession(taskId, Number(row.subtarefa_id), String(row.execution_id), message)
+      }
       await this.close(row, 'failed', 'development_budget_exhausted')
       await this.record(taskId, 'development_budget_exhausted', {
         sessionId: row.session_id, subtaskId: row.subtarefa_id, signature,
@@ -444,6 +524,30 @@ export class DevelopmentSessionRecoveryReconciler {
       )
       throw error
     }
+  }
+
+  /**
+   * D2 (subtarefa 2151): emite `development_budget_exhausted` (E69) e devolve
+   * true quando o catálogo assumiu o bloqueio (`governed && action.success &&
+   * isTerminal`). Ver `routeDevelopmentBudgetExhausted`.
+   */
+  private async routeBudgetExhausted(
+    row: RecoveryRow,
+    taskId: string,
+    message: string,
+    signature: FailureSignature,
+  ): Promise<boolean> {
+    const handler = this.config.governedFailureHandler
+    if (!handler) return false
+    return routeDevelopmentBudgetExhausted({
+      handler,
+      pool: this.pool,
+      row,
+      taskId,
+      message,
+      signature,
+      budgetResumeLimit: this.budgetResumeLimit,
+    })
   }
 
   private async handleLoop(row: RecoveryRow, taskId: string, session: AnalystSession, fingerprint: string | undefined, repetitions: number): Promise<void> {

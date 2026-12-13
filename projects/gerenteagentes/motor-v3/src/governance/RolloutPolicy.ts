@@ -31,6 +31,11 @@ export const GOVERNED_FAILURE_POINTS = [
   'deploy_invariant_failure',
   'deploy_remote_failure',
   'deploy_lock_busy',
+  // AUDITORIA-CATALOGO §9 (task-p2-1279/2151): D1/D2 — bloqueios de gate de
+  // capacidade (E68) e parede de orçamento DEV (E69) roteados por catálogo com
+  // os escritores canônicos como fallback.
+  'provider_config_unresolved',
+  'development_budget_exhausted',
 ] as const
 
 export type GovernedFailurePoint = typeof GOVERNED_FAILURE_POINTS[number]

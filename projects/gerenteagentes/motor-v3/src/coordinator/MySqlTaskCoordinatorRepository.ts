@@ -14,6 +14,7 @@ import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.j
 import type { RealtimeMutationPublisher } from '../realtime/RealtimeMutationPublisher.js'
 import { selectProviderChainPair, type ProviderChainPair } from '../execution/ProviderCapacity.js'
 import { recordProviderConfigUnresolvedBlock } from '../execution/ProviderConfigBlock.js'
+import type { GovernedFailureBridgeLike } from '../queue/GovernedTerminalFailureBridge.js'
 import { validateSetupCompletion, resolveSetupProjectDir as resolveSetupProjectDirShared, type SetupGateResult } from '../setup/ProjectSetupGate.js'
 import { parseJsonObjectCandidates, hasValidSmokeTest } from '../setup/SetupCompletionConsumer.js'
 import {
@@ -102,7 +103,14 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
 
   private readonly realtime: RealtimeMutationBoundary
   private readonly setupGateRecoveryConfig: SetupGateRecoveryConfig
-  constructor(private readonly pool: Pool, realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher, setupGateRecovery?: SetupGateRecoveryConfig) {
+  constructor(
+    private readonly pool: Pool,
+    realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher,
+    setupGateRecovery?: SetupGateRecoveryConfig,
+    // D1 (subtarefa 2151): ponte do catálogo governado para provider_config_unresolved
+    // (E68). Opcional — ausente/desligada mantém o caminho legado exato.
+    private readonly governedFailure?: GovernedFailureBridgeLike,
+  ) {
     this.realtime = realtime instanceof RealtimeMutationBoundary ? realtime : new RealtimeMutationBoundary(pool)
     this.statusResolver = new DerivedTaskStatusResolver(pool)
     this.setupGateRecoveryConfig = setupGateRecovery ?? {}
@@ -354,6 +362,8 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
             taskId,
             phase: 'analysis',
             models: chainSelection.models,
+            pool: this.pool,
+            governedFailure: this.governedFailure,
           })
           await connection.commit()
           return 'capacity_waiting'
