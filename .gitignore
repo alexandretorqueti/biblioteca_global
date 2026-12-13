@@ -31,6 +31,13 @@ biblioteca_old/**/node_modules/
 # o git add -A do persistBaselineCorrection já o commitou por engano: 67337a7c)
 .motor-v3-npm-install.lock/
 
+# Worktrees efêmeros de integração/deploy dentro do diretório-base (task-p2-1278/2156):
+# `git worktree add` cria repositório aninhado; o `git add -A` da lane urgente e de
+# gates futuros o capturar como gitlink (contamina a base). Nunca versionar.
+.motor-v3-integrate-*/
+.motor-v3-held-int-*/
+.motor-v3-deploy-*/
+
 # Dados de runtime na raiz (fontes dos bind-mounts dos containers: anexos,
 # documentos de pedidos/vendas, storage local). Nunca versionar — o gate da
 # lane urgente faz `git add -A` na base e commitaria documentos privados

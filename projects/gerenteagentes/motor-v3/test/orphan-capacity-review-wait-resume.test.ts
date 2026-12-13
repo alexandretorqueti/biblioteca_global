@@ -191,8 +191,10 @@ describe('waiter de revisão é reavaliado contra o domínio que conta leases re
     expect(alertUpdate).toBeDefined()
     // WHERE estendido cobre o motivo da revisão SEM perder os motivos
     // existentes (padrão maybeAlertProlongedLimitWait). 'deploy_swap' entrou na
-    // lista com o gate de janela de swap (task-p2-1272/2121).
-    expect(alertUpdate!.sql).toContain("IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap')")
+    // lista com o gate de janela de swap (task-p2-1272/2121); 'urgent_in_flight'
+    // com o gate de urgente em voo (task-p2-1278/2155) — espera longa por
+    // urgência também merece alerta durável único.
+    expect(alertUpdate!.sql).toContain("IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap', 'urgent_in_flight')")
     expect(alertUpdate!.params).toContain(500)
     alertFired = true
 

@@ -538,12 +538,71 @@ export class DeployRepository {
    * base nova). Os gates de monitor permanecem, documentados em
    * `pipelineDrainBlockers`. Flag desligada = predicado legado idêntico.
    */
-  async deployClearance(): Promise<{ clear: boolean; blockers: string[] }> {
+  async deployClearance(options?: { urgentPending?: boolean }): Promise<{ clear: boolean; blockers: string[] }> {
+    // Caminho rápido da urgência (task-p2-1278/2157, item 4 — decisão do
+    // Alexandre 2026-12-12): havendo deploy_request pendente de tarefa urgente,
+    // o lote disparado por ela NÃO espera o dreno legado (isMotorIdle,
+    // fila_execucao, dev_pendente), nem os gates de monitor (correção em voo /
+    // missão ativa), nem depende do threshold de 45min do dreno legado
+    // (DeployDrainPolicy) — esse threshold só existia para viabilizar a
+    // drenagem que libera o clearance. Evidência de produção: tarefa 1277,
+    // verified 10:08:41Z → deploy 11:48:59Z (~100min parado no portão).
+    // NÃO são dispensados aqui (vivem fora deste método, por design): a
+    // exclusão mútua (busy-check de `claimBatch`, motor_deploy_lock e janela
+    // de batch no startPreparedBatch) e o gate pre_deploy (build+tsc).
+    // `urgentPending` é fato resolvido pelo chamador (claimBatch) — quem conta
+    // e quem usa compartilham a mesma decisão (padrão 2026-12-07).
+    if (options?.urgentPending) return { clear: true, blockers: [] }
     const blockers: string[] = []
     const queueMode = await this.isIntegrationQueueEnabled()
     if (!queueMode && !await this.isMotorIdle()) blockers.push('execucoes_ativas')
     blockers.push(...await this.pipelineDrainBlockers(queueMode))
     return { clear: blockers.length === 0, blockers }
+  }
+
+  /**
+   * Existe deploy_request 'pending' de tarefa URGENTE no escopo repo/branch
+   * (task-p2-1278/2157)? Aplica os mesmos filtros de bloqueio de
+   * `insertPendingDispatches` (tarefa e funcionalidade): bloqueio aberto não
+   * dispara o bypass — só conta urgente efetivamente despachável, senão o
+   * clearance liberaria um lote sem a urgente que o motivou. Falha de leitura
+   * = false = predicado legado byte a byte (fail-safe por construção).
+   */
+  async urgentPendingDeployRequest(repoPath: string, baseBranch: string): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { urgent_pending: number | string }>>(
+        `SELECT EXISTS(
+           SELECT 1 FROM deploy_requests dr
+             INNER JOIN tarefas t ON t.id = dr.tarefa_id
+            WHERE dr.repo_path=? AND dr.base_branch=? AND dr.status='pending' AND t.urgente=1
+              AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id=dr.tarefa_id AND b.resolved_at IS NULL)
+              AND NOT EXISTS (
+                SELECT 1 FROM bloqueios fb
+                 WHERE fb.funcionalidade_id=COALESCE(dr.funcionalidade_id,t.funcionalidade_id)
+                   AND fb.tarefa_id IS NULL AND fb.resolved_at IS NULL
+              )
+         ) AS urgent_pending`, [repoPath, baseBranch])
+      return Number(rows[0]?.urgent_pending ?? 0) === 1
+    } catch { return false }
+  }
+
+  /**
+   * O lote (requests já claimados com `batch_id`) contém ao menos um request
+   * de tarefa urgente (task-p2-1278/2157)? Consumido pela re-checagem sob lock
+   * no DeployConsumer: lote urgente não é adiado pelos portões de drenagem.
+   * Método ausente (repositórios/mocks legados) ou falha de leitura = false =
+   * comportamento legado (fail-safe).
+   */
+  async batchHasUrgentMember(batchId: string): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { urgent_batch: number | string }>>(
+        `SELECT EXISTS(
+           SELECT 1 FROM deploy_requests dr
+             INNER JOIN tarefas t ON t.id = dr.tarefa_id
+            WHERE dr.batch_id=? AND t.urgente=1
+         ) AS urgent_batch`, [batchId])
+      return Number(rows[0]?.urgent_batch ?? 0) === 1
+    } catch { return false }
   }
 
   /** motor.deploy.require_pipeline_drained — default true (ausência ou erro de leitura = ativo). */
@@ -1865,7 +1924,12 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     // Skip aqui é benigno: os pedidos seguem 'pending' e os ciclos
     // enqueuePendingDispatches (boot, TASK_EXECUTION_COMPLETED, reconciliador)
     // re-disparam depois.
-    const clearance = await this.deployClearance()
+    // Fast-path da urgência (task-p2-1278/2157, item 4): a urgente pendente
+    // libera o clearance; a exclusão mútua continua garantida ABAIXO — o
+    // busy-check do repo e, no consumer, motor_deploy_lock + janela de batch
+    // não são dispensados.
+    const urgentPending = await this.urgentPendingDeployRequest(repoPath, baseBranch)
+    const clearance = await this.deployClearance({ urgentPending })
     if (!clearance.clear) {
       console.warn(`[DeployRepository] Dispatch adiado — pipeline não drenado: ${clearance.blockers.join(', ')}`)
       return null
@@ -1885,9 +1949,9 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       const seed = seedRows[0]
       if (!seed) { await connection.rollback(); return null }
       if (!seed.build_command || !seed.test_command) throw new Error('Pedido de deploy sem comandos de gate')
-      const [requests] = await connection.query<Array<RowDataPacket & { id: number; task_id: number; external_id: string | null; requested_commit: string; project_id: number; build_command: string | null; test_command: string | null; funcionalidade_id: number | string | null }>>(
+      const [requests] = await connection.query<Array<RowDataPacket & { id: number; task_id: number; external_id: string | null; requested_commit: string; project_id: number; build_command: string | null; test_command: string | null; funcionalidade_id: number | string | null; urgente: number | string | null }>>(
         `SELECT dr.id,dr.tarefa_id AS task_id,t.external_id,dr.requested_commit,t.projeto_id AS project_id,pmc.build_command,pmc.unit_test_command AS test_command,
-                COALESCE(dr.funcionalidade_id,t.funcionalidade_id) AS funcionalidade_id
+                COALESCE(dr.funcionalidade_id,t.funcionalidade_id) AS funcionalidade_id,t.urgente
           FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
           LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id=t.projeto_id
           WHERE dr.repo_path=? AND dr.base_branch=? AND dr.status='pending'
@@ -1909,9 +1973,17 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       // TASK_EXECUTION_COMPLETED, reconciliador de 5 min) os re-dispara no ciclo
       // seguinte. Guarda desativada (flag off / nenhum vinculado) = fluxo
       // oportunista atual byte a byte, sem vínculo no lote.
+      // Lote disparado por urgente (task-p2-1278/2157, item 2): agrupa a
+      // urgente MAIS todos os demais pedidos pendentes compatíveis — a
+      // dedicação GF11 (1 funcionalidade = 1 batch) não pode excluir a urgente
+      // (avulsa em lote de funcionalidade, nem vinculada entre avulsas). O
+      // batch misto sai sem vínculo (compose/promote oportunista); a
+      // integridade de bloco continua protegida pela guarda GF10
+      // (`applyBlockClaimGuard`), que NÃO é dispensada aqui.
+      const urgentBatch = urgentPending && requests.some(row => Number(row.urgente ?? 0) === 1)
       let effective = guarded.kept
       let batchFuncionalidadeId: number | null = null
-      if (guarded.blockAware) {
+      if (guarded.blockAware && !urgentBatch) {
         const oldestLinked = effective.find(row => row.funcionalidade_id != null)
         if (oldestLinked) {
           const linkedFnId = Number(oldestLinked.funcionalidade_id)
@@ -1937,6 +2009,13 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       if (claimed.affectedRows != null && Number(claimed.affectedRows) !== ids.length) {
         await connection.rollback()
         return null
+      }
+      if (urgentBatch) {
+        console.log(JSON.stringify({
+          event: 'urgent_deploy_fast_path', stage: 'claim', batchId, repoPath, baseBranch,
+          urgentTaskIds: requests.filter(row => Number(row.urgente ?? 0) === 1).map(row => String(row.external_id ?? row.task_id)),
+          members: effective.length, blockDedicationSuppressed: guarded.blockAware === true,
+        }))
       }
       await connection.commit()
       return {
@@ -2976,8 +3055,12 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
     // NOT EXISTS por tarefa não vê esse bloqueio e o re-dispatch reabria o
     // batch que produz o mesmo conflito (loop 574/576). Pedido avulso
     // (COALESCE NULL) nunca é retido por esta cláusula.
-    const [groups] = await connection.query<Array<RowDataPacket & { repo_path: string; base_branch: string; requested_commit: string; task_id: string }>>(`
-      SELECT dr.repo_path,dr.base_branch,dr.requested_commit,MIN(t.id) AS task_id
+    // Prioridade da urgência (task-p2-1278/2157, item 3): grupos contendo
+    // tarefa urgente saem primeiro do outbox — o publisher lê `motor_outbox`
+    // por id ASC, então a ordem de inserção É a ordem de despacho, e o lote
+    // disparado pela urgente forma o batch antes dos grupos legados.
+    const [groups] = await connection.query<Array<RowDataPacket & { repo_path: string; base_branch: string; requested_commit: string; task_id: string; urgente: number | string | null }>>(`
+      SELECT dr.repo_path,dr.base_branch,dr.requested_commit,MIN(t.id) AS task_id,MAX(t.urgente) AS urgente
         FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
        WHERE dr.status='pending'
          AND NOT EXISTS (
@@ -2990,7 +3073,8 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
               AND fb.tarefa_id IS NULL
               AND fb.resolved_at IS NULL
          )
-       GROUP BY dr.repo_path,dr.base_branch,dr.requested_commit`)
+       GROUP BY dr.repo_path,dr.base_branch,dr.requested_commit
+       ORDER BY urgente DESC, MIN(dr.requested_at) ASC`)
     for (const group of groups) {
       const message = createQueueMessage({ type: 'DEPLOY_BATCH_DISPATCH_REQUESTED', taskId: String(group.task_id),
         executionId: `deploy-dispatch-recovery-${Date.now()}-${randomUUID()}`, payload: { repository: group.repo_path, baseBranch: group.base_branch, expectedCommit: group.requested_commit } })

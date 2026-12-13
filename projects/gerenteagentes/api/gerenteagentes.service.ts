@@ -1414,9 +1414,11 @@ export class GerenteAgentesService {
       /**
        * Modo urgente (task-p16, 2026-12-12): a tarefa pula a análise com
        * subtarefas e executa direto na branch base, segurando a trava única
-       * de deploy durante toda a execução. Apenas UMA urgente não terminal
-       * pode existir por projeto gerenciado — a criação da segunda é
-       * rejeitada enquanto a primeira não for concluída/cancelada/falhou.
+       * de deploy durante toda a execução. Apenas UMA urgente por projeto
+       * gerenciado, com a vaga RETIDA até o DEPLOY (task-p2-1278/2158):
+       * 'completed' (verified) sem deploy bem-sucedido ainda OCUPA a vaga —
+       * ela libera somente quando a urgente é deployada (deploy_request
+       * 'succeeded') ou quando ela é cancelada/falha.
        */
       urgente?: boolean;
     },
@@ -1433,11 +1435,15 @@ export class GerenteAgentesService {
     const titulo = input.titulo?.trim() ?? '';
     if (!titulo) throw new BadRequestException('Título da tarefa é obrigatório');
 
-    // Trava de urgência única (task-p16): urgente demais é só mais um jeito
-    // de furar fila. A serialização dura é o motor_deploy_lock (dono
-    // `urgente-<external_id>`) durante a execução; esta checagem recusa a
-    // CRIAÇÃO de uma segunda urgente não terminal no mesmo projeto gerenciado
-    // (concluída/cancelada/falhou liberam o slot).
+    // Trava de urgência única (task-p16; vaga retida até o deploy na
+    // task-p2-1278/2158): urgente demais é só mais um jeito de furar fila. A
+    // serialização dura é o motor_deploy_lock (dono `urgente-<external_id>`)
+    // durante a execução; a checagem da vaga é TRANSACIONAL (abaixo, no mesmo
+    // tx do INSERT, sob lock `FOR UPDATE` da linha do projeto gerenciado),
+    // então dois creates concorrentes nunca furam a slot. Uma urgente ocupa a
+    // vaga enquanto não-terminal OU enquanto 'completed' aguardando deploy —
+    // o slot libera apenas com deploy succeeded ('deployed') ou com
+    // cancelamento/falha da urgente.
     if (input.urgente === true) {
       // Deploy de urgência passa pelo DeployConsumer, que só aceita tarefas
       // `tipo='desenvolvimento'` (getEligibleTask). Recusar na entrada é mais
@@ -1445,24 +1451,6 @@ export class GerenteAgentesService {
       if (input.tipo !== undefined && input.tipo !== null && input.tipo !== 'desenvolvimento') {
         throw new BadRequestException(
           'Tarefa urgente exige tipo "desenvolvimento" — o deploy de urgência só é elegível para tarefas de desenvolvimento.',
-        );
-      }
-      const [urgenteAtiva] = await db
-        .select({ id: tarefas.id, externalId: tarefas.externalId, titulo: tarefas.titulo })
-        .from(tarefas)
-        .leftJoin(taskRuntimeFacts, eq(taskRuntimeFacts.tarefaId, tarefas.id))
-        .where(
-          and(
-            eq(tarefas.projetoId, managedProjectId),
-            eq(tarefas.urgente, true),
-            sql`(${taskRuntimeFacts.terminalStatus} IS NULL)`,
-          ),
-        )
-        .limit(1);
-      if (urgenteAtiva) {
-        throw new ConflictException(
-          `Já existe uma tarefa urgente não terminal (id=${urgenteAtiva.id}, external_id=${urgenteAtiva.externalId}, "${urgenteAtiva.titulo.slice(0, 60)}"). ` +
-            'Conclua ou cancele a urgente ativa antes de criar outra.',
         );
       }
     }
@@ -1550,6 +1538,43 @@ export class GerenteAgentesService {
 
     let realtimeEventId: string | undefined;
     const created = await db.transaction(async (tx: any) => {
+      // Gate da vaga única de urgência (task-p2-1278/2158, item 6): checagem
+      // atômica dentro do tx que fará o INSERT. O `FOR UPDATE` em
+      // projetos_captados serializa criações de urgentes do MESMO projeto: o
+      // segundo criador só lê o estado após o commit do primeiro. Ocupa a
+      // vaga: urgente não-terminal (terminal_status IS NULL — análise ou
+      // desenvolvimento em curso) OU urgente 'completed' SEM deploy_request
+      // 'succeeded' (verified aguardando deploy — o furo de ~100min da janela
+      // task-p2-1277). Demais terminal_status ('cancelled'/'failed'/'closed')
+      // liberam a vaga por não casarem com o predicado.
+      if (input.urgente === true) {
+        await tx.execute(
+          sql`SELECT id FROM projetos_captados WHERE id = ${managedProjectId} FOR UPDATE`,
+        );
+        const [urgenteAtiva] = await tx
+          .select({ id: tarefas.id, externalId: tarefas.externalId, titulo: tarefas.titulo })
+          .from(tarefas)
+          .leftJoin(taskRuntimeFacts, eq(taskRuntimeFacts.tarefaId, tarefas.id))
+          .where(
+            and(
+              eq(tarefas.projetoId, managedProjectId),
+              eq(tarefas.urgente, true),
+              sql`(${taskRuntimeFacts.terminalStatus} IS NULL
+                   OR (${taskRuntimeFacts.terminalStatus} = 'completed'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM deploy_requests dr
+                          WHERE dr.tarefa_id = ${tarefas.id}
+                            AND dr.status = 'succeeded')))`
+            ),
+          )
+          .limit(1);
+        if (urgenteAtiva) {
+          throw new ConflictException(
+            `Já existe uma tarefa urgente ocupando a vaga do projeto (id=${urgenteAtiva.id}, external_id=${urgenteAtiva.externalId}, "${urgenteAtiva.titulo.slice(0, 60)}"). ` +
+              'A vaga libera apenas quando a urgente é deployada com sucesso ou quando ela é cancelada/falha.',
+          );
+        }
+      }
       const result = await tx.insert(tarefas).values({
         projetoId: managedProjectId,
         titulo,
