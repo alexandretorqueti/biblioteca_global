@@ -65,6 +65,13 @@
  * PRIMEIRO controller do módulo (`POST /geracao/solicitar|revisao`,
  * `GET /geracao/status`); o módulo permanece ANTES do CrudModule no
  * app.module para não ser sombreado pelo padrão `:slug/:resource`.
+ *
+ * Arranque (ligar a esteira): `OrquestradorArranqueService`
+ * (`arranque.service.ts`) é o consumidor que faltava — no
+ * `onApplicationBootstrap`, com gate `ORQUESTRADOR_WORKER_ENABLED==='true'`
+ * (default OFF), descobre projetos ativos com job `fila` no banco do projeto
+ * e costura `paraProjeto → registrarPipelines → start`. O shutdown segue
+ * sendo do `OrquestradorWorkerService.onModuleDestroy` (nenhum Map próprio).
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
@@ -133,6 +140,7 @@ import {
   type RealtimeNotificacoesPort,
 } from "./notificador-falha"
 import { OrquestradorWorkerService } from "./orquestrador-worker"
+import { OrquestradorArranqueService } from "./arranque.service"
 import { GeracaoService } from "./geracao.service"
 import { GeracaoController } from "./geracao.controller"
 
@@ -347,6 +355,7 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
     GeracaoService,
     EnfileiradorService,
     OrquestradorWorkerService,
+    OrquestradorArranqueService,
   ],
   exports: [
     ProvedorRegistry,
