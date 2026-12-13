@@ -1,3 +1,4 @@
+// @vitest-environment node
 // ============================================================================
 // Tarefa "Melhorias no chat do atendente virtual" — subtarefa 2
 // Área de treinamento: GET ia / POST foto / DELETE foto

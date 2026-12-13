@@ -108,9 +108,13 @@ describe("registry de telas custom", () => {
       "taqui-notificacoes-morador",
       "vitrine-planos-produto-admin",
       "vitrine-assinaturas-admin",
+      // Tarefa 1269/S6 (cupons): fila de resgates admin no grupo Cupons e área
+      // do dono no grupo Cliente — entram na ordem declarada no config.ts.
+      "vitrine-cupons-admin",
       "vitrine-cliente-meus-dados",
       "vitrine-cliente-treinamento",
       "vitrine-cliente-whatsapp",
+      "vitrine-cliente-cupons",
     ])
 
     for (const id of ids) {

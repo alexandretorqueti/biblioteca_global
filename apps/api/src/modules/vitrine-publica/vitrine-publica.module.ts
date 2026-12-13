@@ -48,22 +48,46 @@
  * Registro: PRIMEIRO import do AppModule — rotas estáticas sob `vitrine/`
  * precisam ser descobertas antes de `:slug/:resource` do CrudModule
  * (lição verificada na subtarefa 1 da posição 2/11; manter).
+ *
+ * Registra o VitrineCuponsCreditoService + o controller admin de estorno
+ * (tarefa 1269/S3 — C5): ledger derivado de créditos ao dono (geração na
+ * primeira transição paga pelo `VitrinePedidosService`, gancho documentado de
+ * renovação para a tarefa de recorrência, saldo/extrato reutilizáveis pelas
+ * subtarefas 4/5 e cancelamento por estorno via endpoint admin + eventos
+ * refund/chargeback do webhook). Nenhuma rota nova além de
+ * `POST /vitrine/admin/pedidos/:id/estorno`; nenhum job/timer. `AuthModule`
+ * é importado para o `JwtAuthGuard` do controller admin de estorno (mesma
+ * necessidade do `VitrineProvisionamentoModule` para o controller de alertas;
+ * o `BillingModule` importa mas não reexporta o `AuthModule`).
+ *
+ * Registra o VitrineCuponsAdminService + o controller admin de cupons
+ * (tarefa 1269/S5 — C7): fila de resgates (aprovar/recusar/marcar-pago,
+ * perfil admin) e visão de usos por cupom sob `vitrine/admin/cupons/*`.
+ * O CRUD de cupons vive no resource genérico (extensão VitrineIaEscopo).
+ * Nenhuma importação nova: o service injeta VitrinePublicaService +
+ * VitrineCuponsCreditoService, ambos já providers deste módulo.
  */
 import { Module } from "@nestjs/common"
+import { AuthModule } from "../auth/auth.module"
 import { BillingModule } from "../billing/billing.module"
 import { VitrineIngestModule } from "../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrineAssinaturasReconciler } from "./vitrine-assinaturas-reconciler"
 import { VitrineAssinaturasInadimplenciaService } from "./vitrine-assinaturas-inadimplencia.service"
+import { VitrineCuponsService } from "./vitrine-cupons.service"
+import { VitrineCuponsCreditoService } from "./vitrine-cupons-credito.service"
+import { VitrineCuponsAdminService } from "./vitrine-cupons-admin.service"
+import { VitrineCuponsAdminController } from "./vitrine-cupons-admin.controller"
+import { VitrineCuponsEstornoController } from "./vitrine-cupons-estorno.controller"
 import { VitrinePedidosEmailModule } from "./vitrine-pedidos-email.module"
 import { VitrinePublicaController } from "./vitrine-publica.controller"
 import { VitrinePublicaService } from "./vitrine-publica.service"
 import { VitrinePedidosService } from "./vitrine-pedidos.service"
 
 @Module({
-  imports: [BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
-  controllers: [VitrinePublicaController],
-  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService],
-  exports: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasInadimplenciaService],
+  imports: [AuthModule, BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule],
+  controllers: [VitrinePublicaController, VitrineCuponsEstornoController, VitrineCuponsAdminController],
+  providers: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasReconciler, VitrineAssinaturasInadimplenciaService, VitrineCuponsService, VitrineCuponsCreditoService, VitrineCuponsAdminService],
+  exports: [VitrinePublicaService, VitrinePedidosService, VitrineAssinaturasInadimplenciaService, VitrineCuponsService, VitrineCuponsCreditoService],
 })
 export class VitrinePublicaModule {}

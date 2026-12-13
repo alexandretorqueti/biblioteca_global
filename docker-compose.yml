@@ -165,6 +165,9 @@ services:
       # Inadimplência da assinatura (tarefa 1268/S6 — R5): dias de carência
       # após vencimento sem pagamento aprovado antes de suspender o atendente.
       VITRINE_ASSINATURA_DIAS_GRACA: ${VITRINE_ASSINATURA_DIAS_GRACA:-7}
+      # Vesting do crédito de cupom (tarefa 1269/S3 — C5): dias entre a venda
+      # e a liberação do lançamento ao dono em cupons_creditos.
+      VITRINE_CUPOM_VESTING_DIAS: ${VITRINE_CUPOM_VESTING_DIAS:-30}
       VENDAS_DOCUMENTOS_DIR: ${VENDAS_DOCUMENTOS_DIR:-/data/vendas-documentos}
       VENDAS_DOCUMENTOS_MAX_BYTES: ${VENDAS_DOCUMENTOS_MAX_BYTES:-10485760}
       ANEXOS_DIR: ${ANEXOS_DIR:-/data/gestao-tarefas-anexos}

@@ -226,7 +226,9 @@ describe("registry + config (contrato da subtarefa 6)", () => {
     const grupo = config.groups.find((g) => g.id === "cliente")
     expect(grupo, "grupo Cliente deve existir").toBeDefined()
     const ids = (grupo?.items ?? []).map((i) => i.id)
-    expect(ids).toEqual(["meus-dados", "treinamento", "whatsapp"])
+    // 「Meus Cupons」 (tarefa 1269/S6) entra APÓS whatsapp na mesma família de
+    // telas do dono (visualizador) — a ordem legada fica intacta.
+    expect(ids).toEqual(["meus-dados", "treinamento", "whatsapp", "cupons"])
     const item = grupo?.items.find((i) => i.id === "whatsapp")
     expect(item?.label).toBe("WhatsApp")
     expect(item?.roleFilter).toEqual(["visualizador"])

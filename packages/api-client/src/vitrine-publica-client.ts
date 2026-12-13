@@ -25,7 +25,10 @@ import {
   agenteIdentidadePublicaSchema,
   type AgenteIdentidadePublica,
   vitrineAssinaturaCancelarRespostaSchema,
+  vitrineCheckoutCupomPagoRespostaSchema,
   vitrineCheckoutRespostaSchema,
+  vitrineCupomValidacaoInputSchema,
+  vitrineCupomValidacaoRespostaSchema,
   vitrinePedidoAcompanhamentoSchema,
   vitrinePedidoCriacaoRespostaSchema,
   vitrinePublicaConteudoSchema,
@@ -33,8 +36,10 @@ import {
   vitrineWhatsappAlcanceRespostaSchema,
   vitrineWhatsappPollRespostaSchema,
   vitrineWhatsappQrRespostaSchema,
-  type VitrineCheckoutResposta,
+  type VitrineCheckoutRespostaPossivel,
   type VitrineAssinaturaCancelarResposta,
+  type VitrineCupomValidacaoInput,
+  type VitrineCupomValidacaoResposta,
   type VitrinePedidoAcompanhamento,
   type VitrinePedidoCriacaoResposta,
   type VitrinePedidoDados,
@@ -140,24 +145,73 @@ export class VitrinePublicaClient {
   }
 
   /**
-   * Cria checkout Mercado Pago para o pedido (POST, auth "none") e devolve
-   * SOMENTE a URL de redirecionamento (`vitrineCheckoutRespostaSchema`). O
-   * cliente redireciona via `window.location.assign(checkoutUrl)`. Erros
-   * 409 (checkout já existe), 500 ou resposta fora do contrato chegam como
-   * `ApiClientError` — a UI deve tratar sem perder o token.
+   * Cria checkout do pedido (POST, auth "none") e devolve a união possível
+   * dos dois contratos (tarefa 1269/S2): fluxo MP normal
+   * (`vitrineCheckoutRespostaSchema` — `checkoutUrl` +
+   * `aguardando_pagamento`, o cliente redireciona via
+   * `window.location.assign`) OU parcela zero paga por cupom
+   * (`vitrineCheckoutCupomPagoRespostaSchema` — `status: "pago"`, SEM
+   * `checkoutUrl`: o PSP foi pulado e a venda já está paga; o consumidor
+   * discrimina por `status` e NUNCA redireciona). Erros 409 (checkout já
+   * existe), 403 (vínculo de cupom revalidado e recusado), 500 ou resposta
+   * fora dos contratos chegam como `ApiClientError` — a UI trata sem
+   * perder o token.
    */
-  async criarCheckout(token: string): Promise<VitrineCheckoutResposta> {
+  async criarCheckout(
+    token: string,
+  ): Promise<VitrineCheckoutRespostaPossivel> {
     const dados = await this.http.request<unknown>(
       "POST",
       `/vitrine/pedidos/${encodeURIComponent(token)}/checkout`,
       { auth: "none" },
     )
+    // Ordem determinística: o contrato legado primeiro (fluxo MP dominante);
+    // o contrato de cupom-pago só é aceito quando o legado rejeita (sem
+    // `checkoutUrl`, strict não passa) — nenhum corpo ambíguo satura.
     const resultado = vitrineCheckoutRespostaSchema.safeParse(dados)
+    if (resultado.success) return resultado.data
+    const cupomPago = vitrineCheckoutCupomPagoRespostaSchema.safeParse(dados)
+    if (cupomPago.success) return cupomPago.data
+    throw new ApiClientError(
+      500,
+      "INVALID_RESPONSE",
+      "Resposta inválida na criação do checkout da vitrine",
+      resultado.error.issues,
+    )
+  }
+
+  /**
+   * Valida um código de cupom digitado no formulário público (POST
+   * ` /vitrine/cupons/validar`, auth "none" — tarefa 1269/S2, C3). O corpo é
+   * validado localmente por `vitrineCupomValidacaoInputSchema` antes de
+   * sair; a resposta (motivo enumerado + mensagem para exibição + preview
+   * monetário quando há plano/ciclo) atravessa
+   * `vitrineCupomValidacaoRespostaSchema` — desvio de forma vira
+   * `ApiClientError` INVALID_RESPONSE. 400/503 do backend (motor de cupons
+   * indisponível) chegam como `ApiClientError` com a mensagem canônica.
+   */
+  async validarCupom(
+    input: VitrineCupomValidacaoInput,
+  ): Promise<VitrineCupomValidacaoResposta> {
+    const corpo = vitrineCupomValidacaoInputSchema.safeParse(input)
+    if (!corpo.success) {
+      throw new ApiClientError(
+        400,
+        "INVALID_REQUEST",
+        "Dados de validação do cupom inválidos",
+        corpo.error.issues,
+      )
+    }
+    const dados = await this.http.request<unknown>("POST", "/vitrine/cupons/validar", {
+      body: corpo.data,
+      auth: "none",
+    })
+    const resultado = vitrineCupomValidacaoRespostaSchema.safeParse(dados)
     if (!resultado.success) {
       throw new ApiClientError(
         500,
         "INVALID_RESPONSE",
-        "Resposta inválida na criação do checkout da vitrine",
+        "Resposta inválida na validação do cupom",
         resultado.error.issues,
       )
     }

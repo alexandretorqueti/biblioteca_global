@@ -62,10 +62,17 @@ function contraste(a: string, b: string): number {
   return (maior + 0.05) / (menor + 0.05)
 }
 
-/** Todo CSS injetado pelo emotion no documento atual. */
+/** Todo CSS injetado pelo emotion no documento atual.
+ * Em modo speedy (build não-development) o emotion insere via CSSOM
+ * (insertRule) e o textContent do <style> fica vazio — nesse caso as
+ * regras são lidas de sheet.cssRules. */
 function cssInjetado(): string {
   return Array.from(document.querySelectorAll("style"))
-    .map((s) => s.textContent ?? "")
+    .map((s) => {
+      const texto = s.textContent ?? ""
+      if (texto) return texto
+      return s.sheet ? Array.from(s.sheet.cssRules).map((r) => r.cssText).join("\n") : ""
+    })
     .join("\n")
 }
 
@@ -114,8 +121,10 @@ describe("VitrinePublica sob o vitrineTheme (identidade sem reescrita da tela)",
     expect(screen.getByTestId("secao-cta")).toBeInTheDocument()
 
     // O CSS gerado pela sx da própria tela (tema plugável) resolve para a marca.
+    // O CSSOM serializa as cores como rgb() — equivalentes exatos dos hex
+    // (#00223f = rgb(0, 34, 63); #2E8BC0 = rgb(46, 139, 192)); ambos aceitos.
     const css = cssInjetado()
-    expect(css).toMatch(/linear-gradient\(160deg,\s*#00223f\s+0%,\s*#2E8BC0\s+100%\)/)
+    expect(css).toMatch(/linear-gradient\(160deg,\s*(?:#00223f|rgb\(0,\s*34,\s*63\))\s+0%,\s*(?:#2E8BC0|rgb\(46,\s*139,\s*192\))\s+100%\)/)
     // O contêiner do gradiente permanece com texto primary.contrastText (AA).
     expect(window.getComputedStyle(hero).color).toBe("rgb(255, 255, 255)")
   })

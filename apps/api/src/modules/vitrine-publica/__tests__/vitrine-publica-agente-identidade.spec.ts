@@ -1,3 +1,4 @@
+// @vitest-environment node
 // ============================================================================
 // Tarefa "Melhorias no chat do atendente virtual" — subtarefa 2
 // GET /vitrine/agente/:agenteId/identidade (público, sem login)

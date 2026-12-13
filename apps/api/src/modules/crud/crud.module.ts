@@ -19,6 +19,7 @@ import {
 import { VitrineIaEscopo } from "./escopo/vitrine-ia.escopo"
 import { MarketingglobalEscopo } from "./escopo/marketingglobal.escopo"
 import { VitrineWhatsappService } from "../vitrine-whatsapp/vitrine-whatsapp.service"
+import { VitrineCuponsCreditoService } from "../vitrine-publica/vitrine-cupons-credito.service"
 import { CredenciaisCipherService } from "../vitrine-integracoes/credenciais-cipher.service"
 import { RepositorioTenancyProjectDb } from "./escopo/repositorio-tenancy.crud"
 import {
@@ -101,6 +102,26 @@ import { GestaoGlobalTasksRepository, GESTAO_GLOBAL_TASKS_REPOSITORY } from "./g
               )
             }
             return cipher.cifrarSeNecessario(valor)
+          },
+          // Cupons (tarefa 1269/S5 — C7): saldos derivados na leitura do
+          // CRUD admin pela MESMA fórmula da st3 (ledger derivado, nunca
+          // coluna mutável). Resolução lazy idêntica — sem import estático
+          // CrudModule → VitrinePublicaModule; serviço ausente → leitura
+          // sem saldos (instância de teste), validações intactas.
+          async (db, cupomId) => {
+            let creditos: VitrineCuponsCreditoService
+            try {
+              creditos = moduleRef.get(VitrineCuponsCreditoService, { strict: false })
+            } catch {
+              return null
+            }
+            const saldo = await creditos.obterSaldoCupom(cupomId, { db })
+            return saldo
+              ? {
+                  saldoTotalCentavos: saldo.saldoTotalCentavos,
+                  saldoDisponivelCentavos: saldo.saldoDisponivelCentavos,
+                }
+              : null
           },
         ),
         // Marketing Global (REQ-D-014, macro #11): única regra de backend até

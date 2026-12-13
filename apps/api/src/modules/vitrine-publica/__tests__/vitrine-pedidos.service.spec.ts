@@ -56,6 +56,7 @@ import { VitrinePublicaModule } from "../vitrine-publica.module"
 import { VitrinePedidosEmailModule } from "../vitrine-pedidos-email.module"
 import type { VitrinePedidosEmailService } from "../vitrine-pedidos-email.service"
 import { BillingModule } from "../../billing/billing.module"
+import { AuthModule } from "../../auth/auth.module"
 import { VitrineIngestModule } from "../../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../../vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrinePublicaController } from "../vitrine-publica.controller"
@@ -911,16 +912,19 @@ describe("VitrinePublicaController — rotas públicas de pedido", () => {
     expect(imports.indexOf(VitrinePublicaModule)).toBeLessThan(imports.indexOf(CrudModule))
   })
 
-  it("módulo declara o service de pedidos sem importar módulos de auth", () => {
+  it("módulo declara o service de pedidos; AuthModule só para o controller admin de estorno", () => {
     const providers = Reflect.getMetadata("providers", VitrinePublicaModule) as unknown[]
     const imports = (Reflect.getMetadata("imports", VitrinePublicaModule) ?? []) as unknown[]
     expect(providers).toContain(VitrinePedidosService)
-    // Sem módulos de auth; importações: BillingModule (checkout MP —
-    // macro #10 4/11), VitrineIngestModule (gatilho do ingest de
-    // conhecimento — macro #10 6/11; direção única, sem ciclo) e
-    // VitrineProvisionamentoModule (kick do worker de provisionamento —
-    // macro #10 7/11; direção única, sem ciclo).
-    expect(imports).toEqual([BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule])
+    // As rotas PÚBLICAS seguem sem auth (controller sem guards — teste acima).
+    // AuthModule entrou na tarefa 1269/S3 exclusivamente para o JwtAuthGuard do
+    // controller ADMIN de estorno (VitrineCuponsEstornoController), registrado
+    // aqui pela ordem de rotas (vitrine/admin antes do catch-all CRUD).
+    // Demais importações: BillingModule (checkout MP — macro #10 4/11),
+    // VitrineIngestModule (gatilho do ingest de conhecimento — macro #10 6/11;
+    // direção única, sem ciclo) e VitrineProvisionamentoModule (kick do worker
+    // de provisionamento — macro #10 7/11; direção única, sem ciclo).
+    expect(imports).toEqual([AuthModule, BillingModule, VitrineIngestModule, VitrineProvisionamentoModule, VitrinePedidosEmailModule])
   })
 
   it("garante contra falha de escrita: resposta de criação não vaza caminho físico", async () => {

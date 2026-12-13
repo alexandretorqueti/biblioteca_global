@@ -40,6 +40,7 @@ import { IS_PUBLIC_KEY } from "../../../common/decorators/public.decorator"
 import { VitrinePublicaController } from "../vitrine-publica.controller"
 import { VitrinePublicaModule } from "../vitrine-publica.module"
 import { BillingModule } from "../../billing/billing.module"
+import { AuthModule } from "../../auth/auth.module"
 import { VitrineIngestModule } from "../../vitrine-ingest/vitrine-ingest.module"
 import { VitrineProvisionamentoModule } from "../../vitrine-provisionamento/vitrine-provisionamento.module"
 import { VitrinePedidosEmailModule } from "../vitrine-pedidos-email.module"
@@ -607,21 +608,25 @@ describe("VitrinePublicaController — rota pública sem colisão", () => {
 // ============================================================================
 
 describe("VitrinePublicaModule — composição mínima", () => {
-  it("declara controller e service sem importar módulos de auth", () => {
+  it("declara controller e service; AuthModule só para o controller admin de estorno", () => {
     const controllers = Reflect.getMetadata("controllers", VitrinePublicaModule) as unknown[]
     const providers = Reflect.getMetadata("providers", VitrinePublicaModule) as unknown[]
     const imports = (Reflect.getMetadata("imports", VitrinePublicaModule) ?? []) as unknown[]
     expect(controllers).toContain(VitrinePublicaController)
     expect(providers).toContain(VitrinePublicaService)
-    // Nenhum módulo de auth é importado: a rota é pública por construção.
-    // As únicas importações permitidas são BillingModule (gateway PSP para o
-    // checkout/webhook da vitrine — macro #10 4/11), VitrineIngestModule
-    // (gatilho pós-pagamento do ingest de conhecimento — macro #10 6/11) e
+    // A rota PÚBLICA segue pública por construção (controller sem guards —
+    // teste acima). AuthModule entrou na tarefa 1269/S3 exclusivamente para o
+    // JwtAuthGuard do controller ADMIN de estorno (VitrineCuponsEstornoController),
+    // registrado neste módulo pela ordem de rotas (vitrine/admin antes do
+    // catch-all CRUD). As demais importações são BillingModule (gateway PSP
+    // para o checkout/webhook da vitrine — macro #10 4/11), VitrineIngestModule
+    // (gatilho pós-pagamento do ingest de conhecimento — macro #10 6/11),
     // VitrineProvisionamentoModule (kick do worker de provisionamento —
     // macro #10 7/11) e VitrinePedidosEmailModule (e-mails de pedido —
     // tarefa 1158, sem rotas e sem importar nada da vitrine: direção única
-    // vitrine-publica → cada um, sem auth, sem ciclo).
+    // vitrine-publica → cada um, sem ciclo).
     expect(imports).toEqual([
+      AuthModule,
       BillingModule,
       VitrineIngestModule,
       VitrineProvisionamentoModule,

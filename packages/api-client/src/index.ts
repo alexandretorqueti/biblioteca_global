@@ -75,6 +75,19 @@ export {
   VitrineClienteTreinamentoClient,
   createVitrineClienteTreinamentoClient,
 } from "./vitrine-cliente-treinamento-client"
+// Área do dono de cupons (tarefa 1269/S4)
+export {
+  VitrineClienteCuponsClient,
+  createVitrineClienteCuponsClient,
+  type VitrineClienteCuponsExtratoParams,
+} from "./vitrine-cliente-cupons-client"
+// Fila de resgates e usos de cupons pelo admin (tarefa 1269/S5)
+export {
+  VitrineCuponsAdminClient,
+  createVitrineCuponsAdminClient,
+  type VitrineCuponsAdminFilaParams,
+  type VitrineCuponsAdminUsosParams,
+} from "./vitrine-cupons-admin-client"
 export {
   vitrineClienteWhatsappConsultar,
   vitrineClienteWhatsappDefinirAlcance,

@@ -716,7 +716,16 @@ export default function PedidoAcompanhamento(): ReactNode {
     setPagando(true)
     try {
       const checkout = await cliente.criarCheckout(token)
-      window.location.assign(checkout.checkoutUrl)
+      // Parcela zero paga por cupom (tarefa 1269/S2): SEM checkoutUrl — a
+      // venda já está paga (PSP pulado). Nada para redirecionar: recarrega
+      // o estado pela verdade do servidor (re-GET por token).
+      if (checkout.status === "pago" && checkout.origemPagamento === "cupom") {
+        setReprocessar((t) => t + 1)
+        return
+      }
+      if (checkout.status === "aguardando_pagamento") {
+        window.location.assign(checkout.checkoutUrl)
+      }
     } catch (erro) {
       if (erro instanceof ApiClientError && erro.status === 409) {
         // Checkout já existe — tentar redirecionar para o mesmo.
@@ -890,6 +899,45 @@ export default function PedidoAcompanhamento(): ReactNode {
               {pedido.ciclo === "anual" ? "anual" : "mensal"})
             </Typography>
           </Stack>
+
+          {/* Cupom (tarefa 1269/S6 — ADITIVO): presente SOMENTE quando o
+             pedido foi criado com código. Pedido legado/sem cupom não vê
+             nada (corpo byte-idêntico ao anterior à coluna). */}
+          {pedido.cupom !== undefined && (
+            <Box
+              sx={{ p: 2, borderRadius: 2, bgcolor: "action.hover" }}
+              data-testid="bloco-cupom"
+            >
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 0.5 }}>
+                Cupom de desconto
+              </Typography>
+              <Typography variant="body2" data-testid="cupom-codigo">
+                Código: <strong>{pedido.cupom.codigo}</strong>
+              </Typography>
+              {pedido.cupom.aplicado ? (
+                <Typography variant="body2" color="success.main" data-testid="cupom-aplicado">
+                  Desconto aplicado a este pedido.
+                </Typography>
+              ) : (
+                <Typography variant="body2" color="text.secondary" data-testid="cupom-nao-aplicado">
+                  {pedido.cupom.mensagem ?? "Cupom não aplicado a este pedido."}
+                </Typography>
+              )}
+              {pedido.cupom.planoPrecos !== undefined && pedido.cupom.planoPrecos.length > 0 && (
+                <Stack spacing={0.5} sx={{ mt: 1 }} data-testid="cupom-plano-precos">
+                  <Typography variant="caption" color="text.secondary">
+                    Plano de preços efetivo (mês a mês, após descontos):
+                  </Typography>
+                  {pedido.cupom.planoPrecos.map((mes) => (
+                    <Typography key={mes.mes} variant="body2" data-testid={`cupom-plano-mes-${mes.mes}`}>
+                      Mês {mes.mes}: {formatarCentavos(mes.valorCentavos)}
+                      {mes.descontoPct > 0 ? ` (${mes.descontoPct}% de desconto)` : ""}
+                    </Typography>
+                  ))}
+                </Stack>
+              )}
+            </Box>
+          )}
 
           {pedido.informacoesNegocio !== null && (
             <Box

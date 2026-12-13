@@ -61,12 +61,18 @@ function lerRegra(el: HTMLElement, prop: string): string {
   const inline = el.style.getPropertyValue(prop)
   if (inline) return inline
   const classes = Array.from(el.classList).filter((c) => c.startsWith("css-"))
+  // Em modo speedy o emotion insere via CSSOM (insertRule) e o textContent
+  // do <style> fica vazio — lê também sheet.cssRules nesse caso.
   const regras = Array.from(document.querySelectorAll("style"))
-    .map((s) => s.textContent ?? "")
+    .map((s) => {
+      const texto = s.textContent ?? ""
+      if (texto) return texto
+      return s.sheet ? Array.from(s.sheet.cssRules).map((r) => r.cssText).join("\n") : ""
+    })
     .join("\n")
   for (const classe of classes) {
     const escaped = prop.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&")
-    const re = new RegExp(`\\.${classe}\\{[^}]*${escaped}:(-?[\\d.]+)`, "m")
+    const re = new RegExp(`\\.${classe}\\s*\\{[^}]*${escaped}:\\s*(-?[\\d.]+)`, "m")
     const match = regras.match(re)
     if (match?.[1] !== undefined) return match[1]
   }

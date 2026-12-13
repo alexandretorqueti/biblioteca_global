@@ -75,11 +75,15 @@
  * (`issues`, padrão TransbordoService); credenciais nunca aparecem nas
  * mensagens de erro.
  */
-import { BadRequestException } from "@nestjs/common"
-import { getTableColumns, getTableName, sql, type Column, type SQL } from "drizzle-orm"
+import { BadRequestException, ConflictException } from "@nestjs/common"
+import { eq, getTableColumns, getTableName, inArray, sql, type Column, type SQL } from "drizzle-orm"
 import type { MySqlTable } from "drizzle-orm/mysql-core"
 import type { CampoPivot } from "@biblioteca-global/schema-tools"
-import { validarAlcanceWhatsapp } from "@biblioteca-global/shared"
+import {
+  normalizarCodigoCupom,
+  validarAlcanceWhatsapp,
+  vitrineCupomCriacaoSchema,
+} from "@biblioteca-global/shared"
 import { validarContratoIntegracao } from "../../vitrine-integracoes/integracoes-contrato"
 import * as schemaVitrine from "../../../../../../projects/vitrine-ia-loja-de-atendentes-virtuais/schema"
 import type { ProjetoDb } from "../project-db.factory"
@@ -215,6 +219,10 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
       linha: Record<string, unknown>,
     ) => Promise<void>,
     private readonly cifrarCredenciais?: (valor: string) => string,
+    private readonly obterSaldoCupom?: (
+      db: ProjetoDb,
+      cupomId: number,
+    ) => Promise<{ saldoTotalCentavos: number; saldoDisponivelCentavos: number } | null>,
   ) {}
 
   /** Tabela de configuração do canal WhatsApp (nome real de tabela). */
@@ -222,6 +230,9 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
 
   /** Tabela de integrações externas (nome real de tabela). */
   private static readonly TABELA_INTEGRACOES = getTableName(schemaVitrine.integracoesExternas)
+
+  /** Tabela de cupons de desconto (tarefa 1269/S5 — C7). */
+  private static readonly TABELA_CUPONS = getTableName(schemaVitrine.cupons)
 
   /**
    * A Vitrine não resolve tenancy organizacional: `escopoOrganizacao` chega
@@ -281,6 +292,14 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     operacao: "create" | "update",
   ): void {
     void ctx
+    // Cupons (1269/S5): código normalizado (trim+uppercase) ANTES do Zod e
+    // da checagem UNIQUE — «promo10» e «PROMO10» são o mesmo cupom.
+    if (
+      getTableName(tabela) === VitrineIaEscopo.TABELA_CUPONS &&
+      typeof corpo.codigo === "string"
+    ) {
+      corpo.codigo = normalizarCodigoCupom(corpo.codigo)
+    }
     const vetados = CAMPOS_DE_FLUXO_POR_TABELA[getTableName(tabela)]
     if (!vetados) return
     const nomes = new Set(
@@ -315,8 +334,12 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     ctx: ContextoEscopoCrud,
     operacao: "create" | "update",
   ): Promise<void> {
-    void db
     void ctx
+    if (getTableName(tabela) === VitrineIaEscopo.TABELA_CUPONS) {
+      await this.validarEscritaCupom(db, valores, operacao)
+      return
+    }
+    void db
     if (getTableName(tabela) === VitrineIaEscopo.TABELA_INTEGRACOES) {
       const problemas = validarContratoIntegracao(valores)
       if (problemas.length > 0) {
@@ -355,8 +378,12 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     linhaAtual: Record<string, unknown>,
     ctx: ContextoEscopoCrud,
   ): Promise<void> {
-    void db
     void ctx
+    if (getTableName(tabela) === VitrineIaEscopo.TABELA_CUPONS) {
+      await this.validarAtualizacaoCupom(db, campos, linhaAtual)
+      return
+    }
+    void db
     if (getTableName(tabela) !== VitrineIaEscopo.TABELA_CONFIG_WA) return
     if (!("alcance" in campos) && !("numerosPermitidos" in campos) && !("numeros_permitidos" in campos)) {
       return
@@ -453,6 +480,23 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
   ): void {
     void ctx
     void operacao
+    if (getTableName(tabela) === VitrineIaEscopo.TABELA_CUPONS) {
+      // Defesa em profundidade: prepararCorpo já normalizou; update parcial
+      // que chegou por outro caminho também sai normalizado.
+      if (typeof valores.codigo === "string") {
+        valores.codigo = normalizarCodigoCupom(valores.codigo)
+      }
+      // `validade` chega como string ISO (contrato shared) e a coluna
+      // `datetime` do Drizzle exige Date — sem esta conversão o INSERT/UPDATE
+      // morre em mapToDriverValue (valor não-Date) com HTTP 500. Descoberto
+      // pelo E2E da jornada de cupons (1269/S7). String inválida (impossível
+      // pelo contrato Zod) permanece intacta para o erro explícito do driver.
+      if (typeof valores.validade === "string") {
+        const data = new Date(valores.validade)
+        if (!Number.isNaN(data.getTime())) valores.validade = data
+      }
+      return
+    }
     if (getTableName(tabela) !== VitrineIaEscopo.TABELA_INTEGRACOES) return
     if (!this.cifrarCredenciais) return
     const valor = valores.credenciaisCifradas
@@ -481,4 +525,177 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
     if (!this.propagarAlcance) return
     await this.propagarAlcance(db, linha)
   }
+
+  // ==========================================================================
+  // Cupons (tarefa 1269/S5 — C7): CRUD admin pelo resource genérico
+  // ==========================================================================
+
+  /**
+   * Escrita de cupom espelhando o contrato shared (`vitrineCupomCriacaoSchema`
+   * — percentuais 0–100, duração 1–12, par tipo+valor da redistribuição,
+   * código/PIX/validade/maxUsos). Create: valores completos pós-Zod Drizzle;
+   * o estado FINAL mesclado do update é validado em `validarAtualizacaoCupom`.
+   * UNIQUE de código: colisão (case-insensitive pela normalização) → 409
+   * claro nomeando o código, ANTES do INSERT.
+   */
+  private async validarEscritaCupom(
+    db: ProjetoDb,
+    valores: Record<string, unknown>,
+    operacao: "create" | "update",
+  ): Promise<void> {
+    if (operacao === "create") {
+      const candidato = candidatoContratoCupom(valores)
+      const parse = vitrineCupomCriacaoSchema.safeParse(candidato)
+      if (!parse.success) {
+        throw new BadRequestException({
+          message: "Cupom inválido: corrija os campos indicados.",
+          issues: parse.error.issues.map((issue) => ({
+            caminho: issue.path.join("."),
+            problema: issue.message,
+          })),
+        })
+      }
+      const codigo = String(valores.codigo ?? "")
+      const existentes = (await db
+        .select({ id: schemaVitrine.cupons.id })
+        .from(schemaVitrine.cupons)
+        .where(eq(schemaVitrine.cupons.codigo, codigo))
+        .limit(1)) as unknown as Array<Record<string, unknown>>
+      if (existentes.length > 0) {
+        throw new ConflictException(
+          `Já existe um cupom com o código "${codigo}" — o código é único.`,
+        )
+      }
+    }
+  }
+
+  /**
+   * Update de cupom com a linha atual em mãos:
+   * - par `redistributionSetupTipo`+`redistributionSetupValor` anda JUNTO
+   *   (regra do `vitrineCupomEdicaoSchema` — enviar só um → 400);
+   * - estado FINAL mesclado validado contra o contrato de criação (os
+   *   percentuais/durações valem sobre o resultado, não só sobre o enviado);
+   * - UNIQUE do código ignorando a própria linha (trocar para código de
+   *   outro cupom → 409 claro).
+   */
+  private async validarAtualizacaoCupom(
+    db: ProjetoDb,
+    campos: Record<string, unknown>,
+    linhaAtual: Record<string, unknown>,
+  ): Promise<void> {
+    const temTipo = "redistributionSetupTipo" in campos
+    const temValor = "redistributionSetupValor" in campos
+    if (temTipo !== temValor) {
+      throw new BadRequestException(
+        "redistributionSetupTipo e redistributionSetupValor devem ser enviados juntos na edição",
+      )
+    }
+    const merged = { ...linhaAtual, ...campos }
+    const parse = vitrineCupomCriacaoSchema.safeParse(candidatoContratoCupom(merged))
+    if (!parse.success) {
+      throw new BadRequestException({
+        message: "Cupom inválido: corrija os campos indicados.",
+        issues: parse.error.issues.map((issue) => ({
+          caminho: issue.path.join("."),
+          problema: issue.message,
+        })),
+      })
+    }
+    if ("codigo" in campos) {
+      const codigo = normalizarCodigoCupom(String(campos.codigo ?? ""))
+      const idAtual = Number(linhaAtual.id)
+      const existentes = (await db
+        .select({ id: schemaVitrine.cupons.id })
+        .from(schemaVitrine.cupons)
+        .where(eq(schemaVitrine.cupons.codigo, codigo))
+        .limit(2)) as unknown as Array<Record<string, unknown>>
+      const colisao = existentes.some((linha) => Number(linha.id) !== idAtual)
+      if (colisao) {
+        throw new ConflictException(
+          `Já existe um cupom com o código "${codigo}" — o código é único.`,
+        )
+      }
+    }
+  }
+
+  /**
+   * Campos derivados readOnly de cupons (C7): `usosCount` (COUNT de
+   * `cupons_usos`, uma query agrupada para a página) e saldos do ledger pela
+   * MESMA fórmula da st3 (`VitrineCuponsCreditoService.obterSaldoCupom`, via
+   * colaborador lazy do crud.module — nenhuma fórmula duplicada aqui).
+   * Nada é materializado: as chaves não existem como colunas e o Zod strict
+   * derivado do Drizzle as rejeita em create/update (nunca editáveis).
+   * Sem colaborador instalado (instância de teste) → no-op.
+   */
+  async camposDerivadosNaLeitura(
+    db: ProjetoDb,
+    tabela: MySqlTable,
+    linhas: Record<string, unknown>[],
+    ctx: ContextoEscopoCrud,
+  ): Promise<void> {
+    void ctx
+    if (getTableName(tabela) !== VitrineIaEscopo.TABELA_CUPONS) return
+    if (!this.obterSaldoCupom || linhas.length === 0) return
+    const ids = linhas
+      .map((linha) => Number(linha.id))
+      .filter((id) => Number.isSafeInteger(id) && id >= 1)
+    if (ids.length === 0) return
+    const contagens = (await db
+      .select({
+        cupomId: schemaVitrine.cuponsUsos.cupomId,
+        quantidade: sql<number>`count(*)`,
+      })
+      .from(schemaVitrine.cuponsUsos)
+      .where(inArray(schemaVitrine.cuponsUsos.cupomId, ids))
+      .groupBy(schemaVitrine.cuponsUsos.cupomId)) as unknown as Array<Record<string, unknown>>
+    const usosPorCupom = new Map<number, number>()
+    for (const linha of contagens) {
+      usosPorCupom.set(Number(linha.cupomId), Number(linha.quantidade ?? 0))
+    }
+    // Sequencial (não Promise.all): página admin ≤ 100 linhas; evita rajada
+    // de conexões no pool do projeto.
+    for (const linha of linhas) {
+      const id = Number(linha.id)
+      if (!Number.isSafeInteger(id) || id < 1) continue
+      const saldo = await this.obterSaldoCupom(db, id)
+      linha.usosCount = usosPorCupom.get(id) ?? 0
+      linha.saldoTotalCentavos = saldo?.saldoTotalCentavos ?? 0
+      linha.saldoDisponivelCentavos = saldo?.saldoDisponivelCentavos ?? 0
+    }
+  }
+}
+
+/** Chaves do contrato de criação/edição de cupom (shared) — o candidato
+ * descarta colunas de sistema (id/criadoEm/emAtualizacao) e campos derivados
+ * que o strict do shared jamais aceita. */
+const CAMPOS_CONTRATO_CUPOM = [
+  "codigo",
+  "donoUsuarioId",
+  "descontoSetupPct",
+  "descontoMensalidadePct",
+  "duracaoMeses",
+  "redistributionSetupTipo",
+  "redistributionSetupValor",
+  "redistributionMensalidadePct",
+  "redistributionMeses",
+  "chavePix",
+  "validade",
+  "maxUsos",
+  "status",
+] as const
+
+/** `validade` chega Date (driver) ou string — o contrato shared exige ISO. */
+function candidatoContratoCupom(fonte: Record<string, unknown>): Record<string, unknown> {
+  const saida: Record<string, unknown> = {}
+  for (const chave of CAMPOS_CONTRATO_CUPOM) {
+    if (!(chave in fonte)) continue
+    const valor = fonte[chave]
+    if (chave === "validade" && valor != null) {
+      const data = valor instanceof Date ? valor : new Date(String(valor))
+      saida[chave] = Number.isNaN(data.getTime()) ? valor : data.toISOString()
+      continue
+    }
+    saida[chave] = valor
+  }
+  return saida
 }

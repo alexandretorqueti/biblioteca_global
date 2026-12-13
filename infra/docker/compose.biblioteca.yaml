@@ -141,6 +141,9 @@ services:
       # Inadimplência da assinatura (tarefa 1268/S6 — R5): dias de carência
       # após vencimento sem pagamento aprovado antes de suspender o atendente.
       VITRINE_ASSINATURA_DIAS_GRACA: ${VITRINE_ASSINATURA_DIAS_GRACA:-7}
+      # Vesting do crédito de cupom (tarefa 1269/S3 — C5): dias entre a venda
+      # e a liberação do lançamento ao dono em cupons_creditos.
+      VITRINE_CUPOM_VESTING_DIAS: ${VITRINE_CUPOM_VESTING_DIAS:-30}
       # Canal WhatsApp da vitrine (macro #10, posição 8/11): gateway BFF do
       # pareamento QR/alcance. RF-22: defaults só aqui; leitura por chamada.
       VITRINE_WHATSAPP_BFF_UPSTREAM: ${VITRINE_WHATSAPP_BFF_UPSTREAM:-}
