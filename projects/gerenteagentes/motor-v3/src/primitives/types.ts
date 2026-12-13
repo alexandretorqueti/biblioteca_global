@@ -12,6 +12,13 @@ export interface PrimitiveContext {
   projectSlug: string
   repoPath: string
   worktreePath: string
+  /**
+   * Modo urgente (2026-12-12): `worktreePath === repoPath` — o workspace
+   * autorizado é o próprio diretório-base, sob a lock única `urgente-<taskId>`.
+   * Libera os controles 1/2 do worktreeGuard (npm/build na base) e seleciona o
+   * briefing de caminho do regime urgente. Somente a lane urgente define isto.
+   */
+  allowBaseWorkspace?: boolean
   branchName: string
   baseCommitSha?: string
   baselineRunId?: number
