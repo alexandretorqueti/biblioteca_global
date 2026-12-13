@@ -23,10 +23,11 @@ import { Roles } from "../../common/decorators/roles.decorator"
 import { JwtAuthGuard } from "../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../common/guards/project-scope.guard"
 import { RolesGuard } from "../../common/guards/roles.guard"
+import { VitrineAdminProjetoGuard } from "./vitrine-admin-projeto.guard"
 import { VitrineCuponsCreditoService } from "./vitrine-cupons-credito.service"
 
 @Controller("vitrine/admin")
-@UseGuards(JwtAuthGuard, ProjectScopeGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, ProjectScopeGuard, RolesGuard, VitrineAdminProjetoGuard)
 export class VitrineCuponsEstornoController {
   constructor(private readonly creditos: VitrineCuponsCreditoService) {}
 

@@ -486,6 +486,15 @@ export class VitrineIaEscopo implements ExtensaoEscopoCrud {
       if (typeof valores.codigo === "string") {
         valores.codigo = normalizarCodigoCupom(valores.codigo)
       }
+      // `validade` chega como string ISO (contrato shared) e a coluna
+      // `datetime` do Drizzle exige Date — sem esta conversão o INSERT/UPDATE
+      // morre em mapToDriverValue (valor não-Date) com HTTP 500. Descoberto
+      // pelo E2E da jornada de cupons (1269/S7). String inválida (impossível
+      // pelo contrato Zod) permanece intacta para o erro explícito do driver.
+      if (typeof valores.validade === "string") {
+        const data = new Date(valores.validade)
+        if (!Number.isNaN(data.getTime())) valores.validade = data
+      }
       return
     }
     if (getTableName(tabela) !== VitrineIaEscopo.TABELA_INTEGRACOES) return

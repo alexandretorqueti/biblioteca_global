@@ -47,6 +47,7 @@ import { VitrinePublicaModule } from "../vitrine-publica.module"
 import { JwtAuthGuard } from "../../../common/guards/jwt-auth.guard"
 import { ProjectScopeGuard } from "../../../common/guards/project-scope.guard"
 import { RolesGuard } from "../../../common/guards/roles.guard"
+import { VitrineAdminProjetoGuard } from "../vitrine-admin-projeto.guard"
 
 type Registro = Record<string, unknown>
 
@@ -840,8 +841,13 @@ describe("VitrineCuponsAdminService.listarUsos", () => {
 describe("VitrineCuponsAdminController", () => {
   it("prefixo estático e stack de guards completa", () => {
     expect(Reflect.getMetadata("path", VitrineCuponsAdminController)).toBe("vitrine/admin/cupons")
+    // Stack atualizada pela S7 (tarefa 1269): + VitrineAdminProjetoGuard — o
+    // E2E provou que ProjectScopeGuard sozinho NÃO restringe a superfície
+    // `vitrine/admin/*` ao projeto da vitrine (admin de outro projeto lia a
+    // fila). Padrão pricing-ssot R3; guard roda depois de Jwt (authClaims) e
+    // Roles. Ver evidência docs/evidencias/tarefa-1269-st7-*.md.
     const guards = Reflect.getMetadata("__guards__", VitrineCuponsAdminController) as unknown[]
-    expect(guards).toEqual([JwtAuthGuard, ProjectScopeGuard, RolesGuard])
+    expect(guards).toEqual([JwtAuthGuard, ProjectScopeGuard, RolesGuard, VitrineAdminProjetoGuard])
   })
 
   it("leituras: admin/gerente/operador; transições: SOMENTE admin", () => {
