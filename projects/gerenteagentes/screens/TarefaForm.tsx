@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react"
 import { AddTaskRounded } from "@mui/icons-material"
-import { Alert, Box, Button, CircularProgress, MenuItem, Stack, TextField } from "@mui/material"
+import { Alert, Box, Button, Checkbox, CircularProgress, FormControlLabel, MenuItem, Stack, TextField } from "@mui/material"
 import { montarOpcoesDependencia } from "../src/shared/tarefa-dependencia-opcoes"
 
 export interface TarefaFormProjeto {
@@ -16,6 +16,8 @@ export interface TarefaFormValues {
   dependsOnTaskIds: number[]
   /** Id da funcionalidade selecionada ("" = sem funcionalidade). */
   funcionalidadeId: string
+  /** Modo urgente: execução direta na base, sem análise (só para tipo desenvolvimento). */
+  urgente: boolean
 }
 
 /** Linha de funcionalidade exibida no select do formulário (shape do GET /gerenteagentes/funcionalidades). */
@@ -79,6 +81,14 @@ export default function TarefaForm({
   const [descricao, setDescricao] = useState("")
   const [tipo, setTipo] = useState<TarefaFormValues["tipo"]>("desenvolvimento")
   const [dependsOnTaskIds, setDependsOnTaskIds] = useState<number[]>([])
+  const [urgente, setUrgente] = useState(false)
+
+  // A API recusa urgente com tipo != desenvolvimento (400 honesto na criação);
+  // o formulário espelha a regra: trocar o tipo descarta a marca de urgência.
+  const trocarTipo = (novoTipo: TarefaFormValues["tipo"]) => {
+    setTipo(novoTipo)
+    if (novoTipo !== "desenvolvimento") setUrgente(false)
+  }
 
   const errosCampos = useMemo(() => {
     const erros: string[] = []
@@ -89,7 +99,7 @@ export default function TarefaForm({
 
   const submit = async () => {
     if (errosCampos.length > 0 || loading) return
-    const result = await onSubmit({ projetoId, titulo: titulo.trim(), descricao: descricao.trim(), tipo, dependsOnTaskIds, funcionalidadeId })
+    const result = await onSubmit({ projetoId, titulo: titulo.trim(), descricao: descricao.trim(), tipo, dependsOnTaskIds, funcionalidadeId, urgente })
     if (result === false) return
     setProjetoId("")
     setTitulo("")
@@ -97,6 +107,7 @@ export default function TarefaForm({
     setTipo("desenvolvimento")
     setDependsOnTaskIds([])
     setFuncionalidadeId("")
+    setUrgente(false)
   }
 
   // Opções de dependência via módulo canônico (task-p2-1265): filtro do
@@ -129,7 +140,7 @@ export default function TarefaForm({
         </TextField>
         <TextField
           select label="Tipo de tarefa" value={tipo}
-          onChange={(e) => setTipo(e.target.value as TarefaFormValues["tipo"])}
+          onChange={(e) => trocarTipo(e.target.value as TarefaFormValues["tipo"])}
           required fullWidth inputProps={{ "data-testid": "input-tipo" }}
         >
           {TIPO_TAREFA_OPTIONS.map((opcao) => <MenuItem key={opcao.value} value={opcao.value}>{opcao.label}</MenuItem>)}
@@ -160,6 +171,16 @@ export default function TarefaForm({
       <TextField
         label="Descrição" value={descricao} onChange={(e) => setDescricao(e.target.value)}
         multiline rows={3} fullWidth inputProps={{ "data-testid": "input-descricao" }}
+      />
+      <FormControlLabel
+        control={
+          <Checkbox
+            checked={urgente} onChange={(e) => setUrgente(e.target.checked)}
+            disabled={tipo !== "desenvolvimento"}
+            inputProps={{ "data-testid": "input-urgente" }}
+          />
+        }
+        label="Urgente (execução direta na base, sem análise)"
       />
       <Box>
         <Button

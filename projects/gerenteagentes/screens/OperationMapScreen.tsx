@@ -1244,7 +1244,7 @@ export default function OperationMapScreen() {
     setNewTaskError(null)
     try {
       const created = await bundle.http.request<Record<string, unknown>>("POST", "/gerenteagentes/tarefas", {
-        body: { projeto_id: Number(values.projetoId), titulo: values.titulo, descricao: values.descricao || null, tipo: values.tipo, dependsOnTaskIds: values.dependsOnTaskIds, funcionalidadeId: values.funcionalidadeId ? Number(values.funcionalidadeId) : undefined },
+        body: { projeto_id: Number(values.projetoId), titulo: values.titulo, descricao: values.descricao || null, tipo: values.tipo, dependsOnTaskIds: values.dependsOnTaskIds, urgente: values.urgente, funcionalidadeId: values.funcionalidadeId ? Number(values.funcionalidadeId) : undefined },
         auth: "access",
       })
       setNewTaskOpen(false)

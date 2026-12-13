@@ -87,6 +87,7 @@ export default function NovaTarefaScreen(): ReactNode {
           descricao: values.descricao || null,
           tipo: values.tipo,
           dependsOnTaskIds: values.dependsOnTaskIds,
+          urgente: values.urgente,
         }),
       })
 
