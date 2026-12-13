@@ -6,7 +6,8 @@
  *
  * Sinks:
  * - stdout (console.log estruturado)
- * - (futuro) tabela motor_event_log via DrizzleDb
+ * - motor_event_log via `MySqlEventLogger` (D8 — task-p2-1279/2148; injetado
+ *   em start.ts, desligável com MOTOR_EVENT_LOG_DB_SINK=0)
  *
  * Cada entrada carrega: taskId, subtaskId, model, generation, timestamp, correlationId.
  */

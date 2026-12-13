@@ -20,6 +20,7 @@ import mysql from 'mysql2/promise'
 import * as schema from './db/schema.js'
 import { MessageBus } from './bus/MessageBus.js'
 import { EventLogger } from './bus/EventLogger.js'
+import { MySqlEventLogger } from './bus/MySqlEventLogger.js'
 import { CatalogLoader } from './catalog/CatalogLoader.js'
 import { CatalogAdminService, CatalogNotFoundError, CatalogValidationError, type CatalogEntity } from './catalog/CatalogAdminService.js'
 import { EventClassifier } from './classifier/EventClassifier.js'
@@ -225,6 +226,12 @@ async function start() {
   console.log('[Motor v3] Inicializando MessageBus...')
   bus = new MessageBus()
   const logger = new EventLogger()
+  // D8 (auditoria do catálogo, task-p2-1279/2148): trilha de mensagens
+  // persistida em `motor_event_log` (append-only, best-effort — o sink nunca
+  // derruba o bus). Kill-switch operacional: MOTOR_EVENT_LOG_DB_SINK=0.
+  if (process.env.MOTOR_EVENT_LOG_DB_SINK !== '0') {
+    logger.addSink(new MySqlEventLogger(pool).sink)
+  }
   bus.use(logger)
   console.log('[Motor v3] MessageBus inicializado')
 

@@ -272,3 +272,32 @@ acionadas automaticamente pelo Motor v3.
   próxima tentativa usa o próximo modelo habilitado. O log operacional registra
   cada modelo, sua falha observável e o último erro, em vez de apenas
   "tentativas esgotadas".
+
+### 13/12/2026 — sink de `motor_event_log` no EventLogger (D8, task-p2-1279 / subtarefa 2148)
+
+- Auditado (analise-task-1279, D8): a tabela `motor_event_log` existia no
+  schema e no bootstrap, mas nenhum INSERT no código — a trilha de mensagens
+  vivia só em memória/stdout, e "consultar as tabelas para saber o que
+  aconteceu" não fechava o ciclo de observabilidade do catálogo.
+- Entregue: `src/bus/MySqlEventLogger.ts` — `LogSink` append-only (somente
+  INSERT; sem UPDATE/DELETE/DDL) com `direction`, `message_type`,
+  `tarefa_id`, `subtarefa_id`, `model`, `generation`, `correlation_id`,
+  `payload_json`, `created_at`. Injetado em `start.ts` junto ao
+  `EventLogger` do MessageBus.
+- Guarda de payload: JSON serializado acima de 50k chars vira marcador
+  `{truncated, chars, preview}` com início+FIM preservados via
+  `truncateResultadoUtf8` (marcadores como `::DONE::` vivem na última linha);
+  payload circular vira `{serializationError, keys}`; campos VARCHAR são
+  cortados por BYTES (limite de coluna MySQL, não `.length`).
+- Resiliência: o sink nunca lança. Falhas de banco são contabilizadas
+  (`stats()`) e avisos suprimidos por surto (1ª falha + a cada N
+  consecutivas, padrão MEMORY 2026-12-04), sem spam por mensagem e sem
+  derrubar o bus (o `EventLogger.onMessage` ainda é a segunda barreira).
+- Kill-switch operacional: `MOTOR_EVENT_LOG_DB_SINK=0` desliga o sink de
+  banco no boot (stdout/memória permanecem).
+- Retenção: o log é de alto volume e NÃO há expurgo embutido; limpeza é
+  operação de manutenção (`DELETE ... WHERE created_at < ...`), nunca do
+  sink. Índices adicionais só quando aparecer padrão de consulta real.
+- Testes: `test/event-log-db-sink.test.ts` (6 casos, MySQL real em database
+  scratch, DDL fiel a SHOW CREATE da base de produção) + `test/bus.test.ts`
+  (17) verdes; typecheck limpo.
