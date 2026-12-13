@@ -14,6 +14,7 @@ import type { GovernedFailureHandler } from '../governance/GovernedFailureHandle
 import type { FeatureFixExhaustedHook } from '../features/feature-fix-exhausted.js'
 import type { LoopAbortSignal } from '../execution/ReadLoopGuard.js'
 import { buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
+import { buildExternalEvidenceRebriefMessage } from '../shared/completionKindBriefing.js'
 import {
   classifyFailureSignature,
   isBudgetFailureSignature,
@@ -367,6 +368,11 @@ export class WorkerLauncher {
     // nudges de protocolo nem consome tentativas da cadeia enquanto houver
     // orçamento — subtarefa 2134).
     let budgetRecoveries = 0
+    // Contador PRÓPRIO de re-briefs de evidência external_operation (2147):
+    // violação de protocolo com ::DONE:: presente não é falha de capacidade do
+    // modelo — merece uma correção na MESMA sessão (tentativa estornada) antes
+    // de queimar tentativa da cadeia.
+    let externalEvidenceRebriefs = 0
     let wrongCheckoutDiagnostic: WrongCheckoutDiagnostic | undefined
     let reusableSessionModel: string | undefined
     let legacyEvidenceRebriefIssued = false
@@ -925,6 +931,27 @@ export class WorkerLauncher {
         if (hasDoneMarker) {
           if (completionKind === 'external_operation' && !hasExternalOperationEvidence(response)) {
             lastError = 'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.'
+            // Incidente 2147 (tarefa 1276, 2026-12-12): o agente concluiu o
+            // trabalho e emitiu ::DONE::, mas sem os rótulos literais — e o laço
+            // queimava a tentativa e promovia modelo, quando o precedente 3675
+            // (sessão recuperada) já re-brieFA na mesma sessão. Aqui o trabalho
+            // está fresco no contexto: ensina o formato UNA VEZ na MESMA sessão
+            // com a tentativa estornada (padrão parede-orçamento/rework-review);
+            // descumprimento reiterado cai no comportamento histórico (queima e
+            // escala com correctiveContext).
+            if (externalEvidenceRebriefs < 1 && context.sessionId) {
+              externalEvidenceRebriefs++
+              context.logger?.warn('[WorkerLauncher] ::DONE:: de external_operation sem rótulos de evidência; re-brief corretivo na MESMA sessão (tentativa estornada)', {
+                attempts,
+                model,
+              })
+              failures.push({ attempt: attempts, ...(model ? { model } : {}), error: `${lastError} (re-brief único na mesma sessão)` })
+              continuationPrompt = buildExternalEvidenceRebriefMessage()
+              reusableSessionModel = model
+              attempts--
+              context.generation++
+              continue
+            }
             failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
             correctiveContext = lastError
             reusableSessionModel = model
@@ -1376,12 +1403,7 @@ export class WorkerLauncher {
       return null
     }
     try {
-      const message = [
-        'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.',
-        'Reescreva o relatório final com duas seções rotuladas e não vazias — "O que foi feito" (aceita também "What was done") e "Como verificar" ("How to verify") —, em texto puro, negrito ou cabeçalho Markdown.',
-        'Não refaça o trabalho nem altere código apenas para produzir evidência: liste os comandos e ações já executados nesta sessão e o caminho independente para conferir cada resultado. Mantenha ::DONE:: na última linha.',
-        'Esta é uma reorientação corretiva única nesta sessão.',
-      ].join('\n')
+      const message = buildExternalEvidenceRebriefMessage()
       const sendResult = await sendMessage.handler(context, { message })
       if (!sendResult.success) return failed('envio', { error: sendResult.error })
       const waitResult = await waitForCompletion.handler(context, { timeoutMs: this.config.timeoutMs })

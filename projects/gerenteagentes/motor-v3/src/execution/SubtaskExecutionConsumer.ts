@@ -4,7 +4,7 @@ import { access } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { buildPathRestrictionBriefing, buildUrgentPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
-import { NO_CHANGES_MARKER_SENTENCE, buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
+import { buildCompletionKindBriefing, completionKindProtocolGuard } from '../shared/completionKindBriefing.js'
 import { DEV_UNCERTAINTY_INSTRUCTION } from '../shared/devUncertaintyInstruction.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
 import type { OperationLogEntry, OperationLogger } from '../commands/OperationLogger.js'
@@ -1355,9 +1355,15 @@ export class SubtaskExecutionConsumer {
           const restriction = urgentWorkspace
             ? buildUrgentPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
             : buildPathRestrictionBriefing(workspacePath, [context.repoPath, context.repoPathHost])
-          const header = resolved.text.includes('RESTRICAO ABSOLUTA DE CAMINHO')
+          const baseHeader = resolved.text.includes('RESTRICAO ABSOLUTA DE CAMINHO')
             ? resolved.text
             : `${resolved.text}\n${restriction}`
+          // O template gerenciado substitui o header, mas o contrato de
+          // completion_kind é invariante dele — incidente 2147 (1276): o gate
+          // cobrava rótulos de external_operation que o template nunca ensinou,
+          // recusando ::DONE:: legítimo e promovendo modelo à toa.
+          const invariant = completionKindProtocolGuard(resolved.text, context.completionKind)
+          const header = invariant.length ? `${baseHeader}\n${invariant.join('\n')}` : baseHeader
           return { header, context: hardcoded.context, scopeEvidence: this.scopeEvidence(context) }
         }
       } catch (error) {
@@ -1401,22 +1407,7 @@ export class SubtaskExecutionConsumer {
       'Siga a disciplina de leitura de código do seu AGENTS.md: grep primeiro, read com offset/limit depois, nunca reler arquivo inteiro.',
       ...generationNote,
       `Classificação da subtarefa (completion_kind): ${context.completionKind ?? 'legado/ausente'}`,
-      ...(['analysis', 'no_code_change'].includes(context.completionKind ?? '')
-        ? [
-            'Esta subtarefa é analítica/sem alteração de código. Entregue o resultado solicitado sem modificar o Git.',
-            NO_CHANGES_MARKER_SENTENCE,
-            'Entregue o relatório de validação por extenso (comandos executados e respectivos resultados) e finalize com ::DONE:: ::NO_CHANGES:: na última linha.',
-          ]
-        : context.completionKind === 'external_operation'
-          ? [
-              'Esta subtarefa depende de uma operação externa e não exige diff Git.',
-              'Antes de ::DONE::, responda obrigatoriamente com evidência estruturada em duas linhas: "O que foi feito: <ação executada>" e "Como verificar: <passos, comando, URL, estado ou outro critério observável>".',
-              '::DONE:: sozinho, ou sem os dois campos preenchidos, será recusado e a subtarefa será reenviada para retry.',
-            ]
-        // code_change e legado/NULL: o gate aceita entrega sem diff (marcador,
-        // base já entregue, evidência legacy), então o briefing precisa ensinar
-        // o protocolo — incidente 1718: o gate cobrava um marcador nunca ensinado.
-        : buildNoChangesInstruction()),
+      ...buildCompletionKindBriefing(context.completionKind),
       'Ao terminar e validar, inclua o marcador ::DONE:: na resposta final.',
       // D8/T12: o bloco canônico é o mesmo da versão publicada (migration 0121)
       // e da gramática parseada por src/review/devUncertainty.ts — fonte única.
