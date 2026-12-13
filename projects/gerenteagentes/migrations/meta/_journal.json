@@ -932,6 +932,13 @@
       "when": 1797475200000,
       "tag": "0131_motor_catalogo_provider_budget",
       "breakpoints": true
+    },
+    {
+      "idx": 133,
+      "version": "5",
+      "when": 1797561600000,
+      "tag": "0132_motor_catalogo_setup_alertas",
+      "breakpoints": true
     }
   ]
 }

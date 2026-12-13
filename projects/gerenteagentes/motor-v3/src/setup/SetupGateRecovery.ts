@@ -1,5 +1,6 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
+import { routeSetupAlert } from './setupAlertRouting.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { SETUP_TASK_PREFIX } from './SetupCompletionConsumer.js'
 
@@ -361,26 +362,38 @@ export async function handleSetupGateRecovery(
         console.warn(
           `[Motor v3] SetupGateRecovery: missão de setup re-disparada (projeto=${facts.slug ?? facts.projectId} sub-motivo=${hold.state} tentativa=${redispatchAttempt}/${redispatchMaxAttempts}) — outbox TASK_ENQUEUED ${message.messageId}`,
         )
-        await insertDeduplicatedChatMessage(
+        // D6 (2152): aviso roteável por catálogo (E70_SETUP_GATE_RECOVERED, seed
+        // 0132, flag governed_failure_setup_gate_recovered). Flag desligada/handler
+        // ausente/ação non-terminal = INSERT legado exatamente como antes.
+        const redispatchMarker = setupRedispatchMarker(facts.projectId, redispatchAttempt)
+        const redispatchTexto = [
+          '🔁 **Setup do projeto re-disparado automaticamente pelo motor**',
+          '',
+          `**Tarefa retida:** ${input.taskExternalId}`,
+          `**Projeto:** ${facts.slug ?? `#${facts.projectId}`}`,
+          `**Sub-motivo:** ${hold.state}`,
+          `**Missão de setup:** ${setupExternalId} (tentativa ${redispatchAttempt} de ${redispatchMaxAttempts})`,
+          '',
+          `As tarefas do projeto seguem retidas em espera de capacidade até o setup ser verificado (backoff entre tentativas: ${redispatchBackoffMinutes} min).`,
+          '',
+          redispatchMarker,
+        ].join('\n')
+        const routedRedispatch = await routeSetupAlert({
+          point: 'setup_gate_recovered',
+          code: 'SETUP_GATE_RECOVERED',
+          message: `Missao de setup re-disparada pelo gate (projeto=${facts.slug ?? facts.projectId} sub-motivo=${hold.state} tentativa=${redispatchAttempt}).`,
           pool,
-          input.databaseTaskId,
-          setupRedispatchMarker(facts.projectId, redispatchAttempt),
-          [
-            '🔁 **Setup do projeto re-disparado automaticamente pelo motor**',
-            '',
-            `**Tarefa retida:** ${input.taskExternalId}`,
-            `**Projeto:** ${facts.slug ?? `#${facts.projectId}`}`,
-            `**Sub-motivo:** ${hold.state}`,
-            `**Missão de setup:** ${setupExternalId} (tentativa ${redispatchAttempt} de ${redispatchMaxAttempts})`,
-            '',
-            `As tarefas do projeto seguem retidas em espera de capacidade até o setup ser verificado (backoff entre tentativas: ${redispatchBackoffMinutes} min).`,
-            '',
-            setupRedispatchMarker(facts.projectId, redispatchAttempt),
-          ].join('\n'),
-        ).catch(error => {
-          console.warn('[Motor v3] SetupGateRecovery: falha ao gravar aviso de re-disparo no chat:', error instanceof Error ? error.message : error)
-          return null
+          databaseTaskId: input.databaseTaskId,
+          taskId: input.taskExternalId,
+          marker: redispatchMarker,
+          texto: redispatchTexto,
         })
+        if (!routedRedispatch) {
+          await insertDeduplicatedChatMessage(pool, input.databaseTaskId, redispatchMarker, redispatchTexto).catch(error => {
+            console.warn('[Motor v3] SetupGateRecovery: falha ao gravar aviso de re-disparo no chat:', error instanceof Error ? error.message : error)
+            return null
+          })
+        }
       } else {
         // Perdeu a corrida (outro ciclo já re-disparou) ou estado mudou.
         result.redispatchSkippedReason = 'backoff'
@@ -418,13 +431,25 @@ export async function handleSetupGateRecovery(
         maxAttempts: redispatchMaxAttempts,
         marker,
       })
-      const created = await insertDeduplicatedChatMessage(pool, input.databaseTaskId, marker, texto).catch(error => {
+      // D6 (2152): alerta de janela roteável por catálogo (E71_SETUP_BLOCKED,
+      // flag governed_failure_setup_gate_blocked); fallback legado preservado.
+      const routedAlert = await routeSetupAlert({
+        point: 'setup_gate_blocked',
+        code: 'SETUP_BLOCKED',
+        message: `Setup do projeto retido (projeto=${facts.slug ?? facts.projectId} sub-motivo=${hold.state}) — alerta unico por janela.`,
+        pool,
+        databaseTaskId: input.databaseTaskId,
+        taskId: input.taskExternalId,
+        marker,
+        texto,
+      })
+      const created = routedAlert ? null : await insertDeduplicatedChatMessage(pool, input.databaseTaskId, marker, texto).catch(error => {
         console.warn('[Motor v3] SetupGateRecovery: falha ao gravar alerta no chat:', error instanceof Error ? error.message : error)
         return null
       })
-      result.alerted = created != null
+      result.alerted = routedAlert || created != null
       console.warn(
-        `[Motor v3] SetupGateRecovery: ALERTA setup retido (projeto=${facts.slug ?? facts.projectId} sub-motivo=${hold.state} desde=${waitSince ? new Date(waitSince).toISOString() : 'n/d'} alerta=${created ? 'emitido' : 'deduplicado'})`,
+        `[Motor v3] SetupGateRecovery: ALERTA setup retido (projeto=${facts.slug ?? facts.projectId} sub-motivo=${hold.state} desde=${waitSince ? new Date(waitSince).toISOString() : 'n/d'} alerta=${routedAlert ? 'catalogo' : created ? 'emitido' : 'deduplicado'})`,
       )
     }
   }

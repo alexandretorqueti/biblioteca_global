@@ -1,6 +1,7 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
+import { chatAlertExists, getSetupAlertHandler, routeSetupAlert } from './setupAlertRouting.js'
 import type { QueueMessage } from '../queue/index.js'
 import {
   REQUIRED_SETUP_ARTIFACTS,
@@ -343,8 +344,11 @@ export function buildSetupReconciliationChatText(
   return lines.join('\n')
 }
 
-/** INSERT idempotente por marcador (padrão blockerChatAlert); best-effort. */
-async function insertSetupReconciliationChatAlert(
+/**
+ * INSERT idempotente por marcador (padrão blockerChatAlert); best-effort.
+ * Exportado para regressão de paridade D6 (subtarefa 2152).
+ */
+export async function insertSetupReconciliationChatAlert(
   pool: Pool,
   databaseTaskId: number,
   slug: string,
@@ -353,7 +357,27 @@ async function insertSetupReconciliationChatAlert(
 ): Promise<void> {
   try {
     const texto = buildSetupReconciliationChatText(slug, outcome, reasons)
-    const created = await insertDeduplicatedChatMessage(pool, databaseTaskId, setupReconciliationMarker(slug, outcome), texto)
+    const marker = setupReconciliationMarker(slug, outcome)
+    // D6 (2152): alerta roteável (verified→E72_SETUP_RECONCILED / failed→
+    // E71_SETUP_BLOCKED; flag governed_failure_setup_reconciled). Pré-checagem
+    // espelha o no-op de dedup legado (marcador estável por slug+outcome); sem
+    // handler/flag desligada o INSERT abaixo continua o único caminho.
+    if (getSetupAlertHandler() && (await chatAlertExists(pool, databaseTaskId, marker))) {
+      console.log(`[Motor v3] reconcileSetupCompletion: alerta de setup (${outcome}) já existente no chat da tarefa ${databaseTaskId} — deduplicado.`)
+      return
+    }
+    const routed = await routeSetupAlert({
+      point: 'setup_reconciled',
+      code: outcome === 'verified' ? 'SETUP_RECONCILED' : 'SETUP_BLOCKED',
+      message: `Reconciliacao de conclusao do setup '${slug}' -> ${outcome}.`,
+      pool,
+      databaseTaskId,
+      taskId: `${SETUP_TASK_PREFIX}${slug}`,
+      marker,
+      texto,
+    })
+    if (routed) return
+    const created = await insertDeduplicatedChatMessage(pool, databaseTaskId, marker, texto)
     if (!created) {
       console.log(`[Motor v3] reconcileSetupCompletion: alerta de setup (${outcome}) já existente no chat da tarefa ${databaseTaskId} — deduplicado.`)
     }

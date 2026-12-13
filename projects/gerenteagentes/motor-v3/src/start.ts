@@ -57,6 +57,7 @@ import { DeployConsumer } from './deploy/DeployConsumer.js'
 import { DeployOrphanBatchReconcilerCycle } from './deploy/DeployOrphanBatchReconcilerCycle.js'
 import { HeldIntegrationQueueReconciler } from './deploy/HeldIntegrationQueueReconciler.js'
 import { SetupCompletionConsumer } from './setup/SetupCompletionConsumer.js'
+import { setSetupAlertHandler } from './setup/setupAlertRouting.js'
 import { SetupCompletionSweeper } from './setup/SetupCompletionSweeper.js'
 import { DeployRepository } from './deploy/DeployRepository.js'
 import { dispatchDeployResultFallback } from './deploy/DeployResultCallback.js'
@@ -292,6 +293,10 @@ async function start() {
     // preserva o fallback legado e permite rollback sem restart.
     flagResolver: createGovernanceFlagResolver(pool),
   })
+  // D6 (2152): os pontos de setup são funções de módulo (pool por argumento), sem
+  // construtor para injetar o handler — registro via registry do módulo, o mesmo
+  // padrão de holder late-bound usado para DeployRepository/primitivas em 2150.
+  setSetupAlertHandler(governedFailureHandler)
   console.log('[Motor v3] Monitor Bridge inicializado')
 
   // 8. Fila durável e coordenador (opt-in até RabbitMQ/outbox estarem ativos)

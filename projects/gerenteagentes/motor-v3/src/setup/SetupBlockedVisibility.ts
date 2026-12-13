@@ -1,6 +1,7 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
+import { chatAlertExists, getSetupAlertHandler, routeSetupAlert } from './setupAlertRouting.js'
 import type { FsLike } from './ProjectSetupGate.js'
 import { reconcileSetupCompletion, SETUP_TASK_PREFIX, type SetupReconciliationResult } from './SetupCompletionConsumer.js'
 
@@ -345,7 +346,11 @@ export function buildSetupStagnationAlertText(input: {
  * status fora dos candidatos, sem âncora, dentro do limiar, transição nesta
  * mesma passagem (âncora=now) ou alerta já existente na janela (dedup).
  */
-async function maybeAlertSetupStagnation(
+/**
+ * Exportado para regressão de paridade D6 (subtarefa 2152) — o caminho de
+ * produção continua sendo `reconcileSetupBlockedVisibility`.
+ */
+export async function maybeAlertSetupStagnation(
   pool: Pool,
   row: VisibilityRow,
   slug: string,
@@ -385,10 +390,30 @@ async function maybeAlertSetupStagnation(
       setupError: outcome.status === 'blocked' && row.setup_error ? String(row.setup_error) : null,
       marker,
     })
-    const created = await insertDeduplicatedChatMessage(pool, taskId, marker, texto)
-    if (!created) {
-      // Redelivery/dentro da mesma janela: alerta já existe no chat — no-op.
+    // D6 (2152): alerta roteável (E71_SETUP_BLOCKED, flag governed_failure_setup_stagnation).
+    // Pré-checagem espelha o no-op de dedup do INSERT legado para não reemitir
+    // evento de auditoria/ocorrência a cada passagem dentro da mesma janela.
+    if (getSetupAlertHandler() && (await chatAlertExists(pool, taskId, marker))) {
       return
+    }
+    const routed = await routeSetupAlert({
+      point: 'setup_stagnation',
+      code: 'SETUP_BLOCKED',
+      message: `Setup estagnado (slug=${slug} status=${outcome.status} limiar=${thresholdHours}h).`,
+      pool,
+      databaseTaskId: taskId,
+      taskId: taskExternalId,
+      marker,
+      texto,
+    })
+    if (routed) {
+      // Catálogo assumiu o alerta (terminal + executado) — trilha segue abaixo.
+    } else {
+      const created = await insertDeduplicatedChatMessage(pool, taskId, marker, texto)
+      if (!created) {
+        // Redelivery/dentro da mesma janela: alerta já existe no chat — no-op.
+        return
+      }
     }
     console.warn(
       `[SetupBlockedVisibility] ALERTA estagnacao slug=${slug} status=${outcome.status} ` +

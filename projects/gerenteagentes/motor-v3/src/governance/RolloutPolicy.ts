@@ -36,6 +36,13 @@ export const GOVERNED_FAILURE_POINTS = [
   // os escritores canônicos como fallback.
   'provider_config_unresolved',
   'development_budget_exhausted',
+  // AUDITORIA-CATALOGO §10 (task-p2-1279/2152): D6 — alertas/visibilidade do
+  // módulo setup (E70/E71/E72, seed 0132) roteados por catálogo com o
+  // insertDeduplicatedChatMessage canônico como fallback em cada ponto.
+  'setup_gate_recovered',
+  'setup_gate_blocked',
+  'setup_stagnation',
+  'setup_reconciled',
 ] as const
 
 export type GovernedFailurePoint = typeof GOVERNED_FAILURE_POINTS[number]
