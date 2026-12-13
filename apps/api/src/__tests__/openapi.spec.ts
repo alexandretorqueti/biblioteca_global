@@ -27,6 +27,16 @@ import "reflect-metadata"
 process.env.PSP_PROVIDER ??= "mercadopago"
 process.env.PSP_API_URL ??= "https://api.mercadopago.com"
 process.env.PSP_TIMEOUT_MS ??= "10000"
+// JWT_SECRET idem: o AuthModule exige o segredo no compile; valor fictício
+// só para o teste (nunca usado para assinar token real).
+process.env.JWT_SECRET ??= "jwt-secret-ficticio-de-teste"
+// MYSQL_* idem: o DatabaseModule cria o pool no compile (conexão é lazy —
+// nenhum banco real é tocado por este teste).
+process.env.MYSQL_HOST ??= "127.0.0.1"
+process.env.MYSQL_PORT ??= "3306"
+process.env.MYSQL_USER ??= "usuario-ficticio-de-teste"
+process.env.MYSQL_PASSWORD ??= "senha-ficticia-de-teste"
+process.env.MYSQL_DATABASE ??= "banco-ficticio-de-teste"
 
 import { type INestApplication } from "@nestjs/common"
 import { METHOD_METADATA, PATH_METADATA } from "@nestjs/common/constants"
