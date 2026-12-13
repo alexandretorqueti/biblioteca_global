@@ -3,6 +3,7 @@ import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
 import type { FsLike } from './ProjectSetupGate.js'
 import { reconcileSetupCompletion, SETUP_TASK_PREFIX, type SetupReconciliationResult } from './SetupCompletionConsumer.js'
+import { routeSetupGovernedEvent } from './GovernedSetupRouter.js'
 
 /**
  * Tarefa 1202 (subtarefa 1) — Visibilidade de setup BLOQUEADO (incidente
@@ -89,6 +90,13 @@ export interface SetupBlockedVisibilityOptions {
    * `MOTOR_SETUP_STAGNATION_HOURS` lido em start.ts).
    */
   stagnationHours?: number
+  /**
+   * D6 (auditoria Catálogo de Eventos, 13/12/2026): roteador governado do
+   * evento `setup_blocked` (estagnação/visibilidade). Best-effort: ausente =
+   * no-op; o alerta legado via insertDeduplicatedChatMessage permanece a
+   * autoridade.
+   */
+  governedFailureHandler?: import('../governance/GovernedFailureHandler.js').GovernedFailureHandler
 }
 
 export interface SetupBlockedVisibilitySummary {
@@ -394,6 +402,15 @@ async function maybeAlertSetupStagnation(
       `[SetupBlockedVisibility] ALERTA estagnacao slug=${slug} status=${outcome.status} ` +
       `horas=${stagnation.hours.toFixed(1)} limiar=${thresholdHours}h janela=${marker} origin=${origin}`,
     )
+    // D6 (auditoria): evento governado setup_blocked (best-effort; o alerta
+    // legado acima permanece a autoridade do chat).
+    await routeSetupGovernedEvent(options.governedFailureHandler, 'setup_blocked', {
+      taskId: taskExternalId,
+      databaseTaskId: taskId,
+      slug,
+      reason: `Setup estagnado em ${outcome.status} ha ${stagnation.hours.toFixed(1)}h (limiar ${thresholdHours}h, janela ${marker}).`,
+      metadata: { status: outcome.status, hours: stagnation.hours, thresholdHours, windowMarker: marker, origin },
+    })
     if (options.taskEvents) {
       try {
         await options.taskEvents.record(taskExternalId, 'setup_stagnation_alerted', 'motor', {

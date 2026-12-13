@@ -148,6 +148,10 @@ export async function alertFeatureSyncConflict(
     }
     const marker = featureSyncConflictMarker(funcionalidadeId, baseSha)
     const texto = buildFeatureSyncConflictText({ ...input, funcionalidadeId, baseSha, featSha, slug, taskIdContext })
+    // D7 (auditoria Catálogo de Eventos, 13/12/2026): este é o "alerta-only" legado
+    // da GF8 — por design até a flag MOTOR_FEATURES_AUTOFIX_ENABLED ligar a reação
+    // governada `feature_sync_conflict` (1→criar tarefa de correção, 2→chat_notify)
+    // via emitFeatureEvent. Até lá, este insert é a autoridade do alerta.
     const created = await insertDeduplicatedChatMessage(pool, databaseTaskId, marker, texto)
     if (!created) {
       log('feature_sync_conflict_alert_deduplicated', { marker, taskIdContext })

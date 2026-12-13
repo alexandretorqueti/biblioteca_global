@@ -911,6 +911,13 @@
       "when": 1797216000000,
       "tag": "0128_motor_tarefas_urgente",
       "breakpoints": true
+    },
+    {
+      "idx": 130,
+      "version": "5",
+      "when": 1797302400000,
+      "tag": "0129_auditoria_catalogo_eventos_reacoes",
+      "breakpoints": true
     }
   ]
 }

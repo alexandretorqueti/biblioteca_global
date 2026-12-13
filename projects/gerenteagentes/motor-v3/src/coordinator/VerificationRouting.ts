@@ -295,6 +295,10 @@ export async function insertVerificationChatMessage(
   routing: VerificationRoutingResult | null,
 ): Promise<{ id: number; texto: string } | null> {
   const texto = buildVerificationChatText({ taskId: externalTaskId, ...outcome }, routing)
+  // D7 (auditoria Catálogo de Eventos, 13/12/2026): alerta direto = fallback
+  // legítimo; a ação de catálogo equivalente é `chat_notify`. O veredito de
+  // verificação não tem evento de catálogo próprio ainda — este insert é a
+  // autoridade até um evento verification_verdict ser catalogado.
   return insertDeduplicatedChatMessage(connection, databaseTaskId, verificationChatMarker(externalTaskId), texto)
 }
 

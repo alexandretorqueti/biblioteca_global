@@ -12,6 +12,7 @@ import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { MySqlDevelopmentExecutionRepository } from './DevelopmentExecutionRepository.js'
 import type { SubtaskExecutionConsumer } from './SubtaskExecutionConsumer.js'
 import type { WorkerConsoleAdapter } from './WorkerConsoleAdapter.js'
+import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 
 interface RecoveryRow extends RowDataPacket {
   session_id: number
@@ -49,6 +50,13 @@ export interface DevelopmentSessionRecoveryConfig {
   maxNoProgressTouches?: number
   noProgressAlertThreshold?: number
   taskEvents?: TaskEventSink
+  /**
+   * D2 (auditoria Catálogo de Eventos, 13/12/2026): roteamento governado da
+   * parede de orçamento esgotada (evento E63_DEV_BUDGET_EXHAUSTED). Opcional —
+   * sem ele (ou com a flag `governed_failure_development_budget_exhausted`
+   * desligada) o bloqueio honesto legado segue como autoridade.
+   */
+  governedFailureHandler?: GovernedFailureHandler
 }
 
 /** Reconcilia sessões DEV persistidas que perderam o worker durante restart. */
@@ -396,7 +404,39 @@ export class DevelopmentSessionRecoveryReconciler {
   ): Promise<void> {
     if (Number(row.budget_resume_count ?? 0) >= this.budgetResumeLimit) {
       const message = `Sessão DEV esgotou ${this.budgetResumeLimit} retomada(s) por parede de orçamento (${failureSignatureLabel(signature)}); última evidência: ${String(evidence ?? 'sem mensagem').replace(/\s+/g, ' ').slice(0, 240)}; intervenção necessária.`
-      await this.repository.blockIncompleteDevelopmentSession(taskId, Number(row.subtarefa_id), String(row.execution_id), message)
+      // D2 (auditoria): tenta o caminho governado (E63_DEV_BUDGET_EXHAUSTED,
+      // reações A03_BLOCK + chat_notify) antes do bloqueio honesto legado; a
+      // flag `governed_failure_development_budget_exhausted` decide. Sem flag
+      // ligada (default) o comportamento é byte a byte o atual.
+      let governedHandled = false
+      if (this.config.governedFailureHandler) {
+        try {
+          const governed = await this.config.governedFailureHandler.handleFailure(
+            'development_budget_exhausted',
+            {
+              taskId,
+              subtaskId: Number(row.subtarefa_id),
+              executionId: String(row.execution_id ?? `budget-exhausted-${row.session_id}`),
+              generation: 0,
+              metadata: {
+                sessionId: row.session_id, signature,
+                budgetResumes: Number(row.budget_resume_count),
+                protocolNudges: Number(row.completion_nudge_count ?? 0),
+                blockReason: 'development_budget_exhausted',
+                cause: message,
+                evidence: String(evidence ?? '').slice(0, 500),
+              },
+            },
+            { code: 'DEVELOPMENT_BUDGET_EXHAUSTED', message },
+          )
+          governedHandled = Boolean(governed.governed && governed.action?.success)
+        } catch (error) {
+          console.warn('[DevelopmentSessionRecoveryReconciler] roteamento governado development_budget_exhausted falhou; usando legado:', error instanceof Error ? error.message : String(error))
+        }
+      }
+      if (!governedHandled) {
+        await this.repository.blockIncompleteDevelopmentSession(taskId, Number(row.subtarefa_id), String(row.execution_id), message)
+      }
       await this.close(row, 'failed', 'development_budget_exhausted')
       await this.record(taskId, 'development_budget_exhausted', {
         sessionId: row.session_id, subtaskId: row.subtarefa_id, signature,

@@ -160,3 +160,78 @@ const terminalFailureRouter = new TerminalFailureRouter({
 - `grep` direcionado por símbolo (`handleFailure`, `routeGovernedFailure`, `INSERT INTO bloqueios`, `insertDeduplicatedChatMessage`, códigos de evento) + leitura das janelas citadas; catálogo real consultado via `motor_events/patterns/reactions/actions` no banco de produção (somente SELECT); documentação lida: GOVERNANCA-COMANDOS-E-OBSERVABILIDADE.md (inteiro), FUNCIONALIDADE… §8.1–§9, memória do workspace (regras 2026-12-04/07/12).
 - **Nada foi alterado** — nenhum arquivo de código, migração, config ou dado. Este documento é o único artefato criado.
 - Testes citados como evidência de conformidade (não executados nesta auditoria): `primitives-feature-gf13`, `feature-event-emitter`, `gf13-feature-event-wiring-e2e`, `feature-catalog-gf13`, `governed-failure-handler`, `rollout-policy`.
+
+---
+
+## 7. Correções aplicadas (2026-12-13, subtarefa 2153 / tarefa task-p2-1279)
+
+Todas as correções sugeridas na auditoria foram implementadas na ordem recomendada
+(§5), preservando o comportamento legado como fallback em todos os pontos. Flags
+novas nascem desligadas (`'0'`) — zero mudança de comportamento até ligação em
+`motor_configuracoes`.
+
+### Artefatos
+
+| Artefato | Conteúdo |
+|---|---|
+| `migrations/0129_auditoria_catalogo_eventos_reacoes.sql` | Seed aditivo/idempotente (formato 0117): 7 primitivas, 8 ações (A31–A38), 8 eventos novos (E62–E66, setup_gate_recovered/setup_blocked/setup_reconciled), padrões exact/code, reações ativas para E62–E66 + E36 + E39, desativação dos mortos sem conexão, 11 flags `governed_failure_*` default `'0'`. |
+| `motor-v3/src/primitives/governance-block.ts` | 7 primitivas de bloqueio governado (espelhos transacionais dos legados): `block_task_entity`, `block_subtask_entity`, `deploy_block_task`, `deploy_block_batch`, `deploy_isolate_members`, `deploy_member_conflict_analysis`, `deploy_gate_failure_isolation`. Registradas no índice canônico (`primitives/index.ts`). |
+| `motor-v3/src/bus/MySqlEventLogger.ts` | **D8** — sink append-only em `motor_event_log` (buffer + flush agrupado + never-throws), plugado no `EventLogger` em `start.ts`. |
+| `motor-v3/src/setup/GovernedSetupRouter.ts` | **D6** — roteador best-effort dos eventos de setup (`setup_gate_recovered`/`setup_blocked`/`setup_reconciled`). |
+
+### D1 — `provider_config_unresolved` (P1)
+
+- Evento **E62_PROVIDER_CONFIG_UNRESOLVED** + pattern exact `PROVIDER_CONFIG_UNRESOLVED` + reação `A03_BLOCK` (flag `governed_failure_provider_config_unresolved`).
+- Roteamento `handleFailure('provider_config_unresolved', …, { code: 'PROVIDER_CONFIG_UNRESOLVED' })` nos 4 pontos de detecção: `MySqlTaskCoordinatorRepository` (claim análise), `MySqlDevelopmentExecutionRepository` (reserveNextSubtask, decideEscalationCapacity, avanço sequencial). Handler injetado via construtor (4º argumento opcional) + wiring em `start.ts`.
+- Fallback: sem handler/flag/ação de sucesso → `recordProviderConfigUnresolvedBlock` legado byte a byte. O park (pending + lease removido + wake) do caminho de escalada permanece em ambos os ramos.
+
+### D2 — `development_budget_exhausted` (P1)
+
+- Evento **E63_DEV_BUDGET_EXHAUSTED** + pattern exact `DEVELOPMENT_BUDGET_EXHAUSTED` + reações `A03_BLOCK` (1) e `chat_notify` (2) (flag `governed_failure_development_budget_exhausted`).
+- `DevelopmentSessionRecoveryReconciler.requestBudgetResume` roteia antes do bloqueio honesto legado; `close()`/`record()` permanecem invariados. Handler via `config.governedFailureHandler` + wiring em `start.ts`.
+
+### D3 — falha terminal de subtarefa/verificação (P1)
+
+- **E36_VERIFICATION_TERMINAL_FAILURE** ganha reações ativas: 1→`A06_RETRY`, 2→`A03_BLOCK`, 3→`chat_notify` (flags `governed_failure_subtask_terminal_failure`/`governed_failure_verification_terminal_failure`) + `A32_BLOCK_SUBTASK_ENTITY` na ocorrência 1 (política block_subtask).
+- `SubtaskTerminalFailureBlocker.handle` (3º argumento opcional + wiring em `start.ts`) tenta o caminho governado com code `VERIFICATION_TERMINAL_FAILURE` e points dedicados (`subtask_terminal_failure`/`verification_terminal_failure`); sem sucesso → `blockForTerminalFailure` legado.
+
+### D4 — deploy: conflitos/isolamento/bloqueio de lote (P2)
+
+- Eventos **E64_DEPLOY_MEMBER_CONFLICT**, **E65_DEPLOY_GATE_MEMBER_FAILED**, **E66_DEPLOY_BATCH_BLOCKED** + padrões + reações (A34/A35/A36/A33/A37) com flags dedicadas.
+- `DeployConsumer` emite via `routeGovernedFailure` (já existente) após as gravações legadas: compose com conflitos (todos ou parciais), isolamento de gate e bloqueio de lote/conflito de merge. Gravações diretas permanecem como autoridade transacional; a emissão é best-effort pós-fluxo.
+
+### D5 — terminalidade de análise (P2)
+
+- **E39_ANALYSIS_TERMINAL_FAILURE** ganha reações ativas: 1→`A38_BLOCK_TASK_AFTER_ANALYSIS_FAILURE` (espelho de `MySqlAnalysisFailureBlocker`), 2→`chat_notify` (flag `governed_failure_analysis_terminal_failure`).
+- `TaskCoordinator.handleGovernedFailure` emite o code catalogado `ANALYSIS_TERMINAL_FAILURE` (point `analysis_terminal_failure`) após o roteamento primário `ANALYSIS_FAILED` — conecta o evento morto ao caminho real sem alterar o desfecho primário.
+
+### D6 — setup (P3)
+
+- Eventos **setup_gate_recovered** (estado), **setup_blocked** (erro), **setup_reconciled** (estado) + reações `chat_notify`/`A03_BLOCK` com flags dedicadas.
+- `GovernedSetupRouter` (best-effort, never-throws) pluggedo em: `SetupGateRecovery` (redispatch + alerta de janela), `SetupBlockedVisibility` (estagnação), `SetupCompletionConsumer`/`SetupCompletionSweeper` (reconciliação). Wiring em `start.ts` (consumer + sweeper) e `MySqlTaskCoordinatorRepository` (gate recovery). Alertas legados via `insertDeduplicatedChatMessage` permanecem a autoridade do chat.
+
+### D7 — notificações de chat diretas (P3)
+
+- Documentado como fallback legítimo nos 5 pontos (`DeployRepository:2593`, `ResumeTerminalGuard:201`, `VerificationRouting:298`, `DevelopmentExecutionRepository:2922`, `feature-sync-alert:151`): notas de contrato no código explicam que a ação de catálogo equivalente é `chat_notify` e quando cada ponto deve ser roteado por evento próprio. Nenhum comportamento alterado.
+
+### D8 — observabilidade (P2)
+
+- `MySqlEventLogger` (sink `LogSink`) grava append-only em `motor_event_log` com buffering/agrupamento (batch 50, flush 5s) e never-throws; plugado no `EventLogger` do `start.ts` junto do stdout. Fecha o ciclo "consultar as tabelas para saber o que aconteceu".
+
+### Higiene do catálogo
+
+- Conectados: **E36** (D3) e **E39** (D5) — reações ativas + emissão no código.
+- Desativados (`active=0`, idempotente na 0129): E37_QUEUE_INVALID_MESSAGE, E38_QUEUE_UNEXPECTED_PROCESSING_STATE, E40_DEVELOPMENT_SESSION_LOST, E41_DEVELOPMENT_SESSION_LOOP, E42_DEVELOPMENT_PROTOCOL_EXHAUSTED, E43_DEVELOPMENT_ORPHAN_EXECUTION, E44_TEST_GATE_ORPHAN_JOB, E45_TEST_GATE_EXECUTION_FAILURE, E46_BASELINE_PREEXISTING_FAILURE, E47_TEST_RECOVERY_EXHAUSTED. Nunca mais "meio-registrados".
+- Colisões de prefixo E36–E42: não renumerados (chaves de dados em `motor_occurrences`); família nova usa **E62–E69** (livre).
+
+### Validação
+
+- `npx tsc --noEmit` limpo.
+- Suíte completa com MySQL real: **3206/3206 verdes** (308 arquivos originais + 3 novos: `primitives-governance-block.test.ts` 17 testes, `event-logger-sink-governed-setup.test.ts` 7 testes, `governed-failure-routing-points.test.ts` 5 testes).
+- Journal drizzle: entrada `0129_auditoria_catalogo_eventos_reacoes` registrada (`migrations/meta/_journal.json`, idx 130).
+
+### Pendências conhecidas (fora do escopo desta correção)
+
+- Ligação das flags `governed_failure_*` em `motor_configuracoes` (decisão operacional do Alexandre — cada flag liga um ponto por vez, com rollback imediato via `valor='0'`).
+- E57_UNHANDLED_TERMINAL_MESSAGE_FAILURE e demais eventos da família 0075 sem conexão continuam ativos no catálogo (foram preservados; a higiene desta rodada cobriu apenas os 10 mortos listados na auditoria).
+- Deploy do commit aguardando janela autorizada (regra do workspace: nunca deployar sem aval).

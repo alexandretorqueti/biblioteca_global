@@ -10,6 +10,7 @@ import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/Der
 import { providerFromModel, selectProviderChainPair, type ProviderChainPair } from './ProviderCapacity.js'
 import type { EscalationCapacityDecision } from '../worker-launcher/WorkerLauncher.js'
 import { recordProviderConfigUnresolvedBlock } from './ProviderConfigBlock.js'
+import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
 import { REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON } from '../shared/reviewAttemptsBudget.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
@@ -204,10 +205,22 @@ export interface DevelopmentModelAvailability {
  */
 export class MySqlDevelopmentExecutionRepository {
   private readonly realtime: RealtimeMutationBoundary
-  constructor(private readonly pool: Pool, realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher) {
+  /**
+   * D1 (auditoria Catálogo de Eventos, 13/12/2026): roteamento governado do
+   * bloqueio `provider_config_unresolved` (evento E62). Opcional — sem ele (ou
+   * com a flag `governed_failure_provider_config_unresolved` desligada) o
+   * caminho legado `recordProviderConfigUnresolvedBlock` segue como autoridade.
+   */
+  private readonly governedFailureHandler?: GovernedFailureHandler
+  constructor(
+    private readonly pool: Pool,
+    realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher,
+    governedFailureHandler?: GovernedFailureHandler,
+  ) {
     // O segundo argumento legado é aceito para não alterar os consumidores;
     // a escrita canônica usa exclusivamente o outbox transacional.
     this.realtime = realtime instanceof RealtimeMutationBoundary ? realtime : new RealtimeMutationBoundary(pool)
+    this.governedFailureHandler = governedFailureHandler
   }
 
   private async taskStatus(connection: PoolConnection, taskId: number): Promise<DerivedTaskStatus> {
@@ -480,6 +493,34 @@ export class MySqlDevelopmentExecutionRepository {
           event: 'provider_config_unresolved', phase: 'development',
           taskId: String(task.external_id ?? task.id), models: chainSelection.models,
         }))
+        // D1 (auditoria): caminho governado (E62_PROVIDER_CONFIG_UNRESOLVED) antes
+        // do legado; flag `governed_failure_provider_config_unresolved` decide.
+        if (this.governedFailureHandler) {
+          try {
+            const governed = await this.governedFailureHandler.handleFailure(
+              'provider_config_unresolved',
+              {
+                taskId: String(task.external_id ?? task.id),
+                subtaskId: null,
+                executionId: source.executionId ?? `provider-config-dev-${task.id}`,
+                generation: 0,
+                metadata: {
+                  phase: 'development', models: chainSelection.models,
+                  databaseTaskId: Number(task.id), blockReason: 'provider_config_unresolved',
+                  blockCommand: 'SUBTASK_EXECUTION_REQUESTED', cause: `Modelo sem provider derivável: ${chainSelection.models.join(', ')}`,
+                  correlationId: source.correlationId ?? source.messageId, causationId: source.messageId,
+                },
+              },
+              { code: 'PROVIDER_CONFIG_UNRESOLVED', message: `Modelo sem provider derivável: ${chainSelection.models.join(', ')}` },
+            )
+            if (governed.governed && governed.action?.success) {
+              await connection.commit()
+              return null
+            }
+          } catch (error) {
+            console.warn('[MySqlDevelopmentExecutionRepository] roteamento governado provider_config_unresolved falhou; usando legado:', error instanceof Error ? error.message : String(error))
+          }
+        }
         await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
           databaseTaskId: Number(task.id),
           taskId: String(task.external_id ?? task.id),
@@ -945,6 +986,47 @@ export class MySqlDevelopmentExecutionRepository {
           event: 'provider_config_unresolved', phase: 'development',
           taskId: input.taskId, subtaskId: input.subtaskId, models: selection.models,
         }))
+        // D1 (auditoria): caminho governado (E62) antes do legado; a flag decide.
+        // O park (pending + lease removido + wake) PERMANECE abaixo em ambos os
+        // ramos — o roteamento governado só substitui o registro do bloqueio.
+        if (this.governedFailureHandler) {
+          try {
+            const governed = await this.governedFailureHandler.handleFailure(
+              'provider_config_unresolved',
+              {
+                taskId: input.taskId,
+                subtaskId: input.subtaskId,
+                executionId: input.executionId ?? `provider-config-escalation-${input.subtaskId}`,
+                generation: 0,
+                metadata: {
+                  phase: 'development', models: selection.models,
+                  databaseTaskId: input.databaseTaskId, blockReason: 'provider_config_unresolved',
+                  blockCommand: 'SUBTASK_EXECUTION_REQUESTED', cause: `Modelo sem provider derivável: ${selection.models.join(', ')}`,
+                  correlationId: input.source.correlationId ?? input.source.messageId, causationId: input.source.messageId,
+                },
+              },
+              { code: 'PROVIDER_CONFIG_UNRESOLVED', message: `Modelo sem provider derivável: ${selection.models.join(', ')}` },
+            )
+            if (governed.governed && governed.action?.success) {
+              await connection.query(
+                `UPDATE subtarefas SET status = 'pending', provider = NULL, updated_at = NOW()
+                  WHERE id = ? AND status = 'running'`,
+                [input.subtaskId],
+              )
+              await connection.query(
+                `DELETE FROM motor_active_executions WHERE subtarefa_id = ? AND phase = 'development'`,
+                [input.subtaskId],
+              )
+              await this.wakeCapacityWaiters(connection, {
+                messageId: `escalation-unresolved-${input.subtaskId}-${Date.now()}`,
+              })
+              await connection.commit()
+              return { kind: 'unresolved_hold' }
+            }
+          } catch (error) {
+            console.warn('[MySqlDevelopmentExecutionRepository] roteamento governado provider_config_unresolved falhou; usando legado:', error instanceof Error ? error.message : String(error))
+          }
+        }
         await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
           databaseTaskId: input.databaseTaskId,
           taskId: input.taskId,
@@ -2483,6 +2565,30 @@ export class MySqlDevelopmentExecutionRepository {
         event: 'provider_config_unresolved', phase: 'development',
         taskId: String(gateTask.external_id ?? gateTask.id), models: selection.models,
       }))
+      // D1 (auditoria): caminho governado (E62) antes do legado; flag decide.
+      if (this.governedFailureHandler) {
+        try {
+          const governed = await this.governedFailureHandler.handleFailure(
+            'provider_config_unresolved',
+            {
+              taskId: String(gateTask.external_id ?? gateTask.id),
+              subtaskId: null,
+              executionId: source.executionId ?? `provider-config-sequential-${gateTask.id}`,
+              generation: 0,
+              metadata: {
+                phase: 'development', models: selection.models,
+                databaseTaskId: Number(gateTask.id), blockReason: 'provider_config_unresolved',
+                blockCommand: 'SUBTASK_EXECUTION_REQUESTED', cause: `Modelo sem provider derivável: ${selection.models.join(', ')}`,
+                correlationId: source.correlationId ?? source.messageId, causationId: source.messageId,
+              },
+            },
+            { code: 'PROVIDER_CONFIG_UNRESOLVED', message: `Modelo sem provider derivável: ${selection.models.join(', ')}` },
+          )
+          if (governed.governed && governed.action?.success) return 'held'
+        } catch (error) {
+          console.warn('[MySqlDevelopmentExecutionRepository] roteamento governado provider_config_unresolved falhou; usando legado:', error instanceof Error ? error.message : String(error))
+        }
+      }
       await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
         databaseTaskId: Number(gateTask.id),
         taskId: String(gateTask.external_id ?? gateTask.id),
@@ -3000,6 +3106,10 @@ export class MySqlDevelopmentExecutionRepository {
         '',
         resetMarker,
       ].join('\n')
+      // D7 (auditoria Catálogo de Eventos, 13/12/2026): auditoria direta = fallback
+      // legítimo; a ação de catálogo equivalente é `chat_notify`. O reset por
+      // ambiente perdido não tem evento de catálogo próprio ainda — este insert é
+      // a autoridade até um evento development_environment_reset ser catalogado.
       const audit = await insertDeduplicatedChatMessage(connection, databaseId, resetMarker, auditText)
       if (audit) {
         await this.realtime.appendChatMessage(connection, databaseId, {

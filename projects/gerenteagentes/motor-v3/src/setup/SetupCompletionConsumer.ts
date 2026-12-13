@@ -2,6 +2,8 @@ import type { Pool, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
 import type { QueueMessage } from '../queue/index.js'
+import { routeSetupGovernedEvent } from './GovernedSetupRouter.js'
+import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import {
   REQUIRED_SETUP_ARTIFACTS,
   deriveSetupChecklist,
@@ -54,6 +56,12 @@ export class SetupCompletionConsumer {
     private readonly pool: Pool,
     private readonly taskEvents?: TaskEventSink,
     private readonly fs?: FsLike,
+    /**
+     * D6 (auditoria Catálogo de Eventos, 13/12/2026): roteador governado do
+     * evento `setup_reconciled`. Best-effort: ausente = no-op; o alerta legado
+     * via insertDeduplicatedChatMessage permanece a autoridade.
+     */
+    private readonly governedFailureHandler?: GovernedFailureHandler,
   ) {}
 
   async handle(message: QueueMessage): Promise<void> {
@@ -90,6 +98,12 @@ export interface SetupReconciliationOptions {
   taskEvents?: TaskEventSink
   /** fs injetável para testes (padrão: node:fs/promises via ProjectSetupGate). */
   fs?: FsLike
+  /**
+   * D6 (auditoria Catálogo de Eventos, 13/12/2026): roteador governado do
+   * evento `setup_reconciled`. Best-effort: ausente = no-op; o alerta legado
+   * via insertDeduplicatedChatMessage permanece a autoridade.
+   */
+  governedFailureHandler?: GovernedFailureHandler
 }
 
 /** Marcador de idempotência do alerta de reconciliação no chat da tarefa. */
@@ -296,6 +310,15 @@ export async function reconcileSetupCompletion(
     outcome, slug, origin: options.origin, ...(gate.ok ? {} : { reasons }),
   })
   await insertSetupReconciliationChatAlert(pool, databaseTaskId, slug, outcome, reasons)
+  // D6 (auditoria): evento governado setup_reconciled (best-effort; o alerta
+  // legado acima permanece a autoridade do chat).
+  await routeSetupGovernedEvent(options.governedFailureHandler, 'setup_reconciled', {
+    taskId: externalId,
+    databaseTaskId,
+    slug,
+    reason: `Missão de setup ${outcome === 'verified' ? 'aprovada' : `reprovada (${reasons.join('; ')})`} — slug=${slug}.`,
+    metadata: { outcome, origin: options.origin, reasons },
+  })
 
   if (!gate.ok) {
     console.warn(`[Motor v3] reconcileSetupCompletion: setup do projeto '${slug}' REPROVADO → failed. Razões: ${reasons.join('; ')}`)

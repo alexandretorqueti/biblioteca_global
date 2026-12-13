@@ -198,6 +198,10 @@ export class MySqlResumeRejectionNotifier implements ResumeRejectionNotifier {
       }
       const texto = buildResumeRejectionChatText(taskId, terminalStatus, subtaskCount)
       const marker = resumeRejectionMarker(taskId, terminalStatus)
+      // D7 (auditoria Catálogo de Eventos, 13/12/2026): alerta direto = fallback
+      // legítimo; a ação de catálogo equivalente é `chat_notify`. Roteamento por
+      // evento próprio (resume_rejected_terminal) é candidato a futura conexão —
+      // até lá, este insert é a autoridade do alerta.
       const created = await insertDeduplicatedChatMessage(this.pool, databaseTaskId, marker, texto)
       if (!created) return // redelivery/repetição: alerta já existente, deduplicado
       await this.enqueueRealtime(databaseTaskId, created)

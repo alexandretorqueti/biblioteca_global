@@ -7,6 +7,7 @@ import type { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBound
 import { insertBlockerChatAlert, recommendedActionForBlockReason } from './blockerChatAlert.js'
 import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { SUBTASK_VERIFICATION_REQUESTED } from './SubtaskVerificationConsumer.js'
+import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 
 /**
  * Persiste bloqueio idempotente quando uma subtarefa atinge falha terminal
@@ -40,13 +41,63 @@ export class SubtaskTerminalFailureBlocker {
     private readonly pool: Pool,
     /** Fronteira realtime opcional para publicar a mensagem de chat criada. */
     private readonly realtime?: RealtimeMutationBoundary,
+    /**
+     * D3 (auditoria Catálogo de Eventos, 13/12/2026): roteamento governado da
+     * falha terminal (evento E36_VERIFICATION_TERMINAL_FAILURE, reações
+     * A06_RETRY → A03_BLOCK → chat_notify). Opcional — sem ele (ou com as flags
+     * `governed_failure_subtask_terminal_failure` /
+     * `governed_failure_verification_terminal_failure` desligadas) o bloqueio
+     * legado abaixo segue como autoridade.
+     */
+    private readonly governedFailureHandler?: GovernedFailureHandler,
   ) {}
 
   /**
    * Handler compatível com `TerminalFailureMessageHandler` — chamado pelo
    * `TerminalFailureRouter` antes do envio à DLQ.
+   *
+   * D3 (auditoria): primeiro tenta o caminho governado (catálogo decide a
+   * reação); sem handler/flag/governed-success, executa o bloqueio legado
+   * (comportamento histórico byte a byte).
    */
   readonly handle: TerminalFailureMessageHandler = async (context: TerminalFailureContext) => {
+    if (this.governedFailureHandler) {
+      try {
+        const { message, attempt, reason, error } = context
+        const subtaskId = Number(message.payload?.subtaskId)
+        const classification = classifyMotorErrorDetail(error)
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        const isVerification = message.type === SUBTASK_VERIFICATION_REQUESTED
+        const governed = await this.governedFailureHandler.handleFailure(
+          isVerification ? 'verification_terminal_failure' : 'subtask_terminal_failure',
+          {
+            taskId: message.taskId,
+            subtaskId: Number.isInteger(subtaskId) && subtaskId > 0 ? subtaskId : null,
+            executionId: message.executionId,
+            generation: attempt,
+            metadata: {
+              messageType: message.type, reason,
+              errorKind: classification.kind,
+              cause: errorMessage,
+              blockReason: isVerification ? 'subtask_verification_failed' : 'subtask_terminal_failure',
+              blockCommand: `motor-v3:terminal:${message.type}`,
+              blockExcerpt: JSON.stringify({
+                messageType: message.type, executionId: message.executionId, subtaskId,
+                attempt, reason: reason.slice(0, 500), error: errorMessage.slice(0, 1400),
+                messageId: message.messageId,
+              }),
+            },
+          },
+          { code: 'VERIFICATION_TERMINAL_FAILURE', message: errorMessage },
+        )
+        if (governed.governed && governed.action?.success) return
+      } catch (error) {
+        console.warn(
+          '[SubtaskTerminalFailureBlocker] roteamento governado falhou; usando legado:',
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+    }
     await this.blockForTerminalFailure(context)
   }
 

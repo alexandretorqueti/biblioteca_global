@@ -2669,6 +2669,14 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       marker,
     ].join('\n')
     for (const request of requests) {
+      // D7 (auditoria Catálogo de Eventos, 13/12/2026): este alerta direto é o
+      // FALLBACK legítimo do evento de catálogo §8.3 (feature_deploy_failed_code/
+      // _infra, emitido logo após via emitFeatureEvent no completeBatch). A ação
+      // de catálogo equivalente é `chat_notify` (primitiva homônima); quando as
+      // flags MOTOR_FEATURES_* forem ligadas, a reação governada passa a ser a
+      // autoridade e este insert permanece como garantia de que o alerta nunca
+      // falte (dedup por âncora impede duplicação). Não remover sem migrar o
+      // alerta para a reação de catálogo.
       await insertDeduplicatedChatMessage(connection, Number(request.task_id), marker, textoAlerta)
     }
 

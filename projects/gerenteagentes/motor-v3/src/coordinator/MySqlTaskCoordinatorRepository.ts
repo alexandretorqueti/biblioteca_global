@@ -14,6 +14,7 @@ import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.j
 import type { RealtimeMutationPublisher } from '../realtime/RealtimeMutationPublisher.js'
 import { selectProviderChainPair, type ProviderChainPair } from '../execution/ProviderCapacity.js'
 import { recordProviderConfigUnresolvedBlock } from '../execution/ProviderConfigBlock.js'
+import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import { validateSetupCompletion, resolveSetupProjectDir as resolveSetupProjectDirShared, type SetupGateResult } from '../setup/ProjectSetupGate.js'
 import { parseJsonObjectCandidates, hasValidSmokeTest } from '../setup/SetupCompletionConsumer.js'
 import {
@@ -102,10 +103,23 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
 
   private readonly realtime: RealtimeMutationBoundary
   private readonly setupGateRecoveryConfig: SetupGateRecoveryConfig
-  constructor(private readonly pool: Pool, realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher, setupGateRecovery?: SetupGateRecoveryConfig) {
+  /**
+   * D1 (auditoria Catálogo de Eventos, 13/12/2026): roteamento governado do
+   * bloqueio `provider_config_unresolved` (evento E62). Opcional — sem ele (ou
+   * com a flag `governed_failure_provider_config_unresolved` desligada) o
+   * caminho legado `recordProviderConfigUnresolvedBlock` segue como autoridade.
+   */
+  private readonly governedFailureHandler?: GovernedFailureHandler
+  constructor(
+    private readonly pool: Pool,
+    realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher,
+    setupGateRecovery?: SetupGateRecoveryConfig,
+    governedFailureHandler?: GovernedFailureHandler,
+  ) {
     this.realtime = realtime instanceof RealtimeMutationBoundary ? realtime : new RealtimeMutationBoundary(pool)
     this.statusResolver = new DerivedTaskStatusResolver(pool)
     this.setupGateRecoveryConfig = setupGateRecovery ?? {}
+    this.governedFailureHandler = governedFailureHandler
   }
 
   async getTask(taskId: string): Promise<TaskSnapshot | null> {
@@ -234,7 +248,9 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
             taskExternalId: String(row.external_id ?? row.id),
             facts: gateFacts,
             hold: gateHold,
-            config: this.setupGateRecoveryConfig,
+            // D6 (auditoria): roteador governado dos eventos setup_gate_recovered/
+            // setup_blocked. Best-effort; o alerta legado permanece a autoridade.
+            config: { ...this.setupGateRecoveryConfig, governedFailureHandler: this.governedFailureHandler },
           }).catch(error => {
             // Melhor esforço: o loop de requeue (30s) reintenta a passagem.
             console.warn('[Motor v3] SetupGateRecovery: passagem de recuperação falhou:', error instanceof Error ? error.message : error)
@@ -349,6 +365,35 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
             event: 'provider_config_unresolved', phase: 'analysis',
             taskId: String(row.external_id ?? row.id), models: chainSelection.models,
           }))
+          // D1 (auditoria): tenta o caminho governado (E62_PROVIDER_CONFIG_UNRESOLVED,
+          // reação A03_BLOCK) ANTES do bloqueio legado; a flag
+          // `governed_failure_provider_config_unresolved` decide qual vale. Sem flag
+          // ligada (default) o comportamento é byte a byte o atual.
+          if (this.governedFailureHandler) {
+            try {
+              const governed = await this.governedFailureHandler.handleFailure(
+                'provider_config_unresolved',
+                {
+                  taskId,
+                  subtaskId: null,
+                  executionId: `provider-config-analysis-${row.id}`,
+                  generation: 0,
+                  metadata: {
+                    phase: 'analysis', models: chainSelection.models,
+                    databaseTaskId: Number(row.id), blockReason: 'provider_config_unresolved',
+                    blockCommand: 'TASK_RESUME_REQUESTED', cause: `Modelo sem provider derivável: ${chainSelection.models.join(', ')}`,
+                  },
+                },
+                { code: 'PROVIDER_CONFIG_UNRESOLVED', message: `Modelo sem provider derivável: ${chainSelection.models.join(', ')}` },
+              )
+              if (governed.governed && governed.action?.success) {
+                await connection.commit()
+                return 'capacity_waiting'
+              }
+            } catch (error) {
+              console.warn('[MySqlTaskCoordinatorRepository] roteamento governado provider_config_unresolved falhou; usando legado:', error instanceof Error ? error.message : String(error))
+            }
+          }
           await recordProviderConfigUnresolvedBlock(connection, this.realtime, {
             databaseTaskId: Number(row.id),
             taskId,

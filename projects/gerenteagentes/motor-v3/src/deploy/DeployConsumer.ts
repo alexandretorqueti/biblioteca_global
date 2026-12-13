@@ -257,6 +257,11 @@ export class DeployConsumer {
               conflictFiles: conflict.conflictFiles,
               conflictExcerpt: conflict.conflictExcerpt,
             })
+            // D4 (auditoria Catálogo de Eventos, 13/12/2026): emite o evento
+            // governado E64_DEPLOY_MEMBER_CONFLICT (primitivas A34/A35) após a
+            // gravação legada. Best-effort: jamais altera o fluxo do compose.
+            await this.routeGovernedFailure(message, 'deploy_member_conflict', 'DEPLOY_MEMBER_CONFLICT',
+              `Conflito de compose no batch ${claimed.batch.batchId}: ${conflict.taskId ?? conflict.databaseTaskId} (${conflict.conflictFiles.join(', ') || conflict.conflictExcerpt})`)
           }
           await this.removeComposedWorktree(claimed.batch.repoPath, composed.path)
           throw new Error(`Todos os ${composed.conflicts.length} membros do lote conflitaram no compose: ${composed.conflicts.map(c => c.taskId).join(', ')}`)
@@ -267,6 +272,10 @@ export class DeployConsumer {
           composed.conflicts,
           message,
         )
+        // D4 (auditoria): evento governado E64_DEPLOY_MEMBER_CONFLICT após o
+        // isolamento legado. Best-effort: nunca altera o fluxo do compose.
+        await this.routeGovernedFailure(message, 'deploy_member_conflict', 'DEPLOY_MEMBER_CONFLICT',
+          `Membros conflitantes isolados no batch ${claimed.batch.batchId}: ${composed.conflicts.map(c => c.taskId).join(', ')}`)
         await this.log(operationId, 3, 'primitive', 'succeeded', message, {
           primitiveCode: 'isolate_conflicting_batch_members',
           result: {
@@ -1147,6 +1156,10 @@ export class DeployConsumer {
       evidence: attribution.matches,
       source: message,
     })
+    // D4 (auditoria): evento governado E65_DEPLOY_GATE_MEMBER_FAILED (primitiva
+    // A36) após o isolamento legado. Best-effort: nunca altera o fluxo do gate.
+    await this.routeGovernedFailure(message, 'deploy_gate_isolation', 'DEPLOY_GATE_MEMBER_FAILED',
+      `Culpados do gate pre_deploy isolados no batch ${batch.batchId}: ${culprits.map(culprit => culprit.taskId).join(', ')}`)
     console.log(JSON.stringify({
       event: 'composed_gate_failure_isolated_members',
       batchId: batch.batchId,
@@ -1324,6 +1337,10 @@ export class DeployConsumer {
           if (conflictError.isMergeConflict && conflictError.conflictData) {
             // Bloquear tarefas do lote com diagnóstico completo de conflito
             await this.repository.blockBatchForMergeConflict(batch.batchId, conflictError.conflictData, message)
+            // D4 (auditoria): evento governado E66_DEPLOY_BATCH_BLOCKED (primitivas
+            // A33/A37) após o bloqueio legado. Best-effort: nunca altera o fluxo.
+            await this.routeGovernedFailure(message, 'deploy_batch_blocked', 'DEPLOY_BATCH_BLOCKED',
+              `Lote ${batch.batchId} bloqueado por conflito de merge: ${(conflictError.conflictData?.conflictFiles ?? []).join(', ') || conflictError.message}`)
             // Limpar worktree do lote
             if (batch.workspacePath) await this.removeComposedWorktree(batch.repoPath, batch.workspacePath)
             // Não propagar o erro — o bloqueio já foi registrado
@@ -2649,7 +2666,13 @@ export class DeployConsumer {
   }
 
   private async reject(operationId: string, message: QueueMessage, reasonCode: string): Promise<void> { await this.log(operationId, 99, 'rejected', 'rejected', message, { commandCode: 'C10_DEPLOY_REQUESTED', policyCode: 'P10_DEPLOY_IF_ELIGIBLE', actionCode: 'A30_ACCEPT_DEPLOY_REQUEST', reasonCode }) }
-  private async block(operationId: string, message: QueueMessage, reasonCode: string, detail: string): Promise<void> { await this.repository.blockTask(message.taskId, reasonCode, detail, message); await this.log(operationId, 99, 'failed', 'failed', message, { actionCode: 'A30_ACCEPT_DEPLOY_REQUEST', reasonCode, result: { error: detail } }) }
+  private async block(operationId: string, message: QueueMessage, reasonCode: string, detail: string): Promise<void> {
+    await this.repository.blockTask(message.taskId, reasonCode, detail, message)
+    // D4 (auditoria): evento governado E66_DEPLOY_BATCH_BLOCKED (primitiva A37)
+    // após o bloqueio legado. Best-effort: nunca altera o fluxo.
+    await this.routeGovernedFailure(message, 'deploy_batch_blocked', 'DEPLOY_BATCH_BLOCKED', detail)
+    await this.log(operationId, 99, 'failed', 'failed', message, { actionCode: 'A30_ACCEPT_DEPLOY_REQUEST', reasonCode, result: { error: detail } })
+  }
   private async log(operationId: string, sequence: number, phase: OperationPhase, outcome: OperationOutcome, message: QueueMessage, extra: Record<string, unknown>): Promise<void> { await this.logger?.append({ operationId, sequence, phase, outcome, messageId: message.messageId, messageType: message.type, correlationId: message.correlationId, causationId: message.causationId, taskId: message.taskId, ...(extra as any) }) }
 
   /** Auditoria best-effort: indisponibilidade do quadro não interrompe deploy. */

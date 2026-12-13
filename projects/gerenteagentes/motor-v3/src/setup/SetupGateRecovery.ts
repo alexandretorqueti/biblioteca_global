@@ -2,6 +2,8 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql
 import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { SETUP_TASK_PREFIX } from './SetupCompletionConsumer.js'
+import { routeSetupGovernedEvent } from './GovernedSetupRouter.js'
+import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 
 /**
  * Visibilidade e auto-recuperação do gate `setup_not_verified`
@@ -58,6 +60,13 @@ export interface SetupGateRecoveryConfig {
   redispatchMaxAttempts?: number
   /** Relógio injetável (testes). Default: NOW() do MySQL / Date.now(). */
   now?: () => Date
+  /**
+   * D6 (auditoria Catálogo de Eventos, 13/12/2026): roteador governado dos
+   * eventos de setup (`setup_gate_recovered`/`setup_blocked`). Best-effort:
+   * ausente = no-op; o alerta legado via insertDeduplicatedChatMessage
+   * permanece a autoridade.
+   */
+  governedFailureHandler?: GovernedFailureHandler
 }
 
 export const SETUP_GATE_RECOVERY_DEFAULTS = {
@@ -381,6 +390,15 @@ export async function handleSetupGateRecovery(
           console.warn('[Motor v3] SetupGateRecovery: falha ao gravar aviso de re-disparo no chat:', error instanceof Error ? error.message : error)
           return null
         })
+        // D6 (auditoria): evento governado setup_gate_recovered (best-effort; o
+        // alerta legado acima permanece a autoridade do chat).
+        await routeSetupGovernedEvent(config.governedFailureHandler, 'setup_gate_recovered', {
+          taskId: input.taskExternalId,
+          databaseTaskId: input.databaseTaskId,
+          slug: facts.slug,
+          reason: `Setup do projeto ${facts.slug ?? facts.projectId} re-disparado automaticamente (sub-motivo=${hold.state}, tentativa ${redispatchAttempt}/${redispatchMaxAttempts}).`,
+          metadata: { subReason: hold.state, attempt: redispatchAttempt, maxAttempts: redispatchMaxAttempts },
+        })
       } else {
         // Perdeu a corrida (outro ciclo já re-disparou) ou estado mudou.
         result.redispatchSkippedReason = 'backoff'
@@ -426,6 +444,15 @@ export async function handleSetupGateRecovery(
       console.warn(
         `[Motor v3] SetupGateRecovery: ALERTA setup retido (projeto=${facts.slug ?? facts.projectId} sub-motivo=${hold.state} desde=${waitSince ? new Date(waitSince).toISOString() : 'n/d'} alerta=${created ? 'emitido' : 'deduplicado'})`,
       )
+      // D6 (auditoria): evento governado setup_blocked (best-effort; o alerta
+      // legado acima permanece a autoridade do chat).
+      await routeSetupGovernedEvent(config.governedFailureHandler, 'setup_blocked', {
+        taskId: input.taskExternalId,
+        databaseTaskId: input.databaseTaskId,
+        slug: facts.slug,
+        reason: `Setup retido em ${hold.state} desde ${waitSince ? new Date(waitSince).toISOString() : 'n/d'} (alerta de janela ${marker}).`,
+        metadata: { subReason: hold.state, windowMarker: marker, waitSince: waitSince ? new Date(waitSince).toISOString() : null },
+      })
     }
   }
 

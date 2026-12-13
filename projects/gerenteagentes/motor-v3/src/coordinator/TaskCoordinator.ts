@@ -703,6 +703,21 @@ export class TaskCoordinator {
 
     try {
       const result = await this.governedFailureHandler.handleFailure('analysis_terminal', context, error)
+      // D5 (auditoria Catálogo de Eventos, 13/12/2026): o evento catalogado
+      // equivalente ao caminho governado era E39_ANALYSIS_TERMINAL_FAILURE
+      // (seedado morto, 0 reações). A migration 0129 dá a ele as reações
+      // 1→bloqueio (A38) e 2→alerta (chat_notify); esta segunda emissão conecta
+      // o evento morto ao caminho real. Best-effort: falha aqui jamais altera o
+      // desfecho do roteamento primário (E41_ANALYSIS_FAILED / ANALYSIS_FAILED).
+      try {
+        await this.governedFailureHandler.handleFailure(
+          'analysis_terminal_failure',
+          { ...context, metadata: { ...context.metadata, point: 'analysis_terminal_failure' } },
+          { code: 'ANALYSIS_TERMINAL_FAILURE', message: errorMessage },
+        )
+      } catch (catalogError) {
+        console.warn('[TaskCoordinator] roteamento catalogado analysis_terminal_failure falhou (não bloqueante):', catalogError instanceof Error ? catalogError.message : String(catalogError))
+      }
       return Boolean(result.governed && result.action?.success && result.classification?.action.isTerminal)
     } catch (handlerError) {
       console.warn('[TaskCoordinator] falha no roteamento governado da análise:', handlerError instanceof Error ? handlerError.message : String(handlerError))

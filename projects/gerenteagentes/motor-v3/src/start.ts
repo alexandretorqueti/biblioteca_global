@@ -20,6 +20,7 @@ import mysql from 'mysql2/promise'
 import * as schema from './db/schema.js'
 import { MessageBus } from './bus/MessageBus.js'
 import { EventLogger } from './bus/EventLogger.js'
+import { createMySqlEventLoggerSink } from './bus/MySqlEventLogger.js'
 import { CatalogLoader } from './catalog/CatalogLoader.js'
 import { CatalogAdminService, CatalogNotFoundError, CatalogValidationError, type CatalogEntity } from './catalog/CatalogAdminService.js'
 import { EventClassifier } from './classifier/EventClassifier.js'
@@ -225,6 +226,15 @@ async function start() {
   console.log('[Motor v3] Inicializando MessageBus...')
   bus = new MessageBus()
   const logger = new EventLogger()
+  // D8 (auditoria Catálogo de Eventos, 13/12/2026): sink de banco — a trilha de
+  // eventos do bus passa a ser persistida append-only em motor_event_log,
+  // fechando o ciclo de observabilidade do catálogo (antes: só stdout/memória).
+  // Best-effort: falha do sink nunca derruba o boot nem o pipeline.
+  try {
+    logger.addSink(createMySqlEventLoggerSink(pool))
+  } catch (error) {
+    console.error('[Motor v3] FALHA ao instalar sink motor_event_log no EventLogger:', error instanceof Error ? error.message : String(error))
+  }
   bus.use(logger)
   console.log('[Motor v3] MessageBus inicializado')
 
@@ -305,7 +315,7 @@ async function start() {
       alertWindowMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_ALERT_WINDOW_MINUTES, 60),
       redispatchBackoffMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_REDISPATCH_BACKOFF_MINUTES, 30),
       redispatchMaxAttempts: positiveInt(process.env.MOTOR_SETUP_GATE_REDISPATCH_MAX_ATTEMPTS, 3),
-    })
+    }, governedFailureHandler)
     // Guardrail anti-releitura/anti-loop (task-p2-1151): monitora tool calls do
     // run DEV via SSE do Console (fonte primária) + polling de histórico como
     // rede de proteção; no 6º read do mesmo path ou 5 chamadas idênticas
@@ -552,7 +562,7 @@ async function start() {
         }))
       },
     })
-    const developmentRepository = new MySqlDevelopmentExecutionRepository(pool, realtime)
+    const developmentRepository = new MySqlDevelopmentExecutionRepository(pool, realtime, governedFailureHandler)
     const testGateService = new TestGateService(pool)
     const testGate = new TestGateOrchestrator(pool, gateQueue)
     deployConsumer = new DeployConsumer(
@@ -771,6 +781,7 @@ async function start() {
       developmentConsole,
       {
         taskEvents,
+        governedFailureHandler,
         intervalMs: Number(process.env.MOTOR_DEVELOPMENT_RECOVERY_INTERVAL_MS || 30000),
         staleMinutes: Number(process.env.MOTOR_DEVELOPMENT_RECOVERY_STALE_MINUTES || 35),
         loopRepeatThreshold: Number(process.env.MOTOR_DEVELOPMENT_LOOP_REPEAT_THRESHOLD || 5),
@@ -847,7 +858,7 @@ async function start() {
     // task-p2-1072 (subtarefa 2): TASK_EXECUTION_COMPLETED de tarefa setup-*
     // reconcilia projetos_captados.setup_status (verified/failed) com o
     // validador combinado da subtarefa 1 — nunca deixa 'queued' silencioso.
-    setupCompletionConsumer = new SetupCompletionConsumer(pool, taskEvents)
+    setupCompletionConsumer = new SetupCompletionConsumer(pool, taskEvents, undefined, governedFailureHandler)
     taskAdjustmentConsumer = new TaskAdjustmentConsumer(pool, analyst, operationLogger)
     // PostDeployVerifier (tarefa 976): verificação semântica pós-deploy.
     // Instanciado com WorkerLauncher dedicado (timeout próprio, 15 min default)
@@ -865,7 +876,7 @@ async function start() {
       new TaskChatHumanNotifier(pool),
       operationLogger,
     )
-    const subtaskTerminalBlocker = new SubtaskTerminalFailureBlocker(pool, realtimeBoundary)
+    const subtaskTerminalBlocker = new SubtaskTerminalFailureBlocker(pool, realtimeBoundary, governedFailureHandler)
     // Execução usa 'subtask_terminal_failure'; verificação usa
     // 'subtask_verification_failed' (reason escolhido pelo blocker pelo tipo
     // da mensagem). Sem isso, falha terminal de verificação ia à DLQ deixando
@@ -973,6 +984,8 @@ async function start() {
     // reconciliação do SetupCompletionConsumer.
     setupCompletionSweeper = new SetupCompletionSweeper(pool, {
       taskEvents,
+      // D6 (auditoria): roteador governado do evento setup_blocked.
+      governedFailureHandler,
       intervalMs: Number(process.env.MOTOR_SETUP_COMPLETION_SWEEP_INTERVAL_MS || 300000),
       // Tarefa 1202 (subtarefa 3): alerta de estagnacao do setup — projeto
       // parado ha mais de N horas em queued/running/blocked recebe alerta

@@ -10,6 +10,11 @@ export interface SetupCompletionSweeperConfig {
   fs?: FsLike
   intervalMs?: number
   /**
+   * D6 (auditoria Catálogo de Eventos, 13/12/2026): roteador governado do
+   * evento `setup_blocked` na visibilidade de estagnação. Best-effort.
+   */
+  governedFailureHandler?: import('../governance/GovernedFailureHandler.js').GovernedFailureHandler
+  /**
    * Limiar do alerta de estagnação do setup em horas (tarefa 1202,
    * subtarefa 3). Default: 6h (`MOTOR_SETUP_STAGNATION_HOURS` — lido em
    * start.ts e injetado aqui no estilo das demais configs MOTOR_*).
@@ -94,6 +99,8 @@ export class SetupCompletionSweeper {
         taskEvents: this.config.taskEvents,
         fs: this.config.fs,
         stagnationHours: this.config.stagnationHours,
+        // D6 (auditoria): roteador governado do evento setup_blocked.
+        governedFailureHandler: this.config.governedFailureHandler,
       })
     } catch (error) {
       console.error('[SetupCompletionSweeper] falha na visibilidade de setup bloqueado:', error instanceof Error ? error.message : error)
@@ -129,6 +136,8 @@ export class SetupCompletionSweeper {
           origin,
           taskEvents: this.config.taskEvents,
           fs: this.config.fs,
+          // D6 (auditoria): roteador governado do evento setup_reconciled.
+          governedFailureHandler: this.config.governedFailureHandler,
         })
         results.push(result)
         console.warn(
