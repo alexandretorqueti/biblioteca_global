@@ -77,7 +77,7 @@ describe('MotorIngestController — GET /gerenteagentes/motor/como-criar-tarefa'
     const getContrato = rotasObj[2]!;
     const campos: Record<string, string> = post.body_campos;
     expect(Object.keys(campos).sort()).toEqual(
-      ['autoStart', 'descricao', 'external_id', 'funcionalidadeId', 'managedProjectId', 'titulo', 'tipo'].sort(),
+      ['autoStart', 'descricao', 'external_id', 'funcionalidadeId', 'managedProjectId', 'titulo', 'tipo', 'urgente'].sort(),
     );
     expect(campos.titulo).toMatch(/obrigatório/i);
     expect(campos.tipo).toMatch(/desenvolvimento, automacao, verificacao/);

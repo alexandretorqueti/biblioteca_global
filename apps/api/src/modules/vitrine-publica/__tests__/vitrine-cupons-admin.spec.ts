@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * VitrineCuponsAdminService + VitrineCuponsAdminController (tarefa 1269/S5 — C7).
  *
