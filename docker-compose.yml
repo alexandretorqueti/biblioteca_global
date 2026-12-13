@@ -49,6 +49,11 @@ services:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
       JWT_SECRET: ${JWT_SECRET}
       AUTH_CODE_SECRET: ${AUTH_CODE_SECRET}
+      # Chave AES-256-GCM do cofre de segredos (macro #11 — REQ-NF-005):
+      # 32 bytes em hex (64 chars), gerada no host com `openssl rand -hex 32`.
+      # Vive APENAS no .env do host — nunca versionar. Obrigatória:
+      # EnvService.required() falha o boot com erro claro se faltar/vazia.
+      COFRE_ENCRYPTION_KEY: ${COFRE_ENCRYPTION_KEY}
       AUTH_CODE_TTL_MS: ${AUTH_CODE_TTL_MS:-600000}
       AUTH_MAX_ATTEMPTS: ${AUTH_MAX_ATTEMPTS:-5}
       AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-3}
