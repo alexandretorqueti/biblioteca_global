@@ -175,7 +175,13 @@ export function executorDoDb(db: unknown): ExecutorSql {
   const client = (db as { $client?: { execute?: ExecutorSql["execute"] } })?.$client
   const exec = client?.execute
   if (typeof exec === "function") {
-    return { execute: (sql, params) => exec(sql, params ?? []) }
+    // `exec.call(client, …)` é obrigatório: o `execute` do pool mysql2 depende
+    // do `this` (usa `this.pool`). A função extraída solta e chamada sem bind
+    // quebrava todo acesso ao cofre com "Cannot read properties of undefined
+    // (reading 'pool')" (regressão de produção, 2026-12-12 — patch aplicado no
+    // host sem commit; esta é a versão canônica). Regressão coberta em
+    // __tests__/cofre-repositorio.bind.spec.ts.
+    return { execute: (sql, params) => exec.call(client, sql, params ?? []) }
   }
   const bruto = db as { query?: unknown; execute?: unknown }
   if (typeof bruto.query === "function") {
