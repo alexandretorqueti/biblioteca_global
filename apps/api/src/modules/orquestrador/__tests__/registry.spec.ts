@@ -383,7 +383,7 @@ describe("repositório MySQL: SQL estático parametrizado", () => {
       chaveRef: "provedor/6/chave",
     })
     const insert = executor.historico.filter((h) => h.sql.startsWith("INSERT")).at(-1)
-    expect(insert?.sql).toContain("(?, ?, ?, ?, ?, ?, ?)")
+    expect(insert?.sql).toContain("(?, ?, ?, ?, ?, ?, ?, ?)")
     expect(insert?.sql).not.toContain("sql-dois")
     expect(insert?.params).toEqual([
       "sql-dois",
@@ -393,7 +393,81 @@ describe("repositório MySQL: SQL estático parametrizado", () => {
       40,
       "imagem",
       "provedor/6/chave",
+      null,
     ])
+  })
+
+  it("parametros: coluna json viaja na leitura e no insert (canal do workflow comfyui)", async () => {
+    // mysql2 pode devolver a coluna `json` já parseada (objeto) ou serializada
+    // (string) — o repo normaliza para objeto plano nos dois casos.
+    const executor = executorFake([
+      {
+        id: 6,
+        nome: "comfy-local",
+        tipo: "image",
+        endpoint: "http://172.17.0.1:8189/prompt",
+        ativo: 1,
+        custo_unitario_centavos: 0,
+        unidade_custo: "imagem",
+        chave_ref: null,
+        parametros: '{"workflow":{"4":{"class_type":"CLIPTextEncode"}},"noPrompt":"4"}',
+      },
+      {
+        id: 7,
+        nome: "comfy-objeto",
+        tipo: "image",
+        endpoint: "http://172.17.0.1:8189/prompt",
+        ativo: 1,
+        custo_unitario_centavos: 0,
+        unidade_custo: "imagem",
+        chave_ref: null,
+        parametros: { workflow: { "10": { class_type: "SaveImage" } } },
+      },
+      {
+        id: 8,
+        nome: "sem-parametros",
+        tipo: "image",
+        endpoint: "https://s3.exemplo.com/v1",
+        ativo: 1,
+        custo_unitario_centavos: 0,
+        unidade_custo: "imagem",
+        chave_ref: null,
+        parametros: null,
+      },
+      {
+        id: 9,
+        nome: "parametros-lixo",
+        tipo: "image",
+        endpoint: "https://s4.exemplo.com/v1",
+        ativo: 1,
+        custo_unitario_centavos: 0,
+        unidade_custo: "imagem",
+        chave_ref: null,
+        parametros: "nao-e-json{",
+      },
+    ])
+    const repo = new RepositorioProvedoresModelosMySql(executor)
+
+    expect((await repo.buscarPorId(6))?.parametros).toEqual({
+      workflow: { "4": { class_type: "CLIPTextEncode" } },
+      noPrompt: "4",
+    })
+    expect((await repo.buscarPorId(7))?.parametros).toEqual({
+      workflow: { "10": { class_type: "SaveImage" } },
+    })
+    expect((await repo.buscarPorId(8))?.parametros).toBeNull()
+    expect((await repo.buscarPorId(9))?.parametros).toBeNull()
+
+    await repo.inserir({
+      nome: "comfy-local",
+      tipo: "image",
+      endpoint: "http://172.17.0.1:8189/prompt",
+      parametros: { workflow: { "4": { class_type: "CLIPTextEncode" } }, noPrompt: "4" },
+    })
+    const insert = executor.historico.filter((h) => h.sql.startsWith("INSERT")).at(-1)
+    expect(insert?.params?.[7]).toEqual(
+      JSON.stringify({ workflow: { "4": { class_type: "CLIPTextEncode" } }, noPrompt: "4" }),
+    )
   })
 
   it("linhas com tipo fora do enum ou ativo NULL não viram adapters", async () => {

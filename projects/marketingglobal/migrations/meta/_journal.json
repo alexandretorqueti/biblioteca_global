@@ -43,6 +43,13 @@
       "when": 1796564385725,
       "tag": "0005_ambitious_pyro",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1797170718652,
+      "tag": "0006_fearless_speed",
+      "breakpoints": true
     }
   ]
 }
