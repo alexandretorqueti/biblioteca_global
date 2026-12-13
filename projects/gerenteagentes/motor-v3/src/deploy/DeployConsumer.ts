@@ -1366,6 +1366,17 @@ export class DeployConsumer {
     const { stdout: rootOutput } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: accessibleRepoPath, encoding: 'utf8' })
     const repoPath = mapHostRepoPathToContainer(rootOutput.trim()) ?? rootOutput.trim()
     const interim = this.repository.withIntegration({ ...raw, repoPath }, '')
+    // Lane urgente (bloqueio 5305 / task-p2-1277): a entrega foi commitada
+    // direto na base; o worktree de integração nunca recebeu cherry-pick e
+    // pode estar stale (ou nem existir). Re-derivar o commit do HEAD dele
+    // gatearia/deployaria o commit ERRADO — o fato persistido
+    // (`task_runtime_facts.integration_commit_sha`) é a fonte de verdade.
+    // Sincroniza a branch de integração com a entrega e prepara o ambiente
+    // da raiz do monorepo (deps hoisted) antes do gate pre_deploy.
+    if (raw.urgente && typeof raw.deliveredCommitSha === 'string' && /^[a-f0-9]{7,64}$/i.test(raw.deliveredCommitSha)) {
+      const commit = await this.syncUrgentIntegration(repoPath, interim, raw.deliveredCommitSha)
+      return { ...interim, repoPath, integrationCommit: commit }
+    }
     // Verificação defensiva: garantir que o worktree está na branch de integração
     // (não detached). Se estiver detached, fazer checkout para evitar capturar
     // commits incorretos que levam a deploy com requested_commit errado.
@@ -1380,6 +1391,62 @@ export class DeployConsumer {
     const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: interim.integrationPath, encoding: 'utf8' })
     const commit = stdout.trim(); if (!/^[a-f0-9]{7,64}$/i.test(commit)) throw new Error('Commit da integração inválido')
     return { ...interim, repoPath, integrationCommit: commit }
+  }
+
+  /**
+   * Materializa o worktree de integração de uma tarefa URGENTE no commit de
+   * entrega persistido e prepara o ambiente do gate. A lane urgente pula
+   * integração/baseline: sem este sync, o worktree (relicto de tentativa
+   * anterior ou inexistente) fica atrás da base e o gate pre_deploy roda em
+   * commit sem a entrega, num ambiente sem node_modules da raiz — falha falsa
+   * `Cannot find package '@nestjs/common'` (classe do incidente 1902).
+   * Retorna o HEAD sincronizado (entrega ou descendente dela).
+   */
+  private async syncUrgentIntegration(repo: string, interim: DeployTaskContext, deliveredCommit: string): Promise<string> {
+    const path = interim.integrationPath
+    const branch = interim.integrationBranch
+    const commitExists = () => execFileAsync('git', ['cat-file', '-e', `${deliveredCommit}^{commit}`], { cwd: repo, encoding: 'utf8' }).then(() => true, () => false)
+    if (!(await commitExists())) {
+      // Entrega pode existir só em origin (push do finalizador urgente).
+      await execFileAsync('git', ['fetch', '--quiet', 'origin', interim.baseBranch], { cwd: repo, encoding: 'utf8', timeout: 120_000 }).catch(() => undefined)
+      if (!(await commitExists())) throw new Error(`Commit de entrega urgente ${deliveredCommit} não existe no repositório`)
+    }
+    if (!existsSync(path)) {
+      const branchExists = await execFileAsync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repo, encoding: 'utf8' }).then(() => true, () => false)
+      await execFileAsync('git', branchExists
+        ? ['worktree', 'add', path, branch]
+        : ['worktree', 'add', '-b', branch, path, deliveredCommit], { cwd: repo, encoding: 'utf8' })
+      if (branchExists) await execFileAsync('git', ['merge', '--ff-only', deliveredCommit], { cwd: path, encoding: 'utf8' })
+    } else {
+      const { stdout: headRef } = await execFileAsync('git', ['symbolic-ref', '-q', 'HEAD'], { cwd: path, encoding: 'utf8' }).catch(() => ({ stdout: '' }))
+      if (headRef.trim() !== `refs/heads/${branch}`) {
+        await execFileAsync('git', ['checkout', branch], { cwd: path, encoding: 'utf8' })
+      }
+      const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })
+      const head = stdout.trim()
+      if (head !== deliveredCommit) {
+        // Integração à frente da entrega (ex.: correção do monitor na branch):
+        // preserva o HEAD descendente; atrás → fast-forward até a entrega.
+        const ahead = await execFileAsync('git', ['merge-base', '--is-ancestor', deliveredCommit, head], { cwd: path, encoding: 'utf8' }).then(() => true, () => false)
+        if (!ahead) await execFileAsync('git', ['merge', '--ff-only', deliveredCommit], { cwd: path, encoding: 'utf8' })
+      }
+    }
+    // Ambiente do gate: deps hoisted da raiz do monorepo. O buildCommand
+    // configurado já faz npm ci do motor-v3; a raiz é o que faltava no
+    // worktree que nunca passou pela verificação. Guarda anti-violação antes
+    // do spawn (mesmo padrão do composeBatch).
+    if (!existsSync(`${path}/node_modules`)) {
+      await assertSafeNpmDirectory(path, { command: 'npm ci (gate pre_deploy urgente — raiz do monorepo)', extraBasePaths: [repo] })
+      await execFileAsync('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], {
+        cwd: path,
+        timeout: Number(process.env.MOTOR_TEST_GATE_INSTALL_TIMEOUT_MS || 900_000),
+        maxBuffer: 50 * 1024 * 1024,
+      })
+    }
+    const { stdout: finalOut } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: path, encoding: 'utf8' })
+    const commit = finalOut.trim()
+    if (!/^[a-f0-9]{7,64}$/i.test(commit)) throw new Error('Commit da integração urgente inválido')
+    return commit
   }
 
   /**

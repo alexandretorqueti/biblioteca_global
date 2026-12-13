@@ -62,6 +62,15 @@ export interface DeployTaskContext {
   integrationBranch: string
   integrationCommit: string
   /**
+   * Lane urgente (migration 0128): a entrega é commitada direto na base — o
+   * worktree de integração nunca recebe cherry-pick. O commit de entrega
+   * persistido (`task_runtime_facts.integration_commit_sha`) é a fonte de
+   * verdade do gate/request, nunca o HEAD re-derivado do worktree (bloqueio
+   * 5305 / task-p2-1277: gate rodou em commit stale sem a entrega).
+   */
+  urgente?: boolean
+  deliveredCommitSha?: string | null
+  /**
    * GF5: vínculo opcional da tarefa com a funcionalidade (`tarefas.funcionalidade_id`;
    * NULL/ausente = fluxo atual, merge na base, byte a byte inalterado).
    */
@@ -155,6 +164,7 @@ interface ContextRow extends RowDataPacket {
   blocked: number | string
   funcionalidade_id: number | string | null; funcionalidade_project_slug: string | null
   funcionalidade_slug: string | null; funcionalidade_base_branch: string | null
+  urgente: number | string | null; integration_commit_sha: string | null
 }
 
 interface BatchRow extends RowDataPacket {
@@ -251,9 +261,9 @@ export class DeployRepository {
 
   async getEligibleTask(taskId: string): Promise<Omit<DeployTaskContext, 'integrationPath' | 'integrationBranch' | 'integrationCommit'> | null> {
     const [rows] = await this.pool.query<ContextRow[]>(`
-      SELECT t.id, t.external_id, t.projeto_id, t.tipo, pmc.project_layout, pmc.repo_path, pmc.repo_path_host, pmc.git_remote,
+      SELECT t.id, t.external_id, t.projeto_id, t.tipo, t.urgente, pmc.project_layout, pmc.repo_path, pmc.repo_path_host, pmc.git_remote,
              pmc.deploy_kind, pmc.deploy_script, pmc.branch_trabalho, pmc.build_command, pmc.unit_test_command,
-             f.integration_confirmed_at, f.terminal_status,
+             f.integration_confirmed_at, f.terminal_status, f.integration_commit_sha,
              t.funcionalidade_id, fn.project_slug AS funcionalidade_project_slug, fn.slug AS funcionalidade_slug,
              fn.base_branch AS funcionalidade_base_branch,
              EXISTS(SELECT 1 FROM bloqueios b WHERE b.tarefa_id=t.id AND b.resolved_at IS NULL) AS blocked
@@ -281,6 +291,8 @@ export class DeployRepository {
       projectSlug: row.funcionalidade_project_slug ? String(row.funcionalidade_project_slug) : null,
       funcionalidadeSlug: row.funcionalidade_slug ? String(row.funcionalidade_slug) : null,
       funcionalidadeBaseBranch: row.funcionalidade_base_branch ? String(row.funcionalidade_base_branch) : null,
+      urgente: Number(row.urgente ?? 0) === 1,
+      deliveredCommitSha: row.integration_commit_sha ? String(row.integration_commit_sha) : null,
     }
   }
 
