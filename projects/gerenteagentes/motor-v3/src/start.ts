@@ -1064,7 +1064,7 @@ async function start() {
         developmentRepository.wakeCapacityAfterReviewLeaseSweep(connection, swept),
     })
     const bootSweep = await activeExecutionSweeper.reconcile()
-    console.log(`[Motor v3] Sweep no boot de execuções expiradas (monitor/postdeploy_monitor): removidas=${bootSweep.swept} restantes=${bootSweep.remainingExpired} reviewRemovidos=${bootSweep.reviewLeasesSwept} woken=${bootSweep.reviewWakesEmitted}`)
+    console.log(`[Motor v3] Sweep no boot de execuções expiradas (monitor/postdeploy_monitor): removidas=${bootSweep.swept} restantes=${bootSweep.remainingExpired} reviewRemovidos=${bootSweep.reviewLeasesSwept} woken=${bootSweep.reviewWakesEmitted} urgentesLibertadas=${bootSweep.urgentLocksReleased} urgentesAuditadas=${bootSweep.urgentLockAuditsWritten}`)
     activeExecutionSweeper.start()
     // Reconciliação única no boot: reenfileira tarefas/subtarefas pendentes
     // que não têm mensagem equivalente na fila (incidente 828).

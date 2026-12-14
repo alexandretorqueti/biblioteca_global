@@ -1,4 +1,5 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
+import { insertDeduplicatedChatMessage } from '../execution/blockerChatAlert.js'
 
 /**
  * Fases com TTL fixo em `motor_active_executions` que dependem exclusivamente
@@ -88,6 +89,10 @@ export interface ActiveExecutionSweepSummary {
   reviewLeasesSwept: number
   /** Tarefas acordadas pelo wake emitido na MESMA transação do DELETE. */
   reviewWakesEmitted: number
+  /** Locks urgentes órfãs (`urgente-*`) liberadas neste ciclo (task-p2-1283). */
+  urgentLocksReleased: number
+  /** Auditorias de liberação escritas no chat da tarefa neste ciclo (nunca silencioso). */
+  urgentLockAuditsWritten: number
 }
 
 /**
@@ -145,6 +150,7 @@ export class ActiveExecutionSweeper {
   async reconcile(): Promise<ActiveExecutionSweepSummary> {
     const summary: ActiveExecutionSweepSummary = {
       swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0,
+      urgentLocksReleased: 0, urgentLockAuditsWritten: 0,
     }
     if (this.reconciling) return summary
     this.reconciling = true
@@ -183,8 +189,9 @@ export class ActiveExecutionSweeper {
       // Modo urgente (Fase B): lock `urgente-<taskId>` órfã (dono morreu entre
       // o terminal e o release, ou a tarefa foi bloqueada/encerrada com a
       // subtarefa fora de `running`). Sem esta varredura, a trava única da
-      // urgente viraria barreira eterna contra todo o pipeline.
-      await this.sweepUrgentDeployLock()
+      // urgente viraria barreira eterna contra todo o pipeline (incidente da
+      // task-p16-1281: defer infinito no gate de dreno por lock nunca varrida).
+      await this.sweepUrgentDeployLock(summary)
 
       console.log(JSON.stringify({ event: 'active_execution_sweep', ...summary }))
     } catch (error) {
@@ -207,34 +214,111 @@ export class ActiveExecutionSweeper {
    */
   /**
    * Libera a lock singleton de deploy quando o dono é uma urgente órfã:
-   * `locked_by = 'urgente-<taskId>'` e a tarefa não tem mais nenhuma subtarefa
-   * `running`. O join aceita tanto o `external_id` quanto o id numérico no
-   * sufixo (o dono é montado a partir do taskId da mensagem). A janela de
-   * graça evita caçar uma lock adquirida neste exato segundo. Idempotente e
-   * silencioso quando nada casa.
+   * `locked_by = 'urgente-<taskId>'` (aceita `external_id` tipo `task-p16-1281`
+   * e id numérico no sufixo) sem subtarefa `running` E sem execução ativa em
+   * `motor_active_executions` (`expires_at > NOW()` — linhas zumbis já são de
+   * responsabilidade dos DELETEs anteriores do mesmo ciclo). A janela de graça
+   * evita caçar uma lock adquirida neste exato segundo.
+   *
+   * Duas correções estruturais (task-p2-1283, resíduo crítico 2026-12-13):
+   *
+   * 1. **Collation explícito** — `CAST(t.id AS CHAR)` herda a colação da
+   *    SESSÃO (utf8mb4_general_ci no pool do motor) e colidia com as colunas
+   *    utf8mb4_unicode_ci das tabelas (`ER_CANT_AGGREGATE_2COLLATIONS`), o
+   *    UPDATE inteiro falhava e a lock nunca era varrida. Todo comparativo com
+   *    `locked_by`/`SUBSTRING`/`CAST` agora traz `COLLATE utf8mb4_unicode_ci`
+   *    explícito (mesmo padrão de `OrphanWorkWakeReconciler`).
+   * 2. **Auditoria nunca silenciosa** — o release (`UPDATE` guardado pelo dono
+   *    lido no SELECT, que fecha a corrida contra re-aquisição) e o INSERT da
+   *    mensagem de auditoria em `tarefa_chats` (marcador de idempotência) vivem
+   *    na MESMA transação: se o chat falhar, o rollback desfaz o release; lock
+   *    liberada sem rastro legível não é aceitável. A leitura de candidato é
+   *    assíncrona à transação (advisory) — a decisão é o guard do UPDATE.
    */
-  private async sweepUrgentDeployLock(): Promise<void> {
+  private async sweepUrgentDeployLock(summary: ActiveExecutionSweepSummary): Promise<void> {
     if (this.urgentLockGraceMs <= 0) return
     const graceSeconds = Math.ceil(this.urgentLockGraceMs / 1000)
-    const [result] = await this.pool.query<ResultSetHeader>(
-      `UPDATE motor_deploy_lock l
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      tarefa_id: number; external_id: string | null; locked_by: string; locked_at: Date | string | null
+    }>>(
+      `SELECT t.id AS tarefa_id, t.external_id, l.locked_by, l.locked_at
+         FROM motor_deploy_lock l
          JOIN tarefas t
-           ON t.external_id = SUBSTRING(l.locked_by, 9)
-           OR CAST(t.id AS CHAR) = SUBSTRING(l.locked_by, 9)
-         SET l.locked = FALSE, l.locked_at = NULL, l.locked_by = NULL, l.reason = NULL
-       WHERE l.id = 1
-         AND l.locked = TRUE
-         AND l.locked_by LIKE 'urgente-%'
-         AND (l.locked_at IS NULL OR l.locked_at < DATE_SUB(NOW(), INTERVAL ? SECOND))
-         AND NOT EXISTS (
-           SELECT 1 FROM subtarefas s
-            WHERE s.tarefa_id = t.id AND s.status = 'running'
-         )`,
+           ON t.external_id COLLATE utf8mb4_unicode_ci
+              = SUBSTRING(l.locked_by, 9) COLLATE utf8mb4_unicode_ci
+             OR CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci
+              = SUBSTRING(l.locked_by, 9) COLLATE utf8mb4_unicode_ci
+        WHERE l.id = 1
+          AND l.locked = TRUE
+          AND l.locked_by LIKE 'urgente-%' COLLATE utf8mb4_unicode_ci
+          AND (l.locked_at IS NULL OR l.locked_at < DATE_SUB(NOW(), INTERVAL ? SECOND))
+          AND NOT EXISTS (
+            SELECT 1 FROM subtarefas s
+             WHERE s.tarefa_id = t.id AND s.status = 'running'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM motor_active_executions mae
+             WHERE mae.tarefa_id = t.id AND mae.expires_at > NOW()
+          )
+        LIMIT 1`,
       [graceSeconds],
     )
-    const released = Number((result as { affectedRows?: number } | undefined)?.affectedRows ?? 0)
+    const candidate = rows[0]
+    if (!candidate) return
+
+    const owner = String(candidate.locked_by)
+    const taskId = Number(candidate.tarefa_id)
+    const lockedAtIso = candidate.locked_at instanceof Date
+      ? candidate.locked_at.toISOString()
+      : candidate.locked_at == null ? 'desconhecida' : String(candidate.locked_at)
+    const marker = `[motor-v3:urgent-lock-sweep:${taskId}:${lockedAtIso}]`
+    const readableTask = candidate.external_id ? String(candidate.external_id) : `id ${taskId}`
+    const texto = [
+      '🧹 **Varredura automática — lock urgente órfã liberada**',
+      '',
+      `**Tarefa:** ${readableTask} (id ${taskId})`,
+      `**Trava:** \`motor_deploy_lock\` adquirida por \`${owner}\`${candidate.locked_at ? ` desde ${lockedAtIso}` : ''}`,
+      '**Motivo:** a tarefa não tem mais subtarefa `running` nem execução ativa em `motor_active_executions` — o ciclo da urgente terminou sem liberar a trava (crash entre terminal/push, bloqueio ou finalização manual).',
+      '**Ação:** o ActiveExecutionSweeper liberou a trava automaticamente e registrou esta auditoria. Nenhuma intervenção manual é necessária; o pipeline volta a fluir para as demais tarefas.',
+      '',
+      marker,
+    ].join('\n')
+
+    const connection = await this.pool.getConnection()
+    let released = 0
+    let audits = 0
+    try {
+      await connection.beginTransaction()
+      const [update] = await connection.query<ResultSetHeader>(
+        `UPDATE motor_deploy_lock
+            SET locked = FALSE, locked_at = NULL, locked_by = NULL, reason = NULL
+          WHERE id = 1
+            AND locked = TRUE
+            AND locked_by = ? COLLATE utf8mb4_unicode_ci`,
+        [owner],
+      )
+      if (Number((update as { affectedRows?: number } | undefined)?.affectedRows ?? 0) > 0) {
+        released = 1
+        // Auditoria no chat da tarefa na MESMA transação do release — nunca
+        // liberar em silêncio (requisito do resíduo 2026-12-13).
+        const audit = await insertDeduplicatedChatMessage(connection, taskId, marker, texto)
+        if (audit) audits = 1
+      }
+      await connection.commit()
+    } catch (error) {
+      try {
+        await connection.rollback()
+      } catch {
+        // Rollback não pode mascarar a falha original do ciclo.
+      }
+      throw error
+    } finally {
+      connection.release()
+    }
+    summary.urgentLocksReleased = released
+    summary.urgentLockAuditsWritten = audits
     if (released > 0) {
-      console.log(JSON.stringify({ event: 'urgent_deploy_lock_swept', released }))
+      console.log(JSON.stringify({ event: 'urgent_deploy_lock_swept', released, auditsWritten: audits }))
     }
   }
 

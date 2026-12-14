@@ -212,12 +212,12 @@ describe('ActiveExecutionSweeper — idempotência', () => {
       const queryMock = buildRouter({ monitorDeleted: 3, workerDeleted: 1 })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
       const first = await sweeper.reconcile()
-      expect(first).toEqual({ swept: 3, remainingExpired: 0, workerLeasesSwept: 1, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
+      expect(first).toEqual({ swept: 3, remainingExpired: 0, workerLeasesSwept: 1, reviewLeasesSwept: 0, reviewWakesEmitted: 0, urgentLocksReleased: 0, urgentLockAuditsWritten: 0 })
 
       // Segundo ciclo com nada vencido.
       queryMock.mockImplementation(buildRouterImplementation({ monitorDeleted: 0, workerDeleted: 0 }))
       const second = await sweeper.reconcile()
-      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
+      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0, urgentLocksReleased: 0, urgentLockAuditsWritten: 0 })
       expect(warnSpy).not.toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
@@ -237,7 +237,7 @@ describe('ActiveExecutionSweeper — idempotência', () => {
       const first = sweeper.reconcile()
       const second = await sweeper.reconcile() // entra enquanto o 1º está em andamento
 
-      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
+      expect(second).toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0, urgentLocksReleased: 0, urgentLockAuditsWritten: 0 })
 
       release([{ affectedRows: 5 }])
       const firstSummary = await first
@@ -275,7 +275,7 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
       const queryMock = buildRouter({ failOn: 'monitor-delete' })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 0, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0, urgentLocksReleased: 0, urgentLockAuditsWritten: 0 })
       expect(warnSpy).toHaveBeenCalled()
       expect(String(warnSpy.mock.calls[0]![1])).toContain('ER_LOCK_wait_timeout')
     } finally {
@@ -292,7 +292,7 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
 
       // O DELETE removeu 7 linhas antes do COUNT falhar; o resumo preserva o
       // sucesso parcial e apenas os contadores posteriores ficam 0.
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 7, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 7, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0, urgentLocksReleased: 0, urgentLockAuditsWritten: 0 })
       expect(warnSpy).toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
@@ -307,7 +307,7 @@ describe('ActiveExecutionSweeper — tolerância a falha', () => {
       const queryMock = buildRouter({ monitorDeleted: 2, failOn: 'worker-delete' })
       const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
 
-      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 2, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0 })
+      await expect(sweeper.reconcile()).resolves.toEqual({ swept: 2, remainingExpired: 0, workerLeasesSwept: 0, reviewLeasesSwept: 0, reviewWakesEmitted: 0, urgentLocksReleased: 0, urgentLockAuditsWritten: 0 })
       expect(warnSpy).toHaveBeenCalled()
     } finally {
       warnSpy.mockRestore()
