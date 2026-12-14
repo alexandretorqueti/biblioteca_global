@@ -3,10 +3,21 @@
  */
 
 import type { PrimitiveDefinition, PrimitiveContext, PrimitiveResult } from './types.js'
-import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
+import { asError, isTransientConsoleError, TRANSIENT_CREATE_RETRY_DELAYS_MS, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 
 /**
  * create_session - Cria sessão no Console
+ *
+ * Tolerância transitória na criação (bloqueio 5308, task-p2-1281/2159,
+ * 2026-12-14): erro de infraestrutura Console/Gateway no momento do
+ * `createSession` (502/503/504, "Gateway connection closed", ECONN*) não
+ * reflete capacidade do modelo — re-tenta na MESMA chamada da primitiva com
+ * backoff limitado (`TRANSIENT_CREATE_RETRY_DELAYS_MS`, sobrescrevível via
+ * `params.transientRetryDelaysMs`). Esgotadas as re-tentativas, o resultado
+ * carrega `data.transient = true` para que o chamador (WorkerLauncher) adie a
+ * execução SEM queimar tentativa e SEM promover modelo. Erros NÃO transitórios
+ * (ex.: 4xx) mantêm o comportamento atual: falha imediata na 1ª chamada, sem
+ * retry e sem sinal transitório.
  */
 export const createSession: PrimitiveDefinition = {
   code: 'create_session',
@@ -29,29 +40,71 @@ export const createSession: PrimitiveDefinition = {
           ? (() => { throw new Error('Sessão DEV exige subtaskId') })()
           : `dev-${modelName}-${context.taskId}-s${context.subtaskId}`
       
-      const response = await context.consoleApi.createSession({
-        key: sessionKey,
-        agentId: context.agentId,
-        ...(context.model ? { model: context.model } : {}),
-        metadata: {
-          taskId: context.taskId,
-          databaseTaskId: context.databaseTaskId,
-          subtaskId: context.subtaskId,
-          sessionKind: context.sessionKind,
-          monitorBlockerId: context.monitorBlockerId,
-          executionId: context.executionId,
-          generation: context.generation,
-          baselineRunId: context.baselineRunId,
-          worktreePath: context.worktreePath,
-          branchName: context.branchName,
-        },
-      })
+      const delays = Array.isArray(params?.transientRetryDelaysMs)
+        ? (params!.transientRetryDelaysMs as unknown[]).map((ms) => Number(ms) || 0)
+        : [...TRANSIENT_CREATE_RETRY_DELAYS_MS]
+      const maxCreateAttempts = delays.length + 1
 
-      context.sessionId = response.sessionId
-      context.sessionKey = sessionKey
-      context.logger?.info('Sessão criada', { sessionId: response.sessionId, sessionKey })
+      let createAttempts = 0
+      let lastError: Error | undefined
+      let lastErrorTransient = false
 
-      return { success: true, data: { sessionId: response.sessionId, sessionKey } }
+      for (;;) {
+        createAttempts++
+        try {
+          const response = await context.consoleApi.createSession({
+            key: sessionKey,
+            agentId: context.agentId,
+            ...(context.model ? { model: context.model } : {}),
+            metadata: {
+              taskId: context.taskId,
+              databaseTaskId: context.databaseTaskId,
+              subtaskId: context.subtaskId,
+              sessionKind: context.sessionKind,
+              monitorBlockerId: context.monitorBlockerId,
+              executionId: context.executionId,
+              generation: context.generation,
+              baselineRunId: context.baselineRunId,
+              worktreePath: context.worktreePath,
+              branchName: context.branchName,
+            },
+          })
+
+          context.sessionId = response.sessionId
+          context.sessionKey = sessionKey
+          context.logger?.info('Sessão criada', { sessionId: response.sessionId, sessionKey, createAttempts })
+
+          return { success: true, data: { sessionId: response.sessionId, sessionKey, createAttempts } }
+        } catch (error) {
+          const createErr = asError(error)
+          lastErrorTransient = isTransientConsoleError(createErr)
+          lastError = createErr
+          if (!lastErrorTransient || createAttempts >= maxCreateAttempts) break
+          const delayMs = delays[createAttempts - 1]!
+          context.logger?.warn?.('Falha transitória na criação de sessão; re-tentando na mesma chamada', {
+            sessionKey,
+            createAttempts,
+            maxCreateAttempts,
+            delayMs,
+            error: createErr.message.slice(0, 200),
+          })
+          await new Promise((resolve) => setTimeout(resolve, delayMs))
+        }
+      }
+
+      if (lastErrorTransient) {
+        context.logger?.error?.('Criação de sessão esgotou re-tentativas transitórias; adiando sem queimar tentativa', {
+          sessionKey,
+          createAttempts,
+          error: lastError!.message.slice(0, 200),
+        })
+        return {
+          success: false,
+          error: `Erro ao criar sessão: ${lastError!.message}`,
+          data: { transient: true, createAttempts },
+        }
+      }
+      return { success: false, error: `Erro ao criar sessão: ${lastError!.message}` }
     } catch (error: any) {
       return { success: false, error: `Erro ao criar sessão: ${error.message}` }
     }
