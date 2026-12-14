@@ -44,7 +44,12 @@ import { PipelineVideoTts } from "./pipelines/video/tts"
 import { PipelineVideoMontagem } from "./pipelines/video/montagem"
 import { PipelineVerificacao } from "./pipelines/verificacao/pipeline-verificacao"
 import { montarPromptArte } from "./pipelines/arte"
-import type { OrquestradorWorker, HandlerJob } from "./orquestrador-worker"
+import {
+  OrquestradorWorkerService,
+  type HandlerJob,
+  type OrquestradorWorker,
+} from "./orquestrador-worker"
+import { ligaWorkerHabilitada } from "./env-worker"
 
 const logger = new Logger("GeracaoService")
 
@@ -162,11 +167,30 @@ export class GeracaoService {
     @Optional()
     @Inject(ORCAMENTO_SEMANAL_SERVICE)
     private readonly orcamentoSemana?: OrcamentoSemanalService,
+    // Liga-worker sob demanda no enqueue (task 12-14): `OrquestradorWorkerService`
+    // NÃO depende de GeracaoService (sem ciclo de DI — ver orquestrador-worker.ts).
+    // @Optional preserva os specs unitários antigos que constroem a fachada com
+    // 9 argumentos: sem o serviço injetado, o liga vira no-op e a esteira fica
+    // somente sob controle do arranque de boot (NFR-03).
+    @Optional()
+    @Inject(OrquestradorWorkerService)
+    private readonly workers?: OrquestradorWorkerService,
   ) {}
 
   // ── UC de solicitação ─────────────────────────────────────────────────────
 
   async solicitarGeracao(args: SolicitarGeracaoArgs): Promise<ResultadoSolicitacaoGeracao> {
+    // Enqueue bem-sucedido (core não lançou) → garante worker do projeto
+    // ativo sem esperar restart do container. Falha de liga é warn interno:
+    // a peça já está em fila e o arranque de boot é a rede de segurança.
+    const resultado = await this.solicitarGeracaoInterna(args)
+    await this.garantirWorkerDoProjeto(args.projetoId)
+    return resultado
+  }
+
+  private async solicitarGeracaoInterna(
+    args: SolicitarGeracaoArgs,
+  ): Promise<ResultadoSolicitacaoGeracao> {
     const repo = await this.arteRepo.paraProjeto(args.projetoId)
     const brief = await repo.obterBrief(args.briefId)
     if (!brief) throw new Error(`GeracaoService: brief ${args.briefId} não existe`)
@@ -229,6 +253,15 @@ export class GeracaoService {
    * da recusa vira instrução de correção no prompt da nova revisão.
    */
   async solicitarNovaRevisao(args: NovaRevisaoArgs): Promise<ResultadoSolicitacaoGeracao> {
+    // Mesmo contrato de `solicitarGeracao`: rev+1 enfileirada → liga-worker.
+    const resultado = await this.solicitarNovaRevisaoInterna(args)
+    await this.garantirWorkerDoProjeto(args.projetoId)
+    return resultado
+  }
+
+  private async solicitarNovaRevisaoInterna(
+    args: NovaRevisaoArgs,
+  ): Promise<ResultadoSolicitacaoGeracao> {
     const repo = await this.arteRepo.paraProjeto(args.projetoId)
     const brief = await repo.obterBrief(args.briefId)
     if (!brief) throw new Error(`GeracaoService: brief ${args.briefId} não existe`)
@@ -372,6 +405,13 @@ export class GeracaoService {
    * caminho padrão do adapter para jobs sem meta (repassarAdapter).
    */
   registrarPipelines(worker: OrquestradorWorker): void {
+    // Register-once (idempotência real da costura): `registrarAposSucesso` é
+    // ADITIVO (lista.push no worker) — uma segunda chamada duplicaria o hook
+    // de re-check. O WeakSet é compartilhado pelos dois caminhos que costuram
+    // (arranque de boot e liga-worker no enqueue) porque ambos passam por
+    // este método.
+    if (this.pipelinesCosturados.has(worker)) return
+    this.pipelinesCosturados.add(worker)
     this.video.registrarNo(worker)
     this.videoTts.registrarNo(worker)
     this.videoMontagem.registrarNo(worker)
@@ -412,6 +452,49 @@ export class GeracaoService {
 
   /** Handlers capturados do PipelineArte via worker-proxy (dispatch "imagem"). */
   private readonly handlersCapturados = new Map<string, HandlerJob>()
+
+  /** Workers com pipelines costurados (register-once — ver registrarPipelines). */
+  private readonly pipelinesCosturados = new WeakSet<OrquestradorWorker>()
+
+  /** Workers já confirmados ativos via enqueue (log único por worker). */
+  private readonly workersAtivosNoEnqueue = new WeakSet<OrquestradorWorker>()
+
+  /**
+   * Liga-worker sob demanda no enqueue (task 12-14, UC-01): sem isto, job
+   * `fila` criado com o container no ar só seria consumido no próximo boot
+   * (o arranque decide projeto por `temJobEmFila` no instante do bootstrap).
+   *
+   * Contrato:
+   * - Gate `ORQUESTRADOR_WORKER_ENABLED === "true"` (string exata — mesma env
+   *   do arranque, `env-worker.ts`); OFF/ausente → no-op (consumidor único
+   *   blue/green é decisão de deploy);
+   * - Idempotência real: `paraProjeto` é Map memoizado,
+   *   `registrarPipelines` é register-once (WeakSet) e `start()` tem guard
+   *   `rodando` — chamadas repetidas ao mesmo projeto não duplicam hooks
+   *   nem reiniciam o poll;
+   * - Nunca lança: a peça/já estão em fila; falha de liga é warn (a fila
+   *   nunca trava — AGENTS.md) e o arranque de boot segue como rede de
+   *   segurança (NFR-03).
+   */
+  private async garantirWorkerDoProjeto(projetoId: number): Promise<void> {
+    if (!ligaWorkerHabilitada()) return
+    if (!this.workers) return
+    try {
+      const worker = await this.workers.paraProjeto(projetoId)
+      this.registrarPipelines(worker)
+      await worker.start()
+      if (!this.workersAtivosNoEnqueue.has(worker)) {
+        this.workersAtivosNoEnqueue.add(worker)
+        logger.log(`[orquestrador] worker ativo projeto=${projetoId}`)
+      }
+    } catch (erro) {
+      logger.warn(
+        `[orquestrador] liga-worker no enqueue falhou projeto=${projetoId}: ${
+          erro instanceof Error ? erro.message : String(erro)
+        }`,
+      )
+    }
+  }
 
   private capturarHandlerArte(worker: OrquestradorWorker): void {
     // Captura o handler "imagem" do PipelineArte SEM registrá-lo no worker:
