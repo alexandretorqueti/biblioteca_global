@@ -902,6 +902,14 @@ async function start() {
       taskEvents,
       new TaskChatHumanNotifier(pool),
       operationLogger,
+      undefined, // timeoutMs → default MOTOR_POSTDEPLOY_TIMEOUT_MS
+      undefined, // maxRetries → default MOTOR_POSTDEPLOY_MAX_RETRIES
+      undefined, // maxCorrectionsPerTask → default MOTOR_POSTDEPLOY_MAX_CORRECTIONS
+      // Incidente 2026-12-13: o contexto de execução do verificador carregava
+      // consoleApi:null, então session_create falhava ("Console API não
+      // disponível") e toda verificação pós-deploy morria em INCONCLUSIVO com
+      // raw vazio. Injeção no mesmo padrão de TestRecoveryConsumer:828.
+      new WorkerConsoleAdapter(consoleApi),
     )
     const subtaskTerminalBlocker = new SubtaskTerminalFailureBlocker(pool, realtimeBoundary)
     // Execução usa 'subtask_terminal_failure'; verificação usa
