@@ -30,6 +30,7 @@ import {
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { derivePairProvider } from '../execution/ProviderCapacity.js'
+import { asError, isTransientConsoleError } from '../shared/consoleTransientErrors.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -157,6 +158,17 @@ export interface WorkerResult {
     provider?: string | null
     limitValue?: number | null
   }
+  /**
+   * Falha TRANSITÓRIA de infraestrutura Console/Gateway na criação da sessão
+   * DEV (task-p2-1283, bloqueio 5308): a primitiva `create_session` esgotou o
+   * backoff interno (sinal `data.transient`) ou a mensagem casa com
+   * `isTransientConsoleError` (502/503/504, "Gateway connection closed",
+   * ECONN*). NÃO é falha de capacidade do modelo — sem recordModelFailure/
+   * cooldown, tentativa estornada (`attempts--`) e nenhum modelo promovido
+   * pela cadeia. O consumidor usa a flag para ADIAR a execução (re-fila) sem
+   * queimar tentativa e sem bloqueio.
+   */
+  transientCreateFailure?: { error: string; createAttempts?: number }
 }
 
 /**
@@ -755,8 +767,47 @@ export class WorkerLauncher {
           : await createSession.handler(context, { sandboxRoot: this.config.sandboxRoot })
 
         if (!sessionResult.success) {
+          // Tolerância transitória na criação de sessão (task-p2-1283, bloqueio
+          // 5308): `Console HTTP 503: Gateway connection closed` e afins são
+          // falha de INFRAESTRUTURA no link console↔gateway, não de capacidade
+          // do modelo. Sinal da primitiva (`data.transient`, backoff interno já
+          // esgotado) ou fallback determinístico sobre a mensagem
+          // (`isTransientConsoleError` — fonte única compartilhada com o
+          // polling). Neste caso: estorna a tentativa (precedente do
+          // budget-recovery), NÃO chama recordModelFailure/onModelFailure (sem
+          // cooldown), NÃO incrementa generation, NÃO promove modelo — devolve
+          // a flag ao consumidor, que adia a execução sem queima de tentativa.
+          // Falha não-transitória (ex.: 4xx) mantém o caminho histórico exato
+          // (burn + cadeia) abaixo.
+          const createError = sessionResult.error ?? 'Falha ao criar sessão'
+          const transientCreate =
+            sessionResult.data?.transient === true || isTransientConsoleError(asError(createError))
+          if (transientCreate) {
+            attempts--
+            lastError = createError
+            const rawCreateAttempts = Number(sessionResult.data?.createAttempts)
+            const createAttempts =
+              Number.isFinite(rawCreateAttempts) && rawCreateAttempts > 0 ? rawCreateAttempts : undefined
+            context.logger?.warn('[WorkerLauncher] Criação de sessão falhou por erro transitório de infraestrutura; adiando sem queimar tentativa', {
+              model: model ?? null,
+              attempts,
+              createAttempts,
+              error: createError.slice(0, 200),
+            })
+            return {
+              success: false,
+              attempts,
+              error: createError,
+              ...(model ? { model } : {}),
+              transientCreateFailure: {
+                error: createError,
+                ...(createAttempts !== undefined ? { createAttempts } : {}),
+              },
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
           context.logger?.error('Falha ao criar sessão', { error: sessionResult.error })
-          lastError = sessionResult.error ?? 'Falha ao criar sessão'
+          lastError = createError
           failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
           await this.recordModelFailure(model, lastError, onModelFailure)
           context.generation++
