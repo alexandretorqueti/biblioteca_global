@@ -1,7 +1,8 @@
 /**
  * Detecção de erros transitórios de Console/Gateway — fonte única compartilhada
- * pelo analista (ConsoleAnalystRunner.waitForResult) e pelo worker DEV
- * (primitiva wait_for_completion).
+ * pelo analista (ConsoleAnalystRunner.waitForResult), pelo worker DEV
+ * (primitiva wait_for_completion) e pela criação de sessão (primitiva
+ * create_session).
  *
  * Incidente task-p2-1060 (análise): um `sessions.describe` 504 queimou a cadeia
  * inteira de modelos da tentativa. Incidente isas-mt-05/01/07 (bloqueios
@@ -13,6 +14,27 @@
 
 /** Limite de erros transitórios consecutivos tolerados no polling do Console (~2 min a cada 5s). */
 export const TRANSIENT_POLL_ERROR_LIMIT = 24
+
+/**
+ * Backoff padrão das re-tentativas internas de CRIAÇÃO de sessão
+ * (primitiva `create_session`). Cada elemento é o delay ANTES da re-tentativa
+ * correspondente; N delays = N+1 chamadas no total.
+ *
+ * Incidente task-p2-1281/2159 (bloqueio 5308, 2026-12-14): `Console HTTP 503:
+ * {"code":"UNAVAILABLE","message":"Gateway connection closed"}` no
+ * `consoleApi.createSession` queimou as 2 tentativas da subtarefa DEV e
+ * promoveu modelo por falha de link console↔gateway — infra, não capacidade do
+ * modelo. O polling já tolerava transitórios (incidente task-p2-1060 /
+ * isas-mt-05); a criação não tinha nenhuma tolerância.
+ *
+ * Taxonomia consistente com `failureSignature.ts`: os padrões cobertos por
+ * `isTransientConsoleError` (50[234], conexão fechada/recusada/reset, socket
+ * hang up) são exatamente a classe `provider_unavailable` do
+ * `PROVIDER_PATTERN` daquela fonte — falha de infraestrutura nunca deve
+ * evoluir para promoção de modelo. A classificação é SEMPRE via
+ * `isTransientConsoleError` (fonte única); é proibido duplicar regex.
+ */
+export const TRANSIENT_CREATE_RETRY_DELAYS_MS: readonly number[] = [15_000, 30_000, 60_000]
 
 export function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
