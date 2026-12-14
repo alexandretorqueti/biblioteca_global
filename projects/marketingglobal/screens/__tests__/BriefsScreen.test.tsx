@@ -25,13 +25,19 @@
  *    preservado no textarea, seletores desabilitados, gravação bloqueada);
  * 6. sincronismo bidirecional com o modo especialista;
  * 7. validações do form (required, prazo mínimo hoje) e perfil somente-leitura;
- * 8. config.ts ↔ config.json ↔ registry em sync após a troca da tela.
+ * 8. config.ts ↔ config.json ↔ registry em sync após a troca da tela;
+ * 9. acionadores UC-01: botão por status (rascunho → "Aprovar e gerar",
+ *    aprovado_geracao → "Gerar", em_producao/concluido → só kanban via
+ *    `bg:navigate`), cadeia fluxo→solicitar com custo estimado + situação
+ *    UC-09 no modal, recusa 409 com o motivo do backend e `confirmarEstouro`
+ *    somente explícito (esgotado = bloqueio absoluto, sem override no front).
  */
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import "@testing-library/jest-dom/vitest"
 import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
 import BriefsScreen, {
+  estimarCustoGeracao,
   mesclarEtapa,
   mesclarPrompt,
   normalizarOverrides,
@@ -63,12 +69,17 @@ interface ModeloMassa {
   nome: string
   tipo: string | null
   ativo: boolean | null
+  /** Custo unitário (centavos) — alimenta a estimativa UC-09 do modal. */
+  custoUnitarioCentavos?: number | null
+  unidadeCusto?: string | null
 }
 
 interface AgenteMassa {
   id: number
   nome: string
   ativo: boolean | null
+  /** 2º nível da precedência do orquestrador (agentes_config.modelo_default_id). */
+  modeloDefaultId?: number | null
 }
 
 interface BriefMassa {
@@ -88,19 +99,20 @@ interface BriefMassa {
 }
 
 const MODELOS_MASSA: ModeloMassa[] = [
-  { id: 201, nome: "GPT-4o mini", tipo: "llm", ativo: true },
+  { id: 201, nome: "GPT-4o mini", tipo: "llm", ativo: true, custoUnitarioCentavos: 100, unidadeCusto: "mil tokens" },
   { id: 202, nome: "GPT-3.5 legacy", tipo: "llm", ativo: false },
-  { id: 203, nome: "GPT-Image", tipo: "image", ativo: true },
-  { id: 204, nome: "FLUX dev", tipo: "image", ativo: false },
-  { id: 205, nome: "Sora pontual", tipo: "video", ativo: true },
-  { id: 206, nome: "TTS pt-BR nova", tipo: "tts", ativo: true },
+  { id: 203, nome: "GPT-Image", tipo: "image", ativo: true, custoUnitarioCentavos: 9000, unidadeCusto: "imagem" },
+  { id: 204, nome: "FLUX dev", tipo: "image", ativo: false, custoUnitarioCentavos: 8000, unidadeCusto: "imagem" },
+  // Sora tem preço desconhecido na massa (custo ≠ 0 ≠ null — testa "parcial")
+  { id: 205, nome: "Sora pontual", tipo: "video", ativo: true, custoUnitarioCentavos: null },
+  { id: 206, nome: "TTS pt-BR nova", tipo: "tts", ativo: true, custoUnitarioCentavos: 500, unidadeCusto: "mil caracteres" },
   { id: 207, nome: "ElevenLabs off", tipo: "tts", ativo: false },
   { id: 208, nome: "Veo desligado", tipo: "video", ativo: false },
 ]
 
 const AGENTES_MASSA: AgenteMassa[] = [
-  { id: 211, nome: "Roteirista", ativo: true },
-  { id: 212, nome: "Locutor", ativo: false },
+  { id: 211, nome: "Roteirista", ativo: true, modeloDefaultId: 201 },
+  { id: 212, nome: "Locutor", ativo: false, modeloDefaultId: null },
 ]
 
 const CAMPANHAS_MASSA = [{ id: 221, nome: "Global Always-On" }]
@@ -180,6 +192,96 @@ const BRIEFS_MASSA: BriefMassa[] = [
 ]
 
 // ---------------------------------------------------------------------------
+// Massas dos acionadores UC-01 — espelhos fiéis dos contratos da API:
+// GET /geracao/orcamento (SituacaoOrcamento do Dashboard), 409 do guard-rail
+// (details.codigo/motivo/absoluto de decidirGeracao) e POST /fluxo/brief/status.
+// ---------------------------------------------------------------------------
+
+interface OrcamentoMassa {
+  semanaIso: string
+  limiteCentavos: number | null
+  gastoCentavos: number
+  previstoCentavos: number
+  percentual: number | null
+  alerta80: boolean
+  estouroPrevisto: boolean
+  esgotado: boolean
+  semLimite: boolean
+  origemLimite?: string
+}
+
+const ORCAMENTO_PADRAO: OrcamentoMassa = {
+  semanaIso: "2026-W50",
+  limiteCentavos: 50000,
+  gastoCentavos: 10000,
+  previstoCentavos: 0,
+  percentual: 20,
+  alerta80: false,
+  estouroPrevisto: false,
+  esgotado: false,
+  semLimite: false,
+  origemLimite: "linha_orcamentos",
+}
+
+/** Bloco UC-09 como o back devolve (HttpError 409 + details de decidirGeracao). */
+const ESTOURO_409 = {
+  name: "ApiClientError",
+  status: 409,
+  message: "Geração bloqueada: estouro previsto do orçamento da semana 2026-W50.",
+  details: {
+    codigo: "orcamento_estouro",
+    motivo: "orcamento_estouro",
+    briefId: 242,
+    rev: 1,
+    semanaIso: "2026-W50",
+    gastoCentavos: 45000,
+    limiteCentavos: 50000,
+    previstoCentavos: 9600,
+    percentual: 90,
+    absoluto: false,
+  },
+}
+
+const ESGOTADO_409 = {
+  name: "ApiClientError",
+  status: 409,
+  message: "Geração bloqueada: orçamento semanal esgotado.",
+  details: {
+    codigo: "orcamento_esgotado",
+    motivo: "orcamento_esgotado",
+    absoluto: true,
+    semanaIso: "2026-W50",
+    gastoCentavos: 50000,
+    limiteCentavos: 50000,
+    percentual: 100,
+  },
+}
+
+/** Linhas para exercitar os demais status na grade sem tocar BRIEFS_MASSA. */
+const BRIEF_EM_PRODUCAO: BriefMassa = {
+  id: 247,
+  titulo: "Case no ar",
+  tema: "prova social",
+  objetivo: "provar",
+  formato: "short",
+  campanhaId: null,
+  canalId: null,
+  prazo: null,
+  agenteId: null,
+  modeloOverrides: null,
+  status: "em_producao",
+  observacoes: null,
+  criadoPor: null,
+}
+const BRIEF_CONCLUIDO: BriefMassa = { ...BRIEF_EM_PRODUCAO, id: 248, titulo: "Peça publicada", status: "concluido" }
+const BRIEF_CANCELADO: BriefMassa = { ...BRIEF_EM_PRODUCAO, id: 249, titulo: "Descartado", status: "cancelado" }
+
+/** Intl pt-BR usa espaços não-breaks entre "R$" e o número — normaliza. */
+function textoBRL(el: HTMLElement | null): string {
+  return (el?.textContent ?? "").replace(/[\u00a0\u202f]/g, " ")
+}
+
+// ---------------------------------------------------------------------------
 // Bundle falso com estado (espelha CRUD genérico: páginas, PUT parcial)
 // ---------------------------------------------------------------------------
 
@@ -189,12 +291,30 @@ interface Chamada {
   body?: unknown
 }
 
-function montarBundle(opts: { semBundle?: boolean } = {}): {
+interface OpcoesBundle {
+  semBundle?: boolean
+  /** `null` = o GET /geracao/orcamento falha (leitura informativa do modal). */
+  orcamento?: OrcamentoMassa | null
+  /** Linhas extras na grade (em_producao/concluido/cancelado…) sem tocar BRIEFS_MASSA. */
+  extraBriefs?: BriefMassa[]
+  /** Erro lançado pelo POST /fluxo/brief/status. */
+  falharFluxo?: unknown
+  /** Erro lançado sempre pelo POST /geracao/solicitar. */
+  falharSolicitar?: unknown
+  /** Solicitar sem `confirmarEstouro === true` → 409 orcamento_estouro; com → ok. */
+  recusarEstouroSemConfirmar?: boolean
+}
+
+function montarBundle(opts: OpcoesBundle = {}): {
   request: ReturnType<typeof vi.fn>
   chamadas: Chamada[]
 } {
-  const vivas: BriefMassa[] = BRIEFS_MASSA.map((b) => ({ ...b }))
+  const vivas: BriefMassa[] = [
+    ...BRIEFS_MASSA.map((b) => ({ ...b })),
+    ...(opts.extraBriefs ?? []).map((b) => ({ ...b })),
+  ]
   let proximoId = 245
+  let proximoPeca = 901
 
   const chamadas: Chamada[] = []
   const request = vi.fn(
@@ -258,6 +378,32 @@ function montarBundle(opts: { semBundle?: boolean } = {}): {
         const idx = vivas.findIndex((b) => b.id === Number(del[1]))
         if (idx >= 0) vivas.splice(idx, 1)
         return { ok: true }
+      }
+
+      // ---- Acionadores UC-01 (estado vivo: o fake reflete a cadeia real) ----
+      if (method === "GET" && path === "/geracao/orcamento") {
+        if (opts.orcamento === null) throw { status: 500, message: "orçamento indisponível no back" }
+        return { ...(opts.orcamento ?? ORCAMENTO_PADRAO) }
+      }
+      if (method === "POST" && path === "/fluxo/brief/status") {
+        if (opts.falharFluxo !== undefined) throw opts.falharFluxo
+        const body = (reqOpts?.body ?? {}) as Record<string, unknown>
+        const linha = vivas.find((b) => b.id === Number(body.briefId))
+        if (!linha) throw { status: 404, message: "brief não existe" }
+        linha.status = String(body.para ?? linha.status)
+        return { ok: true, status: linha.status }
+      }
+      if (method === "POST" && path === "/geracao/solicitar") {
+        const body = (reqOpts?.body ?? {}) as Record<string, unknown>
+        if (opts.falharSolicitar !== undefined) throw opts.falharSolicitar
+        if (opts.recusarEstouroSemConfirmar && body.confirmarEstouro !== true) throw ESTOURO_409
+        return {
+          pecaId: proximoPeca++,
+          jobIds: [701, 702],
+          rev: 1,
+          custoEstimadoCentavos: 9600,
+          utm: { source: "youtube", campaign: "global", content: `brief-${String(body.briefId)}` },
+        }
       }
 
       if (method === "GET" && path === "/marketingglobal/provedores_modelos") {
@@ -827,4 +973,329 @@ it("excluir brief pede confirmação e chama DELETE", async () => {
   expect(chamadas.some((c) => c.method === "DELETE" && c.path === "/marketingglobal/briefs/241")).toBe(
     true,
   )
+})
+
+// ---------------------------------------------------------------------------
+// 9. Acionadores UC-01 — "Aprovar e gerar" / "Gerar" / kanban + modal UC-09
+// ---------------------------------------------------------------------------
+
+it("UC-01: um acionador por status — rascunho aprova-e-gera, aprovado gera, produção/concluído só kanban", async () => {
+  montarBundle({ extraBriefs: [BRIEF_EM_PRODUCAO, BRIEF_CONCLUIDO, BRIEF_CANCELADO] })
+  await renderizar()
+
+  // 241 rascunho → "Aprovar e gerar"; nunca "Gerar" sozinho
+  expect(await screen.findByTestId("botao-aprovar-gerar-241")).toBeInTheDocument()
+  expect(screen.queryByTestId("botao-gerar-241")).toBeNull()
+  // status null (243) é rascunho efetivo
+  expect(screen.getByTestId("botao-aprovar-gerar-243")).toBeInTheDocument()
+
+  // 242 aprovado_geracao → "Gerar" sozinho
+  expect(screen.getByTestId("botao-gerar-242")).toBeInTheDocument()
+  expect(screen.queryByTestId("botao-aprovar-gerar-242")).toBeNull()
+
+  // em_producao/concluido → nenhum disparo; só link para o kanban
+  for (const id of [247, 248]) {
+    expect(screen.queryByTestId(`botao-aprovar-gerar-${String(id)}`)).toBeNull()
+    expect(screen.queryByTestId(`botao-gerar-${String(id)}`)).toBeNull()
+    expect(screen.getByTestId(`link-kanban-brief-${String(id)}`)).toBeInTheDocument()
+  }
+  // cancelado → nem disparo, nem kanban (a máquina não oferece ação)
+  expect(screen.queryByTestId(/botao-(aprovar-gerar|gerar)-249/)).toBeNull()
+  expect(screen.queryByTestId("link-kanban-brief-249")).toBeNull()
+})
+
+it("UC-01: link do kanban dispara bg:navigate para producao sem tocar na API de geração", async () => {
+  const { chamadas } = montarBundle({ extraBriefs: [BRIEF_EM_PRODUCAO] })
+  const eventos: Event[] = []
+  const ouvir = (e: Event) => eventos.push(e)
+  window.addEventListener("bg:navigate", ouvir)
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("link-kanban-brief-247"))
+  window.removeEventListener("bg:navigate", ouvir)
+
+  expect(eventos).toHaveLength(1)
+  expect((eventos[0] as CustomEvent).detail).toEqual({ path: "producao" })
+  expect(
+    chamadas.filter((c) => c.path === "/geracao/solicitar" || c.path === "/fluxo/brief/status"),
+  ).toHaveLength(0)
+})
+
+it("UC-01: 'Aprovar e gerar' mostra custo estimado + orçamento no modal e encadeia fluxo → solicitar", async () => {
+  const { chamadas } = montarBundle()
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-aprovar-gerar-241"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  expect(screen.getByTestId("gerar-cadeia").textContent).toContain("/fluxo/brief/status")
+  expect(screen.getByTestId("gerar-alvo").textContent).toContain("Vídeo lançamento")
+
+  // precedência real do orquestrador sobre a massa: roteiro = default do agente
+  // (201, 100), imagem = 1ª ativa (203, 9000), tts = 1ª ativa (206, 500) → R$ 96,00
+  await screen.findByTestId("resumo-orcamento-gerar")
+  expect(textoBRL(screen.getByTestId("gerar-custo-roteiro"))).toContain("default do agente")
+  expect(textoBRL(screen.getByTestId("gerar-custo-imagem"))).toContain("1ª linha ativa")
+  expect(textoBRL(screen.getByTestId("gerar-custo-total"))).toContain("R$ 96,00")
+  expect(textoBRL(screen.getByTestId("resumo-orcamento-gerar"))).toContain("2026-W50")
+  expect(chamadas.some((c) => c.method === "GET" && c.path === "/geracao/orcamento")).toBe(true)
+
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+  await waitFor(() =>
+    expect(screen.getByTestId("feedback-acao").textContent).toContain("Geração solicitada"),
+  )
+
+  const iFluxo = chamadas.findIndex((c) => c.path === "/fluxo/brief/status")
+  const iSol = chamadas.findIndex((c) => c.path === "/geracao/solicitar")
+  expect(iFluxo).toBeGreaterThan(-1)
+  expect(iSol).toBeGreaterThan(iFluxo)
+  expect(chamadas[iFluxo].body).toEqual({ briefId: 241, para: "aprovado_geracao" })
+  // sem recusa e sem estouro previsto, NENhum confirmarEstouro sai da tela
+  expect(chamadas[iSol].body).toEqual({ briefId: 241 })
+  expect(screen.getByTestId("feedback-acao").textContent).toContain("2 job(s)")
+
+  // a grade reflete o estado vivo: brief saiu de rascunho → só "Gerar" agora
+  await waitFor(() => expect(screen.getByTestId("botao-gerar-241")).toBeInTheDocument())
+  expect(screen.queryByTestId("botao-aprovar-gerar-241")).toBeNull()
+})
+
+it("UC-01: solicitar falhando depois da aprovação deixa o brief aprovado_geracao com erro visível e Gerar sozinho, sem repetir o fluxo", async () => {
+  const { chamadas } = montarBundle({
+    falharSolicitar: { status: 400, message: "brief sem canalId e nenhum canal default configurado" },
+  })
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-aprovar-gerar-241"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+
+  await waitFor(() =>
+    expect(screen.getByTestId("feedback-acao").textContent).toContain("Falha ao disparar a geração"),
+  )
+  expect(screen.getByTestId("feedback-acao").textContent).toContain("brief sem canalId")
+  await waitFor(() => expect(screen.queryByTestId("dialog-confirmar-gerar")).toBeNull())
+
+  // fluxo já passou: a linha vive em aprovado_geracao → "Gerar" sozinho
+  await waitFor(() => expect(screen.getByTestId("botao-gerar-241")).toBeInTheDocument())
+  expect(screen.queryByTestId("botao-aprovar-gerar-241")).toBeNull()
+
+  // retry pelo "Gerar" NÃO reencadeia o fluxo (sem dupla transição → 409 tolo)
+  fireEvent.click(screen.getByTestId("botao-gerar-241"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  expect(screen.getByTestId("gerar-cadeia").textContent).toContain("POST /geracao/solicitar")
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+  await waitFor(() =>
+    expect(chamadas.filter((c) => c.path === "/geracao/solicitar")).toHaveLength(2),
+  )
+  expect(chamadas.filter((c) => c.path === "/fluxo/brief/status")).toHaveLength(1)
+})
+
+it("UC-01: se o fluxo falhar, nada é solicitado e a linha continua rascunho", async () => {
+  const { chamadas } = montarBundle({
+    falharFluxo: {
+      status: 409,
+      message: "transição inválida",
+      details: { motivo: "transicao_invalida_rascunho_para_aprovado_geracao" },
+    },
+  })
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-aprovar-gerar-241"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+
+  await waitFor(() =>
+    expect(screen.getByTestId("feedback-acao").textContent).toContain(
+      "transicao_invalida_rascunho_para_aprovado_geracao",
+    ),
+  )
+  expect(chamadas.some((c) => c.path === "/geracao/solicitar")).toBe(false)
+  await waitFor(() => expect(screen.queryByTestId("dialog-confirmar-gerar")).toBeNull())
+  expect(screen.getByTestId("botao-aprovar-gerar-241")).toBeInTheDocument()
+})
+
+it("UC-09: recusa 409 do backend mantém o modal com o motivo (details.codigo) e o reenvio só sai com confirmarEstouro explícito", async () => {
+  const { chamadas } = montarBundle({ recusarEstouroSemConfirmar: true })
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-gerar-242"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  // orçamento do GET diz que está tudo bem: primeiro disparo sai SEM o campo
+  await screen.findByTestId("resumo-orcamento-gerar")
+  expect(screen.queryByTestId("aviso-confirmar-estouro")).toBeNull()
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+
+  // recusa NÃO é toast genérico: modal fica aberto com mensagem + código do back
+  await waitFor(() => expect(screen.getByTestId("erro-confirmar-gerar")).toBeInTheDocument())
+  expect(screen.getByTestId("erro-confirmar-gerar").textContent).toContain("Geração bloqueada")
+  expect(screen.getByTestId("codigo-bloqueio-gerar").textContent).toContain("orcamento_estouro")
+  const tentar = chamadas.filter((c) => c.path === "/geracao/solicitar")
+  expect(tentar).toHaveLength(1)
+  expect((tentar[0].body as Record<string, unknown>).confirmarEstouro).toBeUndefined()
+  expect(screen.getByTestId("botao-confirmar-gerar")).toBeDisabled()
+
+  // confirmação explícita → reenvio com booleano estrito true
+  fireEvent.click(screen.getByTestId("checkbox-confirmar-estouro"))
+  expect(screen.getByTestId("botao-confirmar-gerar").textContent).toContain("Gerar com estouro")
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+  await waitFor(() =>
+    expect(screen.getByTestId("feedback-acao").textContent).toContain("Geração solicitada"),
+  )
+  const tentar2 = chamadas.filter((c) => c.path === "/geracao/solicitar")
+  expect(tentar2).toHaveLength(2)
+  expect(tentar2[1].body).toEqual({ briefId: 242, confirmarEstouro: true })
+  // 242 já estava aprovado: o fluxo nunca foi chamado nesta cena
+  expect(chamadas.some((c) => c.path === "/fluxo/brief/status")).toBe(false)
+})
+
+it("UC-09: estouro previsto lido do GET exige confirmação ANTES do primeiro disparo", async () => {
+  const { chamadas } = montarBundle({
+    orcamento: {
+      ...ORCAMENTO_PADRAO,
+      alerta80: true,
+      estouroPrevisto: true,
+      percentual: 90,
+      gastoCentavos: 45000,
+      previstoCentavos: 9600,
+    },
+  })
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-gerar-242"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  expect(await screen.findByTestId("modal-alerta-estouro")).toBeInTheDocument()
+  expect(await screen.findByTestId("aviso-confirmar-estouro")).toBeInTheDocument()
+  expect(screen.getByTestId("botao-confirmar-gerar")).toBeDisabled()
+  // insistir no botão bloqueado não dispara nada (nenhum override silencioso)
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+  expect(chamadas.filter((c) => c.path === "/geracao/solicitar")).toHaveLength(0)
+
+  fireEvent.click(screen.getByTestId("checkbox-confirmar-estouro"))
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+  await waitFor(() =>
+    expect(screen.getByTestId("feedback-acao").textContent).toContain("Geração solicitada"),
+  )
+  expect(chamadas.find((c) => c.path === "/geracao/solicitar")?.body).toEqual({
+    briefId: 242,
+    confirmarEstouro: true,
+  })
+})
+
+it("UC-09: esgotado do GET é bloqueio absoluto — sem checkbox, sem disparo, Cancelar devolve a grade", async () => {
+  const { chamadas } = montarBundle({
+    orcamento: { ...ORCAMENTO_PADRAO, alerta80: true, esgotado: true, percentual: 100, gastoCentavos: 50000 },
+  })
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-gerar-242"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  expect(await screen.findByTestId("modal-alerta-esgotado")).toBeInTheDocument()
+  expect(screen.queryByTestId("checkbox-confirmar-estouro")).toBeNull()
+  expect(screen.getByTestId("botao-confirmar-gerar")).toBeDisabled()
+
+  fireEvent.click(screen.getByTestId("botao-cancelar-gerar"))
+  await waitFor(() => expect(screen.queryByTestId("dialog-confirmar-gerar")).toBeNull())
+  expect(chamadas.some((c) => c.path === "/geracao/solicitar")).toBe(false)
+})
+
+it("UC-09: 409 orcamento_esgotado reativo mostra o motivo sem oferecer confirmação no front", async () => {
+  const { chamadas } = montarBundle({ falharSolicitar: ESGOTADO_409 })
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-gerar-242"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+
+  await waitFor(() => expect(screen.getByTestId("erro-confirmar-gerar")).toBeInTheDocument())
+  expect(screen.getByTestId("codigo-bloqueio-gerar").textContent).toContain("orcamento_esgotado")
+  expect(screen.getByTestId("erro-confirmar-gerar").textContent).toContain("Bloqueio absoluto")
+  expect(screen.queryByTestId("checkbox-confirmar-estouro")).toBeNull()
+  expect(screen.getByTestId("botao-confirmar-gerar")).toBeDisabled()
+  expect(chamadas.filter((c) => c.path === "/geracao/solicitar")).toHaveLength(1)
+})
+
+it("UC-01: orçamento indisponível não trava o disparo — quem decide o guard-rail é a API", async () => {
+  montarBundle({ orcamento: null })
+  await renderizar()
+
+  fireEvent.click(await screen.findByTestId("botao-gerar-242"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  expect(await screen.findByTestId("erro-orcamento-gerar")).toBeInTheDocument()
+  expect(screen.getByTestId("erro-orcamento-gerar").textContent).toContain(
+    "guard-rail continua aplicado pela API",
+  )
+  fireEvent.click(screen.getByTestId("botao-confirmar-gerar"))
+  await waitFor(() =>
+    expect(screen.getByTestId("feedback-acao").textContent).toContain("Geração solicitada"),
+  )
+})
+
+it("UC-01: perfil visualizador vê os acionadores desabilitados (autoridade é o backend)", async () => {
+  montarAuth("visualizador")
+  montarBundle({ extraBriefs: [BRIEF_EM_PRODUCAO] })
+  await renderizar()
+
+  expect((await screen.findByTestId("botao-aprovar-gerar-241")).hasAttribute("disabled")).toBe(true)
+  expect(screen.getByTestId("botao-gerar-242").hasAttribute("disabled")).toBe(true)
+  // o link do kanban é navegação, não escrita: continua habilitado
+  expect(screen.getByTestId("link-kanban-brief-247").hasAttribute("disabled")).toBe(false)
+})
+
+it("NFR-06: todos os acionadores do fluxo de disparo têm alvo de toque ≥ 44px", async () => {
+  montarBundle({ extraBriefs: [BRIEF_EM_PRODUCAO] })
+  await renderizar()
+
+  expect(await screen.findByTestId("botao-aprovar-gerar-241")).toHaveStyle("min-height: 44px")
+  expect(screen.getByTestId("botao-gerar-242")).toHaveStyle("min-height: 44px")
+  expect(screen.getByTestId("link-kanban-brief-247")).toHaveStyle("min-height: 44px")
+
+  fireEvent.click(screen.getByTestId("botao-gerar-242"))
+  await screen.findByTestId("dialog-confirmar-gerar")
+  expect(screen.getByTestId("botao-confirmar-gerar")).toHaveStyle("min-height: 44px")
+  expect(screen.getByTestId("botao-cancelar-gerar")).toHaveStyle("min-height: 44px")
+})
+
+it("estimarCustoGeracao replica a precedência do orquestrador (override > default do agente > 1ª ativa)", () => {
+  const common = { modelos: MODELOS_MASSA, agentes: AGENTES_MASSA }
+
+  // video_60s sem overrides: 100 + 9000 + 500 = 9600, nada parcial
+  const cadeia = estimarCustoGeracao({
+    linha: { formato: "video_60s", modeloOverrides: null, agenteId: 211 },
+    ...common,
+  })
+  expect(cadeia.etapas.map((e) => e.chave)).toEqual(["roteiro", "imagem", "tts"])
+  expect(cadeia.etapas[0]).toMatchObject({
+    nome: "GPT-4o mini",
+    origem: "default do agente",
+    custoCentavos: 100,
+  })
+  expect(cadeia.etapas[1]).toMatchObject({ nome: "GPT-Image", origem: "1ª linha ativa", custoCentavos: 9000 })
+  expect(cadeia.etapas[2]).toMatchObject({ nome: "TTS pt-BR nova", custoCentavos: 500 })
+  expect(cadeia.totalCentavos).toBe(9600)
+  expect(cadeia.incompleta).toBe(false)
+
+  // override aponta linha INATIVA (204): cai no fallback como nos pipelines
+  const overrideInativo = estimarCustoGeracao({
+    linha: { formato: "arte", modeloOverrides: { imagem: { providerId: 204 } }, agenteId: null },
+    ...common,
+  })
+  expect(overrideInativo.etapas[0]).toMatchObject({ nome: "GPT-Image", origem: "1ª linha ativa" })
+
+  // override resolve ativo → vence o default do agente (203 ≠ 201 do agente 211)
+  const comOverride = estimarCustoGeracao({
+    linha: { formato: "carrossel", modeloOverrides: { imagem: { providerId: 203 } }, agenteId: 211 },
+    ...common,
+  })
+  expect(comOverride.etapas.map((e) => e.chave)).toEqual(["imagem"])
+  expect(comOverride.etapas[0].origem).toBe("override")
+  expect(comOverride.totalCentavos).toBe(9000)
+
+  // formato desconhecido/nulo → cadeia completa conservadora; linha sem preço
+  // cadastrado (205, null) marca "parcial" sem entrar no total
+  const semFormato = estimarCustoGeracao({
+    linha: { formato: null, modeloOverrides: null, agenteId: null },
+    ...common,
+  })
+  expect(semFormato.etapas.map((e) => e.chave)).toEqual(["roteiro", "imagem", "video", "tts"])
+  expect(semFormato.incompleta).toBe(true)
+  expect(semFormato.totalCentavos).toBe(9600)
 })
