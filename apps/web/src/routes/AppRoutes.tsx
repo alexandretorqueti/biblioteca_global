@@ -6,9 +6,9 @@
  */
 import { useEffect, type ReactNode } from "react"
 import { Navigate, Route, Routes, useLocation } from "react-router-dom"
-import { ThemeProvider } from "@mui/material"
+import { GlobalStyles, ThemeProvider } from "@mui/material"
 import { resolvePageMeta, aplicarPageMeta } from "../lib/pageMeta"
-import { vitrineTheme } from "../theme/vitrineTheme"
+import { vitrineCores, vitrineTheme } from "../theme/vitrineTheme"
 import { useAuth } from "../auth/AuthContext"
 import LoginScreen from "../screens/LoginScreen"
 import ProjectSelectScreen from "../screens/ProjectSelectScreen"
@@ -41,9 +41,35 @@ function VitrineMeta() {
  * aninhado dentro do tema do usuário (claro/escuro da plataforma) — veste
  * hero/CTA, chips e botões com a paleta da Global Tecnologia sem reescrever
  * as telas e sem tocar em /login, /select, /app.
+ *
+ * Erro de cores (2026-12-13): o tema da plataforma (default "escuro" no
+ * apps/web) pinta html/body pelo CssBaseline externo, e o ThemeProvider
+ * aninhado NÃO repinta o canvas — o fundo ficava escuro enquanto a tinta da
+ * paleta clara da vitrine (texto #4A4A4A, bordas rgba(0,0,0,…), inputs
+ * transparentes) tornava fontes e campos ilegíveis. Este GlobalStyles força
+ * o canvas claro (fundo + tinta herdada + `color-scheme: light` para os
+ * controles nativos de formulário) apenas enquanto as rotas /vitrine-ia*
+ * estão montadas; a `!important` vence o baseline externo independente da
+ * ordem de injeção do emotion, e ao sair da rota o tema do usuário volta.
  */
 function VitrineTema({ children }: { children: ReactNode }): ReactNode {
-  return <ThemeProvider theme={vitrineTheme}>{children}</ThemeProvider>
+  return (
+    <ThemeProvider theme={vitrineTheme}>
+      <GlobalStyles
+        styles={{
+          html: {
+            backgroundColor: `${vitrineCores.fundo} !important`,
+            colorScheme: "light !important",
+          },
+          body: {
+            backgroundColor: `${vitrineCores.fundo} !important`,
+            color: `${vitrineCores.textoCorpo} !important`,
+          },
+        }}
+      />
+      {children}
+    </ThemeProvider>
+  )
 }
 
 /** Raiz: autenticado + sem projeto → seleção; com projeto → sistema. */
