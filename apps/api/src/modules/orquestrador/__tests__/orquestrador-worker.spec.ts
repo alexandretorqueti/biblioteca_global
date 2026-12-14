@@ -417,6 +417,8 @@ describe("EnfileiradorService + worker — custo estimado antes, real depois", (
       criarJob: (input: Parameters<MemoriaFilaRepositorio["criarJob"]>[0]) => c.fila.criarJob(input),
       obterJob: (id: number) => c.fila.obterJob(id),
       reencaminharOrfaos: (a: never) => c.fila.reencaminharOrfaos(a),
+      listarGerandoOrfaos: (a: never) => c.fila.listarGerandoOrfaos(a),
+      marcarFalhoOrfao: (a: never) => c.fila.marcarFalhoOrfao(a),
       claimProximo: (a: never) => c.fila.claimProximo(a),
       renovarLease: (a: never) => c.fila.renovarLease(a),
       concluirJob: (a: never) => c.fila.concluirJob(a),
