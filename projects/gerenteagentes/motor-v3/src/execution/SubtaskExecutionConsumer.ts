@@ -40,6 +40,23 @@ export interface SubtaskLoopGuardRegistry {
 export const SUBTASK_EXECUTION_REQUESTED = 'SUBTASK_EXECUTION_REQUESTED'
 
 /**
+ * ReasonCode/razão de adiamento do transitório de criação de sessão DEV
+ * (task-p2-1281/2159, bloqueio 5308). Cópias adiadas carregam este valor em
+ * `payload.deferReason`; a partir do 2º ciclo o reason ganha sufixo `#cN`
+ * (reinicia a contagem cumulativa do `deferExecutionMessage` com backoff maior).
+ */
+const DEVELOPMENT_SESSION_CREATE_TRANSIENT = 'development_session_create_transient'
+
+/** Extrai o número do ciclo de adiamento do `deferReason` (ausente/sem sufixo = 1). */
+function parseCreateTransientCycle(deferReason: string | null | undefined): number {
+  if (!deferReason || !deferReason.startsWith(DEVELOPMENT_SESSION_CREATE_TRANSIENT)) return 1
+  const match = /#c(\d+)$/.exec(deferReason)
+  if (!match) return 1
+  const value = Number(match[1])
+  return Number.isInteger(value) && value >= 1 ? value : 1
+}
+
+/**
  * Porta de trava de deploy vista pelo consumidor. A lane urgente (Fase B)
  * adiciona acquire/release/owner; implementações legadas (doubles de testes)
  * podem não ter os opcionais — nesse caso a urgente falha explicitamente,
@@ -600,6 +617,16 @@ export class SubtaskExecutionConsumer {
       await this.handleLoopAbort(operationId, workerSequence + 1, message, execution, context.sessionKey, result.loopAbort)
       return
     }
+    // Tolerância transitória na criação da sessão DEV (task-p2-1283, bloqueio
+    // 5308): 503/"Gateway connection closed" e afins no link console↔gateway
+    // NÃO são falha de capacidade do modelo — adiamento durável via outbox,
+    // sem finishExecution, sem SUBTASK_EXECUTION_FAILED, sem queima de
+    // tentativa (o WorkerLauncher já estornou a contagem), sem cooldown e sem
+    // promoção de modelo.
+    if (result.transientCreateFailure) {
+      await this.handleDevelopmentCreateTransient(operationId, workerSequence + 1, message, execution, context, result, false)
+      return
+    }
     const contextMetrics = this.loopGuards?.snapshot(context.sessionKey) ?? null
     const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
       ? await this.repository.completeNoCodeExecution(execution, message, result.response ?? '', result.legacyNoCodeChange === true)
@@ -821,6 +848,17 @@ export class SubtaskExecutionConsumer {
     }
     if (result.loopAbort) {
       await this.handleLoopAbort(operationId, sequence + 1, message, execution, context.sessionKey, result.loopAbort)
+      return false
+    }
+    // Mesma tolerância transitória da lane normal (acima) — o incidente
+    // original (2159/5308) foi NA lane urgente: corrigir só uma delas
+    // repetiria a classe "gate corrigido num ponto, irmãos esquecidos"
+    // (truncate 1902 / wake 1070 / gate 1957 / base 3678 / completionKind
+    // 2147). `return false` libera a lock urgente no finally de
+    // `runUrgentLane`: a urgente adiada não segura a base enquanto o link
+    // está fora; a reentrega readquire por acquire reentrante.
+    if (result.transientCreateFailure) {
+      await this.handleDevelopmentCreateTransient(operationId, sequence + 1, message, execution, context, result, true)
       return false
     }
     if (!result.success) {
@@ -1552,11 +1590,129 @@ export class SubtaskExecutionConsumer {
     })
   }
 
+  /**
+   * Desfecho da falha TRANSITÓRIA de criação de sessão DEV (task-p2-1283,
+   * bloqueio 5308) nas duas lanes, no padrão dos gates irmãos
+   * (providerHold/loopAbort): adiamento durável via cópia no outbox
+   * (`deferExecutionMessage`) — sem finishExecution, sem
+   * SUBTASK_EXECUTION_FAILED, sem incremento de tentativa no banco, sem
+   * bloqueio, sem cooldown de modelo. O lease 'development' é liberado com
+   * wake ANTES do adiamento: a cópia carrega o MESMO executionId e, com lease
+   * vivo, cairia no guard de descarte `duplicate_of_running_execution`
+   * (incidente 2026-11-20 b3522/s1565) — a liberação é o que garante a
+   * retomada level-triggered pelo outbox. Orçamento do ciclo esgotado
+   * ('exhausted') NUNCA queima tentativa nem bloqueia (ErrorTaxonomy:
+   * infra/capacidade nunca bloqueiam — precedente 3650/TaskCoordinator):
+   * alerta durável de persistência do link console↔gateway + novo ciclo com
+   * reason sufixado (`#cN`, reinicia a contagem) e backoff maior.
+   */
+  private async handleDevelopmentCreateTransient(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    context: PrimitiveContext,
+    result: WorkerResult,
+    urgent: boolean,
+  ): Promise<void> {
+    const info = result.transientCreateFailure!
+    const subtaskId = execution.subtaskId
+    this.loopGuards?.finalizeRun(context.sessionKey)
+    // Resíduo de sessão (se houver) não pode sobreviver ao adiamento — os
+    // guards de reentrega protegeriam uma execução concorrente real, não o
+    // resto de uma tentativa abortada (paridade com handleProviderHold).
+    await this.repository.closeDevelopmentSession?.(subtaskId, context.sessionId, context.sessionKey, false)
+    const lease = (await this.repository.releaseDevelopmentLeaseAndWake?.(subtaskId)) ?? { deleted: 0, woken: 0 }
+
+    const defer = (this.repository as typeof this.repository & {
+      deferExecutionMessage?: (
+        message: QueueMessage,
+        reason: string,
+        options: { delayMs: number; maxDefers: number },
+      ) => Promise<'deferred' | 'exhausted'>
+    }).deferExecutionMessage
+    if (!defer) {
+      // Repositório sem capacidade de adiamento: nunca perder silenciosamente
+      // (incidente 2026-11-18) — lança para o consumidor nackar e a fila
+      // reentregar mais tarde.
+      throw new Error(`Adiamento transitório indisponível: repositório sem deferExecutionMessage (subtarefa ${subtaskId})`)
+    }
+    const maxDefers = Math.max(1, Number(process.env.MOTOR_DEVELOPMENT_CREATE_TRANSIENT_MAX_DEFERS || 40))
+    // Backoff exponencial por ciclo com teto de 10min; piso de 30s exigido
+    // pelo contrato da feature.
+    const delayFor = (cycle: number): number => Math.min(30_000 * 2 ** (Math.max(1, cycle) - 1), 600_000)
+    const cycle = parseCreateTransientCycle(
+      typeof message.payload.deferReason === 'string' ? message.payload.deferReason : null,
+    )
+    let activeCycle = Math.max(1, cycle)
+    let activeReason = activeCycle === 1 ? DEVELOPMENT_SESSION_CREATE_TRANSIENT : `${DEVELOPMENT_SESSION_CREATE_TRANSIENT}#c${activeCycle}`
+    let activeDelay = delayFor(activeCycle)
+    let outcome = await defer.call(this.repository, message, activeReason, { delayMs: activeDelay, maxDefers })
+    if (outcome === 'exhausted') {
+      // Orçamento do ciclo esgotado: o link console↔gateway está com falha
+      // PERSISTENTE. Nunca queimar tentativa, nunca bloquear, nunca promover
+      // modelo — alerta durável (evento + log com severidade de alerta) e
+      // novo ciclo com backoff maior, mantendo a retomada level-triggered.
+      await this.recordEvent(message.taskId, `${DEVELOPMENT_SESSION_CREATE_TRANSIENT}_alert`, {
+        subtaskId,
+        executionId: message.executionId,
+        error: info.error.slice(0, 500),
+        createAttempts: info.createAttempts ?? null,
+        cycle: activeCycle,
+        maxDefers,
+        urgente: urgent,
+        note: 'adiamentos do ciclo esgotados; link console↔gateway com falha persistente — novo ciclo com backoff maior',
+      })
+      console.warn({
+        event: 'development_session_create_transient_persistent',
+        alert: true,
+        taskId: message.taskId,
+        subtaskId,
+        executionId: message.executionId,
+        cycle: activeCycle,
+        maxDefers,
+        urgente: urgent,
+        error: info.error.slice(0, 300),
+      })
+      activeCycle = Math.max(2, activeCycle + 1)
+      activeReason = `${DEVELOPMENT_SESSION_CREATE_TRANSIENT}#c${activeCycle}`
+      activeDelay = delayFor(activeCycle)
+      outcome = await defer.call(this.repository, message, activeReason, { delayMs: activeDelay, maxDefers })
+    }
+    await this.recordEvent(message.taskId, DEVELOPMENT_SESSION_CREATE_TRANSIENT, {
+      subtaskId,
+      executionId: message.executionId,
+      error: info.error.slice(0, 500),
+      createAttempts: info.createAttempts ?? null,
+      cycle: activeCycle,
+      deferReason: activeReason,
+      outcome,
+      ...(urgent ? { urgente: true } : {}),
+    })
+    await this.log(operationId, sequence, message, {
+      phase: 'completed', outcome: 'executed', subtaskId,
+      reasonCode: DEVELOPMENT_SESSION_CREATE_TRANSIENT,
+      result: {
+        deferred: outcome === 'deferred',
+        queue: 'motor_outbox (cópia adiada)',
+        deferReason: activeReason,
+        delayMs: activeDelay,
+        maxDefers,
+        cycle: activeCycle,
+        attempts: result.attempts,
+        createAttempts: info.createAttempts ?? null,
+        leaseReleased: lease.deleted,
+        ...(urgent ? { urgente: true } : {}),
+      },
+    })
+  }
+
   private resultForLog(result: WorkerResult): Record<string, unknown> {
     return {
       success: result.success, attempts: result.attempts, model: result.model, failures: result.failures,
       sessionHandedOff: result.sessionHandedOff, loopAbort: result.loopAbort,
       ...(result.providerHold ? { providerHold: result.providerHold } : {}),
+      ...(result.transientCreateFailure ? { transientCreateFailure: result.transientCreateFailure } : {}),
       hasChanges: result.hasChanges, buildPassed: result.buildPassed, error: result.error,
       wrongCheckoutDiagnostic: result.wrongCheckoutDiagnostic,
       baselineRunId: result.baselineRunId, postDevRunId: result.postDevRunId,
