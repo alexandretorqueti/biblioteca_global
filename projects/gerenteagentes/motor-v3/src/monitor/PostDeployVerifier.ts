@@ -129,6 +129,16 @@ export class PostDeployVerifier {
     private readonly timeoutMs = Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_MS || 900_000), // 15 min
     private readonly maxRetries = Number(process.env.MOTOR_POSTDEPLOY_MAX_RETRIES || 1),
     private readonly maxCorrectionsPerTask = Number(process.env.MOTOR_POSTDEPLOY_MAX_CORRECTIONS || 2),
+    /**
+     * Console API do worker (padrão `WorkerConsoleAdapter`, mesma injeção de
+     * TestRecoveryConsumer/MonitorResolutionConsumer). Opicional para manter
+     * os construtores de teste existentes compilando; em produção (start.ts)
+     * é sempre injetada. Sem ela a primitiva `session_create` devolve
+     * "Console API não disponível" e a verificação morre em INCONCLUSIVO com
+     * raw vazio (incidente confirmado 2026-12-13 — consoleApi:null desde
+     * task-p2-971/7c37abef).
+     */
+    private readonly consoleApi?: unknown,
   ) {}
 
   async handle(message: QueueMessage): Promise<void> {
@@ -242,7 +252,11 @@ export class PostDeployVerifier {
         baseCommitSha: '',
         agentId: 'monitor-pos-deploy',
         db: null,
-        consoleApi: null,
+        // Console API injetada pelo construtor (era literal `null` desde a
+        // 1ª implementação — causa raiz dos 109 failed + 54 pending sem
+        // veredito em ~2 meses: session_create sem Console esgota a cadeia
+        // em ~0s com resposta vazia).
+        consoleApi: this.consoleApi,
         logger: console,
       }
 
@@ -275,6 +289,29 @@ export class PostDeployVerifier {
 
       // Parse do veredito
       const verdict = parsePostDeployVerdict(result.response ?? '')
+
+      // Parede física ≠ veredito do modelo: INCONCLUSIVO com raw vazio significa
+      // que o worker não devolveu nenhum caractere (ex.: session_create sem
+      // Console API). Emite alerta durável imediato + auditoria com a evidência
+      // técnica, sem depender do retry silencioso deixar a verificação pending
+      // sem sinal. Falha do alerta é fail-open (nunca bloqueia o pipeline).
+      if (verdict.status === 'INCONCLUSIVO' && verdict.raw.trim() === '') {
+        const wallEvidence = {
+          error: result.error ?? null,
+          attempts: result.attempts,
+          model: result.model ?? null,
+        }
+        await this.safeRecord(batchId, 'postdeploy_inconclusive_empty_raw', wallEvidence)
+        try {
+          await this.notifier.notify({
+            taskId: tasks[0]!.task_id,
+            blockReason: 'postdeploy_inconclusive_no_raw',
+            summary: `Verificação pós-deploy retornou INCONCLUSIVO com resposta vazia — parede física, não veredito do modelo (batch ${batchId}). error=${wallEvidence.error ?? '—'} attempts=${wallEvidence.attempts} model=${wallEvidence.model ?? '—'}.`,
+          })
+        } catch (notifyError) {
+          console.warn('[PostDeployVerifier] falha ao alertar INCONCLUSIVO sem raw (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+        }
+      }
 
       // Persiste verificação
       await this.persistVerification(batchId, this.mapStatus(verdict.status), JSON.stringify(verdict), 0)
