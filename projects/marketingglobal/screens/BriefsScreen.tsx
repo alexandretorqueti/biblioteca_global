@@ -40,6 +40,15 @@
  * genérico (precedente Provedores/Agentes). A tela grava exatamente as mesmas
  * colunas camelCase do CRUD genérico (espelho schema.ts/briefs); `status`
  * NUNCA sai do corpo — transições somente pelo fluxo de aprovação (backend).
+ *
+ * UC-01 (acionadores de geração, 2026-12-14): cada linha expõe o botão do seu
+ * status — `rascunho` "Aprovar e gerar" (modal mostra o custo estimado da
+ * cadeia por linha/agente e a situação UC-09 de `GET /geracao/orcamento` antes
+ * de encadear `POST /fluxo/brief/status` → `POST /geracao/solicitar`),
+ * `aprovado_geracao` "Gerar", `em_producao`/`concluido` link para o kanban de
+ * Produção. Guard-rail: recusa da API por orçamento exibe o motivo do backend
+ * (`details.codigo`); `confirmarEstouro=true` só sai com confirmação explícita
+ * do Admin no modal — bloqueio absoluto (esgotado) não tem override no front.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { ReactNode } from "react"
@@ -47,6 +56,7 @@ import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Chip,
   CircularProgress,
   Dialog,
@@ -55,6 +65,7 @@ import {
   DialogTitle,
   Divider,
   FormControlLabel,
+  LinearProgress,
   MenuItem,
   Paper,
   Select,
@@ -111,6 +122,8 @@ interface AgenteRow {
   id: number
   nome: string
   ativo: boolean | null
+  /** `agentes_config.modelo_default_id` — 2º nível da precedência do orquestrador. */
+  modeloDefaultId?: number | null
 }
 
 interface ModeloRow {
@@ -118,6 +131,10 @@ interface ModeloRow {
   nome: string
   tipo: string | null
   ativo: boolean | null
+  /** Custo unitário da linha (centavos) — base da estimativa UC-09 no modal. */
+  custoUnitarioCentavos?: number | null
+  /** Unidade de cobrança da linha ("token", "imagem", "segundo"...). */
+  unidadeCusto?: string | null
 }
 
 interface NomeRow {
@@ -128,6 +145,21 @@ interface NomeRow {
 interface Paginacao<T> {
   items?: T[]
   total?: number
+}
+
+/** Resposta de `GET /geracao/orcamento` (SituacaoOrcamento do back, UC-09) —
+ * mesmo contrato do DashboardScreen; nada é recalculado aqui. */
+interface SituacaoOrcamento {
+  semanaIso: string
+  limiteCentavos: number | null
+  gastoCentavos: number
+  previstoCentavos: number
+  percentual: number | null
+  alerta80: boolean
+  estouroPrevisto: boolean
+  esgotado: boolean
+  semLimite: boolean
+  origemLimite?: string
 }
 
 /** Entrada de etapa no contrato dos pipelines (providerId vence; modelo é
@@ -162,6 +194,27 @@ const ETAPAS: EtapaDef[] = [
   { chave: "video", label: "Vídeo", tipo: "video", aceitaPrompt: false },
   { chave: "tts", label: "Voz (TTS)", tipo: "tts", aceitaPrompt: false },
 ]
+
+/**
+ * Cadeia de etapas por formato (espelho dos pipelines: arte.ts/carrossel.ts
+ * consomem só `imagem`; video.ts + video/tts.ts consomem `roteiro`, `imagem`
+ * e `tts`). A etapa `video` não tem consumidor no backend ainda, então não
+ * entra na estimativa. Formato desconhecido/nulo → todas as etapas
+ * (estimativa conservadora; a decisão de quais jobs rodam é do backend).
+ */
+const ETAPAS_POR_FORMATO: Record<string, Array<EtapaDef["chave"]>> = {
+  arte: ["imagem"],
+  carrossel: ["imagem"],
+  video_30s: ["roteiro", "imagem", "tts"],
+  video_60s: ["roteiro", "imagem", "tts"],
+  short: ["roteiro", "imagem", "tts"],
+}
+
+function etapasParaFormato(formato: string | null): EtapaDef[] {
+  const chaves = formato ? ETAPAS_POR_FORMATO[formato] : undefined
+  if (!chaves) return ETAPAS
+  return ETAPAS.filter((e) => chaves.includes(e.chave))
+}
 
 /** Labels dos enums (espelho FORMATOS/OBJETIVOS/STATUS_BRIEF de config.ts e
  * dos mysqlEnum de schema.ts — valores exatos, rótulo só humanizado). */
@@ -212,6 +265,10 @@ function textoDoErro(erro: unknown): string {
     if (d && typeof d === "object" && !Array.isArray(d)) {
       const motivo = (d as { motivo?: unknown }).motivo
       if (typeof motivo === "string" && motivo.trim().length > 0) return motivo.trim()
+      // Guard-rails (UC-09) entregam `{ codigo, motivo, ... }`; se faltar o
+      // motivo legível, o código do backend ainda identifica a recusa.
+      const codigo = (d as { codigo?: unknown }).codigo
+      if (typeof codigo === "string" && codigo.trim().length > 0) return codigo.trim()
     }
     if (Array.isArray(d) && d.length > 0) {
       const questoes = d
@@ -246,6 +303,14 @@ function hojeISO(): string {
   const mes = String(agora.getMonth() + 1).padStart(2, "0")
   const dia = String(agora.getDate()).padStart(2, "0")
   return `${String(agora.getFullYear())}-${mes}-${dia}`
+}
+
+const FORMATO_MOEDA = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" })
+
+/** Centavos → "R$ X,XX"; `null` quando não registrado (honesto: não inventa). */
+function moedaBRL(centavos: number | null | undefined): string | null {
+  if (typeof centavos !== "number" || !Number.isFinite(centavos)) return null
+  return FORMATO_MOEDA.format(centavos / 100)
 }
 
 // ---------------------------------------------------------------------------
@@ -305,6 +370,99 @@ function resolverLinhaDaEntrada(
     if (porNome) return { row: porNome }
   }
   return null
+}
+
+// ---------------------------------------------------------------------------
+// Estimativa de custo da cadeia (modal UC-01) — funções puras espelhando a
+// precedência REAL do orquestrador (geracao.service.ts resolverPrecedencia +
+// resolvers dos pipelines), nunca um cálculo próprio paralelo.
+// ---------------------------------------------------------------------------
+
+interface EstimativaEtapa {
+  chave: EtapaDef["chave"]
+  label: string
+  nome: string | null
+  origem: "override" | "default do agente" | "1ª linha ativa" | "sem linha ativa"
+  custoCentavos: number | null
+  unidade: string | null
+}
+
+interface EstimativaGeracao {
+  etapas: EstimativaEtapa[]
+  totalCentavos: number
+  /** Alguma etapa sem linha resolvida ou sem preço cadastrado — exibido como "(parcial)". */
+  incompleta: boolean
+}
+
+/**
+ * Resolve a linha de uma etapa: override ativo do tipo certo vence; override
+ * que não resolve (linha inativa/sumida/tipo errado) cai no fallback seguinte
+ * — exatamente como os pipelines fazem. Depois, default do agente (por tipo)
+ * e, na falta, a 1ª linha ativa do tipo.
+ */
+export function resolverLinhaEtapaGeracao(
+  entrada: unknown,
+  etapa: EtapaDef,
+  modelos: ModeloRow[],
+  modeloDefaultAgenteId: number | null | undefined,
+): { linha: ModeloRow | null; origem: EstimativaEtapa["origem"] } {
+  if (ehObjeto(entrada)) {
+    const alvo = resolverLinhaDaEntrada(entrada, etapa, modelos)
+    if (alvo && ehAtivo(alvo.row.ativo) && alvo.row.tipo === etapa.tipo) {
+      return { linha: alvo.row, origem: "override" }
+    }
+  }
+  if (modeloDefaultAgenteId !== null && modeloDefaultAgenteId !== undefined) {
+    const padrao = modelos.find(
+      (m) =>
+        Number(m.id) === Number(modeloDefaultAgenteId) && ehAtivo(m.ativo) && m.tipo === etapa.tipo,
+    )
+    if (padrao) return { linha: padrao, origem: "default do agente" }
+  }
+  const primeira = modelos.find((m) => ehAtivo(m.ativo) && m.tipo === etapa.tipo)
+  if (primeira) return { linha: primeira, origem: "1ª linha ativa" }
+  return { linha: null, origem: "sem linha ativa" }
+}
+
+/**
+ * Estimativa da cadeia do formato (1 unidade por etapa). NÃO é contabilidade:
+ * o custo real do job é registrado pelo backend na geração — isto é a leitura
+ * que o modal apresenta antes do disparo (UC-01/UC-09).
+ */
+export function estimarCustoGeracao(args: {
+  linha: Pick<BriefRow, "formato" | "modeloOverrides" | "agenteId">
+  modelos: ModeloRow[]
+  agentes: AgenteRow[]
+}): EstimativaGeracao {
+  const overrides = normalizarOverrides(args.linha.modeloOverrides) ?? {}
+  const agente =
+    args.linha.agenteId === null || args.linha.agenteId === undefined
+      ? undefined
+      : args.agentes.find((a) => Number(a.id) === Number(args.linha.agenteId))
+  let total = 0
+  let incompleta = false
+  const etapas = etapasParaFormato(args.linha.formato).map((etapa) => {
+    const { linha, origem } = resolverLinhaEtapaGeracao(
+      overrides[etapa.chave],
+      etapa,
+      args.modelos,
+      agente?.modeloDefaultId,
+    )
+    const custo = linha?.custoUnitarioCentavos
+    const custoCentavos =
+      typeof custo === "number" && Number.isFinite(custo) && custo >= 0 ? custo : null
+    if (linha === null || custoCentavos === null) incompleta = true
+    else total += custoCentavos
+    return {
+      chave: etapa.chave,
+      label: etapa.label,
+      nome: linha?.nome ?? null,
+      origem,
+      custoCentavos,
+      unidade: linha?.unidadeCusto ?? null,
+    } satisfies EstimativaEtapa
+  })
+  return { etapas, totalCentavos: total, incompleta }
 }
 
 /**
@@ -398,6 +556,21 @@ interface ModalExcluirState {
   linhaTitulo: string
 }
 
+interface ModalGerarState {
+  linhaId: number
+  /** Snapshot da linha ao abrir; a grade atualizada tem prioridade no modal. */
+  linha: BriefRow
+  modo: "aprovar-gerar" | "gerar"
+}
+
+/** Recusa de disparo (guard-rail UC-09) exibida DENTRO do modal de geração. */
+interface ErroGerarState {
+  mensagem: string
+  codigo: string | null
+  /** `true` = bloqueio absoluto do backend — sem confirmação possível no front. */
+  absoluto: boolean
+}
+
 interface Feedback {
   tipo: "ok" | "erro" | "info"
   titulo: string
@@ -439,6 +612,9 @@ interface LinhaBriefProps {
   ocupado: boolean
   onEditar: (linha: BriefRow) => void
   onExcluir: (linha: BriefRow) => void
+  onAprovarGerar: (linha: BriefRow) => void
+  onGerar: (linha: BriefRow) => void
+  onVerKanban: (linha: BriefRow) => void
 }
 
 function LinhaBrief({
@@ -451,8 +627,12 @@ function LinhaBrief({
   ocupado,
   onEditar,
   onExcluir,
+  onAprovarGerar,
+  onGerar,
+  onVerKanban,
 }: LinhaBriefProps): ReactNode {
   const statusRotulo = linha.status ? (STATUS_LABELS[linha.status] ?? linha.status) : "rascunho"
+  const statusEfetivo = linha.status ?? "rascunho"
   return (
     <TableRow data-testid={`linha-brief-${String(linha.id)}`}>
       <TableCell sx={celulaEstilo()}>{String(linha.id)}</TableCell>
@@ -491,6 +671,41 @@ function LinhaBrief({
         <Chip size="small" label={statusRotulo} data-testid={`chip-status-${String(linha.id)}`} />
       </TableCell>
       <TableCell sx={celulaEstilo()} align="right">
+        {/* UC-01: um acionador por status — a esteira depois do disparo é do backend. */}
+        {statusEfetivo === "rascunho" ? (
+          <Button
+            size="small"
+            variant="contained"
+            onClick={() => onAprovarGerar(linha)}
+            disabled={!podeEscrever || ocupado}
+            data-testid={`botao-aprovar-gerar-${String(linha.id)}`}
+            sx={{ minHeight: 44 }}
+          >
+            Aprovar e gerar
+          </Button>
+        ) : null}
+        {statusEfetivo === "aprovado_geracao" ? (
+          <Button
+            size="small"
+            variant="contained"
+            onClick={() => onGerar(linha)}
+            disabled={!podeEscrever || ocupado}
+            data-testid={`botao-gerar-${String(linha.id)}`}
+            sx={{ minHeight: 44 }}
+          >
+            Gerar
+          </Button>
+        ) : null}
+        {statusEfetivo === "em_producao" || statusEfetivo === "concluido" ? (
+          <Button
+            size="small"
+            onClick={() => onVerKanban(linha)}
+            data-testid={`link-kanban-brief-${String(linha.id)}`}
+            sx={{ minHeight: 44 }}
+          >
+            Ver no kanban
+          </Button>
+        ) : null}
         <Button
           size="small"
           onClick={() => onEditar(linha)}
@@ -537,9 +752,15 @@ const BriefsScreen: CustomScreenComponent = function BriefsScreen(): ReactNode {
   const [ocupado, setOcupado] = useState<string | null>(null)
   const [form, setForm] = useState<FormBrief | null>(null)
   const [modalExcluir, setModalExcluir] = useState<ModalExcluirState | null>(null)
+  const [modalGerar, setModalGerar] = useState<ModalGerarState | null>(null)
+  const [orcamentoGerar, setOrcamentoGerar] = useState<SituacaoOrcamento | null>(null)
+  const [erroOrcamentoGerar, setErroOrcamentoGerar] = useState<string | null>(null)
+  const [erroGerar, setErroGerar] = useState<ErroGerarState | null>(null)
+  const [confirmarEstouro, setConfirmarEstouro] = useState(false)
   const [erroForm, setErroForm] = useState<string | null>(null)
 
   const geracaoCargaRef = useRef(0)
+  const geracaoOrcRef = useRef(0)
 
   /** Modelos ativos por tipo — único conjunto selecionável por etapa. */
   const modelosAtivosPorTipo = useMemo(() => {
@@ -819,6 +1040,170 @@ const BriefsScreen: CustomScreenComponent = function BriefsScreen(): ReactNode {
     }
   }, [bundle, carregar, modalExcluir, ocupado, prefixo])
 
+  // ---- Acionadores UC-01: "Aprovar e gerar" / "Gerar" ------------------------
+
+  // Derivações do modal primeiro: `confirmarGerar` consome os memos abaixo e o
+  // array de dependências do useCallback é avaliado em toda render — definir
+  // depois violaria a TDZ dos `const`.
+
+  /** Linha exibida no modal: a mais nova da grade, com o snapshot como fallback. */
+  const linhaAlvoGerar = useMemo(() => {
+    if (!modalGerar) return null
+    return linhas.find((l) => Number(l.id) === Number(modalGerar.linhaId)) ?? modalGerar.linha
+  }, [linhas, modalGerar])
+
+  const estimativaGerar = useMemo(
+    () =>
+      linhaAlvoGerar ? estimarCustoGeracao({ linha: linhaAlvoGerar, modelos, agentes }) : null,
+    [agentes, linhaAlvoGerar, modelos],
+  )
+
+  /**
+   * Confirmação explícita exigida quando a API sinaliza estouro previsto ou
+   * quando o último disparo voltou 409 `orcamento_estouro`. `esgotado` é
+   * bloqueio absoluto: sem confirmação possível (o back ignora
+   * confirmarEstouro nesse caso — não oferecemos override que não funciona).
+   */
+  const exigeConfirmacaoGerar = useMemo(
+    () =>
+      orcamentoGerar?.estouroPrevisto === true ||
+      (erroGerar?.codigo === "orcamento_estouro" && erroGerar.absoluto !== true),
+    [erroGerar, orcamentoGerar],
+  )
+  const bloqueioAbsolutoGerar = useMemo(
+    () => orcamentoGerar?.esgotado === true || erroGerar?.absoluto === true,
+    [erroGerar, orcamentoGerar],
+  )
+  const podeConfirmarGerar = useMemo(
+    () =>
+      modalGerar !== null &&
+      ocupado === null &&
+      !bloqueioAbsolutoGerar &&
+      (!exigeConfirmacaoGerar || confirmarEstouro),
+    [bloqueioAbsolutoGerar, confirmarEstouro, exigeConfirmacaoGerar, modalGerar, ocupado],
+  )
+
+  /**
+   * Abre o modal de confirmação do disparo. Conteúdo honesto com a fonte:
+   * custo estimado resolvido pela precedência real do orquestrador sobre as
+   * linhas do catálogo, e situação de orçamento vinda de
+   * `GET /geracao/orcamento` — a mesma do guard-rail UC-09. A leitura é
+   * informativa: a decisão final (409 ou não) é sempre da API.
+   */
+  const abrirConfirmarGerar = useCallback(
+    (linha: BriefRow, modo: "aprovar-gerar" | "gerar") => {
+      setFeedback(null)
+      setErroGerar(null)
+      setConfirmarEstouro(false)
+      setOrcamentoGerar(null)
+      setErroOrcamentoGerar(null)
+      setModalGerar({ linhaId: Number(linha.id), linha, modo })
+      if (!bundle) return
+      const geracao = ++geracaoOrcRef.current
+      void (async () => {
+        try {
+          const situacao = await bundle.http.request<SituacaoOrcamento>("GET", "/geracao/orcamento", {
+            auth: "access",
+          })
+          if (geracao === geracaoOrcRef.current) setOrcamentoGerar(situacao ?? null)
+        } catch (erro) {
+          if (geracao === geracaoOrcRef.current) setErroOrcamentoGerar(textoDoErro(erro))
+        }
+      })()
+    },
+    [bundle],
+  )
+
+  /** Link para o kanban de Produção — mesmo contrato `bg:navigate` do Dashboard. */
+  const irParaKanban = useCallback(() => {
+    window.dispatchEvent(new CustomEvent("bg:navigate", { detail: { path: "producao" } }))
+  }, [])
+
+  /**
+   * Cadeia FR-01.4: `rascunho` aprova o status no fluxo e solicita; `aprovado_
+   * geracao` só solicita. Fluxo consumido com sucesso NUNCA é refeito no retry
+   * (o modal vira modo "gerar"). Recusa por orçamento mantém o modal aberto
+   * com o motivo do backend; confirmação UC-09 só para `orcamento_estouro`
+   * (esgotado é bloqueio absoluto — `confirmarEstouro` não dribla, e o front
+   * não inventa override).
+   */
+  const confirmarGerar = useCallback(async () => {
+    if (!bundle || !modalGerar || ocupado !== null) return
+    const { linhaId, modo } = modalGerar
+    if (bloqueioAbsolutoGerar) return
+    if (exigeConfirmacaoGerar && !confirmarEstouro) {
+      setErroGerar({
+        mensagem:
+          "A situação da semana estoura o limite (UC-09) — marque a confirmação explícita antes de disparar.",
+        codigo: "orcamento_estouro",
+        absoluto: false,
+      })
+      return
+    }
+    setOcupado(`gerar-${String(linhaId)}`)
+    setErroGerar(null)
+    try {
+      if (modo === "aprovar-gerar") {
+        await bundle.http.request<unknown>("POST", "/fluxo/brief/status", {
+          body: { briefId: linhaId, para: "aprovado_geracao" },
+          auth: "access",
+        })
+        setModalGerar((m) => (m ? { ...m, modo: "gerar" } : m))
+      }
+      const resultado = await bundle.http.request<{
+        pecaId?: number
+        rev?: number
+        jobIds?: unknown[]
+        custoEstimadoCentavos?: number | null
+      }>("POST", "/geracao/solicitar", {
+        body: {
+          briefId: linhaId,
+          ...(exigeConfirmacaoGerar && confirmarEstouro ? { confirmarEstouro: true } : {}),
+        },
+        auth: "access",
+      })
+      setModalGerar(null)
+      setFeedback({
+        tipo: "ok",
+        titulo:
+          `Geração solicitada — brief #${String(linhaId)}: peça ${String(resultado?.pecaId ?? "?")} (rev ${String(
+            resultado?.rev ?? "?",
+          )}), ${String(resultado?.jobIds?.length ?? 0)} job(s) na fila, custo estimado ` +
+          `${moedaBRL(resultado?.custoEstimadoCentavos) ?? "—"}. Acompanhe no kanban de Produção.`,
+      })
+      await carregar()
+    } catch (erro) {
+      const d = (erro as { details?: unknown })?.details
+      const codigo = ehObjeto(d) && typeof d.codigo === "string" ? d.codigo : null
+      const mensagemBruta = (erro as { message?: unknown })?.message
+      const mensagem =
+        typeof mensagemBruta === "string" && mensagemBruta.trim().length > 0
+          ? mensagemBruta.trim()
+          : textoDoErro(erro)
+      if (codigo === "orcamento_estouro" || codigo === "orcamento_esgotado") {
+        const absoluto = codigo === "orcamento_esgotado" || (ehObjeto(d) ? d.absoluto === true : false)
+        setErroGerar({ mensagem, codigo, absoluto })
+        // Grade atualiza já: se o fluxo passou antes da recusa, a linha fica
+        // `aprovado_geracao` (botão "Gerar" sozinho quando o modal fechar).
+        await carregar()
+      } else {
+        setModalGerar(null)
+        setFeedback({ tipo: "erro", titulo: `Falha ao disparar a geração: ${textoDoErro(erro)}` })
+        await carregar()
+      }
+    } finally {
+      setOcupado(null)
+    }
+  }, [
+    bloqueioAbsolutoGerar,
+    bundle,
+    carregar,
+    confirmarEstouro,
+    exigeConfirmacaoGerar,
+    modalGerar,
+    ocupado,
+  ])
+
   const podeSalvarForm = useMemo(() => form !== null && ocupado === null, [form, ocupado])
 
   // ---- Render ----------------------------------------------------------------
@@ -954,6 +1339,9 @@ const BriefsScreen: CustomScreenComponent = function BriefsScreen(): ReactNode {
                   ocupado={ocupado !== null}
                   onEditar={abrirEditar}
                   onExcluir={abrirExcluir}
+                  onAprovarGerar={(l) => abrirConfirmarGerar(l, "aprovar-gerar")}
+                  onGerar={(l) => abrirConfirmarGerar(l, "gerar")}
+                  onVerKanban={irParaKanban}
                 />
               ))}
             </TableBody>
@@ -1314,11 +1702,216 @@ const BriefsScreen: CustomScreenComponent = function BriefsScreen(): ReactNode {
         </DialogActions>
       </Dialog>
 
+      {/* Confirm: gerar (UC-01) — custo estimado da cadeia + situação UC-09
+          antes do disparo; recusa da API aparece com o motivo do backend. */}
+      <Dialog
+        open={modalGerar !== null}
+        onClose={() => {
+          if (ocupado === null) setModalGerar(null)
+        }}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>
+          {modalGerar?.modo === "aprovar-gerar" ? "Aprovar e gerar" : "Gerar peça"}
+        </DialogTitle>
+        <DialogContent dividers>
+          {modalGerar && (
+            <Stack spacing={1.5} data-testid="dialog-confirmar-gerar">
+              <Typography variant="body2" data-testid="gerar-alvo">
+                {`Brief #${String(modalGerar.linhaId)} — “${linhaAlvoGerar?.titulo ?? modalGerar.linha.titulo}”`}
+                {linhaAlvoGerar?.formato
+                  ? ` · ${FORMATO_LABELS[linhaAlvoGerar.formato] ?? linhaAlvoGerar.formato}`
+                  : ""}
+              </Typography>
+              <Typography variant="caption" color="text.secondary" data-testid="gerar-cadeia">
+                {modalGerar.modo === "aprovar-gerar"
+                  ? "Cadeia: POST /fluxo/brief/status (rascunho → aprovado_geracao) → POST /geracao/solicitar."
+                  : "Disparo: POST /geracao/solicitar (brief já aprovado para geração)."}
+              </Typography>
+
+              <Box>
+                <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
+                  Custo estimado da cadeia
+                </Typography>
+                <Typography variant="caption" color="text.secondary">
+                  1 unidade por etapa, pelas linhas que o orquestrador de fato usaria
+                  (overrides &gt; default do agente &gt; 1ª ativa). O custo real do job é
+                  registrado pelo backend na geração.
+                </Typography>
+                {estimativaGerar ? (
+                  <Stack spacing={0.5} sx={{ mt: 0.5 }}>
+                    {estimativaGerar.etapas.map((et) => (
+                      <Stack
+                        key={et.chave}
+                        direction="row"
+                        justifyContent="space-between"
+                        spacing={1}
+                        data-testid={`gerar-custo-${et.chave}`}
+                        sx={{ fontSize: 14 }}
+                      >
+                        <Typography variant="body2" noWrap sx={{ minWidth: 0 }}>
+                          {`${et.label}: ${et.nome ?? "sem linha ativa"} · `}
+                          <Typography component="span" variant="caption" color="text.secondary">
+                            {et.origem}
+                          </Typography>
+                        </Typography>
+                        <Typography variant="body2" sx={{ whiteSpace: "nowrap" }}>
+                          {moedaBRL(et.custoCentavos) ?? "—"}
+                          {et.unidade ? `/${et.unidade}` : ""}
+                        </Typography>
+                      </Stack>
+                    ))}
+                    <Divider />
+                    <Stack
+                      direction="row"
+                      justifyContent="space-between"
+                      data-testid="gerar-custo-total"
+                    >
+                      <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        {`Total estimado${estimativaGerar.incompleta ? " (parcial)" : ""}`}
+                      </Typography>
+                      <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                        {moedaBRL(estimativaGerar.totalCentavos) ?? "—"}
+                      </Typography>
+                    </Stack>
+                  </Stack>
+                ) : null}
+              </Box>
+
+              <Box>
+                <Typography variant="subtitle2" sx={{ fontWeight: 800 }}>
+                  Orçamento da semana (UC-09)
+                </Typography>
+                {erroOrcamentoGerar ? (
+                  <Alert severity="warning" variant="outlined" sx={{ mt: 0.5 }} data-testid="erro-orcamento-gerar">
+                    {`Situação indisponível: ${erroOrcamentoGerar} — o guard-rail continua aplicado pela API.`}
+                  </Alert>
+                ) : !orcamentoGerar ? (
+                  <Typography variant="caption" color="text.secondary" data-testid="vazio-orcamento-gerar">
+                    Consultando GET /geracao/orcamento…
+                  </Typography>
+                ) : (
+                  <Stack spacing={0.75} sx={{ mt: 0.5 }} data-testid="resumo-orcamento-gerar">
+                    <Typography variant="body2">
+                      {`Semana ${orcamentoGerar.semanaIso}: ${moedaBRL(orcamentoGerar.gastoCentavos) ?? "—"} de `}
+                      {orcamentoGerar.semLimite || orcamentoGerar.limiteCentavos == null
+                        ? "sem limite definido"
+                        : moedaBRL(orcamentoGerar.limiteCentavos)}
+                      {orcamentoGerar.percentual != null
+                        ? ` — ${String(orcamentoGerar.percentual)}% do limite`
+                        : ""}
+                    </Typography>
+                    {orcamentoGerar.percentual != null ? (
+                      <LinearProgress
+                        variant="determinate"
+                        value={Math.min(100, orcamentoGerar.percentual)}
+                        color={orcamentoGerar.esgotado ? "error" : orcamentoGerar.alerta80 ? "warning" : "primary"}
+                        data-testid="barra-orcamento-gerar"
+                      />
+                    ) : null}
+                    {orcamentoGerar.alerta80 && !orcamentoGerar.esgotado ? (
+                      <Alert severity="warning" data-testid="modal-alerta-80">
+                        Alerta de 80% do orçamento semanal atingido (UC-09).
+                      </Alert>
+                    ) : null}
+                    {orcamentoGerar.estouroPrevisto && !orcamentoGerar.esgotado ? (
+                      <Alert severity="info" data-testid="modal-alerta-estouro">
+                        Estouro previsto da semana — confirme explicitamente (UC-09) para disparar com
+                        `confirmarEstouro`.
+                      </Alert>
+                    ) : null}
+                    {orcamentoGerar.esgotado ? (
+                      <Alert severity="error" data-testid="modal-alerta-esgotado">
+                        Orçamento esgotado (≥ 100% do limite) — bloqueio absoluto do backend; nenhum
+                        override existe nesta tela. Ajuste o orçamento ou aguarde a virada da semana.
+                      </Alert>
+                    ) : null}
+                  </Stack>
+                )}
+              </Box>
+
+              {erroGerar ? (
+                <Alert severity={erroGerar.absoluto ? "error" : "warning"} data-testid="erro-confirmar-gerar">
+                  <Typography variant="body2" component="div">
+                    {`A API recusou o disparo: ${erroGerar.mensagem}`}
+                  </Typography>
+                  {erroGerar.codigo ? (
+                    <Typography variant="caption" component="div" data-testid="codigo-bloqueio-gerar">
+                      {`Código do backend: ${erroGerar.codigo}`}
+                    </Typography>
+                  ) : null}
+                  {erroGerar.absoluto ? (
+                    <Typography variant="caption" component="div">
+                      Bloqueio absoluto: `confirmarEstouro` não dribla gasto ≥ 100% do limite — não há
+                      confirmação no front.
+                    </Typography>
+                  ) : null}
+                </Alert>
+              ) : null}
+
+              {/* Confirmação UC-09 sempre explícita: vale tanto para o estouro
+                  previsto lido do GET (antes do 1º disparo) quanto para a recusa
+                  409 reativa. Sem marcar, o botão fica bloqueado e nenhum
+                  `confirmarEstouro` sai da tela. */}
+              {exigeConfirmacaoGerar && !bloqueioAbsolutoGerar ? (
+                <Alert severity="warning" data-testid="aviso-confirmar-estouro">
+                  <Typography variant="body2" component="div">
+                    {erroGerar?.codigo === "orcamento_estouro"
+                      ? "Recusa por estouro previsto (UC-09). Autorize abaixo para reenviar com `confirmarEstouro=true`."
+                      : "Situação da semana estoura o limite previsto (UC-09). Autorize abaixo para disparar com `confirmarEstouro=true`."}
+                  </Typography>
+                  <FormControlLabel
+                    control={
+                      <Checkbox
+                        checked={confirmarEstouro}
+                        onChange={(evento) => setConfirmarEstouro(evento.target.checked)}
+                        data-testid="checkbox-confirmar-estouro"
+                        sx={{ py: 0.25, "& .MuiIconButton-root": { p: 0.5 } }}
+                      />
+                    }
+                    label="Autorizo o estouro do orçamento desta semana (UC-09)"
+                  />
+                </Alert>
+              ) : null}
+            </Stack>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button
+            onClick={() => setModalGerar(null)}
+            disabled={ocupado !== null}
+            data-testid="botao-cancelar-gerar"
+            sx={{ minHeight: 44 }}
+          >
+            Cancelar
+          </Button>
+          <Button
+            variant="contained"
+            onClick={() => void confirmarGerar()}
+            disabled={!podeConfirmarGerar}
+            data-testid="botao-confirmar-gerar"
+            sx={{ minHeight: 44 }}
+          >
+            {ocupado !== null && ocupado.startsWith("gerar-")
+              ? "Disparando…"
+              : exigeConfirmacaoGerar && confirmarEstouro
+                ? "Gerar com estouro (UC-09)"
+                : modalGerar?.modo === "aprovar-gerar"
+                  ? "Aprovar e gerar"
+                  : "Gerar"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       <Divider sx={{ my: 2 }} />
       <Typography variant="caption" color="text.secondary" data-testid="rodape-regras">
         Título, tema, objetivo e formato obrigatórios · Prazo mínimo: hoje · Overrides somente
         entre modelos ATIVOS do tipo da etapa (llm/image/video/tts) · Sem override, vale o
-        default do agente · Status muda somente pelo fluxo de aprovação
+        default do agente · Status muda somente pelo fluxo de aprovação · Disparo de geração
+        (rascunho → "Aprovar e gerar"; aprovado → "Gerar") com custo estimado e situação UC-09
+        antes do envio · Recusa por orçamento mostra o motivo do backend — confirmação de
+        estouro somente explícita, bloqueio absoluto nunca
       </Typography>
     </Box>
   )
