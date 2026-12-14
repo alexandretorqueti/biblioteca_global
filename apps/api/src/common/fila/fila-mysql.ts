@@ -278,6 +278,61 @@ export class MySqlFilaRepositorio implements FilaRepositorio {
     return upd.affectedRows;
   }
 
+  /**
+   * Listagem do sweeper (mesmo predicado de lease de `reencaminharOrfaos`,
+   * sem escrita): o chamador decide por job (attempt ≤ max volta à fila;
+   * attempt > max vai a 'falho' via `marcarFalhoOrfao`).
+   */
+  async listarGerandoOrfaos(args: {
+    agora: Date;
+    leaseDuracaoMs: number;
+  }): Promise<JobFila[]> {
+    const limite = new Date(args.agora.getTime() - args.leaseDuracaoMs);
+    const [linhas] = await this.cliente.query<LinhaJob[]>(
+      `SELECT ${COLUNAS_JOB}
+         FROM \`${this.tabela}\`
+        WHERE status = 'gerando'
+          AND (locked_at IS NULL OR locked_at < ?)
+        ORDER BY id`,
+      [limite],
+    );
+    return (linhas as LinhaJob[]).map(mapearJob);
+  }
+
+  /**
+   * Sweeper de órfãos: gerando→falho sem guard de `locked_by` (o dono está
+   * morto). Mantém o guard de lease no UPDATE — se um heartbeat vivo renovar
+   * o lease entre a listagem e a escrita, `affectedRows = 0` e o job saudável
+   * nunca é tomado. Anexa `motivo` a `logs.motivosFalha` (mesmo padrão de
+   * `marcarFalho`).
+   */
+  async marcarFalhoOrfao(args: {
+    jobId: number;
+    agora: Date;
+    leaseDuracaoMs: number;
+    motivo?: string;
+  }): Promise<boolean> {
+    const limite = new Date(args.agora.getTime() - args.leaseDuracaoMs);
+    const [upd] = await this.cliente.query<ResultSetHeader>(
+      `UPDATE \`${this.tabela}\`
+          SET status = 'falho', fim = ?, locked_by = NULL, locked_at = NULL,
+              logs = JSON_SET(COALESCE(logs, JSON_OBJECT()),
+                              '$.motivosFalha',
+                              JSON_ARRAY_APPEND(
+                                COALESCE(JSON_EXTRACT(logs, '$.motivosFalha'), JSON_ARRAY()),
+                                '$', ?))
+        WHERE id = ? AND status = 'gerando'
+          AND (locked_at IS NULL OR locked_at < ?)`,
+      [
+        args.agora,
+        args.motivo ?? "órfão: worker morto com tentativas esgotadas",
+        args.jobId,
+        limite,
+      ],
+    );
+    return upd.affectedRows === 1;
+  }
+
   async renovarLease(args: {
     jobId: number;
     workerId: string;

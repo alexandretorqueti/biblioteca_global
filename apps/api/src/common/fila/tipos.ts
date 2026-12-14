@@ -161,6 +161,30 @@ export interface FilaRepositorio {
    */
   reencaminharOrfaos(args: { agora: Date; leaseDuracaoMs: number }): Promise<number>;
 
+  /**
+   * Varredura do sweeper (task 12-14): lista jobs 'gerando' com lease vencido
+   * (`lockedAt < agora - leaseDuracaoMs`, ou lockedAt NULL) SEM alterá-los —
+   * o chamador decide por job (attempt ≤ max → `reencaminharOrfaos`;
+   * attempt > max → `marcarFalhoOrfao`). Heartbeat ativo mantém `lockedAt`
+   * fresco, então job saudável nunca aparece aqui.
+   */
+  listarGerandoOrfaos(args: { agora: Date; leaseDuracaoMs: number }): Promise<JobFila[]>;
+
+  /**
+   * Sweeper de órfãos: gerando→'falho' SEM guard de `locked_by` (o dono
+   * morreu — `marcarFalho` exige o dono e sempre retornaria false aqui).
+   * Condicionado a `status='gerando'` E lease ainda vencido no instante do
+   * UPDATE: se um heartbeat renovar o lease entre a listagem e a escrita, a
+   * transição não acontece (retorna false — job saudável nunca é tomado).
+   * `motivo` é anexado a `logs.motivosFalha` (auditoria, como `marcarFalho`).
+   */
+  marcarFalhoOrfao(args: {
+    jobId: number;
+    agora: Date;
+    leaseDuracaoMs: number;
+    motivo?: string;
+  }): Promise<boolean>;
+
   /** Heartbeat do lease (só dono atual renova). */
   renovarLease(args: { jobId: number; workerId: string; agora: Date }): Promise<boolean>;
 

@@ -144,6 +144,45 @@ export class MemoriaFilaRepositorio implements FilaRepositorio {
     return Promise.resolve(total);
   }
 
+  listarGerandoOrfaos(args: {
+    agora: Date;
+    leaseDuracaoMs: number;
+  }): Promise<JobFila[]> {
+    const limite = args.agora.getTime() - args.leaseDuracaoMs;
+    return Promise.resolve(
+      [...this.jobs.values()]
+        .filter(
+          (job) =>
+            job.status === "gerando" &&
+            (job.lockedAt == null || job.lockedAt.getTime() < limite),
+        )
+        .sort((a, b) => a.id - b.id)
+        .map(clonar),
+    );
+  }
+
+  marcarFalhoOrfao(args: {
+    jobId: number;
+    agora: Date;
+    leaseDuracaoMs: number;
+    motivo?: string;
+  }): Promise<boolean> {
+    const limite = args.agora.getTime() - args.leaseDuracaoMs;
+    const job = this.jobs.get(args.jobId);
+    // CAS síncrono espelhando o UPDATE condicional do MySQL: 'gerando' E lease
+    // ainda vencido (sem guard de dono — o dono do órfão está morto).
+    if (!job || job.status !== "gerando") return Promise.resolve(false);
+    if (job.lockedAt != null && job.lockedAt.getTime() >= limite) {
+      return Promise.resolve(false);
+    }
+    job.status = "falho";
+    job.fim = new Date(args.agora);
+    job.lockedBy = null;
+    job.lockedAt = null;
+    this.anotarMotivo(job, args.motivo ?? "órfão: worker morto com tentativas esgotadas");
+    return Promise.resolve(true);
+  }
+
   renovarLease(args: {
     jobId: number;
     workerId: string;
