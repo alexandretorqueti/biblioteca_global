@@ -103,6 +103,10 @@ services:
       MOTOR_MYSQL_USER: ${MOTOR_MYSQL_USER:-biblioteca}
       MOTOR_MYSQL_PASSWORD: ${MOTOR_MYSQL_PASSWORD:-}
       MOTOR_QUEUE_ENABLED: ${MOTOR_QUEUE_ENABLED:-false}
+      # OrquestradorWorker da esteira de conteúdo (Marketing Global, task-p17-1276):
+      # liga os workers de jobs por projeto no boot da API. Sem o passthrough desta
+      # variável, todo deploy recria o container com a esteira desligada (2026-12-14).
+      ORQUESTRADOR_WORKER_ENABLED: ${ORQUESTRADOR_WORKER_ENABLED:-false}
       MOTOR_RABBITMQ_URL: ${MOTOR_RABBITMQ_URL:-}
       MOTOR_RABBITMQ_EXCHANGE: ${MOTOR_RABBITMQ_EXCHANGE:-motor}
       MOTOR_RABBITMQ_QUEUE: ${MOTOR_RABBITMQ_QUEUE:-motor.commands}
