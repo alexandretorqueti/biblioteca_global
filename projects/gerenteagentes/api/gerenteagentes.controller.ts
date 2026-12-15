@@ -502,6 +502,42 @@ export class GerenteAgentesController {
     return this.service.listarSolucoesDaTarefa(taskId);
   }
 
+  // ============================================================================
+  // VERIFICAÇÕES PÓS-DEPLOY (tela-verificacoes-posdeploy-20261215, subtarefa 2198)
+  // Namespace real do app é 'motor-v3/' (irmãs solucoes/tabelas) — a descrição
+  // da tarefa citava '/api/gerenteagentes/motor/...' mas a convenção vigente é
+  // motor-v3/; decisão documentada em docs/VERIFICACOES-POS-DEPLOY-UI.md.
+  // Somente leitura (SELECT); guards JWT/ProjectScope/Roles do @Controller.
+  // ============================================================================
+
+  /** Listagem paginada de verificações pós-deploy (filtros status/tarefa/de/ate). */
+  @Get('motor-v3/verificacoes-pos-deploy')
+  @Roles('admin', 'gerente', 'operador')
+  listarVerificacoesPosDeploy(
+    @Query('status') status?: string,
+    @Query('tarefa') tarefa?: string,
+    @Query('de') de?: string,
+    @Query('ate') ate?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+  ) {
+    return this.service.listarVerificacoesPosDeploy({
+      status: status === '' ? undefined : status,
+      tarefa: tarefa === '' ? undefined : tarefa,
+      de: de === '' ? undefined : de,
+      ate: ate === '' ? undefined : ate,
+      page: page !== undefined && page !== '' ? Number(page) : undefined,
+      pageSize: pageSize !== undefined && pageSize !== '' ? Number(pageSize) : undefined,
+    });
+  }
+
+  /** Detalhe de uma verificação pós-deploy (verdict_json completo + auditoria). */
+  @Get('motor-v3/verificacoes-pos-deploy/:id')
+  @Roles('admin', 'gerente', 'operador')
+  detalharVerificacaoPosDeploy(@Param('id', ParseIntPipe) id: number) {
+    return this.service.detalharVerificacaoPosDeploy(id);
+  }
+
   @Get('motor-deploy-diagnostics')
   diagnosticoDeploy(@CurrentProject() projeto: ProjetoResumo) {
     return this.service.diagnosticoDeploy(projeto);

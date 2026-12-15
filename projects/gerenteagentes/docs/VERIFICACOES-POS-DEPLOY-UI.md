@@ -1,0 +1,163 @@
+# Verificações Pós-Deploy — UI/API (tela-verificacoes-posdeploy-20261215)
+
+Contrato dos endpoints de leitura das verificações pós-deploy do Monitor
+(`motor_postdeploy_verifications`, migrations 0082 + 0138 do motor-v3) para a
+tela "Verificações pós-deploy" do app do Motor. Subtarefa 2198 (backend); a
+tela (frontend) é responsabilidade de outra subtarefa da mesma task.
+
+**Somente leitura (SELECT).** Nenhuma rota escreve; nenhum segredo é exposto
+(além das colunas de auditoria das tabelas `motor_postdeploy_verifications`,
+`deploy_batches`, `deploy_requests` e `tarefas`). Autenticação: guards
+JWT/ProjectScope/Roles já aplicados pelo `@Controller('gerenteagentes')` —
+`@Roles('admin', 'gerente', 'operador')` nas duas rotas.
+
+## Decisões registradas
+
+1. **Namespace `motor-v3/` (não `motor/`).** A descrição da tarefa citava
+   "rota sob `/api/gerenteagentes/motor/...`", mas a convenção real do app é
+   `motor-v3/` (rotas irmãs `motor-v3/solucoes`, `motor-v3/tabelas`). Seguiu-se
+   a convenção vigente para não fragmentar o namespace.
+2. **ENUM real do status inclui `incongruent`.** A descrição da tarefa listou
+   pending/running/consistent/inconclusive/failed e omitiu `incongruent`. O
+   ENUM da tabela (0082 + 0138) é
+   `('pending', 'running', 'consistent', 'incongruent', 'inconclusive', 'failed')`
+   e o `mapStatus` do PostDeployVerifier grava INCONGRUENTE→`incongruent`. O
+   filtro valida contra o ENUM da tabela, então `incongruent` é aceito; valor
+   fora do enum → 400.
+3. **`verdict_json` fora da listagem.** LONGTEXT pesado; a listagem traz apenas
+   colunas leves + auditoria do lote. O badge de parseabilidade (`parseable`)
+   vive no detalhe.
+4. **`healedNote` é passthrough, nunca fabricado.** O campo não existe no
+   `PostDeployVerdict` atual (defesa `contractTextHeal` em `a07690fa` age no
+   parser, não no JSON persistido). O detalhe expõe o objeto COMPLETO como
+   persistido; se um futuro gravador incluir `healedNote` no JSON, ele aparece
+   automaticamente. A rota nunca inventa o campo.
+5. **`consoleSession` e `mission` são best-effort e hoje retornam `null`.**
+   - A referência à sessão do Console não é persistida: `motor_agent_sessions`
+     é keyed por subtarefa e a `sessionKey` do monitor
+     (`analysis-monitor-<model>-<taskId>-b<executionId>`) contém timestamp não
+     gravado em dado persistido. Alterar o Verifier para gravá-la está FORA do
+     escopo desta subtarefa.
+   - Missão: exposta apenas se derivável de dado persistido; hoje não há
+     campo de missão no `verdict_json` → `null`. Sem schema novo.
+   - Passthrough: se o `verdict_json` um dia carregar `consoleSession`/
+     `mission` (string), o detalhe os expõe automaticamente.
+6. **Tolerância sem 500.** `verdict_json` inválido (JSON malformado ou
+   não-objeto) → `verdict: null` + `verdictParseError: true`. Shape de
+   verificação manual (`{status:'MANUAL', manualVerificationRequired:true}`,
+   PostDeployVerifier linha ~341) → exposto como persistido com `manual: true`,
+   sem raw/parseable fabricados.
+7. **Regressão do incidente 2026-12-15 (casos 431/443/454).** O bug do
+   `join("\n")` do Console rasgava a palavra `VEREDITO` por fragmentos de
+   streaming, produzindo `INCONCLUSIVO` falso + `parseable: false` no JSON
+   persistido. As rotas expõem o `raw` INTEGRAL (quebras preservadas) para a UI
+   mostrar o badge "não parseável" — sem reconstruir nem truncar. Coberto por
+   teste de regressão no spec do service.
+
+## Endpoints
+
+Base: `/api/gerenteagentes`. Autenticação JWT + escopo de projeto + roles.
+
+### GET `/api/gerenteagentes/motor-v3/verificacoes-pos-deploy`
+
+Listagem paginada. Query params (string vazia → ausente):
+
+| Param | Tipo | Descrição |
+|---|---|---|
+| `status` | enum | `pending` \| `running` \| `consistent` \| `incongruent` \| `inconclusive` \| `failed`. Fora do enum → 400. |
+| `tarefa` | string | id numérico OU `external_id` da tarefa (casa via `EXISTS` sobre `deploy_requests`/`tarefas` do lote). |
+| `de` | `YYYY-MM-DD` | início da janela sobre `pv.created_at` (`00:00:00`). |
+| `ate` | `YYYY-MM-DD` | fim da janela sobre `pv.created_at` (`23:59:59`). `de > ate` → 400. |
+| `page` | int ≥ 1 | default 1. |
+| `pageSize` | int | clamp 1..100, default 20. |
+
+Ordenação: `pv.created_at DESC, pv.id DESC`. Retorno `{items, total, page, pageSize}`.
+Cada item: colunas leves + auditoria do lote (`batch_status`, `batch_started_at`,
+`batch_finished_at`, `base_branch`, `expected_commit`) + `tarefas` (array
+agregado por query complementar `batch_id IN (...)` — não multiplica linhas).
+
+```json
+{
+  "items": [
+    {
+      "id": 431,
+      "batch_id": "batch-20261215-a",
+      "status": "consistent",
+      "retry_count": 0,
+      "created_at": "2026-12-15T12:00:00Z",
+      "updated_at": "2026-12-15T12:05:00Z",
+      "batch_status": "succeeded",
+      "batch_started_at": "2026-12-15T11:55:00Z",
+      "batch_finished_at": "2026-12-15T11:58:00Z",
+      "base_branch": "base-desenvolvimento",
+      "expected_commit": "eccf28c8",
+      "tarefas": [
+        { "id": 1290, "external_id": "task-p2-1290", "titulo": "Cockpit HTML Mapa de Agentes 2" }
+      ]
+    }
+  ],
+  "total": 7,
+  "page": 1,
+  "pageSize": 20
+}
+```
+
+### GET `/api/gerenteagentes/motor-v3/verificacoes-pos-deploy/:id`
+
+Detalhe com `verdict_json` COMPLETO + auditoria. `id` inteiro > 0 (senão 400);
+ausente → 404.
+
+```json
+{
+  "id": 443,
+  "batch_id": "batch-20261215-a",
+  "status": "inconclusive",
+  "retry_count": 1,
+  "created_at": "2026-12-15T12:00:00Z",
+  "updated_at": "2026-12-15T12:20:00Z",
+  "batch_status": "succeeded",
+  "batch_started_at": "2026-12-15T11:55:00Z",
+  "batch_finished_at": "2026-12-15T11:58:00Z",
+  "base_branch": "base-desenvolvimento",
+  "expected_commit": "eccf28c8",
+  "verdict": {
+    "status": "INCONCLUSIVO",
+    "findings": [],
+    "raw": "O deploy foi concluído com sucesso.\nVER\nEDITO: CONSISTENTE\nNenhuma incongruência encontrada.",
+    "parseable": false
+  },
+  "verdictParseError": false,
+  "manual": false,
+  "tarefas": [
+    { "id": 1290, "external_id": "task-p2-1290", "titulo": "Cockpit HTML Mapa de Agentes 2" }
+  ],
+  "consoleSession": null,
+  "mission": null
+}
+```
+
+Notas do payload:
+
+- `verdict` é o objeto JSON **como persistido** (raw com quebras preservadas,
+  `parseable`, `status`, `findings`; `healedNote` somente se existir).
+- `verdictParseError: true` ⇒ o JSON armazenado é inválido (`verdict: null`);
+  a rota não cai em 500.
+- `manual: true` ⇒ shape de verificação manual (`status: 'MANUAL'`), sem
+  raw/parseable.
+- `consoleSession`/`mission`: best-effort, `null` enquanto não persistidos
+  (ver decisões 4–6).
+
+## Arquivos
+
+- `projects/gerenteagentes/api/gerenteagentes.service.ts` —
+  `listarVerificacoesPosDeploy`, `detalharVerificacaoPosDeploy` (+ helpers
+  `montarCondicoesVerificacoes`, `tarefasPorBatchIds`, `ehVerificacaoManual` e
+  constantes de coluna/enum).
+- `projects/gerenteagentes/api/gerenteagentes.controller.ts` — rotas
+  `motor-v3/verificacoes-pos-deploy` e `motor-v3/verificacoes-pos-deploy/:id`.
+- `projects/gerenteagentes/api/__tests__/gerenteagentes.service.verificacoes-pos-deploy.spec.ts`
+- `projects/gerenteagentes/api/__tests__/gerenteagentes.controller.verificacoes-pos-deploy.spec.ts`
+
+**Fora do escopo (não alterado):** `PostDeployVerifier.ts`,
+`PostDeployVerdictParser.ts`, `contractTextHeal.ts`, `HumanNotifier`,
+migrations e config do OpenClaw.
