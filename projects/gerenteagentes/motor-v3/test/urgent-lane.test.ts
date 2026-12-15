@@ -103,6 +103,20 @@ function remoteHead(remote: string): string {
   return String(execFileSync('git', ['--git-dir', remote, 'rev-parse', 'refs/heads/base-desenvolvimento'])).trim()
 }
 
+/** Simula o promote de OUTRA tarefa no origin enquanto a sessão urgente roda (b5309). */
+async function advanceRemote(repo: { dir: string; remote: string }, file: string, content: string): Promise<string> {
+  const other = join(repo.dir, 'other')
+  execFileSync('git', ['clone', '-q', '--branch', 'base-desenvolvimento', repo.remote, other])
+  const git = (args: string[]) => execFileSync('git', args, { cwd: other })
+  git(['config', 'user.email', 'outro@local'])
+  git(['config', 'user.name', 'Outro'])
+  await writeFile(join(other, file), content)
+  git(['add', '-A'])
+  git(['commit', '-qm', 'promote de outra tarefa'])
+  git(['push', '-q', 'origin', 'base-desenvolvimento'])
+  return String(git(['rev-parse', 'HEAD'])).trim()
+}
+
 describe('SubtaskExecutionConsumer — lane urgente (Fase B)', () => {
   it('feliz: trava lock própria, executa sem worktree, roda gate, commita tudo e pusha na base', async () => {
     const repo = await createGitRepo()
@@ -309,5 +323,96 @@ describe('SubtaskExecutionConsumer — lane urgente (Fase B)', () => {
     expect(repository.finishExecution).toHaveBeenCalledWith(
       expect.anything(), message, expect.objectContaining({ success: false }),
     )
+  })
+
+  it('b5309: origin avançou durante a sessão — finalização rebasa a entrega sobre o tip remoto e pusha', async () => {
+    const repo = await createGitRepo()
+    const context = urgentContext(repo.work, repo.head)
+    const repository = repositoryDouble(context)
+    const lock = lockDouble()
+    let remoteTip = ''
+    const worker = {
+      executeTask: vi.fn(async () => {
+        await writeFile(join(repo.work, 'hotfix.ts'), 'export const x = 1\n')
+        remoteTip = await advanceRemote(repo, 'promovido.ts', 'export const y = 2\n')
+        return { success: true, response: 'Pronto ::DONE::', attempts: 1 }
+      }),
+      recoverCompletedTask: vi.fn(),
+    }
+    const { consumer } = buildConsumer(repository, worker, lock)
+
+    await consumer.handle(message)
+
+    expect(repository.finishExecution).not.toHaveBeenCalled()
+    expect(repository.completeUrgentExecution).toHaveBeenCalled()
+    const head = String(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo.work })).trim()
+    expect(remoteHead(repo.remote)).toBe(head)
+    // a entrega foi rebased sobre o tip remoto, não sobre a base obsoleta
+    expect(String(execFileSync('git', ['rev-parse', 'HEAD~1'], { cwd: repo.work })).trim()).toBe(remoteTip)
+    const tree = String(execFileSync('git', ['--git-dir', repo.remote, 'ls-tree', '--name-only', 'refs/heads/base-desenvolvimento']))
+    expect(tree).toContain('hotfix.ts')
+    expect(tree).toContain('promovido.ts')
+    expect(lock.currentOwner()).toBeNull()
+  })
+
+  it('b5309: entrega já publicada no remoto (commit manual) — ff sem duplicar commit', async () => {
+    const repo = await createGitRepo()
+    const context = urgentContext(repo.work, repo.head)
+    const repository = repositoryDouble(context)
+    const lock = lockDouble()
+    const worker = {
+      executeTask: vi.fn(async () => {
+        await writeFile(join(repo.work, 'hotfix.ts'), 'export const x = 1\n')
+        const git = (args: string[]) => execFileSync('git', args, { cwd: repo.work })
+        git(['add', '-A'])
+        git(['commit', '-qm', 'publicação manual da entrega'])
+        git(['push', '-q', 'origin', 'HEAD:base-desenvolvimento'])
+        await advanceRemote(repo, 'promovido.ts', 'export const y = 2\n')
+        return { success: true, response: 'Pronto ::DONE::', attempts: 1 }
+      }),
+      recoverCompletedTask: vi.fn(),
+    }
+    const { consumer } = buildConsumer(repository, worker, lock)
+
+    await consumer.handle(message)
+
+    expect(repository.finishExecution).not.toHaveBeenCalled()
+    const head = String(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo.work })).trim()
+    expect(remoteHead(repo.remote)).toBe(head)
+    // exatamente 3 commits: baseline + entrega manual + promote (sem duplicata)
+    const count = String(execFileSync('git', ['--git-dir', repo.remote, 'rev-list', '--count', 'refs/heads/base-desenvolvimento'])).trim()
+    expect(count).toBe('3')
+    expect(repository.completeUrgentExecution).toHaveBeenCalledWith(
+      context, message, expect.objectContaining({ commitSha: head }),
+    )
+  })
+
+  it('b5309: conflito com o tip remoto — falha honesta, rebase abortado e commit local preservado', async () => {
+    const repo = await createGitRepo()
+    const context = urgentContext(repo.work, repo.head)
+    const repository = repositoryDouble(context)
+    const lock = lockDouble()
+    const worker = {
+      executeTask: vi.fn(async () => {
+        await writeFile(join(repo.work, 'README.md'), 'versão urgente\n')
+        await advanceRemote(repo, 'README.md', 'versão remota\n')
+        return { success: true, response: 'Pronto ::DONE::', attempts: 1 }
+      }),
+      recoverCompletedTask: vi.fn(),
+    }
+    const { consumer } = buildConsumer(repository, worker, lock)
+
+    await consumer.handle(message)
+
+    expect(repository.completeUrgentExecution).not.toHaveBeenCalled()
+    expect(repository.finishExecution).toHaveBeenCalledWith(
+      expect.anything(), message,
+      expect.objectContaining({ success: false, error: expect.stringContaining('Conflito ao sincronizar') }),
+    )
+    // rebase abortado: árvore limpa e commit urgente local preservado
+    expect(String(execFileSync('git', ['status', '--porcelain'], { cwd: repo.work })).trim()).toBe('')
+    expect(String(execFileSync('git', ['log', '-1', '--format=%s'], { cwd: repo.work })).trim()).toContain('motor(urgente)')
+    expect(remoteHead(repo.remote)).not.toBe(String(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo.work })).trim())
+    expect(lock.currentOwner()).toBeNull()
   })
 })

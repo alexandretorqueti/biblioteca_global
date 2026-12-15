@@ -972,6 +972,10 @@ export class SubtaskExecutionConsumer {
     // baseBranch) — nunca reescreve uma branch diferente da que foi testada.
     const currentBranch = await this.gitCurrentBranch(execution.repoPath)
     const targetBranch = currentBranch && currentBranch !== 'HEAD' ? currentBranch : execution.baseBranch
+    // Sincroniza com o origin ANTES do push (b5309, família b3585): promotes
+    // de outras tarefas avançam o tip remoto enquanto a sessão urgente roda,
+    // e o diretório-base não os acompanha — sem isto o push nasce non-fast-forward.
+    await this.syncUrgentHeadWithOrigin(execution.repoPath, remote, targetBranch)
     await this.runGit(execution.repoPath, ['push', remote, `HEAD:${targetBranch}`], Number(process.env.MOTOR_URGENT_PUSH_TIMEOUT_MS || 180_000))
     const finalHead = await this.gitRevParseHead(execution.repoPath)
     const completion = await this.repository.completeUrgentExecution(execution, message, { commitSha: finalHead, responseText })
@@ -982,6 +986,44 @@ export class SubtaskExecutionConsumer {
       phase: 'completed', outcome: 'succeeded', subtaskId, reasonCode: 'urgent_delivered',
       result: { commitSha: finalHead, nextMessageType: completion.next.type, alreadyVerified: completion.alreadyVerified === true },
     })
+  }
+
+  /**
+   * Sincroniza o HEAD da urgente com o tip remoto antes do push (b5309):
+   * - HEAD já contido no remoto → ff (entrega já publicada, nada a replayar);
+   * - remoto ancestral do HEAD → push será fast-forward, nada a fazer;
+   * - divergência → rebase SOMENTE dos commits locais (HEAD desde o
+   *   merge-base com o remoto) sobre o tip remoto; conflito → abort + falha
+   *   honesta, preservando o commit local no diretório-base.
+   */
+  private async syncUrgentHeadWithOrigin(repoPath: string, remote: string, targetBranch: string): Promise<void> {
+    const timeoutMs = Number(process.env.MOTOR_URGENT_PUSH_TIMEOUT_MS || 180_000)
+    await this.runGit(repoPath, ['fetch', remote, targetBranch], timeoutMs)
+    const remoteTip = await this.runGit(repoPath, ['rev-parse', 'FETCH_HEAD'])
+    const head = await this.gitRevParseHead(repoPath)
+    if (remoteTip === head) return
+    if (await this.gitIsAncestor(repoPath, head, remoteTip)) {
+      await this.runGit(repoPath, ['merge', '--ff-only', remoteTip])
+      return
+    }
+    if (await this.gitIsAncestor(repoPath, remoteTip, head)) return
+    const mergeBase = await this.runGit(repoPath, ['merge-base', head, remoteTip])
+    try {
+      await this.runGit(repoPath, ['rebase', '--onto', remoteTip, mergeBase, 'HEAD'], timeoutMs)
+    } catch (error) {
+      await this.runGit(repoPath, ['rebase', '--abort']).catch(() => undefined)
+      const reason = error instanceof Error ? error.message : String(error)
+      throw new Error(`Conflito ao sincronizar a entrega urgente com ${remote}/${targetBranch} (rebase abortado, commit local preservado): ${reason}`, { cause: error })
+    }
+  }
+
+  private async gitIsAncestor(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
+    try {
+      await this.runGit(cwd, ['merge-base', '--is-ancestor', ancestor, descendant])
+      return true
+    } catch {
+      return false
+    }
   }
 
   /**
