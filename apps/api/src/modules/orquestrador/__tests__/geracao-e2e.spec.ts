@@ -23,9 +23,13 @@
  * `offset=` → cortes de cena, astats → RMS), gravando um MP4 sintético com
  * boxes `ftyp/moov/mdat` (faststart real p/ `temFaststartMp4`).
  */
-import { Readable } from "node:stream"
+import { Readable, Writable } from "node:stream"
 import { describe, expect, it, vi } from "vitest"
+import type { Response } from "express"
+import { ChaveInvalidaError, ObjetoNaoEncontradoError } from "@biblioteca-global/storage"
+import { HttpStatus, NotFoundException } from "@nestjs/common"
 import type { ProjetoResumo, UsuarioAutenticado } from "@biblioteca-global/shared"
+import type { StorageService } from "../../storage/storage.service"
 
 import { MemoriaFilaRepositorio } from "../../../common/fila"
 import {
@@ -465,6 +469,23 @@ function cenarioGeracao(
     storage,
     ganchos: [],
   })
+  // F-UI-2: fachada com um StorageService-fake que devolve meta real
+  // (contentType/byteSize/etag) — a rota de artefato consome essa meta.
+  const storageFachada = {
+    baixar: async (chave: string) => {
+      const buf = storage.objetos.get(chave)
+      if (!buf) throw new ObjetoNaoEncontradoError(chave)
+      return {
+        meta: {
+          chave,
+          byteSize: buf.length,
+          contentType: chave.endsWith(".png") ? "image/png" : "application/octet-stream",
+          etag: `fake-${chave}`,
+        },
+        stream: Readable.from(buf),
+      }
+    },
+  } as unknown as StorageService
   const service = new GeracaoService(
     pipelineArte,
     pipelineVideo,
@@ -475,6 +496,11 @@ function cenarioGeracao(
     registry,
     resolvedorArte,
     new ResolvedorFilasMemoria(fila),
+    // orcamentoSemana + workers omitidos (@Optional); storage da fachada por
+    // último — posição do parâmetro `storage` na fachada (F-UI-2).
+    undefined,
+    undefined,
+    storageFachada,
   )
 
   let t = 1_700_000_000_000
@@ -692,6 +718,123 @@ describe("UC-01 e2e — brief arte → peça pronta com custo", () => {
     expect(st.jobs[0]).toMatchObject({ tipo: "imagem", status: "pronto", rev: 1 })
     expect(st.custo.realCentavos).toBeGreaterThan(0)
     expect(st.custo.acumuladoCentavos).toBe(st.custo.realCentavos)
+  })
+})
+
+// ============================================================================
+// F-UI-2 — rota de artefato da peça (preview do kanban): service + controller
+// ============================================================================
+
+describe("F-UI-2 artefatoPeca — bytes do artefato pela fachada (só leitura)", () => {
+  interface ResFake extends Writable {
+    headers: Record<string, string>
+    statusCode: number
+    partes: Buffer[]
+    status(c: number): ResFake
+    setHeader(k: string, v: string): void
+  }
+
+  /** Response fake fiel ao contrato Express usado pela rota de artefato. */
+  function responseFakeRes(): ResFake {
+    const partes: Buffer[] = []
+    const res = new Writable({
+      write(chunk, _enc, cb) {
+        partes.push(chunk as Buffer)
+        cb()
+      },
+    }) as ResFake
+    res.headers = {}
+    res.statusCode = 200
+    res.partes = partes
+    res.status = (c: number) => {
+      res.statusCode = c
+      return res
+    }
+    res.setHeader = (k: string, v: string) => {
+      res.headers[k.toLowerCase()] = String(v)
+    }
+    return res
+  }
+
+  async function pecaComArte() {
+    const c = cenarioGeracao({ briefs: [briefBase({ id: 10, formato: "arte" })] })
+    await semear(c, { imagens: 1 })
+    const r = await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 10 })
+    await ateAcabar(c)
+    const chaveGravada = (await pecaUnica(c, 10))!.artefinalUrl!
+    return { c, pecaId: r.pecaId, chave: chaveGravada }
+  }
+
+  it("artefato final: meta.contentType + bytes idênticos aos gravados", async () => {
+    const { c, pecaId, chave } = await pecaComArte()
+    const a = await c.service.artefatoPeca({ projetoId: PROJETO, pecaId })
+    expect(a.meta.chave).toBe(chave)
+    expect(a.meta.contentType).toBe("image/png")
+    expect(a.meta.byteSize).toBeGreaterThan(0)
+    const partes: Buffer[] = []
+    for await (const p of a.stream) partes.push(Buffer.from(p as Uint8Array))
+    expect(Buffer.concat(partes)).toEqual(c.storage.objetos.get(chave))
+  })
+
+  // (O escopo cross-projeto é garantido pelo ProjectScopeGuard + repo por
+  // projeto — coberto no spec de guards HTTP: geracao-artefato-guards.spec.ts.)
+
+  it("peça sem artefinal e sem thumbnail → 404; chave inválida → 400", async () => {
+    const { c, pecaId } = await pecaComArte()
+    // Remove as chaves de arte para simular peça sem artefato.
+    const peca = (await pecaUnica(c, 10))!
+    peca.artefinalUrl = null
+    peca.thumbnailUrl = null
+    await expect(c.service.artefatoPeca({ projetoId: PROJETO, pecaId })).rejects.toBeInstanceOf(
+      NotFoundException,
+    )
+
+    // Chave canônica inválida (traversal) gravada na peça → 400.
+    peca.artefinalUrl = "asset/../../etc/passwd"
+    await expect(c.service.artefatoPeca({ projetoId: PROJETO, pecaId })).rejects.toThrow(
+      ChaveInvalidaError,
+    )
+  })
+
+  it("tipo=thumbnail com arte final presente ignora thumbnail; thumbnail servida quando arte é null", async () => {
+    const { c, pecaId, chave } = await pecaComArte()
+    const peca = (await pecaUnica(c, 10))!
+    peca.thumbnailUrl = "asset/2/thumb.png"
+    c.storage.objetos.set("asset/2/thumb.png", Buffer.from("THUMB"))
+
+    // Sem tipo → arte final (mesmo havendo thumbnail).
+    const a = await c.service.artefatoPeca({ projetoId: PROJETO, pecaId })
+    expect(a.meta.chave).toBe(chave)
+
+    // tipo=thumbnail → objeto do thumbnail_url.
+    const t = await c.service.artefatoPeca({ projetoId: PROJETO, pecaId, tipo: "thumbnail" })
+    expect(t.meta.chave).toBe("asset/2/thumb.png")
+
+    // Arte final null → fallback para thumbnail no caminho padrão.
+    peca.artefinalUrl = null
+    const f = await c.service.artefatoPeca({ projetoId: PROJETO, pecaId })
+    expect(f.meta.chave).toBe("asset/2/thumb.png")
+  })
+
+  it("controller GET pecas/:id/artefato → 200 com cache PRIVATE e bytes; id inválido → 400", async () => {
+    const { c, pecaId, chave } = await pecaComArte()
+    const controller = new GeracaoController(c.service)
+    const proj = { id: PROJETO } as ProjetoResumo
+    const res = responseFakeRes()
+    await controller.artefato(proj, String(pecaId), undefined, res as unknown as Response)
+    expect(res.statusCode).toBe(200)
+    expect(res.headers["content-type"]).toBe("image/png")
+    expect(res.headers["cache-control"]).toContain("private")
+    expect(res.headers["cache-control"]).not.toContain("public")
+    expect(Number(res.headers["content-length"])).toBe(c.storage.objetos.get(chave)!.length)
+    expect(Buffer.concat(res.partes)).toEqual(c.storage.objetos.get(chave))
+
+    await expect(
+      controller.artefato(proj, "abc", undefined, responseFakeRes() as unknown as Response),
+    ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST })
+    await expect(
+      controller.artefato(proj, String(pecaId), "tabela", responseFakeRes() as unknown as Response),
+    ).rejects.toMatchObject({ status: HttpStatus.BAD_REQUEST })
   })
 })
 
