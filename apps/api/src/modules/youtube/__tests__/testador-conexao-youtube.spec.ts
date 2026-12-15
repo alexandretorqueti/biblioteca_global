@@ -38,6 +38,7 @@ import { MOTIVO_FALHA_TESTADOR } from "../../contas/teste-conexao.service"
 import { YoutubeOAuthService } from "../youtube-oauth.service"
 import {
   API_URL_CANAL_TESTE_CONEXAO,
+  COFRE_CHAVE_CLIENT_SECRET,
   CUSTO_UPLOAD_YOUTUBE,
   ErroTransporteYoutube,
   OAUTH_URL_TOKEN,
@@ -93,6 +94,12 @@ function envFixtura(): EnvService {
         const v = valores[prop]
         if (!v) throw new Error(`Variável de ambiente ausente: ${String(NOMES_ENV_YOUTUBE[prop])}`)
         return v
+      }
+      // Espelha EnvService.youtubeClientSecretDefinido: leitura SEM throw
+      // (a decisão cofre × env não pode disparar o guard de obrigatoriedade).
+      if (prop === "youtubeClientSecretDefinido") {
+        const v = valores.youtubeClientSecret
+        return typeof v === "string" && v.length > 0
       }
       return Reflect.get(alvo, prop)
     },
@@ -155,7 +162,12 @@ interface RoteadorFake {
 }
 
 class TransporteFake implements TransporteHttpYouTube {
-  readonly chamadas: Array<{ tipo: string; url: string; headers?: Record<string, string> }> = []
+  readonly chamadas: Array<{
+    tipo: string
+    url: string
+    headers?: Record<string, string>
+    form?: Record<string, string>
+  }> = []
   canais: (() => RespostaHttpYouTube) | undefined
   token: ((form: Record<string, string>) => RespostaHttpYouTube) | undefined
 
@@ -165,7 +177,7 @@ class TransporteFake implements TransporteHttpYouTube {
   }
 
   async postForm(url: string, form: Record<string, string>): Promise<RespostaHttpYouTube> {
-    this.chamadas.push({ tipo: "postForm", url })
+    this.chamadas.push({ tipo: "postForm", url, form })
     if (this.token) return this.token(form)
     throw new Error("postForm inesperado no teste de conexão")
   }
@@ -537,5 +549,53 @@ describe("teste de conexão YouTube — costura com o registry", () => {
     // a resposta da rota e a linha da conta NUNCA.
     expect(JSON.stringify(r)).not.toContain(REFRESH)
     expect(JSON.stringify(m.repoContas.dump())).not.toContain(ACCESS)
+  })
+})
+
+describe("teste de conexão YouTube — client_secret cofre-first (herança 14/12, 3b)", () => {
+  const SECRET_COFRE = "CLIEN…rest"
+
+  it("refresh preventivo usa o secret do cofre quando a chave canônica existe", async () => {
+    const transporte = new TransporteFake({
+      token: () => ({ status: 200, corpo: { access_token: ACCESS_NOVO, expires_in: 3600 } }),
+    })
+    const m = montar(
+      [contaFixtura({ id: CONTA_ID })],
+      payloadOAuth({ expires_at: Date.now() - 1000 }),
+      transporte,
+    )
+    await esperaPayload(m)
+    await m.cofre.colocar(PROJETO_ID, COFRE_CHAVE_CLIENT_SECRET, SECRET_COFRE)
+    const r = await m.teste.testaConta({
+      projetoId: PROJETO_ID,
+      contaId: CONTA_ID,
+      ator: "alexandretorqueti",
+    })
+    expect(r.status).toBe("conectada")
+    const post = m.transporte.chamadas.find((c) => c.tipo === "postForm")
+    expect(post?.form).toMatchObject({
+      grant_type: "refresh_token",
+      client_secret: SECRET_COFRE,
+    })
+  })
+
+  it("sem chave no cofre: fallback env (regressão do comportamento anterior)", async () => {
+    const transporte = new TransporteFake({
+      token: () => ({ status: 200, corpo: { access_token: ACCESS_NOVO, expires_in: 3600 } }),
+    })
+    const m = montar(
+      [contaFixtura({ id: CONTA_ID })],
+      payloadOAuth({ expires_at: Date.now() - 1000 }),
+      transporte,
+    )
+    await esperaPayload(m)
+    const r = await m.teste.testaConta({
+      projetoId: PROJETO_ID,
+      contaId: CONTA_ID,
+      ator: "alexandretorqueti",
+    })
+    expect(r.status).toBe("conectada")
+    const post = m.transporte.chamadas.find((c) => c.tipo === "postForm")
+    expect(post?.form).toMatchObject({ client_secret: CLIENT_SECRET })
   })
 })

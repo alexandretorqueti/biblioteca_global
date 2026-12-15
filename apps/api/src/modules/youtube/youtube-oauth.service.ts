@@ -54,7 +54,9 @@ import {
 import { ErroContaNaoEncontrada, ErroCorridaEstado } from "../contas/contas.service"
 import {
   API_URL_CANAL_PROPRIO,
+  COFRE_CHAVE_CLIENT_SECRET,
   ESCOPOS_OAUTH_YOUTUBE,
+  ErroClientSecretAusente,
   ErroCredencialExpirada,
   ErroConsentimentoRecusado,
   ErroEstadoInvalido,
@@ -152,6 +154,39 @@ export class YoutubeOAuthService {
       }),
     })
     return `${OAUTH_URL_AUTORIZACAO}?${params.toString()}`
+  }
+
+  /**
+   * Resolve o client_secret COFRE-FIRST (migração herança 14/12, 3b):
+   * (a) chave canônica `youtube/oauth/client_secret` presente no cofre →
+   * usa o cofre (fonte canônica); (b) ausente no cofre → fallback para env
+   * `YOUTUBE_CLIENT_SECRET` (compatibilidade com projetos sem migração);
+   * (c) ambos ausentes → `ErroClientSecretAusente` (erro CLARO só no fluxo
+   * de uso — o boot nunca lê segredos de OAuth, em nenhum cenário).
+   * O valor resolvido é registrado na redação global (defesa em profundidade:
+   * se qualquer log ecoar, sai [REDACTED]) e nunca é logado/respondido.
+   */
+  private async resolverClientSecret(projetoId?: number): Promise<string> {
+    // Escopo-plataforma: a chave canônica mora no banco do projeto alvo do
+    // fluxo (estado assinado / entrada do consumo). Sem projeto conhecido não
+    // há como ler o cofre — cai direto para o fallback de env.
+    if (typeof projetoId === "number" && Number.isSafeInteger(projetoId) && projetoId > 0) {
+      try {
+        const valor = await this.cofre.obter(projetoId, COFRE_CHAVE_CLIENT_SECRET)
+        if (typeof valor === "string" && valor.length > 0) {
+          registrarSegredoConhecido(valor)
+          return valor
+        }
+      } catch (erro) {
+        if (!(erro instanceof SegredoNaoEncontradoError)) throw erro
+      }
+    }
+    if (this.env.youtubeClientSecretDefinido) {
+      const valor = this.env.youtubeClientSecret
+      registrarSegredoConhecido(valor)
+      return valor
+    }
+    throw new ErroClientSecretAusente()
   }
 
   /** `state` = `v1.<b64url(payload)>.<b64url(HMAC-SHA256)>`. */
@@ -256,10 +291,14 @@ export class YoutubeOAuthService {
     if (!conta) throw new ErroContaNaoEncontrada()
     if (conta.canalTipo !== "youtube") throw new ErroContaNaoYoutube()
 
+    // Cofre-first (herança 14/12, 3b): segredo da plataforma vem do cofre
+    // quando a chave canônica existe no escopo do projeto do state; env é
+    // fallback, não mais fonte única.
+    const clientSecret = await this.resolverClientSecret(estado.projetoId)
     const troca = await this.transporte.postForm(OAUTH_URL_TOKEN, {
       code,
       client_id: this.env.youtubeClientId,
-      client_secret: this.env.youtubeClientSecret,
+      client_secret: clientSecret,
       redirect_uri: this.env.youtubeOauthRedirectUrl,
       grant_type: "authorization_code",
     })
@@ -414,11 +453,14 @@ export class YoutubeOAuthService {
       throw new ErroCredencialExpirada()
     }
 
+    // Cofre-first (herança 14/12, 3b): refresh usa a mesma resolução do
+    // client_secret da troca de code (escopo = projeto da entrada).
+    const clientSecret = await this.resolverClientSecret(entrada.projetoId)
     const res = await this.transporte.postForm(OAUTH_URL_TOKEN, {
       grant_type: "refresh_token",
       refresh_token: payload.refresh_token,
       client_id: this.env.youtubeClientId,
-      client_secret: this.env.youtubeClientSecret,
+      client_secret: clientSecret,
     })
     const erroOAuth = codigoDeErro(res.corpo)
     if (res.status === 400 || (res.status >= 400 && erroOAuth === "invalid_grant")) {
