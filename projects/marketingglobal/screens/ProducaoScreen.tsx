@@ -1210,6 +1210,78 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
                 {briefs[detalhePeca.briefId]?.titulo ?? `Brief #${String(detalhePeca.briefId)}`}
               </Typography>
 
+              {/* Ações da máquina (§10) — no TOPO do drawer (logo abaixo do
+                  título), para ficarem alcançáveis sem rolagem no mobile
+                  (F-UI-1: em 375×667 o bloco antes ficava abaixo do player,
+                  prompts e comentários). Só aparece quando a aresta vale no
+                  espelho client; o servidor revalida e audita. Regenerar é o
+                  acionador UC-01 de peça `falho` (mesmo /geracao/revisao, sem
+                  comentário obrigatório). */}
+              {(podeAprovar || podeRecusar || podeRegenerar) && (
+                <Box
+                  data-testid="detalhe-acoes"
+                  sx={{
+                    display: "flex",
+                    gap: 1,
+                    flexWrap: "wrap",
+                    mb: 1.5,
+                    pb: 1,
+                    borderBottom: 1,
+                    borderColor: "divider",
+                  }}
+                >
+                  {podeAprovar && (
+                    <Button
+                      size="small"
+                      variant="contained"
+                      color="success"
+                      data-testid="botao-aprovar"
+                      disabled={transicionandoId === detalhePeca.id}
+                      onClick={() => void aprovarPeca(detalhePeca)}
+                    >
+                      Aprovar
+                    </Button>
+                  )}
+                  {podeRecusar && (
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      color="warning"
+                      data-testid="botao-recusar"
+                      disabled={transicionandoId === detalhePeca.id}
+                      onClick={() => {
+                        setErroDetalhe(null)
+                        setRecusaModal({ pecaId: detalhePeca.id, texto: "" })
+                      }}
+                    >
+                      Recusar
+                    </Button>
+                  )}
+                  {podeRegenerar && (
+                    <Button
+                      size="small"
+                      variant="outlined"
+                      color="error"
+                      data-testid="botao-regenerar"
+                      disabled={transicionandoId === detalhePeca.id || enviandoRegenerar}
+                      onClick={() => {
+                        setErroDetalhe(null)
+                        setRecusaModal(null)
+                        setRegenerarModal({ pecaId: detalhePeca.id, texto: "" })
+                      }}
+                      sx={{ minHeight: 44, minWidth: 44 }}
+                    >
+                      Regenerar
+                    </Button>
+                  )}
+                  {!podeAprovar && !podeRecusar && !podeRegenerar ? null : (
+                    <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>
+                      transições auditadas pelo servidor
+                    </Typography>
+                  )}
+                </Box>
+              )}
+
               {erroDetalhe && (
                 <Alert
                   severity="error"
@@ -1506,66 +1578,6 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
                 {enviandoComentario ? <CircularProgress size={16} /> : null}
               </Box>
 
-              {/* Ações da máquina (§10): só aparecem quando a aresta vale no
-                  espelho client; o servidor revalida e audita. Regenerar é o
-                  acionador UC-01 de peça `falho` (mesmo /geracao/revisao, sem
-                  comentário obrigatório). */}
-              {(podeAprovar || podeRecusar || podeRegenerar) && (
-                <>
-                  <Divider sx={{ mb: 1 }} />
-                  <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }} data-testid="detalhe-acoes">
-                    {podeAprovar && (
-                      <Button
-                        size="small"
-                        variant="contained"
-                        color="success"
-                        data-testid="botao-aprovar"
-                        disabled={transicionandoId === detalhePeca.id}
-                        onClick={() => void aprovarPeca(detalhePeca)}
-                      >
-                        Aprovar
-                      </Button>
-                    )}
-                    {podeRecusar && (
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        color="warning"
-                        data-testid="botao-recusar"
-                        disabled={transicionandoId === detalhePeca.id}
-                        onClick={() => {
-                          setErroDetalhe(null)
-                          setRecusaModal({ pecaId: detalhePeca.id, texto: "" })
-                        }}
-                      >
-                        Recusar
-                      </Button>
-                    )}
-                    {podeRegenerar && (
-                      <Button
-                        size="small"
-                        variant="outlined"
-                        color="error"
-                        data-testid="botao-regenerar"
-                        disabled={transicionandoId === detalhePeca.id || enviandoRegenerar}
-                        onClick={() => {
-                          setErroDetalhe(null)
-                          setRecusaModal(null)
-                          setRegenerarModal({ pecaId: detalhePeca.id, texto: "" })
-                        }}
-                        sx={{ minHeight: 44, minWidth: 44 }}
-                      >
-                        Regenerar
-                      </Button>
-                    )}
-                    {!podeAprovar && !podeRecusar && !podeRegenerar ? null : (
-                      <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>
-                        transições auditadas pelo servidor
-                      </Typography>
-                    )}
-                  </Box>
-                </>
-              )}
             </>
           ) : (
             <Typography variant="body2">Peça não encontrada.</Typography>
