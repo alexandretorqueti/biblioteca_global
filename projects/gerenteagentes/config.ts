@@ -485,6 +485,13 @@ export const config: GeradorSistemaConfig = {
           icon: "healing",
           screen: { kind: "custom", componentId: "gerenteagentes-monitor-solucoes" },
         },
+        {
+          id: "motor-v3-verificacoes-pos-deploy",
+          label: "Verificações pós-deploy",
+          path: "motor-v3/verificacoes-pos-deploy",
+          icon: "verified",
+          screen: { kind: "custom", componentId: "gerenteagentes-verificacoes-pos-deploy" },
+        },
       ],
     },
     {
