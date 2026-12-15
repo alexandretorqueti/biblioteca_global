@@ -1,3 +1,5 @@
+import { healSplitContractKeywords } from '../shared/contractTextHeal.js'
+
 /**
  * Parser do veredito estruturado do analista (V1) — tarefa task-p2-1207, subtarefa 1.
  *
@@ -472,7 +474,10 @@ function parseCriteria(lines: NormalizedLine[]): ParsedCriterion[] {
  */
 export function parseReviewVerdict(text: string): ParsedVerdict {
   const raw = typeof text === 'string' ? text : ''
-  const lines = toNormalizedLines(raw)
+  // Defesa (2026-12-15): reconstrói VEREDITO/APROVADO/REPROVADO rasgados por
+  // newline (join("\n") do Console sobre fragmentos de streaming) antes do
+  // casamento por linha — ver src/shared/contractTextHeal.ts.
+  const lines = toNormalizedLines(healSplitContractKeywords(raw))
 
   const verdict = parseVerdict(lines)
   const confidence = parseConfidence(lines)

@@ -19,6 +19,8 @@
  * no registro).
  */
 
+import { healSplitContractKeywords } from '../shared/contractTextHeal.js'
+
 export type MonitorVerdictStatus = 'RESOLVIDO' | 'PARCIALMENTE_RESOLVIDO' | 'NAO_RESOLVIDO'
 export type MonitorVerdictOrigin = 'DEV' | 'TESTES_DEV' | 'MOTOR' | 'EXTERNO' | 'DESCONHECIDA'
 
@@ -51,7 +53,9 @@ const ORIGIN_VALUES: MonitorVerdictOrigin[] = ['DEV', 'TESTES_DEV', 'MOTOR', 'EX
 
 export function parseMonitorVerdict(response: string): MonitorVerdict {
   const raw = response ?? ''
-  const text = stripCodeFences(raw)
+  // Defesa (2026-12-15): ver contractTextHeal — reconstrói headers/valores
+  // de contrato rasgados por newline antes do casamento por linha.
+  const text = healSplitContractKeywords(stripCodeFences(raw))
   const status = matchEnum(text, 'STATUS', STATUS_VALUES)
   const origin = matchEnum(text, 'ORIGEM', ORIGIN_VALUES) ?? 'DESCONHECIDA'
   const sections = extractSections(text)

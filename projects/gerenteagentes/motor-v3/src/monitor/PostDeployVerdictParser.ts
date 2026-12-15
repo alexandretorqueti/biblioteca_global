@@ -19,6 +19,8 @@
  * uma vez, depois notifica humano).
  */
 
+import { healSplitContractKeywords } from '../shared/contractTextHeal.js'
+
 export type PostDeployVerdictStatus = 'CONSISTENTE' | 'INCONGRUENTE' | 'INCONCLUSIVO'
 export type PostDeployFindingSeverity = 'high' | 'medium' | 'low'
 
@@ -43,7 +45,9 @@ const SEVERITY_VALUES: PostDeployFindingSeverity[] = ['high', 'medium', 'low']
 
 export function parsePostDeployVerdict(response: string): PostDeployVerdict {
   const raw = response ?? ''
-  const text = stripCodeFences(raw)
+  // Defesa (2026-12-15): reconstrói VEREDITO/valores rasgados por newline
+  // (join("\n") do Console sobre fragmentos de streaming) antes de casar.
+  const text = healSplitContractKeywords(stripCodeFences(raw))
   const status = matchStatus(text)
   const findings = extractFindings(text)
 
