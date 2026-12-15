@@ -68,7 +68,7 @@ PostDeployVerifier.handle()
 CREATE TABLE motor_postdeploy_verifications (
   id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   batch_id VARCHAR(255) NOT NULL UNIQUE,
-  status ENUM('pending', 'consistent', 'incongruent', 'inconclusive', 'failed'),
+  status ENUM('pending', 'running', 'consistent', 'incongruent', 'inconclusive', 'failed'),
   verdict_json LONGTEXT,
   retry_count INT UNSIGNED DEFAULT 0,
   created_at DATETIME,
@@ -77,6 +77,33 @@ CREATE TABLE motor_postdeploy_verifications (
 ```
 
 **Idempotência:** índice único em `batch_id` impede verificações duplicadas.
+
+**`running` (migration 0138):** estado intermediário da claim de RETRY. O primeiro
+processamento usa `INSERT IGNORE` (pending). A mensagem `DEPLOY_BATCH_SUCCEEDED`
+com `payload.retry:true` usa CAS atômico
+`UPDATE ... SET status='running' WHERE batch_id=? AND status='pending' AND retry_count>0`
+— duplicatas/concorrência veem `running` e saltam (não há CAS por `updated_at`:
+a coluna é DATETIME de resolução de segundo). Ao final, `persistVerification`
+escreve o status terminal preservando `retry_count` (INCONCLUSIVO regrava
+`pending` com `retry_count+1`, liberando a claim para o próximo retry).
+
+### Retomada level-triggered (regra MEMORY 2026-12-04)
+
+Evento edge-triggered sozinho não garante retomada (o swap blue/green pode
+perder a mensagem retry do outbox ou matar a execução no meio — incidente
+batch 1929: linha 457 `pending`/`retry_count=1` para sempre). No boot do motor,
+após `bootScan()`:
+
+- `bootScan` também reivindica linhas `pending` com `retry_count>0` e
+  `running` **órfãs** (`updated_at` vencido além de `timeoutMs` + 5 min) de
+  batches `succeeded` nas últimas 48h, via claim CAS (órfãs primeiro passam por
+  `resetStaleRunningVerification`, CAS `running→pending` vencido).
+- `resumePendingRetries` reemite a mensagem retry para as mesmas condições
+  (cobre o caso em que a mensagem se perdeu antes do consumo).
+- **Anti-histórico:** tudo estritamente restrito a `retry_count>0` + janela de
+  48h — as ~54 linhas `pending` `retry_count=0` pré-fix permanecem intocadas
+  (limpeza é tarefa separada, fora do escopo).
+- Execução viva (`running` com `updated_at` novo) nunca é tocada.
 
 ### Flag `motor.postdeploy_verification.active`
 
@@ -144,7 +171,14 @@ WHERE descricao LIKE '%Tarefa origem: <task_id>%'
 ### Variáveis de ambiente
 
 - `MOTOR_POSTDEPLOY_TIMEOUT_MS`: timeout da sessão do Monitor (default: 900000 = 15 min)
-- `MOTOR_POSTDEPLOY_MAX_RETRIES`: retries para INCONCLUSIVO (default: 1)
+- `MOTOR_POSTDEPLOY_MAX_RETRIES`: retries para INCONCLUSIVO (default: 1).
+  **Decisão documentada (subtarefa 2184):** o default 1 é MANTIDO — o que
+  deixava o retry teórico era o caminho de retomada quebrado (claim de retry
+  inexistente + mensagem perdida no swap), não a contagem. Com o rebrief da
+  subtarefa 2 (última resposta preservada) um erro de formato não esgota a
+  verificação porque o veredito parseável é registrado com aviso de protocolo
+  (`postdeploy_verdict_without_done_marker`) em vez de virar INCONCLUSIVO.
+  Aumentar retries às cegas só repetiria custo de missão sem atacar a causa.
 - `MOTOR_POSTDEPLOY_MAX_CORRECTIONS`: máx correções por tarefa (default: 2)
 
 ### Desativar verificação

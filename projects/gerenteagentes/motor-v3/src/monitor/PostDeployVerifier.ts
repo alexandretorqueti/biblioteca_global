@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { QueueMessage } from '../queue/index.js'
 import { insertOutboxMessage, createQueueMessage } from '../queue/index.js'
@@ -9,6 +11,141 @@ import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { providerHasCapacity } from '../execution/ProviderCapacity.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
+
+/** Remove linhas de comentário SQL (`--...`) de um trecho de migration. */
+function stripSqlComments(chunk: string): string {
+  return chunk
+    .split('\n')
+    .filter(line => !line.trimStart().startsWith('--'))
+    .join('\n')
+    .trim()
+}
+
+/**
+ * DDL de teste (suíte postdeploy-verifier-retry-resume-mysql.test.ts) fiel às
+ * migrations 0082 (motor_postdeploy_verifications), 0138 (status 'running') e
+ * 0004 (agentes.openclaw_agent_id). Mantida no módulo de produção para que o
+ * teste rode a MESMA query de claim (claimRetryVerification) sem duplicar SQL.
+ */
+export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
+  // Somente o CREATE TABLE da migration 0082 (o seed da flag de ativação é
+  // opcional: isActive() defaulta true e o scratch não tem motor_configuracoes).
+  readFileSync(fileURLToPath(new URL('../../../migrations/0082_postdeploy_verifications.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => s.length > 0 && s.toUpperCase().includes('CREATE TABLE'))
+    .join(';\n'),
+  // Migration 0138: enum do status ganha 'running' (claim atômico de retry).
+  // Carregada do MESMO arquivo versionado — scratch e produção convergem.
+  // Comentários removidos antes do split: o rollback documentado contém `;`
+  // que quebraria o `ddl.split(';')` ingênuo do teste.
+  readFileSync(fileURLToPath(new URL('../../../migrations/0138_postdeploy_verifications_running_status.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
+    .join(';\n'),
+  `CREATE TABLE \`agentes\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`nome\` varchar(150) NOT NULL,
+    \`openclaw_agent_id\` varchar(150) DEFAULT NULL,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`agentes_openclaw_agent_id_unique\` (\`openclaw_agent_id\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE \`projetos_captados\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`nome\` varchar(200) NOT NULL,
+    \`slug\` varchar(100) NOT NULL,
+    \`agente_id\` bigint unsigned DEFAULT NULL,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`projetos_captados_slug_unique\` (\`slug\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // isActive() consulta esta tabela (ausência ⇒ default true via catch, mas
+  // o erro polui o log; a tabela é criada fiel à migration 0027 sem o seed).
+  `CREATE TABLE \`motor_configuracoes\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`chave\` varchar(150) NOT NULL,
+    \`tipo\` enum('number','string','boolean') NOT NULL,
+    \`valor\` json NOT NULL,
+    \`valor_padrao\` json NOT NULL,
+    \`regra_validacao\` varchar(500) NOT NULL,
+    \`descricao\` text NOT NULL,
+    \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`motor_configuracoes_chave_unique\` (\`chave\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // A varredura de contexto (buildContext) lê completion_kind de subtarefas;
+  // o DDL de scratch do suporte não tem a coluna (adicionada fora das
+  // migrations numeradas). Coluna nullable preserva o contrato de leitura.
+  `ALTER TABLE \`subtarefas\` ADD COLUMN \`completion_kind\` varchar(32) NULL`,
+  // registerMonitorExecution INSERTa em motor_active_executions (migration 0031
+  // + model/provider das 0109/0124). Sem a tabela toda verificação morre em failed.
+  `CREATE TABLE \`motor_active_executions\` (
+    \`execution_id\` varchar(200) NOT NULL,
+    \`tarefa_id\` bigint unsigned NOT NULL,
+    \`subtarefa_id\` bigint unsigned DEFAULT NULL,
+    \`phase\` varchar(20) NOT NULL,
+    \`provider\` varchar(100) DEFAULT NULL,
+    \`model\` varchar(200) DEFAULT NULL,
+    \`started_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`heartbeat_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`expires_at\` timestamp NOT NULL,
+    PRIMARY KEY (\`execution_id\`),
+    KEY \`motor_active_executions_task_expiry_idx\` (\`tarefa_id\`, \`expires_at\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // providerHasCapacity consulta motor_provider_limits (migration 0087 +
+  // limite_revisoes da 0124). Tabela vazia ⇒ capacidade irrestrita.
+  `CREATE TABLE \`motor_provider_limits\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`provider\` varchar(100) NOT NULL,
+    \`limite_execucao_total\` int unsigned DEFAULT NULL,
+    \`limite_analises\` int unsigned DEFAULT NULL,
+    \`limite_desenvolvimento\` int unsigned DEFAULT NULL,
+    \`limite_revisoes\` int unsigned DEFAULT NULL,
+    \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`motor_provider_limits_provider_uq\` (\`provider\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // monitorProvider/monitorModels consultam a cadeia MONITOR do projeto
+  // (migration 0067). Sem a tabela toda verificação morre em failed.
+  `CREATE TABLE \`project_model_selection\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`project_slug\` varchar(100) NOT NULL,
+    \`tipo\` enum('DEV','ANALYST','MONITOR') NOT NULL,
+    \`ordem\` int NOT NULL,
+    \`provider\` varchar(100) NOT NULL,
+    \`model\` varchar(200) NOT NULL,
+    \`enabled\` boolean NOT NULL DEFAULT true,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`project_model_selection_project_tipo_ordem_unique\` (\`project_slug\`, \`tipo\`, \`ordem\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // buildContext consulta test_runs (migration 0057). DDL mínimo fiel às colunas
+  // lidas pela query do verifier (phase/status/passed_count/failed_count/
+  // started_at/finished_at/tarefa_id) — sem a tabela TODA verificação morre em failed.
+  `CREATE TABLE \`test_runs\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`projeto_id\` bigint unsigned DEFAULT NULL,
+    \`tarefa_id\` bigint unsigned DEFAULT NULL,
+    \`subtarefa_id\` bigint unsigned DEFAULT NULL,
+    \`phase\` enum('baseline','post_dev','rework','monitor_recovery','pre_deploy') NOT NULL,
+    \`commit_sha\` varchar(64) NOT NULL,
+    \`branch_name\` varchar(255) NOT NULL,
+    \`workspace_path\` text NOT NULL,
+    \`build_command\` text NOT NULL,
+    \`test_command\` text NOT NULL,
+    \`environment_fingerprint\` varchar(64) NOT NULL,
+    \`started_at\` datetime(3) NOT NULL,
+    \`finished_at\` datetime(3) NOT NULL,
+    \`exit_code\` int NOT NULL,
+    \`status\` enum('passed','failed','inconclusive') NOT NULL,
+    \`passed_count\` int DEFAULT NULL,
+    \`failed_count\` int DEFAULT NULL,
+    \`created_at\` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (\`id\`),
+    KEY \`idx_test_runs_task_created\` (\`tarefa_id\`, \`created_at\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+]
 
 interface BatchTaskContext extends RowDataPacket {
   database_task_id: number
@@ -131,6 +268,15 @@ export class PostDeployVerifier {
     private readonly notifier: MonitorHumanNotifier,
     private readonly logger?: OperationLogger,
     private readonly timeoutMs = Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_MS || 900_000), // 15 min
+    /**
+     * Decisão registrada (tarefa postdeploy-done-marker, 2026-12-15):
+     * default mantido em 1. Com o rebrief da subtarefa 2 ( WorkerLauncher
+     * re-briefa na MESMA sessão quando o contrato ::DONE:: não foi ensinado),
+     * um único erro de formato não esgota mais a verificação. O que se corrige
+     * é o CAMINHO DE RETOMADA (claim de retry + boot scan level-triggered),
+     * não o aumento cego de retries — cada retry re-executa a missão inteira
+     * do monitor (custo real de modelo/tempo).
+     */
     private readonly maxRetries = Number(process.env.MOTOR_POSTDEPLOY_MAX_RETRIES || 1),
     private readonly maxCorrectionsPerTask = Number(process.env.MOTOR_POSTDEPLOY_MAX_CORRECTIONS || 2),
     /**
@@ -161,7 +307,18 @@ export class PostDeployVerifier {
 
     // Claim atômico: INSERT IGNORE com status pending. Outra instância ou
     // chamada concorrente/repetida não executa segunda verificação.
-    const claimed = await this.claimVerification(batchId)
+    // Exceção: mensagem de retry (payload.retry===true, emitida por
+    // applyVerdict/retomada do boot scan) — a linha já existe como pending
+    // com retry_count>0; o INSERT IGNORE sempre devolvia affectedRows=0 e a
+    // verificação morria em 'postdeploy_already_claimed' PARA SEMPRE (evidência
+    // do incidente: linha 457 pending/retry_count=1 sem re-execução, mensagem
+    // retry publicada 15/12 17:13Z). Claim de retry é um UPDATE condicional
+    // atômico pending→running (migration 0138): duplicatas veem 'running' e
+    // saltam; órfãs 'running' vencidas são retomadas pelo scan level-triggered.
+    const isRetry = message.payload?.retry === true
+    const claimed = isRetry
+      ? await this.claimRetryVerification(batchId)
+      : await this.claimVerification(batchId)
     if (!claimed) {
       const existing = await this.findVerification(batchId)
       await this.logOperation(batchId, 'decision', 'skipped', message, {
@@ -299,6 +456,23 @@ export class PostDeployVerifier {
       // Parse do veredito
       const verdict = parsePostDeployVerdict(result.response ?? '')
 
+      // Formato ≠ capacidade: veredito parseável sem ::DONE:: é EVIDÊNCIA.
+      // Com o rebrief da subtarefa 2, violação de protocolo não apaga a última
+      // resposta da sessão — se o worker devolveu VEREDITO parseável mas
+      // success=false (exaustão de tentativas por marcador ausente), o
+      // veredito é registrado e aplicado normalmente, com aviso de protocolo
+      // auditado. O alerta postdeploy_inconclusive_no_raw abaixo só dispara
+      // para raw realmente vazio (comportamento preservado).
+      if (!result.success && verdict.parseable) {
+        await this.safeRecord(batchId, 'postdeploy_verdict_without_done_marker', {
+          verdictStatus: verdict.status,
+          attempts: result.attempts,
+          model: result.model ?? null,
+          error: result.error ?? null,
+          responseLength: (result.response ?? '').length,
+        })
+      }
+
       // Parede física ≠ veredito do modelo: INCONCLUSIVO com raw vazio significa
       // que o worker não devolveu nenhum caractere (ex.: session_create sem
       // Console API). Emite alerta durável imediato + auditoria com a evidência
@@ -322,8 +496,19 @@ export class PostDeployVerifier {
         }
       }
 
-      // Persiste verificação
-      await this.persistVerification(batchId, this.mapStatus(verdict.status), JSON.stringify(verdict), 0)
+      // Persiste verificação — retry_count PRESERVADO (não zerado): a
+      // exaustão de retries em applyVerdict compara retry_count com maxRetries,
+      // e zerar aqui faria o ciclo INCONCLUSIVO→retry→INCONCLUSIVO nunca
+      // esgotar (reemissão infinita de missão do monitor). O defeito era
+      // latente porque o claim de retry nunca funcionava — nenhuma execução
+      // retryada chegava a este ponto.
+      const currentRow = await this.findVerification(batchId)
+      await this.persistVerification(
+        batchId,
+        this.mapStatus(verdict.status),
+        JSON.stringify(verdict),
+        currentRow?.retry_count ?? 0,
+      )
 
       // Aplica veredito
       await this.applyVerdict(batchId, verdict, tasks, message, operationId)
@@ -603,6 +788,139 @@ export class PostDeployVerifier {
   }
 
   /**
+   * Claim de RETRY — compare-and-swap atômico pending→running (migration 0138).
+   *
+   * Mensagem `DEPLOY_BATCH_SUCCEEDED` com `payload.retry===true` chega sobre
+   * uma linha que o INSERT IGNORE não consegue reivindicar (unique key em
+   * batch_id ⇒ affectedRows=0 ⇒ skip 'postdeploy_already_claimed' — a linha
+   * 457 do incidente ficou pending/retry_count=1 para sempre). O UPDATE
+   * condicional casa SOMENTE em status='pending' AND retry_count>0: a
+   * transição pending→running é a claim — mensagens duplicadas ou instâncias
+   * concorrentes veem 'running' (WHERE não casa ⇒ affectedRows=0) e desistem,
+   * SEM depender de resolução de relógio (a CAS por updated_at seria loteria:
+   * DATETIME de resolução de segundo, incidente re-executando no mesmo
+   * segundo do claim). retry_count>0 é o filtro anti-histórico: as ~54 linhas
+   * pending pré-fix (retry_count=0) permanecem intocadas — fora do escopo.
+   *
+   * O terminal é escrito por persistVerification(); INCONCLUSIVO regrava
+   * 'pending' com retry_count+1 (applyVerdict), liberando a claim para o
+   * próximo retry. Órfã 'running' (processo morto no meio) é re-pendenciada
+   * por resetStaleRunningVerifications() na retomada level-triggered.
+   */
+  private async claimRetryVerification(batchId: string): Promise<boolean> {
+    try {
+      const [result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications
+            SET status = 'running', updated_at = NOW()
+          WHERE batch_id = ?
+            AND status = 'pending'
+            AND retry_count > 0`,
+        [batchId],
+      )
+      return result.affectedRows > 0
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha no claim de retry:', error)
+      return false
+    }
+  }
+
+  /**
+   * Janela de graça de uma execução em 'running': timeoutMs do worker + 5 min
+   * de margem (registro do monitor, writes de auditoria, skew de relógio).
+   * Abaixo dela, uma linha 'running' é considerada execução VIVA e nenhum
+   * scan a toca — é isso que impede o boot scan/retomada de duplicar uma
+   * verificação em andamento ao trocar claims entre instâncias.
+   */
+  private get staleRunningMinutes(): number {
+    return Math.ceil(this.timeoutMs / 60_000) + 5
+  }
+
+  /**
+   * Re-pendencia uma linha 'running' ÓRFÃ (morto com o processo) — UPDATE
+   * condicional atômico: só casa se status='running' AND retry_count>0 AND
+   * updated_at vencido além de staleRunningMinutes. Duas instâncias na
+   * varredura: o vencedor do UPDATE segue para claimRetryVerification(); a
+   * perdedora vê affectedRows=0 e desiste. Execução viva (updated_at novo)
+   * nunca casa — a claim não é quebrada.
+   */
+  private async resetStaleRunningVerification(batchId: string): Promise<boolean> {
+    try {
+      const [result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications
+            SET status = 'pending', updated_at = NOW()
+          WHERE batch_id = ?
+            AND status = 'running'
+            AND retry_count > 0
+            AND updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)`,
+        [batchId, this.staleRunningMinutes],
+      )
+      return result.affectedRows > 0
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha ao re-pendenciar running órfã:', error)
+      return false
+    }
+  }
+
+  /**
+   * Retomada level-triggered de retries perdidos (regra MEMORY 2026-12-04 —
+   * evento sozinho não garante retomada: o swap de container pode perder a
+   * mensagem retry publicada no outbox, deixando a linha pending/retry_count>0
+   * sem re-execução — exatamente o defecto da linha 457 do incidente
+   * postdeploy-done-marker; e o mesmo swap pode matar uma execução já
+   * claimada, deixando a linha 'running' órfã para sempre).
+   *
+   * Varre linhas de batches succeeded nas últimas 48h:
+   * - pending com retry_count>0 → reemite a mensagem retry;
+   * - 'running' com updated_at vencido (timeoutMs + margem) → re-pendencia
+   *   atomicamente (resetStaleRunningVerifications) e só então reemite —
+   *   execução viva nunca é tocada.
+   * A re-emissão é idempotente: o consumidor só executa se o claim
+   * pending→running casar — duplicatas não executam em paralelo.
+   * Estritamente restrito a retry_count>0: as ~54 linhas pending históricas
+   * pré-fix (retry_count=0) ficam intocadas.
+   *
+   * NUNCA lança (fire-and-forget no boot; nunca derruba o startup).
+   */
+  async resumePendingRetries(): Promise<void> {
+    if (!await this.isActive()) return
+
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string }>>(
+        `SELECT pv.batch_id, pv.retry_count, pv.status
+           FROM motor_postdeploy_verifications pv
+           JOIN deploy_batches db ON db.batch_id = pv.batch_id
+          WHERE db.status = 'succeeded'
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND pv.retry_count > 0
+            AND (pv.status = 'pending' OR (pv.status = 'running'
+                 AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)))`,
+        [this.staleRunningMinutes],
+      )
+      if (rows.length === 0) return
+
+      console.log(`[PostDeployVerifier] Retomada de retries pendentes/órfaos: ${rows.length} linha(s)`)
+
+      for (const row of rows) {
+        const batchId = String(row.batch_id)
+        // 'running' órfã: primeiro re-pendencia (CAS). Se outra instância
+        // venceu o reset, ela também claimou — não reemitir por cima.
+        if (row.status === 'running' && !await this.resetStaleRunningVerification(batchId)) continue
+        const retryMessage = createQueueMessage({
+          type: 'DEPLOY_BATCH_SUCCEEDED',
+          taskId: '',
+          executionId: `postdeploy-retry-scan-${batchId}-${row.retry_count}`,
+          correlationId: undefined,
+          causationId: undefined,
+          payload: { batchId, retry: true },
+        })
+        await insertOutboxMessage(this.pool, retryMessage)
+      }
+    } catch (error) {
+      console.error('[PostDeployVerifier] Retomada de retries pendentes falhou:', error)
+    }
+  }
+
+  /**
    * Boot scan — varredura de batches succeeded sem verificação.
    *
    * Executado no start do motor para cobrir o gap do swap de container:
@@ -622,34 +940,57 @@ export class PostDeployVerifier {
     if (!await this.isActive()) return
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string }>>(
-        `SELECT db.batch_id
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null }>>(
+        `SELECT db.batch_id,
+                pv.id AS verification_id,
+                pv.status AS verification_status,
+                pv.retry_count
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
           WHERE db.status = 'succeeded'
             AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
-            AND pv.id IS NULL`,
+            AND (
+              pv.id IS NULL
+              OR (pv.status = 'pending' AND pv.retry_count > 0)
+              OR (pv.status = 'running' AND pv.retry_count > 0
+                  AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE))
+            )`,
+        [this.staleRunningMinutes],
       )
 
       if (rows.length === 0) return
 
-      console.log(`[PostDeployVerifier] Boot scan: ${rows.length} batch(es) succeeded sem verificação`)
+      console.log(`[PostDeployVerifier] Boot scan: ${rows.length} batch(es) succeeded sem verificação ou aguardando retry`)
 
       for (const row of rows) {
         const batchId = String(row.batch_id)
+        const retryCount = Number(row.retry_count ?? 0)
+        const isOrphanRunning = row.verification_status === 'running'
+        const isPendingRetry = row.verification_id != null && !isOrphanRunning
 
-        // Claim atômico — se outra instância já reivindicou, ignora
-        const claimed = await this.claimVerification(batchId)
+        // Claim atômico — se outra instância já reivindicou, ignora.
+        // - Sem linha: INSERT IGNORE clássico (primeiro processamento).
+        // - pending com retry_count>0 (retry perdido, ex.: swap de container
+        //   entre o outbox e o consumo): claim de retry pending→running — o
+        //   INSERT IGNORE não a reivindica e ela morreria para sempre.
+        // - 'running' órfã vencida (processo morto no meio da execução
+        //   retryada): re-pendencia atômica e só então claim — o perdedor do
+        //   reset desiste (quem venceu o reset é o dono da retomada).
+        // retry_count=0 (histórico pré-fix) NÃO é tocado — nem o SELECT casa.
+        if (isOrphanRunning && !await this.resetStaleRunningVerification(batchId)) continue
+        const claimed = isPendingRetry || isOrphanRunning
+          ? await this.claimRetryVerification(batchId)
+          : await this.claimVerification(batchId)
         if (!claimed) continue
 
         const operationId = randomUUID()
         const syntheticMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: '',
-          executionId: `boot-scan-${batchId}`,
+          executionId: isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`,
           correlationId: undefined,
           causationId: undefined,
-          payload: { batchId, source: 'boot_scan' },
+          payload: { batchId, source: 'boot_scan', ...(isPendingRetry || isOrphanRunning ? { retry: true } : {}) },
         })
 
         try {

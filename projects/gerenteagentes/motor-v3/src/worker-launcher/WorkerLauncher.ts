@@ -385,6 +385,22 @@ export class WorkerLauncher {
     // modelo — merece uma correção na MESMA sessão (tentativa estornada) antes
     // de queimar tentativa da cadeia.
     let externalEvidenceRebriefs = 0
+    // Última resposta NÃO-vazia produzida pela sessão nesta execução, mesmo sem
+    // ::DONE:: (tarefa 1284, família 7510a9b9): formato violado ≠ capacidade
+    // perdida — a exaustão de tentativas preserva a evidência já produzida
+    // (ex.: 'VEREDITO:' parseável do monitor pós-deploy, batch 1929) no
+    // WorkerResult.response, COEXISTINDO com error/failures.
+    let lastNonEmptyResponse = ''
+    // Contador PRÓPRIO de re-brief de formato no caminho monitor (tarefa 1284):
+    // sessão que encerrou sem ::DONE:: recebe UMA continuação corretiva na MESMA
+    // sessão com a tentativa estornada (precedente 7510a9b9/3675); descumprimento
+    // reiterado cai no comportamento histórico. Só se aplica a sessionKind
+    // 'monitor' — dev/analysis/baseline_fix preservam o caminho vigente.
+    let monitorFormatRebriefs = 0
+    // Última resposta produzida pela sessão, INCLUSIVE vazia: distingue
+    // "sessão respondeu vazio" de "sessão nunca respondeu" para a exaustão
+    // não inventar `response` quando não há evidência alguma.
+    let lastResponseSeen: string | null = null
     let wrongCheckoutDiagnostic: WrongCheckoutDiagnostic | undefined
     let reusableSessionModel: string | undefined
     let legacyEvidenceRebriefIssued = false
@@ -935,6 +951,10 @@ export class WorkerLauncher {
         }
 
         const response = waitResult.data?.response ?? ''
+        // Rastreia a última resposta não-vazia da sessão para o retorno de
+        // esgotamento (evidência que não pode ser descartada por formato).
+        lastResponseSeen = response
+        if (response.trim()) lastNonEmptyResponse = response
 
         // 4.5. Parada sem resposta final (ex.: `timeout` recuperável do Gateway):
         // a sessão já contém o trabalho e o contexto. Pede-se conclusão na MESMA
@@ -980,6 +1000,25 @@ export class WorkerLauncher {
 
         // 6. Verificação de realidade (se tiver ::DONE::)
         if (hasDoneMarker) {
+          // Missão sem workspace (pós-deploy: PostDeployVerifier passa
+          // worktreePath:'') — o gate de git/build não tem alvo: verifyGit
+          // rodaria `git status --porcelain` com cwd:'' e queimaria a tentativa
+          // ('fatal: not a git repository') mesmo com veredito válido (tarefa
+          // 1284). Conclui sucesso sem verifyGit/hasCommittedDelivery/runBuild;
+          // a revisão do analista é no-op sem callback injetado. Sessões COM
+          // worktree (dev/analysis/monitor-resolução/baseline_fix) seguem o
+          // fluxo histórico.
+          if (!context.worktreePath?.trim()) {
+            context.logger?.info('Missão sem workspace (pós-deploy): ::DONE:: conclui sem gate git/build', { attempts })
+            return {
+              success: true,
+              response,
+              hasChanges: false,
+              buildPassed: true,
+              attempts,
+              ...(model ? { model } : {}),
+            }
+          }
           if (completionKind === 'external_operation' && !hasExternalOperationEvidence(response)) {
             lastError = 'external_operation exige evidência estruturada: informe “O que foi feito” e “Como verificar”.'
             // Incidente 2147 (tarefa 1276, 2026-12-12): o agente concluiu o
@@ -1200,6 +1239,26 @@ export class WorkerLauncher {
             attempts--
             continue
           }
+          // Re-brief ÚNICO de formato na MESMA sessão (tarefa 1284, caminho
+          // monitor; precedente 7510a9b9/3675): violação de formato não é
+          // falha de capacidade — com MOTOR_POSTDEPLOY_MAX_ATTEMPTS=1 o nudge
+          // histórico nunca disparava. Contador PRÓPRIO limita a UMA continuação
+          // com a tentativa estornada (attempts--, sem cooldown/promoção de
+          // modelo); descumprimento reiterado cai no comportamento histórico
+          // (consome tentativa, promotora pela cadeia).
+          if (context.sessionKind === 'monitor' && monitorFormatRebriefs < 1 && context.sessionId) {
+            monitorFormatRebriefs++
+            context.logger?.warn('[WorkerLauncher] Monitor encerrou sem ::DONE::; re-brief de formato na MESMA sessão (tentativa estornada)', {
+              attempts,
+              model,
+            })
+            failures.push({ attempt: attempts, ...(model ? { model } : {}), error: `${lastError} (re-brief de formato na mesma sessão)` })
+            continuationPrompt = buildContinuationPrompt(taskDescription, context)
+            reusableSessionModel = model
+            attempts--
+            context.generation++
+            continue
+          }
           context.logger?.info('Agente encerrou sem ::DONE::; solicitando conclusão na mesma sessão', { attempts })
           lastError = 'O programador encerrou sem o marcador ::DONE::'
           failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
@@ -1227,6 +1286,11 @@ export class WorkerLauncher {
       ...(lastModel ? { model: lastModel } : {}),
       failures,
       ...(wrongCheckoutDiagnostic ? { wrongCheckoutDiagnostic } : {}),
+      // Evidência preservada: a última resposta não-vazia da sessão (mesmo sem
+      // ::DONE::) COEXISTE com error/failures — o consumidor (ex. PostDeployVerifier)
+      // pode extrair dela o 'VEREDITO:' parseável antes de concluir INCONCLUSIVO.
+      // Só quando houve resposta (não inventa `response` para run sem nenhuma).
+      ...(lastResponseSeen !== null && lastNonEmptyResponse.trim() ? { response: lastNonEmptyResponse } : {}),
     }
   }
 
