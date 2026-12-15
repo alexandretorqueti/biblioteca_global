@@ -32,7 +32,17 @@ export type FetchFn = (
     body?: string | FormData
     signal?: AbortSignal
   },
-) => Promise<{ status: number; json(): Promise<unknown>; text?(): Promise<string> }>
+) => Promise<{
+  status: number
+  json(): Promise<unknown>
+  text?(): Promise<string>
+  /**
+   * Opcional: leitura dos bytes crus (F-UI-2 — stream de artefato da peça
+   * via `GET /geracao/pecas/:id/artefato`). Fakes de teste podem não ter
+   * `blob()`; o cliente cai no fallback `text()` nesse caso.
+   */
+  blob?(): Promise<Blob>
+}>
 
 export interface ApiClientOptions {
   /** ex.: "http://localhost:3001/api" */
