@@ -33,8 +33,15 @@ import {
   ORCAMENTO_SEMANAL_SERVICE,
   type OrcamentoSemanalService,
 } from "../guardrails/orcamento.service"
-import type { SituacaoOrcamento } from "../guardrails/orcamento"
-import { ProvedorRegistry } from "./adapters/registry"
+import {
+  centavosParaReaisTexto,
+  decidirGeracao,
+  type CodigoBloqueioOrcamento,
+  type SituacaoOrcamento,
+} from "../guardrails/orcamento"
+import { ProvedorRegistry, type ResumoProvedor } from "./adapters/registry"
+import { EnfileiradorService } from "./enfileirador.service"
+import { mesclarEspecificacao, resolverEspecificacaoCanal } from "./pipelines/verificacao-arte"
 import { ORQUESTRADOR_FILA_RESOLVEDOR } from "./fila-resolvedor"
 import type { ResolvedorDeFilas } from "./fila-resolvedor"
 import { ORQUESTRADOR_ARTE_RESOLVEDOR } from "./pipelines/arte.repositorio"
@@ -44,13 +51,26 @@ import type {
   RepositorioPipelineArte,
   ResolvedorDeRepositorioArte,
 } from "./pipelines/arte.repositorio"
-import { PipelineArte, lerMetaPipelineArte } from "./pipelines/arte"
-import { PipelineCarrossel, TELAS_MAXIMAS, TELAS_MINIMAS } from "./pipelines/carrossel"
+import {
+  PipelineArte,
+  lerMetaPipelineArte,
+  montarPromptArte,
+  montarEntradaArte,
+  promptDoPedido,
+  resolverLinhaImagemArte,
+} from "./pipelines/arte"
+import {
+  PipelineCarrossel,
+  RESOLUCAO_CARROSSEL,
+  TELAS_MAXIMAS,
+  TELAS_MINIMAS,
+  TELAS_PADRAO,
+} from "./pipelines/carrossel"
 import { PipelineVideo, type PreferenciasModeloAgente } from "./pipelines/video"
+import { ESTRUTURAS, montarPromptRoteiro, type FormatoVideo } from "./pipelines/video/roteiro"
 import { PipelineVideoTts } from "./pipelines/video/tts"
 import { PipelineVideoMontagem } from "./pipelines/video/montagem"
-import { PipelineVerificacao } from "./pipelines/verificacao/pipeline-verificacao"
-import { montarPromptArte } from "./pipelines/arte"
+import { PipelineVerificacao } from "./pipelines/verificacao"
 import {
   OrquestradorWorkerService,
   type HandlerJob,
@@ -104,6 +124,75 @@ export interface ResultadoSolicitacaoGeracao {
     modeloDefaultAgenteId: number | null
     modeloOverridePresente: boolean
   }
+}
+
+// ── Estimativa dry-run (F-UI-3, subtarefa 1) ────────────────────────────────
+
+/**
+ * Entrada do endpoint `POST /geracao/estimativa`. Com `briefId`, os demais
+ * campos têm o MESMO papel dos args de `solicitarGeracao`; sem `briefId`
+ * (fluxo "Nova solicitação" da tela, F-UI-3), `formato` é obrigatório e
+ * `canalId`/`tema`/`objetivo` simulam a linha de job que seria enfileirada.
+ */
+export interface EstimativaGeracaoArgs {
+  projetoId: number
+  briefId?: number | null
+  prompt?: string
+  /** Carrossel: número de telas (4–6; default do pipeline). */
+  totalTelas?: number
+  agenteId?: number | null
+  /** Sem brief: formato alvo (gerável) — obrigatório nesse caso. */
+  formato?: string
+  /** Sem brief: canal destino usado na política de dimensões da arte. */
+  canalId?: number | null
+  /** Sem brief: tema do prompt (template do pipeline). */
+  tema?: string
+  /** Sem brief: objetivo da peça (template do pipeline). */
+  objetivo?: string
+}
+
+/** Linha simulada da cadeia que seria enfileirada (sem criar nada). */
+export interface JobEstimativa {
+  tipo: string
+  provider: string | null
+  modelo: string | null
+  custoEstimadoCentavos: number
+}
+
+/**
+ * Bloqueio UC-09 em corpo padronizado — MESMA estrutura do corpo HTTP de
+ * `ErroPreGeracaoGuardrail` (`{ message, codigo, details: { codigo, ...detalhes }
+ * }`, ver `erroDeBloqueioParaHttp`): a tela exibe o modal de estouro/esgotado a
+ * partir daqui ANTES de qualquer solicitação real.
+ */
+export interface BloqueioEstimativa {
+  message: string
+  codigo: NonNullable<CodigoBloqueioOrcamento>
+  details: {
+    codigo: NonNullable<CodigoBloqueioOrcamento>
+    /** Espelha `motivo` do ErroPreGeracaoGuardrail (discriminante do modal). */
+    motivo: NonNullable<CodigoBloqueioOrcamento>
+    /** 0 = sem brief (fluxo "Nova solicitação"). */
+    briefId: number
+    rev: number
+    semanaIso: string
+    gastoCentavos: number
+    limiteCentavos: number | null
+    previstoCentavos: number
+    percentual: number | null
+    /** `true` = esgotado (≥100%): bloqueio absoluto, sem confirmação.
+     */
+    absoluto: boolean
+  }
+}
+
+export interface ResultadoEstimativaGeracao {
+  custoEstimadoCentavos: number
+  jobs: JobEstimativa[]
+  /** Mesma fonte do `GET /geracao/orcamento` (semana ISO corrente). */
+  situacaoOrcamento: SituacaoOrcamento
+  /** UC-09: bloqueio padronizado (`null` = a solicitação não seria bloqueada). */
+  bloqueio: BloqueioEstimativa | null
 }
 
 export interface NovaRevisaoArgs {
@@ -194,6 +283,13 @@ export class GeracaoService {
     @Optional()
     @Inject(StorageService)
     private readonly storage?: StorageService,
+    // F-UI-3 (subtarefa 1): a estimativa dry-run usa o MESMO enfileirador do
+    // enfileiramento (`custoEstimadoParaJob`) para não divergir em nada.
+    // @Optional preserva construções unitárias antigas; sem ele a estimativa
+    // falha explicitamente (nunca inventa número).
+    @Optional()
+    @Inject(EnfileiradorService)
+    private readonly enfileirador?: EnfileiradorService,
   ) {}
 
   // ── UC de solicitação ─────────────────────────────────────────────────────
@@ -265,6 +361,369 @@ export class GeracaoService {
       confirmarEstouro: args.confirmarEstouro === true,
     })
     return this.resultado(r.formato, r.pecaId, [r.jobId], r.rev, r.custoEstimadoCentavos, r.utm, precedencia)
+  }
+
+  // ── estimativa dry-run (F-UI-3, subtarefa 1) ─────────────────────────────
+
+  /**
+   * Custo estimado da solicitação SEM criar job na fila e SEM alterar status
+   * de brief (invariante de dry-run — coberto por spec). Reutiliza:
+   * - a MESMA precedência de modelos dos pipelines (`resolverLinhaImagemArte`
+   *   e `resolverPrecedencia` — modeloOverrides > default do agente > 1ª ativa);
+   * - o MESMO `custoEstimadoParaJob` do `EnfileiradorService` (mesma chamada
+   *   que o enfileiramento faz antes de criar a linha);
+   * - a MESMA fonte do `GET /geracao/orcamento` (`resolverSituacao` da semana
+   *   ISO corrente), com `previstoCentavos` = soma estimado.
+   *
+   * Com `briefId` existente, o formato vem do brief e os campos do body têm o
+   * mesmo papel dos args de `solicitarGeracao`. Sem brief (fluxo "Nova
+   * solicitação" da tela), `formato` é obrigatório e `canalId`/`tema`/`objetivo`
+   * simulam a linha de job que seria enfileirada.
+   *
+   * Guard-rail UC-09: o bloqueio de orçamento NÃO é lançado aqui — volta no
+   * corpo (`situacaoOrcamento.estouroPrevisto`/`esgotado`) para a tela exibir
+   * o modal de estouro ANTES de qualquer solicitação real.
+   */
+  async estimarGeracao(args: EstimativaGeracaoArgs): Promise<ResultadoEstimativaGeracao> {
+    if (!this.enfileirador) {
+      throw new Error(
+        "GeracaoService: EnfileiradorService não configurado no módulo — POST /geracao/estimativa indisponível",
+      )
+    }
+    const repo = await this.arteRepo.paraProjeto(args.projetoId)
+
+    // 1) Contexto do brief (quando existe) ou simulação do fluxo nova solicitação.
+    let brief: BriefArte | null = null
+    let formato: string | null
+    if (args.briefId != null) {
+      const encontrado = await repo.obterBrief(args.briefId)
+      if (!encontrado) throw new Error(`GeracaoService: brief ${args.briefId} não existe`)
+      brief = encontrado
+      formato = encontrado.formato
+    } else {
+      formato = args.formato ?? null
+    }
+    if (!ehFormatoGeracao(formato)) {
+      throw new Error(
+        `GeracaoService: formato "${String(formato)}" não é gerável (${FORMATOS_GERACAO.join("|")})`,
+      )
+    }
+    const totalTelas = args.totalTelas ?? (formato === "carrossel" ? TELAS_PADRAO : undefined)
+    if (
+      totalTelas !== undefined &&
+      (totalTelas < TELAS_MINIMAS || totalTelas > TELAS_MAXIMAS)
+    ) {
+      throw new Error(
+        `GeracaoService: totalTelas ${String(totalTelas)} fora da faixa ${TELAS_MINIMAS}–${TELAS_MAXIMAS}`,
+      )
+    }
+
+    // 2) Precedência de modelos — MESMA fonte do enfileiramento.
+    const effectiveBrief: BriefArte = brief ?? {
+      id: 0,
+      titulo: "",
+      tema: args.tema ?? "",
+      objetivo: args.objetivo ?? null,
+      formato,
+      status: null,
+      campanhaId: null,
+      canalId: args.canalId ?? null,
+      observacoes: null,
+      modeloOverrides: null,
+      agenteId: args.agenteId ?? null,
+    }
+    const { preferencias } = await this.resolverPrecedencia(
+      args.projetoId,
+      effectiveBrief,
+      args.agenteId,
+      repo,
+    )
+
+    // 3) Linhas simuladas da cadeia + custo por etapa (mesmo cálculo do enfileirador).
+    const jobs: JobEstimativa[] = []
+    if (formato === "arte" || formato === "carrossel") {
+      const canalId = brief ? brief.canalId : (args.canalId ?? null)
+      if (canalId == null) {
+        throw new Error(
+          "GeracaoService: canal destino ausente — sem política de dimensões para estimar",
+        )
+      }
+      const canal = await repo.obterCanal(canalId)
+      if (!canal) throw new Error(`GeracaoService: canal ${String(canalId)} não existe`)
+      const linha = await resolverLinhaImagemArte(
+        this.registry,
+        args.projetoId,
+        effectiveBrief,
+        preferencias.image ?? null,
+        "GeracaoService",
+      )
+      const especificacao =
+        formato === "carrossel"
+          ? mesclarEspecificacao(
+              await resolverEspecificacaoCanal(canal, (chave) => repo.obterConfiguracao(chave)),
+              { larguraMinima: RESOLUCAO_CARROSSEL.largura, alturaMinima: RESOLUCAO_CARROSSEL.altura },
+            )
+          : await resolverEspecificacaoCanal(canal, (chave) => repo.obterConfiguracao(chave))
+      const prompt = promptDoPedido(effectiveBrief, args.prompt) || montarPromptArte(effectiveBrief)
+      const entrada = montarEntradaArte(effectiveBrief, linha, especificacao, prompt)
+      const n = formato === "carrossel" ? (totalTelas ?? TELAS_PADRAO) : 1
+      for (let indice = 0; indice < n; indice += 1) {
+        // Mesma identidade de prompt por tela do PipelineCarrossel (o custo é
+        // por tela — o selo de identidade não muda a estimativa do adapter).
+        const promptEtapa =
+          formato === "carrossel"
+            ? `${prompt} — carrossel tela ${indice + 1}/${n} `
+            : prompt
+        jobs.push({
+          tipo: "imagem",
+          provider: String(linha.id),
+          modelo: linha.nome,
+          custoEstimadoCentavos: await this.enfileirador.custoEstimadoParaJob(args.projetoId, {
+            tipo: "imagem",
+            briefId: brief?.id ?? null,
+            provider: String(linha.id),
+            modelo: linha.nome,
+            prompt: promptEtapa,
+            rev: 1,
+            entrada,
+          }),
+        })
+      }
+    } else {
+      // video_30s | video_60s | short — MESMA cadeia do PipelineVideo.iniciar:
+      // job `roteiro` (llm) é o único enfileirado no pedido; tts/render/
+      // verificacao/montagem são encadeados durante a execução (o custo
+      // completo da cadeia só existe depois do roteiro gerado).
+      const effectiveFormato = formato as FormatoVideo
+      const linhaLlm = await this.resolverLinhaAtivaEstimativa(
+        args.projetoId,
+        effectiveBrief,
+        "llm",
+        preferencias.llm ?? null,
+      )
+      // B-roll é parte do escopo do render: sem linha image ativa o enfileiramento
+      // real falharia — a estimativa reporta a mesma ausência (falha explícita).
+      await this.resolverLinhaAtivaEstimativa(
+        args.projetoId,
+        effectiveBrief,
+        "image",
+        preferencias.image ?? null,
+      )
+      const promptRoteiro =
+        args.prompt?.trim() ||
+        (typeof (effectiveBrief.modeloOverrides?.roteiro as Record<string, unknown> | undefined)
+          ?.prompt === "string"
+          ? String(
+              (effectiveBrief.modeloOverrides!.roteiro as Record<string, unknown>).prompt,
+            ).trim()
+          : "") ||
+        montarPromptRoteiro({
+          formato: effectiveFormato,
+          titulo: effectiveBrief.titulo,
+          tema: effectiveBrief.tema,
+          objetivo: effectiveBrief.objetivo,
+          observacoes: effectiveBrief.observacoes,
+        })
+      const estrutura = ESTRUTURAS[effectiveFormato]
+      const custoRoteiro = await this.enfileirador.custoEstimadoParaJob(args.projetoId, {
+        tipo: "roteiro",
+        briefId: brief?.id ?? null,
+        provider: String(linhaLlm.id),
+        modelo: linhaLlm.nome,
+        prompt: promptRoteiro,
+        rev: 1,
+        entrada: {
+          prompt: promptRoteiro,
+          // llm estima por tokens do prompt (mesma entrada do PipelineVideo).
+          parametros: { formato: effectiveFormato, tema: effectiveBrief.tema },
+        },
+      })
+      jobs.push({
+        tipo: "roteiro",
+        provider: String(linhaLlm.id),
+        modelo: linhaLlm.nome,
+        custoEstimadoCentavos: custoRoteiro,
+      })
+      // Etapas encadeadas da cadeia (estimativa determinística a partir da
+      // estrutura do formato — não dependem do roteiro gerado):
+      const frases = estrutura.frasesMin
+      const ttsLinha = preferencias.tts != null
+        ? await this.resolverLinhaAtivaEstimativa(
+            args.projetoId,
+            effectiveBrief,
+            "tts",
+            preferencias.tts,
+          )
+        : null
+      const custoTtsPorFrase = ttsLinha
+        ? await this.enfileirador.custoEstimadoParaJob(args.projetoId, {
+            tipo: "tts",
+            briefId: brief?.id ?? null,
+            provider: String(ttsLinha.id),
+            modelo: ttsLinha.nome,
+            prompt: "estimativa",
+            rev: 1,
+            entrada: {
+              prompt: "estimativa",
+              quantidade: 1,
+              unidadesEstimadas: 1,
+              duracaoSegundos: 5,
+            },
+          })
+        : 0
+      if (ttsLinha) {
+        jobs.push({
+          tipo: "tts",
+          provider: String(ttsLinha.id),
+          modelo: ttsLinha.nome,
+          custoEstimadoCentavos: custoTtsPorFrase * frases,
+        })
+      }
+      const renderLinha = preferencias.video != null
+        ? await this.resolverLinhaAtivaEstimativa(
+            args.projetoId,
+            effectiveBrief,
+            "video",
+            preferencias.video,
+          )
+        : null
+      if (renderLinha) {
+        jobs.push({
+          tipo: "render",
+          provider: String(renderLinha.id),
+          modelo: renderLinha.nome,
+          custoEstimadoCentavos: await this.enfileirador.custoEstimadoParaJob(args.projetoId, {
+            tipo: "render",
+            briefId: brief?.id ?? null,
+            provider: String(renderLinha.id),
+            modelo: renderLinha.nome,
+            prompt: "estimativa",
+            rev: 1,
+            entrada: { prompt: "estimativa", duracaoSegundos: estrutura.duracaoAlvoSegundos },
+          }),
+        })
+      }
+      // montagem e verificacao são etapas locais (sem adapter) — custo 0.
+      jobs.push({ tipo: "montagem", provider: null, modelo: null, custoEstimadoCentavos: 0 })
+      jobs.push({ tipo: "verificacao", provider: null, modelo: null, custoEstimadoCentavos: 0 })
+    }
+
+    // 4) Situação da semana — MESMA fonte do GET /geracao/orcamento, agora
+    //    com o custo previsto da solicitação simulada.
+    const custoEstimadoCentavos = jobs.reduce(
+      (soma, job) => soma + job.custoEstimadoCentavos,
+      0,
+    )
+    const situacaoOrcamento = await this.situacaoOrcamentoComPrevisto(
+      args.projetoId,
+      custoEstimadoCentavos,
+    )
+
+    // UC-09: MESMA decisão do gate de enfileiramento (`decidirGeracao`, sem
+    // confirmação). O dry-run nunca lança nem cria nada — o bloqueio volta no
+    // corpo padronizado (`details.codigo` espelhando o ErroPreGeracaoGuardrail)
+    // para a tela exibir o modal de estouro antes da solicitação real.
+    const gate = decidirGeracao(situacaoOrcamento, false)
+    const limiteTexto =
+      situacaoOrcamento.limiteCentavos === null
+        ? "sem limite definido"
+        : centavosParaReaisTexto(situacaoOrcamento.limiteCentavos)
+    const bloqueio: BloqueioEstimativa | null = gate.codigo
+      ? {
+          message:
+            gate.codigo === "orcamento_esgotado"
+              ? `orçamento semanal esgotado: gasto ${centavosParaReaisTexto(
+                  situacaoOrcamento.gastoCentavos,
+                )} de ${limiteTexto} — bloqueio sem confirmação disponível`
+              : `orçamento semanal: gasto ${centavosParaReaisTexto(
+                  situacaoOrcamento.gastoCentavos,
+                )} de ${limiteTexto} (${String(
+                  situacaoOrcamento.percentual ?? 0,
+                )}%) + previsto ${centavosParaReaisTexto(
+                  custoEstimadoCentavos,
+                )} exige confirmação do Admin`,
+          codigo: gate.codigo,
+          details: {
+            codigo: gate.codigo,
+            motivo: gate.codigo,
+            briefId: args.briefId ?? 0,
+            rev: 1,
+            semanaIso: situacaoOrcamento.semanaIso,
+            gastoCentavos: situacaoOrcamento.gastoCentavos,
+            limiteCentavos: situacaoOrcamento.limiteCentavos,
+            previstoCentavos: custoEstimadoCentavos,
+            percentual: situacaoOrcamento.percentual,
+            absoluto: gate.codigo === "orcamento_esgotado",
+          },
+        }
+      : null
+
+    return { custoEstimadoCentavos, jobs, situacaoOrcamento, bloqueio }
+  }
+
+  /**
+   * Situação da semana com `previstoCentavos` (mesma fonte do
+   * `GET /geracao/orcamento`, sem alterar nada além do previsto declarado).
+   */
+  private async situacaoOrcamentoComPrevisto(
+    projetoId: number,
+    previstoCentavos: number,
+  ): Promise<SituacaoOrcamento> {
+    if (!this.orcamentoSemana) {
+      throw new Error(
+        "GeracaoService: OrcamentoSemanalService não configurado no módulo — POST /geracao/estimativa indisponível",
+      )
+    }
+    return this.orcamentoSemana.resolverSituacao(projetoId, undefined, {
+      previstoCentavos,
+    })
+  }
+
+  /**
+   * Espelho da resolução do `PipelineVideo.resolverLinhaAtiva` para a
+   * estimativa: override do brief (`modeloOverrides.<chave>`) > default do
+   * agente > 1ª linha ativa do tipo. Mesmo erro explícito quando não há
+   * linha ativa (o enfileiramento real falharia do mesmo jeito).
+   */
+  private async resolverLinhaAtivaEstimativa(
+    projetoId: number,
+    brief: { modeloOverrides: Record<string, unknown> | null },
+    tipo: "llm" | "image" | "tts" | "video",
+    preferencia?: number | null,
+  ): Promise<ResumoProvedor> {
+    const chaveOverride = tipo === "llm" ? "roteiro" : tipo === "image" ? "imagem" : tipo
+    const override = (brief.modeloOverrides?.[chaveOverride] ?? null) as Record<
+      string,
+      unknown
+    > | null
+    const todos = await this.registry.listarResumos(projetoId)
+    const ativas = todos.filter((l) => l.ativo && l.tipo === tipo)
+    if (override?.providerId != null) {
+      const alvo = ativas.find((l) => l.id === Number(override.providerId))
+      if (!alvo) {
+        throw new Error(
+          `GeracaoService: provedor ${String(override.providerId)} do brief não é um modelo ${tipo} ativo em /config`,
+        )
+      }
+      return alvo
+    }
+    if (override?.modelo) {
+      const alvo = ativas.find(
+        (l) => l.nome.trim().toLowerCase() === String(override.modelo).trim().toLowerCase(),
+      )
+      if (alvo) return alvo
+    }
+    if (preferencia != null) {
+      const pref = ativas.find((l) => l.id === Number(preferencia))
+      if (pref) return pref
+    }
+    const alvo = ativas[0]
+    if (!alvo) {
+      throw new Error(
+        `GeracaoService: nenhum modelo ativo do tipo ${tipo} em provedores_modelos (/config)`,
+      )
+    }
+    return alvo
   }
 
   /**

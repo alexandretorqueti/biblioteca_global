@@ -46,7 +46,7 @@ import {
   type DetalhesBloqueioOrcamento,
   type MotivoBloqueioGuardrail,
 } from "../guardrails/ganchos"
-import { GeracaoService } from "./geracao.service"
+import { FORMATOS_GERACAO, ehFormatoGeracao, GeracaoService } from "./geracao.service"
 import { TELAS_MAXIMAS, TELAS_MINIMAS } from "./pipelines/carrossel"
 
 interface BodySolicitar {
@@ -61,6 +61,22 @@ interface BodySolicitar {
 interface BodyRevisao extends BodySolicitar {
   pecaOrigemId?: unknown
   comentario?: unknown
+}
+
+/**
+ * Body do dry-run `POST /geracao/estimativa` (F-UI-3). Com `briefId`, os
+ * campos repetem os do `BodySolicitar`; sem brief (fluxo "Nova solicitação"),
+ * `formato` é obrigatório e `canalId`/`tema`/`objetivo` simulam o job.
+ */
+interface BodyEstimativa {
+  briefId?: unknown
+  prompt?: unknown
+  totalTelas?: unknown
+  agenteId?: unknown
+  formato?: unknown
+  canalId?: unknown
+  tema?: unknown
+  objetivo?: unknown
 }
 
 function inteiroPositivo(valor: unknown, campo: string): number {
@@ -239,6 +255,68 @@ export class GeracaoController {
   @Get("orcamento")
   async orcamento(@CurrentProject() projeto: ProjetoResumo) {
     return this.service.situacaoOrcamentoAtual(projeto.id)
+  }
+
+  /**
+   * F-UI-3 (subtarefa 1): estimativa dry-run da solicitação — custo estimado
+   * da cadeia SEM criar job na fila e SEM alterar status de brief. Recebe
+   * `{ briefId?, prompt?, totalTelas?, formato?, canalId?, tema?, objetivo?,
+   * agenteId? }` e devolve `{ custoEstimadoCentavos, jobs, situacaoOrcamento,
+   * bloqueio }`. Com `briefId`, valida a existência do brief (mesma validação
+   * do `POST /solicitar`); sem brief, exige `formato` (fluxo "Nova
+   * solicitação"). Guard-rail UC-09: o bloqueio volta no corpo padronizado
+   * (`bloqueio` com `details.codigo`, mesma estrutura do
+   * `ErroPreGeracaoGuardrail`, + `situacaoOrcamento.estouroPrevisto`/
+   * `esgotado`) — nunca lança exceção por isso; a tela exibe o modal de
+   * estouro antes de qualquer solicitação real.
+   */
+  @Post("estimativa")
+  async estimativa(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Body() body: BodyEstimativa,
+  ) {
+    const briefId =
+      body?.briefId == null ? undefined : inteiroPositivo(body.briefId, "briefId")
+    const totalTelas =
+      body?.totalTelas == null ? undefined : inteiroPositivo(body.totalTelas, "totalTelas")
+    if (
+      totalTelas !== undefined &&
+      (totalTelas < TELAS_MINIMAS || totalTelas > TELAS_MAXIMAS)
+    ) {
+      throw new BadRequestException(
+        `totalTelas deve estar entre ${TELAS_MINIMAS} e ${TELAS_MAXIMAS}`,
+      )
+    }
+    const formato = textoOpcional(body?.formato, "formato")
+    if (formato !== undefined && !ehFormatoGeracao(formato)) {
+      throw new BadRequestException(
+        `formato deve ser um de: ${FORMATOS_GERACAO.join(", ")}`,
+      )
+    }
+    if (briefId == null && formato == null) {
+      throw new BadRequestException(
+        "estimativa exige briefId ou formato (sem brief, o formato alvo é obrigatório)",
+      )
+    }
+    try {
+      return await this.service.estimarGeracao({
+        projetoId: projeto.id,
+        briefId: briefId ?? null,
+        prompt: textoOpcional(body?.prompt, "prompt"),
+        totalTelas,
+        agenteId:
+          body?.agenteId == null ? null : inteiroPositivo(body.agenteId, "agenteId"),
+        formato: formato ?? undefined,
+        canalId:
+          body?.canalId == null ? undefined : inteiroPositivo(body.canalId, "canalId"),
+        tema: textoOpcional(body?.tema, "tema"),
+        objetivo: textoOpcional(body?.objetivo, "objetivo"),
+      })
+    } catch (erro) {
+      throw new BadRequestException(
+        erro instanceof Error ? erro.message : String(erro),
+      )
+    }
   }
 
   /**
