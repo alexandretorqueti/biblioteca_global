@@ -65,6 +65,7 @@ import ViewCarouselOutlinedIcon from "@mui/icons-material/ViewCarouselOutlined"
 import type { CustomScreenComponent } from "@biblioteca-global/ui"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
 import { useAuth } from "../../../apps/web/src/auth/AuthContext"
+import { useArtefatoBlob } from "./useArtefatoBlob"
 
 /** Convenção de registro: slug-do-projeto + nome da tela. */
 export const componentId = "marketingglobal-producao"
@@ -1075,6 +1076,22 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
   const detalheClasse = detalhePeca
     ? classeDoArtefato(detalheArteUrl, detalhePeca.formato)
     : ("imagem" as const)
+
+  // F-UI-2: as colunas guardam a CHAVE do bucket — nunca é URL http. O player
+  // e os downloads consomem os bytes pela rota autenticada
+  // GET /geracao/pecas/:id/artefato (?tipo=thumbnail para a thumb); o hook
+  // revoga o object URL ao trocar/fechar o drawer (sem leak). Enquanto os
+  // bytes não chegam, a trilha de vídeo/áudio espera (blob ainda não existe).
+  const artefatoBlob = useArtefatoBlob(bundle, detalheId, detalheArteUrl)
+  const thumbnailBlob = useArtefatoBlob(
+    bundle,
+    detalheId,
+    detalhePeca?.thumbnailUrl ?? null,
+    "thumbnail",
+  )
+  const arteBlobUrl = artefatoBlob.url
+  const thumbnailUrl = thumbnailBlob.url
+  const detalheSemArte = detalhePeca != null && !detalheArteUrl && !detalhePeca.thumbnailUrl
   const detalheJobs = detalhePeca
     ? (jobsPorChave.get(`${String(detalhePeca.briefId)}:${String(detalhePeca.rev)}`) ?? [])
     : []
@@ -1293,59 +1310,151 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
                 </Alert>
               )}
 
-              {/* Player do artefato final + thumbnail para arte/carrossel */}
+              {/* Player do artefato final + thumbnail para arte/carrossel.
+                  F-UI-2: src é o object URL dos bytes baixados pela rota
+                  autenticada /geracao/pecas/:id/artefato (a coluna guarda a
+                  chave do bucket, não URL). A classe (video/audio/imagem)
+                  continua decidida pela chave original via classeDoArtefato. */}
               <Box sx={{ mb: 1.5 }} data-testid="detalhe-player">
                 {detalheArteUrl && detalheClasse === "video" ? (
-                  <video
-                    controls
-                    src={detalheArteUrl}
-                    poster={detalhePeca.thumbnailUrl ?? undefined}
-                    data-testid="detalhe-player-video"
-                    style={{ width: "100%", borderRadius: 8, background: "#000" }}
-                  />
+                  arteBlobUrl ? (
+                    <video
+                      controls
+                      src={arteBlobUrl}
+                      poster={thumbnailUrl ?? undefined}
+                      data-testid="detalhe-player-video"
+                      style={{ width: "100%", borderRadius: 8, background: "#000" }}
+                    />
+                  ) : (
+                    <Box
+                      sx={{
+                        height: 180,
+                        borderRadius: 1.5,
+                        bgcolor: "action.hover",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 1,
+                      }}
+                      data-testid="detalhe-player-carregando"
+                    >
+                      {artefatoBlob.carregando ? (
+                        <CircularProgress size={20} />
+                      ) : (
+                        <Typography variant="body2" color="text.secondary">
+                          {artefatoBlob.erro ?? "Artefato indisponível."}
+                        </Typography>
+                      )}
+                    </Box>
+                  )
                 ) : detalheArteUrl && detalheClasse === "audio" ? (
-                  <audio
-                    controls
-                    src={detalheArteUrl}
-                    data-testid="detalhe-player-audio"
-                    style={{ width: "100%" }}
-                  />
-                ) : detalheArteUrl || detalhePeca.thumbnailUrl ? (
-                  <Box
-                    component="img"
-                    src={detalheArteUrl ?? detalhePeca.thumbnailUrl ?? ""}
-                    alt={`Artefato da peça ${String(detalhePeca.id)}`}
-                    data-testid="detalhe-player-imagem"
-                    sx={{ width: "100%", borderRadius: 1.5 }}
-                  />
-                ) : (
+                  arteBlobUrl ? (
+                    <audio
+                      controls
+                      src={arteBlobUrl}
+                      data-testid="detalhe-player-audio"
+                      style={{ width: "100%" }}
+                    />
+                  ) : (
+                    <Box
+                      sx={{
+                        height: 180,
+                        borderRadius: 1.5,
+                        bgcolor: "action.hover",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 1,
+                      }}
+                      data-testid="detalhe-player-carregando"
+                    >
+                      {artefatoBlob.carregando ? (
+                        <CircularProgress size={20} />
+                      ) : (
+                        <Typography variant="body2" color="text.secondary">
+                          {artefatoBlob.erro ?? "Artefato indisponível."}
+                        </Typography>
+                      )}
+                    </Box>
+                  )
+                ) : detalheSemArte ? (
+                  // Placeholder "sem arte": nunca renderiza <img> com a chave
+                  // crua do bucket (imagem quebrada).
                   <Typography variant="body2" color="text.secondary" data-testid="detalhe-player-vazio">
-                    Sem artefato final nesta revisão — o player aparece quando o
-                    pipeline publicar a URL do artefato.
+                    Sem arte — esta revisão ainda não tem arte final nem
+                    thumbnail; o preview aparece quando o pipeline publicar o
+                    artefato.
                   </Typography>
+                ) : (
+                  // Trilha de imagem: usa os bytes do artefato; se a rota falhar
+                  // (ou ainda carregar), degrada para a thumbnail; sem nenhuma
+                  // das duas, placeholder.
+                  (() => {
+                    const srcImagem = arteBlobUrl ?? thumbnailUrl
+                    if (!srcImagem) {
+                      if (artefatoBlob.carregando || thumbnailBlob.carregando) {
+                        return (
+                          <Box
+                            sx={{
+                              height: 180,
+                              borderRadius: 1.5,
+                              bgcolor: "action.hover",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                            }}
+                            data-testid="detalhe-player-carregando"
+                          >
+                            <CircularProgress size={20} />
+                          </Box>
+                        )
+                      }
+                      return (
+                        <Typography
+                          variant="body2"
+                          color="text.secondary"
+                          data-testid="detalhe-player-vazio"
+                        >
+                          Sem arte — não foi possível carregar o artefato desta
+                          revisão pela rota autenticada.
+                        </Typography>
+                      )
+                    }
+                    return (
+                      <Box
+                        component="img"
+                        src={srcImagem}
+                        alt={`Artefato da peça ${String(detalhePeca.id)}`}
+                        data-testid="detalhe-player-imagem"
+                        sx={{ width: "100%", borderRadius: 1.5 }}
+                      />
+                    )
+                  })()
                 )}
               </Box>
 
-              {/* Downloads do artefato e da thumbnail (mesmas URLs do player) */}
-              {(detalheArteUrl || detalhePeca.thumbnailUrl) && (
+              {/* Downloads do artefato e da thumbnail — mesmos bytes do player,
+                  servidos pela rota autenticada (object URL do blob); a chave
+                  crua do bucket não é exposta como href. */}
+              {(arteBlobUrl || thumbnailUrl) && (
                 <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap", mb: 1.5 }} data-testid="detalhe-downloads">
-                  {detalheArteUrl && (
+                  {arteBlobUrl && (
                     <Button
                       size="small"
                       variant="outlined"
-                      href={detalheArteUrl}
-                      download
+                      href={arteBlobUrl}
+                      download={`peca-${String(detalhePeca.id)}-rev-${String(detalhePeca.rev)}`}
                       data-testid="detalhe-download-artefato"
                     >
                       Baixar artefato
                     </Button>
                   )}
-                  {detalhePeca.thumbnailUrl && (
+                  {thumbnailUrl && (
                     <Button
                       size="small"
                       variant="outlined"
-                      href={detalhePeca.thumbnailUrl}
-                      download
+                      href={thumbnailUrl}
+                      download={`peca-${String(detalhePeca.id)}-rev-${String(detalhePeca.rev)}-thumb`}
                       data-testid="detalhe-download-thumbnail"
                     >
                       Baixar thumbnail
