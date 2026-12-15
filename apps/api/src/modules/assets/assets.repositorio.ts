@@ -530,12 +530,21 @@ export function executorDoDbParaAssets(db: unknown): ExecutorSql {
   const client = (db as { $client?: { execute?: ExecutorSql["execute"] } })?.$client
   const exec = client?.execute
   if (typeof exec === "function") {
-    return { execute: (sql, params) => exec(sql, params ?? []) }
+    // `exec.call(client, …)` é obrigatório: o `execute` do pool mysql2 depende
+    // do `this` (usa `this.pool`). Extraída e chamada solta, a função perdia o
+    // receptor → "Cannot read properties of undefined (reading 'pool')" → 500
+    // em GET /api/marketingglobal/assets/busca e tela Assets quebrada (mesmo
+    // bug do cofre, produção 2026-12-12; aqui a regressão voltou no reset do
+    // deploy 2026-12-14). Regressão coberta em
+    // __tests__/assets-repositorio.bind.spec.ts.
+    return { execute: (sql, params) => exec.call(client, sql, params ?? []) }
   }
   const bruto = db as { query?: unknown }
   if (typeof bruto.query === "function") {
     const query = bruto.query as ExecutorSql["execute"]
-    return { execute: (sql, params) => query(sql, params ?? []) }
+    // `query.call(bruto, …)`: o método do pool mysql2 depende do `this`
+    // (mesmo bind obrigatório do ramo `execute` acima — regressão 2026-12-12/14).
+    return { execute: (sql, params) => query.call(bruto, sql, params ?? []) }
   }
   throw new Error("Conexão do projeto sem superfície SQL executável para a biblioteca de assets")
 }

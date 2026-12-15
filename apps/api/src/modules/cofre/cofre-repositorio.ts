@@ -186,7 +186,9 @@ export function executorDoDb(db: unknown): ExecutorSql {
   const bruto = db as { query?: unknown; execute?: unknown }
   if (typeof bruto.query === "function") {
     const query = bruto.query as ExecutorSql["execute"]
-    return { execute: (sql, params) => query(sql, params ?? []) }
+    // `query.call(bruto, …)`: o `query` do pool mysql2 depende do `this`
+    // (mesmo bind obrigatório do ramo `execute` acima).
+    return { execute: (sql, params) => query.call(bruto, sql, params ?? []) }
   }
   throw new Error("Conexão do projeto sem superfície SQL executável")
 }
