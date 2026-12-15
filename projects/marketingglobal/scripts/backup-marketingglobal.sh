@@ -61,6 +61,10 @@ BACKUP_DIR="${BACKUP_DIR:-./backups/marketingglobal}"
 RETENTION_DIARIO="${BACKUP_RETENTION_DIARIO:-7}"
 RETENTION_SEMANAL="${BACKUP_RETENTION_SEMANAL:-4}"
 BACKUP_GZIP="${BACKUP_GZIP:-1}"
+# Guard anti-dump-vazio (herança 14/12: healthcheck cego aceitou dump de 20B).
+# Tamanho mínimo do dump COMPACTADO (.gz) e DESCOMPACTADO para considerar o
+# backup válido; dump abaixo do limiar é FAIL explícito, nunca publicado.
+BACKUP_MIN_DUMP_BYTES="${BACKUP_MIN_DUMP_BYTES:-512}"
 
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="${RUN_DIR:-${BACKUP_DIR%/}/${PROJECT_NAME}-${TIMESTAMP}}"
@@ -75,7 +79,16 @@ log() {
     "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$nivel" "$PROJECT_NAME" "$*" \
     | tee -a "${LOG_DIR}/backup.log"
 }
-fail() { log "erro" "$*"; exit 1; }
+fail() {
+  # Loga primeiro; depois remove o RUN_DIR incompleto (sem metadados.json)
+  # para o destino NUNCA conter backup inválido visível (herança 14/12).
+  # A remoção é feita via subshell para não recriar o diretório de log.
+  log "erro" "$*"
+  if [ -n "${RUN_DIR:-}" ] && [ ! -f "${RUN_DIR}/metadados.json" ] && [ -d "${RUN_DIR}" ]; then
+    ( rm -rf "$RUN_DIR" ) 2>/dev/null || true
+  fi
+  exit 1
+}
 
 # --- Execução de SQL (host→docker exec ou direto) ------------------------------
 sql_exec() {
@@ -119,9 +132,38 @@ if [ "$BACKUP_GZIP" = "1" ]; then
 else
   dump_out 2>>"${LOG_DIR}/backup.log" > "$DUMP_FILE" || fail "mysqldump falhou (banco=${DB_NAME})"
 fi
-# Dump vazio/truncado não é backup — tamanho mínimo após compressão.
-[ "$(stat -c%s "$DUMP_FILE")" -gt 64 ] || fail "dump suspeito (tamanho mínimo não atingido)"
-log "info" "dump concluido arquivo=$(basename "$DUMP_FILE") bytes=$(stat -c%s "$DUMP_FILE")"
+# Guard anti-dump-vazio: dump vazio/truncado não é backup. Valida o tamanho
+# mínimo APÓS compressão e o conteúdo DESCOMPACTADO (gzip de header vazio ou
+# dump sem CREATE TABLE/INSERT passa no teste de tamanho e é rejeitado aqui).
+# Falha => FAIL explícito no log e exit não-zero; o RUN_DIR é removido pelo
+# fail() e o ciclo não publica backup vazio como válido.
+dump_bytes="$(stat -c%s "$DUMP_FILE")"
+dump_ok=1
+[ "$dump_bytes" -ge "$BACKUP_MIN_DUMP_BYTES" ] || { dump_ok=0; fail "dump vazio: ${dump_bytes} bytes < minimo ${BACKUP_MIN_DUMP_BYTES} (arquivo=$(basename "$DUMP_FILE"))"; }
+if [ "$BACKUP_GZIP" = "1" ]; then
+  dump_content="$(gunzip -c "$DUMP_FILE" 2>/dev/null || true)"
+else
+  dump_content="$(cat "$DUMP_FILE")"
+fi
+[ -n "$dump_content" ] || { fail "dump vazio: conteudo descompactado sem nenhum byte (arquivo=$(basename "$DUMP_FILE"))"; }
+if ! printf '%s\n' "$dump_content" | grep -qE 'CREATE TABLE|INSERT INTO'; then
+  fail "dump vazio: sem CREATE TABLE/INSERT no conteudo descompactado (arquivo=$(basename "$DUMP_FILE")) — provavel dump de header vazio ou banco sem tabelas"
+fi
+log "info" "dump concluido arquivo=$(basename "$DUMP_FILE") bytes=${dump_bytes}"
+
+# Marca de falha futura (se etapas posteriores falharem): dump de conteúdo
+# suspeito não pode aparecer como backup válido para o healthcheck.
+mark_dump_falho() {
+  local motivo="$1"
+  [ -f "${RUN_DIR}/metadados.json" ] || {
+    printf '{\n  "dumpFalho": true,\n  "dumpArquivo": "%s",\n  "dumpBytes": %s,\n  "motivo": "%s"\n}\n' \
+      "$(basename "$DUMP_FILE")" "$dump_bytes" "$motivo" \
+      > "${RUN_DIR}/metadados.json" 2>/dev/null || true
+  }
+}
+# Em falha: o fail() remove o RUN_DIR incompleto; o EXIT só marca quando o
+# RUN_DIR é mantido (ex.: falha após metadados gravados — não apaga histórico).
+trap 'mark_dump_falho "etapa posterior falhou"' EXIT
 
 # --- 2) Metadados (contagens por tabela + tamanhos) --------------------------------
 TABLES="$(sql_exec "SELECT table_name FROM information_schema.tables WHERE table_schema='${DB_NAME}' ORDER BY table_name" 2>/dev/null || true)"
@@ -185,6 +227,7 @@ log "info" "assets empacotados arquivo=$(basename "$ASSETS_FILE") bytes=$(stat -
   printf '{\n'
   printf '  "projeto": "%s",\n' "$PROJECT_NAME"
   printf '  "timestamp": "%s",\n' "$TIMESTAMP"
+  printf '  "dumpFalho": false,\n'
   printf '  "timestampIso": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   printf '  "banco": "%s",\n' "$DB_NAME"
   printf '  "storageDriver": "%s",\n' "$STORAGE_DRIVER"
@@ -327,4 +370,5 @@ retencao
 # --- 6) Resumo ------------------------------------------------------------------------
 TOT="$(du -sb "$RUN_DIR" 2>/dev/null | cut -f1 || echo 0)"
 log "info" "backup concluido dir=${RUN_DIR} bytesTotais=${TOT}"
+trap - EXIT
 printf 'BACKUP_OK dir=%s\n' "$RUN_DIR"

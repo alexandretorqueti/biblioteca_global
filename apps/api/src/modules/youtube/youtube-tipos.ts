@@ -56,6 +56,14 @@ export const OAUTH_URL_AUTORIZACAO = "https://accounts.google.com/o/oauth2/v2/au
 export const OAUTH_URL_TOKEN = "https://oauth2.googleapis.com/token"
 
 /**
+ * Chave CANÔNICA do client_secret no cofre (migração herança 14/12, 3b):
+ * o cofre é a fonte de verdade do segredo; `YOUTUBE_CLIENT_SECRET` (env)
+ * fica como fallback de compatibilidade para projetos sem migração. A chave
+ * não é segredo (é o NOME do segredo); o valor nunca sai do cofre.
+ */
+export const COFRE_CHAVE_CLIENT_SECRET = "youtube/oauth/client_secret"
+
+/**
  * Leitura do canal autenticado (channel_id no payload persistido). Best-
  * effort: falha aqui NÃO invalida a conexão — `channel_id` vai null.
  */
@@ -195,6 +203,21 @@ export class ErroTransporteYoutube extends Error {
   constructor() {
     super("O serviço OAuth do Google não pôde ser contatado; tente novamente")
     this.name = "ErroTransporteYoutube"
+  }
+}
+
+/**
+ * Migração herança 14/12 (3b): client_secret ausente nas DUAS fontes no
+ * momento do USO (cofre sem a chave canônica `youtube/oauth/client_secret`
+ * E env sem YOUTUBE_CLIENT_SECRET). Erro estático, disparado só no fluxo
+ * OAuth/consumo — nunca no boot (boot não lê segredos de OAuth).
+ */
+export class ErroClientSecretAusente extends Error {
+  constructor() {
+    super(
+      "Client secret do YouTube não configurado: grave a chave youtube/oauth/client_secret no cofre ou defina YOUTUBE_CLIENT_SECRET",
+    )
+    this.name = "ErroClientSecretAusente"
   }
 }
 

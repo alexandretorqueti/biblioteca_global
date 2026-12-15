@@ -43,6 +43,7 @@ import { RolesGuard } from "../../common/guards/roles.guard"
 import { ErroContaNaoEncontrada, ErroCorridaEstado } from "../contas/contas.service"
 import { YoutubeOAuthService } from "./youtube-oauth.service"
 import {
+  ErroClientSecretAusente,
   ErroContaNaoYoutube,
   ErroCredencialExpirada,
   ErroSemConexaoYoutube,
@@ -79,6 +80,9 @@ function paraHttp(erro: unknown): HttpException {
   ) {
     return new ConflictException(erro.message)
   }
+  // Segredo da plataforma ausente no cofre E no env: estado de configuração,
+  // não erro do cliente — 409 com mensagem estática (zero material de segredo).
+  if (erro instanceof ErroClientSecretAusente) return new ConflictException(erro.message)
   throw erro
 }
 

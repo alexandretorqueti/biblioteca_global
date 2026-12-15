@@ -675,15 +675,39 @@ export class EnvService {
   // o boot. SOMENTE SERVIDOR: o client secret jamais entra no bundle web
   // (o web não lê env de Google; o único contato com googleapis.com é a
   // API). Os tokens resultantes vão cifrados para o cofre (`conta/<id>/oauth`).
+  //
+  // Migração herança 14/12 (3b): o client_secret passou a ter o COFRE como
+  // fonte canônica (`youtube/oauth/client_secret`, resolvido no consumer
+  // `YoutubeOAuthService` com fallback para env). `youtubeClientSecret` fica
+  // como camada de compatibilidade e `youtubeClientSecretObrigatorio()` é a
+  // decisão única de obrigatoriedade: quando o cofre NÃO tem a chave, o env
+  // continua obrigatório (erro nomeando a variável); quem só tem cofre não
+  // precisa da variável — e o boot nunca depende de nenhuma das duas.
 
   /** Client ID do console OAuth do Google (obrigatório ao usar o fluxo). */
   get youtubeClientId(): string {
     return this.required("YOUTUBE_CLIENT_ID")
   }
 
-  /** Client Secret — nunca logado/respondido (redação global por nome). */
+  /**
+   * Client Secret via ENV (camada de fallback da migração cofre-first).
+   * OBRIGATÓRIA: se a chave canônica do cofre não existir, o consumer cai
+   * para cá e o erro nomeia a variável (comportamento pré-migração intacto).
+   * Prefira `youtubeClientSecretObrigatorio()` no consumer — ele decide a
+   * obrigatoriedade conforme a presença da chave no cofre.
+   */
   get youtubeClientSecret(): string {
     return this.required("YOUTUBE_CLIENT_SECRET")
+  }
+
+  /**
+   * `true` quando YOUTUBE_CLIENT_SECRET está definido (string não vazia).
+   * Leitura por chamada, sem throw — usada pelo consumer cofre-first para
+   * decidir entre cofre e env sem disparar o guard de obrigatoriedade.
+   */
+  get youtubeClientSecretDefinido(): boolean {
+    const valor = this.config.get<string>("YOUTUBE_CLIENT_SECRET")
+    return typeof valor === "string" && valor.length > 0
   }
 
   /**
