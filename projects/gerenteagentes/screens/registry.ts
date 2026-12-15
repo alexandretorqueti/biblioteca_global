@@ -5,6 +5,7 @@ import ModelSelectionScreen, { componentId as modelSelectionId } from "./ModelSe
 import NovaTarefaScreen, { componentId as novaTarefaId } from "./NovaTarefaScreen"
 import PromptsScreen, { componentId as promptsId } from "./PromptsScreen"
 import OperationMapScreen, { componentId as operationMapId } from "./OperationMapScreen"
+import OperationMapV2Screen, { componentId as operationMapV2Id } from "./OperationMapV2Screen"
 import ConfiguracoesScreen, { componentId as configuracoesId } from "./ConfiguracoesScreen"
 import MotorV3TablesScreen, { componentId as motorV3TablesId } from "./MotorV3TablesScreen"
 import MonitorSolucoesScreen, { componentId as monitorSolucoesId } from "./MonitorSolucoesScreen"
@@ -20,6 +21,7 @@ export const customScreens = {
   [novaTarefaId]: NovaTarefaScreen,
   [promptsId]: PromptsScreen,
   [operationMapId]: OperationMapScreen,
+  [operationMapV2Id]: OperationMapV2Screen,
   [configuracoesId]: ConfiguracoesScreen,
   [motorV3TablesId]: MotorV3TablesScreen,
   [monitorSolucoesId]: MonitorSolucoesScreen,

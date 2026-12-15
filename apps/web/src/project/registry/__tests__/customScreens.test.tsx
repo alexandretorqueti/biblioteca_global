@@ -72,6 +72,7 @@ describe("registry de telas custom", () => {
       "documentation",
       "gerenteagentes-dashboard",
       "gerenteagentes-operation-map",
+      "gerenteagentes-operation-map-v2",
       "gerenteagentes-isa-chat",
       "gerenteagentes-model-selection",
       "gerenteagentes-plano-projeto",
