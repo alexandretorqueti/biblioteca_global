@@ -19,7 +19,14 @@
  * Fora do escopo (outras subtarefas): faceless/orçamento (t4 — ganchos já
  * acoplados nos pipelines), kanban UI (t5), publicação (M2).
  */
-import { Inject, Injectable, Logger, Optional } from "@nestjs/common"
+import { Inject, Injectable, Logger, NotFoundException, Optional } from "@nestjs/common"
+import { Readable } from "node:stream"
+import {
+  ChaveInvalidaError,
+  validarChave,
+  type MetaObjeto,
+} from "@biblioteca-global/storage"
+import { StorageService } from "../storage/storage.service"
 
 import type { FilaRepositorio, JobFila } from "../../common/fila/tipos"
 import {
@@ -124,6 +131,11 @@ export interface StatusConsolidadoJob {
   custoRealCentavos: number | null
 }
 
+export interface ArtefatoPeca {
+  meta: MetaObjeto
+  stream: Readable
+}
+
 export interface StatusConsolidadoPeca {
   id: number
   rev: number
@@ -175,6 +187,13 @@ export class GeracaoService {
     @Optional()
     @Inject(OrquestradorWorkerService)
     private readonly workers?: OrquestradorWorkerService,
+    // F-UI-2: leitura de bytes do artefato da peça (rota
+    // GET /geracao/pecas/:id/artefato). @Optional preserva construções
+    // unitárias antigas; sem storage injetado a rota falha explicitamente
+    // (nunca inventa bytes nem cai em presigned URL).
+    @Optional()
+    @Inject(StorageService)
+    private readonly storage?: StorageService,
   ) {}
 
   // ── UC de solicitação ─────────────────────────────────────────────────────
@@ -393,6 +412,59 @@ export class GeracaoService {
         realCentavos: real,
         acumuladoCentavos: real > 0 ? real : estimado,
       },
+    }
+  }
+
+  /**
+   * F-UI-2 — bytes do artefato de uma peça para o preview do kanban.
+   *
+   * Escopo: a peça é carregada pelo MESMO repositório do resto do motor
+   * (`paraProjeto(projetoId)` + `obterPeca(id)`), então peça de outro projeto
+   * nem existe do ponto de vista desta leitura. A chave vem de
+   * `artefinal_url`; `?tipo=thumbnail` (ou fallback quando não há arte final)
+   * serve `thumbnail_url`. Somente leitura: nada aqui grava/sobrescreve
+   * objeto nem emite presigned URL.
+   *
+   * Erros de domínio propagam puros (`ChaveInvalidaError` → 400 e
+   * `ObjetoNaoEncontradoError` → 404 no controller); peça/chave ausente é
+   * 404 com corpo padrão — o controller não vaza detalhes internos.
+   */
+  async artefatoPeca(args: {
+    projetoId: number
+    pecaId: number
+    tipo?: "artefinal" | "thumbnail"
+  }): Promise<ArtefatoPeca> {
+    if (!this.storage) {
+      throw new Error("GeracaoService: StorageService não injetado — artefato indisponível")
+    }
+    const repo = await this.arteRepo.paraProjeto(args.projetoId)
+    const peca = await repo.obterPeca(args.pecaId)
+    if (!peca) throw new NotFoundException("peça não encontrada")
+
+    const chaveBruta =
+      args.tipo === "thumbnail"
+        ? peca.thumbnailUrl
+        : (peca.artefinalUrl ?? peca.thumbnailUrl)
+    const chave = chaveBruta?.trim() || null
+    if (!chave) throw new NotFoundException("peça sem artefato")
+
+    validarChave(chave) // ChaveInvalidaError → 400 (traversal/caminho hostil)
+    try {
+      const { meta, stream } = await this.storage.baixar(chave)
+      return { meta, stream }
+    } catch (erro) {
+      if (erro instanceof ChaveInvalidaError) throw erro
+      if (erro && typeof erro === "object" && (erro as { name?: string }).name === "ObjetoNaoEncontradoError") {
+        // Chave válida mas objeto ausente no bucket → 404 genérico (a chave
+        // não vaza no corpo; o detalhe fica no log do servidor).
+        throw new NotFoundException("artefato não encontrado")
+      }
+      // Falha de driver (S3 fora etc.): loga detalhe interno no servidor e
+      // devolve erro genérico — o corpo nunca expõe endpoint/bucket/credencial.
+      logger.error(
+        `artefatoPeca: falha ao baixar chave da peça ${String(peca.id)}: ${erro instanceof Error ? erro.message : String(erro)}`,
+      )
+      throw new NotFoundException("artefato indisponível")
     }
   }
 

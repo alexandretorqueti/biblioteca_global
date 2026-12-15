@@ -25,7 +25,7 @@ export interface RequestOptions {
   auth?: AuthMode
   /** Headers adicionais (ex.: Authorization com token de serviço). */
   headers?: Record<string, string>
-  responseType?: "json" | "text"
+  responseType?: "json" | "text" | "blob"
 }
 
 /** Defesa em profundidade: nenhum body pode carregar projetoId. */
@@ -63,6 +63,7 @@ export class ApiHttpClient {
         status: r.status,
         json: () => r.json() as Promise<unknown>,
         text: () => r.text(),
+        blob: () => r.blob(),
       }))
     )
   }
@@ -138,9 +139,16 @@ export class ApiHttpClient {
       }
     }
 
-    const dados: unknown = opts.responseType === "text" && resposta.text
-      ? await resposta.text().catch(() => "")
-      : await resposta.json().catch(() => undefined)
+    // F-UI-2: `blob` entrega os bytes crus da resposta (stream de artefato
+    // da peça) sem passar por JSON/text. Fakes sem `blob()` caem no `text()`.
+    const dados: unknown =
+      opts.responseType === "blob"
+        ? resposta.blob
+          ? await resposta.blob()
+          : await resposta.text?.().catch(() => "")
+        : opts.responseType === "text" && resposta.text
+          ? await resposta.text().catch(() => "")
+          : await resposta.json().catch(() => undefined)
     if (resposta.status >= 200 && resposta.status < 300) {
       return dados as T
     }

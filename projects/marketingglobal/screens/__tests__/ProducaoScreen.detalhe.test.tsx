@@ -196,6 +196,17 @@ function montarBundle(opcoes: Opcoes = {}): {
       if (method === "GET" && path === "/geracao/status") {
         return CONSOLIDADO
       }
+      // F-UI-2: rota autenticada de stream do artefato (subtarefa 1 da tarefa
+      // F-UI-2). `?tipo=thumbnail` serve a thumbnail; sem query, a arte final.
+      // O handler devolve Blob — o cliente usa responseType: "blob".
+      if (method === "GET" && path.match(/^\/geracao\/pecas\/\d+\/artefato$/)) {
+        const pecaId = Number(path.split("/")[3])
+        const tipo = opts?.query?.tipo
+        const alvo = pecasVivas.find((p) => p.id === pecaId)
+        const chave = tipo === "thumbnail" ? alvo?.thumbnailUrl : alvo?.artefinalUrl
+        if (typeof chave === "string" && chave.length > 0) return blobMock(chave)
+        throw new Error("artefato não encontrado (404 simulado)")
+      }
       // CRUD comentarios_peca: filtros via query (pecaId), criadoEm do "banco".
       if (method === "GET" && path === "/marketingglobal/comentarios_peca") {
         const pecaId = Number(opts?.query?.pecaId)
@@ -275,8 +286,63 @@ async function abrirDetalhe(pecaId = 1): Promise<void> {
   await screen.findByTestId("detalhe-drawer")
 }
 
+/**
+ * Abre o detalhe da peça e espera o drawer carregar os bytes pela rota
+ * autenticada (F-UI-2): com arte, o loader some; sem arte, o placeholder
+ * "sem arte" aparece. Usado pelos testes de player/download.
+ */
+async function abrirDetalheComArte(pecaId = 1, comArte = true): Promise<void> {
+  await abrirDetalhe(pecaId)
+  if (comArte) {
+    await waitFor(() => {
+      const player = screen.getByTestId("detalhe-player")
+      expect(player.querySelector("[data-testid='detalhe-player-carregando']")).toBeNull()
+    })
+  } else {
+    await waitFor(() => {
+      expect(screen.getByTestId("detalhe-player-vazio")).toBeInTheDocument()
+    })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// F-UI-2: object URLs em jsdom (o JSDOM não implementa URL.createObjectURL).
+// Padrão do AgendaScreen.test: stub com contagem de create/revoke para
+// comprovar que o hook revoga o object URL ao trocar/fechar o drawer.
+// ---------------------------------------------------------------------------
+
+let blobsCriados: Blob[] = []
+let blobsRevogados: string[] = []
+let proximoBlobId = 0
+
+function stubObjectURL(): void {
+  blobsCriados = []
+  blobsRevogados = []
+  proximoBlobId = 0
+  Object.defineProperty(URL, "createObjectURL", {
+    configurable: true,
+    value: vi.fn((blob: Blob) => {
+      const id = ++proximoBlobId
+      blobsCriados.push(blob)
+      return `blob:mock/${id}`
+    }),
+  })
+  Object.defineProperty(URL, "revokeObjectURL", {
+    configurable: true,
+    value: vi.fn((url: string) => {
+      blobsRevogados.push(url)
+    }),
+  })
+}
+
+/** Bytes do artefato de teste — qualquer conteúdo serve (o mock devolve Blob). */
+function blobMock(corpo = "bytes-do-artefato"): Blob {
+  return new Blob([corpo], { type: "image/png" })
+}
+
 beforeEach(() => {
   montar()
+  stubObjectURL()
 })
 
 afterEach(() => {
@@ -288,72 +354,124 @@ afterEach(() => {
 // 1) Player do artefato final
 // ---------------------------------------------------------------------------
 
-it("peça de vídeo renderiza <video> com a artefinalUrl e thumbnail como poster", async () => {
-  montarBundle()
+it("peça de vídeo renderiza <video> com object URL da rota autenticada e thumbnail como poster", async () => {
+  const { request } = montarBundle()
   renderizar()
-  await abrirDetalhe()
+  await abrirDetalheComArte()
 
   const player = screen.getByTestId("detalhe-player-video")
   expect(player.tagName).toBe("VIDEO")
-  expect(player).toHaveAttribute("src", "https://cdn.global/peca-1-rev-2.mp4")
-  expect(player).toHaveAttribute("poster", "https://cdn.global/thumb-2.png")
+  // F-UI-2: src é o object URL do Blob baixado — nunca a chave do bucket.
+  expect(player).toHaveAttribute("src", "blob:mock/1")
+  expect(player).toHaveAttribute("poster", "blob:mock/2")
+  // A chave crua não vaza para o DOM.
+  expect(player.outerHTML).not.toContain("cdn.global")
+  // Bytes buscados pela rota autenticada: arte final e thumbnail (?tipo).
+  expect(request).toHaveBeenCalledWith(
+    "GET",
+    "/geracao/pecas/1/artefato",
+    expect.objectContaining({ auth: "access", responseType: "blob" }),
+  )
+  expect(request).toHaveBeenCalledWith(
+    "GET",
+    "/geracao/pecas/1/artefato",
+    expect.objectContaining({ auth: "access", responseType: "blob", query: { tipo: "thumbnail" } }),
+  )
 })
 
-it("artefato de áudio renderiza <audio> com a artefinalUrl", async () => {
+it("artefato de áudio renderiza <audio> com o object URL da rota autenticada", async () => {
   montarBundle({
-    peca: { ...PECA_VIDEO, artefinalUrl: "https://cdn.global/narracao-rev-2.mp3" },
+    peca: { ...PECA_VIDEO, artefinalUrl: "asset/1/narracao-rev-2.mp3", thumbnailUrl: null },
   })
   renderizar()
-  await abrirDetalhe()
+  await abrirDetalheComArte()
 
   const player = screen.getByTestId("detalhe-player-audio")
   expect(player.tagName).toBe("AUDIO")
-  expect(player).toHaveAttribute("src", "https://cdn.global/narracao-rev-2.mp3")
+  expect(player).toHaveAttribute("src", "blob:mock/1")
 })
 
-it("arte mostra o artefato como imagem (sem player de vídeo)", async () => {
+it("arte mostra o artefato como imagem com src blob (não a chave do bucket)", async () => {
   montarBundle({
     peca: {
       ...PECA_VIDEO,
       formato: "arte",
-      artefinalUrl: "https://cdn.global/peca-1-rev-2.png",
+      // Peça real da fábrica: a coluna guarda a chave do bucket (asset/1/arte.png).
+      artefinalUrl: "asset/1/arte.png",
+      thumbnailUrl: "asset/1/thumb.png",
       duracaoSegundos: null,
     },
   })
   renderizar()
-  await abrirDetalhe()
+  await abrirDetalheComArte()
 
   const img = screen.getByTestId("detalhe-player-imagem")
   expect(img.tagName).toBe("IMG")
-  expect(img).toHaveAttribute("src", "https://cdn.global/peca-1-rev-2.png")
+  expect(img).toHaveAttribute("src", "blob:mock/1")
+  expect(img.outerHTML).not.toContain("asset/1")
   expect(screen.queryByTestId("detalhe-player-video")).toBeNull()
 })
 
-it("sem artefato final exibe aviso e nenhum player", async () => {
+it("sem artefato final exibe placeholder 'sem arte' e nenhum player", async () => {
   montarBundle({ peca: { ...PECA_VIDEO, artefinalUrl: null, thumbnailUrl: null } })
   renderizar()
-  await abrirDetalhe()
+  await abrirDetalheComArte(1, false)
 
-  expect(screen.getByTestId("detalhe-player-vazio")).toBeInTheDocument()
+  const vazio = screen.getByTestId("detalhe-player-vazio")
+  expect(vazio).toBeInTheDocument()
+  expect(vazio).toHaveTextContent("Sem arte")
   expect(screen.queryByTestId("detalhe-player-video")).toBeNull()
+  // Nunca renderiza <img> quebrada (a chave do bucket não existe para null).
+  expect(screen.queryByTestId("detalhe-player-imagem")).toBeNull()
   expect(screen.queryByTestId("detalhe-download-artefato")).toBeNull()
 })
 
 // ---------------------------------------------------------------------------
-// 2) Downloads
+// 2) Downloads (F-UI-2: mesma rota autenticada — object URL, não a chave crua)
 // ---------------------------------------------------------------------------
 
-it("detalhe expõe download da artefinalUrl e da thumbnailUrl", async () => {
-  montarBundle()
+it("downloads usam object URL da rota autenticada (não a chave do bucket)", async () => {
+  const { request } = montarBundle()
   renderizar()
-  await abrirDetalhe()
+  await abrirDetalheComArte()
 
   const arte = screen.getByTestId("detalhe-download-artefato")
-  expect(arte).toHaveAttribute("href", "https://cdn.global/peca-1-rev-2.mp4")
-  expect(arte).toHaveAttribute("download")
+  expect(arte).toHaveAttribute("href", "blob:mock/1")
+  expect(arte).toHaveAttribute("download", "peca-1-rev-2")
+  expect(arte.outerHTML).not.toContain("cdn.global")
   const thumb = screen.getByTestId("detalhe-download-thumbnail")
-  expect(thumb).toHaveAttribute("href", "https://cdn.global/thumb-2.png")
-  expect(thumb).toHaveAttribute("download")
+  expect(thumb).toHaveAttribute("href", "blob:mock/2")
+  expect(thumb).toHaveAttribute("download", "peca-1-rev-2-thumb")
+  expect(thumb.outerHTML).not.toContain("cdn.global")
+  // O download é o mesmo blob já baixado para o player (sem segunda requisição
+  // por bytes): as chamadas de artefato são as duas do player.
+  const chamadasArtefato = request.mock.calls.filter(
+    ([m, p]) => m === "GET" && String(p).includes("/geracao/pecas/"),
+  )
+  expect(chamadasArtefato).toHaveLength(2)
+})
+
+// ---------------------------------------------------------------------------
+// 2b) Ciclo de vida do object URL (sem leak)
+// ---------------------------------------------------------------------------
+
+it("revoga o object URL ao trocar de peça e ao fechar o drawer", async () => {
+  montarBundle()
+  renderizar()
+  await abrirDetalheComArte()
+
+  // Peça com arte: 2 object URLs criados (arte + thumbnail).
+  expect(URL.createObjectURL).toHaveBeenCalledTimes(2)
+  expect(blobsRevogados).toHaveLength(0)
+
+  // Trocar para a rev 1 (também com arte) revoga os URLs da peça anterior.
+  fireEvent.click(screen.getByTestId("detalhe-revisao-9"))
+  await waitFor(() => expect(blobsRevogados.length).toBeGreaterThanOrEqual(2))
+
+  // Fechar o drawer (backdrop) revoga os URLs da peça aberta.
+  const revogouAntes = blobsRevogados.length
+  fireEvent.click(document.querySelector(".MuiBackdrop-root") as Element)
+  await waitFor(() => expect(blobsRevogados.length).toBeGreaterThan(revogouAntes))
 })
 
 // ---------------------------------------------------------------------------
