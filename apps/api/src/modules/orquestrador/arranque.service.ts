@@ -34,12 +34,15 @@ import { executorDoDb } from "../cofre/cofre-repositorio"
 import { PROJECT_DB_FACTORY } from "../crud/project-db.factory"
 import { GeracaoService } from "./geracao.service"
 import { OrquestradorWorkerService } from "./orquestrador-worker"
+import { ENV_ORQUESTRADOR_WORKER_ENABLED } from "./env-worker"
 
 /** Token opcional para injetar env em teste (default: process.env). */
 export const ORQUESTRADOR_ARRANQUE_ENV = Symbol("ORQUESTRADOR_ARRANQUE_ENV")
 
-/** Env canônica da liga; qualquer outro valor deixa a esteira desligada. */
-export const ENV_ORQUESTRADOR_WORKER_ENABLED = "ORQUESTRADOR_WORKER_ENABLED"
+// Env canônica movida para ./env-worker (fonte única compartilhada com o
+// liga-worker sob demanda do enqueue). Re-export p/ compat: specs e
+// consumidores importam este símbolo daqui.
+export { ENV_ORQUESTRADOR_WORKER_ENABLED }
 
 const SQL_PROJETOS_ATIVOS = `SELECT id FROM projetos WHERE ativo = TRUE ORDER BY id`
 

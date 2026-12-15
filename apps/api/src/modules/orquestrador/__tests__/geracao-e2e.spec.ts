@@ -13,7 +13,10 @@
  * - precedência: `briefs.modeloOverrides` > `agentes_config.modelo_default_id`
  *   > 1ª linha ativa de `provedores_modelos` (adapter novo só via config);
  * - falha simulada: adapter sempre falha ⇒ 2 retries ⇒ `falho` + notificação,
- *   e a fila segue processando o próximo job da sequência.
+ *   e a fila segue processando o próximo job da sequência;
+ * - revisão (subtarefa 3 da task 12-14): origem `falho` SEM comentário → rev+1
+ *   em fila com origem preservada e nenhuma instrução injetada (guard
+ *   confirmado inalterado) + regressão (d) de aprovação/recusa intactas.
  *
  * O `RenderExecutor` fake é determinístico: devolve PNGs sólidos na captura e
  * emula ffmpeg/ffprobe por conteúdo de argv (`-t` → duração do MP4, xfade
@@ -22,6 +25,7 @@
  */
 import { Readable } from "node:stream"
 import { describe, expect, it, vi } from "vitest"
+import type { ProjetoResumo, UsuarioAutenticado } from "@biblioteca-global/shared"
 
 import { MemoriaFilaRepositorio } from "../../../common/fila"
 import {
@@ -45,6 +49,7 @@ import {
 } from "../jobs-orquestrador.repositorio"
 import { NotificadorFalhaAdmin, type NotificacaoFalhaArgs } from "../notificador-falha"
 import { OrquestradorWorker, type OrquestradorWorkerOpcoes } from "../orquestrador-worker"
+import { GeracaoController } from "../geracao.controller"
 import { GeracaoService } from "../geracao.service"
 import {
   PipelineArte,
@@ -1163,5 +1168,204 @@ describe("Falha simulada — adapter sempre falha ⇒ 2 retries ⇒ falho + noti
 
     // custo estimado existiu mesmo para o job que falhou (100% dos jobs).
     expect(j1.custoEstimadoCentavos).toBeGreaterThan(0)
+  })
+})
+
+// ============================================================================
+// Subtarefa 3 (task acionadores-ui-geracao-20261214) — "Regenerar" de peça
+// `falho` sem comentário + regressão (d) de aprovação/recusa.
+//
+// CONFIRMAÇÃO DO GUARD (evidência linha-a-linha, geracao.service.ts nesta
+// base — NENHUMA mudança de código foi necessária):
+//  - :255 `solicitarNovaRevisao` delega a :262 `solicitarNovaRevisaoInterna`;
+//  - :277 o ÚNICO bloqueio de origem é `if (["fila", "gerando"].includes(...))`
+//    — `falho` passa (e `pronta`/`em_revisao`/`aprovada` também, espelhando o
+//    `podeRecusar` da UI); não há guard contra peça falho;
+//  - :283 `const instrucao = args.comentario?.trim()` — comentário é OPCIONAL
+//    (ausente ⇒ `prompt` fica `undefined` ⇒ pipeline usa o prompt padrão do
+//    brief: "retry sem alteração"; presente ⇒ :284-290 injeta
+//    "Correção solicitada na recusa: …" no prompt do job);
+//  - :282 `rev = origem.rev + 1` e pipelines/arte.ts:515-524 `criarPeca` com
+//    `pecaOrigemId` — a rev nova DERIVA da origem, que nunca é sobrescrita.
+//
+// Recusa de `em_revisao` com comentário já é coberta acima (UC-02 e2e, vídeo);
+// aprovação em_revisao→aprovada no HTTP (POST /fluxo/peca/transicao, auditoria,
+// rollback, RBAC) está em fluxo/__tests__/fluxo-transicao.spec.ts:353+ — os
+// specs abaixo fecham a costura pela FACHADA/CONTROLLER sem regressão.
+// ============================================================================
+
+const PROJ = { id: PROJETO } as ProjetoResumo
+const USUARIO: UsuarioAutenticado = {
+  id: 7,
+  nome: "Alexandre Torqueti",
+  username: "alexandre",
+  email: "alexandre@exemplo.com",
+  telefone: null,
+  cpf: null,
+}
+
+describe("Revisão de origem `falho` sem comentário — Regenerar (UC-01 alternativa)", () => {
+  it("POST /geracao/revisao {briefId, pecaOrigemId} sem comentario → rev+1 `fila` com job `fila`; origem `falho` intacta; zero instrução injetada", async () => {
+    const c = cenarioGeracao({
+      briefs: [briefBase({ id: 70, formato: "arte", tema: "tema falha-total simulada regenerar" })],
+      falhaImagemQuando: (prompt) => prompt.includes("falha-total"),
+    })
+    await semear(c, { imagens: 1 })
+
+    await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 70 })
+    await ateAcabar(c, 40)
+
+    const rev1 = await pecaUnica(c, 70)
+    expect(rev1.status).toBe("falho")
+    expect(rev1.artefinalUrl).toBeNull()
+    const snapshotRev1 = JSON.parse(JSON.stringify(rev1))
+
+    // Contrato exato do botão "Regenerar" da UI (subtarefa 1): controller real,
+    // body SEM `comentario` — "retry sem alteração".
+    const controller = new GeracaoController(c.service)
+    const r = await controller.revisao(PROJ, USUARIO, { briefId: 70, pecaOrigemId: rev1.id })
+
+    expect(r.rev).toBe(2)
+    expect(r.pecaId).not.toBe(rev1.id)
+    const job2 = (await c.fila.obterJob(r.jobIds[0]!))!
+    expect(job2.tipo).toBe("imagem")
+    expect(job2.rev).toBe(2)
+    expect(job2.status).toBe("fila")
+    // Retry sem alteração: o prompt do job é o padrão do brief, SEM a frase de
+    // injeção de recusa (que só existe quando há comentário).
+    expect(detalheJob(c, job2.id).prompt ?? "").not.toContain("Correção solicitada na recusa")
+
+    const rev2 = (await c.arte.obterPeca(r.pecaId))!
+    expect(rev2.rev).toBe(2)
+    expect(rev2.status).toBe("fila")
+    expect(rev2.pecaOrigemId).toBe(rev1.id)
+
+    // Origem imutável: mesma linha, mesmos valores (rev antiga nunca é
+    // sobrescrita — máquina §10: `falho` só sai por fila/cancelado).
+    const rev1Depois = (await c.arte.obterPeca(rev1.id))!
+    expect(JSON.parse(JSON.stringify(rev1Depois))).toEqual(snapshotRev1)
+    const pecas = await c.arte.listarPecasPorBrief(70)
+    expect(pecas.map((p) => p.rev).sort((a, b) => a - b)).toEqual([1, 2])
+  })
+})
+
+describe("Guard inalterado — origens `fila`/`gerando` seguem bloqueadas (zero writes)", () => {
+  it("revisar peça em execução é recusado com os mesmos motivos; origem de outro brief idem", async () => {
+    const c = cenarioGeracao({
+      briefs: [
+        briefBase({ id: 71, formato: "arte" }),
+        briefBase({ id: 72, formato: "arte", titulo: "brief vizinho sem geração" }),
+      ],
+    })
+    await semear(c, { imagens: 1 })
+
+    const r = await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 71 })
+    const peca = await pecaUnica(c, 71)
+    expect(peca.status).toBe("fila")
+    expect(r.pecaId).toBe(peca.id)
+    const jobsAntes = c.fila.listar().length
+    const pecasAntes = c.arte.pecas.size
+
+    await expect(
+      c.service.solicitarNovaRevisao({
+        projetoId: PROJETO,
+        briefId: 71,
+        pecaOrigemId: peca.id,
+        comentario: "não deveria passar",
+      }),
+    ).rejects.toThrow(/está "fila"/)
+
+    expect(await c.arte.transicionarPeca(peca.id, { de: ["fila"], para: "gerando" })).toBe(true)
+    await expect(
+      c.service.solicitarNovaRevisao({ projetoId: PROJETO, briefId: 71, pecaOrigemId: peca.id }),
+    ).rejects.toThrow(/está "gerando"/)
+
+    // Peça de outro brief — mesmo guard pré-existente da tarefa.
+    await expect(
+      c.service.solicitarNovaRevisao({ projetoId: PROJETO, briefId: 72, pecaOrigemId: peca.id }),
+    ).rejects.toThrow(/não pertence ao brief/)
+
+    // Zero writes: nenhuma rev extra criada, nenhum job a mais na fila.
+    expect(c.arte.pecas.size).toBe(pecasAntes)
+    expect(c.fila.listar()).toHaveLength(jobsAntes)
+  })
+})
+
+describe("Regressão (d) — aprovação e recusa com comentário intactas", () => {
+  it("pronta→em_revisao→aprovada (máquina §10) e recusa de `aprovada` com comentario → rev+1 com instrução injetada; rev1 imutável", async () => {
+    const c = cenarioGeracao({ briefs: [briefBase({ id: 73, formato: "arte" })] })
+    await semear(c, { imagens: 1 })
+
+    await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 73 })
+    await ateAcabar(c)
+
+    const rev1 = await pecaUnica(c, 73)
+    expect(rev1.status).toBe("pronta")
+    const urlRev1 = rev1.artefinalUrl!
+    expect(c.storage.objetos.has(urlRev1)).toBe(true)
+
+    // Caminho do "Aprovar": em_revisao→aprovada continua válido na máquina e
+    // persiste (a camada HTTP/auditoria é provada em fluxo-transicao.spec.ts).
+    expect(await c.arte.transicionarPeca(rev1.id, { de: ["pronta"], para: "em_revisao" })).toBe(true)
+    expect(await c.arte.transicionarPeca(rev1.id, { de: ["em_revisao"], para: "aprovada" })).toBe(true)
+    expect((await c.arte.obterPeca(rev1.id))!.status).toBe("aprovada")
+
+    // "Recusar" em peça aprovada (guard podeRecusar da UI inclui aprovada):
+    // comentário presente → injeta instrução de correção no job da rev+1.
+    const controller = new GeracaoController(c.service)
+    const r = await controller.revisao(PROJ, USUARIO, {
+      briefId: 73,
+      pecaOrigemId: rev1.id,
+      comentario: "CTA mais visível na arte",
+    })
+    expect(r.rev).toBe(2)
+    const job2 = (await c.fila.obterJob(r.jobIds[0]!))!
+    expect(detalheJob(c, job2.id).prompt ?? "").toContain(
+      "Correção solicitada na recusa: CTA mais visível na arte",
+    )
+
+    await ateAcabar(c, 120)
+    const rev2 = (await c.arte.obterPeca(r.pecaId))!
+    expect(rev2.status).toBe("pronta")
+    expect(rev2.artefinalUrl).toBeTruthy()
+    // Conteúdo idêntico no stub ⇒ a biblioteca de assets deduplica por hash e a
+    // rev2 pode apontar para o MESMO asset (design, não sobrescrita). A
+    // imutabilidade real é provada pelas linhas de peça distintas abaixo e pelo
+    // storage, que LANÇARIA "storage imutável" se a rev2 tentasse reescrever.
+
+    // rev1 intacta: continua aprovada, com os mesmos artefatos e storage imutável.
+    const rev1Depois = (await c.arte.obterPeca(rev1.id))!
+    expect(rev1Depois.id).toBe(rev1.id)
+    expect(rev1Depois.rev).toBe(1)
+    expect(rev1Depois.status).toBe("aprovada")
+    expect(rev1Depois.artefinalUrl).toBe(urlRev1)
+    expect(rev1Depois.id).not.toBe(rev2.id)
+    expect(c.storage.objetos.has(urlRev1)).toBe(true)
+  })
+
+  it("recusa direta de `pronta` com comentario (sem transição prévia) cria rev+1 com instrução e origem preservada", async () => {
+    const c = cenarioGeracao({ briefs: [briefBase({ id: 74, formato: "arte" })] })
+    await semear(c, { imagens: 1 })
+
+    await c.service.solicitarGeracao({ projetoId: PROJETO, briefId: 74 })
+    await ateAcabar(c)
+
+    const rev1 = await pecaUnica(c, 74)
+    expect(rev1.status).toBe("pronta")
+
+    const controller = new GeracaoController(c.service)
+    const r = await controller.revisao(PROJ, USUARIO, {
+      briefId: 74,
+      pecaOrigemId: rev1.id,
+      comentario: "aumentar contraste do título",
+    })
+    expect(r.rev).toBe(2)
+    const job2 = (await c.fila.obterJob(r.jobIds[0]!))!
+    expect(job2.status).toBe("fila")
+    expect(detalheJob(c, job2.id).prompt ?? "").toContain("aumentar contraste do título")
+
+    const rev1Depois = (await c.arte.obterPeca(rev1.id))!
+    expect(rev1Depois.status).toBe("pronta")
+    expect(rev1Depois.artefinalUrl).toBe(rev1.artefinalUrl)
   })
 })

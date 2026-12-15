@@ -72,6 +72,15 @@
  * (default OFF), descobre projetos ativos com job `fila` no banco do projeto
  * e costura `paraProjeto → registrarPipelines → start`. O shutdown segue
  * sendo do `OrquestradorWorkerService.onModuleDestroy` (nenhum Map próprio).
+ *
+ * Sweeper de órfãos (task 12-14, subtarefa 2): `OrquestradorSweeperService`
+ * (`sweeper-orfaos.service.ts`) — mesmo gate `ORQUESTRADOR_WORKER_ENABLED`,
+ * timer de módulo (default 30s, `ORQUESTRADOR_SWEEP_INTERVAL_MS`) que varre
+ * projetos ativos e trata jobs `gerando` com lease vencido
+ * (`ORQUESTRADOR_ORFAO_TIMEOUT_MS`, default 60s = lease do common/fila):
+ * attempt ≤ max volta para `fila` + liga-worker; attempt > max vira `falho`
+ * com peça sincronizada e notificação ao Admin. Best-effort por projeto —
+ * nunca trava a fila nem o processo.
  */
 import { Module } from "@nestjs/common"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.factory"
@@ -141,6 +150,7 @@ import {
 } from "./notificador-falha"
 import { OrquestradorWorkerService } from "./orquestrador-worker"
 import { OrquestradorArranqueService } from "./arranque.service"
+import { OrquestradorSweeperService } from "./sweeper-orfaos.service"
 import { GeracaoService } from "./geracao.service"
 import { GeracaoController } from "./geracao.controller"
 
@@ -356,6 +366,7 @@ export const ORQUESTRADOR_ARTE_GANCHOS = Symbol("ORQUESTRADOR_ARTE_GANCHOS")
     EnfileiradorService,
     OrquestradorWorkerService,
     OrquestradorArranqueService,
+    OrquestradorSweeperService,
   ],
   exports: [
     ProvedorRegistry,

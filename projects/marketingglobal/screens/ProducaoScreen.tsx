@@ -26,9 +26,13 @@
  *   criadoEm defaultNow do schema) e as ações da máquina: "Aprovar" →
  *   `POST /fluxo/peca/transicao` (em_revisao→aprovada, auditado) e "Recusar"
  *   → modal com comentário obrigatório → `POST /geracao/revisao` (rev+1 com
- *   instrução injetada — a recusa não é reimplementada aqui). Botões só
- *   aparecem quando a aresta vale no espelho client da matriz §10; o
- *   servidor é a barreira dura e revalida tudo.
+ *   instrução injetada — a recusa não é reimplementada aqui) e "Regenerar"
+ *   para peça `falho` → modal com comentário **opcional** (vazio = retry sem
+ *   alteração) → o mesmo `POST /geracao/revisao`. Peça `gerando`-órfã NÃO
+ *   ganha Regenerar: o guard do back (`solicitarNovaRevisao`) bloqueia
+ *   `fila|gerando` — o sweeper de locks órfãos primeiro a move para `falho`.
+ *   Botões só aparecem quando a aresta vale no espelho client da matriz §10;
+ *   o servidor é a barreira dura e revalida tudo.
  * - Dados: listas via CRUD genérico do escopo `marketingglobal` (pecas,
  *   briefs, jobs, agentes_config — leitura liberada; escrita de pecas/jobs é
  *   vetada no back por design). Sem polling: botão "Atualizar" (refresh
@@ -622,6 +626,11 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
   const [erroDetalhe, setErroDetalhe] = useState<string | null>(null)
   const [recusaModal, setRecusaModal] = useState<{ pecaId: number; texto: string } | null>(null)
   const [enviandoRecusa, setEnviandoRecusa] = useState(false)
+  // Regenerar (peça `falho`): mesmo endpoint da recusa, comentário OPCIONAL.
+  const [regenerarModal, setRegenerarModal] = useState<{ pecaId: number; texto: string } | null>(
+    null,
+  )
+  const [enviandoRegenerar, setEnviandoRegenerar] = useState(false)
 
   // ---- Carga (CRUD genérico, leitura liberada do escopo) -------------------
 
@@ -833,6 +842,7 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
       setDetalheComentarios([])
       setNovoComentario("")
       setRecusaModal(null)
+      setRegenerarModal(null)
       setErroDetalhe(null)
       try {
         const consolidado = await bundle.http.request<StatusConsolidado>(
@@ -969,6 +979,63 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
     }
   }, [bundle, recusaModal, enviandoRecusa, pecas, carregar, carregarComentarios])
 
+  /**
+   * Regenerar (UC-01, alternativa de falha): peça `falho` → rev+1 via o mesmo
+   * `POST /geracao/revisao` da recusa, com comentário **opcional** — vazio é
+   * "retry sem alteração" (o back trata comentario ausente como null e não
+   * injeta instrução). NÃO reusa a validação obrigatória de `enviarRecusa`:
+   * recusa é decisão editorial, regenerar é retomada de esteira. Sucesso →
+   * recarrega o board (rev+1 entra na linhagem; a origem `falho` permanece
+   * intacta — nunca sobrescrita) e abre o detalhe da nova rev (mesmo padrão
+   * de `enviarRecusa:944`). Peça `gerando`-órfã não passa por aqui: o guard
+   * do back bloqueia `fila|gerando`; o sweeper a move para `falho` antes.
+   */
+  const enviarRegenerar = useCallback(async () => {
+    if (!bundle || regenerarModal == null || enviandoRegenerar) return
+    const peca = pecas.find((p) => p.id === regenerarModal.pecaId)
+    if (!peca) return
+    const comentario = regenerarModal.texto.trim()
+    setErroDetalhe(null)
+    setEnviandoRegenerar(true)
+    try {
+      const body: { briefId: number; pecaOrigemId: number; comentario?: string } = {
+        briefId: peca.briefId,
+        pecaOrigemId: peca.id,
+      }
+      if (comentario.length > 0) body.comentario = comentario
+      const resultado = await bundle.http.request<ResultadoRevisao>(
+        "POST",
+        "/geracao/revisao",
+        { body, auth: "access" },
+      )
+      setRegenerarModal(null)
+      void carregar()
+      if (resultado?.pecaId != null && resultado.pecaId !== peca.id) {
+        setDetalheId(resultado.pecaId)
+        setDetalheCarregando(true)
+        setDetalheConsolidado(null)
+        setDetalheComentarios([])
+        try {
+          const consolidado = await bundle.http.request<StatusConsolidado>(
+            "GET",
+            "/geracao/status",
+            { query: { briefId: peca.briefId }, auth: "access" },
+          )
+          setDetalheConsolidado(consolidado)
+        } catch {
+          setDetalheConsolidado(null)
+        } finally {
+          setDetalheCarregando(false)
+        }
+        void carregarComentarios(resultado.pecaId)
+      }
+    } catch (erro) {
+      setErroDetalhe(textoDoErro(erro))
+    } finally {
+      setEnviandoRegenerar(false)
+    }
+  }, [bundle, regenerarModal, enviandoRegenerar, pecas, carregar, carregarComentarios])
+
   // ---- Render --------------------------------------------------------------
 
   const colunasPrincipais = (
@@ -1028,6 +1095,11 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
     (detalhePeca.status === "pronta" ||
       detalhePeca.status === "em_revisao" ||
       detalhePeca.status === "aprovada")
+  // Espelho do guard do back (`solicitarNovaRevisao`): só `falho` regenera —
+  // a máquina §10 permite falho→fila (TRANSICOES_PECA:129). `gerando`-órfã
+  // NÃO ganha Regenerar direto: o back bloqueia `fila|gerando` e o sweeper de
+  // locks órfãos primeiro a converte em `falho`.
+  const podeRegenerar = detalhePeca != null && detalhePeca.status === "falho"
 
   return (
     <Box data-testid="producao-screen" sx={{ width: "100%", minWidth: 0 }}>
@@ -1435,8 +1507,10 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
               </Box>
 
               {/* Ações da máquina (§10): só aparecem quando a aresta vale no
-                  espelho client; o servidor revalida e audita. */}
-              {(podeAprovar || podeRecusar) && (
+                  espelho client; o servidor revalida e audita. Regenerar é o
+                  acionador UC-01 de peça `falho` (mesmo /geracao/revisao, sem
+                  comentário obrigatório). */}
+              {(podeAprovar || podeRecusar || podeRegenerar) && (
                 <>
                   <Divider sx={{ mb: 1 }} />
                   <Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }} data-testid="detalhe-acoes">
@@ -1467,7 +1541,24 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
                         Recusar
                       </Button>
                     )}
-                    {!podeAprovar && !podeRecusar ? null : (
+                    {podeRegenerar && (
+                      <Button
+                        size="small"
+                        variant="outlined"
+                        color="error"
+                        data-testid="botao-regenerar"
+                        disabled={transicionandoId === detalhePeca.id || enviandoRegenerar}
+                        onClick={() => {
+                          setErroDetalhe(null)
+                          setRecusaModal(null)
+                          setRegenerarModal({ pecaId: detalhePeca.id, texto: "" })
+                        }}
+                        sx={{ minHeight: 44, minWidth: 44 }}
+                      >
+                        Regenerar
+                      </Button>
+                    )}
+                    {!podeAprovar && !podeRecusar && !podeRegenerar ? null : (
                       <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>
                         transições auditadas pelo servidor
                       </Typography>
@@ -1523,6 +1614,60 @@ const ProducaoScreen: CustomScreenComponent = function ProducaoScreen(): ReactNo
               onClick={() => void enviarRecusa()}
             >
               Recusar e gerar rev+1
+            </Button>
+          </DialogActions>
+        </Dialog>
+      ) : null}
+
+      {/* Modal de regeneração (peça `falho`): comentário OPCIONAL — vazio é
+          "retry sem alteração"; preenchido vira instrução de correção na
+          rev+1. Mesmo `POST /geracao/revisao` da recusa, sem a validação
+          obrigatória de comentário (a rev origem `falho` permanece intacta). */}
+      {regenerarModal ? (
+        <Dialog open onClose={() => setRegenerarModal(null)} maxWidth="xs" fullWidth>
+          <DialogTitle data-testid="regenerar-modal-titulo">
+            Regenerar peça {String(regenerarModal.pecaId)}
+          </DialogTitle>
+          <DialogContent>
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+              Nova tentativa via <code>POST /geracao/revisao</code> (rev+1 na linhagem; a rev
+              falha permanece no histórico). Deixe o comentário vazio para retry sem alteração,
+              ou escreva uma instrução de correção para a próxima revisão.
+            </Typography>
+            <TextField
+              fullWidth
+              size="small"
+              multiline
+              minRows={3}
+              autoFocus
+              placeholder="Instrução de correção (opcional — vazio = retry sem alteração)"
+              value={regenerarModal.texto}
+              onChange={(evento) =>
+                setRegenerarModal((atual) =>
+                  atual ? { ...atual, texto: evento.target.value } : atual,
+                )
+              }
+            />
+          </DialogContent>
+          <DialogActions>
+            <Button
+              size="small"
+              onClick={() => setRegenerarModal(null)}
+              data-testid="botao-cancelar-regenerar"
+              sx={{ minHeight: 44, minWidth: 44 }}
+            >
+              Cancelar
+            </Button>
+            <Button
+              size="small"
+              variant="contained"
+              color="error"
+              data-testid="botao-confirmar-regenerar"
+              disabled={enviandoRegenerar}
+              onClick={() => void enviarRegenerar()}
+              sx={{ minHeight: 44, minWidth: 44 }}
+            >
+              Gerar rev+1
             </Button>
           </DialogActions>
         </Dialog>
