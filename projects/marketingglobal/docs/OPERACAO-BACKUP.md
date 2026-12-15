@@ -69,6 +69,31 @@ docker compose up -d backup
   semanas ISO mais recentes.
 - **Garantia:** o expurgo NUNCA remove o backup mais recente do destino.
 
+## Guard anti-dump-vazio (herança 15/12 — bug do healthcheck cego)
+
+Os dumps do standalone podiam sair com ~20 B (header gzip vazio) porque o
+healthcheck do serviço era **cego**: `test -n "$(ls -A destino)"` aprovava
+qualquer arquivo, vazio ou não. Correções (versão de 2026-12-15):
+
+1. **`backup-marketingglobal.sh`** valida o dump antes de publicar: bytes
+   >= `BACKUP_MIN_DUMP_BYTES` (default 512), conteúdo descomprimido não-vazio
+   e presença de `CREATE TABLE|INSERT INTO`. Dump inválido ⇒ FAIL explícito
+   no log, `exit 1` e marcação `dumpFalho: true` no `metadados.json`; o RUN_DIR
+   incompleto é removido (backup vazio nunca é publicado como válido).
+2. **`backup-healthcheck.sh`** (script versionado, bind-mount no compose):
+   reprova se o backup mais recente tem dump ausente/vazio/corrompido
+   (`gzip -t`), `dumpFalho: true`, dump velho
+   (`BACKUP_MAX_DUMP_AGE_SECONDS`, default 7200000 = 3 dias), ou se não há
+   `restore-latest.txt` com `RESTORE_OK` recente
+   (`RESTORE_MAX_REPORT_AGE_SECONDS`, default 172800 = 2 dias) ou mais velho
+   que o dump. Aprova imprimindo `BACKUP_HEALTHCHECK_OK`.
+3. O `healthcheck` do serviço `backup` no `docker-compose.yml` raiz passou a
+   executar o script acima — não basta existir arquivo no destino.
+
+Demonstração cego-vs-novo + cenário negativo de dump vazio: cenário 4 de
+`test-backup-smoke.sh` (marcadores `HEALTHCHECK_CEGO_APROVA_E_NOVO_REPROVA_OK`,
+`HEALTHCHECK_APROVA_COM_RESTORE_OK_OK`, `HEALTHCHECK_SEM_RELATORIO_REPROVA_OK`).
+
 ## Teste de restore automatizado (subtarefa 3 — encadeado no ciclo diário)
 
 `projects/marketingglobal/scripts/restore-marketingglobal.sh` restaura o

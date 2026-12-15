@@ -11,10 +11,23 @@ SHIM="$WORK/shim"
 mkdir -p "$SHIM"
 
 # --- fake mysql: responde às consultas de metadados -------------------------
+# Também aceita o stream de DDL/DML do restore (cenário 4c): consome o stdin
+# por completo (mysql real lê tudo — shim que lê só parte provoca SIGPIPE no
+# sed do pipeline do restore) e sai 0.
 cat > "$SHIM/mysql" <<'EOF'
 #!/usr/bin/env bash
 sql=""
 for a in "$@"; do case "$a" in --*) ;; *) sql="$sql $a";; esac; done
+# DDL/DML executado no restore: aceita silenciosamente (consome stdin).
+case "$sql" in
+  *"DROP DATABASE"*|*"CREATE DATABASE"*) exit 0 ;;
+esac
+if [ "$#" -eq 6 ]; then
+  # Restore em scratch: stream de DDL/DML via stdin (mysql real lê tudo) —
+  # consome por completo para não provocar SIGPIPE no sed do pipeline.
+  cat >/dev/null 2>&1 || true
+  exit 0
+fi
 if echo "$sql" | grep -q "information_schema.tables"; then
   if echo "$sql" | grep -q "SUM(data_length"; then echo 12345; else
     printf 'campanhas\nbriefs\npecas\njobs\nassets\npublicacoes\n'
@@ -31,7 +44,7 @@ cat > "$SHIM/mysqldump" <<'EOF'
 {
   echo "-- MySQL dump fake (teste)"
   echo "CREATE TABLE campanhas (id INT);"
-  for i in $(seq 1 40); do echo "INSERT INTO campanhas VALUES ($i, 'campanha de teste número $i');"; done
+  for i in $(seq 1 100); do echo "INSERT INTO campanhas VALUES ($i, 'campanha de teste número $i com texto maior para dump plausível $RANDOM$RANDOM');"; done
   echo "-- fim"
 } 
 exit 0
@@ -127,4 +140,94 @@ RECENTE=$(ls -1d "$BACKUP_DIR"/marketingglobal-* | sort | tail -1)
 echo "Mais recente preservado: $(basename "$RECENTE")"
 # retenção diária estrita: com 10 dias distintos e RET_DIARIO=7, restam 7
 if [ "$N" -le 7 ]; then echo "RETENCAO_DIARIA_OK (restam $N <= 7)"; else echo "ATENÇÃO: $N > 7"; fi
+
+echo "== cenário 3: guard anti-dump-vazio (mysqldump devolve só header vazio) =="
+# Herança 14/12: dump de 20B (gzip de header vazio) NÃO pode virar backup.
+# Shim de mysqldump que emite apenas comentário — gzip produz ~40B de header
+# vazio, abaixo do limiar e sem CREATE TABLE/INSERT no conteúdo.
+ANTES_VAZIO="$(ls -1d "$BACKUP_DIR"/marketingglobal-* 2>/dev/null | sort | tail -1)"
+cat > "$SHIM/mysqldump" <<'EOF'
+#!/usr/bin/env bash
+echo "-- MySQL dump fake (header vazio, teste negativo)"
+exit 0
+EOF
+chmod +x "$SHIM/mysqldump"
+set +e
+VZ_OUT="$("$SCRIPT" 2>&1)"
+VZ_RC=$?
+set -e
+if [ $VZ_RC -eq 0 ]; then echo "FALHOU: dump vazio deveria falhar (exit != 0)"; echo "$VZ_OUT" | tail -5; exit 1; fi
+echo "$VZ_OUT" | grep -q "dump vazio" || { echo "FALHOU: log sem FAIL explícito 'dump vazio'"; exit 1; }
+# RUN_DIR incompleto (sem metadados.json) é removido — destino não publica
+# backup inválido: o mais recente continua sendo o do cenário 2.
+NOVA="$(ls -1d "$BACKUP_DIR"/marketingglobal-* 2>/dev/null | sort | tail -1)"
+if [ "$(basename "$NOVA")" = "$(basename "$ANTES_VAZIO")" ]; then
+  echo "RUN_DIR_REMOVIDO_OK"
+else
+  echo "FALHOU: RUN_DIR incompleto sobreviveu: $(basename "$NOVA")"; exit 1
+fi
+# Restaurar shim bom para os cenários seguintes
+cat > "$SHIM/mysqldump" <<'EOF'
+#!/usr/bin/env bash
+{
+  echo "-- MySQL dump fake (teste)"
+  echo "CREATE TABLE campanhas (id INT);"
+  for i in $(seq 1 100); do echo "INSERT INTO campanhas VALUES ($i, 'campanha de teste número $i com texto maior para dump plausível $RANDOM$RANDOM');"; done
+  echo "-- fim"
+}
+exit 0
+EOF
+chmod +x "$SHIM/mysqldump"
+echo "DUMP_VAZIO_DETECTADO_OK"
+
+echo "== cenário 4: healthcheck cego vs healthcheck por conteúdo =="
+HEALTH="$HERE/backup-healthcheck.sh"
+# 4a) destino sem nenhum backup → healthcheck novo reprova (o cego também,
+#     mas o ponto é: o novo exige conteúdo, não só presença).
+HB="$WORK/healthcheck-vazio"; mkdir -p "$HB"
+if BACKUP_DIR="$HB" "$HEALTH" >/dev/null 2>&1; then
+  echo "FALHOU: healthcheck aprovou destino sem backup"; exit 1
+fi
+# 4b) dump de 20B (herança 14/12) presente + metadados → healthcheck NOVO
+#     reprova (dump < limiar), enquanto o teste cego do compose antigo
+#     (ls -A não vazio) APROVARIA. Demonstra a diferença.
+HB2="$WORK/healthcheck-20b"; mkdir -p "$HB2"
+D20="$HB2/marketingglobal-20261214-000000"
+mkdir -p "$D20"
+printf 'x%.0s' {1..20} > "$D20/db-projeto_teste-20261214-000000.sql.gz"
+printf '{\n  "dumpArquivo": "db-projeto_teste-20261214-000000.sql.gz",\n  "dumpBytes": 20\n}\n' > "$D20/metadados.json"
+mkdir -p "$HB2/logs"
+printf 'marker:          RESTORE_OK\n' > "$HB2/logs/restore-latest.txt"
+# antigo (cego):
+if test -n "$(ls -A "$HB2" 2>/dev/null | head -1)"; then CEGO_APROVA=1; else CEGO_APROVA=0; fi
+[ "$CEGO_APROVA" = "1" ] || { echo "FALHOU: healthcheck cego deveria aprovar (presença de arquivo)"; exit 1; }
+# novo (conteúdo): reprova com motivo de dump vazio
+HC_OUT="$(BACKUP_DIR="$HB2" "$HEALTH" 2>&1 || true)"
+if echo "$HC_OUT" | grep -q "BACKUP_HEALTHCHECK_OK"; then
+  echo "FALHOU: healthcheck por conteúdo aprovou dump de 20B"; exit 1
+fi
+echo "$HC_OUT" | grep -q "dump vazio" || { echo "FALHOU: motivo esperado 'dump vazio', veio: $HC_OUT"; exit 1; }
+echo "HEALTHCHECK_CEGO_APROVA_E_NOVO_REPROVA_OK"
+
+# 4c) backup válido completo + restore-latest RESTORE_OK → healthcheck aprova.
+HB3="$WORK/healthcheck-ok"; mkdir -p "$HB3"
+BACKUP_DIR="$HB3" RESTORE_LOG_DIR="$HB3/logs" "$SCRIPT" >/dev/null
+RUN3="$(ls -1d "$HB3"/marketingglobal-* | head -1)"
+RESTORE_LOG_DIR="$HB3/logs" RESTORE_REPORT_FILE="$HB3/logs/restore-latest.txt" \
+  BACKUP_DB_NAME=projeto_teste BACKUP_DB_PASSWORD=*** \
+  BACKUP_STORAGE_DRIVER=local BACKUP_ASSETS_DIR="$WORK/storage-obj" \
+  PATH="$SHIM:$PATH" "$HERE/restore-marketingglobal.sh" --backup-dir "$RUN3" >/dev/null
+if BACKUP_DIR="$HB3" RESTORE_LOG_DIR="$HB3/logs" "$HEALTH" >/dev/null 2>&1; then
+  echo "HEALTHCHECK_APROVA_COM_RESTORE_OK_OK"
+else
+  echo "FALHOU: healthcheck deveria aprovar ciclo completo com RESTORE_OK"
+  BACKUP_DIR="$HB3" RESTORE_LOG_DIR="$HB3/logs" "$HEALTH" 2>&1 | tail -3
+  exit 1
+fi
+# 4d) sem restore-latest.txt (ciclo backup→restore não concluiu) → reprova.
+if BACKUP_DIR="$HB3" RESTORE_LOG_DIR="$HB3/logs-inexistente" "$HEALTH" >/dev/null 2>&1; then
+  echo "FALHOU: healthcheck deveria reprovar sem restore-latest.txt"; exit 1
+fi
+echo "HEALTHCHECK_SEM_RELATORIO_REPROVA_OK"
+
 echo "TUDO_OK"
