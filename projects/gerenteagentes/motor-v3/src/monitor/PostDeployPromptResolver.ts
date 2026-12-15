@@ -1,4 +1,5 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
+import { postDeployProtocolGuard } from '../shared/completionKindBriefing.js'
 
 export const POSTDEPLOY_VERIFICATION_PROMPT_KEY = 'monitor.verificacao_pos_deploy'
 
@@ -75,13 +76,23 @@ export class PostDeployPromptResolver {
     if (!row?.texto) {
       throw new Error(`prompt_configuration_missing: prompt ativo não encontrado: ${POSTDEPLOY_VERIFICATION_PROMPT_KEY}`)
     }
-    const text = render(String(row.texto), {
+    const rendered = render(String(row.texto), {
       '**BATCHID**': markers.batchId,
       '**TAREFAS**': this.renderTasks(markers.tasks),
       '**COMMITS**': this.renderCommits(markers.commits),
       '**TESTRUNS**': this.renderTestRuns(markers.testRuns),
       '**DIAGNOSTICOS**': this.renderDiagnostics(markers.deployDiagnostics),
     })
+    // Invariante da família 7510a9b9 (incidente batch 1929, 2026-12-15): o
+    // template gerenciado substitui qualquer header hardcoded, mas o contrato
+    // de conclusão ("::DONE::" na última linha) é invariante dele — o gate
+    // (parseReply em src/primitives/session.ts) cobra o marcador para qualquer
+    // sessionKind. O guard é conservador: só acrescenta o ensino quando o
+    // template não o traz. Aplicado APÓS o render e ANTES da auditoria para
+    // que prompts_execucoes.prompt_final reflita exatamente o texto enviado
+    // (ensino garantido mesmo com template DB atrasado — migration 0137).
+    const guard = postDeployProtocolGuard(rendered)
+    const text = guard.length ? `${rendered}\n\n### Protocolo de conclusão\n${guard.join('\n')}` : rendered
     const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT INTO prompts_execucoes
          (prompt_id, versao_id, contrato_versao_id, chave, tarefa_id, fallback_usado, created_at)
