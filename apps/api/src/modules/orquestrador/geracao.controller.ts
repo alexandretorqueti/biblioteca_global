@@ -4,6 +4,11 @@
  * rev+1) e `GET /geracao/status?briefId=` (status consolidado jobs+peça+custo
  * para o kanban da t5 consumir depois). Sem UI aqui; admin-only.
  *
+ * F-UI-2: `GET /geracao/pecas/:id/artefato` — stream dos bytes do artefato da
+ * peça para o preview do drawer do kanban (chave de `artefinal_url`,
+ * `?tipo=thumbnail` opcional). Somente leitura, Cache-Control private, sem
+ * presigned URL — ver `orquestrador.module.ts`.
+ *
  * Subtarefa 5 (guard-rails UC-09): `confirmarEstouro` no body de solicitar/
  * revisao (modal de estouro sem tela de config), bloqueios de guard-rail
  * transportados no corpo de erro padronizado (`details.codigo` + valores da
@@ -17,11 +22,16 @@ import {
   Controller,
   Get,
   HttpException,
+  Param,
   Post,
   Query,
+  Res,
   UnprocessableEntityException,
   UseGuards,
 } from "@nestjs/common"
+import type { Request, Response } from "express"
+import { pipeline as pipelineStream } from "node:stream/promises"
+import { ChaveInvalidaError } from "@biblioteca-global/storage"
 import type { ProjetoResumo, UsuarioAutenticado } from "@biblioteca-global/shared"
 
 import { CurrentProject, CurrentUser } from "../../common/decorators/current.decorator"
@@ -229,5 +239,56 @@ export class GeracaoController {
   @Get("orcamento")
   async orcamento(@CurrentProject() projeto: ProjetoResumo) {
     return this.service.situacaoOrcamentoAtual(projeto.id)
+  }
+
+  /**
+   * F-UI-2 — bytes do artefato da peça (preview do kanban/drawer). Somente
+   * leitura: nunca emite presigned URL nem torna o bucket público; o bucket
+   * continua acessível só por esta rota autenticada (mesmos guards da
+   * fachada). `?tipo=thumbnail` serve `thumbnail_url`; sem ele, a arte final
+   * (com fallback para thumbnail quando não há arte final).
+   */
+  @Get("pecas/:id/artefato")
+  async artefato(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param("id") idBruto: string,
+    @Query("tipo") tipoRaw: string | undefined,
+    @Res() response: Response,
+  ) {
+    const pecaId = inteiroPositivo(idBruto, "id")
+    const tipoBruto = textoOpcional(tipoRaw, "tipo")
+    if (tipoBruto !== undefined && tipoBruto !== "thumbnail") {
+      throw new BadRequestException("tipo deve ser 'thumbnail'")
+    }
+    const tipo: "thumbnail" | undefined = tipoBruto === "thumbnail" ? "thumbnail" : undefined
+
+    let artefato: Awaited<ReturnType<GeracaoService["artefatoPeca"]>>
+    try {
+      artefato = await this.service.artefatoPeca({ projetoId: projeto.id, pecaId, tipo })
+    } catch (erro) {
+      if (erro instanceof HttpException) throw erro
+      if (erro instanceof ChaveInvalidaError) throw new BadRequestException(erro.message)
+      throw erro
+    }
+
+    // Streaming O(chunk): bytes do driver (S3/minIO ou local) direto para a
+    // resposta. Cache-Control PRIVADO — o artefato é por sessão autenticada,
+    // nunca entra em cache compartilhado (proxy/CDN).
+    response.status(200)
+    response.setHeader("content-type", artefato.meta.contentType)
+    response.setHeader("content-length", String(artefato.meta.byteSize))
+    if (artefato.meta.etag) response.setHeader("etag", `"${artefato.meta.etag}"`)
+    response.setHeader("cache-control", "private, no-store")
+    try {
+      await pipelineStream(artefato.stream, response)
+    } catch {
+      // Cliente desistiu no meio do stream: destrói a fonte, sem resposta dupla.
+      artefato.stream.destroy()
+      if (!response.headersSent) {
+        response.status(500).json({ message: "falha ao servir artefato" })
+      } else {
+        response.destroy()
+      }
+    }
   }
 }

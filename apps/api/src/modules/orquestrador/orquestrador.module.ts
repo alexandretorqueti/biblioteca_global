@@ -66,6 +66,16 @@
  * `GET /geracao/status`); o módulo permanece ANTES do CrudModule no
  * app.module para não ser sombreado pelo padrão `:slug/:resource`.
  *
+ * F-UI-2 (assistir a arte da peça no painel): `GET /geracao/pecas/:id/artefato`
+ * — stream SOMENTE LEITURA dos bytes do artefato da peça (chave de
+ * `pecas.artefinal_url`, com `?tipo=thumbnail` para `thumbnail_url` ou
+ * fallback) via `StorageService` (s3/minIO ou local), com os MESMOS guards da
+ * fachada (ChaveApiKeyNegada+JWT+ProjectScope+Roles): Content-Type do objeto,
+ * Cache-Control `private` (nunca público/compartilhado), 404 para peça sem
+ * arte/chave ausente, 400 para chave inválida. Nunca emite presigned URL nem
+ * altera políticas do bucket; `pecas.artefinal_url`/`thumbnail_url` guardam a
+ * chave do objeto (ex.: `asset/1/arte.png`), nunca URL pública.
+ *
  * Arranque (ligar a esteira): `OrquestradorArranqueService`
  * (`arranque.service.ts`) é o consumidor que faltava — no
  * `onApplicationBootstrap`, com gate `ORQUESTRADOR_WORKER_ENABLED==='true'`
