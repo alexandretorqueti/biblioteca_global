@@ -55,6 +55,7 @@ import {
 
 import { CORE_DB } from "../../database/database.module"
 import type { FilaRepositorio, JobFila } from "../../common/fila"
+import { ehErroSchemaAusente } from "../../common/erros"
 import { executorDoDb } from "../cofre/cofre-repositorio"
 import { PROJECT_DB_FACTORY } from "../crud/project-db.factory"
 import { ENV_ORQUESTRADOR_WORKER_ENABLED, ligaWorkerHabilitada } from "./env-worker"
@@ -87,6 +88,17 @@ export const ORFAO_TIMEOUT_PADRAO_MS = 60_000
 /** Frequência da varredura (intervalo do timer do módulo). */
 export const SWEEP_INTERVALO_PADRAO_MS = 30_000
 const SWEEP_INTERVALO_MINIMO_MS = 1_000
+
+/**
+ * Cache negativo de schema ausente: projeto sem `jobs` (ER_NO_SUCH_TABLE
+ * 1146) ou sem database (ER_BAD_DB_ERROR 1049) não pode virar warn por
+ * tick (evidência viva 2026-12-15: ~8 projetos 8497/8498/8499/8509…
+ * spammando o log a cada 30s). Primeira ocorrência → debug único; dentro
+ * do TTL (`ORQUESTRADOR_SWEEP_SCHEMA_TTL_MS`, default 10 min) → silêncio;
+ * após o TTL → re-tenta (projeto recém-provisionado volta a ser varrido
+ * sem restart). Erros que NÃO são schema ausente seguem warn normal.
+ */
+export const SWEEP_SCHEMA_TTL_PADRAO_MS = 600_000
 
 /** Mesmo SQL do arranque (`arranque.service.ts`) — projetos ativos no CORE. */
 const SQL_PROJETOS_ATIVOS = `SELECT id FROM projetos WHERE ativo = TRUE ORDER BY id`
@@ -142,6 +154,8 @@ export class OrquestradorSweeperService
   private readonly logger = new Logger(OrquestradorSweeperService.name)
   private timer: ReturnType<typeof setInterval> | null = null
   private varredura: Promise<ResumoSweep> | null = null
+  /** projetoId → timestamp (Date.now) de expiração do cache negativo de schema. */
+  private readonly schemaAusenteAte = new Map<number, number>()
   /** Identidade do "dono" nas notificações — distingue sweep de worker vivo. */
   private readonly workerId = `sweeper-${process.pid}`
 
@@ -219,6 +233,11 @@ export class OrquestradorSweeperService
       return resumoVazio()
     }
 
+    const schemaTtl = lerMs(
+      origem,
+      "ORQUESTRADOR_SWEEP_SCHEMA_TTL_MS",
+      SWEEP_SCHEMA_TTL_PADRAO_MS,
+    )
     const resumo = resumoVazio()
     for (const projetoId of projetos) {
       resumo.projetosVarridos += 1
@@ -226,9 +245,28 @@ export class OrquestradorSweeperService
         const r = await this.varrerProjeto(projetoId, agora, timeout)
         resumo.reencaminhados += r.reencaminhados
         resumo.falhos += r.falhos
+        // Projeto voltou a responder: qualquer cache negativo residual é
+        // descartado (re-provisionamento é detectado no tick seguinte).
+        this.schemaAusenteAte.delete(projetoId)
       } catch (erro) {
         // Um projeto quebrado (DB fora, schema ausente) nunca trava a fila
         // dos demais nem o timer (AGENTS.md).
+        if (ehErroSchemaAusente(erro)) {
+          const agoraMs = Date.now()
+          const expiraEm = this.schemaAusenteAte.get(projetoId) ?? 0
+          if (expiraEm > agoraMs) {
+            // Dentro do TTL do cache negativo: silêncio (sem warn por tick).
+            continue
+          }
+          // Primeira ocorrência (ou TTL expirado → re-tentativa): debug
+          // único por projeto; o próximo tick dentro do TTL é silenciado.
+          this.schemaAusenteAte.set(projetoId, agoraMs + schemaTtl)
+          this.logger.debug(
+            `[orquestrador] sweeper projeto=${projetoId} sem schema — ` +
+              `silenciando por ${schemaTtl}ms: ${mensagemErro(erro)}`,
+          )
+          continue
+        }
         this.logger.warn(
           `[orquestrador] sweeper projeto=${projetoId} falhou: ${mensagemErro(erro)}`,
         )

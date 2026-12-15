@@ -16,9 +16,11 @@
  *
  * @vitest-environment node
  */
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { Logger } from "@nestjs/common"
 
 import { MemoriaFilaRepositorio } from "../../../common/fila"
+import { ehErroSchemaAusente } from "../../../common/erros"
 import { ENV_ORQUESTRADOR_WORKER_ENABLED } from "../env-worker"
 import {
   ProvedorRegistry,
@@ -43,8 +45,31 @@ import {
 import type { GeracaoService } from "../geracao.service"
 import {
   OrquestradorSweeperService,
+  SWEEP_SCHEMA_TTL_PADRAO_MS,
   lerPecaIdDaEntrada,
 } from "../sweeper-orfaos.service"
+
+/** Erro mysql2 idêntico ao evidenciado em produção (tabela `jobs` ausente). */
+function erroTabelaInexistente(projetoId: number): Error {
+  return Object.assign(
+    new Error(`Table 'projeto_${projetoId}.jobs' doesn't exist`),
+    { code: "ER_NO_SUCH_TABLE", errno: 1146 },
+  )
+}
+
+/**
+ * Fake timers controlando só o relógio (Date.now) — os promises/timers reais
+ * do vitest e do worker continuam funcionando (toFake sem 'timers').
+ */
+function fakeRelogio(inicioMs: number): void {
+  vi.useFakeTimers()
+  vi.setSystemTime(inicioMs)
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
 
 /** Relógio fixo do cenário (T0 = claim original; AGORA = 10 min depois). */
 const T0 = new Date("2026-12-14T12:00:00.000Z")
@@ -57,21 +82,27 @@ interface CenaOpcoes {
   coreFalha?: boolean
   /** ids de projeto cujo banco do projeto está fora do ar. */
   projetoDbFalho?: number[]
+  /** ids de projeto sem schema (tabela `jobs` ausente — ER_NO_SUCH_TABLE). */
+  projetoSchemaFalho?: number[]
 }
 
 async function cena(opts: CenaOpcoes = {}) {
   const projetos = opts.projetosAtivos ?? [PROJETO]
   const filasBase = new ResolvedorFilasMemoria()
-  const filas: ResolvedorDeFilas = opts.projetoDbFalho?.length
-    ? {
-        paraProjeto: async (id: number) => {
-          if (opts.projetoDbFalho?.includes(id)) {
-            throw new Error(`db do projeto ${id} fora do ar`)
-          }
-          return filasBase.paraProjeto(id)
-        },
-      }
-    : filasBase
+  const filas: ResolvedorDeFilas =
+    opts.projetoDbFalho?.length || opts.projetoSchemaFalho?.length
+      ? {
+          paraProjeto: async (id: number) => {
+            if (opts.projetoDbFalho?.includes(id)) {
+              throw new Error(`db do projeto ${id} fora do ar`)
+            }
+            if (opts.projetoSchemaFalho?.includes(id)) {
+              throw erroTabelaInexistente(id)
+            }
+            return filasBase.paraProjeto(id)
+          },
+        }
+      : filasBase
   const jobs = new ResolvedorJobsMemoria()
   const provedores = new RepositorioProvedoresModelosMemoria()
   // Linha `image` ativa: o worker resolve o adapter ANTES de checar handler
@@ -196,6 +227,7 @@ async function cena(opts: CenaOpcoes = {}) {
   return {
     sweeper,
     workers,
+    filas,
     filaDe,
     semearGerando,
     semearEntrada,
@@ -474,6 +506,166 @@ describe("sweeper (d) — gate e resiliência", () => {
     expect(c.notificarFalha).not.toHaveBeenCalled()
 
     await c.workers.onModuleDestroy()
+  })
+})
+
+// ============================================================================
+// (e) cache negativo de schema ausente — log-spam do sweeper (task 1285,
+// subtarefa 3; evidência 2026-12-15: projetos 8497/8498/8499/8509… sem
+// schema spammando warn a cada tick de 30s)
+// ============================================================================
+
+describe("sweeper (e) — projeto sem schema: cache negativo silencia o warn", () => {
+  const SEM_SCHEMA = 8497
+
+  it("sem schema não repete warn nos ticks dentro do TTL; primeiro tick só debug", async () => {
+    fakeRelogio(T0.getTime())
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined)
+    const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined)
+
+    const c = await cena({
+      projetosAtivos: [SEM_SCHEMA, PROJETO],
+      projetoSchemaFalho: [SEM_SCHEMA],
+    })
+    // Projeto vivo também entra na varredura — o cache é POR projeto.
+    const { fila: filaViva, jobId: jobVivo } = await c.semearGerando({
+      attempt: 1,
+      ultimoClaim: T0,
+      projetoId: PROJETO,
+    })
+
+    // Tick 1: projeto sem schema → debug único; projeto vivo é processado.
+    const r1 = await c.sweeper.varrer({ agora: AGORA })
+    expect(r1.projetosVarridos).toBe(2)
+    expect(r1.reencaminhados).toBe(1)
+    expect(debug).toHaveBeenCalledTimes(1)
+    expect(debug).toHaveBeenCalledWith(
+      expect.stringContaining(`sweeper projeto=${SEM_SCHEMA} sem schema`),
+    )
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining(`sweeper projeto=${SEM_SCHEMA}`),
+    )
+
+    // Ticks 2..N dentro do TTL (default 10 min): zero warn E zero debug
+    // para o projeto sem schema — o warn por tick some do log.
+    const agora2 = new Date(AGORA.getTime() + 60_000)
+    await c.sweeper.varrer({ agora: agora2 })
+    await c.sweeper.varrer({ agora: new Date(AGORA.getTime() + 120_000) })
+    vi.advanceTimersByTime(5 * 60_000) // relógio real avança 5 min
+    await c.sweeper.varrer({ agora: new Date(AGORA.getTime() + 5 * 60_000) })
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining(`sweeper projeto=${SEM_SCHEMA}`),
+    )
+    expect(debug).toHaveBeenCalledTimes(1) // continua único
+
+    // Recuperação de órfãos 100% intacta no projeto vivo.
+    expect((await filaViva.obterJob(jobVivo))?.status).toBe("fila")
+
+    await c.workers.onModuleDestroy()
+  })
+
+  it("após o TTL o projeto volta a ser re-checado (debug novo; provisionado volta a varrer)", async () => {
+    fakeRelogio(T0.getTime())
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined)
+    const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined)
+
+    const c = await cena({
+      projetosAtivos: [SEM_SCHEMA],
+      projetoSchemaFalho: [SEM_SCHEMA],
+    })
+
+    // Tick 1: cache negativo armadilhado (debug único).
+    await c.sweeper.varrer({ agora: AGORA })
+    expect(debug).toHaveBeenCalledTimes(1)
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining(`sweeper projeto=${SEM_SCHEMA}`),
+    )
+
+    // TTL expira (default 10 min): próximo tick RE-tenta — ainda sem
+    // schema ⇒ novo debug único (não vira warn repetido).
+    vi.advanceTimersByTime(SWEEP_SCHEMA_TTL_PADRAO_MS + 1_000)
+    await c.sweeper.varrer({ agora: new Date(AGORA.getTime() + SWEEP_SCHEMA_TTL_PADRAO_MS + 1_000) })
+    expect(debug).toHaveBeenCalledTimes(2)
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining(`sweeper projeto=${SEM_SCHEMA}`),
+    )
+
+    // Recém-provisionado: o MESMO projeto agora responde — entra na
+    // varredura normal sem restart (cache descartado no sucesso).
+    const filaReal = await c.filaDe(SEM_SCHEMA)
+    vi.spyOn(c.filas, "paraProjeto").mockResolvedValue(filaReal)
+    const r = await c.sweeper.varrer({ agora: new Date(AGORA.getTime() + SWEEP_SCHEMA_TTL_PADRAO_MS + 60_000) })
+    expect(r.projetosVarridos).toBe(1)
+    // Sem falha ⇒ sem debug novo: o projeto está de volta ao ciclo normal.
+    expect(debug).toHaveBeenCalledTimes(2)
+
+    await c.workers.onModuleDestroy()
+  })
+
+  it("TTL configurável via ORQUESTRADOR_SWEEP_SCHEMA_TTL_MS respeita o valor do env", async () => {
+    fakeRelogio(T0.getTime())
+    vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined)
+    const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined)
+
+    const c = await cena({
+      projetosAtivos: [SEM_SCHEMA],
+      projetoSchemaFalho: [SEM_SCHEMA],
+      env: { ORQUESTRADOR_SWEEP_SCHEMA_TTL_MS: "5000" },
+    })
+
+    await c.sweeper.varrer({ agora: AGORA })
+    expect(debug).toHaveBeenCalledTimes(1)
+
+    // Dentro do TTL curto (5s): silêncio.
+    vi.advanceTimersByTime(4_000)
+    await c.sweeper.varrer({ agora: new Date(AGORA.getTime() + 4_000) })
+    expect(debug).toHaveBeenCalledTimes(1)
+
+    // TTL de 5s expira: re-tentativa ⇒ debug novo.
+    vi.advanceTimersByTime(2_000)
+    await c.sweeper.varrer({ agora: new Date(AGORA.getTime() + 6_000) })
+    expect(debug).toHaveBeenCalledTimes(2)
+
+    await c.workers.onModuleDestroy()
+  })
+
+  it("erro que NÃO é schema (DB fora do ar) continua warn normal em todo tick", async () => {
+    const warn = vi.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined)
+    const debug = vi.spyOn(Logger.prototype, "debug").mockImplementation(() => undefined)
+
+    // Erro de conexão (sem code 1049/1146) — o cache negativo não se
+    // aplica; o warn por tick é o comportamento vigente (isolamento).
+    const c = await cena({ projetosAtivos: [SEM_SCHEMA] })
+    vi.spyOn(c.filas, "paraProjeto").mockRejectedValue(
+      Object.assign(new Error("connect ECONNREFUSED 10.0.0.5:3306"), {
+        code: "ECONNREFUSED",
+      }),
+    )
+
+    await c.sweeper.varrer({ agora: AGORA })
+    await c.sweeper.varrer({ agora: new Date(AGORA.getTime() + 30_000) })
+    expect(warn).toHaveBeenCalledTimes(2)
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining(`sweeper projeto=${SEM_SCHEMA} falhou: connect ECONNREFUSED`),
+    )
+    expect(debug).not.toHaveBeenCalled()
+
+    await c.workers.onModuleDestroy()
+  })
+})
+
+describe("ehErroSchemaAusente (common/erros)", () => {
+  it("cobre ER_BAD_DB_ERROR e ER_NO_SUCH_TABLE (code e cause), rejeita o resto", () => {
+    expect(ehErroSchemaAusente({ code: "ER_BAD_DB_ERROR" })).toBe(true)
+    expect(ehErroSchemaAusente({ code: "ER_NO_SUCH_TABLE" })).toBe(true)
+    expect(
+      ehErroSchemaAusente({ cause: { code: "ER_NO_SUCH_TABLE" } }),
+    ).toBe(true)
+    expect(ehErroSchemaAusente({ cause: { code: "ER_BAD_DB_ERROR" } })).toBe(true)
+    expect(ehErroSchemaAusente({ code: "ECONNREFUSED" })).toBe(false)
+    expect(ehErroSchemaAusente(new Error("boom"))).toBe(false)
+    expect(ehErroSchemaAusente(null)).toBe(false)
+    expect(ehErroSchemaAusente(undefined)).toBe(false)
   })
 })
 
