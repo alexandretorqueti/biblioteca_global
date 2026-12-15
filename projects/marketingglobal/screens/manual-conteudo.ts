@@ -229,6 +229,63 @@ export const MANUAL_TELAS: ManualTela[] = [
     ],
   },
   {
+    id: "solicitacao",
+    label: "Solicitação",
+    grupo: "Planejamento",
+    path: "/solicitacao",
+    objetivo:
+      "Pedir uma peça ponta a ponta pelo painel: o formulário cria o brief como " +
+      "rascunho, o botão Gerar mostra a estimativa de custo e a situação do " +
+      "orçamento antes de enfileirar, e o painel acompanha jobs, peças e custo " +
+      "do pedido (F-UI-3).",
+    comoUsar: [
+      "Abra Planejamento › Solicitação e preencha o formulário: Título, Objetivo e Formato são obrigatórios; Tema, Tema/prompt, Canal, Campanha, Agente e Prazo são opcionais.",
+      "Clique em \"Salvar rascunho\": o brief entra no CRUD como rascunho — o Status nunca é enviado pelo formulário (transições só pelo fluxo de aprovação, UC-10).",
+      "Clique em \"Gerar\": a tela salva o rascunho (se ainda não salvo) e chama POST /geracao/estimativa (dry-run — nada é enfileirado). O modal mostra o custo estimado por etapa e a situação da semana (gasto, limite, projetado).",
+      "Se o orçamento da semana estourar (UC-09), marque a confirmação explícita — o disparo só sai com confirmarEstouro=true. Orçamento esgotado (≥ 100%) é bloqueio absoluto: não existe confirmação nesta tela.",
+      "Confirmando, a cadeia auditada roda: POST /fluxo/brief/status (rascunho → aprovado_geracao) e só então POST /geracao/solicitar.",
+      "Acompanhe no bloco \"Acompanhamento\": informe o id do brief (preenchido automaticamente após solicitar) e clique em \"Consultar\" para ver jobs (status, rev, tentativa, custo estimado/real), peças (rev, status, artefato) e o custo consolidado.",
+    ],
+    campos: [
+      { label: "Título", descricao: "Nome curto do pedido (obrigatório)." },
+      { label: "Tema", descricao: "Assunto do conteúdo — opcional; usado pelo template do prompt quando preenchido." },
+      {
+        label: "Tema/prompt (instrução para a geração)",
+        descricao: "Instrução livre opcional, enviada como prompt em POST /geracao/solicitar.",
+      },
+      {
+        label: "Objetivo",
+        descricao: "Finalidade da peça: Atrair, Vender, Provar ou Educar (obrigatório).",
+      },
+      {
+        label: "Formato",
+        descricao: "Tipo de entrega: Arte, Vídeo 30s, Vídeo 60s, Short ou Carrossel (obrigatório).",
+      },
+      { label: "Canal", descricao: "Canal de destino (opcional; selecionado via CRUD de canais)." },
+      { label: "Campanha", descricao: "Campanha vinculada (opcional; selecionado via CRUD de campanhas)." },
+      { label: "Agente", descricao: "Agente executor (opcional; selecionado via CRUD de agentes)." },
+      { label: "Prazo", descricao: "Data-limite opcional; o client valida a regra de data mínima (hoje)." },
+      {
+        label: "Salvar rascunho",
+        descricao: "Cria o brief via CRUD com status rascunho — o status nunca sai do corpo (UC-10).",
+      },
+      {
+        label: "Gerar",
+        descricao:
+          "Salva o rascunho pendente e abre o modal de estimativa (POST /geracao/estimativa) antes de qualquer enfileiramento; a confirmação executa o fluxo aprovado_geracao e solicita.",
+      },
+      {
+        label: "Consultar",
+        descricao: "Relê GET /geracao/status?briefId= (jobs, peças e custo consolidado) do brief informado.",
+      },
+    ],
+    dicas: [
+      "A estimativa é dry-run: ela mostra o custo pela mesma precedência do orquestrador, mas o custo real do job é registrado pelo backend durante a geração.",
+      "Brief em rascunho nunca é solicitado — a tela sempre passa pelo POST /fluxo/brief/status antes (a própria API recusa solicitação de rascunho).",
+      "Recusa por orçamento mostra o código do backend (orcamento_estouro/orcamento_esgotado); a confirmação de estouro é sempre explícita e o bloqueio absoluto não tem override no front.",
+    ],
+  },
+  {
     id: "series",
     label: "Séries",
     grupo: "Planejamento",
