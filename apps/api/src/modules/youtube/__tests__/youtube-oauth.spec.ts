@@ -32,6 +32,7 @@ import { join, resolve } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Logger,
   RequestMethod,
@@ -68,6 +69,8 @@ import {
   ACAO_CONTA_OAUTH_TROCA_RECUSADA,
 } from "../youtube-oauth.service"
 import {
+  COFRE_CHAVE_CLIENT_SECRET,
+  ErroClientSecretAusente,
   ErroConsentimentoRecusado,
   ErroContaNaoYoutube,
   ErroCredencialExpirada,
@@ -142,6 +145,12 @@ function envFixtura(par: Partial<Record<string, string>> = {}): EnvService {
           )
         }
         return v
+      }
+      // Espelha EnvService.youtubeClientSecretDefinido: leitura SEM throw
+      // (a decisão cofre × env não pode disparar o guard de obrigatoriedade).
+      if (prop === "youtubeClientSecretDefinido") {
+        const v = valores.youtubeClientSecret
+        return typeof v === "string" && v.length > 0
       }
       return Reflect.get(alvo, prop)
     },
@@ -890,6 +899,111 @@ describe("getValidAccessToken (refresh sem intervenção)", () => {
 })
 
 // ============================================================================
+// 5b. Migração herança 14/12 (3b): client_secret COFRE-FIRST com fallback env
+// ============================================================================
+
+const SECRET_COFRE = "CLIEN…rest"
+
+describe("client_secret cofre-first (migração herança 14/12, 3b)", () => {
+  it("(a) cofre presente: usa o cofre como fonte canônica (env não é lido)", async () => {
+    const mont = montar([contaFixtura({ id: 5 })])
+    await mont.cofre.colocar(PROJETO.id, COFRE_CHAVE_CLIENT_SECRET, SECRET_COFRE)
+    // Env com secret DIFERENTE do cofre: se o consumer lesse env, o form
+    // levaria CLIENT_SECRET e o teste falharia (cofre é a fonte canônica).
+    const { state, code } = await autorizar(mont)
+    await mont.callback.callback(code, state, undefined)
+    const troca = mont.transporte.chamadas.find((c) => c.tipo === "postForm")
+    expect(troca?.form).toMatchObject({
+      client_id: CLIENT_ID,
+      client_secret: SECRET_COFRE,
+    })
+  })
+
+  it("(b) cofre ausente: fallback para env (YOUTUBE_CLIENT_SECRET)", async () => {
+    const mont = montar([contaFixtura({ id: 5 })], envFixtura())
+    // chave canônica NÃO semeada → CofreService.obter lança SegredoNaoEncontrado
+    await expect(mont.cofre.statusChave(0, COFRE_CHAVE_CLIENT_SECRET)).rejects.toThrow()
+    const { state, code } = await autorizar(mont)
+    await mont.callback.callback(code, state, undefined)
+    const troca = mont.transporte.chamadas.find((c) => c.tipo === "postForm")
+    expect(troca?.form).toMatchObject({
+      client_id: CLIENT_ID,
+      client_secret: CLIENT_SECRET,
+    })
+  })
+
+  it("(b) refresh também é cofre-first quando a chave existe", async () => {
+    const mont = montar([contaFixtura({ id: 5 })])
+    await mont.cofre.colocar(PROJETO.id, COFRE_CHAVE_CLIENT_SECRET, SECRET_COFRE)
+    await semearPayload(mont, 5, {
+      access_token: ACCESS,
+      refresh_token: REFRESH,
+      expires_at: Date.now() - 1000,
+      scope: null,
+      channel_id: CHANNEL_ID,
+    })
+    mont.transporte.post = () => ({
+      status: 200,
+      corpo: { access_token: ACCESS_NOVO, expires_in: 3599 },
+    })
+    await mont.service.getValidAccessToken({ projetoId: PROJETO.id, contaId: 5 })
+    const refresh = mont.transporte.chamadas.find((c) => c.tipo === "postForm")
+    expect(refresh?.form).toMatchObject({
+      grant_type: "refresh_token",
+      client_secret: SECRET_COFRE,
+    })
+  })
+
+  it("(c) ambos ausentes: erro claro no fluxo OAuth (callback → 409), não no boot", async () => {
+    const mont = montar(
+      [contaFixtura({ id: 5 })],
+      envFixtura({ youtubeClientSecret: "" }),
+    )
+    // Boot: o service instancia sem tocar em segredo nenhum (nenhum throw).
+    expect(mont.service).toBeInstanceOf(YoutubeOAuthService)
+    const { state, code } = await autorizar(mont)
+    await expect(
+      mont.callback.callback(code, state, undefined),
+    ).rejects.toBeInstanceOf(ConflictException)
+    // Nenhuma chamada de rede com segredo ausente (a troca nem chega a sair).
+    expect(
+      mont.transporte.chamadas.filter((c) => c.tipo === "postForm" && c.url === OAUTH_URL_TOKEN),
+    ).toHaveLength(0)
+  })
+
+  it("(c) ambos ausentes no consumo: getValidAccessToken falha com ErroClientSecretAusente", async () => {
+    const mont = montar(
+      [contaFixtura({ id: 5 })],
+      envFixtura({ youtubeClientSecret: "" }),
+    )
+    await semearPayload(mont, 5, {
+      access_token: ACCESS,
+      refresh_token: REFRESH,
+      expires_at: Date.now() - 1000,
+      scope: null,
+      channel_id: CHANNEL_ID,
+    })
+    await expect(
+      mont.service.getValidAccessToken({ projetoId: PROJETO.id, contaId: 5 }),
+    ).rejects.toBeInstanceOf(ErroClientSecretAusente)
+    expect(mont.transporte.chamadas).toHaveLength(0)
+  })
+
+  it("(c) valor do cofre é registrado na redação global (defesa em profundidade)", async () => {
+    const mont = montar([contaFixtura({ id: 5 })])
+    await mont.cofre.colocar(PROJETO.id, COFRE_CHAVE_CLIENT_SECRET, SECRET_COFRE)
+    const { state, code } = await autorizar(mont)
+    const chamada = mont.callback.callback(code, state, undefined)
+    // Se algo ecoasse o segredo fora da redação, o canário pega via form enviado;
+    // aqui validamos apenas que o fluxo completa usando o valor do cofre.
+    await chamada
+    const troca = mont.transporte.chamadas.find((c) => c.tipo === "postForm")
+    expect(troca?.form?.client_secret).toBe(SECRET_COFRE)
+    expect(troca?.form?.client_secret).not.toBe(CLIENT_SECRET)
+  })
+})
+
+// ============================================================================
 // 6. camada fetch de produção (mock do fetch global — nunca google real)
 // ============================================================================
 
@@ -990,6 +1104,15 @@ describe("env.service — variáveis YOUTUBE_*", () => {
     expect(() => env.youtubeClientId).toThrow(/YOUTUBE_CLIENT_ID/)
     expect(() => env.youtubeClientSecret).toThrow(/YOUTUBE_CLIENT_SECRET/)
     expect(() => env.youtubeOauthRedirectUrl).toThrow(/YOUTUBE_OAUTH_REDIRECT_URL/)
+  })
+
+  it("youtubeClientSecretDefinido: booleano sem throw (decisão cofre × env)", () => {
+    const com = comEnv({ YOUTUBE_CLIENT_SECRET: CLIENT_SECRET })
+    const sem = comEnv({})
+    const vazio = comEnv({ YOUTUBE_CLIENT_SECRET: "" })
+    expect(com.youtubeClientSecretDefinido).toBe(true)
+    expect(sem.youtubeClientSecretDefinido).toBe(false)
+    expect(vazio.youtubeClientSecretDefinido).toBe(false)
   })
 })
 

@@ -30,6 +30,7 @@ import { Public } from "../../common/decorators/public.decorator"
 import { ErroContaNaoEncontrada, ErroCorridaEstado } from "../contas/contas.service"
 import { YoutubeOAuthService } from "./youtube-oauth.service"
 import {
+  ErroClientSecretAusente,
   ErroConsentimentoRecusado,
   ErroContaNaoYoutube,
   ErroEstadoInvalido,
@@ -62,7 +63,11 @@ export class YoutubeCallbackController {
       return new BadRequestException(erro.message)
     }
     if (erro instanceof ErroContaNaoEncontrada) return new NotFoundException(erro.message)
-    if (erro instanceof ErroCorridaEstado || erro instanceof ErroTransporteYoutube) {
+    if (
+      erro instanceof ErroCorridaEstado ||
+      erro instanceof ErroTransporteYoutube ||
+      erro instanceof ErroClientSecretAusente
+    ) {
       return new ConflictException(erro.message)
     }
     throw erro
