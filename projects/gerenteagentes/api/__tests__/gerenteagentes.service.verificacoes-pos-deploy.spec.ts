@@ -1,0 +1,394 @@
+// @vitest-environment node
+import { describe, expect, it, vi } from 'vitest';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { GerenteAgentesService } from '../gerenteagentes.service';
+
+/**
+ * API das verificações pós-deploy (tela-verificacoes-posdeploy-20261215,
+ * subtarefa 2198):
+ *  - GET motor-v3/verificacoes-pos-deploy → listagem paginada com filtros
+ *    status (ENUM real 0082+0138, incl. 'incongruent'/'running')/tarefa
+ *    (id numérico OU external_id)/de/ate; SEM verdict_json na listagem;
+ *    tarefas do lote agregadas por query complementar (batch_id IN).
+ *  - GET motor-v3/verificacoes-pos-deploy/:id → detalhe com verdict_json
+ *    COMPLETO (raw com quebras preservadas, parseable, status, findings),
+ *    auditoria (deploy_batches + tarefas + retry_count + datas), tolerando
+ *    shape MANUAL e verdict_json inválido sem 500.
+ *
+ * Sem consoleApi externo — apenas fixtures e mock de dbDoMotor (mesmo padrão
+ * do spec do catálogo de soluções: walker de chunks do drizzle).
+ */
+
+interface Chamada {
+  sql: string;
+  params: unknown[];
+}
+
+interface DbOpcoes {
+  total?: number;
+  verificacoes?: Array<Record<string, unknown>>;
+  tarefasLote?: Array<Record<string, unknown>>;
+}
+
+function queryParaInfo(query: unknown): Chamada {
+  // Percorre a árvore de chunks do drizzle (StringChunk/Param/SQL/Placeholder)
+  // sem depender de toQuery(config), que exige o contexto do dialect.
+  const partes: string[] = [];
+  const params: unknown[] = [];
+  const visitar = (chunk: unknown) => {
+    if (chunk === undefined) return;
+    if (typeof chunk === 'string' || typeof chunk === 'number' || typeof chunk === 'boolean') {
+      // Valores primitivos interpolados no template viram parâmetros vinculados
+      // (no buildQueryFromSourceParams do drizzle), não texto SQL.
+      params.push(chunk);
+      partes.push('?');
+      return;
+    }
+    const obj = chunk as { constructor?: { name?: string }; value?: unknown; queryChunks?: unknown[] };
+    const nome = obj?.constructor?.name ?? '';
+    if (nome === 'StringChunk' && Array.isArray(obj.value)) {
+      partes.push((obj.value as string[]).join(''));
+      return;
+    }
+    if (nome === 'Param') {
+      params.push(obj.value);
+      partes.push('?');
+      return;
+    }
+    if (nome === 'Placeholder') {
+      partes.push('?');
+      return;
+    }
+    if (Array.isArray(obj.queryChunks)) {
+      obj.queryChunks.forEach(visitar);
+      return;
+    }
+    params.push(chunk);
+    partes.push('?');
+  };
+  visitar(query);
+  return { sql: partes.join(''), params };
+}
+
+function novoServicoComDb(opcoes: DbOpcoes = {}) {
+  const chamadas: Chamada[] = [];
+  const execute = vi.fn(async (query: unknown) => {
+    const info = queryParaInfo(query);
+    chamadas.push(info);
+    const normalizado = info.sql.replace(/\s+/g, ' ').toLowerCase();
+    // Match em SQL cru. ORDEM IMPORTA: o EXISTS do filtro tarefa também cita
+    // 'FROM deploy_requests dr', então a tabela principal
+    // (motor_postdeploy_verifications pv) precisa ser casada antes da query
+    // complementar (deploy_requests dr). NB: o walker do drizzle insere espaço
+    // entre StringChunk e sql.raw, então os regex toleram \s* entre palavras.
+    if (/COUNT\(\*\)\s+AS\s+total\s+FROM\s+motor_postdeploy_verifications/i.test(info.sql)) {
+      return [[{ total: opcoes.total ?? 0 }]];
+    }
+    if (/FROM\s+motor_postdeploy_verifications\s+pv/i.test(info.sql)) {
+      return [[...(opcoes.verificacoes ?? [])]];
+    }
+    if (/FROM\s+deploy_requests\s+dr/i.test(info.sql)) {
+      // Query complementar de tarefas do lote (dr.batch_id IN (...))
+      return [[...(opcoes.tarefasLote ?? [])]];
+    }
+    return [[]];
+  });
+  const service = Object.create(GerenteAgentesService.prototype) as GerenteAgentesService;
+  // `dbDoMotor` é privado; o mock segue o padrão dos specs deste diretório.
+  (service as unknown as { dbDoMotor: () => Promise<unknown> }).dbDoMotor = async () => ({ execute });
+  return { service, chamadas, execute };
+}
+
+function selectDaListagem(chamadas: Chamada[]): Chamada {
+  const select = chamadas.find(
+    (c) => /FROM motor_postdeploy_verifications pv/i.test(c.sql) && !/COUNT\(\*\)/i.test(c.sql),
+  );
+  if (!select) throw new Error('SELECT da listagem de verificações não executado');
+  return select;
+}
+
+const linhaVerificacao: Record<string, unknown> = {
+  id: 431,
+  batch_id: 'batch-20261215-a',
+  status: 'consistent',
+  retry_count: 0,
+  created_at: '2026-12-15T12:00:00Z',
+  updated_at: '2026-12-15T12:05:00Z',
+  batch_status: 'succeeded',
+  batch_started_at: '2026-12-15T11:55:00Z',
+  batch_finished_at: '2026-12-15T11:58:00Z',
+  base_branch: 'base-desenvolvimento',
+  expected_commit: 'eccf28c8',
+};
+
+describe('GerenteAgentesService — verificações pós-deploy (motor-v3/verificacoes-pos-deploy)', () => {
+  it('lista com filtros status/tarefa/de/ate, paginação e ordenação created_at DESC', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      total: 7,
+      verificacoes: [linhaVerificacao],
+      tarefasLote: [
+        { batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+      ],
+    });
+
+    const resultado = await service.listarVerificacoesPosDeploy({
+      status: 'consistent',
+      tarefa: 'task-p2-1290',
+      de: '2026-12-14',
+      ate: '2026-12-15',
+      page: 1,
+      pageSize: 20,
+    });
+
+    expect(resultado.items).toHaveLength(1);
+    expect(resultado.items[0]).toMatchObject({ id: 431, batch_id: 'batch-20261215-a' });
+    // Tarefas do lote agregadas no item (query complementar, sem multiplicar linhas)
+    expect((resultado.items[0] as { tarefas: unknown[] }).tarefas).toEqual([
+      { id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+    ]);
+    expect(resultado.total).toBe(7);
+    expect(resultado.page).toBe(1);
+    expect(resultado.pageSize).toBe(20);
+
+    const select = selectDaListagem(chamadas);
+    expect(select.sql).toContain('ORDER BY pv.created_at DESC, pv.id DESC');
+    // Colunas explícitas; nunca SELECT *; verdict_json (LONGTEXT) NÃO na listagem.
+    expect(select.sql).not.toMatch(/SELECT \*/i);
+    expect(select.sql).not.toContain('verdict_json');
+    // LEFT JOIN do lote para auditoria
+    expect(select.sql).toContain('LEFT JOIN deploy_batches');
+    // Filtros como parâmetros vinculados (sem interpolação de texto do usuário)
+    expect(select.params).toEqual(
+      expect.arrayContaining([
+        'consistent',
+        'task-p2-1290',
+        'task-p2-1290',
+        '2026-12-14 00:00:00',
+        '2026-12-15 23:59:59',
+        20,
+        0,
+      ]),
+    );
+    // Filtro tarefa casa por id numérico OU external_id (EXISTS sobre deploy_requests).
+    expect(select.sql).toContain('EXISTS (SELECT 1 FROM deploy_requests dr JOIN tarefas t');
+    expect(select.sql).toContain('t.id =');
+    expect(select.sql).toContain('t.external_id =');
+    // O COUNT usa os mesmos filtros (sem LIMIT/OFFSET).
+    const contagem = chamadas.find((c) => /COUNT\(\*\)/i.test(c.sql));
+    expect(contagem).toBeDefined();
+    expect(contagem!.params).toContain('consistent');
+  });
+
+  it('aceita os statuses do ENUM real, incluindo incongruent e running', async () => {
+    for (const status of ['pending', 'running', 'consistent', 'incongruent', 'inconclusive', 'failed']) {
+      const { service, chamadas } = novoServicoComDb({ verificacoes: [] });
+      await service.listarVerificacoesPosDeploy({ status });
+      expect(selectDaListagem(chamadas).params).toContain(status);
+    }
+  });
+
+  it('status fora do ENUM real → 400', async () => {
+    const { service } = novoServicoComDb();
+    await expect(service.listarVerificacoesPosDeploy({ status: 'ok' })).rejects.toThrow(BadRequestException);
+    await expect(service.listarVerificacoesPosDeploy({ status: 'CONSISTENT' })).rejects.toThrow(BadRequestException);
+    await expect(service.listarVerificacoesPosDeploy({ status: "pending' OR '1'='1" })).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('filtro tarefa numérico vira parâmetro numérico; external_id segue como texto', async () => {
+    const { service, chamadas } = novoServicoComDb({ verificacoes: [] });
+    await service.listarVerificacoesPosDeploy({ tarefa: '1290' });
+    expect(selectDaListagem(chamadas).params).toContain(1290);
+
+    const { service: service2, chamadas: chamadas2 } = novoServicoComDb({ verificacoes: [] });
+    await service2.listarVerificacoesPosDeploy({ tarefa: 'task-p2-1290' });
+    expect(selectDaListagem(chamadas2).params).toContain('task-p2-1290');
+  });
+
+  it('aplica defaults de paginação e limita pageSize ao teto (100)', async () => {
+    const { service, chamadas } = novoServicoComDb({ verificacoes: [] });
+    const resultado = await service.listarVerificacoesPosDeploy({ pageSize: 5000, page: -3 });
+    expect(resultado.page).toBe(1);
+    expect(resultado.pageSize).toBe(100);
+    const select = selectDaListagem(chamadas);
+    expect(select.params).toContain(100);
+    expect(select.params).toContain(0);
+  });
+
+  it('valida parâmetros de data: formato, dia inexistente e inversão de intervalo', async () => {
+    const { service } = novoServicoComDb();
+    await expect(service.listarVerificacoesPosDeploy({ de: '15/12/2026' })).rejects.toThrow(BadRequestException);
+    await expect(service.listarVerificacoesPosDeploy({ ate: '2026-02-30' })).rejects.toThrow(BadRequestException);
+    await expect(
+      service.listarVerificacoesPosDeploy({ de: '2026-12-15', ate: '2026-12-01' }),
+    ).rejects.toThrow(/invertidos/i);
+  });
+
+  it('lote sem pedido de deploy retorna tarefas [] (LEFT JOIN sem linhas no lote)', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, batch_id: 'batch-orfao' }],
+      tarefasLote: [],
+    });
+    const resultado = await service.listarVerificacoesPosDeploy({});
+    expect((resultado.items[0] as { tarefas: unknown[] }).tarefas).toEqual([]);
+  });
+
+  it('filtro tarefa ativo não confunde o matcher: EXISTS não vira query complementar', async () => {
+    // Regressão do bug de ordem de matchers: o EXISTS do filtro tarefa também
+    // cita 'FROM deploy_requests dr'; sem priorizar a tabela principal, o mock
+    // devolvia a fixture de tarefas no lugar da verificação.
+    const { service } = novoServicoComDb({
+      total: 1,
+      verificacoes: [linhaVerificacao],
+      tarefasLote: [
+        { batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+      ],
+    });
+    const resultado = await service.listarVerificacoesPosDeploy({ tarefa: 'task-p2-1290' });
+    expect(resultado.items[0]).toMatchObject({ id: 431, batch_id: 'batch-20261215-a' });
+    expect((resultado.items[0] as { tarefas: unknown[] }).tarefas).toEqual([
+      { id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+    ]);
+  });
+
+  it('detalha com raw integral contendo quebras de linha preservadas', async () => {
+    const raw = [
+      'VEREDITO: INCONGRUENTE',
+      '',
+      '## Findings',
+      '',
+      '### Tarefa: task-p2-1290',
+      '- Descrição: bundle antigo no ar',
+      '- Evidência: GET /health devolveu build 20261214',
+      '- Severidade: high',
+    ].join('\n');
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'incongruent',
+          retry_count: 1,
+          verdict_json: JSON.stringify({ status: 'INCONGRUENTE', findings: [{ taskId: 'task-p2-1290', description: 'bundle antigo no ar', evidence: 'GET /health devolveu build 20261214', severity: 'high' }], raw, parseable: true }),
+        },
+      ],
+      tarefasLote: [
+        { batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+      ],
+    });
+
+    // O detalhe espalha as colunas de auditoria (Record<string, unknown>) —
+    // o cast tipa os campos de auditoria acessados nas asserções abaixo.
+    const detalhe = (await service.detalharVerificacaoPosDeploy(431)) as Record<string, unknown>;
+
+    // verdict_json COMPLETO como persistido — raw com \n preservado.
+    expect(detalhe.verdict).not.toBeNull();
+    const verdict = detalhe.verdict as { status: string; raw: string; parseable: boolean };
+    expect(verdict.status).toBe('INCONGRUENTE');
+    expect(verdict.parseable).toBe(true);
+    expect(verdict.raw).toBe(raw);
+    expect(verdict.raw.split('\n').length).toBe(8);
+    expect(detalhe.verdictParseError).toBe(false);
+    expect(detalhe.manual).toBe(false);
+    // Auditoria: lote, deploy_batches, retry_count, datas, tarefas.
+    expect(detalhe.batch_id).toBe('batch-20261215-a');
+    expect(detalhe.retry_count).toBe(1);
+    expect(detalhe.created_at).toBe('2026-12-15T12:00:00Z');
+    expect(detalhe.base_branch).toBe('base-desenvolvimento');
+    expect(detalhe.tarefas).toEqual([
+      { id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+    ]);
+    // Best-effort: hoje não persistidos → null documentado (sem schema novo).
+    expect(detalhe.consoleSession).toBeNull();
+    expect(detalhe.mission).toBeNull();
+    // best-effort passthrough: referência gravada no verdict_json seria exposta.
+    const select = chamadas.find((c) => /FROM motor_postdeploy_verifications pv/i.test(c.sql));
+    expect(select!.sql).toContain('verdict_json');
+    expect(select!.sql).toContain('WHERE pv.id =');
+    expect(select!.params).toContain(431);
+  });
+
+  it('regressão incidente 2026-12-15 (casos 431/443/454): raw RASGADO exposto sem perda', async () => {
+    // Bug do join("\n") do Console rasgava a palavra VEREDITO por fragmentos de
+    // streaming ("VER" / "EDITO: CONSISTENTE"). A verificação persistida tem
+    // parseable=false; a rota deve expor o raw INTEGRAL (com as quebras) para a
+    // UI mostrar o badge 'não parseável' — sem reconstruir nem truncar nada.
+    const rawRasgado = 'O deploy foi concluído com sucesso.\nVER\nEDITO: CONSISTENTE\nNenhuma incongruência encontrada.';
+    const { service } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          id: 443,
+          status: 'inconclusive',
+          verdict_json: JSON.stringify({ status: 'INCONCLUSIVO', findings: [], raw: rawRasgado, parseable: false }),
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(443);
+
+    const verdict = detalhe.verdict as { status: string; raw: string; parseable: boolean };
+    expect(verdict.parseable).toBe(false);
+    // Raw rasgado preservado byte a byte (quebras no lugar da palavra partida).
+    expect(verdict.raw).toBe(rawRasgado);
+    expect(verdict.raw).toContain('VER\nEDITO: CONSISTENTE');
+    expect(detalhe.verdictParseError).toBe(false);
+    // healedNote NÃO existe no JSON atual → passthrough nunca fabrica o campo.
+    expect('healedNote' in (detalhe.verdict as object)).toBe(false);
+  });
+
+  it('tolera shape MANUAL (verificação manual) sem raw/parseable fabricados', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'consistent',
+          verdict_json: JSON.stringify({ status: 'MANUAL', manualVerificationRequired: true }),
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.verdict).toEqual({ status: 'MANUAL', manualVerificationRequired: true });
+    expect(detalhe.manual).toBe(true);
+    expect(detalhe.verdictParseError).toBe(false);
+  });
+
+  it('verdict_json inválido → verdictParseError sem 500', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, verdict_json: '{verdict: raso, QUEBRADO' }],
+    });
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+    expect(detalhe.verdict).toBeNull();
+    expect(detalhe.verdictParseError).toBe(true);
+
+    const { service: service2 } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, verdict_json: '"apenas uma string"' }],
+    });
+    const detalhe2 = await service2.detalharVerificacaoPosDeploy(431);
+    expect(detalhe2.verdict).toBeNull();
+    expect(detalhe2.verdictParseError).toBe(true);
+  });
+
+  it('detalhe de verificação inexistente → NotFound; id inválido → BadRequest', async () => {
+    const { service } = novoServicoComDb({ verificacoes: [] });
+    await expect(service.detalharVerificacaoPosDeploy(999)).rejects.toThrow(NotFoundException);
+    await expect(service.detalharVerificacaoPosDeploy(0)).rejects.toThrow(BadRequestException);
+    await expect(service.detalharVerificacaoPosDeploy(1.5)).rejects.toThrow(BadRequestException);
+    await expect(service.detalharVerificacaoPosDeploy(-2)).rejects.toThrow(BadRequestException);
+  });
+
+  it('somente SELECT: nenhuma chamada de escrita nas rotas', async () => {
+    const { service, execute } = novoServicoComDb({
+      total: 1,
+      verificacoes: [linhaVerificacao],
+      tarefasLote: [],
+    });
+    await service.listarVerificacoesPosDeploy({ status: 'pending' });
+    for (const chamada of execute.mock.calls) {
+      const sql = queryParaInfo(chamada[0]).sql.replace(/\s+/g, ' ').trim().toUpperCase();
+      expect(sql.startsWith('SELECT')).toBe(true);
+    }
+  });
+});

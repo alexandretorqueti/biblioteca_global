@@ -1113,6 +1113,247 @@ export class GerenteAgentesService {
     return { taskId, items: rows as unknown as Array<Record<string, unknown>> };
   }
 
+  // ============================================================================
+  // VERIFICAÇÕES PÓS-DEPLOY (tela-verificacoes-posdeploy-20261215, subtarefa 2198)
+  // Leitura de `motor_postdeploy_verifications` (migrations 0082 + 0138 do
+  // motor-v3) com LEFT JOIN em `deploy_batches` para auditoria. Somente SELECT.
+  // Nunca SELECT *: as consultas listam colunas explicitamente para não expor
+  // campos novos ou sensíveis por acidente (mesma política do catálogo de
+  // soluções acima). O `verdict_json` (LONGTEXT) só é selecionado no detalhe —
+  // na listagem ele não participa (o badge de parseabilidade vive no detalhe).
+  // ============================================================================
+
+  /**
+   * Enum REAL de `motor_postdeploy_verifications.status` (migrations 0082 +
+   * 0138). A descrição da tarefa listou apenas pending/running/consistent/
+   * inconclusive/failed — omitiu 'incongruent' (o mapStatus do PostDeployVerifier
+   * grava INCONGRUENTE→'incongruent'). Decisão documentada em
+   * docs/VERIFICACOES-POS-DEPLOY-UI.md: o filtro valida contra o ENUM da tabela,
+   * então 'incongruent' é aceito.
+   */
+  private static readonly VERIFICACOES_STATUS_ENUM = [
+    'pending',
+    'running',
+    'consistent',
+    'incongruent',
+    'inconclusive',
+    'failed',
+  ] as const;
+
+  /** Colunas da listagem (sem verdict_json — LONGTEXT pesado). */
+  private static readonly VERIFICACOES_COLUNAS_LISTA =
+    'pv.`id`, pv.`batch_id`, pv.`status`, pv.`retry_count`, pv.`created_at`, pv.`updated_at`, ' +
+    'db.`status` AS batch_status, db.`started_at` AS batch_started_at, db.`finished_at` AS batch_finished_at, ' +
+    'db.`base_branch`, db.`expected_commit`';
+
+  /** Colunas do detalhe (listagem + verdict_json completo). */
+  private static readonly VERIFICACOES_COLUNAS_DETALHE =
+    GerenteAgentesService.VERIFICACOES_COLUNAS_LISTA + ', pv.`verdict_json`';
+
+  /** FROM com LEFT JOIN do lote — compartilhado por listagem, contagem e detalhe. */
+  private static readonly VERIFICACOES_FROM =
+    'motor_postdeploy_verifications pv ' +
+    'LEFT JOIN deploy_batches db ON db.`batch_id` = pv.`batch_id`';
+
+  private static readonly VERIFICACOES_TAREFAS_COLUNAS =
+    't.`id`, COALESCE(NULLIF(t.`external_id`, \'\'), CAST(t.`id` AS CHAR)) AS `external_id`, t.`titulo`';
+
+  /**
+   * Monta as condições WHERE da listagem/detalhe a partir dos filtros.
+   * Valores sempre como parâmetros vinculados (nunca interpolação de texto).
+   */
+  private montarCondicoesVerificacoes(filtros: {
+    status?: string;
+    tarefa?: string;
+    de?: string;
+    ate?: string;
+  }): SQL[] {
+    const condicoes: SQL[] = [];
+    if (filtros.status) {
+      if (!(GerenteAgentesService.VERIFICACOES_STATUS_ENUM as readonly string[]).includes(filtros.status)) {
+        throw new BadRequestException(
+          `Parâmetro 'status' inválido: '${filtros.status}'. Valores aceitos: ${GerenteAgentesService.VERIFICACOES_STATUS_ENUM.join(', ')}.`,
+        );
+      }
+      condicoes.push(sql`pv.status = ${filtros.status}`);
+    }
+    if (filtros.tarefa) {
+      const tarefa = filtros.tarefa;
+      const tarefaNumero = /^\d{1,18}$/.test(tarefa) ? Number(tarefa) : null;
+      condicoes.push(sql`(EXISTS (SELECT 1 FROM deploy_requests dr JOIN tarefas t ON t.id = dr.tarefa_id WHERE dr.batch_id = pv.batch_id AND (t.id = ${tarefaNumero ?? tarefa} OR t.external_id = ${tarefa}))`);
+    }
+    if (filtros.de) condicoes.push(sql`pv.created_at >= ${`${filtros.de} 00:00:00`}`);
+    if (filtros.ate) condicoes.push(sql`pv.created_at <= ${`${filtros.ate} 23:59:59`}`);
+    return condicoes;
+  }
+
+  /**
+   * Tarefas do(s) lote(s) (mesma fonte do BATCH_TASKS_SQL do PostDeployVerifier:
+   * deploy_requests JOIN tarefas). Query complementar única com batch_id IN (...)
+   * — as linhas da listagem não são multiplicadas; o array é agregado por
+   * batch_id no JS. Lotes sem pedido de deploy retornam array vazio (LEFT JOIN).
+   */
+  private async tarefasPorBatchIds(
+    db: Awaited<ReturnType<GerenteAgentesService['dbDoMotor']>>,
+    batchIds: string[],
+  ): Promise<Record<string, Array<{ id: unknown; external_id: unknown; titulo: unknown }>>> {
+    const agregado: Record<string, Array<{ id: unknown; external_id: unknown; titulo: unknown }>> = {};
+    if (batchIds.length === 0) return agregado;
+    const placeholders = batchIds.map((id) => sql`${id}`);
+    const [rows] = await db.execute(sql`
+      SELECT dr.batch_id, ${sql.raw(GerenteAgentesService.VERIFICACOES_TAREFAS_COLUNAS)}
+        FROM deploy_requests dr
+        JOIN tarefas t ON t.id = dr.tarefa_id
+       WHERE dr.batch_id IN (${sql.join(placeholders, sql`, `)})
+       ORDER BY dr.batch_id, t.id
+    `);
+    for (const row of rows as unknown as Array<{
+      batch_id: unknown;
+      id: unknown;
+      external_id: unknown;
+      titulo: unknown;
+    }>) {
+      const batchId = String(row.batch_id ?? '');
+      if (!batchId) continue;
+      (agregado[batchId] ??= []).push({ id: row.id, external_id: row.external_id, titulo: row.titulo });
+    }
+    return agregado;
+  }
+
+  /**
+   * Verificação MANUAL (shape alternativo gravado pelo PostDeployVerifier:
+   * {status:'MANUAL', manualVerificationRequired:true}) — sem raw/parseable;
+   * o campo é exposto para que a UI não trate como JSON inválido.
+   */
+  private ehVerificacaoManual(verdict: Record<string, unknown> | null): boolean {
+    return verdict !== null && verdict['status'] === 'MANUAL' && verdict['manualVerificationRequired'] === true;
+  }
+
+  /**
+   * GET motor-v3/verificacoes-pos-deploy — listagem paginada das verificações
+   * pós-deploy com filtros status/tarefa/janela temporal (de/ate sobre
+   * pv.created_at). Nunca seleciona verdict_json (LONGTEXT pesado; o badge de
+   * parseabilidade vive no detalhe). Ordenação: created_at DESC, id DESC.
+   * Retorno: {items, total, page, pageSize}.
+   */
+  async listarVerificacoesPosDeploy(filtros: {
+    status?: string;
+    tarefa?: string;
+    de?: string;
+    ate?: string;
+    page?: number;
+    pageSize?: number;
+  }) {
+    const status = this.validarParamTexto(filtros.status, 'status', 30);
+    const tarefa = this.validarParamTexto(filtros.tarefa, 'tarefa', 80);
+    const de = this.validarDataParam(filtros.de, 'de');
+    const ate = this.validarDataParam(filtros.ate, 'ate');
+    if (de && ate && ate < de) {
+      throw new BadRequestException("Parâmetros 'de' e 'ate' invertidos: 'de' deve ser anterior a 'ate'.");
+    }
+    const pagina = Number.isFinite(filtros.page) ? Math.trunc(filtros.page as number) : 1;
+    const page = pagina >= 1 ? pagina : 1;
+    const tamanho = Number.isFinite(filtros.pageSize) ? Math.trunc(filtros.pageSize as number) : 20;
+    const pageSize = Math.min(Math.max(tamanho, 1), 100);
+
+    const condicoes = this.montarCondicoesVerificacoes({ status: status ?? undefined, tarefa: tarefa ?? undefined, de: de ?? undefined, ate: ate ?? undefined });
+    const where = condicoes.length > 0 ? sql`WHERE ${sql.join(condicoes, sql` AND `)}` : sql``;
+
+    const db = await this.dbDoMotor();
+    const colunas = sql.raw(GerenteAgentesService.VERIFICACOES_COLUNAS_LISTA);
+    const from = sql.raw(GerenteAgentesService.VERIFICACOES_FROM);
+    const [countRows] = await db.execute(sql`SELECT COUNT(*) AS total FROM ${from} ${where}`);
+    const total = Number((countRows as unknown as Array<{ total?: number | string }>)[0]?.total ?? 0);
+    const offset = (page - 1) * pageSize;
+    const [rows] = await db.execute(
+      sql`SELECT ${colunas} FROM ${from} ${where} ORDER BY pv.created_at DESC, pv.id DESC LIMIT ${pageSize} OFFSET ${offset}`,
+    );
+    const items = rows as unknown as Array<Record<string, unknown>>;
+    const batchIds = items.map((item) => String(item.batch_id ?? '')).filter(Boolean);
+    const tarefasPorLote = await this.tarefasPorBatchIds(db, batchIds);
+    return {
+      items: items.map((item) => ({
+        ...item,
+        tarefas: tarefasPorLote[String(item.batch_id ?? '')] ?? [],
+      })),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  /**
+   * GET motor-v3/verificacoes-pos-deploy/:id — detalhe com verdict_json
+   * COMPLETO (raw com quebras preservadas, parseable, status, findings; healedNote
+   * SOMENTE se existir no JSON — passthrough de compatibilidade futura, nunca
+   * fabricado), auditoria do lote (deploy_batches + tarefas) e referências
+   * best-effort (consoleSession/mission — hoje não persistidas, ver doc).
+   *
+   * Tolerâncias (sem derrubar a rota com 500):
+   *  - verdict_json inválido (JSON malformado ou não-objeto) → verdict=null +
+   *    verdictParseError=true (a UI exibe o badge 'não parseável');
+   *  - shape de verificação manual {status:'MANUAL', manualVerificationRequired:true}
+   *    (PostDeployVerifier) → exposto como persistido (verdict + manual=true),
+   *    sem raw/parseable fabricados.
+   */
+  async detalharVerificacaoPosDeploy(id: number) {
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new BadRequestException(`Parâmetro 'id' inválido: ${String(id)}.`);
+    }
+    const db = await this.dbDoMotor();
+    const colunas = sql.raw(GerenteAgentesService.VERIFICACOES_COLUNAS_DETALHE);
+    const from = sql.raw(GerenteAgentesService.VERIFICACOES_FROM);
+    const [rows] = await db.execute(sql`SELECT ${colunas} FROM ${from} WHERE pv.id = ${id} LIMIT 1`);
+    const row = (rows as unknown as Array<Record<string, unknown>>)[0];
+    if (!row) throw new NotFoundException('Verificação pós-deploy não encontrada');
+
+    const { verdict_json: verdictJsonRaw, ...auditoria } = row;
+
+    // Parse tolerante: JSON inválido não derruba a rota (flag explícita).
+    // Shape MANUAL (verificação manual do PostDeployVerifier) é tolerado sem
+    // raw/parseable — exposto como persistido, sem fabricar campos.
+    let verdict: Record<string, unknown> | null = null;
+    let verdictParseError = false;
+    if (verdictJsonRaw !== null && verdictJsonRaw !== undefined) {
+      try {
+        const parsed = JSON.parse(String(verdictJsonRaw)) as unknown;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          verdict = parsed as Record<string, unknown>;
+        } else {
+          verdictParseError = true;
+        }
+      } catch {
+        verdictParseError = true;
+      }
+    }
+    const manual = this.ehVerificacaoManual(verdict);
+
+    // consoleSession/mission: best-effort. Hoje NÃO são persistidos (a
+    // referência à sessão do monitor 'analysis-monitor-<model>-<taskId>-b<executionId>'
+    // contém timestamp não gravado em dado persistido; motor_agent_sessions é keyed
+    // por subtarefa). Se um futuro gravador incluir a referência no verdict_json,
+    // este passthrough a expõe automaticamente — sem schema novo.
+    const consoleSession =
+      verdict !== null && typeof verdict['consoleSession'] === 'string' ? verdict['consoleSession'] : null;
+    const mission =
+      verdict !== null && typeof verdict['mission'] === 'string' ? verdict['mission'] : null;
+
+    const tarefasPorLote = await this.tarefasPorBatchIds(
+      db,
+      [String(row.batch_id ?? '')].filter(Boolean),
+    );
+
+    return {
+      ...auditoria,
+      verdict,
+      verdictParseError,
+      manual,
+      tarefas: tarefasPorLote[String(row.batch_id ?? '')] ?? [],
+      consoleSession,
+      mission,
+    };
+  }
+
   private async catalogEntry(chave: string) {
     const entry = AGENT_PROMPT_CATALOG.find((item) => item.key === chave);
     if (!entry) throw new BadRequestException(`Prompt desconhecido: ${chave}`);

@@ -80,6 +80,7 @@ describe("registry de telas custom", () => {
       "gerenteagentes-motor-v3-tabelas",
       "gerenteagentes-test-history",
       "gerenteagentes-monitor-solucoes",
+      "gerenteagentes-verificacoes-pos-deploy",
       "gerenteagentes-relatorios-modelos",
       "gerenteagentes-calibracao-modelos",
       "gerenteagentes-configuracoes",
