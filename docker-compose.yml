@@ -414,10 +414,16 @@ services:
       # Scripts versionados (fonte de verdade) — atualizam sem rebuild da imagem.
       - ./projects/marketingglobal/scripts/backup-marketingglobal.sh:/usr/local/bin/backup-marketingglobal.sh:ro
       - ./projects/marketingglobal/scripts/restore-marketingglobal.sh:/usr/local/bin/restore-marketingglobal.sh:ro
+      - ./projects/marketingglobal/scripts/backup-healthcheck.sh:/usr/local/bin/backup-healthcheck.sh:ro
       # Destino dos backups (bind-mount no host).
       - ${BACKUP_HOST_DIR:-./data/backups-marketingglobal}:/data/backups-marketingglobal:rw
     healthcheck:
-      test: ["CMD-SHELL", "test -n \"$$(ls -A /data/backups-marketingglobal 2>/dev/null | head -1)\""]
+      # Saudável quando o ÚLTIMO ciclo reportou RESTORE_OK e o dump mais
+      # recente tem conteúdo válido (>=BACKUP_MIN_DUMP_BYTES, gzip íntegro,
+      # fresco) — não basta existir arquivo no destino (herança 14/12:
+      # healthcheck cego aprovava dump de 20B). Script versionado, atualiza
+      # sem rebuild.
+      test: ["CMD-SHELL", "/usr/local/bin/backup-healthcheck.sh"]
       interval: 1m
       timeout: 10s
       retries: 3

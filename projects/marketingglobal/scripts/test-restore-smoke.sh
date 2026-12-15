@@ -35,6 +35,12 @@ for a in "$@"; do case "$a" in --*) ;; *) sql="$sql $a";; esac; done
 case "$sql" in
   *"DROP DATABASE"*|*"CREATE DATABASE"*) exit 0 ;;
 esac
+# Restore em scratch: stream de DDL/DML via stdin (mysql real lê tudo) —
+# consome por completo para não provocar SIGPIPE no sed do pipeline.
+if [ "$#" -eq 6 ]; then
+  cat >/dev/null 2>&1 || true
+  exit 0
+fi
 if echo "$sql" | grep -q "information_schema.tables"; then
   if echo "$sql" | grep -q "SUM(data_length"; then echo 12345; else
     printf 'campanhas\nbriefs\npecas\njobs\nassets\npublicacoes\n'
@@ -51,7 +57,7 @@ cat > "$SHIM/mysqldump" <<'EOF'
 {
   echo "-- MySQL dump fake (teste de fumaça do restore)"
   echo "CREATE TABLE campanhas (id INT);"
-  for i in $(seq 1 40); do echo "INSERT INTO campanhas VALUES ($i, 'campanha de teste número $i');"; done
+  for i in $(seq 1 100); do echo "INSERT INTO campanhas VALUES ($i, 'campanha de teste número $i com texto maior para dump plausível $RANDOM$RANDOM');"; done
   echo "-- fim"
 }
 exit 0
@@ -128,5 +134,27 @@ fi
 echo "$ADU_OUT" | grep -q "divergente (sha256)" || { echo "FALHOU: sem diagnóstico de sha256 divergente"; exit 1; }
 echo "MANIFEST_ADULTERADO_FAIL_OK"
 rm -rf "$W2"
+
+echo "== 5) negativo: dump vazio (header gzip de 20B) detectado =="
+# Herança 14/12: dump de 20B (gzip de header vazio) não pode passar como
+# backup válido — healthcheck por conteúdo e o próprio restore devem
+# rejeitar. Aqui: cópia sintética do backup com dump de 20B.
+W3="$(mktemp -d)"
+mkdir -p "$W3/marketingglobal-vazio"
+D20="$W3/marketingglobal-vazio/db-projeto_teste-20261215-000000.sql.gz"
+printf 'x%.0s' {1..20} > "$D20"
+printf '{\n  "dumpArquivo": "db-projeto_teste-20261215-000000.sql.gz",\n  "dumpBytes": 20\n}\n' \
+  > "$W3/marketingglobal-vazio/metadados.json"
+set +e
+VAZ_OUT="$("$RESTORE_SCRIPT" --backup-dir "$W3/marketingglobal-vazio" --skip-assets 2>&1)"
+VAZ_RC=$?
+set -e
+if [ $VAZ_RC -eq 0 ]; then
+  echo "FALHOU: restore deveria reprovar dump de 20B (exit != 0)"; echo "$VAZ_OUT" | tail -5; exit 1
+fi
+echo "$VAZ_OUT" | grep -qE "corrompido|vazio|dump" \
+  || { echo "FALHOU: sem diagnóstico claro de dump vazio/corrompido"; exit 1; }
+echo "DUMP_VAZIO_REPROVADO_PELO_RESTORE_OK"
+rm -rf "$W3"
 
 echo "SMOKE_RESTORE_OK"

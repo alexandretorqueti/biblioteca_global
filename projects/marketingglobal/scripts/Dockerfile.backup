@@ -26,6 +26,7 @@ RUN set -eux; \
 
 COPY --chmod=0755 projects/marketingglobal/scripts/backup-marketingglobal.sh /usr/local/bin/backup-marketingglobal.sh
 COPY --chmod=0755 projects/marketingglobal/scripts/restore-marketingglobal.sh /usr/local/bin/restore-marketingglobal.sh
+COPY --chmod=0755 projects/marketingglobal/scripts/backup-healthcheck.sh /usr/local/bin/backup-healthcheck.sh
 
 # Agendador diário: roda o backup na subida do container e a cada
 # BACKUP_INTERVAL_SECONDS (default 24h). Em seguida encadeia o teste de
