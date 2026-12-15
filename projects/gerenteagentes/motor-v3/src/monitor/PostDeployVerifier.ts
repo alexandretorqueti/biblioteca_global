@@ -18,6 +18,8 @@ interface BatchTaskContext extends RowDataPacket {
   projeto_id: number
   project_slug: string
   repo_path: string
+  /** Agente do projeto (mesma fonte do monitor de bloqueios). */
+  agent_id: string
   criterios_aceite: string | null
 }
 
@@ -41,11 +43,13 @@ export const BATCH_TASKS_SQL = `
               t.projeto_id,
               pc.slug AS project_slug,
               pmc.repo_path,
+              COALESCE(NULLIF(a.openclaw_agent_id,''), 'biblioteca-global') AS agent_id,
               NULL AS criterios_aceite
          FROM deploy_requests dr
          JOIN tarefas t ON t.id = dr.tarefa_id
          JOIN projetos_captados pc ON pc.id = t.projeto_id
          JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
+         LEFT JOIN agentes a ON a.id = pc.agente_id
         WHERE dr.batch_id = ?`
 
 interface SubtaskRow extends RowDataPacket {
@@ -250,7 +254,12 @@ export class PostDeployVerifier {
         worktreePath: '', // Verificação pós-deploy não precisa de worktree
         branchName: '',
         baseCommitSha: '',
-        agentId: 'monitor-pos-deploy',
+        // Decisão Alexandre 2026-12-15: o monitor pós-deploy é o MESMO agente do
+        // projeto já registrado no Gateway (agentes.openclaw_agent_id — mesma fonte
+        // do MonitorResolutionConsumer). O id hardcoded 'monitor-pos-deploy' não
+        // existe no openclaw.json: a sessão era criada mas o envio de mensagem
+        // morria em HTTP 500 "Unknown agent id", mantendo todo veredito vazio.
+        agentId: (tasks[0]!.agent_id || '').trim() || 'biblioteca-global',
         db: null,
         // Console API injetada pelo construtor (era literal `null` desde a
         // 1ª implementação — causa raiz dos 109 failed + 54 pending sem

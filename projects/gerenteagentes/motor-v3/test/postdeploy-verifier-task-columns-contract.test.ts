@@ -43,4 +43,13 @@ describe('contrato de colunas de PostDeployVerifier.loadBatchTasks', () => {
     expect(BATCH_TASKS_SQL).not.toMatch(/t\.criterios_aceite/);
     expect(BATCH_TASKS_SQL).toMatch(/NULL AS criterios_aceite/);
   });
+
+  it('resolve o agente do monitor pelo projeto (decisão 2026-12-15 — sem agente paralelo)', () => {
+    // O verificador deve reutilizar o agente já registrado do projeto
+    // (agentes.openclaw_agent_id via projetos_captados.agente_id), com o mesmo
+    // fallback do MonitorResolutionConsumer — nunca um agentId inexistente no
+    // Gateway (HTTP 500 "Unknown agent id" → veredito vazio).
+    expect(BATCH_TASKS_SQL).toContain('LEFT JOIN agentes a ON a.id = pc.agente_id');
+    expect(BATCH_TASKS_SQL).toContain("COALESCE(NULLIF(a.openclaw_agent_id,''), 'biblioteca-global') AS agent_id");
+  });
 });

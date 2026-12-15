@@ -37,7 +37,10 @@ interface MockVerificationRow {
   retry_count: number
 }
 
-function createMockPool(state: { verifications: MockVerificationRow[]; nextId: number }) {
+function createMockPool(
+  state: { verifications: MockVerificationRow[]; nextId: number },
+  taskRowOverride?: Record<string, unknown>,
+) {
   const pool = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       const sqlLower = sql.toLowerCase().trim()
@@ -91,7 +94,9 @@ function createMockPool(state: { verifications: MockVerificationRow[]; nextId: n
           projeto_id: 1,
           project_slug: 'test-project',
           repo_path: '/tmp/repo',
+          agent_id: 'programador-senior',
           criterios_aceite: null,
+          ...taskRowOverride,
         }]]
       }
 
@@ -135,9 +140,9 @@ function createWorker(result: Partial<WorkerResult>) {
   } as unknown as Pick<WorkerLauncher, 'executeTask'> & { executeTask: ReturnType<typeof vi.fn> }
 }
 
-function createMocks() {
+function createMocks(taskRowOverride?: Record<string, unknown>) {
   const state = { verifications: [] as MockVerificationRow[], nextId: 1 }
-  const pool = createMockPool(state)
+  const pool = createMockPool(state, taskRowOverride)
   const records: Array<{ key: string; evento: string; payload: Record<string, unknown> }> = []
   const events: TaskEventSink = {
     record: vi.fn(async (key: string, evento: string, _actor: string, payload: Record<string, unknown>) => {
@@ -190,8 +195,21 @@ describe('PostDeployVerifier — injeção da Console API e alerta de parede fí
     const execution = (worker.executeTask as ReturnType<typeof vi.fn>).mock.calls[0][0] as Record<string, unknown>
     expect(execution.consoleApi).toBe(consoleApi)
     expect(execution.consoleApi).not.toBeNull()
-    expect(execution.agentId).toBe('monitor-pos-deploy')
+    expect(execution.agentId).toBe('programador-senior') // agente do projeto, não id inexistente
     expect(m.state.verifications[0]!.status).toBe('consistent')
+  })
+
+  it('sem agente no projeto cai no fallback biblioteca-global (nunca agente inexistente)', async () => {
+    const m = createMocks({ agent_id: '' })
+    const worker = createWorker({ response: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+    const verifier = new PostDeployVerifier(
+      m.pool, worker, m.prompts, m.events, m.notifier, m.logger,
+      undefined, undefined, undefined,
+      { createSession: vi.fn() },
+    )
+    await verifier.handle(successMessage('batch-fallback-agent'))
+    const execution = (worker.executeTask as ReturnType<typeof vi.fn>).mock.calls[0][0] as Record<string, unknown>
+    expect(execution.agentId).toBe('biblioteca-global')
   })
 
   it('INCONCLUSIVO com raw vazio dispara notificação durável + auditoria com error/attempts/model', async () => {
