@@ -1,0 +1,38 @@
+-- Migration: estado 'running' em motor_postdeploy_verifications.status (subtarefa 2184, 2026-12-15).
+--
+-- POR QUE
+--   O claim de RETRY da verificação pós-deploy precisa de um estado
+--   intermediário ATÔMICO entre 'pending' (aguardando execução) e o status
+--   terminal. Sem ele, a mensagem `DEPLOY_BATCH_SUCCEEDED` com `retry:true`
+--   sobre uma linha pending/retry_count>0 não tem como se distinguir de uma
+--   duplicata concorrente: o INSERT IGNORE (claim do primeiro processamento)
+--   sempre devolve affectedRows=0 porque a linha já existe — foi exatamente
+--   assim que a linha 457 do incidente batch 1929 ficou pending/retry_count=1
+--   PARA SEMPRE (mensagem retry publicada 15/12 17:13Z nunca executou).
+--   Um CAS por `updated_at` não resolve: a coluna é DATETIME de resolução de
+--   SEGUNDO (0082) e o claim perderia/falaria conforme o relógio (loteria de
+--   timing). Com 'running', o claim é um único UPDATE condicional determinístico:
+--   `SET status='running' WHERE batch_id=? AND status='pending' AND retry_count>0`
+--   — affectedRows>0 = venceu; duplicata vê 'running' e salta.
+--
+-- ORFÃS 'running'
+--   Se o processo morre no meio da execução retryada, a linha fica 'running'.
+--   A retomada level-triggered (bootScan/resumePendingRetries no
+--   PostDeployVerifier) reaproveita exatamente este estado: linhas 'running'
+--   com updated_at mais velho que timeoutMs + margem são re-pendenciadas e
+--   re-executadas. Nenhum outro consumidor lê a tabela (verificado via grep
+--   no repo — apenas PostDeployVerifier e testes).
+--
+-- SEGURANÇA
+--   Aditivo ao ENUM: valores existentes preservados, default permanece
+--   'pending', sem backfill (nenhuma linha pode estar 'running' antes do
+--   código que escreve este estado). Re-execução idempotente (MODIFY com o
+--   mesmo enum é no-op).
+--
+-- ROLLBACK DOCUMENTADO (não executado):
+--   UPDATE motor_postdeploy_verifications SET status='failed' WHERE status='running';
+--   ALTER TABLE motor_postdeploy_verifications MODIFY COLUMN status
+--     ENUM('pending','consistent','incongruent','inconclusive','failed') NOT NULL DEFAULT 'pending';
+
+ALTER TABLE `motor_postdeploy_verifications`
+  MODIFY COLUMN `status` ENUM('pending', 'running', 'consistent', 'incongruent', 'inconclusive', 'failed') NOT NULL DEFAULT 'pending';

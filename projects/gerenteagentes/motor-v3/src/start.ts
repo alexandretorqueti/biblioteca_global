@@ -1108,6 +1108,16 @@ async function start() {
     void postDeployVerifier.bootScan().catch(error => {
       console.error('[Motor v3] PostDeployVerifier.bootScan falha inesperada:', error instanceof Error ? error.message : String(error))
     })
+    // Retomada level-triggered de retries pendentes/órfaos (tarefa
+    // postdeploy-done-marker-preservar-veredito, 2026-12-15): reemite retry
+    // para linhas pending retry_count>0 de batches succeeded <48h e re-pendencia
+    // linhas 'running' órfãs vencidas (processo morto no meio da execução
+    // retryada). Regra MEMORY 2026-12-04 — evento perdido no swap de container
+    // não pode deixar a verificação pending/running para sempre. Estritamente
+    // restrito a retry_count>0 (linhas históricas intocadas). Nunca lança.
+    void postDeployVerifier.resumePendingRetries().catch(error => {
+      console.error('[Motor v3] PostDeployVerifier.resumePendingRetries falha inesperada:', error instanceof Error ? error.message : String(error))
+    })
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
     // da instância anterior entre deploy confirmado e varredura completa; o

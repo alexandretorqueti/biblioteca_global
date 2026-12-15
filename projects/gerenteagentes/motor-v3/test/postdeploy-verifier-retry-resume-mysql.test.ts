@@ -1,0 +1,423 @@
+// @vitest-environment node
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import type { Pool } from 'mysql2/promise'
+import {
+  createScratchDatabase,
+  createScratchPool,
+  dropScratchDatabase,
+  resolveMotorMySqlEnv,
+  applyScratchSchema,
+  type MotorMySqlEnv,
+} from './mysql-regression-support.js'
+import { PostDeployVerifier, POSTDEPLOY_VERIFIER_TEST_DDL } from '../src/monitor/PostDeployVerifier.js'
+import { insertOutboxMessage } from '../src/queue/outboxInsert.js'
+import type { PostDeployPromptResolver } from '../src/monitor/PostDeployPromptResolver.js'
+import type { QueueMessage } from '../src/queue/index.js'
+import type { WorkerLauncher, WorkerResult } from '../src/worker-launcher/WorkerLauncher.js'
+import type { TaskEventSink } from '../src/coordinator/TaskEventRecorder.js'
+import type { MonitorHumanNotifier } from '../src/monitor/HumanNotifier.js'
+
+/**
+ * Tarefa "Parede ::DONE:: da verificação pós-deploy" (subtarefa 2184,
+ * 2026-12-15) — regressão do PostDeployVerifier contra MySQL REAL:
+ *
+ * (a) Veredito parseável (VEREDITO: INCONGRUENTE + finding) SEM ::DONE::
+ *     chega com success:false (exaustão por marcador) → veredito é
+ *     PERSISTIDO E APLICADO (status incongruent, verdict_json.raw preenchido,
+ *     tarefa corretiva criada), aviso de protocolo postdeploy_verdict_
+ *     without_done_marker registrado e alerta postdeploy_inconclusive_no_raw
+ *     NÃO disparado. Payload real do incidente (batch 1929, linha 457).
+ *
+ * (b) Mensagem DEPLOY_BATCH_SUCCEEDED retry:true sobre linha pending com
+ *     retry_count>0 → claim CAS pending→running (migration 0138) sucede e a
+ *     verificação RE-executa; mensagem duplicada concorrente vê 'running' e
+ *     salta (affectedRows=0), sem execução paralela. Exaustão: 2º
+ *     INCONCLUSIVO (retry_count==maxRetries) notifica humano e NÃO reagenda
+ *     (o retry_count preservado no persist garante o esgotamento).
+ *
+ * (c) Retomada level-triggered (resumePendingRetries + bootScan): linhas
+ *     pending com retry_count>0 de batches succeeded <48h reemitem retry;
+ *     'running' ÓRFÃ vencida (updated_at além de timeoutMs+margem) é
+ *     re-pendenciada e re-executada; 'running' viva NÃO é tocada. Linhas
+ *     HISTÓRICAS pending retry_count=0 (~54 linhas do incidente) ficam
+ *     intocadas; retry fora da janela de 48h também.
+ *
+ * (d) Raw realmente vazio → alerta postdeploy_inconclusive_no_raw continua
+ *     disparando (comportamento do incidente 2026-12-13 preservado).
+ *
+ * SUÍTE DE AMBIENTE: MySQL real via database scratch isolada; falha alto sem
+ * MySQL (mesmo padrão de postdeploy-done-protocol-migration-0137-mysql.test.ts).
+ */
+
+/** Resposta real do incidente (batch 1929, 15/12): monitor inspecionou produção
+ *  por ~14min e emitiu VEREDITO parseável, mas a sessão terminou sem ::DONE::
+ *  e o WorkerLauncher devolveu success=false com response preservada (8778
+ *  chars) após o fix da subtarefa 2. */
+const INCIDENT_RESPONSE = `Inspecionei a produção: bundle servido em 375×667, cofre intacto, backups recentes, DB acessível.
+
+VEREDITO: INCONGRUENTE
+
+## Findings
+
+### Tarefa: task-001
+- Descrição: Botão "Regenerar" do drawer da peça 7 fica invisível no viewport 375×667.
+- Evidência: inspeção empírica do bundle em produção (browser 375×667); o botão existe no DOM mas está fora do viewport por overflow.
+- Severidade: medium`
+
+function createMessage(batchId: string, overrides?: Partial<QueueMessage>): QueueMessage {
+  return {
+    messageId: `msg-${batchId}-${Math.random().toString(36).slice(2, 8)}`,
+    type: 'DEPLOY_BATCH_SUCCEEDED',
+    taskId: '',
+    executionId: `exec-${batchId}-${Date.now()}`,
+    timestamp: new Date().toISOString(),
+    payload: { batchId },
+    attempt: 1,
+    ...overrides,
+  }
+}
+
+describe('PostDeployVerifier — veredito sem ::DONE:: + retry com retomada real (subtarefa 2184)', () => {
+  let env: MotorMySqlEnv
+  let scratch: { database: string; admin: import('mysql2/promise').Connection } | null = null
+  let pool: Pool
+
+  beforeAll(async () => {
+    env = resolveMotorMySqlEnv()
+    scratch = await createScratchDatabase(env)
+    pool = createScratchPool(env, scratch.database)
+    await applyScratchSchema(pool)
+    for (const ddl of POSTDEPLOY_VERIFIER_TEST_DDL) {
+      for (const statement of ddl.split(';').map(s => s.trim()).filter(Boolean)) {
+        await pool.query(statement)
+      }
+    }
+    // Seed mínimo para loadBatchTasks (BATCH_TASKS_SQL): deploy_requests →
+    // tarefas → projetos_captados → projeto_motor_config (+ agentes LEFT JOIN).
+    await pool.query(
+      `INSERT INTO agentes (id, nome, openclaw_agent_id) VALUES (1, 'Marketing Global', 'marketing-global')`,
+    )
+    await pool.query(
+      `INSERT INTO projetos_captados (id, nome, slug, agente_id) VALUES (1, 'Projeto Teste', 'test-project', 1)`,
+    )
+    await pool.query(
+      `INSERT INTO projeto_motor_config (projeto_id, repo_path, branch_trabalho, build_command, unit_test_command)
+       VALUES (1, '/tmp/repo', 'main', 'npm run build', 'npm test')`,
+    )
+    await pool.query(
+      `INSERT INTO tarefas (id, projeto_id, titulo, descricao, external_id)
+       VALUES (1, 1, 'Tarefa origem', 'Descrição', 'task-001')`,
+    )
+    // Cadeia MONITOR do projeto (registerMonitorExecution/monitorModels) e
+    // limite de capacidade ausente (motor_provider_limits vazio ⇒ capacidade
+    // irrestrita, caminho canônico de provider sem limite configurado).
+    await pool.query(
+      `INSERT INTO project_model_selection (project_slug, tipo, ordem, provider, model, enabled)
+       VALUES ('test-project', 'MONITOR', 1, 'vllm', 'test-model', true)`,
+    )
+  })
+
+  afterAll(async () => {
+    if (pool) await pool.end().catch(() => undefined)
+    if (scratch) await dropScratchDatabase(scratch.admin, scratch.database).catch(() => undefined)
+  })
+
+  let seedGeneration = 0
+
+  async function seedBatch(batchId: string, finishedAtOffsetHours = 2): Promise<void> {
+    seedGeneration += 1
+    await pool.query(
+      `INSERT INTO deploy_requests (tarefa_id, repo_path, requested_commit, base_branch, status, batch_id, generation)
+       VALUES (1, '/tmp/repo', 'abc1234', 'main', 'succeeded', ?, ?)`,
+      [batchId, seedGeneration],
+    )
+    await pool.query(
+      `INSERT INTO deploy_batches (batch_id, repo_path, base_branch, expected_commit, status, finished_at)
+       VALUES (?, '/tmp/repo', 'main', 'abc1234', 'succeeded', DATE_SUB(NOW(), INTERVAL ? HOUR))`,
+      [batchId, finishedAtOffsetHours],
+    )
+  }
+
+  async function seedPendingRetryRow(batchId: string, retryCount: number, status = 'pending', updatedAtMinutesAgo?: number): Promise<void> {
+    await pool.query(
+      `INSERT INTO motor_postdeploy_verifications (batch_id, status, verdict_json, retry_count, created_at, updated_at)
+       VALUES (?, ?, NULL, ?, NOW(), COALESCE(DATE_SUB(NOW(), INTERVAL ? MINUTE), NOW()))`,
+      [batchId, status, retryCount, updatedAtMinutesAgo ?? null],
+    )
+  }
+
+  function buildVerifier(opts: {
+    workerResponse: string
+    workerSuccess?: boolean
+    workerError?: string
+    events?: { record: ReturnType<import('vitest').Fn> }
+    notifier?: { notify: ReturnType<import('vitest').Fn> }
+  }): PostDeployVerifier {
+    const worker = {
+      executeTask: async () => ({
+        success: opts.workerSuccess ?? true,
+        response: opts.workerResponse,
+        attempts: 1,
+        model: 'test-model',
+        error: opts.workerError ?? null,
+      } satisfies WorkerResult),
+    } as unknown as Pick<WorkerLauncher, 'executeTask'>
+    const prompts = { resolve: async () => ({ text: 'prompt', promptId: 1, versionId: 1, executionRowId: 1 }) } as unknown as PostDeployPromptResolver
+    const events = (opts.events?.record
+      ? { record: opts.events.record }
+      : { record: async () => undefined }) as unknown as TaskEventSink
+    const notifier = (opts.notifier?.notify
+      ? { notify: opts.notifier.notify }
+      : { notify: async () => undefined }) as unknown as MonitorHumanNotifier
+    return new PostDeployVerifier(pool, worker, prompts, events, notifier)
+  }
+
+  async function getVerification(batchId: string) {
+    const [rows] = await pool.query<Array<{ id: number; status: string; verdict_json: string | null; retry_count: number }>>(
+      'SELECT id, status, verdict_json, retry_count FROM motor_postdeploy_verifications WHERE batch_id = ?',
+      [batchId],
+    )
+    return rows[0] ?? null
+  }
+
+  async function getOutboxMessages(executionIdLike: string) {
+    const [rows] = await pool.query<Array<{ message_id: string; type: string; execution_id: string; payload_json: unknown }>>(
+      'SELECT message_id, type, execution_id, payload_json FROM motor_outbox WHERE execution_id LIKE ?',
+      [`%${executionIdLike}%`],
+    )
+    return rows
+  }
+
+  async function eventCalls(events: { record: ReturnType<import('vitest').Fn> }, evento: string) {
+    return (events.record as ReturnType<import('vitest').Fn>).mock.calls
+      .filter((call: unknown[]) => call[1] === evento)
+  }
+
+  it('(a) veredito INCONGRUENTE parseável sem ::DONE:: (success:false) é registrado e aplicado', async () => {
+    await seedBatch('batch-2184-a')
+    const events = { record: vi.fn(async () => undefined) }
+    const notifier = { notify: vi.fn(async () => undefined) }
+    const verifier = buildVerifier({
+      workerResponse: INCIDENT_RESPONSE,
+      workerSuccess: false, // exaustão por marcador ausente — resposta preservada (subtarefa 2)
+      workerError: 'protocolo: ::DONE:: ausente após rebrief na mesma sessão',
+      events,
+      notifier,
+    })
+
+    await verifier.handle(createMessage('batch-2184-a'))
+
+    const row = await getVerification('batch-2184-a')
+    expect(row).not.toBeNull()
+    // Veredito parseável → status terminal 'incongruent' MESMO com success:false.
+    expect(row!.status).toBe('incongruent')
+    const verdict = JSON.parse(row!.verdict_json!)
+    expect(verdict.status).toBe('INCONGRUENTE')
+    expect(verdict.parseable).toBe(true)
+    expect(verdict.raw).toContain('VEREDITO: INCONGRUENTE')
+    expect(verdict.findings).toHaveLength(1)
+    expect(verdict.findings[0].taskId).toBe('task-001')
+
+    // Aviso de protocolo auditado.
+    const protocolEvents = await eventCalls(events, 'postdeploy_verdict_without_done_marker')
+    expect(protocolEvents).toHaveLength(1)
+
+    // Alerta de raw vazio NÃO dispara (raw tem 8k chars no incidente real).
+    const notifyBlocks = (notifier.notify as ReturnType<import('vitest').Fn>).mock.calls
+      .map((call: unknown[]) => (call[0] as { blockReason?: string })?.blockReason)
+    expect(notifyBlocks).not.toContain('postdeploy_inconclusive_no_raw')
+
+    // Veredito APLICADO: tarefa corretiva criada (applyVerdict INCONGRUENTE).
+    const [corrRows] = await pool.query<Array<{ external_id: string; titulo: string }>>(
+      `SELECT external_id, titulo FROM tarefas WHERE external_id LIKE 'postdeploy-batch-2184-a-%'`,
+    )
+    expect(corrRows).toHaveLength(1)
+    expect(corrRows[0]!.titulo).toContain('Correção pós-deploy')
+  })
+
+  it('(b1) mensagem retry:true sobre linha pending retry_count=1 re-executa via claim atômico', async () => {
+    await seedBatch('batch-2184-b1')
+    await seedPendingRetryRow('batch-2184-b1', 1)
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.handle(createMessage('batch-2184-b1', { payload: { batchId: 'batch-2184-b1', retry: true } }))
+
+    const row = await getVerification('batch-2184-b1')
+    // Re-executou: status terminal consistente (não ficou mais pending).
+    expect(row!.status).toBe('consistent')
+  })
+
+  it('(b2) duplicata concorrente do retry não executa em paralelo (claim CAS pending→running)', async () => {
+    await seedBatch('batch-2184-b2')
+    await seedPendingRetryRow('batch-2184-b2', 1)
+    // Worker bloqueia em barreira: enquanto a primeira execução está viva, a
+    // linha permanece 'running' (claim da migration 0138). A segunda mensagem
+    // vê status≠pending, o UPDATE condicional não casa (affectedRows=0) e a
+    // duplicata salta — sem depender de resolução de relógio/segundo.
+    let release: (() => void) | undefined
+    const barrier = new Promise<void>(resolve => { release = resolve })
+    let executeCalls = 0
+    const worker = {
+      executeTask: async () => {
+        executeCalls += 1
+        await barrier
+        return { success: true, response: 'VEREDITO: CONSISTENTE', attempts: 1, model: 'test-model' } as WorkerResult
+      },
+    } as unknown as Pick<WorkerLauncher, 'executeTask'>
+    const prompts = { resolve: async () => ({ text: 'prompt', promptId: 1, versionId: 1, executionRowId: 1 }) } as unknown as PostDeployPromptResolver
+    const verifier = new PostDeployVerifier(pool, worker, prompts, { record: async () => undefined } as unknown as TaskEventSink, { notify: async () => undefined } as unknown as MonitorHumanNotifier)
+
+    const msg = createMessage('batch-2184-b2', { payload: { batchId: 'batch-2184-b2', retry: true } })
+    const first = verifier.handle(msg)
+    // Pequena pausa garante que a segunda mensagem chegue ao claim enquanto a
+    // primeira ainda segura a execução (linha 'running' na barreira).
+    await new Promise(resolve => setTimeout(resolve, 30))
+    const second = verifier.handle(msg)
+    release!()
+    await Promise.all([first, second])
+
+    expect(executeCalls).toBe(1)
+    const row = await getVerification('batch-2184-b2')
+    expect(row!.status).toBe('consistent')
+  })
+
+  it('(b3) exaustão: 2º INCONCLUSIVO (retry_count==maxRetries) notifica humano e NÃO reagenda', async () => {
+    await seedBatch('batch-2184-b3')
+    await seedPendingRetryRow('batch-2184-b3', 1) // retry já consumido (maxRetries=1)
+    const events = { record: vi.fn(async () => undefined) }
+    const notifier = { notify: vi.fn(async () => undefined) }
+    const verifier = buildVerifier({
+      workerResponse: 'VEREDITO: INCONCLUSIVO\n\n## Findings\n\nSem.',
+      events,
+      notifier,
+    })
+
+    await verifier.handle(createMessage('batch-2184-b3', { payload: { batchId: 'batch-2184-b3', retry: true } }))
+
+    const row = await getVerification('batch-2184-b3')
+    // retry_count preservado no persist (não zerado) ⇒ esgotamento real.
+    expect(row!.status).toBe('inconclusive')
+    expect(row!.retry_count).toBe(1)
+    const notifyBlocks = (notifier.notify as ReturnType<import('vitest').Fn>).mock.calls
+      .map((call: unknown[]) => (call[0] as { blockReason?: string })?.blockReason)
+    expect(notifyBlocks).toContain('postdeploy_inconclusivo')
+    // Nenhuma nova mensagem de retry no outbox para este batch.
+    const [outboxRows] = await pool.query<Array<{ id: number }>>(
+      `SELECT id FROM motor_outbox WHERE execution_id LIKE '%batch-2184-b3-retry%'`,
+    )
+    expect(outboxRows).toHaveLength(0)
+    expect(await eventCalls(events, 'postdeploy_inconclusivo_notified')).toHaveLength(1)
+  })
+
+  it('(c1) resumePendingRetries reemite retry para linha pending retry_count>0 <48h', async () => {
+    await seedBatch('batch-2184-c1', 5)
+    await seedPendingRetryRow('batch-2184-c1', 1)
+    await pool.query(`DELETE FROM motor_outbox WHERE execution_id LIKE '%batch-2184-c1%'`)
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE' })
+
+    await verifier.resumePendingRetries()
+
+    const messages = await getOutboxMessages('postdeploy-retry-scan-batch-2184-c1')
+    expect(messages).toHaveLength(1)
+    expect(messages[0]!.type).toBe('DEPLOY_BATCH_SUCCEEDED')
+    expect(JSON.parse(String((messages[0]!.payload_json as { retry?: boolean }).retry ?? 'false'))).toBe(true)
+  })
+
+  it('(c2) resumePendingRetries NÃO toca linha histórica pending retry_count=0 nem retry fora de 48h', async () => {
+    await seedBatch('batch-2184-c2-hist')
+    await seedPendingRetryRow('batch-2184-c2-hist', 0) // ~54 linhas históricas do incidente
+    await seedBatch('batch-2184-c2-old', 72) // fora da janela de 48h
+    await seedPendingRetryRow('batch-2184-c2-old', 2)
+    await pool.query(`DELETE FROM motor_outbox WHERE execution_id LIKE '%batch-2184-c2%'`)
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE' })
+
+    await verifier.resumePendingRetries()
+
+    // Nenhuma mensagem de retomada para os batches c2: histórico retry_count=0
+    // intocado e retry fora da janela de 48h intocado. A proteção contra
+    // reexecução dupla entre scans é o claim CAS pending→running no
+    // consumidor — a re-emissão em si é idempotente por ser apenas um hint.
+    const [rows] = await pool.query<Array<{ execution_id: string }>>(
+      `SELECT execution_id FROM motor_outbox WHERE execution_id LIKE '%batch-2184-c2%'`,
+    )
+    expect(rows).toHaveLength(0)
+    // Linhas permanecem pending (intocadas).
+    expect((await getVerification('batch-2184-c2-hist'))!.status).toBe('pending')
+    expect((await getVerification('batch-2184-c2-old'))!.status).toBe('pending')
+  })
+
+  it('(c3) boot scan processa linha pending retry_count>0 (re-emite claim de retry e re-executa)', async () => {
+    await seedBatch('batch-2184-c3', 1)
+    await seedPendingRetryRow('batch-2184-c3', 1)
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.bootScan()
+
+    const row = await getVerification('batch-2184-c3')
+    expect(row!.status).toBe('consistent')
+  })
+
+  it('(c4) boot scan recupera linha running ÓRFÃ vencida (processo morto no meio da execução)', async () => {
+    await seedBatch('batch-2184-c4', 1)
+    // 'running' com updated_at 60min atrás ≫ timeoutMs (15min) + margem (5min)
+    await seedPendingRetryRow('batch-2184-c4', 1, 'running', 60)
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.bootScan()
+
+    const row = await getVerification('batch-2184-c4')
+    expect(row!.status).toBe('consistent')
+  })
+
+  it('(c5) boot scan/retomada NÃO quebram execução viva: running com updated_at novo fica intocada', async () => {
+    await seedBatch('batch-2184-c5', 1)
+    // 'running' recém-claimada (updated_at=NOW) — dentro de timeoutMs+margem.
+    await seedPendingRetryRow('batch-2184-c5', 1, 'running')
+    let executeCalls = 0
+    const worker = {
+      executeTask: async () => {
+        executeCalls += 1
+        return { success: true, response: 'VEREDITO: CONSISTENTE', attempts: 1, model: 'test-model' } as WorkerResult
+      },
+    } as unknown as Pick<WorkerLauncher, 'executeTask'>
+    const prompts = { resolve: async () => ({ text: 'prompt', promptId: 1, versionId: 1, executionRowId: 1 }) } as unknown as PostDeployPromptResolver
+    const verifier = new PostDeployVerifier(pool, worker, prompts, { record: async () => undefined } as unknown as TaskEventSink, { notify: async () => undefined } as unknown as MonitorHumanNotifier)
+
+    await verifier.bootScan()
+    await verifier.resumePendingRetries()
+
+    expect(executeCalls).toBe(0)
+    const row = await getVerification('batch-2184-c5')
+    expect(row!.status).toBe('running')
+    const [outboxRows] = await pool.query<Array<{ id: number }>>(
+      `SELECT id FROM motor_outbox WHERE execution_id LIKE '%batch-2184-c5%'`,
+    )
+    expect(outboxRows).toHaveLength(0)
+  })
+
+  it('(d) raw realmente vazio → alerta postdeploy_inconclusive_no_raw dispara (preservado)', async () => {
+    await seedBatch('batch-2184-d')
+    const events = { record: vi.fn(async () => undefined) }
+    const notifier = { notify: vi.fn(async () => undefined) }
+    const verifier = buildVerifier({
+      workerResponse: '',
+      workerSuccess: false,
+      workerError: 'session_create falhou — Console API indisponível',
+      events,
+      notifier,
+    })
+
+    await verifier.handle(createMessage('batch-2184-d'))
+
+    const notifyBlocks = (notifier.notify as ReturnType<import('vitest').Fn>).mock.calls
+      .map((call: unknown[]) => (call[0] as { blockReason?: string })?.blockReason)
+    expect(notifyBlocks).toContain('postdeploy_inconclusive_no_raw')
+    // Sem veredito parseável não há aviso de protocolo.
+    expect(await eventCalls(events, 'postdeploy_verdict_without_done_marker')).toHaveLength(0)
+    // Fluxo INCONCLUSIVO existente: retry_count 0 < maxRetries 1 → reagenda pending.
+    const row = await getVerification('batch-2184-d')
+    expect(row!.status).toBe('pending')
+    expect(row!.retry_count).toBe(1)
+  })
+})
+
