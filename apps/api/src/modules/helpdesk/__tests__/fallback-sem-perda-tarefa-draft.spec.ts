@@ -205,8 +205,10 @@ describe("HelpDeskService — fallback sem perda da tarefa draft (subtarefa 4)",
     const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
     expect(args[1].titulo).toBe("Adicione a exportação em PDF ao relatório semanal")
     const descricao = String(args[1].descricao)
-    expect(descricao).toContain(RESPOSTA_SEM_CONTRATO)
-    expect(descricao).toContain(`Solicitação original: ${PERGUNTA_ALTERACAO}`)
+    // Ajuste Helpdesk (tarefa-p16-1293): descricao = só a solicitação original;
+    // o texto visível da resposta ao usuário não compõe a tarefa.
+    expect(descricao).toBe(PERGUNTA_ALTERACAO)
+    expect(descricao).not.toContain(RESPOSTA_SEM_CONTRATO)
     expect(args[1].status).toBe("draft")
     expect(args[1].autoStart).toBe(false)
     expect(args[1].ator).toBe("helpdesk:2")

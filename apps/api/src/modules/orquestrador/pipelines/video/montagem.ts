@@ -742,7 +742,11 @@ export class PipelineVideoMontagem {
       meta,
     })
     const assetJpg = await this.persistirAsset(ctx, repo, jpg, {
-      tipo: "thumbnail",
+      // FIX 2026-12-15 (Marketing Global E2E): assets.tipo é enum
+      // ('imagem','video','audio','roteiro','slide_html','outro') — 'thumbnail'
+      // não existe no enum e o INSERT morria com "Data truncated for column
+      // 'tipo'" (montagem falho, classe permanente, na peça 5 rev 3).
+      tipo: "imagem",
       arquivo: `peca${peca.id}-rev${meta.rev}-thumb.jpg`,
       mime: "image/jpeg",
       tema: `thumbnail peca ${peca.id} rev ${meta.rev} (frame do CTA)`,

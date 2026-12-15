@@ -261,7 +261,7 @@ describe("HelpDeskService — matriz R5: vereditor LLM fecha os falsos-negativos
     expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
     const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
     expect(args[1].titulo).toBe("bug na tela agente do pedido")
-    expect(String(args[1].descricao)).toContain(`Solicitação original: ${PERGUNTA_INCIDENTE}`)
+    expect(String(args[1].descricao)).toBe(PERGUNTA_INCIDENTE)
     expect(args[1].status).toBe("draft")
     expect(args[1].autoStart).toBe(false)
     expect(args[1].ator).toBe("helpdesk:2")
@@ -357,7 +357,7 @@ describe("HelpDeskService — matriz R5: vereditor LLM fecha os falsos-negativos
       expect(resultado.ok, pergunta).toBe(true)
       expect(gerenteAgentes.criarTarefa, pergunta).toHaveBeenCalledTimes(1)
       const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
-      expect(String(args[1].descricao), pergunta).toContain(`Solicitação original: ${pergunta}`)
+      expect(String(args[1].descricao), pergunta).toBe(pergunta)
       expect(casoDoEvento(publicarHelpDesk), pergunta).toBe("classifier_sim")
       expect(classificador, pergunta).toHaveBeenCalledWith(pergunta)
       expect(classificador, pergunta).toHaveBeenCalledTimes(1)

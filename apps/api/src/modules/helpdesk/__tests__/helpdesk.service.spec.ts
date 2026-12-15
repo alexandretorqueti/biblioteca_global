@@ -496,10 +496,9 @@ describe("HelpDeskService — criação de tarefa draft (mantida para subtarefa 
     const service = new HelpDeskService(factory, coreDb, bridge, { criarTarefa } as never)
 
     const resultado = await (service as unknown as {
-      criarTarefaDraft(projetoId: number, textoVisivel: string, titulo: string, descricao: string): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string }>
+      criarTarefaDraft(projetoId: number, titulo: string, descricao: string): Promise<{ tarefa: { id: number; externalId: string; status: string }; textoConfirmacao: string }>
     }).criarTarefaDraft(
       6611,
-      "Ao incluir um morador, a unidade não aparece na combo",
       "Unidade não aparece na combo ao incluir morador",
       "Ao incluir um morador, a unidade não aparece na combo",
     )
@@ -726,8 +725,10 @@ describe("HelpDeskService — retry corretivo do contrato (subtarefa 3)", () => 
     expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
     const args = (gerenteAgentes.criarTarefa as ReturnType<typeof vi.fn>).mock.calls[0] as [unknown, Record<string, unknown>]
     expect(args[1].titulo).toBe("Adicionar exportação CSV")
-    expect(String(args[1].descricao)).toContain(RESPOSTA_SEM_CONTRATO)
-    expect(String(args[1].descricao)).toContain("Solicitação original:")
+    // Ajuste Helpdesk (tarefa-p16-1293): a descrição da tarefa é SÓ o texto da
+    // tarefa (contrato do retry) — o texto visível da resposta NÃO entra.
+    expect(String(args[1].descricao)).toBe("Adicionar exportação CSV no relatório")
+    expect(String(args[1].descricao)).not.toContain(RESPOSTA_SEM_CONTRATO)
     expect(args[1].status).toBe("draft")
     expect(args[1].autoStart).toBe(false)
     expect(args[1].ator).toBe("helpdesk:2")

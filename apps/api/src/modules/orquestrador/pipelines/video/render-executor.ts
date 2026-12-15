@@ -548,8 +548,12 @@ export class RenderExecutorSsh implements RenderExecutorMidia {
       const b64 = Buffer.from(pedido.url ?? "", "utf8").toString("base64")
       linhas.push(`t=$(printf '%s' '${b64}' | base64 -d)`)
     }
+    // FIX 2026-12-15 (Marketing Global E2E): args do chrome SEM aspas simples.
+    // Com aspas, '"$t"'/'"$p"' viravam literais no shell remoto (chrome recebia
+    // --screenshot="$p" literal) e a captura morria com exit 1. Os valores não
+    // contêm espaços/aspas (tmpDir sem charset perigoso, id = slug+uuid), então
+    // o split por espaço do shell remoto é seguro.
     const argsChrome = argsChromeHeadless(this.cfg, pedido, '"$t"', '"$p"')
-      .map((a) => `'${a.replace(/'/g, "")}'`)
       .join(" ")
     linhas.push(
       `${bin} ${argsChrome} >/dev/null 2>&1 || true`,

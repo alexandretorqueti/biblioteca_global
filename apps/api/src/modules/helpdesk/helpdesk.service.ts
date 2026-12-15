@@ -497,8 +497,9 @@ export class HelpDeskService implements OnModuleInit {
     // detector classifica a pergunta como solicitação de alteração, a tarefa
     // draft é criada pelo MESMO caminho canônico (criarTarefaDraft →
     // gerenteAgentes.criarTarefa) com titulo = primeira frase da pergunta
-    // (`tituloFallbackTarefa`), descricao = texto visível + transcrição da
-    // pergunta original, ator `helpdesk:<projetoId>` e confirmação sufixada
+    // (`tituloFallbackTarefa`), descricao = só a pergunta original (texto da
+    // tarefa; o texto visível NÃO entra — ajuste Helpdesk 2026-12-15), ator
+    // `helpdesk:<projetoId>` e confirmação sufixada
     // com "(registrada automaticamente)". A guarda anti-duplicidade
     // (`localizarTarefaDraftExistente`) roda dentro de `criarTarefaDraft`
     // e cobre o fallback. Resposta reprocessada (turno anterior) NÃO cria:
@@ -520,10 +521,9 @@ export class HelpDeskService implements OnModuleInit {
       (regexIntencao || vereditoClassificador === "sim" || vereditoClassificador === "indisponivel")
     if (contratoEfetivo || usaFallbackSemPerda) {
       const resultado = contratoEfetivo
-        ? await this.criarTarefaDraft(sessao.projetoId, textoVisivel, contratoEfetivo.titulo, contratoEfetivo.descricao)
+        ? await this.criarTarefaDraft(sessao.projetoId, contratoEfetivo.titulo, contratoEfetivo.descricao)
         : await this.criarTarefaDraft(
             sessao.projetoId,
-            textoVisivel,
             tituloFallbackTarefa(perguntaAncora, textoVisivel),
             perguntaAncora,
             SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE,
@@ -1232,9 +1232,16 @@ export class HelpDeskService implements OnModuleInit {
   // (extração do bloco `criar_tarefa {...}` em `persistirRespostaAgente`)
   // ===========================================================================
 
+  /**
+   * Cria (ou reutiliza) a tarefa draft no motor. `titulo`/`descricao` são o
+   * texto da tarefa em si — contrato `criar_tarefa` emitido pelo agente ou,
+   * no fallback sem perda, a solicitação original do usuário. O texto visível
+   * da resposta ao usuário NÃO compõe a descrição (ajuste Helpdesk,
+   * tarefa-p16-1293, 2026-12-15: a resposta de atendimento poluia a
+   * descrição analisada pelos técnicos).
+   */
   private async criarTarefaDraft(
     projetoId: number,
-    textoVisivel: string,
     titulo: string,
     descricao: string,
     sufixoConfirmacao?: string,
@@ -1270,7 +1277,7 @@ export class HelpDeskService implements OnModuleInit {
         {
           managedProjectId: projetoCaptado.id,
           titulo: titulo.substring(0, 100),
-          descricao: `${textoVisivel}\n\nSolicitação original: ${descricao}`,
+          descricao,
           tipo: "desenvolvimento",
           status: "draft",
           autoStart: false,

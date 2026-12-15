@@ -1,0 +1,445 @@
+# Biblioteca Global v2 — ambiente de desenvolvimento.
+# Etapa 0: apenas o MySQL 8. Em etapa 12 entram os serviços api e web.
+
+services:
+  mysql:
+    image: mysql:8
+    container_name: biblioteca-global-mysql
+    restart: unless-stopped
+    environment:
+      # Variaveis obrigatorias: defina no .env (ver .env.example).
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-core}
+      MYSQL_USER: ${MYSQL_USER:-biblioteca}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    ports:
+      # Porta do HOST: 3307 ja e usada pelo MySQL do Recrescer (ver INFRA.md).
+      - "3308:3306"
+    volumes:
+      - biblioteca-global_mysql-data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD
+        - mysqladmin
+        - ping
+        - -h
+        - localhost
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      network: host
+    restart: unless-stopped
+    extra_hosts:
+      # Permite resolver host.docker.internal (usado por OPENCLAW_CONSOLE_URL)
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Permite que o deploy blue-green use o MySQL já existente pelo host
+      # enquanto uma segunda stack sobe em paralelo.
+      MYSQL_HOST: ${MYSQL_HOST:-mysql}
+      MYSQL_PORT: ${MYSQL_PORT:-3306}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-core}
+      MYSQL_USER: ${MYSQL_USER:-biblioteca}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      AUTH_CODE_SECRET: ${AUTH_CODE_SECRET}
+      # Chave AES-256-GCM do cofre de segredos (macro #11 — REQ-NF-005):
+      # 32 bytes em hex (64 chars), gerada no host com `openssl rand -hex 32`.
+      # Vive APENAS no .env do host — nunca versionar. Obrigatória:
+      # EnvService.required() falha o boot com erro claro se faltar/vazia.
+      COFRE_ENCRYPTION_KEY: ${COFRE_ENCRYPTION_KEY}
+      AUTH_CODE_TTL_MS: ${AUTH_CODE_TTL_MS:-600000}
+      AUTH_MAX_ATTEMPTS: ${AUTH_MAX_ATTEMPTS:-5}
+      AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-3}
+      AUTH_RATE_LIMIT_WINDOW_MS: ${AUTH_RATE_LIMIT_WINDOW_MS:-900000}
+      AUTH_VERIFY_TOKEN_TTL: ${AUTH_VERIFY_TOKEN_TTL:-5m}
+      AUTH_CODE_DEBUG_LOG: ${AUTH_CODE_DEBUG_LOG:-false}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-noreply@globaltecnologia.com.br}
+      PROVISION_TOKEN: ${PROVISION_TOKEN}
+      # Token de serviço do ingest de tarefas por IAs (task-p2-1267). Sem valor,
+      # as rotas /api/gerenteagentes/motor/* respondem 503 — nunca ficam abertas.
+      MOTOR_TASK_INGEST_TOKEN: ${MOTOR_TASK_INGEST_TOKEN:-}
+      FORJADOR_BFF_UPSTREAM: ${FORJADOR_BFF_UPSTREAM:-}
+      FORJADOR_BFF_TOKEN: ${FORJADOR_BFF_TOKEN:-}
+      FORJADOR_AGENT_ID: ${FORJADOR_AGENT_ID:-definicao-personalidade-agentes}
+      FORJADOR_TOKEN: ${FORJADOR_TOKEN}
+      FORJADOR_TIMEOUT_MS: ${FORJADOR_TIMEOUT_MS:-1740000}
+      VENDAS_ACEITE_MANUAL: ${VENDAS_ACEITE_MANUAL:-true}
+      OPENCLAW_CONSOLE_URL: ${OPENCLAW_CONSOLE_URL:-http://host.docker.internal:6280}
+      OPENCLAW_CONSOLE_TOKEN: ${OPENCLAW_CONSOLE_TOKEN:-}
+      MOTOR_DEV_URL: ${MOTOR_DEV_URL:-http://localhost:3010}
+      MOTOR_URL_HOST: ${MOTOR_URL_HOST:-api.tarefas.localhost}
+      API_PORT: 3001
+      # Motor v3 integrado à API
+      MOTOR_VERSION: v3
+      MOTOR_API_PORT: 3010
+      MOTOR_DEPLOY_CALLBACK_TOKEN: ${MOTOR_DEPLOY_CALLBACK_TOKEN:-}
+      DEPLOY_REPO_HOST: ${DEPLOY_REPO_HOST:-/home/alexandre/codigofonte/biblioteca-global}
+      MOTOR_DEPLOY_SSH_TARGET: ${MOTOR_DEPLOY_SSH_TARGET:-alexandre@host.docker.internal}
+      MOTOR_DEPLOY_SSH_IDENTITY: ${MOTOR_DEPLOY_SSH_IDENTITY:-/root/.ssh/id_ed25519}
+      MOTOR_DEPLOY_SCRIPT: ${MOTOR_DEPLOY_SCRIPT:-projects/gerenteagentes/scripts/deploy-blue-green.sh}
+      # Realtime: ingresso de eventos do motor-v3 -> API -> WebSocket do front.
+      # O token precisa ser igual no guard (API) e no publisher (motor) — mesmo container.
+      LIBRARY_REALTIME_EVENTS_TOKEN: ${LIBRARY_REALTIME_EVENTS_TOKEN:-}
+      LIBRARY_REALTIME_EVENTS_URL: ${LIBRARY_REALTIME_EVENTS_URL:-http://localhost:3001/api/internal/realtime/events}
+      MOTOR_MAX_WORKERS: 2
+      # Compat motor-v2 (usado pelo deploy-blue-green.sh para validação/mount).
+      MOTOR_WORKSPACE_ROOT: /data/workspace/projects/agentes/gerenteagentes/worktrees
+      # Raiz dos worktrees do motor-v3 (GitWorktreePreparer/WorkerLauncher). Sem isso o código cai em fallback hardcoded.
+      MOTOR_WORKTREE_ROOT: ${MOTOR_WORKTREE_ROOT:-/data/workspace/projects/agentes/gerenteagentes/worktrees}
+      MOTOR_MYSQL_HOST: ${MOTOR_MYSQL_HOST:-host.docker.internal}
+      MOTOR_MYSQL_PORT: ${MOTOR_MYSQL_PORT:-3308}
+      MOTOR_MYSQL_DATABASE: ${MOTOR_MYSQL_DATABASE:-projeto_640}
+      MOTOR_MYSQL_USER: ${MOTOR_MYSQL_USER:-biblioteca}
+      MOTOR_MYSQL_PASSWORD: ${MOTOR_MYSQL_PASSWORD:-}
+      MOTOR_QUEUE_ENABLED: ${MOTOR_QUEUE_ENABLED:-false}
+      # OrquestradorWorker da esteira de conteúdo (Marketing Global, task-p17-1276):
+      # liga os workers de jobs por projeto no boot da API. Sem o passthrough desta
+      # variável, todo deploy recria o container com a esteira desligada (2026-12-14).
+      ORQUESTRADOR_WORKER_ENABLED: ${ORQUESTRADOR_WORKER_ENABLED:-false}
+      MOTOR_RABBITMQ_URL: ${MOTOR_RABBITMQ_URL:-}
+      MOTOR_RABBITMQ_EXCHANGE: ${MOTOR_RABBITMQ_EXCHANGE:-motor}
+      MOTOR_RABBITMQ_QUEUE: ${MOTOR_RABBITMQ_QUEUE:-motor.commands}
+      MOTOR_RABBITMQ_RETRY_QUEUE: ${MOTOR_RABBITMQ_RETRY_QUEUE:-motor.commands.retry}
+      MOTOR_RABBITMQ_DLQ: ${MOTOR_RABBITMQ_DLQ:-motor.commands.dlq}
+      MOTOR_RABBITMQ_RETRY_DELAY_MS: ${MOTOR_RABBITMQ_RETRY_DELAY_MS:-30000}
+      MOTOR_RABBITMQ_PREFETCH: ${MOTOR_RABBITMQ_PREFETCH:-5}
+      MOTOR_QUEUE_MAX_ATTEMPTS: ${MOTOR_QUEUE_MAX_ATTEMPTS:-3}
+      # Isa Chat
+      ISA_PROJECT_ID: ${ISA_PROJECT_ID:-640}
+      ISA_AGENT_ID: ${ISA_AGENT_ID:-isa}
+      ISA_BFF_UPSTREAM: ${ISA_BFF_UPSTREAM:-}
+      ISA_BFF_TOKEN: ${ISA_BFF_TOKEN:-}
+      ISA_VERIFICATION_SECRET: ${ISA_VERIFICATION_SECRET:-}
+      # Provisionamento: usuário vinculado como admin em todos os projetos novos
+      PLATAFORMA_OWNER_USER_ID: ${PLATAFORMA_OWNER_USER_ID:-1}
+      # Alerta de DLQ do motor no Telegram (DlqReconciler) — reusado pelas notificações da F2
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_DLQ_CHAT_ID: ${TELEGRAM_DLQ_CHAT_ID:-}
+      # Billing / PSP (checkout Mercado Pago + webhooks) — mesmos defaults do
+      # infra/docker/compose.biblioteca.yaml; PSP_ACCESS_TOKEN e
+      # PSP_WEBHOOK_SECRET devem vir do .env da raiz (credenciais reais).
+      PSP_PROVIDER: ${PSP_PROVIDER:-mercadopago}
+      PSP_ACCESS_TOKEN: ${PSP_ACCESS_TOKEN:-}
+      PSP_WEBHOOK_SECRET: ${PSP_WEBHOOK_SECRET:-}
+      PSP_API_URL: ${PSP_API_URL:-https://api.mercadopago.com}
+      PSP_TIMEOUT_MS: ${PSP_TIMEOUT_MS:-10000}
+      # Back_urls do checkout MP da vitrine (tela pública de acompanhamento).
+      # O Mercado Pago exige HTTPS nas back_urls quando auto_return=approved
+      # (senão retorna invalid_auto_return) — em produção VITRINE_WEB_BASE_URL
+      # deve ser https://dominio-publico (ver .env.example).
+      VITRINE_WEB_BASE_URL: ${VITRINE_WEB_BASE_URL:-http://localhost:5174}
+      # notification_url do checkout MP (tarefa 1242 — webhook de pagamento
+      # da vitrine). Vazio = não envia (comportamento antigo); quando
+      # definida, deve ser https:// público da rota /api/vitrine/pagamentos/webhook
+      # (ver .env.example).
+      VITRINE_PSP_NOTIFICATION_URL: ${VITRINE_PSP_NOTIFICATION_URL:-}
+      # Documentos do formulário público da vitrine-ia (mesmo padrão VENDAS_*;
+      # sem mount o diretório é efêmero e os arquivos somem no redeploy).
+      VITRINE_DOCUMENTOS_DIR: ${VITRINE_DOCUMENTOS_DIR:-/data/vitrine-documentos}
+      VITRINE_UPLOAD_MAX_BYTES: ${VITRINE_UPLOAD_MAX_BYTES:-10485760}
+      # E-mails de pedido da vitrine (confirmação + mudança de status) — reusa
+      # o SMTP global. Gate de fase: off por padrão, .env liga quando pronto.
+      VITRINE_EMAIL_PEDIDOS_ENABLED: ${VITRINE_EMAIL_PEDIDOS_ENABLED:-false}
+      # Widget da ISA de vendas na vitrine (vazio ⇒ widget desligado).
+      VITRINE_ISA_VENDAS_AGENT_ID: ${VITRINE_ISA_VENDAS_AGENT_ID:-}
+      # Gerador de personalidades (D3): transporte padrão é o Forjador
+      # interno; agente/timeout/tenant vêm de config (defaults no código).
+      # Timeout: forja real no console leva ~5 min — não baixar de 300000
+      # (docs/VITRINE-PERSONALIDADE-TIMEOUT.md).
+      VITRINE_PERSONALIDADE_AGENT_ID: ${VITRINE_PERSONALIDADE_AGENT_ID:-definicao-personalidade-agentes}
+      VITRINE_PERSONALIDADE_TIMEOUT_MS: ${VITRINE_PERSONALIDADE_TIMEOUT_MS:-300000}
+      VITRINE_PERSONALIDADE_TENANT_SLUG: ${VITRINE_PERSONALIDADE_TENANT_SLUG:-vitrine-ia-loja-de-atendentes-virtuais}
+      # Ingest de conhecimento + worker de provisionamento (vitrine-ia).
+      # WORKSPACE_ROOT e INGEST_MAX_CARACTERES são required() no código.
+      VITRINE_INGEST_MAX_CARACTERES: ${VITRINE_INGEST_MAX_CARACTERES:-200000}
+      VITRINE_INGEST_TIMEOUT_MS: ${VITRINE_INGEST_TIMEOUT_MS:-30000}
+      VITRINE_AGENTE_WORKSPACE_ROOT: ${VITRINE_AGENTE_WORKSPACE_ROOT:-/data/workspace/projects/agentes}
+      VITRINE_AGENTE_MODEL: ${VITRINE_AGENTE_MODEL:-}
+      VITRINE_PROVISIONAMENTO_INTERVALO_MS: ${VITRINE_PROVISIONAMENTO_INTERVALO_MS:-60000}
+      VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS: ${VITRINE_PROVISIONAMENTO_MAX_TENTATIVAS:-5}
+      # Reconciliador de assinaturas (tarefa 1268/S5 — R4): resgate de webhooks
+      # de renovação perdidos, idempotente por payment_id.
+      VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS: ${VITRINE_ASSINATURAS_RECONCILE_INTERVALO_MS:-300000}
+      # Inadimplência da assinatura (tarefa 1268/S6 — R5): dias de carência
+      # após vencimento sem pagamento aprovado antes de suspender o atendente.
+      VITRINE_ASSINATURA_DIAS_GRACA: ${VITRINE_ASSINATURA_DIAS_GRACA:-7}
+      # Vesting do crédito de cupom (tarefa 1269/S3 — C5): dias entre a venda
+      # e a liberação do lançamento ao dono em cupons_creditos.
+      VITRINE_CUPOM_VESTING_DIAS: ${VITRINE_CUPOM_VESTING_DIAS:-30}
+      VENDAS_DOCUMENTOS_DIR: ${VENDAS_DOCUMENTOS_DIR:-/data/vendas-documentos}
+      VENDAS_DOCUMENTOS_MAX_BYTES: ${VENDAS_DOCUMENTOS_MAX_BYTES:-10485760}
+      ANEXOS_DIR: ${ANEXOS_DIR:-/data/gestao-tarefas-anexos}
+      ANEXOS_MAX_BYTES: ${ANEXOS_MAX_BYTES:-10485760}
+      # Object storage S3-compatível (macro #11, subtarefa 5 — REQ-NF-004):
+      # minIO local no compose; `STORAGE_DRIVER=local` é o fallback de
+      # dev/teste (mesma interface, pasta em STORAGE_DIR). Credenciais vêm do
+      # MINIO_ROOT_USER/PASSWORD — nunca valores no repositório.
+      STORAGE_DRIVER: ${STORAGE_DRIVER:-s3}
+      STORAGE_S3_ENDPOINT: ${STORAGE_S3_ENDPOINT:-http://minio:9000}
+      STORAGE_S3_BUCKET: ${STORAGE_S3_BUCKET:-marketing-global}
+      STORAGE_S3_REGION: ${STORAGE_S3_REGION:-us-east-1}
+      STORAGE_S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-}
+      STORAGE_S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-}
+      STORAGE_MAX_BYTES: ${STORAGE_MAX_BYTES:-524288000}
+      STORAGE_DIR: ${STORAGE_DIR:-/data/storage-obj}
+      # YouTube OAuth (Marketing Global): valores reais apenas no .env do host
+      # (nunca no repositorio). Sem valores, as variaveis chegam vazias e a
+      # funcionalidade permanece desligada — blue/green nasce fiado em todo deploy.
+      YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
+      YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
+      YOUTUBE_OAUTH_REDIRECT_URL: ${YOUTUBE_OAUTH_REDIRECT_URL:-}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "${API_HOST_PORT:-3003}:3001"
+      - "${MOTOR_HOST_PORT:-3010}:3010"
+    volumes:
+      - ${VENDAS_DOCUMENTOS_HOST_DIR:-./data/vendas-documentos}:/data/vendas-documentos:rw
+      # Documentos dos pedidos da vitrine-ia (persistente entre redeploys).
+      - ${VITRINE_DOCUMENTOS_HOST_DIR:-./data/vitrine-documentos}:/data/vitrine-documentos:rw
+      # Anexos de tarefas (gestao-de-tarefas-global): chave lógica por org/tarefa.
+      - ${ANEXOS_HOST_DIR:-./data/gestao-tarefas-anexos}:/data/gestao-tarefas-anexos:rw
+      # Fallback do object storage (STORAGE_DRIVER=local) — pasta persistente,
+      # mesmas garantias de imutabilidade do bucket minIO.
+      - ${STORAGE_OBJ_HOST_DIR:-./data/storage-obj}:/data/storage-obj:rw
+      # Caminhos fixos dentro do container: o banco guarda paths do namespace
+      # do OpenClaw, que precisam existir também no slot blue/green.
+      - ${REPO_PATH:-/run/media/alexandre/12T/codigofonte/biblioteca-global}:/data/workspace/projects/codigofonte/biblioteca-global:rw
+      # Repos de outros projetos para o motor-v3 trabalhar
+      - /home/alexandre/codigofonte/openclaw-console:/data/workspace/projects/codigofonte/openclaw-console:rw
+      # Workspace do agente para worktrees do Motor.
+      - ${AGENTS_WORKSPACE_PATH_HOST:-/home/alexandre/agentes}:/data/workspace/projects/agentes:rw
+      # Chave SSH do GitHub para a fase PUBLISH do Motor (somente leitura)
+      - ${GITHUB_SSH_KEY_HOST:-/home/alexandre/secrets/biblioteca-global-api/github_id_ed25519}:/root/.ssh/github_id_ed25519:ro
+      # Chave SSH do host para o deploy.sh recriar os containers no ServerIA
+      - /home/alexandre/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro
+    networks:
+      default: {}
+      openclaw_default: {}
+      # Rede compartilhada com os chats isós (isa-chat/alpha-chat/chat-proxy,
+      # que vivem no projeto compose "biblioteca-global"). O alias estável
+      # "biblioteca-api" sobrevive à troca blue/green: o slot ativo assume o
+      # nome e os nginx dos chats resolvem sempre pelo mesmo hostname.
+      biblioteca-shared:
+        aliases:
+          - biblioteca-api
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - >-
+          Promise.all([
+          fetch('http://localhost:3001/api/auth/me'),
+          fetch('http://localhost:3010/api/motor/health')
+          ]).then(([api, motor]) =>
+          api.status < 500 && motor.ok ? process.exit(0) : process.exit(1)
+          ).catch(() => process.exit(1))
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      network: host
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_HOST_PORT:-5174}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/health | grep -q '^ok$'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # Bundle único dos chats (isa + alpha como tenants resolvidos por Host).
+  # Substitui isa-chat/alpha-chat no up padrão (isas-mt-02/isas-mt-03).
+  chat-universal:
+    build:
+      context: .
+      dockerfile: projects/chat-universal/Dockerfile
+    container_name: biblioteca-global-chat-universal
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${CHAT_UNIVERSAL_HOST_PORT:-8084}:80"
+    # Usa a rede Docker padrão para resolver nomes dos containers
+
+  # Aposentados do up padrão (profiles: legacy) — mantidos para rollback até o
+  # aceite humano da paridade; subir com `docker compose --profile legacy up isa-chat`.
+  # Pastas projects/isa-chat e projects/alpha-chat intactas.
+  isa-chat:
+    profiles: ['legacy']
+    build:
+      context: .
+      dockerfile: projects/isa-chat/Dockerfile
+    container_name: biblioteca-global-isa-chat
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${ISA_CHAT_HOST_PORT:-8082}:80"
+
+  alpha-chat:
+    profiles: ['legacy']
+    build:
+      context: .
+      dockerfile: projects/alpha-chat/Dockerfile
+    container_name: biblioteca-global-alpha-chat
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${ALPHA_CHAT_HOST_PORT:-8083}:80"
+
+  chat-proxy:
+    build:
+      context: .
+      dockerfile: projects/chat-proxy/Dockerfile
+    container_name: biblioteca-global-chat-proxy
+    restart: unless-stopped
+    depends_on:
+      - chat-universal
+    ports:
+      - "8080:80"
+    # Usa a rede Docker padrão para resolver nomes dos containers
+
+  # ── Object storage da Fábrica de conteúdo (macro #11, subtarefa 5) ──
+  # S3-compatível com versionamento de objeto: o bucket `marketing-global`
+  # é criado pelo minio-init com versionamento HABILITADO (dupla proteção da
+  # imutabilidade peca/rev_N — a API já recusa sobrescrita por contrato).
+  # Dados vivem no volume `minio-data`: restart do serviço não torna nenhum
+  # objeto inacessível (chave estável).
+  minio:
+    image: minio/minio:latest
+    container_name: biblioteca-global-minio
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "${MINIO_HOST_PORT:-9000}:9000"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # Provisionamento idempotente do bucket (roda uma vez e termina):
+  # `mc mb --ignore-existing` + `mc version enable`.
+  minio-init:
+    image: minio/mc:latest
+    container_name: biblioteca-global-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD" &&
+        mc mb --ignore-existing local/$${STORAGE_S3_BUCKET:-marketing-global} &&
+        mc version enable local/$${STORAGE_S3_BUCKET:-marketing-global}
+
+  # ── Backup diário do Marketing Global (macro #11, tarefa Endurecimento
+  # operacional, subtarefa 2 — REQ-NF-008) ─────────────────────────────
+  # Agendamento diário sem cron no host: loop de 24h no container (roda na
+  # subida e a cada BACKUP_INTERVAL_SECONDS). Produz dump lógico do banco
+  # projeto_<id> (mysqldump --single-transaction) + pacote tar dos assets do
+  # minIO (bucket marketing-global — artefatos peca/rev_N e asset/) +
+  # metadados + sha256 + retenção 7 diários/4 semanais. Credenciais SOMENTE
+  # do .env. Imagem própria (mysql:8 + docker-cli + mc): mysqldump alcança o
+  # mysql pela rede da stack; o mirror do bucket usa `mc` direto contra o
+  # minio (sem docker.sock). Script versionado bind-mounted do repositório.
+  backup:
+    build:
+      context: .
+      dockerfile: projects/marketingglobal/scripts/Dockerfile.backup
+    container_name: biblioteca-global-marketingglobal-backup
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      BACKUP_DB_NAME: ${BACKUP_DB_NAME:-}
+      BACKUP_DB_HOST: mysql
+      BACKUP_DB_PORT: "3306"
+      BACKUP_DB_USER: ${BACKUP_DB_USER:-${MYSQL_USER:-biblioteca}}
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:-${MYSQL_PASSWORD}}
+      BACKUP_DIR: /data/backups-marketingglobal
+      BACKUP_RETENTION_DIARIO: ${BACKUP_RETENTION_DIARIO:-7}
+      BACKUP_RETENTION_SEMANAL: ${BACKUP_RETENTION_SEMANAL:-4}
+      BACKUP_GZIP: ${BACKUP_GZIP:-1}
+      BACKUP_STORAGE_DRIVER: ${BACKUP_STORAGE_DRIVER:-s3}
+      BACKUP_S3_ENDPOINT: ${STORAGE_S3_ENDPOINT:-http://minio:9000}
+      BACKUP_S3_BUCKET: ${STORAGE_S3_BUCKET:-marketing-global}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      # Scripts versionados (fonte de verdade) — atualizam sem rebuild da imagem.
+      - ./projects/marketingglobal/scripts/backup-marketingglobal.sh:/usr/local/bin/backup-marketingglobal.sh:ro
+      - ./projects/marketingglobal/scripts/restore-marketingglobal.sh:/usr/local/bin/restore-marketingglobal.sh:ro
+      - ./projects/marketingglobal/scripts/backup-healthcheck.sh:/usr/local/bin/backup-healthcheck.sh:ro
+      # Destino dos backups (bind-mount no host).
+      - ${BACKUP_HOST_DIR:-./data/backups-marketingglobal}:/data/backups-marketingglobal:rw
+    healthcheck:
+      # Saudável quando o ÚLTIMO ciclo reportou RESTORE_OK e o dump mais
+      # recente tem conteúdo válido (>=BACKUP_MIN_DUMP_BYTES, gzip íntegro,
+      # fresco) — não basta existir arquivo no destino (herança 14/12:
+      # healthcheck cego aprovava dump de 20B). Script versionado, atualiza
+      # sem rebuild.
+      test: ["CMD-SHELL", "/usr/local/bin/backup-healthcheck.sh"]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 2m
+
+volumes:
+  biblioteca-global_mysql-data:
+    external: true
+  # Dados do minIO (object storage peca/rev_N) — volume interno da stack,
+  # sobrevive a recriação dos containers.
+  minio-data:
+
+networks:
+  openclaw_default:
+    external: true
+  # Rede do projeto biblioteca-global, usada pelos containers de chat.
+  biblioteca-shared:
+    name: biblioteca-global_default
+    external: true

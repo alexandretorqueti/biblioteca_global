@@ -142,8 +142,11 @@ MESMO caminho canônico (`criarTarefaDraft` → `gerenteAgentes.criarTarefa`, ut
 - **titulo** = primeira frase da solicitação do usuário (`tituloFallbackTarefa`: corte
   em `.`, `!`, `?` ou nova linha, espaços colapsados, teto de 100 por code point — sem
   mojibake; pergunta vazia → primeiros 100 chars do texto visível);
-- **descricao** = texto visível da resposta + transcrição da pergunta original
-  (`<textoVisível>\n\nSolicitação original: <pergunta>`);
+- **descricao** = só a transcrição da pergunta original (texto da tarefa). O texto
+  visível da resposta NÃO compõe a descrição (ajuste Helpdesk, tarefa-p16-1293,
+  2026-12-15 — vale também para o caminho do contrato: `criarTarefaDraft` usa o
+  `descricao` do contrato sem acréscimos; a resposta de atendimento ao usuário
+  poluia a descrição analisada pelos técnicos);
 - **status** `draft`, **autoStart** `false`, **tipo** `desenvolvimento`,
   **ator** `helpdesk:<projetoId>` (mesmo esquema da guarda anti-duplicidade);
 - a guarda anti-duplicidade roda ANTES de criar (dentro de `criarTarefaDraft`);

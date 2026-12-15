@@ -199,6 +199,13 @@ services:
       YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
       YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
       YOUTUBE_OAUTH_REDIRECT_URL: ${YOUTUBE_OAUTH_REDIRECT_URL:-}
+      # Render de vídeo (Marketing Global): transporte local/ssh/fake. ssh =
+      # roda chrome/ffmpeg no HOST via SSH (binários já instalados no host);
+      # exige ~/.ssh/id_ed25519 montado no container (chave do deploy).
+      RENDER_TRANSPORT: ${RENDER_TRANSPORT:-ssh}
+      RENDER_SSH_HOST: ${RENDER_SSH_HOST:-}
+      RENDER_SSH_ARGS: ${RENDER_SSH_ARGS:-}
+      RENDER_CHROME_BIN: ${RENDER_CHROME_BIN:-google-chrome-stable}
     depends_on:
       mysql:
         condition: service_healthy
