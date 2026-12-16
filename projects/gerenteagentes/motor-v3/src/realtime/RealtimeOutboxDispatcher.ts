@@ -1,8 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, RowDataPacket, ResultSetHeader } from 'mysql2/promise'
-import type { RealtimeOutboxEvent, RealtimeEventType } from './RealtimeMutationBoundary.js'
+import { deployDiagnosticsEventId, type RealtimeOutboxEvent, type RealtimeEventType } from './RealtimeMutationBoundary.js'
 import type { WorkerActivityResponse } from '../status/WorkerActivity.js'
 import { workerActivitySignature } from '../status/WorkerActivity.js'
+
+/**
+ * Diagnóstico de deploy consumido pelo flush periódico (B6). Structural
+ * compatible com `DeployDiagnostics` (deploy/DeployDiagnostics.ts) — o
+ * dispatcher só lê os três campos que o handler do front consome.
+ */
+export interface DeployDiagnosticsSnapshot {
+  canStart: boolean
+  pendingRequests: number
+  reasons: string[]
+}
 
 interface OutboxRow extends RowDataPacket {
   event_id: string
@@ -28,6 +39,8 @@ export interface RealtimeOutboxDispatcherConfig {
   maxAttemptsBeforeAlert?: number
   activityProvider?: () => Promise<WorkerActivityResponse>
   activityProjectId?: number
+  /** task-p2-1298/2212 (B6): fonte de deploy.diagnostics.updated (estado persistido). */
+  diagnosticsProvider?: () => Promise<DeployDiagnosticsSnapshot>
 }
 
 /** Drena eventos depois do commit, sem deixar a indisponibilidade do WS
@@ -39,6 +52,7 @@ export class RealtimeOutboxDispatcher {
   private alertEmitted = false
   private readonly fetchImpl: typeof fetch
   private lastActivitySignature: string | null = null
+  private lastDiagnosticsSignature: string | null = null
 
   constructor(private readonly pool: Pool, private readonly config: RealtimeOutboxDispatcherConfig = {}) {
     this.fetchImpl = config.fetchImpl ?? fetch
@@ -61,6 +75,7 @@ export class RealtimeOutboxDispatcher {
     this.flushing = true
     try {
       await this.flushActivity()
+      await this.flushDiagnostics()
       const [rows] = await this.pool.query<OutboxRow[]>(
         `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
                 o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts, o.created_at
@@ -103,6 +118,45 @@ export class RealtimeOutboxDispatcher {
       [eventId, projectId, JSON.stringify(snapshot)],
     )
     this.lastActivitySignature = signature
+  }
+
+  /**
+   * task-p2-1298/2212 (B6): deploy.diagnostics.updated quando o estado de
+   * diagnostics MUDA (assinatura = canStart/pendingRequests/reasons). O
+   * eventId é determinístico (`diag:<estado>`), então reentrega/restart não
+   * duplica a atualização no front; o mesmo estado nunca é regravado.
+   */
+  private async flushDiagnostics(): Promise<void> {
+    if (!this.config.diagnosticsProvider) return
+    let snapshot: DeployDiagnosticsSnapshot
+    try { snapshot = await this.config.diagnosticsProvider() } catch { return }
+    const signature = JSON.stringify({
+      canStart: Boolean(snapshot.canStart),
+      pendingRequests: Number(snapshot.pendingRequests ?? 0),
+      reasons: snapshot.reasons ?? [],
+    })
+    if (signature === this.lastDiagnosticsSignature) return
+    this.lastDiagnosticsSignature = signature
+    const eventId = deployDiagnosticsEventId({
+      canStart: Boolean(snapshot.canStart),
+      pendingRequests: Number(snapshot.pendingRequests ?? 0),
+      reasons: snapshot.reasons ?? [],
+    })
+    const projectId = this.config.activityProjectId ?? 640
+    await this.pool.query<ResultSetHeader>(
+      `INSERT INTO realtime_event_outbox
+       (event_id, task_id, source_task_id, project_id, subtask_id, type,
+        previous_status, status, payload, per_task_seq, delivery_status, attempts, created_at)
+       VALUES (?, 0, 'motor', ?, NULL, 'deploy.diagnostics.updated', NULL, NULL, ?,
+               (SELECT COALESCE(MAX(seq), 0) + 1 FROM
+                 (SELECT per_task_seq AS seq FROM realtime_event_outbox WHERE task_id = 0) AS diag_seq),
+               'pending', 0, NOW())`,
+      [eventId, projectId, JSON.stringify({
+        canStart: Boolean(snapshot.canStart),
+        pendingRequests: Number(snapshot.pendingRequests ?? 0),
+        reasons: snapshot.reasons ?? [],
+      })],
+    ).catch(() => undefined)
   }
 
   private async publishRow(row: OutboxRow): Promise<void> {

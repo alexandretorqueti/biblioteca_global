@@ -106,6 +106,61 @@ describe("RealtimeGateway — formato de inscrição WsAdapter", () => {
       expect(lastResponse.currentSequence).toBe(1)
     })
 
+    it("task-p2-1298/2212 (B5): envia task_snapshot após subscribe quando o provider está registrado", async () => {
+      const snapshot = {
+        projectId: 7,
+        taskId: 123,
+        task: { id: 123, title: "Tarefa X", status: "running" },
+        subtasks: [{ id: 1, seq: 1, title: "Subtarefa 1", status: "completed" }],
+        activities: [],
+        diagnostics: [],
+        history: [{ id: 1, at: "2026-10-02T09:00:00.000Z", type: "task.started" }],
+        chat: [],
+      }
+      const provider = vi.fn(async () => snapshot)
+      gateway.setTaskDetailSnapshotProvider(provider)
+
+      await gateway.subscribe(client as unknown as WebSocket, {
+        type: "subscribe",
+        channel: "task",
+        taskId: 123,
+        lastSequence: undefined,
+      })
+
+      expect(provider).toHaveBeenCalledWith({ projectId: 7, taskId: 123 })
+      // subscribed + task_snapshot (a ordem do snapshot é assíncrona: best-effort
+      // após a inscrição confirmada).
+      const tipos = client.sent.map((item) => JSON.parse(item).type)
+      expect(tipos).toContain("subscribed")
+      expect(tipos).toContain("task_snapshot")
+      const snapMsg = client.sent.map((item) => JSON.parse(item)).find((item) => item.type === "task_snapshot")
+      expect(snapMsg.snapshot).toEqual(snapshot)
+      expect(snapMsg.taskId).toBe(123)
+    })
+
+    it("task-p2-1298/2212 (B5): provider ausente não envia snapshot e a inscrição permanece válida", async () => {
+      await gateway.subscribe(client as unknown as WebSocket, {
+        type: "subscribe",
+        channel: "task",
+        taskId: 123,
+        lastSequence: undefined,
+      })
+      expect(client.sent).toHaveLength(1)
+      expect(JSON.parse(client.sent[0]!).type).toBe("subscribed")
+    })
+
+    it("task-p2-1298/2212 (B5): provider retorna null (tarefa fora do tenant) → sem snapshot", async () => {
+      gateway.setTaskDetailSnapshotProvider(async () => null)
+      await gateway.subscribe(client as unknown as WebSocket, {
+        type: "subscribe",
+        channel: "task",
+        taskId: 999,
+        lastSequence: undefined,
+      })
+      expect(client.sent).toHaveLength(1)
+      expect(JSON.parse(client.sent[0]!).type).toBe("subscribed")
+    })
+
     it("rejeita inscrição sem taskId no canal task", () => {
       const invalidMessage = {
         type: "subscribe",

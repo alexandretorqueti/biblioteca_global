@@ -148,7 +148,25 @@ a confirmação da gravação. O roteamento usa o tenant GerenteAgentes `640`.
 | Evento | Descrição | Payload mínimo |
 |---|---|---|
 | `deploy.diagnostics.updated` | Diagnóstico de deploy atualizado | `canStart`, `reasons`, `pendingRequests` |
-| `history.entry.created` | Entrada de histórico criada | `event`, `occurredAt`, `payload?` |
+| `history.entry.created` | Entrada de histórico criada | `id`, `type`/`evento`, `ator`, `origem`, `payload?` |
+
+**Emissão (task-p2-1298/2212, B5/B6):** ambos são projetados a partir de fatos
+JÁ persistidos, com `eventId` determinístico derivado do fato — sobrevive a
+restart/reentrega sem duplicar no front:
+
+- `history.entry.created`: a projeção nasce quando a API grava um fato em
+  `tarefa_eventos` (`registrarEvento` e equivalentes). O `eventId` é
+  `hist:<id do fato>`; o payload leva o id do fato, o tipo do evento, ator,
+  origem e `managedProjectId` da tarefa. É best-effort: falha na projeção não
+  reverte o fato canônico (a aba Histórico recarrega via REST).
+- `deploy.diagnostics.updated`: o dispatcher do motor (`RealtimeOutboxDispatcher`,
+  `flushDiagnostics`) consulta o provider de diagnostics
+  (`GET /api/motor/deploy-diagnostics`) e grava na outbox quando a assinatura
+  `{canStart, pendingRequests, reasons}` muda (dedup por assinatura; evento
+  agregado, `task_id=0`).
+- `activity.created`/`activity.updated` (§3.3): projeção das operações do motor
+  (`motor_operation_log`) com `eventId` `op:<operation_id>`; o handler do front
+  recarrega `/operacoes-motor` ao recebê-las.
 
 ### 3.6 Eventos Legados (Compatibilidade)
 
@@ -248,6 +266,23 @@ Enviado opcionalmente após inscrição no canal `task`. Contém o estado atual 
   }
 }
 ```
+
+**Emissão (task-p2-1298/2212, B5):** o snapshot é enviado pelo `RealtimeGateway`
+após o `subscribed` do canal `task`, de forma assíncrona/best-effort (falha não
+derruba a inscrição). O provider é o `GerenteAgentesModule` →
+`GerenteAgentesService.snapshotDetalheTarefa`, que reutiliza os MESMOS builders
+REST da carga inicial de detalhe (`motor-detail`, `subtarefas`, `chat`,
+`eventos`, `operacoes-motor`, `diagnostics`) — o snapshot é coerente com o REST
+por construção. Regras:
+
+- `projectId` do envelope/snapshot é o **tenant** (640); a identidade de projeto
+  gerenciado viaja em `task.projetoId`/`payload.managedProjectId`.
+- Tarefa fora do projeto do tenant → o provider devolve `null` e o gateway não
+  envia nada (mesma política de escopo do `FORBIDDEN_SUBSCRIPTION`).
+- `history` e `activities` usam os mesmos shape dos handlers dos eventos
+  `history.entry.created`/`activity.*` (campos `id`+`at`+`type` e
+  `operationId`+`phase`+`outcome`+`createdAt`), para a aba não depender de
+  refresh após o subscribe.
 
 ## 5. Sequência e Replay
 

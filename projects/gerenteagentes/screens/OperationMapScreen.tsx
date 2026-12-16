@@ -710,7 +710,11 @@ export default function OperationMapScreen() {
         const payload = message.event.payload
         const eventType = message.event.type
         // Chat — aplica diretamente sem recarregar
-        if (eventType.includes("chat")) {
+        // B5/B6 (task-p2-1298/2212): snapshots de detalhe chegam via subscribe do
+      // canal task. task_snapshot não entra aqui (tratado acima); os demais
+      // eventos derivados (history/activity/diagnostics) também podem chegar
+      // pelo canal map — o handler específico de cada um decide.
+      if (eventType.includes("chat")) {
           const id = Number(payload.id)
           const texto = typeof payload.texto === "string" ? payload.texto : ""
           if (id && texto) {

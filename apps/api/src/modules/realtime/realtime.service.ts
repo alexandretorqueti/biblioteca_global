@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common"
 import { randomUUID } from "node:crypto"
 import type { WebSocket } from "ws"
-import { realtimeIngressEventSchema, type AgentMapSnapshot, type NotificationRealtimeEvent, type RealtimeServerMessage, type TaskEventEnvelope, type RealtimeIngressEvent, type TaskDetailSnapshot, type HelpDeskRealtimeSnapshot, type HelpDeskRealtimeMessage } from "@biblioteca-global/shared"
+import { realtimeIngressEventSchema, type AgentMapSnapshot, type NotificationRealtimeEvent, type RealtimeServerMessage, type TaskEventEnvelope, type RealtimeIngressEvent, type HelpDeskRealtimeSnapshot, type HelpDeskRealtimeMessage } from "@biblioteca-global/shared"
 
 const LIMITE_EVENTOS_POR_TAREFA = 500
 const LIMITE_EVENTOS_HELPDESK = 500
@@ -55,6 +55,11 @@ export class RealtimeService {
     this.enviarFeed(envelope.projectId, { type: "event", event: envelope })
     this.enviarMapa(envelope.projectId, { type: "event", event: envelope })
     return envelope
+  }
+
+  /** task-p2-1298/2212 (B5): sequência atual do tenant (para o envelope do task_snapshot). */
+  sequenciaAtual(projectId: number): number {
+    return this.sequencias.get(projectId) ?? 0
   }
 
   aceitarUmaVez(eventId: string): boolean {
@@ -168,14 +173,10 @@ export class RealtimeService {
     return { currentSequence: atual, replayAvailable: true }
   }
 
-  obterSnapshotDetalhe(taskId: number, projectId: number, snapshot: TaskDetailSnapshot): void {
-    // Envia snapshot de detalhe para todos os inscritos na tarefa específica
-    const chave = this.chave(projectId, taskId)
-    for (const client of this.inscritos.get(chave)?.keys() ?? []) {
-      const atual = this.sequencias.get(projectId) ?? 0
-      this.enviarPara(client, { type: "task_snapshot", taskId: taskId, currentSequence: atual, snapshot })
-    }
-  }
+  // task-p2-1298/2212 (B5): o snapshot de detalhe é enviado no subscribe do
+  // canal task pelo RealtimeGateway.handleTaskSnapshot (provider
+  // TaskDetailSnapshotProvider). O antigo obterSnapshotDetalhe (broadcast para
+  // inscritos) não tinha chamador e foi removido — código morto (B5).
 
   /**
    * Canal "notifications": push por (projectId, usuarioId). O usuário é sempre

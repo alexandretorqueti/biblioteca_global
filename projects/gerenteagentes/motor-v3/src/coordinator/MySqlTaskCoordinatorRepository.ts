@@ -102,6 +102,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   private readonly statusResolver: DerivedTaskStatusResolver
 
   private readonly realtime: RealtimeMutationBoundary
+  private readonly realtimePublisher: RealtimeMutationPublisher | null
   private readonly setupGateRecoveryConfig: SetupGateRecoveryConfig
   constructor(
     private readonly pool: Pool,
@@ -112,8 +113,27 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     private readonly governedFailure?: GovernedFailureBridgeLike,
   ) {
     this.realtime = realtime instanceof RealtimeMutationBoundary ? realtime : new RealtimeMutationBoundary(pool)
+    this.realtimePublisher = realtime instanceof RealtimeMutationBoundary ? null : (realtime ?? null)
     this.statusResolver = new DerivedTaskStatusResolver(pool)
     this.setupGateRecoveryConfig = setupGateRecovery ?? {}
+  }
+
+  /**
+   * task-p2-1298/2212 (B6): projeção best-effort de fato de histórico. Com o
+   * boundary concreto usa o outbox (durável); com o publisher legado (fire-and-
+   * forget in-process) projeta direto; sem realtime disponível, no-op.
+   */
+  private projetarHistorico(input: {
+    insertId: number | string | null | undefined
+    taskId: number
+    tarefaExternalId: string
+    evento: string
+    ator: string
+    origem: string
+    payload: unknown
+  }): Promise<void> {
+    if (this.realtimePublisher) return Promise.resolve()
+    return this.realtime.projetarFatoHistorico(input)
   }
 
   async getTask(taskId: string): Promise<TaskSnapshot | null> {
@@ -511,6 +531,18 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     const connection = await this.pool.getConnection()
     let createdSubtaskIds: number[] = []
     let committedTaskId: number | null = null
+    // task-p2-1298/2212 (B6): fatos de histórico pendentes de projeção
+    // realtime (history.entry.created) — enfileirados dentro do tx,
+    // projetados só após o commit (invariante 5 do contrato realtime).
+    const pendingHistoryProjections: Array<{
+      insertId: number
+      taskId: number
+      tarefaExternalId: string
+      evento: string
+      ator: string
+      origem: string
+      payload: unknown
+    }> = []
     try {
       await connection.beginTransaction()
       const [taskRows] = await connection.query<TaskRow[]>(
@@ -645,6 +677,44 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
             summary: outcome.summary,
             evidence: outcome.evidence,
           })
+          // task-p2-1298/2212 (B6): vínculos de origem (history.entry.created
+          // nas duas tarefas) — projeção agendada para após o commit.
+          if (routingResult?.status === 'created' || routingResult?.status === 'existing') {
+            const eventIds = routingResult.eventIds
+            const routingPayload = {
+              routedTaskId: routingResult.routedTaskId,
+              routedTaskExternalId: routingResult.routedTaskExternalId,
+              targetProjectId: routingResult.targetProjectId,
+              targetProjectSlug: routingResult.targetProjectSlug,
+              verdict: typeof outcome.verdict === 'string' ? outcome.verdict.slice(0, 500) : null,
+            }
+            if (eventIds?.origin != null) {
+              pendingHistoryProjections.push({
+                insertId: eventIds.origin,
+                taskId: databaseTaskId,
+                tarefaExternalId: originExternalId,
+                evento: 'verification_routing',
+                ator: 'motor-v3',
+                origem: 'motor',
+                payload: routingPayload,
+              })
+            }
+            if (eventIds?.destination != null) {
+              pendingHistoryProjections.push({
+                insertId: eventIds.destination,
+                taskId: routingResult.routedTaskId,
+                tarefaExternalId: routingResult.routedTaskExternalId,
+                evento: 'verification_routing_origin',
+                ator: 'motor-v3',
+                origem: 'motor',
+                payload: {
+                  originTaskId: databaseTaskId,
+                  originExternalId,
+                  verdict: typeof outcome.verdict === 'string' ? outcome.verdict.slice(0, 500) : null,
+                },
+              })
+            }
+          }
         }
         // Mensagem legível (markdown) no chat da origem em vez de JSON bruto,
         // com INSERT idempotente por marcador (padrão blockerChatAlert.ts):
@@ -690,7 +760,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
             ids.set(subtask.seq, result.insertId)
             createdSubtaskIds.push(result.insertId)
             if (subtask.completionKindInference) {
-              await connection.query(
+              const [eventoResult] = await connection.query<ResultSetHeader>(
                 `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
                  VALUES (?, ?, 'completion_kind_inferred', 'motor-v3', 'motor', ?, NOW())`,
                 [databaseTaskId, taskId, JSON.stringify({
@@ -699,6 +769,23 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
                   reason: subtask.completionKindInference.reason,
                 })],
               )
+              // task-p2-1298/2212 (B6): projeção realtime do fato já persistido
+              // — agendada para após o commit (best-effort).
+              if (eventoResult?.insertId != null) {
+                pendingHistoryProjections.push({
+                  insertId: Number(eventoResult.insertId),
+                  taskId: databaseTaskId,
+                  tarefaExternalId: taskId,
+                  evento: 'completion_kind_inferred',
+                  ator: 'motor-v3',
+                  origem: 'motor',
+                  payload: {
+                    subtask: { seq: subtask.seq, titulo: subtask.titulo },
+                    completionKind: subtask.completionKind,
+                    reason: subtask.completionKindInference.reason,
+                  },
+                })
+              }
             }
           }
           for (const subtask of outcome.subtasks) {
@@ -720,6 +807,11 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         }
       }
       await connection.commit()
+      // task-p2-1298/2212 (B6): projeção realtime dos fatos de histórico já
+      // commitados (best-effort; nunca antes do commit — invariante 5).
+      for (const fato of pendingHistoryProjections) {
+        await this.projetarHistorico(fato)
+      }
     } catch (error) {
       await connection.rollback()
       throw error

@@ -270,14 +270,60 @@ export class GerenteAgentesService {
     origem: 'usuario' | 'motor',
     payload?: unknown,
   ): Promise<void> {
-    await db.insert(tarefaEventos).values({
+    // task-p2-1298/2212 (B6): projeção realtime `history.entry.created` a
+    // partir do fato já persistido em `tarefa_eventos` (mesmo padrão A/B da
+    // subtarefa 1 — fato + outbox, publicação só depois). Best-effort: falha
+    // na projeção nunca reverte o fato. O id do evento é consultado logo
+    // após o insert para derivar o eventId determinístico `hist:<id>`.
+    // $returningId é opcional: mocks de teste podem não implementá-lo; sem o
+    // id do fato não há como derivar o eventId determinístico → sem projeção
+    // (o fato canônico permanece e a aba Histórico recarrega via REST).
+    const linha = await db.insert(tarefaEventos).values({
       tarefaId: Number(tarefa.id),
       tarefaExternalId: tarefa.externalId ?? null,
       evento,
       ator,
       origem,
       payload: payload ?? null,
-    });
+    }).$returningId?.().catch(() => null);
+    if (linha?.id != null) {
+      await this.projetarEventoHistorico({
+        id: Number(linha.id),
+        tarefaId: Number(tarefa.id),
+        tarefaExternalId: tarefa.externalId ?? null,
+        evento,
+        ator,
+        origem,
+        payload: payload ?? null,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  /**
+   * task-p2-1298/2212 (B6): projeção realtime de um fato de histórico já
+   * persistido como `history.entry.created`, via outbox da fronteira da API
+   * (mesmo padrão A/B da subtarefa 1). Best-effort: falha nunca reverte o
+   * fato canônico. O eventId determinístico `hist:<id>` é derivado do id do
+   * fato — reentrega/restart não duplica a entrada no front.
+   */
+  private async projetarEventoHistorico(fato: {
+    id: number;
+    tarefaId: number;
+    tarefaExternalId: string | null;
+    evento: string;
+    ator: string;
+    origem: 'usuario' | 'motor';
+    payload: unknown;
+    createdAt: string;
+  }): Promise<void> {
+    if (!this.realtimeBoundary) return;
+    try {
+      await this.realtimeBoundary.despacharHistorico(fato);
+    } catch {
+      // Best-effort: o fato canônico já está persistido; a projeção realtime
+      // é recarregável via REST (aba Histórico) e por snapshot de detalhe.
+    }
   }
 
   constructor(
@@ -4478,6 +4524,64 @@ export class GerenteAgentesService {
       if (e instanceof BadRequestException) throw e;
       throw new BadRequestException(`Motor indisponível: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+
+  /**
+   * task-p2-1298/2212 (B5): snapshot de detalhe para o canal WS `task`
+   * (`task_snapshot`, contrato §4.2). Reutiliza os builders REST existentes
+   * (motorDetailTarefa/listarSubtarefas/listarChatTarefa/listarEventosTarefa/
+   * listarOperacoesMotorTarefa/diagnosticoDeploy) — mesma fonte de verdade da
+   * carga REST, mantendo o detalhe inicial coerente sem refresh manual.
+   * `projectId` é o TENANT que roteia o canal (640); a identidade de projeto
+   * da tarefa viaja em `managedProjectId` (convenção da subtarefa 1).
+   * Retorna null quando a tarefa não pertence ao tenant (FORBIDDEN_SUBSCRIPTION).
+   */
+  async snapshotDetalheTarefa(projectId: number, tarefaId: number) {
+    const db = await this.dbDoMotor();
+    const [tarefa] = await db
+      .select()
+      .from(tarefas)
+      .where(and(eq(tarefas.id, tarefaId), eq(tarefas.projetoId, projectId)))
+      .limit(1);
+    if (!tarefa) return null;
+    const projeto: ProjetoResumo = { id: projectId, nome: '', slug: '', perfil: 'admin' as ProjetoResumo['perfil'] };
+    const [detalhe, subtarefas, chat, eventos, operacoes, diagnostics] = await Promise.all([
+      this.motorDetailTarefa(projeto, tarefaId).catch(() => null) as Promise<{ task?: Record<string, unknown> } | null>,
+      this.listarSubtarefas(projeto, tarefaId).catch(() => []),
+      this.listarChatTarefa(projeto, tarefaId).catch(() => []),
+      this.listarEventosTarefa(projeto, tarefaId).catch(() => ({ eventos: [] })),
+      this.listarOperacoesMotorTarefa(projeto, tarefaId).catch(() => []),
+      this.diagnosticoDeploy(projeto).catch(() => null),
+    ]);
+    const history = Array.isArray(eventos?.eventos)
+      ? eventos.eventos.map((evento: any) => ({
+          id: Number(evento.id),
+          at: evento.createdAt instanceof Date ? evento.createdAt.toISOString() : String(evento.createdAt ?? ''),
+          type: String(evento.evento ?? ''),
+          evento: evento.evento,
+          ator: evento.ator,
+          origem: evento.origem,
+          payload: typeof evento.payload === 'object' && evento.payload !== null ? evento.payload : {},
+        }))
+      : [];
+    const activities = Array.isArray(operacoes)
+      ? operacoes.map((operacao: any) => ({
+          operationId: operacao.operationId,
+          phase: operacao.phase,
+          outcome: operacao.outcome,
+          createdAt: operacao.createdAt instanceof Date ? operacao.createdAt.toISOString() : String(operacao.createdAt ?? ''),
+        }))
+      : [];
+    return {
+      projectId,
+      taskId: tarefaId,
+      task: detalhe?.task ?? {},
+      subtasks: Array.isArray(subtarefas) ? subtarefas : [],
+      activities,
+      diagnostics: diagnostics ? [diagnostics as Record<string, unknown>] : [],
+      history,
+      chat,
+    };
   }
 
   async listarSubtarefas(projeto: ProjetoResumo, tarefaId: number) {

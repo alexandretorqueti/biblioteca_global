@@ -215,6 +215,12 @@ async function start() {
     endpoint: process.env.LIBRARY_REALTIME_EVENTS_URL ?? 'http://localhost:3001/api/internal/realtime/events',
     token: process.env.LIBRARY_REALTIME_EVENTS_TOKEN,
     activityProvider: () => workerActivityService.getActivity(),
+    // task-p2-1298/2212 (B6): deploy.diagnostics.updated a partir do estado
+    // persistido — o dispatcher só grava/publica quando a assinatura muda.
+    diagnosticsProvider: async () => {
+      const diagnostics = await getDeployDiagnostics(pool)
+      return { canStart: diagnostics.canStart, pendingRequests: diagnostics.pendingRequests, reasons: diagnostics.reasons }
+    },
     activityProjectId: Number(process.env.MOTOR_REALTIME_TENANT_PROJECT_ID ?? 640),
   })
   // Quando a fila durável está habilitada, o dispatcher acompanha a mesma

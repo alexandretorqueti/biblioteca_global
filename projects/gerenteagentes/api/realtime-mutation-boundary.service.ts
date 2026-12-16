@@ -1,7 +1,8 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { and, desc, eq, isNull } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import { RealtimeService } from '../../../apps/api/src/modules/realtime/realtime.service';
+import { PROJECT_DB_FACTORY, type ProjectDbFactory } from '../../../apps/api/src/modules/crud/project-db.factory';
 import {
   bloqueios,
   realtimeEventOutbox,
@@ -34,7 +35,10 @@ export const REALTIME_TENANT_PROJECT_ID = 640;
 export class RealtimeMutationBoundaryService {
   private readonly logger = new Logger(RealtimeMutationBoundaryService.name);
 
-  constructor(@Optional() private readonly realtime?: RealtimeService) {}
+  constructor(
+    @Inject(PROJECT_DB_FACTORY) private readonly factory: ProjectDbFactory,
+    @Optional() private readonly realtime?: RealtimeService,
+  ) {}
 
   async executar(
     db: any,
@@ -94,6 +98,102 @@ export class RealtimeMutationBoundaryService {
     });
     await this.despachar(db, taskId, result.eventIds);
     return result;
+  }
+
+  /**
+   * task-p2-1298/2212 (B6): projeção realtime de um fato já persistido em
+   * `tarefa_eventos` como `history.entry.created`. O evento é gravado no
+   * outbox com eventId determinístico `hist:<id do fato>` (dedup por
+   * reentrega/restart sobrevive: o mesmo fato nunca gera segundo evento)
+   * e publicado em seguida via RealtimeService (mesmo padrão A/B da
+   * subtarefa 1 — fato + outbox, publicação só depois).
+   */
+  async despacharHistorico(fato: {
+    id: number;
+    tarefaId: number;
+    tarefaExternalId: string | null;
+    evento: string;
+    ator: string;
+    origem: 'usuario' | 'motor';
+    payload: unknown;
+    createdAt: string;
+  }): Promise<void> {
+    if (!this.realtime) return;
+    try {
+      const db = await this.dbDoMotor();
+      const [tarefa] = await db.select().from(tarefas)
+        .where(eq(tarefas.id, fato.tarefaId)).limit(1);
+      if (!tarefa) return;
+      await this.publicarHistorico(db, tarefa, fato);
+    } catch (error) {
+      this.logger.error(`Falha ao projetar history.entry.created (fato ${fato.id}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async publicarHistorico(db: any, tarefa: TaskRow, fato: {
+    id: number;
+    tarefaId: number;
+    tarefaExternalId: string | null;
+    evento: string;
+    ator: string;
+    origem: 'usuario' | 'motor';
+    payload: unknown;
+    createdAt: string;
+  }): Promise<void> {
+    const eventId = `hist:${fato.id}`;
+    const payload = {
+      id: fato.id,
+      type: fato.evento,
+      evento: fato.evento,
+      ator: fato.ator,
+      origem: fato.origem,
+      managedProjectId: Number(tarefa.projetoId),
+      ...(typeof fato.payload === 'object' && fato.payload !== null ? fato.payload as Record<string, unknown> : {}),
+    };
+    try {
+      // Idempotente por eventId: reprocessar o mesmo fato não cria segundo
+      // evento (unique key em event_id não existe; checagem explícita).
+      const [existente] = await db.select({ eventId: realtimeEventOutbox.eventId })
+        .from(realtimeEventOutbox)
+        .where(eq(realtimeEventOutbox.eventId, eventId)).limit(1);
+      if (!existente) {
+        const [last] = await db.select({ seq: realtimeEventOutbox.perTaskSeq })
+          .from(realtimeEventOutbox)
+          .where(eq(realtimeEventOutbox.taskId, Number(tarefa.id)))
+          .orderBy(desc(realtimeEventOutbox.perTaskSeq)).limit(1);
+        await db.insert(realtimeEventOutbox).values({
+          eventId,
+          taskId: Number(tarefa.id),
+          sourceTaskId: tarefa.externalId,
+          projectId: REALTIME_TENANT_PROJECT_ID,
+          subtaskId: null,
+          type: 'history.entry.created',
+          previousStatus: null,
+          status: null,
+          payload,
+          perTaskSeq: Number(last?.seq ?? 0) + 1,
+          deliveryStatus: 'pending',
+          attempts: 0,
+        });
+      }
+      this.realtime?.publicar({
+        eventId,
+        occurredAt: fato.createdAt,
+        source: 'gerenteagentes-api',
+        projectId: REALTIME_TENANT_PROJECT_ID,
+        taskId: Number(tarefa.id),
+        ...(tarefa.externalId ? { sourceTaskId: tarefa.externalId } : {}),
+        type: 'history.entry.created',
+        payload,
+      });
+    } catch (error) {
+      this.logger.error(`Falha ao projetar history.entry.created (fato ${fato.id}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** task-p2-1298/2212 (B6): acesso ao banco do tenant gerenciado (640). */
+  private async dbDoMotor(): Promise<any> {
+    return await this.factory.obter({ id: REALTIME_TENANT_PROJECT_ID });
   }
 
   /** Reenvia um evento já persistido sem criar outro evento para o cliente. */

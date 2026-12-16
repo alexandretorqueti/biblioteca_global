@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import type { SqlQueryable } from '../status/DerivedTaskStatus.js'
@@ -8,6 +8,7 @@ export type RealtimeEventType =
   | 'task.created' | 'task.updated' | 'task.deleted'
   | 'subtask.created' | 'subtask.updated' | 'subtask.deleted' | 'subtask.status.changed'
   | 'motor.activity.updated' | 'task.chat.message.created'
+  | 'history.entry.created' | 'activity.created' | 'activity.updated' | 'deploy.diagnostics.updated'
 
 export interface RealtimeOutboxEvent {
   eventId: string
@@ -202,6 +203,204 @@ export class RealtimeMutationBoundary {
     }
   }
 
+  // ── task-p2-1298/2212 (B5/B6): eventos derivados de fatos persistidos ──
+  //
+  // history.entry.created / activity.* / deploy.diagnostics.updated são
+  // eventos de projeção: o fato canônico (tarefa_eventos, motor_operation_log,
+  // estado de deploy) já está gravado quando o evento é enfileirado. O
+  // eventId é DETERMINÍSTICO (derivado do id do fato persistido), então
+  // reentrega do dispatcher após restart não duplica a entrada no front —
+  // a deduplicação por eventId do RealtimeService/API é o que garante isso.
+
+  /**
+   * history.entry.created a partir de um fato já gravado em `tarefa_eventos`.
+   * `eventId` determinístico `hist:<id do evento>` sobrevive a restart e
+   * reentrega. Payload compatível com o handler do front (aba Histórico).
+   * Idempotente por construction: reprocessar o mesmo fato não cria segundo
+   * evento (dedup por eventId no serviço + INSERT IGNORE implícito do
+   * dispatcher via unique key não é necessária — o outbox não tem unique em
+   * event_id, mas a reentrega com mesmo eventId é ignorada no ingresso).
+   */
+  async enqueueHistoryEntry(
+    event: { id: number; taskId?: number | null; tarefaExternalId: string | null; evento: string; ator: string; origem: string; payload: unknown; createdAt: Date | string },
+  ): Promise<RealtimeOutboxEvent | null> {
+    const taskId = event.taskId != null
+      ? Number(event.taskId)
+      : await this.resolveTaskIdForHistoryEntry(event.tarefaExternalId)
+    if (taskId == null) return null
+    const payload = {
+      id: Number(event.id),
+      type: event.evento,
+      evento: event.evento,
+      ator: event.ator,
+      origem: event.origem,
+      ...(event.payload != null && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {}),
+    }
+    return this.enqueueDerived({
+      taskId,
+      sourceTaskId: event.tarefaExternalId,
+      type: 'history.entry.created',
+      payload,
+      eventId: `hist:${event.id}`,
+      occurredAt: new Date(event.createdAt).toISOString(),
+    })
+  }
+
+  /**
+   * Projeção best-effort de um fato recém-gravado em `tarefa_eventos`
+   * (INSERT direto com RETURN insertId). Usada pelos pontos do motor que
+   * gravam fora do recorder canônico (review, external-resolution,
+   * verification-routing, plano de subtarefas). Nunca lança: falha de
+   * projeção não derruba o fluxo que já persistiu o fato.
+   */
+  async projetarFatoHistorico(input: {
+    insertId: number | string | null | undefined
+    taskId?: number | null
+    tarefaExternalId: string | null
+    evento: string
+    ator: string
+    origem: string
+    payload: unknown
+    createdAt?: Date | string
+  }): Promise<void> {
+    if (input.insertId == null) return
+    try {
+      await this.enqueueHistoryEntry({
+        id: Number(input.insertId),
+        taskId: input.taskId ?? null,
+        tarefaExternalId: input.tarefaExternalId,
+        evento: input.evento,
+        ator: input.ator,
+        origem: input.origem,
+        payload: input.payload,
+        createdAt: input.createdAt ?? new Date(),
+      })
+    } catch {
+      // Best-effort: o fato canônico já está persistido; a aba Histórico
+      // recarrega via REST e o snapshot de detalhe cobre a lacuna.
+    }
+  }
+
+  /**
+   * activity.created/activity.updated a partir de um fato já gravado em
+   * `motor_operation_log` (trilha de operações exibida pela aba Operações).
+   * `eventId` determinístico `op:<operation_id>`. O dispatcher usa
+   * `occurredAt` (created_at do fato), preservando a ordenação lógica.
+   */
+  async enqueueOperationActivity(
+    operation: { operationId: string; taskId: string | null; phase: string; outcome: string; messageType?: string | null; reasonCode?: string | null; durationMs?: number | null; createdAt: Date | string },
+  ): Promise<RealtimeOutboxEvent | null> {
+    const taskId = await this.resolveTaskIdForHistoryEntry(operation.taskId)
+    if (taskId == null) return null
+    const payload = {
+      operationId: operation.operationId,
+      phase: operation.phase,
+      outcome: operation.outcome,
+      ...(operation.messageType ? { messageType: operation.messageType } : {}),
+      ...(operation.reasonCode ? { reasonCode: operation.reasonCode } : {}),
+      ...(operation.durationMs != null ? { durationMs: Number(operation.durationMs) } : {}),
+    }
+    return this.enqueueDerived({
+      taskId,
+      sourceTaskId: operation.taskId,
+      type: 'activity.created',
+      payload,
+      eventId: `op:${operation.operationId}`,
+      occurredAt: new Date(operation.createdAt).toISOString(),
+    })
+  }
+
+  /**
+   * deploy.diagnostics.updated a partir do estado PERSISTIDO de deploy.
+   * `taskId` 0 é a convenção de projeção sem tarefa (mesma do
+   * motor.activity.updated): o dispatcher publica com taskId=1 para satisfazer
+   * o envelope compartilhado; o front usa o payload global (canal map).
+   * `eventId` determinístico `diag:<canStart>:<pendingRequests>:<reasons-hash>`
+   * — reprocessar o mesmo estado não gera evento novo (dedup no servidor).
+   */
+  async enqueueDeployDiagnostics(diagnostics: { canStart: boolean; pendingRequests: number; reasons: string[] }): Promise<RealtimeOutboxEvent | null> {
+    const reasons = diagnostics.reasons.map(String)
+    return this.enqueueDerived({
+      taskId: 0,
+      sourceTaskId: 'motor',
+      type: 'deploy.diagnostics.updated',
+      payload: {
+        canStart: Boolean(diagnostics.canStart),
+        pendingRequests: Number(diagnostics.pendingRequests ?? 0),
+        reasons,
+        managedProjectId: null,
+      },
+      eventId: deployDiagnosticsEventId({
+        canStart: Boolean(diagnostics.canStart),
+        pendingRequests: Number(diagnostics.pendingRequests ?? 0),
+        reasons,
+      }),
+    })
+  }
+
+  /**
+   * Núcleo comum: grava no realtime_event_outbox com eventId informado
+   * (determinístico) e perTaskSeq por tarefa (task_id 0 usa sequência
+   * própria, mesma convenção do motor.activity.updated).
+   */
+  private async enqueueDerived(input: {
+    taskId: number
+    sourceTaskId: string | null
+    type: RealtimeEventType
+    payload: Record<string, unknown>
+    eventId: string
+    occurredAt?: string
+  }): Promise<RealtimeOutboxEvent> {
+    const connection = await this.pool.getConnection()
+    try {
+      let identity: TaskIdentity | null = null
+      if (input.taskId !== 0) {
+        const [identityRows] = await connection.query<TaskIdentity[]>(
+          'SELECT id, external_id, projeto_id FROM tarefas WHERE id = ? LIMIT 1', [input.taskId],
+        )
+        identity = identityRows?.[0] ?? null
+        if (!identity) throw new Error(`Tarefa ${input.taskId} não encontrada para evento derivado`)
+      }
+      const [sequenceRows] = await connection.query<RowDataPacket[]>(
+        'SELECT COALESCE(MAX(per_task_seq), 0) + 1 AS next_seq FROM realtime_event_outbox WHERE task_id = ? FOR UPDATE',
+        [input.taskId],
+      ) as [RowDataPacket[], unknown]
+      const perTaskSeq = Number(sequenceRows[0]?.next_seq ?? 1)
+      const createdAt = input.occurredAt ?? new Date().toISOString()
+      const payload = { ...input.payload, managedProjectId: identity ? Number(identity.projeto_id) : input.payload.managedProjectId ?? null }
+      await connection.query<ResultSetHeader>(
+        `INSERT INTO realtime_event_outbox
+         (event_id, task_id, source_task_id, project_id, subtask_id, type, previous_status, status,
+          payload, per_task_seq, delivery_status, attempts, created_at)
+         VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, 'pending', 0, ?)`,
+        [input.eventId, input.taskId, input.sourceTaskId ?? identity?.external_id ?? null,
+          this.realtimeTenantProjectId, input.type, JSON.stringify(payload), perTaskSeq, createdAt],
+      )
+      return {
+        eventId: input.eventId, taskId: input.taskId, sourceTaskId: input.sourceTaskId,
+        projectId: this.realtimeTenantProjectId, subtaskId: null, type: input.type,
+        previousStatus: null, status: null, payload, perTaskSeq, createdAt,
+      }
+    } finally {
+      connection.release()
+    }
+  }
+
+  /**
+   * Resolve o id numérico de `tarefas` a partir do external_id (ou do próprio
+   * id numérico). Usado pelos eventos derivados: o fato persistido referencia
+   * a tarefa pelo external_id, mas o envelope/subscription do canal task usa
+   * o id numérico (contrato zod `taskId: int > 0`).
+   */
+  private async resolveTaskIdForHistoryEntry(taskId: string | null | undefined): Promise<number | null> {
+    if (taskId == null || taskId === '') return null
+    if (/^\d+$/.test(taskId)) return Number(taskId)
+    const [rows] = await this.pool.query<TaskIdentity[]>(
+      'SELECT id, external_id, projeto_id FROM tarefas WHERE external_id = ? LIMIT 1', [taskId],
+    )
+    return rows?.[0] ? Number(rows[0].id) : null
+  }
+
   private async readCounters(connection: PoolConnection, taskId: number): Promise<Record<string, number>> {
     const [rows] = await connection.query<RowDataPacket[]>(
       `SELECT COUNT(*) AS total,
@@ -250,3 +449,13 @@ export class RealtimeMutationBoundary {
 }
 
 export type RealtimeMutationQueryable = Pool | PoolConnection | SqlQueryable
+
+/**
+ * eventId determinístico de deploy.diagnostics.updated (B6): derivado do
+ * estado persistido (canStart/pendingRequests/reasons). Reprocessar o mesmo
+ * estado produz o mesmo eventId → dedup no servidor/restart não duplica.
+ */
+export function deployDiagnosticsEventId(diagnostics: { canStart: boolean; pendingRequests: number; reasons: string[] }): string {
+  const hash = createHash('sha256').update(JSON.stringify(diagnostics.reasons.map(String))).digest('hex').slice(0, 16)
+  return `diag:${diagnostics.canStart ? 1 : 0}:${Number(diagnostics.pendingRequests ?? 0)}:${hash}`
+}

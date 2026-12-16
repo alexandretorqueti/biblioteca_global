@@ -50,5 +50,10 @@ export class GerenteAgentesModule implements OnModuleInit {
     this.realtimeGateway.setMapSnapshotProvider((projectId) =>
       this.service.construirSnapshotMapa(projectId)
     );
+    // task-p2-1298/2212 (B5): provider de snapshot de detalhe para o canal
+    // WebSocket 'task' — task_snapshot no subscribe (contrato §4.2).
+    this.realtimeGateway.setTaskDetailSnapshotProvider(({ projectId, taskId }) =>
+      this.service.snapshotDetalheTarefa(projectId, taskId)
+    );
   }
 }
