@@ -61,7 +61,8 @@ import {
   type PedidoMidia,
   type PortaExecucao,
 } from "../pipelines/video/render-executor"
-import { PipelineVideoMontagem, temFaststartMp4 } from "../pipelines/video/montagem"
+import { montarPlanoMontagem, PipelineVideoMontagem, temFaststartMp4 } from "../pipelines/video/montagem"
+import { MARGEM_SEGURA_INFERIOR, montarAssLegendas } from "../pipelines/video/timeline"
 import { PipelineVideoTts, type TtsItem } from "../pipelines/video/tts"
 import { lerMetaPipelineVideo } from "../pipelines/video"
 
@@ -949,6 +950,95 @@ describe.skipIf(!ffmpegDisponivel)(
     })
   },
 )
+
+// ============================================================================
+// Regressão task p17-1297: a legenda queimada (ASS) contém EXATAMENTE a voz
+// (narração) — o slide não contributes com texto do roteiro (ver spec de
+// slides). Aqui provamos: Dialogue.text == shot.frase (normalização ASS)
+// e os timings batem com as durações REAIS medidas do TTS (montarPlanoMontagem
+// com itensTts.id = duração real) + estilo Naracao no terço seguro (§6).
+// ============================================================================
+describe("ASS = texto da voz (legenda queimada espelha só a narração)", () => {
+  const RES = { largura: 1920, altura: 1080 }
+
+  it("cada Dialogue do ASS == frase narrada, com início/fim ancorados nas durações reais do TTS", () => {
+    const frases = [
+      "O telefone da portaria toca de madrugada e ninguém atende.",
+      "A Isa responde na hora, pelo WhatsApp, com histórico de cada contato.",
+      CTA_PADRAO,
+    ]
+    const shots: ShotRoteiro[] = frases.map((f, i) => ({
+      tipo: i === 1 ? "demo" : "flux_broll",
+      frase: f,
+      duracaoEstimada: 5,
+    }))
+    // durações REAIS medidas do TTS (não as estimadas do roteiro)
+    const duracoesReaisMs = [2340, 3110, 2755]
+    const itensTts: Record<string, TtsItem> = {}
+    for (const [i, ms] of duracoesReaisMs.entries()) {
+      itensTts[String(i + 1)] = { ...item(i + 1, 100 + i, ms), duracaoMs: ms }
+    }
+    const pngs = [1, 2, 3].map((id) => ({ arquivo: `slide${id}.png`, assetId: id, shot: id }))
+    const plano = montarPlanoMontagem({
+      shots,
+      itensTts,
+      render: { pngs, demos: [], brolls: [], alertas: [] } as never,
+      resolucao: RES,
+    })
+    const ass = montarAssLegendas({ eventos: plano.eventos, largura: RES.largura, altura: RES.altura })
+
+    const dialogos = ass
+      .split("\n")
+      .filter((l) => l.startsWith("Dialogue:"))
+      .map((l) => l.slice("Dialogue:".length).split(","))
+    expect(dialogos).toHaveLength(frases.length)
+
+    // fórmula §5 independente: atraso_1 = 0; atraso_k = atraso_{k−1} + d_k − F
+    // (d_k = duração VISUAL do ramo = duração real do áudio, exceto CTA que
+    // ganha respiro; sem xfade aqui porque todos os áudios > F).
+    const F = 800
+    const esperados = (() => {
+      const visual = duracoesReaisMs.map((d, i) => (i === duracoesReaisMs.length - 1 ? d + 2000 : d)) // último ramo (CTA) ganha RESPIRO_CTA_PADRAO_MS
+      const atrasos: number[] = [0]
+      for (let k = 0; k < visual.length - 1; k += 1) {
+        atrasos.push((atrasos[k] as number) + (visual[k] as number) - F)
+      }
+      return atrasos
+    })()
+
+    const msParaAss = (ms: number): string => {
+      const h = Math.floor(ms / 3_600_000)
+      const min = Math.floor((ms % 3_600_000) / 60_000)
+      const s = Math.floor((ms % 60_000) / 1000)
+      const cs = Math.floor((ms % 1000) / 10)
+      const p = (v: number) => String(v).padStart(2, "0")
+      return `${h}:${p(min)}:${p(s)}.${p(cs)}`
+    }
+    const normalizar = (s: string) => s.replace(/\s+/g, " ").trim()
+    for (const [i, campos] of dialogos.entries()) {
+      // Formato: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+      expect(campos[0]!.trim()).toBe("0") // layer
+      const inicio = campos[1]!.trim()
+      const fim = campos[2]!.trim()
+      expect(campos[3]!.trim()).toBe("Naracao") // estilo §6
+      // Text é o último campo: índice 9 em diante (pode conter vírgula)
+      const texto = campos.slice(9).join(",")
+      // texto == frase narrada (escape ASS: \ \N ( ); sem conteúdo de slide)
+      expect(normalizar(texto)).toBe(normalizar(frases[i] as string))
+      // início == atraso real do ramo (durações REAIS medidas do TTS)
+      expect(inicio).toBe(msParaAss(esperados[i] as number))
+      // fim == início + duração real do áudio − gap de fechamento (100ms)
+      expect(fim).toBe(msParaAss((esperados[i] as number) + duracoesReaisMs[i]! - 100))
+    }
+
+    // estilo Naracao no terço seguro (§6): MarginV = 12% da altura
+    const estiloNaracao = ass.split("\n").find((l) => l.startsWith("Style: Naracao,"))
+    expect(estiloNaracao).toBeTruthy()
+    const cols = (estiloNaracao as string).split(",")
+    expect(cols[21]).toBe(String(Math.round(RES.altura * MARGEM_SEGURA_INFERIOR))) // MarginV (§6)
+    expect(cols[18]).toBe("2") // alinhamento inferior
+  })
+})
 
 function item(indice: number, assetId: number, duracaoMs: number): TtsItem {
   return {

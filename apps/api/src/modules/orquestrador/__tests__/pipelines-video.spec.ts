@@ -565,7 +565,11 @@ describe("PipelineVideo — video_60s com demo real (§3b método A)", () => {
     const chaveSlide6 = [...c.storage.objetos.keys()].find((k) => k.endsWith("/slide6.html"))!
     const html = c.storage.objetos.get(chaveSlide6)!.toString("utf8")
     expect(html).toContain('<img src="data:image/png;base64,')
-    expect(html).toContain("Demostração real")
+    // regressão task p17-1297: slide sem texto do roteiro — a demo mantém o
+    // print + legenda-demo; nada de `.frase`/kicker (a voz vive na legenda ASS).
+    expect(html).toContain("legenda-demo")
+    expect(html).not.toContain('class="frase')
+    expect(html).not.toContain("Demostração real")
 
     // asset do print demo existe, origem=job, hash dos bytes gravados
     const demo = assetPor(c, (_t, _tema, tags) => tags.includes("demo"))!
