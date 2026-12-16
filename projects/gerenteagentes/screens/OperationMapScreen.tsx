@@ -299,6 +299,11 @@ export default function OperationMapScreen() {
   const [mapRealtime, setMapRealtime] = useState<"connecting" | "open" | "closed">("closed")
   const [mapRecovered, setMapRecovered] = useState(false)
   const mapProjectRef = useRef<number | null>(null)
+  // Cursor de sequência do canal "map" (B2). Escrito a cada mensagem com
+  // `currentSequence` (subscribed/snapshot) e a cada evento entregue no canal,
+  // para que a recriação do efeito (troca de projeto/seleção) reconecte com
+  // `lastSequence` coerente — antes a ref nunca era escrita e o resume entre
+  // recriações do efeito não funcionava.
   const mapLastSequenceRef = useRef<number | undefined>(undefined)
   const [timezone, setTimezone] = useState<string>(DEFAULT_TIMEZONE)
   // Calibração da revisão (task-p2-1237, subtarefa 3): agregados de
@@ -505,6 +510,12 @@ export default function OperationMapScreen() {
       onStatusChange: status => { if (!disposed && mapProjectRef.current === projectId) setMapRealtime(status) },
       onMessage: message => {
         if (disposed || mapProjectRef.current !== projectId) return
+        // B2: mantém o cursor do canal map em sincronia com o servidor.
+        // Regressão de sequência (restart) já é tratada no RealtimeClient
+        // (reset do lastSequence + onServerRestart); aqui só se registra o valor.
+        if ("currentSequence" in message && typeof message.currentSequence === "number") {
+          mapLastSequenceRef.current = message.currentSequence
+        }
         if (message.type === "map_replay_unavailable") {
           // Reconciliação controlada: uma única chamada REST para restaurar o estado
           void loadTasks()
@@ -541,6 +552,9 @@ export default function OperationMapScreen() {
         if (message.type === "event") {
           const event = message.event
           const payload = event.payload
+          // B2: registro do cursor por evento entregue (deduplicação e
+          // descarte por sequência acontecem no RealtimeClient, antes daqui).
+          if (typeof event.sequence === "number") mapLastSequenceRef.current = event.sequence
           if (event.type === "motor.activity.updated") {
             const motor = payload.motor as {
               isActive?: unknown
@@ -659,6 +673,11 @@ export default function OperationMapScreen() {
       onStatusChange: status => {
         if (activeTask.current === selectedId) setRealtime(status)
       },
+      // B2: regressão de sequência no canal task (servidor reiniciou). O cursor
+      // do cliente já foi resetado para currentSequence; o detalhe local pode
+      // estar obsoleto, então reconcilia via REST (mesma política do
+      // replay_unavailable). A semântica de replay_unavailable não muda.
+      onServerRestart: () => { if (activeTask.current === selectedId) void refreshSelected(selectedId) },
       onMessage: message => {
         if (activeTask.current !== selectedId) return
         // replay_unavailable: reconciliação controlada (uma única chamada REST)
@@ -666,6 +685,9 @@ export default function OperationMapScreen() {
           void refreshSelected(selectedId)
           return
         }
+        // B2: a reconciliação por regressão de sequência no canal task acontece
+        // no callback onServerRestart do RealtimeClient (que já resetou o
+        // cursor); aqui nenhuma ação adicional é necessária.
         // task_snapshot: snapshot completo do detalhe (aplica diretamente)
         if (message.type === "task_snapshot") {
           const snap = message.snapshot
@@ -810,6 +832,10 @@ export default function OperationMapScreen() {
       url: resolveRealtimeUrl(), baseUrl: resolveApiBaseUrl(), channel: "project-feed",
       getAccessToken: () => bundle.getAccessToken(),
       onStatusChange: status => { if (!disposed && feedProjectRef.current === projectId) setFeedRealtime(status) },
+      // B2: regressão de sequência no canal feed = restart do servidor. O cursor
+      // do cliente já foi resetado; recarrega o snapshot REST para não depender
+      // de o contador novo ultrapassar o antigo.
+      onServerRestart: () => { if (!disposed && feedProjectRef.current === projectId) void loadOperationalFeed(projectId) },
       onMessage: message => {
         if (disposed || feedProjectRef.current !== projectId) return
         if (message.type === "feed_replay_unavailable") { void loadOperationalFeed(projectId); return }
