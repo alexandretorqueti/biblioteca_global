@@ -13,6 +13,14 @@ const SUBSCRIBE_RETRY_MAX_ATTEMPTS = 3
 const SUBSCRIBE_RACE_ERROR_CODE = "INVALID_SUBSCRIPTION"
 const SUBSCRIBE_RACE_ERROR_MESSAGE = "Inscrição inválida"
 
+// B10 (task-p2-1298/2215): teto do dedup de eventIds recebidos. O servidor
+// reconpõe no máximo a janela de replay por projeto (5000 eventos); acima disso
+// nenhuma reentrega legítima é esperada, então manter os ids mais antigos que
+// isso não aumenta a proteção. A eviction remove o id mais antigo (Set itera
+// em ordem de inserção e só inserimos chaves novas — o `has` retorna antes),
+// preservando o dedup da janela recente.
+const RECEIVED_EVENT_IDS_MAX = 5000
+
 export class RealtimeClient {
   private socket: WebSocket | null = null
   private stopped = false
@@ -136,6 +144,13 @@ export class RealtimeClient {
             // `currentSequence` (*_subscribed e snapshots) abaixo.
             if (this.lastSequence !== undefined && result.data.event.sequence <= this.lastSequence) return
             this.receivedEventIds.add(result.data.event.eventId)
+            // B10: teto com eviction do mais antigo — o dedup cobre a janela de
+            // replay (5000), não a vida inteira da instância.
+            while (this.receivedEventIds.size > RECEIVED_EVENT_IDS_MAX) {
+              const maisAntigo = this.receivedEventIds.values().next().value
+              if (maisAntigo === undefined) break
+              this.receivedEventIds.delete(maisAntigo)
+            }
             this.lastSequence = Math.max(this.lastSequence ?? 0, result.data.event.sequence)
           } else if (result.data.type === "map_snapshot" || result.data.type === "task_snapshot" || result.data.type === "helpdesk_snapshot") {
             const regressao = this.aplicarCurrentSequence(result.data.currentSequence)

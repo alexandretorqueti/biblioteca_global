@@ -126,14 +126,17 @@ describe("OperationMapScreen — mapLastSequenceRef é escrito (B2)", () => {
   it("evento entregue no canal map é registrado no cursor usado na recriação do efeito", async () => {
     const chamadas: string[] = []
     globalThis.__bundleMapa = bundleFalso([
-      tarefaFactory(42, "Tarefa A", "running"),
-      tarefaFactory(43, "Tarefa B", "running"),
+      tarefaFactory(42, "Tarefa A", "running", 7),
+      // B11: a troca de seleção no MESMO projeto não recria mais o socket; a
+      // recriação esperada aqui vem da troca de projeto (deps = mapProjectId).
+      tarefaFactory(43, "Tarefa B", "running", 8),
     ], chamadas)
     renderScreen()
     await aguardarCanais()
 
-    // A seleção inicial recria o canal map (deps incluem selectedId — B11 é de
-    // outra subtarefa). Aguarda a estabilização das instâncias do canal.
+    // A carga inicial cria o canal map para o projeto da seleção (7). A
+    // seleção inicial é estável (42) e nenhuma recriação ocorre até trocar de
+    // projeto.
     await waitFor(() => {
       expect(instanciasDoCanal("map").length).toBeGreaterThanOrEqual(1)
     })
@@ -158,8 +161,9 @@ describe("OperationMapScreen — mapLastSequenceRef é escrito (B2)", () => {
       })
     })
 
-    // Troca de seleção recria o canal map; a nova instância precisa reconectar
-    // com lastSequence=77 (o ref é escrito) e não com undefined.
+    // Troca de projeto (seleção de tarefa em outro projeto) recria o canal map;
+    // a nova instância precisa reconectar com lastSequence=77 (o ref é escrito)
+    // e não com undefined.
     fireEvent.click(screen.getByTestId("operation-map-task-43"))
     await waitFor(() => {
       const instancias = instanciasDoCanal("map")
@@ -172,8 +176,8 @@ describe("OperationMapScreen — mapLastSequenceRef é escrito (B2)", () => {
   it("map_snapshot/map_subscribed atualizam o cursor do canal map (currentSequence)", async () => {
     const chamadas: string[] = []
     globalThis.__bundleMapa = bundleFalso([
-      tarefaFactory(42, "Tarefa A", "running"),
-      tarefaFactory(43, "Tarefa B", "running"),
+      tarefaFactory(42, "Tarefa A", "running", 7),
+      tarefaFactory(43, "Tarefa B", "running", 7),
     ], chamadas)
     renderScreen()
     await aguardarCanais()
@@ -200,18 +204,21 @@ describe("OperationMapScreen — mapLastSequenceRef é escrito (B2)", () => {
         currentSequence: 34,
         snapshot: {
           projectId: 640,
-          // Snapshot completo (merge campo a campo preserva o resto); traz as
-          // duas tarefas para a troca de seleção subsequentes continuar válida.
+          // Snapshot completo (merge campo a campo preserva o resto). A tarefa 43
+          // pertence a outro projeto gerenciado (8): selecioná-la muda o
+          // mapProjectId e recria o canal — a seleção no mesmo projeto não recria
+          // (B11).
           tasks: [
             { taskId: 42, title: "Tarefa A", status: "running", managedProjectId: 7 },
-            { taskId: 43, title: "Tarefa B", status: "running", managedProjectId: 7 },
+            { taskId: 43, title: "Tarefa B", status: "running", managedProjectId: 8 },
           ],
           counters: { total: 2 },
         },
       })
     })
 
-    // Recriação do canal map deve reconectar com o último currentSequence (34).
+    // Recriação do canal map (troca de projeto) deve reconectar com o último
+    // currentSequence (34).
     fireEvent.click(screen.getByTestId("operation-map-task-43"))
     await waitFor(() => {
       const instancias = instanciasDoCanal("map")

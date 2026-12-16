@@ -5,11 +5,31 @@ import { realtimeIngressEventSchema, type AgentMapSnapshot, type NotificationRea
 
 const LIMITE_EVENTOS_POR_TAREFA = 500
 const LIMITE_EVENTOS_HELPDESK = 500
+// B10 (task-p2-1298/2215): tetes das estruturas de deduplicação.
+// - envelopesPorId: 5000 = janela de replay por projeto (LIMITE_EVENTOS_POR_TAREFA×10).
+//   A idempotência por eventId continua garantida para qualquer evento que ainda
+//   possa ser reentregue pelos buffers de replay; eventos mais antigos que isso já
+//   saíram da janela e uma reentrega seria reconciliada pelo REST.
+// - eventosRecebidos: 10000 = 2× a janela de envelopes, cobrindo a faixa em voo
+//   (id registrado antes do index, inclusive via aceitarUmaVez externo).
+// Eviction FIFO: Map/Set iteram em ordem de inserção e estas coleções só recebem
+// chaves novas (o dedup retorna antes de re-inserir), então a primeira chave é a
+// mais antiga.
+const LIMITE_ENVELOPES_POR_ID = 5000
+const LIMITE_IDS_RECEBIDOS = 10000
 
 @Injectable()
 export class RealtimeService {
-  // TODO(security): definir política de expiração/limpeza dos buffers e
-  // limite de conexões para evitar crescimento de memória (demanda registrada).
+  // Política de memória (TODO(security) resolvido — B10, task-p2-1298/2215):
+  // 1) Buffers de replay já eram capados: 500/task, 5000/projeto, 500/helpdesk,
+  //    500/notificações — permanecem.
+  // 2) Estruturas de dedup (envelopesPorId, eventosRecebidos) ganharam tetos com
+  //    eviction do registro mais antigo (ver LIMITE_* acima) — antes cresciam sem
+  //    limite.
+  // 3) Conexões não acumulam: o RealtimeGateway chama remover(client) no
+  //    disconnect e os mapas de inscritos apagam a chave quando o conjunto fica
+  //    vazio. Um teto de conexões simultâneas é limite de infraestrutura
+  //    (gateway/proxy), não desta estrutura.
   private readonly sequencias = new Map<number, number>()
   private readonly eventos = new Map<string, TaskEventEnvelope[]>()
   private readonly eventosPorProjeto = new Map<number, TaskEventEnvelope[]>()
@@ -42,6 +62,7 @@ export class RealtimeService {
     }
     this.sequencias.set(envelope.projectId, envelope.sequence)
     this.envelopesPorId.set(envelope.eventId, envelope)
+    this.evictarMaisAntigo(this.envelopesPorId, LIMITE_ENVELOPES_POR_ID)
     const chave = this.chave(envelope.projectId, envelope.taskId)
     const lista = this.eventos.get(chave) ?? []
     lista.push(envelope)
@@ -65,7 +86,22 @@ export class RealtimeService {
   aceitarUmaVez(eventId: string): boolean {
     if (this.eventosRecebidos.has(eventId)) return false
     this.eventosRecebidos.add(eventId)
+    this.evictarMaisAntigo(this.eventosRecebidos, LIMITE_IDS_RECEBIDOS)
     return true
+  }
+
+  /**
+   * B10: eviction do registro mais antigo quando a coleção ultrapassa o teto.
+   * Map/Set preservam ordem de inserção e os chamadores só inserem chaves novas
+   * (dedup retorna antes de re-inserir), então `keys().next()` é o mais antigo.
+   * A idempotência recente e a janela de replay permanecem preservadas.
+   */
+  private evictarMaisAntigo<T>(colecao: Map<string, T> | Set<string>, limite: number): void {
+    while (colecao.size > limite) {
+      const maisAntigo = colecao.keys().next().value
+      if (maisAntigo === undefined) break
+      colecao.delete(maisAntigo)
+    }
   }
 
   inscrever(taskId: number, projectId: number, client: WebSocket, lastSequence?: number): { currentSequence: number; replayAvailable: boolean } {

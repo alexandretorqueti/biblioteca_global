@@ -497,6 +497,12 @@ export default function OperationMapScreen() {
   // subsequentes atualizam a lista localmente. replay_unavailable dispara
   // uma única reconciliação REST (sem iniciar polling).
   const mapProjectId = tasks.find(task => task.id === selectedId)?.projetoId ?? tasks[0]?.projetoId ?? null
+  // B11 (task-p2-1298/2215): espelho de selectedId para o handler do canal map.
+  // O selectedId cru nas deps recriava o socket a cada seleção (ticket + snapshot
+  // N+1 repetidos); o efeito agora depende apenas do projeto (mapProjectId) e o
+  // handler lê a seleção corrente por ref — precedente openTaskRef (1774).
+  const mapSelectedIdRef = useRef<number | "">("")
+  useEffect(() => { mapSelectedIdRef.current = selectedId }, [selectedId])
   useEffect(() => {
     if (!bundle || mapProjectId == null) { setMapRealtime("closed"); return }
     const projectId = mapProjectId
@@ -597,7 +603,10 @@ export default function OperationMapScreen() {
             })
           } else if (event.type === "task.updated") {
             setTasks(prev => prev.map(t => t.id === event.taskId ? applyTaskUpdate(t, payload, event.occurredAt) : t))
-            if (event.taskId === selectedId) {
+            // B11: seleção corrente lida por ref (o efeito não re-run na troca de
+            // seleção dentro do mesmo projeto; fechar o closure em selectedId
+            // congelaria a comparação em um valor obsoleto).
+            if (event.taskId === mapSelectedIdRef.current) {
               setDetail(prev => prev?.task ? {
                 ...prev,
                 task: {
@@ -643,7 +652,11 @@ export default function OperationMapScreen() {
     })
     void client.connect()
     return () => { disposed = true; client.close() }
-  }, [bundle, mapProjectId, loadTasks, loadActivity, loadDetail, loadOperations, loadSubtasks, selectedId])
+  // B11: deps mínimas — apenas o que o corpo usa (bundle, mapProjectId,
+  // loadTasks, loadActivity). loadDetail/loadOperations/loadSubtasks não são
+  // usados no corpo e saíram; selectedId passou a ser lido via mapSelectedIdRef
+  // para a troca de tarefa no mesmo projeto não recriar o socket.
+  }, [bundle, mapProjectId, loadTasks, loadActivity])
   // Canal "task" — atualização do detalhe da tarefa selecionada por WebSocket
   // Eventos de subtarefas, chat, atividades e histórico são aplicados localmente.
   // replay_unavailable dispara uma única reconciliação REST (sem polling).
