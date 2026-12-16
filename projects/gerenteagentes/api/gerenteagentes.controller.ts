@@ -927,6 +927,34 @@ export class GerenteAgentesController {
     return this.service.saveGlobalModelSelection(body);
   }
 
+  // ============================================================================
+  // CONFIGURAÇÃO PÓS-DEPLOY (subtarefa 5 — timeout da auditoria pós-deploy)
+  //
+  // `projeto_motor_config.postdeploy_timeout_ms` (migration 0139): NULL = o
+  // Motor usa o default de ambiente (MOTOR_POSTDEPLOY_TIMEOUT_MS, hoje 900s).
+  // Mesma permissão do model-selection por projeto (admin/gerente/operador).
+  // ============================================================================
+
+  /** Lê o timeout configurado da auditoria pós-deploy do projeto (null = default). */
+  @Get('postdeploy-config/:projectKey')
+  @Roles('admin', 'gerente', 'operador')
+  getPostDeployConfig(@Param('projectKey') projectKey: string) {
+    return this.service.getPostDeployConfig(this.projectKeyOuErro(projectKey));
+  }
+
+  /** Salva o timeout da auditoria pós-deploy ({ timeoutMs: number | null }). */
+  @Put('postdeploy-config/:projectKey')
+  @Roles('admin', 'gerente', 'operador')
+  setPostDeployConfig(
+    @Param('projectKey') projectKey: string,
+    @Body() body: { timeoutMs?: unknown },
+  ) {
+    if (!body || typeof body !== 'object') {
+      throw new BadRequestException('Body inválido — esperado { timeoutMs: number | null }');
+    }
+    return this.service.setPostDeployConfig(this.projectKeyOuErro(projectKey), body.timeoutMs);
+  }
+
   /**
    * Modelos disponíveis no Console OpenClaw (proxy — task-66): alimenta o
    * combo de escolha de modelos por projeto. Admin/gerente escolhem;

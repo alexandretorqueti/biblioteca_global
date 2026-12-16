@@ -4,7 +4,9 @@
  * Reproduz, dentro da biblioteca, a tela do motor que edita a tabela
  * `project_model_selection`.
  *
- * - Seletor de tipo (DEV / ANALYST / MONITOR)
+ * - Seletor de tipo (DEV / ANALYST / MONITOR / POSTDEPLOY)
+ * - Aba POSTDEPLOY: nota da diretriz do Alexandre (provedores exclusivos da
+ *   auditoria) + campo de timeout editável (GET/PUT postdeploy-config).
  * - Ao montar, busca os endpoints da Biblioteca GerenteAgentes; a lista do
  *   Console é obtida por proxy server-side e popula os combos.
  * - Lista editável de entradas: ordem, provider (combo), model (combo
@@ -34,6 +36,7 @@ import {
   Select,
   Stack,
   Switch,
+  TextField,
   Typography,
 } from "@mui/material"
 import {
@@ -49,14 +52,30 @@ import type { CustomScreenProps } from "@biblioteca-global/ui"
 import type { ModelSelectionTipo, ModelSelectionEntry } from "@biblioteca-global/shared"
 export const componentId = "gerenteagentes-model-selection"
 
-const TIPOS: ModelSelectionTipo[] = ["DEV", "ANALYST", "MONITOR"]
+const TIPOS: ModelSelectionTipo[] = ["DEV", "ANALYST", "MONITOR", "POSTDEPLOY"]
 
 /** Rótulos amigáveis por tipo de agente. */
 const TIPO_LABEL: Record<ModelSelectionTipo, string> = {
   DEV: "Dev (implementação)",
   ANALYST: "Analyst (análise)",
   MONITOR: "Monitor (acompanhamento)",
+  POSTDEPLOY: "Pós-deploy (auditoria)",
 }
+
+/**
+ * Diretriz do Alexandre (2026-12-15) para a cadeia Pós-deploy: aceita
+ * provedores EXCLUSIVOS da auditoria (ex.: vllm-4090, llama-cpu-125b — hoje
+ * fora das cadeias DEV/ANALYST/MONITOR) para que o modelo local pesado nunca
+ * dispute hardware com o pipeline.
+ */
+const NOTA_PROVEDORES_EXCLUSIVOS =
+  "Diretriz do Alexandre: a cadeia Pós-deploy aceita provedores EXCLUSIVOS da auditoria " +
+  "(ex.: vllm-4090, llama-cpu-125b — hoje fora de DEV/ANALYST/MONITOR), para que o " +
+  "modelo local pesado nunca dispute hardware com o pipeline. Sem linhas POSTDEPLOY " +
+  "salvas, a auditoria usa a cadeia Monitor (fallback retrocompatível)."
+
+/** Piso do timeout por projeto (ms) — espelha o contrato da API (60s). */
+const POSTDEPLOY_TIMEOUT_MIN_MS = 60_000
 
 type ConsoleModelo = { id: string; name: string; provider: string; alias?: string }
 
@@ -95,6 +114,11 @@ export default function ModelSelectionScreen(props: CustomScreenProps): ReactNod
       : undefined
 
   const [tipo, setTipo] = useState<ModelSelectionTipo>("DEV")
+  // Timeout da auditoria pós-deploy (em minutos para exibição; '' = vazio).
+  // Só é carregado/editado na aba POSTDEPLOY.
+  const [timeoutMinutos, setTimeoutMinutos] = useState<string>("")
+  const [timeoutCarregado, setTimeoutCarregado] = useState(false)
+  const [timeoutSalvando, setTimeoutSalvando] = useState(false)
   const [entradas, setEntradas] = useState<EntradaEditavel[]>([])
   const [modelos, setModelos] = useState<ConsoleModelo[]>([])
   const [loading, setLoading] = useState(true)
@@ -148,6 +172,75 @@ export default function ModelSelectionScreen(props: CustomScreenProps): ReactNod
   useEffect(() => {
     void carregar(tipo)
   }, [tipo, carregar])
+
+  /** Carrega o timeout pós-deploy do projeto (somente na aba POSTDEPLOY). */
+  const carregarTimeoutPostDeploy = useCallback(async () => {
+    if (!bundle) return
+    setTimeoutCarregado(false)
+    try {
+      const res = await bundle.http.request<{ projectKey?: string; timeoutMs?: number | null }>(
+        "GET",
+        `/gerenteagentes/postdeploy-config/${encodeURIComponent(projectKey)}`,
+        { auth: "access" },
+      )
+      if (!mounted.current) return
+      // null (default do Motor) ou ausente → campo vazio (placeholder explica o default).
+      setTimeoutMinutos(
+        res?.timeoutMs == null ? "" : String(Math.round(Number(res.timeoutMs) / 60_000)),
+      )
+      setTimeoutCarregado(true)
+    } catch {
+      // Coluna/configuração indisponível não derruba a tela: campo vazio.
+      if (mounted.current) {
+        setTimeoutMinutos("")
+        setTimeoutCarregado(true)
+      }
+    }
+  }, [bundle, projectKey])
+
+  useEffect(() => {
+    if (tipo === "POSTDEPLOY") void carregarTimeoutPostDeploy()
+  }, [tipo, carregarTimeoutPostDeploy])
+
+  /** Salva o timeout pós-deploy (minutos → ms; vazio = null = default). */
+  const salvarTimeoutPostDeploy = useCallback(async () => {
+    if (!bundle) return
+    setErro(null)
+    setAviso(null)
+    const texto = timeoutMinutos.trim()
+    let timeoutMs: number | null = null
+    if (texto !== "") {
+      const minutos = Number(texto)
+      if (!Number.isInteger(minutos) || minutos <= 0) {
+        setErro("Timeout inválido — informe minutos inteiros positivos (deixe vazio para o default).")
+        return
+      }
+      timeoutMs = minutos * 60_000
+      if (timeoutMs < POSTDEPLOY_TIMEOUT_MIN_MS) {
+        setErro(`Timeout muito pequeno — mínimo de ${POSTDEPLOY_TIMEOUT_MIN_MS / 60_000} minuto(s).`)
+        return
+      }
+    }
+    setTimeoutSalvando(true)
+    try {
+      await bundle.http.request<{ projectKey?: string; timeoutMs?: number | null }>(
+        "PUT",
+        `/gerenteagentes/postdeploy-config/${encodeURIComponent(projectKey)}`,
+        { auth: "access", body: { timeoutMs } },
+      )
+      if (mounted.current) {
+        setAviso(
+          timeoutMs == null
+            ? "Timeout pós-deploy salvo: usando o default do Motor (900s)."
+            : "Timeout pós-deploy salvo.",
+        )
+      }
+    } catch (e) {
+      if (mounted.current) setErro(e instanceof Error ? e.message : "Erro ao salvar timeout pós-deploy")
+    } finally {
+      if (mounted.current) setTimeoutSalvando(false)
+    }
+  }, [bundle, projectKey, timeoutMinutos])
 
   const providers = useMemo(() => providersDe(modelos), [modelos])
 
@@ -269,6 +362,59 @@ export default function ModelSelectionScreen(props: CustomScreenProps): ReactNod
           ))}
         </Select>
       </FormControl>
+
+      {tipo === "POSTDEPLOY" && (
+        <Alert severity="info" data-testid="postdeploy-providers-note">
+          {NOTA_PROVEDORES_EXCLUSIVOS}
+        </Alert>
+      )}
+
+      {tipo === "POSTDEPLOY" && (
+        <Paper variant="outlined" sx={{ p: 2 }} data-testid="postdeploy-timeout-panel">
+          <Stack
+            direction={{ xs: "column", sm: "row" }}
+            spacing={2}
+            alignItems={{ sm: "center" }}
+            justifyContent="space-between"
+          >
+            <Box sx={{ maxWidth: 480 }}>
+              <Typography variant="subtitle1" fontWeight={600}>
+                Timeout da auditoria pós-deploy
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                Em minutos (convertido para ms ao salvar). Vazio = default do Motor
+                (MOTOR_POSTDEPLOY_TIMEOUT_MS, hoje 900s). Mínimo 1 minuto.
+              </Typography>
+            </Box>
+            <Stack direction="row" spacing={1} alignItems="center">
+              <TextField
+                size="small"
+                type="number"
+                label="Timeout (minutos)"
+                value={timeoutMinutos}
+                onChange={(ev) => setTimeoutMinutos(ev.target.value)}
+                disabled={timeoutSalvando}
+                inputProps={{
+                  "data-testid": "postdeploy-timeout-input",
+                  "aria-label": "timeout-postdeploy-minutos",
+                  min: POSTDEPLOY_TIMEOUT_MIN_MS / 60_000,
+                  step: 1,
+                }}
+                sx={{ width: 200 }}
+              />
+              <Button
+                size="small"
+                variant="outlined"
+                disabled={timeoutSalvando || !timeoutCarregado}
+                onClick={() => void salvarTimeoutPostDeploy()}
+                data-testid="btn-save-timeout"
+              >
+                {timeoutSalvando ? "Salvando..." : "Salvar timeout"}
+              </Button>
+            </Stack>
+          </Stack>
+        </Paper>
+      )}
 
       {modelos.length === 0 && (
         <Alert severity="info" data-testid="no-console-models">
