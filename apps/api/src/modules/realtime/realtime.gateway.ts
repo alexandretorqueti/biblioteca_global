@@ -3,7 +3,7 @@ import { JwtService } from "@nestjs/jwt"
 import { WebSocketGateway, SubscribeMessage, MessageBody, ConnectedSocket } from "@nestjs/websockets"
 import type { IncomingMessage } from "node:http"
 import type { WebSocket } from "ws"
-import { realtimeClientMessageSchema, type RealtimeClientMessage, type AgentMapSnapshot, type HelpDeskRealtimeSnapshot } from "@biblioteca-global/shared"
+import { realtimeClientMessageSchema, type RealtimeClientMessage, type AgentMapSnapshot, type HelpDeskRealtimeSnapshot, type TaskDetailSnapshot } from "@biblioteca-global/shared"
 import { AUTH_REPOSITORY, type AuthRepository } from "../auth/auth.repository"
 import { RealtimeService } from "./realtime.service"
 
@@ -15,6 +15,12 @@ const AUTH_WAIT_TIMEOUT_MS = 2_000
 
 export type MapSnapshotProvider = (projectId: number) => Promise<AgentMapSnapshot> | AgentMapSnapshot
 export type HelpDeskSnapshotProvider = (input: { sessionId: number; userId: number; projectId: number }) => Promise<HelpDeskRealtimeSnapshot | null> | HelpDeskRealtimeSnapshot | null
+/**
+ * task-p2-1298/2212 (B5): provider do snapshot de detalhe (`task_snapshot`).
+ * Recebe o tenant que roteia o canal (projeto da sessão) e o id da tarefa;
+ * retorna null quando a tarefa não pertence ao tenant (FORBIDDEN_SUBSCRIPTION).
+ */
+export type TaskDetailSnapshotProvider = (input: { projectId: number; taskId: number }) => Promise<TaskDetailSnapshot | null> | TaskDetailSnapshot | null
 
 @Injectable()
 @WebSocketGateway({ path: "/api/realtime/ws" })
@@ -27,6 +33,7 @@ export class RealtimeGateway {
   private readonly autenticoesPendentes = new Map<WebSocket, Promise<SocketSession | null>>()
   private mapSnapshotProvider: MapSnapshotProvider | null = null
   private helpDeskSnapshotProvider: HelpDeskSnapshotProvider | null = null
+  private taskDetailSnapshotProvider: TaskDetailSnapshotProvider | null = null
 
   constructor(
     @Inject(JwtService) private readonly jwt: JwtService,
@@ -41,6 +48,10 @@ export class RealtimeGateway {
   setHelpDeskSnapshotProvider(provider: HelpDeskSnapshotProvider | null): void {
     this.helpDeskSnapshotProvider = provider
     this.realtime.setHelpDeskSnapshotProvider(provider)
+  }
+
+  setTaskDetailSnapshotProvider(provider: TaskDetailSnapshotProvider | null): void {
+    this.taskDetailSnapshotProvider = provider
   }
 
   handleConnection(client: WebSocket, request: IncomingMessage): Promise<void> {
@@ -151,6 +162,10 @@ export class RealtimeGateway {
         client.send(JSON.stringify({ type: "replay_unavailable", taskId: message.taskId, currentSequence: result.currentSequence }))
       }
       client.send(JSON.stringify({ type: "subscribed", taskId: message.taskId, currentSequence: result.currentSequence }))
+      // task-p2-1298/2212 (B5): snapshot inicial do detalhe após a inscrição.
+      // Best-effort: falha de montagem do snapshot não derruba a inscrição já
+      // confirmada (o front mantém a carga REST como fallback).
+      void this.handleTaskSnapshot(client, session.projetoId, message.taskId)
       return
     }
     if (message.channel === "helpdesk") {
@@ -179,6 +194,20 @@ export class RealtimeGateway {
       return
     }
     client.send(JSON.stringify({ type: "error", code: "INVALID_SUBSCRIPTION", message: "Canal inválido" }))
+  }
+
+  private async handleTaskSnapshot(client: WebSocket, projectId: number, taskId: number): Promise<void> {
+    if (!this.taskDetailSnapshotProvider) return
+    try {
+      const snapshot = await this.taskDetailSnapshotProvider({ projectId, taskId })
+      // null = a tarefa não pertence ao tenant autenticado (mesma política de
+      // escopo do helpdesk/FORBIDDEN_SUBSCRIPTION).
+      if (!snapshot) return
+      client.send(JSON.stringify({ type: "task_snapshot", taskId, currentSequence: this.realtime.sequenciaAtual(projectId), snapshot }))
+    } catch {
+      // Falha ao montar o snapshot: sem mensagem de erro para não poluir o
+      // canal; o front usa a carga REST (detalhe inicial já veio por lá).
+    }
   }
 
   private async handleMapSubscription(client: WebSocket, projectId: number, lastSequence?: number): Promise<void> {

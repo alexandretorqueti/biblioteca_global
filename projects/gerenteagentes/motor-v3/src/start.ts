@@ -38,7 +38,7 @@ import { MotorActivityGate, OutboxPublisher, MessageProcessingClaimReconciler, Q
 import { SUBTASK_EXECUTION_REQUESTED } from './execution/SubtaskExecutionConsumer.js'
 import { SUBTASK_VERIFICATION_REQUESTED } from './execution/SubtaskVerificationConsumer.js'
 import type { QueueMessage } from './queue/QueueMessage.js'
-import { TaskCoordinator, MySqlTaskCoordinatorRepository, AnalysisClaimReconciler, AnalysisSessionRecoveryReconciler, TaskCancelConsumer, TaskEnqueuedConsumer, TaskCreatedConsumer, MySqlTaskEventRecorder, MySqlAnalysisFailureBlocker, MySqlResumeRejectionNotifier, SanitizeSessionService, RealtimeMutationPublisher, RealtimeOutboxDispatcher, inspectCancelTerminalState, buildAlreadyTerminalCancelResponse, inspectResumeTerminalState, buildAlreadyTerminalResumeResponse } from './coordinator/index.js'
+import { TaskCoordinator, MySqlTaskCoordinatorRepository, AnalysisClaimReconciler, AnalysisSessionRecoveryReconciler, TaskCancelConsumer, TaskEnqueuedConsumer, TaskCreatedConsumer, MySqlTaskEventRecorder, MySqlAnalysisFailureBlocker, MySqlResumeRejectionNotifier, SanitizeSessionService, RealtimeOutboxDispatcher, inspectCancelTerminalState, buildAlreadyTerminalCancelResponse, inspectResumeTerminalState, buildAlreadyTerminalResumeResponse } from './coordinator/index.js'
 import { ConsoleAnalystRunner } from './analysis/ConsoleAnalystRunner.js'
 import { ConsoleHttpApi } from './analysis/ConsoleHttpApi.js'
 import { ContractArtifactStore } from './analysis/ContractArtifactStore.js'
@@ -187,12 +187,8 @@ async function start() {
   const externalResolutionHandler = new ExternalResolutionHandler(pool)
   const motorActivityGate = new MotorActivityGate(pool)
   const workerActivityService = new WorkerActivityService(pool, () => scheduler?.getActiveExecutions() ?? [], motorActivityGate)
-  const realtime = new RealtimeMutationPublisher(pool, {
-    // Ingresso autenticado para publicação de eventos em tempo real.
-    endpoint: process.env.LIBRARY_REALTIME_EVENTS_URL ?? 'http://localhost:3001/api/internal/realtime/events',
-    token: process.env.LIBRARY_REALTIME_EVENTS_TOKEN,
-    tenantProjectId: Number(process.env.MOTOR_REALTIME_TENANT_PROJECT_ID ?? 640),
-  })
+  // task-p2-1298/2214 (B9): o publisher legado saiu do wiring — repositories e
+  // ingressos usam exclusivamente a fronteira durável (outbox + despachante).
   const realtimeBoundary = new RealtimeMutationBoundary(pool)
 
   // O preflight precisa terminar antes de trigger, consumidores, scheduler,
@@ -215,6 +211,12 @@ async function start() {
     endpoint: process.env.LIBRARY_REALTIME_EVENTS_URL ?? 'http://localhost:3001/api/internal/realtime/events',
     token: process.env.LIBRARY_REALTIME_EVENTS_TOKEN,
     activityProvider: () => workerActivityService.getActivity(),
+    // task-p2-1298/2212 (B6): deploy.diagnostics.updated a partir do estado
+    // persistido — o dispatcher só grava/publica quando a assinatura muda.
+    diagnosticsProvider: async () => {
+      const diagnostics = await getDeployDiagnostics(pool)
+      return { canStart: diagnostics.canStart, pendingRequests: diagnostics.pendingRequests, reasons: diagnostics.reasons }
+    },
     activityProjectId: Number(process.env.MOTOR_REALTIME_TENANT_PROJECT_ID ?? 640),
   })
   // Quando a fila durável está habilitada, o dispatcher acompanha a mesma
@@ -335,7 +337,7 @@ async function start() {
       const parsed = Number(value)
       return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback
     }
-    const repository = new MySqlTaskCoordinatorRepository(pool, realtime, {
+    const repository = new MySqlTaskCoordinatorRepository(pool, realtimeBoundary, {
       alertAfterMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_ALERT_AFTER_MINUTES, 30),
       alertWindowMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_ALERT_WINDOW_MINUTES, 60),
       redispatchBackoffMinutes: positiveInt(process.env.MOTOR_SETUP_GATE_REDISPATCH_BACKOFF_MINUTES, 30),
@@ -599,7 +601,7 @@ async function start() {
         }))
       },
     })
-    const developmentRepository = new MySqlDevelopmentExecutionRepository(pool, realtime, governedFailureHandler)
+    const developmentRepository = new MySqlDevelopmentExecutionRepository(pool, realtimeBoundary, governedFailureHandler)
     developmentRepositoryForBudgetPrimitives = developmentRepository
     const testGateService = new TestGateService(pool)
     const testGate = new TestGateOrchestrator(pool, gateQueue)
@@ -1999,10 +2001,10 @@ async function start() {
           [task.id],
         )
         await pool.query('DELETE FROM tarefas WHERE id = ?', [task.id])
-        await realtime.publishDeletedTask({
-          taskId: Number(task.id), projectId: Number(task.projeto_id), sourceTaskId: String(task.external_id ?? task.id),
-          projectSlug: task.project_slug ? String(task.project_slug) : null, title: String(task.titulo ?? ''),
-        })
+        // task-p2-1298/2213 (B7): sem emissão realtime aqui. A fonte única do
+        // `task.deleted` é o outbox da API (gerenteagentes.service.excluirTarefa),
+        // publicado somente após esta confirmação — elimina a emissão dupla
+        // API+motor (eventIds distintos) e a publicação antes da confirmação.
         console.log(`[Motor v3] Task ${taskId} deleted`)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))
