@@ -645,6 +645,38 @@ describe('checklist derivado do disco — evidência histórica sem checklist (i
     expect(evidence.checklist_source).toBeUndefined()
   })
 
+  it('evidência com checklist CONTRADITO pelo disco (item false, disco completo) → re-deriva e verified (incidente 2026-12-16 NicaPetShop)', async () => {
+    const repoRoot = await makeFullRepo()
+    const contradita = {
+      checklist: { structure: true, configSchemaMigrations: true, registries: false, repoPath: true },
+      smoke_test: { url: 'http://localhost:3000/api/demo/', method: 'GET', status: 200, response_body: '{}', timestamp: '2026-11-14T00:00:00.000Z' },
+    }
+    const fake = createFakePool(defaultState({ repoPath: repoRoot, resultados: [JSON.stringify(contradita)] }))
+
+    const result = await reconcileSetupCompletion(fake.pool, SLUG, { origin: 'periodic_sweep', taskEvents: fake.taskEvents })
+
+    expect(result.outcome).toBe('verified')
+    const evidence = JSON.parse(String(fake.updates.filter(u => u.sql.includes("setup_status='verified'"))[0].params[0]))
+    expect(evidence.checklist).toEqual({ structure: true, configSchemaMigrations: true, registries: true, repoPath: true })
+    expect(evidence.checklist_source).toBe('derived_disk_contradiction')
+    expect(evidence.smoke_test).toEqual(contradita.smoke_test)
+  })
+
+  it('evidência com checklist FALSO e disco realmente incompleto → NÃO re-deriva, falha honesta (autodeclaração falsa preservada)', async () => {
+    const repoRoot = await makeFullRepo({ schemaTs: false })
+    const falsa = {
+      checklist: { structure: true, configSchemaMigrations: true, registries: false, repoPath: true },
+      smoke_test: { url: 'http://localhost:3000/api/demo/', method: 'GET', status: 200, response_body: '{}', timestamp: '2026-11-14T00:00:00.000Z' },
+    }
+    const fake = createFakePool(defaultState({ repoPath: repoRoot, resultados: [JSON.stringify(falsa)] }))
+
+    const result = await reconcileSetupCompletion(fake.pool, SLUG, { origin: 'periodic_sweep', taskEvents: fake.taskEvents })
+
+    expect(result.outcome).toBe('failed')
+    expect(result.outcome === 'failed' && result.reasons).toContain('checklist incompleto: registries')
+    expect(fake.updates.some(u => u.sql.includes("setup_status='verified'"))).toBe(false)
+  })
+
   it('layout standalone sem checklist NÃO deriva (itens são julgamento do agente) → failed', async () => {
     const repoRoot = await makeFullRepo()
     const fake = createFakePool(defaultState({ repoPath: repoRoot, projectLayout: 'standalone', resultados: [JSON.stringify(smokeOnlyEvidence)] }))

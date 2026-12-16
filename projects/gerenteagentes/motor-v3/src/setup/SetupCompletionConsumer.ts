@@ -233,6 +233,18 @@ export async function reconcileSetupCompletion(
   // O smoke_test NUNCA é derivado: sem evidência HTTP 2xx real do DEV,
   // continua reprovando. Layout standalone não é derivável (itens são
   // julgamento do agente) — mantém a reprovação honesta.
+  //
+  // RE-DERIVAÇÃO QUANDO O DISCO CONTRADIZ (incidente 2026-12-16, NicaPetShop):
+  // evidência com checklist PRESENTE mas com item falso (ex.: registries:false
+  // gravado antes dos arquivos serem commitados) reprova em loop permanente —
+  // a tarefa está completed, nada gera evidência nova e o gate ignora que o
+  // disco mudou. Como os itens do checklist monorepo são fatos de disco, se a
+  // derivação determinística retornar TODOS os itens true (o disco prova que a
+  // autodeclaração está desatualizada), re-derivamos com procedência
+  // (`checklist_source: 'derived_disk_contradiction'`). Se a derivação NÃO
+  // confirmar tudo (disco realmente incompleto), a autodeclaração falsa
+  // permanece e o gate reprova honestamente — não há como "adivinhar" o que
+  // o dev esqueceu de registrar. Smoke_test nunca é derivado.
   let gate: SetupGateResult
   try {
     const layout = task.project_layout ?? 'monorepo'
@@ -241,14 +253,27 @@ export async function reconcileSetupCompletion(
     if (
       layout === 'monorepo' &&
       candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate) &&
-      typeof (candidate as { checklist?: unknown }).checklist !== 'object' &&
       hasValidSmokeTest((candidate as { smoke_test?: unknown }).smoke_test)
     ) {
+      const recorded = (candidate as { checklist?: unknown }).checklist
+      const checklistPresente = typeof recorded === 'object' && recorded !== null && !Array.isArray(recorded)
       const derived = await deriveSetupChecklist(projectDir, options.fs)
-      evidence = { ...candidate, checklist: derived, checklist_source: 'derived_disk_verification' }
-      console.warn(
-        `[Motor v3] reconcileSetupCompletion: checklist derivado do disco para '${slug}' (evidência histórica sem checklist): ${JSON.stringify(derived)}`,
-      )
+      const discoCompleto = derived.structure && derived.configSchemaMigrations && derived.registries && derived.repoPath
+      if (!checklistPresente) {
+        // Incidente 2026-11-23: evidência histórica sem checklist.
+        evidence = { ...candidate, checklist: derived, checklist_source: 'derived_disk_verification' }
+        console.warn(
+          `[Motor v3] reconcileSetupCompletion: checklist derivado do disco para '${slug}' (evidência histórica sem checklist): ${JSON.stringify(derived)}`,
+        )
+      } else if (discoCompleto) {
+        // Incidente 2026-12-16 (NicaPetShop): checklist presente mas com item
+        // falso — o disco contradiz a autodeclaração (todos os fatos de disco
+        // presentes). Re-deriva com procedência auditável.
+        evidence = { ...candidate, checklist: derived, checklist_source: 'derived_disk_contradiction' }
+        console.warn(
+          `[Motor v3] reconcileSetupCompletion: checklist re-derivado do disco para '${slug}' (evidência com checklist contradito pelo disco): gravado=${JSON.stringify(recorded)} derivado=${JSON.stringify(derived)}`,
+        )
+      }
     }
     gate = await validateSetupCompletion({
       evidence,
