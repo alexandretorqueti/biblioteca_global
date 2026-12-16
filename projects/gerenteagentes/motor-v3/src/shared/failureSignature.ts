@@ -39,7 +39,7 @@ export interface FailureSignatureInput {
 /** Padrões em ordem de precedência: paredes físicas antes de provedor. */
 const COMPACTION_PATTERN = /auto-?compaction|context limit exceeded|could not recover this turn|maximum context length|prompt is too long|context overflow|janela de contexto/i
 const OUTPUT_LIMIT_PATTERN = /stop[_ -]?reason[:= ]+\s*length|\bstop=length\b|max[_ -]?tokens.{0,40}(exceed|estour|limite)/i
-const RUN_TIMEOUT_PATTERN = /\btimed out\b|request timeout|deadline exceeded|timeoutSeconds|limite de tempo (?:do|da) (?:run|gateway|execu[cç][aã]o)/i
+const RUN_TIMEOUT_PATTERN = /\btimed out\b|request timeout|deadline exceeded|timeoutSeconds|limite de tempo (?:do|da) (?:run|gateway|execu[cç][aã]o)|timeout global do worker atingido/i
 const PROVIDER_PATTERN = /\b429\b|\b50[234]\b|rate.?limit|overloaded|no available (?:model|route)|connection (?:refused|reset|closed)|ECONNRESET|ECONNREFUSED|socket hang up|provider (?:down|unavailable)|fallback deepseek/i
 
 const BUDGET_SIGNATURES: ReadonlySet<FailureSignature> = new Set<FailureSignature>([
