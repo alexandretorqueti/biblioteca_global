@@ -22,12 +22,17 @@
  *     (body omitido) e o indicador passa a ser o retornado pela API, exibindo
  *     autorizadoPor/autorizadoEm;
  * (i) requisição em voo desabilita o controle (sem duplo clique → 1 POST);
- * (j) vínculo (task-p2-1311 — lista com checkbox): lista tarefas do projeto da
- *     funcionalidade que não estejam concluídas/deployadas/canceladas, pré-marca
- *     as já vinculadas ao abrir, chama POST .../:id/tarefas/:taskId/vincular
- *     para as marcadas, invoca onTaskLinked e o progresso 'N/M' reflete o
- *     vínculo imediatamente;
- * (l) 404 de vínculo exibido inline no item, painel continua montado.
+ * (j) vínculo (task-p2-1311 — lista com checkbox, correção 2026-12-16): a lista
+ *     vem da rota GET .../:id/tarefas-disponiveis (fonte única — o filtro por
+ *     projeto/terminal é do backend), pré-marca as já vinculadas ao abrir, chama
+ *     POST .../:id/tarefas/:taskId/vincular para as marcadas, invoca
+ *     onTaskLinked e o progresso 'N/M' reflete o vínculo imediatamente;
+ * (l) 404 de vínculo exibido inline no item, painel continua montado;
+ * (pp) R3: tarefa já vinculada em status terminal aparece pré-marcada com
+ *     marcador '(vinculada)' (merge do resumo `tarefas_vinculadas`);
+ * (qq) fallback: rota falhando → lista derivada da prop `tasks`, sem crash;
+ * (rr) R2: múltiplos checkboxes + um único clique em 'Salvar vínculos'
+ *     aplicam todos via sequência das rotas existentes (sem rota de bulk).
  *
  * E os casos de aceite da GF17 (subtarefa 6 — ambiente de testes):
  * (m) POST .../:id/ambiente → badge 'subindo' (spinner) → polling GET (5s)
@@ -360,10 +365,21 @@ describe("FuncionalidadesPanel — toggle de autorização de deploy (GF3 subtar
 })
 
 describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa 2 / task-p2-1311)", () => {
-  it("(j) lista com checkbox mostra tarefas do projeto da funcionalidade, pré-marca as já vinculadas, oculta concluídas/deployadas/canceladas e o botão aplica o vínculo", async () => {
+  it("(j) lista vem da rota tarefas-disponiveis (fonte única), pré-marca as já vinculadas, oculta terminais/outras projetos e o botão aplica o vínculo", async () => {
     const funcionalidade = funcionalidadeFactory({ id: 5, nome: "Bloco A" })
+    // task-p2-1311 (correção): a lista de vínculo passa a vir de
+    // GET /gerenteagentes/funcionalidades/:id/tarefas-disponiveis — o filtro
+    // por projeto/terminal é do backend. A rota devolve só 101 (não-terminal)
+    // e 102 (já vinculada, funcionalidadeId=5); 103-106 ficam fora por serem
+    // terminais/de outro projeto (decisão do backend, não do painel).
     const request = mockRequest(async (method, path) => {
       if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
+        return [
+          { id: 101, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: null },
+          { id: 102, titulo: "Tarefa B", status: "running", projetoId: 7, funcionalidadeId: 5 },
+        ]
+      }
       if (method === "POST" && path === "/gerenteagentes/funcionalidades/5/tarefas/101/vincular") {
         return { id: 101, funcionalidadeId: 5 }
       }
@@ -392,11 +408,18 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     const checkbox102 = screen.getByTestId("funcionalidade-vinculo-checkbox-102")
     await waitFor(() => expect(checkbox102).toBeChecked())
 
-    // Critério 1: concluídas, deployadas, canceladas e de outro projeto ficam fora.
+    // Critério 1: terminais e de outro projeto ficam fora — decisão do backend
+    // (a rota tarefas-disponiveis não os devolve; o painel não deriva a lista
+    // da prop `tasks` nem aplica filtro por projeto do mapa).
     expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-103")).not.toBeInTheDocument()
     expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-104")).not.toBeInTheDocument()
     expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-105")).not.toBeInTheDocument()
     expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-106")).not.toBeInTheDocument()
+    // Fonte única: a lista veio da rota, não da prop `tasks`.
+    expect(request).toHaveBeenCalledWith(
+      "GET",
+      "/gerenteagentes/funcionalidades/5/tarefas-disponiveis",
+    )
 
     // Marca #101 e salva → POST do vínculo + aviso ao pai (progresso recomputa).
     // O checkbox fica desabilitado durante o POST em voo (sem duplo clique).
@@ -435,7 +458,10 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
   it("(l) 404 do vínculo é exibido inline no item, sem derrubar o painel", async () => {
     const funcionalidade = funcionalidadeFactory({ id: 5, nome: "Bloco A" })
     const request = mockRequest(async (method, path) => {
-      if (method === "GET") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
+        return [{ id: 999, titulo: "Tarefa X", status: "pending", projetoId: 7, funcionalidadeId: null }]
+      }
       if (method === "POST" && path.endsWith("/vincular")) throw new Error("Tarefa não encontrada")
       throw new Error(`rota inesperada: ${method} ${path}`)
     })
@@ -455,6 +481,103 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     // Painel continua montado; nenhum callback de sucesso é disparado.
     expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
     expect(onTaskLinked).not.toHaveBeenCalled()
+  })
+
+  it("(pp) R3: tarefa já vinculada em status TERMINAL aparece pré-marcada com marcador '(vinculada)' (merge do resumo de vínculos)", async () => {
+    // A rota tarefas-disponiveis NÃO devolve tarefas em status terminal; o
+    // resumo `tarefas_vinculadas` do payload da lista é mesclado para que a
+    // vinculada terminal apareça na lista pré-marcada (R3).
+    const funcionalidade = funcionalidadeFactory({
+      id: 5,
+      nome: "Bloco A",
+      tarefas_vinculadas: [
+        { id: 201, titulo: "Tarefa terminal", pausada: false },
+        { id: 202, titulo: "Tarefa ativa", pausada: false },
+      ],
+    })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
+        // Só a não-terminal; a terminal (201) fica fora da rota.
+        return [{ id: 202, titulo: "Tarefa ativa", status: "running", projetoId: 7, funcionalidadeId: null }]
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request, tasks: [], managedProjectId: 7 })
+
+    await screen.findByTestId("funcionalidade-item")
+    // Ambas as tarefas aparecem na lista (merge com `tarefas_vinculadas`).
+    const checkbox201 = await screen.findByTestId("funcionalidade-vinculo-checkbox-201")
+    expect(checkbox201).toBeChecked()
+    const checkbox202 = screen.getByTestId("funcionalidade-vinculo-checkbox-202")
+    await waitFor(() => expect(checkbox202).toBeChecked())
+    // Marcador visual do vínculo existente.
+    expect(screen.getByTestId("funcionalidade-vinculo-item-201")).toHaveTextContent("(vinculada)")
+    // A tarefa terminal NÃO veio da resposta da rota — veio do merge do resumo.
+    expect(request).toHaveBeenCalledWith("GET", "/gerenteagentes/funcionalidades/5/tarefas-disponiveis")
+  })
+
+  it("(qq) fallback: rota tarefas-disponiveis falhando → lista derivada da prop `tasks` (sem crash, painel intacto)", async () => {
+    const funcionalidade = funcionalidadeFactory({ id: 5, nome: "Bloco A" })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
+        throw new Error("rota indisponível")
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const tarefasIniciais = [
+      { id: 301, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: null },
+      { id: 302, titulo: "Tarefa terminal", status: "deployed", projetoId: 7, funcionalidadeId: null },
+      { id: 303, titulo: "Outro projeto", status: "pending", projetoId: 99, funcionalidadeId: null },
+    ]
+    renderPanel({ request, tasks: tarefasIniciais, managedProjectId: 7 })
+
+    await screen.findByTestId("funcionalidade-item")
+    // Fallback: só tarefas não-terminais do projeto em exibição aparecem.
+    const checkbox301 = await screen.findByTestId("funcionalidade-vinculo-checkbox-301")
+    expect(checkbox301).not.toBeChecked()
+    expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-302")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-303")).not.toBeInTheDocument()
+    expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
+  })
+
+  it("(rr) R2: múltiplos checkboxes marcados e um único clique em 'Salvar vínculos' aplica todos (sequência POST/DELETE das rotas existentes)", async () => {
+    const funcionalidade = funcionalidadeFactory({
+      id: 5,
+      nome: "Bloco A",
+      // 401 já está vinculada (virá pré-marcada pelo merge); 402 é nova.
+      tarefas_vinculadas: [{ id: 401, titulo: "Tarefa já vinculada", pausada: false }],
+    })
+    const chamadas: string[] = []
+    const request = mockRequest(async (method, path) => {
+      chamadas.push(`${method} ${path}`)
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
+        return [
+          { id: 401, titulo: "Tarefa já vinculada", status: "running", projetoId: 7, funcionalidadeId: 5 },
+          { id: 402, titulo: "Tarefa nova", status: "pending", projetoId: 7, funcionalidadeId: null },
+        ]
+      }
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades/5/tarefas/402/vincular") {
+        return { id: 402, funcionalidadeId: 5 }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const onTaskLinked = vi.fn()
+    renderPanel({ request, tasks: [], onTaskLinked, managedProjectId: 7 })
+
+    await screen.findByTestId("funcionalidade-item")
+    // 401 pré-marcada (merge); marca também a 402.
+    const checkbox402 = await screen.findByTestId("funcionalidade-vinculo-checkbox-402")
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-vinculo-checkbox-401")).toBeChecked())
+    fireEvent.click(checkbox402)
+    // Um único clique aplica tudo — nenhuma rota de bulk é criada.
+    fireEvent.click(screen.getByTestId("funcionalidade-vinculo-botao"))
+    await waitFor(() => expect(onTaskLinked).toHaveBeenCalledWith(402, 5))
+    expect(chamadas).toContain("POST /gerenteagentes/funcionalidades/5/tarefas/402/vincular")
+    // Nenhuma desvinculação: 401 continuou marcada (não pode ter sido removida).
+    expect(chamadas.some(c => c.startsWith("DELETE"))).toBe(false)
   })
 })
 
