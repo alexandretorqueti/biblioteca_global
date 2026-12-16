@@ -181,6 +181,16 @@ export interface FlowTask {
   descricao?: string | null
   status: string
   projetoId: number
+  /**
+   * Projeto de origem quando a tarefa foi materializada por plano macro/setup
+   * de outro projeto (roteador-macro-executor, subtarefa 3). `origemDivergente`
+   * indica que o projeto atual difere da origem — a UI usa isso para exibir o
+   * “Projeto de origem”.
+   */
+  origemProjetoId?: number | null
+  origemProjetoSlug?: string | null
+  origemProjetoNome?: string | null
+  origemDivergente?: boolean | null
   createdAt?: string | null
   updatedAt?: string | null
   projetoNome?: string | null
@@ -207,6 +217,8 @@ export interface FiltrosMapa {
   status: string[] // slugs: 'em-execucao', 'bloqueadas', 'concluidas'
   projetoId: number | ""
   prioridade: Prioridade | ""
+  /** Filtro por projeto de origem (roteador-macro-executor, subtarefa 3). */
+  origemProjetoId?: number | ""
 }
 
 interface TaskFlowMapProps {
@@ -940,13 +952,14 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
     return filtros.busca.trim() !== "" ||
       filtros.status.length > 0 ||
       filtros.projetoId !== "" ||
+      (filtros.origemProjetoId ?? "") !== "" ||
       filtros.prioridade !== "" ||
       legendaAtiva !== null
   }, [filtros, legendaAtiva])
 
   // Limpa todos os filtros
   const limparFiltros = useCallback(() => {
-    setFiltros({ busca: "", status: [], projetoId: "", prioridade: "" })
+    setFiltros({ busca: "", status: [], projetoId: "", prioridade: "", origemProjetoId: "" })
     setLegendaAtiva(null)
   }, [setFiltros])
 
@@ -1048,6 +1061,12 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
 
       // Filtro de projeto
       if (filtros.projetoId !== "" && task.projetoId !== filtros.projetoId) return false
+
+      // Filtro por projeto de origem (roteador-macro-executor, subtarefa 3):
+      // origem declarada na tarefa (coluna/fallback) ou, na ausência, o
+      // próprio projeto da tarefa.
+      const origemFiltro = filtros.origemProjetoId ?? ""
+      if (origemFiltro !== "" && (task.origemProjetoId ?? task.projetoId) !== origemFiltro) return false
 
       // Filtro de prioridade
       if (filtros.prioridade !== "") {
@@ -1297,6 +1316,22 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
                 data-testid="map-filter-projeto"
               >
                 <MenuItem value="">Todos</MenuItem>
+                {projetos.map((p) => (
+                  <MenuItem key={p.id} value={p.id}>{p.nome}</MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+
+            {/* Projeto de origem (roteador-macro-executor, subtarefa 3) */}
+            <FormControl size="small" sx={{ minWidth: 160 }}>
+              <InputLabel>Projeto de origem</InputLabel>
+              <Select
+                label="Projeto de origem"
+                value={filtros.origemProjetoId ?? ""}
+                onChange={(e) => setFiltros({ ...filtros, origemProjetoId: e.target.value as number | "" })}
+                data-testid="map-filter-origem-projeto"
+              >
+                <MenuItem value="">Todas</MenuItem>
                 {projetos.map((p) => (
                   <MenuItem key={p.id} value={p.id}>{p.nome}</MenuItem>
                 ))}

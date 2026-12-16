@@ -282,6 +282,21 @@ export function externalIdMacroTarefa(slug: string, posicao: number): string {
   return `macro-${slug}-${posicao}`;
 }
 
+/**
+ * Slug do projeto de origem derivado do external_id (fallback para linhas
+ * históricas sem `tarefas.origem_projeto_id`). Formatos canônicos gerados pelo
+ * materializador/setup: `macro-<slug>-<n>` e `setup-<slug>`. Retorna `null`
+ * quando o external_id não carrega um slug macro/setup.
+ */
+export function externalIdOrigemSlug(externalId: string | null | undefined): string | null {
+  if (typeof externalId !== 'string' || !externalId) return null;
+  const macro = /^macro-(.+)-\d+$/.exec(externalId);
+  if (macro) return macro[1]!;
+  const setup = /^setup-(.+)$/.exec(externalId);
+  if (setup) return setup[1]!;
+  return null;
+}
+
 export function truncarTexto(valor: string, max: number): string {
   const limpo = valor.trim();
   return limpo.length <= max ? limpo : `${limpo.slice(0, Math.max(1, max - 1)).trimEnd()}…`;

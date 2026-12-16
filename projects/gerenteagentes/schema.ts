@@ -376,6 +376,15 @@ export const tarefas = mysqlTable("tarefas", {
   projetoId: bigint("projeto_id", { mode: "number", unsigned: true })
     .notNull()
     .references(() => projetosCaptados.id, { onDelete: "cascade" }),
+  // Projeto de origem da tarefa (incidente NicaPetShop 2026-12-16): quando a
+  // tarefa vive em projeto executor diferente do projeto que a gerou (ex.: macro
+  // de um projeto captado materializada no projeto biblioteca-global), esta
+  // coluna preserva o projeto de origem. NULL = tarefa nasceu no seu próprio
+  // projeto de origem (comportamento padrão). A FK física é criada na migration
+  // (mesmo padrão de tarefas.funcionalidade_id — tabela declarada depois neste
+  // arquivo). Coluna aditiva: nada muda até o materializador gravá-la.
+  origemProjetoId: bigint("origem_projeto_id", { mode: "number", unsigned: true })
+    .references(() => projetosCaptados.id, { onDelete: "set null" }),
   // Agente e ambiente de execução (repoPath/buildCommand/unitTestCommand)
   // vivem em projetos_captados — o motor resolve via projeto.
   titulo: varchar("titulo", { length: 200 }).notNull(),

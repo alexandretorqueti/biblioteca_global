@@ -6,7 +6,8 @@ import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { AnalystConsole, AnalystSession } from '../analysis/ConsoleAnalystRunner.js'
 import { classifyMotorError } from '../queue/ErrorTaxonomy.js'
 import { parseGenerationReply, type GenerationOutcome } from './GenerationPlanContract.js'
-import { ManagedGenerationPromptResolver, type GenerationPromptInput, type GenerationPromptResolver } from './GenerationPromptResolver.js'
+import { ManagedGenerationPromptResolver, type GenerationPromptInput, type GenerationPromptResolver, type ResolvedGenerationPrompt } from './GenerationPromptResolver.js'
+import { applyExecutorRoutingAddendum } from '../shared/executorRoutingBriefing.js'
 import { resolveGenerationModelChain } from './GenerationModelChain.js'
 import type { GenerationTransitionNotifier } from './GenerationTelegramNotifier.js'
 
@@ -208,7 +209,14 @@ export class ProjectGenerationWorker {
         return false
       }
       const promptInput = await this.montarPromptGeracao(context)
-      const prompt = await this.promptResolver.resolve(promptInput)
+      const resolvedPrompt = await this.promptResolver.resolve(promptInput)
+      // Chokepoint do ensino executor×projeto (regra MEMORY 7510a9b9): vale
+      // para QUALQUER promptResolver (inclusive um injetado/custom), idempotente
+      // quando o ManagedGenerationPromptResolver já aplicou o adendo.
+      const prompt: ResolvedGenerationPrompt = {
+        ...resolvedPrompt,
+        text: applyExecutorRoutingAddendum(resolvedPrompt.text),
+      }
       const outcome = await this.runAnalystSession(geracaoId, context, prompt.text, prompt.contractText)
       await this.persistOutcome(geracaoId, context, outcome)
       return false

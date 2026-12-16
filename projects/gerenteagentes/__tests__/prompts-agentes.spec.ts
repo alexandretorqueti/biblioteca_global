@@ -110,6 +110,24 @@ describe("geracao.plano_macro_projeto (Geração Macro F1, §5 da PROPOSTA-GERAC
     expect(bundled.contractKey).toBe("geracao.plano_ou_perguntas")
     expect(bundled.contractInstructions).toBe(outputContractDefault("geracao.plano_ou_perguntas")!.instructions)
   })
+
+  it("ensina roteamento executor×projeto no template default (incidente NicaPetShop 2026-12-16)", () => {
+    const prompt = entry!.prompt
+    // Frase-sentinela compartilhada com o adendo determinístico do Motor
+    // (motor-v3/src/shared/executorRoutingBriefing.ts) — o guard não duplica.
+    expect(prompt).toContain("EXECUTOR DEFINE QUEM EXECUTA, NUNCA O PROJETO DONO DA TAREFA")
+    // Passos 4-5 explicam que executor escolhe apenas o agente executor.
+    expect(prompt).toMatch(/O EXECUTOR escolhe apenas o agente que executa a tarefa/)
+    expect(prompt).toMatch(/executor \(quem executa — não o dono da tarefa\)/)
+    // REGRAS: monorepo vs standalone + dono da tarefa + setup como bootstrap.
+    expect(prompt).toMatch(/ROTEAMENTO executor × projeto/)
+    expect(prompt).toMatch(/pertencem sempre ao projeto planejado \(slug \*\*SLUG\*\*\)/)
+    expect(prompt).toMatch(/Monorepo: o agente biblioteca-global executa tarefas CRUD\/config/)
+    expect(prompt).toMatch(/Standalone: projeto com agente próprio usa executor "agente-projeto"/)
+    expect(prompt).toMatch(/A tarefa de setup fica no projeto biblioteca-global como bootstrap criado pelo Motor/)
+    // O snapshot embarcado (seed preferido do PromptBootstrap) acompanha o catálogo.
+    expect(BUNDLED_PROMPT_DEFAULTS["geracao.plano_macro_projeto"].text).toContain("EXECUTOR DEFINE QUEM EXECUTA, NUNCA O PROJETO DONO DA TAREFA")
+  })
 })
 
 describe("contrato geracao.plano_ou_perguntas", () => {

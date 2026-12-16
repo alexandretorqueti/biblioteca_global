@@ -81,6 +81,7 @@ import {
   ordenarTarefasMacro,
   normalizarCabecaMacroAutoStart,
   externalIdMacroTarefa,
+  externalIdOrigemSlug,
   truncarTexto,
   montarDescricaoTarefaMacro,
   montarConteudoEspecCrud,
@@ -115,6 +116,15 @@ import {
   type DistribuicaoRodadasRow,
 } from './calibracao-revisao';
 import { normalizeModelName } from './model-name-normalizer';
+
+/** Projeto de origem resolvido para listagem/detalhe de tarefas (subtarefa 3). */
+interface OrigemProjetoResolvida {
+  origemProjetoId: number | null;
+  origemProjetoSlug: string | null;
+  origemProjetoNome: string | null;
+  /** true quando a tarefa vive em projeto diferente do de origem. */
+  origemDivergente: boolean;
+}
 
 const DEFAULT_SESSION_PAGE_SIZE = 50;
 const MAX_SESSION_PAGE_SIZE = 500;
@@ -2160,6 +2170,24 @@ export class GerenteAgentesService {
       ])];
       return { ...tarefa, dependsOnTaskIds, dependsOnTaskId: dependsOnTaskIds[0] ?? null };
     };
+
+    // Projeto de origem (roteador-macro-executor, subtarefa 3): coluna
+    // `origem_projeto_id` com fallback de slug via external_id
+    // (macro-<slug>-<n> / setup-<slug>) para linhas históricas.
+    const origemPorProjeto = await this.resolverOrigemProjetoPorIds(
+      tarefasLista.map((tarefa) => ({
+        projetoId: Number(tarefa.projetoId),
+        origemProjetoId: tarefa.origemProjetoId,
+        externalId: tarefa.externalId,
+      })),
+    );
+    const origemPara = (tarefa: typeof tarefasLista[number]): OrigemProjetoResolvida =>
+      origemPorProjeto.get(Number(tarefa.projetoId)) ?? {
+        origemProjetoId: null,
+        origemProjetoSlug: null,
+        origemProjetoNome: null,
+        origemDivergente: false,
+      };
     
     // Métricas de contexto por tarefa (task-p2-1151, migration 0111): soma dos
     // chars de toolResults e maior preflight estimado das sessões DEV da tarefa.
@@ -2183,6 +2211,7 @@ export class GerenteAgentesService {
             const motorTask = JSON.parse(resp.body) as { status?: string; subtasks?: unknown[]; recoveryEligibility?: unknown; capacityWait?: unknown };
             return {
               ...anexarDependencias(tarefa),
+              ...origemPara(tarefa),
               status: motorTask.status || 'planned',
               subtaskCount: Array.isArray(motorTask.subtasks) ? motorTask.subtasks.length : 0,
               contextMetrics: contextoMetricsPara(Number(tarefa.id)),
@@ -2193,11 +2222,78 @@ export class GerenteAgentesService {
         } catch {
           // Se falhar, usa status padrão (fallback)
         }
-        return { ...anexarDependencias(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
+        return { ...anexarDependencias(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
       }),
     );
     
     return tarefasComStatus;
+  }
+
+  /**
+   * Projeto de origem de tarefas materializadas por plano macro/setup
+   * (roteador-macro-executor-projeto-20261215, subtarefa 3; incidente
+   * NicaPetShop). Retorna `origemProjetoId` + slug/nome da origem a partir da
+   * coluna `tarefas.origem_projeto_id` (migration 0140); quando NULL (linhas
+   * históricas), faz fallback derivando o slug do `external_id`
+   * (`macro-<slug>-<n>` / `setup-<slug>`) e resolvendo o projeto por slug.
+   * `null` quando não há vínculo de origem (tarefa criada direto no projeto).
+   * `origemDivergente` = a tarefa vive em projeto diferente da origem — é o
+   * sinal que a UI usa para exibir o “Projeto de origem”.
+   */
+  private async resolverOrigemProjetoPorIds(
+    linhas: Array<{ projetoId: number | null; origemProjetoId?: number | string | null; externalId?: string | null }>,
+  ): Promise<Map<number, OrigemProjetoResolvida>> {
+    const resultado = new Map<number, OrigemProjetoResolvida>();
+    const temOrigem = linhas.some(
+      (linha) => linha.origemProjetoId != null || externalIdOrigemSlug(linha.externalId) !== null,
+    );
+    if (!temOrigem) return resultado;
+
+    const db = await this.dbDoMotor();
+    const origemIds = [...new Set(
+      linhas
+        .map((linha) => (linha.origemProjetoId == null ? null : Number(linha.origemProjetoId)))
+        .filter((id): id is number => id != null && Number.isSafeInteger(id) && id > 0),
+    )];
+    const slugsPendentes = [...new Set(
+      linhas
+        .map((linha) => (linha.origemProjetoId == null ? externalIdOrigemSlug(linha.externalId) : null))
+        .filter((slug): slug is string => slug != null),
+    )];
+
+    const projetosOrigem: Array<{ id: number; slug: string; nome: string }> = [];
+    if (origemIds.length > 0) {
+      const rows = await db
+        .select({ id: projetosCaptados.id, slug: projetosCaptados.slug, nome: projetosCaptados.nome })
+        .from(projetosCaptados)
+        .where(inArray(projetosCaptados.id, origemIds));
+      projetosOrigem.push(...rows);
+    }
+    if (slugsPendentes.length > 0) {
+      const rows = await db
+        .select({ id: projetosCaptados.id, slug: projetosCaptados.slug, nome: projetosCaptados.nome })
+        .from(projetosCaptados)
+        .where(inArray(projetosCaptados.slug, slugsPendentes));
+      projetosOrigem.push(...rows);
+    }
+    const porId = new Map(projetosOrigem.map((p) => [Number(p.id), p]));
+    const porSlug = new Map(projetosOrigem.map((p) => [String(p.slug), p]));
+
+    for (const linha of linhas) {
+      const projetoId = Number(linha.projetoId);
+      if (!Number.isSafeInteger(projetoId) || projetoId <= 0) continue;
+      const origemId = linha.origemProjetoId == null ? null : Number(linha.origemProjetoId);
+      const projeto = origemId != null
+        ? porId.get(origemId) ?? null
+        : porSlug.get(externalIdOrigemSlug(linha.externalId) ?? '') ?? null;
+      resultado.set(projetoId, {
+        origemProjetoId: projeto ? Number(projeto.id) : origemId,
+        origemProjetoSlug: projeto?.slug ?? null,
+        origemProjetoNome: projeto?.nome ?? null,
+        origemDivergente: projeto != null && Number(projeto.id) !== projetoId,
+      });
+    }
+    return resultado;
   }
 
   /**
@@ -3941,10 +4037,16 @@ export class GerenteAgentesService {
     const slug = String(projetoCaptado.slug);
     const externalIds = ordenadas.map((_tarefa, indice) => externalIdMacroTarefa(slug, indice + 1));
 
-    // Roteamento por executor (§4): tarefas biblioteca-global pertencem ao
-    // projeto captado de mesmo slug; agente-projeto pertence ao projeto novo.
+    // Roteamento por executor (§4) — corrigido no incidente NicaPetShop
+    // (2026-12-16): o plano materializa SEMPRE no projeto de origem
+    // (projetoCaptadoId), independentemente do executor declarado. O lookup de
+    // 'biblioteca-global' permanece apenas como VALIDAÇÃO DE EXISTÊNCIA do
+    // executor (422 quando o plano cita um executor inexistente) — não
+    // redireciona mais tarefas para outro projeto: o projeto de origem fica
+    // cego quando seu plano vive em outro projeto (Mapa de agentes, limites de
+    // capacidade e chat da tarefa no projeto errado). A origem explícita fica
+    // gravada em tarefas.origem_projeto_id.
     const precisaBiblioteca = ordenadas.some((tarefa) => tarefa.executor === 'biblioteca-global');
-    let bibliotecaProjetoId: number | null = null;
     if (precisaBiblioteca) {
       const [biblioteca] = await db
         .select({ id: projetosCaptados.id, slug: projetosCaptados.slug, ativo: projetosCaptados.ativo })
@@ -3953,10 +4055,9 @@ export class GerenteAgentesService {
         .limit(1);
       if (!biblioteca) {
         throw new UnprocessableEntityException(
-          'Projeto executor "biblioteca-global" não encontrado em projetos_captados — impossível rotear as tarefas do plano',
+          'Projeto executor "biblioteca-global" não encontrado em projetos_captados — impossível materializar as tarefas do plano',
         );
       }
-      bibliotecaProjetoId = Number(biblioteca.id);
     }
 
     // Idempotência (§4): external_ids já existentes são reutilizados — uma
@@ -3986,8 +4087,10 @@ export class GerenteAgentesService {
       for (let indice = 0; indice < ordenadas.length; indice += 1) {
         const tarefaPlano = ordenadas[indice]!;
         const externalId = externalIds[indice]!;
-        const projetoIdAlvo =
-          tarefaPlano.executor === 'biblioteca-global' ? bibliotecaProjetoId! : projetoCaptadoId;
+        // Toda tarefa do plano pertence ao projeto de origem — o executor
+        // (inclusive 'biblioteca-global' no monorepo) apenas declara QUEM
+        // executa, nunca PARA ONDE a tarefa é alocada.
+        const projetoIdAlvo = projetoCaptadoId;
         const existente = porExternalId.get(externalId);
         if (existente) {
           reutilizadas += 1;
@@ -4013,6 +4116,9 @@ export class GerenteAgentesService {
         });
         const insertResult: any = await tx.insert(tarefas).values({
           projetoId: projetoIdAlvo,
+          // Projeto de origem explícito (migration 0139): preserva o vínculo
+          // plano↔origem mesmo quando o executor é de outro projeto.
+          origemProjetoId: projetoCaptadoId,
           titulo,
           descricao,
           tipo: 'desenvolvimento',
@@ -4263,6 +4369,19 @@ export class GerenteAgentesService {
     if (!tarefa) {
       throw new NotFoundException('Tarefa não encontrada');
     }
+    // Projeto de origem (roteador-macro-executor, subtarefa 3): coluna
+    // `origem_projeto_id` com fallback de slug via external_id para linhas
+    // históricas (setup-<slug> no projeto do executor, macro-<slug>-<n>).
+    const origem = (await this.resolverOrigemProjetoPorIds([{
+      projetoId: Number(tarefa.projetoId),
+      origemProjetoId: tarefa.origemProjetoId,
+      externalId: tarefa.externalId,
+    }])).get(Number(tarefa.projetoId)) ?? {
+      origemProjetoId: null,
+      origemProjetoSlug: null,
+      origemProjetoNome: null,
+      origemDivergente: false,
+    };
     // Dependências da tarefa para o resumo do mapa: vínculos N:N em
     // `tarefa_dependencias` unidos à coluna legada `tarefas.depends_on_task_id`,
     // deduplicados e sem auto-referência (mesmo padrão de
@@ -4549,6 +4668,13 @@ export class GerenteAgentesService {
           capacityWait: motorTask.capacityWait ?? null,
           dependsOnTaskIds: dependenciasIds,
           dependencias,
+          // Projeto de origem da tarefa materializada por plano/setup (ver
+          // resolverOrigemProjetoPorIds). A UI exibe “Projeto de origem”
+          // quando origemDivergente (executor de outro projeto).
+          origemProjetoId: origem.origemProjetoId,
+          origemProjetoSlug: origem.origemProjetoSlug,
+          origemProjetoNome: origem.origemProjetoNome,
+          origemDivergente: origem.origemDivergente,
           testHealth: testHealth ? {
             delivery: motorTask.status === 'completed' || motorTask.status === 'deployed' ? 'completed' : motorTask.status,
             verification: Number(testHealth.regressions) === 0 ? 'verified_without_regression' : 'regression',
@@ -5118,6 +5244,11 @@ export class GerenteAgentesService {
           .values({
             externalId: motorId,
             projetoId: executor.id,
+            // Projeto de origem do setup (migration 0139): o setup permanece no
+            // executor (projeto biblioteca-global no monorepo), mas o vínculo
+            // com o projeto que o gerou fica gravado — re-aprovações idempotentes
+            // nunca repontam projeto de tarefa já alocada.
+            origemProjetoId: projetoCaptado.id,
             titulo: `Setup do projeto: ${projetoCaptado.nome}`,
             descricao,
           })

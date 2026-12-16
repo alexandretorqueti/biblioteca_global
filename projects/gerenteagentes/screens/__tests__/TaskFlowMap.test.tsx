@@ -257,6 +257,7 @@ describe("TaskFlowMap — Filtros integrados", () => {
       status: [],
       projetoId: "",
       prioridade: "",
+      origemProjetoId: "",
     })
   })
 
@@ -288,6 +289,7 @@ describe("TaskFlowMap — Tecla Esc", () => {
       status: [],
       projetoId: "",
       prioridade: "",
+      origemProjetoId: "",
     })
   })
 
