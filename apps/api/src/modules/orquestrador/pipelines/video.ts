@@ -37,7 +37,7 @@ import { classificarErro, type AdapterGeracao, type EntradaGeracao } from "../ad
 import type { ResumoProvedor } from "../adapters/registry"
 import { ProvedorRegistry } from "../adapters/registry"
 import { EnfileiradorService } from "../enfileirador.service"
-import { OrquestradorWorker } from "../orquestrador-worker"
+import { extrairProviderId, OrquestradorWorker } from "../orquestrador-worker"
 import type { ContextoExecucaoJob, ResultadoHandlerJob } from "../orquestrador-worker"
 import {
   CHAVE_CONFIG_BRANDKIT,
@@ -199,6 +199,31 @@ function classeDaFalha(erro: unknown): "transitorio" | "permanente" {
 
 function custoValido(valor: unknown, fallback = 0): number {
   return typeof valor === "number" && Number.isInteger(valor) && valor >= 0 ? valor : fallback
+}
+
+/**
+ * Merge de precedência dos parâmetros do adapter de B-roll (task p17 —
+ * mesma canalização que `mesclarParametrosArte` no pipeline de arte:
+ * `provedores_modelos.parametros` → `entrada.parametros`).
+ *
+ * `linha.parametros` (base: workflow comfyui, noPrompt, largura/altura…)
+ * < campos computados do pipeline (`size`) < brand kit (`parametrosBrandKit`
+ * da config vencem a paleta do row).
+ *
+ * Linha sem `parametros` = exatamente o comportamento anterior (base vazia).
+ * O merge NÃO filtra chaves: é o cadastro da linha que decide o que viaja —
+ * adapters ignoram o que não conhecem.
+ */
+export function mesclarParametrosVideo(
+  linhaParametros: Record<string, unknown> | null | undefined,
+  computados: Record<string, unknown>,
+  brandkit: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  const base =
+    linhaParametros && typeof linhaParametros === "object" && !Array.isArray(linhaParametros)
+      ? linhaParametros
+      : {}
+  return { ...base, ...computados, ...parametrosBrandKit(brandkit) }
 }
 
 // ============================================================================
@@ -794,8 +819,21 @@ export class PipelineVideo {
     //    imagem degrada para slides (Manual §0/§10); transitorio devolve pra
     //    fila retryar. Brand kit de /config entra nos parâmetros (subtarefa 7
     //    — REQ-F-037); sem brandkit, entrada idêntica à de antes.
+    //
+    //    task p17 (regressão §7): os `parametros` da linha image do /config
+    //    (ex.: `workflow` exigido pelo protocolo comfyui) entram na base do
+    //    merge — mesma precedência linha < computados < brandkit que o
+    //    pipeline de arte usa (`mesclarParametrosArte`). A linha é resolvida
+    //    pelo `provider` do job de render (o MESMO `linhaImage` que o job
+    //    registrou no enfileiramento); linha sem `parametros` = comportamento
+    //    anterior intato.
     const adapter = ctx.adapter
-    const brandkitParam = parametrosBrandKit(await repo.obterConfiguracao(CHAVE_CONFIG_BRANDKIT))
+    // Valor BRUTO do config (mesma forma que o pipeline de arte passa para
+    // `mesclarParametrosArte`): o merge aplica `parametrosBrandKit` uma única
+    // vez — dupla aplicação aninharia o kit.
+    const brandkitCfg = await repo.obterConfiguracao(CHAVE_CONFIG_BRANDKIT)
+    const linhaBroll = await this.resolverLinhaBrollDoJob(ctx)
+    const linhaBrollParametros = linhaBroll?.parametros ?? null
     let custoBroll = 0
     let nBrollsOk = 0
     for (let i = 0; i < shots.length; i += 1) {
@@ -813,10 +851,11 @@ export class PipelineVideo {
           {
             prompt: promptBroll,
             quantidade: 1,
-            parametros: {
-              size: meta.formato === "short" ? "1024x1536" : "1024x1024",
-              ...brandkitParam,
-            },
+            parametros: mesclarParametrosVideo(
+              linhaBrollParametros,
+              { size: meta.formato === "short" ? "1024x1536" : "1024x1024" },
+              brandkitCfg,
+            ),
           },
           ctx,
         )
@@ -961,6 +1000,26 @@ export class PipelineVideo {
       )
     }
     return alvo
+  }
+
+  /**
+   * task p17: linha de B-roll do job de render = a MESMA linha image que o
+   * enfileiramento registrou em `job.provider` (resolvida no handler roteiro).
+   * Devolve o resumo COM `parametros` (base do merge na entrada do adapter);
+   * `null` quando o provider não é numérico ou a linha sumiu/foi desativada
+   * entre o enfileiramento e a execução — nesse caso o merge cai na base
+   * vazia (comportamento anterior, sem erro novo).
+   */
+  private async resolverLinhaBrollDoJob(
+    ctx: ContextoExecucaoJob,
+  ): Promise<ResumoProvedor | null> {
+    const providerId = extrairProviderId(ctx.detalhe?.provider ?? null)
+    if (providerId == null) return null
+    try {
+      return await this.deps.registry.resumoPorId(ctx.projetoId, providerId)
+    } catch {
+      return null
+    }
   }
 
   /** Costura o patch de custo preservando etapas anteriores da MESMA rev. */

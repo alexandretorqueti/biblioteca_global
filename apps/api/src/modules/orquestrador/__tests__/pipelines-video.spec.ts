@@ -41,7 +41,12 @@ import {
   RepositorioPipelineArteMemoria,
   type BriefArte,
 } from "../pipelines/arte.repositorio"
-import { PipelineVideo, lerMetaPipelineVideo, textoDoArtefatoLlm } from "../pipelines/video"
+import {
+  PipelineVideo,
+  lerMetaPipelineVideo,
+  mesclarParametrosVideo,
+  textoDoArtefatoLlm,
+} from "../pipelines/video"
 import { RenderExecutorFake, pngSolido } from "../pipelines/video/render-executor"
 import { CTA_PADRAO } from "../pipelines/video/roteiro"
 
@@ -255,7 +260,11 @@ function briefVideo(overrides: Partial<BriefArte> = {}): BriefArte {
 
 async function semearLinhas(
   c: Pick<CenarioVideo, "provedores">,
-  opts: { llmAtiva?: boolean } = {},
+  opts: {
+    llmAtiva?: boolean
+    /** `parametros` da linha image (ex.: workflow comfyui) — task p17. */
+    parametrosImage?: Record<string, unknown> | null
+  } = {},
 ): Promise<{ llm: LinhaProvedorModelo; image: LinhaProvedorModelo }> {
   const llm = await c.provedores.inserir({
     nome: "stub-llm",
@@ -271,6 +280,7 @@ async function semearLinhas(
     endpoint: "https://stub.exemplo.com/img",
     custoUnitarioCentavos: 12,
     unidadeCusto: "imagem",
+    parametros: opts.parametrosImage ?? undefined,
   })
   return { llm, image }
 }
@@ -593,6 +603,96 @@ describe("PipelineVideo — video_60s com demo real (§3b método A)", () => {
     await tick(c)
     await tick(c)
     expect(c.executor.pedidos.find((p) => p.url)?.url).toBe("https://painel.config.exemplo/isa")
+  })
+})
+
+// ============================================================================
+// task p17: `parametros` da linha image do /config (ex.: workflow comfyui)
+// entram na base do merge do adapter de B-roll (precedência linha < size <
+// brandkit), como o pipeline de arte já faz (`mesclarParametrosArte`).
+// ============================================================================
+
+describe("PipelineVideo — parametros.workflow da linha image (§3a/§7)", () => {
+  it("linha image com parametros → adapter de B-roll recebe o workflow da linha (precedência linha < computados < brandkit)", async () => {
+    const BRANDKIT = { paleta: { primaria: "#0E7C7B" }, tom: "direto" }
+    const c = cenarioVideo({
+      briefs: [briefVideo()],
+      configuracoes: { brandkit: BRANDKIT },
+    })
+    await semearLinhas(c, {
+      parametrosImage: {
+        workflow: { "3": { class_type: "KSampler", inputs: { seed: 42 } } },
+        noPrompt: "",
+        largura: 1280,
+        altura: 720,
+      },
+    })
+    await c.pipeline.iniciar({ projetoId: PROJETO, briefId: 10 })
+    await tick(c) // roteiro → job render (provider = linha image)
+    await tick(c) // render → B-rolls pelo adapter image
+
+    // video_30s: 3 shots flux_broll — todos herdam os parametros da linha.
+    expect(c.chamadasBroll).toHaveLength(3)
+    for (const b of c.chamadasBroll) {
+      expect(b.parametros).toMatchObject({
+        workflow: { "3": { class_type: "KSampler", inputs: { seed: 42 } } },
+        noPrompt: "",
+        largura: 1280,
+        altura: 720,
+        // computados vencem a linha: size do formato continua valendo.
+        size: "1024x1024",
+        // brandkit vencem tudo (mesma precedência de mesclarParametrosArte).
+        brandkit: BRANDKIT,
+        paleta: BRANDKIT.paleta,
+      })
+    }
+
+    // e o render conclui com B-roll (não degrada para slide) — §7 tem corte.
+    const pecaId = [...c.arte.pecas.keys()][0]!
+    const meta = (c.arte.pecas.get(pecaId)!.metadados as Record<string, any>).render
+    expect(meta.concluido).toBe(true)
+    expect(meta.brolls).toHaveLength(3)
+    expect(meta.alertas.filter((a: string) => a.includes("broll"))).toHaveLength(0)
+  })
+
+  it("linha image sem parametros → comportamento anterior (size puro; sem brandkit, entrada inalterada)", async () => {
+    const c = cenarioVideo({ briefs: [briefVideo({ id: 21 })] })
+    await semearLinhas(c) // sem parametrosImage = linha sem parametros
+    await c.pipeline.iniciar({ projetoId: PROJETO, briefId: 21 })
+    await tick(c)
+    await tick(c)
+    expect(c.chamadasBroll.length).toBeGreaterThan(0)
+    for (const b of c.chamadasBroll) {
+      expect(b.parametros).toEqual({ size: "1024x1024" })
+    }
+    const pecaId = [...c.arte.pecas.keys()][0]!
+    const meta = (c.arte.pecas.get(pecaId)!.metadados as Record<string, any>).render
+    expect(meta.concluido).toBe(true)
+    expect(meta.brolls.length).toBeGreaterThan(0)
+  })
+
+  it("mesclarParametrosVideo — precedência linha < computados < brandkit; linha inválida = base vazia", () => {
+    const computados = { size: "1024x1024" }
+    const brandkit = { paleta: { primaria: "#0E7C7B" } }
+    const merged = mesclarParametrosVideo(
+      { workflow: { n: 1 }, size: "linha-vence-computados?nao", noPrompt: "" },
+      computados,
+      brandkit,
+    )
+    expect(merged).toMatchObject({
+      workflow: { n: 1 },
+      noPrompt: "",
+      size: "1024x1024", // computados vencem a linha
+      paleta: { primaria: "#0E7C7B" }, // brandkit vence tudo
+    })
+    expect(mesclarParametrosVideo(null, computados, null)).toEqual({ size: "1024x1024" })
+    expect(mesclarParametrosVideo(undefined, computados, undefined)).toEqual({ size: "1024x1024" })
+    expect(
+      mesclarParametrosVideo([] as unknown as Record<string, unknown>, computados, null),
+    ).toEqual({ size: "1024x1024" })
+    expect(
+      mesclarParametrosVideo("workflow" as unknown as Record<string, unknown>, computados, null),
+    ).toEqual({ size: "1024x1024" })
   })
 })
 
