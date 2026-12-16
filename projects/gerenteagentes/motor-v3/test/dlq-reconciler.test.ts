@@ -128,6 +128,49 @@ describe('DlqReconciler', () => {
     expect(ftDone.published).toHaveLength(0)
   })
 
+  it('postdeploy: verificação pendente/running é recuperável; terminal/ausente é arquivada', async () => {
+    // Fila dedicada do pós-deploy (tarefa monitor-posdeploy-leitura, subtarefa 2):
+    // classificação pela verificação do batch — nunca pela tarefa genérica.
+    const postTarget = (transport: DlqTransport): DlqTarget => target(transport, {
+      dlq: 'motor.postdeploy.dlq', origin: 'motor.postdeploy', family: 'postdeploy',
+    })
+
+    const pending = fakePool([
+      { sql: 'FROM motor_postdeploy_verifications', rows: [{ status: 'pending' }] },
+      { sql: 'INSERT INTO motor_dlq_archive', rows: [] },
+      NO_ALERT_STATE,
+    ])
+    const ftPending = fakeTransport([msg({ type: 'DEPLOY_BATCH_SUCCEEDED', taskId: '', payload: { batchId: 'batch-2203-p', retry: true } })])
+    const rPending = new DlqReconciler({ pool: pending.pool, targets: [postTarget(ftPending.transport)] })
+    const pendingSummary = await rPending.reconcile()
+    expect(pendingSummary.requeued).toBe(1)
+    expect(ftPending.published).toHaveLength(1)
+    expect(ftPending.published[0]?.queue).toBe('motor.postdeploy')
+    expect(pending.queries.find(q => q.sql.includes('FROM motor_postdeploy_verifications'))?.params).toEqual(['batch-2203-p'])
+    expect(pending.queries.find(q => q.sql.includes('INSERT INTO motor_dlq_archive'))?.params).toContain('postdeploy_verification_pending')
+
+    const absent = fakePool([
+      { sql: 'FROM motor_postdeploy_verifications', rows: [] },
+      { sql: 'INSERT INTO motor_dlq_archive', rows: [] },
+      NO_ALERT_STATE,
+    ])
+    const ftAbsent = fakeTransport([msg({ type: 'DEPLOY_BATCH_SUCCEEDED', taskId: '', payload: { batchId: 'batch-2203-x' } })])
+    const rAbsent = new DlqReconciler({ pool: absent.pool, targets: [postTarget(ftAbsent.transport)] })
+    const absentSummary = await rAbsent.reconcile()
+    expect(absentSummary.archived).toBe(1)
+    expect(absentSummary.requeued).toBe(0)
+    expect(ftAbsent.published).toHaveLength(0)
+    expect(absent.queries.find(q => q.sql.includes('INSERT INTO motor_dlq_archive'))?.params).toContain('postdeploy_verification_absent')
+
+    // Sem batchId no payload: obsoleta (nada para classificar).
+    const noBatch = fakePool([{ sql: 'INSERT INTO motor_dlq_archive', rows: [] }, NO_ALERT_STATE])
+    const ftNoBatch = fakeTransport([msg({ type: 'DEPLOY_BATCH_SUCCEEDED', taskId: '', payload: {} })])
+    const rNoBatch = new DlqReconciler({ pool: noBatch.pool, targets: [postTarget(ftNoBatch.transport)] })
+    const noBatchSummary = await rNoBatch.reconcile()
+    expect(noBatchSummary.archived).toBe(1)
+    expect(noBatch.queries.find(q => q.sql.includes('INSERT INTO motor_dlq_archive'))?.params).toContain('missing_batch_id')
+  })
+
   it('commands: tarefa com subtarefa ativa é recuperável; tarefa sem trabalho ativo é arquivada', async () => {
     const active = fakePool([
       { sql: 'FROM tarefas t', rows: [{ id: 1047, external_id: 'task-p2-1047' }] },

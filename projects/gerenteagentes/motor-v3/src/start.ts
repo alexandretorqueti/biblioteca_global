@@ -63,7 +63,7 @@ import { DeployRepository } from './deploy/DeployRepository.js'
 import { dispatchDeployResultFallback } from './deploy/DeployResultCallback.js'
 import { RemoteBlueGreenDeployer } from './deploy/RemoteBlueGreenDeployer.js'
 import { BaselinePreflightRecovery, TestGateConsumer, TestGateJobReconciler, TestGateOrchestrator, TestGateService, TestRecoveryConsumer, WorkspaceEnvironmentPreparer } from './testing/index.js'
-import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper } from './monitor/index.js'
+import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, resolvePostDeployQueueName, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper } from './monitor/index.js'
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
@@ -103,6 +103,12 @@ let dlqDepths: Record<string, number | null> = {}
 let dlqReconciler: DlqReconciler | null = null
 let outboxPublisher: OutboxPublisher | null = null
 let monitorOutbox: OutboxPublisher | null = null
+// Fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura, subtarefa 2):
+// transporte/outbox/consumer próprios — a auditoria read-only (PostDeployVerifier)
+// sai da fila principal motor.commands e nunca disputa consumidor/prefetch com
+// os comandos críticos do pipeline.
+let postDeployOutbox: OutboxPublisher | null = null
+let postDeployQueueConsumer: QueueConsumer | null = null
 let realtimeOutboxDispatcher: RealtimeOutboxDispatcher | null = null
 let developmentConsumer: DevelopmentExecutionConsumer | null = null
 let subtaskExecutionConsumer: SubtaskExecutionConsumer | null = null
@@ -518,11 +524,18 @@ async function start() {
     })
     const mainQueue = process.env.MOTOR_RABBITMQ_QUEUE || 'motor.commands'
     const monitorQueue = process.env.MOTOR_MONITOR_QUEUE || 'motor.monitor'
+    const postDeployQueue = resolvePostDeployQueueName()
     const gateQueue = process.env.MOTOR_TEST_GATE_QUEUE || 'motor.test-gates'
     outboxPublisher = new OutboxPublisher(pool, transport, mainQueue, mainQueue)
     await outboxPublisher.start()
     monitorOutbox = new OutboxPublisher(pool, transport, monitorQueue, monitorQueue)
     await monitorOutbox.start()
+    // Outbox da fila dedicada do pós-deploy (mesmo padrão do monitorOutbox):
+    // publica EXCLUSIVAMENTE linhas com destination_queue='motor.postdeploy'.
+    // O transporte compartilhado aqui é inócuo para a auditoria — quem consome
+    // motor.postdeploy é o postDeployQueueConsumer com transporte próprio.
+    postDeployOutbox = new OutboxPublisher(pool, transport, postDeployQueue, postDeployQueue)
+    await postDeployOutbox.start()
     const operationLogger = new MySqlOperationLogger(pool)
     const taskEvents = new MySqlTaskEventRecorder(pool)
     const worktreePreparer = new GitWorktreePreparer(process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees')
@@ -888,11 +901,23 @@ async function start() {
     setupCompletionConsumer = new SetupCompletionConsumer(pool, taskEvents)
     taskAdjustmentConsumer = new TaskAdjustmentConsumer(pool, analyst, operationLogger)
     // PostDeployVerifier (tarefa 976): verificação semântica pós-deploy.
-    // Instanciado com WorkerLauncher dedicado (timeout próprio, 15 min default)
-    // e conectado à fila motor.commands — recebe DEPLOY_BATCH_SUCCEEDED.
+    // Instanciado com WorkerLauncher dedicado (timeout próprio, 15 min default).
+    // Tarefa monitor-posdeploy-leitura (subtarefa 2): a auditoria deixou de
+    // consumir motor.commands — recebe DEPLOY_BATCH_SUCCEEDED (gatilho e retry)
+    // pela fila DEDICADA motor.postdeploy via postDeployQueueConsumer abaixo.
+    // TASK_CREATED/TASK_RESUME_REQUESTED das tarefas corretivas seguem em
+    // motor.commands (caminho do pipeline, inalterado).
+    // Subtarefa 4 (tarefa monitor-posdeploy-leitura): o teto de timeout do
+    // worker é o CEILING (env MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS, default
+    // 3_600_000) — NÃO o timeout padrão de 900s. O deadline POR PROJETO é
+    // entregue via deadlineAt em executeTask (parâmetro já existente do
+    // WorkerLauncher, limitado a min(config.globalTimeoutMs, orçamento));
+    // com o teto fixo em 900s um projeto configurado com timeout maior que
+    // 900s seria cortado pelo launcher antes do deadline por projeto.
     const postDeployWorker = new WorkerLauncher({
       maxAttempts: Number(process.env.MOTOR_POSTDEPLOY_MAX_ATTEMPTS || 1),
-      timeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_MS || 900_000),
+      timeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 3_600_000),
+      globalTimeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 3_600_000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
     })
     postDeployVerifier = new PostDeployVerifier(
@@ -910,6 +935,34 @@ async function start() {
       // disponível") e toda verificação pós-deploy morria em INCONCLUSIVO com
       // raw vazio. Injeção no mesmo padrão de TestRecoveryConsumer:828.
       new WorkerConsoleAdapter(consoleApi),
+      postDeployQueue,
+    )
+    // Fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura, subtarefa 2):
+    // transporte/consumer/outbox próprios (padrão da fila motor.monitor), com
+    // retryQueue/deadLetterQueue derivadas do nome da fila. Prefetch default 1:
+    // a auditoria é missão longa (até 15 min) e uma verificação por vez basta —
+    // nunca compartilha o prefetch=5 da fila principal de comandos.
+    // NOTA: MOTOR_POSTDEPLOY_PREFETCH é aceito como env, mas o normalizador do
+    // RabbitMqTransport impõe o piso MIN_RABBITMQ_PREFETCH (4) — o mesmo piso
+    // das demais filas do motor. O isolamento da auditoria vem de transporte/
+    // consumer/outbox próprios e da fila dedicada, não de prefetch=1.
+    const postDeployTransport = new RabbitMqTransport({
+      url: rabbitUrl, exchange: process.env.MOTOR_RABBITMQ_EXCHANGE || 'motor',
+      prefetch: normalizeRabbitMqPrefetch(process.env.MOTOR_POSTDEPLOY_PREFETCH, 1),
+      queue: postDeployQueue, retryQueue: `${postDeployQueue}.retry`, deadLetterQueue: `${postDeployQueue}.dlq`,
+      retryDelayMs: Number(process.env.MOTOR_RABBITMQ_RETRY_DELAY_MS || 30000),
+      ...rabbitMqBootstrapConfig,
+    })
+    postDeployQueueConsumer = new QueueConsumer(
+      postDeployTransport,
+      message => postDeployVerifier!.handle(message),
+      {
+        queue: postDeployQueue,
+        maxAttempts: Number(process.env.MOTOR_QUEUE_MAX_ATTEMPTS || 3),
+      },
+      pool,
+      motorActivityGate,
+      governedFailureHandler,
     )
     const subtaskTerminalBlocker = new SubtaskTerminalFailureBlocker(pool, realtimeBoundary)
     // Execução usa 'subtask_terminal_failure'; verificação usa
@@ -946,12 +999,10 @@ async function start() {
       await monitorResolutionConsumer?.handle(message)
       await taskUnblockedConsumer?.handle(message)
       await deployConsumer?.handle(message)
-      // PostDeployVerifier: fire-and-forget protegido por log.
-      // Nunca propaga erro ao pipeline — a verificação é assíncrona e
-      // idempotente por batch_id (claim atômico na tabela).
-      try { await postDeployVerifier?.handle(message) } catch (error) {
-        console.error('[Motor v3] PostDeployVerifier.handle falha inesperada:', error instanceof Error ? error.message : String(error))
-      }
+      // PostDeployVerifier NÃO é mais despachado aqui (tarefa
+      // monitor-posdeploy-leitura, subtarefa 2): DEPLOY_BATCH_SUCCEEDED e
+      // retries fluem pela fila DEDICADA motor.postdeploy (postDeployQueueConsumer).
+      // A fila principal fica livre da auditoria read-only.
     }, {
       queue: process.env.MOTOR_RABBITMQ_QUEUE || 'motor.commands',
       maxAttempts: Number(process.env.MOTOR_QUEUE_MAX_ATTEMPTS || 3),
@@ -1075,6 +1126,10 @@ async function start() {
     }
     await queueConsumer.start()
     await monitorQueueConsumer.start()
+    // Consumidor dedicado do pós-deploy (fila motor.postdeploy): mesma janela de
+    // liderança/leases do bloco durable (startDurableServices) — o boot scan e a
+    // retomada de retries (fire-and-forget abaixo) cobrem o gap do swap.
+    await postDeployQueueConsumer.start()
     await monitorBlockerReconciler.reconcile()
     monitorBlockerReconciler.start()
     await monitorMissionRecoveryReconciler.reconcile()
@@ -1248,6 +1303,8 @@ async function start() {
       { name: process.env.MOTOR_RABBITMQ_DLQ || 'motor.commands.dlq', probe: transport },
       { name: `${gateQueue}.dlq`, probe: gateTransport },
       { name: `${monitorQueue}.dlq`, probe: monitorTransport },
+      // Fila dedicada do pós-deploy (subtarefa 2): profundidade monitorada junto.
+      { name: `${postDeployQueue}.dlq`, probe: postDeployTransport },
     ]
     // DlqReconciler (incidentes 2026-09-25/2026-10-29): DLQ não é mais
     // buraco negro — re-enfileira recuperáveis, arquiva obsoletas em
@@ -1259,6 +1316,10 @@ async function start() {
         { dlq: process.env.MOTOR_RABBITMQ_DLQ || 'motor.commands.dlq', origin: mainQueue, family: 'commands', transport },
         { dlq: `${gateQueue}.dlq`, origin: gateQueue, family: 'test-gates', transport: gateTransport },
         { dlq: `${monitorQueue}.dlq`, origin: monitorQueue, family: 'monitor', transport: monitorTransport },
+        // Retomada da auditoria pós-deploy: mensagens recuperáveis são
+        // re-enfileiradas em motor.postdeploy (origin), classificação própria
+        // pela verificação do batch (DlqReconciler family 'postdeploy').
+        { dlq: `${postDeployQueue}.dlq`, origin: postDeployQueue, family: 'postdeploy', transport: postDeployTransport },
       ],
       intervalMs: Number(process.env.MOTOR_DLQ_RECONCILER_INTERVAL_MS || 300000),
       maxPerCyclePerQueue: Number(process.env.MOTOR_DLQ_RECONCILER_MAX_PER_CYCLE || 50),
@@ -2029,6 +2090,9 @@ async function stopDurableServices(): Promise<void> {
 
   if (monitorQueueConsumer) await monitorQueueConsumer.stop()
 
+  // Fila dedicada do pós-deploy (subtarefa 2): consumer e outbox param juntos.
+  if (postDeployQueueConsumer) await postDeployQueueConsumer.stop()
+
   if (testGateQueueConsumer) await testGateQueueConsumer.stop()
 
   if (outboxPublisher) {
@@ -2036,6 +2100,7 @@ async function stopDurableServices(): Promise<void> {
     console.log('[Motor v3] OutboxPublisher parado')
   }
   if (monitorOutbox) await monitorOutbox.stop()
+  if (postDeployOutbox) await postDeployOutbox.stop()
   realtimeOutboxDispatcher?.stop()
   monitorBlockerReconciler?.stop()
   monitorMissionRecoveryReconciler?.stop()

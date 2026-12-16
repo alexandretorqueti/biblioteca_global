@@ -3,14 +3,59 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { QueueMessage } from '../queue/index.js'
-import { insertOutboxMessage, createQueueMessage } from '../queue/index.js'
+import { insertOutboxMessage, createQueueMessage, type QueueTransport } from '../queue/index.js'
 import type { WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLauncher.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier.js'
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
-import { providerHasCapacity } from '../execution/ProviderCapacity.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
+import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel } from '../shared/failureSignature.js'
+
+/**
+ * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
+ * subtarefa 2). A auditoria pós-deploy sai da fila principal motor.commands:
+ * gatilho DEPLOY_BATCH_SUCCEEDED, retries e retomada level-triggered fluem
+ * por motor.postdeploy com transporte/consumer/outbox próprios (padrão da
+ * fila motor.monitor), enquanto TASK_CREATED/TASK_RESUME_REQUESTED das
+ * tarefas corretivas permanecem em motor.commands (caminho do pipeline).
+ */
+export const POSTDEPLOY_QUEUE_ENV = 'MOTOR_POSTDEPLOY_QUEUE'
+export const POSTDEPLOY_QUEUE_DEFAULT = 'motor.postdeploy'
+
+/** Resolve o nome da fila pós-deploy (env → default canônico). */
+export function resolvePostDeployQueueName(env: NodeJS.ProcessEnv = process.env): string {
+  const value = env[POSTDEPLOY_QUEUE_ENV]
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : POSTDEPLOY_QUEUE_DEFAULT
+}
+
+export const POSTDEPLOY_MAX_CONCURRENT_ENV = 'MOTOR_POSTDEPLOY_MAX_CONCURRENT'
+export const POSTDEPLOY_LANE_RETRY_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS'
+
+function readPositiveEnvNumber(value: string | undefined, fallback: number): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+/**
+ * Limite PRÓPRIO da lane de auditoria pós-deploy (default 1): quantas
+ * auditorias read-only rodam em paralelo. Nunca compartilha a cota do
+ * pipeline (`motor_provider_limits`) — decisão do Alexandre
+ * 2026-12-15 (tarefa monitor-posdeploy-leitura, subtarefa 3).
+ */
+export function resolvePostDeployMaxConcurrent(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_MAX_CONCURRENT_ENV], 1)
+}
+
+/**
+ * Delay (ms) da reemissão adiada quando a lane está cheia (default 30s). A
+ * reemissão usa o timestamp futuro da mensagem: o OutboxPublisher só publica
+ * linhas com `timestamp <= NOW()` — sem polling extra nem mensagem visível
+ * antes da hora.
+ */
+export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
+}
 
 /** Remove linhas de comentário SQL (`--...`) de um trecho de migration. */
 function stripSqlComments(chunk: string): string {
@@ -93,8 +138,10 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`execution_id\`),
     KEY \`motor_active_executions_task_expiry_idx\` (\`tarefa_id\`, \`expires_at\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-  // providerHasCapacity consulta motor_provider_limits (migration 0087 +
-  // limite_revisoes da 0124). Tabela vazia ⇒ capacidade irrestrita.
+  // Mantida por compatibilidade de schema (migration 0087 + limite_revisoes
+  // da 0124). A auditoria pós-deploy NÃO a consulta mais (subtarefa 3:
+  // o gate providerHasCapacity saiu do registerMonitorExecution; a lane
+  // própria conta leases em motor_active_executions).
   `CREATE TABLE \`motor_provider_limits\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`provider\` varchar(100) NOT NULL,
@@ -107,8 +154,11 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`motor_provider_limits_provider_uq\` (\`provider\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-  // monitorProvider/monitorModels consultam a cadeia MONITOR do projeto
-  // (migration 0067). Sem a tabela toda verificação morre em failed.
+  // monitorProvider/monitorModels consultam as cadeias MONITOR/POSTDEPLOY do
+  // projeto (migration 0067 + ENUM da 0139). O scratch cria a tabela com o
+  // ENUM pré-0139 ('DEV','ANALYST','MONITOR') para fidelidade histórica;
+  // o ALTER abaixo espelha a migration 0139 (tipo 'POSTDEPLOY' para a cadeia
+  // própria da auditoria, subtarefa 4). Sem a tabela toda verificação morre em failed.
   `CREATE TABLE \`project_model_selection\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`project_slug\` varchar(100) NOT NULL,
@@ -120,6 +170,12 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`project_model_selection_project_tipo_ordem_unique\` (\`project_slug\`, \`tipo\`, \`ordem\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `ALTER TABLE \`project_model_selection\` MODIFY \`tipo\` enum('DEV','ANALYST','MONITOR','POSTDEPLOY') NOT NULL`,
+  // Migration 0139 (b): timeout por projeto da auditoria pós-deploy
+  // (NULL = default do Motor). Coluna nullable idempotente via ADD COLUMN —
+  // o scratch não roda o PROCEDURE da migration, então o ALTER direto é o
+  // equivalente estrutural para o ambiente de teste.
+  `ALTER TABLE \`projeto_motor_config\` ADD COLUMN \`postdeploy_timeout_ms\` bigint NULL`,
   // buildContext consulta test_runs (migration 0057). DDL mínimo fiel às colunas
   // lidas pela query do verifier (phase/status/passed_count/failed_count/
   // started_at/finished_at/tarefa_id) — sem a tabela TODA verificação morre em failed.
@@ -260,6 +316,16 @@ interface CorrectionCount extends RowDataPacket {
  * - Flag independente: motor.postdeploy_verification.active
  */
 export class PostDeployVerifier {
+  /**
+   * Nome da fila DEDICADA do pós-deploy (motor.postdeploy). Todo DEPLOY_BATCH_SUCCEEDED
+   * (gatilho e retry) e a retomada level-triggered são publicados AQUI, fora da
+   * fila principal motor.commands — a auditoria read-only não compartilha o
+   * consumidor/prefetch com os comandos críticos do pipeline (tarefa
+   * monitor-posdeploy-leitura, subtarefa 2). Injetável para testes; default
+   * resolvePostDeployQueueName() (env MOTOR_POSTDEPLOY_QUEUE → 'motor.postdeploy').
+   */
+  readonly queueName: string
+
   constructor(
     private readonly pool: Pool,
     private readonly worker: Pick<WorkerLauncher, 'executeTask'>,
@@ -289,7 +355,152 @@ export class PostDeployVerifier {
      * task-p2-971/7c37abef).
      */
     private readonly consoleApi?: unknown,
-  ) {}
+    /**
+     * Nome da fila DEDICADA do pós-deploy (subtarefa 2 da tarefa
+     * monitor-posdeploy-leitura). Opcional: default resolvePostDeployQueueName()
+     * (env MOTOR_POSTDEPLOY_QUEUE → 'motor.postdeploy').
+     */
+    postDeployQueueName?: string,
+    /**
+     * Limite PRÓPRIO da lane de auditoria (subtarefa 3): auditorias
+     * postdeploy_monitor simultâneas. Default env
+     * MOTOR_POSTDEPLOY_MAX_CONCURRENT → 1. Nunca consulta/consume
+     * motor_provider_limits (cota do pipeline intocada pela auditoria).
+     */
+    maxConcurrent?: number,
+    /**
+     * Delay (ms) da reemissão adiada quando a lane está cheia (subtarefa 3).
+     * Default env MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS → 30000.
+     */
+    laneRetryDelayMs?: number,
+    /**
+     * Transporte da fila pós-deploy (subtarefa 3) — usado SOMENTE como
+     * fallback direto quando o pool não expõe o outbox (adaptadores de
+     * teste/boot). Em produção o outbox motor_outbox + OutboxPublisher são o
+     * caminho canônico (a publicação respeita o timestamp futuro da
+     * reemissão adiada).
+     */
+    postDeployTransport?: QueueTransport,
+    /**
+     * Teto do timeout da auditoria (subtarefa 4 da tarefa
+     * monitor-posdeploy-leitura). O timeout EFETIVO por execução é
+     * `min(timeoutMs, teto)`; o teto existe para o launcher não cortar um
+     * deadline por projeto maior com o timeout padrão de 900s. Default env
+     * MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS → 3_600_000 (1h). Posicionado no
+     * FIM da assinatura para não deslocar os slots posicionais dos
+     * construtores de teste existentes (subtarefas 2/3).
+     */
+    timeoutCeilingMs?: number,
+  ) {
+    this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
+    this.maxConcurrent = maxConcurrent && maxConcurrent > 0 ? maxConcurrent : resolvePostDeployMaxConcurrent()
+    this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
+    this.postDeployTransport = postDeployTransport ?? null
+    this.timeoutCeilingMs = timeoutCeilingMs && timeoutCeilingMs > 0
+      ? timeoutCeilingMs
+      : Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 3_600_000)
+  }
+
+  readonly maxConcurrent: number
+  readonly laneRetryDelayMs: number
+  readonly timeoutCeilingMs: number
+  private readonly postDeployTransport: QueueTransport | null
+
+  /**
+   * Timeout EFETIVO da auditoria (subtarefa 4): `projeto_motor_config.
+   * postdeploy_timeout_ms` (migration 0139, join via projetos_captados.slug)
+   * ?? env MOTOR_POSTDEPLOY_TIMEOUT_MS (default 900_000 = 15min), limitado ao
+   * teto `min(…, timeoutCeilingMs)`. Teto default 3_600_000 — o launcher é
+   * construído com esse teto (start.ts), então um projeto configurado com
+   * timeout maior que 900s não é cortado pelos 900s fixos.
+   */
+  private async resolveEffectiveTimeoutMs(projectSlug: string): Promise<number> {
+    let configured: number | null = null
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { postdeploy_timeout_ms: number | string | null }>>(
+        `SELECT pmc.postdeploy_timeout_ms
+           FROM projeto_motor_config pmc
+           JOIN projetos_captados pc ON pc.id = pmc.projeto_id
+          WHERE pc.slug = ?`,
+        [projectSlug],
+      )
+      const raw = rows[0]?.postdeploy_timeout_ms
+      if (raw != null) {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed) && parsed > 0) configured = Math.trunc(parsed)
+      }
+    } catch (error) {
+      // Coluna ausente (scratch pré-0139) ou falha de leitura: default do env,
+      // nunca derrubar a auditoria.
+      console.warn('[PostDeployVerifier] Falha ao ler timeout por projeto (usando default):', error instanceof Error ? error.message : String(error))
+    }
+    const base = configured ?? this.timeoutMs
+    return Math.min(base, this.timeoutCeilingMs)
+  }
+
+  /** O pool expõe o caminho canônico por outbox (motor_outbox)? */
+  private hasOutboxPath(): boolean {
+    return typeof (this.pool as { query?: unknown }).query === 'function'
+  }
+
+  /**
+   * Insere mensagem de retry/gatilho no outbox COM destino explícito na fila
+   * dedicada do pós-deploy. Sem isto a mensagem cairia no default
+   * 'motor.commands' e o consumidor principal a despacharia de volta ao
+   * verifier pelo caminho antigo (e a fila nova ficaria vazia).
+   */
+  private insertRetryOutbox(
+    queryable: Pool | PoolConnection,
+    message: QueueMessage,
+    options?: { respectMessageTimestamp?: boolean },
+  ): Promise<void> {
+    return insertOutboxMessage(queryable, message, this.queueName, options)
+  }
+
+  /**
+   * Lane cheia: reemite a MESMA mensagem para a fila dedicada com timestamp
+   * FUTURO (delay da lane). Caminho canônico = outbox (motor_outbox): o
+   * OutboxPublisher só publica linhas com `timestamp <= NOW()` — a mensagem
+   * fica visível na hora certa sem polling extra. Fallback: transporte
+   * direto, agendando o publish com setTimeout (adaptadores sem outbox).
+   */
+  private async reemitLaneFull(message: QueueMessage): Promise<void> {
+    // A reemissão é IDENTIFICÁVEL na fila dedicada: o novo execution_id carrega
+    // o prefixo 'lane-full-' + o execution_id original (evidência para teste/
+    // auditoria). correlation_id MUDA junto (chave única type+task_id+
+    // correlation_id da migration 0094): reusar o original faria a reemissão
+    // colidir com a linha já publicada e ser descartada pelo ON DUPLICATE KEY.
+    const deferredId = `lane-full-${message.executionId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const deferred: QueueMessage = {
+      ...message,
+      messageId: deferredId,
+      executionId: deferredId,
+      correlationId: deferredId,
+      causationId: message.messageId,
+      timestamp: new Date(Date.now() + this.laneRetryDelayMs).toISOString(),
+    }
+    if (this.hasOutboxPath()) {
+      try {
+        // Await obrigatório: o contrato da lane é "reemissão gravada antes do
+        // handle retornar" (fire-and-forget corria com a leitura do outbox em
+        // teste e com o crash do processo em produção).
+        await this.insertRetryOutbox(this.pool as Pool, deferred, { respectMessageTimestamp: true })
+      } catch (error) {
+        console.error('[PostDeployVerifier] Falha ao reemitir mensagem da lane cheia:', error)
+      }
+      return
+    }
+    const transport = this.postDeployTransport
+    if (!transport) {
+      console.error('[PostDeployVerifier] Lane cheia sem outbox/transporte — mensagem descartada:', message.messageId)
+      return
+    }
+    const timer = setTimeout(() => {
+      transport.publish(this.queueName, deferred, { messageId: deferred.messageId, persistent: true })
+        .catch(error => console.error('[PostDeployVerifier] Falha ao publicar mensagem adiada da lane cheia:', error))
+    }, this.laneRetryDelayMs)
+    timer.unref?.()
+  }
 
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== 'DEPLOY_BATCH_SUCCEEDED') return
@@ -302,6 +513,19 @@ export class PostDeployVerifier {
     // Verifica flag independente
     if (!await this.isActive()) {
       await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_disabled' })
+      return
+    }
+
+    // Guarda da lane PRÓPRIA (subtarefa 3): ANTES do claim, verifica se há
+    // vaga na lane de auditoria (MOTOR_POSTDEPLOY_MAX_CONCURRENT). A guarda
+    // NUNCA consulta/consume motor_provider_limits (cota do pipeline
+    // intocada pela auditoria). Lane cheia → NÃO reivindica o batch e
+    // reemite a mesma mensagem para motor.postdeploy com timestamp futuro
+    // (o outbox publica quando timestamp <= NOW()).
+    if (!await this.postDeployLaneHasCapacity()) {
+      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full' })
+      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs })
+      await this.reemitLaneFull(message)
       return
     }
 
@@ -325,6 +549,19 @@ export class PostDeployVerifier {
         reasonCode: 'postdeploy_already_claimed',
         result: existing ? { verificationId: existing.id, status: existing.status } : {},
       })
+      return
+    }
+
+    // Corrida da lane (subtarefa 3): outra auditoria ocupou a vaga entre a
+    // guarda acima e o claim. Desfaz o claim pending recém-criado
+    // atomicamente e reemite com delay — NUNCA deixar pending permanente.
+    // (bootScan cobre o crash entre o DELETE e a reemissão: com a linha
+    // removida, pv.id IS NULL e o batch volta a ser reivindicável.)
+    if (!await this.postDeployLaneHasCapacity()) {
+      await this.undoPendingClaim(batchId)
+      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
+      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
+      await this.reemitLaneFull(message)
       return
     }
 
@@ -390,7 +627,22 @@ export class PostDeployVerifier {
     const monitorExecutionId = `postdeploy-${batchId}-${Date.now()}`
     const provider = await this.monitorProvider(tasks[0]!.project_slug)
     const models = await this.monitorModels(tasks[0]!.project_slug)
-    if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null)) return
+    // Timeout EFETIVO por projeto (subtarefa 4): coluna ?? env ?? 900s, clamp
+    // ao teto. Usado no lease (expires_at = efetivo + 5min) e no deadlineAt do
+    // executeTask — o teto do launcher (start.ts) é o mesmo, então o deadline
+    // por projeto não é cortado pelos 900s fixos.
+    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug)
+    // Registro da execução + guarda da lane PRÓPRIA (subtarefa 3). Recusado
+    // por lane cheia na corrida (outra auditoria ocupou a vaga após o claim):
+    // desfaz o claim pending atomicamente e reemite com delay — nenhum
+    // pending permanente (bootScan cobre crash entre o DELETE e a reemissão).
+    if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null, timeoutEfetivoMs)) {
+      await this.undoPendingClaim(batchId)
+      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
+      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
+      await this.reemitLaneFull(message)
+      return
+    }
 
     try {
       if (models.length === 0) {
@@ -427,11 +679,17 @@ export class PostDeployVerifier {
       }
 
       const modelHeartbeat = setInterval(() => {
-        void this.updateMonitorExecutionModel(monitorExecutionId, (execution as { model?: string }).model ?? models[0] ?? null).catch(error => {
+        void this.updateMonitorExecutionModel(monitorExecutionId, (execution as { model?: string }).model ?? models[0] ?? null, timeoutEfetivoMs).catch(error => {
           console.warn('[PostDeployVerifier] falha ao atualizar modelo da execução:', error instanceof Error ? error.message : String(error))
         })
       }, 30_000)
       modelHeartbeat.unref?.()
+      // deadlineAt (subtarefa 4): o WorkerLauncher limita o orçamento externo
+      // a min(globalTimeoutMs, deadlineAt - now). Sem isto o timeout por
+      // projeto nunca chegaria ao launcher (a assinatura só expunha
+      // timeoutMs/globalTimeoutMs do config — o teto fixo de 900s cortaria
+      // qualquer projeto configurado acima disso).
+      const deadlineAt = Date.now() + timeoutEfetivoMs
       let result: WorkerResult
       try {
         result = await this.worker.executeTask(
@@ -441,6 +699,7 @@ export class PostDeployVerifier {
           undefined,
           undefined,
           true, // allowNoChanges
+          deadlineAt,
         )
       } finally {
         clearInterval(modelHeartbeat)
@@ -452,6 +711,60 @@ export class PostDeployVerifier {
         model: result.model ?? null,
         error: result.error ?? null,
       })
+
+      // Parede física ≠ veredito do modelo (subtarefa 4): quando o worker
+      // devolve success=false com erro de orçamento (compaction/output_limit/
+      // run_timeout), o erro é PAREDE FÍSICA — nunca veredito parseado nem
+      // persistido. Emite evento + alerta fail-open e segue o caminho de retry
+      // dentro de maxRetries (status técnico 'failed' com evidência de parede,
+      // não veredito). INCONCLUSIVO-com-raw-vazio mantém o comportamento
+      // existente (alerta postdeploy_inconclusive_no_raw).
+      if (!result.success) {
+        const signature = classifyFailureSignature({ text: result.error ?? null })
+        if (isBudgetFailureSignature(signature)) {
+          const wallEvidence = {
+            signature,
+            label: failureSignatureLabel(signature),
+            error: result.error ?? null,
+            attempts: result.attempts,
+            model: result.model ?? null,
+          }
+          await this.safeRecord(batchId, 'postdeploy_physical_wall', wallEvidence)
+          try {
+            await this.notifier.notify({
+              taskId: tasks[0]!.task_id,
+              blockReason: 'postdeploy_physical_wall',
+              summary: `Verificação pós-deploy atingiu parede física (${wallEvidence.label}) — NÃO é veredito do modelo (batch ${batchId}). signature=${signature} error=${wallEvidence.error ?? '—'} attempts=${wallEvidence.attempts} model=${wallEvidence.model ?? '—'}.`,
+            })
+          } catch (notifyError) {
+            console.warn('[PostDeployVerifier] falha ao alertar parede física (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+          }
+          const currentRow = await this.findVerification(batchId)
+          const retryCount = currentRow?.retry_count ?? 0
+          if (retryCount < this.maxRetries) {
+            // Retry técnico dentro do maxRetries (mesmo destino de retry do
+            // caminho INCONCLUSIVO): reagenda a missão pelo outbox da fila
+            // dedicada; nenhum veredito do modelo é aplicado.
+            await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature }), retryCount + 1)
+            await this.safeRecord(batchId, 'postdeploy_physical_wall_rescheduled', { retryCount: retryCount + 1, signature })
+            const retryMessage = createQueueMessage({
+              type: 'DEPLOY_BATCH_SUCCEEDED',
+              taskId: message.taskId,
+              executionId: `${message.executionId}-retry-${retryCount + 1}`,
+              correlationId: message.correlationId ?? message.messageId,
+              causationId: message.messageId,
+              payload: { batchId, retry: true },
+            })
+            await this.insertRetryOutbox(this.pool, retryMessage)
+          } else {
+            // Retries esgotados: status técnico failed persistido (sem
+            // veredito parseado) e alerta humano já emitido acima.
+            await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature }), retryCount)
+          }
+          await this.logOperation(batchId, 'failed', 'failed', message, { reasonCode: 'postdeploy_physical_wall', signature })
+          return
+        }
+      }
 
       // Parse do veredito
       const verdict = parsePostDeployVerdict(result.response ?? '')
@@ -558,7 +871,7 @@ export class PostDeployVerifier {
           causationId: message.messageId,
           payload: { batchId, retry: true },
         })
-        await insertOutboxMessage(this.pool, retryMessage)
+        await this.insertRetryOutbox(this.pool, retryMessage)
       } else {
         // Notifica humano
         await this.notifier.notify({
@@ -913,7 +1226,7 @@ export class PostDeployVerifier {
           causationId: undefined,
           payload: { batchId, retry: true },
         })
-        await insertOutboxMessage(this.pool, retryMessage)
+        await this.insertRetryOutbox(this.pool, retryMessage)
       }
     } catch (error) {
       console.error('[PostDeployVerifier] Retomada de retries pendentes falhou:', error)
@@ -1083,22 +1396,44 @@ export class PostDeployVerifier {
   }
 
   private async monitorModels(projectSlug: string): Promise<string[]> {
-    const [rows] = await this.pool.query<Array<RowDataPacket & { model: string }>>(
+    // Subtarefa 4: cadeia PRÓPRIA 'POSTDEPLOY' quando existir (enabled=1,
+    // ORDER BY ordem); sem NENHUMA linha POSTDEPLOY habilitada → fallback
+    // retrocompatível para 'MONITOR' (consulta atual, preserva projetos
+    // existentes). O escritor (MonitorResolutionConsumer) segue 'MONITOR'.
+    const [postdeployRows] = await this.pool.query<Array<RowDataPacket & { model: string }>>(
+      `SELECT model FROM project_model_selection WHERE project_slug=? AND tipo='POSTDEPLOY' AND enabled=1 ORDER BY ordem`,
+      [projectSlug],
+    )
+    if (postdeployRows.length > 0) {
+      return postdeployRows.map(row => String(row.model)).filter(Boolean)
+    }
+    const [monitorRows] = await this.pool.query<Array<RowDataPacket & { model: string }>>(
       `SELECT model FROM project_model_selection WHERE project_slug=? AND tipo='MONITOR' AND enabled=1 ORDER BY ordem`,
       [projectSlug],
     )
-    return rows.map(row => String(row.model)).filter(Boolean)
+    return monitorRows.map(row => String(row.model)).filter(Boolean)
   }
 
-  private async registerMonitorExecution(executionId: string, databaseTaskId: number, provider: string | null, model: string | null): Promise<boolean> {
-    // Alguns adaptadores de teste/boot não expõem conexão transacional; mantêm
-    // o contrato legado e não podem impedir a verificação por infraestrutura
-    // de capacidade ausente.
-    if (typeof (this.pool as any).getConnection !== 'function') {
+  private async registerMonitorExecution(executionId: string, databaseTaskId: number, provider: string | null, model: string | null, timeoutEfetivoMs?: number): Promise<boolean> {
+    // Subtarefa 3 (tarefa monitor-posdeploy-leitura): o gate de cota do
+    // provider (gate 'monitor' de capacidade) foi REMOVIDO daqui — a
+    // auditoria read-only nunca consulta nem consome a cota do pipeline
+    // (tabela de limites de provider). A concorrência é regida pela lane própria
+    // (postDeployLaneHasCapacity, guardada em handle() ANTES do claim e
+    // reavaliada na corrida do register) — limite
+    // MOTOR_POSTDEPLOY_MAX_CONCURRENT, default 1.
+    // Alguns adaptadores de teste/boot não expõem conexão transacional; a
+    // guarda é feita pelo pool e o INSERT segue o contrato legado.
+    const hasConnection = typeof (this.pool as { getConnection?: unknown }).getConnection === 'function'
+    if (!hasConnection || !await this.postDeployLaneHasCapacity()) {
+      if (hasConnection) {
+        console.warn('[PostDeployVerifier] Lane pós-deploy cheia — registro da execução recusado:', executionId)
+        return false
+      }
       await this.pool.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
-        [executionId, databaseTaskId, provider, model],
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       return true
     }
@@ -1106,19 +1441,27 @@ export class PostDeployVerifier {
     if (!connection) {
       await this.pool.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
-        [executionId, databaseTaskId, provider, model],
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       return true
     }
     try {
       await connection.beginTransaction()
       await connection.query(`SELECT chave FROM motor_configuracoes WHERE chave IN ('motor.max_workers', 'motor.max_workers_per_project') ORDER BY chave FOR UPDATE`)
-      if (!await providerHasCapacity(connection, provider, 'monitor')) { await connection.rollback(); return false }
+      // Guarda da lane PRÓPRIA dentro da transação (subtarefa 3): conta apenas
+      // leases vivos de postdeploy_monitor (NÃO conta a própria execução — o
+      // INSERT ainda não ocorreu) e nunca toca a cota do pipeline.
+      // cheio → rollback: o chamador desfaz o claim pendente (handle/runVerification).
+      if (await this.countLivePostDeployLeases(connection) >= this.maxConcurrent) {
+        await connection.rollback()
+        console.warn('[PostDeployVerifier] Lane pós-deploy cheia na transação do registro — execução não registrada:', executionId)
+        return false
+      }
       await connection.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
-        [executionId, databaseTaskId, provider, model],
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       await connection.commit()
       return true
@@ -1132,14 +1475,69 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Atualiza somente a coluna `model` da execução ativa (modelo do attempt
-   * corrente exposto pelo WorkerLauncher via context.model). Não toca
-   * heartbeat/TTL: o TTL fixo de 20min é a janela do verificador.
+   * Leases vivos de auditoria pós-deploy (subtarefa 3). Fonte da guarda da
+   * lane própria: COUNT em motor_active_executions com
+   * phase='postdeploy_monitor' e expires_at > NOW(). Nunca consulta
+   * motor_provider_limits — a cota do pipeline fica intocada pela auditoria.
    */
-  private async updateMonitorExecutionModel(executionId: string, model: string | null): Promise<void> {
+  private async countLivePostDeployLeases(queryable: Pool | PoolConnection): Promise<number> {
+    const [rows] = await queryable.query<Array<RowDataPacket & { total: number | string }>>(
+      `SELECT COUNT(*) AS total FROM motor_active_executions
+        WHERE phase = 'postdeploy_monitor' AND expires_at > NOW()`,
+    )
+    return Number(rows[0]?.total ?? 0)
+  }
+
+  /** Lane própria tem vaga? (leases vivos < MOTOR_POSTDEPLOY_MAX_CONCURRENT) */
+  private async postDeployLaneHasCapacity(): Promise<boolean> {
+    return await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent
+  }
+
+  /**
+   * Desfaz atomicamente o claim pending recém-criado na corrida da lane
+   * (subtarefa 3): DELETE da linha pending do batch. Só casa em
+   * status='pending' — uma execução já 'running' nunca é tocada aqui.
+   * Após o DELETE a retomada level-triggered (bootScan/resumePendingRetries)
+   * vê pv.id IS NULL e o batch volta a ser reivindícvel — nenhum pending
+   * permanente.
+   */
+  private async undoPendingClaim(batchId: string): Promise<void> {
+    try {
+      await this.pool.query(
+        `DELETE FROM motor_postdeploy_verifications WHERE batch_id = ? AND status = 'pending'`,
+        [batchId],
+      )
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha ao desfazer claim pendente (lane cheia):', error)
+    }
+  }
+
+  /**
+   * TTL do lease (segundos) = timeout efetivo da auditoria + margem de 5min
+   * (subtarefa 4). O registro nasce com expires_at já além da execução viva;
+   * o heartbeat renova heartbeat_at/expires_at a cada 30s. Default retro-
+   * compatível quando nenhum timeout é informado: 20min (comportamento
+   * anterior, mantido para adaptadores que não conhecem o timeout).
+   */
+  private leaseTtlSeconds(timeoutEfetivoMs?: number): number {
+    const base = timeoutEfetivoMs && timeoutEfetivoMs > 0 ? timeoutEfetivoMs : 1_200_000
+    return Math.ceil((base + 300_000) / 1000)
+  }
+
+  /**
+   * Atualiza `model` e RENOVA o heartbeat/TTL da execução ativa (subtarefa
+   * 4). O heartbeat de 30s mantém expires_at sempre à frente de um relógio
+   * de execução: com timeout por projeto > 20min o sweeper (que varre
+   * expires_at <= NOW()) não varre a auditoria viva. Só renova leases
+   * postdeploy_monitor.
+   */
+  private async updateMonitorExecutionModel(executionId: string, model: string | null, ttlSeconds?: number): Promise<void> {
+    const ttl = this.leaseTtlSeconds(ttlSeconds)
     await this.pool.query(
-      'UPDATE motor_active_executions SET model=? WHERE execution_id=? AND phase=\'postdeploy_monitor\'',
-      [model, executionId],
+      `UPDATE motor_active_executions
+          SET model=?, heartbeat_at=NOW(), expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND)
+        WHERE execution_id=? AND phase='postdeploy_monitor'`,
+      [model, ttl, executionId],
     )
   }
 
@@ -1155,9 +1553,19 @@ export class PostDeployVerifier {
   }
 
   private async monitorProvider(projectSlug: string): Promise<string | null> {
-    const [rows] = await this.pool.query<Array<RowDataPacket & { provider: string | null; model: string }>>(
-      `SELECT provider, model FROM project_model_selection WHERE project_slug=? AND tipo='MONITOR' AND enabled=1 ORDER BY ordem LIMIT 1`, [projectSlug],
+    // Subtarefa 4: cadeia PRÓPRIA 'POSTDEPLOY' quando existir (linha
+    // habilitada com provider); sem NENHUMA linha POSTDEPLOY habilitada →
+    // fallback retrocompatível para 'MONITOR' (consulta atual). O escritor
+    // (MonitorResolutionConsumer) segue 'MONITOR'.
+    const [postdeployRows] = await this.pool.query<Array<RowDataPacket & { provider: string | null; model: string }>>(
+      `SELECT provider, model FROM project_model_selection WHERE project_slug=? AND tipo='POSTDEPLOY' AND enabled=1 ORDER BY ordem LIMIT 1`, [projectSlug],
     )
+    let rows = postdeployRows
+    if (rows.length === 0) {
+      ;[rows] = await this.pool.query<Array<RowDataPacket & { provider: string | null; model: string }>>(
+        `SELECT provider, model FROM project_model_selection WHERE project_slug=? AND tipo='MONITOR' AND enabled=1 ORDER BY ordem LIMIT 1`, [projectSlug],
+      )
+    }
     if (rows[0]?.provider) return String(rows[0].provider)
     const model = String(rows[0]?.model ?? '')
     const slash = model.indexOf('/')

@@ -36,7 +36,7 @@ import type { DeadLetterVerdict, DeadLetterVisit } from './RabbitMqTransport.js'
  * pode duplicar uma mensagem no próximo ciclo — aceitável pela mesma razão.
  */
 
-export type DlqFamily = 'commands' | 'test-gates' | 'monitor'
+export type DlqFamily = 'commands' | 'test-gates' | 'monitor' | 'postdeploy'
 
 /** Superfície mínima do transporte usada aqui (RabbitMqTransport satisfaz). */
 export interface DlqTransport {
@@ -193,6 +193,26 @@ export class DlqReconciler {
 
   private async classify(target: DlqTarget, message: QueueMessage, payload: Record<string, unknown>): Promise<ClassifyResult> {
     const pool = this.config.pool
+    // Fila dedicada do pós-deploy (tarefa monitor-posdeploy-leitura, subtarefa 2):
+    // o alvo é uma verificação por batch_id (motor_postdeploy_verifications), não
+    // uma tarefa nem um bloqueio — a classificação genérica de `tarefas` nunca
+    // casaria (taskId vazio ⇒ sempre 'stale'). Reclassificação pelo estado da
+    // verificação: linha pendente/rodando ⇒ recuperável (claim idempotente no
+    // consumer protege contra duplicidade); linha terminal ou ausente ⇒ obsoleta.
+    if (target.family === 'postdeploy') {
+      const batchId = typeof payload.batchId === 'string' ? payload.batchId : ''
+      if (!batchId) return { kind: 'stale', reason: 'missing_batch_id', taskId: message.taskId ?? null, blockId: null }
+      const [rows] = await pool.query<Array<RowDataPacket & { status: string }>>(
+        'SELECT status FROM motor_postdeploy_verifications WHERE batch_id = ? LIMIT 1',
+        [batchId],
+      )
+      const status = rows[0]?.status ?? null
+      if (status === 'pending' || status === 'running') {
+        return { kind: 'recoverable', reason: `postdeploy_verification_${status}`, taskId: message.taskId ?? null, blockId: null }
+      }
+      return { kind: 'stale', reason: status ? `postdeploy_verification_${status}` : 'postdeploy_verification_absent', taskId: message.taskId ?? null, blockId: null }
+    }
+
     if (message.type === 'TASK_BLOCKED' || target.family === 'monitor') {
       const blockId = Number(payload.blockId ?? 0)
       if (!Number.isInteger(blockId) || blockId <= 0) {
