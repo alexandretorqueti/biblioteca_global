@@ -19,6 +19,7 @@ import {
   Optional,
 } from "@nestjs/common"
 import { ConfigService } from "@nestjs/config"
+import { ModuleRef } from "@nestjs/core"
 import { and, asc, desc, eq, getTableColumns, inArray, like, or, sql, type Column } from "drizzle-orm"
 import type { MySqlColumn, MySqlTable } from "drizzle-orm/mysql-core"
 import type { CrudOrderByItem, PaginatedResult, ProjetoResumo } from "@biblioteca-global/shared"
@@ -30,6 +31,7 @@ import {
   ehErroDuplicado,
 } from "../../common/erros"
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "./project-db.factory"
+import { RealtimeMutationBoundaryService } from "../../../../../projects/gerenteagentes/api/realtime-mutation-boundary.service"
 import { SCHEMA_REGISTRY, type SchemaRegistry } from "./schema-registry"
 import {
   CRUD_ESCOPO_EXTENSIONS,
@@ -112,6 +114,14 @@ export class CrudService {
      */
     @Optional() @Inject(CRUD_ESCOPO_EXTENSIONS)
     private readonly extensoesEscopo?: ExtensaoEscopoCrud[],
+    /**
+     * task-p2-1298/2214 (B8): referência ao módulo para resolver a fronteira
+     * durável de realtime (RealtimeMutationBoundaryService) sem acoplar o
+     * grafo de módulos. Opcional: instâncias diretas (testes unitários) ficam
+     * sem fronteira e seguem o caminho legado fire-and-forget.
+     */
+    @Optional() @Inject(ModuleRef)
+    private readonly moduleRef?: ModuleRef,
   ) {
     this.consoleUrl =
       this.configService.get<string>("OPENCLAW_CONSOLE_URL") ||
@@ -677,6 +687,152 @@ export class CrudService {
     return saida
   }
 
+  /**
+   * task-p2-1298/2214 (B8): resolve a fronteira durável para o CRUD de
+   * tarefas/subtarefas do projeto do Motor. `undefined` quando o resource não
+   * é dos Motor (homônimos de outros projetos), quando a fronteira não está
+   * registrável (instâncias diretas em testes unitários) ou quando o ModuleRef
+   * não foi injetado — nesses casos o caminho legado fire-and-forget de
+   * `publicarEventoCrud` permanece intacto.
+   */
+  private bordaDuravelDoCrud(
+    projeto: ProjetoResumo,
+    resource: string,
+  ): RealtimeMutationBoundaryService | undefined {
+    if (resource !== "tarefas" && resource !== "subtarefas") return undefined
+    const tabelaTarefas = this.registry.tabelasDoProjeto(projeto.slug)?.tarefas
+    if (!tabelaTarefas || !this.ehTarefasDoMotor(tabelaTarefas)) return undefined
+    if (!this.moduleRef) return undefined
+    try {
+      return this.moduleRef.get(RealtimeMutationBoundaryService, { strict: false })
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * task-p2-1298/2214 (B8): grava no outbox, usando a transação do chamador,
+   * o MESMO envelope que `publicarEventoCrud` publicaria (paridade de
+   * payload/source/roteamento). Retorna a tarefa a que o evento se refere
+   * (tarefa pai, no caso de subtarefas) e o eventId agendado — `eventId: null`
+   * quando não há evento durável (task.deleted suprimido pelo B7, escopo
+   * inválido), `undefined` quando nem o branch legado deveria rodar depois.
+   */
+  private async agendarEventoCrudNoTx(
+    tx: any,
+    borda: RealtimeMutationBoundaryService,
+    projeto: ProjetoResumo,
+    resource: string,
+    operacao: "created" | "updated" | "deleted",
+    tabela: MySqlTable,
+    linhaId: number,
+    linhaPrevia?: Record<string, unknown>,
+  ): Promise<{ taskId: number; eventId: string | null } | undefined> {
+    if (resource === "tarefas") {
+      // B7 (2213): a exclusão de tarefas pelo CRUD genérico NÃO emite
+      // task.deleted — o caminho canônico é DELETE /api/motor/task/:id.
+      if (operacao === "deleted") return { taskId: linhaId, eventId: null }
+      const linhas = await tx
+        .select()
+        .from(tabela)
+        .where(eq(this.colunaId(tabela) as never, linhaId as never))
+        .limit(1)
+      const bruta = linhas.at(0) as Record<string, unknown> | undefined
+      if (!bruta) return { taskId: linhaId, eventId: null }
+      const comDeps = (await this.anexarDependencias(tx, [bruta]))[0]!
+      const managedProjectId = Number(comDeps.projetoId ?? comDeps.projeto_id)
+      let eventId: string | null = null
+      if (Number.isSafeInteger(managedProjectId) && managedProjectId > 0) {
+        // `tarefas.status` não existe mais — status só sai no evento quando há
+        // valor real persistente (mesma regra do caminho legado).
+        const status = typeof comDeps.status === "string" ? comDeps.status.trim() : ""
+        const dependencias = Array.isArray(comDeps.dependsOnTaskIds)
+          ? (comDeps.dependsOnTaskIds as unknown[]).map((valor) => Number(valor))
+          : []
+        const payload: Record<string, unknown> = {
+          id: linhaId,
+          titulo: String(comDeps.titulo ?? ""),
+          descricao: comDeps.descricao == null ? null : String(comDeps.descricao),
+          dependsOnTaskIds: dependencias,
+          managedProjectId,
+          updatedAt: this.dataParaEvento(comDeps.updatedAt ?? comDeps.updated_at),
+        }
+        if (comDeps.tipo != null) payload.tipo = String(comDeps.tipo)
+        if (status) payload.status = status
+        eventId = await borda.agendarEvento(tx, {
+          taskId: linhaId,
+          type: `task.${operacao}`,
+          payload,
+          projectId: projeto.id,
+        })
+      }
+      return { taskId: linhaId, eventId }
+    }
+
+    // subtarefas: a linha pode já estar removida (deleted) — usa a prévia.
+    let bruta: Record<string, unknown> | undefined
+    if (operacao === "deleted" && linhaPrevia) {
+      bruta = linhaPrevia
+    } else {
+      const linhas = await tx
+        .select()
+        .from(tabela)
+        .where(eq(this.colunaId(tabela) as never, linhaId as never))
+        .limit(1)
+      bruta = linhas.at(0) as Record<string, unknown> | undefined
+    }
+    if (!bruta) return undefined
+    const tarefaId = Number(bruta.tarefaId ?? bruta.tarefa_id)
+    if (!Number.isSafeInteger(tarefaId) || tarefaId <= 0) return undefined
+    const tabelaPai = this.registry.tabelasDoProjeto(projeto.slug)?.tarefas
+    if (!tabelaPai) return { taskId: tarefaId, eventId: null }
+    const colunasPai = getTableColumns(tabelaPai) as Record<string, Column>
+    if (!colunasPai.projetoId) return { taskId: tarefaId, eventId: null }
+    const pais = await tx
+      .select({ projetoId: colunasPai.projetoId as MySqlColumn })
+      .from(tabelaPai)
+      .where(eq(this.colunaId(tabelaPai) as never, tarefaId as never))
+      .limit(1)
+    const managedProjectId = Number(pais.at(0)?.projetoId)
+    let eventId: string | null = null
+    if (Number.isSafeInteger(managedProjectId) && managedProjectId > 0) {
+      eventId = await borda.agendarEvento(tx, {
+        taskId: tarefaId,
+        type: `subtask.${operacao}`,
+        subtaskId: linhaId,
+        payload: {
+          id: linhaId,
+          tarefaId,
+          seq: Number(bruta.seq),
+          titulo: String(bruta.titulo ?? ""),
+          status: String(bruta.status ?? ""),
+          resultado: bruta.resultado ?? null,
+          managedProjectId,
+        },
+        projectId: projeto.id,
+      })
+    }
+    return { taskId: tarefaId, eventId }
+  }
+
+  /**
+   * task-p2-1298/2214 (B8/B12): pós-commit do caminho durável — publica em
+   * processo via `despachar` (que marca `published`) e mantém o sinal
+   * best-effort de reconciliação do Motor. Falha de publicação em processo
+   * não perde o evento: a linha segue `pending` e o despachante do Motor a
+   * recupera pela esteira HTTP.
+   */
+  private async concluirPublicacaoDuravel(
+    borda: RealtimeMutationBoundaryService,
+    duravel: { taskId: number; eventId: string | null },
+    db: any,
+  ): Promise<void> {
+    if (duravel.eventId) {
+      await borda.despachar(db, duravel.taskId, [duravel.eventId], "crud")
+    }
+    await this.solicitarReconciliação(String(duravel.taskId))
+  }
+
   /** Publica o evento somente depois que a operação do CRUD terminou com sucesso. */
   private async publicarEventoCrud(
     projeto: ProjetoResumo,
@@ -1158,21 +1314,43 @@ export class CrudService {
         }
         if (dependencia.ids !== undefined) await this.validarDependenciasTarefa(db, projetoId, null, dependencia.ids)
       }
-      const resultado = await db.insert(tabela).values(valores)
-      const insertId = resultado[0].insertId
-      if (tarefasMotor && dependencia.ids !== undefined && dependencia.ids.length > 0) {
-        await db.insert(tarefaDependencias).values(dependencia.ids.map((dependeDeTarefaId) => ({ tarefaId: Number(insertId), dependeDeTarefaId })))
-      }
+      const borda = this.bordaDuravelDoCrud(projeto, resource)
+      let duravel: { taskId: number; eventId: string | null } | undefined
+      let insertId: number
+      if (borda) {
+        // task-p2-1298/2214 (B8): mutação + linha de outbox no MESMO
+        // transaction; a publicação em processo acontece só após o commit.
+        const persistido = await db.transaction(async (tx: any) => {
+          const resultadoTx = await tx.insert(tabela).values(valores)
+          const novoId = Number(resultadoTx[0].insertId)
+          if (tarefasMotor && dependencia.ids !== undefined && dependencia.ids.length > 0) {
+            await tx.insert(tarefaDependencias).values(dependencia.ids.map((dependeDeTarefaId) => ({ tarefaId: novoId, dependeDeTarefaId })))
+          }
+          if (tarefasMotor && !valores.external_id) {
+            await tx.execute(
+              sql`UPDATE tarefas SET external_id = ${`task-biblioteca-${novoId}`} WHERE id = ${novoId}`
+            )
+          }
+          const agendado = await this.agendarEventoCrudNoTx(tx, borda, projeto, resource, "created", tabela, novoId)
+          return { novoId, agendado }
+        })
+        insertId = persistido.novoId
+        duravel = persistido.agendado
+      } else {
+        const resultado = await db.insert(tabela).values(valores)
+        insertId = resultado[0].insertId
+        if (tarefasMotor && dependencia.ids !== undefined && dependencia.ids.length > 0) {
+          await db.insert(tarefaDependencias).values(dependencia.ids.map((dependeDeTarefaId) => ({ tarefaId: Number(insertId), dependeDeTarefaId })))
+        }
 
-      // Pós-processamento: preencher external_id automaticamente para tarefas
-      // O motor busca tarefas por external_id; se o CRUD não preenche, o botão
-      // Start falha com "Tarefa nao encontrada". Gera task-biblioteca-{id} se não
-      // foi fornecido explicitamente.
-      if (tarefasMotor && !valores.external_id) {
-        const externalId = `task-biblioteca-${insertId}`
-        await db.execute(
-          sql`UPDATE tarefas SET external_id = ${externalId} WHERE id = ${insertId}`
-        )
+        // Pós-processamento: preencher external_id automaticamente para tarefas
+        // (fallback sem fronteira durável — comportamento legado preservado).
+        if (tarefasMotor && !valores.external_id) {
+          const externalId = `task-biblioteca-${insertId}`
+          await db.execute(
+            sql`UPDATE tarefas SET external_id = ${externalId} WHERE id = ${insertId}`
+          )
+        }
       }
 
       if (pivots.valores.size > 0) {
@@ -1185,7 +1363,11 @@ export class CrudService {
       if (escopo) {
         await escopo.extensao.posEscrita?.(db, tabela, linha, escopo.ctx, "create")
       }
-      await this.publicarEventoCrud(projeto, resource, "created", linha)
+      if (duravel && borda) {
+        await this.concluirPublicacaoDuravel(borda, duravel, db)
+      } else {
+        await this.publicarEventoCrud(projeto, resource, "created", linha)
+      }
       return linha
     } catch (erro: unknown) {
       if (ehErroDuplicado(erro)) {
@@ -1291,15 +1473,36 @@ export class CrudService {
       if (escopo) {
         escopo.extensao.transformarPreGravacao?.(tabela, campos, escopo.ctx, "update")
       }
-      if (Object.keys(campos).length > 0) {
-        await db
-          .update(tabela)
-          .set(campos)
-          .where(eq(this.colunaId(tabela) as never, id as never))
-      }
-      if (tarefasMotor && dependencia.ids !== undefined) {
-        await db.delete(tarefaDependencias).where(eq(tarefaDependencias.tarefaId, id))
-        if (dependencia.ids.length > 0) await db.insert(tarefaDependencias).values(dependencia.ids.map((dependeDeTarefaId) => ({ tarefaId: id, dependeDeTarefaId })))
+      const borda = this.bordaDuravelDoCrud(projeto, resource)
+      let duravel: { taskId: number; eventId: string | null } | undefined
+      if (borda) {
+        // task-p2-1298/2214 (B8): UPDATE (+ reescrita de dependências) e a
+        // linha de outbox partilham o mesmo transaction; publicação após o
+        // commit via `despachar`, com marca `published` (B12).
+        duravel = await db.transaction(async (tx: any) => {
+          if (Object.keys(campos).length > 0) {
+            await tx
+              .update(tabela)
+              .set(campos)
+              .where(eq(this.colunaId(tabela) as never, id as never))
+          }
+          if (tarefasMotor && dependencia.ids !== undefined) {
+            await tx.delete(tarefaDependencias).where(eq(tarefaDependencias.tarefaId, id))
+            if (dependencia.ids.length > 0) await tx.insert(tarefaDependencias).values(dependencia.ids.map((dependeDeTarefaId) => ({ tarefaId: id, dependeDeTarefaId })))
+          }
+          return await this.agendarEventoCrudNoTx(tx, borda, projeto, resource, "updated", tabela, id)
+        })
+      } else {
+        if (Object.keys(campos).length > 0) {
+          await db
+            .update(tabela)
+            .set(campos)
+            .where(eq(this.colunaId(tabela) as never, id as never))
+        }
+        if (tarefasMotor && dependencia.ids !== undefined) {
+          await db.delete(tarefaDependencias).where(eq(tarefaDependencias.tarefaId, id))
+          if (dependencia.ids.length > 0) await db.insert(tarefaDependencias).values(dependencia.ids.map((dependeDeTarefaId) => ({ tarefaId: id, dependeDeTarefaId })))
+        }
       }
       if (pivots.valores.size > 0) {
         await this.sincronizarPivots(db, camposPivot, pivots.valores, id, escopo)
@@ -1309,7 +1512,11 @@ export class CrudService {
       if (escopo) {
         await escopo.extensao.posEscrita?.(db, tabela, linha, escopo.ctx, "update")
       }
-      await this.publicarEventoCrud(projeto, resource, "updated", linha)
+      if (duravel && borda) {
+        await this.concluirPublicacaoDuravel(borda, duravel, db)
+      } else {
+        await this.publicarEventoCrud(projeto, resource, "updated", linha)
+      }
       return linha
     } catch (erro: unknown) {
       if (ehErroDuplicado(erro)) {
@@ -1362,12 +1569,31 @@ export class CrudService {
         }
       }
     }
-    const resultado = await db
-      .delete(tabela)
-      .where(eq(this.colunaId(tabela) as never, id as never))
-    if (resultado[0].affectedRows === 0) {
-      throw new NotFoundException("Registro não encontrado")
+    const borda = this.bordaDuravelDoCrud(projeto, resource)
+    let duravel: { taskId: number; eventId: string | null } | undefined
+    if (borda) {
+      // task-p2-1298/2214 (B8): DELETE de subtarefa do Motor + evento no mesmo
+      // tx (task.deleted segue suprimido pelo B7 — apenas reconciliação).
+      duravel = await db.transaction(async (tx: any) => {
+        const resultadoTx = await tx
+          .delete(tabela)
+          .where(eq(this.colunaId(tabela) as never, id as never))
+        if (resultadoTx[0].affectedRows === 0) {
+          throw new NotFoundException("Registro não encontrado")
+        }
+        return await this.agendarEventoCrudNoTx(tx, borda, projeto, resource, "deleted", tabela, id, linha)
+      })
+    } else {
+      const resultado = await db
+        .delete(tabela)
+        .where(eq(this.colunaId(tabela) as never, id as never))
+      if (resultado[0].affectedRows === 0) {
+        throw new NotFoundException("Registro não encontrado")
+      }
+      await this.publicarEventoCrud(projeto, resource, "deleted", linha)
     }
-    await this.publicarEventoCrud(projeto, resource, "deleted", linha)
+    if (duravel && borda) {
+      await this.concluirPublicacaoDuravel(borda, duravel, db)
+    }
   }
 }

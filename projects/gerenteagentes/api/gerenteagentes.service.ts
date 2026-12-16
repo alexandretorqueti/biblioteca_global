@@ -3298,6 +3298,7 @@ export class GerenteAgentesService {
       throw new NotFoundException('Tarefa não encontrada');
     }
 
+    const createdAt = new Date();
     const mensagem = await db.transaction(async (tx) => {
       // A resposta só retoma uma análise quando a última intervenção do
       // analista ainda está aguardando esclarecimentos. Esta leitura e a
@@ -3341,35 +3342,59 @@ export class GerenteAgentesService {
           attempt: 0,
         });
       }
-      return { ...created, resumeRequested: ultima?.role === 'analyst' };
+      // task-p2-1298/2214 (B8): o evento do chat nasce no outbox DENTRO da
+      // mesma transação da mensagem (padrão A/B da fronteira). Sem boundary
+      // (testes unitários), mantém-se a publicação direta como fallback.
+      const eventoId = this.realtimeBoundary
+        ? await this.realtimeBoundary.agendarEvento(tx, {
+            taskId: tarefaId,
+            type: 'task.chat.message.created',
+            payload: {
+              id: created.id,
+              tarefaId,
+              role: 'user',
+              texto: normalizedText,
+              createdAt: createdAt.toISOString(),
+              managedProjectId: Number(tarefa.projetoId),
+            },
+          })
+        : null;
+      return { ...created, resumeRequested: ultima?.role === 'analyst', eventoId };
     });
 
     if (!mensagem) {
       throw new BadRequestException('Falha ao criar mensagem');
     }
 
-    const createdAt = new Date();
-    try {
-      this.realtime?.publicar({
-        eventId: randomUUID(),
-        occurredAt: createdAt.toISOString(),
-        source: 'gerenteagentes.chat',
-        // `projectId` roteia o WebSocket do tenant; o projeto gerenciado
-        // continua explícito no payload como `managedProjectId`.
-        projectId: REALTIME_TENANT_PROJECT_ID,
-        taskId: tarefaId,
-        type: 'task.chat.message.created',
-        payload: {
-          id: mensagem.id,
-          tarefaId,
-          role: 'user',
-          texto: normalizedText,
-          createdAt: createdAt.toISOString(),
-          managedProjectId: Number(tarefa.projetoId),
-        },
-      });
-    } catch (error) {
-      this.logger.warn(`Falha ao publicar evento realtime do chat da tarefa ${tarefaId}: ${error instanceof Error ? error.message : String(error)}`);
+    if (mensagem.eventoId && this.realtimeBoundary) {
+      // task-p2-1298/2214 (B8/B12): publicação em processo somente depois do
+      // commit, com marca `published`. Queda entre commit e publicação → o
+      // despachante do Motor recupera a linha `pending` (não é mais
+      // fire-and-forget); restart da API não re-entrega evento já publicado.
+      await this.realtimeBoundary.despachar(db, tarefaId, [mensagem.eventoId], 'gerenteagentes.chat');
+    } else {
+      try {
+        this.realtime?.publicar({
+          eventId: randomUUID(),
+          occurredAt: createdAt.toISOString(),
+          source: 'gerenteagentes.chat',
+          // `projectId` roteia o WebSocket do tenant; o projeto gerenciado
+          // continua explícito no payload como `managedProjectId`.
+          projectId: REALTIME_TENANT_PROJECT_ID,
+          taskId: tarefaId,
+          type: 'task.chat.message.created',
+          payload: {
+            id: mensagem.id,
+            tarefaId,
+            role: 'user',
+            texto: normalizedText,
+            createdAt: createdAt.toISOString(),
+            managedProjectId: Number(tarefa.projetoId),
+          },
+        });
+      } catch (error) {
+        this.logger.warn(`Falha ao publicar evento realtime do chat da tarefa ${tarefaId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
 
     // Entrega best-effort na sessão já aberta pelo analista. Fica fora do
@@ -3455,18 +3480,36 @@ export class GerenteAgentesService {
       });
       if (resposta) {
         const respostaTexto = String(resposta.content).trim();
-        const [created] = await db.insert(tarefaChats).values({ tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: new Date() }).$returningId();
-        if (created) {
-          const createdAt = new Date();
-          try {
-            this.realtime?.publicar({
-              eventId: randomUUID(), occurredAt: createdAt.toISOString(), source: 'gerenteagentes.chat',
-              // Roteamento pelo tenant da Biblioteca; projeto gerenciado no payload.
-              projectId: REALTIME_TENANT_PROJECT_ID, taskId: tarefa.id, type: 'task.chat.message.created',
-              payload: { id: created.id, tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: createdAt.toISOString(), managedProjectId: Number(tarefa.projetoId) },
-            });
-          } catch (error) {
-            this.logger.warn(`Falha ao publicar evento realtime da resposta do analista na tarefa ${tarefa.id}: ${error instanceof Error ? error.message : String(error)}`);
+        // task-p2-1298/2214 (B8): resposta do analista e evento nascem juntos
+        // na mesma transação; publicação em processo só após o commit, com
+        // marca `published` (B12). Sem boundary → publicação direta legada.
+        const criado = await db.transaction(async (tx) => {
+          const [novo] = await tx.insert(tarefaChats).values({ tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: new Date() }).$returningId();
+          if (!novo) return null;
+          const eventoId = this.realtimeBoundary
+            ? await this.realtimeBoundary.agendarEvento(tx, {
+                taskId: tarefa.id,
+                type: 'task.chat.message.created',
+                payload: { id: novo.id, tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: new Date().toISOString(), managedProjectId: Number(tarefa.projetoId) },
+              })
+            : null;
+          return { id: novo.id, eventoId };
+        });
+        if (criado) {
+          if (criado.eventoId && this.realtimeBoundary) {
+            await this.realtimeBoundary.despachar(db, tarefa.id, [criado.eventoId], 'gerenteagentes.chat');
+          } else {
+            const createdAt = new Date();
+            try {
+              this.realtime?.publicar({
+                eventId: randomUUID(), occurredAt: createdAt.toISOString(), source: 'gerenteagentes.chat',
+                // Roteamento pelo tenant da Biblioteca; projeto gerenciado no payload.
+                projectId: REALTIME_TENANT_PROJECT_ID, taskId: tarefa.id, type: 'task.chat.message.created',
+                payload: { id: criado.id, tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: createdAt.toISOString(), managedProjectId: Number(tarefa.projetoId) },
+              });
+            } catch (error) {
+              this.logger.warn(`Falha ao publicar evento realtime da resposta do analista na tarefa ${tarefa.id}: ${error instanceof Error ? error.message : String(error)}`);
+            }
           }
         }
         return;

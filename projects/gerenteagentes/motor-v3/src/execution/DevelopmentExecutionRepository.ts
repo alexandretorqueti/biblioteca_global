@@ -4,7 +4,6 @@ import { createTaskBlockedMessage } from '../monitor/TaskBlockedEvent.js'
 import { insertOutboxMessage } from '../queue/outboxInsert.js'
 import { cancelUnstartedDeployRequests } from '../deploy/DeployRequestFinalizer.js'
 import { insertBlockerChatAlert, insertDeduplicatedChatMessage, recommendedActionForBlockReason } from './blockerChatAlert.js'
-import type { RealtimeMutationPublisher } from '../realtime/RealtimeMutationPublisher.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import { providerFromModel, selectProviderChainPair, type ProviderChainPair } from './ProviderCapacity.js'
@@ -207,14 +206,16 @@ export class MySqlDevelopmentExecutionRepository {
   private readonly realtime: RealtimeMutationBoundary
   constructor(
     private readonly pool: Pool,
-    realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher,
+    // task-p2-1298/2214 (B9): apenas a fronteira durável é aceita — o publisher
+    // legado era aceito e silenciosamente substituído por um boundary novo,
+    // escondendo wiring errado no start.
+    realtime?: RealtimeMutationBoundary,
     // D1 (subtarefa 2151): ponte do catálogo governado para provider_config_unresolved
     // (E68). Opcional — ausente/desligada mantém o caminho legado exato.
     private readonly governedFailure?: GovernedFailureBridgeLike,
   ) {
-    // O segundo argumento legado é aceito para não alterar os consumidores;
-    // a escrita canônica usa exclusivamente o outbox transacional.
-    this.realtime = realtime instanceof RealtimeMutationBoundary ? realtime : new RealtimeMutationBoundary(pool)
+    // A escrita canônica usa exclusivamente o outbox transacional da fronteira.
+    this.realtime = realtime ?? new RealtimeMutationBoundary(pool)
   }
 
   private async taskStatus(connection: PoolConnection, taskId: number): Promise<DerivedTaskStatus> {

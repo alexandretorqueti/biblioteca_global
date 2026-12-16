@@ -11,7 +11,6 @@ import {
 } from './ClarificationCheckpoints.js'
 import { DerivedTaskStatusResolver } from '../status/DerivedTaskStatus.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
-import type { RealtimeMutationPublisher } from '../realtime/RealtimeMutationPublisher.js'
 import { selectProviderChainPair, type ProviderChainPair } from '../execution/ProviderCapacity.js'
 import { recordProviderConfigUnresolvedBlock } from '../execution/ProviderConfigBlock.js'
 import type { GovernedFailureBridgeLike } from '../queue/GovernedTerminalFailureBridge.js'
@@ -102,26 +101,29 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   private readonly statusResolver: DerivedTaskStatusResolver
 
   private readonly realtime: RealtimeMutationBoundary
-  private readonly realtimePublisher: RealtimeMutationPublisher | null
   private readonly setupGateRecoveryConfig: SetupGateRecoveryConfig
   constructor(
     private readonly pool: Pool,
-    realtime?: RealtimeMutationBoundary | RealtimeMutationPublisher,
+    // task-p2-1298/2214 (B9): apenas a fronteira durável é aceita — antes o
+    // publisher legado era silenciosamente convertido em boundary novo, e o
+    // wiring do start passava justamente o publisher, desligando a projeção
+    // B6 em produção. Quem quiser o outbox do motor passa o boundary real.
+    realtime?: RealtimeMutationBoundary,
     setupGateRecovery?: SetupGateRecoveryConfig,
     // D1 (subtarefa 2151): ponte do catálogo governado para provider_config_unresolved
     // (E68). Opcional — ausente/desligada mantém o caminho legado exato.
     private readonly governedFailure?: GovernedFailureBridgeLike,
   ) {
-    this.realtime = realtime instanceof RealtimeMutationBoundary ? realtime : new RealtimeMutationBoundary(pool)
-    this.realtimePublisher = realtime instanceof RealtimeMutationBoundary ? null : (realtime ?? null)
+    this.realtime = realtime ?? new RealtimeMutationBoundary(pool)
     this.statusResolver = new DerivedTaskStatusResolver(pool)
     this.setupGateRecoveryConfig = setupGateRecovery ?? {}
   }
 
   /**
-   * task-p2-1298/2212 (B6): projeção best-effort de fato de histórico. Com o
-   * boundary concreto usa o outbox (durável); com o publisher legado (fire-and-
-   * forget in-process) projeta direto; sem realtime disponível, no-op.
+   * task-p2-1298/2212 (B6): projeção best-effort de fato de histórico via
+   * outbox da fronteira (durável). task-p2-1298/2214 (B9): o ramo legado do
+   * publisher foi removido — com wiring honesto ele só existia porque o start
+   * passava publisher, e acabava desligando a projeção em produção.
    */
   private projetarHistorico(input: {
     insertId: number | string | null | undefined
@@ -132,7 +134,6 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     origem: string
     payload: unknown
   }): Promise<void> {
-    if (this.realtimePublisher) return Promise.resolve()
     return this.realtime.projetarFatoHistorico(input)
   }
 

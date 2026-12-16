@@ -344,13 +344,44 @@ O `RealtimeService` mantém um `Set<string>` de `eventId` recebidos. Eventos dup
 
 O `RealtimeClient` mantém um `Set<string>` de `eventId` recebidos. Eventos duplicados são ignorados antes de entregar ao `onMessage`.
 
+### 6.3 Durabilidade: outbox, marca `published` e retomada (task-p2-1298/2214)
+
+Publicação realtime **não é fire-and-forget**: todo evento dos caminhos canônicos
+nasce como linha em `realtime_event_outbox` **na mesma transação da mutação que
+o justifica**, e só então é publicado em processo.
+
+| Caminho | Mutação | Evento |
+|---|---|---|
+| Motor (coordinator/execution repos) | tx do próprio repositório | `RealtimeMutationBoundary.append` (status/transições) |
+| API tarefas/subtarefas via `executar` | tx da fronteira | eventos de status derivados |
+| CRUD genérico (`:slug/tarefas`, `:slug/subtarefas`) | INSERT/UPDATE/DELETE no tx | `task.created/updated`, `subtask.created/updated/deleted` (source `crud`) |
+| Chat da tarefa (usuário e resposta do analista) | INSERT da mensagem no tx | `task.chat.message.created` (source `gerenteagentes.chat`) |
+| Fatos de histórico (B6) | INSERT do fato | `history.entry.created`, `eventId` determinístico `hist:<id>` |
+
+Regras:
+
+1. **Marcação `published`**: quando a publicação em processo (`RealtimeService.publicar`)
+   tem sucesso, a linha recebe `delivery_status='published'` + `published_at`
+   (UPDATE idempotente, só toca linhas não publicadas).
+2. **Retomada**: o despachante do Motor (`RealtimeOutboxDispatcher`) consome
+   apenas `pending`/`failed`, respeitando ordem de `per_task_seq` por tarefa.
+   Queda de API entre commit e publicação ⇒ o evento sai pela esteira HTTP ao
+   invés de se perder; restart **não** re-entrega linha já `published`.
+3. **Idempotência por `eventId`** no ingresso (`RealtimeService`) é **rede de
+   segurança** contra retrials do despachante — não substituto da marca
+   `published` (o conjunto de dedupe é volátil; após restart ele está vazio).
+4. **Fronteira sem publisher legado** (B9): os repositórios do Motor aceitam
+   exclusivamente `RealtimeMutationBoundary`; `RealtimeMutationPublisher` ficou
+   restrito a caminhos de ingresso HTTP que realmente o usam (nenhum no wiring
+   do motor-v3 hoje).
+
 ## 7. Invariantes
 
 1. **Todo evento tem `eventId` único e deduplicável** — UUID v4 gerado pelo emissor
 2. **Sequência monotônica por escopo** — incrementada pelo servidor por projeto
 3. **`projectId` + `taskId` + `subtaskId` identificáveis** — todos os eventos têm contexto completo; o `projectId` do envelope/snapshot é o **tenant** que roteia o canal — a identidade de projeto gerenciado da tarefa viaja em `payload.managedProjectId` (eventos) e `task.managedProjectId` (snapshot §4.1)
 4. **Eventos desconhecidos são ignorados com segurança** — schema rejeita tipos não catalogados
-5. **Nenhum evento é emitido antes do commit da mutação** — servidor publica apenas após transação confirmada
+5. **Nenhum evento é emitido antes do commit da mutação** — servidor publica apenas após transação confirmada; a linha do outbox é gravada **no mesmo tx** da mutação e marcada `published` após a entrega em processo (§6.3)
 
 ## 8. Segurança
 
