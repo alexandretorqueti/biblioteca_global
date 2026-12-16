@@ -18,7 +18,7 @@
  * A saída é DETERMINÍSTICA (sem relógio, sem aleatoriedade): o mesmo shot
  * produz os mesmos bytes → mesmo hash de asset (idempotência de retry).
  */
-import { CTA_PADRAO, type ShotRoteiro } from "./roteiro"
+import type { ShotRoteiro } from "./roteiro"
 
 // ============================================================================
 // Identidade versionada
@@ -187,14 +187,6 @@ function cssSlide(resolucao: ResolucaoSlide, tipos: { tituloPx: number; corpoPx:
       display: flex; align-items: center;
     }
     .marca-topo .logo { height: 44px; width: auto; display: block; }
-    .kicker {
-      font-size: 32px; font-weight: 500; letter-spacing: 6px;
-      color: var(--azul-claro); text-transform: uppercase;
-    }
-    .frase { margin: 0; }
-    .frase--gancho { font-size: var(--titulo); font-weight: 700; line-height: 1.12; }
-    .frase--corpo { font-size: var(--corpo); font-weight: 500; line-height: 1.35; }
-    .frase--cta { font-size: var(--corpo); font-weight: 600; line-height: 1.3; color: var(--texto-claro); }
     .marca-cta { font-size: var(--titulo); font-weight: 700; line-height: 1.1; color: var(--azul-claro); }
     .contato-cta { font-size: 32px; font-weight: 500; color: var(--azul-medio); letter-spacing: 1px; }
     .captura {
@@ -219,9 +211,17 @@ function cssSlide(resolucao: ResolucaoSlide, tipos: { tituloPx: number; corpoPx:
 // Geração
 // ============================================================================
 
+/**
+ * Corpo visual do slide — SEM texto do roteiro (decisão 2026-12-15, task
+ * p17-1297): a narração vive na legenda ASS queimada (§6), o slide é
+ * puramente visual. Exceções mantidas de propósito:
+ * - demo §3b: `.captura` (print data-URL) + `.legenda-demo` (pergunta
+ *   anonimizada ou fallback textual) — legenda da captura, não do roteiro;
+ * - slide solo de CTA (§5): `.marca-cta` + `.contato-cta` — identidade e
+ *   contato, não a frase.
+ */
 function corpoDoSlide(spec: SlideSpec): string {
-  const { shot, indice, total } = spec
-  const frase = escaparHtml(shot.frase)
+  const { shot } = spec
 
   if (shot.tipo === "demo") {
     const legenda = spec.demo
@@ -230,28 +230,20 @@ function corpoDoSlide(spec: SlideSpec): string {
     const imagem = spec.demo
       ? `<div class="captura"><img src="${spec.demo.imagemDataUrl}" alt="Captura da tela da Isa: ${escaparHtml(spec.demo.pergunta)}"></div>`
       : ""
-    return [
-      '<p class="kicker">Demostração real</p>',
-      imagem,
-      legenda,
-      `<p class="frase frase--corpo">${frase}</p>`,
-    ]
-      .filter(Boolean)
-      .join("\n")
+    return [imagem, legenda].filter(Boolean).join("\n")
   }
 
   if (shot.tipo === "slide") {
-    // Slide solo de CTA (§5): marca + frase padrão + contato.
+    // Slide solo de CTA (§5): marca + contato (a frase vive só na narração).
     return [
       `<p class="marca-cta">Global Tecnologia</p>`,
-      `<p class="frase frase--cta">${frase}</p>`,
       '<p class="contato-cta">WhatsApp &middot; globaltecnologia.net</p>',
     ].join("\n")
   }
 
-  const classe = indice === 0 ? "frase frase--gancho" : "frase frase--corpo"
-  const kicker = indice === 0 ? "" : `<p class="kicker">${indice + 1} / ${total}</p>`
-  return `${kicker}\n<p class="${classe}">${frase}</p>`
+  // default (flux_broll): palco puramente visual — B-roll/imagem entra pelo
+  // PNG do render; nada de texto do roteiro nem kickers.
+  return ""
 }
 
 /** HTML completo de um slide (determinístico — mesmos bytes p/ mesma spec). */
@@ -264,7 +256,7 @@ export function gerarSlideHtml(spec: SlideSpec): string {
     `<html lang="pt-BR" data-identidade="${IDENTIDADE_GLOBAL.versao}">`,
     "<head>",
     '<meta charset="utf-8">',
-    `<title>slide${spec.indice + 1} — ${escaparHtml(CTA_PADRAO.slice(0, 40))}</title>`,
+    `<title>slide${spec.indice + 1} — Global Tecnologia</title>`,
     '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>',
     '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">',
     `<!-- identidade Global: ${IDENTIDADE_GLOBAL.versao} · formato ${vertical ? "1080x1920" : "1920x1080"} -->`,

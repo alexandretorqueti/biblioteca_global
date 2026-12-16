@@ -8,7 +8,10 @@
  * - números por extenso / CTA fixo / faceless no prompt;
  * - slides determinísticos com identidade Global versionada (§2) — paleta,
  *   Inter, faixas tipográficas, terço central no 9:16, logo SVG inline,
- *   demo real embutido em <img> data-URL.
+ *   demo real embutido em <img> data-URL;
+ * - regressão task p17-1297: slide SEM texto do roteiro (sem `.frase` nem
+ *   kicker — a voz vive na legenda ASS; demo mantém print + `.legenda-demo`,
+ *   CTA mantém marca + contato).
  */
 import { describe, expect, it } from "vitest"
 
@@ -287,19 +290,20 @@ describe("slides — identidade Global versionada (Manual §2)", () => {
     expect(html).not.toMatch(/<img[^>]+logo/i)
   })
 
-  it("CTA final vira slide solo com marca + contato", () => {
+  it("CTA final vira slide solo com marca + contato (frase NÃO entra no slide — vive na narração/legenda)", () => {
     const html = gerarSlideHtml({
       indice: 2,
       total: 3,
       shot: { tipo: "slide", frase: CTA_PADRAO, duracaoEstimada: 8 },
       resolucao: HORIZONTAL,
     })
-    expect(html).toContain("frase--cta")
-    expect(html).toContain(escaparHtml(CTA_PADRAO))
     expect(html).toContain("marca-cta")
+    expect(html).toContain("contato-cta")
+    expect(html).not.toContain("frase--")
+    expect(html).not.toContain(escaparHtml(CTA_PADRAO))
   })
 
-  it("demo §3b: print embutido em <img data:image/png;base64> + pergunta anonimizada", () => {
+  it("demo §3b: print embutido em <img data:image/png;base64> + pergunta anonimizada (sem texto do roteiro)", () => {
     const dataUrl = "data:image/png;base64,iVBORw0KGgo="
     const html = gerarSlideHtml({
       indice: 5,
@@ -309,19 +313,112 @@ describe("slides — identidade Global versionada (Manual §2)", () => {
       demo: { imagemDataUrl: dataUrl, pergunta: PERGUNTAS_DEMO_TEMPLATE[1]! },
     })
     expect(html).toContain(`<img src="${dataUrl}"`)
-    expect(html).toContain("Demostração real")
+    expect(html).toContain("legenda-demo")
     expect(html).toContain(escaparHtml(PERGUNTAS_DEMO_TEMPLATE[1]!))
+    expect(html).not.toContain("frase--")
+    expect(html).not.toContain("A Isa mostra a tela dela mesma respondendo.")
   })
 
-  it("frase maliciosa é escapada (HTML nunca quebra por conteúdo do LLM)", () => {
-    const html = gerarSlideHtml({
+  it("slide sem .frase: os 3 tipos (flux_broll, demo, CTA) não renderizam texto do roteiro nem kicker", () => {
+    // regressão task p17-1297: frase do roteiro vive só na narração/legenda
+    // ASS — o slide é puramente visual (sem <p class="frase..."> nem kicker).
+    const casos: Array<{ nome: string; spec: Parameters<typeof gerarSlideHtml>[0]; exige: string[]; veta: string[] }> = [
+      {
+        nome: "flux_broll (gancho)",
+        spec: {
+          indice: 0,
+          total: 3,
+          shot: { tipo: "flux_broll", frase: "O telefone toca e ninguém atende.", duracaoEstimada: 5 },
+          resolucao: HORIZONTAL,
+        },
+        exige: ["marca-topo", "rodape", "palco"],
+        veta: ["O telefone toca e ninguém atende.", "frase", "kicker", "1 / 3"],
+      },
+      {
+        nome: "flux_broll (corpo, com kicker antigo 'i / total')",
+        spec: {
+          indice: 1,
+          total: 3,
+          shot: { tipo: "flux_broll", frase: "A portaria responde sozinha.", duracaoEstimada: 5 },
+          resolucao: HORIZONTAL,
+        },
+        exige: ["marca-topo", "rodape"],
+        veta: ["A portaria responde sozinha.", "frase", "kicker", "2 / 3"],
+      },
+      {
+        nome: "demo com captura",
+        spec: {
+          indice: 5,
+          total: 13,
+          shot: { tipo: "demo", frase: "A Isa mostra a tela dela mesma respondendo.", duracaoEstimada: 6 },
+          resolucao: HORIZONTAL,
+          demo: { imagemDataUrl: "data:image/png;base64,iVBORw0KGgo=", pergunta: PERGUNTAS_DEMO_TEMPLATE[1]! },
+        },
+        exige: ["captura", "legenda-demo", "marca-topo", "rodape"],
+        veta: ["A Isa mostra a tela dela mesma respondendo.", "frase", "kicker", "Demostração real"],
+      },
+      {
+        nome: "demo sem captura (fallback textual)",
+        spec: {
+          indice: 5,
+          total: 13,
+          shot: { tipo: "demo", frase: "Veja a Isa funcionando de verdade.", duracaoEstimada: 6 },
+          resolucao: HORIZONTAL,
+          demo: null,
+        },
+        exige: ["legenda-demo", "A tela real da Isa respondendo moradores", "marca-topo", "rodape"],
+        veta: ["Veja a Isa funcionando de verdade.", "frase", "kicker", "Demostração real", "data:image/png;base64"],
+      },
+      {
+        nome: "slide solo de CTA",
+        spec: {
+          indice: 2,
+          total: 3,
+          shot: { tipo: "slide", frase: CTA_PADRAO, duracaoEstimada: 8 },
+          resolucao: HORIZONTAL,
+        },
+        exige: ["marca-cta", "contato-cta", "Global Tecnologia", "marca-topo", "rodape"],
+        veta: ["frase", "kicker"],
+      },
+    ]
+    for (const { nome, spec, exige, veta } of casos) {
+      const html = gerarSlideHtml(spec)
+      expect(html, `${nome}: não pode conter class="frase`).not.toContain('class="frase')
+      for (const t of exige) expect(html, `${nome}: deve conter ${t}`).toContain(t)
+      for (const t of veta) expect(html, `${nome}: não deve conter ${t}`).not.toContain(t)
+      // identidade de marca em todos os slides
+      expect(html, `${nome}: logo`).toContain("Global")
+      expect(html, `${nome}: identidade versionada no rodapé`).toContain(IDENTIDADE_GLOBAL.versao)
+    }
+  })
+
+  it("conteúdo malicioso nunca vira HTML executável (escape segue valendo p/ pergunta do demo; frase não é mais renderizada)", () => {
+    // regressão task p17-1297: a frase do roteiro deixo de existir no slide —
+    // o assert é AUSÊNCIA (nenhum vestígio, nem escapado). O escape de HTML
+    // continua valendo para os campos ainda renderizados (pergunta do demo,
+    // alt/title) — demonstrado abaixo com pergunta maliciosa.
+    const frase = "</body><script>alert(1)</script>"
+    const htmlBroll = gerarSlideHtml({
       indice: 0,
       total: 2,
-      shot: { tipo: "flux_broll", frase: "</body><script>alert(1)</script>", duracaoEstimada: 5 },
+      shot: { tipo: "flux_broll", frase, duracaoEstimada: 5 },
       resolucao: HORIZONTAL,
     })
-    expect(html).not.toContain("<script>alert(1)</script>")
-    expect(html).toContain("&lt;script&gt;")
+    expect(htmlBroll).not.toContain("alert(1)")
+    expect(htmlBroll).not.toContain("&lt;script&gt;")
+    expect(htmlBroll).not.toContain("<script>")
+
+    const htmlDemo = gerarSlideHtml({
+      indice: 1,
+      total: 2,
+      shot: { tipo: "demo", frase, duracaoEstimada: 5 },
+      resolucao: HORIZONTAL,
+      demo: { imagemDataUrl: "data:image/png;base64,iVBORw0KGgo=", pergunta: frase },
+    })
+    expect(htmlDemo).not.toContain("<script>alert(1)</script>")
+    expect(htmlDemo).not.toContain("<script>")
+    expect(htmlDemo).toContain("&lt;script&gt;") // pergunta anonimizada escapada (texto e alt)
+    expect(htmlDemo).toContain("&lt;/body&gt;&lt;script&gt;alert(1)&lt;/script&gt;") // integral, dentro de texto/atributo
   })
 
   it("gerarSlidesDoRoteiro: 1 arquivo por shot, slideN.html sequencial", () => {
