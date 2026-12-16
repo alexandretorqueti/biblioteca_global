@@ -7,12 +7,16 @@ import {
 import type { ProjectModelSelection } from "../index.js"
 
 describe("model-selection (espelha o contrato do motor)", () => {
-  it("ModelSelectionTipoSchema aceita apenas DEV/ANALYST/MONITOR", () => {
+  it("ModelSelectionTipoSchema aceita DEV/ANALYST/MONITOR/POSTDEPLOY e nada mais", () => {
     expect(ModelSelectionTipoSchema.safeParse("DEV").success).toBe(true)
     expect(ModelSelectionTipoSchema.safeParse("ANALYST").success).toBe(true)
     expect(ModelSelectionTipoSchema.safeParse("MONITOR").success).toBe(true)
+    // Migration 0139: cadeia opcional da auditoria pós-deploy (aditivo).
+    expect(ModelSelectionTipoSchema.safeParse("POSTDEPLOY").success).toBe(true)
     expect(ModelSelectionTipoSchema.safeParse("dev").success).toBe(false)
     expect(ModelSelectionTipoSchema.safeParse("").success).toBe(false)
+    expect(ModelSelectionTipoSchema.safeParse("REVIEW").success).toBe(false)
+    expect(ModelSelectionTipoSchema.safeParse("postdeploy").success).toBe(false)
   })
 
   it("ModelSelectionEntrySchema valida campos e aplica default enabled=true", () => {
@@ -117,6 +121,25 @@ describe("model-selection (espelha o contrato do motor)", () => {
         tipo: "DEV",
         entries: [{ ordem: 1, provider: "p", model: "m" }],
         outro: true,
+      }).success,
+    ).toBe(false)
+  })
+
+  it("ProjectModelSelectionSchema aceita a cadeia POSTDEPLOY (migration 0139)", () => {
+    const sel = ProjectModelSelectionSchema.parse({
+      projectKey: "gerenteagentes",
+      tipo: "POSTDEPLOY",
+      entries: [{ ordem: 1, provider: "vllm-4090", model: "qwen4-35b-a3b" }],
+    })
+    expect(sel.tipo).toBe("POSTDEPLOY")
+    expect(sel.entries[0]!.provider).toBe("vllm-4090")
+
+    // tipo inválido continua rejeitado no schema de projeto inteiro
+    expect(
+      ProjectModelSelectionSchema.safeParse({
+        projectKey: "x",
+        tipo: "POSTDEPLOY_XPTO",
+        entries: [{ ordem: 1, provider: "p", model: "m" }],
       }).success,
     ).toBe(false)
   })

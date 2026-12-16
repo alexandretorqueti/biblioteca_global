@@ -174,6 +174,9 @@ export const projetoMotorConfig = mysqlTable("projeto_motor_config", {
   deployHostRoot: varchar("deploy_host_root", { length: 500 }),
   defaultMaxRework: int("default_max_rework").notNull().default(3),
   defaultHardTimeoutMs: bigint("default_hard_timeout_ms", { mode: "number" }).notNull().default(3600000),
+  /** Timeout por projeto da auditoria pós-deploy (migration 0139).
+   *  NULL = default do Motor (MOTOR_POSTDEPLOY_TIMEOUT_MS, hoje 900s). */
+  postdeployTimeoutMs: bigint("postdeploy_timeout_ms", { mode: "number" }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
 })
@@ -211,7 +214,14 @@ export const globalModelSelection = mysqlTable(
   }),
 )
 
-/** Cadeias materializadas por projeto, inicializadas pela configuração global. */
+/** Cadeias materializadas por projeto, inicializadas pela configuração global.
+ *
+ * 'POSTDEPLOY' (migration 0139) é a cadeia OPCIONAL da auditoria pós-deploy
+ * (PostDeployVerifier): quando existir, o verifier usa esta cadeia em vez da
+ * MONITOR (fallback retrocompatível — nenhuma linha POSTDEPLOY é exigida em
+ * projetos existentes). A configuração GLOBAL (global_model_selection) e a
+ * propagação saveGlobalModelSelection permanecem com os 3 tipos originais e
+ * nunca tocam linhas POSTDEPLOY. */
 export const projectModelSelection = mysqlTable(
   "project_model_selection",
   {
@@ -219,7 +229,7 @@ export const projectModelSelection = mysqlTable(
       .primaryKey()
       .autoincrement(),
     projectSlug: varchar("project_slug", { length: 100 }).notNull(),
-    tipo: mysqlEnum("tipo", ["DEV", "ANALYST", "MONITOR"]).notNull(),
+    tipo: mysqlEnum("tipo", ["DEV", "ANALYST", "MONITOR", "POSTDEPLOY"]).notNull(),
     ordem: int("ordem").notNull(),
     provider: varchar("provider", { length: 100 }).notNull(),
     model: varchar("model", { length: 200 }).notNull(),
