@@ -195,6 +195,13 @@ export class MigrationDryRunExecutor {
         try {
           await this.activePool.query(rewritten)
         } catch (error: any) {
+          // DROP TABLE sobre tabela inexistente na scratch: a tabela pode não
+          // existir no banco alvo (criada e removida dentro da própria cadeia
+          // em bancos de outros projetos — nicapetshop 0001 derruba
+          // `nicapetshop_meta` que só existia onde 0000 foi aplicada). O
+          // DROP reescrito para a scratch falharia 1051/1146; tolerar aqui é
+          // o equivalente do DROP IF EXISTS no dry-run (bloqueio 5328).
+          if (this.isDropTableStatement(rewritten) && (error?.errno === 1051 || error?.errno === 1146)) continue
           throw new MigrationDryRunError([{
             project,
             migration,
@@ -311,7 +318,10 @@ export class MigrationDryRunExecutor {
           // 1050/1826: estrutura já existente na própria cadeia. 1304: stored
           // procedure residual de execução anterior (o nome do objeto não é
           // prefixado como as tabelas scratch) — incidente tarefa 1097.
+          // DROP TABLE 1051/1146: tabela inexistente na scratch (mesma razão
+          // do modo diferencial — bloqueio 5328).
           if (error?.errno === 1050 || error?.errno === 1826 || error?.errno === 1304) continue
+          if (this.isDropTableStatement(rewritten) && (error?.errno === 1051 || error?.errno === 1146)) continue
           throw new MigrationDryRunError([{
             project,
             migration,
@@ -518,6 +528,16 @@ export class MigrationDryRunExecutor {
       // e o segundo falhou com errno 1061 (Duplicate key name).
       /CREATE\s+(?:UNIQUE\s+|FULLTEXT\s+|SPATIAL\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?`?\w+`?\s+ON\s+`?(\w+)`?(?![\w.`])/gi,
       /DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?`?\w+`?\s+ON\s+`?(\w+)`?(?![\w.`])/gi,
+      // DROP TABLE: a tabela era reescrita para o nome scratch mas nunca
+      // extraída — nem clone nem registro em scratchTables. Com a tabela
+      // inexistente no banco alvo (criada e removida dentro da própria cadeia
+      // do projeto — nicapetshop 0001_cold_rachel_grey, DROP
+      // `nicapetshop_meta`) o DROP reescrito falhava com errno 1051 e o gate
+      // pre_deploy reprovava SQL válido (bloqueio 5328, tarefa 1303,
+      // 2026-12-16). Com a extração o clone tolera tabela inexistente
+      // (isMissingTableError) e o statement executa sobre a scratch vazia —
+      // sintaxe validada, sem tocar a tabela REAL.
+      /DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?`?(\w+)`?(?![\w.`])/gi,
       // Modificadores (IGNORE/LOW_PRIORITY/...) entre INSERT e INTO não podem
       // impedir a captura: sem ela a tabela não era reescrita e o dry-run
       // escrevia na tabela REAL do projeto (INSERT IGNORE INTO
@@ -650,6 +670,11 @@ export class MigrationDryRunExecutor {
         }])
       }
     }
+  }
+
+  /** Verdadeiro quando o statement (já reescrito) é um DROP TABLE. */
+  private isDropTableStatement(statement: string): boolean {
+    return /^\s*DROP\s+TABLE\b/i.test(statement)
   }
 
   /** 1146 = table doesn't exist; 1051 = unknown table (DROP). */
