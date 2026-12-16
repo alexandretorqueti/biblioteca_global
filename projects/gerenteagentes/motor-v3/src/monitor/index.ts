@@ -51,7 +51,7 @@ export {
   type RecordApplicationInput,
   type SolutionCatalogRow,
 } from './MonitorSolutionCatalog.js'
-export { PostDeployVerifier } from './PostDeployVerifier.js'
+export { PostDeployVerifier, resolvePostDeployQueueName, POSTDEPLOY_QUEUE_ENV, POSTDEPLOY_QUEUE_DEFAULT } from './PostDeployVerifier.js'
 export {
   ActiveExecutionSweeper,
   type ActiveExecutionSweeperConfig,
