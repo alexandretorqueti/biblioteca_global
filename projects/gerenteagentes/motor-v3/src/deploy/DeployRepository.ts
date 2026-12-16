@@ -17,6 +17,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import { createQueueMessage, insertOutboxMessage, type QueueMessage } from '../queue/index.js'
+import { resolvePostDeployQueueName } from '../monitor/PostDeployVerifier.js'
 import { createTaskBlockedMessage } from '../monitor/index.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 import { buildRetryExecutionId } from './retryExecutionId.js'
@@ -2378,7 +2379,16 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       const batchEvent = createQueueMessage({ type: success ? 'DEPLOY_BATCH_SUCCEEDED' : 'DEPLOY_BATCH_FAILED', taskId: source.taskId,
         executionId: source.executionId, correlationId: source.correlationId ?? source.messageId, causationId: source.messageId,
         payload: { batchId, reason, deployKind: deployKind ?? 'blue-green-api', ...(blockFailure ? { blockReason: blockFailure.blockReason, falhaClasse: blockFailure.classe } : {}) } })
-      await this.insertOutbox(connection, batchEvent)
+      // Tarefa monitor-posdeploy-leitura (subtarefa 2): o gatilho da auditoria
+      // pós-deploy sai da fila principal — DEPLOY_BATCH_SUCCEEDED é publicado
+      // com destino EXPLÍCITO na fila dedicada (motor.postdeploy); o restante
+      // (DEPLOY_BATCH_FAILED, TASK_DEPLOYED, TASK_DEPLOY_BLOCKED, TASK_BLOCKED,
+      // TASK_RESUME_REQUESTED) permanece no roteamento padrão abaixo.
+      if (success) {
+        await insertOutboxMessage(connection, batchEvent, resolvePostDeployQueueName())
+      } else {
+        await this.insertOutbox(connection, batchEvent)
+      }
       for (const request of requests) {
         const taskId = String(request.external_id ?? request.task_id)
         const event = createQueueMessage({ type: success ? 'TASK_DEPLOYED' : 'TASK_DEPLOY_BLOCKED', taskId,
@@ -2874,6 +2884,15 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
   }
 
   private async insertOutbox(connection: PoolConnection, message: QueueMessage): Promise<void> {
+    // Roteamento padrão por tipo. DEPLOY_BATCH_SUCCEEDED NÃO passa mais por
+    // aqui: completeBatch o publica com destino explícito na fila dedicada
+    // motor.postdeploy (auditoria read-only fora de motor.commands — tarefa
+    // monitor-posdeploy-leitura, subtarefa 2). Se algum caminho irmão um dia
+    // roteá-lo por aqui, o destino dedicado é preservado.
+    if (message.type === 'DEPLOY_BATCH_SUCCEEDED') {
+      await insertOutboxMessage(connection, message, resolvePostDeployQueueName())
+      return
+    }
     await insertOutboxMessage(connection, message, message.type === 'TASK_BLOCKED' ? 'motor.monitor' : 'motor.commands')
   }
 

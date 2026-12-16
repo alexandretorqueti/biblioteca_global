@@ -4654,6 +4654,105 @@ export class GerenteAgentesService {
   }
 
   // ============================================================================
+  // CONFIGURAÇÃO PÓS-DEPLOY (subtarefa 5)
+  //
+  // `projeto_motor_config.postdeploy_timeout_ms` (migration 0139, join via
+  // projetos_captados.slug — mesmo caminho que o PostDeployVerifier lê).
+  // null = o Motor cai no default de ambiente (MOTOR_POSTDEPLOY_TIMEOUT_MS,
+  // hoje 900s). Validação: inteiro entre POSTDEPLOY_TIMEOUT_MIN_MS (60s) e o
+  // teto configurável MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS (default 3.6M ms).
+  // ============================================================================
+
+  /** Piso do timeout por projeto da auditoria pós-deploy (60s). */
+  private static readonly POSTDEPLOY_TIMEOUT_MIN_MS = 60_000;
+
+  /**
+   * Teto configurável do timeout pós-deploy — espelha o teto do verifier
+   * (`MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS`, default 3.600.000 = 1h). Sem
+   * acesso ao processo do motor aqui, o teto efetivo é lido do env da API;
+   * valor inválido/ausente cai no default do verifier.
+   */
+  private static tetoTimeoutPostDeployMs(): number {
+    const bruto = Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS);
+    return Number.isFinite(bruto) && bruto > 0 ? bruto : 3_600_000;
+  }
+
+  /**
+   * Lê o timeout pós-deploy do projeto: valor persistido em
+   * `projeto_motor_config.postdeploy_timeout_ms` ou null quando o Motor deve
+   * usar o default de ambiente.
+   */
+  async getPostDeployConfig(projectKey: string): Promise<{ projectKey: string; timeoutMs: number | null }> {
+    const db = await this.dbDoMotor();
+    const [rows] = await db.execute(sql`
+      SELECT pmc.postdeploy_timeout_ms
+      FROM projetos_captados pc
+      JOIN projeto_motor_config pmc ON pmc.projeto_id = pc.id
+      WHERE pc.slug = ${projectKey}
+      LIMIT 1
+    `) as unknown as [Array<{ postdeploy_timeout_ms: number | string | null }>];
+    const row = rows[0];
+    if (!row || row.postdeploy_timeout_ms === null || row.postdeploy_timeout_ms === undefined) {
+      return { projectKey, timeoutMs: null };
+    }
+    return { projectKey, timeoutMs: Number(row.postdeploy_timeout_ms) };
+  }
+
+  /**
+   * Salva o timeout pós-deploy do projeto. `timeoutMs: null` restaura o
+   * default (apaga o valor persistido). Inteiro fora da faixa [60s, teto]
+   * é rejeitado com 400 (BadRequestException).
+   */
+  async setPostDeployConfig(
+    projectKey: string,
+    timeoutMs: unknown,
+  ): Promise<{ projectKey: string; timeoutMs: number | null }> {
+    if (timeoutMs !== null) {
+      if (
+        typeof timeoutMs !== 'number' ||
+        !Number.isInteger(timeoutMs) ||
+        timeoutMs < GerenteAgentesService.POSTDEPLOY_TIMEOUT_MIN_MS ||
+        timeoutMs > GerenteAgentesService.tetoTimeoutPostDeployMs()
+      ) {
+        throw new BadRequestException(
+          `timeoutMs inválido: '${String(timeoutMs)}' — esperado inteiro entre ` +
+            `${GerenteAgentesService.POSTDEPLOY_TIMEOUT_MIN_MS} ms e ` +
+            `${GerenteAgentesService.tetoTimeoutPostDeployMs()} ms (ou null para o default)`,
+        );
+      }
+    }
+    const db = await this.dbDoMotor();
+    const [resultado] = await db.execute(sql`
+      UPDATE projeto_motor_config pmc
+      JOIN projetos_captados pc ON pc.id = pmc.projeto_id
+      SET pmc.postdeploy_timeout_ms = ${timeoutMs ?? null}
+      WHERE pc.slug = ${projectKey}
+    `);
+    const info = resultado as unknown as { affectedRows?: number };
+    if (!info || info.affectedRows === 0) {
+      // Linha ausente: cria o registro mínimo do projeto (INSERT idempotente).
+      await db.execute(sql`
+        INSERT INTO projeto_motor_config (projeto_id, postdeploy_timeout_ms)
+        SELECT pc.id, ${timeoutMs ?? null}
+        FROM projetos_captados pc
+        WHERE pc.slug = ${projectKey}
+          AND NOT EXISTS (SELECT 1 FROM projeto_motor_config pmc WHERE pmc.projeto_id = pc.id)
+      `);
+      const [verificacao] = await db.execute(sql`
+        SELECT pmc.postdeploy_timeout_ms
+        FROM projetos_captados pc
+        JOIN projeto_motor_config pmc ON pmc.projeto_id = pc.id
+        WHERE pc.slug = ${projectKey}
+        LIMIT 1
+      `) as unknown as [Array<{ postdeploy_timeout_ms: number | string | null }>];
+      if (!verificacao[0]) {
+        throw new NotFoundException(`Projeto sem configuração de motor: '${projectKey}'`);
+      }
+    }
+    return { projectKey, timeoutMs: timeoutMs as number | null };
+  }
+
+  // ============================================================================
   // INICIAR DESENVOLVIMENTO (integração 1:1 com core)
   // ============================================================================
 

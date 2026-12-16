@@ -134,6 +134,13 @@ export async function selectProviderChainPair(
  * em `review_count` e também no `limite_execucao_total` — quem reserva é quem
  * executa, então lease de revisão é execução ativa. `limite_revisoes` é o
  * limite específico da fase de revisão.
+ * PÓS-DEPLOY (tarefa monitor-posdeploy-leitura, subtarefa 3 — decisão do
+ * Alexandre 2026-12-15): o Monitor clássico (lease `phase='monitor'`) continua
+ * contando em `monitor_count` E no `limite_execucao_total` exatamente como
+ * antes; a auditoria read-only pós-deploy (lease `phase='postdeploy_monitor'`)
+ * SAI de `monitor_count` e do total — ela é regida pela lane própria
+ * (`MOTOR_POSTDEPLOY_MAX_CONCURRENT`, guarda em PostDeployVerifier) e nunca
+ * pode consumir cota do pipeline nem esfomear DEV/ANALYSIS/MONITOR.
  * A alternativa "marcar a vaga na reserva" foi descartada: o provider só é
  * conhecido dentro da transação do claim (spec politica-capacidade-provider).
  */
@@ -182,7 +189,7 @@ export async function providerCapacityDecision(
        (SELECT COUNT(*) FROM subtarefas s
          WHERE s.provider = ? AND s.status IN ('running', 'delivered', 'verifying')) AS development_count,
        (SELECT COUNT(*) FROM motor_active_executions e
-         WHERE e.provider = ? AND e.phase IN ('monitor', 'postdeploy_monitor') AND e.expires_at > NOW()) AS monitor_count,
+         WHERE e.provider = ? AND e.phase = 'monitor' AND e.expires_at > NOW()) AS monitor_count,
        (SELECT COUNT(*) FROM motor_active_executions e
          WHERE e.provider = ? AND e.phase = 'review' AND e.expires_at > NOW()) AS review_count`,
     [provider, provider, provider, provider, provider],
