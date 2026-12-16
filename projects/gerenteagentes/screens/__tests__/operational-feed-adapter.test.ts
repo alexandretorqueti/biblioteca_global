@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot } from "../operational-feed-adapter"
+import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot, resolveFeedItemProjectId } from "../operational-feed-adapter"
 import type { TaskEventEnvelope } from "@biblioteca-global/shared"
 
 const envelope = (overrides: Partial<TaskEventEnvelope> = {}): TaskEventEnvelope => ({
@@ -14,6 +14,18 @@ describe("operational-feed-adapter", () => {
     expect(first.id).toBe("message:22")
     expect(mergeFeedItem([first], newer)).toEqual([expect.objectContaining({ text: "Atualizada", state: "delivered" })])
     expect(mergeFeedItem([newer], first)).toEqual([newer])
+  })
+
+  it("resolve identidade gerenciada do item a partir de payload.managedProjectId (B3/B4)", () => {
+    // Envelope roteado pelo tenant: projectId = 640; o projeto gerenciado
+    // viaja no payload (managedProjectId) — comparação managed×managed.
+    const tenantEnvelope = envelope({ projectId: 640, payload: { id: 22, texto: "Olá", managedProjectId: 7 } })
+    expect(resolveFeedItemProjectId(tenantEnvelope)).toBe(7)
+    // String numérica também é aceita.
+    expect(resolveFeedItemProjectId(envelope({ projectId: 640, payload: { id: 22, texto: "Olá", managedProjectId: "7" } }))).toBe(7)
+    // Fallback documentado: sem managedProjectId → null (evento descartado;
+    // o tenant NUNCA é aceito como projeto gerenciado).
+    expect(resolveFeedItemProjectId(envelope({ projectId: 640, payload: { id: 22, texto: "Olá" } }))).toBeNull()
   })
 
   it("mantém somente snapshot válido, ordenado e limitado", () => {

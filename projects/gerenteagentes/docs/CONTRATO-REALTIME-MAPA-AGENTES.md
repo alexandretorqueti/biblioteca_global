@@ -52,6 +52,8 @@ O Mapa de Agentes utiliza WebSocket para receber atualizações em tempo real, e
 - `feed_replay_unavailable` — replay indisponível
 - `event` — eventos do projeto
 
+**Identidade de projeto no feed (task-p2-1298/2210):** o canal `project-feed` é roteado pelo tenant (envelope `projectId` = tenant, ex.: `640`), enquanto a lista REST (`GET /gerenteagentes/operational-feed`) agrega pelo **projeto gerenciado**. A comparação do cliente é **managed×managed explícita**: o filtro usa `payload.managedProjectId` (gravado pelo emisor do contrato no payload do evento — ver `resolveFeedItemProjectId` em `screens/operational-feed-adapter.ts`), nunca o `projectId` cru do envelope. **Fallback documentado:** sem `managedProjectId` no payload, o item fica sem identidade gerenciada (`null`) e o evento é **descartado** — o tenant nunca é aceito como projeto gerenciado.
+
 ### 2.3 Canal `map` (mapa completo)
 
 **Propósito:** Receber eventos de todas as tarefas do projeto para atualizar o mapa.
@@ -165,18 +167,25 @@ a confirmação da gravação. O roteamento usa o tenant GerenteAgentes `640`.
 
 Enviado imediatamente após inscrição no canal `map`. Contém o estado atual de todas as tarefas do projeto.
 
+**Escopo (decisão registrada — task-p2-1298/2210):** o snapshot é **global por tenant** — o canal `map` é roteado pelo projeto do tenant autenticado (`session.projetoId`, ex.: `640`) e o snapshot traz **todas as tarefas do tenant**, cada uma com a sua identidade de projeto gerenciado em `managedProjectId` (`tarefas.projetoId`). O campo `projectId` do snapshot (e da mensagem `map_snapshot`) é o **tenant** que roteia o canal e **nunca** deve ser usado pelo cliente como identidade de projeto da tarefa; o cliente usa `task.managedProjectId` (com fallback para o projeto anterior da tarefa no merge — ver `screens/map-task-merge.ts`). O filtro por projeto gerenciado no cliente continua sendo feito localmente (`projetoId` da tarefa × projeto selecionado).
+
+**Derivação (sem N+1):** `status`, `capacityWait` e `counters` por tarefa são derivados em lote por SQL agregado sobre `tarefas`/`subtarefas`/fatos (`construirSnapshotMapa` em `projects/gerenteagentes/api/gerenteagentes.service.ts`), replicando a precedência canônica de `RealtimeMutationBoundaryService.status`/`DerivedTaskStatusResolver` — nenhuma chamada HTTP ao motor por tarefa.
+
+**Merge no cliente (campo a campo):** campos que o snapshot não traz (`descricao`, `subtaskCount`, `capacityWait`, `tipo`…) preservam o valor anterior da carga REST; o snapshot não pode espalhar `undefined` sobre valores já conhecidos.
+
 ```json
 {
   "type": "map_snapshot",
-  "projectId": 7,
+  "projectId": 640,
   "currentSequence": 10,
   "snapshot": {
-    "projectId": 7,
+    "projectId": 640,
     "tasks": [
       {
         "taskId": 42,
         "title": "Implementar feature X",
         "status": "running",
+        "managedProjectId": 7,
         "counters": {
           "total": 5,
           "pending": 1,
@@ -197,6 +206,16 @@ Enviado imediatamente após inscrição no canal `map`. Contém o estado atual d
   }
 }
 ```
+
+Campos por tarefa (contrato zod `taskSummarySchema`):
+
+| Campo | Tipo | Descrição |
+|---|---|---|
+| `taskId` | int > 0 | Identificador da tarefa |
+| `managedProjectId` | int > 0 (opcional) | **Projeto gerenciado** da tarefa (`tarefas.projetoId`) — identidade usada pelo cliente; ausente em snapshots antigos |
+| `counters` | objeto (opcional) | `{ total, pending, running, completed, failed }` das subtarefas da tarefa |
+| `status` | string | Status derivado (precedência canônica do motor) |
+| `capacityWait` | objeto (opcional) | Projeção de espera por capacidade, com guarda defensiva de tarefa terminal |
 
 ### 4.2 Snapshot de Detalhe (`task_snapshot`)
 
@@ -294,7 +313,7 @@ O `RealtimeClient` mantém um `Set<string>` de `eventId` recebidos. Eventos dupl
 
 1. **Todo evento tem `eventId` único e deduplicável** — UUID v4 gerado pelo emissor
 2. **Sequência monotônica por escopo** — incrementada pelo servidor por projeto
-3. **`projectId` + `taskId` + `subtaskId` identificáveis** — todos os eventos têm contexto completo
+3. **`projectId` + `taskId` + `subtaskId` identificáveis** — todos os eventos têm contexto completo; o `projectId` do envelope/snapshot é o **tenant** que roteia o canal — a identidade de projeto gerenciado da tarefa viaja em `payload.managedProjectId` (eventos) e `task.managedProjectId` (snapshot §4.1)
 4. **Eventos desconhecidos são ignorados com segurança** — schema rejeita tipos não catalogados
 5. **Nenhum evento é emitido antes do commit da mutação** — servidor publica apenas após transação confirmada
 

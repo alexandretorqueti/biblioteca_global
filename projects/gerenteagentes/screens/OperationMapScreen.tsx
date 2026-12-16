@@ -36,7 +36,8 @@ import TaskCodeViewer from "./TaskCodeViewer"
 import { useDetailPanelResize } from "./DetailPanelResize"
 import OperationalFeedPanel from "./OperationalFeedPanel"
 import FuncionalidadesPanel from "./FuncionalidadesPanel"
-import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot } from "./operational-feed-adapter"
+import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot, resolveFeedItemProjectId } from "./operational-feed-adapter"
+import { mergeSnapshotTaskIntoTask, taskFromCreatedEvent } from "./map-task-merge"
 import { REVIEW_PENALIDADES, type CalibracaoRevisaoItem, type CalibracaoRevisaoPenalidade, type DistribuicaoRodadasItem } from "../api/calibracao-revisao"
 import { formatarPercent } from "../api/calibracao-modelos"
 
@@ -512,27 +513,20 @@ export default function OperationMapScreen() {
           return
         }
         if (message.type === "map_snapshot") {
-          // Snapshot inicial do mapa — converte para o formato local de tarefas
+          // Snapshot inicial do mapa — converte para o formato local de tarefas.
+          // Identidade de projeto (B1): projetoId = st.managedProjectId (projeto
+          // gerenciado); NUNCA message.snapshot.projectId (tenant que roteia o
+          // canal). Merge campo a campo (B4): campos que o snapshot não traz
+          // (descricao, subtaskCount, capacityWait…) preservam o valor anterior.
           const snapshotTasks = message.snapshot.tasks ?? []
-          const list: Task[] = snapshotTasks.map(st => ({
-            id: st.taskId,
-            titulo: st.title ?? `Tarefa ${st.taskId}`,
-            status: st.status,
-            projetoId: message.snapshot.projectId,
-            updatedAt: st.updatedAt,
-            subtaskCount: st.counters?.total,
-            capacityWait: nextCapacityWait(st.capacityWait ?? null, st.status),
-          }))
           setTasks(prev => {
             // Preserva seleção atual se ainda existir
             const previousById = new Map(prev.map(task => [task.id, task]))
-            const merged = list.length > 0
-              ? list.map(task => ({
-                ...previousById.get(task.id),
-                ...task,
-                // O snapshot do mapa não carrega a descrição; ela vem da carga REST.
-                descricao: task.descricao ?? previousById.get(task.id)?.descricao ?? null,
-              }))
+            const merged = snapshotTasks.length > 0
+              ? snapshotTasks.map(st => {
+                const mergedTask = mergeSnapshotTaskIntoTask(previousById.get(st.taskId), st, message.snapshot.projectId)
+                return { ...mergedTask, capacityWait: nextCapacityWait(mergedTask.capacityWait as CapacityWaitProjection | null, mergedTask.status) }
+              })
               : prev
             setSelectedId(current => {
               if (current !== "" && merged.some(t => t.id === current)) return current
@@ -575,18 +569,17 @@ export default function OperationMapScreen() {
           }
           // Atualiza lista de tarefas conforme o tipo de evento
           if (event.type === "task.created") {
-            const newTask: Task = {
-              id: event.taskId,
-              titulo: String(payload.titulo ?? payload.title ?? `Tarefa ${event.taskId}`),
-              descricao: payload.descricao != null ? String(payload.descricao) : null,
-              status: String(payload.status ?? "draft"),
-              projetoId: event.projectId,
-              updatedAt: event.occurredAt,
-              createdAt: event.occurredAt,
-            }
+            // Identidade de projeto (B1): projetoId = payload.managedProjectId
+            // (projeto gerenciado gravado pelo emisor no outbox). NUNCA
+            // event.projectId cru — é o tenant que roteia o canal (ex.: 640).
+            // Fallback documentado: sem managedProjectId no payload, mantém o
+            // projeto da tarefa existente no mapa e, na ausência, o escopo do
+            // canal (mesma política do merge de snapshot — map-task-merge.ts).
+            const fallbackProjectId = mapProjectRef.current ?? projectId
             setTasks(prev => {
               if (prev.some(t => t.id === event.taskId)) return prev
-              return [newTask, ...prev].sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime())
+              const newTask = taskFromCreatedEvent(event, undefined, fallbackProjectId)
+              return [newTask as Task, ...prev].sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime())
             })
           } else if (event.type === "task.updated") {
             setTasks(prev => prev.map(t => t.id === event.taskId ? applyTaskUpdate(t, payload, event.occurredAt) : t))
@@ -822,7 +815,12 @@ export default function OperationMapScreen() {
         if (message.type === "feed_replay_unavailable") { void loadOperationalFeed(projectId); return }
         if (message.type === "event") {
           const item = feedItemFromEnvelope(message.event)
-          if (item && item.projectId === projectId) setOperationalFeed(old => mergeFeedItem(old, item))
+          // Filtro managed×managed explícito (B3/B4): o envelope traz o tenant
+          // (ex.: 640) em `projectId`; a lista REST agrega pelo projeto
+          // gerenciado. A comparação usa `payload.managedProjectId` (fallback
+          // documentado em operational-feed-adapter.resolveFeedItemProjectId:
+          // sem managedProjectId → null → evento descartado, nunca o tenant).
+          if (item && resolveFeedItemProjectId(message.event) === projectId) setOperationalFeed(old => mergeFeedItem(old, item))
         }
       },
     })

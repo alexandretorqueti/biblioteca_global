@@ -17,6 +17,32 @@ export const FEED_MAX_ITEMS = 100
 
 const str = (value: unknown): string | null => (value == null ? null : String(value))
 
+/**
+ * Identidade de projeto de um item do feed (B3/B4, task-p2-1298/2210).
+ *
+ * O canal `project-feed` é roteado pelo TENANT da Biblioteca: o envelope traz
+ * `projectId` = tenant (ex.: 640), enquanto o snapshot REST
+ * (`api/operational-feed.ts`) agrega pelo projeto gerenciado. Para a comparação
+ * managed×managed do filtro do canal, o item usa `payload.managedProjectId`
+ * (o emisor do contrato realtime grava o projeto gerenciado no payload —
+ * `RealtimeMutationBoundaryService.executar`/`task.created`).
+ *
+ * Fallback documentado: quando o payload não trouxer `managedProjectId`, o
+ * item fica sem identidade gerenciada (`null`) e o filtro do canal descarta o
+ * evento — prefere descartar a um item com projeto errado (o tenant nunca é
+ * aceito como projeto gerenciado).
+ */
+export function resolveFeedItemProjectId(envelope: TaskEventEnvelope): number | null {
+  const payload = (envelope.payload ?? {}) as Record<string, unknown>
+  const raw = payload.managedProjectId
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return raw
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed
+  }
+  return null
+}
+
 function messageState(state: unknown, role: string): OperationalMessageState {
   const raw = String(state ?? '')
   if (raw === 'failed') return 'failed'
