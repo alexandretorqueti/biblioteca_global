@@ -20,11 +20,17 @@
  *    pré-validação no front: desde a GF10 o backend valida as pré-condições do
  *    bloco ao autorizar e recusa com 400 (motivos canônicos legíveis), que
  *    aparece inline aqui; revogar nunca é bloqueado.
- *  - Vínculo: `POST /gerenteagentes/funcionalidades/:id/tarefas/:taskId/vincular`
- *    com tarefas da prop `tasks` (id + título + status; já vinculadas à mesma
- *    funcionalidade ficam ocultas). Sucesso dispara `onTaskLinked(taskId,
- *    funcionalidadeId)` para o pai atualizar o estado local da tarefa e o
- *    progresso 'N/M' recomputar. 404/400 inline no item.
+ *  - Vínculo: a lista de seleção vem de
+ *    `GET /gerenteagentes/funcionalidades/:id/tarefas-disponiveis` (fonte
+ *    única — tarefas DO projeto da funcionalidade, não-terminais; o filtro é
+ *    do backend), mesclada com o resumo `tarefas_vinculadas` do payload da
+ *    lista para que toda tarefa já vinculada apareça pré-marcada (inclusive
+ *    em status terminal, com marcador '(vinculada)'). A seleção é aplicada
+ *    em lote pela sequência das rotas existentes `POST`/`DELETE
+ *    /gerenteagentes/funcionalidades/:id/tarefas/:taskId/vincular`. Sucesso
+ *    dispara `onTaskLinked(taskId, funcionalidadeId)` para o pai atualizar o
+ *    estado local da tarefa e o progresso 'N/M' recomputar. 404/400 inline
+ *    no item. Falha da rota → fallback client-side a partir da prop `tasks`.
  *
  * Estados de tela: carregando (CircularProgress), vazio ('Nenhuma funcionalidade
  * criada ainda.' — sem erro/toast, aceite explícito da GF3) e falha de requisição
@@ -73,6 +79,12 @@ export interface Task {
   status: string
   /** Vínculo com a funcionalidade — devolvido por /gerenteagentes/tarefas-com-status. */
   funcionalidadeId?: number | null
+  /**
+   * Projeto da tarefa (projetos_captados.id) — usado apenas no FALLBACK
+   * client-side da lista de vínculo (quando a rota tarefas-disponiveis falha).
+   * Campo aditivo: payloads antigos sem o campo seguem válidos.
+   */
+  projetoId?: number | null
 }
 
 /** GF17: estado persistido do ambiente de testes (colunas ambiente_teste_*). */
@@ -243,6 +255,16 @@ const TAREFA_STATUS_FINAIS = new Set([
   "completed", "closed", "deployed", "cancelled", "failed", "finalizada", "deployada", "aborted",
 ])
 
+/**
+ * task-p2-1311 (correção): status que o FALLBACK client-side da lista de
+ * vínculo exclui — espelho do filtro do backend (`listarTarefasDisponiveisParaFuncionalidade`:
+ * terminais exceto `failed`, que continua disponível para vínculo). Só é usado
+ * quando a rota `tarefas-disponiveis` falha; a fonte normal é a rota.
+ */
+const STATUS_TERMINAIS_DA_LISTA = new Set([
+  "completed", "closed", "deployed", "cancelled", "finalizada", "deployada", "aborted",
+])
+
 interface BlocoProgresso {
   concluidas: number
   total: number
@@ -328,22 +350,125 @@ interface ErrosFormulario {
 }
 
 /**
- * Tarefas exibidas na lista de seleção da funcionalidade (subtarefa urgente
- * task-p2-1311): tarefas DO projeto da funcionalidade que ainda NÃO estejam
- * concluídas, deployadas, canceladas nem finalizadas/encerradas/abortadas —
- * espelha o filtro do backend (`listarTarefasDisponiveis` em
- * gerenteagentes.service.ts, `TASK_STATUS_FINAIS` menos `failed`). O painel é
- * autocontido e não importa do shared.
+ * Tarefa exibida na lista de seleção da funcionalidade (subtarefa urgente
+ * task-p2-1311, correção 2026-12-16): item devolvido por
+ * `GET /gerenteagentes/funcionalidades/:id/tarefas-disponiveis` (payload
+ * camelCase do backend — o filtro de projeto e de status terminal é do SERVIDOR,
+ * pelo `funcionalidades.project_slug` × `task_runtime_facts.terminal_status`),
+ * mesclado com o resumo `tarefas_vinculadas` do payload da lista para que TODA
+ * tarefa já vinculada apareça pré-marcada — inclusive as em status terminal
+ * (que a rota não devolve). `jaVinculada` marca o vínculo existente para o
+ * marcador visual '(vinculada)'; `status` pode ser desconhecido no caso das
+ * tarefas vindas só do resumo de vínculos.
  */
-const STATUS_EXCLUIDOS_DA_LISTA = new Set([
-  ...TAREFA_STATUS_FINAIS, // completed, closed, deployed, cancelled, failed, finalizada, deployada, aborted
-])
-
 interface TarefaDisponivel {
   id: number
   titulo?: string | null
-  status: string
-  projetoSlug: string
+  status?: string | null
+  /** Vínculo já existente (seed de `tarefas_vinculadas`) — marcador visual. */
+  jaVinculada: boolean
+}
+
+/**
+ * task-p2-1311 (correção): FALLBACK client-side da lista de vínculo — usada
+ * apenas quando `GET .../:id/tarefas-disponiveis` falha (API antiga sem a rota
+ * ou erro de rede). Deriva a lista da prop `tasks` com a mesma regra do
+ * comportamento anterior à correção: tarefas não-terminais (exceto `failed`,
+ * que continua disponível) do projeto da funcionalidade — ou do projeto em
+ * exibição no mapa, quando há filtro `managedProjectId`. O resultado entra no
+ * merge normal de `montarListaVinculo` (dedupe + pré-marcação das já
+ * vinculadas preservadas — R3).
+ */
+function montarListaVinculoFallback(
+  tasks: ReadonlyArray<Task>,
+  projects: ReadonlyArray<FuncionalidadesProjeto>,
+  funcionalidade: Funcionalidade,
+  managedProjectId: number | "" | undefined,
+): Array<Record<string, unknown>> {
+  return tasks
+    .filter(task => !STATUS_TERMINAIS_DA_LISTA.has(task.status))
+    .filter(task => {
+      if (managedProjectId !== undefined && managedProjectId !== "") {
+        return String(task.projetoId) === String(managedProjectId)
+      }
+      const projeto = projects.find(candidate => candidate.slug === funcionalidade.projectSlug)
+      return projeto !== undefined && String(task.projetoId) === String(projeto.id)
+    })
+    .map(task => ({
+      id: task.id,
+      titulo: task.titulo ?? null,
+      status: task.status,
+      funcionalidadeId: task.funcionalidadeId ?? null,
+    }))
+}
+
+/**
+ * task-p2-1311 (correção): busca as tarefas disponíveis para vínculo de uma
+ * funcionalidade via `GET /gerenteagentes/funcionalidades/:id/tarefas-
+ * disponiveis` — fonte ÚNICA da lista (o filtro por projeto é o
+ * `funcionalidades.project_slug` resolvido pelo backend; o filtro do mapa
+ * `managedProjectId` NÃO entra na query). Falha da rota devolve `null` — o
+ * painel cai no fallback client-side a partir da prop `tasks` (defesa para
+ * APIs antigas sem a rota) sem derrubar o painel.
+ */
+async function buscarTarefasDisponiveis(
+  request: FuncionalidadesRequest,
+  funcionalidadeId: number,
+): Promise<Array<Record<string, unknown>> | null> {
+  try {
+    const corpo = await request<Array<Record<string, unknown>> | { items?: Array<Record<string, unknown>> }>(
+      "GET",
+      `/gerenteagentes/funcionalidades/${funcionalidadeId}/tarefas-disponiveis`,
+    )
+    const lista = Array.isArray(corpo) ? corpo : corpo?.items ?? []
+    return lista.map(item => ({
+      ...item,
+      id: Number(item.id),
+      titulo: (item.titulo as string | null | undefined) ?? null,
+      status: (item.status as string | null | undefined) ?? null,
+      funcionalidadeId: item.funcionalidadeId == null ? null : Number(item.funcionalidadeId),
+    }))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * task-p2-1311 (correção): mescla a resposta da rota com o resumo de vínculos
+ * para montar a lista exibida. Regras: (1) itens da rota mantêm a ordem do
+ * backend; (2) toda tarefa de `tarefas_vinculadas` entra na lista — quando a
+ * rota não a devolve (vínculo em status terminal), entra do resumo com
+ * `status: null` e `jaVinculada: true`; (3) dedupe por id. `jaVinculada` também
+ * marca itens da rota cujo `funcionalidadeId` aponta para esta funcionalidade
+ * (defesa para payloads que ainda trazem a tarefa no vínculo).
+ */
+function montarListaVinculo(
+  disponiveis: ReadonlyArray<Record<string, unknown>> | null,
+  vinculadas: ReadonlyArray<FuncionalidadeTarefaVinculada>,
+  funcionalidadeId: number,
+  /**
+   * task-p2-1311 (correção): fallback client-side usado quando a rota devolve
+   * `null` (falha) — a lista derivada da prop `tasks` é montada aqui e entra no
+   * merge normal (dedupe + pré-marcação das vinculadas preservadas).
+   */
+  fallback?: () => ReadonlyArray<Record<string, unknown>>,
+): TarefaDisponivel[] {
+  const lista: TarefaDisponivel[] = []
+  const vistos = new Set<number>()
+  for (const item of disponiveis ?? fallback?.() ?? []) {
+    const id = Number(item.id)
+    if (!Number.isSafeInteger(id) || vistos.has(id)) continue
+    vistos.add(id)
+    const jaVinculada = Number(item.funcionalidadeId) === funcionalidadeId
+    lista.push({ id, titulo: (item.titulo as string | null | undefined) ?? null, status: (item.status as string | null | undefined) ?? null, jaVinculada })
+  }
+  for (const tarefa of vinculadas) {
+    const id = Number(tarefa.id)
+    if (!Number.isSafeInteger(id) || vistos.has(id)) continue
+    vistos.add(id)
+    lista.push({ id, titulo: tarefa.titulo ?? null, status: null, jaVinculada: true })
+  }
+  return lista
 }
 
 /**
@@ -392,6 +517,22 @@ export default function FuncionalidadesPanel({
    * relacionadas marcadas.
    */
   const [vinculoSelecao, setVinculoSelecao] = useState<Record<number, Set<number>>>({})
+  /**
+   * task-p2-1311 (correção): lista de tarefas por funcionalidade vinda de
+   * `GET /gerenteagentes/funcionalidades/:id/tarefas-disponiveis` (fonte
+   * ÚNICA da lista de vínculo). `null` = ainda não carregada; o painel só
+   * renderiza a lista quando o carregamento terminou (sucesso ou fallback),
+   * evitando piscar a lista derivada da prop `tasks` antes da resposta.
+   */
+  const [tarefasDisponiveisPorFuncionalidade, setTarefasDisponiveisPorFuncionalidade] = useState<Record<number, TarefaDisponivel[] | null> | null>(null)
+  /**
+   * Espelho síncrono do mapa acima — o closure de `carregar` lê o cache sem
+   * depender do estado assíncrono (dedupe de buscas por funcionalidade).
+   */
+  const tarefasDisponiveisRef = useRef(tarefasDisponiveisPorFuncionalidade)
+  useEffect(() => {
+    tarefasDisponiveisRef.current = tarefasDisponiveisPorFuncionalidade
+  }, [tarefasDisponiveisPorFuncionalidade])
 
   // --- exclusão de funcionalidade e desvínculo de tarefa (task-p2-1229) ---
   /**
@@ -489,6 +630,31 @@ export default function FuncionalidadesPanel({
         for (const item of lista) {
           proximo[item.id] = new Set((item.tarefas_vinculadas ?? []).map(tarefa => tarefa.id))
         }
+        return proximo
+      })
+      // task-p2-1311 (correção): a lista de vínculo vem da rota
+      // `GET .../:id/tarefas-disponiveis` (fonte única) — busca paralela com
+      // dedupe por funcionalidade; o filtro de projeto/terminal é do backend
+      // (funcionalidades.project_slug × task_runtime_facts.terminal_status) e
+      // NÃO usa o filtro do mapa (`managedProjectId`) nem a prop `tasks`.
+      // Cada funcionalidade é resolvida em paralelo: rota com sucesso → lista da
+      // rota (mesclada com `tarefas_vinculadas`); rota falhando → fallback
+      // client-side derivado da prop `tasks` (comportamento anterior preservado).
+      const pendentes = lista.filter(item => !(item.id in (tarefasDisponiveisRef.current ?? {})))
+      const resultados = await Promise.all(
+        pendentes.map(async item => ([
+          item.id,
+          montarListaVinculo(
+            await buscarTarefasDisponiveis(request, item.id),
+            item.tarefas_vinculadas ?? [],
+            item.id,
+            () => montarListaVinculoFallback(tasks, projects, item, managedProjectId),
+          ),
+        ] as const)),
+      )
+      setTarefasDisponiveisPorFuncionalidade(prev => {
+        const proximo = { ...(prev ?? {}) }
+        for (const [id, listaTarefas] of resultados) proximo[id] = listaTarefas
         return proximo
       })
     } catch (e) {
@@ -1078,19 +1244,14 @@ export default function FuncionalidadesPanel({
           <Stack spacing={1}>
             {itensRenderizados.map(funcionalidade => {
               const progresso = calcularProgressoBloco(tasks, funcionalidade.id)
-              // task-p2-1311: tarefas disponíveis = do MESMO projeto da
-              // funcionalidade (projectSlug → projetos_captados.slug) que ainda
-              // não estejam concluídas/deployadas/canceladas (nem terminais).
-              const tarefasDisponiveis = tasks
-                .filter(task => !STATUS_EXCLUIDOS_DA_LISTA.has(task.status))
-                .filter(task => {
-                  if (managedProjectId !== undefined && managedProjectId !== "") {
-                    return String(task.projetoId) === String(managedProjectId)
-                  }
-                  const projeto = projects.find(candidate => candidate.slug === funcionalidade.projectSlug)
-                  return projeto !== undefined && String(task.projetoId) === String(projeto.id)
-                })
-                .map(task => ({ id: task.id, titulo: task.titulo ?? null, status: task.status, projetoSlug: funcionalidade.projectSlug }))
+              // task-p2-1311 (correção): a lista de vínculo vem da rota
+              // `GET /gerenteagentes/funcionalidades/:id/tarefas-disponiveis`
+              // (fonte única — filtro de projeto/terminal é do servidor) mesclada
+              // com o resumo `tarefas_vinculadas` (toda tarefa já vinculada
+              // aparece pré-marcada, inclusive em status terminal). Enquanto a
+              // busca não termina, nada é renderizado (sem piscar a lista
+              // derivada da prop `tasks`).
+              const tarefasDisponiveis = tarefasDisponiveisPorFuncionalidade?.[funcionalidade.id] ?? null
               const vincularEmVoo = emVoo === `salvar-vinculos:${funcionalidade.id}`
               const autorizadoEmFormatado = formatarDataHora(funcionalidade.autorizadoEm)
               // GF17: ambiente de testes só faz sentido em funcionalidade em_andamento.
@@ -1212,7 +1373,7 @@ export default function FuncionalidadesPanel({
                       <Typography variant="caption" color="text.secondary">Deploy</Typography>
                     </Stack>
 
-                    {tarefasDisponiveis.length > 0 ? (
+                    {tarefasDisponiveis !== null && tarefasDisponiveis.length > 0 ? (
                       <Stack sx={{ width: "100%" }} spacing={0.5}>
                         <Typography variant="caption" color="text.secondary">
                           Tarefas do projeto — marque para vincular à funcionalidade:
@@ -1229,12 +1390,14 @@ export default function FuncionalidadesPanel({
                         >
                           {tarefasDisponiveis.map(task => {
                             // task-p2-1311: a seleção SEMEADA vem de
-                            // `tarefas_vinculadas` do payload; uma tarefa que
-                            // continua com `funcionalidadeId` na prop `tasks`
-                            // também conta como marcada (defesa para payloads
-                            // que não trazem o resumo do bloco).
+                            // `tarefas_vinculadas` do payload (o merge da lista
+                            // já marca as vinculadas em status terminal);
+                            // `jaVinculada` (seed do merge ou `funcionalidadeId`
+                            // da própria rota) e a defesa via prop `tasks` mantêm
+                            // o vínculo visível mesmo sem o resumo do bloco.
                             const selecionados = vinculoSelecao[funcionalidade.id] ?? new Set<number>()
                             const marcado = selecionados.has(task.id)
+                              || task.jaVinculada
                               || tasks.some(tarefa => tarefa.id === task.id && tarefa.funcionalidadeId === funcionalidade.id)
                             return (
                               <FormControlLabel
@@ -1258,7 +1421,9 @@ export default function FuncionalidadesPanel({
                                 }
                                 label={
                                   <Typography variant="body2" noWrap title={task.titulo ?? `Tarefa ${task.id}`}>
-                                    #{task.id} {task.titulo ?? `Tarefa ${task.id}`} ({task.status})
+                                    #{task.id} {task.titulo ?? `Tarefa ${task.id}`}
+                                    {task.status ? ` (${task.status})` : ""}
+                                    {task.jaVinculada ? " (vinculada)" : ""}
                                   </Typography>
                                 }
                                 data-testid={`funcionalidade-vinculo-item-${task.id}`}
@@ -1277,7 +1442,7 @@ export default function FuncionalidadesPanel({
                           {vincularEmVoo ? "Salvando…" : "Salvar vínculos"}
                         </Button>
                       </Stack>
-                    ) : (
+                    ) : tarefasDisponiveis === null ? null : (
                       <Typography variant="caption" color="text.secondary">
                         Nenhuma tarefa disponível para vincular.
                       </Typography>

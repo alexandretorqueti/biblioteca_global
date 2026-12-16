@@ -6719,6 +6719,9 @@ export class GerenteAgentesService {
       .limit(1);
     if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
 
+    // task-p2-1311 (correção): o payload de cada item carrega `funcionalidadeId`
+    // (vínculo atual da tarefa) — o painel usa para marcar visualmente as já
+    // vinculadas; campo sempre presente no contrato (null quando não há vínculo).
     const linhas = (await db
       .select({
         id: tarefas.id,
@@ -6748,6 +6751,7 @@ export class GerenteAgentesService {
       .orderBy(desc(tarefas.createdAt))) as Array<Record<string, unknown>>;
     return linhas.map((linha) => ({
       ...linha,
+      funcionalidadeId: linha.funcionalidadeId == null ? null : Number(linha.funcionalidadeId),
       terminalStatus: linha.terminalStatus ?? null,
     }));
   }
