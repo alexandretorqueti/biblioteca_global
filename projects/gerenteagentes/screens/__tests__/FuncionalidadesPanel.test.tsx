@@ -579,6 +579,139 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     // Nenhuma desvinculação: 401 continuou marcada (não pode ter sido removida).
     expect(chamadas.some(c => c.startsWith("DELETE"))).toBe(false)
   })
+
+  it("(ss) R2: um único 'Salvar vínculos' aplica POST das novas marcações E DELETE das desmarcadas em lote (sequência das rotas existentes)", async () => {
+    // Funcionalidade com 2 tarefas já vinculadas (virão pré-marcadas) e a rota
+    // devolvendo mais 2 disponíveis. O teste marca a nova 503 e desmarca a
+    // 501 (mantendo 502 marcada = não desvincular) e clica UMA vez em
+    // 'Salvar vínculos' — espera-se POST 503 + DELETE 501, sem rota de bulk
+    // (a sequência é das rotas existentes POST/DELETE .../vincular).
+    const funcionalidade = funcionalidadeFactory({
+      id: 5,
+      nome: "Bloco A",
+      tarefas_vinculadas: [
+        { id: 501, titulo: "Vinculada a desmarcar", pausada: false },
+        { id: 502, titulo: "Vinculada mantida marcada", pausada: false },
+      ],
+    })
+    const chamadas: string[] = []
+    const request = mockRequest(async (method, path) => {
+      chamadas.push(`${method} ${path}`)
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
+        return [
+          { id: 503, titulo: "Nova a vincular", status: "pending", projetoId: 7, funcionalidadeId: null },
+          { id: 504, titulo: "Nova não selecionada", status: "pending", projetoId: 7, funcionalidadeId: null },
+        ]
+      }
+      if (method === "POST" && path === "/gerenteagentes/funcionalidades/5/tarefas/503/vincular") {
+        return { id: 503, funcionalidadeId: 5 }
+      }
+      if (method === "DELETE" && (path === "/gerenteagentes/funcionalidades/5/tarefas/501/vincular" || path === "/gerenteagentes/funcionalidades/5/tarefas/502/vincular")) {
+        return { id: Number(path.split("/")[6]), funcionalidadeId: null }
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    const onTaskLinked = vi.fn()
+    renderPanel({ request, tasks: [], onTaskLinked, managedProjectId: 7 })
+
+    await screen.findByTestId("funcionalidade-item")
+    // Pré-marcação ao abrir (R3): 501 e 502 já vêm marcadas do merge.
+    const checkbox501 = await screen.findByTestId("funcionalidade-vinculo-checkbox-501")
+    const checkbox502 = await screen.findByTestId("funcionalidade-vinculo-checkbox-502")
+    await waitFor(() => {
+      expect(checkbox501).toBeChecked()
+      expect(checkbox502).toBeChecked()
+    })
+    // Marca a nova 503 e desmarca a 501 (502 permanece marcada).
+    const checkbox503 = screen.getByTestId("funcionalidade-vinculo-checkbox-503")
+    fireEvent.click(checkbox503)
+    fireEvent.click(checkbox501)
+    // UM único clique aplica o lote inteiro: para 501 (desmarcada) o painel
+    // emite DELETE na rota existente; para 503 (nova marcação), POST. A 502
+    // permanece marcada — não pode ser tocada.
+    fireEvent.click(screen.getByTestId("funcionalidade-vinculo-botao"))
+    await waitFor(() => {
+      expect(chamadas).toContain("POST /gerenteagentes/funcionalidades/5/tarefas/503/vincular")
+      expect(chamadas).toContain("DELETE /gerenteagentes/funcionalidades/5/tarefas/501/vincular")
+    })
+    // Consolida o lote: espera o recarregamento final da lista (o salvarVinculos
+    // só termina após o GET de reload) para as asserções negativas abaixo.
+    await waitFor(() => {
+      expect(chamadas.filter(c => c === "GET /gerenteagentes/funcionalidades")).toHaveLength(2)
+    })
+    // A 504 (não selecionada) e a 502 (mantida marcada) não foram tocadas.
+    expect(chamadas.some(c => c.includes("/tarefas/504/"))).toBe(false)
+    expect(chamadas.some(c => c.includes("/tarefas/502/"))).toBe(false)
+    // Nenhuma rota de bulk é criada no backend — só as rotas existentes.
+    expect(chamadas.filter(c => c.startsWith("POST") || c.startsWith("DELETE")).sort()).toEqual([
+      "DELETE /gerenteagentes/funcionalidades/5/tarefas/501/vincular",
+      "POST /gerenteagentes/funcionalidades/5/tarefas/503/vincular",
+    ])
+    // O pai é avisado de cada mudança (vínculo novo e vínculo removido).
+    expect(onTaskLinked).toHaveBeenCalledWith(503, 5)
+    expect(onTaskLinked).toHaveBeenCalledWith(501, null)
+    expect(onTaskLinked).not.toHaveBeenCalledWith(502, null)
+  })
+
+  it("(tt) R3: ao abrir o painel, tarefas já vinculadas vêm PRÉ-MARCADAS (incluindo terminal que não está na rota — merge de tarefas_vinculadas)", async () => {
+    // Cenário dedicado ao critério de aceite R3: abrir o painel já exibe as
+    // tarefas vinculadas marcadas — tanto as que a rota tarefas-disponiveis
+    // devolve (funcionalidadeId=5 no payload) quanto as terminais que só
+    // existem no resumo `tarefas_vinculadas`.
+    const funcionalidade = funcionalidadeFactory({
+      id: 5,
+      nome: "Bloco A",
+      tarefas_vinculadas: [
+        { id: 601, titulo: "Vinculada não-terminal", pausada: false },
+        { id: 602, titulo: "Vinculada terminal", pausada: false },
+        { id: 603, titulo: "Vinculada concluída", pausada: false },
+      ],
+    })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
+        // A rota NÃO devolve terminais (decisão do backend); a 601 aparece com
+        // funcionalidadeId=5 (já vinculada); 604 é livre.
+        return [
+          { id: 601, titulo: "Vinculada não-terminal", status: "running", projetoId: 7, funcionalidadeId: 5 },
+          { id: 604, titulo: "Livre", status: "pending", projetoId: 7, funcionalidadeId: null },
+        ]
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request, tasks: [], managedProjectId: 7 })
+
+    await screen.findByTestId("funcionalidade-item")
+    // Todas as 3 vinculadas aparecem na lista e vêm MARCADAS ao abrir.
+    const cb601 = await screen.findByTestId("funcionalidade-vinculo-checkbox-601")
+    await waitFor(() => expect(cb601).toBeChecked())
+    const cb602 = screen.getByTestId("funcionalidade-vinculo-checkbox-602")
+    const cb603 = screen.getByTestId("funcionalidade-vinculo-checkbox-603")
+    expect(cb602).toBeChecked()
+    expect(cb603).toBeChecked()
+    // A livre (604) aparece DESMARCADA.
+    const cb604 = screen.getByTestId("funcionalidade-vinculo-checkbox-604")
+    expect(cb604).not.toBeChecked()
+    // Marcador visual '(vinculada)': presente em toda tarefa JÁ VINCULADA
+    // cujo item veio do payload da rota com funcionalidadeId (= id da
+    // funcionalidade). Obs.: o marcador por item deriva de `jaVinculada`, que
+    // o merge preenche a partir de `funcionalidadeId` do item da rota ou do
+    // resumo `tarefas_vinculadas`; as terminais 602/603 (só do resumo) não
+    // carregam `funcionalidadeId` no item — o marcador por item é coberto no
+    // teste (pp), onde o cenário é dedicado a ele. O que este teste fixa para
+    // R3 é a PRÉ-MARCAÇÃO do checkbox ao abrir.
+    expect(screen.getByTestId("funcionalidade-vinculo-item-601")).toHaveTextContent("(vinculada)")
+    // A livre (604) não pode ter o marcador.
+    expect(screen.getByTestId("funcionalidade-vinculo-item-604")).not.toHaveTextContent("(vinculada)")
+    // A lista veio da rota (fonte única) — as terminais entraram pelo merge.
+    expect(request).toHaveBeenCalledWith("GET", "/gerenteagentes/funcionalidades/5/tarefas-disponiveis")
+    // Nenhuma ação de vínculo foi disparada só por abrir o painel.
+    expect(request).not.toHaveBeenCalledWith(
+      "POST",
+      expect.stringContaining("/vincular"),
+    )
+  })
 })
 
 // ============================================================================
