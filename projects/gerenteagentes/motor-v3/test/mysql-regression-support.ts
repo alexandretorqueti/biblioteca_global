@@ -59,6 +59,68 @@ function randomSuffixChar(): string {
   return SCRATCH_SUFFIX_CHARS[Math.floor(Math.random() * SCRATCH_SUFFIX_CHARS.length)]!
 }
 
+/**
+ * Orçamento padrão de espera por slot livre quando os 36 nomes estão ocupados
+ * por runs VIVOS (contenção entre gates paralelos — incidente 2026-12-16,
+ * bloqueio 5325: post_dev 2877 e pre_deploy 2878 sobrepostos, 48 forks, demanda
+ * > 36). Esperiência do incidente: slots de arquivos-teste vivem segundos;
+ * 20s de espera absorve 2–3 runs concorrentes sem estourar o hook.
+ */
+export const SCRATCH_WAIT_DEFAULT_MS = 20_000
+export const SCRATCH_WAIT_MAX_MS = 120_000
+export const SCRATCH_WAIT_INTERVAL_MS = 500
+
+/**
+ * Plano de espera por slot (puro e testável): override explícito vence env
+ * `MOTOR_SCRATCH_WAIT_MS`, que vence o default; clamp a [0, 120s]. 0 desliga a
+ * espera (falha rápido — usado em testes do diagnóstico de esgotamento).
+ */
+export function resolveScratchWaitPlan(overrideMs?: number): { budgetMs: number; intervalMs: number } {
+  const raw = overrideMs !== undefined
+    ? overrideMs
+    : (Number(process.env.MOTOR_SCRATCH_WAIT_MS ?? '') || SCRATCH_WAIT_DEFAULT_MS)
+  const budgetMs = Math.max(0, Math.min(Number.isFinite(raw) ? raw : SCRATCH_WAIT_DEFAULT_MS, SCRATCH_WAIT_MAX_MS))
+  return { budgetMs, intervalMs: SCRATCH_WAIT_INTERVAL_MS }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Erro interno do loop de espera: carrega métricas para o diagnóstico final. */
+export class ScratchWaitExhaustedError extends Error {
+  constructor(readonly waitedMs: number, readonly budgetMs: number, readonly rounds: number) {
+    super(`aguardou ${waitedMs}ms (orçamento ${budgetMs}ms) por slot livre após ${rounds} rodada(s) de espera`)
+    this.name = 'ScratchWaitExhaustedError'
+  }
+}
+
+/**
+ * Loop nivelado de aquisição: chama `attempt` (null = sem slot) imediatamente,
+ * depois re-tenta a cada `intervalMs` até `budgetMs`. Determinístico por
+ * injeção de `sleep`/`now` — é a regression do bloqueio 5325: sem espera, dois
+ * gates paralelos matavam o beforeAll de todo arquivo mysql da suíte.
+ */
+export async function acquireScratchWithWait<T>(
+  attempt: () => Promise<T | null>,
+  plan: { budgetMs: number; intervalMs: number },
+  deps?: { sleep?: (ms: number) => Promise<void>; now?: () => number },
+): Promise<T> {
+  const nap = deps?.sleep ?? sleep
+  const now = deps?.now ?? Date.now
+  const startedAt = now()
+  let rounds = 0
+  const first = await attempt()
+  if (first !== null) return first
+  while (now() - startedAt < plan.budgetMs) {
+    await nap(Math.min(plan.intervalMs, Math.max(1, plan.budgetMs - (now() - startedAt))))
+    rounds += 1
+    const next = await attempt()
+    if (next !== null) return next
+  }
+  throw new ScratchWaitExhaustedError(now() - startedAt, plan.budgetMs, rounds)
+}
+
 /** Os 36 nomes possíveis do padrão `motor_v3_scratch<1 char>`, em ordem embaralhada. */
 export function scratchCandidates(): string[] {
   const names = SCRATCH_SUFFIX_CHARS.split('').map((ch) => `${SCRATCH_PREFIX}${ch}`)
@@ -119,11 +181,16 @@ export async function scratchAgesSeconds(admin: Connection): Promise<Map<string,
  *  2. se todos existem, GC self-healing: reclaima (DROP + CREATE) apenas
  *     databases ABANDONADAS por idade de tabela (≥ staleSeconds) — nunca
  *     toca em scratch viva de run concorrente;
- *  3. se ainda assim nada livre, falha com diagnóstico por nome/idade.
+ *  3. se nada livre e nada abandonado, ESPERA nivelada por slot: runs
+ *     concorrentes liberam nomes em segundos (vida de arquivo-teste); cada
+ *     rodada re-faz varredura+GC após um intervalo pequeno (orçamento
+ *     `MOTOR_SCRATCH_WAIT_MS`, default 20s — bloqueio 5325: dois gates
+ *     paralelos saturaram o pool de 36 e o suíte morreu em beforeAll);
+ *  4. só então falha com diagnóstico por nome/idade.
  */
 export async function createScratchDatabase(
   env: MotorMySqlEnv,
-  opts?: { staleSeconds?: number },
+  opts?: { staleSeconds?: number; waitMs?: number },
 ): Promise<{ database: string; admin: Connection }> {
   let admin: Connection
   try {
@@ -152,28 +219,41 @@ export async function createScratchDatabase(
       )
     }
   }
-  // 1) varredura dos 36 nomes livres, em ordem embaralhada
-  for (const database of scratchCandidates()) {
-    if (await tryCreate(database)) return { database, admin }
+  // 1)+2)+2b) uma rodada completa de aquisição: varredura embaralhada, GC
+  // self-healing de abandonadas e safety-net de sufixo extra. null = sem slot.
+  const attemptAcquire = async (): Promise<string | null> => {
+    for (const database of scratchCandidates()) {
+      if (await tryCreate(database)) return database
+    }
+    const ages = await scratchAgesSeconds(admin)
+    const reclaimPlan = planScratchReclaim(ages, staleSeconds)
+    for (const database of reclaimPlan) {
+      await admin.query(`DROP DATABASE IF EXISTS \`${database}\``).catch(() => undefined)
+      if (await tryCreate(database)) return database
+    }
+    for (let extra = 0; extra < 3; extra += 1) {
+      const database = `${SCRATCH_PREFIX}${randomSuffixChar()}`
+      if (await tryCreate(database)) return database
+    }
+    return null
   }
-  // 2) pool cheio: GC self-healing — reclaima scratches abandonadas (mais antigas primeiro)
-  const ages = await scratchAgesSeconds(admin)
-  const reclaimPlan = planScratchReclaim(ages, staleSeconds)
-  for (const database of reclaimPlan) {
-    await admin.query(`DROP DATABASE IF EXISTS \`${database}\``).catch(() => undefined)
-    if (await tryCreate(database)) return { database, admin }
+
+  let acquired: string | null
+  try {
+    acquired = await acquireScratchWithWait(attemptAcquire, resolveScratchWaitPlan(opts?.waitMs))
+  } catch (err) {
+    if (!(err instanceof ScratchWaitExhaustedError)) throw err
+    // 4) esgotado o orçamento: diagnóstico honesto por nome/idade.
+    const ages = await scratchAgesSeconds(admin).catch(() => new Map<string, number | null>())
+    const diag = [...ages.entries()].map(([db, age]) => `${db}=${age === null ? 'sem-tabelas' : `${age}s`}`).join(', ')
+    await admin.end().catch(() => undefined)
+    throw new Error(
+      `Não foi possível criar uma database scratch: os 36 nomes do padrão estão ocupados por runs vivos e nenhuma database ` +
+      `parece abandonada (idade das tabelas < ${staleSeconds}s); ${err.message}. ` +
+      `Estado: ${diag || 'nenhuma database visível'}`,
+    )
   }
-  // 2b) safety-net legado: um sufixo aleatório extra (nome fora do scan, ex.: criado entre a consulta e o CREATE)
-  for (let extra = 0; extra < 3; extra += 1) {
-    const database = `${SCRATCH_PREFIX}${randomSuffixChar()}`
-    if (await tryCreate(database)) return { database, admin }
-  }
-  const diag = [...ages.entries()].map(([db, age]) => `${db}=${age === null ? 'sem-tabelas' : `${age}s`}`).join(', ')
-  await admin.end().catch(() => undefined)
-  throw new Error(
-    `Não foi possível criar uma database scratch: os 36 nomes do padrão estão ocupados e nenhuma database ` +
-    `parece abandonada (idade das tabelas < ${staleSeconds}s). Estado: ${diag || 'nenhuma database visível'}`,
-  )
+  return { database: acquired, admin }
 }
 
 export async function dropScratchDatabase(admin: Connection, database: string): Promise<void> {
