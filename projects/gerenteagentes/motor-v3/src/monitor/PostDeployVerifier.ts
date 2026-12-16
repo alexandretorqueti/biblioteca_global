@@ -12,6 +12,23 @@ import { providerHasCapacity } from '../execution/ProviderCapacity.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 
+/**
+ * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
+ * subtarefa 2). A auditoria pós-deploy sai da fila principal motor.commands:
+ * gatilho DEPLOY_BATCH_SUCCEEDED, retries e retomada level-triggered fluem
+ * por motor.postdeploy com transporte/consumer/outbox próprios (padrão da
+ * fila motor.monitor), enquanto TASK_CREATED/TASK_RESUME_REQUESTED das
+ * tarefas corretivas permanecem em motor.commands (caminho do pipeline).
+ */
+export const POSTDEPLOY_QUEUE_ENV = 'MOTOR_POSTDEPLOY_QUEUE'
+export const POSTDEPLOY_QUEUE_DEFAULT = 'motor.postdeploy'
+
+/** Resolve o nome da fila pós-deploy (env → default canônico). */
+export function resolvePostDeployQueueName(env: NodeJS.ProcessEnv = process.env): string {
+  const value = env[POSTDEPLOY_QUEUE_ENV]
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : POSTDEPLOY_QUEUE_DEFAULT
+}
+
 /** Remove linhas de comentário SQL (`--...`) de um trecho de migration. */
 function stripSqlComments(chunk: string): string {
   return chunk
@@ -260,6 +277,16 @@ interface CorrectionCount extends RowDataPacket {
  * - Flag independente: motor.postdeploy_verification.active
  */
 export class PostDeployVerifier {
+  /**
+   * Nome da fila DEDICADA do pós-deploy (motor.postdeploy). Todo DEPLOY_BATCH_SUCCEEDED
+   * (gatilho e retry) e a retomada level-triggered são publicados AQUI, fora da
+   * fila principal motor.commands — a auditoria read-only não compartilha o
+   * consumidor/prefetch com os comandos críticos do pipeline (tarefa
+   * monitor-posdeploy-leitura, subtarefa 2). Injetável para testes; default
+   * resolvePostDeployQueueName() (env MOTOR_POSTDEPLOY_QUEUE → 'motor.postdeploy').
+   */
+  readonly queueName: string
+
   constructor(
     private readonly pool: Pool,
     private readonly worker: Pick<WorkerLauncher, 'executeTask'>,
@@ -289,7 +316,25 @@ export class PostDeployVerifier {
      * task-p2-971/7c37abef).
      */
     private readonly consoleApi?: unknown,
-  ) {}
+    /**
+     * Nome da fila DEDICADA do pós-deploy (subtarefa 2 da tarefa
+     * monitor-posdeploy-leitura). Opcional: default resolvePostDeployQueueName()
+     * (env MOTOR_POSTDEPLOY_QUEUE → 'motor.postdeploy').
+     */
+    postDeployQueueName?: string,
+  ) {
+    this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
+  }
+
+  /**
+   * Insere mensagem de retry/gatilho no outbox COM destino explícito na fila
+   * dedicada do pós-deploy. Sem isto a mensagem cairia no default
+   * 'motor.commands' e o consumidor principal a despacharia de volta ao
+   * verifier pelo caminho antigo (e a fila nova ficaria vazia).
+   */
+  private insertRetryOutbox(queryable: Pool | PoolConnection, message: QueueMessage): Promise<void> {
+    return insertOutboxMessage(queryable, message, this.queueName)
+  }
 
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== 'DEPLOY_BATCH_SUCCEEDED') return
@@ -558,7 +603,7 @@ export class PostDeployVerifier {
           causationId: message.messageId,
           payload: { batchId, retry: true },
         })
-        await insertOutboxMessage(this.pool, retryMessage)
+        await this.insertRetryOutbox(this.pool, retryMessage)
       } else {
         // Notifica humano
         await this.notifier.notify({
@@ -913,7 +958,7 @@ export class PostDeployVerifier {
           causationId: undefined,
           payload: { batchId, retry: true },
         })
-        await insertOutboxMessage(this.pool, retryMessage)
+        await this.insertRetryOutbox(this.pool, retryMessage)
       }
     } catch (error) {
       console.error('[PostDeployVerifier] Retomada de retries pendentes falhou:', error)
