@@ -2473,17 +2473,22 @@ export class GerenteAgentesService {
     const db = await this.dbDoMotor();
     const [tarefa] = await db.select().from(tarefas).where(eq(tarefas.id, tarefaId)).limit(1);
     if (!tarefa) throw new NotFoundException('Tarefa não encontrada');
-    // O evento é gravado antes da remoção e não tem FK, preservando a autoria.
-    if (this.realtimeBoundary) {
-      await this.realtimeBoundary.executar(db, tarefaId, async (tx, atual) => {
-        await this.registrarEvento(tx, atual, 'deleted', ator, 'usuario');
-      }, { type: 'task.deleted', force: true, payload: { actor: ator } });
-    } else {
-      await this.registrarEvento(db, tarefa, 'deleted', ator, 'usuario');
-    }
+    // task-p2-1298/2213 (B7): a exclusão é confirmada ANTES de qualquer
+    // emissão. O motor valida (tarefa/subtarefa em execução → 400) e remove
+    // os dados operacionais; só com resposta ok a API registra o fato
+    // 'deleted' (sem FK — o evento é gravado após a remoção e preserva a
+    // autoria) e emite `task.deleted` via outbox. Em rejeição do motor
+    // nenhum evento é publicado: o front mantém a tarefa.
     const motorId = tarefa.externalId || String(tarefa.id);
     const resp = await this.motorRequest('DELETE', `/api/motor/task/${encodeURIComponent(motorId)}`, undefined, this.motorHttpUrl);
     if (!resp.ok) throw new BadRequestException(`Motor rejeitou a exclusão (${resp.status}): ${resp.body.slice(0, 200)}`);
+    if (this.realtimeBoundary) {
+      await this.realtimeBoundary.executar(db, tarefaId, async (tx, atual) => {
+        await this.registrarEvento(tx, atual, 'deleted', ator, 'usuario');
+      }, { type: 'task.deleted', force: true, payload: { actor: ator }, tarefaSnapshot: tarefa });
+    } else {
+      await this.registrarEvento(db, tarefa, 'deleted', ator, 'usuario');
+    }
     return { id: tarefaId, deleted: true };
   }
 

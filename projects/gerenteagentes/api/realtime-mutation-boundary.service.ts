@@ -44,10 +44,16 @@ export class RealtimeMutationBoundaryService {
     db: any,
     taskId: number,
     mutate: (tx: any, tarefa: TaskRow) => Promise<void>,
-    options: { type?: string; payload?: Record<string, unknown>; force?: boolean; previousStatus?: string } = {},
+    options: { type?: string; payload?: Record<string, unknown>; force?: boolean; previousStatus?: string; tarefaSnapshot?: TaskRow } = {},
   ): Promise<RealtimeMutationResult> {
     const result = await db.transaction(async (tx: any) => {
-      const [tarefa] = await tx.select().from(tarefas).where(eq(tarefas.id, taskId)).limit(1);
+      const [linhaAtual] = await tx.select().from(tarefas).where(eq(tarefas.id, taskId)).limit(1);
+      // task-p2-1298/2213 (B7): na exclusão confirmada pelo motor a linha de
+      // `tarefas` já foi removida quando o fato é registrado — o chamador
+      // fornece o snapshot pré-carregado para a emissão pós-confirmação.
+      // Sem snapshot a exigência anterior permanece (falha se a linha não
+      // existe), preservando o comportamento dos demais caminhos.
+      const tarefa = linhaAtual ?? options.tarefaSnapshot;
       if (!tarefa) throw new Error(`Tarefa ${taskId} não encontrada para mutação realtime`);
       const before = await this.status(tx, tarefa);
       await mutate(tx, tarefa);

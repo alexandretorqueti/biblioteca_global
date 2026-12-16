@@ -2005,10 +2005,10 @@ async function start() {
           [task.id],
         )
         await pool.query('DELETE FROM tarefas WHERE id = ?', [task.id])
-        await realtime.publishDeletedTask({
-          taskId: Number(task.id), projectId: Number(task.projeto_id), sourceTaskId: String(task.external_id ?? task.id),
-          projectSlug: task.project_slug ? String(task.project_slug) : null, title: String(task.titulo ?? ''),
-        })
+        // task-p2-1298/2213 (B7): sem emissão realtime aqui. A fonte única do
+        // `task.deleted` é o outbox da API (gerenteagentes.service.excluirTarefa),
+        // publicado somente após esta confirmação — elimina a emissão dupla
+        // API+motor (eventIds distintos) e a publicação antes da confirmação.
         console.log(`[Motor v3] Task ${taskId} deleted`)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))

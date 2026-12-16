@@ -697,6 +697,18 @@ export class CrudService {
     if (!tabelaTarefas || !this.ehTarefasDoMotor(tabelaTarefas)) return
 
     if (resource === "tarefas") {
+      // task-p2-1298/2213 (B7): a remoção de tarefas do motor pelo CRUD
+      // genérico (:slug/tarefas/:id) NÃO confirma a exclusão no motor — a
+      // linha Some do banco sem as validações do DELETE /api/motor/task/:id
+      // (execução ativa/subtarefas em execução). Nenhum `task.deleted` pode
+      // ser publicado sem confirmação: o caminho canônico é
+      // GerenteAgentesService.excluirTarefa, que emite via outbox após o ok
+      // do motor. Aqui o evento é suprimido (a reconciliação abaixo segue
+      // para o motor convergir o estado derivado).
+      if (operacao === "deleted") {
+        await this.solicitarReconciliação(String(id))
+        return
+      }
       const managedProjectId = Number(linha.projetoId ?? linha.projeto_id)
       if (this.realtime && Number.isSafeInteger(managedProjectId) && managedProjectId > 0) {
         // `tarefas.status` não existe mais: o status canônico é derivado pelo

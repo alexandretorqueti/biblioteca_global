@@ -84,6 +84,30 @@ function montarService(slugDoProjeto: string, fake: ReturnType<typeof dbFake>) {
 }
 
 describe('CrudService — resource "tarefas" homônimo (negócio vs Motor)', () => {
+  it("task-p2-1298/2213 (B7): remover tarefa do MOTOR não emite task.deleted sem confirmação do motor", async () => {
+    const fake = dbFake({ tarefas: [{ id: 5, projetoId: 640, titulo: 'Task do motor' }] })
+    const publicar = vi.fn()
+    const service = montarService('gerenteagentes', fake)
+    ;(service as unknown as { realtime?: unknown }).realtime = { publicar }
+
+    await service.remover(projeto('gerenteagentes', 640), 'tarefas', 5)
+
+    // Nenhum evento realtime publicado (a fonte única do task.deleted é o
+    // outbox da API após a confirmação do DELETE /api/motor/task/:id).
+    expect(publicar).not.toHaveBeenCalled()
+  })
+
+  it("task-p2-1298/2213 (B7): remover tarefa de negócio homônima também não emite task.deleted", async () => {
+    const fake = dbFake({ tarefas: [{ id: 9, organizacao_id: 1, titulo: 'Tarefa GTG' }] })
+    const publicar = vi.fn()
+    const service = montarService('negocio-gtg', fake)
+    ;(service as unknown as { realtime?: unknown }).realtime = { publicar }
+
+    await service.remover(projeto('negocio-gtg', 8496), 'tarefas', 9)
+
+    expect(publicar).not.toHaveBeenCalled()
+  })
+
   it("criar tarefa de NEGÓCIO não exige projeto_id nem preenche external_id", async () => {
     const fake = dbFake({ tarefas: [{ id: 7, organizacao_id: 1, titulo: "Tarefa GTG" }] })
     const service = montarService("negocio-gtg", fake)
