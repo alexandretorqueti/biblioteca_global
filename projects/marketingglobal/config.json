@@ -260,6 +260,16 @@
           }
         },
         {
+          "id": "solicitacao",
+          "label": "Solicitação",
+          "path": "solicitacao",
+          "icon": "description",
+          "screen": {
+            "kind": "custom",
+            "componentId": "marketingglobal-solicitacao"
+          }
+        },
+        {
           "id": "series",
           "label": "Séries",
           "path": "series",

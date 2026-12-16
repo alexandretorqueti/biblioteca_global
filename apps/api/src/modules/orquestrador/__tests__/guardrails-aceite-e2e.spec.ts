@@ -83,7 +83,11 @@ import {
   RepositorioPipelineArteMemoria,
   type BriefArte,
 } from "../pipelines/arte.repositorio"
-import { PipelineCarrossel } from "../pipelines/carrossel"
+import {
+  PipelineCarrossel,
+  TELAS_MAXIMAS,
+  TELAS_MINIMAS,
+} from "../pipelines/carrossel"
 import { PipelineVideo } from "../pipelines/video"
 import {
   pngSolido,
@@ -642,6 +646,9 @@ function cenarioAceite(
     resolvedorArte,
     new ResolvedorFilasMemoria(fila),
     orcamento,
+    undefined, // workers (OrquestradorWorkerService) — não usado no cenário
+    undefined, // storage — não usado na estimativa
+    enfileirador, // F-UI-3: estimativa dry-run usa o MESMO enfileirador
   )
   const controller = new GeracaoController(service)
 
@@ -969,6 +976,240 @@ describe("GET /geracao/orcamento — situação da semana corrente (mesma fonte:
     const semOrcamento = Object.create(GeracaoService.prototype) as GeracaoService
     const controllerSem = new GeracaoController(semOrcamento)
     await expect(controllerSem.orcamento(PROJ)).rejects.toThrow(/OrcamentoSemanalService/)
+  })
+})
+
+// ============================================================================
+// F-UI-3 (subtarefa 1) — POST /geracao/estimativa (dry-run)
+// ============================================================================
+
+describe("POST /geracao/estimativa — dry-run: zero job na fila e zero mudança de status", () => {
+  it("sem criar job e sem alterar status do brief; custo = soma dos estimarCusto", async () => {
+    const c = cenarioAceite({
+      briefs: [briefBase({ id: 91 })],
+      historico: [{ fim: "2026-12-01 09:00:00", custo: 1_000 }],
+      orcamento: {
+        id: 1,
+        limite_centavos: 20_000,
+        gasto_atual_centavos: 1_000,
+        alertas: null,
+        confirmacao_admin: false,
+      },
+    })
+    await semear(c, { imagens: 1, custoImagem: 3_000 })
+
+    const antes = await c.arte.obterBrief(91)
+    expect(antes!.status).toBe("aprovado_geracao")
+
+    const r = await c.controller.estimativa(PROJ, { briefId: 91 })
+
+    // Invariante de dry-run: NENHUM job na fila, NENHUM status alterado.
+    expect(c.fila.listar()).toHaveLength(0)
+    const depois = await c.arte.obterBrief(91)
+    expect(depois!.status).toBe("aprovado_geracao")
+
+    // A estimativa bate com o custo do job que /solicitar criaria no mesmo cenário.
+    await c.controller.solicitar(PROJ, USUARIO, { briefId: 91 })
+    const jobSolicited = c.fila.listar().find((j) => j.tipo === "imagem")!
+    expect(jobSolicited.custoEstimadoCentavos).toBe(r.custoEstimadoCentavos)
+    expect(r.jobs).toHaveLength(1)
+    expect(r.jobs[0]).toMatchObject({
+      tipo: "imagem",
+      provider: expect.any(String),
+      modelo: "stub-img",
+      custoEstimadoCentavos: 3_000,
+    })
+
+    // Situação da semana: MESMA fonte do GET /orcamento, previsto = soma estimado.
+    expect(r.situacaoOrcamento).toMatchObject({
+      semanaIso: SEMANA,
+      limiteCentavos: 20_000,
+      gastoCentavos: 1_000,
+      previstoCentavos: 3_000,
+      estouroPrevisto: false,
+      esgotado: false,
+    })
+    // Sem bloqueio: corpo padronizado traz `bloqueio: null`.
+    expect(r.bloqueio).toBeNull()
+  })
+
+  it("carrossel: N telas = N jobs simulados, custo = N × estimarCusto", async () => {
+    const c = cenarioAceite({
+      briefs: [briefBase({ id: 92, formato: "carrossel" })],
+      historico: [{ fim: "2026-12-01 10:00:00", custo: 500 }],
+      orcamento: {
+        id: 1,
+        limite_centavos: 50_000,
+        gasto_atual_centavos: 500,
+        alertas: null,
+        confirmacao_admin: false,
+      },
+    })
+    await semear(c, { imagens: 1, custoImagem: 3_000 })
+
+    const r = await c.controller.estimativa(PROJ, { briefId: 92, totalTelas: 4 })
+    expect(c.fila.listar()).toHaveLength(0)
+    expect(r.jobs).toHaveLength(4)
+    expect(r.custoEstimadoCentavos).toBe(4 * 3_000)
+    for (const job of r.jobs) {
+      expect(job.tipo).toBe("imagem")
+      expect(job.custoEstimadoCentavos).toBe(3_000)
+    }
+  })
+
+  it("precedência: modeloOverrides.imagem do brief vence a 1ª ativa — MESMA resolução do enfileiramento", async () => {
+    const c = cenarioAceite({
+      briefs: [briefBase({ id: 96, modeloOverrides: { imagem: { modelo: "stub-img-b" } } })],
+      historico: [],
+    })
+    await semear(c, { imagens: 2, custoImagem: 3_000 })
+    const linhaB = (await c.provedores.listarAtivos()).find((l) => l.nome === "stub-img-b")!
+
+    const r = await c.controller.estimativa(PROJ, { briefId: 96 })
+    expect(c.fila.listar()).toHaveLength(0)
+    expect(r.jobs).toHaveLength(1)
+    expect(r.jobs[0]).toMatchObject({
+      provider: String(linhaB.id),
+      modelo: "stub-img-b",
+      custoEstimadoCentavos: 3_000,
+    })
+
+    // O job realmente enfileirado por /solicitar resolve a MESMA linha (zero drift).
+    await c.controller.solicitar(PROJ, USUARIO, { briefId: 96 })
+    const job = c.fila.listar().find((j) => j.tipo === "imagem")!
+    const detalhe = await c.jobs.obterDetalhe(job.id)
+    expect(detalhe).toMatchObject({ provider: String(linhaB.id), modelo: "stub-img-b" })
+    expect(job.custoEstimadoCentavos).toBe(r.custoEstimadoCentavos)
+  })
+
+  it("sem brief (fluxo nova solicitação): formato obrigatório, canalId/tema/objetivo simulam a linha", async () => {
+    const c = cenarioAceite({
+      briefs: [],
+      historico: [{ fim: "2026-12-01 11:00:00", custo: 0 }],
+      orcamento: {
+        id: 1,
+        limite_centavos: 20_000,
+        gasto_atual_centavos: 0,
+        alertas: null,
+        confirmacao_admin: false,
+      },
+    })
+    await semear(c, { imagens: 1, custoImagem: 3_000 })
+
+    // Sem formato → BadRequestException (validação estrita).
+    await expect(c.controller.estimativa(PROJ, {})).rejects.toThrow(BadRequestException)
+
+    const r = await c.controller.estimativa(PROJ, {
+      formato: "arte",
+      canalId: 1,
+      tema: "atendente virtual para condomínios",
+    })
+    expect(c.fila.listar()).toHaveLength(0)
+    expect(r.custoEstimadoCentavos).toBe(3_000)
+    expect(r.jobs[0]).toMatchObject({ tipo: "imagem", modelo: "stub-img" })
+  })
+})
+
+describe("POST /geracao/estimativa — UC-09: estouro reportado sem criar nada", () => {
+  it("gasto + previsto > limite: situacaoOrcamento.estouroPrevisto=true, zero fila", async () => {
+    // Mesma situação do cenário UC-09: gasto R$160, limite R$200, imagem R$90.
+    const c = cenarioUc09([93])
+    await semear(c, { imagens: 1, custoImagem: 9_000 })
+
+    const r = await c.controller.estimativa(PROJ, { briefId: 93 })
+
+    // Dry-run: o bloqueio NÃO é lançado — volta no corpo para a tela exibir o modal.
+    expect(r.situacaoOrcamento).toMatchObject({
+      semanaIso: SEMANA,
+      gastoCentavos: 16_000,
+      limiteCentavos: 20_000,
+      previstoCentavos: 9_000,
+      estouroPrevisto: true,
+      esgotado: false,
+      percentual: 80,
+    })
+    // Invariante: nada criado.
+    expect(c.fila.listar()).toHaveLength(0)
+    expect(c.chamadas.imagens).toHaveLength(0)
+    const brief = await c.arte.obterBrief(93)
+    expect(brief!.status).toBe("aprovado_geracao")
+
+    // Corpo padronizado: MESMA estrutura do ErroPreGeracaoGuardrail
+    // (`details.codigo`), para a tela abrir o modal antes da solicitação real.
+    expect(r.bloqueio).toMatchObject({
+      codigo: "orcamento_estouro",
+      details: {
+        codigo: "orcamento_estouro",
+        motivo: "orcamento_estouro",
+        briefId: 93,
+        rev: 1,
+        semanaIso: SEMANA,
+        gastoCentavos: 16_000,
+        limiteCentavos: 20_000,
+        previstoCentavos: 9_000,
+        percentual: 80,
+        absoluto: false,
+      },
+    })
+  })
+
+  it("esgotado (gasto ≥ 100%): situacaoOrcamento.esgotado=true, zero fila", async () => {
+    const c = cenarioAceite({
+      briefs: [briefBase({ id: 94 })],
+      historico: [{ fim: "2026-12-02 09:00:00", custo: 20_000 }],
+      orcamento: {
+        id: 1,
+        limite_centavos: 20_000,
+        gasto_atual_centavos: 20_000,
+        alertas: null,
+        confirmacao_admin: false,
+      },
+    })
+    await semear(c, { imagens: 1, custoImagem: 9_000 })
+
+    const r = await c.controller.estimativa(PROJ, { briefId: 94 })
+    expect(r.situacaoOrcamento.esgotado).toBe(true)
+    expect(r.situacaoOrcamento.estouroPrevisto).toBe(false)
+    expect(r.bloqueio).toMatchObject({
+      codigo: "orcamento_esgotado",
+      details: { codigo: "orcamento_esgotado", absoluto: true },
+    })
+    expect(c.fila.listar()).toHaveLength(0)
+  })
+})
+
+describe("POST /geracao/estimativa — validação de campos (mesmo padrão do POST /solicitar)", () => {
+  it("totalTelas fora da faixa 4–6 → BadRequestException", async () => {
+    const c = cenarioAceite({ briefs: [briefBase({ id: 95, formato: "carrossel" })] })
+    await semear(c, { imagens: 1 })
+
+    await expect(
+      c.controller.estimativa(PROJ, { briefId: 95, totalTelas: TELAS_MINIMAS - 1 }),
+    ).rejects.toThrow(BadRequestException)
+    await expect(
+      c.controller.estimativa(PROJ, { briefId: 95, totalTelas: TELAS_MAXIMAS + 1 }),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("formato inválido → BadRequestException", async () => {
+    const c = cenarioAceite({ briefs: [] })
+    await expect(
+      c.controller.estimativa(PROJ, { formato: "podcast" }),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("briefId inexistente → BadRequestException", async () => {
+    const c = cenarioAceite({ briefs: [] })
+    await expect(
+      c.controller.estimativa(PROJ, { briefId: 999 }),
+    ).rejects.toThrow(BadRequestException)
+  })
+
+  it("briefId não inteiro → BadRequestException", async () => {
+    const c = cenarioAceite({ briefs: [] })
+    await expect(
+      c.controller.estimativa(PROJ, { briefId: "abc" }),
+    ).rejects.toThrow(BadRequestException)
   })
 })
 

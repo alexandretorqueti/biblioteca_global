@@ -357,6 +357,23 @@ const configBase: GeradorSistemaConfig = {
           },
         },
         {
+          // F-UI-3 (tarefa mg-fui3-tela-solicitar-web-20261215, subtarefa 2):
+          // tela custom "Nova solicitação" — cria o brief via CRUD com status
+          // rascunho (status NUNCA sai do corpo; transições só pelo fluxo de
+          // aprovação, UC-10), mostra a estimativa de custo (POST
+          // /geracao/estimativa) + situação UC-09 (GET /geracao/orcamento)
+          // ANTES de qualquer enfileiramento e acompanha jobs/peças/custo via
+          // GET /geracao/status?briefId=. Campos obrigatórios espelham a
+          // declaração briefs_cadastro acima (required da spec). Registro via
+          // screens/registry.ts (componentId marketingglobal-solicitacao) —
+          // sem edição de core no apps/web.
+          id: "solicitacao",
+          label: "Solicitação",
+          path: "solicitacao",
+          icon: "description",
+          screen: { kind: "custom", componentId: "marketingglobal-solicitacao" },
+        },
+        {
           id: "series",
           label: "Séries",
           path: "series",
