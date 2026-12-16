@@ -19,6 +19,7 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
+import { externalIdMacroTarefa } from '../macro-plan';
 
 import { GerenteAgentesService } from '../gerenteagentes.service';
 import {
@@ -231,10 +232,15 @@ describe('GerenteAgentesService.aprovarGeracaoProjeto — approve (materializaç
     const inseridas = insertsNaTabela(tarefas);
     expect(inseridas).toHaveLength(2);
 
-    // Tarefa 1: executor biblioteca-global → projeto captado biblioteca-global (id 3).
+    // Tarefa 1: executor biblioteca-global → a tarefa NASCE no projeto de
+    // origem (id 7, gestao-tarefas), não no projeto executor (id 3) — o
+    // incidente NicaPetShop (2026-12-16) mostrou que rotear para o projeto do
+    // executor deixa o projeto de origem cego do próprio plano.
+    // origem_projeto_id preserva o vínculo plano↔origem (migration 0139).
     const t1 = inseridas[0]!;
     expect(t1.values).toMatchObject({
-      projetoId: 3,
+      projetoId: 7,
+      origemProjetoId: 7,
       externalId: 'macro-gestao-tarefas-1',
       titulo: 'Modelo de dados e CRUD base',
       tipo: 'desenvolvimento',
@@ -251,11 +257,12 @@ describe('GerenteAgentesService.aprovarGeracaoProjeto — approve (materializaç
     expect(descricao1).toContain('projects/gestao-tarefas/docs/ESPECIFICACAO.md');
     expect(descricao1).toContain('projects/gestao-tarefas/docs/ESPEC-CRUD.md');
 
-    // Tarefa 2: executor agente-projeto → projeto captado novo (id 7),
+    // Tarefa 2: executor agente-projeto → mesmo projeto de origem (id 7),
     // depende da anterior na cadeia topológica linear.
     const t2 = inseridas[1]!;
     expect(t2.values).toMatchObject({
       projetoId: 7,
+      origemProjetoId: 7,
       externalId: 'macro-gestao-tarefas-2',
       dependsOnTaskId: 101,
       autoStart: false,
@@ -283,7 +290,7 @@ describe('GerenteAgentesService.aprovarGeracaoProjeto — approve (materializaç
     expect(outbox[0]!.values.payloadJson).toMatchObject({
       taskId: 'macro-gestao-tarefas-1',
       taskDatabaseId: 101,
-      managedProjectId: 3,
+      managedProjectId: 7,
       paused: false,
     });
     expect(outbox[1]!.values.payloadJson).toMatchObject({ managedProjectId: 7 });
@@ -322,7 +329,7 @@ describe('GerenteAgentesService.aprovarGeracaoProjeto — approve (materializaç
       externalId: 'macro-gestao-tarefas-1',
       titulo: 'Modelo de dados e CRUD base',
       executor: 'biblioteca-global',
-      projetoId: 3,
+      projetoId: 7,
       criada: true,
     });
     expect(tasksJson.materializacao.tarefas[1]).toMatchObject({ id: 102, executor: 'agente-projeto', projetoId: 7 });
@@ -385,7 +392,7 @@ describe('GerenteAgentesService.aprovarGeracaoProjeto — approve (materializaç
   it('é idempotente: external_id existente é reutilizado e não duplica tarefa', async () => {
     const { service, insertsNaTabela, updatesNaTabela } = montarCenario({
       tarefasExistentes: [
-        { id: 900, externalId: 'macro-gestao-tarefas-1', projetoId: 3, titulo: 'Modelo de dados e CRUD base' },
+        { id: 900, externalId: 'macro-gestao-tarefas-1', projetoId: 7, titulo: 'Modelo de dados e CRUD base' },
       ],
     });
 
@@ -458,6 +465,71 @@ describe('GerenteAgentesService.aprovarGeracaoProjeto — approve (materializaç
     await expect(chamarAprovacao(service)).rejects.toBeInstanceOf(UnprocessableEntityException);
     expect(inserts).toHaveLength(0);
     expect(updates).toHaveLength(0);
+  });
+
+  it('cenário NicaPetShop: plano 100% executor=biblioteca-global para slug nicapetshop materializa as 10 macros no projeto de origem com origem_projeto_id', async () => {
+    // Reprodução do incidente 2026-12-16 (geracoes_projeto #12): o plano do
+    // NicaPetShop veio com executor='biblioteca-global' em TODAS as 12 tarefas
+    // e o roteador antigo alocava tudo no projeto biblioteca-global (id 1),
+    // deixando o projeto de origem (id 18, nicapetshop) sem nenhuma tarefa.
+    // Comportamento escolhido (documentado na subtarefa): o executor apenas
+    // declara QUEM executa; a tarefa materializa SEMPRE no projeto de origem,
+    // com o vínculo explícito em tarefas.origem_projeto_id (migration 0139).
+    const planoNicapetshop = {
+      ...planoFixture(),
+      requerAgenteDedicado: false, // plano do incidente: sem agente dedicado
+      requisitos: [{ id: 'REQ-F-001', texto: 'Cadastro de pets', origem: '§1', classificacao: 'crud' }],
+      tarefas: Array.from({ length: 10 }, (_, indice) => ({
+        seq: indice + 1,
+        titulo: `Macro ${indice + 1} do plano NicaPetShop`,
+        objetivo: `Entregar a macro ${indice + 1}`,
+        escopo: 'Entra: macro. Não entra: fora de fase.',
+        aceite: ['Critério de aceite da macro'],
+        requisitos: ['REQ-F-001'],
+        executor: 'biblioteca-global', // TODAS como no incidente
+        depende_de: indice === 0 ? [] : [indice],
+        auto_start: indice === 0,
+        risco: 'baixo',
+      })),
+      matrizCobertura: [{ req: 'REQ-F-001', cobertoPor: 'tarefa:1' }],
+      lacunasBiblioteca: [],
+    };
+    const { service, insertsNaTabela, updatesNaTabela } = montarCenario({ tasks: planoNicapetshop });
+
+    const resultado: any = await chamarAprovacao(service);
+
+    expect(resultado.status).toBe('approved');
+    expect(resultado.tarefasCriadas).toBe(10);
+
+    const inseridas = insertsNaTabela(tarefas);
+    expect(inseridas).toHaveLength(10);
+    // As 10 macros nascem no projeto de origem (id 7) — NENHUMA vai para o
+    // projeto executor (id 3, biblioteca-global) — e carregam a origem explícita.
+    for (let indice = 0; indice < 10; indice += 1) {
+      const values = inseridas[indice]!.values;
+      expect(values).toMatchObject({
+        projetoId: 7,
+        origemProjetoId: 7,
+        externalId: externalIdMacroTarefa('gestao-tarefas', indice + 1),
+      });
+      // O executor continua gravado no planCoverage (quem executa ≠ onde vive).
+      expect((values.planCoverage as Record<string, unknown>)?.executor).toBe('biblioteca-global');
+      if (indice > 0) {
+        expect(values.dependsOnTaskId).toBe(100 + indice); // cadeia linear 101→110
+      }
+    }
+    // Nenhum insert de tarefa referencia o projeto executor (id 3).
+    expect(inseridas.some((item) => item.values.projetoId === 3)).toBe(false);
+
+    // Outbox/realtime seguem o projeto de origem.
+    const outbox = insertsNaTabela(motorOutbox);
+    expect(outbox).toHaveLength(10);
+    expect(outbox.every((item) => (item.values.payloadJson as Record<string, unknown>)?.managedProjectId === 7)).toBe(true);
+
+    // Materialização persistida na geração reflete o projeto de origem.
+    const tasksJson: any = updatesNaTabela(geracoesProjeto)[0]!.set.tasks;
+    expect(tasksJson.materializacao.tarefas).toHaveLength(10);
+    expect(tasksJson.materializacao.tarefas.every((tarefa: any) => tarefa.projetoId === 7)).toBe(true);
   });
 });
 

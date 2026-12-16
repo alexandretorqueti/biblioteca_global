@@ -3847,10 +3847,16 @@ export class GerenteAgentesService {
     const slug = String(projetoCaptado.slug);
     const externalIds = ordenadas.map((_tarefa, indice) => externalIdMacroTarefa(slug, indice + 1));
 
-    // Roteamento por executor (§4): tarefas biblioteca-global pertencem ao
-    // projeto captado de mesmo slug; agente-projeto pertence ao projeto novo.
+    // Roteamento por executor (§4) — corrigido no incidente NicaPetShop
+    // (2026-12-16): o plano materializa SEMPRE no projeto de origem
+    // (projetoCaptadoId), independentemente do executor declarado. O lookup de
+    // 'biblioteca-global' permanece apenas como VALIDAÇÃO DE EXISTÊNCIA do
+    // executor (422 quando o plano cita um executor inexistente) — não
+    // redireciona mais tarefas para outro projeto: o projeto de origem fica
+    // cego quando seu plano vive em outro projeto (Mapa de agentes, limites de
+    // capacidade e chat da tarefa no projeto errado). A origem explícita fica
+    // gravada em tarefas.origem_projeto_id.
     const precisaBiblioteca = ordenadas.some((tarefa) => tarefa.executor === 'biblioteca-global');
-    let bibliotecaProjetoId: number | null = null;
     if (precisaBiblioteca) {
       const [biblioteca] = await db
         .select({ id: projetosCaptados.id, slug: projetosCaptados.slug, ativo: projetosCaptados.ativo })
@@ -3859,10 +3865,9 @@ export class GerenteAgentesService {
         .limit(1);
       if (!biblioteca) {
         throw new UnprocessableEntityException(
-          'Projeto executor "biblioteca-global" não encontrado em projetos_captados — impossível rotear as tarefas do plano',
+          'Projeto executor "biblioteca-global" não encontrado em projetos_captados — impossível materializar as tarefas do plano',
         );
       }
-      bibliotecaProjetoId = Number(biblioteca.id);
     }
 
     // Idempotência (§4): external_ids já existentes são reutilizados — uma
@@ -3892,8 +3897,10 @@ export class GerenteAgentesService {
       for (let indice = 0; indice < ordenadas.length; indice += 1) {
         const tarefaPlano = ordenadas[indice]!;
         const externalId = externalIds[indice]!;
-        const projetoIdAlvo =
-          tarefaPlano.executor === 'biblioteca-global' ? bibliotecaProjetoId! : projetoCaptadoId;
+        // Toda tarefa do plano pertence ao projeto de origem — o executor
+        // (inclusive 'biblioteca-global' no monorepo) apenas declara QUEM
+        // executa, nunca PARA ONDE a tarefa é alocada.
+        const projetoIdAlvo = projetoCaptadoId;
         const existente = porExternalId.get(externalId);
         if (existente) {
           reutilizadas += 1;
@@ -3919,6 +3926,9 @@ export class GerenteAgentesService {
         });
         const insertResult: any = await tx.insert(tarefas).values({
           projetoId: projetoIdAlvo,
+          // Projeto de origem explícito (migration 0139): preserva o vínculo
+          // plano↔origem mesmo quando o executor é de outro projeto.
+          origemProjetoId: projetoCaptadoId,
           titulo,
           descricao,
           tipo: 'desenvolvimento',
@@ -4867,6 +4877,11 @@ export class GerenteAgentesService {
           .values({
             externalId: motorId,
             projetoId: executor.id,
+            // Projeto de origem do setup (migration 0139): o setup permanece no
+            // executor (projeto biblioteca-global no monorepo), mas o vínculo
+            // com o projeto que o gerou fica gravado — re-aprovações idempotentes
+            // nunca repontam projeto de tarefa já alocada.
+            origemProjetoId: projetoCaptado.id,
             titulo: `Setup do projeto: ${projetoCaptado.nome}`,
             descricao,
           })

@@ -255,6 +255,52 @@ describe('dispararMissaoSetup — safety net de projeto_motor_config', () => {
       gitRemote: 'origin',
     });
   });
+
+  it('setup monorepo continua no projeto executor (biblioteca-global) e grava a origem em origem_projeto_id', async () => {
+    const db = criarDbFake(estado);
+    const service = prepararServicoComCapture();
+
+    const missao = await (service as unknown as ServicoPrivado).dispararMissaoSetup(
+      db,
+      PROJETO_CAPTADO,
+      900,
+    );
+
+    expect(missao.nova).toBe(true);
+    const insertTarefa = estado.inserts.find((i) => i.table === tarefas);
+    // O setup permanece no projeto executor (biblioteca-global, id 1) — a
+    // materialização das macros do plano é que nasce no projeto de origem;
+    // a origem do setup fica registrada em origem_projeto_id (migration 0139).
+    expect(insertTarefa?.values).toMatchObject({
+      externalId: 'setup-vitrine-ia',
+      projetoId: EXECUTOR.id,
+      origemProjetoId: PROJETO_CAPTADO.id,
+    });
+  });
+
+  it('re-execução idempotente do setup não cria tarefa nem reponta o projeto de tarefa já alocada', async () => {
+    estado.tarefasRows.push({
+      id: 900,
+      externalId: 'setup-vitrine-ia',
+      projetoId: EXECUTOR.id,
+      origemProjetoId: PROJETO_CAPTADO.id,
+    });
+    const db = criarDbFake(estado);
+    const service = prepararServicoComCapture();
+
+    const missao = await (service as unknown as ServicoPrivado).dispararMissaoSetup(
+      db,
+      PROJETO_CAPTADO,
+      900,
+    );
+
+    expect(missao).toMatchObject({ tarefaId: 900, motorId: 'setup-vitrine-ia', nova: false });
+    // Nenhum insert de tarefa e nenhum UPDATE que toque projeto_id/origem.
+    expect(estado.inserts.filter((i) => i.table === tarefas)).toHaveLength(0);
+    const updatesTarefa = estado.updates.filter((u) => u.table === tarefas);
+    expect(updatesTarefa).toHaveLength(1);
+    expect(Object.keys(updatesTarefa[0]!.set)).toEqual(['descricao']);
+  });
 });
 
 describe('montarMissaoSetup — checklist 2.8 do registro do motor', () => {
