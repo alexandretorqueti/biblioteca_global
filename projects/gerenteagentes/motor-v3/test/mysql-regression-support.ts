@@ -43,23 +43,64 @@ export function resolveMotorMySqlEnv(): MotorMySqlEnv {
   }
 }
 
-const SCRATCH_PREFIX = 'motor_v3_scratch'
+export const SCRATCH_PREFIX = 'motor_v3_scratch'
 const SCRATCH_SUFFIX_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789'
 
-/** Nome da lock MySQL associada a um sufixo scratch (lock por conexão). */
-function scratchLockName(suffix: string): string {
-  return `motor_v3_scratch_lock_${suffix}`
+/**
+ * Idade mínima (segundos) de uma database scratch para que ela seja considerada
+ * ABANDONADA e possa ser reclaimada. Um run de gate legítimo cria suas tabelas
+ * no início do arquivo-teste e dropa o database no fim; suítes mysql individuais
+ * terminam muito abaixo disso (15–90s por arquivo). 15min é folga ampla.
+ * Overridable via MOTOR_SCRATCH_STALE_S (usado em testes e troubleshooting).
+ */
+export const SCRATCH_STALE_DEFAULT_S = 15 * 60
+
+function randomSuffixChar(): string {
+  return SCRATCH_SUFFIX_CHARS[Math.floor(Math.random() * SCRATCH_SUFFIX_CHARS.length)]!
 }
 
-function shuffledSuffixes(): string[] {
-  const arr = SCRATCH_SUFFIX_CHARS.split('')
-  for (let i = arr.length - 1; i > 0; i -= 1) {
+/** Os 36 nomes possíveis do padrão `motor_v3_scratch<1 char>`, em ordem embaralhada. */
+export function scratchCandidates(): string[] {
+  const names = SCRATCH_SUFFIX_CHARS.split('').map((ch) => `${SCRATCH_PREFIX}${ch}`)
+  for (let i = names.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1))
-    const tmp = arr[i]!
-    arr[i] = arr[j]!
-    arr[j] = tmp
+    const a = names[i]!; const b = names[j]!
+    names[i] = b; names[j] = a
   }
-  return arr
+  return names
+}
+
+/**
+ * Função pura e testável: decide quais databases scratch existentes podem ser
+ * reclaimadas. `ages` mapeia nome → idade (segundos) da ÚLTIMA tabela criada
+ * (null = database sem tabelas, ex.: crash entre CREATE DATABASE e DDL).
+ * Regra: sem tabelas OU idade ≥ staleSeconds ⇒ abandonada ⇒ reclaimável.
+ * Ordena da mais antiga para a mais nova (dreno determinístico).
+ */
+export function planScratchReclaim(ages: Map<string, number | null>, staleSeconds: number): string[] {
+  const reclaimable: Array<{ name: string; age: number }> = []
+  for (const [name, age] of ages) {
+    if (!name.startsWith(SCRATCH_PREFIX)) continue
+    if (age === null || age >= staleSeconds) reclaimable.push({ name, age: age ?? Number.MAX_SAFE_INTEGER })
+  }
+  return reclaimable.sort((a, b) => b.age - a.age).map((entry) => entry.name)
+}
+
+/**
+ * Idade (segundos) da última tabela criada em cada database scratch existente,
+ * medida no relógio do SERVIDOR (TIMESTAMPDIFF × NOW()), imune a divergência de
+ * timezone entre Node e MySQL. Retorna só nomes que de fato existem.
+ */
+export async function scratchAgesSeconds(admin: Connection): Promise<Map<string, number | null>> {
+  const [rows] = await admin.query<Array<RowDataPacket & { db: string; age: number | null }>>(
+    `SELECT s.SCHEMA_NAME AS db,
+            TIMESTAMPDIFF(SECOND, (SELECT MAX(t.CREATE_TIME) FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = s.SCHEMA_NAME), NOW()) AS age
+       FROM information_schema.SCHEMATA s
+      WHERE s.SCHEMA_NAME LIKE 'motor\\_v3\\_scratch_'`,
+  )
+  const out = new Map<string, number | null>()
+  for (const row of rows) out.set(String(row.db), row.age === null || row.age === undefined ? null : Number(row.age))
+  return out
 }
 
 /**
@@ -67,21 +108,23 @@ function shuffledSuffixes(): string[] {
  * (sem database selecionada) usada para o DROP no fim. Falha alto se o MySQL
  * estiver indisponível ou se o usuário não puder criar databases.
  *
- * Protocolo de alocação (correção da saturação observada no gate, 2026-12-16):
- * o espaço de nomes é exatamente 36 (o GRANT só permite `motor_v3_scratch_` com 1
- * curinga de caractere) e há 36 arquivos de teste que usam scratch; com o pool
- * de threads do vitest (48 cores) todos podem rodar simultâneos, então o espaço
- * é suficiente MAS o sorteio cego com 12 tentativas entrava em colisão com
- * databases órfãs de execuções mortas (o dono morreu sem DROP). Cada slot é
- * protegido por `GET_LOCK('motor_v3_scratch_lock_<char>', 0)` na própria
- * conexão admin: lock livre ⇒ nenhum worker vivo usa o nome; se o CREATE
- * falhar com ER_DB_CREATE_EXISTS mesmo segurando a lock, a database é órfã
- * certa (crash sem afterAll) e é DROPada antes do CREATE definitivo. A lock é
- * liberada automaticamente quando `dropScratchDatabase` fecha a conexão (ou
- * quando o processo do teste morre), devolvendo o slot ao pool. Slots todos
- * ocupados por workers vivos ⇒ aguarda em rounds até `timeoutMs`.
+ * Espaço de nomes é pequeno por construção (o GRANT do usuário `biblioteca`
+ * permite criar apenas `motor_v3_scratch<1 char>` = 36 nomes) e histórico
+ * vazamentos de runs interrompidos (ex.: deploy que reiniciou a API com um
+ * gate vitest em voo — incidente bloqueio 5320, 2026-12-16) consomem o pool.
+ * Estratégia (em ordem):
+ *  1. tenta os 36 nomes em ordem embaralhada (sem repetição — antes eram
+ *     12 tentativas aleatórias COM reposição, que podiam sortear o mesmo
+ *     nome ocupado e falhar mesmo havendo nomes livres);
+ *  2. se todos existem, GC self-healing: reclaima (DROP + CREATE) apenas
+ *     databases ABANDONADAS por idade de tabela (≥ staleSeconds) — nunca
+ *     toca em scratch viva de run concorrente;
+ *  3. se ainda assim nada livre, falha com diagnóstico por nome/idade.
  */
-export async function createScratchDatabase(env: MotorMySqlEnv, timeoutMs = 120_000): Promise<{ database: string; admin: Connection }> {
+export async function createScratchDatabase(
+  env: MotorMySqlEnv,
+  opts?: { staleSeconds?: number },
+): Promise<{ database: string; admin: Connection }> {
   let admin: Connection
   try {
     admin = await createConnection({ host: env.host, port: env.port, user: env.user, password: env.password, connectTimeout: 10_000 })
@@ -93,61 +136,49 @@ export async function createScratchDatabase(env: MotorMySqlEnv, timeoutMs = 120_
       { cause: error },
     )
   }
-  const deadline = Date.now() + timeoutMs
-  let lastError: unknown = null
-  for (;;) {
-    for (const suffix of shuffledSuffixes()) {
-      const database = `${SCRATCH_PREFIX}${suffix}`
-      const lockName = scratchLockName(suffix)
-      let acquired = false
-      try {
-        const [lockRows] = await admin.query<RowDataPacket[]>('SELECT GET_LOCK(?, 0) AS ok', [lockName])
-        acquired = Number(lockRows[0]?.ok ?? 0) === 1
-      } catch (error) {
-        lastError = error
-        continue
-      }
-      if (!acquired) continue // slot em uso por worker vivo (ou NULL de erro de lock — nunca forçar)
-      try {
-        try {
-          await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
-        } catch (error) {
-          const code = (error as { code?: string }).code
-          if (code !== 'ER_DB_CREATE_EXISTS') throw error
-          // Seguramos a lock e mesmo assim a database existe ⇒ crash anterior sem
-          // DROP (nenhum worker vivo poderia estar com o nome): reavemos o slot.
-          await admin.query(`DROP DATABASE \`${database}\``)
-          await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
-        }
-        return { database, admin }
-      } catch (error) {
-        const code = (error as { code?: string }).code
-        if (code === 'ER_DB_CREATE_EXISTS') { lastError = error; continue }
-        await admin.query('SELECT RELEASE_LOCK(?)', [lockName]).catch(() => undefined)
-        await admin.end().catch(() => undefined)
-        throw new Error(
-          `Falha ao criar database scratch (${database}) — o usuário \`${env.user}\` precisa de privilégios no padrão \`motor_v3_scratch_\`.*: ` +
-          (error instanceof Error ? error.message : String(error)),
-          { cause: error },
-        )
-      }
+  const staleSeconds = opts?.staleSeconds ?? (Number(process.env.MOTOR_SCRATCH_STALE_S ?? '') || SCRATCH_STALE_DEFAULT_S)
+  const tryCreate = async (database: string): Promise<boolean> => {
+    try {
+      await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
+      return true
+    } catch (error) {
+      const code = (error as { code?: string }).code
+      if (code === 'ER_DB_CREATE_EXISTS') return false
+      await admin.end().catch(() => undefined)
+      throw new Error(
+        `Falha ao criar database scratch (${database}) — o usuário \`${env.user}\` precisa de privilégios no padrão \`motor_v3_scratch_\`.*: ` +
+        (error instanceof Error ? error.message : String(error)),
+        { cause: error },
+      )
     }
-    if (Date.now() >= deadline) break
-    await new Promise((resolve) => setTimeout(resolve, 500))
   }
+  // 1) varredura dos 36 nomes livres, em ordem embaralhada
+  for (const database of scratchCandidates()) {
+    if (await tryCreate(database)) return { database, admin }
+  }
+  // 2) pool cheio: GC self-healing — reclaima scratches abandonadas (mais antigas primeiro)
+  const ages = await scratchAgesSeconds(admin)
+  const reclaimPlan = planScratchReclaim(ages, staleSeconds)
+  for (const database of reclaimPlan) {
+    await admin.query(`DROP DATABASE IF EXISTS \`${database}\``).catch(() => undefined)
+    if (await tryCreate(database)) return { database, admin }
+  }
+  // 2b) safety-net legado: um sufixo aleatório extra (nome fora do scan, ex.: criado entre a consulta e o CREATE)
+  for (let extra = 0; extra < 3; extra += 1) {
+    const database = `${SCRATCH_PREFIX}${randomSuffixChar()}`
+    if (await tryCreate(database)) return { database, admin }
+  }
+  const diag = [...ages.entries()].map(([db, age]) => `${db}=${age === null ? 'sem-tabelas' : `${age}s`}`).join(', ')
   await admin.end().catch(() => undefined)
   throw new Error(
-    `Não foi possível criar uma database scratch em ${timeoutMs}ms — todos os 36 slots ` +
-    `\`${SCRATCH_PREFIX}<char>\` estão em uso por workers vivos ou bloqueados ` +
-    `(último erro: ${String(lastError)})`,
+    `Não foi possível criar uma database scratch: os 36 nomes do padrão estão ocupados e nenhuma database ` +
+    `parece abandonada (idade das tabelas < ${staleSeconds}s). Estado: ${diag || 'nenhuma database visível'}`,
   )
 }
 
 export async function dropScratchDatabase(admin: Connection, database: string): Promise<void> {
   if (!database.startsWith(SCRATCH_PREFIX)) throw new Error(`Recusa a dropar database fora do padrão scratch: ${database}`)
   await admin.query(`DROP DATABASE IF EXISTS \`${database}\``)
-  // Libera a lock do slot explicitamente; admin.end() também a liberaria.
-  await admin.query('SELECT RELEASE_LOCK(?)', [scratchLockName(database.slice(SCRATCH_PREFIX.length))]).catch(() => undefined)
   await admin.end().catch(() => undefined)
 }
 
