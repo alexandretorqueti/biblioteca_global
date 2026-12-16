@@ -133,6 +133,21 @@ export class GerenteAgentesController {
     return this.service.excluirFuncionalidade(projeto, id);
   }
 
+  /**
+   * Lista tarefas disponíveis para vínculo com a funcionalidade
+   * (subtarefa task-p2-1311): tarefas DO projeto da funcionalidade que ainda
+   * não estejam concluídas/deployadas/canceladas. Declarada ANTES de
+   * `funcionalidades/:id` para que o Nest rotêie o caminho literal primeiro.
+   */
+  @Get('funcionalidades/:id/tarefas-disponiveis')
+  @Roles('admin', 'gerente', 'operador')
+  listarTarefasDisponiveisParaFuncionalidade(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.listarTarefasDisponiveisParaFuncionalidade(projeto, id);
+  }
+
   /** Obtém funcionalidade por id. Id inexistente → 404. */
   @Get('funcionalidades/:id')
   @Roles('admin', 'gerente')

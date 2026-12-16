@@ -1,6 +1,6 @@
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, ServiceUnavailableException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { eq, desc, and, asc, lt, or, isNull, inArray, sql, type SQL } from 'drizzle-orm';
+import { eq, desc, and, asc, lt, or, isNull, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { randomUUID } from 'node:crypto';
@@ -6190,6 +6190,68 @@ export class GerenteAgentesService {
         deployAutorizado: funcionalidade.deployAutorizado,
       },
     };
+  }
+
+  /**
+   * Lista as tarefas DISPONÍVEIS para vínculo com a funcionalidade (subtarefa
+   * task-p2-1311): tarefas do MESMO projeto da funcionalidade
+   * (`projetos_captados.slug` = `funcionalidades.project_slug`) que ainda não
+   * estejam concluídas/deployadas/canceladas — ou seja, não-terminais
+   * (`TASK_STATUS_FINAIS` menos `failed`, o mesmo critério de
+   * `listarTarefasDisponiveis` do mapa). Sem `status` materializado na tabela
+   * (é derivado do runtime), o filtro usa `task_runtime_facts.terminal_status`
+   * via LEFT JOIN: tarefa sem fato (ainda não executada) é incluída; tarefa com
+   * terminal_status em ('completed','deployed','cancelled','closed',
+   * 'finalizada','deployada','aborted') é excluída. `failed` NÃO é terminal
+   * para este fim (tarefa falha pode serreativada e vinculada).
+   */
+  async listarTarefasDisponiveisParaFuncionalidade(
+    _projeto: ProjetoResumo,
+    funcionalidadeId: number,
+  ): Promise<Array<Record<string, unknown>>> {
+    const fid = Number(funcionalidadeId);
+    if (!Number.isSafeInteger(fid) || fid <= 0) {
+      throw new BadRequestException('id de funcionalidade inválido');
+    }
+    const db = await this.dbDoMotor();
+    const [funcionalidade] = await db
+      .select({ projectSlug: funcionalidades.projectSlug })
+      .from(funcionalidades)
+      .where(eq(funcionalidades.id, fid))
+      .limit(1);
+    if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
+
+    const linhas = (await db
+      .select({
+        id: tarefas.id,
+        externalId: tarefas.externalId,
+        titulo: tarefas.titulo,
+        tipo: tarefas.tipo,
+        projetoId: tarefas.projetoId,
+        createdAt: tarefas.createdAt,
+        updatedAt: tarefas.updatedAt,
+        funcionalidadeId: tarefas.funcionalidadeId,
+        terminalStatus: taskRuntimeFacts.terminalStatus,
+      })
+      .from(tarefas)
+      .innerJoin(projetosCaptados, eq(tarefas.projetoId, projetosCaptados.id))
+      .leftJoin(taskRuntimeFacts, eq(taskRuntimeFacts.tarefaId, tarefas.id))
+      .where(
+        and(
+          eq(projetosCaptados.slug, funcionalidade.projectSlug),
+          or(
+            isNull(taskRuntimeFacts.terminalStatus),
+            notInArray(taskRuntimeFacts.terminalStatus, [
+              'completed', 'deployed', 'cancelled', 'closed', 'finalizada', 'deployada', 'aborted',
+            ]),
+          ),
+        ),
+      )
+      .orderBy(desc(tarefas.createdAt))) as Array<Record<string, unknown>>;
+    return linhas.map((linha) => ({
+      ...linha,
+      terminalStatus: linha.terminalStatus ?? null,
+    }));
   }
 
   /**

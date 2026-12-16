@@ -325,8 +325,10 @@ export default function OperationMapScreen() {
     if (!bundle) return Promise.reject(new Error("A conexão com a API ainda não está disponível."))
     return bundle.http.request<T>(method, path, { ...options, auth: "access" })
   }, [bundle])
-  // Vínculo feito pelo painel: atualiza o estado local para o progresso recomputar sem refetch.
-  const handleFuncionalidadeLinked = useCallback((taskId: number, funcionalidadeId: number) => {
+  // Vínculo feito pelo painel: atualiza o estado local para o progresso recomputar
+  // sem refetch. Subtarefa task-p2-1311 (vínculo em lote): `funcionalidadeId`
+  // pode ser null quando a tarefa foi DESVINCULADA pela lista de checkboxes.
+  const handleFuncionalidadeLinked = useCallback((taskId: number, funcionalidadeId: number | null) => {
     setTasks(prev => prev.map(task => (task.id === taskId ? { ...task, funcionalidadeId } : task)))
   }, [])
   // Play/pause em lote do bloco (task-p2-1219, subtarefa 3): o painel recarrega a

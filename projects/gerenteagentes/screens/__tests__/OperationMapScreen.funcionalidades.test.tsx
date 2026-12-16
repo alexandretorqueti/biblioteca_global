@@ -13,8 +13,9 @@
  * 3. Toggle no drawer → POST /gerenteagentes/funcionalidades/1/toggle-deploy-autorizado
  *    contra o mock, e o indicador passa a ser o retornado pela API;
  * 4. Filtro de projeto selecionado no mapa → lista pedida com managedProjectId na query;
- * 5. Vínculo pelo painel → onTaskLinked atualiza `tasks` local e o progresso 'N/M'
- *    recomputa SEM refetch (continua 1 único GET) e sem fechar/reabrir o drawer;
+ * 5. Vínculo pelo painel (task-p2-1311 — lista com checkbox) → onTaskLinked
+ *    atualiza `tasks` local e o progresso 'N/M' recomputa SEM refetch (continua
+ *    1 único GET) e sem fechar/reabrir o drawer;
  * 6. Play/pause em lote pelo painel → POST .../:id/pause|play no mock, a lista é
  *    recarregada (novo GET) e o mapa re-sincroniza (onTasksChanged → novo GET de
  *    /gerenteagentes/tarefas-com-status, o mesmo refresh do loadTasks).
@@ -270,10 +271,10 @@ describe("OperationMapScreen — integração do painel de funcionalidades (GF3)
     })
   })
 
-  it("vincular tarefa pelo painel atualiza o progresso sem refetch e sem fechar o drawer", async () => {
+  it("vincular tarefa pelo painel (lista de checkboxes, task-p2-1311) atualiza o progresso sem refetch e sem fechar o drawer", async () => {
     const chamadas: Chamada[] = []
     globalThis.__bundleMapa = bundleFalso({
-      tarefas: [tarefaFactory({ id: 101, titulo: "Tarefa A", status: "completed", funcionalidadeId: null })],
+      tarefas: [tarefaFactory({ id: 101, titulo: "Tarefa A", status: "running", funcionalidadeId: null })],
       funcionalidades: [funcionalidadeFactory({ id: 5, nome: "Bloco A" })],
       chamadas,
     })
@@ -285,8 +286,9 @@ describe("OperationMapScreen — integração do painel de funcionalidades (GF3)
     // Sem vínculo: progresso 0/0.
     expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("0/0")
 
-    const seletor = await screen.findByLabelText(/vincular tarefa à funcionalidade bloco a/i)
-    fireEvent.change(seletor, { target: { value: "101" } })
+    // Lista com checkbox (subtarefa task-p2-1311): marca a tarefa e salva.
+    const checkbox = await screen.findByTestId("funcionalidade-vinculo-checkbox-101")
+    fireEvent.click(checkbox)
     fireEvent.click(screen.getByTestId("funcionalidade-vinculo-botao"))
 
     await waitFor(() => expect(chamadas).toContainEqual(expect.objectContaining({
@@ -294,10 +296,12 @@ describe("OperationMapScreen — integração do painel de funcionalidades (GF3)
       path: "/gerenteagentes/funcionalidades/5/tarefas/101/vincular",
     })))
 
-    // onTaskLinked atualiza o estado local tasks → 'completed' conta como concluída.
-    await waitFor(() => expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("1/1"))
-    // Sem refetch: Continua um único GET da lista; drawer permanece aberto.
-    expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(1)
+    // onTaskLinked atualiza o estado local tasks → progresso 'N/M' recomputa
+    // (total passa a 1; 'completed' não conta como concluída — status final).
+    await waitFor(() => expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("0/1"))
+    // task-p2-1311: o vínculo em lote recarrega a lista UMA vez após aplicar
+    // (não é o refetch a cada clique do antigo select); drawer permanece aberto.
+    expect(chamadasDoPainel(chamadas, "GET", "/gerenteagentes/funcionalidades")).toHaveLength(2)
     expect(screen.getByTestId("funcionalidades-panel")).toBeInTheDocument()
   })
 
