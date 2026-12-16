@@ -273,6 +273,103 @@ describe('MigrationDryRunExecutor', () => {
         }
       }
     })
+
+    it('extrai e reescreve DROP TABLE para a tabela scratch (bloqueio 5328)', async () => {
+      const ws = await createWorkspace()
+      await mkdir(join(ws, 'projects/alpha/migrations'), { recursive: true })
+      await git(ws, ['commit', '-m', 'baseline', '--allow-empty'])
+      const baseCommit = (await git(ws, ['rev-parse', 'HEAD'])).trim()
+
+      // Cenário nicapetshop: 0001 cria `pet` e depois REMOVE `legacy_meta`
+      // (tabela que só existia em banco de outro projeto — inexistente no
+      // alvo). Sem extração de DROP TABLE o rewrite apontava para a scratch
+      // nunca criada e o gate reprovava com errno 1051.
+      await writeFile(
+        join(ws, 'projects/alpha/migrations/0001_drop.sql'),
+        [
+          'CREATE TABLE `pet` (`id` INT NOT NULL);',
+          '--> statement-breakpoint',
+          'DROP TABLE `legacy_meta`;',
+        ].join('\n'),
+      )
+
+      // SHOW CREATE pet (não existe) + SHOW CREATE legacy_meta (não existe)
+      querySpy.mockResolvedValueOnce([[]])
+      querySpy.mockResolvedValueOnce([[]])
+      // CREATE pet reescrito + DROP legacy_meta reescrito
+      querySpy.mockResolvedValueOnce([{} as ResultSetHeader])
+      querySpy.mockResolvedValueOnce([{} as ResultSetHeader])
+      // cleanup: DROP TABLE IF EXISTS das scratches
+      querySpy.mockResolvedValue([{} as ResultSetHeader])
+
+      const executor = new MigrationDryRunExecutor(mockPool, 1303)
+      await executor.execute(ws, baseCommit)
+
+      const dropCall = querySpy.mock.calls.find(call =>
+        typeof call[0] === 'string' && /^DROP\s+TABLE\s+`gate_scratch_1303_legacy_meta`/i.test(call[0]),
+      )
+      expect(dropCall).toBeDefined()
+      // O DROP não pode tocar a tabela REAL do projeto.
+      for (const call of querySpy.mock.calls) {
+        if (typeof call[0] === 'string' && /^DROP\s+TABLE\s+`legacy_meta`/i.test(call[0])) {
+          throw new Error('DROP TABLE executou sobre a tabela real')
+        }
+      }
+    })
+
+    it('DROP TABLE de tabela inexistente no banco alvo não reprova o gate (bloqueio 5328, errno 1051)', async () => {
+      const ws = await createWorkspace()
+      await mkdir(join(ws, 'projects/alpha/migrations/meta'), { recursive: true })
+
+      // Caso real (nicapetshop, bloqueio 5328): a migration adicionada (0001)
+      // contém `DROP TABLE \`nicapetshop_meta\`` e a tabela NÃO existe no
+      // banco alvo (foi criada/removida dentro da cadeia em outro banco).
+      // Antes da correção: a tabela não era extraída, o DROP executava na
+      // tabela REAL (1051) ou, reescrito, na scratch nunca criada (1051) —
+      // o gate reprovava SQL válido.
+      // Commit baseline (mesmo padrão dos demais testes do arquivo): sem ele
+      // `git diff base HEAD` não tem termo de comparação e a descoberta
+      // diferencial não encontra nada.
+      await git(ws, ['commit', '-m', 'baseline', '--allow-empty'])
+      const baseCommit = (await git(ws, ['rev-parse', 'HEAD'])).trim()
+      await writeFile(
+        join(ws, 'projects/alpha/migrations/0001_drop.sql'),
+        'DROP TABLE `meta`;',
+      )
+      await writeFile(
+        join(ws, 'projects/alpha/migrations/meta/_journal.json'),
+        JSON.stringify({
+          version: '5',
+          dialect: 'mysql',
+          entries: [{ idx: 0, when: 1, tag: '0001_drop' }],
+        }),
+      )
+      await git(ws, ['add', '.'])
+      await git(ws, ['commit', '-m', 'added'])
+
+      // 1) watermark: __drizzle_migrations inexistente (banco novo) → segue.
+      querySpy.mockRejectedValueOnce(Object.assign(new Error('no table'), { errno: 1146 }))
+      // 2) Diferencial: SHOW meta → não existe (clone tolera); DROP reescrito
+      //    → 1051 (scratch não criada) → tolerado como DROP IF EXISTS.
+      querySpy.mockResolvedValueOnce([[]])
+      querySpy.mockRejectedValueOnce(Object.assign(new Error('Unknown table'), { errno: 1051 }))
+      // 3) cleanup best-effort
+      querySpy.mockResolvedValue([{} as ResultSetHeader])
+
+      const executor = new MigrationDryRunExecutor(mockPool, 1304)
+      await expect(executor.execute(ws, baseCommit)).resolves.toBeUndefined()
+
+      // O DROP foi reescrito para a scratch — nunca tocou a tabela real.
+      const dropCall = querySpy.mock.calls.find(call =>
+        typeof call[0] === 'string' && /^DROP\s+TABLE\s+`gate_scratch_1304_meta`/i.test(call[0]),
+      )
+      expect(dropCall).toBeDefined()
+      for (const call of querySpy.mock.calls) {
+        if (typeof call[0] === 'string' && /^DROP\s+TABLE\s+`meta`/i.test(call[0])) {
+          throw new Error('DROP TABLE executou sobre a tabela real')
+        }
+      }
+    })
   })
 
   describe('execução ordenada', () => {
