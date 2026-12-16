@@ -1,4 +1,5 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise'
+import { applyExecutorRoutingAddendum } from '../shared/executorRoutingBriefing.js'
 
 /**
  * Entradas montadas pelo ProjectGenerationWorker para o prompt de geração
@@ -76,6 +77,11 @@ export class ManagedGenerationPromptResolver implements GenerationPromptResolver
     if (contractText && !String(row.texto).includes('**CONTRATOSAIDA**')) {
       text = `${text}\n\nCONTRATO DE SAÍDA OBRIGATÓRIO:\n${contractText}`
     }
+    // Addendum determinístico (incidente NicaPetShop 2026-12-16, regra
+    // MEMORY 7510a9b9): template gerenciado customizado que não ensina
+    // "executor define quem executa, nunca o projeto dono" recebe o bloco
+    // canônico na montagem — o que o template já ensina não se repete.
+    text = applyExecutorRoutingAddendum(text)
     return { text, contractText }
   }
 }

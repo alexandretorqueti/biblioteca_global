@@ -754,3 +754,46 @@ describe('ProjectGenerationWorker — notificação Telegram das transições', 
     expect(calls).toHaveLength(0)
   })
 })
+
+// ============================================================
+// Ensino executor×projeto no prompt enviado (incidente NicaPetShop 2026-12-16,
+// regra MEMORY 7510a9b9 — o chokepoint do worker vale para QUALQUER resolver)
+// ============================================================
+
+describe('ProjectGenerationWorker — addendum executor×projeto no prompt enviado à sessão', () => {
+  const SENTINELA = 'EXECUTOR DEFINE QUEM EXECUTA, NUNCA O PROJETO DONO DA TAREFA'
+
+  it('promptResolver injetado que não ensina a regra recebe o addendum antes do envio à sessão', async () => {
+    const db = createFakeDb([{ id: 34 }])
+    const console_ = new FakeConsole([PLANO_VALIDO])
+    const { worker } = createWorker(db, console_)
+
+    await worker.tick()
+
+    const sent = console_.sentMessages[0] ?? ''
+    expect(sent).toContain('PROMPT-GERACAO:Gestão de Tarefas Global')
+    expect(sent).toContain(SENTINELA)
+    expect(sent.split(SENTINELA).length - 1).toBe(1)
+    expect(sent).toContain('Monorepo')
+    expect(sent).toContain('bootstrap')
+  })
+
+  it('resolver cujo texto já ensina a regra não recebe bloco duplicado (idempotência do chokepoint)', async () => {
+    const db = createFakeDb([{ id: 35 }])
+    const console_ = new FakeConsole([PLANO_VALIDO])
+    const { worker } = createWorker(db, console_, {
+      promptResolver: {
+        resolve: async () => ({
+          text: `PLANO COM REGRA ENSINADA: ${SENTINELA}`,
+          contractText: 'CONTRATO',
+        }),
+      },
+    })
+
+    await worker.tick()
+
+    const sent = console_.sentMessages[0] ?? ''
+    expect(sent.split(SENTINELA).length - 1).toBe(1)
+    expect(sent).not.toContain('== ROTEAMENTO executor × projeto (regra canônica do Motor) ==')
+  })
+})
