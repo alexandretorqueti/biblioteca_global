@@ -259,6 +259,24 @@ async function inspectAddedMigrationStatementBreakpoints(
  * qualquer posição (linha isolada ou inline após o `;`, formato nativo do
  * drizzle-kit — espelha o `split` do migrador do drizzle-orm); cada bloco deve
  * conter exatamente 1 statement.
+ *
+ * CORPOS COMPOSTOS (incidente subtarefa 2202 / migration 0139, 2026-12-15):
+ * `CREATE PROCEDURE/FUNCTION/TRIGGER/EVENT ... BEGIN ... END` é UM statement
+ * MySQL — os `;` internos do corpo NÃO são terminadores top-level (o protocolo
+ * cliente/servidor não usa DELIMITER; o drizzle envia o bloco inteiro como uma
+ * query). Exigir breakpoints dentro do corpo quebraria a migration (0013 e
+ * 0133 estão em produção com esse padrão). O analyzer rastreia a profundidade
+ * BEGIN...END e ignora `;` internos; `END IF/LOOP/WHILE/CASE/REPEAT` fecham
+ * blocos de controle, não o corpo. Statement sem `;` final antes de breakpoint
+ * ou EOF (ex.: `END`, `CALL x()`, `DROP PROCEDURE x` — formato 0133) conta como
+ * 1 statement: o drizzle o envia raw e o MySQL aceita sem terminador.
+ *
+ * SEGMENTOS SÓ DE COMENTÁRIO não são vazios: o MySQL aceita query só de
+ * comentário (OK packet; comprovado em produção pela 0133, cujo cabeçalho
+ * comentado precede o primeiro breakpoint). Só segmento sem NENHUM conteúdo
+ * SQL (vazio/whitespace — incidente task-p2-984/0085) gera `empty_segment`.
+ * O MigrationDryRunExecutor.splitStatements já filtrava blocos só de
+ * comentário; este gate era o irmão desatualizado.
  */
 export function analyzeStatementBreakpoints(sqlContent: string): {
   statementCount: number
@@ -290,6 +308,72 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
   let statementsSinceLastBreakpoint = 0
   let awaitingNextStatement = false // true after a semicolon, before next content
   let nextContentLine: number | null = null // line where next statement would start
+  // Segmento corrente contém conteúdo SQL real (não apenas comentários)?
+  let segmentHasSqlContent = false
+  // Segmento corrente contém QUALQUER conteúdo não-whitespace (inclui comentários)?
+  // Só segmento sem conteúdo algum é bloco vazio fatal (0085); só-comentário é OK.
+  let segmentHasAnyContent = false
+
+  // Rastreamento de statement composto (CREATE PROCEDURE/FUNCTION/TRIGGER/EVENT).
+  let pendingCreate = false // viu CREATE, aguardando a palavra do tipo
+  let compoundArmed = false // CREATE PROCEDURE/... em andamento
+  let compoundDepth = 0 // profundidade BEGIN...END dentro do corpo
+  let endPending = false // viu END, aguardando saber se é END IF/LOOP/...
+  let currentWord = ''
+
+  const controlEndKeywords = new Set(['IF', 'LOOP', 'WHILE', 'CASE', 'REPEAT'])
+  const compoundKinds = new Set(['PROCEDURE', 'FUNCTION', 'TRIGGER', 'EVENT'])
+  const createNoiseWords = new Set(['OR', 'REPLACE', 'DEFINER', 'SQL', 'SECURITY', 'INVOKER', 'AGGREGATE', 'IF', 'NOT', 'EXISTS', 'TEMPORARY'])
+
+  const applyBareEnd = () => {
+    if (compoundDepth > 0) {
+      compoundDepth--
+      if (compoundDepth === 0) compoundArmed = false
+    }
+  }
+  const resolveEndPending = () => {
+    if (endPending) {
+      endPending = false
+      applyBareEnd()
+    }
+  }
+  const flushWord = () => {
+    if (currentWord === '') return
+    const word = currentWord.toUpperCase()
+    currentWord = ''
+    if (endPending) {
+      endPending = false
+      if (controlEndKeywords.has(word)) return // END IF/LOOP/... — fecha controle, não o corpo
+      applyBareEnd()
+    }
+    if (compoundDepth > 0) {
+      if (word === 'BEGIN') compoundDepth++
+      else if (word === 'END') endPending = true
+      return
+    }
+    if (compoundArmed) {
+      if (word === 'BEGIN') compoundDepth = 1
+      else if (word === 'END') endPending = true
+      return
+    }
+    if (pendingCreate) {
+      if (compoundKinds.has(word)) {
+        compoundArmed = true
+        pendingCreate = false
+      } else if (!createNoiseWords.has(word)) {
+        pendingCreate = false
+      }
+      return
+    }
+    if (word === 'CREATE') pendingCreate = true
+  }
+  // Statement sem `;` final antes de breakpoint/EOF conta como 1 (formato 0133).
+  const countUnterminatedStatement = () => {
+    if (statementsSinceLastBreakpoint === 0 && segmentHasSqlContent) {
+      statementCount++
+      statementsSinceLastBreakpoint = 1
+    }
+  }
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
     const line = lines[lineIndex]!
@@ -298,10 +382,13 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
     // Check if this line is a statement-breakpoint marker
     const trimmedLine = line.trim()
     if (trimmedLine === statementBreakpointMarker) {
+      resolveEndPending()
+      countUnterminatedStatement()
       breakpointCount++
-      // Segmento que termina neste marcador não contém nenhum statement:
+      // Segmento que termina neste marcador não contém conteúdo algum:
       // bloco vazio (breakpoint pendurado/consecutivo) → query vazia no drizzle.
-      if (statementsSinceLastBreakpoint === 0 && emptySegmentLine === null) {
+      // Segmento só de comentário NÃO é vazio (MySQL aceita; 0133 em produção).
+      if (statementsSinceLastBreakpoint === 0 && !segmentHasAnyContent && emptySegmentLine === null) {
         emptySegmentLine = lastBreakpointLine ?? lineNumber
       }
       lastBreakpointLine = lineNumber
@@ -309,6 +396,13 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
       statementsSinceLastBreakpoint = 0
       awaitingNextStatement = false
       nextContentLine = null
+      segmentHasSqlContent = false
+      segmentHasAnyContent = false
+      // O split do drizzle é bruto: estado de composto não atravessa marcador.
+      compoundArmed = false
+      compoundDepth = 0
+      endPending = false
+      pendingCreate = false
       // Skip processing this line as SQL content
       continue
     }
@@ -376,6 +470,16 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
       }
 
       // Normal state — detect transitions
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        currentWord += ch
+        segmentHasSqlContent = true
+        if (awaitingNextStatement && nextContentLine === null) {
+          nextContentLine = lineNumber
+        }
+        continue
+      }
+      flushWord()
+
       if (ch === '-' && next === '-') {
         // drizzle-kit emite o separador grudado no terminator da statement
         // (`...;--> statement-breakpoint`) em blocos ALTER consecutivos — é o
@@ -388,9 +492,11 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
           line.startsWith(statementBreakpointMarker, col) &&
           (awaitingNextStatement || line.slice(0, col).trim() === '')
         ) {
-          // Segmento que termina neste marcador sem statement → bloco vazio
-          // (mesma regra do caminho de linha isolada).
-          if (statementsSinceLastBreakpoint === 0 && emptySegmentLine === null) {
+          resolveEndPending()
+          countUnterminatedStatement()
+          // Segmento que termina neste marcador sem conteúdo algum → bloco
+          // vazio (mesma regra do caminho de linha isolada; comentário não conta).
+          if (statementsSinceLastBreakpoint === 0 && !segmentHasAnyContent && emptySegmentLine === null) {
             emptySegmentLine = lastBreakpointLine ?? lineNumber
           }
           breakpointCount++
@@ -398,15 +504,23 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
           statementsSinceLastBreakpoint = 0
           awaitingNextStatement = false
           nextContentLine = null
+          segmentHasSqlContent = false
+          segmentHasAnyContent = false
+          compoundArmed = false
+          compoundDepth = 0
+          endPending = false
+          pendingCreate = false
           col += statementBreakpointMarker.length - 1 // consome o marcador
           continue
         }
         inLineComment = true
+        segmentHasAnyContent = true
         continue
       }
 
       if (ch === '/' && next === '*') {
         inBlockComment = true
+        segmentHasAnyContent = true
         col++ // skip '*'
         continue
       }
@@ -414,6 +528,7 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
       if (ch === "'") {
         inSingleQuote = true
         // This is content — track for next-statement detection
+        segmentHasSqlContent = true
         if (awaitingNextStatement && nextContentLine === null) {
           nextContentLine = lineNumber
         }
@@ -422,6 +537,7 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
 
       if (ch === '"') {
         inDoubleQuote = true
+        segmentHasSqlContent = true
         if (awaitingNextStatement && nextContentLine === null) {
           nextContentLine = lineNumber
         }
@@ -430,6 +546,7 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
 
       if (ch === '`') {
         inBacktick = true
+        segmentHasSqlContent = true
         if (awaitingNextStatement && nextContentLine === null) {
           nextContentLine = lineNumber
         }
@@ -437,6 +554,13 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
       }
 
       if (ch === ';') {
+        resolveEndPending()
+        // `;` dentro de corpo BEGIN...END é interno ao CREATE PROCEDURE —
+        // não termina statement top-level (0013/0133/0139 em produção).
+        if (compoundDepth > 0) continue
+        // Corpo de statement único (sem BEGIN) termina no `;`.
+        compoundArmed = false
+        pendingCreate = false
         // End of a statement
         statementCount++
         statementsSinceLastBreakpoint++
@@ -447,6 +571,7 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
 
       // Any non-whitespace character is content
       if (!/\s/.test(ch)) {
+        segmentHasSqlContent = true
         if (awaitingNextStatement && nextContentLine === null) {
           nextContentLine = lineNumber
         }
@@ -464,6 +589,9 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
       // statementsSinceLastBreakpoint > 1, we have a violation.
     }
 
+    // Palavra no fim da linha não pode grudar na primeira da linha seguinte.
+    flushWord()
+
     // Check for multi-statement violation within this segment.
     // If we've seen > 1 statement since the last breakpoint, the 2nd statement
     // is orphaned.
@@ -474,10 +602,14 @@ export function analyzeStatementBreakpoints(sqlContent: string): {
     }
   }
 
+  flushWord()
+  resolveEndPending()
+  countUnterminatedStatement()
   // Breakpoint no fim do arquivo: o segmento final (após o último marcador)
-  // não tem statements → o drizzle executa uma query vazia e a migration
+  // não tem conteúdo algum → o drizzle executa uma query vazia e a migration
   // falha sem ser registrada (incidente task-p2-984, migration 0085).
-  if (breakpointCount > 0 && statementsSinceLastBreakpoint === 0 && emptySegmentLine === null) {
+  // Segmento final só de comentário ou com statement sem `;` é válido.
+  if (breakpointCount > 0 && statementsSinceLastBreakpoint === 0 && !segmentHasAnyContent && emptySegmentLine === null) {
     emptySegmentLine = lastBreakpointLine ?? lines.length
   }
 

@@ -1,8 +1,10 @@
 import { execFile } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   analyzeStatementBreakpoints,
@@ -555,6 +557,177 @@ describe('analyzeStatementBreakpoints', () => {
     expect(result.breakpointCount).toBe(0)
     expect(result.violationLine).toBeNull()
     expect(result.emptySegmentLine).toBeNull()
+  })
+
+  // Regressão subtarefa 2202 / migration 0139 (2026-12-15): o gate reprovava
+  // CREATE PROCEDURE com `;` internos no corpo BEGIN...END (falso
+  // missing_breakpoint) e cabeçalho só de comentário antes do primeiro
+  // breakpoint (falso empty_segment). 0013 e 0133 estão em produção com
+  // exatamente esses padrões — o corpo composto é UM statement MySQL.
+  it('aceita CREATE PROCEDURE com statements internos no corpo (padrão 0013/0139)', () => {
+    const sql = [
+      '-- Cabeçalho comentado da migration.',
+      '-- Segunda linha de comentário.',
+      '',
+      '--> statement-breakpoint',
+      '',
+      "ALTER TABLE `t1` MODIFY COLUMN `tipo` ENUM('A', 'B') NOT NULL;",
+      '--> statement-breakpoint',
+      'DROP PROCEDURE IF EXISTS `__bg_ensure_column_x`;',
+      '--> statement-breakpoint',
+      'CREATE PROCEDURE `__bg_ensure_column_x`(',
+      '  IN p_table VARCHAR(64)',
+      ')',
+      'BEGIN',
+      '  IF NOT EXISTS (',
+      '    SELECT 1 FROM information_schema.columns',
+      "    WHERE table_schema = DATABASE() AND table_name = p_table",
+      '  ) THEN',
+      "    SET @bg_sql = CONCAT('ALTER TABLE `', p_table, '` ADD COLUMN `c` bigint NULL');",
+      '    PREPARE bg_stmt FROM @bg_sql;',
+      '    EXECUTE bg_stmt;',
+      '    DEALLOCATE PREPARE bg_stmt;',
+      '  END IF;',
+      'END;',
+      '--> statement-breakpoint',
+      "CALL `__bg_ensure_column_x`('t1');",
+      '--> statement-breakpoint',
+      'DROP PROCEDURE `__bg_ensure_column_x`;',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(5)
+    expect(result.breakpointCount).toBe(5)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBeNull()
+  })
+
+  it('aceita corpo composto sem ; no END e statements sem terminador (padrão 0133)', () => {
+    const sql = [
+      '-- comentário de cabeçalho',
+      '--> statement-breakpoint',
+      'CREATE PROCEDURE `bg_migration_x`()',
+      'BEGIN',
+      '  IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = \'t1\') THEN',
+      '    ALTER TABLE `t1` ADD COLUMN `c` int NULL;',
+      '  END IF;',
+      'END',
+      '--> statement-breakpoint',
+      'CALL `bg_migration_x`()',
+      '--> statement-breakpoint',
+      'DROP PROCEDURE `bg_migration_x`',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(3)
+    expect(result.breakpointCount).toBe(3)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBeNull()
+  })
+
+  it('aceita BEGIN...END aninhado e END IF/END LOOP sem fechar o corpo', () => {
+    const sql = [
+      'CREATE PROCEDURE `p`()',
+      'BEGIN',
+      '  DECLARE i INT DEFAULT 0;',
+      '  BEGIN',
+      '    DECLARE j INT DEFAULT 0;',
+      '    SET j = j + 1;',
+      '  END;',
+      '  WHILE i < 3 DO',
+      '    SET i = i + 1;',
+      '  END WHILE;',
+      '  IF i > 0 THEN',
+      '    SET i = i - 1;',
+      '  END IF;',
+      'END;',
+      '--> statement-breakpoint',
+      'CALL `p`();',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(2)
+    expect(result.breakpointCount).toBe(1)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBeNull()
+  })
+
+  it('segmento só de comentário antes do primeiro breakpoint não é bloco vazio (0133 em produção)', () => {
+    const sql = [
+      '-- cabeçalho longo',
+      '-- com várias linhas; e ponto-e-vírgula',
+      '/* bloco também */',
+      '--> statement-breakpoint',
+      'CREATE TABLE `t1` (`id` INT NOT NULL);',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(1)
+    expect(result.breakpointCount).toBe(1)
+    expect(result.violationLine).toBeNull()
+    expect(result.emptySegmentLine).toBeNull()
+  })
+
+  it('breakpoints consecutivos continuam sendo bloco vazio (sem conteúdo SQL)', () => {
+    const sql = [
+      'CREATE TABLE `t1` (`id` INT NOT NULL);',
+      '--> statement-breakpoint',
+      '--> statement-breakpoint',
+      'INSERT INTO `t1` (`id`) VALUES (1);',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.emptySegmentLine).toBe(2)
+  })
+
+  it('breakpoint pendurado após procedure continua sendo bloco vazio', () => {
+    const sql = [
+      'CREATE PROCEDURE `p`()',
+      'BEGIN',
+      '  SELECT 1;',
+      'END;',
+      '--> statement-breakpoint',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(1)
+    expect(result.emptySegmentLine).toBe(5) // linha do marcador pendurado
+  })
+
+  it('estado de composto não vaza: statement top-level seguinte sem breakpoint ainda é violação', () => {
+    const sql = [
+      'CREATE PROCEDURE `p`()',
+      'BEGIN',
+      '  SELECT 1;',
+      'END;',
+      'INSERT INTO `t1` (`id`) VALUES (1);',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(2)
+    expect(result.violationLine).toBe(5)
+  })
+
+  it('CREATE TRIGGER de corpo único (sem BEGIN) termina no ; e não engole o próximo statement', () => {
+    const sql = [
+      'CREATE TRIGGER `trg` BEFORE INSERT ON `t1` FOR EACH ROW SET @a = 1;',
+      'INSERT INTO `t1` (`id`) VALUES (1);',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(2)
+    expect(result.violationLine).toBe(2)
+  })
+
+  it('CREATE TABLE não arma rastreamento de composto (palavra TABLE encerra o CREATE)', () => {
+    const sql = [
+      'CREATE TABLE `t1` (`id` INT NOT NULL);',
+      'CREATE TABLE `t2` (`id` INT NOT NULL);',
+    ].join('\n')
+    const result = analyzeStatementBreakpoints(sql)
+    expect(result.statementCount).toBe(2)
+    expect(result.violationLine).toBe(2)
+  })
+
+  it('migrations canônicas com procedure (0013/0133) passam no analyzer', () => {
+    for (const file of ['0013_motor_resource_queue.sql', '0133_motor_occurrences_escopo_unico.sql']) {
+      const sql = readFileSync(fileURLToPath(new URL(`../../migrations/${file}`, import.meta.url)), 'utf8')
+      const result = analyzeStatementBreakpoints(sql)
+      expect(result.violationLine, file).toBeNull()
+      expect(result.emptySegmentLine, file).toBeNull()
+    }
   })
 })
 
