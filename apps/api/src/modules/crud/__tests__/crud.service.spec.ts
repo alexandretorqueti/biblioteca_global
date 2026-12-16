@@ -887,7 +887,7 @@ describe("CrudService — eventos realtime no CRUD de tarefas/subtarefas", () =>
       })
     })
 
-    it("remover publica task.deleted com os dados do registro removido", async () => {
+    it("task-p2-1298/2213 (B7): remover tarefa do motor NÃO publica task.deleted sem confirmação do motor", async () => {
       const linhaRemovida = {
         id: 55,
         titulo: "Nova tarefa",
@@ -901,14 +901,10 @@ describe("CrudService — eventos realtime no CRUD de tarefas/subtarefas", () =>
 
       await service.remover(projetoGerente, "tarefas", 55)
 
-      expect(publicar).toHaveBeenCalledTimes(1)
-      const { ingress } = unicoEvento(publicar)
-      expect(ingress).toMatchObject({
-        type: "task.deleted",
-        projectId: 640,
-        taskId: 55,
-      })
-      expect(ingress).toHaveProperty("payload.id", 55)
+      // A fonte única do task.deleted é o outbox da API
+      // (GerenteAgentesService.excluirTarefa), publicado somente após o ok do
+      // DELETE /api/motor/task/:id. O CRUD genérico suprimiu o evento.
+      expect(publicar).not.toHaveBeenCalled()
     })
 
     it("criar tarefa com projeto_id (snake) → cria com sucesso e publica evento",

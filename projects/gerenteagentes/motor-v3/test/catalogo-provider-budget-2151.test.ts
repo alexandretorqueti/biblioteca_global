@@ -350,8 +350,11 @@ describe('pontos de rollout e fiação (regra da classe: todos os caminhos de um
   it('start.ts registra as primitivas e injeta a ponte nos três consumidores', () => {
     const start = readFileSync(START_FILE, 'utf8')
     expect(start).toMatch(/registerProviderBudgetPrimitives\(executor,/)
-    expect(start).toMatch(/new MySqlTaskCoordinatorRepository\(pool, realtime, \{[\s\S]*?\}, governedFailureHandler\)/)
-    expect(start).toMatch(/new MySqlDevelopmentExecutionRepository\(pool, realtime, governedFailureHandler\)/)
+    // B9 (task-p2-1298/2214): a ponte injetada é a fronteira durável; o nome da
+    // variável é `realtimeBoundary` — `realtime\w*` mantém a regressão robusta a
+    // renomeações sem aceitar outro objeto que não a ponte de realtime.
+    expect(start).toMatch(/new MySqlTaskCoordinatorRepository\(pool, realtime\w*, \{[\s\S]*?\}, governedFailureHandler\)/)
+    expect(start).toMatch(/new MySqlDevelopmentExecutionRepository\(pool, realtime\w*, governedFailureHandler\)/)
     expect(start).toMatch(/developmentRepositoryForBudgetPrimitives = developmentRepository/)
     expect(start).toMatch(/DevelopmentSessionRecoveryReconciler\([\s\S]*?governedFailureHandler,\s*\},\s*\)/)
   })

@@ -270,14 +270,60 @@ export class GerenteAgentesService {
     origem: 'usuario' | 'motor',
     payload?: unknown,
   ): Promise<void> {
-    await db.insert(tarefaEventos).values({
+    // task-p2-1298/2212 (B6): projeção realtime `history.entry.created` a
+    // partir do fato já persistido em `tarefa_eventos` (mesmo padrão A/B da
+    // subtarefa 1 — fato + outbox, publicação só depois). Best-effort: falha
+    // na projeção nunca reverte o fato. O id do evento é consultado logo
+    // após o insert para derivar o eventId determinístico `hist:<id>`.
+    // $returningId é opcional: mocks de teste podem não implementá-lo; sem o
+    // id do fato não há como derivar o eventId determinístico → sem projeção
+    // (o fato canônico permanece e a aba Histórico recarrega via REST).
+    const linha = await db.insert(tarefaEventos).values({
       tarefaId: Number(tarefa.id),
       tarefaExternalId: tarefa.externalId ?? null,
       evento,
       ator,
       origem,
       payload: payload ?? null,
-    });
+    }).$returningId?.().catch(() => null);
+    if (linha?.id != null) {
+      await this.projetarEventoHistorico({
+        id: Number(linha.id),
+        tarefaId: Number(tarefa.id),
+        tarefaExternalId: tarefa.externalId ?? null,
+        evento,
+        ator,
+        origem,
+        payload: payload ?? null,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  /**
+   * task-p2-1298/2212 (B6): projeção realtime de um fato de histórico já
+   * persistido como `history.entry.created`, via outbox da fronteira da API
+   * (mesmo padrão A/B da subtarefa 1). Best-effort: falha nunca reverte o
+   * fato canônico. O eventId determinístico `hist:<id>` é derivado do id do
+   * fato — reentrega/restart não duplica a entrada no front.
+   */
+  private async projetarEventoHistorico(fato: {
+    id: number;
+    tarefaId: number;
+    tarefaExternalId: string | null;
+    evento: string;
+    ator: string;
+    origem: 'usuario' | 'motor';
+    payload: unknown;
+    createdAt: string;
+  }): Promise<void> {
+    if (!this.realtimeBoundary) return;
+    try {
+      await this.realtimeBoundary.despacharHistorico(fato);
+    } catch {
+      // Best-effort: o fato canônico já está persistido; a projeção realtime
+      // é recarregável via REST (aba Histórico) e por snapshot de detalhe.
+    }
   }
 
   constructor(
@@ -2427,17 +2473,22 @@ export class GerenteAgentesService {
     const db = await this.dbDoMotor();
     const [tarefa] = await db.select().from(tarefas).where(eq(tarefas.id, tarefaId)).limit(1);
     if (!tarefa) throw new NotFoundException('Tarefa não encontrada');
-    // O evento é gravado antes da remoção e não tem FK, preservando a autoria.
-    if (this.realtimeBoundary) {
-      await this.realtimeBoundary.executar(db, tarefaId, async (tx, atual) => {
-        await this.registrarEvento(tx, atual, 'deleted', ator, 'usuario');
-      }, { type: 'task.deleted', force: true, payload: { actor: ator } });
-    } else {
-      await this.registrarEvento(db, tarefa, 'deleted', ator, 'usuario');
-    }
+    // task-p2-1298/2213 (B7): a exclusão é confirmada ANTES de qualquer
+    // emissão. O motor valida (tarefa/subtarefa em execução → 400) e remove
+    // os dados operacionais; só com resposta ok a API registra o fato
+    // 'deleted' (sem FK — o evento é gravado após a remoção e preserva a
+    // autoria) e emite `task.deleted` via outbox. Em rejeição do motor
+    // nenhum evento é publicado: o front mantém a tarefa.
     const motorId = tarefa.externalId || String(tarefa.id);
     const resp = await this.motorRequest('DELETE', `/api/motor/task/${encodeURIComponent(motorId)}`, undefined, this.motorHttpUrl);
     if (!resp.ok) throw new BadRequestException(`Motor rejeitou a exclusão (${resp.status}): ${resp.body.slice(0, 200)}`);
+    if (this.realtimeBoundary) {
+      await this.realtimeBoundary.executar(db, tarefaId, async (tx, atual) => {
+        await this.registrarEvento(tx, atual, 'deleted', ator, 'usuario');
+      }, { type: 'task.deleted', force: true, payload: { actor: ator }, tarefaSnapshot: tarefa });
+    } else {
+      await this.registrarEvento(db, tarefa, 'deleted', ator, 'usuario');
+    }
     return { id: tarefaId, deleted: true };
   }
 
@@ -3247,6 +3298,7 @@ export class GerenteAgentesService {
       throw new NotFoundException('Tarefa não encontrada');
     }
 
+    const createdAt = new Date();
     const mensagem = await db.transaction(async (tx) => {
       // A resposta só retoma uma análise quando a última intervenção do
       // analista ainda está aguardando esclarecimentos. Esta leitura e a
@@ -3290,35 +3342,59 @@ export class GerenteAgentesService {
           attempt: 0,
         });
       }
-      return { ...created, resumeRequested: ultima?.role === 'analyst' };
+      // task-p2-1298/2214 (B8): o evento do chat nasce no outbox DENTRO da
+      // mesma transação da mensagem (padrão A/B da fronteira). Sem boundary
+      // (testes unitários), mantém-se a publicação direta como fallback.
+      const eventoId = this.realtimeBoundary
+        ? await this.realtimeBoundary.agendarEvento(tx, {
+            taskId: tarefaId,
+            type: 'task.chat.message.created',
+            payload: {
+              id: created.id,
+              tarefaId,
+              role: 'user',
+              texto: normalizedText,
+              createdAt: createdAt.toISOString(),
+              managedProjectId: Number(tarefa.projetoId),
+            },
+          })
+        : null;
+      return { ...created, resumeRequested: ultima?.role === 'analyst', eventoId };
     });
 
     if (!mensagem) {
       throw new BadRequestException('Falha ao criar mensagem');
     }
 
-    const createdAt = new Date();
-    try {
-      this.realtime?.publicar({
-        eventId: randomUUID(),
-        occurredAt: createdAt.toISOString(),
-        source: 'gerenteagentes.chat',
-        // `projectId` roteia o WebSocket do tenant; o projeto gerenciado
-        // continua explícito no payload como `managedProjectId`.
-        projectId: REALTIME_TENANT_PROJECT_ID,
-        taskId: tarefaId,
-        type: 'task.chat.message.created',
-        payload: {
-          id: mensagem.id,
-          tarefaId,
-          role: 'user',
-          texto: normalizedText,
-          createdAt: createdAt.toISOString(),
-          managedProjectId: Number(tarefa.projetoId),
-        },
-      });
-    } catch (error) {
-      this.logger.warn(`Falha ao publicar evento realtime do chat da tarefa ${tarefaId}: ${error instanceof Error ? error.message : String(error)}`);
+    if (mensagem.eventoId && this.realtimeBoundary) {
+      // task-p2-1298/2214 (B8/B12): publicação em processo somente depois do
+      // commit, com marca `published`. Queda entre commit e publicação → o
+      // despachante do Motor recupera a linha `pending` (não é mais
+      // fire-and-forget); restart da API não re-entrega evento já publicado.
+      await this.realtimeBoundary.despachar(db, tarefaId, [mensagem.eventoId], 'gerenteagentes.chat');
+    } else {
+      try {
+        this.realtime?.publicar({
+          eventId: randomUUID(),
+          occurredAt: createdAt.toISOString(),
+          source: 'gerenteagentes.chat',
+          // `projectId` roteia o WebSocket do tenant; o projeto gerenciado
+          // continua explícito no payload como `managedProjectId`.
+          projectId: REALTIME_TENANT_PROJECT_ID,
+          taskId: tarefaId,
+          type: 'task.chat.message.created',
+          payload: {
+            id: mensagem.id,
+            tarefaId,
+            role: 'user',
+            texto: normalizedText,
+            createdAt: createdAt.toISOString(),
+            managedProjectId: Number(tarefa.projetoId),
+          },
+        });
+      } catch (error) {
+        this.logger.warn(`Falha ao publicar evento realtime do chat da tarefa ${tarefaId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
 
     // Entrega best-effort na sessão já aberta pelo analista. Fica fora do
@@ -3404,18 +3480,36 @@ export class GerenteAgentesService {
       });
       if (resposta) {
         const respostaTexto = String(resposta.content).trim();
-        const [created] = await db.insert(tarefaChats).values({ tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: new Date() }).$returningId();
-        if (created) {
-          const createdAt = new Date();
-          try {
-            this.realtime?.publicar({
-              eventId: randomUUID(), occurredAt: createdAt.toISOString(), source: 'gerenteagentes.chat',
-              // Roteamento pelo tenant da Biblioteca; projeto gerenciado no payload.
-              projectId: REALTIME_TENANT_PROJECT_ID, taskId: tarefa.id, type: 'task.chat.message.created',
-              payload: { id: created.id, tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: createdAt.toISOString(), managedProjectId: Number(tarefa.projetoId) },
-            });
-          } catch (error) {
-            this.logger.warn(`Falha ao publicar evento realtime da resposta do analista na tarefa ${tarefa.id}: ${error instanceof Error ? error.message : String(error)}`);
+        // task-p2-1298/2214 (B8): resposta do analista e evento nascem juntos
+        // na mesma transação; publicação em processo só após o commit, com
+        // marca `published` (B12). Sem boundary → publicação direta legada.
+        const criado = await db.transaction(async (tx) => {
+          const [novo] = await tx.insert(tarefaChats).values({ tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: new Date() }).$returningId();
+          if (!novo) return null;
+          const eventoId = this.realtimeBoundary
+            ? await this.realtimeBoundary.agendarEvento(tx, {
+                taskId: tarefa.id,
+                type: 'task.chat.message.created',
+                payload: { id: novo.id, tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: new Date().toISOString(), managedProjectId: Number(tarefa.projetoId) },
+              })
+            : null;
+          return { id: novo.id, eventoId };
+        });
+        if (criado) {
+          if (criado.eventoId && this.realtimeBoundary) {
+            await this.realtimeBoundary.despachar(db, tarefa.id, [criado.eventoId], 'gerenteagentes.chat');
+          } else {
+            const createdAt = new Date();
+            try {
+              this.realtime?.publicar({
+                eventId: randomUUID(), occurredAt: createdAt.toISOString(), source: 'gerenteagentes.chat',
+                // Roteamento pelo tenant da Biblioteca; projeto gerenciado no payload.
+                projectId: REALTIME_TENANT_PROJECT_ID, taskId: tarefa.id, type: 'task.chat.message.created',
+                payload: { id: criado.id, tarefaId: tarefa.id, role: 'analyst', texto: respostaTexto, createdAt: createdAt.toISOString(), managedProjectId: Number(tarefa.projetoId) },
+              });
+            } catch (error) {
+              this.logger.warn(`Falha ao publicar evento realtime da resposta do analista na tarefa ${tarefa.id}: ${error instanceof Error ? error.message : String(error)}`);
+            }
           }
         }
         return;
@@ -4478,6 +4572,64 @@ export class GerenteAgentesService {
       if (e instanceof BadRequestException) throw e;
       throw new BadRequestException(`Motor indisponível: ${e instanceof Error ? e.message : String(e)}`);
     }
+  }
+
+  /**
+   * task-p2-1298/2212 (B5): snapshot de detalhe para o canal WS `task`
+   * (`task_snapshot`, contrato §4.2). Reutiliza os builders REST existentes
+   * (motorDetailTarefa/listarSubtarefas/listarChatTarefa/listarEventosTarefa/
+   * listarOperacoesMotorTarefa/diagnosticoDeploy) — mesma fonte de verdade da
+   * carga REST, mantendo o detalhe inicial coerente sem refresh manual.
+   * `projectId` é o TENANT que roteia o canal (640); a identidade de projeto
+   * da tarefa viaja em `managedProjectId` (convenção da subtarefa 1).
+   * Retorna null quando a tarefa não pertence ao tenant (FORBIDDEN_SUBSCRIPTION).
+   */
+  async snapshotDetalheTarefa(projectId: number, tarefaId: number) {
+    const db = await this.dbDoMotor();
+    const [tarefa] = await db
+      .select()
+      .from(tarefas)
+      .where(and(eq(tarefas.id, tarefaId), eq(tarefas.projetoId, projectId)))
+      .limit(1);
+    if (!tarefa) return null;
+    const projeto: ProjetoResumo = { id: projectId, nome: '', slug: '', perfil: 'admin' as ProjetoResumo['perfil'] };
+    const [detalhe, subtarefas, chat, eventos, operacoes, diagnostics] = await Promise.all([
+      this.motorDetailTarefa(projeto, tarefaId).catch(() => null) as Promise<{ task?: Record<string, unknown> } | null>,
+      this.listarSubtarefas(projeto, tarefaId).catch(() => []),
+      this.listarChatTarefa(projeto, tarefaId).catch(() => []),
+      this.listarEventosTarefa(projeto, tarefaId).catch(() => ({ eventos: [] })),
+      this.listarOperacoesMotorTarefa(projeto, tarefaId).catch(() => []),
+      this.diagnosticoDeploy(projeto).catch(() => null),
+    ]);
+    const history = Array.isArray(eventos?.eventos)
+      ? eventos.eventos.map((evento: any) => ({
+          id: Number(evento.id),
+          at: evento.createdAt instanceof Date ? evento.createdAt.toISOString() : String(evento.createdAt ?? ''),
+          type: String(evento.evento ?? ''),
+          evento: evento.evento,
+          ator: evento.ator,
+          origem: evento.origem,
+          payload: typeof evento.payload === 'object' && evento.payload !== null ? evento.payload : {},
+        }))
+      : [];
+    const activities = Array.isArray(operacoes)
+      ? operacoes.map((operacao: any) => ({
+          operationId: operacao.operationId,
+          phase: operacao.phase,
+          outcome: operacao.outcome,
+          createdAt: operacao.createdAt instanceof Date ? operacao.createdAt.toISOString() : String(operacao.createdAt ?? ''),
+        }))
+      : [];
+    return {
+      projectId,
+      taskId: tarefaId,
+      task: detalhe?.task ?? {},
+      subtasks: Array.isArray(subtarefas) ? subtarefas : [],
+      activities,
+      diagnostics: diagnostics ? [diagnostics as Record<string, unknown>] : [],
+      history,
+      chat,
+    };
   }
 
   async listarSubtarefas(projeto: ProjetoResumo, tarefaId: number) {
@@ -5815,71 +5967,187 @@ export class GerenteAgentesService {
   }
 
   /**
-   * Constrói o snapshot do Mapa de Agentes para um projeto.
-   * Consulta todas as tarefas do projeto e seus contadores.
+   * Constrói o snapshot do Mapa de Agentes (contrato §4.1, task-p2-1298/2210).
+   *
+   * Escopo decidido e registrado no contrato: o canal `map` é roteado pelo
+   * TENANT da Biblioteca (`projectId` = projeto do tenant, ex.: 640) e o
+   * snapshot permanece GLOBAL por tenant. A identidade de projeto de cada
+   * tarefa viaja em `managedProjectId` (`tarefas.projeto_id`) — o front usa
+   * esse campo e NUNCA o `projectId` do envelope (bug B1).
+   *
+   * Status/capacityWait são derivados em LOTE por SQL agregado (2 queries),
+   * replicando a precedência canônica de
+   * `RealtimeMutationBoundaryService.status`/`DerivedTaskStatusResolver`.
+   * Não há mais 1 HTTP ao motor por tarefa (bug B3).
    */
   async construirSnapshotMapa(projectId: number): Promise<AgentMapSnapshot> {
     const db = await this.dbDoMotor();
     const tarefasDoProjeto = await db
       .select({
         id: tarefas.id,
+        projetoId: tarefas.projetoId,
         titulo: tarefas.titulo,
         externalId: tarefas.externalId,
         pausedAt: tarefas.pausedAt,
         updatedAt: tarefas.updatedAt,
       })
       .from(tarefas);
+    const tarefaIds = tarefasDoProjeto.map((tarefa) => Number(tarefa.id));
 
-    const tasksWithStatus = await Promise.all(
-      tarefasDoProjeto.map(async (tarefa) => {
-        const motorId = tarefa.externalId || `task-${tarefa.id}`;
-        let status = 'planned';
-        try {
-          const resp = await this.motorRequest(
-            'GET',
-            `/api/motor/task/${encodeURIComponent(motorId)}`,
-            null,
-            this.motorHttpUrl,
-          );
-          if (resp.ok) {
-            const motorTask = JSON.parse(resp.body) as {
-              status?: string;
-              capacityWait?: NonNullable<AgentMapSnapshot['tasks'][number]['capacityWait']> | null;
-            };
-            status = motorTask.status || 'planned';
-            return {
-              taskId: tarefa.id,
-              title: tarefa.titulo || undefined,
-              status,
-              updatedAt: tarefa.updatedAt?.toISOString(),
-              capacityWait: motorTask.capacityWait ?? null,
-            };
-          }
-        } catch {
-          // Fallback: usa status derivado local
-        }
-        return {
-          taskId: tarefa.id,
-          title: tarefa.titulo || undefined,
-          status,
-          updatedAt: tarefa.updatedAt?.toISOString(),
-          capacityWait: null,
-        };
-      }),
-    );
+    // Query 1 — fatos por tarefa (precedência canônica: terminal > monitor_fix >
+    // paused > analyzing > awaiting_clarification > blocked > subtarefas).
+    // `deploy_swap`/`setup_*` existem no motor desde a migration 0125.
+    const fatosPorTarefa = new Map<number, Record<string, unknown>>();
+    if (tarefaIds.length > 0) {
+      const [fatosRows] = await db.execute(
+        sql`SELECT t.id AS tarefaId, t.paused_at AS pausedAt, t.resource_wait_key AS resourceWaitKey,
+                  f.terminal_status AS terminalStatus, f.analysis_started_at AS analysisStartedAt,
+                  f.clarification_pending_at AS clarificationPendingAt, f.integration_confirmed_at AS integrationConfirmedAt,
+                  f.capacity_wait_phase AS capacityWaitPhase, f.capacity_wait_reason_code AS capacityWaitReasonCode,
+                  f.capacity_wait_limit_scope AS capacityWaitLimitScope, f.capacity_wait_limit_value AS capacityWaitLimitValue,
+                  f.capacity_wait_provider AS capacityWaitProvider, f.capacity_wait_retry_at AS capacityWaitRetryAt,
+                  f.capacity_wait_setup_state AS capacityWaitSetupState, f.capacity_wait_setup_error AS capacityWaitSetupError,
+                  f.capacity_wait_detail AS capacityWaitDetail,
+                  EXISTS(SELECT 1 FROM tarefa_contextos_execucao cix WHERE cix.tarefa_id = t.id AND cix.estado = 'awaiting_human') AS awaitingInteraction,
+                  EXISTS(SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL) AS hasActiveBlocker,
+                  EXISTS(SELECT 1 FROM deploy_requests d WHERE d.tarefa_id = t.id AND d.status = 'succeeded') AS deploySucceeded,
+                  EXISTS(SELECT 1 FROM deploy_requests d WHERE d.tarefa_id = t.id AND d.status = 'failed') AS deployFailed,
+                  EXISTS(SELECT 1 FROM deploy_requests d WHERE d.tarefa_id = t.id AND d.status = 'cancelled' AND d.last_error LIKE 'Adjudica\u00e7\u00e3o administrativa sem deploy%') AS administrativeDeployCancelled,
+                  EXISTS(SELECT 1 FROM motor_active_executions mae WHERE mae.tarefa_id = t.id AND mae.phase = 'monitor' AND mae.expires_at > NOW()) AS activeMonitorFix
+             FROM tarefas t
+             LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id
+            WHERE t.id IN (${sql.join(tarefaIds.map((id) => sql.raw(String(id))), sql.raw(', '))})`,
+      );
+      for (const row of fatosRows as unknown as Array<Record<string, unknown>>) {
+        fatosPorTarefa.set(Number(row.tarefaId), row);
+      }
+
+      // Query 2 — agregação das subtarefas por tarefa (1 query para todas).
+      const [subRows] = await db.execute(
+        sql`SELECT s.tarefa_id AS tarefaId, s.status,
+                  (s.completion_kind = 'code_change' OR s.workspace_status = 'integrated') AS integratedCode,
+                  (s.completion_kind IS NOT NULL AND s.completion_kind IN ('analysis','no_code_change','external_operation')) AS nonCodeKind
+             FROM subtarefas s
+            WHERE s.tarefa_id IN (${sql.join(tarefaIds.map((id) => sql.raw(String(id))), sql.raw(', '))})`,
+      );
+      for (const row of subRows as unknown as Array<Record<string, unknown>>) {
+        const tarefaId = Number(row.tarefaId);
+        if (!fatosPorTarefa.has(tarefaId)) fatosPorTarefa.set(tarefaId, { id: tarefaId });
+        const agregado = (fatosPorTarefa.get(tarefaId) as Record<string, unknown> & { subtaskStatuses?: string[] });
+        agregado.subtaskStatuses = agregado.subtaskStatuses ?? [];
+        agregado.subtaskStatuses.push(String(row.status ?? ''));
+        agregado.hasIntegratedCode = Boolean(row.integratedCode) || agregado.hasIntegratedCode;
+        agregado.allNonCode = agregado.allNonCode === undefined ? Boolean(row.nonCodeKind) : agregado.allNonCode && Boolean(row.nonCodeKind);
+      }
+    }
+
+    const tasksWithStatus = tarefasDoProjeto.map((tarefa) => {
+      const fatos: Record<string, unknown> = fatosPorTarefa.get(Number(tarefa.id)) ?? {};
+      const subtaskStatuses = (fatos.subtaskStatuses as string[] | undefined) ?? [];
+      // A precedência usa `paused_at` da LINHA FATO (mesma query agregada);
+      // `tarefa.pausedAt` (seleção Drizzle) fica apenas como fallback defensivo.
+      const pausedAt = (fatos.pausedAt as Date | null | undefined) ?? tarefa.pausedAt;
+      const status = this.derivarStatusTarefaSnapshot(fatos, pausedAt, subtaskStatuses);
+      return {
+        taskId: Number(tarefa.id),
+        title: tarefa.titulo || undefined,
+        status,
+        managedProjectId: Number(tarefa.projetoId),
+        updatedAt: tarefa.updatedAt?.toISOString(),
+        capacityWait: this.derivarCapacityWaitSnapshot(fatos, status),
+        counters: {
+          total: subtaskStatuses.length,
+          pending: subtaskStatuses.filter((s) => ['pending', 'queued', 'planned'].includes(s)).length,
+          running: subtaskStatuses.filter((s) => ['running', 'delivered', 'verifying'].includes(s)).length,
+          completed: subtaskStatuses.filter((s) => ['verified', 'superseded'].includes(s)).length,
+          failed: subtaskStatuses.filter((s) => ['failed', 'blocked'].includes(s)).length,
+        },
+      };
+    });
 
     const counters = {
       total: tasksWithStatus.length,
       pending: tasksWithStatus.filter(t => t.status === 'planned' || t.status === 'paused').length,
       running: tasksWithStatus.filter(t => t.status === 'running' || t.status === 'analyzing' || t.status === 'executing').length,
-      completed: tasksWithStatus.filter(t => t.status === 'completed' || t.status === 'verified').length,
-      failed: tasksWithStatus.filter(t => t.status === 'failed' || t.status === 'cancelled').length,
+      completed: tasksWithStatus.filter(t => ['completed', 'verified', 'closed', 'deployed'].includes(t.status)).length,
+      failed: tasksWithStatus.filter(t => t.status === 'failed' || t.status === 'cancelled' || t.status === 'motor_fix').length,
     };
 
     return {
       projectId,
       tasks: tasksWithStatus,
       counters,
+    };
+  }
+
+  /**
+   * Derivação SQL-equivalente do status canônico da tarefa para o snapshot do
+   * mapa. Replíca a precedência de `RealtimeMutationBoundaryService.status` e
+   * `DerivedTaskStatusResolver.resolve` sobre os fatos já agregados em lote —
+   * sem HTTP ao motor por tarefa (bug B3).
+   */
+  private derivarStatusTarefaSnapshot(
+    fatos: Record<string, unknown>,
+    pausedAt: Date | null,
+    subtaskStatuses: string[],
+  ): string {
+    const terminal = String(fatos.terminalStatus ?? '').toLowerCase();
+    if (['cancelled', 'failed', 'motor_fix'].includes(terminal)) return terminal;
+    if (terminal === 'completed' && subtaskStatuses.length === 0) return 'closed';
+    if (Number(fatos.activeMonitorFix ?? 0) === 1) return 'motor_fix';
+    const resourceWait = fatos.resourceWaitKey == null || fatos.resourceWaitKey === '';
+    if (pausedAt && resourceWait) {
+      const allApproved = subtaskStatuses.length > 0 && subtaskStatuses.every((s) => ['verified', 'superseded'].includes(s));
+      if (Number(fatos.deploySucceeded ?? 0) === 1) return 'deployed';
+      if (allApproved && fatos.integrationConfirmedAt != null) return this.statusCompletaSnapshot(fatos, subtaskStatuses);
+      if (allApproved && Number(fatos.deployFailed ?? 0) === 1) return 'completed';
+      if (subtaskStatuses.length === 0) return 'draft';
+      return 'paused';
+    }
+    if (fatos.analysisStartedAt && subtaskStatuses.length === 0) return 'analyzing';
+    if (fatos.clarificationPendingAt) return 'awaiting_clarification';
+    if (Number(fatos.awaitingInteraction ?? 0) === 1) return 'awaiting_interaction';
+    if (Number(fatos.hasActiveBlocker ?? 0) === 1) return 'blocked';
+    if (subtaskStatuses.includes('failed')) return 'failed';
+    if (subtaskStatuses.includes('blocked')) return 'blocked';
+    if (subtaskStatuses.some((s) => ['running', 'delivered', 'verifying'].includes(s))) return 'running';
+    if (Number(fatos.deploySucceeded ?? 0) === 1) return 'deployed';
+    const allApproved = subtaskStatuses.length > 0 && subtaskStatuses.every((s) => ['verified', 'superseded'].includes(s));
+    if (allApproved && fatos.integrationConfirmedAt != null) return this.statusCompletaSnapshot(fatos, subtaskStatuses);
+    if (allApproved && Number(fatos.deployFailed ?? 0) === 1) return 'completed';
+    if (pausedAt && resourceWait) return 'paused';
+    return subtaskStatuses.length > 0 ? 'ready' : 'planned';
+  }
+
+  /** `completed` vs `closed` quando todas as subtarefas foram aprovadas. */
+  private statusCompletaSnapshot(fatos: Record<string, unknown>, subtaskStatuses: string[]): string {
+    if (Number(fatos.administrativeDeployCancelled ?? 0) === 1) return 'closed';
+    const temCodigoIntegrado = subtaskStatuses.length > 0 && Boolean(fatos.hasIntegratedCode);
+    const todasExplicitamenteNaoCodigo = subtaskStatuses.length > 0 && Boolean(fatos.allNonCode);
+    return !temCodigoIntegrado && todasExplicitamenteNaoCodigo ? 'closed' : 'completed';
+  }
+
+  /**
+   * Espera de capacidade projetada para o snapshot: mesma guarda defensiva do
+   * endpoint do motor (tarefa terminal nunca projeta espera — incidentes
+   * 1023/1047). Lida da tabela física `task_runtime_facts` via SQL bruto,
+   * pois as colunas `capacity_wait_*` não estão no registro Drizzle.
+   */
+  private derivarCapacityWaitSnapshot(fatos: Record<string, unknown>, status: string): AgentMapSnapshot['tasks'][number]['capacityWait'] {
+    const terminal = String(fatos.terminalStatus ?? '').toLowerCase();
+    if (terminal !== '' || ['completed', 'closed', 'deployed', 'cancelled', 'failed', 'motor_fix'].includes(status)) return null;
+    const phase = fatos.capacityWaitPhase == null || fatos.capacityWaitPhase === '' ? null : String(fatos.capacityWaitPhase);
+    if (!phase) return null;
+    return {
+      phase: phase as 'analysis' | 'development',
+      reasonCode: String(fatos.capacityWaitReasonCode ?? 'global_limit') as NonNullable<AgentMapSnapshot['tasks'][number]['capacityWait']>['reasonCode'],
+      limitScope: String(fatos.capacityWaitLimitScope ?? 'global') as NonNullable<AgentMapSnapshot['tasks'][number]['capacityWait']>['limitScope'],
+      limitValue: Number(fatos.capacityWaitLimitValue ?? 0),
+      provider: fatos.capacityWaitProvider == null ? null : String(fatos.capacityWaitProvider),
+      retryAt: fatos.capacityWaitRetryAt == null ? null : new Date(String(fatos.capacityWaitRetryAt)).toISOString(),
+      setupState: fatos.capacityWaitSetupState == null ? null : String(fatos.capacityWaitSetupState) as NonNullable<AgentMapSnapshot['tasks'][number]['capacityWait']>['setupState'],
+      setupError: fatos.capacityWaitSetupError == null ? null : String(fatos.capacityWaitSetupError),
+      detail: fatos.capacityWaitDetail == null ? null : String(fatos.capacityWaitDetail),
     };
   }
 

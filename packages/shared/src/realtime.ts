@@ -48,23 +48,38 @@ const taskCountersSchema = z.object({
 
 const capacityWaitSchema = z.object({
   phase: z.enum(["analysis", "development"]),
-  reasonCode: z.enum(["global_limit", "project_limit", "provider_limit", "model_cooldown", "setup_not_verified", "deploy_drain", "priority_hold"]),
+  // `deploy_swap` existe no motor (TaskCoordinator.reasonCode) desde a
+  // migration 0125; o contrato não podia rejeitá-lo sem quebrar snapshots.
+  reasonCode: z.enum(["global_limit", "project_limit", "provider_limit", "model_cooldown", "setup_not_verified", "deploy_drain", "deploy_swap", "priority_hold"]),
   limitScope: z.enum(["global", "project", "provider", "model"]),
   limitValue: z.number().int().nonnegative(),
   provider: z.string().nullable(),
   retryAt: z.string().nullable().optional(),
+  setupState: z.enum(["setup_faltando", "setup_failed", "setup_em_andamento", "setup_bloqueado"]).nullish(),
+  setupError: z.string().nullish(),
+  detail: z.string().nullish(),
 })
 
 const taskSummarySchema = z.object({
   taskId: z.number().int().positive(),
   title: z.string().optional(),
   status: z.string(),
+  /**
+   * Projeto gerenciado da tarefa (`tarefas.projeto_id`), distinto do `projectId`
+   * do envelope/snapshot — este é o projeto do TENANT que roteia o WebSocket
+   * (ex.: 640). O Mapa de Agentes usa `managedProjectId` como identidade de
+   * projeto da tarefa (contrato §4.1, subtarefa task-p2-1298/2210 — bug B1).
+   * Opcional para não quebrar emissores antigos; o front mantém o projeto
+   * anterior quando ausente.
+   */
+  managedProjectId: z.number().int().positive().optional(),
   counters: taskCountersSchema.optional(),
   updatedAt: z.string().datetime().optional(),
   capacityWait: capacityWaitSchema.nullable().optional(),
 })
 
 export const agentMapSnapshotSchema = z.object({
+  /** Projeto do TENANT que roteia o canal (não é o projeto gerenciado das tarefas). */
   projectId: z.number().int().positive(),
   tasks: z.array(taskSummarySchema),
   counters: taskCountersSchema,

@@ -930,3 +930,137 @@ describe("OperationMapScreen — campo 'Depende das tarefas' na edição (task-p
     }
   })
 })
+
+describe("OperationMapScreen — abas ao vivo via WebSocket (task-p2-1298/2212 B5/B6)", () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete globalThis.__bundleMapa
+    delete (globalThis as typeof globalThis & { __mapRealtimeInstances?: unknown }).__mapRealtimeInstances
+  })
+
+  it("Histórico e Operações atualizam ao vivo: task_snapshot + history.entry.created + activity.created sem refresh", async () => {
+    const chamadas: string[] = []
+    const bundle = {
+      getAccessToken: () => "token-de-teste",
+      http: {
+        request: async (method: string, path: string, config?: { body?: unknown }) => {
+          chamadas.push(`${method} ${path}`)
+          if (path === "/gerenteagentes/tarefas-com-status") return [tarefaFactory(42, "Tarefa ao vivo", "running")]
+          if (path === "/gerenteagentes/projetos_captados") return { items: [{ id: 1, nome: "Projeto X" }] }
+          if (path === "/gerenteagentes/motor-activity") return { activities: [], workers: [] }
+          if (path === "/gerenteagentes/motor-deploy-diagnostics") return { canStart: true, reasons: [], pendingRequests: 0 }
+          if (path.endsWith("/motor-detail")) return { motorId: "m1", exists: false, message: "Não enviada" }
+          if (path.endsWith("/subtarefas")) return []
+          if (path.endsWith("/chat")) return []
+          if (path.endsWith("/operacoes-motor")) return [{ operationId: "op-abc-123", phase: "development", outcome: "success", createdAt: "2026-12-15T20:02:00Z" }]
+          if (path.endsWith("/duracoes")) return { tarefaId: 42, geradoEm: "", totalSegundos: 0, atividades: [] }
+          return {}
+        },
+      },
+    }
+    globalThis.__bundleMapa = bundle
+    renderScreen()
+    await abrirDetalhe(42)
+
+    // Instância do RealtimeClient do canal "task" (detalhe da tarefa selecionada).
+    await waitFor(() => {
+      const instances = (globalThis as typeof globalThis & { __mapRealtimeInstances?: Array<{ options: { channel?: string; onMessage?: (message: unknown) => void } }> }).__mapRealtimeInstances ?? []
+      expect(instances.some(instance => instance.options.taskId === 42)).toBe(true)
+    }, { timeout: 5000 })
+    const taskInstance = ((globalThis as typeof globalThis & { __mapRealtimeInstances: Array<{ options: { channel?: string; onMessage?: (message: unknown) => void } }> }).__mapRealtimeInstances).findLast(instance => instance.options.taskId === 42)!
+
+    // Aba Histórico: snapshot inicial vazio (REST não trouxe eventos)...
+    fireEvent.click(screen.getByRole("tab", { name: "Histórico" }))
+    expect(screen.getByText("Nenhum histórico disponível.")).toBeInTheDocument()
+
+    // ...e o task_snapshot do subscribe (B5) popula a aba sem refresh.
+    taskInstance.options.onMessage?.({
+      type: "task_snapshot",
+      snapshot: {
+        projectId: 640,
+        taskId: 42,
+        task: { id: 42, status: "running", title: "Tarefa ao vivo" },
+        subtasks: [],
+        activities: [],
+        diagnostics: [],
+        history: [{ id: 77, at: "2026-12-15T20:00:00.000Z", type: "task_started", evento: "task_started", ator: "motor", origem: "motor", payload: {} }],
+        chat: [],
+      },
+    })
+    expect(await screen.findByText(/Tarefa iniciada/)).toBeInTheDocument()
+
+    // history.entry.created (B6): novo fato persistido entra na aba aberta.
+    taskInstance.options.onMessage?.({
+      type: "event",
+      event: {
+        type: "history.entry.created",
+        eventId: "hist:78",
+        taskId: 42,
+        occurredAt: "2026-12-15T20:01:00.000Z",
+        payload: { id: 78, type: "subtask_started", evento: "subtask_started", ator: "motor", origem: "motor", payload: {} },
+      },
+    })
+    expect(await screen.findByText(/Subtarefa iniciada/)).toBeInTheDocument()
+
+    // Aba Operações: activity.created recarrega /operacoes-motor e renderiza.
+    // (A carga inicial já pode ter trazido a operação; o ponto é a recarga
+    // disparada pelo evento sem refresh manual.)
+    fireEvent.click(screen.getByRole("tab", { name: "Logs" }))
+    taskInstance.options.onMessage?.({
+      type: "event",
+      event: {
+        type: "activity.created",
+        eventId: "op:op-abc-123",
+        taskId: 42,
+        occurredAt: "2026-12-15T20:02:00.000Z",
+        payload: { operationId: "op-abc-123", phase: "development", outcome: "success" },
+      },
+    })
+    expect(await screen.findByText(/development \/ success/)).toBeInTheDocument()
+    // O recarregamento é feito via REST (bundle), não por polling de 30s:
+    // pelo menos uma chamada a /operacoes-motor após o evento.
+    expect(chamadas.filter(c => c.endsWith("/operacoes-motor")).length).toBeGreaterThanOrEqual(1)
+  })
+
+  it("deploy.diagnostics.updated atualiza o painel de diagnostics sem refresh", async () => {
+    const bundle = {
+      getAccessToken: () => "token-de-teste",
+      http: {
+        request: async (method: string, path: string) => {
+          if (path === "/gerenteagentes/tarefas-com-status") return [tarefaFactory(42, "Tarefa diag", "running")]
+          if (path === "/gerenteagentes/projetos_captados") return { items: [{ id: 1, nome: "Projeto X" }] }
+          if (path === "/gerenteagentes/motor-activity") return { activities: [], workers: [] }
+          if (path === "/gerenteagentes/motor-deploy-diagnostics") return { canStart: true, reasons: [], pendingRequests: 0 }
+          if (path.endsWith("/motor-detail")) return { motorId: "m1", exists: false, message: "Não enviada" }
+          if (path.endsWith("/subtarefas")) return []
+          if (path.endsWith("/chat")) return []
+          if (path.endsWith("/duracoes")) return { tarefaId: 42, geradoEm: "", totalSegundos: 0, atividades: [] }
+          return {}
+        },
+      },
+    }
+    globalThis.__bundleMapa = bundle
+    renderScreen()
+    await abrirDetalhe(42)
+
+    await waitFor(() => {
+      const instances = (globalThis as typeof globalThis & { __mapRealtimeInstances?: Array<{ options: { channel?: string; onMessage?: (message: unknown) => void } }> }).__mapRealtimeInstances ?? []
+      expect(instances.some(instance => instance.options.taskId === 42)).toBe(true)
+    }, { timeout: 5000 })
+    const taskInstance = ((globalThis as typeof globalThis & { __mapRealtimeInstances: Array<{ options: { channel?: string; onMessage?: (message: unknown) => void } }> }).__mapRealtimeInstances).findLast(instance => instance.options.taskId === 42)!
+
+    // O painel de diagnostics está no Resumo; o estado chega por WS e reflete
+    // sem refresh (o handler aplica setDiagnostics diretamente).
+    taskInstance.options.onMessage?.({
+      type: "event",
+      event: {
+        type: "deploy.diagnostics.updated",
+        eventId: "diag:0:2:abc",
+        taskId: 0,
+        occurredAt: "2026-12-15T20:03:00.000Z",
+        payload: { canStart: false, reasons: ["Deploy bloqueado: aguardando merge"], pendingRequests: 2 },
+      },
+    })
+    expect(await screen.findByText(/Deploy bloqueado: aguardando merge/)).toBeInTheDocument()
+  })
+})

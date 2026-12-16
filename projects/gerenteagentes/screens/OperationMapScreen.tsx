@@ -36,7 +36,8 @@ import TaskCodeViewer from "./TaskCodeViewer"
 import { useDetailPanelResize } from "./DetailPanelResize"
 import OperationalFeedPanel from "./OperationalFeedPanel"
 import FuncionalidadesPanel from "./FuncionalidadesPanel"
-import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot } from "./operational-feed-adapter"
+import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot, resolveFeedItemProjectId } from "./operational-feed-adapter"
+import { mergeSnapshotTaskIntoTask, taskFromCreatedEvent } from "./map-task-merge"
 import { REVIEW_PENALIDADES, type CalibracaoRevisaoItem, type CalibracaoRevisaoPenalidade, type DistribuicaoRodadasItem } from "../api/calibracao-revisao"
 import { formatarPercent } from "../api/calibracao-modelos"
 
@@ -298,6 +299,11 @@ export default function OperationMapScreen() {
   const [mapRealtime, setMapRealtime] = useState<"connecting" | "open" | "closed">("closed")
   const [mapRecovered, setMapRecovered] = useState(false)
   const mapProjectRef = useRef<number | null>(null)
+  // Cursor de sequência do canal "map" (B2). Escrito a cada mensagem com
+  // `currentSequence` (subscribed/snapshot) e a cada evento entregue no canal,
+  // para que a recriação do efeito (troca de projeto/seleção) reconecte com
+  // `lastSequence` coerente — antes a ref nunca era escrita e o resume entre
+  // recriações do efeito não funcionava.
   const mapLastSequenceRef = useRef<number | undefined>(undefined)
   const [timezone, setTimezone] = useState<string>(DEFAULT_TIMEZONE)
   // Calibração da revisão (task-p2-1237, subtarefa 3): agregados de
@@ -491,6 +497,12 @@ export default function OperationMapScreen() {
   // subsequentes atualizam a lista localmente. replay_unavailable dispara
   // uma única reconciliação REST (sem iniciar polling).
   const mapProjectId = tasks.find(task => task.id === selectedId)?.projetoId ?? tasks[0]?.projetoId ?? null
+  // B11 (task-p2-1298/2215): espelho de selectedId para o handler do canal map.
+  // O selectedId cru nas deps recriava o socket a cada seleção (ticket + snapshot
+  // N+1 repetidos); o efeito agora depende apenas do projeto (mapProjectId) e o
+  // handler lê a seleção corrente por ref — precedente openTaskRef (1774).
+  const mapSelectedIdRef = useRef<number | "">("")
+  useEffect(() => { mapSelectedIdRef.current = selectedId }, [selectedId])
   useEffect(() => {
     if (!bundle || mapProjectId == null) { setMapRealtime("closed"); return }
     const projectId = mapProjectId
@@ -504,6 +516,12 @@ export default function OperationMapScreen() {
       onStatusChange: status => { if (!disposed && mapProjectRef.current === projectId) setMapRealtime(status) },
       onMessage: message => {
         if (disposed || mapProjectRef.current !== projectId) return
+        // B2: mantém o cursor do canal map em sincronia com o servidor.
+        // Regressão de sequência (restart) já é tratada no RealtimeClient
+        // (reset do lastSequence + onServerRestart); aqui só se registra o valor.
+        if ("currentSequence" in message && typeof message.currentSequence === "number") {
+          mapLastSequenceRef.current = message.currentSequence
+        }
         if (message.type === "map_replay_unavailable") {
           // Reconciliação controlada: uma única chamada REST para restaurar o estado
           void loadTasks()
@@ -512,27 +530,20 @@ export default function OperationMapScreen() {
           return
         }
         if (message.type === "map_snapshot") {
-          // Snapshot inicial do mapa — converte para o formato local de tarefas
+          // Snapshot inicial do mapa — converte para o formato local de tarefas.
+          // Identidade de projeto (B1): projetoId = st.managedProjectId (projeto
+          // gerenciado); NUNCA message.snapshot.projectId (tenant que roteia o
+          // canal). Merge campo a campo (B4): campos que o snapshot não traz
+          // (descricao, subtaskCount, capacityWait…) preservam o valor anterior.
           const snapshotTasks = message.snapshot.tasks ?? []
-          const list: Task[] = snapshotTasks.map(st => ({
-            id: st.taskId,
-            titulo: st.title ?? `Tarefa ${st.taskId}`,
-            status: st.status,
-            projetoId: message.snapshot.projectId,
-            updatedAt: st.updatedAt,
-            subtaskCount: st.counters?.total,
-            capacityWait: nextCapacityWait(st.capacityWait ?? null, st.status),
-          }))
           setTasks(prev => {
             // Preserva seleção atual se ainda existir
             const previousById = new Map(prev.map(task => [task.id, task]))
-            const merged = list.length > 0
-              ? list.map(task => ({
-                ...previousById.get(task.id),
-                ...task,
-                // O snapshot do mapa não carrega a descrição; ela vem da carga REST.
-                descricao: task.descricao ?? previousById.get(task.id)?.descricao ?? null,
-              }))
+            const merged = snapshotTasks.length > 0
+              ? snapshotTasks.map(st => {
+                const mergedTask = mergeSnapshotTaskIntoTask(previousById.get(st.taskId), st, message.snapshot.projectId)
+                return { ...mergedTask, capacityWait: nextCapacityWait(mergedTask.capacityWait as CapacityWaitProjection | null, mergedTask.status) }
+              })
               : prev
             setSelectedId(current => {
               if (current !== "" && merged.some(t => t.id === current)) return current
@@ -547,6 +558,9 @@ export default function OperationMapScreen() {
         if (message.type === "event") {
           const event = message.event
           const payload = event.payload
+          // B2: registro do cursor por evento entregue (deduplicação e
+          // descarte por sequência acontecem no RealtimeClient, antes daqui).
+          if (typeof event.sequence === "number") mapLastSequenceRef.current = event.sequence
           if (event.type === "motor.activity.updated") {
             const motor = payload.motor as {
               isActive?: unknown
@@ -575,22 +589,24 @@ export default function OperationMapScreen() {
           }
           // Atualiza lista de tarefas conforme o tipo de evento
           if (event.type === "task.created") {
-            const newTask: Task = {
-              id: event.taskId,
-              titulo: String(payload.titulo ?? payload.title ?? `Tarefa ${event.taskId}`),
-              descricao: payload.descricao != null ? String(payload.descricao) : null,
-              status: String(payload.status ?? "draft"),
-              projetoId: event.projectId,
-              updatedAt: event.occurredAt,
-              createdAt: event.occurredAt,
-            }
+            // Identidade de projeto (B1): projetoId = payload.managedProjectId
+            // (projeto gerenciado gravado pelo emisor no outbox). NUNCA
+            // event.projectId cru — é o tenant que roteia o canal (ex.: 640).
+            // Fallback documentado: sem managedProjectId no payload, mantém o
+            // projeto da tarefa existente no mapa e, na ausência, o escopo do
+            // canal (mesma política do merge de snapshot — map-task-merge.ts).
+            const fallbackProjectId = mapProjectRef.current ?? projectId
             setTasks(prev => {
               if (prev.some(t => t.id === event.taskId)) return prev
-              return [newTask, ...prev].sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime())
+              const newTask = taskFromCreatedEvent(event, undefined, fallbackProjectId)
+              return [newTask as Task, ...prev].sort((a, b) => new Date(b.updatedAt ?? b.createdAt ?? 0).getTime() - new Date(a.updatedAt ?? a.createdAt ?? 0).getTime())
             })
           } else if (event.type === "task.updated") {
             setTasks(prev => prev.map(t => t.id === event.taskId ? applyTaskUpdate(t, payload, event.occurredAt) : t))
-            if (event.taskId === selectedId) {
+            // B11: seleção corrente lida por ref (o efeito não re-run na troca de
+            // seleção dentro do mesmo projeto; fechar o closure em selectedId
+            // congelaria a comparação em um valor obsoleto).
+            if (event.taskId === mapSelectedIdRef.current) {
               setDetail(prev => prev?.task ? {
                 ...prev,
                 task: {
@@ -636,7 +652,11 @@ export default function OperationMapScreen() {
     })
     void client.connect()
     return () => { disposed = true; client.close() }
-  }, [bundle, mapProjectId, loadTasks, loadActivity, loadDetail, loadOperations, loadSubtasks, selectedId])
+  // B11: deps mínimas — apenas o que o corpo usa (bundle, mapProjectId,
+  // loadTasks, loadActivity). loadDetail/loadOperations/loadSubtasks não são
+  // usados no corpo e saíram; selectedId passou a ser lido via mapSelectedIdRef
+  // para a troca de tarefa no mesmo projeto não recriar o socket.
+  }, [bundle, mapProjectId, loadTasks, loadActivity])
   // Canal "task" — atualização do detalhe da tarefa selecionada por WebSocket
   // Eventos de subtarefas, chat, atividades e histórico são aplicados localmente.
   // replay_unavailable dispara uma única reconciliação REST (sem polling).
@@ -666,6 +686,11 @@ export default function OperationMapScreen() {
       onStatusChange: status => {
         if (activeTask.current === selectedId) setRealtime(status)
       },
+      // B2: regressão de sequência no canal task (servidor reiniciou). O cursor
+      // do cliente já foi resetado para currentSequence; o detalhe local pode
+      // estar obsoleto, então reconcilia via REST (mesma política do
+      // replay_unavailable). A semântica de replay_unavailable não muda.
+      onServerRestart: () => { if (activeTask.current === selectedId) void refreshSelected(selectedId) },
       onMessage: message => {
         if (activeTask.current !== selectedId) return
         // replay_unavailable: reconciliação controlada (uma única chamada REST)
@@ -673,6 +698,9 @@ export default function OperationMapScreen() {
           void refreshSelected(selectedId)
           return
         }
+        // B2: a reconciliação por regressão de sequência no canal task acontece
+        // no callback onServerRestart do RealtimeClient (que já resetou o
+        // cursor); aqui nenhuma ação adicional é necessária.
         // task_snapshot: snapshot completo do detalhe (aplica diretamente)
         if (message.type === "task_snapshot") {
           const snap = message.snapshot
@@ -695,7 +723,11 @@ export default function OperationMapScreen() {
         const payload = message.event.payload
         const eventType = message.event.type
         // Chat — aplica diretamente sem recarregar
-        if (eventType.includes("chat")) {
+        // B5/B6 (task-p2-1298/2212): snapshots de detalhe chegam via subscribe do
+      // canal task. task_snapshot não entra aqui (tratado acima); os demais
+      // eventos derivados (history/activity/diagnostics) também podem chegar
+      // pelo canal map — o handler específico de cada um decide.
+      if (eventType.includes("chat")) {
           const id = Number(payload.id)
           const texto = typeof payload.texto === "string" ? payload.texto : ""
           if (id && texto) {
@@ -817,12 +849,21 @@ export default function OperationMapScreen() {
       url: resolveRealtimeUrl(), baseUrl: resolveApiBaseUrl(), channel: "project-feed",
       getAccessToken: () => bundle.getAccessToken(),
       onStatusChange: status => { if (!disposed && feedProjectRef.current === projectId) setFeedRealtime(status) },
+      // B2: regressão de sequência no canal feed = restart do servidor. O cursor
+      // do cliente já foi resetado; recarrega o snapshot REST para não depender
+      // de o contador novo ultrapassar o antigo.
+      onServerRestart: () => { if (!disposed && feedProjectRef.current === projectId) void loadOperationalFeed(projectId) },
       onMessage: message => {
         if (disposed || feedProjectRef.current !== projectId) return
         if (message.type === "feed_replay_unavailable") { void loadOperationalFeed(projectId); return }
         if (message.type === "event") {
           const item = feedItemFromEnvelope(message.event)
-          if (item && item.projectId === projectId) setOperationalFeed(old => mergeFeedItem(old, item))
+          // Filtro managed×managed explícito (B3/B4): o envelope traz o tenant
+          // (ex.: 640) em `projectId`; a lista REST agrega pelo projeto
+          // gerenciado. A comparação usa `payload.managedProjectId` (fallback
+          // documentado em operational-feed-adapter.resolveFeedItemProjectId:
+          // sem managedProjectId → null → evento descartado, nunca o tenant).
+          if (item && resolveFeedItemProjectId(message.event) === projectId) setOperationalFeed(old => mergeFeedItem(old, item))
         }
       },
     })

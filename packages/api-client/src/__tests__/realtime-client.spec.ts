@@ -792,6 +792,201 @@ describe("RealtimeClient", () => {
     vi.useRealTimers()
   })
 
+  // --------------------------------------------------------------------------
+  // B2 — resiliência de sequência/replay a restart do servidor
+  // --------------------------------------------------------------------------
+
+  it("B2: regressão de sequência em *_subscribed reseta lastSequence e notifica onServerRestart", async () => {
+    vi.useFakeTimers()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-task" }) })
+    options.channel = "map"
+    options.taskId = undefined
+    const onServerRestart = vi.fn()
+    options.onServerRestart = onServerRestart
+    const client = new RealtimeClient(options)
+    void client.connect()
+    await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+    sockets[0]!.simulateOpen()
+
+    // Geração antiga: sequência até 40.
+    sockets[0]!.simulateMessage({ type: "map_subscribed", projectId: 7, currentSequence: 40 })
+    expect(onServerRestart).not.toHaveBeenCalled()
+
+    // Restart do servidor: a inscrição confirma com sequência regredida (12).
+    sockets[0]!.simulateMessage({ type: "map_subscribed", projectId: 7, currentSequence: 12 })
+    expect(onServerRestart).toHaveBeenCalledTimes(1)
+
+    // Queda + reconexão: o subscribe deve trazer o cursor resetado (12), não 40.
+    sockets[0]!.simulateClose()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-task-2" }) })
+    await vi.advanceTimersByTimeAsync(1000)
+    await vi.waitFor(() => expect(sockets[1]).toBeDefined())
+    sockets[1]!.simulateOpen()
+    const envelope = JSON.parse(sockets[1]!.sent[0]!)
+    expect(envelope.data.lastSequence).toBe(12)
+
+    client.close()
+    vi.useRealTimers()
+  })
+
+  it("B2: após regressão, eventos com sequência menor que a antiga voltam a ser entregues (sem descarte permanente)", async () => {
+    vi.useFakeTimers()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-events" }) })
+    const client = new RealtimeClient(options)
+    void client.connect()
+    await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+    sockets[0]!.simulateOpen()
+
+    // Geração antiga: subscribed confirma e cursor avança até 100.
+    sockets[0]!.simulateMessage({ type: "subscribed", taskId: 123, currentSequence: 100 })
+
+    // Restart do servidor: queda + reconexão; a nova inscrição reporta
+    // currentSequence regredido (5) — evidência de geração nova.
+    sockets[0]!.simulateClose()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-events-2" }) })
+    await vi.advanceTimersByTimeAsync(1000)
+    await vi.waitFor(() => expect(sockets[1]).toBeDefined())
+    sockets[1]!.simulateOpen()
+
+    const onServerRestart = vi.fn()
+    options.onServerRestart = onServerRestart
+    sockets[1]!.simulateMessage({ type: "subscribed", taskId: 123, currentSequence: 5 })
+    expect(onServerRestart).toHaveBeenCalledTimes(1)
+
+    // Evento da nova geração com sequência 6 (menor que a antiga 100) deve ser
+    // entregue — antes do reset seria descartado silenciosamente para sempre.
+    sockets[1]!.simulateMessage({
+      type: "event",
+      event: {
+        eventId: "new-6", occurredAt: "2026-09-01T11:00:00Z", source: "motor",
+        projectId: 1, taskId: 123, type: "task.updated", sequence: 6, payload: {},
+      },
+    })
+    const entregues = (options.onMessage as ReturnType<typeof vi.fn>).mock.calls
+      .map(([m]) => m as { type: string; event?: { eventId?: string } })
+      .filter(m => m.type === "event")
+      .map(m => m.event?.eventId)
+    expect(entregues).toContain("new-6")
+
+    client.close()
+    vi.useRealTimers()
+  })
+
+  it("B2: snapshot com currentSequence regredido reseta cursor e notifica onServerRestart", async () => {
+    vi.useFakeTimers()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-snap" }) })
+    options.channel = "map"
+    options.taskId = undefined
+    const onServerRestart = vi.fn()
+    options.onServerRestart = onServerRestart
+    const client = new RealtimeClient(options)
+    void client.connect()
+    await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+    sockets[0]!.simulateOpen()
+
+    sockets[0]!.simulateMessage({
+      type: "map_snapshot", projectId: 7, currentSequence: 30,
+      snapshot: { projectId: 7, tasks: [], counters: { total: 0 } },
+    })
+    expect(onServerRestart).not.toHaveBeenCalled()
+
+    // Restart: snapshot chega com currentSequence 3 (< 30).
+    sockets[0]!.simulateMessage({
+      type: "map_snapshot", projectId: 7, currentSequence: 3,
+      snapshot: { projectId: 7, tasks: [], counters: { total: 0 } },
+    })
+    expect(onServerRestart).toHaveBeenCalledTimes(1)
+
+    // Cursor resetado: reconexão traz lastSequence=3.
+    sockets[0]!.simulateClose()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-snap-2" }) })
+    await vi.advanceTimersByTimeAsync(1000)
+    await vi.waitFor(() => expect(sockets[1]).toBeDefined())
+    sockets[1]!.simulateOpen()
+    const envelope = JSON.parse(sockets[1]!.sent[0]!)
+    expect(envelope.data.lastSequence).toBe(3)
+
+    client.close()
+    vi.useRealTimers()
+  })
+
+  it("B2: Math.max preservado no caso normal (sem regressão, cursor só avança)", async () => {
+    vi.useFakeTimers()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-max" }) })
+    const onServerRestart = vi.fn()
+    options.onServerRestart = onServerRestart
+    const client = new RealtimeClient(options)
+    void client.connect()
+    await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+    sockets[0]!.simulateOpen()
+
+    sockets[0]!.simulateMessage({ type: "subscribed", taskId: 123, currentSequence: 5 })
+    sockets[0]!.simulateMessage({
+      type: "event",
+      event: {
+        eventId: "seq-6", occurredAt: "2026-09-01T10:00:00Z", source: "motor",
+        projectId: 1, taskId: 123, type: "task.updated", sequence: 6, payload: {},
+      },
+    })
+    // Sequência igual não é regressão nem avança o cursor.
+    sockets[0]!.simulateMessage({ type: "subscribed", taskId: 123, currentSequence: 6 })
+    expect(onServerRestart).not.toHaveBeenCalled()
+
+    sockets[0]!.simulateClose()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-max-2" }) })
+    await vi.advanceTimersByTimeAsync(1000)
+    await vi.waitFor(() => expect(sockets[1]).toBeDefined())
+    sockets[1]!.simulateOpen()
+    const envelope = JSON.parse(sockets[1]!.sent[0]!)
+    expect(envelope.data.lastSequence).toBe(6)
+
+    client.close()
+    vi.useRealTimers()
+  })
+
+  it("B2: canal 'project-feed' com regressão de sequência entrega eventos novos após restart", async () => {
+    vi.useFakeTimers()
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-b2-feed" }) })
+    options.channel = "project-feed"
+    options.taskId = undefined
+    const onServerRestart = vi.fn()
+    options.onServerRestart = onServerRestart
+    const client = new RealtimeClient(options)
+    void client.connect()
+    await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+    sockets[0]!.simulateOpen()
+
+    sockets[0]!.simulateMessage({ type: "feed_subscribed", currentSequence: 50 })
+    sockets[0]!.simulateMessage({
+      type: "event",
+      event: {
+        eventId: "feed-old", occurredAt: "2026-09-01T10:00:00Z", source: "api-client",
+        projectId: 1, taskId: 999, type: "task.updated", sequence: 50, payload: {},
+      },
+    })
+
+    // Restart do servidor no canal feed.
+    sockets[0]!.simulateMessage({ type: "feed_subscribed", currentSequence: 2 })
+    expect(onServerRestart).toHaveBeenCalledTimes(1)
+
+    // Evento novo da geração reiniciada (sequence 3) deve ser entregue.
+    sockets[0]!.simulateMessage({
+      type: "event",
+      event: {
+        eventId: "feed-new", occurredAt: "2026-09-01T11:00:00Z", source: "api-client",
+        projectId: 1, taskId: 999, type: "task.updated", sequence: 3, payload: {},
+      },
+    })
+    const entregues = (options.onMessage as ReturnType<typeof vi.fn>).mock.calls
+      .map(([m]) => m as { type: string; event?: { eventId?: string } })
+      .filter(m => m.type === "event")
+      .map(m => m.event?.eventId)
+    expect(entregues).toContain("feed-new")
+
+    client.close()
+    vi.useRealTimers()
+  })
+
   it("close() cancela retry pendente (não envia em socket morto)", async () => {
     vi.useFakeTimers()
     const { client, ws } = await abrirConexao()

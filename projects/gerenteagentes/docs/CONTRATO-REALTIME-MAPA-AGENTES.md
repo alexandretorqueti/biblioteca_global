@@ -52,6 +52,8 @@ O Mapa de Agentes utiliza WebSocket para receber atualizações em tempo real, e
 - `feed_replay_unavailable` — replay indisponível
 - `event` — eventos do projeto
 
+**Identidade de projeto no feed (task-p2-1298/2210):** o canal `project-feed` é roteado pelo tenant (envelope `projectId` = tenant, ex.: `640`), enquanto a lista REST (`GET /gerenteagentes/operational-feed`) agrega pelo **projeto gerenciado**. A comparação do cliente é **managed×managed explícita**: o filtro usa `payload.managedProjectId` (gravado pelo emisor do contrato no payload do evento — ver `resolveFeedItemProjectId` em `screens/operational-feed-adapter.ts`), nunca o `projectId` cru do envelope. **Fallback documentado:** sem `managedProjectId` no payload, o item fica sem identidade gerenciada (`null`) e o evento é **descartado** — o tenant nunca é aceito como projeto gerenciado.
+
 ### 2.3 Canal `map` (mapa completo)
 
 **Propósito:** Receber eventos de todas as tarefas do projeto para atualizar o mapa.
@@ -146,7 +148,25 @@ a confirmação da gravação. O roteamento usa o tenant GerenteAgentes `640`.
 | Evento | Descrição | Payload mínimo |
 |---|---|---|
 | `deploy.diagnostics.updated` | Diagnóstico de deploy atualizado | `canStart`, `reasons`, `pendingRequests` |
-| `history.entry.created` | Entrada de histórico criada | `event`, `occurredAt`, `payload?` |
+| `history.entry.created` | Entrada de histórico criada | `id`, `type`/`evento`, `ator`, `origem`, `payload?` |
+
+**Emissão (task-p2-1298/2212, B5/B6):** ambos são projetados a partir de fatos
+JÁ persistidos, com `eventId` determinístico derivado do fato — sobrevive a
+restart/reentrega sem duplicar no front:
+
+- `history.entry.created`: a projeção nasce quando a API grava um fato em
+  `tarefa_eventos` (`registrarEvento` e equivalentes). O `eventId` é
+  `hist:<id do fato>`; o payload leva o id do fato, o tipo do evento, ator,
+  origem e `managedProjectId` da tarefa. É best-effort: falha na projeção não
+  reverte o fato canônico (a aba Histórico recarrega via REST).
+- `deploy.diagnostics.updated`: o dispatcher do motor (`RealtimeOutboxDispatcher`,
+  `flushDiagnostics`) consulta o provider de diagnostics
+  (`GET /api/motor/deploy-diagnostics`) e grava na outbox quando a assinatura
+  `{canStart, pendingRequests, reasons}` muda (dedup por assinatura; evento
+  agregado, `task_id=0`).
+- `activity.created`/`activity.updated` (§3.3): projeção das operações do motor
+  (`motor_operation_log`) com `eventId` `op:<operation_id>`; o handler do front
+  recarrega `/operacoes-motor` ao recebê-las.
 
 ### 3.6 Eventos Legados (Compatibilidade)
 
@@ -165,18 +185,25 @@ a confirmação da gravação. O roteamento usa o tenant GerenteAgentes `640`.
 
 Enviado imediatamente após inscrição no canal `map`. Contém o estado atual de todas as tarefas do projeto.
 
+**Escopo (decisão registrada — task-p2-1298/2210):** o snapshot é **global por tenant** — o canal `map` é roteado pelo projeto do tenant autenticado (`session.projetoId`, ex.: `640`) e o snapshot traz **todas as tarefas do tenant**, cada uma com a sua identidade de projeto gerenciado em `managedProjectId` (`tarefas.projetoId`). O campo `projectId` do snapshot (e da mensagem `map_snapshot`) é o **tenant** que roteia o canal e **nunca** deve ser usado pelo cliente como identidade de projeto da tarefa; o cliente usa `task.managedProjectId` (com fallback para o projeto anterior da tarefa no merge — ver `screens/map-task-merge.ts`). O filtro por projeto gerenciado no cliente continua sendo feito localmente (`projetoId` da tarefa × projeto selecionado).
+
+**Derivação (sem N+1):** `status`, `capacityWait` e `counters` por tarefa são derivados em lote por SQL agregado sobre `tarefas`/`subtarefas`/fatos (`construirSnapshotMapa` em `projects/gerenteagentes/api/gerenteagentes.service.ts`), replicando a precedência canônica de `RealtimeMutationBoundaryService.status`/`DerivedTaskStatusResolver` — nenhuma chamada HTTP ao motor por tarefa.
+
+**Merge no cliente (campo a campo):** campos que o snapshot não traz (`descricao`, `subtaskCount`, `capacityWait`, `tipo`…) preservam o valor anterior da carga REST; o snapshot não pode espalhar `undefined` sobre valores já conhecidos.
+
 ```json
 {
   "type": "map_snapshot",
-  "projectId": 7,
+  "projectId": 640,
   "currentSequence": 10,
   "snapshot": {
-    "projectId": 7,
+    "projectId": 640,
     "tasks": [
       {
         "taskId": 42,
         "title": "Implementar feature X",
         "status": "running",
+        "managedProjectId": 7,
         "counters": {
           "total": 5,
           "pending": 1,
@@ -197,6 +224,16 @@ Enviado imediatamente após inscrição no canal `map`. Contém o estado atual d
   }
 }
 ```
+
+Campos por tarefa (contrato zod `taskSummarySchema`):
+
+| Campo | Tipo | Descrição |
+|---|---|---|
+| `taskId` | int > 0 | Identificador da tarefa |
+| `managedProjectId` | int > 0 (opcional) | **Projeto gerenciado** da tarefa (`tarefas.projetoId`) — identidade usada pelo cliente; ausente em snapshots antigos |
+| `counters` | objeto (opcional) | `{ total, pending, running, completed, failed }` das subtarefas da tarefa |
+| `status` | string | Status derivado (precedência canônica do motor) |
+| `capacityWait` | objeto (opcional) | Projeção de espera por capacidade, com guarda defensiva de tarefa terminal |
 
 ### 4.2 Snapshot de Detalhe (`task_snapshot`)
 
@@ -229,6 +266,23 @@ Enviado opcionalmente após inscrição no canal `task`. Contém o estado atual 
   }
 }
 ```
+
+**Emissão (task-p2-1298/2212, B5):** o snapshot é enviado pelo `RealtimeGateway`
+após o `subscribed` do canal `task`, de forma assíncrona/best-effort (falha não
+derruba a inscrição). O provider é o `GerenteAgentesModule` →
+`GerenteAgentesService.snapshotDetalheTarefa`, que reutiliza os MESMOS builders
+REST da carga inicial de detalhe (`motor-detail`, `subtarefas`, `chat`,
+`eventos`, `operacoes-motor`, `diagnostics`) — o snapshot é coerente com o REST
+por construção. Regras:
+
+- `projectId` do envelope/snapshot é o **tenant** (640); a identidade de projeto
+  gerenciado viaja em `task.projetoId`/`payload.managedProjectId`.
+- Tarefa fora do projeto do tenant → o provider devolve `null` e o gateway não
+  envia nada (mesma política de escopo do `FORBIDDEN_SUBSCRIPTION`).
+- `history` e `activities` usam os mesmos shape dos handlers dos eventos
+  `history.entry.created`/`activity.*` (campos `id`+`at`+`type` e
+  `operationId`+`phase`+`outcome`+`createdAt`), para a aba não depender de
+  refresh após o subscribe.
 
 ## 5. Sequência e Replay
 
@@ -290,13 +344,44 @@ O `RealtimeService` mantém um `Set<string>` de `eventId` recebidos. Eventos dup
 
 O `RealtimeClient` mantém um `Set<string>` de `eventId` recebidos. Eventos duplicados são ignorados antes de entregar ao `onMessage`.
 
+### 6.3 Durabilidade: outbox, marca `published` e retomada (task-p2-1298/2214)
+
+Publicação realtime **não é fire-and-forget**: todo evento dos caminhos canônicos
+nasce como linha em `realtime_event_outbox` **na mesma transação da mutação que
+o justifica**, e só então é publicado em processo.
+
+| Caminho | Mutação | Evento |
+|---|---|---|
+| Motor (coordinator/execution repos) | tx do próprio repositório | `RealtimeMutationBoundary.append` (status/transições) |
+| API tarefas/subtarefas via `executar` | tx da fronteira | eventos de status derivados |
+| CRUD genérico (`:slug/tarefas`, `:slug/subtarefas`) | INSERT/UPDATE/DELETE no tx | `task.created/updated`, `subtask.created/updated/deleted` (source `crud`) |
+| Chat da tarefa (usuário e resposta do analista) | INSERT da mensagem no tx | `task.chat.message.created` (source `gerenteagentes.chat`) |
+| Fatos de histórico (B6) | INSERT do fato | `history.entry.created`, `eventId` determinístico `hist:<id>` |
+
+Regras:
+
+1. **Marcação `published`**: quando a publicação em processo (`RealtimeService.publicar`)
+   tem sucesso, a linha recebe `delivery_status='published'` + `published_at`
+   (UPDATE idempotente, só toca linhas não publicadas).
+2. **Retomada**: o despachante do Motor (`RealtimeOutboxDispatcher`) consome
+   apenas `pending`/`failed`, respeitando ordem de `per_task_seq` por tarefa.
+   Queda de API entre commit e publicação ⇒ o evento sai pela esteira HTTP ao
+   invés de se perder; restart **não** re-entrega linha já `published`.
+3. **Idempotência por `eventId`** no ingresso (`RealtimeService`) é **rede de
+   segurança** contra retrials do despachante — não substituto da marca
+   `published` (o conjunto de dedupe é volátil; após restart ele está vazio).
+4. **Fronteira sem publisher legado** (B9): os repositórios do Motor aceitam
+   exclusivamente `RealtimeMutationBoundary`; `RealtimeMutationPublisher` ficou
+   restrito a caminhos de ingresso HTTP que realmente o usam (nenhum no wiring
+   do motor-v3 hoje).
+
 ## 7. Invariantes
 
 1. **Todo evento tem `eventId` único e deduplicável** — UUID v4 gerado pelo emissor
 2. **Sequência monotônica por escopo** — incrementada pelo servidor por projeto
-3. **`projectId` + `taskId` + `subtaskId` identificáveis** — todos os eventos têm contexto completo
+3. **`projectId` + `taskId` + `subtaskId` identificáveis** — todos os eventos têm contexto completo; o `projectId` do envelope/snapshot é o **tenant** que roteia o canal — a identidade de projeto gerenciado da tarefa viaja em `payload.managedProjectId` (eventos) e `task.managedProjectId` (snapshot §4.1)
 4. **Eventos desconhecidos são ignorados com segurança** — schema rejeita tipos não catalogados
-5. **Nenhum evento é emitido antes do commit da mutação** — servidor publica apenas após transação confirmada
+5. **Nenhum evento é emitido antes do commit da mutação** — servidor publica apenas após transação confirmada; a linha do outbox é gravada **no mesmo tx** da mutação e marcada `published` após a entrega em processo (§6.3)
 
 ## 8. Segurança
 

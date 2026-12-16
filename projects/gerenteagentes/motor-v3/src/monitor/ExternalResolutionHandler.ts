@@ -8,6 +8,7 @@ import {
   type GitRunner,
 } from '../deploy/StaleRequestedCommitRefresh.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS } from '../shared/capacityWait.js'
+import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
 
 /**
  * Resolução externa governada (camada C do invariante de conclusão).
@@ -75,10 +76,16 @@ interface TaskRow extends RowDataPacket {
 }
 
 export class ExternalResolutionHandler {
+  // task-p2-1298/2212 (B6): projeção realtime best-effort do fato de
+  // external_resolution já persistido (history.entry.created).
+  private readonly realtime: RealtimeMutationBoundary
+
   constructor(
     private readonly pool: Pool,
     private readonly git: GitRunner = defaultGitRunner,
-  ) {}
+  ) {
+    this.realtime = new RealtimeMutationBoundary(pool)
+  }
 
   async handle(input: ExternalResolutionInput): Promise<ExternalResolutionResult> {
     const motivo = String(input.motivo ?? '').trim()
@@ -389,7 +396,7 @@ export class ExternalResolutionHandler {
       }
 
       // 5) Auditoria na trilha da tarefa (mesma transação)
-      await connection.query(
+      const [resolutionEvento] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload)
          VALUES (?, ?, 'external_resolution', ?, 'api', ?)`,
         [databaseTaskId, task.external_id, resolvedBy.slice(0, 255),
@@ -402,6 +409,23 @@ export class ExternalResolutionHandler {
       )
 
       await connection.commit()
+
+      // task-p2-1298/2212 (B6): projeção realtime do fato já commitado
+      // (best-effort; nunca derruba o fluxo de resolução).
+      await this.realtime.projetarFatoHistorico({
+        insertId: resolutionEvento?.insertId,
+        taskId: databaseTaskId,
+        tarefaExternalId: task.external_id,
+        evento: 'external_resolution',
+        ator: resolvedBy.slice(0, 255),
+        origem: 'api',
+        payload: {
+          motivo: motivo.slice(0, 500), resolvedBy, blockIds: blockIds ?? null,
+          subtaskId: input.subtaskId ?? null, blockersResolved, subtaskVerified,
+          completed, deployRequested, requeued, failedRequestReactivated,
+          requestedCommitRefresh, messageIds,
+        },
+      })
       return {
         ok: true, taskId, databaseTaskId, blockersResolved, subtaskVerified,
         completed, deployRequested, requeued, failedRequestReactivated, messageIds,

@@ -23,6 +23,14 @@ interface ByStatusResponse {
   executions?: Array<MotorTask & { taskId?: string }>;
 }
 
+// B10 (task-p2-1298/2215): teto do cache de status anteriores do poller.
+// Política: eviction LRU (o registro visto em um poll é reposicionado para o fim;
+// ao estourar o teto, remove-se o menos recentemente visto). Um id evictado é
+// tratado como primeira visão no próximo poll (grava o status sem publicar),
+// nunca gerando falso evento de mudança. Prune por ausência não é seguro: o
+// endpoint usa `since=`, então ausência no response ≠ tarefa removida/terminal.
+const LIMITE_STATUS_ANTERIORES = 10_000;
+
 /**
  * TaskStatusPoller — consulta o endpoint de status do motor
  * para detectar mudanças de status.
@@ -178,7 +186,7 @@ export class TaskStatusPollerService {
             }
             // Publica evento realtime se o status mudou (reconciliação)
             if (previousStatus && previousStatus !== status) {
-              this.previousStatusByTaskId.set(task.id, status);
+              this.registrarStatusAnterior(task.id, status);
               this.logger.debug(
                 `Reconciliação: tarefa ${task.id} mudou de ${previousStatus} para ${status}`,
               );
@@ -196,8 +204,11 @@ export class TaskStatusPollerService {
                   this.logger.error(`Falha ao reconciliar tarefa ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
                 }
               }
-            } else if (!previousStatus) {
-              this.previousStatusByTaskId.set(task.id, status);
+            } else {
+              // B10: primeira visão (sem previous) grava; re-vista sem mudança
+              // reposiciona no LRU — tarefas ativas ficam no fim e as órfãs,
+              // evitadas primeiro. Nenhuma publicação em ambos os casos.
+              this.registrarStatusAnterior(task.id, status);
             }
           }
         }
@@ -228,5 +239,19 @@ export class TaskStatusPollerService {
    */
   getLastTimestamp(): string | null {
     return this.lastTimestamp;
+  }
+
+  /**
+   * B10: grava o status anterior com teto LRU — o id é reposicionado para o fim
+   * e, acima do limite, o registro menos recentemente visto é descartado.
+   */
+  private registrarStatusAnterior(taskId: string, status: string): void {
+    this.previousStatusByTaskId.delete(taskId);
+    this.previousStatusByTaskId.set(taskId, status);
+    while (this.previousStatusByTaskId.size > LIMITE_STATUS_ANTERIORES) {
+      const maisAntigo = this.previousStatusByTaskId.keys().next().value;
+      if (maisAntigo === undefined) break;
+      this.previousStatusByTaskId.delete(maisAntigo);
+    }
   }
 }

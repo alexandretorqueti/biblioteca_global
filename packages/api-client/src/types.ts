@@ -68,6 +68,14 @@ export interface RealtimeClientOptions {
   onMessage(message: import("@biblioteca-global/shared").RealtimeServerMessage): void
   onError?(error: Event): void
   onStatusChange?(status: "connecting" | "open" | "closed"): void
+  /**
+   * Chamado quando o servidor reporta uma sequência MENOR que a última
+   * conhecida (evidência de restart do servidor: a sequência do tenant
+   * regrediu). O cursor interno já foi resetado para `currentSequence`; o
+   * consumidor deve reconciliar seu estado (ex.: recarregar o detalhe ou o
+   * snapshot via REST) porque o estado local pode estar desatualizado.
+   */
+  onServerRestart?(): void
   webSocketFactory?: (url: string) => WebSocket
   /** Override de fetch para testes. */
   fetchImpl?: typeof fetch

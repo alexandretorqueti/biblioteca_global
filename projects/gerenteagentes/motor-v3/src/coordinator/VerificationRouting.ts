@@ -47,6 +47,13 @@ export type VerificationRoutingResult =
       routedTaskId: number
       routedTaskExternalId: string
       routedTaskTitle: string
+      /**
+       * task-p2-1298/2212 (B6): ids dos vínculos de origem gravados em
+       * tarefa_eventos (verification_routing na origem /
+       * verification_routing_origin no destino). O chamador usa para projetar
+       * history.entry.created no realtime (best-effort) após o commit.
+       */
+      eventIds?: { origin?: number; destination?: number }
     }
   | { status: 'invalid_target'; targetProjectSlug: string; reason: string }
 
@@ -226,7 +233,7 @@ export async function applyVerificationRouting(
 
   // Vínculo de origem equivalente registrado nas DUAS tarefas (feed operacional
   // inclui tarefa_eventos com origem='motor'; evento varchar(40)).
-  await connection.query(
+  const [originEvento] = await connection.query<ResultSetHeader>(
     `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
      VALUES (?, ?, 'verification_routing', 'motor-v3', 'motor', ?, NOW())`,
     [input.originDatabaseTaskId, input.originExternalId, JSON.stringify({
@@ -237,7 +244,7 @@ export async function applyVerificationRouting(
       verdict: clip(input.verdict, 500),
     })],
   )
-  await connection.query(
+  const [destinationEvento] = await connection.query<ResultSetHeader>(
     `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
      VALUES (?, ?, 'verification_routing_origin', 'motor-v3', 'motor', ?, NOW())`,
     [routedTaskId, externalId, JSON.stringify({
@@ -279,6 +286,12 @@ export async function applyVerificationRouting(
     routedTaskId,
     routedTaskExternalId: externalId,
     routedTaskTitle: title,
+    // task-p2-1298/2212 (B6): o chamador projeta os dois vínculos no realtime
+    // (history.entry.created) após o commit da transação.
+    eventIds: {
+      origin: originEvento?.insertId != null ? Number(originEvento.insertId) : undefined,
+      destination: destinationEvento?.insertId != null ? Number(destinationEvento.insertId) : undefined,
+    },
   }
 }
 

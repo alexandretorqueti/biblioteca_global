@@ -296,6 +296,46 @@ describe("contrato realtime do Mapa de Agentes", () => {
     }).success).toBe(true)
   })
 
+  it("aceita managedProjectId e counters por tarefa no snapshot do mapa (task-p2-1298/§4.1)", () => {
+    // managedProjectId = projeto gerenciado da tarefa (tarefas.projetoId);
+    // o `projectId` do snapshot continua sendo o tenant que roteia o canal.
+    const parse = agentMapSnapshotSchema.safeParse({
+      projectId: 640,
+      tasks: [{
+        taskId: 42,
+        title: "Tarefa do mapa",
+        status: "running",
+        managedProjectId: 7,
+        counters: { total: 4, pending: 1, running: 1, completed: 1, failed: 1 },
+      }],
+      counters: { total: 1 },
+    })
+    expect(parse.success).toBe(true)
+    if (parse.success) {
+      expect(parse.data.tasks[0]?.managedProjectId).toBe(7)
+      expect(parse.data.tasks[0]?.counters).toEqual({ total: 4, pending: 1, running: 1, completed: 1, failed: 1 })
+      // managedProjectId e counters são opcionais (snapshots antigos continuam válidos).
+      expect(agentMapSnapshotSchema.safeParse({
+        projectId: 640,
+        tasks: [{ taskId: 42, status: "running" }],
+        counters: { total: 1 },
+      }).success).toBe(true)
+    }
+  })
+
+  it("rejeita managedProjectId inválido no snapshot do mapa", () => {
+    expect(agentMapSnapshotSchema.safeParse({
+      projectId: 640,
+      tasks: [{ taskId: 42, status: "running", managedProjectId: 0 }],
+      counters: { total: 1 },
+    }).success).toBe(false)
+    expect(agentMapSnapshotSchema.safeParse({
+      projectId: 640,
+      tasks: [{ taskId: 42, status: "running", managedProjectId: -1 }],
+      counters: { total: 1 },
+    }).success).toBe(false)
+  })
+
   it("aceita eventos do canal notifications e rejeita payloads inválidos", () => {
     expect(notificationRealtimeEventSchema.safeParse({
       type: "notification.created", eventId: "n-1", sequence: 1,
