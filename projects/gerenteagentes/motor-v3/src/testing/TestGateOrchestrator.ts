@@ -34,6 +34,30 @@ export class TestGateOrchestrator {
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
+      // Âncora de serialização por tarefa: dois caminhos que aceitam o mesmo
+      // deploy (ex.: DEPLOY_REQUESTED normal + deploy-recovery pós-reboot, TOCTOU
+      // do bloqueio 5320/2026-12-16) podem correr em paralelo e cada um veria
+      // apenas o próprio INSERT. Travar a linha da tarefa garante que o segundo
+      // observe o job já pendente do primeiro.
+      await connection.query('SELECT id FROM tarefas WHERE id=? FOR UPDATE', [input.taskDatabaseId]).catch(() => undefined)
+      // Dedupe entre MENSAGENS distintas: um job do mesmo (tarefa, fase,
+      // subtarefa, commit) já pendente/em execução torna redundante qualquer
+      // segundo job — rodar o gate duas vezes em paralelo desperdiça o pool de
+      // databases scratch e atrasa o pipeline. Nunca reusa job concluído (o
+      // incidente 2026-11-24 exigiu revalidação pós-correção com resultado novo).
+      const [live] = await connection.query<Array<RowDataPacket & { id: number }>>(
+        `SELECT id FROM test_gate_jobs
+          WHERE tarefa_id=? AND phase=? AND status IN ('pending','processing')
+            AND COALESCE(subtarefa_id,0)=?
+            AND (? <> '' AND JSON_UNQUOTE(JSON_EXTRACT(input_json,'$.commitSha')) = ?)
+          ORDER BY id LIMIT 1 FOR UPDATE`,
+        [input.taskDatabaseId, input.phase, input.subtaskId ?? 0, input.commitSha ?? '', input.commitSha ?? ''],
+      )
+      if (Number(live.length ?? 0) > 0) {
+        // Sem segundo comando no outbox: a conclusão do job vivo alimenta o fluxo.
+        await connection.commit()
+        return Number(live[0]!.id)
+      }
       const [job] = await connection.query<ResultSetHeader>(
         `INSERT IGNORE INTO test_gate_jobs (request_message_id,tarefa_id,subtarefa_id,phase,status,input_json)
          VALUES (?,?,?,?, 'pending', ?)`,
