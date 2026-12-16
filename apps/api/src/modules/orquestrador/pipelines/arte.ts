@@ -254,6 +254,104 @@ export function montarPromptArte(brief: {
   return partes.join("\n")
 }
 
+/**
+ * Prompt efetivo do pedido no formato arte/carrossel (extraído do `iniciar`
+ * sem mudança de comportamento): prompt explícito > prompt do override
+ * `modeloOverrides.imagem` > template do brief. Usado pelo `iniciar` e pela
+ * estimativa dry-run (POST /geracao/estimativa) — MESMA resolução, zero drift.
+ */
+export function promptDoPedido(
+  brief: { modeloOverrides?: Record<string, unknown> | null },
+  promptExplicito?: string | null,
+): string {
+  return (
+    promptExplicito?.trim() ||
+    (typeof (brief.modeloOverrides?.imagem as Record<string, unknown> | undefined)?.prompt ===
+    "string"
+      ? String((brief.modeloOverrides!.imagem as Record<string, unknown>).prompt).trim()
+      : "") ||
+    ""
+  )
+}
+
+/**
+ * Resolução da linha de imagem SEM hardcode (extraída do `iniciar` sem
+ * mudança de comportamento): override do brief (`providerId` | `modelo`) >
+ * default do agente (`preferido`) > 1ª linha image ativa. A estimativa
+ * dry-run (POST /geracao/estimativa) usa a MESMA precedência do enfileiramento.
+ */
+export async function resolverLinhaImagemArte(
+  registry: ProvedorRegistry,
+  projetoId: number,
+  brief: { modeloOverrides: Record<string, unknown> | null },
+  preferido?: number | null,
+  prefixoErro = "PipelineArte",
+) {
+  const override = (brief.modeloOverrides?.imagem ?? null) as Record<string, unknown> | null
+  const providerId = override?.providerId
+  const todos = await registry.listarResumos(projetoId)
+  if (providerId != null) {
+    const alvo = todos.find((l) => l.id === Number(providerId))
+    if (!alvo || !alvo.ativo || alvo.tipo !== "image") {
+      throw new Error(
+        `${prefixoErro}: provedor ${String(providerId)} do brief não é um modelo de imagem ativo em /config`,
+      )
+    }
+    return alvo
+  }
+  const porNome = override?.modelo
+    ? todos.find(
+        (l) =>
+          l.ativo &&
+          l.tipo === "image" &&
+          l.nome.trim().toLowerCase() === String(override.modelo).trim().toLowerCase(),
+      )
+    : undefined
+  if (porNome) return porNome
+  // Default do agente (t8): só vale se a linha existir ativa e for image;
+  // caso contrário cai no resolvedor padrão (1ª ativa) sem quebrar a fila.
+  if (preferido != null) {
+    const pref = todos.find(
+      (l) => l.id === Number(preferido) && l.ativo && l.tipo === "image",
+    )
+    if (pref) return pref
+  }
+  const alvo = todos.find((l) => l.ativo && l.tipo === "image")
+  if (!alvo) {
+    throw new Error(
+      `${prefixoErro}: nenhum modelo ativo do tipo image em provedores_modelos (/config)`,
+    )
+  }
+  return alvo
+}
+
+/**
+ * Entrada base do job de imagem (extraída do `iniciar` sem mudança de
+ * comportamento) — usada pelo `iniciar` e pela estimativa dry-run.
+ */
+export function montarEntradaArte(
+  brief: { tema: string },
+  linha: { nome: string; parametros?: Record<string, unknown> | null },
+  especificacao: EspecificacaoArte,
+  prompt: string,
+  brandkit?: Record<string, unknown> | null,
+) {
+  const tamanho = `${especificacao.larguraMinima}x${especificacao.alturaMinima}`
+  return {
+    prompt,
+    quantidade: 1,
+    unidadesEstimadas: 1,
+    // Precedência (mesclarParametrosArte): linha.parametros < computados <
+    // brandkit. É assim que o `workflow` cadastrado no provedor chega ao
+    // adapter comfyui sem que nenhum host/graph seja hardcoded.
+    parametros: mesclarParametrosArte(
+      linha.parametros,
+      { size: tamanho, modelo: linha.nome, tema: brief.tema },
+      brandkit,
+    ),
+  }
+}
+
 type FetchFn = (input: string, init?: { signal?: AbortSignal }) => Promise<{
   ok: boolean
   status: number
@@ -451,20 +549,16 @@ export class PipelineArte {
     const brandkit = await repo.obterConfiguracao(CHAVE_CONFIG_BRANDKIT)
 
     // Provedor/modelo SEM hardcode: override do brief → 1ª linha image ativa.
-    const linha = await this.resolverLinhaImagem(args.projetoId, brief, args.provedorPreferido ?? null)
+    const linha = await resolverLinhaImagemArte(
+      this.deps.registry, args.projetoId, brief, args.provedorPreferido ?? null, "PipelineArte",
+    )
     const especificacao = await resolverEspecificacaoCanal(canal, (chave) =>
       repo.obterConfiguracao(chave),
     )
 
-    const promptOverride =
-      args.prompt?.trim() ||
-      (typeof (brief.modeloOverrides?.imagem as Record<string, unknown> | undefined)?.prompt === "string"
-        ? String((brief.modeloOverrides!.imagem as Record<string, unknown>).prompt).trim()
-        : "") ||
-      ""
-    let prompt = promptOverride || montarPromptArte(brief)
+    let prompt = promptDoPedido(brief, args.prompt) || montarPromptArte(brief)
 
-    const entradaBase = this.montarEntrada(brief, linha, especificacao, prompt, brandkit)
+    const entradaBase = montarEntradaArte(brief, linha, especificacao, prompt, brandkit)
     const custoEstimadoCentavos = await this.deps.enfileirador.custoEstimadoParaJob(args.projetoId, {
       tipo: "imagem",
       briefId: brief.id,
@@ -546,7 +640,7 @@ export class PipelineArte {
       utm,
     }
     const entrada = {
-      ...this.montarEntrada(brief, linha, especificacao, prompt, brandkit),
+      ...montarEntradaArte(brief, linha, especificacao, prompt, brandkit),
       [CHAVE_META_PIPELINE]: meta,
       // UC-09 (t5): a confirmação explícita viaja REGISTRADA no job — o gate
       // do worker (`lerGuardrailsDoJob`) e a trilha de auditoria lêem daqui.
@@ -980,42 +1074,7 @@ export class PipelineArte {
     brief: { modeloOverrides: Record<string, unknown> | null },
     preferido?: number | null,
   ) {
-    const override = (brief.modeloOverrides?.imagem ?? null) as Record<string, unknown> | null
-    const providerId = override?.providerId
-    const todos = await this.deps.registry.listarResumos(projetoId)
-    if (providerId != null) {
-      const alvo = todos.find((l) => l.id === Number(providerId))
-      if (!alvo || !alvo.ativo || alvo.tipo !== "image") {
-        throw new Error(
-          `PipelineArte: provedor ${String(providerId)} do brief não é um modelo de imagem ativo em /config`,
-        )
-      }
-      return alvo
-    }
-    const porNome = override?.modelo
-      ? todos.find(
-          (l) =>
-            l.ativo &&
-            l.tipo === "image" &&
-            l.nome.trim().toLowerCase() === String(override.modelo).trim().toLowerCase(),
-        )
-      : undefined
-    if (porNome) return porNome
-    // Default do agente (t8): só vale se a linha existir ativa e for image;
-    // caso contrário cai no resolvedor padrão (1ª ativa) sem quebrar a fila.
-    if (preferido != null) {
-      const pref = todos.find(
-        (l) => l.id === Number(preferido) && l.ativo && l.tipo === "image",
-      )
-      if (pref) return pref
-    }
-    const alvo = todos.find((l) => l.ativo && l.tipo === "image")
-    if (!alvo) {
-      throw new Error(
-        "PipelineArte: nenhum modelo ativo do tipo image em provedores_modelos (/config)",
-      )
-    }
-    return alvo
+    return resolverLinhaImagemArte(this.deps.registry, projetoId, brief, preferido, "PipelineArte")
   }
 
   private montarEntrada(
@@ -1025,20 +1084,7 @@ export class PipelineArte {
     prompt: string,
     brandkit?: Record<string, unknown> | null,
   ) {
-    const tamanho = `${especificacao.larguraMinima}x${especificacao.alturaMinima}`
-    return {
-      prompt,
-      quantidade: 1,
-      unidadesEstimadas: 1,
-      // Precedência (mesclarParametrosArte): linha.parametros < computados <
-      // brandkit. É assim que o `workflow` cadastrado no provedor chega ao
-      // adapter comfyui sem que nenhum host/graph seja hardcoded.
-      parametros: mesclarParametrosArte(
-        linha.parametros,
-        { size: tamanho, modelo: linha.nome, tema: brief.tema },
-        brandkit,
-      ),
-    }
+    return montarEntradaArte(brief, linha, especificacao, prompt, brandkit)
   }
 
   private async anexarEvento(

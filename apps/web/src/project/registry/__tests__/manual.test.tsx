@@ -46,6 +46,7 @@ const TELAS_DOCUMENTADAS = [
   "Dashboard",
   "Campanhas",
   "Briefs",
+  "Solicitação",
   "Séries",
   "Kanban",
   "Jobs",
