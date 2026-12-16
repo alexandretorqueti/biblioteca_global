@@ -118,6 +118,22 @@ function bundleFalso(opts: {
           return { items: [{ id: 7, nome: "Gestão de Tarefas", slug: "gestao-de-tarefas-global" }] }
         }
         if (method === "GET" && path === "/gerenteagentes/funcionalidades") return opts.funcionalidades ?? []
+        // task-p2-1311 (correção): fonte única da lista de vínculo do painel —
+        // tarefas do projeto da funcionalidade não-terminais (decisão do backend).
+        const disponiveis = path.match(/^\/gerenteagentes\/funcionalidades\/(\d+)\/tarefas-disponiveis$/)
+        if (method === "GET" && disponiveis) {
+          const funcionalidade = (opts.funcionalidades ?? []).find(f => f.id === Number(disponiveis[1]))
+          const vinculadasIds = new Set((funcionalidade?.tarefas_vinculadas ?? []).map(v => v.id))
+          return (opts.tarefas ?? [])
+            .filter(t => t.status !== "completed" && t.status !== "deployed" && t.status !== "cancelled")
+            .map(t => ({
+              id: t.id,
+              titulo: t.titulo,
+              status: t.status,
+              projetoId: t.projetoId,
+              funcionalidadeId: t.funcionalidadeId ?? (vinculadasIds.has(t.id) ? funcionalidade?.id ?? null : null),
+            }))
+        }
         if (method === "POST" && /^\/gerenteagentes\/funcionalidades\/\d+\/toggle-deploy-autorizado$/.test(path)) {
           // Resposta da API vence o estado exibido (padrão da subtarefa 2).
           return { deployAutorizado: true, autorizadoPor: "alexandre", autorizadoEm: "2026-12-02T10:00:00Z" }
