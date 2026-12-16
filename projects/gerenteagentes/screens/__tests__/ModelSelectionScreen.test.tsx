@@ -378,6 +378,188 @@ describe("ModelSelectionScreen", () => {
     await waitFor(() => expect(screen.getByTestId("success-alert")).toBeInTheDocument())
   })
 
+  it("4ª opção: seletor de tipo inclui POSTDEPLOY com rótulo 'Pós-deploy (auditoria)'", async () => {
+    modelosDoConsole = { models: [] }
+    const user = userEvent.setup()
+    render(<ModelSelectionScreen />)
+
+    await waitFor(() => expect(screen.getByTestId("empty-state")).toBeInTheDocument())
+    const tipoInput = screen.getByTestId("select-tipo") as HTMLInputElement
+    await act(async () => {
+      await user.click(acharCombobox(tipoInput))
+    })
+    const opcaoPostdeploy = opcaoPorValor("POSTDEPLOY")
+    expect(opcaoPostdeploy).toBeTruthy()
+    expect(opcaoPostdeploy?.textContent).toContain("Pós-deploy (auditoria)")
+    // Dev/Analyst/Monitor continuam presentes ao lado.
+    for (const valor of ["DEV", "ANALYST", "MONITOR"]) {
+      expect(opcaoPorValor(valor)).toBeTruthy()
+    }
+    if (!opcaoPostdeploy) throw new Error("opção POSTDEPLOY ausente")
+    await user.click(opcaoPostdeploy)
+    await user.keyboard("{Escape}")
+
+    // Trocar para POSTDEPLOY busca a fila POSTDEPLOY do projeto.
+    await waitFor(() => {
+      expect(mockRequest).toHaveBeenCalledWith(
+        "GET",
+        "/gerenteagentes/model-selection/gerenteagentes/POSTDEPLOY",
+        { auth: "access" },
+      )
+    })
+  })
+
+  it("aba POSTDEPLOY exibe a nota de provedores exclusivos e o campo de timeout", async () => {
+    modelosDoConsole = { models: [] }
+    // Fila POSTDEPLOY vazia + timeout persistido de 30 minutos.
+    filaSelecao = [{ projectKey: "gerenteagentes", tipo: "POSTDEPLOY", entries: [] }]
+    const timeoutResposta: { timeoutMs: number | null } = { timeoutMs: 1_800_000 }
+    const requestOriginal = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation((method: string, path: string, opts?: { body?: unknown }) => {
+      if (path === "/gerenteagentes/postdeploy-config/gerenteagentes") {
+        if (method === "GET") return Promise.resolve(timeoutResposta)
+        if (method === "PUT") return Promise.resolve({ projectKey: "gerenteagentes", timeoutMs: (opts?.body as { timeoutMs?: number | null })?.timeoutMs ?? null })
+      }
+      return (requestOriginal as (m: string, p: string, o?: unknown) => Promise<unknown>)(method, path, opts)
+    })
+    const user = userEvent.setup()
+    render(<ModelSelectionScreen />)
+
+    await waitFor(() => expect(screen.getByTestId("empty-state")).toBeInTheDocument())
+    // Antes de escolher POSTDEPLOY: sem nota nem campo de timeout.
+    expect(screen.queryByTestId("postdeploy-providers-note")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("postdeploy-timeout-panel")).not.toBeInTheDocument()
+
+    await escolherOpcao(user, "select-tipo", "POSTDEPLOY")
+
+    await waitFor(() => {
+      expect(screen.getByTestId("postdeploy-providers-note")).toBeInTheDocument()
+      expect(screen.getByTestId("postdeploy-timeout-panel")).toBeInTheDocument()
+    })
+    // Diretriz documentada: exemplos de provedores exclusivos.
+    const nota = screen.getByTestId("postdeploy-providers-note")
+    expect(nota.textContent).toContain("vllm-4090")
+    expect(nota.textContent).toContain("llama-cpu-125b")
+    expect(nota.textContent).toContain("nunca dispute hardware com o pipeline")
+    // Timeout carregado: 1.800.000 ms → 30 minutos.
+    await waitFor(() => {
+      expect(screen.getByTestId("postdeploy-timeout-input")).toHaveValue(30)
+    })
+  })
+
+  it("editar o timeout na aba POSTDEPLOY salva minutos convertidos para ms", async () => {
+    modelosDoConsole = { models: [] }
+    filaSelecao = [{ projectKey: "gerenteagentes", tipo: "POSTDEPLOY", entries: [] }]
+    let timeoutSalvo: number | null | undefined
+    const requestOriginal = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation((method: string, path: string, opts?: { body?: unknown }) => {
+      if (path === "/gerenteagentes/postdeploy-config/gerenteagentes") {
+        if (method === "GET") return Promise.resolve({ projectKey: "gerenteagentes", timeoutMs: null })
+        if (method === "PUT") {
+          timeoutSalvo = (opts?.body as { timeoutMs?: number | null })?.timeoutMs
+          return Promise.resolve({ projectKey: "gerenteagentes", timeoutMs: timeoutSalvo ?? null })
+        }
+      }
+      return (requestOriginal as (m: string, p: string, o?: unknown) => Promise<unknown>)(method, path, opts)
+    })
+    const user = userEvent.setup()
+    render(<ModelSelectionScreen />)
+
+    await waitFor(() => expect(screen.getByTestId("empty-state")).toBeInTheDocument())
+    await escolherOpcao(user, "select-tipo", "POSTDEPLOY")
+    await waitFor(() => {
+      expect(screen.getByTestId("postdeploy-timeout-input")).toBeInTheDocument()
+    })
+
+    const campo = screen.getByTestId("postdeploy-timeout-input")
+    await user.clear(campo)
+    await user.type(campo, "45")
+    await user.click(screen.getByTestId("btn-save-timeout"))
+
+    await waitFor(() => {
+      expect(timeoutSalvo).toBe(45 * 60_000)
+      expect(mockRequest).toHaveBeenCalledWith(
+        "PUT",
+        "/gerenteagentes/postdeploy-config/gerenteagentes",
+        { auth: "access", body: { timeoutMs: 45 * 60_000 } },
+      )
+    })
+    await waitFor(() => expect(screen.getByTestId("success-alert")).toBeInTheDocument())
+  })
+
+  it("timeout vazio na aba POSTDEPLOY salva null (restaura o default do Motor)", async () => {
+    modelosDoConsole = { models: [] }
+    filaSelecao = [{ projectKey: "gerenteagentes", tipo: "POSTDEPLOY", entries: [] }]
+    let timeoutSalvo: number | null | undefined
+    const requestOriginal = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation((method: string, path: string, opts?: { body?: unknown }) => {
+      if (path === "/gerenteagentes/postdeploy-config/gerenteagentes") {
+        if (method === "GET") return Promise.resolve({ projectKey: "gerenteagentes", timeoutMs: 1_800_000 })
+        if (method === "PUT") {
+          timeoutSalvo = (opts?.body as { timeoutMs?: number | null })?.timeoutMs
+          return Promise.resolve({ projectKey: "gerenteagentes", timeoutMs: timeoutSalvo ?? null })
+        }
+      }
+      return (requestOriginal as (m: string, p: string, o?: unknown) => Promise<unknown>)(method, path, opts)
+    })
+    const user = userEvent.setup()
+    render(<ModelSelectionScreen />)
+
+    await waitFor(() => expect(screen.getByTestId("empty-state")).toBeInTheDocument())
+    await escolherOpcao(user, "select-tipo", "POSTDEPLOY")
+    await waitFor(() => {
+      expect(screen.getByTestId("postdeploy-timeout-input")).toHaveValue(30)
+    })
+
+    const campo = screen.getByTestId("postdeploy-timeout-input")
+    await user.clear(campo)
+    await user.click(screen.getByTestId("btn-save-timeout"))
+
+    await waitFor(() => {
+      expect(timeoutSalvo).toBeNull()
+      expect(mockRequest).toHaveBeenCalledWith(
+        "PUT",
+        "/gerenteagentes/postdeploy-config/gerenteagentes",
+        { auth: "access", body: { timeoutMs: null } },
+      )
+    })
+  })
+
+  it("timeout abaixo do mínimo (1 minuto) é rejeitado localmente", async () => {
+    modelosDoConsole = { models: [] }
+    filaSelecao = [{ projectKey: "gerenteagentes", tipo: "POSTDEPLOY", entries: [] }]
+    const requestOriginal = mockRequest.getMockImplementation()!
+    mockRequest.mockImplementation((method: string, path: string, opts?: { body?: unknown }) => {
+      if (path === "/gerenteagentes/postdeploy-config/gerenteagentes") {
+        if (method === "GET") return Promise.resolve({ projectKey: "gerenteagentes", timeoutMs: null })
+        if (method === "PUT") return Promise.resolve({ projectKey: "gerenteagentes", timeoutMs: null })
+      }
+      return (requestOriginal as (m: string, p: string, o?: unknown) => Promise<unknown>)(method, path, opts)
+    })
+    const user = userEvent.setup()
+    render(<ModelSelectionScreen />)
+
+    await waitFor(() => expect(screen.getByTestId("empty-state")).toBeInTheDocument())
+    await escolherOpcao(user, "select-tipo", "POSTDEPLOY")
+    await waitFor(() => {
+      expect(screen.getByTestId("postdeploy-timeout-input")).toBeInTheDocument()
+    })
+
+    const campo = screen.getByTestId("postdeploy-timeout-input")
+    await user.clear(campo)
+    // Campo numérico: 0 é o menor inteiro positivo possível a testar < 1 min.
+    await user.type(campo, "0")
+    await user.click(screen.getByTestId("btn-save-timeout"))
+
+    await waitFor(() => expect(screen.getByTestId("error-alert")).toBeInTheDocument())
+    // Nunca chegou a salvar.
+    expect(mockRequest).not.toHaveBeenCalledWith(
+      "PUT",
+      "/gerenteagentes/postdeploy-config/gerenteagentes",
+      expect.anything(),
+    )
+  })
+
   it("trocar de tipo recarrega a fila (mantendo modelos do console)", async () => {
     modelosDoConsole = { models: [{ id: "m1", name: "Novo", provider: "ollama" }] }
     filaSelecao = [
