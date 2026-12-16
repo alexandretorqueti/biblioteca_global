@@ -180,6 +180,19 @@ WHERE descricao LIKE '%Tarefa origem: <task_id>%'
   (`postdeploy_verdict_without_done_marker`) em vez de virar INCONCLUSIVO.
   Aumentar retries às cegas só repetiria custo de missão sem atacar a causa.
 - `MOTOR_POSTDEPLOY_MAX_CORRECTIONS`: máx correções por tarefa (default: 2)
+- `MOTOR_POSTDEPLOY_MAX_CONCURRENT` (subtarefa 3 — decisão do Alexandre
+  2026-12-15): limite PRÓPRIO da lane de auditoria pós-deploy — quantas
+  auditorias read-only rodam em paralelo (default: 1). NUNCA compartilha a
+  cota do pipeline (`motor_provider_limits`): a auditoria não consulta nem
+  consome limites de provider e não conta em `monitor_count`/`limite_execucao_total`
+  (saiu de `ProviderCapacity.providerCapacityDecision`). Lane cheia → a
+  mensagem não é reivindicada e é reemitida para `motor.postdeploy` com
+  timestamp futuro (o outbox publica quando `timestamp <= NOW()`); na corrida
+  (claim já feito e lane cheia no registro) o claim pendente é desfeito
+  atomicamente — nenhum pending permanente (bootScan cobre o crash).
+- `MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS` (subtarefa 3): delay da reemissão
+  adiada quando a lane está cheia (default: 30000 = 30s). O evento
+  `postdeploy_lane_full` é registrado no sink de eventos da tarefa.
 
 ### Desativar verificação
 
