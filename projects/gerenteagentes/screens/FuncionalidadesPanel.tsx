@@ -53,14 +53,14 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import {
-  Alert, Box, Button, Chip, CircularProgress, Dialog, DialogActions, DialogContent,
+  Alert, Box, Button, Checkbox, Chip, CircularProgress, Dialog, DialogActions, DialogContent,
   DialogContentText, DialogTitle,
   FormControl, FormControlLabel, IconButton, NativeSelect, Stack, Switch, TextField, Tooltip,
   Typography,
 } from "@mui/material"
 import {
-  AddRounded, CloseRounded, DeleteRounded, LinkOffRounded, LinkRounded,
-  PauseRounded, PlayArrowRounded,
+  AddRounded, CloseRounded, DeleteRounded, LinkOffRounded,
+  PauseRounded, PlayArrowRounded, SaveRounded,
 } from "@mui/icons-material"
 
 /** Mesma regra do backend (`criarFuncionalidade` no gerenteagentes.service.ts). */
@@ -195,10 +195,11 @@ export interface FuncionalidadesPanelProps {
   managedProjectId?: number | ""
   request: FuncionalidadesRequest
   /**
-   * Aviso ao pai após vínculo bem-sucedido: atualize `funcionalidadeId` da
-   * tarefa no estado local para o progresso 'N/M' recomputar imediatamente.
+   * Aviso ao pai após o vínculo em lote ser concluído (subtarefa task-p2-1311):
+   * o pai atualiza o estado local (`funcionalidadeId` das tarefas vinculadas e
+   * removidas) para o progresso 'N/M' recomputar imediatamente.
    */
-  onTaskLinked?: (taskId: number, funcionalidadeId: number) => void
+  onTaskLinked?: (taskId: number, funcionalidadeId: number | null) => void
   /**
    * Tarefas da Funcionalidade (subtarefa 3): aviso ao pai após play/pause em
    * lote — o mapa re-sincroniza os status dos cards (pause/play mudam o
@@ -327,6 +328,25 @@ interface ErrosFormulario {
 }
 
 /**
+ * Tarefas exibidas na lista de seleção da funcionalidade (subtarefa urgente
+ * task-p2-1311): tarefas DO projeto da funcionalidade que ainda NÃO estejam
+ * concluídas, deployadas, canceladas nem finalizadas/encerradas/abortadas —
+ * espelha o filtro do backend (`listarTarefasDisponiveis` em
+ * gerenteagentes.service.ts, `TASK_STATUS_FINAIS` menos `failed`). O painel é
+ * autocontido e não importa do shared.
+ */
+const STATUS_EXCLUIDOS_DA_LISTA = new Set([
+  ...TAREFA_STATUS_FINAIS, // completed, closed, deployed, cancelled, failed, finalizada, deployada, aborted
+])
+
+interface TarefaDisponivel {
+  id: number
+  titulo?: string | null
+  status: string
+  projetoSlug: string
+}
+
+/**
  * Painel de funcionalidades. Renderiza apenas quando `open`; ao abrir, busca a
  * lista via `request` e rebusca quando o filtro de projeto muda.
  */
@@ -361,12 +381,17 @@ export default function FuncionalidadesPanel({
   const [formErroApi, setFormErroApi] = useState<string | null>(null)
 
   // --- ações por funcionalidade ---
-  /** Chave da requisição em voo ('criar' | `toggle:<id>` | `vincular:<id>`); bloqueia duplo clique. */
+  /** Chave da requisição em voo ('criar' | `toggle:<id>` | `salvar-vinculos:<id>`); bloqueia duplo clique. */
   const [emVoo, setEmVoo] = useState<string | null>(null)
   /** Erro inline (404/400/500) keyed por funcionalidade — toggle e vínculo. */
   const [erroAcao, setErroAcao] = useState<Record<number, string>>({})
-  /** Seleção do seletor de tarefa por funcionalidade (string do <select>). */
-  const [vinculoSelecao, setVinculoSelecao] = useState<Record<number, string>>({})
+  /**
+   * Seleção da lista de tarefas por funcionalidade (subtarefa task-p2-1311):
+   * conjunto de ids marcados no checkbox. Ao abrir/recarregar, é semeado com os
+   * ids já vinculados (`tarefas_vinculadas`), então o painel já exibe as tarefas
+   * relacionadas marcadas.
+   */
+  const [vinculoSelecao, setVinculoSelecao] = useState<Record<number, Set<number>>>({})
 
   // --- exclusão de funcionalidade e desvínculo de tarefa (task-p2-1229) ---
   /**
@@ -457,6 +482,15 @@ export default function FuncionalidadesPanel({
         .filter(item => item.status === "em_andamento" && item.ambienteTesteStatus === "erro")
         .map(item => item.id)
       if (comErro.length > 0) void consultarAmbientes(comErro)
+      // Semear a seleção de checkboxes (subtarefa task-p2-1311): ao abrir o
+      // painel as tarefas JÁ vinculadas à funcionalidade aparecem marcadas.
+      setVinculoSelecao(prev => {
+        const proximo = { ...prev }
+        for (const item of lista) {
+          proximo[item.id] = new Set((item.tarefas_vinculadas ?? []).map(tarefa => tarefa.id))
+        }
+        return proximo
+      })
     } catch (e) {
       // Falha (401/500/rede) vira aviso inline; o componente continua montado.
       setFuncionalidades(null)
@@ -669,32 +703,61 @@ export default function FuncionalidadesPanel({
     }
   }, [emVoo, request, limparErroAmbiente])
 
-  /** POST vincular — sucesso avisa o pai (onTaskLinked) para o progresso recomputar. */
-  const vincularTarefa = useCallback(async (funcionalidade: Funcionalidade) => {
+  /**
+   * POST vincular em lote (subtarefa task-p2-1311): aplica a seleção de
+   * checkboxes da funcionalidade — vincula as marcadas que ainda não estão
+   * vinculadas e desvincula as desmarcadas que estavam. Sequência de chamadas
+   * POST/DELETE na rota existente (nenhuma rota nova é criada no backend);
+   * erros de requisição individual não interrompem as demais e viram aviso
+   * inline. Sucesso avisa o pai (onTaskLinked) para o progresso recomputar.
+   */
+  const salvarVinculos = useCallback(async (funcionalidade: Funcionalidade) => {
     if (emVoo !== null) return
-    const taskId = Number(vinculoSelecao[funcionalidade.id])
-    if (!Number.isSafeInteger(taskId) || taskId <= 0) return
-    setEmVoo(`vincular:${funcionalidade.id}`)
+    const selecionados = vinculoSelecao[funcionalidade.id] ?? new Set<number>()
+    const vinculadosIds = new Set((funcionalidade.tarefas_vinculadas ?? []).map(tarefa => tarefa.id))
+    const paraVincular = [...selecionados].filter(id => !vinculadosIds.has(id))
+    const paraDesvincular = [...vinculadosIds].filter(id => !selecionados.has(id))
+    if (paraVincular.length === 0 && paraDesvincular.length === 0) return
+    setEmVoo(`salvar-vinculos:${funcionalidade.id}`)
     setErroAcao(prev => {
       if (!(funcionalidade.id in prev)) return prev
       const proximo = { ...prev }
       delete proximo[funcionalidade.id]
       return proximo
     })
+    const avisos: string[] = []
     try {
-      await request(
-        "POST",
-        `/gerenteagentes/funcionalidades/${funcionalidade.id}/tarefas/${taskId}/vincular`,
-      )
-      setVinculoSelecao(prev => ({ ...prev, [funcionalidade.id]: "" }))
-      onTaskLinked?.(taskId, funcionalidade.id)
-    } catch (e) {
-      // 404 'Tarefa não encontrada' / 'Funcionalidade não encontrada' / 400 → inline.
-      setErroAcao(prev => ({ ...prev, [funcionalidade.id]: mensagemDeErro(e) }))
+      for (const taskId of paraVincular) {
+        try {
+          await request(
+            "POST",
+            `/gerenteagentes/funcionalidades/${funcionalidade.id}/tarefas/${taskId}/vincular`,
+          )
+          onTaskLinked?.(taskId, funcionalidade.id)
+        } catch (e) {
+          avisos.push(`Tarefa ${taskId}: ${mensagemDeErro(e)}`)
+        }
+      }
+      for (const taskId of paraDesvincular) {
+        try {
+          await request(
+            "DELETE",
+            `/gerenteagentes/funcionalidades/${funcionalidade.id}/tarefas/${taskId}/vincular`,
+          )
+          onTaskLinked?.(taskId, null)
+        } catch (e) {
+          avisos.push(`Tarefa ${taskId}: ${mensagemDeErro(e)}`)
+        }
+      }
+      if (avisos.length > 0) {
+        setErroAcao(prev => ({ ...prev, [funcionalidade.id]: avisos.join(" · ") }))
+      }
+      // Recarrega a lista para refletir os vínculos aplicados (tarefas do bloco).
+      await carregar()
     } finally {
       setEmVoo(null)
     }
-  }, [emVoo, vinculoSelecao, request, onTaskLinked])
+  }, [emVoo, vinculoSelecao, request, onTaskLinked, carregar])
 
   /**
    * Tarefas da Funcionalidade (subtarefa 3): play/pause em lote do bloco.
@@ -1015,8 +1078,20 @@ export default function FuncionalidadesPanel({
           <Stack spacing={1}>
             {itensRenderizados.map(funcionalidade => {
               const progresso = calcularProgressoBloco(tasks, funcionalidade.id)
-              const tarefasDisponiveis = tasks.filter(task => task.funcionalidadeId !== funcionalidade.id)
-              const vincularEmVoo = emVoo === `vincular:${funcionalidade.id}`
+              // task-p2-1311: tarefas disponíveis = do MESMO projeto da
+              // funcionalidade (projectSlug → projetos_captados.slug) que ainda
+              // não estejam concluídas/deployadas/canceladas (nem terminais).
+              const tarefasDisponiveis = tasks
+                .filter(task => !STATUS_EXCLUIDOS_DA_LISTA.has(task.status))
+                .filter(task => {
+                  if (managedProjectId !== undefined && managedProjectId !== "") {
+                    return String(task.projetoId) === String(managedProjectId)
+                  }
+                  const projeto = projects.find(candidate => candidate.slug === funcionalidade.projectSlug)
+                  return projeto !== undefined && String(task.projetoId) === String(projeto.id)
+                })
+                .map(task => ({ id: task.id, titulo: task.titulo ?? null, status: task.status, projetoSlug: funcionalidade.projectSlug }))
+              const vincularEmVoo = emVoo === `salvar-vinculos:${funcionalidade.id}`
               const autorizadoEmFormatado = formatarDataHora(funcionalidade.autorizadoEm)
               // GF17: ambiente de testes só faz sentido em funcionalidade em_andamento.
               const estadoAmbiente = ambiente[funcionalidade.id] ?? null
@@ -1138,37 +1213,68 @@ export default function FuncionalidadesPanel({
                     </Stack>
 
                     {tarefasDisponiveis.length > 0 ? (
-                      <Stack direction="row" spacing={0.75} alignItems="center">
-                        <FormControl size="small" sx={{ minWidth: 200 }}>
-                          <NativeSelect
-                            value={vinculoSelecao[funcionalidade.id] ?? ""}
-                            data-testid="funcionalidade-vinculo-select"
-                            inputProps={{
-                              "aria-label": `Vincular tarefa à funcionalidade ${funcionalidade.nome}`,
-                            }}
-                            disabled={ocupada}
-                            onChange={event => setVinculoSelecao(prev => ({
-                              ...prev,
-                              [funcionalidade.id]: String(event.target.value),
-                            }))}
-                          >
-                            <option value="">Vincular tarefa…</option>
-                            {tarefasDisponiveis.map(task => (
-                              <option key={task.id} value={String(task.id)}>
-                                #{task.id} {task.titulo ?? `Tarefa ${task.id}`} ({task.status})
-                              </option>
-                            ))}
-                          </NativeSelect>
-                        </FormControl>
+                      <Stack sx={{ width: "100%" }} spacing={0.5}>
+                        <Typography variant="caption" color="text.secondary">
+                          Tarefas do projeto — marque para vincular à funcionalidade:
+                        </Typography>
+                        <Box
+                          sx={{
+                            maxHeight: 180,
+                            overflowY: "auto",
+                            border: theme => `1px solid ${theme.palette.divider}`,
+                            borderRadius: 1,
+                            px: 0.5,
+                          }}
+                          data-testid="funcionalidade-vinculo-lista"
+                        >
+                          {tarefasDisponiveis.map(task => {
+                            // task-p2-1311: a seleção SEMEADA vem de
+                            // `tarefas_vinculadas` do payload; uma tarefa que
+                            // continua com `funcionalidadeId` na prop `tasks`
+                            // também conta como marcada (defesa para payloads
+                            // que não trazem o resumo do bloco).
+                            const selecionados = vinculoSelecao[funcionalidade.id] ?? new Set<number>()
+                            const marcado = selecionados.has(task.id)
+                              || tasks.some(tarefa => tarefa.id === task.id && tarefa.funcionalidadeId === funcionalidade.id)
+                            return (
+                              <FormControlLabel
+                                key={task.id}
+                                control={
+                                  <Checkbox
+                                    size="small"
+                                    checked={marcado}
+                                    disabled={ocupada}
+                                    inputProps={{
+                                      "aria-label": `Vincular tarefa ${task.id} à funcionalidade ${funcionalidade.nome}`,
+                                      "data-testid": `funcionalidade-vinculo-checkbox-${task.id}`,
+                                    }}
+                                    onChange={event => setVinculoSelecao(prev => {
+                                      const atual = new Set(prev[funcionalidade.id] ?? [])
+                                      if (event.target.checked) atual.add(task.id)
+                                      else atual.delete(task.id)
+                                      return { ...prev, [funcionalidade.id]: atual }
+                                    })}
+                                  />
+                                }
+                                label={
+                                  <Typography variant="body2" noWrap title={task.titulo ?? `Tarefa ${task.id}`}>
+                                    #{task.id} {task.titulo ?? `Tarefa ${task.id}`} ({task.status})
+                                  </Typography>
+                                }
+                                data-testid={`funcionalidade-vinculo-item-${task.id}`}
+                              />
+                            )
+                          })}
+                        </Box>
                         <Button
                           size="small"
                           variant="outlined"
-                          startIcon={<LinkRounded />}
-                          disabled={ocupada || !vinculoSelecao[funcionalidade.id]}
-                          onClick={() => void vincularTarefa(funcionalidade)}
+                          startIcon={<SaveRounded />}
+                          disabled={ocupada}
+                          onClick={() => void salvarVinculos(funcionalidade)}
                           data-testid="funcionalidade-vinculo-botao"
                         >
-                          {vincularEmVoo ? "Vinculando…" : "Vincular"}
+                          {vincularEmVoo ? "Salvando…" : "Salvar vínculos"}
                         </Button>
                       </Stack>
                     ) : (

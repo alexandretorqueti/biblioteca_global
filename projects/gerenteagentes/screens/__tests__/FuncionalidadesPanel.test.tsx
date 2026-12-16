@@ -22,9 +22,11 @@
  *     (body omitido) e o indicador passa a ser o retornado pela API, exibindo
  *     autorizadoPor/autorizadoEm;
  * (i) requisição em voo desabilita o controle (sem duplo clique → 1 POST);
- * (j) vínculo lista tarefas da prop tasks (ocultando as já vinculadas à mesma
- *     funcionalidade), chama POST .../:id/tarefas/:taskId/vincular, invoca
- *     onTaskLinked e o progresso 'N/M' reflete o vínculo imediatamente;
+ * (j) vínculo (task-p2-1311 — lista com checkbox): lista tarefas do projeto da
+ *     funcionalidade que não estejam concluídas/deployadas/canceladas, pré-marca
+ *     as já vinculadas ao abrir, chama POST .../:id/tarefas/:taskId/vincular
+ *     para as marcadas, invoca onTaskLinked e o progresso 'N/M' reflete o
+ *     vínculo imediatamente;
  * (l) 404 de vínculo exibido inline no item, painel continua montado.
  *
  * E os casos de aceite da GF17 (subtarefa 6 — ambiente de testes):
@@ -67,7 +69,9 @@ function funcionalidadeFactory(overrides: Partial<Funcionalidade> = {}): Funcion
 }
 
 function tarefaFactory(id: number, status: string, funcionalidadeId: number | null = null): Task {
-  return { id, status, funcionalidadeId }
+  // projetoId 7 = projeto da funcionalidade factory (gestao-de-tarefas-global),
+  // para que o filtro do projeto (task-p2-1311) deixe a tarefa visível por padrão.
+  return { id, status, funcionalidadeId, projetoId: 7 }
 }
 
 const PROJECTOS = [{ id: 7, nome: "Gestão de Tarefas Global", slug: "gestao-de-tarefas-global" }]
@@ -355,8 +359,8 @@ describe("FuncionalidadesPanel — toggle de autorização de deploy (GF3 subtar
   })
 })
 
-describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa 2)", () => {
-  it("(j) vínculo usa a rota com :id e :taskId, oculta tarefas já vinculadas e invoca onTaskLinked; progresso reflete na hora", async () => {
+describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa 2 / task-p2-1311)", () => {
+  it("(j) lista com checkbox mostra tarefas do projeto da funcionalidade, pré-marca as já vinculadas, oculta concluídas/deployadas/canceladas e o botão aplica o vínculo", async () => {
     const funcionalidade = funcionalidadeFactory({ id: 5, nome: "Bloco A" })
     const request = mockRequest(async (method, path) => {
       if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
@@ -366,26 +370,40 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
       throw new Error(`rota inesperada: ${method} ${path}`)
     })
     const onTaskLinked = vi.fn()
-    const tarefasIniciais: Task[] = [
-      { id: 101, titulo: "Tarefa A", status: "pending", funcionalidadeId: null },
-      { id: 102, titulo: "Tarefa B", status: "running", funcionalidadeId: 5 },
+    const tarefasIniciais = [
+      { id: 101, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: null },
+      { id: 102, titulo: "Tarefa B", status: "running", projetoId: 7, funcionalidadeId: 5 },
+      // Concluída/deployada/cancelada: NÃO podem aparecer na lista (critério 1).
+      { id: 103, titulo: "Tarefa C", status: "completed", projetoId: 7, funcionalidadeId: null },
+      { id: 104, titulo: "Tarefa D", status: "deployed", projetoId: 7, funcionalidadeId: null },
+      { id: 105, titulo: "Tarefa E", status: "cancelled", projetoId: 7, funcionalidadeId: null },
+      // Outro projeto: não pode aparecer (critério 1 — tarefas DO projeto).
+      { id: 106, titulo: "Tarefa F", status: "pending", projetoId: 99, funcionalidadeId: null },
     ]
-    const { utils } = renderPanel({ request, tasks: tarefasIniciais, onTaskLinked })
+    const { utils } = renderPanel({ request, tasks: tarefasIniciais, onTaskLinked, managedProjectId: 7 })
 
     await screen.findByTestId("funcionalidade-item")
     expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("0/1")
 
-    // Seletor mostra #101 (id + título + status) e oculta #102, já vinculada.
-    const seletor = await screen.findByLabelText(/vincular tarefa à funcionalidade bloco a/i)
-    expect(screen.getByRole("option", { name: /#101 Tarefa A \(pending\)/ })).toBeInTheDocument()
-    expect(screen.queryByRole("option", { name: /#102/ })).not.toBeInTheDocument()
+    // Critério 2: lista com checkbox — #101 aparece desmarcado; #102 (já
+    // vinculada, critério 3) aparece PRÉ-MARCADO ao abrir o painel.
+    const checkbox101 = await screen.findByTestId("funcionalidade-vinculo-checkbox-101")
+    expect(checkbox101).not.toBeChecked()
+    const checkbox102 = screen.getByTestId("funcionalidade-vinculo-checkbox-102")
+    await waitFor(() => expect(checkbox102).toBeChecked())
 
-    const botao = screen.getByTestId("funcionalidade-vinculo-botao")
-    expect(botao).toBeDisabled() // sem seleção → sem envio
+    // Critério 1: concluídas, deployadas, canceladas e de outro projeto ficam fora.
+    expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-103")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-104")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-105")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("funcionalidade-vinculo-checkbox-106")).not.toBeInTheDocument()
 
-    fireEvent.change(seletor, { target: { value: "101" } })
-    expect(botao).toBeEnabled()
-    fireEvent.click(botao)
+    // Marca #101 e salva → POST do vínculo + aviso ao pai (progresso recomputa).
+    // O checkbox fica desabilitado durante o POST em voo (sem duplo clique).
+    fireEvent.click(checkbox101)
+    expect(checkbox101).toBeChecked()
+    fireEvent.click(screen.getByTestId("funcionalidade-vinculo-botao"))
+    await waitFor(() => expect(checkbox101).toBeDisabled())
 
     await waitFor(() => expect(request).toHaveBeenCalledWith(
       "POST",
@@ -403,16 +421,15 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
           request={request}
           projects={PROJECTOS}
           onTaskLinked={onTaskLinked}
+          managedProjectId={7}
           tasks={[
-            { id: 101, titulo: "Tarefa A", status: "pending", funcionalidadeId: 5 },
-            { id: 102, titulo: "Tarefa B", status: "running", funcionalidadeId: 5 },
+            { id: 101, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: 5 },
+            { id: 102, titulo: "Tarefa B", status: "running", projetoId: 7, funcionalidadeId: 5 },
           ]}
         />
       </BibliotecaThemeProvider>,
     )
     await waitFor(() => expect(screen.getByTestId("funcionalidade-progresso")).toHaveTextContent("0/2"))
-    // Tarefa recém-vinculada sai do seletor (agora com o mesmo funcionalidadeId).
-    expect(screen.queryByRole("option", { name: /#101/ })).not.toBeInTheDocument()
   })
 
   it("(l) 404 do vínculo é exibido inline no item, sem derrubar o painel", async () => {
@@ -426,11 +443,11 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     renderPanel({
       request,
       onTaskLinked,
-      tasks: [{ id: 999, titulo: "Tarefa X", status: "pending", funcionalidadeId: null }],
+      tasks: [{ id: 999, titulo: "Tarefa X", status: "pending", projetoId: 7, funcionalidadeId: null }],
     })
 
     await screen.findByTestId("funcionalidade-item")
-    fireEvent.change(await screen.findByLabelText(/vincular tarefa à funcionalidade/i), { target: { value: "999" } })
+    fireEvent.click(await screen.findByTestId("funcionalidade-vinculo-checkbox-999"))
     fireEvent.click(screen.getByTestId("funcionalidade-vinculo-botao"))
 
     const alerta = await screen.findByTestId("funcionalidade-acao-erro")
