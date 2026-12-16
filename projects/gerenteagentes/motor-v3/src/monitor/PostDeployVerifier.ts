@@ -3,12 +3,11 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { QueueMessage } from '../queue/index.js'
-import { insertOutboxMessage, createQueueMessage } from '../queue/index.js'
+import { insertOutboxMessage, createQueueMessage, type QueueTransport } from '../queue/index.js'
 import type { WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLauncher.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier.js'
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
-import { providerHasCapacity } from '../execution/ProviderCapacity.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 
@@ -27,6 +26,34 @@ export const POSTDEPLOY_QUEUE_DEFAULT = 'motor.postdeploy'
 export function resolvePostDeployQueueName(env: NodeJS.ProcessEnv = process.env): string {
   const value = env[POSTDEPLOY_QUEUE_ENV]
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : POSTDEPLOY_QUEUE_DEFAULT
+}
+
+export const POSTDEPLOY_MAX_CONCURRENT_ENV = 'MOTOR_POSTDEPLOY_MAX_CONCURRENT'
+export const POSTDEPLOY_LANE_RETRY_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS'
+
+function readPositiveEnvNumber(value: string | undefined, fallback: number): number {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+}
+
+/**
+ * Limite PRÓPRIO da lane de auditoria pós-deploy (default 1): quantas
+ * auditorias read-only rodam em paralelo. Nunca compartilha a cota do
+ * pipeline (`motor_provider_limits`) — decisão do Alexandre
+ * 2026-12-15 (tarefa monitor-posdeploy-leitura, subtarefa 3).
+ */
+export function resolvePostDeployMaxConcurrent(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_MAX_CONCURRENT_ENV], 1)
+}
+
+/**
+ * Delay (ms) da reemissão adiada quando a lane está cheia (default 30s). A
+ * reemissão usa o timestamp futuro da mensagem: o OutboxPublisher só publica
+ * linhas com `timestamp <= NOW()` — sem polling extra nem mensagem visível
+ * antes da hora.
+ */
+export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
 }
 
 /** Remove linhas de comentário SQL (`--...`) de um trecho de migration. */
@@ -110,8 +137,10 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`execution_id\`),
     KEY \`motor_active_executions_task_expiry_idx\` (\`tarefa_id\`, \`expires_at\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-  // providerHasCapacity consulta motor_provider_limits (migration 0087 +
-  // limite_revisoes da 0124). Tabela vazia ⇒ capacidade irrestrita.
+  // Mantida por compatibilidade de schema (migration 0087 + limite_revisoes
+  // da 0124). A auditoria pós-deploy NÃO a consulta mais (subtarefa 3:
+  // o gate providerHasCapacity saiu do registerMonitorExecution; a lane
+  // própria conta leases em motor_active_executions).
   `CREATE TABLE \`motor_provider_limits\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`provider\` varchar(100) NOT NULL,
@@ -322,8 +351,40 @@ export class PostDeployVerifier {
      * (env MOTOR_POSTDEPLOY_QUEUE → 'motor.postdeploy').
      */
     postDeployQueueName?: string,
+    /**
+     * Limite PRÓPRIO da lane de auditoria (subtarefa 3): auditorias
+     * postdeploy_monitor simultâneas. Default env
+     * MOTOR_POSTDEPLOY_MAX_CONCURRENT → 1. Nunca consulta/consume
+     * motor_provider_limits (cota do pipeline intocada pela auditoria).
+     */
+    maxConcurrent?: number,
+    /**
+     * Delay (ms) da reemissão adiada quando a lane está cheia (subtarefa 3).
+     * Default env MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS → 30000.
+     */
+    laneRetryDelayMs?: number,
+    /**
+     * Transporte da fila pós-deploy (subtarefa 3) — usado SOMENTE como
+     * fallback direto quando o pool não expõe o outbox (adaptadores de
+     * teste/boot). Em produção o outbox motor_outbox + OutboxPublisher são o
+     * caminho canônico (a publicação respeita o timestamp futuro da
+     * reemissão adiada).
+     */
+    postDeployTransport?: QueueTransport,
   ) {
     this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
+    this.maxConcurrent = maxConcurrent && maxConcurrent > 0 ? maxConcurrent : resolvePostDeployMaxConcurrent()
+    this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
+    this.postDeployTransport = postDeployTransport ?? null
+  }
+
+  readonly maxConcurrent: number
+  readonly laneRetryDelayMs: number
+  private readonly postDeployTransport: QueueTransport | null
+
+  /** O pool expõe o caminho canônico por outbox (motor_outbox)? */
+  private hasOutboxPath(): boolean {
+    return typeof (this.pool as { query?: unknown }).query === 'function'
   }
 
   /**
@@ -332,8 +393,57 @@ export class PostDeployVerifier {
    * 'motor.commands' e o consumidor principal a despacharia de volta ao
    * verifier pelo caminho antigo (e a fila nova ficaria vazia).
    */
-  private insertRetryOutbox(queryable: Pool | PoolConnection, message: QueueMessage): Promise<void> {
-    return insertOutboxMessage(queryable, message, this.queueName)
+  private insertRetryOutbox(
+    queryable: Pool | PoolConnection,
+    message: QueueMessage,
+    options?: { respectMessageTimestamp?: boolean },
+  ): Promise<void> {
+    return insertOutboxMessage(queryable, message, this.queueName, options)
+  }
+
+  /**
+   * Lane cheia: reemite a MESMA mensagem para a fila dedicada com timestamp
+   * FUTURO (delay da lane). Caminho canônico = outbox (motor_outbox): o
+   * OutboxPublisher só publica linhas com `timestamp <= NOW()` — a mensagem
+   * fica visível na hora certa sem polling extra. Fallback: transporte
+   * direto, agendando o publish com setTimeout (adaptadores sem outbox).
+   */
+  private async reemitLaneFull(message: QueueMessage): Promise<void> {
+    // A reemissão é IDENTIFICÁVEL na fila dedicada: o novo execution_id carrega
+    // o prefixo 'lane-full-' + o execution_id original (evidência para teste/
+    // auditoria). correlation_id MUDA junto (chave única type+task_id+
+    // correlation_id da migration 0094): reusar o original faria a reemissão
+    // colidir com a linha já publicada e ser descartada pelo ON DUPLICATE KEY.
+    const deferredId = `lane-full-${message.executionId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const deferred: QueueMessage = {
+      ...message,
+      messageId: deferredId,
+      executionId: deferredId,
+      correlationId: deferredId,
+      causationId: message.messageId,
+      timestamp: new Date(Date.now() + this.laneRetryDelayMs).toISOString(),
+    }
+    if (this.hasOutboxPath()) {
+      try {
+        // Await obrigatório: o contrato da lane é "reemissão gravada antes do
+        // handle retornar" (fire-and-forget corria com a leitura do outbox em
+        // teste e com o crash do processo em produção).
+        await this.insertRetryOutbox(this.pool as Pool, deferred, { respectMessageTimestamp: true })
+      } catch (error) {
+        console.error('[PostDeployVerifier] Falha ao reemitir mensagem da lane cheia:', error)
+      }
+      return
+    }
+    const transport = this.postDeployTransport
+    if (!transport) {
+      console.error('[PostDeployVerifier] Lane cheia sem outbox/transporte — mensagem descartada:', message.messageId)
+      return
+    }
+    const timer = setTimeout(() => {
+      transport.publish(this.queueName, deferred, { messageId: deferred.messageId, persistent: true })
+        .catch(error => console.error('[PostDeployVerifier] Falha ao publicar mensagem adiada da lane cheia:', error))
+    }, this.laneRetryDelayMs)
+    timer.unref?.()
   }
 
   async handle(message: QueueMessage): Promise<void> {
@@ -347,6 +457,19 @@ export class PostDeployVerifier {
     // Verifica flag independente
     if (!await this.isActive()) {
       await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_disabled' })
+      return
+    }
+
+    // Guarda da lane PRÓPRIA (subtarefa 3): ANTES do claim, verifica se há
+    // vaga na lane de auditoria (MOTOR_POSTDEPLOY_MAX_CONCURRENT). A guarda
+    // NUNCA consulta/consume motor_provider_limits (cota do pipeline
+    // intocada pela auditoria). Lane cheia → NÃO reivindica o batch e
+    // reemite a mesma mensagem para motor.postdeploy com timestamp futuro
+    // (o outbox publica quando timestamp <= NOW()).
+    if (!await this.postDeployLaneHasCapacity()) {
+      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full' })
+      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs })
+      await this.reemitLaneFull(message)
       return
     }
 
@@ -370,6 +493,19 @@ export class PostDeployVerifier {
         reasonCode: 'postdeploy_already_claimed',
         result: existing ? { verificationId: existing.id, status: existing.status } : {},
       })
+      return
+    }
+
+    // Corrida da lane (subtarefa 3): outra auditoria ocupou a vaga entre a
+    // guarda acima e o claim. Desfaz o claim pending recém-criado
+    // atomicamente e reemite com delay — NUNCA deixar pending permanente.
+    // (bootScan cobre o crash entre o DELETE e a reemissão: com a linha
+    // removida, pv.id IS NULL e o batch volta a ser reivindicável.)
+    if (!await this.postDeployLaneHasCapacity()) {
+      await this.undoPendingClaim(batchId)
+      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
+      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
+      await this.reemitLaneFull(message)
       return
     }
 
@@ -435,7 +571,17 @@ export class PostDeployVerifier {
     const monitorExecutionId = `postdeploy-${batchId}-${Date.now()}`
     const provider = await this.monitorProvider(tasks[0]!.project_slug)
     const models = await this.monitorModels(tasks[0]!.project_slug)
-    if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null)) return
+    // Registro da execução + guarda da lane PRÓPRIA (subtarefa 3). Recusado
+    // por lane cheia na corrida (outra auditoria ocupou a vaga após o claim):
+    // desfaz o claim pending atomicamente e reemite com delay — nenhum
+    // pending permanente (bootScan cobre crash entre o DELETE e a reemissão).
+    if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null)) {
+      await this.undoPendingClaim(batchId)
+      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
+      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
+      await this.reemitLaneFull(message)
+      return
+    }
 
     try {
       if (models.length === 0) {
@@ -1136,10 +1282,21 @@ export class PostDeployVerifier {
   }
 
   private async registerMonitorExecution(executionId: string, databaseTaskId: number, provider: string | null, model: string | null): Promise<boolean> {
-    // Alguns adaptadores de teste/boot não expõem conexão transacional; mantêm
-    // o contrato legado e não podem impedir a verificação por infraestrutura
-    // de capacidade ausente.
-    if (typeof (this.pool as any).getConnection !== 'function') {
+    // Subtarefa 3 (tarefa monitor-posdeploy-leitura): o gate de cota do
+    // provider (gate 'monitor' de capacidade) foi REMOVIDO daqui — a
+    // auditoria read-only nunca consulta nem consome a cota do pipeline
+    // (tabela de limites de provider). A concorrência é regida pela lane própria
+    // (postDeployLaneHasCapacity, guardada em handle() ANTES do claim e
+    // reavaliada na corrida do register) — limite
+    // MOTOR_POSTDEPLOY_MAX_CONCURRENT, default 1.
+    // Alguns adaptadores de teste/boot não expõem conexão transacional; a
+    // guarda é feita pelo pool e o INSERT segue o contrato legado.
+    const hasConnection = typeof (this.pool as { getConnection?: unknown }).getConnection === 'function'
+    if (!hasConnection || !await this.postDeployLaneHasCapacity()) {
+      if (hasConnection) {
+        console.warn('[PostDeployVerifier] Lane pós-deploy cheia — registro da execução recusado:', executionId)
+        return false
+      }
       await this.pool.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
          VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
@@ -1159,7 +1316,15 @@ export class PostDeployVerifier {
     try {
       await connection.beginTransaction()
       await connection.query(`SELECT chave FROM motor_configuracoes WHERE chave IN ('motor.max_workers', 'motor.max_workers_per_project') ORDER BY chave FOR UPDATE`)
-      if (!await providerHasCapacity(connection, provider, 'monitor')) { await connection.rollback(); return false }
+      // Guarda da lane PRÓPRIA dentro da transação (subtarefa 3): conta apenas
+      // leases vivos de postdeploy_monitor (NÃO conta a própria execução — o
+      // INSERT ainda não ocorreu) e nunca toca a cota do pipeline.
+      // cheio → rollback: o chamador desfaz o claim pendente (handle/runVerification).
+      if (await this.countLivePostDeployLeases(connection) >= this.maxConcurrent) {
+        await connection.rollback()
+        console.warn('[PostDeployVerifier] Lane pós-deploy cheia na transação do registro — execução não registrada:', executionId)
+        return false
+      }
       await connection.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
          VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
@@ -1173,6 +1338,44 @@ export class PostDeployVerifier {
       return false
     } finally {
       connection.release()
+    }
+  }
+
+  /**
+   * Leases vivos de auditoria pós-deploy (subtarefa 3). Fonte da guarda da
+   * lane própria: COUNT em motor_active_executions com
+   * phase='postdeploy_monitor' e expires_at > NOW(). Nunca consulta
+   * motor_provider_limits — a cota do pipeline fica intocada pela auditoria.
+   */
+  private async countLivePostDeployLeases(queryable: Pool | PoolConnection): Promise<number> {
+    const [rows] = await queryable.query<Array<RowDataPacket & { total: number | string }>>(
+      `SELECT COUNT(*) AS total FROM motor_active_executions
+        WHERE phase = 'postdeploy_monitor' AND expires_at > NOW()`,
+    )
+    return Number(rows[0]?.total ?? 0)
+  }
+
+  /** Lane própria tem vaga? (leases vivos < MOTOR_POSTDEPLOY_MAX_CONCURRENT) */
+  private async postDeployLaneHasCapacity(): Promise<boolean> {
+    return await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent
+  }
+
+  /**
+   * Desfaz atomicamente o claim pending recém-criado na corrida da lane
+   * (subtarefa 3): DELETE da linha pending do batch. Só casa em
+   * status='pending' — uma execução já 'running' nunca é tocada aqui.
+   * Após o DELETE a retomada level-triggered (bootScan/resumePendingRetries)
+   * vê pv.id IS NULL e o batch volta a ser reivindícvel — nenhum pending
+   * permanente.
+   */
+  private async undoPendingClaim(batchId: string): Promise<void> {
+    try {
+      await this.pool.query(
+        `DELETE FROM motor_postdeploy_verifications WHERE batch_id = ? AND status = 'pending'`,
+        [batchId],
+      )
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha ao desfazer claim pendente (lane cheia):', error)
     }
   }
 
