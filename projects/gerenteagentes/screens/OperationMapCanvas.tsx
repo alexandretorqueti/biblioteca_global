@@ -69,7 +69,7 @@ const toneColor = (tone: StationTone): "text.disabled" | "primary.main" | "succe
   neutral: "text.disabled", active: "primary.main", success: "success.main", warning: "warning.main", danger: "error.main",
 }[tone])
 
-const EMPTY_FILTERS: FiltrosMapa = { busca: "", status: [], projetoId: "", prioridade: "" }
+const EMPTY_FILTERS: FiltrosMapa = { busca: "", status: [], projetoId: "", prioridade: "", origemProjetoId: "" }
 
 // Pílula discreta para estatísticas de cabeçalho (token-only, funciona em tema claro/escuro).
 const StatPill = ({ children, tone = "neutral" }: { children: React.ReactNode; tone?: "neutral" | "active" }) => (
@@ -116,6 +116,11 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     const query = filters.busca.trim().toLocaleLowerCase("pt-BR")
     if (query && !(`#${task.id} ${task.titulo}`).toLocaleLowerCase("pt-BR").includes(query)) return false
     if (filters.projetoId !== "" && task.projetoId !== filters.projetoId) return false
+    // Filtro por projeto de origem (roteador-macro-executor, subtarefa 3):
+    // mantém tarefas cuja origem seja o projeto escolhido (ou, sem origem
+    // declarada, tarefas do próprio projeto).
+    const filtroOrigem = filters.origemProjetoId ?? ""
+    if (filtroOrigem !== "" && (task.origemProjetoId ?? task.projetoId) !== filtroOrigem) return false
     if (filters.prioridade && deriveTaskPriority(task.status) !== filters.prioridade) return false
     if (filters.status.length && !filters.status.flatMap(value => STATUS_FILTERS.find(item => item.value === value)?.statuses ?? []).includes(task.status)) return false
     return true
@@ -139,7 +144,7 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     if (station.id.startsWith("func-")) return destino === station.id
     return true
   }
-  const activeFilters = filters.busca || filters.projetoId !== "" || filters.prioridade || filters.status.length > 0
+  const activeFilters = filters.busca || filters.projetoId !== "" || filters.origemProjetoId || filters.prioridade || filters.status.length > 0
   const taskStation = (task: FlowTask) => ALL_STATIONS.find(station => station.statuses.includes(task.status)) ?? EXCEPTION_STATIONS[2]
   const byStation = (station: Station) => filtered.filter(task => estacaoInclui(station, task)).sort((a, b) => b.id - a.id)
   const updateFilters = (next: Partial<FiltrosMapa>) => setFilters({ ...filters, ...next })
@@ -225,6 +230,7 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
       <Collapse in={filtersOpen}><Stack direction={{ xs: "column", md: "row" }} spacing={1} alignItems={{ xs: "stretch", md: "center" }}>
         <TextField size="small" fullWidth placeholder="Buscar tarefa…" value={filters.busca} onChange={event => updateFilters({ busca: event.target.value })} InputProps={{ startAdornment: <SearchRounded fontSize="small" sx={{ mr: .75, color: "text.secondary" }} /> }} inputProps={{ "aria-label": "Buscar tarefa" }} />
         <FormControl size="small" sx={{ minWidth: 180 }}><InputLabel>Projeto</InputLabel><Select label="Projeto" value={filters.projetoId} onChange={event => updateFilters({ projetoId: event.target.value as number | "" })}><MenuItem value="">Todos os projetos</MenuItem>{projetos.map(project => <MenuItem key={project.id} value={project.id}>{project.nome}</MenuItem>)}</Select></FormControl>
+        <FormControl size="small" sx={{ minWidth: 200 }}><InputLabel>Projeto de origem</InputLabel><Select label="Projeto de origem" value={filters.origemProjetoId ?? ""} onChange={event => updateFilters({ origemProjetoId: event.target.value as number | "" })} data-testid="map-filter-origem-projeto"><MenuItem value="">Todas as origens</MenuItem>{projetos.map(project => <MenuItem key={project.id} value={project.id}>{project.nome}</MenuItem>)}</Select></FormControl>
         <Stack direction="row" spacing={.5} flexWrap="wrap" useFlexGap>{STATUS_FILTERS.map(item => <Chip key={item.value} size="small" label={item.label} clickable color={filters.status.includes(item.value) ? "primary" : "default"} variant={filters.status.includes(item.value) ? "filled" : "outlined"} onClick={() => toggleStatus(item.value)} />)}{(["alta", "media", "baixa"] as Prioridade[]).map(level => <Chip key={level} size="small" label={`Prioridade ${level}`} clickable color={filters.prioridade === level ? "primary" : "default"} variant={filters.prioridade === level ? "filled" : "outlined"} onClick={() => updateFilters({ prioridade: filters.prioridade === level ? "" : level })} />)}</Stack>
       </Stack></Collapse>
       <Stack direction="row" justifyContent="space-between" alignItems="center"><Tabs value={view} onChange={(_, value) => setView(value)} aria-label="Visualização da operação"><Tab value="map" label="Mapa da operação" /><Tab value="list" label="Lista" /></Tabs>{activeFilters && <Button size="small" onClick={() => setFilters(EMPTY_FILTERS)}>Limpar filtros</Button>}</Stack>
