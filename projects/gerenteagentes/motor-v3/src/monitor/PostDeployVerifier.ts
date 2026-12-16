@@ -10,6 +10,7 @@ import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
+import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel } from '../shared/failureSignature.js'
 
 /**
  * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
@@ -153,8 +154,11 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`motor_provider_limits_provider_uq\` (\`provider\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-  // monitorProvider/monitorModels consultam a cadeia MONITOR do projeto
-  // (migration 0067). Sem a tabela toda verificação morre em failed.
+  // monitorProvider/monitorModels consultam as cadeias MONITOR/POSTDEPLOY do
+  // projeto (migration 0067 + ENUM da 0139). O scratch cria a tabela com o
+  // ENUM pré-0139 ('DEV','ANALYST','MONITOR') para fidelidade histórica;
+  // o ALTER abaixo espelha a migration 0139 (tipo 'POSTDEPLOY' para a cadeia
+  // própria da auditoria, subtarefa 4). Sem a tabela toda verificação morre em failed.
   `CREATE TABLE \`project_model_selection\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`project_slug\` varchar(100) NOT NULL,
@@ -166,6 +170,12 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`project_model_selection_project_tipo_ordem_unique\` (\`project_slug\`, \`tipo\`, \`ordem\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `ALTER TABLE \`project_model_selection\` MODIFY \`tipo\` enum('DEV','ANALYST','MONITOR','POSTDEPLOY') NOT NULL`,
+  // Migration 0139 (b): timeout por projeto da auditoria pós-deploy
+  // (NULL = default do Motor). Coluna nullable idempotente via ADD COLUMN —
+  // o scratch não roda o PROCEDURE da migration, então o ALTER direto é o
+  // equivalente estrutural para o ambiente de teste.
+  `ALTER TABLE \`projeto_motor_config\` ADD COLUMN \`postdeploy_timeout_ms\` bigint NULL`,
   // buildContext consulta test_runs (migration 0057). DDL mínimo fiel às colunas
   // lidas pela query do verifier (phase/status/passed_count/failed_count/
   // started_at/finished_at/tarefa_id) — sem a tabela TODA verificação morre em failed.
@@ -371,16 +381,62 @@ export class PostDeployVerifier {
      * reemissão adiada).
      */
     postDeployTransport?: QueueTransport,
+    /**
+     * Teto do timeout da auditoria (subtarefa 4 da tarefa
+     * monitor-posdeploy-leitura). O timeout EFETIVO por execução é
+     * `min(timeoutMs, teto)`; o teto existe para o launcher não cortar um
+     * deadline por projeto maior com o timeout padrão de 900s. Default env
+     * MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS → 3_600_000 (1h). Posicionado no
+     * FIM da assinatura para não deslocar os slots posicionais dos
+     * construtores de teste existentes (subtarefas 2/3).
+     */
+    timeoutCeilingMs?: number,
   ) {
     this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
     this.maxConcurrent = maxConcurrent && maxConcurrent > 0 ? maxConcurrent : resolvePostDeployMaxConcurrent()
     this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
     this.postDeployTransport = postDeployTransport ?? null
+    this.timeoutCeilingMs = timeoutCeilingMs && timeoutCeilingMs > 0
+      ? timeoutCeilingMs
+      : Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 3_600_000)
   }
 
   readonly maxConcurrent: number
   readonly laneRetryDelayMs: number
+  readonly timeoutCeilingMs: number
   private readonly postDeployTransport: QueueTransport | null
+
+  /**
+   * Timeout EFETIVO da auditoria (subtarefa 4): `projeto_motor_config.
+   * postdeploy_timeout_ms` (migration 0139, join via projetos_captados.slug)
+   * ?? env MOTOR_POSTDEPLOY_TIMEOUT_MS (default 900_000 = 15min), limitado ao
+   * teto `min(…, timeoutCeilingMs)`. Teto default 3_600_000 — o launcher é
+   * construído com esse teto (start.ts), então um projeto configurado com
+   * timeout maior que 900s não é cortado pelos 900s fixos.
+   */
+  private async resolveEffectiveTimeoutMs(projectSlug: string): Promise<number> {
+    let configured: number | null = null
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { postdeploy_timeout_ms: number | string | null }>>(
+        `SELECT pmc.postdeploy_timeout_ms
+           FROM projeto_motor_config pmc
+           JOIN projetos_captados pc ON pc.id = pmc.projeto_id
+          WHERE pc.slug = ?`,
+        [projectSlug],
+      )
+      const raw = rows[0]?.postdeploy_timeout_ms
+      if (raw != null) {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed) && parsed > 0) configured = Math.trunc(parsed)
+      }
+    } catch (error) {
+      // Coluna ausente (scratch pré-0139) ou falha de leitura: default do env,
+      // nunca derrubar a auditoria.
+      console.warn('[PostDeployVerifier] Falha ao ler timeout por projeto (usando default):', error instanceof Error ? error.message : String(error))
+    }
+    const base = configured ?? this.timeoutMs
+    return Math.min(base, this.timeoutCeilingMs)
+  }
 
   /** O pool expõe o caminho canônico por outbox (motor_outbox)? */
   private hasOutboxPath(): boolean {
@@ -571,11 +627,16 @@ export class PostDeployVerifier {
     const monitorExecutionId = `postdeploy-${batchId}-${Date.now()}`
     const provider = await this.monitorProvider(tasks[0]!.project_slug)
     const models = await this.monitorModels(tasks[0]!.project_slug)
+    // Timeout EFETIVO por projeto (subtarefa 4): coluna ?? env ?? 900s, clamp
+    // ao teto. Usado no lease (expires_at = efetivo + 5min) e no deadlineAt do
+    // executeTask — o teto do launcher (start.ts) é o mesmo, então o deadline
+    // por projeto não é cortado pelos 900s fixos.
+    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug)
     // Registro da execução + guarda da lane PRÓPRIA (subtarefa 3). Recusado
     // por lane cheia na corrida (outra auditoria ocupou a vaga após o claim):
     // desfaz o claim pending atomicamente e reemite com delay — nenhum
     // pending permanente (bootScan cobre crash entre o DELETE e a reemissão).
-    if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null)) {
+    if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null, timeoutEfetivoMs)) {
       await this.undoPendingClaim(batchId)
       await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
       await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
@@ -618,11 +679,17 @@ export class PostDeployVerifier {
       }
 
       const modelHeartbeat = setInterval(() => {
-        void this.updateMonitorExecutionModel(monitorExecutionId, (execution as { model?: string }).model ?? models[0] ?? null).catch(error => {
+        void this.updateMonitorExecutionModel(monitorExecutionId, (execution as { model?: string }).model ?? models[0] ?? null, timeoutEfetivoMs).catch(error => {
           console.warn('[PostDeployVerifier] falha ao atualizar modelo da execução:', error instanceof Error ? error.message : String(error))
         })
       }, 30_000)
       modelHeartbeat.unref?.()
+      // deadlineAt (subtarefa 4): o WorkerLauncher limita o orçamento externo
+      // a min(globalTimeoutMs, deadlineAt - now). Sem isto o timeout por
+      // projeto nunca chegaria ao launcher (a assinatura só expunha
+      // timeoutMs/globalTimeoutMs do config — o teto fixo de 900s cortaria
+      // qualquer projeto configurado acima disso).
+      const deadlineAt = Date.now() + timeoutEfetivoMs
       let result: WorkerResult
       try {
         result = await this.worker.executeTask(
@@ -632,6 +699,7 @@ export class PostDeployVerifier {
           undefined,
           undefined,
           true, // allowNoChanges
+          deadlineAt,
         )
       } finally {
         clearInterval(modelHeartbeat)
@@ -643,6 +711,60 @@ export class PostDeployVerifier {
         model: result.model ?? null,
         error: result.error ?? null,
       })
+
+      // Parede física ≠ veredito do modelo (subtarefa 4): quando o worker
+      // devolve success=false com erro de orçamento (compaction/output_limit/
+      // run_timeout), o erro é PAREDE FÍSICA — nunca veredito parseado nem
+      // persistido. Emite evento + alerta fail-open e segue o caminho de retry
+      // dentro de maxRetries (status técnico 'failed' com evidência de parede,
+      // não veredito). INCONCLUSIVO-com-raw-vazio mantém o comportamento
+      // existente (alerta postdeploy_inconclusive_no_raw).
+      if (!result.success) {
+        const signature = classifyFailureSignature({ text: result.error ?? null })
+        if (isBudgetFailureSignature(signature)) {
+          const wallEvidence = {
+            signature,
+            label: failureSignatureLabel(signature),
+            error: result.error ?? null,
+            attempts: result.attempts,
+            model: result.model ?? null,
+          }
+          await this.safeRecord(batchId, 'postdeploy_physical_wall', wallEvidence)
+          try {
+            await this.notifier.notify({
+              taskId: tasks[0]!.task_id,
+              blockReason: 'postdeploy_physical_wall',
+              summary: `Verificação pós-deploy atingiu parede física (${wallEvidence.label}) — NÃO é veredito do modelo (batch ${batchId}). signature=${signature} error=${wallEvidence.error ?? '—'} attempts=${wallEvidence.attempts} model=${wallEvidence.model ?? '—'}.`,
+            })
+          } catch (notifyError) {
+            console.warn('[PostDeployVerifier] falha ao alertar parede física (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+          }
+          const currentRow = await this.findVerification(batchId)
+          const retryCount = currentRow?.retry_count ?? 0
+          if (retryCount < this.maxRetries) {
+            // Retry técnico dentro do maxRetries (mesmo destino de retry do
+            // caminho INCONCLUSIVO): reagenda a missão pelo outbox da fila
+            // dedicada; nenhum veredito do modelo é aplicado.
+            await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature }), retryCount + 1)
+            await this.safeRecord(batchId, 'postdeploy_physical_wall_rescheduled', { retryCount: retryCount + 1, signature })
+            const retryMessage = createQueueMessage({
+              type: 'DEPLOY_BATCH_SUCCEEDED',
+              taskId: message.taskId,
+              executionId: `${message.executionId}-retry-${retryCount + 1}`,
+              correlationId: message.correlationId ?? message.messageId,
+              causationId: message.messageId,
+              payload: { batchId, retry: true },
+            })
+            await this.insertRetryOutbox(this.pool, retryMessage)
+          } else {
+            // Retries esgotados: status técnico failed persistido (sem
+            // veredito parseado) e alerta humano já emitido acima.
+            await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature }), retryCount)
+          }
+          await this.logOperation(batchId, 'failed', 'failed', message, { reasonCode: 'postdeploy_physical_wall', signature })
+          return
+        }
+      }
 
       // Parse do veredito
       const verdict = parsePostDeployVerdict(result.response ?? '')
@@ -1274,14 +1396,25 @@ export class PostDeployVerifier {
   }
 
   private async monitorModels(projectSlug: string): Promise<string[]> {
-    const [rows] = await this.pool.query<Array<RowDataPacket & { model: string }>>(
+    // Subtarefa 4: cadeia PRÓPRIA 'POSTDEPLOY' quando existir (enabled=1,
+    // ORDER BY ordem); sem NENHUMA linha POSTDEPLOY habilitada → fallback
+    // retrocompatível para 'MONITOR' (consulta atual, preserva projetos
+    // existentes). O escritor (MonitorResolutionConsumer) segue 'MONITOR'.
+    const [postdeployRows] = await this.pool.query<Array<RowDataPacket & { model: string }>>(
+      `SELECT model FROM project_model_selection WHERE project_slug=? AND tipo='POSTDEPLOY' AND enabled=1 ORDER BY ordem`,
+      [projectSlug],
+    )
+    if (postdeployRows.length > 0) {
+      return postdeployRows.map(row => String(row.model)).filter(Boolean)
+    }
+    const [monitorRows] = await this.pool.query<Array<RowDataPacket & { model: string }>>(
       `SELECT model FROM project_model_selection WHERE project_slug=? AND tipo='MONITOR' AND enabled=1 ORDER BY ordem`,
       [projectSlug],
     )
-    return rows.map(row => String(row.model)).filter(Boolean)
+    return monitorRows.map(row => String(row.model)).filter(Boolean)
   }
 
-  private async registerMonitorExecution(executionId: string, databaseTaskId: number, provider: string | null, model: string | null): Promise<boolean> {
+  private async registerMonitorExecution(executionId: string, databaseTaskId: number, provider: string | null, model: string | null, timeoutEfetivoMs?: number): Promise<boolean> {
     // Subtarefa 3 (tarefa monitor-posdeploy-leitura): o gate de cota do
     // provider (gate 'monitor' de capacidade) foi REMOVIDO daqui — a
     // auditoria read-only nunca consulta nem consome a cota do pipeline
@@ -1299,8 +1432,8 @@ export class PostDeployVerifier {
       }
       await this.pool.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
-        [executionId, databaseTaskId, provider, model],
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       return true
     }
@@ -1308,8 +1441,8 @@ export class PostDeployVerifier {
     if (!connection) {
       await this.pool.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
-        [executionId, databaseTaskId, provider, model],
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       return true
     }
@@ -1327,8 +1460,8 @@ export class PostDeployVerifier {
       }
       await connection.query(
         `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
-        [executionId, databaseTaskId, provider, model],
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       await connection.commit()
       return true
@@ -1380,14 +1513,31 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Atualiza somente a coluna `model` da execução ativa (modelo do attempt
-   * corrente exposto pelo WorkerLauncher via context.model). Não toca
-   * heartbeat/TTL: o TTL fixo de 20min é a janela do verificador.
+   * TTL do lease (segundos) = timeout efetivo da auditoria + margem de 5min
+   * (subtarefa 4). O registro nasce com expires_at já além da execução viva;
+   * o heartbeat renova heartbeat_at/expires_at a cada 30s. Default retro-
+   * compatível quando nenhum timeout é informado: 20min (comportamento
+   * anterior, mantido para adaptadores que não conhecem o timeout).
    */
-  private async updateMonitorExecutionModel(executionId: string, model: string | null): Promise<void> {
+  private leaseTtlSeconds(timeoutEfetivoMs?: number): number {
+    const base = timeoutEfetivoMs && timeoutEfetivoMs > 0 ? timeoutEfetivoMs : 1_200_000
+    return Math.ceil((base + 300_000) / 1000)
+  }
+
+  /**
+   * Atualiza `model` e RENOVA o heartbeat/TTL da execução ativa (subtarefa
+   * 4). O heartbeat de 30s mantém expires_at sempre à frente de um relógio
+   * de execução: com timeout por projeto > 20min o sweeper (que varre
+   * expires_at <= NOW()) não varre a auditoria viva. Só renova leases
+   * postdeploy_monitor.
+   */
+  private async updateMonitorExecutionModel(executionId: string, model: string | null, ttlSeconds?: number): Promise<void> {
+    const ttl = this.leaseTtlSeconds(ttlSeconds)
     await this.pool.query(
-      'UPDATE motor_active_executions SET model=? WHERE execution_id=? AND phase=\'postdeploy_monitor\'',
-      [model, executionId],
+      `UPDATE motor_active_executions
+          SET model=?, heartbeat_at=NOW(), expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND)
+        WHERE execution_id=? AND phase='postdeploy_monitor'`,
+      [model, ttl, executionId],
     )
   }
 
@@ -1403,9 +1553,19 @@ export class PostDeployVerifier {
   }
 
   private async monitorProvider(projectSlug: string): Promise<string | null> {
-    const [rows] = await this.pool.query<Array<RowDataPacket & { provider: string | null; model: string }>>(
-      `SELECT provider, model FROM project_model_selection WHERE project_slug=? AND tipo='MONITOR' AND enabled=1 ORDER BY ordem LIMIT 1`, [projectSlug],
+    // Subtarefa 4: cadeia PRÓPRIA 'POSTDEPLOY' quando existir (linha
+    // habilitada com provider); sem NENHUMA linha POSTDEPLOY habilitada →
+    // fallback retrocompatível para 'MONITOR' (consulta atual). O escritor
+    // (MonitorResolutionConsumer) segue 'MONITOR'.
+    const [postdeployRows] = await this.pool.query<Array<RowDataPacket & { provider: string | null; model: string }>>(
+      `SELECT provider, model FROM project_model_selection WHERE project_slug=? AND tipo='POSTDEPLOY' AND enabled=1 ORDER BY ordem LIMIT 1`, [projectSlug],
     )
+    let rows = postdeployRows
+    if (rows.length === 0) {
+      ;[rows] = await this.pool.query<Array<RowDataPacket & { provider: string | null; model: string }>>(
+        `SELECT provider, model FROM project_model_selection WHERE project_slug=? AND tipo='MONITOR' AND enabled=1 ORDER BY ordem LIMIT 1`, [projectSlug],
+      )
+    }
     if (rows[0]?.provider) return String(rows[0].provider)
     const model = String(rows[0]?.model ?? '')
     const slash = model.indexOf('/')
