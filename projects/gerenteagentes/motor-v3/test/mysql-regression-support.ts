@@ -46,16 +46,42 @@ export function resolveMotorMySqlEnv(): MotorMySqlEnv {
 const SCRATCH_PREFIX = 'motor_v3_scratch'
 const SCRATCH_SUFFIX_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789'
 
-function randomSuffixChar(): string {
-  return SCRATCH_SUFFIX_CHARS[Math.floor(Math.random() * SCRATCH_SUFFIX_CHARS.length)]!
+/** Nome da lock MySQL associada a um sufixo scratch (lock por conexão). */
+function scratchLockName(suffix: string): string {
+  return `motor_v3_scratch_lock_${suffix}`
+}
+
+function shuffledSuffixes(): string[] {
+  const arr = SCRATCH_SUFFIX_CHARS.split('')
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const tmp = arr[i]!
+    arr[i] = arr[j]!
+    arr[j] = tmp
+  }
+  return arr
 }
 
 /**
  * Cria uma database scratch `motor_v3_scratch<char>` e retorna a conexão admin
  * (sem database selecionada) usada para o DROP no fim. Falha alto se o MySQL
  * estiver indisponível ou se o usuário não puder criar databases.
+ *
+ * Protocolo de alocação (correção da saturação observada no gate, 2026-12-16):
+ * o espaço de nomes é exatamente 36 (o GRANT só permite `motor_v3_scratch_` com 1
+ * curinga de caractere) e há 36 arquivos de teste que usam scratch; com o pool
+ * de threads do vitest (48 cores) todos podem rodar simultâneos, então o espaço
+ * é suficiente MAS o sorteio cego com 12 tentativas entrava em colisão com
+ * databases órfãs de execuções mortas (o dono morreu sem DROP). Cada slot é
+ * protegido por `GET_LOCK('motor_v3_scratch_lock_<char>', 0)` na própria
+ * conexão admin: lock livre ⇒ nenhum worker vivo usa o nome; se o CREATE
+ * falhar com ER_DB_CREATE_EXISTS mesmo segurando a lock, a database é órfã
+ * certa (crash sem afterAll) e é DROPada antes do CREATE definitivo. A lock é
+ * liberada automaticamente quando `dropScratchDatabase` fecha a conexão (ou
+ * quando o processo do teste morre), devolvendo o slot ao pool. Slots todos
+ * ocupados por workers vivos ⇒ aguarda em rounds até `timeoutMs`.
  */
-export async function createScratchDatabase(env: MotorMySqlEnv, maxAttempts = 12): Promise<{ database: string; admin: Connection }> {
+export async function createScratchDatabase(env: MotorMySqlEnv, timeoutMs = 120_000): Promise<{ database: string; admin: Connection }> {
   let admin: Connection
   try {
     admin = await createConnection({ host: env.host, port: env.port, user: env.user, password: env.password, connectTimeout: 10_000 })
@@ -67,30 +93,61 @@ export async function createScratchDatabase(env: MotorMySqlEnv, maxAttempts = 12
       { cause: error },
     )
   }
+  const deadline = Date.now() + timeoutMs
   let lastError: unknown = null
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const database = `${SCRATCH_PREFIX}${randomSuffixChar()}`
-    try {
-      await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
-      return { database, admin }
-    } catch (error) {
-      const code = (error as { code?: string }).code
-      if (code === 'ER_DB_CREATE_EXISTS') { lastError = error; continue }
-      await admin.end().catch(() => undefined)
-      throw new Error(
-        `Falha ao criar database scratch (${database}) — o usuário \`${env.user}\` precisa de privilégios no padrão \`motor_v3_scratch_\`.*: ` +
-        (error instanceof Error ? error.message : String(error)),
-        { cause: error },
-      )
+  for (;;) {
+    for (const suffix of shuffledSuffixes()) {
+      const database = `${SCRATCH_PREFIX}${suffix}`
+      const lockName = scratchLockName(suffix)
+      let acquired = false
+      try {
+        const [lockRows] = await admin.query<RowDataPacket[]>('SELECT GET_LOCK(?, 0) AS ok', [lockName])
+        acquired = Number(lockRows[0]?.ok ?? 0) === 1
+      } catch (error) {
+        lastError = error
+        continue
+      }
+      if (!acquired) continue // slot em uso por worker vivo (ou NULL de erro de lock — nunca forçar)
+      try {
+        try {
+          await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
+        } catch (error) {
+          const code = (error as { code?: string }).code
+          if (code !== 'ER_DB_CREATE_EXISTS') throw error
+          // Seguramos a lock e mesmo assim a database existe ⇒ crash anterior sem
+          // DROP (nenhum worker vivo poderia estar com o nome): reavemos o slot.
+          await admin.query(`DROP DATABASE \`${database}\``)
+          await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
+        }
+        return { database, admin }
+      } catch (error) {
+        const code = (error as { code?: string }).code
+        if (code === 'ER_DB_CREATE_EXISTS') { lastError = error; continue }
+        await admin.query('SELECT RELEASE_LOCK(?)', [lockName]).catch(() => undefined)
+        await admin.end().catch(() => undefined)
+        throw new Error(
+          `Falha ao criar database scratch (${database}) — o usuário \`${env.user}\` precisa de privilégios no padrão \`motor_v3_scratch_\`.*: ` +
+          (error instanceof Error ? error.message : String(error)),
+          { cause: error },
+        )
+      }
     }
+    if (Date.now() >= deadline) break
+    await new Promise((resolve) => setTimeout(resolve, 500))
   }
   await admin.end().catch(() => undefined)
-  throw new Error(`Não foi possível criar uma database scratch após ${maxAttempts} tentativas (último erro: ${String(lastError)})`)
+  throw new Error(
+    `Não foi possível criar uma database scratch em ${timeoutMs}ms — todos os 36 slots ` +
+    `\`${SCRATCH_PREFIX}<char>\` estão em uso por workers vivos ou bloqueados ` +
+    `(último erro: ${String(lastError)})`,
+  )
 }
 
 export async function dropScratchDatabase(admin: Connection, database: string): Promise<void> {
   if (!database.startsWith(SCRATCH_PREFIX)) throw new Error(`Recusa a dropar database fora do padrão scratch: ${database}`)
   await admin.query(`DROP DATABASE IF EXISTS \`${database}\``)
+  // Libera a lock do slot explicitamente; admin.end() também a liberaria.
+  await admin.query('SELECT RELEASE_LOCK(?)', [scratchLockName(database.slice(SCRATCH_PREFIX.length))]).catch(() => undefined)
   await admin.end().catch(() => undefined)
 }
 
