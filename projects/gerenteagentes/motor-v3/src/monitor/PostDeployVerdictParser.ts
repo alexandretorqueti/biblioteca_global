@@ -17,6 +17,18 @@
  * O parser é tolerante: aceita variações de formatação, cercas de código,
  * texto extra antes/depois. Resposta sem VEREDITO é INCONCLUSIVO (reagenda
  * uma vez, depois notifica humano).
+ *
+ * Formatos aceitos nos findings (hardening 2026-12-17, veredito real da
+ * sessão c85689f7 — tarefa 1315):
+ *   - Rótulos de campo planos OU em negrito markdown:
+ *       `- Descrição:` / `- **Descrição:**` (também `- **Descrição**:`)
+ *       idem para `Evidência` e `Severidade`.
+ *   - Cabeçalho de seção com sufixo entre parênteses:
+ *       `### Tarefa: task-p18-1315 (subtarefa 2260 — ...)`
+ *     Do primeiro extrai-se apenas o token `task-…` do INÍCIO da linha, para
+ *     que `tasks.find(t => t.task_id === finding.taskId)` case.
+ *   - Conteúdo de `Evidência` pode ocupar múltiplas linhas (lista numerada),
+ *     terminando no próximo campo `- …` ou no fim da seção.
  */
 
 import { healSplitContractKeywords } from '../shared/contractTextHeal.js'
@@ -79,15 +91,36 @@ function matchStatus(text: string): PostDeployVerdictStatus | null {
   return ordered.find(value => candidate.includes(value)) ?? null
 }
 
+// Normaliza rótulos de campo em negrito (`- **Descrição:**`, `- **Descrição**:`)
+// para a forma plana (`- Descrição:`) antes de casar os regexes de campo.
+// Só os três rótulos conhecidos são tocados — negrito inline dentro dos
+// valores (ex.: "**`null`, fetch jamais executado**") permanece intacto.
+const BOLD_FIELD_LABEL = /^(\s*-\s*)\*{1,2}\s*(Descrição|Evidência|Severidade)\s*:?\s*\*{1,2}\s*:?/gim
+
+/**
+ * Extrai o task_id do primeiro nome da seção de finding. Aceita o formato
+ * limpo (`task-123`) e o formato com sufixo explicativo entre parênteses
+ * (`task-p18-1315 (subtarefa 2260 — ...)`), mantendo apenas o token inicial.
+ */
+function extractTaskId(firstLine: string): string {
+  const trimmed = firstLine.trim()
+  const token = trimmed.match(/^task-[^\s()]+/i)
+  if (token) return token[0]
+  // Compat: ids que não começam com "task-" — primeiro token, sem sufixo entre parênteses.
+  const fallback = trimmed.match(/^[^\s(]+/)
+  return fallback?.[0] ?? trimmed
+}
+
 function extractFindings(text: string): PostDeployFinding[] {
   const findings: PostDeployFinding[] = []
 
   // Divide por seções de tarefa
   const taskSections = text.split(/^###\s*Tarefa\s*:\s*/im).slice(1) // Remove o texto antes do primeiro "### Tarefa:"
 
-  for (const section of taskSections) {
+  for (const rawSection of taskSections) {
+    const section = rawSection.replace(BOLD_FIELD_LABEL, (_m, bullet: string, label: string) => `${bullet}${label}:`)
     const lines = section.split('\n')
-    const taskId = (lines[0] ?? '').trim()
+    const taskId = extractTaskId(lines[0] ?? '')
     if (!taskId) continue
 
     let description = ''

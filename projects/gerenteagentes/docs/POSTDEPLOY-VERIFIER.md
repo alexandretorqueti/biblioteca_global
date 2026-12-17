@@ -134,6 +134,25 @@ VEREDITO: CONSISTENTE | INCONGRUENTE | INCONCLUSIVO
 - Severidade: high | medium | low
 ```
 
+**Tolerâncias do parser** (`motor-v3/src/monitor/PostDeployVerdictParser.ts`,
+hardening 2026-12-17 após o veredito real da sessão c85689f7 / tarefa 1315):
+
+- Rótulos de campo aceitos **planos ou em negrito**: `- Descrição:`,
+  `- **Descrição:**` e `- **Descrição**:` (idem `Evidência`/`Severidade`).
+  Negrito inline dentro dos valores não é alterado.
+- O cabeçalho `### Tarefa:` pode carregar sufixo explicativo entre
+  parênteses (ex.: `### Tarefa: task-p18-1315 (subtarefa 2260 — ...)`):
+  o parser extrai apenas o token `task-…` do início da linha, para que o
+  casamento `tasks.find(t => t.task_id === finding.taskId)` funcione.
+- `Evidência` pode ser multilinha (lista numerada); termina no próximo
+  campo `- …` ou no fim da seção.
+- Cercas de código envolvendo a resposta, `VEREDITO` rasgado por newline
+  (`healSplitContractKeywords`) e texto extra antes/depois continuam
+  tolerados como antes.
+
+> O briefing da missão do monitor (`migrations/0083`/`0137`) ensina o
+> formato plano; qualquer dessas variações também é aceito na leitura.
+
 ## Anti-Loop
 
 **Regra:** máximo de 2 correções por tarefa-origem.
