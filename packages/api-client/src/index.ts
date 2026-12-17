@@ -88,6 +88,14 @@ export {
   type VitrineCuponsAdminFilaParams,
   type VitrineCuponsAdminUsosParams,
 } from "./vitrine-cupons-admin-client"
+// Busca automática de endereço por CEP (tarefa task-p18-1315/S1 — ViaCEP)
+export {
+  CepClient,
+  createCepClient,
+  buscarEnderecoPorCep,
+  normalizarCep,
+} from "./cep-client"
+export type { CepClientOptions, EnderecoCep } from "./cep-client"
 export {
   vitrineClienteWhatsappConsultar,
   vitrineClienteWhatsappDefinirAlcance,
