@@ -1122,22 +1122,33 @@ export class PostDeployVerifier {
         verdict,
       )
 
-      if (correctionTaskId) {
-        await this.safeRecord(batchId, 'postdeploy_correction_task_created', {
-          originTaskId: task.task_id,
-          correctionTaskId,
-          severity: finding.severity,
-          finding: finding.description,
-        })
+      // Falha COM exceção: registrada no próprio catch de createCorrectionTask
+      // (motor_operation_log + alerta humano), onde o erro original está vivo.
+      // Cobrimos também o retorno defensivo null SEM exceção (não deveria ocorrer).
+      if (!correctionTaskId) {
+        await this.reportCorrectionTaskFailure(
+          batchId,
+          task,
+          finding,
+          new Error('createCorrectionTask retornou null sem exceção'),
+        )
+        continue
+      }
 
-        // Notifica humano (severity baixa pode só notificar)
-        if (finding.severity !== 'low') {
-          await this.notifier.notify({
-            taskId: task.task_id,
-            blockReason: 'postdeploy_incongruente',
-            summary: `Tarefa corretiva ${correctionTaskId} criada para ${task.task_id}: ${finding.description}`,
-          })
-        }
+      await this.safeRecord(batchId, 'postdeploy_correction_task_created', {
+        originTaskId: task.task_id,
+        correctionTaskId,
+        severity: finding.severity,
+        finding: finding.description,
+      })
+
+      // Notifica humano (severity baixa pode só notificar)
+      if (finding.severity !== 'low') {
+        await this.notifier.notify({
+          taskId: task.task_id,
+          blockReason: 'postdeploy_incongruente',
+          summary: `Tarefa corretiva ${correctionTaskId} criada para ${task.task_id}: ${finding.description}`,
+        })
       }
     }
   }
@@ -1215,6 +1226,9 @@ export class PostDeployVerifier {
     } catch (error) {
       await connection.rollback()
       console.error(`[PostDeployVerifier] Falha ao criar tarefa corretiva:`, error)
+      // Subtarefa 4 — registra em motor_operation_log + alerta humano aqui,
+      // onde o erro ORIGINAL ainda está vivo (o chamador só vê null).
+      await this.reportCorrectionTaskFailure(batchId, originTask, finding, error)
       return null
     } finally {
       connection.release()
@@ -1252,6 +1266,85 @@ export class PostDeployVerifier {
       )
     } catch (error) {
       console.error(`[PostDeployVerifier] Falha ao persistir verificação:`, error)
+      // Subtarefa 4 — observabilidade das falhas silenciosas pós-deploy:
+      // a falha de INSERT em motor_postdeploy_verifications deixava rastro
+      // apenas no stdout do container. Registra em motor_operation_log com
+      // reason_code próprio e o erro preservado como detail; logar é sempre
+      // fail-open (nunca pode derrubar o fluxo que já está em recuperação).
+      await this.logPersistFailure(batchId, status, retryCount, error)
+    }
+  }
+
+  /**
+   * Observabilidade da falha de persistência do veredito (subtarefa 4):
+   * grava linha 'failed'/'failed' em motor_operation_log com reason_code
+   * `postdeploy_persist_failed` e a mensagem original do erro preservada.
+   * Fail-open: uma falha de auditoria não pode agravar a falha que ela reporta.
+   */
+  private async logPersistFailure(
+    batchId: string,
+    status: string,
+    retryCount: number,
+    error: unknown,
+  ): Promise<void> {
+    try {
+      const message = createQueueMessage({
+        type: 'DEPLOY_BATCH_SUCCEEDED',
+        taskId: batchId,
+        executionId: boundedPostdeployId(`persist-failed-${batchId}`),
+        correlationId: undefined,
+        causationId: undefined,
+        payload: { batchId },
+      })
+      await this.logOperation(batchId, 'failed', 'failed', message, {
+        reasonCode: 'postdeploy_persist_failed',
+        input: { targetTable: 'motor_postdeploy_verifications', status, retryCount },
+        result: { error: error instanceof Error ? error.message : String(error) },
+      })
+    } catch (logError) {
+      console.warn('[PostDeployVerifier] falha ao registrar persist_failed no operation log (fail-open):', logError instanceof Error ? logError.message : String(logError))
+    }
+  }
+
+  /**
+   * Observabilidade da falha de criação da tarefa corretiva (subtarefa 4):
+   * grava linha 'failed'/'failed' em motor_operation_log com reason_code
+   * `postdeploy_correction_task_failed` e dispara alerta humano — a entrega
+   * do finding INCONGRUENTE foi perdida se ninguém corrigir. Ambos fail-open.
+   */
+  private async reportCorrectionTaskFailure(
+    batchId: string,
+    task: BatchTaskContext,
+    finding: PostDeployFinding,
+    error: unknown,
+  ): Promise<void> {
+    const detail = error instanceof Error ? error.message : String(error)
+    try {
+      const message = createQueueMessage({
+        type: 'DEPLOY_BATCH_SUCCEEDED',
+        taskId: batchId,
+        executionId: boundedPostdeployId(`correction-failed-${batchId}`),
+        correlationId: undefined,
+        causationId: undefined,
+        payload: { batchId, originTaskId: task.task_id },
+      })
+      await this.logOperation(batchId, 'failed', 'failed', message, {
+        reasonCode: 'postdeploy_correction_task_failed',
+        input: { targetTable: 'tarefas', originTaskId: task.task_id, severity: finding.severity },
+        result: { error: detail },
+      })
+    } catch (logError) {
+      console.warn('[PostDeployVerifier] falha ao registrar correction_task_failed no operation log (fail-open):', logError instanceof Error ? logError.message : String(logError))
+    }
+    // Alerta humano além do log: a perda de entrega exige intervenção.
+    try {
+      await this.notifier.notify({
+        taskId: task.task_id,
+        blockReason: 'postdeploy_correction_task_failed',
+        summary: `Falha ao criar tarefa corretiva pós-deploy para ${task.task_id} (batch ${batchId}, severidade ${finding.severity}). Finding não corrigido — erro: ${detail}`,
+      })
+    } catch (notifyError) {
+      console.warn('[PostDeployVerifier] falha ao alertar correção perdida (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
     }
   }
 
