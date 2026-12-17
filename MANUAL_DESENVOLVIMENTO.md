@@ -66,6 +66,32 @@ export const annotations = {
 
 Chaves de tabela e campo devem corresponder ao export e à coluna do schema. Tipo não inferível precisa de `type` explícito. A config salva é validada contra o schema; campo inexistente deve ser rejeitado.
 
+### 5.1 Auto-preenchimento de endereço por CEP (tarefa task-p18-1315)
+
+Formulários gerados podem conter campos `mask: "cep"` ou `validator: "cep"` (enum de `packages/shared/src/field.ts` e `packages/schema-tools/src/form.ts`). Quando presentes, o `DynamicForm` dispara busca automática de endereço ao digitar 8 dígitos (com ou sem máscara — o valor é normalizado antes do disparo).
+
+**Onde vive cada peça** (a UI continua sem HTTP — transporte é responsabilidade do consumidor):
+
+- `packages/api-client/src/cep-client.ts`: `CepClient`/`createCepClient`/`buscarEnderecoPorCep` — consulta o serviço público ViaCEP (`https://viacep.com.br/ws/{cep}/json/`) sem autenticação e sem tocar no backend da plataforma. Contrato tipado `{ endereco, bairro, cidade, estado } | null`. `fetchImpl` é injetável para testes.
+- `packages/ui/src/utils/cepLookup.ts`: lógica pura, sem React e sem rede — `normalizarCep`, `aplicarResultadoCep` e `inferirMapeamentoCep` (casamento campo→chave por nome/rótulo: logradouro/rua/endereço → `endereco`; bairro → `bairro`; cidade/município → `cidade`; uf/estado → `estado`). Campos `numero`, `observacoes` e `complemento` são **intocáveis** por regra.
+- `packages/ui/src/components/DynamicForm.tsx`: props `cepLookup` (função injetada) e `cepFieldMapping` (opcional). Sem `cepLookup`, nenhum formulário dispara busca — comportamento anterior preservado (API pública compatível, props opcionais).
+- `packages/ui/src/types.ts` (`GeradorSistemaRuntime.cepLookup`) → `GeradorSistema` repassa para `Cadastro` → `DynamicForm`.
+- `apps/web/src/project/ProjectContext.tsx`: ponto de injeção — `createCepClient()` é criado uma única vez no provider e conectado ao runtime (`cepLookup: cepClient.buscarPorCep`).
+
+**Como a injeção funciona:** o runtime (apps/web) injeta `cepLookup` no `GeradorSistemaRuntime`; `GeradorSistema` repassa para `Cadastro`/`DynamicForm`; o `DynamicForm` detecta campos com mask/validator `"cep"`, normaliza para 8 dígitos e chama a função injetada apenas quando há campo compatível — nenhum outro projeto/roteiro é afetado.
+
+**Casos de borda (regras implementadas e testadas):**
+
+- **CEP incompleto (< 8 dígitos):** não dispara requisição; campos permanecem vazios e editáveis.
+- **CEP inexistente (`{"erro": true}`), HTTP != 2xx ou falha de rede:** o `CepClient` retorna `null` sem lançar; o `DynamicForm` apenas ignora — submissão nunca é bloqueada.
+- **Campo já preenchido (edição com dados prévios):** sobrescrita exige confirmação do usuário via diálogo MUI ("Manter valores" / "Sobrescrever"); sem confirmação, valores existentes são preservados.
+- **Criação com campos vazios:** preenchimento direto, somente nos campos vazios.
+- **Repetição do mesmo CEP:** não re-executa a busca enquanto o valor não muda.
+- **Respostas fora de ordem:** contador de versão (`versaoCep`) garante que respostas antigas não sobrescrevam resultados mais recentes.
+- **Placeholder de telefone (`"+55"`):** nunca conta como valor do usuário para fins de "campo vazio".
+
+Ao evoluir: mantenha `CepClient` sem estado de projeto e sem auth; não mova HTTP para `packages/ui`; novos campos endereçáveis devem entrar em `inferirMapeamentoCep` (ou no `cepFieldMapping` explícito), jamais em `numero`/`observacoes`/`complemento`.
+
 ## 6. Criar ou evoluir um projeto
 
 1. Crie `projects/<slug>/` como workspace package.
