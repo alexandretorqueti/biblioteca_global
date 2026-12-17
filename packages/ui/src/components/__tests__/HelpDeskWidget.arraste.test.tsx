@@ -145,6 +145,28 @@ describe("HelpDeskWidget — robô arrastável com posição persistida", () => 
     expect(lerOffset(el, "bottom")).toBe(150)
   })
 
+  it("arrasto com pointerup E click subsequente não abre o chat (browser real)", async () => {
+    const client = makeClient()
+    render(<HelpDeskWidget client={client} />)
+    const el = botao()
+    // Em navegadores reais o click sempre segue o pointerup — mesmo após arrasto.
+    pointerSequence(el, { x: 900, y: 700 }, [{ x: 850, y: 650 }])
+    fireEvent.click(el)
+    expect(screen.queryByTestId("helpdesk-chat")).toBeNull()
+  })
+
+  it("após arrasto, o próximo clique simples abre o chat (guarda consumida uma única vez)", async () => {
+    const client = makeClient()
+    render(<HelpDeskWidget client={client} />)
+    const el = botao()
+    // Primeiro arrasto (pointerup sem click sintético — flag fica pendente).
+    pointerSequence(el, { x: 900, y: 700 }, [{ x: 850, y: 650 }])
+    expect(screen.queryByTestId("helpdesk-chat")).toBeNull()
+    // Próximo clique simples consome o flag e abre o chat normalmente.
+    cliqueCompleto(el)
+    await waitFor(() => expect(screen.getByTestId("helpdesk-chat")).toBeInTheDocument())
+  })
+
   it("clique sem movimento acima do limiar chama o toggle e NÃO grava posição", async () => {
     const client = makeClient()
     render(<HelpDeskWidget client={client} />)
