@@ -204,6 +204,9 @@ export default function HelpDeskWidget({
   const [posicao, setPosicao] = useState<PosicaoBotao>(posicaoInicial)
   const [arrastando, setArrastando] = useState(false)
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number; posicaoInicial: PosicaoBotao; moved: boolean } | null>(null)
+  // Marca arrasto concluído: o click que segue o pointerup do browser NÃO deve abrir o chat.
+  // Consomida (resetada) no handleToggle e no início de cada novo gesture.
+  const arrastoConcluidoRef = useRef(false)
 
   // Re-clampa quando a janela muda de tamanho (robô e painel sempre visíveis).
   useEffect(() => {
@@ -217,6 +220,7 @@ export default function HelpDeskWidget({
   const handlePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!event.isPrimary || event.button !== 0) return
     event.currentTarget.setPointerCapture?.(event.pointerId)
+    arrastoConcluidoRef.current = false
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -249,6 +253,8 @@ export default function HelpDeskWidget({
     dragRef.current = null
     event.currentTarget.releasePointerCapture?.(event.pointerId)
     if (drag.moved) {
+      // O click subsequente (browser real) não pode abrir o chat.
+      arrastoConcluidoRef.current = true
       // Persiste somente ao final de um arrasto real — clique simples não grava.
       setPosicao((atual) => {
         salvarPosicao(atual)
@@ -449,8 +455,12 @@ export default function HelpDeskWidget({
   // ---- ao abrir o painel, inicializa a sessão ----
 
   const handleToggle = useCallback(() => {
-    // Após um arrasto real, o pointerup subsequente NÃO deve abrir/fechar o chat.
-    if (dragRef.current?.moved) return
+    // Após um arrasto real, o click subsequente NÃO deve abrir/fechar o chat.
+    // A guarda é consumida uma única vez: o próximo clique simples abre normalmente.
+    if (arrastoConcluidoRef.current) {
+      arrastoConcluidoRef.current = false
+      return
+    }
     if (!open) {
       initSession()
     } else {

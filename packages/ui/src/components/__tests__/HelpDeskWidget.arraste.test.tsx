@@ -145,6 +145,28 @@ describe("HelpDeskWidget — robô arrastável com posição persistida", () => 
     expect(lerOffset(el, "bottom")).toBe(150)
   })
 
+  it("arrasto com pointerup E click subsequente não abre o chat (browser real)", async () => {
+    const client = makeClient()
+    render(<HelpDeskWidget client={client} />)
+    const el = botao()
+    // Em navegadores reais o click sempre segue o pointerup — mesmo após arrasto.
+    pointerSequence(el, { x: 900, y: 700 }, [{ x: 850, y: 650 }])
+    fireEvent.click(el)
+    expect(screen.queryByTestId("helpdesk-chat")).toBeNull()
+  })
+
+  it("após arrasto, o próximo clique simples abre o chat (guarda consumida uma única vez)", async () => {
+    const client = makeClient()
+    render(<HelpDeskWidget client={client} />)
+    const el = botao()
+    // Primeiro arrasto (pointerup sem click sintético — flag fica pendente).
+    pointerSequence(el, { x: 900, y: 700 }, [{ x: 850, y: 650 }])
+    expect(screen.queryByTestId("helpdesk-chat")).toBeNull()
+    // Próximo clique simples consome o flag e abre o chat normalmente.
+    cliqueCompleto(el)
+    await waitFor(() => expect(screen.getByTestId("helpdesk-chat")).toBeInTheDocument())
+  })
+
   it("clique sem movimento acima do limiar chama o toggle e NÃO grava posição", async () => {
     const client = makeClient()
     render(<HelpDeskWidget client={client} />)
@@ -195,6 +217,37 @@ describe("HelpDeskWidget — robô arrastável com posição persistida", () => 
     const el = botao()
     cliqueCompleto(el)
     await waitFor(() => expect(screen.getByTestId("helpdesk-chat")).toBeInTheDocument())
+  })
+
+  it("arrasto acima do limiar + click subsequente persiste a posição e NÃO abre o chat", async () => {
+    const client = makeClient()
+    render(<HelpDeskWidget client={client} />)
+    const el = botao()
+    // Sequência do browser real: pointer sequence com moves + click sintético
+    // subsequente (o jsdom não sintetiza o click após o pointerup).
+    pointerSequence(el, { x: 900, y: 700 }, [{ x: 850, y: 650 }, { x: 800, y: 600 }])
+    fireEvent.click(el)
+
+    // A posição do arrasto é persistida.
+    const bruto = window.localStorage.getItem(HELPDESK_POSICAO_STORAGE_KEY)
+    expect(bruto).not.toBeNull()
+    expect(JSON.parse(bruto as string)).toEqual({ right: 124, bottom: 124 })
+    expect(lerOffset(el, "right")).toBe(124)
+    expect(lerOffset(el, "bottom")).toBe(124)
+    // O click subsequente NÃO abre o chat.
+    expect(screen.queryByTestId("helpdesk-chat")).toBeNull()
+  })
+
+  it("toggle: clique simples abre o chat e novo clique fecha", async () => {
+    const client = makeClient()
+    render(<HelpDeskWidget client={client} />)
+    const el = botao()
+    // Abre.
+    cliqueCompleto(el)
+    await waitFor(() => expect(screen.getByTestId("helpdesk-chat")).toBeInTheDocument())
+    // Fecha no clique seguinte (toggle).
+    cliqueCompleto(el)
+    await waitFor(() => expect(screen.queryByTestId("helpdesk-chat")).toBeNull())
   })
 
   it("painel abre ancorado junto ao robô movido, com testid e zIndex acima do botão", async () => {
