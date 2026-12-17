@@ -2,8 +2,57 @@
  * Primitivas de sessão (interação com Console OpenClaw)
  */
 
+import { createHash } from 'node:crypto'
 import type { PrimitiveDefinition, PrimitiveContext, PrimitiveResult } from './types.js'
 import { asError, isTransientConsoleError, TRANSIENT_CREATE_RETRY_DELAYS_MS, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
+
+/**
+ * Teto de caracteres do label/key de sessão no Console (batch
+ * deploy-4e371b3b-58f2-4878-95ab-f7478e3400b1, 17/12 18:23:59): o Console
+ * responde HTTP 400 `label: String must contain at most 200 character(s)`
+ * quando a sessionKey ultrapassa 200 chars — e o WorkerLauncher trata 400
+ * como parede da execução, matando a auditoria pós-deploy antes de qualquer
+ * veredito. `createSession` envia `label: key` (ConsoleHttpApi), então a
+ * sessionKey é o valor limitado.
+ */
+export const CONSOLE_SESSION_LABEL_MAX_CHARS = 200
+export const MONITOR_SESSION_KEY_PREFIX = 'analysis-monitor-'
+const SESSION_KEY_HASH_CHARS = 12
+
+/**
+ * Gera a sessionKey do Monitor pós-deploy com teto determinístico.
+ *
+ * Formato canônico: `analysis-monitor-{modelo}-{taskId}-b{blockerRef}`.
+ * Quando o id composto excede `maxChars`, o excedente é substituído por um
+ * hash SHA-256 (12 hex) da key COMPLETA: o prefixo reconhecível
+ * `analysis-monitor-` e o início do dinâmico sobrevivem, e entradas distintas
+ * produzem keys distintas (o hash discrimina a cauda truncada). Mesma entrada
+ * ⇒ mesma key (determinístico — exige o resgate de veredito órfão localizar a
+ * sessão pelo sessionKey após restart).
+ *
+ * Exportado puro para reuso: o PostDeployVerifier/resgate (subtarefa 3)
+ * reconstrói a key exata da sessão auditada sem depender do handler.
+ */
+export function buildMonitorSessionKey(
+  modelName: string,
+  taskId: string | number,
+  blockerRef: string | number,
+  maxChars: number = CONSOLE_SESSION_LABEL_MAX_CHARS,
+): string {
+  const fullKey = `${MONITOR_SESSION_KEY_PREFIX}${modelName}-${taskId}-b${blockerRef}`
+  if (fullKey.length <= maxChars) return fullKey
+  const hash = createHash('sha256').update(fullKey).digest('hex').slice(0, SESSION_KEY_HASH_CHARS)
+  const dynamic = fullKey.slice(MONITOR_SESSION_KEY_PREFIX.length)
+  const headBudget = Math.max(0, maxChars - MONITOR_SESSION_KEY_PREFIX.length - hash.length - 1)
+  let head = dynamic.slice(0, headBudget)
+  let candidate = `${MONITOR_SESSION_KEY_PREFIX}${head}-${hash}`
+  // Salvaguarda para entradas multibyte: o teto vale em chars E em bytes UTF-8.
+  while (head.length > 0 && (candidate.length > maxChars || Buffer.byteLength(candidate, 'utf8') > maxChars)) {
+    head = head.slice(0, -1)
+    candidate = `${MONITOR_SESSION_KEY_PREFIX}${head}-${hash}`
+  }
+  return candidate
+}
 
 /**
  * create_session - Cria sessão no Console
@@ -33,7 +82,7 @@ export const createSession: PrimitiveDefinition = {
       // Fallback para console-default quando context.model estiver ausente
       const modelName = context.model ? context.model.split('/').pop()! : 'console-default'
       const sessionKey = context.sessionKind === 'monitor'
-        ? `analysis-monitor-${modelName}-${context.taskId}-b${context.monitorBlockerId ?? context.executionId}`
+        ? buildMonitorSessionKey(modelName, context.taskId, context.monitorBlockerId ?? context.executionId)
         : context.sessionKind === 'baseline_fix'
           ? `analysis-baseline-fix-${modelName}-${context.taskId}-s${context.subtaskId ?? context.executionId}`
         : context.subtaskId == null
@@ -72,6 +121,16 @@ export const createSession: PrimitiveDefinition = {
 
           context.sessionId = response.sessionId
           context.sessionKey = sessionKey
+          // Resgate de veredito órfão (subtarefa 2277): notifica o dono da
+          // execução com a key criada ANTES do retorno — é a única janela em
+          // que o vínculo batch→sessão existe com o modelo efetivo da tentativa
+          // (o gerador puro é a mesma fonte da key). Erro do hook nunca
+          // derruba a criação da sessão.
+          try {
+            context.onSessionCreated?.({ sessionId: response.sessionId, sessionKey, model: context.model ?? null })
+          } catch {
+            context.logger?.warn?.('session_create: hook onSessionCreated falhou (ignorado)', { sessionKey })
+          }
           context.logger?.info('Sessão criada', { sessionId: response.sessionId, sessionKey, createAttempts })
 
           return { success: true, data: { sessionId: response.sessionId, sessionKey, createAttempts } }

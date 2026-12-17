@@ -125,6 +125,10 @@ let testGateJobReconciler: TestGateJobReconciler | null = null
 let messageProcessingClaimReconciler: MessageProcessingClaimReconciler | null = null
 let deployConsumer: DeployConsumer | null = null
 let deployOrphanBatchReconcilerTimer: NodeJS.Timeout | null = null
+// Varredura periódica de retomada do pós-deploy (subtarefa 2277 — resgate de
+// veredito órfão): bootScan/resume só no startup não alcança um órfão criado
+// depois do boot (restart ~8min após o claim < janela stale).
+let postDeployResumeTimer: NodeJS.Timeout | null = null
 // Ciclo endurecido do reconciliador de batches órfãos (incidente 19/11):
 // try/catch independentes por fase + contagem de falhas consecutivas +
 // alerta Telegram. Instância única de processo (sobrevive a trocas de
@@ -938,6 +942,16 @@ async function start() {
       // raw vazio. Injeção no mesmo padrão de TestRecoveryConsumer:828.
       new WorkerConsoleAdapter(consoleApi),
       postDeployQueue,
+      undefined, // maxConcurrent → default MOTOR_POSTDEPLOY_MAX_CONCURRENT
+      undefined, // laneRetryDelayMs → default MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS
+      undefined, // postDeployTransport → outbox canônico (fallback só em boot sem outbox)
+      undefined, // timeoutCeilingMs → default MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS
+      // Resgate de veredito órfão (subtarefa 2277): Console CANÔNICO (mesmo
+      // objeto do ProjectGenerationWorker — keyed por sessionKey, contrato
+      // AnalystConsole) para getSessionStatus na retomada ANTES de re-dirigir
+      // a execução do monitor. Distinto do WorkerConsoleAdapter acima (keyed
+      // por sessionId, usado pela primitiva session_create/send_message).
+      consoleApi,
     )
     // Fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura, subtarefa 2):
     // transporte/consumer/outbox próprios (padrão da fila motor.monitor), com
@@ -1175,6 +1189,28 @@ async function start() {
     void postDeployVerifier.resumePendingRetries().catch(error => {
       console.error('[Motor v3] PostDeployVerifier.resumePendingRetries falha inesperada:', error instanceof Error ? error.message : String(error))
     })
+    // Varredura periódica da retomada (subtarefa 2277 — resgate de veredito
+    // órfão): o bootScan/resume de startup só cobre o que já estava órfão no
+    // boot; um processo morto DEPOIS dele (ex.: restart ~8min após o claim, no
+    // meio da janela stale de ~20min) ficaria aguardando o próximo restart.
+    // Level-triggered e idempotente: claim CAS pending→running + predicate
+    // órfão (lease viva/verdict persistido protegem) — ciclos sobrepostos não
+    // duplicam processamento; inFlight intra-processo evita empilhar varreduras.
+    // Nunca lança; falha de ciclo é logada e o próximo ciclo tenta de novo.
+    {
+      let postDeployResumeRunning = false
+      const resumeIntervalMs = Math.max(60_000, Number(process.env.MOTOR_POSTDEPLOY_RESUME_INTERVAL_MS || 600_000))
+      postDeployResumeTimer = setInterval(() => {
+        if (postDeployResumeRunning || !postDeployVerifier) return
+        postDeployResumeRunning = true
+        void postDeployVerifier.resumePendingRetries()
+          .catch(error => {
+            console.error('[Motor v3] PostDeployVerifier.resumePendingRetries periódico falhou:', error instanceof Error ? error.message : String(error))
+          })
+          .finally(() => { postDeployResumeRunning = false })
+      }, resumeIntervalMs)
+      postDeployResumeTimer.unref?.()
+    }
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
     // da instância anterior entre deploy confirmado e varredura completa; o
@@ -2079,6 +2115,10 @@ async function stopDurableServices(): Promise<void> {
   if (deployOrphanBatchReconcilerTimer) {
     clearInterval(deployOrphanBatchReconcilerTimer)
     deployOrphanBatchReconcilerTimer = null
+  }
+  if (postDeployResumeTimer) {
+    clearInterval(postDeployResumeTimer)
+    postDeployResumeTimer = null
   }
 
   // task-p2-1272/2118: pausa o ciclo de reaplicação held (a instância

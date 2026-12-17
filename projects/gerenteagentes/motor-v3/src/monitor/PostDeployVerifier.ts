@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
@@ -10,8 +10,9 @@ import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
+import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel } from '../shared/failureSignature.js'
-import { truncateIdUtf8 } from '../shared/utf8Truncate.js'
+import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
 /**
  * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
@@ -77,6 +78,65 @@ export function stripLaneFullPrefix(executionId: string): string {
   return executionId.startsWith(LANE_FULL_PREFIX) ? executionId.slice(LANE_FULL_PREFIX.length) : executionId
 }
 
+/**
+ * Teto de `tarefas.external_id` — varchar(64) (limite em bytes; os ids
+ * gerados aqui são ASCII, então chars == bytes). Incidente 17/12: a forma
+ * `postdeploy-${batchId}-${task_id}-${Date.now()}` chegava a ~82 chars e o
+ * INSERT da tarefa corretiva estourava a coluna — engolido pelo catch
+ * (nenhuma tarefa nascia, sem sinal).
+ */
+export const TAREFAS_EXTERNAL_ID_MAX_BYTES = 64
+/** Teto de `tarefas.titulo` — varchar(200) (bytes). */
+export const TAREFAS_TITULO_MAX_BYTES = 200
+
+/**
+ * Compõe um id do caminho pós-deploy já bounded ao teto da coluna destino
+ * (varchar(200) em motor_outbox/motor_active_executions; mesmo padrão do fix
+ * da tarefa 1320 — medir em BYTES, nunca `.length`). Preserva início e cauda
+ * (truncateIdUtf8), mantendo sufixos de unicidade como '-retry-N'.
+ */
+export function boundedPostdeployId(value: string, maxBytes: number = MOTOR_OUTBOX_ID_MAX_BYTES): string {
+  return truncateIdUtf8(value, maxBytes) ?? ''
+}
+
+/** `postdeploy-${batchId}-${ts}` bounded (motor_active_executions.execution_id varchar(200)). */
+export function buildPostdeployMonitorExecutionId(batchId: string, timestampMs: number): string {
+  return boundedPostdeployId(`postdeploy-${batchId}-${timestampMs}`)
+}
+
+/**
+ * `${base}-retry-N` bounded — a parede do incidente de 17/12 18:23:59: o
+ * execution_id da mensagem já podia estar no teto de 200 (reemissão lane-cheia
+ * truncada) e o sufixo '-retry-N' empurrava o INSERT do motor_outbox para
+ * 208 bytes → 'Data too long for column execution_id' NO registro da própria
+ * falha (a verificação morria sem persistir retry nem veredito).
+ */
+export function buildPostdeployRetryExecutionId(baseExecutionId: string, retryCount: number): string {
+  return boundedPostdeployId(`${baseExecutionId}-retry-${retryCount}`)
+}
+
+/**
+ * External_id canônico compacto da tarefa corretiva (≤64 chars/bytes,
+ * medidos em bytes): `postdeploy-{hash8(batch)}-{taskId}-{sev}-{ms}`.
+ * Determinístico para (batch, tarefa origem, severidade, timestamp) e único
+ * entre rodadas (ms + severidade separam findings distintos). O hash curto do
+ * batch substitui o batchId inteiro (até 100 chars em deploy_batches.batch_id)
+ * mantendo discriminação entre lotes.
+ */
+export function buildCorrectionExternalId(input: {
+  batchId: string
+  databaseTaskId: number | string
+  severity?: string
+  timestampMs?: number
+}): string {
+  const batchHash = createHash('sha256').update(input.batchId).digest('hex').slice(0, 8)
+  const taskPart = String(input.databaseTaskId).replace(/[^0-9A-Za-z-]/g, '').slice(0, 16)
+  const sev = String(input.severity ?? '').toLowerCase().replace(/[^a-z]/g, '').slice(0, 6)
+  const ts = String(input.timestampMs ?? Date.now())
+  const externalId = ['postdeploy', batchHash, taskPart, ...(sev ? [sev] : []), ts].filter(Boolean).join('-')
+  return boundedPostdeployId(externalId, TAREFAS_EXTERNAL_ID_MAX_BYTES)
+}
+
 /** Remove linhas de comentário SQL (`--...`) de um trecho de migration. */
 function stripSqlComments(chunk: string): string {
   return chunk
@@ -105,6 +165,13 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
   // Comentários removidos antes do split: o rollback documentado contém `;`
   // que quebraria o `ddl.split(';')` ingênuo do teste.
   readFileSync(fileURLToPath(new URL('../../../migrations/0138_postdeploy_verifications_running_status.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
+    .join(';\n'),
+  // Migration 0141: monitor_session_key (resgate de veredito órfão, subtarefa
+  // 2277). Carregada do MESMO arquivo versionado — scratch e produção convergem.
+  readFileSync(fileURLToPath(new URL('../../../migrations/0141_postdeploy_verifications_monitor_session_key.sql', import.meta.url)), 'utf8')
     .split('--> statement-breakpoint')
     .map(s => stripSqlComments(s))
     .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
@@ -312,6 +379,12 @@ interface VerificationState extends RowDataPacket {
   status: string
   verdict_json: string | null
   retry_count: number
+  /**
+   * sessionKey EXATA criada pela primitiva `session_create` na última claim
+   * (migration 0141; NULL = linha pré-coluna ou morte antes da sessão).
+   * Fonte do resgate de veredito órfão (subtarefa 2277).
+   */
+  monitor_session_key?: string | null
   created_at: Date
   updated_at: Date
 }
@@ -335,6 +408,61 @@ interface CorrectionCount extends RowDataPacket {
  * - Anti-loop: máx 2 correções por tarefa-origem
  * - Flag independente: motor.postdeploy_verification.active
  */
+/**
+ * Campos da tarefa corretiva já bounded pelas colunas destino — exportado
+ * puro para regress (subtarefa 2, classe 1320): external_id ≤64,
+ * titulo ≤200 bytes, descricao ≤ RESULTADO_MAX_BYTES (TEXT 65535 bytes;
+ * finding.evidence/description vêm do texto do modelo e são ilimitados).
+ */
+export function composeCorrectionTaskInsert(input: {
+  originTask: { task_id: string; titulo: string; database_task_id: number }
+  finding: PostDeployFinding
+  verdict: Pick<PostDeployVerdict, 'raw'>
+  batchId: string
+  timestampMs?: number
+}): { externalId: string; titulo: string; descricao: string } {
+  const externalId = buildCorrectionExternalId({
+    batchId: input.batchId,
+    databaseTaskId: input.originTask.database_task_id,
+    severity: input.finding.severity,
+    timestampMs: input.timestampMs,
+  })
+  const titulo = truncateIdUtf8(
+    `Correção pós-deploy: ${input.finding.description}`,
+    TAREFAS_TITULO_MAX_BYTES,
+  ) ?? ''
+  const descricao = truncateResultadoUtf8(
+    composeCorrectionDescription(input.originTask, input.finding, input.verdict, input.batchId),
+    RESULTADO_MAX_BYTES,
+  ) ?? ''
+  return { externalId, titulo, descricao }
+}
+
+/** Descrição canônica da tarefa corretiva (módulo puro; used by composeCorrectionTaskInsert). */
+function composeCorrectionDescription(
+  originTask: { task_id: string; titulo: string },
+  finding: PostDeployFinding,
+  verdict: Pick<PostDeployVerdict, 'raw'>,
+  batchId: string,
+): string {
+  return [
+    `## Tarefa corretiva criada pelo Monitor pós-deploy`,
+    '',
+    `**Tarefa origem:** ${originTask.task_id} (${originTask.titulo})`,
+    `**Batch:** ${batchId}`,
+    `**Severidade:** ${finding.severity}`,
+    '',
+    `### Finding`,
+    finding.description,
+    '',
+    `### Evidência`,
+    finding.evidence,
+    '',
+    `### Veredito completo`,
+    verdict.raw.slice(0, 2000),
+  ].join('\n')
+}
+
 export class PostDeployVerifier {
   /**
    * Nome da fila DEDICADA do pós-deploy (motor.postdeploy). Todo DEPLOY_BATCH_SUCCEEDED
@@ -411,7 +539,17 @@ export class PostDeployVerifier {
      * construtores de teste existentes (subtarefas 2/3).
      */
     timeoutCeilingMs?: number,
+    /**
+     * Console API CANÔNICO (contrato `AnalystConsole` — chaveada por sessionKey,
+     * mesma fonte de `createSession`) para o resgate de veredito órfão
+     * (subtarefa 2277): a retomada bootScan/resumePendingRetries consulta a
+     * sessão da execução claimada e Morta antes de re-dirigi-la. Distinto do
+     * slot posicional `consoleApi` acima (WorkerConsoleAdapter, keyed por
+     * sessionId) — este é injetado pelo start.ts com o mesmo consoleApi.
+     */
+    rescueConsoleApi?: AnalystConsole,
   ) {
+    this.rescueConsoleApi = rescueConsoleApi ?? null
     this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
     this.maxConcurrent = maxConcurrent && maxConcurrent > 0 ? maxConcurrent : resolvePostDeployMaxConcurrent()
     this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
@@ -425,6 +563,8 @@ export class PostDeployVerifier {
   readonly laneRetryDelayMs: number
   readonly timeoutCeilingMs: number
   private readonly postDeployTransport: QueueTransport | null
+  /** Console canônico p/ resgate de veredito órfão (subtarefa 2277). Null = sem resgate. */
+  private readonly rescueConsoleApi: AnalystConsole | null
 
   /**
    * Timeout EFETIVO da auditoria (subtarefa 4): `projeto_motor_config.
@@ -644,6 +784,23 @@ export class PostDeployVerifier {
       return
     }
 
+    // ── Resgate de veredito órfão (subtarefa 2277) ────────────────────────
+    // Mensagem marcada pela retomada level-triggered (bootScan/resume) para um
+    // órfão da primeira rodada: o processo morreu, mas a sessão do Console pode
+    // ter SOBREVIVIDO e concluído o veredito. Antes de re-dirigir execução
+    // (custo real de missão nova), consulta a sessão pela key persistida pela
+    // primitiva `session_create` (coluna monitor_session_key, migration 0141 —
+    // mesma fonte do gerador puro da subtarefa 2). Resgatado: applyVerdict
+    // direto + evento `postdeploy_orphan_rescued`, SEM nova missão ao monitor.
+    // Qualquer outra condição (sem Console injetado, sem key, sessão viva ou
+    // sem veredito parseável, erro HTTP) → segue o fluxo atual de
+    // re-execução. O re-drive único é garantido porque toda execução concluída
+    // persiste verdict_json — e o predicate órfão exige verdict_json IS NULL.
+    if (message.payload?.orphan_resume === true) {
+      const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId)
+      if (rescued) return
+    }
+
     // Carrega subtarefas, commits e test_runs para cada tarefa
     const context = await this.buildContext(batchId, tasks)
 
@@ -665,7 +822,7 @@ export class PostDeployVerifier {
     // Carrega cadeia MONITOR do projeto e registra execução ativa do monitor.
     // task-p2-1116: o modelo inicial da cadeia vai na linha de execução para
     // que o Mapa de agentes exiba o modelo em uso pelo Monitor.
-    const monitorExecutionId = `postdeploy-${batchId}-${Date.now()}`
+    const monitorExecutionId = buildPostdeployMonitorExecutionId(batchId, Date.now())
     const provider = await this.monitorProvider(tasks[0]!.project_slug)
     const models = await this.monitorModels(tasks[0]!.project_slug)
     // Timeout EFETIVO por projeto (subtarefa 4): coluna ?? env ?? 900s, clamp
@@ -711,6 +868,16 @@ export class PostDeployVerifier {
         // morria em HTTP 500 "Unknown agent id", mantendo todo veredito vazio.
         agentId: (tasks[0]!.agent_id || '').trim() || 'biblioteca-global',
         db: null,
+        // Resgate de veredito órfão (subtarefa 2277): a primitiva
+        // `session_create` notifica a key EXATA no momento da criação — é a
+        // única janela em que o vínculo batch→sessão existe com o modelo
+        // efetivo da tentativa (a cadeia pode escalar e taskId/executionId da
+        // mensagem não são reconstruíveis após restart). Persistida na coluna
+        // (migration 0141), a retomada consulta o Console por ela.
+        // Fire-and-forget: falha do UPDATE nunca derruba a criação da sessão.
+        onSessionCreated: ({ sessionKey }: { sessionId: string; sessionKey: string; model?: string | null }) => {
+          void this.persistMonitorSessionKey(batchId, sessionKey)
+        },
         // Console API injetada pelo construtor (era literal `null` desde a
         // 1ª implementação — causa raiz dos 109 failed + 54 pending sem
         // veredito em ~2 meses: session_create sem Console esgota a cadeia
@@ -791,7 +958,7 @@ export class PostDeployVerifier {
             const retryMessage = createQueueMessage({
               type: 'DEPLOY_BATCH_SUCCEEDED',
               taskId: message.taskId,
-              executionId: `${message.executionId}-retry-${retryCount + 1}`,
+              executionId: buildPostdeployRetryExecutionId(message.executionId, retryCount + 1),
               correlationId: message.correlationId ?? message.messageId,
               causationId: message.messageId,
               payload: { batchId, retry: true },
@@ -907,7 +1074,7 @@ export class PostDeployVerifier {
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: message.taskId,
-          executionId: `${message.executionId}-retry-${verification.retry_count + 1}`,
+          executionId: buildPostdeployRetryExecutionId(message.executionId, verification.retry_count + 1),
           correlationId: message.correlationId ?? message.messageId,
           causationId: message.messageId,
           payload: { batchId, retry: true },
@@ -955,22 +1122,33 @@ export class PostDeployVerifier {
         verdict,
       )
 
-      if (correctionTaskId) {
-        await this.safeRecord(batchId, 'postdeploy_correction_task_created', {
-          originTaskId: task.task_id,
-          correctionTaskId,
-          severity: finding.severity,
-          finding: finding.description,
-        })
+      // Falha COM exceção: registrada no próprio catch de createCorrectionTask
+      // (motor_operation_log + alerta humano), onde o erro original está vivo.
+      // Cobrimos também o retorno defensivo null SEM exceção (não deveria ocorrer).
+      if (!correctionTaskId) {
+        await this.reportCorrectionTaskFailure(
+          batchId,
+          task,
+          finding,
+          new Error('createCorrectionTask retornou null sem exceção'),
+        )
+        continue
+      }
 
-        // Notifica humano (severity baixa pode só notificar)
-        if (finding.severity !== 'low') {
-          await this.notifier.notify({
-            taskId: task.task_id,
-            blockReason: 'postdeploy_incongruente',
-            summary: `Tarefa corretiva ${correctionTaskId} criada para ${task.task_id}: ${finding.description}`,
-          })
-        }
+      await this.safeRecord(batchId, 'postdeploy_correction_task_created', {
+        originTaskId: task.task_id,
+        correctionTaskId,
+        severity: finding.severity,
+        finding: finding.description,
+      })
+
+      // Notifica humano (severity baixa pode só notificar)
+      if (finding.severity !== 'low') {
+        await this.notifier.notify({
+          taskId: task.task_id,
+          blockReason: 'postdeploy_incongruente',
+          summary: `Tarefa corretiva ${correctionTaskId} criada para ${task.task_id}: ${finding.description}`,
+        })
       }
     }
   }
@@ -985,8 +1163,15 @@ export class PostDeployVerifier {
     try {
       await connection.beginTransaction()
 
-      // External_id canônico
-      const externalId = `postdeploy-${batchId}-${originTask.task_id}-${Date.now()}`
+      // External_id canônico compacto (≤64 chars/bytes — tarefas.external_id;
+      // subtarefa 2 / classe 1320): título e descrição da mesma INSERT também
+      // levam teto por bytes da coluna destino (varchar(200) / TEXT 65535).
+      const { externalId, titulo, descricao } = composeCorrectionTaskInsert({
+        originTask,
+        finding,
+        verdict,
+        batchId,
+      })
 
       // Insere tarefa pausada. `tarefas` NÃO tem coluna `status` física —
       // status é derivado (DerivedTaskStatusResolver); tarefa nova ⇒ 'planned'.
@@ -998,8 +1183,8 @@ export class PostDeployVerifier {
         [
           externalId,
           originTask.projeto_id,
-          `Correção pós-deploy: ${finding.description.slice(0, 200)}`,
-          this.buildCorrectionDescription(originTask, finding, verdict, batchId),
+          titulo,
+          descricao,
         ],
       )
 
@@ -1009,7 +1194,7 @@ export class PostDeployVerifier {
       const createdEvent = createQueueMessage({
         type: 'TASK_CREATED',
         taskId: externalId,
-        executionId: `postdeploy-${batchId}`,
+        executionId: boundedPostdeployId(`postdeploy-${batchId}`),
         correlationId: undefined,
         causationId: undefined,
         payload: {
@@ -1026,7 +1211,7 @@ export class PostDeployVerifier {
       const resumeEvent = createQueueMessage({
         type: 'TASK_RESUME_REQUESTED',
         taskId: externalId,
-        executionId: `postdeploy-resume-${batchId}`,
+        executionId: boundedPostdeployId(`postdeploy-resume-${batchId}`),
         correlationId: undefined,
         causationId: createdEvent.messageId,
         payload: {
@@ -1041,34 +1226,13 @@ export class PostDeployVerifier {
     } catch (error) {
       await connection.rollback()
       console.error(`[PostDeployVerifier] Falha ao criar tarefa corretiva:`, error)
+      // Subtarefa 4 — registra em motor_operation_log + alerta humano aqui,
+      // onde o erro ORIGINAL ainda está vivo (o chamador só vê null).
+      await this.reportCorrectionTaskFailure(batchId, originTask, finding, error)
       return null
     } finally {
       connection.release()
     }
-  }
-
-  private buildCorrectionDescription(
-    originTask: BatchTaskContext,
-    finding: PostDeployFinding,
-    verdict: PostDeployVerdict,
-    batchId: string,
-  ): string {
-    return [
-      `## Tarefa corretiva criada pelo Monitor pós-deploy`,
-      '',
-      `**Tarefa origem:** ${originTask.task_id} (${originTask.titulo})`,
-      `**Batch:** ${batchId}`,
-      `**Severidade:** ${finding.severity}`,
-      '',
-      `### Finding`,
-      finding.description,
-      '',
-      `### Evidência`,
-      finding.evidence,
-      '',
-      `### Veredito completo`,
-      verdict.raw.slice(0, 2000),
-    ].join('\n')
   }
 
   private async countCorrections(originTaskId: string): Promise<number> {
@@ -1102,12 +1266,91 @@ export class PostDeployVerifier {
       )
     } catch (error) {
       console.error(`[PostDeployVerifier] Falha ao persistir verificação:`, error)
+      // Subtarefa 4 — observabilidade das falhas silenciosas pós-deploy:
+      // a falha de INSERT em motor_postdeploy_verifications deixava rastro
+      // apenas no stdout do container. Registra em motor_operation_log com
+      // reason_code próprio e o erro preservado como detail; logar é sempre
+      // fail-open (nunca pode derrubar o fluxo que já está em recuperação).
+      await this.logPersistFailure(batchId, status, retryCount, error)
+    }
+  }
+
+  /**
+   * Observabilidade da falha de persistência do veredito (subtarefa 4):
+   * grava linha 'failed'/'failed' em motor_operation_log com reason_code
+   * `postdeploy_persist_failed` e a mensagem original do erro preservada.
+   * Fail-open: uma falha de auditoria não pode agravar a falha que ela reporta.
+   */
+  private async logPersistFailure(
+    batchId: string,
+    status: string,
+    retryCount: number,
+    error: unknown,
+  ): Promise<void> {
+    try {
+      const message = createQueueMessage({
+        type: 'DEPLOY_BATCH_SUCCEEDED',
+        taskId: batchId,
+        executionId: boundedPostdeployId(`persist-failed-${batchId}`),
+        correlationId: undefined,
+        causationId: undefined,
+        payload: { batchId },
+      })
+      await this.logOperation(batchId, 'failed', 'failed', message, {
+        reasonCode: 'postdeploy_persist_failed',
+        input: { targetTable: 'motor_postdeploy_verifications', status, retryCount },
+        result: { error: error instanceof Error ? error.message : String(error) },
+      })
+    } catch (logError) {
+      console.warn('[PostDeployVerifier] falha ao registrar persist_failed no operation log (fail-open):', logError instanceof Error ? logError.message : String(logError))
+    }
+  }
+
+  /**
+   * Observabilidade da falha de criação da tarefa corretiva (subtarefa 4):
+   * grava linha 'failed'/'failed' em motor_operation_log com reason_code
+   * `postdeploy_correction_task_failed` e dispara alerta humano — a entrega
+   * do finding INCONGRUENTE foi perdida se ninguém corrigir. Ambos fail-open.
+   */
+  private async reportCorrectionTaskFailure(
+    batchId: string,
+    task: BatchTaskContext,
+    finding: PostDeployFinding,
+    error: unknown,
+  ): Promise<void> {
+    const detail = error instanceof Error ? error.message : String(error)
+    try {
+      const message = createQueueMessage({
+        type: 'DEPLOY_BATCH_SUCCEEDED',
+        taskId: batchId,
+        executionId: boundedPostdeployId(`correction-failed-${batchId}`),
+        correlationId: undefined,
+        causationId: undefined,
+        payload: { batchId, originTaskId: task.task_id },
+      })
+      await this.logOperation(batchId, 'failed', 'failed', message, {
+        reasonCode: 'postdeploy_correction_task_failed',
+        input: { targetTable: 'tarefas', originTaskId: task.task_id, severity: finding.severity },
+        result: { error: detail },
+      })
+    } catch (logError) {
+      console.warn('[PostDeployVerifier] falha ao registrar correction_task_failed no operation log (fail-open):', logError instanceof Error ? logError.message : String(logError))
+    }
+    // Alerta humano além do log: a perda de entrega exige intervenção.
+    try {
+      await this.notifier.notify({
+        taskId: task.task_id,
+        blockReason: 'postdeploy_correction_task_failed',
+        summary: `Falha ao criar tarefa corretiva pós-deploy para ${task.task_id} (batch ${batchId}, severidade ${finding.severity}). Finding não corrigido — erro: ${detail}`,
+      })
+    } catch (notifyError) {
+      console.warn('[PostDeployVerifier] falha ao alertar correção perdida (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
     }
   }
 
   private async findVerification(batchId: string): Promise<VerificationState | null> {
     const [rows] = await this.pool.query<VerificationState[]>(
-      `SELECT id, status, verdict_json, retry_count, created_at, updated_at
+      `SELECT id, status, verdict_json, retry_count, monitor_session_key, created_at, updated_at
          FROM motor_postdeploy_verifications
         WHERE batch_id = ?
         LIMIT 1`,
@@ -1142,24 +1385,31 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Claim de RETRY — compare-and-swap atômico pending→running (migration 0138).
+   * Claim de RETROADA — compare-and-swap atômico pending→running (migration 0138).
    *
    * Mensagem `DEPLOY_BATCH_SUCCEEDED` com `payload.retry===true` chega sobre
    * uma linha que o INSERT IGNORE não consegue reivindicar (unique key em
    * batch_id ⇒ affectedRows=0 ⇒ skip 'postdeploy_already_claimed' — a linha
    * 457 do incidente ficou pending/retry_count=1 para sempre). O UPDATE
-   * condicional casa SOMENTE em status='pending' AND retry_count>0: a
-   * transição pending→running é a claim — mensagens duplicadas ou instâncias
-   * concorrentes veem 'running' (WHERE não casa ⇒ affectedRows=0) e desistem,
-   * SEM depender de resolução de relógio (a CAS por updated_at seria loteria:
-   * DATETIME de resolução de segundo, incidente re-executando no mesmo
-   * segundo do claim). retry_count>0 é o filtro anti-histórico: as ~54 linhas
-   * pending pré-fix (retry_count=0) permanecem intocadas — fora do escopo.
+   * condicional casa SOMENTE em status='pending': a transição pending→running
+   * é a claim — mensagens duplicadas ou instâncias concorrentes veem 'running'
+   * (WHERE não casa ⇒ affectedRows=0) e desistem, SEM depender de resolução de
+   * relógio (a CAS por updated_at seria loteria: DATETIME de resolução de
+   * segundo, incidente re-executando no mesmo segundo do claim).
+   *
+   * retry_count>0 deixou de ser filtro do claim (subtarefa 2277): o órfão do
+   * restart de 17/12 (17:18:59 UTC) é justamente pending/retry_count=0 — a
+   * primeira execução claimou via INSERT IGNORE e morreu SEM re-pendenciar.
+   * Quem passa a restringir o histórico é a VARREDURA (janela de 48h do
+   * finished_at + janela stale do updated_at + lease viva em
+   * motor_active_executions), nunca o claim; linhas terminal
+   * ('consistent'/'failed'/...) nunca casam aqui porque só scan de
+   * pending/running as alcança.
    *
    * O terminal é escrito por persistVerification(); INCONCLUSIVO regrava
    * 'pending' com retry_count+1 (applyVerdict), liberando a claim para o
    * próximo retry. Órfã 'running' (processo morto no meio) é re-pendenciada
-   * por resetStaleRunningVerifications() na retomada level-triggered.
+   * por resetStaleRunningVerification() na retomada level-triggered.
    */
   private async claimRetryVerification(batchId: string): Promise<boolean> {
     try {
@@ -1167,8 +1417,7 @@ export class PostDeployVerifier {
         `UPDATE motor_postdeploy_verifications
             SET status = 'running', updated_at = NOW()
           WHERE batch_id = ?
-            AND status = 'pending'
-            AND retry_count > 0`,
+            AND status = 'pending'`,
         [batchId],
       )
       return result.affectedRows > 0
@@ -1191,11 +1440,15 @@ export class PostDeployVerifier {
 
   /**
    * Re-pendencia uma linha 'running' ÓRFÃ (morto com o processo) — UPDATE
-   * condicional atômico: só casa se status='running' AND retry_count>0 AND
-   * updated_at vencido além de staleRunningMinutes. Duas instâncias na
-   * varredura: o vencedor do UPDATE segue para claimRetryVerification(); a
-   * perdedora vê affectedRows=0 e desiste. Execução viva (updated_at novo)
-   * nunca casa — a claim não é quebrada.
+   * condicional atômico: só casa se status='running' AND updated_at vencido
+   * além de staleRunningMinutes. Duas instâncias na varredura: o vencedor do
+   * UPDATE segue para claimRetryVerification(); a perdedora vê affectedRows=0
+   * e desiste. Execução viva (updated_at novo) nunca casa — a claim não é
+   * quebrada. retry_count>0 deixou de ser filtro (subtarefa 2277): o restart
+   * também mata execuções da PRIMEIRA rodada (retry_count=0, exatamente o
+   * órfão do batch deploy-0dd90fc7); a proteção contra execução viva é a
+   * janela stale + a guarda de lease em quem SELECTa (NOT EXISTS
+   * motor_active_executions com expires_at > NOW()).
    */
   private async resetStaleRunningVerification(batchId: string): Promise<boolean> {
     try {
@@ -1204,7 +1457,6 @@ export class PostDeployVerifier {
             SET status = 'pending', updated_at = NOW()
           WHERE batch_id = ?
             AND status = 'running'
-            AND retry_count > 0
             AND updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)`,
         [batchId, this.staleRunningMinutes],
       )
@@ -1214,6 +1466,139 @@ export class PostDeployVerifier {
       return false
     }
   }
+
+  /**
+   * Persiste a sessionKey criada pela primitiva `session_create` na linha de
+   * verificação (coluna monitor_session_key, migration 0141 — subtarefa 2277).
+   * `updated_at = updated_at` é intencional: o UPDATE é neutro no relógio de
+   * stale — capturar a key no meio de uma execução viva não pode atrasar a
+   * detecção de órfão (e a coluna é escrita uma única vez por claim).
+   * Fire-and-forget: falha nunca derruba a criação da sessão (resgate vira
+   * re-execução pura — comportamento anterior).
+   */
+  private async persistMonitorSessionKey(batchId: string, sessionKey: string): Promise<void> {
+    try {
+      await this.pool.query(
+        `UPDATE motor_postdeploy_verifications
+            SET monitor_session_key = ?, updated_at = updated_at
+          WHERE batch_id = ?`,
+        [boundedPostdeployId(sessionKey, 255), batchId],
+      )
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha ao persistir monitor_session_key:', error)
+    }
+  }
+
+  /**
+   * Resgate de veredito órfão (subtarefa 2277) — chamado por runVerification
+   * quando a mensagem da retomada carrega `orphan_resume:true`. Antes de
+   * re-dirigir a execução do monitor (missão nova = custo real de modelo),
+   * verifica se a SESSÃO da execução morta sobreviveu ao processo e concluiu
+   * um veredito parseável; se sim, aplica-o diretamente (applyVerdict) sem
+   * novo dispatch, registrando `postdeploy_orphan_rescued`.
+   *
+   * Guards (todos devolvem false → fluxo atual de re-execução):
+   * - sem rescueConsoleApi injetado (testes/boot sem Console canônico);
+   * - linha sem key persistida (pré-migration ou morte antes do
+   *   session_create) — nunca se chuta a key por reconstrução: o vínculo é a
+   *   MESMA fonte da criação (hook da primitiva);
+   * - linha sem status 'running' (claim CAS própria não confirmada) ou com
+   *   verdict_json já persistido (nunca sobrescrever veredito);
+   * - getSessionStatus lança erro HTTP, sessão não concluída, sem
+   *   lastResponse, ou veredito não parseável (parsePostDeployVerdict).
+   * Falha do resgate é sempre fail-open para a re-execução — o órfão nunca
+   * fica pendente de novo por erro do caminho de resgate.
+   */
+  private async rescueOrphanVerdict(
+    batchId: string,
+    tasks: BatchTaskContext[],
+    message: QueueMessage,
+    operationId: string,
+  ): Promise<boolean> {
+    if (!this.rescueConsoleApi) return false
+
+    const row = await this.findVerification(batchId)
+    if (!row || row.status !== 'running' || row.verdict_json != null) return false
+    const sessionKey = String(row.monitor_session_key ?? '').trim()
+    if (!sessionKey) return false
+
+    const agentId = (tasks[0]?.agent_id || '').trim() || 'biblioteca-global'
+    let lastResponse: string | undefined
+    try {
+      // AnalystSession é keyed por sessionKey+agentId (ConsoleHttpApi
+      // `/api/sessions/describe?key=…&agentId=…`) — sessionId não é usado.
+      const status = await this.rescueConsoleApi.getSessionStatus({ sessionId: '', sessionKey, agentId })
+      if (!status.isComplete) return false
+      lastResponse = status.lastResponse
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Resgate órfão — getSessionStatus falhou (fail-open p/ re-execução) batch=${batchId}:`, error instanceof Error ? error.message : String(error))
+      return false
+    }
+    if (!lastResponse || lastResponse.trim() === '') return false
+
+    const verdict = parsePostDeployVerdict(lastResponse)
+    if (!verdict.parseable) return false
+
+    // Resgate: veredito sobrevivente aplicado SEM nova missão. retry_count
+    // preservado (0 — órfão de primeira rodada); persistVerification fecha o
+    // ciclo órfão (verdict_json preenchido ⇒ predicate nunca mais casa).
+    await this.persistVerification(batchId, this.mapStatus(verdict.status), JSON.stringify(verdict), row.retry_count)
+    await this.safeRecord(batchId, 'postdeploy_orphan_rescued', {
+      sessionKey,
+      agentId,
+      verdictStatus: verdict.status,
+      findingCount: verdict.findings.length,
+      newMissionDispatched: false,
+    })
+    await this.applyVerdict(batchId, verdict, tasks, message, operationId)
+    await this.logOperation(batchId, 'completed', 'succeeded', message, {
+      operationId,
+      reasonCode: 'postdeploy_orphan_rescued',
+      result: {
+        verdictStatus: verdict.status,
+        taskCount: tasks.length,
+        findingCount: verdict.findings.length,
+      },
+    })
+    return true
+  }
+
+  /**
+   * Predicate SQL — órfão da PRIMEIRA rodada (subtarefa 2277, resgate de
+   * veredito órfão). A primeira execução claima via INSERT IGNORE e roda com
+   * status 'pending' (nunca vira 'running'); quando o processo morre no meio
+   * (restart da API 17/12 17:18:59 UTC), a linha fica pending/retry_count=0/
+   * sem veredito e a lease vence com o dono — o ActiveExecutionSweeper limpa a
+   * lease sem re-drive e a verificação morreria para sempre (linha 512).
+   * O predicate é conservador por três camadas:
+   *  1. `verdict_json IS NULL` — retry genuíno (INCONCLUSIVO aplicado) tem
+   *     veredito persistido e continua no fluxo histórico de retry_count>0;
+   *  2. `updated_at` vencido além de staleRunningMinutes — execução viva
+   *     nunca é alcançada pela janela de stale;
+   *  3. NOT EXISTS lease viva em motor_active_executions (phase
+   *     'postdeploy_monitor', prefixo `postdeploy-<batchId>-` do
+   *     buildPostdeployMonitorExecutionId, expires_at renovado por heartbeat)
+   *     — mesmo com updated_at parado, dono vivo protege a linha. A comparação
+   *     é por prefixo EXATO (LEFT + CHAR_LENGTH), não LIKE: batch_ids com `_`
+   *     não viram curinga. A contagem de CHAR_LENGTH parte do id completo
+   *     `postdeploy-` (11) + batch + `-` (1) = +12; truncamento do sufixo de
+   *     timestamp (boundedPostdeployId preserva o início) não quebra o prefixo.
+   * Histórico pré-fix (~54 linhas pending retry_count=0) fica fora porque as
+   * varreduras só alcançam batches succeeded nas últimas 48h (janela
+   * preservada — critério de aceite).
+   */
+  private static readonly ORPHAN_FIRST_RUN_SQL = `(
+    pv.retry_count = 0
+    AND pv.verdict_json IS NULL
+    AND pv.status IN ('pending', 'running')
+    AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)
+    AND NOT EXISTS (
+      SELECT 1 FROM motor_active_executions mae
+       WHERE mae.phase = 'postdeploy_monitor'
+         AND mae.expires_at > NOW()
+         AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+    )
+  )`
 
   /**
    * Retomada level-triggered de retries perdidos (regra MEMORY 2026-12-04 —
@@ -1226,12 +1611,18 @@ export class PostDeployVerifier {
    * Varre linhas de batches succeeded nas últimas 48h:
    * - pending com retry_count>0 → reemite a mensagem retry;
    * - 'running' com updated_at vencido (timeoutMs + margem) → re-pendencia
-   *   atomicamente (resetStaleRunningVerifications) e só então reemite —
-   *   execução viva nunca é tocada.
+   *   atomicamente (resetStaleRunningVerification) e só então reemite —
+   *   execução viva nunca é tocada;
+   * - órfão da primeira rodada (predicate ORPHAN_FIRST_RUN_SQL: pending/
+   *   running, retry_count=0, sem veredito, sem lease viva, updated_at
+   *   vencido) → reemite com `orphan_resume:true`; o consumidor tenta PRIMEIRO
+   *   o resgate do veredito pela sessão persistida (migration 0141) antes de
+   *   re-dirigir execução — veredito sobrevivente ao processo é aplicado sem
+   *   missão nova (subtarefa 2277).
    * A re-emissão é idempotente: o consumidor só executa se o claim
    * pending→running casar — duplicatas não executam em paralelo.
-   * Estritamente restrito a retry_count>0: as ~54 linhas pending históricas
-   * pré-fix (retry_count=0) ficam intocadas.
+   * Linhas terminalizadas ('consistent'/'failed'/...) nunca são tocadas — o
+   * predicate exige pending/running.
    *
    * NUNCA lança (fire-and-forget no boot; nunca derruba o startup).
    */
@@ -1245,10 +1636,15 @@ export class PostDeployVerifier {
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
             AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
-            AND pv.retry_count > 0
-            AND (pv.status = 'pending' OR (pv.status = 'running'
-                 AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)))`,
-        [this.staleRunningMinutes],
+            AND (
+              (
+                pv.retry_count > 0
+                AND (pv.status = 'pending' OR (pv.status = 'running'
+                     AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)))
+              )
+              OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
+            )`,
+        [this.staleRunningMinutes, this.staleRunningMinutes],
       )
       if (rows.length === 0) return
 
@@ -1262,10 +1658,17 @@ export class PostDeployVerifier {
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: '',
-          executionId: `postdeploy-retry-scan-${batchId}-${row.retry_count}`,
+          executionId: boundedPostdeployId(`postdeploy-retry-scan-${batchId}-${row.retry_count}`),
           correlationId: undefined,
           causationId: undefined,
-          payload: { batchId, retry: true },
+          // retry_count=0 aqui é SEMPRE o órfão de primeira rodada (o WHERE só
+          // casa retry>0 OU o predicate órfão) — flag roteia o resgate antes de
+          // re-dirigir execução no consumidor.
+          payload: {
+            batchId,
+            retry: true,
+            ...(Number(row.retry_count ?? 0) === 0 ? { orphan_resume: true } : {}),
+          },
         })
         await this.insertRetryOutbox(this.pool, retryMessage)
       }
@@ -1308,8 +1711,9 @@ export class PostDeployVerifier {
               OR (pv.status = 'pending' AND pv.retry_count > 0)
               OR (pv.status = 'running' AND pv.retry_count > 0
                   AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE))
+              OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
             )`,
-        [this.staleRunningMinutes],
+        [this.staleRunningMinutes, this.staleRunningMinutes],
       )
 
       if (rows.length === 0) return
@@ -1321,6 +1725,12 @@ export class PostDeployVerifier {
         const retryCount = Number(row.retry_count ?? 0)
         const isOrphanRunning = row.verification_status === 'running'
         const isPendingRetry = row.verification_id != null && !isOrphanRunning
+        // Órfão de primeira rodada (subtarefa 2277): linha existente,
+        // retry_count=0 — o WHERE só devolve tais linhas nas condições do
+        // predicate (sem veredito, stale, sem lease viva). A mensagem ganha
+        // orphan_resume para o consumidor/inline tentar o resgate do veredito
+        // da sessão sobrevivente ANTES de re-dirigir a execução.
+        const isOrphanFirstRun = row.verification_id != null && retryCount === 0
 
         // Claim atômico — se outra instância já reivindicou, ignora.
         // - Sem linha: INSERT IGNORE clássico (primeiro processamento).
@@ -1328,9 +1738,12 @@ export class PostDeployVerifier {
         //   entre o outbox e o consumo): claim de retry pending→running — o
         //   INSERT IGNORE não a reivindica e ela morreria para sempre.
         // - 'running' órfã vencida (processo morto no meio da execução
-        //   retryada): re-pendencia atômica e só então claim — o perdedor do
-        //   reset desiste (quem venceu o reset é o dono da retomada).
-        // retry_count=0 (histórico pré-fix) NÃO é tocado — nem o SELECT casa.
+        //   retryada OU da primeira rodada — predicate ORPHAN_FIRST_RUN_SQL):
+        //   re-pendencia atômica e só então claim — o perdedor do reset desiste
+        //   (quem venceu o reset é o dono da retomada).
+        // O claim CAS pending→running (claimRetryVerification) é a proteção
+        // contra dupla processamento entre instâncias — inclusive para o órfão
+        // retry_count=0, cujo WHERE de seleção não usa relógio próprio.
         if (isOrphanRunning && !await this.resetStaleRunningVerification(batchId)) continue
         const claimed = isPendingRetry || isOrphanRunning
           ? await this.claimRetryVerification(batchId)
@@ -1341,10 +1754,16 @@ export class PostDeployVerifier {
         const syntheticMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: '',
-          executionId: isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`,
+          executionId: boundedPostdeployId(isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`),
           correlationId: undefined,
           causationId: undefined,
-          payload: { batchId, source: 'boot_scan', ...(isPendingRetry || isOrphanRunning ? { retry: true } : {}) },
+          payload: {
+            batchId,
+            source: 'boot_scan',
+            ...(isPendingRetry || isOrphanRunning
+              ? { retry: true, ...(isOrphanFirstRun ? { orphan_resume: true } : {}) }
+              : {}),
+          },
         })
 
         try {
