@@ -228,11 +228,17 @@ describe('PostDeployVerifier — veredito sem ::DONE:: + retry com retomada real
     expect(notifyBlocks).not.toContain('postdeploy_inconclusive_no_raw')
 
     // Veredito APLICADO: tarefa corretiva criada (applyVerdict INCONGRUENTE).
+    // Subtarefa 2 (classe 1320): o external_id passou à forma compacta
+    // `postdeploy-{hash8(batch)}-{taskId}-{sev}-{ms}` (≤64 chars/bytes —
+    // tarefas.external_id varchar(64)); o batch literal 'batch-2184-a' não
+    // aparece mais no id, então a seleção usa o titulo canônico.
     const [corrRows] = await pool.query<Array<{ external_id: string; titulo: string }>>(
-      `SELECT external_id, titulo FROM tarefas WHERE external_id LIKE 'postdeploy-batch-2184-a-%'`,
+      `SELECT external_id, titulo FROM tarefas WHERE titulo LIKE 'Correção pós-deploy%' AND tipo = 'desenvolvimento'`,
     )
     expect(corrRows).toHaveLength(1)
     expect(corrRows[0]!.titulo).toContain('Correção pós-deploy')
+    expect(corrRows[0]!.external_id).toMatch(/^postdeploy-[0-9a-f]{8}-1-/)
+    expect(Buffer.byteLength(corrRows[0]!.external_id, 'utf8')).toBeLessThanOrEqual(64)
   })
 
   it('(b1) mensagem retry:true sobre linha pending retry_count=1 re-executa via claim atômico', async () => {
