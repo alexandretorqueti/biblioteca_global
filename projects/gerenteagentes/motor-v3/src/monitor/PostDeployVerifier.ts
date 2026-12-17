@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
@@ -11,7 +11,7 @@ import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel } from '../shared/failureSignature.js'
-import { truncateIdUtf8 } from '../shared/utf8Truncate.js'
+import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
 /**
  * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
@@ -75,6 +75,65 @@ export const LANE_FULL_PREFIX = 'lane-full-'
  */
 export function stripLaneFullPrefix(executionId: string): string {
   return executionId.startsWith(LANE_FULL_PREFIX) ? executionId.slice(LANE_FULL_PREFIX.length) : executionId
+}
+
+/**
+ * Teto de `tarefas.external_id` — varchar(64) (limite em bytes; os ids
+ * gerados aqui são ASCII, então chars == bytes). Incidente 17/12: a forma
+ * `postdeploy-${batchId}-${task_id}-${Date.now()}` chegava a ~82 chars e o
+ * INSERT da tarefa corretiva estourava a coluna — engolido pelo catch
+ * (nenhuma tarefa nascia, sem sinal).
+ */
+export const TAREFAS_EXTERNAL_ID_MAX_BYTES = 64
+/** Teto de `tarefas.titulo` — varchar(200) (bytes). */
+export const TAREFAS_TITULO_MAX_BYTES = 200
+
+/**
+ * Compõe um id do caminho pós-deploy já bounded ao teto da coluna destino
+ * (varchar(200) em motor_outbox/motor_active_executions; mesmo padrão do fix
+ * da tarefa 1320 — medir em BYTES, nunca `.length`). Preserva início e cauda
+ * (truncateIdUtf8), mantendo sufixos de unicidade como '-retry-N'.
+ */
+export function boundedPostdeployId(value: string, maxBytes: number = MOTOR_OUTBOX_ID_MAX_BYTES): string {
+  return truncateIdUtf8(value, maxBytes) ?? ''
+}
+
+/** `postdeploy-${batchId}-${ts}` bounded (motor_active_executions.execution_id varchar(200)). */
+export function buildPostdeployMonitorExecutionId(batchId: string, timestampMs: number): string {
+  return boundedPostdeployId(`postdeploy-${batchId}-${timestampMs}`)
+}
+
+/**
+ * `${base}-retry-N` bounded — a parede do incidente de 17/12 18:23:59: o
+ * execution_id da mensagem já podia estar no teto de 200 (reemissão lane-cheia
+ * truncada) e o sufixo '-retry-N' empurrava o INSERT do motor_outbox para
+ * 208 bytes → 'Data too long for column execution_id' NO registro da própria
+ * falha (a verificação morria sem persistir retry nem veredito).
+ */
+export function buildPostdeployRetryExecutionId(baseExecutionId: string, retryCount: number): string {
+  return boundedPostdeployId(`${baseExecutionId}-retry-${retryCount}`)
+}
+
+/**
+ * External_id canônico compacto da tarefa corretiva (≤64 chars/bytes,
+ * medidos em bytes): `postdeploy-{hash8(batch)}-{taskId}-{sev}-{ms}`.
+ * Determinístico para (batch, tarefa origem, severidade, timestamp) e único
+ * entre rodadas (ms + severidade separam findings distintos). O hash curto do
+ * batch substitui o batchId inteiro (até 100 chars em deploy_batches.batch_id)
+ * mantendo discriminação entre lotes.
+ */
+export function buildCorrectionExternalId(input: {
+  batchId: string
+  databaseTaskId: number | string
+  severity?: string
+  timestampMs?: number
+}): string {
+  const batchHash = createHash('sha256').update(input.batchId).digest('hex').slice(0, 8)
+  const taskPart = String(input.databaseTaskId).replace(/[^0-9A-Za-z-]/g, '').slice(0, 16)
+  const sev = String(input.severity ?? '').toLowerCase().replace(/[^a-z]/g, '').slice(0, 6)
+  const ts = String(input.timestampMs ?? Date.now())
+  const externalId = ['postdeploy', batchHash, taskPart, ...(sev ? [sev] : []), ts].filter(Boolean).join('-')
+  return boundedPostdeployId(externalId, TAREFAS_EXTERNAL_ID_MAX_BYTES)
 }
 
 /** Remove linhas de comentário SQL (`--...`) de um trecho de migration. */
@@ -335,6 +394,61 @@ interface CorrectionCount extends RowDataPacket {
  * - Anti-loop: máx 2 correções por tarefa-origem
  * - Flag independente: motor.postdeploy_verification.active
  */
+/**
+ * Campos da tarefa corretiva já bounded pelas colunas destino — exportado
+ * puro para regress (subtarefa 2, classe 1320): external_id ≤64,
+ * titulo ≤200 bytes, descricao ≤ RESULTADO_MAX_BYTES (TEXT 65535 bytes;
+ * finding.evidence/description vêm do texto do modelo e são ilimitados).
+ */
+export function composeCorrectionTaskInsert(input: {
+  originTask: { task_id: string; titulo: string; database_task_id: number }
+  finding: PostDeployFinding
+  verdict: Pick<PostDeployVerdict, 'raw'>
+  batchId: string
+  timestampMs?: number
+}): { externalId: string; titulo: string; descricao: string } {
+  const externalId = buildCorrectionExternalId({
+    batchId: input.batchId,
+    databaseTaskId: input.originTask.database_task_id,
+    severity: input.finding.severity,
+    timestampMs: input.timestampMs,
+  })
+  const titulo = truncateIdUtf8(
+    `Correção pós-deploy: ${input.finding.description}`,
+    TAREFAS_TITULO_MAX_BYTES,
+  ) ?? ''
+  const descricao = truncateResultadoUtf8(
+    composeCorrectionDescription(input.originTask, input.finding, input.verdict, input.batchId),
+    RESULTADO_MAX_BYTES,
+  ) ?? ''
+  return { externalId, titulo, descricao }
+}
+
+/** Descrição canônica da tarefa corretiva (módulo puro; used by composeCorrectionTaskInsert). */
+function composeCorrectionDescription(
+  originTask: { task_id: string; titulo: string },
+  finding: PostDeployFinding,
+  verdict: Pick<PostDeployVerdict, 'raw'>,
+  batchId: string,
+): string {
+  return [
+    `## Tarefa corretiva criada pelo Monitor pós-deploy`,
+    '',
+    `**Tarefa origem:** ${originTask.task_id} (${originTask.titulo})`,
+    `**Batch:** ${batchId}`,
+    `**Severidade:** ${finding.severity}`,
+    '',
+    `### Finding`,
+    finding.description,
+    '',
+    `### Evidência`,
+    finding.evidence,
+    '',
+    `### Veredito completo`,
+    verdict.raw.slice(0, 2000),
+  ].join('\n')
+}
+
 export class PostDeployVerifier {
   /**
    * Nome da fila DEDICADA do pós-deploy (motor.postdeploy). Todo DEPLOY_BATCH_SUCCEEDED
@@ -665,7 +779,7 @@ export class PostDeployVerifier {
     // Carrega cadeia MONITOR do projeto e registra execução ativa do monitor.
     // task-p2-1116: o modelo inicial da cadeia vai na linha de execução para
     // que o Mapa de agentes exiba o modelo em uso pelo Monitor.
-    const monitorExecutionId = `postdeploy-${batchId}-${Date.now()}`
+    const monitorExecutionId = buildPostdeployMonitorExecutionId(batchId, Date.now())
     const provider = await this.monitorProvider(tasks[0]!.project_slug)
     const models = await this.monitorModels(tasks[0]!.project_slug)
     // Timeout EFETIVO por projeto (subtarefa 4): coluna ?? env ?? 900s, clamp
@@ -791,7 +905,7 @@ export class PostDeployVerifier {
             const retryMessage = createQueueMessage({
               type: 'DEPLOY_BATCH_SUCCEEDED',
               taskId: message.taskId,
-              executionId: `${message.executionId}-retry-${retryCount + 1}`,
+              executionId: buildPostdeployRetryExecutionId(message.executionId, retryCount + 1),
               correlationId: message.correlationId ?? message.messageId,
               causationId: message.messageId,
               payload: { batchId, retry: true },
@@ -907,7 +1021,7 @@ export class PostDeployVerifier {
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: message.taskId,
-          executionId: `${message.executionId}-retry-${verification.retry_count + 1}`,
+          executionId: buildPostdeployRetryExecutionId(message.executionId, verification.retry_count + 1),
           correlationId: message.correlationId ?? message.messageId,
           causationId: message.messageId,
           payload: { batchId, retry: true },
@@ -985,8 +1099,15 @@ export class PostDeployVerifier {
     try {
       await connection.beginTransaction()
 
-      // External_id canônico
-      const externalId = `postdeploy-${batchId}-${originTask.task_id}-${Date.now()}`
+      // External_id canônico compacto (≤64 chars/bytes — tarefas.external_id;
+      // subtarefa 2 / classe 1320): título e descrição da mesma INSERT também
+      // levam teto por bytes da coluna destino (varchar(200) / TEXT 65535).
+      const { externalId, titulo, descricao } = composeCorrectionTaskInsert({
+        originTask,
+        finding,
+        verdict,
+        batchId,
+      })
 
       // Insere tarefa pausada. `tarefas` NÃO tem coluna `status` física —
       // status é derivado (DerivedTaskStatusResolver); tarefa nova ⇒ 'planned'.
@@ -998,8 +1119,8 @@ export class PostDeployVerifier {
         [
           externalId,
           originTask.projeto_id,
-          `Correção pós-deploy: ${finding.description.slice(0, 200)}`,
-          this.buildCorrectionDescription(originTask, finding, verdict, batchId),
+          titulo,
+          descricao,
         ],
       )
 
@@ -1009,7 +1130,7 @@ export class PostDeployVerifier {
       const createdEvent = createQueueMessage({
         type: 'TASK_CREATED',
         taskId: externalId,
-        executionId: `postdeploy-${batchId}`,
+        executionId: boundedPostdeployId(`postdeploy-${batchId}`),
         correlationId: undefined,
         causationId: undefined,
         payload: {
@@ -1026,7 +1147,7 @@ export class PostDeployVerifier {
       const resumeEvent = createQueueMessage({
         type: 'TASK_RESUME_REQUESTED',
         taskId: externalId,
-        executionId: `postdeploy-resume-${batchId}`,
+        executionId: boundedPostdeployId(`postdeploy-resume-${batchId}`),
         correlationId: undefined,
         causationId: createdEvent.messageId,
         payload: {
@@ -1045,30 +1166,6 @@ export class PostDeployVerifier {
     } finally {
       connection.release()
     }
-  }
-
-  private buildCorrectionDescription(
-    originTask: BatchTaskContext,
-    finding: PostDeployFinding,
-    verdict: PostDeployVerdict,
-    batchId: string,
-  ): string {
-    return [
-      `## Tarefa corretiva criada pelo Monitor pós-deploy`,
-      '',
-      `**Tarefa origem:** ${originTask.task_id} (${originTask.titulo})`,
-      `**Batch:** ${batchId}`,
-      `**Severidade:** ${finding.severity}`,
-      '',
-      `### Finding`,
-      finding.description,
-      '',
-      `### Evidência`,
-      finding.evidence,
-      '',
-      `### Veredito completo`,
-      verdict.raw.slice(0, 2000),
-    ].join('\n')
   }
 
   private async countCorrections(originTaskId: string): Promise<number> {
@@ -1262,7 +1359,7 @@ export class PostDeployVerifier {
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: '',
-          executionId: `postdeploy-retry-scan-${batchId}-${row.retry_count}`,
+          executionId: boundedPostdeployId(`postdeploy-retry-scan-${batchId}-${row.retry_count}`),
           correlationId: undefined,
           causationId: undefined,
           payload: { batchId, retry: true },
@@ -1341,7 +1438,7 @@ export class PostDeployVerifier {
         const syntheticMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: '',
-          executionId: isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`,
+          executionId: boundedPostdeployId(isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`),
           correlationId: undefined,
           causationId: undefined,
           payload: { batchId, source: 'boot_scan', ...(isPendingRetry || isOrphanRunning ? { retry: true } : {}) },
