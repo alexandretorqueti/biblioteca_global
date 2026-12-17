@@ -83,7 +83,7 @@ Formulários gerados podem conter campos `mask: "cep"` ou `validator: "cep"` (en
 **Casos de borda (regras implementadas e testadas):**
 
 - **CEP incompleto (< 8 dígitos):** não dispara requisição; campos permanecem vazios e editáveis.
-- **CEP inexistente (`{"erro": true}`), HTTP != 2xx ou falha de rede:** o `CepClient` retorna `null` sem lançar; o `DynamicForm` apenas ignora — submissão nunca é bloqueada.
+- **CEP inexistente (ViaCEP real responde `{"erro": "true"}` STRING com HTTP 200; booleano legado também aceito), HTTP != 2xx ou falha de rede:** o `CepClient` retorna `null` sem lançar; o `DynamicForm` apenas ignora — submissão nunca é bloqueada.
 - **Campo já preenchido (edição com dados prévios):** sobrescrita exige confirmação do usuário via diálogo MUI ("Manter valores" / "Sobrescrever"); sem confirmação, valores existentes são preservados.
 - **Criação com campos vazios:** preenchimento direto, somente nos campos vazios.
 - **Repetição do mesmo CEP:** não re-executa a busca enquanto o valor não muda.
