@@ -1,9 +1,14 @@
-import { FormEvent, useEffect, useMemo, useState } from "react"
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert,
   Box,
   Button,
   CircularProgress,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
   Paper,
   Stack,
   Typography,
@@ -14,6 +19,12 @@ import {
   validateDynamicForm,
   type FormErrors,
 } from "../utils/formValidation"
+import {
+  aplicarResultadoCep,
+  inferirMapeamentoCep,
+  normalizarCep,
+  type CepLookupResult,
+} from "../utils/cepLookup"
 import type {
   DynamicField,
   DynamicFormValues,
@@ -39,6 +50,21 @@ export interface DynamicFormProps {
   actionState?: "create" | "update" | "delete" | null
   onSubmit: (values: DynamicFormValues) => void | Promise<void>
   onCancel?: () => void
+  /**
+   * Busca de CEP injetável (task-p18-1315): disparada quando um campo com
+   * mask/validator "cep" atinge exatamente 8 dígitos. A UI continua sem
+   * HTTP — quem injeta a função decide o serviço (ex.: ViaCEP) via runtime.
+   * Retornar null (ou lançar erro) apenas ignora: campos seguem editáveis e
+   * a submissão nunca é bloqueada.
+   */
+  cepLookup?: (cepNormalizado: string) => Promise<CepLookupResult | null> | CepLookupResult | null
+  /**
+   * Mapeamento explícito nomeDoCampo → chave do resultado (opcional). Sem
+   * ele, o mapeamento é inferido pelos nomes/rótulos dos campos (logradouro,
+   * bairro, cidade, uf/estado). Campos "numero"/"observacoes" nunca são
+   * tocados em nenhuma das formas.
+   */
+  cepFieldMapping?: Readonly<Record<string, keyof CepLookupResult>>
 }
 
 /** Labels usadas no botão de submit durante cada estado de ação. */
@@ -60,6 +86,8 @@ export default function DynamicForm({
   actionState = null,
   onSubmit,
   onCancel,
+  cepLookup,
+  cepFieldMapping,
 }: DynamicFormProps) {
   const displaySubmitLabel =
     loading && actionState !== null
@@ -82,6 +110,131 @@ export default function DynamicForm({
   })
   const [errors, setErrors] = useState<FormErrors>({})
 
+  // --- Auto-preenchimento por CEP (task-p18-1315, subtarefa 2) ---
+  // O formulário "é edição com dados prévios" quando initialValues traz algum
+  // valor não vazio — nesse caso, sobrescrever campos já preenchidos exige
+  // confirmação via diálogo MUI (regra de borda b).
+  const temValoresPrevios = useMemo(
+    () =>
+      Object.values(initialValues ?? {}).some(
+        (v) => v !== undefined && v !== null && v !== "",
+      ),
+    [initialValues],
+  )
+
+  /**
+   * Um campo está "vazio" quando não tem valor utilizável — ignorando o
+   * placeholder default de telefone ("+55"): auto-preenchimento só preenche
+   * campos realmente vazios, e esse placeholder nunca conta como valor do
+   * usuário (regra de borda a/b).
+   */
+  const campoVazio = (valor: DynamicFormValues[string] | undefined): boolean =>
+    valor === undefined ||
+    valor === null ||
+    valor === "" ||
+    valor === "+55" ||
+    (typeof valor === "string" && valor.trim().length === 0)
+
+  const mapeamentoCep = useMemo(
+    () => cepFieldMapping ?? inferirMapeamentoCep(fields),
+    [cepFieldMapping, fields],
+  )
+  const camposCep = useMemo(
+    () =>
+      fields.filter(
+        (f) => f.mask === "cep" || f.validator === "cep",
+      ),
+    [fields],
+  )
+
+  // Rastreia o último CEP já consultado por campo para não repetir busca
+  // enquanto o usuário mantém o mesmo número digitado.
+  const ultimoCepConsultado = useRef<Map<string, string>>(new Map())
+  // Guarda contra corrida: respostas de CEPs antigos não são aplicadas.
+  const versaoCep = useRef(0)
+  // Espelho síncrono de `values` para leitura dentro de callbacks assíncronos
+  // (setValues é funcional; a comparação usa sempre o estado mais recente).
+  const valuesRef = useRef<DynamicFormValues>({
+    ...defaultValues,
+    ...initialValues,
+  })
+  const [confirmacaoCep, setConfirmacaoCep] = useState<{
+    resultado: CepLookupResult
+    camposPreencher: Array<{ name: string; valor: string }>
+  } | null>(null)
+  const [buscaCepAtiva, setBuscaCepAtiva] = useState(false)
+
+  const aplicarResultado = (
+    resultado: CepLookupResult | null | undefined,
+    sobrescrever: boolean,
+  ) => {
+    if (!resultado) return
+    setValues((current) => {
+      // Sem sobrescrita: só preenche campos vazios (regras a/b).
+      if (!sobrescrever) {
+        const { values: aplicados } = aplicarResultadoCep(
+          current,
+          mapeamentoCep,
+          resultado,
+        )
+        return aplicados
+      }
+      // Com confirmação explícita do usuário (região de edição): sobrescreve
+      // todos os campos mapeados que a busca trouxe — inclusive os que já
+      // tinham valor; campos vazios também são preenchidos.
+      const next = { ...current }
+      for (const [nomeCampo, chave] of Object.entries(mapeamentoCep)) {
+        const valor = resultado[chave]
+        if (typeof valor === "string" && valor.length > 0) {
+          next[nomeCampo] = valor
+        }
+      }
+      return next
+    })
+  }
+
+  const executarBuscaCep = async (cep: string) => {
+    const versaoAtual = ++versaoCep.current
+    setBuscaCepAtiva(true)
+    try {
+      const resultado = await cepLookup?.(cep)
+      if (versaoAtual !== versaoCep.current) return
+      if (!resultado) return
+      const { camposPreencher } = (() => {
+        const campos: Array<{ name: string; valor: string }> = []
+        for (const [nomeCampo, chave] of Object.entries(mapeamentoCep)) {
+          const valor = resultado[chave]
+          if (typeof valor === "string" && valor.length > 0) {
+            campos.push({ name: nomeCampo, valor })
+          }
+        }
+        return { camposPreencher: campos }
+      })()
+      if (!temValoresPrevios) {
+        // Criação: aplica diretamente somente nos campos vazios (regras a/c).
+        aplicarResultado(resultado, false)
+        return
+      }
+      // Edição com dados prévios: se algum campo mapeado já tem valor,
+      // exige confirmação via diálogo antes de sobrescrever (regra b).
+      const precisaConfirmar = camposPreencher.some(({ name }) => {
+        const atual = valuesRef.current[name]
+        return !campoVazio(atual)
+      })
+      if (!precisaConfirmar) {
+        aplicarResultado(resultado, false)
+        return
+      }
+      setConfirmacaoCep({ resultado, camposPreencher })
+    } catch {
+      // Regra (c): erro na busca apenas ignora — campos seguem editáveis.
+    } finally {
+      if (versaoAtual === versaoCep.current) {
+        setBuscaCepAtiva(false)
+      }
+    }
+  }
+
   useEffect(() => {
     setValues({
       ...defaultValues,
@@ -89,6 +242,10 @@ export default function DynamicForm({
     })
     setErrors({})
   }, [defaultValues, initialValues])
+
+  useEffect(() => {
+    valuesRef.current = values
+  }, [values])
 
   const updateValue = (
     name: string,
@@ -104,6 +261,19 @@ export default function DynamicForm({
       delete next[name]
       return next
     })
+
+    // Disparo da busca de CEP: somente campos com mask/validator "cep",
+    // somente com 8 dígitos válidos (CEP incompleto não dispara).
+    if (!cepLookup) return
+    if (!camposCep.some((f) => f.name === name)) return
+    const cep = normalizarCep(value)
+    if (cep === null) {
+      ultimoCepConsultado.current.delete(name)
+      return
+    }
+    if (ultimoCepConsultado.current.get(name) === cep) return
+    ultimoCepConsultado.current.set(name, cep)
+    void executarBuscaCep(cep)
   }
 
   const handleSubmit = async (
@@ -178,6 +348,12 @@ export default function DynamicForm({
           ))}
         </Box>
 
+        {buscaCepAtiva && (
+          <Alert severity="info" sx={{ py: 0 }}>
+            Buscando endereço pelo CEP...
+          </Alert>
+        )}
+
         <Stack direction="row" spacing={2}>
           <Button
             type="submit"
@@ -206,6 +382,33 @@ export default function DynamicForm({
           )}
         </Stack>
       </Stack>
+
+      <Dialog
+        open={confirmacaoCep !== null}
+        onClose={() => setConfirmacaoCep(null)}
+      >
+        <DialogTitle>Endereço já preenchido</DialogTitle>
+        <DialogContent>
+          <DialogContentText>
+            Este formulário já possui valores nestes campos. Deseja
+            sobrescrevê-los com o endereço encontrado para o CEP digitado?
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setConfirmacaoCep(null)}>Manter valores</Button>
+          <Button
+            variant="contained"
+            onClick={() => {
+              if (confirmacaoCep) {
+                aplicarResultado(confirmacaoCep.resultado, true)
+              }
+              setConfirmacaoCep(null)
+            }}
+          >
+            Sobrescrever
+          </Button>
+        </DialogActions>
+      </Dialog>
     </Paper>
   )
 }
