@@ -112,10 +112,11 @@ function makeBridge() {
     // "vazio" espelha o mock abaixo (histórico sem mensagens de usuário),
     // preservando a asserção de prefixo em ambos os serviços (base e composto).
     estadoHistoricoConsole: vi.fn(async (): Promise<"vazio"> => "vazio"),
-    prefixarInstrucoes: vi.fn((instrucoes: string | undefined, texto: string, primeira: boolean) => {
+    prefixarInstrucoes: vi.fn((instrucoes: string | undefined, texto: string, primeira: boolean, nomeUsuarioLogado?: string | null) => {
       const l = (instrucoes ?? "").trim()
-      if (!primeira || !l) return texto
-      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${texto}`
+      const ident = `[USUÁRIO LOGADO: ${nomeUsuarioLogado ?? "Cliente"}]`
+      if (!primeira || !l) return `${ident}\n\n${texto}`
+      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${ident}\n\n${texto}`
     }),
     sendWithChain: vi.fn(async () => ({ ok: true, processing: true, runId: "run-1" })),
     obterRespostaPorCursor: vi.fn(async () => undefined),
@@ -193,7 +194,7 @@ describe("HelpDesk — fluxo de atendimento COM HELPDESK_OPENCLAW_AGENT_ID (agen
     expect(bridge.sendWithChain).toHaveBeenCalledWith(expect.objectContaining({ sessionKey: chaveSessao(RESTRITO) }))
     // R3: o override muda SOMENTE o agente; o prefixo de instruções continua
     // vindo do catálogo de prompts (resolverPromptAtendimento do bridge).
-    expect(bridge.prefixarInstrucoes).toHaveBeenCalledWith("PROMPT ATIVO", "oi", true)
+    expect(bridge.prefixarInstrucoes).toHaveBeenCalledWith("PROMPT ATIVO", "oi", true, "Cliente")
   })
 
   it("polling/status (consultarProcessamento) usa a env no resolveSession e na checagem de processamento", async () => {

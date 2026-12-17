@@ -11,7 +11,7 @@ import { PROJECT_DB_FACTORY, type ProjectDbFactory } from "../crud/project-db.fa
 import { CORE_DB, type CoreDb } from "../../database/database.module"
 import * as coreSchema from "../../../../../database/schema"
 import { agentes, projetosCaptados, tarefas, tarefaEventos, taskRuntimeFacts, subtarefas } from "../../../../../projects/gerenteagentes/schema"
-import { HelpDeskBridgeService } from "./helpdesk.bridge"
+import { HelpDeskBridgeService, linhaUsuarioLogado } from "./helpdesk.bridge"
 import { RealtimeService } from "../realtime/realtime.service"
 import { type CasoConformidadeContrato } from "@biblioteca-global/shared"
 import { EnvService } from "../../config/env.service"
@@ -325,6 +325,9 @@ export class HelpDeskService implements OnModuleInit {
       await this.bridge.resolverPromptAtendimento(),
       input.text.trim(),
       primeiraMensagem,
+      // Identidade server-side: nome do usuário da sessão validada (NUNCA do
+      // payload do widget/client). Fallback 'Cliente' sem registro.
+      await this.obterNomeUsuarioLogado(sessao.usuarioId),
     )
 
     // Fallback em cadeia de modelos
@@ -480,7 +483,7 @@ export class HelpDeskService implements OnModuleInit {
     // evitado por esta decisão (documentada).
     let contratoRecuperado: ContratoTarefaHelpDesk | null = null
     if (!contrato && !tokenPresente && !reprocessada && (regexIntencao || vereditoClassificador === "sim")) {
-      contratoRecuperado = await this.tentarRetryContrato(input.sessaoId, input.sessionKey, input.cursor, sessao.projetoId)
+      contratoRecuperado = await this.tentarRetryContrato(input.sessaoId, input.usuarioId, input.sessionKey, input.cursor, sessao.projetoId)
     }
     const contratoEfetivo = contrato ?? contratoRecuperado
 
@@ -619,6 +622,7 @@ export class HelpDeskService implements OnModuleInit {
    */
   private async tentarRetryContrato(
     sessaoId: number,
+    usuarioId: number,
     sessionKey: string,
     cursor: string | null,
     projetoId: number,
@@ -628,9 +632,13 @@ export class HelpDeskService implements OnModuleInit {
       const modelChain = await this.obterCadeiaModelos(projetoId, "analysis")
       if (modelChain.length === 0) return null
 
+      // O retry recomposicao o texto no mesmo turno: inclui a linha de
+      // identificação do usuário logado (server-side) para o agente manter o
+      // tratamento pelo nome em TODA mensagem enviada.
+      const nomeUsuarioLogado = await this.obterNomeUsuarioLogado(usuarioId)
       const enviado = await this.bridge.sendWithChain({
         sessionKey,
-        text: PROMPT_RETRY_CONTRATO_TAREFA,
+        text: `${linhaUsuarioLogado(nomeUsuarioLogado)}\n\n${PROMPT_RETRY_CONTRATO_TAREFA}`,
         modelChain,
         cursor,
       })
@@ -981,6 +989,28 @@ export class HelpDeskService implements OnModuleInit {
   private async sessaoEmTransbordo(sessaoId: number): Promise<boolean> {
     const [row] = await this.coreDb.select({ id: coreSchema.transbordos.id }).from(coreSchema.transbordos).where(and(eq(coreSchema.transbordos.sessaoId, sessaoId), eq(coreSchema.transbordos.estado, "active"))).limit(1)
     return Boolean(row)
+  }
+
+  /**
+   * Nome do usuário logado a partir da SESSÃO validada no servidor
+   * (`sessao.usuarioId` → `usuarios.nome` no core). O nome NUNCA vem do
+   * payload do widget/client. Sem registro de usuário → fallback 'Cliente'
+   * (mesma política do resumo de transbordo). Consulta tolerante a falha:
+   * erro de banco não derruba o envio — cai no fallback.
+   */
+  private async obterNomeUsuarioLogado(usuarioId: number): Promise<string> {
+    try {
+      const db = await this.getCoreDb()
+      const [usuario] = await db
+        .select({ nome: userTable.nome })
+        .from(userTable)
+        .where(eq(userTable.id, usuarioId))
+        .limit(1)
+      const nome = (usuario?.nome ?? "").trim()
+      return nome || "Cliente"
+    } catch {
+      return "Cliente"
+    }
   }
 
   private async obterSessaoPorId(sessaoId: number) {
