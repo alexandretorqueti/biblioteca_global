@@ -46,6 +46,14 @@ export type {
   JsonGridColumnConfig,
   JsonRecord,
 } from "./components/JsonGrid"
+
+// Auto-preenchimento por CEP (task-p18-1315, subtarefa 2) — aditivo.
+export type { CepLookupResult } from "./utils/cepLookup"
+export {
+  aplicarResultadoCep,
+  inferirMapeamentoCep,
+  normalizarCep,
+} from "./utils/cepLookup"
 export type {
   MultipleChoiceConfig,
 } from "./types"
