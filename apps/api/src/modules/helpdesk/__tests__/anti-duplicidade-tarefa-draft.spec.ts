@@ -121,10 +121,11 @@ function makeService(options: Opcoes = {}) {
     isConfigured: vi.fn(() => true),
     resolveSession: vi.fn(async () => ({ sessionKey: "agent:agente:2_1", existing: false })),
     resolverPromptAtendimento: vi.fn(async () => HELPDESK_AGENT_INSTRUCTIONS),
-    prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean) => {
+    prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean, nomeUsuarioLogado?: string | null) => {
       const l = (instrucoes ?? "").trim()
-      if (!primeira || !l) return texto
-      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${texto}`
+      const ident = `[USUÁRIO LOGADO: ${nomeUsuarioLogado ?? "Cliente"}]`
+      if (!primeira || !l) return `${ident}\n\n${texto}`
+      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${ident}\n\n${texto}`
     },
     sendWithChain: vi.fn(async () => ({ ok: true, processing: true, runId: "run-1" })),
     obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null, pergunta?: string | null) =>

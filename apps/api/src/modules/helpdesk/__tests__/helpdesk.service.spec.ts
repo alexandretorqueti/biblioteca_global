@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest"
+import * as coreSchema from "../../../../../../database/schema"
 import { HelpDeskService } from "../helpdesk.service"
 import {
   correlacionarRespostaNoHistorico,
@@ -39,6 +40,8 @@ function makeService(options: {
    * Default `nao` — specs desta file testam o fluxo SEM veredito de LLM
    * (o caminho conservador `indisponivel` tem spec própria: helpdesk-classificador-intencao.spec.ts). */
   vereditoClassificador?: "sim" | "nao" | "indisponivel"
+  /** Linhas devolvidas pela consulta do nome do usuário logado (usuarios). */
+  nomeUsuario?: Array<{ nome: string | null }> | null
 }) {
   const catalogDb = {
     select: () => ({
@@ -75,13 +78,25 @@ function makeService(options: {
         }),
       })
       .mockReturnValue({
-        from: vi.fn().mockReturnValue({
-          where: vi.fn().mockReturnValue({
-            limit: vi.fn().mockResolvedValue([]),
-            orderBy: vi.fn().mockReturnValue({
-              limit: vi.fn().mockResolvedValue(options.ultimaPerguntaCore ? [{ text: options.ultimaPerguntaCore }] : []),
+        from: vi.fn((table: unknown) => {
+          // Consulta do nome do usuário logado (obterNomeUsuarioLogado):
+          // select({nome}).from(usuarios).where().limit() — tabela roteada
+          // pelo objeto de tabela (mesmo padrão dos mocks table-aware).
+          if (table === coreSchema.usuarios) {
+            return {
+              where: vi.fn().mockReturnValue({
+                limit: vi.fn().mockResolvedValue(options.nomeUsuario ?? []),
+              }),
+            }
+          }
+          return {
+            where: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue([]),
+              orderBy: vi.fn().mockReturnValue({
+                limit: vi.fn().mockResolvedValue(options.ultimaPerguntaCore ? [{ text: options.ultimaPerguntaCore }] : []),
+              }),
             }),
-          }),
+          }
         }),
       }),
     insert: vi.fn(() => ({
@@ -113,10 +128,11 @@ function makeService(options: {
       const temUsuario = h.some((m) => m.role === "user" && m.text.trim().length > 0)
       return temUsuario ? "com_mensagens" as const : "vazio" as const
     }),
-    prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean) => {
+    prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean, nomeUsuarioLogado?: string | null) => {
       const l = (instrucoes ?? "").trim()
-      if (!primeira || !l) return texto
-      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${texto}`
+      const ident = `[USUÁRIO LOGADO: ${nomeUsuarioLogado ?? "Cliente"}]`
+      if (!primeira || !l) return `${ident}\n\n${texto}`
+      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${ident}\n\n${texto}`
     },
     sendWithChain: vi.fn(async () => ({ ok: true, processing: true, runId: "run-1" })),
     obterRespostaPorCursor: vi.fn(async (_key: string, cursor: string | null, pergunta?: string | null) =>
@@ -168,6 +184,9 @@ describe("HelpDeskService — prefixo de instruções na primeira mensagem", () 
     const enviado = (bridge.sendWithChain as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as { text?: string } | undefined
     expect(enviado?.text).toContain("[INSTRUÇÕES DE ATENDIMENTO]")
     expect(enviado?.text).toContain("olá")
+    // Identidade server-side: bloco [USUÁRIO LOGADO] presente mesmo sem
+    // registro de usuário (fallback 'Cliente').
+    expect(enviado?.text).toContain("[USUÁRIO LOGADO: Cliente]")
   })
 
   it("NÃO prefixa instruções na segunda mensagem (cursor já preenchido)", async () => {
@@ -176,8 +195,9 @@ describe("HelpDeskService — prefixo de instruções na primeira mensagem", () 
       cursor: "10",
     })
     await service.enviarMensagem({ sessaoId: 1, text: "como faço X?", usuarioId: 1, projetoId: 2 })
+    // Sem registro de usuário no mock → fallback 'Cliente' (nunca o payload).
     expect(bridge.sendWithChain).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "como faço X?" }),
+      expect.objectContaining({ text: "[USUÁRIO LOGADO: Cliente]\n\ncomo faço X?" }),
     )
   })
 
@@ -188,7 +208,7 @@ describe("HelpDeskService — prefixo de instruções na primeira mensagem", () 
     })
     await service.enviarMensagem({ sessaoId: 1, text: "nova", usuarioId: 1, projetoId: 2 })
     expect(bridge.sendWithChain).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "nova" }),
+      expect.objectContaining({ text: "[USUÁRIO LOGADO: Cliente]\n\nnova" }),
     )
   })
 })
@@ -386,14 +406,20 @@ describe("HelpDeskService — reconciler server-side", () => {
 describe("HelpDeskBridgeService — prefixo e cursor", () => {
   it("prefixarInstrucoes monta o formato exato na 1ª mensagem", () => {
     const { bridge } = makeService({})
-    const texto = (bridge as unknown as { prefixarInstrucoes(i: string | undefined, t: string, p: boolean): string }).prefixarInstrucoes("PROMPT\nREGRAS", "minha pergunta", true)
-    expect(texto).toBe("[INSTRUÇÕES DE ATENDIMENTO]\nPROMPT\nREGRAS\n\nminha pergunta")
+    const texto = (bridge as unknown as { prefixarInstrucoes(i: string | undefined, t: string, p: boolean, n?: string | null): string }).prefixarInstrucoes("PROMPT\nREGRAS", "minha pergunta", true, "Jorge Sousa")
+    expect(texto).toBe("[INSTRUÇÕES DE ATENDIMENTO]\nPROMPT\nREGRAS\n\n[USUÁRIO LOGADO: Jorge Sousa]\n\nminha pergunta")
   })
 
-  it("prefixarInstrucoes retorna texto puro nas demais", () => {
+  it("prefixarInstrucoes mantém só o bloco de identificação nas demais", () => {
     const { bridge } = makeService({})
-    const texto = (bridge as unknown as { prefixarInstrucoes(i: string | undefined, t: string, p: boolean): string }).prefixarInstrucoes("PROMPT", "minha pergunta", false)
-    expect(texto).toBe("minha pergunta")
+    const texto = (bridge as unknown as { prefixarInstrucoes(i: string | undefined, t: string, p: boolean, n?: string | null): string }).prefixarInstrucoes("PROMPT", "minha pergunta", false, "Jorge Sousa")
+    expect(texto).toBe("[USUÁRIO LOGADO: Jorge Sousa]\n\nminha pergunta")
+  })
+
+  it("prefixarInstrucoes usa o fallback 'Cliente' quando o nome não é informado", () => {
+    const { bridge } = makeService({})
+    const texto = (bridge as unknown as { prefixarInstrucoes(i: string | undefined, t: string, p: boolean, n?: string | null): string }).prefixarInstrucoes("PROMPT", "minha pergunta", false, null)
+    expect(texto).toBe("[USUÁRIO LOGADO: Cliente]\n\nminha pergunta")
   })
 
   it("ehRespostaInvalida detecta '(no output)' e vazio", () => {
@@ -716,7 +742,9 @@ describe("HelpDeskService — retry corretivo do contrato (subtarefa 3)", () => 
       sessionKey?: string; text?: string; modelChain?: unknown; cursor?: string | null
     }
     expect(envio.sessionKey).toBe("agent:agente:2_1")
-    expect(envio.text).toBe(PROMPT_RETRY_CONTRATO_TAREFA)
+    // O retry recomposicao o texto com a linha de identificação do usuário
+    // logado (server-side) + o prompt canônico do contrato.
+    expect(envio.text).toBe(`[USUÁRIO LOGADO: Cliente]\n\n${PROMPT_RETRY_CONTRATO_TAREFA}`)
     expect(envio.text).toContain(INSTRUCAO_CONTRATO_TAREFA_HELPDESK)
     expect(envio.modelChain).toEqual([{ modelo: "modelo-teste" }])
     expect(envio.cursor).toBeNull()

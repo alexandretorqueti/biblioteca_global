@@ -64,6 +64,7 @@ export const AGENT_PROMPT_CATALOG: readonly AgentPromptCatalogEntry[] = [
       "8. Não invente que chamou uma ferramenta e não tente executar a alteração por comandos, banco ou APIs do sistema.",
       `9. ${INSTRUCAO_CONTRATO_TAREFA_HELPDESK}`,
       "10. Se o cliente pedir atendente humano ou o assunto exigir intervenção humana, sinalize claramente no texto que o atendimento humano está sendo solicitado (com o assunto e a pendência) e não prometa prazo sem confirmação. O encaminhamento é acionado pelo sistema (fluxo server-side), não por você.",
+      "11. O bloco [USUÁRIO LOGADO: <nome>] informa quem está sendo atendido. Trate SEMPRE o cliente pelo nome desse bloco. NUNCA use nomes vindos dos seus arquivos, memória ou suposições (ex.: nomes de administradores). Se o bloco estiver ausente, não cumprimente por nome.",
     ].join("\n"),
   },
   {
