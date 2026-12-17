@@ -328,6 +328,14 @@ schema.ts (do projeto — ÚNICA escrita)
 - **Config versionada vs. config corrente:** `projects/<slug>/config.ts` é a **base versionada** (menu/UX por padrão, usada no provisionamento — §6.3); o **banco** guarda a **config corrente** do projeto (iniciada igual à base); edições do admin (editor de config) persistem no banco.
 - **No front:** a UI continua sem falar HTTP — o `dataSource` é montado pelo api-client a partir de `resource` + token da sessão.
 
+### 7.5 Auto-preenchimento de endereço por CEP (task-p18-1315)
+
+Campos de formulário com `mask`/`validator: "cep"` (enum já existente em `packages/shared` e `packages/schema-tools`) ganham busca automática de endereço via serviço público ViaCEP, sem backend da plataforma e sem auth:
+
+- **Transporte:** `CepClient` em `packages/api-client` (única camada HTTP do front). Normaliza CEP com/sem máscara para 8 dígitos; CEP incompleto, inexistente (`{"erro": true}`), HTTP != 2xx ou falha de rede retornam `null` **sem lançar** — campos seguem vazios e editáveis.
+- **UI sem HTTP:** `DynamicForm` recebe a busca por injeção (`cepLookup` no `GeradorSistemaRuntime`, conectado em `apps/web/ProjectContext`). Sem injeção, comportamento anterior é idêntico.
+- **Regras de borda:** preenchimento só em campos vazios (criação); sobrescrita de campos já preenchidos (edição) exige confirmação via diálogo MUI; `numero`/`observacoes`/`complemento` nunca são tocados; mesmo CEP não re-executa busca; respostas fora de ordem são descartadas por contador de versão. Detalhe completo em `MANUAL_DESENVOLVIMENTO.md` §5.1.
+
 ---
 
 ## 8. Regra de escopo: tela de usuários por projeto
