@@ -96,10 +96,11 @@ function makeService(options: Opcoes) {
     resolverPromptAtendimento: vi.fn(async () => HELPDESK_AGENT_INSTRUCTIONS),
     estadoHistoricoConsole: vi.fn(async () => options.estadoHistorico),
     temMensagensDeUsuario: vi.fn(async () => false),
-    prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean) => {
+    prefixarInstrucoes: (instrucoes: string | undefined, texto: string, primeira: boolean, nomeUsuarioLogado?: string | null) => {
       const l = (instrucoes ?? "").trim()
-      if (!primeira || !l) return texto
-      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${texto}`
+      const ident = `[USUÁRIO LOGADO: ${nomeUsuarioLogado ?? "Cliente"}]`
+      if (!primeira || !l) return `${ident}\n\n${texto}`
+      return `[INSTRUÇÕES DE ATENDIMENTO]\n${l}\n\n${ident}\n\n${texto}`
     },
     sendWithChain: vi.fn(async () => ({ ok: true, processing: true, runId: "run-1" })),
     obterRespostaPorCursor: vi.fn(async () => undefined),
@@ -166,8 +167,10 @@ describe("HelpDeskService — reinjeção do prefixo após rotação da sessão 
       usuarioId: 1,
       projetoId: 8509,
     })
+    // Sem registro de usuário no mock → fallback 'Cliente' no bloco de
+    // identificação (a linha SEMPRE presente; só o prefixo de instruções some).
     expect(bridge.sendWithChain).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "e agora, o que falta?" }),
+      expect.objectContaining({ text: "[USUÁRIO LOGADO: Cliente]\n\ne agora, o que falta?" }),
     )
     expect(textoEnviado(bridge)).not.toContain("[INSTRUÇÕES DE ATENDIMENTO]")
   })
@@ -198,7 +201,7 @@ describe("HelpDeskService — reinjeção do prefixo após rotação da sessão 
       projetoId: 8509,
     })
     expect(bridge.sendWithChain).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "mensagem de continuidade" }),
+      expect.objectContaining({ text: "[USUÁRIO LOGADO: Cliente]\n\nmensagem de continuidade" }),
     )
     expect(textoEnviado(bridge)).not.toContain("[INSTRUÇÕES DE ATENDIMENTO]")
   })

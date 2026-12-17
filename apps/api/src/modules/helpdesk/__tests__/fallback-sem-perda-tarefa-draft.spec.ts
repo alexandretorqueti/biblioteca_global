@@ -198,7 +198,7 @@ describe("HelpDeskService — fallback sem perda da tarefa draft (subtarefa 4)",
     // O retry foi tentado antes do fallback (uma única vez, prompt canônico).
     expect(bridge.sendWithChain).toHaveBeenCalledTimes(1)
     const envio = (bridge.sendWithChain as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as { text?: string }
-    expect(envio.text).toBe(PROMPT_RETRY_CONTRATO_TAREFA)
+    expect(envio.text).toBe(`[USUÁRIO LOGADO: Cliente]\n\n${PROMPT_RETRY_CONTRATO_TAREFA}`)
 
     // Draft criada pelo caminho canônico com os campos do fallback.
     expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)

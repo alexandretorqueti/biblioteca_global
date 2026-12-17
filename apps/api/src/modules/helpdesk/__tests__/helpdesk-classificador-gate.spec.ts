@@ -220,7 +220,7 @@ describe("HelpDeskService — gate regex OU classificador (subtarefa 2, tarefa 1
     // Comportamento idêntico ao atual: retry tentado 1 vez (guardas de antes).
     expect(bridge.sendWithChain).toHaveBeenCalledTimes(1)
     const envio = (bridge.sendWithChain as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as { text?: string }
-    expect(envio.text).toBe(PROMPT_RETRY_CONTRATO_TAREFA)
+    expect(envio.text).toBe(`[USUÁRIO LOGADO: Cliente]\n\n${PROMPT_RETRY_CONTRATO_TAREFA}`)
     // Fallback sem perda cria a draft pelo caminho canônico (regex positivo).
     expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
     expect(insercoes[0]?.text).toContain(SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE)
@@ -289,7 +289,7 @@ describe("HelpDeskService — gate regex OU classificador (subtarefa 2, tarefa 1
     // Retry disparado 1 única vez (mesmas guardas do comportamento antigo).
     expect(bridge.sendWithChain).toHaveBeenCalledTimes(1)
     const envio = (bridge.sendWithChain as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as { text?: string }
-    expect(envio.text).toBe(PROMPT_RETRY_CONTRATO_TAREFA)
+    expect(envio.text).toBe(`[USUÁRIO LOGADO: Cliente]\n\n${PROMPT_RETRY_CONTRATO_TAREFA}`)
     // Sem contrato recuperado → fallback sem perda cria a draft.
     expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
     expect(insercoes[0]?.text).toContain(SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE)

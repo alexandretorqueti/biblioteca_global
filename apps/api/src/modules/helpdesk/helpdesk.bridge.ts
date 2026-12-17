@@ -37,7 +37,26 @@ export const HELPDESK_AGENT_INSTRUCTIONS = [
   "8. Não invente que chamou uma ferramenta e não tente executar a alteração por comandos, banco ou APIs do sistema.",
   `9. ${INSTRUCAO_CONTRATO_TAREFA_HELPDESK}`,
   "10. Se o cliente pedir atendente humano ou o assunto exigir intervenção humana, sinalize claramente no texto que o atendimento humano está sendo solicitado (com o assunto e a pendência) e não prometa prazo sem confirmação. O encaminhamento é acionado pelo sistema (fluxo server-side), não por você.",
+  "11. O bloco [USUÁRIO LOGADO: <nome>] informa quem está sendo atendido. Trate SEMPRE o cliente pelo nome desse bloco. NUNCA use nomes vindos dos seus arquivos, memória ou suposições (ex.: nomes de administradores). Se o bloco estiver ausente, não cumprimente por nome.",
 ].join("\n")
+
+/**
+ * Nome de fallback do bloco de identificação quando não há registro de
+ * usuário para o `usuarioId` da sessão (mesma política do transbordo).
+ */
+export const NOME_FALLBACK_USUARIO_LOGADO = "Cliente"
+
+/**
+ * Linha canônica de identificação do usuário logado — SEMPRE prefixada no
+ * texto enviado ao agente (toda mensagem, não só a primeira, para sobreviver
+ * à rotação de sessão do console). O nome vem exclusivamente da sessão
+ * validada no servidor (`sessao.usuarioId` → `usuarios.nome`), NUNCA do
+ * payload do widget/client.
+ */
+export function linhaUsuarioLogado(nome: string | null | undefined): string {
+  const n = (nome ?? "").trim()
+  return `[USUÁRIO LOGADO: ${n || NOME_FALLBACK_USUARIO_LOGADO}]`
+}
 
 /** Marcador literal do BFF para turnos sem saída textual. */
 export const RESPOSTA_INVALIDA = "(no output)"
@@ -316,11 +335,25 @@ export class HelpDeskBridgeService {
     return HELPDESK_AGENT_INSTRUCTIONS
   }
 
-  /** Monta o texto de envio: na 1ª mensagem, prefixa as instruções de atendimento. */
-  prefixarInstrucoes(instrucoes: string | undefined, textoUsuario: string, primeiraMensagem: boolean): string {
+  /**
+   * Monta o texto de envio:
+   * - TODA mensagem recebe a linha canônica `[USUÁRIO LOGADO: <nome>]` antes
+   *   do texto do usuário (sobrevive à rotação de sessão do console — a regra
+   *   11 do prompt de atendimento instrui o agente a tratar o cliente pelo
+   *   nome desse bloco);
+   * - na 1ª mensagem, as instruções de atendimento continuam prefixadas
+   *   ANTES do bloco de identificação (formato do bloco inalterado).
+   */
+  prefixarInstrucoes(
+    instrucoes: string | undefined,
+    textoUsuario: string,
+    primeiraMensagem: boolean,
+    nomeUsuarioLogado?: string | null,
+  ): string {
     const instrucoesLimpas = (instrucoes ?? "").trim()
-    if (!primeiraMensagem || !instrucoesLimpas) return textoUsuario
-    return `[INSTRUÇÕES DE ATENDIMENTO]\n${instrucoesLimpas}\n\n${textoUsuario}`
+    const ident = linhaUsuarioLogado(nomeUsuarioLogado)
+    if (!primeiraMensagem || !instrucoesLimpas) return `${ident}\n\n${textoUsuario}`
+    return `[INSTRUÇÕES DE ATENDIMENTO]\n${instrucoesLimpas}\n\n${ident}\n\n${textoUsuario}`
   }
 
   /**

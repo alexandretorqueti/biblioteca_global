@@ -280,7 +280,7 @@ describe("HelpDeskService — matriz R5: vereditor LLM fecha os falsos-negativos
     // Retry corretivo disparado (gate «regex OU sim») — sem dupla chamada.
     expect(bridge.sendWithChain).toHaveBeenCalledTimes(1)
     const envio = (bridge.sendWithChain as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as { text?: string }
-    expect(envio.text).toBe(PROMPT_RETRY_CONTRATO_TAREFA)
+    expect(envio.text).toBe(`[USUÁRIO LOGADO: Cliente]\n\n${PROMPT_RETRY_CONTRATO_TAREFA}`)
   })
 
   it("(a) caso LITERAL do incidente + veredito INDISPONIVEL → cria tarefa (conservador) + evento caso=classifier_indisponivel; retry NÃO disparado", async () => {
