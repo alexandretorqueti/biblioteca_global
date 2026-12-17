@@ -2,7 +2,8 @@
  * Cliente CEP (ViaCEP) — specs com fetch stub (padrão
  * `vitrine-cliente-whatsapp-client.spec.ts`): o contrato
  * `{endereco, bairro, cidade, estado} | null` é garantido por mock —
- * sucesso, CEP inexistente (`erro: true`/404), falha de rede, CEP incompleto
+ * sucesso, CEP inexistente (`{"erro": "true"}` string real do ViaCEP e
+ * booleano legado; 404), falha de rede, CEP incompleto
  * sem requisição e normalização de máscara. O cliente NUNCA lança.
  */
 import { describe, expect, it } from "vitest"
@@ -119,6 +120,32 @@ describe("CepClient (ViaCEP)", () => {
 
     expect(await client.buscarPorCep("99999999")).toBeNull()
     expect(fake.requests).toHaveLength(1)
+  })
+
+  // Payload REAL do ViaCEP verificado via curl https://viacep.com.br/ws/99999999/json/
+  // → HTTP 200 com `{"erro": "true"}` (STRING), não booleano.
+  it("CEP inexistente na forma real da API ({ erro: 'true' } string, HTTP 200) retorna null", async () => {
+    const fake = new FakeFetch()
+    fake.enqueue({ status: 200, body: { erro: "true" } })
+    const client = new CepClient({ fetchImpl: fake.impl })
+
+    expect(await client.buscarPorCep("99999-876")).toBeNull()
+    expect(fake.requests).toHaveLength(1)
+  })
+
+  it("campo erro não-boleano nem string 'true' NÃO é tratado como inexistente", async () => {
+    const fake = new FakeFetch()
+    // `erro: "false"` (ou outro valor fora do contrato) deve mapear o registro,
+    // não retornar null — o guard só reconhece as duas formas reais documentadas.
+    fake.enqueue({ status: 200, body: { erro: "false", logradouro: "Rua B", uf: "RJ" } })
+    const client = new CepClient({ fetchImpl: fake.impl })
+
+    expect(await client.buscarPorCep("20040-020")).toEqual({
+      endereco: "Rua B",
+      bairro: "",
+      cidade: "",
+      estado: "RJ",
+    })
   })
 
   it("HTTP 404 retorna null sem lançar", async () => {

@@ -9,9 +9,10 @@
  * - CEP com ou sem máscara (ex.: "01310-100" / "01.310-100") é normalizado
  *   para 8 dígitos ANTES da chamada;
  * - CEP com menos de 8 dígitos NÃO dispara requisição e retorna `null`;
- * - CEP inexistente (`erro: true` ou HTTP != 2xx, incluindo 404) e falhas de
- *   rede retornam `null` sem lançar — o formulário mantém os campos vazios e
- *   permite preenchimento manual (decisão da tarefa).
+ * - CEP inexistente (ViaCEP responde `{"erro": "true"}` STRING com HTTP 200;
+ *   booleano `erro: true` também é aceito por compatibilidade; ou HTTP != 2xx,
+ *   incluindo 404) e falhas de rede retornam `null` sem lançar — o formulário
+ *   mantém os campos vazios e permite preenchimento manual (decisão da tarefa).
  */
 import type { FetchFn } from "./types"
 
@@ -52,8 +53,9 @@ function mapearResposta(dados: unknown): EnderecoCep | null {
     return null
   }
   const registro = dados as Record<string, unknown>
-  // ViaCEP sinaliza CEP inexistente com `{"erro": true}` (HTTP 200).
-  if (registro.erro === true) return null
+  // ViaCEP real sinaliza CEP inexistente com `{"erro": "true"}` (STRING, HTTP
+  // 200); a forma booleana `{ erro: true }` também é aceita por compatibilidade.
+  if (registro.erro === true || registro.erro === "true") return null
   return {
     endereco: campoTexto(registro, "logradouro"),
     bairro: campoTexto(registro, "bairro"),
@@ -79,7 +81,8 @@ export class CepClient {
 
   /**
    * Busca o endereço de um CEP. NUNCA lança: CEP incompleto, inexistente
-   * (`erro: true`/HTTP != 2xx) ou falha de rede retornam `null`.
+   * (`{"erro": "true"}` string/booleano; HTTP != 2xx) ou falha de rede retornam
+   * `null`.
    */
   async buscarPorCep(cep: string): Promise<EnderecoCep | null> {
     const digitos = normalizarCep(cep)
