@@ -84,6 +84,14 @@ export interface GeradorSistemaRuntime {
   resolveIcon?: (name: string) => ReactNode
   /** Executa uma ação customizada (actions das telas cadastro/external). */
   executeAction?: ExecuteAction
+  /**
+   * Busca de endereço por CEP (task-p18-1315, subtarefa 3): injetada pelo
+   * consumidor (apps/web conecta o CepClient do api-client). Quando presente,
+   * todo formulário com campo mask/validator "cep" dispara a busca ao digitar
+   * 8 dígitos. A UI nunca fala HTTP — o transporte é responsabilidade do
+   * consumidor; `null` = sem resultado (campos seguem vazios/editáveis).
+   */
+  cepLookup?: (cepNormalizado: string) => Promise<import("./utils/cepLookup").CepLookupResult | null>
 }
 
 export type {

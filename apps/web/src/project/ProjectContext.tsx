@@ -28,7 +28,11 @@ import type {
 } from "@biblioteca-global/shared"
 import { geradorSistemaConfigSchema } from "@biblioteca-global/shared"
 import type { GeradorSistemaRuntime, ExecuteAction } from "@biblioteca-global/ui"
-import { createDataSource, resolverPrefixoResource } from "@biblioteca-global/api-client"
+import {
+  createCepClient,
+  createDataSource,
+  resolverPrefixoResource,
+} from "@biblioteca-global/api-client"
 import { getProjectConfig } from "./registry/projects"
 import { useAuth } from "../auth/AuthContext"
 import type { ApiClientBundle } from "../api/client"
@@ -59,6 +63,9 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const bundle = auth.bundle
 
   const [reloadTick, setReloadTick] = useState(0)
+
+  // Cliente CEP (ViaCEP) — sem estado por projeto; criado uma única vez.
+  const cepClient = useMemo(() => createCepClient(), [])
 
   // Resolve a config usando o slug do projeto autenticado.
   const config = useMemo(
@@ -142,8 +149,16 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
         }
       },
       executeAction,
+      // Busca de endereço por CEP (task-p18-1315, subtarefa 3): conecta o
+      // DynamicForm (via GeradorSistema/Cadastro) ao CepClient do api-client
+      // (ViaCEP público, sem auth). A UI continua sem HTTP; o transporte vive
+      // no api-client. A busca só dispara em formulários com campo CEP (o
+      // DynamicForm ignora campos sem mask/validator "cep"), então nenhum
+      // outro projeto/roteiro é afetado. null = CEP inexistente/incompleto
+      // (DynamicForm mantém campos vazios e editáveis).
+      cepLookup: cepClient.buscarPorCep,
     }
-  }, [config, bundle, executeAction])
+  }, [config, bundle, executeAction, cepClient])
 
   const reload = useCallback(() => setReloadTick((t) => t + 1), [])
 

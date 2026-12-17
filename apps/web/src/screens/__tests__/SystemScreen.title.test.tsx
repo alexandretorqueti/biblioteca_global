@@ -39,6 +39,9 @@ vi.mock("../../project/registry/projects", () => ({
 vi.mock("@biblioteca-global/api-client", () => ({
   createDataSource: () => ({}),
   resolverPrefixoResource: (slug: string, resource: string) => `/${slug}/${resource}`,
+  // task-p18-1315: ProjectContext injeta o cliente CEP no runtime — o mock
+  // precisa expor o símbolo (a UI não fala HTTP; o mock não faz requisições).
+  createCepClient: () => ({ buscarPorCep: async () => null }),
 }))
 
 import { ProjectProvider } from "../../project/ProjectContext"
