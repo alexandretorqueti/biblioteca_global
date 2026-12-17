@@ -58,6 +58,12 @@ interface CadastroProps<T extends EntityRecord> {
   rowActions?: CustomAction[]
   /** Executa uma ação customizada (injetado pelo runtime; UI não fala HTTP). */
   executeAction?: (action: CustomAction, context?: { row?: EntityRecord }) => Promise<{ message: string }>
+  /**
+   * Busca de endereço por CEP (task-p18-1315, subtarefa 3) — repassada ao
+   * DynamicForm. Injetada pelo runtime (apps/web conecta o CepClient do
+   * api-client). Ausente = nenhum formulário dispara busca de CEP.
+   */
+  cepLookup?: (cepNormalizado: string) => Promise<import("../utils/cepLookup").CepLookupResult | null>
   /** Rotas filhas com contexto (navegação hierárquica). */
   childRoutes?: GeradorSistemaChildRoute[]
   /** Callback quando usuário clica em botão de rota filha. */
@@ -82,6 +88,7 @@ export default function Cadastro<T extends EntityRecord>({
   actions = [],
   rowActions = [],
   executeAction,
+  cepLookup,
   childRoutes = [],
   onChildRouteClick,
   filters,
@@ -572,6 +579,7 @@ export default function Cadastro<T extends EntityRecord>({
               submitLabel={selectedRow ? "Salvar alterações" : "Cadastrar"}
               onSubmit={handleSubmit}
               onCancel={closeForm}
+              cepLookup={cepLookup}
             />
           </Box>
 

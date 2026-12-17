@@ -511,6 +511,7 @@ export default function GeradorSistema({
             ) : (
               <Cadastro
                 dataSource={dataSource}
+                cepLookup={runtime.cepLookup}
                 title={currentLevel.label}
                 fields={fields}
                 columnLabels={currentLevel.columnLabels}
@@ -590,6 +591,7 @@ export default function GeradorSistema({
               return (
                 <Cadastro
                   dataSource={currentScreen.dataSource}
+                  cepLookup={runtime.cepLookup}
                   title={currentScreen.title}
                   fields={currentScreen.fields}
                   columnLabels={currentScreen.columnLabels}
