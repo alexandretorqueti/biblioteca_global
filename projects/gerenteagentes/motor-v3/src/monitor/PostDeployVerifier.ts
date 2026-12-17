@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
@@ -11,6 +11,7 @@ import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel } from '../shared/failureSignature.js'
+import { truncateIdUtf8 } from '../shared/utf8Truncate.js'
 
 /**
  * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
@@ -55,6 +56,25 @@ export function resolvePostDeployMaxConcurrent(env: NodeJS.ProcessEnv = process.
  */
 export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = process.env): number {
   return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
+}
+
+/**
+ * Teto em BYTES dos ids de idempotência gravados no motor_outbox
+ * (message_id/execution_id/correlation_id/causation_id são varchar(200) —
+ * limite em bytes, não caracteres; schema das migrations 0085/0094).
+ */
+export const MOTOR_OUTBOX_ID_MAX_BYTES = 200
+
+/** Prefixo que identifica mensagens adiadas por lane cheia (evidência de auditoria). */
+export const LANE_FULL_PREFIX = 'lane-full-'
+
+/**
+ * Remove UM prefixo 'lane-full-' do execution_id antes de compor um novo id de
+ * reemissão: garante que retries consecutivos de lane cheia NÃO empilhem o
+ * prefixo (causa raiz do estouro de varchar(200) em 2026-12-17).
+ */
+export function stripLaneFullPrefix(executionId: string): string {
+  return executionId.startsWith(LANE_FULL_PREFIX) ? executionId.slice(LANE_FULL_PREFIX.length) : executionId
 }
 
 /** Remove linhas de comentário SQL (`--...`) de um trecho de migration. */
@@ -470,13 +490,34 @@ export class PostDeployVerifier {
     // auditoria). correlation_id MUDA junto (chave única type+task_id+
     // correlation_id da migration 0094): reusar o original faria a reemissão
     // colidir com a linha já publicada e ser descartada pelo ON DUPLICATE KEY.
-    const deferredId = `lane-full-${message.executionId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    //
+    // REGRA anti-estouro (incidente 2026-12-17, biblioteca-green-api-1): a
+    // reemissão de lane-cheia pode acontecer sobre uma mensagem JÁ adiada
+    // (executionId começando com 'lane-full-'). Se o prefixo fosse empilhado
+    // a cada retry, o id acumularia 'lane-full-lane-full-...' até estourar
+    // motor_outbox.message_id varchar(200) ('Data too long for column
+    // message_id') — a retomada adiada se perdia e o batch virava zumbi na
+    // tela 'Verificações pós deploy'. Correção: o prefixo é REMOVIDO antes
+    // de compor o novo id (consolidação idempotente — sem acúmulo entre
+    // retries) e o id resultante passa pelo truncate por bytes
+    // (`truncateIdUtf8`, mesmo padrão do truncateResultadoUtf8), preservando
+    // o prefixo 'lane-full-' e a cauda única (Date.now + random) que garante
+    // unicidade para as chaves motor_outbox_message_id_unique e
+    // motor_outbox_logical_key_unique.
+    const baseExecutionId = stripLaneFullPrefix(message.executionId)
+    const deferredId = truncateIdUtf8(
+      `${LANE_FULL_PREFIX}${baseExecutionId}-${Date.now()}-${randomBytes(4).toString('hex')}`,
+      MOTOR_OUTBOX_ID_MAX_BYTES,
+    )!
     const deferred: QueueMessage = {
       ...message,
       messageId: deferredId,
       executionId: deferredId,
       correlationId: deferredId,
-      causationId: message.messageId,
+      // causation_id é coluna varchar(200): o id original também passa pelo
+      // mesmo teto (em reemissões já adiadas o messageId tem 200 bytes — sem
+      // truncate esta coluna estourava junto, classe do mesmo incidente).
+      causationId: truncateIdUtf8(message.messageId, MOTOR_OUTBOX_ID_MAX_BYTES) ?? undefined,
       timestamp: new Date(Date.now() + this.laneRetryDelayMs).toISOString(),
     }
     if (this.hasOutboxPath()) {
