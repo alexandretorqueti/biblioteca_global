@@ -130,7 +130,20 @@ describe("nicapetshop config definitiva (plano #12)", () => {
 
     // Ordenação estável por nome asc + overrides pt-BR.
     expect(tela.defaultOrderBy).toEqual([{ campo: "nome", direction: "asc" }])
-    expect(tela.overrides?.hiddenColumns).toEqual(["createdAt", "updatedAt"])
+    // task-p18-1317: grid de Clientes exibe apenas id/nome/email — demais
+    // colunas de dados ocultadas via hiddenColumns (formulário mantém fields).
+    expect(tela.overrides?.hiddenColumns).toEqual([
+      "createdAt",
+      "updatedAt",
+      "telefone",
+      "endereco",
+      "numero",
+      "bairro",
+      "cidade",
+      "estado",
+      "cep",
+      "observacoes",
+    ])
     expect(tela.overrides?.columnLabels).toBeDefined()
     expect(Object.keys(tela.overrides?.columnLabels ?? {})).toEqual(
       expect.arrayContaining(["id", "nome", "telefone", "cep"]),
