@@ -36,6 +36,41 @@ export function truncateResultadoUtf8(
   return `${head}${TRUNCATION_NOTICE}${tail}`;
 }
 
+/**
+ * Truncate de IDENTIFICADOR seguro para colunas VARCHAR do MySQL (limite em
+ * BYTES, não em caracteres). Mesmo princípio do `truncateResultadoUtf8`
+ * (incidente 2026-12-07): `slice(0, N)` conta UTF-16 code units e acentos/emoji
+ * estouram o limite em bytes.
+ *
+ * Diferença crítica vs. `truncateResultadoUtf8`: em ids de idempotência
+ * (chaves únicas de outbox como `motor_outbox.message_id` varchar(200)) a
+ * cauda é a parte ÚNICA (timestamp + random) e o truncate NÃO pode cortá-la —
+ * ids idênticos colidem na chave única e o `ON DUPLICATE KEY` descarta a
+ * reemissão silenciosamente. Estratégia: preserva-se o INÍCIO (prefixo
+ * semântico, ex. 'lane-full-') E a cauda (unicidade), cortando-se o MEIO —
+ * nunca dividindo sequência UTF-8.
+ *
+ * Regra de uso: o chamador é responsável por compor o id com prefixo + corpo
+ * + cauda única (ex. `lane-full-<base>-<timestamp>-<random>`); o truncate
+ * garante que o resultado nunca exceda `maxBytes` preservando prefixo e cauda.
+ */
+export function truncateIdUtf8(
+  value: string | null | undefined,
+  maxBytes: number,
+): string | null {
+  if (value == null) return null;
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value;
+  const buf = Buffer.from(value, 'utf8');
+  // Orçamento mínimo para prefixo + cauda: se o valor inteiro couber, retorna
+  // sem corte. Caso contrário, reserva ~60% para o início (prefixo) e ~40% para
+  // a cauda (unicidade), cortando o meio — espelha `truncateResultadoUtf8`.
+  const headBudget = Math.floor(maxBytes * 0.6);
+  const tailBudget = maxBytes - headBudget;
+  const head = cutBufferAtCharBoundary(buf, 0, headBudget, 'backward');
+  const tail = cutBufferAtCharBoundary(buf, buf.length - tailBudget, buf.length, 'forward');
+  return `${head}${tail}`;
+}
+
 /** Ajusta um corte de Buffer para não partir uma sequência UTF-8 no meio. */
 function cutBufferAtCharBoundary(buf: Buffer, from: number, to: number, side: 'backward' | 'forward'): string {
   let start = Math.max(0, from);
