@@ -108,7 +108,18 @@ export const config: GeradorSistemaConfig = {
               },
             ],
             overrides: {
-              hiddenColumns: ["createdAt", "updatedAt"],
+              hiddenColumns: [
+                "createdAt",
+                "updatedAt",
+                "telefone",
+                "endereco",
+                "numero",
+                "bairro",
+                "cidade",
+                "estado",
+                "cep",
+                "observacoes",
+              ],
               columnLabels: {
                 id: "ID",
                 nome: "Nome",
