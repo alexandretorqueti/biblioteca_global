@@ -75,6 +75,13 @@ export class CepClient {
           status: r.status,
           json: () => r.json() as Promise<unknown>,
         })))
+    // Auto-bind (fix pós-deploy task-p18-1315, deploy-0dd90fc7): o método é
+    // passado como referência em contexts/runtime da UI (ex.: cepLookup do
+    // ProjectContext). Em ESM/strict mode a chamada desacoplada perderia `this`
+    // e o TypeError em this.fetchImpl seria engolido pelo catch → null
+    // silencioso. O bind no construtor torna o método seguro desacoplado, sem
+    // alterar a assinatura pública.
+    this.buscarPorCep = this.buscarPorCep.bind(this)
   }
 
   /**
