@@ -92,6 +92,42 @@ describe('Session Primitives', () => {
       expect(result.error).toContain('Sessão DEV exige subtaskId')
       expect(context.consoleApi.createSession).not.toHaveBeenCalled()
     })
+
+    it('notifica onSessionCreated com a key EXATA criada (resgate de veredito órfão — subtarefa 2277)', async () => {
+      const onSessionCreated = vi.fn()
+      const consoleApi = { createSession: vi.fn().mockResolvedValue({ sessionId: 'analysis-monitor-orchestrator-session' }) }
+      const context = { ...mockContext, sessionKind: 'monitor' as const, monitorBlockerId: 456, consoleApi, onSessionCreated }
+
+      const result = await createSession.handler(context)
+
+      expect(result.success).toBe(true)
+      // A key notificada é a MESMA enviada ao Console e a mesma do gerador puro
+      // (buildMonitorSessionKey) — é isso que permite ao pós-deploy consultar a
+      // sessão de um processo morto sem reconstruir modelo/taskId/executionId.
+      expect(onSessionCreated).toHaveBeenCalledTimes(1)
+      expect(onSessionCreated).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: 'analysis-monitor-orchestrator-session',
+        sessionKey: context.sessionKey,
+      }))
+      expect(consoleApi.createSession).toHaveBeenCalledWith(expect.objectContaining({ key: context.sessionKey }))
+    })
+
+    it('erro no hook onSessionCreated não derruba a criação da sessão', async () => {
+      const consoleApi = { createSession: vi.fn().mockResolvedValue({ sessionId: 'analysis-monitor-boom-session' }) }
+      const context = {
+        ...mockContext,
+        sessionKind: 'monitor' as const,
+        monitorBlockerId: 456,
+        consoleApi,
+        onSessionCreated: () => { throw new Error('persistência falhou') },
+      }
+
+      const result = await createSession.handler(context)
+
+      expect(result.success).toBe(true)
+      expect(context.sessionKey).toBeTruthy()
+      expect(mockContext.logger?.warn).toBeDefined()
+    })
   })
 
   describe('incrementGeneration', () => {

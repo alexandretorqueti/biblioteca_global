@@ -121,6 +121,16 @@ export const createSession: PrimitiveDefinition = {
 
           context.sessionId = response.sessionId
           context.sessionKey = sessionKey
+          // Resgate de veredito órfão (subtarefa 2277): notifica o dono da
+          // execução com a key criada ANTES do retorno — é a única janela em
+          // que o vínculo batch→sessão existe com o modelo efetivo da tentativa
+          // (o gerador puro é a mesma fonte da key). Erro do hook nunca
+          // derruba a criação da sessão.
+          try {
+            context.onSessionCreated?.({ sessionId: response.sessionId, sessionKey, model: context.model ?? null })
+          } catch {
+            context.logger?.warn?.('session_create: hook onSessionCreated falhou (ignorado)', { sessionKey })
+          }
           context.logger?.info('Sessão criada', { sessionId: response.sessionId, sessionKey, createAttempts })
 
           return { success: true, data: { sessionId: response.sessionId, sessionKey, createAttempts } }

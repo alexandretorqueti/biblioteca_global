@@ -32,6 +32,13 @@ export interface PrimitiveContext {
   monitorBlockerId?: number
   sessionId?: string
   sessionKey?: string
+  /**
+   * Notificação de sessão criada (subtarefa 2277 — resgate de veredito órfão):
+   * a primitiva `session_create` chama o dono da execução com a key EXATA
+   * enviada ao Console no momento da criação, permitindo persistir o vínculo
+   * execução→sessão antes de qualquer restart. Aditivo: ausente = no-op.
+   */
+  onSessionCreated?: (info: { sessionId: string; sessionKey: string; model?: string | null }) => void
   agentId: string
   db: any // Drizzle DB instance
   consoleApi?: any // Console API client

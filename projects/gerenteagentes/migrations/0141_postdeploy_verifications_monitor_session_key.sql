@@ -1,0 +1,31 @@
+-- Migration: coluna motor_postdeploy_verifications.monitor_session_key (subtarefa 2277,
+-- tarefa fix-postdeploy-classe-20261217 — resgate de veredito órfão).
+--
+-- POR QUE
+--   Quando o processo da API morre no meio da auditoria pós-deploy (restart de
+--   17/12 17:18:59 UTC, sessão analysis-monitor-...-task-p18-1315-bboot-scan-
+--   deploy-0dd90fc7), a sessão do Console SOBREVIVE ao processo e conclui o
+--   veredito, mas o motor perde o vínculo batch→sessão: o WorkerLauncher não
+--   devolve sessionKey no WorkerResult e a key depende do modelo efetivo da
+--   tentativa (cadeia pode escalar), do taskId e do executionId da mensagem —
+--   impossível de reconstruir com segurança após o restart apenas com o batch.
+--   A retomada level-triggered (bootScan/resumePendingRetries) passa a gravar a
+--   key EXATA criada pela primitiva `session_create` (mesma fonte do gerador
+--   puro `buildMonitorSessionKey` da subtarefa 2) no momento da criação; o
+--   resgate consulta o Console por essa key antes de re-dirigir a execução.
+--
+-- SEGURANÇA
+--   Totalmente aditiva: coluna NULL para todas as linhas existentes (órfãos
+--   históricos sem key seguem o caminho de re-execução — comportamento atual,
+--   apenas passa a SER alcançados pela retomada). Sem backfill, sem mudança de
+--   comportamento para linhas com veredito já aplicado. varchar(255) comporta o
+--   teto de 200 chars do label do Console (CONSOLE_SESSION_LABEL_MAX_CHARS).
+--   Nenhum consumidor lê a tabela além do PostDeployVerifier e da API
+--   `verificacoes-pos-deploy` (SELECT com colunas explícitas — nunca `*`), então
+--   a coluna nova não vaza para contratos existentes.
+--
+-- ROLLBACK DOCUMENTADO (não executado):
+--   ALTER TABLE `motor_postdeploy_verifications` DROP COLUMN `monitor_session_key`;
+
+ALTER TABLE `motor_postdeploy_verifications`
+  ADD COLUMN `monitor_session_key` varchar(255) NULL AFTER `retry_count`;
