@@ -156,7 +156,10 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
       // DynamicForm ignora campos sem mask/validator "cep"), então nenhum
       // outro projeto/roteiro é afetado. null = CEP inexistente/incompleto
       // (DynamicForm mantém campos vazios e editáveis).
-      cepLookup: cepClient.buscarPorCep,
+      // Fix pós-deploy (deploy-0dd90fc7): wrapper seta — passar a referência
+      // solta `cepClient.buscarPorCep` perdia o `this` da instância em
+      // ESM/strict mode e a busca virava null silencioso no produto.
+      cepLookup: (cep: string) => cepClient.buscarPorCep(cep),
     }
   }, [config, bundle, executeAction, cepClient])
 
