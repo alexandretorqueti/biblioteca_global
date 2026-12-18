@@ -6,7 +6,7 @@
 // console reportar execução em andamento (bridge.sessaoEmProcessamento), até
 // a resposta ser persistida, o console reportar não-running, ou o teto
 // ABSOLUTO de wall-clock (default 30min) — sem quebrar cursor/reingestao/dedup.
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest"
 import { HelpDeskService, REIDRATACAO_JANELA_MS } from "../helpdesk.service"
 import { correlacionarRespostaNoHistorico, HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
@@ -183,7 +183,17 @@ function makeReconcilerLong(options: ReconcilerLongOptions = {}) {
 }
 
 describe("HelpDeskService — reconciler tolerante a corridas longas (R4)", () => {
+  // Os cenários assumem a cadeia real (agente persistido na sessão). Em hosts
+  // de gate com HELPDESK_OPENCLAW_AGENT_ID definida no ambiente do worker
+  // (deploy green), o chokepoint resolverIdentificadorOpenClaw sobreporia esse
+  // agente e as chaves esperadas mudariam — por isso cada teste fixa
+  // explicitamente a env como ausente antes de exercitar o serviço.
+  beforeEach(() => {
+    vi.stubEnv("HELPDESK_OPENCLAW_AGENT_ID", "")
+  })
+
   afterEach(() => {
+    vi.unstubAllEnvs()
     vi.useRealTimers()
   })
 

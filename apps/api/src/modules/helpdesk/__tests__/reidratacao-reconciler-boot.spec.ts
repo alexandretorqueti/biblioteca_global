@@ -4,7 +4,13 @@
 // resposta nunca era ingerida. No boot (onModuleInit), sessões `active` com
 // pergunta `user` pendente dentro da janela de reidratação re-agendam o
 // reconciler; sessões respondidas ou antigas não são ressuscitadas.
-import { describe, expect, it, vi } from "vitest"
+//
+// Os cenários assumem a cadeia real (agente persistido na sessão). Em hosts de
+// gate com HELPDESK_OPENCLAW_AGENT_ID definida no ambiente do processo (deploy
+// green), o chokepoint resolverIdentificadorOpenClaw sobreporia esse agente e
+// as chaves esperadas mudariam — por isso cada teste fixa explicitamente a env
+// como ausente via stub vazio antes de exercitar o serviço.
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import { HelpDeskService, REIDRATACAO_JANELA_MS } from "../helpdesk.service"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
@@ -85,6 +91,13 @@ const sessaoPendente: SessaoFixture = {
 }
 
 describe("HelpDeskService — reidratação de reconcilers no boot (regressão 2026-12-07)", () => {
+  beforeEach(() => {
+    // Fixa a env como ausente ANTES de cada teste, garantindo que os cenários
+    // não sofram interferência se HELPDESK_OPENCLAW_AGENT_ID estiver definida
+    // no ambiente do worker ou vazar de outro spec executado anteriormente.
+    vi.stubEnv("HELPDESK_OPENCLAW_AGENT_ID", "")
+  })
+
   it("sessão active com pergunta user recente e sem resposta → reconciler re-agendado com o cursor persistido", async () => {
     const { service, agendar } = makeService(
       [sessaoPendente],

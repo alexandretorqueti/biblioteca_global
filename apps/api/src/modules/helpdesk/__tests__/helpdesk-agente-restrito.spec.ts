@@ -173,7 +173,14 @@ const SESSAO: Row = {
 
 const chaveSessao = (agente: string) => `agent:${agente}:2_1`
 
-// O ambiente global está limpo no início (sem env real no processo de teste).
+// O ambiente global pode ter HELPDESK_OPENCLAW_AGENT_ID definida (deploy green
+// com a env configurada para o slot): os cenários «SEM env» precisam fixar a
+// ausência explicitamente antes de cada teste em vez de assumir que o estado
+// inicial do worker é limpo. afterEach restaura o original via unstubAllEnvs.
+beforeEach(() => {
+  vi.stubEnv(ENV, "")
+})
+
 afterEach(() => {
   vi.unstubAllEnvs()
 })
