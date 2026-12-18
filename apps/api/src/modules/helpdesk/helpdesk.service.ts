@@ -99,6 +99,17 @@ function likePrefixEscape(texto: string): string {
   return texto.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_")
 }
 
+/**
+ * Critério MÍNIMO de slug válido de agente OpenClaw (tarefa R1 — classe
+ * «Administrador Global», incidente 2026-12-18): nomes com espaço ou maiúscula
+ * são SEMPRE inválidos — o console BFF normaliza a key (`agent:<nome>` →
+ * `agent:<slug>`) e rejeita sessões cujo agentId não bate:
+ * `POST /api/sessions` devolve HTTP 500 `"sessions.create key agent (...) does
+ * not match agentId (...)"`, travando TODA a cadeia de modelos sem resposta.
+ * Regex idêntica à da especificação da tarefa.
+ */
+export const SLUG_AGENTE_REGEX = /^[a-z0-9][a-z0-9._-]*$/
+
 @Injectable()
 export class HelpDeskService implements OnModuleInit {
   private readonly logger = new Logger(HelpDeskService.name)
@@ -290,7 +301,9 @@ export class HelpDeskService implements OnModuleInit {
       return { ok: false, reason: "offline" }
     }
 
-    const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+    // projetoId opcional no chokepoint (R1): entra apenas no WARN de fallback,
+    // nunca na decisão — chamada com 1 argumento permanece válida para specs.
+    const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId, sessao.projetoId)
     const modelChain = await this.obterCadeiaModelos(sessao.projetoId, "analysis")
     if (modelChain.length === 0) {
       return { ok: false, reason: "offline" }
@@ -901,7 +914,7 @@ export class HelpDeskService implements OnModuleInit {
         if (!ultima || ultima.role !== "user") continue
         const idadeMs = Date.now() - new Date(ultima.createdAt).getTime()
         if (!Number.isFinite(idadeMs) || idadeMs > REIDRATACAO_JANELA_MS) continue
-        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId, sessao.projetoId)
         // Mesmo formato de chave do HelpDeskBridgeService.resolveSession
         // (`agent:{agenteId}:{projetoId}_{usuarioId}`) — sem POST no console:
         // a sessão já existe (a pergunta foi enviada por ela).
@@ -1057,7 +1070,7 @@ export class HelpDeskService implements OnModuleInit {
 
     if (!ultimaMensagem) return { ok: true, processing: false, responded: false }
 
-    const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+    const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId, sessao.projetoId)
     const resolved = await this.bridge.resolveSession({
       agenteId,
       usuarioId: input.usuarioId,
@@ -1140,7 +1153,7 @@ export class HelpDeskService implements OnModuleInit {
     // fechado). O histórico exibe a resposta no próximo contato do widget.
     if (sessao.status === "active" && this.bridge.isConfigured()) {
       try {
-        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId)
+        const agenteId = await this.resolverIdentificadorOpenClaw(sessao.agenteId, sessao.projetoId)
         const resolved = await this.bridge.resolveSession({
           agenteId,
           usuarioId: sessao.usuarioId,
@@ -1202,7 +1215,8 @@ export class HelpDeskService implements OnModuleInit {
     const projeto = await this.obterProjetoCaptado(projetoId)
 
     if (projeto?.agenteId) {
-      return this.resolverIdentificadorOpenClaw(String(projeto.agenteId))
+      // R1: projetoId entra só no WARN de fallback do chokepoint.
+      return this.resolverIdentificadorOpenClaw(String(projeto.agenteId), projetoId)
     }
 
     this.logger.log(`Projeto ${projetoId} sem agente configurado → default: ${this.defaultAgentId}`)
@@ -1210,7 +1224,10 @@ export class HelpDeskService implements OnModuleInit {
   }
 
   /** O catálogo usa o ID numérico; o console usa o identificador OpenClaw. */
-  private async resolverIdentificadorOpenClaw(agenteId: string): Promise<string> {
+  private async resolverIdentificadorOpenClaw(
+    agenteId: string,
+    projetoId?: number | null,
+  ): Promise<string> {
     // Trava estrutural do atendimento (incidente 2026-12-10): com
     // HELPDESK_OPENCLAW_AGENT_ID definido, toda sessão de atendimento passa a
     // rodar no agente dedicado (sem ferramentas de escrita), para QUALQUER
@@ -1220,7 +1237,8 @@ export class HelpDeskService implements OnModuleInit {
     const agenteRestrito = (process.env.HELPDESK_OPENCLAW_AGENT_ID ?? "").trim()
     if (agenteRestrito) return agenteRestrito
 
-    if (!/^\d+$/.test(agenteId)) return agenteId
+    let resolvido = agenteId
+    if (/^\d+$/.test(agenteId)) {
 
     const catalogoDb = await this.factory.obter({ id: GERENTE_AGENTES_PROJECT_ID })
     const [agente] = await catalogoDb
@@ -1229,7 +1247,26 @@ export class HelpDeskService implements OnModuleInit {
       .where(eq(agentes.id, Number(agenteId)))
       .limit(1)
 
-    return agente?.nome ?? this.defaultAgentId
+    resolvido = agente?.nome ?? this.defaultAgentId
+    }
+
+    // R1 (classe «Administrador Global», incidente 2026-12-18): o identificador
+    // que sairia daqui vira `agent:<id>` na sessionKey; se não for slug válido,
+    // o console BFF rejeita TODA a cadeia com HTTP 500 (`sessions.create key
+    // agent (...) does not match agentId`) e o usuário fica sem resposta —
+    // exatamente o que aconteceu no projeto 6241 ('Administrador Global' com
+    // espaço/maiúscula persistido em projeto_640.agentes). Slug inválido ⇒
+    // fallback para a cadeia default da plataforma + WARN com diagnóstico.
+    if (!SLUG_AGENTE_REGEX.test(resolvido)) {
+      const envFallback = (process.env.HELPDESK_OPENCLAW_AGENT_ID ?? "").trim()
+      const finalIdentificador = envFallback || this.defaultAgentId
+      this.logger.warn(
+        `[helpdesk] Identificador de agente inválido: '${resolvido}' (projetoId=${projetoId ?? "desconhecido"}) → fallback '${finalIdentificador}'. Causa provável: nome de exibição no catálogo em vez do slug do gateway.`,
+      )
+      return finalIdentificador
+    }
+
+    return resolvido
   }
 
   private async obterCadeiaModelos(projetoId: number, fase: string): Promise<Array<{ modelo: string }>> {
