@@ -427,7 +427,16 @@ export default function HelpDeskWidget({
           onMessage: onRealtimeMessage,
           onStatusChange: (status) => {
             if (status === "closed" && chatState !== "offline") {
-              setOfflineMessage("A conexão realtime foi interrompida; tentando reconectar…")
+              // Preserva mensagem existente (ex.: indisponibilidade permanente) —
+              // o aviso de queda só entra quando não há nada exibido.
+              setOfflineMessage((atual) => atual ?? "A conexão realtime foi interrompida; tentando reconectar…")
+            } else if (status === "open") {
+              // Reconexão concluída: limpa o aviso transitório de interrupção.
+              // Estados permanentes de indisponibilidade e 'sending' preservam
+              // sua semântica — a limpeza só remove o aviso de queda do socket.
+              setOfflineMessage((atual) => (
+                atual === "A conexão realtime foi interrompida; tentando reconectar…" ? null : atual
+              ))
             }
           },
         }) ?? null
