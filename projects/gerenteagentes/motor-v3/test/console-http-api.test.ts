@@ -624,5 +624,40 @@ describe('ConsoleHttpApi — parede física não-terminal (zumbi 2026-12-19)', (
     expect(status.isComplete).toBe(false)
     expect(status.lastRunError).toBeUndefined()
   })
+
+  it('expoe parede pelo checkpoint de overflow do Gateway quando sessao esta em silencio (caso 2286)', async () => {
+    const stale = Date.now() - 30 * 60_000
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'running',
+        updatedAt: stale,
+        compactionCheckpointCount: 1,
+        latestCompactionCheckpoint: { checkpointId: 'a546348f', reason: 'overflow-retry', createdAt: stale },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] })))
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    const status = await api.getSessionStatus({ sessionId: 's-2286', sessionKey: 'agent:a:k-2286', agentId: 'a' })
+
+    expect(status.isComplete).toBe(false)
+    expect(status.lastRunError).toContain('context overflow')
+    expect(status.lastRunError).toContain('overflow-retry')
+  })
+
+  it('nao marca parede por checkpoint antigo quando a sessao segue ativa (sem falso positivo)', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'running',
+        updatedAt: Date.now(),
+        compactionCheckpointCount: 1,
+        latestCompactionCheckpoint: { checkpointId: 'cp-velho', reason: 'overflow-retry', createdAt: Date.now() - 60 * 60_000 },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [{ role: 'assistant', content: 'continuando o trabalho...' }] })))
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    const status = await api.getSessionStatus({ sessionId: 's-viva', sessionKey: 'agent:a:k-viva', agentId: 'a' })
+
+    expect(status.lastRunError).toBeUndefined()
+  })
 })
 // @vitest-environment node
