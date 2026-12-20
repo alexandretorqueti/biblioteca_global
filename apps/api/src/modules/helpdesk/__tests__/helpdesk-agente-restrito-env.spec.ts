@@ -8,13 +8,27 @@
 // e reingestão do histórico). Sem a env (ausente, vazia ou só espaços), o
 // comportamento deve ser idêntico ao anterior: passthrough de não-numérico,
 // lookup do nome em core.agentes e fallback defaultAgentId.
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { HelpDeskService } from "../helpdesk.service"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
 import { helpdeskMensagens, helpdeskSessoes } from "../../../../../../database/schema"
 
 const ENV = "HELPDESK_OPENCLAW_AGENT_ID"
+
+// Hermeticidade do gate: o processo do runner pode herdar
+// HELPDESK_OPENCLAW_AGENT_ID do ambiente de deploy (.env/compose). Os casos
+// "sem env" abaixo assumem a variável AUSENTE, e vi.unstubAllEnvs() só desfaz
+// stubs — não a env herdada. Limpamos o valor original antes dos testes e o
+// restauramos depois, sem depender de como o gate invoca o vitest.
+const ENV_HERDADA = process.env[ENV]
+beforeAll(() => {
+  delete process.env[ENV]
+})
+afterAll(() => {
+  if (ENV_HERDADA === undefined) delete process.env[ENV]
+  else process.env[ENV] = ENV_HERDADA
+})
 
 type ResolverPrivado = { resolverIdentificadorOpenClaw(agenteId: string): Promise<string> }
 

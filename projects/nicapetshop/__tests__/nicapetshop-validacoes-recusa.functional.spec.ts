@@ -80,9 +80,10 @@ const camposCliente: DynamicField[] = [
   { name: "nome", label: "Nome", type: "text", required: true, validator: "nomeCompleto" },
   { name: "telefone", label: "Telefone", type: "text", required: true, mask: "telefone", validator: "telefone" },
 ]
-/** Campos do form de pet derivados de config.ts (nomeCompleto + idade 0–40). */
+/** Campos do form de pet derivados de config.ts (sem validador de nome — pets
+ * aceitam um único nome; recusas cobertas aqui são as estruturais + idade). */
 const camposPet: DynamicField[] = [
-  { name: "nome", label: "Nome", type: "text", required: true, validator: "nomeCompleto" },
+  { name: "nome", label: "Nome", type: "text", required: true },
   { name: "tipo", label: "Tipo", type: "select", required: true },
   { name: "idade", label: "Idade", type: "number", required: true, min: 0, max: 40 },
 ]
@@ -217,22 +218,25 @@ describe.skipIf(!hasMysql)("nicapetshop — recusas de validação (funcional)",
   // A. CONTRATOS client-side das telas geradas (validateDynamicForm)
   // ==========================================================================
 
-  it("A1. nome incompleto (validator nomeCompleto) é recusado no contrato do form — cliente E pet", () => {
+  it("A1. nome incompleto (validator nomeCompleto) é recusado no form do CLIENTE; pet aceita um único nome", () => {
     // Cliente: 1 palavra ("Ana") não passa no validator nomeCompleto.
     const errosCliente = validateDynamicForm(camposCliente, {
       nome: NOME_INCOMPLETO,
       telefone: TELEFONE_VALIDO,
     })
     expect(errosCliente.nome).toBeTruthy()
-    expect(errosCliente.nome).toMatch(/nome completo/i)
+    expect(errosCliente.nome).toBe(
+      "Informe o nome completo (pelo menos dois nomes).",
+    )
 
-    // Pet: mesma recusa — o validator é o mesmo nos dois forms (config.ts).
-    const errosPet = validateDynamicForm(camposPet, {
+    // Pet: o validator nomeCompleto NÃO se aplica ao pet — "Rex" (uma palavra)
+    // passa no contrato do form de pet (ESPEC-CRUD §pet; correção do bug
+    // «Informe o nome completo» ao cadastrar pet com um só nome).
+    const errosPetNomeSimples = validateDynamicForm(camposPet, {
       ...petBase,
-      nome: NOME_INCOMPLETO,
+      nome: "Rex",
     })
-    expect(errosPet.nome).toBeTruthy()
-    expect(errosPet.nome).toMatch(/nome completo/i)
+    expect(errosPetNomeSimples).toEqual({})
 
     // Controle positivo: nome com 2 palavras passa no mesmo contrato.
     const semErro = validateDynamicForm(camposCliente, {

@@ -21,8 +21,10 @@
  *   schema.ts (mesma chave das `annotations` — aceito pelo
  *   validarConfigContraSchema, que também conhece os nomes de coluna).
  * - Máscaras/validadores conforme `mascarasValidacoes` da spec:
- *   nome → validator nomeCompleto; telefone → mask+validator telefone;
- *   email → type email; cep → mask+validator cep; idade → min 0 / max 40.
+ *   nome do CLIENTE → validator nomeCompleto; telefone → mask+validator
+ *   telefone; email → type email; cep → mask+validator cep; idade do PET →
+ *   min 0 / max 40. O `nome` do pet NÃO tem validador (ESPEC-CRUD §pet não
+ *   exige dois nomes — pets aceitam "Rex").
  * - `pet.clienteId` é FK inferível (campo "*Id" + `reference()` no Drizzle):
  *   declarado como multipleChoice com resource cliente e displayField "nome"
  *   (heurística de inferir-fk/gerar-fields — override explícito vence).
@@ -155,12 +157,13 @@ export const config: GeradorSistemaConfig = {
             description: "Fichas de pets vinculadas ao cliente dono (RF-2).",
             fields: [
               {
+                // Sem validator nomeCompleto — pets aceitam um único nome
+                // ("Rex"); a exigência de dois nomes é só dos clientes.
                 name: "nome",
                 label: "Nome",
                 type: "text",
                 required: true,
                 placeholder: "Nome do pet",
-                validator: "nomeCompleto",
                 fullWidth: true,
               },
               {
