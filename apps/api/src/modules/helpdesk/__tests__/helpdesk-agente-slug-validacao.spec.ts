@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Subtarefa R1 da tarefa «HelpDesk: validação/fallback do agente na sessão, feedback de indisponibilidade na UI e robustez realtime (C1-C3)» — classe «Administrador Global» (incidente 2026-12-18, projeto 6241): nomes de exibição com espaço/maiúscula persistidos no catálogo geravam sessionKey inválida e o console BFF rejeitava TODA a cadeia com HTTP 500 ("sessions.create key agent (...) does not match agentId"), deixando o usuário sem resposta. Specs ADITIVOS desta subtarefa — SEM rede nem LLM: o probe do bridge é exercitado via vi.mock("node:http") (mesmo padrão funcional autocontido de forjador.bridge.spec.ts), nunca contra o console real.
 
 import { Logger } from "@nestjs/common"

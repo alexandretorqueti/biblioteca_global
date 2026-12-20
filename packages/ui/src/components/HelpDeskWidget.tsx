@@ -73,7 +73,19 @@ interface UIMessage {
 }
 
 type HelpDeskMessagePayload = { id: number; role: "agent" | "user" | "system"; text: string; createdAt: string }
-type HelpDeskProcessingPayload = { processing: boolean; responded: boolean }
+/**
+ * Payload de `helpdesk.processing.changed`. O campo `motivo` é ADITIVO
+ * (R2 — tarefa helpdesk-classe-agente-invalido-1): payloads antigos sem o
+ * campo continuam válidos e são tratados como indisponibilidade genérica.
+ */
+type HelpDeskProcessingPayload = { processing: boolean; responded: boolean; motivo?: string }
+/** Payload do evento novo `helpdesk.atendimento_indisponivel` (ADITIVO, R2). */
+type HelpDeskAtendimentoIndisponivelPayload = {
+  sessaoId: number
+  projetoId: number
+  timestamp: string
+  motivo?: string
+}
 
 const POLL_INTERVAL_MS = 1_000
 const POLL_RETRY_INTERVAL_MS = 3_000
@@ -402,6 +414,19 @@ export default function HelpDeskWidget({
             return
           }
           if (message.type !== "event") return
+          // R2 (feedback de indisponibilidade): sinal explícito quando a cadeia
+          // inteira de modelos falhou (ex.: 500 do console BFF — incidente 6241).
+          // Sai do estado pendurado («Aguardando a resposta…») para o banner de
+          // indisponibilidade. Consumidor antigo que não conheça este tipo cai no
+          // default do discriminatedUnion e ignora com segurança.
+          if ((message.event as { type?: unknown }).type === "helpdesk.atendimento_indisponivel") {
+            const payload = message.event.payload as unknown as HelpDeskAtendimentoIndisponivelPayload
+            setWaitingForAgent(false)
+            setSending(false)
+            stopPolling()
+            setOfflineMessage(payload.motivo ? `Suporte indisponível no momento (${payload.motivo})` : "Suporte indisponível no momento — tente novamente mais tarde")
+            return
+          }
           if (message.event.type === "helpdesk.message.created") {
             const item = message.event.payload as unknown as HelpDeskMessagePayload
             setMessages((previous) => previous.some((entry) => entry.id === `server-${item.id}`)
@@ -632,15 +657,19 @@ export default function HelpDeskWidget({
                   Aguardando a resposta do agente… o envio está bloqueado.
                 </Alert>
               )}
-              {offlineMessage ? (
-                <Alert severity="error" sx={{ mt: 1 }} onClose={() => setOfflineMessage(null)}>
-                  {offlineMessage}
+              {(offlineMessage || chatState === "offline") && (
+                <Alert severity="error" sx={{ mt: 1 }} onClose={chatState === "online" ? () => setOfflineMessage(null) : undefined}>
+                  {/* Banner de indisponibilidade explícito (R2): substitui a mensagem
+                      «pendurada» quando não há texto específico para exibir. */}
+                  {offlineMessage ?? "Atendimento indisponível no momento."}
                 </Alert>
-              ) : messages.length === 0 ? (
+              )}
+              {!offlineMessage && chatState !== "offline" && messages.length === 0 && (
                 <Typography variant="body2" color="text.secondary" align="center" sx={{ mt: 4 }}>
                   Olá! Sou o assistente do sistema. Como posso ajudar?
                 </Typography>
-              ) : (
+              )}
+              {(!offlineMessage && chatState !== "offline") ? (
                 <>
               {messages.map((msg) => {
                 const isUser = msg.role === "user"
@@ -679,12 +708,12 @@ export default function HelpDeskWidget({
               })}
               <div ref={chatBottomRef} />
                 </>
-              )}
+              ) : null}
             </>
           )}
         </Box>
 
-        {/* Input + botão enviar */}
+        {/* Input + botão enviar — desabilitado também em estado offline explícito (R2). */}
         {chatState === "online" && (
           <Box component="form" onSubmit={(e) => void send(e)} sx={{ p: 1.5, borderTop: 1, borderColor: "divider" }}>
             <Stack direction="row" spacing={1}>

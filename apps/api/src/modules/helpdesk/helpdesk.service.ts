@@ -373,8 +373,45 @@ export class HelpDeskService implements OnModuleInit {
       return { ok: true, messageId: sendResult.runId }
     }
 
+    // R2 (feedback de indisponibilidade): a cadeia inteira falhou (ex.: 500 do
+    // console BFF em TODOS os modelos — incidente 6241 «Administrador Global»).
+    // Sinal explícito via realtime para o widget sair do estado pendurado;
+    // `motivo` é ADITIVO no payload de processing.changed e o evento novo só é
+    // reconhecido por consumidores atualizados (default do discriminatedUnion).
+    this.publicarAtendimentoIndisponivel(sessao.projetoId, input.usuarioId, input.sessaoId)
     return { ok: false, reason: "offline", retryable: false }
   }
+
+  /**
+   * R2: publica os DOIS sinais de indisponibilidade do atendimento:
+   * - `helpdesk.processing.changed` com `{ processing:false, responded:false }`
+   *   + campo ADITIVO `motivo` (payload antigo sem o campo continua válido);
+   * - evento novo `helpdesk.atendimento_indisponivel` (consumidor antigo cai no
+   *   default do discriminatedUnion e ignora; produtor antigo nunca o emite).
+   *
+   * Nunca lança: falha de publish não pode quebrar o fluxo principal.
+   */
+  private publicarAtendimentoIndisponivel(
+    projetoId: number,
+    usuarioId: number,
+    sessaoId: number,
+    motivo?: string,
+  ): void {
+    try {
+      this.realtime?.publicarHelpDesk({
+        projectId: projetoId,
+        userId: usuarioId,
+        sessionId: sessaoId,
+        type: "helpdesk.processing.changed",
+        payload: { processing: false, responded: false, ...(motivo ? { motivo } : {}) },
+      })
+      const eventPayload = { sessaoId, projetoId, timestamp: new Date().toISOString(), ...(motivo ? { motivo } : {}) }
+      this.realtime?.publicarHelpDesk({ projectId: projetoId, userId: usuarioId, sessionId: sessaoId, type: "helpdesk.atendimento_indisponivel", payload: eventPayload })
+    } catch (err) {
+      this.logger.warn(`Falha ao publicar indisponibilidade do atendimento (sessao=${sessaoId}): ${String(err)}`)
+    }
+  }
+
 
   // ===========================================================================
   // PERSISTÊNCIA ÚNICA DA RESPOSTA DO AGENTE (síncrono, reconciler, /status)
@@ -867,6 +904,10 @@ export class HelpDeskService implements OnModuleInit {
         this.logger.warn(
           `Reconciler helpdesk sessao=${sessao.id} atingiu o teto sem resposta (${tentativas} tentativas, console nao em processamento)`,
         )
+        // R2: cadeia de modelos esgotada sem resposta — sinal explícito para o
+        // widget sair do estado pendurado (caso do incidente: envio aceito com
+        // processing:true e todos os modelos retornaram 500 no console BFF).
+        this.publicarAtendimentoIndisponivel(sessao.projetoId, usuarioId, sessao.id, "falha na cadeia de modelos do agente (nenhum modelo respondeu)")
         return
       }
     }
