@@ -13,6 +13,12 @@ interface SocketSession { projetoId: number; usuarioId: number }
 // antes de responder INVALID_SUBSCRIPTION (timeout de segurança, ~2s).
 const AUTH_WAIT_TIMEOUT_MS = 2_000
 
+// C2 (heartbeat hb:*): nomes dedicados espelhando os constantes exportadas pelo
+// RealtimeClient (@biblioteca-global/api-client). Literais locais porque apps/api
+// não depende do pacote api-client; os schemas compartilhados já aceitam ambos.
+const HEARTBEAT_PING_EVENT = "hb:ping"
+const HEARTBEAT_PONG_TYPE = "hb:pong"
+
 export type MapSnapshotProvider = (projectId: number) => Promise<AgentMapSnapshot> | AgentMapSnapshot
 export type HelpDeskSnapshotProvider = (input: { sessionId: number; userId: number; projectId: number }) => Promise<HelpDeskRealtimeSnapshot | null> | HelpDeskRealtimeSnapshot | null
 /**
@@ -227,9 +233,22 @@ export class RealtimeGateway {
     }
   }
 
+  // Legado (task-p2-832): mantido inalterado para consumers existentes.
   @SubscribeMessage("ping")
   ping(@ConnectedSocket() client: WebSocket): void {
     client.send(JSON.stringify({ type: "pong" }))
+  }
+
+  /**
+   * C2 (heartbeat hb:*): resposta dedicada ao {event:"hb:ping"} enviado pelo
+   * RealtimeClient a cada ~30s. Nomes próprios evitam ambiguidade com o evento
+   * legado "ping" e permitem que o cliente conte pongs ausentes por conexão:
+   * sem hb:pong em dois intervalos consecutivos ele fecha o socket e força a
+   * reconexão (socket meio-morto atrás de proxy fica invisível de outro jeito).
+   */
+  @SubscribeMessage(HEARTBEAT_PING_EVENT)
+  heartbeatPing(@ConnectedSocket() client: WebSocket): void {
+    client.send(JSON.stringify({ type: HEARTBEAT_PONG_TYPE }))
   }
 
   private cookie(header: string | undefined, name: string): string | undefined {

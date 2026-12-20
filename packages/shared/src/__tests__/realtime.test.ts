@@ -64,7 +64,8 @@ describe("contrato realtime do Mapa de Agentes", () => {
 
   it("rejeita payload com eventId ausente ou vazio", () => {
     expect(realtimeIngressEventSchema.safeParse({ ...envelope, eventId: "" }).success).toBe(false)
-    const { eventId, ...withoutEventId } = envelope
+    const withoutEventId: Record<string, unknown> = { ...envelope }
+    delete withoutEventId.eventId
     expect(realtimeIngressEventSchema.safeParse(withoutEventId).success).toBe(false)
   })
 
@@ -137,6 +138,8 @@ describe("contrato realtime do Mapa de Agentes", () => {
       type: "subscribe", channel: "notifications", lastSequence: 7,
     }).success).toBe(true)
     expect(realtimeClientMessageSchema.safeParse({ type: "ping" }).success).toBe(true)
+    // C2 (heartbeat hb:*): client-message dedicado ao heartbeat.
+    expect(realtimeClientMessageSchema.safeParse({ type: "hb:ping" }).success).toBe(true)
   })
 
   it("canal notifications não aceita id de input (escopo é o usuarioId autenticado)", () => {
@@ -208,6 +211,9 @@ describe("contrato realtime do Mapa de Agentes", () => {
       occurredAt: "2026-09-30T10:01:00.000Z", unreadCount: 3,
     }).success).toBe(true)
     expect(realtimeServerMessageSchema.safeParse({ type: "pong" }).success).toBe(true)
+    // C2 (heartbeat hb:*): resposta dedicada do gateway; aditiva — o legado
+    // "pong" continua válido e tipos desconhecidos seguem rejeitados.
+    expect(realtimeServerMessageSchema.safeParse({ type: "hb:pong" }).success).toBe(true)
     expect(realtimeServerMessageSchema.safeParse({
       type: "error", code: "INVALID_SUBSCRIPTION", message: "Inscrição inválida",
     }).success).toBe(true)

@@ -411,6 +411,69 @@ export class HelpDeskBridgeService {
     return { ok: false, retryable: false }
   }
 
+  /**
+   * R1 (tarefa «HelpDesk: validacao/fallback do agente na sessao...» — classe
+   * «Administrador Global», incidente 2026-12-18): checagem barata e NUNCA
+   * bloqueante da existência de um identificador de agente no console BFF.
+   *
+   * Por que `GET /api/sessions/describe?key=<sessionKey>` e NÃO
+   * `GET /api/agents`: a tarefa mandava investigar por que `/api/agents` passou
+   * a responder HTTP 401 `Invalid or missing access token` com o mesmo
+   * OPENCLAW_CONSOLE_TOKEN que `/api/chat/send` e sessions aceitam desde
+   * ~20:22Z de 2026-12-18. Re-testado manualmente em serveria localhost:6280
+   * (mesmo token, curl + header Authorization) em 2026-12-18:
+   *   - GET /api/agents → HTTP 200 `{"agents":[...]}` (o relato de 401 não se
+   *     reproduziu; causa exata não documentada nem acessível daqui);
+   *   - describe(key=agent:biblioteca-global:__probe__) → HTTP 404 JSON
+   *     estruturado `{"error":{"code":"NOT_FOUND",...}}`;
+   *   - describe(key="agent:Administrador Global:__probe__") → idem 404 —
+   *     ou seja, um agente INVÁLIDO também responde NOT_FOUND quando a sessão
+   *     não existe, então NÃO há sinal negativo confiável via describe para
+   *     «agente inexistente».
+   * Conclusão: qualquer resposta negativa (4xx/5xx/rede/timeout) é tratada como
+   * "não sei ⇒ seguir" e apenas logada; o gate duro contra identificadores
+   * inválidos fica na regex mínima do chokepoint (`SLUG_AGENTE_REGEX`,
+   * helpdesk.service.ts), que decide sem depender desta consulta. Este método
+   * existe para registrar no log evidências de indisponibilidade do console /
+   * identificador suspeito sem jamais transformar envio em erro.
+   */
+  /**
+   * @param sessionKeyChave Opcional — quando o chamador já tem a chave REAL da
+   *   sessão (formato canônico `agent:<agente>:<projetoId>_<usuarioId>`), ela é
+   *   usada no probe; senão cai na chave sintética de namespace dedicado. Com a
+   *   chave real, um NOT_FOUND do console também prova que não há sessão ativa —
+   *   mas como isso NÃO distingue «agente inexistente» de «sessão ainda não criada»,
+   *   segue sempre como válido (nunca bloqueante). Únicos sinais negativos aceitos:
+   *   códigos explícitos de agente inexistente no corpo JSON.
+   */
+  async agenteExisteNoConsole(agenteId: string, sessionKeyChave?: string): Promise<boolean> {
+    try {
+      const query = new URLSearchParams({ key: sessionKeyChave ?? `agent:${agenteId}:__helpdesk_probe__` })
+      const res = await bffFetch(this.baseUrl, this.token, `/api/sessions/describe?${query.toString()}`)
+      if (!res.ok) {
+        // Nunca bloqueante: identificador segue válido para o fluxo, só registra.
+        this.logger.warn(`[helpdesk] probe de agente '${agenteId}' indisponível (status=${res.status}) — seguindo como válido.`)
+        return true
+      }
+      const data = await res.json() as Record<string, unknown>
+      const codigoErro =
+        typeof data.error === "object" && data.error !== null
+          ? String((data.error as Record<string, unknown>).code ?? "")
+          : ""
+      if (codigoErro === "AGENT_NOT_FOUND" || codigoErro === "UNKNOWN_AGENT") {
+        // Única evidência negativa confiável que o console poderia dar sobre o
+        // AGENTE (hoje NÃO observada — describe só conhece NOT_FOUND de SESSÃO).
+        return false
+      }
+      // Sessão existente, NOT_FOUND de sessão ou qualquer outro 2xx ⇒ sem sinal
+      // negativo sobre o agente → seguir como válido (nunca bloqueante).
+      return true
+    } catch (err) {
+      this.logger.warn(`[helpdesk] probe de agente '${agenteId}' falhou (${err}) — seguindo como válido.`)
+      return true
+    }
+  }
+
   async sessaoEmProcessamento(sessionKey: string): Promise<boolean> {
     try {
       const query = new URLSearchParams({ key: sessionKey })

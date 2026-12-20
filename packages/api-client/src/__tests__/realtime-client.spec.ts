@@ -1,6 +1,6 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it, vi } from "vitest"
-import { RealtimeClient } from "../realtime"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { HEARTBEAT_PING_EVENT, HEARTBEAT_PONG_TYPE, RealtimeClient } from "../realtime"
 import type { RealtimeClientOptions } from "../types"
 
 class FakeWebSocket {
@@ -998,5 +998,160 @@ describe("RealtimeClient", () => {
     expect(ws.sent).toHaveLength(1) // nada reenviado
 
     vi.useRealTimers()
+  })
+
+  // --------------------------------------------------------------------------
+  // C2 — heartbeat hb:ping/hb:pong com reconexão forçada de socket meio-morto
+  // --------------------------------------------------------------------------
+
+  describe("C2 — heartbeat hb:*", () => {
+    beforeEach(() => {
+      fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-hb" }) })
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    function hbEnvelopesDoSocket(ws: FakeWebSocket): unknown[] {
+      return ws.sent.map((item) => JSON.parse(item)).filter(
+        (mensagem) => typeof mensagem === "object" && mensagem !== null && (mensagem as { event?: string }).event === HEARTBEAT_PING_EVENT,
+      )
+    }
+
+    it("emite hb:ping no intervalo padrão (30s) enquanto conectado e nunca emite 'ping' cru", async () => {
+      vi.useFakeTimers()
+      const client = new RealtimeClient(options)
+      void client.connect()
+      await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+      sockets[0]!.simulateOpen()
+
+      // Antes do primeiro tick: apenas o subscribe inicial.
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(29_999)
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(0)
+
+      await vi.advanceTimersByTimeAsync(1)
+      const pings = hbEnvelopesDoSocket(sockets[0]!)
+      expect(pings).toHaveLength(1)
+      expect(pings[0]).toEqual({ event: HEARTBEAT_PING_EVENT, data: { type: HEARTBEAT_PING_EVENT } })
+
+      // Nenhum emit/send de "ping" cru acontece no heartbeat — apenas hb:ping.
+      for (const ws of sockets) {
+        for (const item of ws.sent) {
+          const mensagem = JSON.parse(item) as { event?: string }
+          if (mensagem.event !== undefined) expect(mensagem.event).not.toBe("ping")
+        }
+      }
+
+      client.close()
+    })
+
+    it("hb:pong recebido não chega ao onMessage nem quebra dedup/replay", async () => {
+      vi.useFakeTimers()
+      const client = new RealtimeClient(options)
+      void client.connect()
+      await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+      sockets[0]!.simulateOpen()
+
+      sockets[0]!.simulateMessage({ type: HEARTBEAT_PONG_TYPE })
+      expect(options.onMessage).not.toHaveBeenCalled()
+
+      // O parse estrito e o fluxo de eventos seguem funcionando normalmente.
+      sockets[0]!.simulateMessage({
+        type: "event",
+        event: {
+          eventId: "hb-1", occurredAt: "2026-12-19T10:00:00Z", source: "motor",
+          projectId: 1, taskId: 123, type: "task.updated", sequence: 4, payload: {},
+        },
+      })
+      expect(options.onMessage).toHaveBeenCalledTimes(1)
+
+      client.close()
+    })
+
+    it("após 2 intervalos consecutivos sem hb:pong fecha o socket e reconecta", async () => {
+      vi.useFakeTimers()
+      fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ ticket: "ticket-hb-q1" }) })
+      const client = new RealtimeClient(options)
+      void client.connect()
+      await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+      sockets[0]!.simulateOpen()
+
+      // Primeiro ping sai; nenhum pong chega → contador em 1 (ainda não força).
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(1)
+      expect(sockets[0]!.closed).toBe(false)
+
+      // Segundo ping sai sem pong entre os dois pings → 2 ausências → forçar.
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(2)
+      expect(sockets[0]!.closed).toBe(true) // close() do heartbeat executado
+
+      // Reconexão com backoff padrão de queda (1s): novo socket + novo ticket.
+      fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-hb-q2" }) })
+      await vi.advanceTimersByTimeAsync(1_000)
+      await vi.waitFor(() => expect(sockets[1]).toBeDefined())
+      const ws2 = sockets[1]!
+      expect(ws2.url).toContain("ticket=ticket-hb-q2")
+
+      client.close()
+    })
+
+    it("pong recebido em um dos intervalos zera o contador de ausência", async () => {
+      vi.useFakeTimers()
+      const client = new RealtimeClient(options)
+      void client.connect()
+      await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+      sockets[0]!.simulateOpen()
+
+      // Ping 1 sem pong → ausente=1. Pong chega antes do ping 2 → contador zera.
+      await vi.advanceTimersByTimeAsync(30_000)
+      sockets[0]!.simulateMessage({ type: HEARTBEAT_PONG_TYPE })
+      await vi.advanceTimersByTimeAsync(30_000) // ping 2 — ausente volta a 1, não força
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(2)
+      expect(sockets[0]!.closed).toBe(false)
+
+      // Agora dois pings consecutivos sem pong forçam a reconexão.
+      await vi.advanceTimersByTimeAsync(90_000) // pings sem pong: após o segundo intervalo consecutivo, fecha e reconecta
+      expect(sockets[0]!.closed).toBe(true)
+
+      fetchMock.mockResolvedValue({ ok: true, json: async () => ({ ticket: "ticket-hb-q3" }) })
+      client.close() // encerra; a reconexão em si já é coberta no teste anterior
+    })
+
+    it("close() para o heartbeat (nenhum hb:ping após fechar)", async () => {
+      vi.useFakeTimers()
+      const client = new RealtimeClient(options)
+      void client.connect()
+      await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+      sockets[0]!.simulateOpen()
+
+      client.close()
+      await vi.advanceTimersByTimeAsync(65_000)
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(0)
+    })
+
+    it("heartbeatIntervalMs personalizado controla o intervalo", async () => {
+      vi.useFakeTimers()
+      options.heartbeatIntervalMs = 25_000
+      const client = new RealtimeClient(options)
+      void client.connect()
+      await vi.waitFor(() => expect(sockets[0]).toBeDefined())
+      sockets[0]!.simulateOpen()
+
+      await vi.advanceTimersByTimeAsync(24_999)
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(hbEnvelopesDoSocket(sockets[0]!)).toHaveLength(1)
+
+      client.close()
+    })
+
+    it("rejeita heartbeatIntervalMs não positivo no construtor", () => {
+      options.heartbeatIntervalMs = 0
+      expect(() => new RealtimeClient(options)).toThrow(/heartbeatIntervalMs/)
+    })
   })
 })
