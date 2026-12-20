@@ -26,7 +26,7 @@ export type {
   SessionRecovery,
   TokenStore,
 } from "./types"
-export { RealtimeClient } from "./realtime"
+export { RealtimeClient, HEARTBEAT_PING_EVENT, HEARTBEAT_PONG_TYPE } from "./realtime"
 export type { RealtimeServerMessage } from "./realtime"
 export type { RealtimeClientOptions } from "./types"
 export { createAgentChatClient } from "./agent-chat-client"

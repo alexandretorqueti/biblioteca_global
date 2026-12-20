@@ -276,7 +276,13 @@ export const realtimeClientMessageSchema = z.discriminatedUnion("type", [
     (data) => data.channel === "task" ? data.taskId !== undefined : data.channel === "helpdesk" ? data.sessaoId !== undefined : true,
     { message: "taskId ou sessaoId é obrigatório para o canal" }
   ),
+  // Legado: mantido inalterado para consumers existentes.
   z.object({ type: z.literal("ping") }),
+  // C2 (heartbeat hb:*): nomes próprios — no socket.io-client o literal
+  // "ping" colide com o packet-type interno do engine.io; aqui o transporte é
+  // WebSocket nativo, mas os nomes dedicados evitam ambiguidade e permitem ao
+  // cliente distinguir a resposta de saúde da resposta legada.
+  z.object({ type: z.literal("hb:ping") }),
 ])
 export type RealtimeClientMessage = z.infer<typeof realtimeClientMessageSchema>
 
@@ -297,7 +303,11 @@ export const realtimeServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("notifications_subscribed"), currentSequence: z.number().int().nonnegative() }),
   z.object({ type: z.literal("notifications_replay_unavailable"), currentSequence: z.number().int().nonnegative() }),
   ...notificationRealtimeEventSchema.options,
+  // Legado (resposta ao client-message "ping"): mantido inalterado.
   z.object({ type: z.literal("pong") }),
+  // C2 (heartbeat hb:*): resposta dedicada do gateway ao "hb:ping". Aditivo:
+  // consumidores que não conheçam este tipo apenas ignoram a mensagem.
+  z.object({ type: z.literal("hb:pong") }),
   z.object({ type: z.literal("error"), code: z.string(), message: z.string() }),
 ])
 export type RealtimeServerMessage = z.infer<typeof realtimeServerMessageSchema>

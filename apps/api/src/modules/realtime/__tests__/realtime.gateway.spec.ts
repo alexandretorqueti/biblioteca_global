@@ -391,13 +391,34 @@ describe("RealtimeGateway — formato de inscrição WsAdapter", () => {
     })
   })
 
-  describe("ping", () => {
+  describe("ping (legado)", () => {
     it("responde pong ao ping", () => {
       gateway.ping(client as unknown as WebSocket)
 
       expect(client.sent).toHaveLength(1)
       const response = JSON.parse(client.sent[0]!)
       expect(response.type).toBe("pong")
+    })
+  })
+
+  describe("heartbeat hb:* (C2 — socket meio-morto atrás de proxy)", () => {
+    it("hb:ping responde hb:pong dedicado e não emite 'pong' legado nem erro", () => {
+      // Formato WsAdapter que o RealtimeClient envia no heartbeat.
+      gateway.heartbeatPing(client as unknown as WebSocket)
+
+      expect(client.sent).toHaveLength(1)
+      const response = JSON.parse(client.sent[0]!) as Record<string, unknown>
+      expect(response).toEqual({ type: "hb:pong" })
+      expect(response.type).not.toBe("pong")
+      expect(response.type).not.toBe("error")
+    })
+
+    it("handler hb:* permanece independente do handler legado 'ping'", () => {
+      gateway.heartbeatPing(client as unknown as WebSocket)
+      gateway.ping(client as unknown as WebSocket)
+
+      const tipos = client.sent.map((item) => (JSON.parse(item) as { type?: string }).type)
+      expect(tipos).toEqual(["hb:pong", "pong"])
     })
   })
 
