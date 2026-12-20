@@ -4,11 +4,25 @@
 // resposta nunca era ingerida. No boot (onModuleInit), sessões `active` com
 // pergunta `user` pendente dentro da janela de reidratação re-agendam o
 // reconciler; sessões respondidas ou antigas não são ressuscitadas.
-import { describe, expect, it, vi } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { HelpDeskService, REIDRATACAO_JANELA_MS } from "../helpdesk.service"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
 import { helpdeskMensagens, helpdeskSessoes } from "../../../../../../database/schema"
+
+// Hermeticidade do gate: HELPDESK_OPENCLAW_AGENT_ID pode vir herdada do
+// ambiente de deploy (.env/compose) no processo do runner; a reidratação
+// testada aqui assume a env ausente (sessionKey preserva o agente persistido).
+// Snapshot + delete antes dos testes e restore depois.
+const ENV_HELPDESK = "HELPDESK_OPENCLAW_AGENT_ID"
+const ENV_HERDADA = process.env[ENV_HELPDESK]
+beforeAll(() => {
+  delete process.env[ENV_HELPDESK]
+})
+afterAll(() => {
+  if (ENV_HERDADA === undefined) delete process.env[ENV_HELPDESK]
+  else process.env[ENV_HELPDESK] = ENV_HERDADA
+})
 
 interface SessaoFixture {
   id: number

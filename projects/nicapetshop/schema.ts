@@ -78,7 +78,7 @@ export const pet = mysqlTable("pet", {
   id: bigint("id", { mode: "number", unsigned: true })
     .primaryKey()
     .autoincrement(),
-  /** Nome do pet (validator nomeCompleto). */
+  /** Nome do pet (qualquer nome válido; sem validador nomeCompleto — spec §pet não exige dois nomes). */
   nome: varchar("nome", { length: 120 }).notNull(),
   /** Espécie — enum exato da especificacaoCrud ('cachorro' | 'gato'). */
   tipo: mysqlEnum("tipo", ["cachorro", "gato"]).notNull(),
@@ -150,11 +150,12 @@ export const annotations: FormAnnotationsPorTabela = {
   },
   pet: {
     id: { label: "Código" },
+    // Sem validator nomeCompleto: pets têm nome simples ("Rex") — a exigência
+    // de dois nomes vale só para clientes (ESPEC-CRUD §pet lista apenas idade).
     nome: {
       label: "Nome",
       required: true,
       placeholder: "Nome do pet",
-      validator: "nomeCompleto",
       fullWidth: true,
     },
     tipo: { label: "Tipo" },

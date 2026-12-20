@@ -15,7 +15,7 @@
 //     catálogo no caminho numérico, default 'biblioteca-global' sem projeto/agente);
 //  5. env vazia/só-espaços equivale a ausente;
 //  6. process.env restaurado em afterEach (vi.unstubAllEnvs) — sem vazamento.
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { HelpDeskService } from "../helpdesk.service"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
 import type { RealtimeService } from "../../realtime/realtime.service"
@@ -24,6 +24,20 @@ import { agentes, projetosCaptados } from "../../../../../../projects/gerenteage
 
 const ENV = "HELPDESK_OPENCLAW_AGENT_ID"
 const RESTRITO = "helpdesk-atendente"
+
+// Hermeticidade do gate: o processo do runner pode herdar
+// HELPDESK_OPENCLAW_AGENT_ID do ambiente de deploy (.env/compose). Os casos
+// "sem env" abaixo assumem a variável AUSENTE, e vi.unstubAllEnvs() só desfaz
+// stubs — não a env herdada. Limpamos o valor original antes dos testes e o
+// restauramos depois, sem depender de como o gate invoca o vitest.
+const ENV_HERDADA = process.env[ENV]
+beforeAll(() => {
+  delete process.env[ENV]
+})
+afterAll(() => {
+  if (ENV_HERDADA === undefined) delete process.env[ENV]
+  else process.env[ENV] = ENV_HERDADA
+})
 
 type Row = Record<string, unknown>
 

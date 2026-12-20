@@ -159,11 +159,10 @@ describe("nicapetshop config definitiva (plano #12)", () => {
       ["clienteId", "idade", "nome", "raca", "tipo"].sort(),
     )
 
-    // nome: required + validator nomeCompleto.
-    expect(porNome.get("nome")).toMatchObject({
-      required: true,
-      validator: "nomeCompleto",
-    })
+    // nome: required; SEM validator (pets aceitam um único nome — o
+    // nomeCompleto é exclusivo dos clientes).
+    expect(porNome.get("nome")).toMatchObject({ required: true })
+    expect(porNome.get("nome")?.validator).toBeUndefined()
     // tipo: select com opções do enum ('cachorro' | 'gato').
     expect(porNome.get("tipo")).toMatchObject({
       type: "select",
