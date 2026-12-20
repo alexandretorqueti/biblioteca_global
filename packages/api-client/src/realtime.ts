@@ -21,6 +21,18 @@ const SUBSCRIBE_RACE_ERROR_MESSAGE = "Inscrição inválida"
 // preservando o dedup da janela recente.
 const RECEIVED_EVENT_IDS_MAX = 5000
 
+// C2 (heartbeat hb:*): o RealtimeClient nunca pingava e só reconectava em
+// onclose(1s)/falha de ticket(5s); com proxy intermediário um socket meio-morto
+// fica invisível (aberto, porém sem tráfego). O heartbeat usa nomes próprios:
+// client envia {event:"hb:ping"} a cada HEARTBEAT_INTERVAL_MS após abrir e o
+// gateway responde {type:"hb:pong"}. Nomes dedicados evitam qualquer colisão
+// com o evento legado "ping" (no socket.io-client esse literal colide com o
+// packet-type interno do engine.io; aqui o transporte é WebSocket nativo, mas a
+// separação mantém o legado intacto para quem já o consome).
+export const HEARTBEAT_PING_EVENT = "hb:ping"
+export const HEARTBEAT_PONG_TYPE = "hb:pong"
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
+
 export class RealtimeClient {
   private socket: WebSocket | null = null
   private stopped = false
@@ -34,11 +46,19 @@ export class RealtimeClient {
   private subscribeRetryTimer: ReturnType<typeof setTimeout> | null = null
   private subscribeRetryAttempts = 0
   private pendingSubscribeEnvelope: string | null = null
+  // Estado do heartbeat hb:* (por conexão; reseta a cada onopen/onclose/close()).
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private pongRecebidoEmConexaoAtual = false
+  // Intervalos consecutivos sem hb:pong nesta conexão (>=2 força reconexão).
+  private pongsAusentesSeguidos = 0
 
   constructor(private readonly options: RealtimeClientOptions) {
     this.factory = options.webSocketFactory ?? ((url) => new WebSocket(url))
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.lastSequence = options.lastSequence
+    if ((options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS) <= 0) {
+      throw new Error("heartbeatIntervalMs deve ser > 0 (use valores dentro da janela de 25–30s ou omita para o padrão)")
+    }
   }
 
   async connect(): Promise<void> {
@@ -111,11 +131,47 @@ export class RealtimeClient {
         socket.send(envelope)
       }, SUBSCRIBE_RETRY_DELAY_MS)
     }
+    const pararHeartbeat = (): void => {
+      if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
     socket.onopen = () => {
       this.options.onStatusChange?.("open")
       // Cada conexão nova recomeça o orçamento de retries do subscribe.
       cancelarSubscribeRetry()
       this.subscribeRetryAttempts = 0
+      // C2: heartbeat hb:* — emite a cada intervalo e conta pongs ausentes por
+      // conexão; sem pong em dois intervalos consecutivos força reconexão.
+      pararHeartbeat()
+      this.pongRecebidoEmConexaoAtual = false
+      this.pongsAusentesSeguidos = 0
+      const heartbeatIntervalMs = this.options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS
+      const enviarPing = (): void => {
+        if (this.socket !== socket || this.stopped) return
+        try {
+          socket.send(JSON.stringify({ event: HEARTBEAT_PING_EVENT, data: { type: HEARTBEAT_PING_EVENT } }))
+        } catch {
+          // Socket já morto: onclose assume a reconexão.
+          return
+        }
+        if (!this.pongRecebidoEmConexaoAtual) {
+          this.pongsAusentesSeguidos += 1
+          if (this.pongsAusentesSeguidos >= 2 && !this.stopped) {
+            // Dois intervalos consecutivos sem hb:pong — o caminho de rede está
+            // suspeito (proxy segurando frames). Fecha o socket e agenda a
+            // reconexão diretamente: alguns ambientes não devolvem onclose após
+            // um close local em socket meio-morto, então não dependemos só dele.
+            this.forcarReconexaoPorHeartbeat(socket)
+          }
+        } else {
+          this.pongsAusentesSeguidos = 0
+        }
+        // Fim da janela de observação deste intervalo: o flag vale apenas para
+        // os próximos pings. Sem isso, um único pong travaria o contador como
+        // "presente" para sempre e a detecção de conexão morta pararia.
+        this.pongRecebidoEmConexaoAtual = false
+      }
+      this.heartbeatTimer = setInterval(enviarPing, heartbeatIntervalMs)
       const channel = this.options.channel ?? "task"
       const subscribe = channel === "project-feed" || channel === "map" || channel === "notifications"
         ? { type: "subscribe" as const, channel, lastSequence: this.lastSequence }
@@ -133,6 +189,18 @@ export class RealtimeClient {
     socket.onmessage = (event) => {
       try {
         const parsed: unknown = JSON.parse(String(event.data))
+        // C2: resposta do heartbeat tratada ANTES do parse estrito — não passa
+        // pelo realtimeServerMessageSchema nem por dedup/replay/sequence. O
+        // flag é o contador real de ausência; qualquer pong recebido zera a
+        // sequência de intervalos sem resposta.
+        if (
+          typeof parsed === "object" && parsed !== null &&
+          (parsed as { type?: unknown }).type === HEARTBEAT_PONG_TYPE
+        ) {
+          this.pongRecebidoEmConexaoAtual = true
+          this.pongsAusentesSeguidos = 0
+          return
+        }
         const result = realtimeServerMessageSchema.safeParse(parsed)
         if (result.success) {
           if (result.data.type === "event") {
@@ -187,9 +255,26 @@ export class RealtimeClient {
     socket.onerror = (event) => this.options.onError?.(event)
     socket.onclose = () => {
       if (this.socket !== socket) return
+      pararHeartbeat()
+      this.pongRecebidoEmConexaoAtual = false
       this.options.onStatusChange?.("closed")
       if (!this.stopped) this.reconnectTimer = setTimeout(() => this.connect(), 1000)
     }
+  }
+
+  /**
+   * C2: fecha o socket atual para que onclose dispare a reconexão padrão.
+   * Guardas de geração evitam fechar um socket já substituído por outra conexão.
+   */
+  private forcarReconexaoPorHeartbeat(socket: WebSocket): void {
+    if (this.socket !== socket || this.stopped) return
+    try {
+      socket.close()
+    } catch { /* fechamento já em andamento — agendamos mesmo assim */ }
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer)
+    // Reconexão com o mesmo backoff padrão de queda (1s). Guardas dentro do
+    // callback evitam ação duplicada se o onclose também disparar.
+    this.reconnectTimer = setTimeout(() => { void this.connect() }, 1_000)
   }
 
   close(): void {
@@ -197,6 +282,9 @@ export class RealtimeClient {
     this.stopped = true
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
+    if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer)
+    this.heartbeatTimer = null
+    this.pongRecebidoEmConexaoAtual = false
     if (this.subscribeRetryTimer !== null) clearTimeout(this.subscribeRetryTimer)
     this.subscribeRetryTimer = null
     this.pendingSubscribeEnvelope = null

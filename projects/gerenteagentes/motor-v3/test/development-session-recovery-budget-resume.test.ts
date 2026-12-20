@@ -145,3 +145,52 @@ describe('DevelopmentSessionRecoveryReconciler — retomada por parede de orçam
     expect(events.record).toHaveBeenCalledWith('task-p16-1269', 'development_completion_protocol_requested', 'motor', expect.any(Object))
   })
 })
+
+// Regressão do incidente zumbi DEV (2026-12-19): run morre no precheck de
+// contexto do Gateway sem mensagem terminal; describe fica "running" com
+// activity presente. Antes da correção isso virava resetNoProgress eterno.
+describe('DevelopmentSessionRecoveryReconciler — parede não-terminal detectável antes do caminho cego (zumbi 2026-12-19)', () => {
+  it('retoma na mesma sessão quando o Console expõe lastRunError de estouro de contexto mesmo sem isFailed/isComplete', async () => {
+    const { reconciler, pool, adapter, events, repository } = setup({
+      isComplete: false,
+      activity: {}, // describe continua "rodando": exatamente a zona morta que gerava loop cego
+      lastRunError: '[context-overflow-midturn-precheck] route=compact_only source=promptError messages=518 compactionAttempts=0',
+    })
+
+    await reconciler.reconcile()
+
+    expect(adapter.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: 'runtime-7',
+      message: expect.stringContaining('parede de contexto'),
+    }))
+    expect(sqlCalls(pool).some(sql => sql.includes('budget_resume_count=budget_resume_count+1'))).toBe(true)
+    // Não cai no contador cego nem requeueia por violação de protocolo.
+    expect(sqlCalls(pool).some(sql => sql.includes('no_progress_touch_count=no_progress_touch_count+1'))).toBe(false)
+    expect(repository.requeueInterruptedExecution).not.toHaveBeenCalled()
+    expect(events.record).toHaveBeenCalledWith('task-p16-1269', 'development_budget_resume', 'motor', expect.objectContaining({ signature: 'context_compaction' }))
+  })
+
+  it('retoma quando o run não expõe evidência agora mas a assinatura está persistida na sessão (last_failure_signature)', async () => {
+    const { reconciler, pool, adapter, events } = setup(
+      { isComplete: false, activity: {} },
+      {},
+      { ...baseRow, last_failure_signature: 'context_compaction' },
+    )
+
+    await reconciler.reconcile()
+
+    expect(adapter.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'runtime-7' }))
+    expect(sqlCalls(pool).some(sql => sql.includes('budget_resume_count=budget_resume_count+1'))).toBe(true)
+    expect(events.record).toHaveBeenCalledWith('task-p16-1269', 'development_budget_resume', 'motor', expect.objectContaining({ signature: 'context_compaction' }))
+  })
+
+  it('sem evidência de parede mantém o fluxo histórico de progresso/contador cego', async () => {
+    const { reconciler, pool, adapter } = setup({ isComplete: false, activity: {} })
+
+    await reconciler.reconcile()
+
+    // activity presente sem evidência → caminho antigo (resetNoProgress), nunca budget-resume.
+    expect(sqlCalls(pool).some(sql => sql.includes('budget_resume_count=budget_resume_count+1'))).toBe(false)
+    expect(adapter.sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('parede') }))
+  })
+})

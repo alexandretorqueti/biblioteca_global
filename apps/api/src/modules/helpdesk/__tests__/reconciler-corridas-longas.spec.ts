@@ -6,7 +6,7 @@
 // console reportar execução em andamento (bridge.sessaoEmProcessamento), até
 // a resposta ser persistida, o console reportar não-running, ou o teto
 // ABSOLUTO de wall-clock (default 30min) — sem quebrar cursor/reingestao/dedup.
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { HelpDeskService, REIDRATACAO_JANELA_MS } from "../helpdesk.service"
 import { correlacionarRespostaNoHistorico, HELPDESK_AGENT_INSTRUCTIONS } from "../helpdesk.bridge"
 import type { ProjectDbFactory } from "../../crud/project-db.factory"
@@ -14,6 +14,20 @@ import type { RealtimeService } from "../../realtime/realtime.service"
 import { helpdeskMensagens, helpdeskSessoes } from "../../../../../../database/schema"
 
 const SESSION_KEY = "agent:agente:2_1"
+
+// Hermeticidade do gate: HELPDESK_OPENCLAW_AGENT_ID pode vir herdada do
+// ambiente de deploy (.env/compose) no processo do runner; os fluxos testados
+// aqui assumem a env ausente (agente da sessão preservado). Snapshot + delete
+// antes dos testes e restore depois (vi.unstubAllEnvs não cobre env herdada).
+const ENV_HELPDESK = "HELPDESK_OPENCLAW_AGENT_ID"
+const ENV_HERDADA = process.env[ENV_HELPDESK]
+beforeAll(() => {
+  delete process.env[ENV_HELPDESK]
+})
+afterAll(() => {
+  if (ENV_HERDADA === undefined) delete process.env[ENV_HELPDESK]
+  else process.env[ENV_HELPDESK] = ENV_HERDADA
+})
 
 /** Drena microtasks para o loop async do reconciler progredir sob fake timers. */
 async function drenar(): Promise<void> {

@@ -1,5 +1,12 @@
 # BEGIN BIBLIOTECA-GLOBAL-BLUE-GREEN
 # Este bloco é gerenciado pelo deploy-blue-green.sh.
+#
+# Timeouts dos proxies (R5/C3): os dois servers fazem proxy_pass para a API e
+# propagam Upgrade/Connection, então sockets WebSocket ociosos cairiam no
+# default de 60s sem tráfego. Com heartbeat hb:ping/hb:pong (R4,
+# intervalo-alvo 25–30s, limite superior 30s) o valor precisa ser > 2× o
+# intervalo máximo (2 × 30s = 60s); adopta-se 180s = margem ≥ 6× com folga
+# sobre o teto atual e qualquer atraso intermediário eventual.
 
 server {
     listen 80;
@@ -14,6 +21,9 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        # Ver comentário do topo deste bloco (R5/C3).
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
     }
 }
 
@@ -33,6 +43,9 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
+        # Ver comentário do topo deste bloco (R5/C3).
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
     }
 }
 

@@ -79,4 +79,12 @@ export interface RealtimeClientOptions {
   webSocketFactory?: (url: string) => WebSocket
   /** Override de fetch para testes. */
   fetchImpl?: typeof fetch
+  /**
+   * C2 (heartbeat hb:*): intervalo entre os "hb:ping" enviados após a conexão
+   * abrir. Padrão interno: 30s (dentro da janela exigida pela spec, 25–30s).
+   * O socket é considerado meio-morto quando dois intervalos consecutivos sem
+   * resposta "hb:pong" se acumulam; nesse caso o cliente fecha o socket e
+   * força a reconexão. Use 0 para desativar o heartbeat.
+   */
+  heartbeatIntervalMs?: number
 }

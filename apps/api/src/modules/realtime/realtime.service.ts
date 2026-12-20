@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common"
 import { randomUUID } from "node:crypto"
 import type { WebSocket } from "ws"
-import { realtimeIngressEventSchema, type AgentMapSnapshot, type NotificationRealtimeEvent, type RealtimeServerMessage, type TaskEventEnvelope, type RealtimeIngressEvent, type HelpDeskRealtimeSnapshot, type HelpDeskRealtimeMessage } from "@biblioteca-global/shared"
+import { realtimeIngressEventSchema, type AgentMapSnapshot, type NotificationRealtimeEvent, type RealtimeServerMessage, type TaskEventEnvelope, type RealtimeIngressEvent, type HelpDeskRealtimeSnapshot } from "@biblioteca-global/shared"
 
 const LIMITE_EVENTOS_POR_TAREFA = 500
 const LIMITE_EVENTOS_HELPDESK = 500
@@ -40,7 +40,10 @@ export class RealtimeService {
   private readonly envelopesPorId = new Map<string, TaskEventEnvelope>()
   private helpDeskSnapshotProvider: ((input: { sessionId: number; userId: number; projectId: number }) => Promise<HelpDeskRealtimeSnapshot | null> | HelpDeskRealtimeSnapshot | null) | null = null
   private readonly helpdeskSequencias = new Map<string, number>()
-  private readonly helpdeskEventos = new Map<string, Array<{ eventId: string; sequence: number; occurredAt: string; type: "helpdesk.message.created" | "helpdesk.processing.changed" | "helpdesk.tarefa_draft_falhou" | "helpdesk.conformidade_contrato"; payload: Record<string, unknown> }>>()
+  // R2 (tarefa helpdesk-classe-agente-invalido-1): `helpdesk.atendimento_indisponivel`
+  // é ADITIVO ao buffer de replay do canal helpdesk — emissores antigos
+  // seguem sem o tipo e consumidores antigos o ignoram com segurança.
+  private readonly helpdeskEventos = new Map<string, Array<{ eventId: string; sequence: number; occurredAt: string; type: "helpdesk.message.created" | "helpdesk.processing.changed" | "helpdesk.tarefa_draft_falhou" | "helpdesk.conformidade_contrato" | "helpdesk.atendimento_indisponivel"; payload: Record<string, unknown> }>>()
   private readonly helpdeskInscritos = new Map<string, Map<WebSocket, number>>()
   private readonly notificacaoSequencias = new Map<string, number>()
   private readonly notificacaoEventos = new Map<string, NotificationRealtimeEvent[]>()
@@ -158,7 +161,7 @@ export class RealtimeService {
     return { currentSequence: atual, replayAvailable: true }
   }
 
-  publicarHelpDesk(input: { projectId: number; userId: number; sessionId: number; type: "helpdesk.message.created" | "helpdesk.processing.changed" | "helpdesk.tarefa_draft_falhou" | "helpdesk.conformidade_contrato"; payload: Record<string, unknown> }): void {
+  publicarHelpDesk(input: { projectId: number; userId: number; sessionId: number; type: "helpdesk.message.created" | "helpdesk.processing.changed" | "helpdesk.tarefa_draft_falhou" | "helpdesk.conformidade_contrato" | "helpdesk.atendimento_indisponivel"; payload: Record<string, unknown> }): void {
     const key = this.helpDeskKey(input.projectId, input.userId, input.sessionId)
     const event = { eventId: randomUUID(), sequence: (this.helpdeskSequencias.get(key) ?? 0) + 1, occurredAt: new Date().toISOString(), type: input.type, payload: input.payload }
     this.helpdeskSequencias.set(key, event.sequence)

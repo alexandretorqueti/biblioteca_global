@@ -35,6 +35,9 @@ export const realtimeEventTypeSchema = z.enum([
   "started", "progress", "log", "heartbeat", "completed", "failed", "model_unavailable",
   "developer_branch_integrated", "deployed", "clarifying", "system_alert", "system_recovered",
   "helpdesk.message.created", "helpdesk.processing.changed", "helpdesk.tarefa_draft_falhou", "helpdesk.conformidade_contrato",
+  // ADITIVO (R2): indisponibilidade do atendimento no HelpDesk — ver
+  // helpDeskAtendimentoIndisponivelEventSchema abaixo.
+  "helpdesk.atendimento_indisponivel",
 ])
 export type RealtimeEventType = z.infer<typeof realtimeEventTypeSchema>
 
@@ -176,6 +179,26 @@ export const helpDeskConformidadeContratoEventSchema = z.object({
 })
 export type HelpDeskConformidadeContratoEvent = z.infer<typeof helpDeskConformidadeContratoEventSchema>
 
+/**
+ * Evento ADITIVO (subtarefa R2 — tarefa «HelpDesk: validacao/fallback do
+ * agente na sessao...», incidente 6241): publicado quando o envio é aceito
+ * (`processing:true`) mas a cadeia inteira de modelos falha no console BFF
+ * (ex.: todos os calls retornam 500) ou o reconciler encerra sem resposta.
+ * Sem ele, a mensagem ficava pendurada em «aguardando a resposta» para sempre.
+ * Opcional por design: `motivo` não existia antes e payloads ANTIGOS continuam
+ * válidos; campos obrigatórios novos quebrariam round-trip sob schemas estritos.
+ */
+export const helpDeskAtendimentoIndisponivelEventSchema = z.object({
+  type: z.literal("helpdesk.atendimento_indisponivel"),
+  payload: z.object({
+    sessaoId: z.number().int().positive(),
+    projetoId: z.number().int().positive(),
+    motivo: z.string().min(1).optional(),
+    timestamp: z.string().datetime({ offset: true }),
+  }),
+})
+export type HelpDeskAtendimentoIndisponivelEvent = z.infer<typeof helpDeskAtendimentoIndisponivelEventSchema>
+
 export const helpDeskRealtimeEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("helpdesk.message.created"),
@@ -183,10 +206,15 @@ export const helpDeskRealtimeEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("helpdesk.processing.changed"),
-    payload: z.object({ processing: z.boolean(), responded: z.boolean() }),
+    // Extensão ADITIVA (R2): `motivo` é opcional — payloads antigos sem o campo
+    // continuam válidos; emissores novos podem explicar a indisponibilidade.
+    payload: z.object({ processing: z.boolean(), responded: z.boolean(), motivo: z.string().min(1).optional() }),
   }),
   helpDeskTarefaDraftFalhouEventSchema,
   helpDeskConformidadeContratoEventSchema,
+  // ADITIVO (R2): consumidor antigo que receba este tipo cai no default do
+  // discriminatedUnion e ignora com segurança; produtor antigo nunca o emite.
+  helpDeskAtendimentoIndisponivelEventSchema,
 ])
 
 export const taskExecutionEventSchema = taskExecutionPayloadSchema
@@ -248,7 +276,13 @@ export const realtimeClientMessageSchema = z.discriminatedUnion("type", [
     (data) => data.channel === "task" ? data.taskId !== undefined : data.channel === "helpdesk" ? data.sessaoId !== undefined : true,
     { message: "taskId ou sessaoId é obrigatório para o canal" }
   ),
+  // Legado: mantido inalterado para consumers existentes.
   z.object({ type: z.literal("ping") }),
+  // C2 (heartbeat hb:*): nomes próprios — no socket.io-client o literal
+  // "ping" colide com o packet-type interno do engine.io; aqui o transporte é
+  // WebSocket nativo, mas os nomes dedicados evitam ambiguidade e permitem ao
+  // cliente distinguir a resposta de saúde da resposta legada.
+  z.object({ type: z.literal("hb:ping") }),
 ])
 export type RealtimeClientMessage = z.infer<typeof realtimeClientMessageSchema>
 
@@ -269,7 +303,11 @@ export const realtimeServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("notifications_subscribed"), currentSequence: z.number().int().nonnegative() }),
   z.object({ type: z.literal("notifications_replay_unavailable"), currentSequence: z.number().int().nonnegative() }),
   ...notificationRealtimeEventSchema.options,
+  // Legado (resposta ao client-message "ping"): mantido inalterado.
   z.object({ type: z.literal("pong") }),
+  // C2 (heartbeat hb:*): resposta dedicada do gateway ao "hb:ping". Aditivo:
+  // consumidores que não conheçam este tipo apenas ignoram a mensagem.
+  z.object({ type: z.literal("hb:pong") }),
   z.object({ type: z.literal("error"), code: z.string(), message: z.string() }),
 ])
 export type RealtimeServerMessage = z.infer<typeof realtimeServerMessageSchema>
