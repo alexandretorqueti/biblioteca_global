@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto'
 import type { AnalystConsole, AnalystSession } from './ConsoleAnalystRunner.js'
+import { COMPACTION_PATTERN } from '../shared/failureSignature.js'
 
 const DEFAULT_STALE_FAILED_GRACE_MS = 60_000
+
+/** Silêncio mínimo do session row para tratar checkpoint de overflow como
+ * parede física (zumbi 2026-12-19). Abaixo disso a sessão pode estar apenas
+ * entre eventos de persistência de um run vivo. */
+const STALE_WALL_SILENCE_MS = 10 * 60_000
 
 /**
  * Observador de atividade usado pelo guardrail anti-releitura (ReadLoopGuard).
@@ -70,6 +76,33 @@ export class ConsoleHttpApi implements AnalystConsole {
     const complete = !failed && (stopped || status.status === 'done' || status.status === 'idle' || status.state === 'done' || status.state === 'idle' || status.hasActiveRun === false || status.endedAt !== undefined)
     if (!complete && !failed) {
       const history = await this.history(session)
+      // Incidente zumbi DEV 2026-12-19: o run pode morrer no precheck de
+      // contexto do Gateway (route=compact_only / source=promptError) sem
+      // persistir mensagem terminal — describe fica "running" e este caminho
+      // retornava apenas `activity`, fazendo o reconciliador tratar como
+      // progresso a cada ciclo (resetNoProgress eterno). Classifica as notas
+      // de erro disponíveis com o padrão canônico e expõe como `lastRunError`
+      // para o consumidor rotear budget-resume em vez de loop cego.
+      // O describe do Gateway não traz errorMessage para esse caso: a
+      // evidência vive em `latestCompactionCheckpoint.reason='overflow-retry'`
+      // combinado com silêncio do session row (sessão que seguiu trabalhando
+      // atualiza `updatedAt`; zumbi congelou na hora da parede).
+      const raw = status as unknown as Record<string, unknown>
+      const checkpoint = raw.latestCompactionCheckpoint as { reason?: string; createdAt?: number } | undefined
+      const lastTouched = Number(raw.updatedAt ?? raw.startedAt ?? 0)
+      const silentMs = lastTouched > 0 ? Date.now() - lastTouched : Number.POSITIVE_INFINITY
+      const checkpointWall = checkpoint && /overflow/i.test(String(checkpoint.reason ?? '')) && silentMs > STALE_WALL_SILENCE_MS
+        ? `context overflow: compaction checkpoint reason=${checkpoint.reason} silencio=${Math.round(silentMs / 60_000)}min`
+        : ''
+      const wallEvidence = [status.errorMessage, status.message, checkpointWall].filter(Boolean).map(String).join(' ')
+      if (COMPACTION_PATTERN.test(wallEvidence)) {
+        return {
+          isComplete: false,
+          activity: this.activity(history.messages ?? []),
+          lastRunError: wallEvidence.slice(0, 500),
+          ...laneSignal,
+        }
+      }
       return { isComplete: false, activity: this.activity(history.messages ?? []), ...laneSignal }
     }
     const history = await this.history(session)

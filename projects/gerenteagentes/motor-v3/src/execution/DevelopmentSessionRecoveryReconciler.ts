@@ -1,6 +1,7 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { AnalystConsole, AnalystSession } from '../analysis/ConsoleAnalystRunner.js'
 import {
+  BUDGET_SIGNATURES,
   classifyFailureSignature,
   isBudgetFailureSignature,
   budgetResumeLines,
@@ -33,6 +34,7 @@ interface RecoveryRow extends RowDataPacket {
   completion_nudged_at: Date | string | null
   budget_resume_count: number | string
   no_progress_touch_count: number | string
+  last_failure_signature?: string | null
 }
 
 export interface DevelopmentSessionRecoveryConfig {
@@ -177,7 +179,7 @@ export class DevelopmentSessionRecoveryReconciler {
                     AND e.expires_at > NOW()
                ) AS development_lease_alive,
                mas.completion_nudge_count, mas.completion_nudged_at, mas.budget_resume_count,
-               mas.no_progress_touch_count,
+               mas.no_progress_touch_count, mas.last_failure_signature,
                (SELECT tr.id FROM test_runs tr
                  WHERE tr.tarefa_id = s.tarefa_id AND tr.subtarefa_id = s.id AND tr.phase = 'baseline'
                  ORDER BY tr.finished_at DESC, tr.id DESC LIMIT 1) AS baseline_run_id
@@ -325,6 +327,26 @@ export class DevelopmentSessionRecoveryReconciler {
     if (!status.isComplete && (status.activity?.repeatedToolCalls ?? 0) >= this.loopRepeatThreshold) {
       await this.handleLoop(row, taskId, session, status.activity?.fingerprint, status.activity?.repeatedToolCalls ?? 0)
       return
+    }
+    // Incidente zumbi DEV 2026-12-19: parede de orçamento detectável ANTES do
+    // caminho cego. `lastRunError` pode vir do describe atual; a assinatura já
+    // persistida em motor_agent_sessions cobre o caso em que o run morreu sem
+    // expor evidência nesta consulta (precheck midturn não persiste mensagem).
+    if (!status.isComplete && row.subtask_status === 'running') {
+      // A coluna persiste o ENUM da classificação; quando presente é fato
+      // estruturado (precedência sobre heurística de texto).
+      const persisted = BUDGET_SIGNATURES.has(String(row.last_failure_signature ?? ''))
+        ? (String(row.last_failure_signature) as FailureSignature)
+        : undefined
+      const wallSignature = persisted
+        ?? classifyFailureSignature({ text: status.lastRunError })
+      if (isBudgetFailureSignature(wallSignature)) {
+        await this.requestBudgetResume(
+          row, taskId, session, wallSignature,
+          status.lastRunError || failureSignatureLabel(wallSignature),
+        )
+        return
+      }
     }
     if (!status.isComplete) {
       if (this.hasNewAgentActivity(status)) {

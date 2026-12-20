@@ -43,3 +43,6 @@ biblioteca_old/**/node_modules/
 # lane urgente faz `git add -A` na base e commitaria documentos privados
 # (bloqueio 5302 / subtarefa 2143, 2026-12-13).
 /data/
+
+# Backups locais temporários (não versionados)
+*.bak-*

@@ -306,8 +306,11 @@ describe("(b) paridade config.ts ↔ annotations schema.ts (mask/validator)", ()
     expect(clientes.get("telefone")).toMatchObject({ mask: "telefone", validator: "telefone" })
     expect(clientes.get("cep")).toMatchObject({ mask: "cep", validator: "cep" })
     expect(clientes.get("email")).toMatchObject({ type: "email" })
+    // ESPEC-CRUD §pet não declara validador para `nome` (apenas idade min/max):
+    // pet aceita um único nome ("Rex") — o validator nomeCompleto é exclusivo
+    // dos clientes.
     const pets = fieldsDoItem("pets").porNome as Map<string, Record<string, unknown>>
-    expect(pets.get("nome")).toMatchObject({ validator: "nomeCompleto" })
+    expect(pets.get("nome")).not.toHaveProperty("validator")
   })
 
   it("as annotations espelham os metadados estruturais usados pelo GeradorSistema", () => {
@@ -454,7 +457,17 @@ describe("camada de UX: validateDynamicForm aplica as máscaras/validators do fo
     expect(erros["nome"]).toContain("nome completo")
     expect(erros["telefone"]).toContain("telefone válido")
 
-    // Pet: idade fora de [0, 40] é rejeitada (min/max do form).
+    // Pet: nome com uma palavra ("Rex") passa — sem validator nomeCompleto
+    // no campo pet.nome (ESPEC-CRUD §pet; correção do bug «Informe o nome
+    // completo» ao cadastrar pet com um só nome). E a idade fora de [0, 40]
+    // continua rejeitada (min/max do form).
+    const okPetNomeSimples = validateDynamicForm(fieldsPet, {
+      nome: "Rex",
+      tipo: "cachorro",
+      idade: 3,
+      clienteId: 1,
+    })
+    expect(okPetNomeSimples["nome"]).toBeUndefined()
     const errosPet = validateDynamicForm(fieldsPet, {
       nome: "Rex Silva",
       tipo: "cachorro",
