@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { AnalystConsole, AnalystSession } from './ConsoleAnalystRunner.js'
+import { COMPACTION_PATTERN } from '../shared/failureSignature.js'
 
 const DEFAULT_STALE_FAILED_GRACE_MS = 60_000
 
@@ -70,6 +71,22 @@ export class ConsoleHttpApi implements AnalystConsole {
     const complete = !failed && (stopped || status.status === 'done' || status.status === 'idle' || status.state === 'done' || status.state === 'idle' || status.hasActiveRun === false || status.endedAt !== undefined)
     if (!complete && !failed) {
       const history = await this.history(session)
+      // Incidente zumbi DEV 2026-12-19: o run pode morrer no precheck de
+      // contexto do Gateway (route=compact_only / source=promptError) sem
+      // persistir mensagem terminal — describe fica "running" e este caminho
+      // retornava apenas `activity`, fazendo o reconciliador tratar como
+      // progresso a cada ciclo (resetNoProgress eterno). Classifica as notas
+      // de erro disponíveis com o padrão canônico e expõe como `lastRunError`
+      // para o consumidor rotear budget-resume em vez de loop cego.
+      const wallEvidence = [status.errorMessage, status.message].filter(Boolean).map(String).join(' ')
+      if (COMPACTION_PATTERN.test(wallEvidence)) {
+        return {
+          isComplete: false,
+          activity: this.activity(history.messages ?? []),
+          lastRunError: wallEvidence.slice(0, 500),
+          ...laneSignal,
+        }
+      }
       return { isComplete: false, activity: this.activity(history.messages ?? []), ...laneSignal }
     }
     const history = await this.history(session)

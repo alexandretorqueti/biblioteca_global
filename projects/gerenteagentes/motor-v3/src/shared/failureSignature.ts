@@ -37,12 +37,20 @@ export interface FailureSignatureInput {
 }
 
 /** Padrões em ordem de precedência: paredes físicas antes de provedor. */
-const COMPACTION_PATTERN = /auto-?compaction|context limit exceeded|could not recover this turn|maximum context length|prompt is too long|context overflow|janela de contexto/i
+// `route=compact_only` e `source=promptError` são os marcadores do precheck
+// midturn do Gateway quando o run morre por estouro de contexto SEM persistir
+// mensagem terminal visível ao Console API (incidente zumbi DEV 2026-12-19:
+// sessões travadas em "executando" com heartbeat eterno porque a classificação
+// nunca via evidência). Exportado para que ConsoleHttpApi classifique o estado
+// sem duplicar regex.
+export const COMPACTION_PATTERN = /auto-?compaction|context limit exceeded|could not recover this turn|maximum context length|prompt is too long|context overflow|janela de contexto|route=compact_only|source=promptError/i
 const OUTPUT_LIMIT_PATTERN = /stop[_ -]?reason[:= ]+\s*length|\bstop=length\b|max[_ -]?tokens.{0,40}(exceed|estour|limite)/i
 const RUN_TIMEOUT_PATTERN = /\btimed out\b|request timeout|deadline exceeded|timeoutSeconds|limite de tempo (?:do|da) (?:run|gateway|execu[cç][aã]o)|timeout global do worker atingido/i
 const PROVIDER_PATTERN = /\b429\b|\b50[234]\b|rate.?limit|overloaded|no available (?:model|route)|connection (?:refused|reset|closed)|ECONNRESET|ECONNREFUSED|socket hang up|provider (?:down|unavailable)|fallback deepseek/i
 
-const BUDGET_SIGNATURES: ReadonlySet<FailureSignature> = new Set<FailureSignature>([
+/** Assinaturas de parede física (orçamento). Exportado para validação de
+ * enums persistidos em coluna — ex.: motor_agent_sessions.last_failure_signature. */
+export const BUDGET_SIGNATURES: ReadonlySet<string> = new Set<string>([
   'context_compaction',
   'output_limit',
   'run_timeout',
