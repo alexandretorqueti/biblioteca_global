@@ -73,6 +73,7 @@ export class ConsoleHttpApi implements AnalystConsole {
     // para adiar o retry em vez de injetar mensagem no meio do run ativo — o
     // que provocava EmbeddedAttemptSessionTakeoverError em agente congestionado.
     const laneSignal = status.hasActiveRun === true ? { laneBusy: true } : {}
+    const raw = status as unknown as Record<string, unknown>
     const complete = !failed && (stopped || status.status === 'done' || status.status === 'idle' || status.state === 'done' || status.state === 'idle' || status.hasActiveRun === false || status.endedAt !== undefined)
     if (!complete && !failed) {
       const history = await this.history(session)
@@ -87,13 +88,7 @@ export class ConsoleHttpApi implements AnalystConsole {
       // evidência vive em `latestCompactionCheckpoint.reason='overflow-retry'`
       // combinado com silêncio do session row (sessão que seguiu trabalhando
       // atualiza `updatedAt`; zumbi congelou na hora da parede).
-      const raw = status as unknown as Record<string, unknown>
-      const checkpoint = raw.latestCompactionCheckpoint as { reason?: string; createdAt?: number } | undefined
-      const lastTouched = Number(raw.updatedAt ?? raw.startedAt ?? 0)
-      const silentMs = lastTouched > 0 ? Date.now() - lastTouched : Number.POSITIVE_INFINITY
-      const checkpointWall = checkpoint && /overflow/i.test(String(checkpoint.reason ?? '')) && silentMs > STALE_WALL_SILENCE_MS
-        ? `context overflow: compaction checkpoint reason=${checkpoint.reason} silencio=${Math.round(silentMs / 60_000)}min`
-        : ''
+      const checkpointWall = this.overflowCheckpointWallEvidence(raw, this.pendingResponses.get(this.sessionKey(session)))
       const wallEvidence = [status.errorMessage, status.message, checkpointWall].filter(Boolean).map(String).join(' ')
       if (COMPACTION_PATTERN.test(wallEvidence)) {
         return {
@@ -206,6 +201,25 @@ export class ConsoleHttpApi implements AnalystConsole {
       )
       if (marker && !hasAgentActivityAfterSend) return { isComplete: false, ...laneSignal }
       const terminalCompleted = stopped || status.status === 'done' || status.state === 'done' || status.endedAt !== undefined
+      // Ramo irmão do detector de parede (task 1328 / subtarefa 2292): o
+      // Gateway esgota o context-overflow-recovery e o describe passa a expor
+      // o terminal (done/endedAt) do run morto SEM assistant final. Sem esta
+      // evidência o WorkerLauncher esperava ::DONE:: até o timeout de 80min da
+      // tentativa, renovando o lease (painel "em desenvolvimento" fantasma).
+      // Mesmo formato canônico do ramo não-terminal para o reconciliador
+      // rotear budget-resume na MESMA sessão em ~10min.
+      if (terminalCompleted && status.hasActiveRun !== true) {
+        const checkpointWall = this.overflowCheckpointWallEvidence(raw, marker)
+        const wallEvidence = [status.errorMessage, status.message, status.errorCode, checkpointWall].filter(Boolean).map(String).join(' ')
+        if (checkpointWall && COMPACTION_PATTERN.test(wallEvidence)) {
+          return {
+            isComplete: false,
+            activity: this.activity(messages),
+            lastRunError: wallEvidence.slice(0, 500),
+            ...laneSignal,
+          }
+        }
+      }
       // Parede de tempo com sessão viva (subtarefa 2134, 2026-12-12): o
       // describe expõe `errorMessage`/`message` do run abortado (ex.:
       // 'request timed out') e o caminho completo sem assistente descartava
@@ -288,6 +302,28 @@ export class ConsoleHttpApi implements AnalystConsole {
   /** Detecta o sufixo de truncamento aplicado pelo Gateway no histórico. */
   private isHistoryTruncated(content: string): boolean {
     return content.includes('...(truncated)...')
+  }
+
+  /**
+   * Evidência de parede de contexto do Gateway, compartilhada entre o ramo
+   * não-terminal (zumbi 2026-12-19) e o ramo terminal-sem-resposta
+   * (task 1328 / subtarefa 2292): `latestCompactionCheckpoint` com reason de
+   * overflow combinado com silêncio do session row (`updatedAt`). O checkpoint
+   * precisa pertencer ao run atual — `createdAt` anterior ao envio do marcador
+   * é parede de execução anterior e não pode classificar sessão viva.
+   */
+  private overflowCheckpointWallEvidence(
+    status: Record<string, unknown>,
+    marker: { messageIds: Set<string>; sentAt: number } | undefined,
+  ): string {
+    const checkpoint = status.latestCompactionCheckpoint as { reason?: string; createdAt?: number } | undefined
+    if (!checkpoint || !/overflow/i.test(String(checkpoint.reason ?? ''))) return ''
+    const checkpointAt = Number(checkpoint.createdAt ?? 0)
+    if (marker && Number.isFinite(checkpointAt) && checkpointAt > 0 && checkpointAt < marker.sentAt) return ''
+    const lastTouched = Number(status.updatedAt ?? status.startedAt ?? 0)
+    const silentMs = lastTouched > 0 ? Date.now() - lastTouched : Number.POSITIVE_INFINITY
+    if (silentMs <= STALE_WALL_SILENCE_MS) return ''
+    return `context overflow: compaction checkpoint reason=${checkpoint.reason} silencio=${Math.round(silentMs / 60_000)}min`
   }
 
   /**
