@@ -661,3 +661,172 @@ describe('ConsoleHttpApi — parede física não-terminal (zumbi 2026-12-19)', (
   })
 })
 // @vitest-environment node
+
+// Regressão do fantasma "1 em desenvolvimento" (task 1328 / subtarefa 2292,
+// 2026-12-21): o Gateway esgota o context-overflow-recovery, o describe passa
+// a expor o terminal (done/endedAt) do run morto SEM assistant final e o ramo
+// terminal-sem-resposta devolvia isComplete=true — o WorkerLauncher esperava
+// ::DONE:: até o timeout de 80min da tentativa. O detector precisa expor a
+// parede também neste ramo (budget-resume na MESMA sessão em ~10min).
+describe('ConsoleHttpApi — parede de overflow no ramo terminal-sem-resposta (task 1328)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  const session = { sessionId: 's-2292', sessionKey: 'agent:a:wall-terminal', agentId: 'a' }
+
+  it('expoe lastRunError e isComplete=false quando run terminal morreu sem resposta final com checkpoint de overflow em silêncio', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(100_000)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ messages: [] }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      // describe terminal do run morto: done + endedAt, sem assistant final
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'done',
+        hasActiveRun: false,
+        endedAt: 600_000,
+        updatedAt: 600_000,
+        compactionCheckpointCount: 1,
+        latestCompactionCheckpoint: { checkpointId: 'cp-2292', reason: 'overflow-retry', createdAt: 300_000 },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [
+        { id: 'prompt-2292', role: 'user', content: 'Execute a subtarefa', createdAt: 100_000 },
+        { id: 'tool-2292', role: 'tool', content: 'Successfully wrote 2048 bytes', createdAt: 300_000 },
+      ] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    await api.sendMessage({ session, message: 'Execute a subtarefa' })
+    vi.setSystemTime(1_300_000) // 20min depois do envio; silencio do row = 11min40s
+
+    const status = await api.getSessionStatus(session)
+
+    expect(status.isComplete).toBe(false)
+    expect(status.lastRunError).toContain('context overflow')
+    expect(status.lastRunError).toContain('overflow-retry')
+  })
+
+  it('nao altera o retorno quando ha resposta final legitima depois do marcador', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(100_000)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ messages: [] }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'done',
+        hasActiveRun: false,
+        endedAt: 600_000,
+        updatedAt: 600_000,
+        latestCompactionCheckpoint: { checkpointId: 'cp-2292b', reason: 'overflow-retry', createdAt: 300_000 },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [
+        { id: 'prompt-2292b', role: 'user', content: 'Execute a subtarefa', createdAt: 100_000 },
+        { id: 'final-2292b', role: 'assistant', stopReason: 'stop', content: 'Concluído. ::DONE::', createdAt: 600_000 },
+      ] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    await api.sendMessage({ session, message: 'Execute a subtarefa' })
+    vi.setSystemTime(1_300_000)
+
+    const status = await api.getSessionStatus(session)
+
+    expect(status.isComplete).toBe(true)
+    expect(status.lastResponse).toContain('::DONE::')
+    expect(status.lastRunError).toBeUndefined()
+  })
+
+  it('checkpoint overflow antigo com sessao viva (updatedAt recente) nao dispara parede', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(100_000)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ messages: [] }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'done',
+        hasActiveRun: false,
+        endedAt: 1_290_000,
+        updatedAt: 1_290_000,
+        latestCompactionCheckpoint: { checkpointId: 'cp-antigo', reason: 'overflow-retry', createdAt: 50_000 },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [
+        { id: 'prompt-viva', role: 'user', content: 'Execute a subtarefa', createdAt: 100_000 },
+        { id: 'tool-viva', role: 'tool', content: 'Successfully wrote 10 bytes', createdAt: 1_200_000 },
+      ] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    await api.sendMessage({ session, message: 'Execute a subtarefa' })
+    vi.setSystemTime(1_300_000)
+
+    const status = await api.getSessionStatus(session)
+
+    expect(status.isComplete).toBe(true)
+    expect(status.lastRunError).toBeUndefined()
+  })
+
+  it('checkpoint de overflow de run anterior (createdAt < sentAt) nao revive parede no run atual', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(100_000)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ messages: [] }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'done',
+        hasActiveRun: false,
+        endedAt: 600_000,
+        updatedAt: 600_000,
+        latestCompactionCheckpoint: { checkpointId: 'cp-run-anterior', reason: 'overflow-retry', createdAt: 90_000 },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [
+        { id: 'prompt-atual', role: 'user', content: 'Execute a subtarefa', createdAt: 100_000 },
+        { id: 'tool-atual', role: 'tool', content: 'Successfully wrote 100 bytes', createdAt: 200_000 },
+      ] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    await api.sendMessage({ session, message: 'Execute a subtarefa' })
+    vi.setSystemTime(1_300_000)
+
+    const status = await api.getSessionStatus(session)
+
+    expect(status.lastRunError).toBeUndefined()
+    expect(status.isComplete).toBe(true)
+  })
+
+  it('nao deleta o marcador de envio ao classificar a parede', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(100_000)
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ messages: [] }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'done',
+        hasActiveRun: false,
+        endedAt: 600_000,
+        updatedAt: 600_000,
+        latestCompactionCheckpoint: { checkpointId: 'cp-marker', reason: 'overflow-retry', createdAt: 300_000 },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [
+        { id: 'prompt-marker', role: 'user', content: 'Execute a subtarefa', createdAt: 100_000 },
+        { id: 'tool-marker', role: 'tool', content: 'Successfully wrote 1 byte', createdAt: 300_000 },
+      ] }))
+      // Segunda consulta: describe terminal sem atividade nova após o marcador.
+      // Com o marcador retido, o estado é obsoleto (isComplete=false); se o
+      // ramo de parede o tivesse deletado, o describe terminal retornaria true.
+      .mockResolvedValueOnce(jsonResponse({ status: 'done', hasActiveRun: false, endedAt: 600_000, updatedAt: 600_000 }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] }))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    await api.sendMessage({ session, message: 'Execute a subtarefa' })
+    vi.setSystemTime(1_300_000)
+
+    const wall = await api.getSessionStatus(session)
+    expect(wall.lastRunError).toContain('context overflow')
+
+    await expect(api.getSessionStatus(session)).resolves.toMatchObject({ isComplete: false })
+  })
+})
