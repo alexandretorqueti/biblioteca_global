@@ -12,6 +12,7 @@
  * - Departamentos: departamentos da empresa
  * - Cargos: cargos/funções da empresa
  * - Colaboradores: cadastro de colaboradores da empresa
+ * - Prestadores: cadastro de prestadores de serviço
  * - Usuários: admin/usuario do projeto (escopo local)
  * - Config empresa: configurações da empresa (singleton)
  *
@@ -118,6 +119,25 @@ export const contratos = mysqlTable("contratos", {
   fim: varchar("fim", { length: 10 }),
   ativo: boolean("ativo").default(true),
   data: timestamp("data").defaultNow(),
+})
+
+// ============================================================================
+// PRESTADORES DE SERVIÇO
+// ============================================================================
+
+export const prestadores = mysqlTable("prestadores", {
+  id: bigint("id", { mode: "number", unsigned: true })
+    .primaryKey()
+    .autoincrement(),
+  nome: varchar("nome", { length: 100 }).notNull(),
+  cpfCnpj: varchar("cpf_cnpj", { length: 20 }),
+  telefone: varchar("telefone", { length: 30 }),
+  email: varchar("email", { length: 150 }),
+  especialidade: varchar("especialidade", { length: 150 }),
+  observacoes: text("observacoes"),
+  ativo: boolean("ativo").default(true),
+  criadoEm: timestamp("criado_em").defaultNow(),
+  atualizadoEm: timestamp("atualizado_em").defaultNow(),
 })
 
 // ============================================================================
@@ -255,6 +275,17 @@ export const annotations = {
     usuario: { label: "Usuário" },
     data: { label: "Data de Cadastro" },
     data_edicao: { label: "Data de Edição" },
+  },
+  prestadores: {
+    nome: { label: "Nome", fullWidth: true, maxLength: 100 },
+    cpfCnpj: { label: "CPF/CNPJ", maxLength: 20 },
+    telefone: { label: "Telefone", maxLength: 30 },
+    email: { label: "E-mail", type: "email", fullWidth: true, maxLength: 150 },
+    especialidade: { label: "Especialidade", fullWidth: true, maxLength: 150 },
+    observacoes: { label: "Observações", type: "textarea", fullWidth: true },
+    ativo: { label: "Ativo" },
+    criadoEm: { label: "Criado Em" },
+    atualizadoEm: { label: "Atualizado Em" },
   },
   api_contatosite_contatos: {
     siteId: { label: "Site ID" },
