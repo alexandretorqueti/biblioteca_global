@@ -4,7 +4,10 @@
  *
  * Contrato (GET /gerenteagentes/motor-activity → motor-v3 /api/motor/stats):
  *   motor: { isActive, isRunning, activity: { kind, message, taskIds[] } | null }
- *   workers: Array<{ role, active, model, taskId, subtaskId, phase }>
+ *   workers: Array<{ role, active, model, taskId, subtaskId, phase }> — com
+ *   campos ADITIVOS opcionais lastActivityAt/budgetResumeCount/
+ *   lastFailureSignature (tarefa task-p2-panel-badge), usados apenas para o
+ *   badge informativo "Sem atividade há Xmin" na faixa de agentes.
  *
  * Cada agente (Analista, Desenvolvedor, Monitor) exibe o código da tarefa em
  * tratamento (#taskId) e da subtarefa (·SsubtaskId) quando ativo. A seção do
@@ -18,6 +21,13 @@ import {
 import {
   Box, Chip, Paper, Stack, Typography, useMediaQuery, useTheme
 } from "@mui/material"
+// Selector puro do badge F2 da tarefa task-p2-panel-badge (subtarefa 2) —
+// mesma pasta screens/; nenhum cálculo novo aqui só a apresentação.
+import {
+  derivarBadgeSemAtividade,
+  descreverAssinaturaFalha,
+  montarTextoCompleto,
+} from "./sem-atividade-badge"
 
 /** Descrição de atividade do motor (kind + taskIds da leva). */
 export interface MotorActivityInfo {
@@ -33,6 +43,22 @@ export interface WorkerInfo {
   taskId?: string | null
   subtaskId?: number | null
   phase?: string | null
+  /**
+   * Campos ADITIVOS vindos de motor_agent_sessions via payload de workers
+   * (WorkerActivity.ts / subtarefa 1). Opcionais: payloads antigos ou sem
+   * sessão ativa não os trazem e o badge simplesmente não aparece (estado
+   * normal preservado).
+   */
+  lastActivityAt?: number | null
+  budgetResumeCount?: number | null
+  lastFailureSignature?: string | null
+}
+
+/** Item derivado do badge informativo renderizado na faixa. */
+interface BadgeSemAtividadeItem {
+  role: WorkerInfo["role"]
+  textoCompleto: string
+  descricaoAcessibilidade: string
 }
 
 export interface AgentStatus {
@@ -118,6 +144,28 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
     ]
   }, [workers])
 
+  // Badge F2 da tarefa task-p2-panel-badge: deriva por worker ativo (lease
+  // vivo) quando last_activity_at está parado acima do limiar. Worker ausente
+  // ou inativo no payload ⇒ sem badge (a execução drenou); dados insuficientes
+  // (sem lastActivityAt) também não disparam — estado normal intocado.
+  const badgesSemAtividade = useMemo<BadgeSemAtividadeItem[]>(() => {
+    return workers.flatMap(worker => {
+      if (!worker.active) return []
+      const derivado = derivarBadgeSemAtividade({
+        hasActiveExecutionWithLease: true,
+        lastActivityAt: worker.lastActivityAt,
+        budgetResumeCount: worker.budgetResumeCount,
+        lastFailureSignature: worker.lastFailureSignature,
+      })
+      if (!derivado) return []
+      const textoCompleto = montarTextoCompleto(derivado.minutosParado, derivado.retomada)
+      const partesAcessibilidade = [`Execução ativa (${worker.role}) ${textoCompleto}`]
+      const assinatura = descreverAssinaturaFalha(worker.lastFailureSignature)
+      if (assinatura) partesAcessibilidade.push(assinatura)
+      return [{ role: worker.role, textoCompleto, descricaoAcessibilidade: partesAcessibilidade.join(" · ") }]
+    })
+  }, [workers])
+
   // Os ids acompanham qualquer atividade operacional do motor, inclusive
   // operações git, testes e deploys em leva.
   const activityTaskIds = motorActivity?.taskIds ?? []
@@ -146,6 +194,28 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
         {agents.map((agent) => (
           <AgentStatusItem key={agent.id} agent={agent} compact={isXs || isSm} />
         ))}
+
+        {/* Badge informativo "Sem atividade há Xmin (retomada n/2)" — tarefa
+            task-p2-panel-badge, subtarefa 3. Render SOMENTE quando algum worker
+            ativo COM lease vivo tem a última atividade persistida parada acima
+            do limiar; some sozinho ao drenar a execução ou voltar atividade.
+            No estado normal este bloco não existe no DOM (diff visual zero). */}
+        {badgesSemAtividade.length > 0 && (
+          <Box data-testid="badge-sem-atividade" sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+            {badgesSemAtividade.map(badge => (
+              <Chip
+                key={`sem-atividade-${badge.role}`}
+                size="small"
+                color="warning"
+                variant="outlined"
+                label={badge.textoCompleto}
+                title={badge.descricaoAcessibilidade}
+                aria-label={badge.descricaoAcessibilidade}
+                data-testid={`badge-sem-atividade-${badge.role}`}
+              />
+            ))}
+          </Box>
+        )}
 
         {/* Estado do motor */}
         <Box
