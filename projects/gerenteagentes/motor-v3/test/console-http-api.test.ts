@@ -749,7 +749,10 @@ describe('ConsoleHttpApi — parede de overflow no ramo terminal-sem-resposta (t
         hasActiveRun: false,
         endedAt: 1_290_000,
         updatedAt: 1_290_000,
-        latestCompactionCheckpoint: { checkpointId: 'cp-antigo', reason: 'overflow-retry', createdAt: 50_000 },
+        // Checkpoint do run ATUAL (createdAt >= sentAt=100_000): a variante
+        // negativa precisa exercitar a guarda de silêncio do session row,
+        // não o filtro de checkpoint de execução anterior.
+        latestCompactionCheckpoint: { checkpointId: 'cp-antigo', reason: 'overflow-retry', createdAt: 600_000 },
       }))
       .mockResolvedValueOnce(jsonResponse({ messages: [
         { id: 'prompt-viva', role: 'user', content: 'Execute a subtarefa', createdAt: 100_000 },
