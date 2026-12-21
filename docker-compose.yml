@@ -107,6 +107,15 @@ services:
       # liga os workers de jobs por projeto no boot da API. Sem o passthrough desta
       # variável, todo deploy recria o container com a esteira desligada (2026-12-14).
       ORQUESTRADOR_WORKER_ENABLED: ${ORQUESTRADOR_WORKER_ENABLED:-false}
+      # HelpDesk (tarefa 1326 + helpdesk-classificador-desligado-1): passthrough das envs
+      # do atendimento/classificador, espelhando infra/docker/compose.biblioteca.yaml.
+      # Sem isto, o .env do host não alcança o container e a trava fica inativa.
+      # O .env já define HELPDESK_OPENCLAW_AGENT_ID=biblioteca-global ⇒ a trava passa a
+      # valer no PRÓXIMO redeploy (2026-12-21). URL vazia default = classificador desligado.
+      HELPDESK_OPENCLAW_AGENT_ID: ${HELPDESK_OPENCLAW_AGENT_ID:-}
+      HELPDESK_CLASSIFIER_URL: ${HELPDESK_CLASSIFIER_URL:-}
+      HELPDESK_CLASSIFIER_MODEL: ${HELPDESK_CLASSIFIER_MODEL:-helpdesk-classifier-intencao-llm-1}
+      HELPDESK_CLASSIFIER_TIMEOUT_MS: ${HELPDESK_CLASSIFIER_TIMEOUT_MS:-3000}
       MOTOR_RABBITMQ_URL: ${MOTOR_RABBITMQ_URL:-}
       MOTOR_RABBITMQ_EXCHANGE: ${MOTOR_RABBITMQ_EXCHANGE:-motor}
       MOTOR_RABBITMQ_QUEUE: ${MOTOR_RABBITMQ_QUEUE:-motor.commands}
