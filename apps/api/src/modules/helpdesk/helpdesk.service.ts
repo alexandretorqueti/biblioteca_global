@@ -188,6 +188,13 @@ export class HelpDeskService implements OnModuleInit {
         url: env?.helpdeskClassifierUrl ?? "",
         model: env?.helpdeskClassifierModel ?? "helpdesk-classifier-intencao-llm-1",
         timeoutMs: env?.helpdeskClassifierTimeoutMs ?? 3000,
+        // Uma linha de DEBUG por chamada (latência + veredito) — tarefa
+        // pós-deploy c906da0f: o mecanismo `onResultado` do classificador é
+        // anti-throw e dispara em TODOS os vereditos, inclusive `desligado`
+        // (latência ~0, sem HTTP — observável exatamente do estado atual do
+        // deploy). Formato curto e estável para grep nos logs do container.
+        onResultado: ({ veredito, latenciaMs }) =>
+          this.logger.debug(`classificador_intencao veredito=${veredito} latenciaMs=${latenciaMs}`),
       })
   }
 
