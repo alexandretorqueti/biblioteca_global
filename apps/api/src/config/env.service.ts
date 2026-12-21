@@ -723,12 +723,15 @@ export class EnvService {
   // sessão helpdesk id 9): endpoint OpenAI-compat stateless, SEM persona e
   // SEM ferramentas. Getters OPCIONAIS com defaults seguros — nunca
   // `required()`, para não quebrar o boot quando o classificador está
-  // desligado. URL vazia ⇒ classificador desligado (caminho conservador).
+  // desligado. URL vazia ⇒ veredito `desligado` (task
+  // helpdesk-classificador-desligado-1: separado de `indisponivel`, que é
+  // falha transiente; `desligado` NÃO entra no caminho conservador de draft).
 
   /**
    * Base URL do endpoint OpenAI-compat do classificador (ex.
    * `http://host.docker.internal:1237/v1`). Default vazio = desligado — a
-   * chamada retorna `indisponivel` sem fazer HTTP.
+   * chamada retorna `desligado` sem fazer HTTP (não cria draft; só o regex
+   * pré-1258 segue ativo).
    */
   get helpdeskClassifierUrl(): string {
     return (this.config.get<string>("HELPDESK_CLASSIFIER_URL") ?? "").trim()

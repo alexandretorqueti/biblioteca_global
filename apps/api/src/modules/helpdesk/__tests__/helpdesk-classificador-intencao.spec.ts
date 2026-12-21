@@ -1,10 +1,12 @@
 // @vitest-environment node
 // Subtarefa 1 (tarefa 1258 — vereditor LLM do fallback sem perda): specs do
 // módulo classificador de intenção. Fetch mockado — SEM LLM real em CI.
-// Cobre os 6 modos de falha (url vazia, texto vazio, saída fora do
-// protocolo, HTTP 500, timeout/abort, exceção de rede): todos ⇒
-// `indisponivel` (exceto texto vazio = `nao`, sem HTTP) — a função nunca
-// lança e o contrato de saída é sempre um dos três valores.
+// Cobre os modos de falha (saída fora do protocolo, HTTP 500,
+// timeout/abort, exceção de rede ⇒ `indisponivel`) e os casos sem HTTP
+// (url vazia/apenas espaços ⇒ `desligado` — task
+// helpdesk-classificador-desligado-1, separado de falha transiente;
+// texto vazio ⇒ `nao`). A função nunca lança e o contrato de saída é
+// sempre um dos quatro valores: sim | nao | indisponivel | desligado.
 import { describe, expect, it, vi } from "vitest"
 import {
   PROMPT_CLASSIFICADOR_INTENCAO,
@@ -115,15 +117,15 @@ describe("classificarIntencaoAlteracaoLlm — modos de falha ⇒ indisponivel (n
 describe("classificarIntencaoAlteracaoLlm — desligado / texto vazio (sem HTTP)", () => {
   const opts = { url: URL_TESTE, model: "modelo-teste", timeoutMs: 3000 }
 
-  it("url vazia → indisponivel SEM invocar fetch", async () => {
+  it("url vazia → desligado SEM invocar fetch", async () => {
     const fetchImpl = vi.fn() as unknown as typeof fetch
-    await expect(classificarIntencaoAlteracaoLlm("bug na tela", { ...opts, url: "", fetchImpl })).resolves.toBe("indisponivel")
+    await expect(classificarIntencaoAlteracaoLlm("bug na tela", { ...opts, url: "", fetchImpl })).resolves.toBe("desligado")
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
-  it("url apenas espaços → indisponivel SEM invocar fetch", async () => {
+  it("url apenas espaços → desligado SEM invocar fetch", async () => {
     const fetchImpl = vi.fn() as unknown as typeof fetch
-    await expect(classificarIntencaoAlteracaoLlm("bug na tela", { ...opts, url: "   ", fetchImpl })).resolves.toBe("indisponivel")
+    await expect(classificarIntencaoAlteracaoLlm("bug na tela", { ...opts, url: "   ", fetchImpl })).resolves.toBe("desligado")
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
@@ -153,7 +155,8 @@ describe("classificarIntencaoAlteracaoLlm — corpo da requisição (stateless, 
     expect(urlChamada).toBe(`${URL_TESTE}/chat/completions`)
     expect(corpoChamada?.model).toBe("helpdesk-classifier-intencao-llm-1")
     expect(corpoChamada?.temperature).toBe(0)
-    expect(corpoChamada?.max_tokens).toBe(8)
+    // 64 (era 8 em 1258): modelos raciocinadores truncavam com content vazio.
+    expect(corpoChamada?.max_tokens).toBe(64)
     expect(corpoChamada).not.toHaveProperty("tools")
     const mensagens = corpoChamada?.messages as Array<{ role: string; content: string }>
     expect(mensagens).toHaveLength(1)
