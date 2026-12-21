@@ -134,6 +134,8 @@ O compose sobe MySQL, API e web. A API aplica migrations e seed idempotente ante
 
 Segredos ficam em `.env` local ou GitHub Secrets. Nunca commitar `.env`, tokens, hashes reutilizáveis ou chaves.
 
+**Pass-through do classificador de intenção (HelpDesk):** o slot green interpola o `docker-compose.yml` da RAIZ — não o `infra/docker/compose.biblioteca.yaml`. As variáveis `HELPDESK_CLASSIFIER_URL` / `_MODEL` / `_TIMEOUT_MS` precisam de pass-through manual na seção `environment:` do serviço `api` no compose raiz; hoje só `HELPDESK_OPENCLAW_AGENT_ID` está lá (precedente: tarefa 1326, 2026-12-18), enquanto o compose infra já traz as três linhas do classificador. Sem essa linha no compose raiz a API roda sem as envs ⇒ veredito `desligado`. Decisão registrada na tarefa helpdesk-classificador-desligado-1: URL vazia = veredito **`desligado`** (zero HTTP, service NÃO cria draft — comportamento pré-1258) ≠ **`indisponivel`** (URL configurada com falha transiente ⇒ conservador: cria draft + métrica classifier_indisponivel).
+
 ## 11. Versionamento e publicação
 
 A v2 usa o escopo novo `@biblioteca-global/*`; o pacote legado `@alexandretorqueti/biblioteca-global-ui` permanece intacto. SemVer é obrigatório. O workflow de publicação apenas prepara e valida o pacote: publicar no registro e criar tag requer ordem explícita do Alexandre.
