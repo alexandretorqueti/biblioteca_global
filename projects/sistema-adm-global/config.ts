@@ -152,6 +152,27 @@ export const config: GeradorSistemaConfig = {
           },
         },
         {
+          id: "prestadores-list",
+          label: "Prestadores de Serviço",
+          path: "prestadores",
+          icon: "handyman",
+          screen: {
+            kind: "cadastro",
+            resource: "prestadores",
+            title: "Prestadores Cadastrados",
+            description: "Cadastro de prestadores de serviço",
+            fields: [
+              { name: "nome", label: "Nome", type: "text", required: true, maxLength: 100, fullWidth: true },
+              { name: "cpfCnpj", label: "CPF/CNPJ", type: "text", maxLength: 20 },
+              { name: "telefone", label: "Telefone", type: "text", maxLength: 30 },
+              { name: "email", label: "E-mail", type: "email", maxLength: 150 },
+              { name: "especialidade", label: "Especialidade", type: "text", maxLength: 150 },
+              { name: "observacoes", label: "Observações", type: "textarea", fullWidth: true },
+              { name: "ativo", label: "Ativo", type: "switch", defaultValue: true },
+            ],
+          },
+        },
+        {
           id: "contatos-site",
           label: "Contatos do Site",
           path: "contato",

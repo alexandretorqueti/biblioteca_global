@@ -36,6 +36,13 @@
       "when": 1790222401000,
       "tag": "0004_legado_mirror",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1797873335311,
+      "tag": "0005_prestadores",
+      "breakpoints": true
     }
   ]
 }
