@@ -142,15 +142,21 @@ export type HelpDeskTarefaDraftFalhouEvent = z.infer<typeof helpDeskTarefaDraftF
  * task helpdesk-contrato-garantias): contrato emitido e recuperado pelo
  * parser; token presente mas JSON irrecuperável; e ausência de token em
  * resposta a uma solicitação clara de alteração (detector
- * `ehSolicitacaoAlteracao`, helpdesk-intencao-alteracao.ts). Os três casos
- * `classifier_*` (tarefa helpdesk-classifier-intencao-llm-1, subtarefa 2)
- * medem o terceiro julgador — o classificador LLM pequeno/stateless
- * (`classificarIntencaoAlteracaoLlm`, helpdesk-classificador-intencao.ts):
+ * `ehSolicitacaoAlteracao`, helpdesk-intencao-alteracao.ts). Os quatro casos
+ * `classifier_*` (três da tarefa helpdesk-classifier-intencao-llm-1,
+ * subtarefa 2; `classifier_desligado` da tarefa
+ * helpdesk-classificador-desligado-1) medem o terceiro julgador — o
+ * classificador LLM pequeno/stateless (`classificarIntencaoAlteracaoLlm`,
+ * helpdesk-classificador-intencao.ts):
  * `classifier_sim` = veredito SIM no caso que o regex NÃO capturou (o gate
  * «regex OU classifier» disparou), `classifier_nao` = veredito NAO (nenhuma
- * ação), `classifier_indisponivel` = classifier fora do ar/configurado
- * (caminho conservador: draft criado como suspeito; falso-positivo é
- * apagável, falso-negativo — perder solicitação — não é).
+ * ação), `classifier_indisponivel` = classifier fora do ar/configurado com
+ * falha TRANSIENTE (rede, HTTP não-2xx, saída ilegível — caminho conservador:
+ * draft criado como suspeito; falso-positivo é apagável, falso-negativo —
+ * perder solicitação — não é) e `classifier_desligado` = URL vazia/ausente ⇒
+ * SEM nenhuma chamada HTTP (configuração não intencional: comportamento
+ * pré-tarefa 1258 — só o regex `ehSolicitacaoAlteracao` cria draft; NENHUM
+ * draft nem retry são gerados por este caso).
  */
 export const CASOS_CONFORMIDADE_CONTRATO = [
   "contrato_valido",
@@ -159,6 +165,9 @@ export const CASOS_CONFORMIDADE_CONTRATO = [
   "classifier_sim",
   "classifier_nao",
   "classifier_indisponivel",
+  // ADITIVO (tarefa helpdesk-classificador-desligado-1): classificador sem
+  // URL configurada — desligado de propósito, distinto de indisponivel.
+  "classifier_desligado",
 ] as const
 export type CasoConformidadeContrato = (typeof CASOS_CONFORMIDADE_CONTRATO)[number]
 
