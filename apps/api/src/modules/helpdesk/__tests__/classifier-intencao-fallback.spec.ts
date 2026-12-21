@@ -552,4 +552,98 @@ describe("HelpDeskService — matriz R5: vereditor LLM fecha os falsos-negativos
     expect(eventosConformidade(publicarHelpDesk)).toHaveLength(1)
     expect(casoDoEvento(publicarHelpDesk)).toBe("classifier_desligado")
   })
+
+  // ── OBSERVABILIDADE: onResultado → logger.debug (pós-deploy c906da0f) ────
+  // Critério: no caminho DEFAULT de produção (sem classificador injetado),
+  // UMA linha curta de debug por chamada com veredito + latência, formato
+  // estável para grep: `classificador_intencao veredito=<v> latenciaMs=<n>`.
+  it("(i) caminho DEFAULT com URL válida: logger.debug recebe UMA linha `classificador_intencao veredito=sim latenciaMs=<n>` por chamada", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      text: async () => JSON.stringify({ choices: [{ message: { content: "SIM" } }] }),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { service, publicarHelpDesk, persistir } = makeService({
+      pergunta: PERGUNTA_INCIDENTE,
+      envClassificadorStub: {
+        helpdeskClassifierUrl: "http://classificador.teste/v1",
+        helpdeskClassifierModel: "modelo-classificador-teste",
+        helpdeskClassifierTimeoutMs: 500,
+      },
+    })
+    const debugSpy = vi.spyOn(
+      (service as unknown as { logger: { debug: (msg: string) => void } }).logger,
+      "debug",
+    )
+
+    const resultado = await persistir()
+
+    expect(resultado.ok).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(casoDoEvento(publicarHelpDesk)).toBe("classifier_sim")
+    // UMA linha, formato canônico (latência inteira ≥ 0).
+    expect(debugSpy).toHaveBeenCalledTimes(1)
+    expect(debugSpy.mock.calls[0]?.[0]).toMatch(
+      /^classificador_intencao veredito=sim latenciaMs=\d+$/,
+    )
+  })
+
+  it("(i) exceção no observador NÃO quebra a classificação (anti-throw herdado): draft criada + evento classifier_sim mesmo com logger.debug lançando", async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      text: async () => JSON.stringify({ choices: [{ message: { content: "SIM" } }] }),
+    }))
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { service, gerenteAgentes, publicarHelpDesk, persistir } = makeService({
+      pergunta: PERGUNTA_INCIDENTE,
+      envClassificadorStub: {
+        helpdeskClassifierUrl: "http://classificador.teste/v1",
+        helpdeskClassifierModel: "modelo-classificador-teste",
+        helpdeskClassifierTimeoutMs: 500,
+      },
+    })
+    vi.spyOn(
+      (service as unknown as { logger: { debug: (msg: string) => void } }).logger,
+      "debug",
+    ).mockImplementation(() => {
+      throw new Error("observador quebrado")
+    })
+
+    const resultado = await persistir()
+
+    expect(resultado.ok).toBe(true)
+    // O veredito `sim` chegou ao gate normalmente apesar do observer explodir.
+    expect(gerenteAgentes.criarTarefa).toHaveBeenCalledTimes(1)
+    expect(casoDoEvento(publicarHelpDesk)).toBe("classifier_sim")
+  })
+
+  it("(i) veredito `desligado` (URL vazia, zero HTTP) também produz a linha de debug — observabilidade do estado atual do deploy", async () => {
+    const fetchMock = vi.fn() as unknown as typeof fetch
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { service, publicarHelpDesk, persistir } = makeService({
+      pergunta: PERGUNTA_INCIDENTE,
+      envClassificadorStub: {
+        helpdeskClassifierUrl: "",
+        helpdeskClassifierModel: "qwen3.5-4b",
+        helpdeskClassifierTimeoutMs: 500,
+      },
+    })
+    const debugSpy = vi.spyOn(
+      (service as unknown as { logger: { debug: (msg: string) => void } }).logger,
+      "debug",
+    )
+
+    const resultado = await persistir()
+
+    expect(resultado.ok).toBe(true)
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(casoDoEvento(publicarHelpDesk)).toBe("classifier_desligado")
+    expect(debugSpy).toHaveBeenCalledTimes(1)
+    expect(debugSpy.mock.calls[0]?.[0]).toMatch(
+      /^classificador_intencao veredito=desligado latenciaMs=\d+$/,
+    )
+  })
 })
