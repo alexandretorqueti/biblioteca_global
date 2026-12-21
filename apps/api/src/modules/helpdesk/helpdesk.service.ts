@@ -36,9 +36,11 @@ import { classificarIntencaoAlteracaoLlm, type VereditoClassificadorIntencao } f
 
 /**
  * Assinatura do vereditor de intenção por LLM pequeno (tarefa
- * helpdesk-classifier-intencao-llm-1, subtarefa 2): recebe a pergunta âncora
- * e devolve `sim` | `nao` | `indisponivel` — NUNCA lança (contrato de
- * `classificarIntencaoAlteracaoLlm`). Injetável via construtor (mesmo
+ * helpdesk-classifier-intencao-llm-1, subtarefa 2; ampliado pela tarefa
+ * helpdesk-classificador-desligado-1 com o valor interno `desligado`):
+ * recebe a pergunta âncora e devolve `sim` | `nao` | `indisponivel` |
+ * `desligado` — NUNCA lança (contrato de `classificarIntencaoAlteracaoLlm`).
+ * Injetável via construtor (mesmo
  * padrão do `reconcilerConfig`) para as specs mockarem sem LLM real.
  */
 export type ClassificadorIntencaoFn = (texto: string) => Promise<VereditoClassificadorIntencao>
@@ -131,8 +133,9 @@ export class HelpDeskService implements OnModuleInit {
     // ordem posicional dos argumentos anteriores fica INTACTA para as specs
     // existentes. Quando ausente, o default é a chamada real via `EnvService`
     // (@Inject opcional — specs que não o passam ficam com `undefined` e o
-    // default produz `indisponivel` SEM HTTP, já coberto pelo caminho
-    // conservador). `classificarIntencaoAlteracaoLlm` NUNCA lança.
+    // default produz `desligado` SEM HTTP (URL vazia/ausente ⇒ sem nenhuma
+    // chamada), tratado pelo comportamento pré-1258: só o regex cria draft.
+    // `classificarIntencaoAlteracaoLlm` NUNCA lança.
     // (Resolução de conflito do rebase sobre a base 2026-12-10: o tipo
     // posicional do `reconcilerConfig` era literal inline nesta branch e
     // passou a `ReconcilerConfig` nomeado na base — estruturalmente idêntico.)
@@ -172,9 +175,10 @@ export class HelpDeskService implements OnModuleInit {
    * (specs) tem precedência; senão o default é a chamada real
    * `classificarIntencaoAlteracaoLlm` com os valores do `EnvService`
    * (getters opcionais com defaults seguros — nunca quebram o boot; URL
-   * vazia ⇒ `indisponivel` sem HTTP). Env ausente (construção sem injeção
-   * fora do runtime Nest) ⇒ também `indisponivel`, o caminho conservador já
-   * coberto pelo gate de fallback.
+   * vazia gera `desligado` SEM HTTP — tarefa helpdesk-classificador-
+   * desligado-1). Env ausente (construção sem injeção fora do runtime Nest)
+   * ⇒ também `desligado`: comportamento pré-1258, só o regex cria draft;
+   * falhas transientes continuam em `indisponivel` (caminho conservador).
    */
   private resolverClassificadorIntencao(): ClassificadorIntencaoFn {
     if (this.classificadorIntencao) return this.classificadorIntencao
@@ -527,10 +531,12 @@ export class HelpDeskService implements OnModuleInit {
     // o fluxo segue exatamente como antes (entrada do fallback sem perda).
     //
     // Gate estendido (tarefa 1258, subtarefa 2): regex OU veredito === 'sim'.
-    // O veredito `indisponivel` NÃO dispara retry: a ação conservadora exigida
-    // pela spec é criar draft + métrica `classifier_indisponivel`; retry em
-    // massa a cada consulta com o classificador fora do ar seria o custo
-    // evitado por esta decisão (documentada).
+    // Os vereditos `indisponivel` e `desligado` NÃO disparam retry:
+    // indisponivel segue pelo caminho conservador (draft + métrica
+    // classifier_indisponivel); desligado (URL não configurada) fica no
+    // comportamento pré-1258 — sem draft nem retry; retry em massa a cada
+    // consulta com o classificador fora do ar/desligado seria o custo evitado
+    // por estas decisões (documentadas).
     let contratoRecuperado: ContratoTarefaHelpDesk | null = null
     if (!contrato && !tokenPresente && !reprocessada && (regexIntencao || vereditoClassificador === "sim")) {
       contratoRecuperado = await this.tentarRetryContrato(input.sessaoId, input.usuarioId, input.sessionKey, input.cursor, sessao.projetoId)
@@ -567,6 +573,13 @@ export class HelpDeskService implements OnModuleInit {
     // caminho CONSERVADOR (draft criado como suspeito — falso-positivo é
     // apagável; falso-negativo, perder solicitação, não é) mas NÃO dispara
     // retry (ver comentário do gate acima).
+    //
+    // Refinamento (tarefa helpdesk-classificador-desligado-1): `desligado`
+    // (URL vazia/ausente ⇒ SEM HTTP) NÃO entra no fallback — comportamento
+    // pré-1258 restaurado para configuração não intencional: só o regex
+    // `ehSolicitacaoAlteracao` cria draft. Era exatamente a task farm do
+    // incidente 2026-12-18 («oi» → draft em projeto_640 com o deploy green
+    // sem HELPDESK_CLASSIFIER_URL).
     let tarefa: { id: number; externalId: string; status: string } | null = null
     let textoConfirmacao = ""
     let falhaTarefaDraft = false
@@ -634,6 +647,8 @@ export class HelpDeskService implements OnModuleInit {
     // regex capturava, `null` quando não capturava) — o veredito do
     // classificador mapeia para os novos casos: `sim` → `classifier_sim`,
     // `nao` → `classifier_nao`, `indisponivel` → `classifier_indisponivel`,
+    // `desligado` → `classifier_desligado`
+    // (tarefa helpdesk-classificador-desligado-1),
     // `null` (classificador não consultado: contrato presente, tokenPresente
     // ou reprocessada) preserva o comportamento atual. Regex true mantém
     // prioridade sobre o mapeamento (comportamento idêntico ao atual —
@@ -651,7 +666,9 @@ export class HelpDeskService implements OnModuleInit {
               ? "classifier_nao"
               : vereditoClassificador === "indisponivel"
                 ? "classifier_indisponivel"
-                : null
+                : vereditoClassificador === "desligado"
+                  ? "classifier_desligado"
+                  : null
     if (casoConformidade) this.publicarConformidadeContrato(sessao, input.sessaoId, casoConformidade)
 
     return { ok: true, messageId: idMensagem ?? undefined, resposta, reprocessada, tarefa }
