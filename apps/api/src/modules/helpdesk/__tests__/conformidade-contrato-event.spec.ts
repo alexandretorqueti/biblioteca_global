@@ -12,7 +12,7 @@
 // na mesma base de `helpdesk.tarefa_draft_falhou` (publicarHelpDesk), com
 // linha de log estruturado correspondente; falha no publish nunca altera o
 // resultado da persistência.
-import { describe, expect, it, vi, afterEach } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { Logger } from "@nestjs/common"
 import { CASOS_CONFORMIDADE_CONTRATO, helpDeskConformidadeContratoEventSchema } from "@biblioteca-global/shared"
 import { HelpDeskService } from "../helpdesk.service"
@@ -37,10 +37,11 @@ interface Opcoes {
   jaPersistida?: boolean
   /** publicarHelpDesk lança quando chamado com o evento de conformidade. */
   falhaPublishConformidade?: boolean
-  /** Veredito do classificador de intenção (subtarefa 2 — tarefa 1258).
-   * Default `nao` — specs desta file testam o evento de conformidade do
-   * contrato, não o veredito de LLM. */
-  vereditoClassificador?: "sim" | "nao" | "indisponivel"
+  /** Veredito do classificador de intenção (subtarefa 2 — tarefa 1258;
+   * ampliado pela tarefa helpdesk-classificador-desligado-1 com o valor
+   * interno `desligado`). Default `nao` — specs desta file testam o evento
+   * de conformidade do contrato, não o veredito de LLM. */
+  vereditoClassificador?: "sim" | "nao" | "indisponivel" | "desligado"
 }
 
 function makeService(options: Opcoes = {}) {

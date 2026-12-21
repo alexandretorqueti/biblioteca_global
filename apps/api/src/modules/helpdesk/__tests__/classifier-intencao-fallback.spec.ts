@@ -70,8 +70,11 @@ interface Opcoes {
   pergunta?: string
   /** Resposta bruta do agente no console (sem contrato por padrão). */
   resposta?: string
-  /** Veredito do classificador de intenção (função injetada no construtor). */
-  vereditoClassificador?: "sim" | "nao" | "indisponivel"
+  /** Veredito do classificador de intenção (função injetada no construtor).
+   * Desde a tarefa helpdesk-classificador-desligado-1 o contrato inclui o
+   * valor interno `desligado` (URL não configurada ⇒ SEM HTTP; comportamento
+   * pré-1258: só o regex cria draft — sem fallback conservador nem retry). */
+  vereditoClassificador?: "sim" | "nao" | "indisponivel" | "desligado"
   /** Resultado da (única) chamada de retry corretivo via bridge. */
   sendResult?: { ok: boolean; runId?: string; responseText?: string; processing?: boolean; retryable?: boolean }
   /** Tarefas devolvidas pela consulta anti-duplicidade (tabela `tarefas`). */
@@ -517,5 +520,36 @@ describe("HelpDeskService — matriz R5: vereditor LLM fecha os falsos-negativos
     // independentemente da criação ter sido suprimida pela guarda.
     expect(classificador).toHaveBeenCalledTimes(1)
     expect(casoDoEvento(publicarHelpDesk)).toBe("classifier_sim")
+  })
+
+  // ── DESLIGADO × INDISPONIVEL (tarefa helpdesk-classificador-desligado-1) ────
+  it("(h) caminho DEFAULT com EnvService stub URL VAZIA → 'desligado' SEM nenhuma chamada fetch, SEM draft e SEM retry; evento caso=classifier_desligado", async () => {
+    const fetchMock = vi.fn() as unknown as typeof fetch
+    vi.stubGlobal("fetch", fetchMock)
+
+    const { bridge, gerenteAgentes, insercoes, publicarHelpDesk, persistir } = makeService({
+      pergunta: PERGUNTA_INCIDENTE,
+      envClassificadorStub: {
+        helpdeskClassifierUrl: "",
+        helpdeskClassifierModel: "qwen3.5-4b",
+        helpdeskClassifierTimeoutMs: 500,
+      },
+    })
+
+    const resultado = await persistir()
+
+    expect(resultado.ok).toBe(true)
+    // R3/R4-a: URL vazia ⇒ veredito `desligado` sem HTTP — a task farm do
+    // incidente 2026-12-18 («oi» virava draft em projeto_640) não acontece.
+    expect(fetchMock).not.toHaveBeenCalled()
+    // Comportamento pré-1258 restaurado: só o regex cria draft — aqui regex FALSE.
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    // Retry corretivo NÃO é disparado (gate: só `sim` dispara — decisão documentada).
+    expect(bridge.sendWithChain).not.toHaveBeenCalled()
+    // Texto persistido INALTERADO (sem sufixo de confirmação de tarefa).
+    expect(insercoes[0]?.text).toBe(RESPOSTA_SEM_CONTRATO)
+    // Métrica própria, distinguindo de classifier_indisponivel (falha transiente).
+    expect(eventosConformidade(publicarHelpDesk)).toHaveLength(1)
+    expect(casoDoEvento(publicarHelpDesk)).toBe("classifier_desligado")
   })
 })

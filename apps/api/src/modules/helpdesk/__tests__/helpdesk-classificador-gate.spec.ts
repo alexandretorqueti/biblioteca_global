@@ -24,7 +24,7 @@
 //   7. Resposta reprocessada nunca consulta nem cria.
 //   8. O caso LITERAL do incidente (sem contrato na resposta) cria a tarefa
 //      draft mesmo sem contrato — prova de que a rede não tem mais furos.
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { HelpDeskService } from "../helpdesk.service"
 import { PROMPT_RETRY_CONTRATO_TAREFA, SUFIXO_TAREFA_REGISTRADA_AUTOMATICAMENTE } from "../helpdesk-tarefa-contrato"
 import { correlacionarRespostaNoHistorico } from "../helpdesk.bridge"
@@ -53,8 +53,11 @@ interface Opcoes {
   pergunta?: string
   /** Resposta bruta do agente no console (sem contrato por padrão). */
   resposta?: string
-  /** Resultado do classificador de intenção (mock injetado no construtor). */
-  veredito: "sim" | "nao" | "indisponivel"
+  /** Resultado do classificador de intenção (mock injetado no construtor).
+   * Desde a tarefa helpdesk-classificador-desligado-1 o contrato inclui o
+   * valor interno `desligado` (URL não configurada ⇒ SEM HTTP; gate pré-1258:
+   * sem draft nem retry — só o regex cria). */
+  veredito: "sim" | "nao" | "indisponivel" | "desligado"
   /** Resultado da (única) chamada de retry corretivo via bridge. */
   sendResult?: { ok: boolean; runId?: string; responseText?: string; processing?: boolean; retryable?: boolean }
   /** Guarda de idempotência: já existe mensagem agente equivalente. */
@@ -180,6 +183,10 @@ function makeService(options: Opcoes) {
 function eventosConformidade(publicarHelpDesk: Array<Record<string, unknown>>) {
   return publicarHelpDesk.filter((e) => e.type === "helpdesk.conformidade_contrato")
 }
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 describe("HelpDeskService — gate regex OU classificador (subtarefa 2, tarefa 1258)", () => {
   it("caso LITERAL do incidente: regex FALSE + veredito SIM → cria tarefa draft mesmo sem contrato na resposta", async () => {
@@ -385,5 +392,31 @@ describe("HelpDeskService — gate regex OU classificador (subtarefa 2, tarefa 1
       expect(classificador).toHaveBeenCalledWith(pergunta)
       expect(classificador).toHaveBeenCalledTimes(1)
     }
+  })
+
+  // ── DESLIGADO × INDISPONIVEL (tarefa helpdesk-classificador-desligado-1) ────
+  it("regex==false + veredito DESLIGADO (URL não configurada): SEM draft, SEM retry; evento caso=classifier_desligado — fim da task farm do incidente 2026-12-18", async () => {
+    const { gerenteAgentes, insercoes, bridge, publicarHelpDesk, persistir, classificador } = makeService({
+      pergunta: PERGUNTA_CONSULTA,
+      resposta: "Basta abrir a tela Pedidos e usar a busca.",
+      veredito: "desligado",
+    })
+
+    const resultado = await persistir()
+
+    expect(resultado.ok).toBe(true)
+    // Comportamento pré-1258 restaurado para configuração não intencional:
+    // sem HELPDESK_CLASSIFIER_URL o regex `ehSolicitacaoAlteracao` decide sozinho.
+    expect(gerenteAgentes.criarTarefa).not.toHaveBeenCalled()
+    // Retry corretivo NÃO é disparado com o classificador desligado.
+    expect(bridge.sendWithChain).not.toHaveBeenCalled()
+    expect(resultado.tarefa).toBeNull()
+    // Texto persistido INALTERADO (sem sufixo de confirmação de tarefa).
+    expect(insercoes[0]?.text).toBe("Basta abrir a tela Pedidos e usar a busca.")
+    // Métrica própria distinguindo de classifier_indisponivel (falha transiente).
+    const eventos = eventosConformidade(publicarHelpDesk)
+    expect(eventos).toHaveLength(1)
+    expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("classifier_desligado")
+    expect(classificador).toHaveBeenCalledTimes(1)
   })
 })
