@@ -6,7 +6,8 @@
 // (sem token e última pergunta = solicitação de alteração pelo detector
 // `ehSolicitacaoAlteracao`). União EXTENDIDA (subtarefa 3 — tarefa
 // helpdesk-classifier-intencao-llm-1, R4): mais três casos do vereditor LLM
-// pequeno — `classifier_sim` / `classifier_nao` / `classifier_indisponivel` —
+// pequeno — `classifier_sim` / `classifier_nao` / `classifier_indisponivel`
+// e, desde a tarefa helpdesk-classificador-desligado-1, `classifier_desligado` —
 // com os três casos antigos INTACTOS. Um ÚNICO evento por resposta persistida,
 // na mesma base de `helpdesk.tarefa_draft_falhou` (publicarHelpDesk), com
 // linha de log estruturado correspondente; falha no publish nunca altera o
@@ -249,10 +250,12 @@ describe("HelpDeskService — evento helpdesk.conformidade_contrato (subtarefa 2
     expect((eventos[0]?.payload as Record<string, unknown>).caso).toBe("classifier_indisponivel")
   })
 
-  it("união extendida aceita pelo schema shared: 3 casos antigos INTACTOS + 3 novos classifier_*", () => {
+  it("união extendida aceita pelo schema shared: 3 casos antigos INTACTOS + 4 classifier_*", () => {
     // Ordem e conteúdo exatos do contrato compartilhado — os três casos
-    // antigos de helpdesk-contrato-garantias permanecem intatos e os três
-    // novos casos do vereditor LLM foram aceitos pelo schema.
+    // antigos de helpdesk-contrato-garantias permanecem intatos, os três
+    // casos do vereditor LLM (tarefa 1258) seguem presentes e o caso
+    // ADITIVO `classifier_desligado` (tarefa helpdesk-classificador-
+    // desligado-1) foi aceito pelo schema.
     expect(CASOS_CONFORMIDADE_CONTRATO).toEqual([
       "contrato_valido",
       "contrato_tenant_rejeitado",
@@ -260,9 +263,10 @@ describe("HelpDeskService — evento helpdesk.conformidade_contrato (subtarefa 2
       "classifier_sim",
       "classifier_nao",
       "classifier_indisponivel",
+      "classifier_desligado",
     ])
     // Cada caso (antigo ou novo) valida no schema Zod do evento de
-    // conformidade — prova de que os 3 novos são aceitos pelo contrato.
+    // conformidade — prova de que todos são aceitos pelo contrato.
     for (const caso of CASOS_CONFORMIDADE_CONTRATO) {
       const parsed = helpDeskConformidadeContratoEventSchema.safeParse({
         type: "helpdesk.conformidade_contrato",
