@@ -21,6 +21,16 @@ export interface WorkerActivity {
    */
   toolResultCharsTotal: number | null
   estimatedPromptTokensMax: number | null
+  /**
+   * Observabilidade da sessão persistida para o painel (badge "sem atividade
+   * há Xmin / retomada n/2", tarefa task-p2-panel-badge). Campos ADITIVOS e
+   * derivados de colunas já persistentes em motor_agent_sessions (migrations
+   * 0026 e 0127) — nenhum cálculo novo, nenhum valor inventado.
+   * null = não há sessão ativa que cubra esta execução (deliberado).
+   */
+  lastActivityAt?: number | null
+  budgetResumeCount?: number | null
+  lastFailureSignature?: 'context_compaction' | 'output_limit' | 'run_timeout' | string | null
 }
 
 export interface MotorActivityDescription {
@@ -67,6 +77,10 @@ interface PersistedExecution extends RowDataPacket {
   heartbeat_at: Date | string
   tool_result_chars_total: number | string | null
   estimated_prompt_tokens_max: number | string | null
+  /** Colunas já persistentes em motor_agent_sessions (0026/0127); NULL sem sessão ativa. */
+  last_activity_at?: Date | string | null
+  budget_resume_count?: number | string | null
+  last_failure_signature?: string | null
 }
 
 interface DeployActivityRow extends RowDataPacket {
@@ -82,7 +96,7 @@ function epoch(value: Date | string | number | null | undefined): number | null 
 }
 
 function emptyWorker(role: WorkerRole): WorkerActivity {
-  return { role, active: false, model: null, executionId: null, taskId: null, subtaskId: null, phase: null, startedAt: null, lastHeartbeat: null, toolResultCharsTotal: null, estimatedPromptTokensMax: null }
+  return { role, active: false, model: null, executionId: null, taskId: null, subtaskId: null, phase: null, startedAt: null, lastHeartbeat: null, toolResultCharsTotal: null, estimatedPromptTokensMax: null, lastActivityAt: null, budgetResumeCount: null, lastFailureSignature: null }
 }
 
 function metricNumber(value: number | string | null | undefined): number | null {
@@ -135,6 +149,7 @@ export class WorkerActivityService {
                e.subtarefa_id, e.phase, COALESCE(ats.model, mas.model, e.model) AS model,
                mas.agent_id AS agent_id,
                mas.tool_result_chars_total, mas.estimated_prompt_tokens_max,
+               mas.last_activity_at, mas.budget_resume_count, mas.last_failure_signature,
                e.started_at, e.heartbeat_at
           FROM motor_active_executions e
           INNER JOIN tarefas t ON t.id = e.tarefa_id
@@ -183,11 +198,18 @@ export class WorkerActivityService {
       ...this.makeWorker(this.roleFor(execution.agent_id ?? undefined, execution.phase, execution.execution_id), execution.execution_id, execution.task_id, execution.subtask_id, execution.phase, execution.model, epoch(execution.started_at), epoch(execution.heartbeat_at)),
       toolResultCharsTotal: metricNumber(execution.tool_result_chars_total),
       estimatedPromptTokensMax: metricNumber(execution.estimated_prompt_tokens_max),
+      // Sessão persistida cobre a execução; sem linha em motor_agent_sessions
+      // (LEFT JOIN) as três colunas chegam NULL e ficam null deliberadamente.
+      lastActivityAt: epoch(execution.last_activity_at),
+      budgetResumeCount: metricNumber(execution.budget_resume_count),
+      lastFailureSignature: typeof execution.last_failure_signature === 'string' && execution.last_failure_signature.trim() !== '' ? execution.last_failure_signature : null,
     }
   }
 
   private makeWorker(role: WorkerRole, executionId: string, taskId: string, subtaskId: number | null, phase: string | null, model: string | null, startedAt: number | null, lastHeartbeat: number | null): WorkerActivity {
-    return { role, active: true, model: model?.trim() || null, executionId, taskId, subtaskId, phase, startedAt, lastHeartbeat, toolResultCharsTotal: null, estimatedPromptTokensMax: null }
+    // fromScheduler/deploy/persisted-base passam por aqui sem sessão persistida:
+    // os três campos novos ficam nulos deliberadamente (nunca inventar valor).
+    return { role, active: true, model: model?.trim() || null, executionId, taskId, subtaskId, phase, startedAt, lastHeartbeat, toolResultCharsTotal: null, estimatedPromptTokensMax: null, lastActivityAt: null, budgetResumeCount: null, lastFailureSignature: null }
   }
 
   private roleFor(agentId?: string, phase?: string, executionId?: string): WorkerRole {

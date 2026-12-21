@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { WorkerActivityService } from '../src/status/WorkerActivity.js'
+import { WorkerActivityService, workerActivitySignature } from '../src/status/WorkerActivity.js'
 
 function service(executions: any[] = [], rows: any[] = []) {
   const pool = { query: vi.fn().mockImplementation((sql: string) => [
@@ -155,5 +155,92 @@ describe('WorkerActivityService', () => {
     const result = await activity.getActivity()
 
     expect(result.motor.activity).toEqual(expect.objectContaining({ kind: 'git', taskIds: ['task-p12-909'] }))
+  })
+
+  // Painel badge "sem atividade há Xmin / retomada n/2" (tarefa painel-badge):
+  // exposição ADITIVA de campos já persistidos em motor_agent_sessions.
+  describe('exposição aditiva para o badge do painel (last_activity_at/budget_resume_count/last_failure_signature)', () => {
+    it('o SELECT passa a trazer as três colunas via LEFT JOIN existente com motor_agent_sessions (mas)', async () => {
+      // Precisa de ao menos uma execução persistida para o readPersistedExecutions rodar.
+      const { activity, pool } = service([], [{
+        execution_id: 'dev-sql-shape', task_id: 'task-sql', subtask_id: 5,
+        phase: 'development', model: null, agent_id: null,
+        started_at: new Date(1000), heartbeat_at: new Date(2000),
+      }])
+      await activity.getActivity()
+      const executionsSql = String(pool.query.mock.calls
+        .find(([sql]: [string]) => sql.includes('motor_active_executions'))?.[0] ?? '')
+      expect(executionsSql).toContain('mas.last_activity_at')
+      expect(executionsSql).toContain('mas.budget_resume_count')
+      expect(executionsSql).toContain('mas.last_failure_signature')
+      // A consulta continua sendo a mesma base: sem SQL novo, sem DDL.
+      expect(executionsSql).not.toMatch(/INSERT|UPDATE|ALTER|CREATE/i)
+    })
+
+    it('execução com sessão ativa projeta os três campos derivados das colunas persistentes', async () => {
+      const persisted = [{
+        execution_id: 'dev-persisted-2', task_id: 'task-badge', subtask_id: 9,
+        phase: 'development', model: 'modelo-dev', agent_id: 'project-agent',
+        started_at: new Date(1000), heartbeat_at: new Date(2000),
+        last_activity_at: new Date(3500), budget_resume_count: 2, last_failure_signature: 'context_compaction',
+      }]
+      const { activity } = service([], persisted)
+      await expect(activity.getActivity()).resolves.toEqual(expect.objectContaining({
+        workers: expect.arrayContaining([expect.objectContaining({
+          role: 'developer', active: true, taskId: 'task-badge', subtaskId: 9,
+          lastActivityAt: 3500, budgetResumeCount: 2, lastFailureSignature: 'context_compaction',
+        })]),
+      }))
+    })
+
+    it('sem sessão persistida (LEFT JOIN sem linha) os três campos retornam null deliberado — nunca inventar valor', async () => {
+      // Execução vigente cujo lease existe mas motor_agent_sessions não cobre a linha.
+      const persisted = [{
+        execution_id: 'monitor-no-session-1', task_id: 'task-nolease-sessao', subtask_id: null,
+        phase: 'monitor', model: null, agent_id: null,
+        started_at: new Date(1000), heartbeat_at: new Date(2000),
+        last_activity_at: null, budget_resume_count: null, last_failure_signature: null,
+      }]
+      const { activity } = service([], persisted)
+      await expect(activity.getActivity()).resolves.toEqual(expect.objectContaining({
+        workers: expect.arrayContaining([expect.objectContaining({
+          role: 'manager', active: true,
+          lastActivityAt: null, budgetResumeCount: null, lastFailureSignature: null,
+        })]),
+      }))
+    })
+
+    it('execuções do scheduler e de deploy também expõem os três campos como null (defaults)', async () => {
+      const { activity } = service([
+        { executionId: 'sched-1', taskId: 't-sched', startedAt: 10, lastHeartbeat: 20,
+          context: { agentId: 'project-agent', model: 'm-dev', phase: 'development' } },
+      ], [{ task_id: 'task-deploy-badge' }])
+
+      const result = await activity.getActivity()
+
+      for (const worker of result.workers) {
+        expect(worker.lastActivityAt ?? null).toBeNull()
+        expect(worker.budgetResumeCount ?? null).toBeNull()
+        expect(worker.lastFailureSignature ?? null).toBeNull()
+      }
+    })
+
+    it('a assinatura estável continua estável com os campos novos presentes ou ausentes', async () => {
+      // Regressão do consumidor realtime: snapshot serializável e determinístico.
+      const withSession = service([], [{
+        execution_id: 'dev-signature-1', task_id: 'task-sig', subtask_id: 3,
+        phase: 'development', model: 'modelo-dev', agent_id: 'project-agent',
+        started_at: new Date(1000), heartbeat_at: new Date(2000),
+        last_activity_at: new Date(3500), budget_resume_count: 1, last_failure_signature: 'run_timeout',
+      }])
+      const withoutSession = service([], [])
+
+      const snapshotWithSession = await withSession.activity.getActivity()
+      const snapshotEmpty = await withoutSession.activity.getActivity()
+
+      // Duas leituras do mesmo estado → mesma assinatura; estados diferentes → assinaturas diferentes.
+      expect(workerActivitySignature(snapshotWithSession)).toBe(workerActivitySignature(await withSession.activity.getActivity()))
+      expect(workerActivitySignature(snapshotWithSession)).not.toBe(workerActivitySignature(snapshotEmpty))
+    })
   })
 })
