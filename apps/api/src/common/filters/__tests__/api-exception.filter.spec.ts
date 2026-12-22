@@ -115,7 +115,7 @@ describe("ApiExceptionFilter", () => {
 
     expect(response.status).toHaveBeenCalledWith(400)
     const corpo = response.json.mock.calls[0]?.[0] as Record<string, unknown>
-    expect(corpo.code).toBe("VALIDATION_ERROR")
+    expect(corpo.code).toBe("BAD_REQUEST")
     expect(corpo.message).toBe("Campo inválido")
     expect(JSON.stringify(corpo)).not.toContain("stack")
     expect(corpo.details).not.toHaveProperty("stack")
@@ -181,7 +181,7 @@ describe("ApiExceptionFilter", () => {
 
     expect(response.status).toHaveBeenCalledWith(400)
     expect(response.json).toHaveBeenCalledWith({
-      code: "VALIDATION_ERROR",
+      code: "BAD_REQUEST",
       message: "Campo inválido",
       details: "Campo inválido",
     })
@@ -251,13 +251,14 @@ describe("ApiExceptionFilter", () => {
 
     expect(response.status).toHaveBeenCalledWith(400)
     expect(response.json).toHaveBeenCalledWith({
-      code: "VALIDATION_ERROR",
+      code: "BAD_REQUEST",
       message: "Campo inválido",
       details: "Campo inválido",
     })
+    // A chave canônica (task-p1-815) prefixa método + /api e mantém `:id`.
     expect(criarTarefaErro).toHaveBeenCalledWith(expect.objectContaining({
       projetoId: 23,
-      endpoint: "/clientes/:id",
+      endpoint: "GET /api/clientes/:id",
       method: "get",
       status: 400,
     }))
@@ -280,6 +281,26 @@ describe("ApiExceptionFilter", () => {
     expect(criarTarefaErro).not.toHaveBeenCalled()
   })
 
+  it("não registra tarefa para 400 de validação de entrada (com marcador)", async () => {
+    const criarTarefaErro = vi.fn().mockResolvedValue(undefined)
+    const filtro = new ApiExceptionFilter(criarEnv(false), { criarTarefaErro })
+
+    filtro.catch(
+      new BadRequestException({
+        message: "Registro inválido",
+        details: [{ caminho: "slug", problema: "Too big" }],
+      }),
+      criarHost(criarResponse(), {
+        method: "post",
+        originalUrl: "/api/taqui/clientes",
+        scope: { projeto: { id: 23, slug: "taqui" } },
+      }),
+    )
+
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(criarTarefaErro).not.toHaveBeenCalled()
+  })
+
   it("usa o projeto do token quando o erro ocorre antes do scope", async () => {
     const criarTarefaErro = vi.fn().mockResolvedValue(undefined)
     const filtro = new ApiExceptionFilter(criarEnv(false), { criarTarefaErro })
@@ -293,7 +314,7 @@ describe("ApiExceptionFilter", () => {
 
     expect(criarTarefaErro).toHaveBeenCalledWith(expect.objectContaining({
       projetoId: 41,
-      endpoint: "/api/clientes",
+      endpoint: "POST /api/clientes",
     }))
   })
 

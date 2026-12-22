@@ -290,6 +290,33 @@ export {
   sendChatMessageResultSchema,
 } from "./chat"
 
+// Relato de erro (contrato único front↔back — task-p1-815)
+export {
+  errorReportUsuarioSchema,
+  errorReportOrigemSchema,
+  errorReportErroSchema,
+  errorReportRequestSchema,
+  errorReportResultSchema,
+  CODIGO_ERRO_VALIDACAO,
+  CODIGOS_DE_VALIDACAO,
+  RECURSOS_SEM_SLUG,
+  erroReportavel,
+  montarEndpointCanonico,
+  PREFIXO_TITULO_TAREFA_ERRO,
+  LIMITE_TITULO_TAREFA_ERRO,
+  tituloTarefaErro,
+} from "./error-report"
+export type {
+  ErrorReportUsuario,
+  ErrorReportOrigem,
+  ErrorReportErro,
+  ErrorReportRequest,
+  ErrorReportResult,
+  ErroReportavelInput,
+  ErroReportavelResultado,
+  MontarEndpointCanonicoInput,
+} from "./error-report"
+
 // Normalizador de conteúdo de chat (JSON → texto legível)
 export { normalizeChatContent } from "./chat-normalizer"
 

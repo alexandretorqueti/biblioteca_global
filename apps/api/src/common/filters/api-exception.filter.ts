@@ -11,6 +11,7 @@ import {
   Inject,
 } from "@nestjs/common"
 import type { ApiError } from "@biblioteca-global/shared"
+import { CODIGO_ERRO_VALIDACAO, erroReportavel, montarEndpointCanonico } from "@biblioteca-global/shared"
 import { EnvService } from "../../config/env.service"
 import { redagirTexto, redagirValor } from "../logs"
 import { GESTAO_GLOBAL_TASKS_REPOSITORY } from "../types"
@@ -32,13 +33,43 @@ interface HttpResponse {
   json(body: unknown): HttpResponse
 }
 
+/**
+ * Código por status. O 400 NÃO vira `VALIDATION_ERROR` por padrão (task-p1-815):
+ * o CRUD genérico usa o mesmo status tanto para validação da entrada (Zod, com
+ * `details` estruturado) quanto para defeitos reais (FK inexistente, coluna
+ * desconhecida). Marcar todo 400 como validação esconderia defeito real da
+ * política `erroReportavel`, que decide se a ocorrência vira tarefa.
+ */
 const CODIGOS_POR_STATUS: Record<number, string> = {
-  400: "VALIDATION_ERROR",
+  400: "BAD_REQUEST",
   401: "UNAUTHORIZED",
   403: "FORBIDDEN",
   404: "NOT_FOUND",
   409: "CONFLICT",
+  422: CODIGO_ERRO_VALIDACAO,
   429: "RATE_LIMITED",
+}
+
+/**
+ * Código canônico da resposta (`ApiError.code`). O hint explícito vence: o
+ * payload pode trazer `code` próprio (contrato de módulo) ou a forma do
+ * ValidationPipe do Nest/Zod — `details`/`message` estruturados como lista de
+ * problemas (400/422 apenas). Sem marcador, vale a tabela por status.
+ */
+function codigoDoErro(status: number, corpo: unknown): string {
+  if (corpo !== null && typeof corpo === "object") {
+    const objeto = corpo as { code?: unknown; details?: unknown; message?: unknown }
+    if (typeof objeto.code === "string" && objeto.code.trim() !== "") {
+      return redagirTexto(objeto.code.trim())
+    }
+    if (
+      (status === 400 || status === 422) &&
+      (Array.isArray(objeto.details) || Array.isArray(objeto.message))
+    ) {
+      return CODIGO_ERRO_VALIDACAO
+    }
+  }
+  return CODIGOS_POR_STATUS[status] ?? `HTTP_${status}`
 }
 
 @Catch()
@@ -85,18 +116,10 @@ export class ApiExceptionFilter implements ExceptionFilter {
 
       // A exceção pode trazer `code` específico no próprio corpo (contrato de
       // módulo — ex.: 502 do gateway WhatsApp distingue config/indisponibilidade/
-      // endpoint). Quando presente e não vazio, vence a tabela por status;
-      // ausente, o comportamento é idêntico ao anterior (nenhum lançador hoje
-      // usa a chave `code` em corpo de HttpException).
-      const codeDoCorpo =
-        typeof corpo === "object" && corpo !== null && "code" in corpo
-          ? (corpo as { code: unknown }).code
-          : undefined
+      // endpoint) ou a forma do ValidationPipe (lista de problemas em
+      // `details`/`message`). Sem marcador, vale a tabela por status.
       const erro: ApiError = {
-        code:
-          typeof codeDoCorpo === "string" && codeDoCorpo.trim() !== ""
-            ? redagirTexto(codeDoCorpo)
-            : CODIGOS_POR_STATUS[status] ?? `HTTP_${status}`,
+        code: codigoDoErro(status, corpo),
         message: typeof mensagem === "string" ? redagirTexto(mensagem) : "Erro",
         details: exporDetalhes
           ? {
@@ -106,7 +129,7 @@ export class ApiExceptionFilter implements ExceptionFilter {
           : details,
       }
       response.status(status).json(erro)
-      this.registrarTarefa(request, status, erro.message, erro.details)
+      this.registrarTarefa(request, status, erro.code, erro.message, erro.details)
       return
     }
 
@@ -129,18 +152,36 @@ export class ApiExceptionFilter implements ExceptionFilter {
       details: exporDetalhes ? detalhesReais : undefined,
     }
     response.status(500).json(erro)
-    this.registrarTarefa(request, 500, erro.message, erro.details)
+    this.registrarTarefa(request, 500, erro.code, erro.message, erro.details)
   }
 
-  private registrarTarefa(request: ApiRequest, status: number, message: string, details: unknown): void {
-    // Decisão registrada (task-p1-815, 28/09): 404 NÃO abre tarefa — é erro de
-    // cliente (URL/resource inexistente), não defeito do sistema gerado.
-    if (status === 404) return
-    // O scope só é preenchido pelo ProjectScopeGuard. Em erros lançados por
+  private registrarTarefa(
+    request: ApiRequest,
+    status: number,
+    code: string,
+    message: string,
+    details: unknown,
+  ): void {
+    // Decisão task-p1-815 (28/09) + política do shared (subtarefa 2): só erro
+    // com indício de defeito real vira tarefa. 404/401/403/409/429 e
+    // validação de entrada ficam de fora — a mesma fonte única front↔back.
+    // O escopo só é preenchido pelo ProjectScopeGuard. Em erros lançados por
     // guards anteriores, o claim já validado ainda identifica o projeto.
     const projetoId = request.scope?.projeto.id ?? request.authClaims?.projetoId
-    const endpoint = request.route?.path ?? request.originalUrl ?? request.url
-    if (!this.tasksRepository || projetoId === undefined || !endpoint) return
+    const method = request.method ?? "HTTP"
+    // Caminho efetivamente chamado — a chave canônica precisa ser a MESMA que
+    // o front monta (senão a deduplicação por endpoint nunca casa).
+    const caminho = request.route?.path ?? request.originalUrl ?? request.url
+    if (!this.tasksRepository || projetoId === undefined || !caminho) return
+
+    const decisao = erroReportavel({ status, code, origem: { rota: caminho } })
+    if (!decisao.reportavel) return
+
+    const endpoint = montarEndpointCanonico({
+      method,
+      path: caminho,
+      slug: request.scope?.projeto.slug,
+    })
 
     // Promise.resolve().then também captura uma exceção síncrona de um mock ou
     // implementação defeituosa do repositório. O registro é deliberadamente
