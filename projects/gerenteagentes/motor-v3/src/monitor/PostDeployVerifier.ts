@@ -9,6 +9,16 @@ import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier.js'
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
+import {
+  classificarAlvoEfetivo,
+  gateConsistenteContraAlvos,
+  montarSecaoAlvosPosDeploy,
+  rotuloAlvoParaEvento,
+  sanitizarVereditoPostDeploy,
+  textoDoVeredito,
+  type AlvoEfetivoPosDeploy,
+} from './PostDeployTargetResolution.js'
+import { SELECT_CAMPOS_CADASTRO_DB, type RowBrutoCadastroDb } from '../deploy/ProjectDbResolution.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
@@ -188,6 +198,7 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     \`nome\` varchar(200) NOT NULL,
     \`slug\` varchar(100) NOT NULL,
     \`agente_id\` bigint unsigned DEFAULT NULL,
+    \`plataforma_projeto_id\` bigint unsigned DEFAULT NULL,
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`projetos_captados_slug_unique\` (\`slug\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
@@ -296,6 +307,12 @@ interface BatchTaskContext extends RowDataPacket {
   titulo: string
   descricao: string
   projeto_id: number
+  /**
+   * Projeto de plataforma (`core.projetos.id`) mapeado no catálogo — fonte do
+   * cadastro de banco (`db_*`) resolvido pela subtarefa 6 (alvo efetivo da
+   * verificação). Nulo ⇒ sem mapeamento (alvo não resolvido).
+   */
+  plataforma_projeto_id: number | null
   project_slug: string
   repo_path: string
   /** Agente do projeto (mesma fonte do monitor de bloqueios). */
@@ -321,6 +338,7 @@ export const BATCH_TASKS_SQL = `
               t.titulo,
               t.descricao,
               t.projeto_id,
+              pc.plataforma_projeto_id,
               pc.slug AS project_slug,
               pmc.repo_path,
               COALESCE(NULLIF(a.openclaw_agent_id,''), 'biblioteca-global') AS agent_id,
@@ -917,6 +935,14 @@ export class PostDeployVerifier {
       return
     }
 
+    // ── Alvo efetivo de banco por tarefa (subtarefa 6 — morte do falso-consistente) ──
+    // O verificador só pode atestar consistência contra o banco que o runtime
+    // consulta: o cadastro `core.projetos.db_*` é resolvido pelo ponto único da
+    // subtarefa 5 (classificarCadastroDbProjeto). Incidente 2026-12-22: a
+    // verificação 550 confirmou `prestadores` em `projeto_6241` (convenção)
+    // enquanto o CRUD consulta o externo `bdportalemp` — CONSISTENTE mentiroso.
+    const alvos = await this.resolverAlvosEfetivos(tasks)
+
     // ── Resgate de veredito órfão (subtarefa 2277) ────────────────────────
     // Mensagem marcada pela retomada level-triggered (bootScan/resume) para um
     // órfão da primeira rodada: o processo morreu, mas a sessão do Console pode
@@ -930,7 +956,7 @@ export class PostDeployVerifier {
     // re-execução. O re-drive único é garantido porque toda execução concluída
     // persiste verdict_json — e o predicate órfão exige verdict_json IS NULL.
     if (message.payload?.orphan_resume === true) {
-      const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId)
+      const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId, alvos)
       if (rescued) return
     }
 
@@ -950,6 +976,10 @@ export class PostDeployVerifier {
       commits: context.commits,
       testRuns: context.testRuns,
       deployDiagnostics: context.diagnostics,
+      // Seção autoritativa com o alvo resolvido por tarefa (o resolver garante
+      // a presença dela no texto final mesmo quando o template DB não tem o
+      // marcador — mesmo padrão do postDeployProtocolGuard).
+      alvos: montarSecaoAlvosPosDeploy(alvos),
     })
 
     // Carrega cadeia MONITOR do projeto e registra execução ativa do monitor.
@@ -1107,8 +1137,35 @@ export class PostDeployVerifier {
         }
       }
 
-      // Parse do veredito
-      const verdict = parsePostDeployVerdict(result.response ?? '')
+      // Parse do veredito — todo texto do modelo passa pelo backstop de
+      // credenciais ANTES de qualquer persistência/evento/chat (subtarefa 6:
+      // "nenhuma credencial em logs/eventos/chat").
+      let verdict = sanitizarVereditoPostDeploy(parsePostDeployVerdict(result.response ?? ''))
+
+      // Gate do alvo efetivo (subtarefa 6): CONSISTENTE só sobrevive com os
+      // efeitos provados no banco resolvido pelo cadastro. Sem prova (ou com
+      // cadastro incompleto, onde o destino é irresolúvel), o veredito é
+      // rebaixado para INCONCLUSIVO VISÍVEL — o ciclo de retry/notificação do
+      // INCONCLUSIVO cuida do resto; nunca CONSISTENTE falso.
+      if (verdict.status === 'CONSISTENTE') {
+        const gate = gateConsistenteContraAlvos(textoDoVeredito(verdict), alvos)
+        if (!gate.ok) {
+          verdict = {
+            ...verdict,
+            status: 'INCONCLUSIVO',
+            bloqueioAlvo: { reasonCode: gate.reasonCode, motivos: gate.motivos },
+          }
+          await this.safeRecord(batchId, 'postdeploy_consistente_bloqueado_alvo', {
+            reasonCode: gate.reasonCode,
+            motivos: gate.motivos,
+            alvos: alvos.map(rotuloAlvoParaEvento),
+          })
+          console.warn(
+            `[PostDeployVerifier] CONSISTENTE bloqueado pelo gate de alvo (batch ${batchId}, ${gate.reasonCode}): ` +
+            gate.motivos.join(' | '),
+          )
+        }
+      }
 
       // Formato ≠ capacidade: veredito parseável sem ::DONE:: é EVIDÊNCIA.
       // Com o rebrief da subtarefa 2, violação de protocolo não apaga a última
@@ -1661,6 +1718,7 @@ export class PostDeployVerifier {
     tasks: BatchTaskContext[],
     message: QueueMessage,
     operationId: string,
+    alvos: AlvoEfetivoPosDeploy[],
   ): Promise<boolean> {
     if (!this.rescueConsoleApi) return false
 
@@ -1683,8 +1741,30 @@ export class PostDeployVerifier {
     }
     if (!lastResponse || lastResponse.trim() === '') return false
 
-    const verdict = parsePostDeployVerdict(lastResponse)
+    const verdict = sanitizarVereditoPostDeploy(parsePostDeployVerdict(lastResponse))
     if (!verdict.parseable) return false
+
+    // Gate do alvo efetivo também no resgate (subtarefa 6): o veredito
+    // sobrevivente da sessão sofre a mesma regra — CONSISTENTE sem prova no
+    // banco resolvido é rebaixado a INCONCLUSIVO (o fluxo acima de re-execução
+    // fica para o retry do applyVerdict, com o alvo no prompt).
+    if (verdict.status === 'CONSISTENTE') {
+      const gate = gateConsistenteContraAlvos(textoDoVeredito(verdict), alvos)
+      if (!gate.ok) {
+        verdict.status = 'INCONCLUSIVO'
+        verdict.bloqueioAlvo = { reasonCode: gate.reasonCode, motivos: gate.motivos }
+        await this.safeRecord(batchId, 'postdeploy_consistente_bloqueado_alvo', {
+          reasonCode: gate.reasonCode,
+          motivos: gate.motivos,
+          alvos: alvos.map(rotuloAlvoParaEvento),
+          origem: 'resgate_orfao',
+        })
+        console.warn(
+          `[PostDeployVerifier] CONSISTENTE resgatado bloqueado pelo gate de alvo (batch ${batchId}, ${gate.reasonCode}): ` +
+          gate.motivos.join(' | '),
+        )
+      }
+    }
 
     // Resgate: veredito sobrevivente aplicado SEM nova missão. retry_count
     // preservado (0 — órfão de primeira rodada); persistVerification fecha o
@@ -2034,6 +2114,89 @@ export class PostDeployVerifier {
   private async loadBatchTasks(batchId: string): Promise<BatchTaskContext[]> {
     const [rows] = await this.pool.query<BatchTaskContext[]>(BATCH_TASKS_SQL, [batchId])
     return rows
+  }
+
+  /**
+   * Resolve o banco EFETIVO do runtime por grupo de tarefas do batch (subtarefa
+   * 6 — morte do falso-consistente): cadastro `core.projetos.db_*` lido pelo
+   * MESMO ponto canônico da subtarefa 5 (`classificarCadastroDbProjeto`, via
+   * `classificarAlvoEfetivo`) — nunca a convenção `projeto_<id>` presumida.
+   *
+   * Casos (regras espelhadas da TestGateService, mesma tarefa):
+   * - sem mapeamento `plataforma_projeto_id` ⇒ `nao-resolvido` (visível);
+   * - core ilegível ⇒ `gerenciado` por convenção COM aviso no rótulo
+   *   (limitação de ambiente não trava a auditoria — nunca silencioso);
+   * - cadastro completo ⇒ `externo` (host/porta/database do cadastro);
+   * - cadastro parcial ⇒ `incompleto` (falha visível, sem fallback);
+   * - sem cadastro ⇒ `gerenciado` pela convenção (destino correto neste caso).
+   *
+   * Nunca lança: erro de leitura vira alvo-classificado com aviso visível; o gate do
+   * veredito e o prompt recebem a resultante.
+   */
+  private async resolverAlvosEfetivos(tasks: BatchTaskContext[]): Promise<AlvoEfetivoPosDeploy[]> {
+    const coreDatabase = process.env.MOTOR_CORE_DATABASE || 'core'
+    const hostLocal = process.env.MOTOR_MYSQL_HOST || process.env.MYSQL_HOST || 'host.docker.internal'
+    const portaLocal = Number(process.env.MOTOR_MYSQL_PORT || process.env.MYSQL_PORT || 3308) || 3308
+
+    interface Grupo {
+      plataformaProjetoId: number | null
+      taskIds: string[]
+    }
+    const grupos = new Map<string, Grupo>()
+    for (const task of tasks) {
+      const pid = Number(task.plataforma_projeto_id ?? 0)
+      const chave = Number.isInteger(pid) && pid > 0 ? `p:${pid}` : 'sem-mapeamento'
+      const grupo = grupos.get(chave) ?? { plataformaProjetoId: chave === 'sem-mapeamento' ? null : pid, taskIds: [] }
+      grupo.taskIds.push(task.task_id)
+      grupos.set(chave, grupo)
+    }
+
+    const alvos: AlvoEfetivoPosDeploy[] = []
+    for (const grupo of grupos.values()) {
+      if (grupo.plataformaProjetoId === null) {
+        alvos.push(classificarAlvoEfetivo({
+          plataformaProjetoId: null,
+          rowCadastro: undefined,
+          hostLocal,
+          portaLocal,
+          taskIds: grupo.taskIds,
+        }))
+        continue
+      }
+      let rowCadastro: RowBrutoCadastroDb | undefined
+      let coreIlegivel = false
+      try {
+        const [rows] = await this.pool.query<Array<RowDataPacket & RowBrutoCadastroDb>>(
+          `SELECT ${SELECT_CAMPOS_CADASTRO_DB} FROM \`${coreDatabase}\`.projetos WHERE id = ?`,
+          [grupo.plataformaProjetoId],
+        )
+        rowCadastro = rows[0]
+      } catch (error) {
+        coreIlegivel = true
+        console.warn(
+          `[PostDeployVerifier] [aviso:core-ilegivel] não foi possível ler o cadastro de banco em ` +
+          `${coreDatabase}.projetos para o projeto ${grupo.plataformaProjetoId} ` +
+          `(${error instanceof Error ? error.message : String(error)}) — a verificação usará a convenção ` +
+          'com aviso VISÍVEL; se este projeto tem cadastro externo, o veredito precisa ser revalidado num ambiente com acesso ao core.',
+        )
+      }
+      const alvo = classificarAlvoEfetivo({
+        plataformaProjetoId: grupo.plataformaProjetoId,
+        rowCadastro,
+        coreIlegivel,
+        hostLocal,
+        portaLocal,
+        taskIds: grupo.taskIds,
+      })
+      if (alvo.tipo === 'incompleto') {
+        console.warn(
+          `[PostDeployVerifier] [aviso:cadastro-incompleto] projeto ${grupo.plataformaProjetoId}: ` +
+          `campos ausentes ${alvo.camposAusentes.join(', ')} — CONSISTENTE será bloqueado (nunca fallback para a convenção).`,
+        )
+      }
+      alvos.push(alvo)
+    }
+    return alvos
   }
 
   private async buildContext(batchId: string, tasks: BatchTaskContext[]) {

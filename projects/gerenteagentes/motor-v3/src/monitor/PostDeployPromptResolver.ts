@@ -43,6 +43,15 @@ export interface PostDeployPromptMarkers {
     started_at: Date | null
     finished_at: Date | null
   }
+  /**
+   * Seção com os alvos de banco efetivos resolvidos pelo cadastro (subtarefa 6
+   * — cadastro-banco-projeto-canonical-1). Quando o template ativo não contém
+   * o marcador `**ALVOSBANCOPROJETO**`, a seção é ACRESCIDA ao texto final
+   * (mesmo padrão do postDeployProtocolGuard): a verificação precisa saber ONDE
+   * conferir os efeitos — o falso-consistente de 2026-12-22 conferiu o lugar
+   * errado porque o prompt nunca nomeava o destino do runtime.
+   */
+  alvos?: string
 }
 
 export interface ResolvedPostDeployPrompt {
@@ -82,7 +91,15 @@ export class PostDeployPromptResolver {
       '**COMMITS**': this.renderCommits(markers.commits),
       '**TESTRUNS**': this.renderTestRuns(markers.testRuns),
       '**DIAGNOSTICOS**': this.renderDiagnostics(markers.deployDiagnostics),
+      ...(markers.alvos ? { '**ALVOSBANCOPROJETO**': markers.alvos } : {}),
     })
+    // Alvo efetivo garantido no texto mesmo com template DB atrasado/marcador
+    // ausente (subtarefa 6). Aplicado ANTES do guard de protocolo para que
+    // prompts_execucoes.prompt_final reflita exatamente o texto enviado.
+    const alvosTemplateAusente = Boolean(markers.alvos) && !String(row.texto).includes('**ALVOSBANCOPROJETO**')
+    const comAlvos = alvosTemplateAusente
+      ? `${rendered}\n\n${markers.alvos}`
+      : rendered
     // Invariante da família 7510a9b9 (incidente batch 1929, 2026-12-15): o
     // template gerenciado substitui qualquer header hardcoded, mas o contrato
     // de conclusão ("::DONE::" na última linha) é invariante dele — o gate
@@ -91,8 +108,8 @@ export class PostDeployPromptResolver {
     // template não o traz. Aplicado APÓS o render e ANTES da auditoria para
     // que prompts_execucoes.prompt_final reflita exatamente o texto enviado
     // (ensino garantido mesmo com template DB atrasado — migration 0137).
-    const guard = postDeployProtocolGuard(rendered)
-    const text = guard.length ? `${rendered}\n\n### Protocolo de conclusão\n${guard.join('\n')}` : rendered
+    const guard = postDeployProtocolGuard(comAlvos)
+    const text = guard.length ? `${comAlvos}\n\n### Protocolo de conclusão\n${guard.join('\n')}` : comAlvos
     const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT INTO prompts_execucoes
          (prompt_id, versao_id, contrato_versao_id, chave, tarefa_id, fallback_usado, created_at)
