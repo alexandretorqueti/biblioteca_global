@@ -1,5 +1,8 @@
 -- Validação pós-importação do Administrador Global.
--- Este arquivo é somente leitura e deve ser executado pelo Motor em projeto_6241.
+-- Este arquivo é somente leitura e deve ser executado pelo Motor no banco REAL do
+-- projeto sistema-adm-global, resolvido do cadastro canônico em core.projetos.db_*
+-- (com cadastro externo a convenção projeto_<id> é PROIBIDA — tarefa
+-- cadastro-banco-projeto-canonical-1, 2026-12-22).
 -- O Dashboard consulta /circulares sem filtro de ativo; circulares legadas
 -- inativas não podem existir no destino porque o importador seleciona Ativo = 1.
 

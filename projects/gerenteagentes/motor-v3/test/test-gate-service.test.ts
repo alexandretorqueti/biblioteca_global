@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { TestGateService } from '../src/testing/TestGateService.js'
+import { CadastroDbProjetoNaoResolvidoError } from '../src/deploy/ProjectDbResolution.js'
 import type { TestFailureRecord, TestGateInput, TestRunResult } from '../src/testing/TestGateService.js'
 import type { Pool, RowDataPacket } from 'mysql2/promise'
 
@@ -133,13 +134,26 @@ describe('TestGateService', () => {
       return { pool: { query } as unknown as Pool, query }
     }
 
+    type AlvoDryRun = Awaited<ReturnType<ExposedGate['resolveTargetPool']>>
+    function alvoPool(alvo: AlvoDryRun) {
+      if ('pool' in alvo) return alvo
+      throw new Error(`esperava pool, recebi ${JSON.stringify(alvo)}`)
+    }
+
+    const cadastroExternoCompleto = {
+      db_host: 'dbaas.bdportalemp.example', db_port: 3306,
+      db_database: 'bdportalemp', db_user: 'portal',
+      db_password_criptografado: 'aWlpaWk=:tag==:Y2lwaGVy82VjdA==',
+    }
+
     it('usa o banco do projeto quando há mapeamento e schema provisionado', async () => {
       const { pool, query } = mockMotorPool([
         [{ plataforma_projeto_id: 8496 }],
+        [], // sem linha em core.projetos ⇒ sem cadastro ⇒ convenção (resolutor canônico)
         [{ SCHEMA_NAME: 'projeto_8496' }],
       ])
       const gate = new ExposedGate(pool)
-      const target = await gate.resolveTargetPool(13)
+      const target = alvoPool(await gate.resolveTargetPool(13))
       try {
         expect(target.owned).toBe(true)
         expect(target.pool).not.toBe(pool)
@@ -147,6 +161,8 @@ describe('TestGateService', () => {
         expect(config.database).toBe('projeto_8496')
         expect(query.mock.calls[0]![0]).toContain('projetos_captados')
         expect(query.mock.calls[0]![1]).toEqual([13])
+        expect(String(query.mock.calls[1]![0])).toContain('core')
+        expect(query.mock.calls[1]![1]).toEqual([8496])
       } finally {
         if (target.owned) await target.pool.end().catch(() => undefined)
       }
@@ -155,7 +171,7 @@ describe('TestGateService', () => {
     it('mantém o pool do motor quando o projeto não tem plataforma_projeto_id', async () => {
       const { pool } = mockMotorPool([[{ plataforma_projeto_id: null }]])
       const gate = new ExposedGate(pool)
-      const target = await gate.resolveTargetPool(12)
+      const target = alvoPool(await gate.resolveTargetPool(12))
       expect(target.owned).toBe(false)
       expect(target.pool).toBe(pool)
     })
@@ -164,9 +180,10 @@ describe('TestGateService', () => {
       const { pool } = mockMotorPool([
         [{ plataforma_projeto_id: 9999 }],
         [],
+        [],
       ])
       const gate = new ExposedGate(pool)
-      const target = await gate.resolveTargetPool(99)
+      const target = alvoPool(await gate.resolveTargetPool(99))
       expect(target.owned).toBe(false)
       expect(target.pool).toBe(pool)
     })
@@ -174,9 +191,68 @@ describe('TestGateService', () => {
     it('mantém o pool do motor quando o projeto não existe em projetos_captados', async () => {
       const { pool } = mockMotorPool([[]])
       const gate = new ExposedGate(pool)
-      const target = await gate.resolveTargetPool(1234)
+      const target = alvoPool(await gate.resolveTargetPool(1234))
       expect(target.owned).toBe(false)
       expect(target.pool).toBe(pool)
+    })
+
+    it('pula o dry-run com skip classificado VISÍVEL quando há cadastro externo (2026-12-22)', async () => {
+      const { pool, query } = mockMotorPool([
+        [{ plataforma_projeto_id: 6241 }],
+        [cadastroExternoCompleto],
+      ])
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const gate = new ExposedGate(pool)
+      try {
+        const target = await gate.resolveTargetPool(77)
+        expect('skipExterno' in target && target.skipExterno).toBe(true)
+        const motivo = 'skipExterno' in target ? target.motivo : ''
+        expect(motivo).toContain('banco EXTERNO')
+        expect(motivo).toContain('bdportalemp')
+        // A convenção projeto_6241 NÃO é aberta como pool: nenhuma query de
+        // schemata roda depois da classificação 'externo'.
+        expect(query.mock.calls.some(call => String(call[0]).includes('schemata'))).toBe(false)
+        expect(logSpy.mock.calls.map(call => String(call[0])).some(line => line.includes('[skip:banco-externo]'))).toBe(true)
+      } finally {
+        logSpy.mockRestore()
+      }
+    })
+
+    it('falha visivelmente (sem fallback) quando o cadastro externo está incompleto', async () => {
+      const { pool, query } = mockMotorPool([
+        [{ plataforma_projeto_id: 6241 }],
+        [{ db_host: 'dbaas.bdportalemp.example', db_port: null, db_database: null, db_user: null, db_password_criptografado: null }],
+      ])
+      const gate = new ExposedGate(pool)
+      const target = await gate.resolveTargetPool(77)
+      expect('falhaCadastro' in target && target.falhaCadastro).toBe(true)
+      const motivo = 'falhaCadastro' in target ? target.motivo : ''
+      expect(motivo).toContain('incompleto')
+      expect(motivo).toContain('dbPort')
+      // nunca cai na convenção quando há cadastro parcial
+      expect(query.mock.calls.some(call => String(call[0]).includes('schemata'))).toBe(false)
+    })
+
+    it('com core ilegível mantém a convenção legado com warning VISÍVEL', async () => {
+      const query = vi.fn()
+      query.mockResolvedValueOnce([[{ plataforma_projeto_id: 8496 }], []] as [RowDataPacket[], unknown])
+      query.mockRejectedValueOnce(new Error("SELECT command denied to user 'biblioteca' for table 'projetos'"))
+      query.mockResolvedValueOnce([[{ SCHEMA_NAME: 'projeto_8496' }], []] as [RowDataPacket[], unknown])
+      const pool = { query } as unknown as Pool
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const gate = new ExposedGate(pool)
+      let createdPool: Pool | null = null
+      try {
+        const target = alvoPool(await gate.resolveTargetPool(13))
+        expect(target.owned).toBe(true)
+        createdPool = target.pool
+        const config = (target.pool as unknown as { pool: { config: { connectionConfig: { database: string } } } }).pool.config.connectionConfig
+        expect(config.database).toBe('projeto_8496')
+        expect(warnSpy.mock.calls.map(call => String(call[0])).some(line => line.includes('[aviso:core-ilegivel]'))).toBe(true)
+      } finally {
+        warnSpy.mockRestore()
+        await createdPool?.end().catch(() => undefined)
+      }
     })
   })
 
@@ -196,6 +272,7 @@ describe('TestGateService', () => {
     it('abre o banco do projeto da migration quando há mapeamento e schema provisionado', async () => {
       const { pool, query } = mockMotorPool([
         [{ plataforma_projeto_id: 640 }],
+        [], // sem cadastro em core.projetos ⇒ convenção permitida
         [{ SCHEMA_NAME: 'projeto_640' }],
       ])
       const gate = new ExposedGate(pool)
@@ -223,6 +300,7 @@ describe('TestGateService', () => {
       const { pool } = mockMotorPool([
         [{ plataforma_projeto_id: 9999 }],
         [],
+        [],
       ])
       const gate = new ExposedGate(pool)
       expect(await gate.resolveSlugPool('projeto-novo')).toBeNull()
@@ -232,6 +310,27 @@ describe('TestGateService', () => {
       const { pool } = mockMotorPool([[]])
       const gate = new ExposedGate(pool)
       expect(await gate.resolveSlugPool('inexistente')).toBeNull()
+    })
+
+    it('falha visível (sem pool errado) quando o projeto da migration tem cadastro externo', async () => {
+      const { pool } = mockMotorPool([
+        [{ plataforma_projeto_id: 6241 }],
+        [{ db_host: 'dbaas.bdportalemp.example', db_port: 3306, db_database: 'bdportalemp', db_user: 'portal', db_password_criptografado: 'aWk=:dGFn:Y3Q=' }],
+      ])
+      const gate = new ExposedGate(pool)
+      const error = await gate.resolveSlugPool('sistema-adm-global').catch((caught: unknown) => caught)
+      expect(error).toBeInstanceOf(CadastroDbProjetoNaoResolvidoError)
+      expect((error as CadastroDbProjetoNaoResolvidoError).codigo).toBe('DRYRUN_BANCO_EXTERNO')
+      expect((error as Error).message).toContain('banco EXTERNO')
+    })
+
+    it('falha visível quando o cadastro do projeto da migration está incompleto', async () => {
+      const { pool } = mockMotorPool([
+        [{ plataforma_projeto_id: 6241 }],
+        [{ db_host: 'h', db_port: null, db_database: null, db_user: null, db_password_criptografado: null }],
+      ])
+      const gate = new ExposedGate(pool)
+      await expect(gate.resolveSlugPool('sistema-adm-global')).rejects.toThrow(/incompleto/)
     })
   })
 })

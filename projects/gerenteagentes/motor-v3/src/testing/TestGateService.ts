@@ -9,6 +9,14 @@ import mysql from 'mysql2/promise'
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import { assertSafeNpmDirectory } from '../shared/worktreeGuard.js'
 import { MigrationDryRunError, MigrationDryRunExecutor, MigrationWatermarkError } from '../migrations/MigrationDryRunExecutor.js'
+import {
+  CadastroDbProjetoNaoResolvidoError,
+  classificarCadastroDbProjeto,
+  databasePorConvencao,
+  SELECT_CAMPOS_CADASTRO_DB,
+  type AlvoBancoProjeto,
+  type RowBrutoCadastroDb,
+} from '../deploy/ProjectDbResolution.js'
 
 const execAsync = promisify(exec)
 const gzipAsync = promisify(gzipCallback)
@@ -115,36 +123,52 @@ export class TestGateService {
     }
     // Dry-run de migrations: valida SQL adicionado em tabelas scratch antes de build/test.
     // Somente em pre_deploy e quando há baseCommitSha distinto do commitSha.
-    // O dry-run roda no BANCO DO PROJETO (projeto_<plataforma_projeto_id>), não no
-    // pool do motor — incidente tarefa 1023 (2026-10-22): ALTER TABLE sobre tabela
-    // criada em migration anterior falhava com errno 1146 porque a estrutura real
-    // só existe no banco do projeto (o mesmo alvo do ApplyProjectMigrationsCli).
+    // O dry-run roda no BANCO DO PROJETO, não no pool do motor — incidente
+    // tarefa 1023 (2026-10-22): ALTER TABLE sobre tabela criada em migration
+    // anterior falhava com errno 1146 porque a estrutura real só existe no
+    // banco do projeto (o mesmo alvo do ApplyProjectMigrationsCli).
     if (input.phase === 'pre_deploy' && input.baseCommitSha && input.baseCommitSha !== input.commitSha) {
-      const dryRunTarget = await this.dryRunTargetPool(input.projectId)
-      try {
-        // O banco alvo do dry-run segue o PROJETO DA MIGRATION (slug do
-        // diretório projects/<slug>), não o projeto da tarefa do gate
-        // (incidente tarefa 1097, 2026-11-20: tarefa do projeto
-        // biblioteca-global — banco projeto_1 vazio — adicionou migration do
-        // projeto gerenteagentes, cujo banco real é projeto_640; sem o
-        // resolver o modo diferencial falhava 1146 e o fallback de cadeia
-        // completa simulava o alvo errado).
-        const dryRun = new MigrationDryRunExecutor(
-          dryRunTarget.pool,
-          input.taskDatabaseId,
-          projectSlug => this.dryRunPoolForProjectSlug(projectSlug),
-        )
-        await dryRun.execute(input.workspacePath, input.baseCommitSha)
-      } catch (error) {
-        if (error instanceof MigrationDryRunError) {
-          return this.failWithMigrationDryRunError(input, error, startedAt, environment)
+      // Cadastro de banco (core.projetos.db_*, tarefa cadastro-banco-projeto-canonical-1):
+      // com cadastro EXTERNO o dry-run não roda contra a convenção projeto_<id>
+      // porque ela não é o banco do runtime — seria o falso-consistente que
+      // quebrou a tela de prestadores (2026-12-22). Skip classificado VISÍVEL,
+      // espelhando o SKIP do ApplyProjectMigrationsCli (o motor não altera
+      // banco externo sem decisão explícita); cadastro parcial falha o gate.
+      const alvo = await this.dryRunTargetPool(input.projectId)
+      if ('skipExterno' in alvo) {
+        // Linha de skip já emitida em dryRunTargetPool; build/test seguem normalmente.
+      } else if ('falhaCadastro' in alvo) {
+        return this.failWithCadastroDbError(input, alvo.motivo, startedAt, environment)
+      } else {
+        const dryRunTarget = alvo
+        try {
+          // O banco alvo do dry-run segue o PROJETO DA MIGRATION (slug do
+          // diretório projects/<slug>), não o projeto da tarefa do gate
+          // (incidente tarefa 1097, 2026-11-20: tarefa do projeto
+          // biblioteca-global — banco projeto_1 vazio — adicionou migration do
+          // projeto gerenteagentes, cujo banco real é projeto_640; sem o
+          // resolver o modo diferencial falhava 1146 e o fallback de cadeia
+          // completa simulava o alvo errado).
+          const dryRun = new MigrationDryRunExecutor(
+            dryRunTarget.pool,
+            input.taskDatabaseId,
+            projectSlug => this.dryRunPoolForProjectSlug(projectSlug),
+          )
+          await dryRun.execute(input.workspacePath, input.baseCommitSha)
+        } catch (error) {
+          if (error instanceof MigrationDryRunError) {
+            return this.failWithMigrationDryRunError(input, error, startedAt, environment)
+          }
+          if (error instanceof MigrationWatermarkError) {
+            return this.failWithMigrationWatermarkError(input, error, startedAt, environment)
+          }
+          if (error instanceof CadastroDbProjetoNaoResolvidoError) {
+            return this.failWithCadastroDbError(input, error.message, startedAt, environment)
+          }
+          throw error
+        } finally {
+          if (dryRunTarget.owned) await dryRunTarget.pool.end().catch(() => undefined)
         }
-        if (error instanceof MigrationWatermarkError) {
-          return this.failWithMigrationWatermarkError(input, error, startedAt, environment)
-        }
-        throw error
-      } finally {
-        if (dryRunTarget.owned) await dryRunTarget.pool.end().catch(() => undefined)
       }
     }
     let stdout = ''
@@ -236,10 +260,21 @@ export class TestGateService {
   }
 
   /**
-   * Resolve o pool alvo do dry-run de migrations: o banco do projeto
-   * (`projeto_<plataforma_projeto_id>`, mapeado em `projetos_captados`), que é
-   * onde o deploy aplica as migrations (ApplyProjectMigrationsCli) e onde as
-   * tabelas de migrations anteriores realmente existem.
+   * Resolve o pool alvo do dry-run de migrations a partir do banco do projeto,
+   * ALINHADO AO RESOLUTOR CANÔNICO (ProjectDbFactory.resolverConexao, tarefa
+   * cadastro-banco-projeto-canonical-1): o cadastro `core.projetos.db_*` é
+   * classificado primeiro; a convenção `projeto_<id>` só vale quando NÃO há
+   * cadastro algum.
+   *
+   * Resultados:
+   * - `{ pool, owned }` — pool onde o dry-run roda (convenção gerenciada ou,
+   *   no legado sem mapeamento/banco não provisionado, o pool do motor);
+   * - `{ skipExterno: true, motivo }` — projeto com cadastro externo completo:
+   *   o dry-run NÃO roda (rodar contra projeto_<id> seria falso-consistente —
+   *   foi exatamente o que quebrou a tela de prestadores em 2026-12-22) e o
+   *   skip é VISÍVEL (console + retorno discriminado);
+   * - `{ falhaCadastro: true, motivo }` — cadastro parcial: gate reprovado com
+   *   falha registrada (nunca fallback silencioso para a convenção).
    *
    * Incidente tarefa 1023 (2026-10-22): o dry-run usava o pool do motor
    * (projeto_640). `lembretes` (criada na 0000, já aplicada no banco do
@@ -252,7 +287,9 @@ export class TestGateService {
    * provisionado: mantém o pool do motor (comportamento legado — o dry-run
    * continua validando a sintaxe dos CREATE TABLE).
    */
-  protected async dryRunTargetPool(projectId: number): Promise<{ pool: Pool; owned: boolean }> {
+  protected async dryRunTargetPool(
+    projectId: number,
+  ): Promise<{ pool: Pool; owned: boolean } | { skipExterno: true; motivo: string } | { falhaCadastro: true; motivo: string }> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
       'SELECT plataforma_projeto_id FROM projetos_captados WHERE id = ?', [projectId],
     )
@@ -260,11 +297,65 @@ export class TestGateService {
     if (!Number.isInteger(plataformaProjetoId) || plataformaProjetoId <= 0) {
       return { pool: this.pool, owned: false }
     }
-    const database = `projeto_${plataformaProjetoId}`
+    const cadastro = await this.classificarCadastroDbPlataforma(plataformaProjetoId)
+    if (cadastro && cadastro.tipo === 'externo') {
+      const motivo =
+        `projeto ${projectId} (plataforma ${plataformaProjetoId}) tem cadastro de banco EXTERNO ` +
+        `${cadastro.host}:${cadastro.port}/${cadastro.database} em core.projetos.db_* — o dry-run de migrations ` +
+        `NÃO roda contra a convenção ${databasePorConvencao(plataformaProjetoId)} porque ela não é o banco do runtime; ` +
+        'validar/aplicar em banco externo exige decisão explícita (mesma regra do ApplyProjectMigrationsCli).'
+      console.log(`[TestGateService] dry-run de migrations: [skip:banco-externo] ${motivo}`)
+      return { skipExterno: true, motivo }
+    }
+    if (cadastro && cadastro.tipo === 'incompleto') {
+      return {
+        falhaCadastro: true,
+        motivo:
+          `Cadastro de banco do projeto ${plataformaProjetoId} (core.projetos) está incompleto — campos ausentes: ` +
+          `${cadastro.camposAusentes.join(', ')}. A convenção ${databasePorConvencao(plataformaProjetoId)} não se aplica ` +
+          'quando há cadastro; preencha todos os campos ou remova o cadastro.',
+      }
+    }
+    return (await this.poolProjetoPorConvencao(plataformaProjetoId)) ?? { pool: this.pool, owned: false }
+  }
+
+  /**
+   * Lê e classifica o cadastro `core.projetos.db_*` do projeto de plataforma
+   * (mesmas regras da ProjectDbFactory via `classificarCadastroDbProjeto`).
+   * `core` ilegível (permissão/schema ausente em ambientes sem o core na
+   * mesma instância) ⇒ `null` com warning VISÍVEL: mantém o comportamento
+   * legado de convenção em vez de travar o gate por limitação de ambiente.
+   */
+  private async classificarCadastroDbPlataforma(
+    plataformaProjetoId: number,
+  ): Promise<AlvoBancoProjeto | null> {
+    const coreDatabase = process.env.MOTOR_CORE_DATABASE || 'core'
+    interface RowCadastroDb extends RowDataPacket, RowBrutoCadastroDb {}
+    try {
+      const [rows] = await this.pool.query<RowCadastroDb[]>(
+        `SELECT ${SELECT_CAMPOS_CADASTRO_DB} FROM \`${coreDatabase}\`.projetos WHERE id = ?`,
+        [plataformaProjetoId],
+      )
+      return classificarCadastroDbProjeto(rows[0])
+    } catch (error) {
+      console.warn(
+        `[TestGateService] [aviso:core-ilegivel] não foi possível ler o cadastro de banco em ` +
+        `${coreDatabase}.projetos para o projeto ${plataformaProjetoId} ` +
+        `(${error instanceof Error ? error.message.slice(0, 200) : String(error)}) — ` +
+        'mantendo a convenção legado para o dry-run; se este projeto tem cadastro externo, ' +
+        'o dry-run precisa ser revalidado num ambiente com acesso ao core.',
+      )
+      return null
+    }
+  }
+
+  /** Pool do banco gerenciado por convenção (`projeto_<id>`); null se ainda não provisionado. */
+  private async poolProjetoPorConvencao(plataformaProjetoId: number): Promise<{ pool: Pool; owned: boolean } | null> {
+    const database = databasePorConvencao(plataformaProjetoId)
     const [schemas] = await this.pool.query<RowDataPacket[]>(
       'SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = ?', [database],
     )
-    if (schemas.length === 0) return { pool: this.pool, owned: false }
+    if (schemas.length === 0) return null
     const pool = mysql.createPool({
       host: process.env.MOTOR_MYSQL_HOST || process.env.MYSQL_HOST || 'host.docker.internal',
       port: Number(process.env.MOTOR_MYSQL_PORT || process.env.MYSQL_PORT || 3308),
@@ -283,6 +374,12 @@ export class TestGateService {
    * MigrationDryRunExecutor. Sem mapeamento (slug desconhecido ou
    * plataforma_projeto_id nulo) ou banco ainda não provisionado → null: o
    * executor mantém o pool do construtor (comportamento legado).
+   *
+   * Alinhamento ao resolutor (cadastro-banco-projeto-canonical-1): projeto da
+   * migration com cadastro EXTERNO ou PARCIAL não pode ser validado contra
+   * alvo errado — lança `CadastroDbProjetoNaoResolvidoError` (falha visível,
+   * registrada como falha do gate pelo runExclusive) em vez de devolver null
+   * (null silenciosamente simulava no pool do motor = falso-consistente).
    */
   protected async dryRunPoolForProjectSlug(projectSlug: string): Promise<{ pool: Pool; owned: boolean } | null> {
     const [rows] = await this.pool.query<RowDataPacket[]>(
@@ -290,21 +387,26 @@ export class TestGateService {
     )
     const plataformaProjetoId = Number(rows[0]?.['plataforma_projeto_id'] ?? 0)
     if (!Number.isInteger(plataformaProjetoId) || plataformaProjetoId <= 0) return null
-    const database = `projeto_${plataformaProjetoId}`
-    const [schemas] = await this.pool.query<RowDataPacket[]>(
-      'SELECT SCHEMA_NAME FROM information_schema.schemata WHERE SCHEMA_NAME = ?', [database],
-    )
-    if (schemas.length === 0) return null
-    const pool = mysql.createPool({
-      host: process.env.MOTOR_MYSQL_HOST || process.env.MYSQL_HOST || 'host.docker.internal',
-      port: Number(process.env.MOTOR_MYSQL_PORT || process.env.MYSQL_PORT || 3308),
-      user: process.env.MOTOR_MYSQL_USER || process.env.MYSQL_USER || 'biblioteca',
-      password: process.env.MOTOR_MYSQL_PASSWORD || process.env.MYSQL_PASSWORD || '',
-      database,
-      charset: 'utf8mb4',
-      connectionLimit: 2,
-    })
-    return { pool, owned: true }
+    const cadastro = await this.classificarCadastroDbPlataforma(plataformaProjetoId)
+    if (cadastro && cadastro.tipo === 'externo') {
+      throw new CadastroDbProjetoNaoResolvidoError(
+        'DRYRUN_BANCO_EXTERNO',
+        `dry-run de migrations abortado: o projeto da migration '${projectSlug}' (plataforma ${plataformaProjetoId}) ` +
+        `tem cadastro de banco EXTERNO ${cadastro.host}:${cadastro.port}/${cadastro.database} em core.projetos.db_*. ` +
+        `O motor não valida nem aplica migrations contra a convenção ${databasePorConvencao(plataformaProjetoId)} ` +
+        '(não é o banco do runtime); validar um banco externo exige decisão explícita.',
+      )
+    }
+    if (cadastro && cadastro.tipo === 'incompleto') {
+      throw new CadastroDbProjetoNaoResolvidoError(
+        'CADASTRO_DB_PROJETO_INCOMPLETA',
+        `dry-run de migrations abortado: cadastro de banco do projeto da migration '${projectSlug}' ` +
+        `(plataforma ${plataformaProjetoId}) está incompleto em core.projetos — campos ausentes: ` +
+        `${cadastro.camposAusentes.join(', ')}. Preencha todos os campos ou remova o cadastro; ` +
+        'a convenção projeto_<id> não se aplica quando há cadastro.',
+      )
+    }
+    return this.poolProjetoPorConvencao(plataformaProjetoId)
   }
 
   async failuresForRun(runId: number): Promise<TestFailureRecord[]> {
@@ -322,6 +424,36 @@ export class TestGateService {
       ...(row.source_line ? { sourceLine: Number(row.source_line) } : {}),
       rawExcerpt: row.raw_excerpt ?? '', occurrenceCount: Number(row.occurrence_count), classification: 'unclassified',
     }))
+  }
+
+  /**
+   * Falha estruturada e durável para cadastro de banco inválido no dry-run
+   * (parcial, ou projeto da migration externo/incompleto encontrado pelo
+   * resolver de slug). Registra um test_run com falha classificada — o gate
+   * reprova VISÍVEL em vez de validar contra alvo errado ou passar em silêncio
+   * (regra cadastro-banco-projeto-canonical-1: nunca fallback silencioso).
+   */
+  private async failWithCadastroDbError(
+    input: TestGateInput,
+    motivo: string,
+    startedAt: Date,
+    environment: { fingerprint: string; evidence: Record<string, unknown> },
+  ): Promise<TestRunResult> {
+    const failure: TestFailureRecord = {
+      fingerprint: createHash('sha256')
+        .update(`migration-cadastro-db|${input.projectId}|${motivo}`)
+        .digest('hex'),
+      suite: 'migration-dry-run/cadastro-db-projeto',
+      testCase: `projeto ${input.projectId}`,
+      errorType: 'CadastroDbProjetoInvalidoError',
+      normalizedMessage: motivo.slice(0, 2000),
+      sourceFile: 'apps/api/src/modules/crud/project-db.factory.ts',
+      sourceLine: 0,
+      rawExcerpt: motivo.slice(0, 4000),
+      occurrenceCount: 1,
+      classification: 'new',
+    }
+    return this.recordMigrationGateFailure(input, [failure], motivo, startedAt, environment)
   }
 
   /**
