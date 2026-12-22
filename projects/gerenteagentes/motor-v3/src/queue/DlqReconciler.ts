@@ -85,6 +85,18 @@ interface ClassifyResult {
   reason: string
   taskId: string | null
   blockId: number | null
+  /**
+   * Republicação com taskId corrigido (subtarefa 4, cadastro-banco-projeto-canonical-1):
+   * mensagens do scan antigo nasceram com taskId vazio e o QueueConsumer as
+   * rejeita como 'invalid-message' ANTES do handler — re-enfileirar o corpo
+   * intacto é alimentar o loop publicar→DLQ→re-enfileirar→arquivar da
+   * investigação 2026-12-22 (digital: motor_dlq_archive com
+   * deadLetterReason 'invalid-message'). Quando a verificação-alvo ainda está
+   * viva, o reconciler republica com taskId = batchId (o verificador é keyed
+   * por payload.batchId e ignora taskId no roteamento; o consumidor só exige
+   * valor não-vazio para auditoria/claim).
+   */
+  repairTaskId?: string
 }
 
 const ACTIVE_SUBTASK_STATUSES = ['pending', 'running', 'blocked', 'awaiting_clarification', 'analyzing'] as const
@@ -175,6 +187,7 @@ export class DlqReconciler {
     if (verdict.kind === 'recoverable') {
       await target.transport.publish(target.origin, {
         ...message,
+        ...(verdict.repairTaskId ? { taskId: verdict.repairTaskId } : {}),
         payload: {
           ...payload,
           dlqRequeueCount: (Number.isFinite(requeueCount) ? requeueCount : 0) + 1,
@@ -208,7 +221,18 @@ export class DlqReconciler {
       )
       const status = rows[0]?.status ?? null
       if (status === 'pending' || status === 'running') {
-        return { kind: 'recoverable', reason: `postdeploy_verification_${status}`, taskId: message.taskId ?? null, blockId: null }
+        // Mensagem presa com taskId vazio (scan pré-fix) seria rejeitada de
+        // novo pelo consumidor ('invalid-message') após o re-enqueue: o
+        // reconciler repara o taskId com o próprio batchId (subtarefa 4 —
+        // recuperação consciente das mensagens presas na DLQ pós-deploy).
+        const repairTaskId = typeof message.taskId === 'string' && message.taskId.length > 0 ? undefined : batchId
+        return {
+          kind: 'recoverable',
+          reason: `postdeploy_verification_${status}`,
+          taskId: message.taskId ?? null,
+          blockId: null,
+          ...(repairTaskId ? { repairTaskId } : {}),
+        }
       }
       return { kind: 'stale', reason: status ? `postdeploy_verification_${status}` : 'postdeploy_verification_absent', taskId: message.taskId ?? null, blockId: null }
     }

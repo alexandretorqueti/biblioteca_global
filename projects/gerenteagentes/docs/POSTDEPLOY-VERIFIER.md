@@ -100,10 +100,69 @@ após `bootScan()`:
   `resetStaleRunningVerification`, CAS `running→pending` vencido).
 - `resumePendingRetries` reemite a mensagem retry para as mesmas condições
   (cobre o caso em que a mensagem se perdeu antes do consumo).
-- **Anti-histórico:** tudo estritamente restrito a `retry_count>0` + janela de
-  48h — as ~54 linhas `pending` `retry_count=0` pré-fix permanecem intocadas
-  (limpeza é tarefa separada, fora do escopo).
+- **Órfão de primeira rodada** (`ORPHAN_FIRST_RUN_SQL`, subtarefa 2277): linha
+  `pending`/`running` com `retry_count=0` **sem veredito**, `updated_at`
+  vencido e sem lease viva — reemitida com `orphan_resume:true`; o consumidor
+  tenta o resgate do veredito pela sessão persistida antes de re-dirigir
+  execução.
+- **Promoção manual** (`MANUAL_PROMOTION_SQL`, subtarefa 4
+  cadastro-banco-projeto-canonical-1): linha `pending` com **veredito antigo
+  preservado** e `retry_count=0` — a forma natural de promover uma verificação
+  terminalizada de volta a `pending` (ex.: 552/494/488/485, 2026-12-22) não
+  casava com nenhum predicate anterior (clássico exige `retry_count>0`;
+  órfão exige `verdict_json IS NULL`). Mesmas três camadas conservadoras do
+  órfão: forma exclusiva (`verdict_json IS NOT NULL AND retry_count=0` — o
+  fluxo INCONCLUSIVO regrava `pending` sempre com `retry_count+1`),
+  `updated_at` vencido além de `staleRunningMinutes` (a coluna tem
+  `ON UPDATE CURRENT_TIMESTAMP`, então a própria promoção reinicia o relógio e
+  a linha ganha chance primeiro pelo caminho normal de mensagem) e lease viva
+  em `motor_active_executions` bloqueando o scan. A reemissão **não** liga
+  `orphan_resume` (o pedido do operador é verificação nova; o veredito velho é
+  substituído pelo novo no persist final). Idempotência: execução só ocorre
+  via claim CAS `pending→running` — redelivery da DLQ não duplica.
+- **TaskId das varreduras (fim do loop da DLQ):** `bootScan`/`resumePendingRetries`
+  publicam com `task_id` = tarefa primária do lote (subquery canônica
+  `COALESCE(NULLIF(t.external_id,''), t.id)` via `deploy_requests`), fallback
+  `batchId` — nunca vazio. Mensagem com `taskId` vazio era rejeitada pelo
+  `QueueConsumer` como `invalid-message` **antes** do handler, alimentando o
+  loop publicar→DLQ→re-enfileirar→arquivar (digital: `motor_dlq_archive` com
+  `deadLetterReason: 'invalid-message'`). O `DlqReconciler` (família
+  `postdeploy`) complementa: ao re-enfileirar mensagem recuperável com
+  `taskId` vazio, **repara** o campo com o `batchId` do payload.
+- **Anti-histórico:** tudo estritamente restrito à janela de 48h — linhas
+  antigas fora dela permanecem intocadas (limpeza é tarefa separada, fora do
+  escopo).
 - Execução viva (`running` com `updated_at` novo) nunca é tocada.
+
+### Caminho manual para linhas fora da janela de 48h
+
+Os três predicates operam apenas sobre batches `succeeded` concluídos nas
+últimas 48h (regra `db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)`). Para
+reverificar um lote mais antigo (ex.: 485/488/494 da investigação de
+2026-12-22, batches de 15-16/12), o caminho é a **re-injeção via outbox** — o
+`QueueConsumer` não consulta a janela:
+
+```sql
+-- 1) promover a linha (mantém verdict_json como evidência)
+UPDATE motor_postdeploy_verifications
+   SET status = 'pending', retry_count = 0
+ WHERE batch_id = '<batchId>';
+-- 2) publicar a mensagem retry no outbox (consumidor não consulta a janela 48h)
+INSERT INTO motor_outbox
+  (message_id, type, destination_queue, task_id, execution_id,
+   payload_json, timestamp, correlation_id, status, attempt)
+VALUES
+  (CONCAT('manual-reval-<batchId>-', UNIX_TIMESTAMP()), 'DEPLOY_BATCH_SUCCEEDED',
+   'motor.postdeploy', '<task_external_id>',
+   CONCAT('manual-reval-<batchId>-', UNIX_TIMESTAMP()),
+   JSON_OBJECT('batchId', '<batchId>', 'retry', true),
+   UTC_TIMESTAMP(), CONCAT('manual-reval-<batchId>-', UNIX_TIMESTAMP()), 'pending', 0);
+```
+
+`task_id` deve ser não-vazio (a tarefa primária do lote; em último caso o
+próprio `batchId`) — ver `insertOutboxMessage`/`QueueMessage` no código. A
+execução em si é a mesma do fluxo normal: claim CAS, veredito novo substitui o
+antigo em `persistVerification`.
 
 ### Flag `motor.postdeploy_verification.active`
 

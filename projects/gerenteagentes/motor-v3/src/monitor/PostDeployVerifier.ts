@@ -1748,6 +1748,76 @@ export class PostDeployVerifier {
   )`
 
   /**
+   * Predicate SQL — linha `pending` PROMOVIDA MANUALMENTE com veredito antigo
+   * preservado (subtarefa 4, tarefa cadastro-banco-projeto-canonical-1 —
+   * investigação 2026-12-22, memory/2026-12-22-investigacao-posdeploy.md).
+   *
+   * A operação de promover verificações terminalizadas de volta a 'pending'
+   * (ex.: linhas 552/494/488/485) PRESERVA o verdict_json como evidência e
+   * naturalmente zera retry_count. Essa forma não casa com nenhum predicate
+   * anterior: a branche clássica exige `retry_count > 0`, e o
+   * ORPHAN_FIRST_RUN_SQL exige `verdict_json IS NULL`. Sem este predicate, a
+   * promoção manual só funcionava após HACK de retry_count ou re-injeção de
+   * mensagem — e o caminho de mensagem morria no QueueConsumer
+   * ('invalid-message': varreduras publicavam taskId vazio; digital dos
+   * arquivos `motor_dlq_archive` com `deadLetterReason: invalid-message`). Os
+   * scans passaram a publicar taskId válido (tarefa primária do lote — abaixo),
+   * e este predicate garante que a forma natural de promoção manual seja
+   * alcançada pela retomada level-triggered dentro da janela de 48h.
+   *
+   * Conservador nas MESMAS três camadas do predicate órfão:
+   *  1. `pending` + `verdict_json IS NOT NULL` + `retry_count = 0` — o fluxo
+   *     normal INCONCLUSIVO regrava pending sempre com retry_count+1,
+   *     portanto esta forma só existe por promoção; linhas promovidas com
+   *     `retry_count > 0` (o hack de 2026-12-22) já casam na branche clássica;
+   *  2. `updated_at` vencido além de staleRunningMinutes — `updated_at` tem
+   *     `ON UPDATE CURRENT_TIMESTAMP`, então a própria promoção reinicia o
+   *     relógio: a linha ganha chance primeiro pelo caminho normal de mensagem
+   *     e só depois a varredura a toca;
+   *  3. NOT EXISTS lease viva em motor_active_executions (phase
+   *     'postdeploy_monitor', prefixo `postdeploy-<batchId>-` comparado por
+   *     LEFT + CHAR_LENGTH EXATO, não LIKE) — dono vivo protege a linha.
+   *
+   * A janela de 48h do batch (deploy_batches.finished_at) é PRESERVADA: linhas
+   * fora dela usam o caminho manual documentado em
+   * `projects/gerenteagentes/docs/POSTDEPLOY-VERIFIER.md` (re-injeção via
+   * motor_outbox com payload canônico). A reemissão é idempotente: o
+   * consumidor executa somente via claim CAS pending→running — duplicatas e
+   * redelivery da DLQ não duplicam a verificação.
+   */
+  private static readonly MANUAL_PROMOTION_SQL = `(
+    pv.status = 'pending'
+    AND pv.verdict_json IS NOT NULL
+    AND pv.retry_count = 0
+    AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)
+    AND NOT EXISTS (
+      SELECT 1 FROM motor_active_executions mae
+       WHERE mae.phase = 'postdeploy_monitor'
+         AND mae.expires_at > NOW()
+         AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+    )
+  )`
+
+  /**
+   * Identificador canônico da tarefa primária do lote para mensagens de
+   * varredura (subtarefa 4). O QueueConsumer REJEITA mensagem com taskId vazio
+   * ('invalid-message' → DLQ → loop publicar→DLQ→re-enfileirar→arquivar da
+   * investigação 2026-12-22). Scans publicam, portanto, a mesma forma canônica
+   * de task_id do BATCH_TASKS_SQL (COALESCE(NULLIF(external_id,''), id)); se o
+   * lote não tem tarefa resolvível, o batchId entra como fallback — sempre
+   * não-vazio e auditável (o verificador é keyed por payload.batchId e ignora
+   * taskId no roteamento).
+   */
+  private static readonly SCAN_TASK_ID_SUBSQL = (column: string) => `(
+        SELECT COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))
+          FROM deploy_requests dr
+          JOIN tarefas t ON t.id = dr.tarefa_id
+         WHERE dr.batch_id = ${column}
+         ORDER BY dr.id
+         LIMIT 1
+      )`
+
+  /**
    * Retomada level-triggered de retries perdidos (regra MEMORY 2026-12-04 —
    * evento sozinho não garante retomada: o swap de container pode perder a
    * mensagem retry publicada no outbox, deixando a linha pending/retry_count>0
@@ -1765,7 +1835,13 @@ export class PostDeployVerifier {
    *   vencido) → reemite com `orphan_resume:true`; o consumidor tenta PRIMEIRO
    *   o resgate do veredito pela sessão persistida (migration 0141) antes de
    *   re-dirigir execução — veredito sobrevivente ao processo é aplicado sem
-   *   missão nova (subtarefa 2277).
+   *   missão nova (subtarefa 2277);
+   * - promoção manual (predicate MANUAL_PROMOTION_SQL: pending, veredito
+   *   antigo preservado, retry_count=0, updated_at vencido, sem lease viva) →
+   *   reemite retry SEM `orphan_resume` (o pedido do operador é verificação
+   *   NOVA; o veredito velho é sobrescrito pelo novo no persist final).
+   * Toda mensagem de varredura carrega taskId válido (tarefa primária do lote,
+   * fallback batchId) — nunca mais 'invalid-message' na DLQ (subtarefa 4).
    * A re-emissão é idempotente: o consumidor só executa se o claim
    * pending→running casar — duplicatas não executam em paralelo.
    * Linhas terminalizadas ('consistent'/'failed'/...) nunca são tocadas — o
@@ -1777,8 +1853,10 @@ export class PostDeployVerifier {
     if (!await this.isActive()) return
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string }>>(
-        `SELECT pv.batch_id, pv.retry_count, pv.status
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; primary_task_id: string | null }>>(
+        `SELECT pv.batch_id, pv.retry_count, pv.status,
+                (pv.verdict_json IS NULL) AS verdict_null,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
@@ -1790,8 +1868,9 @@ export class PostDeployVerifier {
                      AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)))
               )
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
+              OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
             )`,
-        [this.staleRunningMinutes, this.staleRunningMinutes],
+        [this.staleRunningMinutes, this.staleRunningMinutes, this.staleRunningMinutes],
       )
       if (rows.length === 0) return
 
@@ -1804,17 +1883,23 @@ export class PostDeployVerifier {
         if (row.status === 'running' && !await this.resetStaleRunningVerification(batchId)) continue
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
-          taskId: '',
+          // taskId canônico da varredura (subtarefa 4): tarefa primária do
+          // lote, fallback batchId — nunca vazio (QueueConsumer rejeitaria
+          // 'invalid-message' e a mensagem voltaria para a DLQ em loop).
+          taskId: String(row.primary_task_id ?? '').trim() || batchId,
           executionId: boundedPostdeployId(`postdeploy-retry-scan-${batchId}-${row.retry_count}`),
           correlationId: undefined,
           causationId: undefined,
-          // retry_count=0 aqui é SEMPRE o órfão de primeira rodada (o WHERE só
-          // casa retry>0 OU o predicate órfão) — flag roteia o resgate antes de
-          // re-dirigir execução no consumidor.
+          // retry_count=0 cobre DUAS formas: órfão de primeira rodada (sem
+          // veredito — resgate pela sessão persistida vem antes de re-dirigir
+          // execução) e promoção manual (veredito antigo preservado — o
+          // operador pediu verificação NOVA, então NÃO orphan_resume).
           payload: {
             batchId,
             retry: true,
-            ...(Number(row.retry_count ?? 0) === 0 ? { orphan_resume: true } : {}),
+            ...(Number(row.retry_count ?? 0) === 0 && Number(row.verdict_null ?? 0) === 1
+              ? { orphan_resume: true }
+              : {}),
           },
         })
         await this.insertRetryOutbox(this.pool, retryMessage)
@@ -1844,11 +1929,13 @@ export class PostDeployVerifier {
     if (!await this.isActive()) return
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; primary_task_id: string | null }>>(
         `SELECT db.batch_id,
                 pv.id AS verification_id,
                 pv.status AS verification_status,
-                pv.retry_count
+                pv.retry_count,
+                (pv.verdict_json IS NOT NULL) AS has_verdict,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('db.batch_id')} AS primary_task_id
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
           WHERE db.status = 'succeeded'
@@ -1859,8 +1946,9 @@ export class PostDeployVerifier {
               OR (pv.status = 'running' AND pv.retry_count > 0
                   AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE))
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
+              OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
             )`,
-        [this.staleRunningMinutes, this.staleRunningMinutes],
+        [this.staleRunningMinutes, this.staleRunningMinutes, this.staleRunningMinutes],
       )
 
       if (rows.length === 0) return
@@ -1873,11 +1961,14 @@ export class PostDeployVerifier {
         const isOrphanRunning = row.verification_status === 'running'
         const isPendingRetry = row.verification_id != null && !isOrphanRunning
         // Órfão de primeira rodada (subtarefa 2277): linha existente,
-        // retry_count=0 — o WHERE só devolve tais linhas nas condições do
-        // predicate (sem veredito, stale, sem lease viva). A mensagem ganha
-        // orphan_resume para o consumidor/inline tentar o resgate do veredito
-        // da sessão sobrevivente ANTES de re-dirigir a execução.
-        const isOrphanFirstRun = row.verification_id != null && retryCount === 0
+        // retry_count=0 e SEM veredito — o WHERE só devolve tais linhas nas
+        // condições do predicate (sem veredito, stale, sem lease viva). A
+        // mensagem ganha orphan_resume para o consumidor/inline tentar o
+        // resgate do veredito da sessão sobrevivente ANTES de re-dirigir a
+        // execução. Linha retry_count=0 COM veredito preservado é PROMOÇÃO
+        // MANUAL (predicate MANUAL_PROMOTION_SQL, subtarefa 4): reexecução
+        // pura, sem resgate — o operador pediu verificação nova.
+        const isOrphanFirstRun = row.verification_id != null && retryCount === 0 && Number(row.has_verdict ?? 0) === 0
 
         // Claim atômico — se outra instância já reivindicou, ignora.
         // - Sem linha: INSERT IGNORE clássico (primeiro processamento).
@@ -1900,7 +1991,10 @@ export class PostDeployVerifier {
         const operationId = randomUUID()
         const syntheticMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
-          taskId: '',
+          // taskId canônico da varredura (subtarefa 4): tarefa primária do
+          // lote, fallback batchId — auditável no operation log/outbox e nunca
+          // rejeitável como 'invalid-message' se a mensagem for re-dirigida.
+          taskId: String(row.primary_task_id ?? '').trim() || batchId,
           executionId: boundedPostdeployId(isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`),
           correlationId: undefined,
           causationId: undefined,
