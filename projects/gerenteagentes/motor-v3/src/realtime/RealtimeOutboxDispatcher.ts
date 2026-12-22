@@ -41,7 +41,96 @@ export interface RealtimeOutboxDispatcherConfig {
   activityProjectId?: number
   /** task-p2-1298/2212 (B6): fonte de deploy.diagnostics.updated (estado persistido). */
   diagnosticsProvider?: () => Promise<DeployDiagnosticsSnapshot>
+  /**
+   * task posdeploy-claim-lease-resiliencia-1 (subtarefa 1): atraso inicial do
+   * backoff exponencial entre ciclos de flush após falha transitória do banco
+   * (default 1s; dobra a cada falha consecutiva até `transientBackoffMaxMs`).
+   */
+  transientBackoffBaseMs?: number
+  /** Teto do backoff exponencial (default 30s). */
+  transientBackoffMaxMs?: number
+  /** Relógio injetável (testes observam o backoff sem timers reais). */
+  now?: () => number
 }
+
+/**
+ * Códigos de erro do MySQL/node que indicam indisponibilidade TRANSITÓRIA do
+ * banco (restart do container, queda de conexão do pool, lock timeout). Nada
+ * disso pode derrubar o motor: a evidência de 22/12/2026 (memory/
+ * 2026-12-22-investigacao-posdeploy.md) é um ERR_UNHANDLED_REJECTION no flush
+ * fire-and-forget deste despachante encerrando o entrypoint a cada restart do
+ * MySQL. A classificação também pega erros de pool sem `code` canônico via
+ * mensagem (Connection lost / Pool is closed / ECONNREFUSED no texto).
+ */
+const CODIGOS_TRANSITORIOS_BANCO = new Set([
+  'ER_SERVER_SHUTDOWN',
+  'ER_SERVER_TERMINATED',
+  'ER_NEW_BACK_END',
+  'ER_QUERY_INTERRUPTED',
+  'ER_LOCK_WAIT_TIMEOUT',
+  'ER_LOCK_DEADLOCK',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENOTFOUND',
+  'ETIMEDOUT',
+  'PROTOCOL_CONNECTION_LOST',
+  'PROTOCOL_PACKETS_OUT_OF_ORDER',
+  'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR',
+  'PROTOCOL_ENQUEUE_AFTER_QUIT',
+  'ER_GET_CONNECTION_TIMEOUT',
+])
+
+const PADRAO_TRANSITORIO_BANCO =
+  /server shutdown|connection (?:lost|closed)|pool (?:is )?(?:closed|closing)|cannot enqueue|after (?:invoke )?quit|acquire timeout|broken (?:connection|pipe)|connection refused/i
+
+function codigosDoErro(error: unknown): string[] {
+  const out: string[] = []
+  let atual: unknown = error
+  const vistos = new Set<unknown>()
+  while (atual && !vistos.has(atual)) {
+    vistos.add(atual)
+    if (typeof atual === 'object') {
+      const codigo = (atual as { code?: unknown }).code
+      if (typeof codigo === 'string') out.push(codigo)
+      atual = (atual as { cause?: unknown }).cause
+    } else {
+      break
+    }
+  }
+  return out
+}
+
+/** Classifica falhas de banco transitórias (never matches plain HTTP/ingress errors). */
+export function isErroTransitorioDeBanco(error: unknown): boolean {
+  for (const codigo of codigosDoErro(error)) {
+    if (CODIGOS_TRANSITORIOS_BANCO.has(codigo)) return true
+  }
+  const mensagem = error instanceof Error ? error.message : String(error ?? '')
+  return PADRAO_TRANSITORIO_BANCO.test(mensagem)
+}
+
+type ResultadoCiclo = { ok: true } | { ok: false; error: unknown }
+
+type ResultadoPublicacao =
+  | { ok: true }
+  /** Erro do ingresso (HTTP/publicação) OU erro de banco não-transitório ao marcar o resultado. */
+  | { ok: false; motivo: 'publicacao' }
+  /** Banco indisponível ao persistir o resultado da linha — ciclo deve abortar e requeuear. */
+  | { ok: false; motivo: 'banco'; error: unknown; transitorio: boolean }
+
+type TentativaInsercao = 'gravado' | 'duplicado' | 'transitorio' | 'erro'
+
+interface SnapshotPendente {
+  eventId: string
+  projectId: number
+  type: string
+  payload: string
+  signature: string
+}
+
+/** Limite do requeue em memória; a garantia real é o outbox persistido. */
+const REQUEUE_MEMORIA_MAX = 500
 
 /** Drena eventos depois do commit, sem deixar a indisponibilidade do WS
  * desfazer ou bloquear a mutação que já foi confirmada no banco. */
@@ -54,12 +143,33 @@ export class RealtimeOutboxDispatcher {
   private lastActivitySignature: string | null = null
   private lastDiagnosticsSignature: string | null = null
 
+  // ————————————————— resiliência a queda transitória do banco (subtarefa 1) —————————————————
+  /** Ciclos de falha consecutivos (controla backoff e o log único por surto). */
+  private cicloFalhasConsecutivas = 0
+  /** Gate do backoff: flushes antes deste instante são no-ops silenciosos. */
+  private proximoFlushPermitidoEmMs = 0
+  /** Eventos já selecionados cujo ciclo abortou por queda do banco. */
+  private readonly requeueRows = new Map<string, OutboxRow>()
+  /** Snapshot de atividade cuja INSERT falhou — requeueado para não perder a projeção. */
+  private pendingActivityInsert: SnapshotPendente | null = null
+  /** Snapshot de diagnostics cuja INSERT falhou — requeueado para não perder a projeção. */
+  private pendingDiagnosticsInsert: SnapshotPendente | null = null
+  private readonly backoffBaseMs: number
+  private readonly backoffMaxMs: number
+  private readonly now: () => number
+
   constructor(private readonly pool: Pool, private readonly config: RealtimeOutboxDispatcherConfig = {}) {
     this.fetchImpl = config.fetchImpl ?? fetch
+    this.backoffBaseMs = Math.max(0, config.transientBackoffBaseMs ?? 1_000)
+    this.backoffMaxMs = Math.max(this.backoffBaseMs, config.transientBackoffMaxMs ?? 30_000)
+    this.now = config.now ?? (() => Date.now())
   }
 
   start(): void {
     if (this.timer) return
+    // O gate interno de flush() garante que nenhum ciclo rejeita sem dono: o
+    // `void` aqui é seguro por construção (subtarefa 1 — zero unhandled
+    // rejection mesmo com o MySQL no ar durante o ciclo).
     this.timer = setInterval(() => { void this.flush() }, this.config.intervalMs ?? 1_000)
     this.timer.unref()
     void this.flush()
@@ -70,54 +180,115 @@ export class RealtimeOutboxDispatcher {
     this.timer = null
   }
 
+  /**
+   * Nunca rejeita: falhas do banco são classificadas, requeueadas em memória
+   * e tratadas com backoff exponencial com teto; falhas de publicação de
+   * linha continuam no contrato existente (marca 'failed', conta para o
+   * alerta). O chamador (`void this.flush()`, setInterval, start) jamais vê
+   * uma Promise rejeitada.
+   */
   async flush(): Promise<void> {
     if (this.flushing) return
+    if (this.now() < this.proximoFlushPermitidoEmMs) return
     this.flushing = true
     try {
-      await this.flushActivity()
-      await this.flushDiagnostics()
-      const [rows] = await this.pool.query<OutboxRow[]>(
-        `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
-                o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts, o.created_at
-           FROM realtime_event_outbox o
-          WHERE o.delivery_status IN ('pending', 'failed')
-            AND (o.task_id = 0 OR NOT EXISTS (
-              SELECT 1 FROM realtime_event_outbox earlier
-               WHERE earlier.task_id = o.task_id
-                 AND earlier.per_task_seq < o.per_task_seq
-                 AND earlier.delivery_status <> 'published'
-            ))
-          ORDER BY o.task_id ASC, o.per_task_seq ASC
-          LIMIT 100`,
-      )
-      for (const row of rows) await this.publishRow(row)
+      const atividade = await this.flushActivity()
+      if (!atividade.ok) return this.registrarFalhaTransitoriaDeCiclo(atividade.error)
+
+      const diagnostics = await this.flushDiagnostics()
+      if (!diagnostics.ok) return this.registrarFalhaTransitoriaDeCiclo(diagnostics.error)
+
+      let rows: OutboxRow[]
+      try {
+        [rows] = await this.pool.query<OutboxRow[]>(
+          `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
+                  o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts, o.created_at
+             FROM realtime_event_outbox o
+            WHERE o.delivery_status IN ('pending', 'failed')
+              AND (o.task_id = 0 OR NOT EXISTS (
+                SELECT 1 FROM realtime_event_outbox earlier
+                 WHERE earlier.task_id = o.task_id
+                   AND earlier.per_task_seq < o.per_task_seq
+                   AND earlier.delivery_status <> 'published'
+              ))
+            ORDER BY o.task_id ASC, o.per_task_seq ASC
+            LIMIT 100`,
+        )
+      } catch (error) {
+        // O requeue em memória permanece intacto para o próximo ciclo.
+        return this.registrarFalhaTransitoriaDeCiclo(error)
+      }
+
+      const fila = this.tomarFilaDoCiclo(rows)
+      let algumaLinhaFalhou = false
+      for (let i = 0; i < fila.length; i++) {
+        const resultado = await this.publishRow(fila[i]!)
+        if (resultado.ok) continue
+        algumaLinhaFalhou = true
+        if (resultado.motivo === 'banco' && resultado.transitorio) {
+          // Banco caiu no meio do ciclo: o que ainda não foi processado (a
+          // própria linha incluída) volta pela memória; o outbox persistido
+          // continua a garantia durável.
+          for (let j = i; j < fila.length; j++) this.enfileirarNovamente(fila[j]!)
+          return this.registrarFalhaTransitoriaDeCiclo(resultado.error)
+        }
+      }
+      this.registrarSucessoDoCiclo(!algumaLinhaFalhou)
+    } catch (error) {
+      // Contrato fundamental da subtarefa 1: flush() NUNCA rejeita — o
+      // chamador é `void this.flush()` no setInterval e em start(). Além dos
+      // caminhos classificados, qualquer erro residual (programação, stub
+      // exótico) entra aqui: backoff + log único, sem rejeição sem dono.
+      this.registrarFalhaTransitoriaDeCiclo(error)
     } finally {
       this.flushing = false
     }
   }
 
-  private async flushActivity(): Promise<void> {
-    if (!this.config.activityProvider) return
+  /**
+   * Projeção de atividade do motor. Retorna `{ ok: false }` apenas para erro
+   * TRANSITÓRIO de banco na INSERT (o ciclo inteiro faz backoff); erro de
+   * outra natureza é logado uma vez e não derruba o flush. Em falha, a
+   * assinatura do snapshot NÃO é comitada e o snapshot fica requeueado em
+   * memória — a próxima tentativa regrava a projeção (critério: assinaturas
+   * desfeitas em falha).
+   */
+  private async flushActivity(): Promise<ResultadoCiclo> {
+    if (!this.config.activityProvider) return { ok: true }
+
+    if (this.pendingActivityInsert) {
+      const pendente = this.pendingActivityInsert
+      const tentativa = await this.inserirProjecao(pendente)
+      if (tentativa === 'transitorio') return { ok: false, error: this.ultimoErroInsercao }
+      if (tentativa === 'gravado' || tentativa === 'duplicado' || tentativa === 'erro') {
+        // 'erro' (não-transitório): já logado pelo helper; comita a assinatura
+        // para não re-tentar a mesma projeção em todo ciclo (sem spam).
+        this.lastActivitySignature = pendente.signature
+        this.pendingActivityInsert = null
+      }
+    }
+
     let snapshot: WorkerActivityResponse
-    try { snapshot = await this.config.activityProvider() } catch { return }
+    try { snapshot = await this.config.activityProvider() } catch { return { ok: true } }
     const signature = workerActivitySignature(snapshot)
-    if (signature === this.lastActivitySignature) return
-    const eventId = randomUUID()
-    const projectId = this.config.activityProjectId ?? 640
-    // Atividade é uma projeção do motor, não de uma tarefa específica. O
-    // task_id zero mantém sua sequência isolada; o envelope usa 1 abaixo por
-    // compatibilidade com o contrato compartilhado, que exige taskId positivo.
-    await this.pool.query<ResultSetHeader>(
-      `INSERT INTO realtime_event_outbox
-       (event_id, task_id, source_task_id, project_id, subtask_id, type,
-        previous_status, status, payload, per_task_seq, delivery_status, attempts, created_at)
-       VALUES (?, 0, 'motor', ?, NULL, 'motor.activity.updated', NULL, NULL, ?,
-               (SELECT COALESCE(MAX(seq), 0) + 1 FROM
-                 (SELECT per_task_seq AS seq FROM realtime_event_outbox WHERE task_id = 0) AS activity_seq),
-               'pending', 0, NOW())`,
-      [eventId, projectId, JSON.stringify(snapshot)],
-    )
-    this.lastActivitySignature = signature
+    if (signature === this.lastActivitySignature) return { ok: true }
+    const evento: SnapshotPendente = {
+      eventId: randomUUID(),
+      // Atividade é uma projeção do motor, não de uma tarefa específica. O
+      // task_id zero mantém sua sequência isolada; o envelope usa 1 abaixo por
+      // compatibilidade com o contrato compartilhado, que exige taskId positivo.
+      projectId: this.config.activityProjectId ?? 640,
+      type: 'motor.activity.updated',
+      payload: JSON.stringify(snapshot),
+      signature,
+    }
+    const tentativa = await this.inserirProjecao(evento)
+    if (tentativa === 'transitorio') {
+      this.pendingActivityInsert = evento
+      return { ok: false, error: this.ultimoErroInsercao }
+    }
+    if (tentativa === 'gravado' || tentativa === 'duplicado') this.lastActivitySignature = signature
+    return { ok: true }
   }
 
   /**
@@ -125,48 +296,194 @@ export class RealtimeOutboxDispatcher {
    * diagnostics MUDA (assinatura = canStart/pendingRequests/reasons). O
    * eventId é determinístico (`diag:<estado>`), então reentrega/restart não
    * duplica a atualização no front; o mesmo estado nunca é regravado.
+   *
+   * subtarefa 1: a assinatura só é comitada APÓS a INSERT bem-sucedida (antes
+   * era antes, e o `.catch(() => undefined)` engolia a perda da projeção); em
+   * falha transitória o snapshot fica requeueado e a assinatura antiga fica
+   * desfeita para o estado tentado, permitindo o retry.
    */
-  private async flushDiagnostics(): Promise<void> {
-    if (!this.config.diagnosticsProvider) return
+  private async flushDiagnostics(): Promise<ResultadoCiclo> {
+    if (!this.config.diagnosticsProvider) return { ok: true }
+
+    if (this.pendingDiagnosticsInsert) {
+      const pendente = this.pendingDiagnosticsInsert
+      const tentativa = await this.inserirProjecao(pendente)
+      if (tentativa === 'transitorio') return { ok: false, error: this.ultimoErroInsercao }
+      if (tentativa === 'gravado' || tentativa === 'duplicado' || tentativa === 'erro') {
+        this.lastDiagnosticsSignature = pendente.signature
+        this.pendingDiagnosticsInsert = null
+      }
+    }
+
     let snapshot: DeployDiagnosticsSnapshot
-    try { snapshot = await this.config.diagnosticsProvider() } catch { return }
-    const signature = JSON.stringify({
+    try { snapshot = await this.config.diagnosticsProvider() } catch { return { ok: true } }
+    const normalizado = {
       canStart: Boolean(snapshot.canStart),
       pendingRequests: Number(snapshot.pendingRequests ?? 0),
       reasons: snapshot.reasons ?? [],
-    })
-    if (signature === this.lastDiagnosticsSignature) return
-    this.lastDiagnosticsSignature = signature
-    const eventId = deployDiagnosticsEventId({
-      canStart: Boolean(snapshot.canStart),
-      pendingRequests: Number(snapshot.pendingRequests ?? 0),
-      reasons: snapshot.reasons ?? [],
-    })
-    const projectId = this.config.activityProjectId ?? 640
-    await this.pool.query<ResultSetHeader>(
-      `INSERT INTO realtime_event_outbox
-       (event_id, task_id, source_task_id, project_id, subtask_id, type,
-        previous_status, status, payload, per_task_seq, delivery_status, attempts, created_at)
-       VALUES (?, 0, 'motor', ?, NULL, 'deploy.diagnostics.updated', NULL, NULL, ?,
-               (SELECT COALESCE(MAX(seq), 0) + 1 FROM
-                 (SELECT per_task_seq AS seq FROM realtime_event_outbox WHERE task_id = 0) AS diag_seq),
-               'pending', 0, NOW())`,
-      [eventId, projectId, JSON.stringify({
-        canStart: Boolean(snapshot.canStart),
-        pendingRequests: Number(snapshot.pendingRequests ?? 0),
-        reasons: snapshot.reasons ?? [],
-      })],
-    ).catch(() => undefined)
+    }
+    const signature = JSON.stringify(normalizado)
+    if (signature === this.lastDiagnosticsSignature) return { ok: true }
+    const evento: SnapshotPendente = {
+      eventId: deployDiagnosticsEventId(normalizado),
+      projectId: this.config.activityProjectId ?? 640,
+      type: 'deploy.diagnostics.updated',
+      payload: JSON.stringify(normalizado),
+      signature,
+    }
+    const tentativa = await this.inserirProjecao(evento)
+    if (tentativa === 'transitorio') {
+      this.pendingDiagnosticsInsert = evento
+      // Desfaz a assinatura do estado tentado: a próxima tentativa precisa
+      // regravar esta projeção, não ser suprimida como "já conhecida".
+      if (this.lastDiagnosticsSignature === signature) this.lastDiagnosticsSignature = null
+      return { ok: false, error: this.ultimoErroInsercao }
+    }
+    if (tentativa === 'gravado' || tentativa === 'duplicado') this.lastDiagnosticsSignature = signature
+    return { ok: true }
   }
 
-  private async publishRow(row: OutboxRow): Promise<void> {
-    const event: RealtimeOutboxEvent = {
-      eventId: row.event_id, taskId: Number(row.task_id) || 1, sourceTaskId: row.source_task_id,
-      projectId: Number(row.project_id), subtaskId: row.subtask_id == null ? null : Number(row.subtask_id),
-      type: row.type, previousStatus: row.previous_status as RealtimeOutboxEvent['previousStatus'],
-      status: row.status as RealtimeOutboxEvent['status'],
-      payload: typeof row.payload === 'string' ? JSON.parse(row.payload) as Record<string, unknown> : row.payload,
-      perTaskSeq: Number(row.per_task_seq), createdAt: new Date(row.created_at).toISOString(),
+  private ultimoErroInsercao: unknown = undefined
+
+  /** INSERT de projeção (atividade/diagnostics) — nunca lança; classifica. */
+  private async inserirProjecao(evento: SnapshotPendente): Promise<TentativaInsercao> {
+    try {
+      // `evento.type` só nasce das duas constantes internas do despachante
+      // (nunca de entrada externa); o literal fica no SQL para preservar a
+      // forma textual das INSERTs originais (contrato dos testes de 2212).
+      await this.pool.query<ResultSetHeader>(
+        `INSERT INTO realtime_event_outbox
+         (event_id, task_id, source_task_id, project_id, subtask_id, type,
+          previous_status, status, payload, per_task_seq, delivery_status, attempts, created_at)
+         VALUES (?, 0, 'motor', ?, NULL, '${evento.type}', NULL, NULL, ?,
+                 (SELECT COALESCE(MAX(seq), 0) + 1 FROM
+                   (SELECT per_task_seq AS seq FROM realtime_event_outbox WHERE task_id = 0) AS projection_seq),
+                 'pending', 0, NOW())`,
+        [evento.eventId, evento.projectId, evento.payload],
+      )
+      return 'gravado'
+    } catch (error) {
+      const codigo = (error as { code?: string } | undefined)?.code
+      if (codigo === 'ER_DUP_ENTRY') return 'duplicado'
+      if (isErroTransitorioDeBanco(error)) {
+        this.ultimoErroInsercao = error
+        return 'transitorio'
+      }
+      console.error(JSON.stringify({
+        event: 'realtime_outbox_projecao_erro_permanente',
+        type: evento.type,
+        eventId: evento.eventId,
+        erro: error instanceof Error ? error.message : String(error),
+      }))
+      return 'erro'
+    }
+  }
+
+  /** Consome o requeue do ciclo anterior (primeiro) mesclado ao SELECT, com dedupe por event_id. */
+  private tomarFilaDoCiclo(rows: OutboxRow[]): OutboxRow[] {
+    const vistos = new Set<string>()
+    const fila: OutboxRow[] = []
+    for (const row of [...this.requeueRows.values(), ...rows]) {
+      if (vistos.has(row.event_id)) continue
+      vistos.add(row.event_id)
+      fila.push(row)
+    }
+    this.requeueRows.clear()
+    return fila
+  }
+
+  private enfileirarNovamente(row: OutboxRow): void {
+    if (this.requeueRows.size >= REQUEUE_MEMORIA_MAX) {
+      const maisAntigo = this.requeueRows.keys().next().value
+      if (maisAntigo !== undefined) this.requeueRows.delete(maisAntigo)
+    }
+    this.requeueRows.set(row.event_id, row)
+  }
+
+  /**
+   * Um surto de queda do banco produz no máximo: 1 log de falha (transição
+   * saudável→falhando) + 1 alerta após `maxAttemptsBeforeAlert` falhas
+   * consecutivas. Os ciclos seguintes do mesmo surto são silenciosos; a
+   * retomada na recuperação também é silenciosa (sem spam por tentativa).
+   */
+  private registrarFalhaTransitoriaDeCiclo(error: unknown): void {
+    const atraso = Math.min(this.backoffBaseMs * (2 ** this.cicloFalhasConsecutivas), this.backoffMaxMs)
+    this.cicloFalhasConsecutivas += 1
+    this.proximoFlushPermitidoEmMs = this.now() + atraso
+    this.consecutiveFailures += 1
+    if (this.cicloFalhasConsecutivas === 1) {
+      console.error(JSON.stringify({
+        event: 'realtime_outbox_flush_falha_transitoria',
+        erro: error instanceof Error ? error.message : String(error),
+        codigo: (error as { code?: string } | undefined)?.code ?? null,
+        proximoCicloEmMs: atraso,
+        falhasConsecutivas: this.consecutiveFailures,
+      }))
+    }
+    const threshold = this.config.maxAttemptsBeforeAlert ?? 5
+    if (this.consecutiveFailures >= threshold && !this.alertEmitted) {
+      console.error('[Motor v3] realtime: falha persistente ao publicar outbox; a mutação foi preservada e será reenviada')
+      this.alertEmitted = true
+    }
+  }
+
+  /**
+   * Ciclo sem falha de banco: desarma backoff e fecha o surto de logs.
+   * `zerarContadores` só quando nenhuma linha falhou — senão um ingresso de
+   * HTTP caído (falhas de linha em todos os ciclos) nunca acumularia
+   * `consecutiveFailures` até `maxAttemptsBeforeAlert`.
+   */
+  private registrarSucessoDoCiclo(zerarContadores: boolean): void {
+    this.cicloFalhasConsecutivas = 0
+    this.proximoFlushPermitidoEmMs = 0
+    if (zerarContadores) {
+      this.consecutiveFailures = 0
+      this.alertEmitted = false
+    }
+  }
+
+  /** Marca a linha como 'failed' no outbox; se o banco estiver caído, devolve
+   * 'banco' para o flush abortar o ciclo com backoff e requeue. */
+  private async marcarLinhaComoFailed(row: OutboxRow, mensagem: string): Promise<ResultadoPublicacao> {
+    try {
+      await this.pool.query(
+        `UPDATE realtime_event_outbox SET delivery_status = 'failed', attempts = attempts + 1, last_error = ? WHERE event_id = ?`,
+        [mensagem, row.event_id],
+      )
+    } catch (dbError) {
+      return { ok: false, motivo: 'banco', error: dbError, transitorio: isErroTransitorioDeBanco(dbError) }
+    }
+    this.consecutiveFailures++
+    const threshold = this.config.maxAttemptsBeforeAlert ?? 5
+    if (this.consecutiveFailures >= threshold && !this.alertEmitted) {
+      console.error('[Motor v3] realtime: falha persistente ao publicar outbox; a mutação foi preservada e será reenviada')
+      this.alertEmitted = true
+    }
+    return { ok: false, motivo: 'publicacao' }
+  }
+
+  /**
+   * Nunca lança: sucesso publica e marca 'published'; falha do ingresso marca
+   * 'failed' (com o contador/alerta históricos); falha TRANSITÓRIA do banco
+   * em qualquer UPDATE (inclusive o do catch) devolve 'banco' para o flush
+   * abortar o ciclo com backoff e requeue — sem rejeição para o chamador.
+   */
+  private async publishRow(row: OutboxRow): Promise<ResultadoPublicacao> {
+    let event: RealtimeOutboxEvent
+    try {
+      event = {
+        eventId: row.event_id, taskId: Number(row.task_id) || 1, sourceTaskId: row.source_task_id,
+        projectId: Number(row.project_id), subtaskId: row.subtask_id == null ? null : Number(row.subtask_id),
+        type: row.type, previousStatus: row.previous_status as RealtimeOutboxEvent['previousStatus'],
+        status: row.status as RealtimeOutboxEvent['status'],
+        payload: typeof row.payload === 'string' ? JSON.parse(row.payload) as Record<string, unknown> : row.payload,
+        perTaskSeq: Number(row.per_task_seq), createdAt: new Date(row.created_at).toISOString(),
+      }
+    } catch (error) {
+      // Linha envenenada (payload ilegível): same contrato de falha de
+      // publicação — marca 'failed' com o motivo, nunca rejeita.
+      const mensagem = error instanceof Error ? error.message : String(error)
+      return this.marcarLinhaComoFailed(row, `Payload ilegível no outbox: ${mensagem}`)
     }
     try {
       if (this.config.publish) {
@@ -192,25 +509,29 @@ export class RealtimeOutboxDispatcher {
       } else {
         throw new Error('Nenhum ingresso realtime configurado para o despachante')
       }
+    } catch (error) {
+      const mensagem = error instanceof Error ? error.message : String(error)
+      // Falha do INGRESSO: registra 'failed' no outbox (comportamento
+      // histórico) — se o banco também estiver caído, devolve 'banco' e o
+      // flush cuida do requeue/backoff.
+      return this.marcarLinhaComoFailed(row, mensagem)
+    }
+
+    try {
       await this.pool.query<ResultSetHeader>(
         `UPDATE realtime_event_outbox
             SET delivery_status = 'published', published_at = NOW(), attempts = attempts + 1, last_error = NULL
           WHERE event_id = ? AND delivery_status IN ('pending', 'failed')`, [row.event_id],
       )
-      this.consecutiveFailures = 0
-      this.alertEmitted = false
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      await this.pool.query(
-        `UPDATE realtime_event_outbox SET delivery_status = 'failed', attempts = attempts + 1, last_error = ? WHERE event_id = ?`,
-        [message, row.event_id],
-      )
-      this.consecutiveFailures++
-      const threshold = this.config.maxAttemptsBeforeAlert ?? 5
-      if (this.consecutiveFailures >= threshold && !this.alertEmitted) {
-        console.error('[Motor v3] realtime: falha persistente ao publicar outbox; a mutação foi preservada e será reenviada')
-        this.alertEmitted = true
-      }
+    } catch (dbError) {
+      // A publicação aconteceu; o marcador não persistiu. A linha continua
+      // 'pending' no banco e será reenviada na recuperação (idempotência por
+      // eventId no ingresso cobre a duplicidade). NÃO marca 'failed' aqui —
+      // o evento foi de fato entregue.
+      return { ok: false, motivo: 'banco', error: dbError, transitorio: isErroTransitorioDeBanco(dbError) }
     }
+    this.consecutiveFailures = 0
+    this.alertEmitted = false
+    return { ok: true }
   }
 }
