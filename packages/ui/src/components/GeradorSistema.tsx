@@ -463,7 +463,9 @@ export default function GeradorSistema({
 
         <Box component="main" sx={{ flexGrow: 1, minWidth: 0 }}>
           <Toolbar />
-          <Container maxWidth="xl" sx={{ py: { xs: 3, md: 5 } }}>
+          {/* task-p1-1336/subtarefa-3: sem teto de largura — o conteúdo ocupa
+              toda a área útil após sidebar/topbar (padding horizontal padrão do MUI). */}
+          <Container maxWidth={false} sx={{ px: { xs: 2, sm: 3 }, py: { xs: 3, md: 5 } }}>
             {/* Breadcrumb de navegação hierárquica */}
             <Breadcrumbs separator={<NavigateNextRounded fontSize="small" />} sx={{ mb: 2 }}>
               <Link
@@ -584,7 +586,8 @@ export default function GeradorSistema({
 
       <Box component="main" sx={{ flexGrow: 1, minWidth: 0 }}>
         <Toolbar />
-        <Container maxWidth="xl" sx={{ py: { xs: 3, md: 5 } }}>
+        {/* task-p1-1336/subtarefa-3: sem teto de largura — ver ramo hierárquico acima. */}
+        <Container maxWidth={false} sx={{ px: { xs: 2, sm: 3 }, py: { xs: 3, md: 5 } }}>
           {(() => {
             const screenKind = currentScreen?.kind
             if (screenKind === "cadastro" && currentScreen) {
