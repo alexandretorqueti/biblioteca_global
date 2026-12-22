@@ -23,11 +23,13 @@ import {
   TextField,
   Tooltip,
   Typography,
+  useMediaQuery,
 } from "@mui/material"
 import { useTheme } from "@mui/material/styles"
 import {
   DeleteRounded,
   EditRounded,
+  MoreHorizRounded,
   SearchRounded,
   ArrowForwardRounded,
   OpenInNewRounded,
@@ -61,6 +63,27 @@ const CORES_CHIP = new Set([
   "success",
   "warning",
 ])
+
+/**
+ * Ações exibidas na célula final da coluna "Ações" — normalizadas para os
+ * dois modos de renderização (botões rotulados em viewport larga; botões
+ * compactos quadrados + Menu overflow em viewport estreita), task-p1-1336 st-2.
+ */
+type ItemAcaoCelula =
+  | {
+      kind: "childRoute"
+      id: string
+      label: string
+      route: GeradorSistemaChildRoute
+    }
+  | {
+      kind: "rowAction"
+      id: string
+      label: string
+      action: CustomAction
+    }
+  | { kind: "edit"; id: string; label: string }
+  | { kind: "delete"; id: string; label: string }
 
 /**
  * Link de ação de um badge (subtask 1774): ao clicar, dispara `bg:navigate`
@@ -139,6 +162,17 @@ interface JsonGridProps<T extends JsonRecord = JsonRecord> {
    */
   minVisibleColumns?: number
 }
+
+/**
+ * Limite de itens visíveis na célula de ações do modo compacto (task-p1-1336
+ * st-2): quando há MAIS ações do que isto, as excedentes são agrupadas num
+ * único Menu overflow "Mais ações" — sem isso a célula estouraria a largura
+ * reservada e a tabela voltaria a ter rolagem horizontal. O padrão do escopo
+ * conta childRoutes + rowActions; aqui o corte incide sobre todos os itens da
+ * célula (childRoutes → rowActions → Editar → Excluir), preservando os dois
+ * primeiros como quadrados e mandando o resto para o menu.
+ */
+export const LIMITE_ACOES_COMPACTAS = 2
 
 const formatHeader = (key: string) =>
   key
@@ -411,6 +445,10 @@ export default function JsonGrid<T extends JsonRecord>({
   minVisibleColumns = 1,
 }: JsonGridProps<T>) {
   const theme = useTheme()
+  // Viewport pequena (breakpoint xs→sm do MUI) ativa o modo compacto da
+  // coluna Ações; em telas largas permanece o comportamento anterior com
+  // botões rotulados. Sem window.matchMedia (SSR/jsdom sem stub) nada muda.
+  const viewportCompacta = useMediaQuery(theme.breakpoints.down("md"))
   // Cabeçalho derivado do tema: claro → grey.100, escuro → grey.900.
   const headerBgcolor =
     theme.palette.mode === "dark" ? "grey.900" : "grey.100"
@@ -542,6 +580,112 @@ export default function JsonGrid<T extends JsonRecord>({
 
   const colunasExibidas = ajusteResponsivo.visiveis
 
+  const hasActions = Boolean(onEdit || onDelete || childRoutes.length > 0 || rowActions.length > 0)
+
+  /**
+   * Modo compacto da coluna Ações — gatilhos do escopo da subtarefa 2:
+   * (a) viewport pequena (breakpoint MUI down‑md), ou
+   * (b) tabela restrita cuja estimativa da coluna Ações excede a largura que
+   * sobrou após o teto de 50% do container. Quando ativo, Editar/Excluir/
+   * childRoutes/rowActions viram IconButton quadrados pequenos com Tooltip +
+   * aria-label idêntico ao texto original; acima de LIMITE_ACOES_COMPACTAS
+   * itens, o excesso vai para um único Menu overflow "Mais ações".
+   */
+  const modoCompactoAcoes = Boolean(
+    hasActions &&
+      (viewportCompacta ||
+        (ajusteResponsivo.constrained &&
+          larguraAcoesEstimada > ajusteResponsivo.larguraAcoes)),
+  )
+
+  /** Itens de ação normalizados na ordem de renderização anterior. */
+  const itensAcaoCelula = useMemo<ItemAcaoCelula[]>(() => {
+    if (!hasActions) return []
+    const itens: ItemAcaoCelula[] = [
+      ...childRoutes.map((route): ItemAcaoCelula => ({ kind: "childRoute", id: route.id, label: route.label, route })),
+      ...rowActions.map((action): ItemAcaoCelula => ({ kind: "rowAction", id: action.id, label: action.label, action })),
+    ]
+    if (onEdit) itens.push({ kind: "edit", id: "__editar", label: "Editar" })
+    if (onDelete) itens.push({ kind: "delete", id: "__excluir", label: "Excluir" })
+    return itens
+  }, [childRoutes, hasActions, onDelete, onEdit, rowActions])
+
+  // No modo compacto só os primeiros LIMITE_ACOES_COMPACTAS ganham quadrado;
+  // o resto vive no Menu overflow da célula.
+  const acoesCompactasVisiveis = modoCompactoAcoes
+    ? itensAcaoCelula.slice(0, LIMITE_ACOES_COMPACTAS)
+    : itensAcaoCelula
+  const acoesCompactasOverflow = modoCompactoAcoes
+    ? itensAcaoCelula.slice(LIMITE_ACOES_COMPACTAS)
+    : []
+
+  /** Estado de execução por item/linha (chave `${rowId}_${actionId}`). */
+  const estadoItemPorLinha = (
+    item: ItemAcaoCelula,
+    rowKey: string | number,
+    row?: T,
+  ): { executando: boolean; desabilitada: boolean } => {
+    void row
+    if (item.kind !== "rowAction") {
+      return { executando: false, desabilitada: false }
+    }
+    // disabledWhen (macro 3): template avaliada CONTRA a linha — mesma regra
+    // dos botões rotulados. Sem linha fora da grid; expressão inválida falha aberta.
+    const desabilitada = avaliarDisabledWhen(
+      item.action.disabledWhen,
+      row as unknown as EntityRecord | undefined,
+    )
+    const executando = executandoAcao === `${rowKey}_${item.action.id}`
+    return { executando, desabilitada }
+  }
+
+  /** Executa um item de ação numa linha — mesma semântica dos botões rotulados. */
+  const executarItemAcao = (
+    item: ItemAcaoCelula,
+    row: T,
+  ): void => {
+    switch (item.kind) {
+      case "childRoute":
+        onChildRouteClick?.(item.route, row)
+        break
+      case "rowAction": {
+        // Sem guarda de execução aqui: o quadrado fica desabilitado via prop
+        // `disabled` enquanto a ação roda (mesma semântica dos botões rotulados,
+        // que também não bloqueiam programaticamente).
+        if (!onRowAction) return
+        onRowAction(item.action, row as unknown as EntityRecord)
+        break
+      }
+      case "edit":
+        onEdit?.(row)
+        break
+      case "delete":
+        onDelete?.(row)
+        break
+    }
+  }
+
+  /**
+   * Feedback compacto da célula — substituto documentado do Toast/Popover:
+   * mantém o mesmo Alert inline que o modo rotulado usa por ação.
+   */
+  const feedbackCompactoDaLinha = (_row: T, rowKey: string | number) => {
+    for (const action of rowActions) {
+      const estado = acaoFeedback[`${rowKey}_${action.id}`]
+      if (estado) {
+        return { message: estado.message, severity: estado.type }
+      }
+    }
+    return null
+  }
+
+  // Menus overflow por linha (apenas no modo compacto), ancorados no botão.
+  const [anchorMaisAcoes, setAnchorMaisAcoes] = useState<{
+    element: HTMLElement
+    row: T
+    rowKey: string | number
+  } | null>(null)
+
   const filteredRows = useMemo(() => {
     const normalizedSearch = search.trim().toLocaleLowerCase()
 
@@ -586,8 +730,6 @@ export default function JsonGrid<T extends JsonRecord>({
   const displayedRows = pagination
     ? sortedRows.slice(page * pageSize, page * pageSize + pageSize)
     : sortedRows
-
-  const hasActions = Boolean(onEdit || onDelete || childRoutes.length > 0 || rowActions.length > 0)
 
   const handleSort = (column: string) => {
     if (!sortable || columnConfig[column]?.sortable === false) {
@@ -876,6 +1018,8 @@ export default function JsonGrid<T extends JsonRecord>({
                           flexWrap="wrap"
                           useFlexGap
                         >
+                          {!modoCompactoAcoes && (
+                           <>
                           {/* Botões de rotas filhas */}
                           {childRoutes.map((route) => (
                             <Button
@@ -884,6 +1028,7 @@ export default function JsonGrid<T extends JsonRecord>({
                               variant="contained"
                               color="primary"
                               startIcon={<ArrowForwardRounded />}
+                              data-testid={`jsongrid-acao-child-${rowKey}-${route.id}`}
                               onClick={(e) => {
                                 e.stopPropagation()
                                 onChildRouteClick?.(route, row)
@@ -912,11 +1057,13 @@ export default function JsonGrid<T extends JsonRecord>({
                                   variant="outlined"
                                   color="secondary"
                                   disabled={executando || !onRowAction || desabilitada}
+                                  aria-label={executando ? `${action.label}...` : action.label}
                                   title={
                                     desabilitada
                                       ? `"${action.label}" indisponível para este registro`
                                       : undefined
                                   }
+                                  data-testid={`jsongrid-acao-row-${rowKey}-${action.id}`}
                                   onClick={(e) => {
                                     e.stopPropagation()
                                     if (desabilitada) return
@@ -939,7 +1086,11 @@ export default function JsonGrid<T extends JsonRecord>({
                               size="small"
                               variant="outlined"
                               startIcon={<EditRounded />}
-                              onClick={() => onEdit(row)}
+                              data-testid={`jsongrid-acao-editar-${rowKey}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onEdit?.(row)
+                              }}
                             >
                               Editar
                             </Button>
@@ -951,11 +1102,115 @@ export default function JsonGrid<T extends JsonRecord>({
                               color="error"
                               variant="outlined"
                               startIcon={<DeleteRounded />}
-                              onClick={() => onDelete(row)}
+                              data-testid={`jsongrid-acao-excluir-${rowKey}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onDelete?.(row)
+                              }}
                             >
                               Excluir
                             </Button>
                           )}
+                           </>
+                          )}
+
+                          {/* ===== Modo compacto (viewport pequena OU tabela restrita) =====
+                              Quadrados pequenos com Tooltip/aria-label; excedentes em Menu
+                              overflow "Mais ações"; feedback vira Alert na célula
+                              (documentado como substituto do Toast/Popover). */}
+                          {modoCompactoAcoes &&
+                            acoesCompactasVisiveis.map((item) => {
+                              const { executando, desabilitada } = estadoItemPorLinha(item, rowKey, row)
+                              return (
+                                <Tooltip key={item.id} title={executando ? `${item.label}...` : item.label} enterDelay={0} leaveDelay={0}>
+                                  <span>
+                                    {/* Wrapper neutro para hover/focus em botão
+                                        desabilitado (MUI aplica pointer-events:none).
+                                        O Tooltip continua apontando ao quadrado. */}
+                                  <IconButton
+                                    size="small"
+                                    color={
+                                      item.kind === "delete"
+                                        ? "error"
+                                        : item.kind === "childRoute"
+                                          ? "primary"
+                                          : "default"
+                                    }
+                                    disabled={executando || desabilitada}
+                                    aria-label={executando ? `${item.label}...` : item.label}
+                                    data-testid={`jsongrid-acao-compacta-${rowKey}-${item.id}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      executarItemAcao(item, row)
+                                    }}
+                                  >
+                                    {/* Primeira letra do rótulo como conteúdo quando não há
+                                        ícone óbvio; Editar/Excluir/rota filha têm ícones. */}
+                                    {item.kind === "edit" && <EditRounded fontSize="small" />}
+                                    {item.kind === "delete" && <DeleteRounded fontSize="small" />}
+                                    {item.kind === "childRoute" && (
+                                      <ArrowForwardRounded fontSize="small" />
+                                    )}
+                                    {item.kind === "rowAction" && (
+                                      <Typography component="span" sx={{ fontSize: 12, fontWeight: 700, lineHeight: 1 }}>
+                                        {item.label.charAt(0).toUpperCase()}
+                                      </Typography>
+                                    )}
+                                  </IconButton>
+                                  </span>
+                                </Tooltip>
+                              )
+                            })}
+                          {modoCompactoAcoes && acoesCompactasOverflow.length > 0 && (
+                            <>
+                              <Tooltip title={`Mais ações (${acoesCompactasOverflow.length})`} enterDelay={0} leaveDelay={0}>
+                                <IconButton
+                                  size="small"
+                                  aria-label={`Mais ações (${acoesCompactasOverflow.map((i) => i.label).join(", ")})`}
+                                  data-testid={`jsongrid-acao-mais-${rowKey}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setAnchorMaisAcoes({ element: e.currentTarget, row, rowKey })
+                                  }}
+                                >
+                                  <MoreHorizRounded fontSize="small" />
+                                </IconButton>
+                              </Tooltip>
+                              <Menu
+                                anchorEl={anchorMaisAcoes?.element ?? null}
+                                open={Boolean(anchorMaisAcoes)}
+                                onClose={() => setAnchorMaisAcoes(null)}
+                              >
+                                {acoesCompactasOverflow.map((item) => {
+                                  const { executando, desabilitada } = estadoItemPorLinha(item, rowKey, anchorMaisAcoes?.row)
+                                  return (
+                                    <MenuItem
+                                      key={item.id}
+                                      dense
+                                      disabled={executando || desabilitada || (item.kind === "rowAction" && !onRowAction)}
+                                      data-testid={`jsongrid-acao-menu-${rowKey}-${item.id}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        setAnchorMaisAcoes(null)
+                                        executarItemAcao(item, row)
+                                      }}
+                                    >
+                                      {executando ? `${item.label}...` : item.label}
+                                    </MenuItem>
+                                  )
+                                })}
+                              </Menu>
+                            </>
+                          )}
+                          {modoCompactoAcoes && (() => {
+                            const feedback = feedbackCompactoDaLinha(row, rowKey)
+                            if (!feedback) return null
+                            return (
+                              <Alert severity={feedback.severity} sx={{ py: 0, px: 1, fontSize: 11 }}>
+                                {feedback.message}
+                              </Alert>
+                            )
+                          })()}
                         </Stack>
                       </TableCell>
                     )}
