@@ -5,6 +5,7 @@ import {
   isBudgetFailureSignature,
   budgetResumeLines,
   failureSignatureLabel,
+  isDatabaseFailureError,
 } from '../src/shared/failureSignature.js'
 
 describe('classifyFailureSignature (subtarefa 2134, 2026-12-12)', () => {
@@ -59,5 +60,33 @@ describe('classifyFailureSignature (subtarefa 2134, 2026-12-12)', () => {
     expect(budgetResumeLines('run_timeout').join('\n')).toContain('limite de tempo do Gateway')
     expect(budgetResumeLines('unknown')).toEqual([])
     expect(failureSignatureLabel('context_compaction')).toContain('contexto')
+  })
+})
+
+describe('isDatabaseFailureError (subtarefa 3, tarefa cadastro-banco-projeto-canonical-1)', () => {
+  it('reconhece código estrutural mysql2 ER_*/PROTOCOL_*', () => {
+    expect(isDatabaseFailureError(Object.assign(new Error("Table 'core.x' doesn't exist"), { code: 'ER_NO_SUCH_TABLE' }))).toBe(true)
+    expect(isDatabaseFailureError(Object.assign(new Error('lost'), { code: 'PROTOCOL_CONNECTION_LOST' }))).toBe(true)
+  })
+
+  it('reconhece o par errno+sqlState mesmo sem código', () => {
+    expect(isDatabaseFailureError(Object.assign(new Error('shutdown'), { errno: 1053, sqlState: '08S01' }))).toBe(true)
+  })
+
+  it('reconhece pela mensagem a digital do incidente 1146 (sem código estrutural)', () => {
+    expect(isDatabaseFailureError(new Error("Table 'bdportalemp.jobs' doesn't exist"))).toBe(true)
+    expect(isDatabaseFailureError(new Error('Access denied for user motor@10.0.0.5'))).toBe(true)
+  })
+
+  it('percorre a cadeia de cause (erro embrulhado)', () => {
+    const wrapped = new Error('claim falhou', { cause: Object.assign(new Error('dup'), { code: 'ER_DUP_ENTRY' }) })
+    expect(isDatabaseFailureError(wrapped)).toBe(true)
+  })
+
+  it('não confunde falha de programação nem erro de rede puro com falha de banco', () => {
+    expect(isDatabaseFailureError(new TypeError("Cannot read properties of undefined (reading 'lane')"))).toBe(false)
+    expect(isDatabaseFailureError(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:3308'), { errno: 'ECONNREFUSED', syscall: 'connect' }))).toBe(false)
+    expect(isDatabaseFailureError(null)).toBe(false)
+    expect(isDatabaseFailureError('boom aleatório')).toBe(false)
   })
 })

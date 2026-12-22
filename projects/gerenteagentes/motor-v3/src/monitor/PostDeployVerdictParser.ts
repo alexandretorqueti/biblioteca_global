@@ -50,6 +50,12 @@ export interface PostDeployVerdict {
   raw: string
   /** false quando não foi possível extrair VEREDITO (resposta fora do contrato). */
   parseable: boolean
+  /**
+   * Preenchido pelo gate de alvo efetivo (subtarefa 6) quando um CONSISTENTE
+   * foi BLOQUEADO por falta de prova no banco resolvido — persistido como
+   * evidência auditável no verdict_json (não sobrescreve o veredito do modelo).
+   */
+  bloqueioAlvo?: { reasonCode: string; motivos: string[] }
 }
 
 const STATUS_VALUES: PostDeployVerdictStatus[] = ['CONSISTENTE', 'INCONGRUENTE', 'INCONCLUSIVO']

@@ -146,6 +146,51 @@ describe('PostDeployVerifier — veredito sem ::DONE:: + retry com retomada real
     )
   }
 
+  /**
+   * Linha PROMOVIDA MANUALMENTE de volta a 'pending' (subtarefa 4,
+   * cadastro-banco-projeto-canonical-1): veredito antigo preservado como
+   * evidência, retry_count e idade do updated_at configuráveis — as três
+   * formas da operação real de 2026-12-22 (552/494/488/485). O backdating é
+   * um UPDATE explícito (a coluna tem ON UPDATE CURRENT_TIMESTAMP; atribuir
+   * updated_at no próprio INSERT seria sobrescrito pelo UPDATE seguinte).
+   */
+  async function seedManualPromotionRow(batchId: string, opts: {
+    retryCount: number
+    keepVerdict: boolean
+    ageMinutes: number
+  }): Promise<void> {
+    await pool.query(
+      `INSERT INTO motor_postdeploy_verifications (batch_id, status, verdict_json, retry_count, created_at, updated_at)
+       VALUES (?, 'pending', ?, ?, NOW(), NOW())`,
+      [
+        batchId,
+        opts.keepVerdict
+          ? JSON.stringify({ status: 'INCONGRUENTE', parseable: true, findings: [], raw: 'veredito antigo — promoção manual (subtarefa 4)' })
+          : null,
+        opts.retryCount,
+      ],
+    )
+    if (opts.ageMinutes > 0) {
+      await pool.query(
+        `UPDATE motor_postdeploy_verifications SET updated_at = DATE_SUB(NOW(), INTERVAL ? MINUTE) WHERE batch_id = ?`,
+        [opts.ageMinutes, batchId],
+      )
+    }
+  }
+
+  async function getScanOutboxRows(batchId: string) {
+    const [rows] = await pool.query<Array<{ message_id: string; task_id: string; execution_id: string; payload_json: unknown }>>(
+      'SELECT message_id, task_id, execution_id, payload_json FROM motor_outbox WHERE execution_id LIKE ?',
+      [`%${batchId}%`],
+    )
+    return rows
+  }
+
+  function asPayload(value: unknown): Record<string, unknown> {
+    if (typeof value === 'string') return JSON.parse(value) as Record<string, unknown>
+    return (value ?? {}) as Record<string, unknown>
+  }
+
   function buildVerifier(opts: {
     workerResponse: string
     workerSuccess?: boolean
@@ -424,6 +469,149 @@ describe('PostDeployVerifier — veredito sem ::DONE:: + retry com retomada real
     const row = await getVerification('batch-2184-d')
     expect(row!.status).toBe('pending')
     expect(row!.retry_count).toBe(1)
+  })
+
+  // ── (e) Subtarefa 4 (cadastro-banco-projeto-canonical-1): predicados
+  // compatíveis com linhas PROMOVIDAS MANUALMENTE + fim do loop DLQ
+  // 'invalid-message' (scans publicavam taskId vazio; o QueueConsumer rejeitava
+  // antes do handler — motor_dlq_archive com deadLetterReason 'invalid-message'
+  // é a digital da investigação 2026-12-22). ──
+
+  it('(e1) promoção manual com veredito preservado e retry_count=0 é reemitida pela retomada com taskId válido', async () => {
+    // Forma natural da operação manual: status='pending', retry_count=0,
+    // verdict_json velho mantido como evidência. Não casava com NENHUM
+    // predicate (clássico exige retry>0; órfão exige verdict NULL).
+    await seedBatch('batch2313e1', 6)
+    await seedManualPromotionRow('batch2313e1', { retryCount: 0, keepVerdict: true, ageMinutes: 60 })
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.resumePendingRetries()
+
+    const rows = await getScanOutboxRows('batch2313e1')
+    expect(rows).toHaveLength(1)
+    // A digital do loop: task_id vazio → 'invalid-message' na DLQ. Agora a
+    // mensagem carry a tarefa primária do lote (resolvível pelo consumidor).
+    expect(rows[0]!.task_id).toBe('task-001')
+    const payload = asPayload(rows[0]!.payload_json)
+    expect(payload.batchId).toBe('batch2313e1')
+    expect(payload.retry).toBe(true)
+    // Veredito antigo preservado ⇒ verificação NOVA, não resgate de sessão.
+    expect(payload.orphan_resume).toBeUndefined()
+    // Varredura é hint: não claima a linha nem apaga a evidência.
+    const row = await getVerification('batch2313e1')
+    expect(row!.status).toBe('pending')
+    expect(row!.retry_count).toBe(0)
+    expect(row!.verdict_json).toContain('INCONGRUENTE')
+  })
+
+  it('(e2) bootScan reexecuta linha promovida manualmente e substitui o veredito antigo', async () => {
+    await seedBatch('batch2313e2', 3)
+    await seedManualPromotionRow('batch2313e2', { retryCount: 0, keepVerdict: true, ageMinutes: 60 })
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.bootScan()
+
+    const row = await getVerification('batch2313e2')
+    expect(row!.status).toBe('consistent')
+    const verdict = JSON.parse(row!.verdict_json!) as { status: string }
+    expect(verdict.status).toBe('CONSISTENTE')
+  })
+
+  it('(e3) promoção recém-feita (updated_at novo) NÃO é tocada — janela stale protege o caminho de mensagem', async () => {
+    await seedBatch('batch2313e3', 3)
+    await seedManualPromotionRow('batch2313e3', { retryCount: 0, keepVerdict: true, ageMinutes: 0 })
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.resumePendingRetries()
+    await verifier.bootScan()
+
+    const rows = await getScanOutboxRows('batch2313e3')
+    expect(rows).toHaveLength(0)
+    const row = await getVerification('batch2313e3')
+    expect(row!.status).toBe('pending')
+  })
+
+  it('(e4) retry_count divergente (promovida com retry_count=1 e veredito) casa na branche clássica, sem orphan_resume', async () => {
+    // O HACK de 2026-12-22 (promotion + retry_count=1) já era alcançável pela
+    // branche `retry_count > 0 AND pending`; travado aqui para garantir que a
+    // nova branche não o sequestra nem liga resgate de sessão indevido.
+    await seedBatch('batch2313e4', 6)
+    await seedManualPromotionRow('batch2313e4', { retryCount: 1, keepVerdict: true, ageMinutes: 60 })
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.resumePendingRetries()
+
+    const rows = await getScanOutboxRows('batch2313e4')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.execution_id).toBe(`postdeploy-retry-scan-batch2313e4-1`)
+    expect(rows[0]!.task_id).toBe('task-001')
+    expect(asPayload(rows[0]!.payload_json).orphan_resume).toBeUndefined()
+  })
+
+  it('(e5) redelivery não duplica verificação: duas mensagens sobre a mesma linha promovida → CAS deixa uma só executar', async () => {
+    await seedBatch('batch2313e5', 3)
+    await seedManualPromotionRow('batch2313e5', { retryCount: 0, keepVerdict: true, ageMinutes: 60 })
+    let release: (() => void) | undefined
+    const barrier = new Promise<void>(resolve => { release = resolve })
+    let executeCalls = 0
+    const worker = {
+      executeTask: async () => {
+        executeCalls += 1
+        await barrier
+        return { success: true, response: 'VEREDITO: CONSISTENTE', attempts: 1, model: 'test-model' } as WorkerResult
+      },
+    } as unknown as Pick<WorkerLauncher, 'executeTask'>
+    const prompts = { resolve: async () => ({ text: 'prompt', promptId: 1, versionId: 1, executionRowId: 1 }) } as unknown as PostDeployPromptResolver
+    const verifier = new PostDeployVerifier(pool, worker, prompts, { record: async () => undefined } as unknown as TaskEventSink, { notify: async () => undefined } as unknown as MonitorHumanNotifier)
+
+    // Duas mensagens DISTINTAS (redelivery da DLQ + reemissão do scan) sobre o
+    // mesmo batch: a primeira vira 'running' via CAS; a segunda vê status≠pending
+    // e salta — veredito não é processado duas vezes.
+    const payload = { batchId: 'batch2313e5', retry: true }
+    const first = verifier.handle(createMessage('batch2313e5', { taskId: 'task-001', payload }))
+    await new Promise(resolve => setTimeout(resolve, 30))
+    const second = verifier.handle(createMessage('batch2313e5', { taskId: 'task-001', payload }))
+    release!()
+    await Promise.all([first, second])
+
+    expect(executeCalls).toBe(1)
+    const row = await getVerification('batch2313e5')
+    expect(row!.status).toBe('consistent')
+  })
+
+  it('(e6) lease viva em motor_active_executions protege linha promovida (scans não a tocam)', async () => {
+    await seedBatch('batch2313e6', 3)
+    await seedManualPromotionRow('batch2313e6', { retryCount: 0, keepVerdict: true, ageMinutes: 60 })
+    await pool.query(
+      `INSERT INTO motor_active_executions (execution_id, tarefa_id, phase, expires_at)
+       VALUES (?, 1, 'postdeploy_monitor', DATE_ADD(NOW(), INTERVAL 10 MINUTE))`,
+      [`postdeploy-batch2313e6-${Date.now()}`],
+    )
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.resumePendingRetries()
+    await verifier.bootScan()
+
+    expect(await getScanOutboxRows('batch2313e6')).toHaveLength(0)
+    const row = await getVerification('batch2313e6')
+    expect(row!.status).toBe('pending')
+  })
+
+  it('(e7) batch fora da janela de 48h: scans NÃO alcançam a linha promovida (caminho manual documentado)', async () => {
+    // 485/488/494 da investigação (batches de 15-16/12, 146-163h). A janela é
+    // preservada por design; a re-injeção via motor_outbox (payload canônico
+    // com retry:true e task_id não-vazio) segue o caminho do consumidor, que
+    // NÃO consulta a janela. Documentado em docs/POSTDEPLOY-VERIFIER.md.
+    await seedBatch('batch2313e7', 72)
+    await seedManualPromotionRow('batch2313e7', { retryCount: 0, keepVerdict: true, ageMinutes: 60 })
+    const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
+
+    await verifier.resumePendingRetries()
+    await verifier.bootScan()
+
+    expect(await getScanOutboxRows('batch2313e7')).toHaveLength(0)
+    const row = await getVerification('batch2313e7')
+    expect(row!.status).toBe('pending')
   })
 })
 

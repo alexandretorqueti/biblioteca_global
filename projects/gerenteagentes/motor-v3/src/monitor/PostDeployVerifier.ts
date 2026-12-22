@@ -3,15 +3,25 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { QueueMessage } from '../queue/index.js'
-import { insertOutboxMessage, createQueueMessage, type QueueTransport } from '../queue/index.js'
+import { insertOutboxMessage, createQueueMessage, classifyMotorErrorDetail, type QueueTransport } from '../queue/index.js'
 import type { WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLauncher.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier.js'
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
+import {
+  classificarAlvoEfetivo,
+  gateConsistenteContraAlvos,
+  montarSecaoAlvosPosDeploy,
+  rotuloAlvoParaEvento,
+  sanitizarVereditoPostDeploy,
+  textoDoVeredito,
+  type AlvoEfetivoPosDeploy,
+} from './PostDeployTargetResolution.js'
+import { SELECT_CAMPOS_CADASTRO_DB, type RowBrutoCadastroDb } from '../deploy/ProjectDbResolution.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
-import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel } from '../shared/failureSignature.js'
+import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
 /**
@@ -188,6 +198,7 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     \`nome\` varchar(200) NOT NULL,
     \`slug\` varchar(100) NOT NULL,
     \`agente_id\` bigint unsigned DEFAULT NULL,
+    \`plataforma_projeto_id\` bigint unsigned DEFAULT NULL,
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`projetos_captados_slug_unique\` (\`slug\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
@@ -296,6 +307,12 @@ interface BatchTaskContext extends RowDataPacket {
   titulo: string
   descricao: string
   projeto_id: number
+  /**
+   * Projeto de plataforma (`core.projetos.id`) mapeado no catálogo — fonte do
+   * cadastro de banco (`db_*`) resolvido pela subtarefa 6 (alvo efetivo da
+   * verificação). Nulo ⇒ sem mapeamento (alvo não resolvido).
+   */
+  plataforma_projeto_id: number | null
   project_slug: string
   repo_path: string
   /** Agente do projeto (mesma fonte do monitor de bloqueios). */
@@ -321,6 +338,7 @@ export const BATCH_TASKS_SQL = `
               t.titulo,
               t.descricao,
               t.projeto_id,
+              pc.plataforma_projeto_id,
               pc.slug AS project_slug,
               pmc.repo_path,
               COALESCE(NULLIF(a.openclaw_agent_id,''), 'biblioteca-global') AS agent_id,
@@ -686,63 +704,102 @@ export class PostDeployVerifier {
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== 'DEPLOY_BATCH_SUCCEEDED') return
     const batchId = String(message.payload?.batchId ?? '')
-    if (!batchId) {
-      await this.logError('postdeploy_missing_batch_id', message)
-      return
-    }
 
-    // Verifica flag independente
-    if (!await this.isActive()) {
-      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_disabled' })
-      return
-    }
+    // ── Guardião pré-log (subtarefa 3 da tarefa cadastro-banco-projeto-canonical-1) ──
+    // Tudo abaixo roda ANTES do primeiro logOperation. Antes do guardião, uma
+    // exceção de banco aqui vazia nua para o QueueConsumer: nack → attempt →
+    // DLQ → DlqReconciler (family 'postdeploy') vê a linha pending/ausente e
+    // re-enfileira → o MESMO erro de banco se repete — o loop
+    // publicar→DLQ→re-enfileirar da investigação 2026-12-22
+    // (memory/2026-12-22-investigacao-posdeploy.md), sem nenhuma evidência
+    // persistida. O guardião troca a exceção nua por decisão explícita:
+    //   • erro de BANCO (evidência mysql2 em isDatabaseFailureError) → guarda
+    //     contexto (operação + evento estruturado + chat da tarefa vinculada)
+    //     e ACK. Re-publicar sobre banco doente só re-alimenta o loop; a
+    //     retomada é level-triggered — bootScan (batch sem linha) e
+    //     resumePendingRetries (linha pending) re-dirigem quando o ambiente
+    //     voltar.
+    //   • erro NÃO-classificado → mesmo contexto e RETHROW: a taxonomia do
+    //     consumidor decide (tentativas → DLQ com TerminalFailureHandler).
+    //     DLQ consciente, nunca skip silencioso.
+    // Claim `false` legítimo (duplicata) continua o skip honesto
+    // 'postdeploy_already_claimed' — o que mascarava erro de banco como skip
+    // era o catch→false dos claims, agora re-thrown e classificado aqui.
+    let preLogStage = 'batch_id_lookup'
+    try {
+      if (!batchId) {
+        preLogStage = 'missing_batch_id_log'
+        await this.logError('postdeploy_missing_batch_id', message)
+        return
+      }
 
-    // Guarda da lane PRÓPRIA (subtarefa 3): ANTES do claim, verifica se há
-    // vaga na lane de auditoria (MOTOR_POSTDEPLOY_MAX_CONCURRENT). A guarda
-    // NUNCA consulta/consume motor_provider_limits (cota do pipeline
-    // intocada pela auditoria). Lane cheia → NÃO reivindica o batch e
-    // reemite a mesma mensagem para motor.postdeploy com timestamp futuro
-    // (o outbox publica quando timestamp <= NOW()).
-    if (!await this.postDeployLaneHasCapacity()) {
-      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full' })
-      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs })
-      await this.reemitLaneFull(message)
-      return
-    }
+      // Verifica flag independente
+      preLogStage = 'active_flag'
+      if (!await this.isActive()) {
+        preLogStage = 'active_flag_log'
+        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_disabled' })
+        return
+      }
 
-    // Claim atômico: INSERT IGNORE com status pending. Outra instância ou
-    // chamada concorrente/repetida não executa segunda verificação.
-    // Exceção: mensagem de retry (payload.retry===true, emitida por
-    // applyVerdict/retomada do boot scan) — a linha já existe como pending
-    // com retry_count>0; o INSERT IGNORE sempre devolvia affectedRows=0 e a
-    // verificação morria em 'postdeploy_already_claimed' PARA SEMPRE (evidência
-    // do incidente: linha 457 pending/retry_count=1 sem re-execução, mensagem
-    // retry publicada 15/12 17:13Z). Claim de retry é um UPDATE condicional
-    // atômico pending→running (migration 0138): duplicatas veem 'running' e
-    // saltam; órfãs 'running' vencidas são retomadas pelo scan level-triggered.
-    const isRetry = message.payload?.retry === true
-    const claimed = isRetry
-      ? await this.claimRetryVerification(batchId)
-      : await this.claimVerification(batchId)
-    if (!claimed) {
-      const existing = await this.findVerification(batchId)
-      await this.logOperation(batchId, 'decision', 'skipped', message, {
-        reasonCode: 'postdeploy_already_claimed',
-        result: existing ? { verificationId: existing.id, status: existing.status } : {},
-      })
-      return
-    }
+      // Guarda da lane PRÓPRIA (subtarefa 3): ANTES do claim, verifica se há
+      // vaga na lane de auditoria (MOTOR_POSTDEPLOY_MAX_CONCURRENT). A guarda
+      // NUNCA consulta/consume motor_provider_limits (cota do pipeline
+      // intocada pela auditoria). Lane cheia → NÃO reivindica o batch e
+      // reemite a mesma mensagem para motor.postdeploy com timestamp futuro
+      // (o outbox publica quando timestamp <= NOW()).
+      preLogStage = 'lane_capacity'
+      if (!await this.postDeployLaneHasCapacity()) {
+        preLogStage = 'lane_capacity_log'
+        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full' })
+        await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs })
+        await this.reemitLaneFull(message)
+        return
+      }
 
-    // Corrida da lane (subtarefa 3): outra auditoria ocupou a vaga entre a
-    // guarda acima e o claim. Desfaz o claim pending recém-criado
-    // atomicamente e reemite com delay — NUNCA deixar pending permanente.
-    // (bootScan cobre o crash entre o DELETE e a reemissão: com a linha
-    // removida, pv.id IS NULL e o batch volta a ser reivindicável.)
-    if (!await this.postDeployLaneHasCapacity()) {
-      await this.undoPendingClaim(batchId)
-      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
-      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
-      await this.reemitLaneFull(message)
+      // Claim atômico: INSERT IGNORE com status pending. Outra instância ou
+      // chamada concorrente/repetida não executa segunda verificação.
+      // Exceção: mensagem de retry (payload.retry===true, emitida por
+      // applyVerdict/retomada do boot scan) — a linha já existe como pending
+      // com retry_count>0; o INSERT IGNORE sempre devolvia affectedRows=0 e a
+      // verificação morria em 'postdeploy_already_claimed' PARA SEMPRE (evidência
+      // do incidente: linha 457 pending/retry_count=1 sem re-execução, mensagem
+      // retry publicada 15/12 17:13Z). Claim de retry é um UPDATE condicional
+      // atômico pending→running (migration 0138): duplicatas veem 'running' e
+      // saltam; órfãs 'running' vencidas são retomadas pelo scan level-triggered.
+      const isRetry = message.payload?.retry === true
+      preLogStage = isRetry ? 'claim_retry' : 'claim'
+      const claimed = isRetry
+        ? await this.claimRetryVerification(batchId)
+        : await this.claimVerification(batchId)
+      if (!claimed) {
+        preLogStage = 'already_claimed_lookup'
+        const existing = await this.findVerification(batchId)
+        await this.logOperation(batchId, 'decision', 'skipped', message, {
+          reasonCode: 'postdeploy_already_claimed',
+          result: existing ? { verificationId: existing.id, status: existing.status } : {},
+        })
+        return
+      }
+
+      // Corrida da lane (subtarefa 3): outra auditoria ocupou a vaga entre a
+      // guarda acima e o claim. Desfaz o claim pending recém-criado
+      // atomicamente e reemite com delay — NUNCA deixar pending permanente.
+      // (bootScan cobre o crash entre o DELETE e a reemissão: com a linha
+      // removida, pv.id IS NULL e o batch volta a ser reivindicável.)
+      preLogStage = 'lane_capacity_race'
+      if (!await this.postDeployLaneHasCapacity()) {
+        preLogStage = 'lane_capacity_race_log'
+        await this.undoPendingClaim(batchId)
+        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
+        await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
+        await this.reemitLaneFull(message)
+        return
+      }
+    } catch (error) {
+      // handlePreLogFailure retorna (ack) somente quando a falha é de banco;
+      // nos demais casos RE-LANÇA após persistir evidência — o return abaixo
+      // é alcançável apenas no caminho de ack consciente.
+      await this.handlePreLogFailure(batchId, message, error, preLogStage)
       return
     }
 
@@ -776,6 +833,100 @@ export class PostDeployVerifier {
     }
   }
 
+  /**
+   * Decisão consciente do guardião pré-log (subtarefa 3 da tarefa
+   * cadastro-banco-projeto-canonical-1) para exceções lançadas ANTES do
+   * primeiro logOperation do handle(): isActive, guards de lane
+   * (postDeployLaneHasCapacity/countLivePostDeployLeases), claims
+   * (claimVerification/claimRetryVerification) e a consulta do skip
+   * 'postdeploy_already_claimed' (findVerification).
+   *
+   * Nunca silenciosa: os três registros de contexto (linha de operação em
+   * motor_operation_log, evento estruturado no sink de tarefas e mensagem no
+   * chat da tarefa vinculada) são tentados SEMPRE, cada um fail-open — um
+   * destino de auditoria quebrado não veta a decisão, e a operação usa o
+   * sentinela 'unknown' quando o batchId nem chegou confirmado (mesmo
+   * precedente de logError). A decisão é explícita e testada nos dois
+   * caminhos:
+   *   • evidência de BANCO (isDatabaseFailureError) ou infra de conexão
+   *     (classifyMotorErrorDetail = 'infra') → RETORNA (consumer faz
+   *     ack). A mensagem não é re-publicada — sobre banco doente isso recria o
+   *     loop publicar→DLQ→re-enfileirar de 2026-12-22; a retomada
+   *     level-triggered (bootScan p/ batch sem linha, resumePendingRetries p/
+   *     linha pending) re-dirige o batch quando o ambiente voltar, e o alerta
+   *     no chat dá ao humano a visão imediata do que não rodou.
+   *   • qualquer outro erro → RE-LANÇA o erro original após a evidência: a
+   *     taxonomia do QueueConsumer segue o fluxo terminal (tentativas → DLQ +
+   *     TerminalFailureHandler). DLQ deliberada, com rastro — nunca a exceção
+   *     nua que virava loop.
+   */
+  private async handlePreLogFailure(
+    batchId: string,
+    message: QueueMessage,
+    error: unknown,
+    stage: string,
+  ): Promise<void> {
+    const detail = error instanceof Error ? error.message : String(error)
+    // Parede de BANCO/INFRA ⇒ ack. 'infra' na taxonomia canônica cobre o erro
+    // de conexão do pool (ECONNREFUSED/PROTOCOL_CONNECTION_LOST/…), que não é
+    // especificamente de banco mas tem o mesmo destino consciente: sem banco
+    // acessível, re-publicar só re-alimenta o loop. isDatabaseFailureError
+    // cobre o resto da evidência mysql2 (ER_*/errno+sqlState/mensagem),
+    // inclusive os determinísticos (ex.: 1146 'Table … doesn't exist' — a
+    // digital do fallback local da investigação 2026-12-22), que viram alerta
+    // humano imediato no chat em vez de tentativas queimadas até a DLQ.
+    const database = isDatabaseFailureError(error) || classifyMotorErrorDetail(error).kind === 'infra'
+    const decision = database ? 'ack' : 'dlq'
+    const reasonCode = 'postdeploy_prelog_failure'
+    const context = {
+      stage,
+      batchId: batchId || null,
+      messageId: message.messageId,
+      taskId: message.taskId ?? null,
+      error: detail,
+      database,
+      decision,
+    }
+    console.error(
+      `[PostDeployVerifier] Falha pré-log (estágio ${stage}) no batch ${batchId || '(sem batchId)'}: ${detail} — decisão: ${decision === 'ack'
+        ? 'ack consciente (erro de banco: sem re-publicação; retomada level-triggered re-drive quando o ambiente voltar)'
+        : 'DLQ deliberada (erro não-classificado: taxonomia do consumidor roteia)'}`,
+    )
+    // 1) Linha de operação — mesmo sem batchId confirmado (sentinela
+    //    'unknown', precedente de logError). Fail-open: se o banco caiu,
+    //    também é ele que recusa este INSERT.
+    try {
+      await this.logOperation(batchId || 'unknown', 'failed', 'failed', message, {
+        reasonCode,
+        input: { stage, batchId: batchId || null },
+        result: { error: detail, database, decision },
+      })
+    } catch (logError) {
+      console.warn('[PostDeployVerifier] falha ao registrar prelog_failure no operation log (fail-open):', logError instanceof Error ? logError.message : String(logError))
+    }
+    // 2) Evento estruturado no sink de tarefas (safeRecord já é fail-open).
+    await this.safeRecord(batchId || 'unknown', reasonCode, context)
+    // 3) Chat da tarefa vinculada — a auditoria não rodou; o humano precisa
+    //    saber agora, não quando o batch virar zumbi. Fail-open.
+    if (message.taskId) {
+      try {
+        await this.notifier.notify({
+          taskId: message.taskId,
+          blockReason: reasonCode,
+          summary: `A verificação pós-deploy do batch ${batchId || '(sem batchId)'} falhou antes do primeiro registro (estágio ${stage}; causa: ${database ? 'banco de dados indisponível/inconsistente' : 'erro não classificado'}). Decisão: ${decision === 'ack'
+            ? 'ack consciente — nenhuma mensagem re-publicada; a retomada level-triggered re-drive o batch quando o banco voltar'
+            : 'DLQ deliberada via taxonomia do consumidor'}. Erro: ${detail}`,
+        })
+      } catch (notifyError) {
+        console.warn('[PostDeployVerifier] falha ao alertar falha pré-log no chat da tarefa (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+      }
+    }
+    // 4) Decisão consciente: não-DB relança (caminho DLQ); DB retorna (ack).
+    if (!database) {
+      throw error instanceof Error ? error : new Error(String(error))
+    }
+  }
+
   private async runVerification(batchId: string, message: QueueMessage, operationId: string): Promise<void> {
     // Carrega contexto do batch (todas as tarefas)
     const tasks = await this.loadBatchTasks(batchId)
@@ -783,6 +934,14 @@ export class PostDeployVerifier {
       await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_no_tasks' })
       return
     }
+
+    // ── Alvo efetivo de banco por tarefa (subtarefa 6 — morte do falso-consistente) ──
+    // O verificador só pode atestar consistência contra o banco que o runtime
+    // consulta: o cadastro `core.projetos.db_*` é resolvido pelo ponto único da
+    // subtarefa 5 (classificarCadastroDbProjeto). Incidente 2026-12-22: a
+    // verificação 550 confirmou `prestadores` em `projeto_6241` (convenção)
+    // enquanto o CRUD consulta o externo `bdportalemp` — CONSISTENTE mentiroso.
+    const alvos = await this.resolverAlvosEfetivos(tasks)
 
     // ── Resgate de veredito órfão (subtarefa 2277) ────────────────────────
     // Mensagem marcada pela retomada level-triggered (bootScan/resume) para um
@@ -797,7 +956,7 @@ export class PostDeployVerifier {
     // re-execução. O re-drive único é garantido porque toda execução concluída
     // persiste verdict_json — e o predicate órfão exige verdict_json IS NULL.
     if (message.payload?.orphan_resume === true) {
-      const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId)
+      const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId, alvos)
       if (rescued) return
     }
 
@@ -817,6 +976,10 @@ export class PostDeployVerifier {
       commits: context.commits,
       testRuns: context.testRuns,
       deployDiagnostics: context.diagnostics,
+      // Seção autoritativa com o alvo resolvido por tarefa (o resolver garante
+      // a presença dela no texto final mesmo quando o template DB não tem o
+      // marcador — mesmo padrão do postDeployProtocolGuard).
+      alvos: montarSecaoAlvosPosDeploy(alvos),
     })
 
     // Carrega cadeia MONITOR do projeto e registra execução ativa do monitor.
@@ -974,8 +1137,35 @@ export class PostDeployVerifier {
         }
       }
 
-      // Parse do veredito
-      const verdict = parsePostDeployVerdict(result.response ?? '')
+      // Parse do veredito — todo texto do modelo passa pelo backstop de
+      // credenciais ANTES de qualquer persistência/evento/chat (subtarefa 6:
+      // "nenhuma credencial em logs/eventos/chat").
+      let verdict = sanitizarVereditoPostDeploy(parsePostDeployVerdict(result.response ?? ''))
+
+      // Gate do alvo efetivo (subtarefa 6): CONSISTENTE só sobrevive com os
+      // efeitos provados no banco resolvido pelo cadastro. Sem prova (ou com
+      // cadastro incompleto, onde o destino é irresolúvel), o veredito é
+      // rebaixado para INCONCLUSIVO VISÍVEL — o ciclo de retry/notificação do
+      // INCONCLUSIVO cuida do resto; nunca CONSISTENTE falso.
+      if (verdict.status === 'CONSISTENTE') {
+        const gate = gateConsistenteContraAlvos(textoDoVeredito(verdict), alvos)
+        if (!gate.ok) {
+          verdict = {
+            ...verdict,
+            status: 'INCONCLUSIVO',
+            bloqueioAlvo: { reasonCode: gate.reasonCode, motivos: gate.motivos },
+          }
+          await this.safeRecord(batchId, 'postdeploy_consistente_bloqueado_alvo', {
+            reasonCode: gate.reasonCode,
+            motivos: gate.motivos,
+            alvos: alvos.map(rotuloAlvoParaEvento),
+          })
+          console.warn(
+            `[PostDeployVerifier] CONSISTENTE bloqueado pelo gate de alvo (batch ${batchId}, ${gate.reasonCode}): ` +
+            gate.motivos.join(' | '),
+          )
+        }
+      }
 
       // Formato ≠ capacidade: veredito parseável sem ::DONE:: é EVIDÊNCIA.
       // Com o rebrief da subtarefa 2, violação de protocolo não apaga a última
@@ -1368,20 +1558,29 @@ export class PostDeployVerifier {
    *
    * Isso substitui a janela consulta-antes-de-inserção que permitia race
    * condition entre findVerification() e persistVerification().
+   *
+   * Guardião pré-log (subtarefa 3 da tarefa cadastro-banco-projeto-canonical-1):
+   * o catch costumava devolver `false` — e o handle interpretava o `false` como
+   * duplicata, registrando o skip 'postdeploy_already_claimed'. Erro de banco
+   * ficava mascarado de skip silencioso (e a mensagem seguia viva para o loop
+   * publicar→DLQ→re-enfileirar). Agora a exceção do pool é RE-LANÇADA sem
+   * engolir: `false` voltou a significar SOMENTE 'já reivindicado', e falha de
+   * infra vira falha classificada no handle() (handlePreLogFailure).
    */
   private async claimVerification(batchId: string): Promise<boolean> {
+    let result: ResultSetHeader
     try {
-      const [result] = await this.pool.query<ResultSetHeader>(
+      ;[result] = await this.pool.query<ResultSetHeader>(
         `INSERT IGNORE INTO motor_postdeploy_verifications
            (batch_id, status, created_at, updated_at)
          VALUES (?, 'pending', NOW(), NOW())`,
         [batchId],
       )
-      return result.affectedRows > 0
     } catch (error) {
-      console.error('[PostDeployVerifier] Falha no claim atômico:', error)
-      return false
+      console.error('[PostDeployVerifier] Falha no claim atômico (relançada p/ guardião pré-log):', error)
+      throw error
     }
+    return result.affectedRows > 0
   }
 
   /**
@@ -1410,21 +1609,26 @@ export class PostDeployVerifier {
    * 'pending' com retry_count+1 (applyVerdict), liberando a claim para o
    * próximo retry. Órfã 'running' (processo morto no meio) é re-pendenciada
    * por resetStaleRunningVerification() na retomada level-triggered.
+   *
+   * Exceção do pool é RE-LANÇADA (mesma regra do claimVerification: catch→false
+   * mascarava erro de banco como 'already_claimed'; o guardião pré-log do
+   * handle classifica — subtarefa 3, cadastro-banco-projeto-canonical-1).
    */
   private async claimRetryVerification(batchId: string): Promise<boolean> {
+    let result: ResultSetHeader
     try {
-      const [result] = await this.pool.query<ResultSetHeader>(
+      ;[result] = await this.pool.query<ResultSetHeader>(
         `UPDATE motor_postdeploy_verifications
             SET status = 'running', updated_at = NOW()
           WHERE batch_id = ?
             AND status = 'pending'`,
         [batchId],
       )
-      return result.affectedRows > 0
     } catch (error) {
-      console.error('[PostDeployVerifier] Falha no claim de retry:', error)
-      return false
+      console.error('[PostDeployVerifier] Falha no claim de retry (relançada p/ guardião pré-log):', error)
+      throw error
     }
+    return result.affectedRows > 0
   }
 
   /**
@@ -1514,6 +1718,7 @@ export class PostDeployVerifier {
     tasks: BatchTaskContext[],
     message: QueueMessage,
     operationId: string,
+    alvos: AlvoEfetivoPosDeploy[],
   ): Promise<boolean> {
     if (!this.rescueConsoleApi) return false
 
@@ -1536,8 +1741,30 @@ export class PostDeployVerifier {
     }
     if (!lastResponse || lastResponse.trim() === '') return false
 
-    const verdict = parsePostDeployVerdict(lastResponse)
+    const verdict = sanitizarVereditoPostDeploy(parsePostDeployVerdict(lastResponse))
     if (!verdict.parseable) return false
+
+    // Gate do alvo efetivo também no resgate (subtarefa 6): o veredito
+    // sobrevivente da sessão sofre a mesma regra — CONSISTENTE sem prova no
+    // banco resolvido é rebaixado a INCONCLUSIVO (o fluxo acima de re-execução
+    // fica para o retry do applyVerdict, com o alvo no prompt).
+    if (verdict.status === 'CONSISTENTE') {
+      const gate = gateConsistenteContraAlvos(textoDoVeredito(verdict), alvos)
+      if (!gate.ok) {
+        verdict.status = 'INCONCLUSIVO'
+        verdict.bloqueioAlvo = { reasonCode: gate.reasonCode, motivos: gate.motivos }
+        await this.safeRecord(batchId, 'postdeploy_consistente_bloqueado_alvo', {
+          reasonCode: gate.reasonCode,
+          motivos: gate.motivos,
+          alvos: alvos.map(rotuloAlvoParaEvento),
+          origem: 'resgate_orfao',
+        })
+        console.warn(
+          `[PostDeployVerifier] CONSISTENTE resgatado bloqueado pelo gate de alvo (batch ${batchId}, ${gate.reasonCode}): ` +
+          gate.motivos.join(' | '),
+        )
+      }
+    }
 
     // Resgate: veredito sobrevivente aplicado SEM nova missão. retry_count
     // preservado (0 — órfão de primeira rodada); persistVerification fecha o
@@ -1601,6 +1828,76 @@ export class PostDeployVerifier {
   )`
 
   /**
+   * Predicate SQL — linha `pending` PROMOVIDA MANUALMENTE com veredito antigo
+   * preservado (subtarefa 4, tarefa cadastro-banco-projeto-canonical-1 —
+   * investigação 2026-12-22, memory/2026-12-22-investigacao-posdeploy.md).
+   *
+   * A operação de promover verificações terminalizadas de volta a 'pending'
+   * (ex.: linhas 552/494/488/485) PRESERVA o verdict_json como evidência e
+   * naturalmente zera retry_count. Essa forma não casa com nenhum predicate
+   * anterior: a branche clássica exige `retry_count > 0`, e o
+   * ORPHAN_FIRST_RUN_SQL exige `verdict_json IS NULL`. Sem este predicate, a
+   * promoção manual só funcionava após HACK de retry_count ou re-injeção de
+   * mensagem — e o caminho de mensagem morria no QueueConsumer
+   * ('invalid-message': varreduras publicavam taskId vazio; digital dos
+   * arquivos `motor_dlq_archive` com `deadLetterReason: invalid-message`). Os
+   * scans passaram a publicar taskId válido (tarefa primária do lote — abaixo),
+   * e este predicate garante que a forma natural de promoção manual seja
+   * alcançada pela retomada level-triggered dentro da janela de 48h.
+   *
+   * Conservador nas MESMAS três camadas do predicate órfão:
+   *  1. `pending` + `verdict_json IS NOT NULL` + `retry_count = 0` — o fluxo
+   *     normal INCONCLUSIVO regrava pending sempre com retry_count+1,
+   *     portanto esta forma só existe por promoção; linhas promovidas com
+   *     `retry_count > 0` (o hack de 2026-12-22) já casam na branche clássica;
+   *  2. `updated_at` vencido além de staleRunningMinutes — `updated_at` tem
+   *     `ON UPDATE CURRENT_TIMESTAMP`, então a própria promoção reinicia o
+   *     relógio: a linha ganha chance primeiro pelo caminho normal de mensagem
+   *     e só depois a varredura a toca;
+   *  3. NOT EXISTS lease viva em motor_active_executions (phase
+   *     'postdeploy_monitor', prefixo `postdeploy-<batchId>-` comparado por
+   *     LEFT + CHAR_LENGTH EXATO, não LIKE) — dono vivo protege a linha.
+   *
+   * A janela de 48h do batch (deploy_batches.finished_at) é PRESERVADA: linhas
+   * fora dela usam o caminho manual documentado em
+   * `projects/gerenteagentes/docs/POSTDEPLOY-VERIFIER.md` (re-injeção via
+   * motor_outbox com payload canônico). A reemissão é idempotente: o
+   * consumidor executa somente via claim CAS pending→running — duplicatas e
+   * redelivery da DLQ não duplicam a verificação.
+   */
+  private static readonly MANUAL_PROMOTION_SQL = `(
+    pv.status = 'pending'
+    AND pv.verdict_json IS NOT NULL
+    AND pv.retry_count = 0
+    AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)
+    AND NOT EXISTS (
+      SELECT 1 FROM motor_active_executions mae
+       WHERE mae.phase = 'postdeploy_monitor'
+         AND mae.expires_at > NOW()
+         AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+    )
+  )`
+
+  /**
+   * Identificador canônico da tarefa primária do lote para mensagens de
+   * varredura (subtarefa 4). O QueueConsumer REJEITA mensagem com taskId vazio
+   * ('invalid-message' → DLQ → loop publicar→DLQ→re-enfileirar→arquivar da
+   * investigação 2026-12-22). Scans publicam, portanto, a mesma forma canônica
+   * de task_id do BATCH_TASKS_SQL (COALESCE(NULLIF(external_id,''), id)); se o
+   * lote não tem tarefa resolvível, o batchId entra como fallback — sempre
+   * não-vazio e auditável (o verificador é keyed por payload.batchId e ignora
+   * taskId no roteamento).
+   */
+  private static readonly SCAN_TASK_ID_SUBSQL = (column: string) => `(
+        SELECT COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))
+          FROM deploy_requests dr
+          JOIN tarefas t ON t.id = dr.tarefa_id
+         WHERE dr.batch_id = ${column}
+         ORDER BY dr.id
+         LIMIT 1
+      )`
+
+  /**
    * Retomada level-triggered de retries perdidos (regra MEMORY 2026-12-04 —
    * evento sozinho não garante retomada: o swap de container pode perder a
    * mensagem retry publicada no outbox, deixando a linha pending/retry_count>0
@@ -1618,7 +1915,13 @@ export class PostDeployVerifier {
    *   vencido) → reemite com `orphan_resume:true`; o consumidor tenta PRIMEIRO
    *   o resgate do veredito pela sessão persistida (migration 0141) antes de
    *   re-dirigir execução — veredito sobrevivente ao processo é aplicado sem
-   *   missão nova (subtarefa 2277).
+   *   missão nova (subtarefa 2277);
+   * - promoção manual (predicate MANUAL_PROMOTION_SQL: pending, veredito
+   *   antigo preservado, retry_count=0, updated_at vencido, sem lease viva) →
+   *   reemite retry SEM `orphan_resume` (o pedido do operador é verificação
+   *   NOVA; o veredito velho é sobrescrito pelo novo no persist final).
+   * Toda mensagem de varredura carrega taskId válido (tarefa primária do lote,
+   * fallback batchId) — nunca mais 'invalid-message' na DLQ (subtarefa 4).
    * A re-emissão é idempotente: o consumidor só executa se o claim
    * pending→running casar — duplicatas não executam em paralelo.
    * Linhas terminalizadas ('consistent'/'failed'/...) nunca são tocadas — o
@@ -1630,8 +1933,10 @@ export class PostDeployVerifier {
     if (!await this.isActive()) return
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string }>>(
-        `SELECT pv.batch_id, pv.retry_count, pv.status
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; primary_task_id: string | null }>>(
+        `SELECT pv.batch_id, pv.retry_count, pv.status,
+                (pv.verdict_json IS NULL) AS verdict_null,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
@@ -1643,8 +1948,9 @@ export class PostDeployVerifier {
                      AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)))
               )
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
+              OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
             )`,
-        [this.staleRunningMinutes, this.staleRunningMinutes],
+        [this.staleRunningMinutes, this.staleRunningMinutes, this.staleRunningMinutes],
       )
       if (rows.length === 0) return
 
@@ -1657,17 +1963,23 @@ export class PostDeployVerifier {
         if (row.status === 'running' && !await this.resetStaleRunningVerification(batchId)) continue
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
-          taskId: '',
+          // taskId canônico da varredura (subtarefa 4): tarefa primária do
+          // lote, fallback batchId — nunca vazio (QueueConsumer rejeitaria
+          // 'invalid-message' e a mensagem voltaria para a DLQ em loop).
+          taskId: String(row.primary_task_id ?? '').trim() || batchId,
           executionId: boundedPostdeployId(`postdeploy-retry-scan-${batchId}-${row.retry_count}`),
           correlationId: undefined,
           causationId: undefined,
-          // retry_count=0 aqui é SEMPRE o órfão de primeira rodada (o WHERE só
-          // casa retry>0 OU o predicate órfão) — flag roteia o resgate antes de
-          // re-dirigir execução no consumidor.
+          // retry_count=0 cobre DUAS formas: órfão de primeira rodada (sem
+          // veredito — resgate pela sessão persistida vem antes de re-dirigir
+          // execução) e promoção manual (veredito antigo preservado — o
+          // operador pediu verificação NOVA, então NÃO orphan_resume).
           payload: {
             batchId,
             retry: true,
-            ...(Number(row.retry_count ?? 0) === 0 ? { orphan_resume: true } : {}),
+            ...(Number(row.retry_count ?? 0) === 0 && Number(row.verdict_null ?? 0) === 1
+              ? { orphan_resume: true }
+              : {}),
           },
         })
         await this.insertRetryOutbox(this.pool, retryMessage)
@@ -1697,11 +2009,13 @@ export class PostDeployVerifier {
     if (!await this.isActive()) return
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; primary_task_id: string | null }>>(
         `SELECT db.batch_id,
                 pv.id AS verification_id,
                 pv.status AS verification_status,
-                pv.retry_count
+                pv.retry_count,
+                (pv.verdict_json IS NOT NULL) AS has_verdict,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('db.batch_id')} AS primary_task_id
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
           WHERE db.status = 'succeeded'
@@ -1712,8 +2026,9 @@ export class PostDeployVerifier {
               OR (pv.status = 'running' AND pv.retry_count > 0
                   AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE))
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
+              OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
             )`,
-        [this.staleRunningMinutes, this.staleRunningMinutes],
+        [this.staleRunningMinutes, this.staleRunningMinutes, this.staleRunningMinutes],
       )
 
       if (rows.length === 0) return
@@ -1726,11 +2041,14 @@ export class PostDeployVerifier {
         const isOrphanRunning = row.verification_status === 'running'
         const isPendingRetry = row.verification_id != null && !isOrphanRunning
         // Órfão de primeira rodada (subtarefa 2277): linha existente,
-        // retry_count=0 — o WHERE só devolve tais linhas nas condições do
-        // predicate (sem veredito, stale, sem lease viva). A mensagem ganha
-        // orphan_resume para o consumidor/inline tentar o resgate do veredito
-        // da sessão sobrevivente ANTES de re-dirigir a execução.
-        const isOrphanFirstRun = row.verification_id != null && retryCount === 0
+        // retry_count=0 e SEM veredito — o WHERE só devolve tais linhas nas
+        // condições do predicate (sem veredito, stale, sem lease viva). A
+        // mensagem ganha orphan_resume para o consumidor/inline tentar o
+        // resgate do veredito da sessão sobrevivente ANTES de re-dirigir a
+        // execução. Linha retry_count=0 COM veredito preservado é PROMOÇÃO
+        // MANUAL (predicate MANUAL_PROMOTION_SQL, subtarefa 4): reexecução
+        // pura, sem resgate — o operador pediu verificação nova.
+        const isOrphanFirstRun = row.verification_id != null && retryCount === 0 && Number(row.has_verdict ?? 0) === 0
 
         // Claim atômico — se outra instância já reivindicou, ignora.
         // - Sem linha: INSERT IGNORE clássico (primeiro processamento).
@@ -1753,7 +2071,10 @@ export class PostDeployVerifier {
         const operationId = randomUUID()
         const syntheticMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
-          taskId: '',
+          // taskId canônico da varredura (subtarefa 4): tarefa primária do
+          // lote, fallback batchId — auditável no operation log/outbox e nunca
+          // rejeitável como 'invalid-message' se a mensagem for re-dirigida.
+          taskId: String(row.primary_task_id ?? '').trim() || batchId,
           executionId: boundedPostdeployId(isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`),
           correlationId: undefined,
           causationId: undefined,
@@ -1793,6 +2114,89 @@ export class PostDeployVerifier {
   private async loadBatchTasks(batchId: string): Promise<BatchTaskContext[]> {
     const [rows] = await this.pool.query<BatchTaskContext[]>(BATCH_TASKS_SQL, [batchId])
     return rows
+  }
+
+  /**
+   * Resolve o banco EFETIVO do runtime por grupo de tarefas do batch (subtarefa
+   * 6 — morte do falso-consistente): cadastro `core.projetos.db_*` lido pelo
+   * MESMO ponto canônico da subtarefa 5 (`classificarCadastroDbProjeto`, via
+   * `classificarAlvoEfetivo`) — nunca a convenção `projeto_<id>` presumida.
+   *
+   * Casos (regras espelhadas da TestGateService, mesma tarefa):
+   * - sem mapeamento `plataforma_projeto_id` ⇒ `nao-resolvido` (visível);
+   * - core ilegível ⇒ `gerenciado` por convenção COM aviso no rótulo
+   *   (limitação de ambiente não trava a auditoria — nunca silencioso);
+   * - cadastro completo ⇒ `externo` (host/porta/database do cadastro);
+   * - cadastro parcial ⇒ `incompleto` (falha visível, sem fallback);
+   * - sem cadastro ⇒ `gerenciado` pela convenção (destino correto neste caso).
+   *
+   * Nunca lança: erro de leitura vira alvo-classificado com aviso visível; o gate do
+   * veredito e o prompt recebem a resultante.
+   */
+  private async resolverAlvosEfetivos(tasks: BatchTaskContext[]): Promise<AlvoEfetivoPosDeploy[]> {
+    const coreDatabase = process.env.MOTOR_CORE_DATABASE || 'core'
+    const hostLocal = process.env.MOTOR_MYSQL_HOST || process.env.MYSQL_HOST || 'host.docker.internal'
+    const portaLocal = Number(process.env.MOTOR_MYSQL_PORT || process.env.MYSQL_PORT || 3308) || 3308
+
+    interface Grupo {
+      plataformaProjetoId: number | null
+      taskIds: string[]
+    }
+    const grupos = new Map<string, Grupo>()
+    for (const task of tasks) {
+      const pid = Number(task.plataforma_projeto_id ?? 0)
+      const chave = Number.isInteger(pid) && pid > 0 ? `p:${pid}` : 'sem-mapeamento'
+      const grupo = grupos.get(chave) ?? { plataformaProjetoId: chave === 'sem-mapeamento' ? null : pid, taskIds: [] }
+      grupo.taskIds.push(task.task_id)
+      grupos.set(chave, grupo)
+    }
+
+    const alvos: AlvoEfetivoPosDeploy[] = []
+    for (const grupo of grupos.values()) {
+      if (grupo.plataformaProjetoId === null) {
+        alvos.push(classificarAlvoEfetivo({
+          plataformaProjetoId: null,
+          rowCadastro: undefined,
+          hostLocal,
+          portaLocal,
+          taskIds: grupo.taskIds,
+        }))
+        continue
+      }
+      let rowCadastro: RowBrutoCadastroDb | undefined
+      let coreIlegivel = false
+      try {
+        const [rows] = await this.pool.query<Array<RowDataPacket & RowBrutoCadastroDb>>(
+          `SELECT ${SELECT_CAMPOS_CADASTRO_DB} FROM \`${coreDatabase}\`.projetos WHERE id = ?`,
+          [grupo.plataformaProjetoId],
+        )
+        rowCadastro = rows[0]
+      } catch (error) {
+        coreIlegivel = true
+        console.warn(
+          `[PostDeployVerifier] [aviso:core-ilegivel] não foi possível ler o cadastro de banco em ` +
+          `${coreDatabase}.projetos para o projeto ${grupo.plataformaProjetoId} ` +
+          `(${error instanceof Error ? error.message : String(error)}) — a verificação usará a convenção ` +
+          'com aviso VISÍVEL; se este projeto tem cadastro externo, o veredito precisa ser revalidado num ambiente com acesso ao core.',
+        )
+      }
+      const alvo = classificarAlvoEfetivo({
+        plataformaProjetoId: grupo.plataformaProjetoId,
+        rowCadastro,
+        coreIlegivel,
+        hostLocal,
+        portaLocal,
+        taskIds: grupo.taskIds,
+      })
+      if (alvo.tipo === 'incompleto') {
+        console.warn(
+          `[PostDeployVerifier] [aviso:cadastro-incompleto] projeto ${grupo.plataformaProjetoId}: ` +
+          `campos ausentes ${alvo.camposAusentes.join(', ')} — CONSISTENTE será bloqueado (nunca fallback para a convenção).`,
+        )
+      }
+      alvos.push(alvo)
+    }
+    return alvos
   }
 
   private async buildContext(batchId: string, tasks: BatchTaskContext[]) {

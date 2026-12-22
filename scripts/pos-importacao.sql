@@ -1,6 +1,9 @@
 -- Verificação pós-importação do Administrador Global.
 -- Somente leitura: não contém INSERT, UPDATE, DELETE, DDL ou acesso à origem.
--- O Motor deve executar este arquivo no database projeto_6241.
+-- O Motor deve executar este arquivo no banco REAL do projeto sistema-adm-global,
+-- resolvido do cadastro canônico em core.projetos.db_* (ProjectDbFactory) — com
+-- cadastro externo a convenção projeto_<id> é PROIBIDA (tarefa
+-- cadastro-banco-projeto-canonical-1, 2026-12-22).
 --
 -- Cada SELECT devolve uma evidência independente. Os valores esperados do
 -- relatório pré-importação são explicitados para que o Motor possa comparar
