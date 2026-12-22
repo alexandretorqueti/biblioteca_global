@@ -13,6 +13,7 @@
 import { describe, expect, it } from "vitest"
 import { Test } from "@nestjs/testing"
 import { AppModule } from "../app.module"
+import { ApiExceptionFilter } from "../common/filters/api-exception.filter"
 
 // Envs que só existem no compose (PSP_*): defaults para o spec rodar em
 // qualquer worktree/gate, sem depender do ambiente de deploy.
@@ -35,5 +36,37 @@ describe("AppModule — grafo de dependências", () => {
     const ref = await Test.createTestingModule({ imports: [AppModule] }).compile()
     await ref.close()
     expect(ref).toBeTruthy()
+  }, 60_000)
+
+  it("religa a detecção automática de erro: o filtro global recebe o registrador do CrudModule", async () => {
+    // Classe de defeito descoberta em 2026-12-22: o CrudModule exportava só a
+    // classe GestaoGlobalTasksRepository, nunca o token
+    // GESTAO_GLOBAL_TASKS_REPOSITORY que o ApiExceptionFilter injeta via
+    // @Optional() — o APP_FILTER do AppModule resolvia undefined e o
+    // registro de tarefas de erro ficava silenciosamente morto desde set/2026
+    // (zero linhas "Detecção automática de Erro" em projeto_640). Os specs do
+    // filtro instanciam a classe à mão com mock, então nunca cobriram o Nest.
+    const ref = await Test.createTestingModule({ imports: [AppModule] }).compile()
+    const modules = (
+      ref as unknown as {
+        container: {
+          getModules(): Map<unknown, { _providers?: Map<unknown, { instance?: unknown }> }>
+        }
+      }
+    ).container.getModules()
+    let filtro: ApiExceptionFilter | undefined
+    for (const modulo of modules.values()) {
+      for (const wrapper of modulo._providers?.values() ?? []) {
+        if (wrapper.instance instanceof ApiExceptionFilter) {
+          filtro = wrapper.instance
+        }
+      }
+    }
+    await ref.close()
+
+    expect(filtro).toBeInstanceOf(ApiExceptionFilter)
+    expect(
+      (filtro as unknown as { tasksRepository?: unknown }).tasksRepository,
+    ).toBeDefined()
   }, 60_000)
 })

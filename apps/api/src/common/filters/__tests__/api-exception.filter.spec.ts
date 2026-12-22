@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { BadGatewayException, BadRequestException } from "@nestjs/common"
+import { BadGatewayException, BadRequestException, NotFoundException } from "@nestjs/common"
 import type { ConfigService } from "@nestjs/config"
 import { ApiExceptionFilter } from "../api-exception.filter"
 import { EnvService } from "../../../config/env.service"
@@ -261,6 +261,23 @@ describe("ApiExceptionFilter", () => {
       method: "get",
       status: 400,
     }))
+  })
+
+  it("não registra tarefa para 404 (decisão task-p1-815: erro de cliente)", async () => {
+    const response = criarResponse()
+    const criarTarefaErro = vi.fn().mockResolvedValue(undefined)
+    const filtro = new ApiExceptionFilter(criarEnv(false), { criarTarefaErro })
+
+    filtro.catch(new NotFoundException("Resource não encontrado"), criarHost(response, {
+      method: "get",
+      route: { path: "/:slug/:resource/:id" },
+      scope: { projeto: { id: 23 } },
+    }))
+
+    expect(response.status).toHaveBeenCalledWith(404)
+    // O registro é adiado via Promise.resolve(); um tick já o executaria.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(criarTarefaErro).not.toHaveBeenCalled()
   })
 
   it("usa o projeto do token quando o erro ocorre antes do scope", async () => {

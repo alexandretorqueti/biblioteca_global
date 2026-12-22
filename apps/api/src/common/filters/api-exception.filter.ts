@@ -133,6 +133,9 @@ export class ApiExceptionFilter implements ExceptionFilter {
   }
 
   private registrarTarefa(request: ApiRequest, status: number, message: string, details: unknown): void {
+    // Decisão registrada (task-p1-815, 28/09): 404 NÃO abre tarefa — é erro de
+    // cliente (URL/resource inexistente), não defeito do sistema gerado.
+    if (status === 404) return
     // O scope só é preenchido pelo ProjectScopeGuard. Em erros lançados por
     // guards anteriores, o claim já validado ainda identifica o projeto.
     const projetoId = request.scope?.projeto.id ?? request.authClaims?.projetoId

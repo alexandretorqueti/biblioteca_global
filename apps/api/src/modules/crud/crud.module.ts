@@ -136,6 +136,10 @@ import { GestaoGlobalTasksRepository, GESTAO_GLOBAL_TASKS_REPOSITORY } from "./g
     PROJECT_DB_FACTORY,
     SCHEMA_REGISTRY,
     GestaoGlobalTasksRepository,
+    // O token é o que o ApiExceptionFilter injeta via @Optional/@Inject (o
+    // alias local sem export deixava a injeção silenciosamente undefined no
+    // APP_FILTER do AppModule — detecção automática de erro morta, 2026-12-22).
+    GESTAO_GLOBAL_TASKS_REPOSITORY,
     // Tenancy (macro #2) exposto para módulos custom do mesmo projeto —
     // ex.: EscopoFluxoPorSlugGuard (fluxo da tarefa) delega ao
     // EscopoOrganizacaoGuard. REPOSITORIO_TENANCY acompanha por clareza
