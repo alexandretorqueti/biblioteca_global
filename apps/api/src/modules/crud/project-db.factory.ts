@@ -1,12 +1,25 @@
 /**
  * Fábrica de conexões por projeto (PoC §6.1 database/projects):
  * - Cache por projetoId com invalidação por fingerprint (config change → reconnect).
- * - Projeto sem configuração customizada: usa MYSQL_* do env e database `projeto_<id>`.
- * - Projeto com configuração customizada: usa host/porta/database/user/senha próprios.
+ * - Ponto canônico que resolve a conexão de um projeto a partir do cadastro
+ *   (`core.projetos.db_*`): tipo explícito gerenciado|externo via `resolverConexao()`.
+ * - Projeto SEM nenhum campo cadastrado: convenção — credenciais MYSQL_* do env
+ *   e database `projeto_<id>`.
+ * - Projeto COM cadastro completo: banco externo — host/porta/database/user/senha
+ *   próprios; a convenção `projeto_<id>` é PROIBIDA quando há cadastro.
+ * - Cadastro parcial ou senha indescifrável ⇒ erro classificado visível
+ *   (`ConfiguracaoDbProjetoError`) — nunca fallback silencioso para o MySQL local.
  * - A seleção é baseada no projeto do token (id derivado, nunca do payload).
  * - Credenciais descriptografadas em memória (AES-256-GCM) — NUNCA logadas.
  */
-import { Inject, Injectable, Logger, OnModuleDestroy } from "@nestjs/common"
+import {
+  HttpException,
+  HttpStatus,
+  Inject,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+} from "@nestjs/common"
 import { eq } from "drizzle-orm"
 import { drizzle, type MySql2Database } from "drizzle-orm/mysql2"
 import mysql, { type Pool } from "mysql2/promise"
@@ -37,6 +50,47 @@ export interface OpcoesConexao {
 
 /** Injetável para testes unitários (fake sem MySQL real). */
 export type ConectorProjeto = (opcoes: OpcoesConexao) => Promise<ConexaoProjeto>
+
+/**
+ * Tipo explícito da origem do banco de um projeto:
+ * - `gerenciado`: plataforma gerencia o database por convenção (`projeto_<id>`
+ *   no MySQL do env MYSQL_*) — só quando NÃO há cadastro algum em core.projetos.db_*.
+ * - `externo`: banco cadastrado em core.projetos.db_* (DbaaS etc.) — host/porta/
+ *   database/user/senha próprios; a convenção `projeto_<id>` é proibida.
+ */
+export type TipoBancoProjeto = "gerenciado" | "externo"
+
+/** Conexão resolvida pelo ponto canônico — nunca expõe senha fora de memória. */
+export interface ResolucaoConexaoProjeto {
+  /** Origem do banco: gerenciado (convenção) ou externo (cadastro completo). */
+  tipo: TipoBancoProjeto
+  opcoes: OpcoesConexao
+}
+
+/** Códigos de classificação dos defeitos de resolução de conexão. */
+export const CODIGO_CONFIG_DB_INCOMPLETA = "CONFIG_DB_PROJETO_INCOMPLETA"
+export const CODIGO_CREDENCIAL_DB_INVALIDA = "CREDENCIAL_DB_PROJETO_INVALIDA"
+
+/**
+ * Erro classificado e visível da resolução de conexão. Estende HttpException para
+ * que o ApiExceptionFilter global produza resposta estruturada (`code` + status)
+ * sem cair no caminho genérico de INTERNAL_ERROR. NUNCA inclui credenciais na mensagem.
+ */
+export class ConfiguracaoDbProjetoError extends HttpException {
+  readonly codigo: string
+
+  constructor(
+    codigo: typeof CODIGO_CONFIG_DB_INCOMPLETA | typeof CODIGO_CREDENCIAL_DB_INVALIDA,
+    message: string,
+    options?: { cause?: unknown },
+  ) {
+    // A causa original (ex.: falha da cifra) fica no `cause` para diagnóstico;
+    // o corpo HTTP carrega apenas código + mensagem — nunca credenciais.
+    super({ code: codigo, message }, HttpStatus.INTERNAL_SERVER_ERROR, { cause: options?.cause })
+    this.codigo = codigo
+    this.name = "ConfiguracaoDbProjetoError"
+  }
+}
 
 export const CONECTOR_PROJETO = Symbol("CONECTOR_PROJETO")
 export const PROJECT_DB_FACTORY = Symbol("PROJECT_DB_FACTORY")
@@ -79,6 +133,9 @@ interface CacheEntry {
   fingerprint: string
 }
 
+/** Campos do cadastro `core.projetos.db_*` usados na detecção de parcialidade. */
+type CampoCadastroDb = keyof ProjetoConfigRow
+
 @Injectable()
 export class ProjectDbFactory implements OnModuleDestroy {
   private readonly logger = new Logger(ProjectDbFactory.name)
@@ -105,8 +162,8 @@ export class ProjectDbFactory implements OnModuleDestroy {
       await existente.conexao.fechar().catch(() => undefined)
     }
 
-    const opcoes = this.resolverOpcoes(config, projeto.id)
-    const conexao = await this.conector(opcoes)
+    const resolucao = this.resolverConexao(config, projeto.id)
+    const conexao = await this.conector(resolucao.opcoes)
     this.cache.set(projeto.id, { conexao, fingerprint })
     return conexao.db
   }
@@ -122,8 +179,9 @@ export class ProjectDbFactory implements OnModuleDestroy {
   }
 
   /**
-   * Busca os campos de conexão customizada do projeto no core.
-   * Retorna undefined se o projeto não existir (usa padrão).
+   * Busca os campos de cadastro (`core.projetos.db_*`) do projeto no core.
+   * Retorna undefined se o projeto não existir ⇒ convenção gerenciada
+   * (só sem cadastro algum; cadastro parcial ⇒ erro classificado em resolverConexao).
    */
   private async buscarConfig(projetoId: number): Promise<ProjetoConfigRow | undefined> {
     const linhas = await this.coreDb
@@ -141,44 +199,77 @@ export class ProjectDbFactory implements OnModuleDestroy {
   }
 
   /**
-   * Resolve as opções de conexão: customizadas (se o projeto tem config completa)
-   * ou padrão (env + database derivado do id).
+   * Ponto canônico de resolução da conexão de um projeto a partir do cadastro
+   * (`core.projetos.db_*`). Regras:
+   * - Sem nenhum campo cadastrado ⇒ `gerenciado`: convenção (env + `projeto_<id>`).
+   * - Cadastro completo ⇒ `externo`: valores próprios com senha descriptografada.
+   * - Cadastro parcial ou senha indescifrável ⇒ erro classificado visível;
+   *   NUNCA fallback silencioso para o MySQL local quando há cadastro.
    *
    * A senha é descriptografada em memória apenas quando necessária e nunca logada.
    */
-  private resolverOpcoes(config: ProjetoConfigRow | undefined, projetoId: number): OpcoesConexao {
-    if (this.temConfigCustomizada(config)) {
+  resolverConexao(config: ProjetoConfigRow | undefined, projetoId: number): ResolucaoConexaoProjeto {
+    if (!this.temAlgumCampoCadastrado(config)) {
+      // Convenção legítima SOMENTE sem cadastro algum: credenciais do env + projeto_<id>.
       return {
-        host: config!.dbHost!,
-        port: config!.dbPort!,
-        user: config!.dbUser!,
-        password: decryptDbPassword(config!.dbPasswordCriptografado!),
-        database: config!.dbDatabase!,
+        tipo: "gerenciado",
+        opcoes: {
+          host: this.env.mysqlHost,
+          port: this.env.mysqlPort,
+          user: this.env.mysqlUser,
+          password: this.env.mysqlPassword,
+          database: nomeDatabaseDoProjeto(projetoId),
+        },
       }
     }
 
-    // Padrão: credenciais do env, database derivado do id (nunca do input do cliente).
-    return {
-      host: this.env.mysqlHost,
-      port: this.env.mysqlPort,
-      user: this.env.mysqlUser,
-      password: this.env.mysqlPassword,
-      database: nomeDatabaseDoProjeto(projetoId),
+    const incompletos = CAMPOS_CADASTRO_DB.filter((campo) => !preenchido(config![campo]))
+    if (incompletos.length > 0) {
+      throw new ConfiguracaoDbProjetoError(
+        CODIGO_CONFIG_DB_INCOMPLETA,
+        `Cadastro de banco do projeto ${projetoId} está incompleto — campos ausentes: ${incompletos.join(", ")}. ` +
+          "Preencha todos os campos ou remova o cadastro; a convenção projeto_<id> não se aplica quando há cadastro.",
+      )
     }
+
+    let senha: string
+    try {
+      senha = decryptDbPassword(config!.dbPasswordCriptografado!)
+    } catch (causa) {
+      // Decifragem impossível ⇒ erro visível classificado, jamais fallback silencioso.
+      throw new ConfiguracaoDbProjetoError(
+        CODIGO_CREDENCIAL_DB_INVALIDA,
+        `Credencial do banco do projeto ${projetoId} inválida ou indescifrável — verifique DB_CREDENTIALS_ENCRYPTION_KEY e o valor cadastrado.`,
+        { cause: causa },
+      )
+    }
+
+    return {
+      tipo: "externo",
+      opcoes: {
+        host: config!.dbHost!,
+        port: config!.dbPort!,
+        user: config!.dbUser!,
+        password: senha,
+        database: config!.dbDatabase!,
+      },
+    }
+  }
+
+  /** Há ao menos um campo de cadastro preenchido? (parcial conta como presente). */
+  private temAlgumCampoCadastrado(config: ProjetoConfigRow | undefined): boolean {
+    if (!config) return false
+    return CAMPOS_CADASTRO_DB.some((campo) => preenchido(config[campo]))
   }
 
   /**
    * Configuração customizada é considerada completa quando TODOS os campos
-   * estão preenchidos. Campos parciais são ignorados (fallback para padrão).
+   * estão preenchidos. Parcial ⇒ erro classificado no ponto de resolução
+   * (`resolverConexao`) — nunca fallback silencioso com cadastro presente.
    */
   private temConfigCustomizada(config: ProjetoConfigRow | undefined): boolean {
-    return Boolean(
-      config?.dbHost &&
-      config.dbPort &&
-      config.dbDatabase &&
-      config.dbUser &&
-      config.dbPasswordCriptografado,
-    )
+    if (!config) return false
+    return CAMPOS_CADASTRO_DB.every((campo) => preenchido(config[campo]))
   }
 
   /**
@@ -187,16 +278,23 @@ export class ProjectDbFactory implements OnModuleDestroy {
    * Nunca logar este valor em produção (contém hash da senha).
    */
   private calcularFingerprint(config: ProjetoConfigRow | undefined): string {
-    if (!this.temConfigCustomizada(config)) {
+    if (!this.temAlgumCampoCadastrado(config)) {
       return "default"
     }
-    // Fingerprint baseado nos campos customizados — muda quando qualquer campo é alterado.
-    return [
-      config!.dbHost,
-      String(config!.dbPort),
-      config!.dbDatabase,
-      config!.dbUser,
-      config!.dbPasswordCriptografado,
-    ].join("|")
+    // Fingerprint baseado nos campos cadastrados — muda quando qualquer campo é alterado.
+    return CAMPOS_CADASTRO_DB.map((campo) => String(config![campo] ?? "")).join("|")
   }
+}
+
+/** Campos do cadastro `core.projetos.db_*` que definem completo|parcial. */
+const CAMPOS_CADASTRO_DB: readonly CampoCadastroDb[] = [
+  "dbHost",
+  "dbPort",
+  "dbDatabase",
+  "dbUser",
+  "dbPasswordCriptografado",
+]
+
+function preenchido(valor: string | number | null): boolean {
+  return valor !== null && valor !== undefined && String(valor).trim() !== ""
 }

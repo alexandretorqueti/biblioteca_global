@@ -1,15 +1,21 @@
 // @vitest-environment node
 /**
  * Testes da ProjectDbFactory — cenários:
- * 1. Projeto sem configuração customizada → fallback para env + projeto_<id>
- * 2. Projeto com configuração customizada → usa host/porta/database/user/senha próprios
- * 3. Cache: mesma instância para chamadas consecutivas
- * 4. Invalidação: alteração de credenciais fecha e recria a conexão
- * 5. Segurança: credenciais não aparecem em logs
+ * 1. Projeto SEM cadastro algum → convenção (env + projeto_<id>) — tipo gerenciado
+ * 2. Projeto COM cadastro completo → banco externo (host/porta/database/user/senha
+ *    descriptografados) — tipo externo; convenção proibida quando há cadastro
+ * 3. Cadastro parcial / senha indescifrável → erro classificado visível,
+ *    SEM tocar o MySQL local (conector nunca é chamado)
+ * 4. Cache: mesma instância para chamadas consecutivas
+ * 5. Invalidação: alteração de credenciais fecha e recria a conexão
+ * 6. Segurança: credenciais não aparecem em logs
  */
 import { describe, expect, it, vi, beforeEach } from "vitest"
 import { createCipheriv, randomBytes } from "node:crypto"
 import {
+  CODIGO_CONFIG_DB_INCOMPLETA,
+  CODIGO_CREDENCIAL_DB_INVALIDA,
+  ConfiguracaoDbProjetoError,
   ProjectDbFactory,
   criarConectorPadrao,
   type ConectorProjeto,
@@ -120,7 +126,7 @@ function encryptForTest(value: string): string {
 
 // ── Testes ───────────────────────────────────────────────────────────────
 
-describe("ProjectDbFactory — fallback para padrão (env + projeto_<id>)", () => {
+describe("ProjectDbFactory — sem cadastro algum ⇒ convenção gerenciada (env + projeto_<id>)", () => {
   let registro: OpcoesConexao[]
 
   beforeEach(() => {
@@ -147,28 +153,6 @@ describe("ProjectDbFactory — fallback para padrão (env + projeto_<id>)", () =
     expect(primeira.database).toBe("projeto_5")
   })
 
-  it("projeto com config parcial (só host) cai no fallback padrão", async () => {
-    configsPorProjeto.set(10, {
-      dbHost: "external.db.com",
-      dbPort: null,
-      dbDatabase: null,
-      dbUser: null,
-      dbPasswordCriptografado: null,
-    })
-    const coreDb = fakeCoreDb()
-    const env = fakeEnv()
-    const conector = fakeConectorSimples(registro)
-    const factory = new ProjectDbFactory(conector, coreDb, env)
-
-    ultimoProjetoConsultado = 10
-    await factory.obter({ id: 10 })
-
-    const primeira = registro[0]!
-    // Config parcial → fallback para padrão
-    expect(primeira.host).toBe("localhost")
-    expect(primeira.database).toBe("projeto_10")
-  })
-
   it("projeto inexistente no core usa fallback padrão", async () => {
     const coreDb = fakeCoreDb()
     const env = fakeEnv()
@@ -184,7 +168,7 @@ describe("ProjectDbFactory — fallback para padrão (env + projeto_<id>)", () =
   })
 })
 
-describe("ProjectDbFactory — conexão customizada", () => {
+describe("ProjectDbFactory — cadastro completo ⇒ banco externo (tipo explícito) + senha descriptografada", () => {
   let registro: OpcoesConexao[]
 
   beforeEach(() => {
@@ -245,6 +229,54 @@ describe("ProjectDbFactory — conexão customizada", () => {
   })
 })
 
+describe("ProjectDbFactory — resolverConexao (ponto canônico) expõe tipo gerenciado|externo", () => {
+  let registro: OpcoesConexao[]
+
+  beforeEach(() => {
+    registro = []
+    configsPorProjeto = new Map()
+    ultimoProjetoConsultado = 0
+    vi.stubEnv("DB_CREDENTIALS_ENCRYPTION_KEY", "a".repeat(64))
+  })
+
+  it("sem cadastro algum ⇒ tipo 'gerenciado' com convenção projeto_<id>", () => {
+    const factory = new ProjectDbFactory(fakeConector(registro), fakeCoreDb(), fakeEnv())
+
+    const resolucao = factory.resolverConexao(undefined, 77)
+
+    expect(resolucao.tipo).toBe("gerenciado")
+    expect(resolucao.opcoes.database).toBe("projeto_77")
+    // Convenção só é permitida sem cadastro algum — conector não foi chamado aqui.
+    expect(registro).toHaveLength(0)
+  })
+
+  it("cadastro completo ⇒ tipo 'externo' com valores do cadastro e senha descriptografada", () => {
+    const factory = new ProjectDbFactory(fakeConector(registro), fakeCoreDb(), fakeEnv({ mysqlHost: "local-host" }))
+
+    const resolucao = factory.resolverConexao(
+      {
+        dbHost: "dbaas.example.com",
+        dbPort: 3307,
+        dbDatabase: "bdportalemp",
+        dbUser: "portal_user",
+        dbPasswordCriptografado: encryptForTest("P@ssw0rd!"),
+      },
+      6241,
+    )
+
+    expect(resolucao.tipo).toBe("externo")
+    expect(resolucao.opcoes).toEqual({
+      host: "dbaas.example.com",
+      port: 3307,
+      user: "portal_user",
+      password: "P@ssw0rd!",
+      database: "bdportalemp",
+    })
+    // Tipo externo NUNCA deriva da convenção projeto_<id>.
+    expect(resolucao.opcoes.database).not.toBe("projeto_6241")
+  })
+})
+
 describe("ProjectDbFactory — cache", () => {
   let registro: OpcoesConexao[]
 
@@ -282,6 +314,152 @@ describe("ProjectDbFactory — cache", () => {
     expect(registro).toHaveLength(2)
     expect(registro[0]!.database).toBe("projeto_5")
     expect(registro[1]!.database).toBe("projeto_6")
+  })
+})
+
+describe("ProjectDbFactory — cadastro parcial ⇒ erro explícito sem tocar o MySQL local", () => {
+  let registro: OpcoesConexao[]
+
+  beforeEach(() => {
+    registro = []
+    configsPorProjeto = new Map()
+    ultimoProjetoConsultado = 0
+    vi.stubEnv("DB_CREDENTIALS_ENCRYPTION_KEY", "a".repeat(64))
+  })
+
+  it("cadastro parcial (só host) ⇒ ConfiguracaoDbProjetoError CONFIG_DB_PROJETO_INCOMPLETA e conector nunca chamado", async () => {
+    configsPorProjeto.set(10, {
+      dbHost: "external.db.com",
+      dbPort: null,
+      dbDatabase: null,
+      dbUser: null,
+      dbPasswordCriptografado: null,
+    })
+    const coreDb = fakeCoreDb()
+    const env = fakeEnv() // credenciais locais disponíveis — NÃO podem ser usadas
+    const conector = vi.fn(fakeConectorSimples(registro))
+    const factory = new ProjectDbFactory(conector, coreDb, env)
+
+    ultimoProjetoConsultado = 10
+    await expect(factory.obter({ id: 10 })).rejects.toThrow(ConfiguracaoDbProjetoError)
+
+    // Fallback silencioso proibido: convenção projeto_10 jamais é tentada.
+    expect(conector).not.toHaveBeenCalled()
+    expect(registro).toHaveLength(0)
+
+    try {
+      await factory.obter({ id: 10 })
+      expect.unreachable("deveria ter lançado erro classificado")
+    } catch (erro) {
+      expect(erro).toBeInstanceOf(ConfiguracaoDbProjetoError)
+      const classified = erro as ConfiguracaoDbProjetoError & { getStatus(): number; getResponse(): unknown }
+      expect(classified.codigo).toBe(CODIGO_CONFIG_DB_INCOMPLETA)
+      expect(classified.getStatus()).toBe(500)
+      const corpo = classified.getResponse() as { code?: string; message?: string }
+      expect(corpo.code).toBe(CODIGO_CONFIG_DB_INCOMPLETA)
+      // A mensagem lista os campos ausentes e não vaza credencial alguma.
+      expect(corpo.message).toContain("dbPort")
+      expect(corpo.message).not.toContain("env-password")
+    }
+  })
+
+  it("cadastro parcial sem senha ⇒ erro explícito listando dbPasswordCriptografado", () => {
+    const factory = new ProjectDbFactory(fakeConector(registro), fakeCoreDb(), fakeEnv())
+
+    let capturado: unknown
+    try {
+      factory.resolverConexao(
+        {
+          dbHost: "external.db.com",
+          dbPort: 3306,
+          dbDatabase: "bdportalemp",
+          dbUser: "portal_user",
+          dbPasswordCriptografado: null,
+        },
+        11,
+      )
+    } catch (erro) {
+      capturado = erro
+    }
+
+    expect(capturado).toBeInstanceOf(ConfiguracaoDbProjetoError)
+    const classified = capturado as ConfiguracaoDbProjetoError & { getResponse(): unknown }
+    expect(classified.codigo).toBe(CODIGO_CONFIG_DB_INCOMPLETA)
+    const corpo = classified.getResponse() as { message?: string }
+    expect(corpo.message).toContain("dbPasswordCriptografado")
+  })
+})
+
+describe("ProjectDbFactory — decifragem impossível ⇒ erro visível classificado, nunca fallback silencioso", () => {
+  let registro: OpcoesConexao[]
+
+  beforeEach(() => {
+    registro = []
+    configsPorProjeto = new Map()
+    ultimoProjetoConsultado = 0
+  })
+
+  it("senha com formato inválido ⇒ CREDENCIAL_DB_PROJETO_INVALIDA sem chamar o conector", async () => {
+    vi.stubEnv("DB_CREDENTIALS_ENCRYPTION_KEY", "a".repeat(64))
+    configsPorProjeto.set(20, {
+      dbHost: "remote.db",
+      dbPort: 3306,
+      dbDatabase: "mydb",
+      dbUser: "user",
+      // Valor corrompido (não é iv:tag:ciphertext base64 válido).
+      dbPasswordCriptografado: "nao-e-um-valor-valido",
+    })
+    const coreDb = fakeCoreDb()
+    const env = fakeEnv() // credenciais locais disponíveis — NÃO podem ser usadas
+    const conector = vi.fn(fakeConector(registro))
+    const factory = new ProjectDbFactory(conector, coreDb, env)
+
+    ultimoProjetoConsultado = 20
+    await expect(factory.obter({ id: 20 })).rejects.toThrow(ConfiguracaoDbProjetoError)
+
+    // Falhar visível: jamais cair no MySQL local por decifragem impossível.
+    expect(conector).not.toHaveBeenCalled()
+    expect(registro).toHaveLength(0)
+
+    try {
+      await factory.obter({ id: 20 })
+      expect.unreachable("deveria ter lançado erro classificado")
+    } catch (erro) {
+      const classified = erro as ConfiguracaoDbProjetoError & { codigo: string; getResponse(): unknown }
+      expect(classified.codigo).toBe(CODIGO_CREDENCIAL_DB_INVALIDA)
+      const corpo = classified.getResponse() as { code?: string; message?: string }
+      expect(corpo.code).toBe(CODIGO_CREDENCIAL_DB_INVALIDA)
+      expect(corpo.message).toContain("projeto 20")
+      // A mensagem não vaza a credencial criptografada nem a descriptografada.
+      expect(corpo.message).not.toContain("nao-e-um-valor-valido")
+    }
+  })
+
+  it("chave de cifra ausente/errada ⇒ CREDENCIAL_DB_PROJETO_INVALIDA com causa preservada", () => {
+    vi.stubEnv("DB_CREDENTIALS_ENCRYPTION_KEY", "b".repeat(64)) // chave diferente da usada para cifrar
+    const factory = new ProjectDbFactory(fakeConector(registro), fakeCoreDb(), fakeEnv())
+
+    let capturado: unknown
+    try {
+      factory.resolverConexao(
+        {
+          dbHost: "remote.db",
+          dbPort: 3306,
+          dbDatabase: "mydb",
+          dbUser: "user",
+          dbPasswordCriptografado: encryptForTest("segredo-real"),
+        },
+        21,
+      )
+    } catch (erro) {
+      capturado = erro
+    }
+
+    expect(capturado).toBeInstanceOf(ConfiguracaoDbProjetoError)
+    const classified = capturado as ConfiguracaoDbProjetoError & { codigo: string; cause?: unknown }
+    expect(classified.codigo).toBe(CODIGO_CREDENCIAL_DB_INVALIDA)
+    // Diagnóstico preservado sem expor segredos na mensagem.
+    expect(classified.cause).toBeInstanceOf(Error)
   })
 })
 
@@ -368,7 +546,7 @@ describe("ProjectDbFactory — invalidação de cache por mudança de configura�
     expect(registro[1]!.host).toBe("host2.db.com")
   })
 
-  it("remoção de config customizada volta para o padrão", async () => {
+  it("remoção do cadastro (todos os campos null) volta para a convenção gerenciada", async () => {
     configsPorProjeto.set(15, {
       dbHost: "remote.db",
       dbPort: 3306,
