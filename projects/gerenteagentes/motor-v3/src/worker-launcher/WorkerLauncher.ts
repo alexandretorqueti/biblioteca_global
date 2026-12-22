@@ -99,6 +99,15 @@ export interface WorkerLauncherConfig {
    * histórico). Default via env `MOTOR_BUDGET_RECOVERIES` (2).
    */
   maxBudgetRecoveries?: number
+  /**
+   * Regra Alexandre 2026-12-22 — timeout é sinal, não veredito: quando o
+   * `wait_for_completion` expira com a sessão VIVA (agente trabalhando), o
+   * launcher estende a espera na MESMA sessão até este limite de extensões
+   * (cada extensão respeita o orçamento global restante). Default env
+   * `MOTOR_LIVENESS_EXTENSIONS` (2). Sessão interrompida usa o orçamento de
+   * nudges existente (`maxNoAnswerNudges`), não este.
+   */
+  maxLivenessExtensions?: number
   sandboxRoot: string // Raiz de worktrees montada (opção a)
   /** Roteia a decisão terminal H6/H7 pelo catálogo quando fornecido. */
   governedFailureHandler?: GovernedFailureHandler
@@ -339,6 +348,7 @@ export class WorkerLauncher {
       handoffSessionOnTimeout: config.handoffSessionOnTimeout ?? false,
       maxNoAnswerNudges: config.maxNoAnswerNudges ?? 2,
       maxBudgetRecoveries: config.maxBudgetRecoveries ?? positiveInt(process.env.MOTOR_BUDGET_RECOVERIES, 2),
+      maxLivenessExtensions: config.maxLivenessExtensions ?? positiveInt(process.env.MOTOR_LIVENESS_EXTENSIONS, 2),
       sandboxRoot: config.sandboxRoot ?? '/data/workspace/agentes/motor-v3/worktrees',
       governedFailureHandler: config.governedFailureHandler,
       onFeatureFixExhausted: config.onFeatureFixExhausted,
@@ -376,6 +386,10 @@ export class WorkerLauncher {
     let correctiveContext = ''
     let continuationPrompt: string | null = null
     let noAnswerNudges = 0
+    // Contador PRÓPRIO de extensões de espera por vivacidade (regra Alexandre
+    // 2026-12-22): timeout com agente trabalhando ≠ falha — espera mais, sem
+    // confundir com nudges de protocolo nem com tentativas da cadeia.
+    let livenessExtensions = 0
     // Contador próprio de retomadas por parede de orçamento (não confunde com
     // nudges de protocolo nem consome tentativas da cadeia enquanto houver
     // orçamento — subtarefa 2134).
@@ -880,14 +894,45 @@ export class WorkerLauncher {
           lastError = `Timeout global do worker atingido (limite: ${Math.round(globalTimeoutMs / 1000)}s)`
           break
         }
-        const waitResult = await waitForCompletion.handler(context, {
+        let waitResult = await waitForCompletion.handler(context, {
           timeoutMs: Math.min(this.config.timeoutMs, remainingMs),
         })
 
         // Guardrail anti-releitura: se o run foi abortado pelo guard, devolve o
         // sinal ao consumidor imediatamente — não registra falha de modelo, não
         // faz nudge na sessão abortada e não consome tentativa da cadeia.
-        const loopAbort = this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
+        let loopAbort = this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
+
+        // Regra Alexandre 2026-12-22: se está trabalhando → aguardar.
+        // O deadline do run expirou mas a sonda final da primitiva provou que
+        // o agente continua ativo (laneBusy/progresso). Estende a espera na
+        // MESMA sessão, limitada pelo orçamento global restante e por
+        // `maxLivenessExtensions` — nunca estende às cegas além do budget do
+        // broker (a rede de proteção continua sendo o remainingMs global).
+        const maxExtensions = this.config.maxLivenessExtensions ?? 2
+        while (
+          !loopAbort
+          && !waitResult.success
+          && waitResult.data?.sessionActive === true
+          && livenessExtensions < maxExtensions
+        ) {
+          const remainingNow = globalTimeoutMs - (Date.now() - globalStartTime)
+          // Piso mínimo: estender por menos que isso não paga nem um ciclo de
+          // polling — cai no caminho de esgotamento (handoff/retry) em vez
+          // de fingir espera.
+          if (remainingNow <= 15_000) break
+          livenessExtensions++
+          context.logger?.warn('[WorkerLauncher] Timeout do run com agente ainda trabalhando; estendendo espera na mesma sessão', {
+            sessionId: context.sessionId,
+            livenessExtensions,
+            remainingMs: remainingNow,
+          })
+          waitResult = await waitForCompletion.handler(context, {
+            timeoutMs: Math.min(this.config.timeoutMs, remainingNow),
+          })
+          loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
+        }
+
         if (loopAbort) {
           context.logger?.warn('[WorkerLauncher] Run interrompido pelo guardrail anti-releitura', {
             sessionKey: context.sessionKey,
@@ -905,6 +950,32 @@ export class WorkerLauncher {
         }
 
         if (!waitResult.success) {
+          // Regra Alexandre 2026-12-22: se foi interrompida → pedir
+          // continuação. A sonda final provou que não há run ativo e não há
+          // resposta: o modelo NÃO é o culpado — pede-se continuação na MESMA
+          // sessão (tentativa estornada), mesmo mecanismo do nudge 4.5, sem
+          // promover a cadeia de modelos antes do orçamento de nudges acabar.
+          if (
+            waitResult.data?.sessionInterrupted === true
+            && context.sessionId
+            && noAnswerNudges < (this.config.maxNoAnswerNudges ?? 2)
+          ) {
+            noAnswerNudges++
+            lastError = waitResult.error ?? 'Timeout com sessão interrompida sem resposta'
+            context.logger?.warn('Timeout com sessão interrompida; pedindo continuação na mesma sessão (sem consumir tentativa)', {
+              attempts,
+              noAnswerNudges,
+              sessionKey: context.sessionKey,
+            })
+            const interruptSignature = classifyFailureSignature({
+              text: typeof waitResult.data?.lastRunError === 'string' ? waitResult.data.lastRunError : waitResult.error,
+              finishReason: typeof waitResult.data?.finishReason === 'string' ? waitResult.data.finishReason : undefined,
+            })
+            continuationPrompt = buildContinuationPrompt(taskDescription, context, isBudgetFailureSignature(interruptSignature) ? interruptSignature : undefined)
+            reusableSessionModel = model
+            attempts--
+            continue
+          }
           if (this.config.handoffSessionOnTimeout && /timeout aguardando conclusão/i.test(waitResult.error ?? '')) {
             context.logger?.warn('Sessão DEV ainda ativa; transferindo acompanhamento ao reconciliador', {
               sessionId: context.sessionId,

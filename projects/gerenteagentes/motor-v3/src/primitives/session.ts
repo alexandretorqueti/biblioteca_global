@@ -301,9 +301,15 @@ export const waitForCompletion: PrimitiveDefinition = {
 
       const startTime = Date.now()
       let transientPollErrors = 0
+      // Vivacidade observada (regra Alexandre 2026-12-22): o deadline é um
+      // SINAL para consultar a sessão, não um veredito. Guardamos o último
+      // fingerprint de atividade para detectar progresso entre polls e decidir
+      // no instante do corte se o agente está trabalhando ou foi interrompido.
+      let lastFingerprint: string | undefined
+      let lastProgressAt = startTime
 
       while (Date.now() - startTime < timeout) {
-        let status: { isComplete?: boolean; isFailed?: boolean; error?: string; lastResponse?: string; finishReason?: string; lastRunError?: string }
+        let status: { isComplete?: boolean; isFailed?: boolean; error?: string; lastResponse?: string; finishReason?: string; lastRunError?: string; laneBusy?: boolean; activity?: { fingerprint?: string; repeatedToolCalls: number } }
         try {
           status = await context.consoleApi.getSessionStatus(context.sessionId)
           transientPollErrors = 0
@@ -346,10 +352,68 @@ export const waitForCompletion: PrimitiveDefinition = {
           return { success: false, error: `Run falhou: ${status.error}` }
         }
 
+        if (status.activity?.fingerprint !== undefined && status.activity.fingerprint !== lastFingerprint) {
+          lastFingerprint = status.activity.fingerprint
+          lastProgressAt = Date.now()
+        }
+
         await new Promise(resolve => setTimeout(resolve, pollInterval))
       }
 
-      return { success: false, error: 'Timeout aguardando conclusão do run' }
+      // Deadline atingido: Sonda final de vivacidade — nunca declarar
+      // falha às cegas quando o estado da sessão é consultável
+      // (regra Alexandre, 2026-12-22). O consumidor roteia os três casos:
+      // - sessão concluída entre o último poll e aqui → sucesso real;
+      // - `sessionActive` (run vivo / progresso recente) → launcher estende a
+      //   espera na MESMA sessão dentro do orçamento global;
+      // - `sessionInterrupted` (sem run ativo, sem resposta) → launcher pede
+      //   continuação na MESMA sessão sem queimar tentativa da cadeia.
+      // O prefixo exato do erro é preservado: regex/assinaturas existentes
+      // (`/timeout aguardando conclusão/i`, classifyFailureSignature) continuam
+      // casando no caminho de esgotamento.
+      const baseError = 'Timeout aguardando conclusão do run'
+      try {
+        const final = await context.consoleApi.getSessionStatus(context.sessionId)
+        if (final.isComplete) {
+          return {
+            success: true,
+            data: {
+              response: final.lastResponse,
+              ...(final.finishReason ? { finishReason: final.finishReason } : {}),
+              ...(final.lastRunError ? { lastRunError: final.lastRunError } : {}),
+            },
+          }
+        }
+        if (final.isFailed) {
+          return { success: false, error: `Run falhou: ${final.error ?? baseError}` }
+        }
+        const progressedNow =
+          final.activity?.fingerprint !== undefined && final.activity.fingerprint !== lastFingerprint
+        if (final.laneBusy === true || progressedNow) {
+          return {
+            success: false,
+            error: `${baseError} (sessão ativa: agente trabalhando)`,
+            data: {
+              sessionActive: true,
+              lastProgressAt,
+              ...(final.lastRunError ? { lastRunError: String(final.lastRunError).slice(0, 500) } : {}),
+            },
+          }
+        }
+        return {
+          success: false,
+          error: `${baseError} (sessão interrompida: sem run ativo, sem resposta)`,
+          data: {
+            sessionInterrupted: true,
+            ...(final.lastRunError ? { lastRunError: String(final.lastRunError).slice(0, 500) } : {}),
+            ...(final.finishReason ? { finishReason: final.finishReason } : {}),
+          },
+        }
+      } catch {
+        // Sonda indisponível (Console/Gateway fora do ar): comportamento
+        // histórico — timeout simples, sem flags de vivacidade.
+        return { success: false, error: baseError }
+      }
     } catch (error: any) {
       return { success: false, error: `Erro ao aguardar conclusão: ${error.message}` }
     }
