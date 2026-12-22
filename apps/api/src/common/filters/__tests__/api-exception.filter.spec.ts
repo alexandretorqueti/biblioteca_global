@@ -238,10 +238,13 @@ describe("ApiExceptionFilter", () => {
   it("registra o erro no projeto do escopo sem alterar a resposta", async () => {
     const response = criarResponse()
     const criarTarefaErro = vi.fn().mockResolvedValue(undefined)
+    // Reflete o CRUD genérico real: route.path é curinga e a URL concreta
+    // (com query) é que distingue os recursos — a chave vence pela URL.
     const request = {
       method: "get",
-      route: { path: "/clientes/:id" },
-      scope: { projeto: { id: 23 } },
+      route: { path: ":slug/:resource/:id" },
+      originalUrl: "/api/taqui/clientes/12?busca=maria",
+      scope: { projeto: { id: 23, slug: "taqui" } },
     }
     const filtro = new ApiExceptionFilter(criarEnv(false), { criarTarefaErro })
     const exception = new BadRequestException("Campo inválido")
@@ -255,10 +258,11 @@ describe("ApiExceptionFilter", () => {
       message: "Campo inválido",
       details: "Campo inválido",
     })
-    // A chave canônica (task-p1-815) prefixa método + /api e mantém `:id`.
+    // A chave canônica (task-p1-815) prefixa método + /api, descarta a query
+    // e normaliza o id numérico para `:id`.
     expect(criarTarefaErro).toHaveBeenCalledWith(expect.objectContaining({
       projetoId: 23,
-      endpoint: "GET /api/clientes/:id",
+      endpoint: "GET /api/taqui/clientes/:id",
       method: "get",
       status: 400,
     }))

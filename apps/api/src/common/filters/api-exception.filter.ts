@@ -170,8 +170,11 @@ export class ApiExceptionFilter implements ExceptionFilter {
     const projetoId = request.scope?.projeto.id ?? request.authClaims?.projetoId
     const method = request.method ?? "HTTP"
     // Caminho efetivamente chamado — a chave canônica precisa ser a MESMA que
-    // o front monta (senão a deduplicação por endpoint nunca casa).
-    const caminho = request.route?.path ?? request.originalUrl ?? request.url
+    // o front monta (senão a deduplicação por endpoint nunca casa). A URL
+    // concreta vence: no CRUD genérico `route.path` é curinga
+    // (":slug/:resource") e colapsaria todos os recursos numa só tarefa — o
+    // `montarEndpointCanonico` normaliza os ids numéricos/UUID para `:id`.
+    const caminho = request.originalUrl ?? request.url ?? request.route?.path
     if (!this.tasksRepository || projetoId === undefined || !caminho) return
 
     const decisao = erroReportavel({ status, code, origem: { rota: caminho } })
