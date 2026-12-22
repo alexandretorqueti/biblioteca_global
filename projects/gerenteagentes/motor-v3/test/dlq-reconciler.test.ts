@@ -146,8 +146,25 @@ describe('DlqReconciler', () => {
     expect(pendingSummary.requeued).toBe(1)
     expect(ftPending.published).toHaveLength(1)
     expect(ftPending.published[0]?.queue).toBe('motor.postdeploy')
+    // Subtarefa 4 (cadastro-banco-projeto-canonical-1): mensagens presas do
+    // scan antigo têm taskId vazio — o QueueConsumer as rejeitaria de novo como
+    // 'invalid-message' e o re-enqueue só alimentaria o loop DLQ→arquivo. O
+    // reconciler repara o taskId com o batchId do payload na república.
+    expect(ftPending.published[0]?.message.taskId).toBe('batch-2203-p')
     expect(pending.queries.find(q => q.sql.includes('FROM motor_postdeploy_verifications'))?.params).toEqual(['batch-2203-p'])
     expect(pending.queries.find(q => q.sql.includes('INSERT INTO motor_dlq_archive'))?.params).toContain('postdeploy_verification_pending')
+
+    // taskId real (mensagem natural/retry derivada) é preservado byte-a-byte.
+    const comTaskId = fakePool([
+      { sql: 'FROM motor_postdeploy_verifications', rows: [{ status: 'running' }] },
+      { sql: 'INSERT INTO motor_dlq_archive', rows: [] },
+      NO_ALERT_STATE,
+    ])
+    const ftComTaskId = fakeTransport([msg({ type: 'DEPLOY_BATCH_SUCCEEDED', taskId: 'task-p6-1330', payload: { batchId: 'batch-2203-r', retry: true } })])
+    const rComTaskId = new DlqReconciler({ pool: comTaskId.pool, targets: [postTarget(ftComTaskId.transport)] })
+    expect((await rComTaskId.reconcile()).requeued).toBe(1)
+    expect(ftComTaskId.published[0]?.message.taskId).toBe('task-p6-1330')
+    expect(comTaskId.queries.find(q => q.sql.includes('INSERT INTO motor_dlq_archive'))?.params).toContain('postdeploy_verification_running')
 
     const absent = fakePool([
       { sql: 'FROM motor_postdeploy_verifications', rows: [] },
