@@ -127,12 +127,33 @@ export async function importProductionData(source: QueryConnection, destination:
 
 async function main() {
   const env = process.env
+  // Sem defaults de destino: o banco alvo do import é o banco REAL do projeto,
+  // resolvido do cadastro em core.projetos.db_* (tarefa cadastro-banco-projeto-canonical-1).
+  // Defaults de host/porta/database embutidos reintroduziriam o alvo errado
+  // (mesma família do bug que quebrou a tela de prestadores em 2026-12-22):
+  // quem executa declara as coordenadas do cadastro; a ausência falha visível.
+  const destinationHost = env.DESTINATION_DB_HOST
+  const destinationPort = env.DESTINATION_DB_PORT
+  const destinationDatabase = env.DESTINATION_DB_NAME
+  const destinationUser = env.DESTINATION_DB_USER
+  const destinationPassword = env.DESTINATION_DB_PASSWORD
+  if (!destinationHost || !destinationPort || !destinationDatabase || !destinationUser || !destinationPassword) {
+    throw new Error(
+      "DESTINATION_DB_* incompleto (host/porta/name/user/password). O destino do import é o banco real do " +
+      "projeto, resolvido do cadastro em core.projetos.db_* — não há default local nem convenção " +
+      "projeto_<id> embutida; informe as coordenadas cadastradas.",
+    )
+  }
+  const destinationDatabasePort = Number(destinationPort)
+  if (!Number.isInteger(destinationDatabasePort) || destinationDatabasePort <= 0) {
+    throw new Error(`DESTINATION_DB_PORT inválido: "${destinationPort}"`)
+  }
   const source = await mysql.createConnection({ host: env.LEGACY_DB_HOST, database: env.LEGACY_DB_NAME, user: env.LEGACY_DB_USER, password: env.LEGACY_DB_PASSWORD })
   // Proibição do servidor para qualquer DML/DDL nesta conexão.
   await source.query("SET SESSION TRANSACTION READ ONLY")
-  const destination = await mysql.createPool({ host: env.DESTINATION_DB_HOST ?? "127.0.0.1", port: Number(env.DESTINATION_DB_PORT ?? 3308), database: env.DESTINATION_DB_NAME ?? "projeto_6241", user: env.DESTINATION_DB_USER, password: env.DESTINATION_DB_PASSWORD })
+  const destination = await mysql.createPool({ host: destinationHost, port: destinationDatabasePort, database: destinationDatabase, user: destinationUser, password: destinationPassword })
   try {
-    await backupDestination({ output: env.DESTINATION_BACKUP_FILE ?? `./backup-projeto-6241-${new Date().toISOString().replace(/[:.]/g, "-")}.sql`, host: env.DESTINATION_DB_HOST ?? "127.0.0.1", port: Number(env.DESTINATION_DB_PORT ?? 3308), user: env.DESTINATION_DB_USER!, password: env.DESTINATION_DB_PASSWORD!, database: env.DESTINATION_DB_NAME ?? "projeto_6241" })
+    await backupDestination({ output: env.DESTINATION_BACKUP_FILE ?? `./backup-${destinationDatabase}-${new Date().toISOString().replace(/[:.]/g, "-")}.sql`, host: destinationHost, port: destinationDatabasePort, user: destinationUser, password: destinationPassword, database: destinationDatabase })
     const connection = await destination.getConnection()
     try {
       console.log(JSON.stringify(await importProductionData(source, connection)))
