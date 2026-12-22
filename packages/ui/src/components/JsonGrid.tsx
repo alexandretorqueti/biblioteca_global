@@ -1,12 +1,15 @@
-import { useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Alert,
   Box,
   Button,
+  Checkbox,
   Chip,
   CircularProgress,
   IconButton,
   InputAdornment,
+  Menu,
+  MenuItem,
   Paper,
   Stack,
   Table,
@@ -28,6 +31,7 @@ import {
   SearchRounded,
   ArrowForwardRounded,
   OpenInNewRounded,
+  ViewColumnRounded,
 } from "@mui/icons-material"
 import FieldGridData, {
   type GridDateFormat,
@@ -36,6 +40,10 @@ import FieldGridText from "./fields/FieldGridText"
 import FieldGridMoney from "./fields/FieldGridMoney"
 import type { GeradorSistemaChildRoute } from "../gerador-screens"
 import { avaliarDisabledWhen } from "../utils/disabledWhen"
+import {
+  calcularColunasCompativeis,
+  estimarLarguraColuna,
+} from "../utils/layout"
 import type { CustomAction, EntityRecord } from "../types"
 
 type JsonValue = string | number | boolean | null | object | undefined
@@ -124,6 +132,12 @@ interface JsonGridProps<T extends JsonRecord = JsonRecord> {
   executandoAcao?: string | null
   /** Feedback por ação, chave `${rowId}_${actionId}` (success/error). */
   acaoFeedback?: Record<string, { type: "success" | "error"; message: string }>
+  /**
+   * Mínimo de colunas garantidas visíveis quando falta largura ao container
+   * (colunas responsivas — task-p1-1336). Padrão: 1. Sem medição de largura
+   * disponível (ex.: ambientes sem ResizeObserver) nada é ocultado.
+   */
+  minVisibleColumns?: number
 }
 
 const formatHeader = (key: string) =>
@@ -342,6 +356,33 @@ const eColunaJson = (
   })
 }
 
+/**
+ * Texto representativo do valor para ESTIMATIVA de largura de coluna
+ * (colunas responsivas — task-p1-1336). Não é o texto renderizado: é uma
+ * aproximação estável por tipo de campo (datas/money têm formato fixo).
+ */
+const textoAmostra = (
+  value: JsonValue,
+  config?: JsonGridColumnConfig,
+): string => {
+  if (value === null || value === undefined) {
+    return ""
+  }
+  if (config?.type === "date") {
+    return "2026-12-31 23:59"
+  }
+  if (config?.type === "boolean") {
+    return "verdadeiro"
+  }
+  if (config?.type === "money") {
+    return "R$ 999.999,99"
+  }
+  if (typeof value === "object") {
+    return JSON.stringify(value)
+  }
+  return String(value)
+}
+
 export default function JsonGrid<T extends JsonRecord>({
   data,
   title,
@@ -367,6 +408,7 @@ export default function JsonGrid<T extends JsonRecord>({
   onRowAction,
   executandoAcao,
   acaoFeedback = {},
+  minVisibleColumns = 1,
 }: JsonGridProps<T>) {
   const theme = useTheme()
   // Cabeçalho derivado do tema: claro → grey.100, escuro → grey.900.
@@ -378,6 +420,32 @@ export default function JsonGrid<T extends JsonRecord>({
     useState<SortDirection>("asc")
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(initialPageSize)
+  // Colunas responsivas (task-p1-1336): mede o container para ocultar as
+  // colunas da direita que não cabem inteiras, preservando o acesso via
+  // affordance "+N colunas". Sem ResizeObserver (ou largura não medida),
+  // o comportamento permanece idêntico ao anterior (nenhuma coluna some).
+  const paperRef = useRef<HTMLDivElement | null>(null)
+  const [larguraContainer, setLarguraContainer] = useState<number | null>(
+    null,
+  )
+  const [colunasFixadas, setColunasFixadas] = useState<string[]>([])
+  const [anchorColunasOcultas, setAnchorColunasOcultas] =
+    useState<HTMLElement | null>(null)
+
+  useEffect(() => {
+    const elemento = paperRef.current
+    if (!elemento || typeof ResizeObserver === "undefined") {
+      return
+    }
+
+    const observer = new ResizeObserver((entries) => {
+      const largura = entries[0]?.contentRect.width ?? 0
+      setLarguraContainer(largura > 0 ? largura : null)
+    })
+    observer.observe(elemento)
+
+    return () => observer.disconnect()
+  }, [])
 
   const visibleColumns = useMemo(
     () =>
@@ -393,6 +461,86 @@ export default function JsonGrid<T extends JsonRecord>({
       ),
     [columnConfig, data, hiddenColumns, showJsonColumns],
   )
+
+  const resolverRotuloColuna = useCallback(
+    (column: string) =>
+      columnConfig[column]?.label ??
+      columnLabels[column] ??
+      formatHeader(column),
+    [columnConfig, columnLabels],
+  )
+
+  const estimativasLargura = useMemo(() => {
+    const amostra = data.slice(0, 50)
+    const registro: Record<string, number> = {}
+
+    for (const column of visibleColumns) {
+      const config = columnConfig[column]
+      registro[column] = estimarLarguraColuna({
+        label: resolverRotuloColuna(column),
+        amostras: amostra.map((row) => textoAmostra(row[column], config)),
+        sortable: sortable && config?.sortable !== false,
+        isBadge: config?.type === "badge",
+      })
+    }
+
+    return registro
+  }, [columnConfig, data, resolverRotuloColuna, sortable, visibleColumns])
+
+  const larguraAcoesEstimada = useMemo(() => {
+    const temAcoes =
+      Boolean(onEdit || onDelete) ||
+      childRoutes.length > 0 ||
+      rowActions.length > 0
+    if (!temAcoes) {
+      return 0
+    }
+
+    const rotulos: string[] = [
+      ...childRoutes.map((route) => route.label),
+      ...rowActions.map((action) => action.label),
+    ]
+    if (onEdit) {
+      rotulos.push("Editar")
+    }
+    if (onDelete) {
+      rotulos.push("Excluir")
+    }
+    // Botões size="small" com ícone: ~7px por caractere + 48px de chrome,
+    // 8px de gap entre botões. O Stack usa flexWrap, então o reservado é
+    // limitado (máx. 320px) e o cálculo ainda reserva no máx. 50% da tela.
+    const soma =
+      rotulos.reduce(
+        (total, rotulo) => total + rotulo.length * 7 + 48,
+        0,
+      ) + Math.max(0, rotulos.length - 1) * 8
+
+    return Math.min(Math.max(soma, 80), 320)
+  }, [childRoutes, onDelete, onEdit, rowActions])
+
+  const ajusteResponsivo = useMemo(
+    () =>
+      calcularColunasCompativeis({
+        colunas: visibleColumns,
+        larguras: estimativasLargura,
+        larguraAcoes: larguraAcoesEstimada,
+        disponivel: larguraContainer,
+        minVisiveis: Number.isFinite(minVisibleColumns)
+          ? Math.max(1, Math.floor(minVisibleColumns))
+          : 1,
+        fixadas: colunasFixadas,
+      }),
+    [
+      colunasFixadas,
+      estimativasLargura,
+      larguraAcoesEstimada,
+      larguraContainer,
+      minVisibleColumns,
+      visibleColumns,
+    ],
+  )
+
+  const colunasExibidas = ajusteResponsivo.visiveis
 
   const filteredRows = useMemo(() => {
     const normalizedSearch = search.trim().toLocaleLowerCase()
@@ -460,6 +608,7 @@ export default function JsonGrid<T extends JsonRecord>({
 
   return (
     <Paper
+      ref={paperRef}
       elevation={0}
       sx={{
         border: "1px solid",
@@ -528,11 +677,102 @@ export default function JsonGrid<T extends JsonRecord>({
         </Box>
       ) : (
         <>
+          {ajusteResponsivo.constrained &&
+            ajusteResponsivo.naoCabem.length > 0 && (
+              <Box
+                data-testid="jsongrid-colunas-ocultas"
+                sx={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "flex-end",
+                  gap: 0.5,
+                  px: 2,
+                  py: 0.5,
+                  borderBottom: "1px solid",
+                  borderColor: "divider",
+                }}
+              >
+                <Tooltip title="Colunas ocultadas para a tabela caber na tela">
+                  <IconButton
+                    size="small"
+                    aria-label={`Exibir colunas ocultas (${ajusteResponsivo.naoCabem.length})`}
+                    data-testid="jsongrid-colunas-ocultas-botao"
+                    onClick={(event) =>
+                      setAnchorColunasOcultas(event.currentTarget)
+                    }
+                  >
+                    <ViewColumnRounded fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  data-testid="jsongrid-colunas-ocultas-rotulo"
+                >
+                  +{ajusteResponsivo.naoCabem.length} colunas
+                </Typography>
+                <Menu
+                  anchorEl={anchorColunasOcultas}
+                  open={Boolean(anchorColunasOcultas)}
+                  onClose={() => setAnchorColunasOcultas(null)}
+                >
+                  {ajusteResponsivo.naoCabem.map((column) => {
+                    const fixada = colunasFixadas.includes(column)
+                    return (
+                      <MenuItem
+                        key={column}
+                        dense
+                        data-testid={`jsongrid-coluna-oculta-${column}`}
+                        onClick={() =>
+                          setColunasFixadas((atual) =>
+                            fixada
+                              ? atual.filter((item) => item !== column)
+                              : [...atual, column],
+                          )
+                        }
+                      >
+                        <Checkbox
+                          size="small"
+                          checked={fixada}
+                          sx={{ p: 0.5, mr: 1 }}
+                        />
+                        <Typography variant="body2">
+                          {resolverRotuloColuna(column)}
+                        </Typography>
+                      </MenuItem>
+                    )
+                  })}
+                </Menu>
+              </Box>
+            )}
           <TableContainer sx={{ maxWidth: "100%", overflowX: "auto" }}>
-            <Table stickyHeader aria-label={title ?? "Grade de dados"}>
+            <Table
+              stickyHeader
+              aria-label={title ?? "Grade de dados"}
+              sx={
+                ajusteResponsivo.constrained
+                  ? { tableLayout: "fixed" }
+                  : undefined
+              }
+            >
+              {ajusteResponsivo.constrained && (
+                <colgroup>
+                  {colunasExibidas.map((column) => (
+                    <col
+                      key={column}
+                      style={{
+                        width: ajusteResponsivo.largurasFinais[column],
+                      }}
+                    />
+                  ))}
+                  {hasActions && (
+                    <col style={{ width: ajusteResponsivo.larguraAcoes }} />
+                  )}
+                </colgroup>
+              )}
               <TableHead sx={{ bgcolor: "background.paper" }}>
                 <TableRow>
-                  {visibleColumns.map((column) => {
+                  {colunasExibidas.map((column) => {
                     const canSort =
                       sortable &&
                       columnConfig[column]?.sortable !== false
@@ -547,6 +787,9 @@ export default function JsonGrid<T extends JsonRecord>({
                           bgcolor: headerBgcolor,
                           fontWeight: 700,
                           whiteSpace: "nowrap",
+                          ...(ajusteResponsivo.constrained
+                            ? { overflow: "hidden" }
+                            : null),
                         }}
                       >
                         {canSort ? (
@@ -607,8 +850,15 @@ export default function JsonGrid<T extends JsonRecord>({
                     }}
                     onClick={clickable ? () => onRowClick?.(row) : undefined}
                   >
-                    {visibleColumns.map((column) => (
-                      <TableCell key={column}>
+                    {colunasExibidas.map((column) => (
+                      <TableCell
+                        key={column}
+                        sx={
+                          ajusteResponsivo.constrained
+                            ? { overflow: "hidden", overflowWrap: "anywhere" }
+                            : undefined
+                        }
+                      >
                         {renderValue(
                           row[column],
                           columnConfig[column],
