@@ -10,7 +10,9 @@
  * 6. Inicializa Scheduler
  * 7. Inicializa Monitor Bridge
  * 8. Inicia API HTTP (Fastify)
- * 9. Registra handlers de sinais (SIGTERM/SIGINT)
+ * 9. Registra handlers de sinais (SIGTERM/SIGINT) e rede de segurança de
+ *    rejeições não tratadas (sem exit — último recurso, não substitui o
+ *    try/catch na fonte; task posdeploy-claim-lease-resiliencia-1/2317)
  */
 
 import 'dotenv/config'
@@ -2192,6 +2194,23 @@ async function shutdown() {
 // Registra handlers de sinais
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
+
+// Rede de segurança (subtarefa 1, task posdeploy-claim-lease-resiliencia-1):
+// evidência 22/12/2026 — um ERR_UNHANDLED_REJECTION no RealtimeOutboxDispatcher
+// durante restart do MySQL derrubava o processo (comportamento default do
+// Node), e o entrypoint encerrava o container gerando boots estéreis.
+// Este handler é o ÚLTIMO RECURSO: loga a rejeição de forma estruturada e
+// mantém o processo vivo. Ele NÃO substitui o tratamento na fonte — todo
+// fire-and-forget de outbox/atividade deve ter try/catch próprio (padrão
+// blindado no despachante); aqui só evitamos que uma rejeição residual de
+// terceiros encerre o motor.
+process.on('unhandledRejection', (reason) => {
+  console.error(JSON.stringify({
+    event: 'motor_unhandled_rejection',
+    erro: reason instanceof Error ? reason.message : String(reason),
+    pilha: reason instanceof Error ? reason.stack?.split('\n').slice(0, 4).join(' | ') ?? null : null,
+  }))
+})
 
 // Inicia
 start().catch(err => {
