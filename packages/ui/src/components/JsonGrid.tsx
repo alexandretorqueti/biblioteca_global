@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
+import type { ReactNode } from "react"
 import {
   Alert,
   Box,
@@ -305,6 +312,43 @@ const renderBadge = (
   )
 }
 
+/**
+ * Truncamento anti-overflow de células longas (task-p1-1336, subtarefa 4):
+ * texto longo é cortado com ellipsis e o conteúdo completo segue acessível
+ * via Tooltip no hover. Evita que UMA célula larga force overflow horizontal
+ * mesmo depois das colunas responsivas — vale para todos os tipos de coluna,
+ * inclusive fora do modo restrito.
+ */
+type CelulaTruncavelProps = {
+  children: ReactNode
+  /** Texto integral exibido no Tooltip; null/undefined desliga o tooltip. */
+  title?: string | null
+}
+
+function CelulaTruncavel({ children, title }: CelulaTruncavelProps) {
+  const conteudo = (
+    <Box
+      sx={{
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+      }}
+    >
+      {children}
+    </Box>
+  )
+
+  if (!title) {
+    return conteudo
+  }
+
+  return (
+    <Tooltip title={title} enterDelay={0} leaveDelay={0}>
+      {conteudo}
+    </Tooltip>
+  )
+}
+
 const renderValue = (
   value: JsonValue,
   config: JsonGridColumnConfig | undefined,
@@ -316,15 +360,17 @@ const renderValue = (
 
   if (config?.type === "date") {
     return (
-      <FieldGridData
-        value={value}
-        format={config.dateFormat ?? "DD/MM/YYYY"}
-      />
+      <CelulaTruncavel title={textoAmostra(value, config)}>
+        <FieldGridData
+          value={value}
+          format={config.dateFormat ?? "DD/MM/YYYY"}
+        />
+      </CelulaTruncavel>
     )
   }
 
   if (config?.type === "money") {
-    return (
+    const money = (
       <FieldGridMoney
         value={value}
         currency={config.currency}
@@ -333,10 +379,17 @@ const renderValue = (
         maximumFractionDigits={config.maximumFractionDigits}
       />
     )
+    // Formatação de moeda é curta; o wrapper não muda nada no visual.
+    return <CelulaTruncavel>{money}</CelulaTruncavel>
   }
 
   if (config?.type === "text") {
-    return <FieldGridText value={value} />
+    const texto = FieldGridText({ value })
+    return (
+      <CelulaTruncavel title={typeof value === "string" ? value : null}>
+        {texto}
+      </CelulaTruncavel>
+    )
   }
 
   if (value === null || value === undefined) {
@@ -930,7 +983,7 @@ export default function JsonGrid<T extends JsonRecord>({
                           fontWeight: 700,
                           whiteSpace: "nowrap",
                           ...(ajusteResponsivo.constrained
-                            ? { overflow: "hidden" }
+                            ? { overflow: "hidden", textOverflow: "ellipsis" }
                             : null),
                         }}
                       >
