@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { QueueMessage } from '../queue/index.js'
-import { insertOutboxMessage, createQueueMessage, type QueueTransport } from '../queue/index.js'
+import { insertOutboxMessage, createQueueMessage, classifyMotorErrorDetail, type QueueTransport } from '../queue/index.js'
 import type { WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLauncher.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier.js'
@@ -11,7 +11,7 @@ import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
-import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel } from '../shared/failureSignature.js'
+import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
 /**
@@ -686,63 +686,102 @@ export class PostDeployVerifier {
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== 'DEPLOY_BATCH_SUCCEEDED') return
     const batchId = String(message.payload?.batchId ?? '')
-    if (!batchId) {
-      await this.logError('postdeploy_missing_batch_id', message)
-      return
-    }
 
-    // Verifica flag independente
-    if (!await this.isActive()) {
-      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_disabled' })
-      return
-    }
+    // ── Guardião pré-log (subtarefa 3 da tarefa cadastro-banco-projeto-canonical-1) ──
+    // Tudo abaixo roda ANTES do primeiro logOperation. Antes do guardião, uma
+    // exceção de banco aqui vazia nua para o QueueConsumer: nack → attempt →
+    // DLQ → DlqReconciler (family 'postdeploy') vê a linha pending/ausente e
+    // re-enfileira → o MESMO erro de banco se repete — o loop
+    // publicar→DLQ→re-enfileirar da investigação 2026-12-22
+    // (memory/2026-12-22-investigacao-posdeploy.md), sem nenhuma evidência
+    // persistida. O guardião troca a exceção nua por decisão explícita:
+    //   • erro de BANCO (evidência mysql2 em isDatabaseFailureError) → guarda
+    //     contexto (operação + evento estruturado + chat da tarefa vinculada)
+    //     e ACK. Re-publicar sobre banco doente só re-alimenta o loop; a
+    //     retomada é level-triggered — bootScan (batch sem linha) e
+    //     resumePendingRetries (linha pending) re-dirigem quando o ambiente
+    //     voltar.
+    //   • erro NÃO-classificado → mesmo contexto e RETHROW: a taxonomia do
+    //     consumidor decide (tentativas → DLQ com TerminalFailureHandler).
+    //     DLQ consciente, nunca skip silencioso.
+    // Claim `false` legítimo (duplicata) continua o skip honesto
+    // 'postdeploy_already_claimed' — o que mascarava erro de banco como skip
+    // era o catch→false dos claims, agora re-thrown e classificado aqui.
+    let preLogStage = 'batch_id_lookup'
+    try {
+      if (!batchId) {
+        preLogStage = 'missing_batch_id_log'
+        await this.logError('postdeploy_missing_batch_id', message)
+        return
+      }
 
-    // Guarda da lane PRÓPRIA (subtarefa 3): ANTES do claim, verifica se há
-    // vaga na lane de auditoria (MOTOR_POSTDEPLOY_MAX_CONCURRENT). A guarda
-    // NUNCA consulta/consume motor_provider_limits (cota do pipeline
-    // intocada pela auditoria). Lane cheia → NÃO reivindica o batch e
-    // reemite a mesma mensagem para motor.postdeploy com timestamp futuro
-    // (o outbox publica quando timestamp <= NOW()).
-    if (!await this.postDeployLaneHasCapacity()) {
-      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full' })
-      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs })
-      await this.reemitLaneFull(message)
-      return
-    }
+      // Verifica flag independente
+      preLogStage = 'active_flag'
+      if (!await this.isActive()) {
+        preLogStage = 'active_flag_log'
+        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_disabled' })
+        return
+      }
 
-    // Claim atômico: INSERT IGNORE com status pending. Outra instância ou
-    // chamada concorrente/repetida não executa segunda verificação.
-    // Exceção: mensagem de retry (payload.retry===true, emitida por
-    // applyVerdict/retomada do boot scan) — a linha já existe como pending
-    // com retry_count>0; o INSERT IGNORE sempre devolvia affectedRows=0 e a
-    // verificação morria em 'postdeploy_already_claimed' PARA SEMPRE (evidência
-    // do incidente: linha 457 pending/retry_count=1 sem re-execução, mensagem
-    // retry publicada 15/12 17:13Z). Claim de retry é um UPDATE condicional
-    // atômico pending→running (migration 0138): duplicatas veem 'running' e
-    // saltam; órfãs 'running' vencidas são retomadas pelo scan level-triggered.
-    const isRetry = message.payload?.retry === true
-    const claimed = isRetry
-      ? await this.claimRetryVerification(batchId)
-      : await this.claimVerification(batchId)
-    if (!claimed) {
-      const existing = await this.findVerification(batchId)
-      await this.logOperation(batchId, 'decision', 'skipped', message, {
-        reasonCode: 'postdeploy_already_claimed',
-        result: existing ? { verificationId: existing.id, status: existing.status } : {},
-      })
-      return
-    }
+      // Guarda da lane PRÓPRIA (subtarefa 3): ANTES do claim, verifica se há
+      // vaga na lane de auditoria (MOTOR_POSTDEPLOY_MAX_CONCURRENT). A guarda
+      // NUNCA consulta/consume motor_provider_limits (cota do pipeline
+      // intocada pela auditoria). Lane cheia → NÃO reivindica o batch e
+      // reemite a mesma mensagem para motor.postdeploy com timestamp futuro
+      // (o outbox publica quando timestamp <= NOW()).
+      preLogStage = 'lane_capacity'
+      if (!await this.postDeployLaneHasCapacity()) {
+        preLogStage = 'lane_capacity_log'
+        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full' })
+        await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs })
+        await this.reemitLaneFull(message)
+        return
+      }
 
-    // Corrida da lane (subtarefa 3): outra auditoria ocupou a vaga entre a
-    // guarda acima e o claim. Desfaz o claim pending recém-criado
-    // atomicamente e reemite com delay — NUNCA deixar pending permanente.
-    // (bootScan cobre o crash entre o DELETE e a reemissão: com a linha
-    // removida, pv.id IS NULL e o batch volta a ser reivindicável.)
-    if (!await this.postDeployLaneHasCapacity()) {
-      await this.undoPendingClaim(batchId)
-      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
-      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
-      await this.reemitLaneFull(message)
+      // Claim atômico: INSERT IGNORE com status pending. Outra instância ou
+      // chamada concorrente/repetida não executa segunda verificação.
+      // Exceção: mensagem de retry (payload.retry===true, emitida por
+      // applyVerdict/retomada do boot scan) — a linha já existe como pending
+      // com retry_count>0; o INSERT IGNORE sempre devolvia affectedRows=0 e a
+      // verificação morria em 'postdeploy_already_claimed' PARA SEMPRE (evidência
+      // do incidente: linha 457 pending/retry_count=1 sem re-execução, mensagem
+      // retry publicada 15/12 17:13Z). Claim de retry é um UPDATE condicional
+      // atômico pending→running (migration 0138): duplicatas veem 'running' e
+      // saltam; órfãs 'running' vencidas são retomadas pelo scan level-triggered.
+      const isRetry = message.payload?.retry === true
+      preLogStage = isRetry ? 'claim_retry' : 'claim'
+      const claimed = isRetry
+        ? await this.claimRetryVerification(batchId)
+        : await this.claimVerification(batchId)
+      if (!claimed) {
+        preLogStage = 'already_claimed_lookup'
+        const existing = await this.findVerification(batchId)
+        await this.logOperation(batchId, 'decision', 'skipped', message, {
+          reasonCode: 'postdeploy_already_claimed',
+          result: existing ? { verificationId: existing.id, status: existing.status } : {},
+        })
+        return
+      }
+
+      // Corrida da lane (subtarefa 3): outra auditoria ocupou a vaga entre a
+      // guarda acima e o claim. Desfaz o claim pending recém-criado
+      // atomicamente e reemite com delay — NUNCA deixar pending permanente.
+      // (bootScan cobre o crash entre o DELETE e a reemissão: com a linha
+      // removida, pv.id IS NULL e o batch volta a ser reivindicável.)
+      preLogStage = 'lane_capacity_race'
+      if (!await this.postDeployLaneHasCapacity()) {
+        preLogStage = 'lane_capacity_race_log'
+        await this.undoPendingClaim(batchId)
+        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
+        await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
+        await this.reemitLaneFull(message)
+        return
+      }
+    } catch (error) {
+      // handlePreLogFailure retorna (ack) somente quando a falha é de banco;
+      // nos demais casos RE-LANÇA após persistir evidência — o return abaixo
+      // é alcançável apenas no caminho de ack consciente.
+      await this.handlePreLogFailure(batchId, message, error, preLogStage)
       return
     }
 
@@ -773,6 +812,100 @@ export class PostDeployVerifier {
         result: { error: detail },
       })
       await this.persistVerification(batchId, 'failed', null, 0)
+    }
+  }
+
+  /**
+   * Decisão consciente do guardião pré-log (subtarefa 3 da tarefa
+   * cadastro-banco-projeto-canonical-1) para exceções lançadas ANTES do
+   * primeiro logOperation do handle(): isActive, guards de lane
+   * (postDeployLaneHasCapacity/countLivePostDeployLeases), claims
+   * (claimVerification/claimRetryVerification) e a consulta do skip
+   * 'postdeploy_already_claimed' (findVerification).
+   *
+   * Nunca silenciosa: os três registros de contexto (linha de operação em
+   * motor_operation_log, evento estruturado no sink de tarefas e mensagem no
+   * chat da tarefa vinculada) são tentados SEMPRE, cada um fail-open — um
+   * destino de auditoria quebrado não veta a decisão, e a operação usa o
+   * sentinela 'unknown' quando o batchId nem chegou confirmado (mesmo
+   * precedente de logError). A decisão é explícita e testada nos dois
+   * caminhos:
+   *   • evidência de BANCO (isDatabaseFailureError) ou infra de conexão
+   *     (classifyMotorErrorDetail = 'infra') → RETORNA (consumer faz
+   *     ack). A mensagem não é re-publicada — sobre banco doente isso recria o
+   *     loop publicar→DLQ→re-enfileirar de 2026-12-22; a retomada
+   *     level-triggered (bootScan p/ batch sem linha, resumePendingRetries p/
+   *     linha pending) re-dirige o batch quando o ambiente voltar, e o alerta
+   *     no chat dá ao humano a visão imediata do que não rodou.
+   *   • qualquer outro erro → RE-LANÇA o erro original após a evidência: a
+   *     taxonomia do QueueConsumer segue o fluxo terminal (tentativas → DLQ +
+   *     TerminalFailureHandler). DLQ deliberada, com rastro — nunca a exceção
+   *     nua que virava loop.
+   */
+  private async handlePreLogFailure(
+    batchId: string,
+    message: QueueMessage,
+    error: unknown,
+    stage: string,
+  ): Promise<void> {
+    const detail = error instanceof Error ? error.message : String(error)
+    // Parede de BANCO/INFRA ⇒ ack. 'infra' na taxonomia canônica cobre o erro
+    // de conexão do pool (ECONNREFUSED/PROTOCOL_CONNECTION_LOST/…), que não é
+    // especificamente de banco mas tem o mesmo destino consciente: sem banco
+    // acessível, re-publicar só re-alimenta o loop. isDatabaseFailureError
+    // cobre o resto da evidência mysql2 (ER_*/errno+sqlState/mensagem),
+    // inclusive os determinísticos (ex.: 1146 'Table … doesn't exist' — a
+    // digital do fallback local da investigação 2026-12-22), que viram alerta
+    // humano imediato no chat em vez de tentativas queimadas até a DLQ.
+    const database = isDatabaseFailureError(error) || classifyMotorErrorDetail(error).kind === 'infra'
+    const decision = database ? 'ack' : 'dlq'
+    const reasonCode = 'postdeploy_prelog_failure'
+    const context = {
+      stage,
+      batchId: batchId || null,
+      messageId: message.messageId,
+      taskId: message.taskId ?? null,
+      error: detail,
+      database,
+      decision,
+    }
+    console.error(
+      `[PostDeployVerifier] Falha pré-log (estágio ${stage}) no batch ${batchId || '(sem batchId)'}: ${detail} — decisão: ${decision === 'ack'
+        ? 'ack consciente (erro de banco: sem re-publicação; retomada level-triggered re-drive quando o ambiente voltar)'
+        : 'DLQ deliberada (erro não-classificado: taxonomia do consumidor roteia)'}`,
+    )
+    // 1) Linha de operação — mesmo sem batchId confirmado (sentinela
+    //    'unknown', precedente de logError). Fail-open: se o banco caiu,
+    //    também é ele que recusa este INSERT.
+    try {
+      await this.logOperation(batchId || 'unknown', 'failed', 'failed', message, {
+        reasonCode,
+        input: { stage, batchId: batchId || null },
+        result: { error: detail, database, decision },
+      })
+    } catch (logError) {
+      console.warn('[PostDeployVerifier] falha ao registrar prelog_failure no operation log (fail-open):', logError instanceof Error ? logError.message : String(logError))
+    }
+    // 2) Evento estruturado no sink de tarefas (safeRecord já é fail-open).
+    await this.safeRecord(batchId || 'unknown', reasonCode, context)
+    // 3) Chat da tarefa vinculada — a auditoria não rodou; o humano precisa
+    //    saber agora, não quando o batch virar zumbi. Fail-open.
+    if (message.taskId) {
+      try {
+        await this.notifier.notify({
+          taskId: message.taskId,
+          blockReason: reasonCode,
+          summary: `A verificação pós-deploy do batch ${batchId || '(sem batchId)'} falhou antes do primeiro registro (estágio ${stage}; causa: ${database ? 'banco de dados indisponível/inconsistente' : 'erro não classificado'}). Decisão: ${decision === 'ack'
+            ? 'ack consciente — nenhuma mensagem re-publicada; a retomada level-triggered re-drive o batch quando o banco voltar'
+            : 'DLQ deliberada via taxonomia do consumidor'}. Erro: ${detail}`,
+        })
+      } catch (notifyError) {
+        console.warn('[PostDeployVerifier] falha ao alertar falha pré-log no chat da tarefa (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+      }
+    }
+    // 4) Decisão consciente: não-DB relança (caminho DLQ); DB retorna (ack).
+    if (!database) {
+      throw error instanceof Error ? error : new Error(String(error))
     }
   }
 
@@ -1368,20 +1501,29 @@ export class PostDeployVerifier {
    *
    * Isso substitui a janela consulta-antes-de-inserção que permitia race
    * condition entre findVerification() e persistVerification().
+   *
+   * Guardião pré-log (subtarefa 3 da tarefa cadastro-banco-projeto-canonical-1):
+   * o catch costumava devolver `false` — e o handle interpretava o `false` como
+   * duplicata, registrando o skip 'postdeploy_already_claimed'. Erro de banco
+   * ficava mascarado de skip silencioso (e a mensagem seguia viva para o loop
+   * publicar→DLQ→re-enfileirar). Agora a exceção do pool é RE-LANÇADA sem
+   * engolir: `false` voltou a significar SOMENTE 'já reivindicado', e falha de
+   * infra vira falha classificada no handle() (handlePreLogFailure).
    */
   private async claimVerification(batchId: string): Promise<boolean> {
+    let result: ResultSetHeader
     try {
-      const [result] = await this.pool.query<ResultSetHeader>(
+      ;[result] = await this.pool.query<ResultSetHeader>(
         `INSERT IGNORE INTO motor_postdeploy_verifications
            (batch_id, status, created_at, updated_at)
          VALUES (?, 'pending', NOW(), NOW())`,
         [batchId],
       )
-      return result.affectedRows > 0
     } catch (error) {
-      console.error('[PostDeployVerifier] Falha no claim atômico:', error)
-      return false
+      console.error('[PostDeployVerifier] Falha no claim atômico (relançada p/ guardião pré-log):', error)
+      throw error
     }
+    return result.affectedRows > 0
   }
 
   /**
@@ -1410,21 +1552,26 @@ export class PostDeployVerifier {
    * 'pending' com retry_count+1 (applyVerdict), liberando a claim para o
    * próximo retry. Órfã 'running' (processo morto no meio) é re-pendenciada
    * por resetStaleRunningVerification() na retomada level-triggered.
+   *
+   * Exceção do pool é RE-LANÇADA (mesma regra do claimVerification: catch→false
+   * mascarava erro de banco como 'already_claimed'; o guardião pré-log do
+   * handle classifica — subtarefa 3, cadastro-banco-projeto-canonical-1).
    */
   private async claimRetryVerification(batchId: string): Promise<boolean> {
+    let result: ResultSetHeader
     try {
-      const [result] = await this.pool.query<ResultSetHeader>(
+      ;[result] = await this.pool.query<ResultSetHeader>(
         `UPDATE motor_postdeploy_verifications
             SET status = 'running', updated_at = NOW()
           WHERE batch_id = ?
             AND status = 'pending'`,
         [batchId],
       )
-      return result.affectedRows > 0
     } catch (error) {
-      console.error('[PostDeployVerifier] Falha no claim de retry:', error)
-      return false
+      console.error('[PostDeployVerifier] Falha no claim de retry (relançada p/ guardião pré-log):', error)
+      throw error
     }
+    return result.affectedRows > 0
   }
 
   /**

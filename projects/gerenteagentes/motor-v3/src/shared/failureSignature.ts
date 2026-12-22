@@ -47,7 +47,23 @@ export const COMPACTION_PATTERN = /auto-?compaction|context limit exceeded|could
 const OUTPUT_LIMIT_PATTERN = /stop[_ -]?reason[:= ]+\s*length|\bstop=length\b|max[_ -]?tokens.{0,40}(exceed|estour|limite)/i
 const RUN_TIMEOUT_PATTERN = /\btimed out\b|request timeout|deadline exceeded|timeoutSeconds|limite de tempo (?:do|da) (?:run|gateway|execu[cç][aã]o)|timeout global do worker atingido/i
 const PROVIDER_PATTERN = /\b429\b|\b50[234]\b|rate.?limit|overloaded|no available (?:model|route)|connection (?:refused|reset|closed)|ECONNRESET|ECONNREFUSED|socket hang up|provider (?:down|unavailable)|fallback deepseek/i
-
+// Banco de dados indisponível/inconsistente — parede física de infraestrutura,
+// NÃO falha do trabalho. Adicionada pela subtarefa 3 da tarefa
+// cadastro-banco-projeto-canonical-1: o guardião pré-log do PostDeployVerifier
+// precisa distinguir erro de banco (⇒ ack consciente, sem re-publicação e sem
+// loop publicar→DLQ→re-enfileirar) de falha não-classificada (⇒ DLQ
+// deliberada via taxonomia do consumidor). Os padrões casam a MENSAGEM do
+// erro; a detecção estrutural (code/errno/sqlState do mysql2) vive em
+// `isDatabaseFailureError`, que usa esta lista como reforço.
+export const DATABASE_PATTERNS: RegExp[] = [
+  /\bER_[A-Z_]+\b/, // códigos mysql2/MySQL (ER_NO_SUCH_TABLE, ER_LOCK_WAIT_TIMEOUT, …)
+  /errno:\s*\d{3,}/i,
+  /table.{0,120}?doesn'?t exist/is,
+  /unknown database/i,
+  /access denied for user/i,
+  /too many connections/i,
+  /mysql(?:2)?\b.*(?:error|failure)/i,
+]
 /** Assinaturas de parede física (orçamento). Exportado para validação de
  * enums persistidos em coluna — ex.: motor_agent_sessions.last_failure_signature. */
 export const BUDGET_SIGNATURES: ReadonlySet<string> = new Set<string>([
@@ -75,6 +91,40 @@ export function classifyFailureSignature(input: FailureSignatureInput): FailureS
 /** Verdadeiro quando a falha é de orçamento (continuação na MESMA sessão). */
 export function isBudgetFailureSignature(signature: FailureSignature): boolean {
   return BUDGET_SIGNATURES.has(signature)
+}
+
+/**
+ * Verdadeiro quando o erro (ou qualquer elo da cadeia de `cause`, até 5 níveis
+ * — mesma profundidade do `classifyMotorErrorDetail`) tem evidência de BANCO
+ * DE DADOS: código mysql2 `ER_*`/`PROTOCOL_*`, par errno+sqlState (mysql2
+ * entrega os dois juntos em erro do servidor; errno isolado pode ser de rede)
+ * ou mensagem casando `DATABASE_PATTERNS`. Subtarefa 3 da tarefa
+ * cadastro-banco-projeto-canonical-1 — usada pelo guardião pré-log do
+ * PostDeployVerifier para decidir conscientemente entre ack e DLQ: erro de
+ * banco é parede de infraestrutura ⇒ ack com evidência + alerta humano (a
+ * re-publicação sobre banco doente recriaria o loop publicar→DLQ→re-enfileirar
+ * de 2026-12-22); qualquer outro erro não-classificado ⇒ falha terminal
+ * deliberada (a taxonomia do consumidor roteia para a DLQ).
+ */
+export function isDatabaseFailureError(error: unknown, maxCauseDepth = 5): boolean {
+  let current: unknown = error
+  for (let depth = 0; depth < maxCauseDepth && current != null; depth++) {
+    if (looksLikeDatabaseError(current)) return true
+    current = (current as { cause?: unknown }).cause
+  }
+  return false
+}
+
+function looksLikeDatabaseError(candidate: unknown): boolean {
+  if (candidate == null) return false
+  const err = candidate as { code?: unknown; errno?: unknown; sqlState?: unknown; message?: unknown }
+  const code = typeof err.code === 'string' ? err.code : null
+  if (code && (/^ER_/.test(code) || /^PROTOCOL_/.test(code))) return true
+  if ((typeof err.errno === 'number' || typeof err.errno === 'string') && typeof err.sqlState === 'string') return true
+  const message = candidate instanceof Error
+    ? candidate.message
+    : typeof err.message === 'string' ? err.message : String(candidate)
+  return DATABASE_PATTERNS.some(pattern => pattern.test(message))
 }
 
 /**
