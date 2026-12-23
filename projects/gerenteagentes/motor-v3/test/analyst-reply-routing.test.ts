@@ -172,3 +172,60 @@ describe('parseAnalystReply routing cross-project (contrato v13)', () => {
     }
   })
 })
+
+/**
+ * verificacao-confirmada-gera-correcao-1 (subtarefa 1, caso real 1347):
+ * decisão registrada — SEM campo novo no contrato. O veredito confirmado
+ * roteia a correção para o MESMO projeto via `routing.target_project_slug`
+ * igual ao slug do projeto de origem; o parse aceita exatamente como o
+ * cross-project (quem distingue destino==origem é o applyVerificationRouting).
+ */
+describe('parseAnalystReply routing same-project (verificacao-confirmada-gera-correcao-1)', () => {
+  const caso1347 = {
+    kind: 'verification',
+    verdict: 'Confirmado — defeito real',
+    summary: 'GET /api/gerenteagentes/prompts responde 400: linha monitor.verificacao_pos_deploy fora do catálogo.',
+    evidence: ['HTTP 400 em GET /api/gerenteagentes/prompts', 'Linha monitor.verificacao_pos_deploy ausente do catálogo'],
+    routing: {
+      target_project_slug: 'gerenteagentes',
+      recommended_title: 'Corrigir linha monitor.verificacao_pos_deploy fora do catálogo de prompts',
+      diagnosis: 'A linha de prompt referenciada não existe no catálogo; o GET /prompts quebra com 400.',
+    },
+  }
+
+  it('aceita routing com slug IGUAL ao do projeto de origem (mesmo projeto), sem campo novo', () => {
+    const result = parseAnalystReply(JSON.stringify(caso1347), undefined, 'verificacao')
+    expect(result.kind).toBe('verification')
+    if (result.kind !== 'verification') return
+    expect(result.routing).toEqual({
+      targetProjectSlug: 'gerenteagentes',
+      recommendedTitle: 'Corrigir linha monitor.verificacao_pos_deploy fora do catálogo de prompts',
+      diagnosis: 'A linha de prompt referenciada não existe no catálogo; o GET /prompts quebra com 400.',
+    })
+    expect(result.verdict).toBe('Confirmado — defeito real')
+  })
+
+  it('valida contra o schema do contrato v13 com routing same-slug (contrato inalterado)', () => {
+    const result = parseAnalystReply(JSON.stringify(caso1347), contractSchemaV13, 'verificacao')
+    expect(result).toMatchObject({ kind: 'verification', routing: { targetProjectSlug: 'gerenteagentes' } })
+  })
+
+  it('normaliza espaços do slug same-project como no cross-project', () => {
+    const result = parseAnalystReply(JSON.stringify({
+      ...caso1347,
+      routing: { target_project_slug: '  gerenteagentes  ' },
+    }), contractSchemaV13, 'verificacao')
+    if (result.kind === 'verification') expect(result.routing?.targetProjectSlug).toBe('gerenteagentes')
+  })
+
+  it('falso alarme no próprio projeto (não é defeito) continua sem routing — fecha sem tarefa nova', () => {
+    const result = parseAnalystReply(JSON.stringify({
+      kind: 'verification',
+      verdict: 'Não é defeito — comportamento esperado',
+      summary: 'HTTP 400 por design quando o parâmetro obrigatório está ausente (casos 1348/1349).',
+      evidence: ['Contrato documenta 400 para payload inválido'],
+    }), contractSchemaV13, 'verificacao')
+    expect(result).toMatchObject({ kind: 'verification' })
+    if (result.kind === 'verification') expect(result.routing).toBeUndefined()
+  })
+})

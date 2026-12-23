@@ -205,6 +205,12 @@ export function parseAnalystReply(content: string, contractSchema?: unknown, tas
  * cai no fluxo de correção do ConsoleAnalystRunner (o mesmo modelo recebe o
  * erro e reenvia a resposta). `routing` ausente mantém compatibilidade plena
  * com respostas v12 (sem routing).
+ *
+ * verificacao-confirmada-gera-correcao-1 (subtarefa 1, caso real 1347): o slug
+ * pode ser IGUAL ao do projeto de origem — veredito que confirma defeito no
+ * próprio projeto roteia a correção para o MESMO projeto (decisão: reusar
+ * `target_project_slug`, sem campo novo no contrato). O parse não distingue
+ * os casos; quem resolve destino==origem é o applyVerificationRouting.
  */
 function parseVerificationRouting(value: unknown): VerificationRouting | undefined {
   if (value === undefined || value === null) return undefined
