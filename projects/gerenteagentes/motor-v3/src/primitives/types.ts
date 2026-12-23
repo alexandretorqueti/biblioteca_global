@@ -39,6 +39,22 @@ export interface PrimitiveContext {
    * execução→sessão antes de qualquer restart. Aditivo: ausente = no-op.
    */
   onSessionCreated?: (info: { sessionId: string; sessionKey: string; model?: string | null }) => void
+  /**
+   * Notificação de TENTATIVA de criação de sessão ANTES do createSession
+   * (tarefa posdeploy-claim-lease-resiliencia-1, subtarefa 2 — claim à prova
+   * de morte). O dono da execução usa o hook para persistir a key PREVISTA e
+   * renovar a lease de intenção no MESMO ponto do claim pending→running:
+   * se o processo morrer entre o claim e a criação real da sessão, a linha
+   * já carrega intenção + lease curta vencível em minutos (não mais a janela
+   * longa staleRunningMinutes = timeout+5min). Aditivo: ausente = no-op.
+   */
+  onSessionCreateAttempt?: (info: {
+    sessionKey: string
+    modelName: string
+    taskId: string | number
+    blockerRef: string | number
+    attempt: number
+  }) => void
   agentId: string
   db: any // Drizzle DB instance
   consoleApi?: any // Console API client
