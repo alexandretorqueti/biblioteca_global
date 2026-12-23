@@ -16,7 +16,7 @@ type QueryFn = Pool['query']
 
 interface FakeExecutorOptions {
   inspect?: string | Error
-  stateFile?: string | Error
+  stateFile?: string | Error // CONTEÚDO do arquivo blue-green-state (ex.: 'active=green\n'); o fake emula o pipeline real do watchdog
   probe?: string | Error
 }
 
@@ -33,7 +33,15 @@ function makeFakeExecutor(options: FakeExecutorOptions) {
       }
       if (/blue-green-state|sed -n/.test(command)) {
         if (options.stateFile instanceof Error) throw options.stateFile
-        return options.stateFile ?? 'active=green\n' // default canônico pós-incidente: green ativo em :3004/:3011/:5175
+        // Fiel ao comando real do watchdog: `sed -n 's/^active=//p' FILE | head -1` REMOVE o prefixo e devolve
+        // apenas a cor bare ('green\n'). Devolver o stdout já com 'active=' era a máscara que escondia o bug
+        // de parse do check (b) (incidente pós-deploy c913c9b8). Conteúdo sem linha 'active=' ⇒ saída vazia.
+        const conteudo = options.stateFile ?? 'active=green\n'
+        const linhaAtiva = conteudo
+          .split(/\r?\n/)
+          .map(l => l.trim())
+          .find(l => /^active=/i.test(l))
+        return linhaAtiva ? `${linhaAtiva.replace(/^active=/i, '')}\n` : ''
       }
       if (/Config\.Hostname/.test(command)) {
         if (options.probe instanceof Error) throw options.probe
@@ -144,16 +152,39 @@ describe('SlotOwnershipWatchdog — M3 blindagem blue/green', () => {
     ;(executor.run as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (command: string) => {
       if (/docker ps/.test(command)) return `${HOLDER_PAR_BLUE_API}\n`
       if (/Config\.Hostname/.test(command)) return '/biblioteca-blue-api-1 aaa111\n/biblioteca-blue-motor-1 bbb222\n/biblioteca-blue-web-1 ccc333\n' // probe realista: azul ativo com três containers nomeados, nenhum casando com o holder
-      return 'active=blue\n'
+      return 'blue\n' // saída BARE, exatamente como o `sed -n 's/^active=//p'` do watchdog devolve (contrato real pós-correção)
     })
 
     const watchdog = new SlotOwnershipWatchdog({ pool: poolFixture.pool, executor, intervalMs: 60_000 })
     const summary = await watchdog.reconcile('test')
 
+    expect(summary.deferredReasons.join('|')).not.toContain('state_file_sem_cor_ativa') // com cor bare legível o check (b) NÃO pode ser adiado
     expect(summary.violations).toHaveLength(1)
     expect(summary.violations[0]?.kind).toBe('holder_lease_cor_inativa')
     expect(summary.violations[0]?.resumo).toContain('hostname-da-stack-cru') // hostname NOMEADO no alerta
+    expect(summary.violations[0]?.detalhes).toMatchObject({ activeColor: 'blue' })
     expect(poolFixture.insertedChats.some(c => c.texto.includes('[M3 slot-watchdog]'))).toBe(true)
+  })
+
+  it('stdout com prefixo intacto (\'active=green\\n\') continua aceito — formato canônico do state file', async () => {
+    // O parser deve cobrir os DOIS contratos: bare (saída do sed do watchdog) e prefixado (leitura não filtrada,
+    // ex. `cat` do state file). Aqui o state-file chega com 'active=' para provar que o caminho antigo não regride.
+    const executor = makeFakeExecutor({})
+    const poolFixture = makeFakePool({ holderId: 'uuid-legado@hostname-fora-do-par' })
+
+    ;(executor.run as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (command: string) => {
+      if (/docker ps/.test(command)) return `${HOLDER_PAR_GREEN_API}\n`
+      if (/Config\.Hostname/.test(command)) return '/biblioteca-green-api-1 aaa111\n/biblioteca-green-motor-1 bbb222\n'
+      return 'active=green\n' // formato canônico com prefixo ainda deve ser parseado
+    })
+
+    const watchdog = new SlotOwnershipWatchdog({ pool: poolFixture.pool, executor, intervalMs: 60_000 })
+    const summary = await watchdog.reconcile('test')
+
+    expect(summary.violations).toHaveLength(1) // cor aceita ⇒ check (b) avaliado (não adiado)
+    expect(summary.violations[0]?.kind).toBe('holder_lease_cor_inativa')
+    expect(summary.violations[0]?.resumo).toContain('hostname-fora-do-par')
+    expect(summary.violations[0]?.detalhes).toMatchObject({ activeColor: 'green' })
   })
 
   it('falha de SSH na inspeção ⇒ adiamento silencioso SEM alerta falso', async () => {
@@ -177,6 +208,7 @@ describe('SlotOwnershipWatchdog — M3 blindagem blue/green', () => {
     const summary = await watchdog.reconcile('test')
 
     expect(summary.violations).toEqual([]) // sem cor ativa declarada não se afirma violação — só log/adiamento interno
+    expect(summary.deferredReasons.join('|')).toContain('state_file_sem_cor_ativa') // adiamento explícito, sem alerta falso
     expect(poolFixture.insertedChats).toHaveLength(0)
   })
 
@@ -187,7 +219,7 @@ describe('SlotOwnershipWatchdog — M3 blindagem blue/green', () => {
     ;(executor.run as unknown as ReturnType<typeof vi.fn>).mockImplementation(async (command: string) => {
       if (/docker ps/.test(command)) return `${HOLDER_PAR_GREEN_API}\n`
       if (/Config\.Hostname/.test(command)) return '/biblioteca-green-api-1 hostname-valido\n' // o líder roda DENTRO do container green ativo
-      return 'active=green\n'
+      return 'green\n' // bare, como o sed do watchdog devolve em produção
     })
 
     const watchdog = new SlotOwnershipWatchdog({ pool: poolFixture.pool, executor, intervalMs: 60_000 })
