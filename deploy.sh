@@ -36,6 +36,12 @@ fi
 git fetch origin "$BASE_BRANCH"
 git checkout "$BASE_BRANCH"
 git reset --hard "origin/$BASE_BRANCH"
+# Sentinelas NÃO-VINCULANTES para a validação estrutural do compose da raiz:
+# desde o incidente 2026-12-22 as portas de cor (API/MOTOR/WEB_HOST_PORT) e a
+# identidade (COMPOSE_COLOR) são obrigatórias no arquivo (interpolação é
+# eager — sem elas até `config` falha). Este passo só renderiza o YAML; os
+# valores reais por slot são injetados pelo deploy-blue-green a seguir.
+export API_HOST_PORT=1 MOTOR_HOST_PORT=1 WEB_HOST_PORT=1 COMPOSE_COLOR=legacy
 docker compose -f docker-compose.yml config --quiet
 bash "$REPO/$DEPLOY_SCRIPT" "$REPO"
 REMOTE

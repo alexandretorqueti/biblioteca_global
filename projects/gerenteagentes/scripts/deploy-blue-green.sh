@@ -339,6 +339,9 @@ slot_values() {
       NEW_PROJECT="biblioteca-green"; NEW_API_PORT=3004; NEW_MOTOR_PORT=3011; NEW_WEB_PORT=5175 ;;
     *) echo "slot inválido: $1" >&2; return 2 ;;
   esac
+  # Identidade de cor obrigatória no compose da raiz (campo name) — as vagas
+  # blue/green são a referência canônica das portas do slot.
+  export COMPOSE_COLOR="$1"
 }
 
 read_active_slot() {
@@ -512,7 +515,15 @@ deploy_chat_bundle() {
   local reasons="" host
 
   echo "[deploy-blue-green] bundle de chats: rebuild/recreate chat-universal + chat-proxy (compose da raiz)"
-  if ! docker compose -p "${CHAT_COMPOSE_PROJECT:-biblioteca-global}" -f docker-compose.yml up -d --build --no-deps chat-universal chat-proxy; then
+  # O docker compose v2 interpola o arquivo INTEIRO antes de filtrar serviços
+  # (provado em host 2026-12-22: até `config <servico>` com -p falha por
+  # variável obrigatória de serviço NAO selecionado). As portas de cor e o
+  # campo name do compose da raiz são obrigatórios desde o incidente
+  # 2026-12-22; aqui servem apenas sentinelas não-vinculantes: --no-deps com
+  # lista explícita não cria api/web, e -p vence o campo name. Os bindings
+  # reais dos chats vêm de CHAT_UNIVERSAL_HOST_PORT/CHAT_PROXY_HOST_PORT.
+  if ! API_HOST_PORT=1 MOTOR_HOST_PORT=1 WEB_HOST_PORT=1 COMPOSE_COLOR=legacy \
+      docker compose -p "${CHAT_COMPOSE_PROJECT:-biblioteca-global}" -f docker-compose.yml up -d --build --no-deps chat-universal chat-proxy; then
     reasons="recreate do bundle de chats falhou (compose da raiz indisponível ou build quebrado)"
     echo "[deploy-blue-green] ALERTA CHATS: $reasons — blue-green mantido (API no slot $target); rollback dos chats via profile legacy" >&2
   else
@@ -614,7 +625,8 @@ fi
 
 echo "[deploy-blue-green] ativo=$active; subindo $target em $NEW_PROJECT"
 echo "[deploy-blue-green] build das imagens api/web..."
-docker compose -p "$NEW_PROJECT" -f "$COMPOSE_FILE" build api web
+API_HOST_PORT="$NEW_API_PORT" MOTOR_HOST_PORT="$NEW_MOTOR_PORT" WEB_HOST_PORT="$NEW_WEB_PORT" \
+  docker compose -p "$NEW_PROJECT" -f "$COMPOSE_FILE" build api web
 
 # A API usa o checkout do host como volume para o Motor. Materialize os dist
 # produzidos na imagem antes de iniciar a nova stack; sem isso o bind-mount
@@ -654,7 +666,8 @@ materialize_motor_v3_node_modules "$NEW_API_IMAGE" "$target"
 if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$NEW_PROJECT" 2>/dev/null)" ]; then
   dump_project_logs "${NEW_PROJECT}-residual" "$NEW_PROJECT" || true
 fi
-docker compose -p "$NEW_PROJECT" -f "$COMPOSE_FILE" down --remove-orphans || true
+API_HOST_PORT="$NEW_API_PORT" MOTOR_HOST_PORT="$NEW_MOTOR_PORT" WEB_HOST_PORT="$NEW_WEB_PORT" \
+  docker compose -p "$NEW_PROJECT" -f "$COMPOSE_FILE" down --remove-orphans || true
 
 echo "[deploy-blue-green] iniciando $NEW_PROJECT (MySQL compartilhado em $MYSQL_HOST_BLUEGREEN:$MYSQL_PORT_BLUEGREEN)..."
 MYSQL_HOST="$MYSQL_HOST_BLUEGREEN" MYSQL_PORT="$MYSQL_PORT_BLUEGREEN" \
@@ -805,7 +818,11 @@ case "$active" in
   blue|green)
     old_project="biblioteca-$active"
     dump_project_logs "${old_project}-removido" "$old_project" || true
-    docker compose -p "$old_project" -f "$COMPOSE_FILE" down --remove-orphans || true
+    # As vars de cor são obrigatórias para interpolar o arquivo; o down atua
+    # pelo -p (projeto antigo), então os valores do slot novo apenas satisfazem
+    # a obrigatoriedade (nenhum bind de porta é avaliado na remoção).
+    API_HOST_PORT="$NEW_API_PORT" MOTOR_HOST_PORT="$NEW_MOTOR_PORT" WEB_HOST_PORT="$NEW_WEB_PORT" \
+      docker compose -p "$old_project" -f "$COMPOSE_FILE" down --remove-orphans || true
     ;;
 esac
 

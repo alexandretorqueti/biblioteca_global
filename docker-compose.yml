@@ -1,5 +1,23 @@
 # Biblioteca Global v2 — ambiente de desenvolvimento.
 # Etapa 0: apenas o MySQL 8. Em etapa 12 entram os serviços api e web.
+#
+# INCIDENTE 2026-12-22: um `docker compose up` cru (sem o protocolo blue/green)
+# usou os defaults perigosos das portas de cor, subiu sentado na vaga do slot
+# blue e assumiu a liderança do motor (lease motor-queues), travando todos os
+# deploys seguintes. Desde então: api/motor/web exigem as 4 vars abaixo (sem
+# default) e o projeto compose é derivado da cor. Use SEMPRE deploy.sh /
+# projects/gerenteagentes/scripts/deploy-blue-green.sh, que injetam:
+#   API_HOST_PORT  MOTOR_HOST_PORT  WEB_HOST_PORT  COMPOSE_COLOR (blue|green)
+# A interpolação do docker compose v2 é eager: mesmo operando só os serviços
+# base (mysql/minio/chats) é preciso exportar as 4 — sentinelas não-vinculantes
+# estão documentadas nos scripts (deploy.sh, passo de chats).
+# Os demais bindings (mysql, minio, chat-universal, isa-chat, alpha-chat,
+# chat-proxy) mantêm a semântica de sempre: vivem no projeto biblioteca-global
+# e não são porta de slot.
+
+# Identidade de cor obrigatória: produz exatamente biblioteca-blue/biblioteca-green
+# (-p explícito continua vencendo este campo — verificados no host em 2026-12-22).
+name: "biblioteca-${COMPOSE_COLOR:?use deploy.sh (blue/green)}"
 
 services:
   mysql:
@@ -221,8 +239,8 @@ services:
       minio:
         condition: service_healthy
     ports:
-      - "${API_HOST_PORT:-3003}:3001"
-      - "${MOTOR_HOST_PORT:-3010}:3010"
+      - "${API_HOST_PORT:?use deploy.sh (blue/green)}:3001"
+      - "${MOTOR_HOST_PORT:?use deploy.sh (blue/green)}:3010"
     volumes:
       - ${VENDAS_DOCUMENTOS_HOST_DIR:-./data/vendas-documentos}:/data/vendas-documentos:rw
       # Documentos dos pedidos da vitrine-ia (persistente entre redeploys).
@@ -280,7 +298,7 @@ services:
       api:
         condition: service_healthy
     ports:
-      - "${WEB_HOST_PORT:-5174}:80"
+      - "${WEB_HOST_PORT:?use deploy.sh (blue/green)}:80"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/health | grep -q '^ok$'"]
       interval: 10s
