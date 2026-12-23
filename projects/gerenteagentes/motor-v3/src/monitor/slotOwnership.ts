@@ -213,8 +213,8 @@ export function buildHostnameProbeCommand(): string {
 
 function parseActiveColor(stdout: string): 'blue' | 'green' | null {
   // Extrai o valor após '=' (formato canônico do state file blue-green: 'active=<cor>'). Fallback tolerante: se vier direto a cor, aceita também.
-  const match = /^active=(\w+)$/i.exec(stdout.trim()) ?? [null, stdout.trim()] as RegExpExecArray | string[] 
-  const recorded = String(match[1] ?? '').toLowerCase()
+  const match = /^active=(\w+)$/i.exec(stdout.trim())?.[1]
+  const recorded = String(match ?? '').toLowerCase()
   return recorded === 'blue' || recorded === 'green' ? recorded : null // ausente/vazio/ilegível ⇒ sem referência de cor ('none'), nunca crash
 }
 
@@ -512,7 +512,7 @@ function createPoolFromEnv(env: NodeJS.ProcessEnv): Pool | undefined {
 
 function requireCachedCreatePool(): (config: Record<string, unknown>) => Pool | null {
   if (!cachedCreatePool) throw new Error('createPool não pré-carregado — chame preloadMysqlCreatePool() ou injete config.pool')
-  return cachedCreatePool! 
+  return cachedCreatePool!
 }
 
 /** Espelho de DB_CONFIG em start.ts (~l.83), com os mesmos defaults e precedências MOTOR_* > MYSQL_*. */
