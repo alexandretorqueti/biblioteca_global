@@ -65,4 +65,87 @@ describe("catálogo de configurações do motor", () => {
       expect(config.validar(undefined)).toBe(false)
     })
   })
+
+})
+
+// ============================================================================
+// Flags de governança da revisão — ST3 da tarefa catalogo-config-flags-revisao-1.
+// As chaves MOTOR_REVIEW_* nasceram fora do catálogo e eram invisíveis na tela;
+// a paridade chave↔descrição↔validador abaixo é o que impede o retorno.
+// ============================================================================
+  // ============================================================================
+  // Flags de governança da revisão (tarefa catalogo-config-flags-revisao-1, ST3).
+  // As chaves MOTOR_REVIEW_* nasceram fora do catálogo e eram invisíveis na tela;
+  // a paridade chave↔descrição↔validador abaixo é o que impede o retorno.
+  // ============================================================================
+describe("flags de revisao", () => {
+  /** Marcadores de custo/risco por chave: a descrição precisa dizer ao operador o
+   *  efeito operacional e o que custa — sem isso, ligar flag às cegas é aposta. */
+  const MARCADORES_CUSTO_RISCO: Record<string, RegExp> = {
+    MOTOR_REVIEW_ENABLED: /diverg/i,
+    MOTOR_REVIEW_OUTCOMES_ENABLED: /maturação|7 dias/i,
+    MOTOR_REVIEW_SECOND_OPINION_ENABLED: /custo|chamadas|latência/i,
+    MOTOR_REVIEW_REJECTION_ENABLED: /bloque/i,
+  }
+
+  it("as 4 flags MOTOR_REVIEW_* existem com tipo boolean e valorPadrao false", () => {
+    for (const chave of Object.keys(MARCADORES_CUSTO_RISCO)) {
+      const config = configuracaoPorChave(chave)
+      expect(config, `chave ${chave} deve existir no catálogo`).toBeDefined()
+      expect(config!.tipo).toBe("boolean")
+      expect(config!.valorPadrao).toBe(false)
+      expect(config!.regraValidacao).toContain("booleano")
+    }
+  })
+
+  it("validar aceita apenas true/false e rejeita 1, 0, 'true', '' e null", () => {
+    for (const chave of Object.keys(MARCADORES_CUSTO_RISCO)) {
+      const config = configuracaoPorChave(chave)!
+      // O resolver do motor lê sem cache e aceita grafias soltas no banco (1/true/on),
+      // mas a TELA só pode gravar booleano estrito — o validador é a fronteira.
+      expect(config.validar(true)).toBe(true)
+      expect(config.validar(false)).toBe(true)
+      expect(config.validar(1)).toBe(false)
+      expect(config.validar(0)).toBe(false)
+      expect(config.validar("true")).toBe(false)
+      expect(config.validar("")).toBe(false)
+      expect(config.validar(null)).toBe(false)
+    }
+  })
+
+  it("descricao nao vazia e com marcador de custo/risco por chave", () => {
+    for (const [chave, marcador] of Object.entries(MARCADORES_CUSTO_RISCO)) {
+      const descricao = configuracaoPorChave(chave)!.descricao
+      expect(descricao.length).not.toBe(0)
+      expect(marcador.test(descricao), `descrição de ${chave} deve citar efeito/custo (${marcador})`).toBe(true)
+    }
+  })
+
+  it("travas genéricas de paridade valem para TODO o catálogo, incluindo entradas de S2", () => {
+    // Paridade chave↔descrição↔validador para cada entrada — sem exceção por grupo.
+    for (const config of MOTOR_CONFIGURACOES) {
+      expect(config.chave.trim().length, "chave não pode ser vazia/espaços").not.toBe(0)
+      expect(new Set([config.chave]).size).toBe(1)
+      expect(config.descricao.trim().length, `${config.chave}: descrição obrigatória`).not.toBe(0)
+      expect(config.regraValidacao.trim().length, `${config.chave}: regraValidacao obrigatória`).not.toBe(0)
+      expect(typeof config.validar).toBe("function")
+      expect(config.validar(config.valorPadrao)).toBe(true)
+      // Metadados suficientes para a tela: tipo conhecido + editável pelo contrato da resposta.
+      expect(["number", "string", "boolean"]).toContain(config.tipo)
+    }
+    // As chaves de auditoria S2 também estão cobertas pelas travas acima; trava explícita
+    // de que continuam presentes e booleanas (não podem sumir em refatoração do catálogo).
+    const entradasS2 = [
+      "MOTOR_SUBTASK_REVIEW_ENABLED",
+      "governed_failure_analysis_terminal",
+      "governed_failure_analysis_model_fallback",
+      "governed_failure_analysis_invalid_reply",
+    ] as const
+    for (const chave of entradasS2) {
+      const config = configuracaoPorChave(chave)
+      expect(config, `entrada S2 ${chave} deve permanecer no catálogo`).toBeDefined()
+      expect(config!.tipo).toBe("boolean")
+      expect(MARCADORES_CUSTO_RISCO[chave]).toBeUndefined() // só MOTOR_REVIEW_* tem marcador próprio
+    }
+  })
 })
