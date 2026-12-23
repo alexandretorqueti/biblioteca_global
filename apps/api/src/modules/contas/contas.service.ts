@@ -19,6 +19,11 @@
  *   nunca um segredo.
  * - Mensagens de erro são estáticas: nenhum eco de body/credencial (padrão
  *   `corpoSegredos` do cofre.controller).
+ * - `conectar` RECUSA credencial manual para canalTipo=youtube (guard-rail
+ *   H1, tarefa p17-1350): a única via de credencial para YouTube é o fluxo
+ *   OAuth (`concluirAutorizacao`, que escreve cofre/repositorio direto e NÃO
+ *   passa por aqui). Credencial digitada à mão nunca mais pode virar
+ *   "conectada" falsa derrubada a "expirada" pelo testador/worker.
  */
 import { Inject, Injectable, Logger } from "@nestjs/common"
 import type { MetadadoSegredo } from "../cofre/cofre-tipos"
@@ -55,6 +60,22 @@ export class ErroCorridaEstado extends Error {
     super("A conta mudou durante a operação; nada foi aplicado")
     this.name = "ErroCorridaEstado"
   }
+}
+
+/**
+ * Guard-rail H1 (tarefa p17-1350): conta YouTube conecta somente via OAuth.
+ * Mensagem estática — nunca ecoa a credencial recebida.
+ */
+export class ErroConexaoManualYouTube extends Error {
+  constructor() {
+    super("Conta YouTube conecta somente via OAuth")
+    this.name = "ErroConexaoManualYouTube"
+  }
+}
+
+/** Canais cuja conexão é exclusivamente OAuth (credencial manual proibida). */
+function canalSomenteOAuth(canalTipo: string): boolean {
+  return canalTipo.trim().toLowerCase() === "youtube"
 }
 
 /** Projeção pública da conta — o segredo não é campo, nunca sai daqui. */
@@ -146,6 +167,11 @@ export class ContasService {
     const repo = await this.resolvedor.paraProjeto(entrada.projetoId)
     const atual = await repo.obterConta(entrada.contaId)
     if (!atual) throw new ErroContaNaoEncontrada()
+
+    // H1 (p17-1350): youtube não aceita credencial manual por nenhuma via —
+    // recusa ANTES de cifrar/gravar (nenhum efeito colateral no cofre,
+    // na conta ou na auditoria). A conexão legítima é OAuth (t13).
+    if (canalSomenteOAuth(atual.canalTipo)) throw new ErroConexaoManualYouTube()
 
     // Valida antes de cifrar: nada é gravado com credencial inválida.
     const valor = credencialParaTexto(entrada.credencial)

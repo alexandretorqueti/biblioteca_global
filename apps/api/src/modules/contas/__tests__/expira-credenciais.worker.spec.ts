@@ -66,7 +66,10 @@ const VALIDA = "2026-12-10T00:00:00.000Z"
 
 function contaFixtura(par: Partial<LinhaConta> & { id: number }): LinhaConta {
   return {
-    canalTipo: "youtube",
+    // Default não-youtube: após o guard-rail H1 (p17-1350) `conectar` recusa
+    // credencial manual para youtube; os seeds via ContasService deste spec
+    // usam canal que aceita a via manual da fase v1.
+    canalTipo: "instagram",
     label: `Conta ${String(par.id)}`,
     scopes: null,
     statusCredencial: null,
@@ -273,7 +276,7 @@ describe("filtro de seleção — expirada/erro/desconectada nunca são reproces
       .toEqual([true, true, true])
   })
 
-  it("duas contas youtube conectadas no mesmo lote → decisões independentes", async () => {
+  it("duas contas conectadas no mesmo lote → decisões independentes", async () => {
     const c = montar({
       seed: [contaFixtura({ id: 20 }), contaFixtura({ id: 21 })],
     })
