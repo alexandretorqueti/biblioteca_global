@@ -52,6 +52,15 @@ type VerificacaoLista = {
   updated_at?: unknown
   batch_status?: unknown
   tarefas?: TarefaLote[]
+  // Observabilidade do protocolo de claim com lease/sessão-por-intenção
+  // (tarefa posdeploy-claim-lease-resiliencia-1, subtarefa 5). Campos
+  // OPCIONAIS: contratos antigos/linhas históricas continuam válidos.
+  monitor_session_key?: unknown
+  session_key_expected?: unknown
+  claim_execution_id?: unknown
+  intent_lease_expires_at?: unknown
+  lease_expires_at?: unknown
+  lease_active?: unknown
 }
 type VerificacaoDetalhe = VerificacaoLista & {
   verdict?: Verdict | null
@@ -71,6 +80,17 @@ const filtrosVazios: Filtros = { status: "", tarefa: "", de: "", ate: "" }
 
 const paginaInicial = 1
 const tamanhoPaginaInicial = 20
+
+/** Janela da retomada level-triggered (PostDeployVerifier: 48h do fim do lote). */
+export const JANELA_RETOMADA_HORAS = 48
+
+/**
+ * Limite padrão do badge 'sem sessão': TTL da LEASE DE INTENÇÃO do claim
+ * pós-deploy (env MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS, default 120s = 2 min).
+ * Processo morto entre o claim e a criação da sessão deixa a linha 'running'
+ * sem monitor_session_key — o badge denuncia o órfão assim que a lease vence.
+ */
+export const SESSAO_AUSENTE_LIMITE_MIN_PADRAO = 2
 
 /** ENUM REAL de motor_postdeploy_verifications.status (migrations 0082 + 0138). */
 const STATUS_OPCOES = ["pending", "running", "consistent", "incongruent", "inconclusive", "failed"] as const
@@ -107,13 +127,82 @@ function texto(value: unknown): string {
   return String(value)
 }
 
-/** Data/hora legível; aceita Date, ISO "…T…" ou "YYYY-MM-DD HH:mm:ss" do MySQL. */
-function formatarDataHora(value: unknown): string {
-  if (value === null || value === undefined || value === "") return "--"
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? "--" : value.toLocaleString("pt-BR", { timeZone: "UTC" })
+/** Parser único de data/hora: aceita Date, ISO "…T…" ou "YYYY-MM-DD HH:mm:ss" do MySQL. */
+function paraData(value: unknown): Date | null {
+  if (value === null || value === undefined || value === "") return null
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value
   const raw = String(value)
   const date = new Date(raw.includes("T") ? raw : raw.replace(" ", "T") + "Z")
-  if (Number.isNaN(date.getTime())) return raw
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+/** Tarefa sem sessão criada: monitor_session_key ausente/vazia (0141). */
+function sessaoMonitorAusente(row: VerificacaoLista | null | undefined): boolean {
+  const key = campo(row as Row, "monitor_session_key", "monitorSessionKey")
+  return key === null || key === undefined || String(key).trim() === ""
+}
+
+/** Idade (minutos inteiros) desde o último updated_at; null se ausente/ inválida. */
+function idadeAtualizacaoMin(row: VerificacaoLista | null | undefined, agora: Date): number | null {
+  const atualizado = paraData(campo(row as Row, "updated_at", "updatedAt"))
+  if (atualizado === null) return null
+  return Math.max(0, Math.floor((agora.getTime() - atualizado.getTime()) / 60_000))
+}
+
+export type OpcoesBadgeSemSessao = { agora?: Date; limiteMin?: number }
+
+/**
+ * Predicado do badge 'sem sessão há > Xmin': SOMENTE status running + sessão
+ * ausente + idade do updated_at acima do limite configurável (default = TTL
+ * da lease de intenção). Qualquer outra combinação ⇒ false.
+ */
+export function deveExibirBadgeSemSessao(
+  row: VerificacaoLista | null | undefined,
+  opcoes: OpcoesBadgeSemSessao = {},
+): boolean {
+  if (!row) return false
+  if (String(row.status ?? "") !== "running") return false
+  if (!sessaoMonitorAusente(row)) return false
+  const agora = opcoes.agora ?? new Date()
+  const idade = idadeAtualizacaoMin(row, agora)
+  if (idade === null) return false
+  const limite = opcoes.limiteMin ?? SESSAO_AUSENTE_LIMITE_MIN_PADRAO
+  return idade > limite
+}
+
+/** Janela de 48h da retomada (fim do lote) — leitura apenas, sem ação. */
+export function janelaRetomada48h(
+  row: VerificacaoLista | null | undefined,
+  agora: Date,
+): { dentro: boolean | null; fim: Date | null } {
+  const fim = paraData(campo(row as Row, "batch_finished_at", "batchFinishedAt"))
+  if (fim === null) return { dentro: null, fim: null }
+  const limite = agora.getTime() - JANELA_RETOMADA_HORAS * 3_600_000
+  return { dentro: fim.getTime() >= limite, fim }
+}
+
+type EstadoLease =
+  | { situacao: "sem-lease"; venceEm: null }
+  | { situacao: "viva"; venceEm: Date }
+  | { situacao: "vencida"; venceEm: Date }
+
+/** Lease de intenção correlacionada (motor_active_executions via claim_execution_id). */
+export function estadoLeaseIntencao(
+  row: VerificacaoLista | null | undefined,
+  agora: Date,
+): EstadoLease {
+  const venceEm = paraData(campo(row as Row, "lease_expires_at", "leaseExpiresAt"))
+  if (venceEm === null) return { situacao: "sem-lease", venceEm: null }
+  return venceEm.getTime() > agora.getTime()
+    ? { situacao: "viva", venceEm }
+    : { situacao: "vencida", venceEm }
+}
+
+/** Data/hora legível (pt-BR, UTC — forma de exibição da tela). */
+function formatarDataHora(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "--"
+  const date = paraData(value)
+  if (date === null) return String(value)
   return date.toLocaleString("pt-BR", { timeZone: "UTC" })
 }
 
@@ -141,6 +230,26 @@ function ChipStatus({ status }: { status: unknown }) {
   return <Chip size="small" color={COR_STATUS[chave]} label={ROTULO_STATUS[chave]} data-testid={`vpd-status-${chave}`} />
 }
 
+/**
+ * Badge 'sem sessão há > Xmin': sinaliza claim órfão (running + monitor_session_key
+ * vazia + updated_at além do limite — default = TTL da lease de intenção).
+ * Não renderiza nada quando o predicado não casa.
+ */
+function ChipSemSessao({ row, limiteMin }: { row: VerificacaoLista | null | undefined; limiteMin: number }) {
+  const agora = new Date()
+  if (!deveExibirBadgeSemSessao(row, { agora, limiteMin })) return null
+  const idade = idadeAtualizacaoMin(row, agora) ?? 0
+  return (
+    <Chip
+      size="small"
+      color="warning"
+      variant="outlined"
+      label={`sem sessão há ${idade} min`}
+      data-testid="vpd-badge-sem-sessao"
+    />
+  )
+}
+
 /** Rótulo legível da tarefa do lote: "Título · external_id". */
 function rotuloTarefa(tarefa: TarefaLote): string {
   const externalId = texto(tarefa.external_id)
@@ -149,7 +258,9 @@ function rotuloTarefa(tarefa: TarefaLote): string {
 }
 
 /** Tela "Verificações pós-deploy" (tela-verificacoes-posdeploy-20261215): veredito do Monitor. */
-export default function VerificacoesPosDeployScreen(): ReactNode {
+export default function VerificacoesPosDeployScreen(
+  { limiteSessaoAusenteMin = SESSAO_AUSENTE_LIMITE_MIN_PADRAO }: { limiteSessaoAusenteMin?: number } = {},
+): ReactNode {
   const api = useApi() as Api | undefined
   const [form, setForm] = useState<Filtros>(filtrosVazios)
   const [aplicados, setAplicados] = useState<Filtros>(filtrosVazios)
@@ -235,6 +346,22 @@ export default function VerificacoesPosDeployScreen(): ReactNode {
   const manual = detail?.manual === true
   const consoleSession = typeof detail?.consoleSession === "string" && detail.consoleSession !== "" ? detail.consoleSession : null
   const mission = typeof detail?.mission === "string" && detail.mission !== "" ? detail.mission : null
+
+  // ---- Predicados de retomada (leitura apenas, sem ação) --------------------
+  const agoraRetomada = new Date()
+  const janelaLote = janelaRetomada48h(detail, agoraRetomada)
+  const rotuloJanelaLote =
+    janelaLote.dentro === null ? "--" : janelaLote.dentro ? "dentro" : "fora"
+  const leaseIntencao = estadoLeaseIntencao(detail, agoraRetomada)
+  const rotuloLease =
+    leaseIntencao.situacao === "sem-lease"
+      ? "sem lease registrada"
+      : leaseIntencao.situacao === "viva"
+        ? `viva (vence em ${formatarDataHora(leaseIntencao.venceEm)})`
+        : `vencida desde ${formatarDataHora(leaseIntencao.venceEm)}`
+  const statusUltimoVeredito = verdict !== null && typeof verdict.status === "string" && verdict.status !== "" ? verdict.status : null
+  const sessaoReal = typeof detail?.monitor_session_key === "string" && detail.monitor_session_key !== "" ? detail.monitor_session_key : null
+  const sessaoPrevista = typeof detail?.session_key_expected === "string" && detail.session_key_expected !== "" ? detail.session_key_expected : null
 
   return (
     <Stack spacing={2} data-testid="verificacoes-pos-deploy-screen">
@@ -335,7 +462,12 @@ export default function VerificacoesPosDeployScreen(): ReactNode {
                         })}
                       </TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{texto(row.batch_id)}</TableCell>
-                      <TableCell><ChipStatus status={row.status} /></TableCell>
+                      <TableCell>
+                        <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
+                          <ChipStatus status={row.status} />
+                          <ChipSemSessao row={row} limiteMin={limiteSessaoAusenteMin} />
+                        </Stack>
+                      </TableCell>
                       <TableCell align="right">{numero(row.retry_count)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.created_at)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.updated_at)}</TableCell>
@@ -374,6 +506,7 @@ export default function VerificacoesPosDeployScreen(): ReactNode {
               </Stack>
               <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap alignItems="center">
                 <ChipStatus status={detail.status} />
+                <ChipSemSessao row={detail} limiteMin={limiteSessaoAusenteMin} />
                 {naoParseavel && <Chip size="small" color="error" variant="outlined" label="não parseável" data-testid="vpd-badge-nao-parseavel" />}
                 {manual && <Chip size="small" color="info" variant="outlined" label="verificação manual" data-testid="vpd-chip-manual" />}
                 {mission !== null && <Chip size="small" label={`Missão: ${mission}`} data-testid="vpd-chip-missao" />}
@@ -494,6 +627,37 @@ export default function VerificacoesPosDeployScreen(): ReactNode {
                   <Typography variant="body2" sx={{ fontFamily: "monospace" }}>Commit esperado: {texto(detail.expected_commit)}</Typography>
                   <Typography variant="body2">Início do lote: {formatarDataHora(detail.batch_started_at)}</Typography>
                   <Typography variant="body2">Fim do lote: {formatarDataHora(detail.batch_finished_at)}</Typography>
+                </Stack>
+              </Box>
+
+              <Divider />
+              <Box data-testid="vpd-retomada">
+                <Typography variant="subtitle2">Retomada</Typography>
+                <Typography variant="body2" color="text.secondary" sx={{ mb: 0.5 }}>
+                  Predicados que a retomada do Monitor avalia hoje (leitura apenas — nenhuma ação é disparada aqui).
+                </Typography>
+                <Stack spacing={0.5}>
+                  <Typography variant="body2" data-testid="vpd-retomada-fim-lote">
+                    Fim do lote (finished_at): {formatarDataHora(detail.batch_finished_at)}
+                  </Typography>
+                  <Typography variant="body2" data-testid="vpd-retomada-janela-48h">
+                    Janela de {JANELA_RETOMADA_HORAS}h do lote: {rotuloJanelaLote}
+                  </Typography>
+                  <Typography variant="body2" data-testid="vpd-retomada-retry-count">
+                    Retry_count maior que zero: {numero(detail.retry_count) > 0 ? "sim" : "não"} (retry_count={numero(detail.retry_count)})
+                  </Typography>
+                  <Typography variant="body2" data-testid="vpd-retomada-lease">
+                    Lease de intenção: {rotuloLease}
+                  </Typography>
+                  <Typography variant="body2" data-testid="vpd-retomada-ultimo-veredito">
+                    Status do último veredito: {texto(statusUltimoVeredito)}
+                  </Typography>
+                  <Typography variant="body2" data-testid="vpd-retomada-execucao">
+                    Execução do claim: {texto(detail.claim_execution_id)}
+                  </Typography>
+                  <Typography variant="body2" data-testid="vpd-retomada-sessao">
+                    Sessão do Monitor — real: {texto(sessaoReal)} · prevista: {texto(sessaoPrevista)}
+                  </Typography>
                 </Stack>
               </Box>
             </Stack>

@@ -21,6 +21,7 @@ import {
 import { SELECT_CAMPOS_CADASTRO_DB, type RowBrutoCadastroDb } from '../deploy/ProjectDbResolution.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
+import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
 import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
@@ -43,6 +44,15 @@ export function resolvePostDeployQueueName(env: NodeJS.ProcessEnv = process.env)
 
 export const POSTDEPLOY_MAX_CONCURRENT_ENV = 'MOTOR_POSTDEPLOY_MAX_CONCURRENT'
 export const POSTDEPLOY_LANE_RETRY_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS'
+/**
+ * TTL da LEASE DE INTENÇÃO do claim pós-deploy (segundos, default 120).
+ * Tarefa posdeploy-claim-lease-resiliencia-1, subtarefa 2 — protocolo de
+ * claim à prova de morte. Distinta do TTL longo de CAPACIDADE DA LANE
+ * (`leaseTtlSeconds()` = timeout+5min): esta é o relógio da intenção — se o
+ * processo morre entre o claim e a criação da sessão, a lease vence em MINUTOS
+ * e a retomada re-pendenciona/resgata sem esperar os ~20min da janela stale.
+ */
+export const POSTDEPLOY_LEASE_TTL_SECONDS_ENV = 'MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS'
 
 function readPositiveEnvNumber(value: string | undefined, fallback: number): number {
   const parsed = Number(value)
@@ -67,6 +77,19 @@ export function resolvePostDeployMaxConcurrent(env: NodeJS.ProcessEnv = process.
  */
 export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = process.env): number {
   return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
+}
+
+/**
+ * TTL (segundos) da LEASE DE INTENÇÃO do claim pós-deploy (default 120).
+ * Tarefa posdeploy-claim-lease-resiliencia-1, subtarefa 2 — protocolo de claim
+ * à prova de morte. Distinta do TTL longo de CAPACIDADE DA LANE
+ * (`leaseTtlSeconds()` = timeout+5min): esta é o relógio da intenção gravado em
+ * `intent_lease_expires_at` no MESMO ponto do claim pending→running. Processo
+ * morto entre o claim e a criação da sessão ⇒ lease vence em MINUTOS e a
+ * retomada re-pendenciona/resgata sem esperar os ~20min da janela stale.
+ */
+export function resolvePostDeployIntentLeaseTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_LEASE_TTL_SECONDS_ENV], 120)
 }
 
 /**
@@ -182,6 +205,15 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
   // Migration 0141: monitor_session_key (resgate de veredito órfão, subtarefa
   // 2277). Carregada do MESMO arquivo versionado — scratch e produção convergem.
   readFileSync(fileURLToPath(new URL('../../../migrations/0141_postdeploy_verifications_monitor_session_key.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
+    .join(';\n'),
+  // Migration 0142: colunas de INTENÇÃO do claim pós-deploy (tarefa
+  // posdeploy-claim-lease-resiliencia-1, subtarefa 2): claim_execution_id,
+  // intent_lease_expires_at e session_key_expected. DEVE vir depois da 0141:
+  // as colunas novas usam AFTER monitor_session_key (coluna criada pela 0141).
+  readFileSync(fileURLToPath(new URL('../../../migrations/0142_postdeploy_verifications_claim_intent.sql', import.meta.url)), 'utf8')
     .split('--> statement-breakpoint')
     .map(s => stripSqlComments(s))
     .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
@@ -397,6 +429,14 @@ interface VerificationState extends RowDataPacket {
   status: string
   verdict_json: string | null
   retry_count: number
+  /**
+   * Intenção do claim (migration 0142; NULL = linha pré-migration ou morte antes
+   * da persistência): execution_id determinístico da execução que claimou,
+   * cópia local da expiração da lease de intenção e sessionKey PREVISTA.
+   */
+  claim_execution_id?: string | null
+  intent_lease_expires_at?: Date | string | null
+  session_key_expected?: string | null
   /**
    * sessionKey EXATA criada pela primitiva `session_create` na última claim
    * (migration 0141; NULL = linha pré-coluna ou morte antes da sessão).
@@ -768,8 +808,13 @@ export class PostDeployVerifier {
       // saltam; órfãs 'running' vencidas são retomadas pelo scan level-triggered.
       const isRetry = message.payload?.retry === true
       preLogStage = isRetry ? 'claim_retry' : 'claim'
+      // Claim à prova de morte (tarefa posdeploy-claim-lease-resiliencia-1,
+      // subtarefa 2): o execution_id DETERMINÍSTICO da execução que está
+      // claimando é persistido NO MESMO UPDATE pending→running junto com a
+      // lease curta de intenção. Sem ele (ou em mensagem sem executionId),
+      // o comportamento histórico permanece — nunca piora.
       const claimed = isRetry
-        ? await this.claimRetryVerification(batchId)
+        ? await this.claimRetryVerification(batchId, String(message.executionId ?? ''))
         : await this.claimVerification(batchId)
       if (!claimed) {
         preLogStage = 'already_claimed_lookup'
@@ -1041,6 +1086,21 @@ export class PostDeployVerifier {
         onSessionCreated: ({ sessionKey }: { sessionId: string; sessionKey: string; model?: string | null }) => {
           void this.persistMonitorSessionKey(batchId, sessionKey)
         },
+        // Tentativa de criação (subtarefa 2 — claim à prova de morte): a key
+        // PREVISTA e a renovação da lease de intenção são gravadas ANTES do
+        // primeiro createSession. Se o processo morrer entre o claim e a
+        // criação real, a linha já carrega intenção + lease curta vencível em
+        // MINUTOS (a retomada re-pendenciona via predicate de lease expirada,
+        // sem esperar os ~20min da janela stale). Fire-and-forget: falha nunca
+        // derruba a criação da sessão.
+        onSessionCreateAttempt: (info: { sessionKey: string; modelName: string; taskId: string | number; blockerRef: string | number; attempt: number }) => {
+          if (!String(info.sessionKey ?? '').trim()) return
+          void this.recordPostDeployIntent({
+            batchId,
+            executionId: String(execution.executionId ?? ''),
+            sessionKeyExpected: info.sessionKey,
+          })
+        },
         // Console API injetada pelo construtor (era literal `null` desde a
         // 1ª implementação — causa raiz dos 109 failed + 54 pending sem
         // veredito em ~2 meses: session_create sem Console esgota a cadeia
@@ -1214,6 +1274,51 @@ export class PostDeployVerifier {
       // latente porque o claim de retry nunca funcionava — nenhuma execução
       // retryada chegava a este ponto.
       const currentRow = await this.findVerification(batchId)
+
+      // Fim do ciclo estéril (frente 3 da tarefa posdeploy-claim-lease-resiliencia-1,
+      // subtarefa 4): INCONCLUSIVO com raw vazio DUAS vezes seguidas não pode mais
+      // re-pender indefinidamente — cada reemissão custa uma missão inteira do
+      // monitor sem produzir evidência. A segunda ocorrência consecutiva encerra o
+      // ciclo: status terminal 'failed', evento + alerta de bloqueio explícito
+      // `verification_run_empty` no chat da tarefa e NENHUM retry agendado.
+      // Critério conservador: streak SOMENTE entre runs consecutivos do MESMO
+      // batch_id; qualquer outro desfecho (veredito parseável, CONSISTENTE ou raw
+      // preenchido) zera a contagem. currentRow foi lida ANTES de qualquer escrita
+      // deste run — nunca contém o veredito da execução atual.
+      if (
+        verdict.status === 'INCONCLUSIVO' &&
+        verdict.raw.trim() === '' &&
+        (() => {
+          try {
+            const anterior = JSON.parse(currentRow?.verdict_json ?? 'null') as { status?: string; raw?: string } | null
+            return anterior != null && typeof anterior === 'object'
+              && anterior.status === 'INCONCLUSIVO'
+              && typeof anterior.raw === 'string'
+              && anterior.raw.trim() === ''
+          } catch {
+            return false
+          }
+        })()
+      ) {
+        await this.persistVerification(batchId, 'failed', JSON.stringify(verdict), currentRow?.retry_count ?? 0)
+        await this.safeRecord(batchId, 'postdeploy_verification_run_empty_blocked', {
+          blockReason: 'verification_run_empty',
+          retryCount: currentRow?.retry_count ?? 0,
+          error: result.error ?? null,
+          attempts: result.attempts,
+          model: result.model ?? null,
+        })
+        try {
+          await this.notifier.notify({
+            taskId: tasks[0]!.task_id,
+            blockReason: 'verification_run_empty',
+            summary: `Verificação pós-deploy estéril duas vezes seguidas (INCONCLUSIVO com resposta vazia) — ciclo encerrado sem novo retry. Batch ${batchId}. Detalhes no evento postdeploy_verification_run_empty_blocked.`,
+          })
+        } catch (notifyError) {
+          console.warn('[PostDeployVerifier] falha ao alertar verification_run_empty (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+        }
+        return
+      }
       await this.persistVerification(
         batchId,
         this.mapStatus(verdict.status),
@@ -1540,7 +1645,9 @@ export class PostDeployVerifier {
 
   private async findVerification(batchId: string): Promise<VerificationState | null> {
     const [rows] = await this.pool.query<VerificationState[]>(
-      `SELECT id, status, verdict_json, retry_count, monitor_session_key, created_at, updated_at
+      `SELECT id, status, verdict_json, retry_count,
+              claim_execution_id, intent_lease_expires_at, session_key_expected,
+              monitor_session_key, created_at, updated_at
          FROM motor_postdeploy_verifications
         WHERE batch_id = ?
         LIMIT 1`,
@@ -1614,15 +1721,27 @@ export class PostDeployVerifier {
    * mascarava erro de banco como 'already_claimed'; o guardião pré-log do
    * handle classifica — subtarefa 3, cadastro-banco-projeto-canonical-1).
    */
-  private async claimRetryVerification(batchId: string): Promise<boolean> {
+  private async claimRetryVerification(batchId: string, executionId?: string): Promise<boolean> {
     let result: ResultSetHeader
+    const intentLeaseTtlSeconds = resolvePostDeployIntentLeaseTtlSeconds()
+    // Intenção persistida NO MESMO ponto do claim pending→running (tarefa
+    // posdeploy-claim-lease-resiliencia-1, subtarefa 2 — protocolo à prova de
+    // morte). O UPDATE condicional casa SOMENTE em status='pending': a própria
+    // CAS é o gate atômico; as colunas de intenção são escritas junto para que
+    // um processo morto entre o claim e a criação da sessão deixe rastro com
+    // lease curta (intent_lease_expires_at) — retomada re-pendenciona/resgata
+    // em MINUTOS, sem esperar os ~20min da janela stale.
+    const intentColumns = executionId !== undefined && executionId.length > 0
+      ? `, claim_execution_id = ?, session_key_expected = NULL,
+            intent_lease_expires_at = DATE_ADD(NOW(), INTERVAL ${intentLeaseTtlSeconds} SECOND)`
+      : ''
     try {
       ;[result] = await this.pool.query<ResultSetHeader>(
         `UPDATE motor_postdeploy_verifications
-            SET status = 'running', updated_at = NOW()
+            SET status = 'running', updated_at = NOW()${intentColumns}
           WHERE batch_id = ?
             AND status = 'pending'`,
-        [batchId],
+        executionId !== undefined && executionId.length > 0 ? [boundedPostdeployId(executionId, 200), batchId] : [batchId],
       )
     } catch (error) {
       console.error('[PostDeployVerifier] Falha no claim de retry (relançada p/ guardião pré-log):', error)
@@ -1644,30 +1763,272 @@ export class PostDeployVerifier {
 
   /**
    * Re-pendencia uma linha 'running' ÓRFÃ (morto com o processo) — UPDATE
-   * condicional atômico: só casa se status='running' AND updated_at vencido
-   * além de staleRunningMinutes. Duas instâncias na varredura: o vencedor do
-   * UPDATE segue para claimRetryVerification(); a perdedora vê affectedRows=0
-   * e desiste. Execução viva (updated_at novo) nunca casa — a claim não é
-   * quebrada. retry_count>0 deixou de ser filtro (subtarefa 2277): o restart
-   * também mata execuções da PRIMEIRA rodada (retry_count=0, exatamente o
-   * órfão do batch deploy-0dd90fc7); a proteção contra execução viva é a
-   * janela stale + a guarda de lease em quem SELECTa (NOT EXISTS
-   * motor_active_executions com expires_at > NOW()).
+   * condicional atômico. Duas formas de órfã casam (subtarefa 2, task
+   * posdeploy-claim-lease-resiliencia-1):
+   *  1. janela clássica: status='running' AND updated_at vencido além de
+   *     staleRunningMinutes (~20min) — comportamento histórico, linhas
+   *     pré-migration 0142 (lease NULL) ficam somente nela;
+   *  2. lease de INTENÇÃO expirada (migration 0142): processo morto entre o
+   *     claim e a criação da sessão deixa `intent_lease_expires_at` vencer em
+   *     MINUTOS (TTL MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS, default 120s) com
+   *     `updated_at` novo — alcançada SEM esperar a janela longa, desde que
+   *     não exista lease viva do dono em motor_active_executions (phase
+   *     'postdeploy_monitor', mesmo padrão de prefixo do ORPHAN_FIRST_RUN_SQL).
+   * A guarda mora neste UPDATE (e não só em quem SELECTa) porque a varredura
+   * pode enxergar uma linha cujo dono seguiu vivo entre o SELECT e o reset;
+   * execução viva nunca casa — a claim não é quebrada. Duas instâncias na
+   * varredura: o vencedor do UPDATE segue para claimRetryVerification(); a
+   * perdedora vê affectedRows=0 e desiste. retry_count>0 deixou de ser filtro
+   * (subtarefa 2277): o restart também mata execuções da PRIMEIRA rodada
+   * (retry_count=0, exatamente o órfão do batch deploy-0dd90fc7).
    */
   private async resetStaleRunningVerification(batchId: string): Promise<boolean> {
     try {
       const [result] = await this.pool.query<ResultSetHeader>(
-        `UPDATE motor_postdeploy_verifications
-            SET status = 'pending', updated_at = NOW()
-          WHERE batch_id = ?
-            AND status = 'running'
-            AND updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)`,
+        `UPDATE motor_postdeploy_verifications pv
+            SET pv.status = 'pending', pv.updated_at = NOW()
+          WHERE pv.batch_id = ?
+            AND pv.status = 'running'
+            AND (
+              pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)
+              OR (
+                pv.intent_lease_expires_at IS NOT NULL
+                AND pv.intent_lease_expires_at < NOW()
+                AND NOT EXISTS (
+                  SELECT 1 FROM motor_active_executions mae
+                   WHERE mae.phase = 'postdeploy_monitor'
+                     AND mae.expires_at > NOW()
+                     AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+                )
+              )
+            )`,
         [batchId, this.staleRunningMinutes],
       )
       return result.affectedRows > 0
     } catch (error) {
       console.error('[PostDeployVerifier] Falha ao re-pendenciar running órfã:', error)
       return false
+    }
+  }
+
+  /**
+   * Guarda de "dono vivo" para a claim-cremação (subtarefa 3) — a MESMA
+   * disciplina de `resetStaleRunningVerification`: mora no SELECT e em cada
+   * UPDATE CAS, porque entre a leitura e a cremação o dono pode ter seguido
+   * vivo. Duas camadas:
+   *  1. lease de INTENÇÃO (migration 0142) ainda vigente ⇒ claim recente,
+   *     dono presumidamente vivo (a janela claim→registerMonitorExecution é
+   *     coberta por ela; vencida em minutos, TTL MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS);
+   *  2. nenhuma lease viva em motor_active_executions (phase
+   *     'postdeploy_monitor', prefixo `postdeploy-<batchId>-` comparado por
+   *     LEFT + CHAR_LENGTH exato) ⇒ o processo que claimou morreu (registro
+   *     happens antes de qualquer session_create e o heartbeat renova
+   *     expires_at até o fim da execução).
+   */
+  private static readonly CREMATION_NO_LIVE_OWNER_SQL = `
+            AND (pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())
+            AND NOT EXISTS (
+              SELECT 1 FROM motor_active_executions mae
+               WHERE mae.phase = 'postdeploy_monitor'
+                 AND mae.expires_at > NOW()
+                 AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+            )`
+
+  /**
+   * Claim-cremação determinística (tarefa posdeploy-claim-lease-resiliencia-1,
+   * subtarefa 3) — predicado PARALELO à janela longa de stale.
+   *
+   * Linha 'running' cuja sessão NÃO existe no Console (describe → HTTP 404,
+   * `isSessionNotFoundError`) E sem dono vivo (guarda CREMATION_NO_LIVE_OWNER_SQL)
+   * = claim queimado: re-pende IMEDIATAMENTE com retry_count+1, SEM esperar
+   * staleRunningMinutes (~20min). Incidente 22/12 (memory/2026-12-22-investigacao-posdeploy.md):
+   * restart do MySQL derrubou o motor entre claim e criação de sessão; as
+   * linhas 555/559/563 ficaram 'running' com sessão 404 em ciclo estéril — a
+   * janela longa e a lease de intenção resgatam SEM re-execução, mas nada
+   * LIMITAVA o ciclo; aqui cada cremação consome um retry e a exaustão
+   * terminaliza.
+   *
+   * Conservador por construção:
+   *  - sem `rescueConsoleApi` injetado ⇒ no-op (fallback: comportamento de
+   *    hoje — janela longa + predicate de lease da subtarefa 2);
+   *  - linha sem key (nem monitor_session_key nem session_key_expected, os
+   *    rastros gravados pela subtarefa 2) ⇒ não é candidata (sem describe não
+   *    há certeza; o vencimento da lease cuida);
+   *  - describe OK (sessão VIVA) ⇒ NUNCA crema; erro NÃO-404 (transiente,
+   *    5xx, rede, parse) ⇒ NUNCA crema — sem certeza absoluta de que a sessão
+   *    morreu, o claim fica intacto;
+   *  - a adjudicação vive no CAS de cada UPDATE (não só no SELECT): dono vivo
+   *    surgido entre a leitura e a cremação faz o UPDATE não casar.
+   *
+   * Limite: o CAS de re-pendência exige `retry_count < maxRetries` (mesmo
+   * gate de applyVerdict). Na exaustão, desfecho TERMINAL explícito — status
+   * técnico 'failed' (mesma forma da parede física, veredito antigo
+   * preservado via COALESCE) + alerta humano + auditoria; nunca re-pende
+   * indefinidamente e nenhuma varredura posterior toca linha terminal.
+   *
+   * A re-pendência NÃO publica mensagem aqui: pending + retry_count>0 casa no
+   * predicate clássico da MESMA varredura que chama este método
+   * (bootScan/resumePendingRetries executam-no ANTES do SELECT principal),
+   * então o re-drive segue o caminho único já testado (sem duplicar outbox).
+   * Nunca lança: erro de consulta/Console vira log e a varredura continua.
+   */
+  async cremateBurnedClaims(): Promise<number> {
+    if (!this.rescueConsoleApi) return 0
+    let cremated = 0
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & {
+        batch_id: string
+        retry_count: number | null
+        claim_execution_id: string | null
+        session_key: string | null
+        primary_task_id: string | null
+      }>>(
+        `SELECT pv.batch_id,
+                pv.retry_count,
+                pv.claim_execution_id,
+                -- Key do describe: a REAL criada pela primitiva (0141) ou a PREVISTA
+                -- gravada pelo hook da tentativa (0142) — ambas fontes da subtarefa 2.
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
+           FROM motor_postdeploy_verifications pv
+           JOIN deploy_batches db ON db.batch_id = pv.batch_id
+          WHERE db.status = 'succeeded'
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND pv.status = 'running'
+            AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
+            ${PostDeployVerifier.CREMATION_NO_LIVE_OWNER_SQL}`,
+      )
+      if (rows.length === 0) return 0
+
+      for (const row of rows) {
+        const batchId = String(row.batch_id)
+        const sessionKey = String(row.session_key ?? '').trim()
+        if (!sessionKey) continue
+
+        // agentId da MESMA fonte do resgate órfão (tarefa do lote via
+        // BATCH_TASKS_SQL; fallback canônico) — describe é keyed por key+agentId.
+        let agentId = 'biblioteca-global'
+        try {
+          const tasks = await this.loadBatchTasks(batchId)
+          agentId = (tasks[0]?.agent_id || '').trim() || agentId
+        } catch {
+          // sem contexto de tarefa o describe ainda decide pela key
+        }
+
+        // O predicado determinístico é o describe: só o 404 CANÔNICO
+        // (`Console HTTP 404: …`, ConsoleHttpApi.request) prova que a sessão
+        // não existe. Sessão viva ou erro incerto ⇒ nunca crema.
+        try {
+          await this.rescueConsoleApi.getSessionStatus({ sessionId: '', sessionKey, agentId })
+          continue
+        } catch (error) {
+          if (!isSessionNotFoundError(error)) {
+            console.warn(`[PostDeployVerifier] Claim-cremação — describe incerto p/ batch ${batchId} (fallback: janela longa + lease):`, error instanceof Error ? error.message : String(error))
+            continue
+          }
+        }
+
+        const outcome = await this.cremateOrTerminalizeClaim(batchId)
+        if (outcome === 'skipped') continue
+        cremated += 1
+        const executionId = String(row.claim_execution_id ?? '').trim()
+        const retryCount = Number(row.retry_count ?? 0)
+        if (outcome === 'cremated') {
+          await this.safeRecord(batchId, 'postdeploy_claim_cremation', {
+            batchId,
+            executionId: executionId || null,
+            sessionKey,
+            motivo: 'console_404_sem_lease_viva',
+            retryCount: retryCount + 1,
+            maxRetries: this.maxRetries,
+          })
+          console.warn(`[PostDeployVerifier] Claim-cremação: batch ${batchId} re-pendente com retry_count=${retryCount + 1}/${this.maxRetries} — sessão ${sessionKey} 404 no Console sem dono vivo`)
+        } else {
+          await this.safeRecord(batchId, 'postdeploy_claim_cremation_exhausted', {
+            batchId,
+            executionId: executionId || null,
+            sessionKey,
+            motivo: 'console_404_sem_lease_viva',
+            retryCount,
+            maxRetries: this.maxRetries,
+          })
+          console.warn(`[PostDeployVerifier] Claim-cremação EXAUSTO retries: batch ${batchId} terminalizado 'failed' (retry_count=${retryCount} >= maxRetries=${this.maxRetries})`)
+          try {
+            await this.notifier.notify({
+              taskId: String(row.primary_task_id ?? '').trim() || batchId,
+              blockReason: 'postdeploy_claim_cremation_exhausted',
+              summary: `Claim pós-deploy queimado re-pendente desde sempre no mesmo padrão (sessão ${sessionKey} → 404 no Console, sem lease viva) após ${retryCount} retry(ies) (máx ${this.maxRetries}). Verificação terminalizada como 'failed' técnico sem re-pendência (batch ${batchId}).`,
+            })
+          } catch (notifyError) {
+            console.warn('[PostDeployVerifier] falha ao alertar cremação exausta (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+          }
+        }
+      }
+    } catch (error) {
+      // Cremação nunca derruba a varredura que a chama (boot/startup) — o
+      // fallback (janela longa + lease) segue válido independente daqui.
+      console.error('[PostDeployVerifier] Claim-cremação determinística falhou:', error)
+    }
+    return cremated
+  }
+
+  /**
+   * CAS da claim-cremação (subtarefa 3) — dois UPDATEs atômicos, na ordem:
+   *  1. re-pendência com retry_count+1 (dentro do limite `retry_count <
+   *     maxRetries`); limpa as colunas de INTENÇÃO da claim queimada
+   *     (execution_id/session_key_expected/lease) — a próxima claim grava as
+   *     suas; monitor_session_key é PRESERVADA como ancora de describe e
+   *     evidência (a próxima criação real a regrava);
+   *  2. exaustão (`retry_count >= maxRetries`): desfecho terminal 'failed'
+   *     técnico com marcador no verdict_json (COALESCE preserva veredito
+   *     antigo como evidência), nunca mais alcançada por scan algum
+   *     (predicates exigem pending/running).
+   * Ambos carregam a guarda de dono vivo: corrida com claim/registro recente
+   * faz o UPDATE não casar (⇒ 'skipped', nenhuma linha tocada).
+   */
+  private async cremateOrTerminalizeClaim(
+    batchId: string,
+  ): Promise<'cremated' | 'terminal' | 'skipped'> {
+    try {
+      const [cremated] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications pv
+            SET pv.status = 'pending',
+                pv.retry_count = pv.retry_count + 1,
+                pv.claim_execution_id = NULL,
+                pv.session_key_expected = NULL,
+                pv.intent_lease_expires_at = NULL,
+                pv.updated_at = NOW()
+          WHERE pv.batch_id = ?
+            AND pv.status = 'running'
+            AND pv.retry_count < ?
+            ${PostDeployVerifier.CREMATION_NO_LIVE_OWNER_SQL}`,
+        [batchId, this.maxRetries],
+      )
+      if (cremated.affectedRows > 0) return 'cremated'
+
+      const [terminal] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications pv
+            SET pv.status = 'failed',
+                pv.verdict_json = COALESCE(pv.verdict_json, ?),
+                pv.claim_execution_id = NULL,
+                pv.session_key_expected = NULL,
+                pv.intent_lease_expires_at = NULL,
+                pv.updated_at = NOW()
+          WHERE pv.batch_id = ?
+            AND pv.status = 'running'
+            AND pv.retry_count >= ?
+            ${PostDeployVerifier.CREMATION_NO_LIVE_OWNER_SQL}`,
+        [
+          JSON.stringify({ claimBurned: true, motivo: 'console_404_sem_lease_viva' }),
+          batchId,
+          this.maxRetries,
+        ],
+      )
+      if (terminal.affectedRows > 0) return 'terminal'
+      return 'skipped'
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha no CAS da claim-cremação:', error)
+      return 'skipped'
     }
   }
 
@@ -1690,6 +2051,56 @@ export class PostDeployVerifier {
       )
     } catch (error) {
       console.error('[PostDeployVerifier] Falha ao persistir monitor_session_key:', error)
+    }
+  }
+
+  /**
+   * Intenção do claim pós-deploy (tarefa posdeploy-claim-lease-resiliencia-1,
+   * subtarefa 2 — protocolo de claim à prova de morte). Chamada pelo hook
+   * `onSessionCreateAttempt` da primitiva session_create ANTES do primeiro
+   * createSession e renovada a cada POSTDEPLOY_LEASE_RENEW_MS enquanto o dono
+   * aguarda. Grava na linha (migration 0142):
+   *  - `session_key_expected`: key PREVISTA reconstruída pelo gerador puro
+   *    buildMonitorSessionKey (mesma fonte da criação real);
+   *  - `intent_lease_expires_at`: renovação da lease curta de intenção
+   *    (TTL MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS, default 120s).
+   *
+   * Guards conservadores: só casa em status='running' E apenas quando ainda há
+   * execução viva — NUNCA sobrescreve a intenção de um dono mais recente nem
+   * toca linhas terminalizadas; um processo morto deixa a lease vencer e os
+   * predicates de retomada (ORPHAN_FIRST_RUN_SQL / varreduras) passam a
+   * alcançá-lo em MINUTOS.
+   *
+   * `updated_at = updated_at` é intencional (mesmo padrão do monitor_session_key)
+   * — o UPDATE é neutro no relógio de stale; capturar intenção durante execução
+   * viva não pode atrasar a detecção de órfão.
+   */
+  private async recordPostDeployIntent(input: {
+    batchId: string
+    executionId: string
+    sessionKeyExpected?: string | null
+  }): Promise<void> {
+    const ttlSeconds = resolvePostDeployIntentLeaseTtlSeconds()
+    try {
+      await this.pool.query(
+        `UPDATE motor_postdeploy_verifications pv
+            JOIN motor_active_executions mae ON mae.execution_id = ?
+           SET pv.session_key_expected = COALESCE(?, pv.session_key_expected),
+               pv.claim_execution_id = ?,
+               pv.intent_lease_expires_at = DATE_ADD(NOW(), INTERVAL ${ttlSeconds} SECOND),
+               pv.updated_at = pv.updated_at
+          WHERE pv.batch_id = ? AND pv.status = 'running'`,
+        [
+          boundedPostdeployId(input.executionId, 200) || input.executionId,
+          input.sessionKeyExpected != null && String(input.sessionKeyExpected).trim().length > 0
+            ? boundedPostdeployId(String(input.sessionKeyExpected), 255)
+            : null,
+          boundedPostdeployId(input.executionId, 200) || input.executionId,
+          input.batchId,
+        ],
+      )
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha ao registrar intenção do claim pós-deploy:', error)
     }
   }
 
@@ -1932,6 +2343,12 @@ export class PostDeployVerifier {
   async resumePendingRetries(): Promise<void> {
     if (!await this.isActive()) return
 
+    // Claim-cremação determinística ANTES da varredura (subtarefa 3): claims
+    // queimados ('running' + sessão 404 + sem dono vivo) saem de 'running' na
+    // hora com retry_count+1; os predicates abaixo (pending retry_count>0)
+    // fazem o re-drive pelo caminho único já coberto pelos testes.
+    await this.cremateBurnedClaims()
+
     try {
       const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; primary_task_id: string | null }>>(
         `SELECT pv.batch_id, pv.retry_count, pv.status,
@@ -1947,6 +2364,14 @@ export class PostDeployVerifier {
                 AND (pv.status = 'pending' OR (pv.status = 'running'
                      AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)))
               )
+              -- Lease de INTENÇÃO expirada (migration 0142, subtarefa 2): morto
+              -- entre o claim e a criação da sessão deixa 'running' com updated_at
+              -- novo — o resgate em MINUTOS não pode esperar a janela longa. A
+              -- adjudicação de "dono vivo" é atômica no resetStaleRunningVerification
+              -- (NOT EXISTS lease viva), que já guarda o re-emit abaixo.
+              OR (pv.status = 'running'
+                  AND pv.intent_lease_expires_at IS NOT NULL
+                  AND pv.intent_lease_expires_at < NOW())
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
             )`,
@@ -2008,6 +2433,11 @@ export class PostDeployVerifier {
   async bootScan(): Promise<void> {
     if (!await this.isActive()) return
 
+    // Claim-cremação determinística ANTES da varredura (subtarefa 3) — mesmo
+    // ponto da retomada: a linha crema-da entra como pending/retry_count>0 e
+    // o boot scan a claima/reexecuta na MESMA passada, sem a janela de ~20min.
+    await this.cremateBurnedClaims()
+
     try {
       const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; primary_task_id: string | null }>>(
         `SELECT db.batch_id,
@@ -2015,6 +2445,13 @@ export class PostDeployVerifier {
                 pv.status AS verification_status,
                 pv.retry_count,
                 (pv.verdict_json IS NOT NULL) AS has_verdict,
+                -- Lease de INTENÇÃO expirada (migration 0142): processo morto entre o
+                -- claim e a criação da sessão deixa intent_lease_expires_at vencer em
+                -- MINUTOS — retomada alcança sem esperar staleRunningMinutes (~20min).
+                -- COALESCE preserva o comportamento histórico para linhas pré-migration.
+                ((pv.status = 'running'
+                  AND pv.intent_lease_expires_at IS NOT NULL
+                  AND pv.intent_lease_expires_at < NOW()) OR 0) AS intent_expired,
                 ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('db.batch_id')} AS primary_task_id
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
@@ -2025,6 +2462,9 @@ export class PostDeployVerifier {
               OR (pv.status = 'pending' AND pv.retry_count > 0)
               OR (pv.status = 'running' AND pv.retry_count > 0
                   AND pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE))
+              OR ((pv.status = 'running'
+                   AND pv.intent_lease_expires_at IS NOT NULL
+                   AND pv.intent_lease_expires_at < NOW()))
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
             )`,
@@ -2063,8 +2503,13 @@ export class PostDeployVerifier {
         // contra dupla processamento entre instâncias — inclusive para o órfão
         // retry_count=0, cujo WHERE de seleção não usa relógio próprio.
         if (isOrphanRunning && !await this.resetStaleRunningVerification(batchId)) continue
+        // O id de execução desta varredura nasce ANTES do claim: o CAS
+        // pending→running grava junto as colunas de intenção da migration 0142
+        // (claim_execution_id + lease curta) — processo morto depois do claim
+        // deixa rastro alcançável pelos predicates de retomada em minutos.
+        const bootExecutionId = boundedPostdeployId(isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`)
         const claimed = isPendingRetry || isOrphanRunning
-          ? await this.claimRetryVerification(batchId)
+          ? await this.claimRetryVerification(batchId, bootExecutionId)
           : await this.claimVerification(batchId)
         if (!claimed) continue
 
@@ -2075,7 +2520,7 @@ export class PostDeployVerifier {
           // lote, fallback batchId — auditável no operation log/outbox e nunca
           // rejeitável como 'invalid-message' se a mensagem for re-dirigida.
           taskId: String(row.primary_task_id ?? '').trim() || batchId,
-          executionId: boundedPostdeployId(isPendingRetry || isOrphanRunning ? `boot-scan-${batchId}-retry-${retryCount}` : `boot-scan-${batchId}`),
+          executionId: bootExecutionId,
           correlationId: undefined,
           causationId: undefined,
           payload: {

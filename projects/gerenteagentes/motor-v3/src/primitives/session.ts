@@ -7,6 +7,14 @@ import type { PrimitiveDefinition, PrimitiveContext, PrimitiveResult } from './t
 import { asError, isTransientConsoleError, TRANSIENT_CREATE_RETRY_DELAYS_MS, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 
 /**
+ * Intervalo de renovação da lease de intenção (tarefa posdeploy-claim-lease-
+ * resiliencia-1, subtarefa 2): enquanto a primitiva `session_create` aguarda,
+ * o dono da execução é notificado para renovar heartbeat/lease. Menor que o
+ * TTL default (MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS = 120s) com margem.
+ */
+export const POSTDEPLOY_LEASE_RENEW_MS = 45_000
+
+/**
  * Teto de caracteres do label/key de sessão no Console (batch
  * deploy-4e371b3b-58f2-4878-95ab-f7478e3400b1, 17/12 18:23:59): o Console
  * responde HTTP 400 `label: String must contain at most 200 character(s)`
@@ -73,6 +81,10 @@ export const createSession: PrimitiveDefinition = {
   name: 'Criar sessão no Console',
   domain: 'session',
   handler: async (context: PrimitiveContext, params?: Record<string, any>): Promise<PrimitiveResult> => {
+    // Declarada ANTES do `try`: o uso no `finally` exige visibilidade no
+    // escopo da função inteira (TS não resolve let declarado em bloco
+    // aninhado usado fora dele).
+    let cleanupLeaseRenewal: (() => void) | undefined
     try {
       if (!context.consoleApi) {
         return { success: false, error: 'Console API não disponível' }
@@ -93,6 +105,34 @@ export const createSession: PrimitiveDefinition = {
         ? (params!.transientRetryDelaysMs as unknown[]).map((ms) => Number(ms) || 0)
         : [...TRANSIENT_CREATE_RETRY_DELAYS_MS]
       const maxCreateAttempts = delays.length + 1
+
+      // Claim à prova de morte (tarefa posdeploy-claim-lease-resiliencia-1,
+      // subtarefa 2): notifica o dono da execução com a key PREVISTA antes do
+      // primeiro createSession — é a única janela em que batch→sessão pode ser
+      // vinculado ANTES da criação real. O hook persiste a intenção + renova a
+      // lease curta na linha postdeploy; falha nunca derruba a criação.
+      if (context.sessionKind === 'monitor' && typeof context.onSessionCreateAttempt === 'function') {
+        const notify = () => {
+          try {
+            context.onSessionCreateAttempt!({
+              sessionKey,
+              modelName,
+              taskId: context.taskId,
+              blockerRef: context.monitorBlockerId ?? context.executionId,
+              attempt: 0,
+            })
+          } catch {
+            context.logger?.warn?.('session_create: hook onSessionCreateAttempt falhou (ignorado)', { sessionKey })
+          }
+        }
+        notify()
+        // Renovação periódica enquanto a primitiva aguarda (o dono usa o mesmo
+        // canal para renovar heartbeat/lease). Não bloqueia o handler; `finally`
+        // sempre limpa — sem timer órfão segurando o event loop.
+        const renewTimer = setInterval(notify, POSTDEPLOY_LEASE_RENEW_MS)
+        ;(renewTimer as unknown as { unref?: () => void }).unref?.()
+        cleanupLeaseRenewal = () => clearInterval(renewTimer)
+      }
 
       let createAttempts = 0
       let lastError: Error | undefined
@@ -166,6 +206,8 @@ export const createSession: PrimitiveDefinition = {
       return { success: false, error: `Erro ao criar sessão: ${lastError!.message}` }
     } catch (error: any) {
       return { success: false, error: `Erro ao criar sessão: ${error.message}` }
+    } finally {
+      cleanupLeaseRenewal?.()
     }
   },
 }
