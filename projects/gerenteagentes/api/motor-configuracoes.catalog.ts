@@ -1,5 +1,17 @@
 import { DEFAULT_TIMEZONE, isValidTimezone } from "../src/shared/timezone"
 
+/**
+ * Prefixos aceitos no catálogo. Regra geral: chaves operáveis da tela começam com
+ * `motor.`; flags de governança do motor-v3 seguem a grafia exata lida pelo resolver
+ * (`createGovernanceFlagResolver`, projects/gerenteagentes/motor-v3/src/governance/
+ * RolloutPolicy.ts) — hoje apenas o bloco `MOTOR_REVIEW_*` (§6 da revisão, seed 0120).
+ */
+const CATALOG_CHAVE_PREFIXES = ["motor.", "MOTOR_REVIEW_"] as const
+
+export function chavePermitidaNoCatalogo(chave: string): boolean {
+  return CATALOG_CHAVE_PREFIXES.some((prefixo) => chave.startsWith(prefixo))
+}
+
 export type MotorConfiguracaoTipo = "number" | "string" | "boolean"
 
 export type MotorConfiguracaoValor = number | string | boolean
@@ -50,6 +62,45 @@ export const MOTOR_CONFIGURACOES: readonly MotorConfiguracaoDefinicao[] = [
   { chave: "motor.build_test_timeout_ms", tipo: "number", valorPadrao: 300000, regraValidacao: "inteiro entre 60000 e 3600000", descricao: "Tempo máximo para execução de build e testes unitários.", validar: (v) => inteiroPositivo(v, 3600000) && v >= 60000 },
   { chave: "motor.session_history_page_size", tipo: "number", valorPadrao: 50, regraValidacao: "inteiro entre 1 e 500", descricao: "Número de linhas do histórico de sessão carregadas por página.", validar: (v) => inteiroPositivo(v, 500) },
   { chave: "motor.timezone", tipo: "string", valorPadrao: DEFAULT_TIMEZONE, regraValidacao: "identificador IANA de fuso horário", descricao: "Fuso horário usado para apresentação de datas e regras de calendário nas telas operacionais. Padrão: America/Sao_Paulo.", validar: isValidTimezone },
+  // Flags de governança da revisão (seed 0120_review_catalogo_governance.sql; nomes exatos lidos
+  // por projects/gerenteagentes/motor-v3/src/review/review-event-emitter.ts, reviewWiring.ts,
+  // SubtaskReviewRunner.ts). Nascem desligadas ('0' no banco); o resolver lê sem cache — efeito imediato.
+  {
+    chave: "MOTOR_REVIEW_ENABLED",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Liga os pontos do catálogo §6 da revisão que dependem desta flag (eventos review_divergent_opinions → chat_notify_divergence + audit_log; review_chain_exhausted → review_fail_open com a subtarefa seguindo). NÃO confunda com MOTOR_SUBTASK_REVIEW_ENABLED (gate global da execução da revisão). Desligada, divergência e esgotamento de cadeia não têm efeito.",
+    validar: (v) => typeof v === "boolean",
+  },
+  {
+    chave: "MOTOR_REVIEW_OUTCOMES_ENABLED",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Publica e considera outcomes pós-merge da revisão (evento review_outcome_regressed → calibration_record; sem ação corretiva automática na v1). Aviso de maturação: indicadores só são confiáveis após ~7 dias do merge (maturação mínima default de ReviewOutcomeReconciler); antes disso o registro é estrutural, mas ainda não conclusivo para calibração. Desligada, sinais pós-merge não geram reação.",
+    validar: (v) => typeof v === "boolean",
+  },
+  {
+    chave: "MOTOR_REVIEW_SECOND_OPINION_ENABLED",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Habilita segunda opinião nos pontos fracos da rodada revisora (eventos review_low_confidence e review_citation_mismatch): a análise é reenviada ao próximo modelo da cadeia com alerta/auditoria. Custo adicional quando ligada: mais chamadas de modelo por caso fraco. Desligada, casos fracos seguem sem 2ª opinião.",
+    validar: (v) => typeof v === "boolean",
+  },
+  {
+    chave: "MOTOR_REVIEW_REJECTION_ENABLED",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Permite que veredito reprovado da revisão bloqueie/devolva a entrega (evento review_verdict_rejected → correctiveContext na mesma sessão do dev). Risco explícito: com esta flag ligada, entregas podem ser bloqueadas por reprovação — avalie antes de ativar. Desligada (default), o launcher recebe 'unavailable' e nada é bloqueado (rollback sem deploy).",
+    validar: (v) => typeof v === "boolean",
+  },
 ]
 
 export function configuracaoPorChave(chave: string): MotorConfiguracaoDefinicao | undefined {
