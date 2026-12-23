@@ -1,6 +1,10 @@
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import type { SubtaskExecutionContext } from './DevelopmentExecutionRepository.js'
+import { createQueueMessage, type QueueMessage } from '../queue/QueueMessage.js'
+import { insertOutboxMessage } from '../queue/outboxInsert.js'
+import type { Pool } from 'mysql2/promise'
 import { IntegrationBaseSyncConflictError, type GitWorktreePreparer } from './GitWorktreePreparer.js'
 import { GitOperationStateDetector } from './GitOperationStateDetector.js'
 import { resolveTaskLineageBase } from '../features/lineage-base.js'
@@ -10,9 +14,24 @@ const execFileAsync = promisify(execFile)
 
 export interface VerificationResult { commitSha: string; integrationCommitSha: string }
 
+/**
+ * Bloqueio 5343 (tarefa catalogo-config-flags-revisao-1): quando o replay de
+ * verificação falha por conflito de cherry-pick e a branch de integração está
+ * SUCIA com conteúdo que não pertence à entrega atual (resíduo de tentativa
+ * interrompida), recriá-la de origin/<base> e repetir o replay UMA vez.
+ * Sem isso o motor queima as tentativas da fila em loop determinístico e a
+ * subtarefa bloqueia mesmo com a entrega íntegra no worktree do dev.
+ */
+const INTEGRATION_RESET_RETRY_EVENT = 'integration_reset_retry'
+
 /** Verifica, commita e integra sem alterar o checkout base nem publicar branches. */
 export class GitVerificationIntegrator {
-  constructor(private readonly worktrees: GitWorktreePreparer, private readonly operationState = new GitOperationStateDetector()) {}
+  constructor(
+    private readonly worktrees: GitWorktreePreparer,
+    private readonly operationState = new GitOperationStateDetector(),
+    /** Pool para auditar o reset emergencial via evento best-effort (opcional). */
+    private readonly pool?: Pool,
+  ) {}
 
   async verifyAndIntegrate(context: SubtaskExecutionContext): Promise<VerificationResult> {
     if (!context.workspacePath || !context.workspaceBranch || !context.workspaceBaseCommit) throw new Error('Subtarefa sem workspace persistido')
@@ -113,27 +132,92 @@ export class GitVerificationIntegrator {
       const promotedBase = await this.resolvePromotedBaseRef(integration.path, context.baseBranch)
       const pending = await this.pendingCommits(integration.path, rangeStart, commit.trim(), promotedBase)
       if (pending.length) {
-        await this.operationState.recover(integration.path)
-        for (const sha of pending) {
-          try {
-            await execFileAsync('git', ['cherry-pick', sha], { cwd: integration.path })
-          } catch (error) {
-            const detail = `${error instanceof Error ? error.message : String(error)} ${(error as { stderr?: string }).stderr ?? ''}`
-            // Patch já aplicado por outro caminho (conteúdo igual, patch-id
-            // diferente) produz cherry-pick vazio: pular mantém o progresso do
-            // intervalo em vez de bloquear em loop.
-            if (/now empty/i.test(detail)) {
-              await execFileAsync('git', ['cherry-pick', '--skip'], { cwd: integration.path }).catch(() => undefined)
-              continue
-            }
-            await this.operationState.recover(integration.path)
-            throw error
-          }
+        try {
+          await this.applyPendingReplay(integration.path, pending)
+        } catch (error) {
+          // Bloqueio 5343: conflito determinístico com integração suja/residual.
+          // Uma única tentativa de recuperação: reset da integração para a base
+          // promovida + replay. Falha do reset ou novo conflito no replay seguem
+          // para o fluxo histórico (erro alto → fila conta tentativas).
+          const recovered = await this.tryResetIntegrationAndRetryReplay(context, integration.path, rangeStart, commit.trim())
+          if (!recovered) throw error
         }
       }
     }
     const { stdout: integrated } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: integration.path })
     return { commitSha: commit.trim(), integrationCommitSha: integrated.trim() }
+  }
+
+  /** Aplica os patches pendentes em ordem; cherry-pick vazio é pulado (família b3615). */
+  private async applyPendingReplay(integrationPath: string, pending: string[]): Promise<void> {
+    await this.operationState.recover(integrationPath)
+    for (const sha of pending) {
+      try {
+        await execFileAsync('git', ['cherry-pick', sha], { cwd: integrationPath })
+      } catch (error) {
+        const detail = `${error instanceof Error ? error.message : String(error)} ${(error as { stderr?: string }).stderr ?? ''}`
+        // Patch já aplicado por outro caminho (conteúdo igual, patch-id
+        // diferente) produz cherry-pick vazio: pular mantém o progresso do
+        // intervalo em vez de bloquear em loop.
+        if (/now empty/i.test(detail)) {
+          await execFileAsync('git', ['cherry-pick', '--skip'], { cwd: integrationPath }).catch(() => undefined)
+          continue
+        }
+        await this.operationState.recover(integrationPath)
+        throw error
+      }
+    }
+  }
+
+  /**
+   * Recuperação única pós-conflito (bloqueio 5343): reseta a branch de integração
+   * para origin/<base> (somente quando ela NÃO contém a base promovida e está
+   * limpa — guardas dentro do preparer), re-resolve a faixa pendente contra o
+   * estado novo e refaz o replay. Retorna false quando qualquer passo não se
+   * aplica ou falha; nesse caso quem chama propaga o erro original.
+   */
+  private async tryResetIntegrationAndRetryReplay(
+    context: SubtaskExecutionContext,
+    integrationPath: string,
+    rangeStart: string,
+    tipCommit: string,
+  ): Promise<boolean> {
+    try {
+      const reset = await this.worktrees.resetDirtyIntegrationToOriginBase(context.taskId, context.repoPath, context.baseBranch)
+      if (reset.status !== 'reset') return false
+      console.warn(JSON.stringify({
+        event: INTEGRATION_RESET_RETRY_EVENT, taskId: context.taskId, subtaskId: context.subtaskId,
+        repoPath: context.repoPath, detail: reset.detail ?? null,
+      }))
+      await this.recordIntegrationResetEvent(context, reset.detail ?? null)
+      // Re-resolve faixa/replay sobre a integração recém-criada; sem patches
+      // pendentes no estado novo, nada é aplicado (a entrega já estava contida).
+      const promotedBase = await this.resolvePromotedBaseRef(integrationPath, context.baseBranch)
+      const pendingAgain = await this.pendingCommits(integrationPath, rangeStart, tipCommit, promotedBase)
+      if (!pendingAgain.length) return true
+      await this.applyPendingReplay(integrationPath, pendingAgain)
+      return true
+    } catch (error) {
+      console.warn(`[GitVerificationIntegrator] recuperação pós-conflito não aplicada (taskId=${context.taskId}): ${error instanceof Error ? error.message : String(error)}`)
+      return false
+    }
+  }
+
+  /** Auditoria best-effort do reset emergencial; falha nunca interfere na verificação. */
+  private async recordIntegrationResetEvent(
+    context: SubtaskExecutionContext,
+    detail: string | null,
+  ): Promise<void> {
+    if (!this.pool) return
+    try {
+      const message: QueueMessage = createQueueMessage({
+        type: 'TASK_INTEGRATION_RESET', taskId: context.taskId, executionId: `integration-reset-${randomUUID()}`,
+        payload: { subtaskId: context.subtaskId, repoPath: context.repoPath, baseBranch: context.baseBranch, detail },
+      })
+      await insertOutboxMessage(this.pool as never, message)
+    } catch (error) {
+      console.warn(`[GitVerificationIntegrator] auditoria do reset falhou (best-effort): ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /**
