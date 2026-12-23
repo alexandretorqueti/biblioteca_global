@@ -69,7 +69,29 @@ Antes do build/`compose up`, o script executa `preflight_target_slots`: inspecio
 projects/gerenteagentes/scripts/deploy-blue-green.sh <repo_root> [commit] [batch_id] [--reclaim]
 ```
 
-Sem a flag, o preflight apenas falha. Com `--reclaim`, cada intrusa encontrada nas portas-alvo é **parada e removida explicitamente**, uma ação por linha no log (`[deploy-blue-green][preflight] reclaim: parando <container> ...`). Use somente quando você confirmou que o ocupante não deve estar naquelas portas (ex.: pilha legada residual). O motor **nunca** envia `--reclaim`; as flags nomeadas são extraídas antes dos posicionais, então a assinatura canônica `$1..$4` permanece intacta. A remoção de containers é destrutiva para quem os usa — se o ocupante serve produção ou tem dono humano, escale a decisão antes.
+Sem a flag, o preflight apenas falha. Com `--reclaim`, cada intrusa encontrada nas portas-alvo é **parada e removida explicitamente**, uma ação por linha no log (`[deploy-blue-green][preflight] reclaim: parando <container> ...`). Use somente quando você confirmou que o ocupante não deve estar naquelas portas (ex.: pilha legada residual). O motor **nunca** envia `--reclaim`; as flags nomeadas são extraídas antes dos posicionais (a flag é aceita antes ou depois dos posicionais), então a assinatura canônica `$1..$4` permanece intacta. A remoção de containers é destrutiva para quem os usa — se o ocupante serve produção ou tem dono humano, escale a decisão antes.
+
+#### Prova controlada do `--reclaim` (sonda manual, opt-in)
+
+Para exercitar o preflight M2 contra Docker **real** sem tocar na stack de produção existe a sonda [`projects/gerenteagentes/scripts/probe-preflight-reclaim.sh`](../projects/gerenteagentes/scripts/probe-preflight-reclaim.sh). Ela é **opt-in manual**: nenhum caminho automático (motor, `deploy.sh`, compose, cron) a invoca; não altera a lógica do `deploy-blue-green.sh` — apenas extrai o bloco de parsing de flags (`# >>> preflight-flags (M2) >>>` … `# <<< preflight-flags (M2) <<<`) e a função `preflight_target_slots()` pelos mesmos marcadores/padrões do harness `motor-v3/test/deploy-blue-green-preflight-slots.test.ts`.
+
+O que a sonda faz, em portas **sintéticas altas** (default 13004/13011/15175 — nunca 3003/3004/3010/3011/5174/5175; ela aborta se houver coincidência):
+
+1. sobe um container intruso descartável (`probe-preflight-reclaim-intrusa-<pid>`, imagem local `nginx:latest`, label `com.docker.compose.project=probe-preflight-reclaim` — projeto fora do par blue/green) prendendo as três portas sintéticas;
+2. roda o preflight **sem** `--reclaim` ⇒ exige `rc != 0` com o diagnóstico nomeado (container, projeto, porta, `criado_em`) e a intrusa ainda em execução;
+3. roda o preflight **com** `--reclaim` (parseado pelo bloco real de flags) ⇒ exige `rc = 0`, linha `reclaim: parando <container> …`, container ausente de `docker ps -a` e portas livres em `docker ps --filter publish` e `ss -ltn`;
+4. compara snapshots `docker ps` do par `biblioteca-blue`/`biblioteca-green` antes/depois (devem ser idênticos) — prova de não-destrutividade;
+5. o trap `EXIT` remove o container criado pela sonda e o diretório temporário **inclusive em falha**; `PROBE_FAIL_AFTER_CREATE=1` injeta falha logo após a criação para provar esse cleanup.
+
+Como rodar (no host de docker, com o script ao lado do `deploy-blue-green.sh`; o motor nunca faz isso):
+
+```bash
+bash projects/gerenteagentes/scripts/probe-preflight-reclaim.sh
+# prova do cleanup em cenário de falha:
+PROBE_FAIL_AFTER_CREATE=1 bash projects/gerenteagentes/scripts/probe-preflight-reclaim.sh
+```
+
+Requer `bash`, daemon docker acessível, `ss` e a imagem `nginx:latest` já presente no host (a sonda não puxa da rede; override: `PROBE_INTRUDER_IMAGE`). **Evidência registrada (2026-12-23, host ServerIA):** [`docs/evidencias/probe-preflight-reclaim-2026-12-23.md`](./evidencias/probe-preflight-reclaim-2026-12-23.md) — sem `--reclaim`: `rc=1` com diagnóstico nomeado citando container/projeto/porta/`criado_em` reais; com `--reclaim`: intrusa parada e removida, portas sintéticas livres, `rc=0`; `biblioteca-blue-api-1`/`biblioteca-blue-web-1` idênticos antes/depois; nenhum artefato da sonda permaneceu no host (inclusive no cenário de falha injetada). Sem divergência entre o Docker real e a cobertura stub do harness.
 
 ## Vigilância contínua (M3 — SlotOwnershipWatchdog)
 
