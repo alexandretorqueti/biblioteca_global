@@ -837,7 +837,9 @@ async function start() {
     )
     subtaskVerificationConsumer = new SubtaskVerificationConsumer(
       developmentRepository,
-      new GitVerificationIntegrator(worktreePreparer),
+      // Bloqueio 5343: o pool permite auditar (best-effort) o reset emergencial
+      // da integração de verificação via evento no outbox.
+      new GitVerificationIntegrator(worktreePreparer, undefined, pool),
       operationLogger,
       taskEvents,
     )

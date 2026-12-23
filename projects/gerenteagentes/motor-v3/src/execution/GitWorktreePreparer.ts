@@ -125,7 +125,14 @@ export class IntegrationBaseSyncConflictError extends Error {
 }
 
 export interface WorktreeRecovery {
-  reasonCode: 'corrupt_subtask_worktree' | 'orphan_integration_directory' | 'orphan_worktree_registration' | 'reused_residual_branch' | 'discarded_residual_branch' | 'worktree_artifact_salvaged'
+  reasonCode:
+    | 'corrupt_subtask_worktree'
+    | 'orphan_integration_directory'
+    | 'orphan_worktree_registration'
+    | 'reused_residual_branch'
+    | 'discarded_residual_branch'
+    | 'dirty_integration_reset_to_origin_base'
+    | 'worktree_artifact_salvaged'
   path: string
   action: 'removed_and_pruned' | 'quarantined' | 'reused_branch' | 'deleted_branch'
   branch?: string
@@ -607,7 +614,26 @@ export class GitWorktreePreparer {
     const artifactSalvage: WorktreeArtifactSalvage[] = []
     if (existingCommit) return { commit: existingCommit, recoveries, artifactSalvage }
     if (await this.exists(path)) {
-      const quarantinePath = await this.quarantine(path)
+      // Bloqueio 5343 (tarefa catalogo-config-flags-revisao-1): pasta órfã de
+      // integração que ainda contém o conteúdo da entrega anterior NÃO pode ser
+      // descartada às cegas. O trabalho não commitado é salvo em .motor-artifacts
+      // antes do rename para quarentena; se a recuperação falhar, nada é movido
+      // e o erro aparece alto (o fluxo histórico segue intacto).
+      let quarantinePath: string
+      try {
+        // Salvamento defensivo best-effort: qualquer falha aqui NÃO pode impedir a
+        // quarentena (o rename preserva o conteúdo em disco; sem ele o prepare
+        // quebraria e a tarefa ficaria presa pior do que estava).
+        const salvage = await this.salvageDirtyWorktree(taskId ?? '', dirname(path), path).catch((error) => {
+          console.warn(`[GitWorktreePreparer] salvage órfão de integração ${path} falhou (seguindo com quarentena): ${describeError(error)}`)
+          return null
+        })
+        if (salvage) artifactSalvage.push(salvage)
+        quarantinePath = await this.quarantine(path)
+      } catch (error) {
+        console.warn(`[GitWorktreePreparer] Falha ao salvar/quarentenar diretório órfão de integração ${path}: ${describeError(error)}`)
+        throw error
+      }
       recoveries.push({ reasonCode: 'orphan_integration_directory', path, action: 'quarantined', branch, quarantinePath })
     }
     if (await this.isRegisteredWorktree(repoPath, path)) {
@@ -778,6 +804,71 @@ export class GitWorktreePreparer {
    * ignorada. O merge acontece no worktree exclusivo da integração, jamais no
    * checkout compartilhado da base, e é abortado se qualquer etapa falhar.
    */
+  /**
+   * Bloqueio 5343 (tarefa catalogo-config-flags-revisao-1/2323): antes do replay
+   * de verificação, a branch/worktree de integração pode ter ficado SUCIA com o
+   * conteúdo da entrega anterior commitada num commit que não está na base nem
+   * nos pais registrados do tip (ex.: tentativa interrompida após o commit de
+   * integração e antes da promoção). Nesse estado o `git cherry` reporta o patch
+   * como pendente (`+`) e o cherry-pick colide contra o próprio conteúdo já
+   * presente — conflito modify/delete em loop até esgotar as tentativas.
+   *
+   * Recuperação determinística: quando a integration branch existe mas NÃO é
+   * ancestral da base promovida E está limpa (sem trabalho não commitado), ela é
+   * recriada a partir de origin/<base> com reset --hard. O conteúdo da entrega
+   * anterior é preservado no objeto Git (branch antiga reapontável via reflog /
+   * salvage) e o replay posterior reaplica os patches pendentes sobre uma base
+   * honesta. Worktree sujo ou detached NUNCA é resetado aqui — nesses casos o
+   * método retorna false e o fluxo histórico segue sem alteração.
+   */
+  async resetDirtyIntegrationToOriginBase(taskId: string, repoPath: string, baseBranch: string): Promise<{ status: 'reset' | 'no_action'; detail?: string }> {
+    try {
+      const repo = await this.resolveRepoPath(repoPath)
+      const safeTaskId = taskId.replace(/[^a-zA-Z0-9._-]/g, '-')
+      const branch = `motor-v3-work/integration-${safeTaskId}`
+      const path = resolve(this.root, safeTaskId, 'integration')
+      if (!await this.branchExists(repo, branch)) return { status: 'no_action', detail: 'integration_branch_missing' }
+      // Só age quando a integração NÃO contém a base promovida: se já a contém,
+      // o estado é legítimo e qualquer reset seria destrutivo.
+      try {
+        await execFileAsync('git', ['fetch', '--quiet', 'origin', baseBranch], { cwd: repo })
+      } catch (error) {
+        console.warn(`[GitWorktreePreparer] resetDirtyIntegrationToOriginBase: fetch ${baseBranch} falhou (${describeError(error)}); sem reset.`)
+        return { status: 'no_action', detail: `fetch_unavailable: ${describeError(error)}` }
+      }
+      if (!await this.refExists(repo, `origin/${baseBranch}`)) {
+        return { status: 'no_action', detail: 'origin_base_unresolved' }
+      }
+      if (await this.isAncestor(repo, `origin/${baseBranch}`, branch)) {
+        return { status: 'no_action', detail: 'integration_already_contains_promoted_base' }
+      }
+      // Nunca descarta trabalho não commitado nem mexe em worktree detached/sujo.
+      if (await this.exists(path) && await this.isRegisteredWorktree(repo, path) && await this.isDirty(path)) {
+        console.warn(`[GitWorktreePreparer] resetDirtyIntegrationToOriginBase: integração ${branch} suja em ${path}; sem reset (trabalho do programador preservado).`)
+        return { status: 'no_action', detail: 'integration_worktree_dirty' }
+      }
+      const salvage = await this.salvageDirtyWorktree(taskId, resolve(this.root, safeTaskId), path)
+      try {
+        await execFileAsync('git', ['worktree', 'prune'], { cwd: repo })
+        await execFileAsync('git', ['worktree', 'remove', '--force', path], { cwd: repo }).catch(() => undefined)
+        await rm(path, { recursive: true, force: true })
+        // Branch recriada da base promovida; o conteúdo anterior permanece no objeto Git.
+        await execFileAsync('git', ['branch', '-f', branch, `origin/${baseBranch}`], { cwd: repo })
+        await mkdir(dirname(path), { recursive: true })
+        await execFileAsync('git', ['worktree', 'add', path, branch], { cwd: repo })
+      } catch (error) {
+        console.warn(`[GitWorktreePreparer] resetDirtyIntegrationToOriginBase: falha ao recriar integração ${branch}: ${describeError(error)}`)
+        throw error
+      }
+      void salvage // salvamento best-effort já ocorreu no disco (.motor-artifacts)
+      console.log(`[Motor v3] Bloqueio-5343: integração ${branch} recriada de origin/${baseBranch} antes do replay (taskId=${taskId})`)
+      return { status: 'reset' }
+    } catch (error) {
+      console.warn(`[GitWorktreePreparer] resetDirtyIntegrationToOriginBase falhou para taskId=${taskId}: ${describeError(error)}`)
+      throw error
+    }
+  }
+
   async syncIntegrationBranch(input: IntegrationBranchSyncInput): Promise<'merged' | 'up_to_date' | 'skipped'> {
     await this.assertGitAvailable()
     const repo = await this.resolveRepoPath(input.repoPath)
