@@ -212,10 +212,11 @@ export function buildHostnameProbeCommand(): string {
 }
 
 function parseActiveColor(stdout: string): 'blue' | 'green' | null {
-  // Extrai o valor após '=' (formato canônico do state file blue-green: 'active=<cor>'). Fallback tolerante: se vier direto a cor, aceita também.
-  const match = /^active=(\w+)$/i.exec(stdout.trim())?.[1]
+  // Dois contratos reais de leitura: formato canônico com prefixo ('active=<cor>') e saída bare do comando do watchdog — `sed -n 's/^active=//p'` REMOVE o prefixo e devolve só a cor (bug pós-deploy c913c9b8: o fallback existia apenas no comentário e adia o check (b) eternamente).
+  const trimmed = stdout.trim()
+  const match = /^active=(\w+)$/i.exec(trimmed)?.[1] ?? /^(\w+)$/i.exec(trimmed)?.[1]
   const recorded = String(match ?? '').toLowerCase()
-  return recorded === 'blue' || recorded === 'green' ? recorded : null // ausente/vazio/ilegível ⇒ sem referência de cor ('none'), nunca crash
+  return recorded === 'blue' || recorded === 'green' ? recorded : null // ausente/vazio/ilegível/cor-desconhecida ⇒ sem referência de cor ('none'), nunca crash
 }
 
 /** Normaliza o retorno de `pool.query` para o array de linhas — tolerante aos dois contratos reais:
