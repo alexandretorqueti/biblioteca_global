@@ -45,8 +45,10 @@ Pré-requisitos: Node >= 22, Docker Compose.
 ```bash
 npm install --include=dev      # o container roda NODE_ENV=production: SEMPRE --include=dev
 cp .env.example .env           # e ajuste as senhas/segredos
-docker compose up -d --build   # web :5174, API :3003, MySQL :3308
+./deploy.sh                    # deploy blue/green canônico (web/API/Motor em slots)
 ```
+
+⚠️ Desde o incidente de 22/12/2026 um `docker compose up` cru na raiz falha com erro intencional (`API_HOST_PORT:?use deploy.sh (blue/green)` etc.) — não suba a stack diretamente. Protocolo completo: [`docs/PROTOCOLO-DEPLOY-BLUE-GREEN.md`](./docs/PROTOCOLO-DEPLOY-BLUE-GREEN.md) · contexto do incidente: [`docs/INCIDENTE-2026-12-22-DEPLOY-PARALELO.md`](./docs/INCIDENTE-2026-12-22-DEPLOY-PARALELO.md).
 
 Scripts raiz: `npm run dev|build|test|lint|typecheck`.
 
