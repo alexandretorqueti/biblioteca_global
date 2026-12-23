@@ -224,6 +224,7 @@ tarefa de retrabalho, blocker).
 > que os writers de T6/T8 passarão a gravar. Escrita de outcome igualmente CAS
 > (`WHERE id=? AND outcome IS NULL`) → idempotência por construção;
 > `outcome_evidence` limitado a 400 bytes via `utf8Truncate` (regra 2026-12-07).
+> **Aviso de maturação:** indicadores derivados de outcomes só devem ser usados como sinal conclusivo ~**7 dias** após o merge (`MOTOR_REVIEW_OUTCOME_MATURITY_DAYS=7`, default); antes disso a linha existe mas ainda não é evidência confiável para calibração — ver §6.1.
 > Em `regressed`, emite `review_outcome_regressed` (T9, ação `calibration_record`)
 > após o CAS vitorioso, best-effort. Migration 0119 (`idx_outcome_pending`) já
 > existe — nenhuma alteração de schema. Testes: `review-outcome-signals.test.ts`
@@ -314,6 +315,27 @@ terminal — bloqueio continua pertencendo exclusivamente ao caminho `worker_exh
 existente (D1), **exceto** (D1-rev, task-p2-1236) o esgotamento do teto dedicado de
 rodadas de revisão, que encerra em bloqueio único durável `review_attempts_exhausted`
 criado pelo `finishExecution` do repositório — não por ação do catálogo.
+
+### 6.1 Operabilidade das flags pela tela de Configurações (tarefa catalogo-config-flags-revisao-1)
+
+As quatro flags da tabela acima (`MOTOR_REVIEW_ENABLED`,
+`MOTOR_REVIEW_OUTCOMES_ENABLED`, `MOTOR_REVIEW_SECOND_OPINION_ENABLED`,
+`MOTOR_REVIEW_REJECTION_ENABLED`) estão registradas no catálogo canônico
+(`projects/gerenteagentes/api/motor-configuracoes.catalog.ts`) e passaram a ser
+operáveis pela aba CONFIGURAÇÕES da tela do gestor: grupo de itens boolean
+(Switch para valor boolean), via `GET /gerenteagentes/configuracoes` /
+`PUT /gerenteagentes/configuracoes` com perfil `admin`/`gerente`. O PUT aceita
+boolean direto e substitui o UPDATE manual com `CAST('1' AS JSON)`; chaves fora
+do catálogo continuam rejeitadas. Também operáveis pela mesma aba (registrados na
+subtarefa 2 da mesma tarefa): `MOTOR_SUBTASK_REVIEW_ENABLED` (gate global da
+execução revisora, D3) e as três flags H1–H5 ligadas em projeto_640 —
+`governed_failure_analysis_terminal`, `governed_failure_analysis_model_fallback`,
+`governed_failure_analysis_invalid_reply`. Nomes e semânticas dos itens são os do campo
+`descricao` do catálogo (fonte única). Detalhe complementar da operação no painel:
+PAINEL-CALIBRACAO-MODELOS.md §6.1.
+
+- **Leitura sem cache ⇒ efeito imediato:** o resolver (`createGovernanceFlagResolver`) lê a tabela por decisão, sem restart nem redeploy.
+- **Chaves que permanecem só no banco** (não expostas na tela), espelhando o comentário de fechamento de `motor-configuracoes.catalog.ts`: `deploy_additive_hotspots` + `deterministic_hotspot_merge` (par acoplado de deploy — lista estrutural editável via SQL/migration); `deploy_drain_threshold_minutes` (inteiro lido pelo drain policy/claim); `motor.geracao.modelos` (lista CSV de modelos, estrutura de dados não flag); demais pontos da família `governed_failure_*` (~19 chaves restantes: analysis_timeout, baseline_red, worker_exhausted, monitor_recovery_failed, deploy_*, promotion_conflict, queue_*, verification/subtask/analysis_terminal_failure, development_budget_exhausted, provider_config_unresolved, setup_*) mantidos fora para não inflar o bloco sem decisão da integração; `POSTDEPLOY_*` são exclusivamente env vars do processo (nenhuma linha em motor_configuracoes).
 
 ## 7. Decomposição em tarefas pequenas e verificáveis
 

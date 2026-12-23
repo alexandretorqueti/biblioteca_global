@@ -142,6 +142,41 @@ qualquer decisão automática, e correção de superconfiança via briefing do
 analista. Qualquer um desses pontos exige novo contrato — não decorre
 silenciosamente deste endpoint.
 
+### 6.1 Flags da revisão agora operáveis pela aba CONFIGURAÇÕES do gestor
+
+As flags que governam a calibração **deixaram de exigir SQL manual**:
+`MOTOR_REVIEW_ENABLED`, `MOTOR_REVIEW_OUTCOMES_ENABLED`,
+`MOTOR_REVIEW_SECOND_OPINION_ENABLED` e `MOTOR_REVIEW_REJECTION_ENABLED`
+estão no catálogo (`projects/gerenteagentes/api/motor-configuracoes.catalog.ts`)
+e aparecem na tela de Configurações como grupo de itens boolean (Switch), via
+`GET /gerenteagentes/configuracoes` / `PUT /gerenteagentes/configuracoes`
+(perfil `admin`/`gerente`). O PUT aceita valor boolean direto — substitui o
+antigo `UPDATE motor_configuracoes ... SET valor = CAST('1' AS JSON)`; chave
+desconhecida continua rejeitada pelo catálogo. As demais chaves registradas na
+mesma tarefa (`MOTOR_SUBTASK_REVIEW_ENABLED`, gate global da execução revisora,
+e os três pontos H1–H5 ligados em projeto_640: `governed_failure_analysis_terminal`,
+`governed_failure_analysis_model_fallback`, `governed_failure_analysis_invalid_reply`)
+também seguem operáveis por essa mesma aba.
+
+- **Efeito imediato, sem restart:** o resolver do motor lê a tabela sem cache;
+alternar a flag pela UI vale para a próxima decisão do ponto correspondente.
+- **Semântica e custo** de cada flag estão descritos no campo `descricao` do
+  catálogo (fonte única) — incluindo o risco explícito de
+  `MOTOR_REVIEW_REJECTION_ENABLED`: com ela ligada, entregas podem ser
+  bloqueadas/devolvidas por reprovação da revisão.
+- **Aviso de maturação (outcomes):** indicadores derivados de outcomes só são
+  confiáveis ~7 dias após o merge (maturação mínima default do
+  `ReviewOutcomeReconciler`, env `MOTOR_REVIEW_OUTCOME_MATURITY_DAYS=7`). Antes
+  disso o registro é estrutural mas não conclusivo para calibração. Detalhe:
+  §V7 de `REVISAO-ANALISTA-SUBTAREFAS.md`.
+
+Chaves que permanecem **só no banco** (não expostas na tela): as listadas no
+bloco «Chaves presentes em motor_configuracoes que PERMANECEM FORA DO CATÁLOGO»
+do arquivo `motor-configuracoes.catalog.ts` — espelho: pares acoplados de deploy
+(`deploy_additive_hotspots` + `deterministic_hotspot_merge`), estruturas de dados
+(`deploy_drain_threshold_minutes`, `motor.geracao.modelos`) e os pontos H1–H5
+restantes da família `governed_failure_*`; motivos individuais comentados no próprio catálogo.
+
 ## 7. Aceite "números batem com fixture" — mapa de testes
 
 O critério de aceite da tarefa é demonstrado por quatro camadas, todas com
