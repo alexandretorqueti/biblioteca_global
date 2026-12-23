@@ -1274,6 +1274,51 @@ export class PostDeployVerifier {
       // latente porque o claim de retry nunca funcionava — nenhuma execução
       // retryada chegava a este ponto.
       const currentRow = await this.findVerification(batchId)
+
+      // Fim do ciclo estéril (frente 3 da tarefa posdeploy-claim-lease-resiliencia-1,
+      // subtarefa 4): INCONCLUSIVO com raw vazio DUAS vezes seguidas não pode mais
+      // re-pender indefinidamente — cada reemissão custa uma missão inteira do
+      // monitor sem produzir evidência. A segunda ocorrência consecutiva encerra o
+      // ciclo: status terminal 'failed', evento + alerta de bloqueio explícito
+      // `verification_run_empty` no chat da tarefa e NENHUM retry agendado.
+      // Critério conservador: streak SOMENTE entre runs consecutivos do MESMO
+      // batch_id; qualquer outro desfecho (veredito parseável, CONSISTENTE ou raw
+      // preenchido) zera a contagem. currentRow foi lida ANTES de qualquer escrita
+      // deste run — nunca contém o veredito da execução atual.
+      if (
+        verdict.status === 'INCONCLUSIVO' &&
+        verdict.raw.trim() === '' &&
+        (() => {
+          try {
+            const anterior = JSON.parse(currentRow?.verdict_json ?? 'null') as { status?: string; raw?: string } | null
+            return anterior != null && typeof anterior === 'object'
+              && anterior.status === 'INCONCLUSIVO'
+              && typeof anterior.raw === 'string'
+              && anterior.raw.trim() === ''
+          } catch {
+            return false
+          }
+        })()
+      ) {
+        await this.persistVerification(batchId, 'failed', JSON.stringify(verdict), currentRow?.retry_count ?? 0)
+        await this.safeRecord(batchId, 'postdeploy_verification_run_empty_blocked', {
+          blockReason: 'verification_run_empty',
+          retryCount: currentRow?.retry_count ?? 0,
+          error: result.error ?? null,
+          attempts: result.attempts,
+          model: result.model ?? null,
+        })
+        try {
+          await this.notifier.notify({
+            taskId: tasks[0]!.task_id,
+            blockReason: 'verification_run_empty',
+            summary: `Verificação pós-deploy estéril duas vezes seguidas (INCONCLUSIVO com resposta vazia) — ciclo encerrado sem novo retry. Batch ${batchId}. Detalhes no evento postdeploy_verification_run_empty_blocked.`,
+          })
+        } catch (notifyError) {
+          console.warn('[PostDeployVerifier] falha ao alertar verification_run_empty (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+        }
+        return
+      }
       await this.persistVerification(
         batchId,
         this.mapStatus(verdict.status),
