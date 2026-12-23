@@ -370,17 +370,20 @@ describe('MonitorSolutionCatalog.recordApplication', () => {
     const catalog = new MonitorSolutionCatalog(pool)
 
     const ok = await catalog.recordApplication({
-      solution_id: 101, task_id: '1180', subtask_id: '1725',
+      solution_id: 101, task_id: '1180', subtask_id: '1725', applied_block_event_id: '9001',
       used_existing: true, agente: 'monitor', modelo: 'modelo-x', note: 'resolvido com solucao do catalogo',
     })
     expect(ok).toBe(true)
     const insert = calls[0]!
     expect(insert.sql).toContain('INSERT INTO motor_solution_applications')
-    expect(insert.params).toEqual([101, '1180', 1725, 1, 'monitor', 'modelo-x', 'resolvido com solucao do catalogo'])
+    // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): applied_block_event_id é a 5a coluna da trilha de dedupe.
+    expect(insert.params).toEqual([101, '1180', 1725, 1, 9001, 'monitor', 'modelo-x', 'resolvido com solucao do catalogo'])
 
     const ok2 = await catalog.recordApplication({ solution_id: '202', used_existing: 0 })
     expect(ok2).toBe(true)
     expect(calls[1]!.params[3]).toBe(0)
+    // Sem block_event_id informado a coluna fica NULL (linhas antigas seguem válidas).
+    expect(calls[1]!.params[4]).toBeNull()
   })
 
   it('solution_id invalido nao chega ao banco', async () => {
@@ -392,6 +395,71 @@ describe('MonitorSolutionCatalog.recordApplication', () => {
       expect(ok).toBe(false)
       expect(calls).toHaveLength(0)
       expect(warnSpy.mock.calls.some(c => String(c[0]).includes('MonitorSolutionCatalog'))).toBe(true)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+})
+
+describe('MonitorSolutionCatalog.recordReapplicationCount', () => {
+  it('incrementa resolved_count e last_resolved_at da linha reaplicada quando o bloqueio ainda nao foi contabilizado', async () => {
+    // buildPool devolve cada resultado cru como [res]: rows=[{total}] e result={affectedRows}.
+    const { pool, calls } = buildPool([{ total: 0 }, { affectedRows: 1 }])
+    const catalog = new MonitorSolutionCatalog(pool)
+
+    const ok = await catalog.recordReapplicationCount({ solution_id: '7', block_event_id: '9001' })
+
+    expect(ok).toBe(true)
+    expect(calls).toHaveLength(2)
+    expect(calls[0]!.sql).toContain('SELECT COUNT(*) AS total FROM motor_solution_applications')
+    expect(calls[0]!.params).toEqual([7, 9001])
+    expect(calls[1]!.sql).toContain('UPDATE motor_error_solutions')
+    expect(calls[1]!.sql).toContain('resolved_count = resolved_count + 1')
+    expect(calls[1]!.sql).toContain('last_resolved_at = NOW()')
+    expect(calls[1]!.params).toEqual([7])
+  })
+
+  it('nao incrementa quando ja existe aplicacao anterior com o mesmo par (solution_id, applied_block_event_id)', async () => {
+    // Segunda entrega do MESMO bloqueio: a checagem de dedupe barra o UPDATE. O SELECT devolve uma linha com total=1; como buildPool embrulha cada resultado em [res], passamos a linha inteira ({total}) — não um array dentro de array.
+    const { pool, calls } = buildPool({ total: 1 })
+    const catalog = new MonitorSolutionCatalog(pool)
+
+    await expect(catalog.recordReapplicationCount({ solution_id: 7, block_event_id: 9001 })).resolves.toBe(false)
+
+    expect(calls).toHaveLength(1) // apenas o SELECT de dedupe; nenhum UPDATE disparado
+    expect(calls.some(call => call.sql.includes('UPDATE motor_error_solutions'))).toBe(false)
+  })
+
+  it('sem id de bloqueio ou solution_id invalido nao toca no banco', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { pool, calls } = buildPool([])
+      const catalog = new MonitorSolutionCatalog(pool)
+
+      // Sem chave de dedupe confiável o incremento é pulado silenciosamente (redelivery sem id não conta).
+      await expect(catalog.recordReapplicationCount({ solution_id: 7 })).resolves.toBe(false)
+      expect(calls).toHaveLength(0)
+
+      // Entradas inválidas são logadas e também não tocam no banco.
+      await expect(catalog.recordReapplicationCount({ solution_id: 'abc', block_event_id: 9001 })).resolves.toBe(false)
+      await expect(catalog.recordReapplicationCount({ solution_id: null, block_event_id: 9001 })).resolves.toBe(false)
+
+      expect(calls).toHaveLength(0)
+      expect(warnSpy.mock.calls.some(call => String(call[0]).includes('recordReapplicationCount ignorado'))).toBe(true)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('falha de query simulada retorna false e loga warning (best-effort)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const { pool } = buildThrowingPool()
+      const catalog = new MonitorSolutionCatalog(pool)
+
+      await expect(catalog.recordReapplicationCount({ solution_id: 7, block_event_id: 9001 })).resolves.toBe(false)
+
+      expect(warnSpy.mock.calls.some(call => String(call[0]).includes('falha ao incrementar reuso'))).toBe(true)
     } finally {
       warnSpy.mockRestore()
     }

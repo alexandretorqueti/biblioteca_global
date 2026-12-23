@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'mysql2/promise'
+import { MonitorSolutionCatalog } from '../src/monitor/MonitorSolutionCatalog.js'
 import { MonitorResolutionConsumer, TASK_BLOCKED_EVENT_TYPE, TaskChatHumanNotifier } from '../src/monitor/index.js'
 import type { MonitorPromptMarkers } from '../src/monitor/index.js'
 import { createQueueMessage, type QueueMessage } from '../src/queue/index.js'
@@ -29,6 +30,14 @@ const VEREDITO_RESOLVIDO = [
   'O deploy falhou por erro na migration. Corrigi o motor e refiz o deploy.',
 ].join('\n')
 
+const VEREDITO_REUSO_BASE = [
+  'STATUS: RESOLVIDO',
+  'ORIGEM: MOTOR',
+  'CAUSA: Migration 0005 com sintaxe invalida.',
+  'CORREÇÃO: Reescrevi a migration sem a clausula invalida.',
+  'ERRO_RESUMIDO: deploy falhou na migration 0005 (sintaxe)',
+].join('\n')
+
 interface FakeOptions {
   blocker?: typeof BLOCKER_ROW | null
   context?: typeof CONTEXT_ROW | null
@@ -38,6 +47,8 @@ interface FakeOptions {
   workerError?: Error
   unblockAffectedRows?: number
 }
+
+let fakeInsertSeq = 0
 
 function fakeEnvironment(options: FakeOptions = {}) {
   const queries: { sql: string; params: unknown[]; via: 'pool' | 'connection' }[] = []
@@ -60,6 +71,18 @@ function fakeEnvironment(options: FakeOptions = {}) {
     }
     if (normalized.includes('UPDATE bloqueios SET resolved_at')) {
       return [{ affectedRows: options.unblockAffectedRows ?? 1 }, []]
+    }
+    if (/^INSERT INTO/.test(normalized)) {
+      // Tupla no formato real do driver mysql2 para INSERT ([ResultSetHeader, []]):
+      // os métodos do catálogo leem `insertId` de `const [result]`; sem ele o
+      // registerResolution devolve solution_id=0 e a aplicação é abortada em silêncio.
+      fakeInsertSeq += 1
+      return [{ affectedRows: 1, insertId: fakeInsertSeq }, []]
+    }
+    // SELECTs sem branch específica (catálogo de soluções): linha vazia no formato
+    // real do driver ([rows, fields]) — evita "rows is not iterable" nos fluxos novos.
+    if (/^SELECT/i.test(normalized)) {
+      return [[], []]
     }
     return [{ affectedRows: 1 }, []]
   }
@@ -107,7 +130,9 @@ function fakeEnvironment(options: FakeOptions = {}) {
   const eventsSink = { record: vi.fn(async (taskId: string, evento: string, _ator?: string, payload?: unknown) => { events.push({ taskId, evento, payload }) }) }
 
   const notifier = { notify: vi.fn(async () => {}) }
-  const consumer = new MonitorResolutionConsumer(pool, worktrees, worker, prompts, eventsSink, undefined, undefined, notifier)
+  // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): catálogo real sobre a mesma pool fake — as queries de aplicação/incremento ficam auditáveis via env.queries.
+  const solutions = new MonitorSolutionCatalog(pool)
+  const consumer = new MonitorResolutionConsumer(pool, worktrees, worker, prompts, eventsSink, undefined, undefined, notifier, solutions)
   const chats = () => queries
     .filter(q => q.sql.includes('INSERT INTO tarefa_chats'))
     .map(q => ({ databaseTaskId: q.params[0], texto: String(q.params[1]) }))
@@ -124,6 +149,9 @@ function blockedMessage(overrides: Partial<QueueMessage> & { payload?: Record<st
     ...overrides,
   })
 }
+
+/** Normaliza whitespace do SQL para casar com as queries gravadas pelo fakeEnvironment. */
+const normalizedIncludes = (sql: string, needle: string) => String(sql).replace(/\s+/g, ' ').trim().includes(needle)
 
 describe('MonitorResolutionConsumer', () => {
   it('ignora mensagens que não são TASK_BLOCKED', async () => {
@@ -182,9 +210,11 @@ describe('MonitorResolutionConsumer', () => {
       branchName: 'motor-v3-work/integration-task-p1-886', baseCommitSha: 'abc123',
       agentId: 'bibliotecaglobal', executionId: 'exec-block-1',
     })
-    // Auditoria: started + finished + unblocked (veredito RESOLVIDO)
+    // Auditoria: started + finished + unblocked + registro no catálogo de soluções
+    // (task-p2-1180): o fluxo RESOLVIDO também persiste a resolução no catálogo.
     expect(env.events.map(e => e.evento)).toEqual([
       'monitor_resolution_started', 'monitor_resolution_finished', 'monitor_resolution_unblocked',
+      'monitor_solution_recorded',
     ])
     expect(env.events[1].payload).toMatchObject({ blockId: 45, success: true })
   })
@@ -452,5 +482,122 @@ describe('MonitorResolutionConsumer — chat da tarefa e desbloqueio (etapa 4)',
 
     expect(env.queries.some(q => q.sql.includes('UPDATE bloqueios SET resolved_at'))).toBe(true)
     expect(env.outbox('TASK_UNBLOCKED')).toHaveLength(1)
+  })
+})
+
+describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)', () => {
+  it('recordApplication persiste applied_block_event_id em toda aplicacao', async () => {
+    const env = fakeEnvironment()
+
+    await env.consumer.handle(blockedMessage())
+
+    const insert = env.queries.find(q => q.sql.includes('INSERT INTO motor_solution_applications'))
+    expect(insert).toBeDefined()
+    // Coluna aplicada_block_event_id é a 5a posição do INSERT; o bloqueio da missão tem id=45.
+    expect(insert!.params[3]).toBe(0) // used_existing normalizado (veredito sem SOLUCAO_UTILIZADA_ID)
+    expect(insert!.params[4]).toBe(45) // trilha de dedupe por bloqueio (migration 0015)
+  })
+
+  it('reuso via SOLUCAO_UTILIZADA_ID incrementa a linha REAPLICADA, nao uma nova', async () => {
+    const env = fakeEnvironment()
+    // Veredito fixo de reuso (independe do default do ambiente); solutionExists confirma a linha reaplicada.
+    env.executeTask.mockResolvedValue({ success: true, attempts: 1, model: 'gpt-5.6-sol', response: `${VEREDITO_REUSO_BASE}\nSOLUCAO_UTILIZADA_ID: 7` })
+    // solutionExists confirma a linha reaplicada; demais queries seguem o fluxo padrão do ambiente.
+    const originalQuery = env.pool.query.getMockImplementation()!
+    ;(env.pool.query as ReturnType<typeof vi.fn>).mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (normalizedIncludes(String(sql), 'FROM motor_error_solutions') && normalizedIncludes(String(sql), 'WHERE id = ? LIMIT 1')) {
+        // Registra a consulta interceptada para as asserções de ordem/parâmetros continuarem válidas.
+        env.queries.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params: params ?? [], via: 'pool' })
+        return [[{ id: 7 }], []]
+      }
+      return originalQuery(String(sql), params ?? [])
+    })
+
+    await env.consumer.handle(blockedMessage())
+
+    // solutionExists confirma a linha reaplicada antes do vínculo.
+    const exists = env.queries.find(q => q.sql.includes('SELECT id FROM motor_error_solutions WHERE id = ? LIMIT 1'))
+    expect(exists).toBeDefined()
+    expect(exists!.params).toEqual([7])
+
+    // A aplicacao vai para a linha indicada no veredito com used_existing=1 e trilha do bloqueio.
+    const insert = env.queries.find(q => q.sql.includes('INSERT INTO motor_solution_applications'))
+    expect(insert!.params[0]).toBe(7)
+    expect(insert!.params[3]).toBe(1)
+    expect(insert!.params[4]).toBe(45)
+
+    // Dedupe primeiro (nenhuma aplicação anterior deste par), depois o incremento na MESMA linha reaplicada.
+    const dedupe = env.queries.findIndex(q => q.sql.includes('FROM motor_solution_applications') && q.sql.includes('applied_block_event_id'))
+    const incrementIdx = env.queries.findIndex(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('resolved_count = resolved_count + 1'))
+    expect(dedupe).toBeGreaterThanOrEqual(0)
+    expect(incrementIdx).toBeGreaterThan(dedupe)
+    const increment = env.queries[incrementIdx]!
+    expect(increment.params).toEqual([7]) // apenas a linha REAPLICADA — nunca uma nova/outra assinatura
+
+    // Sem dupla contagem: a resolução da descoberta continua cobrindo só ela mesma; nenhum segundo UPDATE de contador.
+    const counters = env.queries.filter(q => q.sql.includes('resolved_count = resolved_count + 1'))
+    expect(counters).toHaveLength(1)
+  })
+
+  it('segunda entrega do MESMO block_event_id nao conta duas vezes', async () => {
+    let priorTotal = 0
+    const env = fakeEnvironment()
+    // Veredito fixo de reuso (independe do default do ambiente).
+    env.executeTask.mockResolvedValue({ success: true, attempts: 1, model: 'gpt-5.6-sol', response: `${VEREDITO_REUSO_BASE}\nSOLUCAO_UTILIZADA_ID: 7` })
+    // solutionExists confirma a linha; a checagem de dedupe é controlada por priorTotal; demais queries seguem o fluxo padrão.
+    const originalQuery2 = env.pool.query.getMockImplementation()!
+    ;(env.pool.query as ReturnType<typeof vi.fn>).mockImplementation(async (sql: string, params?: unknown[]) => {
+      if (normalizedIncludes(String(sql), 'FROM motor_error_solutions') && normalizedIncludes(String(sql), 'WHERE id = ? LIMIT 1')) return [[{ id: 7 }], []]
+      if (normalizedIncludes(String(sql), 'FROM motor_solution_applications') && normalizedIncludes(String(sql), 'applied_block_event_id')) {
+        env.queries.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params: params ?? [], via: 'pool' })
+        return [[{ total: priorTotal }], []]
+      }
+      return originalQuery2(String(sql), params ?? [])
+    })
+
+    await env.consumer.handle(blockedMessage())
+
+    const firstIncrement = env.queries.find(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('resolved_count = resolved_count + 1'))
+    expect(firstIncrement).toBeDefined() // primeira entrega do bloqueio: incrementa a linha reaplicada
+
+    // Segunda entrega do MESMO bloqueio (mesmo id=45): a aplicação anterior com o par já existe → nenhum UPDATE.
+    priorTotal = 1
+    await env.consumer.handle(blockedMessage())
+
+    const increments = env.queries.filter(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('resolved_count = resolved_count + 1'))
+    expect(increments).toHaveLength(1) // o mesmo block_event_id nunca conta duas vezes
+  })
+
+  it('sem SOLUCAO_UTILIZADA_ID nao ha incremento de reuso (so a assinatura da subtarefa 1)', async () => {
+    const env = fakeEnvironment()
+
+    await env.consumer.handle(blockedMessage())
+
+    expect(env.queries.some(q => q.sql.includes('SELECT COUNT(*) AS total FROM motor_solution_applications'))).toBe(false)
+    expect(env.queries.some(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('resolved_count = resolved_count + 1'))).toBe(false)
+  })
+
+  it('falha no catalogo de reuso jamais impede o desbloqueio ja efetuado', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const env = fakeEnvironment({ workerResult: { success: true, response: `${VEREDITO_REUSO_BASE}\nSOLUCAO_UTILIZADA_ID: 7` } })
+      // Só o incremento de reuso falha; todo o resto do fluxo (bloqueio, outbox, chat) segue normal.
+      ;(env.pool.query as ReturnType<typeof vi.fn>).mockImplementation(async (sql: string) => {
+        if (String(sql).includes('UPDATE motor_error_solutions')) throw new Error('catalogo fora do ar')
+        const normalized = String(sql).replace(/\s+/g, ' ').trim()
+        if (normalized.includes('FROM bloqueios b')) return [[BLOCKER_ROW], []]
+        if (normalized.includes('projetos_captados')) return [[CONTEXT_ROW], []]
+        if (normalized.includes('project_model_selection')) return [[{ model: 'gpt-5.6-sol' }], []]
+        if (normalized.includes('FROM subtarefas')) return [[{ workspace_branch: 'b1' }], []]
+        return [{ affectedRows: 1 }, []]
+      })
+
+      await expect(env.consumer.handle(blockedMessage())).resolves.not.toThrow()
+
+      expect(env.queries.some(q => q.sql.includes('UPDATE bloqueios SET resolved_at'))).toBe(true)
+      expect(env.outbox('TASK_UNBLOCKED')).toHaveLength(1)
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })

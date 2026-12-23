@@ -144,9 +144,11 @@ function buildEnvironment(options: EnvOptions = {}) {
       return [{ affectedRows: 1, insertId: nextId }, []]
     }
     if (normalized.includes('INSERT INTO motor_solution_applications')) {
+      // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): applied_block_event_id é a 5a coluna do INSERT.
       applications.push({
         solution_id: Number(params[0]), task_id: params[1], subtask_id: params[2],
-        used_existing: Number(params[3]), agent_name: params[4], model: params[5], note: params[6],
+        used_existing: Number(params[3]), applied_block_event_id: params[4] == null ? null : Number(params[4]),
+        agent_name: params[5], model: params[6], note: params[7],
       })
       return [{ affectedRows: 1, insertId: applications.length }, []]
     }
@@ -368,6 +370,8 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
 
     expect(env.applications).toHaveLength(1)
     expect(env.applications[0]).toMatchObject({ solution_id: 7, used_existing: 1, subtask_id: 900 })
+    // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): a aplicação carrega a trilha do bloqueio que motivou o reuso.
+    expect(env.applications[0].applied_block_event_id).toBe(BLOCKER_ROW.id)
     const recorded = env.events.find(event => event.evento === 'monitor_solution_recorded')
     expect(recorded!.payload).toMatchObject({ solutionId: 7, usedExisting: true })
     expect(Object.keys(recorded!.payload as Record<string, unknown>).sort()).toEqual(['signature', 'solutionId', 'usedExisting'])
@@ -379,6 +383,8 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
     const boom = {
       lookupSimilar: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
       registerResolution: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
+      // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): o contrato novo de reuso também falha — o fluxo segue íntegro.
+      recordReapplicationCount: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
       recordApplication: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
     }
     const env = buildEnvironment({ solutionsOverride: boom })
