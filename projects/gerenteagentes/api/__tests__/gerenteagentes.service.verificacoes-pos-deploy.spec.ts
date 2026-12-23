@@ -391,4 +391,81 @@ describe('GerenteAgentesService — verificações pós-deploy (motor-v3/verific
       expect(sql.startsWith('SELECT')).toBe(true);
     }
   });
+
+  it('observabilidade do claim (subtarefa 5): expõe sessão, intenção e lease viva sem expor verdict_json na listagem', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      total: 1,
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'running',
+          monitor_session_key: null,
+          session_key_expected: 'analysis-monitor-prevista-431',
+          claim_execution_id: 'postdeploy-batch-20261215-a-431',
+          intent_lease_expires_at: '2026-12-15T12:02:00Z',
+          lease_expires_at: '2026-12-15T12:07:00Z',
+          lease_active: 1,
+        },
+      ],
+      tarefasLote: [],
+    });
+    const resultado = await service.listarVerificacoesPosDeploy({});
+
+    const select = selectDaListagem(chamadas);
+    const sql = select.sql.replace(/\s+/g, ' ');
+    expect(sql).toContain('pv.`monitor_session_key`');
+    expect(sql).toContain('pv.`session_key_expected`');
+    expect(sql).toContain('pv.`claim_execution_id`');
+    expect(sql).toContain('pv.`intent_lease_expires_at`');
+    expect(sql).toContain('AS lease_expires_at');
+    expect(sql).toContain('AS lease_active');
+    expect(sql).toContain('LEFT JOIN motor_active_executions mae');
+    expect(sql).toContain("mae.`phase` = 'postdeploy_monitor'");
+    expect(sql).not.toContain('verdict_json');
+    expect(sql).not.toMatch(/SELECT \*/i);
+
+    // Contrato aditivo: os campos novos chegam na linha (linhas históricas
+    // simplesmente vêm null/0) e o shape antigo continua presente.
+    expect(resultado.items[0]).toMatchObject({
+      id: 431,
+      batch_id: 'batch-20261215-a',
+      monitor_session_key: null,
+      claim_execution_id: 'postdeploy-batch-20261215-a-431',
+      lease_expires_at: '2026-12-15T12:07:00Z',
+      lease_active: 1,
+    });
+  });
+
+  it('detalhe expõe os campos de intenção/lease (aditivos) para o painel Retomada', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'running',
+          retry_count: 1,
+          monitor_session_key: '',
+          session_key_expected: 'analysis-monitor-prevista-431',
+          claim_execution_id: 'postdeploy-batch-20261215-a-431',
+          intent_lease_expires_at: '2026-12-15T12:02:00Z',
+          lease_expires_at: '2026-12-15T12:07:00Z',
+          lease_active: 0,
+          verdict_json: JSON.stringify({ status: 'INCONCLUSIVO', findings: [], raw: '', parseable: true }),
+        },
+      ],
+    });
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    const select = chamadas.find((c) => /verdict_json/i.test(c.sql) && /WHERE pv\.id =/i.test(c.sql));
+    expect(select).toBeDefined();
+    expect(select!.sql).toContain('LEFT JOIN motor_active_executions mae');
+
+    expect(detalhe).toMatchObject({
+      id: 431,
+      status: 'running',
+      retry_count: 1,
+      claim_execution_id: 'postdeploy-batch-20261215-a-431',
+      lease_expires_at: '2026-12-15T12:07:00Z',
+      lease_active: 0,
+    });
+  });
 });
