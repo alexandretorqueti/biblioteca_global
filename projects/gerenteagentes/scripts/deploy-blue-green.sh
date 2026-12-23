@@ -6,12 +6,31 @@
 # compartilhado e nunca é recriado por este fluxo.
 set -euo pipefail
 
+# >>> preflight-flags (M2) >>>
+# M2 (incidente 2026-12-22): flags nomeadas do preflight de slots são removidas
+# ANTES da atribuição dos posicionais. A assinatura canônica do motor
+# ($1=repo_root $2=expected_commit $3=batch_id $4=base_branch) permanece
+# intacta — --reclaim é opt-in manual e o motor nunca o envia.
+RECLAIM_SLOTS=0
+__positional=()
+for __arg in "$@"; do
+  case "$__arg" in
+    --reclaim) RECLAIM_SLOTS=1 ;;
+    *) __positional+=("$__arg") ;;
+  esac
+done
+if [ "${#__positional[@]}" -gt 0 ]; then
+  set -- "${__positional[@]}"
+else
+  set --
+fi
 REPO_ROOT="${1:?informe a raiz do repositório}"
 EXPECTED_DEPLOY_COMMIT="${2:-${EXPECTED_DEPLOY_COMMIT:-}}"
 DEPLOY_BATCH_ID="${3:-}"
 # Compatibilidade de bootstrap: o motor anterior ainda não envia o quarto
 # argumento durante o primeiro deploy desta correção.
 BASE_BRANCH="${4:-base-desenvolvimento}"
+# <<< preflight-flags (M2) <<<
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}"
 NGINX_CONTAINER="${NGINX_CONTAINER:-meu-servidor-nginx}"
 NGINX_CONFIG="${NGINX_CONFIG:-/home/alexandre/containers/nginx/conf/default.conf}"
@@ -602,6 +621,71 @@ if [ -n "$DEPLOY_BATCH_ID" ]; then
     exit 1
   }
   trap notify_deploy_on_exit EXIT
+fi
+
+# ---------------------------------------------------------------------------
+# M2 (incidente 2026-12-22, deploy_requests 666/1336 e 667/1335): preflight de
+# slots. Uma stack fora do par biblioteca-blue/biblioteca-green sentada nas
+# vagas do slot-alvo (ex.: compose da raiz sem o protocolo blue/green) fazia o
+# 'compose up' morrer ~20min depois com 'Bind for 0.0.0.0:3003 already
+# allocated'. A checagem roda logo após a resolução active/target e ANTES do
+# build: falha em segundos com diagnóstico nomeado (container, projeto, porta,
+# criado_em) no log do lote. --reclaim é opt-in manual: para/remove cada
+# intrusa registrando a ação no log; sem a flag o comportamento é só-falha. A
+# abortagem usa o caminho existente (exit 1 com o trap notify_deploy_on_exit
+# ativo — notificação de falha do lote ao Motor).
+# ---------------------------------------------------------------------------
+preflight_target_slots() {
+  local reasons="" port ids id meta cname started proj
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "[deploy-blue-green][preflight] FALHA: docker ausente do PATH — impossível inspecionar as portas-alvo do slot $target" >&2
+    return 1
+  fi
+  for port in "$NEW_API_PORT" "$NEW_MOTOR_PORT" "$NEW_WEB_PORT"; do
+    if ! ids="$(docker ps -q --filter "publish=$port" 2>/dev/null)"; then
+      echo "[deploy-blue-green][preflight] FALHA: docker ps indisponível (daemon fora do ar?) ao inspecionar a porta-alvo $port" >&2
+      return 1
+    fi
+    [ -n "$ids" ] || continue
+    for id in $ids; do
+      meta="$(docker inspect -f '{{.Name}}|{{.State.StartedAt}}|{{index .Config.Labels "com.docker.compose.project"}}' "$id" 2>/dev/null)" || continue
+      cname="${meta%%|*}"; cname="${cname#/}"
+      started="${meta#*|}"; started="${started%%|*}"
+      proj="${meta##*|}"
+      case "$proj" in
+        biblioteca-blue|biblioteca-green)
+          # Residual do próprio slot-alvo (o down --remove-orphans a seguir já
+          # cuida dele) ou o outro slot do par — portas distintas por design,
+          # nunca intruso. Qualquer projeto FORA do par cai no ramo seguinte.
+          if [ "$proj" = "$NEW_PROJECT" ]; then
+            echo "[deploy-blue-green][preflight] residual de $NEW_PROJECT na porta $port (container $cname); down --remove-orphans cuidará"
+          fi
+          continue ;;
+      esac
+      if [ "${RECLAIM_SLOTS:-0}" -eq 1 ]; then
+        echo "[deploy-blue-green][preflight] reclaim: parando $cname (projeto ${proj:-<nenhum>}, porta $port, criado_em $started)"
+        if docker stop "$id" >/dev/null 2>&1; then
+          docker rm "$id" >/dev/null 2>&1 \
+            || echo "[deploy-blue-green][preflight] reclaim: $cname parado mas não removido (porta liberada)" >&2
+          continue
+        fi
+        reasons="${reasons:+$reasons; }reclaim falhou ao parar $cname (porta $port)"
+      else
+        reasons="${reasons:+$reasons; }porta $port ocupada por $cname"
+      fi
+      echo "[deploy-blue-green][preflight] intruso: container $cname (id $id) projeto=${proj:-<nenhum>} porta $port criado_em $started" >&2
+    done
+  done
+  if [ -n "$reasons" ]; then
+    echo "[deploy-blue-green][preflight] FALHA: portas-alvo do slot $target ($NEW_API_PORT/$NEW_MOTOR_PORT/$NEW_WEB_PORT) ocupadas por projeto fora do par blue/green: $reasons. Libere as vagas ou rode com --reclaim (opt-in manual)." >&2
+    return 1
+  fi
+  echo "[deploy-blue-green][preflight] portas-alvo do slot $target livres para $NEW_PROJECT"
+  return 0
+}
+
+if ! preflight_target_slots; then
+  exit 1
 fi
 
 if [ -n "$EXPECTED_DEPLOY_COMMIT" ]; then
