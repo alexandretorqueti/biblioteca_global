@@ -7,6 +7,7 @@ import type { GitWorktreePreparer } from '../execution/GitWorktreePreparer.js'
 import { resolveTaskLineageBase } from '../features/lineage-base.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import { loadActiveBlocker, type ActiveBlockerRow } from './ActiveBlockerLookup.js'
+import { parseNullableNumericId } from './MonitorSolutionCatalog.js'
 import { TaskChatHumanNotifier, type MonitorHumanNotifier } from './HumanNotifier.js'
 import { MonitorPromptResolver } from './MonitorPromptResolver.js'
 import { providerHasCapacity } from '../execution/ProviderCapacity.js'
@@ -508,12 +509,20 @@ export class MonitorResolutionConsumer {
       // SOLUCAO_UTILIZADA_ID apontando para linha existente: a solução usada foi
       // a já catalogada — o vínculo vai para ela e used_existing=1.
       if (verdict.usedSolutionId != null && await this.solutionExists(verdict.usedSolutionId)) {
+        // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: reuso de linha já catalogada.
+        // O vínculo vai para a linha REAPLICADA com trilha do bloqueio que o motivou — o incremento de
+        // resolved_count dela é idempotente por block_event_id (recordReapplicationCount abaixo) e NUNCA
+        // passa pelo registerResolution, então não há dupla contagem do mesmo bloqueio: a assinatura nova
+        // registrada pela resolução continua cobrindo apenas a descoberta da classe.
         solutionId = verdict.usedSolutionId
         usedExisting = true
       }
       if (solutionId == null || !Number.isInteger(solutionId) || solutionId <= 0) return
+      const appliedBlockEventId = parseNullableNumericId(blocker.id) ?? undefined
       const applied = await this.solutions.recordApplication({
         solution_id: solutionId,
+        // Trilha de dedupe do incremento de reuso por bloqueio (migration 0015). Persistida em toda aplicação; sem ela um redelivery não tem chave confiável para deduplicar.
+        applied_block_event_id: appliedBlockEventId,
         task_id: taskId,
         subtask_id: blocker.subtarefa_id,
         used_existing: usedExisting,
@@ -522,6 +531,14 @@ export class MonitorResolutionConsumer {
         note: `bloqueio=${blocker.block_reason} blockId=${blocker.id}${verdict.usedSolutionId != null ? ` solucao_utilizada_id=${verdict.usedSolutionId}` : ''}`,
       })
       if (!applied) return
+      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: no caminho de REUSO a linha reaplicada é quem ganha o incremento — não uma nova linha nem a assinatura da resolução atual. Idempotência garantida dentro do catálogo pela checagem (solution_id, applied_block_event_id); best-effort como todo o registro.
+      if (usedExisting && typeof this.solutions.recordReapplicationCount === 'function') {
+        try {
+          await this.solutions.recordReapplicationCount({ solution_id: solutionId, block_event_id: blocker.id })
+        } catch {
+          // Nunca transforma um reuso já registrado em falha visível ao desbloqueio.
+        }
+      }
       const signature = registered?.signature ?? normalizeErrorSignature(erro)
       await this.safeRecord(taskId, 'monitor_solution_recorded', { solutionId, usedExisting, signature })
       // Subtarefa 7 (task-p2-1180): linha curta de resolução no chat da tarefa

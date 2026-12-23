@@ -296,6 +296,8 @@ export const motorSolutionApplications = mysqlTable('motor_solution_applications
   taskId: varchar('task_id', { length: 80 }),
   subtaskId: bigint('subtask_id', { mode: 'number', unsigned: true }),
   usedExisting: tinyint('used_existing').notNull().default(0),
+  /** Id do bloqueio que motivou esta aplicação — dedupe do incremento de reuso (subtarefa 2). */
+  appliedBlockEventId: bigint('applied_block_event_id', { mode: 'number', unsigned: true }),
   agentName: varchar('agent_name', { length: 100 }),
   model: varchar('model', { length: 120 }),
   appliedAt: timestamp('applied_at').notNull().default(sql`CURRENT_TIMESTAMP`),
@@ -304,4 +306,5 @@ export const motorSolutionApplications = mysqlTable('motor_solution_applications
   index('motor_solution_applications_solution_idx').on(table.solutionId),
   index('motor_solution_applications_task_idx').on(table.taskId),
   index('motor_solution_applications_applied_idx').on(table.appliedAt),
+  index('motor_solution_applications_dedupe_idx').on(table.solutionId, table.appliedBlockEventId),
 ])

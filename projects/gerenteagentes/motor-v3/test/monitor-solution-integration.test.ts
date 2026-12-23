@@ -2,7 +2,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'mysql2/promise'
 import { MonitorResolutionConsumer, TASK_BLOCKED_EVENT_TYPE } from '../src/monitor/index.js'
-import { normalizeErrorSignature } from '../src/monitor/MonitorSolutionCatalog.js'
+// Subtarefa 1 da tarefa monitor-solucoes-contagem-reuso-1 (2026-12-23): a assinatura
+// determinística por classe vive no FailureSignature compartilhado; os cenários de
+// dedupe dos testes mockados reproduzem esse mesmo material estável.
+import { computeStableErrorSignature } from '../src/shared/failureSignature.js'
 import { parseMonitorVerdict } from '../src/monitor/MonitorVerdictParser.js'
 import { createQueueMessage, type QueueMessage } from '../src/queue/index.js'
 
@@ -49,6 +52,7 @@ interface CatalogRow {
   source_subtask_id: number | null
   block_reason: string | null
   resolved_count: number
+  block_event_id?: number | null
   first_seen_at: Date
   last_resolved_at: Date
 }
@@ -59,6 +63,7 @@ function catalogRow(overrides: Partial<CatalogRow> = {}): CatalogRow {
     solution_summary: 'solucao conhecida', cause_detail: null, correction_detail: null,
     category: 'deploy_failed', resolved_by_agent: 'bibliotecaglobal', resolved_by_model: 'gpt-5.6-sol',
     source_task_id: 'task-antiga', source_subtask_id: null, block_reason: 'deploy_failed',
+    block_event_id: null,
     resolved_count: 3, first_seen_at: new Date(), last_resolved_at: new Date(),
     ...overrides,
   }
@@ -96,6 +101,12 @@ function buildEnvironment(options: EnvOptions = {}) {
     }
     if (normalized.includes('INSERT INTO motor_outbox')) return [{ affectedRows: 1, insertId: 1 }, []]
     if (normalized.includes('motor_active_executions')) return [{ affectedRows: 1 }, []]
+    if (normalized.includes('block_event_id = ?') && normalized.includes('motor_error_solutions')) {
+      // Idempotência por block_event_id (subtarefa 1): linha já registrada para o MESMO bloqueio.
+      const targetBlockId = Number(params[0])
+      const found = solutions.filter(row => row.block_event_id != null && Number(row.block_event_id) === targetBlockId)
+      return [found.map(row => ({ id: row.id, resolved_count: row.resolved_count })), []]
+    }
     if (normalized.includes('motor_error_solutions') && normalized.startsWith('SELECT id, resolved_count')) {
       const found = solutions.filter(row => row.error_signature === params[0])
       return [found.map(row => ({ id: row.id, resolved_count: row.resolved_count })), []]
@@ -127,14 +138,17 @@ function buildEnvironment(options: EnvOptions = {}) {
         source_task_id: (params[8] as string | null) ?? null,
         source_subtask_id: params[9] == null ? null : Number(params[9]),
         block_reason: (params[11] as string | null) ?? null,
+        block_event_id: params[12] == null ? null : Number(params[12]),
         resolved_count: 1,
       }))
       return [{ affectedRows: 1, insertId: nextId }, []]
     }
     if (normalized.includes('INSERT INTO motor_solution_applications')) {
+      // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): applied_block_event_id é a 5a coluna do INSERT.
       applications.push({
         solution_id: Number(params[0]), task_id: params[1], subtask_id: params[2],
-        used_existing: Number(params[3]), agent_name: params[4], model: params[5], note: params[6],
+        used_existing: Number(params[3]), applied_block_event_id: params[4] == null ? null : Number(params[4]),
+        agent_name: params[5], model: params[6], note: params[7],
       })
       return [{ affectedRows: 1, insertId: applications.length }, []]
     }
@@ -264,7 +278,9 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
   })
 
   it('segunda resolução com a mesma assinatura incrementa resolved_count e registra nova application, sem segunda linha de catálogo', async () => {
-    const signature = normalizeErrorSignature('deploy falhou na migration 0005 (sintaxe)')
+    // Assinatura determinística por CLASSE (subtarefa 1): category/block_reason do
+    // bloqueio + token do FailureSignature compartilhado sobre o texto disponível.
+    const signature = computeStableErrorSignature({ category: BLOCKER_ROW.block_reason, blockReason: BLOCKER_ROW.block_reason, text: 'deploy falhou na migration 0005 (sintaxe)' })
     const env = buildEnvironment({
       catalogRows: [catalogRow({ id: 7, error_signature: signature, resolved_count: 1 })],
     })
@@ -335,7 +351,7 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
   })
 
   it('SOLUCAO_UTILIZADA_ID apontando para linha existente → application com used_existing=1 no id indicado', async () => {
-    const signature = normalizeErrorSignature('outro erro completamente distinto')
+    const signature = computeStableErrorSignature({ category: BLOCKER_ROW.block_reason, blockReason: BLOCKER_ROW.block_reason, text: 'outro erro completamente distinto' })
     const env = buildEnvironment({
       catalogRows: [catalogRow({ id: 7, error_signature: signature })],
     })
@@ -354,6 +370,8 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
 
     expect(env.applications).toHaveLength(1)
     expect(env.applications[0]).toMatchObject({ solution_id: 7, used_existing: 1, subtask_id: 900 })
+    // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): a aplicação carrega a trilha do bloqueio que motivou o reuso.
+    expect(env.applications[0].applied_block_event_id).toBe(BLOCKER_ROW.id)
     const recorded = env.events.find(event => event.evento === 'monitor_solution_recorded')
     expect(recorded!.payload).toMatchObject({ solutionId: 7, usedExisting: true })
     expect(Object.keys(recorded!.payload as Record<string, unknown>).sort()).toEqual(['signature', 'solutionId', 'usedExisting'])
@@ -365,6 +383,8 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
     const boom = {
       lookupSimilar: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
       registerResolution: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
+      // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): o contrato novo de reuso também falha — o fluxo segue íntegro.
+      recordReapplicationCount: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
       recordApplication: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
     }
     const env = buildEnvironment({ solutionsOverride: boom })

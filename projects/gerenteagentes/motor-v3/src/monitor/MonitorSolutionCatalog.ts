@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
+// Subtarefa 1 da tarefa monitor-solucoes-contagem-reuso-1 (2026-12-23): assinatura
+// determinística por classe vive no FailureSignature compartilhado.
+import { computeStableErrorSignature } from '../shared/failureSignature.js'
 
 /**
  * Catálogo de soluções do Monitor (task-p2-1180 — "documentação de soluções").
@@ -10,9 +13,15 @@ import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
  * - `normalizeErrorSignature(texto)` — minusculo, colapso de whitespace,
  *   remoção de UUIDs/paths/timestamps e SHA1; variantes do mesmo erro
  *   (ids/caminhos/horas diferentes) produzem a mesma assinatura.
+ * - Assinatura determinística por classe (`computeStableErrorSignature`,
+ *   tarefa monitor-solucoes-contagem-reuso-1): material estável = categoria/
+ *   block_reason normalizados + token do FailureSignature compartilhado sobre o
+ *   texto disponível; a prosa livre fica só em `error_summary`. Texto legível é
+ *   preservado e variantes do mesmo erro convergem para UMA linha.
  * - `registerResolution(...)` — upsert com dedupe por assinatura: duplicado
  *   incrementa `resolved_count`, atualiza `last_resolved_at` e os campos da
- *   solução vigente na linha existente (sem criar linha nova).
+ *   solução vigente na linha existente (sem criar linha nova); idempotente por
+ *   `block_event_id` — re-registrar o MESMO bloqueio não conta duas vezes.
  * - `lookupSimilar(...)` — top 5 soluções conhecidas: assinatura exata primeiro,
  *   depois correspondências por categoria/texto ordenadas das mais recentes.
  * - `recordApplication(...)` — histórico de aplicações (tarefa/subtarefa onde
@@ -87,9 +96,13 @@ export interface RegisterResolutionInput {
   subtask_id?: string | number | null
   /** Motivo do bloqueio relacionado, se houver. */
   block_reason?: string | null
-  /** Evento de bloqueio relacionado, se houver. */
+  /** Evento de bloqueio relacionado, se houver. Chave de idempotência do registro. */
   block_event_id?: string | number | null
-  /** Assinação pré-computada; quando omitida, deriva de `erro`. */
+  /**
+   * Assinatura pré-computada (SHA1 hex). Quando ausente/inválida, a assinatura
+   * determinística é derivada da CLASSE (`category` + `block_reason` + token do
+   * FailureSignature compartilhado sobre `erro`) — não mais da prosa livre.
+   */
   signature?: string | null
 }
 
@@ -100,7 +113,7 @@ export interface RegisterResolutionResult {
   created: boolean
   /** Valor efetivo de `resolved_count` após a operação. */
   resolved_count: number
-  /** Assinação SHA1 usada no dedupe. */
+  /** Assinatura SHA1 usada no dedupe. */
   signature: string
 }
 
@@ -136,6 +149,12 @@ export interface SolutionCatalogRow extends RowDataPacket {
 export interface RecordApplicationInput {
   /** id da solução do catálogo (`motor_error_solutions.id`). */
   solution_id: number | string
+  /**
+   * Id do bloqueio que motivou a aplicação (subtarefa 2 da tarefa
+   * monitor-solucoes-contagem-reuso-1). Persistido em `applied_block_event_id`
+   * e usado como chave de dedupe do incremento de reuso por bloqueio.
+   */
+  applied_block_event_id?: string | number | null
   /** Tarefa onde a solução foi aplicada. */
   task_id?: string | number | null
   /** Subtarefa onde a solução foi aplicada. */
@@ -165,12 +184,17 @@ export class MonitorSolutionCatalog {
   constructor(private readonly pool: Pool) {}
 
   /**
-   * Registra uma resolução com dedupe por assinatura.
+   * Registra uma resolução com dedupe por assinatura determinística.
    *
-   * Linha existente para a assinatura → `UPDATE` único que incrementa
-   * `resolved_count`, move `last_resolved_at` para agora e substitui os campos
-   * da solução vigente (solution/cause/correction/agente/modelo/category).
-   * Assinatura nova → `INSERT` com `resolved_count = 1`.
+   * Ordem: (1) idempotência por `block_event_id` — linha do catálogo já existe
+   * para o MESMO bloqueio → retorna sem tocar em nada; (2) assinatura derivada
+   * da CLASSE (`category` + `block_reason` + token do FailureSignature sobre o
+   * texto), ou override explícito quando `signature` é SHA1 hex válido;
+   * (3) linha existente para a assinatura → `UPDATE` único que incrementa
+   * `resolved_count`, move `last_resolved_at` para agora, preenche
+   * `block_event_id` ausente e substitui os campos da solução vigente.
+   * Assinatura nova → `INSERT` com `resolved_count = 1`. A prosa livre fica só
+   * em `error_summary`; variantes do mesmo erro convergem para UMA linha.
    *
    * Nunca lança: falha de consulta/escrita → `console.warn` + retorno `null`.
    */
@@ -182,9 +206,30 @@ export class MonitorSolutionCatalog {
         console.warn('[MonitorSolutionCatalog] registerResolution ignorado: erro/solucao vazios', JSON.stringify({ task_id: input.task_id ?? null, subtask_id: input.subtask_id ?? null }))
         return null
       }
-      const signature = /^[0-9a-f]{40}$/i.test(String(input.signature ?? ''))
-        ? String(input.signature).toLowerCase()
-        : normalizeErrorSignature(erro)
+      // Idempotência por block_event_id: o mesmo bloqueio re-registrado não pode
+      // contar duas vezes — retorna a linha já existente sem tocar em nada.
+      const blockEventIdNum = nullableNumericId(input.block_event_id)
+      if (blockEventIdNum != null) {
+        const [byBlock] = await this.pool.query<Array<RowDataPacket & { id: number | string; resolved_count: number | string }>>(
+          `SELECT id, resolved_count FROM motor_error_solutions
+            WHERE block_event_id = ? AND error_signature IS NOT NULL
+            ORDER BY last_resolved_at DESC, id DESC LIMIT 1`,
+          [blockEventIdNum],
+        )
+        const alreadyRegistered = byBlock[0]
+        if (alreadyRegistered) {
+          return {
+            solution_id: Number(alreadyRegistered.id),
+            created: false,
+            resolved_count: Number(alreadyRegistered.resolved_count ?? 0),
+            signature: resolveRegisterSignature(input, erro),
+          }
+        }
+      }
+
+      // Assinatura determinística por classe (override explícito em formato
+      // SHA1 hex ainda é aceito; sem ele deriva de category/block_reason + token).
+      const signature = resolveRegisterSignature(input, erro)
 
       const [existing] = await this.pool.query<Array<RowDataPacket & { id: number | string; resolved_count: number | string }>>(
         `SELECT id, resolved_count FROM motor_error_solutions
@@ -202,6 +247,7 @@ export class MonitorSolutionCatalog {
                   category = COALESCE(?, category),
                   resolved_by_agent = ?, resolved_by_model = ?,
                   block_reason = COALESCE(?, block_reason),
+                  block_event_id = COALESCE(block_event_id, ?),
                   resolved_count = resolved_count + 1,
                   last_resolved_at = NOW()
             WHERE id = ?`,
@@ -213,6 +259,7 @@ export class MonitorSolutionCatalog {
             nullableText(input.agente, 100),
             nullableText(input.modelo, 120),
             nullableText(input.block_reason, 120),
+            blockEventIdNum,
             Number(found.id),
           ],
         )
@@ -324,15 +371,20 @@ export class MonitorSolutionCatalog {
         return false
       }
       const usedExisting = input.used_existing === true || Number(input.used_existing) === 1 ? 1 : 0
+      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: persiste o id
+      // do bloqueio que motivou a aplicação — trilha de dedupe do incremento de
+      // reuso por bloqueio (`applied_block_event_id`, migration 0015).
+      const appliedBlockEventId = nullableNumericId(input.applied_block_event_id)
       await this.pool.query<ResultSetHeader>(
         `INSERT INTO motor_solution_applications
-           (solution_id, task_id, subtask_id, used_existing, agent_name, model, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+           (solution_id, task_id, subtask_id, used_existing, applied_block_event_id, agent_name, model, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           solutionId,
           nullableText(input.task_id, 80),
           nullableNumericId(input.subtask_id),
           usedExisting,
+          appliedBlockEventId,
           nullableText(input.agente, 100),
           nullableText(input.modelo, 120),
           nullableText(input.note),
@@ -344,6 +396,70 @@ export class MonitorSolutionCatalog {
       return false
     }
   }
+
+  /**
+   * Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: incrementa a
+   * contagem de reuso (`resolved_count` + `last_resolved_at`) da linha que foi
+   * REAPLICADA quando o Monitor resolveu um bloqueio usando uma solução já
+   * catalogada (`used_existing = 1`). Idempotência por bloqueio: só incrementa
+   * se ainda não existir aplicação anterior com o mesmo par
+   * `(solution_id, applied_block_event_id)` — segunda entrega do MESMO
+   * block_event_id não conta duas vezes. O incremento da própria resolução nova
+   * continua sendo responsabilidade exclusiva do `registerResolution`
+   * (assinatura determinística da subtarefa 1), então nunca há dupla contagem:
+   * este método atua APENAS no caminho de reuso.
+   *
+   * Best-effort por contrato do catálogo: qualquer falha é logada como warning e
+   * retornam-se `false`/`null`; jamais propaga exceção ao chamador.
+   */
+  async recordReapplicationCount(input: {
+    solution_id?: number | string | null
+    /** Id do bloqueio que motivou o reuso (chave de dedupe). */
+    block_event_id?: string | number | null
+  }): Promise<boolean> {
+    try {
+      const solutionId = Number(input.solution_id)
+      if (!Number.isInteger(solutionId) || solutionId <= 0) {
+        console.warn('[MonitorSolutionCatalog] recordReapplicationCount ignorado: solution_id invalido', JSON.stringify({ solution_id: input.solution_id ?? null }))
+        return false
+      }
+      // Sem id de bloqueio não há chave de dedupe confiável: pular o incremento
+      // evita contar duas vezes a mesma ocorrência em redelivery sem id.
+      const blockEventId = nullableNumericId(input.block_event_id)
+      if (blockEventId == null) return false
+
+      const [prior] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+        `SELECT COUNT(*) AS total FROM motor_solution_applications
+          WHERE solution_id = ? AND applied_block_event_id = ?`,
+        [solutionId, blockEventId],
+      )
+      if (Number(prior[0]?.total ?? 0) > 0) return false // já contabilizado para este bloqueio
+
+      const [result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_error_solutions
+            SET resolved_count = resolved_count + 1,
+                last_resolved_at = NOW()
+          WHERE id = ?`,
+        [solutionId],
+      )
+      return Number((result as { affectedRows?: number | string } | undefined)?.affectedRows ?? 0) > 0
+    } catch (error) {
+      console.warn('[MonitorSolutionCatalog] falha ao incrementar reuso:', error instanceof Error ? error.message : String(error))
+      return false
+    }
+  }
+}
+
+/**
+ * Assinatura usada no dedupe/recorrência: override explícito quando for SHA1
+ * hex válido; senão a assinatura determinística por classe. Extraída como
+ * helper puro para o caminho de idempotência reportar exatamente a mesma
+ * assinatura sem recomputação divergente.
+ */
+function resolveRegisterSignature(input: RegisterResolutionInput, erro: string): string {
+  return /^[0-9a-f]{40}$/i.test(String(input.signature ?? ''))
+    ? String(input.signature).toLowerCase()
+    : computeStableErrorSignature({ category: input.category ?? null, blockReason: input.block_reason ?? null, text: erro })
 }
 
 // ---------------------------------------------------------------------------
@@ -361,10 +477,15 @@ function nullableText(value: unknown, maxLength?: number): string | null {
   return s || null
 }
 
-function nullableNumericId(value: unknown): number | null {
+/** Normaliza um id numérico não-negativo (ou string numérica) para `number`; inválido → null. */
+export function parseNullableNumericId(value: unknown): number | null {
   if (value == null || value === '') return null
   const n = Number(value)
   return Number.isInteger(n) && n >= 0 ? n : null
+}
+
+function nullableNumericId(value: unknown): number | null {
+  return parseNullableNumericId(value)
 }
 
 function clampLimit(limit: number | undefined): number {
