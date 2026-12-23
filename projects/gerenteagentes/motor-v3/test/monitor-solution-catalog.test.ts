@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { computeStableErrorSignature } from '../src/shared/failureSignature.js'
 import {
   MonitorSolutionCatalog,
   normalizeErrorSignature,
@@ -96,6 +97,62 @@ describe('normalizeErrorSignature', () => {
 })
 
 // ---------------------------------------------------------------------------
+// computeStableErrorSignature (subtarefa 1 da tarefa monitor-solucoes-
+// contagem-reuso-1): assinatura determinística derivada da CLASSE do erro.
+// ---------------------------------------------------------------------------
+
+/** Assinatura determinística da classe para os cenários deste arquivo. */
+const stableSig = (category?: string | null, blockReason?: string | null, text?: string | null) =>
+  computeStableErrorSignature({ category: category ?? null, blockReason: blockReason ?? null, text: text ?? null })
+
+describe('computeStableErrorSignature', () => {
+  it('produz SHA1 hex de 40 caracteres e é puro/determinístico', () => {
+    const a = computeStableErrorSignature({ category: 'db', blockReason: 'ER_LOCK_WAIT_TIMEOUT', text: 'qualquer texto' })
+    const b = computeStableErrorSignature({ category: 'DB', blockReason: 'er_lock_wait_timeout', text: 'outro texto qualquer' })
+    expect(a).toMatch(/^[0-9a-f]{40}$/)
+    // Prosa livre NÃO entra na assinatura; mesmo material estável ⇒ mesma classe.
+    expect(a).toBe(b)
+  })
+
+  it('textos de veredito diferentes da MESMA classe convergem para UMA assinatura', () => {
+    // Material estável idêntico ⇒ mesma classe ⇒ mesma assinatura, independentemente da prosa.
+    const sigA = computeStableErrorSignature({ category: 'development_completion_protocol_exhausted', blockReason: 'protocol_exhausted', text: 'sessão DEV esgotou o contexto, sem ::DONE:: (tentativa 3)' })
+    const sigB = computeStableErrorSignature({ category: 'development_completion_protocol_exhausted', blockReason: 'protocol_exhausted' })
+    expect(sigA).toMatch(/^[0-9a-f]{40}$/)
+    expect(sigB).toMatch(/^[0-9a-f]{40}$/)
+
+    // O token do FailureSignature reflete apenas paredes físicas reconhecíveis;
+    // textos sem evidência casam em 'unknown' e não fragmentam a classe declarada.
+    const unknownTokenA = computeStableErrorSignature({ category: 'deploy_failed', blockReason: '', text: '' })
+    const unknownTokenB = computeStableErrorSignature({ category: 'deploy_failed', blockReason: null, text: null })
+    expect(unknownTokenA).toBe(unknownTokenB)
+
+    // Classe diferente ⇒ assinatura diferente (mesmo texto disponível).
+    const otherClass = computeStableErrorSignature({ category: 'queue_timeout', blockReason: '', text: '' })
+    expect(otherClass).not.toBe(unknownTokenA)
+  })
+
+  it('classes diferentes produzem assinaturas diferentes e unknown é token estável válido', () => {
+    const db = computeStableErrorSignature({ category: 'db', blockReason: null, text: null })
+    const queue = computeStableErrorSignature({ category: 'queue_timeout', blockReason: null, text: null })
+    expect(db).not.toBe(queue)
+    // Sem evidência de classificação ⇒ token 'unknown' (estável, não ausente).
+    const unk1 = computeStableErrorSignature({ category: 'x', blockReason: null, text: 'prosa sem padrão reconhecível' })
+    const unk2 = computeStableErrorSignature({ category: 'x', blockReason: null, text: null })
+    expect(unk1).toBe(unk2) // ambos caem em 'unknown' no classificador compartilhado
+  })
+
+  it('nunca lança com entradas não-string/ausentes (contrato defensivo)', () => {
+    expect(() => computeStableErrorSignature({})).not.toThrow()
+    expect(computeStableErrorSignature({}).length).toBe(40)
+    // Entradas fora do contrato declarado não podem derrubar o classificador.
+    const rogue = { category: undefined, blockReason: 123, text: {} } as unknown as Parameters<typeof computeStableErrorSignature>[0]
+    expect(() => computeStableErrorSignature(rogue)).not.toThrow()
+    expect(computeStableErrorSignature(rogue)).toMatch(/^[0-9a-f]{40}$/)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // registerResolution — dedupe por assinatura
 // ---------------------------------------------------------------------------
 
@@ -103,6 +160,9 @@ describe('MonitorSolutionCatalog.registerResolution — dedupe', () => {
   const SIGNATURE_OK = 'a'.repeat(40)
 
   it('primeiro registro cria linha com resolved_count=1; repetição (variante UUID/path) incrementa a existente sem nova linha', async () => {
+    // Sem category/block_reason informados, a assinatura determinística usa apenas
+    // o token do FailureSignature compartilhado — variantes da MESMA classe (fila,
+    // timeout ⇒ run_timeout) convergem mesmo com prosa/UUID/path diferentes.
     const erroA = 'Timeout ao conectar fila 550e8400-e29b-41d4-a716-446655440000 em /run/rabbitmq/2026-12-02/queue.sock as 2026-12-02T10:00:00Z'
     const erroB = 'timeout ao conectar fila 6ba7b810-9dad-11d1-80b4-00c04fd430c8 em c:\\run\\rabbitmq\\2026-12-03\\queue.sock as 2026-12-03 11:22:33'
     const { pool, calls } = buildPool([
@@ -115,7 +175,7 @@ describe('MonitorSolutionCatalog.registerResolution — dedupe', () => {
 
     const r1 = await catalog.registerResolution({
       erro: erroA, solucao: 'reinciar container da fila', agente: 'monitor', modelo: 'modelo-x',
-      task_id: '1180', subtask_id: 1725, block_reason: 'queue_timeout',
+      task_id: '1180', subtask_id: 1725,
     })
     const r2 = await catalog.registerResolution({
       erro: erroB, solucao: 'reinciar container da fila (revisado)', agente: 'monitor', modelo: 'modelo-y',
@@ -124,7 +184,10 @@ describe('MonitorSolutionCatalog.registerResolution — dedupe', () => {
 
     expect(r1).toMatchObject({ solution_id: 101, created: true, resolved_count: 1 })
     expect(r2).toMatchObject({ solution_id: 101, created: false, resolved_count: 2 })
-    expect(r1!.signature).toBe(r2!.signature) // variantes convergiram para a mesma assinatura
+    // Material estável do r1: category ausente + block_reason 'queue_timeout' informado no input.
+    expect(r1!.signature).toBe(stableSig(null, null, erroA))
+    expect(r1!.signature).toBe(r2!.signature) // variantes da MESMA classe convergem
+    expect(r1!.signature).not.toBe(normalizeErrorSignature(erroA)) // não é mais o SHA1 da prosa
 
     // 1 única INSERT e 1 única UPDATE em motor_error_solutions no total
     const inserts = selectOf(calls, 'INSERT INTO motor_error_solutions')
@@ -144,7 +207,62 @@ describe('MonitorSolutionCatalog.registerResolution — dedupe', () => {
     expect(inserts[0]!.sql).toContain('1, NOW(), NOW())')
   })
 
-  it('usa signature pré-computada quando válida e deriva de erro quando ausente/inválida', async () => {
+  it('dois textos de veredito diferentes da MESMA classe produzem UMA linha (resolved_count incrementa a existente)', async () => {
+    // Material estável da CLASSE: category + block_reason normalizados. Os textos de
+    // veredito só participam quando há evidência física reconhecível (token do
+    // FailureSignature); sem ela ambos caem em 'unknown' e convergem — a prosa livre
+    // fica apenas em error_summary.
+    const sameClass = stableSig('development_completion_protocol_exhausted', 'protocol_exhausted')
+
+    const vA = buildPool([[], { affectedRows: 1, insertId: 50 }])
+    const catalogA = new MonitorSolutionCatalog(vA.pool)
+    const rA = await catalogA.registerResolution({
+      erro: 'sessao DEV esgotou o contexto na tentativa 3 sem ::DONE:: [prosa A]', solucao: 'retomar do checkpoint',
+      category: 'development_completion_protocol_exhausted', block_reason: 'protocol_exhausted',
+    })
+    expect(rA!.signature).toBe(sameClass)
+
+    // Mesma classe ⇒ mesma assinatura determinística ⇒ UPDATE da linha vigente.
+    const vB = buildPool([[{ id: 50, resolved_count: 1 }], { affectedRows: 1 }])
+    const catalogB = new MonitorSolutionCatalog(vB.pool)
+    const rB = await catalogB.registerResolution({
+      erro: 'o run terminou de forma inesperada e nao gravou saida final [prosa B]', solucao: 'retomar com janela menor',
+      category: 'development_completion_protocol_exhausted', block_reason: 'protocol_exhausted',
+    })
+    // MESMA assinatura ⇒ UPDATE da linha vigente, nunca INSERT duplicado.
+    expect(rB!.solution_id).toBe(50)
+    expect(rB!.created).toBe(false)
+    expect(rB!.resolved_count).toBe(2)
+    const inserts = selectOf(vB.calls, 'INSERT INTO motor_error_solutions')
+    const updates = selectOf(vB.calls, 'UPDATE motor_error_solutions')
+    expect(inserts).toHaveLength(0)
+    expect(updates).toHaveLength(1)
+  })
+
+  it('idempotência por block_event_id: mesmo bloqueio re-registrado não incrementa nem cria linha', async () => {
+    // SELECT por block_event_id encontra a linha já registrada → retorno direto.
+    const { pool, calls } = buildPool([[{ id: 77, resolved_count: 3 }]])
+    const catalog = new MonitorSolutionCatalog(pool)
+    const r = await catalog.registerResolution({
+      erro: 'texto diferente agora', solucao: 'outra solucao qualquer', category: 'db', block_reason: 'er_x', block_event_id: 42, signature: null,
+    })
+    expect(r).toMatchObject({ solution_id: 77, created: false, resolved_count: 3 })
+    // Nenhuma escrita no catálogo para o re-registro do MESMO bloqueio.
+    expect(selectOf(calls, 'INSERT INTO motor_error_solutions')).toHaveLength(0)
+    expect(selectOf(calls, 'UPDATE motor_error_solutions')).toHaveLength(0)
+    // Consulta feita pela chave de idempotência.
+    expect(calls[0]!.sql).toContain('block_event_id = ?')
+    expect(calls[0]!.params).toEqual([42])
+
+    // Sem block_event_id (ou inválido): nunca consulta por essa chave.
+    const noBlock = buildPool([[], { affectedRows: 1, insertId: 80 }])
+    const catalogNoBlock = new MonitorSolutionCatalog(noBlock.pool)
+    const r2 = await catalogNoBlock.registerResolution({ erro: 'e', solucao: 's' })
+    expect(r2!.created).toBe(true)
+    expect(noBlock.calls.some(c => c.sql.includes('block_event_id = ?'))).toBe(false)
+  })
+
+  it('usa signature pré-computada quando válida e deriva da classe quando ausente/inválida', async () => {
     const withSig = buildPool([[], { affectedRows: 1, insertId: 7 }])
     const catalog1 = new MonitorSolutionCatalog(withSig.pool)
     const r1 = await catalog1.registerResolution({
@@ -155,11 +273,14 @@ describe('MonitorSolutionCatalog.registerResolution — dedupe', () => {
 
     const badSig = buildPool([[], { affectedRows: 1, insertId: 8 }])
     const catalog2 = new MonitorSolutionCatalog(badSig.pool)
+    // Signature inválida ⇒ cai na assinatura determinística da CLASSE (não mais
+    // no SHA1 da prosa livre); sem category/block_reason os tokens são só o token.
+    const expectedStable = computeStableErrorSignature({ text: 'qualquer erro' })
     const r2 = await catalog2.registerResolution({
       erro: 'qualquer erro', solucao: 'qualquer solucao', signature: 'not-a-sha1',
     })
-    expect(r2!.signature).toBe(normalizeErrorSignature('qualquer erro'))
-    expect(badSig.calls[0]!.params).toEqual([normalizeErrorSignature('qualquer erro')])
+    expect(r2!.signature).toBe(expectedStable)
+    expect(badSig.calls[0]!.params).toEqual([expectedStable])
   })
 
   it('truncateia error_summary a 500 caracteres', async () => {

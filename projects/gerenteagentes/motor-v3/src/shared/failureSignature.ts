@@ -1,3 +1,8 @@
+// Subtarefa 1 da tarefa monitor-solucoes-contagem-reuso-1 (2026-12-23): assinatura
+// determinística por classe (`computeStableErrorSignature`) usa node:crypto.
+
+import { createHash } from 'node:crypto'
+
 /**
  * Classificador determinístico de assinaturas de falha de run DEV
  * (incidente da subtarefa 2134 / tarefa task-p16-1269, 2026-12-12).
@@ -79,7 +84,10 @@ export const BUDGET_SIGNATURES: ReadonlySet<string> = new Set<string>([
  */
 export function classifyFailureSignature(input: FailureSignatureInput): FailureSignature {
   if (String(input.finishReason ?? '').toLowerCase() === 'length') return 'output_limit'
-  const text = (input.text ?? '').trim()
+  // Defensivo contra texto não-string (o contrato do catálogo aceita input livre;
+  // comportamento pré-existente para string/null era idêntico a String(text)).
+  const rawText = typeof input.text === 'string' ? input.text : input.text == null ? '' : String(input.text)
+  const text = rawText.trim()
   if (!text) return 'unknown'
   if (COMPACTION_PATTERN.test(text)) return 'context_compaction'
   if (OUTPUT_LIMIT_PATTERN.test(text)) return 'output_limit'
@@ -165,4 +173,55 @@ export function failureSignatureLabel(signature: FailureSignature): string {
     case 'provider_unavailable': return 'indisponibilidade do provedor/modelo'
     case 'unknown': return 'término não classificado'
   }
+}
+
+// ---------------------------------------------------------------------------
+// Assinatura estável por classe (catálogo de soluções — subtarefa 1 da tarefa
+// monitor-solucoes-contagem-reuso-1, 2026-12-23): o catálogo passa a
+// deduplicar pela CLASSE do bloqueio (category/block_reason + token do
+// FailureSignature compartilhado) em vez da prosa livre do veredito.
+// ---------------------------------------------------------------------------
+
+/** Material bruto usado na assinatura determinística de uma classe. */
+export interface StableErrorSignatureInput {
+  /** Classificação informada pelo chamador (ex.: `block_reason` do bloqueio). */
+  category?: string | null
+  /** Motivo do bloqueio relacionado (`block_reason`). */
+  blockReason?: string | null
+  /** Texto disponível para o classificador compartilhado (veredito, erro…). */
+  text?: string | null
+}
+
+const STABLE_TOKEN_RE = /[^a-z0-9_]+/g
+
+
+
+/** Normaliza um token de classe: minúsculo, só `[a-z0-9_]`, colapsado/truncado. */
+export function normalizeStableClassToken(value: unknown): string {
+  const raw = String(value ?? '').trim().toLowerCase()
+  if (!raw) return ''
+  return raw.replace(STABLE_TOKEN_RE, '_').replace(/^_+|_+$/g, '').slice(0, 80)
+}
+
+/**
+ * Assinatura determinística SHA1 da CLASSE de um erro — material estável:
+ * categoria/block_reason normalizados + tokens do FailureSignature compartilhado
+ * derivado via `classifyFailureSignature` sobre o texto disponível.
+ *
+ * Diferente do `normalizeErrorSignature` (SHA1 da prosa livre do veredito,
+ * que fragmentava a mesma classe em linhas separadas no catálogo), dois textos
+ * de veredito diferentes da MESMA classe convergem para esta assinatura.
+ * `'unknown'` é token válido e estável — ausência de evidência também é uma
+ * classe reconhecível.
+ *
+ * Determinismo garantido por construção: ordenação canônica dos componentes;
+ * nunca lança (entradas não-string viram string defensiva).
+ */
+export function computeStableErrorSignature(input: StableErrorSignatureInput): string {
+  const categoryToken = normalizeStableClassToken(input.category)
+  const blockReasonToken = normalizeStableClassToken(input.blockReason)
+  // Classificador compartilhado: 'unknown' quando nada reconhecível existe.
+  const failureToken = classifyFailureSignature({ text: input.text ?? null })
+  const parts = [categoryToken, blockReasonToken, failureToken].filter(Boolean).sort()
+  return createHash('sha1').update(parts.join('|')).digest('hex')
 }
