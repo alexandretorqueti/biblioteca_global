@@ -336,3 +336,175 @@ describe("VerificacoesPosDeployScreen", () => {
     expect(alerta).toHaveTextContent("MySQL indisponível")
   })
 })
+
+// ============================================================================
+// Observabilidade do claim pós-deploy (tarefa posdeploy-claim-lease-resiliencia-1,
+// subtarefa 5): badge 'sem sessão há > Xmin' + painel 'Retomada'.
+// ============================================================================
+const minutoMs = 60_000
+
+function isoMinutosAtras(minutos: number): string {
+  return new Date(Date.now() - minutos * minutoMs).toISOString()
+}
+
+function isoMinutosAFrente(minutos: number): string {
+  return new Date(Date.now() + minutos * minutoMs).toISOString()
+}
+
+describe("VerificacoesPosDeployScreen — badge 'sem sessão' e painel Retomada", () => {
+  it("badge só aparece para running + sessão ausente + idade > limite (três combinações)", async () => {
+    // (A) running, sem sessão, updated_at vencido → badge
+    const semSessaoVencida = {
+      ...verificacaoConsistente,
+      id: 440,
+      status: "running",
+      retry_count: 1,
+      updated_at: isoMinutosAtras(10),
+      monitor_session_key: null,
+      session_key_expected: "analysis-monitor-x",
+      claim_execution_id: "postdeploy-batch-20261215-a-1",
+      intent_lease_expires_at: isoMinutosAtras(8),
+      lease_expires_at: null,
+      lease_active: 0,
+    }
+    // (B) running, COM sessão criada, updated_at vencido → sem badge
+    const comSessao = {
+      ...semSessaoVencida,
+      id: 441,
+      monitor_session_key: "analysis-monitor-real-441",
+    }
+    // (C) running, sem sessão, updated_at recente (dentro da janela) → sem badge
+    const semSessaoRecente = {
+      ...semSessaoVencida,
+      id: 442,
+      updated_at: isoMinutosAtras(0),
+    }
+    listaExtra = [semSessaoVencida, comSessao, semSessaoRecente]
+    totalSimulado = 3
+
+    render(<VerificacoesPosDeployScreen />)
+
+    const linha440 = await screen.findByTestId("vpd-linha-440")
+    expect(within(linha440).getByTestId("vpd-badge-sem-sessao")).toBeInTheDocument()
+    expect(within(screen.getByTestId("vpd-linha-441")).queryByTestId("vpd-badge-sem-sessao")).toBeNull()
+    expect(within(screen.getByTestId("vpd-linha-442")).queryByTestId("vpd-badge-sem-sessao")).toBeNull()
+  })
+
+  it("status não-running nunca ganha o badge, mesmo sem sessão e com updated_at antigo", async () => {
+    const consistenteSemSessao = {
+      ...verificacaoConsistente,
+      id: 443,
+      status: "consistent",
+      updated_at: isoMinutosAtras(120),
+      monitor_session_key: null,
+    }
+    listaExtra = [consistenteSemSessao]
+    totalSimulado = 1
+
+    render(<VerificacoesPosDeployScreen />)
+    const linha = await screen.findByTestId("vpd-linha-443")
+    expect(within(linha).queryByTestId("vpd-badge-sem-sessao")).toBeNull()
+  })
+
+  it("limite configurável: com limite maior a mesma linha não exibe o badge", async () => {
+    const semSessaoVencida = {
+      ...verificacaoConsistente,
+      id: 447,
+      status: "running",
+      retry_count: 1,
+      updated_at: isoMinutosAtras(10),
+      monitor_session_key: null,
+    }
+    listaExtra = [semSessaoVencida]
+    totalSimulado = 1
+
+    render(<VerificacoesPosDeployScreen limiteSessaoAusenteMin={60} />)
+    const linha = await screen.findByTestId("vpd-linha-447")
+    expect(within(linha).queryByTestId("vpd-badge-sem-sessao")).toBeNull()
+  })
+
+  it("painel Retomada exibe finished_at, janela 48h (dentro), retry_count>0, lease viva e veredito", async () => {
+    const detalheDentro = {
+      ...detalheConsistente,
+      id: 444,
+      status: "running",
+      retry_count: 1,
+      updated_at: isoMinutosAtras(3),
+      batch_finished_at: isoMinutosAtras(60),
+      monitor_session_key: null,
+      session_key_expected: "analysis-monitor-prevista-444",
+      claim_execution_id: "postdeploy-batch-20261215-a-444",
+      intent_lease_expires_at: isoMinutosAFrente(1),
+      lease_expires_at: isoMinutosAFrente(1),
+      lease_active: 1,
+      verdict: { status: "INCONCLUSIVO", findings: [], raw: "VEREDITO: INCONCLUSIVO", parseable: true },
+    }
+    const linhaDetalhe = { ...detalheDentro, tarefas: [tarefaMapa] }
+    delete (linhaDetalhe as Record<string, unknown>).verdict
+    DETALHES["444"] = detalheDentro as unknown as Record<string, unknown>
+    listaExtra = [linhaDetalhe]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-linha-444"))
+
+    const retomada = await screen.findByTestId("vpd-retomada")
+    expect(within(retomada).getByTestId("vpd-retomada-fim-lote")).toHaveTextContent(/Fim do lote \(finished_at\)/)
+    expect(within(retomada).getByTestId("vpd-retomada-janela-48h")).toHaveTextContent("dentro")
+    expect(within(retomada).getByTestId("vpd-retomada-fim-lote").textContent).not.toContain("--")
+    expect(within(retomada).getByTestId("vpd-retomada-retry-count")).toHaveTextContent("sim")
+    expect(within(retomada).getByTestId("vpd-retomada-lease")).toHaveTextContent("viva")
+    expect(within(retomada).getByTestId("vpd-retomada-ultimo-veredito")).toHaveTextContent("INCONCLUSIVO")
+    expect(within(retomada).getByTestId("vpd-retomada-execucao")).toHaveTextContent("postdeploy-batch-20261215-a-444")
+    expect(within(retomada).getByTestId("vpd-retomada-sessao")).toHaveTextContent("analysis-monitor-prevista-444")
+  })
+
+  it("painel Retomada: lote fora da janela 48h, retry_count=0 e lease vencida", async () => {
+    const detalheFora = {
+      ...detalheConsistente,
+      id: 445,
+      status: "running",
+      retry_count: 0,
+      updated_at: isoMinutosAtras(300),
+      batch_finished_at: isoMinutosAtras(72 * 60),
+      monitor_session_key: "analysis-monitor-445",
+      claim_execution_id: "postdeploy-batch-20261215-a-445",
+      lease_expires_at: isoMinutosAtras(5),
+      lease_active: 0,
+    }
+    DETALHES["445"] = detalheFora as unknown as Record<string, unknown>
+    listaExtra = [detalheFora]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-linha-445"))
+
+    const retomada = await screen.findByTestId("vpd-retomada")
+    expect(within(retomada).getByTestId("vpd-retomada-janela-48h")).toHaveTextContent("fora")
+    expect(within(retomada).getByTestId("vpd-retomada-retry-count")).toHaveTextContent("não")
+    expect(within(retomada).getByTestId("vpd-retomada-lease")).toHaveTextContent("vencida desde")
+    expect(within(retomada).getByTestId("vpd-retomada-ultimo-veredito")).toHaveTextContent("CONSISTENTE")
+  })
+
+  it("painel Retomada: registro sem lease e sem veredito exibe texto neutro (contrato antigo sem campos novos)", async () => {
+    const detalheSemCamposNovos = {
+      ...detalheManual,
+      id: 446,
+      batch_finished_at: null,
+    }
+    DETALHES["446"] = detalheSemCamposNovos as unknown as Record<string, unknown>
+    listaExtra = [detalheSemCamposNovos]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-linha-446"))
+
+    const retomada = await screen.findByTestId("vpd-retomada")
+    expect(within(retomada).getByTestId("vpd-retomada-janela-48h")).toHaveTextContent("--")
+    expect(within(retomada).getByTestId("vpd-retomada-lease")).toHaveTextContent("sem lease registrada")
+    expect(within(retomada).getByTestId("vpd-retomada-ultimo-veredito")).toHaveTextContent("MANUAL")
+  })
+})

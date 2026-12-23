@@ -1200,7 +1200,15 @@ export class GerenteAgentesService {
   private static readonly VERIFICACOES_COLUNAS_LISTA =
     'pv.`id`, pv.`batch_id`, pv.`status`, pv.`retry_count`, pv.`created_at`, pv.`updated_at`, ' +
     'db.`status` AS batch_status, db.`started_at` AS batch_started_at, db.`finished_at` AS batch_finished_at, ' +
-    'db.`base_branch`, db.`expected_commit`';
+    'db.`base_branch`, db.`expected_commit`, ' +
+    // Protocolo de claim com lease/sessão-por-intenção (tarefa
+    // posdeploy-claim-lease-resiliencia-1, subtarefa 5 — observabilidade):
+    // intenção persistida no claim (migration 0142) + lease viva correspondente
+    // em motor_active_executions. Aditivo: campos opcionais para a UI (badge
+    // 'sem sessão' na listagem e painel 'Retomada' no detalhe).
+    'pv.`monitor_session_key`, pv.`session_key_expected`, pv.`claim_execution_id`, ' +
+    'pv.`intent_lease_expires_at`, mae.`expires_at` AS lease_expires_at, ' +
+    '(mae.`expires_at` IS NOT NULL AND mae.`expires_at` > NOW()) AS lease_active';
 
   /** Colunas do detalhe (listagem + verdict_json completo). */
   private static readonly VERIFICACOES_COLUNAS_DETALHE =
@@ -1209,7 +1217,12 @@ export class GerenteAgentesService {
   /** FROM com LEFT JOIN do lote — compartilhado por listagem, contagem e detalhe. */
   private static readonly VERIFICACOES_FROM =
     'motor_postdeploy_verifications pv ' +
-    'LEFT JOIN deploy_batches db ON db.`batch_id` = pv.`batch_id`';
+    'LEFT JOIN deploy_batches db ON db.`batch_id` = pv.`batch_id` ' +
+    // Lease de INTENÇÃO (phase 'postdeploy_monitor') correlacionada pelo
+    // execution_id determinístico do claim (migration 0142). LEFT JOIN: linhas
+    // históricas sem intenção (claim_execution_id NULL) seguem sem lease.
+    'LEFT JOIN motor_active_executions mae ' +
+    'ON mae.`execution_id` = pv.`claim_execution_id` AND mae.`phase` = \'postdeploy_monitor\'';
 
   private static readonly VERIFICACOES_TAREFAS_COLUNAS =
     't.`id`, COALESCE(NULLIF(t.`external_id`, \'\'), CAST(t.`id` AS CHAR)) AS `external_id`, t.`titulo`';
