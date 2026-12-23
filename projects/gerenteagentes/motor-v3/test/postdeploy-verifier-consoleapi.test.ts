@@ -246,8 +246,12 @@ describe('PostDeployVerifier — injeção da Console API e alerta de parede fí
       model: null,
     })
 
-    // A verificação não fica sem sinal: o retry continua existindo (pendente),
-    // mas o alerta já foi emitido na primeira ocorrência.
+    // Primeira ocorrência estéril: retry continua existindo (pending) e o
+    // alerta já foi emitido. O bloqueio terminal verification_run_empty só entra
+    // em cena na segunda ocorrência consecutiva do mesmo batch (frente 3 da
+    // tarefa posdeploy-claim-lease-resiliencia-1 — spec dedicada:
+    // postdeploy-verification-run-empty-mysql.test.ts).
+    expect(m.state.verifications[0]!.status).toBe('pending')
     expect(m.state.verifications[0]!.retry_count).toBe(1)
   })
 
@@ -263,9 +267,11 @@ describe('PostDeployVerifier — injeção da Console API e alerta de parede fí
     )
 
     await expect(verifier.handle(successMessage('batch-notify-fails'))).resolves.toBeUndefined()
-    // Auditoria registrada mesmo com notificação falha; fluxo seguiu (sem 'failed' terminal).
+    // Auditoria registrada mesmo com notificação falha. Primeira ocorrência: o
+    // retry segue agendado e a linha permanece 'pending' — nada de bloqueio
+    // terminal neste caminho (fail-open preservado).
     expect(m.records.some(r => r.evento === 'postdeploy_inconclusive_empty_raw')).toBe(true)
-    expect(m.state.verifications[0]!.status).not.toBe('failed')
+    expect(m.state.verifications[0]!.status).toBe('pending')
   })
 
   it('INCONCLUSIVO com raw preenchido NÃO dispara o alerta de parede (comportamento antigo)', async () => {
