@@ -49,11 +49,8 @@ export class RealtimeClient {
   // Estado do heartbeat hb:* (por conexão; reseta a cada onopen/onclose/close()).
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private pongRecebidoEmConexaoAtual = false
-<<<<<<< Updated upstream
   // Intervalos consecutivos sem hb:pong nesta conexão (>=2 força reconexão).
   private pongsAusentesSeguidos = 0
-=======
->>>>>>> Stashed changes
 
   constructor(private readonly options: RealtimeClientOptions) {
     this.factory = options.webSocketFactory ?? ((url) => new WebSocket(url))
@@ -147,11 +144,7 @@ export class RealtimeClient {
       // conexão; sem pong em dois intervalos consecutivos força reconexão.
       pararHeartbeat()
       this.pongRecebidoEmConexaoAtual = false
-<<<<<<< Updated upstream
       this.pongsAusentesSeguidos = 0
-=======
-      let pongsAusentesSeguidos = 0
->>>>>>> Stashed changes
       const heartbeatIntervalMs = this.options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS
       const enviarPing = (): void => {
         if (this.socket !== socket || this.stopped) return
@@ -162,13 +155,8 @@ export class RealtimeClient {
           return
         }
         if (!this.pongRecebidoEmConexaoAtual) {
-<<<<<<< Updated upstream
           this.pongsAusentesSeguidos += 1
           if (this.pongsAusentesSeguidos >= 2 && !this.stopped) {
-=======
-          pongsAusentesSeguidos += 1
-          if (pongsAusentesSeguidos >= 2 && !this.stopped) {
->>>>>>> Stashed changes
             // Dois intervalos consecutivos sem hb:pong — o caminho de rede está
             // suspeito (proxy segurando frames). Fecha o socket e agenda a
             // reconexão diretamente: alguns ambientes não devolvem onclose após
@@ -176,11 +164,7 @@ export class RealtimeClient {
             this.forcarReconexaoPorHeartbeat(socket)
           }
         } else {
-<<<<<<< Updated upstream
           this.pongsAusentesSeguidos = 0
-=======
-          pongsAusentesSeguidos = 0
->>>>>>> Stashed changes
         }
         // Fim da janela de observação deste intervalo: o flag vale apenas para
         // os próximos pings. Sem isso, um único pong travaria o contador como
@@ -214,11 +198,7 @@ export class RealtimeClient {
           (parsed as { type?: unknown }).type === HEARTBEAT_PONG_TYPE
         ) {
           this.pongRecebidoEmConexaoAtual = true
-<<<<<<< Updated upstream
           this.pongsAusentesSeguidos = 0
-=======
-          pongsAusentesSeguidos = 0
->>>>>>> Stashed changes
           return
         }
         const result = realtimeServerMessageSchema.safeParse(parsed)
