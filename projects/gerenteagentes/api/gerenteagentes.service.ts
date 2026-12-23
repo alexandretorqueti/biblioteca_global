@@ -1429,13 +1429,6 @@ export class GerenteAgentesService {
     return entry;
   }
 
-  /** Variação síncrona (para fluxos sem await — listarPrompts). */
-  private catalogEntryStatic(chave: string) {
-    const entry = AGENT_PROMPT_CATALOG.find((item) => item.key === chave);
-    if (!entry) throw new BadRequestException(`Prompt desconhecido: ${chave}`);
-    return entry;
-  }
-
   /** Sincroniza metadados canônicos sem sobrescrever textos editados. */
   private async sincronizarCatalogoPrompts() {
     const db = await this.dbDoMotor();
@@ -1545,14 +1538,22 @@ export class GerenteAgentesService {
     const contracts = await db.select().from(promptsContratos).orderBy(promptsContratos.chave);
     const contractVersions = await db.select().from(promptsContratosVersoes).orderBy(desc(promptsContratosVersoes.createdAt));
     return {
-      prompts: await Promise.all(prompts.map(async (prompt) => {
-        const entry = this.catalogEntryStatic(prompt.chave);
+      prompts: prompts.map((prompt) => {
+        // Lookup tolerante (defeito confirmado pela verificação 1347): um único
+        // registro em `prompts_agentes` fora do catálogo não pode derrubar o
+        // GET inteiro. Chave desconhecida volta marcada com `foraDoCatalogo`
+        // e sem marcadores; salvar rascunho/publicar versão continuam rígidos
+        // (catalogEntry → BadRequestException 'Prompt desconhecido').
+        const entry = AGENT_PROMPT_CATALOG.find((item) => item.key === prompt.chave);
         return {
           ...prompt,
-          allowedMarkers: [...entry.markers, ...(entry.contractKey ? ['**CONTRATOSAIDA**'] : [])],
+          foraDoCatalogo: entry === undefined,
+          allowedMarkers: entry
+            ? [...entry.markers, ...(entry.contractKey ? ['**CONTRATOSAIDA**'] : [])]
+            : [],
           versions: versions.filter((version) => version.promptId === prompt.id),
         };
-      })),
+      }),
       masks,
       contracts: contracts.map((contract) => ({ ...contract, versions: contractVersions.filter((version) => version.contratoId === contract.id) })),
     };
