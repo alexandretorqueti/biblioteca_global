@@ -8,9 +8,11 @@
  * - badge de `statusCredencial` (desconectada/conectada/expirada/erro) +
  *   `verificadoEm` formatado por conta;
  * - ações: Nova conta (CRUD genérico, só label/canalTipo/scopes), Conectar
- *   (contas youtube → fluxo OAuth por REDIRECT de página — GET
- *   /contas/:id/youtube/authorize; demais tipos → dialog com campo único de
- *   credencial, mantido como via secundária de debug/admin), Testar conexão
+ *   (contas youtube → EXCLUSIVAMENTE o fluxo OAuth por REDIRECT de página —
+ *   GET /contas/:id/youtube/authorize, precedido de um passo-a-passo curto em
+ *   pt-BR sobre a tela do Google e a escolha da conta; não há caminho manual
+ *   para YouTube. Demais tipos → dialog com campo único de credencial),
+ *   Testar conexão
  *   (resultado detalhado: escopos, quota restante, canal vinculado),
  *   Desconectar;
  * - o segredo existe por um instante: sai UMA única vez no
@@ -449,12 +451,6 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
 
   const [modalNova, setModalNova] = useState<ModalNovaState | null>(null)
   const [modalConectar, setModalConectar] = useState<ModalConectarState | null>(null)
-  /**
-   * `true` = o dialog de CONEXÃO da conta em `modalConectar` está no modo
-   * escolha (OAuth Google padrão | credencial manual debug). Contas
-   * não-youtube abrem direto no modo credencial.
-   */
-  const [modalDebug, setModalDebug] = useState(false)
 
   // ---- Carga (CRUD genérico do escopo — leitura; escrita de credencial não passa daqui)
 
@@ -547,23 +543,17 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
   //   3. ao voltar com ?oauth=done a tela refaz o GET /contas e dispara o
   //      teste de conexão da conta para exibir canal vinculado + quota e o
   //      status "conectado (upload + analytics)".
-  // Demais tipos (e debug/admin do YouTube) mantêm o dialog de credencial —
-  // mesma superfície de API POST /api/contas/:id/conectar.
+  // Contas `youtube` NÃO têm caminho manual de credencial em lugar nenhum:
+  // o único fluxo é OAuth por redirect. O clique em "Conectar com Google"
+  // abre um passo-a-passo curto (pt-BR) que gerencia a expectativa da tela
+  // do Google e da escolha da conta antes do redirect sair da página.
+  // Demais tipos mantêm o dialog de credencial — mesma superfície de API
+  // POST /api/contas/:id/conectar.
 
-  const abrirConectar = useCallback(
-    (conta: ContaRow) => {
-      setFeedback(null)
-      if (conta.canalTipo === "youtube" && ehAdmin) {
-        // Guard as condições do dialog de escolha: sem alvo não há o que
-        // oferecer (OAuth ou credencial manual).
-        setModalConectar({ contaId: conta.id, contaLabel: conta.label, credencial: "" })
-        setModalDebug(true)
-        return
-      }
-      setModalConectar({ contaId: conta.id, contaLabel: conta.label, credencial: "" })
-    },
-    [ehAdmin],
-  )
+  const abrirConectar = useCallback((conta: ContaRow) => {
+    setFeedback(null)
+    setModalConectar({ contaId: conta.id, contaLabel: conta.label, credencial: "" })
+  }, [])
 
   /** OAuth YouTube: resolve a URL de consentimento e sai da página (redirect). */
   const iniciarOAuthYouTube = useCallback(
@@ -571,7 +561,6 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
       if (!bundle || ocupado !== null) return
       setOcupado(`oauth-${String(conta.id)}`)
       setFeedback(null)
-      setModalDebug(false)
       try {
         const resposta = await bundle.http.request<ResultadoAuthorize>(
           "GET",
@@ -772,6 +761,13 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
     [modalConectar, ocupado],
   )
 
+  /** O dialog de conexão alvo é youtube? Decide qual dos dois modais abre —
+   * YouTube → passo-a-passo OAuth exclusivo; demais tipos → credencial. */
+  const ehYoutubeDaConta = useCallback(
+    (contaId: number): boolean => contas.find((c) => c.id === contaId)?.canalTipo === "youtube",
+    [contas],
+  )
+
   // ---- Render ----------------------------------------------------------------
 
   return (
@@ -965,11 +961,11 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
         </DialogActions>
       </Dialog>
 
-      {/* Modal: Conectar (via secundária — mesma superfície POST /conectar).
-          Campos ÚNICOS de credencial, enviado só no POST; para contas youtube
-          o fluxo principal é o OAuth (dialog de escolha antes daqui). */}
+      {/* Modal: Conectar (não-youtube — única superfície com campo de
+          credencial). Contas YouTube nunca abrem este dialog: conectam por
+          OAuth exclusivo. Campos ÚNICOS de credencial, enviados só no POST. */}
       <Dialog
-        open={modalConectar !== null && modalDebug === false}
+        open={modalConectar !== null && !ehYoutubeDaConta(modalConectar.contaId)}
         onClose={() => setModalConectar(null)}
         maxWidth="xs"
         fullWidth
@@ -980,10 +976,6 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
             <Stack spacing={1.5} sx={{ mt: 0.5 }}>
               <Typography variant="body2" color="text.secondary" data-testid="conectar-alvo">
                 Conta: {modalConectar.contaLabel}
-              </Typography>
-              <Typography variant="caption" color="text.secondary" data-testid="aviso-debug-credencial">
-                Via secundária de debug/admin — o fluxo normal de contas YouTube é
-                "Conectar com Google" (OAuth, sem credencial no front).
               </Typography>
               <TextField
                 label="Credencial"
@@ -1017,26 +1009,35 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
         </DialogActions>
       </Dialog>
 
-      {/* Modal: escolha do fluxo de conexão da conta YouTube — OAuth Google
-          (padrão, redirect de página) ou credencial manual (debug/admin).
-          Abre antes do dialog de credencial; "Colar credencial" troca para o
-          modo credencial (mesma superfície POST /conectar). */}
+      {/* Modal: passo-a-passo DO ÚNICO fluxo das contas YouTube — OAuth por
+          redirect de página. Sem caminho alternativo: não existe campo nem
+          botão de credencial manual para YouTube em lugar nenhum. O texto
+          gerencia a expectativa ANTES de sair do painel: tela do Google +
+          escolha da conta que deseja conectar. */}
       <Dialog
-        open={modalConectar !== null && modalDebug === true}
-        onClose={() => {
-          setModalDebug(false)
-          setModalConectar(null)
-        }}
+        open={modalConectar !== null && ehYoutubeDaConta(modalConectar.contaId)}
+        onClose={() => setModalConectar(null)}
         maxWidth="xs"
         fullWidth
       >
-        <DialogTitle>Conectar conta YouTube</DialogTitle>
+        <DialogTitle>Conectar conta YouTube com o Google</DialogTitle>
         <DialogContent>
           {modalConectar && (
             <Stack spacing={1.5} sx={{ mt: 0.5 }}>
               <Typography variant="body2" color="text.secondary">
                 Conta: {modalConectar.contaLabel}
               </Typography>
+              <Alert severity="info" data-testid="aviso-fluxo-youtube">
+                Canal YouTube conecta exclusivamente pelo Google; não digitamos sua senha aqui.
+              </Alert>
+              {/* Passo-a-passo curto (pt-BR) exibido antes do redirect — sem ele,
+                  a saída repentina para accounts.google.com era confundida com
+                  o processo "confuso" relatado na tela de Contas. */}
+              <Stack component="ol" spacing={0.5} sx={{ pl: 2.5 }} data-testid="passos-conexao-google">
+                <Typography variant="body2">1. Você será levado ao Google.</Typography>
+                <Typography variant="body2">2. Faça login na conta que deseja conectar e autorize os acessos.</Typography>
+                <Typography variant="body2">3. Voltaremos automaticamente para esta lista, já conectado(a).</Typography>
+              </Stack>
               <Button
                 variant="contained"
                 startIcon={<LinkRoundedIcon />}
@@ -1048,20 +1049,11 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
                 data-testid="botao-conectar-google"
                 sx={{ minHeight: 44 }}
               >
-                {ocupado !== null && ocupado.startsWith("oauth-") ? "Abrindo Google…" : "Conectar com Google"}
-              </Button>
-              <Button
-                variant="text"
-                disabled={ocupado !== null}
-                onClick={() => setModalDebug(false)}
-                data-testid="botao-opcao-credencial"
-                sx={{ minHeight: 40 }}
-              >
-                Colar credencial manualmente (debug/admin)
+                {ocupado !== null && ocupado.startsWith("oauth-") ? "Abrindo Google…" : "Continuar para o Google"}
               </Button>
               <Typography variant="caption" color="text.secondary">
-                OAuth por redirect de página — funciona no celular sem pop-up bloqueado.
-                A credencial fica cifrada no cofre; nada dela passa por esta tela.
+                Redirect de página inteira — funciona no celular sem pop-up bloqueado.
+                A conexão fica cifrada no cofre; nenhuma senha sua passa por esta tela.
               </Typography>
             </Stack>
           )}
@@ -1070,10 +1062,11 @@ const ContasScreen: CustomScreenComponent = function ContasScreen(): ReactNode {
 
       <Divider sx={{ my: 2 }} />
       <Typography variant="caption" color="text.secondary" data-testid="rodape-regras">
-        Segredo só via cofre (ponteiro) · contas YouTube conectam por OAuth (redirect,
-        sem credencial no front); entrada manual é via secundária de debug/admin ·
-        expiração atualiza statusCredencial+verificadoEm · publicação automática é a
-        fase seguinte (UC-05).
+        Segredo só via cofre (ponteiro) · contas YouTube conectam exclusivamente pelo
+        Google (OAuth, redirect, sem campo de credencial) · demais tipos aceitam
+        credencial única enviada ao cofre · expiração atualiza
+        statusCredencial+verificadoEm · publicação automática é a fase seguinte
+        (UC-05).
       </Typography>
     </Box>
   )
