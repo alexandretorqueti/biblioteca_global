@@ -1,4 +1,4 @@
-import { configuracaoPorChave, MOTOR_CONFIGURACOES } from "../api/motor-configuracoes.catalog"
+import { chavePermitidaNoCatalogo, configuracaoPorChave, MOTOR_CONFIGURACOES } from "../api/motor-configuracoes.catalog"
 import { DEFAULT_TIMEZONE } from "../src/shared/timezone"
 
 describe("catálogo de configurações do motor", () => {
@@ -30,8 +30,10 @@ describe("catálogo de configurações do motor", () => {
   })
 
   it("expõe metadados suficientes para a tela editar cada valor", () => {
+    // Namespace operável do catálogo: chaves da tela usam prefixo "motor."; flags de
+    // governança do motor-v3 mantêm a grafia exata consumida pelo resolver (MOTOR_REVIEW_*).
     expect(MOTOR_CONFIGURACOES.every((config) =>
-      config.chave.startsWith("motor.") &&
+      chavePermitidaNoCatalogo(config.chave) &&
       ["number", "string", "boolean"].includes(config.tipo),
     )).toBe(true)
   })
