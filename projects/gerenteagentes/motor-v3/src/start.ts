@@ -65,7 +65,7 @@ import { DeployRepository } from './deploy/DeployRepository.js'
 import { dispatchDeployResultFallback } from './deploy/DeployResultCallback.js'
 import { RemoteBlueGreenDeployer } from './deploy/RemoteBlueGreenDeployer.js'
 import { BaselinePreflightRecovery, TestGateConsumer, TestGateJobReconciler, TestGateOrchestrator, TestGateService, TestRecoveryConsumer, WorkspaceEnvironmentPreparer } from './testing/index.js'
-import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, resolvePostDeployQueueName, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper } from './monitor/index.js'
+import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, resolvePostDeployQueueName, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper, SlotOwnershipWatchdog } from './monitor/index.js'
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
@@ -160,6 +160,8 @@ let postDeployVerifier: PostDeployVerifier | null = null
 let orphanCapacityQueueReconciler: OrphanCapacityQueueReconciler | null = null
 let orphanWorkWakeReconciler: OrphanWorkWakeReconciler | null = null
 let activeExecutionSweeper: ActiveExecutionSweeper | null = null
+// M3 blindagem blue/green: vigilância periódica de posse dos slots no host (alertas deduplicados; sem auto-ação).
+let slotOwnershipWatchdog: SlotOwnershipWatchdog | null = null
 let projectGenerationWorker: ProjectGenerationWorker | null = null
 let generationClaimReconciler: GenerationClaimReconciler | null = null
 // task-p2-1168 (GF9): reconciliador boot+ciclo da varredura base→feat. Cobre a
@@ -839,7 +841,9 @@ async function start() {
     )
     subtaskVerificationConsumer = new SubtaskVerificationConsumer(
       developmentRepository,
-      new GitVerificationIntegrator(worktreePreparer),
+      // Bloqueio 5343: o pool permite auditar (best-effort) o reset emergencial
+      // da integração de verificação via evento no outbox.
+      new GitVerificationIntegrator(worktreePreparer, undefined, pool),
       operationLogger,
       taskEvents,
     )
@@ -1135,6 +1139,16 @@ async function start() {
     const bootSweep = await activeExecutionSweeper.reconcile()
     console.log(`[Motor v3] Sweep no boot de execuções expiradas (monitor/postdeploy_monitor): removidas=${bootSweep.swept} restantes=${bootSweep.remainingExpired} reviewRemovidos=${bootSweep.reviewLeasesSwept} woken=${bootSweep.reviewWakesEmitted} urgentesLibertadas=${bootSweep.urgentLocksReleased} urgentesAuditadas=${bootSweep.urgentLockAuditsWritten}`)
     activeExecutionSweeper.start()
+    // Blindagem do deploy blue/green (tarefa blindagem-deploy-slots-1, subtarefa 3 — M3):
+    // vigilância periódica de posse dos slots no host. Verifica (a) todo container publicado nas portas do par pertencer a biblioteca-blue/biblioteca-green e (b) o holder vigente do lease motor_queue_leadership estar na cor ativa declarada pelo state file blue-green-state. Alertas deduplicados no chat da tarefa operacional + evento slot_ownership_violated; SEM auto-ação sobre containers/portas/lease. Transporte SSH canônico via MOTOR_DEPLOY_SSH_TARGET/MOTOR_DEPLOY_SSH_IDENTITY já repassadas ao serviço api pelo compose raiz (~l.106). Falha de transporte ⇒ log e adiamento silencioso; sem alvo/pool ⇒ inabitado com log explícito. Intervalo configurável via MOTOR_SLOT_WATCHDOG_INTERVAL_MS (default 5min); canal configurável via MOTOR_SLOT_WATCHDOG_TASK_EXTERNAL_ID (default task-p1-1336, a tarefa-mãe do incidente).
+    slotOwnershipWatchdog = new SlotOwnershipWatchdog({ pool, taskEvents })
+    const slotBootCheck = await slotOwnershipWatchdog.reconcile('boot_sweep')
+    if (slotBootCheck.violations.length > 0 || slotBootCheck.deferredReasons.length > 0) {
+      console.log(`[Motor v3] Slot-watchdog boot: violações=${slotBootCheck.violations.length} alertados=${slotBootCheck.alerted} adiado=${slotBootCheck.deferredReasons.join(',')}`)
+    } else {
+      console.log('[Motor v3] Slot-watchdog boot: posse dos slots OK')
+    }
+    slotOwnershipWatchdog.start()
     // Reconciliação única no boot: reenfileira tarefas/subtarefas pendentes
     // que não têm mensagem equivalente na fila (incidente 828).
     const taskReconciler = new TaskExecutionReconciler(pool)
@@ -2159,6 +2173,7 @@ async function stopDurableServices(): Promise<void> {
   readLoopGuards = null
   orphanCapacityQueueReconciler?.stop()
   orphanWorkWakeReconciler?.stop()
+  slotOwnershipWatchdog?.stop()
   setupCompletionSweeper?.stop()
   activeExecutionSweeper?.stop()
   projectGenerationWorker?.stop()

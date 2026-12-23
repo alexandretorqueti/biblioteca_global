@@ -20,10 +20,10 @@ O banco `core` contém usuários, projetos, vínculos e refresh tokens. Cada pro
 ```bash
 npm install --include=dev
 cp .env.example .env
-docker compose up -d --build
+./deploy.sh   # deploy blue/green canônico — NUNCA docker compose up cru na raiz (ver §10)
 ```
 
-Portas padrão no host: web `5174`, API `3003`, MySQL `3308`. Dentro do compose: web `80`, API `3001`, MySQL `3306`.
+Portas padrão no host por slot: blue web `5174`, API `3003`; green web `5175`, API `3004`; MySQL compartilhado `3308`. Dentro do compose: web `80`, API `3001`, MySQL `3306`.
 
 Validação obrigatória antes de concluir qualquer alteração:
 
@@ -129,6 +129,8 @@ O CRUD genérico aceita somente resources derivados do schema e exclui nomes res
 Teste que cria dados deve limpar seus resíduos mesmo se falhar. Nunca declare conclusão com teste ou build vermelho.
 
 ## 10. Containers e CI
+
+**Deploy blue/green:** a stack só sobe pelo protocolo oficial (`deploy.sh` → `projects/gerenteagentes/scripts/deploy-blue-green.sh`). Desde o incidente de 22/12/2026 as portas de cor da raiz exigem variáveis obrigatórias sem default (`API_HOST_PORT`/`MOTOR_HOST_PORT`/`WEB_HOST_PORT`) e identidade de cor (`COMPOSE_COLOR`); um `docker compose up` cru falha com erro intencional. Protocolo completo (vars, preflight M2, `--reclaim`, vigilância M3): [`docs/PROTOCOLO-DEPLOY-BLUE-GREEN.md`](./docs/PROTOCOLO-DEPLOY-BLUE-GREEN.md) · registro do incidente: [`docs/INCIDENTE-2026-12-22-DEPLOY-PARALELO.md`](./docs/INCIDENTE-2026-12-22-DEPLOY-PARALELO.md).
 
 O compose sobe MySQL, API e web. A API aplica migrations e seed idempotente antes de iniciar. O nginx do web encaminha `/api` para a API e serve fallback SPA. A CI executa typecheck, lint, migrations/seed em MySQL, testes, builds e builds Docker.
 

@@ -61,3 +61,5 @@ export {
 } from './ActiveExecutionSweeper.js'
 export { PostDeployPromptResolver, POSTDEPLOY_VERIFICATION_PROMPT_KEY, type PostDeployPromptMarkers, type ResolvedPostDeployPrompt } from './PostDeployPromptResolver.js'
 export { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployVerdictStatus, type PostDeployFinding, type PostDeployFindingSeverity } from './PostDeployVerdictParser.js'
+// Blindagem do deploy blue/green (tarefa blindagem-deploy-slots-1, subtarefa 3) — M3: vigilância de posse dos slots no host.
+export { SlotOwnershipWatchdog, SLOT_PORTAS, BLUE_GREEN_STATE_FILE_DEFAULT, SLOT_WATCHDOG_TASK_EXTERNAL_ID_DEFAULT, SLOT_WATCHDOG_INTERVAL_MS_DEFAULT, slotWatchdogMarker, parsePortHolders, detectViolations, buildInspectCommand, buildHostnameProbeCommand, createSshExecutorFromEnv, dbConfigFromEnv } from './slotOwnership.js'
