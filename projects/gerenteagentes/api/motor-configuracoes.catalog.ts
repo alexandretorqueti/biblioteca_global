@@ -2,13 +2,28 @@ import { DEFAULT_TIMEZONE, isValidTimezone } from "../src/shared/timezone"
 
 /**
  * Prefixos aceitos no catálogo. Regra geral: chaves operáveis da tela começam com
- * `motor.`; flags de governança do motor-v3 seguem a grafia exata lida pelo resolver
- * (`createGovernanceFlagResolver`, projects/gerenteagentes/motor-v3/src/governance/
- * RolloutPolicy.ts) — hoje apenas o bloco `MOTOR_REVIEW_*` (§6 da revisão, seed 0120).
+ * `motor.`; flags de governança do motor-v3 seguem a grafia exata lida pelo consumidor
+ * (resolver `createGovernanceFlagResolver`, projects/gerenteagentes/motor-v3/src/
+ * governance/RolloutPolicy.ts; gates diretos em motor_configuracoes). Exceções sem
+ * prefixo são listadas explicitamente em CHAVES_EXCECAO_CATALOGO e documentadas por
+ * entrada — ver auditoria ST2 da tarefa catalogo-config-flags-revisao-1:
+ * - MOTOR_SUBTASK_REVIEW_ENABLED → gate global da revisão (review/reviewFlags.ts);
+ * - governed_failure_* → pontos H1–H5 roteados pelo GovernedFailureHandler;
+ * - deploy_additive_hotspots / deterministic_hotspot_merge → fusão determinística de
+ *   hotspots aditivos (deploy/DeployRepository.ts); deploy_drain_threshold_minutes →
+ *   limiar do dreno de deploy (deploy/DeployDrainPolicy.ts).
  */
-const CATALOG_CHAVE_PREFIXES = ["motor.", "MOTOR_REVIEW_"] as const
+const CATALOG_CHAVE_PREFIXES = ["motor.", "MOTOR_"] as const
+
+/** Chaves fora dos prefixes acima que pertencem ao namespace operável do catálogo. */
+const CHAVES_EXCECAO_CATALOGO = [
+  "governed_failure_analysis_invalid_reply",
+  "governed_failure_analysis_model_fallback",
+  "governed_failure_analysis_terminal",
+] as const
 
 export function chavePermitidaNoCatalogo(chave: string): boolean {
+  if ((CHAVES_EXCECAO_CATALOGO as readonly string[]).includes(chave)) return true
   return CATALOG_CHAVE_PREFIXES.some((prefixo) => chave.startsWith(prefixo))
 }
 
@@ -101,8 +116,79 @@ export const MOTOR_CONFIGURACOES: readonly MotorConfiguracaoDefinicao[] = [
       "Permite que veredito reprovado da revisão bloqueie/devolva a entrega (evento review_verdict_rejected → correctiveContext na mesma sessão do dev). Risco explícito: com esta flag ligada, entregas podem ser bloqueadas por reprovação — avalie antes de ativar. Desligada (default), o launcher recebe 'unavailable' e nada é bloqueado (rollback sem deploy).",
     validar: (v) => typeof v === "boolean",
   },
+  // ── ST2 da tarefa catalogo-config-flags-revisao-1 (auditoria de flags fora do catálogo).
+  // Cada entrada abaixo tem consumidor real provado por grep no motor-v3/API; a lista completa
+  // das chaves que permanecem SÓ NO BANCO está documentada no bloco ao final deste arquivo.
+  {
+    chave: "MOTOR_SUBTASK_REVIEW_ENABLED",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Gate GLOBAL da revisão de subtarefas pelo analista (D3/§7 da revisão, docs/REVISAO-ANALISTA-SUBTAREFAS.md): com ela ligada o SubtaskExecutionConsumer constrói o callback e TODA execução de subtarefa passa pela sessão revisora antes da entrega. Custo quando ligada: mais chamadas de modelo por subtarefa e latência adicional na cadeia de análise. Desligada (default), nenhuma revisão é aberta — as flags MOTOR_REVIEW_* dos pontos §6 só têm efeito sobre uma execução já revisada. Consumidor: projects/gerenteagentes/motor-v3/src/review/reviewFlags.ts → execution/SubtaskExecutionConsumer.ts (isSubtaskReviewEnabled).",
+    validar: (v) => typeof v === "boolean",
+  },
+  {
+    chave: "governed_failure_analysis_terminal",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Liga o roteamento GOVERNADO (catálogo motor_events/motor_actions + GovernedFailureHandler) do ponto 'analysis_terminal' — falha terminal de recuperação de análise (E64; D5). Com a flag desligada, o AnalysisFailureBlocker legado decide sem catálogo. Não confundir com governed_failure_analysis_invalid_reply/_model_fallback/_timeout, que são pontos distintos da mesma família H1–H5. Consumidor: governance/GovernedFailureHandler.ts isEnabled(`governed_failure_${ponto}`); seed migration 0132.",
+    validar: (v) => typeof v === "boolean",
+  },
+  {
+    chave: "governed_failure_analysis_model_fallback",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Liga o roteamento governado do ponto 'analysis_model_fallback' — fallback de modelo na análise quando o modelo atual falha. Desligada (default), o caminho hardcoded da fila de análise decide. Ponto distinto das demais flags governed_failure_* da família H1–H5. Consumidor: governance/GovernedFailureHandler.ts isEnabled(`governed_failure_${ponto}`); seed migration 0134.",
+    validar: (v) => typeof v === "boolean",
+  },
+  {
+    chave: "governed_failure_analysis_invalid_reply",
+    tipo: "boolean",
+    valorPadrao: false,
+    regraValidacao: "booleano",
+    descricao:
+      "Liga o roteamento governado do ponto 'analysis_invalid_reply' — resposta inválida devolvida pelo analista. Desligada (default), o parser legado aplica retry/bloqueio hardcoded. Ponto distinto das demais flags governed_failure_* da família H1–H5. Consumidor: governance/GovernedFailureHandler.ts isEnabled(`governed_failure_${ponto}`); seed migration 0134.",
+    validar: (v) => typeof v === "boolean",
+  },
 ]
 
+// ── Chaves presentes em motor_configuracoes que PERMANECEM FORA DO CATÁLOGO ────────────────
+// Auditadas na ST2 da tarefa catalogo-config-flags-revisao-1 contra `SELECT chave, valor,
+// JSON_TYPE(valor)` do projeto_640 + grep de consumidor real. Classificação por grupo:
+//
+// [AMBIENTACAO/LEGADO] — zero consumidores no código; linhas residuais de seeds antigos ou
+//   infraestrutura externa; a tela nunca deve expô-las:
+// - deploy_additive_hotspots ............. ARRAY com caminhos de registro para fusão determinística;
+//                                           consumidor REAL (deploy/DeployRepository.additiveHotspotPaths)
+//                                           mas é lista estrutural editável via SQL/migration, não flag booleana.
+// - deterministic_hotspot_merge .......... gate booleano da MESMA feature (DeployRepository.isDeterministic-
+//                                           HotspotMergeEnabled); junto com a lista acima forma um par acoplado —
+//                                           decisão registrada: permanece fora do catálogo nesta tarefa (S3 decide
+//                                           se o escopo ampliado justifica movê-la).
+// - deploy_drain_threshold_minutes ....... inteiro lido por deploy/DeployDrainPolicy.evaluateDeployDrain e pelo
+//                                           claim (MySqlTaskCoordinatorRepository); tipo number fora do padrão S1/S2.
+// - motor.geracao.modelos ................ array CSV/lista de modelos usados pela cadeia de geração
+//                                           (generation/GenerationModelChain.ts) — estrutura de dados, não flag.
+// - governed_failure_* (DEZÁS SETE chaves restantes além das três acima: analysis_timeout,
+//   baseline_red, worker_exhausted, monitor_recovery_failed, deploy_dispatch_failed, deploy_failed,
+//   deploy_pre_gate_failed, promotion_conflict, queue_invalid_message, queue_max_attempts,
+//   verification_terminal_failure, subtask_terminal_failure, analysis_terminal_failure,
+//   deploy_member_conflict, deploy_gate_isolation, deploy_batch_blocked, deploy_invariant_failure,
+//   deploy_lock_busy, deploy_remote_failure, development_budget_exhausted, provider_config_unresolved,
+//   setup_*) ............................. pontos H1–H5 roteados pelo GovernedFailureHandler com a MESMA chave
+//                                           `governed_failure_<ponto>`; mantidas fora do catálogo nesta tarefa para
+//                                       não inflar o bloco sem decisão da integração — as três que estão no catálogo
+//                                           são as ligadas hoje em projeto_640 (decisão operacional vigente).
+//
+// [POSTDEPLOY_*] — NUNCA existem como linhas em motor_configuracoes; são exclusivamente ENVIRONMENT VARIABLES
+//   lidas via process.env em monitor/PostDeployVerifier.ts e start.ts (MOTOR_POSTDEPLOY_QUEUE,
+//   _MAX_CONCURRENT, _LANE_RETRY_DELAY_MS, _TIMEOUT_MS, _MAX_RETRIES, _MAX_CORRECTIONS,
+//   _TIMEOUT_CEILING_MS, _PREFETCH). Nada a registrar nem normalizar.
 export function configuracaoPorChave(chave: string): MotorConfiguracaoDefinicao | undefined {
   return MOTOR_CONFIGURACOES.find((configuracao) => configuracao.chave === chave)
 }
