@@ -52,7 +52,16 @@ describe('Subtarefa 3 — pós-deploy fora da cota do provider (evidência está
     expect(postDeploySource).toContain("POSTDEPLOY_MAX_CONCURRENT_ENV = 'MOTOR_POSTDEPLOY_MAX_CONCURRENT'")
     expect(postDeploySource).toContain("POSTDEPLOY_LANE_RETRY_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS'")
     // Guarda da lane conta apenas leases vivos de postdeploy_monitor.
-    expect(postDeploySource).toContain(`phase = 'postdeploy_monitor' AND expires_at > NOW()`)
+    // (subtarefa 3 — posdeploy-lane-full-backoff-1: a query ganhou alias e a
+    // exclusão de lease-zumbi ligada a verificação 'running' com heartbeat
+    // vencido — as três partes continuam literais na fonte.)
+    expect(postDeploySource).toContain(`WHERE mae.phase = 'postdeploy_monitor'`)
+    expect(postDeploySource).toContain(`AND mae.expires_at > NOW()`)
+    // Frescor (classe 567): lease presa a zumbi sem heartbeat dentro do prazo
+    // NÃO conta como ocupação — a lane libera no ciclo seguinte.
+    expect(postDeploySource).toContain(`SELECT 1 FROM motor_postdeploy_verifications pv`)
+    expect(postDeploySource).toContain(`pv.heartbeat_at IS NOT NULL`)
+    expect(postDeploySource).toContain(`pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`)
     expect(postDeploySource).toContain('>= this.maxConcurrent')
     // Corrida: claim pendente desfeito atomicamente + reemissão adiada.
     expect(postDeploySource).toContain(`status = 'pending'`)

@@ -31,12 +31,21 @@ import type { QueueMessage } from '../src/queue/index.js'
  *
  * Correção (opção "idempotente/sem acúmulo" da descrição da tarefa):
  * (1) o prefixo 'lane-full-' é REMOVIDO do execution_id antes de compor o
- *     novo id (stripLaneFullPrefix) — retries consecutivos não empilham;
+ *     novo id (stripLaneFullPrefix + stripLaneFullTail) — retries
+ *     consecutivos não empilham prefixo nem cauda;
  * (2) message_id/execution_id/correlation_id/causation_id da mensagem adiada
  *     passam pelo truncate por bytes (truncateIdUtf8, mesmo padrão do
- *     truncateResultadoUtf8), preservando o prefixo e a cauda única
- *     (Date.now + random) que garante unicidade para as chaves
- *     motor_outbox_message_id_unique e motor_outbox_logical_key_unique.
+ *     truncateResultadoUtf8); subtarefa 5 substituiu a cauda volátil
+ *     (Date.now+random) pela chave de idempotência `lane-full-i<batch>-d<estado>`:
+ *     conteúdo equivalente ⇒ MESMA linha no outbox (REARMADA via ON DUPLICATE
+ *     KEY sobre a chave única type+task_id+correlation_id da 0094, com
+ *     defer_count +1 e cauda `-n<passo>` fresca para o dedupe do consumidor);
+ *     transições visíveis (motivo/extraTokens) produzem `d<estado>` diferente.
+ *
+ * Critérios da subtarefa 5 cobertos aqui: após N ciclos lane-full do MESMO
+ * batch existe UMA ÚNICA linha de adiamento no outbox (sem acúmulo por ciclo);
+ * nenhum id empilha prefixo 'lane-full-' nem estoura varchar(200) (proteção do
+ * incidente 17/12 preservada mesmo com id-semente já no teto).
  *
  * SUÍTE DE AMBIENTE: MySQL real via database scratch isolada; falha alto sem
  * MySQL (mesmo padrão de postdeploy-lane-capacity-mysql.test.ts).
@@ -97,12 +106,16 @@ describe('reemitLaneFull — ids ≤ 200 bytes sem acúmulo de prefixo lane-full
         await pool.query(statement)
       }
     }
-  })
+    // Teto explícito ≥240s (padrão canônico, baseline-fix f7f972ad): CREATE
+    // DATABASE scratch + schema sob carga do gate (MySQL compartilhado)
+    // estoura o hookTimeout global de 60s do pacote.
+  }, 240_000)
 
   afterAll(async () => {
     if (pool) await pool.end().catch(() => undefined)
     if (scratch) await dropScratchDatabase(scratch.admin, scratch.database).catch(() => undefined)
-  })
+    // Mesmo teto do beforeAll: DROP em banco com FKs pode demorar sob carga.
+  }, 240_000)
 
   function buildVerifier(opts: { laneRetryDelayMs?: number } = {}): PostDeployVerifier {
     const worker = { executeTask: async () => ({ success: true, response: '', attempts: 1, model: 'test-model', error: null }) } as never
@@ -165,10 +178,17 @@ describe('reemitLaneFull — ids ≤ 200 bytes sem acúmulo de prefixo lane-full
     expect(seedExecutionId.length).toBeGreaterThan(180)
 
     // Limpa resíduo de runs anteriores no scratch (a linha pending de outro
-    // teste impediria o claim e desviaria o fluxo).
-    await pool.query(`DELETE FROM motor_postdeploy_verifications WHERE batch_id = ?`, [batchId])
-    await pool.query(`DELETE FROM motor_outbox WHERE execution_id LIKE ?`, [`lane-full-ovf1-%`])
+    // teste impediria o claim e desviaria o fluxo). A base do id embute o
+    // execution_id original (marcador 'ovf1' na semente), então o padrão
+    // 'lane-full-ovf1-%' continua sendo a âncora de limpeza (subtarefa 5).
+    const cleanupIds = async (): Promise<void> => {
+      await pool.query(`DELETE FROM motor_outbox WHERE execution_id LIKE ?`, [`lane-full-ovf1-%`])
+      await pool.query(`DELETE FROM motor_postdeploy_verifications WHERE batch_id = ?`, [batchId])
+    }
+    await cleanupIds()
 
+    let firstCorrelationId = ''
+    let previousDeferredId = ''
     const verifier = buildVerifier({ laneRetryDelayMs: 60_000 })
     // Lease vivo de OUTRA auditoria ocupa a única vaga da lane (maxConcurrent
     // default=1): todo handle() cai na guarda de lane cheia → reemissão.
@@ -188,6 +208,21 @@ describe('reemitLaneFull — ids ≤ 200 bytes sem acúmulo de prefixo lane-full
       }
       // Prefixo preservado (evidência de auditoria).
       expect(row!.executionId.startsWith(LANE_FULL_PREFIX)).toBe(true)
+      // Subtarefa 5 — deduplicação real por batch+fase: a CHAVE LÓGICA
+      // (correlation_id) é estável entre ciclos equivalentes, então existe
+      // UMA linha rearmada; a identidade do ciclo (message_id) carrega cauda
+      // `-n<passo>` FRESCA por ciclo — necessária porque o dedupe do
+      // consumidor é por message_id, e linhas publicadas ficam no outbox
+      // (histórico) — ids idênticos fariam a retomada legítima ser engolida.
+      if (cycle > 1) {
+        expect(row!.correlationId).toBe(firstCorrelationId)
+        expect(row!.messageId).not.toBe(previousDeferredId)
+        expect(row!.messageId.endsWith(`-n${cycle - 1}`)).toBe(true)
+      } else {
+        firstCorrelationId = row!.correlationId ?? ''
+        expect(row!.messageId.endsWith('-n0')).toBe(true)
+      }
+      previousDeferredId = row!.messageId
       // Sem acúmulo: o id NÃO contém prefixo duplicado (pré-fix acumularia
       // 'lane-full-lane-full-...' a cada ciclo).
       expect(row!.executionId.indexOf(LANE_FULL_PREFIX, LANE_FULL_PREFIX.length)).toBe(-1)
@@ -200,18 +235,25 @@ describe('reemitLaneFull — ids ≤ 200 bytes sem acúmulo de prefixo lane-full
       }
     }
 
-    // Cada ciclo gerou UMA reemissão nova (unicidade garantida pela cauda
-    // Date.now+random — sem colisão com as chaves únicas do outbox). O
-    // marcador 'ovf1' distingue as linhas deste teste das de outros.
-    const [countRows] = await pool.query<Array<{ total: number | string }>>(
-      `SELECT COUNT(*) AS total FROM motor_outbox WHERE destination_queue = 'motor.postdeploy' AND execution_id LIKE ?`,
-      [`lane-full-ovf1-%`],
+    // Subtarefa 5 da tarefa posdeploy-lane-full-backoff-1 — SEM ACÚMULO:
+    // a cadeia inteira carrega o MESMO batchId ⇒ MESMA chave lógica ⇒ os
+    // ${CYCLES} ciclos rearmam UMA ÚNICA linha no motor_outbox (ON DUPLICATE
+    // KEY UPDATE: timestamp futuro renovado, status 'pending', defer_count +1)
+    // — antes da correção cada ciclo gerava uma linha NOVA (cauda
+    // Date.now+random única por definição) e o loop lane-cheia inundava
+    // motor_outbox + motor_operation_log (incidente c913c9b8, 23/12).
+    const [countRows] = await pool.query<Array<{ total: number | string; defer_count: number | string }>>(
+      `SELECT COUNT(*) AS total, MAX(defer_count) AS defer_count FROM motor_outbox
+        WHERE destination_queue = 'motor.postdeploy' AND execution_id LIKE ?`,
+      ['lane-full-ovf1-%'],
     )
-    expect(Number(countRows[0]?.total ?? 0)).toBe(CYCLES)
+    expect(Number(countRows[0]?.total ?? 0)).toBe(1)
+    // Após 4 ciclos a linha está com defer_count = 3 (um incremento por
+    // reemissão redundante; o primeiro ciclo INSERT-a com 0).
+    expect(Number(countRows[0]?.defer_count ?? -1)).toBe(CYCLES - 1)
 
     await pool.query(`DELETE FROM motor_active_executions WHERE execution_id = 'lease-overflow'`)
-    await pool.query(`DELETE FROM motor_outbox WHERE execution_id LIKE ?`, [`lane-full-ovf1-%`])
-    await pool.query(`DELETE FROM motor_postdeploy_verifications WHERE batch_id = ?`, [batchId])
+    await cleanupIds()
   })
 
 })
