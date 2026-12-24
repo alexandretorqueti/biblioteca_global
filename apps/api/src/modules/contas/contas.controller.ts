@@ -12,7 +12,10 @@
  * - `POST /api/contas/:id/conectar` (admin): body `{ credencial }` (token ou
  *   JSON OAuth da fase v1 — OAuth real é t13). Cifra no cofre via
  *   `CofreService.colocar` com a chave canônica `conta/<id>/oauth`; a conta
- *   recebe o PONTEIRO. Resposta: metadados do segredo + conta sem segredo.
+ *   recebe o PONTEIRO. Resposta: metadados do segredo + conta SEM o segredo.
+ *   Exceção (guard-rail H1, tarefa p17-1350): conta `canalTipo=youtube` é
+ *   RECUSADA com 400 estático — YouTube conecta somente via OAuth
+ *   (`/api/contas/:id/youtube/authorize`), nunca por credencial manual.
  * - `POST /api/contas/:id/desconectar` (admin): status `desconectada`,
  *   ponteiro null, `verificadoEm` now; entrada órfã no cofre permanece
  *   (expurgo é do fluxo OAuth — t13; decisão registrada no service).
@@ -47,6 +50,7 @@ import {
   ValorSegredoInvalidoError,
 } from "../cofre/cofre-tipos"
 import {
+  ErroConexaoManualYouTube,
   ErroContaNaoEncontrada,
   ErroCorridaEstado,
   ErroCredencialInvalida,
@@ -87,6 +91,9 @@ function corpoCredencial(corpo: unknown): unknown {
 /** Erros de domínio → HTTP com mensagem estática (zero material de segredo). */
 function paraHttp(erro: unknown): HttpException {
   if (erro instanceof ErroCredencialInvalida) return new BadRequestException(erro.message)
+  // H1 (p17-1350): credencial manual recusada para youtube — 400 estático,
+  // mensagem fixa do domínio (zero eco do body).
+  if (erro instanceof ErroConexaoManualYouTube) return new BadRequestException(erro.message)
   if (erro instanceof ErroContaNaoEncontrada || erro instanceof SegredoNaoEncontradoError) {
     return new NotFoundException(erro.message)
   }

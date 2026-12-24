@@ -13,7 +13,7 @@
  *    TODOS os resultados (conectada/expirada/erro), inclusive na falha.
  * 3. Conta sem ponteiro (ou ponteiro órfão/ilegível) → `erro` com status
  *    persistido; o ponteiro não é tocado pelo teste.
- * 4. Duas contas youtube no mesmo lote → status independentes.
+ * 4. Duas contas do mesmo tipo no mesmo lote → status independentes.
  * 5. Canary: segredo ausente de resposta, erro, auditoria e logs do fluxo.
  * 6. Estrutura genérica: interface + registry multi-provider por canalTipo
  *   (específico vence curinga; t13 pluga sem refatorar), testador que lança
@@ -88,7 +88,10 @@ const dormir = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 function contaFixtura(par: Partial<LinhaConta> & { id: number }): LinhaConta {
   return {
-    canalTipo: "youtube",
+    // Default não-youtube: após o guard-rail H1 (p17-1350) conta youtube não
+    // conecta por credencial manual; os seeds deste spec usam a via manual
+    // genérica, que segue válida para os demais canais da fase v1.
+    canalTipo: "instagram",
     label: `Conta ${String(par.id)}`,
     scopes: null,
     statusCredencial: null,
@@ -271,7 +274,7 @@ describe("persistência do resultado em TODOS os desfechos", () => {
   })
 })
 
-// ── 4. duas contas youtube no mesmo lote ──────────────────────────────────
+// ── 4. duas contas do mesmo tipo no mesmo lote ──────────────────────────────
 
 describe("multi-conta no mesmo lote — resultados independentes", () => {
   it("conta 1 conectada e conta 2 expirada no mesmo Promise.all, sem contaminação", async () => {

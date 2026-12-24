@@ -188,3 +188,28 @@ describe("contrato geracao.plano_ou_perguntas", () => {
     }
   })
 })
+
+describe("monitor.verificacao_pos_deploy no catálogo (defeito confirmado pela verificação 1347)", () => {
+  const entry = AGENT_PROMPT_CATALOG.find((item) => item.key === "monitor.verificacao_pos_deploy")
+
+  it("existe no catálogo com agente, situação, origem e marcadores canônicos", () => {
+    expect(entry).toBeDefined()
+    expect(entry!.agentType).toBe("monitor")
+    expect(entry!.situation).toBe("verificacao_pos_deploy")
+    expect(entry!.source).toBe("motor-v3/src/monitor/PostDeployVerifier.ts#runVerification")
+    expect(entry!.markers).toEqual(["**BATCHID**", "**TAREFAS**", "**COMMITS**", "**TESTRUNS**", "**DIAGNOSTICOS**"])
+  })
+
+  it("entra no seed derivado do catálogo com os mesmos marcadores", () => {
+    const seeded = PROMPTS_AGENTES_SEED.find((item) => item.chave === "monitor.verificacao_pos_deploy")
+    expect(seeded).toBeDefined()
+    expect(seeded!.tipoAgente).toBe("monitor")
+    expect(seeded!.situacao).toBe("verificacao_pos_deploy")
+    expect(seeded!.marcadores).toEqual([...entry!.markers])
+  })
+
+  it("texto do catálogo ensina o protocolo de conclusão ::DONE:: (migration 0137)", () => {
+    expect(entry!.prompt).toContain("::DONE::")
+    expect(entry!.prompt).toContain("VEREDITO: CONSISTENTE | INCONGRUENTE | INCONCLUSIVO")
+  })
+})
