@@ -109,13 +109,15 @@ describe('reemitLaneFull — ids ≤ 200 bytes sem acúmulo de prefixo lane-full
     // Teto explícito ≥240s (padrão canônico, baseline-fix f7f972ad): CREATE
     // DATABASE scratch + schema sob carga do gate (MySQL compartilhado)
     // estoura o hookTimeout global de 60s do pacote.
-  }, 240_000)
+    // 240s → 300s (baseline cockpit-v2-migracao-1, 2026-12-24): alinhado ao
+    // hookTimeout global — 240s estourou no gate completo (hook timed out).
+  }, 300_000)
 
   afterAll(async () => {
     if (pool) await pool.end().catch(() => undefined)
     if (scratch) await dropScratchDatabase(scratch.admin, scratch.database).catch(() => undefined)
     // Mesmo teto do beforeAll: DROP em banco com FKs pode demorar sob carga.
-  }, 240_000)
+  }, 300_000)
 
   function buildVerifier(opts: { laneRetryDelayMs?: number } = {}): PostDeployVerifier {
     const worker = { executeTask: async () => ({ success: true, response: '', attempts: 1, model: 'test-model', error: null }) } as never

@@ -72,7 +72,10 @@ describe('loadFeatureContextData — regressão MySQL real (t.status inexistente
        (9005, 1, 's1', 'verified'),
        (9005, 2, 's2', 'cancelled')`,
     )
-  }, 180_000)
+  // 180s → 300s (baseline cockpit-v2-migracao-1, 2026-12-24): o hook aplica
+  // schema scratch sob o mesmo MySQL dos gates irmãos; 180s estourou no gate
+  // completo (hookTimeout global já é 300s — este teto explícito o anulava).
+  }, 300_000)
 
   afterAll(async () => {
     await pool?.end().catch(() => undefined)

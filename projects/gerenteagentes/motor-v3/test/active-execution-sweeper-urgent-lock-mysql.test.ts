@@ -117,7 +117,11 @@ describe('ActiveExecutionSweeper — lock urgente órfã (MySQL real, collation 
     )
     expect(String(check[0]!.col)).toBe('utf8mb4_general_ci')
     expect(String(check[0]!.col_external_id)).toBe('utf8mb4_unicode_ci')
-  }, 120_000)
+    // 120s → 300s (baseline cockpit-v2-migracao-1, 2026-12-24): o beforeAll
+    // mede ~113s SOZINHO (25 CREATE TABLE do applyScratchSchema a ~1–4s sob o
+    // I/O degradado pós-reboot do host) — qualquer irmã concorrente no mesmo
+    // MySQL estourava o teto explícito antes do global (vitest.config.ts).
+  }, 300_000)
 
   afterAll(async () => {
     await pool?.end().catch(() => undefined)
