@@ -17,29 +17,83 @@ interface TarefaExistente {
   descricao: string | null
 }
 
+/** Linha devolvida por `buscarCorrecaoEmAberto` (join tarefa↔evento↔correção). */
+interface CorrecaoEmAberto {
+  ocorrenciaId: number
+  ocorrenciaExternalId: string | null
+  correcaoId: number
+  correcaoExternalId: string | null
+  correcaoProjetoId: number
+  correcaoTitulo: string
+  correcaoDescricao: string | null
+}
+
 interface Cenario {
   projeto?: ProjetoCaptado
   existente?: TarefaExistente
+  /** undefined/sem linha = nenhuma correção vinculada em aberto. */
+  correcaoEmAberto?: CorrecaoEmAberto
+  /** affectedRows do UPDATE do evento canônico (0 = primeira reincidência). */
+  updateAffectedRows?: number
   idInserido?: number
 }
 
 /**
- * Fábrica falsa com o mínimo da cadeia do drizzle usada pelo repositório:
- * dois `select().from().where().limit()` (projeto captado e ocorrência ativa)
- * e um `insert().values().$returningId()`.
+ * Fábrica falsa com o mínimo das cadeias do drizzle usadas pelo repositório:
+ * três selects encadeáveis (projeto captado, ocorrência ativa e o join
+ * correção-em-aberto com `innerJoin`), o `update().set().where().orderBy().limit()`
+ * da contagem (resolve em `[{ affectedRows }]`), o `insert().values().$returningId()`
+ * da detecção e o `execute(sql)` do INSERT...SELECT idempotente do evento de
+ * reincidência.
  */
 function criarCenario(cenario: Cenario) {
-  const resultados: unknown[][] = [[cenario.projeto], [cenario.existente]]
+  const selecoes: unknown[][] = [
+    [cenario.projeto],
+    [cenario.existente],
+    cenario.correcaoEmAberto === undefined ? [] : [cenario.correcaoEmAberto],
+  ]
+  const atualizacoes: Array<Record<string, unknown>> = []
+  const executados: unknown[] = []
   const inseridos: Array<Record<string, unknown>> = []
 
+  /** Cadeia select genérica: resolve (uma única vez) no primeiro await/then. */
+  const cadeiaSelect = () => {
+    let promessa: Promise<unknown[]> | null = null
+    const resolver = () => (promessa ??= Promise.resolve(selecoes.shift() ?? []))
+    const obj: Record<string, unknown> = {
+      then: (
+        resolve: (valor: unknown[]) => void,
+        rejeitar?: (erro: unknown) => void,
+      ) => resolver().then(resolve, rejeitar),
+    }
+    for (const passo of ["from", "innerJoin", "where", "orderBy", "limit"]) {
+      obj[passo] = () => obj
+    }
+    return obj
+  }
+
   const db = {
-    select: () => ({
-      from: () => ({
-        where: () => ({
-          limit: async () => resultados.shift() ?? [],
-        }),
-      }),
-    }),
+    select: () => cadeiaSelect(),
+    update: () => {
+      let valores: Record<string, unknown> = {}
+      const obj: Record<string, unknown> = {
+        set: (novo: Record<string, unknown>) => {
+          valores = novo
+          return obj
+        },
+        then: (
+          resolve: (valor: unknown[]) => void,
+          rejeitar?: (erro: unknown) => void,
+        ) => {
+          atualizacoes.push(valores)
+          return Promise.resolve([
+            { affectedRows: cenario.updateAffectedRows ?? 0 },
+          ]).then(resolve, rejeitar)
+        },
+      }
+      for (const passo of ["where", "orderBy", "limit"]) obj[passo] = () => obj
+      return obj
+    },
     insert: () => ({
       values: (valores: Record<string, unknown>) => {
         inseridos.push(valores)
@@ -49,6 +103,10 @@ function criarCenario(cenario: Cenario) {
         }
       },
     }),
+    execute: async (consulta: unknown) => {
+      executados.push(consulta)
+      return [{ affectedRows: 1 }]
+    },
   }
 
   const factory = { obter: vi.fn(async () => db) }
@@ -58,6 +116,8 @@ function criarCenario(cenario: Cenario) {
     ),
     obter: factory.obter,
     inseridos,
+    executados,
+    atualizacoes,
   }
 }
 
@@ -188,5 +248,106 @@ describe("GestaoGlobalTasksRepository — tarefas de erro", () => {
     const titulo = String((inseridos[0] ?? {}).titulo)
     expect(titulo.length).toBeLessThanOrEqual(200)
     expect(titulo.startsWith("Detecção automática de Erro: GET /api/taqui/")).toBe(true)
+  })
+})
+
+describe("GestaoGlobalTasksRepository — reincidência enquanto a correção está em aberto (subtarefa 4)", () => {
+  const CORRECAO: CorrecaoEmAberto = {
+    ocorrenciaId: 1347,
+    ocorrenciaExternalId: null,
+    correcaoId: 9001,
+    correcaoExternalId: "task-p7-via-task-1347",
+    correcaoProjetoId: 7,
+    correcaoTitulo: "Corrigir 400 em GET /api/gerenteagentes/prompts",
+    correcaoDescricao: "Tarefa de correção criada automaticamente pelo Motor",
+  }
+
+  const ENTRADA = {
+    projetoId: 6611,
+    endpoint: "GET /api/gerenteagentes/prompts",
+    method: "get",
+    status: 400,
+    message: "linha fora do catálogo no catálogo de prompts",
+  }
+
+  it("absorve a reincidência na correção em aberto sem criar nenhuma tarefa", async () => {
+    const { repository, inseridos, executados, atualizacoes } = criarCenario({
+      projeto: PROJETO_TAQUI,
+      correcaoEmAberto: CORRECAO,
+      updateAffectedRows: 1,
+    })
+
+    const tarefa = await repository.criarTarefaErro(ENTRADA)
+
+    // Nenhuma tarefa nova (detecção nem correção) — nem INSERT do evento
+    // (o evento canônico já existia e foi incrementado pelo UPDATE).
+    expect(inseridos).toHaveLength(0)
+    expect(executados).toHaveLength(0)
+    expect(atualizacoes).toHaveLength(1)
+    // A ocorrência "vive" na correção: retorno aponta para ela.
+    expect(tarefa).toEqual({
+      id: CORRECAO.correcaoId,
+      projetoId: CORRECAO.correcaoProjetoId,
+      titulo: CORRECAO.correcaoTitulo,
+      descricao: CORRECAO.correcaoDescricao,
+    })
+  })
+
+  it("primeira reincidência registra o evento via INSERT idempotente (update sem linhas)", async () => {
+    const { repository, inseridos, executados, atualizacoes } = criarCenario({
+      projeto: PROJETO_TAQUI,
+      correcaoEmAberto: CORRECAO,
+      updateAffectedRows: 0,
+    })
+
+    const tarefa = await repository.criarTarefaErro(ENTRADA)
+
+    expect(inseridos).toHaveLength(0) // nenhuma TAREFA nova
+    expect(atualizacoes).toHaveLength(1) // tentativa de incremento
+    expect(executados).toHaveLength(1) // INSERT ... SELECT ... WHERE NOT EXISTS
+    expect(tarefa?.id).toBe(CORRECAO.correcaoId)
+  })
+
+  it("sem correção vinculada em aberto, a criação de nova detecção segue normal", async () => {
+    const { repository, inseridos, atualizacoes } = criarCenario({
+      projeto: PROJETO_TAQUI,
+      correcaoEmAberto: undefined,
+      idInserido: 77,
+    })
+
+    const tarefa = await repository.criarTarefaErro(ENTRADA)
+
+    expect(atualizacoes).toHaveLength(0)
+    expect(inseridos).toHaveLength(1)
+    expect(inseridos[0]).toMatchObject({
+      projetoId: 7,
+      titulo: tituloTarefaErro("GET /api/gerenteagentes/prompts"),
+      tipo: "verificacao",
+    })
+    expect(tarefa?.id).toBe(77)
+  })
+
+  it("ocorrência ainda ativa deduplica antes de qualquer checagem de reincidência", async () => {
+    const existente: TarefaExistente = {
+      id: 42,
+      projetoId: 7,
+      titulo: tituloTarefaErro("GET /api/gerenteagentes/prompts"),
+      descricao: "ocorrência em aberto",
+    }
+    const { repository, inseridos, atualizacoes, executados } = criarCenario({
+      projeto: PROJETO_TAQUI,
+      existente,
+      correcaoEmAberto: CORRECAO,
+      updateAffectedRows: 1,
+    })
+
+    const tarefa = await repository.criarTarefaErro(ENTRADA)
+
+    // Com verificação ativa, o comportamento vigente é preservado: dedup para a
+    // ocorrência — a correção NÃO recebe reincidência nesta etapa.
+    expect(tarefa).toEqual(existente)
+    expect(inseridos).toHaveLength(0)
+    expect(atualizacoes).toHaveLength(0)
+    expect(executados).toHaveLength(0)
   })
 })
