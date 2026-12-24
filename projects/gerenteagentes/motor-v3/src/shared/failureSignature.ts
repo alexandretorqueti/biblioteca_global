@@ -192,6 +192,109 @@ export interface StableErrorSignatureInput {
   text?: string | null
 }
 
+/**
+ * Assinatura de ADIAMENTO lane-full com material extra opcional (subtarefa 5 —
+ * tarefa posdeploy-lane-full-backoff-1): além da classe/motivo/texto,
+ * tokens extras do estado visível entram no MESMO hash canônico.
+ *
+ * Diferente de `computeStableErrorSignature`: os tokens NÃO passam pelo
+ * classificador de falha ('unknown' não entra — seria um token fixo que só
+ * mascaria a variação real). A assinatura é usada como chave de idempotência
+ * da reemissão adiada no motor_outbox: conteúdo equivalente ⇒ mesma chave ⇒ a
+ * linha pendente existente é reaproveitada em vez de acumular uma nova a cada
+ * ciclo (~5s) de lane cheia. Conteúdo diferente ⇒ cauda única na chave ⇒ novas
+ * linhas preservadas (unicidade quando o conteúdo realmente difere).
+ */
+export interface LaneFullDeferSignatureInput extends StableErrorSignatureInput {
+  /**
+   * Material EXTRA do estado visível da classe (subtarefa 5): tokens que
+   * mudam a chave quando o estado muda (transições stale/exaustão etc.) sem
+   * duplicar lógica fora deste módulo.
+   */
+  extraTokens?: ReadonlyArray<string | null | undefined>
+}
+
+/**
+ * Identidade canônica do batch para a chave de idempotência da reemissão adiada
+ * por lane cheia (subtarefa 5 da tarefa posdeploy-lane-full-backoff-1).
+ *
+ * A base do id Diferido PRECISA ser estável por batch: se derivasse do
+ * execution_id encadeado (reemit sobre reemit), cada ciclo produziria uma base
+ * diferente — mesmo assinatura determinística não colidiria e o outbox acumularia
+ * uma linha NOVA por ciclo (~5s em produção; incidente c913c9b8). Ancorando em
+ * `taskId|batchId` + estado visível, ciclos equivalentes geram EXATAMENTE a mesma
+ * chave ⇒ ON DUPLICATE KEY UPDATE absorve/reutiliza a linha pendente.
+ */
+/**
+ * Normaliza um id de linha para uso como âncora em ids compostos (subtarefa 5):
+ * só `[a-z0-9]`, minúsculo, sem separadores — o resultado é estável por lote e
+ * não carrega caracteres que confundam a leitura do id composto.
+ */
+export function normalizeAnchorToken(value: unknown): string {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(0, LANE_FULL_ANCHOR_TOKEN_MAX)
+}
+
+/** Teto da âncora normalizada (ver `normalizeAnchorToken`). */
+const LANE_FULL_ANCHOR_TOKEN_MAX = 48
+
+/**
+ * Base canônica da chave de reemissão adiada por lane cheia (subtarefa 5).
+ *
+ * A base PRECISA ser estável por batch: se derivasse do execution_id encadeado
+ * (reemit sobre reemit), cada ciclo produziria uma base diferente — mesmo com
+ * assinatura determinística as chaves nunca colidiriam e o outbox acumularia
+ * uma linha NOVA por ciclo (~5s em produção; incidente c913c9b8). Ancorando em
+ * tokens normalizados de taskId+batchId + estado visível, ciclos equivalentes
+ * geram EXATAMENTE a mesma chave ⇒ ON DUPLICATE KEY UPDATE absorve/reutiliza a
+ * linha pendente.
+ */
+export function computeLaneFullDeferBase(input: {
+  taskId?: string | null
+  batchId?: string | null
+}): string {
+  const t = normalizeAnchorToken(input.taskId ?? '')
+  const b = normalizeAnchorToken(input.batchId ?? '')
+  return `${t}|${b}`
+}
+
+/**
+ * Assinatura determinística de ADIAMENTO por lane cheia (subtarefa 5 — tarefa
+ * posdeploy-lane-full-backoff-1): hash SHA1 estável dos tokens normalizados
+ * `[a-z0-9_]` da classe + motivo + texto (+ extras), ordenados canonicamente.
+ * Ver `LaneFullDeferSignatureInput` para o contrato completo.
+ */
+export function computeLaneFullDeferSignature(input: LaneFullDeferSignatureInput): string {
+  const categoryToken = normalizeStableClassToken(input.category)
+  const blockReasonToken = normalizeStableClassToken(input.blockReason)
+  // Texto SEM classificador de falha: apenas as palavras alfanuméricas do
+  // próprio texto entram. Repetição não muda a assinatura (conjunto único):
+  // reemissões equivalentes cujos ids carregam contadores/cascais voláteis
+  // colapsam na MESMA chave — é isso que permite reaproveitar a linha pendente
+  // no outbox em vez de acumular uma nova por ciclo (~5s) de lane cheia.
+  const uniqueTextTokens = Array.from(new Set(
+    String(input.text ?? '')
+      .toLowerCase()
+      .replace(STABLE_TOKEN_RE, '_')
+      .split('_'),
+  ).values())
+    .filter(token => token.length > 0)
+    .sort()
+  // Tokens extras do estado visível (subtarefa 5): mesmo tratamento — conjunto
+  // único ordenado; mudam a chave apenas quando o estado realmente muda.
+  const extraTokens = Array.from(new Set(
+    (input.extraTokens ?? [])
+      .map(token => String(token ?? '').toLowerCase().replace(STABLE_TOKEN_RE, '_'))
+      .flatMap(token => token.split('_')),
+  ).values())
+    .filter(token => token.length > 0)
+    .sort()
+  const parts = [categoryToken, blockReasonToken, ...uniqueTextTokens, ...extraTokens].filter(Boolean).sort()
+  return createHash('sha1').update(parts.join('|')).digest('hex')
+}
+
 const STABLE_TOKEN_RE = /[^a-z0-9_]+/g
 
 
