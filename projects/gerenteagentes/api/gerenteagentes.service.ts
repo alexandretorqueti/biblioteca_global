@@ -1135,6 +1135,17 @@ export class GerenteAgentesService {
    * GET motor-v3/tarefas/:taskId/solucoes — soluções aplicadas na tarefa ou nas
    * subtarefas dela, com resumo do par erro→solução (alimenta o detalhe do Mapa
    * de agentes). Tarefa sem registros retorna lista vazia (não é erro).
+   *
+   * Semântica do chip "já resolvia este problema N vezes" da tela (decisão
+   * explícita da descrição da tarefa monitor-solucoes-contagem-reuso-1,
+   * subtarefa 4): exibe SEMPRE as resoluções ANTERIORES desta classe,
+   * EXCLUINDO a ocorrência atual que originou esta aplicação. O campo aditivo
+   * `resolucoes_anteriores` materializa esse número por linha:
+   * - reuso (`used_existing=1`): o catálogo já incrementou a linha no momento
+   *   do reuso (subtarefa 2), logo `resolved_count` inclui a ocorrência atual;
+   * - descoberta (`used_existing=0`): `resolved_count` conta só resoluções
+   *   anteriores da classe.
+   * A derivação vive num único lugar (SQL) para service e tela não divergirem.
    */
   async listarSolucoesDaTarefa(taskIdRaw: string) {
     const taskId = String(taskIdRaw ?? '').trim();
@@ -1159,7 +1170,8 @@ export class GerenteAgentesService {
       SELECT app.id, app.solution_id, app.task_id, app.subtask_id, app.used_existing,
              app.agent_name, app.model, app.applied_at,
              sol.error_summary, sol.solution_summary, sol.category,
-             sol.resolved_by_agent, sol.resolved_by_model, sol.resolved_count, sol.last_resolved_at
+             sol.resolved_by_agent, sol.resolved_by_model, sol.resolved_count, sol.last_resolved_at,
+             GREATEST(sol.resolved_count - IF(app.used_existing = 1, 1, 0), 0) AS resolucoes_anteriores
         FROM motor_solution_applications app
         JOIN motor_error_solutions sol ON sol.id = app.solution_id
        WHERE ${sql.join(condicoes, sql` OR `)}

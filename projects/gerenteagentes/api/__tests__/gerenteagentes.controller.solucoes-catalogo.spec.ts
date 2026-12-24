@@ -6,7 +6,9 @@ import { GerenteAgentesController } from '../gerenteagentes.controller';
  * Rotas do catálogo de soluções (task-p2-1180, subtarefa 5):
  *  - GET motor-v3/solucoes → filtros/paginação normalizados ao service
  *  - GET motor-v3/solucoes/:id → detalhe
- *  - GET motor-v3/tarefas/:taskId/solucoes → soluções da tarefa
+ *  - GET motor-v3/tarefas/:taskId/solucoes → soluções da tarefa (cada linha traz o
+ *    campo aditivo `resolucoes_anteriores` calculado no service — semântica do chip
+ *    de reuso, subtarefa 4 da tarefa monitor-solucoes-contagem-reuso-1)
  */
 
 function controller(service: Record<string, unknown>) {
@@ -73,15 +75,18 @@ describe('GerenteAgentesController — catálogo de soluções (task-p2-1180)', 
   });
 
   it('GET motor-v3/tarefas/:taskId/solucoes repassa o taskId e devolve shape do service', async () => {
-    const listarSolucoesDaTarefa = vi
-      .fn()
-      .mockResolvedValue({ taskId: 'task-p2-1180', items: [{ id: 21, solution_summary: 'backoff' }] });
+    // Linha realista pós-subtarefa 4: inclui resolucoes_anteriores (contagem da classe
+    // excluindo a ocorrência atual) ao lado das colunas originais.
+    const linha = { id: 21, solution_summary: 'backoff', resolved_count: 3, used_existing: 1, resolucoes_anteriores: 2 };
+    const listarSolucoesDaTarefa = vi.fn().mockResolvedValue({ taskId: 'task-p2-1180', items: [linha] });
     const instance = controller({ listarSolucoesDaTarefa });
 
     const resultado = await instance.listarSolucoesDaTarefa('task-p2-1180');
 
     expect(listarSolucoesDaTarefa).toHaveBeenCalledWith('task-p2-1180');
-    expect(resultado).toEqual({ taskId: 'task-p2-1180', items: [{ id: 21, solution_summary: 'backoff' }] });
+    expect(resultado).toEqual({ taskId: 'task-p2-1180', items: [linha] });
+    // O controller não recalcula nem remove o campo aditivo — repassa como veio.
+    expect((resultado.items[0] as Record<string, unknown>).resolucoes_anteriores).toBe(2);
   });
 
   it('GET motor-v3/tarefas/:taskId/solucoes propaga lista vazia para tarefa sem registros', async () => {
