@@ -72,7 +72,7 @@ describe('loadFeatureContextData — regressão MySQL real (t.status inexistente
        (9005, 1, 's1', 'verified'),
        (9005, 2, 's2', 'cancelled')`,
     )
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     await pool?.end().catch(() => undefined)

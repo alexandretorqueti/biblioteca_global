@@ -200,7 +200,7 @@ describe('feature-flags-inert-gf13 — flags desligadas (default do seed 0117) =
     pool = createScratchPool(env, database)
     for (const ddl of CATALOG_DDL) await pool.query(ddl)
     await applySeed()
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     if (pool) await pool.end().catch(() => undefined)

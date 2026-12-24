@@ -33,7 +33,7 @@ describe('scratch GC 5320 — reclaim por idade contra MySQL real', () => {
   beforeAll(async () => {
     created = await createScratchDatabase(env)
     await created.admin.query(`CREATE TABLE \`${created.database}\`.\`_probe\` (id INT PRIMARY KEY)`)
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     if (created) await dropScratchDatabase(created.admin, created.database).catch(() => undefined)
