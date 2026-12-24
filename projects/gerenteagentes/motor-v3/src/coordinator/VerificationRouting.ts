@@ -24,6 +24,14 @@ import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
  *    como `pending_action`, e o realtime usa `appendChatMessage`/`append`
  *    já existentes no repositório.
  *
+ * task verificacao-confirmada-gera-correcao-1 (subtarefa 1, caso real 1347):
+ * o MESMO caminho aceita `routing.target_project_slug` IGUAL ao slug do
+ * projeto de origem — veredito que CONFIRMA defeito real no próprio projeto
+ * gera tarefa de correção PAUSADA no mesmo projeto, sem campo novo no
+ * contrato. A resolução do slug em `projetos_captados` nunca impediu
+ * destino==origem; os textos de descrição/chat distinguem os dois casos
+ * via `sameProject` no resultado (cross-project permanece inalterado).
+ *
  * Degradação: slug de destino inexistente/inativo NÃO cria tarefa e NÃO falha
  * a análise — o resultado `invalid_target` vira alerta explícito no chat da
  * origem (o usuário precisa saber que o roteamento não aconteceu).
@@ -47,6 +55,12 @@ export type VerificationRoutingResult =
       routedTaskId: number
       routedTaskExternalId: string
       routedTaskTitle: string
+      /**
+       * verificacao-confirmada-gera-correcao-1/2361: true quando o destino é
+       * o PRÓPRIO projeto de origem (correção de defeito confirmado no mesmo
+       * projeto). Ausente/false = roteamento cross-project clássico.
+       */
+      sameProject?: boolean
       /**
        * task-p2-1298/2212 (B6): ids dos vínculos de origem gravados em
        * tarefa_eventos (verification_routing na origem /
@@ -106,9 +120,16 @@ export function buildRoutedTaskTitle(input: Pick<VerificationRoutingInput, 'rout
 /** Descrição da tarefa roteada: diagnóstico + evidências copiados da origem. */
 export function buildRoutedTaskDescription(input: VerificationRoutingInput & { originProjectSlug: string | null }): string {
   const origin = `${input.originExternalId}${input.originProjectSlug ? ` (projeto ${input.originProjectSlug})` : ''}`
+  // Correção no MESMO projeto (verificacao-confirmada-gera-correcao-1): o
+  // texto não pode afirmar que o trabalho pertence a outro projeto.
+  const sameProject = input.originProjectSlug != null && input.originProjectSlug === input.routing.targetProjectSlug.trim()
   const lines = [
-    'Tarefa criada automaticamente pelo Motor a partir de veredito cross-project do analista',
-    `(análise da tarefa de origem ${origin}).`,
+    sameProject
+      ? 'Tarefa de correção criada automaticamente pelo Motor a partir de veredito de verificação do analista'
+      : 'Tarefa criada automaticamente pelo Motor a partir de veredito cross-project do analista',
+    sameProject
+      ? `(análise da tarefa de origem ${origin} — defeito confirmado no MESMO projeto).`
+      : `(análise da tarefa de origem ${origin}).`,
     '',
     `**Veredito:** ${clip(input.verdict, 500)}`,
     `**Resumo da origem:** ${clip(input.summary, 2_000)}`,
@@ -151,6 +172,19 @@ export function buildVerificationChatText(
         `O analista recomendou criar a tarefa no projeto "${routing.targetProjectSlug}", mas ${clip(routing.reason, 300)}.`,
         'Nenhuma tarefa foi criada. **Ação recomendada:** crie manualmente a tarefa no projeto correto com base no diagnóstico acima.',
       )
+    } else if (routing.sameProject) {
+      // Correção no MESMO projeto (verificacao-confirmada-gera-correcao-1):
+      // defeito confirmado no projeto da própria tarefa de origem.
+      const verb = routing.status === 'created' ? 'criada' : 'já existe (redelivery — nada duplicado)'
+      lines.push(
+        '🛠️ **Defeito confirmado no mesmo projeto — tarefa de correção**',
+        'O analista confirmou defeito real neste projeto; a correção foi proposta como nova tarefa no mesmo projeto.',
+        `**Projeto:** ${routing.targetProjectSlug} (id ${routing.targetProjectId})`,
+        `**Tarefa ${verb}:** ${routing.routedTaskExternalId} (id ${routing.routedTaskId}) — "${routing.routedTaskTitle}"`,
+      )
+      if (routing.status === 'created') {
+        lines.push('**Estado:** PAUSADA — nunca executa sem ação humana. **Próximo passo:** revise a tarefa no Mapa de agentes do projeto e retome-a para análise/execução.')
+      }
     } else {
       const verb = routing.status === 'created' ? 'criada' : 'já existe (redelivery — nada duplicado)'
       lines.push(
@@ -200,6 +234,11 @@ export async function applyVerificationRouting(
   }
   const targetProjectId = Number(project.id)
   const originProjectSlug = await resolveProjectSlug(connection, input.originProjectId)
+  // Destino==origem é permitido (correção no mesmo projeto, caso 1347): a
+  // resolução do slug nunca bloqueou esse caso; só os textos mudam.
+  const sameProject =
+    (input.originProjectId != null && Number(input.originProjectId) === targetProjectId) ||
+    (originProjectSlug != null && originProjectSlug === String(project.slug ?? targetSlug))
   const externalId = routedTaskExternalId(targetProjectId, input.originExternalId)
   const title = buildRoutedTaskTitle(input)
   const description = buildRoutedTaskDescription({ ...input, originProjectSlug })
@@ -227,6 +266,7 @@ export async function applyVerificationRouting(
       routedTaskId: Number(existing?.id ?? 0),
       routedTaskExternalId: externalId,
       routedTaskTitle: title,
+      sameProject,
     }
   }
   const routedTaskId = Number(insertResult.insertId ?? 0)
@@ -286,6 +326,7 @@ export async function applyVerificationRouting(
     routedTaskId,
     routedTaskExternalId: externalId,
     routedTaskTitle: title,
+    sameProject,
     // task-p2-1298/2212 (B6): o chamador projeta os dois vínculos no realtime
     // (history.entry.created) após o commit da transação.
     eventIds: {
