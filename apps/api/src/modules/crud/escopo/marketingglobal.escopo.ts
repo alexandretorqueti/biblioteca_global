@@ -135,6 +135,11 @@ export class MarketingglobalEscopo implements ExtensaoEscopoCrud {
     schemaMarketingglobal.canais,
   )
 
+  /** Briefs — estado inicial da cadeia FR-01.4 (create nasce `rascunho`). */
+  private static readonly TABELA_BRIEFS = getTableName(
+    schemaMarketingglobal.briefs,
+  )
+
   /** Provedores/modelos (chave de API só como ponteiro do cofre — st1). */
   private static readonly TABELA_PROVEDORES = getTableName(
     schemaMarketingglobal.provedoresModelos,
@@ -183,17 +188,29 @@ export class MarketingglobalEscopo implements ExtensaoEscopoCrud {
     return undefined
   }
 
-  /** Sem campo forçado pela sessão (não há organização no corpo deste projeto). */
+  /**
+   * FR-01.4 — o brief SEMPRE nasce em `rascunho`: no create de `briefs`,
+   * `status` ausente ou NULL no body é decidido pelo servidor (injeção
+   * pré-Zod, chaves = nomes de coluna). É a correção da causa raiz do erro
+   * 'estado atual "" não existe na cadeia do brief': o CRUD genérico criava
+   * a linha com `status` NULL e a transição `NULL → aprovado_geracao` era
+   * recusada. Status explícito válido vindo no body é respeitado (o Zod
+   * valida o enum na sequência); `update` nunca é tocado aqui — transições
+   * de status ocorrem somente via fluxo custom (`/api/fluxo`), e esta
+   * injeção não altera TRANSICOES_BRIEF nem os guards do orquestrador.
+   */
   prepararCorpo(
     tabela: MySqlTable,
     corpo: Record<string, unknown>,
     ctx: ContextoEscopoCrud,
     operacao: "create" | "update",
   ): void {
-    void tabela
-    void corpo
     void ctx
-    void operacao
+    if (operacao !== "create") return
+    if (getTableName(tabela) !== MarketingglobalEscopo.TABELA_BRIEFS) return
+    if (corpo.status === undefined || corpo.status === null) {
+      corpo.status = "rascunho"
+    }
   }
 
   /**

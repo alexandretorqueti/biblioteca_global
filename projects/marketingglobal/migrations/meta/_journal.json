@@ -50,6 +50,13 @@
       "when": 1797170718652,
       "tag": "0006_fearless_speed",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "5",
+      "when": 1798063726136,
+      "tag": "0007_known_grandmaster",
+      "breakpoints": true
     }
   ]
 }
