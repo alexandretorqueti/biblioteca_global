@@ -1,3 +1,4 @@
+import "./operation-map-tokens.css"
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   AccountTreeRounded,
@@ -16,6 +17,7 @@ import {
 import {
   Box,
   Button,
+  ButtonBase,
   Chip,
   Collapse,
   FormControl,
@@ -33,6 +35,18 @@ import {
 } from "@mui/material"
 import { deriveTaskPriority, estacoesFuncionalidades, type Prioridade, type TipoFuncionalidadeResumo } from "./taskFlowHelpers"
 import { capacityWaitMessage, type FiltrosMapa, type FlowTask, type MotorActivity } from "./TaskFlowMap"
+import {
+  COCKPIT_RADAR,
+  COCKPIT_SURFACE,
+  cockpitDotSx,
+  cockpitOrbSelectedSx,
+  cockpitOrbSx,
+  cockpitProgressBarSx,
+  cockpitProgressTrackSx,
+  cockpitRootSx,
+  cockpitStageToken,
+  type StageKey,
+} from "./operation-map-tokens"
 
 type StationTone = "neutral" | "active" | "success" | "warning" | "danger"
 type Station = { id: string; label: string; description: string; statuses: string[]; tone: StationTone }
@@ -65,11 +79,35 @@ const ICONS: Record<string, React.ComponentType<{ sx?: object }>> = {
   repair: BuildRounded, attention: WarningAmberRounded, closed: CheckCircleRounded, cancelled: CheckCircleRounded,
 }
 
-const toneColor = (tone: StationTone): "text.disabled" | "primary.main" | "success.main" | "warning.main" | "error.main" => ({
-  neutral: "text.disabled", active: "primary.main", success: "success.main", warning: "warning.main", danger: "error.main",
-}[tone])
-
 const EMPTY_FILTERS: FiltrosMapa = { busca: "", status: [], projetoId: "", prioridade: "", origemProjetoId: "" }
+
+/* ── Camada 2a (cockpit-v2-migracao-1): vocabulário visual do radar =========
+   O estágio do cockpit (StageKey dos tokens da Camada 1) é derivado do status
+   REAL da tarefa (FlowTask de `tarefas-com-status`). Nenhuma projeção nova:
+   cor = estágio; pulso = atividade ao vivo (liveTaskIds vindos do payload
+   realtime `motor.activity.updated` já tratado em OperationMapScreen). */
+
+const STAGE_BY_STATUS: Record<string, StageKey> = {
+  draft: "draft", planned: "draft", ready: "draft", paused: "draft",
+  analyzing: "analysis",
+  running: "dev", motor_fix: "dev",
+  awaiting_clarification: "alert", blocked: "alert", failed: "alert",
+  completed: "monitor", finalizada: "monitor",
+  deployed: "deployada", deployada: "deployada",
+  closed: "encerrada",
+  cancelled: "cancelada", aborted: "cancelada",
+}
+
+/** Estágio do cockpit para o status real da tarefa (rótulo desconhecido → draft). */
+export function cockpitStageForStatus(status: string): StageKey {
+  return STAGE_BY_STATUS[status] ?? "draft"
+}
+
+/** Cor do título do grupo (radar): groupTitles por estágio, com fallback da paleta. */
+const stationTitleColor = (station: Station): string => {
+  const stage = cockpitStageForStatus(station.statuses[0] ?? "draft")
+  return (COCKPIT_RADAR.groupTitles as Partial<Record<StageKey, string>>)[stage] ?? cockpitStageToken(stage).pillText
+}
 
 // Pílula discreta para estatísticas de cabeçalho (token-only, funciona em tema claro/escuro).
 const StatPill = ({ children, tone = "neutral" }: { children: React.ReactNode; tone?: "neutral" | "active" }) => (
@@ -80,7 +118,7 @@ const StatPill = ({ children, tone = "neutral" }: { children: React.ReactNode; t
 
 // Conector sutil entre estações (setas discretas, aria-hidden preservado para os testes).
 const StationConnector = () => (
-  <Box sx={{ display: "flex", alignItems: "center", color: "text.disabled", fontSize: 15, flexShrink: 0, '@media (prefers-reduced-motion: reduce)': { opacity: 0.9 } }} aria-hidden="true">→</Box>
+  <Box sx={{ display: "flex", alignItems: "center", color: "#475569", fontSize: 15, flexShrink: 0, '@media (prefers-reduced-motion: reduce)': { opacity: 0.9 } }} aria-hidden="true">→</Box>
 )
 
 export interface OperationMapCanvasProps {
@@ -94,12 +132,19 @@ export interface OperationMapCanvasProps {
   selectedTaskId: number | ""
   projetos: Array<{ id: number; nome: string }>
   motorActivities?: MotorActivity[]
+  /**
+   * Camada 2a: ids de tarefas com atividade AO VIVO (workers/motor-activity do
+   * evento realtime `motor.activity.updated`, já projetado em OperationMapScreen).
+   * Dirige apenas o pulso do orb — nenhuma outra função; lista vazia (ou prop
+   * ausente) deixa todos os orbs estáticos (mesmo estado visual anterior).
+   */
+  liveTaskIds?: Array<string | number>
   filtros?: FiltrosMapa
   onFiltrosChange?: (filters: FiltrosMapa) => void
   onSelectTask: (id: number) => void
 }
 
-export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
+export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], liveTaskIds = [], filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null)
   const markerElementsRef = useRef(new Map<number, HTMLElement>())
   const markerRectsRef = useRef(new Map<number, DOMRect>())
@@ -112,6 +157,7 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const filters = externalFilters ?? internalFilters
   const setFilters = onFiltrosChange ?? setInternalFilters
+  const liveSet = useMemo(() => new Set(liveTaskIds.map(String)), [liveTaskIds])
   const filtered = useMemo(() => tarefas.filter(task => {
     const query = filters.busca.trim().toLocaleLowerCase("pt-BR")
     if (query && !(`#${task.id} ${task.titulo}`).toLocaleLowerCase("pt-BR").includes(query)) return false
@@ -185,26 +231,40 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     animationsRef.current.clear()
   }, [])
 
+  // Orb do radar (Camada 2a): marcador da tarefa como nó do cockpit — cor pelo
+  // estágio real, pulso pela atividade ao vivo, anel de seleção do HTML-fonte.
+  // Mantém todos os ganchos do V1: testid, aria-label, tooltip, espera de
+  // capacidade (ampulheta + número) e o registro do elemento p/ animação FLIP.
   const Marker = ({ task, station }: { task: FlowTask; station: Station }) => {
     const selected = task.id === selectedTaskId
-    const priority = deriveTaskPriority(task.status)
-    const priorityColor: Record<Prioridade, "error.main" | "warning.main" | "success.main"> = { alta: "error.main", media: "warning.main", baixa: "success.main" }
+    const stage = cockpitStageForStatus(task.status)
+    const token = cockpitStageToken(stage)
+    const live = liveSet.has(String(task.id)) && task.status !== "paused"
     const label = `#${task.id}`
+    const orbSx = {
+      ...cockpitOrbSx(stage, "sm"),
+      animation: live ? token.orbAnimation ?? undefined : undefined,
+      ...(selected ? cockpitOrbSelectedSx() : null),
+      "&:hover": { background: token.orbBackgroundHover ?? token.orbBackground, transform: "scale(1.05)" },
+    }
     return <Tooltip title={<Box><Typography variant="caption" display="block" fontWeight={700}>#{task.id} {task.titulo}</Typography><Typography variant="caption" display="block">{station.label} · Projeto {task.projetoNome ?? task.projetoId}</Typography>{task.capacityWait && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-capacity-wait-tooltip-${task.id}`}>{capacityWaitMessage(task.capacityWait)}</Typography>}</Box>} arrow>
       <IconButton ref={(element: HTMLButtonElement | null) => {
         if (!element) return
         markerElementsRef.current.set(task.id, element)
         markerRectsRef.current.set(task.id, element.getBoundingClientRect())
-      }} size="small" onClick={() => onSelectTask(task.id)} aria-label={`Abrir tarefa ${task.id}: ${task.titulo}`} data-testid={`operation-map-task-${task.id}`} data-selection-border-width={selected ? 4 : 0} data-selection-border-color={selected ? "secondary.main" : undefined} sx={{ p: 0, color: priorityColor[priority], border: selected ? 4 : 0, borderColor: "secondary.main", borderRadius: "50%", outline: task.capacityWait ? "2px dashed" : undefined, outlineColor: task.capacityWait ? "warning.main" : undefined, '&:hover': { bgcolor: "action.hover" } }}>
-        <Box sx={{ width: 30, height: 30, borderRadius: "50%", bgcolor: "currentColor", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: station.tone === "active" ? "0 0 0 3px color-mix(in srgb, currentColor 18%, transparent)" : undefined }}>
+      }} size="small" onClick={() => onSelectTask(task.id)} aria-label={`Abrir tarefa ${task.id}: ${task.titulo}`} data-testid={`operation-map-task-${task.id}`} data-stage={stage} data-live={live ? "true" : "false"} data-selection-border-width={selected ? 4 : 0} data-selection-border-color={selected ? "secondary.main" : undefined} sx={{ p: 0, position: "relative", borderRadius: "50%", lineHeight: 1 }}>
+        <Box component="span" sx={orbSx}>
           {/* Aguardando capacidade: ampulheta + número convivem — o marcador nunca perde o identificador (tarefa 1039). */}
           {task.capacityWait ? (
             <Box component="span" data-testid={`operation-map-task-capacity-wait-${task.id}`} aria-label="Aguardando capacidade" sx={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 0.125 }}>
-              <HourglassBottomRounded sx={{ fontSize: 11, color: "white" }} />
-              <Typography component="span" sx={{ fontSize: 8.5, fontWeight: 700, lineHeight: 1, color: "white", userSelect: "none", whiteSpace: "nowrap" }}>{label}</Typography>
+              <HourglassBottomRounded sx={{ fontSize: 11, color: "inherit" }} />
+              <Typography component="span" sx={{ fontSize: 9, fontWeight: 700, lineHeight: 1, color: "inherit", userSelect: "none", whiteSpace: "nowrap" }}>{label}</Typography>
             </Box>
-          ) : <Typography component="span" sx={{ fontSize: 10, fontWeight: 700, lineHeight: 1, color: "white", userSelect: "none", whiteSpace: "nowrap" }}>{label}</Typography>}
+          ) : <Typography component="span" sx={{ fontSize: 10.5, fontWeight: 700, lineHeight: 1, color: "inherit", userSelect: "none", whiteSpace: "nowrap" }}>{label}</Typography>}
         </Box>
+        {task.status === "paused" && <Box component="span" data-testid={`operation-map-task-paused-${task.id}`} aria-label="Tarefa pausada" sx={{ position: "absolute", top: -2, right: -2, width: 11, height: 11, borderRadius: "50%", bgcolor: "#FBBF24", border: `1px solid ${COCKPIT_SURFACE.card }`, display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+          <PauseCircleRounded sx={{ fontSize: 9, color: "#070A12" }} />
+        </Box>}
       </IconButton>
     </Tooltip>
   }
@@ -215,10 +275,38 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     const isExpanded = expanded.has(station.id)
     const visible = isExpanded ? stationTasks : stationTasks.slice(0, 5)
     const Icon = station.id.startsWith("func-") ? HourglassBottomRounded : ICONS[station.id]
-    return <Paper variant="outlined" data-testid={`operation-station-${station.id}`} sx={{ minWidth: { xs: 170, md: 190 }, flex: "1 1 0", display: "flex", flexDirection: "column", p: 1.5, borderRadius: 2, borderTop: 2, borderTopColor: toneColor(station.tone), borderColor: "divider", bgcolor: "background.paper", opacity: stationTasks.length ? 1 : 0.75, transition: "border-color 180ms ease, opacity 180ms ease", '@media (prefers-reduced-motion: reduce)': { transition: "none" } }}>
-      <Stack direction="row" spacing={1} alignItems="flex-start"><Box sx={{ display: "flex", alignItems: "center", pt: 0.25 }}><Icon sx={{ color: toneColor(station.tone), fontSize: 20 }} /></Box><Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="caption" component="div" fontWeight={800} textTransform="uppercase" letterSpacing=".06em" noWrap>{station.label}</Typography><Typography variant="caption" color="text.secondary" component="div" sx={{ lineHeight: 1.5, mt: 0.25 }} noWrap>{station.description}</Typography></Box><Typography variant="h6" fontWeight={800} lineHeight={1.1} sx={{ minWidth: "1.5ch", textAlign: "right" }} data-testid={`operation-count-${station.id}`}>{allStationTasks.length}</Typography></Stack>
-      <Box sx={{ flex: 1, minHeight: 31, mt: 1.25, display: "flex", gap: .5, alignItems: "center", alignContent: "center", flexWrap: "wrap" }}>{visible.map(task => <Marker key={task.id} task={task} station={station} />)}{!stationTasks.length && <Typography variant="caption" color="text.disabled">vazio</Typography>}{stationTasks.length > 5 && <Button size="small" onClick={() => setExpanded(old => { const next = new Set(old); if (isExpanded) next.delete(station.id); else next.add(station.id); return next })} sx={{ minWidth: 0, p: 0, ml: "auto", color: "text.secondary", fontSize: 11 }}>+{isExpanded ? " recolher" : ` ${stationTasks.length - 5}`}</Button>}</Box>
+    const titleColor = stationTitleColor(station)
+    return <Paper variant="outlined" data-testid={`operation-station-${station.id}`} sx={{ minWidth: { xs: 170, md: 190 }, flex: "1 1 0", display: "flex", flexDirection: "column", p: 1.5, borderRadius: 2, border: `1px solid ${COCKPIT_SURFACE.cardBorder}`, borderTop: `2px solid ${titleColor}`, bgcolor: COCKPIT_SURFACE.card, opacity: stationTasks.length ? 1 : 0.72, transition: "border-color 180ms ease, opacity 180ms ease", '@media (prefers-reduced-motion: reduce)': { transition: "none" } }}>
+      <Stack direction="row" spacing={1} alignItems="flex-start"><Box sx={{ display: "flex", alignItems: "center", pt: 0.25 }}><Icon sx={{ color: titleColor, fontSize: 20 }} /></Box><Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="caption" component="div" fontWeight={700} textTransform="uppercase" letterSpacing=".08em" noWrap sx={{ color: titleColor, fontFamily: COCKPIT_SURFACE.fontSans }}>{station.label}</Typography><Typography variant="caption" component="div" sx={{ lineHeight: 1.5, mt: 0.25, color: COCKPIT_SURFACE.textMuted }} noWrap>{station.description}</Typography></Box><Typography variant="h6" fontWeight={800} lineHeight={1.1} sx={{ minWidth: "1.5ch", textAlign: "right", fontFamily: COCKPIT_SURFACE.fontMono, color: COCKPIT_SURFACE.text }} data-testid={`operation-count-${station.id}`}>{allStationTasks.length}</Typography></Stack>
+      <Box sx={{ flex: 1, minHeight: 44, mt: 1.25, display: "flex", gap: .75, alignItems: "center", alignContent: "center", flexWrap: "wrap" }}>{visible.map(task => <Marker key={task.id} task={task} station={station} />)}{!stationTasks.length && <Typography variant="caption" sx={{ color: COCKPIT_SURFACE.textSubtle }}>vazio</Typography>}{stationTasks.length > 5 && <Button size="small" onClick={() => setExpanded(old => { const next = new Set(old); if (isExpanded) next.delete(station.id); else next.add(station.id); return next })} sx={{ minWidth: 0, p: 0, ml: "auto", color: COCKPIT_SURFACE.textMuted, fontSize: 11, "&:hover": { color: COCKPIT_SURFACE.text } }}>+{isExpanded ? " recolher" : ` ${stationTasks.length - 5}`}</Button>}</Box>
     </Paper>
+  }
+
+  // Item da visualização "Lista" do radar (vocabulário `.listItem` do cockpit):
+  // card escuro com número, título, barra de progresso real (verified/total) e
+  // dot de estágio — mantendo a mesma coleção `filtered` (1:1 com a API).
+  const RadarListItem = ({ task }: { task: FlowTask }) => {
+    const selected = task.id === selectedTaskId
+    const stage = cockpitStageForStatus(task.status)
+    const live = liveSet.has(String(task.id)) && task.status !== "paused"
+    const total = task.progresso?.total ?? 0
+    const progress = total > 0 ? Math.min(100, Math.round((task.progresso!.verified / total) * 100)) : 50
+    const station = taskStation(task)
+    const statusLine = task.status === "paused" ? "Pausada" : task.capacityWait ? capacityWaitMessage(task.capacityWait) : station.label
+    return <ButtonBase onClick={() => onSelectTask(task.id)} aria-label={`Abrir tarefa ${task.id}: ${task.titulo}`} data-testid={`operation-map-task-${task.id}`} data-stage={stage} data-live={live ? "true" : "false"} sx={{ display: "block", width: "100%", textAlign: "left", p: 1.5, borderRadius: 2, border: `1px solid ${selected ? COCKPIT_RADAR.listItem.borderSelected : COCKPIT_RADAR.listItem.border}`, bgcolor: selected ? COCKPIT_RADAR.listItem.backgroundSelected : COCKPIT_RADAR.listItem.background, transition: "background-color 150ms ease, border-color 150ms ease", "&:hover": { bgcolor: COCKPIT_RADAR.listItem.hoverBackground } }}>
+      <Stack spacing={.5}>
+        <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
+          <Typography component="span" sx={{ fontFamily: COCKPIT_SURFACE.fontMono, fontSize: 12, fontWeight: 700, color: COCKPIT_SURFACE.textStrong }}>#{task.id}</Typography>
+          <Typography component="span" sx={{ fontSize: 10, color: COCKPIT_SURFACE.textSubtle, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{task.projetoNome ?? (task.projetoId !== "" ? `Projeto ${task.projetoId}` : "")}</Typography>
+        </Stack>
+        <Typography sx={{ fontSize: 12.5, fontWeight: 600, color: COCKPIT_SURFACE.textSecondary, lineHeight: 1.35, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{task.titulo}</Typography>
+        <Box sx={cockpitProgressTrackSx()}><Box sx={cockpitProgressBarSx(stage, progress)} /></Box>
+        <Stack direction="row" spacing={.75} alignItems="center" sx={{ minWidth: 0 }}>
+          <Box component="span" sx={cockpitDotSx(stage, { live })} />
+          <Typography sx={{ fontSize: 11, color: COCKPIT_SURFACE.textMuted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{statusLine}</Typography>
+        </Stack>
+      </Stack>
+    </ButtonBase>
   }
 
   return <Paper ref={mapContainerRef} variant="outlined" data-testid="operation-map-canvas" sx={{ overflow: "hidden" }}>
@@ -234,7 +322,17 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
         <Stack direction="row" spacing={.5} flexWrap="wrap" useFlexGap>{STATUS_FILTERS.map(item => <Chip key={item.value} size="small" label={item.label} clickable color={filters.status.includes(item.value) ? "primary" : "default"} variant={filters.status.includes(item.value) ? "filled" : "outlined"} onClick={() => toggleStatus(item.value)} />)}{(["alta", "media", "baixa"] as Prioridade[]).map(level => <Chip key={level} size="small" label={`Prioridade ${level}`} clickable color={filters.prioridade === level ? "primary" : "default"} variant={filters.prioridade === level ? "filled" : "outlined"} onClick={() => updateFilters({ prioridade: filters.prioridade === level ? "" : level })} />)}</Stack>
       </Stack></Collapse>
       <Stack direction="row" justifyContent="space-between" alignItems="center"><Tabs value={view} onChange={(_, value) => setView(value)} aria-label="Visualização da operação"><Tab value="map" label="Mapa da operação" /><Tab value="list" label="Lista" /></Tabs>{activeFilters && <Button size="small" onClick={() => setFilters(EMPTY_FILTERS)}>Limpar filtros</Button>}</Stack>
-      {view === "map" ? <Stack spacing={2} sx={{ pb: .5 }}><Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{mainStations.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < mainStations.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack><Stack direction="row" spacing={1.5} alignItems="center" sx={{ flexWrap: "wrap" }}><Typography variant="overline" color="text.secondary" sx={{ letterSpacing: ".12em" }}>Exceções / intervenções</Typography><Box sx={{ height: 1, bgcolor: "divider", flex: 1, minWidth: 100 }} /></Stack><Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{EXCEPTION_STATIONS.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < EXCEPTION_STATIONS.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack></Stack> : <Stack spacing={.5}>{filtered.map(task => <Button key={task.id} onClick={() => onSelectTask(task.id)} sx={{ justifyContent: "flex-start", textTransform: "none", color: "text.primary", borderBottom: 1, borderColor: "divider", borderRadius: 0, py: .75 }}><Box sx={{ width: 9, height: 9, borderRadius: "50%", bgcolor: "primary.main", mr: 1 }} /><Typography variant="body2" noWrap sx={{ flex: 1, textAlign: "left" }}>#{task.id} {task.titulo}</Typography><Chip size="small" label={taskStation(task).label} /></Button>)}{!filtered.length && <Typography color="text.secondary" sx={{ py: 3, textAlign: "center" }}>Nenhuma tarefa corresponde aos filtros.</Typography>}</Stack>}
+      {view === "map" ? <Box data-testid="operation-map-radar" sx={{ ...cockpitRootSx(), borderRadius: 2, p: { xs: 1.25, md: 1.75 } }}>
+        <Stack spacing={2}>
+          <Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{mainStations.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < mainStations.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack>
+          <Stack direction="row" spacing={1.5} alignItems="center" sx={{ flexWrap: "wrap" }}><Typography variant="overline" sx={{ letterSpacing: ".12em", color: COCKPIT_SURFACE.textMuted }}>Exceções / intervenções</Typography><Box sx={{ height: 1, bgcolor: COCKPIT_SURFACE.divider, flex: 1, minWidth: 100 }} /></Stack>
+          <Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{EXCEPTION_STATIONS.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < EXCEPTION_STATIONS.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack>
+          {/* Legenda de cores do radar (vocabulário da maquete, tokens da Camada 1). */}
+          <Stack direction="row" spacing={1.5} divider={<Box sx={{ width: 1, height: 12, bgcolor: COCKPIT_SURFACE.dividerSoft }} />} sx={{ px: .5, flexWrap: "wrap", rowGap: .75 }} data-testid="operation-map-legend">{COCKPIT_RADAR.legend.map(item => <Box key={item.key} sx={{ display: "inline-flex", alignItems: "center", gap: .5 }}><Box component="span" sx={{ width: 8, height: 8, borderRadius: "50%", bgcolor: item.color, boxShadow: `0 0 6px ${item.color}` }} /><Typography component="span" sx={{ fontSize: 10, color: COCKPIT_SURFACE.textMuted }}>{item.label}</Typography></Box>)}</Stack>
+        </Stack>
+      </Box> : <Box data-testid="operation-map-radar-list" sx={{ ...cockpitRootSx(), borderRadius: 2, p: { xs: 1.25, md: 1.75 } }}>
+        {filtered.length ? <Stack spacing={1}>{filtered.map(task => <RadarListItem key={task.id} task={task} />)}</Stack> : <Typography sx={{ py: 3, textAlign: "center", fontSize: 12, color: COCKPIT_SURFACE.textSubtle }}>Nenhuma tarefa corresponde aos filtros.</Typography>}
+      </Box>}
     </Stack>
   </Paper>
 }
