@@ -308,3 +308,44 @@ export const motorSolutionApplications = mysqlTable('motor_solution_applications
   index('motor_solution_applications_applied_idx').on(table.appliedAt),
   index('motor_solution_applications_dedupe_idx').on(table.solutionId, table.appliedBlockEventId),
 ])
+
+// ============================================================
+// motor_error_solutions_archive — backup próprio da consolidação do catálogo
+// (subtarefa 3 da tarefa monitor-solucoes-contagem-reuso-1, migration 0016).
+// Cópia fiel das colunas de origem + trilha da mesclagem: toda linha que a
+// consolidação remove ('duplicada_consolidada') e o pré-estado de toda linha
+// vigente que ela atualiza ('vigente_atualizada') são arquivados ANTES da
+// alteração. Sem FK de propósito: o archive sobrevive à remoção das linhas que
+// representa (motor_solution_applications.solution_id tem ON DELETE CASCADE e
+// a vigente pode mudar de onda em consolidações futuras). Tabela não entra em
+// CATALOG_TABLES/REQUIRED_COLUMNS do bootstrap — nada em runtime a consulta;
+// é trilha de auditoria/restauro.
+// ============================================================
+export const motorErrorSolutionsArchive = mysqlTable('motor_error_solutions_archive', {
+  id: bigint('id', { mode: 'number', unsigned: true }).primaryKey().autoincrement(),
+  solutionId: bigint('solution_id', { mode: 'number', unsigned: true }).notNull(),
+  errorSignature: varchar('error_signature', { length: 64 }).notNull(),
+  errorSummary: varchar('error_summary', { length: 500 }).notNull(),
+  solutionSummary: text('solution_summary').notNull(),
+  causeDetail: text('cause_detail'),
+  correctionDetail: text('correction_detail'),
+  category: varchar('category', { length: 80 }),
+  resolvedByAgent: varchar('resolved_by_agent', { length: 100 }),
+  resolvedByModel: varchar('resolved_by_model', { length: 120 }),
+  sourceTaskId: varchar('source_task_id', { length: 80 }),
+  sourceSubtaskId: bigint('source_subtask_id', { mode: 'number', unsigned: true }),
+  blockEventId: bigint('block_event_id', { mode: 'number', unsigned: true }),
+  blockReason: varchar('block_reason', { length: 120 }),
+  resolvedCount: int('resolved_count').notNull(),
+  firstSeenAt: timestamp('first_seen_at'),
+  lastResolvedAt: timestamp('last_resolved_at'),
+  createdAt: timestamp('created_at'),
+  updatedAt: timestamp('updated_at'),
+  motivo: mysqlEnum('motivo', ['duplicada_consolidada', 'vigente_atualizada']).notNull(),
+  consolidatedClassSignature: varchar('consolidated_class_signature', { length: 64 }).notNull(),
+  survivingSolutionId: bigint('surviving_solution_id', { mode: 'number', unsigned: true }),
+  archivedAt: timestamp('archived_at').notNull().default(sql`CURRENT_TIMESTAMP`),
+}, table => [
+  index('motor_error_solutions_archive_solution_idx').on(table.solutionId),
+  index('motor_error_solutions_archive_class_idx').on(table.consolidatedClassSignature),
+])

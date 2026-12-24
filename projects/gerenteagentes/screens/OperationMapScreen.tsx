@@ -69,7 +69,17 @@ interface Detail { motorId?: string; exists: boolean; message?: string; task?: {
  */
 interface TaskSolutionApplication {
   id?: number | string
-  solution_id?: number | string
+  /**
+   * Contagens resolvidas pela classe da solução, EXCLUINDO a ocorrência atual.
+   * Campo opcional e aditivo do endpoint `GET motor-v3/tarefas/:taskId/solucoes`
+   * (tarefa monitor-solucoes-contagem-reuso-1, subtarefa 4): quando ausente,
+   * a tela deriva `resolved_count - used_existing` — ou seja, mantém a semântica
+   * DECIDIDA na descrição da tarefa "resoluções anteriores desta classe": o chip
+   * de reuso nunca conta a própria resolução em curso. Com as contagens corrigidas
+   * pelas subtarefas 1–3 (linha única por classe + incremento no reuso), classes
+   * recorrentes passam a exibir valores >1 (ex.: agregado ids 18/21/23/25).
+   */
+  resolucoes_anteriores?: number | string | null
   task_id?: string | null
   subtask_id?: number | string | null
   used_existing?: boolean | number | string
@@ -92,6 +102,28 @@ function solucaoField(row: TaskSolutionApplication, key: keyof TaskSolutionAppli
 function solucaoBoolean(row: TaskSolutionApplication, key: keyof TaskSolutionApplication): boolean {
   const value = solucaoField(row, key)
   return value === true || value === 1 || value === '1'
+}
+/**
+ * Semântica do número exibido pelo chip "já resolvia este problema N vezes"
+ * (tarefa monitor-solucoes-contagem-reuso-1, subtarefa 4 — decisão explícita da
+ * descrição da tarefa): N são SEMPRE as resoluções ANTERIORES desta classe,
+ * EXCLUINDO a ocorrência atual que originou esta aplicação.
+ *
+ * - Com o campo aditivo `resolucoes_anteriores` (calculado no endpoint), usa-o;
+ * - Sem ele (compatibilidade com respostas antigas), deriva de `resolved_count`
+ *   descontando a própria resolução quando `used_existing=1`:
+ *     · reuso (`used_existing=1`): o catálogo já incrementou a linha na hora do
+ *       reuso (subtarefa 2) ⇒ `resolved_count` inclui a ocorrência atual ⇒ desconta;
+ *     · descoberta (`used_existing=0`): `resolved_count` conta só resoluções
+ *       anteriores da classe ⇒ exibe como veio.
+ */
+function contarResolucoesAnteriores(row: TaskSolutionApplication): number {
+  const explicito = solucaoField(row, "resolucoes_anteriores")
+  if (explicito != null && explicito !== "" && Number.isFinite(Number(explicito))) return Math.max(0, Number(explicito))
+  const total = Number(solucaoField(row, "resolved_count") ?? 0)
+  if (!Number.isFinite(total)) return 0
+  // O chip só é exibido para used_existing=true; o desconto protege qualquer outro uso futuro.
+  return solucaoBoolean(row, "used_existing") ? Math.max(0, total - 1) : Math.max(0, total)
 }
 interface MotorOperation { operationId: string; sequence: number; phase: string; outcome: string; messageType: string; commandCode?: string | null; policyCode?: string | null; policyVersion?: number | null; actionCode?: string | null; primitiveCode?: string | null; reasonCode?: string | null; resultJson?: unknown; durationMs?: number | null; createdAt: string }
 interface ChatMessage { id: number; tarefaId?: number; role: string; texto: string; createdAt: string; deliveryId?: number | null; deliveryState?: string | null; deliveryError?: string | null }
@@ -1046,7 +1078,9 @@ export default function OperationMapScreen() {
                 const key = String(solucaoField(item, "id") ?? index)
                 const solutionId = solucaoField(item, "solution_id")
                 const usedExisting = solucaoBoolean(item, "used_existing")
-                const resolvedCount = Number(solucaoField(item, "resolved_count") ?? 0) || 0
+                // Semântica documentada em `contarResolucoesAnteriores`: contagem da classe
+                // EXCLUINDO a ocorrência atual (decisão explícita da tarefa).
+                const resolvedCount = contarResolucoesAnteriores(item)
                 const agent = String(solucaoField(item, "resolved_by_agent") ?? solucaoField(item, "agent_name") ?? "")
                 const model = String(solucaoField(item, "resolved_by_model") ?? solucaoField(item, "model") ?? "")
                 const appliedAt = solucaoField(item, "applied_at") as string | Date | null | undefined
@@ -1057,7 +1091,7 @@ export default function OperationMapScreen() {
                     <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
                       <Chip size="small" variant="outlined" label={`catálogo #${solutionId ?? "—"}`} data-testid={`monitor-solucao-catalogo-${key}`} />
                       {category ? <Chip size="small" variant="outlined" label={String(category)} /> : null}
-                      {usedExisting && (
+                      {usedExisting && resolvedCount > 0 && (
                         <Chip size="small" color="info" label={`já resolvia este problema ${resolvedCount} ${resolvedCount === 1 ? "vez" : "vezes"}`} data-testid={`monitor-solucao-reuso-${key}`} />
                       )}
                     </Stack>
