@@ -9,17 +9,21 @@
  *
  * Nenhuma regra de negócio: apenas dados de demonstração da tela, exatamente
  * como no HTML-fonte (que também é autocontido com dados estáticos).
+ *
+ * A paleta semântica por estágio (`STAGE_STYLES`) NÃO é mais definida aqui:
+ * é derivada do módulo de tokens compartilhado `operation-map-tokens.ts`
+ * (Camada 1 da tarefa cockpit-v2-migracao-1), fonte única consumida também
+ * pela tela real do Mapa de agentes. `StageKey` e `StageStyle` continuam
+ * exportados daqui para os consumidores existentes.
  */
 
-export type StageKey =
-  | "dev"
-  | "analysis"
-  | "monitor"
-  | "alert"
-  | "draft"
-  | "deployada"
-  | "encerrada"
-  | "cancelada"
+import {
+  COCKPIT_STAGE_TOKENS,
+  type CockpitStageClasses,
+  type StageKey,
+} from "./operation-map-tokens"
+
+export type { StageKey }
 
 export interface TaskFileEntry {
   path: string
@@ -69,90 +73,22 @@ export interface TaskData {
   updated?: string
 }
 
-/** Paleta semântica viva (const STAGE_STYLES do HTML-fonte, linhas 462-533). */
-export interface StageStyle {
-  orbBg: string
-  orbAnim: string
-  dot: string
-  pill: string
-  badge: string
-  bar: string
-  label: string
-}
+/**
+ * Paleta semântica viva (const STAGE_STYLES do HTML-fonte, linhas 462-533).
+ * Fonte ÚNICA: `COCKPIT_STAGE_TOKENS` em `operation-map-tokens.ts`; aqui fica
+ * apenas a projeção das classes Tailwind usadas pela maquete.
+ */
+export type StageStyle = CockpitStageClasses
 
 export const STAGE_STYLES: Record<StageKey, StageStyle> = {
-  dev: {
-    orbBg: "bg-gradient-to-br from-sky-400 to-blue-600 text-white",
-    orbAnim: "orb-dev",
-    dot: "bg-sky-400 shadow-[0_0_8px_#38BDF8]",
-    pill: "bg-sky-500/15 border-sky-400/40 text-sky-200 hover:bg-sky-500/25",
-    badge: "bg-sky-500/20 text-sky-300 border-sky-400/40",
-    bar: "bg-gradient-to-r from-sky-400 to-blue-500",
-    label: "Desenvolvedor",
-  },
-  analysis: {
-    orbBg: "bg-gradient-to-br from-violet-400 to-purple-600 text-white",
-    orbAnim: "orb-analysis",
-    dot: "bg-violet-400 shadow-[0_0_8px_#A855F7]",
-    pill: "bg-violet-500/15 border-violet-400/40 text-violet-200 hover:bg-violet-500/25",
-    badge: "bg-violet-500/20 text-violet-300 border-violet-400/40",
-    bar: "bg-gradient-to-r from-violet-400 to-purple-500",
-    label: "Analista",
-  },
-  monitor: {
-    orbBg: "bg-gradient-to-br from-teal-400 to-emerald-600 text-slate-950",
-    orbAnim: "orb-monitor",
-    dot: "bg-emerald-400 shadow-[0_0_8px_#10B981]",
-    pill: "bg-emerald-500/15 border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/25",
-    badge: "bg-emerald-500/20 text-emerald-300 border-emerald-400/40",
-    bar: "bg-gradient-to-r from-teal-400 to-emerald-500",
-    label: "Monitor",
-  },
-  alert: {
-    orbBg: "bg-gradient-to-br from-amber-400 to-rose-600 text-white",
-    orbAnim: "orb-alert",
-    dot: "bg-rose-400 shadow-[0_0_8px_#F43F5E]",
-    pill: "bg-rose-500/20 border-rose-400/50 text-rose-200 hover:bg-rose-500/30",
-    badge: "bg-rose-500/20 text-rose-300 border-rose-400/50",
-    bar: "bg-gradient-to-r from-amber-400 to-rose-500",
-    label: "Precisa de Atenção",
-  },
-  draft: {
-    orbBg: "bg-gradient-to-br from-blue-400/90 to-indigo-500/90 text-white",
-    orbAnim: "",
-    dot: "bg-blue-400",
-    pill: "bg-blue-500/15 border-blue-400/35 text-blue-200",
-    badge: "bg-blue-500/20 text-blue-300 border-blue-400/40",
-    bar: "bg-blue-400",
-    label: "Rascunho",
-  },
-  deployada: {
-    orbBg: "bg-emerald-500/90 hover:bg-emerald-400 text-slate-950",
-    orbAnim: "",
-    dot: "bg-emerald-400",
-    pill: "bg-emerald-500/15 border-emerald-400/30 text-emerald-300",
-    badge: "bg-emerald-500/20 text-emerald-300 border-emerald-400/40",
-    bar: "bg-emerald-500",
-    label: "Deployada",
-  },
-  encerrada: {
-    orbBg: "bg-slate-600/90 hover:bg-slate-500 text-white",
-    orbAnim: "",
-    dot: "bg-slate-400",
-    pill: "bg-slate-700/40 border-slate-500/40 text-slate-300",
-    badge: "bg-slate-700/50 text-slate-300 border-slate-500/40",
-    bar: "bg-slate-500",
-    label: "Encerrada",
-  },
-  cancelada: {
-    orbBg: "bg-rose-500/80 hover:bg-rose-400 text-white",
-    orbAnim: "",
-    dot: "bg-rose-400",
-    pill: "bg-rose-500/15 border-rose-400/35 text-rose-300",
-    badge: "bg-rose-500/20 text-rose-300 border-rose-400/50",
-    bar: "bg-rose-500",
-    label: "Cancelada",
-  },
+  dev: COCKPIT_STAGE_TOKENS.dev.tailwind,
+  analysis: COCKPIT_STAGE_TOKENS.analysis.tailwind,
+  monitor: COCKPIT_STAGE_TOKENS.monitor.tailwind,
+  alert: COCKPIT_STAGE_TOKENS.alert.tailwind,
+  draft: COCKPIT_STAGE_TOKENS.draft.tailwind,
+  deployada: COCKPIT_STAGE_TOKENS.deployada.tailwind,
+  encerrada: COCKPIT_STAGE_TOKENS.encerrada.tailwind,
+  cancelada: COCKPIT_STAGE_TOKENS.cancelada.tailwind,
 }
 
 /** Base de tarefas do cockpit (const tasks do HTML-fonte, linhas 283-460). */
