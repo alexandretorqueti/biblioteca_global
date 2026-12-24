@@ -451,9 +451,12 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
     // Sob carga do gate completo (múltiplos workers + MySQL compartilhado),
     // CREATE DATABASE + migrate + seeds pode ultrapassar o hookTimeout global
     // de 60s — teto explícito maior segue o padrão canônico de specs com banco
-    // efêmero (fila-mysql.spec.ts: 120s; gestao-global-tasks.repository.mysql:
-    // .spec.ts: 240s).
-  }, 240_000)
+    // efêmero. Medido em 2026-12-24 com o motor rodando 3-4 gates em paralelo
+    // no mesmo MySQL (load ~8-14): o migrate do marketingglobal sozinho leva
+    // ~155s e, com 2 migrations concorrentes no mesmo run, passou de 240s
+    // (bloqueio 5369 + deploy 1983/1986: Hook timed out in 240000ms).
+    // Teto de 600s mantém 2-4x de folga sobre o pior caso observado.
+  }, 600_000)
 
   afterAll(async () => {
     if (con) {
@@ -474,7 +477,7 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
     }
     // Mesmo motivo do beforeAll: DROP sob concorrência não pode depender do
     // hookTimeout global de 60s.
-  }, 240_000)
+  }, 600_000)
 
   it("16 tabelas da ESPEC-CRUD + `cofre` materializadas no banco efêmero", async () => {
     const [linhas] = await con!.query<ResultSetHeader & Array<{ t: string }>>(
