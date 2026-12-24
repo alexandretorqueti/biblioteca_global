@@ -55,6 +55,40 @@ const SCRATCH_SUFFIX_CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789'
  */
 export const SCRATCH_STALE_DEFAULT_S = 15 * 60
 
+/**
+ * Trava de posse por nome (baseline cockpit-v2-migracao-1, 2026-12-24).
+ * Contexto: sob I/O degradado no host (pós-reboot), o intervalo entre
+ * CREATE DATABASE e a primeira tabela de um run vivo passou de ~ms para
+ * segundos, e files legítimos passaram a viver minutos. O GC antigo decidia
+ * posse apenas por idade de tabela (`sem-tabelas ⇒ abandonada`) e passava a
+ * DROPAR scratch de dono VIVO no meio do applyScratchSchema — digitos
+ * observados no gate: "Unknown database 'motor_v3_scratchX'" em arquivos que
+ * já tinham adquirido, "Table ... already exists" (claim duplo do mesmo nome)
+ * e churn até 0/36 slots livres. Correção: cada nome passa a ter uma named
+ * lock do MySQL (`GET_LOCK`, sessão = conexão admin do arquivo-teste, que já
+ * vive do beforeAll ao afterAll): nome com lock em uso NUNCA é reivindicado,
+ * independentemente de idade; dono que não consegue a lock desiste do nome e
+ * segue para o próximo. Crash do dono fecha a conexão → lock liberada →
+ * reclaim por idade/null continua funcionando para vazamentos reais.
+ * As funções puras (`planScratchReclaim`) mantêm a semântica histórica.
+ */
+export function scratchLockName(database: string): string {
+  return `mv3s_${database}`
+}
+
+/** Tenta adquirir (timeout 0) a lock de posse do nome na conexão dada. */
+export async function claimScratchLock(admin: Connection, database: string): Promise<boolean> {
+  try {
+    const [rows] = await admin.query<Array<RowDataPacket & { got: number | null }>>(
+      'SELECT GET_LOCK(?, 0) AS got',
+      [scratchLockName(database)],
+    )
+    return rows[0]?.got === 1
+  } catch {
+    return false
+  }
+}
+
 function randomSuffixChar(): string {
   return SCRATCH_SUFFIX_CHARS[Math.floor(Math.random() * SCRATCH_SUFFIX_CHARS.length)]!
 }
@@ -207,7 +241,6 @@ export async function createScratchDatabase(
   const tryCreate = async (database: string): Promise<boolean> => {
     try {
       await admin.query(`CREATE DATABASE \`${database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
-      return true
     } catch (error) {
       const code = (error as { code?: string }).code
       if (code === 'ER_DB_CREATE_EXISTS') return false
@@ -218,6 +251,10 @@ export async function createScratchDatabase(
         { cause: error },
       )
     }
+    // CREATE venceu mas a lock pode estar nas mãos de um reclaimante que já
+    // varreu este nome (janela scan→lock): sem lock não há posse — desiste.
+    if (!(await claimScratchLock(admin, database))) return false
+    return true
   }
   // 1)+2)+2b) uma rodada completa de aquisição: varredura embaralhada, GC
   // self-healing de abandonadas e safety-net de sufixo extra. null = sem slot.
@@ -228,6 +265,9 @@ export async function createScratchDatabase(
     const ages = await scratchAgesSeconds(admin)
     const reclaimPlan = planScratchReclaim(ages, staleSeconds)
     for (const database of reclaimPlan) {
+      // Posse primeiro: nome com lock em uso pertence a um run VIVO (lento é
+      // diferente de abandonado) — nunca DROPAR por cima.
+      if (!(await claimScratchLock(admin, database))) continue
       await admin.query(`DROP DATABASE IF EXISTS \`${database}\``).catch(() => undefined)
       if (await tryCreate(database)) return database
     }

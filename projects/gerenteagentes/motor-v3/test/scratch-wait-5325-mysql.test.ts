@@ -87,12 +87,21 @@ describe('scratch wait 5325 — contenção de pool com MySQL real', () => {
    * Tenta o estado determinístico: os 36 nomes existem e TODOS são nossos
    * (nenhuma irmã segurando). Libera o que pegou entre tentativas — nomes de
    * irmãs nunca são dropados por este teste.
+   *
+   * Orçamento de parede (baseline cockpit-v2-migracao-1, 2026-12-24): sob
+   * contenção com gates irmãos no MESMO MySQL (pool nunca esvazia) e CREATE
+   * DATABASE a ~1–1,5s, as 12 rodadas chegas a custar >500s e o teste morria
+   * por timeout antes de cair no fallback tolerante — que é justamente o
+   * caminho desenhado para irmãs ocupando o pool. A tentativa de determinismo
+   * vira best-effort com teto de 150s; estourou o teto, cai no fallback.
    */
-  async function reachFullOwnOccupation(rounds = 12): Promise<boolean> {
+  async function reachFullOwnOccupation(rounds = 12, budgetMs = 150_000): Promise<boolean> {
+    const startedAt = Date.now()
     for (let round = 0; round < rounds; round += 1) {
       const { mine, preexisting } = await occupyFreeNames()
       if (preexisting === 0 && mine.length === 36) return true
       await releaseOurs(mine)
+      if (Date.now() - startedAt >= budgetMs) return false
       await sleep(1000)
     }
     return false
@@ -139,7 +148,13 @@ describe('scratch wait 5325 — contenção de pool com MySQL real', () => {
     } finally {
       await releaseOurs(mine)
     }
-  }, 90_000)
+  // 90s → 240s (baseline cockpit-v2-migracao-1, 2026-12-24): este arquivo ocupa o
+  // pool INTEIRO (até 36 CREATE DATABASE ~1,0–1,5s cada no MySQL sob contenção de
+  // I/O pós-reboot do host) — o setup determinístico custava ~150–500s, estourando
+  // o teto antigo (2× "Test timed out" no gate). Além do teto maior, a tentativa
+  // determinística ganhou orçamento de parede (cai no fallback tolerante, que já
+  // existia por contrato). Mesma classe da folga em vitest.config.ts; sem skip.
+  }, 240_000)
 
   it('orçamento curto esgotado sob ocupação total: mensagem traz "aguardou … (orçamento Nms)"', async () => {
     const deterministic = await reachFullOwnOccupation()
@@ -165,5 +180,5 @@ describe('scratch wait 5325 — contenção de pool com MySQL real', () => {
       .rejects.toThrow(/aguardou \d+ms \(orçamento 600ms\)/)
     expect(Date.now() - t0).toBeGreaterThanOrEqual(500)
     await releaseOurs([...ours])
-  }, 90_000)
+  }, 240_000)
 })
