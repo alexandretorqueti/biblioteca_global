@@ -113,13 +113,21 @@ export const briefs = mysqlTable("briefs", {
     .references(() => agentesConfig.id),
   /** Overrides de modelo/prompt por brief (JSON livre, REQ-D-004). */
   modeloOverrides: json("modelo_overrides"),
+  /**
+   * FR-01.4: o brief SEMPRE nasce em `rascunho` — a coluna é NOT NULL com
+   * default `rascunho` (migration 0007). Status ausente no body do CRUD
+   * genérico nunca grava NULL (causa raiz do erro "estado atual \"\" não
+   * existe na cadeia do brief").
+   */
   status: mysqlEnum("status", [
     "rascunho",
     "aprovado_geracao",
     "em_producao",
     "concluido",
     "cancelado",
-  ]),
+  ])
+    .default("rascunho")
+    .notNull(),
   observacoes: text("observacoes"),
   criadoPor: text("criado_por"),
   /**

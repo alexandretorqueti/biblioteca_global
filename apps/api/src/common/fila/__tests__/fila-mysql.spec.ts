@@ -117,11 +117,13 @@ describe("Fila — MySQL real (jobs do marketingglobal)", () => {
     await migrate(drizzle(poolA), { migrationsFolder: PASTA_MIGRATIONS });
     // Sob carga do gate completo (múltiplos workers + MySQL compartilhado),
     // CREATE DATABASE + migrate das migrations do marketingglobal pode
-    // ultrapassar 120s — teto explícito de 240s segue o padrão canônico das
-    // specs com banco efêmero (gestao-global-tasks.repository.mysql.spec.ts;
-    // mesmo ajuste aplicado a marketingglobal-escopo.spec.ts na tentativa
-    // anterior).
-  }, 240_000);
+    // ultrapassar 120s — teto explícito de 240s seguia o padrão canônico das
+    // specs com banco efêmero, mas não basta mais: medido em 2026-12-24 com o
+    // motor rodando 3-4 gates no mesmo MySQL (load ~8-14), o migrate do
+    // marketingglobal sozinho leva ~155s e o hook passou de 240s quando duas
+    // specs migram no mesmo run (bloqueio 5369 + deploys 1983/1986).
+    // Teto de 600s mantém 2-4x de folga sobre o pior caso observado.
+  }, 600_000);
 
   afterAll(async () => {
     await poolA?.end().catch(() => undefined);
@@ -140,7 +142,7 @@ describe("Fila — MySQL real (jobs do marketingglobal)", () => {
     }
     // Mesmo motivo do beforeAll: DROP sob concorrência não pode depender do
     // hookTimeout global de 60s.
-  }, 240_000);
+  }, 600_000);
 
   async function limpar() {
     await poolA!.query("DELETE FROM jobs");

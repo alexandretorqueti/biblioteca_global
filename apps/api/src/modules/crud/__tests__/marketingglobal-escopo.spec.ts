@@ -298,8 +298,13 @@ describe("marketingglobal — enums 1:1 com a ESPEC-CRUD", () => {
       const ddl = `enum(${valores.map((v) => `'${v}'`).join(",")})`
       expect(sql, `enum ${chave}`).toContain(`\`${coluna}\` ${ddl}`)
     }
-    // nenhum enum extra no DDL além dos 15 da spec
-    expect(sql.match(/\benum\(/g)).toHaveLength(Object.keys(ENUMS_ESPEC).length)
+    // nenhum enum extra no DDL além dos 15 da spec — re-declarações do MESMO
+    // enum via `ALTER TABLE ... MODIFY` (migration 0007: briefs.status NOT NULL
+    // DEFAULT 'rascunho' — FR-01.4) não contam como coluna nova
+    const declaracoes = (sql.match(/\benum\(/g) ?? []).length
+    const reDeclaracoes =
+      (sql.match(/ALTER TABLE[^;]*MODIFY[^;]*\benum\(/g) ?? []).length
+    expect(declaracoes - reDeclaracoes).toBe(Object.keys(ENUMS_ESPEC).length)
   })
 })
 
@@ -446,9 +451,12 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
     // Sob carga do gate completo (múltiplos workers + MySQL compartilhado),
     // CREATE DATABASE + migrate + seeds pode ultrapassar o hookTimeout global
     // de 60s — teto explícito maior segue o padrão canônico de specs com banco
-    // efêmero (fila-mysql.spec.ts: 120s; gestao-global-tasks.repository.mysql:
-    // .spec.ts: 240s).
-  }, 240_000)
+    // efêmero. Medido em 2026-12-24 com o motor rodando 3-4 gates em paralelo
+    // no mesmo MySQL (load ~8-14): o migrate do marketingglobal sozinho leva
+    // ~155s e, com 2 migrations concorrentes no mesmo run, passou de 240s
+    // (bloqueio 5369 + deploy 1983/1986: Hook timed out in 240000ms).
+    // Teto de 600s mantém 2-4x de folga sobre o pior caso observado.
+  }, 600_000)
 
   afterAll(async () => {
     if (con) {
@@ -469,7 +477,7 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
     }
     // Mesmo motivo do beforeAll: DROP sob concorrência não pode depender do
     // hookTimeout global de 60s.
-  }, 240_000)
+  }, 600_000)
 
   it("16 tabelas da ESPEC-CRUD + `cofre` materializadas no banco efêmero", async () => {
     const [linhas] = await con!.query<ResultSetHeader & Array<{ t: string }>>(
@@ -1319,5 +1327,100 @@ describe("marketingglobal — config espelha o somente-leitura de audit_log", ()
     for (const r of recursos) {
       expect(tabelas[r as keyof typeof tabelas], r).toBeDefined()
     }
+  })
+})
+
+// ============================================================================
+// brief nasce `rascunho` — causa raiz do erro 'estado atual "" não existe na
+// cadeia do brief (FR-01.4)': o CRUD genérico aceitava create de briefs sem a
+// chave `status`, a coluna nullable gravava NULL e a transição lida do banco
+// chegava vazia em validarTransicaoBrief. Correção em três camadas: schema
+// (.default/.notNull), migration 0007 (backfill + MODIFY) e prepararCorpo.
+// ============================================================================
+
+describe("MarketingglobalEscopo — briefs nasce 'rascunho' no CRUD genérico (FR-01.4)", () => {
+  const ctx = { organizacaoId: 0, colaboradorId: 0, perfil: "sessao" }
+
+  it("prepararCorpo injeta status='rascunho' no create de briefs sem a chave", () => {
+    const corpo: Record<string, unknown> = {
+      titulo: "Solicitação nova",
+      tema: "Atendimento com IA",
+      objetivo: "atrair",
+      formato: "arte",
+    }
+    extensao.prepararCorpo(schemaMarketingglobal.briefs, corpo, ctx, "create")
+    expect(corpo.status).toBe("rascunho")
+  })
+
+  it("prepararCorpo trata NULL explícito como ausente e preserva status enviado", () => {
+    const nulo: Record<string, unknown> = { titulo: "T", status: null }
+    extensao.prepararCorpo(schemaMarketingglobal.briefs, nulo, ctx, "create")
+    expect(nulo.status).toBe("rascunho")
+    const explicito: Record<string, unknown> = { status: "cancelado" }
+    extensao.prepararCorpo(schemaMarketingglobal.briefs, explicito, ctx, "create")
+    expect(explicito.status).toBe("cancelado")
+  })
+
+  it("prepararCorpo não toca outras tabelas nem updates (transição é via /api/fluxo)", () => {
+    const campanha: Record<string, unknown> = { nome: "C", utm_campaign: "u" }
+    extensao.prepararCorpo(schemaMarketingglobal.campanhas, campanha, ctx, "create")
+    expect("status" in campanha).toBe(false)
+    const update: Record<string, unknown> = { titulo: "T2" }
+    extensao.prepararCorpo(schemaMarketingglobal.briefs, update, ctx, "update")
+    expect("status" in update).toBe(false)
+  })
+
+  it("schema declara briefs.status NOT NULL com default 'rascunho'", () => {
+    const coluna = getTableColumns(schemaMarketingglobal.briefs).status
+    expect(coluna.hasDefault).toBe(true)
+    expect(coluna.notNull).toBe(true)
+    expect(coluna.default).toBe("rascunho")
+  })
+
+  it("migration 0007 faz backfill dos NULL e o MODIFY NOT NULL DEFAULT na cadeia", () => {
+    const sql = readFileSync(
+      resolve(
+        process.cwd(),
+        "projects",
+        SLUG_MARKETINGGLOBAL,
+        "migrations",
+        "0007_known_grandmaster.sql",
+      ),
+      "utf8",
+    )
+    expect(sql).toContain(
+      "UPDATE `briefs` SET `status` = 'rascunho' WHERE `status` IS NULL",
+    )
+    expect(sql).toContain(
+      "MODIFY COLUMN `status` enum('rascunho','aprovado_geracao','em_producao','concluido','cancelado') NOT NULL DEFAULT 'rascunho'",
+    )
+    // backfill precisa vir ANTES do MODIFY NOT NULL (strict mode rejeita NULL)
+    expect(sql.indexOf("UPDATE")).toBeLessThan(sql.indexOf("ALTER TABLE"))
+  })
+
+  it("POST /briefs sem chave status no body cria linha com status='rascunho' (fake pool)", async () => {
+    const { service, escritas } = serviceHarness({ briefs: [] })
+    const resposta = await service.criar(projetoMg("admin"), "briefs", {
+      titulo: "Solicitação da tela",
+      tema: "Atendimento com IA",
+      objetivo: "atrair",
+      formato: "arte",
+    })
+    const inserida = escritas.find((e) => e.tabela === "briefs")
+    expect(inserida?.valores.status).toBe("rascunho")
+    expect(resposta).toHaveProperty("status", "rascunho")
+  })
+
+  it("POST /briefs com status explícito válido continua respeitando o body", async () => {
+    const { service, escritas } = serviceHarness({ briefs: [] })
+    await service.criar(projetoMg("admin"), "briefs", {
+      titulo: "Brief herdado",
+      tema: "Migração",
+      objetivo: "educar",
+      formato: "video_30s",
+      status: "aprovado_geracao",
+    })
+    const inserida = escritas.find((e) => e.tabela === "briefs")
+    expect(inserida?.valores.status).toBe("aprovado_geracao")
   })
 })
