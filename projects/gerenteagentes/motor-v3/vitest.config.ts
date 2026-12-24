@@ -32,7 +32,15 @@ export default defineConfig({
     // mysql × 48 cores podia consumir o pool inteiro) e a saturação de CPU que
     // causou timeouts no bloqueio 5318. (Vitest 4: maxWorkers substitui o antigo
     // poolOptions.forks.maxForks.)
+    //
+    // 16 → 8 (baseline cockpit-v2-migracao-1, 2026-12-24): medido no gate completo
+    // desta máquina (MySQL com I/O degradado pós-reboot, 369 arquivos, ~25 mysql):
+    // com 16 forks a DDL concorrente multiplicava cada CREATE TABLE/DROP de 1–1,5s
+    // por 16 e o mesmo lote de arquivos levava 3–4× mais (postdeploy-running-stale
+    // 404s a 16 workers × 144s a 6; urgent-in-flight 188s × ~60s), derrubando hooks
+    // por timeout e 5 suítes por erro transitório de módulo. Com 8 forks o gate
+    // continua paralelo e o MySQL para de ser o gargalo.
     pool: 'forks',
-    maxWorkers: 16,
+    maxWorkers: 8,
   },
 })
