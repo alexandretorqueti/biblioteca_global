@@ -9,7 +9,9 @@ import { GerenteAgentesService } from '../gerenteagentes.service';
  *    ordenação last_resolved_at DESC e colunas explícitas (sem SELECT *).
  *  - GET motor-v3/solucoes/:id → detalhe + histórico de aplicações.
  *  - GET motor-v3/tarefas/:taskId/solucoes → aplicações da tarefa/subtarefas com
- *    resumo da solução; tarefa sem registros retorna vazio (não erro).
+ *    resumo da solução e o campo aditivo `resolucoes_anteriores` (contagem da classe
+ *    EXCLUINDO a ocorrência atual — semântica do chip de reuso, subtarefa 4 da
+ *    tarefa monitor-solucoes-contagem-reuso-1); tarefa sem registros retorna vazio.
  */
 
 interface Chamada {
@@ -259,6 +261,13 @@ describe('GerenteAgentesService — catálogo de soluções (motor-v3/solucoes)'
     expect(principal!.sql).toContain('app.task_id =');
     expect(principal!.sql).toContain('SELECT id FROM subtarefas WHERE tarefa_id =');
     expect(principal!.sql).toContain('sol.error_summary');
+    // Semântica "resoluções anteriores desta classe" (subtarefa 4): o endpoint
+    // materializa no SQL a contagem excluindo a própria ocorrência atual —
+    // reuso (`used_existing=1`) já incrementou a linha na hora do reuso, então
+    // desconta 1; descoberta exibe como veio. GREATEST evita negativo defensivo.
+    expect(principal!.sql).toContain(
+      'GREATEST(sol.resolved_count - IF(app.used_existing = 1, 1, 0), 0) AS resolucoes_anteriores',
+    );
     expect(principal!.params).toEqual(expect.arrayContaining(['1180', 1180]));
   });
 
