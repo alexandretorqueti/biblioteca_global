@@ -55,17 +55,21 @@ describe('scratch GC 5320 — reclaim por idade contra MySQL real', () => {
   })
 
   it('database sem tabelas aparece com idade NULL (reclaim imediato permitido)', async () => {
-    // usa um nome do padrão livre: cria sem nenhuma tabela e observa
-    const agesAntes = await scratchAgesSeconds(created!.admin)
-    const extra = scratchCandidates().find(c => !agesAntes.has(c) && c !== created!.database)
-    expect(extra).toBeDefined()
-    await created!.admin.query(`CREATE DATABASE \`${extra}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`)
+    // Determinístico (2026-12-24, bloqueio 5370): a versão anterior exigia um
+    // nome LIVRE entre os 36 candidatos — sob o gate paralelo (16 workers) o
+    // pool fica todo ocupado por runs vivos e a asserção `expect(extra)
+    // .toBeDefined()` falhava sem nenhuma regressão real (baseline 3742✓/1✗).
+    // Agora usa a própria scratch do teste: sem tabelas, information_schema
+    // reporta MAX(CREATE_TIME) NULL → idade NULL. `scratchCandidates()` só
+    // precisa existir (contrato do pool de 36 nomes).
+    expect(scratchCandidates()).toHaveLength(36)
+    await created!.admin.query(`DROP TABLE \`${created!.database}\`.\`_probe\``)
     try {
       const ages = await scratchAgesSeconds(created!.admin)
-      expect(ages.get(extra!)).toBeNull()
-      expect(planScratchReclaim(ages, SCRATCH_STALE_DEFAULT_S)).toContain(extra!)
+      expect(ages.get(created!.database)).toBeNull()
+      expect(planScratchReclaim(ages, SCRATCH_STALE_DEFAULT_S)).toContain(created!.database)
     } finally {
-      await created!.admin.query(`DROP DATABASE IF EXISTS \`${extra}\``)
+      await created!.admin.query(`CREATE TABLE IF NOT EXISTS \`${created!.database}\`.\`_probe\` (id INT PRIMARY KEY)`)
     }
   })
 })
