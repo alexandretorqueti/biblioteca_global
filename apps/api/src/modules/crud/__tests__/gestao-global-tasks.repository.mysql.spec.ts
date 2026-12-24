@@ -107,6 +107,19 @@ const DDL_TABELAS: readonly string[] = [
     CONSTRAINT \`task_runtime_facts_tarefa_pk\` PRIMARY KEY (\`tarefa_id\`),
     CONSTRAINT \`task_runtime_facts_tarefa_fk\` FOREIGN KEY (\`tarefa_id\`) REFERENCES \`tarefas\`(\`id\`) ON DELETE CASCADE
   )`,
+  // Espelho de projects/gerenteagentes/schema.ts (subtarefa 4 — reincidência).
+  `CREATE TABLE \`tarefa_eventos\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`tarefa_id\` bigint unsigned DEFAULT NULL,
+    \`tarefa_external_id\` varchar(64) DEFAULT NULL,
+    \`evento\` varchar(40) NOT NULL,
+    \`ator\` varchar(255) NOT NULL,
+    \`origem\` varchar(40) NOT NULL,
+    \`payload\` json DEFAULT NULL,
+    \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT \`tarefa_eventos_id\` PRIMARY KEY (\`id\`),
+    KEY \`tarefa_eventos_tarefa_idx\` (\`tarefa_id\`)
+  )`,
 ]
 
 describe.skipIf(!mysqlHost || !mysqlRootSenha)(
@@ -379,6 +392,365 @@ describe.skipIf(!mysqlHost || !mysqlRootSenha)(
       );
 
       expect(encontrado).toBeUndefined();
+    }, 60_000);
+
+    // ==========================================================================
+    // Subtarefa 4 — reincidência enquanto a correção está em aberto
+    // (verificacao-confirmada-gera-correcao-1).
+    // ==========================================================================
+
+    interface OpcoesCorrecao {
+      /** projeto da correção (default = projeto da ocorrência; cross-project quando difere). */
+      projetoCorrecaoId?: number;
+      terminalStatus?: string | null;
+      deployStatus?: "pending" | "running" | "succeeded" | "failed";
+      integracaoConfirmada?: boolean;
+      subtarefas?: Array<"pending" | "verified" | "superseded">;
+      /** evento verification_recurrence pré-existente com esta contagem. */
+      reincidenciaPreexistente?: number;
+    }
+
+    /**
+     * Simula o desfecho do roteamento: verificação `ocorrenciaId` (encerrada por
+     * veredito) ganha tarefa de correção PAUSADA com título PRÓPRIO (padrão
+     * `buildRoutedTaskTitle` — nunca o título da detecção) e vínculo
+     * `verification_routing` em tarefa_eventos com external_id determinístico
+     * (padrão `applyVerificationRouting`/`routedTaskExternalId`).
+     */
+    async function rotearCorrecao(
+      ocorrenciaId: number,
+      projetoOrigemId: number,
+      opcoes: OpcoesCorrecao = {},
+    ): Promise<number> {
+      const projetoCorrecao = opcoes.projetoCorrecaoId ?? projetoOrigemId;
+      const [ins] = await pool!.execute(
+        "INSERT INTO tarefas (external_id, projeto_id, titulo, descricao, tipo, paused_at, auto_start) VALUES (?, ?, ?, ?, 'desenvolvimento', NOW(), 0)",
+        [
+          `task-p${projetoCorrecao}-via-origem-${ocorrenciaId}`,
+          projetoCorrecao,
+          `Corrigir defeito do endpoint #${ocorrenciaId}`,
+          "Tarefa de correção criada automaticamente pelo Motor (zz spec)",
+        ],
+      );
+      const correcaoId = Number((ins as { insertId: number }).insertId);
+
+      await pool!.execute(
+        `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload)
+         VALUES (?, NULL, 'verification_routing', 'motor-v3', 'motor', ?)`,
+        [
+          ocorrenciaId,
+          JSON.stringify({
+            routedTaskId: correcaoId,
+            routedTaskExternalId: `task-p${projetoCorrecao}-via-origem-${ocorrenciaId}`,
+            targetProjectId: projetoCorrecao,
+            targetProjectSlug: "zz",
+            verdict: "defeito real confirmado",
+          }),
+        ],
+      );
+
+      for (const status of opcoes.subtarefas ?? []) {
+        await pool!.execute(
+          "INSERT INTO subtarefas (tarefa_id, seq, titulo, status) VALUES (?, 1, ?, ?)",
+          [correcaoId, `subtarefa zz ${status}`, status],
+        );
+      }
+      if (opcoes.deployStatus) {
+        await pool!.execute(
+          "INSERT INTO deploy_requests (tarefa_id, repo_path, status) VALUES (?, '/tmp/zz', ?)",
+          [correcaoId, opcoes.deployStatus],
+        );
+      }
+      if (
+        opcoes.terminalStatus !== undefined ||
+        opcoes.integracaoConfirmada !== undefined
+      ) {
+        await pool!.execute(
+          "INSERT INTO task_runtime_facts (tarefa_id, terminal_status, integration_confirmed_at) VALUES (?, ?, ?)",
+          [
+            correcaoId,
+            opcoes.terminalStatus ?? null,
+            opcoes.integracaoConfirmada ? new Date() : null,
+          ],
+        );
+      }
+      if (opcoes.reincidenciaPreexistente !== undefined) {
+        await pool!.execute(
+          `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload)
+           VALUES (?, ?, 'verification_recurrence', 'api-error-monitor', 'motor', ?)`,
+          [
+            correcaoId,
+            `task-p${projetoCorrecao}-via-origem-${ocorrenciaId}`,
+            JSON.stringify({
+              correcaoExternalId: `task-p${projetoCorrecao}-via-origem-${ocorrenciaId}`,
+              origemTarefaId: ocorrenciaId,
+              contagem: opcoes.reincidenciaPreexistente,
+            }),
+          ],
+        );
+      }
+      return correcaoId;
+    }
+
+    interface PayloadEvento extends RowDataPacket {
+      id: number;
+      tarefa_id: number;
+      payload: { contagem?: number; origemTarefaId?: number } | string | null;
+    }
+
+    /** Eventos `verification_recurrence` gravados numa tarefa. */
+    async function eventosReincidencia(tarefaId: number): Promise<PayloadEvento[]> {
+      const [linhas] = await pool!.query<PayloadEvento[]>(
+        "SELECT id, tarefa_id, payload FROM tarefa_eventos WHERE tarefa_id = ? AND evento = 'verification_recurrence' ORDER BY id",
+        [tarefaId],
+      );
+      return linhas.map((l) => ({
+        ...l,
+        payload: typeof l.payload === "string" ? JSON.parse(l.payload) : l.payload,
+      }));
+    }
+
+    it("reincidência com correção em aberto (pausada): absorve sem criar tarefa e grava evento na correção", async () => {
+      const repo = fabrica();
+      const projeto = await inserirProjeto("zz-reinc-aberta");
+      const ocorrencia = await inserirTarefa({
+        projetoId: projeto.id,
+        endpoint: "reincidencia/aberta",
+        terminalStatus: "completed",
+      });
+      const correcao = await rotearCorrecao(ocorrencia, projeto.id);
+
+      const resultado = await repo.criarTarefaErro({
+        projetoId: projeto.plataformaId,
+        endpoint: "GET /api/reincidencia/aberta",
+        status: 400,
+        message: "erro voltou enquanto a correção está pausada",
+      });
+
+      // Nenhuma tarefa nova; a ocorrência aponta para a CORREÇÃO (título próprio,
+      // nunca casaria por matching de título — o achado seguiu o vínculo).
+      expect(await contarTarefasDoEndpoint(projeto.id, "reincidencia/aberta")).toBe(1);
+      expect(resultado?.id).toBe(correcao);
+
+      const eventos = await eventosReincidencia(correcao);
+      expect(eventos).toHaveLength(1);
+      expect(eventos[0]?.payload).toMatchObject({
+        origemTarefaId: ocorrencia,
+        contagem: 1,
+        endpoint: "GET /api/reincidencia/aberta",
+      });
+    }, 60_000);
+
+    it("reincidências repetidas não duplicam tarefas nem eventos e incrementam a contagem", async () => {
+      const repo = fabrica();
+      const projeto = await inserirProjeto("zz-reinc-multipla");
+      const ocorrencia = await inserirTarefa({
+        projetoId: projeto.id,
+        endpoint: "reincidencia/multipla",
+        terminalStatus: "completed",
+      });
+      const correcao = await rotearCorrecao(ocorrencia, projeto.id);
+
+      for (const mensagem of ["primeiro", "segundo", "terceiro"]) {
+        await repo.criarTarefaErro({
+          projetoId: projeto.plataformaId,
+          endpoint: "GET /api/reincidencia/multipla",
+          status: 400,
+          message: mensagem,
+        });
+      }
+
+      expect(await contarTarefasDoEndpoint(projeto.id, "reincidencia/multipla")).toBe(1);
+      const eventos = await eventosReincidencia(correcao);
+      expect(eventos).toHaveLength(1);
+      expect(eventos[0]?.payload?.contagem).toBe(3);
+      expect(eventos[0]?.payload).toMatchObject({ ultimoErro: { mensagem: "terceiro" } });
+    }, 60_000);
+
+    it("evento canônico pré-existente recebe o incremento na mesma linha (âncora determinística)", async () => {
+      const repo = fabrica();
+      const projeto = await inserirProjeto("zz-reinc-ancora");
+      const ocorrencia = await inserirTarefa({
+        projetoId: projeto.id,
+        endpoint: "reincidencia/ancora",
+        terminalStatus: "completed",
+      });
+      const correcao = await rotearCorrecao(ocorrencia, projeto.id, {
+        reincidenciaPreexistente: 7,
+      });
+
+      await repo.criarTarefaErro({
+        projetoId: projeto.plataformaId,
+        endpoint: "GET /api/reincidencia/ancora",
+        status: 500,
+        message: "quarta visita",
+      });
+
+      const eventos = await eventosReincidencia(correcao);
+      expect(eventos).toHaveLength(1); // mesma linha, não uma nova
+      expect(eventos[0]?.payload?.contagem).toBe(8);
+    }, 60_000);
+
+    it.each(["cancelled", "failed", "motor_fix", "completed"])(
+      "correção com desfecho terminal %s nunca recebe reincidência: novo erro abre NOVA detecção",
+      async (terminal) => {
+        const repo = fabrica();
+        const projeto = await inserirProjeto(`zz-reinc-${terminal}`);
+        const ocorrencia = await inserirTarefa({
+          projetoId: projeto.id,
+          endpoint: `reincidencia/terminal-${terminal}`,
+          terminalStatus: "completed",
+        });
+        const correcao = await rotearCorrecao(ocorrencia, projeto.id, {
+          terminalStatus: terminal,
+        });
+
+        const criada = await repo.criarTarefaErro({
+          projetoId: projeto.plataformaId,
+          endpoint: `GET /api/reincidencia/terminal-${terminal}`,
+          status: 500,
+          message: `erro após correção ${terminal}`,
+        });
+
+        expect(criada?.id).not.toBe(correcao);
+        expect(await contarTarefasDoEndpoint(projeto.id, `reincidencia/terminal-${terminal}`)).toBe(2);
+        expect(await eventosReincidencia(correcao)).toHaveLength(0);
+      },
+      60_000,
+    );
+
+    it("correção com deploy succeeded termina a ocorrência: novo erro = regressão, abre nova detecção", async () => {
+      const repo = fabrica();
+      const projeto = await inserirProjeto("zz-reinc-deployed");
+      const ocorrencia = await inserirTarefa({
+        projetoId: projeto.id,
+        endpoint: "reincidencia/deployed",
+        terminalStatus: "completed",
+      });
+      const correcao = await rotearCorrecao(ocorrencia, projeto.id, {
+        deployStatus: "succeeded",
+      });
+
+      const criada = await repo.criarTarefaErro({
+        projetoId: projeto.plataformaId,
+        endpoint: "GET /api/reincidencia/deployed",
+        status: 500,
+        message: "regressão pós-deploy",
+      });
+
+      expect(criada?.id).not.toBe(correcao);
+      expect(await contarTarefasDoEndpoint(projeto.id, "reincidencia/deployed")).toBe(2);
+      expect(await eventosReincidencia(correcao)).toHaveLength(0);
+    }, 60_000);
+
+    it("correção aguardando deploy (deploy pending) NÃO terminou: reincidência é absorvida", async () => {
+      const repo = fabrica();
+      const projeto = await inserirProjeto("zz-reinc-aguardando");
+      const ocorrencia = await inserirTarefa({
+        projetoId: projeto.id,
+        endpoint: "reincidencia/aguardando",
+        terminalStatus: "completed",
+      });
+      const correcao = await rotearCorrecao(ocorrencia, projeto.id, {
+        deployStatus: "pending",
+        subtarefas: ["verified"],
+      });
+
+      const resultado = await repo.criarTarefaErro({
+        projetoId: projeto.plataformaId,
+        endpoint: "GET /api/reincidencia/aguardando",
+        status: 500,
+        message: "erro continua até o deploy sair",
+      });
+
+      expect(resultado?.id).toBe(correcao);
+      expect(await contarTarefasDoEndpoint(projeto.id, "reincidencia/aguardando")).toBe(1);
+      const eventos = await eventosReincidencia(correcao);
+      expect(eventos).toHaveLength(1);
+      expect(eventos[0]?.payload?.contagem).toBe(1);
+    }, 60_000);
+
+    it("correção integrada com todas as subtarefas verificadas (sem deploy) está encerrada: nova detecção", async () => {
+      const repo = fabrica();
+      const projeto = await inserirProjeto("zz-reinc-integrada");
+      const ocorrencia = await inserirTarefa({
+        projetoId: projeto.id,
+        endpoint: "reincidencia/integrada",
+        terminalStatus: "completed",
+      });
+      const correcao = await rotearCorrecao(ocorrencia, projeto.id, {
+        integracaoConfirmada: true,
+        subtarefas: ["verified"],
+      });
+
+      const criada = await repo.criarTarefaErro({
+        projetoId: projeto.plataformaId,
+        endpoint: "GET /api/reincidencia/integrada",
+        status: 500,
+        message: "novo erro após integração confirmada",
+      });
+
+      expect(criada?.id).not.toBe(correcao);
+      expect(await contarTarefasDoEndpoint(projeto.id, "reincidencia/integrada")).toBe(2);
+      expect(await eventosReincidencia(correcao)).toHaveLength(0);
+    }, 60_000);
+
+    it("correção cross-project em aberto também absorve: evento vai na correção do outro projeto", async () => {
+      const repo = fabrica();
+      const origem = await inserirProjeto("zz-reinc-origem");
+      const destino = await inserirProjeto("zz-reinc-destino");
+      const ocorrencia = await inserirTarefa({
+        projetoId: origem.id,
+        endpoint: "reincidencia/cross",
+        terminalStatus: "completed",
+      });
+      const correcao = await rotearCorrecao(ocorrencia, origem.id, {
+        projetoCorrecaoId: destino.id,
+      });
+
+      const resultado = await repo.criarTarefaErro({
+        projetoId: origem.plataformaId,
+        endpoint: "GET /api/reincidencia/cross",
+        status: 500,
+        message: "defeito é do outro projeto e a correção dele está em aberto",
+      });
+
+      expect(resultado?.id).toBe(correcao);
+      expect(resultado?.projetoId).toBe(destino.id);
+      expect(await contarTarefasDoEndpoint(origem.id, "reincidencia/cross")).toBe(1);
+      expect(await contarTarefasDoEndpoint(destino.id, "reincidencia/cross")).toBe(0);
+      const eventos = await eventosReincidencia(correcao);
+      expect(eventos).toHaveLength(1);
+      expect(eventos[0]?.payload).toMatchObject({
+        ocorrenciaProjetoId: origem.id,
+        origemTarefaId: ocorrencia,
+      });
+    }, 60_000);
+
+    it("correção em aberto SEM vínculo de roteamento não absorve: nova detecção normal", async () => {
+      const repo = fabrica();
+      const projeto = await inserirProjeto("zz-reinc-semvinculo");
+      await inserirTarefa({
+        projetoId: projeto.id,
+        endpoint: "reincidencia/semvinculo",
+        terminalStatus: "completed",
+      });
+      // Correção não roteada (sem tarefa_eventos verification_routing): nada a
+      // ver com esta ocorrência — a detecção nova deve abrir normalmente.
+      await pool!.execute(
+        "INSERT INTO tarefas (external_id, projeto_id, titulo, tipo, paused_at) VALUES ('task-zz-solta', ?, 'Correção avulsa', 'desenvolvimento', NOW())",
+        [projeto.id],
+      );
+
+      const criada = await repo.criarTarefaErro({
+        projetoId: projeto.plataformaId,
+        endpoint: "GET /api/reincidencia/semvinculo",
+        status: 500,
+        message: "sem vínculo, sem absorção",
+      });
+
+      expect(criada).toBeDefined();
+      expect(await contarTarefasDoEndpoint(projeto.id, "reincidencia/semvinculo")).toBe(2);
     }, 60_000);
   },
 );

@@ -278,3 +278,100 @@ despachada sem consumidor.
 
 Execução: `npx vitest run <arquivos>` em `projects/gerenteagentes/motor-v3`
 (45 testes verdes nos 5 arquivos do fluxo, 31/10/2026).
+
+---
+
+## 6. Reincidência enquanto a correção está em aberto (subtarefa 4 — task 2364, 24/12/2026)
+
+Fonte: `apps/api/src/modules/crud/gestao-global-tasks.repository.ts`
+(`buscarCorrecaoEmAberto` + `registrarReincidencia`, chamados por
+`criarTarefaErro` somente quando NÃO há ocorrência ativa do endpoint).
+
+Depois que a verificação fecha por veredito confirmado e o roteamento (§ 2)
+cria a tarefa de correção, novos erros do MESMO endpoint **não** abrem nova
+verificação nem nova correção enquanto a correção existir e não estiver
+terminada: a reincidência é absorvida como evento em `tarefa_eventos`
+(grupo anti-enxurrada da tarefa "verificacao-confirmada-gera-correcao-1").
+
+### 6.1 O achado segue o VÍNCULO, não o título
+
+A tarefa roteada tem título próprio (`buildRoutedTaskTitle`), portanto o
+matching por `tituloTarefaErro(endpoint)` nunca a encontraria. A busca junta
+a detecção (título canônico do endpoint, no projeto da ocorrência) à correção
+pelo vínculo `verification_routing` gravado em `tarefa_eventos` por
+`applyVerificationRouting`, resolvendo a correção por
+`tarefas.external_id = payload->>'$.routedTaskExternalId'` (external_id
+determinístico de `routedTaskExternalId`, § 2.3) — funciona também para
+correção em OUTRO projeto (cross-project, § 2).
+
+### 6.2 "Em aberto" vs "terminada" (correção)
+
+Correção **em aberto** = pausada, pending, running, bloqueada ou aguardando
+deploy. Equivalentemente: nenhum desfecho terminal —
+`task_runtime_facts.terminal_status ∉ {cancelled, failed, motor_fix,
+completed}` (nota: `completed` encerra a REINCIDÊNCIA da correção mesmo sem
+deploy — tarefa concluída nunca recebe reincidência; para a OCORRÊNCIA de
+verificação o predicado continua `STATUS_TERMINAIS`, § 2/DerivedTaskStatus) —,
+sem `deploy_requests.status='succeeded'`, e sem integração confirmada com
+todas as subtarefas `verified`/`superseded` (espelho do predicado canônico de
+`encontrarPorEndpoint`). Terminou por qualquer via → o próximo erro abre nova
+detecção (regressão).
+
+### 6.3 Evento `verification_recurrence` (formato canônico)
+
+Uma linha em `tarefa_eventos` **por par (correção, detecção de origem)**,
+gravada na tarefa de CORREÇÃO (a ocorrência original é terminal e tarefa
+encerrada nunca recebe reincidência):
+
+```json
+{
+  "tarefa_id": <id da correção>,
+  "tarefa_external_id": "task-p<projeto>-via-<origem>",
+  "evento": "verification_recurrence",
+  "ator": "api-error-monitor",
+  "origem": "motor",
+  "payload": {
+    "correcaoExternalId": "task-p<projeto>-via-<origem>",
+    "origemTarefaId": <id da verificação de origem>,
+    "origemTarefaExternalId": "<external_id da verificação ou null>",
+    "ocorrenciaProjetoId": <projetos_captados.id da ocorrência>,
+    "endpoint": "GET /api/…/:id",
+    "contagem": 3,
+    "primeiraReincidenciaEm": "2026-12-24T13:00:00.000Z",
+    "ultimaReincidenciaEm": "2026-12-24T13:05:00.000Z",
+    "ultimoErro": { "status": 400, "mensagem": "…(≤300 chars)…" }
+  }
+}
+```
+
+- **Âncora determinística** do par: `(tarefa_id = correção, evento =
+'verification_recurrence', payload->>'$.origemTarefaId' = verificação)` —
+mesmo espírito do `external_id` determinístico de `routedTaskExternalId`
+(§ 2.3), aplicada via JSON.
+- **Escrita:** primeiro `UPDATE ... SET payload = JSON_SET(payload,
+'$.contagem', contagem+1, '$.ultimaReincidenciaEm', ..., '$.ultimoErro',
+JSON_OBJECT(...)) ... ORDER BY id LIMIT 1` (atômico, uma única linha
+canônica); se `affectedRows = 0`, `INSERT ... SELECT ... FROM DUAL WHERE
+EXISTS(...) AND NOT EXISTS(...)` — INSERT idempotente no padrão
+canônico: reprocesso não duplica e reincidências repetidas só incrementam a
+contagem do evento existente.
+- `origem='motor'`: o evento aparece no operational-feed como fato
+automático do Motor (mesmo consumo dos eventos de vínculo de § 2.2.3).
+- O retorno de `criarTarefaErro` na absorção é a **correção** (a ocorrência
+"vive" nela) — nenhum INSERT em `tarefas` acontece.
+
+### 6.4 O que NÃO muda
+
+- Com verificação ainda ativa, o dedupe vigente retorna a verificação (a
+correção não recebe evento nesta etapa).
+- Veredito "não é defeito" (sem roteamento) continua fechando sem tarefa
+nova e reincidência abre nova detecção (sem vínculo, nada a absorver).
+- O roteamento cross-project existente permanece igual; a absorção apenas o
+respeita quando a correção roteada está em aberto.
+
+Testes: `apps/api/src/modules/crud/__tests__/gestao-global-tasks.repository.spec.ts`
+(absorção, INSERT idempotente, não-interferência com dedupe ativo) e
+`...repository.mysql.spec.ts` no MySQL real (absorção pausada/awaiting
+deploy, contagem repetida sem duplicar, âncora determinística,
+cancelled/failed/motor_fix/completed e deploy succeeded → nova detecção,
+cross-project, correção avulsa sem vínculo → detecção normal).
