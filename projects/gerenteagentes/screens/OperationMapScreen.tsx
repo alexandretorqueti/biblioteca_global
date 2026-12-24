@@ -401,6 +401,22 @@ export default function OperationMapScreen() {
   const [motorActive, setMotorActive] = useState(true)
   const [monitorActive, setMonitorActive] = useState(true)
   /**
+   * Camada 2a (cockpit-v2-migracao-1, subtarefa 2367): ids de tarefas com
+   * atividade AO VIVO para o pulso dos orbs do radar. Projeção derivada
+   * EXCLUSIVAMENTE do que o realtime já entrega no evento
+   * `motor.activity.updated` (workers ativos com taskId + leva taskIds da
+   * atividade do motor) e do mesmo estado carregado uma vez por REST em
+   * loadActivity. Motor pausado → lista vazia (nada pulsa). Nenhum endpoint
+   * novo; nenhuma outra função consome esta lista.
+   */
+  const radarLiveTaskIds = useMemo<string[]>(() => {
+    if (!motorActive) return []
+    const ids = new Set<string>()
+    for (const worker of workers ?? []) if (worker?.active && worker.taskId != null) ids.add(String(worker.taskId))
+    for (const taskId of motorActivity?.taskIds ?? []) ids.add(String(taskId))
+    return [...ids]
+  }, [motorActive, workers, motorActivity])
+  /**
    * Carrega o estado persistido do Motor E do monitor (motor_configuracoes).
    * motorActive também vem de /motor-activity (loadActivity), mas aqui
    * garantimos a fonte de verdade única para os dois interruptores do operador.
@@ -1480,7 +1496,7 @@ export default function OperationMapScreen() {
     {/* Faixa de status dos agentes */}
     <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} />
     {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
-    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} projetos={projects} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
+    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
     <OperationalFeedPanel items={operationalFeed} connection={feedRealtime} recovered={feedRecovered} onSelectTask={openTask} timezone={timezone} />
     {renderCalibracaoRevisaoSection()}
     </Stack>
