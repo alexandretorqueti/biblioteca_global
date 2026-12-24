@@ -47,9 +47,20 @@ export const SUBTASK_EXECUTION_REQUESTED = 'SUBTASK_EXECUTION_REQUESTED'
  */
 const DEVELOPMENT_SESSION_CREATE_TRANSIENT = 'development_session_create_transient'
 
+/**
+ * ReasonCode/razão de adiamento do transitório de criação de sessão na lane de
+ * baseline/preflight (bloqueio 5370, 2026-12-24): o 503 do link
+ * console↔gateway ao abrir a sessão do baseline_fix não é baseline vermelho.
+ * Contador próprio (reason distinto) para não misturar orçamento com a lane DEV.
+ */
+const BASELINE_SESSION_CREATE_TRANSIENT = 'baseline_session_create_transient'
+
 /** Extrai o número do ciclo de adiamento do `deferReason` (ausente/sem sufixo = 1). */
-function parseCreateTransientCycle(deferReason: string | null | undefined): number {
-  if (!deferReason || !deferReason.startsWith(DEVELOPMENT_SESSION_CREATE_TRANSIENT)) return 1
+function parseCreateTransientCycle(
+  deferReason: string | null | undefined,
+  prefix: string = DEVELOPMENT_SESSION_CREATE_TRANSIENT,
+): number {
+  if (!deferReason || !deferReason.startsWith(prefix)) return 1
   const match = /#c(\d+)$/.exec(deferReason)
   if (!match) return 1
   const value = Number(match[1])
@@ -368,6 +379,15 @@ export class SubtaskExecutionConsumer {
             phase: 'completed', outcome: 'executed', subtaskId, reasonCode: 'baseline_fix_session_handed_off',
             result: { integrationPath: integration.integrationPath },
           })
+          return
+        }
+        // Transitório de criação de sessão no preflight (bloqueio 5370): o 503
+        // do link console↔gateway NÃO é baseline vermelho nem falha do dev —
+        // adiamento durável via outbox, sem bloqueio e sem queimar tentativa.
+        if (recovered.transientCreateFailure) {
+          await this.handleBaselineCreateTransient(
+            operationId, sequence + 1, message, execution, recovered.transientCreateFailure,
+          )
           return
         }
         if (!recovered.success || !recovered.baseline) {
@@ -1745,6 +1765,100 @@ export class SubtaskExecutionConsumer {
         createAttempts: info.createAttempts ?? null,
         leaseReleased: lease.deleted,
         ...(urgent ? { urgente: true } : {}),
+      },
+    })
+  }
+
+  /**
+   * Tolerância transitória na criação de sessão da lane de baseline/preflight
+   * (bloqueio 5370, subtarefa 2366): o 503 "Gateway connection closed" ao abrir a
+   * sessão do baseline_fix é o MESMO link instável da lane DEV (task-p2-1283),
+   * não baseline vermelho nem falha do modelo. Aqui o preflight adia a execução
+   * via cópia durável no outbox (`deferExecutionMessage`) — sem bloqueio, sem
+   * `finishExecution`, sem queimar tentativa (o launcher já estornou a contagem)
+   * e sem cooldown; orçamento esgotado → alerta durável + novo ciclo com
+   * backoff maior (nunca burn/bloqueio). Protótipo da lane DEV, sem lease/sessão
+   * persistida a encerrar (o preflight ainda não abriu sessão DEV).
+   */
+  private async handleBaselineCreateTransient(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    info: { error: string; createAttempts?: number },
+  ): Promise<void> {
+    const subtaskId = execution.subtaskId
+    const defer = (this.repository as typeof this.repository & {
+      deferExecutionMessage?: (
+        message: QueueMessage,
+        reason: string,
+        options: { delayMs: number; maxDefers: number },
+      ) => Promise<'deferred' | 'exhausted'>
+    }).deferExecutionMessage
+    if (!defer) {
+      // Repositório sem capacidade de adiamento: nunca perder silenciosamente
+      // (incidente 2026-11-18) — lança para o consumidor nackar e reentregar.
+      throw new Error(`Adiamento transitório indisponível: repositório sem deferExecutionMessage (subtarefa ${subtaskId})`)
+    }
+    const maxDefers = Math.max(1, Number(process.env.MOTOR_BASELINE_CREATE_TRANSIENT_MAX_DEFERS || 40))
+    const delayFor = (cycle: number): number => Math.min(30_000 * 2 ** (Math.max(1, cycle) - 1), 600_000)
+    const cycle = parseCreateTransientCycle(
+      typeof message.payload.deferReason === 'string' ? message.payload.deferReason : null,
+      BASELINE_SESSION_CREATE_TRANSIENT,
+    )
+    let activeCycle = Math.max(1, cycle)
+    let activeReason = activeCycle === 1
+      ? BASELINE_SESSION_CREATE_TRANSIENT
+      : `${BASELINE_SESSION_CREATE_TRANSIENT}#c${activeCycle}`
+    let activeDelay = delayFor(activeCycle)
+    let outcome = await defer.call(this.repository, message, activeReason, { delayMs: activeDelay, maxDefers })
+    if (outcome === 'exhausted') {
+      // Orçamento do ciclo esgotado: link console↔gateway com falha PERSISTENTE.
+      // Nunca queimar tentativa, nunca bloquear — alerta durável e novo ciclo.
+      await this.recordEvent(message.taskId, `${BASELINE_SESSION_CREATE_TRANSIENT}_alert`, {
+        subtaskId,
+        executionId: message.executionId,
+        error: info.error.slice(0, 500),
+        createAttempts: info.createAttempts ?? null,
+        cycle: activeCycle,
+        maxDefers,
+        note: 'adiamentos do ciclo esgotados no preflight; link console↔gateway com falha persistente — novo ciclo com backoff maior',
+      })
+      console.warn({
+        event: 'baseline_session_create_transient_persistent',
+        alert: true,
+        taskId: message.taskId,
+        subtaskId,
+        executionId: message.executionId,
+        cycle: activeCycle,
+        maxDefers,
+        error: info.error.slice(0, 300),
+      })
+      activeCycle = Math.max(2, activeCycle + 1)
+      activeReason = `${BASELINE_SESSION_CREATE_TRANSIENT}#c${activeCycle}`
+      activeDelay = delayFor(activeCycle)
+      outcome = await defer.call(this.repository, message, activeReason, { delayMs: activeDelay, maxDefers })
+    }
+    await this.recordEvent(message.taskId, BASELINE_SESSION_CREATE_TRANSIENT, {
+      subtaskId,
+      executionId: message.executionId,
+      error: info.error.slice(0, 500),
+      createAttempts: info.createAttempts ?? null,
+      cycle: activeCycle,
+      deferReason: activeReason,
+      outcome,
+    })
+    await this.log(operationId, sequence, message, {
+      phase: 'completed', outcome: 'executed', subtaskId,
+      reasonCode: BASELINE_SESSION_CREATE_TRANSIENT,
+      result: {
+        deferred: outcome === 'deferred',
+        queue: 'motor_outbox (cópia adiada)',
+        deferReason: activeReason,
+        delayMs: activeDelay,
+        maxDefers,
+        cycle: activeCycle,
+        createAttempts: info.createAttempts ?? null,
       },
     })
   }

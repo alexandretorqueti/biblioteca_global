@@ -17,6 +17,14 @@ export interface PreflightRecoveryResult {
   integrationCommit?: string
   error?: string
   sessionHandedOff?: boolean
+  /**
+   * Falha TRANSITÓRIA na criação da sessão do baseline_fix (503/502/504,
+   * "Gateway connection closed", ECONN*): link console↔gateway caindo, não
+   * baseline vermelho nem falha do modelo. Mesma classe da lane DEV
+   * (task-p2-1283): o consumidor ADIA a execução via outbox, sem bloquear e
+   * sem queimar tentativa (bloqueio 5370, 2026-12-24).
+   */
+  transientCreateFailure?: { error: string; createAttempts?: number }
 }
 
 export async function persistBaselineCorrection(
@@ -116,7 +124,13 @@ export class BaselinePreflightRecovery {
       },
     )
     if (result.sessionHandedOff) return { success: false, sessionHandedOff: true, error: result.error }
-    if (!result.success) return { success: false, error: result.error ?? 'Monitor não deixou o baseline verde' }
+    if (!result.success) {
+      return {
+        success: false,
+        error: result.error ?? 'Monitor não deixou o baseline verde',
+        ...(result.transientCreateFailure ? { transientCreateFailure: result.transientCreateFailure } : {}),
+      }
+    }
 
     const completed = await this.complete(execution, integration, source)
     await this.closeSession(context.sessionKey, completed.success)
