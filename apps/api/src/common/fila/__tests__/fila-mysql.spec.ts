@@ -115,7 +115,13 @@ describe("Fila — MySQL real (jobs do marketingglobal)", () => {
     poolA = mysql.createPool(base);
     poolB = mysql.createPool(base);
     await migrate(drizzle(poolA), { migrationsFolder: PASTA_MIGRATIONS });
-  }, 120_000);
+    // Sob carga do gate completo (múltiplos workers + MySQL compartilhado),
+    // CREATE DATABASE + migrate das migrations do marketingglobal pode
+    // ultrapassar 120s — teto explícito de 240s segue o padrão canônico das
+    // specs com banco efêmero (gestao-global-tasks.repository.mysql.spec.ts;
+    // mesmo ajuste aplicado a marketingglobal-escopo.spec.ts na tentativa
+    // anterior).
+  }, 240_000);
 
   afterAll(async () => {
     await poolA?.end().catch(() => undefined);
@@ -132,7 +138,9 @@ describe("Fila — MySQL real (jobs do marketingglobal)", () => {
       await servidor.query(`DROP DATABASE IF EXISTS \`${SCRATCH}\``).catch(() => undefined);
       await servidor.end().catch(() => undefined);
     }
-  }, 60_000);
+    // Mesmo motivo do beforeAll: DROP sob concorrência não pode depender do
+    // hookTimeout global de 60s.
+  }, 240_000);
 
   async function limpar() {
     await poolA!.query("DELETE FROM jobs");

@@ -179,9 +179,18 @@ describe.skipIf(!mysqlHost || !mysqlRootSenha)(
       );
     }
 
+    /**
+     * Plataforma-id sequencial (único por execução do arquivo). O sorteio
+     * anterior (`9100 + random(800)`) colidia entre os ~8 projetos da spec
+     * (~3,7% por execução); como `resolverProjetoCaptado` usa LIMIT 1 sem
+     * ORDER, a colisão fazia o resolver devolver o projeto irmão e a tarefa
+     * nova nascer sob outro `projeto_id` — flake "expected 1 to be 2".
+     */
+    let proximoPlataformaId = 9100;
+
     /** Projeto captado de teste — `plataforma_projeto_id` é a chave do resolver. */
     async function inserirProjeto(slug: string): Promise<{ id: number; plataformaId: number }> {
-      const plataformaId = 9100 + Math.floor(Math.random() * 800);
+      const plataformaId = proximoPlataformaId++;
       const [resultado] = await pool!.execute(
         "INSERT INTO projetos_captados (nome, slug, ativo, plataforma_projeto_id) VALUES (?, ?, TRUE, ?)",
         [`ZZ Dedupe ${slug}`, slug, plataformaId],
