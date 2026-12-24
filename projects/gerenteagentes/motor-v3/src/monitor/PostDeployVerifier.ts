@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
@@ -22,7 +22,7 @@ import { SELECT_CAMPOS_CADASTRO_DB, type RowBrutoCadastroDb } from '../deploy/Pr
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
-import { classifyFailureSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
+import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
 /**
@@ -52,6 +52,25 @@ export const POSTDEPLOY_LANE_RETRY_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_DELA
  * processo morre entre o claim e a criação da sessão, a lease vence em MINUTOS
  * e a retomada re-pendenciona/resgata sem esperar os ~20min da janela stale.
  */
+/** Override por env do prazo de frescor do heartbeat 'running' (subtarefa 3). */
+export const POSTDEPLOY_HEARTBEAT_STALE_SECONDS_ENV = 'MOTOR_POSTDEPLOY_HEARTBEAT_STALE_SECONDS'
+
+/**
+ * Prazo (segundos) além do qual uma verificação 'running' sem heartbeat é
+ * zumbi (subtarefa 3 — posdeploy-lane-full-backoff-1): default 2 × timeoutMs.
+ * O launcher encerra uma execução viva em 1 × timeout, então heartbeat vencido
+ * além de 2 × timeout só existe quando a evidência de vivacidade parou. Valor
+ * ausente/inválido ⇒ fallback retrocompatível.
+ */
+export function resolvePostDeployHeartbeatStaleSeconds(
+  timeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const base = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 900_000
+  const fallback = Math.max(60, Math.ceil((2 * base) / 1000))
+  return readPositiveEnvNumber(env[POSTDEPLOY_HEARTBEAT_STALE_SECONDS_ENV], fallback)
+}
+
 export const POSTDEPLOY_LEASE_TTL_SECONDS_ENV = 'MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS'
 
 function readPositiveEnvNumber(value: string | undefined, fallback: number): number {
@@ -103,12 +122,96 @@ export const MOTOR_OUTBOX_ID_MAX_BYTES = 200
 export const LANE_FULL_PREFIX = 'lane-full-'
 
 /**
+ * Estado visível do ciclo de reemissão lane-full (subtarefa 5 — tarefa
+ * posdeploy-lane-full-backoff-1): material da assinatura determinística `d<8>`
+ * embutida na CHAVE LÓGICA do adiamento (`lane-full-i<identidade>-d<estado>`).
+ * Quando o estado muda (motivo, corrida, transição stale/exaustão), a chave muda
+ * e uma NOVA linha é gravada; quando não muda, a MESMA linha é rearmada
+ * (ON DUPLICATE KEY) no motor_outbox em vez de acumular linhas redundantes.
+ *
+ * O contador de adiamentos NÃO entra na chave: vive em `motor_outbox.defer_count`
+ * (coluna da 0094, incrementada pelo rearm). O que muda a chave são apenas
+ * transições reais de conteúdo, passadas via extraTokens pelos chamadores
+ * (ex.: 'lane_stuck' na exaustão do backoff — subtarefa de adiamento com teto).
+ */
+export interface LaneFullDeferState {
+  /** Motivo pelo qual a reemissão está sendo feita ('postdeploy_lane_full' | 'postdeploy_lane_full_race'). */
+  reasonCode?: string | null
+  /** true quando a guarda foi acionada APÓS um claim bem-sucedido (corrida). */
+  race?: boolean
+  /** Tokens de transição do estado visível (ex.: 'lane_stuck'); forçam chave própria e registro imediato. */
+  extraTokens?: ReadonlyArray<string | null | undefined>
+}
+
+
+/**
+ * Chave de idempotência da reemissão adiada por lane cheia (subtarefa 5 —
+ * tarefa posdeploy-lane-full-backoff-1): assinatura determinística do estado
+ * visível embutida na cauda do id (`…-d<8 chars>-ts-random`). Conteúdo
+ * equivalente ⇒ mesma chave ⇒ a linha pendente existente no motor_outbox é
+ * reaproveitada (ON DUPLICATE KEY) em vez de acumular uma nova a cada ciclo;
+ * conteúdo diferente ⇒ cauda diferente ⇒ novas linhas preservadas.
+ */
+const LANE_FULL_DEFER_KEY_CHARS = 8
+
+/**
+ * Largura do token de IDENTIDADE do batch na chave lógica do adiamento
+ * (subtarefa 5): sha1(taskId|batchId) em hex — 12 chars dão colisão
+ * insignificante entre batches ativos e mantêm o id legível/dentro do teto.
+ */
+const LANE_FULL_ID_TOKEN_CHARS = 12
+
+/**
+ * Identidade canônica do batch para a chave de idempotência da reemissão adiada.
+ * Ancorada em `taskId|batchId` — estável por lote; não deriva da cadeia encadeada
+ * de execution_id (que fragmentaria as chaves entre ciclos equivalentes).
+ */
+export function laneFullBatchIdentity(input: {
+  taskId?: string | null
+  payload?: Record<string, unknown> | undefined
+}): string {
+  return computeLaneFullDeferBase({
+    taskId: input.taskId,
+    batchId: String((input.payload ?? {})?.batchId ?? ''),
+  })
+}
+
+/**
  * Remove UM prefixo 'lane-full-' do execution_id antes de compor um novo id de
  * reemissão: garante que retries consecutivos de lane cheia NÃO empilhem o
  * prefixo (causa raiz do estouro de varchar(200) em 2026-12-17).
  */
 export function stripLaneFullPrefix(executionId: string): string {
   return executionId.startsWith(LANE_FULL_PREFIX) ? executionId.slice(LANE_FULL_PREFIX.length) : executionId
+}
+
+/**
+ * Remove as caudas de adiamento (`-d<estado 8 hex>-n<índice>`) empilhadas no
+ * execution_id pelas próprias reemissões (subtarefa 5 — tarefa
+ * posdeploy-lane-full-backoff-1). Sem isto, a base encadeada de ciclo k+1
+ * carregaria o rastro do ciclo k e o id cresceria ~18 bytes por ciclo até o
+ * meio truncado divergir entre ciclos equivalentes. Combinada com
+ * `stripLaneFullPrefix`, a cadeia 'lane-full-' fica CONSOLIDADA: a base é
+ * sempre o execution_id original, e o que varia é apenas a cauda do passo.
+ */
+export function stripLaneFullTail(executionId: string): string {
+  return executionId.replace(/(-d[0-9a-f]{8}-n\d+)+$/, '')
+}
+
+/**
+ * Passo do contador de adiamentos que muda o ESTADO VISÍVEL da reemissão
+ * lane-full (subtarefa 5): o primeiro (1) e cada potência de 2 — os pontos em
+ * que o backoff exponencial (base·2^nível) troca de nível. Em N ciclos isto são
+ * no máximo ⌊log2 N⌋+1 linhas de auditoria, O(log N) (critério de aceite);
+ * readiamentos dentro do mesmo nível não registram nada.
+ */
+export function isLaneFullVisibleStep(step: number): boolean {
+  return Number.isInteger(step) && step > 0 && (step & (step - 1)) === 0
+}
+
+/** Nível de backoff do contador de adiamentos: floor(log2(step)); 0 no primeiro. */
+export function laneFullBackoffLevel(step: number): number {
+  return step >= 1 ? 31 - Math.clz32(step) : 0
 }
 
 /**
@@ -218,6 +321,27 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     .map(s => stripSqlComments(s))
     .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
     .join(';\n'),
+  // Migration 0143 (subtarefa 2346 — posdeploy-lane-full-backoff-1; era numerada
+  // 0142 na branch da tarefa, renumerada no merge porque a base já promovera outra
+  // 0142): 'stale'
+  // no ENUM do status. Carregada do MESMO arquivo; chunks de PROCEDURE são
+  // excluídos (o split(';') ingênuo dos testes quebraria o corpo BEGIN/END com
+  // ponto-e-vírgula interno — o ALTER abaixo é o equivalente estrutural direto,
+  // mesmo padrão do postdeploy_timeout_ms da 0139).
+  readFileSync(fileURLToPath(new URL('../../../migrations/0143_postdeploy_lane_defer_state.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => {
+      const upper = s.toUpperCase()
+      return s.length > 0 && upper.includes('ALTER TABLE') && !upper.includes('PROCEDURE')
+    })
+    .join(';\n'),
+  // 0143 (b): colunas de frescor/adiamento — scratch parte de tabela vazia,
+  // então o ADD COLUMN direto é equivalente ao guard __bg_ensure_column da
+  // migration (heartbeat é a coluna lida pelo resgate stale da subtarefa 3).
+  `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`heartbeat_at\` datetime NULL`,
+  `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`lane_defer_count\` int unsigned NOT NULL DEFAULT 0`,
+  `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`lane_last_defer_at\` datetime NULL`,
   `CREATE TABLE \`agentes\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`nome\` varchar(150) NOT NULL,
@@ -606,11 +730,22 @@ export class PostDeployVerifier {
      * sessionId) — este é injetado pelo start.ts com o mesmo consoleApi.
      */
     rescueConsoleApi?: AnalystConsole,
+    /**
+     * Prazo (segundos) de frescor do heartbeat de uma execução 'running'
+     * (tarefa posdeploy-lane-full-backoff-1, subtarefa 3). Opcional: default
+     * resolvePostDeployHeartbeatStaleSeconds(timeoutMs) — env
+     * MOTOR_POSTDEPLOY_HEARTBEAT_STALE_SECONDS → 2 × timeoutMs. Posicionado no
+     * FIM da assinatura para não deslocar os slots posicionais existentes.
+     */
+    heartbeatStaleSeconds?: number,
   ) {
     this.rescueConsoleApi = rescueConsoleApi ?? null
     this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
     this.maxConcurrent = maxConcurrent && maxConcurrent > 0 ? maxConcurrent : resolvePostDeployMaxConcurrent()
     this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
+    this.heartbeatStaleSeconds = heartbeatStaleSeconds && heartbeatStaleSeconds > 0
+      ? Math.ceil(heartbeatStaleSeconds)
+      : resolvePostDeployHeartbeatStaleSeconds(this.timeoutMs)
     this.postDeployTransport = postDeployTransport ?? null
     this.timeoutCeilingMs = timeoutCeilingMs && timeoutCeilingMs > 0
       ? timeoutCeilingMs
@@ -619,6 +754,8 @@ export class PostDeployVerifier {
 
   readonly maxConcurrent: number
   readonly laneRetryDelayMs: number
+  /** Prazo de frescor do heartbeat 'running' (subtarefa 3 — resgate de zumbi). */
+  readonly heartbeatStaleSeconds: number
   readonly timeoutCeilingMs: number
   private readonly postDeployTransport: QueueTransport | null
   /** Console canônico p/ resgate de veredito órfão (subtarefa 2277). Null = sem resgate. */
@@ -681,49 +818,129 @@ export class PostDeployVerifier {
    * OutboxPublisher só publica linhas com `timestamp <= NOW()` — a mensagem
    * fica visível na hora certa sem polling extra. Fallback: transporte
    * direto, agendando o publish com setTimeout (adaptadores sem outbox).
+   *
+   * Subtarefa 5 (tarefa posdeploy-lane-full-backoff-1) — ANTI-SPAM:
+   * a cauda histórica `Date.now()+random` tornava cada ciclo do loop lane-cheia
+   * (~5s em produção no incidente c913c9b8, 23/12) uma linha NOVA em
+   * motor_outbox e uma linha NOVA em motor_operation_log sem informação nova.
+   * Agora:
+   *   • motor_outbox — UMA linha por batch+fase, REARMADA via ON DUPLICATE KEY
+   *     sobre a chave lógica type+task_id+correlation_id (migration 0094), no
+   *     padrão canônico de `DeployRepository.requeueForDeployRetry`: status
+   *     volta a 'pending', timestamp = agora+delay, defer_count += 1. A
+   *     identidade do ciclo (message_id/execution_id) carrega a cauda
+   *     `-d<estado>-n<índice>`: FRESCA a cada ciclo (o dedupe de message_id do
+   *     consumidor exige id novo em cada entrega legítima — por isso a chave
+   *     lógica é estável no correlation_id, não no id da mensagem), mas
+   *     determinística (sem random/reloginho) e de forma estável.
+   *   • motor_operation_log / tarefa_eventos — o adiamento é registrado apenas
+   *     quando o ESTADO VISÍVEL muda: primeiro adiamento e cada mudança de
+   *     nível de backoff (potências de 2 do contador ⇒ O(log N) linhas em N
+   *     ciclos, um por nível), mais transições forçadas via `state.extraTokens`
+   *     (exaustão 'lane_stuck', stale/órfã). Readiamentos do mesmo nível não
+   *     gravam nada.
+   * Proteção do incidente 17/12 preservada: `stripLaneFullPrefix` +
+   * `stripLaneFullTail` consolidam a cadeia (nenhum empilhamento de prefixo ou
+   * de cauda) e todo id passa por `truncateIdUtf8` (≤ 200 bytes, início e
+   * cauda preservados, meio cortado).
    */
-  private async reemitLaneFull(message: QueueMessage): Promise<void> {
-    // A reemissão é IDENTIFICÁVEL na fila dedicada: o novo execution_id carrega
-    // o prefixo 'lane-full-' + o execution_id original (evidência para teste/
-    // auditoria). correlation_id MUDA junto (chave única type+task_id+
-    // correlation_id da migration 0094): reusar o original faria a reemissão
-    // colidir com a linha já publicada e ser descartada pelo ON DUPLICATE KEY.
-    //
-    // REGRA anti-estouro (incidente 2026-12-17, biblioteca-green-api-1): a
-    // reemissão de lane-cheia pode acontecer sobre uma mensagem JÁ adiada
-    // (executionId começando com 'lane-full-'). Se o prefixo fosse empilhado
-    // a cada retry, o id acumularia 'lane-full-lane-full-...' até estourar
-    // motor_outbox.message_id varchar(200) ('Data too long for column
-    // message_id') — a retomada adiada se perdia e o batch virava zumbi na
-    // tela 'Verificações pós deploy'. Correção: o prefixo é REMOVIDO antes
-    // de compor o novo id (consolidação idempotente — sem acúmulo entre
-    // retries) e o id resultante passa pelo truncate por bytes
-    // (`truncateIdUtf8`, mesmo padrão do truncateResultadoUtf8), preservando
-    // o prefixo 'lane-full-' e a cauda única (Date.now + random) que garante
-    // unicidade para as chaves motor_outbox_message_id_unique e
-    // motor_outbox_logical_key_unique.
-    const baseExecutionId = stripLaneFullPrefix(message.executionId)
+  private async reemitLaneFull(
+    message: QueueMessage,
+    /** Estado visível do ciclo de adiamento (subtarefa 5); default mantém o comportamento histórico. */
+    state: LaneFullDeferState = {},
+  ): Promise<void> {
+    const batchId = String(message.payload?.batchId ?? '')
+    const reasonCode = state.reasonCode ?? (state.race ? 'postdeploy_lane_full_race' : 'postdeploy_lane_full')
+    // Âncoras da chave lógica (subtarefa 5): `i<identidade>` é estável por
+    // batch (taskId|batchId canônico; fallback: execution_id original) e
+    // `d<estado>` muda apenas quando o conteúdo do adiamento muda (motivo,
+    // corrida, tokens de transição). Ciclos equivalentes colidem na MESMA
+    // linha do outbox (rearm); transições reais ganham linha própria —
+    // unicidade exatamente quando o conteúdo difere.
+    const baseExecutionId = stripLaneFullTail(stripLaneFullPrefix(message.executionId))
+    const identity = laneFullBatchIdentity({ taskId: message.taskId, payload: message.payload })
+    const identitySource = identity === '' || identity === '|' ? `exec:${baseExecutionId}` : identity
+    const idToken = createHash('sha1').update(identitySource).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)
+    const stateToken = computeLaneFullDeferSignature({
+      category: 'postdeploy_lane_full',
+      blockReason: reasonCode,
+      extraTokens: state.extraTokens ?? [],
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)
+    const correlationId = `${LANE_FULL_PREFIX}i${idToken}-d${stateToken}`
+    const transition = (state.extraTokens ?? []).filter(Boolean).join('+')
+
+    // Índice do adiamento (1-based) lido da linha lógica ANTES do rearm:
+    // após o ciclo k-1 a linha está com defer_count = k-2 (incrementado uma
+    // vez por reemissão redundante), então o ciclo atual é defer_count + 2.
+    // Sem ciclo anterior (primeiro adiamento) ou sem outbox, o contador vem
+    // da própria cauda `-n<índice>` do execution_id recebido (fallback de
+    // transporte) — determinístico nos dois caminhos, sem reloginho/random.
+    let step = 1
+    const useOutbox = this.hasOutboxPath()
+    if (useOutbox) {
+      try {
+        const [rows] = await (this.pool as Pool).query<Array<RowDataPacket & { defer_count: number }>>(
+          `SELECT defer_count FROM motor_outbox
+            WHERE type = ? AND task_id = ? AND correlation_id = ? LIMIT 1`,
+          [message.type, message.taskId, correlationId],
+        )
+        if (rows.length > 0) step = Number(rows[0]?.defer_count ?? 0) + 2
+      } catch (error) {
+        // Contagem indisponível: trata como primeiro adiamento (visível — o
+        // registro conservador nunca perde a transição, só pode repeti-la).
+        console.error('[PostDeployVerifier] Falha ao ler contador de adiamentos (assumindo passo 1):', error instanceof Error ? error.message : String(error))
+      }
+    } else {
+      const inherited = /-n(\d+)$/.exec(message.executionId)
+      if (inherited) step = Number(inherited[1]) + 2
+    }
+
     const deferredId = truncateIdUtf8(
-      `${LANE_FULL_PREFIX}${baseExecutionId}-${Date.now()}-${randomBytes(4).toString('hex')}`,
+      `${LANE_FULL_PREFIX}${baseExecutionId}-d${stateToken}-n${step - 1}`,
       MOTOR_OUTBOX_ID_MAX_BYTES,
     )!
     const deferred: QueueMessage = {
       ...message,
       messageId: deferredId,
       executionId: deferredId,
-      correlationId: deferredId,
+      correlationId,
       // causation_id é coluna varchar(200): o id original também passa pelo
       // mesmo teto (em reemissões já adiadas o messageId tem 200 bytes — sem
       // truncate esta coluna estourava junto, classe do mesmo incidente).
       causationId: truncateIdUtf8(message.messageId, MOTOR_OUTBOX_ID_MAX_BYTES) ?? undefined,
       timestamp: new Date(Date.now() + this.laneRetryDelayMs).toISOString(),
     }
-    if (this.hasOutboxPath()) {
+
+    // ── Auditoria somente por mudança de estado visível (subtarefa 5) ──
+    // Potências de 2 do contador = mudanças de nível do backoff exponencial
+    // (base·2^nível): primeiro adiamento (1), depois 2, 4, 8, … Em N ciclos
+    // isto são O(log N) linhas — o loop de ~5s do incidente c913c9b8 gerava
+    // uma por ciclo sem informação nova. Transições semânticas (exaustão/
+    // stale) chegam forçadas via extraTokens pelos chamadores.
+    if (isLaneFullVisibleStep(step) || transition.length > 0) {
+      await this.logOperation(batchId, 'decision', 'skipped', message, {
+        reasonCode,
+        result: {
+          deferCount: step,
+          backoffLevel: laneFullBackoffLevel(step),
+          ...(step === 1 ? { firstDefer: true } : {}),
+          ...(transition ? { transition } : {}),
+        },
+      })
+      await this.safeRecord(batchId, 'postdeploy_lane_full', {
+        delayMs: this.laneRetryDelayMs,
+        ...(state.race ? { race: true } : {}),
+        deferCount: step,
+        backoffLevel: laneFullBackoffLevel(step),
+      })
+    }
+
+    if (useOutbox) {
       try {
         // Await obrigatório: o contrato da lane é "reemissão gravada antes do
         // handle retornar" (fire-and-forget corria com a leitura do outbox em
         // teste e com o crash do processo em produção).
-        await this.insertRetryOutbox(this.pool as Pool, deferred, { respectMessageTimestamp: true })
+        await this.upsertLaneFullDeferral(deferred, idToken, Math.max(1, Math.round(this.laneRetryDelayMs / 1000)), step - 1)
       } catch (error) {
         console.error('[PostDeployVerifier] Falha ao reemitir mensagem da lane cheia:', error)
       }
@@ -739,6 +956,59 @@ export class PostDeployVerifier {
         .catch(error => console.error('[PostDeployVerifier] Falha ao publicar mensagem adiada da lane cheia:', error))
     }, this.laneRetryDelayMs)
     timer.unref?.()
+  }
+
+  /**
+   * Grava ou REARMA a linha única de adiamento lane-full no motor_outbox
+   * (subtarefa 5 — tarefa posdeploy-lane-full-backoff-1). Aproveita a chave
+   * única `motor_outbox_logical_key_unique` (type, task_id, correlation_id)
+   * da migration 0094: no conflito, a linha existente volta a 'pending' com
+   * timestamp futuro, attempt zerado e `defer_count + 1` — sem acumular uma
+   * linha nova por ciclo de lane cheia. Padrão canônico espelhado de
+   * `DeployRepository.requeueForDeployRetry` (gate de capacidade), inclusive
+   * a identidade fresca por ciclo (message_id/execution_id novos evitam o
+   * dedupe de message_id do consumidor) e o dedupe das demais linhas
+   * 'pending' da MESMA âncora de batch (outros tokens de estado, ex.:
+   * corrida → não-corrida): são relíquias que nunca seriam entregues como
+   * informação nova; a cadeia viva passa a ser a linha recém-rearmada.
+   */
+  private async upsertLaneFullDeferral(
+    deferred: QueueMessage,
+    idToken: string,
+    delaySec: number,
+    deferCountInsert: number,
+  ): Promise<void> {
+    await (this.pool as Pool).query(
+      `INSERT INTO motor_outbox
+         (message_id, type, destination_queue, task_id, execution_id, payload_json, timestamp,
+          correlation_id, causation_id, status, attempt, defer_count)
+       VALUES (?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), ?, ?, 'pending', 0, ?) AS lane_row
+       ON DUPLICATE KEY UPDATE
+         message_id = lane_row.message_id,
+         execution_id = lane_row.execution_id,
+         payload_json = lane_row.payload_json,
+         timestamp = DATE_ADD(NOW(), INTERVAL ? SECOND),
+         causation_id = lane_row.causation_id,
+         status = 'pending',
+         attempt = 0,
+         published_at = NULL,
+         defer_count = motor_outbox.defer_count + 1,
+         updated_at = NOW()`,
+      [deferred.messageId, deferred.type, this.queueName, deferred.taskId, deferred.executionId,
+        JSON.stringify(deferred.payload), delaySec, deferred.correlationId ?? null, deferred.causationId ?? null,
+        deferCountInsert, delaySec],
+    )
+    // Dedupe restrito à âncora 'lane-full-i<token>-' deste batch: nunca toca
+    // em reemissões de outros batches, da fila principal ou de outros
+    // emissores (retornos INCONCLUSIVO via insertRetryOutbox não carregam a
+    // âncora lane-full).
+    await (this.pool as Pool).query(
+      `DELETE FROM motor_outbox
+        WHERE type = ? AND task_id = ? AND destination_queue = ?
+          AND status = 'pending'
+          AND correlation_id LIKE ? AND correlation_id <> ?`,
+      [deferred.type, deferred.taskId, this.queueName, `${LANE_FULL_PREFIX}i${idToken}-%`, deferred.correlationId ?? ''],
+    )
   }
 
   async handle(message: QueueMessage): Promise<void> {
@@ -790,9 +1060,10 @@ export class PostDeployVerifier {
       preLogStage = 'lane_capacity'
       if (!await this.postDeployLaneHasCapacity()) {
         preLogStage = 'lane_capacity_log'
-        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full' })
-        await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs })
-        await this.reemitLaneFull(message)
+        // Subtarefa 5: log/evento de adiamento saem DENTRO de reemitLaneFull,
+        // apenas em mudança de estado visível (primeiro adiamento, mudança de
+        // nível de backoff, transição forçada) — não a cada ciclo ~5s.
+        await this.reemitLaneFull(message, { reasonCode: 'postdeploy_lane_full' })
         return
       }
 
@@ -835,9 +1106,7 @@ export class PostDeployVerifier {
       if (!await this.postDeployLaneHasCapacity()) {
         preLogStage = 'lane_capacity_race_log'
         await this.undoPendingClaim(batchId)
-        await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
-        await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
-        await this.reemitLaneFull(message)
+        await this.reemitLaneFull(message, { reasonCode: 'postdeploy_lane_full_race', race: true })
         return
       }
     } catch (error) {
@@ -1044,9 +1313,7 @@ export class PostDeployVerifier {
     // pending permanente (bootScan cobre crash entre o DELETE e a reemissão).
     if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null, timeoutEfetivoMs)) {
       await this.undoPendingClaim(batchId)
-      await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_lane_full_race' })
-      await this.safeRecord(batchId, 'postdeploy_lane_full', { delayMs: this.laneRetryDelayMs, race: true })
-      await this.reemitLaneFull(message)
+      await this.reemitLaneFull(message, { reasonCode: 'postdeploy_lane_full_race', race: true })
       return
     }
 
@@ -1112,6 +1379,15 @@ export class PostDeployVerifier {
       const modelHeartbeat = setInterval(() => {
         void this.updateMonitorExecutionModel(monitorExecutionId, (execution as { model?: string }).model ?? models[0] ?? null, timeoutEfetivoMs).catch(error => {
           console.warn('[PostDeployVerifier] falha ao atualizar modelo da execução:', error instanceof Error ? error.message : String(error))
+        })
+        // Frescor da linha de verificação (subtarefa 3 — classe 567): renova
+        // heartbeat_at SOMENTE enquanto a lease desta execução está dentro do
+        // orçamento legítimo (idade < heartbeatStaleSeconds). Executor vivo mas
+        // pendurado numa sessão de monitor morta para de renovar após o prazo —
+        // a varredura e a guarda da lane passam a tratar a linha como zumbi.
+        // Fire-and-forget: falha de heartbeat nunca derruba a missão.
+        void this.touchVerificationHeartbeat(batchId, monitorExecutionId).catch(error => {
+          console.warn('[PostDeployVerifier] falha ao renovar heartbeat da verificação:', error instanceof Error ? error.message : String(error))
         })
       }, 30_000)
       modelHeartbeat.unref?.()
@@ -1679,8 +1955,8 @@ export class PostDeployVerifier {
     try {
       ;[result] = await this.pool.query<ResultSetHeader>(
         `INSERT IGNORE INTO motor_postdeploy_verifications
-           (batch_id, status, created_at, updated_at)
-         VALUES (?, 'pending', NOW(), NOW())`,
+           (batch_id, status, created_at, updated_at, heartbeat_at)
+         VALUES (?, 'pending', NOW(), NOW(), NOW())`,
         [batchId],
       )
     } catch (error) {
@@ -1712,6 +1988,13 @@ export class PostDeployVerifier {
    * ('consistent'/'failed'/...) nunca casam aqui porque só scan de
    * pending/running as alcança.
    *
+   * heartbeat_at = NOW() (subtarefa 3 — posdeploy-lane-full-backoff-1): toda
+   * claim que INICIA execução grava o marcador de frescor na própria linha
+   * (migration 0143). É a âncora do resgate de 'running' órfã: sem heartbeat
+   * renovado pelo dono vivo dentro do prazo (heartbeatStaleSeconds), a linha é
+   * tratada como zumbi pela varredura e pela guarda da lane — nunca por claim
+   * manual.
+   *
    * O terminal é escrito por persistVerification(); INCONCLUSIVO regrava
    * 'pending' com retry_count+1 (applyVerdict), liberando a claim para o
    * próximo retry. Órfã 'running' (processo morto no meio) é re-pendenciada
@@ -1738,7 +2021,7 @@ export class PostDeployVerifier {
     try {
       ;[result] = await this.pool.query<ResultSetHeader>(
         `UPDATE motor_postdeploy_verifications
-            SET status = 'running', updated_at = NOW()${intentColumns}
+            SET status = 'running', heartbeat_at = NOW(), updated_at = NOW()${intentColumns}
           WHERE batch_id = ?
             AND status = 'pending'`,
         executionId !== undefined && executionId.length > 0 ? [boundedPostdeployId(executionId, 200), batchId] : [batchId],
@@ -1763,24 +2046,23 @@ export class PostDeployVerifier {
 
   /**
    * Re-pendencia uma linha 'running' ÓRFÃ (morto com o processo) — UPDATE
-   * condicional atômico. Duas formas de órfã casam (subtarefa 2, task
-   * posdeploy-claim-lease-resiliencia-1):
+   * condicional atômico. Três formas de órfã casam:
    *  1. janela clássica: status='running' AND updated_at vencido além de
-   *     staleRunningMinutes (~20min) — comportamento histórico, linhas
-   *     pré-migration 0142 (lease NULL) ficam somente nela;
+   *     staleRunningMinutes (~20min) — comportamento histórico;
    *  2. lease de INTENÇÃO expirada (migration 0142): processo morto entre o
    *     claim e a criação da sessão deixa `intent_lease_expires_at` vencer em
    *     MINUTOS (TTL MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS, default 120s) com
-   *     `updated_at` novo — alcançada SEM esperar a janela longa, desde que
-   *     não exista lease viva do dono em motor_active_executions (phase
-   *     'postdeploy_monitor', mesmo padrão de prefixo do ORPHAN_FIRST_RUN_SQL).
-   * A guarda mora neste UPDATE (e não só em quem SELECTa) porque a varredura
-   * pode enxergar uma linha cujo dono seguiu vivo entre o SELECT e o reset;
-   * execução viva nunca casa — a claim não é quebrada. Duas instâncias na
-   * varredura: o vencedor do UPDATE segue para claimRetryVerification(); a
-   * perdedora vê affectedRows=0 e desiste. retry_count>0 deixou de ser filtro
-   * (subtarefa 2277): o restart também mata execuções da PRIMEIRA rodada
-   * (retry_count=0, exatamente o órfão do batch deploy-0dd90fc7).
+   *     `updated_at` novo — alcançada SEM esperar a janela longa; a guarda de
+   *     dono vivo mora nos scans que resgatam (NOT EXISTS lease viva), aqui a
+   *     CAS só exige a expiração da própria intenção;
+   *  3. heartbeat vencido (subtarefa 3 — posdeploy-lane-full-backoff-1): linha
+   *     com heartbeat_at gravado pelo mecanismo e vencido além de
+   *     heartbeatStaleSeconds é zumbi MESMO com updated_at/lease vivos — classe
+   *     567. Linhas pré-mecanismo (heartbeat NULL) mantêm as janelas anteriores.
+   * Duas instâncias na varredura: o vencedor do UPDATE segue para
+   * claimRetryVerification(); a perdedora vê affectedRows=0 e desiste. Execução
+   * viva nunca casa — a claim não é quebrada. retry_count>0 deixou de ser filtro
+   * (subtarefa 2277). Nunca claim manual.
    */
   private async resetStaleRunningVerification(batchId: string): Promise<boolean> {
     try {
@@ -1791,18 +2073,10 @@ export class PostDeployVerifier {
             AND pv.status = 'running'
             AND (
               pv.updated_at < DATE_SUB(NOW(), INTERVAL ? MINUTE)
-              OR (
-                pv.intent_lease_expires_at IS NOT NULL
-                AND pv.intent_lease_expires_at < NOW()
-                AND NOT EXISTS (
-                  SELECT 1 FROM motor_active_executions mae
-                   WHERE mae.phase = 'postdeploy_monitor'
-                     AND mae.expires_at > NOW()
-                     AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
-                )
-              )
+              OR (pv.intent_lease_expires_at IS NOT NULL AND pv.intent_lease_expires_at < NOW())
+              OR ${PostDeployVerifier.STALE_RUNNING_HEARTBEAT_SQL}
             )`,
-        [batchId, this.staleRunningMinutes],
+        [batchId, this.staleRunningMinutes, this.heartbeatStaleSeconds],
       )
       return result.affectedRows > 0
     } catch (error) {
@@ -2033,6 +2307,162 @@ export class PostDeployVerifier {
   }
 
   /**
+   * Predicate SQL — verificação 'running' ÓRFÃ pelo frescor do heartbeat
+   * (subtarefa 3 — resgate da classe 567). Diferente das varreduras
+   * existentes, NÃO exige lease morta: é justamente o caso do executor vivo
+   * promesa-presa que renova a lease às cegas enquanto a sessão de monitor
+   * morreu. A segurança vem de três camadas:
+   *  1. `heartbeat_at IS NOT NULL` — só linhas do mecanismo novo; linhas
+   *     pré-migração continuam governadas pelas janelas clássicas (com a
+   *     proteção de lease viva que os testes dessas janelas dependem);
+   *  2. heartbeat vencido além de heartbeatStaleSeconds (default 2 ×
+   *     timeoutMs) — execução legítima renova o frescor na criação da sessão
+   *     e pelo loop de heartbeat limitado à idade da lease (touchVerificationHeartbeat),
+   *     então só para de renovar quando já extrapolou o orçamento legítimo;
+   *  3. a transição é CAS (resetStaleRunningVerification/markStaleTerminal
+   *     refazem a mesma condição no WHERE) — duas varreduras/instâncias não
+   *     resgatam duas vezes, e o resgatado perdedor desiste.
+   * O resgate rependencia + purga as leases órfãs do batch
+   * (purgeStaleMonitorLeases) e reemite via outbox — caminho do INCONCLUSIVO;
+   * exaustão de retries vira terminal 'stale' com alerta nomeado
+   * (markStaleTerminal). Nunca claim manual.
+   */
+  private static readonly STALE_RUNNING_HEARTBEAT_SQL = `(
+    pv.status = 'running'
+    AND pv.heartbeat_at IS NOT NULL
+    AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)
+  )`
+
+  /**
+   * Renova o frescor da linha DURANTE a execução, mas somente enquanto há
+   * evidência de vivacidade própria: a lease desta execução (mesmo
+   * execution_id, fase postdeploy_monitor) nasceu há menos do prazo de
+   * frescor. Um executor pendurado além de heartbeatStaleSeconds para de
+   * renovar — é isso que troca o heartbeat artificial da classe 567 por
+   * expiração determinística. Fire-and-forget: falha nunca derruba a missão
+   * do monitor (a janela clássica de updated_at continua cobrindo).
+   */
+  private async touchVerificationHeartbeat(batchId: string, monitorExecutionId: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE motor_postdeploy_verifications
+          SET heartbeat_at = NOW()
+        WHERE batch_id = ?
+          AND status = 'running'
+          AND heartbeat_at IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM motor_active_executions mae
+             WHERE mae.execution_id = ?
+               AND mae.phase = 'postdeploy_monitor'
+               AND mae.started_at > DATE_SUB(NOW(), INTERVAL ? SECOND)
+          )`,
+      [batchId, monitorExecutionId, this.heartbeatStaleSeconds],
+    )
+  }
+
+  /**
+   * Remove as leases postdeploy_monitor ÓRFÃS de um batch cujo resgate
+   * stale venceu o CAS (subtarefa 3). O dono antigo (promesa presa num
+   * Console morto) ainda tem setInterval de renovação, mas todo UPDATE/DELETE
+   * dele casa por execution_id — com a linha removida, as renovações viram
+   * no-op e a lane volta a ter capacidade real no ciclo seguinte. Sem isto,
+   * o retry recém-publicado seria adiando para sempre pela lease-zumbi
+   * (lane_full infinito — a outra metade do incidente 23/12). Operação de
+   * mecanismo, auditada pelo evento/log da transição que a chamou — nunca
+   * UPDATE/claim manual. Match de prefixo EXATO (LEFT + CHAR_LENGTH, padrão
+   * ORPHAN_FIRST_RUN_SQL): batch_ids com `_` não viram curinga.
+   */
+  private async purgeStaleMonitorLeases(batchId: string): Promise<void> {
+    try {
+      await this.pool.query(
+        `DELETE mae FROM motor_active_executions mae
+          WHERE mae.phase = 'postdeploy_monitor'
+            AND LEFT(mae.execution_id, CHAR_LENGTH(?) + 12) = CONCAT('postdeploy-', ?, '-')`,
+        [batchId, batchId],
+      )
+    } catch (error) {
+      console.error(`[PostDeployVerifier] Falha ao purgar leases órfãs do batch ${batchId}:`, error)
+    }
+  }
+
+  /**
+   * Encerra uma verificação 'running' zumbi cuja cota de retries já se
+   * esgotou (subtarefa 3) — CAS na MESMA condição do predicate: só vence o
+   * resgate quem ainda encontra a linha stale; a perdedora desiste. O
+   * verdict_json é PRESERVADO (evidência da última execução), retry_count
+   * intocado. Após a vitória: purga as leases órfãs, alerta nomeado
+   * 'postdeploy_verification_stale' e UMA linha no motor_operation_log.
+   */
+  private async markStaleTerminal(batchId: string): Promise<boolean> {
+    try {
+      const [result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications
+            SET status = 'stale', updated_at = NOW()
+          WHERE batch_id = ?
+            AND status = 'running'
+            AND heartbeat_at IS NOT NULL
+            AND heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`,
+        [batchId, this.heartbeatStaleSeconds],
+      )
+      return result.affectedRows > 0
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha ao terminalizar running stale:', error)
+      return false
+    }
+  }
+
+  /**
+   * Notificação nomeada + auditoria do encerramento 'stale' (subtarefa 3).
+   * A linha em motor_operation_log é gravada UMA única vez por transição — a
+   * chamada acontece somente após markStaleTerminal() vencer o CAS. Falha do
+   * alerta é fail-open (nunca derruba a varredura que já consolidou o estado).
+   */
+  private async alertStaleTerminal(batchId: string, taskId: string, retryCount: number): Promise<void> {
+    const terminalMessage = createQueueMessage({
+      type: 'DEPLOY_BATCH_SUCCEEDED',
+      taskId,
+      executionId: boundedPostdeployId(`postdeploy-stale-terminal-${batchId}`),
+      correlationId: undefined,
+      causationId: undefined,
+      payload: { batchId, stale: true },
+    })
+    await this.logOperation(batchId, 'decision', 'executed', terminalMessage, {
+      reasonCode: 'postdeploy_running_stale_terminal',
+      result: { batchId, via: 'heartbeat_stale', retryCount, maxRetries: this.maxRetries, heartbeatStaleSeconds: this.heartbeatStaleSeconds },
+    })
+    await this.safeRecord(batchId, 'postdeploy_running_stale_terminal', {
+      retryCount,
+      maxRetries: this.maxRetries,
+      heartbeatStaleSeconds: this.heartbeatStaleSeconds,
+    })
+    try {
+      await this.notifier.notify({
+        taskId,
+        blockReason: 'postdeploy_verification_stale',
+        summary: `Verificação pós-deploy do batch ${batchId} encerrada como 'stale': execução 'running' sem heartbeat há mais de ${this.heartbeatStaleSeconds}s e retries esgotados (retry_count=${retryCount}, maxRetries=${this.maxRetries}). Nenhuma reemissão adicional — inspeção humana.`,
+      })
+    } catch (error) {
+      console.warn('[PostDeployVerifier] falha ao alertar stale terminal (fail-open):', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /**
+   * Auditoria da transição stale→retry (subtarefa 3): UMA linha em
+   * motor_operation_log por CAS vencedor + um evento estruturado. Chamada só
+   * depois de resetStaleRunningVerification() devolver true (vencedor único),
+   * então não há duplicidade por ciclos sobrepostos de varredura.
+   */
+  private async logStaleRescue(batchId: string, message: QueueMessage, retryCount: number): Promise<void> {
+    await this.logOperation(batchId, 'decision', 'executed', message, {
+      reasonCode: 'postdeploy_running_stale_rescued',
+      result: { batchId, via: 'heartbeat_stale', retryCount, heartbeatStaleSeconds: this.heartbeatStaleSeconds },
+    })
+    await this.safeRecord(batchId, 'postdeploy_running_stale_rescued', {
+      retryCount,
+      heartbeatStaleSeconds: this.heartbeatStaleSeconds,
+    })
+  }
+
+  /**
    * Persiste a sessionKey criada pela primitiva `session_create` na linha de
    * verificação (coluna monitor_session_key, migration 0141 — subtarefa 2277).
    * `updated_at = updated_at` é intencional: o UPDATE é neutro no relógio de
@@ -2043,9 +2473,17 @@ export class PostDeployVerifier {
    */
   private async persistMonitorSessionKey(batchId: string, sessionKey: string): Promise<void> {
     try {
+      // heartbeat_at = NOW() (subtarefa 3): a CRIAÇÃO da sessão é evidência
+      // real de vivacidade — renova o frescor da linha. Não há renovação
+      // cega por timer: executor pendurado numa sessão morta manteria o
+      // heartbeat artificialmente vivo e a classe 567 nunca expiraria.
+      // `updated_at = updated_at` segue intencional: o UPDATE é neutro no
+      // relógio de stale clássico — capturar a key no meio de uma execução
+      // viva não pode atrasar a detecção de órfão (e a coluna é escrita uma
+      // única vez por claim).
       await this.pool.query(
         `UPDATE motor_postdeploy_verifications
-            SET monitor_session_key = ?, updated_at = updated_at
+            SET monitor_session_key = ?, heartbeat_at = NOW(), updated_at = updated_at
           WHERE batch_id = ?`,
         [boundedPostdeployId(sessionKey, 255), batchId],
       )
@@ -2053,6 +2491,7 @@ export class PostDeployVerifier {
       console.error('[PostDeployVerifier] Falha ao persistir monitor_session_key:', error)
     }
   }
+
 
   /**
    * Intenção do claim pós-deploy (tarefa posdeploy-claim-lease-resiliencia-1,
@@ -2350,9 +2789,10 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; heartbeat_stale: number; primary_task_id: string | null }>>(
         `SELECT pv.batch_id, pv.retry_count, pv.status,
                 (pv.verdict_json IS NULL) AS verdict_null,
+                (pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)) AS heartbeat_stale,
                 ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
@@ -2374,8 +2814,15 @@ export class PostDeployVerifier {
                   AND pv.intent_lease_expires_at < NOW())
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
+              OR ${PostDeployVerifier.STALE_RUNNING_HEARTBEAT_SQL}
             )`,
-        [this.staleRunningMinutes, this.staleRunningMinutes, this.staleRunningMinutes],
+        [
+          this.heartbeatStaleSeconds,
+          this.staleRunningMinutes,
+          this.staleRunningMinutes,
+          this.staleRunningMinutes,
+          this.heartbeatStaleSeconds,
+        ],
       )
       if (rows.length === 0) return
 
@@ -2383,6 +2830,17 @@ export class PostDeployVerifier {
 
       for (const row of rows) {
         const batchId = String(row.batch_id)
+        const heartbeatStale = Number(row.heartbeat_stale ?? 0) === 1
+        const retryCount = Number(row.retry_count ?? 0)
+        // Resgate pela janela de frescor (subtarefa 3 — classe 567): zumbi com
+        // retries esgotados vira terminal 'stale' com alerta nomeado; demais
+        // seguem o re-pendenciar CAS abaixo.
+        if (row.status === 'running' && heartbeatStale && retryCount >= this.maxRetries) {
+          if (!await this.markStaleTerminal(batchId)) continue
+          await this.purgeStaleMonitorLeases(batchId)
+          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount)
+          continue
+        }
         // 'running' órfã: primeiro re-pendencia (CAS). Se outra instância
         // venceu o reset, ela também claimou — não reemitir por cima.
         if (row.status === 'running' && !await this.resetStaleRunningVerification(batchId)) continue
@@ -2402,11 +2860,18 @@ export class PostDeployVerifier {
           payload: {
             batchId,
             retry: true,
-            ...(Number(row.retry_count ?? 0) === 0 && Number(row.verdict_null ?? 0) === 1
+            ...(retryCount === 0 && Number(row.verdict_null ?? 0) === 1
               ? { orphan_resume: true }
               : {}),
           },
         })
+        // Transição stale→retry consolidada pelo CAS vencedor: purga as leases
+        // órfãs (lane volta a ter capacidade no ciclo seguinte) e grava a
+        // transição UMA única vez no motor_operation_log (subtarefa 3).
+        if (row.status === 'running' && heartbeatStale) {
+          await this.purgeStaleMonitorLeases(batchId)
+          await this.logStaleRescue(batchId, retryMessage, retryCount)
+        }
         await this.insertRetryOutbox(this.pool, retryMessage)
       }
     } catch (error) {
@@ -2439,7 +2904,7 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; heartbeat_stale: number; primary_task_id: string | null }>>(
         `SELECT db.batch_id,
                 pv.id AS verification_id,
                 pv.status AS verification_status,
@@ -2452,6 +2917,7 @@ export class PostDeployVerifier {
                 ((pv.status = 'running'
                   AND pv.intent_lease_expires_at IS NOT NULL
                   AND pv.intent_lease_expires_at < NOW()) OR 0) AS intent_expired,
+                (pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)) AS heartbeat_stale,
                 ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('db.batch_id')} AS primary_task_id
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
@@ -2467,8 +2933,15 @@ export class PostDeployVerifier {
                    AND pv.intent_lease_expires_at < NOW()))
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
+              OR ${PostDeployVerifier.STALE_RUNNING_HEARTBEAT_SQL}
             )`,
-        [this.staleRunningMinutes, this.staleRunningMinutes, this.staleRunningMinutes],
+        [
+          this.heartbeatStaleSeconds,
+          this.staleRunningMinutes,
+          this.staleRunningMinutes,
+          this.staleRunningMinutes,
+          this.heartbeatStaleSeconds,
+        ],
       )
 
       if (rows.length === 0) return
@@ -2489,6 +2962,16 @@ export class PostDeployVerifier {
         // MANUAL (predicate MANUAL_PROMOTION_SQL, subtarefa 4): reexecução
         // pura, sem resgate — o operador pediu verificação nova.
         const isOrphanFirstRun = row.verification_id != null && retryCount === 0 && Number(row.has_verdict ?? 0) === 0
+        const heartbeatStale = Number(row.heartbeat_stale ?? 0) === 1
+        // Resgate pela janela de frescor (subtarefa 3 — classe 567): zumbi com
+        // heartbeat vencido E retries esgotados vira terminal 'stale' com
+        // alerta nomeado (CAS); o resgatado perdedor desiste.
+        if (isOrphanRunning && heartbeatStale && retryCount >= this.maxRetries) {
+          if (!await this.markStaleTerminal(batchId)) continue
+          await this.purgeStaleMonitorLeases(batchId)
+          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount)
+          continue
+        }
 
         // Claim atômico — se outra instância já reivindicou, ignora.
         // - Sem linha: INSERT IGNORE clássico (primeiro processamento).
@@ -2503,6 +2986,12 @@ export class PostDeployVerifier {
         // contra dupla processamento entre instâncias — inclusive para o órfão
         // retry_count=0, cujo WHERE de seleção não usa relógio próprio.
         if (isOrphanRunning && !await this.resetStaleRunningVerification(batchId)) continue
+        // Vencedor do resgate stale: remove as leases órfãs ANTES do claim — a
+        // lane volta a ter capacidade real e o registerMonitorExecution da
+        // retomada não é recusado pela lease-zumbi (subtarefa 3).
+        if (isOrphanRunning && heartbeatStale) {
+          await this.purgeStaleMonitorLeases(batchId)
+        }
         // O id de execução desta varredura nasce ANTES do claim: o CAS
         // pending→running grava junto as colunas de intenção da migration 0142
         // (claim_execution_id + lease curta) — processo morto depois do claim
@@ -2537,6 +3026,10 @@ export class PostDeployVerifier {
             operationId,
             source: 'boot_scan',
           })
+          // Transição stale→retry auditada UMA vez (CAS vencedor acima).
+          if (isOrphanRunning && heartbeatStale) {
+            await this.logStaleRescue(batchId, syntheticMessage, retryCount)
+          }
           await this.runVerification(batchId, syntheticMessage, operationId)
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
@@ -2788,11 +3281,29 @@ export class PostDeployVerifier {
    * lane própria: COUNT em motor_active_executions com
    * phase='postdeploy_monitor' e expires_at > NOW(). Nunca consulta
    * motor_provider_limits — a cota do pipeline fica intocada pela auditoria.
+   *
+   * Frescor (subtarefa 3 — posdeploy-lane-full-backoff-1, classe 567): uma
+   * lease viva presa a uma verificação 'running' com heartbeat do mecanismo
+   * vencido NÃO conta como ocupação — é o zumbi que renova expires_at às
+   * cegas enquanto a sessão de monitor morreu; contá-la prendia a lane para
+   * sempre e alimentava o loop lane-full de reemissão. Linhas pré-mecanismo
+   * (heartbeat NULL) mantêm a semântica antiga intocada (lease viva =
+   * ocupação), preservando as janelas clássicas e seus testes. Match por
+   * prefixo EXATO (LEFT + CHAR_LENGTH, padrão ORPHAN_FIRST_RUN_SQL).
    */
   private async countLivePostDeployLeases(queryable: Pool | PoolConnection): Promise<number> {
     const [rows] = await queryable.query<Array<RowDataPacket & { total: number | string }>>(
-      `SELECT COUNT(*) AS total FROM motor_active_executions
-        WHERE phase = 'postdeploy_monitor' AND expires_at > NOW()`,
+      `SELECT COUNT(*) AS total FROM motor_active_executions mae
+        WHERE mae.phase = 'postdeploy_monitor'
+          AND mae.expires_at > NOW()
+          AND NOT EXISTS (
+            SELECT 1 FROM motor_postdeploy_verifications pv
+             WHERE pv.status = 'running'
+               AND pv.heartbeat_at IS NOT NULL
+               AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)
+               AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+          )`,
+      [this.heartbeatStaleSeconds],
     )
     return Number(rows[0]?.total ?? 0)
   }

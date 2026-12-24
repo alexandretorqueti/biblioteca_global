@@ -271,6 +271,21 @@ WHERE descricao LIKE '%Tarefa origem: <task_id>%'
 - `MOTOR_POSTDEPLOY_LANE_RETRY_DELAY_MS` (subtarefa 3): delay da reemissão
   adiada quando a lane está cheia (default: 30000 = 30s). O evento
   `postdeploy_lane_full` é registrado no sink de eventos da tarefa.
+- `MOTOR_POSTDEPLOY_HEARTBEAT_STALE_SECONDS` (subtarefa 3 —
+  posdeploy-lane-full-backoff-1): prazo, em segundos, além do qual uma
+  verificação `motor_postdeploy_verifications` em `running` com heartbeat
+  vencido é tratada como ÓRFÃ (classe 567). Default documentado: 2 ×
+  `MOTOR_POSTDEPLOY_TIMEOUT_MS` (900s → 1800s), piso 60s; valor ausente ou
+  inválido usa o default (retrocompatível). O frescor é gravado na coluna
+  `heartbeat_at` (migration 0143 — era numerada 0142 na branch da tarefa; renumerada no merge porque a base já tinha outra 0142) no claim e na criação da sessão de monitor,
+  e renovado durante a execução apenas enquanto a lease da execução está dentro
+  do orçamento legítimo. Consequências do vencimento (todas CAS, nunca claim
+  manual): a `postDeployLaneHasCapacity()` deixa de contar a lease-zumbi como
+  ocupação; `bootScan`/`resumePendingRetries` re-pendenciam a linha, purgam as
+  leases órfãs do batch e reemitem retry via outbox (caminho do INCONCLUSIVO)
+  com transição registrada uma única vez no `motor_operation_log`
+  (`postdeploy_running_stale_rescued`); com retries esgotados a linha vira
+  terminal `stale` com alerta nomeado `postdeploy_verification_stale`.
 
 ### Desativar verificação
 
