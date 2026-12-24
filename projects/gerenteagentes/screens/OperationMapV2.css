@@ -1,147 +1,19 @@
 /**
- * OperationMapV2.css — CSS ESCOPADO da tela "Mapa de Agentes 2" (cockpit).
+ * OperationMapV2.css — CSS da tela "Mapa de Agentes 2" (maquete / cockpit).
  *
- * Port 1:1 do <style> inline do HTML-fonte
- * (docs/gerente_agentes_cockpit_de_opera_o_orquestra_o_paralela_mapa_de_n_s.html, linhas 32-85).
+ * A BASE escopada do desenho (superfícies, orbs/keyframes, scrollbar e o
+ * subsetor de preflight sob `.om2-root`) foi extraída para
+ * `operation-map-tokens.css` na Camada 1 da tarefa cockpit-v2-migracao-1 —
+ * é a fonte única compartilhada com a tela real (OperationMapScreen).
  *
- * Toda regra está sob o escopo `.om2-root` (classe aplicada no container da
- * tela) para não vazar estilos globais para as demais telas do app:
- * - o fundo radial/scrollbar do <body> do HTML vive no contêiner da tela;
- * - as seletores de scrollbar foram prefixadas com `.om2-root`
- *   (em vez de `::-webkit-scrollbar` global);
- * - as classes utilitárias (.orb-dev/.dot-live/.surface-card/.orb-pulse-alert)
- *   e os @keyframes são nomes próprios do cockpit (prefixo orb-/dot-/surface-)
- *   e não colidem com o restante do app; ficam dentro do escopo por segurança.
+ * Este arquivo guarda apenas o que é exclusivo da MAQUETE (o wrapper dos
+ * ícones Lucide substituídos em runtime por `lucide.createIcons()`). Enquanto
+ * a maquete existir, ela segue injetando Tailwind Play CDN + Lucide em runtime
+ * (fallback); a tela real não usa nenhum dos dois.
  */
 
-/* Escopo da tela: substitui o <body class="..."> do HTML-fonte. */
-.om2-root {
-  height: 100vh;
-  width: 100vw;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
+@import "./operation-map-tokens.css";
 
-/* background-color + background-image + color + font-family do <body> (linhas 33-41). */
-.om2-root.om2-surface {
-  background-color: #070A12;
-  background-image:
-    radial-gradient(ellipse 80% 45% at 50% -10%, rgba(56, 189, 248, 0.10), transparent 70%),
-    radial-gradient(ellipse 60% 40% at 85% -5%, rgba(168, 85, 247, 0.08), transparent 65%);
-  color: #F1F5F9;
-  font-family: 'Inter', system-ui, sans-serif;
-}
-
-/* Seleção de texto (selection:bg-sky-500/30 selection:text-sky-100 do <body>). */
-.om2-root ::selection {
-  background-color: rgba(14, 165, 233, 0.3); /* sky-500/30 */
-  color: #E0F2FE; /* sky-100 */
-}
-
-/* Scrollbars elegantes (linhas 43-46) — escopadas à árvore da tela. */
-.om2-root ::-webkit-scrollbar { width: 6px; height: 6px; }
-.om2-root ::-webkit-scrollbar-track { background: transparent; }
-.om2-root ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.22); border-radius: 9999px; }
-.om2-root ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.38); }
-
-/* Anéis pulsantes nos nós ativos (linhas 48-70). */
-@keyframes orb-pulse-sky {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55), 0 0 18px rgba(56, 189, 248, 0.35); }
-  50% { box-shadow: 0 0 0 7px rgba(56, 189, 248, 0), 0 0 24px rgba(59, 130, 246, 0.55); }
-}
-@keyframes orb-pulse-violet {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(168, 85, 247, 0.55), 0 0 18px rgba(168, 85, 247, 0.35); }
-  50% { box-shadow: 0 0 0 7px rgba(168, 85, 247, 0), 0 0 24px rgba(139, 92, 246, 0.55); }
-}
-@keyframes orb-pulse-emerald {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55), 0 0 18px rgba(16, 185, 129, 0.35); }
-  50% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0), 0 0 24px rgba(16, 185, 129, 0.55); }
-}
-@keyframes orb-pulse-alert {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.65), 0 0 20px rgba(245, 158, 11, 0.45); }
-  50% { box-shadow: 0 0 0 8px rgba(244, 63, 94, 0), 0 0 26px rgba(244, 63, 94, 0.65); }
-}
-
-.om2-root .orb-dev { animation: orb-pulse-sky 2.2s infinite; }
-.om2-root .orb-analysis { animation: orb-pulse-violet 2.2s infinite; }
-.om2-root .orb-monitor { animation: orb-pulse-emerald 2.2s infinite; }
-.om2-root .orb-alert { animation: orb-pulse-alert 1.5s infinite; }
-
-@keyframes dot-soft {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.85); }
-}
-.om2-root .dot-live { animation: dot-soft 1.6s ease-in-out infinite; }
-
-.om2-root .surface-card {
-  background-color: #0F1524;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-}
-.om2-root .surface-card-elevated {
-  background-color: #151E32;
-  border: 1px solid rgba(148, 163, 184, 0.20);
-}
-
-/* ==========================================================================
-   Subset do preflight do Tailwind v3, ESCOPADO à tela (.om2-root).
-   O tailwind.config injetado em runtime desativa o preflight global
-   (corePlugins.preflight = false) para não reescrever estilos do shell MUI
-   do app (vazamento global proibido pela subtarefa). As regras abaixo
-   reproduzem dentro da tela exatamente o que o design do HTML-fonte
-   depende do preflight: reset de bordas/box-sizing, headings/p/ul/pre,
-   button/input/select/textarea, placeholder e display de svg/img.
-   Tudo via :where(...) para manter especificidade 0-1-0 e permitir que os
-   utilitários injetados pelo CDN (mais novos no head) vençam o empates.
-   ========================================================================== */
-.om2-root,
-.om2-root *,
-.om2-root *::before,
-.om2-root *::after {
-  box-sizing: border-box;
-  border-width: 0;
-  border-style: solid;
-  border-color: currentColor;
-}
-
-.om2-root { line-height: 1.5; }
-
-.om2-root :where(h1, h2, h3, h4, h5, h6) { font-size: inherit; font-weight: inherit; margin: 0; }
-.om2-root :where(p, blockquote) { margin: 0; }
-.om2-root :where(ul, ol) { margin: 0; padding: 0; list-style: none; }
-.om2-root :where(pre) { margin: 0; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1em; }
-.om2-root :where(code, kbd, samp) { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1em; }
-
-.om2-root :where(button) {
-  font-family: inherit;
-  font-size: 100%;
-  font-weight: inherit;
-  line-height: inherit;
-  color: inherit;
-  margin: 0;
-  padding: 0;
-  background-color: transparent;
-  background-image: none;
-  text-transform: none;
-  -webkit-appearance: button;
-  cursor: pointer;
-}
-.om2-root :where(button:disabled) { cursor: default; }
-
-.om2-root :where(input, select, textarea) {
-  font-family: inherit;
-  font-size: 100%;
-  font-weight: inherit;
-  line-height: inherit;
-  margin: 0;
-  padding: 0;
-  color: inherit;
-}
-.om2-root :where(textarea) { resize: vertical; }
-.om2-root :where(input::placeholder, textarea::placeholder) { opacity: 1; color: #9ca3af; }
-
-.om2-root :where(svg, img, video) { display: block; vertical-align: middle; }
-
-/* Wrapper dos ícones lucide: display:contents faz o <svg> ocupar
+/* Wrapper dos ícones lucide (maquete): display:contents faz o <svg> ocupar
    exatamente o lugar que o <i data-lucide> original tinha no layout. */
 .om2-root .om2-ico { display: contents; }

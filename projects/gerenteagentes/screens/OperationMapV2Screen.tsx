@@ -18,6 +18,13 @@
  *    unmount (remove scripts, links de fontes e os <style> gerados pelo
  *    Play CDN). Não há vazamento global depois da saída da tela.
  *
+ *    ⚠️ FALLBACK EXCLUSIVO DA MAQUETE (tarefa cockpit-v2-migracao-1): estes
+ *    scripts existem só para a tela "Mapa de Agentes 2" continuar idêntica ao
+ *    HTML-fonte enquanto ela existir. A tela REAL (OperationMapScreen, rota
+ *    mapa-agentes) NÃO injeta Tailwind nem Lucide: consome os tokens/CSS
+ *    compartilhados de `operation-map-tokens.ts` + `operation-map-tokens.css`
+ *    (mesma paleta por estágio, orbs, radar, painéis e telemetria).
+ *
  * 2) O config injetado acrescenta `corePlugins: { preflight: false }` ao
  *    `tailwind.config` do HTML-fonte: o preflight do Play CDN reescreveria
  *    estilos GLOBAIS (bordas, box-sizing, fontes) do shell MUI do app que fica
@@ -392,6 +399,9 @@ export default function OperationMapV2Screen() {
   }
 
   // ---- Injeção runtime de Tailwind CDN + Lucide + fontes (mount/unmount) ----
+  // ⚠️ SOMENTE MAQUETE ("Mapa de Agentes 2"): fallback até a maquete ser
+  // removida. A tela real (mapa-agentes) usa operation-map-tokens.ts/.css e
+  // não injeta nenhum script/CDN em runtime.
   useEffect(() => {
     mountedRef.current = true
     const hadTailwind = Boolean(window.tailwind)
