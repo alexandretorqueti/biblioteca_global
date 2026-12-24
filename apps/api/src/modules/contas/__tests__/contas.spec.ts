@@ -16,7 +16,7 @@
  * 3. Desconectar: statusCredencial=desconectada, credencialRef=null,
  *    verificadoEm=now, auditoria `conta_desconectada`; a entrada órfã no
  *    cofre PERMANECE (decisão registrada — expurgo é da t13).
- * 4. Multi-conta: duas contas youtube coexistem com `conta/1/oauth` e
+ * 4. Multi-conta: duas contas do mesmo tipo coexistem com `conta/1/oauth` e
  *    `conta/2/oauth` independentes (valores distintos, sem colisão).
  * 5. Higiene de erro: mensagem nunca serializa o body (padrão
  *    `corpoSegredos`); conta inexistente → 404 sem nenhum efeito.
@@ -24,6 +24,9 @@
  *    `@Roles("admin")`, RolesGuard real bloqueia gerente; ContasModule antes
  *    do CrudModule e com AuthModule importado (scan estático do app.module —
  *    o grafo completo é do app-module-di.spec).
+ * 7. Guard-rail H1 (tarefa p17-1350): `conectar` RECUSA credencial manual
+ *    para canalTipo=youtube com 400 estático (YouTube conecta somente via
+ *    OAuth) — sem nenhum efeito colateral em cofre/conta/auditoria.
  */
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -82,7 +85,10 @@ const CANARY_JSON = "CANAR…7b2c"
 
 function contaFixtura(par: Partial<LinhaConta> & { id: number }): LinhaConta {
   return {
-    canalTipo: "youtube",
+    // Default não-youtube: após o guard-rail H1 (p17-1350) conta youtube não
+    // conecta por credencial manual, e os fluxos genéricos deste spec rodam
+    // com canal que ainda aceita a via manual da fase v1.
+    canalTipo: "instagram",
     label: `Conta ${String(par.id)}`,
     scopes: null,
     statusCredencial: null,
@@ -207,6 +213,68 @@ describe("conectar — segredo só no cofre, conta recebe ponteiro", () => {
   })
 })
 
+// ── 1b. H1 (p17-1350): youtube recusa credencial manual — só OAuth ─────────
+
+describe("conectar — youtube nunca aceita credencial manual (guard-rail H1)", () => {
+  it("conta youtube + string arbitrária → 400 estático; cofre/conta/audit intactos", async () => {
+    const { controller, repoContas, repoCofre } = montar([
+      contaFixtura({ id: 1, canalTipo: "youtube" }),
+    ])
+    await expect(
+      semLogComSegredo(() =>
+        controller.conectar(PROJETO, USUARIO, "1", { credencial: CANARY }),
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException)
+    await expect(
+      controller.conectar(PROJETO, USUARIO, "1", {
+        credencial: "alexandre@exemplo.com / senha-de-email",
+      }),
+    ).rejects.toThrow(/^Conta YouTube conecta somente via OAuth$/)
+    // Zero efeito colateral: nada cifrado, nada gravado, nada auditado — a
+    // cena H1 (conectada falsa → expirada automática) fica impossível.
+    expect(repoCofre.dump()).toHaveLength(0)
+    expect(repoContas.auditoria).toHaveLength(0)
+    const gravada = repoContas.dump()[0]!
+    expect(gravada.credencialRef).toBeNull()
+    expect(gravada.statusCredencial).toBeNull()
+    expect(gravada.verificadoEm).toBeNull()
+  })
+
+  it("JSON OAuth forjado no body também é recusado (via legítima é o fluxo OAuth)", async () => {
+    const { controller, repoCofre, repoContas } = montar([
+      contaFixtura({ id: 2, canalTipo: "youtube" }),
+    ])
+    await expect(
+      controller.conectar(PROJETO, USUARIO, "2", {
+        credencial: { access_token: CANARY_JSON, refresh_token: CANARY },
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException)
+    expect(repoCofre.dump()).toHaveLength(0)
+    expect(repoContas.auditoria).toHaveLength(0)
+  })
+
+  it("normalização de canalTipo: \"YouTube \" e \" youtube\" também são recusados", async () => {
+    const { controller, repoCofre } = montar([
+      contaFixtura({ id: 3, canalTipo: "YouTube " }),
+      contaFixtura({ id: 4, canalTipo: " youtube" }),
+    ])
+    await expect(
+      controller.conectar(PROJETO, USUARIO, "3", { credencial: CANARY }),
+    ).rejects.toBeInstanceOf(BadRequestException)
+    await expect(
+      controller.conectar(PROJETO, USUARIO, "4", { credencial: CANARY }),
+    ).rejects.toBeInstanceOf(BadRequestException)
+    expect(repoCofre.dump()).toHaveLength(0)
+  })
+
+  it("contraste: demais canais seguem conectando por credencial manual (fase v1)", async () => {
+    const { controller, repoContas } = montar([contaFixtura({ id: 5 })])
+    const saida = await controller.conectar(PROJETO, USUARIO, "5", { credencial: CANARY })
+    expect(saida.conta.statusCredencial).toBe("conectada")
+    expect(repoContas.dump()[0]!.credencialRef).toBe("conta/5/oauth")
+  })
+})
+
 // ── 2. desconectar: ponteiro removido + EXPURGO da cifra (t13) ────────────
 
 describe("desconectar — status/ponteiro/verificação, expurgo e auditoria", () => {
@@ -282,9 +350,9 @@ describe("desconectar — status/ponteiro/verificação, expurgo e auditoria", (
   })
 })
 
-// ── 3. multi-conta: duas contas youtube coexistem sem colisão ──────────────
+// ── 3. multi-conta: duas contas do mesmo tipo coexistem sem colisão ────────
 
-describe("multi-conta youtube — contas independentes no cofre", () => {
+describe("multi-conta — contas independentes no cofre", () => {
   it("conta/1/oauth e conta/2/oauth coexistem com valores independentes", async () => {
     const { controller, repoCofre, cofre } = montar([
       contaFixtura({ id: 1, label: "Canal A" }),

@@ -13,11 +13,11 @@
  * - lista multi-conta por tipo (duas YouTube coexistem) com badge de
  *   statusCredencial + verificadoEm formatado; `credencialRef` só vira
  *   "no cofre" — ponteiro e segredo jamais aparecem no DOM;
- * - contas youtube: botão "Conectar com Google" abre o dialog de escolha
- *   (OAuth por redirect de página — sem pop-up, mobile-first) →
- *   GET /contas/:id/youtube/authorize → window.location.assign(url);
- *   entrada manual de credencial mantida como via secundária debug/admin
- *   (mesma superfície POST /conectar) — o segredo sai UMA única vez e some
+ * - contas youtube: botão "Conectar com Google" abre um modal INFORMATIVO
+ *   (passo-a-passo em pt-BR sobre a tela do Google + escolha da conta; SEM
+ *   campo nem caminho de credencial manual para YouTube) →
+ *   GET /contas/:id/youtube/authorize → window.location.assign(url)
+ *   (redirect de página — sem pop-up, mobile-first); o segredo sai UMA única vez e some
  *   do DOM, do estado e de qualquer storage após a resposta (inclusive no
  *   erro);
  * - retorno OAuth (?oauth=done): banner + refetch + teste de conexão
@@ -498,7 +498,7 @@ it("Testar conexão detalha resultado: canal vinculado + quota restante no feedb
 // 4b. Fluxo OAuth YouTube (subtarefa 6 — UC-08 ponta a ponta com mocks)
 // ---------------------------------------------------------------------------
 
-it("conta youtube: botão 'Conectar com Google' chama o authorize e sai por redirect de página (sem pop-up, sem credencial no front)", async () => {
+it("conta youtube: 'Conectar com Google' abre modal informativo SEM campo de credencial → passo-a-passo visível → authorize + redirect de página", async () => {
   const { request } = montarBundle()
   const assign = vi.fn()
   // jsdom recusa `Object.create` no Location (getter `search` exige
@@ -507,11 +507,25 @@ it("conta youtube: botão 'Conectar com Google' chama o authorize e sai por redi
 
   await renderizar()
 
-  // conta 12 é youtube desconectada; o botão abre o dialog de escolha
+  // conta 12 é youtube desconectada; o botão abre o modal informativo único
   expect(screen.getByTestId("botao-conectar-12")).toHaveTextContent("Conectar com Google")
   fireEvent.click(screen.getByTestId("botao-conectar-12"))
   const dialog = await screen.findByRole("dialog")
-  expect(within(dialog).getByTestId("botao-conectar-google")).toBeInTheDocument()
+
+  // aviso explícito: YouTube conecta exclusivamente pelo Google, sem senha aqui
+  expect(within(dialog).getByTestId("aviso-fluxo-youtube")).toBeInTheDocument()
+  expect(within(dialog).getByTestId("aviso-fluxo-youtube")).toHaveTextContent(/exclusivamente pelo Google/i)
+
+  // passo-a-passo curto em pt-BR gerenciando a expectativa da tela do Google
+  // e da escolha da conta ANTES do redirect sair do painel
+  expect(within(dialog).getByTestId("passos-conexao-google")).toBeInTheDocument()
+  expect(within(dialog).getByTestId("passos-conexao-google")).toHaveTextContent(/Você será levado ao Google/i)
+  expect(within(dialog).getByTestId("passos-conexao-google")).toHaveTextContent(/Faça login na conta que deseja conectar/i)
+
+  // NENHUM caminho de credencial manual para youtube (critério de aceite):
+  // nem input, nem botão que leve a ele.
+  expect(within(dialog).queryByTestId("input-credencial")).toBeNull()
+  expect(screen.queryByText(/colar credencial manualmente/i)).toBeNull()
 
   fireEvent.click(within(dialog).getByTestId("botao-conectar-google"))
   await waitFor(() => expect(assign).toHaveBeenCalledTimes(1))
@@ -534,24 +548,22 @@ it("conta youtube: botão 'Conectar com Google' chama o authorize e sai por redi
   esperarZeroSegredoNoFront()
 })
 
-it("YouTube: entrada manual de credencial continua disponível como via secundária (debug/admin, mesma superfície POST /conectar)", async () => {
-  const { request } = montarBundle()
+it("conta youtube nunca abre campo de credencial manual (nem como via secundária, em nenhum estado)", async () => {
+  montarBundle()
   await renderizar()
 
+  // clique no botão Conectar da conta youtube → único fluxo possível é o
+  // informativo OAuth; não existe dialog nem caminho para digitar credencial.
   fireEvent.click(screen.getByTestId("botao-conectar-12"))
   const dialog = await screen.findByRole("dialog")
-  fireEvent.click(within(dialog).getByTestId("botao-opcao-credencial"))
 
-  // o dialog de credencial abre (mesma superfície de API dos demais tipos)
-  const credencialDialog = await screen.findByRole("dialog")
-  expect(within(credencialDialog).getByTestId("aviso-debug-credencial")).toBeInTheDocument()
-  fireEvent.change(within(credencialDialog).getByPlaceholderText(/cole a credencial/i), { target: { value: CANARY } })
-  fireEvent.click(within(credencialDialog).getByTestId("botao-confirmar-conectar"))
+  expect(within(dialog).queryByText(/^Conectar credencial$/)).toBeNull()
+  expect(within(dialog).queryByPlaceholderText(/cole a credencial/i)).toBeNull()
+  expect(within(dialog).getByTestId("aviso-fluxo-youtube")).toBeInTheDocument()
 
+  // o modal pode ser fechado sem deixar vestígio de segredo/caminho manual
+  fireEvent.keyDown(dialog, { key: "Escape", code: "Escape", keyCode: 27 })
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
-  const conectarCalls = request.mock.calls.filter((c) => String(c[1]).endsWith("/conectar"))
-  expect(conectarCalls).toHaveLength(1)
-  expect(conectarCalls[0]?.[1]).toBe("/contas/12/conectar")
   esperarZeroSegredoNoFront()
 })
 

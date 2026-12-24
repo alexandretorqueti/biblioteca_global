@@ -448,7 +448,12 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
       [briefId, "arte", "fila"],
     )
     await insere("INSERT INTO canais (tipo, nome) VALUES (?, ?)", ["youtube", "Canal spec"])
-  }, 60_000)
+    // Sob carga do gate completo (múltiplos workers + MySQL compartilhado),
+    // CREATE DATABASE + migrate + seeds pode ultrapassar o hookTimeout global
+    // de 60s — teto explícito maior segue o padrão canônico de specs com banco
+    // efêmero (fila-mysql.spec.ts: 120s; gestao-global-tasks.repository.mysql:
+    // .spec.ts: 240s).
+  }, 240_000)
 
   afterAll(async () => {
     if (con) {
@@ -467,7 +472,9 @@ describe.skipIf(!temMysql)("marketingglobal — duplicar violação UNIQUE falha
       await servidor.query(`DROP DATABASE IF EXISTS \`${SCRATCH}\``).catch(() => undefined)
       await servidor.end()
     }
-  }, 60_000)
+    // Mesmo motivo do beforeAll: DROP sob concorrência não pode depender do
+    // hookTimeout global de 60s.
+  }, 240_000)
 
   it("16 tabelas da ESPEC-CRUD + `cofre` materializadas no banco efêmero", async () => {
     const [linhas] = await con!.query<ResultSetHeader & Array<{ t: string }>>(
