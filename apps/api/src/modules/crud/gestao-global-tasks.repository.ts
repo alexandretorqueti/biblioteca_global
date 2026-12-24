@@ -52,6 +52,13 @@ export interface ApiErrorTask {
  * Estes estados encerram a ocorrência. Uma nova falha do mesmo endpoint pode
  * abrir outra tarefa depois que a tarefa anterior chegou a um deles.
  * `deployada` e `finalizada` são valores legados ainda presentes na base.
+ *
+ * A regra canônica de status derivado (`motor-v3/src/status/DerivedTaskStatus.ts`)
+ * também trata `completed` como terminal — porém, para o dedupe por endpoint,
+ * `completed` só fecha a ocorrência quando é veredito puro: verificação sem
+ * subtarefa alguma (caso 1347 — defeito confirmado, nada corrigido). Verificação
+ * com subtarefas já virou correção em andamento; aí quem decide o fechamento é
+ * o desfecho dela (terminal_status/subtarefas/deploy/integração), não o status.
  */
 const STATUS_TERMINAIS = ["cancelled", "failed", "motor_fix"] as const
 
@@ -131,6 +138,14 @@ export class GestaoGlobalTasksRepository {
    * pelo gate de promoção do Motor. Enquanto não há deploy, a primeira tarefa
    * criada continua representando o endpoint; sem ela, cada requisição
    * falhando abriria uma tarefa nova.
+   *
+   * Veredito puro também encerra (tarefa "verificacao-confirmada-gera-correcao-1",
+   * subtarefa 3): verificação com `terminal_status='completed'` e ZERO
+   * subtarefas fecha como status derivado `closed` (regra canônica de
+   * DerivedTaskStatus) — ou seja, terminou SEM gerar correção alguma (caso real
+   * 1347). Ela NÃO pode continuar silenciando novos erros do mesmo endpoint:
+   * reincidência deve abrir NOVA detecção. Critérios antigos permanecem intactos;
+   * verificação `completed` COM subtarefas continua ativa até seu próprio desfecho.
    */
   async encontrarPorEndpoint(endpoint: string, projetoId: number) {
     const titulo = tituloTarefaErro(endpoint)
@@ -160,6 +175,10 @@ export class GestaoGlobalTasksRepository {
                   WHERE s.tarefa_id = ${tarefas.id}
                     AND s.status NOT IN ('verified', 'superseded')
                 )
+              )
+              OR (
+                f.terminal_status = 'completed'
+                AND NOT EXISTS (SELECT 1 FROM subtarefas s WHERE s.tarefa_id = ${tarefas.id})
               )
               OR EXISTS (SELECT 1 FROM deploy_requests d WHERE d.tarefa_id = ${tarefas.id} AND d.status = 'succeeded')
             )
