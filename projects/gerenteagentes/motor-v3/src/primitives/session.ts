@@ -47,19 +47,67 @@ export function buildMonitorSessionKey(
   blockerRef: string | number,
   maxChars: number = CONSOLE_SESSION_LABEL_MAX_CHARS,
 ): string {
-  const fullKey = `${MONITOR_SESSION_KEY_PREFIX}${modelName}-${taskId}-b${blockerRef}`
+  return capSessionKey(
+    MONITOR_SESSION_KEY_PREFIX,
+    `${MONITOR_SESSION_KEY_PREFIX}${modelName}-${taskId}-b${blockerRef}`,
+    maxChars,
+  )
+}
+
+/**
+ * Teto determinístico compartilhado de sessionKey (incidente do label >200 no
+ * Console): preserva o prefixo reconhecível e substitui o excedente por hash
+ * SHA-256 (12 hex) da key COMPLETA. Mesma entrada ⇒ mesma key; entradas
+ * distintas produzem keys distintas (o hash discrimina a cauda truncada).
+ */
+function capSessionKey(prefix: string, fullKey: string, maxChars: number): string {
   if (fullKey.length <= maxChars) return fullKey
   const hash = createHash('sha256').update(fullKey).digest('hex').slice(0, SESSION_KEY_HASH_CHARS)
-  const dynamic = fullKey.slice(MONITOR_SESSION_KEY_PREFIX.length)
-  const headBudget = Math.max(0, maxChars - MONITOR_SESSION_KEY_PREFIX.length - hash.length - 1)
+  const dynamic = fullKey.slice(prefix.length)
+  const headBudget = Math.max(0, maxChars - prefix.length - hash.length - 1)
   let head = dynamic.slice(0, headBudget)
-  let candidate = `${MONITOR_SESSION_KEY_PREFIX}${head}-${hash}`
+  let candidate = `${prefix}${head}-${hash}`
   // Salvaguarda para entradas multibyte: o teto vale em chars E em bytes UTF-8.
   while (head.length > 0 && (candidate.length > maxChars || Buffer.byteLength(candidate, 'utf8') > maxChars)) {
     head = head.slice(0, -1)
-    candidate = `${MONITOR_SESSION_KEY_PREFIX}${head}-${hash}`
+    candidate = `${prefix}${head}-${hash}`
   }
   return candidate
+}
+
+export const BASELINE_FIX_SESSION_KEY_PREFIX = 'analysis-baseline-fix-'
+
+/**
+ * Gera a sessionKey da sessão de correção de baseline (baseline_fix) com teto
+ * determinístico e unicidade POR EXECUÇÃO (task baseline-fix-sessao-por-execucao-1,
+ * subtarefa 2379 — evidência do bloqueio 5373 / 2026-12-24).
+ *
+ * Formato canônico: `analysis-baseline-fix-{modelo}-{taskId}-s{subtaskId}-e{executionId}`.
+ * Antes a key era estável por modelo+tarefa+subtarefa durante o dia inteiro
+ * (`-s${subtaskId ?? executionId}` sem sufixo de execução): reexecuções da
+ * mesm subtarefa reativavam a MESMA sessão do Console, acumulando contexto
+ * (856KB/458KB observados → mortes por overflow/compaction) e disparando
+ * `development_session_loop_detected` pelo briefing repetido na mesma sessão.
+ * Com `-e{executionId}`, cada tentativa/reexecução (executionId novo) começa
+ * em sessão limpa; retomadas/orçamento DENTRO da mesma execução mantêm a key
+ * (determinismo exigido pelo budget-resume de c6e66bd7). A criação da nova
+ * sessão fecha a anterior via registro de sessões (hook onSessionCreated →
+ * supersede por (subtarefa, purpose)), expirando as linhas antigas antes do
+ * briefing novo.
+ */
+export function buildBaselineFixSessionKey(
+  modelName: string,
+  taskId: string | number,
+  subtaskId: string | number | null | undefined,
+  executionId: string | number,
+  maxChars: number = CONSOLE_SESSION_LABEL_MAX_CHARS,
+): string {
+  const subRef = subtaskId ?? executionId
+  return capSessionKey(
+    BASELINE_FIX_SESSION_KEY_PREFIX,
+    `${BASELINE_FIX_SESSION_KEY_PREFIX}${modelName}-${taskId}-s${subRef}-e${executionId}`,
+    maxChars,
+  )
 }
 
 /**
@@ -96,7 +144,7 @@ export const createSession: PrimitiveDefinition = {
       const sessionKey = context.sessionKind === 'monitor'
         ? buildMonitorSessionKey(modelName, context.taskId, context.monitorBlockerId ?? context.executionId)
         : context.sessionKind === 'baseline_fix'
-          ? `analysis-baseline-fix-${modelName}-${context.taskId}-s${context.subtaskId ?? context.executionId}`
+          ? buildBaselineFixSessionKey(modelName, context.taskId, context.subtaskId, context.executionId)
         : context.subtaskId == null
           ? (() => { throw new Error('Sessão DEV exige subtaskId') })()
           : `dev-${modelName}-${context.taskId}-s${context.subtaskId}`
@@ -257,6 +305,63 @@ export const incrementGeneration: PrimitiveDefinition = {
   },
 }
 
+// ---------------------------------------------------------------------------
+// Briefing adiado quando a lane está ocupada (tarefa baseline-fix-sessao-por-
+// execucao-1, subtarefa 2; precedente 'deferred_lane_busy' do incidente 1137 /
+// AnalysisSessionRecoveryReconciler).
+//
+// Injetar mensagem em sessão com run ativo (`hasActiveRun === true`, exposto
+// pelo describe como `laneBusy`) provoca EmbeddedAttemptSessionTakeoverError e
+// aborta o run sadio — o bloqueio 5373 mediu exatamente isso: briefing injetado
+// no meio do run da sessão baseline_fix matou a correção que já tinha arquivos
+// corrigidos e o resultado virou falha auto-infligida consumindo tentativa.
+// Regra: NUNCA injetar em laneBusy. O envio fica diferido (`success=false` +
+// data.deferredLaneBusy) SEM fechar a sessão, sem registrar falha e sem
+// consumir tentativa; quem retomou é reavaliado level-triggered no próximo
+// ciclo/wake (mesma classe de provider_limit). Falha ao consultar o status NÃO
+// bloqueia o envio (fail-open histórico): só o sinal POSITIVO de lane ocupada
+// adia. A marca canônica vive em session-lane-busy-guard.ts para que
+// consumidores (ex.: WorkerConsoleAdapter) distinguam adiamento de falha real.
+import { DEFERRED_LANE_BUSY_ERROR, isLaneBusySignal } from './session-lane-busy-guard.js'
+
+type SessionSendOutcome = { sent: boolean; deferred?: boolean }
+
+/**
+ * Decide se a mensagem pode ser enviada agora ou deve ser adiada.
+ * - `laneBusy === true` → adiar (nunca injetar em run ativo);
+ * - consulta indisponível/sem método → enviar (comportamento histórico,
+ *   fail-open); erro do próprio envio depois é tratado pelo chamador.
+ */
+async function checkLaneBeforeInject(
+  consoleApi: any,
+  target: { sessionId?: string; sessionKey?: string },
+): Promise<SessionSendOutcome> {
+  if (!consoleApi || typeof consoleApi.getSessionStatus !== 'function') return { sent: true }
+  try {
+    const status = await consoleApi.getSessionStatus(target)
+    if (isLaneBusySignal(status)) return { sent: false, deferred: true }
+    return { sent: true }
+  } catch {
+    // Status não consultável não prova lane ocupada — preserva o fluxo atual.
+    return { sent: true }
+  }
+}
+
+/** Registra o evento de auditoria do adiamento melhor esforço (falha vira eco). */
+function recordDeferredInjection(context: PrimitiveContext, payload: Record<string, unknown>): void {
+  try {
+    context.logger?.warn('Briefing/mensagem adiados por lane ocupada', {
+      taskId: context.taskId,
+      subtaskId: context.subtaskId,
+      executionId: context.executionId,
+      sessionKind: context.sessionKind ?? null,
+      ...payload,
+    })
+  } catch {
+    // Logger best-effort — nunca derruba o caminho do envio.
+  }
+}
+
 /**
  * send_message - Envia mensagem ao modelo via Console
  */
@@ -272,6 +377,19 @@ export const sendMessage: PrimitiveDefinition = {
 
       if (!params?.message) {
         return { success: false, error: 'Parâmetro "message" é obrigatório' }
+      }
+
+      // Briefing adiado quando a lane está ocupada (ver session-lane-busy-guard).
+      // Alvo da consulta: sessionId do contexto; sem ele, cai no guard direto
+      // (sem status consultável não há como provar laneBusy — fail-open).
+      const target = context.sessionId ? { sessionId: context.sessionId } : undefined
+      if (!target) {
+        return { success: false, error: 'Console API ou sessionId não disponível' }
+      }
+      const gate = await checkLaneBeforeInject(context.consoleApi, target)
+      if (!gate.sent) {
+        recordDeferredInjection(context, { sessionId: context.sessionId ?? null, reason: 'lane_busy' })
+        return { success: false, error: DEFERRED_LANE_BUSY_ERROR, data: { deferredLaneBusy: true } }
       }
 
       await context.consoleApi.sendMessage({
@@ -306,6 +424,18 @@ export const sendFeedback: PrimitiveDefinition = {
 
       if (!params?.feedback) {
         return { success: false, error: 'Parâmetro "feedback" é obrigatório' }
+      }
+
+      // Mesmo guard de lane do send_message — feedback injetado em run ativo
+      // mata o trabalho sadio da mesma forma.
+      const target = context.sessionId ? { sessionId: context.sessionId } : undefined
+      if (!target) {
+        return { success: false, error: 'Console API ou sessionId não disponível' }
+      }
+      const gate = await checkLaneBeforeInject(context.consoleApi, target)
+      if (!gate.sent) {
+        recordDeferredInjection(context, { sessionId: context.sessionId ?? null, reason: 'lane_busy', kind: 'feedback' })
+        return { success: false, error: DEFERRED_LANE_BUSY_ERROR, data: { deferredLaneBusy: true } }
       }
 
       await context.consoleApi.sendMessage({
