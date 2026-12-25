@@ -2729,6 +2729,51 @@ export class PostDeployVerifier {
   )`
 
   /**
+   * Predicate SQL — linha reaberta pelo botão humano REFazer (tarefa
+   * refazer-verificacao-posdeploy-1, subtarefa 2383: rota API
+   * `POST motor-v3/verificacoes-pos-deploy/:id/refazer`).
+   *
+   * O estado produzido pelo botão (failed→pending com retry_count e
+   * verdict_json preservados, updated_at NOVO) só casa com os predicates
+   * clássicos após ESPERA LONGA ou nunca: a branche `retry_count > 0` exige
+   * retries no histórico; o MANUAL_PROMOTION_SQL exige `updated_at` vencido
+   * (~20min); o ORPHAN_FIRST_RUN_SQL exige a mesma janela (afrouxá-la para
+   * linhas pending/verdict-NULL atingiria também a primeira rodada EM ANDAMENTO
+   * — a linha nasce 'pending' no claimVerification e só ganha veredito no
+   * terminal). O critério da ação humana é retomada em ≤ um tick do
+   * resumePendingRetries (`MOTOR_POSTDEPLOY_RESUME_INTERVAL_MS`) sem
+   * intervenção manual — o discriminador não pode ser relógio.
+   *
+   * Discriminador: a própria linha do outbox que o endpoint grava NA MESMA
+   * transação do failed→pending — `execution_id` com prefixo determinístico
+   * `postdeploy-refazer-<batchId>-` (comparação exata por LEFT+CHAR_LENGTH,
+   * nunca LIKE — mesmo padrão da guarda de lease). Existindo tal linha na
+   * janela de 48h (mesma janela externa dos batches), o 'pending' é pedido
+   * humano e pode ser reemitido imediatamente. A guarda NOT EXISTS de lease
+   * viva 'postdeploy_monitor' permanece (irmã dos predicates existentes) e a
+   * parede de concorrência continua sendo o claim CAS pending→running do
+   * consumidor — reemissão duplicada é no-op por construção.
+   *
+   * Sem bind parameters (48h literal espelha a janela do batch no WHERE
+   * externo) — os arrays de parâmetros das varreduras não mudam.
+   */
+  private static readonly HUMAN_REDO_SQL = `(
+    pv.status = 'pending'
+    AND EXISTS (
+      SELECT 1 FROM motor_outbox mo
+       WHERE mo.type = 'DEPLOY_BATCH_SUCCEEDED'
+         AND LEFT(mo.execution_id, CHAR_LENGTH(pv.batch_id) + 20) = CONCAT('postdeploy-refazer-', pv.batch_id, '-')
+         AND mo.created_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM motor_active_executions mae
+       WHERE mae.phase = 'postdeploy_monitor'
+         AND mae.expires_at > NOW()
+         AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+    )
+  )`
+
+  /**
    * Identificador canônico da tarefa primária do lote para mensagens de
    * varredura (subtarefa 4). O QueueConsumer REJEITA mensagem com taskId vazio
    * ('invalid-message' → DLQ → loop publicar→DLQ→re-enfileirar→arquivar da
@@ -2769,7 +2814,13 @@ export class PostDeployVerifier {
    * - promoção manual (predicate MANUAL_PROMOTION_SQL: pending, veredito
    *   antigo preservado, retry_count=0, updated_at vencido, sem lease viva) →
    *   reemite retry SEM `orphan_resume` (o pedido do operador é verificação
-   *   NOVA; o veredito velho é sobrescrito pelo novo no persist final).
+   *   NOVA; o veredito velho é sobrescrito pelo novo no persist final);
+   * - refazer humano via rota POST motor-v3/verificacoes-pos-deploy/:id/refazer
+   *   (predicate HUMAN_REDO_SQL: pending com linha própria do endpoint no
+   *   outbox, prefixo `postdeploy-refazer-<batchId>-`, sem lease viva) →
+   *   reemite retry NO MESMO tick, sem esperar a janela stale — é o caminho
+   *   de segurança do botão "refazer" se o processo morrer após o
+   *   enfileiramento (subtarefa 2383, refazer-verificacao-posdeploy-1).
    * Toda mensagem de varredura carrega taskId válido (tarefa primária do lote,
    * fallback batchId) — nunca mais 'invalid-message' na DLQ (subtarefa 4).
    * A re-emissão é idempotente: o consumidor só executa se o claim
@@ -2814,6 +2865,7 @@ export class PostDeployVerifier {
                   AND pv.intent_lease_expires_at < NOW())
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
+              OR ${PostDeployVerifier.HUMAN_REDO_SQL}
               OR ${PostDeployVerifier.STALE_RUNNING_HEARTBEAT_SQL}
             )`,
         [
@@ -2933,6 +2985,7 @@ export class PostDeployVerifier {
                    AND pv.intent_lease_expires_at < NOW()))
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
+              OR ${PostDeployVerifier.HUMAN_REDO_SQL}
               OR ${PostDeployVerifier.STALE_RUNNING_HEARTBEAT_SQL}
             )`,
         [
