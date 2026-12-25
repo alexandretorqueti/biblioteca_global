@@ -124,8 +124,11 @@ export interface RotaRespondida { status: number; body: unknown }
 /** Despacha uma requisição mockada. pathname chega SEM o prefixo /api. */
 export function despachar(method: string, pathnameRaw: string): RotaRespondida | null {
   const m = method.toUpperCase()
-  // Remove querystring já separada pelo chamador; aceita "/gerenteagentes/..." e formas absolutas.
-  const pathname = pathnameRaw.replace(/^\/api/, "")
+  // Aceita "/gerenteagentes/..." e formas absolutas; remove prefixo /api E a
+  // querystring (o chamador passa pathname+search concatenados — ex. a URL real
+  // `tarefas-com-status?pageSize=100` do loadTasks do V1 sem isto caía no
+  // default e devolvia 404, deixando a coleção de tarefas vazia no e2e).
+  const pathname = pathnameRaw.replace(/^\/api/, "").split("?")[0]
 
   if (pathname === "/auth/login" || pathname === "/auth/refresh") {
     return { status: 200, body: { refreshToken: "mock-refresh", usuario: USUARIO_MOCK, projetos: [PROJETO_MOCK] } }

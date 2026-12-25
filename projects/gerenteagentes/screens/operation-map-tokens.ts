@@ -1,6 +1,8 @@
 /**
  * operation-map-tokens.ts — tokens de design do "cockpit de operação"
- * (Mapa de Agentes 2), fonte ÚNICA para a maquete e para a tela real.
+ * (Mapa de Agentes 2), fonte ÚNICA do desenho do cockpit. A maquete
+ * (`OperationMapV2Screen`) foi removida na subtarefa 7 (fechamento); hoje
+ * apenas a tela real consome estes tokens.
  *
  * Camada 1 da tarefa "Mapa de Agentes 2" (cockpit-v2-migracao-1): extrai o
  * desenho do cockpit dos dois lugares onde ele hoje vive:
@@ -10,13 +12,12 @@
  *     estágio (dev/analysis/monitor/alert/draft/deployada/encerrada/cancelada).
  *
  * Como cada consumidor usa:
- *   - a MAQUETE (`OperationMapV2Screen`) segue com Tailwind Play CDN + Lucide
- *     injetados em runtime e consome o campo `tailwind` de cada estágio
- *     (via `STAGE_STYLES`, que é derivado daqui) enquanto existir;
  *   - a tela REAL (`OperationMapScreen`, rota `mapa-agentes`) consome os
  *     valores CSS concretos (hex/rgba/gradientes) e os helpers de `sx`
  *     (`cockpitOrbSx`, `cockpitDotSx`, `cockpitPillSx`, `cockpitBadgeSx`,
- *     `cockpitProgressBarSx`) — sem Tailwind e sem Lucide em runtime.
+ *     `cockpitProgressBarSx`) — sem Tailwind e sem Lucide em runtime;
+ *   - o campo `tailwind` de cada estágio permanece apenas como registro
+ *     histórico das classes da maquete removida (nenhum consumidor em runtime).
  *
  * O CSS compartilhado (preflight escopado, keyframes, `.orb-*`, `.dot-live`,
  * `.surface-card*`) vive em `operation-map-tokens.css`, sempre sob `.om2-root`
