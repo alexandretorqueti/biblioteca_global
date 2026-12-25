@@ -11,6 +11,9 @@
  * - chips coloridos por status; link do Console condicional (null → '--')
  * - link da tarefa dispara bg:navigate para o Mapa de agentes
  * - linha sem verdict (shape MANUAL) e JSON inválido (verdictParseError) não crasham
+ * - refazer humano (refazer-verificacao-posdeploy-1, subtarefa 2384): botão
+ *   'Refazer' só em linhas failed; POST .../:id/refazer; recarga + snackbar em
+ *   sucesso; 409/404/rede com mensagem amigável sem crash
  */
 import { describe, expect, it, beforeEach, vi } from "vitest"
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
@@ -135,11 +138,17 @@ let totalSimulado = 2
 /** Itens extras da lista em testes específicos (manual/JSON inválido). */
 let listaExtra: Record<string, unknown>[] = []
 
+/** Resposta do POST .../:id/refazer, configurável por teste (default: 201). */
+let refazerResponder: (id: string) => Promise<unknown> = (id) =>
+  Promise.resolve({ id: Number(id), status: "pending", retry_count: 0 })
+
 function bundleFalso() {
   return {
     http: {
       request: (method: string, path: string, opts?: { query?: Record<string, unknown> }) => {
         chamadas.push({ method, path, opts })
+        const refazer = path.match(/^\/gerenteagentes\/motor-v3\/verificacoes-pos-deploy\/(\d+)\/refazer$/)
+        if (method === "POST" && refazer) return refazerResponder(refazer[1])
         if (method === "GET" && path === "/gerenteagentes/motor-v3/verificacoes-pos-deploy") {
           return Promise.resolve({
             items: [...listaExtra, ...linhasLista].slice(0, totalSimulado),
@@ -165,6 +174,7 @@ beforeEach(() => {
   chamadas = []
   totalSimulado = 2
   listaExtra = []
+  refazerResponder = (id) => Promise.resolve({ id: Number(id), status: "pending", retry_count: 0 })
   globalThis.__bundleFalso = bundleFalso()
 })
 
@@ -506,5 +516,114 @@ describe("VerificacoesPosDeployScreen — badge 'sem sessão' e painel Retomada"
     expect(within(retomada).getByTestId("vpd-retomada-janela-48h")).toHaveTextContent("--")
     expect(within(retomada).getByTestId("vpd-retomada-lease")).toHaveTextContent("sem lease registrada")
     expect(within(retomada).getByTestId("vpd-retomada-ultimo-veredito")).toHaveTextContent("MANUAL")
+  })
+})
+
+// ============================================================================
+// Refazer humano (refazer-verificacao-posdeploy-1, subtarefa 2384): botão
+// 'Refazer' SOMENTE em linhas status='failed'; POST .../:id/refazer (seq 1,
+// subtarefa 2383); sucesso recarrega a lista (linha volta 'Pendente') +
+// snackbar; 409/404/rede viram mensagem amigável sem quebrar a tela.
+// ============================================================================
+describe("VerificacoesPosDeployScreen — botão Refazer (subtarefa 2384)", () => {
+  // factory por teste: o teste de sucesso muta o status da linha (failed→pending)
+  const novaLinhaFalha = () => ({ ...verificacaoConsistente, id: 433, status: "failed", retry_count: 2 })
+
+  it("botão 'Refazer' aparece apenas em linhas com status='failed'", async () => {
+    const linhaFalha = novaLinhaFalha()
+    listaExtra = [linhaFalha, { ...verificacaoConsistente, id: 432, status: "pending" }]
+    totalSimulado = 4
+
+    render(<VerificacoesPosDeployScreen />)
+    await screen.findByTestId("vpd-linha-433")
+
+    expect(screen.getByTestId("vpd-refazer-433")).toBeInTheDocument()
+    // consistent (430), inconclusive (431) e pending (432): sem botão
+    expect(screen.queryByTestId("vpd-refazer-430")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("vpd-refazer-431")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("vpd-refazer-432")).not.toBeInTheDocument()
+  })
+
+  it("clique dispara POST correto, recarrega a lista (linha vira Pendente) e exibe snackbar de sucesso sem abrir o detalhe", async () => {
+    const user = userEvent.setup()
+    const linhaFalha = novaLinhaFalha()
+    listaExtra = [linhaFalha]
+    totalSimulado = 3
+    refazerResponder = (id) => {
+      // o backend transiciona failed→pending na mesma transação; a recarga
+      // da lista deve refletir o novo estado
+      linhaFalha.status = "pending"
+      return Promise.resolve({ id: Number(id), batch_id: linhaFalha.batch_id, status: "pending", retry_count: 2 })
+    }
+
+    render(<VerificacoesPosDeployScreen />)
+    const botao = await screen.findByTestId("vpd-refazer-433")
+    await user.click(botao)
+
+    await waitFor(() => {
+      expect(chamadas.some(c => c.method === "POST" && c.path === "/gerenteagentes/motor-v3/verificacoes-pos-deploy/433/refazer")).toBe(true)
+    })
+    // sucesso: snackbar + lista recarregada com a linha como pendente
+    expect(await screen.findByTestId("vpd-feedback-success")).toHaveTextContent("reenfileirada")
+    await waitFor(() => {
+      expect(within(screen.getByTestId("vpd-linha-433")).getByTestId("vpd-status-pending")).toBeInTheDocument()
+    })
+    const getsLista = chamadas.filter(c => c.method === "GET" && c.path === "/gerenteagentes/motor-v3/verificacoes-pos-deploy")
+    expect(getsLista.length).toBeGreaterThanOrEqual(2)
+    // stopPropagation: clicar no botão NÃO abre o detalhe da linha
+    expect(screen.queryByTestId("vpd-detalhe")).not.toBeInTheDocument()
+    // botão some quando a linha deixa de estar failed
+    expect(screen.queryByTestId("vpd-refazer-433")).not.toBeInTheDocument()
+  })
+
+  it("erro 409 (status mudou) exibe mensagem amigável sem quebrar a tela", async () => {
+    const user = userEvent.setup()
+    listaExtra = [novaLinhaFalha()]
+    totalSimulado = 3
+    refazerResponder = () => Promise.reject(Object.assign(
+      new Error("HTTP 409: Só é possível refazer verificação com status 'failed' (estado atual: 'pending')."),
+      { name: "ApiClientError", status: 409 },
+    ))
+
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-refazer-433"))
+
+    const alerta = await screen.findByTestId("vpd-feedback-error")
+    expect(alerta).toHaveTextContent("não está mais em falha")
+    // tela intacta: lista continua renderizada e botão volta a ficar habilitado
+    expect(screen.getByTestId("vpd-linha-433")).toBeInTheDocument()
+    expect(screen.getByTestId("vpd-refazer-433")).not.toBeDisabled()
+  })
+
+  it("erro 404 (verificação inexistente) exibe mensagem amigável sem quebrar a tela", async () => {
+    const user = userEvent.setup()
+    listaExtra = [novaLinhaFalha()]
+    totalSimulado = 3
+    refazerResponder = () => Promise.reject(Object.assign(
+      new Error("HTTP 404: Verificação não encontrada."),
+      { name: "ApiClientError", status: 404 },
+    ))
+
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-refazer-433"))
+
+    const alerta = await screen.findByTestId("vpd-feedback-error")
+    expect(alerta).toHaveTextContent("não encontrada")
+    expect(screen.getByTestId("vpd-linha-433")).toBeInTheDocument()
+  })
+
+  it("falha de rede exibe mensagem genérica amigável sem quebrar a tela", async () => {
+    const user = userEvent.setup()
+    listaExtra = [novaLinhaFalha()]
+    totalSimulado = 3
+    refazerResponder = () => Promise.reject(new TypeError("Failed to fetch"))
+
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-refazer-433"))
+
+    const alerta = await screen.findByTestId("vpd-feedback-error")
+    expect(alerta).toHaveTextContent("Não foi possível refazer a verificação")
+    expect(screen.getByTestId("vpd-linha-433")).toBeInTheDocument()
+    expect(screen.getByTestId("vpd-refazer-433")).not.toBeDisabled()
   })
 })
