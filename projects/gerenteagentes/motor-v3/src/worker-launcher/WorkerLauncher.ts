@@ -723,12 +723,41 @@ export class WorkerLauncher {
     let escalationCountedProvider = escalationCapacity?.countedProvider.trim() ?? ''
 
     while (attempts < maximumAttempts) {
-      // Verifica timeout global
+      // Verifica timeout global.
+      // Bloqueio 5374 (subtarefa 2370, tarefa cockpit-v2-migracao-1): o timeout
+      // GLOBAL é parede física de orçamento/tempo — a sessão DEV preserva
+      // contexto e worktree. Com handoffSessionOnTimeout ativo, transferir ao
+      // reconciliador em vez de quebrar para esgotamento cego: o caminho já
+      // existe (`reopenTimedOutExecutionForRecovery` reabre subtarefas failed
+      // cujo resultado contém "Timeout global do worker" quando há sessão
+      // ativa; `recoverCompletedTask` finaliza a entrega sem novo briefing).
+      // Sem isto, um run que estoura o teto global com trabalho legítimo no
+      // worktree vira `worker_exhausted` e a cadeia é queimada por uma parede
+      // que não é do modelo (mesma classe das paredes c6e66bd7/2134).
       const elapsedMs = Date.now() - globalStartTime
       if (elapsedMs > globalTimeoutMs) {
         context.logger?.warn(`[WorkerLauncher] Timeout global atingido (${Math.round(elapsedMs / 1000)}s > ${Math.round(globalTimeoutMs / 1000)}s)`)
         lastError = `Timeout global do worker atingido após ${Math.round(elapsedMs / 1000)}s (limite: ${Math.round(globalTimeoutMs / 1000)}s)`
         failures.push({ attempt: attempts, ...(lastModel ? { model: lastModel } : {}), error: lastError })
+        if (
+          this.config.handoffSessionOnTimeout
+          && context.sessionId
+          && budgetRecoveries < (this.config.maxBudgetRecoveries ?? 2)
+        ) {
+          budgetRecoveries++
+          context.logger?.warn('[WorkerLauncher] Timeout global com sessão DEV viva; transferindo retomada ao reconciliador (sem esgotar a cadeia)', {
+            sessionId: context.sessionId,
+            budgetRecoveries,
+            maxBudgetRecoveries: this.config.maxBudgetRecoveries ?? 2,
+          })
+          return {
+            success: false,
+            sessionHandedOff: true,
+            error: lastError,
+            attempts,
+            ...(context.model ? { model: context.model } : {}),
+          }
+        }
         break
       }
       
