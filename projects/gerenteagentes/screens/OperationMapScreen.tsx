@@ -29,6 +29,7 @@ import OperationMapCanvas from "./OperationMapCanvas"
 import { capacityWaitMessage, capacityWaitSeverity, recoveryEligibilityLabel, RecoveryEligibilityTooltipContent, type CapacityWaitProjection, type FiltrosMapa, type FlowTask, type MotorActivity, type RecoveryEligibility } from "./TaskFlowMap"
 import type { TipoFuncionalidadeResumo } from "./taskFlowHelpers"
 import AgentStatusStrip, { type AgentStatusStripProps } from "./AgentStatusStrip"
+import CockpitTelemetryBar from "./CockpitTelemetryBar"
 import { SUBTASK_STATUS_OPTIONS, TASK_STATUS_EXECUTING, TASK_STATUS_FINAIS, TASK_STATUS_PAUSABLE, TASK_STATUS_STARTABLE, taskStatusColor, taskStatusLabel } from "../src/shared/task-statuses"
 import { montarOpcoesDependencia } from "../src/shared/tarefa-dependencia-opcoes"
 import { DEFAULT_TIMEZONE, formatarDataHora, resolveTimezone } from "../src/shared/timezone"
@@ -271,6 +272,35 @@ function eventLabel(type: string) { return ({ task_started: "Tarefa iniciada", t
 // por mensagem), logs via GET /tarefas/:id/operacoes-motor e histórico via
 // events do motor-detail. operation-map-v2-data.ts é só referência visual e
 // não é importado pela rota real (guarda estática nos testes da subtarefa).
+/**
+ * Camada 2d (tarefa cockpit-v2-migracao-1): métricas agregadas da barra de
+ * telemetria do topo. Derivadas EXCLUSIVAMENTE dos payloads já expostos pela
+ * API do motor e carregados por esta tela — `tarefas-com-status` (REST +
+ * eventos task.* / map_snapshot) para contadores/capacityWait/
+ * recoveryEligibility/subtaskCount, `/motor-state` + `motor.activity.updated`
+ * para o estado do Motor e o callback onOpen/onClose/onError do RealtimeClient
+ * para a conexão. Nenhum endpoint novo; nada daqui alimenta outra parte da UI.
+ */
+interface TelemetriaMapa {
+  totalTarefas: number
+  ativasParalelo: number
+  bloqueadas: number
+  totalSubtarefas: number
+  aguardandoCapacidade: number
+  elegiveisRecuperacao: number
+}
+function computarTelemetria(tarefasLista: Task[]): TelemetriaMapa {
+  let ativasParalelo = 0; let bloqueadas = 0; let totalSubtarefas = 0; let aguardandoCapacidade = 0; let elegiveisRecuperacao = 0
+  for (const tarefa of tarefasLista) {
+    if (["running", "analyzing", "motor_fix"].includes(tarefa.status)) ativasParalelo++
+    if (tarefa.status === "blocked") bloqueadas++
+    if (typeof tarefa.subtaskCount === "number") totalSubtarefas += tarefa.subtaskCount
+    if (tarefa.capacityWait != null) aguardandoCapacidade++
+    if ((tarefa.recoveryEligibility as { state?: string } | null)?.state === "eligible") elegiveisRecuperacao++
+  }
+  return { totalTarefas: tarefasLista.length, ativasParalelo, bloqueadas, totalSubtarefas, aguardandoCapacidade, elegiveisRecuperacao }
+}
+
 const CHAT_PAGE_SIZE = 30
 const CHAT_TOP_TRIGGER_PX = 48
 const AGENT_CHAT_ROLES = ["assistant", "agent", "analyst"]
@@ -1058,6 +1088,9 @@ export default function OperationMapScreen() {
       setAcaoTarefa(null)
     }
   }, [bundle])
+  /** Métricas agregadas da barra de telemetria (Camada 2d); recalcula a cada atualização da coleção via realtime/REST já existentes. */
+  const telemetriaMapa = useMemo<TelemetriaMapa>(() => computarTelemetria(tasks), [tasks])
+
   const bulk = async (action: "pause-all" | "resume-all") => { if (!bundle) return; setBulkAction(action); setBulkMessage(null); try { const result = await bundle.http.request<MotorState>("POST", `/gerenteagentes/tarefas/${action}`, { auth: "access" }); setMotorActive(result.active); setBulkMessage(result.active ? "Motor ativado. Novas atividades voltarão a ser despachadas." : "Motor pausado. Atividades em andamento continuam; novas atividades serão adiadas."); } catch (e) { setBulkMessage(e instanceof Error ? e.message : "Não foi possível alterar o estado do Motor.") } finally { setBulkAction(null) } }
   const sendChat = async (modo: "normal" | "solicitar_pausa" = "normal") => { const text = chatInput.trim(); if (!bundle || selectedId === "" || !text || chatSending) return; const id = selectedId; setChatSending(true); setChatWaiting(true); setChatError(null); try { await bundle.http.request("POST", `/gerenteagentes/tarefas/${id}/chat`, { body: { texto: text, modo }, auth: "access" }); if (selectedId === id) { setChatInput(""); await loadChat(id) } } catch (e) { if (selectedId === id) { setChatWaiting(false); setChatError(e instanceof Error ? e.message : "Não foi possível enviar a mensagem.") } } finally { setChatSending(false) } }
   const resumeInteraction = async () => { if (!bundle || selectedId === "") return; setChatSending(true); setChatError(null); try { await bundle.http.request("POST", `/gerenteagentes/tarefas/${selectedId}/interacao/retomar`, { auth: "access" }); await refreshSelected(selectedId) } catch (e) { setChatError(e instanceof Error ? e.message : "Não foi possível retomar a execução.") } finally { setChatSending(false) } }
@@ -1603,6 +1636,8 @@ export default function OperationMapScreen() {
       <Box><Typography variant="h4" fontWeight={750}>Mapa de agentes</Typography><Typography variant="body2" color="text.secondary">Controle operacional em tempo real</Typography></Box>
       <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap><Typography variant="caption" color={realtime === "open" ? "success.main" : "warning.main"}>● {realtime === "open" ? "Tempo real conectado" : "Reconectando…"}</Typography><Typography variant="body2"><b>{tasks.length}</b> tarefas</Typography><Typography variant="body2" color="primary.main"><b>{tasks.filter(t => ["running", "analyzing", "motor_fix"].includes(t.status)).length}</b> executando</Typography><Tooltip title="Impede novas atividades sem interromper o que já está em execução"><span><Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={bulkAction !== null || !motorActive} onClick={() => void bulk("pause-all")}>Pausar Motor</Button></span></Tooltip><Tooltip title="Reativa o despacho de novas atividades"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={bulkAction !== null || motorActive} onClick={() => void bulk("resume-all")}>Ativar Motor</Button></span></Tooltip><Typography variant="caption" color={monitorActive ? "text.secondary" : "warning.main"} data-testid="monitor-state-label">Monitor: {monitorActive ? "ativo" : "pausado"}</Typography><Tooltip title="Impede novas missões do monitor-resolvedor de bloqueios sem interromper as em andamento"><span><Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={bulkAction !== null || !monitorActive} onClick={() => void bulkMonitor("pause")} data-testid="btn-monitor-pause">Pausar Monitor</Button></span></Tooltip><Tooltip title="Reativa o despacho de missões do monitor-resolvedor"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={bulkAction !== null || monitorActive} onClick={() => void bulkMonitor("resume")} data-testid="btn-monitor-resume">Ativar Monitor</Button></span></Tooltip><Button variant="outlined" size="small" startIcon={<DashboardRounded />} onClick={() => setFuncionalidadesOpen(true)} data-testid="btn-funcionalidades">Funcionalidades</Button><Button variant="contained" size="small" startIcon={<AddTaskRounded />} onClick={() => setNewTaskOpen(true)}>Nova tarefa</Button></Stack>
     </Stack>
+    {/* Camada 2d — barra de telemetria do cockpit (topo), com dados reais já expostos pela API do motor. */}
+    <CockpitTelemetryBar motorActive={motorActive} connection={mapRealtime} {...telemetriaMapa} />
     {/* Faixa de status dos agentes */}
     <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} />
     {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
