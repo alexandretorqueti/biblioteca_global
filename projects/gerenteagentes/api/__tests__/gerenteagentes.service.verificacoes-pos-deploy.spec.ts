@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { GerenteAgentesService } from '../gerenteagentes.service';
 
 /**
@@ -467,5 +467,214 @@ describe('GerenteAgentesService — verificações pós-deploy (motor-v3/verific
       lease_expires_at: '2026-12-15T12:07:00Z',
       lease_active: 0,
     });
+  });
+});
+
+// ============================================================================
+// POST motor-v3/verificacoes-pos-deploy/:id/refazer (refazer-verificacao-
+// posdeploy-1, subtarefa 2383) — único caminho mutável da tela. A transação
+// (drizzle `db.transaction`) agrupa: SELECT FOR UPDATE → 404/409 → UPDATE
+// failed→pending (retry_count/verdict_json preservados) → INSERT canônico no
+// motor_outbox COM destination_queue='motor.postdeploy' → INSERT de auditoria
+// em motor_operation_log. O mock percorre a mesma árvore de chunks do drizzle
+// (queryParaInfo) e devolve resultados por forma de SQL.
+// ============================================================================
+
+/** Linha default usada quando a fixture não cita `linha` (casos que só
+ * importam o fluxo posterior — fila customizada etc.). */
+const linhaFailedPadrao = {
+  id: 431,
+  batch_id: 'batch-20261215-a',
+  status: 'failed',
+  retry_count: 2,
+};
+
+interface TxFixture {
+  /** Ausente → linhaFailedPadrao; `null` → verificação inexistente. */
+  linha?: Record<string, unknown> | null;
+  tarefaPrimaria?: { task_id: string } | null;
+  affectedRows?: number;
+}
+
+function novoServicoComTx(fixture: TxFixture = {}) {
+  const chamadas: Chamada[] = [];
+  const execute = vi.fn(async (query: unknown) => {
+    const info = queryParaInfo(query);
+    chamadas.push(info);
+    const sqlNorm = info.sql.replace(/\s+/g, ' ');
+    if (/^ ?SELECT pv\.id, pv\.batch_id, pv\.status, pv\.retry_count FROM motor_postdeploy_verifications pv WHERE pv\.id = \? LIMIT 1 FOR UPDATE ?$/i.test(sqlNorm)) {
+      // ausente explícito → linha inexistente ([]); presente → cópia da fixture
+      const linhaFixture = 'linha' in fixture ? fixture.linha : linhaFailedPadrao;
+      // array vazio explícito → [] (NUNCA spread de array dentro de matriz — colapsa para [[]]);
+      // fixture presente → cópia defensiva da linha.
+      if (!linhaFixture) return [[...([] as Record<string, unknown>[])]];
+      return [[{ ...(linhaFixture as Record<string, unknown>) }]];
+    }
+    if (/FROM deploy_requests dr JOIN tarefas t/i.test(sqlNorm)) {
+      return [[...(fixture.tarefaPrimaria ? [fixture.tarefaPrimaria] : [])]];
+    }
+    if (/^ ?UPDATE motor_postdeploy_verifications/i.test(sqlNorm)) {
+      return [{ affectedRows: fixture.affectedRows ?? 1 }];
+    }
+    return [{}];
+  });
+  const service = Object.create(GerenteAgentesService.prototype) as GerenteAgentesService;
+  (service as unknown as { dbDoMotor: () => Promise<unknown> }).dbDoMotor = async () => ({
+    transaction: async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute }),
+    execute,
+  });
+  return { service, chamadas, execute };
+}
+
+function chamadasPor(regex: RegExp, chamadas: Chamada[]): Chamada[] {
+  return chamadas.filter((c) => regex.test(c.sql.replace(/\s+/g, ' ')));
+}
+
+/** Primeira chamada casada — o `toHaveLength(n)` anterior já garante a existência;
+ * o non-null assertion satisfaz o strict sem repetir guard em cada acesso. */
+function primeiraChamada(chamadas: Chamada[], regex: RegExp): Chamada {
+  const achada = chamadasPor(regex, chamadas)[0];
+  if (!achada) throw new Error(`Nenhuma chamada casa com ${String(regex)}`);
+  return achada;
+}
+
+const atorTeste = { id: '42', nome: 'alexandre@global.com' };
+// reusa a linha padrão da fixture de tx (mesma forma)
+const linhaFailed = linhaFailedPadrao;
+
+describe('GerenteAgentesService — POST refazer verificação pós-deploy (subtarefa 2383)', () => {
+  it('sucesso: failed→pending na MESMA transação com outbox canônico motor.postdeploy e operation log', async () => {
+    const { service, chamadas } = novoServicoComTx({
+      linha: linhaFailed,
+      tarefaPrimaria: { task_id: 'task-p2-1290' },
+    });
+
+    const resultado = await service.refazerVerificacaoPosDeploy(431, atorTeste);
+
+    expect(resultado).toMatchObject({
+      id: 431,
+      batch_id: 'batch-20261215-a',
+      status: 'pending',
+      retry_count: 2,
+      mensagem: {
+        taskId: 'task-p2-1290',
+        fila: 'motor.postdeploy',
+        executionId: 'postdeploy-refazer-batch-20261215-a-2',
+      },
+    });
+    // messageId determinístico de formato uuid (aleatório por chamada)
+    expect(resultado.mensagem.messageId).toMatch(/^[0-9a-f-]{36}$/);
+
+    // (1) tranca a linha ANTES de decidir
+    expect(chamadasPor(/FOR UPDATE/i, chamadas)).toHaveLength(1);
+
+    // (2) UPDATE: só status/updated_at — retry_count e verdict_json NUNCA no SET
+    const update = primeiraChamada(chamadas, /^ ?UPDATE motor_postdeploy_verifications/i);
+    expect(update.sql).toContain("status = 'pending'");
+    expect(update.sql).toContain("AND status = 'failed'");
+    expect(update.sql).not.toMatch(/retry_count/i);
+    expect(update.sql).not.toMatch(/verdict_json/i);
+
+    // (3) outbox: INSERT canônico (espelho outboxInsert.ts) com destino EXPLÍCITO
+    const outboxCall = primeiraChamada(chamadas, /INSERT INTO motor_outbox/i);
+    const outboxSql = outboxCall.sql.replace(/\s+/g, ' ');
+    expect(outboxSql).toContain('destination_queue');
+    expect(outboxSql).toContain('ON DUPLICATE KEY UPDATE message_id = message_id');
+    // tipo é StringChunk literal no SQL (não param); destino/fila são params
+    expect(outboxSql).toContain("'DEPLOY_BATCH_SUCCEEDED'");
+    expect(outboxCall.params).toContain('motor.postdeploy');
+    expect(outboxCall.params).toContain('postdeploy-refazer-batch-20261215-a-2');
+    expect(outboxCall.params).toContain('task-p2-1290');
+    const payload = outboxCall.params.find(
+      (p) => typeof p === 'string' && p.includes('"batchId"'),
+    ) as string;
+    expect(JSON.parse(payload)).toEqual({ batchId: 'batch-20261215-a', retry: true });
+
+    // (4) auditoria da ação humana — fase/outcome/reason_code são StringChunks
+    // literais no SQL; apenas os JSONs de input/result e o taskId são params.
+    const oplogCall = primeiraChamada(chamadas, /INSERT INTO motor_operation_log/i);
+    const oplogSql = oplogCall.sql.replace(/\s+/g, ' ');
+    expect(oplogSql).toContain("'postdeploy_manual_refazer'");
+    expect(oplogSql).toContain("'action'");
+    expect(oplogSql).toContain("'executed'");
+    const atorJson = oplogCall.params.find(
+      (p) => typeof p === 'string' && p.includes('"ator"'),
+    ) as string;
+    expect(JSON.parse(atorJson).ator).toEqual(atorTeste);
+  });
+
+  it('taskId nunca vazio: lote sem deploy_requests usa o batchId como fallback', async () => {
+    const { service, chamadas } = novoServicoComTx({ linha: linhaFailed, tarefaPrimaria: null });
+    const resultado = await service.refazerVerificacaoPosDeploy(431, atorTeste);
+    expect(resultado.mensagem.taskId).toBe('batch-20261215-a');
+    const outbox = primeiraChamada(chamadas, /INSERT INTO motor_outbox/i);
+    expect(outbox.params).toContain('batch-20261215-a');
+  });
+
+  it('execution_id bounded ≤200 BYTES mesmo com batch_id gigante (regra MySQL: bytes, não chars)', async () => {
+    const batchGigante = `b-${'á'.repeat(260)}`; // 2 bytes/char → estoura 200 fácil
+    const { service } = novoServicoComTx({ linha: { ...linhaFailed, batch_id: batchGigante } });
+    const resultado = await service.refazerVerificacaoPosDeploy(431, atorTeste);
+    const bytes = Buffer.byteLength(resultado.mensagem.executionId, 'utf8');
+    expect(bytes).toBeLessThanOrEqual(200);
+    // início (prefixo lido pelo predicate HUMAN_REDO_SQL) preservado
+    expect(resultado.mensagem.executionId.startsWith('postdeploy-refazer-')).toBe(true);
+  });
+
+  it('409 quando status != failed — NENHUM write (update/outbox/operation log) acontece', async () => {
+    const { service, chamadas } = novoServicoComTx({
+      linha: { ...linhaFailed, status: 'consistent' },
+    });
+    await expect(service.refazerVerificacaoPosDeploy(431, atorTeste)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(chamadasPor(/UPDATE motor_postdeploy_verifications/i, chamadas)).toHaveLength(0);
+    expect(chamadasPor(/INSERT INTO motor_outbox/i, chamadas)).toHaveLength(0);
+    expect(chamadasPor(/INSERT INTO motor_operation_log/i, chamadas)).toHaveLength(0);
+  });
+
+  it('404 quando a verificação não existe — nenhum write', async () => {
+    const { service, chamadas } = novoServicoComTx({ linha: null });
+    await expect(service.refazerVerificacaoPosDeploy(999, atorTeste)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(chamadas).toHaveLength(1); // apenas o SELECT FOR UPDATE (restaurado)
+  });
+
+  it('400 para id inválido antes de tocar o banco', async () => {
+    const { service, chamadas } = novoServicoComTx({});
+    await expect(service.refazerVerificacaoPosDeploy(0, atorTeste)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(service.refazerVerificacaoPosDeploy(1.5, atorTeste)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(chamadas).toHaveLength(0);
+  });
+
+  it('corrida: UPDATE com affectedRows=0 (outro pedido venceu) → 409 sem publicar mensagem', async () => {
+    const { service, chamadas } = novoServicoComTx({
+      linha: linhaFailed,
+      tarefaPrimaria: { task_id: 'task-p2-1290' },
+      affectedRows: 0,
+    });
+    await expect(service.refazerVerificacaoPosDeploy(431, atorTeste)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(chamadasPor(/INSERT INTO motor_outbox/i, chamadas)).toHaveLength(0);
+    expect(chamadasPor(/INSERT INTO motor_operation_log/i, chamadas)).toHaveLength(0);
+  });
+
+  it('fila respeita MOTOR_POSTDEPLOY_QUEUE (mesma resolução do verifier)', async () => {
+    const anterior = process.env.MOTOR_POSTDEPLOY_QUEUE;
+    process.env.MOTOR_POSTDEPLOY_QUEUE = ' motor.postdeploy.canary ';
+    try {
+      const { service } = novoServicoComTx({ linha: linhaFailed });
+      const resultado = await service.refazerVerificacaoPosDeploy(431, atorTeste);
+      expect(resultado.mensagem.fila).toBe('motor.postdeploy.canary');
+    } finally {
+      if (anterior === undefined) delete process.env.MOTOR_POSTDEPLOY_QUEUE;
+      else process.env.MOTOR_POSTDEPLOY_QUEUE = anterior;
+    }
   });
 });
