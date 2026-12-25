@@ -72,6 +72,18 @@ GETs e `@Roles('admin', 'gerente')` no POST.
    persistido. As rotas expõem o `raw` INTEGRAL (quebras preservadas) para a UI
    mostrar o badge "não parseável" — sem reconstruir nem truncar. Coberto por
    teste de regressão no spec do service.
+10. **Refazer manual NÃO depende da janela de 48h do scan (decisão registrada,
+   subtarefa 2385 — validação ponta-a-ponta).** A varredura periódica do
+   PostDeployVerifier só alcança `deploy_batches` `succeeded` concluídos nas
+   últimas 48h; o endpoint `POST .../:id/refazer` **não consulta**
+   `deploy_batches.finished_at` — ele opera sobre a linha de verificação
+   (`motor_postdeploy_verifications.id`) e publica a mensagem de retry
+   diretamente no outbox com `timestamp NOW()`. Consequência: um lote mais
+   velho que 48h pode ser refeito pelo botão; a mensagem nasce fresca e o
+   predicate `HUMAN_REDO_SQL` (cuja janela de 48h se aplica à LINHA DO OUTBOX
+   criada pelo clique, não ao batch) casa no mesmo tick como rede de segurança
+   se o processo morrer antes da entrega. Não há, portanto, estado "refazer
+   indisponível por idade do lote".
 
 ## Endpoints
 
@@ -231,6 +243,30 @@ decisão 8, sem intervenção manual.
   predicate `HUMAN_REDO_SQL` + inclusão nos dois WHEREs do
   `resumePendingRetries` (subtarefa 2383); restante inalterado.
 - `projects/gerenteagentes/motor-v3/test/postdeploy-human-redo-refazer-mysql.test.ts`
+
+## Validação ponta-a-ponta (subtarefa 2385, 2026-12-25)
+
+Fluxo completo demonstrado contra MySQL real (scratch) e specs:
+
+1. `failed` na tela → botão "refazer" visível SOMENTE em linha `failed` e POST
+   na rota (`screens/__tests__/VerificacoesPosDeployScreen.test.tsx`, 21/21);
+2. endpoint → transação `failed→pending` + INSERT no outbox
+   (`destination_queue='motor.postdeploy'`, `timestamp NOW()`) + registro em
+   `motor_operation_log` (phase `'action'`, reason_code
+   `'postdeploy_manual_refazer'`, ator + evidência; 409/404 não escrevem) —
+   specs do service/controller (33/33);
+3. fila → consumidor: claim CAS `pending→running` (`claimRetryVerification`),
+   duplicata de mensagem não duplica execução, nova verificação persiste veredito
+   (`postdeploy-human-redo-refazer-mysql.test.ts` itens a–e, MySQL real);
+4. retomada: `resumePendingRetries` via `HUMAN_REDO_SQL` no mesmo tick, sem
+   janela stale e sem depender da idade do batch (decisão 10); lease viva
+   protege execução em curso.
+
+Gate da entrega no worktree 2385/a1: api `__tests__` verificação 33/33, tela
+21/21, motor-v3 `postdeploy-*` completo 31 arquivos/239 casos ✓ (inclui as
+suítes `-mysql`), `tsc --noEmit` limpo em motor-v3 e database; erros residuais
+em `projects/gerenteagentes`/`apps/api` são pré-existentes em specs não
+relacionadas (chat-outbox, realtime-mutation-boundary, aprovacao).
   — regressão com MySQL real: claim CAS/duplicatas, retomada imediata da linha
   do refazer, forma veredito NULL, controle negativo e proteção de lease viva.
 - `projects/gerenteagentes/api/__tests__/gerenteagentes.service.verificacoes-pos-deploy.spec.ts`
