@@ -769,6 +769,34 @@ export const motorSubtaskReviews = mysqlTable("motor_subtask_reviews", {
 }))
 
 /**
+ * Reversões formalizadas de entregas deployadas (task
+ * reversao-formalizada-tarefas-deployadas-1, subtarefa 2373/1, migration 0144).
+ * Espelho do DDL em projects/gerenteagentes/migrations/0144_reversoes_registradas.sql.
+ * Registro do FATO (quem, quando, motivo, sha opcional) — reversão registrada
+ * != rollback técnico executado pela app; nenhum caminho desta camada executa
+ * deploy. `tarefa_id`/`subtarefa_id` são referência LÓGICA (sem FK física,
+ * precedente 0119/0136) com tipo espelhado nos PKs referenciados.
+ */
+export const reversoesRegistradas = mysqlTable("reversoes_registradas", {
+  id: bigint("id", { mode: "number", unsigned: true })
+    .primaryKey()
+    .autoincrement(),
+  tarefaId: bigint("tarefa_id", { mode: "number", unsigned: true }).notNull(),
+  /** NULL = reversão da tarefa inteira; preenchido = de uma subtarefa específica. */
+  subtarefaId: bigint("subtarefa_id", { mode: "number", unsigned: true }),
+  /** Justificativa do registro — preservada exatamente como recebida. */
+  motivo: text("motivo").notNull(),
+  /** Commit/sha associado quando houver (revert na integração, tag, etc.). */
+  commitSha: varchar("commit_sha", { length: 64 }),
+  /** Quem registrou: texto livre do payload ou identidade autenticada. */
+  registrador: varchar("registrador", { length: 255 }),
+  createdAt: datetime("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+}, (table) => ({
+  tarefaIdx: index("idx_reversoes_tarefa").on(table.tarefaId),
+  createdAtIdx: index("idx_reversoes_created_at").on(table.createdAt),
+}))
+
+/**
  * Histórico persistente de sessões do analista no nível da tarefa.
  * Permite consultar a sessão do analista mesmo após a sessão operacional ser apagada.
  * Suporta múltiplas sessões por tarefa (escalonamento) com ordenação determinística.

@@ -8,6 +8,15 @@
 - Normalização de nomes de modelo: `MODELOS-NOME-CANONICO-NORMALIZACAO.md`
 - Contrato da API: `CONTRATOS_API.md` §9
 
+**Cross-reference (2026-12-25, tarefa `reversao-formalizada-tarefas-deployadas-1`):**
+as taxas de sobrevivência exibidas aqui são medidas sobre revisões cujo outcome
+foi reconciliado pelo V7; a partir de **2026-12-25** existe caminho formalizado na
+própria app para registrar reversões (`reversoes_registradas`, sinal
+`registered_reversal`) com reavaliação imediata — ver §8 e o registro vivo em §7
+de `REVISAO-ANALISTA-SUBTAREFAS.md`. Análise histórica deve tratar 2026-12-25 como
+data de corte (marco inicial da cobertura completa); nada neste documento foi
+reescrevido.
+
 ## 1. Objetivo
 
 Responder, com números visíveis no painel, a pergunta calibral do V8 (§4 do desenho):

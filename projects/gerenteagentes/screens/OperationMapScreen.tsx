@@ -16,7 +16,7 @@ import { useTheme } from "@mui/material/styles"
 import {
   AddTaskRounded, CloseRounded, CodeRounded, DashboardRounded, DeleteRounded, EditRounded, ExpandMoreRounded, ExpandLessRounded, HourglassBottomRounded,
   LockOpenRounded, PauseRounded, PlayArrowRounded, PsychologyRounded, ReplayRounded,
-  SendRounded, VisibilityRounded,
+  SendRounded, UndoRounded, VisibilityRounded,
 } from "@mui/icons-material"
 import { DynamicForm } from "@biblioteca-global/ui"
 import type { DynamicField, DynamicFormValues } from "@biblioteca-global/ui"
@@ -356,6 +356,14 @@ export default function OperationMapScreen() {
   const [detailMinimized, setDetailMinimized] = useState(false)
   const [codeViewerOpen, setCodeViewerOpen] = useState(false)
   const [funcionalidadesOpen, setFuncionalidadesOpen] = useState(false)
+  // Registro formal de reversão (tarefa reversao-formalizada-tarefas-deployadas-1):
+  // estado do modal + feedback. Puramente aditivo — nenhum contrato existente muda.
+  const [reversaoOpen, setReversaoOpen] = useState(false)
+  const [reversaoMotivo, setReversaoMotivo] = useState("")
+  const [reversaoCommitSha, setReversaoCommitSha] = useState("")
+  const [reversaoSaving, setReversaoSaving] = useState(false)
+  const [reversaoError, setReversaoError] = useState<string | null>(null)
+  const [reversaoFeedback, setReversaoFeedback] = useState<string | null>(null)
   // Largura redimensionável do painel de detalhe (tarefa 1118): a mesma largura
   // vale para a coluna larga e para o Drawer; persistida em localStorage.
   const detailResize = useDetailPanelResize(480)
@@ -1071,6 +1079,38 @@ export default function OperationMapScreen() {
       setAcaoTarefa(null)
     }
   }, [bundle, acaoTarefa])
+  /**
+   * Registra formalmente a reversão de uma tarefa já entregue
+   * (POST /gerenteagentes/tarefas/:id/reversoes — contrato da seq 2).
+   * Apenas registra o fato: NÃO executa deploy, rollback nem qualquer
+   * mutação git/enqueue. Motivo é obrigatório no cliente (sem motivo não
+   * chama a API); commit/sha é opcional e validado como hex ≤64 antes do
+   * envio. A reavaliação imediata dos outcomes das revisões acontece no
+   * servidor (seq 3) a partir deste registro.
+   */
+  const registrarReversao = useCallback(async () => {
+    if (!bundle || selectedId === "" || reversaoSaving) return
+    const motivo = reversaoMotivo.trim()
+    if (!motivo) { setReversaoError("Informe o motivo da reversão — ele é obrigatório."); return }
+    const sha = reversaoCommitSha.trim()
+    if (sha !== "" && !/^[0-9a-fA-F]{1,64}$/.test(sha)) { setReversaoError("commit/sha deve ser hexadecimal com até 64 caracteres."); return }
+    setReversaoSaving(true)
+    setReversaoError(null)
+    try {
+      const resultado = await bundle.http.request<{ id?: number; duplicado?: boolean }>("POST", `/gerenteagentes/tarefas/${selectedId}/reversoes`, { body: { motivo, ...(sha !== "" ? { commit_sha: sha } : {}) }, auth: "access" })
+      const sufixo = typeof resultado?.id === "number" ? ` (registro #${resultado.id})` : ""
+      setReversaoFeedback(resultado?.duplicado
+        ? `Esta reversão já estava registrada${sufixo} — nada novo foi gravado.`
+        : `Reversão registrada${sufixo}. A reavaliação dos outcomes das revisões desta tarefa será disparada no servidor.`)
+      setReversaoOpen(false)
+      setReversaoMotivo("")
+      setReversaoCommitSha("")
+    } catch (e) {
+      setReversaoError(e instanceof Error ? e.message : "Erro ao registrar a reversão.")
+    } finally {
+      setReversaoSaving(false)
+    }
+  }, [bundle, selectedId, reversaoMotivo, reversaoCommitSha, reversaoSaving])
   const confirmarDeploy = useCallback(async (id: number) => {
     if (!bundle || !window.confirm("Confirmar que o deploy foi realizado com sucesso?")) return
     setError(null)
@@ -1108,6 +1148,8 @@ export default function OperationMapScreen() {
       <Button size="small" variant="text" startIcon={<EditRounded />} onClick={() => setEditOpen(true)}>Editar</Button>
       <Button size="small" variant="text" startIcon={<PsychologyRounded />} onClick={() => void openSessions()}>Sessões</Button>
       {(detail?.exists || status === "completed") && <Button size="small" variant="text" startIcon={<CodeRounded />} onClick={() => setCodeViewerOpen(true)}>Ver código</Button>}
+      {/* Ação discreta de registro formal de reversão — puramente aditiva; não dispara deploy. */}
+      <Tooltip title="Registra que esta entrega foi revertida (não executa rollback nem deploy)"><span><Button size="small" variant="text" color="warning" startIcon={<UndoRounded />} disabled={selectedId === ""} onClick={() => { setReversaoError(null); setReversaoFeedback(null); setReversaoOpen(true) }} data-testid="btn-marcar-revertida">Marcar como revertida</Button></span></Tooltip>
     </Stack>
   )
 
@@ -1727,6 +1769,26 @@ export default function OperationMapScreen() {
   <Dialog open={editOpen} onClose={() => !editLoading && setEditOpen(false)} fullWidth maxWidth="md"><DialogTitle>Editar tarefa</DialogTitle><DialogContent>{editError && <Alert severity="error">{editError}</Alert>}{selected && <DynamicForm key={selected.id} fields={editFields} initialValues={{ titulo: selected.titulo, descricao: selected.descricao ?? "", tipo: selected.tipo ?? "desenvolvimento", dependsOnTaskIds: selected.dependsOnTaskIds ?? detail?.task?.dependsOnTaskIds ?? (selected.dependsOnTaskId != null ? [selected.dependsOnTaskId] : []) }} loading={editLoading} actionState="update" submitLabel="Salvar alterações" onSubmit={editTask} onCancel={() => setEditOpen(false)} />}</DialogContent></Dialog>
   <Dialog open={sessionOpen} onClose={() => !sessionLoading && setSessionOpen(false)} fullWidth maxWidth="lg"><DialogTitle>{sessionTitle}</DialogTitle><DialogContent>{sessionLoading && <CircularProgress size={22} />}{sessionError && <Alert severity="error">{sessionError}</Alert>}{!sessionLoading && !sessionError && !sessions.length && <Typography color="text.secondary">Nenhuma sessão disponível.</Typography>}{sessions.map((session, index) => <Paper key={session.sessionKey} variant="outlined" sx={{ p: 1.5, mb: 1.5 }}><Stack direction="row" spacing={1} alignItems="center"><Typography fontWeight={700}>{session.model ?? `Sessão ${index + 1}`}</Typography>{session.status && <Chip size="small" label={session.status} />}</Stack><Box component="pre" onScroll={event => handleSessionScroll(event, session)} sx={{ whiteSpace: "pre-wrap", maxHeight: "45vh", overflow: "auto", bgcolor: "action.hover", p: 1 }}>{session.messages.items.slice().sort((a, b) => b.sequenceNumber - a.sequenceNumber).map(m => `[${m.role}]\n${m.text}\n`).join("\n")}</Box>{sessionPageErrors[session.sessionKey] && <Alert severity="error" sx={{ mt: 1 }}>{sessionPageErrors[session.sessionKey]}</Alert>}{sessionPageLoading.has(session.sessionKey) && <Stack direction="row" spacing={1} alignItems="center" sx={{ mt: 1 }}><CircularProgress size={16} /><Typography variant="caption">Carregando mensagens…</Typography></Stack>}</Paper>)}</DialogContent></Dialog>
   <Dialog open={editSubOpen} onClose={() => !editSubLoading && setEditSubOpen(false)} fullWidth maxWidth="md"><DialogTitle>Editar subtarefa</DialogTitle><DialogContent>{editSubError && <Alert severity="error">{editSubError}</Alert>}{editingSub && <DynamicForm key={editingSub.id} fields={editSubFields} initialValues={{ titulo: editingSub.titulo, status: editingSub.status, seq: editingSub.seq, scope: editingSub.scope ?? "", acceptance_criteria: criteria(editingSub.acceptanceCriteria).join("\n"), resultado: editingSub.resultado ?? "", dependsOnSubtaskId: editingSub.dependsOnSubtaskId ?? "" }} loading={editSubLoading} actionState="update" submitLabel="Salvar alterações" onSubmit={saveSubtask} onCancel={() => setEditSubOpen(false)} />}</DialogContent></Dialog>
+
+  {/* Modal de registro formal de reversão (tarefa reversao-formalizada-tarefas-deployadas-1). */}
+  <Dialog open={reversaoOpen} onClose={() => !reversaoSaving && setReversaoOpen(false)} fullWidth maxWidth="sm">
+    <DialogTitle>Marcar tarefa como revertida</DialogTitle>
+    <DialogContent>
+      {reversaoError && <Alert severity="error" sx={{ mb: 1 }} data-testid="reversao-error">{reversaoError}</Alert>}
+      <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>Registra o fato de a entrega desta tarefa ter sido revertida. Não executa deploy, rollback nem qualquer alteração no repositório — apenas registra quem/quando/motivo e dispara a reavaliação das revisões no servidor.</Typography>
+      <Stack spacing={1.5}>
+        <TextField required label="Motivo da reversão" multiline minRows={2} maxRows={6} value={reversaoMotivo} onChange={event => setReversaoMotivo(event.target.value)} disabled={reversaoSaving} inputProps={{ "data-testid": "reversao-motivo", maxLength: 8000 }} />
+        <TextField label="Commit/sha (opcional)" value={reversaoCommitSha} onChange={event => setReversaoCommitSha(event.target.value)} disabled={reversaoSaving} helperText="Hexadecimal, até 64 caracteres" inputProps={{ "data-testid": "reversao-commit-sha", maxLength: 64 }} />
+        <Stack direction="row" spacing={1} justifyContent="flex-end">
+          <Button onClick={() => setReversaoOpen(false)} disabled={reversaoSaving}>Cancelar</Button>
+          <Button variant="contained" color="warning" startIcon={reversaoSaving ? <CircularProgress size={16} /> : undefined} disabled={reversaoSaving || selectedId === ""} onClick={() => void registrarReversao()} data-testid="btn-confirmar-reversao">Registrar reversão</Button>
+        </Stack>
+      </Stack>
+    </DialogContent>
+  </Dialog>
+
+  {/* Feedback de sucesso do registro de reversão — dispensável após leitura. */}
+  {reversaoFeedback && <Alert severity="success" sx={{ position: "fixed", bottom: 16, left: 16, zIndex: 1400, maxWidth: 520 }} onClose={() => setReversaoFeedback(null)} data-testid="reversao-feedback">{reversaoFeedback}</Alert>}
 
   {/* TaskCodeViewer — modal fullscreen dentro do espaço livre */}
   {selected && (
