@@ -5,10 +5,10 @@
  * legado. O mapa é apenas outra representação: nenhuma ação de negócio mora
  * em TaskFlowMap.
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   Alert, Box, Button, Chip, CircularProgress, Dialog, DialogContent, DialogTitle,
-  Divider, Drawer, IconButton, Paper, Stack, Tab, Table, TableBody, TableCell,
+  Checkbox, FormControlLabel, Divider, Drawer, IconButton, Paper, Stack, Tab, Table, TableBody, TableCell,
   TableHead, TableRow, Tabs, TextField, Tooltip, Typography,
   LinearProgress, useMediaQuery,
 } from "@mui/material"
@@ -263,6 +263,46 @@ function applyTaskUpdate(task: Task, payload: Record<string, unknown>, occurredA
 }
 
 function eventLabel(type: string) { return ({ task_started: "Tarefa iniciada", task_completed: "Tarefa concluída", task_deployada: "Deploy realizado", task_status_changed: "Status alterado", task_blocked_baseline: "Bloqueada na triagem", subtask_started: "Subtarefa iniciada", subtask_delivered: "Subtarefa entregue", subtask_verified: "Subtarefa verificada", model_escalated: "Modelo escalado" } as Record<string, string>)[type] ?? type }
+
+// ── Camada 2c (cockpit-v2-migracao-1, subtarefa 4): sub-abas do cockpit ─────
+// As sub-abas execução/logs/chat da tela real seguem o vocabulário visual do
+// cockpit mas consomem exclusivamente os canais do V1: chat via
+// GET/POST /gerenteagentes/tarefas/:id/chat (lista integral com delivery state
+// por mensagem), logs via GET /tarefas/:id/operacoes-motor e histórico via
+// events do motor-detail. operation-map-v2-data.ts é só referência visual e
+// não é importado pela rota real (guarda estática nos testes da subtarefa).
+const CHAT_PAGE_SIZE = 30
+const CHAT_TOP_TRIGGER_PX = 48
+const AGENT_CHAT_ROLES = ["assistant", "agent", "analyst"]
+const CHAT_GRADIENT_USER = "linear-gradient(90deg, rgba(14,165,233,0.25), rgba(37,99,235,0.25))"
+
+/** Ruído operacional: atualizações de atividade/heartbeat sem sinal para leitura humana. */
+function isActivityNoiseOperation(operation: MotorOperation): boolean {
+  const marker = `${operation.messageType ?? ""} ${operation.phase ?? ""} ${operation.commandCode ?? ""}`.toLowerCase()
+  return marker.includes("activity.updated") || marker.includes("activity_updated") || marker.includes("heartbeat")
+}
+
+/** Rótulo de entrega (delivery state de tarefa_chat_entregas) vindo no GET /chat real. */
+function chatDeliveryLabel(message: ChatMessage): { text: string; color: string } | null {
+  const state = (message.deliveryState ?? "").trim()
+  if (!state) return null
+  if (state === "delivered") return { text: "Entregue", color: "#6EE7B7" }
+  if (state === "pending") return { text: "Enviando…", color: "#7DD3FC" }
+  if (state === "failed") return { text: message.deliveryError ? `Falhou: ${message.deliveryError}` : "Falhou", color: "#FCA5A5" }
+  if (state === "cancelled") return { text: "Entrega cancelada", color: "#FCD34D" }
+  return { text: state, color: "#94A3B8" }
+}
+
+/** Barra de sub-abas no estilo das abas do painel secundário do cockpit. */
+const COCKPIT_SUBTABS_SX = {
+  px: 1,
+  flexShrink: 0,
+  background: COCKPIT_SPLIT_PANEL.secondaryBarBackground,
+  "& .MuiTabs-indicator": { backgroundColor: "#38BDF8", height: 2 },
+  "& .MuiTab-root": { color: COCKPIT_SPLIT_PANEL.tab.text, fontSize: 12.5, fontWeight: 600, letterSpacing: .2, minHeight: 42 },
+  "& .MuiTab-root:hover": { color: COCKPIT_SPLIT_PANEL.tab.hoverText },
+  "& .Mui-selected": { color: "#FFFFFF !important" },
+} as const
 function criteria(value: unknown): string[] { if (Array.isArray(value)) return value.map(String); if (typeof value !== "string" || !value.trim()) return []; try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.map(String) : [value] } catch { return value.split("\n").filter(Boolean) } }
 
 export default function OperationMapScreen() {
@@ -295,6 +335,12 @@ export default function OperationMapScreen() {
   // ref é sincronizado após a definição de openTask no corpo do componente).
   const openTaskRef = useRef<((id: number, options?: { resetTab?: boolean }) => void) | null>(null)
   const chatHistoryRef = useRef<HTMLDivElement | null>(null)
+  // Camada 2c: cursor da janela do chat (rolagem infinita sobre a lista real
+  // do GET /chat) e filtro de ruído da sub-aba "Atividade & Logs" (padrão
+  // limpo, como na maquete).
+  const [chatWindow, setChatWindow] = useState(CHAT_PAGE_SIZE)
+  const [logsCleanNoise, setLogsCleanNoise] = useState(true)
+  const chatScrollAnchorRef = useRef<{ height: number; top: number } | null>(null)
 
   const renderSubtaskExecutionInfo = (sub: MotorSubtask) => <>
     {sub.blockInfo?.reason && <Alert severity="error" data-testid={`subtask-block-${sub.seq}`} sx={{ mt: 1, py: 0, overflowWrap: "anywhere" }}>
@@ -509,6 +555,29 @@ export default function OperationMapScreen() {
     const element = chatHistoryRef.current
     if (element) element.scrollTop = element.scrollHeight
   }, [tab, chat])
+
+  // Camada 2c: trocar de tarefa reinicia o cursor da janela (a lista exibida é
+  // sempre a da tarefa selecionada, carregada por loadChat).
+  useEffect(() => { setChatWindow(CHAT_PAGE_SIZE) }, [selectedId])
+
+  // Rolar o histórico ao topo avança o cursor: a janela ganha mais
+  // CHAT_PAGE_SIZE mensagens reais já carregadas (o GET /chat devolve a lista
+  // integral; nenhuma fonte nova é inventada), preservando a posição de leitura.
+  const handleChatScroll = useCallback((event: React.UIEvent<HTMLElement>) => {
+    const element = event.currentTarget
+    if (element.scrollTop > CHAT_TOP_TRIGGER_PX) return
+    if (chatWindow >= chat.length) return
+    chatScrollAnchorRef.current = { height: element.scrollHeight, top: element.scrollTop }
+    setChatWindow(prev => Math.min(prev + CHAT_PAGE_SIZE, chat.length))
+  }, [chat.length, chatWindow])
+
+  useLayoutEffect(() => {
+    const anchor = chatScrollAnchorRef.current
+    const element = chatHistoryRef.current
+    if (!anchor || !element) return
+    chatScrollAnchorRef.current = null
+    element.scrollTop = element.scrollHeight - anchor.height + anchor.top
+  }, [chatWindow])
 
   // Durações são uma leitura sob demanda: não participam da carga da lista nem
   // da reconciliação geral do detalhe. A aba é preservada ao trocar de tarefa,
@@ -1009,6 +1078,88 @@ export default function OperationMapScreen() {
     </Stack>
   )
 
+  // ── Camada 2c: sub-abas execução/logs/chat com dados reais do V1 ──────────
+  // As funções abaixo substituem os dois blocos inline (coluna larga e Drawer)
+  // por uma única implementação por aba — a mesma ref/estado atende as duas
+  // apresentações, que nunca montam juntas (comportamento preservado do V1).
+  const renderChatTab = () => {
+    const chatStart = Math.max(0, chat.length - chatWindow)
+    const visibleChat = chat.slice(chatStart)
+    return (
+      <Stack spacing={1.5}>
+        <Stack direction="row" spacing={.75} flexWrap="wrap" useFlexGap>
+          <Chip size="small" color={status === "awaiting_interaction" ? "warning" : "default"} label={status === "awaiting_interaction" ? "Aguardando você" : chatWaiting ? "Checkpoint pendente" : "Pronto para conversar"} />
+          {status !== "awaiting_interaction" && <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>Mensagens durante a execução serão entregues no próximo checkpoint seguro.</Typography>}
+        </Stack>
+        <Box ref={chatHistoryRef} data-testid="operation-chat-history" onScroll={handleChatScroll} sx={{ minHeight: 160, maxHeight: isWideScreen ? "40vh" : "55vh", overflow: "auto", display: "flex", flexDirection: "column", gap: 1, p: 1, bgcolor: "rgba(7,10,18,0.60)", border: "1px solid rgba(148,163,184,0.15)", borderRadius: 2 }}>
+          {chatStart > 0 && <Typography variant="caption" display="block" align="center" data-testid="operation-chat-cursor" sx={{ fontFamily: "monospace", color: COCKPIT_SPLIT_PANEL.tab.text }}>Exibindo as {visibleChat.length} mensagens mais recentes de {chat.length} — role para cima para abrir as anteriores.</Typography>}
+          {chatLoading && <CircularProgress size={22} />}
+          {chatError && <Alert severity="error">{chatError}</Alert>}
+          {!chatLoading && !chat.length && !chatError && <Typography color="text.secondary" align="center">Nenhuma mensagem ainda.</Typography>}
+          {visibleChat.map(message => {
+            const isAgent = AGENT_CHAT_ROLES.includes(message.role)
+            const delivery = chatDeliveryLabel(message)
+            return (
+              <Box key={message.id} data-testid={`operation-chat-message-${message.id}`} sx={{ alignSelf: isAgent ? "flex-start" : "flex-end", maxWidth: "90%", px: 1.5, pt: 1, pb: .75, borderRadius: 2, ...(isAgent ? { borderTopLeftRadius: 4, bgcolor: "#151E32", border: "1px solid rgba(148,163,184,0.20)", color: "#E2E8F0" } : { borderTopRightRadius: 4, background: CHAT_GRADIENT_USER, border: "1px solid rgba(56,189,248,0.40)", color: "#FFFFFF" }) }}>
+                <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{normalizeChatContent(message.texto)}</Typography>
+                <Typography variant="caption" component="div" data-testid={`operation-chat-meta-${message.id}`} sx={{ fontFamily: "monospace", fontSize: 10, mt: .5, textAlign: isAgent ? "left" : "right", color: isAgent ? "#94A3B8" : "rgba(186,230,253,0.85)" }}>
+                  {formatarDataHora(message.createdAt, timezone)} · {isAgent ? "Agente" : "Você"}{delivery && <Box component="span" data-testid={`operation-chat-delivery-${message.id}`} sx={{ color: delivery.color, ml: .5 }}>· {delivery.text}</Box>}
+                </Typography>
+              </Box>
+            )
+          })}
+        </Box>
+        {chatWaiting && <Typography variant="caption" color="text.secondary">Mensagem aguardando resposta do agente…</Typography>}
+        {realtime !== "open" && <Typography variant="caption" color="warning.main">Tempo real indisponível; tentando reconectar…</Typography>}
+        <Stack direction="row" spacing={1} alignItems="flex-start">
+          <TextField fullWidth multiline minRows={2} maxRows={5} placeholder="Conversar com o agente…" value={chatInput} disabled={chatSending} onChange={e => setChatInput(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendChat() } }} inputProps={{ "data-testid": "operation-chat-input", maxLength: 8000 }} helperText={`${chatInput.length}/8000 · Ctrl+Enter para enviar`} />
+          <Stack spacing={.75}>
+            <Button variant="contained" disabled={!chatInput.trim() || chatSending} onClick={() => void sendChat()} startIcon={chatSending ? <CircularProgress size={16} /> : <SendRounded />}>Enviar</Button>
+            <Button size="small" variant="outlined" disabled={!chatInput.trim() || chatSending || status === "awaiting_interaction"} onClick={() => void sendChat("solicitar_pausa")} startIcon={<PauseRounded />}>Pausar e conversar</Button>
+            {status === "awaiting_interaction" && <Button size="small" variant="outlined" disabled={chatSending} onClick={() => void resumeInteraction()} startIcon={<ReplayRounded />}>Retomar execução</Button>}
+          </Stack>
+        </Stack>
+      </Stack>
+    )
+  }
+
+  const renderLogsTab = () => {
+    // "Atividade & Logs" do cockpit com dados reais: linhas vindas de
+    // GET /tarefas/:id/operacoes-motor e toggle de limpeza de ruído
+    // (motor.activity.updated/heartbeat) no padrão da maquete.
+    const visibleOperations = logsCleanNoise ? operations.filter(operation => !isActivityNoiseOperation(operation)) : operations
+    const hiddenCount = operations.length - visibleOperations.length
+    return (
+      <Stack spacing={.75}>
+        <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between" flexWrap="wrap" useFlexGap>
+          <Typography variant="caption" color="text.secondary">Eventos do Motor v3 desta tarefa — {operations.length} registro(s){hiddenCount ? `, ${hiddenCount} oculto(s) pela limpeza de ruído` : ""}.</Typography>
+          <FormControlLabel data-testid="operation-logs-noise-toggle" control={<Checkbox size="small" checked={logsCleanNoise} onChange={event => setLogsCleanNoise(event.target.checked)} inputProps={{ "aria-label": "Limpar ruído de eventos" }} />} label={<Typography variant="caption" sx={{ alignSelf: "center" }}>Limpar ruído de eventos (<Box component="span" sx={{ fontFamily: "monospace", fontSize: 10, color: COCKPIT_SPLIT_PANEL.tab.text }}>motor.activity.updated</Box>)</Typography>} />
+        </Stack>
+        {visibleOperations.map(operation => (
+          <Box key={`${operation.operationId}-${operation.sequence}`} data-testid={`operation-log-row-${operation.operationId}-${operation.sequence}`} sx={{ px: 1.25, py: 1, borderBottom: "1px solid rgba(148,163,184,0.10)" }}>
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+              <Typography variant="caption" sx={{ fontFamily: "monospace", color: "#94A3B8" }}>{formatarDataHora(operation.createdAt, timezone)}</Typography>
+              <Chip size="small" label={`${operation.phase} / ${operation.outcome}`} sx={{ height: "auto", borderRadius: "999px", bgcolor: "#151E32", color: "#7DD3FC", "& .MuiChip-label": { px: 1, fontSize: 11, fontFamily: "monospace" } }} />
+              <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{operation.commandCode ?? operation.messageType}{operation.actionCode ? ` → ${operation.actionCode}` : ""}{operation.primitiveCode ? ` → ${operation.primitiveCode}` : ""}</Typography>
+            </Stack>
+            {operation.policyCode && <Typography variant="caption" display="block">Política: {operation.policyCode} v{operation.policyVersion ?? 1}</Typography>}
+            {operation.reasonCode && <Typography variant="caption" display="block" color="warning.main">Motivo: {operation.reasonCode}</Typography>}
+            {operation.resultJson && <Typography variant="caption" display="block" color="text.secondary">{JSON.stringify(operation.resultJson).slice(0, 300)}</Typography>}
+          </Box>
+        ))}
+        {!visibleOperations.length && <Typography color="text.secondary">{operations.length ? "Nenhum evento além do ruído de atividade." : "Nenhuma operação do Motor v3 registrada."}</Typography>}
+      </Stack>
+    )
+  }
+
+  const renderHistoryTab = () => (
+    <Stack spacing={.75}>{(detail?.events ?? []).slice().reverse().map((event, index) => <Typography key={`${event.at}-${index}`} variant="body2" sx={{ borderBottom: "1px solid rgba(148,163,184,0.08)", pb: .5 }}>{formatarDataHora(event.at, timezone)} · {eventLabel(event.type)}</Typography>)}{!detail?.events?.length && <Typography color="text.secondary">Nenhum histórico disponível.</Typography>}</Stack>
+  )
+
+  const renderExecutionTab = () => (
+    <Stack spacing={1}>{subtasks.map(sub => <Paper key={sub.seq} variant="outlined" sx={{ p: 1.25 }}><Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" useFlexGap sx={{ rowGap: 0.5 }}><Box sx={{ flex: 1, minWidth: 0 }}><Typography variant="body2" fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{sub.seq}. {sub.id != null ? `[#${sub.id}] ` : ""}{sub.title}</Typography>{sub.scope && <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{sub.scope}</Typography>}<Typography variant="caption" display="block" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>Critérios: {criteria(sub.acceptanceCriteria).length} · Entregas: {sub.deliverCount ?? 0}{sub.workspaceStatus ? ` · Workspace: ${sub.workspaceStatus}` : ""}</Typography></Box><Stack direction="row" spacing={.5} alignItems="center" flexShrink={0} sx={{ ml: "auto" }}><Chip size="small" label={taskStatusLabel(sub.status)} color={taskStatusColor(sub.status)} />{sub.deliveryHistory?.length ? <IconButton size="small" aria-label="Ver histórico de entregas" onClick={() => setExpandedHistory(old => { const next = new Set(old); if (next.has(sub.seq)) next.delete(sub.seq); else next.add(sub.seq); return next })}>{expandedHistory.has(sub.seq) ? <ExpandLessRounded /> : <ExpandMoreRounded />}</IconButton> : null}<IconButton size="small" aria-label={`Editar subtarefa ${sub.seq}`} onClick={() => { const db = dbSubtasks.find(item => item.seq === sub.seq); if (db) { setEditingSub(db); setEditSubError(null); setEditSubOpen(true) } }}><EditRounded /></IconButton><IconButton size="small" aria-label={`Visualizar sessão da subtarefa ${sub.seq}`} onClick={() => void openSessions(sub)}><VisibilityRounded /></IconButton></Stack></Stack>{renderSubtaskExecutionInfo(sub)}{expandedHistory.has(sub.seq) && sub.deliveryHistory?.map(h => <Typography key={h.id} variant="caption" display="block" sx={{ mt: .5 }}>{h.deliverNumber}. {eventLabel(h.eventType)} · {h.model ?? "—"} · {h.reason ?? "sem motivo"}</Typography>)}</Paper>)}{!subtasks.length && <Typography color="text.secondary">Nenhuma subtarefa disponível.</Typography>}</Stack>
+  )
+
   const renderSummaryTab = () => {
     const blockInfo = detail?.task?.blockInfo
     const conflictData = detail?.task?.promotionConflictAnalysis
@@ -1491,13 +1642,13 @@ export default function OperationMapScreen() {
           <Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1 }} />
           <Box sx={{ px: 2, py: 1.5, flexShrink: 0, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}>{renderHeaderActions()}</Box>
           <Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1 }} />
-          <Tabs sx={{ px: 1, flexShrink: 0, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }} value={tab} onChange={(_, value) => setTab(value)} variant="scrollable" aria-label="Detalhes da tarefa"><Tab label="Resumo" /><Tab label="Chat" /><Tab label="Execução" /><Tab label="Logs" /><Tab label="Histórico" /><Tab label="Durações" /></Tabs>
+          <Tabs sx={COCKPIT_SUBTABS_SX} value={tab} onChange={(_, value) => setTab(value)} variant="scrollable" aria-label="Detalhes da tarefa"><Tab label="Resumo" /><Tab label="Chat" /><Tab label="Execução" /><Tab label="Logs" /><Tab label="Histórico" /><Tab label="Durações" /></Tabs>
           <Box sx={{ p: 2, flex: 1, minHeight: 0, minWidth: 0, overflow: "auto", overflowX: "hidden" }}>
             {tab === 0 && renderSummaryTab()}
-            {tab === 1 && <Stack spacing={1.5}><Stack direction="row" spacing={.75} flexWrap="wrap" useFlexGap><Chip size="small" color={status === "awaiting_interaction" ? "warning" : "default"} label={status === "awaiting_interaction" ? "Aguardando você" : chatWaiting ? "Checkpoint pendente" : "Pronto para conversar"} />{status !== "awaiting_interaction" && <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>Mensagens durante a execução serão entregues no próximo checkpoint seguro.</Typography>}</Stack><Box ref={chatHistoryRef} data-testid="operation-chat-history" sx={{ minHeight: 160, maxHeight: "40vh", overflow: "auto", display: "flex", flexDirection: "column", gap: 1, p: 1, bgcolor: "background.default", borderRadius: 1 }}>{chatLoading && <CircularProgress size={22} />}{chatError && <Alert severity="error">{chatError}</Alert>}{!chatLoading && !chat.length && !chatError && <Typography color="text.secondary" align="center">Nenhuma mensagem ainda.</Typography>}{chat.map(message => <Box key={message.id} sx={{ alignSelf: ["assistant", "agent", "analyst"].includes(message.role) ? "flex-start" : "flex-end", maxWidth: "90%", p: 1.25, borderRadius: 1.5, bgcolor: ["assistant", "agent", "analyst"].includes(message.role) ? "action.hover" : "primary.main", color: ["assistant", "agent", "analyst"].includes(message.role) ? "text.primary" : "primary.contrastText" }}><Typography variant="caption" display="block">{["assistant", "agent", "analyst"].includes(message.role) ? "Agente" : "Você"} · {formatarDataHora(message.createdAt, timezone)}</Typography><Typography variant="body2" sx={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{normalizeChatContent(message.texto)}</Typography></Box>)}</Box>{chatWaiting && <Typography variant="caption" color="text.secondary">Mensagem aguardando resposta do agente…</Typography>}{realtime !== "open" && <Typography variant="caption" color="warning.main">Tempo real indisponível; tentando reconectar…</Typography>}<Stack direction="row" spacing={1} alignItems="flex-start"><TextField fullWidth multiline minRows={2} maxRows={5} placeholder="Conversar com o agente…" value={chatInput} disabled={chatSending} onChange={e => setChatInput(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendChat() } }} inputProps={{ "data-testid": "operation-chat-input", maxLength: 8000 }} helperText={`${chatInput.length}/8000 · Ctrl+Enter para enviar`} /><Stack spacing={.75}><Button variant="contained" disabled={!chatInput.trim() || chatSending} onClick={() => void sendChat()} startIcon={chatSending ? <CircularProgress size={16} /> : <SendRounded />}>Enviar</Button><Button size="small" variant="outlined" disabled={!chatInput.trim() || chatSending || status === "awaiting_interaction"} onClick={() => void sendChat("solicitar_pausa")} startIcon={<PauseRounded />}>Pausar e conversar</Button>{status === "awaiting_interaction" && <Button size="small" variant="outlined" disabled={chatSending} onClick={() => void resumeInteraction()} startIcon={<ReplayRounded />}>Retomar execução</Button>}</Stack></Stack></Stack>}
-            {tab === 2 && <Stack spacing={1}>{subtasks.map(sub => <Paper key={sub.seq} variant="outlined" sx={{ p: 1.25 }}><Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" useFlexGap sx={{ rowGap: 0.5 }}><Box sx={{ flex: 1, minWidth: 0 }}><Typography variant="body2" fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{sub.seq}. {sub.id != null ? `[#${sub.id}] ` : ""}{sub.title}</Typography>{sub.scope && <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{sub.scope}</Typography>}<Typography variant="caption" display="block" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>Critérios: {criteria(sub.acceptanceCriteria).length} · Entregas: {sub.deliverCount ?? 0}{sub.workspaceStatus ? ` · Workspace: ${sub.workspaceStatus}` : ""}</Typography></Box><Stack direction="row" spacing={.5} alignItems="center" flexShrink={0} sx={{ ml: "auto" }}><Chip size="small" label={taskStatusLabel(sub.status)} color={taskStatusColor(sub.status)} />{sub.deliveryHistory?.length ? <IconButton size="small" aria-label="Ver histórico de entregas" onClick={() => setExpandedHistory(old => { const next = new Set(old); if (next.has(sub.seq)) next.delete(sub.seq); else next.add(sub.seq); return next })}>{expandedHistory.has(sub.seq) ? <ExpandLessRounded /> : <ExpandMoreRounded />}</IconButton> : null}<IconButton size="small" aria-label={`Editar subtarefa ${sub.seq}`} onClick={() => { const db = dbSubtasks.find(item => item.seq === sub.seq); if (db) { setEditingSub(db); setEditSubError(null); setEditSubOpen(true) } }}><EditRounded /></IconButton><IconButton size="small" aria-label={`Visualizar sessão da subtarefa ${sub.seq}`} onClick={() => void openSessions(sub)}><VisibilityRounded /></IconButton></Stack></Stack>{renderSubtaskExecutionInfo(sub)}{expandedHistory.has(sub.seq) && sub.deliveryHistory?.map(h => <Typography key={h.id} variant="caption" display="block" sx={{ mt: .5 }}>{h.deliverNumber}. {eventLabel(h.eventType)} · {h.model ?? "—"} · {h.reason ?? "sem motivo"}</Typography>)}</Paper>)}{!subtasks.length && <Typography color="text.secondary">Nenhuma subtarefa disponível.</Typography>}</Stack>}
-            {tab === 3 && <Stack spacing={.75}>{operations.map(operation => <Box key={`${operation.operationId}-${operation.sequence}`} sx={{ borderBottom: "1px dashed", borderColor: "divider", pb: .75 }}><Typography variant="caption" color="text.secondary">{formatarDataHora(operation.createdAt, timezone)} · {operation.phase} / {operation.outcome}</Typography><Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{operation.commandCode ?? operation.messageType}{operation.actionCode ? ` → ${operation.actionCode}` : ""}{operation.primitiveCode ? ` → ${operation.primitiveCode}` : ""}</Typography>{operation.policyCode && <Typography variant="caption" display="block">Política: {operation.policyCode} v{operation.policyVersion ?? 1}</Typography>}{operation.reasonCode && <Typography variant="caption" display="block" color="warning.main">Motivo: {operation.reasonCode}</Typography>}{operation.resultJson && <Typography variant="caption" display="block" color="text.secondary">{JSON.stringify(operation.resultJson).slice(0, 300)}</Typography>}</Box>)}{!operations.length && <Typography color="text.secondary">Nenhuma operação do Motor v3 registrada.</Typography>}</Stack>}
-            {tab === 4 && <Stack spacing={.75}>{(detail?.events ?? []).slice().reverse().map((event, index) => <Typography key={`${event.at}-${index}`} variant="body2">{formatarDataHora(event.at, timezone)} · {eventLabel(event.type)}</Typography>)}{!detail?.events?.length && <Typography color="text.secondary">Nenhum histórico disponível.</Typography>}</Stack>}
+            {tab === 1 && renderChatTab()}
+            {tab === 2 && renderExecutionTab()}
+            {tab === 3 && renderLogsTab()}
+            {tab === 4 && renderHistoryTab()}
             {tab === 5 && renderDurationsTab()}
           </Box>
         </Paper>
@@ -1513,12 +1664,12 @@ export default function OperationMapScreen() {
   <Drawer anchor="right" open={drawerOpen && selectedId !== "" && !isWideScreen && !detailMinimized} onClose={() => setDrawerOpen(false)} data-testid="operation-task-drawer" PaperProps={{ sx: { width: { xs: "100%", sm: detailResize.width }, maxWidth: 680, background: COCKPIT_SPLIT_PANEL.secondaryBackground, border: `1px solid ${COCKPIT_SPLIT_PANEL.secondaryBarBorder}` }}}>
     {selected && <Stack sx={{ height: "100%", overflow: "hidden" }}><Stack direction="row" justifyContent="space-between" alignItems="flex-start" sx={{ p: 2, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}><Box sx={{ minWidth: 0 }}><Typography variant="h6" noWrap sx={{ color: COCKPIT_SPLIT_PANEL.secondaryBarLabel }}>#{selected.id} {selected.titulo}</Typography><Stack direction="row" spacing={.75} sx={{ mt: .75 }} flexWrap="wrap" useFlexGap><Chip size="small" label={taskStatusLabel(status)} color={taskStatusColor(status)} />{origemProjeto?.divergente && <Chip size="small" variant="outlined" color="info" label={`Projeto de origem: ${origemProjeto.nome ?? origemProjeto.slug ?? `#${origemProjeto.id}`}`} data-testid={`task-detail-origem-projeto-${selected.id}`} />}{selected.tipo && <Chip size="small" variant="outlined" label={selected.tipo} />}{status === "awaiting_clarification" && <Chip size="small" color="warning" label="Resposta necessária" />}{status === "blocked" && (detail?.task?.recoveryEligibility ?? selected.recoveryEligibility) && <Tooltip title={<RecoveryEligibilityTooltipContent eligibility={(detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!} timezone={timezone} />}><Chip size="small" color="warning" label={recoveryEligibilityLabel((detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!)} /></Tooltip>}</Stack></Box><Stack direction="row" spacing={0.5}><Tooltip title="Minimizar detalhe"><IconButton onClick={() => { setDrawerOpen(false); setDetailMinimized(true) }} aria-label="Minimizar detalhe"><ExpandMoreRounded /></IconButton></Tooltip><IconButton onClick={() => setDrawerOpen(false)} aria-label="Fechar detalhe"><CloseRounded /></IconButton></Stack></Stack><Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1, mx: 2 }} />
       <Box sx={{ px: 2, py: 1.5, flexShrink: 0, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}>{renderHeaderActions()}</Box><Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1, mx: 2 }} />
-      <Tabs sx={{ px: 1, flexShrink: 0, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }} value={tab} onChange={(_, value) => setTab(value)} variant="scrollable" aria-label="Detalhes da tarefa"><Tab label="Resumo" /><Tab label="Chat" /><Tab label="Execução" /><Tab label="Logs" /><Tab label="Histórico" /><Tab label="Durações" /></Tabs><Box sx={{ p: 2, flex: 1, minHeight: 0, minWidth: 0, overflow: "auto", overflowX: "hidden" }}>
+      <Tabs sx={COCKPIT_SUBTABS_SX} value={tab} onChange={(_, value) => setTab(value)} variant="scrollable" aria-label="Detalhes da tarefa"><Tab label="Resumo" /><Tab label="Chat" /><Tab label="Execução" /><Tab label="Logs" /><Tab label="Histórico" /><Tab label="Durações" /></Tabs><Box sx={{ p: 2, flex: 1, minHeight: 0, minWidth: 0, overflow: "auto", overflowX: "hidden" }}>
         {tab === 0 && renderSummaryTab()}
-        {tab === 1 && <Stack spacing={1.5}><Stack direction="row" spacing={.75} flexWrap="wrap" useFlexGap><Chip size="small" color={status === "awaiting_interaction" ? "warning" : "default"} label={status === "awaiting_interaction" ? "Aguardando você" : chatWaiting ? "Checkpoint pendente" : "Pronto para conversar"} />{status !== "awaiting_interaction" && <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>Mensagens durante a execução serão entregues no próximo checkpoint seguro.</Typography>}</Stack><Box ref={chatHistoryRef} data-testid="operation-chat-history" sx={{ minHeight: 160, maxHeight: "55vh", overflow: "auto", display: "flex", flexDirection: "column", gap: 1, p: 1, bgcolor: "background.default", borderRadius: 1 }}>{chatLoading && <CircularProgress size={22} />}{chatError && <Alert severity="error">{chatError}</Alert>}{!chatLoading && !chat.length && !chatError && <Typography color="text.secondary" align="center">Nenhuma mensagem ainda.</Typography>}{chat.map(message => <Box key={message.id} sx={{ alignSelf: ["assistant", "agent", "analyst"].includes(message.role) ? "flex-start" : "flex-end", maxWidth: "90%", p: 1.25, borderRadius: 1.5, bgcolor: ["assistant", "agent", "analyst"].includes(message.role) ? "action.hover" : "primary.main", color: ["assistant", "agent", "analyst"].includes(message.role) ? "text.primary" : "primary.contrastText" }}><Typography variant="caption" display="block">{["assistant", "agent", "analyst"].includes(message.role) ? "Agente" : "Você"} · {formatarDataHora(message.createdAt, timezone)}</Typography><Typography variant="body2" sx={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{normalizeChatContent(message.texto)}</Typography></Box>)}</Box>{chatWaiting && <Typography variant="caption" color="text.secondary">Mensagem aguardando resposta do agente…</Typography>}{realtime !== "open" && <Typography variant="caption" color="warning.main">Tempo real indisponível; tentando reconectar…</Typography>}<Stack direction="row" spacing={1} alignItems="flex-start"><TextField fullWidth multiline minRows={2} maxRows={5} placeholder="Conversar com o agente…" value={chatInput} disabled={chatSending} onChange={e => setChatInput(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void sendChat() } }} inputProps={{ "data-testid": "operation-chat-input", maxLength: 8000 }} helperText={`${chatInput.length}/8000 · Ctrl+Enter para enviar`} /><Stack spacing={.75}><Button variant="contained" disabled={!chatInput.trim() || chatSending} onClick={() => void sendChat()} startIcon={chatSending ? <CircularProgress size={16} /> : <SendRounded />}>Enviar</Button><Button size="small" variant="outlined" disabled={!chatInput.trim() || chatSending || status === "awaiting_interaction"} onClick={() => void sendChat("solicitar_pausa")} startIcon={<PauseRounded />}>Pausar e conversar</Button>{status === "awaiting_interaction" && <Button size="small" variant="outlined" disabled={chatSending} onClick={() => void resumeInteraction()} startIcon={<ReplayRounded />}>Retomar execução</Button>}</Stack></Stack></Stack>}
-        {tab === 2 && <Stack spacing={1}>{subtasks.map(sub => <Paper key={sub.seq} variant="outlined" sx={{ p: 1.25 }}><Stack direction="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" useFlexGap sx={{ rowGap: 0.5 }}><Box sx={{ flex: 1, minWidth: 0 }}><Typography variant="body2" fontWeight={600} sx={{ overflowWrap: "anywhere" }}>{sub.seq}. {sub.id != null ? `[#${sub.id}] ` : ""}{sub.title}</Typography>{sub.scope && <Typography variant="caption" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>{sub.scope}</Typography>}<Typography variant="caption" display="block" color="text.secondary" sx={{ overflowWrap: "anywhere" }}>Critérios: {criteria(sub.acceptanceCriteria).length} · Entregas: {sub.deliverCount ?? 0}{sub.workspaceStatus ? ` · Workspace: ${sub.workspaceStatus}` : ""}</Typography></Box><Stack direction="row" spacing={.5} alignItems="center" flexShrink={0} sx={{ ml: "auto" }}><Chip size="small" label={taskStatusLabel(sub.status)} color={taskStatusColor(sub.status)} />{sub.deliveryHistory?.length ? <IconButton size="small" aria-label="Ver histórico de entregas" onClick={() => setExpandedHistory(old => { const next = new Set(old); if (next.has(sub.seq)) next.delete(sub.seq); else next.add(sub.seq); return next })}>{expandedHistory.has(sub.seq) ? <ExpandLessRounded /> : <ExpandMoreRounded />}</IconButton> : null}<IconButton size="small" aria-label={`Editar subtarefa ${sub.seq}`} onClick={() => { const db = dbSubtasks.find(item => item.seq === sub.seq); if (db) { setEditingSub(db); setEditSubError(null); setEditSubOpen(true) } }}><EditRounded /></IconButton><IconButton size="small" aria-label={`Visualizar sessão da subtarefa ${sub.seq}`} onClick={() => void openSessions(sub)}><VisibilityRounded /></IconButton></Stack></Stack>{renderSubtaskExecutionInfo(sub)}{expandedHistory.has(sub.seq) && sub.deliveryHistory?.map(h => <Typography key={h.id} variant="caption" display="block" sx={{ mt: .5 }}>{h.deliverNumber}. {eventLabel(h.eventType)} · {h.model ?? "—"} · {h.reason ?? "sem motivo"}</Typography>)}</Paper>)}{!subtasks.length && <Typography color="text.secondary">Nenhuma subtarefa disponível.</Typography>}</Stack>}
-        {tab === 3 && <Stack spacing={.75}>{operations.map(operation => <Box key={`${operation.operationId}-${operation.sequence}`} sx={{ borderBottom: "1px dashed", borderColor: "divider", pb: .75 }}><Typography variant="caption" color="text.secondary">{formatarDataHora(operation.createdAt, timezone)} · {operation.phase} / {operation.outcome}</Typography><Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{operation.commandCode ?? operation.messageType}{operation.actionCode ? ` → ${operation.actionCode}` : ""}{operation.primitiveCode ? ` → ${operation.primitiveCode}` : ""}</Typography>{operation.policyCode && <Typography variant="caption" display="block">Política: {operation.policyCode} v{operation.policyVersion ?? 1}</Typography>}{operation.reasonCode && <Typography variant="caption" display="block" color="warning.main">Motivo: {operation.reasonCode}</Typography>}{operation.resultJson && <Typography variant="caption" display="block" color="text.secondary">{JSON.stringify(operation.resultJson).slice(0, 300)}</Typography>}</Box>)}{!operations.length && <Typography color="text.secondary">Nenhuma operação do Motor v3 registrada.</Typography>}</Stack>}
-        {tab === 4 && <Stack spacing={.75}>{(detail?.events ?? []).slice().reverse().map((event, index) => <Typography key={`${event.at}-${index}`} variant="body2">{formatarDataHora(event.at, timezone)} · {eventLabel(event.type)}</Typography>)}{!detail?.events?.length && <Typography color="text.secondary">Nenhum histórico disponível.</Typography>}</Stack>}
+        {tab === 1 && renderChatTab()}
+        {tab === 2 && renderExecutionTab()}
+        {tab === 3 && renderLogsTab()}
+        {tab === 4 && renderHistoryTab()}
         {tab === 5 && renderDurationsTab()}
       </Box></Stack>}
   </Drawer>
