@@ -1335,7 +1335,17 @@ export class WorkerLauncher {
               ?? 'O programador declarou conclusão, mas não alterou o worktree autorizado'
             failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
             if (wrongCheckoutDiagnostic) {
-              correctiveContext = `${lastError}\nMova ou refaça as alterações exclusivamente no worktree autorizado: ${context.worktreePath}. Não edite o checkout principal (${context.repoPath}).`
+              // Bloqueio 5379: o diagnóstico de checkout errado NÃO pode suprimir o
+              // ensino das portas sem-diff. Resíduos de sessão resolvedora no repo
+              // principal ativavam o diagnóstico, a instrução dizia "mova alterações"
+              // que não existem e a sessão jamais era ensinada sobre ::NO_CHANGES:: —
+              // as 3 tentativas queimavam na mesma parede.
+              correctiveContext = [
+                `${lastError}`,
+                `Mova ou refaça as alterações exclusivamente no worktree autorizado: ${context.worktreePath}. Não edite o checkout principal (${context.repoPath}).`,
+                ...buildNoChangesInstruction(),
+                `Entregas sem diff aceitas pelo gate: (a) relatório de validação + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada (na base ou na própria branch — aponte o commit); (c) subtarefa legada sem completion_kind: validação documentada nesta sessão com o repositório principal limpo.`,
+              ].join('\n')
             } else {
               // Re-orientação corretiva (incidente 1718, 2026-12-03): conclusão sem
               // diff pode ser legítima e o DEV pode nunca ter recebido o ensino do
@@ -1345,7 +1355,7 @@ export class WorkerLauncher {
               correctiveContext = [
                 `${lastError}.`,
                 ...buildNoChangesInstruction(),
-                `Entregas sem diff aceitas pelo gate: (a) relatório de validação + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada na base — aponte o commit; (c) subtarefa legada sem completion_kind: validação documentada nesta sessão com o repositório principal limpo.`,
+                `Entregas sem diff aceitas pelo gate: (a) relatório de validação + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada (na base ou na própria branch — aponte o commit); (c) subtarefa legada sem completion_kind: validação documentada nesta sessão com o repositório principal limpo.`,
               ].join('\n')
               // O re-brief só é útil à sessão que executou a validação; uma sessão
               // nova repetiria o trabalho e o mesmo mal-entendido.
@@ -2055,9 +2065,52 @@ async function isDeliveredCommittedBase(context: PrimitiveContext, response = ''
       cwd: context.worktreePath,
       maxBuffer: DIAGNOSTIC_LIMIT,
     })
-    if (headOut.trim() !== context.baseCommitSha.trim()) return false
-    if (await isDeliveredByThisSubtask(context, response)) return true
-    return await isEquivalentCrossTaskDelivery(context, response, prompt)
+    const base = context.baseCommitSha.trim()
+    if (headOut.trim() === base) {
+      if (await isDeliveredByThisSubtask(context, response)) return true
+      return await isEquivalentCrossTaskDelivery(context, response, prompt)
+    }
+    return await isRescuedDeliveryOnBranch(context, headOut.trim(), base)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Estado pós-resgate do resolvedor (solução #25, bloqueios 5376–5379): a entrega
+ * foi commitada NA BRANCH da própria subtarefa e pushada, enquanto a base
+ * permanece ancorada no commit original (fix 7edff12c). Nenhuma das portas
+ * existentes aceita esse estado: `hasCommittedDelivery` rejeita porque HEAD está
+ * contido no ref remoto da própria branch (push do resgate), e a porta b3634
+ * exige HEAD == base. A sessão retomada, corretamente, não altera nada e fecha
+ * com ::DONE:: sem diff — e o gate queimava as tentativas até worker_exhausted
+ * (assinatura do bloqueio 5379, 9ª ocorrência da família "cobrado por uma porta,
+ * ensinado por outra").
+ *
+ * Reconhecimento conservador, cumulativo: (1) branch do workspace vinculada a
+ * esta subtarefa (`-<subtaskId>-`); (2) base é ancestral de HEAD (histórico
+ * linear, sem sync importado); (3) TODO commit em base..HEAD segue a convenção
+ * de entrega do motor PARA ESTA subtarefa (`motor-v3: tarefa ..., subtarefa
+ * <id>`). Qualquer commit fora da convenção fecha a porta; falha de git também.
+ */
+async function isRescuedDeliveryOnBranch(context: PrimitiveContext, head: string, base: string): Promise<boolean> {
+  if (!context.subtaskId || !context.branchName) return false
+  if (!context.branchName.includes(`-${context.subtaskId}-`)) return false
+  if (!head || !base) return false
+  try {
+    await execFileAsync('git', ['merge-base', '--is-ancestor', base, head], {
+      cwd: context.worktreePath,
+      maxBuffer: DIAGNOSTIC_LIMIT,
+    })
+    const { stdout: rangeOut } = await execFileAsync(
+      'git',
+      ['log', '--format=%s', `${base}..${head}`],
+      { cwd: context.worktreePath, maxBuffer: DIAGNOSTIC_LIMIT },
+    )
+    const subjects = rangeOut.split('\n').map(line => line.trim()).filter(Boolean)
+    if (subjects.length === 0) return false
+    const deliveryRe = new RegExp(`^motor-v3: tarefa .*, subtarefa ${context.subtaskId}(?:\\D|$)`)
+    return subjects.every(subject => deliveryRe.test(subject))
   } catch {
     return false
   }

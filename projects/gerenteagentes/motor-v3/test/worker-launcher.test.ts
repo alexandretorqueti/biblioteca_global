@@ -130,6 +130,120 @@ describe('WorkerLauncher', () => {
     }
   })
 
+  // Estado pós-resgate do resolvedor (solução #25 / bloqueio 5379): entrega
+  // commitada na branch da subtarefa e pushada; base permanece ancorada.
+  const makeRescuedWorkspace = (opts: { subtaskId: number; subjects: string[]; pushed?: boolean }) => {
+    const repo = mkdtempSync(`${tmpdir()}/motor-rescued-`)
+    execFileSync('git', ['init', '-b', 'base-desenvolvimento'], { cwd: repo })
+    execFileSync('git', ['config', 'user.name', 'test'], { cwd: repo })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo })
+    writeFileSync(`${repo}/base.txt`, 'base\n')
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'base sync'], { cwd: repo })
+    const base = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo }).toString().trim()
+    const branch = `motor-v3-work/subtask-rescue-x-${opts.subtaskId}-a1`
+    execFileSync('git', ['checkout', '-b', branch], { cwd: repo })
+    opts.subjects.forEach((subject, i) => {
+      writeFileSync(`${repo}/entrega-${i}.txt`, `${subject}\n`)
+      execFileSync('git', ['add', '.'], { cwd: repo })
+      execFileSync('git', ['commit', '-m', subject], { cwd: repo })
+    })
+    if (opts.pushed !== false) {
+      execFileSync('git', ['update-ref', `refs/remotes/origin/${branch}`, 'HEAD'], { cwd: repo })
+    }
+    return { repo, base, branch }
+  }
+
+  it('aceita ::DONE:: sem diff no estado pós-resgate (entrega na branch, pushada, base ancorada — regressão bloqueio 5379)', async () => {
+    const { repo, base, branch } = makeRescuedWorkspace({
+      subtaskId: 2383,
+      subjects: ['motor-v3: tarefa refazer-verificacao-posdeploy-1, subtarefa 2383 — resgate do resolvedor (entrega não-commitada de sessão DEV esgotada)'],
+    })
+    try {
+      mockContext.worktreePath = repo
+      mockContext.repoPath = repo // irrelevante: a porta nova abre antes do diagnóstico
+      mockContext.branchName = branch
+      mockContext.subtaskId = 2383
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Validei com npx vitest: 33/33 OK e suíte mysql 5/5 OK. Sem commit: a entrega f737a393 já está no HEAD da branch pelo resgate. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Implementar rota refazer + HUMAN_REDO_SQL')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém o bloqueio quando há commits fora da convenção da subtarefa em base..HEAD (gate intacto — 5379)', async () => {
+    const { repo, base, branch } = makeRescuedWorkspace({
+      subtaskId: 2383,
+      subjects: [
+        'motor-v3: tarefa refazer-verificacao-posdeploy-1, subtarefa 2383 — resgate do resolvedor',
+        'ajuste manual fora da convenção',
+      ],
+    })
+    try {
+      mockContext.worktreePath = repo
+      mockContext.branchName = branch
+      mockContext.subtaskId = 2383
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Nada alterei, o worktree já tem tudo. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Implementar rota refazer + HUMAN_REDO_SQL')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toMatch(/não alterou o worktree autorizado/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('diagnóstico de repo principal sujo continua ensinando ::NO_CHANGES:: no re-brief corretivo (ensino hijackado — 5379)', async () => {
+    const { repo, commit } = makeDeliveredWorkspace('base sync sem entrega do motor')
+    const main = mkdtempSync(`${tmpdir()}/motor-main-dirty-`)
+    try {
+      execFileSync('git', ['init', '-b', 'main'], { cwd: main })
+      execFileSync('git', ['config', 'user.name', 'test'], { cwd: main })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: main })
+      writeFileSync(`${main}/README.md`, 'x\n')
+      execFileSync('git', ['add', '.'], { cwd: main })
+      execFileSync('git', ['commit', '-m', 'main'], { cwd: main })
+      // resíduos de sessão resolvedora: apenas untracked no checkout principal
+      writeFileSync(`${main}/.motor-fix-scratch.txt`, 'lixo\n')
+
+      mockContext.worktreePath = repo
+      mockContext.repoPath = main
+      mockContext.branchName = 'motor-v3-work/subtask-dirty-x-2383-a1'
+      mockContext.subtaskId = 2383
+      mockContext.baseCommitSha = commit
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Rodei npx vitest e tudo passou. Nada a alterar no worktree. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Implementar ajuste já entregue pelo resgate')
+
+      expect(result.success).toBe(false)
+      const secondPrompt = String(mocks.sendMessage.handler.mock.calls[1]?.[1]?.message ?? '')
+      expect(secondPrompt).toMatch(/NO_CHANGES/)
+      expect(secondPrompt).toMatch(/Mova ou refaça as alterações/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(main, { recursive: true, force: true })
+    }
+  })
+
   const makeMergedDeliveryWorkspace = () => {
     const repo = mkdtempSync(`${tmpdir()}/motor-merged-delivery-`)
     execFileSync('git', ['init', '-b', 'base-desenvolvimento'], { cwd: repo })
