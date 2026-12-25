@@ -12,10 +12,12 @@ import { RealtimeModule } from '../../../apps/api/src/modules/realtime/realtime.
 import { RealtimeGateway } from '../../../apps/api/src/modules/realtime/realtime.gateway';
 import { OperationalFeedService } from './operational-feed';
 import { RealtimeMutationBoundaryService } from './realtime-mutation-boundary.service';
+import { ReversionsRegistradaService } from './reversoes-registrada.service';
+import { ReversoesRegistradasController } from './reversoes-registradas.controller';
 
 @Module({
   imports: [AuthModule, ProvisionModule, VendasModule, RealtimeModule],
-  controllers: [GerenteAgentesController, IsaChatController, MotorIngestController],
+  controllers: [GerenteAgentesController, IsaChatController, MotorIngestController, ReversoesRegistradasController],
   providers: [
     GerenteAgentesService,
     TaskStatusPollerService,
@@ -24,6 +26,7 @@ import { RealtimeMutationBoundaryService } from './realtime-mutation-boundary.se
     IsaChatBridgeService,
     OperationalFeedService,
     RealtimeMutationBoundaryService,
+    ReversionsRegistradaService,
   ],
   exports: [
     GerenteAgentesService,

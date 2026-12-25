@@ -57,6 +57,16 @@ import {
 } from './outcomeSignals.js'
 import type { ReviewEventInput } from './review-event-emitter.js'
 
+/**
+ * task reversao-formalizada-tarefas-deployadas-1, subtarefa 2375/3: reavaliação
+ * IMEDIATA dos outcomes quando uma reversão é registrada (`reversoes_registradas`,
+ * migration 0144). O caminho de entrada (evento/log estruturado consumido pelo wiring
+ * existente OU chamada direta do service após o insert — ver
+ * `projects/gerenteagentes/api/reversoes-registrada.service.ts`) entrega apenas os ids;
+ * este módulo faz todo o resto: localiza as revisões aprovadas vinculadas à tarefa/
+ * subtarefa revertida, roda os sinais IGNORANDO o cutoff de maturidade e grava por CAS.
+ */
+
 const execFileAsync = promisify(execFile)
 
 /** Nome da flag governante (§6/seed 0120). */
@@ -196,6 +206,29 @@ const SELECT_BLOQUEIOS =
   `SELECT b.id, b.blocked_at, b.created_at FROM bloqueios b ` +
   `WHERE (b.tarefa_id = ? OR b.subtarefa_id = ?)`
 
+/** Reversões registradas da tarefa (sinal 6; casa a revisão quando subtarefa_id é NULL ou igual ao da linha). */
+const SELECT_REVERSOES_DA_TAREFA =
+  `SELECT id, subtarefa_id FROM reversoes_registradas WHERE tarefa_id = ? ORDER BY id`
+
+/** Candidatos IMEDIATOS à reavaliação por reversão registrada: aprovados sem outcome,
+ * vinculados à tarefa revertida — SEM cutoff de maturidade (o registro formal dispensa
+ * amadurecer merged_at; o próprio CAS exclui linhas já avaliadas). Mesma projeção do
+ * SELECT_OUTCOME_CANDIDATOS para reaproveitar evaluateOutcome. */
+/** Marcador estável para roteamento em testes (mesma convenção dos demais selects). */
+const SELECT_REVIEWS_POR_REVERSAO_MARKER = '/* motor:reviews-por-reversao */'
+
+const SELECT_REVIEWS_POR_REVERSAO = `${SELECT_REVIEWS_POR_REVERSAO_MARKER}
+  SELECT r.id AS review_id, r.subtarefa_id, r.files_changed, r.merged_at, r.created_at AS review_created_at, ` +
+  `s.seq, s.tarefa_id, s.finalizada_em, s.workspace_commit_sha, ` +
+  `t.projeto_id, COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR)) AS task_ref, ` +
+  `pc.slug AS project_slug ` +
+  `FROM motor_subtask_reviews r ` +
+  `JOIN subtarefas s ON s.id = r.subtarefa_id ` +
+  `JOIN tarefas t ON t.id = s.tarefa_id ` +
+  `JOIN projetos_captados pc ON pc.id = t.projeto_id ` +
+  `WHERE r.effective_verdict = 'aprovado' AND r.outcome IS NULL AND r.merged_at IS NOT NULL ` +
+  `AND (s.tarefa_id IN (?) OR s.id IN (?)) ORDER BY r.id LIMIT ?`
+
 // ---------------------------------------------------------------------------
 // Tipos públicos
 // ---------------------------------------------------------------------------
@@ -261,6 +294,12 @@ interface BlockerRow extends RowDataPacket {
   created_at: Date | string
 }
 
+/** Linha de reversão registrada da tarefa (sinal 6; migration 0144). */
+interface ReversaoRegistradaRow extends RowDataPacket {
+  id: number
+  subtarefa_id: number | null
+}
+
 /** Resultado do executor de git: stdout do comando (rejeita em saída não-zero). */
 export interface ReviewOutcomeGitResult {
   stdout: string
@@ -276,6 +315,20 @@ export type ReviewOutcomeEntryStatus =
   | 'cas_perdido'
   | 'skipped'
   | 'falha'
+
+/** Resultado estruturado da reavaliação imediata por reversão registrada. */
+export interface ReviewOutcomeReversalResult {
+  enabled: boolean
+  /** Motivo canônico do no-op estruturado (zero avaliação de linhas). */
+  skipped?: 'flag_desativada' | 'sem_tarefa_resolvida' | 'sem_reversoes_registradas' | 'nenhuma_review_pendente'
+  reviews: ReviewOutcomeEntry[]
+}
+
+/** Evento de reversão registrada consumido pelo caminho imediato. */
+export interface ReversaoRegistradaEvento {
+  tarefaId: number
+  subtarefaId?: number | null
+}
 
 export interface ReviewOutcomeEntry {
   projectSlug: string
@@ -485,7 +538,6 @@ export class ReviewOutcomeReconciler {
 
     // (3) isolamento por projeto: um projeto nunca impede os demais.
     for (const [projectSlug, grupo] of porProjeto) {
-      // eslint-disable-next-line no-await-in-loop -- ciclo serial por projeto é o padrão dos reconciliadores (GF9/GF17)
       reviews.push(...(await this.reconcileProject(projectSlug, grupo.materializar, grupo.maduras, factsCache)))
     }
 
@@ -671,7 +723,7 @@ export class ReviewOutcomeReconciler {
     }))
 
     // Sinal 2 — deploy da tarefa + lotes de reversão na mesma branch/repo.
-    let rollbackCandidates: DeployRollbackCandidate[] = []
+    const rollbackCandidates: DeployRollbackCandidate[] = []
     if (deploy) {
       const anchorMs = toMs(deploy.finished_at) ?? mergedMs
       const windowEndMs = anchorMs + this.rollbackWindowHours * 60 * 60 * 1000
@@ -730,6 +782,13 @@ export class ReviewOutcomeReconciler {
     const reworkCandidates: ReworkTaskCandidate[] = [...reworkByTask.entries()]
       .map(([taskId, acc]) => ({ taskId, createdAt: acc.createdAt, filesChanged: acc.files }))
 
+    // Sinal 6 — reversões registradas da tarefa (migration 0144; fato formalizado na app).
+    const [reversaoRows] = await this.pool.query<ReversaoRegistradaRow[]>(SELECT_REVERSOES_DA_TAREFA, [row.tarefa_id])
+    const registeredReversals = reversaoRows.map(rv => ({
+      id: Number(rv.id),
+      subtarefaId: rv.subtarefa_id === null || rv.subtarefa_id === undefined ? null : Number(rv.subtarefa_id),
+    }))
+
     // Sinal 5 — bloqueios da tarefa/subtarefa.
     const [blockerRows] = await this.pool.query<BlockerRow[]>(SELECT_BLOQUEIOS, [row.tarefa_id, row.subtarefa_id])
     const blockers: BlockerCandidate[] = blockerRows.map(b => ({
@@ -751,6 +810,8 @@ export class ReviewOutcomeReconciler {
       revertCommits,
       reworkCandidates,
       blockers,
+      reviewedSubtaskId: Number(row.subtarefa_id),
+      registeredReversals,
       rollbackWindowHours: this.rollbackWindowHours,
       reworkWindowDays: this.reworkWindowDays,
       caseInsensitive: this.caseInsensitive,
@@ -816,6 +877,143 @@ export class ReviewOutcomeReconciler {
         reviewId: Number(row.review_id),
         detail: error instanceof Error ? error.message : String(error),
       })
+    }
+  }
+
+  /**
+   * task reversao-formalizada-tarefas-deployadas-1, subtarefa 2375/3 — caminho de
+   * REAVALIAÇÃO IMEDIATA disparado quando uma reversão é registrada. Recebe os ids do
+   * evento/log estruturado ou da chamada direta do service após o insert;
+   * `reconcile()` nunca lança e a flag governante tem a mesma semântica do ciclo
+   * periódico (desligada = no-op com zero queries).
+   *
+   * Diferença central vs. o ciclo: IGNORA o cutoff de maturidade — as revisões
+   * aprovadas vinculadas à tarefa/subtarefa revertida saem na seleção mesmo com
+   * merged_at recente e são avaliadas na MESMA passada (escrita exclusivamente por CAS
+   * `WHERE outcome IS NULL`; linha já avaliada não re-escreve nem re-emite evento).
+   */
+  async reconcileRegisteredReversal(evento: ReversaoRegistradaEvento): Promise<ReviewOutcomeReversalResult> {
+    const startedAt = this.now()
+    try {
+      const enabled = Boolean(await this.flagResolver(MOTOR_REVIEW_OUTCOMES_ENABLED_FLAG))
+      if (!enabled) {
+        logEvent(this.logger, { event: 'review_outcome_reversal_skipped', reason: 'flag_desativada' })
+        return { enabled: false, skipped: 'flag_desativada', reviews: [] }
+      }
+      const tarefaId = Number(evento?.tarefaId)
+      if (!Number.isInteger(tarefaId) || tarefaId <= 0) {
+        logEvent(this.logger, { event: 'review_outcome_reversal_skipped', reason: 'sem_tarefa_resolvida' })
+        return { enabled: true, skipped: 'sem_tarefa_resolvida', reviews: [] }
+      }
+
+      // A reversão registrada é a fonte determinística do fato (sinal 6); sem linhas
+      // novas na tabela não há o que reavaliar imediatamente.
+      const [reversoes] = await this.pool.query<ReversaoRegistradaRow[]>(SELECT_REVERSOES_DA_TAREFA, [tarefaId])
+      if (reversoes.length === 0) {
+        logEvent(this.logger, { event: 'review_outcome_reversal_skipped', reason: 'sem_reversoes_registradas', tarefaId })
+        return { enabled: true, skipped: 'sem_reversoes_registradas', reviews: [] }
+      }
+
+      // Revisões aprovadas pendentes da tarefa revertida — SEM cutoff de maturidade.
+      const subtarefasIds = Number.isInteger(Number(evento.subtarefaId)) && Number(evento.subtarefaId)! > 0
+        ? [Number(evento.subtarefaId)]
+        : []
+      const [rows] = await this.pool.query<CandidateRow[]>(SELECT_REVIEWS_POR_REVERSAO,
+        [tarefaId, subtarefasIds.length > 0 ? subtarefasIds : [-1], this.batchSize])
+      if (rows.length === 0) {
+        logEvent(this.logger, { event: 'review_outcome_reversal_skipped', reason: 'nenhuma_review_pendente', tarefaId })
+        return { enabled: true, skipped: 'nenhuma_review_pendente', reviews: [] }
+      }
+
+      // Mesma estrutura do ciclo periódico: agrupamento por projeto + isolamento.
+      const factsCache = new Map<number, TaskFacts>()
+      const porProjeto = new Map<string, CandidateRow[]>()
+      const reviews: ReviewOutcomeEntry[] = []
+      for (const row of rows) {
+        const projectSlug = String(row.project_slug ?? '').trim()
+        if (!projectSlug) {
+          logEvent(this.logger, {
+            event: 'review_outcome_reconcile_skipped', reviewId: Number(row.review_id), reason: 'projeto_invalido',
+          })
+          reviews.push({ projectSlug: '', reviewId: Number(row.review_id), status: 'skipped', motivo: 'projeto_invalido' })
+          continue
+        }
+        let grupo = porProjeto.get(projectSlug)
+        if (!grupo) {
+          grupo = []
+          porProjeto.set(projectSlug, grupo)
+        }
+        grupo.push(row)
+      }
+
+      for (const [projectSlug, candidatas] of porProjeto) {
+        // Isolamento por projeto: um projeto nunca impede os demais; falha de claim é
+        // entry estruturada e as demais tentam (fail-open das demais varreduras).
+        reviews.push(...(await this.reconcileProjectImmediateReversal(projectSlug, candidatas, factsCache)))
+      }
+
+      logEvent(this.logger, {
+        event: 'review_outcome_reversal_completed', tarefaId,
+        instanceId: this.instanceId,
+        projetos: porProjeto.size,
+        survived: reviews.filter(e => e.outcome === 'survived').length,
+        regressed: reviews.filter(e => e.outcome === 'regressed').length,
+        falhas: reviews.filter(e => e.status === 'falha').length,
+        durationMs: this.now() - startedAt,
+      })
+      return { enabled: true, reviews }
+    } catch (error) {
+      // Barreira final idêntica ao reconcile(): SQL/git/bug não derrubam o chamador.
+      logEvent(this.logger, {
+        event: 'review_outcome_reversal_failed', tarefaId: Number(evento?.tarefaId),
+        detail: error instanceof Error ? error.message : String(error),
+      })
+      return { enabled: true, skipped: 'sem_tarefa_resolvida', reviews: [] }
+    }
+  }
+
+  /** Reavaliação imediata sob claim por projeto; release SEMPRE no finally. */
+  private async reconcileProjectImmediateReversal(
+    projectSlug: string,
+    candidatas: CandidateRow[],
+    factsCache: Map<number, TaskFacts>,
+  ): Promise<ReviewOutcomeEntry[]> {
+    const leaseKey = reviewOutcomeReconcilerResourceKey(projectSlug)
+    let acquired: boolean
+    try {
+      acquired = await tryAcquireIntegrationLease(this.pool, leaseKey, this.instanceId, this.claimLeaseTtlMs)
+    } catch (error) {
+      logEvent(this.logger, {
+        event: 'review_outcome_reconcile_failed', projectSlug, fase: 'claim',
+        detail: error instanceof Error ? error.message : String(error),
+      })
+      return [{ projectSlug, status: 'falha', motivo: 'claim_falhou', detalhe: error instanceof Error ? error.message : String(error) }]
+    }
+    if (!acquired) {
+      // Não-bloqueante: o ciclo periódico reavalia as linhas quando o lease liberar.
+      logEvent(this.logger, { event: 'review_outcome_reconcile_skipped', projectSlug, reason: 'lease_ativo' })
+      return [{ projectSlug, status: 'skipped', motivo: 'lease_ativo' }]
+    }
+
+    const entries: ReviewOutcomeEntry[] = []
+    try {
+      for (const row of candidatas) {
+        try {
+          entries.push(await this.evaluateOutcome(projectSlug, row, factsCache))
+        } catch (error) {
+          this.entryFalha(entries, projectSlug, row, 'fetch', error)
+        }
+      }
+      return entries
+    } finally {
+      try {
+        await releaseIntegrationLease(this.pool, leaseKey, this.instanceId)
+      } catch (error) {
+        this.logger.warn(JSON.stringify({
+          event: 'review_outcome_reconcile_release_failed', projectSlug,
+          detail: error instanceof Error ? error.message : String(error),
+        }))
+      }
     }
   }
 

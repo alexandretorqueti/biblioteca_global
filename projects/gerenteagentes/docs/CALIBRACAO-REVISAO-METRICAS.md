@@ -4,6 +4,15 @@
 > (padrão de `docs/PAINEL-CALIBRACAO-MODELOS.md` para a V8). O teste
 > `api/__tests__/calibracao-revisao.spec.ts` trava a paridade SQL↔doc:
 > qualquer mudança na SQL do módulo exige mudança aqui no mesmo commit.
+>
+> **Cross-reference (2026-12-25, tarefa `reversao-formalizada-tarefas-deployadas-1`):**
+as métricas derivadas de `outcome` (`survived`/`regressed`) passam a receber,
+a partir de **2026-12-25**, o sinal V7 `registered_reversal` — reversões
+registradas na própria app (`reversoes_registradas`, migration 0144) disparam
+reavaliação imediata dos outcomes das revisões vinculadas. Análise histórica:
+tratar 2026-12-25 como data de corte da cobertura completa. Detalhe em §8 e §7
+(registro vivo) de `REVISAO-ANALISTA-SUBTAREFAS.md`; nada neste documento foi
+reescrevido.
 
 ## 1. Fonte e escopo
 

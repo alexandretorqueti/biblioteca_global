@@ -460,6 +460,40 @@ Pausa a tarefa (running → paused).
 **POST /api/gerenteagentes/tarefas/:id/resume**
 Retoma a tarefa (paused → running).
 
+**POST /api/gerenteagentes/tarefas/:id/reversoes**
+Registra formalmente a reversão de uma tarefa já entregue (fato registrado —
+não executa deploy, rollback nem qualquer mutação git/enqueue). Papéis:
+`admin`, `gerente`, `operador`. O `tarefa_id` vem da URL (`:id`).
+
+Corpo:
+```json
+{
+  "motivo": "string obrigatória não-vazio (preservada exatamente como recebida; até 65535 bytes)",
+  "subtarefa_id": "opcional — inteiro positivo; ausente/null = reversão da tarefa inteira",
+  "commit_sha": "opcional — hexadecimal ≤64 caracteres"
+}
+```
+
+Validações: tarefa deve existir (senão `404`); motivo obrigatório e sha validado como hex quando informado (senão `400` com mensagem explícita, sem gravar nada).
+Idempotência por conteúdo: payload idêntico repetido NÃO duplica linha — responde o registro existente com `duplicado: true`; payload diferente cria novo registro.
+O campo `registrador` é resolvido do usuário autenticado (email/username/id) — não faz parte do corpo.
+
+```json
+// Response 201 (criado)
+{
+  "id": 1,
+  "tarefaId": 1298,
+  "subtarefaId": null,
+  "motivo": "Entrega revertida via infra.sh em 2026-12-24",
+  "commitSha": "abc123...",
+  "registrador": "alexandre@globaltecnologia.net",
+  "createdAt": "2026-12-25T03:00:00.000Z",
+  "duplicado": false
+}
+```
+
+Persistência: tabela `reversoes_registradas` (migration 0144); log estruturado do evento (`evento: reversao_registrada`) sem incluir o texto livre do motivo.
+
 ### 3.3 Subtarefas
 
 **GET /api/gerenteagentes/tarefas/:id/subtarefas**

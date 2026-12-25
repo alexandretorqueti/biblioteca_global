@@ -184,8 +184,11 @@ e qual veredito efetivo prevalece.
 
 ### V7 — Sinais de outcome pós-merge (`review/outcomeSignals.ts` + `ReviewOutcomeReconciler`)
 
-**O que verifica:** se a aprovação **sobreviveu** aos fatos. Cinco sinais, todos
-determinísticos (join de banco / metadado git — zero IA):
+**O que verifica:** se a aprovação **sobreviveu** aos fatos. Seis sinais, todos
+determinísticos (join de banco / metadado git — zero IA). O sexto (`registered_reversal`,
+subtarefa 2375 da tarefa `reversao-formalizada-tarefas-deployadas-1`) consome
+`reversoes_registradas` como fonte determinística do fato formalizado na própria app:
+
 
 | Sinal | Detecção mecânica |
 |-------|-------------------|
@@ -194,12 +197,20 @@ determinísticos (join de banco / metadado git — zero IA):
 | Revert no git | Scan do histórico da branch de integração por commits `Revert` tocando arquivos do `files_changed` salvo na revisão |
 | Tarefa de retrabalho | Nova tarefa em N dias (default 7) cuja lista de arquivos alterados **intersecta** `files_changed` (interseção de conjuntos de paths) |
 | Blocker posterior | Blocker criado na tarefa/subtarefa após `verified` |
+| Reversão registrada | Linha em `reversoes_registradas` (migration 0144) casando a revisão: reversão da tarefa inteira (`subtarefa_id IS NULL`) ou da subtarefa exata; dispara reavaliação imediata ignorando o cutoff de maturidade (§8) |
 
 **Como roda:** `ReviewOutcomeReconciler` no padrão dos reconciliadores existentes
 (boot + a cada 5 min): seleciona revisões `effective_verdict='aprovado'` com
-`merged_at` maduro (≥ 7 dias) e `outcome IS NULL`, avalia os 5 sinais, grava
-`outcome='survived'|'regressed'` + `outcome_evidence` (ids: deploy, commit revert,
-tarefa de retrabalho, blocker).
+`merged_at` maduro (≥ 7 dias) e `outcome IS NULL`, avalia os sinais, grava
+`outcome='survived'|'regressed'` + `outcome_evidence` (ids: gate job, deploy,
+commit revert, tarefa de retrabalho, blocker, registro de reversão).
+Além do ciclo periódico, uma reversão registrada em `reversoes_registradas`
+dispara **reavaliação imediata** das revisões aprovadas vinculadas à tarefa/
+subtarefa revertida via `ReviewOutcomeReconciler.reconcileRegisteredReversal`
+(caminho chamado pelo wiring existente ou diretamente pelo service após o insert):
+a seleção IGNORA o cutoff de maturidade para essas linhas e a escrita continua
+exclusivamente por CAS (`WHERE id=? AND outcome IS NULL`) — linha já avaliada não
+é reescrita nem re-emite evento. Ver §8 (data de corte da Calibração).
 
 > **Nota de implementação (T10, 2026-12-07).** Entregue em
 > `motor-v3/src/review/outcomeSignals.ts` (funções PURAS dos 5 sinais, zero I/O),
@@ -488,6 +499,37 @@ T7 → T8 → T12 → T10 → T11**.
     `review-attempts-budget-migration-0123-mysql.test.ts` (suíte de ambiente,
     MySQL real: schema, índices, boundaries e rollback).
 
+- **Reversões registradas ✅ implementada (2026-12-25, tarefa
+  `reversao-formalizada-tarefas-deployadas-1`, subtarefas 2373–2378)** —
+  caminho formalizado para registrar o fato de reversão dentro da própria
+  aplicação:
+  - **Registro:** tabela `reversoes_registradas` (migration
+    `0144_reversoes_registradas.sql`, aditiva/idempotente) persiste quem,
+    quando, motivo e sha opcional; endpoint + validação em
+    `api/reversoes-registrada.service.ts` /
+    `api/reversoes-registradas.controller.ts` / `api/reversoes-registradas.ts`
+    (contrato documentado em `CONTRATOS_API.md`) e UI mínima no Mapa de
+    Agentes (`screens/OperationMapScreen.tsx`).
+  - **Reavaliação imediata:** sinal V7 sexto `registered_reversal`
+    (`motor-v3/src/review/outcomeSignals.ts` +
+    `review/ReversionsRepository.ts`) consumido por
+    `ReviewOutcomeReconciler.reconcileRegisteredReversal`, que ignora o cutoff
+    de maturidade e escreve exclusivamente por CAS.
+  - **Distinção obrigatória:** reversão registrada ≠ rollback técnico executado
+    pela app — nenhuma rota desta entrega dispara deploy/rollback; o registro é
+    apenas do fato e da reavaliação dos outcomes das revisões vinculadas.
+  - **Data de corte para análise histórica da Calibração: 2026-12-25** — antes
+    desse marco não existia caminho imediato de registro/reavaliação dentro da
+    app; análises históricas de taxas de sobrevivência devem tratar a data como
+    início da cobertura completa (ver §8).
+  - **Testes:** suítes de ambiente MySQL
+    `reversoes-registradas-migration-0144-mysql.test.ts` e
+    `reversoes-registradas-smoke-reavaliacao-mysql.test.ts` (registro →
+    reavaliação imediata), além dos unitários em `motor-v3/test/`
+    (`review-outcome-signals.test.ts`, `review-outcome-reconciler.test.ts`) e
+    `api/__tests__/reversoes-registrada*.spec.ts` +
+    `screens/OperationMapScreen.reversao-registro.test.tsx`.
+
 ## 8. Riscos e mitigação
 
 | Risco | Mitigação |
@@ -495,6 +537,7 @@ T7 → T8 → T12 → T10 → T11**.
 | Camada nova trava o motor | D2 fail-open + todas as ações não-terminais + flag global + flags por ponto (rollback sem deploy) |
 | Custo/tempo extra por subtarefa | 2ª opinião só em caso fraco; revisão ~2–10 min; monitorar via `motor_subtask_reviews` |
 | Confiança autoavaliada inflada (modelo local) | V2/V3/V4 rebaixam mecanicamente; V8 calibra e no futuro corrige limiares por modelo |
+| Sobrevivência inflada por viés de seleção enquanto a reversão não for mecanismo da própria app (tarefa `reversao-formalizada-tarefas-deployadas-1`; registro vivo em §7 "Status de implementação" e V7; cross-referência nos docs correlatos de Calibração) | Registro formal de reversões em `reversoes_registradas` (migration 0144): endpoint + UI mínima registram o fato (quem/quando/motivo/sha); sinal 6 (`registered_reversal`, task subtarefa 2375/3) consome a tabela como fonte determinística e dispara **reavaliação imediata** dos outcomes das revisões aprovadas vinculadas à tarefa/subtarefa revertida — ignorando o cutoff de maturidade (`ReviewOutcomeReconciler.reconcileRegisteredReversal`), com escrita exclusivamente por CAS. Reversão registrada != rollback técnico executado pela app (fora do escopo inicial). **Data de corte para análise histórica da Calibração:** registros anteriores a 2026-12-25 não foram passados pelo caminho imediato; análises históricas devem tratar esse marco como início da cobertura completa.
 | Grounding check falso-negativo (trecho reformatado) | Normalização tolerante + política só rebaixa confiança (nunca reprova sozinha) |
 | Loop infinito DEV↔analista | D1-rev: teto dedicado de rodadas de revisão (`MOTOR_REVIEW_MAX_ATTEMPTS`, default 2) + timeout global; reprovação não consome tentativas de correção do DEV e esgotamento vira bloqueio durável legível (`review_attempts_exhausted`), nunca loop silencioso |
 

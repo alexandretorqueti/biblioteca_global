@@ -25,6 +25,10 @@ import {
   type ReviewOutcomeGitExecutor,
 } from '../src/review/ReviewOutcomeReconciler.js'
 
+// task reversao-formalizada-tarefas-deployadas-1 (subtarefa 2375/3): o caminho de
+// reavaliação imediata por reversão registrada (`reversoes_registradas`, migration
+// 0144) é coberto no bloco final deste arquivo.
+
 // ---------------------------------------------------------------------------
 // Relógio congelado e fixtures
 // ---------------------------------------------------------------------------
@@ -100,7 +104,16 @@ interface FakeBloqueio {
   created_at: Date
 }
 
+/** Linha fake de `reversoes_registradas` (migration 0144; sinal 6). */
+interface FakeReversaoRegistrada {
+  id: number
+  tarefa_id: number
+  /** NULL = reversão da tarefa inteira. */
+  subtarefa_id: number | null
+}
+
 interface FakeDb {
+  reversoesRegistradas?: FakeReversaoRegistrada[]
   projetos: { id: number; slug: string }[]
   pmc: { projeto_id: number; repo_path: string; branch_trabalho: string }[]
   tarefas: FakeTarefa[]
@@ -131,6 +144,7 @@ function novoDb(overrides: Partial<FakeDb> = {}): FakeDb {
     deployBatches: [],
     bloqueios: [],
     leadership: new Map(),
+    reversoesRegistradas: [],
     ...overrides,
   }
 }
@@ -235,6 +249,27 @@ function criarPoolFake(db: FakeDb): FakePoolHarness {
       return [{ affectedRows: 0 }]
     }
 
+    // --- seleção da reavaliação imediata por reversão registrada ---
+    // Roteada pelo marcador estável do SELECT (precede o ramo genérico
+    // `merged_at IS NOT NULL` do ciclo, que exige parâmetro de cutoff).
+    if (sql.includes('/* motor:reviews-por-reversao */')) {
+      // Espelha o OR do SQL real (`s.tarefa_id IN (?) OR s.id IN (?)`): quando a
+      // seleção é da tarefa inteira o source manda [-1] como sentinela — nesse caso
+      // NÃO há estreitamento por subtarefa; com ids reais estreita para eles.
+      const [tarefaId, subtarefasIds, limit] = params as [number, number[], number]
+      const ids = Array.isArray(subtarefasIds) ? subtarefasIds.map(Number) : []
+      const semRestricaoSubtarefa = ids.length === 0 || ids.includes(-1)
+      const rows = db.reviews
+        .filter(r => r.effective_verdict === 'aprovado' && r.outcome == null
+          && Number((db.subtarefas.find(s => s.id === r.subtarefa_id))?.tarefa_id ?? -1) === Number(tarefaId)
+          && (semRestricaoSubtarefa || ids.includes(Number(r.subtarefa_id))))
+        .sort((a, b) => a.id - b.id)
+        .slice(0, Number(limit))
+        .map(reviewRow)
+        .filter((x): x is NonNullable<ReturnType<typeof reviewRow>> => x != null)
+      return [rows]
+    }
+
     // --- seleções de candidatos (idx_outcome_pending) ---
     if (sql.includes('FROM motor_subtask_reviews r') && sql.includes('AND r.merged_at IS NULL')) {
       const [limit] = params as [number]
@@ -333,6 +368,33 @@ function criarPoolFake(db: FakeDb): FakePoolHarness {
       const rows = db.bloqueios
         .filter(b => b.tarefa_id === Number(tarefaId) || b.subtarefa_id === Number(subtarefaId))
         .map(b => ({ id: b.id, blocked_at: b.blocked_at, created_at: b.created_at }))
+      return [rows]
+    }
+
+    // --- sinal 6 / reavaliação imediata por reversão registrada (migration 0144) ---
+    if (sql.includes('SELECT id, subtarefa_id FROM reversoes_registradas')) {
+      const [tarefaId] = params as [number]
+      const rows = (db.reversoesRegistradas ?? [])
+        .filter(rv => rv.tarefa_id === Number(tarefaId))
+        .sort((a, b) => a.id - b.id)
+        .map(rv => ({ id: rv.id, subtarefa_id: rv.subtarefa_id }))
+      return [rows]
+    }
+    if (sql.includes("s.tarefa_id IN (?) OR s.id IN (?)")) {
+      const [tarefaId, idsSubtarefasParam, limit] = params as [number, number[], number]
+      const idsSubtarefas = Array.isArray(idsSubtarefasParam) ? idsSubtarefasParam : []
+      const rows = db.reviews
+        .filter(r => r.effective_verdict === 'aprovado' && r.outcome == null && r.merged_at != null)
+        .filter(r => {
+          const s = db.subtarefas.find(x => x.id === r.subtarefa_id)
+          if (!s || s.tarefa_id !== Number(tarefaId)) return false
+          // Sem restrição de subtarefa (-1 sentinela) ou a revisão é da subtask pedida.
+          return !idsSubtarefas.some(v => v > 0) || idsSubtarefas.includes(s.id)
+        })
+        .sort((a, b) => a.id - b.id)
+        .slice(0, Number(limit))
+        .map(reviewRow)
+        .filter((x): x is NonNullable<ReturnType<typeof reviewRow>> => x != null)
       return [rows]
     }
 
@@ -871,5 +933,109 @@ describe('ReviewOutcomeReconciler — ciclo e isolamento', () => {
     expect(res.reviews).toEqual([])
     expect(sqls.filter(s => s.includes('UPDATE motor_subtask_reviews'))).toHaveLength(0)
     expect(db.reviews[0].outcome).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (g) reavaliação IMEDIATA por reversão registrada — task reversao-formalizada-tarefas-deployadas-1
+// ---------------------------------------------------------------------------
+
+describe('ReviewOutcomeReconciler — reversão registrada (reavaliação imediata)', () => {
+  it('registro de reversão dispara avaliação SEM esperar maturidade; evidência cita o registro', async () => {
+    // merged_at de 2 dias atrás: NUNCA entraria no ciclo periódico (cutoff 7d).
+    const MERGED_RECENTE = AGORA - 2 * DIA
+    const db = novoDb({
+      reviews: [{
+        id: 1, subtarefa_id: 200, files_changed: ['src/a.ts'], merged_at: new Date(MERGED_RECENTE),
+        outcome: null, outcome_evidence: null, effective_verdict: 'aprovado', created_at: new Date(MERGED_RECENTE - HORA),
+      }],
+      reversoesRegistradas: [{ id: 55, tarefa_id: 100, subtarefa_id: null }],
+    })
+    const { reconciler, emit } = novoReconciler(db)
+
+    // O ciclo periódico NÃO toca a linha (imaturidade preservada).
+    const rCiclo = await reconciler.reconcile()
+    expect(rCiclo.reviews).toEqual([])
+    expect(db.reviews[0].outcome).toBeNull()
+    const res = await reconciler.reconcileRegisteredReversal({ tarefaId: 100 })
+    // Reversão registrada → reavaliação imediata regride na MESMA passada.
+    expect(res.enabled).toBe(true)
+    expect(res.reviews).toEqual([
+      expect.objectContaining({ reviewId: 1, status: 'regressed', regressedSignals: ['registered_reversal'] }),
+    ])
+    expect(db.reviews[0].outcome).toBe('regressed')
+    expect(JSON.parse(String(db.reviews[0].outcome_evidence))).toEqual({ reversalRecordIds: [55] })
+    expect(Buffer.byteLength(String(db.reviews[0].outcome_evidence), 'utf8')).toBeLessThanOrEqual(400)
+
+    // Evento de regressão emitido após o CAS vitorioso.
+    expect(emit).toHaveBeenCalledTimes(1)
+    expect(emit.mock.calls[0][0].eventCode).toBe(REVIEW_OUTCOME_REGRESSED_EVENT_CODE)
+  })
+
+  it('reversão de subtarefa específica só regride a revisão da própria subtarefa', async () => {
+    const MERGED_RECENTE = AGORA - 2 * DIA
+    const db = novoDb({
+      subtarefas: [
+        { id: 200, tarefa_id: 100, seq: 1, finalizada_em: new Date(MERGED_RECENTE), workspace_commit_sha: null },
+        { id: 201, tarefa_id: 100, seq: 2, finalizada_em: new Date(MERGED_RECENTE + HORA), workspace_commit_sha: null },
+      ],
+      reviews: [
+        { id: 1, subtarefa_id: 200, files_changed: ['src/a.ts'], merged_at: new Date(MERGED_RECENTE), outcome: null, outcome_evidence: null, effective_verdict: 'aprovado', created_at: new Date(MERGED_RECENTE - HORA) },
+        { id: 2, subtarefa_id: 201, files_changed: ['src/b.ts'], merged_at: new Date(MERGED_RECENTE + HORA), outcome: null, outcome_evidence: null, effective_verdict: 'aprovado', created_at: new Date(MERGED_RECENTE) },
+      ],
+      reversoesRegistradas: [{ id: 61, tarefa_id: 100, subtarefa_id: 201 }],
+    })
+    const { reconciler } = novoReconciler(db)
+
+    const res = await reconciler.reconcileRegisteredReversal({ tarefaId: 100, subtarefaId: 201 })
+    expect(res.reviews).toEqual([
+      expect.objectContaining({ reviewId: 2, status: 'regressed' }),
+    ])
+    // A revisão da outra subtarefa permanece intacta.
+    expect(db.reviews[0].outcome).toBeNull()
+    expect(db.reviews[1].outcome).toBe('regressed')
+  })
+
+  it('linha já avaliada nunca é reescrita nem re-emite evento (CAS)', async () => {
+    const db = novoDb({
+      reviews: [{
+        id: 1, subtarefa_id: 200, files_changed: ['src/a.ts'], merged_at: new Date(AGORA - HORA),
+        outcome: 'survived', outcome_evidence: '{"gateJobIds":[]}', effective_verdict: 'aprovado', created_at: new Date(AGORA - DIA),
+      }],
+      reversoesRegistradas: [{ id: 70, tarefa_id: 100, subtarefa_id: null }],
+    })
+    const { reconciler, emit } = novoReconciler(db)
+
+    const res = await reconciler.reconcileRegisteredReversal({ tarefaId: 100 })
+    // Não sai na seleção (outcome IS NULL) → no-op estruturado.
+    expect(res.skipped).toBe('nenhuma_review_pendente')
+    expect(db.reviews[0].outcome).toBe('survived')
+    expect(db.reviews[0].outcome_evidence).toBe('{"gateJobIds":[]}')
+    expect(emit).not.toHaveBeenCalled()
+  })
+
+  it('flag desligada = no-op com zero queries; reconcileRegisteredReversal nunca lança', async () => {
+    const db = novoDb({ reversoesRegistradas: [{ id: 80, tarefa_id: 100, subtarefa_id: null }] })
+    const harness = criarPoolFake(db)
+    const reconciler = new ReviewOutcomeReconciler(harness.pool, {
+      flagResolver: async () => false,
+      now: () => AGORA,
+      git: criarGitStub().git,
+      logger: { warn: vi.fn(), info: vi.fn() },
+    })
+    const res = await reconciler.reconcileRegisteredReversal({ tarefaId: 100 })
+    expect(res.enabled).toBe(false)
+    expect(res.skipped).toBe('flag_desativada')
+    expect(harness.sqls).toHaveLength(0)
+
+    // Pool quebrado → barreira final (entry estruturada, sem throw).
+    const poolQuebrado = { query: async () => { throw new Error('mysql_indisponivel') } } as unknown as Pool
+    const rec2 = new ReviewOutcomeReconciler(poolQuebrado, {
+      flagResolver: async () => true, now: () => AGORA,
+      git: criarGitStub().git, logger: { warn: vi.fn(), info: vi.fn() },
+    })
+    await expect(rec2.reconcileRegisteredReversal({ tarefaId: 100 })).resolves.toEqual(
+      expect.objectContaining({ enabled: true }),
+    )
   })
 })
