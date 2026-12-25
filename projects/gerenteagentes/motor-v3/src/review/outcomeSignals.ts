@@ -9,7 +9,7 @@
  * fatos, chama os 5 detectores e grava `outcome`/`outcome_evidence` em
  * `motor_subtask_reviews` (§5, migration 0119).
  *
- * Os 5 sinais (todos determinísticos, join de banco/metadado git — zero IA):
+ * Os 6 sinais (todos determinísticos, join de banco/metadado git — zero IA):
  * 1. `detectGateRegression` — job `test_gate_jobs` fase `post_dev` de subtarefa SEGUINTE
  *    da mesma tarefa (seq > revisada, `created_at > merged_at`) falhando em código não
  *    tocado por ela: `newFailures[].sourceFile` ∈ files_changed revisado ∉ files_changed
@@ -28,6 +28,12 @@
  * 5. `detectLaterBlocker` — bloqueio da tarefa/subtarefa com
  *    `COALESCE(blocked_at, created_at) > baseVerifiedAt` (= `merged_at ?? finalizada_em ??
  *    review.created_at`, resolvido pelo reconciliador e passado por parâmetro).
+ * 6. `detectRegisteredReversal` (task reversao-formalizada-tarefas-deployadas-1,
+ *    subtarefa 2375/3) — linha de `reversoes_registradas` (migration 0144) que casa a
+ *    revisão: reversão DA TAREFA (`subtarefa_id IS NULL`) ou DA SUBTAREFA exata.
+ *    Fonte determinística do fato formalizado de reversão — não depende do varredura
+ *    git do sinal 3 nem de rollback azul-verde observável; é o caminho de reavaliação
+ *    IMEDIATA (o reconciliador ignora o cutoff de maturidade para essas linhas).
  *
  * Normalização de paths (comparação dos conjuntos): trim + separador posix `/`;
  * caixa preservada exatamente como no diff — só há lowercase quando o FS alvo é
@@ -47,8 +53,8 @@ import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 /** Timestamp aceito pelos sinais: o driver MySQL devolve `Date` ou string; testes usam `Date`. */
 export type SignalTime = Date | string | number
 
-/** Um dos 5 sinais de §4 V7. */
-export type ReviewSignalKind = 'gate' | 'deploy' | 'revert' | 'rework' | 'blocker'
+/** Um dos 6 sinais de §4 V7 (+ reversão registrada, task reversao-formalizada-tarefas-deployadas-1). */
+export type ReviewSignalKind = 'gate' | 'deploy' | 'revert' | 'rework' | 'blocker' | 'registered_reversal'
 
 /** Evidências estruturadas por tipo de sinal (ids que provam o hit). */
 export interface SignalEvidence {
@@ -62,6 +68,8 @@ export interface SignalEvidence {
   reworkTaskIds?: number[]
   /** ids de `bloqueios` posteriores ao verified (sinal 5). */
   blockerIds?: number[]
+  /** ids de `reversoes_registradas` que casam a revisão (sinal 6 — registro formal da tarefa/subtarefa). */
+  reversalRecordIds?: number[]
 }
 
 /** Resultado de um sinal individual. */
@@ -455,7 +463,44 @@ export function detectLaterBlocker(input: LaterBlockerInput): SignalOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// Agregação — avaliação dos 5 sinais + evidência serializada
+// Sinal 6 — reversão REGISTRADA em `reversoes_registradas` (migration 0144)
+// ---------------------------------------------------------------------------
+
+/** Linha de `reversoes_registradas` coletada pelo reconciliador para a tarefa/revisão. */
+export interface RegisteredReversalCandidate {
+  /** `reversoes_registradas.id`. */
+  id: number
+  /** NULL = reversão da tarefa inteira; número = de uma subtarefa específica. */
+  subtarefaId: number | null
+}
+
+export interface RegisteredReversalInput {
+  reviewedSubtaskId: number
+  candidates: readonly RegisteredReversalCandidate[]
+}
+
+/**
+ * Sinal 6: existe registro formal de reversão (`reversoes_registradas`) que casa a
+ * revisão — da TAREFA (subtarefa_id IS NULL) ou DA SUBTAREFA exata. Fonte
+ * determinística do fato registrado na própria aplicação, independente do varredura git
+ * (sinal 3) e do rollback azul-verde observável (sinal 2).
+ */
+export function detectRegisteredReversal(input: RegisteredReversalInput): SignalOutcome {
+  const reversalRecordIds: number[] = []
+  for (const candidate of input.candidates ?? []) {
+    if (candidate == null || typeof candidate.id !== 'number' || !Number.isInteger(candidate.id)) continue
+    // Casa quando é reversão da tarefa inteira (NULL) OU exatamente desta subtarefa.
+    if (candidate.subtarefaId === null || Number(candidate.subtarefaId) === Number(input.reviewedSubtaskId)) {
+      if (!reversalRecordIds.includes(candidate.id)) reversalRecordIds.push(candidate.id)
+    }
+  }
+  if (reversalRecordIds.length === 0) return miss()
+  reversalRecordIds.sort((a, b) => a - b)
+  return { hit: true, evidence: { reversalRecordIds } }
+}
+
+// ---------------------------------------------------------------------------
+// Agregação — avaliação dos sinais + evidência serializada
 // ---------------------------------------------------------------------------
 
 /** Fatos completos de uma revisão (montados pelo reconciliador; nenhum timestamp nasce aqui). */
@@ -481,6 +526,10 @@ export interface ReviewSignalFacts {
   reworkCandidates?: readonly ReworkTaskCandidate[]
   /** Bloqueios da tarefa/subtarefa (sinal 5). */
   blockers?: readonly BlockerCandidate[]
+  /** `subtarefas.id` da revisão revisada — casa o sinal 6 com registros de subtarefa. */
+  reviewedSubtaskId?: number | null
+  /** Registros de `reversoes_registradas` da tarefa/revisão (sinal 6; migration 0144). */
+  registeredReversals?: readonly RegisteredReversalCandidate[]
   /** X horas do rollback (§4 V7; default 24). */
   rollbackWindowHours?: number
   /** N dias do retrabalho (§4 V7; default 7). */
@@ -496,6 +545,12 @@ export interface OutcomeSignalsResult {
   signals: Record<ReviewSignalKind, SignalOutcome>
   evidence: SignalEvidence
 }
+
+/** Ordem canônica dos sinais na evidência serializada (base da idempotência do CAS). */
+export const SIGNAL_KIND_ORDER: readonly ReviewSignalKind[] = [
+  'gate', 'deploy', 'revert', 'rework', 'blocker', 'registered_reversal',
+]
+
 
 /**
  * Avalia os 5 sinais de §4 V7 sobre os fatos de uma revisão: qualquer hit ⇒
@@ -534,9 +589,21 @@ export function evaluateOutcomeSignals(facts: ReviewSignalFacts): OutcomeSignals
     baseVerifiedAt: facts.baseVerifiedAt,
     blockers: facts.blockers ?? [],
   })
+  const registeredReversal = detectRegisteredReversal({
+    reviewedSubtaskId: Number(facts.reviewedSubtaskId ?? NaN),
+    candidates: facts.registeredReversals ?? [],
+  })
 
-  const signals: Record<ReviewSignalKind, SignalOutcome> = { gate, deploy, revert, rework, blocker }
-  const regressedSignals = (Object.keys(signals) as ReviewSignalKind[]).filter(k => signals[k].hit)
+  // Ordem canônica dos sinais — `registered_reversal` (sexto) entra por último.
+  const signals: Record<ReviewSignalKind, SignalOutcome> = {
+    gate,
+    deploy,
+    revert,
+    rework,
+    blocker,
+    registered_reversal: registeredReversal,
+  }
+  const regressedSignals = SIGNAL_KIND_ORDER.filter(k => signals[k].hit)
 
   const evidence: SignalEvidence = {}
   const gateJobIds: number[] = []
@@ -558,6 +625,13 @@ export function evaluateOutcomeSignals(facts: ReviewSignalFacts): OutcomeSignals
   if (reworkTaskIds.length > 0) evidence.reworkTaskIds = [...new Set(reworkTaskIds)].sort((a, b) => a - b)
   if (blockerIds.length > 0) evidence.blockerIds = [...new Set(blockerIds)].sort((a, b) => a - b)
 
+  // Sinal 6 — reversões registradas que casam a revisão (ids determinísticos).
+  const reversalRecordIds: number[] = []
+  for (const id of registeredReversal.evidence.reversalRecordIds ?? []) {
+    if (!reversalRecordIds.includes(id)) reversalRecordIds.push(id)
+  }
+  if (reversalRecordIds.length > 0) evidence.reversalRecordIds = [...new Set(reversalRecordIds)].sort((a, b) => a - b)
+
   return {
     outcome: regressedSignals.length > 0 ? 'regressed' : 'survived',
     regressedSignals,
@@ -573,16 +647,67 @@ export const OUTCOME_EVIDENCE_MAX_BYTES = 400
  * Serializa a evidência para a coluna `outcome_evidence`: JSON determinístico
  * (chaves em ordem fixa, ids ordenados — base da idempotência do reconciliador), com
  * truncagem por BYTES via `truncateResultadoUtf8` (nunca `slice` — regra 2026-12-07).
+ *
+ * Quando o JSON excede `maxBytes`, corta-se pelo INÍCIO preservando a CAUDA:
+ * as chaves novas (`reversalRecordIds`) vêm por último na ordem canônica e são a
+ * parte que prova o fato mais recente; o prefixo já documenta os demais ids.
+ *
+ * Ordem canônica das chaves — base da idempotência do CAS (tupla `as const`
+ * mantém a indexação tipada em runtime).
  */
+export const SIGNAL_EVIDENCE_KEYS = [
+  'gateJobIds', 'deployIds', 'revertCommits', 'reworkTaskIds', 'blockerIds', 'reversalRecordIds',
+] as const satisfies readonly (keyof SignalEvidence)[]
+type EvidenceKey = typeof SIGNAL_EVIDENCE_KEYS[number]
+
+/** Arrays normalizados (ordenados numericamente quando aplicável; null = ausente/vazio). */
+type EvidenceArrays = Record<EvidenceKey, unknown[] | null>
+
+function normalizeEvidence(evidence: SignalEvidence): EvidenceArrays {
+  const arrays = {} as EvidenceArrays
+  for (const key of SIGNAL_EVIDENCE_KEYS) {
+    const value = evidence[key]
+    arrays[key] = Array.isArray(value)
+      ? [...(value as readonly unknown[])].sort((a: unknown, b: unknown) => Number(a) - Number(b))
+      : null
+  }
+  return arrays
+}
+
 export function renderOutcomeEvidence(
   evidence: SignalEvidence,
   maxBytes: number = OUTCOME_EVIDENCE_MAX_BYTES,
 ): string {
-  const ordered: SignalEvidence = {}
-  if (evidence.gateJobIds && evidence.gateJobIds.length > 0) ordered.gateJobIds = evidence.gateJobIds
-  if (evidence.deployIds && evidence.deployIds.length > 0) ordered.deployIds = evidence.deployIds
-  if (evidence.revertCommits && evidence.revertCommits.length > 0) ordered.revertCommits = evidence.revertCommits
-  if (evidence.reworkTaskIds && evidence.reworkTaskIds.length > 0) ordered.reworkTaskIds = evidence.reworkTaskIds
-  if (evidence.blockerIds && evidence.blockerIds.length > 0) ordered.blockerIds = evidence.blockerIds
-  return truncateResultadoUtf8(JSON.stringify(ordered), maxBytes) ?? ''
+  // Normalização defensiva: cada chave da ordem canônica vira array ordenado ou some.
+  const arrays = normalizeEvidence(evidence)
+
+  const orderedParts: string[] = []
+  for (const key of SIGNAL_EVIDENCE_KEYS) {
+    const arr = arrays[key]
+    if (arr && arr.length > 0) orderedParts.push(`${JSON.stringify(key)}:${JSON.stringify(arr)}`)
+  }
+  const json = `{${orderedParts.join(',')}}`
+  if (Buffer.byteLength(json, 'utf8') <= maxBytes) return json
+
+  // Orçamento da cauda: mantém a última chave completa (prova do sinal mais novo);
+  // se nem isso couber, cai no truncate genérico (preserva início + fim).
+  let tailEntry: { key: EvidenceKey; value: unknown[] } | null = null
+  for (let i = SIGNAL_EVIDENCE_KEYS.length - 1; i >= 0; i -= 1) {
+    const key = SIGNAL_EVIDENCE_KEYS[i]!
+    const arr = arrays[key]
+    if (!arr || arr.length === 0) continue
+    if (Buffer.byteLength(JSON.stringify({ [key]: arr }), 'utf8') <= maxBytes) {
+      tailEntry = { key, value: arr }
+      break
+    }
+  }
+  if (!tailEntry) return truncateResultadoUtf8(json, maxBytes) ?? ''
+  const tailJson = JSON.stringify({ [tailEntry.key]: tailEntry.value })
+  // Prefixo truncado para caber `{..."<tail>":<ids>}` sem estourar o limite.
+  const prefixBudget = Math.max(2, maxBytes - Buffer.byteLength(tailJson, 'utf8'))
+  let head = json.slice(0, Math.min(prefixBudget * 3, json.length))
+  while (head && Buffer.byteLength(`{${head},${tailJson.slice(1)}`, 'utf8') > maxBytes) {
+    head = Array.from(head).slice(0, -1).join('')
+  }
+  return `{${head},${tailJson.slice(1)}`
 }
