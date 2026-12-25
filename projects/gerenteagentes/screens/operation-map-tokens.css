@@ -17,9 +17,10 @@
  *
  * Port 1:1 do <style> inline do HTML-fonte
  * (docs/gerente_agentes_cockpit_de_opera_o_orquestra_o_paralela_mapa_de_n_s.html,
- * linhas 32-85) — a FONTE ÚNICA do desenho do cockpit, consumível tanto pela
- * maquete (OperationMapV2Screen) quanto pela tela real (OperationMapScreen) e,
- * quando esta migrar, sem injetar Tailwind Play CDN nem Lucide em runtime.
+ * linhas 32-85) — a FONTE ÚNICA do desenho do cockpit, consumido pela tela
+ * real (OperationMapScreen, rota mapa-agentes) sem injetar Tailwind Play CDN
+ * nem Lucide em runtime. (A maquete OperationMapV2Screen foi removida na
+ * subtarefa 7 do fechamento.)
  *
  * Os valores espelham `operation-map-tokens.ts` (tokens de superfície, orbs,
  * radar, painéis e telemetria) — qualquer ajuste de cor deve ser feito nos

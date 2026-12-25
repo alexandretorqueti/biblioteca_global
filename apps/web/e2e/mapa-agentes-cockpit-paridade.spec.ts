@@ -93,7 +93,18 @@ async function abrirMapaAgentes(page: Page, viewport: { width: number; height: n
   // da tela mapa-agentes é o wrapper raiz `operation-map-screen`.
   const itemMenu = page.getByRole("button", { name: /Mapa de agentes/i }).first()
   if (!(await itemMenu.isVisible().catch(() => false))) {
-    await page.locator('[aria-label*="menu" i], [data-testid*="menu-toggle" i]').first().click({ timeout: 5_000 }).catch(() => {})
+    // Desktop: o drawer começa ABERTO (menuCollapsed=false no GeradorSistema);
+    // só clicar no toggle quando ele está de fato recolhido ("Mostrar menu").
+    // Um seletor genérico de "menu" clicava em "Ocultar menu" enquanto o config
+    // ainda hidratava, FECHANDO o drawer e o item nunca aparecia (corrida do
+    // primeiro teste a frio). Mobile: o botão próprio é "Abrir menu".
+    const mostrarDesktop = page.getByRole("button", { name: "Mostrar menu" })
+    const abrirMobile = page.getByRole("button", { name: "Abrir menu" })
+    if (await mostrarDesktop.isVisible().catch(() => false)) {
+      await mostrarDesktop.click({ timeout: 5_000 }).catch(() => {})
+    } else if (await abrirMobile.isVisible().catch(() => false)) {
+      await abrirMobile.click({ timeout: 5_000 }).catch(() => {})
+    }
   }
   await itemMenu.click({ timeout: 15_000 })
   await expect(page.getByTestId("operation-map-screen").first()).toBeVisible({ timeout: 30_000 })
