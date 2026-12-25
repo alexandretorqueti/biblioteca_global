@@ -31,8 +31,36 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { derivePairProvider } from '../execution/ProviderCapacity.js'
 import { asError, isTransientConsoleError } from '../shared/consoleTransientErrors.js'
+import {
+  DEFERRED_LANE_BUSY_ERROR,
+  LANE_BUSY_DEFERRED_MARKER,
+} from '../primitives/session-lane-busy-guard.js'
 
 const execFileAsync = promisify(execFile)
+
+/**
+ * Classificação determinística da parede auto-infligida / veredito de espera
+ * causada por injeção de mensagem em sessão com run ativo (tarefa
+ * baseline-fix-sessao-por-execucao-1, subtarefa 3; bloqueio 5373). Casa SOMENTE:
+ * - as marcas canônicas do guard da subtarefa 2 (`[LANE_BUSY_DEFERRED]` /
+ *   DEFERRED_LANE_BUSY_ERROR — o envio foi adiado pela primitiva);
+ * - o erro de takeover do Console quando a injeção ocorreu mesmo assim em run
+ *   ativo (`EmbeddedAttemptSessionTakeoverError`, exposto pelo describe como
+ *   `lastRunError` dentro de "Run falhou: ...").
+
+* Nessas condições o modelo NÃO é culpado: não é falha de capacidade/provider,
+ * não gera cooldown e não promove a cadeia. Molde estrutural das paredes de
+ * orçamento do commit c6e66bd7 (classificação determinística compartilhada).
+ */
+function isLaneBusySelfInflictedError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error ?? '')
+  if (!text) return false
+  return (
+    text.includes(LANE_BUSY_DEFERRED_MARKER)
+    || text.includes(DEFERRED_LANE_BUSY_ERROR)
+    || /EmbeddedAttemptSessionTakeoverError/i.test(text)
+  )
+}
 
 /**
  * Inteiro positivo a partir de env/config, com fallback (nunca 0/negativo/NaN).
@@ -178,6 +206,16 @@ export interface WorkerResult {
    * queimar tentativa e sem bloqueio.
    */
   transientCreateFailure?: { error: string; createAttempts?: number }
+  /**
+   * Parede auto-infligida por injeção em sessão ocupada (tarefa baseline-fix-
+   * sessao-por-execucao-1, subtarefa 3; bloqueio 5373): o motor injetou mensagem
+   * numa sessão com run ativo (`laneBusy`) e o run seguinte falhou com evidência
+   * de lane ocupada/takeover — NÃO é falha de capacidade do modelo. Sem
+   * recordModelFailure/cooldown, tentativa estornada (`attempts--`) e nenhum
+   * modelo promovido pela cadeia. O consumidor usa a flag para ADIAR a execução
+   * (re-fila level-triggered) sem queimar tentativa e sem bloqueio.
+   */
+  laneBusySelfInflicted?: { error: string }
 }
 
 /**
@@ -891,6 +929,29 @@ export class WorkerLauncher {
         if (prompt.context && !reuseSession) {
           const contextResult = await sendMessage.handler(context, { message: prompt.context })
           if (!contextResult.success) {
+            // Subtarefa 3 (bloqueio 5373): injeção adiada pelo guard de lane ou
+            // takeover do Console ⇒ parede auto-infligida em baseline_fix — não é
+            // falha de modelo: estorna a tentativa, sem cooldown/promoção; o
+            // consumidor adia level-triggered via sinal dedicado.
+            if (
+              context.sessionKind === 'baseline_fix'
+              && isLaneBusySelfInflictedError(contextResult.error)
+            ) {
+              attempts--
+              lastError = contextResult.error ?? 'Mensagem adiada por lane ocupada'
+              context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-injeção em sessão ocupada (baseline_fix); sem consumo de tentativa nem falha de modelo', {
+                attempts,
+                sessionId: context.sessionId ?? null,
+              })
+              return {
+                success: false,
+                attempts,
+                error: lastError,
+                ...(model ? { model } : {}),
+                laneBusySelfInflicted: { error: lastError },
+                ...(failures.length > 0 ? { failures } : {}),
+              }
+            }
             context.logger?.error('Falha ao enviar contexto da tarefa', { error: contextResult.error })
             lastError = contextResult.error ?? 'Falha ao enviar contexto da tarefa'
             failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
@@ -909,6 +970,28 @@ export class WorkerLauncher {
         continuationPrompt = null
 
         if (!sendResult.success) {
+          // Subtarefa 3 (bloqueio 5373): mesma classificação da parede
+          // auto-infligida para o comando principal — injeção em sessão com run
+          // ativo não pode queimar a cadeia de modelos.
+          if (
+            context.sessionKind === 'baseline_fix'
+            && isLaneBusySelfInflictedError(sendResult.error)
+          ) {
+            attempts--
+            lastError = sendResult.error ?? 'Mensagem adiada por lane ocupada'
+            context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-injeção em sessão ocupada (baseline_fix); sem consumo de tentativa nem falha de modelo', {
+              attempts,
+              sessionId: context.sessionId ?? null,
+            })
+            return {
+              success: false,
+              attempts,
+              error: lastError,
+              ...(model ? { model } : {}),
+              laneBusySelfInflicted: { error: lastError },
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
           context.logger?.error('Falha ao enviar mensagem', { error: sendResult.error })
           lastError = sendResult.error ?? 'Falha ao enviar mensagem'
           failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
@@ -1042,6 +1125,29 @@ export class WorkerLauncher {
               error: lastError,
               attempts,
               ...(model ? { model } : {}),
+            }
+          }
+          // Subtarefa 3 (bloqueio 5373): o run seguinte à injeção falhou com
+          // evidência de lane ocupada/takeover ⇒ parede auto-infligida /
+          // veredito de espera em baseline_fix — estorna a tentativa e devolve o
+          // sinal dedicado sem recordModelFailure nem promoção de cadeia.
+          if (
+            context.sessionKind === 'baseline_fix'
+            && isLaneBusySelfInflictedError(waitResult.error)
+          ) {
+            attempts--
+            context.logger?.warn('[WorkerLauncher] Run pós-injeção falhou por lane ocupada (baseline_fix); veredito de espera sem consumo de tentativa', {
+              attempts,
+              sessionId: context.sessionId ?? null,
+              error: String(lastError).slice(0, 200),
+            })
+            return {
+              success: false,
+              attempts,
+              error: lastError,
+              ...(model ? { model } : {}),
+              laneBusySelfInflicted: { error: lastError },
+              ...(failures.length > 0 ? { failures } : {}),
             }
           }
           failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
