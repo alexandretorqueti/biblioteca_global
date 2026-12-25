@@ -1691,7 +1691,7 @@ export class WorkerLauncher {
       const message = [
         `${blockError}.`,
         ...buildNoChangesInstruction(),
-        `Entregas sem diff aceitas pelo gate: (a) relatório de validação por extenso + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada na base — aponte o commit.`,
+        `Entregas sem diff aceitas pelo gate: (a) relatório de validação por extenso + ::DONE:: ::NO_CHANGES::; (b) o HEAD do worktree autorizado (${context.worktreePath}) já contém a entrega desta subtarefa commitada (na base ou na própria branch — aponte o commit).`,
         'Esta é uma reorientação corretiva única nesta sessão. Não repita o trabalho nem altere código apenas para produzir diff: se não havia alteração legítima a fazer, responda agora com o relatório de validação (comandos e resultados) e finalize com ::DONE:: ::NO_CHANGES:: na última linha.',
       ].join('\n')
       const sendResult = await sendMessage.handler(context, { message })

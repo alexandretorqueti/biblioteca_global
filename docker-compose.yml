@@ -142,6 +142,11 @@ services:
       MOTOR_RABBITMQ_RETRY_DELAY_MS: ${MOTOR_RABBITMQ_RETRY_DELAY_MS:-30000}
       MOTOR_RABBITMQ_PREFETCH: ${MOTOR_RABBITMQ_PREFETCH:-5}
       MOTOR_QUEUE_MAX_ATTEMPTS: ${MOTOR_QUEUE_MAX_ATTEMPTS:-3}
+      # Teto do run de verificação pós-deploy (WorkerLauncher do PostDeployVerifier).
+      # Precisa subir JUNTO com projeto_motor_config.postdeploy_timeout_ms (banco) e
+      # agents.defaults.timeoutSeconds (Gateway) — a menor parede corta o run vivo
+      # (classe run_timeout: 10 falhas em 5 dias com modelo local em CPU).
+      MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS: ${MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS:-7200000}
       # Isa Chat
       ISA_PROJECT_ID: ${ISA_PROJECT_ID:-640}
       ISA_AGENT_ID: ${ISA_AGENT_ID:-isa}
