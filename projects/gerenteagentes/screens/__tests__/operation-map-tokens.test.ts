@@ -28,9 +28,11 @@ import {
   cockpitStageToken,
   type StageKey,
 } from "../operation-map-tokens"
-import { STAGE_STYLES } from "../operation-map-v2-data"
+// A maquete ("Mapa de Agentes 2") foi removida na subtarefa 7 do fechamento da
+// tarefa cockpit-v2-migracao-1 — os tokens abaixo são agora consumidos SOMENTE
+// pela tela real (OperationMapScreen + OperationMapCanvas).
 
-const SCREENS_DIR = path.dirname(fileURLToPath(new URL("../OperationMapV2.css", import.meta.url)))
+const SCREENS_DIR = path.dirname(fileURLToPath(new URL("../OperationMapScreen.tsx", import.meta.url)))
 
 function readScreenFile(name: string): string {
   return readFileSync(path.join(SCREENS_DIR, name), "utf8")
@@ -78,15 +80,6 @@ describe("operation-map-tokens — paleta semântica por estágio", () => {
     expect(ALL_STAGES.sort()).toEqual(
       ["alert", "analysis", "cancelada", "deployada", "dev", "draft", "encerrada", "monitor"].sort(),
     )
-  })
-
-  it("deriva STAGE_STYLES (maquete) da MESMA fonte única", () => {
-    for (const stage of ALL_STAGES) {
-      const token = COCKPIT_STAGE_TOKENS[stage]
-      expect(STAGE_STYLES[stage]).toEqual(token.tailwind)
-      expect(token.label).toBe(token.tailwind.label)
-      expect(token.label).toBe(STAGE_STYLES[stage].label)
-    }
   })
 
   it("converte as cores Tailwind do HTML-fonte em valores CSS concretos", () => {
@@ -204,7 +197,6 @@ describe("operation-map-tokens — helpers de sx para a tela real (sem Tailwind)
 
 describe("operation-map-tokens.css — escopo e reuso do preflight", () => {
   const tokensCss = readScreenFile("operation-map-tokens.css")
-  const v2Css = readScreenFile("OperationMapV2.css")
 
   it("mantém TODAS as regras sob .om2-root (exceto o pulso do indicador ao vivo da barra de telemetria REAL)", () => {
     // Camada 2d: a barra de telemetria do Mapa REAL usa `.dot-live` fora do
@@ -245,24 +237,15 @@ describe("operation-map-tokens.css — escopo e reuso do preflight", () => {
     expect(tokensCss).toContain("rgba(148, 163, 184, 0.22)")
   })
 
-  it("OperationMapV2.css apenas importa a base e mantém só o wrapper da maquete", () => {
-    expect(v2Css).toContain('@import "./operation-map-tokens.css"')
-    // não duplica a base/keyframes na maquete
-    expect(v2Css).not.toContain("@keyframes orb-pulse-sky")
-    expect(v2Css).not.toContain(".om2-surface")
-    const selectors = ruleSelectors(v2Css)
-    expect(selectors.length).toBeGreaterThan(0)
-    expect(selectors.filter((s) => !s.startsWith(".om2-root"))).toEqual([])
-  })
 })
 
 describe("rota real (mapa-agentes) — sem Tailwind Play CDN nem Lucide em runtime", () => {
   const screenFiles = readdirSync(SCREENS_DIR).filter((f) => f.endsWith(".tsx") && !f.startsWith("__"))
 
-  it("nenhuma tela exceto a maquete referencia CDN de Tailwind/Lucide", () => {
+  it("nenhuma tela referencia CDN de Tailwind/Lucide (maquete removida na subtarefa 7)", () => {
+    expect(screenFiles.some((f) => f.startsWith("OperationMapV2"))).toBe(false)
     const offenders: string[] = []
     for (const file of screenFiles) {
-      if (file === "OperationMapV2Screen.tsx") continue
       const src = readScreenFile(file)
       if (/cdn\.tailwindcss\.com|unpkg\.com\/lucide|data-lucide=|createElement\("script"\)/.test(src)) {
         offenders.push(file)
@@ -278,10 +261,4 @@ describe("rota real (mapa-agentes) — sem Tailwind Play CDN nem Lucide em runti
     expect(src).not.toMatch(/appendChild\(\s*(document\.)?createElement\("script"\)/)
   })
 
-  it("a maquete mantém os scripts apenas como fallback enquanto existir", () => {
-    const v2 = readScreenFile("OperationMapV2Screen.tsx")
-    expect(v2).toContain("https://cdn.tailwindcss.com")
-    expect(v2).toContain("https://unpkg.com/lucide@latest")
-    expect(v2).toContain("SOMENTE MAQUETE")
-  })
 })

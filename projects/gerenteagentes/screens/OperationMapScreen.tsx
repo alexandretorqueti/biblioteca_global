@@ -270,8 +270,9 @@ function eventLabel(type: string) { return ({ task_started: "Tarefa iniciada", t
 // cockpit mas consomem exclusivamente os canais do V1: chat via
 // GET/POST /gerenteagentes/tarefas/:id/chat (lista integral com delivery state
 // por mensagem), logs via GET /tarefas/:id/operacoes-motor e histórico via
-// events do motor-detail. operation-map-v2-data.ts é só referência visual e
-// não é importado pela rota real (guarda estática nos testes da subtarefa).
+// events do motor-detail. A fonte mock da antiga maquete foi removida na
+// subtarefa 7 do fechamento; nenhum dado estático existe na rota real (guarda
+// estática nos testes da subtarefa).
 /**
  * Camada 2d (tarefa cockpit-v2-migracao-1): métricas agregadas da barra de
  * telemetria do topo. Derivadas EXCLUSIVAMENTE dos payloads já expostos pela

@@ -50,16 +50,6 @@ export const config: GeradorSistemaConfig = {
           },
         },
         {
-          id: "mapa-agentes-2-view",
-          label: "Mapa de Agentes 2",
-          path: "mapa-agentes-2",
-          icon: "account_tree",
-          screen: {
-            kind: "custom",
-            componentId: "gerenteagentes-operation-map-v2",
-          },
-        },
-        {
           id: "isa-chat-view",
           label: "Conversar com a Isa",
           path: "isa-chat",
