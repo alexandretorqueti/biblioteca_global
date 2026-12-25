@@ -5,6 +5,8 @@
  * parâmetro (mesmo contrato dos módulos T2–T5 de review).
  */
 import { describe, expect, it } from 'vitest'
+// task reversao-formalizada-tarefas-deployadas-1 (subtarefa 2375/3):
+// `detectRegisteredReversal` adicionado aos imports do módulo puro abaixo.
 import {
   DEPLOY_ROLLBACK_WINDOW_HOURS_DEFAULT,
   OUTCOME_EVIDENCE_MAX_BYTES,
@@ -12,6 +14,7 @@ import {
   detectDeployFailure,
   detectGateRegression,
   detectGitRevert,
+  detectRegisteredReversal,
   detectLaterBlocker,
   detectReworkTask,
   evaluateOutcomeSignals,
@@ -560,6 +563,38 @@ describe('evaluateOutcomeSignals', () => {
     const rendered = renderOutcomeEvidence(big)
     expect(Buffer.byteLength(rendered, 'utf8')).toBeLessThanOrEqual(OUTCOME_EVIDENCE_MAX_BYTES)
     expect(rendered.length).toBeGreaterThan(0)
+  })
+
+  // task reversao-formalizada-tarefas-deployadas-1 (subtarefa 2375/3): sinal 6.
+  it('sinal 6 — registro de reversão da tarefa OU da subtarefa casa; outro não', () => {
+    const hitTarefa = detectRegisteredReversal({ reviewedSubtaskId: 200, candidates: [{ id: 9, subtarefaId: null }] })
+    expect(hitTarefa.hit).toBe(true)
+    expect(hitTarefa.evidence.reversalRecordIds).toEqual([9])
+
+    const hitSubtask = detectRegisteredReversal({ reviewedSubtaskId: 200, candidates: [{ id: 11, subtarefaId: 200 }] })
+    expect(hitSubtask.hit).toBe(true)
+
+    const missOutra = detectRegisteredReversal({ reviewedSubtaskId: 200, candidates: [{ id: 12, subtarefaId: 201 }] })
+    expect(missOutra.hit).toBe(false)
+
+    // Ordenação determinística dos ids quando há múltiplos registros casados.
+    const multi = detectRegisteredReversal({
+      reviewedSubtaskId: 5,
+      candidates: [
+        { id: 30, subtarefaId: null },
+        { id: 7, subtarefaId: 5 },
+        { id: 18, subtarefaId: null },
+        { id: 44, subtarefaId: 6 }, // não casa (outra subtarefa)
+      ],
+    })
+    expect(multi.hit).toBe(true)
+    expect(multi.evidence.reversalRecordIds).toEqual([7, 18, 30])
+
+    // Via agregação (evaluateOutcomeSignals) o sinal entra em regressedSignals/evidence.
+    const agg = evaluateOutcomeSignals(factsBase({ registeredReversals: [{ id: 90, subtarefaId: null }], reviewedSubtaskId: 2 }))
+    expect(agg.outcome).toBe('regressed')
+    expect(agg.regressedSignals).toContain('registered_reversal')
+    expect(JSON.parse(renderOutcomeEvidence(agg.evidence))).toEqual({ reversalRecordIds: [90] })
   })
 
   it('evidência pequena não é truncada', () => {
