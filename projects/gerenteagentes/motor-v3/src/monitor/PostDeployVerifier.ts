@@ -716,7 +716,7 @@ export class PostDeployVerifier {
      * monitor-posdeploy-leitura). O timeout EFETIVO por execução é
      * `min(timeoutMs, teto)`; o teto existe para o launcher não cortar um
      * deadline por projeto maior com o timeout padrão de 900s. Default env
-     * MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS → 3_600_000 (1h). Posicionado no
+     * MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS → 7_200_000 (2h, 2026-12-25). Posicionado no
      * FIM da assinatura para não deslocar os slots posicionais dos
      * construtores de teste existentes (subtarefas 2/3).
      */
@@ -749,7 +749,7 @@ export class PostDeployVerifier {
     this.postDeployTransport = postDeployTransport ?? null
     this.timeoutCeilingMs = timeoutCeilingMs && timeoutCeilingMs > 0
       ? timeoutCeilingMs
-      : Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 3_600_000)
+      : Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000)
   }
 
   readonly maxConcurrent: number
@@ -765,7 +765,7 @@ export class PostDeployVerifier {
    * Timeout EFETIVO da auditoria (subtarefa 4): `projeto_motor_config.
    * postdeploy_timeout_ms` (migration 0139, join via projetos_captados.slug)
    * ?? env MOTOR_POSTDEPLOY_TIMEOUT_MS (default 900_000 = 15min), limitado ao
-   * teto `min(…, timeoutCeilingMs)`. Teto default 3_600_000 — o launcher é
+   * teto `min(…, timeoutCeilingMs)`. Teto default 7_200_000 — o launcher é
    * construído com esse teto (start.ts), então um projeto configurado com
    * timeout maior que 900s não é cortado pelos 900s fixos.
    */

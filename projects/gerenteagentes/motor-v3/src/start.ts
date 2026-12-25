@@ -938,15 +938,17 @@ async function start() {
     // motor.commands (caminho do pipeline, inalterado).
     // Subtarefa 4 (tarefa monitor-posdeploy-leitura): o teto de timeout do
     // worker é o CEILING (env MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS, default
-    // 3_600_000) — NÃO o timeout padrão de 900s. O deadline POR PROJETO é
+    // 7_200_000 = 2h desde 2026-12-25: modelo local em CPU precisa de mais de
+    // 1h; alinhar com postdeploy_timeout_ms do banco e timeoutSeconds do
+    // Gateway — a menor parede corta o run vivo) — NÃO o timeout padrão de 900s. O deadline POR PROJETO é
     // entregue via deadlineAt em executeTask (parâmetro já existente do
     // WorkerLauncher, limitado a min(config.globalTimeoutMs, orçamento));
     // com o teto fixo em 900s um projeto configurado com timeout maior que
     // 900s seria cortado pelo launcher antes do deadline por projeto.
     const postDeployWorker = new WorkerLauncher({
       maxAttempts: Number(process.env.MOTOR_POSTDEPLOY_MAX_ATTEMPTS || 1),
-      timeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 3_600_000),
-      globalTimeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 3_600_000),
+      timeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
+      globalTimeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
     })
     postDeployVerifier = new PostDeployVerifier(
