@@ -1,3 +1,13 @@
+@keyframes dot-soft {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.85); }
+}
+/* Pulso do indicador ao vivo fora do escopo `.om2-root` (Camada 2d / barra de
+   telemetria do Mapa REAL, que não usa o container escuro da maquete): a regra
+   é idêntica à versão escopada abaixo e os dois usos coexistem sem colisão.
+   O keyframe `dot-soft` é declarado uma única vez no arquivo inteiro. */
+.dot-live { animation: dot-soft 1.6s ease-in-out infinite; }
+
 /**
  * operation-map-tokens.css — CSS ESCOPADO compartilhado do "cockpit de
  * operação" (Mapa de Agentes 2), extraído de OperationMapV2.css na Camada 1
@@ -78,10 +88,6 @@
 .om2-root .orb-monitor { animation: orb-pulse-emerald 2.2s infinite; }
 .om2-root .orb-alert { animation: orb-pulse-alert 1.5s infinite; }
 
-@keyframes dot-soft {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.85); }
-}
 .om2-root .dot-live { animation: dot-soft 1.6s ease-in-out infinite; }
 
 .om2-root .surface-card {

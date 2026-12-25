@@ -206,10 +206,12 @@ describe("operation-map-tokens.css — escopo e reuso do preflight", () => {
   const tokensCss = readScreenFile("operation-map-tokens.css")
   const v2Css = readScreenFile("OperationMapV2.css")
 
-  it("mantém TODAS as regras sob .om2-root (sem vazamento global)", () => {
+  it("mantém TODAS as regras sob .om2-root (exceto o pulso do indicador ao vivo da barra de telemetria REAL)", () => {
+    // Camada 2d: a barra de telemetria do Mapa REAL usa `.dot-live` fora do
+    // container escuro da maquete; é a ÚNICA exceção documentada ao escopo.
     const selectors = ruleSelectors(tokensCss)
     expect(selectors.length).toBeGreaterThan(20)
-    const unscoped = selectors.filter((s) => !s.startsWith(".om2-root"))
+    const unscoped = selectors.filter((s) => !s.startsWith(".om2-root") && s !== ".dot-live")
     expect(unscoped).toEqual([])
   })
 

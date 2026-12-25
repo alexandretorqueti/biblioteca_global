@@ -1,0 +1,110 @@
+/**
+ * Camada 2d da tarefa cockpit-v2-migracao-1: testes unitários da barra de
+ * telemetria do topo do Mapa REAL (`OperationMapScreen`). Cada widget deve ser
+ * rastreável a um campo JÁ EXPOSTO pela API do motor ou ao estado de conexão já
+ * mantido pela tela — os casos abaixo cobrem exatamente essa superfície, sem
+ * endpoint novo nem contrato alterado. O teste de integração com o payload real
+ * (tarefas-com-status + eventos realtime/map_snapshot sobre a rota completa) vive em
+ * `__tests__/OperationMapScreen.telemetria.test.tsx`.
+ */
+import React from "react"
+import { describe, expect, it } from "vitest"
+import { render, screen } from "@testing-library/react"
+
+import CockpitTelemetryBar, { type CockpitTelemetryBarProps } from "../CockpitTelemetryBar"
+import "@testing-library/jest-dom/vitest"
+
+const BASE_PROPS: CockpitTelemetryBarProps = {
+  motorActive: true,
+  connection: "open",
+  totalTarefas: 5,
+  ativasParalelo: 3,
+  bloqueadas: 1,
+  totalSubtarefas: 42,
+  aguardandoCapacidade: 0,
+  elegiveisRecuperacao: 0,
+}
+
+describe("CockpitTelemetryBar — barra de telemetria superior do cockpit", () => {
+  it("renderiza todos os widgets quando há dados carregados e realtime aberto", () => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} />)
+
+    const bar = screen.getByTestId("cockpit-telemetry-bar")
+    expect(bar).toBeInTheDocument()
+
+    // Motor online (dot esmeralda + rótulo) a partir do estado persistido.
+    expect(screen.getByTestId("telemetry-motor-dot")).toHaveAttribute("data-state", "online")
+    expect(screen.getByTestId("telemetry-motor-label").textContent).toBe("Motor online")
+
+    // Contadores mono rastreáveis aos payloads já expostos pela API do motor.
+    expect(screen.getByTestId("telemetry-counters-tarefas").textContent).toContain("5 tarefas")
+    expect(screen.getByTestId("telemetry-counters-ativas").textContent).toContain("3 ativas em paralelo")
+    expect(screen.getByTestId("telemetry-capacity-wait-value").textContent).toContain("0")
+    expect(screen.getByTestId("telemetry-recovery-eligible-value").textContent).toContain("0")
+    expect(screen.getByTestId("telemetry-counters-bloqueadas").textContent).toBe("1")
+    expect(screen.getByTestId("telemetry-counters-subtarefas").textContent).toBe("42")
+
+    // Estado de conexão RealtimeClient da tela (sem endpoint novo).
+    expect(screen.getByTestId("telemetry-realtime-dot")).toHaveAttribute("data-state", "open")
+  })
+
+  it.each([["closed"], ["connecting"]] as const)("reflete o estado realtime %s no dot e no rótulo", connection => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} connection={connection} />)
+
+    const dot = screen.getByTestId("telemetry-realtime-dot")
+    expect(dot).toHaveAttribute("data-state", connection)
+    if (connection === "connecting") {
+      // Sem confirmação ainda: o motor não pode ser anunciado como online.
+      expect(screen.getByTestId("telemetry-motor-label").textContent).not.toBe("Motor online")
+      expect(screen.getByTestId("telemetry-realtime-label").textContent).toBe("Conectando…")
+    } else {
+      // Fechado: sinal indisponível enquanto a reconexão do canal map não abre.
+      expect(screen.getByTestId("telemetry-motor-label").textContent).toContain("Sinal do Motor indisponível")
+      expect(screen.getByText(/Reconectando…/)).toBeInTheDocument()
+    }
+  })
+
+  it("marca o motor como pausado quando isActive=false, mesmo com contadores presentes", () => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} motorActive={false} />)
+
+    expect(screen.getByTestId("telemetry-motor-dot")).toHaveAttribute("data-state", "paused")
+    expect(screen.getByTestId("telemetry-motor-label").textContent).toBe("Motor pausado")
+  })
+
+  it.each([1, 2])("pluraliza corretamente as %d tarefas", totalTarefas => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} totalTarefas={totalTarefas} ativasParalelo={0} bloqueadas={0} totalSubtarefas={0} aguardandoCapacidade={0} elegiveisRecuperacao={0} />)
+
+    const texto = screen.getByTestId("telemetry-counters-tarefas").textContent ?? ""
+    if (totalTarefas === 1) expect(texto).toContain("1 tarefa")
+    else expect(texto).toContain(`${totalTarefas} tarefas`)
+  })
+
+  it("destaca espera de capacidade e recuperação quando os campos capacityWait/recoveryEligibility estão presentes nas tarefas", () => {
+    render(
+      <CockpitTelemetryBar
+        {...BASE_PROPS}
+        aguardandoCapacidade={2}
+        elegiveisRecuperacao={3}
+      />,
+    )
+
+    // Widget presente com contagem != 0 → destaque visual + testid dedicado.
+    expect(screen.getByTestId("telemetry-capacity-wait-2")).toBeInTheDocument()
+    expect(screen.getByTestId("telemetry-recovery-eligible-3")).toBeInTheDocument()
+  })
+
+  it("mantém todos os widgets visíveis mesmo sem nenhuma tarefa carregada (estado inicial)", () => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} totalTarefas={0} ativasParalelo={0} bloqueadas={0} totalSubtarefas={0} aguardandoCapacidade={0} elegiveisRecuperacao={0} />)
+
+    const bar = screen.getByTestId("cockpit-telemetry-bar")
+    expect(bar).toBeInTheDocument()
+    expect(screen.getByTestId("telemetry-counters-tarefas").textContent).toContain("0 tarefas")
+  })
+
+  it.each([true, false])("motorActive=%s mantém rótulo coerente com a conexão aberta", motorActive => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} motorActive={motorActive} connection="open" />)
+
+    const esperado = motorActive ? "Motor online" : "Motor pausado"
+    expect(screen.getByTestId("telemetry-motor-label").textContent).toBe(esperado)
+  })
+})
