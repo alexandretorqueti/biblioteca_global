@@ -185,4 +185,37 @@ describe('WorkerLauncher — espera estendida / continuação em vez de matar (r
     // 1 espera inicial + 1 extensão (teto), nada além
     expect(mocks.waitForCompletion.handler).toHaveBeenCalledTimes(2)
   })
+
+  // Bloqueio 5374 (subtarefa 2370 / tarefa cockpit-v2-migracao-1): timeout do
+  // teto GLOBAL é parede física — a sessão preserva contexto/worktree. Com
+  // handoffSessionOnTimeout ativo ela vai ao reconciliador; sem ele mantém o
+  // comportamento histórico (esgotamento cego da cadeia).
+  it('timeout global com sessão viva e handoff ativo → devolve ao reconciliador em vez de esgotar a cadeia', async () => {
+    mocks.sendMessage.handler.mockResolvedValue({ success: true })
+    mocks.createSession.handler.mockImplementation(async (ctx: PrimitiveContext) => {
+      ctx.sessionId = 'runtime-global-timeout'
+      ctx.sessionKey = 'dev-key-global-timeout'
+      return { success: true }
+    })
+    const contextWithSession = { ...mockContext, sessionId: 'runtime-global-timeout' } as unknown as PrimitiveContext
+
+    const result = await buildLauncher({ globalTimeoutMs: -1 })
+      .executeTask(contextWithSession, 'Implementar X', ['m-a'], onModelFailure)
+
+    expect(result.success).toBe(false)
+    expect(result.sessionHandedOff).toBe(true)
+    expect(result.error).toMatch(/^Timeout global do worker atingido/)
+    // não esgota nem promove modelo: nenhuma espera foi aberta, nenhum cooldown.
+    expect(mocks.waitForCompletion.handler).not.toHaveBeenCalled()
+    expect(onModelFailure).not.toHaveBeenCalled()
+  })
+
+  it('timeout global sem handoff configurado mantém o comportamento histórico (esgotamento)', async () => {
+    const result = await buildLauncher({ globalTimeoutMs: -1, handoffSessionOnTimeout: false })
+      .executeTask(mockContext, 'Implementar X', ['m-a'], onModelFailure)
+
+    expect(result.success).toBe(false)
+    expect(result.sessionHandedOff).toBeUndefined()
+    expect(result.error).toMatch(/^Esgotado número máximo de tentativas.*Timeout global do worker atingido/)
+  })
 })

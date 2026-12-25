@@ -27,6 +27,17 @@ describe('classifyFailureSignature (subtarefa 2134, 2026-12-12)', () => {
     expect(classifyFailureSignature({ text: 'agent deadline exceeded' })).toBe('run_timeout')
   })
 
+  // Bloqueio 5374 (subtarefa 2370 / tarefa cockpit-v2-migracao-1): o texto
+  // exato que o WorkerLauncher produz ao estourar o teto GLOBAL precisa ser
+  // reconhecido como parede física — é a evidência persistida em
+  // subtarefas.resultado e motor_agent_sessions.last_failure_signature.
+  it('reconhece o esgotamento por timeout global do worker como parede física', () => {
+    const exhausted = 'Esgotado número máximo de tentativas (3): Timeout global do worker atingido após 5042s (limite: 5037s)'
+    expect(classifyFailureSignature({ text: exhausted })).toBe('run_timeout')
+    expect(isBudgetFailureSignature(classifyFailureSignature({ text: exhausted }))).toBe(true)
+    expect(budgetResumeLines('run_timeout').join('\n')).toContain('limite de tempo do Gateway')
+  })
+
   it('reconhece falha atribuível ao provedor (promote-able)', () => {
     expect(classifyFailureSignature({ text: 'HTTP 429 Too Many Requests' })).toBe('provider_unavailable')
     expect(classifyFailureSignature({ text: 'upstream returned 503 Service Unavailable' })).toBe('provider_unavailable')
