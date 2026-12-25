@@ -134,7 +134,7 @@ describe('CALIBRACAO_V8_SQL — regressão MySQL real (tarefa 11, V8)', () => {
       )
       seq += 1
     }
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     await pool?.end().catch(() => undefined)

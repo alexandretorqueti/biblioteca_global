@@ -238,12 +238,15 @@ describe('Subtarefa 3 — pós-deploy fora da cota, lane própria e nunca trava 
 
       const first = verifier.handle(createMessage('batch-lane-1', { executionId: 'exec-batch-lane-1' }))
       // Espera a 1ª auditoria chegar ao worker (lease vivo na lane).
+      // timeout folgado (baseline cockpit-v2-migracao-1, 2026-12-24): o default
+      // do vi.waitFor é 1000ms e, com o MySQL sob I/O degradado + suítes irmãs do
+      // gate, o INSERT do lease passa disso → falha intermitente "expected 1, got 0".
       await vi.waitFor(async () => {
         const [rows] = await pool.query<Array<{ total: number | string }>>(
           `SELECT COUNT(*) AS total FROM motor_active_executions WHERE phase = 'postdeploy_monitor' AND expires_at > NOW()`,
         )
         expect(Number(rows[0]?.total ?? 0)).toBe(1)
-      })
+      }, { timeout: 30_000, interval: 250 })
 
       // 2ª mensagem chega com a lane ocupada (1ª viva): NÃO reivindica.
       await verifier.handle(createMessage('batch-lane-2', { executionId: 'exec-batch-lane-2' }))

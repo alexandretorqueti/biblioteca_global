@@ -1,12 +1,35 @@
+@keyframes dot-soft {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.85); }
+}
+/* Pulso do indicador ao vivo fora do escopo `.om2-root` (Camada 2d / barra de
+   telemetria do Mapa REAL — hoje o ÚNICO consumidor deste CSS após a remoção
+   da maquete na subtarefa 7). Mantida como exceção documentada ao escopo para
+   preservar o comportamento já validado dos testes da Camada 1; a regra é
+   idêntica à versão escopada abaixo. O keyframe `dot-soft` é declarado uma
+   única vez no arquivo inteiro. */
+.dot-live { animation: dot-soft 1.6s ease-in-out infinite; }
+
 /**
- * OperationMapV2.css — CSS ESCOPADO da tela "Mapa de Agentes 2" (cockpit).
+ * operation-map-tokens.css — CSS ESCOPADO compartilhado do "cockpit de
+ * operação" (Mapa de Agentes 2), extraído de OperationMapV2.css na Camada 1
+ * da tarefa cockpit-v2-migracao-1.
  *
  * Port 1:1 do <style> inline do HTML-fonte
- * (docs/gerente_agentes_cockpit_de_opera_o_orquestra_o_paralela_mapa_de_n_s.html, linhas 32-85).
+ * (docs/gerente_agentes_cockpit_de_opera_o_orquestra_o_paralela_mapa_de_n_s.html,
+ * linhas 32-85) — a FONTE ÚNICA do desenho do cockpit, consumido pela tela
+ * real (OperationMapScreen, rota mapa-agentes) sem injetar Tailwind Play CDN
+ * nem Lucide em runtime. (A maquete OperationMapV2Screen foi removida na
+ * subtarefa 7 do fechamento.)
+ *
+ * Os valores espelham `operation-map-tokens.ts` (tokens de superfície, orbs,
+ * radar, painéis e telemetria) — qualquer ajuste de cor deve ser feito nos
+ * dois lados (o teste `__tests__/operation-map-tokens.test.ts` confere a
+ * correspondência dos valores-âncora).
  *
  * Toda regra está sob o escopo `.om2-root` (classe aplicada no container da
  * tela) para não vazar estilos globais para as demais telas do app:
- * - o fundo radial/scrollbar do <body> do HTML vive no contêiner da tela;
+ * - o fundo radial/scrollbar do <body> do HTML-fonte vive no contêiner da tela;
  * - as seletores de scrollbar foram prefixadas com `.om2-root`
  *   (em vez de `::-webkit-scrollbar` global);
  * - as classes utilitárias (.orb-dev/.dot-live/.surface-card/.orb-pulse-alert)
@@ -68,10 +91,6 @@
 .om2-root .orb-monitor { animation: orb-pulse-emerald 2.2s infinite; }
 .om2-root .orb-alert { animation: orb-pulse-alert 1.5s infinite; }
 
-@keyframes dot-soft {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.4; transform: scale(0.85); }
-}
 .om2-root .dot-live { animation: dot-soft 1.6s ease-in-out infinite; }
 
 .om2-root .surface-card {
@@ -93,6 +112,9 @@
    button/input/select/textarea, placeholder e display de svg/img.
    Tudo via :where(...) para manter especificidade 0-1-0 e permitir que os
    utilitários injetados pelo CDN (mais novos no head) vençam o empates.
+
+   A tela real (sem CDN) consome este mesmo subset: basta aplicar a classe
+   `.om2-root` no container do cockpit (e o `cockpitRootSx()` dos tokens).
    ========================================================================== */
 .om2-root,
 .om2-root *,
@@ -141,7 +163,3 @@
 .om2-root :where(input::placeholder, textarea::placeholder) { opacity: 1; color: #9ca3af; }
 
 .om2-root :where(svg, img, video) { display: block; vertical-align: middle; }
-
-/* Wrapper dos ícones lucide: display:contents faz o <svg> ocupar
-   exatamente o lugar que o <i data-lucide> original tinha no layout. */
-.om2-root .om2-ico { display: contents; }

@@ -428,7 +428,7 @@ describe('review-catalog-integration — catálogo §6 real (seed glob + Catalog
     await seedExistingCatalogFixture()
     fixtureSnapshot = await snapshotFixtures()
     await applyMigration()
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     await setAllFlags('0').catch(() => undefined)

@@ -235,7 +235,7 @@ describe('feature-catalog-gf13 — catálogo §8.3 (migration 0117 + CatalogLoad
     pool = createScratchPool(env, database)
     for (const ddl of CATALOG_DDL) await pool.query(ddl)
     await applyMigration()
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     if (pool) await pool.end().catch(() => undefined)

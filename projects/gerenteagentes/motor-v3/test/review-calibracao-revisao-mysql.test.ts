@@ -225,7 +225,7 @@ describe('CALIBRACAO_REVISAO — regressão MySQL real (task-p2-1237, agregado p
         ],
       )
     }
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     await pool?.end().catch(() => undefined)

@@ -280,7 +280,7 @@ describe('review-catalog-t9 — catálogo §6 (migration 0120 + CatalogLoader re
     await seedExistingCatalogFixture()
     preExistingSnapshot = await snapshotAll()
     await applyMigration()
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     if (pool) await pool.end().catch(() => undefined)

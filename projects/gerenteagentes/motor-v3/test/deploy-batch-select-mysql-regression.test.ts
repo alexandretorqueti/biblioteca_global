@@ -132,7 +132,7 @@ describe('batchSelect contra MySQL real — regressão da ambiguidade de `status
       `INSERT INTO deploy_batches (batch_id,repo_path,base_branch,expected_commit,status,started_at,finished_at)
        VALUES ('batch-regressao-done','/repo/regressao','base-desenvolvimento','9991234567890','succeeded',NOW(),NOW())`,
     )
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     if (pool) await pool.end().catch(() => undefined)
@@ -243,7 +243,7 @@ describe('cenário do incidente contra MySQL real — batch running + status rem
       [batchId],
     )
     await writeFile(statusPath, 'success', 'utf8')
-  }, 60_000)
+  }, 180_000)
 
   afterAll(async () => {
     await unlink(statusPath).catch(() => undefined)
