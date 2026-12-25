@@ -787,6 +787,23 @@ async function start() {
           await connection.commit()
         } catch (error) { await connection.rollback(); throw error } finally { connection.release() }
       },
+      // Briefing adiado quando a lane está ocupada (tarefa baseline-fix-sessao-
+      // por-execucao-1, subtarefa 2): mesmo padrão do evento
+      // `analysis_recovery_deferred_lane_busy` — o adiamento não fecha sessão e
+      // não registra falha; fica como evidência melhor esforço para auditoria.
+      onDeferredInjection: async input => {
+        const taskId = typeof input.databaseTaskId === 'number' ? String(input.databaseTaskId) : ''
+        if (!taskId) return // sem vínculo durável não há como auditar — melhor esforço
+        try {
+          await taskEvents.record(taskId, 'baseline_fix_injection_deferred_lane_busy', 'motor', {
+            sessionId: input.sessionId ?? null,
+            sessionKey: input.sessionKey ?? null,
+            messageLength: input.messageLength,
+          })
+        } catch {
+          // Auditoria best-effort — nunca derruba o caminho do adiamento.
+        }
+      },
     })
     const baselineRecovery = new BaselinePreflightRecovery(
       pool, monitorWorker, baselineConsole, db, testGate,
