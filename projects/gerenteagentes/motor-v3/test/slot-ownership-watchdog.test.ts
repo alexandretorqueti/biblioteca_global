@@ -266,3 +266,49 @@ describe('SlotOwnershipWatchdog — M3 blindagem blue/green', () => {
     expect(SLOT_PORTAS.green).toEqual([3004, 3011, 5175])
   })
 })
+
+// Regressão do incidente pós-deploy c913c9b8: o check (b) (lease na cor ativa) era adiado ETERNAMENTE
+// em produção porque o parser só aceitava 'active=<cor>', enquanto o comando real
+// `sed -n 's/^active=//p' <state-file> | head -1` devolve a cor CRUA ('blue\n'). Os cenários abaixo
+// partem da SAÍDA REAL do sed (nunca de 'active=<cor>' como stdout de comando) e falham contra o
+// parse antigo (regex com prefixo obrigatório) — a regressão morre aqui.
+const HOLDER_PAR_BLUE_API_REGRESSAO = 'ff00ee112233|biblioteca-blue|biblioteca-blue-api-1|3003 3010 5174'
+
+describe('SlotOwnershipWatchdog — regressão pós-deploy c913c9b8 (contrato real do sed)', () => {
+  it('state file íntegro (sed real ⇒ "blue\\n") + holder coerente ⇒ check (b) avaliado, sem state_file_sem_cor_ativa e zero violação', async () => {
+    // stateFile é o CONTEÚDO do arquivo; o fake emula o pipeline real e devolve 'blue\n' (bare).
+    const executor = makeFakeExecutor({
+      inspect: `${HOLDER_PAR_BLUE_API_REGRESSAO}\n`,
+      stateFile: 'active=blue\n',
+      probe: '/biblioteca-blue-api-1 hostname-valido\n/biblioteca-blue-motor-1 bbb222\n/biblioteca-blue-web-1 ccc333\n',
+    })
+    const poolFixture = makeFakePool({ holderId: 'uuid-do-lider@hostname-valido' })
+
+    const watchdog = new SlotOwnershipWatchdog({ pool: poolFixture.pool, executor, intervalMs: 60_000 })
+    const summary = await watchdog.reconcile('test')
+
+    expect(executor.calls.some(c => /sed -n 's\/\^active=\/\/p'/.test(c))).toBe(true) // comando real do watchdog exercitado
+    expect(summary.deferredReasons.join('|')).not.toContain('state_file_sem_cor_ativa') // cor bare legível ⇒ check (b) NÃO adiado
+    expect(summary.violations).toEqual([])
+    expect(poolFixture.insertedChats).toHaveLength(0)
+  })
+
+  it('holder fora da cor com saída real do sed ("blue\\n") ⇒ alerta holder_lease_cor_inativa nomeado', async () => {
+    const executor = makeFakeExecutor({
+      inspect: `${HOLDER_PAR_BLUE_API_REGRESSAO}\n`,
+      stateFile: 'active=blue\n',
+      probe: '/biblioteca-blue-api-1 aaa111\n/biblioteca-blue-motor-1 bbb222\n/biblioteca-blue-web-1 ccc333\n', // nenhum hostname casa com o holder
+    })
+    const poolFixture = makeFakePool({ holderId: 'uuid-legado@hostname-da-stack-cru' })
+
+    const watchdog = new SlotOwnershipWatchdog({ pool: poolFixture.pool, executor, intervalMs: 60_000 })
+    const summary = await watchdog.reconcile('test')
+
+    expect(summary.deferredReasons.join('|')).not.toContain('state_file_sem_cor_ativa')
+    expect(summary.violations).toHaveLength(1)
+    expect(summary.violations[0]?.kind).toBe('holder_lease_cor_inativa')
+    expect(summary.violations[0]?.resumo).toContain('hostname-da-stack-cru')
+    expect(summary.violations[0]?.detalhes).toMatchObject({ activeColor: 'blue' })
+    expect(poolFixture.insertedChats.some(c => c.texto.includes('[M3 slot-watchdog]'))).toBe(true)
+  })
+})
