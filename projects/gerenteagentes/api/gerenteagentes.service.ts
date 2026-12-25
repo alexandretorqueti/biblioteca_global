@@ -1435,6 +1435,216 @@ export class GerenteAgentesService {
     };
   }
 
+  // ============================================================================
+  // REFAZER VERIFICAÇÃO PÓS-DEPLOY (refazer-verificacao-posdeploy-1, subtarefa 2383)
+  // Único caminho MUTÁVEL das verificações pós-deploy: POST
+  // motor-v3/verificacoes-pos-deploy/:id/refazer. A API roda CommonJS e NÃO
+  // importa motor-v3 (ESM) em runtime — os espelhos locais abaixo
+  // (fila/prefixo/limites) têm paridade garantida por testes em
+  // motor-v3/test/postdeploy-human-redo-refazer-mysql.test.ts.
+  // ============================================================================
+
+  /**
+   * Espelho de `resolvePostDeployQueueName()` do PostDeployVerifier (motor-v3):
+   * env `MOTOR_POSTDEPLOY_QUEUE` → default 'motor.postdeploy'. API e motor
+   * compartilham o processo/container, logo o mesmo env resolve a mesma fila.
+   */
+  private static filaPostDeploy(): string {
+    const value = process.env.MOTOR_POSTDEPLOY_QUEUE;
+    return typeof value === 'string' && value.trim().length > 0 ? value.trim() : 'motor.postdeploy';
+  }
+
+  /**
+   * Espelho de `truncateIdUtf8`/`boundedPostdeployId` do motor-v3
+   * (utf8Truncate.ts — limites de colunas MySQL são em BYTES, lição
+   * 2026-12-07): preserva INÍCIO (prefixo semântico, usado pelo predicate
+   * HUMAN_REDO_SQL) e CAUDA (unicidade), cortando o meio sem partir sequência
+   * UTF-8. máx 200 bytes = varchar(200) de motor_outbox.execution_id.
+   */
+  private static truncarIdUtf8(valor: string, maxBytes: number): string {
+    if (Buffer.byteLength(valor, 'utf8') <= maxBytes) return valor;
+    const buf = Buffer.from(valor, 'utf8');
+    const headBudget = Math.floor(maxBytes * 0.6);
+    const tailBudget = maxBytes - headBudget;
+    const isContinuation = (i: number): boolean =>
+      i >= 0 && i < buf.length && (buf.readUInt8(i) & 0xc0) === 0x80;
+    let headEnd = headBudget;
+    while (headEnd > 0 && isContinuation(headEnd)) headEnd -= 1;
+    let tailStart = buf.length - tailBudget;
+    while (tailStart < buf.length && isContinuation(tailStart)) tailStart += 1;
+    return `${buf.subarray(0, headEnd).toString('utf8')}${buf.subarray(tailStart).toString('utf8')}`;
+  }
+
+  /**
+   * POST motor-v3/verificacoes-pos-deploy/:id/refazer — refazer humano de uma
+   * verificação pós-deploy 'failed' (tela Verificações pós-deploy: botão
+   * "refazer" nas linhas em falha). Na MESMA transação (atomicidade
+   * fato+evento, padrão criarTarefa):
+   *
+   *  1. tranca a linha (SELECT ... FOR UPDATE) — clique duplo concorrente: o
+   *     segundo vê 'pending' e recebe 409, nenhum estado é escrito duas vezes;
+   *  2. 404 se o id não existe; 409 se status != 'failed' (sem alterar nada);
+   *  3. failed→pending PRESERVANDO retry_count e verdict_json (retry_count é
+   *     histórico — zerar enganaria o gate de exaustão; veredito antigo vive
+   *     como trilha de auditoria e é sobrescrito pelo novo no persist final).
+   *     Nenhum ENUM/coluna nova: nenhuma migration (decisão da subtarefa);
+   *  4. publica a mensagem de retry no outbox COM destino explícito na fila
+   *     dedicada (`motor.postdeploy`) — INSERT byte-idêntico ao canônico
+   *     `insertOutboxMessage` do motor-v3 (ON DUPLICATE KEY message_id=
+   *     message_id; timestamp NOW(); correlation_id = messageId), tipo
+   *     'DEPLOY_BATCH_SUCCEEDED', payload {batchId, retry:true}, taskId canônico
+   *     nunca vazio (mesma forma do SCAN_TASK_ID_SUBSQL: tarefa primária do
+   *     lote via deploy_requests ORDER BY dr.id, fallback batchId — taskId
+   *     vazio morre no QueueConsumer como 'invalid-message' → DLQ) e
+   *     execution_id determinístico `postdeploy-refazer-<batchId>-<retryCount>`
+   *     bounded ≤200 bytes (prefixo lido pelo predicate HUMAN_REDO_SQL);
+   *  5. registra a ação humana em motor_operation_log (fase 'action',
+   *     reason_code 'postdeploy_manual_refazer', ator + evidência da transição).
+   *
+   * Concorrência/retomada: o consumidor claima via CAS pending→running
+   * (claimRetryVerification) — duplicatas da fila e reemissão do scan não
+   * duplicam execução; se o processo morrer após o enfileiramento, a linha do
+   * outbox sobrevive (o OutboxPublisher do pós-deploy publica 'pending' no
+   * boot) e resumePendingRetries alcana a linha pelo predicate HUMAN_REDO_SQL
+   * em ≤ MOTOR_POSTDEPLOY_RESUME_INTERVAL_MS sem espera da janela stale.
+   *
+   * Roles (decisão registrada em docs/VERIFICACOES-POS-DEPLOY-UI.md): apenas
+   * 'admin' e 'gerente' podem refazer; 'operador' permanece somente-leitura.
+   */
+  async refazerVerificacaoPosDeploy(
+    id: number,
+    ator: { id: string; nome: string },
+  ): Promise<{
+    id: number;
+    batch_id: string;
+    status: 'pending';
+    retry_count: number;
+    mensagem: { messageId: string; executionId: string; fila: string; taskId: string };
+    refeita_em: string;
+  }> {
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new BadRequestException(`Parâmetro 'id' inválido: ${String(id)}.`);
+    }
+    const db = await this.dbDoMotor();
+    return await db.transaction(async (tx: any) => {
+      // 1) Tranca a linha — a leitura pós-lock é o estado definitivo para a
+      //    decisão 409 (cliques concorrente se serializam aqui).
+      const selRaw: unknown = await tx.execute(sql`
+        SELECT pv.id, pv.batch_id, pv.status, pv.retry_count
+          FROM motor_postdeploy_verifications pv
+         WHERE pv.id = ${id}
+         LIMIT 1
+         FOR UPDATE
+      `);
+      // Normaliza o resultado bruto de execute(): mysql2/driver devolve a matriz inteira
+      // (primeiro elemento = linhas); alguns mocks/devolvem só as linhas. Cobrir os dois
+      // evita que um array vazio colapse em `undefined` silenciosamente (incidente 404).
+      const selBruto = selRaw as unknown;
+      let selLinhas: Record<string, unknown>[] = [];
+      if (Array.isArray(selBruto)) {
+        if (Array.isArray((selBruto as unknown[])[0])) {
+          selLinhas = ((selBruto as unknown[][])[0] ?? []) as Record<string, unknown>[];
+        } else {
+          selLinhas = (selBruto as Record<string, unknown>[]).filter(
+            (l): l is Record<string, unknown> => !!l && typeof l === 'object',
+          );
+        }
+      }
+      const row = selLinhas[0];
+      if (!row) throw new NotFoundException('Verificação pós-deploy não encontrada');
+      const statusAnterior = String(row.status ?? '');
+      if (statusAnterior !== 'failed') {
+        throw new ConflictException(
+          `Só é possível refazer verificação com status 'failed' (estado atual: '${statusAnterior}').`,
+        );
+      }
+      const batchId = String(row.batch_id ?? '');
+      if (!batchId) {
+        throw new ConflictException('Verificação sem batch_id — não é possível re-enfileirar.');
+      }
+      const retryCount = Number(row.retry_count ?? 0);
+
+      // 2) taskId canônico (mesma forma do SCAN_TASK_ID_SUBSQL do verifier);
+      //    varchar(100) em motor_outbox.task_id — bounded em bytes.
+      const [taskRows] = await tx.execute(sql`
+        SELECT COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR)) AS task_id
+          FROM deploy_requests dr
+          JOIN tarefas t ON t.id = dr.tarefa_id
+         WHERE dr.batch_id = ${batchId}
+         ORDER BY dr.id
+         LIMIT 1
+      `);
+      const tarefaRow = (taskRows as unknown as Array<Record<string, unknown>>)[0];
+      const taskRaw =
+        String(tarefaRow?.task_id ?? '').trim() !== ''
+          ? String(tarefaRow!.task_id).trim()
+          : batchId;
+      const taskId = GerenteAgentesService.truncarIdUtf8(taskRaw, 100);
+
+      // 3) failed→pending com guarda de estado no WHERE (defesa em profundidade
+      //    contra qualquer corrida fora da tranca) — retry_count e verdict_json
+      //    intencionalmente NÂO citados no SET: são preservados.
+      const [upd] = await tx.execute(sql`
+        UPDATE motor_postdeploy_verifications
+           SET status = 'pending', updated_at = NOW()
+         WHERE id = ${id}
+           AND status = 'failed'
+      `);
+      const affected = Number(
+        (upd as unknown as { affectedRows?: number } | undefined)?.affectedRows ?? 0,
+      );
+      if (affected !== 1) {
+        throw new ConflictException(
+          "Verificação já foi retomada por outra requisição — nenhum registro alterado.",
+        );
+      }
+
+      // 4) Mensagem canônica de retry na fila dedicada (espelho byte-a-byte do
+      //    INSERT de motor-v3/src/queue/outboxInsert.ts, com destination_queue
+      //    explícito — sem ele a linha nasceria em 'motor.commands' e o
+      //    consumidor do pós-deploy nunca a veria).
+      const messageId = randomUUID();
+      const executionId = GerenteAgentesService.truncarIdUtf8(
+        `postdeploy-refazer-${batchId}-${retryCount}`,
+        200,
+      );
+      const fila = GerenteAgentesService.filaPostDeploy();
+      await tx.execute(sql`
+        INSERT INTO motor_outbox
+          (message_id, type, destination_queue, task_id, execution_id, payload_json, timestamp,
+           correlation_id, causation_id, status, attempt)
+        VALUES
+          (${messageId}, 'DEPLOY_BATCH_SUCCEEDED', ${fila}, ${taskId}, ${executionId},
+           ${JSON.stringify({ batchId, retry: true })}, NOW(),
+           ${messageId}, NULL, 'pending', 0)
+        ON DUPLICATE KEY UPDATE message_id = message_id
+      `);
+
+      // 5) Auditoria da ação humana (motor_operation_log — mesmos contratos de
+      //    enum da migration 0054: phase 'action', outcome 'executed').
+      await tx.execute(sql`
+        INSERT INTO motor_operation_log
+          (operation_id, sequence, phase, outcome, message_id, message_type, correlation_id,
+           causation_id, tarefa_id, reason_code, input_json, result_json, created_at)
+        VALUES
+          (${randomUUID()}, 1, 'action', 'executed', ${messageId}, 'DEPLOY_BATCH_SUCCEEDED',
+           ${messageId}, NULL, ${taskId}, 'postdeploy_manual_refazer',
+           ${JSON.stringify({ verificationId: id, batchId, ator, acao: 'refazer' })},
+           ${JSON.stringify({ statusAnterior, statusNovo: 'pending', retryCountPreservado: retryCount, fila })},
+           NOW())
+      `);
+
+      return {
+        id: Number(row.id),
+        batch_id: batchId,
+        status: 'pending' as const,
+        retry_count: retryCount,
+        mensagem: { messageId, executionId, fila, taskId },
+        refeita_em: new Date().toISOString(),
+      };
+    });
+  }
+
   private async catalogEntry(chave: string) {
     const entry = AGENT_PROMPT_CATALOG.find((item) => item.key === chave);
     if (!entry) throw new BadRequestException(`Prompt desconhecido: ${chave}`);

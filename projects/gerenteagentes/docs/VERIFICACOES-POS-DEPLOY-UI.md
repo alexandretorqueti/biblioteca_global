@@ -1,15 +1,20 @@
 # Verificações Pós-Deploy — UI/API (tela-verificacoes-posdeploy-20261215)
 
-Contrato dos endpoints de leitura das verificações pós-deploy do Monitor
+Contrato dos endpoints das verificações pós-deploy do Monitor
 (`motor_postdeploy_verifications`, migrations 0082 + 0138 do motor-v3) para a
-tela "Verificações pós-deploy" do app do Motor. Subtarefa 2198 (backend); a
-tela (frontend) é responsabilidade de outra subtarefa da mesma task.
+tela "Verificações pós-deploy" do app do Motor. Subtarefa 2198 (backend);
+a tela (frontend) é responsabilidade de outra subtarefa da mesma task.
+Refazer humano: tarefa refazer-verificacao-posdeploy-1, subtarefa 2383.
 
-**Somente leitura (SELECT).** Nenhuma rota escreve; nenhum segredo é exposto
-(além das colunas de auditoria das tabelas `motor_postdeploy_verifications`,
-`deploy_batches`, `deploy_requests` e `tarefas`). Autenticação: guards
-JWT/ProjectScope/Roles já aplicados pelo `@Controller('gerenteagentes')` —
-`@Roles('admin', 'gerente', 'operador')` nas duas rotas.
+**GETs somente leitura; POST mutável.** As duas rotas GET são SELECT puro;
+nenhum segredo é exposto (além das colunas de auditoria das tabelas
+`motor_postdeploy_verifications`, `deploy_batches`, `deploy_requests` e
+`tarefas`). A única rota que escreve é o POST `.../:id/refazer`
+(transição failed→pending + outbox + operation log na MESMA transação),
+restrita a **admin/gerente** — operador permanece somente-leitura nas três
+rotas. Autenticação: guards JWT/ProjectScope/Roles já aplicados pelo
+`@Controller('gerenteagentes')`; `@Roles('admin', 'gerente', 'operador')` nos
+GETs e `@Roles('admin', 'gerente')` no POST.
 
 ## Decisões registradas
 
@@ -47,7 +52,21 @@ JWT/ProjectScope/Roles já aplicados pelo `@Controller('gerenteagentes')` —
    verificação manual (`{status:'MANUAL', manualVerificationRequired:true}`,
    PostDeployVerifier linha ~341) → exposto como persistido com `manual: true`,
    sem raw/parseable fabricados.
-7. **Regressão do incidente 2026-12-15 (casos 431/443/454).** O bug do
+7. **Refazer humano restrito a admin/gerente (decisão registrada, subtarefa 2383).**
+   O botão "refazer" da tela chama o POST mutável; por ser escrita em dado
+   operacional do monitor, os critérios da tarefa sugeriram como default que
+   operador NÃO possa — decisão adotada: `@Roles('admin', 'gerente')`. Os GETs
+   continuam aceitando operador.
+8. **Retomada level-triggered sem espera longa para a linha re-pendurada.**
+   A linha produzida pelo refazer (`pending`, retry_count preservado,
+   updated_at NOVO) não casaria com os predicates clássicos de retomada até a
+   janela stale (~20min). Foi acrescentado o predicate `HUMAN_REDO_SQL` ao
+   `resumePendingRetries` do PostDeployVerifier: casa quando existe no outbox
+   (janela 48h) uma linha DEPLOY_BATCH_SUCCEEDED cujo execution_id começa com
+   o marcador determinístico gravado pelo endpoint (`postdeploy-refazer-<batchId>-`).
+   Sem lease viva e com claim CAS pending→running do consumidor, a retomada é
+   imediata e idempotente.
+9. **Regressão do incidente 2026-12-15 (casos 431/443/454).** O bug do
    `join("\n")` do Console rasgava a palavra `VEREDITO` por fragmentos de
    streaming, produzindo `INCONCLUSIVO` falso + `parseable: false` no JSON
    persistido. As rotas expõem o `raw` INTEGRAL (quebras preservadas) para a UI
@@ -147,6 +166,59 @@ Notas do payload:
 - `consoleSession`/`mission`: best-effort, `null` enquanto não persistidos
   (ver decisões 4–6).
 
+### POST `/api/gerenteagentes/motor-v3/verificacoes-pos-deploy/:id/refazer`
+
+Única rota MUTÁVEL das verificações pós-deploy — botão "refazer" da tela nas
+linhas com status `'failed'`. Roles: **admin/gerente** (operador → negado;
+decisão registrada na decisão 7). Respostas:
+
+| Situação | HTTP |
+|---|---|
+| Sucesso (linha estava `failed`) | 201 |
+| Id não existe | 404 |
+| Status != `failed` (nenhum write acontece) | 409 |
+| `id` não inteiro > 0 | 400 |
+
+Na MESMA transação da requisição:
+
+1. Tranca a linha (`SELECT ... FOR UPDATE`) e valida o estado; clique duplo
+   concorrente se serializa no lock (o segundo recebe 409);
+2. Transiciona `failed`→`pending` preservando `retry_count` e `verdict_json`
+   (histórico de retries é trilha de auditoria — zerar enganaria o gate de
+   exaustão); nenhuma migration nova, nenhum ENUM tocado;
+3. Publica mensagem canônica de retry no outbox COM destino explícito na fila
+   dedicada `motor.postdeploy`: tipo `DEPLOY_BATCH_SUCCEEDED`, payload
+   `{batchId, retry:true}`, taskId nunca vazio (tarefa primária do lote via
+   mesmo padrão do SCAN_TASK_ID_SUBSQL; fallback batchId), execution_id
+   determinístico bounded ≤200 bytes com marcador prefixal
+   `postdeploy-refazer-<batchId>-<retryCount>`;
+4. Registra a ação humana em `motor_operation_log` (phase `'action'`,
+   reason_code `'postdeploy_manual_refazer'`, ator + evidência da transição).
+
+Retorno 201:
+
+```json
+{
+  "id": 457,
+  "batch_id": "batch-20261215-a",
+  "status": "pending",
+  "retry_count": 1,
+  "mensagem": {
+    "messageId": "...uuid...",
+    "executionId": "postdeploy-refazer-batch-20261215-a-1",
+    "fila": "motor.postdeploy",
+    "taskId": "task-p2-1349"
+  },
+  "refeita_em": "2026-12-25T18:40:00Z"
+}
+```
+
+Execução e retomada: o consumidor do pós-deploy claima via CAS pending→running
+(`claimRetryVerification`) — duplicatas de fila não duplicam execução; se o
+processo morrer após o enfileiramento, `resumePendingRetries` re-dirige a linha
+em ≤ `MOTOR_POSTDEPLOY_RESUME_INTERVAL_MS` pelo predicate `HUMAN_REDO_SQL`
+decisão 8, sem intervenção manual.
+
 ## Arquivos
 
 - `projects/gerenteagentes/api/gerenteagentes.service.ts` —
@@ -155,9 +227,14 @@ Notas do payload:
   constantes de coluna/enum).
 - `projects/gerenteagentes/api/gerenteagentes.controller.ts` — rotas
   `motor-v3/verificacoes-pos-deploy` e `motor-v3/verificacoes-pos-deploy/:id`.
+- `projects/gerenteagentes/motor-v3/src/monitor/PostDeployVerifier.ts` —
+  predicate `HUMAN_REDO_SQL` + inclusão nos dois WHEREs do
+  `resumePendingRetries` (subtarefa 2383); restante inalterado.
+- `projects/gerenteagentes/motor-v3/test/postdeploy-human-redo-refazer-mysql.test.ts`
+  — regressão com MySQL real: claim CAS/duplicatas, retomada imediata da linha
+  do refazer, forma veredito NULL, controle negativo e proteção de lease viva.
 - `projects/gerenteagentes/api/__tests__/gerenteagentes.service.verificacoes-pos-deploy.spec.ts`
 - `projects/gerenteagentes/api/__tests__/gerenteagentes.controller.verificacoes-pos-deploy.spec.ts`
 
-**Fora do escopo (não alterado):** `PostDeployVerifier.ts`,
-`PostDeployVerdictParser.ts`, `contractTextHeal.ts`, `HumanNotifier`,
-migrations e config do OpenClaw.
+**Fora do escopo (não alterado):** `PostDeployVerdictParser.ts`,
+`contractTextHeal.ts`, `HumanNotifier`, migrations e config do OpenClaw.
