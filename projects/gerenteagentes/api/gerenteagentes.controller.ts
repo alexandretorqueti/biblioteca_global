@@ -518,11 +518,14 @@ export class GerenteAgentesController {
   }
 
   // ============================================================================
-  // VERIFICAÇÕES PÓS-DEPLOY (tela-verificacoes-posdeploy-20261215, subtarefa 2198)
+  // VERIFICAÇÕES PÓS-DEPLOY (tela-verificacoes-posdeploy-20261215, subtarefa 2198;
+  // refazer humano: refazer-verificacao-posdeploy-1, subtarefa 2383)
   // Namespace real do app é 'motor-v3/' (irmãs solucoes/tabelas) — a descrição
   // da tarefa citava '/api/gerenteagentes/motor/...' mas a convenção vigente é
   // motor-v3/; decisão documentada em docs/VERIFICACOES-POS-DEPLOY-UI.md.
-  // Somente leitura (SELECT); guards JWT/ProjectScope/Roles do @Controller.
+  // GETs são somente leitura (SELECT); o POST .../refazer escreve (transição
+  // failed→pending + outbox + operation log na mesma transação). Guards
+  // JWT/ProjectScope/Roles do @Controller.
   // ============================================================================
 
   /** Listagem paginada de verificações pós-deploy (filtros status/tarefa/de/ate). */
@@ -551,6 +554,27 @@ export class GerenteAgentesController {
   @Roles('admin', 'gerente', 'operador')
   detalharVerificacaoPosDeploy(@Param('id', ParseIntPipe) id: number) {
     return this.service.detalharVerificacaoPosDeploy(id);
+  }
+
+  /**
+   * Refazer (botão "refazer" da tela) — única rota MUTÁVEL das verificações
+   * pós-deploy (refazer-verificacao-posdeploy-1, subtarefa 2383): transiciona
+   * 'failed'→'pending' e re-enfileira na fila dedicada motor.postdeploy na
+   * mesma transação (payload canônico DEPLOY_BATCH_SUCCEEDED retry:true).
+   * Roles: apenas admin/gerente (operador permanece somente-leitura — decisão
+   * registrada em docs/VERIFICACOES-POS-DEPLOY-UI.md). Respostas: 201 sucesso,
+   * 404 inexistente, 409 status != 'failed'.
+   */
+  @Post('motor-v3/verificacoes-pos-deploy/:id/refazer')
+  @Roles('admin', 'gerente')
+  refazerVerificacaoPosDeploy(
+    @CurrentUser() usuario: UsuarioAutenticado,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.refazerVerificacaoPosDeploy(id, {
+      id: String(usuario.id),
+      nome: usuario.email || usuario.username || String(usuario.id),
+    });
   }
 
   @Get('motor-deploy-diagnostics')

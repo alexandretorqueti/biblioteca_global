@@ -8,6 +8,7 @@ import {
   Divider,
   MenuItem,
   Paper,
+  Snackbar,
   Stack,
   Table,
   TableBody,
@@ -223,6 +224,24 @@ function abrirTarefaNoMapa(tarefaId: unknown): void {
   )
 }
 
+/**
+ * Refazer humano (refazer-verificacao-posdeploy-1, subtarefa 2384): traduz os
+ * erros canônicos do POST .../:id/refazer (docs/VERIFICACOES-POS-DEPLOY-UI.md:
+ * 201 sucesso, 404 inexistente, 409 status != 'failed', 403 operador sem
+ * permissão de escrita) em mensagem amigável; falha de rede/inesperada cai no
+ * ramo genérico sem quebrar a tela.
+ */
+function mensagemErroRefazer(cause: unknown): string {
+  const status = typeof (cause as { status?: unknown } | null)?.status === "number"
+    ? (cause as { status: number }).status
+    : null
+  if (status === 409) return "Esta verificação não está mais em falha — a lista foi atualizada por outra ação. Recarregue e tente novamente."
+  if (status === 404) return "Verificação não encontrada — ela pode ter sido removida. Recarregue a lista."
+  if (status === 403) return "Sem permissão para refazer verificações (requer perfil admin ou gerente)."
+  if (cause instanceof Error && cause.message) return `Não foi possível refazer a verificação: ${cause.message}`
+  return "Não foi possível refazer a verificação. Verifique a conexão e tente novamente."
+}
+
 /** Chip colorido do status da verificação (ENUM real da tabela). */
 function ChipStatus({ status }: { status: unknown }) {
   const chave = String(status ?? "") as StatusVerificacao
@@ -276,6 +295,10 @@ export default function VerificacoesPosDeployScreen(
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailError, setDetailError] = useState<string | null>(null)
 
+  // Refazer humano (subtarefa 2384): id em voo + feedback global (snackbar).
+  const [refazendoId, setRefazendoId] = useState<number | null>(null)
+  const [feedback, setFeedback] = useState<{ severity: "success" | "error"; mensagem: string } | null>(null)
+
   const carregar = useCallback(async () => {
     if (!api) { setLoading(false); setError("A conexão com a API ainda não está disponível.") ; return }
     setLoading(true)
@@ -323,6 +346,26 @@ export default function VerificacoesPosDeployScreen(
   }, [api])
 
   const fecharDetalhe = () => { setSelectedId(null); setDetail(null); setDetailError(null) }
+
+  /**
+   * Botão 'Refazer' (somente linhas status='failed'): POST .../:id/refazer
+   * (seq 1, subtarefa 2383) transiciona failed→pending e re-enfileira; em
+   * sucesso recarrega a lista (linha reaparece como 'Pendente') e confirma via
+   * snackbar; 409/404/rede viram mensagem amigável sem crash.
+   */
+  const refazer = useCallback(async (id: number) => {
+    if (!api) { setFeedback({ severity: "error", mensagem: "A conexão com a API ainda não está disponível." }); return }
+    setRefazendoId(id)
+    try {
+      await api.http.request("POST", `/gerenteagentes/motor-v3/verificacoes-pos-deploy/${id}/refazer`, { auth: "access" })
+      setFeedback({ severity: "success", mensagem: `Verificação ${id} reenfileirada — voltou para a fila como pendente.` })
+      await carregar()
+    } catch (cause) {
+      setFeedback({ severity: "error", mensagem: mensagemErroRefazer(cause) })
+    } finally {
+      setRefazendoId(null)
+    }
+  }, [api, carregar])
 
   const aplicarFiltros = (event: FormEvent) => {
     event.preventDefault()
@@ -424,12 +467,13 @@ export default function VerificacoesPosDeployScreen(
                   <TableCell sx={{ fontWeight: 700 }} align="right">Retries</TableCell>
                   <TableCell sx={{ fontWeight: 700 }}>Criada em</TableCell>
                   <TableCell sx={{ fontWeight: 700 }}>Atualizada em</TableCell>
+                  <TableCell sx={{ fontWeight: 700 }}>Ações</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
                 {rows.length === 0 ? (
                   <TableRow data-testid="vpd-vazio">
-                    <TableCell colSpan={7} sx={{ textAlign: "center", color: "text.secondary" }}>Nenhuma verificação pós-deploy registrada.</TableCell>
+                    <TableCell colSpan={8} sx={{ textAlign: "center", color: "text.secondary" }}>Nenhuma verificação pós-deploy registrada.</TableCell>
                   </TableRow>
                 ) : rows.map((row, index) => {
                   const id = numero(row.id ?? index + 1)
@@ -471,6 +515,20 @@ export default function VerificacoesPosDeployScreen(
                       <TableCell align="right">{numero(row.retry_count)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.created_at)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.updated_at)}</TableCell>
+                      <TableCell>
+                        {String(row.status ?? "") === "failed" && (
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            color="error"
+                            disabled={refazendoId === id}
+                            data-testid={`vpd-refazer-${id}`}
+                            onClick={(event) => { event.stopPropagation(); void refazer(id) }}
+                          >
+                            {refazendoId === id ? "Refazendo…" : "Refazer"}
+                          </Button>
+                        )}
+                      </TableCell>
                     </TableRow>
                   )
                 })}
@@ -664,6 +722,24 @@ export default function VerificacoesPosDeployScreen(
           ) : null}
         </Paper>
       )}
+
+      <Snackbar
+        open={feedback !== null}
+        autoHideDuration={6000}
+        onClose={() => setFeedback(null)}
+        anchorOrigin={{ vertical: "bottom", horizontal: "center" }}
+        data-testid="vpd-feedback"
+      >
+        {feedback ? (
+          <Alert
+            severity={feedback.severity}
+            onClose={() => setFeedback(null)}
+            data-testid={`vpd-feedback-${feedback.severity}`}
+          >
+            {feedback.mensagem}
+          </Alert>
+        ) : undefined}
+      </Snackbar>
     </Stack>
   )
 }
