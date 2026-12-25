@@ -3,9 +3,11 @@
   50% { opacity: 0.4; transform: scale(0.85); }
 }
 /* Pulso do indicador ao vivo fora do escopo `.om2-root` (Camada 2d / barra de
-   telemetria do Mapa REAL, que não usa o container escuro da maquete): a regra
-   é idêntica à versão escopada abaixo e os dois usos coexistem sem colisão.
-   O keyframe `dot-soft` é declarado uma única vez no arquivo inteiro. */
+   telemetria do Mapa REAL — hoje o ÚNICO consumidor deste CSS após a remoção
+   da maquete na subtarefa 7). Mantida como exceção documentada ao escopo para
+   preservar o comportamento já validado dos testes da Camada 1; a regra é
+   idêntica à versão escopada abaixo. O keyframe `dot-soft` é declarado uma
+   única vez no arquivo inteiro. */
 .dot-live { animation: dot-soft 1.6s ease-in-out infinite; }
 
 /**

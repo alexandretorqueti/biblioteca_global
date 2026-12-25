@@ -2,13 +2,14 @@
 /**
  * Camada 2c (cockpit-v2-migracao-1, subtarefa 4) — guarda estática da rota real.
  *
- * "Proibido inventar fonte de dados estática": operation-map-v2-data.ts é a
- * fonte mock da maquete (rota mapa-agentes-2) e serve apenas como referência
- * visual para as sub-abas. Nenhum componente da rota real do Mapa de agentes
- * pode importá-la (direta ou transivamente pelo módulo), nem pode haver dado
- * mock persistente no caminho renderizado. Ambiente node: leitura de fonte com
- * `node:fs` (o jsdom deste setup não resolve builtins node:*, ver
- * vitest.config.ts).
+ * "Proibido inventar fonte de dados estática": enquanto existia, a maquete
+ * (rota mapa-agentes-2, removida na subtarefa 7 do fechamento) usava
+ * operation-map-v2-data.ts como fonte mock e servia apenas como referência
+ * visual para as sub-abas. A guarda continua valendo para qualquer regressão:
+ * nenhum componente da rota real do Mapa de agentes pode importar um módulo de
+ * dados mock/estático, nem pode haver dado mock persistente no caminho
+ * renderizado. Ambiente node: leitura de fonte com `node:fs` (o jsdom deste
+ * setup não resolve builtins node:*, ver vitest.config.ts).
  */
 import { describe, expect, it } from "vitest"
 import { readFileSync } from "node:fs"
