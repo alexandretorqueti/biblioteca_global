@@ -349,3 +349,18 @@ export const motorErrorSolutionsArchive = mysqlTable('motor_error_solutions_arch
   index('motor_error_solutions_archive_solution_idx').on(table.solutionId),
   index('motor_error_solutions_archive_class_idx').on(table.consolidatedClassSignature),
 ])
+
+// ============================================================
+// realtime_task_status_state — último status PUBLICADO por tarefa no canal
+// realtime (task.status.changed). Alimentado pela fronteira transacional e pelo
+// reconciliador level-triggered de drift (task-p2-1359/2396, migration 0017): é a
+// referência do reconciliador para detectar divergência entre o fato persistido e
+// o que o Mapa já recebeu. Não é fonte canônica de negócio (o resolver é).
+// Tabela própria do runtime do Motor v3: fora de CATALOG_TABLES/REQUIRED_COLUMNS
+// do bootstrap e das tabelas de catálogo compartilhadas com a Biblioteca.
+// ============================================================
+export const realtimeTaskStatusState = mysqlTable('realtime_task_status_state', {
+  taskId: bigint('task_id', { mode: 'number', unsigned: true }).primaryKey(),
+  lastStatus: varchar('last_status', { length: 40 }),
+  updatedAt: timestamp('updated_at').notNull().default(sql`CURRENT_TIMESTAMP`).$onUpdate(() => new Date()),
+})

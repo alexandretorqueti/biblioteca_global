@@ -531,6 +531,13 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
+  // task-p2-1359/2396: registro do ltimo status publicado (migration runtime 0017).
+  `CREATE TABLE IF NOT EXISTS \`realtime_task_status_state\` (
+    \`task_id\` bigint unsigned NOT NULL,
+    \`last_status\` varchar(40) NULL,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`task_id\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ]
 
 // task-p2-1359/2394 — conjunto autônomo (IF NOT EXISTS) das tabelas que o
@@ -612,6 +619,13 @@ export const REALTIME_PROJECTION_SCRATCH_DDL: readonly string[] = [
     UNIQUE KEY \`realtime_event_outbox_event_id_uq\` (\`event_id\`),
     KEY \`realtime_event_outbox_task_order_idx\` (\`task_id\`, \`per_task_seq\`),
     KEY \`realtime_event_outbox_pending_idx\` (\`delivery_status\`, \`task_id\`, \`per_task_seq\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // task-p2-1359/2396: registro do ltimo status publicado por tarefa (fiel migration runtime 0017 do motor-v3).
+  `CREATE TABLE IF NOT EXISTS \`realtime_task_status_state\` (
+    \`task_id\` bigint unsigned NOT NULL,
+    \`last_status\` varchar(40) NULL,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`task_id\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ]
 
