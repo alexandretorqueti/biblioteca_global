@@ -220,11 +220,12 @@ describe.skipIf(!mysqlHost || !mysqlRootSenha)(
       integracaoConfirmada?: boolean;
     }
 
-    /** Cria tarefa de verificação com os fatos operacionais informados. */
+    /** Cria tarefa de desenvolvimento com os fatos operacionais informados.
+     *  Tipo alinhado ao que a produção grava desde task-p1-1370 ('desenvolvimento'). */
     async function inserirTarefa(opcoes: OpcoesTarefa): Promise<number> {
       const titulo = tituloTarefaErro(`GET /api/${opcoes.endpoint}`);
       const [resultado] = await pool!.execute(
-        "INSERT INTO tarefas (projeto_id, titulo, descricao, tipo) VALUES (?, ?, ?, 'verificacao')",
+        "INSERT INTO tarefas (projeto_id, titulo, descricao, tipo) VALUES (?, ?, ?, 'desenvolvimento')",
         [opcoes.projetoId, titulo, `zz spec dedupe ${opcoes.endpoint}`],
       );
       const taskId = Number((resultado as { insertId: number }).insertId);

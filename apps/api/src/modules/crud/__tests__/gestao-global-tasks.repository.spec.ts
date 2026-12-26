@@ -146,7 +146,7 @@ describe("GestaoGlobalTasksRepository — tarefas de erro", () => {
     expect(inseridos[0]).toMatchObject({
       projetoId: 7,
       titulo: tituloTarefaErro("GET /api/taqui/clientes/:id"),
-      tipo: "verificacao",
+      tipo: "desenvolvimento",
     })
     expect(tarefa).toMatchObject({ id: 99, projetoId: 7 })
   })
@@ -343,7 +343,7 @@ describe("GestaoGlobalTasksRepository — reincidência enquanto a correção es
     expect(inseridos[0]).toMatchObject({
       projetoId: 7,
       titulo: tituloTarefaErro("GET /api/gerenteagentes/prompts"),
-      tipo: "verificacao",
+      tipo: "desenvolvimento",
     })
     expect(tarefa?.id).toBe(77)
   })
