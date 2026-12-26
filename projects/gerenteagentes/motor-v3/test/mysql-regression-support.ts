@@ -503,13 +503,19 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     KEY \`tarefa_dependencias_depende_de_idx\` (\`depende_de_tarefa_id\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 
-  // Mínima fiel: findDependentTasks usa apenas COUNT(*) WHERE s.tarefa_id=?.
+  // Mínima fiel: findDependentTasks usa apenas COUNT(*) WHERE s.tarefa_id=?;
+  // task-p2-1359/2394: o DerivedTaskStatusResolver (agora nos caminhos de
+  // deploy) lê também completion_kind/workspace_status — tipos fiéis à base
+  // real (SHOW COLUMNS em projeto_640: varchar(64)/varchar(32), ambos NULL).
   `CREATE TABLE \`subtarefas\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`tarefa_id\` bigint unsigned NOT NULL,
     \`seq\` int NOT NULL,
     \`titulo\` varchar(200) COLLATE utf8mb4_unicode_ci NOT NULL,
     \`status\` varchar(50) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
+    \`provider\` varchar(100) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    \`completion_kind\` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    \`workspace_status\` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT (now()),
     \`updated_at\` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (\`id\`),
@@ -523,6 +529,103 @@ export const MOTOR_SCRATCH_DDL: readonly string[] = [
     \`locked_by\` varchar(200) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     \`reason\` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
     PRIMARY KEY (\`id\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+
+  // task-p2-1359/2396: registro do ltimo status publicado (migration runtime 0017).
+  `CREATE TABLE IF NOT EXISTS \`realtime_task_status_state\` (
+    \`task_id\` bigint unsigned NOT NULL,
+    \`last_status\` varchar(40) NULL,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`task_id\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+]
+
+// task-p2-1359/2394 — conjunto autônomo (IF NOT EXISTS) das tabelas que o
+// DerivedTaskStatusResolver + RealtimeMutationBoundary tocam na projeção de
+// status. Arquivos com schema scratch própria (ex: gf15 e2e) aplicam este
+// array depois do seu DDL para que os caminhos de deploy (completeBatch/
+// markTaskIntegrated) possam resolver o status derivado sem ER_NO_SUCH_TABLE.
+// `subtarefas` entra como redução mínima (o resolver lê status/completion_kind/
+// workspace_status); onde o arquivo já define a tabela, o IF NOT EXISTS é
+// no-op e a definição própria prevalece.
+export const REALTIME_PROJECTION_SCRATCH_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS \`subtarefas\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`tarefa_id\` bigint unsigned NOT NULL,
+    \`seq\` int NOT NULL,
+    \`titulo\` varchar(200) COLLATE utf8mb4_unicode_ci NOT NULL,
+    \`status\` varchar(50) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
+    \`completion_kind\` varchar(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    \`workspace_status\` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+    \`created_at\` timestamp NOT NULL DEFAULT (now()),
+    \`updated_at\` timestamp NOT NULL DEFAULT (now()) ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`id\`),
+    KEY \`subtarefas_tarefa_id_tarefas_id_fk\` (\`tarefa_id\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS \`motor_active_executions\` (
+    \`execution_id\` varchar(200) NOT NULL,
+    \`tarefa_id\` bigint unsigned NOT NULL,
+    \`subtarefa_id\` bigint unsigned NULL,
+    \`phase\` varchar(20) NOT NULL,
+    \`provider\` varchar(100) NULL,
+    \`model\` varchar(200) NULL,
+    \`started_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`heartbeat_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`expires_at\` timestamp NOT NULL,
+    PRIMARY KEY (\`execution_id\`),
+    KEY \`motor_active_executions_task_expiry_idx\` (\`tarefa_id\`, \`expires_at\`),
+    KEY \`motor_active_executions_subtask_expiry_idx\` (\`subtarefa_id\`, \`expires_at\`),
+    KEY \`motor_active_executions_provider_phase_idx\` (\`provider\`, \`phase\`, \`expires_at\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS \`tarefa_contextos_execucao\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`tarefa_id\` bigint unsigned NOT NULL,
+    \`subtarefa_id\` bigint unsigned NULL,
+    \`fase\` enum('analysis','development') NOT NULL,
+    \`sessao_chave\` varchar(200) NOT NULL,
+    \`agent_id\` varchar(200) NOT NULL,
+    \`modelo\` varchar(160) NULL,
+    \`worktree_path\` varchar(1000) NULL,
+    \`branch_name\` varchar(255) NULL,
+    \`estado\` enum('active','checkpoint_requested','awaiting_human','ready_to_resume','closed') NOT NULL DEFAULT 'active',
+    \`last_run_id\` varchar(200) NULL,
+    \`last_checkpoint_at\` timestamp NULL,
+    \`resumo_contexto\` text,
+    \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    \`closed_at\` timestamp NULL,
+    PRIMARY KEY (\`id\`),
+    KEY \`tarefa_contextos_execucao_tarefa_fase_idx\` (\`tarefa_id\`, \`fase\`, \`subtarefa_id\`),
+    KEY \`tarefa_contextos_execucao_sessao_idx\` (\`sessao_chave\`, \`estado\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  `CREATE TABLE IF NOT EXISTS \`realtime_event_outbox\` (
+    \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+    \`event_id\` varchar(36) NOT NULL,
+    \`task_id\` bigint unsigned NOT NULL,
+    \`source_task_id\` varchar(64) NULL,
+    \`project_id\` bigint unsigned NOT NULL,
+    \`subtask_id\` bigint unsigned NULL,
+    \`type\` varchar(100) NOT NULL,
+    \`previous_status\` varchar(40) NULL,
+    \`status\` varchar(40) NULL,
+    \`payload\` json NOT NULL,
+    \`per_task_seq\` bigint unsigned NOT NULL,
+    \`delivery_status\` enum('pending','published','failed') NOT NULL DEFAULT 'pending',
+    \`attempts\` int NOT NULL DEFAULT 0,
+    \`last_error\` text NULL,
+    \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`published_at\` timestamp NULL,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`realtime_event_outbox_event_id_uq\` (\`event_id\`),
+    KEY \`realtime_event_outbox_task_order_idx\` (\`task_id\`, \`per_task_seq\`),
+    KEY \`realtime_event_outbox_pending_idx\` (\`delivery_status\`, \`task_id\`, \`per_task_seq\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // task-p2-1359/2396: registro do ltimo status publicado por tarefa (fiel migration runtime 0017 do motor-v3).
+  `CREATE TABLE IF NOT EXISTS \`realtime_task_status_state\` (
+    \`task_id\` bigint unsigned NOT NULL,
+    \`last_status\` varchar(40) NULL,
+    \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`task_id\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ]
 

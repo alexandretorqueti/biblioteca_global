@@ -79,6 +79,7 @@ import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
+import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
 
 // Config
 const PORT = parseInt(process.env.MOTOR_PORT || '3010')
@@ -176,6 +177,7 @@ let featureSyncReconciler: FeatureSyncReconciler | null = null
 let ambienteTesteReconciler: AmbienteTesteReconciler | null = null
 // T10 (V7): reconciliador de outcomes pós-merge das revisões de subtarefa.
 let reviewOutcomeReconciler: ReviewOutcomeReconciler | null = null
+let realtimeStatusDriftReconciler: RealtimeStatusDriftReconciler | null = null
 let readLoopGuards: ReadLoopGuardRegistry | null = null
 let queueLeadership: QueueLeadership | null = null
 
@@ -230,6 +232,26 @@ async function start() {
   // Quando a fila durável está habilitada, o dispatcher acompanha a mesma
   // liderança dos consumers; sem fila, preserva o comportamento standalone.
   if (process.env.MOTOR_QUEUE_ENABLED !== 'true') realtimeOutboxDispatcher.start()
+  // task-p2-1359/2396: rede level-triggered do status publicado. A cada 5-10s
+  // compara o status derivado com o último publicado (realtime_task_status_
+  // state, alimentado pela fronteira em toda emissão) e emite
+  // task.status.changed (+ contadores) pela própria fronteira quando diverge
+  // — cobre o trigger trg_subtarefas_completion_net, SQL manual de emergência
+  // e writers futuros sem append. Com fila durável habilitada o ciclo só
+  // arranca no holder do lease de liderança (startDurableServices, abaixo);
+  // em modo standalone acompanha o dispatcher e a varredura segue
+  // serializada pelo GET_LOCK próprio da classe (overlap blue/green seguro).
+  if (!realtimeStatusDriftReconciler) {
+    realtimeStatusDriftReconciler = new RealtimeStatusDriftReconciler(pool, realtimeBoundary, {
+      intervalMs: Number(process.env.MOTOR_REALTIME_STATUS_DRIFT_INTERVAL_MS || 7000),
+      windowMs: Number(process.env.MOTOR_REALTIME_STATUS_DRIFT_WINDOW_MS || 30000),
+      batchSize: Number(process.env.MOTOR_REALTIME_STATUS_DRIFT_BATCH_SIZE || 50),
+    })
+  }
+  if (process.env.MOTOR_QUEUE_ENABLED !== 'true') {
+    await realtimeStatusDriftReconciler.reconcile()
+    realtimeStatusDriftReconciler.start()
+  }
 
   // Camada A do invariante de conclusão: trigger de rede de segurança para
   // escritas externas em subtarefas. Falha não derruba o boot (camadas B/C
@@ -338,6 +360,12 @@ async function start() {
     // instâncias standby durante o overlap blue-green.
     const startDurableServices = async () => {
     realtimeOutboxDispatcher?.start()
+    if (realtimeStatusDriftReconciler) {
+      // Uma passada no boot cobre drift adquirido enquanto esta instância era
+      // standby; o ciclo periódico assume a partir daqui (líder único).
+      await realtimeStatusDriftReconciler.reconcile()
+      realtimeStatusDriftReconciler.start()
+    }
     // Recuperação do gate setup_not_verified (tarefa
     // motor-visibilidade-setup-not-verified): janela/backoff/teto configuráveis
     // via env (defaults conservadores em SETUP_GATE_RECOVERY_DEFAULTS).
@@ -2179,6 +2207,7 @@ async function stopDurableServices(): Promise<void> {
   if (monitorOutbox) await monitorOutbox.stop()
   if (postDeployOutbox) await postDeployOutbox.stop()
   realtimeOutboxDispatcher?.stop()
+  realtimeStatusDriftReconciler?.stop()
   monitorBlockerReconciler?.stop()
   monitorMissionRecoveryReconciler?.stop()
   dlqReconciler?.stop()

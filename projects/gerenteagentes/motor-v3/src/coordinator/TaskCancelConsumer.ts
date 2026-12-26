@@ -5,6 +5,8 @@ import type { QueueMessage } from '../queue/index.js'
 import type { TaskEventSink } from './TaskEventRecorder.js'
 import { cancelUnstartedDeployRequests } from '../deploy/DeployRequestFinalizer.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS } from '../shared/capacityWait.js'
+import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
+import { DerivedTaskStatusResolver } from '../status/DerivedTaskStatus.js'
 
 export const CANCEL_COMMAND_CODE = 'C04_TASK_CANCEL_REQUESTED'
 export const CANCEL_ACTION_CODE = 'A22_CANCEL_TASK'
@@ -42,12 +44,20 @@ interface CancelTaskRow extends RowDataPacket {
  * com outras mensagens independentes.
  */
 export class TaskCancelConsumer {
+  // task-p2-1359/2395 (e): cancelamento via fila é fato terminal
+  // (→ cancelled no resolver); a projeção realtime sai no MESMO commit da
+  // transação que grava `terminal_status='cancelled'` (a UI já emite pela
+  // API — aqui fecha o caminho durável).
+  private readonly realtime: RealtimeMutationBoundary
+
   constructor(
     private readonly pool: Pool,
     private readonly logger?: OperationLogger,
     private readonly commandPolicies?: CommandPolicyRepository,
     private readonly taskEvents?: TaskEventSink,
-  ) {}
+  ) {
+    this.realtime = new RealtimeMutationBoundary(pool)
+  }
 
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== 'TASK_CANCEL_REQUESTED') return
@@ -102,6 +112,8 @@ export class TaskCancelConsumer {
     let cancelledDeploys: { cancelled: number; activeRunning: number; tombstoneCreated: number }
     try {
       await connection.beginTransaction()
+      const statusAntes = await new DerivedTaskStatusResolver(connection)
+        .resolve(String(task.external_id ?? task.id))
       ;[claimResult] = await connection.query<ResultSetHeader>(
         `UPDATE task_runtime_facts
          SET analysis_started_at = NULL, analysis_execution_id = NULL,
@@ -146,6 +158,7 @@ export class TaskCancelConsumer {
            updated_at = NOW()`,
         [task.id],
       )
+      await this.realtime.append(connection, task.id, statusAntes)
       await connection.commit()
     } catch (error) {
       await connection.rollback()

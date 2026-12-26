@@ -28,6 +28,11 @@ function fakePool(options: FakeOptions = {}) {
     release: vi.fn(),
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
       calls.push({ sql: String(sql), params })
+      // task-p2-1359/2394: SELECTs da projeção realtime da adjudicação
+      // (DerivedTaskStatusResolver + identidade do append) — vazias no mock,
+      // o append não grava evento (o diff real é provado em MySQL).
+      if (/SELECT\s+t\.id,\s+t\.paused_at/.test(sql)) return [[], []]
+      if (/SELECT id, external_id, projeto_id FROM tarefas WHERE id = \?/.test(sql)) return [[], []]
       if (/SELECT t\.id, t\.external_id, t\.tipo/.test(sql)) {
         const task = options.task === undefined
           ? { id: 820, external_id: 'task-p2-820', tipo: 'desenvolvimento' }

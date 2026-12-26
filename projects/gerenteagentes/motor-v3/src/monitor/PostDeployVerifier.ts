@@ -373,10 +373,11 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`),
     UNIQUE KEY \`motor_configuracoes_chave_unique\` (\`chave\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-  // A varredura de contexto (buildContext) lê completion_kind de subtarefas;
-  // o DDL de scratch do suporte não tem a coluna (adicionada fora das
-  // migrations numeradas). Coluna nullable preserva o contrato de leitura.
-  `ALTER TABLE \`subtarefas\` ADD COLUMN \`completion_kind\` varchar(32) NULL`,
+  // task-p2-1359/2394: o `completion_kind` saiu daqui — desde a sincronização
+  // do MOTOR_SCRATCH_DDL com a base real (mesmo padrão de fe7c46fe para
+  // `funcionalidade_id`), o suporte já cria a coluna e o ALTER duplicado
+  // derrubava os beforeAll com ER_DUP_FIELDNAME (aplicação estrita, sem
+  // tolerância a dup em vários consumidores deste array).
   // registerMonitorExecution INSERTa em motor_active_executions (migration 0031
   // + model/provider das 0109/0124). Sem a tabela toda verificação morre em failed.
   `CREATE TABLE \`motor_active_executions\` (

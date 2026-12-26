@@ -114,7 +114,7 @@ export class RealtimeMutationBoundary {
   async append(
     connection: PoolConnection,
     taskId: number,
-    before: DerivedTaskStatus,
+    before: DerivedTaskStatus | null,
     options: {
       type?: RealtimeEventType
       subtaskId?: number | null
@@ -163,6 +163,52 @@ export class RealtimeMutationBoundary {
       })
     }
     return events
+  }
+
+  /**
+   * Rede de segurança level-triggered (task-p2-1359/2396): publica
+   * `task.status.changed` (+ contadores) quando o status DERIVADO diverge do
+   * último status PUBLICADO, mesmo quando o fato foi gravado por um caminho
+   * sem append (trigger `trg_subtarefas_completion_net`, SQL manual de
+   * emergência, writers futuros). Comparação e emissão acontecem na MESMA
+   * transação, sob `FOR UPDATE` da tarefa — o mesmo lock dos fluxos canônicos
+   * — portanto reentregas e concorrência com writers legítimos não duplicam
+   * nem publicam valor superado. Retorna o evento publicado ou `null`
+   * (sem divergência / tarefa inexistente).
+   */
+  async publicarSeDivergente(taskId: string | number): Promise<RealtimeOutboxEvent | null> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const identity = await this.lockTask(connection, taskId)
+      if (!identity) {
+        await connection.rollback()
+        return null
+      }
+      const [stateRows] = await connection.query<Array<RowDataPacket & { last_status: string | null }>>(
+        'SELECT last_status FROM realtime_task_status_state WHERE task_id = ? LIMIT 1', [identity.id],
+      )
+      const published = stateRows[0] ? stateRows[0].last_status : null
+      const current = await new DerivedTaskStatusResolver(connection)
+        .resolve(String(identity.external_id ?? identity.id))
+      if (published === current) {
+        // Sem drift: nenhuma linha é gravada (idempotência por construção).
+        await connection.rollback()
+        return null
+      }
+      const counters = await this.readCounters(connection, identity.id)
+      const events = await this.append(connection, identity.id, published as DerivedTaskStatus | null, {
+        after: current,
+        counters,
+      })
+      await connection.commit()
+      return events.find(event => event.type === 'task.status.changed') ?? events[0] ?? null
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
   }
 
   /** Enfileira uma mensagem de chat sem recalcular status nem contadores. */
@@ -444,7 +490,32 @@ export class RealtimeMutationBoundary {
       [eventId, event.taskId, event.sourceTaskId, event.projectId, event.subtaskId, event.type,
         event.previousStatus, event.status, JSON.stringify(payload), perTaskSeq],
     )
+    await this.registrarStatusPublicado(connection, identity, event)
     return { ...event, payload, eventId, perTaskSeq, createdAt }
+  }
+
+  /**
+   * Registro fiel do último status publicado por tarefa
+   * (`realtime_task_status_state`, migration 0017). Alimenta o reconciliador
+   * de drift na MESMA transação do outbox: se o commit do fato/evento não
+   * acontecer, o registro também não. Só eventos de tarefa carregam o status
+   * derivado (`task.status.changed` e `task.counters.updated` trazem o
+   * `status` resolvido pela fronteira); eventos de subtarefa/projeção ficam
+   * fora — seu `status` não é o status da tarefa.
+   */
+  private async registrarStatusPublicado(
+    connection: PoolConnection,
+    identity: TaskIdentity,
+    event: { type: RealtimeEventType; status: string | null },
+  ): Promise<void> {
+    if (event.type !== 'task.status.changed' && event.type !== 'task.counters.updated') return
+    if (!event.status) return
+    await connection.query(
+      `INSERT INTO realtime_task_status_state (task_id, last_status, updated_at)
+       VALUES (?, ?, NOW())
+       ON DUPLICATE KEY UPDATE last_status = VALUES(last_status), updated_at = NOW()`,
+      [identity.id, event.status],
+    )
   }
 }
 

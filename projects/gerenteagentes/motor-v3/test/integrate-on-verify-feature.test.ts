@@ -112,6 +112,11 @@ function createFakeDb(options: { flag?: string | null; queueFlag?: string | null
       held.push({ tarefa_id: params[0], subtarefa_id: params[1], integracao_commit: params[2], branch_alvo: params[3], base_commit_esperada: params[4], motivo: params[5] })
       return [{ affectedRows: 1 }, []]
     }
+    // task-p2-1359/2394: consultas da borda realtime em markTaskIntegrated
+    // (DerivedTaskStatusResolver + identidade do append). Vazias ⇒ nenhum
+    // evento no mock; o diff real é provado em deploy-realtime-status-mysql.
+    if (s.startsWith('SELECT t.id, t.paused_at')) return [[], []]
+    if (s.startsWith('SELECT id, external_id, projeto_id FROM tarefas')) return [[], []]
     if (s.includes('FROM tarefas t')) {
       const externalId = String(params[0])
       const state = tasks[externalId]
@@ -159,8 +164,16 @@ function createFakeDb(options: { flag?: string | null; queueFlag?: string | null
   return {
     query, tasks, holders, leaseLog, marks, held,
     // pool mínimo para `holdIntegrationForTask` (task-p2-1272/2117): mesma query
-    // do fake, sem transação — o caminho do consumidor usa INSERT IGNORE idempotente.
-    getConnection: async () => ({ query, release: () => undefined }),
+    // do fake. task-p2-1359/2394: `markTaskIntegrated` passou a escrever em
+    // transação (fato + append realtime no mesmo commit) — getConnection expõe
+    // os métodos de transação, o roteador trata as consultas novas como no-op.
+    getConnection: async () => ({
+      query,
+      beginTransaction: async () => undefined,
+      commit: async () => undefined,
+      rollback: async () => undefined,
+      release: () => undefined,
+    }),
   }
 }
 type FakeDb = ReturnType<typeof createFakeDb>

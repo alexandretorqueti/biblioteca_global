@@ -15,6 +15,7 @@ import {
   createScratchPool,
   dropScratchDatabase,
   resolveMotorMySqlEnv,
+  REALTIME_PROJECTION_SCRATCH_DDL,
 } from './mysql-regression-support.js'
 import type { QueueMessage } from '../src/queue/index.js'
 
@@ -182,6 +183,9 @@ describe('deploy batch critical window — MySQL real (task-p2-1272/2120)', () =
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
     await applyScratchDdlIdempotent(pool, [LEADERSHIP_DDL, HELD_INTEGRATIONS_DDL, ...EXTRA_DDL])
+    // task-p2-1359/2394: contexto de execução lido pelo DerivedTaskStatusResolver
+    // no append realtime do completeBatch (demais tabelas já no EXTRA_DDL).
+    await applyScratchDdlIdempotent(pool, [...REALTIME_PROJECTION_SCRATCH_DDL])
   })
 
   afterAll(async () => {

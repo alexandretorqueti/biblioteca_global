@@ -9,6 +9,7 @@ import {
 } from '../deploy/StaleRequestedCommitRefresh.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS } from '../shared/capacityWait.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
+import { DerivedTaskStatusResolver } from '../status/DerivedTaskStatus.js'
 
 /**
  * Resolução externa governada (camada C do invariante de conclusão).
@@ -118,6 +119,10 @@ export class ExternalResolutionHandler {
       const databaseTaskId = Number(task.id)
       const taskId = String(task.external_id ?? task.id)
       const messageIds: string[] = []
+      // task-p2-1359/2394: a adjudicação administrativa (conclusão sem deploy)
+      // cancela pedidos e pode projetar 'closed' no resolver; o diff realtime
+      // é medido a partir do estado derivado ANTES das escritas da transação.
+      const statusAntes = await new DerivedTaskStatusResolver(connection).resolve(taskId)
 
       // 1) Bloqueios
       // Guarde o vínculo com a subtarefa antes de resolver. Para bloqueios de
@@ -347,6 +352,11 @@ export class ExternalResolutionHandler {
         }
 
         await connection.query('DELETE FROM motor_execution_wait_queue WHERE tarefa_id = ?', [databaseTaskId])
+        // task-p2-1359/2394: fatos terminais da adjudicação já gravados nesta
+        // transação (cancelamento/tombstone de pedidos + terminal completed) —
+        // emite o diff real do resolver no MESMO commit: 'closed' quando a
+        // conclusão dispensa deploy; nada quando o status já era o projeto.
+        await this.realtime.append(connection, databaseTaskId, statusAntes)
       } else {
         // Sem subtarefas ainda não existe plano executável: retome a análise.
         const nextType = total === 0 ? 'TASK_RESUME_REQUESTED' : 'TASK_READY_FOR_PROGRAMMING'
@@ -358,6 +368,12 @@ export class ExternalResolutionHandler {
         await insertOutboxMessage(connection, ready)
         messageIds.push(ready.messageId)
         requeued = true
+        // task-p2-1359/2395 (f): sem conclusão terminal nesta transação, a
+        // resolução dos bloqueios pode reabrir o derivado (blocked →
+        // analyzing/ready). Diff realtime no MESMO commit; sem mudança de
+        // status derivado, nenhum evento é emitido. O ramo concluído já é
+        // coberto pelo append da adjudicação (subtarefa 2).
+        await this.realtime.append(connection, databaseTaskId, statusAntes)
       }
 
       // 4) TASK_UNBLOCKED para o fluxo de auditoria/retomada do monitor.

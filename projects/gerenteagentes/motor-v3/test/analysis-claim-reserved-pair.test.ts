@@ -164,7 +164,20 @@ describe('release de claim de análise — limpeza do par reservado', () => {
     const { fn, calls } = router([
       { match: ['UPDATE task_runtime_facts'], result: () => [{ affectedRows: 1 }] },
     ])
-    const repository = new MySqlTaskCoordinatorRepository({ query: fn } as any)
+    // task-p2-1359/2395 (c): o release passou a ser transacional (lock da tarefa
+    // + append do diff na MESMA transação do UPDATE). Lock sem linha no mock ⇒
+    // nenhum append tentado — o diff real é provado no suite MySQL.
+    const connection = {
+      beginTransaction: vi.fn(async () => {}),
+      commit: vi.fn(async () => {}),
+      rollback: vi.fn(async () => {}),
+      release: vi.fn(),
+      query: fn,
+    }
+    const repository = new MySqlTaskCoordinatorRepository({
+      query: fn,
+      getConnection: vi.fn(async () => connection),
+    } as any)
 
     await repository.releaseAnalysisClaim('task-1', 'exec-1')
 
@@ -173,6 +186,8 @@ describe('release de claim de análise — limpeza do par reservado', () => {
     expect(release!.sql).toContain('f.reserved_model = NULL')
     expect(release!.sql).toContain('f.analysis_execution_id = ?')
     expect(release!.params).toEqual(['task-1', 'task-1', 'exec-1'])
+    expect(connection.commit).toHaveBeenCalledOnce()
+    expect(connection.rollback).not.toHaveBeenCalled()
   })
 })
 

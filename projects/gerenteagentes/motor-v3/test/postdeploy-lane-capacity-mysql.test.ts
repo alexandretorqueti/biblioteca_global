@@ -83,9 +83,12 @@ describe('Subtarefa 3 — pós-deploy fora da cota, lane própria e nunca trava 
       `INSERT INTO project_model_selection (project_slug, tipo, ordem, provider, model, enabled)
        VALUES ('test-project', 'MONITOR', 1, 'vllm', 'test-model', true)`,
     )
-    // development_count lê subtarefas.provider (coluna fora das migrations
-    // numeradas; mesmo ALTER do analysis-lease-capacity-count-mysql-regression).
-    await pool.query(`ALTER TABLE \`subtarefas\` ADD COLUMN \`provider\` varchar(100) NULL AFTER \`status\``)
+    // development_count lê subtarefas.provider — desde a sincronização do
+    // MOTOR_SCRATCH_DDL com a base real (task-p2-1359/2394, padrão fe7c46fe
+    // das colunas do contrato do analista) a coluna já é criada pelo suporte;
+    // o ALTER duplicado derrubava o beforeAll com ER_DUP_FIELDNAME (aplicação
+    // estrita aqui, sem o helper idempotente dos arquivos irmãos).
+    await pool.query('SELECT `provider` FROM `subtarefas` LIMIT 1')
   })
 
   afterAll(async () => {

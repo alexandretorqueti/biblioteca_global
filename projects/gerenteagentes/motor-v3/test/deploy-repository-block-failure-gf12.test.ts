@@ -107,6 +107,11 @@ function route(state: FakeState, sql: string, params: unknown[]): [unknown, unkn
   const normalized = sql.replace(/\s+/g, ' ')
   state.entries.push({ kind: 'query', sql: normalized, params })
   if (state.failOn && normalized.includes(state.failOn)) throw new Error(`falha injetada: ${state.failOn}`)
+  // task-p2-1359/2394: SELECT do DerivedTaskStatusResolver (captura do estado
+  // derivado antes das escritas, no append realtime do completeBatch) — o
+  // espaçamento do alias difere do gate GF15 e a resposta vazia deriva
+  // 'planned', deixando o gate contável pelo fragmento próprio.
+  if (normalized.includes('LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id')) return [[], []]
   if (normalized.includes('UPDATE deploy_batches SET status')) return [{ affectedRows: state.batchAffected }, []]
   if (normalized.includes('SELECT t.external_id,dr.tarefa_id')) return [state.requestRows, []]
   if (normalized.includes('UPDATE funcionalidades SET deploy_autorizado=0')) {
@@ -369,6 +374,8 @@ describe('GF12 subtarefa 3 — completeBatch falha definitiva do bloco', () => {
       const sql = String(entry.sql)
       if (sql.includes('UPDATE deploy_batches SET status')) return 'update-batches'
       if (sql.includes('SELECT t.external_id,dr.tarefa_id')) return 'select-requests'
+      if (sql.includes('LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id')) return 'realtime-antes'
+      if (sql.includes('SELECT id, external_id, projeto_id FROM tarefas')) return 'realtime-identity'
       if (sql.includes("UPDATE deploy_requests SET status=?,last_error=?,finished_at=NOW()")) return 'update-requests-failed'
       if (sql.includes('INSERT INTO bloqueios')) return 'bloqueios-por-tarefa'
       if (sql.includes('INSERT INTO motor_outbox')) return `outbox:${String((entry.params as unknown[])[1])}`
@@ -381,13 +388,21 @@ describe('GF12 subtarefa 3 — completeBatch falha definitiva do bloco', () => {
       'begin',
       'update-batches',
       'select-requests',
+      // task-p2-1359/2394: captura do status derivado ANTES das escritas por
+      // membro (resolver) + leitura de identidade do append depois dos fatos.
+      // No mock a identidade vem vazia ⇒ nenhum evento realtime gravado; em
+      // MySQL real a emissão é provada em deploy-realtime-status-mysql.
+      'realtime-antes',
+      'realtime-antes',
       'update-requests-failed',
       'bloqueios-por-tarefa',
       'outbox:DEPLOY_BATCH_FAILED',
       'outbox:TASK_DEPLOY_BLOCKED',
       'outbox:TASK_BLOCKED',
+      'realtime-identity',
       'outbox:TASK_DEPLOY_BLOCKED',
       'outbox:TASK_BLOCKED',
+      'realtime-identity',
       'dispatch-groups',
       'lock-release',
       'commit',
@@ -429,7 +444,7 @@ describe('GF12 subtarefa 3 — completeBatch falha definitiva do bloco', () => {
 })
 
 describe('GF15 subtarefa 2 — portão antipilha "máximo 1 deployfix aberta" no failBlockBatchAtomically', () => {
-  const GATE_FRAGMENT = 'FROM tarefas t LEFT JOIN task_runtime_facts'
+  const GATE_FRAGMENT = 'FROM tarefas t LEFT JOIN task_runtime_facts f ON f.tarefa_id=t.id'
 
   it('(a) deployfix aberta de batch anterior: zero INSERT/zero eventos de tarefa + reuso no eco, com bloqueio/revogação/reenfileiramento/alerta idênticos à GF12', async () => {
     const state = fakeState({
