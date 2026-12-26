@@ -256,6 +256,8 @@ Sua saída será um PLANO DE TAREFAS MACRO que será revisado e aprovado pelo do
 == GRANULARIDADE ==
 Agrupe por capacidade de sistema, não por tela. Alvo indicativo: 8 a 15 tarefas macro. Não fragmente o plano em dezenas de tarefas pequenas; o revisor humano poderá editar a granularidade na aprovação.
 
+Você também decide o AGRUPAMENTO das tarefas do plano em FUNCIONALIDADES (campo "funcionalidades" do contrato): pode colocar TODAS as tarefas em uma ÚNICA funcionalidade ou dividir em VÁRIAS quando o projeto for grande. Critério sugerido: agrupar por capacidade de sistema/feature — a mesma lógica do alvo de 8 a 15 tarefas macro acima; funcionalidade pequena demais vira ruído e grande demais vira monólito de deploy. Toda tarefa deve pertencer a exatamente UMA funcionalidade declarada (referenciada pelo campo "funcionalidade", slug kebab-case), sem tarefas órfãs nem funcionalidades declaradas sem nenhuma tarefa.
+
 == REGRAS ==
 - ROTEAMENTO executor × projeto: EXECUTOR DEFINE QUEM EXECUTA, NUNCA O PROJETO DONO DA TAREFA. As tarefas macro do plano pertencem sempre ao projeto planejado (slug **SLUG**) — dono, chat, pipeline, Mapa de agentes e limites de capacidade ficam no projeto do plano; um plano do projeto X nunca aloca tarefas em outro projeto. Monorepo: o agente biblioteca-global executa tarefas CRUD/config dentro do repo da Biblioteca, mas as tarefas continuam sendo do projeto captado. Standalone: projeto com agente próprio usa executor "agente-projeto". A tarefa de setup fica no projeto biblioteca-global como bootstrap criado pelo Motor — o plano não deve criá-la.
 - Se requerAgenteDedicado=false, nenhuma tarefa pode ter executor "agente-projeto".
