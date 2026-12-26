@@ -1675,9 +1675,16 @@ export default function OperationMapScreen() {
   if (tasksLoading && tasks.length === 0) return <Box data-testid="operation-map-screen" sx={{ width: "100%", display: "flex", justifyContent: "center", p: 4 }}><CircularProgress aria-label="Carregando tarefas" /></Box>
   return <Box data-testid="operation-map-screen" sx={{ width: "100%", maxWidth: 1800, mx: "auto", display: "flex", flexDirection: { xs: "column", lg: "row" }, gap: 2, alignItems: "flex-start", position: "relative" }}>
     <Stack spacing={1.5} sx={{ flex: 1, minWidth: 0, width: "100%" }}>
-    <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "flex-start", md: "center" }}>
-      <Box><Typography variant="h4" fontWeight={750}>Mapa de agentes</Typography><Typography variant="body2" color="text.secondary">Controle operacional em tempo real</Typography></Box>
-      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap><Typography variant="caption" color={realtime === "open" ? "success.main" : "warning.main"}>● {realtime === "open" ? "Tempo real conectado" : "Reconectando…"}</Typography><Typography variant="body2"><b>{tasks.length}</b> tarefas</Typography><Typography variant="body2" color="primary.main"><b>{tasks.filter(t => ["running", "analyzing", "motor_fix"].includes(t.status)).length}</b> executando</Typography>{/* Controles do operador (pausar/ativar motor e monitor) migrados para o controls-group da barra de telemetria — um botão por serviço, ação contextual. */}<Button variant="outlined" size="small" startIcon={<DashboardRounded />} onClick={() => setFuncionalidadesOpen(true)} data-testid="btn-funcionalidades">Funcionalidades</Button><Button variant="contained" size="small" startIcon={<AddTaskRounded />} onClick={() => setNewTaskOpen(true)}>Nova tarefa</Button></Stack>
+    {/* Cabeçalho limpo (subtarefa 2389): título em linha única + subtítulo à esquerda; ações principais à direita. Contadores (tarefas/executando) e status de conexão vivem só na barra de telemetria — sem duplicidade no topo. */}
+    <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "flex-start", md: "center" }} spacing={1} data-testid="operation-map-header">
+      <Box sx={{ minWidth: 0 }}>
+        <Typography variant="h4" fontWeight={750} noWrap data-testid="operation-map-title">Mapa de agentes</Typography>
+        <Typography variant="body2" color="text.secondary" noWrap data-testid="operation-map-subtitle">Controle operacional em tempo real</Typography>
+      </Box>
+      <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ ml: { md: "auto" }, flexShrink: 0 }}>
+        <Button variant="outlined" size="small" startIcon={<DashboardRounded />} onClick={() => setFuncionalidadesOpen(true)} data-testid="btn-funcionalidades">Funcionalidades</Button>
+        <Button variant="contained" size="small" startIcon={<AddTaskRounded />} onClick={() => setNewTaskOpen(true)}>Nova tarefa</Button>
+      </Stack>
     </Stack>
     {/* Camada 2d — barra de telemetria do cockpit (topo), com dados reais já expostos pela API do motor. */}
     <CockpitTelemetryBar motorActive={motorActive} connection={mapRealtime} {...telemetriaMapa} monitorActive={monitorActive} bulkAction={bulkAction} onPauseMotor={() => void bulk("pause-all")} onResumeMotor={() => void bulk("resume-all")} onPauseMonitor={() => void bulkMonitor("pause")} onResumeMonitor={() => void bulkMonitor("resume")} />
