@@ -227,7 +227,7 @@ function abrirTarefaNoMapa(tarefaId: unknown): void {
 /**
  * Refazer humano (refazer-verificacao-posdeploy-1, subtarefa 2384): traduz os
  * erros canônicos do POST .../:id/refazer (docs/VERIFICACOES-POS-DEPLOY-UI.md:
- * 201 sucesso, 404 inexistente, 409 status != 'failed', 403 operador sem
+ * 201 sucesso, 404 inexistente, 409 status nem 'failed' nem 'inconclusive', 403 operador sem
  * permissão de escrita) em mensagem amigável; falha de rede/inesperada cai no
  * ramo genérico sem quebrar a tela.
  */
@@ -235,7 +235,7 @@ function mensagemErroRefazer(cause: unknown): string {
   const status = typeof (cause as { status?: unknown } | null)?.status === "number"
     ? (cause as { status: number }).status
     : null
-  if (status === 409) return "Esta verificação não está mais em falha — a lista foi atualizada por outra ação. Recarregue e tente novamente."
+  if (status === 409) return "Esta verificação não está mais em falha nem inconclusiva — a lista foi atualizada por outra ação. Recarregue e tente novamente."
   if (status === 404) return "Verificação não encontrada — ela pode ter sido removida. Recarregue a lista."
   if (status === 403) return "Sem permissão para refazer verificações (requer perfil admin ou gerente)."
   if (cause instanceof Error && cause.message) return `Não foi possível refazer a verificação: ${cause.message}`
@@ -348,10 +348,11 @@ export default function VerificacoesPosDeployScreen(
   const fecharDetalhe = () => { setSelectedId(null); setDetail(null); setDetailError(null) }
 
   /**
-   * Botão 'Refazer' (somente linhas status='failed'): POST .../:id/refazer
-   * (seq 1, subtarefa 2383) transiciona failed→pending e re-enfileira; em
-   * sucesso recarrega a lista (linha reaparece como 'Pendente') e confirma via
-   * snackbar; 409/404/rede viram mensagem amigável sem crash.
+   * Botão 'Refazer' (linhas com status='failed' OU status='inconclusive'
+   * — tarefa task-p2-1362): POST .../:id/refazer (seq 1, subtarefa 2383)
+   * reenfileira a verificação como pendente; em sucesso recarrega a lista
+   * (linha reaparece como 'Pendente') e confirma via snackbar;
+   * 409/404/rede viram mensagem amigável sem crash.
    */
   const refazer = useCallback(async (id: number) => {
     if (!api) { setFeedback({ severity: "error", mensagem: "A conexão com a API ainda não está disponível." }); return }
@@ -516,11 +517,11 @@ export default function VerificacoesPosDeployScreen(
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.created_at)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.updated_at)}</TableCell>
                       <TableCell>
-                        {String(row.status ?? "") === "failed" && (
+                        {(row.status === "failed" || row.status === "inconclusive") && (
                           <Button
                             size="small"
                             variant="outlined"
-                            color="error"
+                            color={row.status === "failed" ? "error" : "warning"}
                             disabled={refazendoId === id}
                             data-testid={`vpd-refazer-${id}`}
                             onClick={(event) => { event.stopPropagation(); void refazer(id) }}

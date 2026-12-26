@@ -12,7 +12,7 @@
  * - link da tarefa dispara bg:navigate para o Mapa de agentes
  * - linha sem verdict (shape MANUAL) e JSON inválido (verdictParseError) não crasham
  * - refazer humano (refazer-verificacao-posdeploy-1, subtarefa 2384): botão
- *   'Refazer' só em linhas failed; POST .../:id/refazer; recarga + snackbar em
+ *   'Refazer' em linhas failed/inconclusive; POST .../:id/refazer; recarga + snackbar em
  *   sucesso; 409/404/rede com mensagem amigável sem crash
  */
 import { describe, expect, it, beforeEach, vi } from "vitest"
@@ -520,8 +520,9 @@ describe("VerificacoesPosDeployScreen — badge 'sem sessão' e painel Retomada"
 })
 
 // ============================================================================
-// Refazer humano (refazer-verificacao-posdeploy-1, subtarefa 2384): botão
-// 'Refazer' SOMENTE em linhas status='failed'; POST .../:id/refazer (seq 1,
+// Refazer humano (refazer-verificacao-posdeploy-1, subtarefa 2384; ampliação a
+// 'inconclusive' na task-p2-1362): botão 'Refazer' em linhas status='failed' OU
+// status='inconclusive'; POST .../:id/refazer (seq 1,
 // subtarefa 2383); sucesso recarrega a lista (linha volta 'Pendente') +
 // snackbar; 409/404/rede viram mensagem amigável sem quebrar a tela.
 // ============================================================================
@@ -529,7 +530,7 @@ describe("VerificacoesPosDeployScreen — botão Refazer (subtarefa 2384)", () =
   // factory por teste: o teste de sucesso muta o status da linha (failed→pending)
   const novaLinhaFalha = () => ({ ...verificacaoConsistente, id: 433, status: "failed", retry_count: 2 })
 
-  it("botão 'Refazer' aparece apenas em linhas com status='failed'", async () => {
+  it("botão 'Refazer' aparece em linhas com status='failed' ou 'inconclusive' (task-p2-1362)", async () => {
     const linhaFalha = novaLinhaFalha()
     listaExtra = [linhaFalha, { ...verificacaoConsistente, id: 432, status: "pending" }]
     totalSimulado = 4
@@ -538,10 +539,30 @@ describe("VerificacoesPosDeployScreen — botão Refazer (subtarefa 2384)", () =
     await screen.findByTestId("vpd-linha-433")
 
     expect(screen.getByTestId("vpd-refazer-433")).toBeInTheDocument()
-    // consistent (430), inconclusive (431) e pending (432): sem botão
+    // inconclusive (431): botão presente desde a task-p2-1362
+    expect(screen.getByTestId("vpd-refazer-431")).toBeInTheDocument()
+    // consistent (430) e pending (432): sem botão
     expect(screen.queryByTestId("vpd-refazer-430")).not.toBeInTheDocument()
-    expect(screen.queryByTestId("vpd-refazer-431")).not.toBeInTheDocument()
     expect(screen.queryByTestId("vpd-refazer-432")).not.toBeInTheDocument()
+  })
+
+  it("clique no botão de linha inconclusive dispara o mesmo POST e recarrega (task-p2-1362)", async () => {
+    const user = userEvent.setup()
+    totalSimulado = 2
+    refazerResponder = (id) => Promise.resolve({
+      id: Number(id),
+      batch_id: "batch-20261215-a",
+      status: "pending",
+      retry_count: 1,
+    })
+
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-refazer-431"))
+
+    await waitFor(() => {
+      expect(chamadas.some(c => c.method === "POST" && c.path === "/gerenteagentes/motor-v3/verificacoes-pos-deploy/431/refazer")).toBe(true)
+    })
+    expect(await screen.findByTestId("vpd-feedback-success")).toHaveTextContent("reenfileirada")
   })
 
   it("clique dispara POST correto, recarrega a lista (linha vira Pendente) e exibe snackbar de sucesso sem abrir o detalhe", async () => {
