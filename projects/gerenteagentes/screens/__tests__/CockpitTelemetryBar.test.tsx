@@ -8,8 +8,8 @@
  * `__tests__/OperationMapScreen.telemetria.test.tsx`.
  */
 import React from "react"
-import { describe, expect, it } from "vitest"
-import { cleanup, render, screen } from "@testing-library/react"
+import { describe, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react"
 
 import CockpitTelemetryBar, { formatarNumero, pluralizarPtBr, type CockpitTelemetryBarProps } from "../CockpitTelemetryBar"
 import "@testing-library/jest-dom/vitest"
@@ -139,5 +139,81 @@ describe("CockpitTelemetryBar — barra de telemetria superior do cockpit", () =
 
     const esperado = motorActive ? "Motor online" : "Motor pausado"
     expect(screen.getByTestId("telemetry-motor-label").textContent).toBe(esperado)
+  })
+
+  it("exibe exatamente 2 controles na barra (um por serviço) com ação contextual", () => {
+    const onPauseMotor = vi.fn()
+    const onPauseMonitor = vi.fn()
+    const onResumeMotor = vi.fn()
+    const onResumeMonitor = vi.fn()
+    render(
+      <CockpitTelemetryBar
+        {...BASE_PROPS}
+        monitorActive
+        onPauseMotor={onPauseMotor}
+        onResumeMotor={onResumeMotor}
+        onPauseMonitor={onPauseMonitor}
+        onResumeMonitor={onResumeMonitor}
+      />,
+    )
+
+    const grupo = screen.getByTestId("telemetry-controls-group")
+    expect(within(grupo).getAllByRole("button")).toHaveLength(2)
+
+    const motor = screen.getByTestId("btn-motor-pause")
+    expect(motor.textContent).toBe("⏸ Pausar motor")
+    const monitor = screen.getByTestId("btn-monitor-pause")
+    expect(monitor.textContent).toBe("⏸ Pausar monitor")
+
+    fireEvent.click(motor)
+    fireEvent.click(monitor)
+    expect(onPauseMotor).toHaveBeenCalledTimes(1)
+    expect(onPauseMonitor).toHaveBeenCalledTimes(1)
+    expect(onResumeMotor).not.toHaveBeenCalled()
+    expect(onResumeMonitor).not.toHaveBeenCalled()
+  })
+
+  it("troca para '▶ Ativar' quando o serviço está pausado e chama o handler de retomada", () => {
+    const onResumeMotor = vi.fn()
+    const onResumeMonitor = vi.fn()
+    render(
+      <CockpitTelemetryBar
+        {...BASE_PROPS}
+        motorActive={false}
+        monitorActive={false}
+        onPauseMotor={() => { throw new Error("não deveria pausar serviço já pausado") }}
+        onPauseMonitor={() => { throw new Error("não deveria pausar serviço já pausado") }}
+        onResumeMotor={onResumeMotor}
+        onResumeMonitor={onResumeMonitor}
+      />,
+    )
+
+    expect(screen.queryByTestId("btn-motor-pause")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("btn-monitor-pause")).not.toBeInTheDocument()
+    const motor = screen.getByTestId("btn-motor-resume")
+    const monitor = screen.getByTestId("btn-monitor-resume")
+    expect(motor.textContent).toBe("▶ Ativar motor")
+    expect(monitor.textContent).toBe("▶ Ativar monitor")
+
+    fireEvent.click(motor)
+    fireEvent.click(monitor)
+    expect(onResumeMotor).toHaveBeenCalledTimes(1)
+    expect(onResumeMonitor).toHaveBeenCalledTimes(1)
+  })
+
+  it("desabilita os 2 controles enquanto uma ação do operador está em curso (bulkAction)", () => {
+    render(
+      <CockpitTelemetryBar
+        {...BASE_PROPS}
+        bulkAction="pause-all"
+        onPauseMotor={vi.fn()}
+        onResumeMotor={vi.fn()}
+        onPauseMonitor={vi.fn()}
+        onResumeMonitor={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId("btn-motor-pause")).toBeDisabled()
+    expect(screen.getByTestId("btn-monitor-pause")).toBeDisabled()
   })
 })

@@ -17,14 +17,16 @@
  * | Conectado/… (tag à dir.)  | estado de conexão RealtimeClient (`realtime`)                      | callbacks onOpen/onClose/onError do cliente   |
  *
  * O que a maquete mostra e o backend NÃO expõe hoje (simular alerta, resolver
- * alerta, toggle do motor, rascunhos promovidos ao motor, contagem histórica de
+ * alerta, rascunhos promovidos ao motor, contagem histórica de
  * deployada/encerrada/cancelada da base) fica FORA desta barra — vai para o
- * inventário da Camada 3 / subtask 6. Nenhum botão de ação é renderizado aqui:
- * as ações reais (pausar/retomar motor, nova tarefa) permanecem nos controles
- * existentes da tela.
+ * inventário da Camada 3 / subtask 6. Os ÚNICOS controles de ação da barra
+ * são os dois interruptores do operador (motor e monitor), um botão por
+ * serviço com ação contextual (pausar quando ativo / ativar quando pausado),
+ * ligados aos handlers `bulk('pause-all'|'resume-all')` e
+ * `bulkMonitor('pause'|'resume')` da tela. "Nova tarefa" continua no cabeçalho.
  */
 import React from "react"
-import { Box, Divider, Stack, Tooltip, Typography } from "@mui/material"
+import { Box, Button, Divider, Stack, Tooltip, Typography } from "@mui/material"
 import { COCKPIT_LAYOUT, COCKPIT_SURFACE, COCKPIT_TELEMETRY } from "./operation-map-tokens"
 
 export interface CockpitTelemetryBarProps {
@@ -44,6 +46,18 @@ export interface CockpitTelemetryBarProps {
   aguardandoCapacidade: number
   /** Tarefas cujo `recoveryEligibility.state === "eligible"` agora. */
   elegiveisRecuperacao: number
+  /** Estado persistido do Monitor (GET /motor-state → monitorActive). */
+  monitorActive?: boolean
+  /** Ação em curso do operador (pausar/ativar motor ou monitor); desabilita os 2 botões. */
+  bulkAction?: string | null
+  /** POST /gerenteagentes/tarefas/pause-all */
+  onPauseMotor?: () => void
+  /** POST /gerenteagentes/tarefas/resume-all */
+  onResumeMotor?: () => void
+  /** POST /gerenteagentes/motor-monitor/pause */
+  onPauseMonitor?: () => void
+  /** POST /gerenteagentes/motor-monitor/resume */
+  onResumeMonitor?: () => void
 }
 
 /** Formatador único da barra: separador de milhar pt-BR ("1.484"). */
@@ -62,12 +76,24 @@ export function pluralizarPtBr(valor: number, singular: string, plural: string):
 /** Gap único (5px) entre ícone, número e rótulo de TODAS as métricas da barra. */
 const METRIC_GAP = 0.625
 
+/** Estilo único dos 2 botões de controle da barra (pílula compacta, mesma linguagem dos chips). */
+const CONTROL_BUTTON_SX = {
+  borderRadius: "9999px",
+  textTransform: "none",
+  fontSize: 11,
+  lineHeight: 1.4,
+  px: 1.25,
+  py: 0.25,
+  minHeight: 0,
+  whiteSpace: "nowrap",
+} as const
+
 function separador(): React.JSX.Element {
   return <Box aria-hidden sx={{ width: "1px", height: COCKPIT_LAYOUT.dot.md, bgcolor: COCKPIT_TELEMETRY.barDivider }} />
 }
 
 export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): React.JSX.Element {
-  const { motorActive, connection, totalTarefas, ativasParalelo, bloqueadas, totalSubtarefas, aguardandoCapacidade, elegiveisRecuperacao } = props
+  const { motorActive, connection, totalTarefas, ativasParalelo, bloqueadas, totalSubtarefas, aguardandoCapacidade, elegiveisRecuperacao, monitorActive = true, bulkAction = null, onPauseMotor, onResumeMotor, onPauseMonitor, onResumeMonitor } = props
   // Motor ativo exige confirmação do canal map (connection === "open");
   // motorActive === null (GET /motor-state pendente/falhou) é estado separado de
   // pausado: sem sinal confirmado não se anuncia pausado nem online.
@@ -170,11 +196,52 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
         </Tooltip>
       </Stack>
 
-      {/* Conexão realtime — tag no canto direito; estado já mantido pelo cliente WebSocket da tela. */}
+      {separador()}
+
+      {/* Controles do operador — UM botão por serviço, com ação contextual
+          (⏸ pausar quando ativo / ▶ ativar quando pausado). Mesmos handlers,
+          rotas e tooltips de antes; apenas agrupados na barra de métricas. */}
       <Box
-        sx={{
-          ml: "auto",
-          display: "inline-flex",
+        data-testid="telemetry-controls-group"
+        sx={{ ml: "auto", display: "inline-flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}
+      >
+        <Tooltip title={motorActive ? "Impede novas atividades sem interromper o que já está em execução" : "Reativa o despacho de novas atividades"}>
+          <span>
+            <Button
+              size="small"
+              variant="outlined"
+              data-testid={motorActive ? "btn-motor-pause" : "btn-motor-resume"}
+              data-state={motorActive ? "active" : "paused"}
+              aria-label={motorActive ? "Pausar motor" : "Ativar motor"}
+              disabled={bulkAction != null || (motorActive ? !onPauseMotor : !onResumeMotor)}
+              onClick={() => void (motorActive ? onPauseMotor?.() : onResumeMotor?.())}
+              sx={CONTROL_BUTTON_SX}
+            >
+              {`${motorActive ? "⏸" : "▶"} ${motorActive ? "Pausar motor" : "Ativar motor"}`}
+            </Button>
+          </span>
+        </Tooltip>
+        <Tooltip title={monitorActive ? "Impede novas missões do monitor-resolvedor de bloqueios sem interromper as em andamento" : "Reativa o despacho de missões do monitor-resolvedor"}>
+          <span>
+            <Button
+              size="small"
+              variant="outlined"
+              data-testid={monitorActive ? "btn-monitor-pause" : "btn-monitor-resume"}
+              data-state={monitorActive ? "active" : "paused"}
+              aria-label={monitorActive ? "Pausar monitor" : "Ativar monitor"}
+              disabled={bulkAction != null || (monitorActive ? !onPauseMonitor : !onResumeMonitor)}
+              onClick={() => void (monitorActive ? onPauseMonitor?.() : onResumeMonitor?.())}
+              sx={CONTROL_BUTTON_SX}
+            >
+              {`${monitorActive ? "⏸" : "▶"} ${monitorActive ? "Pausar monitor" : "Ativar monitor"}`}
+            </Button>
+          </span>
+        </Tooltip>
+
+        {/* Conexão realtime — tag no canto direito; estado já mantido pelo cliente WebSocket da tela. */}
+        <Box
+          sx={{
+            display: "inline-flex",
           alignItems: "center",
           gap: 0.625,
           px: 1,
@@ -184,13 +251,14 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
             ? { background: "rgba(52, 211, 153, 0.12)", border: "1px solid rgba(52, 211, 153, 0.35)", color: COCKPIT_TELEMETRY.motorOnline.text }
             : { background: "rgba(251, 191, 36, 0.12)", border: "1px solid rgba(251, 191, 36, 0.35)", color: COCKPIT_TELEMETRY.motorPaused.text }),
         }}
-        data-testid="telemetry-realtime-tag"
-        aria-label={`Tempo real ${connection === "open" ? "conectado" : connection === "connecting" ? "conectando" : "desconectado"}`}
-      >
-        <Box component="span" className={connection === "open" ? "dot-live" : undefined} data-testid="telemetry-realtime-dot" data-state={connection} sx={{ width: COCKPIT_LAYOUT.dot.sm, height: COCKPIT_LAYOUT.dot.sm, borderRadius: "9999px", bgcolor: connection === "open" ? "#34D399" : connection === "connecting" ? COCKPIT_TELEMETRY.motorPaused.dot : "#F87171", flexShrink: 0 }} />
-        <Typography variant="caption" fontWeight={600} noWrap sx={{ color: "inherit", fontSize: 11 }} data-testid="telemetry-realtime-label">
-          {connection === "open" ? "Conectado" : connection === "connecting" ? "Conectando…" : "Reconectando…"}
-        </Typography>
+          data-testid="telemetry-realtime-tag"
+          aria-label={`Tempo real ${connection === "open" ? "conectado" : connection === "connecting" ? "conectando" : "desconectado"}`}
+        >
+          <Box component="span" className={connection === "open" ? "dot-live" : undefined} data-testid="telemetry-realtime-dot" data-state={connection} sx={{ width: COCKPIT_LAYOUT.dot.sm, height: COCKPIT_LAYOUT.dot.sm, borderRadius: "9999px", bgcolor: connection === "open" ? "#34D399" : connection === "connecting" ? COCKPIT_TELEMETRY.motorPaused.dot : "#F87171", flexShrink: 0 }} />
+          <Typography variant="caption" fontWeight={600} noWrap sx={{ color: "inherit", fontSize: 11 }} data-testid="telemetry-realtime-label">
+            {connection === "open" ? "Conectado" : connection === "connecting" ? "Conectando…" : "Reconectando…"}
+          </Typography>
+        </Box>
       </Box>
     </Stack>
   )
