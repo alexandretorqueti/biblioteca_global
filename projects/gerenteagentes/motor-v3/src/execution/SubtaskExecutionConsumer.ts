@@ -14,6 +14,7 @@ import type { MySqlDevelopmentExecutionRepository, SubtaskExecutionContext } fro
 import { GitWorktreePreparer, IntegrationBaseSyncConflictError, IntegrationBranchMissingError, StaleIntegrationSeedError } from './GitWorktreePreparer.js'
 import type { PreparedWorktree } from './GitWorktreePreparer.js'
 import { resolveTaskLineageBase, type TaskLineageBase } from '../features/lineage-base.js'
+import { computeWorkspaceStateFingerprint } from '../testing/workspaceStateFingerprint.js'
 import type {
   BaselinePreflightRecovery,
   TestGateOrchestrator,
@@ -1390,11 +1391,17 @@ export class SubtaskExecutionConsumer {
     source: QueueMessage,
   ) {
     if (!this.testGate || !context.baselineRunId) return { success: false, error: 'Baseline de testes ausente' }
+    // Bloqueio 5378: a entrega do DEV vive no working tree até a integração e o
+    // commitSha do input é constante por execução. O fingerprint do estado do
+    // worktree entra na chave lógica do gate para que cada rework revalide a
+    // correção de verdade em vez de receber o resultado concluído do anterior.
+    const workspaceStateFingerprint = await computeWorkspaceStateFingerprint(context.worktreePath)
     const run = await this.testGate.request({
       projectId: execution.projectId, taskDatabaseId: execution.databaseTaskId, subtaskId: execution.subtaskId,
       phase, baselineRunId: context.baselineRunId, commitSha: context.baseCommitSha ?? '',
       baseCommitSha: context.baseCommitSha, branchName: context.branchName, workspacePath: context.worktreePath,
       buildCommand: execution.buildCommand, testCommand: execution.testCommand,
+      workspaceStateFingerprint,
     }, source)
     const success = run.comparisonStatus === 'no_regression'
     const inconclusive = run.comparisonStatus === 'inconclusive'

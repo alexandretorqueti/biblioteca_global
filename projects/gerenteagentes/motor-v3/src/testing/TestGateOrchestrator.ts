@@ -30,7 +30,18 @@ export class TestGateOrchestrator {
     // baseline real verde no job 1350, mas a revalidação recebeu o resultado do
     // job 1349, vermelho e pré-correção).
     const commitKey = input.commitSha ? `:${input.commitSha.slice(0, 12)}` : ''
-    const requestMessageId = `${source.messageId}:${input.phase}:${input.subtaskId ?? 'task'}${commitKey}`.slice(0, 100)
+    // Bloqueio 5378 (2026-12-25, task-p2-1357/2383): no DEV a entrega fica no
+    // working tree e o commitSha é constante por execução — sem o fingerprint do
+    // estado, todo gate 'rework' da mesma tentativa gera a mesma chave e o segundo
+    // rework recebe o resultado já concluído (falho) do anterior sem rodar de novo.
+    const fingerprintKey = input.workspaceStateFingerprint ? `:${input.workspaceStateFingerprint.slice(0, 12)}` : ''
+    const baseKey = `${source.messageId}:${input.phase}:${input.subtaskId ?? 'task'}${commitKey}`
+    // O sufixo de fingerprint é a identidade do estado validado: o truncamento
+    // recorta a base, nunca o sufixo. Sem fingerprint a chave permanece a
+    // fórmula legada byte-idêntica.
+    const requestMessageId = fingerprintKey
+      ? baseKey.slice(0, 100 - fingerprintKey.length) + fingerprintKey
+      : baseKey.slice(0, 100)
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
@@ -50,8 +61,10 @@ export class TestGateOrchestrator {
           WHERE tarefa_id=? AND phase=? AND status IN ('pending','processing')
             AND COALESCE(subtarefa_id,0)=?
             AND (? <> '' AND JSON_UNQUOTE(JSON_EXTRACT(input_json,'$.commitSha')) = ?)
+            AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(input_json,'$.workspaceStateFingerprint')),'') = ?
           ORDER BY id LIMIT 1 FOR UPDATE`,
-        [input.taskDatabaseId, input.phase, input.subtaskId ?? 0, input.commitSha ?? '', input.commitSha ?? ''],
+        [input.taskDatabaseId, input.phase, input.subtaskId ?? 0, input.commitSha ?? '', input.commitSha ?? '',
+          input.workspaceStateFingerprint ?? ''],
       )
       if (Number(live.length ?? 0) > 0) {
         // Sem segundo comando no outbox: a conclusão do job vivo alimenta o fluxo.
