@@ -43,6 +43,7 @@ import {
   createScratchPool,
   dropScratchDatabase,
   resolveMotorMySqlEnv,
+  REALTIME_PROJECTION_SCRATCH_DDL,
 } from './mysql-regression-support.js'
 
 const runExec = promisify(execFile)
@@ -93,6 +94,9 @@ const SCRATCH_DDL: readonly string[] = [
     -- MAX(t.urgente) para priorizar o dispatch do lote urgente.
     \`urgente\` tinyint(1) NOT NULL DEFAULT '0',
     \`paused_at\` datetime(6) DEFAULT NULL,
+    -- Coluna da base real (task-p2-1359/2394): DerivedTaskStatusResolver lê
+    -- t.resource_wait_key para distinguir pausa comum de espera de recurso.
+    \`resource_wait_key\` varchar(255) DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (\`id\`),
@@ -104,6 +108,11 @@ const SCRATCH_DDL: readonly string[] = [
     \`terminal_status\` varchar(30) DEFAULT NULL,
     \`merge_commit_sha\` char(40) DEFAULT NULL,
     \`terminal_at\` timestamp NULL DEFAULT NULL,
+    -- task-p2-1359/2394: colunas lidas pelo DerivedTaskStatusResolver no
+    -- completeBatch (captura do status derivado antes/depois dos fatos).
+    \`analysis_started_at\` timestamp NULL DEFAULT NULL,
+    \`clarification_pending_at\` timestamp NULL DEFAULT NULL,
+    \`integration_confirmed_at\` timestamp NULL DEFAULT NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (\`tarefa_id\`),
@@ -493,6 +502,10 @@ beforeAll(async () => {
   admin = created.admin
   pool = createScratchPool(env, database)
   for (const ddl of SCRATCH_DDL) await pool.query(ddl)
+  // task-p2-1359/2394: tabela de projeção realtime (resolver + outbox) — o
+  // completeBatch agora resolve o status derivado na transação; schema própria
+  // deste arquivo precisa das tabelas (IF NOT EXISTS, sem colidir).
+  for (const ddl of REALTIME_PROJECTION_SCRATCH_DDL) await pool.query(ddl)
   // Catálogo REAL: o arquivo publicado 0117 (aqui somente leitura).
   const raw = await readFile(MIGRATION_FILE, 'utf8')
   const statements = raw.split('--> statement-breakpoint').map(s => s.trim()).filter(s =>

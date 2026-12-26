@@ -10,6 +10,7 @@ import {
   createScratchPool,
   dropScratchDatabase,
   resolveMotorMySqlEnv,
+  REALTIME_PROJECTION_SCRATCH_DDL,
 } from './mysql-regression-support.js'
 import { FEATURE_CONTEXT_SCRATCH_DDL } from './mysql-regression-support.js'
 
@@ -143,6 +144,10 @@ describe('Deploy fast-path urgente (MySQL real, task-p2-1278/2157)', () => {
         UNIQUE KEY \`uq_test_gate_jobs_request\` (\`request_message_id\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
     ])
+    // task-p2-1359/2394: tabela de contexto lida pelo DerivedTaskStatusResolver
+    // no append realtime do completeBatch (motor_active_executions/outbox já
+    // definidos acima; IF NOT EXISTS não colide).
+    await applyScratchDdlIdempotent(pool, REALTIME_PROJECTION_SCRATCH_DDL)
     repo = new DeployRepository(pool, '/tmp/scratch-worktrees-2157')
 
     // Flags: modo LEGADO de drenagem (integrationQueue OFF) + GF ligado para a

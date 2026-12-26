@@ -20,6 +20,7 @@ import { createQueueMessage, insertOutboxMessage, type QueueMessage } from '../q
 import { resolvePostDeployQueueName } from '../monitor/PostDeployVerifier.js'
 import { createTaskBlockedMessage } from '../monitor/index.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
+import { DerivedTaskStatusResolver, type DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import { buildRetryExecutionId } from './retryExecutionId.js'
 import { DRAIN_INTEGRATION_QUEUE_FLAG, isIntegrateOnVerifyEnabled, type HeldIntegration } from './IntegrateOnVerify.js'
 import { tryAcquireIntegrationLease, withIntegrationLease, type IntegrationLeaseDeps } from '../features/integration-lease.js'
@@ -1742,13 +1743,29 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
    * efetivamente está na base (não mais o pré-integração).
    */
   async markTaskIntegrated(databaseTaskId: number, baseCommit: string): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO task_runtime_facts
-         (tarefa_id, terminal_status, terminal_at, integration_confirmed_at, integration_commit_sha, created_at, updated_at)
-       VALUES (?, 'completed', NOW(), NOW(), ?, NOW(), NOW())
-       ON DUPLICATE KEY UPDATE integration_confirmed_at = NOW(), integration_commit_sha = VALUES(integration_commit_sha), updated_at = NOW()`,
-      [databaseTaskId, baseCommit],
-    )
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      // task-p2-1359/2394: a integração terminal é fato de status — a projeção
+      // realtime (ex. running→completed) sai no MESMO commit do fato. Sem diff
+      // derivado (status já era o projeto, ex. re-marcação idempotente), o
+      // append não grava nenhum evento.
+      const before = await new DerivedTaskStatusResolver(connection).resolve(String(databaseTaskId))
+      await connection.query(
+        `INSERT INTO task_runtime_facts
+           (tarefa_id, terminal_status, terminal_at, integration_confirmed_at, integration_commit_sha, created_at, updated_at)
+         VALUES (?, 'completed', NOW(), NOW(), ?, NOW(), NOW())
+         ON DUPLICATE KEY UPDATE integration_confirmed_at = NOW(), integration_commit_sha = VALUES(integration_commit_sha), updated_at = NOW()`,
+        [databaseTaskId, baseCommit],
+      )
+      await this.realtime.append(connection, databaseTaskId, before)
+      await connection.commit()
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
   }
 
   /** Gate verde é uma invariant do deploy, inclusive em retry/restart. */
@@ -2363,6 +2380,20 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
       // do SELECT: mocks/leituras antigas que casam por prefixo permanecem válidas
       // e lotes sem vínculo seguem o fluxo byte a byte.
       const [requests] = await connection.query<Array<RowDataPacket & { external_id: string | null; task_id: number; requested_at: Date | string | null; started_at: Date | string | null; batch_funcionalidade_id: number | string | null; batch_expected_commit: string | null; projeto_id: number | string | null }>>(`SELECT t.external_id,dr.tarefa_id AS task_id,dr.requested_at,dr.started_at,db.funcionalidade_id AS batch_funcionalidade_id,db.expected_commit AS batch_expected_commit,t.projeto_id FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id INNER JOIN deploy_batches db ON db.batch_id=dr.batch_id WHERE dr.batch_id=? FOR UPDATE`, [batchId])
+      // task-p2-1359/2394: o diff realtime de cada membro é medido a partir do
+      // estado derivado ANTES das escritas de conclusão (mesma conexão
+      // transacional). O `append` no fim do loop por tarefa re-resolve o
+      // projeto depois dos fatos (deploy_requests/bloqueios) e só emite
+      // `task.status.changed` quando o resolver mudou o status — no caminho
+      // GF12 (lote vinculado) as tarefas permanecem completed e nada é emitido.
+      const realtimeStatusBefore = new Map<number, DerivedTaskStatus>()
+      {
+        const resolver = new DerivedTaskStatusResolver(connection)
+        for (const request of requests) {
+          const before = await resolver.resolve(String(request.external_id ?? request.task_id))
+          realtimeStatusBefore.set(Number(request.task_id), before)
+        }
+      }
       // GF12 (subtarefa 3, §8.2): falha DEFINITIVA de lote VINCULADO a funcionalidade —
       // revogação de `deploy_autorizado` + bloqueio DA FUNCIONALIDADE + tarefa de
       // correção (classe código) na MESMA transação, substituindo os bloqueios por
@@ -2424,6 +2455,15 @@ ${conflictData.conflictFiles.map(f => `- \`${f}\``).join('\n')}
             },
           })
           await this.insertOutbox(connection, blocked)
+        }
+        // task-p2-1359/2394: fatos do membro já gravados nesta transação
+        // (UPDATE de deploy_requests e, na falha avulsa, INSERT de bloqueios).
+        // O append re-resolve o status derivado na MESMA conexão e emite o
+        // diff real: sucesso ⇒ 'deployed'; falha em lote avulso ⇒ 'blocked'
+        // (bloqueio ativo por tarefa); GF12 vinculada ⇒ sem diff (completed).
+        const statusBefore = realtimeStatusBefore.get(Number(request.task_id))
+        if (statusBefore !== undefined) {
+          await this.realtime.append(connection, Number(request.task_id), statusBefore)
         }
       }
       let blockCompletion: { funcionalidadeId: number; batchId: string; mergeCommitSha: string | null; featureStatusUpdated: boolean } | null = null

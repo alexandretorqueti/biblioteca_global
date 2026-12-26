@@ -63,6 +63,7 @@ import {
   createScratchPool,
   dropScratchDatabase,
   resolveMotorMySqlEnv,
+  REALTIME_PROJECTION_SCRATCH_DDL,
 } from './mysql-regression-support.js'
 
 const runExec = promisify(execFile)
@@ -502,6 +503,10 @@ beforeAll(async () => {
   admin = created.admin
   pool = createScratchPool(env, database)
   for (const ddl of SCRATCH_DDL) await pool.query(ddl)
+  // task-p2-1359/2394: tabelas da projeção realtime lidas pelo
+  // DerivedTaskStatusResolver nos caminhos de deploy (IF NOT EXISTS — não
+  // colide com definições próprias deste arquivo).
+  for (const ddl of REALTIME_PROJECTION_SCRATCH_DDL) await pool.query(ddl)
   // Catálogo REAL: o arquivo publicado 0117 (aqui somente leitura).
   const raw = await readFile(MIGRATION_FILE, 'utf8')
   const statements = raw.split('--> statement-breakpoint').map(s => s.trim()).filter(s =>
