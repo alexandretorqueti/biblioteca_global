@@ -69,6 +69,13 @@ export interface TestGateInput {
   workspacePath: string
   buildCommand: string
   testCommand: string
+  /**
+   * Identidade do estado validado do worktree (bloqueio 5378): sha1 do
+   * `git diff HEAD --binary` + manifesto de untracked. Quando presente, entra
+   * na chave lógica do job e no dedupe vivo — gates rework da mesma execução
+   * com worktrees distintos deixam de colidir na mesma chave.
+   */
+  workspaceStateFingerprint?: string
 }
 
 interface FailureRow extends RowDataPacket {
