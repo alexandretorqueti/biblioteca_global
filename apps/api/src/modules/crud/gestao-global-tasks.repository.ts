@@ -431,6 +431,11 @@ export class GestaoGlobalTasksRepository {
 
     const descricao = this.descricaoDoErro(input, endpoint, projeto)
 
+    // Detecção automática de erro (task-p1-1365): a tarefa nasce INICIADA e
+    // com auto-start. `autoStart: true` é o que o motor lê para despachar sem
+    // ação humana (o default do schema, false, deixaria a tarefa eternamente
+    // dependente do botão Iniciar) e `pausedAt: null` é o estado de quem já foi
+    // iniciada — explicitar a coluna protege contra mudança de default.
     const inserida = await (await this.db())
       .insert(tarefas)
       .values({
@@ -438,6 +443,8 @@ export class GestaoGlobalTasksRepository {
         titulo,
         descricao,
         tipo: "verificacao",
+        autoStart: true,
+        pausedAt: null,
       })
       .$returningId()
     const id = inserida[0]?.id

@@ -192,6 +192,27 @@ describe("GestaoGlobalTasksRepository — tarefas de erro", () => {
     expect(String(gravado.descricao)).toContain("Endpoint: POST /api/taqui/clientes")
   })
 
+  it("nasce iniciada e com auto-start (task-p1-1365): autoStart=true e pausedAt=null", async () => {
+    const { repository, inseridos } = criarCenario({
+      projeto: PROJETO_TAQUI,
+      idInserido: 11,
+    })
+
+    await repository.criarTarefaErro({
+      projetoId: 6611,
+      endpoint: "GET /api/taqui/clientes/:id",
+      method: "get",
+      status: 500,
+      message: "Falha inesperada",
+    })
+
+    // Sem `autoStart` a tarefa fica dependendo do botão Iniciar; sem
+    // `pausedAt` explícito ela herdaria a pausa do default/criador humano.
+    const gravado = inseridos[0] ?? {}
+    expect(gravado.autoStart).toBe(true)
+    expect(gravado.pausedAt ?? null).toBeNull()
+  })
+
   it("reaproveita a ocorrência ativa do mesmo endpoint (deduplicação por deploy)", async () => {
     const existente: TarefaExistente = {
       id: 42,
