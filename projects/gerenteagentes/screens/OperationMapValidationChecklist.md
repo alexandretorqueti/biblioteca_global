@@ -35,6 +35,23 @@ Checklist da nova representação visual (cockpit por camadas) em relação ao a
 - [x] Foco, labels, tooltips e `prefers-reduced-motion` foram mantidos na representação.
 - [x] Menu “Mapa de agentes” usa rota própria e não substitui “Acompanhar Tarefa”.
 
+## Checkpoints visuais pós-deploy — redesenho do topo (task-p2-1360)
+
+Checklist visual do topo do Mapa de agentes depois das subtarefas 2387–2391
+(barra de telemetria, cabeçalho limpo, painel de agentes e responsividade).
+Conferir em produção/tela real, nos dois temas e nas duas larguras.
+
+- [ ] **Cabeçalho em uma linha (≥901px):** "Mapa de agentes" NÃO quebra em duas linhas (`white-space: nowrap`) e o subtítulo "Controle operacional em tempo real" fica logo abaixo, sem palavra órfã; "Funcionalidades" e "Nova tarefa" alinhados à direita.
+- [ ] **Sem redundância no topo:** os contadores ("N tarefas", "N executando") e o status de conexão aparecem APENAS na barra de telemetria — nada duplicado no cabeçalho.
+- [ ] **Barra de métricas legível:** há espaço (gap) entre ícone, número e rótulo — nunca "0bloqueio(s)" nem "1484subtarefa(s)"; pluralização natural em pt-BR ("0 bloqueios", "1 bloqueio", "1.484 subtarefas") com separador de milhar `Intl.NumberFormat`.
+- [ ] **Controles agrupados:** um único botão de ação por serviço ("Pausar motor"/"Ativar motor", "Pausar monitor"/"Ativar monitor") na barra de métricas, com a tag "Conectado" no canto direito.
+- [ ] **Pulso do Monitor contido:** o efeito verde do agente ativo não vaza para fora da borda do painel de agentes (`overflow: hidden` + `padding: 20px`); nenhum recorte visual na borda arredondada.
+- [ ] **Truncate do slug:** o nome longo da tarefa no card (ex.: `#gate-rework-dedupe-por-diff-do-worktree-1`) é cortado com reticências e NÃO quebra o alinhamento dos cards; o `title` traz o nome completo.
+- [ ] **Faixa de deploy completa:** "↻ Realizando deploy" aparece abaixo dos cards com o slug COMPLETO (monoespaçado, sem truncamento) e a descrição legível.
+- [ ] **Responsividade ≤900px (janela estreita/mobile):** os cards de agente ficam em COLUNA ÚNICA (um por linha, largura total), a barra de telemetria perde os divisores verticais e reorganiza por quebra de linha, e o grupo de controles ocupa a linha inteira — sem rolagem horizontal na página.
+- [ ] **Cores e raios só dos tokens:** superfícies, bordas, acentos, raios e sombras vêm de `operation-map-tokens.ts` / tema MUI; nenhum hex solto nos componentes do topo (`OperationMapScreen`, `CockpitTelemetryBar`, `AgentStatusStrip`).
+- [ ] **Tema claro e escuro:** os dois temas seguem legíveis no topo (contraste de rótulos, chips e tags).
+
 ## Validação executada
 
 - `npx eslint projects/gerenteagentes/screens/OperationMapScreen.tsx projects/gerenteagentes/screens/TaskFlowMap.tsx`

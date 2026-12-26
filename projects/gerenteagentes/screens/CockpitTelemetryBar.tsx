@@ -14,18 +14,20 @@
  * | Z subtarefas              |                                                                    |                                               |
  * | Aguardando capacidade N   | campo `capacityWait` por tarefa no payload de tarefas/snapshot     | mesmo canal map                               |
  * | Elegíveis p/ recuperação  | campo `recoveryEligibility.state === "eligible"` por tarefa        | mesmo canal map                               |
- * | Tempo real conectado/…    | estado de conexão RealtimeClient (`realtime`)                      | callbacks onOpen/onClose/onError do cliente   |
+ * | Conectado/… (tag à dir.)  | estado de conexão RealtimeClient (`realtime`)                      | callbacks onOpen/onClose/onError do cliente   |
  *
  * O que a maquete mostra e o backend NÃO expõe hoje (simular alerta, resolver
- * alerta, toggle do motor, rascunhos promovidos ao motor, contagem histórica de
+ * alerta, rascunhos promovidos ao motor, contagem histórica de
  * deployada/encerrada/cancelada da base) fica FORA desta barra — vai para o
- * inventário da Camada 3 / subtask 6. Nenhum botão de ação é renderizado aqui:
- * as ações reais (pausar/retomar motor, nova tarefa) permanecem nos controles
- * existentes da tela.
+ * inventário da Camada 3 / subtask 6. Os ÚNICOS controles de ação da barra
+ * são os dois interruptores do operador (motor e monitor), um botão por
+ * serviço com ação contextual (pausar quando ativo / ativar quando pausado),
+ * ligados aos handlers `bulk('pause-all'|'resume-all')` e
+ * `bulkMonitor('pause'|'resume')` da tela. "Nova tarefa" continua no cabeçalho.
  */
 import React from "react"
-import { Box, Divider, Stack, Tooltip, Typography } from "@mui/material"
-import { COCKPIT_LAYOUT, COCKPIT_TELEMETRY } from "./operation-map-tokens"
+import { Box, Button, Divider, Stack, Tooltip, Typography, useMediaQuery, useTheme } from "@mui/material"
+import { COCKPIT_LAYOUT, COCKPIT_SURFACE, COCKPIT_TELEMETRY } from "./operation-map-tokens"
 
 export interface CockpitTelemetryBarProps {
   /** Estado persistido do Motor (GET /motor-state + payload de motor.activity.updated). */
@@ -44,14 +46,64 @@ export interface CockpitTelemetryBarProps {
   aguardandoCapacidade: number
   /** Tarefas cujo `recoveryEligibility.state === "eligible"` agora. */
   elegiveisRecuperacao: number
+  /** Estado persistido do Monitor (GET /motor-state → monitorActive). */
+  monitorActive?: boolean
+  /** Ação em curso do operador (pausar/ativar motor ou monitor); desabilita os 2 botões. */
+  bulkAction?: string | null
+  /** POST /gerenteagentes/tarefas/pause-all */
+  onPauseMotor?: () => void
+  /** POST /gerenteagentes/tarefas/resume-all */
+  onResumeMotor?: () => void
+  /** POST /gerenteagentes/motor-monitor/pause */
+  onPauseMonitor?: () => void
+  /** POST /gerenteagentes/motor-monitor/resume */
+  onResumeMonitor?: () => void
 }
 
-function separador(): React.JSX.Element {
-  return <Box aria-hidden sx={{ width: "1px", height: COCKPIT_LAYOUT.dot.md, bgcolor: COCKPIT_TELEMETRY.barDivider }} />
+/** Formatador único da barra: separador de milhar pt-BR ("1.484"). */
+const numeroPtBr = new Intl.NumberFormat("pt-BR")
+
+/** Número com separador de milhar pt-BR (ex.: 1484 → "1.484"). */
+export function formatarNumero(valor: number): string {
+  return numeroPtBr.format(valor)
+}
+
+/** Pluralização natural pt-BR: 1 → singular; 0 e 2+ → plural. */
+export function pluralizarPtBr(valor: number, singular: string, plural: string): string {
+  return valor === 1 ? singular : plural
+}
+
+/** Gap único (5px) entre ícone, número e rótulo de TODAS as métricas da barra. */
+const METRIC_GAP = 0.625
+
+/** Estilo único dos 2 botões de controle da barra (pílula compacta, mesma linguagem dos chips). */
+const CONTROL_BUTTON_SX = {
+  borderRadius: `${COCKPIT_SURFACE.radius.pill}px`,
+  textTransform: "none",
+  fontSize: 11,
+  lineHeight: 1.4,
+  px: 1.25,
+  py: 0.25,
+  minHeight: 0,
+  whiteSpace: "nowrap",
+} as const
+
+/**
+ * Divisor vertical entre grupos da barra. Em ≤900px (quebra controlada da
+ * proposta) os divisores somem: o status-pill deixa de ter borda divisória e a
+ * barra se organiza só por wrap.
+ */
+function separador(narrow: boolean): React.JSX.Element | null {
+  if (narrow) return null
+  return <Box aria-hidden data-testid="telemetry-separator" sx={{ width: "1px", height: COCKPIT_LAYOUT.dot.md, bgcolor: COCKPIT_TELEMETRY.barDivider }} />
 }
 
 export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): React.JSX.Element {
-  const { motorActive, connection, totalTarefas, ativasParalelo, bloqueadas, totalSubtarefas, aguardandoCapacidade, elegiveisRecuperacao } = props
+  const theme = useTheme()
+  // Quebra da proposta (≤900px): separadores saem, grupo de controles ocupa a
+  // linha inteira e a barra se reorganiza por flex-wrap (sem overflow).
+  const narrow = useMediaQuery(theme.breakpoints.down("md"))
+  const { motorActive, connection, totalTarefas, ativasParalelo, bloqueadas, totalSubtarefas, aguardandoCapacidade, elegiveisRecuperacao, monitorActive = true, bulkAction = null, onPauseMotor, onResumeMotor, onPauseMonitor, onResumeMonitor } = props
   // Motor ativo exige confirmação do canal map (connection === "open");
   // motorActive === null (GET /motor-state pendente/falhou) é estado separado de
   // pausado: sem sinal confirmado não se anuncia pausado nem online.
@@ -72,6 +124,7 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
       role="status"
       aria-label="Telemetria do cockpit de operação"
       data-testid="cockpit-telemetry-bar"
+      data-narrow={narrow ? "true" : "false"}
       sx={{
         px: `${COCKPIT_LAYOUT.headerPaddingX}px`,
         py: 0.75,
@@ -88,76 +141,135 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
           className={online === true ? "dot-live" : undefined}
           data-testid="telemetry-motor-dot"
           data-state={online == null ? "unknown" : online ? "online" : "paused"}
-          sx={{ width: COCKPIT_LAYOUT.dot.md, height: COCKPIT_LAYOUT.dot.md, borderRadius: "9999px", bgcolor: dotColor, boxShadow: online === true ? COCKPIT_TELEMETRY.motorOnline.dotGlow : undefined, flexShrink: 0 }}
+          sx={{ width: COCKPIT_LAYOUT.dot.md, height: COCKPIT_LAYOUT.dot.md, borderRadius: `${COCKPIT_SURFACE.radius.pill}px`, bgcolor: dotColor, boxShadow: online === true ? COCKPIT_TELEMETRY.motorOnline.dotGlow : undefined, flexShrink: 0 }}
         />
         <Typography variant="caption" fontWeight={600} noWrap sx={{ color: textColor }} data-testid="telemetry-motor-label">
           {label}
         </Typography>
       </Box>
 
-      {separador()}
+      {separador(narrow)}
 
       {/* Contadores mono — mesma formatação da telemetria viva do cockpit. */}
       <Tooltip title="Total de tarefas carregadas pelo mapa (tarefas-com-status + eventos realtime/map_snapshot)">
-        <Typography variant="caption" fontFamily="'JetBrains Mono', ui-monospace, monospace" fontSize={12} noWrap sx={{ color: COCKPIT_TELEMETRY.countersText }} data-testid="telemetry-counters-tarefas">
-          {`${totalTarefas} ${totalTarefas === 1 ? "tarefa" : "tarefas"}`}
+        <Typography variant="caption" fontFamily={COCKPIT_SURFACE.fontMono} fontSize={12} noWrap sx={{ color: COCKPIT_TELEMETRY.countersText }} data-testid="telemetry-counters-tarefas">
+          {`${formatarNumero(totalTarefas)} ${pluralizarPtBr(totalTarefas, "tarefa", "tarefas")}`}
         </Typography>
       </Tooltip>
       <Tooltip title="Tarefas em execução agora (running/analyzing/motor_fix), via payload de motor.activity.updated e eventos task.*">
         <span style={{ display: "inline-flex", alignItems: "center" }}>
-          <Typography variant="caption" fontFamily="'JetBrains Mono', ui-monospace, monospace" fontSize={12} noWrap sx={{ color: "#7DD3FC" }} data-testid="telemetry-counters-ativas">
-            {`${ativasParalelo} ativas em paralelo`}
+          <Typography variant="caption" fontFamily={COCKPIT_SURFACE.fontMono} fontSize={12} noWrap sx={{ color: COCKPIT_TELEMETRY.counters.ativas }} data-testid="telemetry-counters-ativas">
+            {`${formatarNumero(ativasParalelo)} ${pluralizarPtBr(ativasParalelo, "ativa em paralelo", "ativas em paralelo")}`}
           </Typography>
         </span>
       </Tooltip>
 
-      {separador()}
+      {separador(narrow)}
 
       {/* Espera de capacidade — campo capacityWait por tarefa (payloads já expostos). */}
       <Tooltip title="Tarefas com projeção de espera de capacidade (capacityWait) no payload atual do mapa">
-        <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: .5 }} data-testid={`telemetry-capacity-wait-${aguardandoCapacidade}`}>
-          <Typography variant="caption" fontWeight={600} sx={{ color: aguardandoCapacidade > 0 ? COCKPIT_TELEMETRY.motorPaused.text : COCKPIT_TELEMETRY.workersLabel }} data-testid="telemetry-capacity-wait-value">
-            ⏳ {aguardandoCapacidade}
+        <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: METRIC_GAP }} data-testid={`telemetry-capacity-wait-${aguardandoCapacidade}`}>
+          <Typography component="span" variant="caption" aria-hidden sx={{ color: aguardandoCapacidade > 0 ? COCKPIT_TELEMETRY.motorPaused.text : COCKPIT_TELEMETRY.workersLabel, fontSize: 12, lineHeight: 1 }}>⏳</Typography>
+          <Typography component="span" variant="caption" fontWeight={600} sx={{ color: aguardandoCapacidade > 0 ? COCKPIT_TELEMETRY.motorPaused.text : COCKPIT_TELEMETRY.workersLabel }} data-testid="telemetry-capacity-wait-value">
+            {formatarNumero(aguardandoCapacidade)}
           </Typography>
-          <Typography variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>aguardando capacidade</Typography>
+          <Typography component="span" variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>aguardando capacidade</Typography>
         </Box>
       </Tooltip>
 
       {/* Elegibilidade de recuperação — campo recoveryEligibility.state === 'eligible'. */}
       <Tooltip title="Tarefas bloqueadas marcadas como elegíveis para retomada automática (recoveryEligibility.state = eligible)">
-        <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: .5 }} data-testid={`telemetry-recovery-eligible-${elegiveisRecuperacao}`}>
-          <Typography variant="caption" fontWeight={600} sx={{ color: elegiveisRecuperacao > 0 ? "#A78BFA" : COCKPIT_TELEMETRY.workersLabel }} data-testid="telemetry-recovery-eligible-value">
-            ↻ {elegiveisRecuperacao}
+        <Box component="span" sx={{ display: "inline-flex", alignItems: "center", gap: METRIC_GAP }} data-testid={`telemetry-recovery-eligible-${elegiveisRecuperacao}`}>
+          <Typography component="span" variant="caption" aria-hidden sx={{ color: elegiveisRecuperacao > 0 ? COCKPIT_TELEMETRY.counters.recovery : COCKPIT_TELEMETRY.workersLabel, fontSize: 12, lineHeight: 1 }}>↻</Typography>
+          <Typography component="span" variant="caption" fontWeight={600} sx={{ color: elegiveisRecuperacao > 0 ? COCKPIT_TELEMETRY.counters.recovery : COCKPIT_TELEMETRY.workersLabel }} data-testid="telemetry-recovery-eligible-value">
+            {formatarNumero(elegiveisRecuperacao)}
           </Typography>
-          <Typography variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>elegível(is) p/ recuperação</Typography>
+          <Typography component="span" variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>{pluralizarPtBr(elegiveisRecuperacao, "elegível p/ recuperação", "elegíveis p/ recuperação")}</Typography>
         </Box>
       </Tooltip>
 
-      {separador()}
+      {separador(narrow)}
 
       {/* Bloqueios + subtarefas — contagens derivadas da mesma coleção carregada. */}
       <Stack direction="row" spacing={1} alignItems="baseline" flexWrap="wrap" useFlexGap>
         <Tooltip title="Tarefas com status blocked no mapa atual">
-          <span style={{ display: "inline-flex", alignItems: "baseline", gap: .375 }}>
-            <Typography variant="caption" fontFamily="'JetBrains Mono', ui-monospace, monospace" fontSize={12} sx={{ color: bloqueadas > 0 ? "#FDA4AF" : COCKPIT_TELEMETRY.countersText }} data-testid="telemetry-counters-bloqueadas">{bloqueadas}</Typography>
-            <Typography variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>bloqueio(s)</Typography>
+          <span style={{ display: "inline-flex", alignItems: "baseline", gap: METRIC_GAP }}>
+            <Typography variant="caption" fontFamily={COCKPIT_SURFACE.fontMono} fontSize={12} sx={{ color: bloqueadas > 0 ? COCKPIT_TELEMETRY.counters.bloqueadas : COCKPIT_TELEMETRY.countersText }} data-testid="telemetry-counters-bloqueadas">{formatarNumero(bloqueadas)}</Typography>
+            <Typography variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>{pluralizarPtBr(bloqueadas, "bloqueio", "bloqueios")}</Typography>
           </span>
         </Tooltip>
         <Divider orientation="vertical" flexItem sx={{ my: 0.25, borderColor: COCKPIT_TELEMETRY.barDivider }} />
         <Tooltip title="Soma de subtaskCount das tarefas carregadas (contadores do payload/map_snapshot)">
-          <span style={{ display: "inline-flex", alignItems: "baseline", gap: .375 }}>
-            <Typography variant="caption" fontFamily="'JetBrains Mono', ui-monospace, monospace" fontSize={12} sx={{ color: COCKPIT_TELEMETRY.countersText }} data-testid="telemetry-counters-subtarefas">{totalSubtarefas}</Typography>
-            <Typography variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>subtarefa(s)</Typography>
+          <span style={{ display: "inline-flex", alignItems: "baseline", gap: METRIC_GAP }}>
+            <Typography variant="caption" fontFamily={COCKPIT_SURFACE.fontMono} fontSize={12} sx={{ color: COCKPIT_TELEMETRY.countersText }} data-testid="telemetry-counters-subtarefas">{formatarNumero(totalSubtarefas)}</Typography>
+            <Typography variant="caption" sx={{ color: COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }}>{pluralizarPtBr(totalSubtarefas, "subtarefa", "subtarefas")}</Typography>
           </span>
         </Tooltip>
       </Stack>
 
-      {/* Conexão realtime — estado já mantido pelo cliente WebSocket da tela. */}
-      <Box sx={{ ml: "auto", display: "flex", alignItems: "center", gap: .625 }} aria-label={`Tempo real ${connection === "open" ? "conectado" : connection === "connecting" ? "conectando" : "desconectado"}`}>
-        <Box component="span" className={connection === "open" ? "dot-live" : undefined} data-testid="telemetry-realtime-dot" data-state={connection} sx={{ width: COCKPIT_LAYOUT.dot.sm, height: COCKPIT_LAYOUT.dot.sm, borderRadius: "9999px", bgcolor: connection === "open" ? "#34D399" : connection === "connecting" ? COCKPIT_TELEMETRY.motorPaused.dot : "#F87171", flexShrink: 0 }} />
-        <Typography variant="caption" noWrap sx={{ color: connection === "open" ? "#6EE7B7" : COCKPIT_TELEMETRY.workersLabel, fontSize: 11 }} data-testid="telemetry-realtime-label">
-          {connection === "open" ? "Tempo real conectado" : connection === "connecting" ? "Conectando…" : "Reconectando…"}
-        </Typography>
+      {separador(narrow)}
+
+      {/* Controles do operador — UM botão por serviço, com ação contextual
+          (⏸ pausar quando ativo / ▶ ativar quando pausado). Mesmos handlers,
+          rotas e tooltips de antes; apenas agrupados na barra de métricas. */}
+      <Box
+        data-testid="telemetry-controls-group"
+        sx={{ ml: narrow ? 0 : "auto", width: narrow ? "100%" : undefined, display: "inline-flex", alignItems: "center", gap: 1, flexWrap: "wrap" }}
+      >
+        <Tooltip title={motorActive ? "Impede novas atividades sem interromper o que já está em execução" : "Reativa o despacho de novas atividades"}>
+          <span>
+            <Button
+              size="small"
+              variant="outlined"
+              data-testid={motorActive ? "btn-motor-pause" : "btn-motor-resume"}
+              data-state={motorActive ? "active" : "paused"}
+              aria-label={motorActive ? "Pausar motor" : "Ativar motor"}
+              disabled={bulkAction != null || (motorActive ? !onPauseMotor : !onResumeMotor)}
+              onClick={() => void (motorActive ? onPauseMotor?.() : onResumeMotor?.())}
+              sx={CONTROL_BUTTON_SX}
+            >
+              {`${motorActive ? "⏸" : "▶"} ${motorActive ? "Pausar motor" : "Ativar motor"}`}
+            </Button>
+          </span>
+        </Tooltip>
+        <Tooltip title={monitorActive ? "Impede novas missões do monitor-resolvedor de bloqueios sem interromper as em andamento" : "Reativa o despacho de missões do monitor-resolvedor"}>
+          <span>
+            <Button
+              size="small"
+              variant="outlined"
+              data-testid={monitorActive ? "btn-monitor-pause" : "btn-monitor-resume"}
+              data-state={monitorActive ? "active" : "paused"}
+              aria-label={monitorActive ? "Pausar monitor" : "Ativar monitor"}
+              disabled={bulkAction != null || (monitorActive ? !onPauseMonitor : !onResumeMonitor)}
+              onClick={() => void (monitorActive ? onPauseMonitor?.() : onResumeMonitor?.())}
+              sx={CONTROL_BUTTON_SX}
+            >
+              {`${monitorActive ? "⏸" : "▶"} ${monitorActive ? "Pausar monitor" : "Ativar monitor"}`}
+            </Button>
+          </span>
+        </Tooltip>
+
+        {/* Conexão realtime — tag no canto direito; estado já mantido pelo cliente WebSocket da tela. */}
+        <Box
+          sx={{
+            display: "inline-flex",
+          alignItems: "center",
+          gap: 0.625,
+          px: 1,
+          py: 0.25,
+          borderRadius: `${COCKPIT_SURFACE.radius.pill}px`,
+          ...(connection === "open"
+            ? { background: COCKPIT_TELEMETRY.realtime.connectedBackground, border: COCKPIT_TELEMETRY.realtime.connectedBorder, color: COCKPIT_TELEMETRY.motorOnline.text }
+            : { background: COCKPIT_TELEMETRY.realtime.waitingBackground, border: COCKPIT_TELEMETRY.realtime.waitingBorder, color: COCKPIT_TELEMETRY.motorPaused.text }),
+        }}
+          data-testid="telemetry-realtime-tag"
+          aria-label={`Tempo real ${connection === "open" ? "conectado" : connection === "connecting" ? "conectando" : "desconectado"}`}
+        >
+          <Box component="span" className={connection === "open" ? "dot-live" : undefined} data-testid="telemetry-realtime-dot" data-state={connection} sx={{ width: COCKPIT_LAYOUT.dot.sm, height: COCKPIT_LAYOUT.dot.sm, borderRadius: `${COCKPIT_SURFACE.radius.pill}px`, bgcolor: connection === "open" ? COCKPIT_TELEMETRY.realtime.connectedDot : connection === "connecting" ? COCKPIT_TELEMETRY.motorPaused.dot : COCKPIT_TELEMETRY.realtime.downDot, flexShrink: 0 }} />
+          <Typography variant="caption" fontWeight={600} noWrap sx={{ color: "inherit", fontSize: 11 }} data-testid="telemetry-realtime-label">
+            {connection === "open" ? "Conectado" : connection === "connecting" ? "Conectando…" : "Reconectando…"}
+          </Typography>
+        </Box>
       </Box>
     </Stack>
   )
