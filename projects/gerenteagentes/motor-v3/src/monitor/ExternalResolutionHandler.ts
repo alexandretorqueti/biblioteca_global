@@ -368,6 +368,12 @@ export class ExternalResolutionHandler {
         await insertOutboxMessage(connection, ready)
         messageIds.push(ready.messageId)
         requeued = true
+        // task-p2-1359/2395 (f): sem conclusão terminal nesta transação, a
+        // resolução dos bloqueios pode reabrir o derivado (blocked →
+        // analyzing/ready). Diff realtime no MESMO commit; sem mudança de
+        // status derivado, nenhum evento é emitido. O ramo concluído já é
+        // coberto pelo append da adjudicação (subtarefa 2).
+        await this.realtime.append(connection, databaseTaskId, statusAntes)
       }
 
       // 4) TASK_UNBLOCKED para o fluxo de auditoria/retomada do monitor.

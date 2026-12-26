@@ -59,7 +59,15 @@ describe('coordinator adapters', () => {
         .mockResolvedValueOnce([[], []])
         .mockResolvedValueOnce([[{ total: 0 }], []])
         .mockResolvedValueOnce([[], []])
-        .mockResolvedValueOnce([{ affectedRows: 1 }, []]),
+        .mockResolvedValueOnce([{ affectedRows: 1 }, []])
+        // task-p2-1359/2395 (c): release transacional na MESMA conexão —
+        // lock da tarefa, resolver (pré-escrita), UPDATE do claim e a
+        // identidade consultada pelo append da fronteira realtime.
+        .mockResolvedValueOnce([[{ id: 42 }], []])
+        .mockResolvedValueOnce([[], []])
+        .mockResolvedValueOnce([{ affectedRows: 1 }, []])
+        .mockResolvedValueOnce([[], []])
+        .mockResolvedValue([[], []]),
     }
     const pool = {
       getConnection: vi.fn(async () => connection),
@@ -70,9 +78,15 @@ describe('coordinator adapters', () => {
     await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
     await repository.releaseAnalysisClaim('task-1', 'exec-1')
 
-    expect(connection.commit).toHaveBeenCalledOnce()
-    expect(connection.release).toHaveBeenCalledOnce()
-    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('f.analysis_execution_id = ?'), ['task-1', 'task-1', 'exec-1'])
+    expect(connection.commit).toHaveBeenCalledTimes(2)
+    expect(connection.release).toHaveBeenCalledTimes(2)
+    // O UPDATE do release saiu do pool.query cru para a transação (fato + diff
+    // no mesmo commit); clausula WHERE e params permanecem os mesmos.
+    const release = connection.query.mock.calls.find(
+      ([sql]: [string]) => sql.includes('UPDATE task_runtime_facts') && sql.includes('f.analysis_execution_id = ?'),
+    )
+    expect(release).toBeDefined()
+    expect(release![1]).toEqual(['task-1', 'task-1', 'exec-1'])
   })
 
   it('não faz claim quando a tarefa já tem análise', async () => {

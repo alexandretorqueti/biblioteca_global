@@ -470,17 +470,48 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   }
 
   async releaseAnalysisClaim(taskId: string, executionId: string): Promise<void> {
-    await this.pool.query(
-      `UPDATE task_runtime_facts f
-       INNER JOIN tarefas t ON t.id = f.tarefa_id
-       SET f.analysis_started_at = NULL,
-           f.analysis_execution_id = NULL,
-           f.reserved_model = NULL,
-           f.updated_at = NOW()
-       WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
-         AND f.analysis_execution_id = ?`,
-      [taskId, taskId, executionId],
-    )
+    // task-p2-1359/2395 (c): a virada para `awaiting_clarification` de tarefa
+    // nova se completa AQUI — `persistAnalysis` mantém o claim ativo (derivado
+    // ainda 'analyzing' porque analysis_started_at está setado com zero
+    // subtarefas) e é a limpa do claim que projeta a clarificação no resolver.
+    // Fato e diff na MESMA transação; sem claim casado (affectedRows=0) nada
+    // é emitido.
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [taskRows] = await connection.query<TaskRow[]>(
+        `SELECT t.id FROM tarefas t
+         INNER JOIN task_runtime_facts f ON f.tarefa_id = t.id
+         WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+           AND f.analysis_execution_id = ?
+         LIMIT 1 FOR UPDATE`,
+        [taskId, taskId, executionId],
+      )
+      const databaseTaskId = Number(taskRows[0]?.id ?? 0) || null
+      const before = databaseTaskId != null
+        ? await new DerivedTaskStatusResolver(connection).resolve(taskId)
+        : null
+      const [result] = await connection.query<ResultSetHeader>(
+        `UPDATE task_runtime_facts f
+         INNER JOIN tarefas t ON t.id = f.tarefa_id
+         SET f.analysis_started_at = NULL,
+             f.analysis_execution_id = NULL,
+             f.reserved_model = NULL,
+             f.updated_at = NOW()
+         WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+           AND f.analysis_execution_id = ?`,
+        [taskId, taskId, executionId],
+      )
+      if (databaseTaskId != null && Number(result?.affectedRows ?? 0) > 0) {
+        await this.realtime.append(connection, databaseTaskId, before!)
+      }
+      await connection.commit()
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
   }
 
   async acquireAnalysisLease(taskId: string, executionId: string, ttlMs: number): Promise<void> {
@@ -562,6 +593,10 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       const before = 'analyzing' as const
 
       if (outcome.kind === 'questions') {
+        // task-p2-1359/2395 (c): previousStatus vem do resolver no início da
+        // transação (nunca do literal) — em retomada com subtarefas o derivado
+        // antes das escritas pode ser 'ready'/'deployed', não 'analyzing'.
+        const beforeQuestions = await new DerivedTaskStatusResolver(connection).resolve(taskId)
         const chatText = JSON.stringify({ summary: outcome.summary, questions: outcome.questions })
         const createdAt = new Date().toISOString()
         const [chatInsert] = await connection.query<ResultSetHeader>(
@@ -578,6 +613,12 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
            WHERE tarefa_id = ?`,
           [databaseTaskId],
         )
+        // task-p2-1359/2395 (c): pergunta do analista é fato de status
+        // (→ awaiting_clarification quando o resolver já projeta a virada —
+        // ex.: tarefa com subtarefas de uma retomada). Append no MESMO commit;
+        // tarefa nova em `analyzing` não muda o derivado e nenhum evento é
+        // emitido (diff puro, sem evento espúrio).
+        await this.realtime.append(connection, databaseTaskId, beforeQuestions)
         // Checkpoint de clarificação (task-p2-1040): rodadas anteriores são
         // superadas e a rodada atual fica vinculada à sessão/executionId para
         // retomada incremental. Append-only: nada é apagado.

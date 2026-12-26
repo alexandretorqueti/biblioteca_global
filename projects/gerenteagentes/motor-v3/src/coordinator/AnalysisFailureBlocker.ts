@@ -1,6 +1,8 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import { insertOutboxMessage } from '../queue/index.js'
 import { createTaskBlockedMessage } from '../monitor/index.js'
+import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
+import { DerivedTaskStatusResolver } from '../status/DerivedTaskStatus.js'
 
 export interface AnalysisFailureInfo {
   executionId: string
@@ -54,7 +56,14 @@ export interface AnalysisRecoveryFailureSink {
  * Especificação: gerenteagentes/docs/MONITOR-RESOLVEDOR-DE-BLOQUEIOS.md
  */
 export class MySqlAnalysisFailureBlocker implements AnalysisFailureSink {
-  constructor(private readonly pool: Pool) {}
+  // task-p2-1359/2395 (b): o bloqueio de análise é fato de status
+  // (→ blocked no resolver); a projeção realtime sai no MESMO commit do
+  // INSERT, sempre via fronteira durável (nunca publicação pré-commit).
+  private readonly realtime: RealtimeMutationBoundary
+
+  constructor(private readonly pool: Pool, realtime?: RealtimeMutationBoundary) {
+    this.realtime = realtime ?? new RealtimeMutationBoundary(pool)
+  }
 
   async recordProjectSetupFailure(taskId: string, info: AnalysisFailureInfo): Promise<void> {
     await this.pool.query(
@@ -88,6 +97,7 @@ export class MySqlAnalysisFailureBlocker implements AnalysisFailureSink {
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
+      const before = await new DerivedTaskStatusResolver(connection).resolve(taskId)
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO bloqueios (tarefa_id, subtarefa_id, block_reason, block_command, block_excerpt, blocked_at)
          SELECT t.id, NULL, ?, ?, ?, NOW() FROM tarefas t
@@ -124,6 +134,9 @@ export class MySqlAnalysisFailureBlocker implements AnalysisFailureSink {
         },
       })
       await insertOutboxMessage(connection, blocked, 'motor.monitor')
+      if (rows[0]?.tarefa_id != null) {
+        await this.realtime.append(connection, Number(rows[0].tarefa_id), before)
+      }
       await connection.commit()
     } catch (error) {
       await connection.rollback()
@@ -160,6 +173,7 @@ export class MySqlAnalysisFailureBlocker implements AnalysisFailureSink {
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
+      const before = await new DerivedTaskStatusResolver(connection).resolve(taskId)
       const [countRows] = await connection.query<Array<RowDataPacket & { tarefa_id: number; event_count: number | string; failure_rows: number | string }>>(
         `SELECT t.id AS tarefa_id,
                 (SELECT COUNT(*) FROM tarefa_eventos te
@@ -226,6 +240,7 @@ export class MySqlAnalysisFailureBlocker implements AnalysisFailureSink {
         },
       })
       await insertOutboxMessage(connection, blocked, 'motor.monitor')
+      await this.realtime.append(connection, Number(target.tarefa_id), before)
       await connection.commit()
     } catch (error) {
       await connection.rollback()
