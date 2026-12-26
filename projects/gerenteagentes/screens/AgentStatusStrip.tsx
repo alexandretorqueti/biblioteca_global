@@ -28,6 +28,9 @@ import {
   descreverAssinaturaFalha,
   montarTextoCompleto,
 } from "./sem-atividade-badge"
+// Raio e sombra do painel/cards vêm dos tokens do cockpit (subtarefa 2391) —
+// nada de borderRadius/boxShadow soltos aqui.
+import { COCKPIT_AGENT_PANEL } from "./operation-map-tokens"
 
 /** Descrição de atividade do motor (kind + taskIds da leva). */
 export interface MotorActivityInfo {
@@ -183,23 +186,28 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
         // do painel e nunca vaza para fora.
         p: 2.5,
         overflow: "hidden",
-        borderRadius: 2,
+        borderRadius: `${COCKPIT_AGENT_PANEL.panelRadius}px`,
         border: "1px solid",
         borderColor: "divider",
         bgcolor: "background.paper",
-        boxShadow: "0 2px 4px rgba(0,0,0,0.04)"
+        boxShadow: COCKPIT_AGENT_PANEL.panelShadow
       }}
     >
       <Stack
-        direction="row"
+        // ≤900px (down("md")): os cards de agente viram COLUNA ÚNICA e o
+        // estado do motor vai para a linha de baixo — antes o painel tentava
+        // manter 3 cards + motor na mesma linha e estourava a largura.
+        direction={isSm ? "column" : "row"}
         justifyContent="space-between"
-        alignItems="center"
-        spacing={isXs ? 1 : 2}
+        alignItems={isSm ? "stretch" : "center"}
+        spacing={isSm ? 1 : 2}
+        data-testid="agent-status-row"
+        data-layout={isSm ? "column" : "row"}
         sx={{ flexWrap: "wrap", useFlexGap: true }}
       >
         {/* Agentes */}
         {agents.map((agent) => (
-          <AgentStatusItem key={agent.id} agent={agent} compact={isXs || isSm} />
+          <AgentStatusItem key={agent.id} agent={agent} compact={isXs || isSm} stacked={isSm} />
         ))}
 
         {/* Badge informativo "Sem atividade há Xmin (retomada n/2)" — tarefa
@@ -230,9 +238,11 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
           sx={{
             display: "flex",
             alignItems: "center",
+            flexWrap: "wrap",
             gap: 0.75,
             px: 1.5,
             py: 0.5,
+            width: isSm ? "100%" : undefined,
             borderRadius: 1,
             bgcolor: motorActive ? "action.hover" : "action.disabledBackground",
             border: "1px solid",
@@ -333,9 +343,11 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
 interface AgentStatusItemProps {
   agent: AgentStatus
   compact: boolean
+  /** ≤900px: card em coluna única (largura total do painel). */
+  stacked?: boolean
 }
 
-function AgentStatusItem({ agent, compact }: AgentStatusItemProps) {
+function AgentStatusItem({ agent, compact, stacked = false }: AgentStatusItemProps) {
   const theme = useTheme()
   const isXs = useMediaQuery(theme.breakpoints.down("sm"))
 
@@ -352,7 +364,9 @@ function AgentStatusItem({ agent, compact }: AgentStatusItemProps) {
         gap: compact ? 0.75 : 1,
         px: compact ? 1 : 1.25,
         py: 0.5,
-        borderRadius: 1.5,
+        // Coluna única em ≤900px: o card ocupa a linha inteira do painel.
+        width: stacked ? "100%" : undefined,
+        borderRadius: `${COCKPIT_AGENT_PANEL.cardRadius}px`,
         // minWidth: 0 no flex permite o truncamento por ellipsis do nome da
         // tarefa (slug longo) sem estourar o alinhamento horizontal do painel.
         minWidth: 0,

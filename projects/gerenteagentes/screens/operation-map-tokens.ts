@@ -187,6 +187,25 @@ export const COCKPIT_TELEMETRY = {
   motorOnline: { dot: "#34D399", text: "#6EE7B7", dotGlow: "0 0 8px #34D399" },
   motorPaused: { dot: "#FBBF24", text: "#FDE68A" },
   dotLiveAnimation: "dot-soft 1.6s ease-in-out infinite",
+  /**
+   * Contadores semânticos da barra (proposta do "Mapa de agentes"):
+   * ativas em paralelo, elegíveis p/ recuperação e bloqueios. Antes eram hex
+   * soltos dentro de CockpitTelemetryBar; agora vêm daqui (paleta única).
+   */
+  counters: {
+    ativas: "#7DD3FC",
+    recovery: "#A78BFA",
+    bloqueadas: "#FDA4AF",
+  },
+  /** Tag de conexão realtime no canto direito da barra (open/connecting/closed). */
+  realtime: {
+    connectedDot: "#34D399",
+    downDot: "#F87171",
+    connectedBackground: "rgba(52, 211, 153, 0.12)",
+    connectedBorder: "1px solid rgba(52, 211, 153, 0.35)",
+    waitingBackground: "rgba(251, 191, 36, 0.12)",
+    waitingBorder: "1px solid rgba(251, 191, 36, 0.35)",
+  },
   motorToggle: {
     background: "#151E32",
     hoverBackground: "#1C2742",
@@ -221,6 +240,100 @@ export const COCKPIT_TELEMETRY = {
     background: "#151E32",
     border: "1px solid rgba(56, 189, 248, 0.40)",
     text: "#FFFFFF",
+  },
+} as const
+
+/* ==========================================================================
+   Painel de agentes (AgentStatusStrip) — proposta do "Mapa de agentes"
+   ==========================================================================
+   A proposta em HTML/CSS puro traz uma paleta própria (--bg-page #0b1120,
+   --bg-surface #111827, --bg-card #161f33, --bg-pill #1e293b, --border-subtle
+   #27344d, --radius-lg 14, --radius-md 10, --radius-full 9999). ELES NÃO SÃO
+   DUPLICADOS AQUI: os valores foram mapeados para os tokens existentes do
+   cockpit/tema, que já cobrem a mesma função visual:
+     --bg-page        → COCKPIT_SURFACE.background         (#070A12)
+     --bg-surface     → COCKPIT_SURFACE.panel / theme background.paper
+     --bg-card        → COCKPIT_SURFACE.card               (#0F1524)
+     --bg-pill        → COCKPIT_SURFACE.cardElevated       (#151E32)
+     --border-subtle  → COCKPIT_SURFACE.divider (rgba(148, 163, 184, 0.15))
+     --text-primary   → COCKPIT_SURFACE.text               (#F1F5F9)
+     --text-secondary → COCKPIT_SURFACE.textMuted          (#94A3B8)
+     --accent-blue    → theme.palette.primary.main (claro #6366f1 / escuro #818cf8)
+     --accent-green   → theme.palette.success.main
+     --radius-md 10   → COCKPIT_SURFACE.radius.md          (12)
+     --radius-lg 14   → COCKPIT_SURFACE.radius.lg          (16)
+     --radius-full    → COCKPIT_SURFACE.radius.pill        (9999)
+   ========================================================================== */
+
+export const COCKPIT_AGENT_PANEL = {
+  /** Sombra discreta do Paper do painel de agentes. */
+  panelShadow: "0 2px 4px rgba(0, 0, 0, 0.04)",
+  /** Raio do painel (`--radius-lg` da proposta → token lg). */
+  panelRadius: COCKPIT_SURFACE.radius.lg,
+  /** Raio dos cards de agente (`--radius-md` da proposta → token md). */
+  cardRadius: COCKPIT_SURFACE.radius.md,
+  /** Raio dos chips/pílulas (slug de deploy, `--radius-full`). */
+  pillRadius: COCKPIT_SURFACE.radius.pill,
+  /** Largura de quebra da proposta: em ≤900px os cards viram coluna única. */
+  narrowBreakpointPx: 900,
+} as const
+
+/* ==========================================================================
+   Detalhe da tarefa (detalhe largo): abas, chat, log, resultado de subtarefa
+   ==========================================================================
+   Cores que estavam soltas em OperationMapScreen.tsx (hex inline em sx). Todas
+   mapeiam a paleta Tailwind já usada no cockpit; nada de hex solto na tela.
+   ========================================================================== */
+
+export const COCKPIT_TASK_DETAIL = {
+  /** Gradiente das mensagens do operador no chat da tarefa. */
+  chatGradientUser: "linear-gradient(90deg, rgba(14,165,233,0.25), rgba(37,99,235,0.25))",
+  /** Estados de entrega (tarefa_chat_entregas). */
+  delivery: {
+    delivered: "#6EE7B7",
+    pending: "#7DD3FC",
+    failed: "#FCA5A5",
+    cancelled: "#FCD34D",
+    neutral: "#94A3B8",
+  },
+  /** Sub-abas do painel secundário. */
+  subtabs: {
+    indicator: "#38BDF8",
+    selected: "#FFFFFF",
+  },
+  /** Caixa de resultado da subtarefa (texto longo do agente). */
+  subtaskResult: {
+    color: "#FFFFFF",
+    background: "rgba(255, 255, 255, 0.08)",
+    border: "1px solid rgba(255, 255, 255, 0.24)",
+    fontFamily: '"Inter", "Roboto", "Helvetica Neue", Arial, sans-serif',
+  },
+  /** Histórico do chat da tarefa. */
+  chatHistory: {
+    background: "rgba(7, 10, 18, 0.60)",
+    border: "1px solid rgba(148, 163, 184, 0.15)",
+  },
+  /** Bolhas de mensagem: agente (esq.) x operador (dir.). */
+  chatBubbleAgent: {
+    background: "#151E32",
+    border: "1px solid rgba(148, 163, 184, 0.20)",
+    color: "#E2E8F0",
+    meta: "#94A3B8",
+  },
+  chatBubbleUser: {
+    border: "1px solid rgba(56, 189, 248, 0.40)",
+    color: "#FFFFFF",
+    meta: "rgba(186, 230, 253, 0.85)",
+  },
+  /** Linhas do log de execução. */
+  log: {
+    rowBorder: "1px solid rgba(148, 163, 184, 0.10)",
+    eventBorder: "1px solid rgba(148, 163, 184, 0.08)",
+    timestamp: "#94A3B8",
+  },
+  logChip: {
+    background: "#151E32",
+    color: "#7DD3FC",
   },
 } as const
 
