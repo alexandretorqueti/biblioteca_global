@@ -273,7 +273,7 @@ describe("OperationMapScreen — integração do painel de funcionalidades (GF3)
     // Filtrar por projeto exige abrir a barra de filtros do canvas (Collapse).
     // O feed operacional também renderiza selects (aria-labelledby próprio); o
     // combobox do filtro 'Projeto' é o único sem associação de label no MUI 7.
-    fireEvent.click(await screen.findByRole("button", { name: "Filtros" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Ocultar filtros" }));
     const seletorProjeto = screen.getAllByRole("combobox").find(el => !el.hasAttribute("aria-labelledby"));
     if (!seletorProjeto) throw new Error("seletor de projeto do filtro não encontrado");
     fireEvent.mouseDown(seletorProjeto);
