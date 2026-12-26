@@ -6,6 +6,7 @@ import type { AnalysisRunner, TaskSnapshot } from '../coordinator/TaskCoordinato
 import type { OperationLogger } from '../commands/OperationLogger.js'
 import type { AnalysisOutcome } from '../analysis/AnalystReply.js'
 import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.js'
+import { DerivedTaskStatusResolver } from '../status/DerivedTaskStatus.js'
 
 export const TASK_ADJUSTMENT_REQUESTED = 'TASK_ADJUSTMENT_REQUESTED'
 
@@ -146,12 +147,27 @@ export class TaskAdjustmentConsumer {
       await this.realtime.enqueueChatMessage(context.databaseTaskId, {
         id: Number(analystChatInsert.insertId), role: 'analyst', texto: analystChatText,
       })
-      await this.pool.query(
-        `UPDATE task_runtime_facts
-            SET clarification_pending_at = NOW(), updated_at = NOW()
-          WHERE tarefa_id = ?`,
-        [context.databaseTaskId],
-      )
+      // task-p2-1359/2395 (c): a reabertura de clarificação é fato de status
+      // (→ awaiting_clarification no resolver). Transação própria com append
+      // na mesma transação do UPDATE; sem mudança no derivado, nada é emitido.
+      const clarificationConnection = await this.pool.getConnection()
+      try {
+        await clarificationConnection.beginTransaction()
+        const beforeClarification = await new DerivedTaskStatusResolver(clarificationConnection).resolve(taskId)
+        await clarificationConnection.query(
+          `UPDATE task_runtime_facts
+              SET clarification_pending_at = NOW(), updated_at = NOW()
+            WHERE tarefa_id = ?`,
+          [context.databaseTaskId],
+        )
+        await this.realtime.append(clarificationConnection, context.databaseTaskId, beforeClarification)
+        await clarificationConnection.commit()
+      } catch (error) {
+        await clarificationConnection.rollback()
+        throw error
+      } finally {
+        clarificationConnection.release()
+      }
     } else {
       throw new Error('Verificação direta não é suportada para ajustes incrementais')
     }

@@ -50,7 +50,17 @@ function fakeTxPool(responses: Array<[unknown, unknown]> = []) {
     rollback: vi.fn(async () => {}),
     release: vi.fn(),
     query: vi.fn(async (sql: string, params?: unknown[]) => {
-      queries.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params: params ?? [] })
+      const normalized = String(sql).replace(/\s+/g, ' ').trim()
+      // task-p2-1359/2395: SELECTs da projeção realtime (captura do resolver
+      // antes das escritas + identidade do append) são roteados por CONTEÚDO
+      // com resposta vazia SEM entrar na lista posicional — não consomem as
+      // respostas do lote. Identidade vazia ⇒ o append não grava evento (o
+      // diff real é provado em *_mysql).
+      if (
+        normalized.includes('LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id')
+        || normalized.includes('SELECT id, external_id, projeto_id FROM tarefas')
+      ) return [[], []]
+      queries.push({ sql: normalized, params: params ?? [] })
       return responses.shift() ?? [{ affectedRows: 1 }, []]
     }),
   }

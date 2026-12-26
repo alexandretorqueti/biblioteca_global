@@ -1595,6 +1595,10 @@ export class MySqlDevelopmentExecutionRepository {
       )
       if (!rows[0]) { await connection.rollback(); return }
       const databaseTaskId = Number(rows[0].tarefa_id)
+      // task-p2-1359/2395 (a): o diff realtime é medido do estado derivado
+      // ANTES das escritas — append na mesma transação do bloqueio, sem
+      // depender de nenhum append irmão.
+      const beforeStatus = await this.taskStatus(connection, databaseTaskId)
       const message = createQueueMessage({
         type: 'SUBTASK_EXECUTION_BLOCKED', taskId, executionId,
         payload: { subtaskId, seq: Number(rows[0].seq), reason, phase: 'development_completion_protocol' },
@@ -1620,6 +1624,7 @@ export class MySqlDevelopmentExecutionRepository {
           alertCause: reason,
         })
         await this.insertOutbox(connection, message)
+        await this.realtime.append(connection, databaseTaskId, beforeStatus)
       }
       await connection.commit()
     } catch (error) {
@@ -1832,6 +1837,9 @@ export class MySqlDevelopmentExecutionRepository {
         return { action: 'requeued', nextMessage: message, requeueCount }
       }
       const blockReason = abort.reason === 'tool_loop' ? 'tool_loop_exhausted' : 'read_loop_exhausted'
+      // task-p2-1359/2395 (a): mesmo padrão de `blockExecution` — antes
+      // capturado antes das escritas do bloqueio, append antes do commit.
+      const beforeStatus = await this.taskStatus(connection, execution.databaseTaskId)
       await connection.query(
         `UPDATE subtarefas SET status='blocked', resultado=?, updated_at=NOW() WHERE id=? AND status='running'`,
         [truncateResultadoUtf8(`[read-loop-guard] ${diagnostico} Teto de ${maxRequeues} requeues consecutivos atingido — intervenção humana necessária.`), subtaskId],
@@ -1868,6 +1876,7 @@ export class MySqlDevelopmentExecutionRepository {
         causationId: source.messageId,
         alertCause: diagnostico,
       })
+      await this.realtime.append(connection, execution.databaseTaskId, beforeStatus)
       await connection.commit()
       return { action: 'blocked', nextMessage: message, requeueCount }
     } catch (error) {
