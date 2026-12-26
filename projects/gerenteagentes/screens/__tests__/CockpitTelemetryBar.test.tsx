@@ -9,9 +9,9 @@
  */
 import React from "react"
 import { describe, expect, it } from "vitest"
-import { render, screen } from "@testing-library/react"
+import { cleanup, render, screen } from "@testing-library/react"
 
-import CockpitTelemetryBar, { type CockpitTelemetryBarProps } from "../CockpitTelemetryBar"
+import CockpitTelemetryBar, { formatarNumero, pluralizarPtBr, type CockpitTelemetryBarProps } from "../CockpitTelemetryBar"
 import "@testing-library/jest-dom/vitest"
 
 const BASE_PROPS: CockpitTelemetryBarProps = {
@@ -44,8 +44,41 @@ describe("CockpitTelemetryBar — barra de telemetria superior do cockpit", () =
     expect(screen.getByTestId("telemetry-counters-bloqueadas").textContent).toBe("1")
     expect(screen.getByTestId("telemetry-counters-subtarefas").textContent).toBe("42")
 
-    // Estado de conexão RealtimeClient da tela (sem endpoint novo).
+    // Estado de conexão RealtimeClient da tela (sem endpoint novo): tag à direita.
     expect(screen.getByTestId("telemetry-realtime-dot")).toHaveAttribute("data-state", "open")
+    expect(screen.getByTestId("telemetry-realtime-label").textContent).toBe("Conectado")
+    expect(screen.getByTestId("telemetry-realtime-tag")).toBeInTheDocument()
+  })
+
+  it("pluraliza em pt-BR natural e formata milhar com ponto (0 bloqueios / 1 bloqueio / 1.484 subtarefas)", () => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} bloqueadas={0} totalSubtarefas={1484} />)
+
+    expect(screen.getByTestId("telemetry-counters-bloqueadas").textContent).toBe("0")
+    expect(screen.getByText("bloqueios")).toBeInTheDocument()
+    expect(screen.getByTestId("telemetry-counters-subtarefas").textContent).toBe("1.484")
+    expect(screen.getByText("subtarefas")).toBeInTheDocument()
+
+    cleanup()
+    render(<CockpitTelemetryBar {...BASE_PROPS} bloqueadas={1} totalSubtarefas={1} />)
+
+    expect(screen.getByText("bloqueio")).toBeInTheDocument()
+    expect(screen.getByText("subtarefa")).toBeInTheDocument()
+  })
+
+  it("singulariza corretamente os rótulos que dependem da contagem", () => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} ativasParalelo={1} elegiveisRecuperacao={1} aguardandoCapacidade={1} />)
+
+    expect(screen.getByTestId("telemetry-counters-ativas").textContent).toBe("1 ativa em paralelo")
+    expect(screen.getByText("elegível p/ recuperação")).toBeInTheDocument()
+    expect(screen.getByText("aguardando capacidade")).toBeInTheDocument()
+  })
+
+  it("formata e pluraliza pelos helpers exportados", () => {
+    expect(formatarNumero(1484)).toBe("1.484")
+    expect(formatarNumero(0)).toBe("0")
+    expect(pluralizarPtBr(0, "bloqueio", "bloqueios")).toBe("bloqueios")
+    expect(pluralizarPtBr(1, "bloqueio", "bloqueios")).toBe("bloqueio")
+    expect(pluralizarPtBr(2, "bloqueio", "bloqueios")).toBe("bloqueios")
   })
 
   it.each([["closed"], ["connecting"]] as const)("reflete o estado realtime %s no dot e no rótulo", connection => {
