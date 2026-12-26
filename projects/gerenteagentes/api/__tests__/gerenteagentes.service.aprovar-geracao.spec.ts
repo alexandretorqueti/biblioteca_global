@@ -33,6 +33,7 @@ import {
   motorOutbox,
   realtimeEventOutbox,
   projetoMotorConfig,
+  funcionalidades,
 } from '../../schema';
 
 const fsMocks = vi.hoisted(() => ({
@@ -129,6 +130,10 @@ interface CenarioOpts {
   tasks?: unknown;
   tarefasExistentes?: Array<Record<string, unknown>>;
   lacunasExistentes?: Array<Record<string, unknown>>;
+  /** Linhas pré-existentes da tabela funcionalidades (task-p2-1363/2401). */
+  funcionalidadesExistentes?: Array<Record<string, unknown>>;
+  /** Lança erro no N-ésimo insert de tarefa (simula falha no meio da transação). */
+  falharInsertTarefaNo?: number;
   biblioteca?: Record<string, unknown> | null;
   motorConfig?: Array<Record<string, unknown>>;
   geracaoExiste?: boolean;
@@ -153,10 +158,13 @@ function montarCenario(opts: CenarioOpts = {}) {
   filas.set(tarefas, [opts.tarefasExistentes ?? []]);
   filas.set(projetoMotorConfig, [motorConfig]);
   filas.set(lacunasBiblioteca, [opts.lacunasExistentes ?? []]);
+  filas.set(funcionalidades, [opts.funcionalidadesExistentes ?? []]);
 
   const inserts: Array<{ table: unknown; values: Record<string, unknown> }> = [];
   const updates: Array<{ table: unknown; set: Record<string, unknown> }> = [];
   let tarefaIdSeq = 101;
+  let funcionalidadeIdSeq = 1;
+  let insercoesTarefa = 0;
 
   const consumir = (table: unknown): Array<Record<string, unknown>> => {
     const fila = filas.get(table);
@@ -177,8 +185,16 @@ function montarCenario(opts: CenarioOpts = {}) {
     }),
     insert: (table: unknown) => ({
       values: async (values: Record<string, unknown>) => {
+        if (table === tarefas) {
+          insercoesTarefa += 1;
+          if (opts.falharInsertTarefaNo === insercoesTarefa) {
+            throw new Error('falha simulada no insert de tarefa');
+          }
+        }
         inserts.push({ table, values });
-        return [{ insertId: table === tarefas ? tarefaIdSeq++ : 1 }];
+        if (table === tarefas) return [{ insertId: tarefaIdSeq++ }];
+        if (table === funcionalidades) return [{ insertId: funcionalidadeIdSeq++ }];
+        return [{ insertId: 1 }];
       },
     }),
     update: (table: unknown) => ({
@@ -643,3 +659,188 @@ describe('GerenteAgentesService — missão de setup standalone', () => {
     expect(briefing).not.toContain('LOCKFILE DA RAIZ')
   })
 })
+
+// ---------------------------------------------------------------------------
+// task-p2-1363 (subtarefa 3/2401): materialização do agrupamento do plano em
+// funcionalidades + vínculo tarefas.funcionalidade_id na MESMA transação da
+// aprovação. Critérios: upsert idempotente (reuso sem alterar nome/descrição/
+// deployAutorizado/status), vínculo correto na criação, set-if-null na
+// reaprovação, plano legado intacto, atomicidade da transação.
+// ---------------------------------------------------------------------------
+function planoAgrupado(
+  funcs: Array<{ slug: string; nome: string; descricao?: string }>,
+  funcsPorTarefa: string[],
+) {
+  const base = planoFixture({ funcionalidades: funcs });
+  return {
+    ...base,
+    tarefas: (base.tarefas as Array<Record<string, unknown>>).map((tarefa, indice) => ({
+      ...tarefa,
+      funcionalidade: funcsPorTarefa[indice],
+    })),
+  };
+}
+
+describe('GerenteAgentesService.aprovarGeracaoProjeto — agrupamento por funcionalidades (task-p2-1363/2401)', () => {
+  it('1 funcionalidade: cria a entidade e vincula TODAS as tarefas na mesma transação', async () => {
+    const tasks = planoAgrupado(
+      [{ slug: 'nucleo-crud', nome: 'Núcleo CRUD', descricao: 'Cadastro e listagem' }],
+      ['nucleo-crud', 'nucleo-crud'],
+    );
+    const { service, insertsNaTabela, updatesNaTabela } = montarCenario({ tasks });
+    const resposta = (await chamarAprovacao(service)) as Record<string, unknown>;
+    expect(resposta.ok).toBe(true);
+
+    // Funcionalidade materializada com defaults exigidos (deploy segue humano).
+    const funcsInsert = insertsNaTabela(funcionalidades);
+    expect(funcsInsert).toHaveLength(1);
+    expect(funcsInsert[0]!.values).toMatchObject({
+      projectSlug: 'gestao-tarefas',
+      slug: 'nucleo-crud',
+      nome: 'Núcleo CRUD',
+      descricao: 'Cadastro e listagem',
+      baseBranch: 'base-desenvolvimento',
+      status: 'em_andamento',
+      deployAutorizado: false,
+    });
+    expect(updatesNaTabela(funcionalidades)).toHaveLength(0);
+
+    // Todas as tarefas nascem com funcionalidade_id + planCoverage auditável.
+    const tarefasInserts = insertsNaTabela(tarefas);
+    expect(tarefasInserts).toHaveLength(2);
+    for (const item of tarefasInserts) {
+      expect(item.values.funcionalidadeId).toBe(1);
+      expect((item.values.planCoverage as Record<string, unknown>).funcionalidade).toBe('nucleo-crud');
+    }
+
+    // Evento 'created' carrega o slug da funcionalidade no payload.
+    const eventos = insertsNaTabela(tarefaEventos)
+      .map((item) => item.values)
+      .filter((values) => values.evento === 'created');
+    expect(eventos.length).toBeGreaterThan(0);
+    for (const valores of eventos) {
+      expect((valores.payload as Record<string, unknown>).funcionalidade).toBe('nucleo-crud');
+    }
+
+    // Chat do projeto resume o agrupamento.
+    const chatTextos = insertsNaTabela(projetoChats)
+      .map((item) => String(item.values.texto))
+      .join('\n');
+    expect(chatTextos).toContain('2 tarefas em 1 funcionalidades');
+    expect(chatTextos).toContain('nucleo-crud (2 tarefa(s))');
+  });
+
+  it('N funcionalidades: cada tarefa vai para o grupo certo; existente é reutilizada sem alteração', async () => {
+    const tasks = planoAgrupado(
+      [
+        { slug: 'cadastro-clientes', nome: 'Cadastro de Clientes' },
+        { slug: 'painel-acompanhamento', nome: 'Painel de Acompanhamento', descricao: 'Tela custom' },
+      ],
+      ['cadastro-clientes', 'painel-acompanhamento'],
+    );
+    const { service, insertsNaTabela, updatesNaTabela } = montarCenario({
+      tasks,
+      funcionalidadesExistentes: [{ id: 55, slug: 'cadastro-clientes', nome: 'Nome antigo', deployAutorizado: true }],
+    });
+    await chamarAprovacao(service);
+
+    // Só a inexistente é inserida; a existente NUNCA é alterada (nome/descrição/
+    // deployAutorizado/status preservados — reuso puro por SELECT).
+    const funcsInsert = insertsNaTabela(funcionalidades);
+    expect(funcsInsert).toHaveLength(1);
+    expect(funcsInsert[0]!.values.slug).toBe('painel-acompanhamento');
+    expect(updatesNaTabela(funcionalidades)).toHaveLength(0);
+
+    const tarefasInserts = insertsNaTabela(tarefas);
+    expect(tarefasInserts).toHaveLength(2);
+    // Tarefa 1 → id reutilizado (55); tarefa 2 → id recém-criado (1 do fake).
+    expect(tarefasInserts[0]!.values.funcionalidadeId).toBe(55);
+    expect(tarefasInserts[1]!.values.funcionalidadeId).toBe(1);
+    expect((tarefasInserts[0]!.values.planCoverage as Record<string, unknown>).funcionalidade).toBe('cadastro-clientes');
+    expect((tarefasInserts[1]!.values.planCoverage as Record<string, unknown>).funcionalidade).toBe('painel-acompanhamento');
+
+    const chatTextos = insertsNaTabela(projetoChats)
+      .map((item) => String(item.values.texto))
+      .join('\n');
+    expect(chatTextos).toContain('2 tarefas em 2 funcionalidades');
+  });
+
+  it('reaprovação idempotente: não duplica funcionalidades/tarefas e completa vínculo NULL sem sobrescrever manual', async () => {
+    const tasks = planoAgrupado(
+      [
+        { slug: 'cadastro-clientes', nome: 'Cadastro de Clientes' },
+        { slug: 'painel-acompanhamento', nome: 'Painel de Acompanhamento' },
+      ],
+      ['cadastro-clientes', 'painel-acompanhamento'],
+    );
+    const { service, insertsNaTabela, updatesNaTabela } = montarCenario({
+      tasks,
+      funcionalidadesExistentes: [
+        { id: 55, slug: 'cadastro-clientes' },
+        { id: 56, slug: 'painel-acompanhamento' },
+      ],
+      tarefasExistentes: [
+        { id: 101, externalId: 'macro-gestao-tarefas-1', projetoId: 7, titulo: 'T1', funcionalidadeId: null },
+        { id: 102, externalId: 'macro-gestao-tarefas-2', projetoId: 7, titulo: 'T2', funcionalidadeId: 77 },
+      ],
+    });
+    const resposta = (await chamarAprovacao(service)) as Record<string, unknown>;
+    expect(resposta.tarefasReutilizadas).toBe(2);
+
+    // Nenhuma criação duplicada.
+    expect(insertsNaTabela(funcionalidades)).toHaveLength(0);
+    expect(insertsNaTabela(tarefas)).toHaveLength(0);
+
+    // Vínculo NULL é corrigido (set-if-null); vínculo manual (77) é preservado.
+    const updatesTarefa = updatesNaTabela(tarefas).filter(
+      (item) => item.set.funcionalidadeId !== undefined,
+    );
+    expect(updatesTarefa).toHaveLength(1);
+    expect(updatesTarefa[0]!.set.funcionalidadeId).toBe(55);
+  });
+
+  it('plano legado sem funcionalidades: fluxo intacto e tarefas nascem avulsas (funcionalidade_id NULL)', async () => {
+    const { service, insertsNaTabela, updatesNaTabela } = montarCenario();
+    const resposta = (await chamarAprovacao(service)) as Record<string, unknown>;
+    expect(resposta.ok).toBe(true);
+
+    expect(insertsNaTabela(funcionalidades)).toHaveLength(0);
+    expect(updatesNaTabela(funcionalidades)).toHaveLength(0);
+
+    const tarefasInserts = insertsNaTabela(tarefas);
+    expect(tarefasInserts).toHaveLength(2);
+    for (const item of tarefasInserts) {
+      expect(item.values.funcionalidadeId).toBeNull();
+      expect((item.values.planCoverage as Record<string, unknown>).funcionalidade).toBeNull();
+    }
+
+    // Sem agrupamento → nenhuma linha de agrupamento no chat, nenhum UPDATE de vínculo.
+    const chatTextos = insertsNaTabela(projetoChats)
+      .map((item) => String(item.values.texto))
+      .join('\n');
+    expect(chatTextos).not.toContain('Agrupamento');
+    expect(updatesNaTabela(tarefas).filter((item) => item.set.funcionalidadeId !== undefined)).toHaveLength(0);
+  });
+
+  it('falha no meio da transação: aborta a materialização antes de outboxes/chat (sem tarefa sem grupo)', async () => {
+    const tasks = planoAgrupado(
+      [{ slug: 'nucleo-crud', nome: 'Núcleo CRUD' }],
+      ['nucleo-crud', 'nucleo-crud'],
+    );
+    const { service, insertsNaTabela, updatesNaTabela } = montarCenario({
+      tasks,
+      falharInsertTarefaNo: 2,
+    });
+    await expect(chamarAprovacao(service)).rejects.toThrow('falha simulada no insert de tarefa');
+
+    // Tudo ocorreu DENTRO do mesmo db.transaction (fake propaga o erro sem
+    // fechar a transação): a 2ª tarefa falhou antes do próprio outbox, do
+    // evento e do chat — com rollback real do MySQL, nada é persistido.
+    expect(insertsNaTabela(funcionalidades)).toHaveLength(1);
+    expect(insertsNaTabela(tarefas)).toHaveLength(1);
+    expect(insertsNaTabela(motorOutbox)).toHaveLength(1);
+    expect(insertsNaTabela(realtimeEventOutbox)).toHaveLength(1);
+    expect(insertsNaTabela(projetoChats)).toHaveLength(0);
+    expect(updatesNaTabela(geracoesProjeto)).toHaveLength(0);
+  });
+});

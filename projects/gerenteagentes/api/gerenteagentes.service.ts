@@ -4309,6 +4309,9 @@ export class GerenteAgentesService {
         externalId: tarefas.externalId,
         projetoId: tarefas.projetoId,
         titulo: tarefas.titulo,
+        // task-p2-1363 (subtarefa 3): necessário para o vínculo idempotente
+        // (set-if-null) em tarefas reutilizadas por reaprovação.
+        funcionalidadeId: tarefas.funcionalidadeId,
       })
       .from(tarefas)
       .where(inArray(tarefas.externalId, externalIds));
@@ -4325,6 +4328,54 @@ export class GerenteAgentesService {
       let criadas = 0;
       let reutilizadas = 0;
 
+      // task-p2-1363 (subtarefa 3): agrupamento opcional do plano em
+      // funcionalidades (entidade GF1). Upsert idempotente ANTES do loop de
+      // tarefas, na MESMA transação — falha no meio não deixa funcionalidade
+      // órfã nem tarefa sem grupo. Plano legado sem funcionalidades não toca
+      // na tabela (fluxo atual intacto, tarefas nascem avulsas).
+      const funcsPlano = plano.funcionalidades ?? [];
+      const funcionalidadeIdPorSlug = new Map<string, number>();
+      const tarefasPorFuncionalidade = new Map<string, number>();
+      if (funcsPlano.length > 0) {
+        const existentesFunc = await tx
+          .select({ id: funcionalidades.id, slug: funcionalidades.slug })
+          .from(funcionalidades)
+          .where(
+            and(
+              eq(funcionalidades.projectSlug, slug),
+              inArray(funcionalidades.slug, funcsPlano.map((item) => item.slug)),
+            ),
+          );
+        for (const row of existentesFunc as Array<Record<string, unknown>>) {
+          funcionalidadeIdPorSlug.set(String(row.slug), Number(row.id));
+        }
+        for (const func of funcsPlano) {
+          // Existente → reutilizar: não altera nome/descrição e não reseta
+          // deployAutorizado/status (decisão humana — D10).
+          if (funcionalidadeIdPorSlug.has(func.slug)) continue;
+          const insertFunc: any = await tx.insert(funcionalidades).values({
+            projectSlug: slug,
+            slug: func.slug,
+            nome: truncarTexto(func.nome, 200),
+            descricao: func.descricao ?? null,
+            baseBranch: 'base-desenvolvimento',
+            status: 'em_andamento',
+            // Autorização de deploy continua sendo decisão humana: a
+            // materialização NUNCA a liga.
+            deployAutorizado: false,
+          });
+          funcionalidadeIdPorSlug.set(func.slug, Number(insertFunc[0].insertId));
+        }
+        for (const tarefaPlano of ordenadas) {
+          if (tarefaPlano.funcionalidade) {
+            tarefasPorFuncionalidade.set(
+              tarefaPlano.funcionalidade,
+              (tarefasPorFuncionalidade.get(tarefaPlano.funcionalidade) ?? 0) + 1,
+            );
+          }
+        }
+      }
+
       for (let indice = 0; indice < ordenadas.length; indice += 1) {
         const tarefaPlano = ordenadas[indice]!;
         const externalId = externalIds[indice]!;
@@ -4336,6 +4387,19 @@ export class GerenteAgentesService {
         if (existente) {
           reutilizadas += 1;
           anteriorId = Number(existente.id);
+          // Reaprovação (task-p2-1363/2401): garante o vínculo da funcionalidade
+          // em tarefas reutilizadas apenas quando ele ainda é NULL — vínculo
+          // manual existente nunca é sobrescrito (a cláusula isNull protege a
+          // race; o pré-check lido do banco torna o comportamento auditável).
+          const funcIdVinculo = tarefaPlano.funcionalidade
+            ? funcionalidadeIdPorSlug.get(tarefaPlano.funcionalidade)
+            : undefined;
+          if (funcIdVinculo != null && existente.funcionalidadeId == null) {
+            await tx
+              .update(tarefas)
+              .set({ funcionalidadeId: funcIdVinculo })
+              .where(and(eq(tarefas.id, anteriorId), isNull(tarefas.funcionalidadeId)));
+          }
           materializadas.push({
             id: anteriorId,
             externalId,
@@ -4371,12 +4435,19 @@ export class GerenteAgentesService {
           // Plano aprovado = tarefas enfileiradas: não nascem pausadas; o gate
           // de setup (retenção de auto_start) e as dependências ordenam o despacho.
           pausedAt: null,
+          // task-p2-1363 (subtarefa 3): vínculo com a funcionalidade do plano
+          // (NULL em planos legados/avulsos — tarefa nasce avulsa).
+          funcionalidadeId: tarefaPlano.funcionalidade
+            ? funcionalidadeIdPorSlug.get(tarefaPlano.funcionalidade) ?? null
+            : null,
           planCoverage: {
             geracaoId: geracao.id,
             seq: tarefaPlano.seq,
             executor: tarefaPlano.executor,
             risco: tarefaPlano.risco,
             requisitos: tarefaPlano.requisitos,
+            // Auditoria (task-p2-1363/2401): slug da funcionalidade declarada.
+            funcionalidade: tarefaPlano.funcionalidade ?? null,
           },
         });
         const tarefaId = Number(insertResult[0].insertId);
@@ -4388,6 +4459,8 @@ export class GerenteAgentesService {
           macro: true,
           geracaoId: geracao.id,
           executor: tarefaPlano.executor,
+          // task-p2-1363 (subtarefa 3): o evento 'created' reflete o agrupamento.
+          funcionalidade: tarefaPlano.funcionalidade ?? null,
         });
 
         // Padrão criarTarefa: TASK_CREATED no motor_outbox na mesma transação
@@ -4525,6 +4598,11 @@ export class GerenteAgentesService {
         texto: [
           `✅ Plano aprovado (geração #${geracao.id}) — ${materializadas.length} tarefas macro materializadas (${criadas} criadas, ${reutilizadas} já existiam).`,
           ...materializadas.map((item) => `- ${item.externalId}: ${item.titulo} [${item.executor}]`),
+          funcsPlano.length > 0
+            ? `📦 Agrupamento: ${ordenadas.length} tarefas em ${funcsPlano.length} funcionalidades: ${funcsPlano
+                .map((item) => `${item.slug} (${tarefasPorFuncionalidade.get(item.slug) ?? 0} tarefa(s))`)
+                .join('; ')}.`
+            : '',
           lacunasRegistradas > 0 ? `Lacunas da biblioteca registradas: ${lacunasRegistradas}.` : '',
         ]
           .filter(Boolean)
