@@ -169,13 +169,20 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
   // Os ids acompanham qualquer atividade operacional do motor, inclusive
   // operações git, testes e deploys em leva.
   const activityTaskIds = motorActivity?.taskIds ?? []
+  // Deploy em leva tem faixa própria abaixo dos cards (nome COMPLETO das
+  // tarefas). Nos demais kinds os chips seguem inline no motor-state-box.
+  const isDeploying = motorActivity?.kind === "deploying"
 
   return (
     <Paper
       variant="outlined"
       data-testid="agent-status-strip"
       sx={{
-        p: isXs ? 1 : 1.5,
+        // 20px de padding interno consistente + overflow hidden: o ripple/pulso
+        // verde dos agentes ativos (inset -4 + scale 2.5) fica contido na borda
+        // do painel e nunca vaza para fora.
+        p: 2.5,
+        overflow: "hidden",
         borderRadius: 2,
         border: "1px solid",
         borderColor: "divider",
@@ -236,19 +243,19 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
           <Typography variant="caption" fontWeight={700} sx={{ color: motorState.color, whiteSpace: "nowrap" }}>
             {motorState.text}
           </Typography>
-          {activityTaskIds.map((id) => (
+          {/* Em deploying os ids (nome completo do slug) vão para a faixa de
+              deploy abaixo dos cards — sem duplicar chip aqui. */}
+          {!isDeploying && activityTaskIds.map((id) => (
             <Chip
               key={`motor-${id}`}
               size="small"
               label={`#${id}`}
               variant="outlined"
               sx={{ ml: 0.25 }}
-              data-testid={motorActivity?.kind === "deploying"
-                ? `motor-deploy-task-${id}`
-                : `motor-${motorActivity?.kind ?? "activity"}-task-${id}`}
+              data-testid={`motor-${motorActivity?.kind ?? "activity"}-task-${id}`}
             />
           ))}
-          {motorActivity && (
+          {motorActivity && !isDeploying && (
             <Typography
               variant="caption"
               data-testid="motor-activity-message"
@@ -259,6 +266,66 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
           )}
         </Box>
       </Stack>
+
+      {/* Faixa de deploy (abaixo dos cards): nome COMPLETO da(s) tarefa(s) em
+          deploy — slug monoespaçado, sem truncamento — + descrição legível. */}
+      {isDeploying && activityTaskIds.length > 0 && (
+        <Box
+          data-testid="agent-deploy-banner"
+          sx={{
+            display: "flex",
+            alignItems: "center",
+            gap: 1,
+            flexWrap: "wrap",
+            useFlexGap: true,
+            mt: 1.5,
+            pt: 1.5,
+            borderTop: "1px solid",
+            borderColor: "divider"
+          }}
+        >
+          <Typography
+            variant="caption"
+            fontWeight={700}
+            color="primary.main"
+            sx={{ whiteSpace: "nowrap" }}
+          >
+            ↻ Realizando deploy
+          </Typography>
+          {activityTaskIds.map((id) => (
+            <Box
+              component="span"
+              key={`motor-deploy-${id}`}
+              data-testid={`motor-deploy-task-${id}`}
+              title={`#${id}`}
+              sx={{
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                fontSize: "0.8rem",
+                color: "text.primary",
+                bgcolor: "action.hover",
+                border: "1px solid",
+                borderColor: "divider",
+                borderRadius: 999,
+                px: 1,
+                py: 0.25,
+                // Nome completo, sem ellipsis: pode quebrar linha se preciso.
+                whiteSpace: "normal",
+                overflowWrap: "anywhere",
+                wordBreak: "break-word"
+              }}
+            >
+              #{id}
+            </Box>
+          ))}
+          <Typography
+            variant="caption"
+            color="text.secondary"
+            data-testid="agent-deploy-description"
+          >
+            Fazendo deploy das tarefas {activityTaskIds.join(", ")}
+          </Typography>
+        </Box>
+      )}
     </Paper>
   )
 }
@@ -274,6 +341,7 @@ function AgentStatusItem({ agent, compact }: AgentStatusItemProps) {
 
   const isWorking = agent.status === "working" || agent.status === "deploying"
   const statusColor = isWorking ? "success.main" : "text.disabled"
+  const taskCode = agent.taskId ? `#${agent.taskId}${agent.subtaskId != null ? ` · S${agent.subtaskId}` : ""}` : null
 
   return (
     <Box
@@ -285,6 +353,10 @@ function AgentStatusItem({ agent, compact }: AgentStatusItemProps) {
         px: compact ? 1 : 1.25,
         py: 0.5,
         borderRadius: 1.5,
+        // minWidth: 0 no flex permite o truncamento por ellipsis do nome da
+        // tarefa (slug longo) sem estourar o alinhamento horizontal do painel.
+        minWidth: 0,
+        maxWidth: "100%",
         border: "1px solid",
         borderColor: "divider",
         bgcolor: isWorking ? "action.hover" : "background.default",
@@ -336,10 +408,11 @@ function AgentStatusItem({ agent, compact }: AgentStatusItemProps) {
         >
           {agent.name}
         </Typography>
-        {isWorking && agent.taskId && (
+        {isWorking && taskCode && (
           <Typography
             variant="caption"
             data-testid={`agent-task-code-${agent.id}`}
+            title={taskCode}
             sx={{
               fontSize: 10,
               lineHeight: 1.1,
@@ -347,10 +420,13 @@ function AgentStatusItem({ agent, compact }: AgentStatusItemProps) {
               whiteSpace: "nowrap",
               overflow: "hidden",
               textOverflow: "ellipsis",
-              fontWeight: 600
+              fontWeight: 600,
+              display: "block",
+              minWidth: 0,
+              maxWidth: compact ? 120 : 180
             }}
           >
-            #{agent.taskId}{agent.subtaskId != null ? ` · S${agent.subtaskId}` : ""}
+            {taskCode}
           </Typography>
         )}
         {isWorking && agent.model && (
