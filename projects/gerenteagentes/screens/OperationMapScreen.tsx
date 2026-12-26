@@ -35,7 +35,7 @@ import { montarOpcoesDependencia } from "../src/shared/tarefa-dependencia-opcoes
 import { DEFAULT_TIMEZONE, formatarDataHora, resolveTimezone } from "../src/shared/timezone"
 import TaskCodeViewer from "./TaskCodeViewer"
 import { useDetailPanelResize } from "./DetailPanelResize"
-import { COCKPIT_SPLIT_PANEL } from "./operation-map-tokens"
+import { COCKPIT_SPLIT_PANEL, COCKPIT_TASK_DETAIL } from "./operation-map-tokens"
 import OperationalFeedPanel from "./OperationalFeedPanel"
 import FuncionalidadesPanel from "./FuncionalidadesPanel"
 import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot, resolveFeedItemProjectId } from "./operational-feed-adapter"
@@ -305,7 +305,7 @@ function computarTelemetria(tarefasLista: Task[]): TelemetriaMapa {
 const CHAT_PAGE_SIZE = 30
 const CHAT_TOP_TRIGGER_PX = 48
 const AGENT_CHAT_ROLES = ["assistant", "agent", "analyst"]
-const CHAT_GRADIENT_USER = "linear-gradient(90deg, rgba(14,165,233,0.25), rgba(37,99,235,0.25))"
+const CHAT_GRADIENT_USER = COCKPIT_TASK_DETAIL.chatGradientUser
 
 /** Ruído operacional: atualizações de atividade/heartbeat sem sinal para leitura humana. */
 function isActivityNoiseOperation(operation: MotorOperation): boolean {
@@ -317,11 +317,11 @@ function isActivityNoiseOperation(operation: MotorOperation): boolean {
 function chatDeliveryLabel(message: ChatMessage): { text: string; color: string } | null {
   const state = (message.deliveryState ?? "").trim()
   if (!state) return null
-  if (state === "delivered") return { text: "Entregue", color: "#6EE7B7" }
-  if (state === "pending") return { text: "Enviando…", color: "#7DD3FC" }
-  if (state === "failed") return { text: message.deliveryError ? `Falhou: ${message.deliveryError}` : "Falhou", color: "#FCA5A5" }
-  if (state === "cancelled") return { text: "Entrega cancelada", color: "#FCD34D" }
-  return { text: state, color: "#94A3B8" }
+  if (state === "delivered") return { text: "Entregue", color: COCKPIT_TASK_DETAIL.delivery.delivered }
+  if (state === "pending") return { text: "Enviando…", color: COCKPIT_TASK_DETAIL.delivery.pending }
+  if (state === "failed") return { text: message.deliveryError ? `Falhou: ${message.deliveryError}` : "Falhou", color: COCKPIT_TASK_DETAIL.delivery.failed }
+  if (state === "cancelled") return { text: "Entrega cancelada", color: COCKPIT_TASK_DETAIL.delivery.cancelled }
+  return { text: state, color: COCKPIT_TASK_DETAIL.delivery.neutral }
 }
 
 /** Barra de sub-abas no estilo das abas do painel secundário do cockpit. */
@@ -329,10 +329,10 @@ const COCKPIT_SUBTABS_SX = {
   px: 1,
   flexShrink: 0,
   background: COCKPIT_SPLIT_PANEL.secondaryBarBackground,
-  "& .MuiTabs-indicator": { backgroundColor: "#38BDF8", height: 2 },
+  "& .MuiTabs-indicator": { backgroundColor: COCKPIT_TASK_DETAIL.subtabs.indicator, height: 2 },
   "& .MuiTab-root": { color: COCKPIT_SPLIT_PANEL.tab.text, fontSize: 12.5, fontWeight: 600, letterSpacing: .2, minHeight: 42 },
   "& .MuiTab-root:hover": { color: COCKPIT_SPLIT_PANEL.tab.hoverText },
-  "& .Mui-selected": { color: "#FFFFFF !important" },
+  "& .Mui-selected": { color: `${COCKPIT_TASK_DETAIL.subtabs.selected} !important` },
 } as const
 function criteria(value: unknown): string[] { if (Array.isArray(value)) return value.map(String); if (typeof value !== "string" || !value.trim()) return []; try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.map(String) : [value] } catch { return value.split("\n").filter(Boolean) } }
 
@@ -399,7 +399,7 @@ export default function OperationMapScreen() {
         Nenhuma sessão registrada para esta subtarefa.
       </Typography>
     )}
-    {sub.resultado && <Box data-testid={`subtask-result-${sub.seq}`} sx={{ mt: 1, maxHeight: "220px", overflowY: "auto", overflowWrap: "anywhere", p: 1.25, color: "#fff", bgcolor: "rgba(255, 255, 255, 0.08)", border: "1px solid rgba(255, 255, 255, 0.24)", borderRadius: 1, fontSize: "0.9375rem", fontFamily: '"Inter", "Roboto", "Helvetica Neue", Arial, sans-serif', lineHeight: 1.6, fontWeight: 400, letterSpacing: "0.01em" }}>
+    {sub.resultado && <Box data-testid={`subtask-result-${sub.seq}`} sx={{ mt: 1, maxHeight: "220px", overflowY: "auto", overflowWrap: "anywhere", p: 1.25, color: COCKPIT_TASK_DETAIL.subtaskResult.color, bgcolor: COCKPIT_TASK_DETAIL.subtaskResult.background, border: COCKPIT_TASK_DETAIL.subtaskResult.border, borderRadius: 1, fontSize: "0.9375rem", fontFamily: COCKPIT_TASK_DETAIL.subtaskResult.fontFamily, lineHeight: 1.6, fontWeight: 400, letterSpacing: "0.01em" }}>
       <Typography variant="caption" color="success.light" display="block">Resultado da execução</Typography>
       Resultado: {sub.resultado}
     </Box>}
@@ -1167,7 +1167,7 @@ export default function OperationMapScreen() {
           <Chip size="small" color={status === "awaiting_interaction" ? "warning" : "default"} label={status === "awaiting_interaction" ? "Aguardando você" : chatWaiting ? "Checkpoint pendente" : "Pronto para conversar"} />
           {status !== "awaiting_interaction" && <Typography variant="caption" color="text.secondary" sx={{ alignSelf: "center" }}>Mensagens durante a execução serão entregues no próximo checkpoint seguro.</Typography>}
         </Stack>
-        <Box ref={chatHistoryRef} data-testid="operation-chat-history" onScroll={handleChatScroll} sx={{ minHeight: 160, maxHeight: isWideScreen ? "40vh" : "55vh", overflow: "auto", display: "flex", flexDirection: "column", gap: 1, p: 1, bgcolor: "rgba(7,10,18,0.60)", border: "1px solid rgba(148,163,184,0.15)", borderRadius: 2 }}>
+        <Box ref={chatHistoryRef} data-testid="operation-chat-history" onScroll={handleChatScroll} sx={{ minHeight: 160, maxHeight: isWideScreen ? "40vh" : "55vh", overflow: "auto", display: "flex", flexDirection: "column", gap: 1, p: 1, bgcolor: COCKPIT_TASK_DETAIL.chatHistory.background, border: COCKPIT_TASK_DETAIL.chatHistory.border, borderRadius: 2 }}>
           {chatStart > 0 && <Typography variant="caption" display="block" align="center" data-testid="operation-chat-cursor" sx={{ fontFamily: "monospace", color: COCKPIT_SPLIT_PANEL.tab.text }}>Exibindo as {visibleChat.length} mensagens mais recentes de {chat.length} — role para cima para abrir as anteriores.</Typography>}
           {chatLoading && <CircularProgress size={22} />}
           {chatError && <Alert severity="error">{chatError}</Alert>}
@@ -1176,9 +1176,9 @@ export default function OperationMapScreen() {
             const isAgent = AGENT_CHAT_ROLES.includes(message.role)
             const delivery = chatDeliveryLabel(message)
             return (
-              <Box key={message.id} data-testid={`operation-chat-message-${message.id}`} sx={{ alignSelf: isAgent ? "flex-start" : "flex-end", maxWidth: "90%", px: 1.5, pt: 1, pb: .75, borderRadius: 2, ...(isAgent ? { borderTopLeftRadius: 4, bgcolor: "#151E32", border: "1px solid rgba(148,163,184,0.20)", color: "#E2E8F0" } : { borderTopRightRadius: 4, background: CHAT_GRADIENT_USER, border: "1px solid rgba(56,189,248,0.40)", color: "#FFFFFF" }) }}>
+              <Box key={message.id} data-testid={`operation-chat-message-${message.id}`} sx={{ alignSelf: isAgent ? "flex-start" : "flex-end", maxWidth: "90%", px: 1.5, pt: 1, pb: .75, borderRadius: 2, ...(isAgent ? { borderTopLeftRadius: 4, bgcolor: COCKPIT_TASK_DETAIL.chatBubbleAgent.background, border: COCKPIT_TASK_DETAIL.chatBubbleAgent.border, color: COCKPIT_TASK_DETAIL.chatBubbleAgent.color } : { borderTopRightRadius: 4, background: CHAT_GRADIENT_USER, border: COCKPIT_TASK_DETAIL.chatBubbleUser.border, color: COCKPIT_TASK_DETAIL.chatBubbleUser.color }) }}>
                 <Typography variant="body2" sx={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{normalizeChatContent(message.texto)}</Typography>
-                <Typography variant="caption" component="div" data-testid={`operation-chat-meta-${message.id}`} sx={{ fontFamily: "monospace", fontSize: 10, mt: .5, textAlign: isAgent ? "left" : "right", color: isAgent ? "#94A3B8" : "rgba(186,230,253,0.85)" }}>
+                <Typography variant="caption" component="div" data-testid={`operation-chat-meta-${message.id}`} sx={{ fontFamily: "monospace", fontSize: 10, mt: .5, textAlign: isAgent ? "left" : "right", color: isAgent ? COCKPIT_TASK_DETAIL.chatBubbleAgent.meta : COCKPIT_TASK_DETAIL.chatBubbleUser.meta }}>
                   {formatarDataHora(message.createdAt, timezone)} · {isAgent ? "Agente" : "Você"}{delivery && <Box component="span" data-testid={`operation-chat-delivery-${message.id}`} sx={{ color: delivery.color, ml: .5 }}>· {delivery.text}</Box>}
                 </Typography>
               </Box>
@@ -1212,10 +1212,10 @@ export default function OperationMapScreen() {
           <FormControlLabel data-testid="operation-logs-noise-toggle" control={<Checkbox size="small" checked={logsCleanNoise} onChange={event => setLogsCleanNoise(event.target.checked)} inputProps={{ "aria-label": "Limpar ruído de eventos" }} />} label={<Typography variant="caption" sx={{ alignSelf: "center" }}>Limpar ruído de eventos (<Box component="span" sx={{ fontFamily: "monospace", fontSize: 10, color: COCKPIT_SPLIT_PANEL.tab.text }}>motor.activity.updated</Box>)</Typography>} />
         </Stack>
         {visibleOperations.map(operation => (
-          <Box key={`${operation.operationId}-${operation.sequence}`} data-testid={`operation-log-row-${operation.operationId}-${operation.sequence}`} sx={{ px: 1.25, py: 1, borderBottom: "1px solid rgba(148,163,184,0.10)" }}>
+          <Box key={`${operation.operationId}-${operation.sequence}`} data-testid={`operation-log-row-${operation.operationId}-${operation.sequence}`} sx={{ px: 1.25, py: 1, borderBottom: COCKPIT_TASK_DETAIL.log.rowBorder }}>
             <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
-              <Typography variant="caption" sx={{ fontFamily: "monospace", color: "#94A3B8" }}>{formatarDataHora(operation.createdAt, timezone)}</Typography>
-              <Chip size="small" label={`${operation.phase} / ${operation.outcome}`} sx={{ height: "auto", borderRadius: "999px", bgcolor: "#151E32", color: "#7DD3FC", "& .MuiChip-label": { px: 1, fontSize: 11, fontFamily: "monospace" } }} />
+              <Typography variant="caption" sx={{ fontFamily: "monospace", color: COCKPIT_TASK_DETAIL.log.timestamp }}>{formatarDataHora(operation.createdAt, timezone)}</Typography>
+              <Chip size="small" label={`${operation.phase} / ${operation.outcome}`} sx={{ height: "auto", borderRadius: "999px", bgcolor: COCKPIT_TASK_DETAIL.logChip.background, color: COCKPIT_TASK_DETAIL.logChip.color, "& .MuiChip-label": { px: 1, fontSize: 11, fontFamily: "monospace" } }} />
               <Typography variant="body2" sx={{ overflowWrap: "anywhere" }}>{operation.commandCode ?? operation.messageType}{operation.actionCode ? ` → ${operation.actionCode}` : ""}{operation.primitiveCode ? ` → ${operation.primitiveCode}` : ""}</Typography>
             </Stack>
             {operation.policyCode && <Typography variant="caption" display="block">Política: {operation.policyCode} v{operation.policyVersion ?? 1}</Typography>}
@@ -1229,7 +1229,7 @@ export default function OperationMapScreen() {
   }
 
   const renderHistoryTab = () => (
-    <Stack spacing={.75}>{(detail?.events ?? []).slice().reverse().map((event, index) => <Typography key={`${event.at}-${index}`} variant="body2" sx={{ borderBottom: "1px solid rgba(148,163,184,0.08)", pb: .5 }}>{formatarDataHora(event.at, timezone)} · {eventLabel(event.type)}</Typography>)}{!detail?.events?.length && <Typography color="text.secondary">Nenhum histórico disponível.</Typography>}</Stack>
+    <Stack spacing={.75}>{(detail?.events ?? []).slice().reverse().map((event, index) => <Typography key={`${event.at}-${index}`} variant="body2" sx={{ borderBottom: COCKPIT_TASK_DETAIL.log.eventBorder, pb: .5 }}>{formatarDataHora(event.at, timezone)} · {eventLabel(event.type)}</Typography>)}{!detail?.events?.length && <Typography color="text.secondary">Nenhum histórico disponível.</Typography>}</Stack>
   )
 
   const renderExecutionTab = () => (
