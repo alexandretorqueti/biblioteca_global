@@ -761,6 +761,54 @@ function chamadasDe(request: FuncionalidadesRequest, method: string, path: strin
     .filter(call => call[0] === method && call[1] === path)
 }
 
+// ============================================================================
+// task-p2-1363 (subtarefa 4) — materialização macro: as funcionalidades criadas
+// pela aprovação do plano aparecem no painel via GET existente e o vínculo
+// tarefa↔funcionalidade das tarefas macro é visível usando APENAS rotas já
+// existentes (GET .../:id/tarefas-disponiveis).
+// ============================================================================
+
+describe("FuncionalidadesPanel — materialização macro (task-p2-1363 subtarefa 4)", () => {
+  it("(macro-a) funcionalidades da macro listam com slug/nome/descrição; a rota tarefas-disponiveis expõe as tarefas vinculadas", async () => {
+    // Duas funcionalidades como a materialização da sub 3 cria: uma com as duas
+    // tarefas macro vinculadas, outra sem nenhuma ainda.
+    const fMacro = funcionalidadeFactory({ id: 10, slug: "clientes", nome: "Clientes", descricao: "CRUD base" })
+    const fVazia = funcionalidadeFactory({ id: 11, slug: "integracoes", nome: "Integrações", descricao: null })
+    const request = mockRequest(async (method, path) => {
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [fMacro, fVazia]
+      if (method === "GET" && path === "/gerenteagentes/funcionalidades/10/tarefas-disponiveis") {
+        return [
+          { id: 701, titulo: "CRUD de Cliente", status: "pending", projetoId: 7, funcionalidadeId: 10 },
+          { id: 702, titulo: "Relatório fiscal fora do bloco", status: "pending", projetoId: 7, funcionalidadeId: null },
+        ]
+      }
+      throw new Error(`rota inesperada: ${method} ${path}`)
+    })
+    renderPanel({ request })
+
+    // GET existente lista as duas; a da macro traz slug/nome/descrição.
+    expect(request).toHaveBeenCalledWith("GET", "/gerenteagentes/funcionalidades", undefined)
+    await waitFor(() => expect(screen.getAllByTestId("funcionalidade-item")).toHaveLength(2))
+    // O card da macro lista nome e slug (feat/<slug>) — a descrição do plano
+    // vive no bloco 'Funcionalidades do plano' de PlanoProjetoScreen; o card do
+    // painel não a renderiza (escopo da sub 4: listagem via GET + vínculo), então
+    // a asserção cobre só o que o contrato do card garante.
+    const cards = screen.getAllByTestId("funcionalidade-item")
+    const card = cards.find((c) => c.textContent?.includes("Clientes"))!
+    expect(card).toBeDefined()
+    expect(card.textContent).toContain("Clientes")
+    expect(card.textContent).toContain("clientes")
+
+    // O vínculo das tarefas macro é visível via rota EXISTENTE de disponíveis:
+    // a tarefa vinculada aparece marcada com o marcador (vinculada).
+    const itemVinculada = await screen.findByTestId("funcionalidade-vinculo-item-701")
+    await waitFor(() => expect(itemVinculada).toHaveTextContent(/Tarefa não disponível|vinculada/i))
+    const checkbox = screen.getByTestId("funcionalidade-vinculo-checkbox-701")
+    await waitFor(() => expect(checkbox).toBeChecked())
+  })
+})
+
+// ============================================================================
 describe("FuncionalidadesPanel — ambiente de testes (GF17 subtarefa 6)", () => {
   afterEach(() => {
     vi.restoreAllMocks()

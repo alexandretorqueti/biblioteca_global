@@ -60,6 +60,7 @@ const planoCompleto = {
       depende_de: [],
       auto_start: true,
       risco: "baixo",
+      funcionalidade: "clientes",
     },
     {
       seq: 2,
@@ -72,7 +73,14 @@ const planoCompleto = {
       depende_de: [1],
       auto_start: false,
       risco: "alto",
+      funcionalidade: "integracoes",
     },
+  ],
+  // Agrupamento macro opcional (task-p2-1363): presente na fixture para o
+  // round-trip de edição provar que sobrevive à aprovação.
+  funcionalidades: [
+    { slug: "clientes", nome: "Clientes", descricao: "CRUD base" },
+    { slug: "integracoes", nome: "Integrações", descricao: null },
   ],
   matrizCobertura: [
     { req: "REQ-F-001", cobertoPor: "tarefa:1" },
@@ -246,6 +254,8 @@ describe("PlanoProjetoScreen", () => {
     expect(screen.getByTestId("secao-tarefas")).toHaveTextContent("Tarefas do plano (0)")
     expect(screen.getByTestId("secao-matriz-cobertura")).toHaveTextContent("Matriz de cobertura (0)")
     expect(screen.getByTestId("secao-lacunas-biblioteca")).toHaveTextContent("Lacunas da Biblioteca (0)")
+    // Plano sem grouping → nada a mostrar do bloco de funcionalidades.
+    expect(screen.queryByTestId("secao-funcionalidades")).not.toBeInTheDocument()
     // Editar fica indisponível sem tarefas editáveis? (plano existe → botão habilitado,
     // mas entrar em edição com 0 tarefas não quebra)
     expect(screen.getByTestId("btn-aprovar")).toBeEnabled()
@@ -304,6 +314,13 @@ describe("PlanoProjetoScreen", () => {
       expect(plano.requisitos).toEqual(planoCompleto.requisitos)
       expect(plano.matrizCobertura).toEqual(planoCompleto.matrizCobertura)
       expect(plano.foraDeFase).toEqual(planoCompleto.foraDeFase)
+      // Round-trip íntegro (task-p2-1363): o agrupamento macro e o slug por
+      // tarefa sobrevivem à edição humana — `{ ...plano }` preserva o campo
+      // `funcionalidades` e cada tarefa carrega seu `funcionalidade`.
+      expect(plano.funcionalidades).toEqual([
+        { slug: "clientes", nome: "Clientes", descricao: "CRUD base" },
+        { slug: "integracoes", nome: "Integrações", descricao: null },
+      ])
       // Tarefas modificadas e reordenadas (seq renumerado 1..n)
       const tarefas = plano.tarefas as Array<Record<string, unknown>>
       expect(tarefas).toHaveLength(2)
@@ -406,6 +423,73 @@ describe("PlanoProjetoScreen", () => {
       const gets = mockRequest.mock.calls.filter(([m, p]) => m === "GET" && String(p).endsWith("/geracoes"))
       expect(gets.length).toBeGreaterThanOrEqual(2)
     })
+  })
+
+  it("plano com grouping renderiza os grupos com slug/nome/descrição e as tarefas de cada grupo", async () => {
+    geracoesResp = [
+      geracao({
+        tasks: {
+          ...planoCompleto,
+          funcionalidades: [
+            { slug: "clientes", nome: "Clientes", descricao: "CRUD base do projeto" },
+            { slug: "integracoes", nome: "Integrações", descricao: null },
+          ],
+          tarefas: planoCompleto.tarefas.map((t, i) => ({
+            ...t,
+            funcionalidade: i === 0 ? "clientes" : "integracoes",
+          })),
+        },
+      }),
+    ]
+    await renderizar()
+
+    const secao = screen.getByTestId("secao-funcionalidades")
+    expect(secao).toHaveTextContent("Funcionalidades do plano (2)")
+
+    const clientes = screen.getByTestId("funcionalidade-plano-clientes")
+    expect(clientes).toHaveTextContent("clientes")
+    expect(clientes).toHaveTextContent("Clientes")
+    expect(clientes).toHaveTextContent("CRUD base do projeto")
+    // Tarefa do grupo aparece com seq e título.
+    expect(clientes).toHaveTextContent("1. CRUD de Cliente")
+
+    const integracoes = screen.getByTestId("funcionalidade-plano-integracoes")
+    expect(integracoes).toHaveTextContent("Integrações")
+    // Descrição ausente → nada a mostrar; a tarefa do grupo continua listada.
+    expect(integracoes).not.toHaveTextContent("null")
+    expect(integracoes).toHaveTextContent("2. Integração gateway")
+  })
+
+  it("plano com campo funcionalidades malformado não quebra a tela — só o válido aparece", async () => {
+    // Tolerância exigida pelo critério: string no lugar do array, item sem slug,
+    // item não-objeto e grupo sem tarefa vinculada convivem sem lançar.
+    geracoesResp = [
+      geracao({
+        tasks: {
+          ...planoCompleto,
+          funcionalidades: "não deveria ser uma string",
+          tarefas: planoCompleto.tarefas.map((t) => ({ ...t })),
+        },
+      }),
+    ]
+    await renderizar()
+    expect(screen.queryByTestId("secao-funcionalidades")).not.toBeInTheDocument()
+
+    geracoesResp = [
+      geracao({
+        tasks: {
+          ...planoCompleto,
+          funcionalidades: ["clientes", null, 42, { nome: "Sem slug" }, { slug: "orfaos", nome: "Órfãs" }],
+          tarefas: planoCompleto.tarefas.map((t) => ({ ...t })),
+        },
+      }),
+    ]
+    await renderizar()
+    const secao = screen.getByTestId("secao-funcionalidades")
+    // Só o item com slug sobrevive; os malformados são omitidos silenciosamente.
+    expect(secao).toHaveTextContent("Funcionalidades do plano (1)")
+    expect(screen.getByTestId("funcionalidade-plano-orfaos")).toBeInTheDocument()
+    expect(secao.textContent).toContain("Nenhuma tarefa vinculada a este grupo.")
   })
 
   it("sem contexto de linha (parentRow ausente) mostra orientação sem crash", () => {

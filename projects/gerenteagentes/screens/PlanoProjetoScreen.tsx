@@ -107,6 +107,9 @@ type TarefaEdit = {
   risco: string
   auto_start: boolean
   requisitos: string[]
+  /** Slug da funcionalidade do agrupamento macro; ausente em planos avulsos.
+   * Preservado como está no round-trip de edição (não é editável na UI). */
+  funcionalidade?: string
 }
 
 const STATUS_INFO: Record<string, { label: string; cor: CorChip }> = {
@@ -180,6 +183,24 @@ function extrairPlano(tasks: unknown): Record<string, unknown> | null {
   const rec = comoRecord(tasks)
   if (rec && rec.kind === "plano") return rec
   return null
+}
+
+/** Funcionalidade do bloco `funcionalidades` do plano macro — leitura TOLERANTE:
+ * itens não-objeto viram null e a seção simplesmente omite o que for inválido;
+ * nunca lança. Contrato §5 em projects/gerenteagentes/api/macro-plan.ts. */
+type PlanoFuncionalidade = { slug: string; nome: string; descricao: string }
+
+function lerFuncionalidadesPlano(plano: Record<string, unknown> | null): PlanoFuncionalidade[] {
+  if (!plano) return []
+  return comoArray(plano.funcionalidades).flatMap((item) => {
+    const rec = comoRecord(item)
+    if (!rec) return []
+    const slug = texto(rec.slug).trim()
+    // Item sem slug é malformado para agrupamento (é a chave de vínculo);
+    // omitir só ele preserva os demais sem quebrar a tela.
+    if (slug === "") return []
+    return [{ slug, nome: texto(rec.nome), descricao: texto(rec.descricao) }]
+  })
 }
 
 function parseDependeTexto(valor: string): number[] {
@@ -304,6 +325,10 @@ export default function PlanoProjetoScreen(props: CustomScreenProps): ReactNode 
       risco: texto(t?.risco),
       auto_start: t?.auto_start === true,
       requisitos: listaTextos(t?.requisitos),
+      funcionalidade:
+        typeof t?.funcionalidade === "string" && t.funcionalidade.trim() !== ""
+          ? t.funcionalidade
+          : undefined,
     }))
     setTarefasEdit(itens)
     setEditando(true)
@@ -356,6 +381,7 @@ export default function PlanoProjetoScreen(props: CustomScreenProps): ReactNode 
       depende_de: parseDependeTexto(t.dependeTexto),
       auto_start: t.auto_start,
       risco: t.risco,
+      ...(t.funcionalidade ? { funcionalidade: t.funcionalidade } : {}),
     }))
     return { ...plano, tarefas }
   }
@@ -476,6 +502,8 @@ export default function PlanoProjetoScreen(props: CustomScreenProps): ReactNode 
   const foraDeFase = comoArray(plano?.foraDeFase).map(comoRecord)
   const materializacao = comoRecord(plano?.materializacao)
   const tarefasMaterializadas = comoArray(materializacao?.tarefas).map(comoRecord)
+  // Agrupamento macro opcional (task-p2-1363): ausente/malformado → [].
+  const funcionalidadesPlano = lerFuncionalidadesPlano(plano)
 
   return (
     <Stack spacing={2} sx={{ p: 2 }} data-testid="plano-projeto-screen">
@@ -657,6 +685,48 @@ export default function PlanoProjetoScreen(props: CustomScreenProps): ReactNode 
                   </TableContainer>
                 )}
               </Paper>
+
+              {/* Funcionalidades do plano (agrupamento macro — task-p2-1363).
+                  Render só quando o plano declara grouping; campo ausente ou
+                  malformado não quebra a tela e nada é mostrado. */}
+              {funcionalidadesPlano.length > 0 && (
+                <Paper variant="outlined" sx={{ p: 2 }} data-testid="secao-funcionalidades">
+                  <Typography variant="subtitle2" gutterBottom>
+                    Funcionalidades do plano ({funcionalidadesPlano.length})
+                  </Typography>
+                  {funcionalidadesPlano.map((f, i) => {
+                    // Tarefas agrupadas por slug (vínculo da tarefa ao grupo);
+                    // tolerante a seq/título ausentes.
+                    const tarefasDoGrupo = tarefasPlano.filter(
+                      (t) => texto(t?.funcionalidade).trim() === f.slug,
+                    )
+                    return (
+                      <Box key={i} sx={{ mb: 1.5 }} data-testid={`funcionalidade-plano-${f.slug}`}>
+                        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                          <Chip size="small" label={f.slug} color="info" />
+                          <Typography variant="subtitle2">{f.nome || "(sem nome)"}</Typography>
+                        </Stack>
+                        {f.descricao !== "" && (
+                          <Typography variant="body2" color="text.secondary">
+                            {f.descricao}
+                          </Typography>
+                        )}
+                        {tarefasDoGrupo.length > 0 ? (
+                          tarefasDoGrupo.map((t, j) => (
+                            <Typography key={j} variant="caption" display="block">
+                              • {Number(t?.seq) || "—"}. {texto(t?.titulo) || "(sem título)"}
+                            </Typography>
+                          ))
+                        ) : (
+                          <Typography variant="caption" color="text.secondary">
+                            Nenhuma tarefa vinculada a este grupo.
+                          </Typography>
+                        )}
+                      </Box>
+                    )
+                  })}
+                </Paper>
+              )}
 
               {/* Tarefas */}
               <Paper variant="outlined" sx={{ p: 2 }} data-testid="secao-tarefas">
