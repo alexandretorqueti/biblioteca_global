@@ -15,6 +15,7 @@ import {
   createScratchPool,
   dropScratchDatabase,
   resolveMotorMySqlEnv,
+  REALTIME_PROJECTION_SCRATCH_DDL,
 } from './mysql-regression-support.js'
 import type { Connection } from 'mysql2/promise'
 
@@ -96,6 +97,9 @@ describe('batchSelect contra MySQL real — regressão da ambiguidade de `status
     database = scratch.database
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
+    // task-p2-1359/2394: tabelas da projeção realtime (resolver do append no
+    // completeBatch) — IF NOT EXISTS, sem colidir com o schema compartilhado.
+    for (const ddl of REALTIME_PROJECTION_SCRATCH_DDL) await pool.query(ddl)
     // Config do projeto + 2 tarefas + requests (running vinculado ao batch e pending)
     // + batches (running / pending com gate_job_id / succeeded): o JOIN do
     // batchSelect precisa encontrar linhas reais nas 4 tabelas.
@@ -217,6 +221,8 @@ describe('cenário do incidente contra MySQL real — batch running + status rem
     database = scratch.database
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
+    // task-p2-1359/2394: idem — projeção realtime para o append do batch.
+    for (const ddl of REALTIME_PROJECTION_SCRATCH_DDL) await pool.query(ddl)
     // Estado do incidente: batch `running` iniciado agora (dentro do timeout),
     // deploy_request `running` vinculado, lock adquirido pelo batch e marcador
     // remoto local com `success` — mas NENHUM callback recebido (sem

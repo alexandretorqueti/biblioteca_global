@@ -7,7 +7,17 @@ import { createQueueMessage } from '../src/queue/index.js'
 function fakeTxPool(responses: Array<[unknown, unknown]> = []) {
   const queries: { sql: string; params: unknown[] }[] = []
   const record = async (sql: string, params?: unknown[]): Promise<[unknown, unknown]> => {
-    queries.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params: params ?? [] })
+    const normalized = String(sql).replace(/\s+/g, ' ').trim()
+    queries.push({ sql: normalized, params: params ?? [] })
+    // task-p2-1359/2394: SELECTs da projeção realtime (captura do resolver
+    // antes das escritas + identidade do append) são roteados por CONTEÚDO
+    // com resposta vazia — não consomem as respostas posicionais do lote.
+    // Identidade vazia ⇒ o append não grava evento (o diff real é provado
+    // em deploy-realtime-status-mysql).
+    if (
+      normalized.includes('LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id')
+      || normalized.includes('SELECT id, external_id, projeto_id FROM tarefas')
+    ) return [[], []]
     return responses.shift() ?? [{ affectedRows: 1 }, []]
   }
   const connection = {
