@@ -22,6 +22,20 @@ const subtask = {
   },
 }
 
+/** Slug kebab-case de funcionalidade — mesmo padrão da entidade `funcionalidades` (task-p2-1363). */
+const FUNCIONALIDADE_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/
+
+const funcionalidadeItem = {
+  type: "object",
+  additionalProperties: false,
+  required: ["slug", "nome"],
+  properties: {
+    slug: { type: "string", pattern: FUNCIONALIDADE_SLUG_PATTERN.source },
+    nome: { type: "string", minLength: 1, maxLength: 200 },
+    descricao: { type: "string" },
+  },
+}
+
 const macroTask = {
   type: "object",
   additionalProperties: false,
@@ -37,6 +51,7 @@ const macroTask = {
     depende_de: { type: "array", items: { type: "integer", minimum: 1 } },
     auto_start: { type: "boolean" },
     risco: { enum: ["baixo", "medio", "alto"] },
+    funcionalidade: { type: "string", pattern: FUNCIONALIDADE_SLUG_PATTERN.source, description: "Slug kebab-case da funcionalidade declarada em \"funcionalidades\" (obrigatório quando o plano declara agrupamento)" },
   },
 }
 
@@ -64,7 +79,7 @@ export const OUTPUT_CONTRACT_CATALOG: readonly OutputContractDefault[] = [
         {
           type: "object",
           additionalProperties: false,
-          required: ["kind", "classificacaoSistema", "requerAgenteDedicado", "requisitos", "especificacaoCrud", "tarefas", "matrizCobertura", "lacunas", "lacunasBiblioteca", "riscos", "foraDeFase"],
+          required: ["kind", "classificacaoSistema", "requerAgenteDedicado", "requisitos", "especificacaoCrud", "funcionalidades", "tarefas", "matrizCobertura", "lacunas", "lacunasBiblioteca", "riscos", "foraDeFase"],
           properties: {
             kind: { const: "plano" },
             classificacaoSistema: { enum: ["100% crud", "misto", "predominantemente custom"] },
@@ -106,6 +121,7 @@ export const OUTPUT_CONTRACT_CATALOG: readonly OutputContractDefault[] = [
                 observacoes: { type: "string" },
               },
             },
+            funcionalidades: { type: "array", minItems: 0, items: funcionalidadeItem, description: "Agrupamento por capacidade de sistema; toda tarefa referencia exatamente uma slug desta lista (ou lista vazia em plano avulso)", },
             tarefas: { type: "array", minItems: 1, items: macroTask },
             matrizCobertura: {
               type: "array",
@@ -168,14 +184,15 @@ export const OUTPUT_CONTRACT_CATALOG: readonly OutputContractDefault[] = [
       requerAgenteDedicado: true,
       requisitos: [{ id: "REQ-F-001", texto: "Cadastro de colaboradores com CPF e acesso restrito.", origem: "Seção 3 — Requisitos funcionais", classificacao: "crud" }],
       especificacaoCrud: { entidades: [{ nome: "colaborador", campos: ["nome", "cpf", "email"], mascarasValidacoes: ["cpf"], menu: "Cadastros" }], observacoes: "Auth única da plataforma." },
-      tarefas: [{ seq: 1, titulo: "Modelo de dados e tenancy", objetivo: "Definir entidades, tenancy e permissões.", escopo: "Entra: schema e config; não entra: telas custom.", aceite: ["Migration aplicada", "RBAC validado"], requisitos: ["REQ-F-001"], executor: "biblioteca-global", depende_de: [], auto_start: true, risco: "medio" }],
+      funcionalidades: [{ slug: "colaboradores-e-acessos", nome: "Colaboradores e acessos", descricao: "Cadastro de colaboradores com acesso restrito." }],
+      tarefas: [{ seq: 1, titulo: "Modelo de dados e tenancy", objetivo: "Definir entidades, tenancy e permissões.", escopo: "Entra: schema e config; não entra: telas custom.", aceite: ["Migration aplicada", "RBAC validado"], requisitos: ["REQ-F-001"], executor: "biblioteca-global", depende_de: [], auto_start: true, risco: "medio" , funcionalidade: "colaboradores-e-acessos" }],
       matrizCobertura: [{ req: "REQ-F-001", cobertoPor: "tarefa:1", justificativa: "Modelo de dados cobre o cadastro." }],
       lacunas: [],
       lacunasBiblioteca: [{ funcionalidade: "Visão agrupada por área", req: "REQ-F-009", contexto: "CRUD genérico não agrupa registros por categoria na listagem." }],
       riscos: ["Especificação de integrações ainda incompleta."],
       foraDeFase: [{ req: "REQ-I-002", motivo: "Integração fiscal depende de contrato externo não disponível nesta fase." }],
     },
-    instructions: 'Responda somente com um JSON único, sem texto ao redor. Forma "plano" (informação suficiente): {"kind":"plano","classificacaoSistema":"100% crud|misto|predominantemente custom","requerAgenteDedicado":true|false,"requisitos":[{"id":"REQ-F-001","texto":"...","origem":"seção/trecho da spec","classificacao":"crud|custom|lacuna"}],"especificacaoCrud":{"entidades":[{"nome":"...","campos":["..."],"mascarasValidacoes":["..."],"menu":"..."}],"observacoes":"..."},"tarefas":[{"seq":1,"titulo":"...","objetivo":"...","escopo":"...","aceite":["..."],"requisitos":["REQ-F-001"],"executor":"biblioteca-global|agente-projeto","depende_de":[],"auto_start":true|false,"risco":"baixo|medio|alto"}],"matrizCobertura":[{"req":"REQ-F-001","cobertoPor":"tarefa:1|crud:entidade|fora_de_fase","justificativa":"..."}],"lacunas":["..."],"lacunasBiblioteca":[{"funcionalidade":"...","req":"REQ-F-009","contexto":"por que a biblioteca não cobre"}],"riscos":["..."],"foraDeFase":[{"req":"...","motivo":"..."}]}. Forma "perguntas" (somente se faltar informação DECISÓRIA — não presuma): {"kind":"perguntas","resumo":"entendimento atual","perguntas":["..."]} com no máximo 8 perguntas numeradas. Regras: TODO requisito do inventário deve aparecer na matrizCobertura; depende_de expressa ordem topológica linear (apenas seq anteriores); a primeira tarefa da cadeia (menor seq, depende_de vazio) DEVE ter auto_start=true — plano aprovado inicia sem intervenção manual; as demais usam auto_start=false (a ordem de despacho é governada por dependências + retomada automática dos dependentes na conclusão da dependência); se requerAgenteDedicado=false, nenhuma tarefa pode ter executor "agente-projeto"; alvo indicativo de 8 a 15 tarefas macro agrupadas por capacidade de sistema.',
+    instructions: 'Responda somente com um JSON único, sem texto ao redor. Forma "plano" (informação suficiente): {"kind":"plano","classificacaoSistema":"100% crud|misto|predominantemente custom","requerAgenteDedicado":true|false,"requisitos":[{"id":"REQ-F-001","texto":"...","origem":"seção/trecho da spec","classificacao":"crud|custom|lacuna"}],"especificacaoCrud":{"entidades":[{"nome":"...","campos":["..."],"mascarasValidacoes":["..."],"menu":"..."}],"observacoes":"..."},"funcionalidades":[{"slug":"kebab-case","nome":"...","descricao":"opcional"}],"tarefas":[{"seq":1,"titulo":"...","objetivo":"...","escopo":"...","aceite":["..."],"requisitos":["REQ-F-001"],"executor":"biblioteca-global|agente-projeto","depende_de":[],"auto_start":true|false,"risco":"baixo|medio|alto","funcionalidade":"<slug kebab-case declarado em funcionalidades>"}],"matrizCobertura":[{"req":"REQ-F-001","cobertoPor":"tarefa:1|crud:entidade|fora_de_fase","justificativa":"..."}],"lacunas":["..."],"lacunasBiblioteca":[{"funcionalidade":"...","req":"REQ-F-009","contexto":"por que a biblioteca não cobre"}],"riscos":["..."],"foraDeFase":[{"req":"...","motivo":"..."}]}. Forma "perguntas" (somente se faltar informação DECISÓRIA — não presuma): {"kind":"perguntas","resumo":"entendimento atual","perguntas":["..."]} com no máximo 8 perguntas numeradas. Regras: TODO requisito do inventário deve aparecer na matrizCobertura; depende_de expressa ordem topológica linear (apenas seq anteriores); a primeira tarefa da cadeia (menor seq, depende_de vazio) DEVE ter auto_start=true — plano aprovado inicia sem intervenção manual; as demais usam auto_start=false (a ordem de despacho é governada por dependências + retomada automática dos dependentes na conclusão da dependência); se requerAgenteDedicado=false, nenhuma tarefa pode ter executor "agente-projeto"; alvo indicativo de 8 a 15 tarefas macro agrupadas por capacidade de sistema. AGRUAMENTO POR FUNCIONALIDADES: VOCÊ decide o agrupamento — pode colocar TODAS as tarefas do plano em uma ÚNICA funcionalidade ou dividir em VÁRIAS quando o projeto for grande; critério sugerido é a mesma lógica da granularidade (capacidade de sistema/feature): funcionalidade pequena demais vira ruído e grande demais vira monólito de deploy. Toda tarefa deve pertencer a exatamente UMA funcionalidade declarada na lista "funcionalidades" (campo "funcionalidade", slug kebab-case), sem tarefas órfãs e sem funcionalidades declaradas sem nenhuma tarefa; a lista pode ser vazia apenas se NENHUMA tarefa declarar o campo (plano avulso).',
   },
   {
     key: "dev.resultado_execucao",

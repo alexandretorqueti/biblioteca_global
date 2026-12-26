@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest"
+
+
+type ValidadorAjv = ((data: unknown) => boolean) & { errors?: Array<{ instancePath?: string; message?: string }> | null }
+// ajv v6 é dependência transitiva do monorepo (via ESLint); sem tipos próprios.
+const AjvCtor: new (options: Record<string, unknown>) => ValidadorAjv = require("ajv").default ?? require("ajv")
 import { getTableConfig } from "drizzle-orm/mysql-core"
 import { promptsAgentes } from "../schema"
 import { PROMPTS_AGENTES_SEED } from "../seed-prompts"
@@ -211,5 +216,75 @@ describe("monitor.verificacao_pos_deploy no catálogo (defeito confirmado pela v
   it("texto do catálogo ensina o protocolo de conclusão ::DONE:: (migration 0137)", () => {
     expect(entry!.prompt).toContain("::DONE::")
     expect(entry!.prompt).toContain("VEREDITO: CONSISTENTE | INCONGRUENTE | INCONCLUSIVO")
+  })
+})
+
+
+describe("contrato geracao.plano_ou_perguntas — agrupamento por funcionalidades (task-p2-1363)", () => {
+  const contrato = outputContractDefault("geracao.plano_ou_perguntas")!
+  // AJV v6 valida um JSON-Schema draft-07; os schemas dos contratos são declarativos e portáveis.
+  const ajv = new AjvCtor({ allErrors: true }) as { compile: (schema: unknown) => ((data: unknown) => boolean) & { errors?: null | Array<{ instancePath?: string; message?: string }> } }
+  // oneOf com duas formas "objeto": AJV v6 só preenche `errors` quando a última
+  // alternativa avaliada falha por tipo — o contrato não satisfaz esse cenário de
+  // reportabilidade, então a rejeição abaixo é verificada pelo retorno do validador.
+  const validarPlano = ajv.compile(contrato.schema as Record<string, unknown>)
+
+  it("forma plano declara funcionalidades obrigatória e tarefa referenciando slug", () => {
+    const oneOf = (contrato.schema as { oneOf: { required: string[]; properties: Record<string, any> }[] }).oneOf
+    const plano = oneOf.find((form) => form.required.includes("classificacaoSistema"))!
+    expect(plano.required).toContain("funcionalidades")
+    const func = plano.properties.funcionalidades as { type: string; items: { required: string[]; properties: Record<string, any> } }
+    expect(func.type).toBe("array")
+    expect(func.items.required).toEqual(["slug", "nome"])
+    expect(Object.keys(func.items.properties)).toEqual(expect.arrayContaining(["slug", "nome", "descricao"]))
+    // padrão kebab-case no schema do item da lista e na propriedade da tarefa.
+    expect(String((func.items.properties.slug as { pattern?: RegExp | string }).pattern ?? "")).toMatch(/a-z0-9/)
+    const tarefasItem = plano.properties.tarefas as { items: { required: string[]; properties: Record<string, any> } }
+    expect(tarefasItem.items.properties.funcionalidade).toBeDefined()
+  })
+
+  it("exemplo do contrato valida o JSON-Schema COM funcionalidades declaradas e referenciadas", () => {
+    const exemplo = contrato.example as { kind: string; funcionalidades?: unknown[]; tarefas?: Array<Record<string, unknown>> }
+    expect(exemplo.kind).toBe("plano")
+    expect(Array.isArray(exemplo.funcionalidades) && (exemplo.funcionalidades?.length ?? 0) > 0).toBe(true)
+    for (const tarefa of exemplo.tarefas ?? []) {
+      const slug = String(tarefa.funcionalidade ?? "")
+      expect(slug).toMatch(/^[a-z0-9]+(-[a-z0-9]+)*$/)
+      expect((exemplo.funcionalidades as Array<{ slug: string }>).some((f) => f.slug === slug)).toBe(true)
+    }
+    expect(validarPlano(contrato.example)).toBe(true)
+  })
+
+  it("rejeita um plano sem a lista funcionalidades obrigatória na forma plano", () => {
+    const clone = JSON.parse(JSON.stringify(contrato.example)) as Record<string, any>
+    delete clone.funcionalidades   // campo obrigatório da nova forma → rejeição esperada.
+    expect(validarPlano(clone)).toBe(false)
+  })
+
+  it("instruções do contrato ensinam a decisão de agrupamento (1-vs-N grupos, agent-driven)", () => {
+    const instrucoes = outputContractDefault("geracao.plano_ou_perguntas")!.instructions
+    expect(instrucoes).toContain("AGRUAMENTO POR FUNCIONALIDADES")
+    expect(instrucoes).toMatch(/VOCÊ decide o agrupamento/)
+    expect(instrucoes).toMatch(/ÚNICA funcionalidade ou dividir em VÁRIAS quando o projeto for grande/)
+    expect(instrucoes).toMatch(/exatamente UMA funcionalidade declarada/)
+    expect(instrucoes).toMatch(/sem tarefas órfãs/)
+  })
+
+  it("prompt da situação geracao_plano_macro_projeto ensina o critério de capacidade de sistema", () => {
+    const prompt = AGENT_PROMPT_CATALOG.find((item) => item.key === "geracao.plano_macro_projeto")!
+    expect(prompt.prompt).toContain("AGRUPAMENTO das tarefas do plano em FUNCIONALIDADES")
+    expect(prompt.prompt).toMatch(/capacidade de sistema\/feature — a mesma lógica do alvo de 8 a 15 tarefas macro/)
+    // Regra espelha o snapshot bundled (sincronia catálogo × generated sem drift).
+    expect(BUNDLED_PROMPT_DEFAULTS["geracao.plano_macro_projeto"].text).toBe(prompt.prompt)
+  })
+
+  it("contrato analista.plano_ou_perguntas permanece intocado (análise normal não ganha funcionalidades)", () => {
+    const analista = outputContractDefault("analista.plano_ou_perguntas")!
+    const oneOf = (analista.schema as { oneOf: Array<{ required?: string[]; properties?: Record<string, unknown> }> }).oneOf
+    for (const forma of oneOf) {
+      expect(forma.required ?? []).not.toContain("funcionalidades")
+      expect(Object.keys(forma.properties ?? {})).not.toContain("funcionalidades")
+    }
+    expect(analista.instructions).not.toContain("AGRUAMENTO POR FUNCIONALIDADES")
   })
 })
