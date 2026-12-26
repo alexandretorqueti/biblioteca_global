@@ -5,12 +5,14 @@ Contrato dos endpoints das verificações pós-deploy do Monitor
 tela "Verificações pós-deploy" do app do Motor. Subtarefa 2198 (backend);
 a tela (frontend) é responsabilidade de outra subtarefa da mesma task.
 Refazer humano: tarefa refazer-verificacao-posdeploy-1, subtarefa 2383.
+Ampliação do refazer para `'inconclusive'`: task-p2-1362 (decisão 11).
 
 **GETs somente leitura; POST mutável.** As duas rotas GET são SELECT puro;
 nenhum segredo é exposto (além das colunas de auditoria das tabelas
 `motor_postdeploy_verifications`, `deploy_batches`, `deploy_requests` e
 `tarefas`). A única rota que escreve é o POST `.../:id/refazer`
-(transição failed→pending + outbox + operation log na MESMA transação),
+(transição failed/inconclusive→pending + outbox + operation log na MESMA
+transação),
 restrita a **admin/gerente** — operador permanece somente-leitura nas três
 rotas. Autenticação: guards JWT/ProjectScope/Roles já aplicados pelo
 `@Controller('gerenteagentes')`; `@Roles('admin', 'gerente', 'operador')` nos
@@ -84,6 +86,14 @@ GETs e `@Roles('admin', 'gerente')` no POST.
    criada pelo clique, não ao batch) casa no mesmo tick como rede de segurança
    se o processo morrer antes da entrega. Não há, portanto, estado "refazer
    indisponível por idade do lote".
+11. **Refazer também no inconclusivo (decisão registrada, task-p2-1362).** O
+   botão "refazer" e o endpoint passaram a aceitar `status IN ('failed',
+   'inconclusive')`. Justificativa: veredito `inconclusive` é por definição
+   não-terminativo (sessão morta/timeout/orçamento — classe c6e66bd7), enquanto
+   `consistent`/`incongruent` são conclusões reais que não devem ser descartadas
+   por um clique. `retry_count` e `verdict_json` continuam preservados (mesma
+   semântica do failed); o predicate `HUMAN_REDO_SQL` e o claim CAS não
+   dependem do status anterior, então nenhuma mudança no motor foi necessária.
 
 ## Endpoints
 
@@ -181,21 +191,22 @@ Notas do payload:
 ### POST `/api/gerenteagentes/motor-v3/verificacoes-pos-deploy/:id/refazer`
 
 Única rota MUTÁVEL das verificações pós-deploy — botão "refazer" da tela nas
-linhas com status `'failed'`. Roles: **admin/gerente** (operador → negado;
+linhas com status `'failed'` OU `'inconclusive'` (task-p2-1362). Roles:
+**admin/gerente** (operador → negado;
 decisão registrada na decisão 7). Respostas:
 
 | Situação | HTTP |
 |---|---|
-| Sucesso (linha estava `failed`) | 201 |
+| Sucesso (linha estava `failed` ou `inconclusive`) | 201 |
 | Id não existe | 404 |
-| Status != `failed` (nenhum write acontece) | 409 |
+| Status nem `failed` nem `inconclusive` (nenhum write acontece) | 409 |
 | `id` não inteiro > 0 | 400 |
 
 Na MESMA transação da requisição:
 
 1. Tranca a linha (`SELECT ... FOR UPDATE`) e valida o estado; clique duplo
    concorrente se serializa no lock (o segundo recebe 409);
-2. Transiciona `failed`→`pending` preservando `retry_count` e `verdict_json`
+2. Transiciona `failed`/`inconclusive`→`pending` preservando `retry_count` e `verdict_json`
    (histórico de retries é trilha de auditoria — zerar enganaria o gate de
    exaustão); nenhuma migration nova, nenhum ENUM tocado;
 3. Publica mensagem canônica de retry no outbox COM destino explícito na fila
@@ -248,9 +259,10 @@ decisão 8, sem intervenção manual.
 
 Fluxo completo demonstrado contra MySQL real (scratch) e specs:
 
-1. `failed` na tela → botão "refazer" visível SOMENTE em linha `failed` e POST
+1. `failed`/`inconclusive` na tela → botão "refazer" visível em linha `failed`
+   OU `inconclusive` (task-p2-1362) e POST
    na rota (`screens/__tests__/VerificacoesPosDeployScreen.test.tsx`, 21/21);
-2. endpoint → transação `failed→pending` + INSERT no outbox
+2. endpoint → transação `failed/inconclusive→pending` + INSERT no outbox
    (`destination_queue='motor.postdeploy'`, `timestamp NOW()`) + registro em
    `motor_operation_log` (phase `'action'`, reason_code
    `'postdeploy_manual_refazer'`, ator + evidência; 409/404 não escrevem) —

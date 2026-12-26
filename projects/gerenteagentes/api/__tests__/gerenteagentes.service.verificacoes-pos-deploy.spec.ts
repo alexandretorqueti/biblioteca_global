@@ -571,7 +571,7 @@ describe('GerenteAgentesService — POST refazer verificação pós-deploy (subt
     // (2) UPDATE: só status/updated_at — retry_count e verdict_json NUNCA no SET
     const update = primeiraChamada(chamadas, /^ ?UPDATE motor_postdeploy_verifications/i);
     expect(update.sql).toContain("status = 'pending'");
-    expect(update.sql).toContain("AND status = 'failed'");
+    expect(update.sql).toContain("AND status IN ('failed', 'inconclusive')");
     expect(update.sql).not.toMatch(/retry_count/i);
     expect(update.sql).not.toMatch(/verdict_json/i);
 
@@ -619,6 +619,30 @@ describe('GerenteAgentesService — POST refazer verificação pós-deploy (subt
     expect(bytes).toBeLessThanOrEqual(200);
     // início (prefixo lido pelo predicate HUMAN_REDO_SQL) preservado
     expect(resultado.mensagem.executionId.startsWith('postdeploy-refazer-')).toBe(true);
+  });
+
+  it('inconclusive é refazível (task-p2-1362): mesma transição →pending com outbox e auditoria', async () => {
+    const { service, chamadas } = novoServicoComTx({
+      linha: { ...linhaFailedPadrao, status: 'inconclusive' },
+      tarefaPrimaria: { task_id: 'task-p2-1362' },
+    });
+
+    const resultado = await service.refazerVerificacaoPosDeploy(431, atorTeste);
+
+    expect(resultado).toMatchObject({
+      id: 431,
+      status: 'pending',
+      retry_count: 2,
+      mensagem: {
+        taskId: 'task-p2-1362',
+        fila: 'motor.postdeploy',
+        executionId: 'postdeploy-refazer-batch-20261215-a-2',
+      },
+    });
+    const update = primeiraChamada(chamadas, /^ ?UPDATE motor_postdeploy_verifications/i);
+    expect(update.sql).toContain("AND status IN ('failed', 'inconclusive')");
+    expect(chamadasPor(/INSERT INTO motor_outbox/i, chamadas)).toHaveLength(1);
+    expect(chamadasPor(/INSERT INTO motor_operation_log/i, chamadas)).toHaveLength(1);
   });
 
   it('409 quando status != failed — NENHUM write (update/outbox/operation log) acontece', async () => {

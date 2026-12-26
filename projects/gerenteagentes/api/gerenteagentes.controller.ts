@@ -524,7 +524,7 @@ export class GerenteAgentesController {
   // da tarefa citava '/api/gerenteagentes/motor/...' mas a convenção vigente é
   // motor-v3/; decisão documentada em docs/VERIFICACOES-POS-DEPLOY-UI.md.
   // GETs são somente leitura (SELECT); o POST .../refazer escreve (transição
-  // failed→pending + outbox + operation log na mesma transação). Guards
+  // failed/inconclusive→pending + outbox + operation log na mesma transação). Guards
   // JWT/ProjectScope/Roles do @Controller.
   // ============================================================================
 
@@ -558,12 +558,13 @@ export class GerenteAgentesController {
 
   /**
    * Refazer (botão "refazer" da tela) — única rota MUTÁVEL das verificações
-   * pós-deploy (refazer-verificacao-posdeploy-1, subtarefa 2383): transiciona
-   * 'failed'→'pending' e re-enfileira na fila dedicada motor.postdeploy na
-   * mesma transação (payload canônico DEPLOY_BATCH_SUCCEEDED retry:true).
+   * pós-deploy (refazer-verificacao-posdeploy-1, subtarefa 2383; ampliada a
+   * 'inconclusive' na task-p2-1362): transiciona 'failed'/'inconclusive'→
+   * 'pending' e re-enfileira na fila dedicada motor.postdeploy na mesma
+   * transação (payload canônico DEPLOY_BATCH_SUCCEEDED retry:true).
    * Roles: apenas admin/gerente (operador permanece somente-leitura — decisão
    * registrada em docs/VERIFICACOES-POS-DEPLOY-UI.md). Respostas: 201 sucesso,
-   * 404 inexistente, 409 status != 'failed'.
+   * 404 inexistente, 409 status nem 'failed' nem 'inconclusive'.
    */
   @Post('motor-v3/verificacoes-pos-deploy/:id/refazer')
   @Roles('admin', 'gerente')

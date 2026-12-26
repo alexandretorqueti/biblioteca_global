@@ -1477,14 +1477,16 @@ export class GerenteAgentesService {
 
   /**
    * POST motor-v3/verificacoes-pos-deploy/:id/refazer — refazer humano de uma
-   * verificação pós-deploy 'failed' (tela Verificações pós-deploy: botão
-   * "refazer" nas linhas em falha). Na MESMA transação (atomicidade
+   * verificação pós-deploy 'failed' OU 'inconclusive' (tela Verificações
+   * pós-deploy: botão "refazer" nas linhas em falha ou inconclusivas —
+   * ampliação a 'inconclusive' na task-p2-1362). Na MESMA transação (atomicidade
    * fato+evento, padrão criarTarefa):
    *
    *  1. tranca a linha (SELECT ... FOR UPDATE) — clique duplo concorrente: o
    *     segundo vê 'pending' e recebe 409, nenhum estado é escrito duas vezes;
-   *  2. 404 se o id não existe; 409 se status != 'failed' (sem alterar nada);
-   *  3. failed→pending PRESERVANDO retry_count e verdict_json (retry_count é
+   *  2. 404 se o id não existe; 409 se status não é 'failed' nem 'inconclusive'
+   *     (sem alterar nada);
+   *  3. failed/inconclusive→pending PRESERVANDO retry_count e verdict_json (retry_count é
    *     histórico — zerar enganaria o gate de exaustão; veredito antigo vive
    *     como trilha de auditoria e é sobrescrito pelo novo no persist final).
    *     Nenhum ENUM/coluna nova: nenhuma migration (decisão da subtarefa);
@@ -1553,9 +1555,12 @@ export class GerenteAgentesService {
       const row = selLinhas[0];
       if (!row) throw new NotFoundException('Verificação pós-deploy não encontrada');
       const statusAnterior = String(row.status ?? '');
-      if (statusAnterior !== 'failed') {
+      // task-p2-1362: 'inconclusive' passou a ser refazível junto com 'failed'
+      // (botão "Refazer" também no inconclusivo). Veredito inconclusivo é por
+      // definição não-terminativo — o refazer re-executa a verificação.
+      if (statusAnterior !== 'failed' && statusAnterior !== 'inconclusive') {
         throw new ConflictException(
-          `Só é possível refazer verificação com status 'failed' (estado atual: '${statusAnterior}').`,
+          `Só é possível refazer verificação com status 'failed' ou 'inconclusive' (estado atual: '${statusAnterior}').`,
         );
       }
       const batchId = String(row.batch_id ?? '');
@@ -1581,14 +1586,14 @@ export class GerenteAgentesService {
           : batchId;
       const taskId = GerenteAgentesService.truncarIdUtf8(taskRaw, 100);
 
-      // 3) failed→pending com guarda de estado no WHERE (defesa em profundidade
-      //    contra qualquer corrida fora da tranca) — retry_count e verdict_json
-      //    intencionalmente NÂO citados no SET: são preservados.
+      // 3) failed/inconclusive→pending com guarda de estado no WHERE (defesa em
+      //    profundidade contra qualquer corrida fora da tranca) — retry_count e
+      //    verdict_json intencionalmente NÂO citados no SET: são preservados.
       const [upd] = await tx.execute(sql`
         UPDATE motor_postdeploy_verifications
            SET status = 'pending', updated_at = NOW()
          WHERE id = ${id}
-           AND status = 'failed'
+           AND status IN ('failed', 'inconclusive')
       `);
       const affected = Number(
         (upd as unknown as { affectedRows?: number } | undefined)?.affectedRows ?? 0,
