@@ -11,6 +11,13 @@
  *
  * Regras de tolerância idênticas ao parser do motor: lacunas/lacunasBiblioteca/
  * riscos/foraDeFase ausentes → []; demais campos são obrigatórios.
+ *
+ * task-p2-1363 (subtarefa 1): campo OPCIONAL `funcionalidades` no plano e
+ * `funcionalidade` (slug) por tarefa — agrupamento das tarefas da geração em
+ * funcionalidades (entidade GF1, docs/FUNCIONALIDADE-ENTIDADE-E-DEPLOY-POR-BLOCO.md).
+ * Ausente em todas as tarefas → plano avulso (legados intactos); tudo-ou-nada quando
+ * presente. A validação aqui é espelho aditivo; o parser canônico do motor será
+ * atualizado na subtarefa irmã correspondente.
  */
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON de contrato é dinâmico;
@@ -37,6 +44,19 @@ export interface MacroEntidadePlano {
   menu?: string;
 }
 
+/**
+ * Agrupamento opcional de tarefas do plano em funcionalidades (tarefa
+ * task-p2-1363 / subtarefa 1): o agente que monta o plano declara as
+ * funcionalidades e cada tarefa referencia exatamente uma. Ausente em TODAS as
+ * tarefas → plano avulso (comportamento legado intacto); presente em apenas
+ * parte das tarefas → violação (contrato tudo-ou-nada).
+ */
+export interface MacroFuncionalidadePlano {
+  slug: string;
+  nome: string;
+  descricao?: string;
+}
+
 export interface MacroTarefaPlano {
   seq: number;
   titulo: string;
@@ -48,6 +68,8 @@ export interface MacroTarefaPlano {
   depende_de: number[];
   auto_start: boolean;
   risco: 'baixo' | 'medio' | 'alto';
+  /** Slug da funcionalidade declarada no plano; opcional (planos legados/avulsos). */
+  funcionalidade?: string;
 }
 
 export interface MacroCoberturaPlano {
@@ -74,6 +96,8 @@ export interface MacroPlanoValidado {
   lacunasBiblioteca: MacroLacunaBibliotecaPlano[];
   riscos: string[];
   foraDeFase: Array<{ req: string; motivo: string }>;
+  /** Agrupamento por funcionalidades; ausente em planos avulsos/legados. */
+  funcionalidades?: MacroFuncionalidadePlano[];
 }
 
 const CLASSIFICACOES_SISTEMA = ['100% crud', 'misto', 'predominantemente custom'] as const;
@@ -81,6 +105,10 @@ const CLASSIFICACOES_REQ = ['crud', 'custom', 'lacuna'] as const;
 const EXECUTORES = ['biblioteca-global', 'agente-projeto'] as const;
 const RISCOS = ['baixo', 'medio', 'alto'] as const;
 const REQ_ID_PATTERN = /^REQ-[A-Z0-9_-]+$/;
+/** Kebab-case do slug de funcionalidade — mesmo padrão das feature-slug do motor
+ * (gerenteagentes.service.ts, entidade `funcionalidades`: letras minúsculas,
+ * números e hífen entre segmentos alfanuméricos). */
+const FUNCIONALIDADE_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 function violation(message: string): never {
   throw new PlanoMacroInvalidoError(message);
@@ -172,7 +200,15 @@ export function validarPlanoMacro(value: unknown): MacroPlanoValidado {
     if (typeof item.auto_start !== 'boolean') violation(`tarefa ${seq}: auto_start deve ser booleano`);
     const risco = RISCOS.find((entry) => entry === item.risco);
     if (!risco) violation(`tarefa ${seq}: risco deve ser baixo|medio|alto`);
-    return { seq, titulo, objetivo, escopo, aceite, requisitos: requisitosTarefa, executor, depende_de: dependeDe, auto_start: item.auto_start, risco };
+    // Campo opcional `funcionalidade`: ausente em TODAS as tarefas → plano avulso
+    // (comportamento atual); presente em apenas parte → violação tudo-ou-nada,
+    // verificada abaixo junto da validação das funcionalidades declaradas.
+    const funcionalidadeTarefa = nonEmptyString(item.funcionalidade);
+    return {
+      seq, titulo, objetivo, escopo, aceite, requisitos: requisitosTarefa, executor,
+      depende_de: dependeDe, auto_start: item.auto_start, risco,
+      ...(funcionalidadeTarefa ? { funcionalidade: funcionalidadeTarefa } : {}),
+    };
   });
 
   // Regras cruzadas do contrato (§5): ordem topológica linear e agente dedicado.
@@ -215,6 +251,52 @@ export function validarPlanoMacro(value: unknown): MacroPlanoValidado {
     }
   }
 
+  // ---- Agrupamento por funcionalidades (opcional; contrato tudo-ou-nada) ----
+  // Plano sem o campo em NENHUMA tarefa → plano avulso, comportamento atual.
+  // Com pelo menos uma referência → toda tarefa deve declarar e cada referência
+  // deve existir na lista declarada; toda funcionalidade declarada precisa de
+  // ao menos uma tarefa (sem órfãs).
+  // Gatilho do modo agrupado: alguma tarefa declara `funcionalidade`, ou a
+  // lista top-level foi informada com ao menos uma entrada. Lista vazia +
+  // nenhuma referência → plano avulso (legado intacto).
+  const listaDeclaradaNaoVazia = Array.isArray(parsed.funcionalidades) && parsed.funcionalidades.length > 0;
+  const temReferencia = tarefas.some((tarefa) => tarefa.funcionalidade !== undefined) || listaDeclaradaNaoVazia;
+  let funcionalidades: MacroFuncionalidadePlano[] | undefined;
+  if (temReferencia) {
+    if (tarefas.some((tarefa) => tarefa.funcionalidade === undefined)) {
+      violation('plano com agrupamento por funcionalidades: todas as tarefas devem referenciar "funcionalidade" (contrato tudo-ou-nada — mistura de tarefas com e sem o campo é inválida)');
+    }
+    if (!Array.isArray(parsed.funcionalidades)) violation('plano com tarefas agrupadas exige a lista "funcionalidades" no plano');
+    funcionalidades = [];
+    const slugsVistos = new Set<string>();
+    for (const item of parsed.funcionalidades!) {
+      if (!isRecord(item)) violation(`entrada ${funcionalidades.length + 1} da lista funcionalidades inválida`);
+      const slug = nonEmptyString(item.slug);
+      if (!slug) violation(`funcionalidade ${funcionalidades.length + 1}: slug é obrigatório`);
+      if (!FUNCIONALIDADE_SLUG_PATTERN.test(slug)) {
+        violation(`funcionalidade ${slug}: slug deve ser kebab-case ([a-z0-9]+(-[a-z0-9]+)*, ex.: cadastro-clientes)`);
+      }
+      if (slugsVistos.has(slug)) violation(`funcionalidade duplicada na lista: ${slug}`);
+      slugsVistos.add(slug);
+      const nome = nonEmptyString(item.nome);
+      if (!nome) violation(`funcionalidade ${slug}: nome é obrigatório (não-vazio)`);
+      if (nome.length > 200) violation(`funcionalidade ${slug}: nome deve ter no máximo 200 caracteres`);
+      const descricao = nonEmptyString(item.descricao);
+      funcionalidades.push({ slug, nome, ...(descricao ? { descricao } : {}) });
+    }
+    for (const tarefa of tarefas) {
+      const referencia = tarefa.funcionalidade;
+      if (referencia === undefined || !slugsVistos.has(referencia)) {
+        violation(`tarefa ${tarefa.seq}: referencia funcionalidade inexistente (${referencia ?? 'ausente'}) — toda tarefa do plano agrupado deve referenciar exatamente uma funcionalidade declarada`);
+      }
+    }
+    for (const func of funcionalidades!) {
+      if (!tarefas.some((tarefa) => tarefa.funcionalidade === func.slug)) {
+        violation(`funcionalidade "${func.slug}" está órfã: declarada sem nenhuma tarefa vinculada`);
+      }
+    }
+  }
+
   const lacunasBiblioteca: MacroLacunaBibliotecaPlano[] = (Array.isArray(parsed.lacunasBiblioteca) ? parsed.lacunasBiblioteca : []).map((item: unknown, index: number) => {
     if (!isRecord(item)) violation(`lacunasBiblioteca ${index + 1} inválida`);
     const funcionalidade = nonEmptyString(item.funcionalidade);
@@ -243,6 +325,7 @@ export function validarPlanoMacro(value: unknown): MacroPlanoValidado {
     lacunasBiblioteca,
     riscos: stringArray(parsed.riscos, 'riscos'),
     foraDeFase,
+    ...(funcionalidades !== undefined ? { funcionalidades: [...funcionalidades] } : {}),
   };
 }
 
