@@ -216,8 +216,8 @@ describe("OperationMapCanvas — responsividade", () => {
     ]
     renderCanvas(tarefas as FlowTask[], 480)
 
-    // O botão de filtros deve estar presente
-    expect(screen.getByText("Filtros")).toBeInTheDocument()
+    // O botão de filtros deve estar presente (barra aberta por padrão → estado "Ocultar filtros")
+    expect(screen.getByText("Ocultar filtros")).toBeInTheDocument()
 
     // O marcador da tarefa deve estar presente e clicável
     const marker = screen.getByTestId("operation-map-task-1")
