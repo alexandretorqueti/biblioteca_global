@@ -1310,6 +1310,29 @@ export default function OperationMapScreen() {
           const ids = [...new Set([...(detail?.task?.dependsOnTaskIds ?? []), ...(selected.dependsOnTaskIds ?? [])].map(Number).filter((n) => Number.isSafeInteger(n) && n > 0 && n !== selected.id))].sort((a, b) => a - b)
           return ids.map((id) => ({ id, titulo: tasks.find((t) => Number(t.id) === id)?.titulo ?? "" }))
         })()
+    // Bloco "Propriedades" (task-p2-1371/5): fatos persistidos antes invisíveis
+    // (subtarefa 1 normalizou em tarefas-com-status e motor-detail). Precedência
+    // detalhe → lista, a mesma dos demais blocos do resumo; sem chamada nova.
+    // `pausada` reflete o clique otimista do botão único (subtarefa 3) e a fonte
+    // canônica do backend (`paused_at != null`). Campos com exibição própria
+    // (dependências, projeto de origem, status, descrição) não se duplicam aqui.
+    const factPausada = detail?.task?.pausada ?? selected?.pausada ?? null
+    const factPausedAt = detail?.task?.pausedAt ?? selected?.pausedAt ?? null
+    const pausadaExibida = factPausada ?? status === "paused"
+    const autoStartExibido = detail?.task?.autoStart ?? selected?.autoStart ?? null
+    const urgenteExibido = detail?.task?.urgente ?? selected?.urgente ?? null
+    const maxReworkExibido = detail?.task?.maxRework ?? selected?.maxRework ?? null
+    const hardTimeoutExibido = detail?.task?.hardTimeoutMs ?? selected?.hardTimeoutMs ?? null
+    const bootRetryExibido = detail?.task?.bootRetryCount ?? selected?.bootRetryCount ?? null
+    const externalIdExibido = detail?.task?.externalId ?? selected?.externalId ?? null
+    const tipoExibido = detail?.task?.tipo ?? selected?.tipo ?? null
+    const funcionalidadeIdExibida = detail?.task?.funcionalidadeId ?? selected?.funcionalidadeId ?? null
+    // Nome da funcionalidade vem do estado já carregado por loadTasks (GET
+    // /funcionalidades); id sem nome resolvido exibe `#<id>` em vez de sumir.
+    const funcionalidadeExibida = funcionalidadeIdExibida != null
+      ? funcionalidades.find((fn) => Number(fn.id) === Number(funcionalidadeIdExibida))?.nome ?? `#${funcionalidadeIdExibida}`
+      : null
+    const simNao = (valor: boolean | null) => valor == null ? "—" : valor ? "Sim" : "Não"
 
     return (
       <Stack spacing={1.5}>
@@ -1324,6 +1347,31 @@ export default function OperationMapScreen() {
             ))}
           </Stack>
         )}
+        <Paper variant="outlined" sx={{ p: 1.25 }} data-testid="task-propriedades">
+          <Typography variant="subtitle2" fontWeight={700} sx={{ mb: .75 }}>Propriedades da tarefa</Typography>
+          <Stack direction="row" spacing={.5} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mb: .5 }}>
+            <Tooltip title={pausadaExibida && factPausedAt ? `Pausada desde ${formatarDataHora(factPausedAt, timezone)}`: "Estado derivado de paused_at (fonte única do backend)"}>
+              <Chip size="small" data-testid="task-prop-pausada" color={pausadaExibida ? "warning" : "default"} label={pausadaExibida ? `Pausada${factPausedAt ? ` desde ${formatarDataHora(factPausedAt, timezone)}` : ""}` : "Não pausada"} />
+            </Tooltip>
+            <Chip size="small" variant="outlined" data-testid="task-prop-autostart" label={`Início automático: ${simNao(autoStartExibido)}`} />
+            <Chip size="small" data-testid="task-prop-urgente" variant={urgenteExibido ? "filled" : "outlined"} color={urgenteExibido ? "error" : "default"} label={`Urgente: ${simNao(urgenteExibido)}`} />
+            <Chip size="small" variant="outlined" data-testid="task-prop-tipo" label={`Tipo: ${tipoExibido ?? "—"}`} />
+          </Stack>
+          <Stack direction="row" spacing={.5} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Tooltip title="Limite de tentativas de retrabalho por subtarefa (max_rework)">
+              <Chip size="small" variant="outlined" data-testid="task-prop-max-rework" label={`Máx. de retrabalho: ${maxReworkExibido ?? "—"}`} />
+            </Tooltip>
+            <Tooltip title="Tempo máximo rígido por execução (hard_timeout_ms)">
+              <Chip size="small" variant="outlined" data-testid="task-prop-hard-timeout" label={`Timeout rígido: ${hardTimeoutExibido != null ? formatDuration(hardTimeoutExibido / 1000) : "—"}`} />
+            </Tooltip>
+            <Chip size="small" data-testid="task-prop-boot" variant={(bootRetryExibido ?? 0) > 0 ? "filled" : "outlined"} color={(bootRetryExibido ?? 0) > 0 ? "warning" : "default"} label={`Tentativas de boot: ${bootRetryExibido ?? 0}`} />
+            <Chip size="small" variant="outlined" data-testid="task-prop-funcionalidade" label={`Funcionalidade: ${funcionalidadeExibida ?? "—"}`} />
+            <Chip size="small" variant="outlined" data-testid="task-prop-external-id" sx={{ "& .MuiChip-label": { fontFamily: "monospace" } }} label={`ID externo: ${externalIdExibido || "—"}`} />
+          </Stack>
+          <Typography variant="caption" display="block" color="text.secondary" data-testid="task-prop-datas" sx={{ mt: .5 }}>
+            Criada em {selected?.createdAt ? formatarDataHora(selected.createdAt, timezone) : "—"} · Atualizada em {selected?.updatedAt ? formatarDataHora(selected.updatedAt, timezone) : "—"}
+          </Typography>
+        </Paper>
         {blockInfo && !isMergeConflict && <Alert severity="error"><b>Bloqueio:</b> {blockInfo.excerpt || blockInfo.kind || detail?.task?.errorMessage}</Alert>}
         {isMergeConflict && conflictData && (
           <Alert severity="error" sx={{ p: 1.5 }}>
