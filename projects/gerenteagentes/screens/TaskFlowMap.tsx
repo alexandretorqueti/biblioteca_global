@@ -200,6 +200,22 @@ export interface FlowTask {
   capacityWait?: CapacityWaitProjection | null
   /** Vínculo com funcionalidade (tarefa 1221): dirige os quadros dinâmicos. */
   funcionalidadeId?: number | null
+  /**
+   * Propriedades persistidas da tarefa que antes não apareciam em lugar nenhum
+   * (task-p2-1371, subtarefa 2). Vêm de `tarefas-com-status`/motor-detail e são
+   * preservadas pelo merge do canal map; `pausada` é derivada de
+   * `pausedAt != null` — o visual da bolinha/detalhe (subtarefas 3/4) consome
+   * estes campos, aqui a camada de dados apenas os declara e transporta.
+   */
+  pausada?: boolean | null
+  pausedAt?: string | null
+  autoStart?: boolean | null
+  urgente?: boolean | null
+  maxRework?: number | null
+  hardTimeoutMs?: number | null
+  externalId?: string | null
+  tipo?: string | null
+  bootRetryCount?: number | null
 }
 
 export interface MotorActivity {
