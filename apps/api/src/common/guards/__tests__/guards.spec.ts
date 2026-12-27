@@ -56,6 +56,9 @@ function makeRepo(scope: ResolvedScope | undefined): AuthRepository {
     markVerificationUsed: async () => undefined,
     findConsentimentoAtual: async () => undefined,
     registrarConsentimento: async () => undefined,
+    // Adições da tarefa "Token de acesso para IA" (S3) — guards não usam.
+    findProjetoAtivoPorSlug: async () => undefined,
+    garantirVinculoAdmin: async () => undefined,
   }
 }
 

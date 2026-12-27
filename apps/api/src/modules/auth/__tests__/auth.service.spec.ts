@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { randomBytes } from "node:crypto"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import {
   BadRequestException,
@@ -227,6 +228,32 @@ class FakeAuthRepository implements AuthRepository {
   async registrarConsentimento(row: { usuarioId: number; versaoPolitica: string; ip: string | null }): Promise<void> {
     this.consentimentos.push({ ...row, data: new Date() })
   }
+
+  // ── Token de acesso para IA (tarefa task-p1-1368, S3) ────────────────
+
+  /** Contagem de chamadas idempotentes do pivot na troca. */
+  vinculosGarantidos = 0
+
+  async findProjetoAtivoPorSlug(
+    slug: string,
+  ): Promise<{ id: number; nome: string; slug: string } | undefined> {
+    const projeto = this.projetos.find((p) => p.slug === slug && p.ativo)
+    return projeto
+      ? { id: projeto.id, nome: projeto.nome, slug: projeto.slug }
+      : undefined
+  }
+
+  async garantirVinculoAdmin(usuarioId: number, projetoId: number): Promise<void> {
+    this.vinculosGarantidos += 1
+    const existente = this.vinculos.find(
+      (v) => v.usuarioId === usuarioId && v.projetoId === projetoId,
+    )
+    if (existente) {
+      existente.perfil = "admin"
+      return
+    }
+    this.vinculos.push({ usuarioId, projetoId, perfil: "admin" })
+  }
 }
 
 function makeUsuario(overrides: Partial<UsuarioRow>): UsuarioRow {
@@ -290,6 +317,10 @@ describe("AuthService", () => {
       authRateLimitMax: 3,
       authRateLimitWindowMs: 900_000,
       authVerifyTokenTtl: "5m",
+      // Defaults da troca de token da IA (S3): feature DESLIGADA por padrão
+      // nos testes unitários; cada caso liga o que precisa.
+      iaLocalToken: null,
+      iaProjetosPermitidos: [] as string[],
     } as unknown as EnvService
     email = { sendVerificationEmail: vi.fn() }
     service = new AuthService(
@@ -972,6 +1003,109 @@ describe("AuthService", () => {
       expect(spy).not.toHaveBeenCalled()
       expect(perfil.nome).toBe("Alexandre")
       spy.mockRestore()
+    })
+  })
+
+  // ── Token de acesso para IA (tarefa task-p1-1368, subtarefa 3) ────────────
+
+  describe("trocarIaToken — POST /auth/ia-token", () => {
+    const TOKEN_IA = randomBytes(32).toString("hex") // ≥32 chars como a env exige
+
+    /** Repositório + env com a feature LIGADA; conta ia-local presente. */
+    function montarComFeature(
+      token: string | null,
+      permitidos: string[] = [],
+    ): AuthService {
+      repo.usuarios.push(
+        makeUsuario({ id: 99, username: "ia-local", nome: "IA Local" }),
+      )
+      return new AuthService(
+        repo,
+        jwt,
+        {
+          ...repo === undefined ? {} : {},
+          jwtAccessExpiration: "2h",
+          refreshTokenTtlDays: 7,
+          authCodeSecret: "segredo-auth-teste",
+          authCodeTtlMs: 600_000,
+          authMaxAttempts: 5,
+          authRateLimitMax: 3,
+          authRateLimitWindowMs: 900_000,
+          authVerifyTokenTtl: "5m",
+          iaLocalToken: token,
+          iaProjetosPermitidos: permitidos,
+        } as unknown as EnvService,
+        email as unknown as EmailService,
+      )
+    }
+
+    it("env ausente → Forbidden estático (fail-closed), sem tocar repositório", async () => {
+      const svc = montarComFeature(null)
+      await expect(
+        svc.trocarIaToken(`Bearer ${TOKEN_IA}`, { projetoSlug: "documentacao" }),
+      ).rejects.toBeInstanceOf(ForbiddenException)
+    })
+
+    it("bearer incorreto → Unauthorized estático, sem eco do token", async () => {
+      const svc = montarComFeature(TOKEN_IA)
+      const erro = await svc
+        .trocarIaToken("Bearer token-errado-de-32-caracteres-x", {
+          projetoSlug: "documentacao",
+        })
+        .catch((e) => e)
+      expect(erro).toBeInstanceOf(UnauthorizedException)
+      // Mensagem única — jamais contém o valor enviado.
+      expect(String(erro.message)).not.toContain("token-errado")
+    })
+
+    it("bearer correto + projeto ativo → 200 com JWT de claims corretas e pivot admin idempotente", async () => {
+      const svc = montarComFeature(TOKEN_IA)
+      repo.vinculos.push({ usuarioId: 99, projetoId: 2, perfil: "visualizador" })
+      const resposta = await svc.trocarIaToken(`Bearer ${TOKEN_IA}`, {
+        projetoSlug: "documentacao",
+      })
+      expect(resposta.tokenType).toBe("Bearer")
+      expect(resposta.projeto).toEqual({
+        id: 2,
+        slug: "documentacao",
+        nome: "Documentação",
+      })
+      // expiraEm é ISO derivado do `exp` do próprio token.
+      expect(new Date(resposta.expiraEm).getTime()).toBeGreaterThan(Date.now())
+
+      // JWT usável como Bearer nas rotas CRUD (mesma assinatura do fluxo atual).
+      const payload = await jwt.verifyAsync<{ sub: number; projetoId: number; perfil: string }>(resposta.accessToken)
+      expect(payload.sub).toBe(99) // usuário virtual ia-local
+      expect(payload.projetoId).toBe(2)
+      expect(payload.perfil).toBe("admin")
+
+      // Pivot promovido a admin e SEM duplicata na re-troca.
+      const vinculosPares = repo.vinculos.filter(
+        (v) => v.usuarioId === 99 && v.projetoId === 2,
+      )
+      expect(vinculosPares).toHaveLength(1)
+      expect(vinculosPares[0]?.perfil).toBe("admin")
+    })
+
+    it("projeto inexistente/inativo → NotFound estático, indistinguível", async () => {
+      const svc = montarComFeature(TOKEN_IA)
+      const erro = await svc
+        .trocarIaToken(`Bearer ${TOKEN_IA}`, { projetoSlug: "nao-existe" })
+        .catch((e) => e)
+      expect(erro).toBeInstanceOf(NotFoundException)
+    })
+
+    it("slug fora de IA_PROJETOS_PERMITIDOS → mesma mensagem estática do projeto indisponível", async () => {
+      const svc = montarComFeature(TOKEN_IA, ["biblioteca-global"])
+      const erroFora = await svc
+        .trocarIaToken(`Bearer ${TOKEN_IA}`, { projetoSlug: "documentacao" })
+        .catch((e) => e)
+      const erroInexistente = await svc
+        .trocarIaToken(`Bearer ${TOKEN_IA}`, { projetoSlug: "nao-existe" })
+        .catch((e) => e)
+      expect(erroFora).toBeInstanceOf(NotFoundException)
+      // Sem oráculo: as duas causas respondem IGUAL.
+      expect(String(erroFora.message)).toBe(String(erroInexistente.message))
     })
   })
 })

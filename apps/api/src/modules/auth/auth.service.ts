@@ -45,6 +45,9 @@ import {
   isValidEmail,
   safeCompare,
 } from "./verification"
+import { extractBearer } from "../../common/bearer"
+import type { IaTokenResponse } from "@biblioteca-global/shared"
+import type { TrocarIaTokenDto } from "./dto/trocar-ia-token.dto"
 import type { LoginDto } from "./dto/login.dto"
 import type { SelectProjectDto } from "./dto/select-project.dto"
 import type { ChangePasswordDto } from "./dto/change-password.dto"
@@ -52,6 +55,37 @@ import type { RequestCodeDto } from "./dto/request-code.dto"
 import type { VerifyCodeDto } from "./dto/verify-code.dto"
 import type { SetPasswordDto } from "./dto/set-password.dto"
 import type { ResetPasswordDto } from "./dto/reset-password.dto"
+
+/** Mensagens estáticas da troca de token da IA — sem oráculo sobre o motivo. */
+const MENSAGEM_IA_FEATURE_DESLIGADA =
+  "Autenticação por token de IA indisponível neste ambiente"
+const MENSAGEM_IA_CREDENCIAL_INVALIDA = "Credencial de IA inválida"
+const MENSAGEM_IA_PROJETO_INDISPONIVEL =
+  "Projeto indisponível para autenticação por token de IA"
+
+/** Username do usuário virtual criado pelo seed (tarefa task-p1-1368, S2). */
+const USERNAME_IA_LOCAL_VIRTUAL = "ia-local"
+
+/** `exp` do JWT → ISO 8601; ausente/ilegível → null não é permitido no tipo,
+ * então cai no fallback conservador derivado do TTL configurado. */
+function instanteExpiracaoDoJwt(token: string): string {
+  const partes = token.split(".")
+  if (partes.length === 3) {
+    try {
+      const payload = JSON.parse(
+        Buffer.from(partes[1]!, "base64url").toString("utf8"),
+      ) as { exp?: unknown }
+      if (typeof payload.exp === "number") {
+        return new Date(payload.exp * 1000).toISOString()
+      }
+    } catch {
+      // Payload ilegível — segue para o fallback abaixo.
+    }
+  }
+  // Fallback: nunca acontece com assinatura HS local, mas evita crash:
+  // agora + TTL padrão do fluxo atual (2h).
+  return new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString()
+}
 
 const CREDENCIAIS_INVALIDAS = "Credenciais inválidas"
 const CODIGO_INVALIDO = "Código inválido ou expirado"
@@ -525,5 +559,64 @@ export class AuthService {
       throw new UnauthorizedException("Usuário não encontrado ou inativo")
     }
     return { tokenId: linha.id, usuarioId: linha.usuarioId }
+  }
+
+  // ── Token de acesso para IA (tarefa task-p1-1368, subtarefa 3) ───────────
+
+  /**
+   * POST /auth/ia-token — troca o token estático `IA_LOCAL_TOKEN` por um
+   * access JWT com escopo de projeto. Mensagens ESTÁTICAS em todos os ramos:
+   * nenhuma resposta distingue token errado de projeto inexistente/inativo/
+   * fora da allowlist (sem oráculo), e o valor do token jamais ecoa.
+   */
+  async trocarIaToken(
+    authorizationHeader: string | string[] | undefined,
+    dto: TrocarIaTokenDto,
+  ): Promise<IaTokenResponse> {
+    // Fail-closed: sem a env configurada a feature está desligada.
+    const esperado = this.env.iaLocalToken
+    if (esperado == null) {
+      throw new ForbiddenException(MENSAGEM_IA_FEATURE_DESLIGADA)
+    }
+
+    const enviado = extractBearer(authorizationHeader)
+    if (!enviado || !safeCompare(enviado, esperado)) {
+      throw new UnauthorizedException(MENSAGEM_IA_CREDENCIAL_INVALIDA)
+    }
+
+    // Usuário virtual 'ia-local' criado pelo seed (subtarefa 2). Sem ele não
+    // há como emitir claims { sub } — mesma mensagem estática do ramo acima
+    // para não revelar qual condição falhou.
+    const iaLocal = await this.repo.findUsuarioByIdentifier("username", USERNAME_IA_LOCAL_VIRTUAL)
+    if (!iaLocal || !iaLocal.ativo) {
+      throw new UnauthorizedException(MENSAGEM_IA_CREDENCIAL_INVALIDA)
+    }
+
+    const projeto = await this.repo.findProjetoAtivoPorSlug(dto.projetoSlug.trim())
+    const permitidos = this.env.iaProjetosPermitidos
+    if (
+      !projeto ||
+      (permitidos.length > 0 && !permitidos.includes(projeto.slug))
+    ) {
+      // Inexistente, inativo ou fora de IA_PROJETOS_PERMITIDOS: indistinguíveis.
+      throw new NotFoundException(MENSAGEM_IA_PROJETO_INDISPONIVEL)
+    }
+
+    // Vínculo pivot idempotente — re-trocas não duplicam e o ProjectScopeGuard
+    // passa a resolver o escopo imediatamente após a troca.
+    await this.repo.garantirVinculoAdmin(iaLocal.id, projeto.id)
+
+    const accessToken = await this.signAccessToken({
+      sub: iaLocal.id,
+      projetoId: projeto.id,
+      perfil: "admin",
+    })
+
+    return {
+      accessToken,
+      tokenType: "Bearer",
+      expiraEm: instanteExpiracaoDoJwt(accessToken),
+      projeto: { id: projeto.id, slug: projeto.slug, nome: projeto.nome },
+    }
   }
 }

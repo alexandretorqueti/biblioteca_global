@@ -17,6 +17,7 @@ import {
   UseGuards,
 } from "@nestjs/common"
 import { Throttle } from "@nestjs/throttler"
+import type { IaTokenResponse } from "@biblioteca-global/shared"
 import {
   perfilAtualizacaoRequestSchema,
   type LoginResponse,
@@ -43,6 +44,7 @@ import { ChangePasswordDto } from "./dto/change-password.dto"
 import { LoginDto } from "./dto/login.dto"
 import { RequestCodeDto } from "./dto/request-code.dto"
 import { SelectProjectDto } from "./dto/select-project.dto"
+import { TrocarIaTokenDto } from "./dto/trocar-ia-token.dto"
 import { SetPasswordDto } from "./dto/set-password.dto"
 import { ResetPasswordDto } from "./dto/reset-password.dto"
 import { VerifyCodeDto } from "./dto/verify-code.dto"
@@ -208,5 +210,19 @@ export class AuthController {
   @Get("consentimento")
   consentimentoStatus(@CurrentUser() usuario: UsuarioAutenticado) {
     return this.authService.statusConsentimento(usuario.id)
+  }
+
+  /**
+   * POST /auth/ia-token — troca o token estático de env (IA_LOCAL_TOKEN) por
+   * um access JWT com escopo de projeto. Pública (o JwtAuthGuard não a
+   * intercepta); a validação do Bearer é feita no service com timingSafeEqual.
+   */
+  @Public()
+  @Post("ia-token")
+  trocarIaToken(
+    @Req() req: ApiRequest,
+    @Body() dto: TrocarIaTokenDto,
+  ): Promise<IaTokenResponse> {
+    return this.authService.trocarIaToken(req.headers.authorization, dto)
   }
 }
