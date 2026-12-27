@@ -6,6 +6,7 @@
  * - O pivot projetos_usuarios tem perfil ADMIN para alexandre no gerenteagentes
  * - Rodar seed N vezes é idempotente (segunda chamada não quebra)
  */
+import argon2 from "argon2"
 import mysql from "mysql2/promise"
 import { describe, it, expect, beforeAll, afterAll } from "vitest"
 import { seed } from "../seed.js"
@@ -97,5 +98,62 @@ describe.skipIf(!hasMysql)("seed — gerenteagentes piloto", () => {
     expect(rows.length).toBe(3)
     const slugs = rows.map((r) => r.slug).sort()
     expect(slugs).toEqual(["biblioteca-global", "documentacao", "gerenteagentes"])
+  })
+
+  // ── Usuário virtual 'IA Local' (tarefa "Token de acesso para IA") ──────────
+
+  it("cria usuário virtual ia-local com hash irrecuperável e sem segredo em claro", async () => {
+    await seed() // garante que a conta já exista antes das asserções abaixo.
+    const [linhas] = await connection.query(
+      "SELECT id, username, nome, password_hash, ativo FROM usuarios WHERE username = ?",
+      ["ia-local"],
+    )
+    const rows = linhas as Array<{
+      id: number
+      username: string
+      nome: string
+      password_hash: string | null
+      ativo: boolean | number
+    }>
+    expect(rows.length).toBe(1) // identifier exclusivo — nunca duplicado.
+    const iaLocal = rows[0]!
+    expect(iaLocal.nome).toBe("IA Local")
+    expect(Boolean(iaLocal.ativo)).toBe(true)
+    expect(iaLocal.password_hash).toBeTruthy()
+    expect(String(iaLocal.password_hash)).toMatch(/^\$argon2id\$/)
+    // Nenhum valor conhecido faz argon2.verify passar contra esse hash.
+    for (const tentativa of [
+      "Bo4MfU29r0GPi1", // senha inicial descartável do alexandre
+      "ia-local",
+      "password",
+      "IA_LOCAL_TOKEN",
+    ]) {
+      await expect(argon2.verify(iaLocal.password_hash!, tentativa)).resolves.toBe(false)
+    }
+  })
+
+  it("pivot ADMIN para ia-local no projeto biblioteca-global", async () => {
+    await seed()
+    const [projRowsLinhas] = await connection.query(
+      "SELECT id FROM projetos WHERE slug = ?",
+      ["biblioteca-global"],
+    )
+    const projRows = projRowsLinhas as Array<{ id: number }>
+    expect(projRows.length).toBeGreaterThan(0)
+
+    const [usuarioRowsLinhas] = await connection.query(
+      "SELECT id FROM usuarios WHERE username = ?",
+      ["ia-local"],
+    )
+    const usuarioRows = usuarioRowsLinhas as Array<{ id: number }>
+    expect(usuarioRows.length).toBe(1)
+
+    const [vinculos] = await connection.query(
+      "SELECT perfil FROM projetos_usuarios WHERE usuario_id = ? AND projeto_id = ?",
+      [usuarioRows[0]!.id, projRows[0]!.id],
+    )
+    const vincRows = vinculos as Array<{ perfil: string }>
+    expect(vincRows.length).toBe(1) // um único vínculo — sem duplicata.
+    expect(vincRows[0]?.perfil).toBe("admin")
   })
 })
