@@ -300,9 +300,14 @@ it("alterna mês/semana: visão semanal mostra exatamente 7 dias", async () => {
   expect(celulas.length).toBeGreaterThanOrEqual(28)
 })
 
-it("navegação avança/retorna mês (hoje some e volta com Hoje)", async () => {
+it("navegação avança/retorna mês (mês corrente some e volta com Hoje)", async () => {
   await renderizar()
-  const chave = `dia-${chaveDia(0)}`
+  // Âncora no dia 15 do mês corrente: a grade mensal inclui até 6 dias de
+  // preenchimento do mês anterior, então "hoje" pode reaparecer na grade do
+  // mês seguinte (ex.: 27/12/2026 é domingo e abre a grade de janeiro/2027).
+  // O dia 15 nunca aparece fora do próprio mês — asserção estável em qualquer data.
+  const n = agoraBase()
+  const chave = `dia-${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-15`
   expect(screen.getByTestId(chave)).toBeInTheDocument()
   fireEvent.click(screen.getByTestId("nav-proximo"))
   expect(screen.queryByTestId(chave)).toBeNull()

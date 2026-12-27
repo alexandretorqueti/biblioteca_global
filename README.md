@@ -52,6 +52,16 @@ cp .env.example .env           # e ajuste as senhas/segredos
 
 Scripts raiz: `npm run dev|build|test|lint|typecheck`.
 
+## Token de acesso para IA local (`IA_LOCAL_TOKEN`)
+
+Para permitir que uma **IA local** autentique nas APIs da biblioteca e dos projetos:
+
+```bash
+openssl rand -hex 32   # gerar o token (mínimo 32 caracteres)
+```
+
+e coloque o valor em `IA_LOCAL_TOKEN=` no `.env` da raiz do projeto (o compose repassa para a API; opcionalmente restrinja os slugs com `IA_PROJETOS_PERMITIDOS=`). A IA então troca o token por um JWT via `POST /api/auth/ia-token` e usa o `accessToken` como Bearer nas APIs. Revogação = remover a variável do `.env` + reiniciar a API. Runbook completo: [`docs/TOKEN-IA-LOCAL-RUNBOOK.md`](./docs/TOKEN-IA-LOCAL-RUNBOOK.md).
+
 ## Acesso local
 
 - Aplicativo: `http://localhost:5174`

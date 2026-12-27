@@ -718,6 +718,45 @@ export class EnvService {
     return this.required("YOUTUBE_OAUTH_REDIRECT_URL")
   }
 
+  // ── IA local — token de acesso às APIs da biblioteca (tarefa "Token de acesso para IA") ──
+
+  /**
+   * Token estático que permite a uma IA local autenticar nas APIs da
+   * biblioteca e dos projetos. Gerado pelo dono e colocado SOMENTE no .env do
+   * host (`IA_LOCAL_TOKEN=<openssl rand -hex 32>`); nunca versionado, nunca
+   * logado.
+   *
+   * Semântica:
+   * - AUSENTE → `null` (feature desligada; nenhuma outra variável muda).
+   * - DEFINIDA com menos de 32 caracteres → erro ESTÁTICO no boot (token fraco
+   *   não entra; a mensagem jamais ecoa o valor).
+   */
+  get iaLocalToken(): string | null {
+    const bruto = this.config.get<string>("IA_LOCAL_TOKEN")
+    if (bruto == null || String(bruto).trim() === "") return null
+    const token = String(bruto)
+    if (token.length < 32) {
+      throw new Error(
+        "IA_LOCAL_TOKEN é obrigatória com pelo menos 32 caracteres — gere um token forte com: openssl rand -hex 32",
+      )
+    }
+    return token
+  }
+
+  /**
+   * Slugs de projeto que a IA local pode acessar via `IA_LOCAL_TOKEN`.
+   * Opcional: ausente/vazio ⇒ lista vazia = TODOS os projetos ativos. Parseado
+   * como lista separada por vírgula, trim e descarte de entradas vazias
+   * (mesma escola do parse de `RATE_LIMIT_INFRA_PATHS`).
+   */
+  get iaProjetosPermitidos(): string[] {
+    const bruto = this.config.get<string>("IA_PROJETOS_PERMITIDOS") ?? ""
+    return String(bruto)
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+  }
+
   // ── HelpDesk — classificador de intenção por LLM pequeno (tarefa 1258) ──
   // Third julgador «vereditor» do fallback sem perda (incidente 2026-12-10,
   // sessão helpdesk id 9): endpoint OpenAI-compat stateless, SEM persona e
