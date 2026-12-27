@@ -38,6 +38,16 @@ Varredura completa das colunas de `projects/gerenteagentes/schema.ts` (tabela `t
 | `created_at` (`createdAt`) timestamp notNull default now() | **novo** Date/string|null normalizado nos dois payloads | ✅ **novo** (`task.createdAt`) | Detalhe: linha "Criada em"; tooltip na bolinha com data completa de criação/última atualização (formato PT-BR `DD/MM/AAAA HH:mm`, padrão do chat da Isa) |
 | `updated_at` (`updatedAt`) timestamp notNull onUpdateNow() | **novo** Date/string|null normalizado nos dois payloads | ✅ **novo** (`task.updatedAt`) | Detalhe: linha "Atualizada em"; usado pela UI para ordenação/recentes e frescor do dado exibido na bolinha |
 
+## Status de exibição na UI (implantado pela subtarefa 5)
+
+O bloco **"Propriedades da tarefa"** foi implantado na aba Resumo do detalhe do Mapa de agentes (`OperationMapScreen.tsx`, `renderSummaryTab`, `data-testid="task-propriedades"`), fechando o destino de UI das linhas acima:
+
+- Chips: `Pausada` (sim/não + "desde" por `pausedAt`, fonte única do backend; reflete o clique otimista do botão único da subtarefa 3), `Início automático` (autoStart), `Urgente`, `Tipo`, `Máx. de retrabalho` (maxRework), `Timeout rígido` (hardTimeoutMs formatado como duração h/min/s), `Tentativas de boot` (bootRetryCount; destaque quando > 0), `Funcionalidade` (nome resolvido do estado de funcionalidades já carregado; fallback `#<id>`), `ID externo` (externalId, monoespaçado).
+- Linha de datas: `Criada em` / `Atualizada em` via `formatarDataHora` no fuso do usuário.
+- Precedência de fonte: `detail.task` (motor-detail) → `selected` (tarefas-com-status) → neutro (`—`/`Não pausada`/boot `0`) — sem chamadas novas.
+- Propriedades deliberadamente **fora** do bloco por já terem exibição própria: `id`/`titulo` (cabeçalho), `status` (chip de status + bolinha), `descricao` (topo do resumo), `depends_on_task_id`/N:N (bloco "Depende das tarefas"), `origem_projeto_id` (chip "Projeto de origem" quando divergente), `ultima_mensagem_erro` (Alert de bloqueio), `plan_coverage` (sem exibição simples — justificativa na tabela acima).
+- Testes de renderização: `screens/__tests__/OperationMapScreen.propriedades.test.tsx`.
+
 ## Regras registradas
 
 - `pausada` é sempre derivada — qualquer fonte futura de estado de pausa deve continuar escrevendo apenas `paused_at`.
