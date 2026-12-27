@@ -80,6 +80,14 @@ services:
       FORJADOR_TIMEOUT_MS: ${FORJADOR_TIMEOUT_MS:-1740000}
       VENDAS_ACEITE_MANUAL: ${VENDAS_ACEITE_MANUAL:-true}
       LIBRARY_REALTIME_EVENTS_TOKEN: ${LIBRARY_REALTIME_EVENTS_TOKEN:-}
+      # IA local — token estático de acesso às APIs da biblioteca e dos projetos
+      # (tarefa "Token de acesso para IA", subtarefa 1). Gerar com
+      # `openssl rand -hex 32` e colocar SOMENTE no .env do host; sem default no
+      # compose — ausente = feature desligada, com menos de 32 caracteres a API
+      # falha no boot. IA_PROJETOS_PERMITIDOS: slugs separados por vírgula;
+      # vazio = todos os projetos ativos.
+      IA_LOCAL_TOKEN: ${IA_LOCAL_TOKEN:-}
+      IA_PROJETOS_PERMITIDOS: ${IA_PROJETOS_PERMITIDOS:-}
       PSP_PROVIDER: ${PSP_PROVIDER:-mercadopago}
       PSP_ACCESS_TOKEN: ${PSP_ACCESS_TOKEN:-}
       PSP_WEBHOOK_SECRET: ${PSP_WEBHOOK_SECRET:-}
