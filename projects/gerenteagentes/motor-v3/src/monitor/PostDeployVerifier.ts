@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { hostname } from 'node:os'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
@@ -22,6 +23,7 @@ import { SELECT_CAMPOS_CADASTRO_DB, type RowBrutoCadastroDb } from '../deploy/Pr
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
+import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
@@ -69,6 +71,29 @@ export function resolvePostDeployHeartbeatStaleSeconds(
   const base = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 900_000
   const fallback = Math.max(60, Math.ceil((2 * base) / 1000))
   return readPositiveEnvNumber(env[POSTDEPLOY_HEARTBEAT_STALE_SECONDS_ENV], fallback)
+}
+
+/**
+ * Janela de frescor do heartbeat da LEASE postdeploy_monitor em
+ * `motor_active_executions` (tarefa posdeploy-lease-morte-heartbeat-1,
+ * subtarefa 2). O loop de renovação do dono pulsa a lease a cada
+ * POSTDEPLOY_LEASE_RENEW_MS (45s; primitives/session.ts) — heartbeat mais
+ * velho que k ciclos (default 8 × 45s = 360s, dentro da janela 5–10min
+ * pedida pela tarefa) torna a lease CANDIDATA a dono morto. Candidato NÃO é
+ * sentença: a sonda de sessão (subtarefa 1) decide antes de qualquer
+ * liberação (R1 — nunca liberar a lane por cima de sessão viva).
+ */
+export const POSTDEPLOY_LEASE_HEARTBEAT_STALE_SECONDS_ENV = 'MOTOR_POSTDEPLOY_LEASE_HEARTBEAT_STALE_SECONDS'
+/** Ciclos de renovação (45s) tolerados sem heartbeat antes de virar candidato. */
+export const POSTDEPLOY_LEASE_HEARTBEAT_DEFAULT_CYCLES = 8
+/** Mesma cadência do loop de renovação da primitiva (POSTDEPLOY_LEASE_RENEW_MS). */
+export const POSTDEPLOY_LEASE_RENEW_MS = 45_000
+
+export function resolvePostDeployLeaseHeartbeatStaleSeconds(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const fallback = Math.ceil((POSTDEPLOY_LEASE_HEARTBEAT_DEFAULT_CYCLES * POSTDEPLOY_LEASE_RENEW_MS) / 1000)
+  return readPositiveEnvNumber(env[POSTDEPLOY_LEASE_HEARTBEAT_STALE_SECONDS_ENV], fallback)
 }
 
 export const POSTDEPLOY_LEASE_TTL_SECONDS_ENV = 'MOTOR_POSTDEPLOY_LEASE_TTL_SECONDS'
@@ -456,6 +481,14 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     PRIMARY KEY (\`id\`),
     KEY \`idx_test_runs_task_created\` (\`tarefa_id\`, \`created_at\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // Migration 0145 (tarefa posdeploy-lease-morte-heartbeat-1, subtarefa 3):
+  // dono da lease por instância de processo em motor_active_executions.
+  // Carregada do MESMO arquivo versionado — scratch e produção convergem.
+  readFileSync(fileURLToPath(new URL('../../../migrations/0145_postdeploy_lease_owner_instance.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
+    .join(';\n'),
 ]
 
 interface BatchTaskContext extends RowDataPacket {
@@ -646,6 +679,29 @@ function composeCorrectionDescription(
   ].join('\n')
 }
 
+/**
+ * Resumo de uma passada do sweep de dono morto na lane pós-deploy (subtarefa 2
+ * — posdeploy-lease-morte-heartbeat-1). Consumido pelo guard da lane e pelo
+ * ActiveExecutionSweeper (porta injetada no start.ts) — contadores apenas,
+ * nenhum contrato de fila é exposto aqui.
+ */
+export interface PostDeployZombieSweepSummary {
+  /** Leases candidatas encontradas (heartbeat vencido ou TTL expirado). */
+  candidates: number
+  /** Quantas candidatas passaram pela sonda de sessão. */
+  probed: number
+  /** (a) sessão viva → lease adotada/renovada (lane permanece ocupada). */
+  adopted: number
+  /** Leases removidas sem esperar expires_at (dead/done/expired sem evidência). */
+  released: number
+  /** Bloqueios honestos `postdeploy_session_died` fechados nesta passada. */
+  blocked: number
+  /** Mensagens adiadas (lane cheia) amadurecidas na MESMA transação do DELETE. */
+  woken: number
+  /** Intocadas nesta corrida (viva em adoção perdida, unknown, CAS perdedor). */
+  kept: number
+}
+
 export class PostDeployVerifier {
   /**
    * Nome da fila DEDICADA do pós-deploy (motor.postdeploy). Todo DEPLOY_BATCH_SUCCEEDED
@@ -739,7 +795,24 @@ export class PostDeployVerifier {
      * FIM da assinatura para não deslocar os slots posicionais existentes.
      */
     heartbeatStaleSeconds?: number,
+    /**
+     * Janela (segundos) de frescor do heartbeat da LEASE postdeploy_monitor
+     * (tarefa posdeploy-lease-morte-heartbeat-1, subtarefa 2). Opcional:
+     * default resolvePostDeployLeaseHeartbeatStaleSeconds() — env
+     * MOTOR_POSTDEPLOY_LEASE_HEARTBEAT_STALE_SECONDS → 8 × 45s = 360s.
+     * Posicionado no FIM da assinatura para não deslocar os slots posicionais
+     * existentes.
+     */
+    leaseHeartbeatStaleSeconds?: number,
+    instanceIdOverride?: string | null,
   ) {
+    // Identidade da instância atual — usada para registrar dono das leases em
+    // motor_active_executions.owner_instance (migration 0145). Formato padrão:
+    // ${randomUUID()}@${hostname()}, espelhando ReviewOutcomeReconciler.instanceId.
+    const defaultInstanceId = `${randomUUID()}@${hostname()}`
+    this.instanceId = instanceIdOverride && instanceIdOverride.trim()
+      ? instanceIdOverride.trim()
+      : defaultInstanceId
     this.rescueConsoleApi = rescueConsoleApi ?? null
     this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
     this.maxConcurrent = maxConcurrent && maxConcurrent > 0 ? maxConcurrent : resolvePostDeployMaxConcurrent()
@@ -751,16 +824,32 @@ export class PostDeployVerifier {
     this.timeoutCeilingMs = timeoutCeilingMs && timeoutCeilingMs > 0
       ? timeoutCeilingMs
       : Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000)
+    this.leaseHeartbeatStaleSeconds = leaseHeartbeatStaleSeconds && leaseHeartbeatStaleSeconds > 0
+      ? Math.ceil(leaseHeartbeatStaleSeconds)
+      : resolvePostDeployLeaseHeartbeatStaleSeconds()
   }
 
   readonly maxConcurrent: number
   readonly laneRetryDelayMs: number
   /** Prazo de frescor do heartbeat 'running' (subtarefa 3 — resgate de zumbi). */
   readonly heartbeatStaleSeconds: number
+  /** Janela do heartbeat da LEASE (subtarefa 2 — posdeploy-lease-morte-heartbeat-1). */
+  readonly leaseHeartbeatStaleSeconds: number
+  /** Identidade desta instância (${uuid}@${hostname}) gravada em owner_instance (migration 0145, subtarefa 3). */
+  private readonly instanceId: string
   readonly timeoutCeilingMs: number
   private readonly postDeployTransport: QueueTransport | null
   /** Console canônico p/ resgate de veredito órfão (subtarefa 2277). Null = sem resgate. */
   private readonly rescueConsoleApi: AnalystConsole | null
+  /**
+   * Sonda canônica da subtarefa 1, instanciada uma única vez por verificador:
+   * o contador de falhas consecutivas POR SESSÃO precisa viver entre ciclos
+   * de adjudicação (guard da lane, sweeper e boot) para que "morte confirmada"
+   * tenha semântica real (documentação da própria sonda).
+   */
+  private sessionProbe: ReturnType<typeof createPostDeploySessionProbe> | null = null
+  /** Coalescência: guard da lane e sweeper nunca sondam em paralelo (probe dupla). */
+  private zombieSweepInFlight: Promise<PostDeployZombieSweepSummary> | null = null
 
   /**
    * Timeout EFETIVO da auditoria (subtarefa 4): `projeto_motor_config.
@@ -2832,6 +2921,8 @@ export class PostDeployVerifier {
    * NUNCA lança (fire-and-forget no boot; nunca derruba o startup).
    */
   async resumePendingRetries(): Promise<void> {
+    // Resgate imediato de leases de instância anterior (migration 0145): mesma chamada coalescida do bootScan — lane não espera TTL/stale para dono morto comprovado.
+    try { await this.sweepDeadOwnerPostDeployLeases() } catch (error) { console.warn('[PostDeployVerifier] Sweep na retomada falhou:', error instanceof Error ? error.message : String(error)) }
     if (!await this.isActive()) return
 
     // Claim-cremação determinística ANTES da varredura (subtarefa 3): claims
@@ -2950,6 +3041,9 @@ export class PostDeployVerifier {
    */
   async bootScan(): Promise<void> {
     if (!await this.isActive()) return
+
+    // Resgate IMEDIATO de leases de instância anterior (migration 0145): a lane não espera TTL/stale — dono morto é resolvido no boot/sweep com sonda + caminho canônico. Idempotente via coalescência zombieSweepInFlight e CAS por owner_instance.
+    try { await this.sweepDeadOwnerPostDeployLeases() } catch (error) { console.warn('[PostDeployVerifier] Sweep pré-boot falhou:', error instanceof Error ? error.message : String(error)) }
 
     // Claim-cremação determinística ANTES da varredura (subtarefa 3) — mesmo
     // ponto da retomada: a linha crema-da entra como pending/retry_count>0 e
@@ -3287,18 +3381,18 @@ export class PostDeployVerifier {
         return false
       }
       await this.pool.query(
-        `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
-        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
+        `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, owner_instance, started_at, heartbeat_at, expires_at)
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.instanceId, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       return true
     }
     const connection = await this.pool.getConnection()
     if (!connection) {
       await this.pool.query(
-        `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
-        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
+        `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, owner_instance, started_at, heartbeat_at, expires_at)
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.instanceId, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       return true
     }
@@ -3315,9 +3409,9 @@ export class PostDeployVerifier {
         return false
       }
       await connection.query(
-        `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
-        [executionId, databaseTaskId, provider, model, this.leaseTtlSeconds(timeoutEfetivoMs)],
+        `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, owner_instance, started_at, heartbeat_at, expires_at)
+         VALUES (?, ?, NULL, 'postdeploy_monitor', ?, ?, ?, NOW(), NOW(), DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+        [executionId, databaseTaskId, provider, model, this.instanceId, this.leaseTtlSeconds(timeoutEfetivoMs)],
       )
       await connection.commit()
       return true
@@ -3344,6 +3438,15 @@ export class PostDeployVerifier {
    * (heartbeat NULL) mantêm a semântica antiga intocada (lease viva =
    * ocupação), preservando as janelas clássicas e seus testes. Match por
    * prefixo EXATO (LEFT + CHAR_LENGTH, padrão ORPHAN_FIRST_RUN_SQL).
+   *
+   * Dono morto por LEASE (subtarefa 2 — posdeploy-lease-morte-heartbeat-1):
+   * o frescor do heartbeat do MOTOR (pv) não alcança o caso da linha de
+   * verificação deletada/pendente com lease-zumbi (evidência 26/12:
+   * deploy-877ea479) — quem decide isso é a Sonda de sessão, invocada pelo
+   * caminho de capacidade (postDeployLaneHasCapacity) e pelo
+   * ActiveExecutionSweeper ANTES da contagem. Esta SQL permanece a MESMA
+   * fonte de contagem: nunca libera lane por cima de sessão viva (R1) —
+   * liberação só existe porque a linha foi removida/adotada na adjudicação.
    */
   private async countLivePostDeployLeases(queryable: Pool | PoolConnection): Promise<number> {
     const [rows] = await queryable.query<Array<RowDataPacket & { total: number | string }>>(
@@ -3362,9 +3465,573 @@ export class PostDeployVerifier {
     return Number(rows[0]?.total ?? 0)
   }
 
-  /** Lane própria tem vaga? (leases vivos < MOTOR_POSTDEPLOY_MAX_CONCURRENT) */
+  /**
+   * Lane própria tem vaga? (leases vivos < MOTOR_POSTDEPLOY_MAX_CONCURRENT).
+   *
+   * Cheia ⇒ adjudica candidatos a dono morto ANTES de recusar (subtarefa 2 —
+   * posdeploy-lease-morte-heartbeat-1): lease com heartbeat congelado além de
+   * leaseHeartbeatStaleSeconds passa pela sonda; sessão `dead` libera a lease
+   * sem esperar expires_at (waiters acordados na MESMA transação), sessão
+   * viva é ADOTADA (a lane continua ocupada — nunca liberada por cima de
+   * trabalho vivo, R1). Sem liberação efetiva o resultado é o mesmo de
+   * sempre: sem vaga (o contagem canônica jamais re-derive sozinha).
+   */
   private async postDeployLaneHasCapacity(): Promise<boolean> {
+    // Gate por SESSÕES vivas no modelo pós-deploy (subtarefa 4 — R3): antes de
+    // qualquer contagem, se já existir sessão viva do monitor sem linha de lease,
+    // recusar o claim e registrar a evidência da sessão descoberta.
+    const sessionGate = await this.postDeploySessionGateCheck()
+    if (!sessionGate.hasCapacity) {
+      console.warn(
+        '[PostDeployVerifier] Lane pós-deploy ocupada por SESSÃO viva no Gateway (R3 — dupla reserva fechada):',
+        JSON.stringify(sessionGate.evidence),
+      )
+      return false
+    }
+    if (await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent) return true
+    const sweep = await this.sweepDeadOwnerPostDeployLeases()
+    if (sweep.released === 0) return false
     return await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent
+  }
+
+  /**
+   * Gate da lane por SESSÕES vivas no modelo pós-deploy (subtarefa 4 — R3).
+   *
+   * A contagem canônica (`countLivePostDeployLeases`) olha apenas linhas em
+   * `motor_active_executions`; quando a linha é perdida/deletada manualmente
+   * enquanto a Sessão do monitor segue viva no Gateway (evidência 26/12:
+   * deploy-877ea479, overlap de duas sessões simultâneas no llama-cpu-125b entre
+   * 20:36–21:54Z), o claim abriria uma segunda sessão sobre o mesmo trabalho.
+   * Este gate fecha essa dupla reserva consultando as verificações ativas e,
+   * para cada uma SEM lease viva correspondente, sondando a sessão persistida
+   * no Gateway pela sonda canônica da subtarefa 1. Sessão `alive` ⇒ recusa com
+   * evidência registrada (log estruturado + evento); nunca abre segunda sessão.
+   *
+   * Conservador por construção:
+   * - sem `rescueConsoleApi`, sem key de sessão ou describe não-classificável →
+   *   temCapacity=true (comportamento histórico; nunca piora);
+   * - linhas COM `verdict_json` são rodada já fechada (o veredito nasce do fim
+   *   da sessão) — nunca são candidata a sonda do gate;
+   * - o predicado "sem dono vivo" é o CANÔNICO `CREMATION_NO_LIVE_OWNER_SQL`
+   *   (intent-lease fresca de um claim em andamento exclui a linha — nunca
+   *   bloquear o próprio claim recém-criado na corrida; quem decide é o CAS);
+   * - contagem capped por maxConcurrent SEM alterar defaults nem semântica de
+   *   config; o messageamento lane-cheia mantém dedupe/backoff existentes
+   *   (`reemitLaneFull`).
+   */
+  private async postDeploySessionGateCheck(): Promise<{ hasCapacity: boolean; evidence?: Record<string, unknown> }> {
+    if (!this.rescueConsoleApi || typeof this.rescueConsoleApi.getSessionStatus !== 'function') {
+      return { hasCapacity: true }
+    }
+    let rows: Array<RowDataPacket & { batch_id: string; pv_status: string; session_key: string | null; primary_task_id: string | null }>
+    try {
+      const [r] = await this.pool.query<Array<RowDataPacket & { batch_id: string; pv_status: string; session_key: string | null; primary_task_id: string | null }>>(
+        `SELECT pv.batch_id,
+                pv.status AS pv_status,
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
+           FROM motor_postdeploy_verifications pv
+          WHERE pv.status IN ('pending', 'running')
+            AND pv.verdict_json IS NULL
+            AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
+            ${PostDeployVerifier.CREMATION_NO_LIVE_OWNER_SQL}`,
+      )
+      rows = r as typeof rows
+    } catch (error) {
+      // Falha de leitura não pode travar o claim — comportamento histórico.
+      console.warn('[PostDeployVerifier] Gate de sessões vivas indisponível (falha na consulta):', error instanceof Error ? error.message : String(error))
+      return { hasCapacity: true }
+    }
+    if (!Array.isArray(rows) || rows.length === 0) return { hasCapacity: true }
+    for (const row of rows) {
+      const batchId = String(row?.batch_id ?? '').trim()
+      const sessionKey = String((row as { session_key?: string | null })?.session_key ?? '').trim()
+      if (!batchId || !sessionKey) continue
+      let agentId = 'biblioteca-global'
+      try {
+        const tasks = await this.loadBatchTasks(batchId)
+        agentId = (tasks[0]?.agent_id || '').trim() || agentId
+      } catch {
+        // sem contexto de tarefa a sonda decide pela key
+      }
+      let probeResult: PostDeploySessionProbeResult | null = null
+      try {
+        probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+      } catch {
+        continue
+      }
+      if (probeResult?.status !== 'alive') continue
+      // Sessão viva SEM linha de lease — dupla reserva (R3): recusa e registra.
+      const evidence: Record<string, unknown> = {
+        detectedBy: 'postdeploy-session-gate',
+        reasonCode: 'postdeploy_lane_full_live_session',
+        batchId,
+        pvStatus: row.pv_status,
+        sessionKey,
+        agentId,
+        probeReason: probeResult.reason,
+        observedAt: probeResult.observedAt ?? null,
+        primaryTaskId: String((row as { primary_task_id?: string | null }).primary_task_id ?? '') || null,
+      }
+      // Evento persistido (escopo: "guardar evidência da sessão descoberta na
+      // operação de recusa (log/evento)") — mesmo sink `safeRecord` dos
+      // irmãos; nunca derruba o claim se o evento falhar.
+      await this.safeRecord(batchId, 'postdeploy_lane_full_live_session', evidence)
+      return { hasCapacity: false, evidence }
+    }
+    return { hasCapacity: true }
+  }
+
+  /**
+   * Sweep de dono morto na lane pós-deploy (tarefa posdeploy-lease-morte-heartbeat-1,
+   * subtarefa 2) — o guarda da lane e o ActiveExecutionSweeper chamam o MESMO
+   * método (fonte única da decisão, regra MEMORY das famílias "contagem por uma
+   * porta, uso por outra").
+   *
+   * Candidata: lease 'postdeploy_monitor' com heartbeat mais velho que
+   * leaseHeartbeatStaleSeconds (k ciclos de renovação; o dono vivo pulsa a
+   * cada 30–45s) OU expires_at já vencido. Candidata NÃO é sentença (R1):
+   *  - `alive`  → ADOTA a linha (renova heartbeat_at/expires_at; auditoria em
+   *    motor_operation_log): dono (runner da API) morto, trabalho vivo — a
+   *    lane NUNCA é liberada por cima de sessão viva;
+   *  - `dead` sem veredito → fecha a verificação com bloqueio honesto
+   *    `postdeploy_session_died` (terminal 'failed' técnico + marcador com a
+   *    evidência da sonda + alerta nomeado no chat, padrão
+   *    postdeploy_running_stale_terminal/cremation) e REMOVE a lease sem
+   *    esperar expires_at, acordando waiters na MESMA transação (padrão do
+   *    wake do ActiveExecutionSweeper — nunca DLQ silenciosa);
+   *  - `done` → libera a lease SEM fechar a verificação: o veredito
+   *    sobrevivente é coletado pelo resgate órfão existente
+   *    (resumePendingRetries → orphan_resume → rescueOrphanVerdict) — nada
+   *    neste sweep re-deriva key nem aplica veredito (subtarefa 3);
+   *  - `unknown` → intocada enquanto a lease está no orçamento; só é liberada
+   *    com o TTL completamente vencido (purga com auditoria) — sem evidência
+   *    não se crema nem se zumbifica;
+   *  - sem key de sessão (nem monitor_session_key nem session_key_expected) →
+   *    mesma regra conservadora: intocada antes do TTL, purgada depois.
+   *
+   * Heartbeat FRESCO dentro do orçamento nunca é candidata (execução viva
+   * intocada — critério (c)). Coalescente: chamadas sobrepostas (guard da
+   * lane × sweeper) compartilham a MESMA passada. Sem `rescueConsoleApi` o
+   * método é no-op (não existe liberação sem sonda).
+   */
+  async sweepDeadOwnerPostDeployLeases(): Promise<PostDeployZombieSweepSummary> {
+    if (this.zombieSweepInFlight) return this.zombieSweepInFlight
+    const run = (async (): Promise<PostDeployZombieSweepSummary> => {
+      const summary: PostDeployZombieSweepSummary = { candidates: 0, probed: 0, adopted: 0, released: 0, blocked: 0, woken: 0, kept: 0 }
+      if (!this.rescueConsoleApi) return summary
+      if (typeof (this.pool as { getConnection?: unknown }).getConnection !== 'function') return summary
+      let rows: Array<RowDataPacket & {
+        execution_id: string
+        lease_owner_instance?: string | null
+        batch_id: string | null
+        pv_status: string | null
+        lease_expired: number | string
+        session_key: string | null
+        primary_task_id: string | null
+      }> = []
+      try {
+        const [r] = await this.pool.query<typeof rows>(
+          `SELECT mae.execution_id,
+                  mae.tarefa_id,
+                  mae.owner_instance AS lease_owner_instance,
+                  (mae.expires_at <= NOW()) AS lease_expired,
+                  pv.batch_id,
+                  pv.status AS pv_status,
+                  COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                  ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
+             FROM motor_active_executions mae
+             LEFT JOIN motor_postdeploy_verifications pv
+               ON LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+            WHERE mae.phase = 'postdeploy_monitor'
+              AND ( mae.expires_at <= NOW()
+                    OR (mae.heartbeat_at IS NOT NULL AND mae.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND))
+                    -- Dono anterior à instância atual: resgate IMEDIATO no boot/sweep (migration 0145).
+                    OR (mae.owner_instance IS NOT NULL AND mae.owner_instance <> ?) )`,
+          [this.leaseHeartbeatStaleSeconds, this.instanceId],
+        )
+        rows = r
+      } catch (error) {
+        console.error('[PostDeployVerifier] Falha ao listar leases candidatas a dono morto:', error instanceof Error ? error.message : String(error))
+        return summary
+      }
+      summary.candidates = rows.length
+      if (rows.length === 0) return summary
+
+      for (const row of rows) {
+        const executionId = String(row.execution_id)
+        const batchId = row.batch_id == null ? '' : String(row.batch_id)
+        const sessionKey = String(row.session_key ?? '').trim()
+        const leaseExpired = Number(row.lease_expired ?? 0) === 1
+        try {
+          let probeResult: PostDeploySessionProbeResult | null = null
+          if (sessionKey && this.rescueConsoleApi) {
+            // agentId da MESMA fonte do resgate órfão/cremação (tarefa do lote;
+            // fallback canônico) — describe é keyed por key+agentId.
+            let agentId = 'biblioteca-global'
+            if (batchId) {
+              try {
+                const tasks = await this.loadBatchTasks(batchId)
+                agentId = (tasks[0]?.agent_id || '').trim() || agentId
+              } catch {
+                // sem contexto de tarefa o describe ainda decide pela key
+              }
+            }
+            probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+            summary.probed += 1
+          }
+
+          // (a) sessão VIVA: adota/renova — nunca liberar a lane por cima de
+          // trabalho vivo (R1). Runner da API morto é o próprio caso; o
+          // polling continua pelas varreduras que já usam a key persistida.
+          // Dono inequivocamente anterior à instância atual (migration 0145).
+          const isPreviousOwner = row.lease_owner_instance != null && String(row.lease_owner_instance) !== this.instanceId
+
+
+          // Sonda viva: adoção. Dono inequivocamente anterior (migration 0145) adota SEM exigir
+          // stale/TTL — no boot/swap o heartbeat congela junto com o processo e pode estar fresco,
+          // mas a identidade do dono morto é fato estrutural; a MESMA linha passa a apontar para a
+          // sessão existente (nenhuma segunda sessão). Demais casos: adoção conservadora via
+          // predicate de zumbi (aceite R2-c/aceite (b)).
+          if (probeResult && probeResult.status === 'alive') {
+            const adopted = isPreviousOwner
+              ? await this.adoptForeignInstanceLease(executionId, batchId, sessionKey)
+              : await this.adoptZombieLease(executionId, batchId, sessionKey, probeResult)
+            if (adopted) summary.adopted += 1
+            else summary.kept += 1
+            continue
+          }
+
+          // Dono anterior + veredito pronto: coletar pelo caminho canônico de resgate ANTES de liberar a lease — o boot/sweep converge sem reexecução e sem abrir segunda sessão.
+          if (isPreviousOwner && probeResult?.status === 'done' && batchId) {
+            try {
+              await this.rescueVerdictFromProbe(batchId, row.primary_task_id == null ? '' : String(row.primary_task_id), sessionKey)
+            } catch (err) {
+              console.error(`[PostDeployVerifier] Falha ao resgatar veredito do dono anterior ${executionId}:`, err instanceof Error ? err.message : String(err))
+            }
+          }
+
+          // (b)/(c): dead sem veredito fecha com bloqueio honesto; done libera
+          // para o resgate órfão existente; unknown só sai com TTL vencido.
+          const dead = probeResult?.status === 'dead'
+          const releasable = dead || probeResult?.status === 'done' || leaseExpired
+          if (!releasable) {
+            summary.kept += 1
+            continue
+          }
+
+          const released = await this.releaseZombieLease({
+            executionId,
+            batchId,
+            leaseExpired,
+            dead,
+            sessionKey,
+            probeResult,
+            primaryTaskId: row.primary_task_id == null ? '' : String(row.primary_task_id),
+            isPreviousOwner,
+          })
+          if (released === null) {
+            summary.kept += 1
+            continue
+          }
+          summary.released += 1
+          summary.woken += released.woken
+          if (dead) summary.blocked += 1
+        } catch (error) {
+          // Adjudicação nunca derruba o ciclo (padrão dos reconcilers): a
+          // lease fica para o próximo ciclo/timeout canônico.
+          console.error(`[PostDeployVerifier] Falha ao adjudicar lease ${executionId}:`, error instanceof Error ? error.message : String(error))
+          summary.kept += 1
+        }
+      }
+      if (summary.candidates > 0) {
+        console.log(JSON.stringify({ event: 'postdeploy_zombie_lease_sweep', ...summary, leaseHeartbeatStaleSeconds: this.leaseHeartbeatStaleSeconds }))
+      }
+      return summary
+    })()
+    this.zombieSweepInFlight = run
+    try {
+      return await run
+    } finally {
+      this.zombieSweepInFlight = null
+    }
+  }
+
+  /** Instância única da sonda (contador de falhas consecutivas por sessão vive aqui). */
+  private sessionProbeFor(): NonNullable<typeof this.sessionProbe> {
+    if (!this.sessionProbe) {
+      this.sessionProbe = createPostDeploySessionProbe({ consoleApi: this.rescueConsoleApi, logger: console })
+    }
+    return this.sessionProbe
+  }
+
+  /** Predicate das varreduras de dono morto — o MESNO WHERE candidato (CAS). */
+  private static readonly ZOMBIE_LEASE_CAS_SQL = `(
+    expires_at <= NOW()
+    OR (heartbeat_at IS NOT NULL AND heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND))
+  )`
+
+
+  /**
+   * Resgate de veredito pelo caminho canônico (subtarefa 3, aceite R2-b): sessão terminal COM
+   * resposta do dono anterior — delega ao MESMO `rescueOrphanVerdict` do fluxo órfão (subtarefa
+   * 2277): sonda via `rescueConsoleApi`, parser oficial, gate de alvo efetivo, persist
+   * idempotente (exige `running` + `verdict_json IS NULL` — veredito existente nunca é
+   * sobrescrito) e `applyVerdict` direto, SEM reexecução e SEM abrir segunda sessão.
+   */
+  private async rescueVerdictFromProbe(batchId: string, primaryTaskId: string, sessionKey: string): Promise<boolean> {
+    if (!batchId || !sessionKey || !this.rescueConsoleApi) return false
+    const row = await this.findVerification(batchId)
+    if (!row || row.status !== 'running' || row.verdict_json != null) return false
+    const tasks = await this.loadBatchTasks(batchId).catch(() => [] as BatchTaskContext[])
+    if (tasks.length === 0) return false
+    const alvos = await this.resolverAlvosEfetivos(tasks)
+    const message = createQueueMessage({
+      type: 'DEPLOY_BATCH_SUCCEEDED',
+      taskId: String(primaryTaskId ?? '').trim() || batchId,
+      executionId: boundedPostdeployId(`postdeploy-foreign-owner-rescue-${batchId}-${Date.now()}`),
+      correlationId: undefined,
+      causationId: undefined,
+      payload: { batchId },
+    })
+    return this.rescueOrphanVerdict(batchId, tasks, message, randomUUID(), alvos)
+  }
+
+  /**
+   * Adoção por DONO ANTERIOR à instância atual (migration 0145): renova a MESMA linha apontando para a sessão existente e transfere owner_instance — sem abrir segunda sessão.
+   *
+   * CAS por dono: só casa em linhas cujo owner_instance é inequivocamente anterior ao da instância atual (`owner_instance IS NOT NULL AND owner_instance <> ?`). Não usa o predicate de zumbi genérico: no boot/sweep uma lease do processo anterior pode ter heartbeat FRESCO (congelou com o swap), mas o dono morto é fato estrutural provado pela identidade — não se espera stale/TTL para provar isso.
+   */
+  private async adoptForeignInstanceLease(
+    executionId: string,
+    batchId: string,
+    sessionKey: string,
+  ): Promise<boolean> {
+    const ttlSeconds = this.leaseTtlSeconds(this.timeoutMs)
+    const [result] = await this.pool.query<ResultSetHeader>(
+      `UPDATE motor_active_executions
+          SET heartbeat_at = NOW(),
+              expires_at = GREATEST(expires_at, DATE_ADD(NOW(), INTERVAL ? SECOND)),
+              owner_instance = ?
+        WHERE execution_id = ?
+          AND phase = 'postdeploy_monitor'
+          AND owner_instance IS NOT NULL
+          AND owner_instance <> ?`,
+      [ttlSeconds, this.instanceId, executionId, this.instanceId],
+    )
+    if (result.affectedRows === 0) return false
+    console.warn(`[PostDeployVerifier] Lease pós-deploy ADOTADA de instância anterior (${this.instanceId}): ${executionId} (sessão ${sessionKey})`)
+    if (batchId) {
+      const message = this.zombieSweepMessage(batchId, 'adopt')
+      await this.logOperation(batchId, 'decision', 'executed', message, {
+        reasonCode: 'postdeploy_lease_adopted_live_session_foreign_owner',
+        result: { executionId, sessionKey },
+      })
+      await this.safeRecord(batchId, 'postdeploy_lease_adopted_live_session_foreign_owner', {
+        executionId,
+        sessionKey,
+        motivo: 'dono_anterior_a_instancia_atual_boot_sweep',
+      })
+    }
+    return true
+  }
+
+
+  /**
+   * Adoção da lease com sessão viva (caso (a)): renova heartbeat_at/expires_at
+   * na MESMA linha (GREATEST preserva um expires_at já maior — adoção nunca
+   * encurta o orçamento do dono legítimo que voltou). CAS no MESMO predicate
+   * do candidato: se o dono reviveu entre a leitura e o UPDATE, nada é
+   * sobrescrito. Auditoria: motor_operation_log + evento estruturado.
+   */
+  private async adoptZombieLease(
+    executionId: string,
+    batchId: string,
+    sessionKey: string,
+    probeResult: PostDeploySessionProbeResult,
+  ): Promise<boolean> {
+    const ttlSeconds = this.leaseTtlSeconds(this.timeoutMs)
+    const [result] = await this.pool.query<ResultSetHeader>(
+      `UPDATE motor_active_executions
+          SET heartbeat_at = NOW(),
+              expires_at = GREATEST(expires_at, DATE_ADD(NOW(), INTERVAL ? SECOND))
+        WHERE execution_id = ?
+          AND phase = 'postdeploy_monitor'
+          AND ${PostDeployVerifier.ZOMBIE_LEASE_CAS_SQL}`,
+      [ttlSeconds, executionId, this.leaseHeartbeatStaleSeconds],
+    )
+    if (result.affectedRows === 0) return false
+    console.warn(`[PostDeployVerifier] Lease pós-deploy ADOTADA (sessão viva no Gateway — R1): ${executionId} (sessão ${sessionKey})`)
+    if (batchId) {
+      const message = this.zombieSweepMessage(batchId, 'adopt')
+      await this.logOperation(batchId, 'decision', 'executed', message, {
+        reasonCode: 'postdeploy_lease_adopted_live_session',
+        result: { executionId, sessionKey, motivo: probeResult.reason, probe: 'postDeploySessionProbe' },
+      })
+      await this.safeRecord(batchId, 'postdeploy_lease_adopted_live_session', {
+        executionId,
+        sessionKey,
+        motivo: probeResult.reason,
+      })
+    }
+    return true
+  }
+
+  /**
+   * Liberação da lease de dono morto — DELETE + fechamento da verificação
+   * (só no caso `dead` sem veredito) + wake dos waiters na MESMA transação
+   * (padrão do wake de leases 'review' do ActiveExecutionSweeper). O DELETE é
+   * CAS no MESMO predicate do candidato: dono revivo entre a sonda e a
+   * transação ⇒ affectedRows=0 ⇒ nada é liberado nem fechado. O bloqueio
+   * honesto usa o terminal técnico 'failed' com marcador de evidência no
+   * verdict_json via COALESCE (mesma forma da claim-cremação exausta) —
+   * nunca DLQ silenciosa.
+   */
+  private async releaseZombieLease(input: {
+    executionId: string
+    batchId: string
+    leaseExpired: boolean
+    dead: boolean
+    sessionKey: string
+    probeResult: PostDeploySessionProbeResult | null
+    primaryTaskId: string
+    /** Dono inequivocamente anterior à instância atual (migration 0145): o DELETE não exige predicate de zumbi — a identidade do dono morto é fato estrutural provado pela coluna owner_instance. */
+    isPreviousOwner?: boolean
+  }): Promise<{ woken: number; closedVerification: boolean } | null> {
+    const connection = await this.pool.getConnection()
+    let closedVerification = false
+    let woken = 0
+    try {
+      await connection.beginTransaction()
+      // Array ÚNICO de valores: spread direto em query(sql, ...[a,b]) vira
+      // query(sql, a, b) — o mysql2 recebe o 3º arg como callback e o 2º como
+      // valor solto, estourando "syntax error near '?'" no segundo placeholder.
+      const releaseCasSql = input.isPreviousOwner === true
+        ? `DELETE FROM motor_active_executions
+           WHERE execution_id = ?
+             AND phase = 'postdeploy_monitor'
+             AND owner_instance IS NOT NULL
+             AND owner_instance <> ?`
+        : `DELETE FROM motor_active_executions
+           WHERE execution_id = ?
+             AND phase = 'postdeploy_monitor'
+             AND ${PostDeployVerifier.ZOMBIE_LEASE_CAS_SQL}`
+      const releaseCasValues = input.isPreviousOwner === true
+        ? [input.executionId, this.instanceId]
+        : [input.executionId, this.leaseHeartbeatStaleSeconds]
+      const [deleted] = await connection.query<ResultSetHeader>(releaseCasSql, releaseCasValues)
+      if (deleted.affectedRows === 0) {
+        await connection.rollback()
+        return null
+      }
+      if (input.dead && input.batchId) {
+        // Bloqueio honesto `postdeploy_session_died`: fecha SOMENTE a
+        // verificação SEM veredito (COALESCE + WHERE verdict_json IS NULL
+        // preservam evidência existente); linhas terminal nunca são tocadas.
+        const marker = {
+          postdeploySessionDied: true,
+          reasonCode: 'postdeploy_session_died',
+          sessionKey: input.sessionKey,
+          executionId: input.executionId,
+          motivo: input.probeResult?.reason ?? 'sonda_indisponivel_lease_expirada',
+          failureSignature: input.probeResult?.failureSignature ?? null,
+          evidence: {
+            probe: 'postDeploySessionProbe',
+            observedAt: input.probeResult?.observedAt ?? null,
+            probeStatus: input.probeResult?.status ?? 'sem_key',
+            leaseExpired: input.leaseExpired,
+          },
+        }
+        const [closed] = await connection.query<ResultSetHeader>(
+          `UPDATE motor_postdeploy_verifications
+              SET status = 'failed', verdict_json = COALESCE(verdict_json, ?), updated_at = NOW()
+            WHERE batch_id = ?
+              AND status IN ('running', 'pending')
+              AND verdict_json IS NULL`,
+          [JSON.stringify(marker), input.batchId],
+        )
+        closedVerification = closed.affectedRows > 0
+      }
+      // Wake dos waiters na MESMA transação da remoção: mensagens adiadas por
+      // lane-cheia (timestamp futuro) amadurecem agora — a vaga liberada pelo
+      // dono morto não espera o backoff.
+      const [wake] = await connection.query<ResultSetHeader>(
+        `UPDATE motor_outbox
+            SET timestamp = NOW(), status = 'pending'
+          WHERE destination_queue = ?
+            AND type = 'DEPLOY_BATCH_SUCCEEDED'
+            AND status = 'pending'
+            AND timestamp > NOW()`,
+        [this.queueName],
+      )
+      woken = Number(wake.affectedRows ?? 0)
+      await connection.commit()
+    } catch (error) {
+      try {
+        await connection.rollback()
+      } catch {
+        // Rollback não pode mascarar a falha original.
+      }
+      console.error(`[PostDeployVerifier] Falha ao liberar lease zumbi ${input.executionId}:`, error instanceof Error ? error.message : String(error))
+      return null
+    } finally {
+      connection.release()
+    }
+
+    // Auditoria pós-commit (fail-open): nunca derruba o sweep já consolidado.
+    const evento = input.dead
+      ? 'postdeploy_session_died'
+      : input.probeResult?.status === 'done'
+        ? 'postdeploy_lease_released_session_done'
+        : 'postdeploy_lease_purged_expired'
+    if (input.batchId) {
+      const message = this.zombieSweepMessage(input.batchId, input.dead ? 'died' : 'released')
+      await this.logOperation(input.batchId, 'decision', 'executed', message, {
+        reasonCode: evento,
+        result: {
+          executionId: input.executionId,
+          sessionKey: input.sessionKey || null,
+          probeStatus: input.probeResult?.status ?? 'sem_key',
+          motivo: input.probeResult?.reason ?? (input.leaseExpired ? 'lease_ttl_vencido' : 'sem_evidencia'),
+          closedVerification,
+          woken,
+        },
+      })
+      await this.safeRecord(input.batchId, evento, {
+        executionId: input.executionId,
+        sessionKey: input.sessionKey || null,
+        probeStatus: input.probeResult?.status ?? 'sem_key',
+        failureSignature: input.probeResult?.failureSignature ?? null,
+        closedVerification,
+        woken,
+        leaseHeartbeatStaleSeconds: this.leaseHeartbeatStaleSeconds,
+      })
+    }
+    if (input.dead) {
+      console.warn(`[PostDeployVerifier] Lease de dono morto liberada com bloqueio honesto postdeploy_session_died: batch=${input.batchId || '—'} execução=${input.executionId} (sessão ${input.sessionKey || '—'}; waiters acordados=${woken})`)
+      try {
+        await this.notifier.notify({
+          taskId: input.primaryTaskId || input.batchId || String(input.executionId),
+          blockReason: 'postdeploy_session_died',
+          summary: `Sessão do monitor pós-deploy ${input.sessionKey || '(sem key)'} morreu no Gateway sem veredito (sonda: ${input.probeResult?.reason ?? 'sem evidência'}${input.probeResult?.failureSignature ? `, assinatura ${input.probeResult.failureSignature}` : ''}). A verificação do batch ${input.batchId || '—'} ${closedVerification ? "foi fechada como 'failed' com evidência" : 'manteve o veredito existente para o resgate órfão'} e a lease da lane foi liberada sem esperar o TTL (${woken} waiter(s) acordado(s) na mesma transação). Nenhuma reemissão automática: inspeção humana do veredito perdido.`,
+        })
+      } catch (notifyError) {
+        console.warn('[PostDeployVerifier] falha ao alertar postdeploy_session_died (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+      }
+    }
+    return { woken, closedVerification }
+  }
+
+  /** Mensagem sintética para a auditoria do sweep (mesma forma das varreduras). */
+  private zombieSweepMessage(batchId: string, kind: 'adopt' | 'died' | 'released'): QueueMessage {
+    return createQueueMessage({
+      type: 'DEPLOY_BATCH_SUCCEEDED',
+      taskId: batchId,
+      executionId: boundedPostdeployId(`postdeploy-zombie-${kind}-${batchId}-${Date.now()}`),
+      correlationId: undefined,
+      causationId: undefined,
+      payload: { batchId, zombieSweep: kind },
+    })
   }
 
   /**
@@ -3409,9 +4076,9 @@ export class PostDeployVerifier {
     const ttl = this.leaseTtlSeconds(ttlSeconds)
     await this.pool.query(
       `UPDATE motor_active_executions
-          SET model=?, heartbeat_at=NOW(), expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND)
+          SET model=?, owner_instance=?, heartbeat_at=NOW(), expires_at=DATE_ADD(NOW(), INTERVAL ? SECOND)
         WHERE execution_id=? AND phase='postdeploy_monitor'`,
-      [model, ttl, executionId],
+      [model, this.instanceId, ttl, executionId],
     )
   }
 

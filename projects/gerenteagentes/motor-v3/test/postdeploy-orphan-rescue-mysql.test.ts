@@ -406,6 +406,11 @@ describe('PostDeployVerifier — resgate de veredito órfão (subtarefa 2277, My
     )
     await verifier.handle(createMessage('orphan-leased-g', { retry: true, orphan_resume: true }))
     expect((await getVerification('orphan-leased-g'))!.status).toBe('consistent')
+    // Resíduo deste teste: a lease vencida/reatada (agora terminal) NÃO pode
+    // vazar para (h) — o sweep de boot em `resumePendingRetries` (subtarefa 3)
+    // a encontraria como candidata (TTL vencido) e sondaria a sessão, rompendo
+    // a hermeticidade da asserção "sem resgate" de (h).
+    await pool.query(`DELETE FROM motor_active_executions WHERE phase = 'postdeploy_monitor' AND execution_id LIKE ?`, [`postdeploy-orphan-leased-g-%`])
   })
 
   it('(h) retry legítimo retry_count>0 mantém o fluxo anterior: mensagem sem orphan_resume, sem tentativa de resgate', async () => {
@@ -429,8 +434,12 @@ describe('PostDeployVerifier — resgate de veredito órfão (subtarefa 2277, My
 
     await verifier.handle(createMessage('legit-retry-h', { retry: true }))
     // Retry legítimo REEXECUTA (fluxo atual) e jamais passa pelo resgate.
+    // NÃO se consulta o Console PELA SESSÃO DESTE BATCH (contrato do resgate
+    // órfão). O gate de lane R3 (subtarefa 4 — posdeploy-lease-morte-heartbeat-1)
+    // pode sondar linhas órfas de OUTROS batches no compartilhamento do arquivo
+    // (sem cleanup de pv entre testes) — isso não é tentativa de resgate.
     expect(executeTask).toHaveBeenCalledTimes(1)
-    expect(sessionStatus).not.toHaveBeenCalled()
+    expect(sessionStatus.mock.calls.some(c => String((c[0] as { sessionKey?: string })?.sessionKey ?? '').includes('legit-retry-h'))).toBe(false)
     expect((await getVerification('legit-retry-h'))!.status).toBe('consistent')
   })
 
@@ -448,8 +457,12 @@ describe('PostDeployVerifier — resgate de veredito órfão (subtarefa 2277, My
     await verifier.handle(createMessage('hook-key-i', { retry: true, orphan_resume: true }))
 
     // Sem key persistida o resgate nem consulta o Console (nunca se chuta a
-    // key por reconstrução — vínculo é a mesma fonte da criação).
-    expect(sessionStatus).not.toHaveBeenCalled()
+    // key por reconstrução — vínculo é a mesma fonte da criação). A asserção é
+    // sobre a SESSÃO DESTE BATCH: o gate de lane R3 (subtarefa 4) sonda linhas
+    // órfas de outros fixtures compartilhados no arquivo — nunca chuta key por
+    // batch (só usa keys persistidas), então nenhum alvo 'hook-key-i' pode
+    // aparecer nas chamadas.
+    expect(sessionStatus.mock.calls.some(c => String((c[0] as { sessionKey?: string })?.sessionKey ?? '').includes('hook-key-i'))).toBe(false)
     expect(executeTask).toHaveBeenCalledTimes(1)
     const row = await getVerification('hook-key-i')
     expect(row!.status).toBe('consistent')

@@ -1,0 +1,208 @@
+/**
+ * Sonda canônica de vivência da SESSÃO do Monitor pós-deploy (tarefa
+ * tarefa posdeploy: liberar lane por morte de lease (heartbeat), subtarefa 1/R1 — requisitos confirmados por Alexandre em 26/12/2026).
+ *
+ * Contexto (evidência do dia): a lane pós-deploy (maxConcurrent=1) ficou presa duas vezes por leases órfãs e o heartbeat de linha congelou enquanto a sessão seguiu viva no Gateway (deploy-877ea479: linha deletada ~20:32Z com a sessão rodando até 21:54Z; veredito nunca coletado). Regra derivada: NENHUMA decisão de zumbi pós-deploy pode ser tomada sem antes sondar a sessão no Gateway — heartbeat de linha é apenas um sinal FRACO; a verdade está no `sessions.describe`.
+ *
+ * Classificação determinística (`PostDeploySessionProbeStatus`):
+ * - `alive`: run em andamento (describe reporta atividade/lane ocupada) → dono vivo, lease deve SER renovada/adotada, jamais liberar a lane.
+ * - `done`: run finalizado COM resposta disponível → consumidor coleta o veredito aqui mesmo.
+ * - `dead`: describe HTTP 404 (sessão inexistente) OU terminal sem veredito → dono morto SEM trabalho recuperável; só depois de falha consecutiva confirmada quando não-há-certeza.
+ * - `unknown`: erro transitório/timeout/rede do describe — NUNCA tratado como morte; exige falha consecutiva confirmada pelo contador interno (default 3). O status já reflete isso: enquanto `consecutiveFailures < threshold`, devolve `unknown`; somente ao atingir o limite uma única chamada com erro NÃO-classificável vira `dead` (sem certeza absoluta ⇒ nunca se crema/zumbifica).
+ *
+ * Taxonomia compartilhada (fonte única, sem regex duplicada): erros transitórios via `isTransientConsoleError`, ausência da sessão via `isSessionNotFoundError`, assinatura textual via `classifyFailureSignature`. A sonda é pura e stateless por chamada; o contador de falhas consecutivas vive na instância (`createPostDeploySessionProbe`) para que os callers das subtarefas 2-4 compartilhem a MESMA contagem por sessão sondada.
+ *
+ * Precedência determinística do describe bem-sucedido: sinal de run ativo (`laneBusy`/`activity.fingerprint`) ⇒ `alive` SEMPRE vence (R1: nunca decidir por cima de sessão viva, ainda que o payload traga `isComplete` obsoleto); terminal (`isComplete`/`isFailed`) com resposta ⇒ `done`; terminal sem resposta ⇒ `dead`; não-terminal sem nenhum sinal ⇒ `unknown` — ambiguidade jamais vira morte nem veredito obsoleto.
+ */
+
+import { asError, isSessionNotFoundError, isTransientConsoleError } from './consoleTransientErrors.js'
+import { classifyFailureSignature } from './failureSignature.js'
+
+/** Status classificado da sessão pós-deploy no Gateway. */
+export type PostDeploySessionProbeStatus = 'alive' | 'done' | 'dead' | 'unknown'
+
+/** Sessão alvo da sondagem — mesma forma usada pelos clientes Console existentes. */
+export interface PostDeploySessionTarget {
+  /** sessionId do registro local; pode ser '' quando só a key é conhecida (describe é keyed por sessionKey+agentId). */
+  sessionId?: string
+  sessionKey: string
+  agentId: string
+}
+
+/** Shape mínimo do describe consumido pela sonda (compatível com ConsoleHttpApi.getSessionStatus / AnalystConsole). */
+export interface PostDeploySessionDescribeStatus {
+  isComplete?: boolean
+  isFailed?: boolean
+  lastResponse?: string | null
+  error?: string | null
+  laneBusy?: boolean
+  activity?: { fingerprint?: string; repeatedToolCalls?: number } | null
+  finishReason?: string | null
+  lastRunError?: string | null
+}
+
+/** Porta mínima de Console exigida pela sonda (mesmo contrato dos consumidores existentes). */
+export interface PostDeploySessionProbeConsoleApi {
+  getSessionStatus(session: PostDeploySessionTarget): Promise<PostDeploySessionDescribeStatus>
+}
+
+/** Evidência retornada junto do status para uso pelos callers das subtarefas 2-4. */
+export interface PostDeploySessionProbeResult {
+  status: PostDeploySessionProbeStatus
+  target: PostDeploySessionTarget
+  /** Timestamp da observação (Date.now() no momento da sondagem/classificação). */
+  observedAt: number | null
+  /** Última resposta disponível quando `done` (texto bruto do veredito, sem parse). */
+  lastResponse?: string | undefined
+  /** Assinatura determinística derivada via classifyFailureSignature quando há evidência textual (`lastRunError`). */
+  failureSignature?: ReturnType<typeof classifyFailureSignature> | undefined
+  /** Motivo humano-legível da classificação (auditoria/logs). */
+  reason: string
+  /** true quando a decisão veio de erro transitório ainda não confirmado por falhas consecutivas. */
+  transient?: boolean | undefined
+}
+
+export interface CreatePostDeploySessionProbeOptions {
+  consoleApi: PostDeploySessionProbeConsoleApi | null | undefined
+  logger?: { warn?: (...args: unknown[]) => void; info?: (...args: unknown[]) => void } | null | undefined
+  /** Nº mínimo de erros NÃO-classificáveis consecutivos antes de declarar `dead`. Default 3. */
+  deadAfterConsecutiveFailures?: number
+}
+
+/** Contador interno por sessão sondada — chaveado por sessionKey+agentId. */
+interface ProbeState {
+  consecutiveUnknownFailures: number
+  lastObservedAt: number | null
+}
+
+const DEFAULT_DEAD_AFTER_CONSECUTIVE_FAILURES = 3
+
+/** Normaliza a chave do contador (mesma entrada ⇒ mesma chave, independente de campos extras). */
+function probeStateKey(target: PostDeploySessionTarget): string {
+  return `${target.sessionKey ?? ''}|${target.agentId ?? ''}`
+}
+
+/** Extrai texto evidenciável da resposta/erro do describe para assinatura determinística. */
+function evidenceText(status: PostDeploySessionDescribeStatus, errorMessage?: string): string {
+  const parts = [status.lastRunError, status.error, errorMessage].filter(Boolean).map(String)
+  return parts.join(' ').trim()
+}
+
+/** true quando o describe prova run em andamento (lane ocupada ou atividade observada). */
+function hasActiveRunSignal(status: PostDeploySessionDescribeStatus): boolean {
+  if (status.laneBusy === true) return true
+  // activity com fingerprint presente é sinal positivo de progresso observado; ausência não adia nem mata.
+  return Boolean(status.activity && typeof status.activity.fingerprint === 'string' && status.activity.fingerprint.length > 0)
+}
+
+/**
+ * Cria a sonda canônica de vivência da sessão pós-deploy. A instância mantém o contador de falhas consecutivas POR SESSÃO — os callers das subtarefas 2-4 devem compartilhar uma única instância por alvo para que "falha consecutiva confirmada" tenha semântica real entre ciclos de renew/boot-sweep.
+ */
+export function createPostDeploySessionProbe(options: CreatePostDeploySessionProbeOptions) {
+  const deadAfter = Math.max(1, options.deadAfterConsecutiveFailures ?? DEFAULT_DEAD_AFTER_CONSECUTIVE_FAILURES)
+  const states = new Map<string, ProbeState>()
+
+  function stateFor(target: PostDeploySessionTarget): ProbeState {
+    const key = probeStateKey(target)
+    let state = states.get(key)
+    if (!state) {
+      state = { consecutiveUnknownFailures: 0, lastObservedAt: null }
+      states.set(key, state)
+    }
+    return state
+  }
+
+  /** Limpa o estado acumulado de uma sessão (ex.: veredito coletado/lanche liberada). Aditivo e opcional. */
+  function forget(sessionKey: string, agentId?: string): void {
+    for (const [key] of Array.from(states.entries())) {
+      if (sessionKey && !key.startsWith(`${sessionKey}|`)) continue
+      if (agentId !== undefined && !key.endsWith(`|${agentId}`)) continue
+      states.delete(key)
+    }
+  }
+
+  async function probe(target: PostDeploySessionTarget): Promise<PostDeploySessionProbeResult> {
+    const observedAt = Date.now()
+    const state = stateFor(target)
+
+    if (!options.consoleApi || typeof options.consoleApi.getSessionStatus !== 'function') {
+      // Sem Console consultável não há como provar nada — jamais `dead`. O contador NÃO avança aqui: sem chamada bem-sucedida ou falha classificável, não há evidência nova; a decisão fica em `unknown` até um caller com acesso real ao describe confirmar morte por outra via (404 explícito). Isso preserva a regra R1: heartbeat/silêncio local nunca zumbificam sozinho.
+      return {
+        status: 'unknown',
+        target,
+        observedAt: null,
+        reason: 'console_api_indisponivel_para_sondagem',
+        transient: true,
+      }
+    }
+
+    let status: PostDeploySessionDescribeStatus | null = null
+    let errorMessage: string | undefined
+    try {
+      status = await options.consoleApi.getSessionStatus({ sessionId: target.sessionId ?? '', sessionKey: target.sessionKey, agentId: target.agentId })
+    } catch (error) {
+      errorMessage = asError(error).message
+    }
+
+    // 404 canônico do describe ⇒ sessão inexistente no Gateway: MORTE SEM DÚVIDA (fonte única isSessionNotFoundError). Não depende de contagem — é fato estrutural codificado na mensagem.
+    if (errorMessage !== undefined && isSessionNotFoundError(new Error(errorMessage))) {
+      state.consecutiveUnknownFailures = 0
+      state.lastObservedAt = observedAt
+      return { status: 'dead', target, observedAt, reason: 'sessao_inexistente_no_gateway_404' }
+    }
+
+    // Erro transitório/rede NUNCA vira morte; conta como falha não-confirmada e devolve unknown. Só ao atingir o limite uma chamada com erro NÃO-transiente classificado pode escalar para dead (sem certeza absoluta ⇒ nunca se crema um claim/zumbifica uma execução viva). Observação: erros transientes RESETAM o contador porque indicam que o problema é infra momentânea, não ausência da sessão — a próxima sondagem bem-sucedida decide com evidência fresca.
+    if (status === null) {
+      const error = new Error(errorMessage ?? 'desconhecido')
+      if (isTransientConsoleError(error)) {
+        state.consecutiveUnknownFailures = 0
+        options.logger?.warn?.('[postDeploySessionProbe] describe transitório — mantendo unknown', { sessionKey: target.sessionKey, agentId: target.agentId, consecutiveFailures: state.consecutiveUnknownFailures })
+        return { status: 'unknown', target, observedAt: null, reason: `erro_transitorio_describe`, transient: true }
+      }
+      state.consecutiveUnknownFailures += 1
+      const signature = classifyFailureSignature({ text: evidenceText({}, errorMessage) })
+      if (state.consecutiveUnknownFailures >= deadAfter && signature !== 'provider_unavailable' && signature !== 'run_timeout') {
+        // Só declara morte quando as falhas consecutivas confirmaram e a assinatura NÃO aponta para parede de provedor/tempo (essas podem ser transitórias disfarçadas; R1 exige cautela máxima antes de zumbificar). Em caso duvidoso mantém unknown.
+        return { status: 'dead', target, observedAt, reason: `falhas_consecutivas_confirmadas(${state.consecutiveUnknownFailures})_sem_certeza_absoluta`, failureSignature: signature }
+      }
+      return { status: 'unknown', target, observedAt: null, reason: `describe_falhou_nao_classificado_${signature}(consecutivos=${state.consecutiveUnknownFailures}/${deadAfter})`, transient: false }
+    }
+
+    // Describe respondeu com sucesso ⇒ qualquer contagem anterior está invalidada por evidência fresca.
+    state.consecutiveUnknownFailures = 0
+    state.lastObservedAt = observedAt
+
+    // 1) Run em andamento / lane ocupada ⇒ ALIVE tem precedência absoluta sobre done/dead: nunca liberar a lane por cima de sessão viva (R1 explícito — linha congelada + sessão running = dono morto mas trabalho vivo; renovar/adotar lease). O sinal positivo vence até um `isComplete` obsoleto no mesmo payload.
+    if (hasActiveRunSignal(status)) {
+      return { status: 'alive', target, observedAt, reason: 'run_em_andamento_ou_lane_ocupada' }
+    }
+
+    const terminal = status.isComplete === true || status.isFailed === true
+
+    // 2) Não-terminal sem nenhum sinal de run ativo: sessão EXISTE no Gateway mas não há evidência de vida nem de término. Ambiguidade ⇒ `unknown` — nunca `dead` (R1 proíbe zumbificar sem 404/terminal confirmado) e nunca `done` com texto obsoleto de run anterior.
+    if (!terminal) {
+      return { status: 'unknown', target, observedAt, reason: 'sessao_existe_sem_run_ativo_nem_terminal' }
+    }
+
+    // 3) Terminal COM resposta disponível ⇒ DONE (consumidor coleta o veredito aqui mesmo; evita perder trabalho como no incidente deploy-877ea479). lastResponse vazia em terminal não é veredito recuperável — cai na regra 4.
+    const responseText = typeof status.lastResponse === 'string' ? status.lastResponse.trim() : ''
+    if (responseText.length > 0) {
+      return { status: 'done', target, observedAt, reason: 'terminal_com_veredito_disponivel', lastResponse: status.lastResponse as string | undefined, failureSignature: classifyFailureSignature({ text: evidenceText(status), finishReason: status.finishReason ?? null }) }
+    }
+
+    // 4) Terminal SEM veredito/resposta ⇒ DEAD (sessão inexistente funcionalmente para o pós-deploy). Assinatura textual quando houver evidência de parede física.
+    const terminalSignature = classifyFailureSignature({ text: evidenceText(status), finishReason: status.finishReason ?? null })
+    return { status: 'dead', target, observedAt, reason: 'terminal_sem_veredito', failureSignature: terminalSignature }
+  }
+
+  return { probe, forget }
+}
+
+/** Atalho stateless para chamadas pontuais sem contagem compartilhada (usa sempre threshold=1 e estado efêmero). Prefira createPostDeploySessionProbe nos loops de renew/boot-sweep. */
+export async function probePostDeploySessionStatus(
+  consoleApi: PostDeploySessionProbeConsoleApi | null | undefined,
+  target: PostDeploySessionTarget,
+): Promise<PostDeploySessionProbeResult> {
+  const instance = createPostDeploySessionProbe({ consoleApi, deadAfterConsecutiveFailures: 1 })
+  return instance.probe(target)
+}

@@ -569,6 +569,7 @@ export const REALTIME_PROJECTION_SCRATCH_DDL: readonly string[] = [
     \`phase\` varchar(20) NOT NULL,
     \`provider\` varchar(100) NULL,
     \`model\` varchar(200) NULL,
+    \`owner_instance\` varchar(200) NULL,
     \`started_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     \`heartbeat_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
     \`expires_at\` timestamp NOT NULL,
