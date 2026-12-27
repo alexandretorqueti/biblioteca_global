@@ -3160,10 +3160,14 @@ export class GerenteAgentesService {
              reason_code AS reasonCode, result_json AS resultJson,
              duration_ms AS durationMs, created_at AS createdAt
         FROM motor_operation_log
-       WHERE CAST(tarefa_id AS BINARY) = CAST(COALESCE(
-         (SELECT external_id FROM tarefas WHERE id = ${tarefaId} LIMIT 1),
-         ${String(tarefaId)}
-       ) AS BINARY)
+       -- task-p2-1363/subtarefa 2427: igualdade direta sargável.
+       -- Envolver tarefa_id em conversão binária anulava o índice
+       -- motor_operation_log_task_time_idx (EXPLAIN real em produção: type=ALL,
+       -- rows≈653k + filesort sobre linhas largas com result_json) e estourava o sort
+       -- buffer do MySQL (ER_OUT_OF_SORTMEMORY, errno 1038) via prepared statement.
+       -- As duas colunas compartilham utf8mb4_unicode_ci; a forma atual mantém acesso
+       -- ref ao índice. NÃO reintroduzir conversões no predicado.
+        WHERE tarefa_id = COALESCE((SELECT external_id FROM tarefas WHERE id = ${tarefaId} LIMIT 1), ${String(tarefaId)})
        ORDER BY created_at DESC, sequence DESC
        LIMIT 500
     `);
