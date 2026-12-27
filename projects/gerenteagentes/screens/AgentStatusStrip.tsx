@@ -505,8 +505,17 @@ const KEYFRAMES_CSS = `
     transform: scale(1);
     opacity: 0.6;
   }
+  /* Opção (b) da especificação: expansão máxima do pulso reduzida de
+     scale(2.5) para scale(2), equivalente à sugestão "spread 8px→5–6px" do
+     pedido original (~-40% na extensão radial além da base; raio visual vai de
+     ~50px para ~40px a partir do centro do dot com inset -4). A opacidade faz
+     fade linear até zero exatamente no frame final, então o excedente residual
+     sobre a borda superior fica na cauda já quase invisível da curva — o halo
+     o halo deixa de ultrapassar a borda superior conforme reportado. Dot central intacto,
+     animação contínua e suave preservadas; nada muda em nomes/testids/lógica.
+     Tarefa task-p2-1375 / subtarefa 3 (halo verde dos agentes Analista/Monitor). */
   100% {
-    transform: scale(2.5);
+    transform: scale(2);
     opacity: 0;
   }
 }
