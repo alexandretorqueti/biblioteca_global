@@ -209,6 +209,26 @@ export interface DeployRepositoryBlockDeps {
 }
 
 /**
+ * Desfecho do resgate de lock de deploy vazado por dono morto
+ * (posdeploy-lease-morte-heartbeat-1/2419, R4).
+ */
+export interface LeakedDeployLockOutcome {
+  released: boolean
+  /** Dono real lido em `locked_by` (NULL quando o lock estava livre). */
+  lockedBy: string | null
+  /** Status do batch dono no instante da detecção; NULL = linha ausente. */
+  ownerStatus: string | null
+  /** Idade do lock em segundos (NULL quando `locked_at` ausente = tratada como antiga). */
+  ageSeconds: number | null
+  skipReason?:
+    | 'lock_free'
+    | 'live_owner'
+    | 'grace_period'
+    | 'non_batch_owner'
+    | 'race_reatquired'
+}
+
+/**
  * Persistência transacional do deploy. Este repositório é a fronteira que
  * protege claim, criação de lote e outbox contra reentrega do RabbitMQ.
  */
@@ -739,6 +759,121 @@ export class DeployRepository {
     const row = rows[0]
     if (!row || Number(row.locked) !== 1) return null
     return row.locked_by ? String(row.locked_by) : null
+  }
+
+  /**
+   * Resgate de lock de deploy VAZADO por batch morto: `motor_deploy_lock(id=1)`
+   * travado cujo `locked_by` aponta um `deploy_batches` em status terminal
+   * (succeeded/failed/cancelled) ou uma linha INEXISTENTE de batch no formato
+   * canônico `deploy-<uuid>` é destravado com auditoria em
+   * `motor_operation_log` (fase `deploy_lock_released`, reason_code
+   * `leaked_lock_dead_owner`, dono real + idade registrados) na MESMA
+   * transação do release — nunca liberar em silêncio (padrão do sweep de lock
+   * urgente do ActiveExecutionSweeper).
+   *
+   * Proteções (caso evidenciado 26/12: fantasma do swap das 19:55Z travou o
+   * deploy da task 1363 por ~1h20):
+   * - Dono VIVO (batch `pending`/`running`) NUNCA é liberado — recusa continua
+   *   e o reconciliador de lotes cuida do retry (padrão bloqueio 5382);
+   * - `locked_by` que não tem forma de batch-id (ex.: `urgente-<taskId>`,
+   *   `manual-merge-<tema>`) NÃO é tocado por este caminho — lane urgente tem
+   *   varredura própria e merges manuais na base são protocolo reconhecido;
+   * - Graça mínima desde `locked_at` (default 120s, padrão dos demais sweeps)
+   *   fecha a corrida entre claim (INSERT do lote + lock) e esta leitura;
+   * - O UPDATE é guardado por `locked_by = dono lido` — re-aquisição concorrente
+   *   anula o release (skipReason `race_reatquired`);
+   * - NÃO reativa deploy_requests: novo pedido de deploy segue o fluxo normal.
+   */
+  async releaseLeakedDeployLock(opts?: {
+    graceMs?: number
+    source?: string
+  }): Promise<LeakedDeployLockOutcome> {
+    const graceMs = Math.max(0, opts?.graceMs ?? 120_000)
+    const graceSeconds = Math.ceil(graceMs / 1000)
+    const source = opts?.source ?? 'deploy_lock_sweep'
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [lockRows] = await connection.query<Array<RowDataPacket & {
+        locked: number | string; locked_by: string | null; locked_age_s: number | string | null
+      }>>(
+        `SELECT locked, locked_by, TIMESTAMPDIFF(SECOND, locked_at, NOW()) AS locked_age_s
+           FROM motor_deploy_lock WHERE id = 1 FOR UPDATE`,
+      )
+      const lock = lockRows[0]
+      if (!lock || Number(lock.locked) !== 1) {
+        await connection.commit()
+        return { released: false, lockedBy: null, ownerStatus: null, ageSeconds: null, skipReason: 'lock_free' }
+      }
+      const lockedBy = String(lock.locked_by ?? '').trim()
+      if (!lockedBy) {
+        await connection.commit()
+        return { released: false, lockedBy: null, ownerStatus: null, ageSeconds: null, skipReason: 'lock_free' }
+      }
+      const ageSeconds = lock.locked_age_s == null ? null : Number(lock.locked_age_s)
+      // `locked_at` ausente/travada muito nova: trate como jovem (advisory só
+      // para batch terminal? não — a graça protege também o race do claim).
+      if (ageSeconds != null && ageSeconds < graceSeconds) {
+        await connection.commit()
+        return { released: false, lockedBy, ownerStatus: null, ageSeconds, skipReason: 'grace_period' }
+      }
+      const [batchRows] = await connection.query<Array<RowDataPacket & { status: string }>>(
+        `SELECT status FROM deploy_batches WHERE batch_id = ? LIMIT 1`, [lockedBy],
+      )
+      const ownerStatus = batchRows[0] ? String(batchRows[0].status) : null
+      const alive = ownerStatus === 'pending' || ownerStatus === 'running'
+      if (alive) {
+        await connection.commit()
+        return { released: false, lockedBy, ownerStatus, ageSeconds, skipReason: 'live_owner' }
+      }
+      // Dono morto por batch terminal; por ausência de linha, só quando o
+      // dono tem forma canônica de batch-id (não toca urgente-*/manual-merge-*).
+      const looksLikeBatchId = /^deploy-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(lockedBy)
+      if (ownerStatus === null && !looksLikeBatchId) {
+        await connection.commit()
+        return { released: false, lockedBy, ownerStatus, ageSeconds, skipReason: 'non_batch_owner' }
+      }
+      const [update] = await connection.query<ResultSetHeader>(
+        `UPDATE motor_deploy_lock
+            SET locked = FALSE, locked_at = NULL, locked_by = NULL, reason = NULL
+          WHERE id = 1 AND locked = TRUE
+            AND locked_by = ? COLLATE utf8mb4_unicode_ci`,
+        [lockedBy],
+      )
+      if (Number((update as { affectedRows?: number } | undefined)?.affectedRows ?? 0) === 0) {
+        await connection.rollback()
+        return { released: false, lockedBy, ownerStatus, ageSeconds, skipReason: 'race_reatquired' }
+      }
+      // Auditoria canônica na MESMA transação (invariante do sweep urgente):
+      // se o INSERT falhar, o rollback desfaz o release — lock liberada sem
+      // rastro não é aceitável.
+      await connection.query(
+        `INSERT INTO motor_operation_log (
+          operation_id, sequence, phase, outcome, message_id, message_type,
+          input_json, result_json, reason_code
+        ) VALUES (?, 1, 'deploy_lock_released', 'succeeded', ?, 'deploy_lock_leaked_release', ?, ?, 'leaked_lock_dead_owner')`,
+        [
+          randomUUID(),
+          `motor:${source}`.slice(0, 200),
+          JSON.stringify({
+            lockedBy, ownerStatus: ownerStatus ?? 'batch-ausente',
+            ageSeconds, graceMs, source,
+          }),
+          JSON.stringify({ released: true, reason: 'leaked_lock_dead_owner' }),
+        ],
+      )
+      await connection.commit()
+      console.log(JSON.stringify({
+        event: 'deploy_lock_leaked_released', source, lockedBy,
+        ownerStatus: ownerStatus ?? 'batch-ausente', ageSeconds,
+      }))
+      return { released: true, lockedBy, ownerStatus, ageSeconds }
+    } catch (error) {
+      try { await connection.rollback() } catch { /* rollback não mascara a falha original */ }
+      throw error
+    } finally {
+      connection.release()
+    }
   }
 
   /**

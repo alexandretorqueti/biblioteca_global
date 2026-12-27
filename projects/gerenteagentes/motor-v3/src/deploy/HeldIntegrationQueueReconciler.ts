@@ -66,6 +66,19 @@ export interface HeldIntegrationReconcilerRepository {
     sleep?: (ms: number) => Promise<void>
   }): Promise<T>
   markTaskIntegrated(databaseTaskId: number, baseCommit: string): Promise<void>
+  /**
+   * R4 (posdeploy-lease-morte-heartbeat-1/2419): destrava lock de deploy
+   * vazada por batch terminal/ausente, com auditoria na mesma transação.
+   * Opcional: fake/legado sem o método mantém o comportamento histórico
+   * (`stale_lock` = só alertar). Dono vivo/não-batch nunca é liberado aqui.
+   */
+  releaseLeakedDeployLock?(opts?: { graceMs?: number; source?: string }): Promise<{
+    released: boolean
+    lockedBy: string | null
+    ownerStatus: string | null
+    ageSeconds: number | null
+    skipReason?: string
+  }>
 }
 
 export interface HeldIntegrationAlertSender {
@@ -274,7 +287,37 @@ export class HeldIntegrationQueueReconciler {
         if (ownerAlive) return 'batch'
         const ageMs = lock.locked_age_s == null ? Number.POSITIVE_INFINITY : Number(lock.locked_age_s) * 1000
         if (ageMs < this.staleLockGraceMs) return 'batch'
-        return 'stale_lock'
+        // R4 (posdeploy-lease-morte-heartbeat-1/2419): antes de tratar como
+        // stale-alerta, tenta o resgate do vazamento. A decisão (terminal vs
+        // ausente vs dono não-batch vs graça) vive em
+        // `DeployRepository.releaseLeakedDeployLock` — fonte única com o boot
+        // sweep. Liberou ⇒ reavalia a janela (swap abaixo ainda protege o
+        // blue-green); não liberou ⇒ comportamento histórico (alerta, nunca
+        // integra pela metade).
+        if (this.config.repository.releaseLeakedDeployLock) {
+          try {
+            const leaked = await this.config.repository.releaseLeakedDeployLock({
+              graceMs: this.staleLockGraceMs, source: 'held_integration_cycle',
+            })
+            if (leaked.released) {
+              console.log(JSON.stringify({
+                event: 'held_integration_leaked_lock_released',
+                lockedBy: leaked.lockedBy, ownerStatus: leaked.ownerStatus,
+                ageSeconds: leaked.ageSeconds,
+              }))
+            } else {
+              return 'stale_lock'
+            }
+          } catch (error) {
+            console.warn(JSON.stringify({
+              event: 'held_integration_leaked_lock_release_failed',
+              error: error instanceof Error ? error.message : String(error),
+            }))
+            return 'stale_lock'
+          }
+        } else {
+          return 'stale_lock'
+        }
       }
       // Janela de swap: lote com deploy remoto em curso (lock já liberado,
       // API/motor podem reiniciar a qualquer momento). O ciclo de órfãos de

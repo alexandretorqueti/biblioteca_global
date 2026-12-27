@@ -1179,12 +1179,22 @@ export class DeployConsumer {
       : `Deploy batch ${batch.batchId}`
     const acquired = await this.repository.acquireDeployLock(batch.batchId, lockReason)
     if (!acquired) {
+      // R4 (posdeploy-lease-morte-heartbeat-1/2419): a recusa precisa apontar
+      // o DONO REAL da trava (locked_by lido da linha), não só o batchId do
+      // reclamante — sem isso o log mostra "por outro batch (batchId=eu-mesmo)"
+      // e a triagem perde ~1h20 caçando o Fantasma do swap (task 1363, 26/12).
+      // Leitura defensiva: fake/legado sem o método ⇒ 'desconhecido'.
+      const lockOwner = await this.repository.getDeployLockOwner?.()
+        .catch(() => null) ?? null
+      const ownerLabel = lockOwner && lockOwner !== batch.batchId
+        ? lockOwner
+        : (lockOwner ? `${lockOwner} (reclamante re-incidiu sobre a propria trava)` : 'desconhecido')
       // D4a (E53, padrão exact/code da 0075): lock ocupado ganha trilha de
       // catálogo. Trilha pura — o throw abaixo continua sendo o mecanismo de
       // retry do legado (reação occ-1 A06_RETRY não tem efeito físico aqui).
       await this.routeGovernedFailure(message, 'deploy_lock_busy', 'deploy_lock_busy',
-        `Lock de deploy ja adquirido por outro batch (batchId=${batch.batchId})`)
-      throw new Error(`Lock de deploy já adquirido por outro batch (batchId=${batch.batchId})`)
+        `Lock de deploy ja adquirido por outro batch (batchId=${batch.batchId}; dono real do lock=${ownerLabel})`)
+      throw new Error(`Lock de deploy já adquirido por outro batch (batchId=${batch.batchId}; dono real do lock=${ownerLabel})`)
     }
 
     try {
