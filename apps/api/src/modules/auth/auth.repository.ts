@@ -103,6 +103,12 @@ export interface AuthRepository {
   ): Promise<EmailVerificationRow | undefined>
   incrementVerificationAttempts(id: number): Promise<void>
   markVerificationUsed(id: number): Promise<void>
+  /** Projeto ativo pelo slug (tarefa "Token de acesso para IA", S3). */
+  findProjetoAtivoPorSlug(
+    slug: string,
+  ): Promise<{ id: number; nome: string; slug: string } | undefined>
+  /** Vínculo pivot admin — idempotente (INSERT … ON DUPLICATE KEY UPDATE). */
+  garantirVinculoAdmin(usuarioId: number, projetoId: number): Promise<void>
 }
 
 export const AUTH_REPOSITORY = Symbol("AUTH_REPOSITORY")
@@ -402,5 +408,30 @@ export class DrizzleAuthRepository implements AuthRepository {
       .update(emailVerifications)
       .set({ usedAt: new Date() })
       .where(eq(emailVerifications.id, id))
+  }
+
+  // ── Token de acesso para IA (tarefa task-p1-1368, subtarefa 3) ─────────
+
+  async findProjetoAtivoPorSlug(
+    slug: string,
+  ): Promise<{ id: number; nome: string; slug: string } | undefined> {
+    const linhas = await this.db
+      .select({ id: projetos.id, nome: projetos.nome, slug: projetos.slug })
+      .from(projetos)
+      .where(and(eq(projetos.slug, slug), eq(projetos.ativo, true)))
+      .limit(1)
+    return linhas.at(0)
+  }
+
+  /**
+   * Garante o vínculo pivot admin do usuário com o projeto — mesmo padrão do
+   * seed (onDuplicateKeyUpdate perfil "admin"): re-execuções não duplicam e
+   * nunca deixam o par sem linha.
+   */
+  async garantirVinculoAdmin(usuarioId: number, projetoId: number): Promise<void> {
+    await this.db
+      .insert(projetosUsuarios)
+      .values({ usuarioId, projetoId, perfil: "admin" })
+      .onDuplicateKeyUpdate({ set: { perfil: "admin" } })
   }
 }

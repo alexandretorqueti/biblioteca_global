@@ -77,6 +77,7 @@ export {
   setPasswordRequestSchema,
   resetPasswordRequestSchema,
   perfilAtualizacaoRequestSchema,
+  trocarIaTokenRequestSchema,
 } from "./auth"
 export type {
   LoginIdentifierType,
@@ -105,6 +106,9 @@ export type {
   MeResponse,
   PerfilAtualizacaoRequest,
   PerfilProprioResponse,
+  TrocarIaTokenRequest,
+  IaTokenProjetoInfo,
+  IaTokenResponse,
 } from "./auth"
 
 // LGPD — consentimento e direitos do titular

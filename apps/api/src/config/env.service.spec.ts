@@ -19,6 +19,7 @@
  *    FORJADOR_AGENT_ID / VITRINE_PERSONALIDADE_AGENT_ID ele obrigatoriamente
  *    é o id com hífens.
  */
+import { randomBytes } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -77,6 +78,93 @@ describe("Guard anti-typo — fontes de config e literal do código", () => {
   it(".env.example traz o agente correto no valor de VITRINE_PERSONALIDADE_AGENT_ID", () => {
     const linha = ler(".env.example").match(/^VITRINE_PERSONALIDADE_AGENT_ID=(.*)$/m)
     expect(linha?.[1]).toBe(AGENTE_CORRETO)
+  })
+})
+
+// ============================================================================
+// IA local — token de acesso às APIs da biblioteca
+// (tarefa "Token de acesso para IA", subtarefa 1)
+// ============================================================================
+
+describe("EnvService.iaLocalToken (IA_LOCAL_TOKEN)", () => {
+  const TOKEN_FORTE = randomBytes(32).toString("hex") // 64 hex chars ≥ 32
+
+  it("ausente → null (feature desligada; nenhuma outra variável muda)", () => {
+    expect(novoEnvService().iaLocalToken).toBeNull()
+  })
+
+  it("definida com ≥32 caracteres → devolve o valor", () => {
+    expect(novoEnvService({ IA_LOCAL_TOKEN: TOKEN_FORTE }).iaLocalToken).toBe(TOKEN_FORTE)
+  })
+
+  it.each(["curto", "0123456789abcdef0123456789abcde", "   "])(
+    "valor fraco/vazio '%s' não passa sem erro estático",
+    (bruto) => {
+      if (bruto.trim() === "") return // vazio ≡ ausente → null, não erro
+      expect(() => novoEnvService({ IA_LOCAL_TOKEN: bruto }).iaLocalToken).toThrow(
+        /IA_LOCAL_TOKEN/,
+      )
+    },
+  )
+
+  it("token de exatamente 31 caracteres falha; 32 passa", () => {
+    const trintaEum = "a".repeat(31)
+    expect(() => novoEnvService({ IA_LOCAL_TOKEN: trintaEum }).iaLocalToken).toThrow(/IA_LOCAL_TOKEN/)
+    expect(novoEnvService({ IA_LOCAL_TOKEN: "a".repeat(32) }).iaLocalToken).toHaveLength(32)
+  })
+
+  it("erro do token fraco é ESTÁTICO — jamais ecoa o valor informado", () => {
+    const SECRETO = "fraco-para-testar-nao-ecoar"
+    let mensagem: string
+    try {
+      const valor = novoEnvService({ IA_LOCAL_TOKEN: SECRETO }).iaLocalToken
+      mensagem = `SEM_ERRO:${String(valor)}`
+    } catch (e) {
+      mensagem = e instanceof Error ? e.message : String(e)
+    }
+    expect(mensagem).toContain("IA_LOCAL_TOKEN")
+    expect(mensagem).not.toContain(SECRETO)
+  })
+})
+
+describe("EnvService.iaProjetosPermitidos (IA_PROJETOS_PERMITIDOS)", () => {
+  it("ausente → lista vazia (= todos os projetos ativos)", () => {
+    expect(novoEnvService().iaProjetosPermitidos).toEqual([])
+  })
+
+  it("vazia → lista vazia", () => {
+    expect(novoEnvService({ IA_PROJETOS_PERMITIDOS: "" }).iaProjetosPermitidos).toEqual([])
+  })
+
+  it("parseada como slugs separados por vírgula, com trim e descarte de entradas vazias", () => {
+    const env = novoEnvService({ IA_PROJETOS_PERMITIDOS: " taqui , sistema-adm-global ,, outro " })
+    expect(env.iaProjetosPermitidos).toEqual(["taqui", "sistema-adm-global", "outro"])
+  })
+
+  it("slug único sem vírgula → lista com um item", () => {
+    expect(novoEnvService({ IA_PROJETOS_PERMITIDOS: "taqui" }).iaProjetosPermitidos).toEqual(["taqui"])
+  })
+})
+
+describe("Paridade de repasse — fontes de config documentam as variáveis da IA local", () => {
+  it.each([
+    ".env.example",
+    ".env.dev.example",
+    "infra/docker/compose.biblioteca.yaml",
+  ])("%s traz IA_LOCAL_TOKEN e IA_PROJETOS_PERMITIDOS", (arquivo) => {
+    const conteudo = ler(arquivo)
+    expect(conteudo).toContain("IA_LOCAL_TOKEN")
+    expect(conteudo).toContain("IA_PROJETOS_PERMITIDOS")
+  })
+
+  it(".env.example documenta a geração do token (openssl rand -hex 32)", () => {
+    expect(ler(".env.example")).toContain("openssl rand -hex 32")
+  })
+
+  it("compose repassa as duas variáveis para o contêiner da API, sem default no token", () => {
+    const infra = ler("infra/docker/compose.biblioteca.yaml")
+    expect(infra.match(/^\s*IA_LOCAL_TOKEN:\s*\$\{IA_LOCAL_TOKEN:-?\}/m)?.[0]).toBeDefined()
+    expect(infra.match(/^\s*IA_PROJETOS_PERMITIDOS:/m)?.[0]).toBeDefined()
   })
 })
 
