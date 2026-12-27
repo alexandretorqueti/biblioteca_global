@@ -69,9 +69,16 @@ const EXCEPTION_STATIONS: Station[] = [
 ]
 const ALL_STATIONS = [...MAIN_STATIONS, ...EXCEPTION_STATIONS]
 const STATUS_FILTERS = [
-  { value: "active", label: "Em execução", statuses: ["running", "analyzing", "motor_fix"] },
-  { value: "attention", label: "Atenção", statuses: ["blocked", "failed", "awaiting_clarification"] },
-  { value: "done", label: "Concluídas", statuses: ["completed", "closed", "finalizada", "deployed", "deployada"] },
+  { value: "active", label: "Em execução", statuses: ["running", "analyzing", "motor_fix"], dot: "#818CF8" },
+  { value: "attention", label: "Atenção", statuses: ["blocked", "failed", "awaiting_clarification"], dot: "#F59E0B" },
+  { value: "done", label: "Concluídas", statuses: ["completed", "closed", "finalizada", "deployed", "deployada"], dot: "#22C55E" },
+]
+// Chips de prioridade sem a palavra "Prioridade" repetida (limpa a faixa —
+// o rótulo do grupo já comunica a categoria) e com a acentuação correta.
+const PRIORITY_FILTERS: Array<{ value: Prioridade; label: string; dot: string }> = [
+  { value: "alta", label: "Alta", dot: "#EF4444" },
+  { value: "media", label: "Média", dot: "#F59E0B" },
+  { value: "baixa", label: "Baixa", dot: "#64748B" },
 ]
 const ICONS: Record<string, React.ComponentType<{ sx?: object }>> = {
   draft: EditNoteRounded, planned: ContentPasteRounded, analyzing: SearchRounded, ready: HourglassBottomRounded,
@@ -114,6 +121,16 @@ const StatPill = ({ children, tone = "neutral" }: { children: React.ReactNode; t
   <Box sx={{ display: "inline-flex", alignItems: "center", px: 1.25, py: 0.25, borderRadius: 999, border: 1, borderColor: tone === "active" ? "primary.light" : "divider", bgcolor: "background.paper" }}>
     <Typography variant="caption" color="text.secondary" component="span" sx={{ whiteSpace: "nowrap", lineHeight: 1.4 }}>{children}</Typography>
   </Box>
+)
+
+// Rótulo de grupo da faixa de filtros rápidos ("Estado" / "Prioridade").
+const FilterGroupLabel = ({ children }: { children: React.ReactNode }) => (
+  <Typography component="span" sx={{ fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: ".05em", color: "text.secondary", mr: .25, lineHeight: 1.4, whiteSpace: "nowrap" }}>{children}</Typography>
+)
+
+// Dot de status dentro do chip (mesma linguagem das cores de estágio da maquete).
+const FilterChipDot = ({ color }: { color: string }) => (
+  <Box component="span" aria-hidden="true" sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: color, flexShrink: 0 }} />
 )
 
 // Conector sutil entre estações (setas discretas, aria-hidden preservado para os testes).
@@ -313,15 +330,31 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     <Stack spacing={1.5} sx={{ p: { xs: 1.5, md: 2 } }}>
       <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "stretch", md: "center" }} spacing={1}>
         <Stack direction="row" spacing={1} alignItems="center"><AccountTreeRounded color="primary" /><Box><Typography variant="h6" fontWeight={800}>Mapa da operação</Typography><Typography variant="body2" color="text.secondary">Fluxo vivo de tarefas e intervenções</Typography></Box></Stack>
-        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap><StatPill><Box component="span" sx={{ fontWeight: 700, color: "text.primary" }}>{filtered.length}</Box> de {tarefas.length} tarefas</StatPill><StatPill tone={activityCount ? "active" : "neutral"}><Box component="span" sx={{ color: activityCount ? "primary.main" : "text.disabled", mr: .5 }}>●</Box><Box component="span" sx={{ fontWeight: 700, color: activityCount ? "text.primary" : "text.secondary" }}>{activityCount}</Box> em atividade</StatPill><Button size="small" startIcon={<FilterAltRounded />} onClick={() => setFiltersOpen(open => !open)}>{activeFilters ? "Filtros ativos" : "Filtros"}</Button></Stack>
+        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap><StatPill><Box component="span" sx={{ fontWeight: 700, color: "text.primary" }}>{filtered.length}</Box> de {tarefas.length} tarefas</StatPill><StatPill tone={activityCount ? "active" : "neutral"}><Box component="span" sx={{ color: activityCount ? "primary.main" : "text.disabled", mr: .5 }}>●</Box><Box component="span" sx={{ fontWeight: 700, color: activityCount ? "text.primary" : "text.secondary" }}>{activityCount}</Box> em atividade</StatPill><Button size="small" startIcon={<FilterAltRounded />} onClick={() => setFiltersOpen(open => !open)} aria-expanded={filtersOpen}>{filtersOpen ? "Ocultar filtros" : activeFilters ? "Filtros ativos" : "Mostrar filtros"}</Button></Stack>
       </Stack>
-      <Collapse in={filtersOpen}><Stack direction={{ xs: "column", md: "row" }} spacing={1} alignItems={{ xs: "stretch", md: "center" }}>
-        <TextField size="small" fullWidth placeholder="Buscar tarefa…" value={filters.busca} onChange={event => updateFilters({ busca: event.target.value })} InputProps={{ startAdornment: <SearchRounded fontSize="small" sx={{ mr: .75, color: "text.secondary" }} /> }} inputProps={{ "aria-label": "Buscar tarefa" }} />
-        <FormControl size="small" sx={{ minWidth: 180 }}><InputLabel>Projeto</InputLabel><Select label="Projeto" value={filters.projetoId} onChange={event => updateFilters({ projetoId: event.target.value as number | "" })}><MenuItem value="">Todos os projetos</MenuItem>{projetos.map(project => <MenuItem key={project.id} value={project.id}>{project.nome}</MenuItem>)}</Select></FormControl>
-        <FormControl size="small" sx={{ minWidth: 200 }}><InputLabel>Projeto de origem</InputLabel><Select label="Projeto de origem" value={filters.origemProjetoId ?? ""} onChange={event => updateFilters({ origemProjetoId: event.target.value as number | "" })} data-testid="map-filter-origem-projeto"><MenuItem value="">Todas as origens</MenuItem>{projetos.map(project => <MenuItem key={project.id} value={project.id}>{project.nome}</MenuItem>)}</Select></FormControl>
-        <Stack direction="row" spacing={.5} flexWrap="wrap" useFlexGap>{STATUS_FILTERS.map(item => <Chip key={item.value} size="small" label={item.label} clickable color={filters.status.includes(item.value) ? "primary" : "default"} variant={filters.status.includes(item.value) ? "filled" : "outlined"} onClick={() => toggleStatus(item.value)} />)}{(["alta", "media", "baixa"] as Prioridade[]).map(level => <Chip key={level} size="small" label={`Prioridade ${level}`} clickable color={filters.prioridade === level ? "primary" : "default"} variant={filters.prioridade === level ? "filled" : "outlined"} onClick={() => updateFilters({ prioridade: filters.prioridade === level ? "" : level })} />)}</Stack>
-      </Stack></Collapse>
-      <Stack direction="row" justifyContent="space-between" alignItems="center"><Tabs value={view} onChange={(_, value) => setView(value)} aria-label="Visualização da operação"><Tab value="map" label="Mapa da operação" /><Tab value="list" label="Lista" /></Tabs>{activeFilters && <Button size="small" onClick={() => setFilters(EMPTY_FILTERS)}>Limpar filtros</Button>}</Stack>
+      <Collapse in={filtersOpen}>
+        {/* Linha 2 — pesquisa e seletores com larguras equilibradas e mesma
+            altura (40px), sem os chips competindo espaço na mesma linha. */}
+        <Box sx={{ display: "grid", gap: 1.5, gridTemplateColumns: { xs: "1fr", md: "minmax(260px, 1fr) 210px 210px" }, "& .MuiInputBase-root": { height: 40 } }}>
+          <TextField size="small" fullWidth placeholder="Buscar tarefa…" value={filters.busca} onChange={event => updateFilters({ busca: event.target.value })} InputProps={{ startAdornment: <SearchRounded fontSize="small" sx={{ mr: .75, color: "text.secondary" }} /> }} inputProps={{ "aria-label": "Buscar tarefa" }} />
+          <FormControl size="small"><InputLabel>Projeto</InputLabel><Select label="Projeto" aria-label="Filtrar por projeto" value={filters.projetoId} onChange={event => updateFilters({ projetoId: event.target.value as number | "" })}><MenuItem value="">Todos os projetos</MenuItem>{projetos.map(project => <MenuItem key={project.id} value={project.id}>{project.nome}</MenuItem>)}</Select></FormControl>
+          <FormControl size="small"><InputLabel>Projeto de origem</InputLabel><Select label="Projeto de origem" aria-label="Filtrar por projeto de origem" value={filters.origemProjetoId ?? ""} onChange={event => updateFilters({ origemProjetoId: event.target.value as number | "" })} data-testid="map-filter-origem-projeto"><MenuItem value="">Todas as origens</MenuItem>{projetos.map(project => <MenuItem key={project.id} value={project.id}>{project.nome}</MenuItem>)}</Select></FormControl>
+        </Box>
+        {/* Linha 3 — faixa dedicada de filtros rápidos em uma única linha,
+            agrupados por categoria (Estado | Prioridade) com divisor sutil. */}
+        <Stack direction="row" alignItems="center" spacing={2} data-testid="operation-map-quick-filters" sx={{ mt: 1.5, flexWrap: "wrap", rowGap: 1 }}>
+          <Stack direction="row" spacing={.5} alignItems="center" useFlexGap sx={{ flexWrap: "wrap", rowGap: .75 }}>
+            <FilterGroupLabel>Estado</FilterGroupLabel>
+            {STATUS_FILTERS.map(item => <Chip key={item.value} size="small" label={<Stack direction="row" spacing={.75} alignItems="center" component="span"><FilterChipDot color={item.dot} />{item.label}</Stack>} clickable color={filters.status.includes(item.value) ? "primary" : "default"} variant={filters.status.includes(item.value) ? "filled" : "outlined"} onClick={() => toggleStatus(item.value)} />)}
+          </Stack>
+          <Box aria-hidden="true" sx={{ width: 1, height: 20, bgcolor: "divider", display: { xs: "none", md: "block" } }} />
+          <Stack direction="row" spacing={.5} alignItems="center" useFlexGap sx={{ flexWrap: "wrap", rowGap: .75 }}>
+            <FilterGroupLabel>Prioridade</FilterGroupLabel>
+            {PRIORITY_FILTERS.map(level => <Chip key={level.value} size="small" label={<Stack direction="row" spacing={.75} alignItems="center" component="span"><FilterChipDot color={level.dot} />{level.label}</Stack>} clickable color={filters.prioridade === level.value ? "primary" : "default"} variant={filters.prioridade === level.value ? "filled" : "outlined"} onClick={() => updateFilters({ prioridade: filters.prioridade === level.value ? "" : level.value })} />)}
+          </Stack>
+        </Stack>
+      </Collapse>
+      <Stack direction="row" justifyContent="space-between" alignItems="center"><Tabs value={view} onChange={(_, value) => setView(value)} aria-label="Visualização da operação"><Tab value="map" label="Mapa" /><Tab value="list" label="Lista" /></Tabs>{activeFilters && <Button size="small" onClick={() => setFilters(EMPTY_FILTERS)}>Limpar filtros</Button>}</Stack>
       {view === "map" ? <Box data-testid="operation-map-radar" sx={{ ...cockpitRootSx(), borderRadius: 2, p: { xs: 1.25, md: 1.75 } }}>
         <Stack spacing={2}>
           <Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{mainStations.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < mainStations.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack>
