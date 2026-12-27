@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { GerenteAgentesService } from '../gerenteagentes.service';
 
@@ -28,6 +29,8 @@ interface DbOpcoes {
   total?: number;
   verificacoes?: Array<Record<string, unknown>>;
   tarefasLote?: Array<Record<string, unknown>>;
+  /** Linhas devolvidas pela query de tarefas corretivas (LIKE postdeploy-%). */
+  tarefasCorretivas?: Array<Record<string, unknown>>;
 }
 
 function queryParaInfo(query: unknown): Chamada {
@@ -87,6 +90,10 @@ function novoServicoComDb(opcoes: DbOpcoes = {}) {
     if (/FROM\s+motor_postdeploy_verifications\s+pv/i.test(info.sql)) {
       return [[...(opcoes.verificacoes ?? [])]];
     }
+    if (/FROM\s+tarefas\s+t/i.test(info.sql) && /LIKE/i.test(info.sql)) {
+      // Query das tarefas corretivas do lote (external_id LIKE 'postdeploy-...')
+      return [[...(opcoes.tarefasCorretivas ?? [])]];
+    }
     if (/FROM\s+deploy_requests\s+dr/i.test(info.sql)) {
       // Query complementar de tarefas do lote (dr.batch_id IN (...))
       return [[...(opcoes.tarefasLote ?? [])]];
@@ -106,6 +113,9 @@ function selectDaListagem(chamadas: Chamada[]): Chamada {
   if (!select) throw new Error('SELECT da listagem de verificações não executado');
   return select;
 }
+
+/** hash8 idêntico ao cálculo do service/motor para o batch da fixture. */
+const HASH8_BATCH_A = createHash('sha256').update('batch-20261215-a').digest('hex').slice(0, 8);
 
 const linhaVerificacao: Record<string, unknown> = {
   id: 431,
@@ -353,6 +363,64 @@ describe('GerenteAgentesService — verificações pós-deploy (motor-v3/verific
     expect(detalhe.verdict).toEqual({ status: 'MANUAL', manualVerificationRequired: true });
     expect(detalhe.manual).toBe(true);
     expect(detalhe.verdictParseError).toBe(false);
+  });
+
+  // ============================================================================
+  // tarefasCorretivas no detalhe (tarefa de informação das corretivas na tela
+  // pós-deploy) — campo ADITIVO do GET motor-v3/verificacoes-pos-deploy/:id.
+  // Associação por external_id canônico `postdeploy-{hash8(batch)}-...`
+  // (buildCorrectionExternalId, PostDeployVerifier); paridade do hash coberta
+  // em motor-v3/test/postdeploy-id-bounds-2276.test.ts bloco (d).
+  // ==========================================================================
+
+  it('detalhe expõe tarefasCorretivas do lote e nunca vaza tarefas de outro batch', async () => {
+    const corretiva1 = `postdeploy-${HASH8_BATCH_A}-1290-high-1765637039001`;
+    const corretiva2 = `postdeploy-${HASH8_BATCH_A}-1290-low-1765637040002`;
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: 'incongruent' }],
+      tarefasLote: [
+        { batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+      ],
+      tarefasCorretivas: [
+        { id: 1301, external_id: corretiva2, titulo: 'Correção pós-deploy (low)' },
+        { id: 1300, external_id: corretiva1, titulo: 'Correção pós-deploy (high)' },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.tarefasCorretivas).toEqual([
+      { id: 1301, external_id: corretiva2, titulo: 'Correção pós-deploy (low)' },
+      { id: 1300, external_id: corretiva1, titulo: 'Correção pós-deploy (high)' },
+    ]);
+
+    // Query de prefixo restrita ao hash8 do lote + ordenação canônica.
+    const queryCorretivas = chamadas.find((c) => /FROM\s+tarefas\s+t/i.test(c.sql) && /LIKE/i.test(c.sql));
+    expect(queryCorretivas).toBeDefined();
+    const sqlNorm = queryCorretivas!.sql.replace(/\s+/g, ' ');
+    expect(sqlNorm).toContain('ORDER BY t.created_at DESC, t.id DESC');
+    expect(sqlNorm).not.toMatch(/SELECT \*/i);
+    // O padrão LIKE é parâmetro vinculado `postdeploy-<hash8>-%` — tarefas de
+    // outro batch têm hash8 diferente e o prefixo nunca as alcança; nenhum curinga
+    // solto fora do sufixo '-%'.
+    expect(queryCorretivas!.params).toEqual([`postdeploy-${HASH8_BATCH_A}-%`]);
+  });
+
+  it('verificação sem corretivas (inclusive histórica/consistente) retorna tarefasCorretivas []', async () => {
+    for (const status of ['consistent', 'inconclusive'] as const) {
+      const { service } = novoServicoComDb({ verificacoes: [{ ...linhaVerificacao, status }] });
+      const detalhe = await service.detalharVerificacaoPosDeploy(431);
+      expect(detalhe.tarefasCorretivas).toEqual([]);
+    }
+  });
+
+  it('batch_id ausente não dispara query de corretivas e devolve campo vazio', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, batch_id: null }],
+    });
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+    expect(detalhe.tarefasCorretivas).toEqual([]);
+    expect(chamadas.filter((c) => /FROM\s+tarefas\s+t/i.test(c.sql))).toHaveLength(0);
   });
 
   it('verdict_json inválido → verdictParseError sem 500', async () => {

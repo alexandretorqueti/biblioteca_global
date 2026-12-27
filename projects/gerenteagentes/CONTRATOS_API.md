@@ -1241,3 +1241,32 @@ SQL + normalização com fixture pré-calculado),
 `{ itens, geradoEm }`, rota/roles, pré-wiring),
 `motor-v3/test/review-calibration-v8-mysql.test.ts` (MySQL real com fixture),
 `screens/__tests__/CalibracaoModelosScreen.test.tsx` (tela).
+
+## 10. Verificações Pós-Deploy — Motor v3 (detalhe com tarefas corretivas)
+
+Contrato completo das rotas de verificações pós-deploy em
+`docs/VERIFICACOES-POS-DEPLOY-UI.md`. Ampliação aditiva registrada aqui por ser
+mudança de contrato da API (task informacao-tarefa-verificacao-posdeploy):
+
+**GET `motor-v3/verificacoes-pos-deploy/:id`** passou a devolver o campo
+ADITIVO **`tarefasCorretivas: Array<{ id, external_id, titulo }>`** — as tarefas
+corretivas que o monitor criou para o lote (`PostDeployVerifier.createCorrectionTask`).
+
+- Associação exclusivamente por dado persistido: `external_id` canônico
+  `postdeploy-{hash8(batch_id)}-{taskId}-{sev}-{ms}` (hash8 = sha256 hex do
+  batch_id nos 8 primeiros chars; ver `buildCorrectionExternalId`). O service
+  recalcula o hash e consulta `tarefas` no banco do motor com prefixo restrito ao
+  lote (`LIKE 'postdeploy-<hash8>-%'`, parâmetro vinculado), ordenado por
+  `created_at DESC, id DESC`. Tarefas de outros batches nunca vazam.
+- Campo SEMPRE presente: verificações consistentes/inconclusivas/históricas ou
+  sem corretivas devolvem `[]`; shape uniforme, nunca omitido.
+- NÃO depende de tarefa_eventos/motor_operation_log (eventos gravados via
+  safeRecord com chave `batch:<batchId>` não resolvem linha em `tarefas` pelo
+  TaskEventRecorder); nenhuma migration nova; PostDeployVerifier inalterado.
+
+Cobertura de contrato: `api/__tests__/gerenteagentes.service.verificacoes-pos-deploy.spec.ts`
+(detalhe expõe as duas corretivas do lote, sem vazar outro batch; campo `[]` sem
+corretivas) e paridade do hash na convenção do motor em
+`motor-v3/test/postdeploy-id-bounds-2276.test.ts` bloco `(d)` — o hash8 usado
+pelo service é exatamente o segmento do batch que a função do motor grava no
+external_id das corretivas.

@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { eq, desc, and, asc, lt, or, isNull, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 // Catálogos de prompts/contratos do Motor: imports estáticos (sem sufixo .js)
 // porque o runtime da API roda TypeScript direto via @swc-node/register (CJS).
 // Imports dinâmicos com sufixo .js quebravam a resolução em runtime
@@ -1375,7 +1375,11 @@ export class GerenteAgentesService {
    *    verdictParseError=true (a UI exibe o badge 'não parseável');
    *  - shape de verificação manual {status:'MANUAL', manualVerificationRequired:true}
    *    (PostDeployVerifier) → exposto como persistido (verdict + manual=true),
-   *    sem raw/parseable fabricados.
+   *    sem raw/parseable fabricados;
+   *  - `tarefasCorretivas`: tarefas corretivas que o monitor criou para este
+   *    lote — campo ADITIVO, sempre presente; verificações consistentes/
+   *    inconclusivas/históricas recebem array vazio (nunca omitido com shape
+   *    diferente).
    */
   async detalharVerificacaoPosDeploy(id: number) {
     if (!Number.isInteger(id) || id <= 0) {
@@ -1430,9 +1434,51 @@ export class GerenteAgentesService {
       verdictParseError,
       manual,
       tarefas: tarefasPorLote[String(row.batch_id ?? '')] ?? [],
+      tarefasCorretivas: await this.tarefasCorretivasDoBatch(db, String(row.batch_id ?? '')),
       consoleSession,
       mission,
     };
+  }
+
+  /**
+   * Tarefas corretivas criadas pelo monitor pós-deploy para o lote da
+   * verificação (campo `tarefasCorretivas` do detalhe — tarefa de informação
+   * das corretivas na tela de verificação pós-deploy).
+   *
+   * Associação por DADO PERSISTIDO (external_id canônico): a corretiva é
+   * inserida em `tarefas` por PostDeployVerifier.createCorrectionTask com o
+   * external_id de `buildCorrectionExternalId`
+   * (`postdeploy-{hash8(batch_id)}-{taskId}-{sev}-{ms}`; hash8 = sha256 hex do
+   * batch_id nos 8 primeiros chars). O service recalcula o hash localmente e
+   * casa por prefixo `postdeploy-<hash8>-%`, restrito ao lote — tarefas de
+   * outros batches têm hash8 diferente e nunca vazam.
+   *
+   * NÃO depende de tarefa_eventos/motor_operation_log: os eventos
+   * 'postdeploy_correction_task_created' são gravados via safeRecord com chave
+   * `batch:<batchId>`; o TaskEventRecorder resolve a linha de `tarefas` com um
+   * INSERT...SELECT que, sem correspondência no evento, grava 0 linhas — ou
+   * seja, não há como voltar do evento à tarefa. O external_id é hoje a ÚNICA
+   * fonte confiável da associação.
+   */
+  private async tarefasCorretivasDoBatch(
+    db: Awaited<ReturnType<GerenteAgentesService['dbDoMotor']>>,
+    batchId: string,
+  ): Promise<Array<{ id: unknown; external_id: unknown; titulo: unknown }>> {
+    if (!batchId) return [];
+    // Paridade deliberada com buildCorrectionExternalId (motor-v3):
+    // createHash('sha256').update(batchId).digest('hex').slice(0, 8).
+    const hash8 = createHash('sha256').update(batchId).digest('hex').slice(0, 8);
+    // hex sha256 é [0-9a-f] puro — sem curingas LIKE para escapar.
+    const prefixo = `postdeploy-${hash8}-%`;
+    // O padrão LIKE entra como PARÂMETRO VINCULADO via interpolação direta no
+    // template sql`` (drizzle cria um Param por valor interpolado); a lista de
+    // colunas segue o precedente da query complementar (~linha 1285) com
+    // ${sql.raw(...)} — sem crases literais dentro do template (evita parse
+    // error) e sem SQL montado por concatenação de string.
+    const [rows] = await db.execute(
+      sql`${sql.raw(GerenteAgentesService.VERIFICACOES_TAREFAS_COLUNAS)} FROM tarefas t WHERE t.external_id LIKE ${prefixo} ORDER BY t.created_at DESC, t.id DESC`,
+    );
+    return rows as unknown as Array<{ id: unknown; external_id: unknown; titulo: unknown }>;
   }
 
   // ============================================================================

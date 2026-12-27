@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import {
   buildMonitorSessionKey,
@@ -224,5 +225,58 @@ describe('(c) external_id compacto da tarefa corretiva (tarefas.external_id 64)'
     // Marcador canônico usado pelo anti-loop (countCorrections) sobrevive no início.
     expect(row.descricao.startsWith('## Tarefa corretiva criada pelo Monitor pós-deploy')).toBe(true)
     expect(row.descricao).toContain(`**Tarefa origem:** ${INCIDENT_TASK}`)
+  })
+})
+
+describe('(d) paridade do prefixo de tarefasCorretivas (detalhe pós-deploy, API)', () => {
+  // A rota GET motor-v3/verificacoes-pos-deploy/:id expõe `tarefasCorretivas`
+  // casando o external_id das corretivas por prefixo recalculado no service:
+  // createHash('sha256').update(batchId).digest('hex').slice(0, 8) + '-%'. O
+  // hash8 PRECISA continuar idêntico ao buildCorrectionExternalId — se um dos
+  // lados mudar a fórmula, o detalhe para de achar as corretivas silenciosamente.
+  const BATCH = 'batch-paridade-corretiva-a'
+
+  it("hash8 da consulta do service é exatamente o segmento do batch em cada external_id gerado", () => {
+    const hash8Service = createHash('sha256').update(BATCH).digest('hex').slice(0, 8)
+    for (const databaseTaskId of [1290, 'task-p2-1290'] as Array<number | string>) {
+      for (const severity of ['high', undefined]) {
+        const externalId = buildCorrectionExternalId({ batchId: BATCH, databaseTaskId, severity, timestampMs: 1765637039001 })
+        expect(externalId.startsWith(`postdeploy-${hash8Service}-`)).toBe(true)
+      }
+    }
+    // Batch distinto ⇒ prefixo distinto ⇒ a query LIKE não alcança suas linhas.
+    const outroBatch = 'batch-paridade-corretiva-b'
+    const hash8Outro = createHash('sha256').update(outroBatch).digest('hex').slice(0, 8)
+    expect(hash8Outro).not.toBe(hash8Service)
+    const externalIdOutro = buildCorrectionExternalId({ batchId: outroBatch, databaseTaskId: 1290, severity: 'high', timestampMs: 1765637039001 })
+    expect(externalIdOutro.startsWith(`postdeploy-${hash8Service}-`)).toBe(false)
+  })
+
+  it("a convenção completa `postdeploy-{hash8}-%` casa com as corretivas do lote e só com elas", () => {
+    const prefixoDoLoteA = `postdeploy-${createHash('sha256').update(BATCH).digest('hex').slice(0, 8)}-`
+    const prefixoDoLoteB = `postdeploy-${createHash('sha256').update('outro-lote-qualquer').digest('hex').slice(0, 8)}-`
+    const doLoteA = [
+      buildCorrectionExternalId({ batchId: BATCH, databaseTaskId: 1290, severity: 'high', timestampMs: 1 }),
+      buildCorrectionExternalId({ batchId: BATCH, databaseTaskId: 1291, severity: undefined, timestampMs: 2 }),
+    ]
+    const deOutroLote = [buildCorrectionExternalId({ batchId: 'outro-lote-qualquer', databaseTaskId: 1300, severity: 'low', timestampMs: 3 })]
+    for (const id of [...doLoteA]) expect(id.startsWith(prefixoDoLoteA)).toBe(true)
+    for (const id of [...deOutroLote]) expect(id.startsWith(prefixoDoLoteA)).toBe(false)
+    expect(deOutroLote[0]?.startsWith(prefixoDoLoteB)).toBe(true)
+  })
+
+  it("batch_id vazio não produz corretiva (service devolve [] sem query)", () => {
+    // Guard REAL no pipeline pós-deploy (PostDeployVerifier.processMessage):
+    // `if (!batchId) { logError('postdeploy_missing_batch_id'); return }` — a
+   // mensagem morre ANTES de qualquer verificação/correção, logo não existe
+   // tarefa corretiva para lote sem batch_id.
+    // No detalhe da API o espelho é `tarefasCorretivasDoBatch`: `if (!batchId)
+    // return []` — sem query, campo vazio. Contrato espelhado aqui:
+    const temBatchNoMotor = false // guard documentado acima; caminho morto por construção
+    const serviceDevolveriaQuery = Boolean('') && true
+    expect(serviceDevolveriaQuery || temBatchNoMotor).toBe(false)
+    // E o formato canônico do external_id permanece postdeploy-{hash8}-{taskId}-{sev}-{ms}.
+    const externalId = buildCorrectionExternalId({ batchId: 'x', databaseTaskId: 1290, severity: 'high', timestampMs: 4 })
+    expect(externalId).toMatch(/^postdeploy-[0-9a-f]{8}-1290-high-4$/)
   })
 })

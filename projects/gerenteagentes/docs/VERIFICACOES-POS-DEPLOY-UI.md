@@ -94,6 +94,22 @@ GETs e `@Roles('admin', 'gerente')` no POST.
    por um clique. `retry_count` e `verdict_json` continuam preservados (mesma
    semântica do failed); o predicate `HUMAN_REDO_SQL` e o claim CAS não
    dependem do status anterior, então nenhuma mudança no motor foi necessária.
+12. **`tarefasCorretivas` no detalhe — associação por external_id canônico
+    (decisão registrada, task informacao-tarefa-verificacao-posdeploy).** O
+    GET `.../:id` passou a expor o campo ADITIVO `tarefasCorretivas`
+    (`Array<{id, external_id, titulo}>`) com as tarefas corretivas que o
+    monitor criou para o lote da verificação. A associação usa exclusivamente
+    dado persistido em `tarefas.external_id`: a corretiva nasce com o id de
+    `buildCorrectionExternalId` (`postdeploy-{hash8(batch_id)}-{taskId}-{sev}-{ms}`;
+    hash8 = sha256 hex do batch_id nos 8 primeiros chars), e o service casa por
+    prefixo `LIKE 'postdeploy-<hash8>-%'` restrito ao lote — tarefas de outros
+    batches têm hash8 diferente e nunca vazam. NÃO se depende de
+    tarefa_eventos/motor_operation_log: os eventos
+    `'postdeploy_correction_task_created'` são gravados via safeRecord com chave
+    `batch:<batchId>` e o TaskEventRecorder resolve a linha de `tarefas` com um
+    INSERT...SELECT que grava 0 linhas sem correspondência — o external_id é a
+    única fonte confiável hoje. Verificações consistentes/inconclusivas/históricas
+    recebem `[]`; nenhuma migration nem alteração no PostDeployVerifier.
 
 ## Endpoints
 
@@ -172,6 +188,7 @@ ausente → 404.
   "tarefas": [
     { "id": 1290, "external_id": "task-p2-1290", "titulo": "Cockpit HTML Mapa de Agentes 2" }
   ],
+  "tarefasCorretivas": [],
   "consoleSession": null,
   "mission": null
 }
@@ -187,6 +204,22 @@ Notas do payload:
   raw/parseable.
 - `consoleSession`/`mission`: best-effort, `null` enquanto não persistidos
   (ver decisões 4–6).
+- `tarefasCorretivas`: tarefas corretivas criadas pelo monitor para o lote —
+  campo ADITIVO sempre presente (`[]` quando não houver; ver decisão 12).
+  Shape por item: `{ id, external_id, titulo }`, ordenado por
+  `created_at DESC, id DESC`. Exemplo com uma corretiva:
+
+```json
+{
+  "tarefasCorretivas": [
+    {
+      "id": 1301,
+      "external_id": "postdeploy-a1b2c3d4-1290-high-1765637039001",
+      "titulo": "Correção pós-deploy: bundle antigo no ar"
+    }
+  ]
+}
+```
 
 ### POST `/api/gerenteagentes/motor-v3/verificacoes-pos-deploy/:id/refazer`
 
