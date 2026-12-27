@@ -39,7 +39,7 @@ import { COCKPIT_SPLIT_PANEL, COCKPIT_TASK_DETAIL } from "./operation-map-tokens
 import OperationalFeedPanel from "./OperationalFeedPanel"
 import FuncionalidadesPanel from "./FuncionalidadesPanel"
 import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot, resolveFeedItemProjectId } from "./operational-feed-adapter"
-import { mergeSnapshotTaskIntoTask, taskFromCreatedEvent } from "./map-task-merge"
+import { mergeSnapshotTaskIntoTask, taskFromCreatedEvent, applyVisibleTaskFacts, pickVisibleTaskFacts } from "./map-task-merge"
 import { REVIEW_PENALIDADES, type CalibracaoRevisaoItem, type CalibracaoRevisaoPenalidade, type DistribuicaoRodadasItem } from "../api/calibracao-revisao"
 import { formatarPercent } from "../api/calibracao-modelos"
 
@@ -59,10 +59,10 @@ function formatarPenalidadeRevisao(p: CalibracaoRevisaoPenalidade): string {
   return p.ocorrencias === 0 ? "—" : `${p.ocorrencias}× → −${p.pontos}`
 }
 
-interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; /** Projeto de origem materializado por plano macro/setup (subtarefa 3; vem de tarefas-com-status/motor-detail). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; /** Vem no payload de tarefas-com-status; exposto para o campo "Depende das tarefas" do TarefaForm (task-p2-1265). */ externalId?: string | null; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null }
+interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; /** Projeto de origem materializado por plano macro/setup (subtarefa 3; vem de tarefas-com-status/motor-detail). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; /** Vem no payload de tarefas-com-status; exposto para o campo "Depende das tarefas" do TarefaForm (task-p2-1265). */ externalId?: string | null; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null; /** Propriedades persistidas antes invisíveis (task-p2-1371/2): pausa/auto-start/urgente/limites/boot. `pausada` é derivada de `pausedAt != null` (mesma fonte do backend). */ pausada?: boolean | null; pausedAt?: string | null; autoStart?: boolean | null; urgente?: boolean | null; maxRework?: number | null; hardTimeoutMs?: number | null; bootRetryCount?: number | null }
 interface DbSubtask { id: number; seq: number; titulo: string; descricao?: string | null; scope?: string | null; acceptanceCriteria?: unknown; status: string; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null }
 interface MotorSubtask { id?: number; seq: number; title: string; status: string; deliverCount?: number; blockInfo?: { reason?: string; command?: string; exitCode?: number | null } | null; scope?: string | null; acceptanceCriteria?: unknown; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null; deliveryHistory?: Array<{ id: number; deliverNumber: number; model: string | null; eventType: string; reason: string | null; createdAt: string }>; currentModel?: string | null; modelHistory?: Array<{ id: number; model: string; purpose: string; status: string; openedAt: string; lastActivityAt: string; closedAt: string | null }> | null }
-interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; /** Projeto de origem (motor-detail; subtarefa 3). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
+interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; /** Projeto de origem (motor-detail; subtarefa 3). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; /** Propriedades persistidas antes invisíveis (task-p2-1371/2): chegam no `task` de motor-detail e são preservadas nos eventos do canal task. */ externalId?: string | null; funcionalidadeId?: number | null; pausada?: boolean | null; pausedAt?: string | null; autoStart?: boolean | null; urgente?: boolean | null; maxRework?: number | null; hardTimeoutMs?: number | null; bootRetryCount?: number | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
 /**
  * Linha de GET /gerenteagentes/motor-v3/tarefas/:taskId/solucoes — aplicação de
  * solução do catálogo numa tarefa/subtarefa (task-p2-1180, subtarefa 7).
@@ -228,6 +228,11 @@ function taskFromCreatedRow(
   const depends = Number(row?.dependsOnTaskId ?? row?.depends_on_task_id ?? 0)
   const dependsOnTaskIds = Array.isArray(row?.dependsOnTaskIds) ? row.dependsOnTaskIds.map(Number).filter((value) => Number.isSafeInteger(value) && value > 0) : (Number.isSafeInteger(depends) && depends > 0 ? [depends] : [])
   const descricao = row && typeof row.descricao === "string" ? row.descricao : null
+  // Propriedades visíveis (task-p2-1371/2): o registro criado pode trazê-las
+  // (camelCase do Drizzle ou snake_case cru); o fato de nascença é pausada —
+  // `criarTarefa` grava `paused_at` no create — então, sem afirmação explícita
+  // da resposta, a bolinha já nasce com a pausa marcada (sem esperar refresh).
+  const facts = pickVisibleTaskFacts(row ?? {})
   return {
     id,
     titulo: text(row?.titulo) ?? fallbacks.titulo,
@@ -240,6 +245,9 @@ function taskFromCreatedRow(
     createdAt,
     updatedAt,
     externalId: text(row?.externalId ?? row?.external_id) ?? null,
+    ...facts,
+    pausada: facts.pausada ?? true,
+    ...(facts.pausedAt === undefined ? { pausedAt: createdAt } : {}),
   }
 }
 
@@ -250,7 +258,7 @@ function applyTaskUpdate(task: Task, payload: Record<string, unknown>, occurredA
     ? dependencyPayload.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
     : task.dependsOnTaskIds
   const status = typeof payload.status === "string" && payload.status.trim() ? payload.status : task.status
-  return {
+  return applyVisibleTaskFacts({
     ...task,
     titulo: has("titulo") || has("title") ? String(payload.titulo ?? payload.title ?? "") : task.titulo,
     descricao: has("descricao") || has("description") ? (payload.descricao ?? payload.description) == null ? null : String(payload.descricao ?? payload.description) : task.descricao,
@@ -260,7 +268,7 @@ function applyTaskUpdate(task: Task, payload: Record<string, unknown>, occurredA
     dependsOnTaskIds: dependencies,
     dependsOnTaskId: dependencies?.[0] ?? (Array.isArray(dependencyPayload) ? null : task.dependsOnTaskId),
     updatedAt: String(payload.updatedAt ?? occurredAt),
-  }
+  }, payload, occurredAt)
 }
 
 function eventLabel(type: string) { return ({ task_started: "Tarefa iniciada", task_completed: "Tarefa concluída", task_deployada: "Deploy realizado", task_status_changed: "Status alterado", task_blocked_baseline: "Bloqueada na triagem", subtask_started: "Subtarefa iniciada", subtask_delivered: "Subtarefa entregue", subtask_verified: "Subtarefa verificada", model_escalated: "Modelo escalado" } as Record<string, string>)[type] ?? type }
@@ -766,7 +774,7 @@ export default function OperationMapScreen() {
             if (event.taskId === mapSelectedIdRef.current) {
               setDetail(prev => prev?.task ? {
                 ...prev,
-                task: {
+                task: applyVisibleTaskFacts({
                   ...prev.task,
                   title: String(payload.titulo ?? payload.title ?? prev.task.title),
                   ...(Object.prototype.hasOwnProperty.call(payload, "descricao") || Object.prototype.hasOwnProperty.call(payload, "description")
@@ -784,7 +792,7 @@ export default function OperationMapScreen() {
                       }
                     : {}),
                   ...(Array.isArray(payload.dependsOnTaskIds) ? { dependsOnTaskIds: payload.dependsOnTaskIds.map(Number) } : {}),
-                },
+                }, payload, event.occurredAt),
               } : prev)
             }
           } else if (event.type === "task.deleted") {
@@ -793,7 +801,11 @@ export default function OperationMapScreen() {
           } else if (event.type === "task.status.changed") {
             const newStatus = String(payload.status ?? "")
             if (newStatus) {
-              setTasks(prev => prev.map(t => t.id === event.taskId ? { ...t, status: newStatus, capacityWait: payload.capacityWait !== undefined ? nextCapacityWait(payload.capacityWait as CapacityWaitProjection | null, newStatus) : nextCapacityWait(t.capacityWait, newStatus), updatedAt: event.occurredAt } : t))
+              // Propriedades visíveis (task-p2-1371/2): applyVisibleTaskFacts preserva
+              // pausada/autoStart/etc. que o payload não afirma (R4 — nada de
+              // descartar estado otimista) e deriva pausada quando o novo status é
+              // 'paused' (a projeção do backend só produz 'paused' com paused_at set).
+              setTasks(prev => prev.map(t => t.id === event.taskId ? applyVisibleTaskFacts({ ...t, status: newStatus, capacityWait: payload.capacityWait !== undefined ? nextCapacityWait(payload.capacityWait as CapacityWaitProjection | null, newStatus) : nextCapacityWait(t.capacityWait, newStatus), updatedAt: event.occurredAt }, payload, event.occurredAt) : t))
             }
           } else if (event.type === "task.counters.updated") {
             setTasks(prev => prev.map(t => t.id === event.taskId ? {
@@ -904,23 +916,23 @@ export default function OperationMapScreen() {
         // Status da tarefa — atualiza a lista local (map channel também faz, mas aqui garante consistência)
         if (eventType === "task.status.changed" && typeof payload.status === "string" && payload.status.trim()) {
           const newStatus = String(payload.status)
-          setTasks(old => old.map(t => t.id === selectedId ? { ...t, status: newStatus, capacityWait: payload.capacityWait !== undefined ? nextCapacityWait(payload.capacityWait as CapacityWaitProjection | null, newStatus) : nextCapacityWait(t.capacityWait, newStatus) } : t))
+          setTasks(old => old.map(t => t.id === selectedId ? applyVisibleTaskFacts({ ...t, status: newStatus, capacityWait: payload.capacityWait !== undefined ? nextCapacityWait(payload.capacityWait as CapacityWaitProjection | null, newStatus) : nextCapacityWait(t.capacityWait, newStatus) }, payload, message.event.occurredAt) : t))
           // O chip "Aguardando capacidade" do detalhe lê detail.task.capacityWait; sem
           // esta atualização, a projeção obsoleta permaneceria após passar a execução.
           setDetail(prev => prev?.task ? {
             ...prev,
-            task: {
+            task: applyVisibleTaskFacts({
               ...prev.task,
               status: newStatus,
               capacityWait: payload.capacityWait !== undefined ? nextCapacityWait(payload.capacityWait as CapacityWaitProjection | null, newStatus) : nextCapacityWait(prev.task.capacityWait, newStatus),
-            },
+            }, payload, message.event.occurredAt),
           } : prev)
         }
         if (eventType === "task.updated") {
           setTasks(old => old.map(t => t.id === selectedId ? applyTaskUpdate(t, payload, message.event.occurredAt) : t))
           setDetail(prev => prev?.task ? {
             ...prev,
-            task: {
+            task: applyVisibleTaskFacts({
               ...prev.task,
               status: typeof payload.status === "string" && payload.status.trim() ? payload.status : prev.task.status,
               capacityWait: payload.capacityWait !== undefined
@@ -931,7 +943,7 @@ export default function OperationMapScreen() {
               ...(Object.prototype.hasOwnProperty.call(payload, "tipo") || Object.prototype.hasOwnProperty.call(payload, "taskType") ? { tipo: String(payload.tipo ?? payload.taskType ?? "") } : {}),
               ...(typeof payload.status === "string" && payload.status.trim() ? { status: payload.status } : {}),
               ...(Array.isArray(payload.dependsOnTaskIds) ? { dependsOnTaskIds: payload.dependsOnTaskIds.map(Number) } : {}),
-            },
+            }, payload, message.event.occurredAt),
           } : prev)
         }
         // Subtarefas — o payload do evento não traz scope/critérios/seq; recarrega
@@ -1029,6 +1041,14 @@ export default function OperationMapScreen() {
   }, [bundle, feedProjectId, loadOperationalFeed])
 
   const selected = tasks.find(t => t.id === selectedId); const mapped = useMemo<FlowTask[]>(() => tasks.map(t => ({ ...t, createdAt: t.createdAt ?? null, updatedAt: t.updatedAt ?? null, projetoNome: projects.find(p => p.id === t.projetoId)?.nome ?? null, origemProjetoNome: t.origemProjetoNome ?? projects.find(p => p.id === t.origemProjetoId)?.nome ?? null, funcionalidadeId: t.funcionalidadeId ?? null })), [tasks, projects]); const subtasks = detail?.subtasks?.length ? detail.subtasks : dbSubtasks.map(s => ({ id: s.id, seq: s.seq, title: s.titulo, status: s.status, scope: s.scope, acceptanceCriteria: s.acceptanceCriteria, resultado: s.resultado, workspaceStatus: s.workspaceStatus, correctionForSubtaskId: s.correctionForSubtaskId })); const status = detail?.task?.status ?? selected?.status ?? ""; const origemProjeto = (() => { const id = detail?.task?.origemProjetoId ?? selected?.origemProjetoId ?? null; const slug = detail?.task?.origemProjetoSlug ?? selected?.origemProjetoSlug ?? null; const nome = detail?.task?.origemProjetoNome ?? selected?.origemProjetoNome ?? projects.find(p => p.id === id)?.nome ?? null; const divergente = detail?.task?.origemDivergente ?? selected?.origemDivergente ?? (id != null && selected != null && id !== selected.projetoId); return id != null ? { id, slug, nome, divergente: divergente !== false } : null })(); const capacityWaitProjection = nextCapacityWait(detail?.task?.capacityWait ?? selected?.capacityWait ?? null, status); const canStart = status === "paused" || TASK_STATUS_STARTABLE.has(status); const canPause = TASK_STATUS_PAUSABLE.has(status)
+  // Botão único Iniciar/Pausar (task-p2-1371/3): o fato de pausa efetiva é
+  // `pausada` (derivada de `paused_at`, mesma fonte do backend — subtarefas
+  // 1/2); sem afirmação explícita no estado, o status 'paused' é a projeção
+  // equivalente. É este fato que decide QUAL dos dois estados o botão mostra
+  // — nunca os dois simultâneos.
+  const pausadaAtual = (detail?.task?.pausada ?? selected?.pausada) ?? status === "paused"
+  // Desabilita apenas quando o status não é pausável NEM retomável (terminais).
+  const podeAlternarPausa = canPause || canStart
   const execute = useCallback(async (action: "start" | "pause" | "resume" | "unlock" | "sanitize-session", id = selectedId) => {
     if (!bundle || id === "") return
     if (action === "sanitize-session" && !window.confirm("Arquivar a sessão atual do agente e preparar uma continuação com contexto limpo? O histórico será preservado. Depois, desbloqueie a tarefa para retomá-la.")) return
@@ -1041,6 +1061,41 @@ export default function OperationMapScreen() {
       setError(e instanceof Error ? e.message : `Erro ao ${action} a tarefa.`)
     }
   }, [bundle, selectedId])
+  /**
+   * Alternância otimista de pausa (task-p2-1371/3, botão único do header).
+   * Ao clicar, inverte `pausada`/`pausedAt`/`status` NA HORA na lista e no
+   * detalhe (mesmo padrão otimista de confirmarDeploy) — o botão troca de
+   * estado e a bolinha acompanha sem esperar o POST nem o WebSocket. Em erro
+   * do POST, reverte para o snapshot pré-clique e expõe a mensagem via
+   * setError; a reconciliação definitiva continua vindo pelos canais "map"/
+   * "task" (applyVisibleTaskFacts preserva o fato otimista). `start` é a ação
+   * canônica de retomada: o backend trata tarefa com `paused_at` como resume
+   * (limpa a pausa e chama /resume no motor), então nenhum segundo endpoint
+   * precisa ser descoberto aqui.
+   */
+  const alternarPausa = useCallback(async (acao: "start" | "pause", id = selectedId) => {
+    if (!bundle || id === "") return
+    setError(null)
+    const agora = new Date().toISOString()
+    const listaAnterior = tasks.find(t => t.id === id) ?? null
+    const detalheAnterior = detail?.task ?? null
+    const proximaPausada = acao === "pause"
+    const patch = <T extends { status: string; pausada?: boolean | null; pausedAt?: string | null }>(t: T): T => proximaPausada
+      ? { ...t, pausada: true, pausedAt: t.pausedAt ?? agora, status: "paused" }
+      // Retomada: a sequência confirmada pelo backend é paused → planned
+      // (iniciarTarefa) — só fabrica status quando o atual é o fantasma da
+      // pausa; demais status permanecem até o fato real chegar por WS.
+      : { ...t, pausada: false, pausedAt: null, ...(t.status === "paused" ? { status: "planned" } : {}) }
+    setTasks(prev => prev.map(t => t.id === id ? patch(t) : t))
+    setDetail(prev => prev?.task ? { ...prev, task: patch(prev.task) } : prev)
+    try {
+      await bundle.http.request("POST", `/gerenteagentes/tarefas/${id}/${acao}`, { auth: "access" })
+    } catch (e) {
+      if (listaAnterior) setTasks(prev => prev.map(t => t.id === id ? { ...t, pausada: listaAnterior.pausada ?? null, pausedAt: listaAnterior.pausedAt ?? null, status: listaAnterior.status } : t))
+      if (detalheAnterior) setDetail(prev => prev?.task ? { ...prev, task: { ...prev.task, pausada: detalheAnterior.pausada ?? null, pausedAt: detalheAnterior.pausedAt ?? null, status: detalheAnterior.status } } : prev)
+      setError(e instanceof Error ? e.message : `Erro ao ${acao === "pause" ? "pausar" : "iniciar"} a tarefa.`)
+    }
+  }, [bundle, selectedId, tasks, detail])
   /**
    * Cancelamento imediato da tarefa. O motor interrompe a execução no próximo
    * ponto seguro e registra o evento em `tarefa_eventos` (trilha de auditoria).
@@ -1138,9 +1193,13 @@ export default function OperationMapScreen() {
 
   const renderHeaderActions = () => (
     <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-      <Button size="small" variant="contained" startIcon={<PlayArrowRounded />} disabled={!canStart} onClick={() => void execute("start")} data-testid="header-btn-start">Iniciar</Button>
-      <Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={!canPause} onClick={() => void execute("pause")} data-testid="header-btn-pause">Pausar</Button>
-      <Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={status !== "paused"} onClick={() => void execute("resume")} data-testid="header-btn-resume">Retomar</Button>
+      {/* Botão único contextual (task-p2-1371/3): pausada → só "Iniciar";
+          não pausada → só "Pausar". Exatamente um dos dois, sempre. */}
+      {pausadaAtual ? (
+        <Button size="small" variant="contained" startIcon={<PlayArrowRounded />} disabled={!podeAlternarPausa} onClick={() => void alternarPausa("start")} data-testid="header-btn-start">Iniciar</Button>
+      ) : (
+        <Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={!podeAlternarPausa} onClick={() => void alternarPausa("pause")} data-testid="header-btn-pause">Pausar</Button>
+      )}
       <Button size="small" variant="outlined" startIcon={<LockOpenRounded />} disabled={status !== "blocked"} onClick={() => void execute("unlock")} data-testid="header-btn-unlock">Desbloquear</Button>
       <Tooltip title="Arquivar a sessão do agente e preparar uma continuação com contexto limpo"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={TASK_STATUS_EXECUTING.has(status)} onClick={() => void execute("sanitize-session")} data-testid="header-btn-sanitize">Sanear sessão</Button></span></Tooltip>
       {status === "completed" && <span data-testid="header-btn-confirm-deploy"><Button size="small" color="success" variant="contained" startIcon={<LockOpenRounded />} disabled={acaoTarefa !== null} onClick={() => void confirmarDeploy(selected.id)} data-testid="btn-confirm-deploy">Confirmar Deploy</Button></span>}
@@ -1251,6 +1310,29 @@ export default function OperationMapScreen() {
           const ids = [...new Set([...(detail?.task?.dependsOnTaskIds ?? []), ...(selected.dependsOnTaskIds ?? [])].map(Number).filter((n) => Number.isSafeInteger(n) && n > 0 && n !== selected.id))].sort((a, b) => a - b)
           return ids.map((id) => ({ id, titulo: tasks.find((t) => Number(t.id) === id)?.titulo ?? "" }))
         })()
+    // Bloco "Propriedades" (task-p2-1371/5): fatos persistidos antes invisíveis
+    // (subtarefa 1 normalizou em tarefas-com-status e motor-detail). Precedência
+    // detalhe → lista, a mesma dos demais blocos do resumo; sem chamada nova.
+    // `pausada` reflete o clique otimista do botão único (subtarefa 3) e a fonte
+    // canônica do backend (`paused_at != null`). Campos com exibição própria
+    // (dependências, projeto de origem, status, descrição) não se duplicam aqui.
+    const factPausada = detail?.task?.pausada ?? selected?.pausada ?? null
+    const factPausedAt = detail?.task?.pausedAt ?? selected?.pausedAt ?? null
+    const pausadaExibida = factPausada ?? status === "paused"
+    const autoStartExibido = detail?.task?.autoStart ?? selected?.autoStart ?? null
+    const urgenteExibido = detail?.task?.urgente ?? selected?.urgente ?? null
+    const maxReworkExibido = detail?.task?.maxRework ?? selected?.maxRework ?? null
+    const hardTimeoutExibido = detail?.task?.hardTimeoutMs ?? selected?.hardTimeoutMs ?? null
+    const bootRetryExibido = detail?.task?.bootRetryCount ?? selected?.bootRetryCount ?? null
+    const externalIdExibido = detail?.task?.externalId ?? selected?.externalId ?? null
+    const tipoExibido = detail?.task?.tipo ?? selected?.tipo ?? null
+    const funcionalidadeIdExibida = detail?.task?.funcionalidadeId ?? selected?.funcionalidadeId ?? null
+    // Nome da funcionalidade vem do estado já carregado por loadTasks (GET
+    // /funcionalidades); id sem nome resolvido exibe `#<id>` em vez de sumir.
+    const funcionalidadeExibida = funcionalidadeIdExibida != null
+      ? funcionalidades.find((fn) => Number(fn.id) === Number(funcionalidadeIdExibida))?.nome ?? `#${funcionalidadeIdExibida}`
+      : null
+    const simNao = (valor: boolean | null) => valor == null ? "—" : valor ? "Sim" : "Não"
 
     return (
       <Stack spacing={1.5}>
@@ -1265,6 +1347,31 @@ export default function OperationMapScreen() {
             ))}
           </Stack>
         )}
+        <Paper variant="outlined" sx={{ p: 1.25 }} data-testid="task-propriedades">
+          <Typography variant="subtitle2" fontWeight={700} sx={{ mb: .75 }}>Propriedades da tarefa</Typography>
+          <Stack direction="row" spacing={.5} alignItems="center" flexWrap="wrap" useFlexGap sx={{ mb: .5 }}>
+            <Tooltip title={pausadaExibida && factPausedAt ? `Pausada desde ${formatarDataHora(factPausedAt, timezone)}`: "Estado derivado de paused_at (fonte única do backend)"}>
+              <Chip size="small" data-testid="task-prop-pausada" color={pausadaExibida ? "warning" : "default"} label={pausadaExibida ? `Pausada${factPausedAt ? ` desde ${formatarDataHora(factPausedAt, timezone)}` : ""}` : "Não pausada"} />
+            </Tooltip>
+            <Chip size="small" variant="outlined" data-testid="task-prop-autostart" label={`Início automático: ${simNao(autoStartExibido)}`} />
+            <Chip size="small" data-testid="task-prop-urgente" variant={urgenteExibido ? "filled" : "outlined"} color={urgenteExibido ? "error" : "default"} label={`Urgente: ${simNao(urgenteExibido)}`} />
+            <Chip size="small" variant="outlined" data-testid="task-prop-tipo" label={`Tipo: ${tipoExibido ?? "—"}`} />
+          </Stack>
+          <Stack direction="row" spacing={.5} alignItems="center" flexWrap="wrap" useFlexGap>
+            <Tooltip title="Limite de tentativas de retrabalho por subtarefa (max_rework)">
+              <Chip size="small" variant="outlined" data-testid="task-prop-max-rework" label={`Máx. de retrabalho: ${maxReworkExibido ?? "—"}`} />
+            </Tooltip>
+            <Tooltip title="Tempo máximo rígido por execução (hard_timeout_ms)">
+              <Chip size="small" variant="outlined" data-testid="task-prop-hard-timeout" label={`Timeout rígido: ${hardTimeoutExibido != null ? formatDuration(hardTimeoutExibido / 1000) : "—"}`} />
+            </Tooltip>
+            <Chip size="small" data-testid="task-prop-boot" variant={(bootRetryExibido ?? 0) > 0 ? "filled" : "outlined"} color={(bootRetryExibido ?? 0) > 0 ? "warning" : "default"} label={`Tentativas de boot: ${bootRetryExibido ?? 0}`} />
+            <Chip size="small" variant="outlined" data-testid="task-prop-funcionalidade" label={`Funcionalidade: ${funcionalidadeExibida ?? "—"}`} />
+            <Chip size="small" variant="outlined" data-testid="task-prop-external-id" sx={{ "& .MuiChip-label": { fontFamily: "monospace" } }} label={`ID externo: ${externalIdExibido || "—"}`} />
+          </Stack>
+          <Typography variant="caption" display="block" color="text.secondary" data-testid="task-prop-datas" sx={{ mt: .5 }}>
+            Criada em {selected?.createdAt ? formatarDataHora(selected.createdAt, timezone) : "—"} · Atualizada em {selected?.updatedAt ? formatarDataHora(selected.updatedAt, timezone) : "—"}
+          </Typography>
+        </Paper>
         {blockInfo && !isMergeConflict && <Alert severity="error"><b>Bloqueio:</b> {blockInfo.excerpt || blockInfo.kind || detail?.task?.errorMessage}</Alert>}
         {isMergeConflict && conflictData && (
           <Alert severity="error" sx={{ p: 1.5 }}>
@@ -1691,7 +1798,7 @@ export default function OperationMapScreen() {
     {/* Faixa de status dos agentes */}
     <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} />
     {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
-    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
+    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} timezone={timezone} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
     <OperationalFeedPanel items={operationalFeed} connection={feedRealtime} recovered={feedRecovered} onSelectTask={openTask} timezone={timezone} />
     {renderCalibracaoRevisaoSection()}
     </Stack>

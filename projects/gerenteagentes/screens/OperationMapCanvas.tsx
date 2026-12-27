@@ -35,6 +35,7 @@ import {
 } from "@mui/material"
 import { deriveTaskPriority, estacoesFuncionalidades, type Prioridade, type TipoFuncionalidadeResumo } from "./taskFlowHelpers"
 import { capacityWaitMessage, type FiltrosMapa, type FlowTask, type MotorActivity } from "./TaskFlowMap"
+import { DEFAULT_TIMEZONE, formatarDataHora } from "../src/shared/timezone"
 import {
   COCKPIT_RADAR,
   COCKPIT_SURFACE,
@@ -156,12 +157,14 @@ export interface OperationMapCanvasProps {
    * ausente) deixa todos os orbs estáticos (mesmo estado visual anterior).
    */
   liveTaskIds?: Array<string | number>
+  /** Fuso para o tooltip "Pausada desde" do marcador de pausa (task-p2-1371/4). */
+  timezone?: string
   filtros?: FiltrosMapa
   onFiltrosChange?: (filters: FiltrosMapa) => void
   onSelectTask: (id: number) => void
 }
 
-export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], liveTaskIds = [], filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
+export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], liveTaskIds = [], timezone = DEFAULT_TIMEZONE, filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null)
   const markerElementsRef = useRef(new Map<number, HTMLElement>())
   const markerRectsRef = useRef(new Map<number, DOMRect>())
@@ -257,6 +260,11 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     const stage = cockpitStageForStatus(task.status)
     const token = cockpitStageToken(stage)
     const live = liveSet.has(String(task.id)) && task.status !== "paused"
+    // Pausa é fato da tarefa, não da estação (task-p2-1371/4): o badge da bolinha
+    // segue `pausada` (derivada de pausedAt) OU status 'paused', e reflete o estado
+    // otimista aplicado no clique (subtarefas 3/R4) porque a lista é atualizada já.
+    const taPausada = task.pausada === true || task.status === "paused"
+    const pausadaDesde = taPausada && task.pausedAt ? formatarDataHora(task.pausedAt, timezone) : ""
     const label = `#${task.id}`
     const orbSx = {
       ...cockpitOrbSx(stage, "sm"),
@@ -264,7 +272,7 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
       ...(selected ? cockpitOrbSelectedSx() : null),
       "&:hover": { background: token.orbBackgroundHover ?? token.orbBackground, transform: "scale(1.05)" },
     }
-    return <Tooltip title={<Box><Typography variant="caption" display="block" fontWeight={700}>#{task.id} {task.titulo}</Typography><Typography variant="caption" display="block">{station.label} · Projeto {task.projetoNome ?? task.projetoId}</Typography>{task.capacityWait && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-capacity-wait-tooltip-${task.id}`}>{capacityWaitMessage(task.capacityWait)}</Typography>}</Box>} arrow>
+    return <Tooltip title={<Box><Typography variant="caption" display="block" fontWeight={700}>#{task.id} {task.titulo}</Typography><Typography variant="caption" display="block">{station.label} · Projeto {task.projetoNome ?? task.projetoId}</Typography>{task.capacityWait && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-capacity-wait-tooltip-${task.id}`}>{capacityWaitMessage(task.capacityWait)}</Typography>}{taPausada && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-paused-tooltip-${task.id}`}>{pausadaDesde ? `Pausada desde ${pausadaDesde}` : "Tarefa pausada"}</Typography>}</Box>} arrow>
       <IconButton ref={(element: HTMLButtonElement | null) => {
         if (!element) return
         markerElementsRef.current.set(task.id, element)
@@ -279,7 +287,7 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
             </Box>
           ) : <Typography component="span" sx={{ fontSize: 10.5, fontWeight: 700, lineHeight: 1, color: "inherit", userSelect: "none", whiteSpace: "nowrap" }}>{label}</Typography>}
         </Box>
-        {task.status === "paused" && <Box component="span" data-testid={`operation-map-task-paused-${task.id}`} aria-label="Tarefa pausada" sx={{ position: "absolute", top: -2, right: -2, width: 11, height: 11, borderRadius: "50%", bgcolor: "#FBBF24", border: `1px solid ${COCKPIT_SURFACE.card }`, display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+        {taPausada && <Box component="span" data-testid={`operation-map-task-paused-${task.id}`} aria-label="Tarefa pausada" sx={{ position: "absolute", top: -2, right: -2, width: 11, height: 11, borderRadius: "50%", bgcolor: "#FBBF24", border: `1px solid ${COCKPIT_SURFACE.card }`, display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
           <PauseCircleRounded sx={{ fontSize: 9, color: "#070A12" }} />
         </Box>}
       </IconButton>
