@@ -73,8 +73,11 @@ export function pluralizarPtBr(valor: number, singular: string, plural: string):
   return valor === 1 ? singular : plural
 }
 
-/** Gap único (5px) entre ícone, número e rótulo de TODAS as métricas da barra. */
-const METRIC_GAP = 0.625
+/** Gap fixo (5px) entre ícone, número e rótulo de TODAS as métricas da barra.
+ * Em string CSS explícita para garantir o piso de legibilidade do par
+ * valor×rótulo (≥4px, critério task-p2-1375) independentemente da escala do
+ * tema ou do font-size raiz — o número puro 0.625 podia renderizar abaixo disso. */
+const METRIC_GAP = "5px"
 
 /** Estilo único dos 2 botões de controle da barra (pílula compacta, mesma linguagem dos chips). */
 const CONTROL_BUTTON_SX = {
@@ -118,7 +121,6 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
     <Stack
       direction="row"
       alignItems="center"
-      spacing={1.25}
       flexWrap="wrap"
       useFlexGap
       role="status"
@@ -127,6 +129,11 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
       data-narrow={narrow ? "true" : "false"}
       sx={{
         px: `${COCKPIT_LAYOUT.headerPaddingX}px`,
+        // Espaço horizontal reduzido entre grupos/métricas (era spacing 1.25 = 10px):
+        // dá folga para o cluster de controles (Pausar motor/Pausar monitor/Conectado)
+        // permanecer na linha superior com o painel lateral aberto; flex-wrap segue
+        // como fallback gracioso — quebra só em largura extrema, sempre alinhada.
+        gap: "8px",
         py: 0.75,
         borderRadius: 2,
         border: `1px solid ${COCKPIT_TELEMETRY.barBorder}`,
@@ -135,7 +142,7 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
       }}
     >
       {/* Dot + rótulo do motor (cores dos tokens; pulso só quando realmente online). */}
-      <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+      <Box sx={{ display: "flex", alignItems: "center", gap: METRIC_GAP }}>
         <Box
           component="span"
           className={online === true ? "dot-live" : undefined}
