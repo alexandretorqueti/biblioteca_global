@@ -233,4 +233,51 @@ describe('GerenteAgentesService — motor-detail', () => {
     const subtasksSemVinculo = (detalhe as unknown as { subtasks?: Array<Record<string, unknown>> }).subtasks;
     expect(subtasksSemVinculo?.[0]).toMatchObject({ id: 10, blockInfo: { reason: 'Dependência indisponível' } });
   });
+
+  // Subtarefa task-p2-1371/2421: propriedades não exibidas da tarefa expostas
+  // no detalhe com contrato camelCase normalizado; `pausada` derivada de
+  // paused_at != null (fonte única — sem coluna nova).
+  it('expõe pausada/pausedAt/autoStart/urgente/maxRework/hardTimeoutMs normalizados no objeto task', async () => {
+    const detail = await novoDetail(novoService({
+      pausedAt: new Date('2026-12-25T18:00:00Z'),
+      autoStart: true,
+      urgente: true,
+      maxRework: 5,
+      hardTimeoutMs: '900000',
+      externalId: 'task-ext-9',
+      funcionalidadeId: 42,
+      tipo: 'desenvolvimento',
+      bootRetryCount: 2,
+      createdAt: new Date('2026-12-01T10:00:00Z'),
+      updatedAt: new Date('2026-12-25T18:30:00Z'),
+    }));
+
+    expect(detail.task).toMatchObject({
+      pausada: true,
+      pausedAt: new Date('2026-12-25T18:00:00Z'),
+      autoStart: true,
+      urgente: true,
+      maxRework: 5,
+      hardTimeoutMs: 900_000,
+      externalId: 'task-ext-9',
+      funcionalidadeId: 42,
+      tipo: 'desenvolvimento',
+      bootRetryCount: 2,
+    });
+    expect(detail.task).toHaveProperty('createdAt');
+    expect(detail.task).toHaveProperty('updatedAt');
+  });
+
+  it('expõe valores neutros (pausada=false, limites null) quando a linha não tem as colunas novas', async () => {
+    const detail = await novoDetail(novoService());
+
+    expect(detail.task).toMatchObject({
+      pausada: false,
+      pausedAt: null,
+      autoStart: false,
+      urgente: false,
+      maxRework: null,
+      hardTimeoutMs: null,
+    });
+  });
 });
