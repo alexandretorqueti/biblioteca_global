@@ -406,6 +406,11 @@ describe('PostDeployVerifier — resgate de veredito órfão (subtarefa 2277, My
     )
     await verifier.handle(createMessage('orphan-leased-g', { retry: true, orphan_resume: true }))
     expect((await getVerification('orphan-leased-g'))!.status).toBe('consistent')
+    // Resíduo deste teste: a lease vencida/reatada (agora terminal) NÃO pode
+    // vazar para (h) — o sweep de boot em `resumePendingRetries` (subtarefa 3)
+    // a encontraria como candidata (TTL vencido) e sondaria a sessão, rompendo
+    // a hermeticidade da asserção "sem resgate" de (h).
+    await pool.query(`DELETE FROM motor_active_executions WHERE phase = 'postdeploy_monitor' AND execution_id LIKE ?`, [`postdeploy-orphan-leased-g-%`])
   })
 
   it('(h) retry legítimo retry_count>0 mantém o fluxo anterior: mensagem sem orphan_resume, sem tentativa de resgate', async () => {
