@@ -43,6 +43,17 @@ type ConfigRow = {
 let providersRows: ProviderRow[] = []
 let configuracoesRows: ConfigRow[] = []
 let putProviderResponder: ((provider: string, body: Record<string, number | null>) => unknown) | null = null
+let putGlobalResponder: ((opts?: { body?: unknown }) => void) | null = null
+
+/** Resposta GET padrão com as quatro filas (contrato exige DEV/ANALYST/MONITOR/POSTDEPLOY). */
+function globalModelSelectionFalso(): Record<string, Array<{ ordem: number; provider: string; model: string; enabled: boolean }>> {
+  return {
+    DEV: [{ ordem: 1, provider: "alibaba", model: "qwen4-35b-a3b", enabled: true }],
+    ANALYST: [{ ordem: 1, provider: "vllm-gpu-oss", model: "gpt-oss-20b", enabled: true }],
+    MONITOR: [{ ordem: 1, provider: "openai", model: "gpt-5.6-luna", enabled: true }],
+    POSTDEPLOY: [],
+  }
+}
 
 const mockRequest = vi.fn((method: string, path: string, opts?: { body?: unknown }) => {
   if (method === "GET" && path === "/gerenteagentes/configuracoes") {
@@ -52,7 +63,12 @@ const mockRequest = vi.fn((method: string, path: string, opts?: { body?: unknown
     return Promise.resolve(providersRows)
   }
   if (method === "GET" && path === "/gerenteagentes/model-selection/global") {
-    return Promise.resolve({ configuracaoGlobal: { DEV: [], ANALYST: [], MONITOR: [] } })
+    return Promise.resolve({ configuracaoGlobal: globalModelSelectionFalso() })
+  }
+  if (method === "PUT" && path === "/gerenteagentes/model-selection/global") {
+    putGlobalResponder?.(opts)
+    const body = (opts?.body ?? {}) as Record<string, unknown>
+    return Promise.resolve({ ok: true, configuracaoGlobal: body, mensagem: "Configuração salva." })
   }
   if (method === "GET" && path === "/gerenteagentes/modelos-console") {
     return Promise.resolve({ models: [] })
@@ -86,6 +102,7 @@ beforeEach(() => {
   providersRows = []
   configuracoesRows = []
   putProviderResponder = null
+  putGlobalResponder = null
   globalThis.__bundleFalso = bundleFalso()
 })
 
