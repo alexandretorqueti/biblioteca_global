@@ -13,6 +13,7 @@ import argon2 from "argon2"
 import { eq, inArray } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/mysql2"
 import { migrate } from "drizzle-orm/mysql2/migrator"
+import { randomBytes } from "node:crypto"
 import { existsSync, readdirSync } from "node:fs"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -31,6 +32,16 @@ import { projetos, projetosUsuarios, usuarios } from "./schema"
 
 /** POC §9.3 — senha descartável; Alexandre troca no primeiro login. */
 const SENHA_INICIAL_DESCARTAVEL = "Bo4MfU29r0GPi1"
+
+/** Slug do projeto que a plataforma trata como "dono" (GlobalAdminGuard).
+ *  O usuário virtual abaixo precisa de vínculo admin exatamente aqui para
+ *  poder acessar as rotas de plataforma protegidas por esse guard. */
+const SLUG_PROJETO_PLATAFORMA = "biblioteca-global"
+
+/** Identificador único do usuário virtual usado pela IA local nas APIs.
+ *  Não é e-mail nem telefone — apenas username exclusivo na tabela usuarios. */
+const USERNAME_IA_LOCAL = "ia-local"
+const NOME_IA_LOCAL = "IA Local"
 
 export interface ProjetoSeed {
   nome: string
@@ -232,6 +243,64 @@ export async function seed(): Promise<void> {
       .values({
         projetoId: projeto.id,
         usuarioId: alexandre.id,
+        perfil: "admin",
+      })
+      .onDuplicateKeyUpdate({ set: { perfil: "admin" } })
+  }
+
+  // 3b) Usuário virtual 'IA Local' (tarefa "Token de acesso para IA") — conta
+  // sem login humano possível, usada só como âncora de identidade/escopo das
+  // chamadas autenticadas pelo token estático `IA_LOCAL_TOKEN` (que vive SOMENTE
+  // no .env do host; nenhum segredo/token em claro é persistido neste seed).
+  // O password_hash recebe argon2id de um valor ALEATÓRIO irrecuperável:
+  // não há senha conhecida que faça `argon2.verify` passar, então o login por
+  // senha sempre falha para essa conta.
+  const hashIrrecuperavelIaLocal = await argon2.hash(
+    randomBytes(32).toString("hex"),
+    { type: argon2.argon2id },
+  )
+  await db
+    .insert(usuarios)
+    .values({
+      username: USERNAME_IA_LOCAL,
+      nome: NOME_IA_LOCAL,
+      passwordHash: hashIrrecuperavelIaLocal,
+      ativo: true,
+    })
+    .onDuplicateKeyUpdate({
+      // Nunca sobrescreve o password_hash após a primeira inserção (mesmo
+      // padrão do usuário alexandre acima) — idempotente entre execuções.
+      set: { nome: NOME_IA_LOCAL, ativo: true },
+    })
+
+  const iaLocal = (
+    await db
+      .select({ id: usuarios.id })
+      .from(usuarios)
+      .where(eq(usuarios.username, USERNAME_IA_LOCAL))
+  ).at(0)
+  if (!iaLocal) {
+    throw new Error(`usuário virtual '${USERNAME_IA_LOCAL}' não encontrado após o upsert`)
+  }
+
+  // Vínculo pivot IA Local ↔ projeto da plataforma com perfil admin — é isso
+  // que habilita as rotas protegidas por GlobalAdminGuard para esse escopo.
+  // Se o projeto biblioteca-global não foi descoberto no passo 1 (config
+  // inválida/ausente), avisa em vez de derrubar o seed inteiro, mas nesse caso
+  // NÃO há vínculo e as rotas de plataforma ficam indisponíveis para a conta.
+  const projetoPlataforma = projetosCriados.find(
+    (p) => p.slug === SLUG_PROJETO_PLATAFORMA,
+  )
+  if (!projetoPlataforma) {
+    console.warn(
+      `Seed: usuário virtual '${USERNAME_IA_LOCAL}' criado sem vínculo — projeto "${SLUG_PROJETO_PLATAFORMA}" não descoberto.`,
+    )
+  } else {
+    await db
+      .insert(projetosUsuarios)
+      .values({
+        projetoId: projetoPlataforma.id,
+        usuarioId: iaLocal.id,
         perfil: "admin",
       })
       .onDuplicateKeyUpdate({ set: { perfil: "admin" } })
