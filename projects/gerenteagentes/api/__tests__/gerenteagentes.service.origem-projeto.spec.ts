@@ -186,6 +186,63 @@ describe('GerenteAgentesService — projeto de origem em tarefas-com-status', ()
       origemDivergente: false,
     });
   });
+
+  // Subtarefa task-p2-1371/2421: a listagem do mapa expõe as propriedades antes
+  // invisíveis, normalizadas em camelCase — `pausada` derivada de
+  // pausedAt != null (fonte única, sem coluna nova) e coerção numérica
+  // (hardTimeoutMs chega como string crua e sai number).
+  it('expõe pausada/pausedAt/autoStart/urgente/limites/metadados normalizados por tarefa na listagem', async () => {
+    const { service } = novoService([
+      {
+        id: 30,
+        projetoId: 1,
+        externalId: 'task-pausada-30',
+        origemProjetoId: null,
+        titulo: 'Pausada',
+        dependsOnTaskId: null,
+        pausedAt: new Date('2026-12-26T12:00:00Z'),
+        autoStart: false,
+        urgente: true,
+        maxRework: 4,
+        hardTimeoutMs: '600000',
+        funcionalidadeId: 7,
+        tipo: 'automacao',
+        bootRetryCount: 1,
+        createdAt: new Date('2026-12-20T10:00:00Z'),
+        updatedAt: new Date('2026-12-26T12:00:00Z'),
+      },
+      { id: 31, projetoId: 1, externalId: 'task-viva-31', origemProjetoId: null, titulo: 'Ativa', dependsOnTaskId: null },
+    ]);
+
+    const resultado = await service.listarTarefasComStatusCalculado({ id: 640 } as never);
+    const pausada = resultado.find((t) => Number(t.id) === 30);
+    const viva = resultado.find((t) => Number(t.id) === 31);
+
+    expect(pausada).toMatchObject({
+      pausada: true,
+      pausedAt: new Date('2026-12-26T12:00:00Z'),
+      autoStart: false,
+      urgente: true,
+      maxRework: 4,
+      hardTimeoutMs: 600_000,
+      externalId: 'task-pausada-30',
+      funcionalidadeId: 7,
+      tipo: 'automacao',
+      bootRetryCount: 1,
+    });
+    expect(pausada).toHaveProperty('createdAt');
+    expect(pausada).toHaveProperty('updatedAt');
+    // Linha sem as colunas novas → valores neutros (pausada=false), nunca undefined.
+    expect(viva).toMatchObject({
+      pausada: false,
+      pausedAt: null,
+      autoStart: false,
+      urgente: false,
+      maxRework: null,
+      hardTimeoutMs: null,
+      bootRetryCount: 0,
+    });
+  });
 });
 
 describe('GerenteAgentesService — projeto de origem no motor-detail', () => {

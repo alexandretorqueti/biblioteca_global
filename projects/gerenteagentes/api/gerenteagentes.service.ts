@@ -2452,6 +2452,9 @@ export class GerenteAgentesService {
             const motorTask = JSON.parse(resp.body) as { status?: string; subtasks?: unknown[]; recoveryEligibility?: unknown; capacityWait?: unknown };
             return {
               ...anexarDependencias(tarefa),
+              // Os campos normalizados vêm DEPOIS do spread da linha crua para
+              // que a coerção (bigint→number, ausente→neutro) vença o bruto.
+              ...this.camposTarefaVisiveis(tarefa),
               ...origemPara(tarefa),
               status: motorTask.status || 'planned',
               subtaskCount: Array.isArray(motorTask.subtasks) ? motorTask.subtasks.length : 0,
@@ -2463,11 +2466,65 @@ export class GerenteAgentesService {
         } catch {
           // Se falhar, usa status padrão (fallback)
         }
-        return { ...anexarDependencias(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
+        return { ...anexarDependencias(tarefa), ...this.camposTarefaVisiveis(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
       }),
     );
     
     return tarefasComStatus;
+  }
+
+  /**
+   * Propriedades persistidas da tarefa que antes não eram exibidas em lugar
+   * nenhum (pausada, auto-start, urgente, limites de rework/tempo e metadados)
+   * normalizadas para o contrato camelCase consumido pelo mapa de agentes.
+   *
+   * `pausada` é DERIVADA de `paused_at != null` — fonte única do estado de
+   * pausa (sem nova coluna/migration): `iniciarTarefa` limpa pausedAt e
+   * `pausarTarefa` grava pausedAt; a listagem e o detalhe apenas expõem o
+   * resultado. Aceita linha drizzle (camelCase) ou payload cru do motor
+   * (`SELECT t.*`, snake_case). Campos ausentes viram valores neutros
+   * (null/false) para manter os mocks dos testes existentes válidos.
+   */
+  private camposTarefaVisiveis(linha: Record<string, unknown>): {
+    pausada: boolean;
+    pausedAt: string | Date | null;
+    autoStart: boolean;
+    urgente: boolean;
+    maxRework: number | null;
+    hardTimeoutMs: number | null;
+    externalId: string | null;
+    funcionalidadeId: number | null;
+    tipo: string | null;
+    bootRetryCount: number | null;
+    createdAt: Date | string | null;
+    updatedAt: Date | string | null;
+  } {
+    const valor = (...chaves: string[]) => {
+      for (const chave of chaves) {
+        if (linha[chave] !== undefined && linha[chave] !== null) return linha[chave];
+      }
+      return null;
+    };
+    const numero = (v: unknown): number | null => {
+      if (v == null || v === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    const pausedAt = valor('pausedAt', 'paused_at') as Date | string | null ?? null;
+    return {
+      pausada: pausedAt != null,
+      pausedAt,
+      autoStart: Boolean(valor('autoStart', 'auto_start')),
+      urgente: Boolean(valor('urgente')),
+      maxRework: numero(valor('maxRework', 'max_rework')),
+      hardTimeoutMs: numero(valor('hardTimeoutMs', 'hard_timeout_ms')),
+      externalId: (valor('externalId', 'external_id') as string | null) ?? null,
+      funcionalidadeId: numero(valor('funcionalidadeId', 'funcionalidade_id')),
+      tipo: (valor('tipo') as string | null) ?? null,
+      bootRetryCount: numero(valor('bootRetryCount', 'boot_retry_count')) ?? 0,
+      createdAt: (valor('createdAt', 'created_at') as Date | string | null) ?? null,
+      updatedAt: (valor('updatedAt', 'updated_at') as Date | string | null) ?? null,
+    };
   }
 
   /**
@@ -4973,6 +5030,21 @@ export class GerenteAgentesService {
         motorId, 
         exists: true, 
         task: {
+          // Propriedades não exibidas da tarefa (pausada/auto-start/urgente/
+          // limites) normalizadas para camelCase — mesma fonte da listagem.
+          ...this.camposTarefaVisiveis({
+            pausedAt: tarefa.pausedAt,
+            autoStart: tarefa.autoStart,
+            urgente: tarefa.urgente,
+            maxRework: tarefa.maxRework,
+            hardTimeoutMs: tarefa.hardTimeoutMs,
+            externalId: tarefa.externalId,
+            funcionalidadeId: tarefa.funcionalidadeId ?? (motorTask as Record<string, unknown>).funcionalidade_id,
+            tipo: tarefa.tipo,
+            bootRetryCount: tarefa.bootRetryCount,
+            createdAt: tarefa.createdAt,
+            updatedAt: tarefa.updatedAt,
+          }),
           id: motorTask.id || String(tarefaId),
           title: motorTask.title || tarefa.titulo,
           // A descrição persistida em `tarefas.descricao` é a fonte canônica para a aba Resumo.
