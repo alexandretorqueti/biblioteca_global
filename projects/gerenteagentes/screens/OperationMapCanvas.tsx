@@ -129,6 +129,12 @@ const FilterGroupLabel = ({ children }: { children: React.ReactNode }) => (
   <Typography component="span" sx={{ fontSize: "0.72rem", fontWeight: 600, textTransform: "uppercase", letterSpacing: ".05em", color: "text.secondary", mr: .25, lineHeight: 1.4, whiteSpace: "nowrap" }}>{children}</Typography>
 )
 
+// Chip de filtro rápido: dot + rótulo em inline-flex com gap REAL de ~6px
+// (.75) garantido por sx próprio — não depende do spacing do Stack interno.
+const QuickFilterChipLabel = ({ children }: { children: React.ReactNode }) => (
+  <Stack direction="row" alignItems="center" component="span" sx={{ display: "inline-flex", gap: .75 }}>{children}</Stack>
+)
+
 // Dot de status dentro do chip (mesma linguagem das cores de estágio da maquete).
 const FilterChipDot = ({ color }: { color: string }) => (
   <Box component="span" aria-hidden="true" sx={{ width: 6, height: 6, borderRadius: "50%", bgcolor: color, flexShrink: 0 }} />
@@ -349,16 +355,19 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
           <FormControl size="small"><InputLabel>Projeto de origem</InputLabel><Select label="Projeto de origem" aria-label="Filtrar por projeto de origem" value={filters.origemProjetoId ?? ""} onChange={event => updateFilters({ origemProjetoId: event.target.value as number | "" })} data-testid="map-filter-origem-projeto"><MenuItem value="">Todas as origens</MenuItem>{projetos.map(project => <MenuItem key={project.id} value={project.id}>{project.nome}</MenuItem>)}</Select></FormControl>
         </Box>
         {/* Linha 3 — faixa dedicada de filtros rápidos em uma única linha,
-            agrupados por categoria (Estado | Prioridade) com divisor sutil. */}
-        <Stack direction="row" alignItems="center" spacing={2} data-testid="operation-map-quick-filters" sx={{ mt: 1.5, flexWrap: "wrap", rowGap: 1 }}>
-          <Stack direction="row" spacing={.5} alignItems="center" useFlexGap sx={{ flexWrap: "wrap", rowGap: .75 }}>
+            agrupados por categoria (Estado | Prioridade) com divisor sutil.
+            Gap da faixa = 12px entre linhas / 16px entre colunas; grupos
+            quebram em wrap; divisor vertical fixo de 1px, oculto em xs. */}
+        <Stack direction="row" alignItems="center" spacing={2} useFlexGap data-testid="operation-map-quick-filters" sx={{ mt: 1.5, flexWrap: "wrap", rowGap: 1.5 }}>
+          <Stack direction="row" alignItems="center" spacing={.75} useFlexGap sx={{ flexWrap: "wrap", rowGap: 1 }}>
             <FilterGroupLabel>Estado</FilterGroupLabel>
-            {STATUS_FILTERS.map(item => <Chip key={item.value} size="small" label={<Stack direction="row" spacing={.75} alignItems="center" component="span"><FilterChipDot color={item.dot} />{item.label}</Stack>} clickable color={filters.status.includes(item.value) ? "primary" : "default"} variant={filters.status.includes(item.value) ? "filled" : "outlined"} onClick={() => toggleStatus(item.value)} />)}
+            {STATUS_FILTERS.map(item => <Chip key={item.value} size="small" label={<QuickFilterChipLabel><FilterChipDot color={item.dot} />{item.label}</QuickFilterChipLabel>} clickable color={filters.status.includes(item.value) ? "primary" : "default"} variant={filters.status.includes(item.value) ? "filled" : "outlined"} onClick={() => toggleStatus(item.value)} />)}
           </Stack>
-          <Box aria-hidden="true" sx={{ width: 1, height: 20, bgcolor: "divider", display: { xs: "none", md: "block" } }} />
-          <Stack direction="row" spacing={.5} alignItems="center" useFlexGap sx={{ flexWrap: "wrap", rowGap: .75 }}>
+          {/* Divisor ESTADO | PRIORIDADE — barra vertical compacta; oculto em xs. */}
+          <Box aria-hidden="true" sx={{ width: 1, minWidth: 1, height: 20, flexShrink: 0, bgcolor: "divider", display: { xs: "none", md: "block" } }} />
+          <Stack direction="row" alignItems="center" spacing={.75} useFlexGap sx={{ flexWrap: "wrap", rowGap: 1 }}>
             <FilterGroupLabel>Prioridade</FilterGroupLabel>
-            {PRIORITY_FILTERS.map(level => <Chip key={level.value} size="small" label={<Stack direction="row" spacing={.75} alignItems="center" component="span"><FilterChipDot color={level.dot} />{level.label}</Stack>} clickable color={filters.prioridade === level.value ? "primary" : "default"} variant={filters.prioridade === level.value ? "filled" : "outlined"} onClick={() => updateFilters({ prioridade: filters.prioridade === level.value ? "" : level.value })} />)}
+            {PRIORITY_FILTERS.map(level => <Chip key={level.value} size="small" label={<QuickFilterChipLabel><FilterChipDot color={level.dot} />{level.label}</QuickFilterChipLabel>} clickable color={filters.prioridade === level.value ? "primary" : "default"} variant={filters.prioridade === level.value ? "filled" : "outlined"} onClick={() => updateFilters({ prioridade: filters.prioridade === level.value ? "" : level.value })} />)}
           </Stack>
         </Stack>
       </Collapse>
