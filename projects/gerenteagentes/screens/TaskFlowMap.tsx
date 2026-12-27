@@ -706,6 +706,13 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
           // setup_failed = error (fila retida por falha real); demais = warning.
           const waitSeverity = waitingForCapacity ? capacityWaitSeverity(task.capacityWait!) : "warning"
           const waitSetupLabel = waitingForCapacity ? capacityWaitSetupLabel(task.capacityWait!) : null
+          // Marcador explícito de pausa (task-p2-1371/4): pausa é fato da tarefa, não
+          // da estação — vale em qualquer tone (ex.: 'paused' sem subtarefas cai em
+          // Rascunhos por getEffectiveStatus e perderia a indicação). Fonte: `pausada`
+          // (derivada de pausedAt, subtarefa 2) ou status 'paused'; reflete o estado
+          // otimista porque a lista é atualizada no clique (subtarefas 3/R4).
+          const taPausada = task.pausada === true || task.status === "paused"
+          const pausadaDesde = taPausada && task.pausedAt ? formatarDataHora(task.pausedAt, timezone) : ""
 
           // Tooltip rico (1.3e): descrição + projeto + prioridade + atualização
           // Nota: campo responsável omitido — backend ainda não expõe essa informação.
@@ -799,6 +806,15 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
                   >
                     {avatar.letra}
                   </Avatar>
+                  {taPausada && (
+                    <Tooltip title={pausadaDesde ? `Pausada desde ${pausadaDesde}` : "Tarefa pausada"} arrow>
+                      <PauseCircleRounded
+                        aria-label="Tarefa pausada"
+                        data-testid={`flow-task-paused-${task.id}`}
+                        sx={{ flexShrink: 0, fontSize: 17, color: "warning.main" }}
+                      />
+                    </Tooltip>
+                  )}
                   {aiActive && <SettingsRounded aria-label="IA trabalhando" sx={{ flexShrink: 0, fontSize: 18, color: "warning.main", animation: "gear-spin 2s linear infinite", "@keyframes gear-spin": { to: { transform: "rotate(360deg)" } } }} />}
                   {waitingForCapacity && <Tooltip title={capacityWaitMessage(task.capacityWait!)} arrow><HourglassBottomRounded aria-label="Aguardando capacidade" data-testid={`flow-task-capacity-wait-${task.id}`} sx={{ flexShrink: 0, fontSize: 17, color: waitSeverity === "error" ? "error.main" : "warning.main" }} /></Tooltip>}
                   {waitSetupLabel && (
