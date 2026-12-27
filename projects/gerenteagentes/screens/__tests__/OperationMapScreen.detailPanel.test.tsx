@@ -305,17 +305,17 @@ describe.each([
   { nome: "coluna larga (wide)", wide: true },
   { nome: "Drawer mobile (narrow)", wide: false },
 ])("Header actions — $nome", ({ wide }) => {
-  it("mantém header-btn-start/pause/resume acessíveis no novo painel", async () => {
+  it("mostra exatamente UM botão contextual no header (task-p2-1371/3)", async () => {
     mockIsWideScreen = wide
     globalThis.__bundleMapa = bundleFalso([tarefaFactory(90, "Tarefa pausada", "paused")])
     renderScreen()
     const painel = await abrirDetalhe(90)
 
     await waitFor(() => expect(painel.getByTestId("header-btn-start")).toBeInTheDocument())
-    // paused → iniciável e não pausável (canPause falso): start habilitado, pause desabilitado.
+    // pausada → só "Iniciar"; "Pausar" e o antigo "Retomar" não existem.
     expect(painel.getByTestId("header-btn-start")).toBeEnabled()
-    expect(painel.getByTestId("header-btn-pause")).toBeDisabled()
-    expect(painel.getByTestId("header-btn-resume")).toBeEnabled()
+    expect(painel.queryByTestId("header-btn-pause")).toBeNull()
+    expect(painel.queryByTestId("header-btn-resume")).toBeNull()
     expect(painel.getByTestId("header-btn-cancel")).toBeInTheDocument()
   })
 })
