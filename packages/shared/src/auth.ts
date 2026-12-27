@@ -251,3 +251,30 @@ export interface MeResponse {
   projeto: ProjetoResumo | null
   perfil: Perfil | null
 }
+
+// ── Token de acesso para IA (tarefa task-p1-1368) ────────────────────────
+
+/** POST /auth/ia-token — troca o token estático de env por JWT por projeto. */
+export const trocarIaTokenRequestSchema = z
+  .object({
+    /** Slug do projeto alvo (projects/<slug>/). */
+    projetoSlug: z.string().min(1),
+  })
+  .strict()
+
+export type TrocarIaTokenRequest = z.infer<typeof trocarIaTokenRequestSchema>
+
+export interface IaTokenProjetoInfo {
+  id: number
+  slug: string
+  nome: string
+}
+
+export interface IaTokenResponse {
+  /** Access JWT { sub, projetoId, perfil } — usável como Bearer nas rotas CRUD. */
+  accessToken: string
+  tokenType: "Bearer"
+  /** Instante de expiração (ISO 8601) derivado do payload do próprio JWT. */
+  expiraEm: string
+  projeto: IaTokenProjetoInfo
+}
