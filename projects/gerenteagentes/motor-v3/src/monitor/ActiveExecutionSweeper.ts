@@ -62,6 +62,29 @@ export interface ActiveExecutionSweeperConfig {
    * ciclo apenas libera o lease varrido.
    */
   wakeOnReviewSweep?: ReviewCapacityWakePort
+  /**
+   * Porta do sweep de dono morto na lane pós-deploy (tarefa
+   * posdeploy-lease-morte-heartbeat-1, subtarefa 2): ANTES dos DELETEs por
+   * expiração, o verificador adjudica as leases 'postdeploy_monitor' com
+   * heartbeat congelado pela Sonda de sessão da subtarefa 1 (R1 — nunca
+   * liberar a lane por cima de sessão viva; sessão morta sai sem esperar
+   * expires_at com waiters acordados na MESMA transação do DELETE). A
+   * implementação aponta para `PostDeployVerifier.sweepDeadOwnerPostDeployLeases`
+   * — o sweeper nunca reimplementa sonda nem decisão. Opcional: sem porta, o
+   * ciclo é byte-idêntico ao comportamento anterior.
+   */
+  postDeployZombieSweep?: () => Promise<PostDeployZombieSweepCounts>
+}
+
+/** Contadores devolvidos pela porta de dono morto pós-deploy (aditivos). */
+export interface PostDeployZombieSweepCounts {
+  candidates?: number
+  probed?: number
+  adopted?: number
+  released?: number
+  blocked?: number
+  woken?: number
+  kept?: number
 }
 
 /** Lease 'review' varrido — contexto mínimo para o wake de capacidade. */
@@ -93,6 +116,14 @@ export interface ActiveExecutionSweepSummary {
   urgentLocksReleased: number
   /** Auditorias de liberação escritas no chat da tarefa neste ciclo (nunca silencioso). */
   urgentLockAuditsWritten: number
+  /** Leases pós-deploy com sessão viva ADOTADAS neste ciclo (subtarefa 2; ausente sem porta). */
+  postdeployLeasesAdopted?: number
+  /** Leases pós-deploy de dono morto REMOVIDAS sem esperar expires_at (subtarefa 2). */
+  postdeployLeasesReleased?: number
+  /** Bloqueios honestos `postdeploy_session_died` fechados neste ciclo (subtarefa 2). */
+  postdeploySessionDiedBlocked?: number
+  /** Waiters (mensagens adiadas lane-cheia) acordados na mesma transação (subtarefa 2). */
+  postdeployWaitersWoken?: number
 }
 
 /**
@@ -126,6 +157,7 @@ export class ActiveExecutionSweeper {
   private readonly reviewLeaseGraceMs: number
   private readonly urgentLockGraceMs: number
   private readonly wakeOnReviewSweep?: ReviewCapacityWakePort
+  private readonly postDeployZombieSweep?: () => Promise<PostDeployZombieSweepCounts>
   private timer: NodeJS.Timeout | null = null
   private reconciling = false
 
@@ -141,6 +173,7 @@ export class ActiveExecutionSweeper {
     )
     this.urgentLockGraceMs = Math.max(0, config.urgentLockGraceMs ?? 120_000)
     this.wakeOnReviewSweep = config.wakeOnReviewSweep
+    this.postDeployZombieSweep = config.postDeployZombieSweep
   }
 
   /**
@@ -155,6 +188,13 @@ export class ActiveExecutionSweeper {
     if (this.reconciling) return summary
     this.reconciling = true
     try {
+      // Dono morto pós-deploy ANTES dos DELETEs por expiração (subtarefa 2):
+      // sessões vivas são adotadas (heartbeat/expires renovados — o DELETE
+      // legado abaixo não as alcança mais) e sessões mortas saem com
+      // bloqueio honesto sem esperar o TTL. Falha da porta nunca bloqueia as
+      // varreduras legadas (cascata controlada ao contrário: o antigo segue).
+      await this.sweepPostDeployZombies(summary)
+
       const [result] = await this.pool.query<ResultSetHeader>(
         `DELETE FROM motor_active_executions
           WHERE ${SWEEP_PHASES_SQL}
@@ -202,6 +242,24 @@ export class ActiveExecutionSweeper {
       this.reconciling = false
     }
     return summary
+  }
+
+  /**
+   * Chama a porta de dono morto pós-deploy (subtarefa 2) e espelha os
+   * contadores no resumo. Sem porta ⇒ no-op byte-idêntico ao ciclo anterior;
+   * com porta, falha é logada e NUNCA impede as varreduras legadas do ciclo.
+   */
+  private async sweepPostDeployZombies(summary: ActiveExecutionSweepSummary): Promise<void> {
+    if (!this.postDeployZombieSweep) return
+    try {
+      const counts = await this.postDeployZombieSweep()
+      summary.postdeployLeasesAdopted = Number(counts?.adopted ?? 0)
+      summary.postdeployLeasesReleased = Number(counts?.released ?? 0)
+      summary.postdeploySessionDiedBlocked = Number(counts?.blocked ?? 0)
+      summary.postdeployWaitersWoken = Number(counts?.woken ?? 0)
+    } catch (error) {
+      console.warn('[ActiveExecutionSweeper] Falha no sweep de dono morto pós-deploy (varreduras legadas seguem):', error instanceof Error ? error.message : String(error))
+    }
   }
 
   /**

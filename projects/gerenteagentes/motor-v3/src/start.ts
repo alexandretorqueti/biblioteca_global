@@ -1182,9 +1182,21 @@ async function start() {
       // obrigatórios.
       wakeOnReviewSweep: (connection, swept) =>
         developmentRepository.wakeCapacityAfterReviewLeaseSweep(connection, swept),
+      // Tarefa posdeploy-lease-morte-heartbeat-1 (subtarefa 2): dono morto na
+      // lane pós-deploy é adjudicado PELA SONDAS de sessão da subtarefa 1 antes
+      // de qualquer liberação — sessão viva é adotada (a lane nunca é liberada
+      // por cima de trabalho vivo, R1), sessão morta libera a lease sem
+      // esperar expires_at com bloqueio honesto `postdeploy_session_died` e
+      // waiters acordados na MESMA transação. A fonte única da decisão mora no
+      // verificador (mesmo caminho invocado pelo guard da lane); o sweeper só
+      // dispara o ciclo (boot sweep e timer).
+      postDeployZombieSweep: async () =>
+        postDeployVerifier
+          ? postDeployVerifier.sweepDeadOwnerPostDeployLeases()
+          : { candidates: 0, probed: 0, adopted: 0, released: 0, blocked: 0, woken: 0, kept: 0 },
     })
     const bootSweep = await activeExecutionSweeper.reconcile()
-    console.log(`[Motor v3] Sweep no boot de execuções expiradas (monitor/postdeploy_monitor): removidas=${bootSweep.swept} restantes=${bootSweep.remainingExpired} reviewRemovidos=${bootSweep.reviewLeasesSwept} woken=${bootSweep.reviewWakesEmitted} urgentesLibertadas=${bootSweep.urgentLocksReleased} urgentesAuditadas=${bootSweep.urgentLockAuditsWritten}`)
+    console.log(`[Motor v3] Sweep no boot de execuções expiradas (monitor/postdeploy_monitor): removidas=${bootSweep.swept} restantes=${bootSweep.remainingExpired} reviewRemovidos=${bootSweep.reviewLeasesSwept} woken=${bootSweep.reviewWakesEmitted} urgentesLibertadas=${bootSweep.urgentLocksReleased} urgentesAuditadas=${bootSweep.urgentLockAuditsWritten} postdeployAdotadas=${bootSweep.postdeployLeasesAdopted} postdeployLiberadas=${bootSweep.postdeployLeasesReleased} sessionDied=${bootSweep.postdeploySessionDiedBlocked} waitersWoken=${bootSweep.postdeployWaitersWoken}`)
     activeExecutionSweeper.start()
     // Blindagem do deploy blue/green (tarefa blindagem-deploy-slots-1, subtarefa 3 — M3):
     // vigilância periódica de posse dos slots no host. Verifica (a) todo container publicado nas portas do par pertencer a biblioteca-blue/biblioteca-green e (b) o holder vigente do lease motor_queue_leadership estar na cor ativa declarada pelo state file blue-green-state. Alertas deduplicados no chat da tarefa operacional + evento slot_ownership_violated; SEM auto-ação sobre containers/portas/lease. Transporte SSH canônico via MOTOR_DEPLOY_SSH_TARGET/MOTOR_DEPLOY_SSH_IDENTITY já repassadas ao serviço api pelo compose raiz (~l.106). Falha de transporte ⇒ log e adiamento silencioso; sem alvo/pool ⇒ inabitado com log explícito. Intervalo configurável via MOTOR_SLOT_WATCHDOG_INTERVAL_MS (default 5min); canal configurável via MOTOR_SLOT_WATCHDOG_TASK_EXTERNAL_ID (default task-p1-1336, a tarefa-mãe do incidente).
