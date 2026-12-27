@@ -3477,10 +3477,109 @@ export class PostDeployVerifier {
    * sempre: sem vaga (o contagem canônica jamais re-derive sozinha).
    */
   private async postDeployLaneHasCapacity(): Promise<boolean> {
+    // Gate por SESSÕES vivas no modelo pós-deploy (subtarefa 4 — R3): antes de
+    // qualquer contagem, se já existir sessão viva do monitor sem linha de lease,
+    // recusar o claim e registrar a evidência da sessão descoberta.
+    const sessionGate = await this.postDeploySessionGateCheck()
+    if (!sessionGate.hasCapacity) {
+      console.warn(
+        '[PostDeployVerifier] Lane pós-deploy ocupada por SESSÃO viva no Gateway (R3 — dupla reserva fechada):',
+        JSON.stringify(sessionGate.evidence),
+      )
+      return false
+    }
     if (await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent) return true
     const sweep = await this.sweepDeadOwnerPostDeployLeases()
     if (sweep.released === 0) return false
     return await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent
+  }
+
+  /**
+   * Gate da lane por SESSÕES vivas no modelo pós-deploy (subtarefa 4 — R3).
+   *
+   * A contagem canônica (`countLivePostDeployLeases`) olha apenas linhas em
+   * `motor_active_executions`; quando a linha é perdida/deletada manualmente
+   * enquanto a Sessão do monitor segue viva no Gateway (evidência 26/12:
+   * deploy-877ea479, overlap de duas sessões simultâneas no llama-cpu-125b entre
+   * 20:36–21:54Z), o claim abriria uma segunda sessão sobre o mesmo trabalho.
+   * Este gate fecha essa dupla reserva consultando as verificações ativas e,
+   * para cada uma SEM lease viva correspondente, sondando a sessão persistida
+   * no Gateway pela sonda canônica da subtarefa 1. Sessão `alive` ⇒ recusa com
+   * evidência registrada (log estruturado + evento); nunca abre segunda sessão.
+   *
+   * Conservador por construção:
+   * - sem `rescueConsoleApi`, sem key de sessão ou describe não-classificável →
+   *   temCapacity=true (comportamento histórico; nunca piora);
+   * - linhas COM `verdict_json` são rodada já fechada (o veredito nasce do fim
+   *   da sessão) — nunca são candidata a sonda do gate;
+   * - o predicado "sem dono vivo" é o CANÔNICO `CREMATION_NO_LIVE_OWNER_SQL`
+   *   (intent-lease fresca de um claim em andamento exclui a linha — nunca
+   *   bloquear o próprio claim recém-criado na corrida; quem decide é o CAS);
+   * - contagem capped por maxConcurrent SEM alterar defaults nem semântica de
+   *   config; o messageamento lane-cheia mantém dedupe/backoff existentes
+   *   (`reemitLaneFull`).
+   */
+  private async postDeploySessionGateCheck(): Promise<{ hasCapacity: boolean; evidence?: Record<string, unknown> }> {
+    if (!this.rescueConsoleApi || typeof this.rescueConsoleApi.getSessionStatus !== 'function') {
+      return { hasCapacity: true }
+    }
+    let rows: Array<RowDataPacket & { batch_id: string; pv_status: string; session_key: string | null; primary_task_id: string | null }>
+    try {
+      const [r] = await this.pool.query<Array<RowDataPacket & { batch_id: string; pv_status: string; session_key: string | null; primary_task_id: string | null }>>(
+        `SELECT pv.batch_id,
+                pv.status AS pv_status,
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
+           FROM motor_postdeploy_verifications pv
+          WHERE pv.status IN ('pending', 'running')
+            AND pv.verdict_json IS NULL
+            AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
+            ${PostDeployVerifier.CREMATION_NO_LIVE_OWNER_SQL}`,
+      )
+      rows = r as typeof rows
+    } catch (error) {
+      // Falha de leitura não pode travar o claim — comportamento histórico.
+      console.warn('[PostDeployVerifier] Gate de sessões vivas indisponível (falha na consulta):', error instanceof Error ? error.message : String(error))
+      return { hasCapacity: true }
+    }
+    if (!Array.isArray(rows) || rows.length === 0) return { hasCapacity: true }
+    for (const row of rows) {
+      const batchId = String(row?.batch_id ?? '').trim()
+      const sessionKey = String((row as { session_key?: string | null })?.session_key ?? '').trim()
+      if (!batchId || !sessionKey) continue
+      let agentId = 'biblioteca-global'
+      try {
+        const tasks = await this.loadBatchTasks(batchId)
+        agentId = (tasks[0]?.agent_id || '').trim() || agentId
+      } catch {
+        // sem contexto de tarefa a sonda decide pela key
+      }
+      let probeResult: PostDeploySessionProbeResult | null = null
+      try {
+        probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+      } catch {
+        continue
+      }
+      if (probeResult?.status !== 'alive') continue
+      // Sessão viva SEM linha de lease — dupla reserva (R3): recusa e registra.
+      const evidence: Record<string, unknown> = {
+        detectedBy: 'postdeploy-session-gate',
+        reasonCode: 'postdeploy_lane_full_live_session',
+        batchId,
+        pvStatus: row.pv_status,
+        sessionKey,
+        agentId,
+        probeReason: probeResult.reason,
+        observedAt: probeResult.observedAt ?? null,
+        primaryTaskId: String((row as { primary_task_id?: string | null }).primary_task_id ?? '') || null,
+      }
+      // Evento persistido (escopo: "guardar evidência da sessão descoberta na
+      // operação de recusa (log/evento)") — mesmo sink `safeRecord` dos
+      // irmãos; nunca derruba o claim se o evento falhar.
+      await this.safeRecord(batchId, 'postdeploy_lane_full_live_session', evidence)
+      return { hasCapacity: false, evidence }
+    }
+    return { hasCapacity: true }
   }
 
   /**
