@@ -1041,6 +1041,14 @@ export default function OperationMapScreen() {
   }, [bundle, feedProjectId, loadOperationalFeed])
 
   const selected = tasks.find(t => t.id === selectedId); const mapped = useMemo<FlowTask[]>(() => tasks.map(t => ({ ...t, createdAt: t.createdAt ?? null, updatedAt: t.updatedAt ?? null, projetoNome: projects.find(p => p.id === t.projetoId)?.nome ?? null, origemProjetoNome: t.origemProjetoNome ?? projects.find(p => p.id === t.origemProjetoId)?.nome ?? null, funcionalidadeId: t.funcionalidadeId ?? null })), [tasks, projects]); const subtasks = detail?.subtasks?.length ? detail.subtasks : dbSubtasks.map(s => ({ id: s.id, seq: s.seq, title: s.titulo, status: s.status, scope: s.scope, acceptanceCriteria: s.acceptanceCriteria, resultado: s.resultado, workspaceStatus: s.workspaceStatus, correctionForSubtaskId: s.correctionForSubtaskId })); const status = detail?.task?.status ?? selected?.status ?? ""; const origemProjeto = (() => { const id = detail?.task?.origemProjetoId ?? selected?.origemProjetoId ?? null; const slug = detail?.task?.origemProjetoSlug ?? selected?.origemProjetoSlug ?? null; const nome = detail?.task?.origemProjetoNome ?? selected?.origemProjetoNome ?? projects.find(p => p.id === id)?.nome ?? null; const divergente = detail?.task?.origemDivergente ?? selected?.origemDivergente ?? (id != null && selected != null && id !== selected.projetoId); return id != null ? { id, slug, nome, divergente: divergente !== false } : null })(); const capacityWaitProjection = nextCapacityWait(detail?.task?.capacityWait ?? selected?.capacityWait ?? null, status); const canStart = status === "paused" || TASK_STATUS_STARTABLE.has(status); const canPause = TASK_STATUS_PAUSABLE.has(status)
+  // Botão único Iniciar/Pausar (task-p2-1371/3): o fato de pausa efetiva é
+  // `pausada` (derivada de `paused_at`, mesma fonte do backend — subtarefas
+  // 1/2); sem afirmação explícita no estado, o status 'paused' é a projeção
+  // equivalente. É este fato que decide QUAL dos dois estados o botão mostra
+  // — nunca os dois simultâneos.
+  const pausadaAtual = (detail?.task?.pausada ?? selected?.pausada) ?? status === "paused"
+  // Desabilita apenas quando o status não é pausável NEM retomável (terminais).
+  const podeAlternarPausa = canPause || canStart
   const execute = useCallback(async (action: "start" | "pause" | "resume" | "unlock" | "sanitize-session", id = selectedId) => {
     if (!bundle || id === "") return
     if (action === "sanitize-session" && !window.confirm("Arquivar a sessão atual do agente e preparar uma continuação com contexto limpo? O histórico será preservado. Depois, desbloqueie a tarefa para retomá-la.")) return
@@ -1053,6 +1061,41 @@ export default function OperationMapScreen() {
       setError(e instanceof Error ? e.message : `Erro ao ${action} a tarefa.`)
     }
   }, [bundle, selectedId])
+  /**
+   * Alternância otimista de pausa (task-p2-1371/3, botão único do header).
+   * Ao clicar, inverte `pausada`/`pausedAt`/`status` NA HORA na lista e no
+   * detalhe (mesmo padrão otimista de confirmarDeploy) — o botão troca de
+   * estado e a bolinha acompanha sem esperar o POST nem o WebSocket. Em erro
+   * do POST, reverte para o snapshot pré-clique e expõe a mensagem via
+   * setError; a reconciliação definitiva continua vindo pelos canais "map"/
+   * "task" (applyVisibleTaskFacts preserva o fato otimista). `start` é a ação
+   * canônica de retomada: o backend trata tarefa com `paused_at` como resume
+   * (limpa a pausa e chama /resume no motor), então nenhum segundo endpoint
+   * precisa ser descoberto aqui.
+   */
+  const alternarPausa = useCallback(async (acao: "start" | "pause", id = selectedId) => {
+    if (!bundle || id === "") return
+    setError(null)
+    const agora = new Date().toISOString()
+    const listaAnterior = tasks.find(t => t.id === id) ?? null
+    const detalheAnterior = detail?.task ?? null
+    const proximaPausada = acao === "pause"
+    const patch = <T extends { status: string; pausada?: boolean | null; pausedAt?: string | null }>(t: T): T => proximaPausada
+      ? { ...t, pausada: true, pausedAt: t.pausedAt ?? agora, status: "paused" }
+      // Retomada: a sequência confirmada pelo backend é paused → planned
+      // (iniciarTarefa) — só fabrica status quando o atual é o fantasma da
+      // pausa; demais status permanecem até o fato real chegar por WS.
+      : { ...t, pausada: false, pausedAt: null, ...(t.status === "paused" ? { status: "planned" } : {}) }
+    setTasks(prev => prev.map(t => t.id === id ? patch(t) : t))
+    setDetail(prev => prev?.task ? { ...prev, task: patch(prev.task) } : prev)
+    try {
+      await bundle.http.request("POST", `/gerenteagentes/tarefas/${id}/${acao}`, { auth: "access" })
+    } catch (e) {
+      if (listaAnterior) setTasks(prev => prev.map(t => t.id === id ? { ...t, pausada: listaAnterior.pausada ?? null, pausedAt: listaAnterior.pausedAt ?? null, status: listaAnterior.status } : t))
+      if (detalheAnterior) setDetail(prev => prev?.task ? { ...prev, task: { ...prev.task, pausada: detalheAnterior.pausada ?? null, pausedAt: detalheAnterior.pausedAt ?? null, status: detalheAnterior.status } } : prev)
+      setError(e instanceof Error ? e.message : `Erro ao ${acao === "pause" ? "pausar" : "iniciar"} a tarefa.`)
+    }
+  }, [bundle, selectedId, tasks, detail])
   /**
    * Cancelamento imediato da tarefa. O motor interrompe a execução no próximo
    * ponto seguro e registra o evento em `tarefa_eventos` (trilha de auditoria).
@@ -1150,9 +1193,13 @@ export default function OperationMapScreen() {
 
   const renderHeaderActions = () => (
     <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
-      <Button size="small" variant="contained" startIcon={<PlayArrowRounded />} disabled={!canStart} onClick={() => void execute("start")} data-testid="header-btn-start">Iniciar</Button>
-      <Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={!canPause} onClick={() => void execute("pause")} data-testid="header-btn-pause">Pausar</Button>
-      <Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={status !== "paused"} onClick={() => void execute("resume")} data-testid="header-btn-resume">Retomar</Button>
+      {/* Botão único contextual (task-p2-1371/3): pausada → só "Iniciar";
+          não pausada → só "Pausar". Exatamente um dos dois, sempre. */}
+      {pausadaAtual ? (
+        <Button size="small" variant="contained" startIcon={<PlayArrowRounded />} disabled={!podeAlternarPausa} onClick={() => void alternarPausa("start")} data-testid="header-btn-start">Iniciar</Button>
+      ) : (
+        <Button size="small" variant="outlined" startIcon={<PauseRounded />} disabled={!podeAlternarPausa} onClick={() => void alternarPausa("pause")} data-testid="header-btn-pause">Pausar</Button>
+      )}
       <Button size="small" variant="outlined" startIcon={<LockOpenRounded />} disabled={status !== "blocked"} onClick={() => void execute("unlock")} data-testid="header-btn-unlock">Desbloquear</Button>
       <Tooltip title="Arquivar a sessão do agente e preparar uma continuação com contexto limpo"><span><Button size="small" variant="outlined" startIcon={<ReplayRounded />} disabled={TASK_STATUS_EXECUTING.has(status)} onClick={() => void execute("sanitize-session")} data-testid="header-btn-sanitize">Sanear sessão</Button></span></Tooltip>
       {status === "completed" && <span data-testid="header-btn-confirm-deploy"><Button size="small" color="success" variant="contained" startIcon={<LockOpenRounded />} disabled={acaoTarefa !== null} onClick={() => void confirmarDeploy(selected.id)} data-testid="btn-confirm-deploy">Confirmar Deploy</Button></span>}
