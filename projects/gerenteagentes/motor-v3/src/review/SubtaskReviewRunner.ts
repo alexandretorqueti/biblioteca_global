@@ -1040,6 +1040,13 @@ export class SubtaskReviewRunner {
    * `reservedProvider` — o MESMO par gravado no lease `phase='review'` (ou,
    * sem lease, o par derivado do modelo em execução). Sem `reserved` explícito
    * (fluxo legado), deriva do prefixo `org/model` do modelo da cadeia.
+   *
+   * Varredura do Bug B (tarefa fix-analyst-reserva-pre-claim, subtarefa 2):
+   * este `providerFromModel` permanece POR DESIGN — é apenas o último recurso
+   * quando o chamador não passa `reserved`. No caminho normal o par vem de
+   * `derivePairProvider` sobre a linha da cadeia (`ANALYST_CHAIN_SQL` já
+   * seleciona `provider`), então modelos de nome puro (`qwen4-35b-a3b-cpu`)
+   * chegam com provider da coluna. O prefixo só resolve `org/model`.
    */
   private async tryOpinion(
     input: CollectOpinionInput,

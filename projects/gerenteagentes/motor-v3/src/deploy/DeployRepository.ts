@@ -16,6 +16,9 @@
  */
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
+// Fonte única do predicado de ociosidade (task-p2-1385/2465): este repositório
+// e o gate pipeline_idle do PostDeployVerifier compartilham a MESMA decisão.
+import { isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery } from '../shared/motorIdlePredicate.js'
 import { createQueueMessage, insertOutboxMessage, type QueueMessage } from '../queue/index.js'
 import { resolvePostDeployQueueName } from '../monitor/PostDeployVerifier.js'
 import { createTaskBlockedMessage } from '../monitor/index.js'
@@ -426,15 +429,9 @@ export class DeployRepository {
     return Number(result.affectedRows ?? 0) > 0
   }
 
-  /** A ociosidade vem de fatos persistidos, nunca de memória do processo. */
+  /** A ociosidade vem de fatos persistidos, nunca de memória do processo. SQL extraído para ../shared/motorIdlePredicate.ts (fonte única com o gate pipeline_idle do pós-deploy — task-p2-1385/2465). */
   async isMotorIdle(): Promise<boolean> {
-    const [rows] = await this.pool.query<Array<RowDataPacket & { active: number | string }>>(`
-      SELECT (
-        EXISTS(SELECT 1 FROM subtarefas WHERE status IN ('running','delivered','verifying'))
-        OR EXISTS(SELECT 1 FROM task_runtime_facts WHERE analysis_started_at IS NOT NULL)
-        OR EXISTS(SELECT 1 FROM test_gate_jobs WHERE status IN ('pending','processing'))
-      ) AS active`)
-    return Number(rows[0]?.active ?? 0) === 0
+    return motorIdlePredicateIsMotorIdleQuery(this.pool)
   }
 
   /**
