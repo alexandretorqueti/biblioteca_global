@@ -1197,3 +1197,219 @@ describe("OperationMapScreen — abas ao vivo via WebSocket (task-p2-1298/2212 B
     expect(await screen.findByText(/Deploy bloqueado: aguardando merge/)).toBeInTheDocument()
   })
 })
+
+/**
+ * task-p2-1378 subtarefa 2 — os diálogos 'Editar tarefa' e 'Editar subtarefa'
+ * não podem perder o texto já digitado quando o pai re-renderiza por causa de
+ * eventos realtime (bug: "a tela recarrega e desfaz as alterações").
+ *
+ * O `initialValues` agora é memoizado (useMemo) derivado da tarefa/subtarefa
+ * selecionada, e o DynamicForm (subtarefa 1) sincroniza por conteúdo. Este
+ * teste cobre a integração: digita nos campos → dispara rajada de eventos
+ * (task.updated no canal map; task_snapshot + evento no canal task) → o texto
+ * digitado permanece → o PUT envia exatamente o que o usuário digitou.
+ */
+describe("OperationMapScreen — edição estável sob rajada realtime (task-p2-1378)", () => {
+  interface RealtimeInstancia {
+    options: { channel?: string; taskId?: number; onMessage?: (message: unknown) => void }
+  }
+
+  function instanciasRealtime(): RealtimeInstancia[] {
+    return ((globalThis as typeof globalThis & { __mapRealtimeInstances?: RealtimeInstancia[] }).__mapRealtimeInstances ?? []) as RealtimeInstancia[]
+  }
+
+  const TAREFA_7 = {
+    id: 7, titulo: "Tarefa do mapa", status: "paused", projetoId: 1,
+    descricao: null, dependsOnTaskId: null, externalId: null,
+    createdAt: "2026-12-01T12:00:00Z", updatedAt: "2026-12-01T12:00:00Z",
+  }
+
+  const SUBTAREFA_DB = {
+    id: 501, seq: 1, titulo: "Subtarefa alpha", scope: "Escopo original",
+    acceptanceCriteria: ["Critério A"], status: "running", resultado: null,
+    dependsOnSubtaskId: null,
+  }
+
+  /** Bundle fake que registra mutações (PUT/POST/DELETE) com o body bruto. */
+  function bundleEstavel(chamadas: Array<{ method: string; path: string; body?: unknown }>) {
+    return {
+      getAccessToken: () => "token-de-teste",
+      http: {
+        request: async (
+          method: string,
+          path: string,
+          config?: { body?: unknown; query?: Record<string, unknown> },
+        ) => {
+          if (method !== "GET") {
+            chamadas.push({ method, path, body: config?.body })
+            return {}
+          }
+          if (path === "/gerenteagentes/tarefas-com-status") return [TAREFA_7]
+          if (path === "/gerenteagentes/projetos_captados") return { items: [{ id: 1, nome: "Projeto X" }] }
+          if (path === "/gerenteagentes/funcionalidades") return []
+          if (path === "/gerenteagentes/motor-activity") return { activities: [], workers: [] }
+          if (path === "/gerenteagentes/motor-deploy-diagnostics") return { canStart: true, reasons: [], pendingRequests: 0 }
+          if (path.endsWith("/motor-detail")) {
+            return {
+              motorId: "m1", exists: true,
+              task: { id: 7, status: "paused", title: TAREFA_7.titulo },
+              subtasks: [],
+            }
+          }
+          if (path.endsWith("/subtarefas")) return [SUBTAREFA_DB]
+          if (path.endsWith("/chat")) return []
+          if (path.endsWith("/duracoes")) return { tarefaId: 7, geradoEm: "", totalSegundos: 0, atividades: [] }
+          return {}
+        },
+      },
+    }
+  }
+
+  /** Aguarda e retorna a instância do RealtimeClient do canal "task" (taskId 7). */
+  async function canalTask(): Promise<RealtimeInstancia> {
+    await waitFor(() => {
+      expect(instanciasRealtime().some(i => i.options.taskId === 7)).toBe(true)
+    }, { timeout: 5000 })
+    return instanciasRealtime().findLast(i => i.options.taskId === 7)!
+  }
+
+  /** Canal "map": evento task.updated com conteúdo igual ao estado atual. */
+  function rajadaMapa(vezes = 3) {
+    const canalMapa = [...instanciasRealtime()].reverse().find(i => i.options.channel === "map")
+    expect(canalMapa?.options.onMessage).toBeTypeOf("function")
+    for (let i = 0; i < vezes; i++) {
+      canalMapa!.options.onMessage!({
+        type: "event",
+        event: {
+          type: "task.updated", taskId: 7, projectId: 1,
+          occurredAt: new Date().toISOString(),
+          payload: { titulo: TAREFA_7.titulo, status: TAREFA_7.status },
+        },
+      })
+    }
+  }
+
+  /** Canal "task": snapshot completo + um evento derivado (mesmo conteúdo). */
+  function rajadaTask(canal: RealtimeInstancia) {
+    canal.options.onMessage?.({
+      type: "task_snapshot",
+      snapshot: {
+        projectId: 1, taskId: 7,
+        task: { id: 7, status: TAREFA_7.status, title: TAREFA_7.titulo },
+        subtasks: [], activities: [], diagnostics: [], history: [], chat: [],
+      },
+    })
+    canal.options.onMessage?.({
+      type: "event",
+      event: {
+        type: "history.entry.created", eventId: "hist:1378", taskId: 7,
+        occurredAt: new Date().toISOString(),
+        payload: { id: 1, type: "subtask_started", evento: "subtask_started", ator: "motor", origem: "motor", payload: {} },
+      },
+    })
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete globalThis.__bundleMapa
+    delete globalThis.__mapRealtimeInstances
+  })
+
+  it("'Editar tarefa' mantém o texto digitado sob rajada realtime e o PUT envia exatamente o editado", async () => {
+    const chamadas: Array<{ method: string; path: string; body?: unknown }> = []
+    globalThis.__bundleMapa = bundleEstavel(chamadas)
+    renderScreen()
+    await abrirDetalhe(7)
+    await userEvent.click(screen.getByText("Editar"))
+    const dialog = await screen.findByRole("dialog", { name: "Editar tarefa" })
+
+    const canal = await canalTask()
+
+    // Digita nos campos do formulário.
+    const tituloInput = within(dialog).getByLabelText(/Título/) as HTMLInputElement
+    await userEvent.clear(tituloInput)
+    await userEvent.type(tituloInput, "Título editado à mão")
+    const descricaoInput = within(dialog).getByLabelText(/Descrição/) as HTMLTextAreaElement
+    await userEvent.type(descricaoInput, "Descrição digitada pelo usuário")
+
+    // Rajada realtime: 3× task.updated no canal map (re-render do pai com
+    // novo objeto de tarefa de mesmo conteúdo) + task_snapshot e evento no
+    // canal task (re-render via detail). Critério: ≥3 re-renders sem perder
+    // o texto digitado.
+    rajadaMapa(3)
+    rajadaTask(canal)
+    rajadaMapa(1)
+
+    await waitFor(() => {
+      expect(within(dialog).getByLabelText(/Título/)).toHaveValue("Título editado à mão")
+      expect(within(dialog).getByLabelText(/Descrição/)).toHaveValue("Descrição digitada pelo usuário")
+    })
+
+    // Salva e confere o PUT: exatamente o que o usuário digitou.
+    await userEvent.click(within(dialog).getByRole("button", { name: "Salvar alterações" }))
+    await waitFor(() => {
+      const put = chamadas.find(c => c.method === "PUT" && c.path === "/gerenteagentes/tarefas/7")
+      expect(put).toBeDefined()
+      expect(put!.body).toEqual({
+        titulo: "Título editado à mão",
+        descricao: "Descrição digitada pelo usuário",
+        tipo: "desenvolvimento",
+        dependsOnTaskIds: [],
+      })
+    })
+  })
+
+  it("'Editar subtarefa' mantém o texto digitado sob rajada realtime (initialValues estável)", async () => {
+    const chamadas: Array<{ method: string; path: string; body?: unknown }> = []
+    globalThis.__bundleMapa = bundleEstavel(chamadas)
+    renderScreen()
+    await abrirDetalhe(7)
+    // Aba Execução (índice 2) → botão de edição da subtarefa seq 1.
+    fireEvent.click(screen.getAllByRole("tab")[2])
+    await userEvent.click(await screen.findByRole("button", { name: "Editar subtarefa 1" }))
+    const dialog = await screen.findByRole("dialog", { name: "Editar subtarefa" })
+
+    const canal = await canalTask()
+
+    const tituloInput = within(dialog).getByLabelText(/Título/) as HTMLInputElement
+    await userEvent.clear(tituloInput)
+    await userEvent.type(tituloInput, "Título da subtarefa editado")
+    const escopoInput = within(dialog).getByLabelText(/Escopo/) as HTMLTextAreaElement
+    await userEvent.clear(escopoInput)
+    await userEvent.type(escopoInput, "Escopo editado pelo usuário")
+
+    // Rajada nos dois canais (subtask.updated é tratado no canal task e
+    // re-renderiza a lista; o editingSub capturado na abertura não muda).
+    rajadaMapa(2)
+    canal.options.onMessage?.({
+      type: "event",
+      event: {
+        type: "subtask.updated", taskId: 7,
+        occurredAt: new Date().toISOString(),
+        payload: { id: 501, seq: 1, status: "running" },
+      },
+    })
+    rajadaTask(canal)
+
+    await waitFor(() => {
+      expect(within(dialog).getByLabelText(/Título/)).toHaveValue("Título da subtarefa editado")
+      expect(within(dialog).getByLabelText(/Escopo/)).toHaveValue("Escopo editado pelo usuário")
+    })
+
+    // Salva e confere o PUT da subtarefa com o conteúdo editado.
+    await userEvent.click(within(dialog).getByRole("button", { name: "Salvar alterações" }))
+    await waitFor(() => {
+      const put = chamadas.find(c => c.method === "PUT" && c.path === "/gerenteagentes/subtarefas/501")
+      expect(put).toBeDefined()
+      expect(put!.body).toEqual({
+        titulo: "Título da subtarefa editado",
+        status: "running",
+        seq: 1,
+        scope: "Escopo editado pelo usuário",
+        acceptance_criteria: ["Critério A"],
+        resultado: null,
+        dependsOnSubtaskId: null,
+      })
+    })
+  })
+})

@@ -27,6 +27,7 @@ import {
 } from "../utils/cepLookup"
 import type {
   DynamicField,
+  DynamicFormValue,
   DynamicFormValues,
 } from "../types"
 
@@ -72,6 +73,36 @@ const SUBMIT_LABELS_LOADING: Record<string, string> = {
   create: "Cadastrando...",
   update: "Salvando...",
   delete: "Excluindo...",
+}
+
+/**
+ * Igualdade por conteúdo entre dois valores de campo (task-p2-1378):
+ * escalares com ===; arrays comparados elemento a elemento na mesma ordem.
+ */
+function valorConteudoIgual(
+  a: DynamicFormValue | undefined,
+  b: DynamicFormValue | undefined,
+): boolean {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    return a.every((item, indice) => item === b[indice])
+  }
+  return a === b
+}
+
+/**
+ * Comparação rasa/estrutural de mapas de valores (task-p2-1378).
+ */
+function conteudoValoresIguais(
+  a: DynamicFormValues | undefined,
+  b: DynamicFormValues | undefined,
+): boolean {
+  const mapaA = a ?? {}
+  const mapaB = b ?? {}
+  const chavesA = Object.keys(mapaA)
+  const chavesB = Object.keys(mapaB)
+  if (chavesA.length !== chavesB.length) return false
+  return chavesA.every(chave => chave in mapaB && valorConteudoIgual(mapaA[chave], mapaB[chave]))
 }
 
 export default function DynamicForm({
@@ -235,11 +266,25 @@ export default function DynamicForm({
     }
   }
 
+  // task-p2-1378: sincronização por CONTEÚDO, não por identidade.
+  // Consumidores passam `initialValues` como literal inline; qualquer re-render
+  // do pai cria um objeto novo com o mesmo conteúdo e o reset antigo descartava
+  // os valores digitados ("a tela recarrega e desfaz as alterações"). O reset só
+  // acontece quando o conteúdo mesclado muda de fato (troca de tarefa/subtarefa ou
+  // recarga real de dados). Sem loop de renders: `setValues`/`setErrors` só disparam
+  // no diff real e a comparação usa sempre o último conteúdo aplicado.
+  const ultimoConteudoAplicado = useRef<DynamicFormValues>({
+    ...defaultValues,
+    ...initialValues,
+  })
+
   useEffect(() => {
-    setValues({
-      ...defaultValues,
-      ...initialValues,
-    })
+    const mesclado = { ...defaultValues, ...initialValues }
+    if (conteudoValoresIguais(ultimoConteudoAplicado.current, mesclado)) {
+      return
+    }
+    ultimoConteudoAplicado.current = mesclado
+    setValues(mesclado)
     setErrors({})
   }, [defaultValues, initialValues])
 
