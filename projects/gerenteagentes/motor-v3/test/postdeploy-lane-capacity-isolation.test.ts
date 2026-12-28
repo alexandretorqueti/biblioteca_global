@@ -62,7 +62,12 @@ describe('Subtarefa 3 — pós-deploy fora da cota do provider (evidência está
     expect(postDeploySource).toContain(`SELECT 1 FROM motor_postdeploy_verifications pv`)
     expect(postDeploySource).toContain(`pv.heartbeat_at IS NOT NULL`)
     expect(postDeploySource).toContain(`pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`)
-    expect(postDeploySource).toContain('>= this.maxConcurrent')
+    // Limite EFETIVO resolvido por avaliação (tarefa Detalhes em Verificação pós
+    // deploy): banco válido > env > default; o fallback determinístico continua
+    // sendo `this.maxConcurrent` e a comparação literal da guarda foi preservada.
+    expect(postDeploySource).toContain('resolveMaxConcurrentEfetivo()')
+    expect(postDeploySource).toContain("SELECT valor FROM motor_configuracoes WHERE chave = 'MOTOR_POSTDEPLOY_MAX_CONCURRENT' LIMIT 1")
+    expect(postDeploySource).toContain(`>= maxConcurrentEfetivo`)
     // Corrida: claim pendente desfeito atomicamente + reemissão adiada.
     expect(postDeploySource).toContain(`status = 'pending'`)
     expect(postDeploySource).toContain('DELETE FROM motor_postdeploy_verifications')

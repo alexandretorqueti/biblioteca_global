@@ -139,6 +139,36 @@ describe("GerenteAgentesService — configurações operacionais do motor", () =
         expect(entrada.atualizadoEm).toBeNull();
       }
     });
+
+    // ── Concorrência da lane pós-deploy (tarefa Detalhes em Verificação pós deploy) ──
+    it("expõe MOTOR_POSTDEPLOY_MAX_CONCURRENT com default 1 quando não há linha persistida", async () => {
+      const { service } = novoService([]);
+
+      const lista = await service.listarConfiguracoesMotor();
+
+      const entrada = lista.find((item) => item.chave === "MOTOR_POSTDEPLOY_MAX_CONCURRENT")!;
+      expect(entrada, "GET /gerenteagentes/configuracoes deve expor a chave").toBeDefined();
+      expect(entrada.tipo).toBe("number");
+      expect(entrada.valorPadrao).toBe(1);
+      expect(entrada.valor).toBe(1); // sem linha ⇒ valorPadrao
+      expect(entrada.editavel).toBe(true);
+      expect(entrada.atualizadoEm).toBeNull();
+    });
+
+    it("reflete o número persistido e cai no default quando o valor é inválido", async () => {
+      const valido = novoService([
+        { chave: "MOTOR_POSTDEPLOY_MAX_CONCURRENT", tipo: "number", valor: 3, updatedAt: UPDATED_AT },
+      ]);
+      const listaValida = await valido.service.listarConfiguracoesMotor();
+      expect(listaValida.find((item) => item.chave === "MOTOR_POSTDEPLOY_MAX_CONCURRENT")!.valor).toBe(3);
+
+      // Linha corrompida (fora da regra 'inteiro entre 1 e 100') ⇒ nunca exposto cru.
+      const corrompida = novoService([
+        { chave: "MOTOR_POSTDEPLOY_MAX_CONCURRENT", tipo: "number", valor: 999, updatedAt: null },
+      ]);
+      const listaCorrompida = await corrompida.service.listarConfiguracoesMotor();
+      expect(listaCorrompida.find((item) => item.chave === "MOTOR_POSTDEPLOY_MAX_CONCURRENT")!.valor).toBe(1);
+    });
   });
 
   describe("atualizarConfiguracoesMotor", () => {
@@ -172,6 +202,22 @@ describe("GerenteAgentesService — configurações operacionais do motor", () =
       expect(insertsCapturados[0]!.values.chave).toBe("MOTOR_REVIEW_SECOND_OPINION_ENABLED");
       // A chave nova virou linha persistida (caminho INSERT, não UPDATE).
       expect(linhas.some((linha) => linha.chave === "MOTOR_REVIEW_SECOND_OPINION_ENABLED")).toBe(true);
+    });
+
+    it("aceita PUT numérico para MOTOR_POSTDEPLOY_MAX_CONCURRENT e rejeita fora de 1..100", async () => {
+      const { service, insertsCapturados } = novoService([]);
+
+      const resultado = await service.atualizarConfiguracoesMotor({ MOTOR_POSTDEPLOY_MAX_CONCURRENT: 4 });
+
+      expect(insertsCapturados).toHaveLength(1);
+      expect(insertsCapturados[0]!.values).toMatchObject({ chave: "MOTOR_POSTDEPLOY_MAX_CONCURRENT", valor: 4, tipo: "number" });
+      expect(resultado.find((item) => item.chave === "MOTOR_POSTDEPLOY_MAX_CONCURRENT")!.valor).toBe(4);
+
+      for (const invalido of [0, -2, 1.5, 101, "3", true]) {
+        await expect(
+          service.atualizarConfiguracoesMotor({ MOTOR_POSTDEPLOY_MAX_CONCURRENT: invalido }),
+        ).rejects.toThrow(/Valor inválido/);
+      }
     });
 
     it("lança BadRequest 'Configuração desconhecida' para chave fora do catálogo", async () => {

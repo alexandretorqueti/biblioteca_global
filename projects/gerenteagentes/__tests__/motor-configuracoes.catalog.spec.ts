@@ -149,3 +149,44 @@ describe("flags de revisao", () => {
     }
   })
 })
+
+// ============================================================================
+// Concorrência da lane pós-deploy — tarefa Detalhes em Verificação pós deploy.
+// MOTOR_POSTDEPLOY_MAX_CONCURRENT nasceu como env-only; agora é operável na tela,
+// resolvido dinamicamente pelo PostDeployVerifier (banco > env > default 1). A
+// paridade abaixo trava o contrato do catálogo para que a chave não volte a sumir.
+// ============================================================================
+describe("MOTOR_POSTDEPLOY_MAX_CONCURRENT", () => {
+  it("existe no catálogo com tipo number e valorPadrao 1", () => {
+    const config = configuracaoPorChave("MOTOR_POSTDEPLOY_MAX_CONCURRENT")!
+    expect(config).toBeDefined()
+    expect(config.chave).toBe("MOTOR_POSTDEPLOY_MAX_CONCURRENT")
+    expect(config.tipo).toBe("number")
+    expect(config.valorPadrao).toBe(1)
+    expect(config.regraValidacao).toContain("inteiro entre 1 e 100")
+  })
+
+  it("aceita apenas inteiros positivos de 1 a 100", () => {
+    const config = configuracaoPorChave("MOTOR_POSTDEPLOY_MAX_CONCURRENT")!
+    expect(config.validar(1)).toBe(true)
+    expect(config.validar(2)).toBe(true)
+    expect(config.validar(100)).toBe(true)
+    expect(config.validar(0)).toBe(false)
+    expect(config.validar(-1)).toBe(false)
+    expect(config.validar(1.5)).toBe(false)
+    expect(config.validar(101)).toBe(false)
+    expect(config.validar("3")).toBe(false) // tela só grava número estrito; o parser dinâmico do verifier é mais tolerante por design documentado
+    expect(config.validar(null)).toBe(false)
+  })
+
+  it("descreve a lane read-only própria e nunca a cota do pipeline", () => {
+    const descricao = configuracaoPorChave("MOTOR_POSTDEPLOY_MAX_CONCURRENT")!.descricao.toLowerCase()
+    expect(descricao).toContain("lane")
+    expect(descricao).toMatch(/read.?only|própria/i)
+    expect(descricao).toContain("motor_provider_limits") // cita para dizer que NÃO consome a cota do pipeline
+  })
+
+  it("entra no namespace operável (prefixo MOTOR_ permitido)", () => {
+    expect(chavePermitidaNoCatalogo("MOTOR_POSTDEPLOY_MAX_CONCURRENT")).toBe(true)
+  })
+})

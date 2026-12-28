@@ -114,6 +114,22 @@ export function resolvePostDeployMaxConcurrent(env: NodeJS.ProcessEnv = process.
 }
 
 /**
+ * Interpreta o valor persistido da chave MOTOR_POSTDEPLOY_MAX_CONCURRENT em
+ * motor_configuracoes (tarefa Detalhes em Verificação pós deploy). Aceita as
+ * grafias que a tela grava e o banco pode carregar (JSON number, string numérica,
+ * boolean não — número precisa ser inteiro positivo ≤ 100); fora disso devolve
+ * null para que o chamador caia no próximo nível de precedência.
+ */
+function parsePersistedMaxConcurrent(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100) return Math.trunc(value)
+  if (typeof value === 'string') {
+    const parsed = Number(value.trim())
+    if (value.trim() !== '' && Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 1 && parsed <= 100) return Math.trunc(parsed)
+  }
+  return null
+}
+
+/**
  * Delay (ms) da reemissão adiada quando a lane está cheia (default 30s). A
  * reemissão usa o timestamp futuro da mensagem: o OutboxPublisher só publica
  * linhas com `timestamp <= NOW()` — sem polling extra nem mensagem visível
@@ -749,10 +765,12 @@ export class PostDeployVerifier {
      */
     postDeployQueueName?: string,
     /**
-     * Limite PRÓPRIO da lane de auditoria (subtarefa 3): auditorias
-     * postdeploy_monitor simultâneas. Default env
-     * MOTOR_POSTDEPLOY_MAX_CONCURRENT → 1. Nunca consulta/consume
-     * motor_provider_limits (cota do pipeline intocada pela auditoria).
+     * Override POSICIONAL explícito do limite PRÓPRIO da lane de auditoria:
+     * auditorias postdeploy_monitor simultâneas. Quando > 0 tem prioridade
+     * máxima sobre a resolução dinâmica (preserva testes/adaptadores que fixam
+     * o limite). Sem override, o valor EFETIVO é resolvido por avaliação em
+     * resolveMaxConcurrentEfetivo() — precedência banco válido > env
+     * MOTOR_POSTDEPLOY_MAX_CONCURRENT > default 1.
      */
     maxConcurrent?: number,
     /**
@@ -815,7 +833,14 @@ export class PostDeployVerifier {
       : defaultInstanceId
     this.rescueConsoleApi = rescueConsoleApi ?? null
     this.queueName = postDeployQueueName?.trim() || resolvePostDeployQueueName()
+    // Override posicional explícito (> 0) mantém prioridade máxima; sem ele,
+    // este campo guarda o fallback determinístico (env/default) usado quando a
+    // linha persistida não está disponível ou é inválida — o caminho canônico
+    // dinâmico é resolveMaxConcurrentEfetivo().
     this.maxConcurrent = maxConcurrent && maxConcurrent > 0 ? maxConcurrent : resolvePostDeployMaxConcurrent()
+    // Override posicional explícito (> 0) tem prioridade máxima sobre a resolução
+    // dinâmica; sem ele, null ⇒ resolveMaxConcurrentEfetivo() lê o banco por avaliação.
+    this.maxConcurrentOverride = maxConcurrent && maxConcurrent > 0 ? Math.trunc(maxConcurrent) : null
     this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
     this.heartbeatStaleSeconds = heartbeatStaleSeconds && heartbeatStaleSeconds > 0
       ? Math.ceil(heartbeatStaleSeconds)
@@ -831,6 +856,8 @@ export class PostDeployVerifier {
 
   readonly maxConcurrent: number
   readonly laneRetryDelayMs: number
+  /** Override posicional explícito do construtor (null = sem override → resolução dinâmica por avaliação). */
+  private readonly maxConcurrentOverride: number | null
   /** Prazo de frescor do heartbeat 'running' (subtarefa 3 — resgate de zumbi). */
   readonly heartbeatStaleSeconds: number
   /** Janela do heartbeat da LEASE (subtarefa 2 — posdeploy-lease-morte-heartbeat-1). */
@@ -3403,7 +3430,11 @@ export class PostDeployVerifier {
       // leases vivos de postdeploy_monitor (NÃO conta a própria execução — o
       // INSERT ainda não ocorreu) e nunca toca a cota do pipeline.
       // cheio → rollback: o chamador desfaz o claim pendente (handle/runVerification).
-      if (await this.countLivePostDeployLeases(connection) >= this.maxConcurrent) {
+      // Limite EFETIVO resolvido por avaliação antes da transação: banco válido >
+      // env > default 1, com override posicional explícito no topo (detalhe em
+      // resolveMaxConcurrentEfetivo). A contagem continua na conexão transacional.
+      const maxConcurrentEfetivo = await this.resolveMaxConcurrentEfetivo()
+      if (await this.countLivePostDeployLeases(connection) >= maxConcurrentEfetivo) {
         await connection.rollback()
         console.warn('[PostDeployVerifier] Lane pós-deploy cheia na transação do registro — execução não registrada:', executionId)
         return false
@@ -3466,7 +3497,34 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Lane própria tem vaga? (leases vivos < MOTOR_POSTDEPLOY_MAX_CONCURRENT).
+   * Limite EFETIVO de concorrência da lane, resolvido POR AVALIAÇÃO a cada uso —
+   * sem cache (tarefa Detalhes em Verificação pós deploy): uma edição da chave na
+   * tela vale para o próximo ciclo do guard da lane.
+   *
+   * Precedência: override posicional explícito do construtor (> 0, preserva os
+   * adaptadores/testes que fixam o limite) > linha válida persistida em
+   * motor_configuracoes > env MOTOR_POSTDEPLOY_MAX_CONCURRENT > default 1. Leitura
+   * tolerante a erro (mesmo padrão fail-open de isActive()): tabela ausente ou falha
+   * não derruba a auditoria — cai no fallback determinístico `this.maxConcurrent`.
+   */
+  private async resolveMaxConcurrentEfetivo(): Promise<number> {
+    if (this.maxConcurrentOverride !== null) return this.maxConcurrentOverride
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { valor: unknown }>>(
+        `SELECT valor FROM motor_configuracoes WHERE chave = 'MOTOR_POSTDEPLOY_MAX_CONCURRENT' LIMIT 1`,
+      )
+      const parsed = parsePersistedMaxConcurrent(rows[0]?.valor)
+      if (parsed !== null) return parsed
+    } catch (error) {
+      // Tabela/chave indisponível (scratch pré-catálogo): fallback sem log por ciclo.
+      console.warn('[PostDeployVerifier] Falha ao ler MOTOR_POSTDEPLOY_MAX_CONCURRENT do banco (usando fallback):', error instanceof Error ? error.message : String(error))
+    }
+    return this.maxConcurrent
+  }
+
+  /**
+   * Lane própria tem vaga? (leases vivos < limite EFETIVO da lane — ver
+   * resolveMaxConcurrentEfetivo).
    *
    * Cheia ⇒ adjudica candidatos a dono morto ANTES de recusar (subtarefa 2 —
    * posdeploy-lease-morte-heartbeat-1): lease com heartbeat congelado além de
@@ -3488,10 +3546,11 @@ export class PostDeployVerifier {
       )
       return false
     }
-    if (await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent) return true
+    const maxConcurrentEfetivo = await this.resolveMaxConcurrentEfetivo()
+    if (await this.countLivePostDeployLeases(this.pool) < maxConcurrentEfetivo) return true
     const sweep = await this.sweepDeadOwnerPostDeployLeases()
     if (sweep.released === 0) return false
-    return await this.countLivePostDeployLeases(this.pool) < this.maxConcurrent
+    return await this.countLivePostDeployLeases(this.pool) < maxConcurrentEfetivo
   }
 
   /**
