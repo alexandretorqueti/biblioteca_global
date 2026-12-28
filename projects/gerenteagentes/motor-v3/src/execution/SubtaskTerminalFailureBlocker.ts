@@ -86,21 +86,34 @@ export class SubtaskTerminalFailureBlocker {
       : 'subtask_terminal_failure'
     const blockCommand = `motor-v3:terminal:${message.type}`
     const migrationDiagnostics = extractMigrationDiagnostics(error)
-    const blockExcerpt = JSON.stringify({
-      messageType: message.type,
-      executionId: message.executionId,
-      subtaskId,
-      attempt,
-      reason: reason.slice(0, 500),
-      error: errorMessage.slice(0, 1400),
-      errorName,
-      ...(migrationDiagnostics ? { migrationDiagnostics } : {}),
-      messageId: message.messageId,
-    })
-
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
+
+      // Contador cumulativo de execuções da subtarefa (migration 0147), lido
+      // dentro da transação do bloqueio: `attempt` acima é a tentativa da
+      // MENSAGEM na fila, o acumulado entre execuções é `tentativas`. A leitura
+      // é tolerante (0 quando a linha não existe) — diagnóstico nunca derruba
+      // o caminho de bloqueio.
+      const [tentativasRows] = await connection.query<Array<RowDataPacket & { tentativas: number | string | null }>>(
+        `SELECT tentativas FROM subtarefas WHERE id = ? LIMIT 1`,
+        [subtaskId],
+      )
+      const tentativas = Array.isArray(tentativasRows)
+        ? Number(tentativasRows[0]?.tentativas ?? 0) || 0
+        : 0
+      const blockExcerpt = JSON.stringify({
+        messageType: message.type,
+        executionId: message.executionId,
+        subtaskId,
+        attempt,
+        tentativas,
+        reason: reason.slice(0, 500),
+        error: errorMessage.slice(0, 1400),
+        errorName,
+        ...(migrationDiagnostics ? { migrationDiagnostics } : {}),
+        messageId: message.messageId,
+      })
 
       // 1. INSERT bloqueio idempotente (NOT EXISTS por subtarefa + reason ativo)
       const [result] = await connection.query<ResultSetHeader>(

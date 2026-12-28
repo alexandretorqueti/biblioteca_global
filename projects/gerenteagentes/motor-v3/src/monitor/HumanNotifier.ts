@@ -55,6 +55,31 @@ export interface MonitorHumanNotifier {
    * D2: falha de auditoria nunca altera o fluxo da revisão).
    */
   notifyReview?(input: ReviewChatMessageInput): Promise<void>
+  /**
+   * Mensagem de AUTO-RETOMADA por exaustão de modelos (tarefa recuperacao-de-
+   * tarefa, subtarefa 2): avisa no chat da tarefa que o bloqueio
+   * `worker_exhausted` foi resolvido automaticamente depois da janela
+   * configurável, citando a janela e o total de execuções da subtarefa
+   * (`subtarefas.tentativas`). Opcional — ausência é tratada como "sem
+   * notificação" (melhor-esforço, nunca impede o desbloqueio).
+   */
+  notifyAutoResume?(input: ModelExhaustionAutoResumeChatInput): Promise<void>
+}
+
+/**
+ * Entrada da mensagem de auto-retomada por exaustão de modelos.
+ */
+export interface ModelExhaustionAutoResumeChatInput {
+  /** Id externo/legível da tarefa (ex.: task-p2-1384) ou id numérico. */
+  taskId: string
+  /** Id do bloqueio resolvido (`bloqueios.id`) — ancora a deduplicação. */
+  blockId: number
+  /** Janela configurada (`motor.auto_resume_exaustao_modelos.minutos`). */
+  windowMinutes: number
+  /** Total acumulado de execuções da subtarefa (`subtarefas.tentativas`). */
+  tentativas?: number | null
+  /** Subtarefa reaberta, quando conhecida. */
+  subtaskId?: number | null
 }
 
 /**
@@ -155,6 +180,32 @@ export function buildMonitorResolutionText(input: MonitorHumanResolutionInput): 
     '',
     monitorResolutionMarker(input),
   ].filter(Boolean).join('\n').slice(0, 4_000)
+}
+
+/**
+ * Marcador estável da mensagem de auto-retomada:
+ * `[motor-v3:auto-resume:exaustao:block:<blockId>]` — a resolução do MESMO
+ * bloqueio nunca duplica mensagem no chat (redelivery/repasses do reconciliador).
+ */
+export function modelExhaustionAutoResumeMarker(input: ModelExhaustionAutoResumeChatInput): string {
+  return `[motor-v3:auto-resume:exaustao:block:${Math.trunc(Number(input.blockId))}]`
+}
+
+/**
+ * Texto da mensagem de auto-retomada: cita a janela configurada e o total de
+ * execuções já tentadas pela subtarefa (`subtarefas.tentativas`).
+ */
+export function buildModelExhaustionAutoResumeText(input: ModelExhaustionAutoResumeChatInput): string {
+  const tentativas = Number(input.tentativas ?? 0)
+  const subtarefa = input.subtaskId != null ? `#${Math.trunc(Number(input.subtaskId))}` : '—'
+  return [
+    `🔁 **Auto-retomada por exaustão de modelos — bloqueio #${Math.trunc(Number(input.blockId))} resolvido automaticamente**`,
+    `**Janela:** ${Math.trunc(Number(input.windowMinutes))} min após o bloqueio (motor.auto_resume_exaustao_modelos.minutos)`,
+    `**Subtarefa:** ${subtarefa} — **execuções já tentadas:** ${Number.isFinite(tentativas) ? tentativas : 0}`,
+    'A subtarefa volta para a fila como `pending` e será reprogramada pelo motor — nenhuma ação humana é necessária. Desligue a flag `motor.auto_resume_exaustao_modelos` para voltar a exigir resolução manual.',
+    '',
+    modelExhaustionAutoResumeMarker(input),
+  ].join('\n').slice(0, 4_000)
 }
 
 /** Texto do alerta ao operador: causa, evidência e ação recomendada + marcador. */
@@ -265,6 +316,37 @@ export class TaskChatHumanNotifier implements MonitorHumanNotifier {
     } catch (error) {
       console.warn(
         '[Motor v3] TaskChatHumanNotifier: falha ao gravar resumo de revisão no chat:',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
+  /**
+   * Mensagem de AUTO-RETOMADA por exaustão de modelos no chat da tarefa
+   * (subtarefa 2 da tarefa recuperacao-de-tarefa): deduplicada pelo bloqueio e
+   * melhor-esforço — falha aqui jamais desfaz o desbloqueio já commitado.
+   */
+  async notifyAutoResume(input: ModelExhaustionAutoResumeChatInput): Promise<void> {
+    console.warn(
+      `[ModelExhaustionAutoResumeReconciler] 🔁 tarefa=${input.taskId} bloqueio=${input.blockId} auto-retomado após ${input.windowMinutes}min (tentativas=${input.tentativas ?? 0})`,
+    )
+    try {
+      const databaseTaskId = await this.resolveDatabaseTaskId(input.taskId)
+      if (databaseTaskId == null) {
+        console.warn(`[ModelExhaustionAutoResumeReconciler] tarefa ${input.taskId} não encontrada; mensagem de auto-retomada não gravada.`)
+        return
+      }
+      const texto = buildModelExhaustionAutoResumeText(input)
+      const marker = modelExhaustionAutoResumeMarker(input)
+      const created = await insertDeduplicatedChatMessage(this.pool, databaseTaskId, marker, texto)
+      if (!created) {
+        console.warn(`[ModelExhaustionAutoResumeReconciler] mensagem de auto-retomada já existente (marcador ${marker}) — deduplicada.`)
+        return
+      }
+      await this.enqueueRealtime(databaseTaskId, created)
+    } catch (error) {
+      console.warn(
+        '[ModelExhaustionAutoResumeReconciler] falha ao gravar mensagem de auto-retomada no chat:',
         error instanceof Error ? error.message : String(error),
       )
     }
