@@ -59,6 +59,21 @@ function createMockPool(
         return [{ affectedRows: state.verifications.some(v => v.batch_id === batchId) ? 1 : 0 }]
       }
 
+      // Promoção pending→running (promotePendingToRunning — 1ª rodada e retry):
+      // CAS que só casa em status='pending'. Params: [executionId, batchId] ou
+      // [batchId] — o batchId é sempre o último.
+      if (
+        sqlLower.includes('update motor_postdeploy_verifications')
+        && sqlLower.includes("set status = 'running'")
+      ) {
+        const p = (params ?? []) as string[]
+        const batchId = p[p.length - 1]
+        const existing = state.verifications.find(v => v.batch_id === batchId)
+        if (!existing || existing.status !== 'pending') return [{ affectedRows: 0 }]
+        existing.status = 'running'
+        return [{ affectedRows: 1 }]
+      }
+
       if (
         sqlLower.includes('insert into motor_postdeploy_verifications') &&
         sqlLower.includes('on duplicate key update')

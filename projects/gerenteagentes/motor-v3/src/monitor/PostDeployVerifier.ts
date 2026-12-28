@@ -1214,6 +1214,26 @@ export class PostDeployVerifier {
         return
       }
 
+      // ── Primeira rodada: o INSERT IGNORE deixou a linha 'pending' e NINGUÉM a
+      // promovia a 'running' (só o claim de retry fazia o CAS) — a tela mostrava
+      // 'Pendente' com a sessão do monitor viva, e touchVerificationHeartbeat /
+      // recordPostDeployIntent exigem status='running' (heartbeat e lease de
+      // intenção nunca gravados na 1ª rodada). Aqui o CAS pending→running é a
+      // própria claim: duplicata concorrente vê affectedRows=0 → skip honesto.
+      // O retry já promoveu dentro de claimRetryVerification.
+      if (!isRetry) {
+        preLogStage = 'promote_pending'
+        if (!await this.promotePendingToRunning(batchId, String(message.executionId ?? ''))) {
+          preLogStage = 'already_claimed_lookup'
+          const existing = await this.findVerification(batchId)
+          await this.logOperation(batchId, 'decision', 'skipped', message, {
+            reasonCode: 'postdeploy_already_claimed',
+            result: existing ? { verificationId: existing.id, status: existing.status } : {},
+          })
+          return
+        }
+      }
+
       // Corrida da lane (subtarefa 3): outra auditoria ocupou a vaga entre a
       // guarda acima e o claim. Desfaz o claim pending recém-criado
       // atomicamente e reemite com delay — NUNCA deixar pending permanente.
@@ -1222,7 +1242,7 @@ export class PostDeployVerifier {
       preLogStage = 'lane_capacity_race'
       if (!await this.postDeployLaneHasCapacity()) {
         preLogStage = 'lane_capacity_race_log'
-        await this.undoPendingClaim(batchId)
+        await this.undoPendingClaim(batchId, String(message.executionId ?? ''))
         await this.reemitLaneFull(message, { reasonCode: 'postdeploy_lane_full_race', race: true })
         return
       }
@@ -1429,7 +1449,7 @@ export class PostDeployVerifier {
     // desfaz o claim pending atomicamente e reemite com delay — nenhum
     // pending permanente (bootScan cobre crash entre o DELETE e a reemissão).
     if (!await this.registerMonitorExecution(monitorExecutionId, tasks[0]!.database_task_id, provider, models[0] ?? null, timeoutEfetivoMs)) {
-      await this.undoPendingClaim(batchId)
+      await this.undoPendingClaim(batchId, String(message.executionId ?? ''))
       await this.reemitLaneFull(message, { reasonCode: 'postdeploy_lane_full_race', race: true })
       return
     }
@@ -2084,6 +2104,46 @@ export class PostDeployVerifier {
   }
 
   /**
+   * Promoção pending→running — compare-and-swap atômico (migration 0138).
+   *
+   * Extraído para método próprio (tarefa task-p2-1385, subtarefa 1): a PRIMEIRA
+   * rodada também precisa promover a linha pending→running (o INSERT IGNORE do
+   * claimVerification deixava a linha 'pending' durante toda a sessão do
+   * monitor — a tela mostrava 'Pendente' com a execução viva, e o heartbeat /
+   * a intenção de claim só casavam em status='running'). Mesmo UPDATE CAS dos
+   * dois caminhos: quem chama decide a mensagem de erro do catch.
+   */
+  private async promotePendingToRunning(batchId: string, executionId?: string): Promise<boolean> {
+    let result: ResultSetHeader
+    const intentLeaseTtlSeconds = resolvePostDeployIntentLeaseTtlSeconds()
+    // Intenção persistida NO MESMO ponto do claim pending→running (tarefa
+    // posdeploy-claim-lease-resiliencia-1, subtarefa 2 — protocolo à prova de
+    // morte). O UPDATE condicional casa SOMENTE em status='pending': a própria
+    // CAS é o gate atômico; as colunas de intenção são escritas junto para que
+    // um processo morto entre o claim e a criação da sessão deixe rastro com
+    // lease curta (intent_lease_expires_at) — retomada re-pendenciona/resgata
+    // em MINUTOS, sem esperar os ~20min da janela stale.
+    const hasExecutionId = executionId !== undefined && executionId.length > 0
+    const intentColumns = hasExecutionId
+      ? `, claim_execution_id = ?, session_key_expected = NULL,
+            intent_lease_expires_at = DATE_ADD(NOW(), INTERVAL ${intentLeaseTtlSeconds} SECOND)`
+      : ''
+    try {
+      ;[result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications
+            SET status = 'running', heartbeat_at = NOW(), updated_at = NOW()${intentColumns}
+          WHERE batch_id = ?
+            AND status = 'pending'`,
+        hasExecutionId ? [boundedPostdeployId(executionId!, 200), batchId] : [batchId],
+      )
+    } catch (error) {
+      console.error('[PostDeployVerifier] Falha no CAS pending→running (relançada p/ guardião pré-log):', error)
+      throw error
+    }
+    return result.affectedRows > 0
+  }
+
+  /**
    * Claim de RETROADA — compare-and-swap atômico pending→running (migration 0138).
    *
    * Mensagem `DEPLOY_BATCH_SUCCEEDED` com `payload.retry===true` chega sobre
@@ -2122,32 +2182,14 @@ export class PostDeployVerifier {
    * handle classifica — subtarefa 3, cadastro-banco-projeto-canonical-1).
    */
   private async claimRetryVerification(batchId: string, executionId?: string): Promise<boolean> {
-    let result: ResultSetHeader
-    const intentLeaseTtlSeconds = resolvePostDeployIntentLeaseTtlSeconds()
-    // Intenção persistida NO MESMO ponto do claim pending→running (tarefa
-    // posdeploy-claim-lease-resiliencia-1, subtarefa 2 — protocolo à prova de
-    // morte). O UPDATE condicional casa SOMENTE em status='pending': a própria
-    // CAS é o gate atômico; as colunas de intenção são escritas junto para que
-    // um processo morto entre o claim e a criação da sessão deixe rastro com
-    // lease curta (intent_lease_expires_at) — retomada re-pendenciona/resgata
-    // em MINUTOS, sem esperar os ~20min da janela stale.
-    const intentColumns = executionId !== undefined && executionId.length > 0
-      ? `, claim_execution_id = ?, session_key_expected = NULL,
-            intent_lease_expires_at = DATE_ADD(NOW(), INTERVAL ${intentLeaseTtlSeconds} SECOND)`
-      : ''
     try {
-      ;[result] = await this.pool.query<ResultSetHeader>(
-        `UPDATE motor_postdeploy_verifications
-            SET status = 'running', heartbeat_at = NOW(), updated_at = NOW()${intentColumns}
-          WHERE batch_id = ?
-            AND status = 'pending'`,
-        executionId !== undefined && executionId.length > 0 ? [boundedPostdeployId(executionId, 200), batchId] : [batchId],
-      )
+      // Mesmo CAS do caminho da primeira rodada (promotePendingToRunning):
+      // pending→running com heartbeat e lease de intenção no mesmo UPDATE.
+      return await this.promotePendingToRunning(batchId, executionId)
     } catch (error) {
       console.error('[PostDeployVerifier] Falha no claim de retry (relançada p/ guardião pré-log):', error)
       throw error
     }
-    return result.affectedRows > 0
   }
 
   /**
@@ -4094,19 +4136,34 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Desfaz atomicamente o claim pending recém-criado na corrida da lane
-   * (subtarefa 3): DELETE da linha pending do batch. Só casa em
-   * status='pending' — uma execução já 'running' nunca é tocada aqui.
+   * Desfaz atomicamente o claim recém-criado na corrida da lane (subtarefa 3).
+   * Casa em duas formas, jamais em linha de outra execução:
+   *  - status='pending' (comportamento histórico);
+   *  - status='running' AND claim_execution_id = executionId informado (a
+   *    primeira rodada agora promove pending→running ANTES do registro da
+   *    execução — sem esta cláusula a corrida de lane deixaria a linha
+   *    'running' órfã em vez de desfazer o claim).
    * Após o DELETE a retomada level-triggered (bootScan/resumePendingRetries)
-   * vê pv.id IS NULL e o batch volta a ser reivindícvel — nenhum pending
+   * vê pv.id IS NULL e o batch volta a ser reivindicável — nenhum pending
    * permanente.
    */
-  private async undoPendingClaim(batchId: string): Promise<void> {
+  private async undoPendingClaim(batchId: string, executionId?: string): Promise<void> {
     try {
-      await this.pool.query(
-        `DELETE FROM motor_postdeploy_verifications WHERE batch_id = ? AND status = 'pending'`,
-        [batchId],
-      )
+      const hasExecutionId = executionId !== undefined && executionId.length > 0
+      if (hasExecutionId) {
+        await this.pool.query(
+          `DELETE FROM motor_postdeploy_verifications
+            WHERE batch_id = ?
+              AND (status = 'pending'
+                   OR (status = 'running' AND claim_execution_id = ?))`,
+          [batchId, boundedPostdeployId(executionId!, 200)],
+        )
+      } else {
+        await this.pool.query(
+          `DELETE FROM motor_postdeploy_verifications WHERE batch_id = ? AND status = 'pending'`,
+          [batchId],
+        )
+      }
     } catch (error) {
       console.error('[PostDeployVerifier] Falha ao desfazer claim pendente (lane cheia):', error)
     }
