@@ -661,6 +661,10 @@ export const subtarefas = mysqlTable("subtarefas", {
   workspaceCreatedAt: timestamp("workspace_created_at"),
   workspaceCleanedAt: timestamp("workspace_cleaned_at"),
   duracaoSegundos: int("duracao_segundos"),
+  // Contador cumulativo de execuções da subtarefa (migration 0147). Incrementado
+  // por +1 na transação do claim pending->running; subtarefas pré-existentes
+  // ficam com 0. Distinto de `attempts` (tentativas DENTRO de uma execução).
+  tentativas: int("tentativas", { unsigned: true }).notNull().default(0),
   iniciadaEm: timestamp("iniciada_em"),
   finalizadaEm: timestamp("finalizada_em"),
   createdAt: timestamp("created_at").notNull().defaultNow(),

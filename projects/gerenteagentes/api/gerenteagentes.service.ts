@@ -5002,6 +5002,9 @@ export class GerenteAgentesService {
           workspaceBranch: subtarefas.workspaceBranch,
           workspaceCommitSha: subtarefas.workspaceCommitSha,
           correctionForSubtaskId: subtarefas.correctionForSubtaskId,
+          // Contador cumulativo de execuções (migration 0147) — exposto no
+          // detalhe da tarefa / Mapa de agentes para o operador ver o total.
+          tentativas: subtarefas.tentativas,
         })
         .from(subtarefas)
         .where(eq(subtarefas.tarefaId, tarefaId))
@@ -5098,6 +5101,7 @@ export class GerenteAgentesService {
         workspaceBranch: s.workspaceBranch ?? null,
         workspaceCommitSha: s.workspaceCommitSha ?? null,
         correctionForSubtaskId: s.correctionForSubtaskId ?? null,
+        tentativas: s.tentativas ?? 0,
         deliveryHistory: motorHistoryBySeq.get(s.seq) ?? [],
         currentModel: sessaoAtiva ? sessaoAtiva.model : null,
         modelHistory: sessoesDaSubtarefa.map(x => ({
