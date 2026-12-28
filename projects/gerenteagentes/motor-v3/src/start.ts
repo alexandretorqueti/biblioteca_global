@@ -36,7 +36,7 @@ import { GovernedFailureHandler } from './governance/GovernedFailureHandler.js'
 import { createGovernanceFlagResolver } from './governance/RolloutPolicy.js'
 import { QueueConsumer } from './queue/QueueConsumer.js'
 import { RabbitMqTransport, normalizeRabbitMqPrefetch } from './queue/RabbitMqTransport.js'
-import { MotorActivityGate, OutboxPublisher, MessageProcessingClaimReconciler, QueueLeadership, TerminalFailureRouter, createGovernedTerminalFailureHandler, createGovernedAnalysisRecoveryBlocker, createQueueMessage, DlqReconciler, TelegramDlqAlertSender } from './queue/index.js'
+import { MotorActivityGate, OutboxPublisher, OutboxStuckReconciler, OUTBOX_STUCK_DEFAULT_THRESHOLD_MS, MessageProcessingClaimReconciler, QueueLeadership, TerminalFailureRouter, createGovernedTerminalFailureHandler, createGovernedAnalysisRecoveryBlocker, createQueueMessage, DlqReconciler, TelegramDlqAlertSender } from './queue/index.js'
 import { SUBTASK_EXECUTION_REQUESTED } from './execution/SubtaskExecutionConsumer.js'
 import { SUBTASK_VERIFICATION_REQUESTED } from './execution/SubtaskVerificationConsumer.js'
 import type { QueueMessage } from './queue/QueueMessage.js'
@@ -49,6 +49,7 @@ import { createAnalystModelChainResolver } from './analysis/AnalystModelChain.js
 import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderModelMismatchAlert.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
+import { buildByStatusPayload, fetchCapacityWaitingTasks } from './status/CapacityWaitVisibility.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
@@ -160,6 +161,19 @@ let taskAdjustmentConsumer: TaskAdjustmentConsumer | null = null
 let postDeployVerifier: PostDeployVerifier | null = null
 let orphanCapacityQueueReconciler: OrphanCapacityQueueReconciler | null = null
 let orphanWorkWakeReconciler: OrphanWorkWakeReconciler | null = null
+// task-p2-1382 (subtarefa 1): varredor periódico de mensagens PRESAS no outbox.
+let outboxStuckReconciler: OutboxStuckReconciler | null = null
+
+/**
+ * task-p2-1382 (subtarefa 1): limiar de presa do outbox (ms). Enviável via
+ * MOTOR_OUTBOX_STUCK_THRESHOLD_MS; default 5 minutos. Usado pelo
+ * OutboxStuckReconciler, pelo TaskCreatedConsumer (ponte), pelo
+ * TaskExecutionReconciler (wake/orfão) e pelo HTTP de reconcile manual.
+ */
+function resolveOutboxStuckThresholdMs(): number {
+  const raw = Number(process.env.MOTOR_OUTBOX_STUCK_THRESHOLD_MS)
+  return Number.isFinite(raw) && raw > 0 ? raw : OUTBOX_STUCK_DEFAULT_THRESHOLD_MS
+}
 let activeExecutionSweeper: ActiveExecutionSweeper | null = null
 // M3 blindagem blue/green: vigilância periódica de posse dos slots no host (alertas deduplicados; sem auto-ação).
 let slotOwnershipWatchdog: SlotOwnershipWatchdog | null = null
@@ -564,18 +578,21 @@ async function start() {
     const monitorQueue = process.env.MOTOR_MONITOR_QUEUE || 'motor.monitor'
     const postDeployQueue = resolvePostDeployQueueName()
     const gateQueue = process.env.MOTOR_TEST_GATE_QUEUE || 'motor.test-gates'
-    outboxPublisher = new OutboxPublisher(pool, transport, mainQueue, mainQueue)
+    // task-p2-1382 (subtarefa 1): o sink de eventos duráveis é criado antes dos
+    // publishers — os alertas `outbox_publish_alert` (N falhas consecutivas de
+    // publicação) são gravados em tarefa_eventos pelo próprio publisher.
+    const taskEvents = new MySqlTaskEventRecorder(pool)
+    outboxPublisher = new OutboxPublisher(pool, transport, mainQueue, mainQueue, { taskEvents })
     await outboxPublisher.start()
-    monitorOutbox = new OutboxPublisher(pool, transport, monitorQueue, monitorQueue)
+    monitorOutbox = new OutboxPublisher(pool, transport, monitorQueue, monitorQueue, { taskEvents })
     await monitorOutbox.start()
     // Outbox da fila dedicada do pós-deploy (mesmo padrão do monitorOutbox):
     // publica EXCLUSIVAMENTE linhas com destination_queue='motor.postdeploy'.
     // O transporte compartilhado aqui é inócuo para a auditoria — quem consome
     // motor.postdeploy é o postDeployQueueConsumer com transporte próprio.
-    postDeployOutbox = new OutboxPublisher(pool, transport, postDeployQueue, postDeployQueue)
+    postDeployOutbox = new OutboxPublisher(pool, transport, postDeployQueue, postDeployQueue, { taskEvents })
     await postDeployOutbox.start()
     const operationLogger = new MySqlOperationLogger(pool)
-    const taskEvents = new MySqlTaskEventRecorder(pool)
     const worktreePreparer = new GitWorktreePreparer(process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees')
     // GF10: resolver de flag governante injetado no repositório de deploy
     // (mesmo padrão GF8 de `deps` opcionais); o HEAD da base usa o default
@@ -673,8 +690,35 @@ async function start() {
       retryDelayMs: Number(process.env.MOTOR_RABBITMQ_RETRY_DELAY_MS || 30000),
       ...rabbitMqBootstrapConfig,
     })
-    testGateOutboxPublisher = new OutboxPublisher(pool, gateTransport, gateQueue, gateQueue)
+    testGateOutboxPublisher = new OutboxPublisher(pool, gateTransport, gateQueue, gateQueue, { taskEvents })
     await testGateOutboxPublisher.start()
+    // task-p2-1382 (subtarefa 1): varredor de mensagens PRESAS no outbox.
+    // Janela de instabilidade de motor/fila/Gateway deixa linhas pending além
+    // do limiar (default 5min) sem publicação — o recoverAbandonedProcessing
+    // só roda no boot. O varredor reseta a presa para pending, dispara flush
+    // imediato em todas as filas e grava evento durável 'outbox_stuck_redriven'
+    // em tarefa_eventos. NUNCA insere em motor_execution_wait_queue (lição do
+    // incidente 1185) e NUNCA re-dirige tarefas com gate humano (pausada/
+    // bloqueada/terminal ou comando de cancelamento).
+    outboxStuckReconciler = new OutboxStuckReconciler(
+      pool,
+      {
+        thresholdMs: resolveOutboxStuckThresholdMs(),
+        intervalMs: Number(process.env.MOTOR_OUTBOX_STUCK_INTERVAL_MS || 60000),
+      },
+      taskEvents,
+      async () => {
+        // Re-drive: flush imediato de todas as filas publisher (best-effort).
+        await Promise.allSettled([
+          outboxPublisher?.flush(),
+          monitorOutbox?.flush(),
+          postDeployOutbox?.flush(),
+          testGateOutboxPublisher?.flush(),
+        ])
+      },
+    )
+    await outboxStuckReconciler.reconcile()
+    outboxStuckReconciler.start()
     // Claims de processamento sobrevivem a quedas do consumidor. A primeira
     // passagem ocorre antes dos consumers e o timer cobre claims criados
     // durante a operação; claims sem outbox são apenas terminalizados.
@@ -951,7 +995,11 @@ async function start() {
 
     cancelConsumer = new TaskCancelConsumer(pool, operationLogger, new MySqlCommandPolicyRepository(pool), taskEvents)
     taskEnqueuedConsumer = new TaskEnqueuedConsumer(pool, operationLogger, taskEvents, mainQueue)
-    taskCreatedConsumer = new TaskCreatedConsumer(pool, operationLogger, taskEvents, mainQueue)
+    taskCreatedConsumer = new TaskCreatedConsumer(pool, operationLogger, taskEvents, mainQueue, {
+      // task-p2-1382 (subtarefa 1): mensagem pending além do limiar não suprime
+      // a ponte TASK_CREATED→TASK_RESUME_REQUESTED (resume_already_pending).
+      stuckThresholdMs: resolveOutboxStuckThresholdMs(),
+    })
     // task-p2-1072 (subtarefa 2): TASK_EXECUTION_COMPLETED de tarefa setup-*
     // reconcilia projetos_captados.setup_status (verified/failed) com o
     // validador combinado da subtarefa 1 — nunca deixa 'queued' silencioso.
@@ -1140,6 +1188,9 @@ async function start() {
       intervalMs: Number(process.env.MOTOR_ORPHAN_WORK_INTERVAL_MS || 60000),
       idleMs: Number(process.env.MOTOR_ORPHAN_WORK_IDLE_MS || 600000),
       dampingMs: Number(process.env.MOTOR_ORPHAN_WORK_DAMPING_MS || 120000),
+      // task-p2-1382 (subtarefa 1): presa além do limiar não suprime o wake
+      // (command_already_pending) — o TaskExecutionReconciler interno usa o mesmo limiar.
+      outboxStuckThresholdMs: resolveOutboxStuckThresholdMs(),
     })
     await orphanWorkWakeReconciler.reconcile()
     orphanWorkWakeReconciler.start()
@@ -1228,7 +1279,7 @@ async function start() {
     slotOwnershipWatchdog.start()
     // Reconciliação única no boot: reenfileira tarefas/subtarefas pendentes
     // que não têm mensagem equivalente na fila (incidente 828).
-    const taskReconciler = new TaskExecutionReconciler(pool)
+    const taskReconciler = new TaskExecutionReconciler(pool, { stuckThresholdMs: resolveOutboxStuckThresholdMs() })
     const reconciledCount = await taskReconciler.reconcileAll()
     if (reconciledCount > 0) {
       console.log(`[Motor v3] Reconciliação no boot: ${reconciledCount} mensagem(ens) enfileirada(s)`)
@@ -1716,8 +1767,14 @@ async function start() {
       // GET /api/motor/tasks/by-status
       if (req.method === 'GET' && path === '/api/motor/tasks/by-status') {
         const executions = scheduler?.getActiveExecutions() ?? []
+        // task-p2-1382/2449 (subtarefa 3): fila visível de espera por capacidade.
+        // O Mapa de Agentes distingue "Planejada aguardando capacidade/análise"
+        // (capacityWaitQueue/capacityWaitVisible) de "Planejada parada" — sem
+        // alterar o status derivado: quem deriva estado continua sendo
+        // DerivedTaskStatusResolver.
+        const capacityWaitQueue = await fetchCapacityWaitingTasks(pool)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ executions }))
+        res.end(JSON.stringify(buildByStatusPayload(executions, capacityWaitQueue)))
         return
       }
       
@@ -1752,7 +1809,7 @@ async function start() {
           const [capacityWaitRows] = await pool.query(
             `SELECT capacity_wait_phase AS phase, capacity_wait_reason_code AS reasonCode,
                     capacity_wait_limit_scope AS limitScope, capacity_wait_limit_value AS limitValue,
-                    capacity_wait_provider AS provider, capacity_wait_retry_at AS retryAt,
+                    capacity_wait_since AS since, capacity_wait_provider AS provider, capacity_wait_retry_at AS retryAt,
                     capacity_wait_setup_state AS setupState, capacity_wait_setup_error AS setupError,
                     capacity_wait_detail AS detail,
                     terminal_status AS terminalStatus
@@ -1768,6 +1825,9 @@ async function start() {
               limitScope: capacityWaitRows[0].limitScope,
               limitValue: Number(capacityWaitRows[0].limitValue),
               provider: capacityWaitRows[0].provider,
+              // task-p2-1382/2449 (subtarefa 3): `since` dá ao Mapa o relógio da espera
+              // legítima por capacidade — distingue fila de capacidade de estagnação.
+              since: capacityWaitRows[0].since ? new Date(capacityWaitRows[0].since).toISOString() : null,
               retryAt: capacityWaitRows[0].retryAt ? new Date(capacityWaitRows[0].retryAt).toISOString() : null,
               setupState: capacityWaitRows[0].setupState ?? null,
               setupError: capacityWaitRows[0].setupError ?? null,
@@ -2151,7 +2211,7 @@ async function start() {
           return
         }
         console.log(`[Motor v3] Reconcile requested for task ${reconcileTaskId}`)
-        const reconciler = new TaskExecutionReconciler(pool)
+        const reconciler = new TaskExecutionReconciler(pool, { stuckThresholdMs: resolveOutboxStuckThresholdMs() })
         const result = await reconciler.reconcileTask(reconcileTaskId, 'crud_mutation')
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok: true, ...result }))
@@ -2243,6 +2303,7 @@ async function stopDurableServices(): Promise<void> {
   dlqReconciler?.stop()
   testGateJobReconciler?.stop()
   messageProcessingClaimReconciler?.stop()
+  outboxStuckReconciler?.stop() // task-p2-1382 (subtarefa 1)
   if (testGateOutboxPublisher) await testGateOutboxPublisher.stop()
 
   analysisSessionRecovery?.stop()

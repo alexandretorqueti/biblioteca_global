@@ -31,6 +31,12 @@ export interface OrphanWorkWakeReconcilerConfig {
   dampingMs?: number
   /** Máximo de candidatas por ciclo. Default: 50. */
   cycleLimit?: number
+  /**
+   * task-p2-1382 (subtarefa 1): limiar de presa do outbox repassado ao
+   * TaskExecutionReconciler — mensagem pending além do limiar não suprime o
+   * wake. Default: 5 minutos (OUTBOX_STUCK_THRESHOLD_MS_DEFAULT).
+   */
+  outboxStuckThresholdMs?: number
   taskEvents?: TaskEventSink
 }
 
@@ -99,7 +105,9 @@ export class OrphanWorkWakeReconciler {
     this.idleMs = Math.max(0, config.idleMs ?? 600_000)
     this.dampingMs = Math.max(0, config.dampingMs ?? 120_000)
     this.cycleLimit = Math.max(1, Math.floor(config.cycleLimit ?? 50))
-    this.taskReconciler = new TaskExecutionReconciler(pool)
+    this.taskReconciler = new TaskExecutionReconciler(pool, {
+      stuckThresholdMs: config.outboxStuckThresholdMs,
+    })
   }
 
   /** Inicia o timer periódico (idempotente; timer unref não impede o exit do processo). */
@@ -183,8 +191,14 @@ export class OrphanWorkWakeReconciler {
   /**
    * Seleciona em uma única query as tarefas com trabalho acionável invisíveis
    * à fila. `f.terminal_status IS NULL` no `LEFT JOIN` trata ausência de fato
-   * como não-terminal; nesse caso o `GREATEST` de ociosidade fica NULL e a
-   * tarefa não entra (sem relógio confiável não há como provar ociosidade).
+   * como não-terminal.
+   *
+   * Relógio de ociosidade: quando não há linha em `task_runtime_facts`
+   * (estado normal antes do primeiro claim/cancel/merge/completion — a linha só
+   * nasce nesses eventos), o `GREATEST(f.updated_at, ...)` resultaria NULL e a
+   * tarefa planejada SEM subtarefas ficaria excluída da varredura para sempre,
+   * invisível a todos os reconciliadores. O fallback é `t.updated_at`, sempre
+   * preenchido nos INSERT/UPDATE da tarefa (`ON UPDATE CURRENT_TIMESTAMP`).
    *
    * Fase: `development` quando existe subtarefa `pending` da geração atual;
    * `analysis` quando a tarefa ainda não tem subtarefas e não possui sessão de
@@ -207,9 +221,12 @@ export class OrphanWorkWakeReconciler {
                     SELECT MAX(gp2.generation) FROM subtarefas gp2 WHERE gp2.tarefa_id = t.id
                   )
              ) THEN 'development' ELSE 'analysis' END AS phase,
-             GREATEST(
-               f.updated_at,
-               COALESCE((SELECT MAX(su.updated_at) FROM subtarefas su WHERE su.tarefa_id = t.id), f.updated_at)
+             COALESCE(
+               GREATEST(
+                 f.updated_at,
+                 COALESCE((SELECT MAX(su.updated_at) FROM subtarefas su WHERE su.tarefa_id = t.id), f.updated_at)
+               ),
+               t.updated_at
              ) AS last_activity_at
         FROM tarefas t
         LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id
@@ -248,9 +265,12 @@ export class OrphanWorkWakeReconciler {
              AND f.clarification_pending_at IS NULL
            )
          )
-         AND GREATEST(
-           f.updated_at,
-           COALESCE((SELECT MAX(su2.updated_at) FROM subtarefas su2 WHERE su2.tarefa_id = t.id), f.updated_at)
+         AND COALESCE(
+           GREATEST(
+             f.updated_at,
+             COALESCE((SELECT MAX(su2.updated_at) FROM subtarefas su2 WHERE su2.tarefa_id = t.id), f.updated_at)
+           ),
+           t.updated_at
          ) < DATE_SUB(NOW(), INTERVAL ? MINUTE)
        ORDER BY (t.funcionalidade_id IS NULL) DESC, last_activity_at ASC
        LIMIT ${this.cycleLimit}
