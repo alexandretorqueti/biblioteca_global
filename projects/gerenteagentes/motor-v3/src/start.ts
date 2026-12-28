@@ -72,6 +72,7 @@ import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandl
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
+import { PostDeployYieldReconciler } from './monitor/PostDeployYieldReconciler.js'
 import { createReconcilerSyncConflictHook } from './features/feature-sync-reconciler-hook.js'
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
@@ -139,6 +140,8 @@ let deployOrphanBatchReconcilerTimer: NodeJS.Timeout | null = null
 // veredito órfão): bootScan/resume só no startup não alcança um órfão criado
 // depois do boot (restart ~8min após o claim < janela stale).
 let postDeployResumeTimer: NodeJS.Timeout | null = null
+// task-p2-1385 subtarefa 4: reconciliador do yield pós-deploy por reativação do pipeline.
+let postDeployYieldReconciler: PostDeployYieldReconciler | null = null
 // Ciclo endurecido do reconciliador de batches órfãos (incidente 19/11):
 // try/catch independentes por fase + contagem de falhas consecutivas +
 // alerta Telegram. Instância única de processo (sobrevive a trocas de
@@ -1409,6 +1412,15 @@ async function start() {
       }, resumeIntervalMs)
       postDeployResumeTimer.unref?.()
     }
+    // task-p2-1385 subtarefa 4: reconciliador do yield pós-deploy quando o pipeline
+    // reativa (tarefa 'análise'/'em andamento'). Ciclo guardado por lease por projeto,
+    // nunca lança; grace de idade evita abortar corrida recém-iniciada.
+    if (postDeployVerifier && !postDeployYieldReconciler) {
+      postDeployYieldReconciler = new PostDeployYieldReconciler(pool, postDeployVerifier, {
+        intervalMs: Number(process.env.MOTOR_POSTDEPLOY_YIELD_INTERVAL_MS || 60_000),
+      })
+      postDeployYieldReconciler.start()
+    }
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
     // da instância anterior entre deploy confirmado e varredura completa; o
@@ -2372,6 +2384,7 @@ async function stopDurableServices(): Promise<void> {
   activeExecutionSweeper?.stop()
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
+  postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()
