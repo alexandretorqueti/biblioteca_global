@@ -195,14 +195,22 @@ export const motorConfiguracoes = mysqlTable("motor_configuracoes", {
   updatedAt: timestamp("updated_at").notNull().defaultNow().onUpdateNow(),
 })
 
-/** Cadeias globais de modelos, independentes das seleções por projeto. */
+/** Cadeias globais de modelos, independentes das seleções por projeto.
+ *
+ * 'POSTDEPLOY' (migration 0146): a fila da auditoria pós-deploy também é
+ * configurável GLOBALMENTE e propagada para todos os projetos ativos junto
+ * com as demais filas (DELETE/INSERT por projeto em saveGlobalModelSelection).
+ * O trigger `projetos_captados_inherit_global_model_selection` (migration
+ * 0067) copia `tipo` genericamente de global_model_selection — herda o novo
+ * valor sem mudança; `project_model_selection.tipo` já aceita POSTDEPLOY
+ * desde a migration 0139. */
 export const globalModelSelection = mysqlTable(
   "global_model_selection",
   {
     id: bigint("id", { mode: "number", unsigned: true })
       .primaryKey()
       .autoincrement(),
-    tipo: mysqlEnum("tipo", ["DEV", "ANALYST", "MONITOR"]).notNull(),
+    tipo: mysqlEnum("tipo", ["DEV", "ANALYST", "MONITOR", "POSTDEPLOY"]).notNull(),
     ordem: int("ordem").notNull(),
     provider: varchar("provider", { length: 100 }).notNull(),
     model: varchar("model", { length: 200 }).notNull(),
@@ -219,9 +227,8 @@ export const globalModelSelection = mysqlTable(
  * 'POSTDEPLOY' (migration 0139) é a cadeia OPCIONAL da auditoria pós-deploy
  * (PostDeployVerifier): quando existir, o verifier usa esta cadeia em vez da
  * MONITOR (fallback retrocompatível — nenhuma linha POSTDEPLOY é exigida em
- * projetos existentes). A configuração GLOBAL (global_model_selection) e a
- * propagação saveGlobalModelSelection permanecem com os 3 tipos originais e
- * nunca tocam linhas POSTDEPLOY. */
+ * projetos existentes). Desde a migration 0146 essa fila também integra a
+ * configuração GLOBAL e a propagação saveGlobalModelSelection. */
 export const projectModelSelection = mysqlTable(
   "project_model_selection",
   {

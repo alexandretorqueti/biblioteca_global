@@ -11,9 +11,11 @@
  * Contratos espelhados do motor (GerenteAgentes `packages/contracts/src/model-selection`),
  * mantendo o mesmo shape Zod para o front da Biblioteca Global.
  *
- * ATENÇÃO: a configuração GLOBAL de modelos (global_model_selection e a
- * propagação saveGlobalModelSelection) permanece com exatamente os 3 tipos
- * DEV/ANALYST/MONITOR — 'POSTDEPLOY' existe apenas na seleção POR PROJETO.
+ * NOTA: desde a migration 0146, a configuração GLOBAL de modelos também inclui
+ * a fila POSTDEPLOY (contrato compartilhado em
+ * projects/gerenteagentes/src/shared/global-model-selection.ts): o PUT global
+ * persiste as 4 filas e propaga todas para project_model_selection dos projetos
+ * ativos. Este módulo Zod descreve a seleção POR PROJETO (hoje com 4 tipos).
  */
 import { z } from "zod"
 

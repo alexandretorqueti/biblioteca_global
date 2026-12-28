@@ -155,6 +155,18 @@ export const MOTOR_CONFIGURACOES: readonly MotorConfiguracaoDefinicao[] = [
       "Liga o roteamento governado do ponto 'analysis_invalid_reply' — resposta inválida devolvida pelo analista. Desligada (default), o parser legado aplica retry/bloqueio hardcoded. Ponto distinto das demais flags governed_failure_* da família H1–H5. Consumidor: governance/GovernedFailureHandler.ts isEnabled(`governed_failure_${ponto}`); seed migration 0134.",
     validar: (v) => typeof v === "boolean",
   },
+  // Concorrência da lane de auditoria pós-deploy (tarefa Detalhes em Verificação
+  // pós deploy): limite PRÓPRIO e read-only — nunca consulta/consume a cota do
+  // pipeline. Exceção documentada no bloco [POSTDEPLOY_*] abaixo.
+  {
+    chave: "MOTOR_POSTDEPLOY_MAX_CONCURRENT",
+    tipo: "number",
+    valorPadrao: 1,
+    regraValidacao: "inteiro entre 1 e 100",
+    descricao:
+      "Número máximo de auditorias pós-deploy simultâneas na lane própria (postdeploy_monitor). A verificação usa uma lane READ-ONLY dedicada: nunca consulta nem consome a cota do pipeline (motor_provider_limits). Lane cheia ⇒ a mensagem não reivindica o batch e é reemitida com timestamp futuro até abrir vaga. Consumidor dinâmico por avaliação (sem cache): monitor/PostDeployVerifier.ts resolveMaxConcurrentEfetivo() — precedência banco válido > env MOTOR_POSTDEPLOY_MAX_CONCURRENT > default 1; override posicional explícito do construtor mantém prioridade máxima.",
+    validar: (v) => inteiroPositivo(v, 100),
+  },
 ]
 
 // ── Chaves presentes em motor_configuracoes que PERMANECEM FORA DO CATÁLOGO ────────────────
@@ -185,10 +197,16 @@ export const MOTOR_CONFIGURACOES: readonly MotorConfiguracaoDefinicao[] = [
 //                                       não inflar o bloco sem decisão da integração — as três que estão no catálogo
 //                                           são as ligadas hoje em projeto_640 (decisão operacional vigente).
 //
-// [POSTDEPLOY_*] — NUNCA existem como linhas em motor_configuracoes; são exclusivamente ENVIRONMENT VARIABLES
-//   lidas via process.env em monitor/PostDeployVerifier.ts e start.ts (MOTOR_POSTDEPLOY_QUEUE,
-//   _MAX_CONCURRENT, _LANE_RETRY_DELAY_MS, _TIMEOUT_MS, _MAX_RETRIES, _MAX_CORRECTIONS,
-//   _TIMEOUT_CEILING_MS, _PREFETCH). Nada a registrar nem normalizar.
+// [POSTDEPLOY_*] — EXCEÇÃO ÚNICA: apenas MOTOR_POSTDEPLOY_MAX_CONCURRENT entrou no catálogo
+//   acima (tarefa Detalhes em Verificação pós deploy). As DEMAIS chaves da família seguem
+//   exclusivamente ENVIRONMENT VARIABLES lidas via process.env em monitor/PostDeployVerifier.ts
+//   e start.ts (MOTOR_POSTDEPLOY_QUEUE, _LANE_RETRY_DELAY_MS, _TIMEOUT_MS, _MAX_RETRIES,
+//   _MAX_CORRECTIONS, _TIMEOUT_CEILING_MS, _PREFETCH) — nada a registrar nem normalizar.
+//   Exceção documentada: MOTOR_POSTDEPLOY_MAX_CONCURRENT é o limite PRÓPRIO/read-only da lane de
+//   auditoria pós-deploy; desde esta tarefa também é resolvido DINAMICAMENTE por avaliação do
+//   PostDeployVerifier.resolveMaxConcurrentEfetivo() com precedência banco válido > env >
+//   default 1 (a linha persistida passa a existir quando editado na tela; ausente ⇒ env/default).
+//   Semântica de provider limits intocada e comportamento da lane inalterado.
 export function configuracaoPorChave(chave: string): MotorConfiguracaoDefinicao | undefined {
   return MOTOR_CONFIGURACOES.find((configuracao) => configuracao.chave === chave)
 }

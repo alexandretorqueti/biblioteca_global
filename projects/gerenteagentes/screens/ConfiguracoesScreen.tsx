@@ -42,15 +42,28 @@ function limites(regra: string): { min?: number; max?: number } {
 
 // ── MODELOS (configuração global) ────────────────────────────────────────────
 
-type ModelSelectionTipo = "DEV" | "ANALYST" | "MONITOR"
+type ModelSelectionTipo = "DEV" | "ANALYST" | "MONITOR" | "POSTDEPLOY"
 
-const MODEL_TIPOS: readonly ModelSelectionTipo[] = ["DEV", "ANALYST", "MONITOR"]
+const MODEL_TIPOS: readonly ModelSelectionTipo[] = ["DEV", "ANALYST", "MONITOR", "POSTDEPLOY"]
 
 const TIPO_LABEL: Record<ModelSelectionTipo, string> = {
   DEV: "Dev (implementação)",
   ANALYST: "Analyst (análise)",
   MONITOR: "Monitor (acompanhamento)",
+  POSTDEPLOY: "Pós-deploy (auditoria)",
 }
+
+/**
+ * Diretriz do Alexandre (2026-12-15) para a cadeia Pós-deploy — mesma nota da
+ * tela de modelos do projeto (ModelSelectionScreen): aceita provedores
+ * EXCLUSIVOS da auditoria para que o modelo local pesado nunca dispute
+ * hardware com o pipeline.
+ */
+const NOTA_PROVEDORES_EXCLUSIVOS_POSTDEPLOY =
+  "Diretriz do Alexandre: a cadeia Pós-deploy aceita provedores EXCLUSIVOS da auditoria " +
+  "(ex.: vllm-4090, llama-cpu-125b — hoje fora de DEV/ANALYST/MONITOR), para que o " +
+  "modelo local pesado nunca dispute hardware com o pipeline. Sem linhas POSTDEPLOY " +
+  "salvas, a auditoria usa a cadeia Monitor (fallback retrocompatível)."
 
 type ModelSelectionEntry = { ordem: number; provider: string; model: string; enabled: boolean }
 
@@ -70,7 +83,7 @@ type Propagacao = {
   mensagem?: string
 }
 
-const filasVazias = (): Filas => ({ DEV: [], ANALYST: [], MONITOR: [] })
+const filasVazias = (): Filas => ({ DEV: [], ANALYST: [], MONITOR: [], POSTDEPLOY: [] })
 
 function paraEditavel(config: GlobalModelSelection): Filas {
   const resultado = filasVazias()
@@ -154,7 +167,7 @@ function GlobalModelSelectionPanel(): ReactNode {
   const aplicar = useCallback(async () => {
     if (!api) return
     if (MODEL_TIPOS.some((t) => filas[t].length === 0)) {
-      setError("Cada tipo de agente (DEV, ANALYST, MONITOR) precisa ter ao menos um modelo.")
+      setError("Cada tipo de agente (DEV, ANALYST, MONITOR, POSTDEPLOY) precisa ter ao menos um modelo.")
       return
     }
     if (MODEL_TIPOS.some((t) => filas[t].some((e) => !e.provider.trim() || !e.model.trim()))) {
@@ -204,6 +217,12 @@ function GlobalModelSelectionPanel(): ReactNode {
         {MODEL_TIPOS.map((t) => <MenuItem key={t} value={t} data-testid={`modelos-tipo-option-${t}`}>{TIPO_LABEL[t]}</MenuItem>)}
       </Select>
     </FormControl>
+
+    {tipo === "POSTDEPLOY" && (
+      <Alert severity="info" data-testid="postdeploy-providers-note">
+        {NOTA_PROVEDORES_EXCLUSIVOS_POSTDEPLOY}
+      </Alert>
+    )}
 
     {modelos.length === 0 && (
       <Alert severity="info" data-testid="modelos-no-console">Console OpenClaw indisponível — usando apenas os valores já salvos.</Alert>

@@ -21,7 +21,12 @@ import type {
   RealtimeIngressEvent,
 } from '@biblioteca-global/shared';
 import { ProjectModelSelectionSchema } from '@biblioteca-global/shared';
-import { parseGlobalModelSelection, type GlobalModelSelection, type GlobalModelSelectionTipo } from '../src/shared/global-model-selection';
+import {
+  GLOBAL_MODEL_SELECTION_TYPES,
+  parseGlobalModelSelection,
+  type GlobalModelSelection,
+  type GlobalModelSelectionTipo,
+} from '../src/shared/global-model-selection';
 import { TASK_STATUS_FINAIS } from '../src/shared/task-statuses';
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from '../../../apps/api/src/modules/crud/project-db.factory';
 import { SCHEMA_REGISTRY, type SchemaRegistry } from '../../../apps/api/src/modules/crud/schema-registry';
@@ -5363,7 +5368,14 @@ export class GerenteAgentesService {
       FROM global_model_selection
       ORDER BY tipo, ordem ASC
     `) as unknown as [Array<{ tipo: string; ordem: number | string; provider: string; model: string; enabled: number | boolean }>];
-    const configuracaoGlobal: GlobalModelSelection = { DEV: [], ANALYST: [], MONITOR: [] };
+    const configuracaoGlobal: GlobalModelSelection = {
+      DEV: [],
+      ANALYST: [],
+      MONITOR: [],
+      // Migration 0146: fila global de pós-deploy (PostDeployVerifier). Vazio
+      // quando ainda não configurada — o verifier cai no fallback MONITOR.
+      POSTDEPLOY: [],
+    };
     for (const row of rows) {
       const tipo = row.tipo as GlobalModelSelectionTipo;
       configuracaoGlobal[tipo].push({
@@ -5392,7 +5404,7 @@ export class GerenteAgentesService {
     // Salva na tabela global
     await db.transaction(async (tx: any) => {
       await tx.execute(sql`DELETE FROM global_model_selection`);
-      for (const tipo of ['DEV', 'ANALYST', 'MONITOR'] as GlobalModelSelectionTipo[]) {
+      for (const tipo of GLOBAL_MODEL_SELECTION_TYPES) {
         for (const entry of configuracaoGlobal[tipo]) {
           await tx.execute(sql`
             INSERT INTO global_model_selection (tipo, ordem, provider, model, enabled)
@@ -5409,7 +5421,10 @@ export class GerenteAgentesService {
 
     const projetosAplicados: Array<{ projectKey: string; tipos: GlobalModelSelectionTipo[] }> = [];
     const errosPorProjeto: Array<{ projectKey: string; error: string }> = [];
-    const tipos: GlobalModelSelectionTipo[] = ['DEV', 'ANALYST', 'MONITOR'];
+    // Propagação inclui POSTDEPLOY desde a migration 0146 — sobrescreve a
+    // cadeia pós-deploy de cada projeto ativo via DELETE/INSERT, como nos
+    // outros tipos (confirmado pelo Alexandre; a propagação é global).
+    const tipos: GlobalModelSelectionTipo[] = [...GLOBAL_MODEL_SELECTION_TYPES];
 
     for (const projeto of projetos) {
       try {

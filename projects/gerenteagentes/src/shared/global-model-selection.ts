@@ -2,11 +2,12 @@
  * Contrato da configuração global de modelos.
  *
  * Este contrato é deliberadamente estrito: a configuração global só pode
- * conter as três filas conhecidas e nenhum campo implícito. A validação deve
- * ocorrer antes de qualquer persistência ou propagação.
+ * conter as quatro filas conhecidas (DEV, ANALYST, MONITOR e POSTDEPLOY —
+ * migration 0146) e nenhum campo implícito. A validação deve ocorrer antes
+ * de qualquer persistência ou propagação.
  */
 
-export const GLOBAL_MODEL_SELECTION_TYPES = ["DEV", "ANALYST", "MONITOR"] as const
+export const GLOBAL_MODEL_SELECTION_TYPES = ["DEV", "ANALYST", "MONITOR", "POSTDEPLOY"] as const
 export type GlobalModelSelectionTipo = (typeof GLOBAL_MODEL_SELECTION_TYPES)[number]
 
 export type GlobalModelSelectionEntry = {
@@ -20,6 +21,7 @@ export type GlobalModelSelection = {
   DEV: GlobalModelSelectionEntry[]
   ANALYST: GlobalModelSelectionEntry[]
   MONITOR: GlobalModelSelectionEntry[]
+  POSTDEPLOY: GlobalModelSelectionEntry[]
 }
 
 export type GlobalModelSelectionProjectApplied = {
@@ -81,7 +83,7 @@ function validateEntry(value: unknown, path: string, issues: string[]): value is
 export function parseGlobalModelSelection(input: unknown): GlobalModelSelection {
   const issues: string[] = []
   if (!isRecord(input)) throw new GlobalModelSelectionValidationError(["configuração deve ser um objeto"])
-  if (!hasExactlyKeys(input, GLOBAL_MODEL_SELECTION_TYPES)) issues.push("configuração deve conter exatamente DEV, ANALYST e MONITOR")
+  if (!hasExactlyKeys(input, GLOBAL_MODEL_SELECTION_TYPES)) issues.push("configuração deve conter exatamente DEV, ANALYST, MONITOR e POSTDEPLOY")
 
   for (const tipo of GLOBAL_MODEL_SELECTION_TYPES) {
     const fila = input[tipo]
