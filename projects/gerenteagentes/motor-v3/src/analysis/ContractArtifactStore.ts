@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { AgentWorkspaceResolver } from '../agent-workspace/AgentWorkspaceResolver.js'
 import type { ConsoleHttpApi } from './ConsoleHttpApi.js'
@@ -51,11 +51,33 @@ export class ContractArtifactStore {
     const sha256 = createHash('sha256').update(payload).digest('hex')
     const directory = resolve(agentWorkspace, '.motor', 'contracts', promptKey)
     const path = resolve(directory, `v${input.contractVersionId}-${sha256.slice(0, 12)}.json`)
-    const temporary = `${path}.tmp-${process.pid}-${Date.now()}`
+    // Nome do tmp único: duas sessões no mesmo processo/workspace/ms não podem
+    // disputar o mesmo caminho (tarefa task-p2-1387 — ENOENT no rename).
+    const temporary = `${path}.tmp-${process.pid}-${Date.now()}-${randomUUID()}`
     await mkdir(directory, { recursive: true })
     await writeFile(temporary, payload, { encoding: 'utf8', mode: 0o644 })
-    await rename(temporary, path)
+    try {
+      await rename(temporary, path)
+    } catch (error) {
+      // Corrida em que outra execução consumiu o tmp (ou já materializou o
+      // contrato): se o destino existe e tem o MESMO sha256, o contrato está
+      // íntegro e a materialização é sucesso. Caso contrário, propaga o erro.
+      await rm(temporary, { force: true })
+      if (await fileMatchesSha256(path, sha256)) {
+        return { path, version: input.contractVersionId, sha256 }
+      }
+      throw error
+    }
     return { path, version: input.contractVersionId, sha256 }
+  }
+}
+
+async function fileMatchesSha256(path: string, expected: string): Promise<boolean> {
+  try {
+    const content = await readFile(path)
+    return createHash('sha256').update(content).digest('hex') === expected
+  } catch {
+    return false
   }
 }
 
