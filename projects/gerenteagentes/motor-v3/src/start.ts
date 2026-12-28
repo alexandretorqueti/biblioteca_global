@@ -49,6 +49,7 @@ import { createAnalystModelChainResolver } from './analysis/AnalystModelChain.js
 import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderModelMismatchAlert.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
+import { buildByStatusPayload, fetchCapacityWaitingTasks } from './status/CapacityWaitVisibility.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
@@ -1766,8 +1767,14 @@ async function start() {
       // GET /api/motor/tasks/by-status
       if (req.method === 'GET' && path === '/api/motor/tasks/by-status') {
         const executions = scheduler?.getActiveExecutions() ?? []
+        // task-p2-1382/2449 (subtarefa 3): fila visível de espera por capacidade.
+        // O Mapa de Agentes distingue "Planejada aguardando capacidade/análise"
+        // (capacityWaitQueue/capacityWaitVisible) de "Planejada parada" — sem
+        // alterar o status derivado: quem deriva estado continua sendo
+        // DerivedTaskStatusResolver.
+        const capacityWaitQueue = await fetchCapacityWaitingTasks(pool)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ executions }))
+        res.end(JSON.stringify(buildByStatusPayload(executions, capacityWaitQueue)))
         return
       }
       
@@ -1802,7 +1809,7 @@ async function start() {
           const [capacityWaitRows] = await pool.query(
             `SELECT capacity_wait_phase AS phase, capacity_wait_reason_code AS reasonCode,
                     capacity_wait_limit_scope AS limitScope, capacity_wait_limit_value AS limitValue,
-                    capacity_wait_provider AS provider, capacity_wait_retry_at AS retryAt,
+                    capacity_wait_since AS since, capacity_wait_provider AS provider, capacity_wait_retry_at AS retryAt,
                     capacity_wait_setup_state AS setupState, capacity_wait_setup_error AS setupError,
                     capacity_wait_detail AS detail,
                     terminal_status AS terminalStatus
@@ -1818,6 +1825,9 @@ async function start() {
               limitScope: capacityWaitRows[0].limitScope,
               limitValue: Number(capacityWaitRows[0].limitValue),
               provider: capacityWaitRows[0].provider,
+              // task-p2-1382/2449 (subtarefa 3): `since` dá ao Mapa o relógio da espera
+              // legítima por capacidade — distingue fila de capacidade de estagnação.
+              since: capacityWaitRows[0].since ? new Date(capacityWaitRows[0].since).toISOString() : null,
               retryAt: capacityWaitRows[0].retryAt ? new Date(capacityWaitRows[0].retryAt).toISOString() : null,
               setupState: capacityWaitRows[0].setupState ?? null,
               setupError: capacityWaitRows[0].setupError ?? null,
