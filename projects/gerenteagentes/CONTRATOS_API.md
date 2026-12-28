@@ -909,6 +909,16 @@ Regras e erros:
   o mesmo slug pode existir em projetos diferentes). A linha existente não é
   alterada; em race de escrita a UNIQUE final também retorna 409.
 
+> **Nota (task-p2-1389):** os **400 de validação de entrada explícita** deste bloco
+> trazem `ApiError.code = 'VALIDATION_ERROR'` no corpo da resposta —
+> `{ "code": "VALIDATION_ERROR", "message": <mensagem canônica> }`. O status HTTP
+> permanece **400**, as mensagens e todas as demais regras acima ficam
+> inalterados. Isso acopla esses erros à política central da plataforma
+> (`erroReportavel`, `packages/shared/src/error-report.ts`): payload ruim do
+> chamador não vira tarefa de defeito, enquanto falhas inesperadas como
+> `'Falha ao criar funcionalidade'` seguem sem marcador (`BAD_REQUEST`) e
+> reportáveis.
+
 ### 8.2 Listar funcionalidades
 
 **GET /api/gerenteagentes/funcionalidades?managedProjectId=<id>**
