@@ -81,6 +81,7 @@ import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
+import { classifyAnalysisSessionFailure } from './shared/analysisSessionFailureClassification.js'
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
 
@@ -591,7 +592,7 @@ async function start() {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), ?, ?, ?)`,
           [tarefaId, session.agentId, session.sessionKey, session.sessionId, context.executionId,
             context.analysisAttemptId, context.phase, context.messageKey ?? context.analysisAttemptId,
-            'ANALYSIS_SESSION_FAILED', message, /timeout|429|rate|gateway|network|console|session/i.test(message) ? 'transient' : 'permanent',
+            'ANALYSIS_SESSION_FAILED', message, classifyAnalysisSessionFailure(message, error),
             'motor_v3_analysis_runner', fingerprint],
         )
       }),
