@@ -31,6 +31,12 @@ export interface OrphanWorkWakeReconcilerConfig {
   dampingMs?: number
   /** Máximo de candidatas por ciclo. Default: 50. */
   cycleLimit?: number
+  /**
+   * task-p2-1382 (subtarefa 1): limiar de presa do outbox repassado ao
+   * TaskExecutionReconciler — mensagem pending além do limiar não suprime o
+   * wake. Default: 5 minutos (OUTBOX_STUCK_THRESHOLD_MS_DEFAULT).
+   */
+  outboxStuckThresholdMs?: number
   taskEvents?: TaskEventSink
 }
 
@@ -99,7 +105,9 @@ export class OrphanWorkWakeReconciler {
     this.idleMs = Math.max(0, config.idleMs ?? 600_000)
     this.dampingMs = Math.max(0, config.dampingMs ?? 120_000)
     this.cycleLimit = Math.max(1, Math.floor(config.cycleLimit ?? 50))
-    this.taskReconciler = new TaskExecutionReconciler(pool)
+    this.taskReconciler = new TaskExecutionReconciler(pool, {
+      stuckThresholdMs: config.outboxStuckThresholdMs,
+    })
   }
 
   /** Inicia o timer periódico (idempotente; timer unref não impede o exit do processo). */

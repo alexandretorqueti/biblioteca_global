@@ -1,5 +1,5 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
-import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
+import { createQueueMessage, insertOutboxMessage, OUTBOX_STUCK_THRESHOLD_MS_DEFAULT } from '../queue/index.js'
 
 interface TaskRow extends RowDataPacket {
   id: number
@@ -32,8 +32,26 @@ export type ReconciliationResult =
  * mesma transação que a inserção no outbox, portanto chamadas concorrentes
  * não criam comandos duplicados.
  */
+export interface TaskExecutionReconcilerConfig {
+  /**
+   * task-p2-1382 (subtarefa 1): idade mínima (ms) de uma linha `pending` do
+   * outbox para deixar de contar como comando "em andamento" na deduplicação.
+   * Mensagem presa além do limiar NÃO suprime o re-drive (responsabilidade do
+   * OutboxStuckReconciler); `<= 0` desliga o filtro (comportamento legado).
+   * Default: 5 minutos.
+   */
+  stuckThresholdMs?: number
+}
+
 export class TaskExecutionReconciler {
-  constructor(private readonly pool: Pool) {}
+  private readonly stuckThresholdMs: number
+
+  constructor(
+    private readonly pool: Pool,
+    config?: TaskExecutionReconcilerConfig,
+  ) {
+    this.stuckThresholdMs = Math.max(0, config?.stuckThresholdMs ?? OUTBOX_STUCK_THRESHOLD_MS_DEFAULT)
+  }
 
   async reconcileAll(): Promise<number> {
     const [rows] = await this.pool.query<Array<RowDataPacket & { task_id: string }>>(`
@@ -276,7 +294,20 @@ export class TaskExecutionReconciler {
     return rows[0] ?? null
   }
 
+  /**
+   * task-p2-1382 (subtarefa 1): linhas `pending` além de `stuckThresholdMs`
+   * NÃO contam como comando em andamento — a mensagem presa (o TASK_CREATED
+   * 48min / TASK_RESUME_REQUESTED 70min da task-p2-1382) não pode suprimir o
+   * re-drive level-triggered; quem re-dirige a presa é o OutboxStuckReconciler.
+   * Linhas em `processing` continuam contando (são recuperadas pelo
+   * MessageProcessingClaimReconciler, não pelo varredor de outbox). A
+   * deduplicação por message_id/correlation_id permanece intacta.
+   */
   private async hasUnfinishedCommand(connection: PoolConnection, taskId: string, type: string): Promise<boolean> {
+    const thresholdSec = Math.floor(this.stuckThresholdMs / 1000)
+    const ageFilter = this.stuckThresholdMs > 0
+      ? `TIMESTAMPDIFF(SECOND, COALESCE(o.updated_at, o.created_at), NOW()) < ${thresholdSec} AND `
+      : ''
     const [rows] = await connection.query<Array<RowDataPacket & { total: number | string }>>(`
       SELECT COUNT(*) AS total
         FROM motor_outbox o
@@ -289,7 +320,7 @@ export class TaskExecutionReconciler {
            ) COLLATE utf8mb4_unicode_ci
          )
          AND (
-           o.status = 'pending'
+           (${ageFilter} o.status = 'pending')
            OR EXISTS (
              SELECT 1 FROM motor_message_processing_state mps
               WHERE mps.message_id COLLATE utf8mb4_unicode_ci = o.message_id COLLATE utf8mb4_unicode_ci

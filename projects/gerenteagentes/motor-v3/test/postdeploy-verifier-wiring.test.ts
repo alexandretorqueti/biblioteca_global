@@ -112,7 +112,9 @@ describe('Fila dedicada motor.postdeploy — wiring estático (start.ts)', () =>
   })
 
   it('outbox dedicado filtra destination_queue motor.postdeploy', () => {
-    expect(startSource).toMatch(/postDeployOutbox = new OutboxPublisher\(pool, transport, postDeployQueue, postDeployQueue\)/)
+    // task-p2-1382 (subtarefa 1): o publisher dedicado agora recebe o sink de
+    // eventos duráveis (`{ taskEvents }`) para os alertas de publicação falha.
+    expect(startSource).toMatch(/postDeployOutbox = new OutboxPublisher\(pool, transport, postDeployQueue, postDeployQueue(, \{ taskEvents \})?\)/)
   })
 
   it('ciclo de vida durável: consumer+outbox iniciam e param junto aos demais', () => {

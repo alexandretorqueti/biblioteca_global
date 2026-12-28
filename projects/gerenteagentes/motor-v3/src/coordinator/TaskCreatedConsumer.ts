@@ -42,13 +42,26 @@ interface CreatedTaskState {
  * - duplicatas que escapem caem nas guardas explícitas do TaskCoordinator
  *   (paused, terminal, claim de análise) — nunca iniciam duas análises.
  */
+/** Configuração do consumidor (task-p2-1382). */
+export interface TaskCreatedConsumerConfig {
+  /** Idade mínima de uma linha pending para ser considerada PRESA e não suprimir a ponte. Default: 5 minutos. */
+  stuckThresholdMs?: number
+}
+
+const OUTBOX_STUCK_THRESHOLD_MS_DEFAULT = 5 * 60_000
+
 export class TaskCreatedConsumer {
+  private readonly stuckThresholdMs: number
+
   constructor(
     private readonly pool: Pool,
     private readonly logger?: OperationLogger,
     private readonly taskEvents?: TaskEventSink,
     private readonly destinationQueue = 'motor.commands',
-  ) {}
+    config?: TaskCreatedConsumerConfig,
+  ) {
+    this.stuckThresholdMs = Math.max(0, config?.stuckThresholdMs ?? OUTBOX_STUCK_THRESHOLD_MS_DEFAULT)
+  }
 
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== TASK_CREATED_COMMAND_TYPE) return
@@ -160,10 +173,37 @@ export class TaskCreatedConsumer {
 
   /**
    * Verifica se já existe comando do tipo pendente (não publicado) no outbox
-   * para a mesma tarefa — proteção de idempotência contra redelivery
-   * (padrão `TaskEnqueuedConsumer`/`TaskExecutionReconciler`).
+   * para a mesma tarefa — proteção de idempotência contra redelivery.
+   *
+   * task-p2-1382 (subtarefa 1): linhas pending cuja idade já ultrapassou
+   * `stuckThresholdMs` NÃO contam como "em andamento" — a mensagem presa não deve
+   * suprimir a ponte TASK_CREATED→TASK_RESUME_REQUESTED. O re-drive da linha
+   * presa é responsabilidade do OutboxStuckReconciler; aqui apenas deixamos de
+   * tratá-la como deduplicação válida enquanto estiver além do limiar.
    */
   private async hasPendingCommand(taskKey: string, type: string): Promise<boolean> {
+    if (this.stuckThresholdMs <= 0) return this.hasAnyPendingCommand(taskKey, type)
+    const thresholdSec = Math.floor(this.stuckThresholdMs / 1000)
+    const [rows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+      `SELECT COUNT(*) AS total
+         FROM motor_outbox o
+        WHERE o.type = ?
+          AND o.status = 'pending'
+          AND TIMESTAMPDIFF(SECOND, COALESCE(o.updated_at, o.created_at), NOW()) < ?
+          AND (
+            o.task_id COLLATE utf8mb4_unicode_ci = ? COLLATE utf8mb4_unicode_ci
+            OR o.task_id COLLATE utf8mb4_unicode_ci = CAST(
+              (SELECT id FROM tarefas WHERE external_id = ? COLLATE utf8mb4_unicode_ci LIMIT 1)
+              AS CHAR CHARACTER SET utf8mb4
+            ) COLLATE utf8mb4_unicode_ci
+          )`,
+      [type, thresholdSec, taskKey, taskKey],
+    )
+    return Number(rows[0]?.total ?? 0) > 0
+  }
+
+  /** Conta QUALQUER linha pending sem filtro de idade — comportamento anterior. */
+  private async hasAnyPendingCommand(taskKey: string, type: string): Promise<boolean> {
     const [rows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
       `SELECT COUNT(*) AS total
          FROM motor_outbox o
