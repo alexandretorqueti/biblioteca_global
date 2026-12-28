@@ -118,3 +118,40 @@ describe('createAnalystProviderModelMismatchAlert — fail-open nunca bloqueia a
     expect(emit).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('createAnalystProviderModelMismatchAlert — reserva × par efetivo persistido (task-p2-1381 subtarefa 2)', () => {
+  it('reservedProvider explícito divergente → alerta mesmo com o fato já atualizado (sem reler o banco)', async () => {
+    // Pós-persistência o fato carrega o provider EFETIVO; relê-lo mascararia a
+    // divergência. O parâmetro capturado antes da persistência prevalece e nem
+    // chega ao pool.
+    const pool = fakePool('vllm') // fato já persistido com o par efetivo
+    const events: ProviderModelMismatchEvent[] = []
+    const alert = createAnalystProviderModelMismatchAlert(pool, e => events.push(e))
+    const event = await alert({ ...INPUT, reservedProvider: 'alibaba' })
+    expect(event).toMatchObject({ reservedProvider: 'alibaba', effectiveProvider: 'vllm' })
+    expect(events).toHaveLength(1)
+    expect(vi.mocked(pool.query)).not.toHaveBeenCalled()
+  })
+
+  it('reservedProvider explícito coerente → sem alerta e sem query', async () => {
+    const pool = fakePool('vllm')
+    const alert = createAnalystProviderModelMismatchAlert(pool, () => {})
+    expect(await alert({ ...INPUT, reservedProvider: ' vllm ' })).toBeNull()
+    expect(vi.mocked(pool.query)).not.toHaveBeenCalled()
+  })
+
+  it('reservedProvider null (sem reserva anterior) → sem alerta, mesmo com modelo derivável', async () => {
+    const events: ProviderModelMismatchEvent[] = []
+    const alert = createAnalystProviderModelMismatchAlert(fakePool('vllm'), e => events.push(e))
+    expect(await alert({ ...INPUT, reservedProvider: null })).toBeNull()
+    expect(events).toHaveLength(0)
+  })
+
+  it('reservedProvider omitido (undefined) → comportamento legado: lê o fato', async () => {
+    const events: ProviderModelMismatchEvent[] = []
+    const alert = createAnalystProviderModelMismatchAlert(fakePool('alibaba'), e => events.push(e))
+    const event = await alert({ ...INPUT, reservedProvider: undefined })
+    expect(event?.reservedProvider).toBe('alibaba')
+    expect(events).toHaveLength(1)
+  })
+})

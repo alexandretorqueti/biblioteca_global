@@ -3,6 +3,7 @@ import type { QueueMessage } from '../queue/QueueMessage.js'
 import type { AnalysisOutcome } from '../analysis/AnalystReply.js'
 import type { DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import { randomUUID } from 'node:crypto'
+import { AnalystProviderCapacityHeldError } from '../shared/providerCapacityWait.js'
 import { CommandPolicyResolver, type CommandPolicyRepository, type OperationLogger } from '../commands/index.js'
 import type { TaskEventSink } from './TaskEventRecorder.js'
 import type { AnalysisFailureSink } from './AnalysisFailureBlocker.js'
@@ -16,7 +17,7 @@ import { classifyMotorErrorDetail } from '../queue/ErrorTaxonomy.js'
 import { DEPLOY_DRAIN_MODE_EVENT } from '../deploy/DeployDiagnostics.js'
 
 export type TaskLifecycleStatus = DerivedTaskStatus
-export type AnalysisClaimResult = boolean | 'capacity_waiting'
+export type AnalysisClaimResult = boolean | 'capacity_waiting' | 'provider_limit_held'
 
 /**
  * Razão de bloqueio dedicada quando a linha do projeto em
@@ -246,6 +247,13 @@ export interface TaskCoordinatorConfig {
   /** Requeue durável quando não há vaga de análise, sem consumir tentativa do broker. */
   analysisCapacity?: { requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> }
   /**
+   * task-p2-1381 subtarefa 1 — "Limites por provider": motivo persistido da
+   * retenção de FALLBACK que cruza provider (re-check antes de abrir sessão).
+   * Opcional: fakes/testes antigos permanecem válidos; implementação deve
+   * retornar `null` quando não houver espera registrada.
+   */
+  getFallbackProviderHoldReason?(taskId: string): Promise<string | null>
+  /**
    * Checkpoints de clarificação. Quando presente (e o runner suporta
    * `resumeClarification`), uma resposta de clarificação retoma a análise na
    * sessão anterior em vez de reiniciar a investigação.
@@ -292,6 +300,7 @@ export class TaskCoordinator {
   private readonly analysisLeaseTtlMs: number
   private readonly deployLock?: { isDeployLocked(): Promise<boolean>; requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> }
   private readonly analysisCapacity?: { requeueForDeployRetry(message: QueueMessage, reason: string): Promise<void> }
+  private readonly getFallbackProviderHoldReason?: (taskId: string) => Promise<string | null>
   private readonly governedFailureHandler?: GovernedFailureHandler
   private readonly checkpoints?: ClarificationCheckpointStore
   private readonly resumeRejectionNotifier?: ResumeRejectionNotifier
@@ -314,6 +323,7 @@ export class TaskCoordinator {
     this.analysisLeaseTtlMs = config.analysisLeaseTtlMs ?? 90_000
     this.deployLock = config.deployLock
     this.analysisCapacity = config.analysisCapacity
+    this.getFallbackProviderHoldReason = config.getFallbackProviderHoldReason
     this.governedFailureHandler = config.governedFailureHandler
     this.checkpoints = config.checkpoints
     this.resumeRejectionNotifier = config.resumeRejectionNotifier
@@ -596,6 +606,30 @@ export class TaskCoordinator {
       }
       await this.recordEvent(task.taskId, 'analysis_failed', { executionId, attempt: analysisAttempt, final: finalAttempt, errorKind, error: errorMessage.slice(0, 1800) })
 
+      // task-p2-1381 subtarefa 1 — "Limites por provider": o runner sinaliza
+      // retenção de CAPACIDADE (não falha do trabalho) quando um candidato de
+      // fallback cruza para outro provider sem cota. Re-enfileira pelo mesmo
+      // caminho canônico do claim ('capacity_waiting'), com motivo persistido
+      // no chat da tarefa; nunca bloqueia nem consome tentativa.
+      if (error instanceof AnalystProviderCapacityHeldError) {
+        const deferCount = this.readCapacityDeferCount(message)
+        let holdDetail: string | null = null
+        try {
+          holdDetail = this.getFallbackProviderHoldReason ? await this.getFallbackProviderHoldReason(task.taskId) : null
+        } catch { /* espelho de chat jamais trava o requeue */ }
+        await this.log(operationId, sequence++, 'rejected', 'rejected', message, {
+          reasonCode: 'provider_limit_held',
+          result: { deferredReason: 'analysis_provider_capacity_held', ...(holdDetail ? { detail: holdDetail.slice(0, 500) } : {}) },
+        })
+        await this.recordEvent(task.taskId, 'capacity_waiting', {
+          reasonCode: 'provider_limit_held', deferredReason: 'analysis_provider_capacity_held', ...error.detail,
+          ...(deferCount === undefined ? {} : { deferCount }),
+        })
+        if (this.analysisCapacity ?? this.deployLock) {
+          await (this.analysisCapacity ?? this.deployLock)!.requeueForDeployRetry(message, 'analysis_provider_capacity_held')
+          return
+        }
+      }
       await this.log(operationId, sequence++, 'failed', 'failed', message, { result: { executionId, analysisAttempt, error: errorMessage }, reasonCode: 'analyst_failed' })
       await this.emit('ANALYSIS_FAILED', message, {
         executionId,

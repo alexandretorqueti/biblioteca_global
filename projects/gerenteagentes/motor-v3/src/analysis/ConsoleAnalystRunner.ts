@@ -6,6 +6,14 @@ import type { ClarificationResumeInput } from '../coordinator/ClarificationCheck
 import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
+import type { Pool as MySqlPool } from 'mysql2/promise'
+import {
+  AnalystProviderCapacityHeldError,
+  analystFallbackEffectiveProvider,
+  isCrossProviderFallback,
+  recheckAnalystFallbackCapacity,
+  type ProviderCapacityDecideFn,
+} from '../shared/providerCapacityWait.js'
 import { parseAnalystReply, type AnalysisOutcome } from './AnalystReply.js'
 import {
   buildAnalysisAcknowledgementCorrection,
@@ -90,6 +98,14 @@ export interface ConsoleAnalystRunnerConfig {
   workspacePathMapper?: (repoPath: string) => string | null
   modelResolver?: (task: TaskSnapshot) => Promise<string | undefined>
   modelChainResolver?: (task: TaskSnapshot) => Promise<readonly string[]>
+  /**
+   * task-p2-1381 subtarefa 1 — "Limites por provider": pool MySQL para o
+   * re-check transacional de capacidade antes do fallback cruzar provider.
+   * Quando ausente, o comportamento é idêntico ao legado (sem gate novo).
+   */
+  capacityPool?: MySqlPool
+  /** Injetável nos testes unitários; default chama `providerCapacityDecision`. */
+  decideCapacity?: ProviderCapacityDecideFn
   promptResolver?: AnalysisPromptResolver
   modelFailureRecorder?: (model: string, error: Error) => Promise<void>
   /** Roteia falhas H2/H3/H4 pelo catálogo quando a flag correspondente está ativa. */
@@ -123,6 +139,8 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
       workspacePathMapper: config.workspacePathMapper ?? mapHostRepoPathToContainer,
       modelResolver: config.modelResolver,
       modelChainResolver: config.modelChainResolver,
+      capacityPool: config.capacityPool,
+      decideCapacity: config.decideCapacity,
       promptResolver: config.promptResolver,
       modelFailureRecorder: config.modelFailureRecorder,
       governedFailureHandler: config.governedFailureHandler,
@@ -156,9 +174,22 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
       ? await this.config.modelChainResolver(task)
       : [await this.config.modelResolver?.(task)].filter((model): model is string => Boolean(model))
     const candidates = models.length > 0 ? models : [undefined]
+    // task-p2-1381 subtarefa 1 — "Limites por provider": candidatos cujo provider
+    // efetivo difere do reservado precisam re-verificar cota ANTES da sessão;
+    // se a cadeia inteira esgotar em saturação, propaga erro de CAPACIDADE para
+    // o coordinator re-enfileirar (nunca bloqueia nem consome tentativa).
+    const heldProviderLimits: Array<{ model: string | undefined; provider: string }> = []
     let lastError: Error | null = null
 
     for (const [index, model] of candidates.entries()) {
+      if (this.config.capacityPool && isCrossProviderFallback({ model }, task.reservedProvider)) {
+        const decisionResult = await this.checkCandidateCapacity(task, { model })
+        if (decisionResult === 'saturated') {
+          const effectiveProvider = analystFallbackEffectiveProvider({ model }) ?? ''
+          heldProviderLimits.push({ model, provider: effectiveProvider })
+          continue // sem cota → não abre sessão neste candidato; segue a cadeia
+        }
+      }
       let phase = 'create_session'
       const modelAttempt = index + 1
       let session: AnalystSession | undefined
@@ -237,6 +268,24 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         if (model && this.isModelUnavailable(lastError) && !governed?.handled) await this.config.modelFailureRecorder?.(model, lastError)
       }
     }
+    if (heldProviderLimits.length > 0) {
+      // Cadeia esgotada com ao menos um candidato cross-provider pulado por
+      // saturação: o resultado honesto é retenção de CAPACIDADE (capacity_wait),
+      // não uma falha do trabalho — mesmo quando um candidato anterior também
+      // falhou, pois nenhum ponto da cadeia tinha cota para rodar. O
+      // coordinator trata esta instância como requeue durável; a mensagem do
+      // último erro real vai no detalhe para diagnóstico.
+      const saturated = heldProviderLimits.map(h => `${h.model}@${h.provider}`).join(', ')
+      throw new AnalystProviderCapacityHeldError(
+        `fallback_analysis_provider_saturated: candidatos cross-provider sem cota (${saturated})`,
+        {
+          reasonCode: 'provider_limit_held',
+          deferredReason: 'analysis_provider_capacity_held',
+          heldCandidates: heldProviderLimits,
+          ...(lastError ? { lastErrorMessage: lastError.message.slice(0, 300) } : {}),
+        },
+      )
+    }
     throw lastError ?? new Error(`Nenhum modelo configurado para análise da tarefa ${task.taskId}`)
   }
 
@@ -245,6 +294,24 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
    * de produto. Falhe antes de resolver prompt ou criar sessão quando o
    * projeto ainda não foi materializado.
    */
+  /** Re-check transacional de um candidato antes de criar sessão (pool injetado). */
+  private async checkCandidateCapacity(task: TaskSnapshot, candidate: { model?: string | null }): Promise<'available' | 'saturated'> {
+    const pool = this.config.capacityPool!
+    let connection
+    try {
+      connection = await pool.getConnection()
+      await connection.beginTransaction()
+      return await recheckAnalystFallbackCapacity(connection, candidate, { decide: this.config.decideCapacity }) === 'saturated'
+        ? 'saturated'
+        : 'available'
+    } finally {
+      if (connection) {
+        try { await connection.commit() } catch { /* rollback implícito na liberação */ }
+        connection.release()
+      }
+    }
+  }
+
   private async preflightWorkspace(task: TaskSnapshot): Promise<void> {
     const workspace = (task.repoPath ?? '').trim()
     const fail = (reason: string): never => {
