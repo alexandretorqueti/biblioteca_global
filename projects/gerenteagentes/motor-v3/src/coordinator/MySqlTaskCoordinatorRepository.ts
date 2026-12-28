@@ -460,7 +460,12 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       const after = 'analyzing' as const
       await this.realtime.append(connection, row.id, before, { after })
       await connection.commit()
-      return true
+      // Bug A (task-p2-1387): devolve o MESMO par que foi gravado no UPDATE
+      // condicional acima (analysisProvider/analysisModel de
+      // selectProviderChainPair) — sem query nova e sem segunda leitura dentro
+      // da transação. Sem par selecionado, retorna o objeto com nulos (truthy,
+      // preserva `if (!claimed)` / `claimed ? 'succeeded' : 'rejected'`).
+      return { provider: analysisProvider, reservedModel: analysisModel }
     } catch (error) {
       await connection.rollback()
       throw error
