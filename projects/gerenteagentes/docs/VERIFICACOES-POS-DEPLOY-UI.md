@@ -275,6 +275,54 @@ processo morrer após o enfileiramento, `resumePendingRetries` re-dirige a linha
 em ≤ `MOTOR_POSTDEPLOY_RESUME_INTERVAL_MS` pelo predicate `HUMAN_REDO_SQL`
 decisão 8, sem intervenção manual.
 
+## Semântica de `status` na PRIMEIRA execução (task-p2-1385, subtarefa 1)
+
+**`running` = sessão do monitor iniciada — inclusive na 1ª rodada.**
+
+Antes: `claimVerification()` fazia `INSERT IGNORE` com `status='pending'` e a
+primeira execução NUNCA promovia a linha — só `claimRetryVerification()`
+(caminho de retry) fazia o CAS `pending→running`. Resultado visível: a tela
+mostrava o chip **Pendente** com a sessão do monitor viva; e, como
+`touchVerificationHeartbeat()` e `recordPostDeployIntent()` exigem
+`status='running'`, o heartbeat (30s) e a intenção de claim
+(`claim_execution_id` / `session_key_expected` /
+`intent_lease_expires_at`, migrations 0142/0143) nunca eram gravados na 1ª
+rodada.
+
+Agora `PostDeployVerifier` tem um método privado **`promotePendingToRunning(
+batchId, executionId)`** com o MESMO UPDATE CAS
+(`SET status='running', heartbeat_at=NOW(), updated_at=NOW()` + colunas de
+intenção, `WHERE batch_id=? AND status='pending'`), chamado por:
+
+- `handle()` — logo após `claimVerification()` retornar true (1ª rodada) e
+  **antes** de `logOperation`/`runVerification`; CAS sem linha (affectedRows=0)
+  ⇒ duplicata → skip `'postdeploy_already_claimed'` (caminho existente);
+- `claimRetryVerification()` — delega ao método (sem SQL duplicado).
+
+Consequências (todas cobertas pelos testes):
+
+- a linha fica `running` **no momento em que a execução do monitor começa**,
+  antes de qualquer veredito (chip "Em andamento" imediato na tela);
+- `touchVerificationHeartbeat` (renovação a cada 30s enquanto a lease está no
+  orçamento) e `recordPostDeployIntent` passam a casar na 1ª execução;
+- **`undoPendingClaim(batchId, executionId)`** — o undo das corridas de lane
+  (re-checagem em `handle()` e recusa do `registerMonitorExecution` em
+  `runVerification`) apaga `status='pending'` **OU**
+  (`status='running' AND claim_execution_id = <executionId desta execução>`);
+  **nunca** apaga linha de outra execução;
+- `ORPHAN_FIRST_RUN_SQL` (`status IN ('pending','running') AND retry_count=0`),
+  `resetStaleRunningVerification`, `STALE_RUNNING_HEARTBEAT_SQL`, `bootScan`,
+  `resumePendingRetries` e `rescueOrphanVerdict` continuam cobrindo a 1ª
+  rodada — `rescueOrphanVerdict` (exige `running`) passa a casar já na
+  primeira execução (comportamento desejado).
+
+Teste de regressão dedicado:
+`projects/gerenteagentes/motor-v3/test/postdeploy-first-run-running-mysql.test.ts`
+(MySQL real, scratch) — (a) 1ª rodada deixa a linha `running` antes do
+veredito com heartbeat/`claim_execution_id`; (b) duplicata não re-executa;
+(c) undo apaga só a linha da própria execução; (d) heartbeat renovado +
+intenção gravada; (e) `ORPHAN_FIRST_RUN_SQL` cobre a 1ª rodada.
+
 ## Arquivos
 
 - `projects/gerenteagentes/api/gerenteagentes.service.ts` —
@@ -285,7 +333,11 @@ decisão 8, sem intervenção manual.
   `motor-v3/verificacoes-pos-deploy` e `motor-v3/verificacoes-pos-deploy/:id`.
 - `projects/gerenteagentes/motor-v3/src/monitor/PostDeployVerifier.ts` —
   predicate `HUMAN_REDO_SQL` + inclusão nos dois WHEREs do
-  `resumePendingRetries` (subtarefa 2383); restante inalterado.
+  `resumePendingRetries` (subtarefa 2383); `promotePendingToRunning` +
+  promoção na 1ª rodada em `handle()` + `undoPendingClaim` com escopo de
+  execução (task-p2-1385, subtarefa 1).
+- `projects/gerenteagentes/motor-v3/test/postdeploy-first-run-running-mysql.test.ts`
+  — regressão da semântica `running` na 1ª rodada (task-p2-1385, subtarefa 1).
 - `projects/gerenteagentes/motor-v3/test/postdeploy-human-redo-refazer-mysql.test.ts`
 
 ## Validação ponta-a-ponta (subtarefa 2385, 2026-12-25)
