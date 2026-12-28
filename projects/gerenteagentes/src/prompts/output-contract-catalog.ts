@@ -22,6 +22,31 @@ const subtask = {
   },
 }
 
+/**
+ * Subtarefa do contrato de REVISÃO de plano (chave `analista.revisao_plano`).
+ * Espelha `subtask` acima com duas diferenças: `completion_kind` passa a ser
+ * obrigatório (enum fechado de `CompletionKind` em motor-v3/src/analysis/AnalystReply.ts)
+ * e `justificativa` é opcional — presente somente quando o revisor alterou a item.
+ * NÃO reutilizar nem alterar `subtask`: o contrato `analista.plano_ou_perguntas`
+ * deve permanecer byte-idêntico (fora de escopo da funcionalidade 9).
+ */
+const planReviewSubtask = {
+  type: "object",
+  additionalProperties: false,
+  required: ["seq", "titulo", "scope", "acceptance_criteria", "deliverables", "requirements_covered", "depends_on", "completion_kind"],
+  properties: {
+    seq: { type: "integer", minimum: 1 },
+    titulo: { type: "string", minLength: 1 },
+    scope: { type: "string", minLength: 1 },
+    acceptance_criteria: { type: "array", minItems: 1, items: { type: "string" } },
+    deliverables: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+    requirements_covered: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+    depends_on: { type: "array", items: { type: "integer", minimum: 1 } },
+    completion_kind: { enum: ["code_change", "analysis", "no_code_change", "external_operation"] },
+    justificativa: { type: "string", description: "Obrigatório apenas em subtarefas alteradas/criadas/divididas pelo revisor; curto e objetivo" },
+  },
+}
+
 /** Slug kebab-case de funcionalidade — mesmo padrão da entidade `funcionalidades` (task-p2-1363). */
 const FUNCIONALIDADE_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/
 
@@ -69,6 +94,66 @@ export const OUTPUT_CONTRACT_CATALOG: readonly OutputContractDefault[] = [
     },
     example: { kind: "verification", verdict: "Confirmado", summary: "Avaliacao concluida diretamente pelo Analista.", evidence: ["Comando ou artefato consultado"] },
     instructions: 'Responda somente com JSON. Para tarefa do tipo verificacao clara, faça a verificação diretamente, sem criar subtarefas: use {"kind":"verification","verdict":"...","summary":"...","evidence":["..."]}. Se faltar decisão ou houver ambiguidade, use {"kind":"perguntas","resumo":"...","perguntas":["..."]}. Para os demais tipos, um plano exige subtarefas detalhadas e os campos requirements e coverage.',
+  },
+  {
+    key: "analista.revisao_plano",
+    title: "Plano revisado pelo revisor de plano",
+    description: "Resposta do revisor da etapa de revisão do plano (funcionalidade 9 — revisao-de-plano-analista): o plano COMPLETO do analista devolvido idêntico ou revisado (mais/menos subtarefas). Só após esta resposta o motor materializa as subtarefas.",
+    schema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["subtarefas", "requirements", "coverage", "estrategia", "resumo_alteracoes"],
+      properties: {
+        subtarefas: { type: "array", minItems: 1, maxItems: 20, items: planReviewSubtask },
+        requirements: { type: "array", minItems: 1, items: { type: "object", additionalProperties: false, required: ["id", "description"], properties: { id: { type: "string", pattern: "^REQ-[A-Z0-9_-]+$" }, description: { type: "string", minLength: 1 } } } },
+        coverage: { type: "array", minItems: 1, items: { type: "object", additionalProperties: false, required: ["requirement", "covered_by"], properties: { requirement: { type: "string" }, covered_by: { type: "array", minItems: 1, items: { type: "integer", minimum: 1 } } } } },
+        estrategia: {
+          type: "object",
+          additionalProperties: false,
+          required: ["invariantes", "artefatos_compartilhados", "ordem_de_execucao"],
+          properties: {
+            invariantes: { type: "array", items: { type: "string" } },
+            artefatos_compartilhados: { type: "array", items: { type: "string" } },
+            ordem_de_execucao: { type: "array", items: { type: "integer", minimum: 1 } },
+          },
+        },
+        resumo_alteracoes: { type: "string", description: "Sempre presente: 'nenhuma' quando o plano foi devolvido sem alterações" },
+      },
+    },
+    example: {
+      subtarefas: [
+        {
+          seq: 1,
+          titulo: "Criar migration do contrato de revisão",
+          scope: "Adicionar migration idempotente registrando o contrato analista.revisao_plano em prompts_contratos/prompts_contratos_versoes.",
+          acceptance_criteria: ["Migration aplicada sem erro", "Reexecução do seed não duplica versão"],
+          deliverables: ["migration 0149"],
+          requirements_covered: ["REQ-F-001"],
+          depends_on: [],
+          completion_kind: "code_change",
+        },
+        {
+          seq: 2,
+          titulo: "Validar revisão ponta a ponta",
+          scope: "Executar a sessão de revisão com plano de exemplo e conferir o JSON devolvido contra o contrato.",
+          acceptance_criteria: ["Plano devolvido valida no contrato", "Plano correto é devolvido sem alterações"],
+          deliverables: ["teste de contrato"],
+          requirements_covered: ["REQ-F-001"],
+          depends_on: [1],
+          completion_kind: "analysis",
+          justificativa: "Dividida do item anterior para isolar a validação do contrato.",
+        },
+      ],
+      requirements: [{ id: "REQ-F-001", description: "Contrato de saída da revisão de plano publicado e validado" }],
+      coverage: [{ requirement: "REQ-F-001", covered_by: [1, 2] }],
+      estrategia: {
+        invariantes: ["Contrato analista.plano_ou_perguntas permanece inalterado"],
+        artefatos_compartilhados: ["output-contract-catalog.ts"],
+        ordem_de_execucao: [1, 2],
+      },
+      resumo_alteracoes: "Plano devolvido sem alterações: o revisor confirmou o plano do analista.",
+    },
+    instructions: 'Responda somente com JSON, sem comentários nem texto ao redor, no contrato do revisor de plano: {"subtarefas":[{"seq":1,"titulo":"...","scope":"...","acceptance_criteria":["..."],"deliverables":["..."],"requirements_covered":["REQ-..."],"depends_on":[],"completion_kind":"code_change|analysis|no_code_change|external_operation","justificativa":"somente em item alterado"}],"requirements":[{"id":"REQ-...","description":"..."}],"coverage":[{"requirement":"REQ-...","covered_by":[1]}],"estrategia":{"invariantes":["..."],"artefatos_compartilhados":["..."],"ordem_de_execucao":[1]},"resumo_alteracoes":"..."}. Devolva o plano COMPLETO revisado no MESMO schema recebido: se o plano estiver correto, devolva-o EXATAMENTE igual (resposta válida e esperada) e use "nenhuma" em resumo_alteracoes. Regras: entre 1 e 20 subtarefas (no máximo 20, no mínimo 1); seq inteiros a partir de 1, estritamente crescentes e sem buracos; depends_on só aponta para seq anteriores (sem ciclo); completion_kind obrigatório em toda subtarefa, um de code_change, analysis, no_code_change, external_operation; justificativa curta apenas nas subtarefas alteradas; resumo_alteracoes sempre presente. NÃO crie subtarefa que não decorra do pedido original.',
   },
   {
     key: "geracao.plano_ou_perguntas",
