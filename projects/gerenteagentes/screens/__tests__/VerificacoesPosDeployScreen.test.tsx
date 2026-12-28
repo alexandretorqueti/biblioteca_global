@@ -648,3 +648,74 @@ describe("VerificacoesPosDeployScreen — botão Refazer (subtarefa 2384)", () =
     expect(screen.getByTestId("vpd-refazer-433")).not.toBeDisabled()
   })
 })
+
+// ============================================================================
+// Seção 'Tarefas corretivas' (tarefa task-p2-1376, subtarefa 2432): o Monitor
+// cria tarefas corretivas para lotes incongruentes; a tela de verificações
+// pós-deploy exibe id + título (`#<id> · <external_id> — <titulo>`) no detalhe.
+// Estado vazio explícito quando incongruente sem corretivas; payload antigo
+// sem o campo tolerado sem crash.
+// ============================================================================
+describe("VerificacoesPosDeployScreen — seção Tarefas corretivas", () => {
+  const linhaIncongruente = { ...verificacaoConsistente, id: 450, status: "incongruent" }
+
+  it("detalhe incongruente exibe as 2 tarefas corretivas com id e título", async () => {
+    const detalheComCorretivas = {
+      ...linhaIncongruente,
+      tarefasCorretivas: [
+        { id: 1300, external_id: "postdeploy-aabbccdd-1290-high-1765637039001", titulo: "Correção pós-deploy (high)" },
+        { id: 1301, external_id: "postdeploy-aabbccdd-1290-low-1765637040002", titulo: "Correção pós-deploy (low)" },
+      ],
+    }
+    DETALHES["450"] = detalheComCorretivas as unknown as Record<string, unknown>
+    listaExtra = [linhaIncongruente]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-linha-450"))
+
+    const secao = await screen.findByTestId("vpd-tarefas-corretivas")
+    expect(within(secao).getByTestId("vpd-corretiva-1300")).toHaveTextContent(
+      "#1300 · postdeploy-aabbccdd-1290-high-1765637039001 — Correção pós-deploy (high)",
+    )
+    expect(within(secao).getByTestId("vpd-corretiva-1301")).toHaveTextContent(
+      "#1301 · postdeploy-aabbccdd-1290-low-1765637040002 — Correção pós-deploy (low)",
+    )
+  })
+
+  it("incongruente sem corretivas exibe estado vazio explícito", async () => {
+    const detalheSemCorretivas = { ...linhaIncongruente, id: 451, tarefasCorretivas: [] }
+    DETALHES["451"] = detalheSemCorretivas as unknown as Record<string, unknown>
+    listaExtra = [{ ...linhaIncongruente, id: 451 }]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-linha-451"))
+
+    const secao = await screen.findByTestId("vpd-tarefas-corretivas")
+    expect(within(secao).getByTestId("vpd-corretivas-vazio")).toHaveTextContent(
+      "Nenhuma tarefa corretiva registrada para esta verificação",
+    )
+  })
+
+  it("registro antigo sem o campo não crasha e não mostra a seção (não incongruente)", async () => {
+    // payload em voo durante deploy: sem `tarefasCorretivas` — consistente.
+    const detalheAntigo = { ...detalheConsistente, id: 452 }
+    delete (detalheAntigo as Record<string, unknown>).tarefasCorretivas
+    DETALHES["452"] = detalheAntigo as unknown as Record<string, unknown>
+    listaExtra = [{ ...verificacaoConsistente, id: 452 }]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    await user.click(await screen.findByTestId("vpd-linha-452"))
+
+    await waitFor(() => {
+      expect(chamadas.some(c => c.path === "/gerenteagentes/motor-v3/verificacoes-pos-deploy/452")).toBe(true)
+    })
+    const detalhe = screen.getByTestId("vpd-detalhe")
+    expect(within(detalhe).queryByTestId("vpd-tarefas-corretivas")).not.toBeInTheDocument()
+  })
+})

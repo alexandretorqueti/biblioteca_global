@@ -44,6 +44,12 @@ type Verdict = {
   healedNote?: unknown
 }
 type TarefaLote = { id?: unknown; external_id?: unknown; titulo?: unknown }
+/**
+ * Tarefa corretiva criada pelo Monitor para um lote incongruente
+ * (`tarefasCorretivas` do detalhe — campo ADITIVO da API, sempre presente;
+ * ausente em payloads antigos em voo durante deploy → tolerado).
+ */
+type TarefaCorretiva = { id?: unknown; external_id?: unknown; titulo?: unknown }
 type VerificacaoLista = {
   id?: unknown
   batch_id?: unknown
@@ -69,6 +75,7 @@ type VerificacaoDetalhe = VerificacaoLista & {
   manual?: unknown
   consoleSession?: unknown
   mission?: unknown
+  tarefasCorretivas?: TarefaCorretiva[] | null
   base_branch?: unknown
   expected_commit?: unknown
   batch_started_at?: unknown
@@ -274,6 +281,58 @@ function rotuloTarefa(tarefa: TarefaLote): string {
   const externalId = texto(tarefa.external_id)
   const titulo = texto(tarefa.titulo)
   return externalId === "--" ? titulo : `${titulo} · ${externalId}`
+}
+
+/**
+ * Seção 'Tarefas corretivas' (tarefa task-p2-1376, subtarefa 2432):
+ * id + título das tarefas que o Monitor criou para um veredito incongruente.
+ *
+ * Regras de exibição:
+ * - aparece quando status='incongruent' OU `tarefasCorretivas` não-vazio;
+ * - payload antigo sem o campo → array vazio tolerado (sem crash);
+ * - incongruente sem corretivas → estado vazio explícito.
+ */
+function SecaoTarefasCorretivas({ detail }: { detail: VerificacaoDetalhe }): ReactNode {
+  // snake_case com fallback camelCase (mesmo padrão de leitura da tela).
+  const bruto = campo(detail as Row, "tarefas_corretivas", "tarefasCorretivas")
+  const lista = Array.isArray(bruto) ? bruto.filter((item): item is TarefaCorretiva => Boolean(item) && typeof item === "object") : []
+  const incongruente = String(campo(detail as Row, "status", "status") ?? "") === "incongruent"
+
+  if (!incongruente && lista.length === 0) return null
+
+  return (
+    <Box data-testid="vpd-tarefas-corretivas">
+      <Typography variant="subtitle2">Tarefas corretivas ({lista.length})</Typography>
+      {lista.length === 0 ? (
+        <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }} data-testid="vpd-corretivas-vazio">
+          Nenhuma tarefa corretiva registrada para esta verificação.
+        </Typography>
+      ) : (
+        <Stack spacing={0.5} sx={{ mt: 0.5 }}>
+          {lista.map((corretiva, cIndex) => {
+            const id = campo(corretiva as Row, "id", "id")
+            const externalId = texto(campo(corretiva as Row, "external_id", "externalId"))
+            const titulo = texto(campo(corretiva as Row, "titulo", "title"))
+            // Formato sugerido pela subtarefa: `#<id> · <external_id> — <titulo>`;
+            // campos ausentes caem no '--' padrão de texto() sem quebrar o rótulo.
+            const rotulo = `#${texto(id)} · ${externalId} — ${titulo}`
+            return id === null || id === undefined || id === "" ? (
+              <Typography key={cIndex} variant="body2">{rotulo}</Typography>
+            ) : (
+              <Button
+                key={cIndex}
+                size="small"
+                data-testid={`vpd-corretiva-${id}`}
+                onClick={() => abrirTarefaNoMapa(id)}
+              >
+                {rotulo}
+              </Button>
+            )
+          })}
+        </Stack>
+      )}
+    </Box>
+  )
 }
 
 /** Tela "Verificações pós-deploy" (tela-verificacoes-posdeploy-20261215): veredito do Monitor. */
@@ -606,6 +665,8 @@ export default function VerificacoesPosDeployScreen(
                   <Typography variant="body2" color="text.secondary">--</Typography>
                 )}
               </Box>
+
+              <SecaoTarefasCorretivas detail={detail} />
 
               <Divider />
               <Box>
