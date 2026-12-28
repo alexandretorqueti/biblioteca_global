@@ -413,6 +413,17 @@ describe('GerenteAgentesService — verificações pós-deploy (motor-v3/verific
     const queryCorretivas = chamadas.find((c) => /FROM\s+tarefas\s+t/i.test(c.sql) && /LIKE/i.test(c.sql));
     expect(queryCorretivas).toBeDefined();
     const sqlNorm = queryCorretivas!.sql.replace(/\s+/g, ' ');
+    // Regressão 500 (GET motor-v3/verificacoes-pos-deploy/:id): a SQL da query
+    // de corretivas PRECISA começar com SELECT — o template que monta a instrução
+    // já emitiu apenas a lista de colunas e o MySQL respondeu "Failed query".
+    // O mock despacha por regex sobre tabelas/predicados sem validar o verbo,
+    // então este assert é a única barreira contra regressão desse shape malformado.
+    expect(/^SELECT\b/i.test(sqlNorm.trim())).toBe(true);
+    // Lista de colunas canônica (VERIFICACOES_TAREFAS_COLUNAS no service):
+    // id + external_id resolvido via COALESCE(NULLIF(...), CAST(id AS CHAR)) + titulo.
+    expect(sqlNorm).toContain('t.`id`');
+    expect(sqlNorm).toContain("COALESCE(NULLIF(t.`external_id`, ''), CAST(t.`id` AS CHAR)) AS `external_id`");
+    expect(sqlNorm).toContain('t.`titulo`');
     expect(sqlNorm).toContain('ORDER BY t.created_at DESC, t.id DESC');
     expect(sqlNorm).not.toMatch(/SELECT \*/i);
     // O padrão LIKE é parâmetro vinculado `postdeploy-<hash8>-%` — tarefas de
@@ -463,12 +474,23 @@ describe('GerenteAgentesService — verificações pós-deploy (motor-v3/verific
   });
 
   it('somente SELECT: nenhuma chamada de escrita nas rotas', async () => {
+    // Regressão do defeito 500 em GET motor-v3/verificacoes-pos-deploy/:id:
+    // a rota de DETALHE precisa estar coberta — o mock despacha por regex sem
+    // validar verbo e só um assert sobre TODAS as chamadas pega SQL que não
+    // começa com SELECT. Fixture completa exercita corretivas + lote.
     const { service, execute } = novoServicoComDb({
       total: 1,
-      verificacoes: [linhaVerificacao],
-      tarefasLote: [],
+      verificacoes: [{ ...linhaVerificacao, status: 'incongruent' }],
+      tarefasLote: [
+        { batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' },
+      ],
+      tarefasCorretivas: [
+        { id: 1300, external_id: `postdeploy-${HASH8_BATCH_A}-1290-high-1765637039001`, titulo: 'Correção pós-deploy (high)' },
+      ],
     });
     await service.listarVerificacoesPosDeploy({ status: 'pending' });
+    await service.detalharVerificacaoPosDeploy(431);
+    expect(execute.mock.calls.length).toBeGreaterThan(4); // listagem + detalhe (verificação, lote, corretivas)
     for (const chamada of execute.mock.calls) {
       const sql = queryParaInfo(chamada[0]).sql.replace(/\s+/g, ' ').trim().toUpperCase();
       expect(sql.startsWith('SELECT')).toBe(true);
