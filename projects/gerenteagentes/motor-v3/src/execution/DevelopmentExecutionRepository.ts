@@ -1910,6 +1910,9 @@ export class MySqlDevelopmentExecutionRepository {
     // claim (verdade da reserva), não apenas o prefixo do modelo da sessão —
     // modelos sem prefixo (ex.: `qwen4-35b-a3b` no vllm) só têm provider na
     // coluna `subtarefas.provider` (spec politica-capacidade-provider.md).
+    // Varredura do Bug B (tarefa fix-analyst-reserva-pre-claim, subtarefa 2):
+    // precedência input.provider → subtarefas.provider → prefixo já atende o
+    // modelo de nome puro; `providerFromModel` fica só como último recurso.
     const provider = input.provider ?? await this.subtaskProvider(input.subtaskId) ?? providerFromModel(input.model ?? null)
     await this.pool.query(
       `INSERT INTO motor_active_executions
@@ -1939,7 +1942,8 @@ export class MySqlDevelopmentExecutionRepository {
     const ttlSeconds = Math.max(1, Math.ceil(ttlMs / 1000))
     // Fallback do runner pode trocar de modelo no meio do attempt: quando o
     // modelo novo tem prefixo `org/model`, o provider efetivo acompanha; sem
-    // prefixo, COALESCE preserva o provider registrado no lease.
+    // prefixo, COALESCE preserva o provider registrado no lease (Bug B — idem:
+    // o par do payload prevalece; prefixo é último recurso).
     const effectiveProvider = provider ?? providerFromModel(model ?? null)
     await this.pool.query(
       `UPDATE motor_active_executions

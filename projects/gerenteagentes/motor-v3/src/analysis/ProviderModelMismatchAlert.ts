@@ -27,6 +27,15 @@ export interface ProviderModelMismatchInput {
   /** Modelo efetivo com o qual a sessão de análise foi criada. */
   effectiveModel?: string | null
   /**
+   * Provider do PAR efetivo (coluna `project_model_selection.provider`),
+   * resolvido pelo wiring de `onSessionCreated` — Bug B (tarefa
+   * fix-analyst-reserva-pre-claim, subtarefa 2). Quando informado tem
+   * prioridade sobre a derivação pelo prefixo `org/model`; é o único jeito de
+   * comparar reserva × efetivo em modelos de nome puro (`qwen4-35b-a3b-cpu`),
+   * onde `providerFromModel` devolve null. Omitido → comportamento legado.
+   */
+  effectiveProvider?: string | null
+  /**
    * Provider reservado capturado ANTES da persistência do par efetivo
    * (task-p2-1381 subtarefa 2 — "Limites por provider"). Quando informado
    * (mesmo `null`), o alerta compara reserva × par efetivo persistido sem
@@ -64,7 +73,7 @@ export function createAnalystProviderModelMismatchAlert(
   return async (input) => {
     try {
       const effectiveModel = String(input.effectiveModel ?? '').trim()
-      const effectiveProvider = providerFromModel(effectiveModel)
+      const effectiveProvider = String(input.effectiveProvider ?? '').trim() || providerFromModel(effectiveModel)
       if (!effectiveProvider) return null
       // task-p2-1381 subtarefa 2: parâmetro explícito tem prioridade sobre a
       // leitura do fato (o fato já pode carregar o par efetivo persistido).
