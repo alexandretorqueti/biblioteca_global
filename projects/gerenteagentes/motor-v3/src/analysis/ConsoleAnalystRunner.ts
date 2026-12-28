@@ -12,8 +12,10 @@ import {
   analystFallbackEffectiveProvider,
   isCrossProviderFallback,
   recheckAnalystFallbackCapacity,
+  type AnalystFallbackCandidatePair,
   type ProviderCapacityDecideFn,
 } from '../shared/providerCapacityWait.js'
+import type { AnalystChainPair } from './AnalystModelChain.js'
 import { parseAnalystReply, type AnalysisOutcome } from './AnalystReply.js'
 import {
   buildAnalysisAcknowledgementCorrection,
@@ -87,6 +89,14 @@ export interface AnalystSessionAuditContext {
   analysisAttemptId: string
   modelAttempt: number
   model?: string
+  /**
+   * Provider do PAR da cadeia para o modelo executado (coluna
+   * `project_model_selection.provider`, ou prefixo `org/model` no fluxo
+   * legado). Bug B (tarefa fix-analyst-reserva-pre-claim, subtarefa 2): sem
+   * ele uma sessão em `qwen4-35b-a3b-cpu` não tem provider derivável e o par
+   * efetivo nunca é persistido. Ausente quando a cadeia não veio em pares.
+   */
+  provider?: string
   phase: string
   messageKey?: string
 }
@@ -98,6 +108,16 @@ export interface ConsoleAnalystRunnerConfig {
   workspacePathMapper?: (repoPath: string) => string | null
   modelResolver?: (task: TaskSnapshot) => Promise<string | undefined>
   modelChainResolver?: (task: TaskSnapshot) => Promise<readonly string[]>
+  /**
+   * Bug B (tarefa fix-analyst-reserva-pre-claim, subtarefa 2): resolvedor de
+   * PARES (modelo+provider) da cadeia. Tem precedência sobre
+   * `modelChainResolver` quando presente — modelos de nome puro
+   * (`qwen4-35b-a3b-cpu`) só têm provider na coluna
+   * `project_model_selection.provider`, e sem o par o re-check cross-provider
+   * (`isCrossProviderFallback`) fica inoperante. Ausente → comportamento
+   * legado idêntico (cadeia de nomes, provider derivado do prefixo).
+   */
+  modelChainPairResolver?: (task: TaskSnapshot) => Promise<readonly AnalystChainPair[]>
   /**
    * task-p2-1381 subtarefa 1 — "Limites por provider": pool MySQL para o
    * re-check transacional de capacidade antes do fallback cruzar provider.
@@ -139,6 +159,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
       workspacePathMapper: config.workspacePathMapper ?? mapHostRepoPathToContainer,
       modelResolver: config.modelResolver,
       modelChainResolver: config.modelChainResolver,
+      modelChainPairResolver: config.modelChainPairResolver,
       capacityPool: config.capacityPool,
       decideCapacity: config.decideCapacity,
       promptResolver: config.promptResolver,
@@ -170,10 +191,17 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     const resolvedPrompt = this.config.promptResolver
       ? await this.config.promptResolver.resolve(task, executionId, context)
       : { text: `${this.prompt(task, context.descriptionReference)}\n\n${context.confirmation}`, contractText: '', contractSchema: undefined }
-    const models = this.config.modelChainResolver
-      ? await this.config.modelChainResolver(task)
-      : [await this.config.modelResolver?.(task)].filter((model): model is string => Boolean(model))
-    const candidates = models.length > 0 ? models : [undefined]
+    const modelChainPairs = this.config.modelChainPairResolver ? await this.config.modelChainPairResolver(task) : null
+    let candidates: AnalystFallbackCandidatePair[]
+    if (modelChainPairs && modelChainPairs.length > 0) {
+      candidates = modelChainPairs.map(pair => ({ model: pair.model, provider: pair.provider ?? null }))
+    } else {
+      const models = this.config.modelChainResolver
+        ? await this.config.modelChainResolver(task)
+        : [await this.config.modelResolver?.(task)].filter((model): model is string => Boolean(model))
+      const list: ReadonlyArray<string | undefined> = models.length > 0 ? [...models] : [undefined]
+      candidates = list.map(model => ({ model: model ?? null, provider: null }))
+    }
     // task-p2-1381 subtarefa 1 — "Limites por provider": candidatos cujo provider
     // efetivo difere do reservado precisam re-verificar cota ANTES da sessão;
     // se a cadeia inteira esgotar em saturação, propaga erro de CAPACIDADE para
@@ -181,11 +209,13 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     const heldProviderLimits: Array<{ model: string | undefined; provider: string }> = []
     let lastError: Error | null = null
 
-    for (const [index, model] of candidates.entries()) {
-      if (this.config.capacityPool && isCrossProviderFallback({ model }, task.reservedProvider)) {
-        const decisionResult = await this.checkCandidateCapacity(task, { model })
+    for (const [index, candidate] of candidates.entries()) {
+      const model = candidate.model ?? undefined
+      const pair = { model: candidate.model, provider: candidate.provider ?? null }
+      if (this.config.capacityPool && isCrossProviderFallback(pair, task.reservedProvider)) {
+        const decisionResult = await this.checkCandidateCapacity(task, pair)
         if (decisionResult === 'saturated') {
-          const effectiveProvider = analystFallbackEffectiveProvider({ model }) ?? ''
+          const effectiveProvider = analystFallbackEffectiveProvider(pair) ?? ''
           heldProviderLimits.push({ model, provider: effectiveProvider })
           continue // sem cota → não abre sessão neste candidato; segue a cadeia
         }
@@ -196,7 +226,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
       let sequence = 0
       let lastMessageKey: string | undefined
       const audit = (currentPhase: string, messageKey?: string): AnalystSessionAuditContext => ({
-        taskId: task.taskId, executionId, analysisAttemptId, modelAttempt, ...(model ? { model } : {}), phase: currentPhase, ...(messageKey ? { messageKey } : {}),
+        taskId: task.taskId, executionId, analysisAttemptId, modelAttempt, ...(model ? { model } : {}), ...(pair.provider ? { provider: pair.provider } : {}), phase: currentPhase, ...(messageKey ? { messageKey } : {}),
       })
       const send = async (currentPhase: string, message: string): Promise<void> => {
         const messageKey = `${analysisAttemptId}:${modelAttempt}:${++sequence}`
@@ -295,7 +325,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
    * projeto ainda não foi materializado.
    */
   /** Re-check transacional de um candidato antes de criar sessão (pool injetado). */
-  private async checkCandidateCapacity(task: TaskSnapshot, candidate: { model?: string | null }): Promise<'available' | 'saturated'> {
+  private async checkCandidateCapacity(task: TaskSnapshot, candidate: AnalystFallbackCandidatePair): Promise<'available' | 'saturated'> {
     const pool = this.config.capacityPool!
     let connection
     try {

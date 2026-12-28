@@ -148,7 +148,7 @@ describe('gate de prioridade do claim de análise (tarefa com funcionalidade vs.
 
   it('sem waiters: tarefa com funcionalidade claima normalmente (comportamento atual preservado)', async () => {
     const { connection, calls } = connectionMock(lockedRow(), { waiters: [] })
-    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
     expect(capacityWaitUpdate(calls)).toBeUndefined()
   })
 
@@ -156,7 +156,7 @@ describe('gate de prioridade do claim de análise (tarefa com funcionalidade vs.
     const { connection } = connectionMock(lockedRow(), {
       waiters: [{ ...liveWaiter, minutesSinceUpdate: 41 }],
     })
-    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
   })
 
   it('waiter pausado, bloqueado, terminal, em análise ativa, com funcionalidade ou em espera dev não seguram a vaga', async () => {
@@ -171,7 +171,7 @@ describe('gate de prioridade do claim de análise (tarefa com funcionalidade vs.
     ]
     for (const [label, waiter] of variants) {
       const { connection } = connectionMock(lockedRow(), { waiters: [waiter] })
-      await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1'), `waiter ${label}`).resolves.toBe(true)
+      await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1'), `waiter ${label}`).resolves.toEqual({ provider: null, reservedModel: null })
     }
   })
 
@@ -179,7 +179,7 @@ describe('gate de prioridade do claim de análise (tarefa com funcionalidade vs.
     const { connection, calls } = connectionMock(lockedRow({ funcionalidade_id: null }), {
       waiters: [liveWaiter],
     })
-    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
     expect(calls.some(call => call.sql.includes('FROM tarefas t2'))).toBe(false)
     expect(calls.some(call => call.sql.includes('SET analysis_started_at = NOW()'))).toBe(true)
   })
@@ -188,7 +188,7 @@ describe('gate de prioridade do claim de análise (tarefa com funcionalidade vs.
     const { connection } = connectionMock(lockedRow(), {
       waiters: [{ ...liveWaiter, reasonCode: null }],
     })
-    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repositoryWith(connection).claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
   })
 
   it('gate roda por último: limite global real tem precedência e é registrado como global_limit', async () => {

@@ -16,7 +16,7 @@
  *   sucesso; 409/404/rede com mensagem amigável sem crash
  */
 import { describe, expect, it, beforeEach, vi } from "vitest"
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import "@testing-library/jest-dom/vitest"
 import VerificacoesPosDeployScreen from "../VerificacoesPosDeployScreen"
@@ -717,5 +717,158 @@ describe("VerificacoesPosDeployScreen — seção Tarefas corretivas", () => {
     })
     const detalhe = screen.getByTestId("vpd-detalhe")
     expect(within(detalhe).queryByTestId("vpd-tarefas-corretivas")).not.toBeInTheDocument()
+  })
+})
+
+// ============================================================================
+// Auto-refresh da lista (task-p2-1385, subtarefa 2): polling de 20s enquanto
+// houver linha pending/running; sem linha transitória, nada de request
+// periódico; um ciclo em voo inibe o seguinte; refresh silencioso preserva
+// filtros e dados em caso de falha; timer limpo no unmount.
+// ============================================================================
+describe("VerificacoesPosDeployScreen — auto-refresh (task-p2-1385)", () => {
+  const ITEM_PENDENTE = { ...verificacaoConsistente, id: 480, status: "pending" }
+
+  /**
+   * Monta um bundle com listagem controlada pelo teste. `responder` recebe o
+   * número da chamada (1 = carga inicial do mount) e devolve a resposta.
+   */
+  function bundleControllado(
+    responder: (n: number, query: Record<string, unknown>) => Promise<unknown>,
+  ): { bundle: unknown; chamadasLista: number[] } {
+    const contagem: number[] = []
+    const bundle = {
+      http: {
+        request: (method: string, path: string, opts?: { query?: Record<string, unknown> }) => {
+          chamadas.push({ method, path, opts })
+          if (method === "GET" && path === "/gerenteagentes/motor-v3/verificacoes-pos-deploy") {
+            contagem.push(1)
+            return responder(contagem.length, opts?.query ?? {})
+          }
+          return Promise.resolve({})
+        },
+      },
+    }
+    return { bundle, chamadasLista: contagem }
+  }
+
+  it("(a) com linha pending, liga o polling de 20s e a tela vira 'Em execução' sem reload", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { bundle, chamadasLista } = bundleControllado((n) => {
+        if (n === 1) return Promise.resolve({ items: [ITEM_PENDENTE], total: 1, page: 1, pageSize: 20 })
+        return Promise.resolve({
+          items: [{ ...ITEM_PENDENTE, status: "running" }],
+          total: 1,
+          page: 1,
+          pageSize: 20,
+        })
+      })
+      globalThis.__bundleFalso = bundle
+
+      render(<VerificacoesPosDeployScreen />)
+      // carga inicial do mount (promessa resolvida já no primeiro tick)
+      await screen.findByTestId("vpd-status-pending")
+
+      // antes de 20s: nenhum request periódico
+      await act(async () => { await vi.advanceTimersByTimeAsync(19_000) })
+      expect(chamadasLista.length).toBe(1)
+
+      // aos 20s: refresh automático → status vira 'Em execução'
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000) })
+      expect(await screen.findByTestId("vpd-status-running")).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("(b) com todas as linhas terminais, o polling não faz request periódico", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { bundle, chamadasLista } = bundleControllado(() =>
+        Promise.resolve({ items: [verificacaoConsistente, verificacaoRasgada], total: 2, page: 1, pageSize: 20 }),
+      )
+      globalThis.__bundleFalso = bundle
+
+      render(<VerificacoesPosDeployScreen />)
+      await screen.findByTestId("vpd-linha-430")
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(65_000) })
+      expect(chamadasLista.length).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("(c) limpa o intervalo no unmount (sem request depois de desmontar)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { bundle, chamadasLista } = bundleControllado(() =>
+        Promise.resolve({ items: [ITEM_PENDENTE], total: 1, page: 1, pageSize: 20 }),
+      )
+      globalThis.__bundleFalso = bundle
+
+      const vista = render(<VerificacoesPosDeployScreen />)
+      await screen.findByTestId("vpd-status-pending")
+
+      vista.unmount()
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+      expect(chamadasLista.length).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("(d) refresh não sobrescreve filtros aplicados e ignora ciclo sobreposto", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      let liberarSegunda: (valor: unknown) => void = () => undefined
+      const { bundle, chamadasLista } = bundleControllado((n) => {
+        if (n === 2) {
+          return new Promise((resolve) => { liberarSegunda = resolve })
+        }
+        return Promise.resolve({ items: [ITEM_PENDENTE], total: 1, page: 1, pageSize: 20 })
+      })
+      globalThis.__bundleFalso = bundle
+
+      render(<VerificacoesPosDeployScreen />)
+      await screen.findByTestId("vpd-status-pending")
+
+      // filtra sem aguardar o debounce do userEvent (fake timers): set diretamente
+      const inputTarefa = screen.getByTestId("vpd-filtro-tarefa").querySelector("input")!
+      fireEvent.change(inputTarefa, { target: { value: "task-p2-1290" } })
+      fireEvent.click(screen.getByTestId("vpd-aplicar"))
+      await waitFor(() => expect(ultimaQueryListagem()).toMatchObject({ tarefa: "task-p2-1290" }))
+
+      // refresh seguinte parte dos MESMOS filtros aplicados
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+      expect(chamadasLista.length).toBe(3)
+      expect(ultimaQueryListagem()).toMatchObject({ tarefa: "task-p2-1290", page: 1 })
+      liberarSegunda?.({ items: [ITEM_PENDENTE], total: 1, page: 1, pageSize: 20 })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("(e) falha transitória de refresh preserva a lista e não mostra erro fatal", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const { bundle, chamadasLista } = bundleControllado((n) => {
+        if (n === 1) return Promise.resolve({ items: [ITEM_PENDENTE], total: 1, page: 1, pageSize: 20 })
+        return Promise.reject(new Error("MySQL indisponível"))
+      })
+      globalThis.__bundleFalso = bundle
+
+      render(<VerificacoesPosDeployScreen />)
+      await screen.findByTestId("vpd-status-pending")
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+      expect(chamadasLista.length).toBe(2)
+      // a lista continua na tela e nenhum alerta de erro aparece
+      expect(screen.getByTestId("vpd-status-pending")).toBeInTheDocument()
+      expect(screen.queryByTestId("vpd-erro")).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

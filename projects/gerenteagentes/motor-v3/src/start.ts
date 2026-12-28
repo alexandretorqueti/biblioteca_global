@@ -46,7 +46,7 @@ import { ConsoleAnalystRunner } from './analysis/ConsoleAnalystRunner.js'
 import { ConsoleHttpApi } from './analysis/ConsoleHttpApi.js'
 import { ContractArtifactStore } from './analysis/ContractArtifactStore.js'
 import { ManagedAnalysisPromptResolver } from './analysis/ManagedAnalysisPromptResolver.js'
-import { createAnalystModelChainResolver } from './analysis/AnalystModelChain.js'
+import { createAnalystModelChainResolver, createAnalystModelChainPairResolver, loadAnalystChainPairs } from './analysis/AnalystModelChain.js'
 import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderModelMismatchAlert.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
@@ -56,7 +56,7 @@ import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/i
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
 import { WorkerLauncher } from './worker-launcher/WorkerLauncher.js'
 import { ReadLoopGuardRegistry } from './execution/ReadLoopGuard.js'
-import { providerFromModel } from './execution/ProviderCapacity.js'
+import { providerFromModel, resolveChainModelProvider } from './execution/ProviderCapacity.js'
 import { getDeployDiagnostics } from './deploy/DeployDiagnostics.js'
 import { DeployConsumer } from './deploy/DeployConsumer.js'
 import { DeployOrphanBatchReconcilerCycle } from './deploy/DeployOrphanBatchReconcilerCycle.js'
@@ -72,6 +72,7 @@ import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandl
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
+import { PostDeployYieldReconciler } from './monitor/PostDeployYieldReconciler.js'
 import { createReconcilerSyncConflictHook } from './features/feature-sync-reconciler-hook.js'
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
@@ -139,6 +140,8 @@ let deployOrphanBatchReconcilerTimer: NodeJS.Timeout | null = null
 // veredito órfão): bootScan/resume só no startup não alcança um órfão criado
 // depois do boot (restart ~8min após o claim < janela stale).
 let postDeployResumeTimer: NodeJS.Timeout | null = null
+// task-p2-1385 subtarefa 4: reconciliador do yield pós-deploy por reativação do pipeline.
+let postDeployYieldReconciler: PostDeployYieldReconciler | null = null
 // Ciclo endurecido do reconciliador de batches órfãos (incidente 19/11):
 // try/catch independentes por fase + contagem de falhas consecutivas +
 // alerta Telegram. Instância única de processo (sobrevive a trocas de
@@ -440,6 +443,10 @@ async function start() {
       governedFailureHandler,
       promptResolver: new ManagedAnalysisPromptResolver(pool, contractArtifactStore),
       modelChainResolver: createAnalystModelChainResolver(pool),
+      // Bug B (tarefa fix-analyst-reserva-pre-claim, subtarefa 2): candidatos em
+      // PARES (modelo+provider da coluna) — sem isso `isCrossProviderFallback`
+      // não enxerga modelos de nome puro (`qwen4-35b-a3b-cpu`).
+      modelChainPairResolver: createAnalystModelChainPairResolver(pool),
       // task-p2-1381 subtarefa 1 — "Limites por provider": re-check transacional
       // antes do fallback cruzar provider na análise.
       capacityPool: pool,
@@ -481,7 +488,31 @@ async function start() {
         // da sessão na linha de execução ativa continua aqui (ramo sem provider
         // derivável, ex. `console-default`).
         const effectiveModel = context.model ?? 'console-default'
-        const effectiveProvider = providerFromModel(effectiveModel)
+        // Bug B (tarefa fix-analyst-reserva-pre-claim, subtarefa 2): o provider
+        // efetivo vem do PAR da cadeia (mapa model→provider de
+        // `project_model_selection`, tipo ANALYST do projeto), com fallback
+        // para o prefixo `org/modelo` apenas quando o modelo tem barra.
+        // `providerFromModel` sozinho devolve null nos modelos de nome puro
+        // deste projeto e o par efetivo nunca era persistido (provider antigo
+        // segurava slot fantasma).
+        let effectiveProvider = String(context.provider ?? '').trim() || providerFromModel(effectiveModel)
+        if (!effectiveProvider) {
+          // Cadeia em pares não veio pelo contexto (caminho legado/resumed):
+          // resolve pelo mapa do projeto antes de desistir.
+          try {
+            const [slugRows] = await pool.query<any[]>(
+              `SELECT pc.slug AS slug FROM tarefas t JOIN projetos_captados pc ON pc.id = t.projeto_id WHERE t.id = ? LIMIT 1`,
+              [tarefaId],
+            )
+            const projectSlug = String(slugRows[0]?.slug ?? '').trim()
+            if (projectSlug) {
+              const chainPairs = await loadAnalystChainPairs(pool, projectSlug)
+              effectiveProvider = resolveChainModelProvider(effectiveModel, new Map(chainPairs.map(pair => [pair.model, pair.provider] as const))) ?? ''
+            }
+          } catch (error) {
+            console.warn('[Motor v3] Falha ao resolver o par da cadeia ANALYST:', error instanceof Error ? error.message : String(error))
+          }
+        }
         let reservedProvider: string | null | undefined
         if (effectiveProvider) {
           try {
@@ -512,7 +543,7 @@ async function start() {
           executionId: context.executionId,
           tarefaId,
           effectiveModel,
-          ...(effectiveProvider ? { reservedProvider: reservedProvider ?? null } : {}),
+          ...(effectiveProvider ? { effectiveProvider, reservedProvider: reservedProvider ?? null } : {}),
         })
       }),
       onSessionResumed: async (session, context) => auditAnalyst(async () => {
@@ -1408,6 +1439,15 @@ async function start() {
           .finally(() => { postDeployResumeRunning = false })
       }, resumeIntervalMs)
       postDeployResumeTimer.unref?.()
+    }
+    // task-p2-1385 subtarefa 4: reconciliador do yield pós-deploy quando o pipeline
+    // reativa (tarefa 'análise'/'em andamento'). Ciclo guardado por lease por projeto,
+    // nunca lança; grace de idade evita abortar corrida recém-iniciada.
+    if (postDeployVerifier && !postDeployYieldReconciler) {
+      postDeployYieldReconciler = new PostDeployYieldReconciler(pool, postDeployVerifier, {
+        intervalMs: Number(process.env.MOTOR_POSTDEPLOY_YIELD_INTERVAL_MS || 60_000),
+      })
+      postDeployYieldReconciler.start()
     }
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
@@ -2372,6 +2412,7 @@ async function stopDurableServices(): Promise<void> {
   activeExecutionSweeper?.stop()
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
+  postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()
