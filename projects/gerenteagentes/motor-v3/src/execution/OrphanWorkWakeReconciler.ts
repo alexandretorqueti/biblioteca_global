@@ -191,8 +191,14 @@ export class OrphanWorkWakeReconciler {
   /**
    * Seleciona em uma única query as tarefas com trabalho acionável invisíveis
    * à fila. `f.terminal_status IS NULL` no `LEFT JOIN` trata ausência de fato
-   * como não-terminal; nesse caso o `GREATEST` de ociosidade fica NULL e a
-   * tarefa não entra (sem relógio confiável não há como provar ociosidade).
+   * como não-terminal.
+   *
+   * Relógio de ociosidade: quando não há linha em `task_runtime_facts`
+   * (estado normal antes do primeiro claim/cancel/merge/completion — a linha só
+   * nasce nesses eventos), o `GREATEST(f.updated_at, ...)` resultaria NULL e a
+   * tarefa planejada SEM subtarefas ficaria excluída da varredura para sempre,
+   * invisível a todos os reconciliadores. O fallback é `t.updated_at`, sempre
+   * preenchido nos INSERT/UPDATE da tarefa (`ON UPDATE CURRENT_TIMESTAMP`).
    *
    * Fase: `development` quando existe subtarefa `pending` da geração atual;
    * `analysis` quando a tarefa ainda não tem subtarefas e não possui sessão de
@@ -215,9 +221,12 @@ export class OrphanWorkWakeReconciler {
                     SELECT MAX(gp2.generation) FROM subtarefas gp2 WHERE gp2.tarefa_id = t.id
                   )
              ) THEN 'development' ELSE 'analysis' END AS phase,
-             GREATEST(
-               f.updated_at,
-               COALESCE((SELECT MAX(su.updated_at) FROM subtarefas su WHERE su.tarefa_id = t.id), f.updated_at)
+             COALESCE(
+               GREATEST(
+                 f.updated_at,
+                 COALESCE((SELECT MAX(su.updated_at) FROM subtarefas su WHERE su.tarefa_id = t.id), f.updated_at)
+               ),
+               t.updated_at
              ) AS last_activity_at
         FROM tarefas t
         LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id
@@ -256,9 +265,12 @@ export class OrphanWorkWakeReconciler {
              AND f.clarification_pending_at IS NULL
            )
          )
-         AND GREATEST(
-           f.updated_at,
-           COALESCE((SELECT MAX(su2.updated_at) FROM subtarefas su2 WHERE su2.tarefa_id = t.id), f.updated_at)
+         AND COALESCE(
+           GREATEST(
+             f.updated_at,
+             COALESCE((SELECT MAX(su2.updated_at) FROM subtarefas su2 WHERE su2.tarefa_id = t.id), f.updated_at)
+           ),
+           t.updated_at
          ) < DATE_SUB(NOW(), INTERVAL ? MINUTE)
        ORDER BY (t.funcionalidade_id IS NULL) DESC, last_activity_at ASC
        LIMIT ${this.cycleLimit}
