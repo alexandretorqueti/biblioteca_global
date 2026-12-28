@@ -39,6 +39,9 @@ vi.mock('../../api/git-inspector.service', () => ({ GitInspectorService: class {
 
 import { GerenteAgentesService } from '../../api/gerenteagentes.service';
 import { ConfigService } from '@nestjs/config';
+// Política da plataforma (task-p2-1389): fonte única do marcador de validação
+// e da decisão "este erro vira tarefa?" — mesma usada pelo ApiExceptionFilter.
+import { CODIGO_ERRO_VALIDACAO, erroReportavel } from '@biblioteca-global/shared';
 
 // ---------------------------------------------------------------------------
 // Fake do Drizzle (mysql): select/insert/update in-memory com UNIQUE
@@ -593,6 +596,79 @@ describe('GerenteAgentesService — CRUD de funcionalidades (GF2)', () => {
       await expect(
         service.criarFuncionalidade(PROJETO, { projectSlug: 'p', slug: 'x', nome: '  ' }),
       ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    // ─── task-p2-1389/2469: ApiError.code dos 400 de validação (GF2) ────────
+    // Os guard clauses de entrada explícita lançam BadRequestException com o
+    // corpo `{ code: CODIGO_ERRO_VALIDACAO ('VALIDATION_ERROR'), message }` para
+    // que a política da plataforma (`erroReportavel`) classifique essas ocorrências
+    // como NÃO reportáveis; status HTTP e mensagens canônicas permanecem inalterados.
+
+    it('400 de validação traz code VALIDATION_ERROR + mensagem canônica (sem projectSlug / slug inválido / nome vazio)', async () => {
+      const { service } = buildService();
+      const casos: Array<{
+        // Mesmo shape do parâmetro de `criarFuncionalidade` (os campos opcionais
+        // viram '' no controller; aqui cobrimos os guard clauses diretos).
+        input: Parameters<GerenteAgentesService['criarFuncionalidade']>[1];
+        mensagem: string;
+      }> = [
+        {
+          input: { projectSlug: '', slug: 'x', nome: 'A' },
+          mensagem: 'projectSlug é obrigatório',
+        },
+        {
+          input: { projectSlug: 'p', slug: 'X Invalido', nome: 'A' },
+          mensagem: 'slug deve ser kebab-case (letras minúsculas, números e hífen)',
+        },
+        {
+          input: { projectSlug: 'p', slug: 'x', nome: '  ' },
+          mensagem: 'nome é obrigatório',
+        },
+      ];
+      for (const { input, mensagem } of casos) {
+        const erro = await service.criarFuncionalidade(PROJETO, input).catch((e) => e);
+        expect(erro).toBeInstanceOf(BadRequestException);
+        // Corpo exato do guard `exigirEntradaValida`: apenas code + message
+        // (status/mensagem canônicos inalterados — a forma string do Nest não traz statusCode aqui).
+        expect((erro as BadRequestException).getResponse()).toEqual({
+          code: CODIGO_ERRO_VALIDACAO,
+          message: mensagem,
+        });
+      }
+    });
+
+    it('política da plataforma: 400 com VALIDATION_ERROR NÃO é reportável; sem marcador permanece reportável', () => {
+      const validacao = erroReportavel({ status: 400, code: CODIGO_ERRO_VALIDACAO });
+      expect(validacao.reportavel).toBe(false);
+
+      // Sem o marcador de validação, o 400 continua sendo possível defeito real.
+      const semMarcador = erroReportavel({ status: 400 });
+      expect(semMarcador.reportavel).toBe(true);
+    });
+
+    it("'Falha ao criar funcionalidade' NÃO recebe code VALIDATION_ERROR (permanece reportável)", async () => {
+      const { service } = buildService();
+      // Simula INSERT ok mas re-query vazia → ramo `!criado` do serviço. Esse corpo
+      // fica na forma padrão do Nest ({message,error,statusCode}) SEM `code`, então o
+      // filtro global aplica BAD_REQUEST e a política segue tratando como reportável.
+      (service as any).dbDoMotor = async () => ({
+        select: () => ({ from: () => ({ where: () => ({ limit: async () => [] }) }) }),
+        insert: () => ({ values: async () => [{ insertId: 1 }] }),
+      });
+
+      const erro = await service.criarFuncionalidade(PROJETO, {
+        projectSlug: 'gerenteagentes',
+        slug: 'revisao-analista',
+        nome: 'A',
+      }).catch((e) => e);
+
+      expect(erro).toBeInstanceOf(BadRequestException);
+      const corpo = (erro as BadRequestException).getResponse() as Record<string, unknown>;
+      expect(corpo.message).toBe('Falha ao criar funcionalidade');
+      expect(corpo.code ?? null).not.toBe(CODIGO_ERRO_VALIDACAO);
+
+      const decisao = erroReportavel({ status: 400, code: (corpo.code as string | undefined) ?? null });
+      expect(decisao.reportavel).toBe(true);
     });
   });
 

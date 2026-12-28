@@ -20,7 +20,7 @@ import type {
   AgentMapSnapshot,
   RealtimeIngressEvent,
 } from '@biblioteca-global/shared';
-import { ProjectModelSelectionSchema } from '@biblioteca-global/shared';
+import { ProjectModelSelectionSchema, CODIGO_ERRO_VALIDACAO } from '@biblioteca-global/shared';
 import {
   GLOBAL_MODEL_SELECTION_TYPES,
   parseGlobalModelSelection,
@@ -6963,6 +6963,28 @@ export class GerenteAgentesService {
   //    deve operar atrás delas (default desligado até o piloto D11).
   // ============================================================================
 
+  // ─── Validação de entrada (GF2) — acoplamento com a política da plataforma ───
+  // Os 400 de validação de entrada EXPLÍCITA deste bloco carregam o código
+  // canônico CODIGO_ERRO_VALIDACAO ('VALIDATION_ERROR') para que o filtro de
+  // exceções da plataforma (ApiExceptionFilter → codigoDoErro) e a política
+  // `erroReportavel` (packages/shared/src/error-report.ts) tratem essas
+  // ocorrências como NÃO reportáveis: payload ruim do chamador, não defeito.
+  // Erros que NÃO nascem de input explícito ficam FORA de propósito —
+  // 'Falha ao criar funcionalidade' (falha inesperada), recusas de negócio do
+  // toggleDeployAutorizado (GF10) e erros de banco/integração seguem SEM
+  // marcador (code BAD_REQUEST) para continuarem reportáveis como possível
+  // defeito real.
+
+  /**
+   * Guard clause de entrada da seção FUNCIONALIDADES: lança 400 com
+   * `{ code: 'VALIDATION_ERROR', message }` — status HTTP e texto da mensagem
+   * inalterados; apenas o marcador de validação é acrescentado. Usar somente
+   * em validação de input explícito do bloco GF2.
+   */
+  private exigirEntradaValida(message: string): never {
+    throw new BadRequestException({ code: CODIGO_ERRO_VALIDACAO, message });
+  }
+
   /** Cria funcionalidade. Slug duplicado no MESMO projeto → 409 (não corrói a linha existente). */
   async criarFuncionalidade(
     projeto: ProjetoResumo,
@@ -6975,14 +6997,14 @@ export class GerenteAgentesService {
     },
   ) {
     const projectSlug = (input.projectSlug ?? '').trim();
-    if (!projectSlug) throw new BadRequestException('projectSlug é obrigatório');
+    if (!projectSlug) this.exigirEntradaValida('projectSlug é obrigatório');
     const slug = (input.slug ?? '').trim();
-    if (!slug) throw new BadRequestException('slug é obrigatório');
+    if (!slug) this.exigirEntradaValida('slug é obrigatório');
     if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
-      throw new BadRequestException('slug deve ser kebab-case (letras minúsculas, números e hífen)');
+      this.exigirEntradaValida('slug deve ser kebab-case (letras minúsculas, números e hífen)');
     }
     const nome = (input.nome ?? '').trim();
-    if (!nome) throw new BadRequestException('nome é obrigatório');
+    if (!nome) this.exigirEntradaValida('nome é obrigatório');
 
     const db = await this.dbDoMotor();
     // Conflicto antecipado: mensagem clara de 409 e nenhum INSERT é feito.
@@ -7096,7 +7118,7 @@ export class GerenteAgentesService {
     const atualizacao: Record<string, unknown> = { updatedAt: new Date() };
     if (input.nome !== undefined) {
       const nome = input.nome.trim();
-      if (!nome) throw new BadRequestException('nome não pode ser vazio');
+      if (!nome) this.exigirEntradaValida('nome não pode ser vazio');
       atualizacao.nome = nome;
     }
     if (input.descricao !== undefined) {
@@ -7104,12 +7126,12 @@ export class GerenteAgentesService {
     }
     if (input.baseBranch !== undefined) {
       const baseBranch = input.baseBranch.trim();
-      if (!baseBranch) throw new BadRequestException('baseBranch não pode ser vazio');
+      if (!baseBranch) this.exigirEntradaValida('baseBranch não pode ser vazio');
       atualizacao.baseBranch = baseBranch;
     }
     if (input.status !== undefined) {
       if (input.status !== 'em_andamento' && input.status !== 'concluida') {
-        throw new BadRequestException('status deve ser em_andamento ou concluida (D12)');
+        this.exigirEntradaValida('status deve ser em_andamento ou concluida (D12)');
       }
       atualizacao.status = input.status;
     }
@@ -7137,7 +7159,7 @@ export class GerenteAgentesService {
   async excluirFuncionalidade(_projeto: ProjetoResumo, id: number) {
     const funcionalidadeId = Number(id);
     if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
-      throw new BadRequestException('id de funcionalidade inválido');
+      this.exigirEntradaValida('id de funcionalidade inválido');
     }
 
     const db = await this.dbDoMotor();
@@ -7191,7 +7213,7 @@ export class GerenteAgentesService {
   ) {
     const funcionalidadeId = Number(input.funcionalidadeId);
     if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
-      throw new BadRequestException('funcionalidadeId inválido');
+      this.exigirEntradaValida('funcionalidadeId inválido');
     }
 
     const db = await this.dbDoMotor();
@@ -7248,7 +7270,7 @@ export class GerenteAgentesService {
   ): Promise<Array<Record<string, unknown>>> {
     const fid = Number(funcionalidadeId);
     if (!Number.isSafeInteger(fid) || fid <= 0) {
-      throw new BadRequestException('id de funcionalidade inválido');
+      this.exigirEntradaValida('id de funcionalidade inválido');
     }
     const db = await this.dbDoMotor();
     const [funcionalidade] = await db
@@ -7310,11 +7332,11 @@ export class GerenteAgentesService {
   ) {
     const fid = Number(funcionalidadeId);
     if (!Number.isSafeInteger(fid) || fid <= 0) {
-      throw new BadRequestException('funcionalidadeId inválido');
+      this.exigirEntradaValida('funcionalidadeId inválido');
     }
     const tid = Number(taskId);
     if (!Number.isSafeInteger(tid) || tid <= 0) {
-      throw new BadRequestException('taskId inválido');
+      this.exigirEntradaValida('taskId inválido');
     }
 
     const db = await this.dbDoMotor();
