@@ -102,7 +102,8 @@ describe('claim de análise — persistência do par reservado (provider+modelo)
       ]] },
     ])
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    const reserved = await repository.claimAnalysis('task-1', 'exec-1')
+    expect(reserved).toEqual({ provider: 'vllm', reservedModel: 'qwen4-35b-a3b' })
 
     const claim = findCall(calls, 'UPDATE task_runtime_facts', 'SET analysis_started_at = NOW()')
     expect(claim).toBeDefined()
@@ -121,7 +122,7 @@ describe('claim de análise — persistência do par reservado (provider+modelo)
       { match: ['project_model_selection'], result: () => [[{ model: null, provider: null }]] },
     ])
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
 
     const claim = findCall(calls, 'UPDATE task_runtime_facts', 'SET analysis_started_at = NOW()')
     expect(claim).toBeDefined()
@@ -151,7 +152,7 @@ describe('claim de análise — persistência do par reservado (provider+modelo)
   it('tarefa sem projeto não passa pela cadeia: provider/reserved_model NULL no claim', async () => {
     const { repository, calls } = claimHarness(lockedRow({ projeto_id: null, setup_status: null }))
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
 
     const claim = findCall(calls, 'UPDATE task_runtime_facts', 'SET analysis_started_at = NOW()')
     expect(claim).toBeDefined()
