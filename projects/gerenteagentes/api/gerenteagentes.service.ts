@@ -1556,7 +1556,10 @@ export class GerenteAgentesService {
     // ${sql.raw(...)} — sem crases literais dentro do template (evita parse
     // error) e sem SQL montado por concatenação de string.
     const [rows] = await db.execute(
-      sql`${sql.raw(GerenteAgentesService.VERIFICACOES_TAREFAS_COLUNAS)} FROM tarefas t WHERE t.external_id LIKE ${prefixo} ORDER BY t.created_at DESC, t.id DESC`,
+      // A constante VERIFICACOES_TAREFAS_COLUNAS contém SOMENTE a lista de
+      // colunas — o `SELECT` precisa vir do template (ausência dele gerava SQL
+      // malformado e erro 500 em GET verificacoes-pos-deploy/:id).
+      sql`SELECT ${sql.raw(GerenteAgentesService.VERIFICACOES_TAREFAS_COLUNAS)} FROM tarefas t WHERE t.external_id LIKE ${prefixo} ORDER BY t.created_at DESC, t.id DESC`,
     );
     return rows as unknown as Array<{ id: unknown; external_id: unknown; titulo: unknown }>;
   }
