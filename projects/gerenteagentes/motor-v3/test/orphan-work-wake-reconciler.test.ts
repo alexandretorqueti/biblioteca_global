@@ -50,6 +50,8 @@ interface FactFixture {
 interface TaskFixture {
   id: number
   externalId: string
+  /** t.updated_at da tarefa (sempre preenchido no INSERT; fallback de ociosidade). */
+  updatedAt?: Date | null
   pausedAt?: Date | null
   fact?: FactFixture | null
   subtasks?: SubtaskFixture[]
@@ -140,9 +142,16 @@ function buildHarness(opts: {
       } else {
         continue // sem trabalho acionável
       }
-      if (!fact || fact.updatedAt === null) continue // GREATEST NULL → não prova ociosidade
-      const subtaskActivity = subtasks.map(s => s.updatedAt ?? fact.updatedAt!).filter(Boolean) as Date[]
-      const last = new Date(Math.max(fact.updatedAt.getTime(), ...subtaskActivity.map(d => d.getTime())))
+      // COALESCE(GREATEST(facts, subtarefas), t.updated_at): sem linha em facts o
+      // relógio cai para a própria tarefa (nunca fica invisível à varredura).
+      let clockCandidates: Array<Date | undefined> = []
+      if (fact && fact.updatedAt !== null) {
+        const subtaskActivity = subtasks.map(s => s.updatedAt ?? fact!.updatedAt!).filter(Boolean)
+        clockCandidates.push(new Date(Math.max(fact.updatedAt.getTime(), ...subtaskActivity.map(d => d.getTime()))))
+      }
+      if (t.updatedAt != null) clockCandidates.push(t.updatedAt)
+      if (clockCandidates.length === 0) continue // sem nenhum relógio → não prova ociosidade
+      const last = new Date(Math.max(...clockCandidates.map(d => d!.getTime())))
       if (last.getTime() >= cutoff) continue // precisa estar ociosa há > idle
       rows.push({
         id: t.id,
@@ -341,6 +350,7 @@ function buildHarness(opts: {
 const task1185 = (): TaskFixture => ({
   id: 1185,
   externalId: 'task-p2-1185',
+  updatedAt: minutesAgo(30),
   fact: { updatedAt: minutesAgo(25) },
   subtasks: [
     { id: 1794, seq: 1, status: 'pending', generation: 1, updatedAt: minutesAgo(25) },
@@ -622,6 +632,70 @@ describe('OrphanWorkWakeReconciler — wake nivelado de trabalho órfão', () =>
     expect(scan.sql).toContain('FROM analyst_task_sessions ats')
     expect(scan.sql).toContain('f.analysis_started_at IS NULL')
     expect(scan.sql).toContain('f.clarification_pending_at IS NULL')
-    expect(scan.sql).toContain('GREATEST(')
+    // Relógio de ociosidade com fallback para t.updated_at: sem linha em
+    // task_runtime_facts o GREATEST ficaria NULL e a tarefa planejada SEM
+    // subtarefas seria excluída da varredura para sempre (invisível a todos os
+    // reconciliadores) — COALESCE(..., t.updated_at) fecha essa última classe.
+    // Comparação sem whitespace em ambos os lados: robusta à formatação da query.
+    const flat = scan.sql.replace(/\s+/g, '')
+    expect(flat).toContain(
+      'COALESCE(GREATEST(f.updated_at,COALESCE((SELECT MAX(su2.updated_at) FROM subtarefas su2 WHERE su2.tarefa_id = t.id), f.updated_at)), t.updated_at) < DATE_SUB(NOW(), INTERVAL ? MINUTE)' .replace(/\s+/g, ''),
+    )
+  })
+
+  it('(i) tarefa planejada SEM linha em task_runtime_facts e SEM subtarefas entra como candidata via fallback t.updated_at', async () => {
+    const noFactsNoSubtasks = {
+      id: 1380,
+      externalId: 'task-p2-1380',
+      updatedAt: minutesAgo(65),
+      fact: null as FactFixture | null,
+      subtasks: [] as SubtaskFixture[],
+    }
+    const h = buildHarness({ tasks: [noFactsNoSubtasks] })
+
+    const summary = await h.reconciler.reconcile()
+
+    expect(summary).toMatchObject({ candidatas: 1, repostadas: 1 })
+    // Sem subtarefas e sem análise iniciada o reconcileTask republica
+    // TASK_RESUME_REQUESTED (fila de análise), não TASK_READY_FOR_PROGRAMMING.
+    const wake = h.outboxInserts.find(p => p[1] === 'TASK_RESUME_REQUESTED')
+    expect(wake, 'wake deve ser publicado para a tarefa sem facts row').toBeDefined()
+    expect(String(wake![3])).toBe('task-p2-1380')
+    const reissue = h.events.find(e => e.evento === 'wake_orphan_reissued')
+    expect(reissue!.payload).toMatchObject({ phase: 'analysis' })
+
+    // A query real mantém o fallback do relógio (sem ele a candidata nunca entra).
+    const scan = h.queries.find(q => q.sql.includes('AS task_key'))!
+    expect(scan.sql).toMatch(/COALESCE\(\s*GREATEST[^]*?t\.updated_at\s*\)[^]*?last_activity_at/)
+  })
+
+  it('(j) regressão: sem linha em facts e SEM subtarefas, tarefa recente não entra antes de idleMs; guardas continuam valendo', async () => {
+    const freshNoFacts = {
+      id: 1381,
+      externalId: 'task-p2-1381',
+      updatedAt: minutesAgo(2),
+      fact: null as FactFixture | null,
+      subtasks: [] as SubtaskFixture[],
+    }
+    const pausedNoFacts = { ...freshNoFacts, id: 1390, externalId: 'task-p2-1390', pausedAt: minutesAgo(65) }
+    const blockedNoFacts = { ...freshNoFacts, id: 1391, externalId: 'task-p2-1391', openBlock: true }
+    const waitingQueueNoFacts = { ...freshNoFacts, id: 1392, externalId: 'task-p2-1392', waitingInQueue: true }
+    const leaseAliveNoFacts = { ...freshNoFacts, id: 1393, externalId: 'task-p2-1393', lease: { phase: 'analysis' as string, expiresAt: minutesAhead(5) } }
+    const activeSessionNoFacts = {
+      id: 1394,
+      externalId: 'task-p2-1394',
+      updatedAt: minutesAgo(65),
+      fact: null as FactFixture | null,
+      subtasks: [] as SubtaskFixture[],
+      analystSessionActive: true,
+    }
+    const h = buildHarness({ tasks: [freshNoFacts, pausedNoFacts, blockedNoFacts, waitingQueueNoFacts, leaseAliveNoFacts, activeSessionNoFacts] })
+
+    const summary = await h.reconciler.reconcile()
+
+    // Nenhuma candidata: a fresca ainda não atingiu idleMs; todas as demais caem
+    // nas guardas existentes (pausada/bloqueio/wait queue/lease/sessão ativa).
+    expect(summary.candidatas).toBe(0)
+    expect(h.outboxInserts).toHaveLength(0)
   })
 })
