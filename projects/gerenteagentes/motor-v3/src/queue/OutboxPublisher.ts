@@ -1,6 +1,27 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
+import { classifyMotorErrorDetail } from './ErrorTaxonomy.js'
+import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { QueueMessage } from './QueueMessage.js'
 import type { QueueTransport } from './QueueTransport.js'
+
+/**
+ * Limiar padrão (ms) acima do qual uma mensagem `pending` é considerada
+ * PRESA e ganha o evento/alerta durável de stuck (task-p2-1382, subtarefa 1).
+ * O varredor periódico de presa (`OutboxStuckReconciler`) usa o mesmo valor.
+ */
+export const OUTBOX_STUCK_DEFAULT_THRESHOLD_MS = 5 * 60_000
+
+/** Eventos duráveis gravados em `tarefa_eventos` quando a publicação trava. */
+export const OUTBOX_STUCK_EVENT = 'outbox_stuck_redriven'
+export const OUTBOX_PUBLISH_ALERT_EVENT = 'outbox_publish_alert'
+
+/** Opções do publisher (task-p2-1382, subtarefa 1). */
+export interface OutboxPublisherOptions {
+  /** Sink best-effort dos eventos duráveis de stuck/alerta da fila. */
+  taskEvents?: TaskEventSink
+  /** Falhas consecutivas que disparam o alerta durável `outbox_publish_alert`. Default: 5. */
+  publishAlertThreshold?: number
+}
 
 interface OutboxRow extends RowDataPacket {
   message_id: string
@@ -29,12 +50,18 @@ export class OutboxPublisher {
   private started = false
   private flushing = false
   private pollTimer: NodeJS.Timeout | null = null
+  /** Falhas consecutivas de publicação no destino — passada sem falha zera o contador. */
+  private consecutiveFailures = 0
+  /** Dedupe em memória dos alertas `outbox_publish_alert` já emitidos nesta execução. */
+  private readonly alertedDedupe = new Set<string>()
 
   constructor(
     private readonly pool: Pool,
     private readonly transport: QueueTransport,
     private readonly queue: string,
     private readonly destinationQueue: string = queue,
+    /** task-p2-1382 (subtarefa 1): sink best-effort dos eventos duráveis e limiar do alerta N-falhas. */
+    private readonly options?: OutboxPublisherOptions,
   ) {}
 
   async start(): Promise<void> {
@@ -101,13 +128,21 @@ export class OutboxPublisher {
            FROM motor_outbox WHERE status = 'pending' AND destination_queue = ? AND timestamp <= NOW() ORDER BY id ASC LIMIT 100`,
         [this.destinationQueue],
       )
-      for (const row of rows) await this.publishRow(row)
+      let passFailures = 0
+      for (const row of rows) {
+        if (!(await this.publishRow(row))) continue
+        passFailures++
+      }
+      // Contador de falhas CONSECUTIVAS do destino (incrementado em publishRow):
+      // passada sem falha → zera; com falha → preserva o histórico anterior.
+      if (passFailures === 0) this.consecutiveFailures = 0
     } finally {
       this.flushing = false
     }
   }
 
-  private async publishRow(row: OutboxRow): Promise<void> {
+  /** Retorna `true` quando a publicação desta linha FALHOU. */
+  private async publishRow(row: OutboxRow): Promise<boolean> {
     const message: QueueMessage = {
       messageId: row.message_id,
       type: row.type,
@@ -127,12 +162,57 @@ export class OutboxPublisher {
            WHERE message_id = ? AND status = 'pending'`, [message.messageId],
       )
     } catch (error) {
+      // A falha fica CLASSIFICADA na linha (kind via ErrorTaxonomy + mensagem):
+      // o erro antes só ia para console.log e a coluna last_error ficava sem
+      // evidência auditável do motivo da presa.
+      const detail = classifyMotorErrorDetail(error)
+      const errorMessage = `[${detail.kind}] ${error instanceof Error ? error.message : String(error)}`.slice(0, 4000)
       await this.pool.query(
         `UPDATE motor_outbox SET attempt = attempt + 1, last_error = ?, updated_at = NOW()
            WHERE message_id = ? AND status = 'pending'`,
-        [error instanceof Error ? error.message : String(error), message.messageId],
+        [errorMessage, message.messageId],
       )
       console.error(`[OutboxPublisher] publicação pendente ${message.messageId}:`, error)
+      // Incrementa ANTES do alerta para que o limiar N-falhas veja o contador
+      // vivo desta passada (não o residual da anterior).
+      this.consecutiveFailures++
+      await this.maybeAlertPublishFailure(row, detail.kind, errorMessage)
+      return true
+    }
+    return false
+  }
+
+  /**
+   * Alerta durável após N falhas consecutivas de publicação (task-p2-1382,
+   * subtarefa 1): evento `outbox_publish_alert` em `tarefa_eventos` quando o
+   * contador atinge/excede o limiar — uma única vez por mensagem presa e
+   * limiar (dedupe em memória; re-disparo no próximo processo é aceitável:
+   * publisher travado >limiar já gera alerta novo a cada ciclo do varredor).
+   */
+  private async maybeAlertPublishFailure(
+    row: OutboxRow,
+    kind: string,
+    lastError: string,
+  ): Promise<void> {
+    const threshold = Math.max(1, this.options?.publishAlertThreshold ?? 5)
+    if (!this.options?.taskEvents) return
+    if (this.consecutiveFailures < threshold) return
+    // Dedupe por (mensagem, faixa de falhas consecutivas): não repete o mesmo
+    // alerta enquanto a falha continuar na mesma magnitude.
+    const dedupeKey = `${row.message_id}:${Math.floor(this.consecutiveFailures / threshold)}`
+    if (this.alertedDedupe.has(dedupeKey)) return
+    this.alertedDedupe.add(dedupeKey)
+    try {
+      await this.options.taskEvents.record(row.task_id, OUTBOX_PUBLISH_ALERT_EVENT, 'motor', {
+        messageId: row.message_id,
+        type: row.type,
+        destinationQueue: row.destination_queue,
+        consecutiveFailures: this.consecutiveFailures,
+        errorKind: kind,
+        lastError,
+      })
+    } catch (error) {
+      console.warn(`[OutboxPublisher] falha ao registrar ${OUTBOX_PUBLISH_ALERT_EVENT}:`, error instanceof Error ? error.message : String(error))
     }
   }
 }

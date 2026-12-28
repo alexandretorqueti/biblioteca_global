@@ -21,7 +21,20 @@ export {
   type DlqTarget,
   type DlqTransport,
 } from './DlqReconciler.js'
-export { OutboxPublisher } from './OutboxPublisher.js'
+export {
+  OutboxPublisher,
+  OUTBOX_STUCK_DEFAULT_THRESHOLD_MS,
+  OUTBOX_STUCK_EVENT,
+  OUTBOX_PUBLISH_ALERT_EVENT,
+  type OutboxPublisherOptions,
+} from './OutboxPublisher.js'
+export {
+  OutboxStuckReconciler,
+  OUTBOX_STUCK_REDRIIVEN_EVENT,
+  OUTBOX_STUCK_THRESHOLD_MS_DEFAULT,
+  type OutboxStuckReconcilerConfig,
+  type OutboxStuckSummary,
+} from './OutboxStuckReconciler.js'
 export { QueueLeadership, type QueueLeadershipConfig } from './QueueLeadership.js'
 export {
   MessageProcessingClaimReconciler,
