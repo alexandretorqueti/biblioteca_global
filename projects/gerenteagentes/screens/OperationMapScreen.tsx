@@ -61,7 +61,11 @@ function formatarPenalidadeRevisao(p: CalibracaoRevisaoPenalidade): string {
 
 interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; /** Projeto de origem materializado por plano macro/setup (subtarefa 3; vem de tarefas-com-status/motor-detail). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; /** Vem no payload de tarefas-com-status; exposto para o campo "Depende das tarefas" do TarefaForm (task-p2-1265). */ externalId?: string | null; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null; /** Propriedades persistidas antes invisíveis (task-p2-1371/2): pausa/auto-start/urgente/limites/boot. `pausada` é derivada de `pausedAt != null` (mesma fonte do backend). */ pausada?: boolean | null; pausedAt?: string | null; autoStart?: boolean | null; urgente?: boolean | null; maxRework?: number | null; hardTimeoutMs?: number | null; bootRetryCount?: number | null }
 interface DbSubtask { id: number; seq: number; titulo: string; descricao?: string | null; scope?: string | null; acceptanceCriteria?: unknown; status: string; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null }
-interface MotorSubtask { id?: number; seq: number; title: string; status: string; deliverCount?: number; blockInfo?: { reason?: string; command?: string; exitCode?: number | null } | null; scope?: string | null; acceptanceCriteria?: unknown; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null; deliveryHistory?: Array<{ id: number; deliverNumber: number; model: string | null; eventType: string; reason: string | null; createdAt: string }>; currentModel?: string | null; modelHistory?: Array<{ id: number; model: string; purpose: string; status: string; openedAt: string; lastActivityAt: string; closedAt: string | null }> | null }
+interface MotorSubtask { id?: number; seq: number; title: string; status: string; /**
+ * task-p2-1379 subtarefa 2 — marcador aditivo de reviews persistidas na revisão
+ * pós-subtarefa (`motor_subtask_reviews`), usado pelo botão "Ver resultado da
+ * verificação". Ausente ⇒ sem gate de visibilidade além do status.
+ */ reviewCount?: number | null; deliverCount?: number; blockInfo?: { reason?: string; command?: string; exitCode?: number | null } | null; scope?: string | null; acceptanceCriteria?: unknown; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null; deliveryHistory?: Array<{ id: number; deliverNumber: number; model: string | null; eventType: string; reason: string | null; createdAt: string }>; currentModel?: string | null; modelHistory?: Array<{ id: number; model: string; purpose: string; status: string; openedAt: string; lastActivityAt: string; closedAt: string | null }> | null }
 interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; /** Projeto de origem (motor-detail; subtarefa 3). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; /** Propriedades persistidas antes invisíveis (task-p2-1371/2): chegam no `task` de motor-detail e são preservadas nos eventos do canal task. */ externalId?: string | null; funcionalidadeId?: number | null; pausada?: boolean | null; pausedAt?: string | null; autoStart?: boolean | null; urgente?: boolean | null; maxRework?: number | null; hardTimeoutMs?: number | null; bootRetryCount?: number | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
 /**
  * Linha de GET /gerenteagentes/motor-v3/tarefas/:taskId/solucoes — aplicação de
@@ -130,6 +134,63 @@ function contarResolucoesAnteriores(row: TaskSolutionApplication): number {
 interface MotorOperation { operationId: string; sequence: number; phase: string; outcome: string; messageType: string; commandCode?: string | null; policyCode?: string | null; policyVersion?: number | null; actionCode?: string | null; primitiveCode?: string | null; reasonCode?: string | null; resultJson?: unknown; durationMs?: number | null; createdAt: string }
 interface ChatMessage { id: number; tarefaId?: number; role: string; texto: string; createdAt: string; deliveryId?: number | null; deliveryState?: string | null; deliveryError?: string | null }
 interface Session { sessionKey: string; model?: string; status?: string; executionOrder?: number; openedAt?: string; closedAt?: string | null; closeReason?: string | null; messages: { items: Array<{ role: string; text: string; sequenceNumber: number }>; nextCursor?: string | null; hasNextPage?: boolean } }
+/** Opinião de uma rodada da revisão pós-subtarefa — espelha o contrato do
+ * módulo projects/gerenteagentes/api/subtask-verificacao.ts (GET .../verificacao).
+ * task-p2-1379 subtarefa 2. Aceita camelCase e snake_case defensivamente.
+ * Escopo EXCLUSIVO da revisão pós-subtarefa — nenhum dado de verificação
+ * pós-deploy entra aqui. */
+interface VerificacaoOpiniao {
+  id?: number | string
+  round?: number | null
+  opinionIndex?: number | null
+  model?: string | null
+  /** aprovado | reprovado | unavailable (opinião individual). */
+  verdict?: string | null
+  confidence?: number | null
+  summary?: string | null
+  reasons?: unknown
+  guidance?: string | null
+  /** Veredito efetivo da rodada (só na opinião final): aprova|rejeita|indisponível ou os valores brutos do banco. */
+  effectiveVerdict?: string | null
+  divergent?: boolean | null
+  outcome?: string | null
+}
+function verificacaoField(row: Record<string, unknown>, key: string): unknown {
+  // Aceita as duas formas do contrato (snake_case vindo do banco e camelCase):
+  // tenta a chave literal e ambas as normalizações.
+  const nome = String(key)
+  const camel = nome.replace(/_([a-z0-9])/g, (_, char: string) => char.toUpperCase())
+  const snake = nome.replace(/[A-Z]/g, char => `_${char.toLowerCase()}`)
+  return row[nome] ?? row[camel] ?? row[snake]
+}
+/** Normaliza `reasons` (JSON array ou texto livre) para exibição em lista. */
+function verificacaoReasonList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(item => String(item)).filter(item => item !== "")
+  if (typeof value === "string" && value.trim() !== "") { try { const parsed = JSON.parse(value); if (Array.isArray(parsed)) return parsed.map(String) } catch { /* texto livre abaixo */ } return [value] }
+  return []
+}
+type VerificacaoTom = "success" | "error" | "warning"
+/** Rótulo e cor do veredito efetivo da rodada — aprova/rejeita/indisponível
+ * (escopo exige os três estados com cor). Aceita os valores brutos persistidos
+ * pelo motor (`aprovado|reprovado|unavailable`) e sinônimos, sem inventar caso:
+ * desconhecido cai como neutro/informação. */
+function normalizarVereditoEfetivo(valor: unknown): { rotulo: string; tom: VerificacaoTom } {
+  const v = String(valor ?? "").trim().toLowerCase()
+  if (["aprova", "aprovado", "approved"].includes(v)) return { rotulo: "Aprova", tom: "success" }
+  if (["rejeita", "reprovado", "rejected"].includes(v)) return { rotulo: "Rejeita", tom: "error" }
+  if (["indisponivel", "indisponível", "unavailable"].includes(v)) return { rotulo: "Indisponível", tom: "warning" }
+  return { rotulo: valor == null || valor === "" ? "Sem veredito" : String(valor), tom: "warning" }
+}
+/** Agrupa opiniões por rodada mantendo a ordem round → opinion_index da API. */
+function agruparRodadas(verifitacoes: Array<Record<string, unknown>>): Map<number | string, Array<Record<string, unknown>>> {
+  const grupos = new Map<number | string, Array<Record<string, unknown>>>()
+  for (const item of verifitacoes) {
+    const chave = verificacaoField(item, "round") ?? 0
+    const lista = grupos.get(chave)
+    if (lista) lista.push(item); else grupos.set(chave, [item])
+  }
+  return grupos
+}
 interface SessionsResponse { available: boolean; sessions: Session[] }
 interface DeployDiagnostics { canStart: boolean; reasons: string[]; pendingRequests: number }
 interface MotorState { active: boolean; monitorActive?: boolean }
@@ -141,6 +202,10 @@ interface TaskDurations { tarefaId: number; geradoEm: string; atividades: Durati
 const EMPTY_FILTERS: FiltrosMapa = { busca: "", status: [], projetoId: "", prioridade: "", origemProjetoId: "" }
 const FINAL_STATUSES = TASK_STATUS_FINAIS
 const AWAITING_STATUSES = new Set(["awaiting_clarification", "paused"])
+
+/** Status de subtarefa elegível ao botão "Ver resultado da verificação"
+ * (revisão pós-subtarefa; task-p2-1379 subtarefa 2). */
+const VERIFICACAO_VISIVEL_STATUS = new Set(["completed", "verified"])
 
 /**
  * A projeção de espera de capacidade é escrita pelo motor ANTES de a tarefa
@@ -368,6 +433,10 @@ export default function OperationMapScreen() {
   // Registro formal de reversão (tarefa reversao-formalizada-tarefas-deployadas-1):
   // estado do modal + feedback. Puramente aditivo — nenhum contrato existente muda.
   const [reversaoOpen, setReversaoOpen] = useState(false)
+  // task-p2-1379 subtarefa 2 — diálogo "Resultado da verificação" (revisão
+  // pós-subtarefa). Estado separado das sessões/análise; não confunde com a
+  // verificação pós-deploy (VerificacoesPosDeployScreen).
+  const [verifOpen, setVerifOpen] = useState(false); const [verifLoading, setVerifLoading] = useState(false); const [verifError, setVerifError] = useState<string | null>(null); const [verifRodadas, setVerifRodadas] = useState<VerificacaoOpiniao[]>([]); const [verifSeq, setVerifSeq] = useState<number | null>(null)
   const [reversaoMotivo, setReversaoMotivo] = useState("")
   const [reversaoCommitSha, setReversaoCommitSha] = useState("")
   const [reversaoSaving, setReversaoSaving] = useState(false)
@@ -406,6 +475,11 @@ export default function OperationMapScreen() {
       </Box> : <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: .75 }} data-testid={`subtask-model-history-${sub.seq}`}>
         Nenhuma sessão registrada para esta subtarefa.
       </Typography>
+    )}
+    {(VERIFICACAO_VISIVEL_STATUS.has(sub.status) && sub.reviewCount != null && Number(sub.reviewCount) > 0) && (
+      <Button size="small" variant="outlined" sx={{ mt: .75 }} data-testid={`btn-verificar-resultado-${sub.seq}`} onClick={() => void openVerification(sub)}>
+        Ver resultado da verificação
+      </Button>
     )}
     {sub.resultado && <Box data-testid={`subtask-result-${sub.seq}`} sx={{ mt: 1, maxHeight: "220px", overflowY: "auto", overflowWrap: "anywhere", p: 1.25, color: COCKPIT_TASK_DETAIL.subtaskResult.color, bgcolor: COCKPIT_TASK_DETAIL.subtaskResult.background, border: COCKPIT_TASK_DETAIL.subtaskResult.border, borderRadius: 1, fontSize: "0.9375rem", fontFamily: COCKPIT_TASK_DETAIL.subtaskResult.fontFamily, lineHeight: 1.6, fontWeight: 400, letterSpacing: "0.01em" }}>
       <Typography variant="caption" color="success.light" display="block">Resultado da execução</Typography>
@@ -1746,6 +1820,25 @@ export default function OperationMapScreen() {
       setEditLoading(false)
     }
   }
+  // task-p2-1379 subtarefa 2 — abre o diálogo do resultado da verificação da
+  // revisão pós-subtarefa e consome GET .../subtarefas/:seq/verificacao com a
+  // mesma auth 'access' das demais rotas deste componente.
+  const openVerification = async (sub: MotorSubtask) => {
+    if (!bundle || selectedId === "") return
+    setVerifSeq(sub.seq)
+    setVerifOpen(true)
+    setVerifLoading(true)
+    setVerifError(null)
+    setVerifRodadas([])
+    try {
+      const result = await bundle.http.request<Array<Record<string, unknown>>>("GET", `/gerenteagentes/tarefas/${selectedId}/subtarefas/${sub.seq}/verificacao`, { auth: "access" })
+      setVerifRodadas(Array.isArray(result) ? result : [])
+    } catch (e) {
+      setVerifError(e instanceof Error ? e.message : "Não foi possível carregar o resultado da verificação.")
+    } finally {
+      setVerifLoading(false)
+    }
+  }
   const openSessions = async (subtask?: MotorSubtask) => { if (!bundle || selectedId === "") return; setSessionSubtaskSeq(subtask?.seq ?? null); setSessionTitle(subtask ? `Sessão da subtarefa #${subtask.seq}` : "Sessões do analista"); setSessionOpen(true); setSessionLoading(true); setSessionError(null); setSessionPageLoading(new Set()); setSessionPageErrors({}); sessionPageLoadingRef.current.clear(); try { const path = subtask ? `/gerenteagentes/tarefas/${selectedId}/subtarefas/${subtask.seq}/sessao` : `/gerenteagentes/tarefas/${selectedId}/sessoes-analista`; const result = await bundle.http.request<SessionsResponse>("GET", path, { auth: "access" }); setSessions(result.sessions ?? []) } catch (e) { setSessionError(e instanceof Error ? e.message : "Não foi possível carregar as sessões.") } finally { setSessionLoading(false) } }
   const loadMoreSession = useCallback(async (session: Session) => { if (!bundle || selectedId === "" || !session.messages.hasNextPage || !session.messages.nextCursor || sessionPageLoadingRef.current.has(session.sessionKey)) return; const key = session.sessionKey; sessionPageLoadingRef.current.add(key); setSessionPageLoading(old => new Set(old).add(key)); setSessionPageErrors(old => { const next = { ...old }; delete next[key]; return next }); try { const path = sessionSubtaskSeq == null ? `/gerenteagentes/tarefas/${selectedId}/sessoes-analista` : `/gerenteagentes/tarefas/${selectedId}/subtarefas/${sessionSubtaskSeq}/sessao`; const result = await bundle.http.request<SessionsResponse>("GET", path, { query: { sessionKey: key, cursor: session.messages.nextCursor }, auth: "access" }); const page = result.sessions.find(item => item.sessionKey === key)?.messages; if (page) setSessions(old => old.map(item => item.sessionKey === key ? { ...item, messages: { ...item.messages, items: [...item.messages.items, ...page.items].sort((a, b) => b.sequenceNumber - a.sequenceNumber), nextCursor: page.nextCursor, hasNextPage: page.hasNextPage } } : item)) } catch (e) { setSessionPageErrors(old => ({ ...old, [key]: e instanceof Error ? e.message : "Não foi possível carregar mais mensagens." })) } finally { sessionPageLoadingRef.current.delete(key); setSessionPageLoading(old => { const next = new Set(old); next.delete(key); return next }) } }, [bundle, selectedId, sessionSubtaskSeq])
   const handleSessionScroll = useCallback((event: React.UIEvent<HTMLElement>, session: Session) => { const element = event.currentTarget; if (element.scrollHeight - element.scrollTop - element.clientHeight < 48) void loadMoreSession(session) }, [loadMoreSession])
@@ -1899,6 +1992,65 @@ export default function OperationMapScreen() {
           <Button variant="contained" color="warning" startIcon={reversaoSaving ? <CircularProgress size={16} /> : undefined} disabled={reversaoSaving || selectedId === ""} onClick={() => void registrarReversao()} data-testid="btn-confirmar-reversao">Registrar reversão</Button>
         </Stack>
       </Stack>
+    </DialogContent>
+  </Dialog>
+
+  {/* task-p2-1379 subtarefa 2 — Resultado da verificação (revisão pós-subtarefa).
+     Escopo EXCLUSIVO: nenhum dado de verificação pós-deploy entra aqui
+     (esse vive em VerificacoesPosDeployScreen). */}
+  <Dialog open={verifOpen} onClose={() => !verifLoading && setVerifOpen(false)} fullWidth maxWidth="md">
+    <DialogTitle data-testid="dialog-verificacao">Resultado da verificação{verifSeq != null ? ` — subtarefa #${verifSeq}` : ""}</DialogTitle>
+    <DialogContent dividers sx={{ minHeight: 160 }}>
+      {verifLoading && <Stack alignItems="center" sx={{ py: 3 }}><CircularProgress size={24} /></Stack>}
+      {!verifLoading && verifError && <Alert severity="error" data-testid="verificacao-error">{verifError}</Alert>}
+      {!verifLoading && !verifError && verifRodadas.length === 0 && (
+        <Typography color="text.secondary" data-testid="verificacao-empty">Nenhuma verificação registrada para esta subtarefa</Typography>
+      )}
+      {!verifLoading && !verifError && verifRodadas.length > 0 && (() => {
+        const grupos = agruparRodadas(verifRodadas)
+        return [...grupos.entries()].map(([rodada, opinioes]) => {
+          // Veredito efetivo só existe na opinião final da rodada (coluna
+          // effective_verdict); nas demais linhas o campo é NULL.
+          const efetiva = opinioes.find(o => verificacaoField(o, "effectiveVerdict") !== null && verificacaoField(o, "effectiveVerdict") !== undefined)
+          const bruto = efetiva ? String(verificacaoField(efetiva, "effectiveVerdict")) : null
+          const { rotulo, tom } = normalizarVereditoEfetivo(bruto)
+          const divergente = opinioes.some(o => verificacaoField(o, "divergent") === true || verificacaoField(o, "divergent") === 1)
+          return <Paper key={String(rodada)} variant="outlined" sx={{ p: 1.5, mb: 1.25 }} data-testid={`verificacao-rodada-${rodada}`}>
+            <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap sx={{ rowGap: .5 }}>
+              <Typography fontWeight={700}>Rodada {rodada}</Typography>
+              {bruto != null && (
+                <Chip size="small" color={tom === "info" ? "default" : tom} label={`Veredito efetivo: ${rotulo}`} data-testid={`verificacao-veredito-${rodada}`} />
+              )}
+              {divergente && <Chip size="small" color="warning" variant="outlined" label="Opiniões divergentes" data-testid={`verificacao-divergencia-${rodada}`} />}
+            </Stack>
+            {opinioes.map((opiniao, idx) => {
+              const record = opiniao as Record<string, unknown>
+              const modelo = String(verificacaoField(record, "model") ?? "—")
+              const confBruta = verificacaoField(record, "confidence")
+              const confianca = confBruta == null || confBruta === "" ? null : Number(confBruta)
+              const resumo = String(verificacaoField(record, "summary") ?? "")
+              const reasonsList = verificacaoReasonList(verificacaoField(record, "reasons"))
+              const guidance = String(verificacaoField(record, "guidance") ?? "")
+              const outcomeRaw = verificacaoField(record, "outcome")
+              return <Box key={idx} sx={{ mt: 1.25 }} data-testid={`verificacao-opiniao-${rodada}-${idx}`}>
+                <Typography variant="caption" color="text.secondary">
+                  Opinião {Number(verificacaoField(record, "opinionIndex")) || idx + 1} · Modelo: {modelo}{confianca != null && Number.isFinite(confianca) ? ` · Confiança: ${confianca}` : ""}
+                </Typography>
+                {resumo && <Typography variant="body2" sx={{ overflowWrap: "anywhere", mt: .25 }}>{resumo}</Typography>}
+                {reasonsList.length > 0 && (
+                  <Box component="ul" sx={{ m: 0, pl: 2.5 }}>
+                    {reasonsList.map((razao, i) => <Typography key={i} variant="caption" display="block" sx={{ overflowWrap: "anywhere" }}>• {razao}</Typography>)}
+                  </Box>
+                )}
+                {guidance && <Alert severity="info" sx={{ mt: .75, py: .5 }} data-testid={`verificacao-orientacao-${rodada}-${idx}`}>Orientação: {guidance}</Alert>}
+                {outcomeRaw != null && outcomeRaw !== "" && (
+                  <Chip size="small" variant="outlined" label={`Outcome: ${String(outcomeRaw)}`} sx={{ mt: .75 }} />
+                )}
+              </Box>
+            })}
+          </Paper>
+        })
+      })()}
     </DialogContent>
   </Dialog>
 
