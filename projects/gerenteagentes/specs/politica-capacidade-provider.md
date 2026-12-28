@@ -1,8 +1,8 @@
 # Política de Capacidade por Provider — motor-v3
 
 - **Status:** vigente (código mergeado; este arquivo é a fonte canônica da política)
-- **Última atualização:** 2026-12-09 — task-p2-1240 (gate de capacidade na escalada do runner)
-- **Linhagem:** `539b4e1b` (gate no claim + cadeia single-pass), `2554707b` (propagação reserved→runner, `orderChainFromReserved`), `2ef98d25` (gate no avanço sequencial), task-p2-1240 (gate na escalada — hooks `decideEscalationCapacity` / `parkSubtaskForProviderCapacityWait` / `EscalationCapacityHook`), precedentes de análise `task-p2-1239` e revisão `task-p2-1234/1235`.
+- **Última atualização:** 2026-12-28 — task-p2-1381 (§9 re-check obrigatório no fallback que cruza provider; §10 persistência do par efetivo da análise)
+- **Linhagem:** `539b4e1b` (gate no claim + cadeia single-pass), `2554707b` (propagação reserved→runner, `orderChainFromReserved`), `2ef98d25` (gate no avanço sequencial), task-p2-1240 (gate na escalada — hooks `decideEscalationCapacity` / `parkSubtaskForProviderCapacityWait` / `EscalationCapacityHook`), task-p2-1381 (`recheckAnalystFallbackCapacity` + `persistEffectiveAnalysisPair`, §§9–10), precedentes de análise `task-p2-1239` e revisão `task-p2-1234/1235`.
 
 > Obs.: os merges citados acima referenciavam este arquivo nas mensagens de commit, mas ele nunca havia sido commitado no monorepo. Este documento foi escrito a partir do código vigente (não de intenção de projeto): toda afirmação abaixo tem correspondência em função/arquivo reais do `motor-v3`.
 
@@ -132,3 +132,38 @@ Nenhuma espera por recurso compartilhado confia exclusivamente em evento: todo w
 | 6 | **escalada 1240** (esta) | gate no claim e no sequencial, mas o loop de tentativas abria sessão no próximo da cadeia sem cota; heartbeat reescrevia a lease a posteriori | execução DEV que muda de provider no meio sem `subtarefas.provider`/lease atualizados **antes** do start; `provider_model_mismatch` sem wait correspondente |
 
 **Regra de auditoria (transversal):** quando um gate/validação é adicionado a UM ponto de entrada, varrer na mesma tarefa os caminhos irmãos que produzem o MESMO efeito (claim, sequencial, escalada, park, requeue, retomada). A decisão precisa ser **persistida uma vez e compartilhada** por quem conta e por quem usa.
+
+## 9. Fallback que cruza provider — re-check obrigatório antes da sessão (ANALYST) — task-p2-1381 subtarefa 1
+
+O gate do claim reserva o par `{model, provider}` da cadeia ANALYST (`reservedModel`/`reservedProvider`). Quando esse modelo reservado falha (erro/429/cooldown), o `ConsoleAnalystRunner` cascateia para os candidatos remanescentes da ordem relativa (`orderChainFromReserved`). Um candidato cujo provider efetivo difere do reservado está disputando cota NOVA: abrir sessão direto violaria o limite do novo provider sem contagem prévia — a mesma classe "contar por uma porta, usar por outra" (§8), agora no caminho interno da análise.
+
+### 9.1 Semântica vigente
+
+- **Re-check transacional obrigatório:** com `capacityPool` configurado no runner (`src/start.ts`, wiring task-p2-1381), todo candidato de fallback que cruza provider passa por `recheckAnalystFallbackCapacity(connection, candidate)` (`src/shared/providerCapacityWait.ts`) ANTES de qualquer `createSession`. A decisão usa o MESMO `providerCapacityDecision` do claim/avanço/escalada — linha travada + UNIÃO de contagens, sem derivação paralela.
+- **Destinos:**
+  - `available` → abre sessão no candidato; a vaga já foi revalidada sob o provider REAL em execução.
+  - `saturated` → NÃO cria sessão; propaga `AnalystProviderCapacityHeldError` (erro de CAPACIDADE, não falha do trabalho). O `TaskCoordinator` trata como requeue durável `'analysis_capacity_waiting'`: motivo persistido no chat da tarefa, tentativa não consumida, retomada level-triggered pelo reconciliador (§6).
+  - Candidato SEM par reservado (`reservedProvider` ausente/vazio) ou sem provider derivável → segue o fluxo legado idêntico ao histórico (nenhum gate novo onde nunca houve reserva).
+- **Sem `capacityPool`** (ex.: harnesses legados): comportamento histórico byte a byte — nenhum gate é construído.
+
+### 9.2 Testes de referência
+
+- `motor-v3/test/analyst-fallback-capacity.test.ts` — runner com capacityPool: saturado não cria sessão e propaga erro de capacidade; com cota abre e conclui; sem pool = legado intacto; helpers puros (`isCrossProviderFallback`, `recheckAnalystFallbackCapacity`).
+- `motor-v3/test/incident-provider-limits-analysis-regression.test.ts` — regressão do cenário EXATO do incidente (task-p2-1381 subtarefa 4): provider único com teto 1 + duas tarefas claiming em sequência → apenas uma roda; a segunda fica em espera `provider_limit` na fase analysis (claimAnalysis), em `'held'` na fase development (avanço sequencial) e o lease nasce semeado sob o provider real desde a reserva.
+
+## 10. Persistência do par efetivo da análise — task-p2-1381 subtarefa 2
+
+O claim grava o par RESERVADO no fato (`provider`/`reserved_model`) e o lease nasce semeado com ele (§4.4). Mas um fallback legítimo pode TROCAR o provider depois da reserva (§9): sem persistência, o provider antigo segura um slot fantasma na contagem enquanto o provider REAL em execução fica sem contagem — limite violado por desvio entre "quem reservou" e "quem executa".
+
+### 10.1 Semântica vigente
+
+- **Gravação atômica:** ao criar a sessão de análise (`onSessionCreated`, wiring `src/start.ts`), o runner deriva o provider efetivo do modelo da sessão (`providerFromModel`) e chama `persistEffectiveAnalysisPair(executionId, provider, model)` (`MySqlTaskCoordinatorRepository`): UM único UPDATE condicional (`analysis_execution_id` = execução corrente E não terminal) regrava `task_runtime_facts.provider/reserved_model` e acompanha o lease `motor_active_executions` (phase `'analysis'`). O SELECT ... FOR UPDATE serializa leituras concorrentes e captura o par reservado anterior.
+- **Sem corrida com o claim:** `claimAnalysis` só casa linhas com `analysis_started_at IS NULL`; os estados são mutuamente exclusivos com o filtro daqui.
+- **Deduplicação preservada:** a UNIÃO conta por `tarefa_id` — a mesma tarefa conta 1 no provider EFETIVO, nunca 2; o provider antigo libera a vaga na troca.
+- **Fail-open para o chamador:** falha de persistência é logada e NÃO bloqueia a sessão nem o alerta (padrão `auditAnalyst`).
+- **Alerta reserva × efetivo:** `ProviderModelMismatchAlert` passa a receber `reservedProvider` capturado ANTES da persistência (parâmetro explícito tem prioridade sobre reler o fato — após gravar, a coluna já contém o par efetivo e uma releitura mascararia a divergência). Sem parâmetro, mantém o comportamento legado de ler o fato. Evento estruturado `provider_model_mismatch`, console JSON, fail-open.
+
+### 10.2 Testes de referência
+
+- `motor-v3/test/analysis-effective-pair-persistence-mysql.test.ts` — MySQL real: gravação do par efetivo no fato + lease, captura do par anterior, idempotência sob execução terminal.
+- `motor-v3/test/analyst-provider-model-mismatch-alert.test.ts` — alerta compara reserva × par persistido quando `reservedProvider` é informado.
