@@ -55,6 +55,7 @@ import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/i
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
 import { WorkerLauncher } from './worker-launcher/WorkerLauncher.js'
 import { ReadLoopGuardRegistry } from './execution/ReadLoopGuard.js'
+import { providerFromModel } from './execution/ProviderCapacity.js'
 import { getDeployDiagnostics } from './deploy/DeployDiagnostics.js'
 import { DeployConsumer } from './deploy/DeployConsumer.js'
 import { DeployOrphanBatchReconcilerCycle } from './deploy/DeployOrphanBatchReconcilerCycle.js'
@@ -452,21 +453,48 @@ async function start() {
         )
         analystSessionRows.set(session.sessionId, Number(result.insertId))
         analystSessionSequences.set(session.sessionId, 0)
-        // task-p2-1116: espelha o modelo da sessão na linha de execução ativa
-        // (fonte adicional para o Mapa; a leitura prioriza ats.model).
-        await pool.query(
-          `UPDATE motor_active_executions SET model=? WHERE execution_id=? AND phase='analysis'`,
-          [context.model ?? 'console-default', context.executionId],
-        )
+        // task-p2-1381 subtarefa 2 — "Limites por provider": persiste o par
+        // EFETIVO da sessão (provider/modelo) no fato e no lease de análise, para
+        // que providerCapacityDecision conte a vaga sob o provider REAL em
+        // execução (fallback erro/429/cooldown troca o provider após a reserva;
+        // sem persistência o provider antigo segura slot fantasma e o efetivo
+        // fica sem contagem). O lease acompanha o fato — deduplicação por
+        // tarefa_id da UNIÃO preservada. task-p2-1116: o espelhamento do modelo
+        // da sessão na linha de execução ativa continua aqui (ramo sem provider
+        // derivável, ex. `console-default`).
+        const effectiveModel = context.model ?? 'console-default'
+        const effectiveProvider = providerFromModel(effectiveModel)
+        let reservedProvider: string | null | undefined
+        if (effectiveProvider) {
+          try {
+            const persisted = await repository.persistEffectiveAnalysisPair(
+              context.executionId, effectiveProvider, effectiveModel,
+            )
+            reservedProvider = persisted.previousProvider
+          } catch (error) {
+            // Fail-open: falha de persistência não bloqueia a sessão nem o
+            // alerta; sem parâmetro o alerta relê o fato (ainda com o par
+            // reservado) e a divergência continua visível.
+            console.warn('[Motor v3] Falha ao persistir par efetivo da análise:', error instanceof Error ? error.message : String(error))
+          }
+        } else {
+          await pool.query(
+            `UPDATE motor_active_executions SET model=? WHERE execution_id=? AND phase='analysis'`,
+            [effectiveModel, context.executionId],
+          )
+        }
         // Observabilidade (task-p2-1239 subtarefa 5): se o modelo da sessão
         // pertence a outro provider além do par reservado pelo gate, logar
-        // `provider_model_mismatch`. O helper nunca lança — a sessão não é
-        // bloqueada em hipótese alguma (fail-open preservado).
+        // `provider_model_mismatch`. Desde a task-p2-1381 subtarefa 2 compara
+        // reserva × par efetivo persistido (reservedProvider capturado antes da
+        // persistência). O helper nunca lança — a sessão não é bloqueada em
+        // hipótese alguma (fail-open preservado).
         await analystProviderMismatchAlert({
           taskId: context.taskId,
           executionId: context.executionId,
           tarefaId,
-          effectiveModel: context.model ?? 'console-default',
+          effectiveModel,
+          ...(effectiveProvider ? { reservedProvider: reservedProvider ?? null } : {}),
         })
       }),
       onSessionResumed: async (session, context) => auditAnalyst(async () => {

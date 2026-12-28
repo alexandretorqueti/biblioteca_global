@@ -26,6 +26,16 @@ export interface ProviderModelMismatchInput {
   tarefaId: number
   /** Modelo efetivo com o qual a sessão de análise foi criada. */
   effectiveModel?: string | null
+  /**
+   * Provider reservado capturado ANTES da persistência do par efetivo
+   * (task-p2-1381 subtarefa 2 — "Limites por provider"). Quando informado
+   * (mesmo `null`), o alerta compara reserva × par efetivo persistido sem
+   * reler `task_runtime_facts`: após a persistência a coluna `provider` já
+   * contém o provider efetivo e uma releitura mascararia a divergência.
+   * Quando omitido (`undefined`), mantém o comportamento legado de ler o
+   * fato no banco.
+   */
+  reservedProvider?: string | null
 }
 
 /**
@@ -56,11 +66,18 @@ export function createAnalystProviderModelMismatchAlert(
       const effectiveModel = String(input.effectiveModel ?? '').trim()
       const effectiveProvider = providerFromModel(effectiveModel)
       if (!effectiveProvider) return null
-      const [rows] = await pool.query<Array<RowDataPacket & { provider: string | null }>>(
-        'SELECT provider FROM task_runtime_facts WHERE tarefa_id = ? LIMIT 1',
-        [input.tarefaId],
-      )
-      const reservedProvider = String(rows[0]?.provider ?? '').trim()
+      // task-p2-1381 subtarefa 2: parâmetro explícito tem prioridade sobre a
+      // leitura do fato (o fato já pode carregar o par efetivo persistido).
+      let reservedProvider: string
+      if (input.reservedProvider !== undefined) {
+        reservedProvider = String(input.reservedProvider ?? '').trim()
+      } else {
+        const [rows] = await pool.query<Array<RowDataPacket & { provider: string | null }>>(
+          'SELECT provider FROM task_runtime_facts WHERE tarefa_id = ? LIMIT 1',
+          [input.tarefaId],
+        )
+        reservedProvider = String(rows[0]?.provider ?? '').trim()
+      }
       if (!reservedProvider) return null
       if (reservedProvider.toLowerCase() === effectiveProvider.trim().toLowerCase()) return null
       const event: ProviderModelMismatchEvent = {

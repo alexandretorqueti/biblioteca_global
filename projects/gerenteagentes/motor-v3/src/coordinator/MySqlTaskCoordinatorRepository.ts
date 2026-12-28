@@ -555,6 +555,73 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     if (result.affectedRows !== 1) throw new Error(`Lease de análise ausente para ${executionId}`)
   }
 
+  /**
+   * task-p2-1381 subtarefa 2 — "Limites por provider": persiste o par EFETIVO
+   * (provider/modelo) da sessão de análise em `task_runtime_facts` e no lease
+   * vigente, para que `providerCapacityDecision` conte a vaga sob o provider
+   * REAL em execução. Um fallback legítimo (erro/429/cooldown) troca o provider
+   * depois da reserva; sem esta persistência o provider antigo segura um slot
+   * fantasma e o provider efetivo fica sem contagem (limite violado).
+   *
+   * Atomicidade/corrida: o par efetivo é gravado por um ÚNICO UPDATE
+   * condicional (`analysis_execution_id` = execução corrente e não terminal).
+   * O claim (`claimAnalysis`) só casa linhas com `analysis_execution_id IS
+   * NULL`/`analysis_started_at IS NULL`, estados mutuamente exclusivos com o
+   * filtro daqui — não há corrida entre persistência e claim. O SELECT ... FOR
+   * UPDATE serializa leituras concorrentes do mesmo fato e captura o par
+   * reservado anterior (insumo do alerta `provider_model_mismatch`).
+   *
+   * O lease (`motor_active_executions`, lado da UNIÃO de `analysis_count`)
+   * acompanha o fato: o provider antigo libera a vaga e a deduplicação por
+   * `tarefa_id` da UNIÃO permanece íntegra (a mesma tarefa conta 1 no provider
+   * efetivo, nunca 2).
+   *
+   * Fail-open para o chamador: lança em erro de banco (o chamador — wiring de
+   * `onSessionCreated` no start — engole e loga, como `auditAnalyst`); não
+   * toca em contadores nem em estado de tarefa além do par efetivo.
+   */
+  async persistEffectiveAnalysisPair(
+    executionId: string,
+    provider: string,
+    model: string | null,
+  ): Promise<{ applied: boolean; previousProvider: string | null; previousModel: string | null }> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [rows] = await connection.query<Array<RowDataPacket & { provider: string | null; reserved_model: string | null }>>(
+        `SELECT provider, reserved_model FROM task_runtime_facts
+          WHERE analysis_execution_id = ? AND terminal_status IS NULL
+          LIMIT 1 FOR UPDATE`,
+        [executionId],
+      )
+      if (!rows[0]) {
+        await connection.commit()
+        return { applied: false, previousProvider: null, previousModel: null }
+      }
+      const previousProvider = rows[0].provider == null ? null : String(rows[0].provider)
+      const previousModel = rows[0].reserved_model == null ? null : String(rows[0].reserved_model)
+      await connection.query<ResultSetHeader>(
+        `UPDATE task_runtime_facts
+            SET provider = ?, reserved_model = ?, updated_at = NOW()
+          WHERE analysis_execution_id = ? AND terminal_status IS NULL`,
+        [provider, model, executionId],
+      )
+      await connection.query<ResultSetHeader>(
+        `UPDATE motor_active_executions
+            SET provider = ?, model = COALESCE(?, model)
+          WHERE execution_id = ? AND phase = 'analysis'`,
+        [provider, model, executionId],
+      )
+      await connection.commit()
+      return { applied: true, previousProvider, previousModel }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
   async releaseAnalysisLease(executionId: string): Promise<void> {
     await this.pool.query('DELETE FROM motor_active_executions WHERE execution_id = ? AND phase = \'analysis\'', [executionId])
   }
