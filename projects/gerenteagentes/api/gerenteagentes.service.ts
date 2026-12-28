@@ -26,6 +26,11 @@ import { TASK_STATUS_FINAIS } from '../src/shared/task-statuses';
 import { PROJECT_DB_FACTORY, type ProjectDbFactory } from '../../../apps/api/src/modules/crud/project-db.factory';
 import { SCHEMA_REGISTRY, type SchemaRegistry } from '../../../apps/api/src/modules/crud/schema-registry';
 import {
+  derivarMotivoVerificacao,
+  type EventoPosDeploy,
+  type MotivoVerificacaoPosDeploy,
+} from './verificacao-posdeploy-motivo';
+import {
   tarefas,
   tarefaDependencias,
   subtarefas,
@@ -1428,6 +1433,18 @@ export class GerenteAgentesService {
       [String(row.batch_id ?? '')].filter(Boolean),
     );
 
+    // Motivo estruturado (task-p2-1380, subtarefa 1): campo ADITIVO, apenas
+    // para status failed/inconclusive, derivado de fontes PERSISTIDAS com
+    // prioridade determinística evento → verdict_json → operation log.
+    // Nenhuma fonte ⇒ null (fallback explícito na UI; nunca fabrica motivo).
+    const motivo = await this.motivoVerificacaoPosDeploy(db, {
+      status: String(row.status ?? ''),
+      batchId: String(row.batch_id ?? ''),
+      verdict,
+      verdictParseError,
+      manual,
+    });
+
     return {
       ...auditoria,
       verdict,
@@ -1437,7 +1454,70 @@ export class GerenteAgentesService {
       tarefasCorretivas: await this.tarefasCorretivasDoBatch(db, String(row.batch_id ?? '')),
       consoleSession,
       mission,
+      motivo,
     };
+  }
+
+  /**
+   * Motivo estruturado da verificação pós-deploy (failed/inconclusive).
+   *
+   * Fontes persistidas, em ordem de prioridade:
+   *  1. `tarefa_eventos` do lote (`tarefa_external_id = 'batch:<batchId>'`) —
+   *     eventos gravados por `PostDeployVerifier.safeRecord`;
+   *  2. o próprio `verdict_json` (já parseado pelo chamador);
+   *  3. última linha `phase='failed'` de `motor_operation_log` vinculada ao
+   *     lote (o logger NÃO grava batch_id — a vinculação usa `tarefa_id` =
+   *     batch_id ou o external_id de uma tarefa do lote, ambos indexados; o
+   *     filtro `reason_code LIKE 'postdeploy%'` restringe à família pós-deploy).
+   *
+   * Somente SELECT; para status fora de failed/inconclusive nem consulta.
+   */
+  private async motivoVerificacaoPosDeploy(
+    db: Awaited<ReturnType<GerenteAgentesService['dbDoMotor']>>,
+    entrada: {
+      status: string;
+      batchId: string;
+      verdict: Record<string, unknown> | null;
+      verdictParseError: boolean;
+      manual: boolean;
+    },
+  ): Promise<MotivoVerificacaoPosDeploy | null> {
+    if (entrada.status !== 'failed' && entrada.status !== 'inconclusive') return null;
+    const batchId = entrada.batchId;
+    let eventos: EventoPosDeploy[] = [];
+    let operacaoLog: Record<string, unknown> | null = null;
+    if (batchId) {
+      const [linhasEventos] = await db.execute(sql`
+        SELECT evento, payload, created_at
+          FROM tarefa_eventos
+         WHERE tarefa_external_id = ${`batch:${batchId}`}
+           AND evento LIKE 'postdeploy%'
+         ORDER BY id DESC
+         LIMIT 20`);
+      eventos = (linhasEventos as unknown as EventoPosDeploy[]) ?? [];
+      const [linhasLog] = await db.execute(sql`
+        SELECT ol.id, ol.reason_code, ol.result_json, ol.input_json, ol.created_at
+          FROM motor_operation_log ol
+         WHERE ol.phase = 'failed'
+           AND ol.reason_code LIKE 'postdeploy%'
+           AND (ol.tarefa_id = ${batchId}
+                OR ol.tarefa_id IN (
+                  SELECT t.external_id FROM tarefas t
+                    JOIN deploy_requests dr ON dr.tarefa_id = t.id
+                   WHERE dr.batch_id = ${batchId} AND t.external_id IS NOT NULL))
+         ORDER BY ol.id DESC
+         LIMIT 1`);
+      const linhaLog = (linhasLog as unknown as Array<Record<string, unknown>>)[0];
+      operacaoLog = linhaLog ?? null;
+    }
+    return derivarMotivoVerificacao({
+      status: entrada.status,
+      verdict: entrada.verdict,
+      verdictParseError: entrada.verdictParseError,
+      manual: entrada.manual,
+      eventos,
+      operacaoLog,
+    });
   }
 
   /**
