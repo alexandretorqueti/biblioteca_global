@@ -22,6 +22,7 @@ import {
 import { SELECT_CAMPOS_CADASTRO_DB, type RowBrutoCadastroDb } from '../deploy/ProjectDbResolution.js'
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
+import type { PostDeploySessionTarget } from '../shared/postDeploySessionProbe.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
 import { isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery } from '../shared/motorIdlePredicate.js'
 import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
@@ -701,6 +702,37 @@ function composeCorrectionDescription(
   ].join('\n')
 }
 
+/** Sufixo determinístico da âncora 'postdeploy-yield-' (sha1 truncado, mesmo padrão lane-full). */
+function idempotencyKeySuffix(batchId: string): string {
+  return createHash('sha1').update(`yield:${batchId}`).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)
+}
+
+/**
+ * Âncora de correlation_id do yield (task-p2-1385, subtarefa 4): estável por
+ * batch; a cauda da pausa (epoch do re-enfileiramento) é anexada pelo caller.
+ * Exportada para os testes verificarem a âncora no outbox sem duplicar a deriva.
+ */
+export function yieldCorrelationAnchor(batchId: string): string {
+  return `postdeploy-yield-${idempotencyKeySuffix(batchId)}-`
+}
+
+/**
+ * Resultado de UMA passada do yield por reativação do pipeline (tarefa
+ * task-p2-1385, subtarefa 4) — contadores apenas; nenhuma decisão nova sai daqui.
+ */
+export interface YieldSummary {
+  /** Linhas 'running' com lease viva candidatas ao yield. */
+  candidates: number
+  /** Candidatas cuja sonda disse 'alive' e abort foi tentado no Console. */
+  aborted: number
+  /** Pausas concluídas (CAS vencido + mensagem re-enfileirada no outbox). */
+  yielded: number
+  /** Sem session key ou sem Console consultável ⇒ nunca abortou (regra R1). */
+  skippedNoLease: number
+  /** Pausa vigente no outbox (linha pending da âncora ainda não amadureceu) ⇒ aguarda. */
+  deferred: number
+}
+
 /**
  * Resumo de uma passada do sweep de dono morto na lane pós-deploy (subtarefa 2
  * — posdeploy-lease-morte-heartbeat-1). Consumido pelo guard da lane e pelo
@@ -858,6 +890,11 @@ export class PostDeployVerifier {
     this.leaseHeartbeatStaleSeconds = leaseHeartbeatStaleSeconds && leaseHeartbeatStaleSeconds > 0
       ? Math.ceil(leaseHeartbeatStaleSeconds)
       : resolvePostDeployLeaseHeartbeatStaleSeconds()
+    // Delay do re-enfileiramento pós-yield (task-p2-1385, subtarefa 4): resolvido por env no construtor — sem novo slot posicional para não deslocar os construtores de teste existentes.
+    const yieldDelayRaw = Number(process.env.MOTOR_POSTDEPLOY_YIELD_REQUEUE_DELAY_MS || 300_000)
+    this.yieldRequeueDelayMs = Number.isFinite(yieldDelayRaw) && yieldDelayRaw > 0
+      ? Math.trunc(yieldDelayRaw)
+      : 300_000
   }
 
   readonly maxConcurrent: number
@@ -868,6 +905,14 @@ export class PostDeployVerifier {
   readonly heartbeatStaleSeconds: number
   /** Janela do heartbeat da LEASE (subtarefa 2 — posdeploy-lease-morte-heartbeat-1). */
   readonly leaseHeartbeatStaleSeconds: number
+  /**
+   * Delay (ms) do re-enfileiramento após um yield por reativação do pipeline
+   * (task-p2-1385, subtarefa 4): histerese anti ping-pong — a mensagem só
+   * amadurece no outbox depois deste atraso. Default env
+   * MOTOR_POSTDEPLOY_YIELD_REQUEUE_DELAY_MS → 300_000 (5min). Resolvido no
+   * construtor SEM novo slot posicional (a assinatura é estável para os testes).
+   */
+  private readonly yieldRequeueDelayMs: number
   /** Identidade desta instância (${uuid}@${hostname}) gravada em owner_instance (migration 0145, subtarefa 3). */
   private readonly instanceId: string
   readonly timeoutCeilingMs: number
@@ -4315,6 +4360,196 @@ export class PostDeployVerifier {
       case 'INCONGRUENTE': return 'incongruent'
       case 'INCONCLUSIVO': return 'inconclusive'
       default: return 'unknown'
+    }
+  }
+
+  /**
+   * Yield da verificação pós-deploy quando o pipeline reativa (tarefa
+   * task-p2-1385, subtarefa 4). Requisito do usuário: "Caso uma verificação
+   * pós deploy esteja rodando e uma tarefa for para análise ou em andamento,
+   * ela deve ser pausada, e reiniciada quando o motor estiver novamente em
+   * repouso."
+   *
+   * Para cada linha `running` COM lease viva de postdeploy_monitor:
+   *  (a) sonda canônica da sessão (createPostDeploySessionProbe — a MESMA
+   *      instância compartilhada com guard/sweeper); sem Console consultável
+   *      não há certeza ⇒ jamais abortar (regra R1 da sonda);
+   *  (b) probe 'alive' ⇒ abort via ConsoleHttpApi.abortSession (/api/chat/abort),
+   *      padrão ReadLoopGuard — NUNCA enviar mensagem em sessão com run ativo
+   *      (decisão Alexandre, incidente 1137); probe done/dead/unknown ⇒ no-op;
+   *  (c) purga das leases postdeploy_monitor do batch + CAS running→pending
+   *      SEM consumir retry_count (pausa não é falha; verdict_json intocado);
+   *  (d) re-enfileiramento DEPLOY_BATCH_SUCCEEDED {retry:true} pelo outbox da
+   *      fila dedicada com delay mínimo (`yieldRequeueDelayMs`) e âncora de
+   *      correlation_id 'postdeploy-yield-' — histerese anti ping-pong: só
+   *      volta quando o motor repousar E o gate pipeline_idle (subtarefa 3)
+   *      deixar claimar. Reinício = NOVA sessão (usuário pediu reiniciar,
+   *      não retomar): a retomada canônica cria sessão própria.
+   *
+   * Idempotente por construção: tudo é CAS/guardado por lease viva; chamadas
+   * concorrentes ou repetidas não duplicam abort nem reemissão (a segunda vê
+   * linha já pending). Nunca lança.
+   */
+  async yieldRunningForPipeline(
+    reason: string,
+    options?: { nowMs?: number; batchIds?: readonly string[] },
+  ): Promise<YieldSummary> {
+    const summary: YieldSummary = { candidates: 0, aborted: 0, yielded: 0, skippedNoLease: 0, deferred: 0 }
+    try {
+      // Filtro opcional por batch (reconciler decide o grace por projeto e
+      // passa as elegíveis): sem ele a varredura global poderia abortar uma
+      // corrida recém-iniciada de OUTRO projeto — 'verificação com progresso
+      // legítimo dentro do grace nunca é pausada' vale para todas as linhas.
+      const batchFilter = Array.isArray(options?.batchIds) && options.batchIds.length > 0
+        ? `AND pv.batch_id IN (${options.batchIds.map(() => '?').join(', ')})`
+        : ''
+      const [rows] = await this.pool.query<Array<RowDataPacket & {
+        batch_id: string
+        retry_count: number | null
+        session_key: string | null
+        primary_task_id: string | null
+      }>>(
+        `SELECT pv.batch_id,
+                pv.retry_count,
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
+           FROM motor_postdeploy_verifications pv
+           JOIN deploy_batches db ON db.batch_id = pv.batch_id
+          WHERE db.status = 'succeeded'
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND pv.status = 'running'
+            ${batchFilter}
+            AND EXISTS (
+              SELECT 1 FROM motor_active_executions mae
+               WHERE mae.phase = 'postdeploy_monitor'
+                 AND mae.expires_at > NOW()
+                 AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+            )`,
+        batchFilter ? (options?.batchIds ?? []).map(String) : [],
+      )
+      summary.candidates = rows.length
+      for (const row of rows) {
+        const batchId = String(row.batch_id)
+        // Idempotência entre ciclos: pausa vigente (mensagem do yield ainda
+        // 'pending' no outbox, aguardando amadurecer) ⇒ não re-abort nem
+        // re-defer a mesma pausa por ciclo — a retomada acontece quando a
+        // linha amadurecer e o gate pipeline_idle (subtarefa 3) liberar.
+        let pendingYields = 0
+        try {
+          const [pendingRows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+            `SELECT COUNT(*) AS total FROM motor_outbox
+              WHERE type = 'DEPLOY_BATCH_SUCCEEDED'
+                AND destination_queue = ?
+                AND correlation_id LIKE ?
+                AND status = 'pending'`,
+            [this.queueName, `${yieldCorrelationAnchor(batchId)}%`],
+          )
+          pendingYields = Number(pendingRows[0]?.total ?? 0)
+        } catch (error) {
+          // Sem certeza da pausa vigente não se aborta (fail-safe conservador).
+          console.warn(`[PostDeployVerifier] Yield — contagem de pausas vigentes falhou p/ batch ${batchId} (no-op):`, error instanceof Error ? error.message : String(error))
+          continue
+        }
+        if (pendingYields > 0) {
+          summary.deferred += 1
+          continue
+        }
+        const sessionKey = String(row.session_key ?? '').trim()
+        const consoleApi = this.rescueConsoleApi
+        if (!sessionKey || !consoleApi) {
+          // Sem key ou sem Console não há certeza de sessão viva ⇒ nunca abortar.
+          summary.skippedNoLease += 1
+          continue
+        }
+        let agentId = 'biblioteca-global'
+        try {
+          const tasks = await this.loadBatchTasks(batchId)
+          agentId = (tasks[0]?.agent_id || '').trim() || agentId
+        } catch {
+          // sem contexto de tarefa o probe ainda decide pela key
+        }
+        const target: PostDeploySessionTarget = { sessionId: '', sessionKey, agentId }
+        let status: string
+        try {
+          status = (await this.sessionProbeFor().probe(target)).status
+        } catch (error) {
+          console.warn(`[PostDeployVerifier] Yield — sonda falhou p/ batch ${batchId} (no-op):`, error instanceof Error ? error.message : String(error))
+          continue
+        }
+        if (status !== 'alive') continue // done/dead/unknown ⇒ dono não está rodando; pausar nada.
+        summary.aborted += 1
+        try {
+          await consoleApi.abortSession?.({ sessionId: '', sessionKey, agentId })
+        } catch (error) {
+          // Abort é best-effort documentado no contrato do ConsoleHttpApi;
+          // a pausa do banco segue mesmo com erro de abort (lease purgada).
+          console.warn(`[PostDeployVerifier] Yield — abortSession falhou p/ batch ${batchId}:`, error instanceof Error ? error.message : String(error))
+        }
+        await this.purgeStaleMonitorLeases(batchId)
+        if (!await this.rependRunningToPendingForYield(batchId)) continue // CAS perdedor: outra instância já pausou.
+        // Histerese anti ping-pong (subtarefa 4): timestamp FUTURO agora+delay
+        // gravado com respectMessageTimestamp — o OutboxPublisher só publica
+        // quando amadurece; junto, o gate pipeline_idle (subtarefa 3) impede
+        // claim novo enquanto o pipeline não repousar. Reinício = NOVA sessão.
+        // A âncora 'postdeploy-yield-<token>' é estável por batch e a cauda
+        // <epoch> torna a chave lógica (type,task_id,correlation_id) única por
+        // pausa — nunca colide com uma reemissão anterior já publicada.
+        const requeueAtMs = (options?.nowMs ?? Date.now()) + this.yieldRequeueDelayMs
+        const requeueAt = new Date(requeueAtMs)
+        const retryMessage = createQueueMessage({
+          type: 'DEPLOY_BATCH_SUCCEEDED',
+          taskId: String(row.primary_task_id ?? '').trim() || batchId,
+          executionId: boundedPostdeployId(`postdeploy-yield-${batchId}-${requeueAtMs}`),
+          correlationId: `${yieldCorrelationAnchor(batchId)}${requeueAtMs}`,
+          causationId: undefined,
+          // timestamp FUTURO: createQueueMessage grava ISO; insertRetryOutbox
+          // com respectMessageTimestamp persiste este valor no outbox (o
+          // publisher só publica quando amadurece — mesmo contrato da
+          // reemissão lane-cheia).
+          timestamp: requeueAt.toISOString(),
+          payload: { batchId, retry: true },
+        })
+        try {
+          await this.insertRetryOutbox(this.pool, retryMessage, { respectMessageTimestamp: true })
+        } catch (error) {
+          console.error(`[PostDeployVerifier] Yield — falha ao re-enfileirar batch ${batchId}:`, error instanceof Error ? error.message : String(error))
+          continue
+        }
+        summary.yielded += 1
+        await this.safeRecord(batchId, 'postdeploy_yielded_pipeline_busy', {
+          batchId,
+          sessionKey,
+          reason,
+          probeStatus: status,
+          agentId,
+        })
+        await this.logOperation(batchId, 'decision', 'executed', retryMessage, {
+          reasonCode: 'postdeploy_yielded_pipeline_busy',
+          result: { batchId, sessionKey, reason, probeStatus: status, agentId, requeueAt: requeueAt.toISOString(), yieldDelayMs: this.yieldRequeueDelayMs },
+        })
+      }
+    } catch (error) {
+      // Nunca lança para o chamador (reconciler não pode derrubar o ciclo).
+      console.error('[PostDeployVerifier] yieldRunningForPipeline falhou:', error instanceof Error ? error.message : String(error))
+    }
+    return summary
+  }
+
+  /** CAS de pausa: running→pending SEM consumir retry_count e sem tocar verdict_json. */
+  private async rependRunningToPendingForYield(batchId: string): Promise<boolean> {
+    try {
+      const [result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications
+            SET status = 'pending', updated_at = NOW()
+          WHERE batch_id = ?
+            AND status = 'running'
+            AND verdict_json IS NULL`,
+        [batchId],
+      )
+      return result.affectedRows > 0
+    } catch (error) {
+      console.error(`[PostDeployVerifier] Yield — falha ao re-pendenciar batch ${batchId}:`, error instanceof Error ? error.message : String(error))
+      return false
     }
   }
 
