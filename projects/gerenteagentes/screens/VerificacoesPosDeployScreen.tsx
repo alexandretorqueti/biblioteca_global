@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 import {
   Alert,
   Box,
@@ -100,6 +100,21 @@ const filtrosVazios: Filtros = { status: "", tarefa: "", de: "", ate: "" }
 
 const paginaInicial = 1
 const tamanhoPaginaInicial = 20
+
+/**
+ * Auto-refresh da lista (task-p2-1385, subtarefa 2): com pelo menos uma linha
+ * 'pending'/'running' a tela recarrega sozinha a cada 20s, para o status
+ * 'Em execução' aparecer sem reload manual. Quando tudo é terminal, ninguém
+ * consulta a API periodicamente.
+ */
+export const POLLING_POS_DEPLOY_MS = 20_000
+
+/** Status transitórios que justificam continuar o polling. */
+const STATUS_TRANSITORIOS = ["pending", "running"]
+
+function temStatusTransitorio(lista: VerificacaoLista[]): boolean {
+  return lista.some(item => STATUS_TRANSITORIOS.includes(String(item.status ?? "")))
+}
 
 /** Janela da retomada level-triggered (PostDeployVerifier: 48h do fim do lote). */
 export const JANELA_RETOMADA_HORAS = 48
@@ -459,10 +474,12 @@ export default function VerificacoesPosDeployScreen(
   const [refazendoId, setRefazendoId] = useState<number | null>(null)
   const [feedback, setFeedback] = useState<{ severity: "success" | "error"; mensagem: string } | null>(null)
 
-  const carregar = useCallback(async () => {
+  const carregar = useCallback(async (silencioso = false) => {
     if (!api) { setLoading(false); setError("A conexão com a API ainda não está disponível.") ; return }
-    setLoading(true)
-    setError(null)
+    if (!silencioso) {
+      setLoading(true)
+      setError(null)
+    }
     try {
       const result = await api.http.request<ListaResult>("GET", "/gerenteagentes/motor-v3/verificacoes-pos-deploy", {
         auth: "access",
@@ -478,15 +495,65 @@ export default function VerificacoesPosDeployScreen(
       setRows(result.items ?? [])
       setTotal(numero(result.total))
     } catch (cause) {
-      setRows([])
-      setTotal(0)
-      setError(cause instanceof Error ? cause.message : "Não foi possível carregar as verificações pós-deploy.")
+      if (!silencioso) {
+        setRows([])
+        setTotal(0)
+        setError(cause instanceof Error ? cause.message : "Não foi possível carregar as verificações pós-deploy.")
+      }
     } finally {
-      setLoading(false)
+      if (!silencioso) setLoading(false)
     }
   }, [api, aplicados, page, pageSize])
 
   useEffect(() => { void carregar() }, [carregar])
+
+  // ---- Auto-refresh (task-p2-1385, subtarefa 2) -----------------------------
+  // Espelho do último carregar + da lista: o intervalo lê por ref e nunca é
+  // recriado a cada mudança de estado (só quando há/ deixa de haver linha
+  // transitória).
+  const carregarRef = useRef(carregar)
+  carregarRef.current = carregar
+  const rowsRef = useRef(rows)
+  rowsRef.current = rows
+  const apiRef = useRef(api)
+  apiRef.current = api
+  const selecionarRef = useRef<(id: number) => Promise<void>>(() => Promise.resolve())
+  const selectedIdRef = useRef<number | null>(selectedId)
+  selectedIdRef.current = selectedId
+  const emVooRef = useRef(false)
+
+  const haTransitorio = temStatusTransitorio(rows)
+
+  useEffect(() => {
+    if (!haTransitorio) return undefined
+    let cancelado = false
+    async function ciclo() {
+      if (emVooRef.current || cancelado) return
+      emVooRef.current = true
+      const idAberto = selectedIdRef.current
+      const statusAntes = idAberto !== null
+        ? String((rowsRef.current.find(item => numero(item.id) === idAberto)?.status) ?? "")
+        : ""
+      try {
+        await carregarRef.current(true)
+        // Painel de detalhe aberto: se a linha mudou de status, recarrega o
+        // detalhe também (best-effort — falha não derruba a tela).
+        if (idAberto !== null && apiRef.current) {
+          const statusDepois = String((rowsRef.current.find(item => numero(item.id) === idAberto)?.status) ?? "")
+          if (statusDepois !== statusAntes) {
+            selecionarRef.current(idAberto).catch(() => undefined)
+          }
+        }
+      } finally {
+        emVooRef.current = false
+      }
+    }
+    const timer = setInterval(() => { void ciclo() }, POLLING_POS_DEPLOY_MS)
+    return () => {
+      cancelado = true
+      clearInterval(timer)
+    }
+  }, [haTransitorio, api])
 
   const selecionar = useCallback(async (id: number) => {
     if (!api) { setDetailError("A conexão com a API ainda não está disponível."); return }
@@ -504,6 +571,7 @@ export default function VerificacoesPosDeployScreen(
       setDetailLoading(false)
     }
   }, [api])
+  selecionarRef.current = selecionar
 
   const fecharDetalhe = () => { setSelectedId(null); setDetail(null); setDetailError(null) }
 
