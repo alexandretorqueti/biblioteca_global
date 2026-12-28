@@ -95,6 +95,34 @@ esteve disponível nesta sessão (provider local `terminated`); a paridade visua
 está documentada pelos screenshots + asserções de DOM acima, que cobrem
 presença, conteúdo e tema das regiões do cockpit.
 
+## Resultado da verificação da subtarefa no detalhe (task-p2-1379)
+
+Adição do botão **“Ver resultado da verificação”** ao detalhe da tarefa na aba
+Execução (revisão pós-subtarefa). Distinção explícita e obrigatória:
+**verificação PÓS-SUBTAREFA = revisão do analista** (`motor_subtask_reviews`,
+gate `MOTOR_SUBTASK_REVIEW_ENABLED`) × **verificação PÓS-DEPLOY = monitor**
+(`verificacoes-pos-deploy`, prompt `monitor.verificacao_pos_deploy`). Este
+botão/endpoint NÃO misturam as duas — só a primeira.
+
+- [x] Botão aparece apenas para subtarefas `completed|verified` COM reviews
+      persistidas (`reviewCount > 0`); em execução ou sem reviews fica oculto.
+- [x] Clique abre o diálogo com as rodadas/opiniões via
+      `GET /api/gerenteagentes/tarefas/:id/subtarefas/:seq/verificacao`
+      (módulo puro `projects/gerenteagentes/api/subtask-verificacao.ts`; zero
+      linhas ⇒ array vazio, nunca erro).
+- [x] Diálogo exibe por rodada: veredito efetivo, chip de opiniões divergentes,
+      modelo/confiança/resumo/razões/orientação(outcome) por opinião; estado
+      vazio tratado (“Nenhuma verificação registrada para esta subtarefa”).
+- [x] Mock e2e espelha o contrato real
+      (`apps/web/e2e/mapa-agentes-cockpit-mock-api.ts`, função
+      `verificacaoSubtaskMock`) — mesma forma snake_case/camelCase consumida pela UI.
+- **Validação executada nesta subtarefa (worktree task-p2-1379/2439/a1):**
+  - Suíte API: `npx vitest run projects/gerenteagentes/api` → **68 arquivos | 594 testes ✓**, rc=0 (log `/tmp/gate-api.log`).
+  - Suíte telas: `npx vitest run projects/gerenteagentes/screens` → **60 arquivos | 696 testes ✓**, rc=0 (log `/tmp/gate-screens.log`). Inclui os casos novos do fluxo botão→diálogo→rodadas.
+  - Typecheck: `npm run typecheck` (agregado workspaces + database; log `/tmp/gate-tsc.log`). Os 4 arquivos desta tarefa têm **ZERO** erros TS; os erros remanescentes são pré-existentes na base em `apps/api`, `projects/gerenteagentes/api` e outros projetos fora do escopo (mesma assinatura registrada acima para o cockpit).
+  - Build web: `npm run build --prefix apps/web` → OK, rc=0 (log `/tmp/gate-build-web.log`).
+  - Fluxo ponta-a-ponta com mock (botão → diálogo → dados das rodadas): coberto pela suíte jsdom de telas (`OperationMapScreen.test.tsx`, descrição “resultado da verificação da subtarefa”), que exercita exatamente esse caminho contra bundle http fake no formato do contrato real. O spec Playwright de paridade existe mas não pôde ser executado neste ambiente por ausência do binário `chrome-headless-shell` no cache compartilhado do Playwright (não-instalável sem tocar estado fora do workspace autorizado); a evidência funcional fica nos testes jsdom + mocks citados.
+
 ## Correções de dezembro preservadas
 
 Zero alteração em `projects/gerenteagentes/motor-v3/src` (conferido por
