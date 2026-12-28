@@ -55,6 +55,23 @@ function createMockPool(state: {
         return [{ affectedRows: 1 }]
       }
 
+      // Promoção pending→running (promotePendingToRunning, 1ª rodada e retry):
+      // CAS que só casa em status='pending'.
+      if (
+        sqlLower.includes('update motor_postdeploy_verifications')
+        && sqlLower.includes("set status = 'running'")
+      ) {
+        // Params do CAS: [claimExecutionId, batchId] quando há executionId,
+        // senão [batchId] — o batchId é sempre o ÚLTIMO parâmetro.
+        const p = (params ?? []) as string[]
+        const batchId = p[p.length - 1]
+        const existing = state.verifications.find(v => v.batch_id === batchId)
+        if (!existing) return [{ affectedRows: 0 }]
+        if (existing.status !== 'pending') return [{ affectedRows: 0 }]
+        existing.status = 'running'
+        return [{ affectedRows: 1 }]
+      }
+
       // INSERT ... ON DUPLICATE KEY UPDATE (persistVerification)
       if (sqlLower.includes('insert into motor_postdeploy_verifications') && sqlLower.includes('on duplicate key update')) {
         const [batchId, status, verdictJson, retryCount] = params as [string, string, string | null, number]
