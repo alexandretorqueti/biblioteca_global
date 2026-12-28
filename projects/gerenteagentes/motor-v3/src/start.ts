@@ -19,6 +19,7 @@ import 'dotenv/config'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { drizzle } from 'drizzle-orm/mysql2'
 import mysql from 'mysql2/promise'
+import type { RowDataPacket } from 'mysql2/promise'
 import * as schema from './db/schema.js'
 import { MessageBus } from './bus/MessageBus.js'
 import { EventLogger } from './bus/EventLogger.js'
@@ -420,6 +421,9 @@ async function start() {
       governedFailureHandler,
       promptResolver: new ManagedAnalysisPromptResolver(pool, contractArtifactStore),
       modelChainResolver: createAnalystModelChainResolver(pool),
+      // task-p2-1381 subtarefa 1 — "Limites por provider": re-check transacional
+      // antes do fallback cruzar provider na análise.
+      capacityPool: pool,
       modelFailureRecorder: async (model, error) => {
         const reason = error.message.slice(0, 100)
         const [updated] = await pool.query<any>(
@@ -599,6 +603,14 @@ async function start() {
       resumeRejectionNotifier: new MySqlResumeRejectionNotifier(pool),
       analysisFailure: new MySqlAnalysisFailureBlocker(pool),
       maxAnalysisAttempts: Number(process.env.MOTOR_QUEUE_MAX_ATTEMPTS || 3),
+      getFallbackProviderHoldReason: async (taskId) => {
+        const [rows] = await pool.query<RowDataPacket[]>(
+          `SELECT texto FROM tarefa_chats WHERE tarefa_id = (
+             SELECT id FROM tarefas WHERE external_id = ? OR CAST(id AS CHAR) = ? LIMIT 1)
+           AND role = 'analyst' ORDER BY id DESC LIMIT 1`, [taskId, taskId],
+        )
+        return rows[0]?.texto ?? null
+      },
       deployLock: deployRepository,
       analysisCapacity: deployRepository,
       // Retomada incremental de clarificação (task-p2-1040): o repositório
