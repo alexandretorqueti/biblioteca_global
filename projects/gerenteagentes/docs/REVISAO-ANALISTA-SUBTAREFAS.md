@@ -530,6 +530,48 @@ T7 → T8 → T12 → T10 → T11**.
     `api/__tests__/reversoes-registrada*.spec.ts` +
     `screens/OperationMapScreen.reversao-registro.test.tsx`.
 
+### Visualização dos resultados da revisão no detalhe da tarefa (task-p2-1379)
+
+- **Endpoint novo ✅ implementado (subtarefa 2438)** — módulo puro
+  `projects/gerenteagentes/api/subtask-verificacao.ts`: SQL canônica sobre
+  `motor_subtask_reviews` para UMA subtarefa via junção lógica
+  `(subtarefas.tarefa_id = :id) AND (subtarefas.seq = :seq)` (`subtarefa_id`
+  é referência LÓGICA sem FK física — decisão 2 do cabeçalho da migration
+  0119). Parâmetros via placeholders drizzle; zero linhas casando ⇒ array
+  vazio (nunca erro), desejado tanto para "subtarefa nunca verificada" quanto
+  para "task/subtarefa não existe". Ordenação estável round → opinion_index.
+  Tenant-scoping implícito na conexão do projeto (`dbDoMotor()`).
+- **Rota HTTP:** `GET /api/gerenteagentes/tarefas/:id/subtarefas/:seq/verificacao`
+  retorna as rodadas/opiniões registradas pela revisão pós-subtarefa
+  (`MOTOR_SUBTASK_REVIEW_ENABLED`). Espelhado no mock e2e de paridade
+  (`apps/web/e2e/mapa-agentes-cockpit-mock-api.ts`, função
+  `verificacaoSubtaskMock`) com o mesmo contrato snake_case/camelCase que a UI
+  consome.
+- **Botão ✅ implementado (subtarefa 2438):**
+  `projects/gerenteagentes/screens/OperationMapScreen.tsx` renderiza, dentro
+  do detalhe da tarefa (aba Execução), o botão **“Ver resultado da
+  verificação”** por subtarefa — visível apenas quando a subtarefa está em
+  status `completed|verified` E possui reviews persistidas
+  (`reviewCount > 0` no payload de motor-detail). O clique abre um diálogo
+  (`dialog-verificacao`) que carrega via `openVerification` as rodadas:
+  veredito efetivo por rodada, chip de opiniões divergentes, modelo,
+  confiança, resumo, razões e orientação (guidance) por opinião, além do
+  outcome na rodada final. Estado vazio tratado sem erro
+  (“Nenhuma verificação registrada para esta subtarefa”).
+- **⚠️ Distinção obrigatória pós-subtarefa × pós-deploy:** este endpoint/botão
+  exibem EXCLUSIVAMENTE a revisão do analista ao fim de cada subtarefa (T6–T8,
+  §7 acima; tabela `motor_subtask_reviews`). NÃO confundir com a verificação
+  PÓS-DEPLOY (monitor posdeploy / `verificacoes-pos-deploy`, prompt gerenciado
+  `monitor.verificacao_pos_deploy`, docs POSTDEPLOY-*): ela avalia o deploy já
+  publicado e tem rota/UI próprias. Nenhum dado de verificação pós-deploy entra
+  neste módulo nem neste botão.
+- **Testes:** suíte de telas em
+  `projects/gerenteagentes/screens/__tests__/OperationMapScreen.test.tsx`
+  (descrição “resultado da verificação da subtarefa”): presença condicional do
+  botão, carregamento das rodadas no diálogo (veredito efetivo,
+  divergência/confiança/modelo/resumo/razões/orientação/outcome) e estado
+  vazio — fluxo ponta-a-ponta validado com mock.
+
 ## 8. Riscos e mitigação
 
 | Risco | Mitigação |
