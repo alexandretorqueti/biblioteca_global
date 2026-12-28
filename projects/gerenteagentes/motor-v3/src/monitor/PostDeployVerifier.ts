@@ -23,6 +23,7 @@ import { SELECT_CAMPOS_CADASTRO_DB, type RowBrutoCadastroDb } from '../deploy/Pr
 import type { OperationLogger, OperationOutcome, OperationPhase } from '../commands/index.js'
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
+import { isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery } from '../shared/motorIdlePredicate.js'
 import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
@@ -176,7 +177,12 @@ export const LANE_FULL_PREFIX = 'lane-full-'
  * (ex.: 'lane_stuck' na exaustão do backoff — subtarefa de adiamento com teto).
  */
 export interface LaneFullDeferState {
-  /** Motivo pelo qual a reemissão está sendo feita ('postdeploy_lane_full' | 'postdeploy_lane_full_race'). */
+  /**
+   * Motivo pelo qual a reemissão está sendo feita:
+   * 'postdeploy_lane_full' | 'postdeploy_lane_full_race' |
+   * 'postdeploy_pipeline_busy' (task-p2-1385/2465 — gate pipeline_idle:
+   * há trabalho no pipeline enquanto o pós-deploy aguarda repouso).
+   */
   reasonCode?: string | null
   /** true quando a guarda foi acionada APÓS um claim bem-sucedido (corrida). */
   race?: boolean
@@ -1165,6 +1171,23 @@ export class PostDeployVerifier {
       if (!await this.isActive()) {
         preLogStage = 'active_flag_log'
         await this.logOperation(batchId, 'decision', 'skipped', message, { reasonCode: 'postdeploy_disabled' })
+        return
+      }
+
+      // ── Gate de repouso do pipeline (task-p2-1385/2465, subtarefa 3) ──
+      // O pós-deploy SÓ inicia com o motor em repouso: sem subtarefas
+      // running/delivered/verifying, análise em voo ou test_gate_jobs pendentes.
+      // Pipeline ocupado ⇒ NÃO reivindica; reemite a MESMA mensagem via o
+      // mecanismo existente de adiamento (backoff exponencial + dedupe por
+      // estado visível) com reasonCode 'postdeploy_pipeline_busy'. Retomada é
+      // level-triggered: a mensagem reemitida volta a ser consumida e
+      // re-checa este gate; bootScan/resumePendingRetries cobrem crashes —
+      // nenhum timer novo. Flag reversível sem deploy:
+      // motor.postdeploy.require_idle=false desliga o gate (comportamento
+      // histórico); falha de leitura NUNCA trava o claim (fail-open).
+      preLogStage = 'pipeline_idle'
+      if (!await this.pipelineIsIdleForPostDeploy()) {
+        await this.reemitLaneFull(message, { reasonCode: 'postdeploy_pipeline_busy' })
         return
       }
 
@@ -4227,6 +4250,47 @@ export class PostDeployVerifier {
     const model = String(rows[0]?.model ?? '')
     const slash = model.indexOf('/')
     return slash > 0 ? model.slice(0, slash) : null
+  }
+
+  /**
+   * Gate pipeline_idle (task-p2-1385/2465): flag reversível SEM deploy.
+   * chave `motor.postdeploy.require_idle` em motor_configuracoes: ausente ⇒
+   * LIGADO por default (fail-safe — comportamento novo é o padrão); valor
+   * false/0/'false'/'0' ⇒ DESLIGADO (comportamento histórico). Mesma semântica
+   * e mesmo padrão fail-open de isActive(). Falha de leitura NUNCA trava o
+   * claim: assume ligado e segue para a checagem do predicado canônico.
+   */
+  private async postDeployRequiresIdleFlagEnabled(): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { valor: boolean | number | string | null }>>(
+        `SELECT valor FROM motor_configuracoes WHERE chave = 'motor.postdeploy.require_idle' LIMIT 1`,
+      )
+      const value = rows[0]?.valor
+      if (value == null) return true // Ausente ⇒ LIGADO por default (fail-safe)
+      if (typeof value === 'boolean') return value !== false ? Boolean(value) : false
+      if (typeof value === 'number') return value !== 0 && !Number.isNaN(value) ? true : false
+      const normalized = String(value).trim().toLowerCase()
+      if (normalized === '' || normalized === 'true' || normalized === '1') return true
+      if (normalized === 'false' || normalized === '0') return false
+      // Valor fora do vocabulário esperado: mantém o default fail-safe (ligado).
+      console.warn(`[PostDeployVerifier] Flag motor.postdeploy.require_idle com valor inesperado (${String(value)}); assumindo ligada.`)
+      return true
+    } catch (error) {
+      console.warn('[PostDeployVerifier] Falha ao verificar flag require_idle:', error instanceof Error ? error.message : String(error))
+      return true // Em caso de erro, assume ligado — a checagem abaixo decide.
+    }
+  }
+
+  /** O pipeline está em repouso para o pós-deploy? Predicado canônico compartilhado com DeployRepository.isMotorIdle(). */
+  private async pipelineIsIdleForPostDeploy(): Promise<boolean> {
+    try {
+      if (!await this.postDeployRequiresIdleFlagEnabled()) return true // Gate desligado ⇒ comportamento histórico.
+      return await motorIdlePredicateIsMotorIdleQuery(this.pool)
+    } catch (error) {
+      // Falha na consulta NUNCA trava o claim — comportamento histórico (fail-open), mesmo padrão da lane/sessão gate.
+      console.warn('[PostDeployVerifier] Gate pipeline_idle indisponível (falha na consulta):', error instanceof Error ? error.message : String(error))
+      return true
+    }
   }
 
   private async isActive(): Promise<boolean> {
