@@ -601,10 +601,16 @@ export class MySqlDevelopmentExecutionRepository {
         payload: executionPayload,
       }) as QueueMessage<typeof executionPayload>
 
+      // Claim canônico pending -> running: único ponto em que a subtarefa ganha
+      // uma nova execução. `tentativas = tentativas + 1` (migration 0147) é
+      // cumulativo entre execuções e mora na MESMA transação do UPDATE de
+      // status — o guard `status = 'pending'` + `affectedRows !== 1` garante que
+      // redelivery da mesma mensagem não incrementa duas vezes.
       const [updated] = await connection.query<ResultSetHeader>(
         `UPDATE subtarefas
             SET status = 'running', provider = ?, updated_at = NOW(),
-                iniciada_em = COALESCE(iniciada_em, NOW())
+                iniciada_em = COALESCE(iniciada_em, NOW()),
+                tentativas = tentativas + 1
           WHERE id = ? AND status = 'pending'`,
         [developmentProvider, subtask.id],
       )
@@ -2092,6 +2098,10 @@ export class MySqlDevelopmentExecutionRepository {
       executionId: source.executionId,
       subtaskId: context.subtaskId,
       attempts: result.attempts,
+      // Total ACUMULADO de execuções da subtarefa (migration 0147) — `attempts`
+      // acima é só desta execução. Lido na mesma transação do bloqueio para o
+      // operador ver o total no chat/Mapa de agentes.
+      tentativas: await this.readTentativas(connection, context.subtaskId),
       error: reason.slice(0, 4_000),
       // Veredito pendente estruturado (rodadas/reprovações/teto/modelo do
       // revisor) para leitura do bloqueio no Mapa de agentes.
@@ -2113,6 +2123,20 @@ export class MySqlDevelopmentExecutionRepository {
       causationId: source.messageId,
       alertCause: reason,
     })
+  }
+
+  /**
+   * Lê o contador cumulativo `subtarefas.tentativas` (migration 0147) dentro
+   * da transação corrente. Tolerante a mock/linha ausente (retorna 0) para não
+   * derrubar o caminho de bloqueio por causa de uma leitura de diagnóstico.
+   */
+  private async readTentativas(connection: PoolConnection, subtaskId: number): Promise<number> {
+    const [rows] = await connection.query<Array<RowDataPacket & { tentativas: number | string | null }>>(
+      `SELECT tentativas FROM subtarefas WHERE id = ? LIMIT 1`,
+      [subtaskId],
+    )
+    if (!Array.isArray(rows)) return 0
+    return Number(rows[0]?.tentativas ?? 0) || 0
   }
 
   /**
@@ -2533,8 +2557,11 @@ export class MySqlDevelopmentExecutionRepository {
       executionId: `exec-subtask-${taskId}-${subtask.id}-${Date.now()}`,
       correlationId: subtaskExecutionCorrelation(source, Number(subtask.id)), causationId: source.messageId, payload,
     }) as QueueMessage<typeof payload>
+    // Mesmo incremento cumulativo do claim principal (migration 0147): o avanço
+    // sequencial é a outra porta que coloca subtarefa em `running` (gate de
+    // capacidade já espelhado aqui) — as duas portas contam `tentativas`.
     const [updated] = await connection.query<ResultSetHeader>(
-      `UPDATE subtarefas SET status = 'running', provider = COALESCE(?, provider), updated_at = NOW(), iniciada_em = COALESCE(iniciada_em, NOW()) WHERE id = ? AND status = 'pending'`,
+      `UPDATE subtarefas SET status = 'running', provider = COALESCE(?, provider), updated_at = NOW(), iniciada_em = COALESCE(iniciada_em, NOW()), tentativas = tentativas + 1 WHERE id = ? AND status = 'pending'`,
       [reservedProvider, subtask.id],
     )
     if (updated.affectedRows !== 1) return null

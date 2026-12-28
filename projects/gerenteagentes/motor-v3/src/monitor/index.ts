@@ -19,6 +19,17 @@ export {
 export { MonitorResolutionConsumer } from './MonitorResolutionConsumer.js'
 export { MonitorBlockerReconciler, type MonitorBlockerReconcilerConfig } from './MonitorBlockerReconciler.js'
 export { MonitorMissionRecoveryReconciler, type MonitorMissionRecoveryReconcilerConfig } from './MonitorMissionRecoveryReconciler.js'
+export {
+  ModelExhaustionAutoResumeReconciler,
+  AUTO_RESUME_EXHAUSTION_FLAG_KEY,
+  AUTO_RESUME_EXHAUSTION_WINDOW_KEY,
+  AUTO_RESUME_EXHAUSTION_RESOLVED_BY,
+  AUTO_RESUME_EXHAUSTION_DEFAULT_MINUTES,
+  AUTO_RESUME_EXHAUSTION_MIN_MINUTES,
+  AUTO_RESUME_EXHAUSTION_MAX_MINUTES,
+  AUTO_RESUME_EXHAUSTION_BLOCK_REASON,
+  type ModelExhaustionAutoResumeReconcilerConfig,
+} from './ModelExhaustionAutoResumeReconciler.js'
 export { TaskUnblockedConsumer } from './TaskUnblockedConsumer.js'
 export {
   ExternalResolutionHandler,
@@ -37,9 +48,12 @@ export {
   ConsoleHumanNotifier,
   TaskChatHumanNotifier,
   buildMonitorAlertText,
+  buildModelExhaustionAutoResumeText,
+  modelExhaustionAutoResumeMarker,
   monitorNotifyMarker,
   type MonitorHumanNotifier,
   type MonitorHumanNotifyInput,
+  type ModelExhaustionAutoResumeChatInput,
 } from './HumanNotifier.js'
 export { loadActiveBlocker, type ActiveBlockerRow, type ActiveBlockerFilter } from './ActiveBlockerLookup.js'
 export {

@@ -57,6 +57,26 @@ const inteiroPositivo = (valor: unknown, max: number): valor is number =>
 export const MOTOR_CONFIGURACOES: readonly MotorConfiguracaoDefinicao[] = [
   { chave: "motor.active", tipo: "boolean", valorPadrao: true, regraValidacao: "booleano", descricao: "Controla se o Motor pode iniciar novas atividades. Atividades já iniciadas continuam até o próximo ponto de despacho.", validar: (v) => typeof v === "boolean" },
   { chave: "motor.monitor.active", tipo: "boolean", valorPadrao: true, regraValidacao: "booleano", descricao: "Controla se o Monitor pode iniciar novas missões. Missões já iniciadas continuam até terminar.", validar: (v) => typeof v === "boolean" },
+  // Auto-retomada de bloqueios por exaustão de modelos (tarefa recuperacao-de-tarefa, subtarefa 2;
+  // seed 0148). Consumidor: projects/gerenteagentes/motor-v3/src/monitor/ModelExhaustionAutoResumeReconciler.ts.
+  {
+    chave: "motor.auto_resume_exaustao_modelos",
+    tipo: "boolean",
+    valorPadrao: true,
+    regraValidacao: "booleano",
+    descricao:
+      "Liga a auto-retomada de bloqueios por exaustão de modelos (`worker_exhausted`): vencida a janela de `motor.auto_resume_exaustao_modelos.minutos`, o reconciliador resolve o bloqueio (resolved_by='auto_exaustao_modelos'), emite TASK_UNBLOCKED e o TaskUnblockedConsumer devolve a subtarefa para a fila. Desligada, o bloqueio espera resolução humana como antes.",
+    validar: (v) => typeof v === "boolean",
+  },
+  {
+    chave: "motor.auto_resume_exaustao_modelos.minutos",
+    tipo: "number",
+    valorPadrao: 60,
+    regraValidacao: "inteiro entre 1 e 1440",
+    descricao:
+      "Janela em minutos após o bloqueio (bloqueios.blocked_at) antes da auto-retomada de um bloqueio por exaustão de modelos. Só tem efeito com `motor.auto_resume_exaustao_modelos` ligada; valor inválido cai no padrão 60.",
+    validar: (v) => inteiroPositivo(v, 1440),
+  },
   { chave: "motor.max_workers", tipo: "number", valorPadrao: 1, regraValidacao: "inteiro entre 1 e 100", descricao: "Número máximo global de tarefas de desenvolvimento em paralelo.", validar: (v) => inteiroPositivo(v, 100) },
   { chave: "motor.max_workers_per_project", tipo: "number", valorPadrao: 1, regraValidacao: "inteiro entre 1 e 100", descricao: "Número máximo de tarefas em paralelo por projeto.", validar: (v) => inteiroPositivo(v, 100) },
   { chave: "motor.max_delivery_attempts", tipo: "number", valorPadrao: 20, regraValidacao: "inteiro entre 1 e 200", descricao: "Número máximo de entregas por subtarefa antes de bloqueá-la por excesso de tentativas.", validar: (v) => inteiroPositivo(v, 200) },

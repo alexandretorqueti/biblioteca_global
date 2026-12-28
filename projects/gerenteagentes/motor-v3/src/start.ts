@@ -68,7 +68,7 @@ import { DeployRepository } from './deploy/DeployRepository.js'
 import { dispatchDeployResultFallback } from './deploy/DeployResultCallback.js'
 import { RemoteBlueGreenDeployer } from './deploy/RemoteBlueGreenDeployer.js'
 import { BaselinePreflightRecovery, TestGateConsumer, TestGateJobReconciler, TestGateOrchestrator, TestGateService, TestRecoveryConsumer, WorkspaceEnvironmentPreparer } from './testing/index.js'
-import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, resolvePostDeployQueueName, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper, SlotOwnershipWatchdog } from './monitor/index.js'
+import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, ModelExhaustionAutoResumeReconciler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, resolvePostDeployQueueName, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper, SlotOwnershipWatchdog } from './monitor/index.js'
 import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/index.js'
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
@@ -125,6 +125,9 @@ let monitorResolutionConsumer: MonitorResolutionConsumer | null = null
 let monitorQueueConsumer: QueueConsumer | null = null
 let monitorBlockerReconciler: MonitorBlockerReconciler | null = null
 let monitorMissionRecoveryReconciler: MonitorMissionRecoveryReconciler | null = null
+// tarefa recuperacao-de-tarefa, subtarefa 2: auto-retomada de bloqueios por
+// exaustão de modelos depois da janela configurável.
+let modelExhaustionAutoResumeReconciler: ModelExhaustionAutoResumeReconciler | null = null
 let taskUnblockedConsumer: TaskUnblockedConsumer | null = null
 let testGateQueueConsumer: QueueConsumer | null = null
 let testGateOutboxPublisher: OutboxPublisher | null = null
@@ -1042,6 +1045,14 @@ async function start() {
       governedFailureHandler,
     )
     taskUnblockedConsumer = new TaskUnblockedConsumer(pool, taskEvents)
+    // Auto-retomada de bloqueios `worker_exhausted` (tarefa recuperacao-de-
+    // tarefa, subtarefa 2): level-triggered, estado no banco — restart é
+    // irrelevante. Emite TASK_UNBLOCKED no outbox; a retomada é do
+    // TaskUnblockedConsumer (não reimplementada aqui).
+    modelExhaustionAutoResumeReconciler = new ModelExhaustionAutoResumeReconciler(pool, {
+      notifier: new TaskChatHumanNotifier(pool),
+      intervalMs: Number(process.env.MOTOR_AUTO_RESUME_EXHAUSTION_INTERVAL_MS || 60000),
+    })
     monitorBlockerReconciler = new MonitorBlockerReconciler(pool, {
       enqueue: message => monitorOutbox!.enqueue(message),
       destinationQueue: monitorQueue,
@@ -1363,6 +1374,8 @@ async function start() {
     monitorBlockerReconciler.start()
     await monitorMissionRecoveryReconciler.reconcile()
     monitorMissionRecoveryReconciler.start()
+    await modelExhaustionAutoResumeReconciler.reconcile()
+    modelExhaustionAutoResumeReconciler.start()
     // Geração Macro de tarefas (task-p2-1056 / PROPOSTA-GERACAO-MACRO-TAREFAS.md §3.1):
     // consumidor de geracoes_projeto pending (poll curto; a linha É a fila durável,
     // claim atômico com lease na migration 0098) + reconciliador de órfãos.
@@ -2369,6 +2382,7 @@ async function stopDurableServices(): Promise<void> {
   realtimeStatusDriftReconciler?.stop()
   monitorBlockerReconciler?.stop()
   monitorMissionRecoveryReconciler?.stop()
+  modelExhaustionAutoResumeReconciler?.stop()
   dlqReconciler?.stop()
   testGateJobReconciler?.stop()
   messageProcessingClaimReconciler?.stop()
