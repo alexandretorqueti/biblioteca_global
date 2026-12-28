@@ -73,6 +73,11 @@ export interface TaskUnblockedPayload {
   verdictOrigin?: string | null
   /** Quem desbloqueou: 'monitor' (automático) ou 'usuario'/'motor' (outros fluxos). */
   resolvedBy?: string
+  /**
+   * Subtarefa afetada, quando conhecida na origem (auto-retomada por exaustão
+   * de modelos): evita o lookup por bloqueio no TaskUnblockedConsumer.
+   */
+  subtaskId?: number | null
 }
 
 export interface TaskUnblockedMessageInput {

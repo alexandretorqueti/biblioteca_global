@@ -66,7 +66,7 @@ function novoService(
   let orderedSelects = 0;
   const task = { id: 1, externalId: 'task-1', titulo: 'Tarefa', ...(tarefaRow ?? {}) };
   const subtaskRows = [
-    { id: 10, seq: 1, titulo: 'Bloqueada', status: 'blocked', deliverCount: 0, resultado: null, scope: null, acceptanceCriteria: null, workspaceStatus: null, workspaceBranch: null, workspaceCommitSha: null, correctionForSubtaskId: null },
+    { id: 10, seq: 1, titulo: 'Bloqueada', status: 'blocked', deliverCount: 0, resultado: null, scope: null, acceptanceCriteria: null, workspaceStatus: null, workspaceBranch: null, workspaceCommitSha: null, correctionForSubtaskId: null, tentativas: 4 },
     { id: 11, seq: 2, titulo: 'Concluída', status: 'completed', deliverCount: 1, resultado: 'Entrega persistida', scope: null, acceptanceCriteria: null, workspaceStatus: null, workspaceBranch: null, workspaceCommitSha: null, correctionForSubtaskId: null },
   ];
   const blockRows = [
@@ -135,6 +135,15 @@ describe('GerenteAgentesService — motor-detail', () => {
       blockInfo: null,
       resultado: 'Entrega persistida',
     });
+  });
+
+  it('expõe tentativas acumuladas da subtarefa (default 0 quando a coluna não vem na linha)', async () => {
+    const detail = await novoDetail(novoService());
+
+    // Contador cumulativo (migration 0147) — vem de subtarefas.tentativas.
+    expect(detail.subtasks?.[0]).toMatchObject({ id: 10, tentativas: 4 });
+    // Linha legada (sem a coluna) não pode expor undefined/NaN no Mapa de agentes.
+    expect(detail.subtasks?.[1]).toMatchObject({ id: 11, tentativas: 0 });
   });
 
   it('expõe a descrição persistida em tarefas.descricao no objeto task da resposta', async () => {

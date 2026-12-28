@@ -1037,6 +1037,20 @@
       "when": 1798570074082,
       "tag": "0146_global_model_selection_postdeploy",
       "breakpoints": true
+    },
+    {
+      "idx": 148,
+      "version": "5",
+      "when": 1798570075082,
+      "tag": "0147_subtarefas_tentativas",
+      "breakpoints": true
+    },
+    {
+      "idx": 149,
+      "version": "5",
+      "when": 1798570076082,
+      "tag": "0148_auto_resume_exaustao_modelos",
+      "breakpoints": true
     }
   ]
 }
