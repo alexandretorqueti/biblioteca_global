@@ -75,7 +75,7 @@ describe('coordinator adapters', () => {
     } as any
     const repository = new MySqlTaskCoordinatorRepository(pool)
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
     await repository.releaseAnalysisClaim('task-1', 'exec-1')
 
     expect(connection.commit).toHaveBeenCalledTimes(2)

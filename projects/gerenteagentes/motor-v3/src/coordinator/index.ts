@@ -2,6 +2,7 @@ export {
   TaskCoordinator,
   DEPENDENCY_BLOCKING_REASONS,
   resolveDependencyBlockingReason,
+  type AnalysisClaimReservation,
   type AnalysisRunner,
   type AnalysisExecutionLeaseRepository,
   type ClarificationResumeRunner,

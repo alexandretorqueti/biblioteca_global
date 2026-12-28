@@ -92,7 +92,7 @@ describe('gate de setup — espera de capacidade, nunca bloqueio', () => {
     const { connection, calls } = connectionMock(lockedRow({ setup_status: 'verified' }))
     const repository = repositoryWith(connection)
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
 
     const claim = calls.find(call => call.sql.includes('SET analysis_started_at = NOW()'))
     expect(claim).toBeDefined()
@@ -106,7 +106,7 @@ describe('gate de setup — espera de capacidade, nunca bloqueio', () => {
     const { connection, calls } = connectionMock(lockedRow({ external_id: 'setup-biblioteca', setup_status: 'pending' }))
     const repository = repositoryWith(connection)
 
-    await expect(repository.claimAnalysis('setup-biblioteca', 'exec-1')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('setup-biblioteca', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
 
     expect(calls.some(call => call.sql.includes('INSERT INTO bloqueios'))).toBe(false)
     expect(calls.some(call => call.sql.includes('SET analysis_started_at = NOW()'))).toBe(true)
@@ -116,7 +116,7 @@ describe('gate de setup — espera de capacidade, nunca bloqueio', () => {
     const { connection } = connectionMock(lockedRow({ projeto_id: null, setup_status: null }))
     const repository = repositoryWith(connection)
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
   })
 
   it('sub-motivo rico: setup failed persiste setupState/setupError/detail nos flags capacity_wait_* (migration 0105)', async () => {

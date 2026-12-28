@@ -53,6 +53,27 @@ export function derivePairProvider(pair: { model?: string | null; provider?: str
 }
 
 /**
+ * Provider efetivo de um modelo da CADEIA do projeto (Bug B — tarefa
+ * fix-analyst-reserva-pre-claim, subtarefa 2).
+ *
+ * `providerFromModel` só entende nomes `org/modelo`; neste projeto os modelos
+ * da cadeia são nomes puros (`qwen4-35b-a3b-cpu`, `deepseek-v4-flash`) e o
+ * provider vive na coluna dedicada `project_model_selection.provider`. A
+ * ordem de precedência é a mesma de `derivePairProvider`: coluna do par
+ * primeiro, prefixo `org/modelo` só quando o modelo realmente tem barra. Sem
+ * par e sem barra → null (mesmo veredito do fluxo legado).
+ */
+export function resolveChainModelProvider(
+  model: string | null | undefined,
+  pairProviderByModel?: Map<string, string | null> | ReadonlyMap<string, string | null> | null,
+): string | null {
+  const name = String(model ?? '').trim()
+  const fromChain = String(pairProviderByModel?.get(name) ?? '').trim()
+  if (fromChain) return fromChain
+  return providerFromModel(name)
+}
+
+/**
  * Reordena a cadeia do runner para começar pelo par reservado pelo claim
  * (spec politica-capacidade-provider.md — propagação reserved→runner).
  * Mantém a ordem relativa restante (fallback de erro em cascata intacto);

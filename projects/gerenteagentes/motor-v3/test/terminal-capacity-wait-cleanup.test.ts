@@ -330,7 +330,7 @@ describe('task-p2-1059 (a) — transições terminais limpam as 8 colunas capaci
     }
     const repository = new MySqlTaskCoordinatorRepository({ getConnection: vi.fn(async () => connection) } as unknown as Pool)
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('task-1', 'exec-1')).resolves.toEqual({ provider: null, reservedModel: null })
 
     const claim = calls.find(call => call.sql.includes('SET analysis_started_at = NOW()'))
     expect(claim).toBeDefined()
