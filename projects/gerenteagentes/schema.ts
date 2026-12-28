@@ -1210,6 +1210,10 @@ export const bloqueios = mysqlTable("bloqueios", {
   blockExcerpt: text("block_excerpt"),
   blockedAt: timestamp("blocked_at"),
   resolvedAt: timestamp("resolved_at"),
+  // Migration 0148 (tarefa recuperacao-de-tarefa, subtarefa 2): auditoria de
+  // quem resolveu o bloqueio — 'auto_exaustao_modelos' na auto-retomada por
+  // exaustão de modelos; NULL nas linhas históricas.
+  resolvedBy: varchar("resolved_by", { length: 64 }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 })
 
