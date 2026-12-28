@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { GerenteAgentesService } from '../gerenteagentes.service';
+import { removerCredenciaisDeTexto } from '../verificacao-posdeploy-motivo';
+import { removerCredenciaisDeTexto as removerCredenciaisMotor } from '../../motor-v3/src/monitor/PostDeployTargetResolution';
 
 /**
  * API das verificações pós-deploy (tela-verificacoes-posdeploy-20261215,
@@ -31,6 +33,10 @@ interface DbOpcoes {
   tarefasLote?: Array<Record<string, unknown>>;
   /** Linhas devolvidas pela query de tarefas corretivas (LIKE postdeploy-%). */
   tarefasCorretivas?: Array<Record<string, unknown>>;
+  /** Linhas de `tarefa_eventos` da chave `batch:<batchId>` (fonte 1 do motivo). */
+  eventos?: Array<Record<string, unknown>>;
+  /** Linhas da última falha em `motor_operation_log` do lote (fonte 3 do motivo). */
+  operacaoLog?: Array<Record<string, unknown>>;
 }
 
 function queryParaInfo(query: unknown): Chamada {
@@ -86,6 +92,15 @@ function novoServicoComDb(opcoes: DbOpcoes = {}) {
     // entre StringChunk e sql.raw, então os regex toleram \s* entre palavras.
     if (/COUNT\(\*\)\s+AS\s+total\s+FROM\s+motor_postdeploy_verifications/i.test(info.sql)) {
       return [[{ total: opcoes.total ?? 0 }]];
+    }
+    // Motivo (task-p2-1380): as duas consultas de fonte citam tabelas que
+    // também aparecem nos matchers abaixo (tarefas/deploy_requests), então
+    // são casadas ANTES deles.
+    if (/FROM\s+tarefa_eventos/i.test(info.sql)) {
+      return [[...(opcoes.eventos ?? [])]];
+    }
+    if (/FROM\s+motor_operation_log/i.test(info.sql)) {
+      return [[...(opcoes.operacaoLog ?? [])]];
     }
     if (/FROM\s+motor_postdeploy_verifications\s+pv/i.test(info.sql)) {
       return [[...(opcoes.verificacoes ?? [])]];
@@ -535,6 +550,304 @@ describe('GerenteAgentesService — verificações pós-deploy (motor-v3/verific
       lease_expires_at: '2026-12-15T12:07:00Z',
       lease_active: 0,
     });
+  });
+
+  // ============================================================================
+  // motivo estruturado (task-p2-1380, subtarefa 1) — campo ADITIVO do detalhe
+  // para status failed/inconclusive. Prioridade determinística:
+  // evento (tarefa_eventos batch:<batchId>) → verdict_json → operation log.
+  // Nenhuma fonte ⇒ null. Texto de modelo sempre sanitizado (backstop).
+  // ============================================================================
+
+  it('failed com verdict_json NULL + evento postdeploy_verification_finished expõe o erro real', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: 'failed', verdict_json: null }],
+      eventos: [
+        {
+          evento: 'postdeploy_verification_finished',
+          payload: {
+            success: false,
+            attempts: 2,
+            model: 'qwen4-35b-a3b',
+            error: 'run_timeout: a sessão do worker expirou em 5400s',
+          },
+          created_at: '2026-12-15T12:06:00Z',
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.motivo).toEqual({
+      codigo: 'verificacao_falhou',
+      descricao: 'Verificação pós-deploy falhou: run_timeout: a sessão do worker expirou em 5400s',
+      fonte: 'evento',
+      detalhes: { success: false, attempts: 2, model: 'qwen4-35b-a3b', error: 'run_timeout: a sessão do worker expirou em 5400s' },
+    });
+    // Contrato existente intacto: verdict NULL segue exposto como null.
+    expect(detalhe.verdict).toBeNull();
+    expect(detalhe.verdictParseError).toBe(false);
+    // A consulta de eventos usa a chave canônica batch:<batchId>.
+    const qEventos = chamadas.find((c) => /FROM tarefa_eventos/i.test(c.sql));
+    expect(qEventos?.params).toContain('batch:batch-20261215-a');
+  });
+
+  it('failed parede física: evento vence o verdict {wall:true,signature} e traz label/error/attempts/model', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'failed',
+          verdict_json: JSON.stringify({ wall: true, signature: 'context_compaction' }),
+        },
+      ],
+      eventos: [
+        {
+          evento: 'postdeploy_physical_wall',
+          payload: {
+            signature: 'context_compaction',
+            label: 'Compactação de contexto não recuperada',
+            error: 'contexto compactado sem resposta final',
+            attempts: 3,
+            model: 'qwen3.8-flash-next-q8',
+          },
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.motivo).toMatchObject({
+      codigo: 'parede_fisica_verificacao',
+      fonte: 'evento',
+      detalhes: {
+        signature: 'context_compaction',
+        label: 'Compactação de contexto não recuperada',
+        error: 'contexto compactado sem resposta final',
+        attempts: 3,
+        model: 'qwen3.8-flash-next-q8',
+      },
+    });
+    expect(String(detalhe.motivo?.descricao)).toContain('parede física');
+    // Sem evento, a mesma linha cairia no verdict (fonte 2) — coberto adiante.
+  });
+
+  it('inconclusive parseável com findings: motivo vem do verdict_json com findings sanitizados', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'inconclusive',
+          verdict_json: JSON.stringify({
+            status: 'INCONCLUSIVO',
+            parseable: true,
+            raw: 'VEREDITO: INCONCLUSIVO\n...',
+            findings: [
+              {
+                taskId: 'task-p2-1380',
+                description: 'Sem acesso ao banco para conferir a tabela — conexão era mysql://app:Segredo123@10.0.0.9:3306/bd',
+                evidence: 'password=SuperSecreta99',
+                severity: 'medium',
+              },
+            ],
+          }),
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.motivo).toMatchObject({
+      codigo: 'veredito_inconclusivo',
+      fonte: 'verdict_json',
+      detalhes: { status: 'INCONCLUSIVO', parseable: true },
+    });
+    const serializado = JSON.stringify(detalhe.motivo);
+    expect(serializado).not.toContain('Segredo123');
+    expect(serializado).not.toContain('SuperSecreta99');
+    expect(serializado).toContain('***');
+    expect(String(detalhe.motivo?.descricao)).toMatch(/^Veredito INCONCLUSIVO do modelo: Sem acesso ao banco/);
+  });
+
+  it('inconclusive não parseável: raw vazio → inconclusivo_sem_resposta; raw fora do contrato → veredito_nao_parseavel', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'inconclusive',
+          verdict_json: JSON.stringify({ status: 'INCONCLUSIVO', findings: [], raw: '', parseable: false }),
+        },
+      ],
+    });
+    const vazio = await service.detalharVerificacaoPosDeploy(431);
+    expect(vazio.motivo).toMatchObject({
+      codigo: 'inconclusivo_sem_resposta',
+      fonte: 'verdict_json',
+      detalhes: { parseable: false, rawVazio: true },
+    });
+
+    const { service: service2 } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'inconclusive',
+          verdict_json: JSON.stringify({
+            status: 'INCONCLUSIVO',
+            findings: [],
+            raw: 'texto livre sem o marcador de veredito',
+            parseable: false,
+          }),
+        },
+      ],
+    });
+    const naoParseavel = await service2.detalharVerificacaoPosDeploy(431);
+    expect(naoParseavel.motivo).toMatchObject({
+      codigo: 'veredito_nao_parseavel',
+      fonte: 'verdict_json',
+      detalhes: { parseable: false, rawVazio: false },
+    });
+
+    // JSON inválido persistido: motivo explica sem 500 e sem perder verdictParseError.
+    const { service: service3 } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: 'failed', verdict_json: '{nao-e-json' }],
+    });
+    const invalido = await service3.detalharVerificacaoPosDeploy(431);
+    expect(invalido.verdictParseError).toBe(true);
+    expect(invalido.motivo).toMatchObject({ codigo: 'veredito_invalido', fonte: 'verdict_json' });
+  });
+
+  it('manual: shape MANUAL persistido em linha failed/inconclusive → motivo verificacao_manual', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'inconclusive',
+          verdict_json: JSON.stringify({ status: 'MANUAL', manualVerificationRequired: true }),
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.manual).toBe(true);
+    expect(detalhe.motivo).toMatchObject({
+      codigo: 'verificacao_manual',
+      fonte: 'verdict_json',
+      detalhes: { status: 'MANUAL', manualVerificationRequired: true },
+    });
+  });
+
+  it('linha legada sem nenhuma fonte derivável → motivo null (sem 500, sem campo fabricado)', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: 'failed', verdict_json: null }],
+      eventos: [],
+      operacaoLog: [],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.motivo).toBeNull();
+    // Fallback da fonte 3 consultado (última linha failed do lote) e vazio.
+    const qLog = chamadas.find((c) => /FROM motor_operation_log/i.test(c.sql));
+    expect(qLog?.params).toContain('batch-20261215-a');
+    expect(String(qLog?.sql)).toContain("phase = 'failed'");
+  });
+
+  it('motivo só existe para failed/inconclusive e nunca dispara consulta extra em outros status', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'incongruent',
+          verdict_json: JSON.stringify({ status: 'INCONGRUENTE', findings: [], raw: 'x', parseable: true }),
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.motivo).toBeNull();
+    expect(chamadas.some((c) => /FROM tarefa_eventos/i.test(c.sql))).toBe(false);
+    expect(chamadas.some((c) => /FROM motor_operation_log/i.test(c.sql))).toBe(false);
+  });
+
+  it('fonte 3 (operation log): última linha failed postdeploy do lote explica quando não há evento nem verdict', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: 'failed', verdict_json: null }],
+      eventos: [],
+      operacaoLog: [
+        {
+          id: 702453,
+          reason_code: 'postdeploy_physical_wall',
+          result_json: JSON.stringify({ error: 'vllm recusou a requisição: ctx 8192 estourado' }),
+          input_json: null,
+          created_at: '2026-12-15T12:04:00Z',
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.motivo).toMatchObject({
+      codigo: 'parede_fisica_verificacao',
+      fonte: 'operation_log',
+      detalhes: { reasonCode: 'postdeploy_physical_wall', operationLogId: 702453 },
+    });
+    expect(String(detalhe.motivo?.descricao)).toContain('ctx 8192 estourado');
+  });
+
+  it("inconclusive com evento postdeploy_verification_run_empty_blocked e log postdeploy_verification_failed", async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: "inconclusive", verdict_json: null }],
+      eventos: [
+        {
+          evento: "postdeploy_verification_run_empty_blocked",
+          payload: { blockReason: "verification_run_empty", retryCount: 2, error: "raw vazio duas vezes seguidas", attempts: 2, model: "qwen4-35b-a3b" },
+        },
+      ],
+    });
+
+    const detalhe = await service.detalharVerificacaoPosDeploy(431);
+
+    expect(detalhe.motivo).toMatchObject({
+      codigo: "inconclusivo_sem_resposta",
+      fonte: "evento",
+      detalhes: { blockReason: "verification_run_empty", retryCount: 2, attempts: 2 },
+    });
+
+    const { service: service2 } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: "failed", verdict_json: null }],
+      eventos: [],
+      operacaoLog: [
+        {
+          id: 702999,
+          reason_code: "postdeploy_verification_failed",
+          result_json: JSON.stringify({ error: "falha ao resolver o alvo do deploy" }),
+          input_json: null,
+          created_at: "2026-12-15T12:09:00Z",
+        },
+      ],
+    });
+    const viaLog = await service2.detalharVerificacaoPosDeploy(431);
+    expect(viaLog.motivo).toMatchObject({
+      codigo: "verificacao_falhou",
+      fonte: "operation_log",
+      detalhes: { reasonCode: "postdeploy_verification_failed" },
+    });
+    expect(String(viaLog.motivo?.descricao)).toContain("falha ao resolver o alvo do deploy");
+  });
+
+  it('paridade do backstop de credenciais com motor-v3 (sanitizarVereditoPostDeploy)', async () => {
+    const amostras = [
+      'mysql://user:senha123@host:3306/db',
+      'connect failed: password=abc123XYZ',
+      '-pSenha#2026! mysql -u root',
+      'token: "ghp_xxx"',
+      'texto limpo sem credencial',
+    ];
+    for (const amostra of amostras) {
+      expect(removerCredenciaisDeTexto(amostra)).toBe(removerCredenciaisMotor(amostra));
+    }
   });
 });
 

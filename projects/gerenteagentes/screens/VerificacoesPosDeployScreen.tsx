@@ -50,6 +50,17 @@ type TarefaLote = { id?: unknown; external_id?: unknown; titulo?: unknown }
  * ausente em payloads antigos em voo durante deploy → tolerado).
  */
 type TarefaCorretiva = { id?: unknown; external_id?: unknown; titulo?: unknown }
+/**
+ * Motivo estruturado da verificação (task-p2-1380, subtarefa 1) — campo
+ * ADITIVO do detalhe, presente apenas para status failed/inconclusive.
+ * Nenhuma fonte persistida ⇒ `null` (a UI mostra fallback explícito).
+ */
+type MotivoVerificacao = {
+  codigo?: unknown
+  descricao?: unknown
+  fonte?: unknown
+  detalhes?: Record<string, unknown> | null
+}
 type VerificacaoLista = {
   id?: unknown
   batch_id?: unknown
@@ -80,6 +91,7 @@ type VerificacaoDetalhe = VerificacaoLista & {
   expected_commit?: unknown
   batch_started_at?: unknown
   batch_finished_at?: unknown
+  motivo?: MotivoVerificacao | null
 }
 type ListaResult = { items?: VerificacaoLista[]; total?: number; page?: number; pageSize?: number }
 
@@ -124,6 +136,13 @@ const COR_STATUS: Record<StatusVerificacao, "default" | "info" | "success" | "er
 
 const ROTULO_SEVERITY: Record<string, string> = { high: "alta", medium: "média", low: "baixa" }
 
+/** Códigos estáveis de motivo (espelham MOTIVO_CODIGOS da API). */
+const MOTIVO_CODIGO_PAREDE_FISICA = "parede_fisica_verificacao"
+const MOTIVO_CODIGO_VERIFICACAO_MANUAL = "verificacao_manual"
+const MOTIVO_CODIGO_INCONCLUSIVO_SEM_RESPOSTA = "inconclusivo_sem_resposta"
+/** Fallback visível quando a API devolve motivo null/ausente (nunca seção vazia). */
+const MOTIVO_NAO_REGISTRADO = "Motivo não registrado para esta verificação."
+
 /** Lê coluna snake_case com fallback para camelCase (linhas cruas do SQL). */
 function campo(row: Row | undefined, snake: string, camel: string): unknown {
   if (!row) return undefined
@@ -142,6 +161,88 @@ function paraData(value: unknown): Date | null {
   const raw = String(value)
   const date = new Date(raw.includes("T") ? raw : raw.replace(" ", "T") + "Z")
   return Number.isNaN(date.getTime()) ? null : date
+}
+
+function textoOuVazio(value: unknown): string {
+  if (value === null || value === undefined) return ""
+  return String(value).trim()
+}
+
+/** Linha rotulada do bloco de detalhes do motivo (omite quando o valor falta). */
+function DetalheMotivo({ rotulo, valor, testId }: { rotulo: string; valor: unknown; testId: string }): ReactNode {
+  const conteudo = textoOuVazio(valor)
+  if (conteudo === "") return null
+  return (
+    <Typography variant="body2" data-testid={testId}>
+      {rotulo}: {conteudo}
+    </Typography>
+  )
+}
+
+/**
+ * Seção 'Motivo' do detalhe (task-p2-1380, subtarefa 2): explica POR QUE a
+ * verificação falhou/ficou inconclusiva. Só existe para status failed e
+ * inconclusive; os demais status preservam o layout atual (sem seção).
+ */
+function SecaoMotivo({ detail }: { detail: VerificacaoDetalhe | null }): ReactNode {
+  const status = typeof detail?.status === "string" ? detail.status : ""
+  if (status !== "failed" && status !== "inconclusive") return null
+  const severidade = status === "failed" ? "error" : "warning"
+  const motivo = detail?.motivo ?? null
+  const codigo = textoOuVazio(motivo?.codigo)
+  const fonte = textoOuVazio(motivo?.fonte)
+  const descricao = textoOuVazio(motivo?.descricao)
+  const detalhes = motivo?.detalhes && typeof motivo.detalhes === "object" ? motivo.detalhes : {}
+  const semMotivo = descricao === ""
+
+  return (
+    <Box data-testid="vpd-motivo-secao">
+      <Typography variant="subtitle2" data-testid="vpd-motivo-titulo">Motivo</Typography>
+      <Alert severity={severidade} sx={{ mt: 0.5 }} data-testid="vpd-motivo">
+        {semMotivo ? (
+          <Typography variant="body2" data-testid="vpd-motivo-fallback">{MOTIVO_NAO_REGISTRADO}</Typography>
+        ) : (
+          <Stack spacing={0.5}>
+            <Typography variant="body2" data-testid="vpd-motivo-descricao">{descricao}</Typography>
+            <Typography variant="caption" color="text.secondary" data-testid="vpd-motivo-origem">
+              Código: {codigo === "" ? "--" : codigo} · Fonte: {fonte === "" ? "--" : fonte}
+            </Typography>
+
+            {codigo === MOTIVO_CODIGO_PAREDE_FISICA && (
+              <Box data-testid="vpd-motivo-parede-fisica" sx={{ mt: 0.5 }}>
+                <DetalheMotivo rotulo="Rótulo" valor={detalhes["label"]} testId="vpd-motivo-label" />
+                <DetalheMotivo rotulo="Assinatura" valor={detalhes["signature"]} testId="vpd-motivo-signature" />
+                <DetalheMotivo rotulo="Erro" valor={detalhes["error"]} testId="vpd-motivo-error" />
+                <DetalheMotivo rotulo="Tentativas" valor={detalhes["attempts"]} testId="vpd-motivo-attempts" />
+                <DetalheMotivo rotulo="Modelo" valor={detalhes["model"]} testId="vpd-motivo-model" />
+              </Box>
+            )}
+
+            {codigo === MOTIVO_CODIGO_VERIFICACAO_MANUAL && (
+              <Box data-testid="vpd-motivo-manual" sx={{ mt: 0.5 }}>
+                <Typography variant="body2" data-testid="vpd-motivo-manual-texto">
+                  Deploy manual: verificação humana obrigatória — sem instrução automática do motor.
+                </Typography>
+                <DetalheMotivo rotulo="Instrução" valor={detalhes["instruction"]} testId="vpd-motivo-instruction" />
+              </Box>
+            )}
+
+            {codigo === MOTIVO_CODIGO_INCONCLUSIVO_SEM_RESPOSTA && (
+              <Box data-testid="vpd-motivo-inconclusivo-sem-resposta" sx={{ mt: 0.5 }}>
+                <Typography variant="body2" data-testid="vpd-motivo-inconclusivo-texto">
+                  Verificação INCONCLUSIVO sem resposta bruta do modelo — parede física, não veredito.
+                </Typography>
+                <DetalheMotivo rotulo="Erro" valor={detalhes["error"]} testId="vpd-motivo-inconclusivo-error" />
+                <DetalheMotivo rotulo="Tentativas" valor={detalhes["attempts"]} testId="vpd-motivo-inconclusivo-attempts" />
+                <DetalheMotivo rotulo="Modelo" valor={detalhes["model"]} testId="vpd-motivo-inconclusivo-model" />
+                <DetalheMotivo rotulo="Motivo do bloqueio" valor={detalhes["blockReason"]} testId="vpd-motivo-block-reason" />
+              </Box>
+            )}
+          </Stack>
+        )}
+      </Alert>
+    </Box>
+  )
 }
 
 /** Tarefa sem sessão criada: monitor_session_key ausente/vazia (0141). */
@@ -640,6 +741,8 @@ export default function VerificacoesPosDeployScreen(
                   Texto do veredito reparado antes do parse: {healedNote}
                 </Alert>
               )}
+
+              <SecaoMotivo detail={detail} />
 
               <Box>
                 <Typography variant="subtitle2">Tarefas do lote ({Array.isArray(detail.tarefas) ? detail.tarefas!.length : 0})</Typography>

@@ -747,6 +747,139 @@ describe("OperationMapScreen — resultado da subtarefa na aba Execução", () =
 })
 
 /**
+ * task-p2-1379 / subtarefa 2 — botão "Ver resultado da verificação" no detalhe
+ * da tarefa (revisão pós-subtarefa; NÃO confundir com a verificação pós-deploy).
+ */
+describe("OperationMapScreen — resultado da verificação da subtarefa", () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete globalThis.__bundleMapa
+  })
+
+  /** Rodadas/opiniões fake no formato snake_case que o contrato real devolve. */
+  const RODADAS_FAKE = [
+    { id: 1, round: 1, opinion_index: 1, model: "deepseek/deepseek-v4-pro", verdict: "aprovado", confidence: 86, summary: "Escopo atendido.", reasons: ["Gates verdes"], guidance: null, effective_verdict: null, divergent: false, outcome: null },
+    { id: 2, round: 1, opinion_index: 2, model: "alibaba/qwen3.8-flash", verdict: "reprovado", confidence: 70, summary: "Cobertura insuficiente.", reasons: ["Critério sem teste"], guidance: "Adicionar teste dedicado.", effective_verdict: "rejeita", divergent: true, outcome: null },
+    { id: 3, round: 2, opinion_index: 1, model: "deepseek/deepseek-v4-pro", verdict: "aprovado", confidence: 91, summary: "Corrigido na rodada corretiva.", reasons: [], guidance: null, effective_verdict: "aprova", divergent: false, outcome: "survived" },
+  ]
+
+  function bundleVerificacao(tarefaId: number, subtarefasVerificadas = true) {
+    return {
+      getAccessToken: () => "token-de-teste",
+      http: {
+        request: async (method: string, path: string) => {
+          if (path === "/gerenteagentes/tarefas-com-status") return [tarefaFactory(tarefaId, "Tarefa verificação", "running")]
+          if (path === "/gerenteagentes/projetos_captados") return { items: [{ id: 1, nome: "Projeto X" }] }
+          if (path === "/gerenteagentes/motor-activity") return { activities: [], workers: [] }
+          if (path === "/gerenteagentes/motor-deploy-diagnostics") return { canStart: true, reasons: [], pendingRequests: 0 }
+          if (path.endsWith("/motor-detail")) {
+            return {
+              motorId: "m1",
+              exists: true,
+              task: { status: "running", title: "Tarefa verificação" },
+              subtasks:
+                // reviewCount>0 só quando a subtarefa é completed/verified — o
+                // botão precisa dos dois marcadores (status + reviews persistidas).
+                subtarefasVerificadas
+                  ? [
+                      { seq: 1, title: "Subtarefa verificada", status: "verified", resultado: null, blockInfo: null, deliverCount: 1, scope: "Escopo", acceptanceCriteria: [], currentModel: null, modelHistory: [], reviewCount: 3 },
+                      { seq: 2, title: "Subtarefa em execução", status: "running", resultado: null, blockInfo: null, deliverCount: 0, scope: "Escopo", acceptanceCriteria: [], currentModel: null, modelHistory: [] },
+                    ]
+                  : [{ seq: 1, title: "Subtarefa concluída sem reviews", status: "completed", resultado: null, blockInfo: null, deliverCount: 1, scope: "Escopo", acceptanceCriteria: [], currentModel: null, modelHistory: [], reviewCount: 0 }],
+            }
+          }
+          if (/\/subtarefas\/\d+\/verificacao$/.test(path)) return RODADAS_FAKE
+          if (path.endsWith("/subtarefas")) return []
+          if (path.endsWith("/chat")) return []
+          return {}
+        },
+      },
+    }
+  }
+
+  async function abrirExecucao(taskId: number) {
+    await screen.findByTestId(`operation-map-task-${taskId}`)
+    // Deixa os carregamentos assíncronos (detalhe/subtarefas/chat) assentarem,
+    // como no helper padrão deste arquivo.
+    await waitFor(() => expect(screen.getByTestId(`operation-map-task-${taskId}`)).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId(`operation-map-task-${taskId}`))
+    await screen.findByTestId("operation-task-drawer")
+    const tabs = screen.getAllByRole("tab")
+    fireEvent.click(tabs[2])
+  }
+
+  it("botão aparece apenas para subtarefas completed/verified com reviews persistidas", async () => {
+    globalThis.__bundleMapa = bundleVerificacao(30)
+    const primeira = renderScreen()
+    await abrirExecucao(30)
+
+    expect(await screen.findByTestId("btn-verificar-resultado-1")).toBeInTheDocument()
+    // Em execução (sem reviewCount) o botão não existe.
+    expect(screen.queryByTestId("btn-verificar-resultado-2")).not.toBeInTheDocument()
+
+    // Segunda montagem: completed SEM reviews persistidas também esconde.
+    primeira.unmount()
+    globalThis.__bundleMapa = bundleVerificacao(31, false)
+    renderScreen()
+    await abrirExecucao(31)
+    // Nada para esperar além do drawer ter sido aberto pela própria abrirExecucao.
+    expect(screen.queryByTestId("btn-verificar-resultado-1")).not.toBeInTheDocument()
+  })
+
+  it("diálogo carrega as rodadas: veredito efetivo, divergência, confiança, modelo, resumo, razões, orientação e outcome", async () => {
+    const chamadas: string[] = []
+    const bundle = bundleVerificacao(40)
+    globalThis.__bundleMapa = {
+      ...bundle,
+      http: {
+        request: async (method: string, path: string) => {
+          chamadas.push(`${method} ${path}`)
+          return bundle.http.request(method, path)
+        },
+      },
+    }
+    renderScreen()
+    await abrirExecucao(40)
+
+    await userEvent.click(await screen.findByTestId("btn-verificar-resultado-1"))
+
+    // Chamada à rota canônica com auth 'access'.
+    await waitFor(() =>
+      expect(chamadas.some(c => c === "GET /gerenteagentes/tarefas/40/subtarefas/1/verificacao")).toBe(true),
+    )
+
+    // Rodada 1: divergência + opinião rejeitada visíveis.
+    expect(await screen.findByTestId("verificacao-rodada-1")).toHaveTextContent("Rodada 1")
+    expect(screen.getByTestId("verificacao-divergencia-1")).toBeInTheDocument()
+    const rodada2 = screen.getByTestId("verificacao-rodada-2")
+    expect(rodada2).toHaveTextContent("Rodada 2")
+    // Veredito efetivo com rótulo amigável (aprova) e cor de sucesso.
+    expect(screen.getByTestId("verificacao-veredito-2")).toHaveTextContent("Veredito efetivo: Aprova")
+    // Confiança, modelo, resumo e razões por opinião.
+    expect(screen.getAllByText(/Confiança: 86|Confiança: 91/)).toHaveLength(2)
+    expect(within(screen.getByTestId("verificacao-opiniao-1-0")).getByText(/deepseek\/deepseek-v4-pro/)).toBeInTheDocument()
+    expect(within(screen.getByTestId("verificacao-opiniao-1-0")).getByText("Escopo atendido.")).toBeInTheDocument()
+    expect(within(screen.getByTestId("verificacao-opiniao-1-0")).getByText(/Gates verdes/)).toBeInTheDocument()
+    // Orientação só na opinião que a traz; outcome no chip da rodada final.
+    expect(within(screen.getByTestId("verificacao-opiniao-1-1")).getByTestId(`verificacao-orientacao-1-1`)).toHaveTextContent("Adicionar teste dedicado.")
+    expect(rodada2).toHaveTextContent(/survived/i)
+  })
+
+  it("estado vazio tratado sem erro", async () => {
+    const bundle = bundleVerificacao(50)
+    globalThis.__bundleMapa = {
+      ...bundle,
+      http: { request: async (method: string, path: string) => (/\/subtarefas\/\d+\/verificacao$/.test(path) ? [] : bundle.http.request(method, path)) },
+    }
+    renderScreen()
+    await abrirExecucao(50)
+
+    await userEvent.click(await screen.findByTestId("btn-verificar-resultado-1"))
+    expect(await screen.findByTestId("verificacao-empty")).toHaveTextContent("Nenhuma verificação registrada para esta subtarefa")
+  })
+})
+
+/**
  * task-p2-1265 / subtarefa 3 — campo "Depende das tarefas" na edição do Mapa.
  *
  * Bug reproduzido aqui (causa confirmada): `loadTaskDependencyOptions` era um

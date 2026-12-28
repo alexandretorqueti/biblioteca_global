@@ -11,8 +11,10 @@
  * - mapa: GET /gerenteagentes/tarefas-com-status, /funcionalidades,
  *   /projetos_captados, /motor-state, /motor-activity, /operational-feed,
  *   /timezone, /relatorios/calibracao-revisao;
- * - detalhe: GET /tarefas/:id/{motor-detail,subtarefas,chat,solucoes} e
- *   rotas sob demanda (/duracoes etc.) respondendo vazio quando não usadas.
+ * - detalhe: GET /tarefas/:id/{motor-detail,subtarefas,chat,solucoes},
+ *   GET /tarefas/:id/subtarefas/:seq/verificacao (task-p2-1379 subtarefa 2 —
+ *   rodadas/opiniões da revisão pós-subtarefa; nunca verificação pós-deploy)
+ *   e rotas sob demanda (/duracoes etc.) respondendo vazio quando não usadas.
  *
  * Não há servidor real: o Playwright intercepta o glob de `/api/**` via
  * page.route(...) e despacha aqui. O WebSocket realtime NÃO tem equivalente no
@@ -71,7 +73,10 @@ function detalheMock(idade?: number): LinhaMock | null {
     motorId: `motor-${String(tarefa.id)}`,
     task: { status: tarefa.status, title: tarefa.titulo, descricao: "Descrição de exemplo para o painel secundário do cockpit.", tipo: "dev" },
     subtasks: [
-      { seq: 1, title: "Preparar ambiente e worktree", status: "verified", currentModel: "vllm/qwen4-35b-a3b", modelHistory: [{ id: 1, model: "vllm/qwen4-35b-a3b", purpose: "dev", status: "closed", openedAt: horasAtras(9), lastActivityAt: horasAtras(7), closedAt: horasAtras(7) }] },
+      // task-p2-1379 subtarefa 2: `reviewCount > 0` sinaliza a presença de
+      // reviews persistidas na revisão pós-subtarefa (motor_subtask_reviews);
+      // o botão "Ver resultado da verificação" só aparece com esse marcador.
+      { seq: 1, title: "Preparar ambiente e worktree", status: "verified", reviewCount: 2, currentModel: "vllm/qwen4-35b-a3b", modelHistory: [{ id: 1, model: "vllm/qwen4-35b-a3b", purpose: "dev", status: "closed", openedAt: horasAtras(9), lastActivityAt: horasAtras(7), closedAt: horasAtras(7) }] },
       { seq: 2, title: "Implementar mudança mínima no escopo", status: "running", currentModel: "deepseek/deepseek-v4-pro" },
       { seq: 3, title: "Validar gates (build + suíte)", status: "pending" },
     ],
@@ -85,6 +90,79 @@ function detalheMock(idade?: number): LinhaMock | null {
     recoveryEligibility: tarefa.recoveryEligibility ?? null,
     capacityWait: tarefa.capacityWait ?? null,
   }
+}
+
+/**
+ * Rodadas/opiniões da revisão pós-subtarefa — espelha o contrato do módulo
+ * projects/gerenteagentes/api/subtask-verificacao.ts (GET .../verificacao).
+ * Subtarefas sem reviews registram array vazio ⇒ estado vazio da UI.
+ */
+export function verificacaoSubtaskMock(tarefaId: number, seq: number): LinhaMock[] {
+  // task-p2-1379 subtarefa 1 é a única com reviews persistidas no mock
+  // (reviewCount > 0 em detalheMock); as demais casam array vazio ⇒
+  // estado vazio da UI.
+  if (Number.isFinite(Number(seq)) && Number(seq) !== 1) return []
+  const roundBase = [
+    {
+      id: tarefaId * 100 + seq * 10 + 1,
+      subtarefa_id: tarefaId * 100 + seq,
+      execution_id: `exec-${tarefaId}-${seq}-r1`,
+      round: 1,
+      opinion_index: 1,
+      model: "deepseek/deepseek-v4-pro",
+      verdict: "aprovado",
+      confidence: 86,
+      confidence_effective: 86,
+      summary: "Entrega cobre o escopo; gates verdes no worktree.",
+      reasons: ["Escopo atendido", "Testes presentes"],
+      guidance: null,
+      effective_verdict: "aprovado",
+      confidence_effective: null,
+      divergent: false,
+      outcome: "survived",
+      created_at: horasAtras(5),
+    },
+    {
+      id: tarefaId * 100 + seq * 10 + 2,
+      subtarefa_id: tarefaId * 100 + seq,
+      execution_id: `exec-${tarefaId}-${seq}-r1`,
+      round: 1,
+      opinion_index: 2,
+      model: "alibaba/qwen3.8-flash",
+      verdict: "reprovado",
+      confidence: 74,
+      confidence_effective: 69,
+      summary: "Cobertura de testes abaixo do esperado para o critério 2.",
+      reasons: ["Critério 2 sem teste dedicado"],
+      guidance: "Adicionar teste unitário cobrindo o critério 2 antes da integração.",
+      // Coluna NULL na opinião não-final; só a última linha da rodada carrega
+      // o veredito efetivo (espelha motor_subtask_reviews.effective_verdict).
+      effective_verdict: null,
+      divergent: true,
+      outcome: null,
+      created_at: horasAtras(4.9),
+    },
+    {
+      // Rodada 2 — opinion final com veredito efetivo estável pós-correção.
+      id: tarefaId * 100 + seq * 10 + 3,
+      subtarefa_id: tarefaId * 100 + seq,
+      execution_id: `exec-${tarefaId}-${seq}-r2`,
+      round: 2,
+      opinion_index: 1,
+      model: "deepseek/deepseek-v4-pro",
+      verdict: "aprovado",
+      confidence: 91,
+      confidence_effective: 91,
+      summary: "Correção aplicada na rodada corretiva; veredito estável.",
+      reasons: ["Pendência da rodada anterior resolvida"],
+      guidance: null,
+      effective_verdict: "aprova",
+      divergent: false,
+      outcome: "survived",
+      created_at: horasAtras(3),
+    },
+  ]
+  return roundBase
 }
 
 function chatMock(idade?: number): LinhaMock[] {
@@ -181,6 +259,9 @@ export function despachar(method: string, pathnameRaw: string): RotaRespondida |
     const d = detalheMock(Number(match[1]))
     return { status: 200, body: Array.isArray(d?.subtasks) ? d.subtasks : [] }
   }
+  // task-p2-1379 subtarefa 2 — resultado da verificação pós-subtarefa por seq.
+  match = pathname.match(/^\/gerenteagentes\/tarefas\/(\d+)\/subtarefas\/(\d+)\/verificacao$/)
+  if (match) return { status: 200, body: verificacaoSubtaskMock(Number(match[1]), Number(match[2])) }
   match = pathname.match(/^\/gerenteagentes\/tarefas\/(\d+)\/chat$/)
   if (match) return { status: 200, body: chatMock(Number(match[1])) }
   match = pathname.match(/^\/gerenteagentes\/tarefas\/(\d+)\/operacoes-motor$/)
