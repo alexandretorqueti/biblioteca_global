@@ -10,7 +10,10 @@ function dbError(message: string): Error {
 import { DeployRepository } from '../src/deploy/DeployRepository.js'
 import { PostDeployVerifier, POSTDEPLOY_VERIFIER_TEST_DDL, LANE_FULL_PREFIX } from '../src/monitor/PostDeployVerifier.js'
 import { MySqlOperationLogger } from '../src/commands/OperationLogger.js'
-import { isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery } from '../src/shared/motorIdlePredicate.js'
+import {
+  isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery,
+  postDeployRequiresIdleQuery as sharedPostDeployRequiresIdleQuery,
+} from '../src/shared/motorIdlePredicate.js'
 import { createScratchDatabase, createScratchPool, dropScratchDatabase, resolveMotorMySqlEnv, applyScratchSchema, type MotorMySqlEnv } from './mysql-regression-support.js'
 import type { QueueMessage } from '../src/queue/index.js'
 
@@ -232,6 +235,27 @@ describe('subtarefa 3 — verificação pós-deploy só inicia com o motor em re
     )
     expect(await motorIdlePredicateIsMotorIdleQuery(pool)).toBe(false)
     expect(await repo.isMotorIdle()).toBe(false)
+
+    await resetPipelineFacts()
+  })
+
+  // task-p2-1401 subtarefa: o gate pipeline_idle do verifier agora DELEGA à fonte
+  // ÚNICA compartilhada (postDeployRequiresIdleQuery) — os casos abaixo provam que
+  // a leitura da flag existe em UM único lugar e mantém a semântica fail-safe.
+  it('(regressão da delegação) reader compartilhado devolve a MESMA decisão dos valores persistidos', async () => {
+    const valorEsperado = new Map<string | null, boolean>([
+      [null, true],   // ausente ⇒ LIGADO por default (fail-safe)
+      ['false', false],
+      ['true', true],
+      ['"false"', false],
+      ['"true"', true],
+      ['0', false],
+      ['1', true],
+    ])
+    for (const [valorJson, esperado] of valorEsperado.entries()) {
+      await setRequireIdleFlag(pool, valorJson)
+      expect(await sharedPostDeployRequiresIdleQuery(pool)).toBe(esperado)
+    }
 
     await resetPipelineFacts()
   })

@@ -4,13 +4,29 @@
  * pós deploy esteja rodando e uma tarefa for para análise ou em andamento, ela deve
  * ser pausada, e reiniciada quando o motor estiver novamente em repouso."
  *
+ * Dois gates independentes controlam esta lane (task-p2-1401 subtarefa estendeu
+ * o gate de INÍCIO à PAUSA): ambos leem a MESMA flag reversível SEM deploy
+ * (chave canônica `POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY` em motor_configuracoes),
+ * via fonte ÚNICA compartilhada `postDeployRequiresIdleQuery`
+ * (src/shared/motorIdlePredicate.ts — o SQL literal da chave vive ONLY lá):
+ *   - Gate de INÍCIO (PostDeployVerifier.pipelineIsIdleForPostDeploy / handle()):
+ *     decide se uma verificação NOVA só inicia com o motor em repouso.
+ *   - Gate de PAUSA/YIELD (este reconciler): decide se uma verificação EM ANDAR é
+ *     pausada quando o pipeline reativa. Flag DESLIGADA ⇒ short-circuit ANTES da
+ *     consulta de ociosidade: nada é pausado e nenhum log de pausa é emitido
+ *     (a configuração vale na prática, não só no papel). Flag LIGADA/ausente ou
+ *     erro de leitura (fail-safe ligado) ⇒ fluxo atual intacto.
+ *
  * Papel: ciclo periódico que OBSERVA os fatos persistidos e delega a decisão ao
  * PostDeployVerifier.yieldRunningForPipeline — nenhuma lógica de pausa/reemissão
  * vive aqui (o método público do verifier é a fonte única; este reconciler só orquestra):
  *   1. existe verificação 'running' COM lease viva de postdeploy_monitor? (SELECT)
- *   2. o motor está OCUPADO? (`isMotorIdleQuery(pool)` === false — mesma fonte da
+ *      Sem candidatas ⇒ short-circuit antes mesmo das consultas seguintes.
+ *   2. flag de repouso desligada? (`postDeployRequiresIdleQuery(this.pool)`
+ *      === false ⇒ retorna sem yield/log; ligada ou falha de leitura ⇒ segue);
+ *   3. o motor está OCUPADO? (`isMotorIdleQuery(pool)` === false — mesma fonte da
  *      subtarefa 3/gate pipeline_idle: quem conta e quem usa compartilham a decisão);
- *   3. grace de idade > MOTOR_POSTDEPLOY_YIELD_GRACE_MS (default 5min) medido pela
+ *   4. grace de idade > MOTOR_POSTDEPLOY_YIELD_GRACE_MS (default 5min) medido pela
  *      lease mais RECENTE do batch (motor_active_executions.started_at) — corrida
  *      iniciada há menos tempo nunca é abortada;
  * ⇒ chama yieldRunningForPipeline('pipeline_busy'). A retomada no repouso acontece
@@ -29,7 +45,7 @@
 import { hostname } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import type { Pool, RowDataPacket } from 'mysql2/promise'
-import { isMotorIdleQuery } from '../shared/motorIdlePredicate.js'
+import { isMotorIdleQuery, postDeployRequiresIdleQuery } from '../shared/motorIdlePredicate.js'
 import { releaseIntegrationLease, tryAcquireIntegrationLease } from '../features/integration-lease.js'
 
 /** Porta mínima do verifier que este reconciler consome (yieldRunningForPipeline público). */
@@ -143,6 +159,13 @@ export class PostDeployYieldReconciler {
       return result
     }
     if (!Array.isArray(rows) || rows.length === 0) return result
+
+    // Gate de PAUSA (task-p2-1401): flag reversível SEM deploy compartilhada com o
+    // gate de início do PostDeployVerifier. Desligada ⇒ NÃO pausa verificação em
+    // curso e não emite nenhum log de pausa; ligada ou falha de leitura (fail-safe ligado, já
+    // resolvido dentro de postDeployRequiresIdleQuery) ⇒ fluxo atual intacto.
+    const requiresIdle = await postDeployRequiresIdleQuery(this.pool)
+    if (!requiresIdle) return result
 
     // Pipeline em repouso ⇒ nada a pausar (short-circuit antes do resto).
     let idleNow: boolean
