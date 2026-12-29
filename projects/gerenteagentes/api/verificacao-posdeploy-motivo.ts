@@ -40,6 +40,48 @@ export interface MotivoVerificacaoPosDeploy {
   detalhes: Record<string, unknown> | null;
 }
 
+/**
+ * Estado PROPAGADO de consistência (tarefa revisão-da-incongruente, subtarefa 3).
+ *
+ * Quando a tarefa-origem de uma verificação INCONGRUENTE recebeu CONSISTENTE
+ * propagado pela cadeia de correções (registro em
+ * `motor_postdeploy_propagacoes_consistencia`, migration 0149), a verificação
+ * devolve este campo ADITIVO. O veredito persistido NÃO muda: `status` e
+ * `verdict_json` continuam INCONGRUENTE (histórico/auditoria).
+ */
+export interface ConsistenciaPropagada {
+  /** external_id da tarefa corretiva cujo CONSISTENTE resolveu a origem. */
+  por: string | null;
+  /** batch_id da verificação que gerou a propagação (quando da corrente verificacao é o próprio, ou o lote propagador). */
+  em: string | null;
+  /** Cadeia de tarefas percorrida na propagação (do ancestral direto até a raiz). */
+  cadeia: number[];
+}
+
+/**
+ * Normaliza os campos propagados a partir de colunas cruas do SQL.
+ * Devolve `null` quando nada foi propagado (ausência = comportamento antigo).
+ */
+export function montarConsistenciaPropagada(entrada: {
+  propagadaPor?: unknown;
+  em?: unknown;
+  cadeia?: unknown;
+}): ConsistenciaPropagada | null {
+  const texto = (v: unknown): string | null => {
+    if (v === null || v === undefined) return null;
+    const s = String(v).trim();
+    return s === '' ? null : s;
+  };
+  const por = texto(entrada.propagadaPor);
+  const em = texto(entrada.em);
+  const cadeiaBruta = Array.isArray(entrada.cadeia) ? entrada.cadeia : [];
+  const cadeia = cadeiaBruta
+    .map((item) => Number(item))
+    .filter((n) => Number.isFinite(n))
+  if (por === null && em === null && cadeia.length === 0) return null;
+  return { por, em, cadeia };
+}
+
 /** Catálogo estável de códigos (a UI pode mapear por codigo). */
 export const MOTIVO_CODIGOS = {
   paredeFisica: 'parede_fisica_verificacao',

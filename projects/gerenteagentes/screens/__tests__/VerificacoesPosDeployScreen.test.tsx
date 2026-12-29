@@ -721,6 +721,94 @@ describe("VerificacoesPosDeployScreen — seção Tarefas corretivas", () => {
 })
 
 // ============================================================================
+// Consistência propagada (tarefa revisão-da-incongruente, subtarefa 3):
+// a verificação cuja tarefa-origem recebeu CONSISTENTE propagado mostra o
+// estado DISTINTO "Consistente — resolvido pela correção <external_id>", sem
+// apagar o veredito INCONGRUENTE original (histórico/auditoria).
+// ============================================================================
+describe("VerificacoesPosDeployScreen — consistência propagada (subtarefa 3)", () => {
+  const CORRETIVA = "postdeploy-aabbccdd-1290-high-1765637039001"
+
+  it("exibe o chip propagado na lista e a seção no detalhe, mantendo o INCONGRUENTE como histórico", async () => {
+    const propagada = { por: CORRETIVA, em: "batch-20261220-c", cadeia: [1290] }
+    const linha = { ...verificacaoRasgada, id: 460, status: "incongruent", consistenciaPropagada: propagada }
+    const detalhe = {
+      ...detalheRasgado,
+      id: 460,
+      status: "incongruent",
+      consistenciaPropagada: propagada,
+      verdict: {
+        status: "INCONGRUENTE",
+        findings: [],
+        raw: "VEREDITO: INCONGRUENTE\nbundle antigo no ar",
+        parseable: true,
+      },
+    }
+    DETALHES["460"] = detalhe as unknown as Record<string, unknown>
+    listaExtra = [linha]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+
+    const linha460 = await screen.findByTestId("vpd-linha-460")
+    const chip = within(linha460).getByTestId("vpd-chip-consistencia-propagada")
+    expect(chip).toHaveTextContent(`Consistente — resolvido pela correção ${CORRETIVA}`)
+    // Estado visual distinto do CONSISTENTE direto: o chip de status original
+    // (INCONGRUENTE) permanece na linha; o propagado é acrescentado.
+    expect(within(linha460).getByTestId("vpd-status-incongruent")).toBeInTheDocument()
+    expect(within(linha460).queryByTestId("vpd-status-consistent")).not.toBeInTheDocument()
+
+    await user.click(linha460)
+
+    const secao = await screen.findByTestId("vpd-consistencia-propagada")
+    expect(within(secao).getByTestId("vpd-prop-resolvido-por")).toHaveTextContent(
+      `Consistente — resolvido pela correção ${CORRETIVA}`,
+    )
+    expect(within(secao).getByTestId("vpd-prop-em")).toHaveTextContent("batch-20261220-c")
+    expect(within(secao).getByTestId("vpd-prop-cadeia")).toHaveTextContent("#1290")
+    expect(within(secao).getByTestId("vpd-prop-nota")).toHaveTextContent("histórico de auditoria")
+
+    // O veredito ORIGINAL continua visível no detalhe (não foi sobrescrito).
+    const detalheBox = screen.getByTestId("vpd-detalhe")
+    expect(within(detalheBox).getByTestId("vpd-status-incongruent")).toBeInTheDocument()
+    expect(within(detalheBox).getByTestId("vpd-raw")).toHaveTextContent("VEREDITO: INCONGRUENTE")
+  })
+
+  it("sem consistenciaPropagada (payload antigo) não renderiza chip nem seção, sem crash", async () => {
+    const detalhe = { ...detalheConsistente, id: 461 }
+    delete (detalhe as Record<string, unknown>).consistenciaPropagada
+    DETALHES["461"] = detalhe as unknown as Record<string, unknown>
+    listaExtra = [{ ...verificacaoConsistente, id: 461, status: "incongruent" }]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    const linha = await screen.findByTestId("vpd-linha-461")
+    expect(within(linha).queryByTestId("vpd-chip-consistencia-propagada")).not.toBeInTheDocument()
+
+    await user.click(linha)
+    const detalheBox = await screen.findByTestId("vpd-detalhe")
+    expect(within(detalheBox).queryByTestId("vpd-consistencia-propagada")).not.toBeInTheDocument()
+  })
+
+  it("consistenciaPropagada null explícito se comporta como ausente", async () => {
+    const detalhe = { ...detalheConsistente, id: 462, consistenciaPropagada: null }
+    DETALHES["462"] = detalhe as unknown as Record<string, unknown>
+    listaExtra = [{ ...verificacaoConsistente, id: 462, consistenciaPropagada: null }]
+    totalSimulado = 1
+
+    const user = userEvent.setup()
+    render(<VerificacoesPosDeployScreen />)
+    const linha = await screen.findByTestId("vpd-linha-462")
+    expect(within(linha).queryByTestId("vpd-chip-consistencia-propagada")).not.toBeInTheDocument()
+    await user.click(linha)
+    const detalheBox = await screen.findByTestId("vpd-detalhe")
+    expect(within(detalheBox).queryByTestId("vpd-consistencia-propagada")).not.toBeInTheDocument()
+  })
+})
+
+// ============================================================================
 // Auto-refresh da lista (task-p2-1385, subtarefa 2): polling de 20s enquanto
 // houver linha pending/running; sem linha transitória, nada de request
 // periódico; um ciclo em voo inibe o seguinte; refresh silencioso preserva
