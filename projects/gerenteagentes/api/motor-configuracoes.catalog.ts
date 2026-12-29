@@ -96,6 +96,18 @@ export const MOTOR_CONFIGURACOES: readonly MotorConfiguracaoDefinicao[] = [
   { chave: "motor.baseline_confirmation_timeout_ms", tipo: "number", valorPadrao: 300000, regraValidacao: "inteiro entre 10000 e 3600000", descricao: "Tempo máximo para confirmar o baseline.", validar: (v) => inteiroPositivo(v, 3600000) && v >= 10000 },
   { chave: "motor.build_test_timeout_ms", tipo: "number", valorPadrao: 300000, regraValidacao: "inteiro entre 60000 e 3600000", descricao: "Tempo máximo para execução de build e testes unitários.", validar: (v) => inteiroPositivo(v, 3600000) && v >= 60000 },
   { chave: "motor.session_history_page_size", tipo: "number", valorPadrao: 50, regraValidacao: "inteiro entre 1 e 500", descricao: "Número de linhas do histórico de sessão carregadas por página.", validar: (v) => inteiroPositivo(v, 500) },
+  // Flag da verificação pós-deploy (tarefa task-p2-1401; spec specs/configuracao-postdeploy-repouso.md).
+  // Consumidor único dos DOIS pontos (gate de início + lane de pausa/yield): motor-v3/src/shared/
+  // motorIdlePredicate.ts postDeployRequiresIdleQuery() — quem conta e quem usa compartilham a decisão.
+  {
+    chave: "motor.postdeploy.require_idle",
+    tipo: "boolean",
+    valorPadrao: true,
+    regraValidacao: "booleano",
+    descricao:
+      "Controla se a verificação pós-deploy respeita o repouso do motor (sem subtarefas running/delivered/verifying, sem análise em voo e sem test_gate_jobs pendentes). Ligada (default fail-safe): o gate pipeline_idle não inicia a auditoria com o pipeline ocupado e uma verificação EM ANDAR é pausada quando o pipeline reativa. Desligada: ambos os comportamentos históricos são liberados. Ausente no banco ⇒ ligada; mudança tem efeito no próximo ciclo do reconciler/próxima mensagem consumida, sem rebuild nem restart. Fonte única da leitura: shared/motorIdlePredicate.ts postDeployRequiresIdleQuery().",
+    validar: (v) => typeof v === "boolean",
+  },
   { chave: "motor.timezone", tipo: "string", valorPadrao: DEFAULT_TIMEZONE, regraValidacao: "identificador IANA de fuso horário", descricao: "Fuso horário usado para apresentação de datas e regras de calendário nas telas operacionais. Padrão: America/Sao_Paulo.", validar: isValidTimezone },
   // Flags de governança da revisão (seed 0120_review_catalogo_governance.sql; nomes exatos lidos
   // por projects/gerenteagentes/motor-v3/src/review/review-event-emitter.ts, reviewWiring.ts,
