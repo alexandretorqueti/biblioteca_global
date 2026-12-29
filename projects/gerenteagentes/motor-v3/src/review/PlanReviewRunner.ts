@@ -29,7 +29,7 @@
 import { randomUUID } from 'node:crypto'
 import type { PoolConnection } from 'mysql2/promise'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
-import { classifyFailureSignature, type FailureSignature } from '../shared/failureSignature.js'
+import { classifyFailureSignature, isBudgetFailureSignature, type FailureSignature } from '../shared/failureSignature.js'
 import { normalizeModelName } from '../shared/modelNameNormalizer.js'
 import {
   derivePairProvider,
@@ -636,7 +636,6 @@ export class PlanReviewRunner {
           lastFailure = err.name === 'PlanReviewRunTimeoutError'
             ? 'run_timeout'
             : classifyFailureSignature({ text: `${err.message} ${this.lastStatusText}`, finishReason: this.lastStatusFinishReason })
-          result = null
         } finally {
           await this.releasePlanReviewLeaseQuiet(leaseExecutionId)
         }
@@ -656,22 +655,28 @@ export class PlanReviewRunner {
         }
 
         if (result && result.technical) {
-          // Parede técnica (comprimento/timeout/compactação): fail-open IMEDIATO
-          // sem promoção de modelo (padrão c6e66bd7/MEMORY: parede é orçamento,
-          // não capacidade — trocar modelo não ataca a causa; e o revisor de plano
-          // não tem conceito de retomada, a tarefa segue com o plano do analista).
           lastError = result.error ?? 'falha técnica na sessão de revisão de plano'
           lastFailure = result.failureSignature ?? 'unknown'
           if (result.sessionKey) lastSessionKey = result.sessionKey
-          this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
-            taskId: String(input.taskId), projectSlug: input.projectSlug, reason: 'technical_failure',
-            failure: lastFailure, model: normalizeModelName(sessionModel), provider: sessionProvider,
-          })
-          return {
-            status: 'skipped', signature: PLAN_REVIEW_SKIPPED_SIGNATURE, reason: 'technical_failure',
-            failureSignature: lastFailure, error: lastError, model: normalizeModelName(sessionModel),
-            provider: sessionProvider, sessionKey: lastSessionKey, attemptsMade,
+          // Parede de ORÇAMENTO (context_compaction / finishReason='length' /
+          // timeout de run): fail-open IMEDIATO sem troca de modelo (padrão
+          // c6e66bd7/MEMORY 12/12 — parede é orçamento, não capacidade; trocar
+          // modelo queimaria a cadeia sem atacar a causa, e a tarefa segue com o
+          // plano do analista). Erro de PROVIDER/desconhecido: tentativa
+          // consumida e cascata modelo-a-modelo igual à dos runners atuais
+          // (cooldown ao esgotar o modelo).
+          if (isBudgetFailureSignature(lastFailure)) {
+            this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
+              taskId: String(input.taskId), projectSlug: input.projectSlug, reason: 'technical_failure',
+              failure: lastFailure, model: normalizeModelName(sessionModel), provider: sessionProvider,
+            })
+            return {
+              status: 'skipped', signature: PLAN_REVIEW_SKIPPED_SIGNATURE, reason: 'technical_failure',
+              failureSignature: lastFailure, error: lastError, model: normalizeModelName(sessionModel),
+              provider: sessionProvider, sessionKey: lastSessionKey, attemptsMade,
+            }
           }
+          continue
         }
 
         if (result) {
@@ -680,7 +685,6 @@ export class PlanReviewRunner {
           // formato é violação de protocolo, não capacidade; promover modelo
           // queimaria a cadeia sem atacar a causa. Fail-open sem cooldown.
           lastError = `resposta do revisor de plano fora do contrato: ${result.issues.map(i => i.message).join(' | ').slice(0, 300)}`
-          lastFailure = 'unknown'
           if (result.sessionKey) lastSessionKey = result.sessionKey
           this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
             taskId: String(input.taskId), projectSlug: input.projectSlug, reason: 'invalid_response',
