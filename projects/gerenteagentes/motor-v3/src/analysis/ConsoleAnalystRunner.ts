@@ -599,6 +599,11 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
   }
 
   private isModelUnavailable(error: Error): boolean {
+    // Antigravity Bridge devolve a quota individual como texto da resposta
+    // (fase `context`), sem código HTTP 429 — sem esta assinatura o modelo
+    // nunca entra em cooldown e a cadeia ANALYST cai sempre nele
+    // (bloqueio 5427 / task-p2-1401).
+    if (/\[Erro Antigravity Bridge\]/i.test(error.message) && /(?:quota|quota reached|quota exceeded|rate.?limit|upgrade your subscription)/i.test(error.message)) return true
     return /(?:401|403|404|429|INVALID_REQUEST|quota|rate.limit|credit|billing|timed?.?out|indispon[ií]vel|model.+not found|model.not.allowed|not.allowed|concluiu sem resposta|sem resposta|empty response|no response|vazamento de reasoning)/i.test(error.message)
   }
 
