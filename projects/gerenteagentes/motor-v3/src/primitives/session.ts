@@ -138,6 +138,35 @@ export const createSession: PrimitiveDefinition = {
         return { success: false, error: 'Console API não disponível' }
       }
 
+      // Retomada NA MESMA SESSÃO (task-p2-1397/2489 — clarificação 29/12, a
+      // sonda do dono provou que a sessão pausada pelo yield segue viva no
+      // Gateway): o dono pré-definiu sessionId/sessionKey e ligou a flag; a
+      // primitiva NÃO cria sessão — a criação nova seria exatamente o
+      // comportamento que o usuário inverteu (duas sessões para o mesmo
+      // trabalho). As operações subsequentes (send/status/history) são
+      // keyed por sessionKey+agentId no ConsoleHttpApi, então o sessionId
+      // pré-definido funciona como pseudônimo local de roteamento (mesmo
+      // contrato do resgate órfão, que sonda com sessionId '').
+      // Monouso: consumir a flag garante que a próxima tentativa da cadeia
+      // (escalada de modelo) volta ao fluxo histórico de sessão própria.
+      // Nunca envia mensagem aqui — injection em run ativo segue vedada
+      // (decisão Alexandre, incidente 1137; guard lane-busy do send).
+      if (
+        context.sessionKind === 'monitor'
+        && context.resumeExistingSession === true
+        && typeof context.sessionId === 'string' && context.sessionId.trim().length > 0
+        && typeof context.sessionKey === 'string' && context.sessionKey.trim().length > 0
+      ) {
+        const resumedSessionKey = context.sessionKey
+        const resumedSessionId = context.sessionId
+        context.resumeExistingSession = false
+        context.logger?.info('session_create: retomada na MESMA sessão (sem criar nova)', {
+          sessionId: resumedSessionId,
+          sessionKey: resumedSessionKey,
+        })
+        return { success: true, data: { sessionId: resumedSessionId, sessionKey: resumedSessionKey, createAttempts: 0, resumedSameSession: true } }
+      }
+
       // Extrai nome do modelo removendo prefixo do provider (ex.: openai/gpt-5.6-luna → gpt-5.6-luna)
       // Fallback para console-default quando context.model estiver ausente
       const modelName = context.model ? context.model.split('/').pop()! : 'console-default'

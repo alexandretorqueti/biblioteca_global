@@ -9,6 +9,8 @@
  * - Motor em qualquer atividade exibe taskIds como chips
  * - Motor ocioso não exibe códigos de tarefa
  */
+import React from "react"
+import { COCKPIT_AGENT_PANEL } from "../operation-map-tokens"
 import { describe, expect, it } from "vitest"
 import { render, screen } from "@testing-library/react"
 import "@testing-library/jest-dom/vitest"
@@ -164,6 +166,106 @@ describe("AgentStatusStrip — modelo em uso nos cards", () => {
     })
 
     expect(screen.getByTestId("agent-status-analyst")).toHaveTextContent("Inativo")
+  })
+})
+
+describe("AgentStatusStrip — card Pós Deploy (task-p2-1397/2491)", () => {
+  it("renderiza o card 'Pós Deploy' ao lado dos demais, com layout consistente", () => {
+    renderStrip()
+
+    const strip = screen.getByTestId("agent-status-strip")
+    // Presente na mesma faixa dos três cards existentes.
+    expect(screen.getByTestId("agent-status-analyst")).toBeInTheDocument()
+    expect(screen.getByTestId("agent-status-developer")).toBeInTheDocument()
+    expect(screen.getByTestId("agent-status-manager")).toBeInTheDocument()
+    const postdeploy = screen.getByTestId("agent-status-postdeploy")
+    expect(postdeploy).toBeInTheDocument()
+    expect(strip).toContainElement(postdeploy)
+    // Mesmo token de raio dos cards de agente (COCKPIT_AGENT_PANEL.cardRadius) —
+    // valor vivo importado do módulo de tokens, sem hardcode no teste.
+    expect(COCKPIT_AGENT_PANEL.cardRadius).toBeGreaterThan(0)
+    expect(postdeploy).toHaveStyle({ borderRadius: `${COCKPIT_AGENT_PANEL.cardRadius}px` })
+  })
+
+  it("estado vazio normal exibe 'sem tarefas pendentes'", () => {
+    renderStrip({ postDeploy: null })
+
+    const idle = screen.getByTestId("postdeploy-idle-message")
+    expect(idle).toHaveTextContent("sem tarefas pendentes")
+    expect(screen.queryByTestId("postdeploy-waiting-message")).not.toBeInTheDocument()
+  })
+
+  it("payload ausente (undefined) degrada para o estado vazio normal", () => {
+    renderStrip()
+    expect(screen.getByTestId("postdeploy-idle-message")).toHaveTextContent("sem tarefas pendentes")
+  })
+
+  it("state idle explícito do payload também exibe 'sem tarefas pendentes'", () => {
+    renderStrip({ postDeploy: { state: "idle", taskId: null } })
+    expect(screen.getByTestId("postdeploy-idle-message")).toHaveTextContent("sem tarefas pendentes")
+  })
+
+  it("working exibe a tarefa corrente em verificação", () => {
+    renderStrip({ postDeploy: { state: "working", taskId: "1397", batchId: "b-1", titulo: "Mapa de Agentes - Feedback" } })
+
+    const card = screen.getByTestId("agent-status-postdeploy")
+    expect(card).toHaveAttribute("data-state", "working")
+    const code = screen.getByTestId("agent-task-code-postdeploy")
+    expect(code).toBeInTheDocument()
+    expect(code).toHaveTextContent("#1397")
+    // Estado normal (não chamativo): sem a frase de espera.
+    expect(screen.queryByTestId("postdeploy-waiting-message")).not.toBeInTheDocument()
+  })
+
+  it("waiting_motor exibe cor chamativa + a próxima tarefa + a frase EXATA 'aguardando repouso do motor'", () => {
+    renderStrip({ postDeploy: { state: "waiting_motor", taskId: "1401", batchId: "b-2", titulo: "Outra tarefa" } })
+
+    const card = screen.getByTestId("agent-status-postdeploy")
+    expect(card).toHaveAttribute("data-state", "waiting_motor")
+    // Cor chamativa derivada do token COCKPIT_AGENT_PANEL.postDeployWaiting.
+    expect(card).toHaveStyle({ borderColor: "#FFB300", backgroundColor: "rgba(255, 179, 0, 0.16)" })
+    // A PRÓXIMA tarefa visível no card.
+    expect(screen.getByTestId("agent-task-code-postdeploy")).toHaveTextContent("#1401")
+    // Frase exata exigida pelo critério de aceite.
+    const waiting = screen.getByTestId("postdeploy-waiting-message")
+    expect(waiting.textContent).toBe("aguardando repouso do motor")
+  })
+
+  it("label acessível (aria-label) descreve o estado de espera e a próxima tarefa", () => {
+    renderStrip({ postDeploy: { state: "waiting_motor", taskId: "1401" } })
+
+    const label = screen.getByTestId("agent-status-postdeploy").getAttribute("aria-label") ?? ""
+    expect(label.startsWith("Pós Deploy — ")).toBe(true)
+    expect(label).toContain("aguardando repouso do motor")
+    // A próxima tarefa é citada no rótulo acessível.
+    expect(label).toMatch(/tarefa\s+1401|#1401/)
+  })
+
+  it("reflete transições início/fim/pausa via payload — sem estado local que envelheça", () => {
+    const view = render(
+      <BibliotecaThemeProvider>
+        <AgentStatusStrip motorActive motorIsRunning={false} motorActivity={null} workers={[]} postDeploy={{ state: "working", taskId: "900" }} />
+      </BibliotecaThemeProvider>,
+    )
+    // working → waiting_motor (pausa pelo yield do motor): muda cor + frase.
+    view.rerender(
+      <BibliotecaThemeProvider>
+        <AgentStatusStrip motorActive motorIsRunning={true} motorActivity={null} workers={[]} postDeploy={{ state: "waiting_motor", taskId: "901" }} />
+      </BibliotecaThemeProvider>,
+    )
+    expect(screen.getByTestId("agent-status-postdeploy")).toHaveAttribute("data-state", "waiting_motor")
+    expect(screen.getByTestId("postdeploy-waiting-message")).toHaveTextContent("aguardando repouso do motor")
+    expect(screen.getByTestId("agent-task-code-postdeploy")).toHaveTextContent("#901")
+
+    // waiting_motor → idle (fim da pendência): some a espera, volta o vazio normal.
+    view.rerender(
+      <BibliotecaThemeProvider>
+        <AgentStatusStrip motorActive motorIsRunning={false} motorActivity={null} workers={[]} postDeploy={{ state: "idle", taskId: null }} />
+      </BibliotecaThemeProvider>,
+    )
+    expect(screen.getByTestId("agent-status-postdeploy")).toHaveAttribute("data-state", "idle")
+    expect(screen.queryByTestId("postdeploy-waiting-message")).not.toBeInTheDocument()
+    expect(screen.getByTestId("postdeploy-idle-message")).toHaveTextContent("sem tarefas pendentes")
   })
 })
 
