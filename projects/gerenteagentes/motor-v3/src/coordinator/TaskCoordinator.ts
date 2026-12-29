@@ -247,6 +247,25 @@ export interface TaskCoordinatorRepository {
     subtaskCount?: number
   } | null>
   /**
+   * task-p2-1400/2488 — estado do DRAFT de plano de UMA execução de análise
+   * (leitura sem lock). Existe para o coordinator decidir PULAR uma segunda
+   * revisão em replay/retentativa com o mesmo analysis_execution_id: se a
+   * linha do draft já tem parecer gravado (veredito NOT NULL) ou já foi
+   * materializada (materializado_em), a materialização condicionada consome
+   * o outcome persistido e NENHUMA nova revisão é aberta. Opcional — fakes
+   * legados não o têm (sem o método, o coordinator mantém o comportamento
+   * pós-2487). Retorna `null` quando não há draft para (tarefa, executionId).
+   */
+  getPlanReviewDraftState?(
+    taskId: string,
+    executionId: string,
+  ): Promise<{
+    hasDraft: boolean
+    veredito: string | null
+    materializadoEm: boolean
+    consumidoEm: boolean
+  } | null>
+  /**
    * task-p2-1272/2122 (observabilidade): motivo persistido da última retenção
    * de claim (`task_runtime_facts.capacity_wait_reason_code`), lido APÓS o
    * commit do claim para o espelho canônico no chat (DEPLOY_DRAIN_MODE).
@@ -623,7 +642,28 @@ export class TaskCoordinator {
       // materialização condicionada logo após o draft — veredito algum (runner
       // ausente/sem projeto) mantém o comportamento pós-2485: draft sem materializar.
       let planRegistration: PlanReviewRegistration | null = null
-      if (outcome.kind === 'plan' && this.planReviewer && task.projectSlug) {
+      // task-p2-1400/2488 — idempotência de replay/retentativa: se o draft
+      // desta execução já tem parecer PERSISTIDO (veredito NOT NULL) ou já foi
+      // materializado, NÃO se abre segunda revisão — a materialização
+      // condicionada logo abaixo consome o outcome persistido na linha
+      // (registration=null ⇒ materializeDraftForExecution usa o veredito já
+      // gravado; materializado_em ⇒ no-op 'already_materialized'). Um draft
+      // SEM parecer (crash antes/ durante a primeira revisão) ainda é revisado
+      // normalmente — isso é a primeira revisão, não uma repetição.
+      const persistedDraftState = outcome.kind === 'plan' && this.planReviewer && task.projectSlug
+        ? await this.readPlanReviewDraftState(task.taskId, executionId)
+        : null
+      const reviewAlreadyPersisted = persistedDraftState != null
+        && (persistedDraftState.materializadoEm || persistedDraftState.veredito != null)
+      if (reviewAlreadyPersisted) {
+        console.log(`[TaskCoordinator] plan_review_reused ${JSON.stringify({ taskId: task.taskId, executionId, veredito: persistedDraftState?.veredito ?? null, materializado: persistedDraftState?.materializadoEm === true })}`)
+        await this.recordEvent(task.taskId, 'plan_review_reused', {
+          executionId, attempt: analysisAttempt,
+          veredito: persistedDraftState?.veredito ?? null,
+          materializado: persistedDraftState?.materializadoEm === true,
+          note: 'replay com o mesmo analysis_execution_id — parecer já persistido; nenhuma segunda revisão é aberta (plano-review-3/2488)',
+        })
+      } else if (outcome.kind === 'plan' && this.planReviewer && task.projectSlug) {
         try {
           const reviewOutcome = await this.planReviewer.run({
             projectSlug: task.projectSlug,
@@ -961,6 +1001,25 @@ export class TaskCoordinator {
       await this.taskEvents.record(taskId, evento, 'motor', payload)
     } catch (error) {
       console.warn(`[TaskCoordinator] falha ao registrar evento ${evento} da tarefa ${taskId}:`, error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /**
+   * task-p2-1400/2488 — leitura DEFENSIVA do estado do draft de plano para a
+   * decisão de pular segunda revisão em replay. Fakes/repositórios sem o
+   * método (contrato opcional) e falhas de leitura retornam `null` — nesse
+   * caso o coordinator mantém o comportamento pós-2487 (revisa normalmente);
+   * a idempotência de linha (UNIQUE + guarda do draft + materializado_em)
+   * continua valendo independentemente desta leitura.
+   */
+  private async readPlanReviewDraftState(taskId: string, executionId: string): Promise<{
+    hasDraft: boolean; veredito: string | null; materializadoEm: boolean; consumidoEm: boolean
+  } | null> {
+    try {
+      return (await this.repository.getPlanReviewDraftState?.(taskId, executionId)) ?? null
+    } catch (error) {
+      console.warn(`[TaskCoordinator] falha ao ler estado do draft de plano da tarefa ${taskId}:`, error instanceof Error ? error.message : String(error))
+      return null
     }
   }
 

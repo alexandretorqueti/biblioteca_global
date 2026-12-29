@@ -1079,6 +1079,48 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   }
 
   /**
+   * task-p2-1400/2488 — estado do draft de plano de UMA execução de análise
+   * (leitura sem lock — só alimenta a decisão do TaskCoordinator de pular a
+   * segunda revisão em replay/retentativa; a serialização definitiva continua
+   * sendo o FOR UPDATE + materializado_em de materializeDraftForExecution).
+   * Retorna `null` quando não há draft para (tarefa, executionId).
+   *
+   * Semântica dos flags (ciclo de vida documentado na migration 0153):
+   * - `veredito != null`: parecer já GRAVADO na linha (NULL→valor nunca
+   *   reabre) ⇒ uma nova revisão seria redundante — o coordinator pula;
+   * - `materializadoEm`: subtarefas já existem e a tarefa está `ready` ⇒
+   *   materializar de novo é no-op ('already_materialized');
+   * - `consumidoEm`: marca o consumo do draft pelo caminho de materialização;
+   *   draft consumido NUNCA é reaberto nem sobrescrito.
+   */
+  async getPlanReviewDraftState(
+    taskId: string,
+    executionId: string,
+  ): Promise<{ hasDraft: boolean; veredito: string | null; materializadoEm: boolean; consumidoEm: boolean } | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      veredito: string | null
+      materializado_em: unknown
+      consumido_em: unknown
+    }>>(
+      `SELECT r.veredito, r.materializado_em, r.consumido_em
+         FROM task_plan_reviews r
+         INNER JOIN tarefas t ON t.id = r.tarefa_id
+        WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+          AND r.analysis_execution_id = ?
+        LIMIT 1`,
+      [taskId, taskId, executionId],
+    )
+    const row = rows[0]
+    if (!row) return null
+    return {
+      hasDraft: true,
+      veredito: row.veredito ?? null,
+      materializadoEm: row.materializado_em != null,
+      consumidoEm: row.consumido_em != null,
+    }
+  }
+
+  /**
    * task-p2-1400/2487 — MATERIALIZAÇÃO CONDICIONADA AO PARECER (entregável 4).
    *
    * Contrato: o plano drafted pela análise (task_plan_reviews, subtarefa 2485)
