@@ -4,6 +4,7 @@ import type { AnalysisOutcome } from '../analysis/AnalystReply.js'
 import type { DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import { randomUUID } from 'node:crypto'
 import { AnalystProviderCapacityHeldError } from '../shared/providerCapacityWait.js'
+import { registerPlanReviewOutcome, type PlanReviewRegistration, type ConsumedPlanReviewOutcome } from '../review/planReviewMaterialization.js'
 import { CommandPolicyResolver, type CommandPolicyRepository, type OperationLogger } from '../commands/index.js'
 import type { TaskEventSink } from './TaskEventRecorder.js'
 import type { AnalysisFailureSink } from './AnalysisFailureBlocker.js'
@@ -226,6 +227,25 @@ export interface TaskCoordinatorRepository {
   claimAnalysis(taskId: string, executionId: string): Promise<AnalysisClaimResult>
   releaseAnalysisClaim(taskId: string, executionId: string): Promise<void>
   persistAnalysis(taskId: string, executionId: string, outcome: AnalysisOutcome): Promise<void>
+  /**
+   * task-p2-1400/2487 — materialização condicionada ao parecer (entregável 4).
+   * Opcional: fakes/fixtures legados seguem válidos (sem o método, o
+   * coordinator mantém o comportamento pós-subtarefa-2 — draft sem
+   * materialização). Implementações reais registram o parecer (só NULL→valor),
+   * materializam o plano escolhido e viram a tarefa para `ready` na MESMA
+   * transação; replay é no-op (materializado_em). Retorna `null` quando a
+   * implementação não materializa.
+   */
+  materializeDraftForExecution?(
+    taskId: string,
+    executionId: string,
+    registration?: PlanReviewRegistration | null,
+  ): Promise<{
+    status: 'materialized' | 'already_materialized' | 'no_draft' | 'no_verdict' | 'invalid_draft'
+    draftId?: number
+    veredito?: string | null
+    subtaskCount?: number
+  } | null>
   /**
    * task-p2-1272/2122 (observabilidade): motivo persistido da última retenção
    * de claim (`task_runtime_facts.capacity_wait_reason_code`), lido APÓS o
@@ -595,9 +615,14 @@ export class TaskCoordinator {
       if (clarificationResume) {
         await this.checkpoints?.consumeClarificationCheckpoint(clarificationResume.checkpointId, executionId)
       }
-      // task-p2-1398 subtarefa 3 — revisor de plano OPCIONAL. Gancho APÓS a
-      // persistência do outcome: sem runner injetado ou sem projeto definido,
-      // nenhuma chamada extra e o fluxo permanece idêntico ao atual.
+      // task-p2-1398 subtarefa 3 + task-p2-1400/2487 — revisor de plano OPCIONAL.
+      // Gancho APÓS a persistência do outcome: sem runner injetado ou sem projeto
+      // definido, nenhuma chamada extra e o fluxo permanece idêntico ao atual.
+      // A partir da subtarefa 4, o resultado da revisão também vira REGISTRO
+      // validado (registerPlanReviewOutcome, subtarefa 2486) e alimenta a
+      // materialização condicionada logo após o draft — veredito algum (runner
+      // ausente/sem projeto) mantém o comportamento pós-2485: draft sem materializar.
+      let planRegistration: PlanReviewRegistration | null = null
       if (outcome.kind === 'plan' && this.planReviewer && task.projectSlug) {
         try {
           const reviewOutcome = await this.planReviewer.run({
@@ -612,18 +637,33 @@ export class TaskCoordinator {
             },
           })
           if (reviewOutcome.status === 'revised') {
+            planRegistration = registerPlanReviewOutcome(
+              reviewOutcome as ConsumedPlanReviewOutcome,
+              outcome as unknown as Parameters<typeof registerPlanReviewOutcome>[1],
+            )
             await this.log(operationId, sequence++, 'primitive', 'succeeded', message, {
               primitiveCode: 'run_plan_review', result: { executionId, model: reviewOutcome.model ?? null, provider: reviewOutcome.provider ?? null }, reasonCode: 'plan_review_revised',
             }).catch(() => {})
             await this.recordEvent(task.taskId, 'plan_review_completed', {
               executionId, attempt: analysisAttempt,
               status: 'revised', model: reviewOutcome.model ?? null, provider: reviewOutcome.provider ?? null,
-              note: 'materializacao continua com o plano do analista nesta fase (plano-review-3)',
+              veredito: planRegistration.decisao.veredito,
+              note: planRegistration.decisao.veredito === 'alterado'
+                ? 'parecer alterado validado — materializacao condicionada usara o plano revisado (plano-review-3)'
+                : planRegistration.decisao.veredito === 'rejeitado'
+                  ? 'parecer invalido — fail-open: materializacao seguira com o plano do analista (plano-review-3)'
+                  : 'parecer identico — materializacao condicionada usara o plano do analista (plano-review-3)',
             })
           } else {
             // Fail-open por contrato do runner (capacity_wait/technical_failure/
             // invalid_response/configuration): registra a assinatura durável e
-            // segue — NUNCA pendura nem bloqueia a tarefa.
+            // segue — NUNCA pendura nem bloqueia a tarefa. O veredito 'skip'
+            // também é registrado (2487): a materialização condicionada usará o
+            // plano do analista, exatamente como o fail-open sempre prometeu.
+            planRegistration = registerPlanReviewOutcome(
+              reviewOutcome as ConsumedPlanReviewOutcome,
+              outcome as unknown as Parameters<typeof registerPlanReviewOutcome>[1],
+            )
             await this.log(operationId, sequence++, 'primitive', 'skipped', message, {
               primitiveCode: 'run_plan_review', result: { executionId, signature: reviewOutcome.signature, reason: reviewOutcome.reason ?? null }, reasonCode: `plan_review_skipped_${reviewOutcome.reason ?? 'unknown'}`,
             }).catch(() => {})
@@ -638,8 +678,13 @@ export class TaskCoordinator {
           }
         } catch (error) {
           // Exceção inesperada não derruba persistência/materialização:
-          // vira skip registrado com a mesma assinatura canônica.
+          // vira skip registrado com a mesma assinatura canônica — e com
+          // registro 'skip' no draft (2487), a materialização segue fail-open.
           const errorMessage = error instanceof Error ? error.message : String(error)
+          planRegistration = registerPlanReviewOutcome(
+            { status: 'skipped', reason: 'technical_failure', error: errorMessage.slice(0, 500) } as ConsumedPlanReviewOutcome,
+            outcome as unknown as Parameters<typeof registerPlanReviewOutcome>[1],
+          )
           console.warn(`[TaskCoordinator] revisor de plano falhou inesperadamente na tarefa ${task.taskId}:`, errorMessage)
           await this.log(operationId, sequence++, 'primitive', 'failed', message, {
             primitiveCode: 'run_plan_review', result: { executionId, error: errorMessage.slice(0, 500) }, reasonCode: 'plan_review_failed_open',
@@ -655,6 +700,22 @@ export class TaskCoordinator {
       }
 
       await this.repository.persistAnalysis(task.taskId, executionId, outcome)
+      // task-p2-1400/2487 — materialização condicionada AO DRAFT EXISTIR (ramo
+      // plan). Sem parecer (planRegistration null) ou sem implementação real do
+      // repositório (fakes legados), nada muda: o método é opcional por
+      // contrato. O claim de análise só é liberado DEPOIS da materialização
+      // (invariante: claim ativo até o fim da materialização — tarefa 1391).
+      let materialization: Awaited<ReturnType<NonNullable<TaskCoordinatorRepository['materializeDraftForExecution']>>> | null = null
+      if (outcome.kind === 'plan') {
+        try {
+          materialization = await this.repository.materializeDraftForExecution?.(task.taskId, executionId, planRegistration) ?? null
+        } catch (error) {
+          // Materializar falhou (ex.: INSERT inválido): o draft permanece não
+          // materializado (rollback total na transação do repositório) e o fluxo
+          // segue o comportamento pós-2485 — nunca se perde a análise.
+          console.warn(`[TaskCoordinator] materializacao condicionada falhou na tarefa ${task.taskId}:`, error instanceof Error ? error.message : String(error))
+        }
+      }
       await this.repository.releaseAnalysisClaim(task.taskId, executionId)
       if (outcome.kind === 'questions') {
         await this.emit('ANALYSIS_CLARIFICATION_REQUESTED', message, { executionId, analysisAttempt, questionCount: outcome.questions.length })
@@ -665,8 +726,17 @@ export class TaskCoordinator {
           executionId, attempt: analysisAttempt, verdict: outcome.verdict, evidenceCount: outcome.evidence.length,
         })
       } else {
-        await this.emit('ANALYSIS_COMPLETED', message, { executionId, analysisAttempt, subtaskCount: outcome.subtasks.length })
-        await this.recordEvent(task.taskId, 'analysis_completed', { executionId, attempt: analysisAttempt, subtaskCount: outcome.subtasks.length })
+        const materializedCount = materialization && (materialization.status === 'materialized' || materialization.status === 'already_materialized')
+          ? materialization.subtaskCount ?? outcome.subtasks.length
+          : undefined
+        await this.emit('ANALYSIS_COMPLETED', message, {
+          executionId, analysisAttempt, subtaskCount: outcome.subtasks.length,
+          ...(materializedCount != null ? { planMaterializado: true, subtaskCountMaterializado: materializedCount, vereditoPlanoRevisor: materialization?.veredito ?? null } : {}),
+        })
+        await this.recordEvent(task.taskId, 'analysis_completed', {
+          executionId, attempt: analysisAttempt, subtaskCount: outcome.subtasks.length,
+          ...(materializedCount != null ? { planMaterializado: true, subtaskCountMaterializado: materializedCount, vereditoPlanoRevisor: materialization?.veredito ?? null } : {}),
+        })
         await this.emitTaskReady(message, { executionId, analysisAttempt, subtaskCount: outcome.subtasks.length })
       }
       await this.log(operationId, sequence++, 'completed', 'succeeded', message, { result: { executionId, analysisAttempt, outcome: outcome.kind } })
