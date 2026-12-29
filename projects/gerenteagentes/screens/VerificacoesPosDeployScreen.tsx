@@ -70,6 +70,13 @@ type VerificacaoLista = {
   updated_at?: unknown
   batch_status?: unknown
   tarefas?: TarefaLote[]
+  /**
+   * Consistência PROPAGADA pela cadeia de correções (tarefa
+   * revisão-da-incongruente, subtarefa 3) — campo ADITIVO da API. Presente
+   * quando a tarefa-origem desta verificação recebeu CONSISTENTE propagado de
+   * uma corretiva; `null`/ausente = estado antigo. NUNCA substitui `status`.
+   */
+  consistenciaPropagada?: ConsistenciaPropagada | null
   // Observabilidade do protocolo de claim com lease/sessão-por-intenção
   // (tarefa posdeploy-claim-lease-resiliencia-1, subtarefa 5). Campos
   // OPCIONAIS: contratos antigos/linhas históricas continuam válidos.
@@ -92,6 +99,17 @@ type VerificacaoDetalhe = VerificacaoLista & {
   batch_started_at?: unknown
   batch_finished_at?: unknown
   motivo?: MotivoVerificacao | null
+}
+
+/**
+ * Estado propagado (subtarefa 3): `por` = external_id da corretiva que
+ * resolveu a origem; `em` = batch_id da verificação que propagou; `cadeia` =
+ * ids das tarefas percorridas.
+ */
+type ConsistenciaPropagada = {
+  por?: unknown
+  em?: unknown
+  cadeia?: unknown
 }
 type ListaResult = { items?: VerificacaoLista[]; total?: number; page?: number; pageSize?: number }
 
@@ -372,6 +390,40 @@ function ChipStatus({ status }: { status: unknown }) {
   return <Chip size="small" color={COR_STATUS[chave]} label={ROTULO_STATUS[chave]} data-testid={`vpd-status-${chave}`} />
 }
 
+/** Normaliza o estado propagado devolvido pela API (tolerante a nulos). */
+function lerConsistenciaPropagada(row: Row | null | undefined): { por: string; em: string; cadeia: number[] } | null {
+  const bruto = campo(row as Row | undefined, "consistencia_propagada", "consistenciaPropagada")
+  if (!bruto || typeof bruto !== "object") return null
+  const obj = bruto as Row
+  const por = textoOuVazio(obj.por)
+  const em = textoOuVazio(obj.em)
+  const cadeiaBruta = Array.isArray(obj.cadeia) ? obj.cadeia : []
+  const cadeia = cadeiaBruta.map((item) => Number(item)).filter((n) => Number.isFinite(n))
+  if (por === "" && em === "" && cadeia.length === 0) return null
+  return { por, em, cadeia }
+}
+
+/**
+ * Chip do estado PROPAGADO (subtarefa 3): 'Consistente — resolvido pela
+ * correção <external_id>'. Visual distinto do CONSISTENTE direto (outline,
+ * ícone ausente) e ACRESCENTADO ao ChipStatus — o veredito original continua
+ * visível como histórico/auditoria.
+ */
+function ChipConsistenciaPropagada({ row }: { row: Row | null | undefined }) {
+  const propagada = lerConsistenciaPropagada(row)
+  if (!propagada) return null
+  const sufixo = propagada.por === "" ? "--" : propagada.por
+  return (
+    <Chip
+      size="small"
+      color="success"
+      variant="outlined"
+      label={`Consistente — resolvido pela correção ${sufixo}`}
+      data-testid="vpd-chip-consistencia-propagada"
+    />
+  )
+}
+
 /**
  * Badge 'sem sessão há > Xmin': sinaliza claim órfão (running + monitor_session_key
  * vazia + updated_at além do limite — default = TTL da lease de intenção).
@@ -452,6 +504,39 @@ function SecaoTarefasCorretivas({ detail }: { detail: VerificacaoDetalhe }): Rea
 }
 
 /** Tela "Verificações pós-deploy" (tela-verificacoes-posdeploy-20261215): veredito do Monitor. */
+/**
+ * Seção 'Consistência propagada' (tarefa revisão-da-incongruente, subtarefa 3):
+ * explica POR QUEM a tarefa-origem desta verificação foi dada como consistente,
+ * sem apagar o veredito INCONGRUENTE original (que segue na seção Veredito).
+ */
+function SecaoConsistenciaPropagada({ detail }: { detail: VerificacaoDetalhe }): ReactNode {
+  const propagada = lerConsistenciaPropagada(detail as Row)
+  if (!propagada) return null
+  return (
+    <Box data-testid="vpd-consistencia-propagada">
+      <Typography variant="subtitle2">Consistência propagada</Typography>
+      <Stack spacing={0.5} sx={{ mt: 0.5 }}>
+        <Typography variant="body2" data-testid="vpd-prop-resolvido-por">
+          Consistente — resolvido pela correção {propagada.por === "" ? "--" : propagada.por}
+        </Typography>
+        {propagada.em !== "" && (
+          <Typography variant="body2" color="text.secondary" data-testid="vpd-prop-em">
+            Verificação propagadora: {propagada.em}
+          </Typography>
+        )}
+        {propagada.cadeia.length > 0 && (
+          <Typography variant="body2" color="text.secondary" data-testid="vpd-prop-cadeia">
+            Cadeia de correções: {propagada.cadeia.map((id) => `#${id}`).join(" → ")}
+          </Typography>
+        )}
+        <Typography variant="caption" color="text.secondary" data-testid="vpd-prop-nota">
+          O veredito original permanece registrado como histórico de auditoria.
+        </Typography>
+      </Stack>
+    </Box>
+  )
+}
+
 export default function VerificacoesPosDeployScreen(
   { limiteSessaoAusenteMin = SESSAO_AUSENTE_LIMITE_MIN_PADRAO }: { limiteSessaoAusenteMin?: number } = {},
 ): ReactNode {
@@ -738,6 +823,7 @@ export default function VerificacoesPosDeployScreen(
                       <TableCell>
                         <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap" useFlexGap>
                           <ChipStatus status={row.status} />
+                          <ChipConsistenciaPropagada row={row as Row} />
                           <ChipSemSessao row={row} limiteMin={limiteSessaoAusenteMin} />
                         </Stack>
                       </TableCell>
@@ -793,6 +879,7 @@ export default function VerificacoesPosDeployScreen(
               </Stack>
               <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap alignItems="center">
                 <ChipStatus status={detail.status} />
+                <ChipConsistenciaPropagada row={detail as Row} />
                 <ChipSemSessao row={detail} limiteMin={limiteSessaoAusenteMin} />
                 {naoParseavel && <Chip size="small" color="error" variant="outlined" label="não parseável" data-testid="vpd-badge-nao-parseavel" />}
                 {manual && <Chip size="small" color="info" variant="outlined" label="verificação manual" data-testid="vpd-chip-manual" />}
@@ -838,6 +925,8 @@ export default function VerificacoesPosDeployScreen(
               </Box>
 
               <SecaoTarefasCorretivas detail={detail} />
+
+              <SecaoConsistenciaPropagada detail={detail} />
 
               <Divider />
               <Box>
