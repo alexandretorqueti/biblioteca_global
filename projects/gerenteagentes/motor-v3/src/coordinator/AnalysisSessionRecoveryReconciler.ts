@@ -301,8 +301,41 @@ export class AnalysisSessionRecoveryReconciler {
       await this.pool.query(`UPDATE analyst_task_sessions SET status='completed', close_reason='analysis_recovered', closed_at=NOW(), last_activity_at=NOW() WHERE id=? AND status='active'`, [row.session_id])
     }
     if (outcome.kind === 'plan') {
-      await this.record(task.taskId, 'analysis_recovered_completed', { sessionId: row.session_id, executionId, subtaskCount: outcome.subtasks.length })
-      await this.config.publishTaskReady(task.taskId, executionId, outcome.subtasks.length)
+      // task-p2-1400/2488 — a recuperação de análise NÃO abre revisão de plano
+      // (escopo da subtarefa 5): reaproveita o outcome persistido chamando a
+      // materialização condicionada SEM registration — o parecer já gravado na
+      // linha (se existir, ex.: crash entre revisão e materialização) é a fonte
+      // da verdade; draft sem parecer fica pendente ('no_verdict') e NÃO
+      // anuncia ready (subtarefas ainda não existem). A conclusão pertence ao
+      // caminho canônico: reentrega da mensagem de análise com o MESMO
+      // executionId (TaskCoordinator — que pula revisão se o parecer já foi
+      // gravado) ou uma nova análise. Nunca se abre segunda revisão aqui.
+      let materialization: { status: string; subtaskCount?: number } | null = null
+      try {
+        materialization = (await this.repository.materializeDraftForExecution?.(task.taskId, executionId, null)) ?? null
+      } catch (error) {
+        console.warn(`[Motor v3] Materialização condicionada falhou na recuperação ${row.session_id}:`, this.errorMessage(error))
+      }
+      const materialized = materialization != null
+        && (materialization.status === 'materialized' || materialization.status === 'already_materialized')
+      await this.record(task.taskId, 'analysis_recovered_completed', {
+        sessionId: row.session_id, executionId, subtaskCount: outcome.subtasks.length,
+        planMaterializado: materialized,
+        materializationStatus: materialization?.status ?? 'unavailable',
+      })
+      if (materialized) {
+        await this.config.publishTaskReady(task.taskId, executionId, materialization?.subtaskCount ?? outcome.subtasks.length)
+      } else {
+        // Janela draft→materialização: sem parecer persistido não há o que
+        // materializar condicionalmente — registrar e aguardar o caminho
+        // canônico (nunca abrir revisão aqui, nunca anunciar ready sem
+        // subtarefas materializadas).
+        await this.record(task.taskId, 'plan_materialization_pending_recovery', {
+          sessionId: row.session_id, executionId,
+          status: materialization?.status ?? 'unavailable',
+          note: 'draft sem parecer persistido — materialização pertence ao caminho canônico de replay (plano-review-3/2488)',
+        })
+      }
     } else if (outcome.kind === 'questions') {
       await this.record(task.taskId, 'analysis_recovered_clarification', { sessionId: row.session_id, executionId, questionCount: outcome.questions.length })
     } else {

@@ -1,6 +1,6 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
 import type { AnalysisClaimResult, AnalysisExecutionLeaseRepository, TaskCoordinatorRepository, TaskLifecycleStatus, TaskSnapshot, TaskDependencySnapshot, CapacityWaitProjection } from './TaskCoordinator.js'
-import type { AnalysisOutcome } from '../analysis/AnalystReply.js'
+import type { AnalysisOutcome, PlannedSubtask, CompletionKind } from '../analysis/AnalystReply.js'
 import {
   insertClarificationCheckpoint,
   parseCheckpointQuestions,
@@ -25,9 +25,33 @@ import {
   type SetupGateSubReason,
 } from '../setup/SetupGateRecovery.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
+import { isDeepEqualJson, normalizePlanSubtasks, normalizeRequirementIds, type PlanReviewRegistration } from '../review/planReviewMaterialization.js'
 import { applyVerificationRouting, insertVerificationChatMessage, type VerificationRoutingResult } from './VerificationRouting.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS } from '../shared/capacityWait.js'
 import { evaluateDeployDrain, integrationQueueFlagFromConfigRows, isDeploySwapWindowActive } from '../deploy/DeployDrainPolicy.js'
+
+/**
+ * task-p2-1400/2487 — aceita colunas JSON do mysql2 tanto como objeto já
+ * parseado quanto como string (o comportamento depende da coluna/flag de
+ * contexto); entrada inválida vira `null` — nunca lança dentro da transação.
+ */
+function parseJsonColumn(value: unknown): Record<string, unknown> | null {
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null
+    } catch {
+      return null
+    }
+  }
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+  return null
+}
+
+/** Objeto puro (não-array, não-null) — distinguishing `coverage`-objeto (draft camel) de `coverage`-lista (contrato snake). */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
 
 interface TaskRow extends RowDataPacket {
   id: number
@@ -633,7 +657,6 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
 
   async persistAnalysis(taskId: string, executionId: string, outcome: AnalysisOutcome): Promise<void> {
     const connection = await this.pool.getConnection()
-    let createdSubtaskIds: number[] = []
     let committedTaskId: number | null = null
     // task-p2-1298/2212 (B6): fatos de histórico pendentes de projeção
     // realtime (history.entry.created) — enfileirados dentro do tx,
@@ -856,68 +879,46 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         )
         await this.realtime.append(connection, databaseTaskId, before, { after: 'closed' })
       } else {
+        // Funcionalidade 9 (revisao-de-plano-analista), task-p2-1400/2485 —
+        // DRAFT do plano. O outcome.kind==='plan' NÃO materializa mais as
+        // subtarefas aqui: grava-se UMA linha em `task_plan_reviews` com o JSON
+        // canônico do plano recebido do analista ({subtasks, coverage} — o tipo
+        // AnalysisOutcome(kind='plan') expõe exatamente esses dois campos e o
+        // coverage embute os requirements; não há campo 'estrategia' separado no
+        // contrato vigente). veredito/materializado_em/consumido_em ficam NULL:
+        // a própria existência de uma linha sem materializado_em É o fato de
+        // "plano pendente de revisão".
+        //
+        // ESTADO PENDENTE COERENTE (decisão registrada nesta subtarefa):
+        // nenhum DerivedTaskStatus novo e nenhum espelho em task_runtime_facts
+        // são necessários. Enquanto o claim de análise está ativo, o resolver já
+        // deriva 'analyzing' (analysis_started_at setado + zero subtarefas); após
+        // releaseAnalysisClaim deriva 'planned'. Ambos os status existem hoje na
+        // UI/realtime, nenhuma transição nova é emitida neste ponto (diff puro)
+        // e nada quebra. Quem consome o draft (parecer validado → materialização,
+        // subtarefas 3/4 da mesma funcionalidade) é dona da virada para 'ready'
+        // e do dispatch canônico subsequente.
         await supersedePendingClarificationCheckpoints(connection, databaseTaskId)
-        const [existing] = await connection.query<RowDataPacket[]>(
-          'SELECT id FROM subtarefas WHERE tarefa_id = ? LIMIT 1 FOR UPDATE', [databaseTaskId],
+        const [existingDraft] = await connection.query<RowDataPacket[]>(
+          `SELECT id FROM task_plan_reviews WHERE tarefa_id = ? AND analysis_execution_id = ? LIMIT 1 FOR UPDATE`,
+          [databaseTaskId, executionId],
         )
-        if (existing.length === 0) {
-          const ids = new Map<number, number>()
-          for (const subtask of outcome.subtasks) {
-            const [result] = await connection.query<ResultSetHeader>(
-              `INSERT INTO subtarefas
-                (tarefa_id, seq, titulo, scope, acceptance_criteria, deliverables, requirements_covered, depends_on_subtask_ids, completion_kind, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW(), NOW())`,
-              [databaseTaskId, subtask.seq, subtask.titulo, subtask.scope,
-                JSON.stringify(subtask.acceptanceCriteria), JSON.stringify(subtask.deliverables),
-                JSON.stringify(subtask.requirementsCovered), JSON.stringify([]), subtask.completionKind],
-            )
-            ids.set(subtask.seq, result.insertId)
-            createdSubtaskIds.push(result.insertId)
-            if (subtask.completionKindInference) {
-              const [eventoResult] = await connection.query<ResultSetHeader>(
-                `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
-                 VALUES (?, ?, 'completion_kind_inferred', 'motor-v3', 'motor', ?, NOW())`,
-                [databaseTaskId, taskId, JSON.stringify({
-                  subtask: { seq: subtask.seq, titulo: subtask.titulo },
-                  completionKind: subtask.completionKind,
-                  reason: subtask.completionKindInference.reason,
-                })],
-              )
-              // task-p2-1298/2212 (B6): projeção realtime do fato já persistido
-              // — agendada para após o commit (best-effort).
-              if (eventoResult?.insertId != null) {
-                pendingHistoryProjections.push({
-                  insertId: Number(eventoResult.insertId),
-                  taskId: databaseTaskId,
-                  tarefaExternalId: taskId,
-                  evento: 'completion_kind_inferred',
-                  ator: 'motor-v3',
-                  origem: 'motor',
-                  payload: {
-                    subtask: { seq: subtask.seq, titulo: subtask.titulo },
-                    completionKind: subtask.completionKind,
-                    reason: subtask.completionKindInference.reason,
-                  },
-                })
-              }
-            }
-          }
-          for (const subtask of outcome.subtasks) {
-            const dependencyIds = subtask.dependsOn.map(seq => ids.get(seq)).filter((id): id is number => Boolean(id))
-            await connection.query(
-              `UPDATE subtarefas SET depends_on_subtask_id = ?, depends_on_subtask_ids = ?
-               WHERE tarefa_id = ? AND seq = ?`,
-              [dependencyIds[0] ?? null, JSON.stringify(dependencyIds), databaseTaskId, subtask.seq],
-            )
-          }
-          await connection.query('UPDATE tarefas SET plan_coverage = ? WHERE id = ?', [JSON.stringify(outcome.coverage), databaseTaskId])
-          const afterPlan = 'ready' as const
-          for (const subtaskId of createdSubtaskIds) {
-            await this.realtime.append(connection, databaseTaskId, before, {
-              type: 'subtask.created', subtaskId, subtaskStatus: 'pending', after: before,
-            })
-          }
-          await this.realtime.append(connection, databaseTaskId, before, { after: afterPlan })
+        if (existingDraft.length === 0) {
+          await connection.query(
+            `INSERT INTO task_plan_reviews (tarefa_id, analysis_execution_id, plano_do_analista, criado_em)
+             VALUES (?, ?, ?, NOW())`,
+            [databaseTaskId, executionId, JSON.stringify({ subtasks: outcome.subtasks, coverage: outcome.coverage })],
+          )
+          console.log(`[persistAnalysis] plan_draft_persisted ${JSON.stringify({ taskId: databaseTaskId, externalId: taskId, executionId, nSubtasks: outcome.subtasks.length })}`)
+        } else {
+          // Idempotência do branch — adaptação da guarda antiga
+          // 'existing subtasks → não recria': replay/retentativa com o MESMO
+          // analysis_execution_id reaproveita o draft existente em vez de
+          // duplicar. A UNIQUE uk_task_plan_reviews_tarefa_execucao garantiria a
+          // mesma coisa no nível de linha; o SELECT explícito apenas evita que o
+          // fluxo dependa do ER_DUP_ENTRY para funcionar. Um draft já
+          // materializado/consumido NÃO é reaberto nem sobrescrito aqui.
+          console.log(`[persistAnalysis] plan_draft_reused ${JSON.stringify({ taskId: databaseTaskId, externalId: taskId, executionId })}`)
         }
       }
       await connection.commit()
@@ -932,6 +933,398 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     } finally {
       connection.release()
     }
+  }
+
+  /**
+   * task-p2-1400/2487 — converte uma entrada de plano (draft camelCase do
+   * analista OU subtarefa snake_case do contrato revisor — migration 0150) no
+   * formato interno PlannedSubtask usado pela materialização. A tolerância aos
+   * dois formatos é a mesma da `comparableView` de planReviewMaterialization
+   * (subtarefa 2486): o candidato revisado chega snake_case, o draft do banco
+   * chega camelCase.
+   */
+  private toPlannedSubtask(raw: Record<string, unknown>): PlannedSubtask {
+    const acceptanceCriteriaRaw = Array.isArray(raw.acceptance_criteria) ? raw.acceptance_criteria : Array.isArray(raw.acceptanceCriteria) ? raw.acceptanceCriteria : []
+    const deliverablesRaw = Array.isArray(raw.deliverables) ? raw.deliverables : []
+    const requirementsCoveredRaw = Array.isArray(raw.requirements_covered) ? raw.requirements_covered : Array.isArray(raw.requirementsCovered) ? raw.requirementsCovered : []
+    const dependsOnRaw = Array.isArray(raw.depends_on) ? raw.depends_on : Array.isArray(raw.dependsOn) ? raw.dependsOn : []
+    const inference = (raw.completionKindInference ?? raw.completion_kind_inference) as { reason?: string } | undefined
+    const kind = raw.completionKind ?? raw.completion_kind
+    return {
+      seq: Number(raw.seq),
+      titulo: String(raw.titulo ?? raw.title ?? `Subtarefa ${raw.seq}`),
+      scope: String(raw.scope ?? ''),
+      acceptanceCriteria: acceptanceCriteriaRaw.map(String),
+      deliverables: deliverablesRaw.map(String),
+      requirementsCovered: requirementsCoveredRaw.map(String),
+      dependsOn: dependsOnRaw.map(Number).filter(n => Number.isFinite(n)),
+      completionKind: (typeof kind === 'string' && ['code_change', 'analysis', 'external_operation', 'no_code_change'].includes(kind)
+        ? kind
+        : 'code_change') as CompletionKind,
+      ...(inference && typeof inference.reason === 'string' ? { completionKindInference: { reason: inference.reason } } : {}),
+    }
+  }
+
+  /**
+   * task-p2-1400/2487 — MATERIALIZAÇÃO de um plano em subtarefas pending.
+   *
+   * Extração 1:1 do bloco `else` (branch plan) que o commit d63fa197 removeu do
+   * `persistAnalysis` — mesmas colunas, mesma ordem de escrita, mesmos eventos
+   * (tarefa_eventos completion_kind_inferred + UPDATE depends_on + tarefas
+   * .plan_coverage + realtime subtask.created ×N + virada `ready`). A virada
+   * para `ready` NÃO é emitida aqui: quem a emite é a transação chamadora
+   * (materializeDraftForExecution), no mesmo commit do vínculo do draft, para
+   * que `ready` nunca exista sem subtarefas materializadas.
+   *
+   * Idempotência por chamada: a guarda `SELECT id FROM subtarefas ... FOR
+   * UPDATE` (comportamento histórico do branch plan) é opcional via
+   * `skipExistingGuard` porque a materialização condicionada já se protege
+   * pela linha do draft (`materializado_em IS NULL` + FOR UPDATE) — tarefa com
+   * subtarefas de GERACÃO anterior (rework/reanálise) não deve ser barrada por
+   * elas quando o draft corrente ainda não foi materializado.
+   */
+  private async materializePlan(
+    connection: PoolConnection,
+    taskId: string,
+    databaseTaskId: number,
+    planSubtasks: ReadonlyArray<Record<string, unknown>>,
+    coverage: unknown,
+    opts: {
+      before: 'analyzing' | 'planned' | 'ready'
+      pendingHistoryProjections: Array<{
+        insertId: number
+        taskId: number
+        tarefaExternalId: string
+        evento: string
+        ator: string
+        origem: string
+        payload: unknown
+      }>
+      /** migration 0154: vínculo draft⇄subtarefas (NULL em caminhos sem revisão). */
+      draftId?: number | null
+      skipExistingGuard?: boolean
+    },
+  ): Promise<{ ids: number[] }> {
+    if (!opts.skipExistingGuard) {
+      const [existing] = await connection.query<RowDataPacket[]>(
+        'SELECT id FROM subtarefas WHERE tarefa_id = ? LIMIT 1 FOR UPDATE', [databaseTaskId],
+      )
+      if (existing.length > 0) return { ids: [] }
+    }
+    const subtasks = planSubtasks.map(raw => this.toPlannedSubtask(raw))
+    const ids = new Map<number, number>()
+    const createdSubtaskIds: number[] = []
+    for (const subtask of subtasks) {
+      const [result] = await connection.query<ResultSetHeader>(
+        `INSERT INTO subtarefas
+          (tarefa_id, seq, titulo, scope, acceptance_criteria, deliverables, requirements_covered, depends_on_subtask_ids, completion_kind, status${opts.draftId != null ? ', task_plan_review_id' : ''}, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending'${opts.draftId != null ? ', ?' : ''}, NOW(), NOW())`,
+        opts.draftId != null
+          ? [databaseTaskId, subtask.seq, subtask.titulo, subtask.scope,
+            JSON.stringify(subtask.acceptanceCriteria), JSON.stringify(subtask.deliverables),
+            JSON.stringify(subtask.requirementsCovered), JSON.stringify([]), subtask.completionKind, opts.draftId]
+          : [databaseTaskId, subtask.seq, subtask.titulo, subtask.scope,
+            JSON.stringify(subtask.acceptanceCriteria), JSON.stringify(subtask.deliverables),
+            JSON.stringify(subtask.requirementsCovered), JSON.stringify([]), subtask.completionKind],
+      )
+      ids.set(subtask.seq, result.insertId)
+      createdSubtaskIds.push(result.insertId)
+      if (subtask.completionKindInference) {
+        const [eventoResult] = await connection.query<ResultSetHeader>(
+          `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
+           VALUES (?, ?, 'completion_kind_inferred', 'motor-v3', 'motor', ?, NOW())`,
+          [databaseTaskId, taskId, JSON.stringify({
+            subtask: { seq: subtask.seq, titulo: subtask.titulo },
+            completionKind: subtask.completionKind,
+            reason: subtask.completionKindInference.reason,
+          })],
+        )
+        // task-p2-1298/2212 (B6): projeção realtime do fato já persistido
+        // — agendada para após o commit (best-effort).
+        if (eventoResult?.insertId != null) {
+          opts.pendingHistoryProjections.push({
+            insertId: Number(eventoResult.insertId),
+            taskId: databaseTaskId,
+            tarefaExternalId: taskId,
+            evento: 'completion_kind_inferred',
+            ator: 'motor-v3',
+            origem: 'motor',
+            payload: {
+              subtask: { seq: subtask.seq, titulo: subtask.titulo },
+              completionKind: subtask.completionKind,
+              reason: subtask.completionKindInference.reason,
+            },
+          })
+        }
+      }
+    }
+    for (const subtask of subtasks) {
+      const subtaskId = ids.get(subtask.seq)
+      if (subtaskId == null) continue
+      const dependencyIds = subtask.dependsOn.map(seq => ids.get(seq)).filter((id): id is number => Boolean(id))
+      // Escopo pelo id criado (nunca tarefa_id+seq): em reanálise com subtarefas
+      // de geração anterior, o UPDATE não pode reescrever dependências alheias.
+      await connection.query(
+        `UPDATE subtarefas SET depends_on_subtask_id = ?, depends_on_subtask_ids = ? WHERE id = ?`,
+        [dependencyIds[0] ?? null, JSON.stringify(dependencyIds), subtaskId],
+      )
+    }
+    await connection.query('UPDATE tarefas SET plan_coverage = ? WHERE id = ?', [JSON.stringify(coverage ?? null), databaseTaskId])
+    for (const subtaskId of createdSubtaskIds) {
+      await this.realtime.append(connection, databaseTaskId, opts.before, {
+        type: 'subtask.created', subtaskId, subtaskStatus: 'pending', after: opts.before,
+      })
+    }
+    return { ids: createdSubtaskIds }
+  }
+
+  /**
+   * task-p2-1400/2488 — estado do draft de plano de UMA execução de análise
+   * (leitura sem lock — só alimenta a decisão do TaskCoordinator de pular a
+   * segunda revisão em replay/retentativa; a serialização definitiva continua
+   * sendo o FOR UPDATE + materializado_em de materializeDraftForExecution).
+   * Retorna `null` quando não há draft para (tarefa, executionId).
+   *
+   * Semântica dos flags (ciclo de vida documentado na migration 0153):
+   * - `veredito != null`: parecer já GRAVADO na linha (NULL→valor nunca
+   *   reabre) ⇒ uma nova revisão seria redundante — o coordinator pula;
+   * - `materializadoEm`: subtarefas já existem e a tarefa está `ready` ⇒
+   *   materializar de novo é no-op ('already_materialized');
+   * - `consumidoEm`: marca o consumo do draft pelo caminho de materialização;
+   *   draft consumido NUNCA é reaberto nem sobrescrito.
+   */
+  async getPlanReviewDraftState(
+    taskId: string,
+    executionId: string,
+  ): Promise<{ hasDraft: boolean; veredito: string | null; materializadoEm: boolean; consumidoEm: boolean } | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      veredito: string | null
+      materializado_em: unknown
+      consumido_em: unknown
+    }>>(
+      `SELECT r.veredito, r.materializado_em, r.consumido_em
+         FROM task_plan_reviews r
+         INNER JOIN tarefas t ON t.id = r.tarefa_id
+        WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+          AND r.analysis_execution_id = ?
+        LIMIT 1`,
+      [taskId, taskId, executionId],
+    )
+    const row = rows[0]
+    if (!row) return null
+    return {
+      hasDraft: true,
+      veredito: row.veredito ?? null,
+      materializadoEm: row.materializado_em != null,
+      consumidoEm: row.consumido_em != null,
+    }
+  }
+
+  /**
+   * task-p2-1400/2487 — MATERIALIZAÇÃO CONDICIONADA AO PARECER (entregável 4).
+   *
+   * Contrato: o plano drafted pela análise (task_plan_reviews, subtarefa 2485)
+   * só vira `subtarefas` depois do parecer do revisor validado (módulo puro da
+   * subtarefa 2486, registrado aqui na MESMA transação). Tudo que fecha a
+   * materialização é atômico: registro do parecer (plano_revisado/veredito/
+   * justificativas, só de NULL→valor — parecer já gravado nunca é reaberto),
+   * INSERTs das subtarefas com vínculo `task_plan_review_id` (migration 0154),
+   * `plan_coverage` espelhado do plano escolhido, marcação
+   * materializado_em/consumido_em do draft e a virada de status para `ready`
+   * (realtime.append no mesmo commit). Qualquer falha no meio faz ROLLBACK
+   * completo — nunca meia materialização, nunca draft marcado sem subtarefas.
+   *
+   * Fail-open por construção (invariantes da subtarefa 2486): vereditos
+   * 'skip'/'rejeitado' materializam EXATAMENTE o plano do analista; 'alterado'
+   * usa o plano revisado já validado por `registerPlanReviewOutcome`;
+   * 'identico' deep-equal ao do analista. Sem parecer em memória (null) usa-se
+   * o veredito já gravado na linha (reexecução/recuperação); draft sem veredito
+   * algum NÃO é materializado (status 'no_verdict') — a virada para
+   * ready é exclusiva de plano com parecer registrado.
+   *
+   * Idempotência: replay com o mesmo (taskId, executionId) vê materializado_em
+   * NOT NULL sob FOR UPDATE e retorna no-op; a UNIQUE uk_task_plan_reviews_
+   * tarefa_execucao garante uma única linha de draft por execução de análise.
+   *
+   * O claim de análise permanece ativo até a chamada (liberado pelo
+   * TaskCoordinator DEPOIS do sucesso — invariante da task 1391) e o dispatch
+   * DEV continua 100% pelo caminho canônico `reserveNextSubtask` (nenhum
+   * atalho: as subtarefas nascem pending exatamente como no fluxo antigo).
+   */
+  async materializeDraftForExecution(
+    taskId: string,
+    executionId: string,
+    registration?: PlanReviewRegistration | null,
+  ): Promise<{
+    status: 'materialized' | 'already_materialized' | 'no_draft' | 'no_verdict' | 'invalid_draft'
+    draftId?: number
+    veredito?: string | null
+    subtaskCount?: number
+  }> {
+    const connection = await this.pool.getConnection()
+    const pendingHistoryProjections: Array<{
+      insertId: number
+      taskId: number
+      tarefaExternalId: string
+      evento: string
+      ator: string
+      origem: string
+      payload: unknown
+    }> = []
+    try {
+      await connection.beginTransaction()
+      // Lock da linha do draft (a serializadora da materialização — nunca da
+      // tarefa inteira, para não brigarem com claims de outras execuções).
+      const [draftRows] = await connection.query<Array<RowDataPacket & {
+        id: number
+        tarefa_id: number
+        plano_do_analista: unknown
+        veredito: string | null
+        plano_revisado: unknown
+        materializado_em: unknown
+      }>>(
+        `SELECT r.id, r.tarefa_id, r.plano_do_analista, r.veredito, r.plano_revisado, r.materializado_em
+           FROM task_plan_reviews r
+           INNER JOIN tarefas t ON t.id = r.tarefa_id
+          WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+            AND r.analysis_execution_id = ?
+          LIMIT 1 FOR UPDATE`,
+        [taskId, taskId, executionId],
+      )
+      const draft = draftRows[0]
+      if (!draft) {
+        await connection.commit()
+        return { status: 'no_draft' }
+      }
+      const draftId = Number(draft.id)
+      const databaseTaskId = Number(draft.tarefa_id)
+      // Plano do ANALISTA é a fonte de contingência permanente (fail-open 2486):
+      // parseado do draft gravado por persistAnalysis ({subtasks, coverage}).
+      const analystPlan = parseJsonColumn(draft.plano_do_analista)
+      const analystSubtasks: Array<Record<string, unknown>> = analystPlan != null ? normalizePlanSubtasks(analystPlan) : []
+      const analystCoverage: unknown = analystPlan?.coverage ?? null
+      if (draft.materializado_em != null) {
+        await connection.commit()
+        console.log(`[materializeDraft] plan_already_materialized ${JSON.stringify({ taskId, executionId, draftId })}`)
+        return { status: 'already_materialized', draftId }
+      }
+      if (analystSubtasks.length === 0) {
+        // Draft corrompido/sem subtarefas: materializar 'ready' com zero subtarefas
+        // enganaria o dispatch. Falha alta controlada — nenhuma escrita no tx.
+        await connection.rollback()
+        console.warn(`[materializeDraft] plan_draft_invalid ${JSON.stringify({ taskId, executionId, draftId, reason: 'plano_do_analista sem subtasks' })}`)
+        return { status: 'invalid_draft', draftId }
+      }
+
+      // --- 1) Registrar o parecer (só de NULL→valor; nunca reabre parecer gravado). ---
+      let veredito = draft.veredito
+      let effectivePlan: Record<string, unknown> | null = null
+      if (registration) {
+        const line = registration.line
+        if (line.veredito != null) {
+          await connection.query(
+            `UPDATE task_plan_reviews
+                SET plano_revisado = COALESCE(plano_revisado, ?),
+                    veredito = COALESCE(veredito, ?),
+                    modelo = COALESCE(modelo, ?),
+                    provider = COALESCE(provider, ?),
+                    sessao_id = COALESCE(sessao_id, ?),
+                    justificativas = COALESCE(justificativas, ?),
+                    motivo_rejeicao = COALESCE(motivo_rejeicao, ?)
+              WHERE id = ? AND veredito IS NULL`,
+            [line.planoRevisadoJson, line.veredito, line.modelo, line.provider,
+              line.sessaoId, line.justificativas, line.motivoRejeicao, draftId],
+          )
+          // Releitura sob o mesmo lock: se corrida gravou veredito divergente
+          // antes de nós, respeitamos o veredito persistido (fonte da verdade).
+          const [reread] = await connection.query<Array<RowDataPacket & { veredito: string | null; plano_revisado: unknown }>>(
+            'SELECT veredito, plano_revisado FROM task_plan_reviews WHERE id = ? LIMIT 1', [draftId],
+          )
+          veredito = reread[0]?.veredito ?? veredito
+          if (veredito === 'identico' || veredito === 'alterado') {
+            effectivePlan = parseJsonColumn(reread[0]?.plano_revisado) ?? parseJsonColumn(line.planoRevisadoJson)
+          }
+        }
+      }
+
+      // --- 2) Sem parecer em memória: usar o veredito já persistido (recuperação). ---
+      if (veredito == null) {
+        await connection.commit()
+        console.warn(`[materializeDraft] plan_review_pending ${JSON.stringify({ taskId, executionId, draftId, reason: 'draft sem parecer registrado — materialização condicionada aguarda' })}`)
+        return { status: 'no_verdict', draftId, veredito: null }
+      }
+      if (veredito === 'identico' || veredito === 'alterado') {
+        const revised = effectivePlan ?? parseJsonColumn(draft.plano_revisado)
+        const revisedSubtasks = Array.isArray(revised?.subtasks) ? revised!.subtasks as Array<Record<string, unknown>>
+          : Array.isArray(revised?.subtarefas) ? revised!.subtarefas as Array<Record<string, unknown>> : []
+        if (veredito === 'alterado' && revisedSubtasks.length > 0) {
+          effectivePlan = revised
+        } else if (revisedSubtasks.length > 0 && this.planViewsEqual(revised, analystPlan)) {
+          effectivePlan = null // 'identico' real — materializa o draft original, preservando campos canônicos.
+        } else if (veredito === 'identico') {
+          effectivePlan = null
+        } else {
+          // 'alterado' com plano revisado ilegível/vazio — fail-open para o analista (invariante 2486).
+          console.warn(`[materializeDraft] plan_revised_unreadable ${JSON.stringify({ taskId, executionId, draftId, veredito })} — fail-open plano do analista`)
+          effectivePlan = null
+        }
+      } else {
+        effectivePlan = null // 'skip'/'rejeitado' — sempre o plano do analista (fail-open por design).
+      }
+
+      // --- 3) Materializar no MESMO commit (rollback total se qualquer INSERT falhar). ---
+      const chosenSubtasks = effectivePlan
+        ? normalizePlanSubtasks(effectivePlan)
+        : analystSubtasks
+      // plan_coverage sempre no formato do contrato do analista ({requirements, coverage:[...]}) —
+      // o candidato snake traz coverage/requirements na RAIZ (migration 0150); achatar em
+      // array puro quebraria consumidores que lêem a forma do draft.
+      const chosenCoverage = effectivePlan
+        ? (isPlainRecord(effectivePlan.coverage)
+            ? effectivePlan.coverage
+            : { requirements: Array.isArray(effectivePlan.requirements) ? effectivePlan.requirements : [], coverage: Array.isArray(effectivePlan.coverage) ? effectivePlan.coverage : [] })
+        : analystCoverage
+      const before = await new DerivedTaskStatusResolver(connection).resolve(taskId)
+      const { ids } = await this.materializePlan(connection, taskId, databaseTaskId, chosenSubtasks, chosenCoverage, {
+        before: (before === 'ready' ? 'ready' : before === 'planned' ? 'planned' : 'analyzing') as 'analyzing' | 'planned' | 'ready',
+        pendingHistoryProjections,
+        draftId,
+        skipExistingGuard: true,
+      })
+      await connection.query(
+        `UPDATE task_plan_reviews SET materializado_em = NOW(), consumido_em = NOW()
+          WHERE id = ? AND materializado_em IS NULL`,
+        [draftId],
+      )
+      await this.realtime.append(connection, databaseTaskId, before, { after: 'ready' })
+      await connection.commit()
+      for (const fato of pendingHistoryProjections) {
+        await this.projetarHistorico(fato)
+      }
+      console.log(`[materializeDraft] plan_materialized ${JSON.stringify({ taskId, externalId: taskId, executionId, draftId, veredito, nSubtasks: ids.length })}`)
+      return { status: 'materialized', draftId, veredito, subtaskCount: ids.length }
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
+  /** Comparação canônica rascunho×revisado (mesma projeção estrutural da subtarefa 2486). */
+  private planViewsEqual(candidate: Record<string, unknown> | null, analyst: Record<string, unknown> | null): boolean {
+    if (!candidate || !analyst) return false
+    const view = (plan: Record<string, unknown>): unknown => ({
+      subtasks: normalizePlanSubtasks(plan).map(s => ({
+        seq: Number(s.seq),
+        acceptanceCriteria: Array.isArray(s.acceptance_criteria) ? s.acceptance_criteria : Array.isArray(s.acceptanceCriteria) ? s.acceptanceCriteria : [],
+        deliverables: Array.isArray(s.deliverables) ? s.deliverables : [],
+        requirementsCovered: normalizeRequirementIds(Array.isArray(s.requirements_covered) ? s.requirements_covered : Array.isArray(s.requirementsCovered) ? s.requirementsCovered : []),
+        dependsOn: Array.isArray(s.depends_on) ? s.depends_on : Array.isArray(s.dependsOn) ? s.dependsOn : [],
+        completionKind: s.completion_kind ?? s.completionKind ?? null,
+      })).sort((a, b) => a.seq - b.seq),
+    })
+    return isDeepEqualJson(view(candidate), view(analyst))
   }
 
   private async lockTask(connection: PoolConnection, taskId: string): Promise<TaskRow | null> {
