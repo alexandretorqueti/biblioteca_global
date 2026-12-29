@@ -33,6 +33,20 @@ export interface PrimitiveContext {
   sessionId?: string
   sessionKey?: string
   /**
+   * Retomada NA MESMA SESSÃO (task-p2-1397, subtarefa 2489 — clarificação
+   * 29/12/2026, inverte a decisão "Reinício = NOVA sessão" da task-p2-1385
+   * sub 4): quando o dono da execução pré-define `sessionId`/`sessionKey` e
+   * liga esta flag, a primitiva `session_create` NÃO cria sessão no Console —
+   * a sessão pausada pelo yield sobreviveu no Gateway e as operações de
+   * chat/describe/history/abort são keyed por `sessionKey+agentId` (o
+   * sessionId é pseudônimo local, precedente `rescueOrphanVerdict`).
+   * Monouso: a primitiva consome a flag no salto para que tentativas
+   * seguintes (escalada de cadeia) voltem ao fluxo histórico de sessão nova.
+   * Aditivo: ausente = comportamento atual. A primitiva nunca envia mensagem
+   * — injection em run ativo segue guardada pelo lane-busy do incidente 1137.
+   */
+  resumeExistingSession?: boolean
+  /**
    * Notificação de sessão criada (subtarefa 2277 — resgate de veredito órfão):
    * a primitiva `session_create` chama o dono da execução com a key EXATA
    * enviada ao Console no momento da criação, permitindo persistir o vínculo
