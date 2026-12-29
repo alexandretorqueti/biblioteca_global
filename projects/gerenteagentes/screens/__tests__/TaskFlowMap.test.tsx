@@ -19,7 +19,7 @@ const projetos: ProjetoInfo[] = [
   { id: 2, nome: "Projeto Beta" },
 ]
 
-function view(items = tarefas, onSelectTask = vi.fn(), filtros?: FiltrosMapa, onFiltrosChange = vi.fn(), projetosView: ProjetoInfo[] = projetos) {
+function view(items = tarefas, onSelectTask = vi.fn(), filtros?: FiltrosMapa, onFiltrosChange = vi.fn(), projetosView: ProjetoInfo[] = projetos, monitorActive = true) {
   return render(
     <BibliotecaThemeProvider>
       <TaskFlowMap
@@ -29,6 +29,7 @@ function view(items = tarefas, onSelectTask = vi.fn(), filtros?: FiltrosMapa, on
         projetos={projetosView}
         filtros={filtros}
         onFiltrosChange={onFiltrosChange}
+        monitorActive={monitorActive}
       />
     </BibliotecaThemeProvider>
   )
@@ -1580,5 +1581,40 @@ describe("TaskFlowMap — quadros dinâmicos de funcionalidade", () => {
     // Nenhum data-testid de dashboard para 'func-*' — métricas seguem por status.
     expect(screen.queryByTestId(/^flow-dashboard-func-/)).not.toBeInTheDocument()
     expect(screen.getByTestId("flow-task-924")).toBeInTheDocument()
+  })
+})
+
+// ── task-p2-1397/4: quadro 'Atenção' chamativo quando o Monitor está desligado ──
+describe("TaskFlowMap — (MONITOR PAUSADO) no quadro Atenção", () => {
+  const tarefasComBloqueadas = [
+    { id: 850, titulo: "Tarefa bloqueada", status: "blocked" as const, projetoId: 1 },
+    { id: 851, titulo: "Tarefa falhou", status: "failed" as const, projetoId: 1 },
+  ]
+
+  it("monitorActive=false ⇒ borda mais grossa e rótulo '(MONITOR PAUSADO)' sobre o quadro", async () => {
+    const onSelectTask = vi.fn()
+    view(tarefasComBloqueadas, onSelectTask, undefined, vi.fn(), projetos, false)
+
+    const attention = screen.getByTestId("flow-station-attention")
+    // Borda mais espessa que a padrão (1.5) + cor de alto contraste do tema.
+    expect(attention).toHaveStyle({ borderWidth: "3px" })
+    expect(getComputedStyle(attention).borderColor).not.toBe("")
+    // Rótulo presente com o texto exato.
+    const rotulo = screen.getByTestId("flow-monitor-pausado-attention")
+    expect(rotulo).toHaveTextContent("(MONITOR PAUSADO)")
+    // A etiqueta não intercepta interação com os cards da coluna.
+    expect(rotulo).toHaveStyle({ pointerEvents: "none" })
+
+    // Cliques nos cards continuam funcionando mesmo com o monitor desligado.
+    await userEvent.click(screen.getByTestId("flow-task-850"))
+    expect(onSelectTask).toHaveBeenCalledWith(850)
+  })
+
+  it("monitorActive=true ⇒ aparência atual inalterada (sem borda extra, sem rótulo)", () => {
+    view(tarefasComBloqueadas, vi.fn(), undefined, vi.fn(), projetos, true)
+
+    expect(screen.queryByTestId("flow-monitor-pausado-attention")).not.toBeInTheDocument()
+    const attention = screen.getByTestId("flow-station-attention")
+    expect(attention).not.toHaveStyle({ borderWidth: "3px" })
   })
 })

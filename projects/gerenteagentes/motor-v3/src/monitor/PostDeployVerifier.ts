@@ -1506,6 +1506,125 @@ export class PostDeployVerifier {
       if (rescued) return
     }
 
+    // ── Retomada pós-pausa NA MESMA SESSÃO (task-p2-1397, subtarefa 2489 —
+    // clarificação do usuário 29/12/2026, INVERTE "Reinício = NOVA sessão" da
+    // task-p2-1385 sub 4) ──
+    // Digital da pausa: mensagem retry:true sobre linha com monitor_session_key
+    // E verdict_json IS NULL. O yield (sub 4 da 1385) preserva a key, não
+    // consome retry_count e não toca o veredito — retry genuíno (INCONCLUSIVO/
+    // parede física) sempre persiste verdict_json antes de reenviar, portanto
+    // veredito nulo + retry É retomada de execução pausada (ou corrida rara
+    // lane-race sobre linha com key — decisão idêntica e segura). A sonda
+    // canônica (mesma instância compartilhada do yield/sweeper) decide:
+    //   • alive  → o run pausado Sobreviveu ao abort e segue trabalhando na
+    //     MESMA sessão: NUNCA injetar (regra incidente 1137) e nunca abrir
+    //     segunda sessão — re-pendencia (CAS da pausa, sem consumir
+    //     retry_count) e re-enfileira com o delay de histerese; level-triggered,
+    //     o próximo ciclo re-sonda (run termina → done/dead decide).
+    //   • done   → sessão terminou COM resposta: veredito sobrevivente é
+    //     coletado pelo resgate órfão existente (mesma fonte/canais);
+    //     não-parseável ⇒ continuação na MESMA sessão (attach + sinal
+    //     resumeExistingSession — a primitiva session_create pula a criação).
+    //   • dead   → sessão morta no Gateway (404/terminal sem resposta):
+    //     fallback para sessão nova COM registro auditado.
+    //   • unknown→ sessão indisponível/não provada (sem Console, erro
+    //     transitório): "indisponível ⇒ sessão nova" (pedido explícito), com
+    //     auditoria; unknown nunca é sentença de morte para outros fins (R1
+    //     segue intacta — aqui apenas roteia o caminho da sessão).
+    let resumeInSameSession: { sessionId: string; sessionKey: string; agentId: string } | null = null
+    if (message.payload?.retry === true) {
+      const pauseRow = await this.findVerification(batchId)
+      const preservedKey = String(pauseRow?.monitor_session_key ?? '').trim()
+      if (pauseRow && pauseRow.verdict_json == null && preservedKey !== '') {
+        const agentId = (tasks[0]?.agent_id || '').trim() || 'biblioteca-global'
+        let probeStatus = 'unknown'
+        let probeReason = 'console_indisponivel_para_sondagem'
+        if (this.rescueConsoleApi) {
+          try {
+            const probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey: preservedKey, agentId })
+            probeStatus = probeResult.status
+            probeReason = probeResult.reason
+          } catch (probeError) {
+            probeReason = `sonda_lancou_erro:${probeError instanceof Error ? probeError.message : String(probeError)}`
+          }
+        }
+        if (probeStatus === 'alive') {
+          // Run ativo na sessão preservada: pausa de novo (CAS sem retry_count,
+          // veredito intocado) e aguarda com histerese — mesma mecânica/âncora
+          // do yield, nível-triggered, sem timer novo.
+          const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+          const waitMessage = createQueueMessage({
+            type: 'DEPLOY_BATCH_SUCCEEDED',
+            taskId: String(message.taskId || '').trim() || batchId,
+            executionId: boundedPostdeployId(`postdeploy-resume-wait-${batchId}-${waitAtMs}`),
+            correlationId: `${yieldCorrelationAnchor(batchId)}${waitAtMs}`,
+            causationId: message.messageId,
+            timestamp: new Date(waitAtMs).toISOString(),
+            payload: { batchId, retry: true },
+          })
+          if (await this.rependRunningToPendingForYield(batchId)) {
+            try {
+              await this.insertRetryOutbox(this.pool, waitMessage, { respectMessageTimestamp: true })
+            } catch (outboxError) {
+              console.error(`[PostDeployVerifier] Retomada hold — falha ao re-enfileirar batch ${batchId}:`, outboxError instanceof Error ? outboxError.message : String(outboxError))
+            }
+            await this.safeRecord(batchId, 'postdeploy_resume_hold_active_run', {
+              batchId,
+              sessionKey: preservedKey,
+              agentId,
+              probeStatus,
+              reason: probeReason,
+              retryCountConsumed: false,
+              waitMs: this.yieldRequeueDelayMs,
+            })
+            await this.logOperation(batchId, 'decision', 'executed', waitMessage, {
+              operationId,
+              reasonCode: 'postdeploy_resume_hold_active_run',
+              result: { batchId, sessionKey: preservedKey, probeStatus, reason: probeReason },
+            })
+            return
+          }
+          // CAS perdedora: outra instância já encerrou/pausou a linha — segue o
+          // fluxo histórico (a corrida é resolvida pelo CAS, nunca por aqui).
+        } else if (probeStatus === 'done') {
+          const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId, alvos)
+          if (rescued) return
+          // Terminal sem veredito coletável: a sessão existe e NÃO tem run ativo
+          // ⇒ enviar é seguro (regra 1137 respeitada pela própria taxonomia da
+          // sonda). Continuar nela mesma: pseudônimo local estável (as
+          // operações do Console são keyed por sessionKey+agentId — o
+          // sessionId é só a chave do mapa do adapter; precedente
+          // rescueOrphanVerdict sonda com sessionId '').
+          resumeInSameSession = {
+            sessionId: `postdeploy-resume:${preservedKey}`,
+            sessionKey: preservedKey,
+            agentId,
+          }
+          await this.safeRecord(batchId, 'postdeploy_resumed_same_session', {
+            batchId,
+            sessionKey: preservedKey,
+            agentId,
+            probeStatus,
+            reason: `terminal_sem_veredito_coletavel:${probeReason}`,
+            newSessionCreated: false,
+          })
+        } else {
+          // dead/unknown ⇒ NOVA sessão (comportamento pré-29/12) + auditoria
+          // explícita do motivo (critério: "registra o motivo em audit/operation
+          // log"). Nenhuma key é apagada daqui: session_create da missão nova
+          // re-persiste monitor_session_key via hook onSessionCreated.
+          await this.safeRecord(batchId, 'postdeploy_resume_new_session', {
+            batchId,
+            sessionKey: preservedKey,
+            agentId,
+            probeStatus,
+            reason: probeStatus === 'dead' ? `sessao_morta_no_gateway:${probeReason}` : `sessao_indisponivel:${probeReason}`,
+            newSessionCreated: true,
+          })
+        }
+      }
+    }
+
     // Carrega subtarefas, commits e test_runs para cada tarefa
     const context = await this.buildContext(batchId, tasks)
 
@@ -1606,6 +1725,31 @@ export class PostDeployVerifier {
         // em ~0s com resposta vazia).
         consoleApi: this.consoleApi,
         logger: console,
+        // Retomada na MESMA sessão (task-p2-1397/2489): sonda provou `done`
+        // sem veredito coletável — pré-carrega a sessão preservada no contexto
+        // e sinaliza a primitiva (monouso) para NÃO criar outra. O adapter do
+        // worker (WorkerConsoleAdapter keyed por sessionId) precisa conhecer a
+        // sessão para sendMessage/getSessionStatus — attach idempotente pelo
+        // pseudônimo estável (padrão DevelopmentSessionRecoveryReconciler).
+        ...(resumeInSameSession ? {
+          sessionId: resumeInSameSession.sessionId,
+          sessionKey: resumeInSameSession.sessionKey,
+          resumeExistingSession: true,
+        } : {}),
+      }
+      if (resumeInSameSession && this.consoleApi && typeof (this.consoleApi as {
+        attachSession?: (session: { sessionId: string; sessionKey: string; agentId: string }) => void
+      }).attachSession === 'function') {
+        try {
+          ;(this.consoleApi as {
+            attachSession(session: { sessionId: string; sessionKey: string; agentId: string }): void
+          }).attachSession(resumeInSameSession)
+        } catch (attachError) {
+          // Fail-open: sem attach o send falha como falharia antes, e a
+          // escalada da cadeia segue o fluxo histórico de sessão nova.
+          console.warn(`[PostDeployVerifier] Retomada — attachSession falhou (fail-open p/ sessão nova) batch=${batchId}:`, attachError instanceof Error ? attachError.message : String(attachError))
+          resumeInSameSession = null
+        }
       }
 
       const modelHeartbeat = setInterval(() => {

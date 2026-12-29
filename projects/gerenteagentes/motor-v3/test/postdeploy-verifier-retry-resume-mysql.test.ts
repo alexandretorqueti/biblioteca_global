@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'mysql2/promise'
 import {
   createScratchDatabase,
@@ -615,3 +615,197 @@ describe('PostDeployVerifier — veredito sem ::DONE:: + retry com retomada real
   })
 })
 
+// ───────────────────────────────────────────────────────────────────────────
+// Task-p2-1397/2489 (clarificação 29/12, inverte "Reinício = NOVA sessão"):
+// a pausa (yield) PRESERVA monitor_session_key e a retomada CONTINUA NA MESMA
+// SESSÃO quando a sonda canônica prova que ela é retomável. Sessão morta ou
+// indisponível ⇒ sessão nova com auditoria do motivo.
+// ───────────────────────────────────────────────────────────────────────────
+describe('PostDeployVerifier — retomada pós-yield NA MESMA sessão (task-p2-1397/2489)', () => {
+  let env: MotorMySqlEnv
+  let scratch: { database: string; admin: import('mysql2/promise').Connection } | null = null
+  let pool: Pool
+
+  beforeAll(async () => {
+    env = resolveMotorMySqlEnv()
+    scratch = await createScratchDatabase(env)
+    pool = createScratchPool(env, scratch.database)
+    await applyScratchSchema(pool)
+    for (const ddl of POSTDEPLOY_VERIFIER_TEST_DDL) {
+      for (const statement of ddl.split(';').map(s => s.trim()).filter(Boolean)) {
+        await pool.query(statement)
+      }
+    }
+    await pool.query(`INSERT INTO agentes (id, nome, openclaw_agent_id) VALUES (1, 'Monitor', 'test-agent')`)
+    await pool.query(`INSERT INTO projetos_captados (id, nome, slug, agente_id) VALUES (1, 'Projeto Teste', 'test-project', 1)`)
+    await pool.query(
+      `INSERT INTO projeto_motor_config (projeto_id, repo_path, branch_trabalho, build_command, unit_test_command)
+       VALUES (1, '/tmp/repo', 'main', 'npm run build', 'npm test')`,
+    )
+    await pool.query(
+      `INSERT INTO tarefas (id, projeto_id, titulo, descricao, external_id)
+       VALUES (1, 1, 'Tarefa origem', 'Descrição', 'task-001')`,
+    )
+    await pool.query(
+      `INSERT INTO project_model_selection (project_slug, tipo, ordem, provider, model, enabled)
+       VALUES ('test-project', 'MONITOR', 1, 'vllm', 'test-model', true)`,
+    )
+  })
+
+  afterAll(async () => {
+    if (pool) await pool.end().catch(() => undefined)
+    if (scratch) await dropScratchDatabase(scratch.admin, scratch.database).catch(() => undefined)
+  })
+
+  afterEach(async () => {
+    await pool.query('DELETE FROM motor_postdeploy_verifications')
+    await pool.query('DELETE FROM motor_active_executions')
+    await pool.query('DELETE FROM motor_outbox')
+    
+    await pool.query('DELETE FROM deploy_requests')
+    await pool.query('DELETE FROM deploy_batches')
+  })
+
+  let gen = 0
+  async function seedBatchAndPendingVerification(batchId: string, sessionKey: string, retryCount = 0): Promise<void> {
+    gen += 1
+    await pool.query(
+      `INSERT INTO deploy_requests (tarefa_id, repo_path, requested_commit, base_branch, status, batch_id, generation)
+       VALUES (1, '/tmp/repo', 'abc1234', 'main', 'succeeded', ?, ?)`,
+      [batchId, gen],
+    )
+    await pool.query(
+      `INSERT INTO deploy_batches (batch_id, repo_path, base_branch, expected_commit, status, finished_at)
+       VALUES (?, '/tmp/repo', 'main', 'abc1234', 'succeeded', DATE_SUB(NOW(), INTERVAL 2 HOUR))`,
+      [batchId],
+    )
+    await pool.query(
+      `INSERT INTO motor_postdeploy_verifications
+         (batch_id, status, verdict_json, retry_count, heartbeat_at, monitor_session_key, created_at, updated_at)
+       VALUES (?, 'pending', NULL, ?, NOW(), ?, DATE_SUB(NOW(), INTERVAL 1 HOUR), NOW())`,
+      [batchId, retryCount, sessionKey],
+    )
+  }
+
+  type ProbeMode = 'alive' | 'done' | 'dead' | 'unknown'
+  function buildVerifierWithProbe(mode: ProbeMode, response = 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.') {
+    const seenContexts: Array<{ sessionId?: string; sessionKey?: string; resumeExistingSession?: boolean; sessionKind?: string }> = []
+    const attachSession = vi.fn(async (session: { sessionId: string; sessionKey: string; agentId: string }) => {
+      // WorkerConsoleAdapter: registra o pseudônimo → sessão para sendMessage.
+      void session
+    })
+    const worker = {
+      executeTask: async (context: Record<string, unknown>) => {
+        seenContexts.push({
+          sessionId: context.sessionId as string | undefined,
+          sessionKey: context.sessionKey as string | undefined,
+          resumeExistingSession: context.resumeExistingSession as boolean | undefined,
+          sessionKind: context.sessionKind as string | undefined,
+        })
+        return { success: true, response, attempts: 1, model: 'test-model', error: null } satisfies WorkerResult
+      },
+    } as unknown as Pick<WorkerLauncher, 'executeTask'>
+    const prompts = { resolve: async () => ({ text: 'prompt', promptId: 1, versionId: 1, executionRowId: 1 }) } as unknown as PostDeployPromptResolver
+    const events = { record: vi.fn(async () => undefined) } as unknown as TaskEventSink & { record: ReturnType<typeof vi.fn> }
+    const notifier = { notify: async () => undefined } as unknown as MonitorHumanNotifier
+    const getSessionStatus = vi.fn(async () => {
+      if (mode === 'alive') return { laneBusy: true }
+      if (mode === 'done') return { isComplete: true, lastResponse: response }
+      if (mode === 'dead') throw Object.assign(new Error('Console HTTP 404: sessão não encontrada'), { status: 404 })
+      return { isComplete: false }
+    })
+    const rescueConsole = { getSessionStatus, abortSession: vi.fn(async () => ({ aborted: true })) }
+    const consoleApi = { attachSession }
+    const verifier = new PostDeployVerifier(
+      pool,
+      worker,
+      prompts,
+      events,
+      notifier,
+      undefined, undefined, undefined, undefined,
+      consoleApi as never,
+      'test.postdeploy.queue',
+      1,
+      undefined, undefined, undefined,
+      rescueConsole as never,
+    )
+    return { verifier, events, seenContexts, attachSession }
+  }
+
+  it('(r1) sessão preservada termina sem run (done, sem veredito coletável) ⇒ retomada NA MESMA sessão', async () => {
+    const batchId = 'batch-2489-r1'
+    const preservedKey = 'analysis-monitor-retomada-r1'
+    await seedBatchAndPendingVerification(batchId, preservedKey)
+    // Sonda 'done': isComplete=true + lastResponse parseável ⇒ o resgate órfão
+    // coleta o veredito. Para provar o caminho de RETOMADA (continuar na mesma
+    // sessão) usamos resposta NÃO-veredito (não-parseável ⇒ continuação).
+    const { verifier, events, seenContexts, attachSession } = buildVerifierWithProbe('done', 'ainda trabalhando, resposta sem veredito')
+
+    await verifier.handle(createMessage(batchId, { payload: { batchId, retry: true } }))
+
+    // Retomada na mesma sessão: contexto do worker recebeu a key preservada e a flag.
+    expect(seenContexts).toHaveLength(1)
+    expect(seenContexts[0]?.sessionKey).toBe(preservedKey)
+    expect(seenContexts[0]?.resumeExistingSession).toBe(true)
+    expect(seenContexts[0]?.sessionKind).toBe('monitor')
+    // Adapter notificado (attachSession) — o pseudônimo da sessão é conhecido.
+    expect(attachSession).toHaveBeenCalledTimes(1)
+    expect(attachSession.mock.calls[0]?.[0]).toMatchObject({ sessionKey: preservedKey })
+    // Auditoria do evento de retomada na mesma sessão.
+    expect(events.record.mock.calls.some(c => String(c[1]) === 'postdeploy_resumed_same_session')).toBe(true)
+  })
+
+  it('(r2) sessão preservada com run ativo (alive) ⇒ NUNCA abre outra: re-enfileira e não consome retry_count', async () => {
+    const batchId = 'batch-2489-r2'
+    await seedBatchAndPendingVerification(batchId, 'analysis-monitor-ativa-r2', 2)
+    const { verifier, seenContexts, events } = buildVerifierWithProbe('alive')
+
+    await verifier.handle(createMessage(batchId, { payload: { batchId, retry: true } }))
+
+    // Nenhuma execução de worker (nada enviado para sessão com run ativo — 1137).
+    expect(seenContexts).toHaveLength(0)
+    const [rows] = await pool.query<Array<{ status: string; retry_count: number; verdict_json: unknown }>>(
+      'SELECT status, retry_count, verdict_json FROM motor_postdeploy_verifications WHERE batch_id = ?',
+      [batchId],
+    )
+    expect(rows[0]?.status).toBe('pending')
+    expect(rows[0]?.retry_count).toBe(2) // pausa não consome retry_count
+    expect(rows[0]?.verdict_json).toBeNull()
+    // Sessão viva ⇒ a guarda R3 do gate de sessões recusa o claim (dupla reserva
+    // fechada) e registra a evidência; NUNCA abre segunda sessão nem injeta.
+    const blocked = events.record.mock.calls.find(c => String(c[1]) === 'postdeploy_lane_full_live_session')
+    expect(blocked).toBeTruthy()
+    expect(blocked?.[3]).toMatchObject({ sessionKey: 'analysis-monitor-ativa-r2', probeReason: 'run_em_andamento_ou_lane_ocupada' })
+  })
+
+  it('(r3) sessão morta (dead/404) ⇒ fallback para sessão NOVA com auditoria do motivo', async () => {
+    const batchId = 'batch-2489-r3'
+    await seedBatchAndPendingVerification(batchId, 'analysis-monitor-morta-r3')
+    const { verifier, events, seenContexts } = buildVerifierWithProbe('dead')
+
+    await verifier.handle(createMessage(batchId, { payload: { batchId, retry: true } }))
+
+    // Fallback: sessão nova ⇒ contexto do worker NÃO leva a key preservada.
+    expect(seenContexts).toHaveLength(1)
+    expect(seenContexts[0]?.resumeExistingSession).toBeUndefined()
+    expect(seenContexts[0]?.sessionKey).toBeUndefined()
+    const newSessionEvent = events.record.mock.calls.find(c => String(c[1]) === 'postdeploy_resume_new_session')
+    expect(newSessionEvent).toBeTruthy()
+    expect(newSessionEvent?.[3]).toMatchObject({ probeStatus: 'dead', newSessionCreated: true })
+  })
+
+  it('(r4) sessão indisponível (unknown) ⇒ fallback para sessão NOVA com auditoria do motivo', async () => {
+    const batchId = 'batch-2489-r4'
+    await seedBatchAndPendingVerification(batchId, 'analysis-monitor-indisp-r4')
+    const { verifier, events, seenContexts } = buildVerifierWithProbe('unknown')
+
+    await verifier.handle(createMessage(batchId, { payload: { batchId, retry: true } }))
+
+    expect(seenContexts).toHaveLength(1)
+    expect(seenContexts[0]?.resumeExistingSession).toBeUndefined()
+    expect(seenContexts[0]?.sessionKey).toBeUndefined()
+    const newSessionEvent = events.record.mock.calls.find(c => String(c[1]) === 'postdeploy_resume_new_session')
+    expect(newSessionEvent).toBeTruthy()
+    expect(newSessionEvent?.[3]).toMatchObject({ probeStatus: 'unknown', newSessionCreated: true })
+  })
+})

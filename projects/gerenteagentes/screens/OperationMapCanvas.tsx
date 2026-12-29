@@ -111,6 +111,16 @@ export function cockpitStageForStatus(status: string): StageKey {
   return STAGE_BY_STATUS[status] ?? "draft"
 }
 
+/**
+ * Realce do quadro 'Atenção' quando o Monitor está DESLIGADO (task-p2-1397/4):
+ * borda mais espessa e cor de alto contraste derivada dos tokens do cockpit —
+ * nenhum hex solto; a cor vem sempre do token `pillBorder` do estágio `alert`.
+ */
+const monitorPausadoAttentionSx = {
+  borderWidth: 3,
+  borderColor: cockpitStageToken("alert").pillBorder,
+} as const
+
 /** Cor do título do grupo (radar): groupTitles por estágio, com fallback da paleta. */
 const stationTitleColor = (station: Station): string => {
   const stage = cockpitStageForStatus(station.statuses[0] ?? "draft")
@@ -165,12 +175,18 @@ export interface OperationMapCanvasProps {
   liveTaskIds?: Array<string | number>
   /** Fuso para o tooltip "Pausada desde" do marcador de pausa (task-p2-1371/4). */
   timezone?: string
+  /**
+   * Estado persistido do Monitor (GET /motor-state → monitorActive, task-p2-1397/4).
+   * Quando `false`, o quadro 'Atenção' ganha borda chamativa e o rótulo
+   * '(MONITOR PAUSADO)'. Padrão `true`: aparência atual inalterada.
+   */
+  monitorActive?: boolean
   filtros?: FiltrosMapa
   onFiltrosChange?: (filters: FiltrosMapa) => void
   onSelectTask: (id: number) => void
 }
 
-export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], liveTaskIds = [], timezone = DEFAULT_TIMEZONE, filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
+export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], liveTaskIds = [], timezone = DEFAULT_TIMEZONE, monitorActive = true, filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null)
   const markerElementsRef = useRef(new Map<number, HTMLElement>())
   const markerRectsRef = useRef(new Map<number, DOMRect>())
@@ -307,7 +323,16 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     const visible = isExpanded ? stationTasks : stationTasks.slice(0, 5)
     const Icon = station.id.startsWith("func-") ? HourglassBottomRounded : ICONS[station.id]
     const titleColor = stationTitleColor(station)
-    return <Paper variant="outlined" data-testid={`operation-station-${station.id}`} sx={{ minWidth: { xs: 170, md: 190 }, flex: "1 1 0", display: "flex", flexDirection: "column", p: 1.5, borderRadius: 2, border: `1px solid ${COCKPIT_SURFACE.cardBorder}`, borderTop: `2px solid ${titleColor}`, bgcolor: COCKPIT_SURFACE.card, opacity: stationTasks.length ? 1 : 0.72, transition: "border-color 180ms ease, opacity 180ms ease", '@media (prefers-reduced-motion: reduce)': { transition: "none" } }}>
+    // Monitor desligado → quadro 'Atenção' com borda chamativa + rótulo sobre o
+    // quadro; pointer-events:none garante que a etiqueta não bloqueia os cards.
+    const monitorPausado = !monitorActive && station.id === "attention"
+
+    return <Paper variant="outlined" data-testid={`operation-station-${station.id}`} sx={{ position: "relative", minWidth: { xs: 170, md: 190 }, flex: "1 1 0", display: "flex", flexDirection: "column", p: 1.5, borderRadius: 2, border: `1px solid ${COCKPIT_SURFACE.cardBorder}`, borderTop: `2px solid ${titleColor}`, bgcolor: COCKPIT_SURFACE.card, ...(monitorPausado ? monitorPausadoAttentionSx : null), opacity: stationTasks.length ? 1 : 0.72, transition: "border-color 180ms ease, opacity 180ms ease", '@media (prefers-reduced-motion: reduce)': { transition: "none" } }}>
+      {monitorPausado && (
+        <Box aria-hidden="true" data-testid="operation-map-monitor-pausado" sx={{ position: "absolute", top: -13, left: "50%", transform: "translateX(-50%)", px: 1.25, py: .25, borderRadius: 999, bgcolor: COCKPIT_SURFACE.card, border: `2px solid ${cockpitStageToken("alert").pillBorder}`, pointerEvents: "none", zIndex: 1 }}>
+          <Typography component="span" sx={{ fontSize: 10.5, fontWeight: 800, letterSpacing: ".06em", whiteSpace: "nowrap", color: cockpitStageToken("alert").pillText }}>(MONITOR PAUSADO)</Typography>
+        </Box>
+      )}
       <Stack direction="row" spacing={1} alignItems="flex-start"><Box sx={{ display: "flex", alignItems: "center", pt: 0.25 }}><Icon sx={{ color: titleColor, fontSize: 20 }} /></Box><Box sx={{ minWidth: 0, flex: 1 }}><Typography variant="caption" component="div" fontWeight={700} textTransform="uppercase" letterSpacing=".08em" noWrap sx={{ color: titleColor, fontFamily: COCKPIT_SURFACE.fontSans }}>{station.label}</Typography><Typography variant="caption" component="div" sx={{ lineHeight: 1.5, mt: 0.25, color: COCKPIT_SURFACE.textMuted }} noWrap>{station.description}</Typography></Box><Typography variant="h6" fontWeight={800} lineHeight={1.1} sx={{ minWidth: "1.5ch", textAlign: "right", fontFamily: COCKPIT_SURFACE.fontMono, color: COCKPIT_SURFACE.text }} data-testid={`operation-count-${station.id}`}>{allStationTasks.length}</Typography></Stack>
       <Box sx={{ flex: 1, minHeight: 44, mt: 1.25, display: "flex", gap: .75, alignItems: "center", alignContent: "center", flexWrap: "wrap" }}>{visible.map(task => <Marker key={task.id} task={task} station={station} />)}{!stationTasks.length && <Typography variant="caption" sx={{ color: COCKPIT_SURFACE.textSubtle }}>vazio</Typography>}{stationTasks.length > 5 && <Button size="small" onClick={() => setExpanded(old => { const next = new Set(old); if (isExpanded) next.delete(station.id); else next.add(station.id); return next })} sx={{ minWidth: 0, p: 0, ml: "auto", color: COCKPIT_SURFACE.textMuted, fontSize: 11, "&:hover": { color: COCKPIT_SURFACE.text } }}>+{isExpanded ? " recolher" : ` ${stationTasks.length - 5}`}</Button>}</Box>
     </Paper>
