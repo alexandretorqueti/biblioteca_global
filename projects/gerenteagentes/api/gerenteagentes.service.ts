@@ -32,8 +32,10 @@ import { PROJECT_DB_FACTORY, type ProjectDbFactory } from '../../../apps/api/src
 import { SCHEMA_REGISTRY, type SchemaRegistry } from '../../../apps/api/src/modules/crud/schema-registry';
 import {
   derivarMotivoVerificacao,
+  montarConsistenciaPropagada,
   type EventoPosDeploy,
   type MotivoVerificacaoPosDeploy,
+  type ConsistenciaPropagada,
 } from './verificacao-posdeploy-motivo';
 import {
   tarefas,
@@ -1321,6 +1323,53 @@ export class GerenteAgentesService {
   }
 
   /**
+   * Consistência PROPAGADA pela cadeia de correções (tarefa revisão-da-
+   * incongruente, subtarefa 3; migration 0149).
+   *
+   * Registro aditivo em `motor_postdeploy_propagacoes_consistencia`: linhas
+   * gravadas pelo PostDeployVerifier quando uma tarefa corretiva foi julgada
+   * CONSISTENTE, uma por ancestral (origem_task_id). Aqui a verificação é
+   * ligada ao registro pelas TAREFAS DO SEU LOTE (deploy_requests → tarefas):
+   * se alguma tarefa do lote aparece como `origem_task_id`, esta verificação
+   * é de uma tarefa-origem que recebeu CONSISTENTE propagado.
+   *
+   * Somente SELECT; devolve `null` quando não há propagação (ou se a consulta
+   * falhar por ambiente sem a tabela 0149 — fail-open, nunca derruba a rota).
+   * NUNCA altera `status`/`verdict_json`: o INCONGRUENTE persiste como histórico.
+   */
+  private async consistenciaPropagadaDoBatch(
+    db: Awaited<ReturnType<GerenteAgentesService['dbDoMotor']>>,
+    batchId: string,
+  ): Promise<ConsistenciaPropagada | null> {
+    if (!batchId) return null;
+    try {
+      const [rows] = await db.execute(sql`
+        SELECT p.propagada_por_external_id,
+               p.verificacao_batch_id,
+               GROUP_CONCAT(p.origem_task_id ORDER BY p.id DESC) AS origem_task_ids
+          FROM motor_postdeploy_propagacoes_consistencia p
+          JOIN deploy_requests dr ON dr.tarefa_id = p.origem_task_id
+         WHERE dr.batch_id = ${batchId}
+         GROUP BY p.propagada_por_external_id, p.verificacao_batch_id
+         ORDER BY MAX(p.id) DESC
+         LIMIT 1`);
+      const linha = (rows as unknown as Array<Record<string, unknown>>)[0];
+      if (!linha) return null;
+      const cadeia = String(linha['origem_task_ids'] ?? '')
+        .split(',')
+        .map((valor) => Number(valor))
+        .filter((valor) => Number.isFinite(valor));
+      return montarConsistenciaPropagada({
+        propagadaPor: linha['propagada_por_external_id'],
+        em: linha['verificacao_batch_id'],
+        cadeia,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * GET motor-v3/verificacoes-pos-deploy — listagem paginada das verificações
    * pós-deploy com filtros status/tarefa/janela temporal (de/ate sobre
    * pv.created_at). Nunca seleciona verdict_json (LONGTEXT pesado; o badge de
@@ -1362,10 +1411,17 @@ export class GerenteAgentesService {
     const items = rows as unknown as Array<Record<string, unknown>>;
     const batchIds = items.map((item) => String(item.batch_id ?? '')).filter(Boolean);
     const tarefasPorLote = await this.tarefasPorBatchIds(db, batchIds);
+    // Consistência propagada (subtarefa 3): ADITIVA, não altera status/veredito
+    // persistido. Uma consulta por batch presente na página; sem propagação ⇒ null.
+    const propagacoesPorLote: Record<string, ConsistenciaPropagada | null> = {};
+    for (const batchId of batchIds) {
+      propagacoesPorLote[batchId] = await this.consistenciaPropagadaDoBatch(db, batchId);
+    }
     return {
       items: items.map((item) => ({
         ...item,
         tarefas: tarefasPorLote[String(item.batch_id ?? '')] ?? [],
+        consistenciaPropagada: propagacoesPorLote[String(item.batch_id ?? '')] ?? null,
       })),
       total,
       page,
@@ -1457,6 +1513,9 @@ export class GerenteAgentesService {
       manual,
       tarefas: tarefasPorLote[String(row.batch_id ?? '')] ?? [],
       tarefasCorretivas: await this.tarefasCorretivasDoBatch(db, String(row.batch_id ?? '')),
+      // Consistência propagada (subtarefa 3): campo ADITIVO; o veredito
+      // persistido (status/verdict_json) permanece INCONGRUENTE como histórico.
+      consistenciaPropagada: await this.consistenciaPropagadaDoBatch(db, String(row.batch_id ?? '')),
       consoleSession,
       mission,
       motivo,

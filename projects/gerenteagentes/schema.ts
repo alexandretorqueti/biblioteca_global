@@ -408,7 +408,13 @@ export const tarefas = mysqlTable("tarefas", {
   maxRework: int("max_rework").notNull().default(3),
   hardTimeoutMs: bigint("hard_timeout_ms", { mode: "number" }),
   dependsOnTaskId: bigint("depends_on_task_id", { mode: "number", unsigned: true }),
-  // FK self-reference criada na migration (tarefas.depends_on_task_id → tarefas.id)
+  // Tarefas de correção apontam para a tarefa original (tarefa revisão-da-incongruente,
+  // migration 0149). FK self-reference criada na migration (mesmo padrão de
+  // tarefas.depends_on_task_id). Coluna aditiva: nada muda até o materializador gravá-la.
+  correcaoOrigemTarefaId: bigint("correcao_origem_tarefa_id", {
+    mode: "number",
+    unsigned: true,
+  }),
   autoStart: boolean("auto_start").notNull().default(false),
   // Modo urgente (migration 0128): execução direta na branch base sem plano
   // de subtarefas, segurando a trava única de deploy durante toda a execução.
@@ -1174,6 +1180,30 @@ export const executionResourceQueue = mysqlTable("execution_resource_queue", {
   requestedAt: timestamp("requested_at").notNull().defaultNow(),
   status: varchar("status", { length: 20 }).notNull().default("waiting"),
 })
+
+/** Registro idempotente de propagações pós-deploy por lote de verificação.
+ * Migration 0149; UNIQUE KEY (origem_task_id, verificacao_batch_id) impede
+ * duplicação ao reprocessar o mesmo batch.
+ */
+export const motorPostdeployPropagacoesConsistencia = mysqlTable(
+  "motor_postdeploy_propagacoes_consistencia",
+  {
+    id: bigint("id", { mode: "number", unsigned: true })
+      .primaryKey()
+      .autoincrement(),
+    origemVerificationBatchId: varchar("origem_verification_batch_id", {
+      length: 255,
+    }).notNull(),
+    origemTaskId: bigint("origem_task_id", { mode: "number", unsigned: true }).notNull(),
+    propagadaPorExternalId: varchar("propagada_por_external_id", { length: 64 }),
+    verificacaoBatchId: varchar("verificacao_batch_id", { length: 255 }).notNull(),
+    createdAt: datetime("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
+  },
+  (table) => ({
+    ukOrigemVerifIdx:
+      uniqueIndex("uk_propagacao_origem_verif").on(table.origemTaskId, table.verificacaoBatchId),
+  }),
+)
 
 /** Lease único para o conjunto durável de consumidores do Motor. */
 export const motorQueueLeadership = mysqlTable("motor_queue_leadership", {

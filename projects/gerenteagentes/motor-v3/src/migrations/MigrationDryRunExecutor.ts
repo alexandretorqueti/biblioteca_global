@@ -513,7 +513,14 @@ export class MigrationDryRunExecutor {
     // (2026-11-20): `FROM information_schema.table_constraints` (stored
     // procedure da migration 0003) extraía `information_schema` e o rewrite o
     // transformava num schema scratch inexistente (errno 1142 no pre_deploy).
-    const systemSchemas = new Set(['information_schema', 'performance_schema', 'mysql', 'sys'])
+    // `DUAL` é a pseudo-tabela do padrão idiomático `INSERT ... SELECT ...
+    // FROM DUAL WHERE NOT EXISTS` (migrations 0065/0083 da base; TaskUnblocked
+    // Consumer). Ela não existe como tabela real em nenhum schema: extraí-la
+    // registrava uma scratch nunca criada e o rewrite reprovava SQL válido com
+    // errno 1146 no pre_deploy (bloqueio 5420, tarefa 1390, migration 0151,
+    // 2026-12-29). Trata-la como schema de sistema é o equivalente exato:
+    // nunca clone, nunca rewrite — o statement executa contra o DUAL real.
+    const systemSchemas = new Set(['information_schema', 'performance_schema', 'mysql', 'sys', 'dual'])
     // O lookahead `(?![\w.`])` rejeita referências qualificadas `schema.tabela`
     // (o `\w+` não pode parar no meio do identificador nem capturar o schema)
     // e é imune a backtracking parcial.

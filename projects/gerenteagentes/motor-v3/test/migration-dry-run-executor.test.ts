@@ -370,6 +370,57 @@ describe('MigrationDryRunExecutor', () => {
         }
       }
     })
+
+    it('não reescreve a pseudo-tabela DUAL do padrão INSERT..SELECT..FROM DUAL (bloqueio 5420, tarefa 1390)', async () => {
+      const ws = await createWorkspace()
+      await mkdir(join(ws, 'projects/alpha/migrations'), { recursive: true })
+      await git(ws, ['commit', '-m', 'baseline', '--allow-empty'])
+      const baseCommit = (await git(ws, ['rev-parse', 'HEAD'])).trim()
+
+      // Caso real (migration 0151_analista_revisao_plano.sql, gate pre_deploy da
+      // tarefa 1390): seed idempotente `INSERT ... SELECT ... FROM DUAL WHERE
+      // NOT EXISTS` — padrão canônico da base (0065/0083). A extração capturava
+      // `DUAL` como tabela, o clone tolerava o 1146 do SHOW CREATE (não existe
+      // tabela real DUAL) e o rewrite reescrevia o statement para
+      // `FROM gate_scratch_<job>_DUAL` — scratch nunca criada — que o MySQL real
+      // reprovaria com errno 1146: gate reprovando SQL válido.
+      await writeFile(
+        join(ws, 'projects/alpha/migrations/0001_seed_dual.sql'),
+        [
+          'INSERT INTO `prompts_agentes` (`chave`,`titulo`)',
+          "SELECT 'x.revisao', 'titulo'",
+          'FROM DUAL',
+          "WHERE NOT EXISTS (SELECT 1 FROM `prompts_agentes` p WHERE p.`chave`='x.revisao');",
+        ].join('\n'),
+      )
+
+      // SHOW CREATE prompts_agentes → existe (clone); CREATE scratch; statement;
+      // cleanup.
+      querySpy.mockResolvedValueOnce([[{ 'Create Table': 'CREATE TABLE `prompts_agentes` (`id` INT)' }]])
+      querySpy.mockResolvedValueOnce([{} as ResultSetHeader])
+      querySpy.mockResolvedValueOnce([{} as ResultSetHeader])
+      querySpy.mockResolvedValue([{} as ResultSetHeader])
+
+      const executor = new MigrationDryRunExecutor(mockPool, 1390)
+      await executor.execute(ws, baseCommit)
+
+      // DUAL nunca é tratada como tabela do projeto: nem clone, nem scratch.
+      for (const call of querySpy.mock.calls) {
+        if (typeof call[0] === 'string' && /gate_scratch_1390_`?DUAL/i.test(call[0])) {
+          throw new Error('DUAL foi reescrita/registrada como tabela scratch')
+        }
+        if (typeof call[0] === 'string' && /SHOW CREATE TABLE `?DUAL`?/i.test(call[0])) {
+          throw new Error('SHOW CREATE TABLE executado sobre DUAL')
+        }
+      }
+      // O statement executado preserva o literal `FROM DUAL` (a scratch reescrita
+      // existe só para prompts_agentes).
+      const insertCall = querySpy.mock.calls.find(call =>
+        typeof call[0] === 'string' && /^\s*INSERT INTO `gate_scratch_1390_prompts_agentes`/i.test(call[0]),
+      )
+      expect(insertCall).toBeDefined()
+      expect(String(insertCall![0])).toMatch(/FROM DUAL/i)
+    })
   })
 
   describe('execução ordenada', () => {

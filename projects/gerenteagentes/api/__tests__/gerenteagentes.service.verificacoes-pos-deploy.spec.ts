@@ -37,6 +37,8 @@ interface DbOpcoes {
   eventos?: Array<Record<string, unknown>>;
   /** Linhas da última falha em `motor_operation_log` do lote (fonte 3 do motivo). */
   operacaoLog?: Array<Record<string, unknown>>;
+  /** Linhas de `motor_postdeploy_propagacoes_consistencia` (migration 0149, subtarefa 3). */
+  propagacoesConsistencia?: Array<Record<string, unknown>>;
 }
 
 function queryParaInfo(query: unknown): Chamada {
@@ -101,6 +103,11 @@ function novoServicoComDb(opcoes: DbOpcoes = {}) {
     }
     if (/FROM\s+motor_operation_log/i.test(info.sql)) {
       return [[...(opcoes.operacaoLog ?? [])]];
+    }
+    // Consistência propagada (subtarefa 3): cita deploy_requests no JOIN,
+    // então precisa ser casada ANTES do matcher de tarefas do lote.
+    if (/FROM\s+motor_postdeploy_propagacoes_consistencia/i.test(info.sql)) {
+      return [[...(opcoes.propagacoesConsistencia ?? [])]];
     }
     if (/FROM\s+motor_postdeploy_verifications\s+pv/i.test(info.sql)) {
       return [[...(opcoes.verificacoes ?? [])]];
@@ -1103,5 +1110,132 @@ describe('GerenteAgentesService — POST refazer verificação pós-deploy (subt
       if (anterior === undefined) delete process.env.MOTOR_POSTDEPLOY_QUEUE;
       else process.env.MOTOR_POSTDEPLOY_QUEUE = anterior;
     }
+  });
+});
+
+/**
+ * Consistência propagada (tarefa revisão-da-incongruente, subtarefa 3):
+ * o campo é ADITIVO — o veredito persistido (status + verdict_json) continua
+ * INCONGRUENTE; a API apenas informa por qual corretiva a origem foi resolvida.
+ */
+describe('GerenteAgentesService — consistência propagada nas verificações pós-deploy (subtarefa 3)', () => {
+  const corretivaExternalId = 'postdeploy-abc12345-1301-high-1765637039001';
+  const propagacao = {
+    propagada_por_external_id: corretivaExternalId,
+    verificacao_batch_id: 'batch-20261220-c',
+    origem_task_ids: '1290',
+  };
+
+  it('detalhe expõe consistenciaPropagada {por, em, cadeia} sem alterar o veredito INCONGRUENTE', async () => {
+    const raw = 'VEREDITO: INCONGRUENTE\n- bundle antigo no ar';
+    const { service, chamadas } = novoServicoComDb({
+      verificacoes: [
+        {
+          ...linhaVerificacao,
+          status: 'incongruent',
+          verdict_json: JSON.stringify({
+            status: 'INCONGRUENTE',
+            findings: [{ taskId: 'task-p2-1290', description: 'bundle antigo', evidence: 'GET /health', severity: 'high' }],
+            raw,
+            parseable: true,
+          }),
+        },
+      ],
+      tarefasLote: [{ batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' }],
+      propagacoesConsistencia: [propagacao],
+    });
+
+    const detalhe = (await service.detalharVerificacaoPosDeploy(431)) as Record<string, unknown>;
+
+    expect(detalhe.consistenciaPropagada).toEqual({
+      por: corretivaExternalId,
+      em: 'batch-20261220-c',
+      cadeia: [1290],
+    });
+    // O veredito ORIGINAL permanece intacto (auditoria) — nada foi sobrescrito.
+    expect(detalhe.status).toBe('incongruent');
+    const verdict = detalhe.verdict as { status: string; raw: string };
+    expect(verdict.status).toBe('INCONGRUENTE');
+    expect(verdict.raw).toBe(raw);
+
+    // Query dedicada, somente leitura e parametrizada pelo batch do lote.
+    const query = chamadas.find((c) => /FROM motor_postdeploy_propagacoes_consistencia/i.test(c.sql));
+    expect(query).toBeDefined();
+    expect(query!.sql.trim().toUpperCase().startsWith('SELECT')).toBe(true);
+    expect(query!.params).toContain('batch-20261215-a');
+    expect(query!.sql).not.toMatch(/SELECT \*/i);
+  });
+
+  it('listagem expõe consistenciaPropagada por item e mantém o status original', async () => {
+    const { service, chamadas } = novoServicoComDb({
+      total: 1,
+      verificacoes: [{ ...linhaVerificacao, status: 'incongruent' }],
+      tarefasLote: [{ batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' }],
+      propagacoesConsistencia: [propagacao],
+    });
+
+    const resultado = await service.listarVerificacoesPosDeploy({});
+    const item = resultado.items[0] as Record<string, unknown>;
+    expect(item.consistenciaPropagada).toEqual({
+      por: corretivaExternalId,
+      em: 'batch-20261220-c',
+      cadeia: [1290],
+    });
+    expect(item.status).toBe('incongruent');
+    // A listagem continua sem verdict_json (LONGTEXT) nem SELECT *.
+    const select = selectDaListagem(chamadas);
+    expect(select.sql).not.toMatch(/SELECT \*/i);
+    expect(select.sql).not.toContain('verdict_json');
+  });
+
+  it('sem propagação → consistenciaPropagada null (listagem e detalhe), comportamento antigo preservado', async () => {
+    const { service } = novoServicoComDb({
+      total: 1,
+      verificacoes: [{ ...linhaVerificacao, status: 'consistent' }],
+      tarefasLote: [{ batch_id: 'batch-20261215-a', id: 1290, external_id: 'task-p2-1290', titulo: 'Cockpit HTML' }],
+      propagacoesConsistencia: [],
+    });
+
+    const lista = await service.listarVerificacoesPosDeploy({});
+    expect((lista.items[0] as Record<string, unknown>).consistenciaPropagada).toBeNull();
+    const detalhe = (await service.detalharVerificacaoPosDeploy(431)) as Record<string, unknown>;
+    expect(detalhe.consistenciaPropagada).toBeNull();
+    expect(detalhe.status).toBe('consistent');
+  });
+
+  it('falha na consulta de propagação é fail-open: detalhe continua respondendo', async () => {
+    const { service } = novoServicoComDb({ verificacoes: [linhaVerificacao] });
+    const db = await (service as unknown as { dbDoMotor: () => Promise<{ execute: unknown }> }).dbDoMotor();
+    const original = db.execute as (q: unknown) => Promise<unknown>;
+    db.execute = async (q: unknown) => {
+      const info = queryParaInfo(q);
+      if (/motor_postdeploy_propagacoes_consistencia/i.test(info.sql)) {
+        throw new Error("Table 'motor_postdeploy_propagacoes_consistencia' doesn't exist");
+      }
+      return original(q);
+    };
+
+    const detalhe = (await service.detalharVerificacaoPosDeploy(431)) as Record<string, unknown>;
+    expect(detalhe.consistenciaPropagada).toBeNull();
+    expect(detalhe.id).toBe(431);
+  });
+
+  it('motivo da verificação continua respondendo para failed/inconclusive (sem regressão)', async () => {
+    const { service } = novoServicoComDb({
+      verificacoes: [{ ...linhaVerificacao, status: 'failed', retry_count: 2 }],
+      eventos: [
+        {
+          evento: 'postdeploy_verification_finished',
+          payload: { success: false, attempts: 2, error: 'Gateway sem resposta em 300s' },
+          created_at: '2026-12-15T12:06:00Z',
+        },
+      ],
+    });
+    const detalhe = (await service.detalharVerificacaoPosDeploy(431)) as Record<string, unknown>;
+    const motivo = detalhe.motivo as { codigo: string; descricao: string; fonte: string } | null;
+    expect(motivo).not.toBeNull();
+    expect(motivo!.fonte).toBe('evento');
+    expect(motivo!.descricao).toContain('Gateway sem resposta');
+    expect(detalhe.consistenciaPropagada).toBeNull();
   });
 });
