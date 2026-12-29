@@ -512,6 +512,16 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
     .map(s => stripSqlComments(s))
     .filter(s => s.length > 0 && s.toUpperCase().includes('ALTER TABLE'))
     .join(';\n'),
+  // Migration 0149 (tarefa revisão-da-incongruente, subtarefa 2): coluna
+  // `correcao_origem_tarefa_id` em tarefas + tabela de registro idempotente
+  // de propagações de CONSISTENTE pela cadeia de correções. Carregada do MESMO
+  // arquivo versionado — scratch e produção convergem (padrão 0145 acima).
+  // Diferente do 0145, mantém também CREATE TABLE (a 0149 cria tabela nova).
+  readFileSync(fileURLToPath(new URL('../../../migrations/0149_tarefas_correcao_origem_e_propagacoes_consistencia.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => s.length > 0 && /^(ALTER TABLE|CREATE TABLE)/i.test(s.trim()))
+    .join(';\n'),
 ]
 
 interface BatchTaskContext extends RowDataPacket {
@@ -630,6 +640,11 @@ interface VerificationState extends RowDataPacket {
 
 interface CorrectionCount extends RowDataPacket {
   correction_count: number
+}
+
+/** Linha da travessia da cadeia de correções (migration 0149). */
+interface CorrectionOriginRow extends RowDataPacket {
+  correcao_origem_tarefa_id: number | null
 }
 
 /**
@@ -905,6 +920,14 @@ export class PostDeployVerifier {
   readonly heartbeatStaleSeconds: number
   /** Janela do heartbeat da LEASE (subtarefa 2 — posdeploy-lease-morte-heartbeat-1). */
   readonly leaseHeartbeatStaleSeconds: number
+  /**
+   * Profundidade máxima da travessia da cadeia de correções (tarefa
+   * revisão-da-incongruente, subtarefa 2): um veredito CONSISTENTE propaga no
+   * máximo N ancestrais por tarefa do batch. Env
+   * MOTOR_POSTDEPLOY_CHAIN_MAX_DEPTH → 10. Lido do env na inicialização (não
+   * desloca slots posicionais do construtor).
+   */
+  readonly maxCorrectionChainDepth: number = Number(process.env.MOTOR_POSTDEPLOY_CHAIN_MAX_DEPTH || 10)
   /**
    * Delay (ms) do re-enfileiramento após um yield por reativação do pipeline
    * (task-p2-1385, subtarefa 4): histerese anti ping-pong — a mensagem só
@@ -1835,6 +1858,12 @@ export class PostDeployVerifier {
       await this.safeRecord(batchId, 'postdeploy_consistente', {
         findingCount: verdict.findings.length,
       })
+      // Propagação de CONSISTENTE pela cadeia de correções (tarefa
+      // revisão-da-incongruente): para cada task do batch com
+      // `correcao_origem_tarefa_id` preenchido, percorre os ancestrais e
+      // registra uma linha idempotente em motor_postdeploy_propagacoes_consistencia
+      // por ancestral. NÃO altera status/verdict_json de motor_postdeploy_verifications.
+      await this.propagateConsistency(batchId, tasks)
       return
     }
 
@@ -1874,7 +1903,7 @@ export class PostDeployVerifier {
       if (!task) continue
 
       // Anti-loop: verifica contagem de correções para esta tarefa
-      const count = await this.countCorrections(task.task_id)
+      const count = await this.countCorrections(task)
       if (count >= this.maxCorrectionsPerTask) {
         // Notifica humano com histórico
         await this.notifier.notify({
@@ -1951,16 +1980,23 @@ export class PostDeployVerifier {
 
       // Insere tarefa pausada. `tarefas` NÃO tem coluna `status` física —
       // status é derivado (DerivedTaskStatusResolver); tarefa nova ⇒ 'planned'.
+      //
+      // Relação estruturada origem→corretiva (tarefa revisão-da-incongruente,
+      // migration 0149): `correcao_origem_tarefa_id` é gravada na MESMA
+      // transação do INSERT. Vale para todas as gerações (A→B e B→C): quando a
+      // própria corretiva B entra num batch futuro e é julgada INCONGRUENTE,
+      // ela é o `originTask` e a terceira tarefa C nasce apontando para B.
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefas
-           (external_id, projeto_id, titulo, descricao, tipo, paused_at, created_at, updated_at)
+           (external_id, projeto_id, titulo, descricao, tipo, correcao_origem_tarefa_id, paused_at, created_at, updated_at)
          VALUES
-           (?, ?, ?, ?, 'desenvolvimento', NOW(), NOW(), NOW())`,
+           (?, ?, ?, ?, 'desenvolvimento', ?, NOW(), NOW(), NOW())`,
         [
           externalId,
           originTask.projeto_id,
           titulo,
           descricao,
+          originTask.database_task_id,
         ],
       )
 
@@ -2011,14 +2047,90 @@ export class PostDeployVerifier {
     }
   }
 
-  private async countCorrections(originTaskId: string): Promise<number> {
+  /**
+   * Contagem de correções por tarefa-origem (anti-loop, máx 2 por origem).
+   *
+   * Fonte canônica: coluna estruturada `correcao_origem_tarefa_id` (migration
+   * 0149), contada pelo database id da origem. O fallback `LIKE '%Tarefa
+   * origem: <task_id>%'` permanece SOMENTE para corretivas LEGADAS criadas
+   * antes da coluna (sem relação estruturada, `correcao_origem_tarefa_id IS
+   * NULL`) — sem o filtro NULL as corretivas novas seriam contadas duas vezes
+   * (estruturada + marcador na descrição) e o máx-2 dispararia prematuramente.
+   */
+  private async countCorrections(originTask: BatchTaskContext): Promise<number> {
     const [rows] = await this.pool.query<CorrectionCount[]>(
-      `SELECT COUNT(*) AS correction_count
-         FROM tarefas
-        WHERE descricao LIKE ? AND tipo = 'desenvolvimento'`,
-      [`%Tarefa origem: ${originTaskId}%`],
+      `SELECT
+         (SELECT COUNT(*)
+            FROM tarefas
+           WHERE correcao_origem_tarefa_id = ? AND tipo = 'desenvolvimento')
+       + (SELECT COUNT(*)
+            FROM tarefas
+           WHERE correcao_origem_tarefa_id IS NULL
+             AND descricao LIKE ? AND tipo = 'desenvolvimento') AS correction_count`,
+      [
+        originTask.database_task_id,
+        `%Tarefa origem: ${originTask.task_id}%`,
+      ],
     )
     return rows[0]?.correction_count ?? 0
+  }
+
+  /**
+   * Propaga um veredito CONSISTENTE pela cadeia de correções (tarefa
+   * revisão-da-incongruente, subtarefa 2).
+   *
+   * Para cada task do batch com `correcao_origem_tarefa_id` preenchido, percorre
+   * os ancestrais (visited set + profundidade máxima) e persiste UMA linha por
+   * ancestral em `motor_postdeploy_propagacoes_consistencia` — idempotente pela
+   * UNIQUE KEY (origem_task_id, verificacao_batch_id): reprocessar o mesmo
+   * batch (retry/refazer/retomada pós-restart) não duplica propagação.
+   * NÃO altera status/verdict_json das linhas originais de
+   * motor_postdeploy_verifications — é registro de auditoria aditivo.
+   *
+   * Fail-open: falha de propagação nunca derruba o fluxo CONSISTENTE (mesmo
+   * contrato do restante do pós-deploy).
+   */
+  private async propagateConsistency(batchId: string, tasks: BatchTaskContext[]): Promise<void> {
+    try {
+      for (const task of tasks) {
+        const originId = await this.fetchCorrectionOriginId(task.database_task_id)
+        if (originId == null) continue
+        const ancestors = await walkCorrectionChain(
+          originId,
+          this.maxCorrectionChainDepth,
+          (id) => this.fetchCorrectionOriginId(id),
+        )
+        for (const ancestorTaskId of ancestors) {
+          const [result] = await this.pool.query<ResultSetHeader>(
+            `INSERT IGNORE INTO motor_postdeploy_propagacoes_consistencia
+               (origem_verification_batch_id, origem_task_id, propagada_por_external_id, verificacao_batch_id)
+             VALUES (?, ?, ?, ?)`,
+            [batchId, ancestorTaskId, task.task_id, batchId],
+          )
+          if (result.affectedRows > 0) {
+            await this.safeRecord(batchId, 'postdeploy_consistencia_propagada', {
+              origemTaskId: ancestorTaskId,
+              propagadaPorExternalId: task.task_id,
+              verificacaoBatchId: batchId,
+            })
+          }
+        }
+      }
+    } catch (error) {
+      console.warn(
+        `[PostDeployVerifier] falha ao propagar CONSISTENTE do batch ${batchId} (fail-open):`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
+  /** Origem estruturada de uma tarefa (migration 0149); null = não é corretiva. */
+  private async fetchCorrectionOriginId(databaseTaskId: number): Promise<number | null> {
+    const [rows] = await this.pool.query<CorrectionOriginRow[]>(
+      `SELECT correcao_origem_tarefa_id FROM tarefas WHERE id = ?`,
+      [databaseTaskId],
+    )
+    return rows[0]?.correcao_origem_tarefa_id ?? null
   }
 
   private async persistVerification(
@@ -4587,4 +4699,41 @@ export class PostDeployVerifier {
   private async logError(reasonCode: string, message: QueueMessage): Promise<void> {
     await this.logOperation('unknown', 'failed', 'failed', message, { reasonCode })
   }
+}
+
+/**
+ * Travessia da cadeia de correções (tarefa revisão-da-incongruente, subtarefa 2).
+ *
+ * Dado o database id do PRIMEIRO ancestral de uma tarefa corretiva (ou seja,
+ * `correcao_origem_tarefa_id` da task do batch julgada CONSISTENTE), percorre a
+ * cadeia de origens até a raiz ou até o limite:
+ *
+ * - `visited` encerra ciclos: dado cíclico (A→B→A, ou elo apontando para si
+ *   mesmo) termina a travessia, nunca laça;
+ * - `maxDepth` limita o número de ancestrais retornados (profundidade máxima
+ *   configurada — env MOTOR_POSTDEPLOY_CHAIN_MAX_DEPTH, default 10);
+ * - elo intermediário: cadeia C→B→A (origem de C = B, origem de B = A) com
+ *   start = B retorna [B, A] — ordem da origem direta para a raiz.
+ *
+ * Puro em relação ao banco: a consulta de origem é injetada (`fetchOrigin`),
+ * o que permite testar a travessia (ciclo, profundidade, elo intermediário)
+ * sem MySQL.
+ */
+export async function walkCorrectionChain(
+  startOriginTaskId: number,
+  maxDepth: number,
+  fetchOrigin: (databaseTaskId: number) => Promise<number | null>,
+): Promise<number[]> {
+  const ancestors: number[] = []
+  const visited = new Set<number>()
+  let current: number | null = startOriginTaskId
+  let depth = 0
+  while (current != null && depth < maxDepth) {
+    if (visited.has(current)) break
+    visited.add(current)
+    ancestors.push(current)
+    current = await fetchOrigin(current)
+    depth += 1
+  }
+  return ancestors
 }
