@@ -18,7 +18,7 @@ function tarefa(id: number, titulo: string, status: string): FlowTask {
   return { id, titulo, status, projetoId: 1 }
 }
 
-function renderCanvas(tarefas: FlowTask[], funcionalidades?: TipoFuncionalidadeResumo[]) {
+function renderCanvas(tarefas: FlowTask[], funcionalidades?: TipoFuncionalidadeResumo[], monitorActive = true) {
   Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 1280 })
   return render(
     <BibliotecaThemeProvider>
@@ -28,6 +28,7 @@ function renderCanvas(tarefas: FlowTask[], funcionalidades?: TipoFuncionalidadeR
         selectedTaskId=""
         projetos={[{ id: 1, nome: "Projeto X" }]}
         motorActivities={[]}
+        monitorActive={monitorActive}
         onSelectTask={() => {}}
       />
     </BibliotecaThemeProvider>,
@@ -118,5 +119,35 @@ describe("OperationMapCanvas — quadros dinâmicos de funcionalidade (tarefa 12
     expect(screen.queryByTestId("operation-station-func-5")).not.toBeInTheDocument()
     expect(screen.queryByTestId("operation-station-func-9")).not.toBeInTheDocument()
     expect(within(screen.getByTestId("operation-station-deployed")).getByTestId("operation-map-task-3004")).toBeInTheDocument()
+  })
+})
+
+// ── task-p2-1397/4: quadro 'Atenção' chamativo quando o Monitor está desligado ──
+describe("OperationMapCanvas — (MONITOR PAUSADO) no quadro Atenção", () => {
+  const tarefasComBloqueadas = [
+    tarefa(4001, "Tarefa bloqueada", "blocked"),
+    tarefa(4002, "Tarefa falhou", "failed"),
+  ]
+
+  it("monitorActive=false ⇒ borda mais grossa e rótulo '(MONITOR PAUSADO)' sobre o quadro", () => {
+    renderCanvas(tarefasComBloqueadas, undefined, false)
+
+    const attention = screen.getByTestId("operation-station-attention")
+    // Borda mais espessa que a padrão (1px do cockpit) + cor de alto contraste.
+    expect(attention).toHaveStyle({ borderWidth: "3px" })
+    // Rótulo presente com o texto exato.
+    const rotulo = screen.getByTestId("operation-map-monitor-pausado")
+    expect(rotulo).toHaveTextContent("(MONITOR PAUSADO)")
+    expect(within(attention).getByTestId("operation-map-task-4001")).toBeInTheDocument()
+    // A etiqueta não intercepta interação com os cards da coluna.
+    expect(rotulo).toHaveStyle({ pointerEvents: "none" })
+  })
+
+  it("monitorActive=true ⇒ aparência atual inalterada (sem borda extra, sem rótulo)", () => {
+    renderCanvas(tarefasComBloqueadas, undefined, true)
+
+    expect(screen.queryByTestId("operation-map-monitor-pausado")).not.toBeInTheDocument()
+    const attention = screen.getByTestId("operation-station-attention")
+    expect(attention).not.toHaveStyle({ borderWidth: "3px" })
   })
 })

@@ -258,6 +258,12 @@ interface TaskFlowMapProps {
    * é exatamente o estático de antes.
    */
   funcionalidades?: TipoFuncionalidadeResumo[]
+  /**
+   * Estado persistido do Monitor (GET /motor-state → monitorActive, task-p2-1397/4).
+   * Quando `false`, o quadro 'Atenção' ganha borda chamativa e o rótulo
+   * '(MONITOR PAUSADO)'. Padrão `true`: aparência atual inalterada.
+   */
+  monitorActive?: boolean
 }
 
 interface FlowStation {
@@ -506,6 +512,16 @@ function stationGradient(tone: FlowStation["tone"]): string {
 }
 
 /**
+ * Realce do quadro 'Atenção' quando o Monitor está DESLIGADO (task-p2-1397/4):
+ * borda mais espessa na cor de alto contraste da estação (`error.main` — token
+ * de tema derivado do mesmo hex da borda danger; sem hex solto novo).
+ */
+const monitorPausadoAttentionSx = {
+  borderWidth: 3,
+  borderColor: "error.main",
+} as const
+
+/**
  * Determina o status efetivo de uma tarefa para fins de exibição no mapa.
  * Tarefas com status 'paused' e sem subtarefas (subtaskCount === 0 ou undefined)
  * são tratadas como 'draft' (Rascunhos) em vez de 'waiting' (Aguardando).
@@ -519,7 +535,7 @@ export function getEffectiveStatus(task: FlowTask): string {
 
 const PAGE_SIZE = 10
 
-function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, movingIds, compacto, onSelectTask, taskMatchesLegenda, onStartTask, onPauseTask, timezone, estacaoIncluiTarefa }: {
+function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, movingIds, compacto, onSelectTask, taskMatchesLegenda, onStartTask, onPauseTask, timezone, estacaoIncluiTarefa, monitorActive = true }: {
   station: FlowStation
   tarefas: FlowTask[]
   tarefasFiltradas: FlowTask[]
@@ -532,6 +548,8 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
   onStartTask?: (id: number) => void
   onPauseTask?: (id: number) => void
   timezone?: string
+  /** Monitor desligado → realce do quadro 'Atenção' + rótulo '(MONITOR PAUSADO)' (task-p2-1397/4). */
+  monitorActive?: boolean
   /**
    * Predicado que decide se a tarefa pertence à estação (tarefa 1221).
    * Padrão: checagem por `station.statuses` + status efetivo (comportamento
@@ -571,6 +589,9 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
   // é resolvido por prefixo (tarefa 1221 — ampulheta: aguardando deploy).
   const StationIcon = STATION_ICONS[station.id] ?? (station.id.startsWith("func-") ? HourglassBottomRounded : undefined)
   const borderColor = TONE_BORDER_COLOR[station.tone]
+  // Monitor desligado → quadro 'Atenção' com borda chamativa + rótulo sobre o
+  // quadro; pointer-events:none garante que a etiqueta não bloqueia os cards.
+  const monitorPausadoAtiva = !monitorActive && station.id === "attention"
 
   // Handler de teclado no header da estação (Enter/Space expande)
   const handleHeaderKeyDown = useCallback((e: React.KeyboardEvent) => {
@@ -588,12 +609,14 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
       role="group"
       aria-label={`${station.label}: ${stationTasks.length} tarefas`}
       sx={{
+        position: "relative",
         p: 2.5,
         minWidth: 190,
         minHeight: compacto ? 80 : 196,
-        borderWidth: 1.5,
         borderRadius: 3,
-        borderTop: `4px solid ${borderColor}`,
+        ...(monitorPausadoAtiva
+          ? monitorPausadoAttentionSx
+          : { borderWidth: 1.5, borderTop: `4px solid ${borderColor}` }),
         background: stationGradient(station.tone),
         bgcolor: "background.paper",
         transition: "box-shadow 120ms ease, transform 120ms ease, min-height 200ms ease",
@@ -604,6 +627,14 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
         },
       }}
     >
+      {/* Rótulo de Monitor pausado sobre o quadro 'Atenção' (task-p2-1397/4):
+          etiqueta decorativa no topo da coluna; pointer-events:none garante que
+          não intercepta cliques nos cards/tarefas da estação. */}
+      {monitorPausadoAtiva && (
+        <Box aria-hidden="true" data-testid={`flow-monitor-pausado-${station.id}`} sx={{ position: "absolute", top: -14, left: "50%", transform: "translateX(-50%)", px: 1.25, py: .25, borderRadius: 999, bgcolor: "background.paper", border: "2px solid", borderColor: "error.main", pointerEvents: "none", zIndex: 1 }}>
+          <Typography component="span" sx={{ fontSize: 11, fontWeight: 800, letterSpacing: ".06em", whiteSpace: "nowrap", color: "error.main" }}>(MONITOR PAUSADO)</Typography>
+        </Box>
+      )}
       {/* Header da estação — clicável para expandir/compactar (4.1) */}
       <Box
         onClick={() => !compacto && setExpandida((prev) => !prev)}
@@ -954,7 +985,7 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
   )
 }
 
-export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", motorActivities = [], onSelectTask, projetos = [], filtros: filtrosExternos, onFiltrosChange, aoVivo = true, carregando = false, onStartTask, onPauseTask, timezone, funcionalidades = [] }: TaskFlowMapProps) {
+export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", motorActivities = [], onSelectTask, projetos = [], filtros: filtrosExternos, onFiltrosChange, aoVivo = true, carregando = false, onStartTask, onPauseTask, timezone, funcionalidades = [], monitorActive = true }: TaskFlowMapProps) {
   // Injeta keyframes globais na primeira renderização
   ensureKeyframes()
 
@@ -1591,6 +1622,7 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
                   onStartTask={onStartTask}
                   onPauseTask={onPauseTask}
                   timezone={timezone}
+                  monitorActive={monitorActive}
                 />
               </Box>
               {index < SIDE_FLOW.length - 1 && <FlowConnector direction="horizontal" hasMovement={movingIds.size > 0} />}
