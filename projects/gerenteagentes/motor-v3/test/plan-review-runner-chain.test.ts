@@ -99,6 +99,47 @@ const baseInput: PlanReviewRunInput = {
 // (1) Abre no primeiro par habilitado por ordem
 // ---------------------------------------------------------------------------
 
+interface FakeClock {
+  now: () => number
+}
+
+/** Relógio determinístico: cada chamada devolve o valor atual e avança STEP_MS.
+ *  O primeiro consumo é `startedAtMs` em run(); leituras posteriores medem a duração. */
+function makeFakeClock(start = 5_000, stepMs = 7): FakeClock {
+  let t = start
+  return { now: () => { const value = t; t += stepMs; return value } }
+}
+
+// ---------------------------------------------------------------------------
+// Auditoria/calibração (task-p2-1402/2496) — durationMs + promptExecutionId no ramo revised
+// --------------------------------------------------------------------------
+
+describe('auditoria do revisor (task-p2-1402/2496) — durationMs e promptExecutionId em revised', () => {
+  it('ramo revised devolve durationMs medido pelo relógio injetável e promptExecutionId da resolução do prompt', async () => {
+    const db = makeDb([{ model: 'm1', provider: 'vllm' }])
+    const { consoleApi } = makeConsole()
+    // executionRowId=30 vem de makePrompt(); relógio determinístico (avanço fixo por chamada).
+    const step = 7
+    const runner = new PlanReviewRunner({
+      consoleApi,
+      db: db as never,
+      promptResolver: makePrompt(),
+      config: { ...fastConfig, now: makeFakeClock(5_000, step).now },
+    })
+
+    const outcome = await runner.run(baseInput)
+
+    expect(outcome.status).toBe('revised')
+    if (outcome.status !== 'revised') return
+    expect(typeof outcome.durationMs).toBe('number')
+    expect(Number.isInteger(outcome.durationMs)).toBe(true)
+    expect(outcome.durationMs!).toBeGreaterThanOrEqual(0)
+    // Com um único consumo posterior a startedAt, durationMs == step exato.
+    expect(outcome.durationMs).toBe(step)
+    expect(outcome.promptExecutionId).toBe(30) // ResolvedPlanReviewPrompt.executionRowId do stub
+  })
+})
+
 describe('cadeia MONITOR — sessão no primeiro par habilitado por ordem', () => {
   it('usa a cadeia na ordem configurada e abre a sessão no primeiro par', async () => {
     const db = makeDb([
