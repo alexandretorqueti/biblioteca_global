@@ -25,3 +25,47 @@ export async function isMotorIdleQuery(pool: Pool): Promise<boolean> {
   const [rows] = await pool.query<Array<RowDataPacket & { active: number | string }>>(isMotorIdleSql())
   return Number(rows[0]?.active ?? 0) === 0
 }
+
+/** Chave canônica da flag de repouso do pós-deploy (motor_configuracoes). */
+export const POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY = 'motor.postdeploy.require_idle'
+
+/** SQL puro que lê a flag `motor.postdeploy.require_idle` em motor_configuracoes. */
+export function postDeployRequiresIdleFlagSql(): string {
+  return `SELECT valor FROM motor_configuracoes WHERE chave = '${POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY}' LIMIT 1`
+}
+
+/**
+ * Fonte ÚNICA da leitura/interpretação da flag reversível SEM deploy que decide
+ * se o pós-deploy respeita o repouso do pipeline (task-p2-1401 subtarefa —
+ * estender à lane de yield/pausa, além do gate de início).
+ *
+ * Consumidores ("quem conta e quem usa compartilham a decisão"):
+ *   - PostDeployVerifier.pipelineIsIdleForPostDeploy → gate pipeline_idle
+ *     (decide SE inicia a verificação com o motor ocupado);
+ *   - PostDeployYieldReconciler.reconcile → lane de pausa/yield (decide se uma
+ *     verificação EM ANDAR é pausada quando o pipeline reativa).
+ *
+ * Semântica EXATA (preservada bit-a-bit do reader histórico do verifier):
+ *   ausente/null ⇒ true; boolean/number ≠ 0 ⇒ Boolean(valor); strings
+ *   ''/'true'/'1' ⇒ true; 'false'/'0' ⇒ false; valor fora do vocabulário ⇒
+ *   true + console.warn. Erro de leitura ⇒ true fail-safe: LIGADO é sempre o
+ *   default — configuração nova nunca pode ser perdida por falha de banco.
+ */
+export async function postDeployRequiresIdleQuery(pool: Pool): Promise<boolean> {
+  try {
+    const [rows] = await pool.query<Array<RowDataPacket & { valor: boolean | number | string | null }>>(postDeployRequiresIdleFlagSql())
+    const value = rows[0]?.valor
+    if (value == null) return true // Ausente ⇒ LIGADO por default (fail-safe)
+    if (typeof value === 'boolean') return value !== false ? Boolean(value) : false
+    if (typeof value === 'number') return value !== 0 && !Number.isNaN(value) ? true : false
+    const normalized = String(value).trim().toLowerCase()
+    if (normalized === '' || normalized === 'true' || normalized === '1') return true
+    if (normalized === 'false' || normalized === '0') return false
+    // Valor fora do vocabulário esperado: mantém o default fail-safe (ligado).
+    console.warn(`[motorIdlePredicate] Flag ${POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY} com valor inesperado (${String(value)}); assumindo ligada.`)
+    return true
+  } catch (error) {
+    console.warn('[motorIdlePredicate] Falha ao verificar flag require_idle:', error instanceof Error ? error.message : String(error))
+    return true // Em caso de erro, assume ligado — a checagem abaixo decide.
+  }
+}
