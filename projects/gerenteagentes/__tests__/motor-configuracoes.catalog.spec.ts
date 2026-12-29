@@ -190,3 +190,31 @@ describe("MOTOR_POSTDEPLOY_MAX_CONCURRENT", () => {
     expect(chavePermitidaNoCatalogo("MOTOR_POSTDEPLOY_MAX_CONCURRENT")).toBe(true)
   })
 })
+
+describe("motor.postdeploy.require_idle", () => {
+  it("existe no catálogo com tipo boolean e valorPadrao true (fail-safe ligado)", () => {
+    const config = configuracaoPorChave("motor.postdeploy.require_idle")!
+    expect(config).toBeDefined()
+    expect(config.tipo).toBe("boolean")
+    expect(config.valorPadrao).toBe(true)
+    expect(config.regraValidacao).toBe("booleano")
+  })
+
+  it("aceita apenas booleanos estritos (tela grava switch; parser do motor é mais tolerante por design documentado)", () => {
+    const config = configuracaoPorChave("motor.postdeploy.require_idle")!
+    expect(config.validar(true)).toBe(true)
+    expect(config.validar(false)).toBe(true)
+    expect(config.validar(1)).toBe(false)
+    expect(config.validar(0)).toBe(false)
+    expect(config.validar("true")).toBe(false)
+    expect(config.validar(null)).toBe(false)
+  })
+
+  it("descreve os dois consumidores (gate de início + pausa/yield) sem citar cota do pipeline", () => {
+    const descricao = configuracaoPorChave("motor.postdeploy.require_idle")!.descricao.toLowerCase()
+    expect(descricao).toContain("pós-deploy")
+    expect(descricao).toMatch(/repouso|idle/)
+    // Cita o leitor compartilhado para rastreabilidade "quem conta e quem usa".
+    expect(descricao).toContain("postdeployrequiresidlequery")
+  })
+})
