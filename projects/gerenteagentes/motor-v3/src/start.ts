@@ -78,6 +78,10 @@ import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
 import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
 import { ReviewOutcomeReconciler } from './review/ReviewOutcomeReconciler.js'
+// task-p2-1398 subtarefa 3 — revisor de plano (Funcionalidade 9): cadeia
+// MONITOR + lease/fase plan_review; injetado OPCIONALMENTE no coordinator.
+import { PlanReviewRunner } from './review/index.js'
+import { PlanReviewPromptResolver } from './review/PlanReviewPromptResolver.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
@@ -672,10 +676,26 @@ async function start() {
       governedFailure: governedFailureHandler,
     })
     deployRepositoryForPrimitives = deployRepository
+    // task-p2-1398 subtarefa 3 — revisor de plano do analista (porta opcional
+    // do coordinator). Espelho do wiring dos runners existentes:
+    // ConsoleHttpApi compartilhado + pool real + resolver gerenciado de
+    // `analista.revisao_plano` (sem fallback hardcoded) e porta transacional
+    // de capacidade para o gate da fase `plan_review`. O runner é fail-open por
+    // contrato (`plan_review_skipped`); sem ele o fluxo permanece idêntico.
+    const planReviewer = new PlanReviewRunner({
+      consoleApi: consoleApi as never,
+      db: pool as unknown as ConstructorParameters<typeof PlanReviewRunner>[0]['db'],
+      promptResolver: new PlanReviewPromptResolver(pool),
+      capacityPort: {
+        connection: async () => (await pool.getConnection()) as never,
+      },
+    })
+
     const coordinator = new TaskCoordinator(repository, analyst, bus!, {
       commandPolicies: new MySqlCommandPolicyRepository(pool),
       operationLogger,
       taskEvents,
+      planReviewer,
       governedFailureHandler,
       // Resume de tarefa terminal (incluindo closed = completed sem subtarefas)
       // gera rejeição explícita: evento resume_rejected_terminal + chat legível

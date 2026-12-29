@@ -15,6 +15,23 @@ import type { ResumeRejectionNotifier } from './ResumeTerminalGuard.js'
 import { deriveResumeRejection } from './ResumeTerminalGuard.js'
 import { classifyMotorErrorDetail } from '../queue/ErrorTaxonomy.js'
 import { DEPLOY_DRAIN_MODE_EVENT } from '../deploy/DeployDiagnostics.js'
+// task-p2-1398 subtarefa 3 — tipos da revisão de plano (porta estreita; o
+// runner concreto vive em src/review e é injetado pelo start.ts).
+import type {
+  PlanReviewRunInput,
+  PlanReviewRunOutcome,
+} from '../review/PlanReviewRunner.js'
+
+/**
+ * Porta OPCIONAL consumida pelo coordinator para a revisão do plano (task-
+ * p2-1398, funcionalidade revisao-de-plano-analista). O `PlanReviewRunner`
+ * concreto satisfaz este contrato estruturalmente (`run(input): Promise<
+ * PlanReviewRunOutcome>`); sem implementação injetada o fluxo permanece
+ * exatamente o atual.
+ */
+export interface PlanReviewPort {
+  run(input: PlanReviewRunInput): Promise<PlanReviewRunOutcome>
+}
 
 export type TaskLifecycleStatus = DerivedTaskStatus
 /**
@@ -294,6 +311,16 @@ export interface TaskCoordinatorConfig {
    * no chat da tarefa (padrão da resposta already-terminal do cancel).
    */
   resumeRejectionNotifier?: ResumeRejectionNotifier
+  /**
+   * Revisor de plano opcional (task-p2-1398, subtarefa 3): quando presente e
+   * a análise conclui com um PLANO, o resultado da revisão é registrado
+   * (evento + log) — fail-open com assinatura `plan_review_skipped` em caso
+   * de falha. A materialização continua usando o plano do analista nesta fase;
+   * draft/invariantes/materialização pós-parecer pertencem à tarefa
+   * plano-review-3-draft-materializacao. Ausente → comportamento idêntico ao
+   * atual (nenhuma chamada extra).
+   */
+  planReviewer?: PlanReviewPort | null
 }
 
 // Criar/enfileirar apenas registra a tarefa. Toda tarefa nasce pausada e a
@@ -325,6 +352,7 @@ export class TaskCoordinator {
   private readonly governedFailureHandler?: GovernedFailureHandler
   private readonly checkpoints?: ClarificationCheckpointStore
   private readonly resumeRejectionNotifier?: ResumeRejectionNotifier
+  private readonly planReviewer?: PlanReviewPort
 
   constructor(
     private readonly repository: TaskCoordinatorRepository,
@@ -333,6 +361,7 @@ export class TaskCoordinator {
     config: TaskCoordinatorConfig = {},
   ) {
     this.executionIdFactory = config.analysisExecutionId ?? ((message) => `exec-analyze-${message.taskId}-${message.messageId}-attempt-${message.attempt || 1}`)
+    this.planReviewer = config.planReviewer ?? undefined
     this.commandPolicies = config.commandPolicies
     this.operationLogger = config.operationLogger
     this.publishTaskReady = config.publishTaskReady
@@ -566,6 +595,65 @@ export class TaskCoordinator {
       if (clarificationResume) {
         await this.checkpoints?.consumeClarificationCheckpoint(clarificationResume.checkpointId, executionId)
       }
+      // task-p2-1398 subtarefa 3 — revisor de plano OPCIONAL. Gancho APÓS a
+      // persistência do outcome: sem runner injetado ou sem projeto definido,
+      // nenhuma chamada extra e o fluxo permanece idêntico ao atual.
+      if (outcome.kind === 'plan' && this.planReviewer && task.projectSlug) {
+        try {
+          const reviewOutcome = await this.planReviewer.run({
+            projectSlug: task.projectSlug,
+            agentId: analysisTask.agentId,
+            taskId: task.taskId,
+            executionId,
+            markers: {
+              tarefaTitulo: analysisTask.title ?? undefined,
+              tarefaDescricao: analysisTask.description ?? undefined,
+              planoAnalista: { subtasks: outcome.subtasks, coverage: outcome.coverage },
+            },
+          })
+          if (reviewOutcome.status === 'revised') {
+            await this.log(operationId, sequence++, 'primitive', 'succeeded', message, {
+              primitiveCode: 'run_plan_review', result: { executionId, model: reviewOutcome.model ?? null, provider: reviewOutcome.provider ?? null }, reasonCode: 'plan_review_revised',
+            }).catch(() => {})
+            await this.recordEvent(task.taskId, 'plan_review_completed', {
+              executionId, attempt: analysisAttempt,
+              status: 'revised', model: reviewOutcome.model ?? null, provider: reviewOutcome.provider ?? null,
+              note: 'materializacao continua com o plano do analista nesta fase (plano-review-3)',
+            })
+          } else {
+            // Fail-open por contrato do runner (capacity_wait/technical_failure/
+            // invalid_response/configuration): registra a assinatura durável e
+            // segue — NUNCA pendura nem bloqueia a tarefa.
+            await this.log(operationId, sequence++, 'primitive', 'skipped', message, {
+              primitiveCode: 'run_plan_review', result: { executionId, signature: reviewOutcome.signature, reason: reviewOutcome.reason ?? null }, reasonCode: `plan_review_skipped_${reviewOutcome.reason ?? 'unknown'}`,
+            }).catch(() => {})
+            await this.recordEvent(task.taskId, 'plan_review_skipped', {
+              executionId, attempt: analysisAttempt,
+              signature: reviewOutcome.signature,
+              reason: reviewOutcome.reason ?? null,
+              error: reviewOutcome.error ?? null,
+              failureSignature: reviewOutcome.failureSignature ?? null,
+              note: 'fail-open — materializacao continua com o plano do analista (plano-review-3)',
+            })
+          }
+        } catch (error) {
+          // Exceção inesperada não derruba persistência/materialização:
+          // vira skip registrado com a mesma assinatura canônica.
+          const errorMessage = error instanceof Error ? error.message : String(error)
+          console.warn(`[TaskCoordinator] revisor de plano falhou inesperadamente na tarefa ${task.taskId}:`, errorMessage)
+          await this.log(operationId, sequence++, 'primitive', 'failed', message, {
+            primitiveCode: 'run_plan_review', result: { executionId, error: errorMessage.slice(0, 500) }, reasonCode: 'plan_review_failed_open',
+          }).catch(() => {})
+          await this.recordEvent(task.taskId, 'plan_review_skipped', {
+            executionId, attempt: analysisAttempt,
+            signature: 'plan_review_skipped',
+            reason: 'technical_failure',
+            error: errorMessage.slice(0, 500),
+            note: 'excecao inesperada do revisor — fail-open; materializacao segue com o plano do analista (plano-review-3)',
+          }).catch(() => {})
+        }
+      }
+
       await this.repository.persistAnalysis(task.taskId, executionId, outcome)
       await this.repository.releaseAnalysisClaim(task.taskId, executionId)
       if (outcome.kind === 'questions') {
