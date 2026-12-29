@@ -14,3 +14,6 @@ export * from './PlanReviewRunner.js'
 
 // Validação de invariantes do parecer + registro fail-open em task_plan_reviews (task-p2-1400 plano-review-3 subtarefa 2486).
 export * from './planReviewMaterialization.js'
+
+// Diff estruturado + classificação de mudanças + formatação de chat da revisão de plano (task-p2-1402 plano-review-4 subtarefa 2497).
+export * from './planReviewDiff.js'

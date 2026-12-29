@@ -18,6 +18,7 @@
  */
 
 import type { AnalysisOutcome } from '../analysis/AnalystReply.js'
+import { buildPlanReviewSkipAssinatura, computePlanReviewDiff, normalizePlanSubtasksForDiff, type PlanReviewStructuredDiff } from './planReviewDiff.js'
 import { validatePlanReviewResponse, type PlanReviewValidationIssue } from './planReviewResponse.js'
 
 /** Vereditos persistíveis na coluna `task_plan_reviews.veredito` (ENUM da migration 0153). */
@@ -38,6 +39,17 @@ export interface ConsumedPlanReviewOutcome {
   sessionKey?: string | null
   /** Presente apenas em 'skipped': motivo auditável do fail-open. */
   reason?: string | null
+  // --- Campos opcionais da auditoria/calibração (task-p2-1402/2497): retrocompatíveis — presentes no PlanReviewRunOutcome e opcional para stubs/testes legados. ---
+  /** Assinatura durável devolvida pelo runner (`plan_review_skipped`); espelha `skip_assinatura`. */
+  signature?: string | null
+  /** Classificação determinística da falha técnica (`shared/failureSignature`). */
+  failureSignature?: string | null
+  /** Erro resumido registrado no outcome (skip técnico). */
+  error?: string | null
+  /** Duração REAL da sessão/execução da revisão em ms (coluna `duracao_ms`; insumo do tempo médio de calibração). */
+  durationMs?: number | null
+  /** Vínculo auditável com `prompts_execucoes.id` da resolução deste run (coluna `prompt_execucao_id`). */
+  promptExecutionId?: number | null
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +336,7 @@ export function validatePlanForMaterialization(
 // Registro auditável em task_plan_reviews (montagem da linha; persistência é do chamador)
 // ---------------------------------------------------------------------------
 
+/** Justificativas agregadas do parecer: motivo de skip + resumo_alteracoes + justificativas por subtarefa do plano revisado (quando presentes). Truncagem segura em bytes na coluna TEXT destino. */
 function buildJustificativas(outcome: ConsumedOutcomeInput): string | null {
   const partes: string[] = []
   if ('reason' in outcome && typeof outcome.reason === 'string') partes.push(`motivo_skip=${outcome.reason}`)
@@ -331,12 +344,29 @@ function buildJustificativas(outcome: ConsumedOutcomeInput): string | null {
   const outcomeRec = outcome as unknown as Record<string, unknown>
   const plan = isRecord(outcomeRec.plan) ? (outcomeRec.plan as Record<string, unknown>) : {}
   const resumo = plan.resumo_alteracoes ?? plan.summaryAlteracoes
-  if (typeof resumo === 'string' && resumo.trim().length > 0) partes.push(resumo.slice(0, 2000))
+  if (typeof resumo === 'string' && resumo.trim().length > 0) partes.push(truncarJustificativaBytes(resumo, 2000))
+  // Justificativas POR SUBTAREFA do plano revisado (entregável 1 da descrição — auditoria item a item).
+  for (const sub of normalizePlanSubtasksForDiff(plan)) {
+    const j = sub.justificativa
+    if (typeof j !== 'string' || j.trim().length === 0) continue
+    const seq = Number(sub.seq)
+    partes.push(truncarJustificativaBytes(Number.isFinite(seq) ? `sub ${Math.trunc(seq)}: ${j.trim()}` : j.trim(), 600))
+    if (partes.length >= 30) break // teto defensivo de agregação; o diff estruturado carrega o detalhe completo.
+  }
   return partes.length > 0 ? partes.join(' — ') : null
 }
 
+/** Trunca texto em BYTES UTF-8 válidos (coluna TEXT/JSON limitada — regra canônica do repo: nunca .length). */
+function truncarJustificativaBytes(texto: string, maxBytes: number): string {
+  const buf = Buffer.from(texto, 'utf8')
+  if (buf.length <= maxBytes) return texto
+  let end = maxBytes
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--
+  return buf.subarray(0, end).toString('utf8') + '…'
+}
 
-/** Linha de registro pronta para gravar/atualizar na tabela canônica `task_plan_reviews` (migration 0153), sem tocar banco. */
+
+/** Linha de registro pronta para gravar/atualizar na tabela canônica `task_plan_reviews` (migrations 0153 + auditoria/diff da 0155), sem tocar banco. */
 export interface TaskPlanReviewRegistrationLine {
   planoRevisadoJson: string | null
   veredito: TaskPlanReviewVeredito | null
@@ -346,6 +376,21 @@ export interface TaskPlanReviewRegistrationLine {
   sessaoId: string | null
   justificativas: string | null
   motivoRejeicao: string | null
+  // --- Campos de auditoria/calibração (migration 0155; task-p2-1402/2497). Quem PERSISTE decide quais colunas gravar — o módulo é puro e sempre preenche estes campos. ---
+  /** Diff estruturado serializado (`diff_json`, JSON) entre plano do analista e plano revisado. */
+  diffJson: string
+  /** Diff estruturado calculado (mesmo conteúdo de `diffJson`). */
+  diff: PlanReviewStructuredDiff
+  /** Contagem de subtarefas ANTES (coluna `subtarefas_antes`; badge "plano revisado (n→m)"). */
+  subtarefasAntes: number
+  /** Contagem de subtarefas DEPOIS (coluna `subtarefas_depois`). */
+  subtarefasDepois: number
+  /** Assinatura durável do skip/rejeição limitada a VARCHAR(120) (coluna `skip_assinatura`); null em identico/alterado. */
+  skipAssinatura: string | null
+  /** Duração REAL da revisão em ms (coluna `duracao_ms`); null quando o outcome não trouxe medição. */
+  duracaoMs: number | null
+  /** Vínculo com `prompts_execucoes.id` (coluna `prompt_execucao_id`); null quando indisponível. */
+  promptExecucaoId: number | null
 }
 
 /** Resultado combinado do registro: decisão validada + linha pronta para persistir. */
@@ -372,6 +417,20 @@ export function registerPlanReviewOutcome(
   const decisao = validatePlanForMaterialization(consumedOutcome, analystSource)
   // plano_revisado só é gravado quando há resposta válida ('identico'/'alterado'); em skip/rejeitado permanece NULL no banco e o plano a materializar é sempre o do analista (coluna plano_do_analista já persistida pela subtarefa anterior).
   const planParaGravar = decisao.veredito === 'identico' || decisao.veredito === 'alterado' ? JSON.stringify(decisao.planToMaterialize ?? null) : null
+
+  // --- Auditoria/calibração (migration 0155; task-p2-1402/2497). Diff SEMPRE calculado sobre os DOIS formatos vigentes:
+  // antes = plano do analista efetivamente materializável (fallback fail-open ou draft); depois = candidato validado.
+  // Em skip/rejeitado o revisor não entregou plano computável ⇒ diff com contagens coerentes + listas vazias (diff_json NULL no banco pelo consumidor).
+  const planoAnalistaBase = analystFallbackPlan(analystSource)
+  const diff: PlanReviewStructuredDiff = computePlanReviewDiff(
+    planoAnalistaBase,
+    decisao.ok && isRecord(consumedOutcome as unknown as Record<string, unknown>) ? ((consumedOutcome as unknown as Record<string, unknown>).plan ?? null) : null,
+  )
+
+  const outcomeRec = consumedOutcome as unknown as Record<string, unknown>
+  const duracaoBruta = typeof outcomeRec.durationMs === 'number' && Number.isFinite(outcomeRec.durationMs) ? Math.trunc(Math.max(0, outcomeRec.durationMs)) : null
+  const promptExecBruto = typeof outcomeRec.promptExecutionId === 'number' && Number.isInteger(outcomeRec.promptExecutionId) ? outcomeRec.promptExecutionId : null
+
   return {
     decisao,
     line: {
@@ -380,6 +439,13 @@ export function registerPlanReviewOutcome(
       ...consumedOutcomeAuditTrail(consumedOutcome),
       justificativas: buildJustificativas(consumedOutcome),
       motivoRejeicao: decisao.motivoRejeicao,
+      diffJson: JSON.stringify(diff),
+      diff,
+      subtarefasAntes: diff.beforeCount,
+      subtarefasDepois: diff.afterCount,
+      skipAssinatura: buildPlanReviewSkipAssinatura(consumedOutcome, decisao.veredito ?? 'rejeitado'),
+      duracaoMs: duracaoBruta,
+      promptExecucaoId: promptExecBruto,
     },
   }
 }
