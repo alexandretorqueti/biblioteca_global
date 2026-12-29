@@ -220,6 +220,23 @@ describe("GerenteAgentesService — configurações operacionais do motor", () =
       }
     });
 
+    // Flag da verificação pós-deploy (tarefa task-p2-1401; shared/motorIdlePredicate.ts).
+    it("expõe motor.postdeploy.require_idle com default ligado quando não há linha persistida e aceita PUT booleano", async () => {
+      const { service, insertsCapturados } = novoService([]);
+
+      const listaInicial = await service.listarConfiguracoesMotor();
+      const entrada = listaInicial.find((item) => item.chave === "motor.postdeploy.require_idle")!;
+      expect(entrada.valorPadrao).toBe(true);
+      expect(entrada.valor).toBe(true); // ausente ⇒ fail-safe ligado na tela também
+      expect(entrada.tipo).toBe("boolean");
+
+      const resultado = await service.atualizarConfiguracoesMotor({ "motor.postdeploy.require_idle": false });
+
+      expect(insertsCapturados).toHaveLength(1);
+      expect(insertsCapturados[0]!.values).toMatchObject({ chave: "motor.postdeploy.require_idle", valor: false, tipo: "boolean" });
+      expect(resultado.find((item) => item.chave === "motor.postdeploy.require_idle")!.valor).toBe(false);
+    });
+
     it("lança BadRequest 'Configuração desconhecida' para chave fora do catálogo", async () => {
       const { service } = novoService([]);
 
