@@ -17,7 +17,28 @@ import { classifyMotorErrorDetail } from '../queue/ErrorTaxonomy.js'
 import { DEPLOY_DRAIN_MODE_EVENT } from '../deploy/DeployDiagnostics.js'
 
 export type TaskLifecycleStatus = DerivedTaskStatus
-export type AnalysisClaimResult = boolean | 'capacity_waiting' | 'provider_limit_held'
+/**
+ * Par reservado devolvido pelo claim de análise (task-p2-1387, bug A).
+ * A reserva é decidida e persistida DENTRO do claim (`selectProviderChainPair`
+ * → UPDATE condicional de `task_runtime_facts.provider`/`reserved_model`); o
+ * snapshot de `getTask` foi lido ANTES do claim e traz `reservedProvider`/
+ * `reservedModel` stale/NULL. Devolver o par aqui permite ao coordenador
+ * entregar ao runner o MESMO par que o gate contou — sem query nova e sem
+ * segunda leitura dentro da transação do claim.
+ */
+export interface AnalysisClaimReservation {
+  provider: string | null
+  reservedModel: string | null
+}
+
+/**
+ * `false` = claim recusado (já reivindicado/terminal/afetou 0 linhas);
+ * `'capacity_waiting'`/`'provider_limit_held'` = retenção por capacidade;
+ * `true` = claim concedido sem par reservado (fluxo legado/fixtures);
+ * objeto = claim concedido COM par reservado (truthy — `if (!claimed)` e
+ * `claimed ? 'succeeded' : 'rejected'` permanecem corretos).
+ */
+export type AnalysisClaimResult = boolean | 'capacity_waiting' | 'provider_limit_held' | AnalysisClaimReservation
 
 /**
  * Razão de bloqueio dedicada quando a linha do projeto em
@@ -522,9 +543,17 @@ export class TaskCoordinator {
       // retornar `planned`. O comando durável é a fonte de verdade de que esta
       // execução é uma retomada; preserve isso para o resolvedor do prompt.
       const isClarificationResponse = message.payload.reason === 'clarification_response'
+      // Bug A (task-p2-1387): o snapshot de `getTask` foi lido ANTES do claim —
+      // `reservedProvider`/`reservedModel` podem estar NULL/stale. O par do
+      // claim tem precedência sobre o snapshot (par do claim > snapshot);
+      // sem par (claim booleano legado/fixtures) o snapshot permanece.
+      const claimReservation = typeof claimed === 'object' && claimed !== null ? claimed : null
+      const reservedPair = claimReservation
+        ? { reservedProvider: claimReservation.provider, reservedModel: claimReservation.reservedModel }
+        : {}
       const analysisTask = isClarificationResponse
-        ? { ...task, status: 'awaiting_clarification' as const }
-        : task
+        ? { ...task, status: 'awaiting_clarification' as const, ...reservedPair }
+        : { ...task, ...reservedPair }
       // Retomada incremental (task-p2-1040): com checkpoint válido, continua
       // na mesma sessão do analista em vez de reiniciar a investigação.
       const clarificationResume = isClarificationResponse

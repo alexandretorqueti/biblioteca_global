@@ -212,7 +212,7 @@ describe('claimAnalysis — pausa somente na janela de swap (modo fila)', () => 
   it('flag on + request pendente antigo SEM swap ativo: claim aceito (regressão 600/601)', async () => {
     const { repository, calls } = analysisRepository({ flag: 'on', pendingOldRequest: true, swapActive: false })
 
-    await expect(repository.claimAnalysis('task-1', 'exec-1272')).resolves.toBe(true)
+    await expect(repository.claimAnalysis('task-1', 'exec-1272')).resolves.toEqual({ provider: null, reservedModel: null })
 
     // A espera de dreno (legada ou swap) não foi registrada; o claim seguiu.
     expect(findParam(calls, DEPLOY_SWAP_WAIT_REASON)).toBeUndefined()
