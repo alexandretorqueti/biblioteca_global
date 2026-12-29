@@ -152,7 +152,15 @@ export class OutboxPublisher {
       timestamp: new Date(row.timestamp).toISOString(),
       ...(row.correlation_id ? { correlationId: row.correlation_id } : {}),
       ...(row.causation_id ? { causationId: row.causation_id } : {}),
-      attempt: Number(row.attempt ?? 0) + 1,
+      // A contagem de TENTATIVAS DE PROCESSAMENTO é do broker (redelivery/x-death →
+      // `delivery.attempt` no QueueConsumer), nunca da outbox. A coluna `attempt` do
+      // motor_outbox incrementa a CADA tentativa de PUBLICAÇÃO (sucesso ou falha) —
+      // usá-la no envelope infla o contador: uma janela de instabilidade Rabbit
+      // ("Channel closed") com N falhas de publish fazia a primeira entrega real ao
+      // consumidor chegar com attempt=N+1 > maxAttempts, DLQ + bloqueio terminal falso
+      // sem o handler nunca ter rodado (incidente bloqueios 5424/5425, 2026-12-29 —
+      // subtarefas 2488/2489 bloqueadas com tentativas=1 e zero sessões).
+      attempt: 1,
     }
     try {
       await this.transport.publish(row.destination_queue ?? this.queue, message, { messageId: message.messageId, persistent: true })
