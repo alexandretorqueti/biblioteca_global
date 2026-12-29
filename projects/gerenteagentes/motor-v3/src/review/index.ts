@@ -11,3 +11,6 @@ export * from './PlanReviewExecutionLease.js'
 
 // Runner da sessão do revisor de plano (task-p2-1398/plano-review-2 subtarefa 2).
 export * from './PlanReviewRunner.js'
+
+// Validação de invariantes do parecer + registro fail-open em task_plan_reviews (task-p2-1400 plano-review-3 subtarefa 2486).
+export * from './planReviewMaterialization.js'
