@@ -216,16 +216,25 @@ async function withWorkspaceInstallLock<T>(
   emitLockEvent(logger, { event: 'lock_acquired', lockPath, owner })
   // Varredura idempotente de resíduos `.stale-*` de retomadas anteriores.
   await sweepStaleLockResidues(workspacePath)
+  // Escritas de heartbeat são serializadas e rastreadas: uma escrita em andamento
+  // não pode criar o `.tmp` dentro do lock enquanto o `finally` remove o diretório
+  // (corrida que produzia `ENOTEMPTY: directory not empty, rmdir ...lock` no gate).
+  let pendingOwnerWrite: Promise<void> = Promise.resolve()
   const heartbeat = setInterval(() => {
     const now = new Date()
     utimes(lockPath, now, now).catch(() => {})
-    void writeInstallLockOwner(ownerPath, { ...owner, heartbeatAt: now.toISOString() })
+    pendingOwnerWrite = pendingOwnerWrite.then(() =>
+      writeInstallLockOwner(ownerPath, { ...owner, heartbeatAt: now.toISOString() }),
+    )
   }, INSTALL_LOCK_HEARTBEAT_MS)
   if (typeof heartbeat.unref === 'function') heartbeat.unref()
   try {
     return await operation()
   } finally {
     clearInterval(heartbeat)
+    // Aguarda a última escrita de heartbeat concluir (ou falhar) antes de remover
+    // o lock — `writeInstallLockOwner` nunca rejeita, mas o catch é redundância barata.
+    await pendingOwnerWrite.catch(() => {})
     await rm(lockPath, { recursive: true, force: true })
   }
 }
