@@ -7,7 +7,7 @@
  * tempo real (início → espera → fim) e degradação para payloads antigos sem o bloco.
  */
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { act, render, screen, waitFor } from "@testing-library/react"
+import { act, render, screen, waitFor, within } from "@testing-library/react"
 import "@testing-library/jest-dom/vitest"
 import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
 
@@ -36,14 +36,15 @@ function tarefaFactory(id: number): Record<string, unknown> {
   return { id, titulo: `Tarefa ${id}`, status: "planned", projetoId: 1, descricao: null, dependsOnTaskId: null, createdAt: "2026-12-29T12:00:00Z", updatedAt: "2026-12-29T12:00:00Z" }
 }
 
-/** Bundle falso com bloco postDeploy parametrizável no /motor-activity. */
-function bundleFalso(postDeployRestaurante: unknown | undefined) {
+/** Bundle falso com bloco postDeploy parametrizável no /motor-activity e monitorActive em /motor-state. */
+function bundleFalso(postDeployRestaurante: unknown | undefined, opts?: { monitorActive?: boolean; tarefas?: Record<string, unknown>[] }) {
   return {
     getAccessToken: () => "token-de-teste",
     http: {
       request: async (_method: string, path: string) => {
-        if (path === "/gerenteagentes/tarefas-com-status") return [tarefaFactory(7)]
+        if (path === "/gerenteagentes/tarefas-com-status") return opts?.tarefas ?? [tarefaFactory(7)]
         if (path === "/gerenteagentes/projetos_captados") return { items: [{ id: 1, nome: "Projeto X" }] }
+        if (path === "/gerenteagentes/motor-state") return { active: true, ...(opts?.monitorActive !== undefined ? { monitorActive: opts.monitorActive } : {}) }
         if (path === "/gerenteagentes/motor-activity") {
           const base = { motor: { isActive: true, isRunning: false }, workers: [] }
           // Payload ANTIGO sem o bloco postDeploy é representado por undefined.
@@ -126,5 +127,36 @@ describe("OperationMapScreen — card Pós Deploy via /motor-activity e realtime
     emitirMotorActivity({ motor: { isActive: true, isRunning: false }, workers: [], postDeploy: { state: "idle", taskId: null } })
     await waitFor(() => expect(screen.getByTestId("postdeploy-idle-message")).toBeInTheDocument())
     expect(screen.queryByTestId("postdeploy-waiting-message")).not.toBeInTheDocument()
+  })
+})
+
+// ── task-p2-1397/4: OperationMapScreen repassa monitorActive do GET /motor-state ──
+describe("OperationMapScreen — monitorActive repassado ao canvas (task-p2-1397/4)", () => {
+  const tarefasBloqueadas = [
+    tarefaFactory(50),
+    { ...tarefaFactory(51), status: "blocked" },
+    { ...tarefaFactory(52), status: "failed" },
+  ] as Array<Record<string, unknown>>
+
+  it("monitorActive=false ⇒ quadro 'Atenção' com borda chamativa e rótulo '(MONITOR PAUSADO)'", async () => {
+    globalThis.__bundleMapa = bundleFalso(undefined, { monitorActive: false, tarefas: tarefasBloqueadas })
+    renderScreen()
+    await aguardarCarga()
+
+    const attention = screen.getByTestId("operation-station-attention")
+    expect(attention).toHaveStyle({ borderWidth: "3px" })
+    const rotulo = screen.getByTestId("operation-map-monitor-pausado")
+    expect(rotulo).toHaveTextContent("(MONITOR PAUSADO)")
+    // A etiqueta não bloqueia os cards do quadro.
+    expect(within(attention).getByTestId("operation-map-task-51")).toBeInTheDocument()
+    expect(rotulo).toHaveStyle({ pointerEvents: "none" })
+  })
+
+  it("monitorActive=true (ou ausente no payload) ⇒ aparência atual inalterada", async () => {
+    globalThis.__bundleMapa = bundleFalso(undefined, { monitorActive: true, tarefas: tarefasBloqueadas })
+    renderScreen()
+    await aguardarCarga()
+
+    expect(screen.queryByTestId("operation-map-monitor-pausado")).not.toBeInTheDocument()
   })
 })
