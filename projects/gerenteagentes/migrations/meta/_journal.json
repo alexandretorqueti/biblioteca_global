@@ -1072,6 +1072,13 @@
       "when": 1798656481000,
       "tag": "0151_analista_revisao_plano",
       "breakpoints": true
+    },
+    {
+      "idx": 153,
+      "version": "5",
+      "when": 1798656482000,
+      "tag": "0152_capacity_wait_phase_plan_review",
+      "breakpoints": true
     }
   ]
 }

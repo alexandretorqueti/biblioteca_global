@@ -36,8 +36,10 @@ function buildRouter(options: MockOptions = {}) {
   const reviewDeleted = options.reviewDeleted ?? options.reviewRows?.length ?? 0
   return vi.fn().mockImplementation((sql: string, params?: unknown[]) => {
     const isDelete = sql.includes('DELETE FROM motor_active_executions')
-    const isReviewDelete = isDelete && sql.includes("phase = 'review'")
-    const isReviewSelect = !isDelete && sql.includes('FROM motor_active_executions') && sql.includes("phase = 'review'")
+    // task-p2-1398 subtarefa 1: a fase própria `plan_review` entra na MESMA varredura de revisão.
+    const isReviewerPhaseSql = (s: string) => s.includes("'review'") || s.includes("'plan_review'")
+    const isReviewDelete = isDelete && isReviewerPhaseSql(sql)
+    const isReviewSelect = !isDelete && sql.includes('FROM motor_active_executions') && isReviewerPhaseSql(sql)
     const isWorkerDelete = isDelete && sql.includes("phase IN ('analysis', 'development')")
     const isMonitorDelete = isDelete && sql.includes("phase IN ('monitor', 'postdeploy_monitor')")
     if (isMonitorDelete) {
@@ -432,17 +434,17 @@ describe('ActiveExecutionSweeper — leases review vencidos', () => {
     expect(summary.reviewLeasesSwept).toBe(3)
     expect(summary.reviewWakesEmitted).toBe(2)
 
-    // SELECT: só phase = 'review', vencido além da janela (params [120] default).
+    // SELECT: fase IN ('review','plan_review'), vencida além da janela (params [120] default).
     const select = queryMock.mock.calls.find(
-      c => String(c[0]).includes("phase = 'review'") && String(c[0]).includes('SELECT'),
+      c => (String(c[0]).includes("'review'") || String(c[0]).includes("'plan_review'")) && String(c[0]).includes('SELECT'),
     )!
-    expect(String(select[0])).toContain("phase = 'review'")
+    expect(String(select[0])).toContain("phase IN ('review', 'plan_review')")
     expect(String(select[0])).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
     expect(select[1]).toEqual([120])
 
     // DELETE: mesmo WHERE da seleção.
     const del = queryMock.mock.calls.find(
-      c => String(c[0]).includes('DELETE FROM motor_active_executions') && String(c[0]).includes("phase = 'review'"),
+      c => String(c[0]).includes('DELETE FROM motor_active_executions') && (String(c[0]).includes("'review'") || String(c[0]).includes("'plan_review'")),
     )!
     expect(String(del[0])).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
     expect(del[1]).toEqual([120])
@@ -482,7 +484,7 @@ describe('ActiveExecutionSweeper — leases review vencidos', () => {
       }
       expect(wakePort).not.toHaveBeenCalled()
       const reviewDeletes = queryMock.mock.calls.filter(
-        c => String(c[0]).includes('DELETE FROM motor_active_executions') && String(c[0]).includes("phase = 'review'"),
+        c => String(c[0]).includes('DELETE FROM motor_active_executions') && (String(c[0]).includes("'review'") || String(c[0]).includes("'plan_review'")),
       )
       expect(reviewDeletes).toHaveLength(0)
       expect(warnSpy).not.toHaveBeenCalled()
@@ -495,7 +497,7 @@ describe('ActiveExecutionSweeper — leases review vencidos', () => {
   it('janela de graça: default 120s; workerLeaseGraceMs propaga; reviewLeaseGraceMs tem precedência (arredondada para segundos)', async () => {
     const paramsOfReviewDelete = (queryMock: QueryMock) => {
       const call = queryMock.mock.calls.find(
-        c => String(c[0]).includes('DELETE FROM motor_active_executions') && String(c[0]).includes("phase = 'review'"),
+        c => String(c[0]).includes('DELETE FROM motor_active_executions') && (String(c[0]).includes("'review'") || String(c[0]).includes("'plan_review'")),
       )
       return call?.[1]
     }
@@ -518,7 +520,7 @@ describe('ActiveExecutionSweeper — leases review vencidos', () => {
     const queryMock = buildRouter({ reviewRows: [reviewLease('rev-1', 11, 101, 'vllm')] })
     const sweeper = new ActiveExecutionSweeper(buildPool(queryMock))
     await sweeper.reconcile()
-    const reviewCalls = queryMock.mock.calls.filter(c => String(c[0]).includes("phase = 'review'"))
+    const reviewCalls = queryMock.mock.calls.filter(c => String(c[0]).includes("'review'") || String(c[0]).includes("'plan_review'"))
     expect(reviewCalls.length).toBeGreaterThanOrEqual(2)
     for (const c of reviewCalls) {
       const sql = String(c[0])
@@ -619,7 +621,7 @@ describe('ActiveExecutionSweeper — leases review vencidos', () => {
     expect(workerDelete).toContain("phase IN ('analysis', 'development')")
     expect(workerDelete).toContain('expires_at < DATE_SUB(NOW(), INTERVAL ? SECOND)')
     expect(workerDelete).not.toContain("'review'")
-    expect(reviewDelete).toContain("phase = 'review'")
+    expect(reviewDelete).toContain("phase IN ('review', 'plan_review')")
     expect(reviewDelete).not.toContain("'analysis'")
     expect(reviewDelete).not.toContain("'monitor'")
   })
