@@ -189,6 +189,14 @@ function verificacaoReasonList(value: unknown): string[] {
   if (typeof value === "string" && value.trim() !== "") { try { const parsed = JSON.parse(value); if (Array.isArray(parsed)) return parsed.map(String) } catch { /* texto livre abaixo */ } return [value] }
   return []
 }
+/**
+ * task-p2-1397 subtarefa 5 — cor de fundo do cockpit quando o MOTOR está
+ * pausado (`motorActive=false`). Vermelho escuro chamativo/gritante, mas com
+ * contraste WCAG AA ≥4.5:1 para texto branco (#ffffff sobre #b91c1c ≈ 6.5:1,
+ * também sobre textStrong #FFFFFF dos tokens do cockpit). Exportada para os
+ * testes conferirem valor e presença.
+ */
+export const MOTOR_PARADO_FUNDO = "#b91c1c"
 type VerificacaoTom = "success" | "error" | "warning"
 /** Rótulo e cor do veredito efetivo da rodada — aprova/rejeita/indisponível
  * (escopo exige os três estados com cor). Aceita os valores brutos persistidos
@@ -1926,7 +1934,17 @@ export default function OperationMapScreen() {
   }
 
   if (tasksLoading && tasks.length === 0) return <Box data-testid="operation-map-screen" sx={{ width: "100%", display: "flex", justifyContent: "center", p: 4 }}><CircularProgress aria-label="Carregando tarefas" /></Box>
-  return <Box data-testid="operation-map-screen" sx={{ width: "100%", maxWidth: 1800, mx: "auto", display: "flex", flexDirection: { xs: "column", lg: "row" }, gap: 2, alignItems: "flex-start", position: "relative" }}>
+  return <Box data-testid="operation-map-screen" sx={{ width: "100%", maxWidth: 1800, mx: "auto", display: "flex", flexDirection: { xs: "column", lg: "row" }, gap: 2, alignItems: "flex-start", position: "relative", ...(motorActive ? {} : { backgroundColor: MOTOR_PARADO_FUNDO }) }}>
+    {/* task-p2-1397 subtarefa 5 — banner '(MOTOR PARADO)' no topo da tela,
+        centralizado, negrito e em fonte grande (h5/800). Só existe com o
+        motor pausado; responsivo (texto quebra normalmente em telas estreitas). */}
+    {!motorActive && (
+      <Typography variant="h5" fontWeight={800} align="center" color="#FFFFFF"
+        data-testid="motor-parado-banner"
+        sx={{ position: "absolute", top: { xs: 4, md: 8 }, left: 0, right: 0, zIndex: 10, pointerEvents: "none", px: 1, textShadow: "0 2px 6px rgba(0, 0, 0, 0.5)" }}>
+        (MOTOR PARADO)
+      </Typography>
+    )}
     <Stack spacing={1.5} sx={{ flex: 1, minWidth: 0, width: "100%" }}>
     {/* Cabeçalho limpo (subtarefa 2389): título em linha única + subtítulo à esquerda; ações principais à direita. Contadores (tarefas/executando) e status de conexão vivem só na barra de telemetria — sem duplicidade no topo. */}
     <Stack direction={{ xs: "column", md: "row" }} justifyContent="space-between" alignItems={{ xs: "flex-start", md: "center" }} spacing={1} data-testid="operation-map-header">
