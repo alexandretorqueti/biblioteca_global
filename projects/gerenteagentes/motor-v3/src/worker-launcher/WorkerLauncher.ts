@@ -855,7 +855,15 @@ export class WorkerLauncher {
       lastModel = model
       context.model = model
       const reuseSession = Boolean((correctiveContext || continuationPrompt) && context.sessionId && reusableSessionModel === model)
-      if (!reuseSession) context.sessionId = undefined
+      // Retomada na MESMA sessão pós-yield (task-p2-1397/2489): o dono da
+      // execução (PostDeployVerifier) pré-definiu sessionId/sessionKey com a
+      // flag `resumeExistingSession` ativa — a sessão pausada sobreviveu no
+      // Gateway (sonda canônica provou). Não apagar o sessionId nesta
+      // tentativa: a primitiva `create_session` consome a flag e pula a
+      // criação (nenhuma sessão nova quando a preservada é retomável). A
+      // flag é monouso: tentativas seguintes (escalada de modelo) voltam ao
+      // comportamento histórico de sessão própria.
+      if (!reuseSession && !context.resumeExistingSession) context.sessionId = undefined
 
       try {
         // 1. Criar sessão

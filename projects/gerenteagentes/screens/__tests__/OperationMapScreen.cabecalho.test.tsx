@@ -20,7 +20,7 @@ import { render, screen, within } from "@testing-library/react"
 import "@testing-library/jest-dom/vitest"
 import { BibliotecaThemeProvider } from "@biblioteca-global/ui"
 
-import OperationMapScreen from "../OperationMapScreen"
+import OperationMapScreen, { MOTOR_PARADO_FUNDO } from "../OperationMapScreen"
 
 vi.mock("../../../../apps/web/src/hooks/useApi", () => ({
   useApi: () => globalThis.__bundleMapa ?? undefined,
@@ -50,8 +50,8 @@ function bundleFalso() {
           ]
         }
         if (path === "/gerenteagentes/projetos_captados") return { items: [{ id: 1, nome: "Projeto X" }] }
-        if (path === "/gerenteagentes/motor-state") return { active: true, monitorActive: true }
-        if (path === "/gerenteagentes/motor-activity") return { motor: { isActive: true, isRunning: false }, workers: [] }
+        if (path === "/gerenteagentes/motor-state") return { active: globalThis.__motorAtivoMapa ?? true, monitorActive: true }
+        if (path === "/gerenteagentes/motor-activity") return { motor: { isActive: globalThis.__motorAtivoMapa ?? true, isRunning: false }, workers: [] }
         if (method === "GET" && path.endsWith("/subtarefas")) return []
         if (method === "GET" && path.endsWith("/chat")) return []
         return {}
@@ -70,11 +70,20 @@ function renderScreen() {
 
 afterEach(() => {
   delete (globalThis as typeof globalThis & { __bundleMapa?: unknown }).__bundleMapa
+  delete (globalThis as typeof globalThis & { __motorAtivoMapa?: unknown }).__motorAtivoMapa
 })
+
+type GlobaisMapa = typeof globalThis & { __bundleMapa?: unknown; __motorAtivoMapa?: boolean }
+
+/** Habilita/desliga o motor nos mocks de /motor-state e /motor-activity. */
+function definaMotor(ativo: boolean) {
+  ;(globalThis as GlobaisMapa).__bundleMapa = bundleFalso()
+  ;(globalThis as GlobaisMapa).__motorAtivoMapa = ativo
+}
 
 describe("OperationMapScreen — cabeçalho limpo (subtarefa 2389)", () => {
   it("exibe somente título + subtítulo e as 2 ações principais no cabeçalho", async () => {
-    ;(globalThis as typeof globalThis & { __bundleMapa?: unknown }).__bundleMapa = bundleFalso()
+    ;(globalThis as GlobaisMapa).__bundleMapa = bundleFalso()
     renderScreen()
 
     const cabecalho = await screen.findByTestId("operation-map-header")
@@ -109,5 +118,42 @@ describe("OperationMapScreen — cabeçalho limpo (subtarefa 2389)", () => {
     const subtitulo = await screen.findByTestId("operation-map-subtitle")
     expect(titulo).toHaveClass("MuiTypography-noWrap")
     expect(subtitulo).toHaveClass("MuiTypography-noWrap")
+  })
+})
+
+// task-p2-1397 subtarefa 5 — banner '(MOTOR PARADO)' + fundo chamativo quando
+// o motor está pausado; nada muda com o motor ativo.
+describe("OperationMapScreen — estado do motor pausado (task-p2-1397/2493)", () => {
+  it("com motor ATIVO não há banner nem alteração de fundo", async () => {
+    definaMotor(true)
+    renderScreen()
+
+    const raiz = await screen.findByTestId("operation-map-screen")
+    expect(screen.queryByTestId("motor-parado-banner")).not.toBeInTheDocument()
+    // Sem fundo aplicado quando o motor está ativo (sx condicional vazio).
+    expect(raiz.style.backgroundColor || "").toBe("")
+  })
+
+  it("com motor PAUSADO exibe o banner '(MOTOR PARADO)' centralizado e em negrito grande", async () => {
+    definaMotor(false)
+    renderScreen()
+
+    const banner = await screen.findByTestId("motor-parado-banner")
+    expect(banner).toHaveTextContent("(MOTOR PARADO)")
+    // Centralizado: alinhamento de texto center na caixa do banner.
+    expect(banner.className).toContain("MuiTypography-alignCenter")
+    // Negrito + fonte grande (h5, fontWeight 800).
+    const texto = within(banner).getByText("(MOTOR PARADO)")
+    expect(texto.tagName.toLowerCase()).toBe("h5") // Typography variant h5 renderiza como heading
+    expect(texto.className).toContain("MuiTypography-h5")
+    expect(texto).toHaveStyle({ fontWeight: 800 })
+  })
+
+  it("aplica fundo chamativo escuro (#b91c1c) quando o motor está pausado", async () => {
+    definaMotor(false)
+    renderScreen()
+
+    const raiz = await screen.findByTestId("operation-map-screen")
+    expect(raiz).toHaveStyle({ backgroundColor: MOTOR_PARADO_FUNDO })
   })
 })

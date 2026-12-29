@@ -243,4 +243,140 @@ describe('WorkerActivityService', () => {
       expect(workerActivitySignature(snapshotWithSession)).not.toBe(workerActivitySignature(snapshotEmpty))
     })
   })
+
+  // Bloco postDeploy (task-p2-1397/2490): estados derivados de fatos
+  // persistidos — lease postdeploy_monitor viva, verificações pending/running
+  // com batch succeeded e o predicado canônico de repouso do motor.
+  describe('estado do pós-deploy (postDeploy)', () => {
+    function postDeployService(opts: { working?: any[]; pending?: any[]; motorActive?: 0 | 1 } = {}) {
+      const calls: string[] = []
+      const pool = { query: vi.fn().mockImplementation((sql: string) => {
+        calls.push(String(sql))
+        if (String(sql).includes('deploy_batches')) return [opts.pending ?? []]
+        if (String(sql).includes('postdeploy_monitor')) return [opts.working ?? []]
+        if (String(sql).includes('motor_active_executions')) return [[]]
+        if (String(sql).includes('subtarefas')) return [[{ active: opts.motorActive ?? 0 }]]
+        return [[]]
+      }) }
+      const gate = { isActive: vi.fn().mockResolvedValue(true) }
+      return { activity: new WorkerActivityService(pool as any, () => [], gate), pool, calls }
+    }
+
+    it('working: execução pós-deploy com lease viva mostra a tarefa em execução', async () => {
+      const { activity } = postDeployService({
+        working: [{ execution_id: 'postdeploy-deploy-1-123', task_id: 'task-7', titulo: 'Sétima tarefa', batch_id: 'deploy-1' }],
+        pending: [
+          { batch_id: 'deploy-1', status: 'running', task_id: 'task-7', titulo: 'Sétima tarefa' },
+          { batch_id: 'deploy-2', status: 'pending', task_id: 'task-8', titulo: 'Oitava tarefa' },
+        ],
+        motorActive: 1,
+      })
+
+      const result = await activity.getActivity()
+
+      expect(result.postDeploy).toEqual({ state: 'working', taskId: 'task-7', batchId: 'deploy-1', titulo: 'Sétima tarefa', pendingCount: 1 })
+      // Contratos legados intactos ao lado do bloco novo.
+      expect(result.motor).toMatchObject({ isActive: true })
+      expect(result.workers).toHaveLength(3)
+    })
+
+    it('working sem batch resolvido na verificação ainda expõe a tarefa (batchId null é tolerado)', async () => {
+      const { activity } = postDeployService({
+        working: [{ execution_id: 'postdeploy-deploy-9-1', task_id: 'task-9', titulo: null, batch_id: null }],
+      })
+
+      const result = await activity.getActivity()
+
+      expect(result.postDeploy).toEqual({ state: 'working', taskId: 'task-9', batchId: null, titulo: null, pendingCount: 0 })
+    })
+
+    it('waiting_motor: motor NÃO em repouso + verificação pendente mostra a próxima tarefa (FIFO)', async () => {
+      const { activity } = postDeployService({
+        pending: [
+          { batch_id: 'deploy-a', status: 'pending', task_id: 'task-1', titulo: 'Primeira' },
+          { batch_id: 'deploy-b', status: 'pending', task_id: 'task-2', titulo: 'Segunda' },
+        ],
+        motorActive: 1,
+      })
+
+      const result = await activity.getActivity()
+
+      expect(result.postDeploy).toEqual({ state: 'waiting_motor', taskId: 'task-1', batchId: 'deploy-a', titulo: 'Primeira', pendingCount: 2 })
+    })
+
+    it('idle: sem verificações pendentes (mesmo com motor trabalhando)', async () => {
+      const { activity } = postDeployService({ pending: [], motorActive: 1 })
+
+      const result = await activity.getActivity()
+
+      expect(result.postDeploy).toEqual({ state: 'idle', taskId: null, batchId: null, titulo: null, pendingCount: 0 })
+    })
+
+    it('pending com motor em repouso degrada para idle reportando pendingCount (claim nível-triggered assume)', async () => {
+      const { activity } = postDeployService({
+        pending: [{ batch_id: 'deploy-c', status: 'pending', task_id: 'task-3', titulo: 'Terceira' }],
+        motorActive: 0,
+      })
+
+      const result = await activity.getActivity()
+
+      expect(result.postDeploy).toMatchObject({ state: 'idle', pendingCount: 1 })
+    })
+
+    it('o gate de repouso reutiliza a SQL canônica de motorIdlePredicate (decisão compartilhada)', async () => {
+      const { activity, calls } = postDeployService({
+        pending: [{ batch_id: 'deploy-d', status: 'pending', task_id: 'task-4', titulo: 'Quarta' }],
+        motorActive: 1,
+      })
+
+      await activity.getActivity()
+
+      const idleSql = calls.find(sql => sql.includes('subtarefas') && sql.includes('test_gate_jobs'))
+      expect(idleSql).toBeDefined()
+      expect(idleSql).toContain('EXISTS(SELECT 1 FROM subtarefas')
+    })
+
+    it('falha de consulta no bloco postDeploy não derruba o endpoint (degrada para idle)', async () => {
+      const pool = { query: vi.fn().mockImplementation((sql: string) => {
+        if (String(sql).includes('motor_postdeploy_verifications') || String(sql).includes('deploy_batches')) throw new Error('banco fora')
+        if (String(sql).includes('subtarefas')) return [[{ active: 0 }]]
+        return [[]]
+      }) }
+      const activity = new WorkerActivityService(pool as any, () => [], { isActive: vi.fn().mockResolvedValue(true) } as any)
+
+      const result = await activity.getActivity()
+
+      expect(result.postDeploy).toMatchObject({ state: 'idle', pendingCount: 0 })
+      expect(result.workers).toHaveLength(3)
+    })
+
+    it('assinatura muda em transições de início/fim/pausa do pós-deploy e é estável no mesmo estado', async () => {
+      const working = postDeployService({
+        working: [{ execution_id: 'postdeploy-deploy-1-1', task_id: 'task-5', titulo: 'Quinta', batch_id: 'deploy-1' }],
+        motorActive: 1,
+      })
+      const waiting = postDeployService({
+        pending: [{ batch_id: 'deploy-1', status: 'pending', task_id: 'task-5', titulo: 'Quinta' }],
+        motorActive: 1,
+      })
+      const idle = postDeployService({ pending: [], motorActive: 1 })
+
+      const sigWorking = workerActivitySignature(await working.activity.getActivity())
+      const sigWaiting = workerActivitySignature(await waiting.activity.getActivity())
+      const sigIdle = workerActivitySignature(await idle.activity.getActivity())
+
+      // Mesmo estado lido duas vezes ⇒ mesma assinatura (não publica em loop).
+      expect(workerActivitySignature(await working.activity.getActivity())).toBe(sigWorking)
+      // Transições working → waiting_motor → idle ⇒ assinaturas diferentes
+      // (o dispatcher publica a atualização do card em cada uma).
+      expect(sigWorking).not.toBe(sigWaiting)
+      expect(sigWaiting).not.toBe(sigIdle)
+      expect(sigWorking).not.toBe(sigIdle)
+    })
+
+    it('assinatura tolera snapshot legado sem o bloco postDeploy', () => {
+      const legado = { motor: { isActive: true, isRunning: false, activeExecutionsCount: 0, activity: null }, workers: [] } as any
+      expect(() => workerActivitySignature(legado)).not.toThrow()
+    })
+  })
 })

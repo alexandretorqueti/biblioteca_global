@@ -1,6 +1,34 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise'
+import { isMotorIdleSql } from '../shared/motorIdlePredicate.js'
 
 export type WorkerRole = 'analyst' | 'developer' | 'manager'
+
+/**
+ * Estado derivado do pós-deploy para o card do Mapa de agentes
+ * (tarefa task-p2-1397, subtarefa 2). Derivado SEMPRE de fatos persistidos:
+ *  - 'working': execução pós-deploy ativa (motor_active_executions com
+ *    phase='postdeploy_monitor' e lease viva) — mostra a tarefa em execução;
+ *  - 'waiting_motor': o motor NÃO está em repouso (predicado canônico de
+ *    motorIdlePredicate) e existe verificação pending/yieldada em
+ *    motor_postdeploy_verifications com batch succeeded — mostra a próxima
+ *    tarefa (a que ia rodar ou que foi pausada pelo yield);
+ *  - 'idle': sem verificações pendentes (ou motor em repouso — nesse caso o
+ *    claim nível-triggered do PostDeployVerifier assume em segundos).
+ */
+export type PostDeployState = 'working' | 'waiting_motor' | 'idle'
+
+export interface PostDeployActivity {
+  state: PostDeployState
+  /** Tarefa que o pós-deploy executa (working) ou fará em seguida (waiting_motor). */
+  taskId: string | null
+  batchId: string | null
+  titulo: string | null
+  /**
+   * Verificações pending/yieldadas aguardando execução (status pending|running
+   * com batch succeeded), EXCLUINDO a do batch atualmente em 'working'.
+   */
+  pendingCount: number
+}
 
 /** Atividade de um dos três papéis exibidos no Mapa de agentes. */
 export interface WorkerActivity {
@@ -50,6 +78,11 @@ export interface WorkerActivityResponse {
   }
   /** Sempre contém analyst, developer e manager, inclusive quando inativos. */
   workers: WorkerActivity[]
+  /**
+   * Bloco ADITIVO (task-p2-1397/2490): estado do pós-deploy para o card
+   * dedicado do Mapa de agentes. Os campos legados acima permanecem intactos.
+   */
+  postDeploy: PostDeployActivity
 }
 
 interface ExecutionLike {
@@ -85,6 +118,20 @@ interface PersistedExecution extends RowDataPacket {
 
 interface DeployActivityRow extends RowDataPacket {
   task_id: string
+}
+
+interface PostDeployWorkingRow extends RowDataPacket {
+  execution_id: string
+  task_id: string | null
+  titulo: string | null
+  batch_id: string | null
+}
+
+interface PostDeployPendingRow extends RowDataPacket {
+  batch_id: string
+  status: string
+  task_id: string | null
+  titulo: string | null
 }
 
 const ROLES: WorkerRole[] = ['analyst', 'developer', 'manager']
@@ -131,10 +178,122 @@ export class WorkerActivityService {
     }
     const activeWorkers = [...workers.values()].filter(worker => worker.active)
     const activity = this.describeActivity(activeWorkers, deployTaskIds)
+    const postDeploy = await this.readPostDeployActivity()
 
     return {
       motor: { isActive, isRunning: executions.length > 0, activeExecutionsCount: executions.length, activity },
       workers: ROLES.map(role => workers.get(role)!),
+      postDeploy,
+    }
+  }
+
+  /**
+   * Estado do pós-deploy (task-p2-1397/2490). Regra da casa: quem exibe e
+   * quem decide compartilham os MESMOS fatos persistidos que o
+   * PostDeployVerifier usa (lease postdeploy_monitor, verificação
+   * pending/running com batch succeeded e o predicado canônico de repouso).
+   * Falha de consulta nunca derruba o endpoint: cada leitura degrada para
+   * 'sem dados' (null/[]/repouso), como já fazem as leituras acima.
+   */
+  private async readPostDeployActivity(): Promise<PostDeployActivity> {
+    const pending = await this.readPendingPostDeployVerifications()
+    const working = await this.readPostDeployWorking()
+    // A execução 'working' também tem linha pending/running na verificação;
+    // pendingCount reporta o que AGUARDA, não o que já roda.
+    const waiting = working?.batch_id != null
+      ? pending.filter(row => row.batch_id !== working.batch_id)
+      : pending
+    if (working) {
+      return {
+        state: 'working',
+        taskId: working.task_id ?? null,
+        batchId: working.batch_id ?? null,
+        titulo: working.titulo ?? null,
+        pendingCount: waiting.length,
+      }
+    }
+    if (waiting.length > 0 && !await this.readMotorIdle()) {
+      // Motor trabalhando + verificação pendente/yieldada ⇒ o card mostra a
+      // PRÓXIMA tarefa (FIFO por created_at) — a que ia rodar ou que foi
+      // pausada pelo yield enquanto o pipeline estava ocupado.
+      const next = waiting[0]!
+      return {
+        state: 'waiting_motor',
+        taskId: next.task_id ?? null,
+        batchId: next.batch_id ?? null,
+        titulo: next.titulo ?? null,
+        pendingCount: waiting.length,
+      }
+    }
+    return { state: 'idle', taskId: null, batchId: null, titulo: null, pendingCount: waiting.length }
+  }
+
+  /**
+   * Execução pós-deploy com lease viva: mesmo predicado da lane própria do
+   * PostDeployVerifier (phase='postdeploy_monitor' AND expires_at > NOW()).
+   * batch_id via claim_execution_id da verificação (best-effort: NULL se a
+   * intenção de claim não foi persistida — contrato tolera batchId null).
+   */
+  private async readPostDeployWorking(): Promise<PostDeployWorkingRow | null> {
+    try {
+      const [rows] = await this.pool.query<PostDeployWorkingRow[]>(`
+        SELECT e.execution_id,
+               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))) AS CHAR) AS task_id,
+               t.titulo AS titulo,
+               pv.batch_id AS batch_id
+          FROM motor_active_executions e
+          INNER JOIN tarefas t ON t.id = e.tarefa_id
+          LEFT JOIN motor_postdeploy_verifications pv ON pv.claim_execution_id = e.execution_id
+         WHERE e.phase = 'postdeploy_monitor'
+           AND e.expires_at > NOW()
+         ORDER BY e.started_at DESC
+         LIMIT 1`)
+      return rows?.[0] ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Verificações pending/yieldadas (status pending|running) cujo batch já
+   * succeeded. Um batch pode ter várias tarefas em deploy_requests; o card
+   * mostra a primeira de forma determinística (MIN(dr.id)), espelhando a
+   * escolha tasks[0] do PostDeployVerifier. FIFO por created_at = ordem em
+   * que o pós-deploy as consumirá.
+   */
+  private async readPendingPostDeployVerifications(): Promise<PostDeployPendingRow[]> {
+    try {
+      const [rows] = await this.pool.query<PostDeployPendingRow[]>(`
+        SELECT pv.batch_id AS batch_id,
+               pv.status AS status,
+               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))) AS CHAR) AS task_id,
+               t.titulo AS titulo
+          FROM motor_postdeploy_verifications pv
+          INNER JOIN deploy_batches db ON db.batch_id = pv.batch_id AND db.status = 'succeeded'
+          INNER JOIN deploy_requests dr ON dr.id = (
+            SELECT MIN(dr2.id) FROM deploy_requests dr2 WHERE dr2.batch_id = db.batch_id
+          )
+          INNER JOIN tarefas t ON t.id = dr.tarefa_id
+         WHERE pv.status IN ('pending', 'running')
+         ORDER BY pv.created_at ASC, pv.id ASC`)
+      return rows ?? []
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Gate de repouso do motor — MESMA SQL canônica do pipeline_idle do
+   * PostDeployVerifier (motorIdlePredicate): quem decide e quem exibe
+   * compartilham a decisão. Falha de consulta ⇒ assume repouso (caminho
+   * conservador: sem evidência de motor trabalhando, não pinta waiting_motor).
+   */
+  private async readMotorIdle(): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { active: number | string | null }>>(isMotorIdleSql())
+      return Number(rows?.[0]?.active ?? 0) === 0
+    } catch {
+      return true
     }
   }
 
@@ -239,7 +398,12 @@ export class WorkerActivityService {
   }
 }
 
-/** Assinatura estável usada pelo dispatcher para não publicar snapshots iguais. */
+/**
+ * Assinatura estável usada pelo dispatcher para não publicar snapshots iguais.
+ * Inclui `postDeploy` (task-p2-1397/2490): transições de início/fim/pausa do
+ * pós-deploy mudam a assinatura e o realtime propaga a atualização do card.
+ * `?? null` tolera snapshots legados montados à mão sem o bloco novo.
+ */
 export function workerActivitySignature(snapshot: WorkerActivityResponse): string {
-  return JSON.stringify({ motor: snapshot.motor, workers: snapshot.workers })
+  return JSON.stringify({ motor: snapshot.motor, workers: snapshot.workers, postDeploy: snapshot.postDeploy ?? null })
 }
