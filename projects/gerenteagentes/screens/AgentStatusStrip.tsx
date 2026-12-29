@@ -1,6 +1,7 @@
 /**
- * Faixa de status dos agentes — representação visual animada dos três agentes
- * (Analista, Desenvolvedor e Monitor) no Mapa de agentes.
+ * Faixa de status dos agentes — representação visual animada dos quatro
+ * papéis da operação (Analista, Desenvolvedor, Monitor e Pós Deploy) no
+ * Mapa de agentes.
  *
  * Contrato (GET /gerenteagentes/motor-activity → motor-v3 /api/motor/stats):
  *   motor: { isActive, isRunning, activity: { kind, message, taskIds[] } | null }
@@ -16,7 +17,7 @@
 import React, { useMemo } from "react"
 import {
   AccountCircleRounded, CodeRounded, SupervisedUserCircleRounded,
-  PlayArrowRounded, PauseRounded, ModelTrainingRounded
+  PlayArrowRounded, PauseRounded, ModelTrainingRounded, RocketLaunchRounded
 } from "@mui/icons-material"
 import {
   Box, Chip, Paper, Stack, Typography, useMediaQuery, useTheme
@@ -57,6 +58,23 @@ export interface WorkerInfo {
   lastFailureSignature?: string | null
 }
 
+/**
+ * Estado do pós-deploy para o card dedicado da faixa (task-p2-1397/2491).
+ *
+ * Espelha ADITIVAMENTE `PostDeployActivity` do motor-v3 (`src/status/
+ * WorkerActivity.ts`, subtarefa 2): os estados são derivados SEMPRE de fatos
+ * persistidos no servidor (lease postdeploy_monitor + verificações pendentes)
+ * e chegam pelo bloco `postDeploy` do GET /gerenteagentes/motor-activity e do
+ * payload realtime `motor.activity.updated`. O frontend não mantém estado
+ * local que envelheça — cada render reflete o último payload recebido.
+ */
+export interface PostDeployStatusInfo {
+  state: "working" | "waiting_motor" | "idle"
+  taskId?: string | null
+  batchId?: string | null
+  titulo?: string | null
+}
+
 /** Item derivado do badge informativo renderizado na faixa. */
 interface BadgeSemAtividadeItem {
   role: WorkerInfo["role"]
@@ -80,6 +98,8 @@ export interface AgentStatusStripProps {
   motorIsRunning?: boolean
   motorActivity?: MotorActivityInfo | null
   workers?: WorkerInfo[]
+  /** Bloco aditivo pós-deploy (task-p2-1397/2491); ausente = card em repouso. */
+  postDeploy?: PostDeployStatusInfo | null
 }
 
 function activityLabel(kind: MotorActivityInfo["kind"]): string {
@@ -88,6 +108,22 @@ function activityLabel(kind: MotorActivityInfo["kind"]): string {
   if (kind === "git") return "Realizando operações git"
   if (kind === "testing") return "Testando trabalho do desenvolvedor"
   return "Executando tarefa"
+}
+
+/** Frase EXATA exigida no estado de espera pelo repouso do motor. */
+const POS_DEPLOY_AGUARDANDO_MOTOR = "aguardando repouso do motor"
+
+/** Dizeres do card Pós Deploy sem verificações pendentes. */
+const POS_DEPLOY_SEM_TAREFAS = "sem tarefas pendentes"
+
+/** Rótulo acessível extra por estado do card Pós Deploy (aria-label). */
+function posDeployAriaLabel(info: PostDeployStatusInfo): string {
+  if (info.state === "working") return `Pós Deploy — verificando tarefa ${info.taskId ?? ""}`.trim()
+  if (info.state === "waiting_motor") {
+    const alvo = info.taskId ? `, próxima verificação da tarefa ${info.taskId}` : ""
+    return `Pós Deploy — parado com verificação pendente${alvo}; ${POS_DEPLOY_AGUARDANDO_MOTOR}`
+  }
+  return `Pós Deploy — em repouso; ${POS_DEPLOY_SEM_TAREFAS}`
 }
 
 function getAgentStatus(agentId: string, workers: WorkerInfo[]): AgentStatus {
@@ -115,7 +151,7 @@ function getAgentStatus(agentId: string, workers: WorkerInfo[]): AgentStatus {
   }
 }
 
-export default function AgentStatusStrip({ motorActive, motorIsRunning = false, motorActivity = null, workers = [] }: AgentStatusStripProps) {
+export default function AgentStatusStrip({ motorActive, motorIsRunning = false, motorActivity = null, workers = [], postDeploy = null }: AgentStatusStripProps) {
   const theme = useTheme()
   const isXs = useMediaQuery(theme.breakpoints.down("sm"))
   const isSm = useMediaQuery(theme.breakpoints.down("md"))
@@ -209,6 +245,12 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
         {agents.map((agent) => (
           <AgentStatusItem key={agent.id} agent={agent} compact={isXs || isSm} stacked={isSm} />
         ))}
+
+        {/* Card Pós Deploy (task-p2-1397/2491): mesmo layout/padrão dos cards
+            acima; o estado vem SEMPRE do payload postDeploy do motor — sem
+            estado local que envelheça. Ausente (payload antigo ou erro de
+            rede) degrada para idle, exibindo 'sem tarefas pendentes'. */}
+        <PostDeployCard info={postDeploy ?? null} compact={isXs || isSm} stacked={isSm} />
 
         {/* Badge informativo "Sem atividade há Xmin (retomada n/2)" — tarefa
             task-p2-panel-badge, subtarefa 3. Render SOMENTE quando algum worker
@@ -337,6 +379,171 @@ export default function AgentStatusStrip({ motorActive, motorIsRunning = false, 
         </Box>
       )}
     </Paper>
+  )
+}
+
+/**
+ * Card dedicado do Pós Deploy na faixa de status (task-p2-1397/2491).
+ *
+ * Mesmo layout/padrão dos cards de agente (`COCKPIT_AGENT_PANEL`), com três
+ * estados visuais derivados EXCLUSIVAMENTE do bloco `postDeploy` do payload
+ * do motor (polling `/motor-activity` e realtime `motor.activity.updated`):
+ *   - working: mostra a tarefa corrente em verificação (estado normal);
+ *   - idle: sem verificações pendentes → 'sem tarefas pendentes' (normal);
+ *   - waiting_motor: motor trabalhando + verificação pendente → COR CHAMATIVA
+ *     mostrando a próxima tarefa + a frase exata 'aguardando repouso do motor'.
+ */
+/** Estados visuais renderizados pelo card Pós Deploy. */
+type PosDeployVisualStateLike = "idle" | "working" | "waiting_motor"
+
+export function PostDeployCard({ info, compact, stacked = false }: {
+  info: PostDeployStatusInfo | null
+  compact: boolean
+  stacked?: boolean
+}) {
+  const theme = useTheme()
+  const isXs = useMediaQuery(theme.breakpoints.down("sm"))
+
+  // Payload ausente ou estado desconhecido degrada para o vazio normal —
+  // nenhuma suposição local sobre o que o pós-deploy está fazendo.
+  const state: PosDeployVisualStateLike = info?.state === "working" || info?.state === "waiting_motor"
+    ? info!.state
+    : "idle"
+  const taskCode = state !== "idle" && info?.taskId ? `#${info.taskId}` : null
+  const waiting = state === "waiting_motor"
+  const working = state === "working"
+  const ativo = working || waiting
+
+  return (
+    <Box
+      data-testid="agent-status-postdeploy"
+      data-state={state}
+      sx={{
+        display: "flex",
+        alignItems: "center",
+        gap: compact ? 0.75 : 1,
+        px: compact ? 1 : 1.25,
+        py: 0.5,
+        width: stacked ? "100%" : undefined,
+        borderRadius: `${COCKPIT_AGENT_PANEL.cardRadius}px`,
+        minWidth: 0,
+        maxWidth: "100%",
+        border: "1px solid",
+        borderColor: waiting ? COCKPIT_AGENT_PANEL.postDeployWaiting.border : "divider",
+        bgcolor: waiting ? COCKPIT_AGENT_PANEL.postDeployWaiting.background : (ativo ? "action.hover" : "background.default"),
+        transition: "all 0.2s ease"
+      }}
+      aria-label={`Pós Deploy — ${posDeployAriaLabel(info ?? { state: "idle" })}`}
+    >
+      {/* Ícone do pós-deploy com animação quando há atividade */}
+      <Box
+        sx={{
+          position: "relative",
+          width: 32,
+          height: 32,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          borderRadius: "50%",
+          bgcolor: ativo
+            ? (waiting ? COCKPIT_AGENT_PANEL.postDeployWaiting.dot : "success.main")
+            : "action.disabledBackground",
+          color: ativo && !waiting ? "white" : (waiting ? theme.palette.getContrastText(COCKPIT_AGENT_PANEL.postDeployWaiting.dot) : "text.disabled")
+        }}
+      >
+        <RocketLaunchRounded sx={{ fontSize: isXs ? 16 : 20 }} />
+        {working && (
+          <Box
+            sx={{
+              position: "absolute",
+              inset: -4,
+              borderRadius: "50%",
+              border: `2px solid ${theme.palette.success.main}`,
+              opacity: 0.4,
+              animation: "ripple 2s cubic-bezier(0.25, 0.46, 0.45, 0.94) infinite"
+            }}
+          />
+        )}
+      </Box>
+
+      {/* Texto do card */}
+      <Stack direction="column" spacing={0.25} sx={{ minWidth: 0, flex: 1 }}>
+        <Typography
+          variant="caption"
+          fontWeight={700}
+          data-testid="postdeploy-name"
+          sx={{
+            lineHeight: 1.2,
+            color: waiting ? COCKPIT_AGENT_PANEL.postDeployWaiting.color : "text.primary",
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis"
+          }}
+        >
+          Pós Deploy
+        </Typography>
+        {(waiting || working) && taskCode && (
+          <Typography
+            variant="caption"
+            data-testid={`agent-task-code-postdeploy`}
+            title={taskCode}
+            sx={{
+              fontSize: 10,
+              lineHeight: 1.1,
+              color: waiting ? COCKPIT_AGENT_PANEL.postDeployWaiting.color : "primary.main",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              fontWeight: 600,
+              display: "block",
+              minWidth: 0,
+              maxWidth: compact ? 120 : 180
+            }}
+          >
+            {taskCode}
+          </Typography>
+        )}
+        {/* Frase EXATA do estado de espera (critério de aceite). */}
+        {waiting && (
+          <Typography
+            variant="caption"
+            data-testid="postdeploy-waiting-message"
+            sx={{
+              fontSize: 10,
+              lineHeight: 1.1,
+              fontWeight: 700,
+              color: COCKPIT_AGENT_PANEL.postDeployWaiting.color,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis"
+            }}
+          >
+            {POS_DEPLOY_AGUARDANDO_MOTOR}
+          </Typography>
+        )}
+        {!ativo && (
+          <Typography
+            variant="caption"
+            data-testid="postdeploy-idle-message"
+            sx={{ fontSize: 10, lineHeight: 1.1, color: "text.disabled" }}
+          >
+            {POS_DEPLOY_SEM_TAREFAS}
+          </Typography>
+        )}
+      </Stack>
+
+      {/* Indicador de atividade — âmbar forte no estado de espera */}
+      <Box
+        sx={{
+          width: 8,
+          height: 8,
+          borderRadius: "50%",
+          bgcolor: waiting ? COCKPIT_AGENT_PANEL.postDeployWaiting.dot : (working ? "success.main" : "text.disabled"),
+          flexShrink: 0
+        }}
+        aria-hidden="true"
+      />
+    </Box>
   )
 }
 

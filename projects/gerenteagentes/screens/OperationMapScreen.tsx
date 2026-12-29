@@ -28,7 +28,7 @@ import TarefaForm, { type TarefaFormFuncionalidade, type TarefaFormValues } from
 import OperationMapCanvas from "./OperationMapCanvas"
 import { capacityWaitMessage, capacityWaitSeverity, recoveryEligibilityLabel, RecoveryEligibilityTooltipContent, type CapacityWaitProjection, type FiltrosMapa, type FlowTask, type MotorActivity, type RecoveryEligibility } from "./TaskFlowMap"
 import type { TipoFuncionalidadeResumo } from "./taskFlowHelpers"
-import AgentStatusStrip, { type AgentStatusStripProps } from "./AgentStatusStrip"
+import AgentStatusStrip, { type AgentStatusStripProps, type PostDeployStatusInfo } from "./AgentStatusStrip"
 import CockpitTelemetryBar from "./CockpitTelemetryBar"
 import { SUBTASK_STATUS_OPTIONS, TASK_STATUS_EXECUTING, TASK_STATUS_FINAIS, TASK_STATUS_PAUSABLE, TASK_STATUS_STARTABLE, taskStatusColor, taskStatusLabel } from "../src/shared/task-statuses"
 import { montarOpcoesDependencia } from "../src/shared/tarefa-dependencia-opcoes"
@@ -44,6 +44,26 @@ import { REVIEW_PENALIDADES, type CalibracaoRevisaoItem, type CalibracaoRevisaoP
 import { formatarPercent } from "../api/calibracao-modelos"
 
 export const componentId = "gerenteagentes-operation-map"
+
+/**
+ * Normaliza o bloco ADITIVO `postDeploy` (task-p2-1397/2491) que chega pelo
+ * GET /motor-activity e pelo payload realtime motor.activity.updated. Só
+ * aceita os três estados conhecidos; qualquer outra forma vira null e o card
+ * degrada para 'sem tarefas pendentes' (payload antigo ou dado inválido não
+ * inventam estado). Campos opcionais são preservados quando presentes.
+ */
+function normalizePostDeployPayload(value: unknown): PostDeployStatusInfo | null {
+  if (!value || typeof value !== "object") return null
+  const raw = value as Record<string, unknown>
+  if (raw.state !== "working" && raw.state !== "waiting_motor" && raw.state !== "idle") return null
+  const texto = (v: unknown): string | null => (typeof v === "string" ? v : null)
+  return {
+    state: raw.state,
+    taskId: texto(raw.taskId),
+    batchId: texto(raw.batchId),
+    titulo: texto(raw.titulo),
+  }
+}
 
 /**
  * Formata médias numéricas do painel de calibração (score, rodadas/tarefa).
@@ -491,6 +511,9 @@ export default function OperationMapScreen() {
   const [motorIsRunning, setMotorIsRunning] = useState(false)
   const [motorActivity, setMotorActivity] = useState<AgentStatusStripProps["motorActivity"]>(null)
   const [workers, setWorkers] = useState<AgentStatusStripProps["workers"]>([])
+  // Estado pós-deploy do card da faixa (task-p2-1397/2491): única fonte é o
+  // payload do motor (polling + realtime); sem estado derivado local.
+  const [postDeploy, setPostDeploy] = useState<PostDeployStatusInfo | null>(null)
   const [operationalFeed, setOperationalFeed] = useState<import("../api/operational-feed").OperationalFeedItem[]>([])
   const [feedRealtime, setFeedRealtime] = useState<"connecting" | "open" | "closed">("closed")
   const [feedRecovered, setFeedRecovered] = useState(false)
@@ -602,11 +625,16 @@ export default function OperationMapScreen() {
           activity?: { kind: "testing" | "worktree" | "git" | "deploying" | "executing"; message: string; taskIds: string[] } | null
         }
         workers?: AgentStatusStripProps["workers"]
+        postDeploy?: AgentStatusStripProps["postDeploy"] | null
       }>("GET", "/gerenteagentes/motor-activity", { auth: "access" })
       setMotorActive(result.motor?.isActive ?? true)
       setMotorIsRunning(result.motor?.isRunning ?? false)
       setMotorActivity(result.motor?.activity ?? null)
       setWorkers(result.workers ?? [])
+      // Bloco aditivo pós-deploy (task-p2-1397/2491): o card da faixa lê só
+      // este estado — nenhuma derivação local; payloads antigos sem o bloco
+      // degradam para null e o card exibe 'sem tarefas pendentes'.
+      setPostDeploy(normalizePostDeployPayload(result.postDeploy))
     } catch {
       setMotorIsRunning(false)
       setMotorActivity(null)
@@ -824,6 +852,9 @@ export default function OperationMapScreen() {
                 : null,
             )
             setWorkers(Array.isArray(payload.workers) ? payload.workers as AgentStatusStripProps["workers"] : [])
+            // Realtime propaga início/fim/pausa do pós-deploy no MESMO evento
+            // motor.activity.updated (assinatura inclui postDeploy, subtarefa 2).
+            setPostDeploy(normalizePostDeployPayload((payload as { postDeploy?: unknown }).postDeploy))
             return
           }
           // Atualiza lista de tarefas conforme o tipo de evento
@@ -1911,7 +1942,7 @@ export default function OperationMapScreen() {
     {/* Camada 2d — barra de telemetria do cockpit (topo), com dados reais já expostos pela API do motor. */}
     <CockpitTelemetryBar motorActive={motorActive} connection={mapRealtime} {...telemetriaMapa} monitorActive={monitorActive} bulkAction={bulkAction} onPauseMotor={() => void bulk("pause-all")} onResumeMotor={() => void bulk("resume-all")} onPauseMonitor={() => void bulkMonitor("pause")} onResumeMonitor={() => void bulkMonitor("resume")} />
     {/* Faixa de status dos agentes */}
-    <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} />
+    <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} postDeploy={postDeploy} />
     {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
     <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} timezone={timezone} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
     <OperationalFeedPanel items={operationalFeed} connection={feedRealtime} recovered={feedRecovered} onSelectTask={openTask} timezone={timezone} />

@@ -276,6 +276,18 @@ export const COCKPIT_AGENT_PANEL = {
   pillRadius: COCKPIT_SURFACE.radius.pill,
   /** Largura de quebra da proposta: em ≤900px os cards viram coluna única. */
   narrowBreakpointPx: 900,
+  /**
+   * Card Pós Deploy — estado 'waiting_motor' (motor trabalhando + verificação
+   * pendente): cor chamativa para dar visibilidade à próxima tarefa retida.
+   * Âmbar forte sobre fundo âmbar suave; contraste preserva a leitura da
+   * fonte branca/primária do cockpit (tarefa task-p2-1397/2491).
+   */
+  postDeployWaiting: {
+    color: "#FFB300",
+    background: "rgba(255, 179, 0, 0.16)",
+    border: "#FFB300",
+    dot: "#FF8F00",
+  },
 } as const
 
 /* ==========================================================================
