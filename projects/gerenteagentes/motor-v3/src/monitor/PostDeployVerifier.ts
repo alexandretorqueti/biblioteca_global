@@ -24,7 +24,10 @@ import type { OperationLogger, OperationOutcome, OperationPhase } from '../comma
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import type { PostDeploySessionTarget } from '../shared/postDeploySessionProbe.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
-import { isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery } from '../shared/motorIdlePredicate.js'
+import {
+  isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery,
+  postDeployRequiresIdleQuery as sharedPostDeployRequiresIdleQuery,
+} from '../shared/motorIdlePredicate.js'
 import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
@@ -1250,9 +1253,10 @@ export class PostDeployVerifier {
       // estado visível) com reasonCode 'postdeploy_pipeline_busy'. Retomada é
       // level-triggered: a mensagem reemitida volta a ser consumida e
       // re-checa este gate; bootScan/resumePendingRetries cobrem crashes —
-      // nenhum timer novo. Flag reversível sem deploy:
-      // motor.postdeploy.require_idle=false desliga o gate (comportamento
-      // histórico); falha de leitura NUNCA trava o claim (fail-open).
+      // nenhum timer novo. Flag reversível sem deploy (chave canônica em
+      // src/shared/motorIdlePredicate.ts, fonte POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY):
+      // desligada ⇒ gate ignorado (comportamento histórico); falha de leitura
+      // NUNCA trava o claim (fail-safe ligado).
       preLogStage = 'pipeline_idle'
       if (!await this.pipelineIsIdleForPostDeploy()) {
         await this.reemitLaneFull(message, { reasonCode: 'postdeploy_pipeline_busy' })
@@ -4554,32 +4558,22 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Gate pipeline_idle (task-p2-1385/2465): flag reversível SEM deploy.
-   * chave `motor.postdeploy.require_idle` em motor_configuracoes: ausente ⇒
-   * LIGADO por default (fail-safe — comportamento novo é o padrão); valor
-   * false/0/'false'/'0' ⇒ DESLIGADO (comportamento histórico). Mesma semântica
-   * e mesmo padrão fail-open de isActive(). Falha de leitura NUNCA trava o
-   * claim: assume ligado e segue para a checagem do predicado canônico.
+   * Gate pipeline_idle (task-p2-1385/2465): flag reversível SEM deploy,
+   * lida da fonte ÚNICA compartilhada (`postDeployRequiresIdleQuery` /
+   * `POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY` em src/shared/motorIdlePredicate.ts —
+   * o SQL literal da chave vive ONLY lá). Semântica preservada bit-a-bit do
+   * reader histórico: ausente ⇒ LIGADO por default (fail-safe — comportamento
+   * novo é o padrão); false/0/'false'/'0' ⇒ DESLIGADO (comportamento
+   * histórico). Falha de leitura NUNCA trava o claim: assume ligado e segue
+   * para a checagem do predicado canônico.
+   *
+   * task-p2-1401 subtarefa: delega à fonte ÚNICA compartilhada
+   * (`postDeployRequiresIdleQuery` em src/shared/motorIdlePredicate.ts), que é
+   * também consumida pelo PostDeployYieldReconciler — a mesma decisão vale para
+   * o gate de início E para a lane de pausa do pós-deploy. Sem SQL duplicado.
    */
   private async postDeployRequiresIdleFlagEnabled(): Promise<boolean> {
-    try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { valor: boolean | number | string | null }>>(
-        `SELECT valor FROM motor_configuracoes WHERE chave = 'motor.postdeploy.require_idle' LIMIT 1`,
-      )
-      const value = rows[0]?.valor
-      if (value == null) return true // Ausente ⇒ LIGADO por default (fail-safe)
-      if (typeof value === 'boolean') return value !== false ? Boolean(value) : false
-      if (typeof value === 'number') return value !== 0 && !Number.isNaN(value) ? true : false
-      const normalized = String(value).trim().toLowerCase()
-      if (normalized === '' || normalized === 'true' || normalized === '1') return true
-      if (normalized === 'false' || normalized === '0') return false
-      // Valor fora do vocabulário esperado: mantém o default fail-safe (ligado).
-      console.warn(`[PostDeployVerifier] Flag motor.postdeploy.require_idle com valor inesperado (${String(value)}); assumindo ligada.`)
-      return true
-    } catch (error) {
-      console.warn('[PostDeployVerifier] Falha ao verificar flag require_idle:', error instanceof Error ? error.message : String(error))
-      return true // Em caso de erro, assume ligado — a checagem abaixo decide.
-    }
+    return sharedPostDeployRequiresIdleQuery(this.pool)
   }
 
   /** O pipeline está em repouso para o pós-deploy? Predicado canônico compartilhado com DeployRepository.isMotorIdle(). */

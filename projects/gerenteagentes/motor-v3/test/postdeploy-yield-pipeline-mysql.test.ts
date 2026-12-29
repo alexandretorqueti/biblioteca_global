@@ -42,7 +42,11 @@ import type { MonitorHumanNotifier } from '../src/monitor/HumanNotifier.js'
  * (d) linha terminal ('consistent') → nunca tocada;
  * (e) reconciler nunca lança em erro de banco (tick/reconcile fail-safe);
  * (f) idempotência entre ciclos: pausa vigente no outbox (pendente ainda não
- *     amadurecida) → segundo ciclo não re-abort nem duplica reemissão.
+ *     amadurecida) → segundo ciclo não re-abort nem duplica reemissão;
+ * (i-j) task-p2-1401 subtarefa — gate `motor.postdeploy.require_idle` na lane de
+ *     PAUSA: desligada ⇒ reconciler NÃO cede mesmo com pipeline ocupado; ligada/
+ *     ausente ⇒ fluxo atual preservado bit-a-bit; falha de leitura da flag ⇒
+ *     fail-safe ligado (cede normalmente).
  */
 
 const CONSISTENT = 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.'
@@ -58,6 +62,36 @@ const TEST_GATE_JOBS_DDL = `CREATE TABLE \`test_gate_jobs\` (
   \`created_at\` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (\`id\`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+
+/** Flag persistida em motor_configuracoes (mesmo padrão CAST AS JSON da suíte gate-pipeline-idle). */
+const REQUIRE_IDLE_FLAG = 'motor.postdeploy.require_idle'
+async function setRequireIdleFlag(pool: Pool, valorJson: string | null): Promise<void> {
+  if (valorJson === null) {
+    await pool.query(`DELETE FROM motor_configuracoes WHERE chave = ?`, [REQUIRE_IDLE_FLAG])
+    return
+  }
+  await pool.query(
+    `INSERT INTO motor_configuracoes (chave, tipo, valor, valor_padrao, regra_validacao, descricao)
+     VALUES (?, 'boolean', CAST(? AS JSON), CAST('true' AS JSON), 'booleano', 'teste yield require_idle task-p2-1401')
+     ON DUPLICATE KEY UPDATE valor = CAST(? AS JSON)`,
+    [REQUIRE_IDLE_FLAG, valorJson, valorJson],
+  )
+}
+
+/** mysql2-like com a flag ilegível (tabela fora do scratch) e o resto real. */
+function createPoolWithBrokenFlagRead(realPool: Pool): { pool: Pool; brokenQueries: number[] } {
+  const brokenQueries: number[] = []
+  const wrapper = {
+    query: vi.fn(async (rawSql: string, rawParams?: unknown[]) => {
+      if (String(rawSql).toLowerCase().includes("'motor.postdeploy.require_idle'")) {
+        brokenQueries.push(1)
+        throw Object.assign(new Error('Table missing'), { code: 'ER_NO_SUCH_TABLE', errno: 1146 })
+      }
+      return await realPool.query(rawSql as never, rawParams as never) as never
+    }),
+  } as unknown as Pool & { query: ReturnType<typeof vi.fn> }
+  return { pool: wrapper, brokenQueries }
+}
 
 /** motor_queue_leadership: lease do reconciler (tryAcquireIntegrationLease) — mesmo DDL dos testes de claim. */
 const LEADERSHIP_DDL = `CREATE TABLE IF NOT EXISTS \`motor_queue_leadership\` (
@@ -146,6 +180,8 @@ describe('postdeploy yield por reativação do pipeline (task-p2-1385 subtarefa 
     await pool.query(`DELETE FROM task_runtime_facts`)
     await pool.query(`DELETE FROM test_gate_jobs`)
     await pool.query(`DELETE FROM motor_queue_leadership`)
+    // Flag fora do vocabulário por default a cada teste (ausente ⇒ LIGADO fail-safe).
+    await setRequireIdleFlag(pool, null)
   })
 
   let gen = 0
@@ -453,6 +489,89 @@ describe('postdeploy yield por reativação do pipeline (task-p2-1385 subtarefa 
     const pv = await getVerification(batchId)
     expect(pv?.status).toBe('running') // sessão terminou: quem decide é o resgate de veredito, não o yield
     expect(await getYieldOutboxRows(batchId)).toHaveLength(0)
+  })
+
+  // ── (i) task-p2-1401: flag DESLIGADA + pipeline ocupado ⇒ NÃO cede nada ──
+  it('(i) require_idle=false + pipeline ocupado: reconciler não pausa nem loga anything', async () => {
+    const batchId = 'deploy-yield-flag-off'
+    await seedBatch(batchId)
+    await seedRunningVerification(batchId, 'sk-yield-flagoff')
+    await seedLiveLease(batchId, 40) // idade > grace — se a lane pausasse, abortaria
+    await makePipelineBusy()
+    await setRequireIdleFlag(pool, 'false')
+
+    const { verifier, events, abortSession } = buildVerifier({ consoleModes: { 'sk-yield-flagoff': 'alive' } })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const reconciler = new PostDeployYieldReconciler(pool, verifier, {
+        intervalMs: 60_000, graceMs: 300_000, instanceIdOverride: 'yield-test-i',
+      })
+      const result = await reconciler.reconcile()
+
+      // Short-circuit ANTES de contar candidatas (flag desligada ⇒ zero trabalho).
+      expect(result).toEqual({ candidates: 0, yieldedProjects: [] })
+      // Zero yield/abort/pausa de qualquer espécie.
+      expect(abortSession).not.toHaveBeenCalled()
+      expect(events.record.mock.calls.some(c => String(c[1]) === 'postdeploy_yielded_pipeline_busy')).toBe(false)
+      expect(await getYieldOutboxRows(batchId)).toHaveLength(0)
+      // Nada tocado no estado persistido: verificação segue running com lease viva.
+      const pv = await getVerification(batchId)
+      expect(pv?.status).toBe('running')
+      expect(pv?.retry_count).toBe(0)
+      expect(await countLeases(batchId)).toBe(1)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  // ── (j) task-p2-1401: flag LIGADA explicitamente ⇒ cede como hoje ──
+  it('(j) require_idle=true explícito + pipeline ocupado: comportamento atual preservado', async () => {
+    const batchId = 'deploy-yield-flag-on'
+    await seedBatch(batchId)
+    await seedRunningVerification(batchId, 'sk-yield-flagon')
+    await seedLiveLease(batchId, 40)
+    await makePipelineBusy()
+    await setRequireIdleFlag(pool, 'true')
+
+    const { verifier, abortSession } = buildVerifier({ consoleModes: { 'sk-yield-flagon': 'alive' } })
+    const reconciler = new PostDeployYieldReconciler(pool, verifier, {
+      intervalMs: 60_000, graceMs: 300_000, instanceIdOverride: 'yield-test-j',
+    })
+    const result = await reconciler.reconcile()
+
+    expect(result.candidates).toBe(1)
+    expect(result.yieldedProjects).toEqual(['test-project'])
+    expect(abortSession).toHaveBeenCalledTimes(1)
+    const pv = await getVerification(batchId)
+    expect(pv?.status).toBe('pending') // pausada (não é falha): retry_count intacto.
+    expect(await getYieldOutboxRows(batchId)).toHaveLength(1)
+  })
+
+  // ── (k) task-p2-1401: leitura da flag FALHA ⇒ fail-safe LIGADO (cede) ──
+  it('(k) require_idle ilegível + pipeline ocupado: fail-safe ligado — cede normalmente', async () => {
+    const batchId = 'deploy-yield-flagerr'
+    await seedBatch(batchId)
+    await seedRunningVerification(batchId, 'sk-yield-flagerr')
+    await seedLiveLease(batchId, 40)
+    await makePipelineBusy()
+
+    const { pool: brokenPool } = createPoolWithBrokenFlagRead(pool)
+    const seen: string[] = []
+    const verifierStub = {
+      yieldRunningForPipeline: async () => { seen.push('yield'); return { yielded: 1 } },
+    }
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const reconciler = new PostDeployYieldReconciler(brokenPool, verifierStub, { instanceIdOverride: 'yield-test-k' })
+      const result = await reconciler.reconcile()
+
+      // Falha de leitura NÃO vira desligado: assume ligada e segue o fluxo atual.
+      expect(result.candidates).toBe(1)
+      expect(seen).toEqual(['yield'])
+      expect(warnSpy).toHaveBeenCalled() // falha logada (fail-safe visível).
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 
   // ── (h) chave de claim do reconciler (contrato de lease por projeto) ──
