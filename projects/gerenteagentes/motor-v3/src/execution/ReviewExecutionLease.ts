@@ -143,7 +143,9 @@ export interface ReviewProjectCapacityDecision {
   limit: number
   /** Subtarefas ativas do projeto (running/delivered/verifying), excluída a revisada. */
   activeSubtasks: number
-  /** Leases phase='review' vivos do projeto, excluída a própria subtarefa. */
+  /** Leases de revisão vivos do projeto (`phase IN ('review','plan_review')` —
+ * task-p2-1398 subtarefa 1: o revisor de plano ocupa slot do projeto na mesma
+ * janela), excluída a própria subtarefa. */
   activeReviews: number
 }
 
@@ -177,7 +179,7 @@ export async function reviewProjectCapacityDecision(
        (SELECT COUNT(*) FROM motor_active_executions e
           INNER JOIN tarefas t ON t.id = e.tarefa_id
           INNER JOIN projetos_captados p ON p.id = t.projeto_id
-         WHERE p.slug = ? AND e.phase = 'review' AND e.expires_at > NOW()
+         WHERE p.slug = ? AND e.phase IN ('review', 'plan_review') AND e.expires_at > NOW()
            AND e.subtarefa_id <> ?) AS active_reviews`,
     [input.projectSlug, input.subtaskId, input.projectSlug, input.subtaskId],
   ) as [unknown, unknown]

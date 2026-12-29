@@ -173,7 +173,7 @@ describe('revisão habilitada + projeto sem vaga → fail-open review_capacity_w
     expect(createSession).not.toHaveBeenCalled()
     const countQuery = db.calls.find(c => /AS active_subtasks/.test(c.sql))!
     const normalized = countQuery.sql.replace(/\s+/g, ' ')
-    expect(normalized).toContain("e.phase = 'review'")
+    expect(normalized).toContain("e.phase IN ('review', 'plan_review')")
     expect(normalized).toContain('e.expires_at > NOW()')
     // Predicado de exclusão da própria entrega revisada (a sessão revisora herda
     // a vaga da própria subtarefa — sem isso, max=1 nunca revisaria nada).
