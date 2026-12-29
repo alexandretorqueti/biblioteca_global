@@ -633,7 +633,6 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
 
   async persistAnalysis(taskId: string, executionId: string, outcome: AnalysisOutcome): Promise<void> {
     const connection = await this.pool.getConnection()
-    let createdSubtaskIds: number[] = []
     let committedTaskId: number | null = null
     // task-p2-1298/2212 (B6): fatos de histórico pendentes de projeção
     // realtime (history.entry.created) — enfileirados dentro do tx,
@@ -856,68 +855,46 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         )
         await this.realtime.append(connection, databaseTaskId, before, { after: 'closed' })
       } else {
+        // Funcionalidade 9 (revisao-de-plano-analista), task-p2-1400/2485 —
+        // DRAFT do plano. O outcome.kind==='plan' NÃO materializa mais as
+        // subtarefas aqui: grava-se UMA linha em `task_plan_reviews` com o JSON
+        // canônico do plano recebido do analista ({subtasks, coverage} — o tipo
+        // AnalysisOutcome(kind='plan') expõe exatamente esses dois campos e o
+        // coverage embute os requirements; não há campo 'estrategia' separado no
+        // contrato vigente). veredito/materializado_em/consumido_em ficam NULL:
+        // a própria existência de uma linha sem materializado_em É o fato de
+        // "plano pendente de revisão".
+        //
+        // ESTADO PENDENTE COERENTE (decisão registrada nesta subtarefa):
+        // nenhum DerivedTaskStatus novo e nenhum espelho em task_runtime_facts
+        // são necessários. Enquanto o claim de análise está ativo, o resolver já
+        // deriva 'analyzing' (analysis_started_at setado + zero subtarefas); após
+        // releaseAnalysisClaim deriva 'planned'. Ambos os status existem hoje na
+        // UI/realtime, nenhuma transição nova é emitida neste ponto (diff puro)
+        // e nada quebra. Quem consome o draft (parecer validado → materialização,
+        // subtarefas 3/4 da mesma funcionalidade) é dona da virada para 'ready'
+        // e do dispatch canônico subsequente.
         await supersedePendingClarificationCheckpoints(connection, databaseTaskId)
-        const [existing] = await connection.query<RowDataPacket[]>(
-          'SELECT id FROM subtarefas WHERE tarefa_id = ? LIMIT 1 FOR UPDATE', [databaseTaskId],
+        const [existingDraft] = await connection.query<RowDataPacket[]>(
+          `SELECT id FROM task_plan_reviews WHERE tarefa_id = ? AND analysis_execution_id = ? LIMIT 1 FOR UPDATE`,
+          [databaseTaskId, executionId],
         )
-        if (existing.length === 0) {
-          const ids = new Map<number, number>()
-          for (const subtask of outcome.subtasks) {
-            const [result] = await connection.query<ResultSetHeader>(
-              `INSERT INTO subtarefas
-                (tarefa_id, seq, titulo, scope, acceptance_criteria, deliverables, requirements_covered, depends_on_subtask_ids, completion_kind, status, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW(), NOW())`,
-              [databaseTaskId, subtask.seq, subtask.titulo, subtask.scope,
-                JSON.stringify(subtask.acceptanceCriteria), JSON.stringify(subtask.deliverables),
-                JSON.stringify(subtask.requirementsCovered), JSON.stringify([]), subtask.completionKind],
-            )
-            ids.set(subtask.seq, result.insertId)
-            createdSubtaskIds.push(result.insertId)
-            if (subtask.completionKindInference) {
-              const [eventoResult] = await connection.query<ResultSetHeader>(
-                `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
-                 VALUES (?, ?, 'completion_kind_inferred', 'motor-v3', 'motor', ?, NOW())`,
-                [databaseTaskId, taskId, JSON.stringify({
-                  subtask: { seq: subtask.seq, titulo: subtask.titulo },
-                  completionKind: subtask.completionKind,
-                  reason: subtask.completionKindInference.reason,
-                })],
-              )
-              // task-p2-1298/2212 (B6): projeção realtime do fato já persistido
-              // — agendada para após o commit (best-effort).
-              if (eventoResult?.insertId != null) {
-                pendingHistoryProjections.push({
-                  insertId: Number(eventoResult.insertId),
-                  taskId: databaseTaskId,
-                  tarefaExternalId: taskId,
-                  evento: 'completion_kind_inferred',
-                  ator: 'motor-v3',
-                  origem: 'motor',
-                  payload: {
-                    subtask: { seq: subtask.seq, titulo: subtask.titulo },
-                    completionKind: subtask.completionKind,
-                    reason: subtask.completionKindInference.reason,
-                  },
-                })
-              }
-            }
-          }
-          for (const subtask of outcome.subtasks) {
-            const dependencyIds = subtask.dependsOn.map(seq => ids.get(seq)).filter((id): id is number => Boolean(id))
-            await connection.query(
-              `UPDATE subtarefas SET depends_on_subtask_id = ?, depends_on_subtask_ids = ?
-               WHERE tarefa_id = ? AND seq = ?`,
-              [dependencyIds[0] ?? null, JSON.stringify(dependencyIds), databaseTaskId, subtask.seq],
-            )
-          }
-          await connection.query('UPDATE tarefas SET plan_coverage = ? WHERE id = ?', [JSON.stringify(outcome.coverage), databaseTaskId])
-          const afterPlan = 'ready' as const
-          for (const subtaskId of createdSubtaskIds) {
-            await this.realtime.append(connection, databaseTaskId, before, {
-              type: 'subtask.created', subtaskId, subtaskStatus: 'pending', after: before,
-            })
-          }
-          await this.realtime.append(connection, databaseTaskId, before, { after: afterPlan })
+        if (existingDraft.length === 0) {
+          await connection.query(
+            `INSERT INTO task_plan_reviews (tarefa_id, analysis_execution_id, plano_do_analista, criado_em)
+             VALUES (?, ?, ?, NOW())`,
+            [databaseTaskId, executionId, JSON.stringify({ subtasks: outcome.subtasks, coverage: outcome.coverage })],
+          )
+          console.log(`[persistAnalysis] plan_draft_persisted ${JSON.stringify({ taskId: databaseTaskId, externalId: taskId, executionId, nSubtasks: outcome.subtasks.length })}`)
+        } else {
+          // Idempotência do branch — adaptação da guarda antiga
+          // 'existing subtasks → não recria': replay/retentativa com o MESMO
+          // analysis_execution_id reaproveita o draft existente em vez de
+          // duplicar. A UNIQUE uk_task_plan_reviews_tarefa_execucao garantiria a
+          // mesma coisa no nível de linha; o SELECT explícito apenas evita que o
+          // fluxo dependa do ER_DUP_ENTRY para funcionar. Um draft já
+          // materializado/consumido NÃO é reaberto nem sobrescrito aqui.
+          console.log(`[persistAnalysis] plan_draft_reused ${JSON.stringify({ taskId: databaseTaskId, externalId: taskId, executionId })}`)
         }
       }
       await connection.commit()
