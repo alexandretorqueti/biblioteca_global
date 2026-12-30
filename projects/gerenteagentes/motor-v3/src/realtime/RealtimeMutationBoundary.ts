@@ -412,7 +412,7 @@ export class RealtimeMutationBoundary {
         [input.taskId],
       ) as [RowDataPacket[], unknown]
       const perTaskSeq = Number(sequenceRows[0]?.next_seq ?? 1)
-      const createdAt = input.occurredAt ?? new Date().toISOString()
+      const createdAt = mysqlDateTimeValue(input.occurredAt ?? new Date().toISOString())
       const payload = { ...input.payload, managedProjectId: identity ? Number(identity.projeto_id) : input.payload.managedProjectId ?? null }
       await connection.query<ResultSetHeader>(
         `INSERT INTO realtime_event_outbox
@@ -425,7 +425,7 @@ export class RealtimeMutationBoundary {
       return {
         eventId: input.eventId, taskId: input.taskId, sourceTaskId: input.sourceTaskId,
         projectId: this.realtimeTenantProjectId, subtaskId: null, type: input.type,
-        previousStatus: null, status: null, payload, perTaskSeq, createdAt,
+        previousStatus: null, status: null, payload, perTaskSeq, createdAt: createdAt ?? new Date().toISOString(),
       }
     } finally {
       connection.release()
@@ -529,4 +529,23 @@ export type RealtimeMutationQueryable = Pool | PoolConnection | SqlQueryable
 export function deployDiagnosticsEventId(diagnostics: { canStart: boolean; pendingRequests: number; reasons: string[] }): string {
   const hash = createHash('sha256').update(JSON.stringify(diagnostics.reasons.map(String))).digest('hex').slice(0, 16)
   return `diag:${diagnostics.canStart ? 1 : 0}:${Number(diagnostics.pendingRequests ?? 0)}:${hash}`
+}
+
+/**
+ * task-p2-1402/2498 — MySQL 8.4 (host real) rejeita ISO-8601 com `T`/`Z` em
+ * coluna TIMESTAMP sob STRICT_TRANS_TABLES (`Incorrect datetime value`), e a
+ * projeção `history.entry.created` morria silenciosamente no catch best-effort
+ * do chamador. Converte para o formato canônico `YYYY-MM-DD HH:MM:SS(.sss)`
+ * (UTC do servidor, mesmo instante); valores já compatíveis passam intactos.
+ */
+export function mysqlDateTimeValue(value: string | Date | null | undefined): string | null {
+  if (value == null) return null
+  const iso = value instanceof Date ? value.toISOString() : String(value)
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d{1,6})?(Z|[+-]\d{2}:?\d{2})?$/.exec(iso.trim())
+  if (!match) return iso
+  const [, date, time, frac, zone] = match
+  if (!zone || zone === 'Z') return `${date} ${time}${frac ?? ''}`
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return `${date} ${time}${frac ?? ''}`
+  return `${parsed.getUTCFullYear()}-${String(parsed.getUTCMonth() + 1).padStart(2, '0')}-${String(parsed.getUTCDate()).padStart(2, '0')} ${parsed.toISOString().slice(11, 23)}`
 }

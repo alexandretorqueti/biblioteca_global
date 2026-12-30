@@ -26,6 +26,7 @@ import {
 } from '../setup/SetupGateRecovery.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { isDeepEqualJson, normalizePlanSubtasks, normalizeRequirementIds, type PlanReviewRegistration } from '../review/planReviewMaterialization.js'
+import { formatPlanReviewChatMessage, type PlanReviewStructuredDiff } from '../review/planReviewDiff.js'
 import { applyVerificationRouting, insertVerificationChatMessage, type VerificationRoutingResult } from './VerificationRouting.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS } from '../shared/capacityWait.js'
 import { evaluateDeployDrain, integrationQueueFlagFromConfigRows, isDeploySwapWindowActive } from '../deploy/DeployDrainPolicy.js'
@@ -1182,8 +1183,23 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         veredito: string | null
         plano_revisado: unknown
         materializado_em: unknown
+        // task-p2-1402/2498 — colunas de auditoria (0153+0155): fonte da verdade
+        // quando o parecer foi gravado por outra sessão (retomada pós-crash).
+        modelo: string | null
+        provider: string | null
+        sessao_id: string | null
+        diff_json: unknown
+        subtarefas_antes: number | null
+        subtarefas_depois: number | null
+        skip_assinatura: string | null
+        duracao_ms: number | null
+        prompt_execucao_id: number | null
+        justificativas: string | null
+        motivo_rejeicao: string | null
       }>>(
-        `SELECT r.id, r.tarefa_id, r.plano_do_analista, r.veredito, r.plano_revisado, r.materializado_em
+        `SELECT r.id, r.tarefa_id, r.plano_do_analista, r.veredito, r.plano_revisado, r.materializado_em,
+                r.modelo, r.provider, r.sessao_id, r.diff_json, r.subtarefas_antes, r.subtarefas_depois,
+                r.skip_assinatura, r.duracao_ms, r.prompt_execucao_id, r.justificativas, r.motivo_rejeicao
            FROM task_plan_reviews r
            INNER JOIN tarefas t ON t.id = r.tarefa_id
           WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
@@ -1219,6 +1235,21 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       // --- 1) Registrar o parecer (só de NULL→valor; nunca reabre parecer gravado). ---
       let veredito = draft.veredito
       let effectivePlan: Record<string, unknown> | null = null
+      // Fonte da verdade para chat/evento: em retomada SEM registration, as
+      // colunas já gravadas; com registration, a linha consolidada pós-UPDATE.
+      let auditRow: {
+        modelo: string | null; provider: string | null; sessaoId: string | null
+        diff: PlanReviewStructuredDiff | null; subtarefasAntes: number | null; subtarefasDepois: number | null
+        skipAssinatura: string | null; duracaoMs: number | null; promptExecucaoId: number | null
+        justificativas: string | null; motivoRejeicao: string | null
+      } = {
+        modelo: draft.modelo ?? null, provider: draft.provider ?? null, sessaoId: draft.sessao_id ?? null,
+        diff: parseJsonColumn(draft.diff_json) as PlanReviewStructuredDiff | null,
+        subtarefasAntes: draft.subtarefas_antes ?? null, subtarefasDepois: draft.subtarefas_depois ?? null,
+        skipAssinatura: draft.skip_assinatura ?? null, duracaoMs: draft.duracao_ms ?? null,
+        promptExecucaoId: draft.prompt_execucao_id ?? null,
+        justificativas: draft.justificativas ?? null, motivoRejeicao: draft.motivo_rejeicao ?? null,
+      }
       if (registration) {
         const line = registration.line
         if (line.veredito != null) {
@@ -1230,17 +1261,47 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
                     provider = COALESCE(provider, ?),
                     sessao_id = COALESCE(sessao_id, ?),
                     justificativas = COALESCE(justificativas, ?),
-                    motivo_rejeicao = COALESCE(motivo_rejeicao, ?)
+                    motivo_rejeicao = COALESCE(motivo_rejeicao, ?),
+                    diff_json = COALESCE(diff_json, CAST(? AS JSON)),
+                    subtarefas_antes = COALESCE(subtarefas_antes, ?),
+                    subtarefas_depois = COALESCE(subtarefas_depois, ?),
+                    skip_assinatura = COALESCE(skip_assinatura, ?),
+                    duracao_ms = COALESCE(duracao_ms, ?),
+                    prompt_execucao_id = COALESCE(prompt_execucao_id, ?)
               WHERE id = ? AND veredito IS NULL`,
             [line.planoRevisadoJson, line.veredito, line.modelo, line.provider,
-              line.sessaoId, line.justificativas, line.motivoRejeicao, draftId],
+              line.sessaoId, line.justificativas, line.motivoRejeicao,
+              line.diffJson, line.subtarefasAntes, line.subtarefasDepois,
+              line.skipAssinatura, line.duracaoMs, line.promptExecucaoId, draftId],
           )
           // Releitura sob o mesmo lock: se corrida gravou veredito divergente
           // antes de nós, respeitamos o veredito persistido (fonte da verdade).
-          const [reread] = await connection.query<Array<RowDataPacket & { veredito: string | null; plano_revisado: unknown }>>(
-            'SELECT veredito, plano_revisado FROM task_plan_reviews WHERE id = ? LIMIT 1', [draftId],
+          const [reread] = await connection.query<Array<RowDataPacket & {
+            veredito: string | null; plano_revisado: unknown; modelo: string | null; provider: string | null
+            sessao_id: string | null; diff_json: unknown; subtarefas_antes: number | null; subtarefas_depois: number | null
+            skip_assinatura: string | null; duracao_ms: number | null; prompt_execucao_id: number | null
+            justificativas: string | null; motivo_rejeicao: string | null
+          }>>(
+            `SELECT veredito, plano_revisado, modelo, provider, sessao_id, diff_json, subtarefas_antes, subtarefas_depois,
+                    skip_assinatura, duracao_ms, prompt_execucao_id, justificativas, motivo_rejeicao
+               FROM task_plan_reviews WHERE id = ? LIMIT 1`, [draftId],
           )
           veredito = reread[0]?.veredito ?? veredito
+          const persisted = reread[0]
+          if (persisted) {
+            auditRow = {
+              modelo: persisted.modelo ?? auditRow.modelo, provider: persisted.provider ?? auditRow.provider,
+              sessaoId: persisted.sessao_id ?? auditRow.sessaoId,
+              diff: (parseJsonColumn(persisted.diff_json) as PlanReviewStructuredDiff | null) ?? auditRow.diff,
+              subtarefasAntes: persisted.subtarefas_antes ?? auditRow.subtarefasAntes,
+              subtarefasDepois: persisted.subtarefas_depois ?? auditRow.subtarefasDepois,
+              skipAssinatura: persisted.skip_assinatura ?? auditRow.skipAssinatura,
+              duracaoMs: persisted.duracao_ms ?? auditRow.duracaoMs,
+              promptExecucaoId: persisted.prompt_execucao_id ?? auditRow.promptExecucaoId,
+              justificativas: persisted.justificativas ?? auditRow.justificativas,
+              motivoRejeicao: persisted.motivo_rejeicao ?? auditRow.motivoRejeicao,
+            }
+          }
           if (veredito === 'identico' || veredito === 'alterado') {
             effectivePlan = parseJsonColumn(reread[0]?.plano_revisado) ?? parseJsonColumn(line.planoRevisadoJson)
           }
@@ -1297,6 +1358,51 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         [draftId],
       )
       await this.realtime.append(connection, databaseTaskId, before, { after: 'ready' })
+
+      // --- 4) Auditoria observável (task-p2-1402/2498): chat por veredito + fato
+      // canônico em tarefa_eventos projetado como history.entry.created. Só no
+      // ramo que EFETIVAMENTE materializa (replay já retornou acima) — a mesma
+      // transação garante atomicidade com os INSERTs de subtarefas.
+      const chatTexto = formatPlanReviewChatMessage({
+        veredito: veredito as 'identico' | 'alterado' | 'skip' | 'rejeitado' | null,
+        diff: auditRow.diff,
+        motivoRejeicao: auditRow.motivoRejeicao,
+        signature: auditRow.skipAssinatura,
+        reason: typeof auditRow.skipAssinatura === 'string'
+          ? (/^plan_review_(?:skipped|rejected):([a-z_]+)/.exec(auditRow.skipAssinatura)?.[1] ?? null) : null,
+        resumoRevisor: auditRow.justificativas,
+      })
+      if (chatTexto != null && chatTexto.length > 0) {
+        const [chatInsert] = await connection.query<ResultSetHeader>(
+          `INSERT INTO tarefa_chats (tarefa_id, role, texto, created_at) VALUES (?, 'assistant', ?, NOW())`,
+          [databaseTaskId, chatTexto],
+        )
+        await this.realtime.appendChatMessage(connection, databaseTaskId, {
+          id: Number(chatInsert.insertId), role: 'assistant', texto: chatTexto,
+        })
+      }
+      const [fatoPlanReview] = await connection.query<ResultSetHeader>(
+        `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
+         VALUES (?, ?, ?, 'motor', 'motor', ?, NOW())`,
+        [databaseTaskId, taskId,
+          veredito === 'skip' || veredito === 'rejeitado' ? 'plan_review_skipped' : 'plan_review_applied',
+          JSON.stringify({
+            draftId, executionId, veredito,
+            subtarefasAntes: auditRow.subtarefasAntes, subtarefasDepois: auditRow.subtarefasDepois,
+            modelo: auditRow.modelo, provider: auditRow.provider, sessaoId: auditRow.sessaoId,
+            promptExecucaoId: auditRow.promptExecucaoId, duracaoMs: auditRow.duracaoMs,
+            skipAssinatura: auditRow.skipAssinatura, changeTypes: auditRow.diff?.changeTypes ?? null,
+            justificativas: auditRow.justificativas, motivoRejeicao: auditRow.motivoRejeicao,
+          })],
+      )
+      pendingHistoryProjections.push({
+        insertId: Number(fatoPlanReview.insertId), taskId: databaseTaskId,
+        tarefaExternalId: taskId,
+        evento: veredito === 'skip' || veredito === 'rejeitado' ? 'plan_review_skipped' : 'plan_review_applied',
+        ator: 'motor', origem: 'motor',
+        payload: { draftId, executionId, veredito },
+      })
+
       await connection.commit()
       for (const fato of pendingHistoryProjections) {
         await this.projetarHistorico(fato)
