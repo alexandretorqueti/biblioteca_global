@@ -1470,6 +1470,12 @@ export class DeployConsumer {
     // derrubava o accept com deploy_preparation_failed em TODO restart. Cria o
     // worktree antes de prosseguir.
     await this.ensureIntegrationWorktree(repoPath, interim)
+    // Ambiente do gate no caminho não-urgente (bloqueio 5442): deps hoisted da
+    // raiz do monorepo. Worktree recriado (verificação pura) ou relikto sem
+    // node_modules raiz faria o gate falhar falso em `Cannot find package
+    // '@nestjs/common'` — mesma guarda que syncUrgentIntegration já faz na lane
+    // urgente. No-op barato quando o ambiente já existe.
+    await this.ensureRootNodeModulesForGate(repoPath, interim.integrationPath, interim.taskId)
     // Verificação defensiva: garantir que o worktree está na branch de integração
     // (não detached). Se estiver detached, fazer checkout para evitar capturar
     // commits incorretos que levam a deploy com requested_commit errado.
@@ -1513,6 +1519,36 @@ export class DeployConsumer {
       .catch(() => null)
     await execFileAsync('git', ['worktree', 'add', '-b', branch, path, originBase ?? interim.baseBranch], { cwd: repo, encoding: 'utf8' })
     console.warn(`[DeployConsumer] Worktree de integração criado da base ${originBase ? 'origin/' : ''}${interim.baseBranch} sem branch prévia (bloqueio 5439) — taskId=${interim.taskId}`)
+  }
+
+  /**
+   * Prepara `node_modules` da RAIZ do monorepo no worktree de integração antes
+   * do gate pre_deploy do caminho não-urgente (bloqueio 5442, classe do
+   * incidente 1902 / lane urgente 5305): `@nestjs/*` e outros deps hoisted pelos
+   * npm workspaces vivem na raiz; um worktree recriado por
+   * `ensureIntegrationWorktree` (verificação pura, sem subtarefas) ou relikto de
+   * tentativa anterior sem ambiente faz o gate falhar falso em `Cannot find
+   * package '@nestjs/common'`. O caminho urgente já tem esta guarda em
+   * `syncUrgentIntegration`; aqui ela vale para TODO worktree usado direto pelo
+   * gate — no-op barato quando `node_modules` já existe (preparer/verificação
+   * fizeram o serviço). Tolerante a falha por design: um npm ci quebrado não
+   * pode derrubar o accept do deploy; o build/test do gate continuam o
+   * diagnóstico real. Guarda anti-violação antes do spawn (mesmo padrão).
+   */
+  private async ensureRootNodeModulesForGate(repo: string, path: string, taskId: string): Promise<void> {
+    if (existsSync(`${path}/node_modules`)) return
+    if (!existsSync(`${path}/package.json`)) return
+    try {
+      await assertSafeNpmDirectory(path, { command: 'npm ci (gate pre_deploy — raiz do monorepo)', extraBasePaths: [repo] })
+      await execFileAsync('npm', ['ci', '--prefer-offline', '--no-audit', '--no-fund'], {
+        cwd: path,
+        timeout: Number(process.env.MOTOR_TEST_GATE_INSTALL_TIMEOUT_MS || 900_000),
+        maxBuffer: 50 * 1024 * 1024,
+      })
+      console.warn(`[DeployConsumer] node_modules da raiz instalado no worktree de integração para o gate — taskId=${taskId}`)
+    } catch (error) {
+      console.warn(`[DeployConsumer] npm ci da raiz falhou no worktree de integração (seguindo; o gate diagnosticará) — taskId=${taskId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   /**
