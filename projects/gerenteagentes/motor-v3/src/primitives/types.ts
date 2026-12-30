@@ -70,6 +70,15 @@ export interface PrimitiveContext {
     attempt: number
   }) => void
   agentId: string
+  /**
+   * R2 (subtarefa 2515 — hardening verificacao-pos-deploy): provider EFETIVO
+   * da missão, derivado da cadeia `project_model_selection` (reserved/contado
+   * no claim ou coluna `provider` da execução). O WorkerLauncher usa este
+   * campo — quando local (`llama-*`/`ollama*`) — para aplicar o piso de
+   * orçamento de 3h no deadline da missão. Aditivo: ausente = sem piso
+   * (comportamento histórico, nunca inventar localidade).
+   */
+  budgetProvider?: string | null
   db: any // Drizzle DB instance
   consoleApi?: any // Console API client
   logger?: any // Logger instance
