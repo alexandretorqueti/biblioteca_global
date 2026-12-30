@@ -434,6 +434,22 @@ export class GerenteAgentesController {
     return this.service.retomarMonitor();
   }
 
+  /**
+   * task-p2-1429 (subtarefa 3): re-verificação OFICIAL de setup por projeto —
+   * sanar estados 'failed' heredados SEM SQL manual, re-executando o fluxo
+   * canônico de conclusão (validateSetupCompletion ciente de standalone/
+   * deploy_kind). Idempotente: nunca rebaixa projeto já 'verified'.
+   */
+  @Post('projetos/:id/setup/reverify')
+  @Roles('admin', 'gerente', 'operador')
+  reverifySetup(
+    @CurrentProject() projeto: ProjetoResumo,
+    @CurrentUser() usuario: UsuarioAutenticado,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.reverifyProjectSetup(projeto, id, usuario.email || usuario.username || String(usuario.id));
+  }
+
   @Post('tarefas/:id/unlock')
   @Roles('admin', 'gerente', 'operador')
   desbloquearTarefa(

@@ -1,6 +1,6 @@
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, ServiceUnavailableException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { eq, desc, and, asc, lt, or, isNull, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
+import { eq, desc, and, asc, lt, or, isNull, isNotNull, ne, like, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createHash, randomUUID } from 'node:crypto';
@@ -37,6 +37,18 @@ import {
   type MotivoVerificacaoPosDeploy,
   type ConsistenciaPropagada,
 } from './verificacao-posdeploy-motivo';
+// task-p2-1429 (subtarefa 3): re-verificação oficial de setup. A rota reexecuta
+// o fluxo canônico de conclusão (evidência + artefatos + gate ciente de
+// standalone/deploy_kind) via ESPELHO FIEL de motor-v3/src/setup — a API roda
+// CommonJS via @swc-node/register e NÃO importa motor-v3 (ESM) em runtime
+// (incidente da 1ª tentativa: MODULE_NOT_FOUND derrubando o boot da API). A
+// paridade do espelho é travada por api/__tests__/setup-reverify-paridade.spec.ts
+// (mesmo padrão de deploy-bloco-motivos.ts / reversoes-registrada.service.ts).
+import {
+  SETUP_TASK_PREFIX,
+  avaliarReverifySetup,
+  type ProjectLayout as SetupProjectLayout,
+} from './setup-reverify-espelho';
 import {
   tarefas,
   tarefaDependencias,
@@ -1002,6 +1014,239 @@ export class GerenteAgentesService {
    */
   private async dbDoMotor() {
     return await this.factory.obter({ id: 640 });
+  }
+
+  // ==========================================================================
+  // RE-VERIFICAÇÃO OFICIAL DE SETUP (task-p2-1429, subtarefa 3)
+  // ==========================================================================
+
+  /**
+   * POST /gerenteagentes/projetos/:id/setup/reverify — rota oficial para sanar
+   * estados 'failed' heredados sem SQL manual (caso painel/19 em 30/12/2026,
+   * resolvido na época com UPDATE manual replicando o grandfathering do
+   * consoleopenclaw — precedente). Reexecuta o fluxo canônico de conclusão via
+   * `api/setup-reverify-espelho.ts` (espelho fiel de motor-v3/src/setup, com
+   * paridade travada por teste — a API não importa motor-v3 em runtime), e
+   * aplica o resultado IDEMPOTENTE:
+   *
+   * - já 'verified' ⇒ no-op auditado (guarda análoga ao
+   *   skipped_already_verified de reconcileSetupCompletion) — re-verificação
+   *   NUNCA rebaixa projeto verificado;
+   * - aprovado ⇒ setup_status='verified' + setup_verified_at + setup_evidence
+   *   (com procedência da rota) e libera as tarefas retidas pelo gate de setup
+   *   com o MESMO mecanismo/critério de releaseProjectTasksAfterSetup
+   *   (MySqlTaskCoordinatorRepository): só bloqueios 'setup_not_verified:%'
+   *   resolvidos + TASK_RESUME_REQUESTED via motor_outbox (auto_start=1,
+   *   external_id ≠ setup-<slug>);
+   * - reprovado ⇒ permanece/volta a 'failed' com setup_error descritivo
+   *   (inclui a orientação de schema smoke_test quando aplicável); repo
+   *   inacessível vira razão explícita 'bind ausente no compose' (INFRA.md),
+   *   nunca 500.
+   *
+   * Auditoria: evento setup_reverified/setup_reverify_failed em tarefa_eventos
+   * (quem pediu, resultado, razões) + mensagem legível no chat da tarefa de
+   * setup (best-effort; falha nunca reverte o fato). Resposta:
+   * {setupStatus, reasons?, releasedTasks}.
+   */
+  async reverifyProjectSetup(
+    projeto: ProjetoResumo,
+    projetoId: number,
+    ator: string,
+  ): Promise<{ setupStatus: string; reasons?: string[]; releasedTasks: Array<{ taskId: number; externalId: string }> }> {
+    // O escopo de acesso vem do token (JwtAuthGuard+ProjectScopeGuard+Roles);
+    // o alvo é o :id da rota — mesmo padrão das administrativas irmãs
+    // (sanearSessaoTarefa/desbloquearTarefa consultam o banco pelo id).
+    void projeto;
+    if (!Number.isSafeInteger(projetoId) || projetoId <= 0) {
+      throw new BadRequestException('id do projeto inválido');
+    }
+    const db = await this.dbDoMotor();
+
+    // (1) Projeto alvo na tabela canônica.
+    const projetoRows = await db.select().from(projetosCaptados)
+      .where(eq(projetosCaptados.id, Number(projetoId)))
+      .limit(1);
+    const projetoAtual = projetoRows[0] as
+      | { id: number; slug: string | null; setupStatus: string | null; setupEvidence?: unknown }
+      | undefined;
+    if (!projetoAtual) {
+      throw new NotFoundException(`Projeto ${projetoId} não encontrado`);
+    }
+    const slug = String(projetoAtual.slug ?? '');
+    const externalIdSetup = `${SETUP_TASK_PREFIX}${slug}`;
+
+    // (2) Tarefa canônica de setup (audita só existe quando id>0).
+    const tarefaSetupRows = await db.select({ id: tarefas.id })
+      .from(tarefas)
+      .where(and(eq(tarefas.projetoId, Number(projetoId)), eq(tarefas.externalId, externalIdSetup)))
+      .limit(1);
+    const tarefaSetupDbId = Number(tarefaSetupRows[0]?.id ?? 0);
+
+    // (3) Guarda de NÃO-REBAIXAMENTO (análoga ao skipped_already_verified da
+    // reconciliação canônica): 'verified' só sai por nova execução da missão de
+    // setup, nunca por re-verificação. No-op auditado.
+    if (String(projetoAtual.setupStatus ?? '') === 'verified') {
+      this.logger.log(`[setup-reverify] projeto '${slug}' já verified — no-op idempotente (pedido por ${ator})`);
+      if (tarefaSetupDbId > 0) {
+        await this.registrarEvento(
+          db,
+          { id: tarefaSetupDbId, externalId: externalIdSetup },
+          'setup_reverify_skipped',
+          ator,
+          'usuario',
+          { outcome: 'skipped_already_verified', slug },
+        ).catch(() => undefined);
+      }
+      return { setupStatus: 'verified', releasedTasks: [] };
+    }
+
+    // (4) Config do motor: layout/deploy_kind/repo_path reais do projeto.
+    const configRows = await db.select().from(projetoMotorConfig)
+      .where(eq(projetoMotorConfig.projetoId, Number(projetoId)))
+      .limit(1);
+    const config = configRows[0] as
+      | { projectLayout?: string | null; deployKind?: string | null; repoPath?: string | null }
+      | undefined;
+    const layoutRaw = String(config?.projectLayout ?? '').trim();
+    const layout: SetupProjectLayout = layoutRaw === 'standalone' ? 'standalone' : 'monorepo';
+    const deployKind = config?.deployKind != null ? String(config.deployKind) : null;
+    const repoPathRaw = config?.repoPath != null ? String(config.repoPath).trim() : '';
+    const repoPath = repoPathRaw === '' ? null : repoPathRaw;
+
+    // (5) Evidências: subtarefas verified da tarefa setup (ordem id — mesma
+    // regra do reconcile canônico).
+    let resultados: Array<string | null> = [];
+    if (tarefaSetupDbId > 0) {
+      const resultadosRows = await db.select({ resultado: subtarefas.resultado })
+        .from(subtarefas)
+        .where(and(
+          eq(subtarefas.tarefaId, tarefaSetupDbId),
+          eq(subtarefas.status, 'verified'),
+          sql`${subtarefas.resultado} IS NOT NULL`,
+        ))
+        .orderBy(asc(subtarefas.id));
+      resultados = (resultadosRows as Array<{ resultado: string | null }>).map((r) => r.resultado);
+    }
+
+    // (6) Decisão canônica (espelho) — nunca lança: repo inacessível vira razão.
+    const avaliacao = await avaliarReverifySetup({
+      resultados,
+      evidenciaPersistida: projetoAtual.setupEvidence,
+      repoPath,
+      slug,
+      layout,
+      deployKind,
+    });
+    if (tarefaSetupDbId <= 0 && !avaliacao.ok) {
+      avaliacao.reasons.unshift(`tarefa setup canônica '${externalIdSetup}' não encontrada para o projeto ${projetoId}`);
+      avaliacao.setupError = `Setup reprovado na re-verificação oficial (POST /gerenteagentes/projetos/:id/setup/reverify): ${avaliacao.reasons.join('; ')}`;
+    }
+    const aprovado = avaliacao.ok;
+    const reasons = aprovado ? undefined : avaliacao.reasons;
+    // Narrowing prévio da união discriminada (o closure da tx não preserva o
+    // narrowing de `if (aprovado)`).
+    const evidenciaAprovada = aprovado ? avaliacao.evidence : null;
+    const setupErrorReprovado = aprovado ? null : avaliacao.setupError;
+
+    // (7) Aplicação idempotente na MESMA transação (fato + eventos, padrão do
+    // service): converge verified/failed e libera tarefas retidas.
+    const releasedTasks: Array<{ taskId: number; externalId: string }> = [];
+    await db.transaction(async (tx) => {
+      if (aprovado) {
+        await tx.update(projetosCaptados)
+          .set({
+            setupStatus: 'verified',
+            setupError: null,
+            setupVerifiedAt: new Date(),
+            setupEvidence: evidenciaAprovada,
+          })
+          .where(eq(projetosCaptados.id, Number(projetoId)));
+
+        // Liberação das retidas — critério exato de releaseProjectTasksAfterSetup:
+        // auto_start=1, external_id não-nulo e ≠ setup-<slug>, bloqueio ABERTO
+        // 'setup_not_verified:%'. Nunca resolve bloqueios de outros motivos.
+        const retidasRows = await tx.select({ id: tarefas.id, externalId: tarefas.externalId })
+          .from(tarefas)
+          .where(and(
+            eq(tarefas.projetoId, Number(projetoId)),
+            eq(tarefas.autoStart, true),
+            isNotNull(tarefas.externalId),
+            ne(tarefas.externalId, externalIdSetup),
+            sql`EXISTS (
+              SELECT 1 FROM bloqueios b
+               WHERE b.tarefa_id = tarefas.id AND b.resolved_at IS NULL
+                 AND b.block_reason LIKE 'setup_not_verified:%'
+            )`,
+          ));
+        for (const retida of retidasRows as Array<{ id: number; externalId: string | null }>) {
+          await tx.update(bloqueios)
+            .set({ resolvedAt: new Date() })
+            .where(and(
+              eq(bloqueios.tarefaId, Number(retida.id)),
+              isNull(bloqueios.resolvedAt),
+              like(bloqueios.blockReason, 'setup_not_verified:%'),
+            ));
+          // messageId/executionId determinísticos por (slug,tarefa): reexecução
+          // da rota NÃO duplica comando (ON DUPLICATE é no-op — idempotência da
+          // rota; o canônico usa random pois roda uma vez por evento).
+          const outboxId = `setup-reverify-${slug}-${Number(retida.id)}`;
+          await tx.insert(motorOutbox).values({
+            messageId: outboxId,
+            type: 'TASK_RESUME_REQUESTED',
+            taskId: String(retida.externalId),
+            executionId: outboxId,
+            payloadJson: { reason: 'project_setup_verified', projectSlug: slug },
+            timestamp: new Date(),
+            correlationId: outboxId,
+            causationId: `setup-reverify-${slug}`,
+            status: 'pending',
+            attempt: 0,
+          }).onDuplicateKeyUpdate({ set: { messageId: sql`${motorOutbox.messageId}` } });
+          releasedTasks.push({ taskId: Number(retida.id), externalId: String(retida.externalId) });
+        }
+      } else {
+        await tx.update(projetosCaptados)
+          .set({ setupStatus: 'failed', setupError: setupErrorReprovado })
+          .where(eq(projetosCaptados.id, Number(projetoId)));
+      }
+
+      // Auditoria de quem pediu e do resultado (fato canônico em tarefa_eventos).
+      if (tarefaSetupDbId > 0) {
+        await this.registrarEvento(
+          tx,
+          { id: tarefaSetupDbId, externalId: externalIdSetup },
+          aprovado ? 'setup_reverified' : 'setup_reverify_failed',
+          ator,
+          'usuario',
+          {
+            outcome: aprovado ? 'verified' : 'failed',
+            slug,
+            projetoId: Number(projetoId),
+            ...(aprovado ? {} : { reasons }),
+            releasedTasks: releasedTasks.length,
+          },
+        ).catch(() => undefined);
+      } else {
+        this.logger.warn(`[setup-reverify] tarefa '${externalIdSetup}' não encontrada para o projeto ${projetoId} — auditoria restrita ao log`);
+      }
+    });
+
+    // Alerta legível no chat da tarefa de setup (best-effort; nunca reverte o fato).
+    if (tarefaSetupDbId > 0) {
+      const texto = aprovado
+        ? `✅ **Setup re-verificado pela rota oficial** — projeto \`${slug}\` agora está **verified**.\nPedido por: ${ator}. Tarefas retidas liberadas: ${releasedTasks.length}.`
+        : `🚨 **Re-verificação de setup REPROVADA** — projeto \`${slug}\` permanece/volta a **failed**.\nPedido por: ${ator}. Razões:\n${(reasons ?? []).map((r) => `- ${r}`).join('\n')}`;
+      await db.insert(tarefaChats).values({
+        tarefaId: tarefaSetupDbId,
+        role: 'system',
+        texto,
+      }).catch(() => undefined);
+    }
+
+    this.logger.log(`[setup-reverify] projeto '${slug}' → ${aprovado ? 'verified' : 'failed'} (pedido por ${ator}; retidas liberadas: ${releasedTasks.length})`);
+    return aprovado
+      ? { setupStatus: 'verified', releasedTasks }
+      : { setupStatus: 'failed', reasons, releasedTasks };
   }
 
   /** Consulta somente leitura das tabelas de configuração/observabilidade do Motor v3. */
