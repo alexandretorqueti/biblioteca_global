@@ -5,6 +5,7 @@ import type { AnalysisRunner, TaskSnapshot } from '../coordinator/TaskCoordinato
 import type { ClarificationResumeInput } from '../coordinator/ClarificationCheckpoints.js'
 import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
+import { classifyFailureSignature, isBudgetFailureSignature } from '../shared/failureSignature.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { Pool as MySqlPool } from 'mysql2/promise'
 import {
@@ -101,9 +102,27 @@ export interface AnalystSessionAuditContext {
   messageKey?: string
 }
 
+export class AnalystSessionStillActiveError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'AnalystSessionStillActiveError'
+  }
+}
+
+export class AnalystSessionInterruptedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'AnalystSessionInterruptedError'
+  }
+}
+
 export interface ConsoleAnalystRunnerConfig {
   timeoutMs: number
   pollIntervalMs: number
+  /** Extensões máximas de espera quando a sessão ainda está ativa após timeout. Default 2. */
+  maxLivenessExtensions?: number
+  /** Pedidos máximos de continuação na mesma sessão após interrupção sem resposta. Default 2. */
+  maxContinuationNudges?: number
   workspacePreflight: boolean
   workspacePathMapper?: (repoPath: string) => string | null
   modelResolver?: (task: TaskSnapshot) => Promise<string | undefined>
@@ -235,27 +254,9 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         await this.config.onMessageSent?.(session!, message, audit(currentPhase, messageKey))
       }
       const wait = async (currentPhase: string): Promise<string> => {
-        // O Console pode encerrar uma execução logo após uma ferramenta, sem
-        // registrar mensagem final. Isso é recuperável: a mesma sessão aceita
-        // uma nova mensagem e preserva todo o contexto já enviado. Não trate
-        // esse caso como falha do modelo nem desperdice a tentativa da tarefa.
-        let terminalRecoveryAttempted = false
-        while (true) {
-          try {
-            const response = await this.waitForResult(session!, task)
-            await this.config.onResponseReceived?.(session!, response, audit(currentPhase, lastMessageKey))
-            return response
-          } catch (error) {
-            if (terminalRecoveryAttempted || !this.isTerminalWithoutResponse(asError(error))) throw error
-            terminalRecoveryAttempted = true
-            await send(`${currentPhase}_terminal_recovery`, [
-              '[CONTINUAÇÃO OBRIGATÓRIA]',
-              'A execução anterior encerrou sem uma resposta final utilizável.',
-              'Continue nesta mesma sessão, sem reiniciar a análise, e responda agora à última solicitação pendente.',
-              'Não encerre após ferramentas: envie a resposta final completa.',
-            ].join('\n'))
-          }
-        }
+        const response = await this.waitWithContinuation(session!, task, send, currentPhase)
+        await this.config.onResponseReceived?.(session!, response, audit(currentPhase, lastMessageKey))
+        return response
       }
       try {
         session = await this.consoleApi.createSession({
@@ -291,8 +292,14 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
           return outcome
         }
       } catch (error) {
-        lastError = this.annotateError(asError(error), { task, executionId, analysisAttemptId, modelAttempt, model, phase })
+        const rawError = asError(error)
+        lastError = this.annotateError(rawError, { task, executionId, analysisAttemptId, modelAttempt, model, phase })
         await this.config.onSessionFailure?.(session, lastError, audit(phase))
+        if (rawError instanceof AnalystSessionStillActiveError) {
+          // Sessão segue viva após todas as extensões: jamais abrir outro modelo
+          // nem registrar falha de modelo (bloqueio 5441, 2026-12-30).
+          break
+        }
         const governed = await this.handleGovernedFailure(task, executionId, analysisAttemptId, modelAttempt, model, session, phase, lastError)
         if (governed?.terminal) break
         if (model && this.isModelUnavailable(lastError) && !governed?.handled) await this.config.modelFailureRecorder?.(model, lastError)
@@ -420,7 +427,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         'Continue exatamente desta sessão; não reinicie a análise nem crie outra abordagem.',
         'Se você já concluiu, reenvie agora somente o JSON final completo conforme o contrato.',
       ].join('\n'))
-      let response = await this.waitForResult(session, task)
+      let response = await this.waitWithContinuation(session, task, send, 'recovery')
       await this.config.onResponseReceived?.(session, response, audit('recovery_response', messageKey))
       try {
         const outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
@@ -428,7 +435,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         return outcome
       } catch (error) {
         messageKey = await send('recovery_correction', this.correctiveFeedback(asError(error), resolvedPrompt.contractText))
-        response = await this.waitForResult(session, task)
+        response = await this.waitWithContinuation(session, task, send, 'recovery_correction')
         await this.config.onResponseReceived?.(session, response, audit('recovery_corrected_response', messageKey))
         const outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
         await this.announceOutcome(session, outcome, audit, messageKey)
@@ -477,14 +484,14 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
           })
         : { text: buildClarificationContinuation(task, input), contractText: '', contractSchema: undefined }
       let messageKey = await send('clarification_resume', resolvedPrompt.text)
-      let response = await this.waitForResult(session, task)
+      let response = await this.waitWithContinuation(session, task, send, 'clarification_resume')
       await this.config.onResponseReceived?.(session, response, audit('clarification_response', messageKey))
       let outcome: AnalysisOutcome
       try {
         outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
       } catch (parseError) {
         messageKey = await send('clarification_correction', this.correctiveFeedback(asError(parseError), resolvedPrompt.contractText))
-        response = await this.waitForResult(session, task)
+        response = await this.waitWithContinuation(session, task, send, 'clarification_correction')
         await this.config.onResponseReceived?.(session, response, audit('clarification_corrected_response', messageKey))
         outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
       }
@@ -516,32 +523,124 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     await this.config.onSessionCompleted?.(session, audit('completed', messageKey))
   }
 
-  private async waitForResult(session: AnalystSession, task: TaskSnapshot): Promise<string> {
-    const deadline = Date.now() + this.config.timeoutMs
-    let transientPollErrors = 0
-    while (Date.now() < deadline) {
-      let status: ConsoleSessionStatus
+  private async waitWithContinuation(
+    session: AnalystSession,
+    task: TaskSnapshot,
+    send: (phase: string, message: string) => Promise<unknown>,
+    currentPhase: string,
+  ): Promise<string> {
+    const maxNudges = Math.max(0, Math.floor(this.config.maxContinuationNudges ?? 2))
+    let nudges = 0
+    while (true) {
       try {
-        status = await this.consoleApi.getSessionStatus(session)
-        transientPollErrors = 0
+        return await this.waitForResult(session, task)
       } catch (error) {
-        // Sobrecarga transitória do Console/Gateway (HTTP 502/503/504, reset de
-        // conexão) não deve consumir a tentativa do modelo: no incidente
-        // task-p2-1060 um `sessions.describe` 504 queimou a cadeia inteira de
-        // modelos. Tolere até o limite de erros consecutivos; além dele,
-        // propague para o tratamento existente de falha de modelo.
-        if (!isTransientConsoleError(asError(error)) || ++transientPollErrors > TRANSIENT_POLL_ERROR_LIMIT) throw error
-        await new Promise(resolve => setTimeout(resolve, this.config.pollIntervalMs))
-        continue
+        const err = asError(error)
+        const recoverable = err instanceof AnalystSessionInterruptedError || this.isTerminalWithoutResponse(err)
+        if (!recoverable || nudges >= maxNudges) throw error
+        nudges++
+        await send(`${currentPhase}_terminal_recovery`, [
+          '[CONTINUAÇÃO OBRIGATÓRIA]',
+          'Você ainda não terminou a execução anterior. Por favor, continue nesta mesma sessão de onde parou, sem reiniciar a análise.',
+          'Se você já concluiu, envie agora a resposta final completa conforme o contrato.',
+          'Não encerre após ferramentas: envie a resposta final completa.',
+        ].join('\n'))
       }
-      if (status.isFailed) throw new Error(status.error ?? 'Sessão do analista falhou')
-      if (status.isComplete) {
-        if (!status.lastResponse) throw new Error('Analista concluiu sem resposta')
-        return status.lastResponse
-      }
-      await new Promise(resolve => setTimeout(resolve, this.config.pollIntervalMs))
     }
-    throw new Error(`Timeout aguardando análise da tarefa ${task.taskId}`)
+  }
+
+  private async waitForResult(session: AnalystSession, task: TaskSnapshot): Promise<string> {
+    let deadline = Date.now() + this.config.timeoutMs
+    let transientPollErrors = 0
+    let lastFingerprint: string | undefined
+    let progressCount = 0
+    let lastProgressAt = Date.now()
+    let livenessExtensions = 0
+    const maxExtensions = Math.max(0, Math.floor(this.config.maxLivenessExtensions ?? 2))
+    while (true) {
+      while (Date.now() < deadline) {
+        let status: ConsoleSessionStatus
+        try {
+          status = await this.consoleApi.getSessionStatus(session)
+          transientPollErrors = 0
+        } catch (error) {
+          // Sobrecarga transitória do Console/Gateway (HTTP 502/503/504, reset de
+          // conexão) não deve consumir a tentativa do modelo: no incidente
+          // task-p2-1060 um `sessions.describe` 504 queimou a cadeia inteira de
+          // modelos. Tolere até o limite de erros consecutivos; além dele,
+          // propague para o tratamento existente de falha de modelo.
+          if (!isTransientConsoleError(asError(error)) || ++transientPollErrors > TRANSIENT_POLL_ERROR_LIMIT) throw error
+          await new Promise(resolve => setTimeout(resolve, this.config.pollIntervalMs))
+          continue
+        }
+        if (status.isFailed) {
+          if (status.laneBusy === true) {
+            await new Promise(resolve => setTimeout(resolve, this.config.pollIntervalMs))
+            continue
+          }
+          if (isBudgetFailureSignature(classifyFailureSignature({ text: status.error }))) {
+            throw new AnalystSessionInterruptedError(status.error ?? 'Sessão do analista interrompida por parede física')
+          }
+          throw new Error(status.error ?? 'Sessão do analista falhou')
+        }
+        if (status.isComplete) {
+          if (!status.lastResponse) throw new Error('Analista concluiu sem resposta')
+          return status.lastResponse
+        }
+        if (status.activity?.fingerprint !== undefined && status.activity.fingerprint !== lastFingerprint) {
+          if (lastFingerprint !== undefined) progressCount++
+          lastFingerprint = status.activity.fingerprint
+          lastProgressAt = Date.now()
+        }
+        await new Promise(resolve => setTimeout(resolve, this.config.pollIntervalMs))
+      }
+      // Sonda final de vivacidade antes de declarar timeout (bloqueio 5441,
+      // 2026-12-30): nunca abandonar sessão trabalhando nem descartar resposta
+      // já concluída.
+      let final: ConsoleSessionStatus
+      try {
+        final = await this.consoleApi.getSessionStatus(session)
+      } catch {
+        throw new Error(`Timeout aguardando análise da tarefa ${task.taskId}`)
+      }
+      if (final.isComplete) {
+        if (final.lastResponse) return final.lastResponse
+        throw new AnalystSessionInterruptedError('Analista concluiu sem resposta')
+      }
+      if (final.isFailed && final.laneBusy !== true) {
+        if (isBudgetFailureSignature(classifyFailureSignature({ text: final.error }))) {
+          throw new AnalystSessionInterruptedError(final.error ?? 'Sessão do analista interrompida por parede física')
+        }
+        throw new Error(final.error ?? 'Sessão do analista falhou')
+      }
+      const progressedNow =
+        final.activity?.fingerprint !== undefined && final.activity.fingerprint !== lastFingerprint
+      const recentWindowMs = Math.min(120_000, Math.max(this.config.pollIntervalMs * 3, Math.floor(this.config.timeoutMs / 2)))
+      const hadRecentProgress = progressCount > 0 && (Date.now() - lastProgressAt) <= recentWindowMs
+      if (final.laneBusy === true || progressedNow || hadRecentProgress) {
+        if (final.activity?.fingerprint !== undefined) {
+          lastFingerprint = final.activity.fingerprint
+          lastProgressAt = Date.now()
+        }
+        if (livenessExtensions < maxExtensions) {
+          livenessExtensions++
+          console.warn('[ConsoleAnalystRunner] Timeout com sessão do analista ainda trabalhando; estendendo espera na mesma sessão', {
+            taskId: task.taskId,
+            sessionKey: session.sessionKey,
+            livenessExtensions,
+            maxExtensions,
+          })
+          deadline = Date.now() + this.config.timeoutMs
+          continue
+        }
+        throw new AnalystSessionStillActiveError(
+          `Sessão do analista ainda ativa após ${maxExtensions} extensões (tarefa ${task.taskId})`,
+        )
+      }
+      throw new AnalystSessionInterruptedError(
+        `Timeout aguardando análise da tarefa ${task.taskId} (sessão interrompida sem resposta)`,
+      )
+    }
   }
 
   private correctiveFeedback(error: Error, contract: string): string {
@@ -599,6 +698,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
   }
 
   private isModelUnavailable(error: Error): boolean {
+    if (error instanceof AnalystSessionStillActiveError || error.cause instanceof AnalystSessionStillActiveError) return false
     // Antigravity Bridge devolve a quota individual como texto da resposta
     // (fase `context`), sem código HTTP 429 — sem esta assinatura o modelo
     // nunca entra em cooldown e a cadeia ANALYST cai sempre nele

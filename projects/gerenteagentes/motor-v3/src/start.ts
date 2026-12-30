@@ -1028,6 +1028,7 @@ async function start() {
     monitorResolutionConsumer = new MonitorResolutionConsumer(
       pool, worktreePreparer, monitorResolutionWorker, new MonitorPromptResolver(pool),
       taskEvents, new WorkerConsoleAdapter(consoleApi), db, new TaskChatHumanNotifier(pool),
+      undefined, consoleApi,
     )
     const monitorTransport = new RabbitMqTransport({
       url: rabbitUrl, exchange: process.env.MOTOR_RABBITMQ_EXCHANGE || 'motor',
@@ -1071,6 +1072,7 @@ async function start() {
       destinationQueue: monitorQueue,
       events: taskEvents,
       notifier: new TaskChatHumanNotifier(pool),
+      consoleApi,
       intervalMs: Number(process.env.MOTOR_MONITOR_MISSION_RECOVERY_INTERVAL_MS || 300000),
       graceMinutes: Number(process.env.MOTOR_MONITOR_MISSION_GRACE_MINUTES || 5),
       maxMissionsPerBlock: Number(process.env.MOTOR_MONITOR_MISSION_MAX_PER_BLOCK || 3),

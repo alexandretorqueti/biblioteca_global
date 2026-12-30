@@ -126,6 +126,8 @@ export async function routeDevelopmentBudgetExhausted(input: BudgetExhaustedRout
 /** Reconcilia sessões DEV persistidas que perderam o worker durante restart. */
 export class DevelopmentSessionRecoveryReconciler {
   private readonly inFlight = new Set<number>()
+  private readonly lastObservedFingerprints = new Map<number, string>()
+  private readonly wallFingerprints = new Map<number, string>()
   private readonly intervalMs: number
   private readonly staleMinutes: number
   private readonly loopRepeatThreshold: number
@@ -228,6 +230,7 @@ export class DevelopmentSessionRecoveryReconciler {
       }
       await Promise.all(recoveries)
       await this.reconcileRunningWithoutSession()
+      await this.reconcileLateCompletedSessions()
     } catch (error) {
       console.error('[Motor v3] Falha no ciclo de recuperação de sessões DEV:', this.errorMessage(error))
     }
@@ -302,6 +305,59 @@ export class DevelopmentSessionRecoveryReconciler {
       if (row.subtask_status === 'running') await this.requeue(row, taskId, 'development_session_missing')
       else await this.close(row, 'failed', 'legacy_development_session_missing')
       return
+    }
+    // Bloqueio 5441 (2026-12-30): NUNCA declarar morta, retomar ou bloquear uma
+    // sessão que está trabalhando. `laneBusy === true` ou progresso real
+    // (sinal explícito novo ou mudança de `activity.fingerprint`) vencem tanto
+    // `isFailed` obsoleto quanto `last_failure_signature`/`lastRunError` velho,
+    // limpando a assinatura de parede persistida.
+    const activityMeta = status.activity as (typeof status.activity & {
+      hasNewActivity?: boolean
+      isNew?: boolean
+      newActivity?: boolean
+    }) | undefined
+    const explicitNewActivity = activityMeta?.hasNewActivity ?? activityMeta?.isNew ?? activityMeta?.newActivity
+    const currentFp = typeof activityMeta?.fingerprint === 'string' && activityMeta.fingerprint.length > 0
+      ? activityMeta.fingerprint
+      : undefined
+    const previousFp = this.lastObservedFingerprints.get(row.session_id)
+    const wallFp = this.wallFingerprints.get(row.session_id)
+    const hasPersistedWall = BUDGET_SIGNATURES.has(String(row.last_failure_signature ?? ''))
+    const fingerprintProgressed = currentFp !== undefined && (
+      (previousFp !== undefined && currentFp !== previousFp)
+      || (hasPersistedWall && currentFp !== wallFp)
+    )
+    if (status.laneBusy === true) {
+      if (currentFp !== undefined) this.lastObservedFingerprints.set(row.session_id, currentFp)
+      this.wallFingerprints.delete(row.session_id)
+      if (row.last_failure_signature) {
+        await this.record(taskId, 'development_session_activity_cleared_wall', {
+          sessionId: row.session_id,
+          subtaskId: row.subtarefa_id,
+          clearedSignature: row.last_failure_signature,
+          reason: 'lane_busy',
+        })
+      }
+      await this.resetNoProgress(row.session_id)
+      await this.touch(row.session_id)
+      return
+    }
+    if (!status.isComplete && !status.isFailed) {
+      if (currentFp !== undefined) this.lastObservedFingerprints.set(row.session_id, currentFp)
+      if (explicitNewActivity === true || fingerprintProgressed) {
+        this.wallFingerprints.delete(row.session_id)
+        if (row.last_failure_signature) {
+          await this.record(taskId, 'development_session_activity_cleared_wall', {
+            sessionId: row.session_id,
+            subtaskId: row.subtarefa_id,
+            clearedSignature: row.last_failure_signature,
+            reason: explicitNewActivity === true ? 'explicit_new_activity' : 'fingerprint_progressed',
+          })
+        }
+        await this.resetNoProgress(row.session_id)
+        await this.touch(row.session_id)
+        return
+      }
     }
     if (status.isFailed) {
       // Parede de orçamento registrada como falha do run (ex.: 'request timed
@@ -447,6 +503,7 @@ export class DevelopmentSessionRecoveryReconciler {
       await this.consoleAdapter.sendMessage({
         sessionId: session.sessionId,
         message: [
+          'Você ainda não concluiu a tarefa. Por favor, continue nesta mesma sessão até terminar.',
           'A execução anterior foi encerrada sem o protocolo de conclusão.',
           'Revise o trabalho já realizado neste mesmo worktree, conclua as validações necessárias e responda com um resumo final.',
           'Inclua obrigatoriamente o marcador ::DONE:: na resposta final.',
@@ -522,9 +579,11 @@ export class DevelopmentSessionRecoveryReconciler {
       return
     }
     try {
+      this.wallFingerprints.set(row.session_id, this.lastObservedFingerprints.get(row.session_id) ?? '')
       await this.consoleAdapter.sendMessage({
         sessionId: session.sessionId,
         message: [
+          'Você ainda não terminou a tarefa. Por favor, continue nesta mesma sessão de onde parou.',
           `A execução anterior foi encerrada por uma limitação de infraestrutura (${failureSignatureLabel(signature)}), não por escolha sua.`,
           ...budgetResumeLines(signature),
           'Retome o trabalho já realizado neste mesmo worktree, conclua as validações necessárias e responda com um resumo final.',
@@ -637,10 +696,135 @@ export class DevelopmentSessionRecoveryReconciler {
 
   private async resetNoProgress(sessionId: number): Promise<void> {
     await this.pool.query(
-      `UPDATE motor_agent_sessions SET no_progress_touch_count=0
+      `UPDATE motor_agent_sessions SET no_progress_touch_count=0, last_failure_signature=NULL
         WHERE id=? AND status='active'`,
       [sessionId],
     )
+  }
+
+  /**
+   * Aproveita sessões DEV fechadas tardiamente como `failed` (ex.: bloqueio
+   * 5441) quando o Console confirma que a sessão ainda está viva ou já
+   * concluiu com `::DONE::` depois do fechamento.
+   */
+  private async reconcileLateCompletedSessions(): Promise<void> {
+    let rows: RecoveryRow[]
+    try {
+      const [result] = await this.pool.query<RecoveryRow[]>(`
+        SELECT mas.id AS session_id, s.tarefa_id, t.external_id AS task_external_id,
+               mas.subtarefa_id, mas.session_key, mas.runtime_session_id,
+               mas.agent_id, mas.model, mas.purpose, ctx.last_run_id AS execution_id, s.status AS subtask_status,
+               mas.last_activity_at,
+               0 AS development_lease_alive,
+               mas.completion_nudge_count, mas.completion_nudged_at, mas.budget_resume_count,
+               mas.no_progress_touch_count, mas.last_failure_signature,
+               (SELECT tr.id FROM test_runs tr
+                 WHERE tr.tarefa_id = s.tarefa_id AND tr.subtarefa_id = s.id AND tr.phase = 'baseline'
+                 ORDER BY tr.finished_at DESC, tr.id DESC LIMIT 1) AS baseline_run_id
+          FROM motor_agent_sessions mas
+          INNER JOIN subtarefas s ON s.id = mas.subtarefa_id
+          INNER JOIN tarefas t ON t.id = s.tarefa_id
+          LEFT JOIN tarefa_contextos_execucao ctx
+            ON ctx.subtarefa_id = s.id AND ctx.sessao_chave = mas.session_key
+           AND ctx.fase = mas.purpose
+         WHERE mas.status = 'failed'
+           AND mas.purpose IN ('development', 'baseline_fix')
+           AND mas.close_reason IN ('development_budget_exhausted', 'development_completion_protocol_exhausted', 'development_session_failed')
+           AND mas.closed_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
+           AND s.status IN ('pending', 'running')
+           AND mas.runtime_session_id IS NOT NULL
+           AND ctx.last_run_id IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM motor_agent_sessions mas2
+              WHERE mas2.subtarefa_id = mas.subtarefa_id AND mas2.status = 'active'
+           )
+         ORDER BY mas.subtarefa_id, mas.closed_at DESC, mas.id DESC
+      `)
+      rows = Array.isArray(result) ? result : []
+    } catch {
+      return
+    }
+    const seen = new Set<number>()
+    for (const row of rows) {
+      if (!row || row.subtarefa_id == null || !row.runtime_session_id || !row.execution_id) continue
+      const subtaskId = Number(row.subtarefa_id)
+      const sessionId = Number(row.session_id)
+      if (seen.has(subtaskId) || this.inFlight.has(sessionId)) continue
+      if (this.consoleAdapter.isLocallyOwned(String(row.runtime_session_id))) continue
+      seen.add(subtaskId)
+      this.inFlight.add(sessionId)
+      try {
+        const taskId = String(row.task_external_id ?? row.tarefa_id)
+        const session: AnalystSession = {
+          sessionId: String(row.runtime_session_id),
+          sessionKey: String(row.session_key),
+          agentId: String(row.agent_id),
+        }
+        this.consoleAdapter.attachSession(session)
+        let status: Awaited<ReturnType<AnalystConsole['getSessionStatus']>>
+        try {
+          status = await this.consoleApi.getSessionStatus(session)
+        } catch {
+          continue
+        }
+        if (status.isComplete && status.lastResponse && /::DONE::/i.test(status.lastResponse)) {
+          if (row.subtask_status === 'pending') {
+            const claimed = await this.repository.claimPendingExecutionForRecovery(subtaskId)
+            if (!claimed) continue
+            row.subtask_status = 'running'
+          }
+          const message: QueueMessage = createQueueMessage({
+            type: 'SUBTASK_EXECUTION_REQUESTED',
+            taskId,
+            executionId: String(row.execution_id),
+            payload: { subtaskId, recoveredSession: true },
+          })
+          if (row.purpose === 'baseline_fix') {
+            const baselineConsumer = this.consumer as typeof this.consumer & { recoverBaselineFixSession?: (input: { message: QueueMessage; response: string }) => Promise<void> }
+            if (!baselineConsumer.recoverBaselineFixSession) continue
+            await baselineConsumer.recoverBaselineFixSession({ message, response: status.lastResponse })
+          } else {
+            await this.consumer.recoverCompletedSession({
+              message,
+              sessionId: session.sessionId,
+              sessionKey: session.sessionKey,
+              model: String(row.model),
+              response: status.lastResponse,
+              ...(row.baseline_run_id ? { baselineRunId: Number(row.baseline_run_id) } : {}),
+            })
+          }
+          await this.pool.query(
+            `UPDATE motor_agent_sessions
+                SET status='completed', close_reason='development_late_done_recovered', closed_at=NOW(), last_activity_at=NOW()
+              WHERE id=? AND status='failed'`,
+            [sessionId],
+          )
+          await this.record(taskId, 'development_late_session_recovered', {
+            sessionId, subtaskId, executionId: row.execution_id,
+          })
+        } else if (status.laneBusy === true) {
+          await this.pool.query(
+            `UPDATE motor_agent_sessions
+                SET status='active', close_reason=NULL, closed_at=NULL, last_failure_signature=NULL, last_activity_at=NOW()
+              WHERE id=? AND status='failed'`,
+            [sessionId],
+          )
+          await this.pool.query(
+            `UPDATE tarefa_contextos_execucao
+                SET estado='open', closed_at=NULL, updated_at=NOW()
+              WHERE subtarefa_id=? AND sessao_chave=? AND estado='closed'`,
+            [subtaskId, row.session_key],
+          )
+          await this.record(taskId, 'development_late_session_reopened_alive', {
+            sessionId, subtaskId, executionId: row.execution_id,
+          })
+        }
+      } catch (error) {
+        console.error(`[Motor v3] Falha ao aproveitar sessão DEV fechada ${sessionId}:`, this.errorMessage(error))
+      } finally {
+        this.inFlight.delete(sessionId)
+      }
+    }
   }
 
   private async requeue(row: RecoveryRow, taskId: string, reason: string): Promise<void> {

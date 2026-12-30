@@ -136,6 +136,12 @@ export interface WorkerLauncherConfig {
    * nudges existente (`maxNoAnswerNudges`), não este.
    */
   maxLivenessExtensions?: number
+  /**
+   * Duração (ms) de cada fatia de extensão quando uma sessão sem handoff
+   * (Monitor / Pós-deploy) ainda está trabalhando ou precisa continuar após
+   * o teto global. Quando omitida, usa min(timeoutMs, max(60s, baseGlobal/2)).
+   */
+  livenessExtensionWindowMs?: number
   sandboxRoot: string // Raiz de worktrees montada (opção a)
   /** Roteia a decisão terminal H6/H7 pelo catálogo quando fornecido. */
   governedFailureHandler?: GovernedFailureHandler
@@ -414,7 +420,11 @@ export class WorkerLauncher {
     // Deve ser menor que o timeout do RabbitMQ. A espera abaixo é limitada ao
     // orçamento restante da entrega, incluindo preparação e baseline.
     const externalBudgetMs = deadlineAt === undefined ? this.config.globalTimeoutMs : Math.max(1, deadlineAt - Date.now())
-    const globalTimeoutMs = Math.min(this.config.globalTimeoutMs, externalBudgetMs)
+    const baseGlobalTimeoutMs = Math.min(this.config.globalTimeoutMs, externalBudgetMs)
+    let effectiveGlobalTimeoutMs = baseGlobalTimeoutMs
+    const extensionSliceMs = (): number =>
+      this.config.livenessExtensionWindowMs
+      ?? Math.min(this.config.timeoutMs, Math.max(60_000, Math.floor(baseGlobalTimeoutMs / 2)))
     const globalStartTime = Date.now()
     
     let attempts = 0
@@ -519,12 +529,12 @@ export class WorkerLauncher {
       const gitStatusText = String(args.verifyData?.status ?? '')
       const diffStatText = String(args.verifyData?.diff ?? '')
       const elapsedAtReviewMs = Date.now() - globalStartTime
-      if (elapsedAtReviewMs > globalTimeoutMs) {
+      if (elapsedAtReviewMs > effectiveGlobalTimeoutMs) {
         // (d) Guard de deadline global: não chama o revisor, registra o
         // skip e deixa a entrega seguir (sem gastar tentativa extra).
         context.logger?.warn('[WorkerLauncher] Revisão do analista pulada: deadline global exaurido no ponto da revisão', {
           elapsedMs: elapsedAtReviewMs,
-          globalTimeoutMs,
+          globalTimeoutMs: effectiveGlobalTimeoutMs,
           attempts: args.attempts,
         })
         reviewSummary = { rounds: reviewRound, ...(reviewRejections > 0 ? { rejections: reviewRejections } : {}), skipped: 'deadline' }
@@ -773,15 +783,15 @@ export class WorkerLauncher {
       // worktree vira `worker_exhausted` e a cadeia é queimada por uma parede
       // que não é do modelo (mesma classe das paredes c6e66bd7/2134).
       const elapsedMs = Date.now() - globalStartTime
-      if (elapsedMs > globalTimeoutMs) {
-        context.logger?.warn(`[WorkerLauncher] Timeout global atingido (${Math.round(elapsedMs / 1000)}s > ${Math.round(globalTimeoutMs / 1000)}s)`)
-        lastError = `Timeout global do worker atingido após ${Math.round(elapsedMs / 1000)}s (limite: ${Math.round(globalTimeoutMs / 1000)}s)`
-        failures.push({ attempt: attempts, ...(lastModel ? { model: lastModel } : {}), error: lastError })
+      if (elapsedMs > effectiveGlobalTimeoutMs) {
+        context.logger?.warn(`[WorkerLauncher] Timeout global atingido (${Math.round(elapsedMs / 1000)}s > ${Math.round(effectiveGlobalTimeoutMs / 1000)}s)`)
+        lastError = `Timeout global do worker atingido após ${Math.round(elapsedMs / 1000)}s (limite: ${Math.round(effectiveGlobalTimeoutMs / 1000)}s)`
         if (
           this.config.handoffSessionOnTimeout
           && context.sessionId
           && budgetRecoveries < (this.config.maxBudgetRecoveries ?? 2)
         ) {
+          failures.push({ attempt: attempts, ...(lastModel ? { model: lastModel } : {}), error: lastError })
           budgetRecoveries++
           context.logger?.warn('[WorkerLauncher] Timeout global com sessão DEV viva; transferindo retomada ao reconciliador (sem esgotar a cadeia)', {
             sessionId: context.sessionId,
@@ -796,6 +806,119 @@ export class WorkerLauncher {
             ...(context.model ? { model: context.model } : {}),
           }
         }
+        // Monitor / Pós-deploy (sem handoff): antes de desistir no timeout
+        // global, sonda a sessão existente. Se já concluiu com ::DONE::,
+        // considera feita; se está viva, estende a espera sem injetar mensagem
+        // nem abrir outro modelo; se interrompida sem ::DONE::, pede continuação
+        // na MESMA sessão.
+        if (
+          !this.config.handoffSessionOnTimeout
+          && context.sessionId
+          && context.consoleApi
+          && typeof context.consoleApi.getSessionStatus === 'function'
+        ) {
+          let probed: { isComplete?: boolean; isFailed?: boolean; lastResponse?: string; laneBusy?: boolean; error?: string } | null = null
+          try {
+            probed = await context.consoleApi.getSessionStatus(context.sessionId)
+          } catch {
+            probed = null
+          }
+          if (probed?.isComplete && probed.lastResponse && /::DONE::/i.test(probed.lastResponse)) {
+            if (!context.worktreePath?.trim()) {
+              return {
+                success: true,
+                response: probed.lastResponse,
+                hasChanges: false,
+                buildPassed: true,
+                attempts: Math.max(1, attempts),
+                ...(lastModel ? { model: lastModel } : {}),
+              }
+            }
+            return this.recoverCompletedTask(
+              context,
+              probed.lastResponse,
+              runDifferentialGate,
+              allowNoChanges,
+              [],
+              allowLegacyNoCodeEvidence,
+              completionKind,
+            )
+          }
+          const maxExtensions = this.config.maxLivenessExtensions ?? 2
+          if (probed?.laneBusy === true) {
+            let handledActiveWait = false
+            while (livenessExtensions < maxExtensions) {
+              const slice = extensionSliceMs()
+              effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + slice
+              livenessExtensions++
+              context.logger?.warn('[WorkerLauncher] Timeout global com sessão ainda trabalhando; estendendo espera na mesma sessão', {
+                sessionId: context.sessionId,
+                livenessExtensions,
+                sliceMs: slice,
+              })
+              const extResult = await waitForCompletion.handler(context, {
+                timeoutMs: Math.min(this.config.timeoutMs, slice),
+              })
+              if (extResult.success) {
+                const extResponse = String(extResult.data?.response ?? '')
+                if (/::DONE::/i.test(extResponse)) {
+                  if (!context.worktreePath?.trim()) {
+                    return {
+                      success: true,
+                      response: extResponse,
+                      hasChanges: false,
+                      buildPassed: true,
+                      attempts: Math.max(1, attempts),
+                      ...(lastModel ? { model: lastModel } : {}),
+                    }
+                  }
+                  return this.recoverCompletedTask(
+                    context,
+                    extResponse,
+                    runDifferentialGate,
+                    allowNoChanges,
+                    [],
+                    allowLegacyNoCodeEvidence,
+                    completionKind,
+                  )
+                }
+                probed = { isComplete: true, lastResponse: extResponse }
+                handledActiveWait = true
+                break
+              }
+              if (extResult.data?.sessionActive === true) {
+                continue
+              }
+              probed = {
+                isComplete: false,
+                isFailed: extResult.data?.sessionInterrupted === true ? false : /Run falhou:/i.test(extResult.error ?? ''),
+                laneBusy: false,
+                error: extResult.error,
+              }
+              handledActiveWait = true
+              break
+            }
+            if (!handledActiveWait) {
+              // Sessão segue viva após todas as extensões: não abre outro modelo.
+              failures.push({ attempt: attempts, ...(lastModel ? { model: lastModel } : {}), error: lastError })
+              break
+            }
+          }
+          if (
+            probed
+            && !probed.isFailed
+            && (!probed.isComplete || !/::DONE::/i.test(probed.lastResponse ?? ''))
+            && noAnswerNudges < (this.config.maxNoAnswerNudges ?? 2)
+          ) {
+            noAnswerNudges++
+            const slice = extensionSliceMs()
+            effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + slice
+            continuationPrompt = buildContinuationPrompt(taskDescription, context)
+            reusableSessionModel = lastModel ?? candidates[attempts]
+            continue
+          }
+        }
+        failures.push({ attempt: attempts, ...(lastModel ? { model: lastModel } : {}), error: lastError })
         break
       }
       
@@ -1009,9 +1132,9 @@ export class WorkerLauncher {
         }
 
         // 4. Aguardar conclusão com timeout
-        const remainingMs = globalTimeoutMs - (Date.now() - globalStartTime)
+        const remainingMs = effectiveGlobalTimeoutMs - (Date.now() - globalStartTime)
         if (remainingMs <= 0) {
-          lastError = `Timeout global do worker atingido (limite: ${Math.round(globalTimeoutMs / 1000)}s)`
+          lastError = `Timeout global do worker atingido (limite: ${Math.round(effectiveGlobalTimeoutMs / 1000)}s)`
           break
         }
         let waitResult = await waitForCompletion.handler(context, {
@@ -1026,9 +1149,10 @@ export class WorkerLauncher {
         // Regra Alexandre 2026-12-22: se está trabalhando → aguardar.
         // O deadline do run expirou mas a sonda final da primitiva provou que
         // o agente continua ativo (laneBusy/progresso). Estende a espera na
-        // MESMA sessão, limitada pelo orçamento global restante e por
-        // `maxLivenessExtensions` — nunca estende às cegas além do budget do
-        // broker (a rede de proteção continua sendo o remainingMs global).
+        // MESMA sessão, limitada por `maxLivenessExtensions`. Para DEV (com
+        // handoff) respeita o orçamento global restante; para Monitor/Pós-deploy
+        // (sem handoff) estende `effectiveGlobalTimeoutMs` por uma fatia em vez
+        // de abandonar a sessão viva.
         const maxExtensions = this.config.maxLivenessExtensions ?? 2
         while (
           !loopAbort
@@ -1036,21 +1160,77 @@ export class WorkerLauncher {
           && waitResult.data?.sessionActive === true
           && livenessExtensions < maxExtensions
         ) {
-          const remainingNow = globalTimeoutMs - (Date.now() - globalStartTime)
-          // Piso mínimo: estender por menos que isso não paga nem um ciclo de
-          // polling — cai no caminho de esgotamento (handoff/retry) em vez
-          // de fingir espera.
-          if (remainingNow <= 15_000) break
+          let waitBudgetMs = effectiveGlobalTimeoutMs - (Date.now() - globalStartTime)
+          if (waitBudgetMs <= 15_000) {
+            if (this.config.handoffSessionOnTimeout) break
+            const slice = extensionSliceMs()
+            effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + slice
+            waitBudgetMs = slice
+          }
           livenessExtensions++
           context.logger?.warn('[WorkerLauncher] Timeout do run com agente ainda trabalhando; estendendo espera na mesma sessão', {
             sessionId: context.sessionId,
             livenessExtensions,
-            remainingMs: remainingNow,
+            remainingMs: waitBudgetMs,
           })
           waitResult = await waitForCompletion.handler(context, {
-            timeoutMs: Math.min(this.config.timeoutMs, remainingNow),
+            timeoutMs: Math.min(this.config.timeoutMs, waitBudgetMs),
           })
           loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
+        }
+
+        // Sem handoff (Monitor/Pós-deploy), quando o run falhou com parede
+        // física/timeout, sonda a sessão antes de falhar: se já terminou com
+        // ::DONE:: considera concluída; se voltou a trabalhar, estende a espera.
+        if (
+          !loopAbort
+          && !waitResult.success
+          && !this.config.handoffSessionOnTimeout
+          && context.sessionId
+          && context.consoleApi
+          && typeof context.consoleApi.getSessionStatus === 'function'
+          && waitResult.data?.sessionActive !== true
+          && waitResult.data?.sessionInterrupted !== true
+          && isBudgetFailureSignature(classifyFailureSignature({ text: waitResult.error }))
+        ) {
+          try {
+            const probe = await context.consoleApi.getSessionStatus(context.sessionId)
+            if (probe.isComplete && probe.lastResponse && /::DONE::/i.test(probe.lastResponse)) {
+              waitResult = { success: true, data: { response: probe.lastResponse } }
+            } else if (probe.laneBusy === true && livenessExtensions < maxExtensions) {
+              let waitBudgetMs = effectiveGlobalTimeoutMs - (Date.now() - globalStartTime)
+              if (waitBudgetMs <= 15_000) {
+                const slice = extensionSliceMs()
+                effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + slice
+                waitBudgetMs = slice
+              }
+              livenessExtensions++
+              waitResult = await waitForCompletion.handler(context, {
+                timeoutMs: Math.min(this.config.timeoutMs, waitBudgetMs),
+              })
+              loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
+              while (
+                !loopAbort
+                && !waitResult.success
+                && waitResult.data?.sessionActive === true
+                && livenessExtensions < maxExtensions
+              ) {
+                let nextBudgetMs = effectiveGlobalTimeoutMs - (Date.now() - globalStartTime)
+                if (nextBudgetMs <= 15_000) {
+                  const slice = extensionSliceMs()
+                  effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + slice
+                  nextBudgetMs = slice
+                }
+                livenessExtensions++
+                waitResult = await waitForCompletion.handler(context, {
+                  timeoutMs: Math.min(this.config.timeoutMs, nextBudgetMs),
+                })
+                loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
+              }
+            }
+          } catch {
+            // Sonda indisponível: segue o tratamento abaixo.
+          }
         }
 
         if (loopAbort) {
@@ -1070,6 +1250,13 @@ export class WorkerLauncher {
         }
 
         if (!waitResult.success) {
+          // Monitor / Pós-deploy: sessão segue ativa após todas as extensões —
+          // não registrar falha de modelo nem abrir nova sessão com outro modelo.
+          if (waitResult.data?.sessionActive === true && !this.config.handoffSessionOnTimeout) {
+            lastError = waitResult.error ?? 'Timeout aguardando conclusão do run (sessão ainda ativa após extensões)'
+            failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
+            break
+          }
           // Regra Alexandre 2026-12-22: se foi interrompida → pedir
           // continuação. A sonda final provou que não há run ativo e não há
           // resposta: o modelo NÃO é o culpado — pede-se continuação na MESMA
@@ -1091,6 +1278,9 @@ export class WorkerLauncher {
               text: typeof waitResult.data?.lastRunError === 'string' ? waitResult.data.lastRunError : waitResult.error,
               finishReason: typeof waitResult.data?.finishReason === 'string' ? waitResult.data.finishReason : undefined,
             })
+            if (effectiveGlobalTimeoutMs - (Date.now() - globalStartTime) <= 15_000) {
+              effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + extensionSliceMs()
+            }
             continuationPrompt = buildContinuationPrompt(taskDescription, context, isBudgetFailureSignature(interruptSignature) ? interruptSignature : undefined)
             reusableSessionModel = model
             attempts--
@@ -1114,8 +1304,8 @@ export class WorkerLauncher {
           // Parede de orçamento no erro do run (ex.: 'request timed out' do
           // Gateway, compactação não recuperada): a sessão preserva contexto e
           // worktree, e o modelo NÃO é o culpado — não registra falha de modelo
-          // (sem cooldown) e transfere o acompanhamento ao reconciliador, que
-          // retoma a MESMA sessão (subtarefa 2134, 2026-12-12).
+          // (sem cooldown) e transfere o acompanhamento ao reconciliador (DEV)
+          // ou pede continuação na MESMA sessão (Monitor/Pós-deploy).
           const waitFailureSignature = classifyFailureSignature({ text: waitResult.error })
           if (
             this.config.handoffSessionOnTimeout
@@ -1134,6 +1324,27 @@ export class WorkerLauncher {
               attempts,
               ...(model ? { model } : {}),
             }
+          }
+          if (
+            !this.config.handoffSessionOnTimeout
+            && isBudgetFailureSignature(waitFailureSignature)
+            && context.sessionId
+            && budgetRecoveries < (this.config.maxBudgetRecoveries ?? 2)
+          ) {
+            budgetRecoveries++
+            context.logger?.warn('Falha de orçamento/timeout sem handoff; pedindo continuação na mesma sessão (sem promover modelo)', {
+              sessionId: context.sessionId,
+              signature: waitFailureSignature,
+              budgetRecoveries,
+            })
+            failures.push({ attempt: attempts, ...(model ? { model } : {}), error: `Falha de orçamento (${failureSignatureLabel(waitFailureSignature)}): ${lastError}` })
+            if (effectiveGlobalTimeoutMs - (Date.now() - globalStartTime) <= 15_000) {
+              effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + extensionSliceMs()
+            }
+            continuationPrompt = buildContinuationPrompt(taskDescription, context, waitFailureSignature)
+            reusableSessionModel = model
+            attempts--
+            continue
           }
           // Subtarefa 3 (bloqueio 5373): o run seguinte à injeção falhou com
           // evidência de lane ocupada/takeover ⇒ parede auto-infligida /
@@ -1898,6 +2109,7 @@ export function buildContinuationPrompt(
     original.context,
     original.header,
     '',
+    'Você ainda não terminou a tarefa. Por favor, continue de onde parou nesta mesma sessão até concluir.',
     'A execução anterior foi encerrada sem o protocolo de conclusão.',
     // Quando a parede é conhecida (orçamento), ensinar a remediação específica
     // é o que evita que a retomada esbarre na mesma parede (subtarefa 2134).
