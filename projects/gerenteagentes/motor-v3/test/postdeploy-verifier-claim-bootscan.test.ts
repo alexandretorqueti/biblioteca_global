@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { PostDeployVerifier } from '../src/monitor/PostDeployVerifier.js'
+import { PostDeployVerifier, resolvePostDeployScanWindowHours, POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT } from '../src/monitor/PostDeployVerifier.js'
 import type { PostDeployPromptResolver } from '../src/monitor/PostDeployPromptResolver.js'
 import type { QueueMessage } from '../src/queue/index.js'
 import type { WorkerLauncher } from '../src/worker-launcher/WorkerLauncher.js'
@@ -146,10 +146,15 @@ function createMockPool(state: {
       // linhas marcadas com `scan: true` (ajude de modelagem para os
       // predicados-relógio — ORPHAN/stale — que memória nenhuma resolve sozinha).
       if (sqlLower.includes('deploy_batches') && sqlLower.includes('left join motor_postdeploy_verifications')) {
+        // Janela de varredura do mock espelha o BIND real do bootScan (subtarefa 1
+        // posdeploy-resgate-sem-janela-48h): params[1] = resolvePostDeployScanWindowHours()
+        // na query real [heartbeat, window, stale×3, window(HUMAN_REDO), heartbeat].
+        // Fallback 336 = default da fonte única.
+        const windowHours = Number(params?.[1]) > 0 ? Number(params[1]) : 336
         const rows = state.deployBatches
           .filter(b => b.status === 'succeeded')
           .filter(b => {
-            const cutoff = new Date(Date.now() - 48 * 60 * 60 * 1000)
+            const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000)
             return b.finished_at >= cutoff
           })
           .filter(b => {
@@ -431,11 +436,13 @@ describe('PostDeployVerifier — Claim idempotente e Boot scan (Subtarefa 1 / ta
       expect(state.verifications).toHaveLength(1) // Nenhuma nova
     })
 
-    it('ignora batch succeeded fora da janela de 48 horas', async () => {
+    it('reclama batch succeeded de 72h — janela padrão ampliada para 336h (subtarefa 1, regressão direta dos zumbis 703/621/610/590)', async () => {
+      // Antes da fonte única, o literal de 48h deixava este batch 'running sem
+      // verificação' zumbi ad aeternum. Com default 336h ele volta a ser varrido.
       const state = {
         verifications: [] as MockVerificationRow[],
         deployBatches: [
-          { batch_id: 'batch-old', status: 'succeeded', finished_at: new Date(Date.now() - 72 * 60 * 60 * 1000) }, // 72h atrás
+          { batch_id: 'batch-old-72h', status: 'succeeded', finished_at: new Date(Date.now() - 72 * 60 * 60 * 1000) }, // 72h atrás
         ],
         nextId: 1,
       }
@@ -450,9 +457,48 @@ describe('PostDeployVerifier — Claim idempotente e Boot scan (Subtarefa 1 / ta
       const verifier = new PostDeployVerifier(pool, worker, prompts, events, notifier, logger)
       await verifier.bootScan()
 
-      // Query retorna vazio (batch fora da janela de 48h)
+      // Dentro de 336h ⇒ o boot scan alcança e processa o batch.
+      expect(executeTaskSpy).toHaveBeenCalled()
+      expect(state.verifications).toHaveLength(1)
+      expect(state.verifications[0]!.batch_id).toBe('batch-old-72h')
+    })
+
+    it('respeita MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS=24: batch de 72h fica fora da janela (config respected)', async () => {
+      const state = {
+        verifications: [] as MockVerificationRow[],
+        deployBatches: [
+          { batch_id: 'batch-old-72h', status: 'succeeded', finished_at: new Date(Date.now() - 72 * 60 * 60 * 1000) }, // 72h atrás
+        ],
+        nextId: 1,
+      }
+      const pool = createMockPool(state)
+      const worker = createMockWorker()
+      const executeTaskSpy = worker.executeTask as ReturnType<typeof vi.fn>
+      const prompts = createMockPromptResolver()
+      const events = createMockEvents()
+      const notifier = createMockNotifier()
+      const logger = createMockLogger()
+
+      // Janela resolvida POR CONSULTA ⇒ o env definido antes do bootScan vale
+      // sem reconstruir o verifier (mesmo efeito no MySQL real).
+      process.env.MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS = '24'
+      try {
+        const verifier = new PostDeployVerifier(pool, worker, prompts, events, notifier, logger)
+        await verifier.bootScan()
+      } finally {
+        delete process.env.MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS
+      }
+
+      // Fora de 24h ⇒ intocado (proteção anti-histórico continua existindo, só
+      // que com janela configurável).
       expect(executeTaskSpy).not.toHaveBeenCalled()
       expect(state.verifications).toHaveLength(0)
+      // O bind da janela chegou à query real com o valor do env (336h default
+      // seria ≥ 72h): params[1] do SELECT bootScan.
+      const scanCall = (pool.query as ReturnType<typeof vi.fn>).mock.calls
+        .find(([sql]) => String(sql).toLowerCase().includes('left join motor_postdeploy_verifications'))
+      expect(scanCall).toBeTruthy()
+      expect(scanCall![1]).toContain(24)
     })
 
     it('ignora batch com status diferente de succeeded', async () => {
@@ -771,5 +817,26 @@ describe('PostDeployVerifier — Claim idempotente e Boot scan (Subtarefa 1 / ta
       expect(failRow?.status).toBe('failed')
       expect(okRow?.status).toBe('consistent')
     })
+  })
+})
+
+// ───────────────────────────────────────────────────────────────────────────
+// Subtarefa 1 (posdeploy-resgate-sem-janela-48h): fonte única da janela de
+// varredura — env MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS, default 336h (14 dias).
+// ───────────────────────────────────────────────────────────────────────────
+describe('resolvePostDeployScanWindowHours — fonte única da janela (subtarefa 1)', () => {
+  it('default 336h quando o env está ausente', () => {
+    expect(POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT).toBe(336)
+    expect(resolvePostDeployScanWindowHours({})).toBe(336)
+  })
+
+  it('respeita env custom (24h — paridade config respected)', () => {
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: '24' })).toBe(24)
+  })
+
+  it('env inválido (0, negativo, NaN) cai no default — nunca desliga a janela', () => {
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: '0' })).toBe(336)
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: '-5' })).toBe(336)
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: 'abc' })).toBe(336)
   })
 })

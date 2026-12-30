@@ -96,7 +96,8 @@ após `bootScan()`:
 
 - `bootScan` também reivindica linhas `pending` com `retry_count>0` e
   `running` **órfãs** (`updated_at` vencido além de `timeoutMs` + 5 min) de
-  batches `succeeded` nas últimas 48h, via claim CAS (órfãs primeiro passam por
+  batches `succeeded` dentro da janela de varredura (fonte única,
+  default 336h), via claim CAS (órfãs primeiro passam por
   `resetStaleRunningVerification`, CAS `running→pending` vencido).
 - `resumePendingRetries` reemite a mensagem retry para as mesmas condições
   (cobre o caso em que a mensagem se perdeu antes do consumo).
@@ -129,15 +130,20 @@ após `bootScan()`:
   `deadLetterReason: 'invalid-message'`). O `DlqReconciler` (família
   `postdeploy`) complementa: ao re-enfileirar mensagem recuperável com
   `taskId` vazio, **repara** o campo com o `batchId` do payload.
-- **Anti-histórico:** tudo estritamente restrito à janela de 48h — linhas
-  antigas fora dela permanecem intocadas (limpeza é tarefa separada, fora do
-  escopo).
+- **Anti-histórico:** tudo estritamente restrito à janela de varredura — fonte
+  única `resolvePostDeployScanWindowHours()` (env
+  `MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS`, default **336h / 14 dias**; subtarefa 1
+  da tarefa posdeploy-resgate-sem-janela-48h, 30/12/2026: a literal de 48h
+  deixava zumbis 'Em execução' como os vids 703/621/610/590 fora dela para
+  sempre). Linhas antigas além da janela permanecem intocadas (limpeza é tarefa
+  separada, fora do escopo).
 - Execução viva (`running` com `updated_at` novo) nunca é tocada.
 
-### Caminho manual para linhas fora da janela de 48h
+### Caminho manual para linhas fora da janela de varredura
 
-Os três predicates operam apenas sobre batches `succeeded` concluídos nas
-últimas 48h (regra `db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)`). Para
+Os predicates operam apenas sobre batches `succeeded` concluídos dentro da
+janela configurável (regra `db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)`
+com `?` = `MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS`, default 336). Para
 reverificar um lote mais antigo (ex.: 485/488/494 da investigação de
 2026-12-22, batches de 15-16/12), o caminho é a **re-injeção via outbox** — o
 `QueueConsumer` não consulta a janela:
@@ -147,7 +153,7 @@ reverificar um lote mais antigo (ex.: 485/488/494 da investigação de
 UPDATE motor_postdeploy_verifications
    SET status = 'pending', retry_count = 0
  WHERE batch_id = '<batchId>';
--- 2) publicar a mensagem retry no outbox (consumidor não consulta a janela 48h)
+-- 2) publicar a mensagem retry no outbox (consumidor não consulta a janela)
 INSERT INTO motor_outbox
   (message_id, type, destination_queue, task_id, execution_id,
    payload_json, timestamp, correlation_id, status, attempt)
