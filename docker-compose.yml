@@ -260,6 +260,7 @@ services:
       - ${REPO_PATH:-/run/media/alexandre/12T/codigofonte/biblioteca-global}:/data/workspace/projects/codigofonte/biblioteca-global:rw
       # Repos de outros projetos para o motor-v3 trabalhar
       - /home/alexandre/codigofonte/openclaw-console:/data/workspace/projects/codigofonte/openclaw-console:rw
+      - /home/alexandre/codigofonte/painel:/data/workspace/projects/codigofonte/painel:rw
       # Workspace do agente para worktrees do Motor.
       - ${AGENTS_WORKSPACE_PATH_HOST:-/home/alexandre/agentes}:/data/workspace/projects/agentes:rw
       # Chave SSH do GitHub para a fase PUBLISH do Motor (somente leitura)
