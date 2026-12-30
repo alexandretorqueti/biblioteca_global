@@ -6,7 +6,9 @@ import type { QueueMessage } from '../queue/index.js'
 import {
   REQUIRED_SETUP_ARTIFACTS,
   deriveSetupChecklist,
+  hasValidStandaloneChecklist,
   resolveSetupProjectDir,
+  setupSmokeTestWaived,
   validateSetupCompletion,
   type FsLike,
   type SetupGateResult,
@@ -131,6 +133,22 @@ export function reasonsInvolveSmokeTest(reasons: string[]): boolean {
   return reasons.some(reason => reason.includes('smoke_test'))
 }
 
+/**
+ * (b) task-p2-1429: predicado de candidato de evidência aceitável para o gate.
+ * Monorepo e standalone COM deploy próprio: primeiro JSON com smoke_test
+ * válido (comportamento histórico, byte-a-byte). Standalone com
+ * deploy_kind='manual' (smoke dispensado): aceita também evidência com
+ * checklist standalone válido e SEM smoke_test — promove o JSON com
+ * checklist+gates válido em vez de reprovar por ausência de smoke.
+ */
+export function isValidSetupEvidenceCandidate(
+  parsed: unknown,
+  opts: { smokeTestWaived: boolean },
+): boolean {
+  if (hasValidSmokeTest((parsed as { smoke_test?: unknown }).smoke_test)) return true
+  return opts.smokeTestWaived && hasValidStandaloneChecklist(parsed)
+}
+
 /** Predicado de smoke_test válido (mesma regra do gate de evidência). */
 export function hasValidSmokeTest(value: unknown): value is SmokeTestEvidence {
   if (!value || typeof value !== 'object') return false
@@ -185,8 +203,8 @@ export async function reconcileSetupCompletion(
     return { outcome: 'skipped_already_verified', slug }
   }
 
-  const [taskRows] = await pool.query<Array<RowDataPacket & { id: number; external_id: string | null; repo_path: string | null; project_layout: 'monorepo' | 'standalone' | null }>>(
-    `SELECT t.id, t.external_id, pmc.repo_path, pmc.project_layout
+  const [taskRows] = await pool.query<Array<RowDataPacket & { id: number; external_id: string | null; repo_path: string | null; project_layout: 'monorepo' | 'standalone' | null; deploy_kind: string | null }>>(
+    `SELECT t.id, t.external_id, pmc.repo_path, pmc.project_layout, pmc.deploy_kind
        FROM tarefas t
        LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
       WHERE t.external_id = ?
@@ -201,7 +219,10 @@ export async function reconcileSetupCompletion(
   const databaseTaskId = Number(task.id)
 
   // (2) Evidência smoke_test: primeiro JSON válido em subtarefas.resultado
-  // (coluna text) das subtarefas verified da tarefa.
+  // (coluna text) das subtarefas verified da tarefa. task-p2-1429: quando o
+  // gate dispensa smoke (standalone deploy_kind='manual'), um JSON com
+  // checklist standalone válido também é candidato.
+  const smokeTestWaived = setupSmokeTestWaived(task.project_layout ?? 'monorepo', task.deploy_kind ?? null)
   const [evidenceRows] = await pool.query<Array<RowDataPacket & { resultado: string | null }>>(
     `SELECT s.resultado
        FROM subtarefas s
@@ -212,7 +233,7 @@ export async function reconcileSetupCompletion(
   let candidate: unknown = null
   for (const row of evidenceRows) {
     for (const parsed of parseJsonObjectCandidates(row.resultado)) {
-      if (hasValidSmokeTest((parsed as { smoke_test?: unknown }).smoke_test)) {
+      if (isValidSetupEvidenceCandidate(parsed, { smokeTestWaived })) {
         candidate = parsed
         break
       }
@@ -279,6 +300,7 @@ export async function reconcileSetupCompletion(
       evidence,
       projectDir,
       layout,
+      deployKind: task.deploy_kind ?? null,
       fs: options.fs,
     })
   } catch (error) {
@@ -286,7 +308,9 @@ export async function reconcileSetupCompletion(
   }
   const reasons = [...gate.ok ? [] : gate.reasons]
   if (!gate.ok && candidate === null) {
-    reasons.unshift('nenhum resultado de subtarefa verified com evidência smoke_test JSON válida (subtarefas.resultado)')
+    reasons.unshift(smokeTestWaived
+      ? 'nenhum resultado de subtarefa verified com evidência JSON válida (smoke_test ou checklist standalone) (subtarefas.resultado)'
+      : 'nenhum resultado de subtarefa verified com evidência smoke_test JSON válida (subtarefas.resultado)')
   }
 
   // (4) Convergência explícita: verified ou failed — nunca 'queued' silencioso.
