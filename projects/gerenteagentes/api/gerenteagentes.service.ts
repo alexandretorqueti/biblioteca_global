@@ -5718,6 +5718,82 @@ export class GerenteAgentesService {
   }
 
   // ============================================================================
+  // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
+  // task-p2-1403/2518)
+  //
+  // `projeto_motor_config.plan_review_enabled` (migration 0156): 0 = fluxo
+  // pré-funcionalidade (materialização direta das subtarefas); 1 = o plano do
+  // analista passa por um revisor antes da materialização. O Motor lê a flag
+  // UMA vez por análise, sem cache — ligar/desligar vale para a próxima
+  // análise, sem redeploy.
+  // Nenhum modelo é hardcoded nem filtrado aqui: o revisor usa a cadeia de
+  // modelos configurada para o MONITOR no projeto (decisão fechada com o
+  // Alexandre — a escolha é 100% na tela de modelos).
+  // Quando o projeto não tem linha em projeto_motor_config, vale o padrão
+  // no-overwrite de `projeto-motor-config-defaults`: a linha nasce dos
+  // defaults monorepo via `ensureMotorConfigPadrao` (idempotente, nunca
+  // sobrescreve linha existente) e só então a flag é aplicada.
+  // ============================================================================
+
+  /**
+   * Lê a flag de revisão de plano do projeto (join via projetos_captados.slug
+   * — mesmo caminho que o Motor lê). Sem linha de config = false (o default
+   * da migration 0156); nunca 404 na leitura, para a tela abrir o projeto e
+   * mostrar o estado real.
+   */
+  async getPlanReviewConfig(projectKey: string): Promise<{ projectKey: string; planReviewEnabled: boolean }> {
+    const db = await this.dbDoMotor();
+    const [rows] = await db.execute(sql`
+      SELECT pmc.plan_review_enabled
+      FROM projetos_captados pc
+      JOIN projeto_motor_config pmc ON pmc.projeto_id = pc.id
+      WHERE pc.slug = ${projectKey}
+      LIMIT 1
+    `) as unknown as [Array<{ plan_review_enabled: number | string | null }>];
+    const row = rows[0];
+    // tinyint(1) pode chegar como número ou string do driver — normaliza.
+    const enabled = row && row.plan_review_enabled !== null && row.plan_review_enabled !== undefined
+      ? Number(row.plan_review_enabled) === 1
+      : false;
+    return { projectKey, planReviewEnabled: enabled };
+  }
+
+  /**
+   * Grava a flag de revisão de plano do projeto. Contrato: body
+   * `{ planReviewEnabled: boolean }` — qualquer outro tipo é rejeitado com
+   * 400 (validação de tipo; sem coercão silenciosa de "1"/"true").
+   * Persiste apenas a coluna `plan_review_enabled`; as demais colunas da
+   * config permanecem intactas (padrão no-overwrite).
+   */
+  async setPlanReviewConfig(
+    projectKey: string,
+    enabled: unknown,
+  ): Promise<{ projectKey: string; planReviewEnabled: boolean }> {
+    if (typeof enabled !== 'boolean') {
+      throw new BadRequestException(
+        `planReviewEnabled inválido: '${String(enabled)}' — esperado boolean (true/false)`,
+      );
+    }
+    const db = await this.dbDoMotor();
+    const [projetos] = await db.execute(sql`
+      SELECT pc.id FROM projetos_captados pc WHERE pc.slug = ${projectKey} LIMIT 1
+    `) as unknown as [Array<{ id: number | string }>];
+    const projetoId = Number(projetos[0]?.id);
+    if (!Number.isInteger(projetoId) || projetoId <= 0) {
+      throw new NotFoundException(`Projeto não encontrado: '${projectKey}'`);
+    }
+    // No-overwrite (projeto-motor-config-defaults): garante a linha com os
+    // defaults monorepo quando ausente; nunca altera linha existente.
+    await ensureMotorConfigPadrao(db, projetoId);
+    await db.execute(sql`
+      UPDATE projeto_motor_config
+      SET plan_review_enabled = ${enabled ? 1 : 0}
+      WHERE projeto_id = ${projetoId}
+    `);
+    return { projectKey, planReviewEnabled: enabled };
+  }
+
+  // ============================================================================
   // INICIAR DESENVOLVIMENTO (integração 1:1 com core)
   // ============================================================================
 

@@ -999,6 +999,38 @@ export class GerenteAgentesController {
     return this.service.setPostDeployConfig(this.projectKeyOuErro(projectKey), body.timeoutMs);
   }
 
+  // ============================================================================
+  // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
+  // task-p2-1403/2518)
+  //
+  // `projeto_motor_config.plan_review_enabled` (migration 0156): desligada
+  // (default) o fluxo segue idêntico ao pré-funcionalidade; ligada, o plano do
+  // analista é revisado por um segundo modelo antes de criar as subtarefas.
+  // O revisor usa a cadeia MONITOR configurada no projeto — nenhum modelo é
+  // hardcoded aqui. Mesmo caminho/permissão do postdeploy-config
+  // (admin/gerente/operador); vale para a próxima análise, sem redeploy.
+  // ============================================================================
+
+  /** Lê a flag de revisão de plano do projeto. */
+  @Get('plan-review-config/:projectKey')
+  @Roles('admin', 'gerente', 'operador')
+  getPlanReviewConfig(@Param('projectKey') projectKey: string) {
+    return this.service.getPlanReviewConfig(this.projectKeyOuErro(projectKey));
+  }
+
+  /** Grava a flag de revisão de plano do projeto ({ planReviewEnabled: boolean }). */
+  @Put('plan-review-config/:projectKey')
+  @Roles('admin', 'gerente', 'operador')
+  setPlanReviewConfig(
+    @Param('projectKey') projectKey: string,
+    @Body() body: { planReviewEnabled?: unknown },
+  ) {
+    if (!body || typeof body !== 'object' || !('planReviewEnabled' in body)) {
+      throw new BadRequestException('Body inválido — esperado { planReviewEnabled: boolean }');
+    }
+    return this.service.setPlanReviewConfig(this.projectKeyOuErro(projectKey), body.planReviewEnabled);
+  }
+
   /**
    * Modelos disponíveis no Console OpenClaw (proxy — task-66): alimenta o
    * combo de escolha de modelos por projeto. Admin/gerente escolhem;
