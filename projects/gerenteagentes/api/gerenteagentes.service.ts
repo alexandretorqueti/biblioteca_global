@@ -127,6 +127,16 @@ import {
   type CalibracaoRevisaoRow,
   type DistribuicaoRodadasRow,
 } from './calibracao-revisao';
+import {
+  montarRelatorioCalibracaoRevisaoPlano,
+  montarSqlCalibracaoRevisaoPlano,
+  normalizarPlanReviewResumo,
+  resolverPeriodoCalibracaoPlano,
+  sqlUltimoPlanReviewDaTarefa,
+  type PeriodoResolvido,
+  type TaskPlanReviewResumoDetalhe,
+  type TaskPlanReviewRow,
+} from './calibracao-revisao-plano';
 import { normalizeModelName } from './model-name-normalizer';
 
 /** Projeto de origem resolvido para listagem/detalhe de tarefas (subtarefa 3). */
@@ -3260,6 +3270,55 @@ export class GerenteAgentesService {
     return { itens, distribuicaoRodadas, geradoEm: new Date().toISOString() };
   }
 
+  /**
+   * Contadores de calibração da REVISÃO DE PLANO (funcionalidade 9 —
+   * revisao-de-plano-analista, task-p2-1402/2499): agrega `task_plan_reviews`
+   * por período (`dias` OU `desde`/`ate`; sem parâmetros → todo o histórico).
+   *
+   * Mesma família de `listarCalibracaoRevisao`: a SQL canônica e a agregação
+   * vivem no módulo puro (`calibracao-revisao-plano.ts`, paridade travada por
+   * teste); aqui só resolve o período, executa uma consulta e monta o
+   * relatório. Leitura pura: tabela ausente (banco pré-migration 0153) ou sem
+   * dados responde estrutura zerada, nunca 500. Período inválido → 400 com
+   * mensagem PT-BR.
+   */
+  async listarCalibracaoRevisaoPlano(
+    _projeto: ProjetoResumo,
+    query: { dias?: string; desde?: string; ate?: string } = {},
+  ) {
+    let periodo: PeriodoResolvido;
+    try {
+      periodo = resolverPeriodoCalibracaoPlano(query);
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : String(err));
+    }
+    const db = await this.dbDoMotor();
+    let rows: TaskPlanReviewRow[] = [];
+    try {
+      const [resultado] = await db.execute(sql.raw(montarSqlCalibracaoRevisaoPlano(periodo)));
+      rows = resultado as unknown as TaskPlanReviewRow[];
+    } catch (err) {
+      if (GerenteAgentesService.ehTabelaAusente(err)) {
+        // Banco pré-migration 0153: relatório zerado com o período ecoado.
+        return montarRelatorioCalibracaoRevisaoPlano([], periodo);
+      }
+      throw err;
+    }
+    return montarRelatorioCalibracaoRevisaoPlano(rows, periodo);
+  }
+
+  /** MySQL: tabela inexistente (ER_NO_SUCH_TABLE / errno 1146) em qualquer wrapper do driver. */
+  private static ehTabelaAusente(err: unknown): boolean {
+    const e = err as {
+      code?: string; errno?: number;
+      driverError?: { code?: string; errno?: number };
+      cause?: { code?: string; errno?: number };
+    } | null;
+    const code = e?.code ?? e?.driverError?.code ?? e?.cause?.code;
+    const errno = e?.errno ?? e?.driverError?.errno ?? e?.cause?.errno;
+    return code === 'ER_NO_SUCH_TABLE' || errno === 1146;
+  }
+
   /** Agregação somente leitura das durações observadas pelo Motor. */
   async listarDuracoesTarefa(_projeto: ProjetoResumo, tarefaId: number) {
     const db = await this.dbDoMotor();
@@ -5226,6 +5285,23 @@ export class GerenteAgentesService {
           montarBloqueioResumoBloco,
         );
       }
+
+      // Revisão de plano (funcionalidade 9, task-p2-1402/2499): resumo da
+      // última linha de `task_plan_reviews` da tarefa para o badge
+      // "plano revisado (n→m)" / "revisão pulada" no detalhe. Consulta
+      // ADITIVA com degradação segura: sem tabela (pré-migration 0153), sem
+      // registro ou falha de leitura → planReview = null (nunca 500 — a
+      // revisão é opcional por design/fail-open).
+      let planReview: TaskPlanReviewResumoDetalhe | null = null;
+      try {
+        const [linhasReview] = await db.execute(sql.raw(sqlUltimoPlanReviewDaTarefa(tarefaId)));
+        const resumo = normalizarPlanReviewResumo(
+          (linhasReview as unknown as TaskPlanReviewRow[])[0] ?? null,
+        );
+        planReview = resumo ?? null;
+      } catch {
+        planReview = null;
+      }
       
       return { 
         motorId, 
@@ -5260,6 +5336,10 @@ export class GerenteAgentesService {
           capacityWait: motorTask.capacityWait ?? null,
           dependsOnTaskIds: dependenciasIds,
           dependencias,
+          // Última revisão de plano da tarefa (task_plan_reviews) — campo
+          // aditivo para o badge do Mapa de agentes; null quando não há
+          // revisão (ou banco pré-migration).
+          planReview,
           // Projeto de origem da tarefa materializada por plano/setup (ver
           // resolverOrigemProjetoPorIds). A UI exibe “Projeto de origem”
           // quando origemDivergente (executor de outro projeto).

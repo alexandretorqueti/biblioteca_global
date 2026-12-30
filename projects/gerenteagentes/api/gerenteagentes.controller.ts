@@ -816,6 +816,25 @@ export class GerenteAgentesController {
     return this.service.listarCalibracaoRevisao(projeto);
   }
 
+  /**
+   * Contadores de calibração da Revisão de Plano (funcionalidade 9,
+   * task-p2-1402/2499): totais/percentuais por veredito, distribuição de
+   * tipos de mudança, duração média e quebra por modelo sobre
+   * `task_plan_reviews`, com filtro de período `dias` OU `desde`/`ate`
+   * (sem parâmetros = todo o histórico). Leitura pura; tabela ausente ou
+   * vazia → estrutura zerada; período inválido → 400.
+   */
+  @Get('relatorios/calibracao-revisao-plano')
+  @Roles('admin', 'gerente', 'operador')
+  listarCalibracaoRevisaoPlano(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Query('dias') dias?: string,
+    @Query('desde') desde?: string,
+    @Query('ate') ate?: string,
+  ) {
+    return this.service.listarCalibracaoRevisaoPlano(projeto, { dias, desde, ate });
+  }
+
   // ============================================================================
   // AGENTES (sincronização com OpenClaw)
   // ============================================================================
