@@ -507,6 +507,7 @@ export const waitForCompletion: PrimitiveDefinition = {
       // fingerprint de atividade para detectar progresso entre polls e decidir
       // no instante do corte se o agente está trabalhando ou foi interrompido.
       let lastFingerprint: string | undefined
+      let progressCount = 0
       let lastProgressAt = startTime
 
       while (Date.now() - startTime < timeout) {
@@ -554,6 +555,7 @@ export const waitForCompletion: PrimitiveDefinition = {
         }
 
         if (status.activity?.fingerprint !== undefined && status.activity.fingerprint !== lastFingerprint) {
+          if (lastFingerprint !== undefined) progressCount++
           lastFingerprint = status.activity.fingerprint
           lastProgressAt = Date.now()
         }
@@ -590,7 +592,9 @@ export const waitForCompletion: PrimitiveDefinition = {
         }
         const progressedNow =
           final.activity?.fingerprint !== undefined && final.activity.fingerprint !== lastFingerprint
-        if (final.laneBusy === true || progressedNow) {
+        const recentWindowMs = Math.min(120_000, Math.max(pollInterval * 3, Math.floor(timeout / 2)))
+        const hadRecentProgress = progressCount > 0 && (Date.now() - lastProgressAt) <= recentWindowMs
+        if (final.laneBusy === true || progressedNow || hadRecentProgress) {
           return {
             success: false,
             error: `${baseError} (sessão ativa: agente trabalhando)`,

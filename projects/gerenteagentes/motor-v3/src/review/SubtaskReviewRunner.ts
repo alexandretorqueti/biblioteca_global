@@ -32,6 +32,7 @@
 
 import type { PoolConnection } from 'mysql2/promise'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
+import { classifyFailureSignature, isBudgetFailureSignature } from '../shared/failureSignature.js'
 import { normalizeModelName } from '../shared/modelNameNormalizer.js'
 import {
   derivePairProvider,
@@ -80,6 +81,15 @@ export interface ReviewConsoleSessionStatus {
   isFailed?: boolean
   lastResponse?: string
   error?: string
+  laneBusy?: boolean
+  activity?: { fingerprint?: string; repeatedToolCalls: number }
+}
+
+export class ReviewSessionStillActiveError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ReviewSessionStillActiveError'
+  }
 }
 
 /** Porta mínima do Console usada pelo revisor (mesmo formato do AnalystConsole). */
@@ -171,6 +181,10 @@ export interface SubtaskReviewRunnerConfig {
   timeoutMs?: number
   /** Intervalo do polling de status; default 3 s. */
   pollIntervalMs?: number
+  /** Extensões máximas quando a sessão revisora segue viva após timeout. Default 2. */
+  maxLivenessExtensions?: number
+  /** Pedidos máximos de continuação na mesma sessão após interrupção sem resposta. Default 2. */
+  maxContinuationNudges?: number
   /**
    * task-p2-1234/1979: porta de conexão transacional do gate de capacidade de
    * revisão (seleção de par + lease phase='review'). Ausente → gate/lease
@@ -546,6 +560,8 @@ export class SubtaskReviewRunner {
   private readonly attemptsPerModel: number
   private readonly timeoutMs: number
   private readonly pollIntervalMs: number
+  private readonly maxLivenessExtensions: number
+  private readonly maxContinuationNudges: number
   private readonly flagResolver: ((key: string) => boolean | Promise<boolean>) | null
   private readonly now: () => number
   private readonly emitEvent: ((input: ReviewEventInput) => unknown) | null
@@ -561,6 +577,8 @@ export class SubtaskReviewRunner {
       ?? positiveInt(process.env.MOTOR_REVIEW_ATTEMPTS_PER_MODEL, REVIEW_DEFAULT_ATTEMPTS_PER_MODEL)
     this.timeoutMs = config.timeoutMs ?? positiveInt(process.env.MOTOR_REVIEW_TIMEOUT_MS, 10 * 60 * 1000)
     this.pollIntervalMs = config.pollIntervalMs ?? positiveInt(process.env.MOTOR_REVIEW_POLL_INTERVAL_MS, 3_000)
+    this.maxLivenessExtensions = Math.max(0, Math.floor(config.maxLivenessExtensions ?? 2))
+    this.maxContinuationNudges = Math.max(0, Math.floor(config.maxContinuationNudges ?? 2))
     this.flagResolver = config.flagResolver ?? null
     this.now = config.now ?? (() => Date.now())
     this.emitEvent = config.emitEvent ?? null
@@ -741,6 +759,17 @@ export class SubtaskReviewRunner {
             })
           } catch (error) {
             lastError = asError(error)
+            if (lastError instanceof ReviewSessionStillActiveError) {
+              const activeOutcome: ReviewOpinionOutcome = {
+                ...this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed),
+                chain: fullChain,
+              }
+              if (lastReserved) {
+                activeOutcome.reservedModel = normalizeModelName(lastReserved.model)
+                activeOutcome.reservedProvider = lastReserved.provider
+              }
+              return activeOutcome
+            }
           } finally {
             await this.releaseReviewLeaseQuiet(leaseExecutionId)
           }
@@ -772,6 +801,12 @@ export class SubtaskReviewRunner {
           }
         } catch (error) {
           lastError = asError(error)
+          if (lastError instanceof ReviewSessionStillActiveError) {
+            return {
+              ...this.unavailableOutcome(modelsTried, attemptsMade, lastError, lastParsed),
+              chain: fullChain,
+            }
+          }
         }
       }
       // Modelo esgotou as tentativas: cooldown 10 min (padrão start.ts:343) e segue.
@@ -1082,26 +1117,108 @@ export class SubtaskReviewRunner {
    * qualquer status bem-sucedido zera o contador.
    */
   private async waitForResult(session: ReviewConsoleSession, subtaskId: string | number): Promise<string> {
-    const deadline = Date.now() + this.timeoutMs
+    let deadline = Date.now() + this.timeoutMs
     let transientPollErrors = 0
-    while (Date.now() < deadline) {
-      let status: ReviewConsoleSessionStatus
-      try {
-        status = await this.consoleApi.getSessionStatus(session)
-        transientPollErrors = 0
-      } catch (error) {
-        if (!isTransientConsoleError(asError(error)) || ++transientPollErrors > TRANSIENT_POLL_ERROR_LIMIT) throw error
+    let lastFingerprint: string | undefined
+    let progressCount = 0
+    let lastProgressAt = Date.now()
+    let livenessExtensions = 0
+    let continuationNudges = 0
+    while (true) {
+      while (Date.now() < deadline) {
+        let status: ReviewConsoleSessionStatus
+        try {
+          status = await this.consoleApi.getSessionStatus(session)
+          transientPollErrors = 0
+        } catch (error) {
+          if (!isTransientConsoleError(asError(error)) || ++transientPollErrors > TRANSIENT_POLL_ERROR_LIMIT) throw error
+          await sleep(this.pollIntervalMs)
+          continue
+        }
+        if (status.isFailed) {
+          if (status.laneBusy === true) {
+            await sleep(this.pollIntervalMs)
+            continue
+          }
+          if (
+            isBudgetFailureSignature(classifyFailureSignature({ text: status.error }))
+            && continuationNudges < this.maxContinuationNudges
+          ) {
+            continuationNudges++
+            await this.consoleApi.sendMessage({
+              session,
+              message: 'Você ainda não terminou a revisão anterior. Por favor, continue nesta mesma sessão de onde parou e envie o veredito completo.',
+            })
+            deadline = Date.now() + this.timeoutMs
+            continue
+          }
+          throw new Error(status.error ?? `Sessão de revisão falhou (subtarefa ${subtaskId})`)
+        }
+        if (status.isComplete) {
+          if (!status.lastResponse) throw new Error('Sessão de revisão concluiu sem resposta')
+          return status.lastResponse
+        }
+        if (status.activity?.fingerprint !== undefined && status.activity.fingerprint !== lastFingerprint) {
+          if (lastFingerprint !== undefined) progressCount++
+          lastFingerprint = status.activity.fingerprint
+          lastProgressAt = Date.now()
+        }
         await sleep(this.pollIntervalMs)
+      }
+      // Sonda final de vivacidade antes de declarar timeout (bloqueio 5441).
+      let final: ReviewConsoleSessionStatus
+      try {
+        final = await this.consoleApi.getSessionStatus(session)
+      } catch {
+        throw new Error(`Timeout aguardando revisão da subtarefa ${subtaskId} (sessão ${session.sessionKey})`)
+      }
+      if (final.isComplete && final.lastResponse) {
+        return final.lastResponse
+      }
+      if (final.isFailed && final.laneBusy !== true) {
+        if (
+          isBudgetFailureSignature(classifyFailureSignature({ text: final.error }))
+          && continuationNudges < this.maxContinuationNudges
+        ) {
+          continuationNudges++
+          await this.consoleApi.sendMessage({
+            session,
+            message: 'Você ainda não terminou a revisão anterior. Por favor, continue nesta mesma sessão de onde parou e envie o veredito completo.',
+          })
+          deadline = Date.now() + this.timeoutMs
+          continue
+        }
+        throw new Error(final.error ?? `Sessão de revisão falhou (subtarefa ${subtaskId})`)
+      }
+      const progressedNow =
+        final.activity?.fingerprint !== undefined && final.activity.fingerprint !== lastFingerprint
+      const recentWindowMs = Math.min(120_000, Math.max(this.pollIntervalMs * 3, Math.floor(this.timeoutMs / 2)))
+      const hadRecentProgress = progressCount > 0 && (Date.now() - lastProgressAt) <= recentWindowMs
+      if (final.laneBusy === true || progressedNow || hadRecentProgress) {
+        if (final.activity?.fingerprint !== undefined) {
+          lastFingerprint = final.activity.fingerprint
+          lastProgressAt = Date.now()
+        }
+        if (livenessExtensions < this.maxLivenessExtensions) {
+          livenessExtensions++
+          deadline = Date.now() + this.timeoutMs
+          continue
+        }
+        throw new ReviewSessionStillActiveError(
+          `Sessão de revisão ainda ativa após ${this.maxLivenessExtensions} extensões (subtarefa ${subtaskId}, sessão ${session.sessionKey})`,
+        )
+      }
+      if (continuationNudges < this.maxContinuationNudges) {
+        continuationNudges++
+        await this.consoleApi.sendMessage({
+          session,
+          message: 'Você ainda não terminou a revisão anterior. Por favor, continue nesta mesma sessão de onde parou e envie o veredito completo.',
+        })
+        deadline = Date.now() + this.timeoutMs
         continue
       }
-      if (status.isFailed) throw new Error(status.error ?? `Sessão de revisão falhou (subtarefa ${subtaskId})`)
-      if (status.isComplete) {
-        if (!status.lastResponse) throw new Error('Sessão de revisão concluiu sem resposta')
-        return status.lastResponse
-      }
-      await sleep(this.pollIntervalMs)
+      throw new Error(`Timeout aguardando revisão da subtarefa ${subtaskId} (sessão ${session.sessionKey})`)
     }
-    throw new Error(`Timeout aguardando revisão da subtarefa ${subtaskId} (sessão ${session.sessionKey})`)
   }
 
   /**

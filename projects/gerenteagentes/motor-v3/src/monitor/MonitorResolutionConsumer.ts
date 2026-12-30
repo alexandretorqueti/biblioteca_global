@@ -12,6 +12,8 @@ import { TaskChatHumanNotifier, type MonitorHumanNotifier } from './HumanNotifie
 import { MonitorPromptResolver } from './MonitorPromptResolver.js'
 import { providerHasCapacity } from '../execution/ProviderCapacity.js'
 import { parseMonitorVerdict, type MonitorVerdict } from './MonitorVerdictParser.js'
+import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
+import { buildMonitorSessionKey } from '../primitives/session.js'
 import { MonitorSolutionCatalog, normalizeErrorSignature, type SolutionCatalogRow } from './MonitorSolutionCatalog.js'
 import {
   TASK_BLOCKED_EVENT_TYPE,
@@ -89,6 +91,7 @@ export class MonitorResolutionConsumer {
     private readonly db: unknown,
     notifier?: MonitorHumanNotifier,
     solutions?: MonitorSolutionCatalog,
+    private readonly probeConsole?: Pick<AnalystConsole, 'getSessionStatus'>,
   ) {
     this.realtime = new RealtimeMutationBoundary(pool)
     // Notificador humano real (tarefa 1043): alerta deduplicado no chat da
@@ -143,6 +146,16 @@ export class MonitorResolutionConsumer {
           blocker.id,
         )
         return
+      }
+      // Bloqueio 5441 (2026-12-30): em retomada (ou se já houve tentativa
+      // anterior registrada para o mesmo bloqueio), sonda a sessão anterior
+      // antes de criar nova execução: se já terminou com ::DONE:: ou veredito
+      // parseável, aplica direto; se ainda está viva, aguarda sem abrir outra.
+      const probeApi = this.resolveProbeConsole()
+      const isRecovery = (message.payload as { resumeReason?: unknown } | undefined)?.resumeReason === 'monitor_mission_recovery'
+      if (probeApi && (isRecovery || await this.hasPreviousMissionStart(Number(blocker.tarefa_id), Number(blocker.id)))) {
+        const probeOutcome = await this.tryRescueOrAwaitExistingSession(probeApi, taskId, context, blocker, models)
+        if (probeOutcome === 'handled') return
       }
       const devBranch = await this.devBranches(Number(blocker.tarefa_id))
       // GF6: tarefa vinculada a funcionalidade resolve a linhagem feat/<slug>;
@@ -613,6 +626,82 @@ export class MonitorResolutionConsumer {
       [databaseTaskId],
     )
     return rows.map(row => String(row.workspace_branch)).join('\n')
+  }
+
+  private resolveProbeConsole(): Pick<AnalystConsole, 'getSessionStatus'> | null {
+    if (this.probeConsole && typeof this.probeConsole.getSessionStatus === 'function') {
+      return this.probeConsole
+    }
+    const candidate = this.consoleApi as Partial<AnalystConsole> | null | undefined
+    if (candidate && typeof candidate.getSessionStatus === 'function') {
+      return candidate as Pick<AnalystConsole, 'getSessionStatus'>
+    }
+    return null
+  }
+
+  private async hasPreviousMissionStart(databaseTaskId: number, blockId: number): Promise<boolean> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { id: number }>>(
+        `SELECT id FROM tarefa_eventos
+          WHERE tarefa_id = ?
+            AND evento = 'monitor_resolution_started'
+            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.blockId')) = ?
+          LIMIT 1`,
+        [databaseTaskId, String(blockId)],
+      )
+      return Array.isArray(rows) && rows.length > 0
+    } catch {
+      return false
+    }
+  }
+
+  private async tryRescueOrAwaitExistingSession(
+    probeApi: Pick<AnalystConsole, 'getSessionStatus'>,
+    taskId: string,
+    context: TaskContextRow,
+    blocker: ActiveBlockerRow,
+    models: string[],
+  ): Promise<'handled' | 'none'> {
+    for (const model of models) {
+      const sessionKey = buildMonitorSessionKey(model, context.task_id, blocker.id)
+      let status
+      try {
+        status = await probeApi.getSessionStatus({ sessionId: '', sessionKey, agentId: context.agent_id })
+      } catch {
+        continue
+      }
+      if (status?.isComplete && status.lastResponse && (/::DONE::/i.test(status.lastResponse) || parseMonitorVerdict(status.lastResponse).parseable)) {
+        await this.safeRecord(taskId, 'monitor_resolution_rescued_done', {
+          blockId: blocker.id,
+          sessionKey,
+          model,
+        })
+        await this.safeRecord(taskId, 'monitor_resolution_finished', {
+          blockId: blocker.id,
+          blockReason: blocker.block_reason,
+          success: true,
+          attempts: 0,
+          model,
+          error: null,
+          response: String(status.lastResponse).slice(0, 4000),
+          rescuedFromExistingSession: true,
+        })
+        await this.applyVerdict(taskId, blocker, true, status.lastResponse, null, {
+          agentId: context.agent_id ?? null,
+          model,
+        })
+        return 'handled'
+      }
+      if (status?.laneBusy === true) {
+        await this.safeRecord(taskId, 'monitor_resolution_deferred_alive', {
+          blockId: blocker.id,
+          sessionKey,
+          model,
+        })
+        return 'handled'
+      }
+    }
+    return 'none'
   }
 
   private async safeRecord(taskId: string, evento: string, payload: Record<string, unknown>): Promise<void> {
