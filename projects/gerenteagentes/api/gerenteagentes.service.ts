@@ -6009,6 +6009,9 @@ export class GerenteAgentesService {
         repoPath: projetoMotorConfig.repoPath,
         branchTrabalho: projetoMotorConfig.branchTrabalho,
         gitRemote: projetoMotorConfig.gitRemote,
+        buildCommand: projetoMotorConfig.buildCommand,
+        unitTestCommand: projetoMotorConfig.unitTestCommand,
+        deployKind: projetoMotorConfig.deployKind,
       })
       .from(projetoMotorConfig)
       .where(eq(projetoMotorConfig.projetoId, projetoCaptado.id))
@@ -6053,6 +6056,9 @@ export class GerenteAgentesService {
       repoPath: motorConfig?.repoPath ?? null,
       branchTrabalho: motorConfig?.branchTrabalho ?? null,
       gitRemote: motorConfig?.gitRemote ?? null,
+      buildCommand: motorConfig?.buildCommand ?? null,
+      unitTestCommand: motorConfig?.unitTestCommand ?? null,
+      deployKind: motorConfig?.deployKind ?? null,
     };
 
     if (existente) {
@@ -6300,6 +6306,9 @@ export class GerenteAgentesService {
       repoPath: string | null
       branchTrabalho: string | null
       gitRemote: string | null
+      buildCommand?: string | null
+      unitTestCommand?: string | null
+      deployKind?: string | null
     } = { layout: 'monorepo', repoPath: null, branchTrabalho: null, gitRemote: null },
     estadoProjeto: EstadoProjetoSetup | null = null,
   ): string {
@@ -6549,48 +6558,124 @@ export class GerenteAgentesService {
   }
 
   /** Brief de setup para repositório independente já existente. */
+  /**
+   * task-p2-1429 (subtarefa 2/2537): redação da missão de setup standalone —
+   * PROCEDIMENTOS BÁSICOS, sem criar ambiente da biblioteca. Projetos fora do
+   * monorepo (ex.: painel) nunca passam pelo scaffold blue-green; o setup deve
+   * apenas: (1) verificar bind/repo e branch de trabalho; (2) garantir o artefato
+   * docs/CONTEXTO-ANALISTA.md na raiz do repo (minuta mínima + commit na branch
+   * de integração do setup quando ausente); (3) rodar build_command e
+   * unit_test_command condicionais (omitir quando NULL, sem reprovar por isso);
+   * (4) produzir evidência JSON no schema aceito pelo gate da subtarefa 1
+   * (ProjectSetupGate.validateSetupCompletion com layout='standalone' e
+   * deployKind) — smoke_test de ambiente só quando o standalone tem deploy
+   * próprio (deploy_kind ≠ 'manual').
+   */
   private montarMissaoSetupStandalone(
     projetoCaptado: typeof projetosCaptados.$inferSelect,
     plataformaProjetoId: number,
-    motorConfig: { repoPath: string | null; branchTrabalho: string | null; gitRemote: string | null },
+    motorConfig: {
+      repoPath: string | null
+      branchTrabalho: string | null
+      gitRemote: string | null
+      buildCommand?: string | null
+      unitTestCommand?: string | null
+      deployKind?: string | null
+    },
   ): string {
     const repo = motorConfig.repoPath || '(repo_path não cadastrado — bloquear com repo_inacessivel)'
     const branch = motorConfig.branchTrabalho || '(branch_trabalho não cadastrada)'
     const remote = motorConfig.gitRemote || '(git_remote não cadastrado)'
-    return [
+    const buildCommand = String(motorConfig.buildCommand ?? '').trim()
+    const unitTestCommand = String(motorConfig.unitTestCommand ?? '').trim()
+    const deployKind = String(motorConfig.deployKind ?? '').trim()
+    // Smoke só é exigido quando o gate não o dispensa: a dispensa canônica
+    // (ProjectSetupGate.setupSmokeTestWaived) é exatamente standalone +
+    // deploy_kind='manual'. Qualquer outro valor (inclusive ausente) mantém a
+    // exigência — a missão nunca ensina evidência que o gate reprovaria.
+    const exigeSmoke = deployKind !== 'manual'
+    const passosBasicos: string[] = [
+      '=== PROCEDIMENTO 1: REPO DE TRABALHO (bind + branch) ===',
+      `1.1. Verifique se o repo_path ${repo} está acessível AO CONTAINER DO MOTOR (bind mount no compose).`,
+      '     Se o diretório não existir/estiver inacessível no container, BLOQUEIE com a mensagem',
+      "     'bind ausente no compose' apontando /data/workspace/INFRA.md (monte o repo_path como volume no container do Motor).",
+      '     NÃO crie ambiente, NÃO clone o repo em outro lugar, NÃO altere compose.',
+      `1.2. Valide a branch de trabalho: git -C <repo> rev-parse --verify ${branch}`,
+      '     (branch inexistente = bloqueio explícito branch_trabalho_invalida, nunca continue).',
+      '',
+      '=== PROCEDIMENTO 2: ARTEFATO DE CONTEXTO (docs/CONTEXTO-ANALISTA.md NA RAIZ DO REPO) ===',
+      '2.1. Se docs/CONTEXTO-ANALISTA.md já existe na raiz do repo standalone: NÃO sobrescreva — apenas confirme.',
+      '2.2. Se ausente: inspecione package.json, src/, docs/ e testes e gere MINUTA MÍNIMA com:',
+      '     - identidade e escopo do projeto (nome, slug, descrição captada);',
+      `     - repo/branch/layout: repo_path ${repo} · branch_trabalho ${branch} · project_layout standalone;`,
+      '     - arquitetura resumida real (módulos, portas, dependências — sem inventar estrutura);',
+      '     - comandos de verificação do projeto (build/teste reais encontrados no package.json).',
+      `2.3. Committe a minuta na branch de integração do setup (branch ${branch} do repo do projeto${motorConfig.gitRemote ? `; push para ${remote}` : ''}).`,
+      '',
+      '=== PROCEDIMENTO 3: GATES BÁSICOS (build + testes unitários, condicionais) ===',
+      buildCommand
+        ? `3.1. Execute o build_command do projeto_motor_config: \`${buildCommand}\` (working dir = raiz do repo).`
+        : '3.1. build_command NÃO está cadastrado no projeto_motor_config — OMITA o gate de build (ausência não reprova o setup).',
+      unitTestCommand
+        ? `3.2. Execute o unit_test_command: \`${unitTestCommand}\` (working dir = raiz do repo).`
+        : '3.2. unit_test_command NÃO está cadastrado no projeto_motor_config — OMITA o gate de teste (ausência não reprova o setup).',
+      '3.3. Registre na evidência, para cada gate executado: exit_code numérico e saída resumida (últimas linhas, sem segredos).',
+      '     Gate definido que falhou (exit_code ≠ 0) = setup NÃO verified — bloqueie com a razão e o log resumido.',
+      '',
+    ]
+    const evidencia = exigeSmoke
+      ? [
+          'EVIDÊNCIA OBRIGATÓRIA no resultado da subtarefa, em JSON (schema aceito pelo gate):',
+          '{"checklist":{"repoInspected":true,"analystContext":true,"commitPush":true},"gates":{"build":{"command":"...","exit_code":0,"resumo":"..."},"unit_test":{"command":"...","exit_code":0,"resumo":"..."}},"smoke_test":{"url":"http://...","method":"GET","status":200,"response_body":"...","timestamp":"2026-12-30T00:00:00.000Z"},"origem":"setup_standalone_com_deploy"}',
+          'Este standalone não está em deploy_kind=\'manual\' (valor: ' + (deployKind || 'não cadastrado') + '): o gate exige smoke_test HTTP 2xx REAL do deploy PRÓPRIO do projeto, além do checklist e dos gates.',
+        ]
+      : [
+          'EVIDÊNCIA OBRIGATÓRIA no resultado da subtarefa, em JSON (schema aceito pelo gate):',
+          '{"checklist":{"repoInspected":true,"analystContext":true,"commitPush":true},"gates":{"build":{"command":"' + (buildCommand || 'npm run build') + '","exit_code":0,"resumo":"<últimas linhas>"},"unit_test":{"command":"' + (unitTestCommand || 'npm test') + '","exit_code":0,"resumo":"<últimas linhas>"}},"origem":"setup_standalone_sem_ambiente"}',
+          '- checklist: os três itens devem ser true (repo inspecionado, artefato de contexto garantido, commit feito);',
+          '- gates: inclua APENAS os comandos cadastrados (omitir build e/ou unit_test quando não cadastrados — ausência não reprova);',
+          "- origem: use exatamente 'setup_standalone_sem_ambiente';",
+          "- NÃO produza smoke_test: com deploy_kind='manual' não há ambiente da biblioteca para este projeto — o gate dispensa smoke e exige apenas checklist + artefato em disco.",
+        ]
+    const linhas = [
       `MISSÃO — Setup standalone do projeto "${projetoCaptado.nome}" (slug: ${projetoCaptado.slug})`,
       '',
-      'O projeto JÁ EXISTE neste repositório independente. Não é um projeto novo da Biblioteca Global.',
+      'O projeto JÁ EXISTE neste repositório independente, FORA da biblioteca-global. Este setup executa',
+      'somente PROCEDIMENTOS BÁSICOS de verificação — NÃO cria ambiente, NÃO faz scaffold, NÃO faz deploy.',
       `plataformaProjetoId = ${plataformaProjetoId}.`,
       `REPO DO PROJETO (repo_path): ${repo}`,
       `BRANCH DE TRABALHO (branch_trabalho): ${branch}`,
       `REMOTE DO PROJETO (git_remote): ${remote}`,
+      `DEPLOY KIND: ${deployKind || '(não cadastrado)'} · BUILD_COMMAND: ${buildCommand || '(não cadastrado)'} · UNIT_TEST_COMMAND: ${unitTestCommand || '(não cadastrado)'}`,
       '',
-      'OBJETIVO: inspecionar o código real do repositório (package.json, src, docs e testes) e gerar',
-      'docs/CONTEXTO-ANALISTA.md NA RAIZ DO REPO, a partir do modelo de contexto do analista.',
-      '',
-      'RESTRIÇÕES OBRIGATÓRIAS:',
+      'RESTRIÇÕES OBRIGATÓRIAS (procedimentos básicos — nada de ambiente):',
       '- NUNCA scaffoldar o projeto.',
       `- NUNCA criar projects/${projetoCaptado.slug} na biblioteca-global.`,
       '- NUNCA criar ou alterar qualquer arquivo na biblioteca-global/monorepo.',
       '- NUNCA executar passos de schema-registry, registry do front, banco projeto_<id>, lockfile da raiz ou Dockerfiles do monorepo.',
+      '- NUNCA criar ambiente blue-green, deploy de ambiente da biblioteca, containers ou smoke_test de ambiente da Biblioteca Global' + (exigeSmoke ? ' (o smoke abaixo é contra o deploy PRÓPRIO do projeto, não o ambiente da biblioteca)' : ' (deploy_kind=manual: não existe ambiente deste projeto no stack da biblioteca)') + '.',
+
+      '- NUNCA alterar compose.yaml/config do OpenClaw; se faltar bind, bloqueie e aponte /data/workspace/INFRA.md.',
       '',
-      'PASSOS:',
-      '1. Acesse e inspecione o repo_path real; se ele não existir ou não estiver acessível, bloqueie explicitamente com repo_inacessivel.',
-      '2. Inspecione package.json, src/, docs/ e testes para descrever a arquitetura real, sem inventar estrutura.',
-      '3. Crie somente docs/CONTEXTO-ANALISTA.md na raiz deste repositório, preenchido com o resultado da inspeção.',
-      `4. Faça commit no repo do projeto na branch ${branch} (ou branch de setup equivalente) e push para ${remote}.`,
-      '5. Execute smoke test HTTP real contra o ambiente do próprio projeto (ex.: container openclaw-console-app). A resposta deve ser 2xx.',
+      'Execute os procedimentos abaixo, nesta ordem:',
       '',
-      'EVIDÊNCIA OBRIGATÓRIA no resultado da subtarefa, em JSON:',
-      '{"checklist":{"repoInspected":true,"analystContext":true,"commitPush":true},"smoke_test":{"url":"http://...","method":"GET","status":200,"response_body":"...","timestamp":"2026-..."}}',
-      'O gate exige repoInspected, analystContext, commitPush e smoke_test HTTP 2xx antes de setup_status=verified.',
+      ...passosBasicos,
+      ...(exigeSmoke
+        ? [
+            '=== PROCEDIMENTO 4 (deploy_kind ≠ manual): SMOKE NO DEPLOY PRÓPRIO ===',
+            '4.1. Execute o deploy do próprio projeto conforme a infraestrutura existente dele e faça smoke test HTTP',
+            '     real contra o ambiente do projeto (resposta 2xx). NÃO use ambiente da biblioteca.',
+            '',
+          ]
+        : []),
+      ...evidencia,
       '',
       '⚠️ Resultado em PROSA — mesmo com comandos e prints — REPROVA o setup e desperdiça a execução: o que vale é o bloco JSON de evidência acima no resultado final.',
-      'Antes de ::DONE::, auto-cheque o formato: jq -e \'.smoke_test.status\' <<< "$RESULTADO" (ou node -e equivalente com JSON.parse).',
+      `Antes de ::DONE::, auto-cheque o formato: ${exigeSmoke ? "jq -e '.checklist.repoInspected and .checklist.analystContext and .checklist.commitPush and (.smoke_test.status >= 200 and .smoke_test.status < 300)'" : "jq -e '.checklist.repoInspected and .checklist.analystContext and .checklist.commitPush and (.smoke_test == null)'"} <<< "$RESULTADO" (ou node -e equivalente com JSON.parse).`,
       '',
-      'Não publique pela API da Biblioteca Global; este setup pertence exclusivamente ao repo e ao ambiente do projeto standalone.',
-    ].join('\n')
+      'Não publique pela API da Biblioteca Global; este setup pertence exclusivamente ao repo do projeto standalone.',
+    ]
+    return linhas.join('\n')
   }
 
   // ============================================================================

@@ -179,7 +179,7 @@ describe('montarMissaoSetup — §B evidência smoke_test inegociável', () => {
     expect(missao).toContain("jq -e '.checklist.structure");
   });
 
-  it('standalone → mesma exigência de JSON + aviso de prosa + auto-checagem', () => {
+  it('standalone (deploy_kind=manual) → exigência de JSON no novo schema + aviso de prosa + auto-checagem sem smoke', () => {
     const service = criarService();
     const missao = (service as unknown as ServicePrivado).montarMissaoSetup(
       { ...PROJETO, slug: 'consoleopenclaw' },
@@ -190,13 +190,42 @@ describe('montarMissaoSetup — §B evidência smoke_test inegociável', () => {
         repoPath: '/repo/consoleopenclaw',
         branchTrabalho: 'main',
         gitRemote: 'git@github.com:global/openclaw-console.git',
+        buildCommand: 'npm run build',
+        unitTestCommand: 'npm test',
+        deployKind: 'manual',
+      },
+    );
+
+    // task-p2-1429/2537: standalone sem ambiente não produz smoke_test; a
+    // evidência canônica é checklist standalone + gates + origem.
+    expect(missao).toContain('"origem":"setup_standalone_sem_ambiente"');
+    expect(missao).toContain('NÃO produza smoke_test');
+    expect(missao).not.toContain('"smoke_test":{');
+    expect(missao).toContain('REPROVA o setup');
+    expect(missao).toContain('Resultado em PROSA');
+    expect(missao).toContain("jq -e '.checklist.repoInspected");
+  });
+
+  it('standalone com deploy próprio (deploy_kind=script) → mantém exigência de smoke_test', () => {
+    const service = criarService();
+    const missao = (service as unknown as ServicePrivado).montarMissaoSetup(
+      { ...PROJETO, slug: 'consoleopenclaw' },
+      12,
+      null,
+      {
+        layout: 'standalone',
+        repoPath: '/repo/consoleopenclaw',
+        branchTrabalho: 'main',
+        gitRemote: 'git@github.com:global/openclaw-console.git',
+        buildCommand: 'npm run build',
+        unitTestCommand: 'npm test',
+        deployKind: 'script',
       },
     );
 
     expect(missao).toContain('"smoke_test"');
     expect(missao).toContain('REPROVA o setup');
     expect(missao).toContain('Resultado em PROSA');
-    expect(missao).toContain("jq -e '.smoke_test.status'");
   });
 });
 
