@@ -32,6 +32,11 @@ import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from 
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { parseWallVerdictSignature, WALL_LIMBO_PENDING_WHERE_SQL, WALL_SIGNATURE_FROM_VERDICT_SQL, isWallPhysicalSignature } from '../shared/postDeployWallRetry.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
+import {
+  LOCAL_MISSION_MIN_BUDGET_ENV,
+  resolveLocalMissionBudgetFloorMs,
+  resolveLocalMissionBudgetMs,
+} from '../shared/localMissionBudget.js'
 
 /**
  * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
@@ -942,6 +947,16 @@ export class PostDeployVerifier {
      */
     leaseHeartbeatStaleSeconds?: number,
     instanceIdOverride?: string | null,
+    /**
+     * R2 (subtarefa 2515 — hardening verificacao-pos-deploy): piso de orçamento
+     * da missão pós-deploy em modelos LOCAIS (provider `llama-*`/`ollama*`
+     * derivado da cadeia project_model_selection). Default via env
+     * `MOTOR_LOCAL_MISSION_MIN_BUDGET_MS` (3h = 10_800_000ms). Valor configurado
+     * (coluna postdeploy_timeout_ms ou env) menor que o piso NÃO corta missão
+     * local antes: o piso é aplicado com warn auditado. Posicionado no FIM para
+     * não deslocar slots posicionais de construtores de teste existentes.
+     */
+    localMissionFloorMs?: number,
   ) {
     // Identidade da instância atual — usada para registrar dono das leases em
     // motor_active_executions.owner_instance (migration 0145). Formato padrão:
@@ -976,6 +991,10 @@ export class PostDeployVerifier {
     this.yieldRequeueDelayMs = Number.isFinite(yieldDelayRaw) && yieldDelayRaw > 0
       ? Math.trunc(yieldDelayRaw)
       : 300_000
+    // R2 (subtarefa 2515): piso de missão local (3h default; env ajusta).
+    this.localMissionFloorMs = localMissionFloorMs && localMissionFloorMs > 0
+      ? Math.trunc(localMissionFloorMs)
+      : resolveLocalMissionBudgetFloorMs(process.env[LOCAL_MISSION_MIN_BUDGET_ENV])
   }
 
   readonly maxConcurrent: number
@@ -986,6 +1005,8 @@ export class PostDeployVerifier {
   readonly heartbeatStaleSeconds: number
   /** Janela do heartbeat da LEASE (subtarefa 2 — posdeploy-lease-morte-heartbeat-1). */
   readonly leaseHeartbeatStaleSeconds: number
+  /** R2 (subtarefa 2515): piso de orçamento de missão em modelos locais (3h default). */
+  private readonly localMissionFloorMs: number
   /**
    * Profundidade máxima da travessia da cadeia de correções (tarefa
    * revisão-da-incongruente, subtarefa 2): um veredito CONSISTENTE propaga no
@@ -1041,7 +1062,7 @@ export class PostDeployVerifier {
    * construído com esse teto (start.ts), então um projeto configurado com
    * timeout maior que 900s não é cortado pelos 900s fixos.
    */
-  private async resolveEffectiveTimeoutMs(projectSlug: string): Promise<number> {
+  private async resolveEffectiveTimeoutMs(projectSlug: string, provider?: string | null): Promise<number> {
     let configured: number | null = null
     try {
       const [rows] = await this.pool.query<Array<RowDataPacket & { postdeploy_timeout_ms: number | string | null }>>(
@@ -1062,7 +1083,23 @@ export class PostDeployVerifier {
       console.warn('[PostDeployVerifier] Falha ao ler timeout por projeto (usando default):', error instanceof Error ? error.message : String(error))
     }
     const base = configured ?? this.timeoutMs
-    return Math.min(base, this.timeoutCeilingMs)
+    const clamped = Math.min(base, this.timeoutCeilingMs)
+    // R2 (subtarefa 2515): piso de 3h para missão em provider LOCAL — vale
+    // SOBRE o teto (o teto protege o launcher, que agora também aplica o piso
+    // por chamada via context.budgetProvider). Valor configurado menor que o
+    // piso ⇒ piso aplicado com warn auditado. Modelos pagos: clamp histórico
+    // preservado integralmente.
+    const resolution = resolveLocalMissionBudgetMs({
+      configuredMs: clamped,
+      provider,
+      floorMs: this.localMissionFloorMs,
+      onWarn: warnMessage => {
+        // Warn auditado (precedência exigida pela subtarefa): registro no log
+        // operacional da instância — sem batchId neste ponto da resolução.
+        console.warn('[PostDeployVerifier]', warnMessage, JSON.stringify({ projectSlug, provider: provider ?? null, configuredMs: clamped, floorMs: this.localMissionFloorMs }))
+      },
+    })
+    return resolution.budgetMs ?? clamped
   }
 
   /** O pool expõe o caminho canônico por outbox (motor_outbox)? */
@@ -1882,7 +1919,7 @@ export class PostDeployVerifier {
     // ao teto. Usado no lease (expires_at = efetivo + 5min) e no deadlineAt do
     // executeTask — o teto do launcher (start.ts) é o mesmo, então o deadline
     // por projeto não é cortado pelos 900s fixos.
-    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug)
+    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug, provider)
     // Registro da execução + guarda da lane PRÓPRIA (subtarefa 3). Recusado
     // por lane cheia na corrida (outra auditoria ocupou a vaga após o claim):
     // desfaz o claim pending atomicamente e reemite com delay — nenhum
@@ -1923,6 +1960,10 @@ export class PostDeployVerifier {
         // de volta da chave via resolveAgentIdFromSessionKey, portanto a chave
         // carrega exatamente o agente que a sonda vai procurar (sem 404 falso).
         agentId: (tasks[0]!.agent_id || '').trim() || 'biblioteca-global',
+        // R2 (subtarefa 2515): provider efetivo da cadeia MONITOR/POSTDEPLOY —
+        // habilita no WorkerLauncher o piso de 3h para missão local (mesma
+        // fonte do resolveEffectiveTimeoutMs acima).
+        budgetProvider: provider,
         db: null,
         // Resgate de veredito órfão (subtarefa 2277): a primitiva
         // `session_create` notifica a key EXATA no momento da criação — é a
