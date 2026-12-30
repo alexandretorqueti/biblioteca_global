@@ -66,6 +66,7 @@ import { setSetupAlertHandler } from './setup/setupAlertRouting.js'
 import { SetupCompletionSweeper } from './setup/SetupCompletionSweeper.js'
 import { DeployRepository } from './deploy/DeployRepository.js'
 import { dispatchDeployResultFallback } from './deploy/DeployResultCallback.js'
+import { runTaskDeployVerification, TaskNotFoundError, DeployVerificationUnavailableError } from './deploy/TaskDeployVerification.js'
 import { RemoteBlueGreenDeployer } from './deploy/RemoteBlueGreenDeployer.js'
 import { BaselinePreflightRecovery, TestGateConsumer, TestGateJobReconciler, TestGateOrchestrator, TestGateService, TestRecoveryConsumer, WorkspaceEnvironmentPreparer } from './testing/index.js'
 import { TaskChatHumanNotifier, ExternalResolutionError, ExternalResolutionHandler, ModelExhaustionAutoResumeReconciler, MonitorBlockerReconciler, MonitorMissionRecoveryReconciler, MonitorPromptResolver, MonitorResolutionConsumer, PostDeployPromptResolver, PostDeployVerifier, resolvePostDeployQueueName, TaskUnblockedConsumer, createTaskBlockedMessage, loadActiveBlocker, ActiveExecutionSweeper, SlotOwnershipWatchdog } from './monitor/index.js'
@@ -1949,6 +1950,30 @@ async function start() {
         }
       }
       
+      // GET /api/motor/task/:id/deploy-verification — tarefa Botão Confirmar Deploy:
+      // hierarquia de evidências R5 (batch succeeded vinculado → ancestralidade → conteúdo);
+      // bloqueio honesto quando repo/ref/git inacessível (nunca emProducao=true por omissão).
+      if (req.method === 'GET' && taskId && taskAction === 'deploy-verification') {
+        try {
+          const resultado = await runTaskDeployVerification(pool, taskId)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify(resultado))
+        } catch (err) {
+          if (err instanceof TaskNotFoundError) {
+            res.writeHead(404, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: err.message, code: 'task_not_found', exists: false }))
+            return
+          }
+          if (err instanceof DeployVerificationUnavailableError) {
+            res.writeHead(503, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: err.message, code: err.code, emProducao: null }))
+            return
+          }
+          throw err
+        }
+        return
+      }
+
       // POST /api/motor/task/:id/enqueue
       // TASK_ENQUEUED tem consumidor registrado no v3 (TaskEnqueuedConsumer,
       // task-p2-1047 subtarefa 3): comando auditado e convertido para o
