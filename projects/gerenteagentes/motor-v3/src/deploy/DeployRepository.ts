@@ -51,6 +51,15 @@ import {
   type ClasseFalhaDeployBloco,
 } from './block-failure.js'
 
+/**
+ * Graça de vivacidade da lane urgente (task-p2-1403, hardening 30/12): lease
+ * `development` da urgente conta como vivo com heartbeat dentro desta janela
+ * (2× o heartbeat padrão de 5min do Gateway; 3× o ciclo do sweeper) — nunca se
+ * retém um lote por lease que o ActiveExecutionSweeper já deveria ter varrido.
+ * Ajustável por env para testes.
+ */
+export const URGENT_LOCK_LIVE_GRACE_MS = Number(process.env.MOTOR_URGENT_LOCK_LIVE_GRACE_MS || 900_000)
+
 export interface DeployTaskContext {
   taskId: string
   databaseTaskId: number
@@ -541,7 +550,29 @@ export class DeployRepository {
     }
     if (Number(row?.blocos_abertos ?? 0) > 0) blockers.push('blocos_pendentes_correcao')
     if (Number(row?.monitor_ativo ?? 0) > 0) blockers.push('missoes_monitor_ativas')
+    // Guarda da lane urgente (task-p2-1403, hardening 30/12): enquanto uma
+    // URGENTE VIVA segura o motor_deploy_lock, qualquer lote avulso fica retido
+    // — não forma batch (não gasta gate nem tentativa). A lane urgente conclui
+    // SEMPRE por um batch deste mesmo motor (deploy da própria urgente), então
+    // claimar contra o lock dela é espera garantida, nunca progresso. A
+    // vivacidade é a mesma definição do resgate de lock vazado: lease
+    // `development` da tarefa dona com subtarefa running e heartbeat fresco.
+    // Flag desligada, dono não-urgente ou leitura falha = predicado legado
+    // byte a byte (fail-safe por construção).
+    if (await this.urgentLockBlocksDispatch()) blockers.push('urgente_lock_hold')
     return blockers
+  }
+
+  /**
+   * O lock de deploy está segurado por uma urgente com trabalho de desenvolvimento
+   * efetivamente vivo? Wrapper de decisão do portão de drenagem; separa a
+   * graça do heartbeat (constante única) e degrada para false em qualquer erro.
+   */
+  private async urgentLockBlocksDispatch(): Promise<boolean> {
+    try {
+      const { live } = await this.urgentLockOwnerActive(URGENT_LOCK_LIVE_GRACE_MS)
+      return live
+    } catch { return false }
   }
 
   /**
@@ -577,6 +608,15 @@ export class DeployRepository {
     if (!queueMode && !await this.isMotorIdle()) blockers.push('execucoes_ativas')
     blockers.push(...await this.pipelineDrainBlockers(queueMode))
     return { clear: blockers.length === 0, blockers }
+  }
+
+  /**
+   * Wrapper de decisão do portão de drenagem (ver `pipelineDrainBlockers`):
+   * lock segurado por urgente com DEV efetivamente vivo. Graça default =
+   * URGENT_LOCK_LIVE_GRACE_MS; erro de leitura = false (legado byte a byte).
+   */
+  async urgentLockActive(graceMs: number = URGENT_LOCK_LIVE_GRACE_MS): Promise<{ live: boolean; owner: string | null }> {
+    return this.urgentLockOwnerActive(graceMs)
   }
 
   /**
@@ -624,8 +664,47 @@ export class DeployRepository {
     } catch { return false }
   }
 
-  /** motor.deploy.require_pipeline_drained — default true (ausência ou erro de leitura = ativo). */
-  private async pipelineDrainRequired(): Promise<boolean> {
+  /**
+   * O lock de deploy atual pertence a uma URGENTE VIVA? (task-p2-1403, bloqueios
+   * 5447/5448/5449, hardening 30/12). Uma urgente segura `motor_deploy_lock`
+   * com dono `urgente-<taskId>` (contrato da lane urgente em
+   * SubtaskExecutionConsumer.runUrgentLane) durante toda a sua vida — e a
+   * conclusão dela depende de um batch deste mesmo motor. Quando o portão de
+   * drenagem fica cego (ver `pipelineDrainBlockers`), um lote avulso claima,
+   * gasta o gate pre_deploy e arde na recusa de lock: request → 'failed' +
+   * bloqueio `deploy_failed` + queima de tentativa a cada ciclo de re-dispatch
+   * (3× em 15min em produção). Esta consulta resolve o dono e classifica:
+   * vivo (lease `development` com heartbeat fresco) / terminal (subtarefa
+   * verified/failed/cancelled sem lease) / sem lease (tarefa de verificação
+   * sem subtarefa). `owner` é sempre devolvido para o log estruturado.
+   * Falha de leitura = `{live:false, owner}` — fail-safe: o fluxo legado (throw
+   * em `startPreparedBatch`) permanece byte a byte.
+   */
+  async urgentLockOwnerActive(graceMs: number): Promise<{ live: boolean; owner: string | null }> {
+    try {
+      const [ownerRows] = await this.pool.query<Array<RowDataPacket & { owner: string | null }>>(
+        `SELECT CASE WHEN locked = 1 THEN locked_by ELSE NULL END AS owner FROM motor_deploy_lock WHERE id = 1`)
+      const owner = ownerRows[0]?.owner ? String(ownerRows[0].owner) : null
+      if (!owner || !owner.startsWith('urgente-')) return { live: false, owner }
+      const externalId = owner.slice('urgente-'.length)
+      const [rows] = await this.pool.query<Array<RowDataPacket & { one: number }>>(
+        `SELECT 1 AS one
+           FROM tarefas t
+          WHERE t.external_id = ?
+            AND EXISTS (
+              SELECT 1 FROM motor_active_executions ae
+                JOIN subtarefas s ON s.id = ae.subtarefa_id
+               WHERE ae.tarefa_id = t.id
+                 AND ae.phase = 'development'
+                 AND s.status = 'running'
+                 AND (ae.heartbeat_at >= DATE_SUB(NOW(), INTERVAL ? MICROSECOND)
+                      OR ae.heartbeat_at IS NULL)
+            )`, [externalId, Math.max(0, Math.floor(graceMs * 1000))])
+      return { live: rows.length > 0, owner }
+    } catch { return { live: false, owner: null } }
+  }
+
+  /** motor.deploy.require_pipeline_drained — default true (ausência ou erro de leitura = ativo). */  private async pipelineDrainRequired(): Promise<boolean> {
     try {
       const [rows] = await this.pool.query<Array<RowDataPacket & { valor: unknown }>>(
         `SELECT valor FROM motor_configuracoes WHERE chave = 'motor.deploy.require_pipeline_drained' LIMIT 1`)
