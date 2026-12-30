@@ -144,6 +144,41 @@ export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = proce
   return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
 }
 
+export const POSTDEPLOY_SCAN_WINDOW_HOURS_ENV = 'MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS'
+/** Janela padrão de varredura pós-deploy: 336h = 14 dias. */
+export const POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT = 336
+
+/**
+ * FONTE ÚNICA da janela de varredura pós-deploy — "batch `succeeded` merece
+ * verificação" (tarefa posdeploy-resgate-sem-janela-48h, subtarefa 1; ordem do
+ * Alexandre 30/12/2026: "deploy não pode interromper nada"). A janela antiga de
+ * 48h era literal em 5 predicados irmãos e deixava verificações `running` com
+ * claim morto zumbis para sempre fora dela (vids 703/621/610/590 — 68h a 159h
+ * do deploy, 'Em execução' mentiroso na tela). Default ampliado para 336h
+ * (14 dias); env `MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS` > 0 tem prioridade.
+ * Resolvida POR CONSULTA (não no construtor) para que mudanças de env sejam
+ * respeitadas sem reinício — paridade com `resolvePostDeployMaxConcurrent`.
+ *
+ * Decisão por ocorrência das 6 literais de janela de 48 horas originais
+ * (classe 'gate num ponto, irmãos esquecidos'):
+ *  1. `cremateBurnedClaims` (SELECT claims queimados) → ESTA constante;
+ *  2. `resumePendingRetries` (outer `db.finished_at`) → ESTA constante;
+ *  3. `bootScan` (outer `db.finished_at`) → ESTA constante;
+ *  4. `yieldRunningForPipeline` (outer `db.finished_at`) → ESTA constante;
+ *  5. `RUNNING_WITH_LIVE_LEASE_SQL` do PostDeployYieldReconciler → ESTA
+ *     constante (importa este módulo — mesma resolução por consulta);
+ *  6. `HUMAN_REDO_SQL` (`mo.created_at` do outbox) → ESTA constante via bind
+ *     irmão: o comentário canônico do predicate declarava o literal como
+ *     ESPELHO da janela do batch no WHERE externo — mesma semântica de
+ *     elegibilidade, portanto acompanha a janela configurável (posições 2 e 6
+ *     do array de binds das varreduras). Deixá-lo em 48h fixo recriaria a
+ *     classe 'gate num ponto, irmãos esquecidos'. Justificativa repetida no
+ *     comentário do predicate.
+ */
+export function resolvePostDeployScanWindowHours(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_SCAN_WINDOW_HOURS_ENV], POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT)
+}
+
 /**
  * TTL (segundos) da LEASE DE INTENÇÃO do claim pós-deploy (default 120).
  * Tarefa posdeploy-claim-lease-resiliencia-1, subtarefa 2 — protocolo de claim
@@ -2487,7 +2522,8 @@ export class PostDeployVerifier {
    * retry_count>0 deixou de ser filtro do claim (subtarefa 2277): o órfão do
    * restart de 17/12 (17:18:59 UTC) é justamente pending/retry_count=0 — a
    * primeira execução claimou via INSERT IGNORE e morreu SEM re-pendenciar.
-   * Quem passa a restringir o histórico é a VARREDURA (janela de 48h do
+   * Quem passa a restringir o histórico é a VARREDURA (janela de
+   * `resolvePostDeployScanWindowHours()` — default 336h — do
    * finished_at + janela stale do updated_at + lease viva em
    * motor_active_executions), nunca o claim; linhas terminal
    * ('consistent'/'failed'/...) nunca casam aqui porque só scan de
@@ -2654,10 +2690,13 @@ export class PostDeployVerifier {
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND pv.status = 'running'
             AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
             ${PostDeployVerifier.CREMATION_NO_LIVE_OWNER_SQL}`,
+        // Janela de varredura (fonte única — subtarefa 1): batch succeeded merece
+        // verificação terminal mesmo após 48h (zumbis 703/621/610/590).
+        [resolvePostDeployScanWindowHours()],
       )
       if (rows.length === 0) return 0
 
@@ -3148,8 +3187,10 @@ export class PostDeployVerifier {
    *     `postdeploy-` (11) + batch + `-` (1) = +12; truncamento do sufixo de
    *     timestamp (boundedPostdeployId preserva o início) não quebra o prefixo.
    * Histórico pré-fix (~54 linhas pending retry_count=0) fica fora porque as
-   * varreduras só alcançam batches succeeded nas últimas 48h (janela
-   * preservada — critério de aceite).
+   * varreduras só alcançam batches succeeded dentro da janela configurável
+   * (`resolvePostDeployScanWindowHours()` — default 336h; subtarefa 1
+   * posdeploy-resgate-sem-janela-48h ampliou de 48h, a proteção anti-histórico
+   * permanece).
    */
   private static readonly ORPHAN_FIRST_RUN_SQL = `(
     pv.retry_count = 0
@@ -3180,7 +3221,8 @@ export class PostDeployVerifier {
    * arquivos `motor_dlq_archive` com `deadLetterReason: invalid-message`). Os
    * scans passaram a publicar taskId válido (tarefa primária do lote — abaixo),
    * e este predicate garante que a forma natural de promoção manual seja
-   * alcançada pela retomada level-triggered dentro da janela de 48h.
+   * alcançada pela retomada level-triggered dentro da janela de varredura
+   * configurável (`resolvePostDeployScanWindowHours()`).
    *
    * Conservador nas MESMAS três camadas do predicate órfão:
    *  1. `pending` + `verdict_json IS NOT NULL` + `retry_count = 0` — o fluxo
@@ -3195,8 +3237,10 @@ export class PostDeployVerifier {
    *     'postdeploy_monitor', prefixo `postdeploy-<batchId>-` comparado por
    *     LEFT + CHAR_LENGTH EXATO, não LIKE) — dono vivo protege a linha.
    *
-   * A janela de 48h do batch (deploy_batches.finished_at) é PRESERVADA: linhas
-   * fora dela usam o caminho manual documentado em
+   * A janela do batch (deploy_batches.finished_at) é a configurável
+   * (`resolvePostDeployScanWindowHours()` — default 336h, subtarefa 1
+   * posdeploy-resgate-sem-janela-48h): linhas fora dela usam o caminho manual
+   * documentado em
    * `projects/gerenteagentes/docs/POSTDEPLOY-VERIFIER.md` (re-injeção via
    * motor_outbox com payload canônico). A reemissão é idempotente: o
    * consumidor executa somente via claim CAS pending→running — duplicatas e
@@ -3235,14 +3279,21 @@ export class PostDeployVerifier {
    * transação do failed→pending — `execution_id` com prefixo determinístico
    * `postdeploy-refazer-<batchId>-` (comparação exata por LEFT+CHAR_LENGTH,
    * nunca LIKE — mesmo padrão da guarda de lease). Existindo tal linha na
-   * janela de 48h (mesma janela externa dos batches), o 'pending' é pedido
-   * humano e pode ser reemitido imediatamente. A guarda NOT EXISTS de lease
-   * viva 'postdeploy_monitor' permanece (irmã dos predicates existentes) e a
+   * janela de varredura (mesma janela externa dos batches —
+   * `resolvePostDeployScanWindowHours()`), o 'pending' é pedido humano e pode
+   * ser reemitido imediatamente. A guarda NOT EXISTS de lease viva
+   * 'postdeploy_monitor' permanece (irmã dos predicates existentes) e a
    * parede de concorrência continua sendo o claim CAS pending→running do
    * consumidor — reemissão duplicada é no-op por construção.
    *
-   * Sem bind parameters (48h literal espelha a janela do batch no WHERE
-   * externo) — os arrays de parâmetros das varreduras não mudam.
+   * Janela (subtarefa 1 — posdeploy-resgate-sem-janela-48h): este `? HOUR` era o
+   * literal de 48h que o próprio comentário declarava como ESPELHO da janela do
+   * batch no WHERE externo. Com a janela do batch configurável, manter o
+   * espelho exige o MESMO bind — uma intenção humana registrada há mais de 48h
+   * num batch ainda elegível continuaria zumbi (a classe que a tarefa
+   * extingue). Não é frescor de outra semântica: é a mesma elegibilidade vista
+   * pela intenção. Bind colocado imediatamente após o do WHERE externo, e os
+   * arrays das duas varreduras ganharam a entrada extra na MESMA posição.
    */
   private static readonly HUMAN_REDO_SQL = `(
     pv.status = 'pending'
@@ -3250,7 +3301,7 @@ export class PostDeployVerifier {
       SELECT 1 FROM motor_outbox mo
        WHERE mo.type = 'DEPLOY_BATCH_SUCCEEDED'
          AND LEFT(mo.execution_id, CHAR_LENGTH(pv.batch_id) + 20) = CONCAT('postdeploy-refazer-', pv.batch_id, '-')
-         AND mo.created_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+         AND mo.created_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
     )
     AND NOT EXISTS (
       SELECT 1 FROM motor_active_executions mae
@@ -3287,7 +3338,8 @@ export class PostDeployVerifier {
    * postdeploy-done-marker; e o mesmo swap pode matar uma execução já
    * claimada, deixando a linha 'running' órfã para sempre).
    *
-   * Varre linhas de batches succeeded nas últimas 48h:
+   * Varre linhas de batches succeeded dentro da janela configurável
+   * (`resolvePostDeployScanWindowHours()` — default 336h):
    * - pending com retry_count>0 → reemite a mensagem retry;
    * - 'running' com updated_at vencido (timeoutMs + margem) → re-pendencia
    *   atomicamente (resetStaleRunningVerification) e só então reemite —
@@ -3337,7 +3389,7 @@ export class PostDeployVerifier {
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND (
               (
                 pv.retry_count > 0
@@ -3359,9 +3411,14 @@ export class PostDeployVerifier {
             )`,
         [
           this.heartbeatStaleSeconds,
+          // Janela de varredura (fonte única, subtarefa 1) — posição 2: vem antes
+          // das janelas stale porque o WHERE externo precede os predicados.
+          resolvePostDeployScanWindowHours(),
           this.staleRunningMinutes,
           this.staleRunningMinutes,
           this.staleRunningMinutes,
+          // HUMAN_REDO_SQL (espelho da mesma janela, subtarefa 1) — posição 6.
+          resolvePostDeployScanWindowHours(),
           this.heartbeatStaleSeconds,
         ],
       )
@@ -3429,7 +3486,8 @@ export class PostDeployVerifier {
    * nunca recebe o evento daquele batch.
    *
    * Busca em deploy_batches os batches com status='succeeded' finalizados
-   * nas últimas 48 horas SEM linha em motor_postdeploy_verifications e
+   * dentro da janela configurável (`resolvePostDeployScanWindowHours()` —
+   * default 336h) SEM linha em motor_postdeploy_verifications e
    * dispara verificação pendente para cada um.
    *
    * Idempotente: cada batch é reivindicado via claimVerification() antes
@@ -3466,7 +3524,7 @@ export class PostDeployVerifier {
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND (
               pv.id IS NULL
               OR (pv.status = 'pending' AND pv.retry_count > 0)
@@ -3482,9 +3540,15 @@ export class PostDeployVerifier {
             )`,
         [
           this.heartbeatStaleSeconds,
+          // Janela de varredura (fonte única, subtarefa 1) — posição 2: o WHERE
+          // externo do batch vem depois do heartbeat do SELECT e antes das
+          // janelas stale dos predicados.
+          resolvePostDeployScanWindowHours(),
           this.staleRunningMinutes,
           this.staleRunningMinutes,
           this.staleRunningMinutes,
+          // HUMAN_REDO_SQL (espelho da mesma janela, subtarefa 1) — posição 6.
+          resolvePostDeployScanWindowHours(),
           this.heartbeatStaleSeconds,
         ],
       )
@@ -4680,7 +4744,7 @@ export class PostDeployVerifier {
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND pv.status = 'running'
             ${batchFilter}
             AND EXISTS (
@@ -4689,7 +4753,9 @@ export class PostDeployVerifier {
                  AND mae.expires_at > NOW()
                  AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
             )`,
-        batchFilter ? (options?.batchIds ?? []).map(String) : [],
+        // Janela de varredura (fonte única, subtarefa 1) SEMPRE primeiro bind —
+        // precede o filtro opcional de batch no texto do SQL.
+        [resolvePostDeployScanWindowHours(), ...(batchFilter ? (options?.batchIds ?? []).map(String) : [])],
       )
       summary.candidates = rows.length
       for (const row of rows) {

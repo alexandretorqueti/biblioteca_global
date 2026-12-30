@@ -36,11 +36,13 @@ import type { MonitorHumanNotifier } from '../src/monitor/HumanNotifier.js'
  *     (o retry_count preservado no persist garante o esgotamento).
  *
  * (c) Retomada level-triggered (resumePendingRetries + bootScan): linhas
- *     pending com retry_count>0 de batches succeeded <48h reemitem retry;
+ *     pending com retry_count>0 de batches succeeded dentro da janela de
+ *     varredura (fonte única MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS, default 336h —
+ *     subtarefa 1 posdeploy-resgate-sem-janela-48h) reemitem retry;
  *     'running' ÓRFÃ vencida (updated_at além de timeoutMs+margem) é
  *     re-pendenciada e re-executada; 'running' viva NÃO é tocada. Linhas
  *     HISTÓRICAS pending retry_count=0 (~54 linhas do incidente) ficam
- *     intocadas; retry fora da janela de 48h também.
+ *     intocadas; retry fora da janela de varredura também.
  *
  * (d) Raw realmente vazio → alerta postdeploy_inconclusive_no_raw continua
  *     disparando (comportamento do incidente 2026-12-13 preservado).
@@ -374,10 +376,12 @@ describe('PostDeployVerifier — veredito sem ::DONE:: + retry com retomada real
     expect(JSON.parse(String((messages[0]!.payload_json as { retry?: boolean }).retry ?? 'false'))).toBe(true)
   })
 
-  it('(c2) resumePendingRetries NÃO toca linha histórica pending retry_count=0 nem retry fora de 48h', async () => {
+  it('(c2) resumePendingRetries NÃO toca linha histórica pending retry_count=0 nem retry fora da janela', async () => {
     await seedBatch('batch-2184-c2-hist')
     await seedPendingRetryRow('batch-2184-c2-hist', 0) // ~54 linhas históricas do incidente
-    await seedBatch('batch-2184-c2-old', 72) // fora da janela de 48h
+    // Fora da janela de varredura (fonte única, default 336h — subtarefa 1
+    // posdeploy-resgate-sem-janela-48h): antes do fix bastavam 72h.
+    await seedBatch('batch-2184-c2-old', 340)
     await seedPendingRetryRow('batch-2184-c2-old', 2)
     await pool.query(`DELETE FROM motor_outbox WHERE execution_id LIKE '%batch-2184-c2%'`)
     const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE' })
@@ -597,12 +601,14 @@ describe('PostDeployVerifier — veredito sem ::DONE:: + retry com retomada real
     expect(row!.status).toBe('pending')
   })
 
-  it('(e7) batch fora da janela de 48h: scans NÃO alcançam a linha promovida (caminho manual documentado)', async () => {
-    // 485/488/494 da investigação (batches de 15-16/12, 146-163h). A janela é
-    // preservada por design; a re-injeção via motor_outbox (payload canônico
+  it('(e7) batch fora da janela de varredura (default 336h): scans NÃO alcançam a linha promovida (caminho manual documentado)', async () => {
+    // 485/488/494 da investigação (batches de 15-16/12, 146-163h) hoje CASEM na
+    // janela ampliada — é o propósito do fix (zumbis 703/621/610/590). A
+    // proteção anti-histórico permanece para batches além da janela
+    // configurável (aqui 340h); a re-injeção via motor_outbox (payload canônico
     // com retry:true e task_id não-vazio) segue o caminho do consumidor, que
     // NÃO consulta a janela. Documentado em docs/POSTDEPLOY-VERIFIER.md.
-    await seedBatch('batch2313e7', 72)
+    await seedBatch('batch2313e7', 340)
     await seedManualPromotionRow('batch2313e7', { retryCount: 0, keepVerdict: true, ageMinutes: 60 })
     const verifier = buildVerifier({ workerResponse: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.' })
 
