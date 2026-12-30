@@ -31,6 +31,7 @@ import { buildSubtaskReviewRunner, createReviewWiringCallback } from '../review/
 import { isSubtaskReviewEnabled } from '../review/reviewFlags.js'
 import type { AnalystReviewCallback, EscalationCapacityHook } from '../worker-launcher/WorkerLauncher.js'
 import { derivePairProvider, orderChainFromReserved } from './ProviderCapacity.js'
+import { resolveLocalMissionBudgetMs } from '../shared/localMissionBudget.js'
 
 /** Interface estrutural do registry de guardrail vista pelo consumidor. */
 export interface SubtaskLoopGuardRegistry {
@@ -465,6 +466,15 @@ export class SubtaskExecutionConsumer {
       buildCommand: execution.buildCommand,
       testCommand: execution.testCommand,
       agentId: execution.agentId,
+      // R2 (subtarefa 2515): provider EFETIVO da missão (cadeia
+      // project_model_selection — reserved do claim ou provider persistido na
+      // subtarefa). Habilita no WorkerLauncher o piso de 3h para missão local;
+      // null = sem evidência de localidade (comportamento histórico, nunca
+      // inventar).
+      budgetProvider:
+        (typeof message.payload.reservedProvider === 'string' ? String(message.payload.reservedProvider).trim() : '')
+        || String(execution.provider ?? '').trim()
+        || null,
       db: this.db,
       consoleApi: this.consoleApi,
       logger: console,
@@ -570,9 +580,23 @@ export class SubtaskExecutionConsumer {
           return this.runDifferentialGate(execution, gateContext, phase, message)
         }
         : undefined
-      const ackDeadlineAt = receivedAt
-        + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+      // R2 (subtarefa 2515): piso de 3h para missão em modelo LOCAL — o prazo
+      // de ack é elevado ao piso com warn auditado (precedência: env/config
+      // menor NÃO corta missão local antes). ⚠ O consumer_timeout do broker e
+      // MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS precisam acompanhar o piso para não
+      // redeliver a mensagem em plena execução (o guard de lease vivo rejeita a
+      // cópia) — ver docs/ORCAMENTO-MINIMO-MODELOS-LOCAIS.md.
+      const ackBudgetMs = resolveLocalMissionBudgetMs({
+        configuredMs:
+          Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+          - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000),
+        provider: context.budgetProvider ?? null,
+        model: models[0] ?? null,
+        onWarn: warnMessage => console.warn('[SubtaskExecutionConsumer]', warnMessage),
+      }).budgetMs
+        ?? Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
         - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000)
+      const ackDeadlineAt = receivedAt + ackBudgetMs
       result = escalationCapacity
         ? await this.worker.executeTask(
           context,
@@ -790,6 +814,12 @@ export class SubtaskExecutionConsumer {
       buildCommand: execution.buildCommand,
       testCommand: execution.testCommand,
       agentId: execution.agentId,
+      // R2 (subtarefa 2515): provider efetivo da missão (piso 3h p/ local) —
+      // mesma fonte do fluxo canônico acima.
+      budgetProvider:
+        (typeof message.payload.reservedProvider === 'string' ? String(message.payload.reservedProvider).trim() : '')
+        || String(execution.provider ?? '').trim()
+        || null,
       db: this.db,
       consoleApi: this.consoleApi,
       logger: console,
@@ -829,9 +859,19 @@ export class SubtaskExecutionConsumer {
         }),
       }
     }
-    const ackDeadlineAt = receivedAt
-      + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+    // R2 (subtarefa 2515): piso de 3h para missão local (paridade com o fluxo
+    // canônico — ver docs/ORCAMENTO-MINIMO-MODELOS-LOCAIS.md).
+    const ackBudgetMs = resolveLocalMissionBudgetMs({
+      configuredMs:
+        Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+        - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000),
+      provider: context.budgetProvider ?? null,
+      model: models[0] ?? null,
+      onWarn: warnMessage => console.warn('[SubtaskExecutionConsumer]', warnMessage),
+    }).budgetMs
+      ?? Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
       - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000)
+    const ackDeadlineAt = receivedAt + ackBudgetMs
     const devPrompt = await this.buildPrompt(execution, urgentWorkspace)
     devPrompt.header += this.urgentPromptAddendum(execution)
     const onModelFailure = (model: string, error: string) => this.repository.recordModelFailure(model, error)

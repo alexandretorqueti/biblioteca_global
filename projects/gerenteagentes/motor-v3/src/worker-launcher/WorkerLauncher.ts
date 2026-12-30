@@ -30,6 +30,12 @@ import {
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { derivePairProvider } from '../execution/ProviderCapacity.js'
+import {
+  LOCAL_MISSION_MIN_BUDGET_ENV,
+  isLocalModelRef,
+  isLocalProvider,
+  resolveLocalMissionBudgetFloorMs,
+} from '../shared/localMissionBudget.js'
 import { asError, isTransientConsoleError } from '../shared/consoleTransientErrors.js'
 import {
   DEFERRED_LANE_BUSY_ERROR,
@@ -110,6 +116,17 @@ export interface WorkerLauncherConfig {
   timeoutMs: number // Timeout por tentativa
   /** Limite total da execução, sempre menor que o timeout do broker. */
   globalTimeoutMs: number
+  /**
+   * R2 (subtarefa 2515 — hardening verificacao-pos-deploy): piso de orçamento
+   * de missão para modelos LOCAIS (provider `llama-*`/`ollama*` derivado da
+   * cadeia `project_model_selection`). Default via env
+   * `MOTOR_LOCAL_MISSION_MIN_BUDGET_MS` (3h = 10_800_000ms). Configuração
+   * explicitamente menor que o piso NÃO corta missão local antes: o piso é
+   * aplicado com warn auditado; cortes inferiores só valem quando a sonda de
+   * atividade (mecânica de liveness da subtarefa 2) provar sessão parada.
+   * Modelos pagos preservam integralmente os valores configurados.
+   */
+  localMissionFloorMs?: number
   /** DEV pode entregar a sessão ao reconciliador em vez de encerrá-la por timeout. */
   handoffSessionOnTimeout: boolean
   /**
@@ -389,6 +406,7 @@ export class WorkerLauncher {
       reviewMaxAttempts: config.reviewMaxAttempts ?? positiveInt(process.env.MOTOR_REVIEW_MAX_ATTEMPTS, 2),
       timeoutMs: config.timeoutMs ?? 4_800_000, // 80 minutos
       globalTimeoutMs: config.globalTimeoutMs ?? Number(process.env.MOTOR_WORKER_GLOBAL_TIMEOUT_MS ?? 5_100_000), // 85 minutos
+      localMissionFloorMs: config.localMissionFloorMs ?? resolveLocalMissionBudgetFloorMs(process.env[LOCAL_MISSION_MIN_BUDGET_ENV]),
       handoffSessionOnTimeout: config.handoffSessionOnTimeout ?? false,
       maxNoAnswerNudges: config.maxNoAnswerNudges ?? 2,
       maxBudgetRecoveries: config.maxBudgetRecoveries ?? positiveInt(process.env.MOTOR_BUDGET_RECOVERIES, 2),
@@ -420,11 +438,35 @@ export class WorkerLauncher {
     // Deve ser menor que o timeout do RabbitMQ. A espera abaixo é limitada ao
     // orçamento restante da entrega, incluindo preparação e baseline.
     const externalBudgetMs = deadlineAt === undefined ? this.config.globalTimeoutMs : Math.max(1, deadlineAt - Date.now())
-    const baseGlobalTimeoutMs = Math.min(this.config.globalTimeoutMs, externalBudgetMs)
+    // R2 (subtarefa 2515): piso de 3h para missão em modelo LOCAL. O provider
+    // efetivo vem do dono da execução via `context.budgetProvider` (derivado da
+    // cadeia project_model_selection — reserved/contado no claim); o fallback
+    // por prefixo cobre referências `org/modelo`. Sem evidência de localidade,
+    // comportamento histórico intacto (nunca inventar piso). Cortes inferiores
+    // só são legítimos com sonda de inatividade — a extensão de liveness abaixo
+    // é a mecânica que o exige (Regra Alexandre 2026-12-22).
+    const localMission =
+      isLocalProvider(context.budgetProvider ?? null)
+      || models.some(model => isLocalModelRef(model))
+    const budgetFloorMs = localMission ? Math.max(1, this.config.localMissionFloorMs ?? resolveLocalMissionBudgetFloorMs(process.env[LOCAL_MISSION_MIN_BUDGET_ENV])) : 0
+    let baseGlobalTimeoutMs = Math.min(this.config.globalTimeoutMs, externalBudgetMs)
+    if (budgetFloorMs > 0 && baseGlobalTimeoutMs < budgetFloorMs) {
+      context.logger?.warn('[WorkerLauncher] Piso de orçamento local aplicado (R2, subtarefa 2515): missão em modelo local com deadline elevado ao piso de 3h', {
+        budgetProvider: context.budgetProvider ?? null,
+        configuredGlobalTimeoutMs: baseGlobalTimeoutMs,
+        localMissionFloorMs: budgetFloorMs,
+        deadlineAt: deadlineAt ?? null,
+      })
+      baseGlobalTimeoutMs = budgetFloorMs
+    }
     let effectiveGlobalTimeoutMs = baseGlobalTimeoutMs
+    // Teto de espera POR TENTATIVA: para missão local, o mesmo piso vale sobre
+    // `config.timeoutMs` (default 80min cortaria runs legítimos de modelo local
+    // antes das 3h); a espera continua limitada ao orçamento global restante.
+    const attemptWaitCapMs = budgetFloorMs > 0 ? Math.max(this.config.timeoutMs, budgetFloorMs) : this.config.timeoutMs
     const extensionSliceMs = (): number =>
       this.config.livenessExtensionWindowMs
-      ?? Math.min(this.config.timeoutMs, Math.max(60_000, Math.floor(baseGlobalTimeoutMs / 2)))
+      ?? Math.min(attemptWaitCapMs, Math.max(60_000, Math.floor(baseGlobalTimeoutMs / 2)))
     const globalStartTime = Date.now()
     
     let attempts = 0
@@ -857,7 +899,7 @@ export class WorkerLauncher {
                 sliceMs: slice,
               })
               const extResult = await waitForCompletion.handler(context, {
-                timeoutMs: Math.min(this.config.timeoutMs, slice),
+                timeoutMs: Math.min(attemptWaitCapMs, slice),
               })
               if (extResult.success) {
                 const extResponse = String(extResult.data?.response ?? '')
@@ -1138,7 +1180,7 @@ export class WorkerLauncher {
           break
         }
         let waitResult = await waitForCompletion.handler(context, {
-          timeoutMs: Math.min(this.config.timeoutMs, remainingMs),
+          timeoutMs: Math.min(attemptWaitCapMs, remainingMs),
         })
 
         // Guardrail anti-releitura: se o run foi abortado pelo guard, devolve o
@@ -1174,7 +1216,7 @@ export class WorkerLauncher {
             remainingMs: waitBudgetMs,
           })
           waitResult = await waitForCompletion.handler(context, {
-            timeoutMs: Math.min(this.config.timeoutMs, waitBudgetMs),
+            timeoutMs: Math.min(attemptWaitCapMs, waitBudgetMs),
           })
           loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
         }
@@ -1206,7 +1248,7 @@ export class WorkerLauncher {
               }
               livenessExtensions++
               waitResult = await waitForCompletion.handler(context, {
-                timeoutMs: Math.min(this.config.timeoutMs, waitBudgetMs),
+                timeoutMs: Math.min(attemptWaitCapMs, waitBudgetMs),
               })
               loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
               while (
@@ -1223,7 +1265,7 @@ export class WorkerLauncher {
                 }
                 livenessExtensions++
                 waitResult = await waitForCompletion.handler(context, {
-                  timeoutMs: Math.min(this.config.timeoutMs, nextBudgetMs),
+                  timeoutMs: Math.min(attemptWaitCapMs, nextBudgetMs),
                 })
                 loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
               }
@@ -1289,7 +1331,7 @@ export class WorkerLauncher {
           if (this.config.handoffSessionOnTimeout && /timeout aguardando conclusão/i.test(waitResult.error ?? '')) {
             context.logger?.warn('Sessão DEV ainda ativa; transferindo acompanhamento ao reconciliador', {
               sessionId: context.sessionId,
-              timeoutMs: Math.min(this.config.timeoutMs, remainingMs),
+              timeoutMs: Math.min(attemptWaitCapMs, remainingMs),
             })
             return {
               success: false,
