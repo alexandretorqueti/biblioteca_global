@@ -27,7 +27,17 @@ export default defineConfig({
     // testes com MySQL real (bloqueios 5318/5320; 90s na suíte mysql sob I/O
     // degradado pós-reboot — baseline cockpit-v2-migracao-1, 2026-12-24) —
     // folga honesta, sem skip.
-    testTimeout: 90_000,
+    //
+    // 90s → 180s (baseline posdeploy-wall-await-progress, 2026-12-30): no gate
+    // completo desta máquina, sob os 8 forks aplicando DDL simultâneo, '(d)
+    // cadastro incompleto' de postdeploy-verifier-alvo-banco-mysql gastou os
+    // 90s inteiros (nativo ~1s isolado; o irmão '(e)' da mesma janela levou
+    // 34,8s vs ~3s isolado — inflação medida de ~10× pela serialização do
+    // disco: DROP/CREATE de scratches custam segundos enquanto 8 forks fazem
+    // DDL). 180s absorve a contenção sem mascarar falha real — um teste com
+    // regressão de lógica continua falhando (e falta alto), só ganha folga de
+    // agendamento.
+    testTimeout: 180_000,
     // Teto de workers por run: limita a demanda máxima por scratch (25 arquivos
     // mysql × 48 cores podia consumir o pool inteiro) e a saturação de CPU que
     // causou timeouts no bloqueio 5318. (Vitest 4: maxWorkers substitui o antigo

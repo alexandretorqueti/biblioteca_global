@@ -65,7 +65,11 @@ describe('ModelExhaustionAutoResumeReconciler (MySQL real)', () => {
       .filter(block => block.length > 0)) {
       await pool.query(statement)
     }
-  }, 120_000)
+    // 120s → 240s (baseline posdeploy-wall-await-progress, 2026-12-30): sob
+    // contenção de DDL dos 8 forks (padrão pós-reboot cockpit-v2-migracao-1),
+    // o antesAll mediu 131s no gate completo e morreu no teto antigo. 240s é
+    // o padrão da família (postdeploy-lane-full-spam-dedupe/gate-pipeline-idle).
+  }, 240_000)
 
   afterAll(async () => {
     await pool?.end().catch(() => undefined)
