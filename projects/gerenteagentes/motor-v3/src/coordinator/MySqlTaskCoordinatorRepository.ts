@@ -656,7 +656,19 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     await this.pool.query('DELETE FROM motor_active_executions WHERE execution_id = ? AND phase = \'analysis\'', [executionId])
   }
 
-  async persistAnalysis(taskId: string, executionId: string, outcome: AnalysisOutcome): Promise<void> {
+  async persistAnalysis(
+    taskId: string,
+    executionId: string,
+    outcome: AnalysisOutcome,
+    opts?: { planReviewEnabled?: boolean | null },
+  ): Promise<void> {
+    // task-p2-1403/2517 — flag lida pelo CHAMADOR uma única vez por análise
+    // (TaskCoordinator/Reconciler via getPlanReviewEnabled; migration 0156).
+    // `false` ⇒ ramo 'plan' segue o caminho PRÉ-FUNCIONALIDADE (materialização
+    // direta nesta transação, zero task_plan_reviews). Omitido/true/undefined ⇒
+    // fluxo vigente da feat (draft + materialização condicionada) — fakes e
+    // chamadas de 3 argumentos nunca mudam de comportamento.
+    const directMaterialization = opts?.planReviewEnabled === false
     const connection = await this.pool.getConnection()
     let committedTaskId: number | null = null
     // task-p2-1298/2212 (B6): fatos de histórico pendentes de projeção
@@ -900,6 +912,77 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         // subtarefas 3/4 da mesma funcionalidade) é dona da virada para 'ready'
         // e do dispatch canônico subsequente.
         await supersedePendingClarificationCheckpoints(connection, databaseTaskId)
+        if (directMaterialization) {
+          // task-p2-1403/2517 — FLAG DESLIGADA: bloco 1:1 do caminho pré-funcionalidade
+          // (removido por d63fa197; restaurado de `git show d63fa197~1`): mesma guarda
+          // FOR UPDATE em subtarefas, mesmos INSERTs (sem task_plan_review_id), mesmo
+          // UPDATE de dependências por (tarefa_id, seq), mesmo plan_coverage, mesmos
+          // eventos realtime (subtask.created ×N + virada 'ready'). ZERO linhas em
+          // task_plan_reviews, zero eventos plan_review_*.
+          const [existing] = await connection.query<RowDataPacket[]>(
+            'SELECT id FROM subtarefas WHERE tarefa_id = ? LIMIT 1 FOR UPDATE', [databaseTaskId],
+          )
+          if (existing.length === 0) {
+            const ids = new Map<number, number>()
+            const createdSubtaskIds: number[] = []
+            for (const subtask of outcome.subtasks) {
+              const [result] = await connection.query<ResultSetHeader>(
+                `INSERT INTO subtarefas
+                  (tarefa_id, seq, titulo, scope, acceptance_criteria, deliverables, requirements_covered, depends_on_subtask_ids, completion_kind, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW(), NOW())`,
+                [databaseTaskId, subtask.seq, subtask.titulo, subtask.scope,
+                  JSON.stringify(subtask.acceptanceCriteria), JSON.stringify(subtask.deliverables),
+                  JSON.stringify(subtask.requirementsCovered), JSON.stringify([]), subtask.completionKind],
+              )
+              ids.set(subtask.seq, result.insertId)
+              createdSubtaskIds.push(result.insertId)
+              if (subtask.completionKindInference) {
+                const [eventoResult] = await connection.query<ResultSetHeader>(
+                  `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
+                   VALUES (?, ?, 'completion_kind_inferred', 'motor-v3', 'motor', ?, NOW())`,
+                  [databaseTaskId, taskId, JSON.stringify({
+                    subtask: { seq: subtask.seq, titulo: subtask.titulo },
+                    completionKind: subtask.completionKind,
+                    reason: subtask.completionKindInference.reason,
+                  })],
+                )
+                // task-p2-1298/2212 (B6): projeção realtime do fato já persistido
+                // — agendada para após o commit (best-effort).
+                if (eventoResult?.insertId != null) {
+                  pendingHistoryProjections.push({
+                    insertId: Number(eventoResult.insertId),
+                    taskId: databaseTaskId,
+                    tarefaExternalId: taskId,
+                    evento: 'completion_kind_inferred',
+                    ator: 'motor-v3',
+                    origem: 'motor',
+                    payload: {
+                      subtask: { seq: subtask.seq, titulo: subtask.titulo },
+                      completionKind: subtask.completionKind,
+                      reason: subtask.completionKindInference.reason,
+                    },
+                  })
+                }
+              }
+            }
+            for (const subtask of outcome.subtasks) {
+              const dependencyIds = subtask.dependsOn.map(seq => ids.get(seq)).filter((id): id is number => Boolean(id))
+              await connection.query(
+                `UPDATE subtarefas SET depends_on_subtask_id = ?, depends_on_subtask_ids = ?
+                 WHERE tarefa_id = ? AND seq = ?`,
+                [dependencyIds[0] ?? null, JSON.stringify(dependencyIds), databaseTaskId, subtask.seq],
+              )
+            }
+            await connection.query('UPDATE tarefas SET plan_coverage = ? WHERE id = ?', [JSON.stringify(outcome.coverage), databaseTaskId])
+            const afterPlan = 'ready' as const
+            for (const subtaskId of createdSubtaskIds) {
+              await this.realtime.append(connection, databaseTaskId, before, {
+                type: 'subtask.created', subtaskId, subtaskStatus: 'pending', after: before,
+              })
+            }
+            await this.realtime.append(connection, databaseTaskId, before, { after: afterPlan })
+          }
+        } else {
         const [existingDraft] = await connection.query<RowDataPacket[]>(
           `SELECT id FROM task_plan_reviews WHERE tarefa_id = ? AND analysis_execution_id = ? LIMIT 1 FOR UPDATE`,
           [databaseTaskId, executionId],
@@ -920,6 +1003,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
           // fluxo dependa do ER_DUP_ENTRY para funcionar. Um draft já
           // materializado/consumido NÃO é reaberto nem sobrescrito aqui.
           console.log(`[persistAnalysis] plan_draft_reused ${JSON.stringify({ taskId: databaseTaskId, externalId: taskId, executionId })}`)
+        }
         }
       }
       await connection.commit()
@@ -1077,6 +1161,29 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       })
     }
     return { ids: createdSubtaskIds }
+  }
+
+  /**
+   * task-p2-1403/2517 — flag `plan_review_enabled` do projeto (migration 0156).
+   * Lida pelo coordinator UMA vez por análise (sem cache em memória — ligar/
+   * desligar na tela de configuração vale para a próxima análise sem redeploy).
+   * `projetos_captados` é a raiz do JOIN: slug inexistente ⇒ `null` (tarefa órfã
+   * de projeto — o gate do coordinator trata como desligado); linha de config
+   * ausente ⇒ COALESCE 0 ⇒ desligado (default da coluna). Nunca lança por slug
+   * nulo — chamador garante projectSlug presente antes de perguntar.
+   */
+  async getPlanReviewEnabled(projectSlug: string): Promise<boolean | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { enabled: number | null }>>(
+      `SELECT COALESCE(pmc.plan_review_enabled, 0) AS enabled
+         FROM projetos_captados pc
+         LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id = pc.id
+        WHERE pc.slug = ?
+        LIMIT 1`,
+      [projectSlug],
+    )
+    const row = rows[0]
+    if (!row) return null
+    return Number(row.enabled) === 1
   }
 
   /**

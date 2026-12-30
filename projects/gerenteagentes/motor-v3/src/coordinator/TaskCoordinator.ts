@@ -226,7 +226,30 @@ export interface TaskCoordinatorRepository {
   ensureUrgentPlan?(taskId: string): Promise<{ subtaskCount: number; created: boolean }>
   claimAnalysis(taskId: string, executionId: string): Promise<AnalysisClaimResult>
   releaseAnalysisClaim(taskId: string, executionId: string): Promise<void>
-  persistAnalysis(taskId: string, executionId: string, outcome: AnalysisOutcome): Promise<void>
+  /**
+   * task-p2-1403/2517 — `opts.planReviewEnabled === false` (flag `projeto_motor_config.
+   * plan_review_enabled` lida UMA vez por análise pelo chamador, migration 0156) faz o
+   * ramo 'plan' seguir o caminho PRÉ-FUNCIONALIDADE: materialização direta das
+   * subtarefas do analista na MESMA transação, zero linhas em `task_plan_reviews`,
+   * zero eventos plan_review_*. Omitido/true = fluxo vigente da feat (draft →
+   * revisão → materialização condicionada). Fakes legados recebem o argumento e o
+   * ignoram — chamadas com 3 argumentos permanecem idênticas a hoje.
+   */
+  persistAnalysis(
+    taskId: string,
+    executionId: string,
+    outcome: AnalysisOutcome,
+    opts?: { planReviewEnabled?: boolean | null },
+  ): Promise<void>
+  /**
+   * task-p2-1403/2517 — flag por projeto da etapa de revisão de plano (migration 0156).
+   * Lida pelo coordinator UMA vez por análise (sem cache — ligar/desligar na tela vale
+   * para a próxima análise sem redeploy). `true` = revisor ligado; `false` = caminho
+   * pré-funcionalidade; `null` = projeto sem linha de config (default 0 ⇒ tratado como
+   * desligado). Repositórios legados sem o método = flag desconhecida → o coordinator
+   * preserva o fluxo vigente da feat (mesmo padrão opcional de getPlanReviewDraftState).
+   */
+  getPlanReviewEnabled?(projectSlug: string): Promise<boolean | null>
   /**
    * task-p2-1400/2487 — materialização condicionada ao parecer (entregável 4).
    * Opcional: fakes/fixtures legados seguem válidos (sem o método, o
@@ -642,6 +665,16 @@ export class TaskCoordinator {
       // materialização condicionada logo após o draft — veredito algum (runner
       // ausente/sem projeto) mantém o comportamento pós-2485: draft sem materializar.
       let planRegistration: PlanReviewRegistration | null = null
+      // task-p2-1403/2517 — FLAG POR PROJETO da revisão de plano (migration 0156, leitura
+      // única por análise aqui no coordinator/start — sem cache). false/null ⇒ caminho
+      // PRÉ-FUNCIONALIDADE: nenhuma leitura de draft, nenhum PlanReviewRunner, nenhum
+      // evento plan_review_*, materialização direta na persistAnalysis. Método ausente
+      // (fakes legados) ⇒ undefined ⇒ fluxo vigente da feat preservado.
+      const reviewGateEligible = outcome.kind === 'plan' && this.planReviewer && task.projectSlug
+      const planReviewFlag = reviewGateEligible
+        ? await this.readPlanReviewFlag(task.projectSlug as string)
+        : undefined
+      const planReviewOff = planReviewFlag === false || planReviewFlag === null
       // task-p2-1400/2488 — idempotência de replay/retentativa: se o draft
       // desta execução já tem parecer PERSISTIDO (veredito NOT NULL) ou já foi
       // materializado, NÃO se abre segunda revisão — a materialização
@@ -650,7 +683,7 @@ export class TaskCoordinator {
       // gravado; materializado_em ⇒ no-op 'already_materialized'). Um draft
       // SEM parecer (crash antes/ durante a primeira revisão) ainda é revisado
       // normalmente — isso é a primeira revisão, não uma repetição.
-      const persistedDraftState = outcome.kind === 'plan' && this.planReviewer && task.projectSlug
+      const persistedDraftState = reviewGateEligible && !planReviewOff
         ? await this.readPlanReviewDraftState(task.taskId, executionId)
         : null
       const reviewAlreadyPersisted = persistedDraftState != null
@@ -663,10 +696,12 @@ export class TaskCoordinator {
           materializado: persistedDraftState?.materializadoEm === true,
           note: 'replay com o mesmo analysis_execution_id — parecer já persistido; nenhuma segunda revisão é aberta (plano-review-3/2488)',
         })
-      } else if (outcome.kind === 'plan' && this.planReviewer && task.projectSlug) {
+      } else if (reviewGateEligible && !planReviewOff) {
         try {
           const reviewOutcome = await this.planReviewer.run({
-            projectSlug: task.projectSlug,
+            // reviewGateEligible garante projectSlug truthy (o booleano não carrega
+            // o narrowing do union — assertção local equivalente à condição).
+            projectSlug: task.projectSlug as string,
             agentId: analysisTask.agentId,
             taskId: task.taskId,
             executionId,
@@ -754,14 +789,20 @@ export class TaskCoordinator {
         }
       }
 
-      await this.repository.persistAnalysis(task.taskId, executionId, outcome)
+      if (planReviewOff) {
+        // Flag desligada: persiste materializando direto (comportamento idêntico ao
+        // pré-funcionalidade — mesma transação, mesmos eventos, zero task_plan_reviews).
+        await this.repository.persistAnalysis(task.taskId, executionId, outcome, { planReviewEnabled: false })
+      } else {
+        await this.repository.persistAnalysis(task.taskId, executionId, outcome)
+      }
       // task-p2-1400/2487 — materialização condicionada AO DRAFT EXISTIR (ramo
       // plan). Sem parecer (planRegistration null) ou sem implementação real do
       // repositório (fakes legados), nada muda: o método é opcional por
       // contrato. O claim de análise só é liberado DEPOIS da materialização
       // (invariante: claim ativo até o fim da materialização — tarefa 1391).
       let materialization: Awaited<ReturnType<NonNullable<TaskCoordinatorRepository['materializeDraftForExecution']>>> | null = null
-      if (outcome.kind === 'plan') {
+      if (outcome.kind === 'plan' && !planReviewOff) {
         try {
           materialization = await this.repository.materializeDraftForExecution?.(task.taskId, executionId, planRegistration) ?? null
         } catch (error) {
@@ -1035,6 +1076,23 @@ export class TaskCoordinator {
     } catch (error) {
       console.warn(`[TaskCoordinator] falha ao ler estado do draft de plano da tarefa ${taskId}:`, error instanceof Error ? error.message : String(error))
       return null
+    }
+  }
+
+  /**
+   * task-p2-1403/2517 — leitura DEFENSIVA da flag `plan_review_enabled` do projeto
+   * (UMA vez por análise). Repositório sem o método (fakes legados) e falhas de
+   * leitura retornam `undefined` — nesse caso o coordinator mantém o fluxo vigente
+   * da feat (mesma filosofia de readPlanReviewDraftState). `null` do repositório
+   * (projeto sem linha de config) é tratado como DESLIGADO (default 0 da 0156).
+   */
+  private async readPlanReviewFlag(projectSlug: string): Promise<boolean | null | undefined> {
+    if (typeof this.repository.getPlanReviewEnabled !== 'function') return undefined
+    try {
+      return await this.repository.getPlanReviewEnabled(projectSlug)
+    } catch (error) {
+      console.warn(`[TaskCoordinator] falha ao ler plan_review_enabled do projeto ${projectSlug}:`, error instanceof Error ? error.message : String(error))
+      return undefined
     }
   }
 
