@@ -99,12 +99,18 @@ describe('migration 0150 — estática (arquivo + journal)', () => {
     expect(raw).toContain('DROP COLUMN `budget_extends`')
   })
 
-  it('journal registra 0150 exatamente uma vez, ao FIM, idx==posição e when crescente', async () => {
+  it('journal registra 0150 exatamente uma vez, em ordem, idx==posição e when crescente', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as { entries: Array<{ idx: number; tag: string; when: number }> }
     const hits = journal.entries.filter(e => e.tag === TAG)
     expect(hits).toHaveLength(1)
     const position = journal.entries.findIndex(e => e.tag === TAG)
-    expect(position).toBe(journal.entries.length - 1)
+    // Generalizado pela migration 0151 (R5 — subtarefa 4, terminal do limbo):
+    // assim como o teste da 0149 foi generalizado quando a 0150 chegou,
+    // exigir "ao FIM" aqui quebraria a cada migration nova. A posição relativa
+    // continua travada: idx==posição para TODAS as entradas (forEach abaixo) +
+    // `when` estritamente crescente sobre a entrada anterior — nenhuma
+    // reordenação é possível sem violar uma das duas.
+    expect(position).toBeGreaterThan(0)
     expect(hits[0]!.idx).toBe(position)
     const prev = journal.entries[position - 1]
     expect(hits[0]!.when).toBeGreaterThan(prev.when)

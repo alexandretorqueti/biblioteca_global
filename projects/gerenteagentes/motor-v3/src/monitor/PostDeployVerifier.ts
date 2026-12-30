@@ -30,7 +30,7 @@ import {
 } from '../shared/motorIdlePredicate.js'
 import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
-import { parseWallVerdictSignature } from '../shared/postDeployWallRetry.js'
+import { parseWallVerdictSignature, WALL_LIMBO_PENDING_WHERE_SQL, WALL_SIGNATURE_FROM_VERDICT_SQL, isWallPhysicalSignature } from '../shared/postDeployWallRetry.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
 /**
@@ -359,6 +359,20 @@ function stripSqlComments(chunk: string): string {
 }
 
 /**
+ * Sub-SQL módulo — pedido humano do botão "refazer" ainda pendente (linha própria
+ * no outbox com prefixo determinístico `postdeploy-refazer-<batchId>-`, mesma
+ * comparação LEFT+CHAR_LENGTH exato do HUMAN_REDO_SQL, janela 48h). Exclui a
+ * terminalização automática R5: requisição humana em aberto É mudança de evidência
+ * (critério do requisito), então o resgate do limbo nunca terminaliza o que um
+ * humano acabou de re-dirigir.
+ */
+const REFAZER_REQUEST_OUTBOX_EXISTS_SQL = `(SELECT 1 FROM motor_outbox mo
+       WHERE mo.type = 'DEPLOY_BATCH_SUCCEEDED'
+         AND LEFT(mo.execution_id, CHAR_LENGTH(pv.batch_id) + 20) = CONCAT('postdeploy-refazer-', pv.batch_id, '-')
+         AND mo.created_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+         LIMIT 1)`
+
+/**
  * DDL de teste (suíte postdeploy-verifier-retry-resume-mysql.test.ts) fiel às
  * migrations 0082 (motor_postdeploy_verifications), 0138 (status 'running') e
  * 0004 (agentes.openclaw_agent_id). Mantida no módulo de produção para que o
@@ -423,6 +437,18 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
   // é equivalente ao guard __bg_ensure_column da migration (mesmo padrão da
   // 0143(b) acima); a coluna é lida pelo caminho de parede em runVerification.
   `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`budget_extends\` int unsigned NOT NULL DEFAULT 0`,
+  // 0151 (R5 — subtarefa 4): estado terminal 'awaiting_human' no ENUM do status.
+  // Carregada do MESMO arquivo versionado (somente o chunk ALTER — o backfill de
+  // dados não pertence ao schema de teste; a regressão da migration cobre o UPDATE
+  // em postdeploy-wall-limbo-migration-0151-mysql.test.ts).
+  readFileSync(fileURLToPath(new URL('../../../migrations/0151_postdeploy_verifications_wall_limbo_terminal.sql', import.meta.url)), 'utf8')
+    .split('--> statement-breakpoint')
+    .map(s => stripSqlComments(s))
+    .filter(s => {
+      const upper = s.toUpperCase()
+      return s.length > 0 && upper.includes('ALTER TABLE') && !upper.includes('PROCEDURE')
+    })
+    .join(';\n'),
   `CREATE TABLE \`agentes\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`nome\` varchar(150) NOT NULL,
@@ -3230,6 +3256,94 @@ export class PostDeployVerifier {
   }
 
   /**
+   * Predicate SQL — ramo do LIMBO R5 (subtarefa 4 — hardening verificacao-pos-deploy):
+   * linha `pending` + veredito-portador-de-assinatura de parede física + retries
+   * esgotados (`retry_count >= maxRetries`). Nenhum predicado de recuperação a
+   * reclama (boot scan clássico exige retry_count>0 e RE-EXECUTARIA a mesma parede;
+   * MANUAL_PROMOTION exige retry_count=0; ORPHAN exige veredito nulo) — zumbi que faz
+   * o motor dizer que há verificação rodando enquanto nada existe e a tarefa nunca
+   * fecha. A EXCEÇÃO é o pedido humano do botão "refazer": linha própria no outbox
+   * (mesmo marcador/idioma do HUMAN_REDO_SQL) é mudança de evidência ⇒ o resgate
+   * automático não terminaliza o que um humano acabou de re-dirigir.
+   */
+  private static readonly WALL_LIMBO_SCAN_BRANCH_SQL = `(
+    ${WALL_LIMBO_PENDING_WHERE_SQL}
+    AND pv.retry_count >= ?
+    AND NOT EXISTS ${REFAZER_REQUEST_OUTBOX_EXISTS_SQL}
+  )`
+
+  /**
+   * R5 (subtarefa 4): transição terminal NOMEADA do limbo de parede —
+   * pending → 'awaiting_human'. A CAS refaz no WHERE as MESMAS condições do
+   * predicate da varredura (status pending + veredito de parede + retries
+   * esgotados): duas instâncias não terminalizam duas vezes, e uma linha
+   * re-claimada para 'running' entre o SELECT e o UPDATE não casa (a retomada
+   * viva vence — nunca terminaliza execução em curso). Veredito e retry_count
+   * PRESERVADOS como evidência. Após a vitória: evento + motor_operation_log +
+   * alerta humano pelo MESMO canal dos terminais existentes (notifier —
+   * postdeploy_session_died/alertStaleTerminal), com blockReason nomeado
+   * 'postdeploy_wall_limbo_awaiting_human'. NUNCA re-enfileira: reabrir a
+   * execução apenas repetiria a mesma parede (critério do requisito). O alerta é
+   * fail-open (nunca derruba a varredura que já consolidou o estado); falha do
+   * UPDATE devolve false e a varredura segue o comportamento histórico.
+   */
+  private async terminalizeWallLimboAwaitingHuman(
+    batchId: string,
+    taskId: string,
+    retryCount: number,
+    via: string,
+    signature: string,
+  ): Promise<boolean> {
+    let terminal = false
+    try {
+      const [result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications pv
+            SET pv.status = 'awaiting_human', pv.updated_at = NOW()
+          WHERE pv.batch_id = ?
+            AND ${WALL_LIMBO_PENDING_WHERE_SQL}
+            AND pv.retry_count >= ?
+            AND NOT EXISTS ${REFAZER_REQUEST_OUTBOX_EXISTS_SQL}`,
+        [batchId, this.maxRetries],
+      )
+      terminal = result.affectedRows > 0
+    } catch (error) {
+      console.error(`[PostDeployVerifier] R5 — falha no CAS pending→awaiting_human do batch ${batchId}:`, error instanceof Error ? error.message : String(error))
+      return false
+    }
+    if (!terminal) return false
+    const terminalMessage = createQueueMessage({
+      type: 'DEPLOY_BATCH_SUCCEEDED',
+      taskId,
+      executionId: boundedPostdeployId(`postdeploy-wall-limbo-${batchId}`),
+      correlationId: undefined,
+      causationId: undefined,
+      payload: { batchId, wallLimboTerminal: true },
+    })
+    await this.safeRecord(batchId, 'postdeploy_wall_limbo_awaiting_human', {
+      batchId,
+      signature,
+      retryCount,
+      maxRetries: this.maxRetries,
+      via,
+      reenqueue: false,
+    })
+    await this.logOperation(batchId, 'decision', 'executed', terminalMessage, {
+      reasonCode: 'postdeploy_wall_limbo_awaiting_human',
+      result: { batchId, signature, retryCount, maxRetries: this.maxRetries, via },
+    })
+    try {
+      await this.notifier.notify({
+        taskId,
+        blockReason: 'postdeploy_wall_limbo_awaiting_human',
+        summary: `Verificação pós-deploy do batch ${batchId} saiu do limbo (pendente com veredito de parede física '${signature}' e retries esgotados: retry_count=${retryCount}, maxRetries=${this.maxRetries}) — transição terminal nomeada 'awaiting_human' + alerta humano. Nenhuma reemissão automática (reabrir repetiria a mesma parede); use "refazer" na tela para nova tentativa conscientemente.`,
+      })
+    } catch (error) {
+      console.warn('[PostDeployVerifier] R5 — falha ao alertar awaiting_human (fail-open):', error instanceof Error ? error.message : String(error))
+    }
+    return true
+  }
+
+  /**
    * Auditoria da transição stale→retry (subtarefa 3): UMA linha em
    * motor_operation_log por CAS vencedor + um evento estruturado. Chamada só
    * depois de resetStaleRunningVerification() devolver true (vencedor único),
@@ -3652,10 +3766,12 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; heartbeat_stale: number; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null }>>(
         `SELECT pv.batch_id, pv.retry_count, pv.status,
                 (pv.verdict_json IS NULL) AS verdict_null,
                 (pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)) AS heartbeat_stale,
+                ${WALL_SIGNATURE_FROM_VERDICT_SQL} AS wall_signature,
+                EXISTS ${REFAZER_REQUEST_OUTBOX_EXISTS_SQL} AS refazer_pending,
                 ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
@@ -3678,6 +3794,10 @@ export class PostDeployVerifier {
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
               OR ${PostDeployVerifier.HUMAN_REDO_SQL}
+              -- R5 (subtarefa 4): limbo pending + veredito de parede + retries
+              -- esgotados — a varredura passa a ALCANÇAR a linha para
+              -- terminalizá-la (never re-drive: reabrir repetiria a parede).
+              OR ${PostDeployVerifier.WALL_LIMBO_SCAN_BRANCH_SQL}
               OR ${PostDeployVerifier.STALE_RUNNING_HEARTBEAT_SQL}
             )`,
         [
@@ -3685,6 +3805,7 @@ export class PostDeployVerifier {
           this.staleRunningMinutes,
           this.staleRunningMinutes,
           this.staleRunningMinutes,
+          this.maxRetries,
           this.heartbeatStaleSeconds,
         ],
       )
@@ -3696,6 +3817,36 @@ export class PostDeployVerifier {
         const batchId = String(row.batch_id)
         const heartbeatStale = Number(row.heartbeat_stale ?? 0) === 1
         const retryCount = Number(row.retry_count ?? 0)
+        // ── R5 (subtarefa 4): limbo de parede → transição terminal NOMEADA ──
+        // pending + veredito-portador-de-assinatura de parede + retry_count >=
+        // maxRetries: nenhum re-drive deve acontecer (reabrir a execução só
+        // repetiria a mesma parede) e a linha não pode permanecer pending — os
+        // contadores de "verificação rodando" (WorkerActivity pending|running,
+        // guarda da lane) veriam um zumbi para sempre. Terminaliza CAS
+        // pending→'awaiting_human' + alerta humano (canal do postdeploy-
+        // session_died/alertStaleTerminal). EXCEÇÃO: pedido humano do "refazer"
+        // pendente no outbox (refazer_pending) é mudança de evidência — cai no
+        // fluxo normal (HUMAN_REDO re-dirige a verificação Nova). maxRetries=0
+        // (config extrema): retry>=0 terminaliza qualquer pending de parede —
+        // consistente com "nenhum retry disponível".
+        const wallSignature = String(row.wall_signature ?? '').trim()
+        if (
+          row.status === 'pending'
+          && isWallPhysicalSignature(wallSignature)
+          && retryCount >= this.maxRetries
+          && Number(row.refazer_pending ?? 0) !== 1
+        ) {
+          if (await this.terminalizeWallLimboAwaitingHuman(
+            batchId,
+            String(row.primary_task_id ?? '').trim() || batchId,
+            retryCount,
+            'resume_scan',
+            wallSignature,
+          )) {
+            console.warn(`[PostDeployVerifier] R5: limbo pending de parede terminalizado 'awaiting_human' (batch ${batchId}, retry_count=${retryCount}/${this.maxRetries}, signature=${wallSignature}) — sem reemissão`)
+          }
+          continue
+        }
         // Resgate pela janela de frescor (subtarefa 3 — classe 567): zumbi com
         // retries esgotados vira terminal 'stale' com alerta nomeado; demais
         // seguem o re-pendenciar CAS abaixo.
@@ -3771,7 +3922,7 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; heartbeat_stale: number; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null }>>(
         `SELECT db.batch_id,
                 pv.id AS verification_id,
                 pv.status AS verification_status,
@@ -3785,6 +3936,8 @@ export class PostDeployVerifier {
                   AND pv.intent_lease_expires_at IS NOT NULL
                   AND pv.intent_lease_expires_at < NOW()) OR 0) AS intent_expired,
                 (pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)) AS heartbeat_stale,
+                ${WALL_SIGNATURE_FROM_VERDICT_SQL} AS wall_signature,
+                EXISTS ${REFAZER_REQUEST_OUTBOX_EXISTS_SQL} AS refazer_pending,
                 ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('db.batch_id')} AS primary_task_id
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
@@ -3801,6 +3954,9 @@ export class PostDeployVerifier {
               OR ${PostDeployVerifier.ORPHAN_FIRST_RUN_SQL}
               OR ${PostDeployVerifier.MANUAL_PROMOTION_SQL}
               OR ${PostDeployVerifier.HUMAN_REDO_SQL}
+              -- R5 (subtarefa 4): limbo pending + veredito de parede + retries
+              -- esgotados — alcançada para terminalizar (nunca re-executar).
+              OR ${PostDeployVerifier.WALL_LIMBO_SCAN_BRANCH_SQL}
               OR ${PostDeployVerifier.STALE_RUNNING_HEARTBEAT_SQL}
             )`,
         [
@@ -3808,6 +3964,7 @@ export class PostDeployVerifier {
           this.staleRunningMinutes,
           this.staleRunningMinutes,
           this.staleRunningMinutes,
+          this.maxRetries,
           this.heartbeatStaleSeconds,
         ],
       )
@@ -3821,6 +3978,29 @@ export class PostDeployVerifier {
         const retryCount = Number(row.retry_count ?? 0)
         const isOrphanRunning = row.verification_status === 'running'
         const isPendingRetry = row.verification_id != null && !isOrphanRunning
+        // ── R5 (subtarefa 4): limbo de parede → terminal nomeado, ANTES de
+        // qualquer claim/reexecução (boot scan executa inline — re-dirigir a
+        // linha do limbo apenas repetiria a mesma parede). Mesmo critério da
+        // retomada: pending + assinatura de parede + retry >= maxRetries, sem
+        // pedido humano do "refazer" pendente (mudança de evidência ⇒ fluxo normal).
+        const wallSignatureBoot = String(row.wall_signature ?? '').trim()
+        if (
+          row.verification_status === 'pending'
+          && isWallPhysicalSignature(wallSignatureBoot)
+          && retryCount >= this.maxRetries
+          && Number(row.refazer_pending ?? 0) !== 1
+        ) {
+          if (await this.terminalizeWallLimboAwaitingHuman(
+            batchId,
+            String(row.primary_task_id ?? '').trim() || batchId,
+            retryCount,
+            'boot_scan',
+            wallSignatureBoot,
+          )) {
+            console.warn(`[PostDeployVerifier] R5 (boot): limbo pending de parede terminalizado 'awaiting_human' (batch ${batchId}, retry_count=${retryCount}/${this.maxRetries}, signature=${wallSignatureBoot}) — sem reexecução`)
+          }
+          continue
+        }
         // Órfão de primeira rodada (subtarefa 2277): linha existente,
         // retry_count=0 e SEM veredito — o WHERE só devolve tais linhas nas
         // condições do predicate (sem veredito, stale, sem lease viva). A

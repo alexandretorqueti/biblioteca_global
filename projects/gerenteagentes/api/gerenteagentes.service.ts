@@ -1218,6 +1218,12 @@ export class GerenteAgentesService {
     'incongruent',
     'inconclusive',
     'failed',
+    // Migration 0143 (zumbi running sem heartbeat) — já era aceito pelo ENUM real
+    // da tabela mas faltava na validação de filtro.
+    'stale',
+    // Migration 0151 (R5 — limbo pending+parede+retries esgotados): terminal
+    // NÃO-rodando com alerta humano.
+    'awaiting_human',
   ] as const;
 
   /** Colunas da listagem (sem verdict_json — LONGTEXT pesado). */
@@ -1546,7 +1552,7 @@ export class GerenteAgentesService {
       manual: boolean;
     },
   ): Promise<MotivoVerificacaoPosDeploy | null> {
-    if (entrada.status !== 'failed' && entrada.status !== 'inconclusive') return null;
+    if (entrada.status !== 'failed' && entrada.status !== 'inconclusive' && entrada.status !== 'awaiting_human') return null;
     const batchId = entrada.batchId;
     let eventos: EventoPosDeploy[] = [];
     let operacaoLog: Record<string, unknown> | null = null;
@@ -1751,9 +1757,13 @@ export class GerenteAgentesService {
       // task-p2-1362: 'inconclusive' passou a ser refazível junto com 'failed'
       // (botão "Refazer" também no inconclusivo). Veredito inconclusivo é por
       // definição não-terminativo — o refazer re-executa a verificação.
-      if (statusAnterior !== 'failed' && statusAnterior !== 'inconclusive') {
+      // R5 (subtarefa 4 — migration 0151): 'awaiting_human' (limbo de parede
+      // terminalizado) também é refazível — é exatamente o resgate HUMANO
+      // consciente que o terminal previa (mudança de evidência; o marcador do
+      // refazer no outbox exclui a linha do limbo automático enquanto pendente).
+      if (statusAnterior !== 'failed' && statusAnterior !== 'inconclusive' && statusAnterior !== 'awaiting_human') {
         throw new ConflictException(
-          `Só é possível refazer verificação com status 'failed' ou 'inconclusive' (estado atual: '${statusAnterior}').`,
+          `Só é possível refazer verificação com status 'failed', 'inconclusive' ou 'awaiting_human' (estado atual: '${statusAnterior}').`,
         );
       }
       const batchId = String(row.batch_id ?? '');
@@ -1779,14 +1789,15 @@ export class GerenteAgentesService {
           : batchId;
       const taskId = GerenteAgentesService.truncarIdUtf8(taskRaw, 100);
 
-      // 3) failed/inconclusive→pending com guarda de estado no WHERE (defesa em
-      //    profundidade contra qualquer corrida fora da tranca) — retry_count e
-      //    verdict_json intencionalmente NÂO citados no SET: são preservados.
+      // 3) failed/inconclusive/awaiting_human→pending com guarda de estado no
+      //    WHERE (defesa em profundidade contra qualquer corrida fora da
+      //    tranca) — retry_count e verdict_json intencionalmente NÃO citados no
+      //    SET: são preservados.
       const [upd] = await tx.execute(sql`
         UPDATE motor_postdeploy_verifications
            SET status = 'pending', updated_at = NOW()
          WHERE id = ${id}
-           AND status IN ('failed', 'inconclusive')
+           AND status IN ('failed', 'inconclusive', 'awaiting_human')
       `);
       const affected = Number(
         (upd as unknown as { affectedRows?: number } | undefined)?.affectedRows ?? 0,
