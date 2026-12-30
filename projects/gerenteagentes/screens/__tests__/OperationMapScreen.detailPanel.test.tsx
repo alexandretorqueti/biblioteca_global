@@ -93,6 +93,9 @@ function bundleFalso(
     subtasks?: Array<Record<string, unknown>>
     events?: Array<{ at: string; type: string }>
     chamadas?: string[]
+    /** task-p2-1428 subtarefa 3: simula a recusa 400 da API ("Tarefa ainda não deployada" /
+     *  "Não foi possível verificar o deploy") no POST confirm-deploy. */
+    recusarConfirmarDeploy?: string
   } = {},
 ) {
   const chamadas = opts.chamadas ?? []
@@ -101,6 +104,20 @@ function bundleFalso(
     http: {
       request: async (method: string, path: string) => {
         chamadas.push(`${method} ${path}`)
+        // Recusa simulada do backend (NestJS BadRequestException → ApiError com message).
+        // A forma espelha o que ApiExceptionFilter devolve (code/message/status), preservando
+        // o texto verbatim para a UI exibir como aviso.
+        if (
+          method === "POST" &&
+          path.endsWith("/confirm-deploy") &&
+          opts.recusarConfirmarDeploy !== undefined
+        ) {
+          throw Object.assign(new Error(opts.recusarConfirmarDeploy), {
+            status: 400,
+            name: "ApiClientError",
+            code: "BAD_REQUEST",
+          })
+        }
         if (method === "POST" && path === "/gerenteagentes/tarefas") {
           return { id: 77, projetoId: 1, titulo: "Tarefa recém-criada", descricao: "desc", tipo: "desenvolvimento", status: "draft", createdAt: "2026-12-01T12:00:00Z", updatedAt: "2026-12-01T12:00:00Z" }
         }
@@ -211,6 +228,51 @@ describe.each([
     expect(confirm).toHaveBeenCalled()
     // Otimista: status vira "deployed" e o botão gating por "completed" desaparece.
     await waitFor(() => expect(painel.queryByTestId("btn-confirm-deploy")).toBeNull())
+  })
+
+  it('exibe aviso visível quando a API recusa com 400 "Tarefa ainda não deployada" e mantém completed', async () => {
+    mockIsWideScreen = wide
+    globalThis.__bundleMapa = bundleFalso([tarefaFactory(90, "Tarefa concluída", "completed")], {
+      detailTask: { status: "completed" },
+      recusarConfirmarDeploy:
+        "Tarefa ainda não deployada — faltantes: src/a.ts: conteúdo divergente do ref de produção",
+    })
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true)
+    renderScreen()
+    const painel = await abrirDetalhe(90)
+
+    fireEvent.click(painel.getByTestId("btn-confirm-deploy"))
+
+    // Critério de aceite (recusa): mensagem 400 exibida como aviso no padrão da tela.
+    // O Alert genérico vive fora dos contêineres detail-content/drawer → consulta global.
+    await waitFor(() => expect(screen.getByText(/Tarefa ainda não deployada/)).toBeInTheDocument())
+    expect(
+      screen.getByText(/Tarefa ainda não deployada/).closest(".MuiAlert-root"),
+    ).not.toBeNull()
+    // Sem update otimista em caso de recusa: o gating por completed continua ativo,
+    // portanto o botão permanece visível (sumiria se a tarefa tivesse virado deployed).
+    expect(painel.queryByTestId("btn-confirm-deploy")).toBeInTheDocument()
+    expect(confirm).toHaveBeenCalled()
+  })
+
+  it('preserva o comportamento otimista no sucesso (deployed) e não exibe aviso', async () => {
+    mockIsWideScreen = wide
+    const chamadas: string[] = []
+    globalThis.__bundleMapa = bundleFalso([tarefaFactory(90, "Tarefa concluída", "completed")], {
+      detailTask: { status: "completed" },
+      chamadas,
+    })
+    vi.spyOn(window, "confirm").mockReturnValue(true)
+    renderScreen()
+    const painel = await abrirDetalhe(90)
+
+    fireEvent.click(painel.getByTestId("btn-confirm-deploy"))
+
+    await waitFor(() => expect(chamadas).toContain("POST /gerenteagentes/tarefas/90/confirm-deploy"))
+    // Sucesso: optimistic update preservado — some o gating por completed.
+    await waitFor(() => expect(painel.queryByTestId("btn-confirm-deploy")).toBeNull())
+    // Nenhum aviso de recusa pode aparecer quando a requisição resolve.
+    expect(screen.queryByText(/não deployada/i)).toBeNull()
   })
 })
 

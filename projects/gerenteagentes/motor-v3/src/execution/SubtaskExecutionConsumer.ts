@@ -1186,12 +1186,32 @@ export class SubtaskExecutionConsumer {
       // ou a própria falha da subtarefa. Terminar aqui mataria uma execução
       // saudável (incidente 2026-11-20 b3522/s1565). Sem lease vivo, mantém o
       // caminho terminal: nunca perder silenciosamente (incidente 2026-11-18).
-      const lease = await this.repository.getLiveDevelopmentLease?.(Number(message.payload.subtaskId))
+      const subtaskId = Number(message.payload.subtaskId)
+      const lease = await this.repository.getLiveDevelopmentLease?.(subtaskId)
       if (lease) {
         await this.log(operationId, 3, message, {
-          phase: 'rejected', outcome: 'skipped', subtaskId: Number(message.payload.subtaskId),
+          phase: 'rejected', outcome: 'skipped', subtaskId,
           reasonCode: 'conflict_exhausted_live_execution_active',
           result: { reason, leaseExecutionId: lease.executionId },
+        })
+        return
+      }
+      // Incidente 2026-12-30 bloqueio 5456 / subtarefa 2531: swap de deploy mata
+      // o worker DEV (o lease morre com ele) e a mensagem é reentregue em dobro
+      // pelo RabbitMQ. O reconciliador adota a sessão ativa (é DONO do ciclo de
+      // vida — run ainda vivo no gateway, heartbeats/touches seguem) enquanto
+      // duas cadeias de adiamento consomem o orçamento de 40 em ~50min. O ramo
+      // terminal antigo olhava só o lease: sem lease, derrubava uma subtarefa em
+      // recuperação legítima e bloqueava quem ainda estava trabalhando. A mesma
+      // proteção de s1565 vale para a sessão vinculada: se há sessão DEV ativa
+      // com runtime_session_id, o reconciliador conduz a conclusão (ou a própria
+      // falha) — descartar com log é correto; a dead zone (sessão órfã sem
+      // vínculo) continua terminal, pois ali ninguém conduz nada.
+      if (await this.repository.hasReconcilerOwnedDevelopmentSession?.(subtaskId)) {
+        await this.log(operationId, 3, message, {
+          phase: 'rejected', outcome: 'skipped', subtaskId,
+          reasonCode: 'conflict_exhausted_reconciler_owned_session',
+          result: { reason },
         })
         return
       }
