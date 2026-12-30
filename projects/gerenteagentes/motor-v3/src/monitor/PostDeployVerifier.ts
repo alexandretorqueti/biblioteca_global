@@ -3281,17 +3281,37 @@ export class PostDeployVerifier {
    * verdict_json é PRESERVADO (evidência da última execução), retry_count
    * intocado. Após a vitória: purga as leases órfãs, alerta nomeado
    * 'postdeploy_verification_stale' e UMA linha no motor_operation_log.
+   *
+   * `requireHeartbeatStale` (subtarefa 2 — posdeploy-resgate-sem-janela-48h):
+   * a exaustão no CAMINHO DE RESGATE ampliado pode chegar provada pela SONDA
+   * (sessão 404/terminal sem veredito no Gateway) numa linha cujo heartbeat
+   * está congelado há dias mas ainda dentro do prazo de frescor (zumbis
+   * 621/610/590 — a sonda é evidência mais forte que relógio). Nesse caso a
+   * CAS larga a guarda de heartbeat e mantém a guarda de vida (a linha só
+   * casa em 'running'); o default `true` preserva o comportamento histórico
+   * byte a byte para toda chamada antiga.
    */
-  private async markStaleTerminal(batchId: string): Promise<boolean> {
+  private async markStaleTerminal(batchId: string, requireHeartbeatStale = true): Promise<boolean> {
     try {
       const [result] = await this.pool.query<ResultSetHeader>(
-        `UPDATE motor_postdeploy_verifications
-            SET status = 'stale', updated_at = NOW()
-          WHERE batch_id = ?
-            AND status = 'running'
-            AND heartbeat_at IS NOT NULL
-            AND heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`,
-        [batchId, this.heartbeatStaleSeconds],
+        requireHeartbeatStale
+          ? `UPDATE motor_postdeploy_verifications
+              SET status = 'stale', updated_at = NOW()
+            WHERE batch_id = ?
+              AND status = 'running'
+              AND heartbeat_at IS NOT NULL
+              AND heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`
+          : `UPDATE motor_postdeploy_verifications pv
+              SET status = 'stale', updated_at = NOW()
+            WHERE pv.batch_id = ?
+              AND pv.status = 'running'
+              AND NOT EXISTS (
+                SELECT 1 FROM motor_active_executions mae
+                 WHERE mae.phase = 'postdeploy_monitor'
+                   AND mae.expires_at > NOW()
+                   AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+              )`,
+        requireHeartbeatStale ? [batchId, this.heartbeatStaleSeconds] : [batchId],
       )
       return result.affectedRows > 0
     } catch (error) {
@@ -3306,7 +3326,7 @@ export class PostDeployVerifier {
    * chamada acontece somente após markStaleTerminal() vencer o CAS. Falha do
    * alerta é fail-open (nunca derruba a varredura que já consolidou o estado).
    */
-  private async alertStaleTerminal(batchId: string, taskId: string, retryCount: number): Promise<void> {
+  private async alertStaleTerminal(batchId: string, taskId: string, retryCount: number, probe?: PostDeploySessionProbeResult | null): Promise<void> {
     const terminalMessage = createQueueMessage({
       type: 'DEPLOY_BATCH_SUCCEEDED',
       taskId,
@@ -3317,12 +3337,21 @@ export class PostDeployVerifier {
     })
     await this.logOperation(batchId, 'decision', 'executed', terminalMessage, {
       reasonCode: 'postdeploy_running_stale_terminal',
-      result: { batchId, via: 'heartbeat_stale', retryCount, maxRetries: this.maxRetries, heartbeatStaleSeconds: this.heartbeatStaleSeconds },
+      result: {
+        batchId,
+        // `via` historical 'heartbeat_stale' preservado; quando a sonda provou
+        // a morte (subtarefa 2), a evidência acompanha o log (auditoria).
+        via: probe ? `probe_${probe.status}:${probe.reason}` : 'heartbeat_stale',
+        retryCount,
+        maxRetries: this.maxRetries,
+        heartbeatStaleSeconds: this.heartbeatStaleSeconds,
+      },
     })
     await this.safeRecord(batchId, 'postdeploy_running_stale_terminal', {
       retryCount,
       maxRetries: this.maxRetries,
       heartbeatStaleSeconds: this.heartbeatStaleSeconds,
+      ...(probe ? { probeStatus: probe.status, probeReason: probe.reason } : {}),
     })
     try {
       await this.notifier.notify({
@@ -3438,6 +3467,122 @@ export class PostDeployVerifier {
       retryCount,
       heartbeatStaleSeconds: this.heartbeatStaleSeconds,
     })
+  }
+
+  /**
+   * Adjudicação por sonda de uma linha 'running' com claim MORTA (subtarefa 2
+   * — posdeploy-resgate-sem-janela-48h; ordem do Alexandre 30/12/2026: "deploy
+   * não pode interromper nada — o motor deveria voltar e puxar a sessão
+   * correta"). Roda no bootScan/resumePendingRetries ANTES de qualquer
+   * re-pendência/claim/exaustão: `promotePendingToRunning` limpa
+   * `session_key_expected` na claim, então sonda depois do claim fica cega
+   * para linhas cuja morte aconteceu antes do `session_create` completar (key
+   * só na coluna de intenção). A sonda é a CANÔNICA compartilhada
+   * (`sessionProbeFor` — mesma instância de guard/sweeper/yield; taxonomia
+   * alive/done/dead/unknown e contador de falhas por sessão preservados).
+   *
+   * Desfechos (NENHUM duplica caminho existente — só roteia para ele):
+   *  - `alive`  → HOLD com histerese: CAS running→pending da pausa
+   *    (`rependRunningToPendingForYield` — sem consumir retry_count, veredito
+   *    intocado) + reemissão com timestamp futuro (mecânica
+   *    `postdeploy-resume-wait` já existente na retomada pós-pausa) e
+   *    auditoria `postdeploy_resume_hold_active_run` (mesma família).
+   *    NENHUMA segunda sessão é aberta e nada é terminalizado —
+   *    level-triggered, o próximo ciclo re-sonda (done → veredito;
+   *    dead → exaustão honesta). CAS perdedora ⇒ outra instância resolveu a
+   *    linha ⇒ também resolvido (nunca reivindicar por cima).
+   *  - `done`   → veredito sobrevivente coletado pelo resgate canônico
+   *    (`rescueVerdictFromProbe` → `rescueOrphanVerdict`, sem missão nova);
+   *    resgatado ⇒ resolvido; não-resgatado ⇒ fluxo canônico segue.
+   *  - `dead`   → NÃO resolve: o chamador segue o caminho canônico (claim de
+   *    retry via `promotePendingToRunning` — CAS da urgente 1413, não
+   *    duplicada) e, na exaustão (`retry_count >= maxRetries`), terminaliza
+   *    honesto com a sonda como evidência (`markStaleTerminal`/family
+   *    `postdeploy_running_stale_terminal` — a tela já renderiza 'stale').
+   *  - `unknown`→ no-op conservador (R1: sem evidência não se crema nem se
+   *    zumbifica); janelas/leases históricas decidem.
+   *
+   * No-op (`proceed`) sem `rescueConsoleApi`, sem key
+   * (COALESCE(monitor_session_key, session_key_expected) — mesma fonte da
+   * cremação/sweep) ou com dono vivo (`live_owner` — lease viva é gerida pelo
+   * sweep de dono morto, nunca pela varredura). Falha da sonda nunca derruba a
+   * varredura: fallback explícito ao fluxo histórico.
+   */
+  private async adjudicateZombieClaimByProbe(input: {
+    batchId: string
+    sessionKey: string | null | undefined
+    liveOwner: boolean
+    primaryTaskId: string | null
+  }): Promise<{ resolved: boolean; probe: PostDeploySessionProbeResult | null }> {
+    const sessionKey = String(input.sessionKey ?? '').trim()
+    if (!this.rescueConsoleApi || input.liveOwner || sessionKey === '') {
+      return { resolved: false, probe: null }
+    }
+    let agentId = 'biblioteca-global'
+    try {
+      const tasks = await this.loadBatchTasks(input.batchId)
+      agentId = (tasks[0]?.agent_id || '').trim() || agentId
+    } catch {
+      // sem contexto de tarefa o describe ainda decide pela key
+    }
+    let probe: PostDeploySessionProbeResult
+    try {
+      probe = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Retomada — sonda falhou p/ batch ${input.batchId} (fallback: fluxo histórico):`, error instanceof Error ? error.message : String(error))
+      return { resolved: false, probe: null }
+    }
+
+    if (probe.status === 'alive') {
+      // Sessão original VIVA: reatar, nunca abrir segunda (princípio da ordem).
+      const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+      const waitMessage = createQueueMessage({
+        type: 'DEPLOY_BATCH_SUCCEEDED',
+        taskId: String(input.primaryTaskId ?? '').trim() || input.batchId,
+        executionId: boundedPostdeployId(`postdeploy-resume-wait-${input.batchId}-${waitAtMs}`),
+        correlationId: `${yieldCorrelationAnchor(input.batchId)}${waitAtMs}`,
+        causationId: undefined,
+        timestamp: new Date(waitAtMs).toISOString(),
+        payload: { batchId: input.batchId, retry: true },
+      })
+      if (await this.rependRunningToPendingForYield(input.batchId)) {
+        try {
+          await this.insertRetryOutbox(this.pool, waitMessage, { respectMessageTimestamp: true })
+        } catch (outboxError) {
+          console.error(`[PostDeployVerifier] Retomada hold — falha ao re-enfileirar batch ${input.batchId}:`, outboxError instanceof Error ? outboxError.message : String(outboxError))
+        }
+        await this.safeRecord(input.batchId, 'postdeploy_resume_hold_active_run', {
+          batchId: input.batchId,
+          sessionKey,
+          agentId,
+          probeStatus: probe.status,
+          reason: probe.reason,
+          retryCountConsumed: false,
+          waitMs: this.yieldRequeueDelayMs,
+          origem: 'scan_probe',
+        })
+        await this.logOperation(input.batchId, 'decision', 'executed', waitMessage, {
+          reasonCode: 'postdeploy_resume_hold_active_run',
+          result: { batchId: input.batchId, sessionKey, probeStatus: probe.status, reason: probe.reason, origem: 'scan_probe' },
+        })
+        return { resolved: true, probe }
+      }
+      // CAS perdedora: outra instância encerrou/pausou a linha — desiste
+      // honestamente (nunca reivindicar por cima de decisão alheia).
+      return { resolved: true, probe }
+    }
+
+    if (probe.status === 'done') {
+      const rescued = await this
+        .rescueVerdictFromProbe(input.batchId, String(input.primaryTaskId ?? '').trim() || input.batchId, sessionKey)
+        .catch(() => false)
+      if (rescued) return { resolved: true, probe }
+      return { resolved: false, probe }
+    }
+
+    // dead/unknown: decisão de prosseguimento cabe ao chamador (dead alimenta
+    // a exaustão honesta; unknown mantém janelas/leases históricas).
+    return { resolved: false, probe }
   }
 
   /**
@@ -3859,10 +4004,20 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null; session_key: string | null; live_owner: number | string | null }>>(
         `SELECT pv.batch_id, pv.retry_count, pv.status,
                 (pv.verdict_json IS NULL) AS verdict_null,
                 (pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)) AS heartbeat_stale,
+                -- Chave da sessão claimada + dono vivo (subtarefa 2 — mesma
+                -- fonte COALESCE da cremação/sweep e da guarda de lease):
+                -- alimenta a sonda de vivacidade antes de re-pendencia/claim.
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                (EXISTS (
+                  SELECT 1 FROM motor_active_executions mae
+                   WHERE mae.phase = 'postdeploy_monitor'
+                     AND mae.expires_at > NOW()
+                     AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+                )) AS live_owner,
                 ${WALL_SIGNATURE_FROM_VERDICT_SQL} AS wall_signature,
                 EXISTS ${REFAZER_REQUEST_OUTBOX_EXISTS_SQL} AS refazer_pending,
                 ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
@@ -3948,13 +4103,29 @@ export class PostDeployVerifier {
           }
           continue
         }
+        // Adjudicação por sonda antes de re-pendencia/reemissão (subtarefa 2 —
+        // posdeploy-resgate-sem-janela-48h): sessão original viva → hold com
+        // histerese (reatar, nunca segunda sessão); terminal com veredito →
+        // resgate canônico; morta/indisponível → fluxo histórico abaixo.
+        const probeVerdict = row.status === 'running'
+          ? await this.adjudicateZombieClaimByProbe({
+              batchId,
+              sessionKey: row.session_key,
+              liveOwner: Number(row.live_owner ?? 0) === 1,
+              primaryTaskId: row.primary_task_id,
+            })
+          : { resolved: false, probe: null as PostDeploySessionProbeResult | null }
+        if (probeVerdict.resolved) continue
         // Resgate pela janela de frescor (subtarefa 3 — classe 567): zumbi com
         // retries esgotados vira terminal 'stale' com alerta nomeado; demais
-        // seguem o re-pendenciar CAS abaixo.
-        if (row.status === 'running' && heartbeatStale && retryCount >= this.maxRetries) {
-          if (!await this.markStaleTerminal(batchId)) continue
+        // seguem o re-pendenciar CAS abaixo. Na retomada ampliada (subtarefa 2),
+        // sonda `dead` (404/terminal sem veredito) também prova a exaustão mesmo
+        // com heartbeat dentro do prazo (zumbis 621/610/590) — a CAS alargada
+        // exige 'running' e lease não-viva, nunca deixando dono órfão.
+        if (row.status === 'running' && retryCount >= this.maxRetries && (heartbeatStale || probeVerdict.probe?.status === 'dead')) {
+          if (!await this.markStaleTerminal(batchId, heartbeatStale)) continue
           await this.purgeStaleMonitorLeases(batchId)
-          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount)
+          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount, probeVerdict.probe)
           continue
         }
         // 'running' órfã: primeiro re-pendencia (CAS). Se outra instância
@@ -4024,12 +4195,25 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null; session_key: string | null; live_owner: number | string | null }>>(
         `SELECT db.batch_id,
                 pv.id AS verification_id,
                 pv.status AS verification_status,
                 pv.retry_count,
                 (pv.verdict_json IS NOT NULL) AS has_verdict,
+                -- Chave da sessão claimada (subtarefa 2 — resgate por sonda):
+                -- mesma fonte COALESCE da cremação/sweep; alimenta a sonda de
+                -- vivacidade ANTES de qualquer re-pendência/claim/exaustão.
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                -- Dono vivo (lease postdeploy_monitor vigente): adjudicação por
+                -- sonda NUNCA decide sobre execução em curso — dono vivo é
+                -- gerido pelo sweep de dono morto (migration 0145), não aqui.
+                (EXISTS (
+                  SELECT 1 FROM motor_active_executions mae
+                   WHERE mae.phase = 'postdeploy_monitor'
+                     AND mae.expires_at > NOW()
+                     AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+                )) AS live_owner,
                 -- Lease de INTENÇÃO expirada (migration 0142): processo morto entre o
                 -- claim e a criação da sessão deixa intent_lease_expires_at vencer em
                 -- MINUTOS — retomada alcança sem esperar staleRunningMinutes (~20min).
@@ -4122,13 +4306,32 @@ export class PostDeployVerifier {
         // pura, sem resgate — o operador pediu verificação nova.
         const isOrphanFirstRun = row.verification_id != null && retryCount === 0 && Number(row.has_verdict ?? 0) === 0
         const heartbeatStale = Number(row.heartbeat_stale ?? 0) === 1
+        // Adjudicação por sonda ANTES de re-pendencia/claim/exaustão (subtarefa 2
+        // — posdeploy-resgate-sem-janela-48h, ordem do Alexandre 30/12): linha
+        // 'running' com claim morto e SESSÃO ORIGINAL VIVA no Gateway é
+        // reatada (hold com histerese, família postdeploy_resume_hold_active_run)
+        // — nunca aberta segunda sessão; sessão terminal com veredito é coletada
+        // pelo resgate canônico; morta/indisponível segue o fluxo histórico.
+        const probeVerdict = isOrphanRunning
+          ? await this.adjudicateZombieClaimByProbe({
+              batchId,
+              sessionKey: row.session_key,
+              liveOwner: Number(row.live_owner ?? 0) === 1,
+              primaryTaskId: row.primary_task_id,
+            })
+          : { resolved: false, probe: null as PostDeploySessionProbeResult | null }
+        if (probeVerdict.resolved) continue
         // Resgate pela janela de frescor (subtarefa 3 — classe 567): zumbi com
         // heartbeat vencido E retries esgotados vira terminal 'stale' com
-        // alerta nomeado (CAS); o resgatado perdedor desiste.
-        if (isOrphanRunning && heartbeatStale && retryCount >= this.maxRetries) {
-          if (!await this.markStaleTerminal(batchId)) continue
+        // alerta nomeado (CAS); o resgatado perdedor desiste. Na retomada
+        // ampliada (subtarefa 2), a sonda `dead` (404/terminal sem veredito —
+        // 621/610/590: heartbeat congelado há dias mas dentro do prazo) também
+        // prova a exaustão: a CAS larga a guarda de heartbeat e mantém a de
+        // vida ('running'), NUNCA deixando a linha sem dono.
+        if (isOrphanRunning && retryCount >= this.maxRetries && (heartbeatStale || probeVerdict.probe?.status === 'dead')) {
+          if (!await this.markStaleTerminal(batchId, heartbeatStale)) continue
           await this.purgeStaleMonitorLeases(batchId)
-          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount)
+          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount, probeVerdict.probe)
           continue
         }
 
