@@ -77,6 +77,17 @@ export class ConsoleHttpApi implements AnalystConsole {
     const complete = !failed && (stopped || status.status === 'done' || status.status === 'idle' || status.state === 'done' || status.state === 'idle' || status.hasActiveRun === false || status.endedAt !== undefined)
     if (!complete && !failed) {
       const history = await this.history(session)
+      // Run ativo vence qualquer nota/checkpoint obsoleto: enquanto o Gateway
+      // confirma execução em andamento (`hasActiveRun === true`), não expor
+      // `lastRunError` velho que faria o reconciliador retomar/matar sessão viva
+      // (bloqueio 5441, 2026-12-30).
+      if (status.hasActiveRun === true) {
+        return {
+          isComplete: false,
+          activity: this.activity(history.messages ?? []),
+          laneBusy: true,
+        }
+      }
       // Incidente zumbi DEV 2026-12-19: o run pode morrer no precheck de
       // contexto do Gateway (route=compact_only / source=promptError) sem
       // persistir mensagem terminal — describe fica "running" e este caminho

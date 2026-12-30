@@ -3,6 +3,8 @@ import { createTaskBlockedMessage } from './TaskBlockedEvent.js'
 import type { QueueMessage } from '../queue/index.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { MonitorHumanNotifier } from './HumanNotifier.js'
+import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
+import { buildMonitorSessionKey } from '../primitives/session.js'
 
 /**
  * Linha de bloqueio ativo cuja última missão do Monitor morreu sem fechar o
@@ -28,6 +30,8 @@ export interface MonitorMissionRecoveryReconcilerConfig {
   events?: TaskEventSink
   /** Notificação humana quando as missões se esgotam sem fechar o ciclo. */
   notifier?: MonitorHumanNotifier
+  /** Console opcional para sondar vivacidade da sessão antes de reenfileirar. */
+  consoleApi?: Pick<AnalystConsole, 'getSessionStatus'>
   destinationQueue?: string
   /** Intervalo do ciclo periódico. Default: 5 minutos. */
   intervalMs?: number
@@ -160,6 +164,17 @@ export class MonitorMissionRecoveryReconciler {
       let requeued = 0
       for (const row of rows) {
         const blockId = Number(row.block_id)
+        if (this.config.consoleApi) {
+          const aliveSession = await this.probeActiveMonitorSession(row, blockId)
+          if (aliveSession) {
+            await this.safeRecord(row.task_id, 'monitor_mission_recovery_deferred_alive', {
+              blockId,
+              sessionKey: aliveSession.sessionKey,
+              model: aliveSession.model,
+            })
+            continue
+          }
+        }
         if (Number(row.started_count) >= this.maxMissionsPerBlock) {
           await this.safeRecord(row.task_id, 'monitor_resolution_orphan_exhausted', {
             blockId,
@@ -213,6 +228,51 @@ export class MonitorMissionRecoveryReconciler {
   stop(): void {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+  }
+
+  private async probeActiveMonitorSession(
+    row: OrphanMissionRow,
+    blockId: number,
+  ): Promise<{ sessionKey: string; model: string } | null> {
+    const consoleApi = this.config.consoleApi
+    if (!consoleApi) return null
+    try {
+      const [metaRows] = await this.pool.query<Array<RowDataPacket & { agent_id: string | null }>>(
+        `SELECT pc.agent_id
+           FROM tarefas t
+           LEFT JOIN projetos_captados pc ON pc.id = t.projeto_id
+          WHERE t.id = ? LIMIT 1`,
+        [row.tarefa_id],
+      )
+      const agentId = String(metaRows[0]?.agent_id ?? '').trim() || 'biblioteca-global'
+      const [evRows] = await this.pool.query<Array<RowDataPacket & { payload: unknown }>>(
+        `SELECT payload FROM tarefa_eventos
+          WHERE tarefa_id = ?
+            AND evento = 'monitor_resolution_started'
+            AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.blockId')) = ?
+          ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [row.tarefa_id, String(blockId)],
+      )
+      const rawPayload = evRows[0]?.payload
+      const parsed = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : rawPayload
+      const models: string[] = Array.isArray((parsed as { models?: unknown })?.models)
+        ? (parsed as { models: unknown[] }).models.map(m => String(m ?? '').trim()).filter(Boolean)
+        : []
+      for (const model of models) {
+        const sessionKey = buildMonitorSessionKey(model, row.task_id, blockId)
+        try {
+          const status = await consoleApi.getSessionStatus({ sessionId: '', sessionKey, agentId })
+          if (status?.laneBusy === true) {
+            return { sessionKey, model }
+          }
+        } catch {
+          // 404 ou falha transitória não prova sessão viva.
+        }
+      }
+    } catch {
+      // Sonda auxiliar é best-effort.
+    }
+    return null
   }
 
   private async safeRecord(taskId: string, evento: string, payload: Record<string, unknown>): Promise<void> {

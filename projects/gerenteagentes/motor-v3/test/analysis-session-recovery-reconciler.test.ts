@@ -425,6 +425,7 @@ describe('AnalysisSessionRecoveryReconciler', () => {
 
         await expect(reconciler.reconcile()).resolves.toBeUndefined()
         await vi.waitFor(() => expect(events.record).toHaveBeenCalledWith(task.taskId, 'analysis_recovery_failed', 'motor', expect.any(Object)))
+        await vi.waitFor(() => expect(blockerEnv.queries.some(q => q.sql.includes('INSERT INTO bloqueios'))).toBe(true))
 
         const insert = blockerEnv.queries.find(q => q.sql.includes('INSERT INTO bloqueios'))
         expect(insert).toBeDefined()

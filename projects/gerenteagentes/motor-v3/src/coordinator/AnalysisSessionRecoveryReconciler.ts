@@ -5,6 +5,7 @@ import type { AnalysisExecutionLeaseRepository, TaskCoordinatorRepository, TaskS
 import type { TaskEventSink } from './TaskEventRecorder.js'
 import type { AnalysisRecoveryFailureSink } from './AnalysisFailureBlocker.js'
 import type { MotorActivityGate } from '../queue/MotorActivityGate.js'
+import { classifyFailureSignature, isBudgetFailureSignature } from '../shared/failureSignature.js'
 
 interface RecoveryRow extends RowDataPacket {
   session_id: number; tarefa_id: number; task_external_id: string | null; session_key: string
@@ -58,6 +59,8 @@ export interface AnalysisSessionRecoveryConfig {
  */
 export class AnalysisSessionRecoveryReconciler {
   private readonly inFlight = new Set<number>()
+  private readonly lastObservedFingerprints = new Map<number, string>()
+  private readonly wallResumeCounts = new Map<number, number>()
   private timer: NodeJS.Timeout | null = null
   private readonly intervalMs: number
   private readonly leaseTtlMs: number
@@ -94,6 +97,7 @@ export class AnalysisSessionRecoveryReconciler {
         return
       }
       await this.reconcileOnce()
+      await this.reconcileLateCompletedSessions()
     } catch (error) {
       // Falha de leitura/escrita do reconciliador é operacional; o próximo
       // intervalo deve poder tentar novamente sem parar o Motor.
@@ -269,9 +273,34 @@ export class AnalysisSessionRecoveryReconciler {
         })
         return
       }
-      if (status.isFailed) {
-        await this.failRecovery(row, new Error(status.error ?? 'Console informou falha'), 'recovery_session_failed')
+      const currentFp = typeof status.activity?.fingerprint === 'string' && status.activity.fingerprint.length > 0
+        ? status.activity.fingerprint
+        : undefined
+      const previousFp = this.lastObservedFingerprints.get(Number(row.session_id))
+      if (currentFp !== undefined) this.lastObservedFingerprints.set(Number(row.session_id), currentFp)
+      if (!status.isComplete && !status.isFailed && currentFp !== undefined && previousFp !== undefined && currentFp !== previousFp) {
+        await this.record(taskId, 'analysis_recovery_deferred_active_progress', {
+          sessionId: row.session_id,
+          executionId: row.analysis_execution_id,
+          reason: 'fingerprint_progressed',
+        })
         return
+      }
+      if (status.isFailed) {
+        const failedSignature = classifyFailureSignature({ text: status.error })
+        const resumes = this.wallResumeCounts.get(Number(row.session_id)) ?? 0
+        if (isBudgetFailureSignature(failedSignature) && resumes < 2) {
+          this.wallResumeCounts.set(Number(row.session_id), resumes + 1)
+          await this.record(taskId, 'analysis_recovery_budget_resume', {
+            sessionId: row.session_id,
+            executionId: row.analysis_execution_id,
+            signature: failedSignature,
+            attempt: resumes + 1,
+          })
+        } else {
+          await this.failRecovery(row, new Error(status.error ?? 'Console informou falha'), 'recovery_session_failed')
+          return
+        }
       }
       await this.record(taskId, 'analysis_recovery_requested', { sessionId: row.session_id, executionId: row.analysis_execution_id })
       const outcome = await this.runner.resume(task, executionId, session, {
@@ -307,6 +336,96 @@ export class AnalysisSessionRecoveryReconciler {
       await this.record(task.taskId, 'analysis_recovered_clarification', { sessionId: row.session_id, executionId, questionCount: outcome.questions.length })
     } else {
       await this.record(task.taskId, 'verification_recovered_completed', { sessionId: row.session_id, executionId, verdict: outcome.verdict })
+    }
+  }
+
+  /**
+   * Aproveita sessões de análise fechadas tardiamente como `failed` quando o
+   * Console confirma resposta válida concluída ou run ainda ativo.
+   */
+  private async reconcileLateCompletedSessions(): Promise<void> {
+    let rows: RecoveryRow[]
+    try {
+      const [result] = await this.pool.query<RecoveryRow[]>(`
+        SELECT s.id AS session_id, s.tarefa_id, t.external_id AS task_external_id,
+               s.session_key, s.runtime_session_id, s.model, s.execution_order,
+               s.analysis_execution_id, s.analysis_attempt_id, s.model_attempt,
+               f.analysis_started_at
+          FROM analyst_task_sessions s
+          INNER JOIN tarefas t ON t.id = s.tarefa_id
+          LEFT JOIN task_runtime_facts f ON f.tarefa_id = s.tarefa_id
+         WHERE s.status = 'failed'
+           AND s.closed_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
+           AND s.runtime_session_id IS NOT NULL
+           AND s.analysis_execution_id IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM analyst_task_sessions s2
+              WHERE s2.tarefa_id = s.tarefa_id AND s2.status = 'active'
+           )
+         ORDER BY s.tarefa_id ASC, s.closed_at DESC, s.id DESC
+      `)
+      rows = Array.isArray(result) ? result : []
+    } catch {
+      return
+    }
+    const seenTasks = new Set<number>()
+    for (const row of rows) {
+      if (!row || row.tarefa_id == null || !row.runtime_session_id || !row.analysis_execution_id) continue
+      const numericTaskId = Number(row.tarefa_id)
+      const sessionId = Number(row.session_id)
+      if (seenTasks.has(numericTaskId) || this.inFlight.has(sessionId)) continue
+      seenTasks.add(numericTaskId)
+      this.inFlight.add(sessionId)
+      try {
+        const taskId = String(row.task_external_id ?? row.tarefa_id)
+        const task = await this.repository.getTask(taskId)
+        if (!task || task.terminal || task.paused || task.subtaskCount > 0) continue
+        const session: AnalystSession = {
+          sessionId: String(row.runtime_session_id),
+          sessionKey: String(row.session_key),
+          agentId: task.agentId,
+        }
+        let status: Awaited<ReturnType<AnalystConsole['getSessionStatus']>>
+        try {
+          status = await this.consoleApi.getSessionStatus(session)
+        } catch {
+          continue
+        }
+        if (status.isComplete && status.lastResponse) {
+          let outcome: AnalysisOutcome
+          try {
+            outcome = parseAnalystReply(status.lastResponse)
+          } catch {
+            continue
+          }
+          await this.pool.query(
+            `UPDATE analyst_task_sessions SET status='active', close_reason=NULL, closed_at=NULL, last_activity_at=NOW() WHERE id=? AND status='failed'`,
+            [sessionId],
+          )
+          await this.complete(row, task, outcome)
+          await this.pool.query(
+            `UPDATE analyst_task_sessions SET close_reason='analysis_late_done_recovered' WHERE id=? AND status='completed'`,
+            [sessionId],
+          )
+          await this.record(task.taskId, 'analysis_late_session_recovered', {
+            sessionId,
+            executionId: row.analysis_execution_id,
+          })
+        } else if (status.laneBusy === true) {
+          await this.pool.query(
+            `UPDATE analyst_task_sessions SET status='active', close_reason=NULL, closed_at=NULL, last_activity_at=NOW() WHERE id=? AND status='failed'`,
+            [sessionId],
+          )
+          await this.record(task.taskId, 'analysis_late_session_reopened_alive', {
+            sessionId,
+            executionId: row.analysis_execution_id,
+          })
+        }
+      } catch (error) {
+        console.error(`[Motor v3] Falha ao aproveitar sessão de análise fechada ${sessionId}:`, this.errorMessage(error))
+      } finally {
+        this.inFlight.delete(sessionId)
+      }
     }
   }
 
