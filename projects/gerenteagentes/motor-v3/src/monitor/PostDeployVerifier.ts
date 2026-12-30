@@ -30,6 +30,7 @@ import {
 } from '../shared/motorIdlePredicate.js'
 import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
+import { parseWallVerdictSignature } from '../shared/postDeployWallRetry.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
 
 /**
@@ -1557,25 +1558,37 @@ export class PostDeployVerifier {
       if (rescued) return
     }
 
-    // ── Retomada pós-pausa NA MESMA SESSÃO (task-p2-1397, subtarefa 2489 —
-    // clarificação do usuário 29/12/2026, INVERTE "Reinício = NOVA sessão" da
-    // task-p2-1385 sub 4) ──
-    // Digital da pausa: mensagem retry:true sobre linha com monitor_session_key
-    // E verdict_json IS NULL. O yield (sub 4 da 1385) preserva a key, não
-    // consome retry_count e não toca o veredito — retry genuíno (INCONCLUSIVO/
-    // parede física) sempre persiste verdict_json antes de reenviar, portanto
-    // veredito nulo + retry É retomada de execução pausada (ou corrida rara
-    // lane-race sobre linha com key — decisão idêntica e segura). A sonda
-    // canônica (mesma instância compartilhada do yield/sweeper) decide:
-    //   • alive  → o run pausado Sobreviveu ao abort e segue trabalhando na
-    //     MESMA sessão: NUNCA injetar (regra incidente 1137) e nunca abrir
-    //     segunda sessão — re-pendencia (CAS da pausa, sem consumir
-    //     retry_count) e re-enfileira com o delay de histerese; level-triggered,
-    //     o próximo ciclo re-sonda (run termina → done/dead decide).
+    // ── Retomada NA MESMA SESSÃO: pós-pausa (task-p2-1397/2489) E pós-parede
+    // física (hardening verificacao-pos-deploy, sub 3 — R3) ──
+    // INVERSÃO canônica (parede ≠ pausa): o predicate NÃO é mais
+    // "verdict_json IS NULL". Duas digitais habilitam a sondagem:
+    //   (a) PAUSA (histórica): retry:true + monitor_session_key + verdict nulo —
+    //     o yield (sub 4 da 1385) preserva a key, não consome retry_count e não
+    //     toca o veredito; retry genuíno sempre persiste veredito antes de
+    //     reenviar, portanto veredito nulo + retry É execução pausada;
+    //   (b) PAREDE FÍSICA (R3, sub 3): retry:true + monitor_session_key +
+    //     verdict_json com assinatura de PAREDE (parseWallVerdictSignature —
+    //     fonte única shared/postDeployWallRetry.ts: BUDGET_SIGNATURES +
+    //     'postdeploy_wall_exhausted'; NUNCA qualquer veredito). Parede persistida
+    //     não é sentença de morte da sessão: a sonda decide o reaproveitamento.
+    // A sonda canônica (mesma instância compartilhada do yield/sweeper, agentId
+    // da chave — R4) decide, nos dois casos:
+    //   • alive  → sessão VIVA: NUNCA injetar às cegas (regra incidente 1137)
+    //     e nunca abrir segunda sessão sem prova de morte. PAUSA: re-pendencia
+    //     (CAS sem retry_count) + re-enfileira com histerese; level-triggered,
+    //     o próximo ciclo re-sonda. PAREDE (R3): retry legítimo ⇒ attach +
+    //     continue na MESMA sessão (session_create pulada pela primitiva; se o
+    //     run ainda estiver vivo, o guard lane-busy do send adia — nunca
+    //     takeover); mensagem wallExtend ⇒ estende a espera via CAS de
+    //     budget_extends (mesma fonte/teto de R1 — sub 2, sem consumir
+    //     retry_count); teto esgotado ⇒ bloqueio honesto
+    //     'postdeploy_wall_exhausted' — jamais loop infinito nem sessão nova.
     //   • done   → sessão terminou COM resposta: veredito sobrevivente é
-    //     coletado pelo resgate órfão existente (mesma fonte/canais);
-    //     não-parseável ⇒ continuação na MESMA sessão (attach + sinal
-    //     resumeExistingSession — a primitiva session_create pula a criação).
+    //     coletado pelo resgate órfão existente (mesma fonte/canais; na parede,
+    //     o marcador técnico persistido NÃO bloqueia a coleta — porta
+    //     allowWallVerdict); não-parseável ⇒ continuação na MESMA sessão
+    //     (attach + sinal resumeExistingSession — a primitiva session_create
+    //     pula a criação).
     //   • dead   → sessão morta no Gateway (404/terminal sem resposta):
     //     fallback para sessão nova COM registro auditado.
     //   • unknown→ sessão indisponível/não provada (sem Console, erro
@@ -1586,23 +1599,136 @@ export class PostDeployVerifier {
     if (message.payload?.retry === true) {
       const pauseRow = await this.findVerification(batchId)
       const preservedKey = String(pauseRow?.monitor_session_key ?? '').trim()
-      if (pauseRow && pauseRow.verdict_json == null && preservedKey !== '') {
+      // R3: veredito nulo (pausa) OU veredito-portador de assinatura de parede
+      // física (retry pós-parede) habilitam a sondagem — nunca veredito qualquer.
+      const wallSignature = pauseRow?.verdict_json == null
+        ? null
+        : parseWallVerdictSignature(pauseRow.verdict_json)
+      if (pauseRow && (pauseRow.verdict_json == null || wallSignature !== null) && preservedKey !== '') {
         // R4: a CHAVE VENCE o registro da tarefa — resolveAgentIdFromSessionKey
         // extrai o agente real do prefixo `agent:<id>:` e só então cai nos fallbacks.
         const agentId = resolveAgentIdFromSessionKey(preservedKey, (tasks[0]?.agent_id || '').trim() || null)
         let probeStatus = 'unknown'
         let probeReason = 'console_indisponivel_para_sondagem'
+        let probeProgressed = false
         if (this.rescueConsoleApi) {
           try {
             const probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey: preservedKey, agentId })
             probeStatus = probeResult.status
             probeReason = probeResult.reason
+            probeProgressed = probeResult.progressedSinceLastProbe === true
           } catch (probeError) {
             probeReason = `sonda_lancou_erro:${probeError instanceof Error ? probeError.message : String(probeError)}`
           }
         }
         if (probeStatus === 'alive') {
-          // Run ativo na sessão preservada: pausa de novo (CAS sem retry_count,
+          if (wallSignature !== null) {
+            // ── R3 (sub 3): parede física NÃO é morte — sessão VIVA no retry ──
+            // Nunca sessão nova sem prova de morte, nunca injeção em run ativo
+            // (regra incidente 1137 — o guard lane-busy da primitiva send é a
+            // rede de proteção estrutural: attach não injeta, quem injeta é o
+            // send, e ele adia enquanto a lane estiver ocupada). Roteamento:
+            //   • mensagem wallExtend (a parede JÁ foi tratada como extensão —
+            //     sub 2): re-pendencia CAS sem consumir retry_count, somando 1
+            //     no contador de extensões (mesma fonte/teto de R1 — sem isso o
+            //     ciclo extend→re-pend seria infinito); teto esgotado ⇒ bloqueio
+            //     HONESTO nomeado 'postdeploy_wall_exhausted', jamais loop;
+            //   • retry LEGÍTIMO: attach na MESMA sessão (sessionId/sessionKey/
+            //     agentId + resumeExistingSession) em vez de session_create — a
+            //     sessão sobreviveu e está trabalhando; nenhuma sessão nova é
+            //     criada. Evidência da decisão (status/reason da sonda +
+            //     assinatura) persistida no journal e no operation log.
+            const budgetExtends = Number(pauseRow.budget_extends ?? 0)
+            const isWallExtend = message.payload?.wallExtend === true
+            if (isWallExtend && budgetExtends < this.wallExtendsMax) {
+              const extended = await this.extendWallBudgetForLiveSession(batchId)
+              if (extended) {
+                await this.safeRecord(batchId, 'postdeploy_wall_extended', {
+                  batchId,
+                  signature: wallSignature,
+                  budgetExtends: budgetExtends + 1,
+                  maxWallExtends: this.wallExtendsMax,
+                  retryCountConsumed: false,
+                  extendedAt: new Date().toISOString(),
+                  origem: 'retry_parede_pos_extensao',
+                  probe: { sessionKey: preservedKey, agentId, status: probeStatus, reason: probeReason, progressedSinceLastProbe: probeProgressed },
+                })
+                await this.logOperation(batchId, 'decision', 'executed', message, {
+                  reasonCode: 'postdeploy_wall_extended',
+                  signature: wallSignature,
+                  result: { batchId, budgetExtends: budgetExtends + 1, maxWallExtends: this.wallExtendsMax, retryCountConsumed: false, sessionKey: preservedKey, agentId, origem: 'r3_retry_probe' },
+                })
+                const wallWaitMessage = createQueueMessage({
+                  type: 'DEPLOY_BATCH_SUCCEEDED',
+                  taskId: String(message.taskId || '').trim() || batchId,
+                  executionId: boundedPostdeployId(`postdeploy-wall-extend-${batchId}-${Date.now()}`),
+                  correlationId: message.correlationId ?? message.messageId,
+                  causationId: message.messageId,
+                  payload: { batchId, retry: true, wallExtend: true },
+                })
+                await this.insertRetryOutbox(this.pool, wallWaitMessage)
+                return
+              }
+              // CAS perdedora (outra instância moveu a linha): NÃO decide a
+              // corrida por aqui — cai no attach abaixo (reaproveitar a MESMA
+              // sessão é inofensivo e nunca abre sessão nova; a vencedora do CAS
+              // cuida da linha) — precedente R1/sub 2.
+            }
+            if (isWallExtend && budgetExtends >= this.wallExtendsMax) {
+              // Extensões esgotadas e a sonda ainda diz alive: desfecho honesto
+              // (mesma assinatura/fonte de R1) — sem queimar sessão nova nem
+              // abrir loop de espera.
+              const retryCountNow = pauseRow.retry_count ?? 0
+              await this.safeRecord(batchId, 'postdeploy_wall_exhausted', {
+                batchId,
+                signature: wallSignature,
+                budgetExtends,
+                maxWallExtends: this.wallExtendsMax,
+                retryCountConsumed: false,
+                origem: 'r3_retry_probe',
+                probe: { sessionKey: preservedKey, agentId, status: probeStatus, reason: probeReason },
+              })
+              try {
+                await this.notifier.notify({
+                  taskId: String(message.taskId || '').trim() || tasks[0]!.task_id,
+                  blockReason: 'postdeploy_wall_exhausted',
+                  summary: `Retry de parede física do pós-deploy encontrou sessão viva com extensões de espera esgotadas (${budgetExtends}/${this.wallExtendsMax}) — bloqueio honesto, NÃO é veredito do modelo nem morte provada (batch ${batchId}). signature=${wallSignature} probe=${probeStatus} reason=${probeReason}.`,
+                })
+              } catch (notifyError) {
+                console.warn('[PostDeployVerifier] falha ao alertar exaustão de parede no retry (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+              }
+              await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature: 'postdeploy_wall_exhausted', wallExtendsExhausted: true, budgetExtends, maxWallExtends: this.wallExtendsMax, retryProbe: { status: probeStatus, reason: probeReason } }), retryCountNow)
+              await this.logOperation(batchId, 'failed', 'failed', message, { reasonCode: 'postdeploy_wall_exhausted', signature: wallSignature, budgetExtends, origem: 'r3_retry_probe' })
+              return
+            }
+            // Retry LEGÍTIMO com sonda alive (run sobrevivente), OU extensão com
+            // CAS perdedor antes do teto: REAPROVEITAR A MESMA SESSÃO — attach +
+            // continue (sessionId/sessionKey/agentId + resumeExistingSession) em
+            // vez de session_create. Nenhuma sessão nova é criada (requisito R3)
+            // e a injeção em run vivo é delegada ao guard lane-busy da primitiva
+            // send (incidente 1137) — nunca daqui. Evidência (status/reason da
+            // sonda + assinatura da parede) no journal e no operation log.
+            resumeInSameSession = {
+              sessionId: `postdeploy-resume:${preservedKey}`,
+              sessionKey: preservedKey,
+              agentId,
+            }
+            await this.safeRecord(batchId, 'postdeploy_wall_retry_same_session', {
+              batchId,
+              sessionKey: preservedKey,
+              agentId,
+              probeStatus,
+              reason: `sessao_viva_reaproveitada:${probeReason}`,
+              progressedSinceLastProbe: probeProgressed,
+              signature: wallSignature,
+              newSessionCreated: false,
+            })
+            await this.logOperation(batchId, 'decision', 'executed', message, {
+              reasonCode: 'postdeploy_wall_retry_same_session',
+              result: { batchId, sessionKey: preservedKey, agentId, probeStatus, reason: probeReason, signature: wallSignature, newSessionCreated: false },
+            })
+          }
+          // Run ativo na sessão preservada (pausa): pausa de novo (CAS sem retry_count,
           // veredito intocado) e aguarda com histerese — mesma mecânica/âncora
           // do yield, nível-triggered, sem timer novo.
           const waitAtMs = Date.now() + this.yieldRequeueDelayMs
@@ -1615,7 +1741,7 @@ export class PostDeployVerifier {
             timestamp: new Date(waitAtMs).toISOString(),
             payload: { batchId, retry: true },
           })
-          if (await this.rependRunningToPendingForYield(batchId)) {
+          if (resumeInSameSession === null && (await this.rependRunningToPendingForYield(batchId))) {
             try {
               await this.insertRetryOutbox(this.pool, waitMessage, { respectMessageTimestamp: true })
             } catch (outboxError) {
@@ -1640,7 +1766,11 @@ export class PostDeployVerifier {
           // CAS perdedora: outra instância já encerrou/pausou a linha — segue o
           // fluxo histórico (a corrida é resolvida pelo CAS, nunca por aqui).
         } else if (probeStatus === 'done') {
-          const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId, alvos)
+          // done (pausa OU parede R3): veredito sobrevivente é coletado pelo
+          // resgate órfão existente (mesma fonte/canais). Na parede, o resgate
+          // aceita veredito-portador-de-parede já persistido (a evidência
+          // sobrevivente da sessão vale mais que o marcador técnico antigo).
+          const rescued = await this.rescueOrphanVerdict(batchId, tasks, message, operationId, alvos, { allowWallVerdict: wallSignature !== null, wallSignature })
           if (rescued) return
           // Terminal sem veredito coletável: a sessão existe e NÃO tem run ativo
           // ⇒ enviar é seguro (regra 1137 respeitada pela própria taxonomia da
@@ -1653,27 +1783,43 @@ export class PostDeployVerifier {
             sessionKey: preservedKey,
             agentId,
           }
-          await this.safeRecord(batchId, 'postdeploy_resumed_same_session', {
+          await this.safeRecord(batchId, wallSignature !== null
+            ? 'postdeploy_wall_retry_same_session'
+            : 'postdeploy_resumed_same_session', {
             batchId,
             sessionKey: preservedKey,
             agentId,
             probeStatus,
             reason: `terminal_sem_veredito_coletavel:${probeReason}`,
+            signature: wallSignature,
             newSessionCreated: false,
           })
         } else {
           // dead/unknown ⇒ NOVA sessão (comportamento pré-29/12) + auditoria
           // explícita do motivo (critério: "registra o motivo em audit/operation
-          // log"). Nenhuma key é apagada daqui: session_create da missão nova
-          // re-persiste monitor_session_key via hook onSessionCreated.
-          await this.safeRecord(batchId, 'postdeploy_resume_new_session', {
+          // log"). R3 (parede): sessão nova SOMENTE com prova de morte (dead) ou
+          // indisponibilidade não-classificável (unknown = policy atual
+          // mantida), sempre com trilha auditada (status+reason da sonda,
+          // assinatura da parede, key/agente) no journal de tarefas e no
+          // operation log. Nenhuma key é apagada daqui: session_create da missão
+          // nova re-persiste monitor_session_key via hook onSessionCreated.
+          await this.safeRecord(batchId, wallSignature !== null
+            ? 'postdeploy_wall_retry_new_session'
+            : 'postdeploy_resume_new_session', {
             batchId,
             sessionKey: preservedKey,
             agentId,
             probeStatus,
             reason: probeStatus === 'dead' ? `sessao_morta_no_gateway:${probeReason}` : `sessao_indisponivel:${probeReason}`,
+            signature: wallSignature,
             newSessionCreated: true,
           })
+          if (wallSignature !== null) {
+            await this.logOperation(batchId, 'decision', 'executed', message, {
+              reasonCode: 'postdeploy_wall_retry_new_session',
+              result: { batchId, sessionKey: preservedKey, agentId, probeStatus, reason: probeReason, signature: wallSignature, newSessionCreated: true },
+            })
+          }
         }
       }
     }
@@ -3207,11 +3353,26 @@ export class PostDeployVerifier {
     message: QueueMessage,
     operationId: string,
     alvos: AlvoEfetivoPosDeploy[],
+    /**
+     * R3 (sub 3 — retry de parede reaproveita a sessão): sonda `done` no caminho
+     * de parede. Veredito-portador-de-assinatura-de-parede já persistido é
+     * MARCADOR TÉCNICO, não veredito real — com allowWallVerdict, a resposta
+     * sobrevivente da sessão (isComplete + lastResponse parseável) vence o
+     * marcador e é coletada pelo mesmo fonte/canais do resgate órfão histórico.
+     * Sem a flag, o predicate histórico (verdict_json IS NULL) é preservado.
+     */
+    wallRescue?: { allowWallVerdict: boolean; wallSignature: string | null },
   ): Promise<boolean> {
     if (!this.rescueConsoleApi) return false
 
     const row = await this.findVerification(batchId)
-    if (!row || row.status !== 'running' || row.verdict_json != null) return false
+    if (!row || row.status !== 'running') return false
+    // Veredito real (não-parede) fecha o resgate; na porta R3, marcador de
+    // parede (wall:true) NÃO impede a coleta da evidência sobrevivente.
+    const persistedWall = wallRescue?.allowWallVerdict === true
+      && row.verdict_json != null
+      && parseWallVerdictSignature(row.verdict_json) !== null
+    if (row.verdict_json != null && !persistedWall) return false
     const sessionKey = String(row.monitor_session_key ?? '').trim()
     if (!sessionKey) return false
 
@@ -3260,12 +3421,21 @@ export class PostDeployVerifier {
     // preservado (0 — órfão de primeira rodada); persistVerification fecha o
     // ciclo órfão (verdict_json preenchido ⇒ predicate nunca mais casa).
     await this.persistVerification(batchId, this.mapStatus(verdict.status), JSON.stringify(verdict), row.retry_count)
-    await this.safeRecord(batchId, 'postdeploy_orphan_rescued', {
+    await this.safeRecord(batchId, persistedWall
+      ? 'postdeploy_wall_retry_orphan_rescued'
+      : 'postdeploy_orphan_rescued', {
       sessionKey,
       agentId,
       verdictStatus: verdict.status,
       findingCount: verdict.findings.length,
       newMissionDispatched: false,
+      ...(persistedWall
+        ? {
+            origem: 'r3_retry_parede',
+            marcadorSubstituido: { wallSignature: wallRescue?.wallSignature ?? null },
+            probeEvidence: { status: 'done', reason: 'terminal_com_veredito' },
+          }
+        : {}),
     })
     await this.applyVerdict(batchId, verdict, tasks, message, operationId)
     await this.logOperation(batchId, 'completed', 'succeeded', message, {
