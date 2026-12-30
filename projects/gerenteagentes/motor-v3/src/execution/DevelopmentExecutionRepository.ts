@@ -1174,6 +1174,27 @@ export class MySqlDevelopmentExecutionRepository {
   }
 
   /**
+   * Sessão DEV ativa e VINCULADA (runtime_session_id presente) — a mesma que o
+   * DevelopmentSessionRecoveryReconciler adota após restart/swap de deploy.
+   * Diferente de hasActiveDevelopmentSession (que aceita vínculo OU lease vivo):
+   * aqui exige o vínculo, porque sem lease quem conduz o ciclo de vida é
+   * exclusivamente o reconciliador via Console (sessão órfã sem vínculo fica de
+   * fora — é a dead zone do incidente 2026-11-18, que deve seguir terminal).
+   * Usado no ramo 'exhausted' de deferConflictingExecution (bloqueio 5456 /
+   * subtarefa 2531, 2026-12-30): não terminalizar uma subtarefa cujo agente
+   * ainda trabalha na sessão adotada.
+   */
+  async hasReconcilerOwnedDevelopmentSession(subtaskId: number): Promise<boolean> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+      `SELECT COUNT(*) AS total FROM motor_agent_sessions mas
+        WHERE mas.subtarefa_id=? AND mas.status='active' AND mas.purpose='development'
+          AND mas.runtime_session_id IS NOT NULL`,
+      [subtaskId],
+    )
+    return Number(rows[0]?.total ?? 0) > 0
+  }
+
+  /**
    * Adiamento durável de um SUBTASK_EXECUTION_REQUESTED descartado por
    * conflito com sessão DEV (incidente 2026-11-18: o requeue de 20:35:07 foi
    * ackado e perdido porque uma sessão órfã 'active' manteve o skip). Em vez
