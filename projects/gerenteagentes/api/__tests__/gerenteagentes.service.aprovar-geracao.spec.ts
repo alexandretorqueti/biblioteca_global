@@ -650,13 +650,110 @@ describe('GerenteAgentesService — missão de setup standalone', () => {
       },
     )
     expect(briefing).toContain('JÁ EXISTE neste repositório independente')
-    expect(briefing).toContain('Inspecione package.json, src/, docs/ e testes')
-    expect(briefing).toContain('docs/CONTEXTO-ANALISTA.md NA RAIZ DO REPO')
-    expect(briefing).toContain('commit no repo do projeto')
+    expect(briefing).toContain('docs/CONTEXTO-ANALISTA.md')
+    expect(briefing).toContain('Committe a minuta na branch de integração do setup')
     expect(briefing).toContain('push para git@github.com:global/openclaw-console.git')
     expect(briefing).toContain('NUNCA criar projects/consoleopenclaw na biblioteca-global')
     expect(briefing).not.toContain('schema-registry da API')
     expect(briefing).not.toContain('LOCKFILE DA RAIZ')
+  })
+
+  // task-p2-1429 (subtarefa 2/2537): missão standalone = PROCEDIMENTOS BÁSICOS
+  // (bind/branch, artefato+minuta+commit, build/test condicionais, evidência no
+  // schema do gate da subtarefa 1) — sem smoke de ambiente quando
+  // deploy_kind='manual', sem qualquer criação de ambiente/scaffold.
+  it('standalone deploy_kind=manual: 4 procedimentos básicos, evidência no schema do gate, SEM smoke de ambiente', () => {
+    const { service } = montarCenario()
+    const montar = (service as unknown as {
+      montarMissaoSetup: (projeto: unknown, plataformaProjetoId: number, plano: null, config: unknown) => string
+    }).montarMissaoSetup.bind(service)
+    const briefing = montar(
+      { nome: 'Painel', slug: 'painel', descricao: 'Painel standalone', especificacao: null },
+      19,
+      null,
+      {
+        layout: 'standalone',
+        repoPath: '/data/workspace/projects/painel',
+        branchTrabalho: 'base-desenvolvimento',
+        gitRemote: 'git@github.com:global/painel.git',
+        buildCommand: 'npm run build',
+        unitTestCommand: 'npm test',
+        deployKind: 'manual',
+      },
+    )
+    // (1) bind/repo + branch
+    expect(briefing).toContain('bind ausente no compose')
+    expect(briefing).toContain('/data/workspace/INFRA.md')
+    expect(briefing).toContain('git -C <repo> rev-parse --verify base-desenvolvimento')
+    // (2) artefato + minuta mínima + commit na branch de integração do setup
+    expect(briefing).toContain('MINUTA MÍNIMA')
+    expect(briefing).toContain('Committe a minuta na branch de integração do setup')
+    // (3) gates condicionais com os comandos cadastrados
+    expect(briefing).toContain('npm run build')
+    expect(briefing).toContain('npm test')
+    expect(briefing).toContain('exit_code')
+    // (4) evidência no schema aceito pelo gate (checklist standalone + gates + origem)
+    expect(briefing).toContain('"origem":"setup_standalone_sem_ambiente"')
+    expect(briefing).toContain('setup_standalone_sem_ambiente')
+    // sem ambiente: nenhum passo de smoke contra ambiente da biblioteca
+    expect(briefing).not.toContain('smoke test HTTP')
+    expect(briefing).not.toContain('A resposta deve ser 2xx')
+    expect(briefing).toContain('NÃO produza smoke_test')
+    // proibições explícitas de ambiente/scaffold permanecem
+    expect(briefing).toContain('NUNCA scaffoldar o projeto.')
+    expect(briefing).toContain('NUNCA criar projects/painel na biblioteca-global')
+    expect(briefing).toContain('NUNCA criar ambiente blue-green')
+  })
+
+  it('standalone sem comandos cadastrados → gates omitidos instruídos (ausência não reprova)', () => {
+    const { service } = montarCenario()
+    const montar = (service as unknown as {
+      montarMissaoSetup: (projeto: unknown, plataformaProjetoId: number, plano: null, config: unknown) => string
+    }).montarMissaoSetup.bind(service)
+    const briefing = montar(
+      { nome: 'Painel', slug: 'painel', descricao: 'Painel standalone', especificacao: null },
+      19,
+      null,
+      {
+        layout: 'standalone',
+        repoPath: '/data/workspace/projects/painel',
+        branchTrabalho: 'main',
+        gitRemote: null,
+        buildCommand: '',
+        unitTestCommand: '',
+        deployKind: 'manual',
+      },
+    )
+    expect(briefing).toContain('build_command NÃO está cadastrado')
+    expect(briefing).toContain('unit_test_command NÃO está cadastrado')
+    expect(briefing).toContain('OMITA o gate de build')
+    expect(briefing).toContain('OMITA o gate de teste')
+  })
+
+  it('standalone com deploy próprio (deploy_kind=script) → exige smoke do próprio projeto', () => {
+    const { service } = montarCenario()
+    const montar = (service as unknown as {
+      montarMissaoSetup: (projeto: unknown, plataformaProjetoId: number, plano: null, config: unknown) => string
+    }).montarMissaoSetup.bind(service)
+    const briefing = montar(
+      { nome: 'Console OpenClaw', slug: 'consoleopenclaw', descricao: 'Console do OpenClaw', especificacao: null },
+      12,
+      null,
+      {
+        layout: 'standalone',
+        repoPath: '/data/workspace/projects/codigofonte/openclaw-console',
+        branchTrabalho: 'main',
+        gitRemote: 'git@github.com:global/openclaw-console.git',
+        buildCommand: 'npm run build',
+        unitTestCommand: 'npm test',
+        deployKind: 'script',
+      },
+    )
+    expect(briefing).toContain("não está em deploy_kind='manual' (valor: script)")
+    expect(briefing).toContain('smoke_test')
+    expect(briefing).toContain('"smoke_test":{"url":"http://..."')
+    expect(briefing).toContain('deploy PRÓPRIO do projeto')
+    expect(briefing).not.toContain('NÃO produza smoke_test')
   })
 })
 
