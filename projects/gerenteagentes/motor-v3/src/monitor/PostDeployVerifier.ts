@@ -303,6 +303,30 @@ export function buildPostdeployRetryExecutionId(baseExecutionId: string, retryCo
 }
 
 /**
+ * R4 (tarefa hardening verificacao-pos-deploy / incidente 29-12 task-p2-1385,
+ * batch deploy-9de38e59): o describe do Gateway é keyed por sessionKey+agentId e
+ * a chave da sessão carrega o agente REAL no prefixo `agent:<agentId>:<restante>`.
+ * Sondar keyed por um agentId derivado apenas de tasks[].agent_id||'biblioteca-global'
+ * gera 404 FALSO quando a sessao vive em outro agente (ex.: monitor pos-deploy em
+ * 'programador-senior', chave agent:programador-senior:analysis-monitor-*), e o
+ * 404 falso sentencia como morta uma sessao viva (postdeploy_session_died → lease
+ * liberada + waiters bloqueados). Precedência canônica: a CHAVE VENCE o registro
+ * da tarefa; fallbacks só quando a key não carrega o padrão. Split com limite:
+ * o próprio id do agente pode conter ':' — extraindo-se os segmentos entre o
+ * prefixo 'agent:' e o PRÓXIMO ':'.
+ */
+export function resolveAgentIdFromSessionKey(sessionKey: string | null | undefined, fallbackAgentId?: string | null): string {
+  const raw = String(sessionKey ?? '').trim()
+  if (!raw.startsWith('agent:')) return String(fallbackAgentId ?? '').trim() || 'biblioteca-global'
+  // Limite explícito no split: segmentos ["agent", <agentId...>, ...resto]; o
+  // segundo segmento é o id do agente mesmo quando ele contém ':' internamente.
+  const parts = raw.split(':')
+  const candidate = String(parts[1] ?? '').trim()
+  if (candidate.length > 0) return candidate
+  return String(fallbackAgentId ?? '').trim() || 'biblioteca-global'
+}
+
+/**
  * External_id canônico compacto da tarefa corretiva (≤64 chars/bytes,
  * medidos em bytes): `postdeploy-{hash8(batch)}-{taskId}-{sev}-{ms}`.
  * Determinístico para (batch, tarefa origem, severidade, timestamp) e único
@@ -1536,7 +1560,9 @@ export class PostDeployVerifier {
       const pauseRow = await this.findVerification(batchId)
       const preservedKey = String(pauseRow?.monitor_session_key ?? '').trim()
       if (pauseRow && pauseRow.verdict_json == null && preservedKey !== '') {
-        const agentId = (tasks[0]?.agent_id || '').trim() || 'biblioteca-global'
+        // R4: a CHAVE VENCE o registro da tarefa — resolveAgentIdFromSessionKey
+        // extrai o agente real do prefixo `agent:<id>:` e só então cai nos fallbacks.
+        const agentId = resolveAgentIdFromSessionKey(preservedKey, (tasks[0]?.agent_id || '').trim() || null)
         let probeStatus = 'unknown'
         let probeReason = 'console_indisponivel_para_sondagem'
         if (this.rescueConsoleApi) {
@@ -1692,6 +1718,11 @@ export class PostDeployVerifier {
         // do MonitorResolutionConsumer). O id hardcoded 'monitor-pos-deploy' não
         // existe no openclaw.json: a sessão era criada mas o envio de mensagem
         // morria em HTTP 500 "Unknown agent id", mantendo todo veredito vazio.
+        // R4 (coerência chave↔agente): AQUI ainda não há sessionKey (é a criação) —
+        // este agentId é a FONTE da chave `agent:<agentId>:…` gerada pelo Gateway e
+        // persistida em monitor_session_key. Todos os pontos de sonda LEEM o agente
+        // de volta da chave via resolveAgentIdFromSessionKey, portanto a chave
+        // carrega exatamente o agente que a sonda vai procurar (sem 404 falso).
         agentId: (tasks[0]!.agent_id || '').trim() || 'biblioteca-global',
         db: null,
         // Resgate de veredito órfão (subtarefa 2277): a primitiva
@@ -2633,6 +2664,25 @@ export class PostDeployVerifier {
    * então o re-drive segue o caminho único já testado (sem duplicar outbox).
    * Nunca lança: erro de consulta/Console vira log e a varredura continua.
    */
+  /**
+   * R4 (hardening verificacao-pos-deploy / incidente 29-12 task-p2-1385): agente REAL
+   * usado nos pontos de sonda/describe (getSessionStatus/probe/abortSession).
+   * Precedência canônica — a CHAVE VENCE o registro da tarefa:
+   * (1) prefixo `agent:<agentId>:…` da sessionKey (resolveAgentIdFromSessionKey);
+   * (2) tasks[0].agent_id do lote (BATCH_TASKS_SQL);
+   * (3) 'biblioteca-global'.
+   * Nunca lança: sem contexto de tarefa (ou com erro de leitura) a decisão fica na
+   * chave e no fallback canônico — exatamente o comportamento histórico desses pontos.
+   */
+  private async resolveProbeAgentId(sessionKey: string, batchId: string): Promise<string> {
+    try {
+      const tasks = await this.loadBatchTasks(batchId)
+      return resolveAgentIdFromSessionKey(sessionKey, (tasks[0]?.agent_id || '').trim() || null)
+    } catch {
+      return resolveAgentIdFromSessionKey(sessionKey)
+    }
+  }
+
   async cremateBurnedClaims(): Promise<number> {
     if (!this.rescueConsoleApi) return 0
     let cremated = 0
@@ -2666,15 +2716,9 @@ export class PostDeployVerifier {
         const sessionKey = String(row.session_key ?? '').trim()
         if (!sessionKey) continue
 
-        // agentId da MESMA fonte do resgate órfão (tarefa do lote via
-        // BATCH_TASKS_SQL; fallback canônico) — describe é keyed por key+agentId.
-        let agentId = 'biblioteca-global'
-        try {
-          const tasks = await this.loadBatchTasks(batchId)
-          agentId = (tasks[0]?.agent_id || '').trim() || agentId
-        } catch {
-          // sem contexto de tarefa o describe ainda decide pela key
-        }
+        // R4: precedência canônica — agente REAL da chave (`agent:<id>:…`) vence o registro da tarefa;
+        // tasks[0].agent_id e 'biblioteca-global' só como fallback (chave sem prefixo agent:).
+        const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
 
         // O predicado determinístico é o describe: só o 404 CANÔNICO
         // (`Console HTTP 404: …`, ConsoleHttpApi.request) prova que a sessão
@@ -3064,7 +3108,9 @@ export class PostDeployVerifier {
     const sessionKey = String(row.monitor_session_key ?? '').trim()
     if (!sessionKey) return false
 
-    const agentId = (tasks[0]?.agent_id || '').trim() || 'biblioteca-global'
+    // R4: precedência canônica — agente REAL extraído da chave (`agent:<id>:…`);
+    // tasks[].agent_id/fallback só quando a key não carrega o padrão.
+    const agentId = resolveAgentIdFromSessionKey(sessionKey, (tasks[0]?.agent_id || '').trim() || null)
     let lastResponse: string | undefined
     try {
       // AnalystSession é keyed por sessionKey+agentId (ConsoleHttpApi
@@ -3990,13 +4036,9 @@ export class PostDeployVerifier {
       const batchId = String(row?.batch_id ?? '').trim()
       const sessionKey = String((row as { session_key?: string | null })?.session_key ?? '').trim()
       if (!batchId || !sessionKey) continue
-      let agentId = 'biblioteca-global'
-      try {
-        const tasks = await this.loadBatchTasks(batchId)
-        agentId = (tasks[0]?.agent_id || '').trim() || agentId
-      } catch {
-        // sem contexto de tarefa a sonda decide pela key
-      }
+      // R4: precedência canônica — agente REAL da chave (`agent:<id>:…`) vence o registro da tarefa;
+      // tasks[0].agent_id e 'biblioteca-global' só como fallback (chave sem prefixo agent:).
+      const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
       let probeResult: PostDeploySessionProbeResult | null = null
       try {
         probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
@@ -4109,17 +4151,9 @@ export class PostDeployVerifier {
         try {
           let probeResult: PostDeploySessionProbeResult | null = null
           if (sessionKey && this.rescueConsoleApi) {
-            // agentId da MESMA fonte do resgate órfão/cremação (tarefa do lote;
-            // fallback canônico) — describe é keyed por key+agentId.
-            let agentId = 'biblioteca-global'
-            if (batchId) {
-              try {
-                const tasks = await this.loadBatchTasks(batchId)
-                agentId = (tasks[0]?.agent_id || '').trim() || agentId
-              } catch {
-                // sem contexto de tarefa o describe ainda decide pela key
-              }
-            }
+            // R4: precedência canônica — agente REAL da chave vence o registro da tarefa;
+            // tasks[0].agent_id e 'biblioteca-global' só como fallback (chave sem prefixo agent:).
+            const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
             probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
             summary.probed += 1
           }
@@ -4725,13 +4759,9 @@ export class PostDeployVerifier {
           summary.skippedNoLease += 1
           continue
         }
-        let agentId = 'biblioteca-global'
-        try {
-          const tasks = await this.loadBatchTasks(batchId)
-          agentId = (tasks[0]?.agent_id || '').trim() || agentId
-        } catch {
-          // sem contexto de tarefa o probe ainda decide pela key
-        }
+        // R4: precedência canônica — agente REAL da chave (`agent:<id>:…`) vence o registro
+        // da tarefa; tasks[0].agent_id e 'biblioteca-global' só como fallback (yield-abort).
+        const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
         const target: PostDeploySessionTarget = { sessionId: '', sessionKey, agentId }
         let status: string
         try {
