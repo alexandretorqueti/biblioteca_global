@@ -238,7 +238,7 @@ export class WorkerActivityService {
     try {
       const [rows] = await this.pool.query<PostDeployWorkingRow[]>(`
         SELECT e.execution_id,
-               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))) AS CHAR) AS task_id,
+               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR)) AS CHAR) AS task_id,
                t.titulo AS titulo,
                pv.batch_id AS batch_id
           FROM motor_active_executions e
@@ -266,7 +266,7 @@ export class WorkerActivityService {
       const [rows] = await this.pool.query<PostDeployPendingRow[]>(`
         SELECT pv.batch_id AS batch_id,
                pv.status AS status,
-               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))) AS CHAR) AS task_id,
+               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR)) AS CHAR) AS task_id,
                t.titulo AS titulo
           FROM motor_postdeploy_verifications pv
           INNER JOIN deploy_batches db ON db.batch_id = pv.batch_id AND db.status = 'succeeded'
