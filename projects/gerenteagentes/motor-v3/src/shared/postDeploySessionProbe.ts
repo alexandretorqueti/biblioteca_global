@@ -60,6 +60,12 @@ export interface PostDeploySessionProbeResult {
   reason: string
   /** true quando a decisão veio de erro transitório ainda não confirmado por falhas consecutivas. */
   transient?: boolean | undefined
+  /**
+   * Fingerprint do run ativo observado no describe (`activity.fingerprint`) — evidência de PROGRESSO.
+   * Presente apenas quando `status='alive'` e o Gateway reportou fingerprint; ausente nos demais casos.
+   * task-p2-1385 subtarefa 5: watchdog usa este valor para distinguir "sessão viva E mudando" de "viva mas congelada".
+   */
+  activityFingerprint?: string | undefined
 }
 
 export interface CreatePostDeploySessionProbeOptions {
@@ -173,8 +179,12 @@ export function createPostDeploySessionProbe(options: CreatePostDeploySessionPro
     state.lastObservedAt = observedAt
 
     // 1) Run em andamento / lane ocupada ⇒ ALIVE tem precedência absoluta sobre done/dead: nunca liberar a lane por cima de sessão viva (R1 explícito — linha congelada + sessão running = dono morto mas trabalho vivo; renovar/adotar lease). O sinal positivo vence até um `isComplete` obsoleto no mesmo payload.
-    if (hasActiveRunSignal(status)) {
-      return { status: 'alive', target, observedAt, reason: 'run_em_andamento_ou_lane_ocupada' }
+    const activeFingerprint = typeof status.activity?.fingerprint === 'string' && status.activity.fingerprint.length > 0
+      ? status.activity.fingerprint
+      : undefined
+    if (activeFingerprint !== undefined || hasActiveRunSignal(status)) {
+      // task-p2-1385 subtarefa 5: fingerprint exposto para o watchdog distinguir progresso real de run congelado.
+      return { status: 'alive', target, observedAt, reason: 'run_em_andamento_ou_lane_ocupada', ...(activeFingerprint !== undefined ? { activityFingerprint: activeFingerprint } : {}) }
     }
 
     const terminal = status.isComplete === true || status.isFailed === true

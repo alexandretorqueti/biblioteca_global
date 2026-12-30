@@ -73,6 +73,7 @@ import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
 import { PostDeployYieldReconciler } from './monitor/PostDeployYieldReconciler.js'
+import { PostDeploySessionWatchdog } from './monitor/PostDeploySessionWatchdog.js'
 import { createReconcilerSyncConflictHook } from './features/feature-sync-reconciler-hook.js'
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
@@ -167,6 +168,8 @@ let setupCompletionSweeper: SetupCompletionSweeper | null = null
 let analysisSessionRecovery: AnalysisSessionRecoveryReconciler | null = null
 let developmentSessionRecovery: DevelopmentSessionRecoveryReconciler | null = null
 let taskAdjustmentConsumer: TaskAdjustmentConsumer | null = null
+// task-p2-1385 subtarefa 5: watchdog de estagnação da sessão pós-deploy (ciclo padrão 15min).
+let postDeploySessionWatchdog: PostDeploySessionWatchdog | null = null
 let postDeployVerifier: PostDeployVerifier | null = null
 let orphanCapacityQueueReconciler: OrphanCapacityQueueReconciler | null = null
 let orphanWorkWakeReconciler: OrphanWorkWakeReconciler | null = null
@@ -1421,6 +1424,14 @@ async function start() {
       })
       postDeployYieldReconciler.start()
     }
+    // task-p2-1385 subtarefa 5: watchdog de estagnação da sessão pós-deploy.
+    // Ciclo padrão 900_000ms (env MOTOR_POSTDEPLOY_WATCHDOG_INTERVAL_MS), nunca lança;
+    // progresso por activity.fingerprint ⇒ renova heartbeat; >=N ciclos sem mudança
+    // ⇒ restart por estagnação via primitivas canônicas do verifier (abort+purga+re-pend).
+    if (postDeployVerifier && !postDeploySessionWatchdog) {
+      postDeploySessionWatchdog = new PostDeploySessionWatchdog(pool, postDeployVerifier)
+      postDeploySessionWatchdog.start()
+    }
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
     // da instância anterior entre deploy confirmado e varredura completa; o
@@ -2385,6 +2396,7 @@ async function stopDurableServices(): Promise<void> {
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
   postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
+  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 5 — watchdog de estagnação pós-deploy
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()
