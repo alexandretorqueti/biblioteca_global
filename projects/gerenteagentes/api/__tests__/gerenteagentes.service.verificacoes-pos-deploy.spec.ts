@@ -981,7 +981,7 @@ describe('GerenteAgentesService — POST refazer verificação pós-deploy (subt
     // (2) UPDATE: só status/updated_at — retry_count e verdict_json NUNCA no SET
     const update = primeiraChamada(chamadas, /^ ?UPDATE motor_postdeploy_verifications/i);
     expect(update.sql).toContain("status = 'pending'");
-    expect(update.sql).toContain("AND status IN ('failed', 'inconclusive')");
+    expect(update.sql).toContain("AND status IN ('failed', 'inconclusive', 'awaiting_human')");
     expect(update.sql).not.toMatch(/retry_count/i);
     expect(update.sql).not.toMatch(/verdict_json/i);
 
@@ -1050,7 +1050,7 @@ describe('GerenteAgentesService — POST refazer verificação pós-deploy (subt
       },
     });
     const update = primeiraChamada(chamadas, /^ ?UPDATE motor_postdeploy_verifications/i);
-    expect(update.sql).toContain("AND status IN ('failed', 'inconclusive')");
+    expect(update.sql).toContain("AND status IN ('failed', 'inconclusive', 'awaiting_human')");
     expect(chamadasPor(/INSERT INTO motor_outbox/i, chamadas)).toHaveLength(1);
     expect(chamadasPor(/INSERT INTO motor_operation_log/i, chamadas)).toHaveLength(1);
   });
