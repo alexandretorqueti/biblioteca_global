@@ -3547,6 +3547,20 @@ export class PostDeployVerifier {
           : await this.claimVerification(batchId)
         if (!claimed) continue
 
+        // ── Promoção pending→running também no bootScan (classe 5441 —
+        // 'gate corrigido num ponto, irmãos esquecidos', 30/12/2026): o
+        // INSERT IGNORE do claim da 1ª rodada deixava a linha 'pending'
+        // enquanto runVerification roda INLINE — a tela mostrava 'Pendente'
+        // com a sessão do monitor viva e touchVerificationHeartbeat /
+        // recordPostDeployIntent (WHERE status='running') nunca gravavam
+        // heartbeat/lease de intenção (incidente deploy-56c907fa, linha 750,
+        // 30/12 10:44Z). Mesmo CAS do handle() (task-p2-1385 subtarefa 1):
+        // a CAS é a própria claim atômica; perdedor dá skip honesto —
+        // nunca rodar segunda verificação por cima.
+        if (!isPendingRetry && !isOrphanRunning) {
+          if (!await this.promotePendingToRunning(batchId, bootExecutionId)) continue
+        }
+
         const operationId = randomUUID()
         const syntheticMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
