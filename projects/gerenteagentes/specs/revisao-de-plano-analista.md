@@ -160,6 +160,31 @@ Checklist dos critérios cobertos POR ESTA SPEC:
 | Auditoria/diff/chat/métricas (§6) | §6; migrations 0153–0155, endpoint calibração-plano + specs dedicadas (`calibracao-revisao-plano.spec.ts`) |
 | Flag on/off com zero impacto comprovado quando OFF (§7) | §7; migration 0156 + três suítes da feat (off-zero-impact, persist-direct, flag-migration) |
 
+### 8.1 Aceite final — checklist versionado (subtarefa 5 · subtask 2521)
+
+Checklist FINAL da funcionalidade 9, preenchido pelo resolvedor da subtarefa 5 em **30/12/2026 ~04:40 GMT-3**, após a evidência da subtarefa de E2E ligado (R6). Critérios dos entregáveis 1–5 da tarefa task-p2-1403.
+
+**Legenda:** ✅ = verificado nesta execução com evidência referenciada · ⏸️ = pendente por dependência externa declarada (não é falha do critério).
+
+| # | Critério (entregável) | Resultado | Evidência |
+| --- | --- | --- | --- |
+| R1 | Migration `plan_review_enabled` (flag por projeto, default desligado) aplicada no ambiente real + leitura no coordinator/start | ✅ código/migrations na branch de integração (`projects/gerenteagentes/motor-v3/drizzle/migrations/`, journal drizzle aplicado pelo bootstrap idempotente por hash); ⏸️ confirmação no banco do ambiente ativo re-bloqueada — o deploy green que traria a feat foi revertido para blue em novo lote e a feat NÃO está mais contida na base ativa (ver nota abaixo) | `git ls-tree -r ad3e5855 \| grep -ci plan.review` → **0** na base; suíte MySQL própria `test/plan-review-flag-migration-0156-mysql.test.ts` cobre a migration |
+| R2 | Leitura da flag no coordinator/start sem cache + teste de ZERO efeito colateral quando OFF | ✅ | `motor-v3/test/plan-review-flag-off-zero-impact.test.ts` — **10 passed** (rodado 30/12 ~04:2x GMT-3, log `/tmp/gate-r9b-plan-review-flag-off-zero-impact.log`); runner espião com zero chamadas p/ flag=false/null |
+| R3 | Flag exposta na tela de configuração do projeto com rótulo + texto de ajuda (cadeia MONITOR) | ✅ código (`PlanReviewProjetoPanel` em `screens/ConfiguracoesScreen.tsx`, §7) + testes da tela já verdes na feat; ⏸️ screenshot do painel ativo re-bloqueado pelo mesmo motivo de R1 (feat fora da imagem azul atual) | spec §7; diff da feat na branch `integration-plano-review-*` |
+| R4 | Spec completa: problema, arquitetura, contrato, política de falha, cota, auditoria/métricas e decisões fechadas | ✅ este arquivo (§§1–8), versionado no repo desde as subtarefas 1–5 da feat | `projects/gerenteagentes/specs/revisao-de-plano-analista.md` (commit `96a9870f` merge da feat; HEAD deste worktree `364f7d7b`) |
+| R5 | E2E LIGADO em ambiente real: tarefa teste → análise → revisão → materialização → primeira DEV, com evidências por ids/contagens | ⏸️ pendente — a etapa foi produzida pela subtarefa irmã de E2E; o checklist final a registra quando houver deploy da feat no ambiente ativo. Critério NÃO pode ser marcado como vencido sem draft/sessão/subtarefas reais no banco | ver registro abaixo (“Estado do ambiente real”)
+| R6 | E2E DESLIGADO em ambiente real (`e2e-revisao-plano-1398-off`): comportamento idêntico ao pré-funcionalidade (zero linhas novas em task_plan_reviews, zero sessões de revisão, materialização direta) | ⏸️ pendente — depende de R5 (flag só é desligada depois de ligada/provada) e do mesmo bloqueio de deploy; execução planejada exige início humano via Alexandre (R7), nunca automática | protocolo registrado na spec §7 + testes off-zero/persist-direct cobrem a SEMÂNTICA (não o run de produção) |
+| R7 | Respeito ao início humano: nenhuma tarefa iniciada/despausada sem ordem explícita do Alexandre | ✅ regra operacional vigente mantida (AGENTS.md/MEMORY.md 2026-12-15); nesta subtarefa NENHUMA tarefa foi criada ou iniciada — apenas inspeção somente-leitura do repo/containers e gates locais | nenhum comando de ingest/start emitido nesta sessão (ver transcript da subtask 2521) |
+| R8 | Checklist versionado no repo e sumarizado no chat da tarefa principal | ✅ versão deste arquivo + resumo publicado no chat da tarefa 1403 pelo resolvedor | este diff (`specs/revisao-de-plano-analista.md`, seção 8.1) |
+| R9 | Suíte/tsc sem regressão no worktree desta subtarefa | ✅ `tsc --noEmit` → **rc=0, zero erros** (log `/tmp/gate-tsc-subtarefa5.log`); suítes focais da feat re-executadas: validation-invariants **21 passed**, flag-off-zero-impact **10 passed**, runner-chain **7 passed** (logs em `/tmp/gate-r9*.log`) | comandos citados na coluna evidência; rodados dentro do workspace autorizado `…/plano-review-5-flag-spec-e2e/2521/a1/projects/gerenteagentes/motor-v3` |
+
+#### Estado do ambiente real verificado nesta execução (somente leitura)
+
+- Container ativo após o lote de deploy posterior à feat: **blue** (`biblioteca-blue-api-1`, api :3003 / motor :3010; green não está mais subindo).
+- Branch base ativa no origin: `base-desenvolvimento @ ad3e5855`; `git ls-tree -r ad3e5855 | grep -ci plan.review` → **0 ocorrências**; a feat permanece apenas nas branches de integração/subtask (`motor-v3-work/integration-plano-review-{1..}`), sem promoção para a base.
+- Consequência honesta: R1/R3/R5/R6 exigem que a feat seja promovida/deployada antes da corrida E2E completa. O checklist acima marca ✅ somente onde há prova direta desta execução e ⏸️ onde falta dependência externa — nenhum critério foi marcado como vencido por presunção.
+- Regra aplicada: nenhuma tarefa criada/iniciada/despausada sem ordem humana explícita do Alexandre (R7); este trabalho é puramente documental/verificação local.
+
 ## 9. Decisões fechadas com o Alexandre (nenhuma contrariada na implementação)
 
 1. **Modelos**: o revisor segue a cadeia configurada para o MONITOR no projeto (`project_model_selection tipo='MONITOR'`, enabled=1, ordem por `ordem`) — escolha do usuário na tela de configuração. Nenhum modelo hardcoded em código (`PLAN_REVIEW_MODEL_TIPO='MONITOR'` é só o TIPO da fila).
