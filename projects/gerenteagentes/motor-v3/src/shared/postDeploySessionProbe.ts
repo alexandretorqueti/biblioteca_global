@@ -12,6 +12,8 @@
  *
  * Taxonomia compartilhada (fonte única, sem regex duplicada): erros transitórios via `isTransientConsoleError`, ausência da sessão via `isSessionNotFoundError`, assinatura textual via `classifyFailureSignature`. A sonda é pura e stateless por chamada; o contador de falhas consecutivas vive na instância (`createPostDeploySessionProbe`) para que os callers das subtarefas 2-4 compartilhem a MESMA contagem por sessão sondada.
  *
+ * ⚠️ PRECEDÊNCIA DO AGENTID (R4, hardening pós-deploy / incidente 29-12 task-p2-1385): esta sonda NÃO deriva agentId — quem chama deve passar o agente REAL extraído da sessionKey (`agent:<agentId>:<restante>`), pois o describe do Gateway é keyed por key+agentId e um agentId errado gera 404 FALSO contra uma sessão viva. Em `PostDeployVerifier` a resolução canônica é `resolveAgentIdFromSessionKey(sessionKey, tasks[].agent_id || 'biblioteca-global')`: a CHAVE VENCE o registro da tarefa; os fallbacks só se aplicam quando a key não carrega o padrão. Cache key interna = `sessionKey|agentId`, então sondar a mesma sessão com agentIds diferentes cria estados distintos de contador.
+ *
  * Precedência determinística do describe bem-sucedido: sinal de run ativo (`laneBusy`/`activity.fingerprint`) ⇒ `alive` SEMPRE vence (R1: nunca decidir por cima de sessão viva, ainda que o payload traga `isComplete` obsoleto); terminal (`isComplete`/`isFailed`) com resposta ⇒ `done`; terminal sem resposta ⇒ `dead`; não-terminal sem nenhum sinal ⇒ `unknown` — ambiguidade jamais vira morte nem veredito obsoleto.
  */
 
@@ -21,11 +23,21 @@ import { classifyFailureSignature } from './failureSignature.js'
 /** Status classificado da sessão pós-deploy no Gateway. */
 export type PostDeploySessionProbeStatus = 'alive' | 'done' | 'dead' | 'unknown'
 
-/** Sessão alvo da sondagem — mesma forma usada pelos clientes Console existentes. */
+/**
+ * Sessão alvo da sondagem — mesma forma usada pelos clientes Console existentes.
+ *
+ * ⚠️ PRECEDÊNCIA DO AGENTID (R4, hardening pós-deploy / incidente 29-12 task-p2-1385):
+ * o describe do Gateway é keyed por `sessionKey` + `agentId`, e a sessão vive no agente REAL
+ * apontado pela própria chave (`agent:<agentId>:<restante>`). Um agentId errado gera 404 FALSO
+ * contra uma sessão viva — exatamente a classe de bug deste requisito. Por isso:
+ * - O chamador DEVE derivar `agentId` da sessionKey antes de montar este target (em motor-v3: `resolveAgentIdFromSessionKey(sessionKey, tasks[].agent_id || 'biblioteca-global')`). A CHAVE VENCE o registro da tarefa; os fallbacks só se aplicam quando a key não carrega o padrão `agent:`.
+ * - Esta sonda NÃO deriva nem reescreve agentId: ela consome o que o chamador passou, para manter a decisão num único ponto e auditável.
+ */
 export interface PostDeploySessionTarget {
   /** sessionId do registro local; pode ser '' quando só a key é conhecida (describe é keyed por sessionKey+agentId). */
   sessionId?: string
   sessionKey: string
+  /** Agente REAL da sessão — preferencialmente extraído do prefixo `agent:<id>:` da sessionKey (ver nota R4 acima). */
   agentId: string
 }
 
@@ -77,7 +89,7 @@ interface ProbeState {
 
 const DEFAULT_DEAD_AFTER_CONSECUTIVE_FAILURES = 3
 
-/** Normaliza a chave do contador (mesma entrada ⇒ mesma chave, independente de campos extras). */
+/** Normaliza a chave do contador (mesma entrada ⇒ mesma chave, independente de campos extras). ⚠️ R4: quem chama deve derivar agentId DA CHAVE (`resolveAgentIdFromSessionKey`) antes de montar o target — uma mesma sessão viva sondada por duas portas diferentes cria dois estados independentes aqui, preservando a contagem por porta. */
 function probeStateKey(target: PostDeploySessionTarget): string {
   return `${target.sessionKey ?? ''}|${target.agentId ?? ''}`
 }
