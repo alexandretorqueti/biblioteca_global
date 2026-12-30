@@ -14,8 +14,8 @@ import { RealtimeMutationBoundary } from '../realtime/RealtimeMutationBoundary.j
 import { selectProviderChainPair, type ProviderChainPair } from '../execution/ProviderCapacity.js'
 import { recordProviderConfigUnresolvedBlock } from '../execution/ProviderConfigBlock.js'
 import type { GovernedFailureBridgeLike } from '../queue/GovernedTerminalFailureBridge.js'
-import { validateSetupCompletion, resolveSetupProjectDir as resolveSetupProjectDirShared, type SetupGateResult } from '../setup/ProjectSetupGate.js'
-import { parseJsonObjectCandidates, hasValidSmokeTest } from '../setup/SetupCompletionConsumer.js'
+import { validateSetupCompletion, resolveSetupProjectDir as resolveSetupProjectDirShared, setupSmokeTestWaived, type SetupGateResult } from '../setup/ProjectSetupGate.js'
+import { parseJsonObjectCandidates, isValidSetupEvidenceCandidate } from '../setup/SetupCompletionConsumer.js'
 import {
   collectSetupGateHoldFacts,
   deriveSetupGateHold,
@@ -39,6 +39,8 @@ interface TaskRow extends RowDataPacket {
   project_slug: string | null
   repo_path: string | null
   project_layout: 'monorepo' | 'standalone' | null
+  /** task-p2-1429: projeto standalone com deploy_kind='manual' dispensa smoke no gate de setup. */
+  deploy_kind?: string | null
   paused_at: Date | string | null
   analysis_started_at: Date | string | null
   analysis_execution_id: string | null
@@ -650,7 +652,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     try {
       await connection.beginTransaction()
       const [taskRows] = await connection.query<TaskRow[]>(
-        `SELECT t.id, t.tipo, t.external_id, t.projeto_id, pmc.repo_path, pmc.project_layout FROM tarefas t
+        `SELECT t.id, t.tipo, t.external_id, t.projeto_id, pmc.repo_path, pmc.project_layout, pmc.deploy_kind FROM tarefas t
          INNER JOIN task_runtime_facts f ON f.tarefa_id = t.id
          LEFT JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
          WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
@@ -733,11 +735,15 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
             // Evidência robusta (setup-hardening): mesma seleção do
             // SetupCompletionConsumer — aceita JSON embutido em prosa
             // (parseJsonObjectCandidates) e promove o PRIMEIRO candidato com
-            // smoke_test válido, não o primeiro JSON parseável.
+            // smoke_test válido, não o primeiro JSON parseável. task-p2-1429:
+            // standalone com deploy_kind='manual' dispensa smoke — checklist
+            // standalone válido sem smoke_test também promove o candidato
+            // (isValidSetupEvidenceCandidate, mesma regra do consumer).
+            const smokeWaived = setupSmokeTestWaived(taskRows[0]?.project_layout ?? 'monorepo', taskRows[0]?.deploy_kind ?? null)
             let candidate: unknown = null
             for (const value of outcome.evidence) {
               for (const parsed of parseJsonObjectCandidates(value)) {
-                if (hasValidSmokeTest((parsed as { smoke_test?: unknown }).smoke_test)) {
+                if (isValidSetupEvidenceCandidate(parsed, { smokeTestWaived: smokeWaived })) {
                   candidate = parsed
                   break
                 }
@@ -755,6 +761,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
                 evidence: candidate,
                 projectDir,
                 layout: taskRows[0]?.project_layout ?? 'monorepo',
+                deployKind: taskRows[0]?.deploy_kind ?? null,
               })
             } catch (error) {
               gate = { ok: false, reasons: [error instanceof Error ? error.message : String(error)] }
