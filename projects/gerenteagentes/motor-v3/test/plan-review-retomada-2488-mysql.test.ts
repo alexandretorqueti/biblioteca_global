@@ -42,6 +42,21 @@ import {
 const env = resolveMotorMySqlEnv()
 const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
 const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0154_subtarefas_task_plan_review_id.sql', import.meta.url))
+// task-p2-1402/2498 — a materialização grava agora as colunas de auditoria e o
+// fato canônico (tarefa_eventos); 0155 + DDL de eventos entram no scratch.
+const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews_auditoria_diff.sql', import.meta.url))
+
+const TASK_EVENTS_DDL = `CREATE TABLE IF NOT EXISTS \`tarefa_eventos\` (
+  \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+  \`tarefa_id\` bigint unsigned NULL,
+  \`tarefa_external_id\` varchar(64) NULL,
+  \`evento\` varchar(40) NOT NULL,
+  \`ator\` varchar(255) NOT NULL,
+  \`origem\` varchar(40) NOT NULL,
+  \`payload\` json NULL,
+  \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (\`id\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
 
 // Mesmas DDLs auxiliares das irmãs 2485/2487 (checkpoints, sessões do analista, chats).
 const CHATS_DDL = `CREATE TABLE IF NOT EXISTS \`tarefa_chats\` (
@@ -157,8 +172,8 @@ describe('idempotência/retomada do ciclo draft→parecer→materialização (ta
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
     await applyFeatureContextScratchSchema(pool)
-    await applyScratchDdlIdempotent(pool, [CHATS_DDL, CHECKPOINTS_DDL, ANALYST_SESSIONS_DDL, ...REALTIME_PROJECTION_SCRATCH_DDL, ...SUBTAREFAS_ALTERS])
-    for (const file of [MIGRATION_0153, MIGRATION_0154]) {
+    await applyScratchDdlIdempotent(pool, [CHATS_DDL, TASK_EVENTS_DDL, CHECKPOINTS_DDL, ANALYST_SESSIONS_DDL, ...REALTIME_PROJECTION_SCRATCH_DDL, ...SUBTAREFAS_ALTERS])
+    for (const file of [MIGRATION_0153, MIGRATION_0154, MIGRATION_0155]) {
       const sql = await readFile(file, 'utf8')
       const statements = sql.split('--> statement-breakpoint').map(s => s.trim()).filter(Boolean)
       const connection = await pool.getConnection()

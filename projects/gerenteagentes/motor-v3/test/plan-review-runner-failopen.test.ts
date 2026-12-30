@@ -179,6 +179,56 @@ describe('esgotamento da cadeia — cascata com cooldown e fail-open final', () 
 // (4d) cadeia ilegível/vazia — configuração nunca pendura a tarefa
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Auditoria/calibração (task-p2-1402/2496) — durationMs + promptExecutionId no ramo skipped
+// ---------------------------------------------------------------------------
+
+describe('auditoria do revisor (task-p2-1402/2496) — durationMs e promptExecutionId em skipped', () => {
+  it('skipped configuration por prompt ausente: durationMs medido pelo relógio injetável e promptExecutionId null (falha antes da resolução)', async () => {
+    const db = makeDb([{ model: 'm1', provider: 'vllm' }])
+    const { consoleApi } = makeConsole()
+    const resolver = { resolve: vi.fn(async (): Promise<ResolvedPlanReviewPrompt> => { throw new Error('prompt_configuration_missing') }) }
+    // Relógio determinístico: 1º consumo = startedAtMs (5_000), 2º = retorno da medição (5_007).
+    let t = 5_000
+    const runner = new PlanReviewRunner({
+      consoleApi, db: db as never, promptResolver: resolver,
+      config: { ...fastBase, now: () => { const v = t; t += 7; return v } },
+    })
+
+    const outcome = await runner.run(baseInput)
+
+    expect(outcome.status).toBe('skipped')
+    if (outcome.status !== 'skipped') return
+    expect(outcome.reason).toBe('configuration')
+    expect(outcome.durationMs).toBe(7)
+    // Falha ANTES da resolução do prompt → vínculo nunca existe, null (nunca id inventado).
+    expect(outcome.promptExecutionId).toBeNull()
+  })
+
+  it('skipped configuration por cadeia vazia (resolução do prompt OK): durationMs >= 0 e promptExecutionId da resolução (executionRowId=1)', async () => {
+    const db = makeDb([])
+    const { consoleApi } = makeConsole()
+    let t = 10_000
+    const runner = new PlanReviewRunner({
+      consoleApi, db: db as never, promptResolver: makePrompt(),
+      config: { ...fastBase, now: () => { const v = t; t += 3; return v } },
+    })
+
+    const outcome = await runner.run(baseInput)
+
+    expect(outcome.status).toBe('skipped')
+    if (outcome.status !== 'skipped') return
+    expect(outcome.reason).toBe('configuration')
+    expect(typeof outcome.durationMs).toBe('number')
+    expect(outcome.durationMs!).toBeGreaterThanOrEqual(0)
+    expect(outcome.promptExecutionId).toBe(1) // executionRowId do stub makePrompt()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (fim)
+// ---------------------------------------------------------------------------
+
 describe('falha de configuração da cadeia — fail-open com skipped', () => {
   it('cadeia vazia (tudo em cooldown/sem seleção) → skipped configuration, nenhuma sessão', async () => {
     const db = makeDb([])

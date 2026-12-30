@@ -144,6 +144,10 @@ export type PlanReviewRunOutcome =
       session?: PlanReviewConsoleSession | null
       /** Tentativas consumidas na cadeia inteira (diagnóstico; nunca de subtarefa). */
       attemptsMade: number
+      /** Duração REAL da execução do revisor em ms, medida via relógio injetável (`now`) — insumo do tempo médio de calibração (tarefa task-p2-1402/2496; coluna `task_plan_reviews.duracao_ms`). Opcional no tipo para retrocompatibilidade com stubs/testes; SEMPRE preenchido por `run`. */
+      durationMs?: number
+      /** Vínculo auditável com `prompts_execucoes.id` da resolução deste run (`ResolvedPlanReviewPrompt.executionRowId`); `null` quando o run falhou antes da resolução do prompt. Opcional no tipo (retrocompat); SEMPRE preenchido por `run`. */
+      promptExecutionId?: number | null
     }
   | {
       status: 'skipped'
@@ -158,6 +162,10 @@ export type PlanReviewRunOutcome =
       provider: string | null
       sessionKey: string | null
       attemptsMade: number
+      /** Duração REAL da execução do revisor em ms, medida via relógio injetável (`now`) — incluída também nos skips (calibração). Opcional no tipo (retrocompat); SEMPRE preenchido por `run`. */
+      durationMs?: number
+      /** Vínculo auditável com `prompts_execucoes.id`; `null` quando o run falhou antes/na resolução do prompt. Opcional no tipo (retrocompat); SEMPRE preenchido por `run`. */
+      promptExecutionId?: number | null
     }
 
 export interface PlanReviewRunnerConfig {
@@ -528,6 +536,11 @@ export class PlanReviewRunner {
    *    skipped reason 'capacity_wait'.
    */
   async run(input: PlanReviewRunInput): Promise<PlanReviewRunOutcome> {
+    // Auditoria/calibração (task-p2-1402/2496): início da medição + vínculo do prompt.
+    // `durationMs` é calculado em TODOS os retornos (revised e skipped) a partir deste
+    // instante; `promptExecutionId` fica NULL até a resolução bem-sucedida do prompt
+    // (falhas anteriores à resolução devolvem null, nunca um id inexistente).
+    const startedAtMs = this.now()
     let attemptsMade = 0
     const taskIdNum = Number(input.taskId)
 
@@ -535,10 +548,19 @@ export class PlanReviewRunner {
     // configuração → falha definitiva do revisor (fail-open: tarefa segue com o
     // plano do analista; o alerta de configuração fica na assinatura).
     let prompt: ResolvedPlanReviewPrompt
+    // Vínculo auditável com `prompts_execucoes.id` (task-p2-1402/2496): NULL enquanto a
+    // resolução do prompt não concluiu — falhas ANTES da resolução devolvem null,
+    // nunca um id inexistente.
+    let promptExecutionId: number | null = null
     try {
       prompt = await this.promptResolver.resolve(String(input.taskId), input.markers)
+      if (typeof prompt?.executionRowId === 'number' && Number.isFinite(prompt.executionRowId)) {
+        promptExecutionId = prompt.executionRowId
+      }
     } catch (error) {
-      return this.skipped('configuration', null, asError(error).message, null, null, null, attemptsMade)
+      // Falha ANTES da resolução do prompt → promptExecutionId permanece null.
+      return this.skipped('configuration', null, asError(error).message, null, null, null, attemptsMade,
+        Math.max(0, Math.round(this.now() - startedAtMs)), null)
     }
 
     // (a) Cadeia MONITOR (enabled=1, ORDER BY ordem, cooldown excluído pela query).
@@ -546,10 +568,12 @@ export class PlanReviewRunner {
     try {
       chain = await this.loadMonitorChain(input.projectSlug)
     } catch (error) {
-      return this.skipped('technical_failure', null, `cadeia MONITOR ilegível: ${asError(error).message}`, null, null, null, attemptsMade)
+      return this.skipped('technical_failure', null, `cadeia MONITOR ilegível: ${asError(error).message}`, null, null, null, attemptsMade,
+        Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
     }
     if (chain.length === 0) {
-      return this.skipped('configuration', null, 'Cadeia MONITOR vazia ou integralmente em cooldown', null, null, null, attemptsMade)
+      return this.skipped('configuration', null, 'Cadeia MONITOR vazia ou integralmente em cooldown', null, null, null, attemptsMade,
+        Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
     }
 
     // (b) Par reservado (contrato 1388) → cabeça da cadeia via orderChainFromReserved.
@@ -596,7 +620,8 @@ export class PlanReviewRunner {
             // dentro do loop; o reconciler (retomada level-triggered) relê os facts
             // e reexecuta run() com o mesmo executionId quando a cota liberar.
             return this.skipped('capacity_wait', lastFailure, PLAN_REVIEW_CAPACITY_WAIT_REASON,
-              lastPair?.model ?? null, lastPair?.provider ?? waited.provider ?? null, lastSessionKey, attemptsMade)
+              lastPair?.model ?? null, lastPair?.provider ?? waited.provider ?? null, lastSessionKey, attemptsMade,
+              Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
           }
           if (waited.kind === 'selected' && waited.model !== '') {
             gateRan = true
@@ -651,6 +676,8 @@ export class PlanReviewRunner {
             sessionKey: result.sessionKey,
             session: result.session ?? null,
             attemptsMade,
+            durationMs: Math.max(0, Math.round(this.now() - startedAtMs)),
+            promptExecutionId,
           }
         }
 
@@ -674,6 +701,8 @@ export class PlanReviewRunner {
               status: 'skipped', signature: PLAN_REVIEW_SKIPPED_SIGNATURE, reason: 'technical_failure',
               failureSignature: lastFailure, error: lastError, model: normalizeModelName(sessionModel),
               provider: sessionProvider, sessionKey: lastSessionKey, attemptsMade,
+              durationMs: Math.max(0, Math.round(this.now() - startedAtMs)),
+              promptExecutionId,
             }
           }
           continue
@@ -694,6 +723,8 @@ export class PlanReviewRunner {
             status: 'skipped', signature: PLAN_REVIEW_SKIPPED_SIGNATURE, reason: 'invalid_response',
             failureSignature: null, error: lastError, model: normalizeModelName(sessionModel),
             provider: sessionProvider, sessionKey: lastSessionKey, attemptsMade,
+            durationMs: Math.max(0, Math.round(this.now() - startedAtMs)),
+            promptExecutionId,
           }
         }
       }
@@ -727,6 +758,8 @@ export class PlanReviewRunner {
       provider: lastPair?.provider ?? null,
       sessionKey: lastSessionKey,
       attemptsMade,
+      durationMs: Math.max(0, Math.round(this.now() - startedAtMs)),
+      promptExecutionId,
     }
   }
 
@@ -1067,7 +1100,10 @@ export class PlanReviewRunner {
     }
   }
 
-  /** Monta o desfecho skipped com sinalização durável `plan_review_skipped`. */
+  /** Monta o desfecho skipped com sinalização durável `plan_review_skipped`.
+   *  Auditoria/calibração (task-p2-1402/2496): carrega também `durationMs` (relógio
+   *  injetável desde o início de run) e `promptExecutionId` — ambos opcionais no tipo
+   *  por retrocompatibilidade, mas SEMPRE preenchidos pelo runner. */
   private skipped(
     reason: PlanReviewSkipReason,
     failure: FailureSignature | null,
@@ -1076,6 +1112,8 @@ export class PlanReviewRunner {
     provider: string | null,
     sessionKey: string | null,
     attemptsMade: number,
+    durationMs?: number,
+    promptExecutionId?: number | null,
   ): PlanReviewRunOutcome {
     this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, { reason, error, model, provider, attemptsMade })
     return {
@@ -1088,6 +1126,10 @@ export class PlanReviewRunner {
       provider,
       sessionKey,
       attemptsMade,
+      // Sempre preenchidos pelo runner (opcionais no tipo só por retrocompat com stubs/testes);
+      // sem valor explícito o helper mede a duração a partir de agora (degradação segura).
+      durationMs: durationMs ?? 0,
+      promptExecutionId: promptExecutionId ?? null,
     }
   }
 }

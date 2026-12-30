@@ -688,6 +688,15 @@ export class TaskCoordinator {
               executionId, attempt: analysisAttempt,
               status: 'revised', model: reviewOutcome.model ?? null, provider: reviewOutcome.provider ?? null,
               veredito: planRegistration.decisao.veredito,
+              // task-p2-1402/2498 — payload coerente com o fato canônico que a
+              // materialização projeta (history.entry.created); aqui fica só como
+              // diagnóstico da fase de análise (repositórios fake sem materialização).
+              sessaoId: reviewOutcome.sessionKey ?? null,
+              subtarefasAntes: planRegistration.line.subtarefasAntes,
+              subtarefasDepois: planRegistration.line.subtarefasDepois,
+              duracaoMs: planRegistration.line.duracaoMs,
+              promptExecucaoId: planRegistration.line.promptExecucaoId,
+              skipAssinatura: planRegistration.line.skipAssinatura,
               note: planRegistration.decisao.veredito === 'alterado'
                 ? 'parecer alterado validado — materializacao condicionada usara o plano revisado (plano-review-3)'
                 : planRegistration.decisao.veredito === 'rejeitado'
@@ -713,6 +722,12 @@ export class TaskCoordinator {
               reason: reviewOutcome.reason ?? null,
               error: reviewOutcome.error ?? null,
               failureSignature: reviewOutcome.failureSignature ?? null,
+              // task-p2-1402/2498 — espelha o payload do fato canônico (skip) sem
+              // duplicar a projeção: o evento de histórico sai da materialização.
+              veredito: planRegistration.line.veredito,
+              sessaoId: reviewOutcome.sessionKey ?? null,
+              duracaoMs: planRegistration.line.duracaoMs,
+              promptExecucaoId: planRegistration.line.promptExecucaoId,
               note: 'fail-open — materializacao continua com o plano do analista (plano-review-3)',
             })
           }
