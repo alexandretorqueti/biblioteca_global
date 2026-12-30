@@ -417,6 +417,11 @@ export const POSTDEPLOY_VERIFIER_TEST_DDL: readonly string[] = [
   `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`heartbeat_at\` datetime NULL`,
   `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`lane_defer_count\` int unsigned NOT NULL DEFAULT 0`,
   `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`lane_last_defer_at\` datetime NULL`,
+  // 0150 (R1 — hardening verificacao-pos-deploy): contador de extensões de
+  // parede (budget_extends). Scratch parte de tabela vazia ⇒ ADD COLUMN direto
+  // é equivalente ao guard __bg_ensure_column da migration (mesmo padrão da
+  // 0143(b) acima); a coluna é lida pelo caminho de parede em runVerification.
+  `ALTER TABLE \`motor_postdeploy_verifications\` ADD COLUMN \`budget_extends\` int unsigned NOT NULL DEFAULT 0`,
   `CREATE TABLE \`agentes\` (
     \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
     \`nome\` varchar(150) NOT NULL,
@@ -661,6 +666,13 @@ interface VerificationState extends RowDataPacket {
    * Fonte do resgate de veredito órfão (subtarefa 2277).
    */
   monitor_session_key?: string | null
+  /**
+   * Extensões de deadline por espera de sessão viva com progresso (R1 —
+   * migration 0150; undefined/0 = linha pré-mecanismo). Teto configurável por
+   * env MOTOR_POSTDEPLOY_WALL_EXTENDS (default 3); esgotado ⇒ bloqueio honesto
+   * 'postdeploy_wall_exhausted'.
+   */
+  budget_extends?: number | null
   created_at: Date
   updated_at: Date
 }
@@ -976,6 +988,21 @@ export class PostDeployVerifier {
    * tenha semântica real (documentação da própria sonda).
    */
   private sessionProbe: ReturnType<typeof createPostDeploySessionProbe> | null = null
+
+  /**
+   * R1 (tarefa hardening verificacao-pos-deploy): teto de extensões de deadline
+   * por espera de sessão viva COM progresso recente em parede de
+   * timeout/orçamento. Env MOTOR_POSTDEPLOY_WALL_EXTENDS (default 3; 0 = nunca
+   * estender). Esgotadas ⇒ bloqueio honesto 'postdeploy_wall_exhausted' em vez
+   * de queimar tentativa ou sentenciar morte de sessão.
+   */
+  private readonly wallExtendsMax: number = (() => {
+    // Atenção: Number('') === 0 — env ausente/vazio tem de cair no DEFAULT 3,
+    // não em teto 0 (que bloquearia toda parede sem estender nunca).
+    const raw = process.env.MOTOR_POSTDEPLOY_WALL_EXTENDS
+    const parsed = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw)
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 3
+  })()
   /** Coalescência: guard da lane e sweeper nunca sondam em paralelo (probe dupla). */
   private zombieSweepInFlight: Promise<PostDeployZombieSweepSummary> | null = null
 
@@ -1836,25 +1863,105 @@ export class PostDeployVerifier {
       if (!result.success) {
         const signature = classifyFailureSignature({ text: result.error ?? null })
         if (isBudgetFailureSignature(signature)) {
+          // ── R1 (hardening verificacao-pos-deploy / incidente 29/12): parede
+          // física NÃO é morte. Antes de aplicar a parede (queimar tentativa ou
+          // bloquear), sondar a sessão pela sonda canônica (agentId resolvido da
+          // chave — R4): viva COM progresso recente vs a última sondagem ⇒
+          // ESPERAR, estendendo o deadline — a linha volta a 'pending' com
+          // budget_extends+1 (retry_count INTACTO, veredito intocado) e a
+          // missão é re-enfileirada; o novo claim registra execução/lease com
+          // deadline renovado (expires_at = timeout efetivo + margem). Teto:
+          // MOTOR_POSTDEPLOY_WALL_EXTENDS (default 3) — loop impossível; sem
+          // sonda/key (ou sonda dead/unknown sem progresso) ⇒ caminho histórico
+          // de parede, agora com a evidência da sondagem no registro.
+          const wallRow = await this.findVerification(batchId)
+          const retryCount = wallRow?.retry_count ?? 0
+          const budgetExtends = Number(wallRow?.budget_extends ?? 0)
+          const wallProbe = await this.probeSessionForWall(batchId, wallRow)
+          const aliveWithProgress = wallProbe?.probeResult.status === 'alive' && wallProbe.probeResult.progressedSinceLastProbe === true
           const wallEvidence = {
             signature,
             label: failureSignatureLabel(signature),
             error: result.error ?? null,
             attempts: result.attempts,
             model: result.model ?? null,
+            probe: wallProbe
+              ? {
+                  sessionKey: wallProbe.sessionKey,
+                  agentId: wallProbe.agentId,
+                  status: wallProbe.probeResult.status,
+                  reason: wallProbe.probeResult.reason,
+                  progressSignal: wallProbe.probeResult.progressSignal ?? null,
+                  progressedSinceLastProbe: wallProbe.probeResult.progressedSinceLastProbe === true,
+                }
+              : null,
+            budgetExtends,
+            maxWallExtends: this.wallExtendsMax,
+          }
+          if (aliveWithProgress && budgetExtends < this.wallExtendsMax) {
+            const extended = await this.extendWallBudgetForLiveSession(batchId)
+            if (extended) {
+              // Evidência da extensão (R1): timestamp, progresso observado e
+              // contagem — no evento de auditoria + operation log (veredito não
+              // é tocado: a verificação continua viva, não há veredito).
+              await this.safeRecord(batchId, 'postdeploy_wall_extended', {
+                batchId,
+                signature,
+                budgetExtends: budgetExtends + 1,
+                maxWallExtends: this.wallExtendsMax,
+                retryCountConsumed: false,
+                extendedAt: new Date().toISOString(),
+                novoDeadlineMs: timeoutEfetivoMs,
+                probe: wallEvidence.probe,
+              })
+              await this.logOperation(batchId, 'decision', 'executed', message, {
+                reasonCode: 'postdeploy_wall_extended',
+                signature,
+                result: { batchId, budgetExtends: budgetExtends + 1, maxWallExtends: this.wallExtendsMax, retryCountConsumed: false, sessionKey: wallProbe?.sessionKey ?? null, agentId: wallProbe?.agentId ?? null },
+              })
+              const extendMessage = createQueueMessage({
+                type: 'DEPLOY_BATCH_SUCCEEDED',
+                taskId: message.taskId,
+                executionId: boundedPostdeployId(`postdeploy-wall-extend-${batchId}-${Date.now()}`),
+                correlationId: message.correlationId ?? message.messageId,
+                causationId: message.messageId,
+                payload: { batchId, retry: true, wallExtend: true },
+              })
+              await this.insertRetryOutbox(this.pool, extendMessage)
+              return
+            }
+            // CAS perdedor (outra instância já moveu a linha): segue o caminho
+            // histórico de parede — a corrida é resolvida pelo CAS, nunca por aqui.
+            console.warn(`[PostDeployVerifier] Parede — CAS de extensão não casou p/ batch ${batchId} (linha movida por outra instância); seguindo caminho histórico de parede`)
+          }
+          if (budgetExtends >= this.wallExtendsMax) {
+            // Extensões esgotadas (ou teto=0): bloqueio HONESTO com assinatura
+            // nomeada 'postdeploy_wall_exhausted' — jamais uma sentença
+            // 'session_died' silenciosa/falsa (classe do incidente 29/12).
+            await this.safeRecord(batchId, 'postdeploy_wall_exhausted', { batchId, ...wallEvidence })
+            try {
+              await this.notifier.notify({
+                taskId: tasks[0]!.task_id,
+                blockReason: 'postdeploy_wall_exhausted',
+                summary: `Verificação pós-deploy com extensões de espera de parede esgotadas (${budgetExtends}/${this.wallExtendsMax}) — bloqueio honesto, NÃO é veredito do modelo (batch ${batchId}). signature=${signature} probe=${wallEvidence.probe?.status ?? 'sem_sonda'} progresso=${wallEvidence.probe?.progressedSinceLastProbe ?? false} error=${wallEvidence.error ?? '—'}.`,
+              })
+            } catch (notifyError) {
+              console.warn('[PostDeployVerifier] falha ao alertar exaustão de parede (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
+            }
+            await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature: 'postdeploy_wall_exhausted', wallExtendsExhausted: true, budgetExtends, maxWallExtends: this.wallExtendsMax }), retryCount)
+            await this.logOperation(batchId, 'failed', 'failed', message, { reasonCode: 'postdeploy_wall_exhausted', signature, budgetExtends })
+            return
           }
           await this.safeRecord(batchId, 'postdeploy_physical_wall', wallEvidence)
           try {
             await this.notifier.notify({
               taskId: tasks[0]!.task_id,
               blockReason: 'postdeploy_physical_wall',
-              summary: `Verificação pós-deploy atingiu parede física (${wallEvidence.label}) — NÃO é veredito do modelo (batch ${batchId}). signature=${signature} error=${wallEvidence.error ?? '—'} attempts=${wallEvidence.attempts} model=${wallEvidence.model ?? '—'}.`,
+              summary: `Verificação pós-deploy atingiu parede física (${wallEvidence.label}) — NÃO é veredito do modelo (batch ${batchId}). signature=${signature} error=${wallEvidence.error ?? '—'} attempts=${wallEvidence.attempts} model=${wallEvidence.model ?? '—'} probe=${wallEvidence.probe?.status ?? 'sem_sonda'}.`,
             })
           } catch (notifyError) {
             console.warn('[PostDeployVerifier] falha ao alertar parede física (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
           }
-          const currentRow = await this.findVerification(batchId)
-          const retryCount = currentRow?.retry_count ?? 0
           if (retryCount < this.maxRetries) {
             // Retry técnico dentro do maxRetries (mesmo destino de retry do
             // caminho INCONCLUSIVO): reagenda a missão pelo outbox da fila
@@ -2419,7 +2526,7 @@ export class PostDeployVerifier {
     const [rows] = await this.pool.query<VerificationState[]>(
       `SELECT id, status, verdict_json, retry_count,
               claim_execution_id, intent_lease_expires_at, session_key_expected,
-              monitor_session_key, created_at, updated_at
+              monitor_session_key, budget_extends, created_at, updated_at
          FROM motor_postdeploy_verifications
         WHERE batch_id = ?
         LIMIT 1`,
@@ -4843,6 +4950,61 @@ export class PostDeployVerifier {
       return result.affectedRows > 0
     } catch (error) {
       console.error(`[PostDeployVerifier] Yield — falha ao re-pendenciar batch ${batchId}:`, error instanceof Error ? error.message : String(error))
+      return false
+    }
+  }
+
+  /**
+   * R1 (hardening verificacao-pos-deploy): sonda canônica PRÉ-PAREDE. Resolve a
+   * sessão da verificação (monitor_session_key REAL > session_key_expected) e a
+   * sondada com o agentId da CHAVE (R4 — resolveProbeAgentId; a chave vence o
+   * registro da tarefa). Retorna null quando não há sessão/key ou não há Console
+   * consultável — nesse caso NÃO há como provar vida/progresso e o chamador
+   * segue o caminho histórico de parede (unknown jamais zumbifica, regra R1 da
+   * sonda). Nunca lança.
+   */
+  private async probeSessionForWall(
+    batchId: string,
+    row: VerificationState | null,
+  ): Promise<{ sessionKey: string; agentId: string; probeResult: PostDeploySessionProbeResult } | null> {
+    const sessionKey = String(row?.monitor_session_key ?? row?.session_key_expected ?? '').trim()
+    if (!sessionKey || !this.rescueConsoleApi) return null
+    try {
+      const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
+      const probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+      return { sessionKey, agentId, probeResult }
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Parede — sonda falhou p/ batch ${batchId} (caminho histórico):`, error instanceof Error ? error.message : String(error))
+      return null
+    }
+  }
+
+  /**
+   * CAS da extensão de parede (R1): running→pending + budget_extends+1 SEM
+   * consumir retry_count e sem tocar verdict_json — a espera de sessão viva com
+   * progresso não é falha (mesma disciplina do CAS de pausa do yield). O
+   * reenvio da missão (insertRetryOutbox pelo chamador) faz o novo claim criar
+   * execução/lease com deadline renovado (expires_at = timeout efetivo + margem).
+   * Teto anti-loop mora no contador (MOTOR_POSTDEPLOY_WALL_EXTENDS): cada
+   * extensão sorteada soma 1; esgotado ⇒ bloqueio honesto
+   * 'postdeploy_wall_exhausted'. Nunca lança: CAS perdido/falha vira false e o
+   * chamador segue o caminho histórico de parede.
+   */
+  private async extendWallBudgetForLiveSession(batchId: string): Promise<boolean> {
+    try {
+      const [result] = await this.pool.query<ResultSetHeader>(
+        `UPDATE motor_postdeploy_verifications
+            SET status = 'pending',
+                budget_extends = budget_extends + 1,
+                heartbeat_at = NOW(),
+                updated_at = NOW()
+          WHERE batch_id = ?
+            AND status = 'running'`,
+        [batchId],
+      )
+      return result.affectedRows > 0
+    } catch (error) {
+      console.warn('[PostDeployVerifier] Parede — falha no CAS de extensão (segue caminho histórico):', error instanceof Error ? error.message : String(error))
       return false
     }
   }

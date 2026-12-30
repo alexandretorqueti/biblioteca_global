@@ -104,7 +104,11 @@ describe('migration 0149 — arquivo, journal e watermark (sem MySQL)', () => {
     // o maior when conhecido de qualquer folder que alimenta o mesmo banco.
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as { entries: Array<{ tag: string; when: number }> }
     const motorV3Journal = JSON.parse(await readFile(MOTOR_V3_JOURNAL_FILE, 'utf8')) as { entries: Array<{ tag: string; when: number }> }
-    const mine = journal.entries.find(e => e.tag === TAG)!
+    // Generalizado pela migration 0150 (R1 hardening verificacao-pos-deploy):
+    // a exigência vale para a entrada MAIS NOVA do folder do projeto (o topo do
+    // watermark muda a cada migration nova — lição 5385/989 continua valendo:
+    // superar o maior `when` do folder irmão e ser o topo do conjunto conhecido).
+    const mine = journal.entries[journal.entries.length - 1]!
     const maxWatermark = Math.max(
       ...journal.entries.map(e => e.when),
       ...motorV3Journal.entries.map(e => e.when),
