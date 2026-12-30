@@ -3633,6 +3633,51 @@ export class GerenteAgentesService {
       throw new BadRequestException(`Só é possível confirmar o deploy de tarefa concluída (status atual: ${motorStatus || 'desconhecido'})`);
     }
 
+    // task-p2-1428 subtarefa 2 (Botão Confirmar Deploy): antes de promover,
+    // verificar com o Motor se as entregas da tarefa já estão em produção
+    // (GET /api/motor/task/:id/deploy-verification — hierarquia de evidências
+    // R5 do TaskDeployVerification). Sem verificação positiva não há promoção:
+    // emProducao=false recusa com resumo dos faltantes e nada é gravado;
+    // falha do Motor gera erro honesto. Nenhum caminho promove por omissão.
+    const verificacaoResponse = await this.motorRequest(
+      'GET',
+      `/api/motor/task/${encodeURIComponent(motorId)}/deploy-verification`,
+      undefined,
+      this.motorHttpUrl,
+    ).catch((error: unknown) => {
+      throw new BadRequestException(`Não foi possível verificar o deploy: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (!verificacaoResponse.ok) {
+      throw new BadRequestException(`Não foi possível verificar o deploy (${verificacaoResponse.status}): ${verificacaoResponse.body.slice(0, 300)}`);
+    }
+
+    let verificacao: { emProducao?: unknown; evidencias?: unknown; faltantes?: unknown };
+    try {
+      verificacao = JSON.parse(verificacaoResponse.body) as Record<string, unknown>;
+    } catch {
+      throw new BadRequestException('Não foi possível verificar o deploy: resposta inválida do motor');
+    }
+    if (typeof verificacao.emProducao !== 'boolean') {
+      throw new BadRequestException('Não foi possível verificar o deploy: verificação sem conclusão do motor');
+    }
+
+    const evidencias = Array.isArray(verificacao.evidencias)
+      ? (verificacao.evidencias as Array<{ tipo?: string; detalhe?: string }>)
+          .filter(e => e && typeof e === 'object' && typeof e.tipo === 'string')
+          .map(e => ({ tipo: e.tipo, detalhe: String(e.detalhe ?? '') }))
+      : [];
+
+    if (!verificacao.emProducao) {
+      const faltantes = Array.isArray(verificacao.faltantes)
+        ? (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
+            .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
+            .slice(0, 12)
+            .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''))
+        : [];
+      const resumoFaltantes = faltantes.length > 0 ? ` — faltantes: ${faltantes.join('; ')}` : '';
+      throw new BadRequestException(`Tarefa ainda não deployada${resumoFaltantes}`);
+    }
+
     const [config] = await db
       .select({ repoPath: projetoMotorConfig.repoPath })
       .from(projetoMotorConfig)
@@ -3670,7 +3715,7 @@ export class GerenteAgentesService {
             updatedAt: now,
           });
         }
-        await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true });
+        await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true, verificacao: { emProducao: true, evidencias } });
       }
 
       // Publicação realtime no mesmo tx do fato (padrão de criarTarefa):
@@ -3707,7 +3752,7 @@ export class GerenteAgentesService {
       await this.realtimeBoundary.despachar(db, tarefaId, [realtimeEventId]);
     }
 
-    return { id: tarefaId, status: 'deployed', batchId, message: 'Deploy confirmado' };
+    return { id: tarefaId, status: 'deployed', batchId, verificacao: { emProducao: true, evidencias }, message: 'Deploy confirmado' };
   }
 
   /**
