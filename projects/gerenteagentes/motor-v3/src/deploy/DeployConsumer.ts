@@ -1461,6 +1461,15 @@ export class DeployConsumer {
       const commit = await this.syncUrgentIntegration(repoPath, interim, raw.deliveredCommitSha)
       return { ...interim, repoPath, integrationCommit: commit }
     }
+    // Worktree de integração ausente (incidente bloqueio 5439, task-p2-1403,
+    // 2026-12-30): tarefa de verificação pura (zero subtarefas) nunca cria o
+    // worktree, e o boot recovery (`recoverPendingWork` →
+    // `enqueueCompletedRecoveries`) a encontra concluída sem request de deploy.
+    // Qualquer git com cwd inexistente responde `spawn git ENOENT` — o
+    // symbolic-ref abaixo engolia a falha como "detached" e o checkout
+    // derrubava o accept com deploy_preparation_failed em TODO restart. Cria o
+    // worktree antes de prosseguir.
+    await this.ensureIntegrationWorktree(repoPath, interim)
     // Verificação defensiva: garantir que o worktree está na branch de integração
     // (não detached). Se estiver detached, fazer checkout para evitar capturar
     // commits incorretos que levam a deploy com requested_commit errado.
@@ -1475,6 +1484,35 @@ export class DeployConsumer {
     const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: interim.integrationPath, encoding: 'utf8' })
     const commit = stdout.trim(); if (!/^[a-f0-9]{7,64}$/i.test(commit)) throw new Error('Commit da integração inválido')
     return { ...interim, repoPath, integrationCommit: commit }
+  }
+
+  /**
+   * Garante a existência do worktree de integração antes da verificação
+   * defensiva de branch. A branch persistida é anexada ao worktree; quando a
+   * branch também não existe (tarefa nunca passou pelo preparer — ex.: verificação
+   * pura sem subtarefas), ela nasce do tip de `origin/<base>` (fallback: ref
+   * local da base). HEAD resultante é a própria base: o compose do lote
+   * reconhecerá a entrega como já contida (no-op), em vez de bloquear a tarefa
+   * com `spawn git ENOENT` a cada restart (classe do bloqueio 5439).
+   */
+  private async ensureIntegrationWorktree(repo: string, interim: DeployTaskContext): Promise<void> {
+    const path = interim.integrationPath
+    const branch = interim.integrationBranch
+    if (existsSync(path)) return
+    await mkdir(dirname(path), { recursive: true }).catch(() => undefined)
+    await execFileAsync('git', ['worktree', 'prune'], { cwd: repo, encoding: 'utf8' }).catch(() => undefined)
+    const branchExists = await execFileAsync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repo, encoding: 'utf8' })
+      .then(() => true, () => false)
+    if (branchExists) {
+      await execFileAsync('git', ['worktree', 'add', path, branch], { cwd: repo, encoding: 'utf8' })
+      console.warn(`[DeployConsumer] Worktree de integração recriado da branch persistida ${branch} (bloqueio 5439) — taskId=${interim.taskId}`)
+      return
+    }
+    const originBase = await execFileAsync('git', ['rev-parse', '--verify', `origin/${interim.baseBranch}`], { cwd: repo, encoding: 'utf8' })
+      .then(out => out.stdout.trim() || null)
+      .catch(() => null)
+    await execFileAsync('git', ['worktree', 'add', '-b', branch, path, originBase ?? interim.baseBranch], { cwd: repo, encoding: 'utf8' })
+    console.warn(`[DeployConsumer] Worktree de integração criado da base ${originBase ? 'origin/' : ''}${interim.baseBranch} sem branch prévia (bloqueio 5439) — taskId=${interim.taskId}`)
   }
 
   /**
