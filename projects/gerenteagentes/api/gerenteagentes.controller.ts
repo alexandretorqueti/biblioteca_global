@@ -620,7 +620,7 @@ export class GerenteAgentesController {
     @Param('id', ParseIntPipe) id: number,
     @Body() body: { texto: string; modo?: 'normal' | 'solicitar_pausa' },
   ) {
-    return this.service.adicionarMensagemChatTarefa(projeto, id, body.texto, body.modo, {
+    return this.service.adicionarMensagemChatTarefa(projeto, id, body?.texto, body?.modo, {
       id: String(usuario.id),
       nome: usuario.email || usuario.username || String(usuario.id),
     });
@@ -651,7 +651,7 @@ export class GerenteAgentesController {
     @Param('id', ParseIntPipe) id: number,
     @Body() body: { role: string; texto: string },
   ) {
-    return this.service.adicionarMensagemChatProjeto(projeto, id, body.role, body.texto);
+    return this.service.adicionarMensagemChatProjeto(projeto, id, body?.role, body?.texto);
   }
 
   /**

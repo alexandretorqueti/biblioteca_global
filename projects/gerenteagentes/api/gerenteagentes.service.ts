@@ -3869,6 +3869,12 @@ export class GerenteAgentesService {
     modo: 'normal' | 'solicitar_pausa' = 'normal',
     ator: { id: string; nome: string } = { id: 'usuario', nome: 'usuario' },
   ) {
+    // Guarda de tipo (task-p2-1409/2510): o corpo pode chegar sem `texto`
+    // (POST com payload ausente). A validação precede qualquer dereferência
+    // de `texto.replace` para que a falha seja HTTP 400, nunca TypeError/500.
+    if (typeof texto !== 'string' || !texto.trim()) {
+      throw new BadRequestException('A mensagem deve conter entre 1 e 8.000 caracteres');
+    }
     const db = await this.dbDoMotor();
     const normalizedText = texto.replace(/\r\n/g, '\n').trim();
     if (!normalizedText || normalizedText.length > 8000) {
@@ -4188,6 +4194,15 @@ export class GerenteAgentesService {
     role: string,
     texto: string,
   ) {
+    // Guarda de tipo no caminho irmão (task-p2-1409/2510): body incompleto
+    // em POST projetos-captados/:id/chat deve responder 400, não estourar
+    // TypeError ou erro de insert no banco.
+    if (typeof role !== 'string' || !role.trim()) {
+      throw new BadRequestException('O role da mensagem é obrigatório');
+    }
+    if (typeof texto !== 'string' || !texto.trim()) {
+      throw new BadRequestException('A mensagem deve conter texto não vazio');
+    }
     const db = await this.dbDoProjeto(projeto);
     
     // Verificar se o projeto pertence ao escopo
