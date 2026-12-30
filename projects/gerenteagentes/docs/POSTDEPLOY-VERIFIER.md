@@ -139,6 +139,40 @@ após `bootScan()`:
   separada, fora do escopo).
 - Execução viva (`running` com `updated_at` novo) nunca é tocada.
 
+### Adjudicação por sonda antes de nova sessão (subtarefa 2 — posdeploy-resgate-sem-janela-48h, 30/12/2026)
+
+Ordem do Alexandre: "deploy não pode interromper nada — o motor deveria voltar e
+puxar a sessão correta". Nas varreduras (`bootScan`/`resumePendingRetries`),
+linha `running` com claim morto passa por `adjudicateZombieClaimByProbe` ANTES de
+qualquer re-pendência/claim/exaustão — a sonda canônica compartilhada
+(`postDeploySessionProbe`, mesma instância de guard/sweeper/yield) sobre
+`COALESCE(monitor_session_key, session_key_expected)`:
+
+- **`alive`** → HOLD com histerese: CAS `running→pending` da pausa
+  (`rependRunningToPendingForYield`, sem consumir `retry_count`, veredito
+  intocado) + reemissão com timestamp futuro + auditoria
+  `postdeploy_resume_hold_active_run`. **Nenhuma segunda sessão é aberta**; a
+  retomada pós-pausa reata via adoção existente (`postdeploy_lease_adopted_live_session`)
+  ou re-brief na mesma sessão. CAS perdedora ⇒ outra instância resolveu ⇒ desiste.
+- **`done`** → veredito sobrevivente coletado pelo resgate canônico
+  (`rescueVerdictFromProbe` → `rescueOrphanVerdict`, sem missão nova).
+- **`dead`** → fluxo canônico (cremação/`resetStaleRunningVerification` +
+  `promotePendingToRunning` da urgente 1413 — CAS não duplicada); na exaustão
+  (`retry_count >= maxRetries`) a linha terminaliza HONESTA como `stale` mesmo
+  com heartbeat dentro do prazo (zumbis 621/610/590: congelado há dias, sonda é
+  evidência mais forte que relógio) — `markStaleTerminal(batchId,
+  requireHeartbeatStale=false)` exige `status='running'` E lease não-viva, nunca
+  deixando a linha `running` sem dono. A evidência da sonda acompanha o
+  `motor_operation_log` (`via: probe_dead:session_http_404`) e o evento
+  `postdeploy_running_stale_terminal` (`probeStatus`/`probeReason`).
+- **`unknown`** → no-op conservador (sem evidência não se crema nem se
+  zumbifica); janelas/leases históricas decidem.
+
+No-op sem `rescueConsoleApi`, sem key, ou com dono vivo (lease vigente — gerida
+pelo sweep de dono morto, migration 0145). Falha da sonda nunca derruba a
+varredura (fallback explícito ao fluxo histórico). Cobertura:
+`test/postdeploy-verifier-resgate-sonda-mysql.test.ts` (T1–T4, MySQL real).
+
 ### Caminho manual para linhas fora da janela de varredura
 
 Os predicates operam apenas sobre batches `succeeded` concluídos dentro da
@@ -242,6 +276,8 @@ WHERE descricao LIKE '%Tarefa origem: <task_id>%'
 - `postdeploy_correction_task_created`: tarefa corretiva criada
 - `postdeploy_anti_loop_triggered`: limite de correções atingido
 - `postdeploy_verification_failed`: falha do verificador
+- `postdeploy_running_stale_rescued` / `postdeploy_running_stale_terminal`: resgate/terminalização honesta de zumbi (com `probeStatus`/`probeReason` quando provada pela sonda — subtarefa 2)
+- `postdeploy_resume_hold_active_run`: sessão original viva detectada na varredura → hold com histerese, nenhuma segunda sessão criada (subtarefa 2)
 
 ### Operation Log
 
