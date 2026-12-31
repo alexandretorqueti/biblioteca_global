@@ -140,6 +140,11 @@ import {
   type DistribuicaoRodadasRow,
 } from './calibracao-revisao';
 import {
+  buildSubtaskVerificacaoQuery,
+  montarSubtaskVerificacao,
+  type SubtaskVerificacaoRow,
+} from './subtask-verificacao';
+import {
   montarRelatorioCalibracaoRevisaoPlano,
   montarSqlCalibracaoRevisaoPlano,
   normalizarPlanReviewResumo,
@@ -539,6 +544,34 @@ export class GerenteAgentesService {
       };
     }));
     return { available: true, sessions: result };
+  }
+
+  /**
+   * Rodadas/opiniões da revisão pós-subtarefa de UMA subtarefa — endpoint
+   * GET tarefas/:id/subtarefas/:seq/verificacao (task-p2-1379, subtarefa 1;
+   * correção pós-deploy: o módulo `api/subtask-verificacao.ts` era stub).
+   *
+   * Executa a SQL canônica parametrizada via `dbDoMotor()` (banco já
+   * tenant-scoped — sem filtro de projeto) e normaliza com
+   * `montarSubtaskVerificacao`. Semântica de vazio alinhada ao contrato da
+   * UI: tarefa/subtarefa inexistente ou nunca verificada ⇒ array vazio com
+   * 200 (a junção lógica `subtarefas.tarefa_id × seq` simplesmente não casa
+   * linhas), nunca 404/500. Tabela ausente (banco pré-migration 0119) cai no
+   * mesmo caminho vazio via `ehTabelaAusente`.
+   */
+  async verificacaoSubtarefa(
+    _projeto: ProjetoResumo,
+    tarefaId: number,
+    seq: number,
+  ) {
+    const db = await this.dbDoMotor();
+    try {
+      const [resultado] = await db.execute(buildSubtaskVerificacaoQuery(tarefaId, seq));
+      return montarSubtaskVerificacao(resultado as unknown as SubtaskVerificacaoRow[]);
+    } catch (err) {
+      if (GerenteAgentesService.ehTabelaAusente(err)) return [];
+      throw err;
+    }
   }
 
   /**
