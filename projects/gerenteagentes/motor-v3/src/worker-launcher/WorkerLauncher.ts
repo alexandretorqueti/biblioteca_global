@@ -37,35 +37,32 @@ import {
   resolveLocalMissionBudgetFloorMs,
 } from '../shared/localMissionBudget.js'
 import { asError, isTransientConsoleError } from '../shared/consoleTransientErrors.js'
-import {
-  DEFERRED_LANE_BUSY_ERROR,
-  LANE_BUSY_DEFERRED_MARKER,
-} from '../primitives/session-lane-busy-guard.js'
+import { isSessionTakeoverError } from '../shared/sessionTakeover.js'
 
 const execFileAsync = promisify(execFile)
 
 /**
  * Classificação determinística da parede auto-infligida / veredito de espera
  * causada por injeção de mensagem em sessão com run ativo (tarefa
- * baseline-fix-sessao-por-execucao-1, subtarefa 3; bloqueio 5373). Casa SOMENTE:
- * - as marcas canônicas do guard da subtarefa 2 (`[LANE_BUSY_DEFERRED]` /
- *   DEFERRED_LANE_BUSY_ERROR — o envio foi adiado pela primitiva);
- * - o erro de takeover do Console quando a injeção ocorreu mesmo assim em run
- *   ativo (`EmbeddedAttemptSessionTakeoverError`, exposto pelo describe como
- *   `lastRunError` dentro de "Run falhou: ...").
-
-* Nessas condições o modelo NÃO é culpado: não é falha de capacidade/provider,
+ * baseline-fix-sessao-por-execucao-1, subtarefa 3; bloqueio 5373).
+ *
+ * Refatorada na subtarefa 2 da tarefa task-p2-1441 (Desvio 5c): a assinatura
+ * canônica (takeover do Console + marcas de laneBusy) vive agora em
+ * `src/shared/sessionTakeover.ts` (`TAKEOVER_PATTERN` /
+ * `isSessionTakeoverError`), fonte única compartilhada com o caminho de
+ * análise (subtarefa 3). Comportamento do launcher preservado: casa SOMENTE
+ * as marcas canônicas do guard (`[LANE_BUSY_DEFERRED]` /
+ * DEFERRED_LANE_BUSY_ERROR — o envio foi adiado pela primitiva) e o erro de
+ * takeover do Console quando a injeção ocorreu mesmo assim em run ativo
+ * (`EmbeddedAttemptSessionTakeoverError`, exposto pelo describe como
+ * `lastRunError` dentro de "Run falhou: ...").
+ *
+ * Nessas condições o modelo NÃO é culpado: não é falha de capacidade/provider,
  * não gera cooldown e não promove a cadeia. Molde estrutural das paredes de
  * orçamento do commit c6e66bd7 (classificação determinística compartilhada).
  */
 function isLaneBusySelfInflictedError(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error ?? '')
-  if (!text) return false
-  return (
-    text.includes(LANE_BUSY_DEFERRED_MARKER)
-    || text.includes(DEFERRED_LANE_BUSY_ERROR)
-    || /EmbeddedAttemptSessionTakeoverError/i.test(text)
-  )
+  return isSessionTakeoverError(error)
 }
 
 /**
