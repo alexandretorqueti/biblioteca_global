@@ -3,7 +3,7 @@
 -- POR QUE
 --   A materialização condicionada (entregável 4 da descrição da tarefa) precisa registrar QUAL draft
 --   (`task_plan_reviews.id`) originou cada subtarefa materializada — o vínculo draft⇄subtarefas. A
---   migration 0153 criou a tabela sem coluna de vínculo; o vínculo vive em `subtarefas` (1 draft → N
+--   migration 0155 criou a tabela sem coluna de vínculo; o vínculo vive em `subtarefas` (1 draft → N
 --   subtarefas), espelhando o precedente 0028_v4_analyst_cohesion (`ALTER TABLE subtarefas ADD COLUMN
 --   depends_on_subtask_ids json NULL` + KEY, guardado por information_schema para idempotência).
 --
@@ -13,7 +13,7 @@
 --   anteriores à funcionalidade); preenchido na materialização condicionada com o id do draft consumido.
 --
 -- DECISÕES DE ESQUEMA (precedentes registrados)
---   1) SEM FK física: mesma decisão documentada na 0153 para `task_plan_reviews.tarefa_id` (referência
+--   1) SEM FK física: mesma decisão documentada na 0155 para `task_plan_reviews.tarefa_id` (referência
 --      lógica; o registro sobrevive ao ciclo de vida; evita acoplamento destrutivo em DELETEs).
 --   2) Idempotência by construction: o ALTER só é emitido quando a coluna NÃO existe
 --      (information_schema.COLUMNS); a KEY só quando NÃO existe (information_schema.STATISTICS).
@@ -23,7 +23,7 @@
 --      sem multipleStatements — SET/PREPARE/EXECUTE/DEALLOCATE precisam de marcador entre si.
 --      As variáveis de sessão (@col_exists/@sql) persistem na MESMA conexão da migration.
 --   4) Sem coluna espelho em `task_plan_reviews`: o vínculo é um-relação-muitos a partir do draft;
---      `materializado_em`/`consumido_em` (0153) já marcam o ciclo de vida do lado do draft.
+--      `materializado_em`/`consumido_em` (0155) já marcam o ciclo de vida do lado do draft.
 --
 -- ROLLBACK DOCUMENTADO (down — manual, fora do escopo)
 --   ALTER TABLE `subtarefas` DROP KEY `subtarefas_task_plan_review_id_idx`, DROP COLUMN `task_plan_review_id`;

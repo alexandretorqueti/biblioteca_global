@@ -15,7 +15,7 @@ import { applyScratchSchema, createScratchDatabase, createScratchPool, dropScrat
  *  - tabela NOVA puramente aditiva (`task_plan_reviews`), statement ÚNICO com breakpoint ausente é permitido só quando há um único statement (gate MigrationStatementBreakpoint); idempotência por CREATE TABLE IF NOT EXISTS;
  *  - colunas exatamente as da especificação: id bigint unsigned AI PK, tarefa_id NOT NULL (referência LÓGICA a tarefas — precedente 0119/0123/0136), analysis_execution_id varchar(200) NOT NULL, plano_do_analista JSON NOT NULL, plano_revisado JSON NULL, veredito ENUM('identico','alterado','skip','rejeitado') NULL até o parecer, modelo/provider/sessao_id identificadores do revisor, justificativas/motivo_rejeicao TEXT NULL, criado_em DATETIME DEFAULT CURRENT_TIMESTAMP, materializado_em/consumido_em DATETIME NULL;
  *  - UNIQUE KEY uk_task_plan_reviews_tarefa_execucao(tarefa_id, analysis_execution_id): segundo INSERT do MESMO par falha ER_DUP_ENTRY; outro analysis_execution_id na mesma tarefa é aceito; reexecução do DDL não duplica linha nem efeito colateral;
- *  - journal registra 0153 exatamente uma vez após 0152, idx==posição no array, `when` estritamente crescente E MAIOR que o watermark compartilhado de __drizzle_migrations nos dois folders (migrations do projeto e motor-v3/drizzle alimentam o mesmo banco do projeto — lição bloqueio 5385 / task-p2-989);
+ *  - journal registra 0155 exatamente uma vez após 0154, idx==posição no array, `when` estritamente crescente E MAIOR que o watermark compartilhado de __drizzle_migrations nos dois folders (migrations do projeto e motor-v3/drizzle alimentam o mesmo banco do projeto — lição bloqueio 5385 / task-p2-989);
  *  - rollback documentado executa limpo.
  */
 
@@ -46,7 +46,7 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     }
   })
 
-  it('2. journal registra 0153 uma única vez após 0152, idx==posição e when estritamente crescente', async () => {
+  it('2. journal registra 0155 uma única vez após 0154, idx==posição e when estritamente crescente', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as { entries: Array<{ idx: number; tag: string; version: string; when: number }> }
     const entries = journal.entries
     const mine = entries.filter(e => e.tag === TAG)
@@ -59,7 +59,7 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0155_'))).toEqual([`${TAG}.sql`])
+    expect(files.filter(f => f.startsWith(TAG.slice(0, 4) + '_'))).toEqual([`${TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }

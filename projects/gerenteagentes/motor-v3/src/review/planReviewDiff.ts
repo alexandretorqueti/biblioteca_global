@@ -1,12 +1,12 @@
 /**
  * Diff estruturado entre plano do analista e plano revisado + classificação de mudanças para calibração + formatação das mensagens de chat por veredito (funcionalidade 9 — revisao-de-plano-analista; tarefa task-p2-1402 plano-review-4-auditoria-metricas, subtarefa 2497).
  *
- * MÓDULO PURO (zero I/O): não abre conexão nem executa SQL nem publica em chat — apenas calcula e formata. O consumidor decide quando gravar (`task_plan_reviews`, colunas da migration 0155) e quando publicar no chat/history da tarefa.
+ * MÓDULO PURO (zero I/O): não abre conexão nem executa SQL nem publica em chat — apenas calcula e formata. O consumidor decide quando gravar (`task_plan_reviews`, colunas da migration 0157) e quando publicar no chat/history da tarefa.
  *
  * POR QUE EXISTE (entregáveis 1, 2 e 4 da descrição da tarefa)
  * Tornar a etapa observável e mensurável: o que o revisor mudou (diff estruturado added/removed/modified), quanto cada tipo de mudança custou/ocorrer `changeTypes` (fusão/divisão/adição/remoção/ajuste de escopo/critério — insumo dos contadores de calibração), e como a revisão aparece no chat da tarefa ("Plano revisado: N → M subtarefas…" / silêncio em 'identico' / aviso claro em 'skip'/'rejeitado').
  *
- * FORMATOS ACEITOS: os DOIS formatos de plano presentes no repositório — contrato JSON snake_case publicado (`analista.revisao_plano`, migration 0150: `subtarefas`, `acceptance_criteria`, `requirements_covered`, `depends_on`, `completion_kind`) e draft camelCase do persistAnalysis (`subtasks`, `acceptanceCriteria`, …). A normalização espelha a mesma projeção canônica usada por planReviewMaterialization.ts para decidir 'identico'.
+ * FORMATOS ACEITOS: os DOIS formatos de plano presentes no repositório — contrato JSON snake_case publicado (`analista.revisao_plano`, migration 0152: `subtarefas`, `acceptance_criteria`, `requirements_covered`, `depends_on`, `completion_kind`) e draft camelCase do persistAnalysis (`subtasks`, `acceptanceCriteria`, …). A normalização espelha a mesma projeção canônica usada por planReviewMaterialization.ts para decidir 'identico'.
  */
 
 import type { PlanReviewSkipReasonLocal } from './planReviewMaterialization.js'
@@ -55,7 +55,7 @@ export interface PlanReviewDiffModifiedItem {
   justificativa: string | null
 }
 
-/** Diff estruturado completo consumido pelo registro (`task_plan_reviews.diff_json`, migration 0155) e pelos contadores de calibração. */
+/** Diff estruturado completo consumido pelo registro (`task_plan_reviews.diff_json`, migration 0157) e pelos contadores de calibração. */
 export interface PlanReviewStructuredDiff {
   beforeCount: number
   afterCount: number
@@ -344,7 +344,7 @@ export function computePlanReviewDiff(analystPlan: unknown, revisedPlan: unknown
 }
 
 // ---------------------------------------------------------------------------
-// Assinatura durável de skip/rejeição (coluna task_plan_reviews.skip_assinatura VARCHAR(120), migration 0155)
+// Assinatura durável de skip/rejeição (coluna task_plan_reviews.skip_assinatura VARCHAR(120), migration 0157)
 // ---------------------------------------------------------------------------
 
 const ASSINATURA_MAX_BYTES = 120

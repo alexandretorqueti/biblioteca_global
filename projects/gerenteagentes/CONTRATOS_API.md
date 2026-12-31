@@ -626,7 +626,7 @@ objeto `task` do motor-detail passou a incluir `planReview` — o resumo da
 normalizado por `normalizarPlanReviewResumo` (`api/calibracao-revisao-plano.ts`).
 Alimenta o badge "plano revisado (n→m)" / "revisão de plano pulada" no detalhe
 da tarefa do Mapa de agentes. `null` quando a tarefa nunca foi revisada **ou**
-quando a tabela ainda não existe (banco pré-migration 0153) — a consulta é
+quando a tabela ainda não existe (banco pré-migration 0155) — a consulta é
 aditiva e degrada em silêncio, nunca derruba o detalhe. Shape:
 
 ```json
@@ -1341,7 +1341,7 @@ mudança que o revisor fez no plano e custo médio da sessão de revisão.
 
 **GET `/api/gerenteagentes/relatorios/calibracao-revisao-plano`**
 Roles: `admin`, `gerente`, `operador`. Agregação somente leitura de
-`task_plan_reviews` (migrations 0153 + campos de auditoria 0155), filtrando
+`task_plan_reviews` (migrations 0157 + campos de auditoria 0157), filtrando
 `veredito IS NOT NULL`. A SQL canônica e a agregação vivem no módulo puro
 `api/calibracao-revisao-plano.ts` (zero imports NestJS/DB/rede), mesma família
 de `calibracao-revisao.ts`; paridade travada por teste.
@@ -1355,7 +1355,7 @@ de `calibracao-revisao.ts`; paridade travada por teste.
 | (nenhum) | Todo o histórico, sem filtro de data (`periodo: { desde: null, ate: null }`). |
 
 Entrada inválida → `400` com mensagem PT-BR. Tabela ausente (banco
-pré-migration 0153) ou sem dados → estrutura **zerada** (`totalRevisoes: 0`,
+pré-migration 0155) ou sem dados → estrutura **zerada** (`totalRevisoes: 0`,
 percentuais `0`, `duracaoMediaMs: null`, arrays vazios), nunca `500`.
 
 ```json

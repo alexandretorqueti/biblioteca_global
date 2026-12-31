@@ -9,7 +9,7 @@
  * O que esta suíte trava (critérios de aceite da subtarefa):
  *  1. `materializeDraftForExecution` persiste TODAS as colunas de auditoria da
  *     migration 0157 (diff_json, subtarefas_antes/depois, skip_assinatura,
- *     duracao_ms, prompt_execucao_id) junto aos campos 0153, com o guard
+ *     duracao_ms, prompt_execucao_id) junto aos campos 0155, com o guard
  *     `veredito IS NULL` (nunca reabre parecer gravado);
  *  2. chat da tarefa: 1 mensagem `role='assistant'` em `alterado`, 0 em
  *     `identico`, 1 aviso em `skip` e em `rejeitado` — cada mensagem com o
@@ -42,9 +42,9 @@ import {
 } from './mysql-regression-support.js'
 
 const env = resolveMotorMySqlEnv()
-const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
-const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
+const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0156 = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
+const MIGRATION_0157 = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
 
 // DDLs fiéis às irmãs (persistAnalysis grava chat do analista; o fato canônico
 // da revisão vive em tarefa_eventos — mesma forma de block-wait-cancel-realtime).
@@ -259,9 +259,9 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
     await applyScratchDdlIdempotent(pool, [CHATS_DDL, TASK_EVENTS_DDL, CHECKPOINTS_DDL, ANALYST_SESSIONS_DDL, ...REALTIME_PROJECTION_SCRATCH_DDL, ...SUBTAREFAS_ALTERS])
-    await applyMigrationFile(MIGRATION_0153)
-    await applyMigrationFile(MIGRATION_0154)
     await applyMigrationFile(MIGRATION_0155)
+    await applyMigrationFile(MIGRATION_0156)
+    await applyMigrationFile(MIGRATION_0157)
   })
 
   afterAll(async () => {
@@ -269,7 +269,7 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
     if (admin && database) await dropScratchDatabase(admin, database).catch(() => undefined)
   })
 
-  it('(1a) alterado (fusao 2→1): todas as colunas 0155 persistidas + 1 chat + evento aplicado + projeção hist:<id>', async () => {
+  it('(1a) alterado (fusao 2→1): todas as colunas 0157 persistidas + 1 chat + evento aplicado + projeção hist:<id>', async () => {
     const registration = registerPlanReviewOutcome(revised(candidato(plan => {
       plan.subtarefas = [{
         seq: 1, titulo: 'Sub A+B (fundidas)', scope: 'Escopo único', acceptance_criteria: ['OK-A', 'OK-B'],
@@ -284,7 +284,7 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
     const { databaseId, result } = await runScenario('alterado', registration)
     expect(result).toMatchObject({ status: 'materialized', veredito: 'alterado', subtaskCount: 1 })
 
-    // --- 1) persistência das colunas de auditoria (0153 + 0155) ---
+    // --- 1) persistência das colunas de auditoria (0155 + 0157) ---
     const draft = await draftRowOf(databaseId)
     expect(String(draft.veredito)).toBe('alterado')
     expect(String(draft.modelo)).toBe('m-rev')

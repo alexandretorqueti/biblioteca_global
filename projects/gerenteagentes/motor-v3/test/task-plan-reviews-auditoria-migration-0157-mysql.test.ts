@@ -2,7 +2,7 @@
 // ---------------------------------------------------------------------------
 // plano-review-4-auditoria-metricas / subtarefa 2496 — regressão da migration
 // `0157_task_plan_reviews_auditoria_diff` (campos de auditoria/diff na tabela
-// EXISTENTE `task_plan_reviews`, criada pela 0153).
+// EXISTENTE `task_plan_reviews`, criada pela 0155).
 //
 // SUÍTE DE AMBIENTE: a metade MySQL roda contra servidor REAL do motor
 // (database scratch isolada; falha alto sem MySQL — sem skip silencioso),
@@ -12,18 +12,18 @@
 // describe próprio.
 //
 // O que a migration promete e este teste trava:
-//  - 0153 + 0155 aplicadas em sequência num MySQL scratch real criam as
+//  - 0155 + 0157 aplicadas em sequência num MySQL scratch real criam as
 //    EXATAS 6 colunas novas (`prompt_execucao_id`, `diff_json`,
 //    `subtarefas_antes`, `subtarefas_depois`, `skip_assinatura`,
 //    `duracao_ms`) + índice `idx_task_plan_reviews_criado_veredito`
 //    (criado_em, veredito) na tabela existente;
 //  - puramente aditiva: NENHUMA tabela nova (conjunto de tabelas inalterado
 //    antes/depois), nenhum DROP/UPDATE/DELETE no SQL efetivo;
-//  - idempotência (critério de aceite): reaplicar a 0155 pela segunda vez é
+//  - idempotência (critério de aceite): reaplicar a 0157 pela segunda vez é
 //    no-op — schema byte-a-byte idêntico (fingerprint de colunas + índices),
 //    dados preservados, sem erro;
 //  - journal: entrada idx 158, tag `0157_task_plan_reviews_auditoria_diff`,
-//    `when`=1798656485000 estritamente maior que o da 0154 E acima do
+//    `when`=1798656485000 estritamente maior que o da 0156 E acima do
 //    watermark do motor-v3/drizzle (lição bloqueio 5385 / task-p2-989);
 //  - as colunas novas aceitam o round-trip dos dados de auditoria
 //    (diff JSON, contagens n→m, assinatura de skip, duração, vínculo com
@@ -73,7 +73,7 @@ async function migrationStatements(file: string): Promise<string[]> {
 }
 
 /**
- * Aplica statements numa ÚNICA conexão (padrão 0154/0152: SET/PREPARE/EXECUTE
+ * Aplica statements numa ÚNICA conexão (padrão 0156/0154: SET/PREPARE/EXECUTE
  * dependem de variável de sessão — com pool, cada query pode cair em conexão
  * diferente e o @var se perde).
  */
@@ -125,13 +125,13 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect(statements.length).toBeGreaterThan(0)
 
     const joined = statements.join('\n')
-    // Sem tabela nova: a 0155 só toca a tabela EXISTENTE (entregável 5 da tarefa).
+    // Sem tabela nova: a 0157 só toca a tabela EXISTENTE (entregável 5 da tarefa).
     expect(joined).not.toMatch(/CREATE\s+TABLE/i)
     // Rollback vive apenas em comentário (cabeçalho) — SQL efetivo nunca DROPa.
     for (const st of statements) {
       expect(st).not.toMatch(/\bDROP\b|\bUPDATE\b|\bDELETE\b/i)
     }
-    // Idempotência by construction (padrão 0154/0028/0065/0083): cada ação é
+    // Idempotência by construction (padrão 0156/0028/0065/0083): cada ação é
     // guardada por information_schema + PREPARE/EXECUTE.
     expect(joined).toMatch(/information_schema\.COLUMNS/i)
     expect(joined).toMatch(/information_schema\.STATISTICS/i)
@@ -153,7 +153,7 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect(raw).toContain('ROLLBACK DOCUMENTADO')
   })
 
-  it('2. journal registra 0155 uma única vez após 0154, idx==posição, when estritamente crescente', async () => {
+  it('2. journal registra 0157 uma única vez após 0156, idx==posição, when estritamente crescente', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as {
       entries: Array<{ idx: number; tag: string; version: string; when: number; breakpoints: boolean }>
     }
@@ -164,13 +164,13 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect(mine[0].idx).toBe(entries.indexOf(mine[0]))
     const prev = entries[entries.indexOf(mine[0]) - 1]!
     expect(prev.tag).toBe('0156_subtarefas_task_plan_review_id')
-    // `when` estritamente maior que o da 0154 (exigência do aceite).
+    // `when` estritamente maior que o da 0156 (exigência do aceite).
     expect(mine[0].when).toBeGreaterThan(prev.when)
     expect(entries.every((e, i) => i === 0 || e.when > entries[i - 1]!.when)).toBe(true)
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0157_'))).toEqual([`${TAG}.sql`])
+    expect(files.filter(f => f.startsWith(TAG.slice(0, 4) + '_'))).toEqual([`${TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }
@@ -187,16 +187,16 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
 })
 
 // ---------------------------------------------------------------------------
-// Metade MySQL real — 0153 + 0155 aplicadas, idempotência e índice
+// Metade MySQL real — 0155 + 0157 aplicadas, idempotência e índice
 // ---------------------------------------------------------------------------
 
-describe(`migration ${TAG} — contra MySQL real aplicando 0153 + 0155 (suíte de ambiente)`, () => {
+describe(`migration ${TAG} — contra MySQL real aplicando 0155 + 0157 (suíte de ambiente)`, () => {
   beforeAll(async () => {
     const created = await createScratchDatabase(env as MotorMySqlEnv)
     database = created.database
     admin = created.admin
     pool = createScratchPool(env, database)
-    // Estado PRÉ-0155: tabela criada pela 0153 (statement único, CREATE TABLE IF NOT EXISTS).
+    // Estado PRÉ-0157: tabela criada pela 0155 (statement único, CREATE TABLE IF NOT EXISTS).
     await applyStatementsViaSingleConnection(pool, await migrationStatements(MIGRATION_0153_FILE))
   })
 
@@ -205,7 +205,7 @@ describe(`migration ${TAG} — contra MySQL real aplicando 0153 + 0155 (suíte d
     if (admin) await dropScratchDatabase(admin, database).catch(() => undefined)
   })
 
-  it('4. pré-0155: as 6 colunas e o índice NÃO existem ainda (o diff é atribuível à 0155)', async () => {
+  it('4. pré-0157: as 6 colunas e o índice NÃO existem ainda (o diff é atribuível à 0157)', async () => {
     const [cols] = await pool!.query<RowDataPacket[]>(
       `SELECT COUNT(*) AS n FROM information_schema.columns
        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME IN ('prompt_execucao_id','diff_json','subtarefas_antes','subtarefas_depois','skip_assinatura','duracao_ms')`,
@@ -220,7 +220,7 @@ describe(`migration ${TAG} — contra MySQL real aplicando 0153 + 0155 (suíte d
     expect(Number(idx[0].n)).toBe(0)
   })
 
-  it('5. aplicação da 0155 cria as 6 colunas exatas + índice (criado_em, veredito), sem tabela nova', async () => {
+  it('5. aplicação da 0157 cria as 6 colunas exatas + índice (criado_em, veredito), sem tabela nova', async () => {
     const tablesBefore = await tableNames()
     await applyStatementsViaSingleConnection(pool!, await migrationStatements(MIGRATION_0155_FILE))
     const tablesAfter = await tableNames()
@@ -306,7 +306,7 @@ describe(`migration ${TAG} — contra MySQL real aplicando 0153 + 0155 (suíte d
     expect(aggRows).toEqual([['alterado', 1], ['identico', 1], ['skip', 1]])
   })
 
-  it('7. idempotência (critério de aceite): reaplicar a 0155 não erro, não duplica e não muda nada', async () => {
+  it('7. idempotência (critério de aceite): reaplicar a 0157 não erro, não duplica e não muda nada', async () => {
     const colsBefore = await columnFingerprint()
     const idxBefore = await indexFingerprint()
     const tablesBefore = await tableNames()
@@ -327,7 +327,7 @@ describe(`migration ${TAG} — contra MySQL real aplicando 0153 + 0155 (suíte d
     expect(Number(rows[0].n)).toBe(3)
   })
 
-  it('8. rollback documentado executa limpo e a 0155 reaplica por cima (ida-e-volta seguro)', async () => {
+  it('8. rollback documentado executa limpo e a 0157 reaplica por cima (ida-e-volta seguro)', async () => {
     // Exatamente o down documentado no cabeçalho da migration.
     await pool!.query(
       `ALTER TABLE \`${TABLE}\` DROP KEY \`${INDEX}\`,

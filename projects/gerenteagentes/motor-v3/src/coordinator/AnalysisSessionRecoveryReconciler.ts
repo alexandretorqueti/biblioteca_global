@@ -376,7 +376,7 @@ export class AnalysisSessionRecoveryReconciler {
       if (materialized) {
         await this.config.publishTaskReady(task.taskId, executionId, materialization?.subtaskCount ?? outcome.subtasks.length)
       } else if (planReviewOff) {
-        // Flag desligada (migration 0156): materialização direta já ocorreu na
+        // Flag desligada (migration 0158): materialização direta já ocorreu na
         // persistAnalysis — anunciar ready com a contagem do plano do analista,
         // exatamente como o comportamento pré-funcionalidade desta subtarefa.
         await this.config.publishTaskReady(task.taskId, executionId, outcome.subtasks.length)

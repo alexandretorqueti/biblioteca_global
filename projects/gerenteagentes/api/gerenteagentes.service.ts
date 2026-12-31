@@ -3289,7 +3289,7 @@ export class GerenteAgentesService {
    * Mesma família de `listarCalibracaoRevisao`: a SQL canônica e a agregação
    * vivem no módulo puro (`calibracao-revisao-plano.ts`, paridade travada por
    * teste); aqui só resolve o período, executa uma consulta e monta o
-   * relatório. Leitura pura: tabela ausente (banco pré-migration 0153) ou sem
+   * relatório. Leitura pura: tabela ausente (banco pré-migration 0155) ou sem
    * dados responde estrutura zerada, nunca 500. Período inválido → 400 com
    * mensagem PT-BR.
    */
@@ -3310,7 +3310,7 @@ export class GerenteAgentesService {
       rows = resultado as unknown as TaskPlanReviewRow[];
     } catch (err) {
       if (GerenteAgentesService.ehTabelaAusente(err)) {
-        // Banco pré-migration 0153: relatório zerado com o período ecoado.
+        // Banco pré-migration 0155: relatório zerado com o período ecoado.
         return montarRelatorioCalibracaoRevisaoPlano([], periodo);
       }
       throw err;
@@ -5315,7 +5315,7 @@ export class GerenteAgentesService {
       // Revisão de plano (funcionalidade 9, task-p2-1402/2499): resumo da
       // última linha de `task_plan_reviews` da tarefa para o badge
       // "plano revisado (n→m)" / "revisão pulada" no detalhe. Consulta
-      // ADITIVA com degradação segura: sem tabela (pré-migration 0153), sem
+      // ADITIVA com degradação segura: sem tabela (pré-migration 0155), sem
       // registro ou falha de leitura → planReview = null (nunca 500 — a
       // revisão é opcional por design/fail-open).
       let planReview: TaskPlanReviewResumoDetalhe | null = null;
@@ -5732,7 +5732,7 @@ export class GerenteAgentesService {
   // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
   // task-p2-1403/2518)
   //
-  // `projeto_motor_config.plan_review_enabled` (migration 0156): 0 = fluxo
+  // `projeto_motor_config.plan_review_enabled` (migration 0158): 0 = fluxo
   // pré-funcionalidade (materialização direta das subtarefas); 1 = o plano do
   // analista passa por um revisor antes da materialização. O Motor lê a flag
   // UMA vez por análise, sem cache — ligar/desligar vale para a próxima
@@ -5749,7 +5749,7 @@ export class GerenteAgentesService {
   /**
    * Lê a flag de revisão de plano do projeto (join via projetos_captados.slug
    * — mesmo caminho que o Motor lê). Sem linha de config = false (o default
-   * da migration 0156); nunca 404 na leitura, para a tela abrir o projeto e
+   * da migration 0158); nunca 404 na leitura, para a tela abrir o projeto e
    * mostrar o estado real.
    */
   async getPlanReviewConfig(projectKey: string): Promise<{ projectKey: string; planReviewEnabled: boolean }> {

@@ -3,7 +3,7 @@
  * tarefa task-p2-1402 plano-review-4-auditoria-metricas, subtarefa 2499).
  *
  * Responde: *"a etapa de revisão de plano se paga?"* — agregados por período de
- * `task_plan_reviews` (migration 0153 + campos de auditoria da migration 0155):
+ * `task_plan_reviews` (migration 0157 + campos de auditoria da migration 0157):
  * totais por veredito (`identico`/`alterado`/`skip`/`rejeitado`) com percentuais,
  * duração média das sessões/execuções de revisão, distribuição dos tipos de
  * mudança extraídos de `diff_json.changeTypes` e quebra por modelo/provider.
@@ -94,7 +94,7 @@ export interface TaskPlanReviewRow {
 export type TaskPlanReviewResumoDetalhe = { [key: string]: unknown };
 
 // ---------------------------------------------------------------------------
-// SQL canônica (lê apenas colunas que existem desde a migration 0153 — funciona em banco pré-0155)
+// SQL canônica (lê apenas colunas que existem desde a migration 0157 — funciona em banco pré-0157)
 // ---------------------------------------------------------------------------
 
 /** Agregados por período sobre `task_plan_reviews`; placeholders ? preenchidos pelo chamador quando há filtro temporal. */
@@ -292,7 +292,7 @@ export const COLUNAS_PLAN_REVIEW_RESUMO = [
   'skip_assinatura AS skipAssinatura', 'justificativas', 'duracao_ms AS duracaoMs', 'criado_em AS criadoEm',
 ].join(', ');
 
-/** Vereditos aceitos na agregação (espelha o enum da migration 0153). */
+/** Vereditos aceitos na agregação (espelha o enum da migration 0157). */
 const VEREDITOS_CONHECIDOS = new Set<string>(['identico', 'alterado', 'skip', 'rejeitado']);
 
 interface AcumuladorVereditos {

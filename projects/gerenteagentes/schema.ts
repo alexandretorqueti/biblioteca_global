@@ -177,7 +177,7 @@ export const projetoMotorConfig = mysqlTable("projeto_motor_config", {
   /** Timeout por projeto da auditoria pós-deploy (migration 0139).
    *  NULL = default do Motor (MOTOR_POSTDEPLOY_TIMEOUT_MS, hoje 900s). */
   postdeployTimeoutMs: bigint("postdeploy_timeout_ms", { mode: "number" }),
-  /** Flag da etapa de revisão de plano do analista (migration 0156, funcionalidade 9).
+  /** Flag da etapa de revisão de plano do analista (migration 0158, funcionalidade 9).
    *  false (default) = fluxo pré-funcionalidade: materialização direta das subtarefas.
    *  true = draft → sessão MONITOR → parecer → materialização condicionada.
    *  Lida uma vez por análise pelo Motor, sem cache — ligar/desligar vale sem redeploy. */

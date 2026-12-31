@@ -145,7 +145,7 @@ describe('resolverPeriodoCalibracaoPlano — validação do intervalo', () => {
   });
 });
 
-describe('SQL canônica — paridade com o contrato da migration 0153/0155', () => {
+describe('SQL canônica — paridade com o contrato da migration 0157/0157', () => {
   const normalizar = (s: string) => s.replace(/\s+/g, ' ').trim();
 
   it('SELECT base cobre todas as colunas de auditoria consumidas e filtra vereditos nulos', () => {

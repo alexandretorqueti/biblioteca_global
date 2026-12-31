@@ -9,7 +9,7 @@ Legenda de blocos (tarefas que produziram cada parte):
 | 1 | task-p2-1398 (plano-review-runner) | `PlanReviewRunner` + lease/capacidade da fase `plan_review` |
 | 2 | task-p2-1400 (plano-review-draft-materializacao) | draft em `task_plan_reviews` + materialização condicionada ao parecer |
 | 3 | task-p2-1402 (plano-review-auditoria-metricas) | auditoria/diff/métricas (`prompt_execucao_id`, `diff_json`, chat, endpoint de calibração) |
-| Rollout | task-p2-1403 (plano-review-5-flag-spec-e2e) | flag por projeto `plan_review_enabled` (migration 0156), painel na tela, zero impacto com flag off, esta spec, regressão E2E e checklist final |
+| Rollout | task-p2-1403 (plano-review-5-flag-spec-e2e) | flag por projeto `plan_review_enabled` (migration 0158), painel na tela, zero impacto com flag off, esta spec, regressão E2E e checklist final |
 
 ## 1. Problema
 
@@ -57,11 +57,11 @@ O revisor devolve o plano COMPLETO no mesmo schema recebido (§3). Antes de qual
 
 ### 2.4 Materialização condicionada ao parecer
 
-- `materializeDraftForExecution()` (`MySqlTaskCoordinatorRepository.ts`, extração 1:1 do bloco plan que existia no antigo caminho): mesma ordem de escrita/mesmos eventos da pré-funcionalidade (INSERTs de subtarefas pending + completion_kind_inferred + UPDATE depends_on + tarefas.plan_coverage + realtime subtask.created ×N), mais: vínculo `subtarefas.task_plan_review_id` (§5, migration 0154), `UPDATE task_plan_reviews SET materializado_em=NOW(), consumido_em=NOW() WHERE id=? AND materializado_em IS NULL`, chat por veredito (§6) e fato canônico em `tarefa_eventos` projetado como history.entry.created.
+- `materializeDraftForExecution()` (`MySqlTaskCoordinatorRepository.ts`, extração 1:1 do bloco plan que existia no antigo caminho): mesma ordem de escrita/mesmos eventos da pré-funcionalidade (INSERTs de subtarefas pending + completion_kind_inferred + UPDATE depends_on + tarefas.plan_coverage + realtime subtask.created ×N), mais: vínculo `subtarefas.task_plan_review_id` (§5, migration 0158), `UPDATE task_plan_reviews SET materializado_em=NOW(), consumido_em=NOW() WHERE id=? AND materializado_em IS NULL`, chat por veredito (§6) e fato canônico em `tarefa_eventos` projetado como history.entry.created.
 - **Idempotência**: UNIQUE (`tarefa_id`,`analysis_execution_id`) na linha do draft; replay/retentativa com o mesmo analysis_execution_id reaproveita o draft (`plan_draft_reused`) e não abre segunda revisão quando o parecer já está PERSISTIDO ou a linha já foi materializada (`readPlanReviewDraftState`; evento `plan_review_reused`). Draft SEM parecer (crash antes/durante a primeira revisão) ainda é revisado normalmente — é a primeira revisão, não repetição.
 - A virada para `ready` só acontece depois da materialização; falha na materialização ⇒ draft permanece não-materializado (rollback total da transação do repositório) e a análise nunca se perde.
 
-## 3. Contrato JSON do plano (migration 0150)
+## 3. Contrato JSON do plano (migration 0158)
 
 Publicado como versão 1 do contrato `analista.revisao_plano` em `prompts_contratos_versoes.schema_json`. Campos obrigatórios na raiz: `subtarefas`, `requirements`, `coverage`, `estrategia`, `resumo_alteracoes`.
 
@@ -126,7 +126,7 @@ Migration `0156_subtarefas_task_plan_review_id.sql`: vínculo draft⇄subtarefas
 
 ### 6.3 Endpoint/módulos de calibração do plano
 
-- Módulo PURO `api/calibracao-revisao-plano.ts`: SQL canônica `CALIBRACAO_REVISAO_PLANO_SQL_BASE` (lê só colunas existentes desde 0153 — funciona em banco pré-0155), filtros de período, agregação por tipo de mudança/modelo/provider e normalização testável com fixture (`montarSqlCalibracaoRevisaoPlano`, `montarRelatorioCalibracaoRevisaoPlano`). Tenant-scoping implícito na conexão por projeto (mesmo padrão de `calibracao-modelos.ts`).
+- Módulo PURO `api/calibracao-revisao-plano.ts`: SQL canônica `CALIBRACAO_REVISAO_PLANO_SQL_BASE` (lê só colunas existentes desde 0157 — funciona em banco pré-0157), filtros de período, agregação por tipo de mudança/modelo/provider e normalização testável com fixture (`montarSqlCalibracaoRevisaoPlano`, `montarRelatorioCalibracaoRevisaoPlano`). Tenant-scoping implícito na conexão por projeto (mesmo padrão de `calibracao-modelos.ts`).
 - Rota HTTP: `GET /gerenteagentes/relatorios/calibracao-revisao-plano?dias|desde|ate` (`gerenteagentes.controller.ts` → service). Contrato documentado em `projects/gerenteagentes/CONTRATOS_API.md`.
 - Doc irmã para a revisão de SUBTAREFAS (penalidades × desfecho real): `docs/CALIBRACAO-REVISAO-METRICAS.md` + módulo `api/calibracao-revisao.ts` — referência de estilo que este bloco seguiu.
 
@@ -142,7 +142,7 @@ Migration `0158_plan_review_enabled.sql`: coluna aditiva idempotente `projeto_mo
 
 ### Semântica OFF/null (flag desligada)
 
-Fluxo IDÊNTICO ao pré-funcionalidade: nenhuma query extra, nenhum estado novo, nenhuma sessão de revisão. Especificamente (`TaskCoordinator`, branch `planReviewOff`): NÃO invoca o runner, NÃO lê estado de draft, NÃO grava evento plan_review_*, chama `persistAnalysis(..., { planReviewEnabled: false })` = materialização direta das subtarefas na MESMA transação (zero linhas em task_plan_reviews), e NÃO chama materializeDraftForExecution (seria query extra sem efeito). Prova travada por teste dedicado: `test/plan-review-flag-off-zero-impact.test.ts` (runner espião com zero chamadas + eventos zero para flag=false e flag=null; fakes/método ausente/leitura que lança mantêm o fluxo vigente; flag=true mantém rascunho→runner→parecer idêntico à feat) e suíte MySQL real `test/plan-review-flag-persist-direct-mysql.test.ts`. Migração 0156 coberta por `test/plan-review-flag-migration-0158-mysql.test.ts`.
+Fluxo IDÊNTICO ao pré-funcionalidade: nenhuma query extra, nenhum estado novo, nenhuma sessão de revisão. Especificamente (`TaskCoordinator`, branch `planReviewOff`): NÃO invoca o runner, NÃO lê estado de draft, NÃO grava evento plan_review_*, chama `persistAnalysis(..., { planReviewEnabled: false })` = materialização direta das subtarefas na MESMA transação (zero linhas em task_plan_reviews), e NÃO chama materializeDraftForExecution (seria query extra sem efeito). Prova travada por teste dedicado: `test/plan-review-flag-off-zero-impact.test.ts` (runner espião com zero chamadas + eventos zero para flag=false e flag=null; fakes/método ausente/leitura que lança mantêm o fluxo vigente; flag=true mantém rascunho→runner→parecer idêntico à feat) e suíte MySQL real `test/plan-review-flag-persist-direct-mysql.test.ts`. Migração 0158 coberta por `test/plan-review-flag-migration-0158-mysql.test.ts`.
 
 ## 8. Regressão ponta a ponta e checklist de aceite (rollout 5/5)
 
@@ -154,11 +154,11 @@ Checklist dos critérios cobertos POR ESTA SPEC:
 | --- | --- |
 | Prompt em banco sem fallback + auditoria prompts_execucoes | §2.1; testes `plan-review-prompt-resolver.test.ts`, suíte MySQL da feat |
 | Cadeia MONITOR sem hardcode/exclusão do planejador | §2.2; `test/plan-review-runner-chain.test.ts` |
-| Contrato JSON 0150 validado antes de materializar (§3/§4) | §2.3; `test/plan-review-response.test.ts`, `test/plan-review-validation-invariants.test.ts` |
-| capacity_wait durável phase plan_review × fail-open sem promover modelo em parede (§4) | §4; migrations 0152; `test/plan-review-runner-capacity.test.ts`, `test/plan-review-runner-failopen.test.ts`, `test/plan-review-capacity-lease-mysql-regression.test.ts` |
+| Contrato JSON 0158 validado antes de materializar (§3/§4) | §2.3; `test/plan-review-response.test.ts`, `test/plan-review-validation-invariants.test.ts` |
+| capacity_wait durável phase plan_review × fail-open sem promover modelo em parede (§4) | §4; migrations 0158; `test/plan-review-runner-capacity.test.ts`, `test/plan-review-runner-failopen.test.ts`, `test/plan-review-capacity-lease-mysql-regression.test.ts` |
 | Cota limite_revisoes bucket review+plan_review (§5) | §5; contagem ProviderCapacity L219–243; mesmos testes acima |
-| Auditoria/diff/chat/métricas (§6) | §6; migrations 0153–0155, endpoint calibração-plano + specs dedicadas (`calibracao-revisao-plano.spec.ts`) |
-| Flag on/off com zero impacto comprovado quando OFF (§7) | §7; migration 0156 + três suítes da feat (off-zero-impact, persist-direct, flag-migration) |
+| Auditoria/diff/chat/métricas (§6) | §6; migrations 0157–0157, endpoint calibração-plano + specs dedicadas (`calibracao-revisao-plano.spec.ts`) |
+| Flag on/off com zero impacto comprovado quando OFF (§7) | §7; migration 0158 + três suítes da feat (off-zero-impact, persist-direct, flag-migration) |
 
 ### 8.1 Aceite final — checklist versionado (subtarefa 5 · subtask 2521)
 

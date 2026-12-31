@@ -1,6 +1,6 @@
 /**
  * task-p2-1403 (funcionalidade revisao-de-plano-analista), subtarefa 2517 —
- * REGRESSÃO DE ZERO EFEITO com a flag por projeto DESLIGADA (migration 0156,
+ * REGRESSÃO DE ZERO EFEITO com a flag por projeto DESLIGADA (migration 0158,
  * `projeto_motor_config.plan_review_enabled` default 0).
  *
  * Critério de aceite travado aqui (entregável 1 / "flag desligada prova

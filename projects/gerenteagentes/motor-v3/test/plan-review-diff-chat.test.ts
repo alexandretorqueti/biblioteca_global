@@ -43,7 +43,7 @@ function revisedSnakeValida(subs: Array<{ seq: number; titulo?: string; scope?: 
 /** Plano do analista como objeto raiz camelCase {subtasks} — MESMO conteúdo dos fixtures snake/camel existentes. */
 const ANALYST_CAMEL_PLAN = (): Record<string, unknown> => ({ subtasks: JSON.parse(JSON.stringify(ANALYST_OUTCOME().subtasks)), coverage: {} })
 
-/** Espelho snake_case do contrato dos 3 itens de ANALYST_OUTCOME — mesmo conteúdo em formato contrato (migration 0150). */
+/** Espelho snake_case do contrato dos 3 itens de ANALYST_OUTCOME — mesmo conteúdo em formato contrato (migration 0152). */
 function contractSub(seq: number): Record<string, unknown> {
   const base = ANALYST_OUTCOME().subtasks.find(s => s.seq === seq)
   if (!base) throw new Error(`fixture sem sub ${seq}`)
@@ -318,7 +318,7 @@ describe('formatPlanReviewChatMessage', () => {
 // registerPlanReviewOutcome — saída enriquecida (auditoria/calibração) sem quebrar contratos existentes
 // ---------------------------------------------------------------------------
 
-describe('registerPlanReviewOutcome — campos de auditoria/calibração (migration 0155)', () => {
+describe('registerPlanReviewOutcome — campos de auditoria/calibração (migration 0157)', () => {
   it("'alterado': popula diffJson/diff/subtarefasAntes/subtarefasDepois + justificativas agregadas", () => {
     // Candidato VÁLIDO (escopo não vazio + ≥1 entregável por sub): a única mudança estrutural sobre o contexto é o completion_kind da sub 2.
     const candidato = revisedSnakeValida([

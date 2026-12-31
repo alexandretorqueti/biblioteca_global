@@ -21,8 +21,8 @@
 //    cabeçalho roda em MySQL real e restaura o schema pré-migration;
 //  - default 0: linha criada após a migration nasce desligada (fluxo
 //    pré-funcionalidade é o default para todo projeto existente);
-//  - journal: entrada idx 159, tag `0158_plan_review_enabled`, when estritamente
-//    acima da 0155 e do watermark motor-v3/drizzle (lição bloqueio 5385).
+//  - journal: entrada idx 157, tag `0158_plan_review_enabled`, when estritamente
+//    acima da 0157 e do watermark motor-v3/drizzle (lição bloqueio 5385).
 // ---------------------------------------------------------------------------
 import { readFile, readdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -44,7 +44,7 @@ const TAG = '0158_plan_review_enabled'
 const TABLE = 'projeto_motor_config'
 const COLUMN = 'plan_review_enabled'
 
-/** Estado PRÉ-0156 de `projeto_motor_config` (espelha o DDL do scratch
+/** Estado PRÉ-0158 de `projeto_motor_config` (espelha o DDL do scratch
  *  padrão — mysql-regression-support.ts — sem a coluna da flag; FK removida
  *  como na redução canônica do scratch). */
 const PRE_MIGRATION_DDL = `CREATE TABLE \`projeto_motor_config\` (
@@ -87,7 +87,7 @@ async function migrationStatements(file: string): Promise<string[]> {
 }
 
 /**
- * Aplica statements numa ÚNICA conexão (padrão 0154/0155: SET/PREPARE/EXECUTE
+ * Aplica statements numa ÚNICA conexão (padrão 0156/0157: SET/PREPARE/EXECUTE
  * dependem de variável de sessão — com pool, cada query pode cair em conexão
  * diferente e o @var se perde).
  */
@@ -143,13 +143,13 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect((raw.match(new RegExp('ADD COLUMN `' + COLUMN + '`', 'g')) ?? []).length).toBe(1)
     // Tipo/not-null/default exigidos pela especificação (flag binária, nunca NULL, default desligado).
     expect(joined).toMatch(/tinyint\(1\) NOT NULL DEFAULT 0/i)
-    // Cabeçalho documenta down e o desvio de numeração (0155 ocupada na feat → 0156).
+    // Cabeçalho documenta down e o desvio de numeração (0157 ocupada na feat → 0158).
     expect(raw).toContain('ROLLBACK DOCUMENTADO')
     expect(raw).toContain(DOWN_SQL.replace(/\\`/g, '`'))
     expect(raw).toContain('próximo número livre')
   })
 
-  it('2. journal registra 0156 uma única vez após 0155, idx==posição, when estritamente crescente', async () => {
+  it('2. journal registra 0158 uma única vez após 0157, idx==posição, when estritamente crescente', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as {
       entries: Array<{ idx: number; tag: string; version: string; when: number; breakpoints: boolean }>
     }
@@ -165,10 +165,10 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0158_'))).toEqual([`${TAG}.sql`])
-    // 0155 continua presente e única (a spec pedia "0155", mas 0155 está ocupada
-    // pela entrega da tarefa 1402 — desvio registrado no cabeçalho da migration).
-    expect(files.filter(f => f.startsWith('0157_'))).toEqual(['0157_task_plan_reviews_auditoria_diff.sql'])
+    expect(files.filter(f => f.startsWith(TAG.slice(0, 4) + '_'))).toEqual([`${TAG}.sql`])
+    // A irmã anterior `0157_task_plan_reviews_auditoria_diff` continua presente e é o único arquivo com o prefixo dela.
+    const AUDIT_TAG = '0157_task_plan_reviews_auditoria_diff'
+    expect(files.filter(f => f.startsWith(AUDIT_TAG.slice(0, 4) + '_'))).toEqual([`${AUDIT_TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }

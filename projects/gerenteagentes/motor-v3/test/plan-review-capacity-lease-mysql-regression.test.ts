@@ -37,7 +37,7 @@ import {
  *    `task_runtime_facts.capacity_wait_phase` passa a aceitar 'plan_review'
  *    (estado pré-migration REJEITA o valor; pós-migration ACEITA);
  *  - (M2) reexecução é no-op (idempotência declarada no header do arquivo);
- *  - (M3) journal: 0152 uma única vez após 0151, idx==posição, `when`
+ *  - (M3) journal: 0154 uma única vez após 0153, idx==posição, `when`
  *    estritamente crescente e acima do watermark compartilhado de
  *    __drizzle_migrations (lição do bloqueio 5385 / task-p2-989);
  *  - (C1) lease vivo phase='plan_review' (registerPlanReviewLease) OCUPA vaga:
@@ -141,7 +141,7 @@ describe('migration 0154 — arquivo, journal e watermark (sem MySQL)', () => {
     }
   })
 
-  it('(M3b) journal: 0152 uma única vez após 0151, idx==posição, when estritamente crescente', async () => {
+  it('(M3b) journal: 0154 uma única vez após 0153, idx==posição, when estritamente crescente', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as {
       entries: Array<{ idx: number; tag: string; version: string; when: number }>
     }
@@ -156,7 +156,7 @@ describe('migration 0154 — arquivo, journal e watermark (sem MySQL)', () => {
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0154_'))).toEqual([`${TAG}.sql`])
+    expect(files.filter(f => f.startsWith(TAG.slice(0, 4) + '_'))).toEqual([`${TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }
@@ -198,7 +198,7 @@ describe('plan_review — infra de cota/lease contra MySQL real (suíte de ambie
   })
 
   // ---------------------------------------------------------------------
-  // Migration 0152 no clone real
+  // Migration 0154 no clone real
   // ---------------------------------------------------------------------
 
   async function columnType(): Promise<string> {
@@ -223,11 +223,11 @@ describe('plan_review — infra de cota/lease contra MySQL real (suíte de ambie
     )
   }
 
-  it('(M1) pré-migration o ENUM rejeita plan_review; aplicada a 0152 o clone REAL aceita', async () => {
+  it('(M1) pré-migration o ENUM rejeita plan_review; aplicada a 0154 o clone REAL aceita', async () => {
     await pool!.query(
-      `INSERT INTO tarefas (id, projeto_id, titulo, external_id) VALUES (9501, 1, 'tarefa migration', 'task-0152')`,
+      `INSERT INTO tarefas (id, projeto_id, titulo, external_id) VALUES (9501, 1, 'tarefa migration', 'task-0154')`,
     )
-    // Estado PRÉ-migration (ENUM antigo, como na base antes da 0152).
+    // Estado PRÉ-migration (ENUM antigo, como na base antes da 0154).
     await setEnum(ENUM_OLD)
     expect(await columnType()).toBe(ENUM_OLD)
     await expect(insertFactWithPhase('plan_review')).rejects.toThrow()
@@ -246,7 +246,7 @@ describe('plan_review — infra de cota/lease contra MySQL real (suíte de ambie
     expect(rows[0]?.phase).toBe('plan_review')
   })
 
-  it('(M2) reexecução da 0152 é no-op idempotente', async () => {
+  it('(M2) reexecução da 0154 é no-op idempotente', async () => {
     for (const statement of await migrationStatements()) {
       await pool!.query(statement)
     }

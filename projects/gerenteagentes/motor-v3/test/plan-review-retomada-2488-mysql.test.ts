@@ -40,11 +40,11 @@ import {
 } from './mysql-regression-support.js'
 
 const env = resolveMotorMySqlEnv()
-const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
+const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0156 = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
 // task-p2-1402/2498 — a materialização grava agora as colunas de auditoria e o
-// fato canônico (tarefa_eventos); 0155 + DDL de eventos entram no scratch.
-const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
+// fato canônico (tarefa_eventos); 0157 + DDL de eventos entram no scratch.
+const MIGRATION_0157 = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
 
 const TASK_EVENTS_DDL = `CREATE TABLE IF NOT EXISTS \`tarefa_eventos\` (
   \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -173,7 +173,7 @@ describe('idempotência/retomada do ciclo draft→parecer→materialização (ta
     await applyScratchSchema(pool)
     await applyFeatureContextScratchSchema(pool)
     await applyScratchDdlIdempotent(pool, [CHATS_DDL, TASK_EVENTS_DDL, CHECKPOINTS_DDL, ANALYST_SESSIONS_DDL, ...REALTIME_PROJECTION_SCRATCH_DDL, ...SUBTAREFAS_ALTERS])
-    for (const file of [MIGRATION_0153, MIGRATION_0154, MIGRATION_0155]) {
+    for (const file of [MIGRATION_0155, MIGRATION_0156, MIGRATION_0157]) {
       const sql = await readFile(file, 'utf8')
       const statements = sql.split('--> statement-breakpoint').map(s => s.trim()).filter(Boolean)
       const connection = await pool.getConnection()

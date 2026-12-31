@@ -228,7 +228,7 @@ export interface TaskCoordinatorRepository {
   releaseAnalysisClaim(taskId: string, executionId: string): Promise<void>
   /**
    * task-p2-1403/2517 — `opts.planReviewEnabled === false` (flag `projeto_motor_config.
-   * plan_review_enabled` lida UMA vez por análise pelo chamador, migration 0156) faz o
+   * plan_review_enabled` lida UMA vez por análise pelo chamador, migration 0158) faz o
    * ramo 'plan' seguir o caminho PRÉ-FUNCIONALIDADE: materialização direta das
    * subtarefas do analista na MESMA transação, zero linhas em `task_plan_reviews`,
    * zero eventos plan_review_*. Omitido/true = fluxo vigente da feat (draft →
@@ -242,7 +242,7 @@ export interface TaskCoordinatorRepository {
     opts?: { planReviewEnabled?: boolean | null },
   ): Promise<void>
   /**
-   * task-p2-1403/2517 — flag por projeto da etapa de revisão de plano (migration 0156).
+   * task-p2-1403/2517 — flag por projeto da etapa de revisão de plano (migration 0158).
    * Lida pelo coordinator UMA vez por análise (sem cache — ligar/desligar na tela vale
    * para a próxima análise sem redeploy). `true` = revisor ligado; `false` = caminho
    * pré-funcionalidade; `null` = projeto sem linha de config (default 0 ⇒ tratado como
@@ -665,7 +665,7 @@ export class TaskCoordinator {
       // materialização condicionada logo após o draft — veredito algum (runner
       // ausente/sem projeto) mantém o comportamento pós-2485: draft sem materializar.
       let planRegistration: PlanReviewRegistration | null = null
-      // task-p2-1403/2517 — FLAG POR PROJETO da revisão de plano (migration 0156, leitura
+      // task-p2-1403/2517 — FLAG POR PROJETO da revisão de plano (migration 0158, leitura
       // única por análise aqui no coordinator/start — sem cache). false/null ⇒ caminho
       // PRÉ-FUNCIONALIDADE: nenhuma leitura de draft, nenhum PlanReviewRunner, nenhum
       // evento plan_review_*, materialização direta na persistAnalysis. Método ausente
@@ -1084,7 +1084,7 @@ export class TaskCoordinator {
    * (UMA vez por análise). Repositório sem o método (fakes legados) e falhas de
    * leitura retornam `undefined` — nesse caso o coordinator mantém o fluxo vigente
    * da feat (mesma filosofia de readPlanReviewDraftState). `null` do repositório
-   * (projeto sem linha de config) é tratado como DESLIGADO (default 0 da 0156).
+   * (projeto sem linha de config) é tratado como DESLIGADO (default 0 da 0158).
    */
   private async readPlanReviewFlag(projectSlug: string): Promise<boolean | null | undefined> {
     if (typeof this.repository.getPlanReviewEnabled !== 'function') return undefined

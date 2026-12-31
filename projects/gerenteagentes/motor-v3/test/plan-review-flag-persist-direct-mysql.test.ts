@@ -188,7 +188,7 @@ describe('persistAnalysis — flag plan_review_enabled=false = fluxo pré-funcio
     await applyScratchSchema(pool)
     await applyFeatureContextScratchSchema(pool)
     await applyScratchDdlIdempotent(pool, [PROJETOS_CAPTADOS_MIN_DDL, PMC_DDL])
-    // 0153 (tarefa do draft), 0154 (vínculo) e 0156 (a flag) aplicadas pelas
+    // 0157 (tarefa do draft), 0158 (vínculo) e 0158 (a flag) aplicadas pelas
     // migrations canônicas — fidelidade ao schema de produção, inclusive as
     // guardas information_schema/PREPARE (mesma conexão da sessão @vars).
     await applyScratchDdlIdempotent(pool, await migrationStatements(MIGRATION_0153_FILE))
