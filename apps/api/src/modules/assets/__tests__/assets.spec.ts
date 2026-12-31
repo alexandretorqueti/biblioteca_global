@@ -284,6 +284,18 @@ afterAll(async () => {
 // ============================================================================
 
 describe("GET /:slug/assets/busca — busca combinada (AND)", () => {
+  it("orderBy simples sem direção é tolerado como campo:asc (task-p2-1437)", async () => {
+    // Antes da mudança `orderBy=id` devolvia 400 (`partes.length < 2`).
+    const asc = await chamarBusca(SLUG_BIBLIOTECA, "orderBy=criado_em:asc", tokenAdminMg)
+    const simples = await chamarBusca(SLUG_BIBLIOTECA, "orderBy=criado_em", tokenAdminMg)
+    expect(simples.status).toBe(200)
+    expect(ids(simples)).toEqual(ids(asc))
+
+    // Campo fora do whitelist continua falhando MESMO em formato simples.
+    const desconhecida = await chamarBusca(SLUG_BIBLIOTECA, "orderBy=status", tokenAdminMg)
+    expect(desconhecida.status).toBe(400)
+    expect(desconhecida.body.message).toMatch(/Coluna desconhecida: status/)
+  })
   it("sem filtros: default criado_em:desc, page 1, pageSize 20, total do acervo", async () => {
     const res = await chamarBusca(SLUG_BIBLIOTECA, undefined, tokenAdminMg)
     expect(res.status).toBe(200)
@@ -425,7 +437,9 @@ describe("GET /:slug/assets/busca — busca combinada (AND)", () => {
       ["page=1.5", "Paginação inválida"],
       ["orderBy=status:desc", /Coluna desconhecida: status/],
       ["orderBy=criado_em:sobre", /direction inválida: sobre \(use asc ou desc\)/],
-      ["orderBy=hash", /orderBy inválido: hash/],
+      // `hash` SEM direção agora é tolerado (campo simples → asc); o caso de
+      // erro pinado abaixo usa gramática antiga que segue inválida (>3 partes).
+      ["orderBy=a:b:c:d", /orderBy inválido: a:b:c:d/],
       ["tipo=documentario", /Valor inválido para tipo/],
       ["campanhaId=abc", /Valor numérico inválido para campanha_id/],
       ["agenteId=-3", /Valor numérico inválido para agente_id/],
