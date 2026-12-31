@@ -7,6 +7,11 @@ import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 import { budgetResumeLines, classifyFailureSignature, failureSignatureLabel, isBudgetFailureSignature } from '../shared/failureSignature.js'
 import { isSessionTakeoverError } from '../shared/sessionTakeover.js'
+import {
+  LOCAL_MISSION_MIN_BUDGET_ENV,
+  resolveLocalMissionBudgetFloorMs,
+  resolveLocalMissionBudgetMs,
+} from '../shared/localMissionBudget.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { Pool as MySqlPool } from 'mysql2/promise'
 import {
@@ -101,6 +106,18 @@ export interface AnalystSessionAuditContext {
   provider?: string
   phase: string
   messageKey?: string
+  /**
+   * Subtarefa 4 (task-p2-1441, Desvio 6): deadline EFETIVO de espera do
+   * candidato corrente (ms) após o piso de missão local — resolução
+   * recalculada por PAR (model, provider), nunca capturada uma única vez do
+   * config. Registrado na auditoria como evidência de qual parede cada
+   * tentativa usou.
+   */
+  timeoutMs?: number
+  /** true quando o par do candidato foi classificado como provider local. */
+  budgetLocal?: boolean
+  /** true quando o piso local foi aplicado sobre valor configurado menor. */
+  budgetFloored?: boolean
 }
 
 export class AnalystSessionStillActiveError extends Error {
@@ -161,6 +178,14 @@ export interface ConsoleAnalystRunnerConfig {
    * 5458). Esgotado → bloqueio honesto com assinatura; nunca promoção de modelo.
    */
   budgetResumeLimit?: number
+  /**
+   * Subtarefa 4 (task-p2-1441, Desvio 6): piso de orçamento para missão em
+   * provider local aplicado ao timeout da Análise por PAR (model, provider).
+   * Default: env `MOTOR_LOCAL_MISSION_MIN_BUDGET_MS` (ausente/inválido ⇒ 3h).
+   * `timeoutMs` (MOTOR_ANALYSIS_TIMEOUT_MS) permanece como TETO configurado —
+   * nunca piso — para pares pagos.
+   */
+  localMissionFloorMs?: number
   workspacePreflight: boolean
   workspacePathMapper?: (repoPath: string) => string | null
   modelResolver?: (task: TaskSnapshot) => Promise<string | undefined>
@@ -210,6 +235,8 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
   private readonly config: ConsoleAnalystRunnerConfig
   /** Teto efetivo de retomadas por parede física (env MOTOR_ANALYST_WALL_RESUMES). */
   private readonly wallResumeLimit: number
+  /** Piso de missão local (ms) para o deadline da Análise (env MOTOR_LOCAL_MISSION_MIN_BUDGET_MS). */
+  private readonly localMissionFloorMs: number
 
   constructor(private readonly consoleApi: AnalystConsole, config: Partial<ConsoleAnalystRunnerConfig> = {}) {
     this.config = {
@@ -237,6 +264,44 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     }
     // task-urg-phantom-session-5458 — espelho do budgetResumeLimit do WorkerLauncher.
     this.wallResumeLimit = Math.max(1, Math.floor(config.budgetResumeLimit ?? Number(process.env.MOTOR_ANALYST_WALL_RESUMES ?? 2)))
+    this.localMissionFloorMs = Math.max(
+      1,
+      Math.floor(config.localMissionFloorMs ?? resolveLocalMissionBudgetFloorMs(process.env[LOCAL_MISSION_MIN_BUDGET_ENV])),
+    )
+  }
+
+  /**
+   * Subtarefa 4 (task-p2-1441, Desvio 6): resolve o deadline de espera de um
+   * candidato. O valor configurado (`timeoutMs`, hoje MOTOR_ANALYSIS_TIMEOUT_MS
+   * ≈ 25min em produção) é TETO, não piso: pares em provider local
+   * (`llama-*`/`ollama*`) recebem o piso de 3h
+   * (`MOTOR_LOCAL_MISSION_MIN_BUDGET_MS`) com warn auditado; pares pagos
+   * preservam integralmente o configurado. Recalculado a CADA candidato — a
+   * cadeia single-pass da política de capacidade pode misturar
+   * providers/pisos. Fonte única: `shared/localMissionBudget.ts` (sub 2515) —
+   * quem conta e quem usa a parede compartilham a mesma decisão.
+   */
+  private resolveCandidateBudgetMs(
+    model?: string | null,
+    provider?: string | null,
+  ): { budgetMs: number; local: boolean; floored: boolean } {
+    const resolution = resolveLocalMissionBudgetMs({
+      configuredMs: this.config.timeoutMs,
+      provider: provider ?? null,
+      model: model ?? null,
+      floorMs: this.localMissionFloorMs,
+      onWarn: warnMessage => {
+        console.warn('[ConsoleAnalystRunner]', warnMessage, JSON.stringify({
+          model: model ?? null,
+          provider: provider ?? null,
+          configuredMs: this.config.timeoutMs,
+          floorMs: this.localMissionFloorMs,
+        }))
+      },
+    })
+    // `budgetMs` só é null quando não-local e configurado inválido — mantém o
+    // comportamento histórico do config (sem inventar localidade).
+    return { ...resolution, budgetMs: resolution.budgetMs ?? this.config.timeoutMs }
   }
 
   async start(task: TaskSnapshot, executionId: string): Promise<AnalysisOutcome> {
@@ -300,8 +365,12 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
       let session: AnalystSession | undefined
       let sequence = 0
       let lastMessageKey: string | undefined
+      // Subtarefa 4 (Desvio 6): deadline POR PAR do candidato corrente — piso
+      // local (3h) para llama-*/ollama*, configurado preservado para pagos.
+      const candidateBudget = this.resolveCandidateBudgetMs(candidate.model, pair.provider)
+      const candidateTimeoutMs = candidateBudget.budgetMs
       const audit = (currentPhase: string, messageKey?: string): AnalystSessionAuditContext => ({
-        taskId: task.taskId, executionId, analysisAttemptId, modelAttempt, ...(model ? { model } : {}), ...(pair.provider ? { provider: pair.provider } : {}), phase: currentPhase, ...(messageKey ? { messageKey } : {}),
+        taskId: task.taskId, executionId, analysisAttemptId, modelAttempt, ...(model ? { model } : {}), ...(pair.provider ? { provider: pair.provider } : {}), phase: currentPhase, timeoutMs: candidateTimeoutMs, budgetLocal: candidateBudget.local, budgetFloored: candidateBudget.floored, ...(messageKey ? { messageKey } : {}),
       })
       const send = async (currentPhase: string, message: string): Promise<void> => {
         const messageKey = `${analysisAttemptId}:${modelAttempt}:${++sequence}`
@@ -310,7 +379,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         await this.config.onMessageSent?.(session!, message, audit(currentPhase, messageKey))
       }
       const wait = async (currentPhase: string): Promise<string> => {
-        const response = await this.waitWithContinuation(session!, task, send, currentPhase)
+        const response = await this.waitWithContinuation(session!, task, send, currentPhase, candidateTimeoutMs)
         await this.config.onResponseReceived?.(session!, response, audit(currentPhase, lastMessageKey))
         return response
       }
@@ -385,7 +454,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
             console.warn('[ConsoleAnalystRunner] Parede com sessão ainda ativa no gateway; handoff ao reconciliador de recuperação', { taskId: task.taskId, sessionKey: session.sessionKey })
             throw new AnalystSessionStillActiveError(`Sessão do analista segue ativa após falha de parede física (tarefa ${task.taskId}); handoff ao AnalysisSessionRecoveryReconciler`)
           }
-          const wallOutcome = await this.tryWallContinuation(task, executionId, analysisAttemptId, modelAttempt, model, pair.provider ?? null, session, phase, lastError, resolvedPrompt.contractSchema)
+          const wallOutcome = await this.tryWallContinuation(task, executionId, analysisAttemptId, modelAttempt, model, pair.provider ?? null, session, phase, lastError, candidateTimeoutMs, resolvedPrompt.contractSchema)
           if (wallOutcome) return wallOutcome
           throw new AnalystBudgetWallExhaustedError(
             signature === 'unknown' ? SESSION_TAKEOVER_SIGNATURE : signature,
@@ -526,7 +595,11 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
    */
   async resume(task: TaskSnapshot, executionId: string, session: AnalystSession, context: AnalystSessionAuditContext): Promise<AnalysisOutcome> {
     let sequence = 0
-    const audit = (phase: string, messageKey?: string): AnalystSessionAuditContext => ({ ...context, phase, ...(messageKey ? { messageKey } : {}) })
+    // Subtarefa 4 (Desvio 6): retomada usa o deadline resolvido para o PAR da
+    // sessão recuperada (piso local incluso) — nunca o config cru.
+    const candidateBudget = this.resolveCandidateBudgetMs(context.model, context.provider)
+    const candidateTimeoutMs = candidateBudget.budgetMs
+    const audit = (phase: string, messageKey?: string): AnalystSessionAuditContext => ({ ...context, phase, timeoutMs: candidateTimeoutMs, budgetLocal: candidateBudget.local, budgetFloored: candidateBudget.floored, ...(messageKey ? { messageKey } : {}) })
     const send = async (phase: string, message: string): Promise<string> => {
       const messageKey = `${context.analysisAttemptId}:recovery:${++sequence}`
       await this.consoleApi.sendMessage({ session, message })
@@ -543,7 +616,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         'Continue exatamente desta sessão; não reinicie a análise nem crie outra abordagem.',
         'Se você já concluiu, reenvie agora somente o JSON final completo conforme o contrato.',
       ].join('\n'))
-      let response = await this.waitWithContinuation(session, task, send, 'recovery')
+      let response = await this.waitWithContinuation(session, task, send, 'recovery', candidateTimeoutMs)
       await this.config.onResponseReceived?.(session, response, audit('recovery_response', messageKey))
       try {
         const outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
@@ -551,7 +624,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         return outcome
       } catch (error) {
         messageKey = await send('recovery_correction', this.correctiveFeedback(asError(error), resolvedPrompt.contractText))
-        response = await this.waitWithContinuation(session, task, send, 'recovery_correction')
+        response = await this.waitWithContinuation(session, task, send, 'recovery_correction', candidateTimeoutMs)
         await this.config.onResponseReceived?.(session, response, audit('recovery_corrected_response', messageKey))
         const outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
         await this.announceOutcome(session, outcome, audit, messageKey)
@@ -575,9 +648,14 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     const session: AnalystSession = { sessionId: input.runtimeSessionId, sessionKey: input.sessionKey, agentId: task.agentId }
     const analysisAttemptId = input.analysisAttemptId ?? randomUUID()
     const modelAttempt = Number(input.modelAttempt) || 1
+    // Subtarefa 4 (Desvio 6): retomada de clarificação também resolve o piso
+    // pelo par conhecido da sessão (provider ausente ⇒ heurística do modelRef,
+    // nunca localidade inventada).
+    const candidateBudget = this.resolveCandidateBudgetMs(input.model, null)
     const baseContext: AnalystSessionAuditContext = {
       taskId: task.taskId, executionId, analysisAttemptId, modelAttempt,
       ...(input.model ? { model: input.model } : {}), phase: 'clarification_resume',
+      timeoutMs: candidateBudget.budgetMs, budgetLocal: candidateBudget.local, budgetFloored: candidateBudget.floored,
     }
     let sequence = 0
     let lastMessageKey: string | undefined
@@ -600,14 +678,14 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
           })
         : { text: buildClarificationContinuation(task, input), contractText: '', contractSchema: undefined }
       let messageKey = await send('clarification_resume', resolvedPrompt.text)
-      let response = await this.waitWithContinuation(session, task, send, 'clarification_resume')
+      let response = await this.waitWithContinuation(session, task, send, 'clarification_resume', candidateBudget.budgetMs)
       await this.config.onResponseReceived?.(session, response, audit('clarification_response', messageKey))
       let outcome: AnalysisOutcome
       try {
         outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
       } catch (parseError) {
         messageKey = await send('clarification_correction', this.correctiveFeedback(asError(parseError), resolvedPrompt.contractText))
-        response = await this.waitWithContinuation(session, task, send, 'clarification_correction')
+        response = await this.waitWithContinuation(session, task, send, 'clarification_correction', candidateBudget.budgetMs)
         await this.config.onResponseReceived?.(session, response, audit('clarification_corrected_response', messageKey))
         outcome = parseAnalystReply(response, resolvedPrompt.contractSchema, task.taskType)
       }
@@ -651,7 +729,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
    */
   private async tryWallContinuation(
     task: TaskSnapshot, executionId: string, analysisAttemptId: string, modelAttempt: number,
-    model: string | undefined, provider: string | null, session: AnalystSession, phase: string, wallError: Error, contractSchema?: unknown,
+    model: string | undefined, provider: string | null, session: AnalystSession, phase: string, wallError: Error, timeoutMs: number, contractSchema?: unknown,
   ): Promise<AnalysisOutcome | null> {
     const signature = classifyFailureSignature({ text: asError(wallError).message }) || 'unknown'
     let sequence = 1_000 // espaço de messageKey separado das tentativas normais do laço
@@ -667,7 +745,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         ].join('\n')
         await this.consoleApi.sendMessage({ session, message: nudge })
         await this.config.onMessageSent?.(session, nudge, { taskId: task.taskId, executionId, analysisAttemptId, ...(model ? { model } : {}), ...(provider ? { provider } : {}), modelAttempt, phase: wallPhase, messageKey })
-        const content = await this.waitWithContinuation(session, task, async () => undefined, wallPhase)
+        const content = await this.waitWithContinuation(session, task, async () => undefined, wallPhase, timeoutMs)
         await this.config.onResponseReceived?.(session, content, { taskId: task.taskId, executionId, analysisAttemptId, ...(model ? { model } : {}), ...(provider ? { provider } : {}), modelAttempt, phase: wallPhase, messageKey })
         const outcome = parseAnalystReply(content, contractSchema ?? undefined, task.taskType)
         await this.announceOutcome(session, outcome, (currentPhase: string) => ({ taskId: task.taskId, executionId, analysisAttemptId, ...(model ? { model } : {}), ...(provider ? { provider } : {}), modelAttempt, phase: currentPhase }), messageKey)
@@ -684,12 +762,13 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     task: TaskSnapshot,
     send: (phase: string, message: string) => Promise<unknown>,
     currentPhase: string,
+    timeoutMs: number,
   ): Promise<string> {
     const maxNudges = Math.max(0, Math.floor(this.config.maxContinuationNudges ?? 2))
     let nudges = 0
     while (true) {
       try {
-        return await this.waitForResult(session, task)
+        return await this.waitForResult(session, task, timeoutMs)
       } catch (error) {
         const err = asError(error)
         // task-urg-phantom-session-5458: parede física/takeover NÃO consome os
@@ -711,8 +790,14 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     }
   }
 
-  private async waitForResult(session: AnalystSession, task: TaskSnapshot): Promise<string> {
-    let deadline = Date.now() + this.config.timeoutMs
+  /**
+   * Espera pela resposta com deadline EXPLÍCITO do candidato corrente
+   * (Subtarefa 4, Desvio 6): nenhuma leitura residual de `config.timeoutMs`
+   * neste caminho — a janela de extensão de vivacidade também é relativa ao
+   * deadline do par (local ⇒ piso de 3h).
+   */
+  private async waitForResult(session: AnalystSession, task: TaskSnapshot, timeoutMs: number): Promise<string> {
+    let deadline = Date.now() + timeoutMs
     let transientPollErrors = 0
     let lastFingerprint: string | undefined
     let progressCount = 0
@@ -777,7 +862,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
       }
       const progressedNow =
         final.activity?.fingerprint !== undefined && final.activity.fingerprint !== lastFingerprint
-      const recentWindowMs = Math.min(120_000, Math.max(this.config.pollIntervalMs * 3, Math.floor(this.config.timeoutMs / 2)))
+      const recentWindowMs = Math.min(120_000, Math.max(this.config.pollIntervalMs * 3, Math.floor(timeoutMs / 2)))
       const hadRecentProgress = progressCount > 0 && (Date.now() - lastProgressAt) <= recentWindowMs
       if (final.laneBusy === true || progressedNow || hadRecentProgress) {
         if (final.activity?.fingerprint !== undefined) {
@@ -792,7 +877,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
             livenessExtensions,
             maxExtensions,
           })
-          deadline = Date.now() + this.config.timeoutMs
+          deadline = Date.now() + timeoutMs
           continue
         }
         throw new AnalystSessionStillActiveError(

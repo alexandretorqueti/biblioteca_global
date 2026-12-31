@@ -451,6 +451,10 @@ async function start() {
       workspacePreflight: true,
       // Margem antes do consumer_timeout padrão do RabbitMQ (30 minutos),
       // para que a entrega possa ser rejeitada/repetida sem fechar o canal.
+      // Subtarefa 4 (task-p2-1441, Desvio 6): este valor é o TETO configurado
+      // da Análise, não piso — pares locais (llama-*/ollama*) recebem o piso
+      // de 3h (MOTOR_LOCAL_MISSION_MIN_BUDGET_MS) resolvido por candidato no
+      // runner via shared/localMissionBudget.ts.
       timeoutMs: Number(process.env.MOTOR_ANALYSIS_TIMEOUT_MS || 1500000),
       pollIntervalMs: Number(process.env.MOTOR_ANALYSIS_POLL_INTERVAL_MS || 5000),
       governedFailureHandler,
