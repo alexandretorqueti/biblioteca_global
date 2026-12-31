@@ -1,7 +1,7 @@
 /**
  * Validação de invariantes do parecer da revisão de plano ANTES de qualquer persistência + registro fail-open em `task_plan_reviews` (funcionalidade 9 — revisao-de-plano-analista; tarefa task-p2-1400 plano-review-3-draft-materializacao, subtarefa 2486).
  *
- * MÓDULO PURO (zero I/O): não abre conexão nem executa SQL. O consumidor decide quando/como gravar dentro da SUA transação (a materialização das subtarefas pertence à própria transação do chamador — invariante "nunca materializar plano inválido"). Os helpers de leitura aqui espelham os DOIS formatos de plano presentes no repositório: o contrato JSON snake_case publicado (`analista.revisao_plano`, migration 0150) e o draft camelCase {subtasks, coverage} gravado pelo persistAnalysis na subtarefa 2485.
+ * MÓDULO PURO (zero I/O): não abre conexão nem executa SQL. O consumidor decide quando/como gravar dentro da SUA transação (a materialização das subtarefas pertence à própria transação do chamador — invariante "nunca materializar plano inválido"). Os helpers de leitura aqui espelham os DOIS formatos de plano presentes no repositório: o contrato JSON snake_case publicado (`analista.revisao_plano`, migration 0155) e o draft camelCase {subtasks, coverage} gravado pelo persistAnalysis na subtarefa 2485.
  *
  * POR QUE EXISTE (entregável 3 da descrição da tarefa)
  * Ao receber o parecer do revisor, as invariantes do plano candidato precisam ser verificadas ANTES de virarem linhas em `subtarefas`: seqs contíguas 1..n, depends_on só para seqs anteriores (sem ciclo), acceptance_criteria não vazio em TODA subtarefa, completion_kind válido, 1 <= n <= 20 e requirements_covered coerente com os requisitos do plano do analista (cada requirement tem cobertura; covered_by/coveredBy só referencia seqs existentes). Violação ⇒ veredito 'rejeitado' com motivo persistido; o plano a materializar passa a ser SEMPRE o do ANALISTA (fail-open — nunca o inválido).
@@ -21,7 +21,7 @@ import type { AnalysisOutcome } from '../analysis/AnalystReply.js'
 import { buildPlanReviewSkipAssinatura, computePlanReviewDiff, normalizePlanSubtasksForDiff, type PlanReviewStructuredDiff } from './planReviewDiff.js'
 import { validatePlanReviewResponse, type PlanReviewValidationIssue } from './planReviewResponse.js'
 
-/** Vereditos persistíveis na coluna `task_plan_reviews.veredito` (ENUM da migration 0153). */
+/** Vereditos persistíveis na coluna `task_plan_reviews.veredito` (ENUM da migration 0160). */
 export const TASK_PLAN_REVIEW_VEREDITOS = ['identico', 'alterado', 'skip', 'rejeitado'] as const
 export type TaskPlanReviewVeredito = (typeof TASK_PLAN_REVIEW_VEREDITOS)[number]
 
@@ -92,7 +92,7 @@ export function normalizeCoverageEntries(coverageValue: unknown): NormalizedCove
     if (!isRecord(entry)) continue
     const requirement = typeof entry.requirement === 'string' ? entry.requirement : null
     if (requirement == null || requirement.length === 0) continue
-    // covered_by (contrato JSON, migration 0150) ou coveredBy (draft do persistAnalysis/PlannedSubtask).
+    // covered_by (contrato JSON, migration 0155) ou coveredBy (draft do persistAnalysis/PlannedSubtask).
     const rawCoveredBy = Array.isArray(entry.covered_by) ? entry.covered_by : Array.isArray(entry.coveredBy) ? entry.coveredBy : []
     const coveredBy = rawCoveredBy.filter((v): v is number => typeof v === 'number')
     entries.push({ requirement, coveredBy })
@@ -366,17 +366,17 @@ function truncarJustificativaBytes(texto: string, maxBytes: number): string {
 }
 
 
-/** Linha de registro pronta para gravar/atualizar na tabela canônica `task_plan_reviews` (migrations 0153 + auditoria/diff da 0155), sem tocar banco. */
+/** Linha de registro pronta para gravar/atualizar na tabela canônica `task_plan_reviews` (migrations 0160 + auditoria/diff da 0160), sem tocar banco. */
 export interface TaskPlanReviewRegistrationLine {
   planoRevisadoJson: string | null
   veredito: TaskPlanReviewVeredito | null
-  /** Identificadores auditáveis da sessão revisora — espelham modelo/provider/sessao_id da migration 0153. */
+  /** Identificadores auditáveis da sessão revisora — espelham modelo/provider/sessao_id da migration 0156. */
   modelo: string | null
   provider: string | null
   sessaoId: string | null
   justificativas: string | null
   motivoRejeicao: string | null
-  // --- Campos de auditoria/calibração (migration 0155; task-p2-1402/2497). Quem PERSISTE decide quais colunas gravar — o módulo é puro e sempre preenche estes campos. ---
+  // --- Campos de auditoria/calibração (migration 0160; task-p2-1402/2497). Quem PERSISTE decide quais colunas gravar — o módulo é puro e sempre preenche estes campos. ---
   /** Diff estruturado serializado (`diff_json`, JSON) entre plano do analista e plano revisado. */
   diffJson: string
   /** Diff estruturado calculado (mesmo conteúdo de `diffJson`). */
@@ -418,7 +418,7 @@ export function registerPlanReviewOutcome(
   // plano_revisado só é gravado quando há resposta válida ('identico'/'alterado'); em skip/rejeitado permanece NULL no banco e o plano a materializar é sempre o do analista (coluna plano_do_analista já persistida pela subtarefa anterior).
   const planParaGravar = decisao.veredito === 'identico' || decisao.veredito === 'alterado' ? JSON.stringify(decisao.planToMaterialize ?? null) : null
 
-  // --- Auditoria/calibração (migration 0155; task-p2-1402/2497). Diff SEMPRE calculado sobre os DOIS formatos vigentes:
+  // --- Auditoria/calibração (migration 0160; task-p2-1402/2497). Diff SEMPRE calculado sobre os DOIS formatos vigentes:
   // antes = plano do analista efetivamente materializável (fallback fail-open ou draft); depois = candidato validado.
   // Em skip/rejeitado o revisor não entregou plano computável ⇒ diff com contagens coerentes + listas vazias (diff_json NULL no banco pelo consumidor).
   const planoAnalistaBase = analystFallbackPlan(analystSource)

@@ -1,4 +1,4 @@
-export { ConsoleAnalystRunner, type AnalystConsole, type AnalystSession, type ConsoleAnalystRunnerConfig } from './ConsoleAnalystRunner.js'
+export { ConsoleAnalystRunner, AnalystBudgetWallExhaustedError, AnalystSessionInterruptedError, AnalystSessionStillActiveError, type AnalystConsole, type AnalystSession, type ConsoleAnalystRunnerConfig } from './ConsoleAnalystRunner.js'
 export { ConsoleHttpApi } from './ConsoleHttpApi.js'
 export { parseAnalystReply, type AnalysisOutcome, type PlanCoverage, type PlannedSubtask, type VerificationRouting } from './AnalystReply.js'
 export { ManagedAnalysisPromptResolver, type ResolvedAnalysisPrompt } from './ManagedAnalysisPromptResolver.js'

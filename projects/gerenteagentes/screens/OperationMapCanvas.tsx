@@ -9,6 +9,7 @@ import {
   FilterAltRounded,
   HourglassBottomRounded,
   PauseCircleRounded,
+  PlayArrowRounded,
   RocketLaunchRounded,
   SearchRounded,
   SettingsRounded,
@@ -89,6 +90,46 @@ const ICONS: Record<string, React.ComponentType<{ sx?: object }>> = {
 
 const EMPTY_FILTERS: FiltrosMapa = { busca: "", status: [], projetoId: "", prioridade: "", origemProjetoId: "" }
 
+/**
+ * Botão "Iniciar todas" do quadro Rascunhos (tarefa task-p2-1445): despausa/
+inicia de uma só vez todas as tarefas em rascunho, reutilizando a ação canônica
+ * `start` da tela (POST /tarefas/:id/start por tarefa). Sem a prop (ou sem
+ * tarefas elegíveis), o botão não aparece — mapa idêntico ao anterior.
+ */
+export interface IniciarTodasDraftsState {
+  /** Total de tarefas draft visíveis no quadro. */
+  totalElegiveis: number
+  /** Quantas já foram enviadas nesta execução em lote. */
+  enviados?: number
+  busy?: boolean
+}
+
+function StationStartAllButton({ state, onIniciar }: { state: IniciarTodasDraftsState; onIniciar: () => void }) {
+  const [confirmando, setConfirmando] = useState(false)
+  if (!state.totalElegiveis) return null
+  return (
+    <Box data-testid="operation-map-draft-start-all" sx={{ display: "flex", alignItems: "center", gap: .75 }}>
+      {!confirmando && !state.busy && (
+        <Button size="small" variant="outlined" color="primary" startIcon={<PlayArrowRounded fontSize="small" />} onClick={() => setConfirmando(true)} aria-label={`Iniciar todas as ${state.totalElegiveis} tarefas em rascunho`} data-testid="operation-map-draft-start-all-btn">
+          Iniciar todas ({state.totalElegiveis})
+        </Button>
+      )}
+      {confirmando && !state.busy && (
+        <Stack direction="row" spacing={.75} alignItems="center">
+          <Typography sx={{ fontSize: 11, color: COCKPIT_SURFACE.textMuted }}>Iniciar {state.totalElegiveis} tarefa(s)?</Typography>
+          <Button size="small" variant="contained" onClick={() => { setConfirmando(false); onIniciar() }} data-testid="operation-map-draft-start-all-confirm">Sim</Button>
+          <Button size="small" onClick={() => setConfirmando(false)} data-testid="operation-map-draft-start-all-cancel">Não</Button>
+        </Stack>
+      )}
+      {(state.busy || (state.enviados != null && state.enviados > 0)) && (
+        <Typography data-testid="operation-map-draft-start-all-progress" sx={{ fontSize: 11, fontWeight: 700, color: cockpitStageToken("dev").pillText }}>
+          Iniciando… {Math.max(state.enviados ?? 0, 0)}/{state.totalElegiveis}
+        </Typography>
+      )}
+    </Box>
+  )
+}
+
 /* ── Camada 2a (cockpit-v2-migracao-1): vocabulário visual do radar =========
    O estágio do cockpit (StageKey dos tokens da Camada 1) é derivado do status
    REAL da tarefa (FlowTask de `tarefas-com-status`). Nenhuma projeção nova:
@@ -157,6 +198,10 @@ const StationConnector = () => (
 
 export interface OperationMapCanvasProps {
   tarefas: FlowTask[]
+  /** Estado do lote "Iniciar todas" do quadro Rascunhos; ausente = botão oculto. */
+  iniciarTodasDrafts?: IniciarTodasDraftsState
+  /** Dispara o início em lote das tarefas draft (OperationMapScreen). */
+  onIniciarTodasDrafts?: () => void
   /**
    * Funcionalidades (tarefa 1221): derivam os quadros dinâmicos 'func-<id>'
    * entre Concluídas e Deployadas para tarefas concluídas aguardando deploy.
@@ -186,7 +231,7 @@ export interface OperationMapCanvasProps {
   onSelectTask: (id: number) => void
 }
 
-export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], liveTaskIds = [], timezone = DEFAULT_TIMEZONE, monitorActive = true, filtros: externalFilters, onFiltrosChange, onSelectTask }: OperationMapCanvasProps) {
+export default function OperationMapCanvas({ tarefas, funcionalidades = [], selectedTaskId, projetos, motorActivities = [], liveTaskIds = [], timezone = DEFAULT_TIMEZONE, monitorActive = true, filtros: externalFilters, onFiltrosChange, onSelectTask, iniciarTodasDrafts, onIniciarTodasDrafts }: OperationMapCanvasProps) {
   const mapContainerRef = useRef<HTMLDivElement | null>(null)
   const markerElementsRef = useRef(new Map<number, HTMLElement>())
   const markerRectsRef = useRef(new Map<number, DOMRect>())
@@ -399,7 +444,9 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
       <Stack direction="row" justifyContent="space-between" alignItems="center"><Tabs value={view} onChange={(_, value) => setView(value)} aria-label="Visualização da operação"><Tab value="map" label="Mapa" /><Tab value="list" label="Lista" /></Tabs>{activeFilters && <Button size="small" onClick={() => setFilters(EMPTY_FILTERS)}>Limpar filtros</Button>}</Stack>
       {view === "map" ? <Box data-testid="operation-map-radar" sx={{ ...cockpitRootSx(), borderRadius: 2, p: { xs: 1.25, md: 1.75 } }}>
         <Stack spacing={2}>
-          <Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{mainStations.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < mainStations.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack>
+          <Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{mainStations.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < mainStations.length - 1 && <StationConnector />}</Box>{iniciarTodasDrafts && onIniciarTodasDrafts && station.id === "draft" && (
+            <Stack justifyContent="center"><StationStartAllButton state={iniciarTodasDrafts} onIniciar={onIniciarTodasDrafts} /></Stack>
+          )}</React.Fragment>)}</Stack>
           <Stack direction="row" spacing={1.5} alignItems="center" sx={{ flexWrap: "wrap" }}><Typography variant="overline" sx={{ letterSpacing: ".12em", color: COCKPIT_SURFACE.textMuted }}>Exceções / intervenções</Typography><Box sx={{ height: 1, bgcolor: COCKPIT_SURFACE.divider, flex: 1, minWidth: 100 }} /></Stack>
           <Stack direction="row" alignItems="stretch" sx={{ flexWrap: "wrap", gap: { xs: 1, md: 1.5 } }}>{EXCEPTION_STATIONS.map((station, index) => <React.Fragment key={station.id}><Box sx={{ display: "flex", alignItems: "stretch", gap: 0.75, flex: "1 1 190px", minWidth: 0 }}><StationNode station={station} />{index < EXCEPTION_STATIONS.length - 1 && <StationConnector />}</Box></React.Fragment>)}</Stack>
           {/* Legenda de cores do radar (vocabulário da maquete, tokens da Camada 1). */}

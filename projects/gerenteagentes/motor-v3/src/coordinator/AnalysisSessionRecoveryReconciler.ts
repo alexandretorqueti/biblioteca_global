@@ -289,7 +289,15 @@ export class AnalysisSessionRecoveryReconciler {
       if (status.isFailed) {
         const failedSignature = classifyFailureSignature({ text: status.error })
         const resumes = this.wallResumeCounts.get(Number(row.session_id)) ?? 0
-        if (isBudgetFailureSignature(failedSignature) && resumes < 2) {
+        // task-p2-1439: takeover agora é parede no classificador compartilhado, mas
+        // na LANE DE RECUPERAÇÃO o incidente 1137 mantém a semântica própria: um
+        // takeover reportado pelo Console sem laneBusy é a morte da sessão de
+        // recuperação — re-mensajar aqui reproduz o loop do incidente. Vai direto
+        // para o bloqueio honesto terminal (recovery_session_failed). A auditoria
+        // ampla dos consumidores do sinal fica na subtarefa 3 (desvio 6).
+        const classicWall = isBudgetFailureSignature(failedSignature)
+          && failedSignature !== 'run_interrupted_with_partial_output'
+        if (classicWall && resumes < 2) {
           this.wallResumeCounts.set(Number(row.session_id), resumes + 1)
           await this.record(taskId, 'analysis_recovery_budget_resume', {
             sessionId: row.session_id,
@@ -376,7 +384,7 @@ export class AnalysisSessionRecoveryReconciler {
       if (materialized) {
         await this.config.publishTaskReady(task.taskId, executionId, materialization?.subtaskCount ?? outcome.subtasks.length)
       } else if (planReviewOff) {
-        // Flag desligada (migration 0156): materialização direta já ocorreu na
+        // Flag desligada (migration 0161): materialização direta já ocorreu na
         // persistAnalysis — anunciar ready com a contagem do plano do analista,
         // exatamente como o comportamento pré-funcionalidade desta subtarefa.
         await this.config.publishTaskReady(task.taskId, executionId, outcome.subtasks.length)

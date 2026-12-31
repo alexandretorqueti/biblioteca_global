@@ -1003,7 +1003,7 @@ export class GerenteAgentesController {
   // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
   // task-p2-1403/2518)
   //
-  // `projeto_motor_config.plan_review_enabled` (migration 0156): desligada
+  // `projeto_motor_config.plan_review_enabled` (migration 0161): desligada
   // (default) o fluxo segue idêntico ao pré-funcionalidade; ligada, o plano do
   // analista é revisado por um segundo modelo antes de criar as subtarefas.
   // O revisor usa a cadeia MONITOR configurada no projeto — nenhum modelo é

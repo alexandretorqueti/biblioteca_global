@@ -39,7 +39,8 @@ import type { AnalystConsole } from '../src/analysis/ConsoleAnalystRunner.js'
  *  (d) duas instâncias varrendo simultaneamente: o CAS pending→running só deixa
  *      UMA executar;
  *  (e) linhas terminalizadas ('consistent'/'failed') nunca são tocadas;
- *  (f) janela de 48h do bootScan/resume preservada;
+ *  (f) janela de varredura do bootScan/resume preservada (fonte configurável,
+ *      default 336h — subtarefa 1 posdeploy-resgate-sem-janela-48h);
  *  (g) lease VIVA em motor_active_executions protege a linha (não é órfã);
  *  (h) retry histórico retry_count>0 mantém o comportamento anterior (sem
  *      flag orphan_resume, sem tentativa de resgate);
@@ -369,8 +370,11 @@ describe('PostDeployVerifier — resgate de veredito órfão (subtarefa 2277, My
     expect(await eventCalls(events, 'postdeploy_orphan_rescued')).toHaveLength(0)
   })
 
-  it('(f) janela de 48h preservada: batch fora da janela não é resgatado nem re-dirigido', async () => {
-    await seedBatch('orphan-old-f', 50) // finished há 50h
+  it('(f) janela de varredura preservada: batch fora da janela (default 336h) não é resgatado nem re-dirigido', async () => {
+    // Subtarefa 1 (posdeploy-resgate-sem-janela-48h): a janela saiu do literal
+    // 48h para a fonte configurável default 336h — "fora da janela" agora é
+    // >336h. A proteção anti-histórico continua existindo, só mais larga.
+    await seedBatch('orphan-old-f', 340) // finished há ~14 dias e pouco
     await seedOrphanRow('orphan-old-f')
     const events = { record: vi.fn(async () => undefined) }
     const { verifier, executeTask, sessionStatus } = buildVerifier({ events, rescue: { getSessionStatus: async () => ({ isComplete: true, lastResponse: VERDICT_CONSISTENTE }) } })

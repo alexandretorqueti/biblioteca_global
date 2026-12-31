@@ -9,7 +9,7 @@ Legenda de blocos (tarefas que produziram cada parte):
 | 1 | task-p2-1398 (plano-review-runner) | `PlanReviewRunner` + lease/capacidade da fase `plan_review` |
 | 2 | task-p2-1400 (plano-review-draft-materializacao) | draft em `task_plan_reviews` + materialização condicionada ao parecer |
 | 3 | task-p2-1402 (plano-review-auditoria-metricas) | auditoria/diff/métricas (`prompt_execucao_id`, `diff_json`, chat, endpoint de calibração) |
-| Rollout | task-p2-1403 (plano-review-5-flag-spec-e2e) | flag por projeto `plan_review_enabled` (migration 0156), painel na tela, zero impacto com flag off, esta spec, regressão E2E e checklist final |
+| Rollout | task-p2-1403 (plano-review-5-flag-spec-e2e) | flag por projeto `plan_review_enabled` (migration 0161), painel na tela, zero impacto com flag off, esta spec, regressão E2E e checklist final |
 
 ## 1. Problema
 
@@ -38,7 +38,7 @@ análise → outcome.kind === 'plan'
 
 ### 2.1 Prompt em banco (`analista.revisao_plano`)
 
-- **Seed**: migrations `0152_analyst_plan_review_contract.sql` (contrato `prompts_contratos`/`prompts_contratos_versoes`, chave `analista.revisao_plano`, status inicial draft→active) e `0153_analista_revisao_plano.sql` (prompt `prompts_agentes`, marcadores `tarefa_titulo|tarefa_descricao|plano_analista|contexto_funcionalidade`; stmts idempotentes ativam a versão e fazem backfill do vínculo com o contrato). Editável na tela de prompts como todos os outros; auditado em `prompts_execucoes`. **Sem fallback silencioso.**
+- **Seed**: migrations `0155_analyst_plan_review_contract.sql` (contrato `prompts_contratos`/`prompts_contratos_versoes`, chave `analista.revisao_plano`, status inicial draft→active) e `0156_analista_revisao_plano.sql` (prompt `prompts_agentes`, marcadores `tarefa_titulo|tarefa_descricao|plano_analista|contexto_funcionalidade`; stmts idempotentes ativam a versão e fazem backfill do vínculo com o contrato). Editável na tela de prompts como todos os outros; auditado em `prompts_execucoes`. **Sem fallback silencioso.**
 - **Resolução**: `PlanReviewPromptResolver.resolve()` (`motor-v3/src/review/PlanReviewPromptResolver.ts`) lê por chave `p.chave='***' AND p.status='active'` com INNER JOIN em `prompts_versoes` (versão ativa) e LEFT JOIN em `prompts_contratos_versoes`; renderiza os marcadores de forma tolerante (marcador sem valor vira `[SEM_VALOR:<marcador>]` — o revisor trata como informação ausente, nunca assume conteúdo); INSERTa a auditoria em `prompts_execucoes` (`fallback_usado=0`, depois UPDATE com `prompt_final` + `composicao_json`). Prompt ausente/inativo ⇒ erro de configuração `prompt_configuration_missing` que impede a fase (vira skip fail-open §4, não trava a tarefa). O runner consome exclusivamente este resolver (`start.ts`: "resolver gerenciado de `analista.revisao_plano` (sem fallback hardcoded)").
 
 ### 2.2 Sessão do revisor pela cadeia MONITOR
@@ -57,11 +57,11 @@ O revisor devolve o plano COMPLETO no mesmo schema recebido (§3). Antes de qual
 
 ### 2.4 Materialização condicionada ao parecer
 
-- `materializeDraftForExecution()` (`MySqlTaskCoordinatorRepository.ts`, extração 1:1 do bloco plan que existia no antigo caminho): mesma ordem de escrita/mesmos eventos da pré-funcionalidade (INSERTs de subtarefas pending + completion_kind_inferred + UPDATE depends_on + tarefas.plan_coverage + realtime subtask.created ×N), mais: vínculo `subtarefas.task_plan_review_id` (§5, migration 0154), `UPDATE task_plan_reviews SET materializado_em=NOW(), consumido_em=NOW() WHERE id=? AND materializado_em IS NULL`, chat por veredito (§6) e fato canônico em `tarefa_eventos` projetado como history.entry.created.
+- `materializeDraftForExecution()` (`MySqlTaskCoordinatorRepository.ts`, extração 1:1 do bloco plan que existia no antigo caminho): mesma ordem de escrita/mesmos eventos da pré-funcionalidade (INSERTs de subtarefas pending + completion_kind_inferred + UPDATE depends_on + tarefas.plan_coverage + realtime subtask.created ×N), mais: vínculo `subtarefas.task_plan_review_id` (§5, migration 0161), `UPDATE task_plan_reviews SET materializado_em=NOW(), consumido_em=NOW() WHERE id=? AND materializado_em IS NULL`, chat por veredito (§6) e fato canônico em `tarefa_eventos` projetado como history.entry.created.
 - **Idempotência**: UNIQUE (`tarefa_id`,`analysis_execution_id`) na linha do draft; replay/retentativa com o mesmo analysis_execution_id reaproveita o draft (`plan_draft_reused`) e não abre segunda revisão quando o parecer já está PERSISTIDO ou a linha já foi materializada (`readPlanReviewDraftState`; evento `plan_review_reused`). Draft SEM parecer (crash antes/durante a primeira revisão) ainda é revisado normalmente — é a primeira revisão, não repetição.
 - A virada para `ready` só acontece depois da materialização; falha na materialização ⇒ draft permanece não-materializado (rollback total da transação do repositório) e a análise nunca se perde.
 
-## 3. Contrato JSON do plano (migration 0150)
+## 3. Contrato JSON do plano (migration 0161)
 
 Publicado como versão 1 do contrato `analista.revisao_plano` em `prompts_contratos_versoes.schema_json`. Campos obrigatórios na raiz: `subtarefas`, `requirements`, `coverage`, `estrategia`, `resumo_alteracoes`.
 
@@ -80,7 +80,7 @@ O runner é **fail-open total**: NUNCA lança erro que pendure a tarefa — todo
 ### 4.1 Saturação de cota → espera durável (`capacity_wait_phase='plan_review'`)
 
 - Gate em duas camadas antes de cada tentativa (`acquirePlanReviewCapacity`): vaga do projeto (`planReviewProjectCapacityDecision`: leases phase IN ('review','plan_review') vivos + subtarefas running/delivered/verifying contra teto) ANTES da disputa de provider (`selectProviderChainPair` phase='plan_review'). Sem capacityPort ⇒ gate desligado (paridade legado).
-- Saturação ⇒ estado durável em `task_runtime_facts`: `capacity_wait_phase='plan_review'` (ENUM ampliado pela migration `0154_capacity_wait_phase_plan_review.sql`; padrão idempotente information_schema + prepared statement, precedentes 0124/0125), reason code `PLAN_REVIEW_CAPACITY_WAIT_REASON = 'plan_review_capacity_wait'`, scope/value/provider persistidos; alerta único sobrevive a reentradas pelo MESMO motivo (`capacity_wait_since`/`capacity_wait_alert_at`). A espera é **level-triggered**: o reconciler relê os facts e reexecuta run() com o mesmo executionId quando a cota liberar — sem consumir tentativa de subtarefa.
+- Saturação ⇒ estado durável em `task_runtime_facts`: `capacity_wait_phase='plan_review'` (ENUM ampliado pela migration `0157_capacity_wait_phase_plan_review.sql`; padrão idempotente information_schema + prepared statement, precedentes 0124/0125), reason code `PLAN_REVIEW_CAPACITY_WAIT_REASON = 'plan_review_capacity_wait'`, scope/value/provider persistidos; alerta único sobrevive a reentradas pelo MESMO motivo (`capacity_wait_since`/`capacity_wait_alert_at`). A espera é **level-triggered**: o reconciler relê os facts e reexecuta run() com o mesmo executionId quando a cota liberar — sem consumir tentativa de subtarefa.
 - Teto da espera: `MOTOR_PLAN_REVIEW_CAPACITY_WAIT_MAX_MS`, default `PLAN_REVIEW_CAPACITY_WAIT_CEILING_MS = 4 min` (mesma régua 3–5 min do revisor de subtarefa); reavaliação da cadeia inteira a cada `PLAN_REVIEW_CAPACITY_RETRY_INTERVAL_MS = 15 s`. Teto estourado ⇒ skip fail-open com assinatura registrada (a tarefa segue com o plano do analista). Sucesso posterior limpa a espera pendente (`clearCapacityWaitQuiet`).
 
 ### 4.2 Falha técnica / resposta inválida → skip imediato (sem promover modelo)
@@ -105,7 +105,7 @@ Decisão registrada na subtarefa 1 da feat e documentada em `ProviderCapacity.ts
 
 ### 6.1 Esquema (`task_plan_reviews`)
 
-Migration `0155_task_plan_reviews.sql`: tabela com lifecycle documentado no header — criado_em/materializado_em/consumido_em marcam "gravado → parecer validado+materializado → consumido (não é reaberto)". Migration `0157_task_plan_reviews_auditoria_diff.sql` acresce colunas aditivas na MESMA tabela (decisão fechada com o Alexandre: nada de tabela nova):
+Migration `0158_task_plan_reviews.sql`: tabela com lifecycle documentado no header — criado_em/materializado_em/consumido_em marcam "gravado → parecer validado+materializado → consumido (não é reaberto)". Migration `0160_task_plan_reviews_auditoria_diff.sql` acresce colunas aditivas na MESMA tabela (decisão fechada com o Alexandre: nada de tabela nova):
 
 | Coluna | Papel |
 | --- | --- |
@@ -116,7 +116,7 @@ Migration `0155_task_plan_reviews.sql`: tabela com lifecycle documentado no head
 | `duracao_ms INT UNSIGNED NULL` | tempo REAL da sessão/execução da revisão medido pelo runner via relógio injetável — preenchido inclusive nos skips (insumo do tempo médio de calibração) |
 | KEY `(criado_em, veredito)` | consultas agregadas por período |
 
-Migration `0156_subtarefas_task_plan_review_id.sql`: vínculo draft⇄subtarefas vive em `subtarefas.task_plan_review_id BIGINT UNSIGNED NULL + KEY` (1 draft → N subtarefas; NULL = caminho que não passou por revisão — urgente/legado/pré-funcionalidade), espelhando o precedente 0028.
+Migration `0159_subtarefas_task_plan_review_id.sql`: vínculo draft⇄subtarefas vive em `subtarefas.task_plan_review_id BIGINT UNSIGNED NULL + KEY` (1 draft → N subtarefas; NULL = caminho que não passou por revisão — urgente/legado/pré-funcionalidade), espelhando o precedente 0028.
 
 ### 6.2 Diff e chat
 
@@ -126,13 +126,13 @@ Migration `0156_subtarefas_task_plan_review_id.sql`: vínculo draft⇄subtarefas
 
 ### 6.3 Endpoint/módulos de calibração do plano
 
-- Módulo PURO `api/calibracao-revisao-plano.ts`: SQL canônica `CALIBRACAO_REVISAO_PLANO_SQL_BASE` (lê só colunas existentes desde 0153 — funciona em banco pré-0155), filtros de período, agregação por tipo de mudança/modelo/provider e normalização testável com fixture (`montarSqlCalibracaoRevisaoPlano`, `montarRelatorioCalibracaoRevisaoPlano`). Tenant-scoping implícito na conexão por projeto (mesmo padrão de `calibracao-modelos.ts`).
+- Módulo PURO `api/calibracao-revisao-plano.ts`: SQL canônica `CALIBRACAO_REVISAO_PLANO_SQL_BASE` (lê só colunas existentes desde 0160 — funciona em banco pré-0160), filtros de período, agregação por tipo de mudança/modelo/provider e normalização testável com fixture (`montarSqlCalibracaoRevisaoPlano`, `montarRelatorioCalibracaoRevisaoPlano`). Tenant-scoping implícito na conexão por projeto (mesmo padrão de `calibracao-modelos.ts`).
 - Rota HTTP: `GET /gerenteagentes/relatorios/calibracao-revisao-plano?dias|desde|ate` (`gerenteagentes.controller.ts` → service). Contrato documentado em `projects/gerenteagentes/CONTRATOS_API.md`.
 - Doc irmã para a revisão de SUBTAREFAS (penalidades × desfecho real): `docs/CALIBRACAO-REVISAO-METRICAS.md` + módulo `api/calibracao-revisao.ts` — referência de estilo que este bloco seguiu.
 
 ## 7. Flag por projeto (`plan_review_enabled`) e semântica on/off
 
-Migration `0158_plan_review_enabled.sql`: coluna aditiva idempotente `projeto_motor_config.plan_review_enabled TINYINT(1) NOT NULL DEFAULT 0` (guard information_schema + prepared statement; rollback down documentado no header — exige rollback conjunto de código). Default **0 = desligado**: todo projeto existente permanece exatamente no comportamento pré-funcionalidade até ligar projeto a projeto. Coluna espelhada em `schema.ts` (`planReviewEnabled`, L184).
+Migration `0161_plan_review_enabled.sql`: coluna aditiva idempotente `projeto_motor_config.plan_review_enabled TINYINT(1) NOT NULL DEFAULT 0` (guard information_schema + prepared statement; rollback down documentado no header — exige rollback conjunto de código). Default **0 = desligado**: todo projeto existente permanece exatamente no comportamento pré-funcionalidade até ligar projeto a projeto. Coluna espelhada em `schema.ts` (`planReviewEnabled`, L184).
 
 ### Leitura e gate
 
@@ -142,7 +142,7 @@ Migration `0158_plan_review_enabled.sql`: coluna aditiva idempotente `projeto_mo
 
 ### Semântica OFF/null (flag desligada)
 
-Fluxo IDÊNTICO ao pré-funcionalidade: nenhuma query extra, nenhum estado novo, nenhuma sessão de revisão. Especificamente (`TaskCoordinator`, branch `planReviewOff`): NÃO invoca o runner, NÃO lê estado de draft, NÃO grava evento plan_review_*, chama `persistAnalysis(..., { planReviewEnabled: false })` = materialização direta das subtarefas na MESMA transação (zero linhas em task_plan_reviews), e NÃO chama materializeDraftForExecution (seria query extra sem efeito). Prova travada por teste dedicado: `test/plan-review-flag-off-zero-impact.test.ts` (runner espião com zero chamadas + eventos zero para flag=false e flag=null; fakes/método ausente/leitura que lança mantêm o fluxo vigente; flag=true mantém rascunho→runner→parecer idêntico à feat) e suíte MySQL real `test/plan-review-flag-persist-direct-mysql.test.ts`. Migração 0156 coberta por `test/plan-review-flag-migration-0158-mysql.test.ts`.
+Fluxo IDÊNTICO ao pré-funcionalidade: nenhuma query extra, nenhum estado novo, nenhuma sessão de revisão. Especificamente (`TaskCoordinator`, branch `planReviewOff`): NÃO invoca o runner, NÃO lê estado de draft, NÃO grava evento plan_review_*, chama `persistAnalysis(..., { planReviewEnabled: false })` = materialização direta das subtarefas na MESMA transação (zero linhas em task_plan_reviews), e NÃO chama materializeDraftForExecution (seria query extra sem efeito). Prova travada por teste dedicado: `test/plan-review-flag-off-zero-impact.test.ts` (runner espião com zero chamadas + eventos zero para flag=false e flag=null; fakes/método ausente/leitura que lança mantêm o fluxo vigente; flag=true mantém rascunho→runner→parecer idêntico à feat) e suíte MySQL real `test/plan-review-flag-persist-direct-mysql.test.ts`. Migração 0161 coberta por `test/plan-review-flag-migration-0161-mysql.test.ts`.
 
 ## 8. Regressão ponta a ponta e checklist de aceite (rollout 5/5)
 
@@ -154,11 +154,11 @@ Checklist dos critérios cobertos POR ESTA SPEC:
 | --- | --- |
 | Prompt em banco sem fallback + auditoria prompts_execucoes | §2.1; testes `plan-review-prompt-resolver.test.ts`, suíte MySQL da feat |
 | Cadeia MONITOR sem hardcode/exclusão do planejador | §2.2; `test/plan-review-runner-chain.test.ts` |
-| Contrato JSON 0150 validado antes de materializar (§3/§4) | §2.3; `test/plan-review-response.test.ts`, `test/plan-review-validation-invariants.test.ts` |
-| capacity_wait durável phase plan_review × fail-open sem promover modelo em parede (§4) | §4; migrations 0152; `test/plan-review-runner-capacity.test.ts`, `test/plan-review-runner-failopen.test.ts`, `test/plan-review-capacity-lease-mysql-regression.test.ts` |
+| Contrato JSON 0161 validado antes de materializar (§3/§4) | §2.3; `test/plan-review-response.test.ts`, `test/plan-review-validation-invariants.test.ts` |
+| capacity_wait durável phase plan_review × fail-open sem promover modelo em parede (§4) | §4; migrations 0161; `test/plan-review-runner-capacity.test.ts`, `test/plan-review-runner-failopen.test.ts`, `test/plan-review-capacity-lease-mysql-regression.test.ts` |
 | Cota limite_revisoes bucket review+plan_review (§5) | §5; contagem ProviderCapacity L219–243; mesmos testes acima |
-| Auditoria/diff/chat/métricas (§6) | §6; migrations 0153–0155, endpoint calibração-plano + specs dedicadas (`calibracao-revisao-plano.spec.ts`) |
-| Flag on/off com zero impacto comprovado quando OFF (§7) | §7; migration 0156 + três suítes da feat (off-zero-impact, persist-direct, flag-migration) |
+| Auditoria/diff/chat/métricas (§6) | §6; migrations 0160–0160, endpoint calibração-plano + specs dedicadas (`calibracao-revisao-plano.spec.ts`) |
+| Flag on/off com zero impacto comprovado quando OFF (§7) | §7; migration 0161 + três suítes da feat (off-zero-impact, persist-direct, flag-migration) |
 
 ### 8.1 Aceite final — checklist versionado (subtarefa 5 · subtask 2521)
 
@@ -168,7 +168,7 @@ Checklist FINAL da funcionalidade 9, preenchido pelo resolvedor da subtarefa 5 e
 
 | # | Critério (entregável) | Resultado | Evidência |
 | --- | --- | --- | --- |
-| R1 | Migration `plan_review_enabled` (flag por projeto, default desligado) aplicada no ambiente real + leitura no coordinator/start | ✅ código/migrations na branch de integração (`projects/gerenteagentes/motor-v3/drizzle/migrations/`, journal drizzle aplicado pelo bootstrap idempotente por hash); ⏸️ confirmação no banco do ambiente ativo re-bloqueada — o deploy green que traria a feat foi revertido para blue em novo lote e a feat NÃO está mais contida na base ativa (ver nota abaixo) | `git ls-tree -r ad3e5855 \| grep -ci plan.review` → **0** na base; suíte MySQL própria `test/plan-review-flag-migration-0158-mysql.test.ts` cobre a migration |
+| R1 | Migration `plan_review_enabled` (flag por projeto, default desligado) aplicada no ambiente real + leitura no coordinator/start | ✅ código/migrations na branch de integração (`projects/gerenteagentes/motor-v3/drizzle/migrations/`, journal drizzle aplicado pelo bootstrap idempotente por hash); ⏸️ confirmação no banco do ambiente ativo re-bloqueada — o deploy green que traria a feat foi revertido para blue em novo lote e a feat NÃO está mais contida na base ativa (ver nota abaixo) | `git ls-tree -r ad3e5855 \| grep -ci plan.review` → **0** na base; suíte MySQL própria `test/plan-review-flag-migration-0161-mysql.test.ts` cobre a migration |
 | R2 | Leitura da flag no coordinator/start sem cache + teste de ZERO efeito colateral quando OFF | ✅ | `motor-v3/test/plan-review-flag-off-zero-impact.test.ts` — **10 passed** (rodado 30/12 ~04:2x GMT-3, log `/tmp/gate-r9b-plan-review-flag-off-zero-impact.log`); runner espião com zero chamadas p/ flag=false/null |
 | R3 | Flag exposta na tela de configuração do projeto com rótulo + texto de ajuda (cadeia MONITOR) | ✅ código (`PlanReviewProjetoPanel` em `screens/ConfiguracoesScreen.tsx`, §7) + testes da tela já verdes na feat; ⏸️ screenshot do painel ativo re-bloqueado pelo mesmo motivo de R1 (feat fora da imagem azul atual) | spec §7; diff da feat na branch `integration-plano-review-*` |
 | R4 | Spec completa: problema, arquitetura, contrato, política de falha, cota, auditoria/métricas e decisões fechadas | ✅ este arquivo (§§1–8), versionado no repo desde as subtarefas 1–5 da feat | `projects/gerenteagentes/specs/revisao-de-plano-analista.md` (commit `96a9870f` merge da feat; HEAD deste worktree `364f7d7b`) |
@@ -200,10 +200,10 @@ Checklist FINAL da funcionalidade 9, preenchido pelo resolvedor da subtarefa 5 e
 
 | Migration | Conteúdo |
 | --- | --- |
-| 0152_analyst_plan_review_contract.sql | contrato `analista.revisao_plano` em prompts_contratos/prompts_contratos_versoes (schema §3) |
-| 0153_analista_revisao_plano.sql | prompt agente `analista.revisao_plano` + ativação idempotente + backfill do vínculo com o contrato |
-| 0154_capacity_wait_phase_plan_review.sql | ENUM `task_runtime_facts.capacity_wait_phase` += `'plan_review'` (idempotente via information_schema/prepared) |
-| 0155_task_plan_reviews.sql | tabela de drafts/revisões (`plano_do_analista`, veredito, modelo/provider/sessao_id, lifecycle criado/materializado/consumido_em; UNIQUE tarefa×executionId) |
-| 0156_subtarefas_task_plan_review_id.sql | vínculo draft⇄subtarefa: `subtarefas.task_plan_review_id` NULL + KEY |
-| 0157_task_plan_reviews_auditoria_diff.sql | colunas de auditoria/métricas (§6.1): prompt_execucao_id, diff_json, subtarefas_antes/depois, skip_assinatura, duracao_ms + KEY período×veredito |
-| 0158_plan_review_enabled.sql | flag por projeto `projeto_motor_config.plan_review_enabled` default 0 (§7) |
+| 0155_analyst_plan_review_contract.sql | contrato `analista.revisao_plano` em prompts_contratos/prompts_contratos_versoes (schema §3) |
+| 0156_analista_revisao_plano.sql | prompt agente `analista.revisao_plano` + ativação idempotente + backfill do vínculo com o contrato |
+| 0157_capacity_wait_phase_plan_review.sql | ENUM `task_runtime_facts.capacity_wait_phase` += `'plan_review'` (idempotente via information_schema/prepared) |
+| 0158_task_plan_reviews.sql | tabela de drafts/revisões (`plano_do_analista`, veredito, modelo/provider/sessao_id, lifecycle criado/materializado/consumido_em; UNIQUE tarefa×executionId) |
+| 0159_subtarefas_task_plan_review_id.sql | vínculo draft⇄subtarefa: `subtarefas.task_plan_review_id` NULL + KEY |
+| 0160_task_plan_reviews_auditoria_diff.sql | colunas de auditoria/métricas (§6.1): prompt_execucao_id, diff_json, subtarefas_antes/depois, skip_assinatura, duracao_ms + KEY período×veredito |
+| 0161_plan_review_enabled.sql | flag por projeto `projeto_motor_config.plan_review_enabled` default 0 (§7) |
