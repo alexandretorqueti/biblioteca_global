@@ -113,6 +113,27 @@ export function isBudgetFailureSignature(signature: FailureSignature): boolean {
 }
 
 /**
+ * Assinatura NEUTRA de substituição de sessão (tarefa task-p2-1440, subtarefa 1 —
+ * Desvio 4 "Fantasmas B", frente C): valor auditável explícito para registrar que
+ * uma sessão foi encerrada/substituída por supersede (`close_reason='superseded_by:*'`),
+ * e NÃO por parede física nem indisponibilidade de provider. Contrato com os
+ * consumidores do módulo:
+ * - `classifyFailureSignature` NUNCA devolve este token (não está no union
+ *   estrito `FailureSignature`) — texto contendo-o classifica como 'unknown';
+ * - o token NÃO pertence a `BUDGET_SIGNATURES`, logo não dispara retomada de
+ *   orçamento nem promoção de modelo;
+ * - quem persiste em `motor_agent_sessions.last_failure_signature` usa-o para que
+ *   auditorias/triagens posteriores tratem a linha fechada por supersede como
+ *   não-classificável, sem contar o motivo como falha do modelo anterior.
+ */
+export const SUPERSEDED_NEUTRAL_SIGNATURE = 'superseded_neutral'
+
+/** true somente para o marcador neutro explícito de supersede acima. */
+export function isSupersededNeutralSignature(value: unknown): boolean {
+  return String(value ?? '') === SUPERSEDED_NEUTRAL_SIGNATURE
+}
+
+/**
  * Verdadeiro quando o erro (ou qualquer elo da cadeia de `cause`, até 5 níveis
  * — mesma profundidade do `classifyMotorErrorDetail`) tem evidência de BANCO
  * DE DADOS: código mysql2 `ER_*`/`PROTOCOL_*`, par errno+sqlState (mysql2
