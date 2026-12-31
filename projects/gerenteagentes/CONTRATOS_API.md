@@ -1,8 +1,16 @@
 # Contratos de API — Gerente Agentes
 
-**Versão:** 1.5 (2026-12-07)
+**Versão:** 1.6 (2026-12-30)
 **Base URL:** `/api/gerenteagentes` (API da plataforma)
 **Auth:** JWT de usuário autenticado (escopo do projeto via token)
+
+> **Nota v1.6 (2026-12-30):** adicionada a [§11 Calibração da Revisão de Plano](#11-calibração-da-revisão-de-plano) —
+> GET `relatorios/calibracao-revisao-plano` (contadores por período sobre
+> `task_plan_reviews`: totais/percentuais por veredito, distribuição de tipos de
+> mudança, duração média, quebra por modelo; filtros `dias` OU `desde`/`ate`) e o
+> campo **aditivo** `task.planReview` no `motor-detail` (§3.4) para o badge
+> "plano revisado (n→m)" / "revisão pulada" no Mapa de agentes
+> (funcionalidade 9 — revisao-de-plano-analista, task-p2-1402/2499).
 
 > **Nota v1.5 (2026-12-07):** adicionadas a [§8.9](#89-desvincular-tarefa-do-bloco) e a
 > [§8.10](#810-excluir-funcionalidade) (task-p2-1229) — DELETE
@@ -20,6 +28,13 @@
 > `CalibracaoModelosScreen` (nav *Relatórios → Calibração de Modelos*). v1
 > apenas expõe — política automática (§9 do desenho `REVISAO-ANALISTA-SUBTAREFAS.md`)
 > fica fora de escopo. Referência: [docs/PAINEL-CALIBRACAO-MODELOS.md](docs/PAINEL-CALIBRACAO-MODELOS.md).
+
+> **Nota v1.6 (2026-12-30):** adicionada a [§5.4 Verificação de presença em produção](#54-verificação-de-presença-em-produção-motor-v3)
+> (task-p2-1428, Botão Confirmar Deploy) — GET `motor/task/:id/deploy-verification`
+> no motor e nova semântica do `POST /api/gerenteagentes/tarefas/:id/confirm-deploy`:
+> promoção para `deployed` só com evidência A/B/C de que as entregas já estão em
+> produção; caso contrário `400 "Tarefa ainda não deployada"`. Comportamento,
+> hierarquia de evidências e limitações: [docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md](docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md).
 
 > **Nota v1.4 (2026-12-06):** `POST /api/gerenteagentes/tarefas` passa a aceitar
 > o campo **opcional** `funcionalidadeId` (vínculo a funcionalidade — [§8](#8-funcionalidades-gf2)
@@ -58,6 +73,8 @@
 7. [Status](#7-status)
 8. [Funcionalidades (GF2)](#8-funcionalidades-gf2)
 9. [Calibração de Modelos (V8)](#9-calibração-de-modelos-v8)
+10. [Verificações Pós-Deploy](#10-verificações-pós-deploy--motor-v3-detalhe-com-tarefas-corretivas)
+11. [Calibração da Revisão de Plano](#11-calibração-da-revisão-de-plano)
 
 ---
 
@@ -610,6 +627,45 @@ fonte da verdade da execução; a tabela `subtarefas` local é secundária
 }
 ```
 
+**Campo aditivo `task.planReview` (funcionalidade 9, task-p2-1402/2499):** o
+objeto `task` do motor-detail passou a incluir `planReview` — o resumo da
+**última** linha de `task_plan_reviews` da tarefa (`ORDER BY id DESC LIMIT 1`),
+normalizado por `normalizarPlanReviewResumo` (`api/calibracao-revisao-plano.ts`).
+Alimenta o badge "plano revisado (n→m)" / "revisão de plano pulada" no detalhe
+da tarefa do Mapa de agentes. `null` quando a tarefa nunca foi revisada **ou**
+quando a tabela ainda não existe (banco pré-migration 0158) — a consulta é
+aditiva e degrada em silêncio, nunca derruba o detalhe. Shape:
+
+```json
+// task.planReview (exemplo 'alterado'; campos ausentes podem vir null/undefined)
+{
+  "id": 12,
+  "taskId": 345,
+  "veredito": "alterado",
+  "modelo": "llama-cpu-qwen4/qwen4-35b-a3b-cpu",
+  "provider": "llama-cpu-qwen4",
+  "sessaoId": "plan-review-345",
+  "skipAssinatura": null,
+  "justificativas": "Fusão das subtarefas 3+4; nova subtarefa de verificação em 5.",
+  "duracaoMs": 91200,
+  "subtarefasAntes": 6,
+  "subtarefasDepois": 5,
+  "changeTypesSummary": { "fusao": 1, "divisao": 0, "adicao": 1, "remocao": 0, "ajuste_escopo_criterio": 1 },
+  "criadoEm": "2026-12-30T01:00:00.000Z"
+}
+```
+
+O snapshot WS `task_detail` (`taskDetailSnapshotSchema`) valida `task` como
+registro aberto (`z.record`), portanto o campo aditivo não quebra o contrato
+do realtime.
+
+Cobertura: `api/__tests__/calibracao-revisao-plano.spec.ts` (módulo puro),
+`api/__tests__/gerenteagentes.service.calibracao-revisao-plano.spec.ts`
+(service/controller + `task.planReview` presente com revisão e `null` sem
+revisão/tabela), com `gerenteagentes.service.motor-detail.spec.ts` e
+`task-detail-snapshot.schema.spec.ts` intactos.
+
+
 ---
 
 ## 4. Chats
@@ -722,6 +778,48 @@ com o `segundos` do bloco e o tempo de pausa permanece descontado.
 
 O endpoint retorna `404` para tarefa inexistente e não executa operações de
 escrita.
+
+### 5.4 Verificação de presença em produção (Motor v3)
+
+Contrato completo do comportamento, da hierarquia de evidências R5 e das
+limitações conhecidas em
+[docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md](docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md).
+Adição registrada aqui por ser mudança de contrato da API (task-p2-1428,
+tarefa *Botão Confirmar Deploy*).
+
+**GET `/api/motor/task/:id/deploy-verification`** *(rota interna do motor — a UI nunca fala com o motor; consumida pelo gate do §3.2/confirm-deploy)*
+Somente leitura. `:id` aceita external_id ou id numérico do motor.
+Verifica se as entregas da tarefa já estão em produção seguindo a hierarquia:
+**(A)** batch succeeded vinculado à tarefa (`deploy_requests.status='succeeded'`
++ `deploy_batches.status='succeeded'`) → prova canônica que dispensa git;
+**(B)** ancestralidade de algum commit de entrega contra o ref de produção
+(`git merge-base --is-ancestor`); **(C)** conteúdo idêntico dos arquivos alterados
+contra o ref de produção. Ref inatingível **nunca** conta como "em produção".
+
+```json
+// Response 200 (exemplo com recusa legítima)
+{
+  "emProducao": false,
+  "evidencias": [{ "tipo": "ref_producao", "detalhe": "origin/main:a1b2c3d4e5f6" }],
+  "faltantes": [
+    { "arquivo": "src/api/x.ts", "motivo": "conteúdo diverge do ref de produção" }
+  ]
+}
+```
+
+| Status | Corpo | Significado |
+|---|---|---|
+| 200 | `{ emProducao, evidencias[], faltantes[] }` | Verificação concluída; `false` é resposta legítima, não erro. |
+| 404 | `{ error, code: 'task_not_found', exists: false }` | Tarefa inexistente no motor. |
+| 503 | `{ error, code, emProducao: null }` | Bloqueio honesto (`config_repo_ausente`, `ref_producao_inacessivel`, `git_indisponivel`) — a API nunca promove por omissão. |
+
+**Nova semântica de POST `/api/gerenteagentes/tarefas/:id/confirm-deploy`** (§3.2):
+após exigir status `completed` no motor (inalterado), a API consulta a rota acima e:
+- `emProducao=true` → promove para `deployed`; o evento `deploy_confirmed` e a resposta passam a carregar o bloco **aditivo** `verificacao: { emProducao: true, evidencias[] }`;
+- `emProducao=false` → `400 "Tarefa ainda não deployada"` + sufixo opcional `— faltantes: <arquivo|commit>: <motivo>; ...` (máx. 12); nada é gravado nem promovido;
+- falha de transporte/resposta inválida/status != 200 do motor → `400 "Não foi possível verificar o deploy: <motivo>"`.
+
+A UI (Mapa de agentes) exibe a recusa como aviso visível (`MuiAlert`) preservando o status `completed` e o botão; no sucesso mantém o update otimista para `deployed`. Cobertura: `motor-v3/test/deploy-task-deploy-verification.test.ts`, `api/__tests__/gerenteagentes.service.confirm-deploy-realtime.spec.ts`, `screens/__tests__/OperationMapScreen.detailPanel.test.tsx`.
 
 ---
 
@@ -1280,3 +1378,79 @@ corretivas) e paridade do hash na convenção do motor em
 `motor-v3/test/postdeploy-id-bounds-2276.test.ts` bloco `(d)` — o hash8 usado
 pelo service é exatamente o segmento do batch que a função do motor grava no
 external_id das corretivas.
+
+## 11. Calibração da Revisão de Plano
+
+Funcionalidade 9 — revisao-de-plano-analista (task-p2-1402/2499). Insumo para a
+decisão "a etapa de revisão de plano se paga ou o ganho é melhor no prompt do
+analista": contadores de acerto/skip por período, distribuição dos tipos de
+mudança que o revisor fez no plano e custo médio da sessão de revisão.
+
+### 11.1 GET relatorios/calibracao-revisao-plano
+
+**GET `/api/gerenteagentes/relatorios/calibracao-revisao-plano`**
+Roles: `admin`, `gerente`, `operador`. Agregação somente leitura de
+`task_plan_reviews` (migrations 0160 + campos de auditoria 0160), filtrando
+`veredito IS NOT NULL`. A SQL canônica e a agregação vivem no módulo puro
+`api/calibracao-revisao-plano.ts` (zero imports NestJS/DB/rede), mesma família
+de `calibracao-revisao.ts`; paridade travada por teste.
+
+**Filtro de período (query string, opcional):**
+
+| Parâmetro | Semântica |
+|-----------|-----------|
+| `dias` | Inteiro positivo (ex. `7`, `30`, `90`) — janela dos últimos N dias (`criado_em >= hoje-N`, fuso local do servidor). Incompatível com `desde`/`ate` (400 se combinados). |
+| `desde` / `ate` | `YYYY-MM-DD` ou ISO completo — intervalo fechado comparado a `criado_em`. `desde > ate` → 400. |
+| (nenhum) | Todo o histórico, sem filtro de data (`periodo: { desde: null, ate: null }`). |
+
+Entrada inválida → `400` com mensagem PT-BR. Tabela ausente (banco
+pré-migration 0158) ou sem dados → estrutura **zerada** (`totalRevisoes: 0`,
+percentuais `0`, `duracaoMediaMs: null`, arrays vazios), nunca `500`.
+
+```json
+// Response 200
+{
+  "periodo": { "desde": "2026-12-23", "ate": null },
+  "totais": {
+    "totalRevisoes": 6, "identico": 2, "alterado": 2, "skip": 1, "rejeitado": 1,
+    "pctIdentico": 33.3, "pctAlterado": 33.3, "pctSkip": 16.7, "pctRejeitado": 16.7,
+    "duracaoMediaMs": 121.8
+  },
+  "distribuicaoMudancas": { "fusao": 2, "divisao": 2, "adicao": 2, "remocao": 3, "ajuste_escopo_criterio": 4 },
+  "porModelo": [
+    {
+      "modelo": "llama-cpu-qwen4/qwen4-35b-a3b-cpu", "provider": "llama-cpu-qwen4",
+      "totalRevisoes": 2, "identico": 1, "alterado": 1, "skip": 0, "rejeitado": 0,
+      "pctIdentico": 50, "pctAlterado": 50, "pctSkip": 0, "pctRejeitado": 0,
+      "duracaoMediaMs": 90
+    }
+  ],
+  "geradoEm": "2026-12-30T01:00:00.000Z"
+}
+```
+
+- `duracaoMediaMs`: média dos `duracao_ms` **não nulos** com 1 casa decimal
+  (totais e `porModelo`); `null` quando o grupo não tem nenhuma duração.
+- `distribuicaoMudancas`: soma de `diff_json.changeTypes`
+  (`fusao`/`divisao`/`adicao`/`remocao`/`ajuste_escopo_criterio` — espelho de
+  `PLAN_REVIEW_CHANGE_TYPES` em `motor-v3/src/review/planReviewDiff.ts`),
+  tolerante a JSON string ou objeto e a linhas antigas com `diff_json = NULL`.
+- `porModelo`: agrupamento por `(modelo ?? 'nao_informado', provider)`,
+  ordenado por `totalRevisoes DESC, modelo ASC`.
+- Percentuais sempre com 1 casa decimal; `0` quando `totalRevisoes === 0`.
+
+Consumidor: bloco de calibração da revisão de plano na tela do Mapa de agentes
+(nenhum dashboard novo — o Mapa já comporta o bloco).
+
+**Campo aditivo `task.planReview` no `motor-detail` (§3.4):** resumo da última
+revisão da tarefa (`null` quando não há revisão ou tabela ausente), usado pelo
+badge "plano revisado (n→m)" / "revisão de plano pulada". Não afeta
+`taskDetailSnapshotSchema` (task é `z.record` aberto).
+
+Cobertura de contrato: `api/__tests__/calibracao-revisao-plano.spec.ts`
+(fixture pré-calculada: totais, percentuais, distribuição, média, quebra por
+modelo, período e SQL canônica) e
+`api/__tests__/gerenteagentes.service.calibracao-revisao-plano.spec.ts`
+(service executa a SQL canônica com filtro, shape da resposta, zeros sem
+tabela/dados, 400 para período inválido, rota + roles + delegação do
+controller, `task.planReview` presente/`null` no motor-detail).

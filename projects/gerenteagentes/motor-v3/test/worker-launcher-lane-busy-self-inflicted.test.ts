@@ -107,18 +107,61 @@ describe('WorkerLauncher — parede auto-infligida pós-injeção em lane ocupad
     const result = await buildLauncher({ maxAttempts: 2 }).executeTask(mockContext, 'Corrigir baseline vermelho', ['m-a', 'm-b'], onModelFailure)
 
     expect(result.laneBusySelfInflicted).toBeUndefined() // não é parede auto-infligida
-    expect(onModelFailure).toHaveBeenCalled() // caminho histórico intacto para falhas reais
+    // task-p2-1439 desvio 7: SESSION_FAILED genérico NÃO é prova de falha de
+    // provider — cooldown suprimido (a regex antiga entrava em cooldown por ele).
+    expect(onModelFailure).not.toHaveBeenCalled()
     expect(mockContext.generation).toBeGreaterThan(1) // cadeia avançou normalmente
   })
 
-  it('mesma takeover fora de baseline_fix mantém o comportamento histórico (sem alterar outros kinds)', async () => {
+  it('takeover em DEV com handoffSessionOnTimeout: handoff ao reconciliador sem consumir a cadeia (task-p2-1439 desvio 6b)', async () => {
     mockContext.sessionKind = 'dev' as PrimitiveContext['sessionKind']
+    mockContext.onFailureSignaturePersist = vi.fn()
     mocks.waitForCompletion.handler.mockResolvedValue({ success: false, error: TAKEOVER })
 
-    const result = await buildLauncher().executeTask(mockContext, 'Tarefa dev comum', ['m-a'], onModelFailure)
+    const result = await buildLauncher({ handoffSessionOnTimeout: true }).executeTask(
+      mockContext,
+      'Tarefa dev comum',
+      ['m-a'],
+      onModelFailure,
+    )
 
     expect(result.success).toBe(false)
-    expect(result.laneBusySelfInflicted).toBeUndefined() // sinal só vale para baseline_fix
-    expect((result.failures ?? []).length).toBeGreaterThanOrEqual(1) // tentativa consumida como antes
+    expect(result.sessionHandedOff).toBe(true) // takeover ⇒ handoff ao reconciliador
+    expect(onModelFailure).not.toHaveBeenCalled() // sem cooldown/promoção de modelo
+    expect(mockContext.generation).toBe(1) // promoção legítima NÃO ocorreu
+    expect(mocks.createSession.handler).toHaveBeenCalledTimes(1) // sessão preservada para o reconciliador
+    expect(mockContext.onFailureSignaturePersist).toHaveBeenCalledWith(
+      expect.objectContaining({ branch: 'handoff', signature: 'run_interrupted_with_partial_output' }),
+    ) // assinatura persistida em motor_agent_sessions (desvio 6f)
+  })
+
+  it('sendMessage diferido por lane ocupada em DEV com handoffSessionOnTimeout devolve sessionHandedOff=true (contexto e comando)', async () => {
+    mockContext.sessionKind = 'dev' as PrimitiveContext['sessionKind']
+    mockContext.onFailureSignaturePersist = vi.fn()
+    mocks.sendMessage.handler.mockResolvedValue({ success: false, error: DEFERRED })
+
+    // 1) Comando principal
+    const mainResult = await buildLauncher({ handoffSessionOnTimeout: true }).executeTask(
+      mockContext,
+      'Tarefa dev comum',
+      ['m-a'],
+      onModelFailure,
+    )
+    expect(mainResult.success).toBe(false)
+    expect(mainResult.sessionHandedOff).toBe(true)
+    expect(mainResult.laneBusySelfInflicted?.error).toContain('[LANE_BUSY_DEFERRED]')
+    expect(onModelFailure).not.toHaveBeenCalled()
+
+    // 2) Envio de contexto longo (DevelopmentPrompt com context)
+    const ctxResult = await buildLauncher({ handoffSessionOnTimeout: true }).executeTask(
+      mockContext,
+      { context: 'Contexto extenso da subtarefa', header: 'Implemente X' },
+      ['m-a'],
+      onModelFailure,
+    )
+    expect(ctxResult.success).toBe(false)
+    expect(ctxResult.sessionHandedOff).toBe(true)
+    expect(ctxResult.laneBusySelfInflicted?.error).toContain('[LANE_BUSY_DEFERRED]')
+    expect(onModelFailure).not.toHaveBeenCalled()
   })
 })

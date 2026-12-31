@@ -1,6 +1,17 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise'
 
-export type ProviderPhase = 'analysis' | 'development' | 'monitor' | 'review'
+/**
+ * Fases contadas pela política de capacidade (spec specs/politica-capacidade-provider.md).
+ *
+ * `plan_review` (funcionalidade revisao-de-plano-analista, task-p2-1398): a sessão do
+ * REVISOR DE PLANO tem fase PRÓPRIA em motor_active_executions — não reaproveita
+ * `'monitor'` (semântica de missão de bloqueio) nem `'review'` (revisão de subtarefa).
+ * DECISÃO DE CONTAGEM: revisão de plano é revisão DO ANALISTA → conta em
+ * `limite_revisoes` (mesmo bucket da fase `'review'`) e também no
+ * `limite_execucao_total`. Saturação gera espera durável com phase `'plan_review'`
+ * (ENUM ampliado pela migration 0157_capacity_wait_phase_plan_review.sql).
+ */
+export type ProviderPhase = 'analysis' | 'development' | 'monitor' | 'review' | 'plan_review'
 
 export interface ProviderCapacityDecision {
   available: boolean
@@ -155,6 +166,12 @@ export async function selectProviderChainPair(
  * em `review_count` e também no `limite_execucao_total` — quem reserva é quem
  * executa, então lease de revisão é execução ativa. `limite_revisoes` é o
  * limite específico da fase de revisão.
+ * REVISÃO DE PLANO (funcionalidade 9, task-p2-1398 subtarefa 1): a sessão do
+ * revisor de plano tem fase PRÓPRIA (`plan_review`, não reaproveita `'monitor'`
+ * nem `'review'`) mas conta NO MESMO bucket: leases vivos phase IN ('review',
+ * 'plan_review') somam em `review_count` → regidos por `limite_revisoes` e pelo
+ * total compartilhado. Decisão registrada na spec §4.4; espera durável usa
+ * phase `'plan_review'` (ENUM ampliado pela migration 0157).
  * PÓS-DEPLOY (tarefa monitor-posdeploy-leitura, subtarefa 3 — decisão do
  * Alexandre 2026-12-15): o Monitor clássico (lease `phase='monitor'`) continua
  * contando em `monitor_count` E no `limite_execucao_total` exatamente como
@@ -194,7 +211,9 @@ export async function providerCapacityDecision(
     ? limit.limite_analises
     : phase === 'development'
       ? limit.limite_desenvolvimento
-      : phase === 'review'
+      // Revisor de plano (`plan_review`) é revisão do analista: mesmo teto da fase
+      // `review` (`limite_revisoes`) — decisão registrada na spec §4.4.
+      : phase === 'review' || phase === 'plan_review'
         ? limit.limite_revisoes
         : null
   const [rows] = await connection.query<Array<RowDataPacket & { analysis_count: number | string; development_count: number | string; monitor_count: number | string; review_count: number | string }>>(
@@ -212,7 +231,7 @@ export async function providerCapacityDecision(
        (SELECT COUNT(*) FROM motor_active_executions e
          WHERE e.provider = ? AND e.phase = 'monitor' AND e.expires_at > NOW()) AS monitor_count,
        (SELECT COUNT(*) FROM motor_active_executions e
-         WHERE e.provider = ? AND e.phase = 'review' AND e.expires_at > NOW()) AS review_count`,
+         WHERE e.provider = ? AND e.phase IN ('review', 'plan_review') AND e.expires_at > NOW()) AS review_count`,
     [provider, provider, provider, provider, provider],
   )
   const counts = rows[0] ?? { analysis_count: 0, development_count: 0, monitor_count: 0, review_count: 0 }
@@ -226,7 +245,14 @@ export async function providerCapacityDecision(
   const totalLimit = limit.limite_execucao_total == null ? null : Number(limit.limite_execucao_total)
   if (totalLimit != null && total >= totalLimit) return { available: false, limitScope: 'provider', limitValue: totalLimit }
   if (phaseLimit != null) {
-    const current = phase === 'analysis' ? analysis : phase === 'development' ? development : phase === 'review' ? review : monitor
+    const current =
+      phase === 'analysis'
+        ? analysis
+        : phase === 'development'
+          ? development
+          : phase === 'review' || phase === 'plan_review'
+            ? review
+            : monitor
     if (current >= Number(phaseLimit)) return { available: false, limitScope: 'provider', limitValue: Number(phaseLimit) }
   }
   return { available: true, limitScope: null, limitValue: null }

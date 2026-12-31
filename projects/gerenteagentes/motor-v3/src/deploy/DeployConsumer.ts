@@ -1189,6 +1189,43 @@ export class DeployConsumer {
       const ownerLabel = lockOwner && lockOwner !== batch.batchId
         ? lockOwner
         : (lockOwner ? `${lockOwner} (reclamante re-incidiu sobre a propria trava)` : 'desconhecido')
+      // Porta nova de adiamento (task-p2-1403, bloqueios 5447/5448/5449, hardening
+      // 30/12): o dono é a lane urgente e ela está VIVA (subtarefa running com
+      // heartbeat fresco)? Então isto é espera legítima, não falha — a conclusão
+      // da própria urgente depende de um batch deste motor, e o retry por throw
+      // queimava gate (~95s) + tentativa + bloqueio a cada ciclo (3× em 15min,
+      // com o request morrendo em 'failed' e pedindo external-resolution humana).
+      // Adiamento canônico = mesmo caminho do pipeline_not_drained:
+      // deferBatchForDrain (requests→pending, lote fecha como adiamento, sem
+      // bloqueio) + requeueForDeployRetry (backoff 30s·2^n, nível do dispatch)
+      // + diagnóstico DEPLOY_DRAIN_MODE_EVENT. Repositórios/mocks sem o método
+      // ou falha de leitura = fluxo legado byte a byte (throw abaixo).
+      const urgentGate = (this.repository as DeployRepository & {
+        urgentLockActive?: () => Promise<{ live: boolean; owner: string | null }>
+      }).urgentLockActive
+      if (typeof urgentGate === 'function') {
+        const urgency = await urgentGate.call(this.repository).catch(() => null)
+        if (urgency?.live) {
+          const reason = `urgente_lock_hold: ${urgency.owner ?? 'desconhecido'}`
+          await this.repository.deferBatchForDrain(batch.batchId, reason)
+          if (batch.workspacePath) {
+            await this.removeComposedWorktree(batch.repoPath, batch.workspacePath).catch(() => undefined)
+          }
+          await this.repository.requeueForDeployRetry(message, 'urgente_lock_hold')
+          await this.recordEvent(message.taskId, DEPLOY_DRAIN_MODE_EVENT, {
+            mode: 'urgent-lock-guard', action: 'batch_deferred', reasonCode: 'urgente_lock_hold',
+            batchId: batch.batchId, lockOwner: urgency.owner,
+          })
+          console.log(JSON.stringify({
+            event: 'deploy_batch_deferred_urgent_lock', batchId: batch.batchId,
+            lockOwner: urgency.owner, taskId: message.taskId,
+          }))
+          await this.log(operationId, 2, 'deploy_wait_completed', 'skipped', message, {
+            batchId: batch.batchId, reasonCode: 'urgente_lock_hold', result: { lockOwner: urgency.owner },
+          })
+          return
+        }
+      }
       // D4a (E53, padrão exact/code da 0075): lock ocupado ganha trilha de
       // catálogo. Trilha pura — o throw abaixo continua sendo o mecanismo de
       // retry do legado (reação occ-1 A06_RETRY não tem efeito físico aqui).

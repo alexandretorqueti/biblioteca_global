@@ -2,6 +2,8 @@
 
 Varredura realizada em `motor/src`, `motor-v3/package.json`, `motor-v3/README.md` e migrations do projeto. O valor indicado é o default/fallback efetivo quando não existe valor específico da tarefa ou do projeto.
 
+> Fluxos relacionados fora deste mapeamento de configurações: setup standalone de projetos fora da biblioteca (`project_layout='standalone'`, smoke opcional, rota oficial de re-verificação) — ver `docs/SETUP-STANDALONE-FORA-BIBLIOTECA.md` na raiz do repo (task-p2-1429).
+
 ## Parâmetros operacionais candidatos à tela CONFIGURAÇÕES
 
 | Nome estável sugerido | Valor atual | Origem | Consumidor(es) | Impacto |

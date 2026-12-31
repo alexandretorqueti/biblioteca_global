@@ -298,7 +298,7 @@ describe('providerCapacityDecision — fase review', () => {
     expect(decision.limitValue).toBe(1)
     const countQuery = db.calls.find(c => c.sql.includes('AS review_count'))
     expect(countQuery).toBeDefined()
-    expect(countQuery!.sql).toMatch(/e\.phase = 'review'/)
+    expect(countQuery!.sql).toMatch(/e\.phase IN \('review', 'plan_review'\)/)
     expect(countQuery!.sql).toMatch(/e\.expires_at > NOW\(\)/)
   })
 
@@ -315,6 +315,47 @@ describe('providerCapacityDecision — fase review', () => {
     })
     const decision = await providerCapacityDecision({ query: db.query } as never, 'vllm', 'development')
     expect(decision.available).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// task-p2-1398 subtarefa 1 — fase PRÓPRIA `plan_review` na mesma política:
+// lease vivo phase='plan_review' ocupa vaga em limite_revisoes E no total;
+// release/sweeper devolvem a vaga; capacity_wait durável usa phase 'plan_review'.
+// ---------------------------------------------------------------------------
+describe('providerCapacityDecision — fase plan_review (revisor de plano)', () => {
+  it('lease vivo plan_review ocupa vaga: review_count inclui IN(review, plan_review) e satura limite_revisoes', async () => {
+    const db = makeDb({
+      limits: [{ limite_execucao_total: null, limite_analises: null, limite_desenvolvimento: null, limite_revisoes: 1 }],
+      reviewCount: 1,
+    })
+    const decision = await providerCapacityDecision({ query: db.query } as never, 'vllm', 'plan_review')
+    expect(decision.available).toBe(false)
+    expect(decision.limitScope).toBe('provider')
+    expect(decision.limitValue).toBe(1)
+    const countQuery = db.calls.find(c => c.sql.includes('AS review_count'))!
+    // MESMA contagem da fase irmã: leases vivos phase IN ('review','plan_review').
+    expect(countQuery.sql).toMatch(/e\.phase IN \('review', 'plan_review'\)/)
+  })
+
+  it('plan_review também conta no limite_execucao_total compartilhado (satura com review_count=2)', async () => {
+    const db = makeDb({
+      limits: [{ limite_execucao_total: 2, limite_analises: null, limite_desenvolvimento: null, limite_revisoes: null }],
+      reviewCount: 2,
+    })
+    const decision = await providerCapacityDecision({ query: db.query } as never, 'vllm', 'plan_review')
+    expect(decision.available).toBe(false)
+    expect(decision.limitScope).toBe('provider')
+    expect(decision.limitValue).toBe(2)
+  })
+
+  it('release devolve a vaga: sem lease vivo → sessão plan_review roda', async () => {
+    const db = makeDb({
+      limits: [{ limite_execucao_total: null, limite_analises: null, limite_desenvolvimento: null, limite_revisoes: 1 }],
+      reviewCount: 0,
+    })
+    const decision = await providerCapacityDecision({ query: db.query } as never, 'vllm', 'plan_review')
+    expect(decision.available).toBe(true)
   })
 })
 

@@ -29,7 +29,8 @@
  * `inicio`/`fim` (intervalo sobre `assets.criado_em`), `agenteId`
  * (assets→jobs→briefs), `search` (url/tema/tags), `page` (default 1),
  * `pageSize` (default 20, máx 100) e `orderBy` ("campo:asc|desc", default
- * `criado_em:desc`). Resposta: `{ itens, total, page, pageSize }`.
+ * `criado_em:desc`; campo simples sem direção — ex.: "id" — é tolerado como
+ * campo:asc). Resposta: `{ itens, total, page, pageSize }`.
  * Filtro/paginação/orderBy inválidos → 400 (mensagens casadas com o
  * CrudService; validação em `montarFiltroAssets`, função pura).
  */

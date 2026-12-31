@@ -34,15 +34,55 @@ export type SetupGateResult =
 export type ProjectLayout = 'monorepo' | 'standalone'
 
 /**
+ * task-p2-1429: deploy_kind que dispensa smoke_test de ambiente no gate de
+ * setup standalone. Projetos standalone SEM deploy próprio (deploy_kind=
+ * 'manual') não têm ambiente criado pelo Motor — não há o que smoke-testar;
+ * o gate passa a exigir apenas checklist + artefatos. Monorepo e standalone
+ * COM deploy próprio ('blue-green-api' | 'script' | 'container-rebuild')
+ * continuam exigindo smoke_test 2xx.
+ */
+export const SETUP_SMOKE_WAIVED_DEPLOY_KIND = 'manual'
+
+/** Marca de procedência da evidência standalone verificada sem ambiente. */
+export const SETUP_STANDALONE_EVIDENCE_ORIGIN = 'setup_standalone_sem_ambiente'
+
+/** true quando o layout+deployKind dispensam a evidência smoke_test. */
+export function setupSmokeTestWaived(layout: ProjectLayout, deployKind?: string | null): boolean {
+  return layout === 'standalone' && String(deployKind ?? '').trim() === SETUP_SMOKE_WAIVED_DEPLOY_KIND
+}
+
+/**
+ * true quando o objeto de evidência carrega o checklist standalone completo
+ * (repoInspected/analystContext/commitPush === true). Usado para promover
+ * candidatos sem smoke_test quando o gate o dispensa (standalone manual).
+ */
+export function hasValidStandaloneChecklist(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const checklist = (value as { checklist?: unknown }).checklist
+  if (!checklist || typeof checklist !== 'object' || Array.isArray(checklist)) return false
+  const c = checklist as Partial<SetupChecklist>
+  return c.repoInspected === true && c.analystContext === true && c.commitPush === true
+}
+
+/**
  * Validação determinística do resultado do setup. O prompt é apenas uma
  * orientação: o projeto só pode virar `verified` quando esta função aceitar
  * todos os itens aplicáveis e uma evidência JSON de HTTP 2xx.
  */
-export function validateProjectSetupEvidence(input: unknown, layout: ProjectLayout = 'monorepo'): SetupGateResult {
+export function validateProjectSetupEvidence(
+  input: unknown,
+  layout: ProjectLayout = 'monorepo',
+  deployKind?: string | null,
+): SetupGateResult {
   if (!input || typeof input !== 'object') return { ok: false, reasons: ['evidência de setup ausente'] }
   const evidence = input as Partial<SetupEvidence>
   const checklist = evidence.checklist
   const reasons: string[] = []
+  // task-p2-1429: standalone sem deploy próprio (deploy_kind='manual') não
+  // tem ambiente para smoke-testar — smoke passa a ser opcional; quando
+  // presente, o formato continua validado. Monorepo (default) é byte-a-byte
+  // idêntico ao comportamento anterior.
+  const smokeWaived = setupSmokeTestWaived(layout, deployKind)
   if (!checklist || typeof checklist !== 'object') {
     reasons.push('checklist ausente')
   } else {
@@ -56,14 +96,21 @@ export function validateProjectSetupEvidence(input: unknown, layout: ProjectLayo
   }
   const smoke = evidence.smoke_test
   if (!smoke || typeof smoke !== 'object') {
-    reasons.push('evidência smoke_test ausente')
+    if (!smokeWaived) reasons.push('evidência smoke_test ausente')
   } else {
     if (typeof smoke.url !== 'string' || !smoke.url) reasons.push('smoke_test.url inválida')
     if (typeof smoke.method !== 'string' || !smoke.method) reasons.push('smoke_test.method inválido')
     if (!Number.isInteger(smoke.status) || smoke.status < 200 || smoke.status >= 300) reasons.push('smoke_test.status não é 2xx')
     if (typeof smoke.timestamp !== 'string' || !smoke.timestamp || Number.isNaN(Date.parse(smoke.timestamp))) reasons.push('smoke_test.timestamp inválido')
   }
-  return reasons.length ? { ok: false, reasons } : { ok: true, evidence: evidence as SetupEvidence }
+  if (reasons.length) return { ok: false, reasons }
+  // (c) task-p2-1429: na aprovação sem smoke dispensado, injetar/aceitar a
+  // procedência auditável na evidência persistida junto de setup_verified_at.
+  const approved = evidence as SetupEvidence
+  if (smokeWaived && (!smoke || typeof smoke !== 'object') && approved.origem === undefined) {
+    return { ok: true, evidence: { ...approved, origem: SETUP_STANDALONE_EVIDENCE_ORIGIN } }
+  }
+  return { ok: true, evidence: approved }
 }
 
 /**
@@ -151,7 +198,12 @@ export async function resolveSetupProjectDir(
       }
     } catch { /* tenta o próximo candidato (host ↔ container) */ }
   }
-  throw new Error(`repositório inacessível no container do Motor: ${original}`)
+  // (d) task-p2-1429: mensagem canônica orienta o bind ausente no compose —
+  // o Motor não altera compose/OpenClaw, apenas aponta a correção (INFRA.md).
+  throw new Error(
+    `repositório inacessível no container do Motor: ${original} — bind ausente no compose ` +
+      `(monte o repo_path como volume no container do Motor; ver /data/workspace/INFRA.md)`,
+  )
 }
 
 /**
@@ -225,9 +277,11 @@ export async function validateSetupCompletion(input: {
   evidence: unknown
   projectDir: string
   layout?: ProjectLayout
+  /** task-p2-1429: deploy_kind do projeto (standalone+'manual' dispensa smoke). */
+  deployKind?: string | null
   fs?: FsLike
 }): Promise<SetupGateResult> {
-  const evidenceGate = validateProjectSetupEvidence(input.evidence, input.layout ?? 'monorepo')
+  const evidenceGate = validateProjectSetupEvidence(input.evidence, input.layout ?? 'monorepo', input.deployKind ?? null)
   const artifactGate = await validateProjectSetupArtifacts(input.projectDir, input.fs)
   if (!evidenceGate.ok && !artifactGate.ok) {
     return { ok: false, reasons: [...evidenceGate.reasons, ...artifactGate.reasons] }

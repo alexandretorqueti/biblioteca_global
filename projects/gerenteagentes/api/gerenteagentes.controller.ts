@@ -434,6 +434,22 @@ export class GerenteAgentesController {
     return this.service.retomarMonitor();
   }
 
+  /**
+   * task-p2-1429 (subtarefa 3): re-verificação OFICIAL de setup por projeto —
+   * sanar estados 'failed' heredados SEM SQL manual, re-executando o fluxo
+   * canônico de conclusão (validateSetupCompletion ciente de standalone/
+   * deploy_kind). Idempotente: nunca rebaixa projeto já 'verified'.
+   */
+  @Post('projetos/:id/setup/reverify')
+  @Roles('admin', 'gerente', 'operador')
+  reverifySetup(
+    @CurrentProject() projeto: ProjetoResumo,
+    @CurrentUser() usuario: UsuarioAutenticado,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.reverifyProjectSetup(projeto, id, usuario.email || usuario.username || String(usuario.id));
+  }
+
   @Post('tarefas/:id/unlock')
   @Roles('admin', 'gerente', 'operador')
   desbloquearTarefa(
@@ -746,6 +762,24 @@ export class GerenteAgentesController {
     });
   }
 
+  /**
+   * GET tarefas/:id/subtarefas/:seq/verificacao — rodadas/opiniões da revisão
+   * pós-subtarefa (`motor_subtask_reviews`) para o botão "resultado da
+   * verificação" (task-p2-1379, subtarefa 1). Rota de leitura da mesma família
+   * da irmã `sessao`: mesmos guards do @Controller (JwtAuthGuard,
+   * ProjectScopeGuard, RolesGuard), sem @Roles extra. Subtarefa nunca
+   * verificada/inexistente ⇒ 200 com array vazio (o service nunca lança 404
+   * aqui).
+   */
+  @Get('tarefas/:id/subtarefas/:seq/verificacao')
+  verificarSubtarefa(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('seq', ParseIntPipe) seq: number,
+  ) {
+    return this.service.verificacaoSubtarefa(projeto, id, seq);
+  }
+
   @Get('tarefas/:id/sessoes-analista')
   visualizarSessoesAnalistaTarefa(
     @CurrentProject() projeto: ProjetoResumo,
@@ -814,6 +848,25 @@ export class GerenteAgentesController {
   @Roles('admin', 'gerente', 'operador')
   listarCalibracaoRevisao(@CurrentProject() projeto: ProjetoResumo) {
     return this.service.listarCalibracaoRevisao(projeto);
+  }
+
+  /**
+   * Contadores de calibração da Revisão de Plano (funcionalidade 9,
+   * task-p2-1402/2499): totais/percentuais por veredito, distribuição de
+   * tipos de mudança, duração média e quebra por modelo sobre
+   * `task_plan_reviews`, com filtro de período `dias` OU `desde`/`ate`
+   * (sem parâmetros = todo o histórico). Leitura pura; tabela ausente ou
+   * vazia → estrutura zerada; período inválido → 400.
+   */
+  @Get('relatorios/calibracao-revisao-plano')
+  @Roles('admin', 'gerente', 'operador')
+  listarCalibracaoRevisaoPlano(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Query('dias') dias?: string,
+    @Query('desde') desde?: string,
+    @Query('ate') ate?: string,
+  ) {
+    return this.service.listarCalibracaoRevisaoPlano(projeto, { dias, desde, ate });
   }
 
   // ============================================================================
@@ -978,6 +1031,38 @@ export class GerenteAgentesController {
       throw new BadRequestException('Body inválido — esperado { timeoutMs: number | null }');
     }
     return this.service.setPostDeployConfig(this.projectKeyOuErro(projectKey), body.timeoutMs);
+  }
+
+  // ============================================================================
+  // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
+  // task-p2-1403/2518)
+  //
+  // `projeto_motor_config.plan_review_enabled` (migration 0161): desligada
+  // (default) o fluxo segue idêntico ao pré-funcionalidade; ligada, o plano do
+  // analista é revisado por um segundo modelo antes de criar as subtarefas.
+  // O revisor usa a cadeia MONITOR configurada no projeto — nenhum modelo é
+  // hardcoded aqui. Mesmo caminho/permissão do postdeploy-config
+  // (admin/gerente/operador); vale para a próxima análise, sem redeploy.
+  // ============================================================================
+
+  /** Lê a flag de revisão de plano do projeto. */
+  @Get('plan-review-config/:projectKey')
+  @Roles('admin', 'gerente', 'operador')
+  getPlanReviewConfig(@Param('projectKey') projectKey: string) {
+    return this.service.getPlanReviewConfig(this.projectKeyOuErro(projectKey));
+  }
+
+  /** Grava a flag de revisão de plano do projeto ({ planReviewEnabled: boolean }). */
+  @Put('plan-review-config/:projectKey')
+  @Roles('admin', 'gerente', 'operador')
+  setPlanReviewConfig(
+    @Param('projectKey') projectKey: string,
+    @Body() body: { planReviewEnabled?: unknown },
+  ) {
+    if (!body || typeof body !== 'object' || !('planReviewEnabled' in body)) {
+      throw new BadRequestException('Body inválido — esperado { planReviewEnabled: boolean }');
+    }
+    return this.service.setPlanReviewConfig(this.projectKeyOuErro(projectKey), body.planReviewEnabled);
   }
 
   /**

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { PostDeployVerifier } from '../src/monitor/PostDeployVerifier.js'
+import { PostDeployVerifier, resolvePostDeployScanWindowHours, POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT } from '../src/monitor/PostDeployVerifier.js'
 import type { PostDeployPromptResolver } from '../src/monitor/PostDeployPromptResolver.js'
 import type { QueueMessage } from '../src/queue/index.js'
 import type { WorkerLauncher } from '../src/worker-launcher/WorkerLauncher.js'
@@ -24,6 +24,11 @@ interface MockVerificationRow {
   status: string
   verdict_json: string | null
   retry_count: number
+  /** Aid de modelagem: força a varredura a devolver a linha mesmo fora
+   * das condições-relógio do WHERE real (impossíveis de simular em memória). */
+  scan?: boolean
+  /** Coluna de intenção (migration 0142) — gravada pelo CAS pending→running. */
+  claim_execution_id?: string | null
 }
 
 /** Pool mock que simula INSERT IGNORE com unique key em batch_id */
@@ -33,6 +38,13 @@ function createMockPool(state: {
   nextId: number
   workerResponse?: { success: boolean; response: string; attempts: number; model: string }
   promptError?: Error
+  /** Barreira de corrida: chamada DENTRO do CAS pending→running, após a
+   * leitura do status e antes do flip — modela a janela atômica do
+   * UPDATE ... WHERE status='pending' do MySQL entre duas varreduras. */
+  hooks?: { insideCasAfterCheck?: () => Promise<void> }
+  /** Contador de INCORRENCIAS do CAS pending→running (sucesso ou não) —
+   * prova de que nenhum caminho promove duas vezes. */
+  casInvocations?: Array<{ batchId: string; executionId: string | null; affected: boolean }>
 }) {
   const pool = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
@@ -55,6 +67,19 @@ function createMockPool(state: {
         return [{ affectedRows: 1 }]
       }
 
+      // Reset de 'running' órfã (resetStaleRunningVerification): re-pendência
+      // CAS que só casa em status='running' (SET pv.status = 'pending').
+      if (
+        sqlLower.includes('update motor_postdeploy_verifications')
+        && sqlLower.includes("pv.status = 'pending'")
+      ) {
+        const batchId = (params as string[])[0]
+        const existing = state.verifications.find(v => v.batch_id === batchId)
+        if (!existing || existing.status !== 'running') return [{ affectedRows: 0 }]
+        existing.status = 'pending'
+        return [{ affectedRows: 1 }]
+      }
+
       // Promoção pending→running (promotePendingToRunning, 1ª rodada e retry):
       // CAS que só casa em status='pending'.
       if (
@@ -65,10 +90,27 @@ function createMockPool(state: {
         // senão [batchId] — o batchId é sempre o ÚLTIMO parâmetro.
         const p = (params ?? []) as string[]
         const batchId = p[p.length - 1]
+        const hasIntent = sqlLower.includes('claim_execution_id')
         const existing = state.verifications.find(v => v.batch_id === batchId)
-        if (!existing) return [{ affectedRows: 0 }]
-        if (existing.status !== 'pending') return [{ affectedRows: 0 }]
+        if (!existing) {
+          state.casInvocations?.push({ batchId, executionId: hasIntent ? p[0] ?? null : null, affected: false })
+          return [{ affectedRows: 0 }]
+        }
+        if (existing.status !== 'pending') {
+          state.casInvocations?.push({ batchId, executionId: hasIntent ? p[0] ?? null : null, affected: false })
+          return [{ affectedRows: 0 }]
+        }
+        // Janela de corrida: duas varreduras podem chegar juntas aqui; a
+        // barreira força a interleaving e a releitura abaixo replica a
+        // atomicidade do WHERE status='pending' (vencedor = primeiro flip).
+        if (state.hooks?.insideCasAfterCheck) await state.hooks.insideCasAfterCheck()
+        if (existing.status !== 'pending') {
+          state.casInvocations?.push({ batchId, executionId: hasIntent ? p[0] ?? null : null, affected: false })
+          return [{ affectedRows: 0 }]
+        }
         existing.status = 'running'
+        if (hasIntent) existing.claim_execution_id = p[0] ?? null
+        state.casInvocations?.push({ batchId, executionId: hasIntent ? p[0] ?? null : null, affected: true })
         return [{ affectedRows: 1 }]
       }
 
@@ -100,15 +142,50 @@ function createMockPool(state: {
       }
 
       // Boot scan query: deploy_batches LEFT JOIN motor_postdeploy_verifications
+      // Devolve batch sem linha (pv.id IS NULL), pending com retry_count>0 e
+      // linhas marcadas com `scan: true` (ajude de modelagem para os
+      // predicados-relógio — ORPHAN/stale — que memória nenhuma resolve sozinha).
       if (sqlLower.includes('deploy_batches') && sqlLower.includes('left join motor_postdeploy_verifications')) {
+        // Janela de varredura do mock espelha o BIND real do bootScan (subtarefa 1
+        // posdeploy-resgate-sem-janela-48h): params[1] = resolvePostDeployScanWindowHours()
+        // na query real [heartbeat, window, stale×3, window(HUMAN_REDO), heartbeat].
+        // Fallback 336 = default da fonte única.
+        const windowHours = Number(params?.[1]) > 0 ? Number(params[1]) : 336
         const rows = state.deployBatches
           .filter(b => b.status === 'succeeded')
           .filter(b => {
-            const cutoff = new Date(Date.now() - 48 * 60 * 60 * 1000)
+            const cutoff = new Date(Date.now() - windowHours * 60 * 60 * 1000)
             return b.finished_at >= cutoff
           })
-          .filter(b => !state.verifications.some(v => v.batch_id === b.batch_id))
-          .map(b => ({ batch_id: b.batch_id }))
+          .filter(b => {
+            const v = state.verifications.find(x => x.batch_id === b.batch_id)
+            if (!v) return true
+            if (v.status === 'pending' && v.retry_count > 0) return true
+            return v.scan === true
+          })
+          .map(b => {
+            const v = state.verifications.find(x => x.batch_id === b.batch_id)
+            if (!v) {
+              return {
+                batch_id: b.batch_id,
+                verification_id: null,
+                verification_status: null,
+                retry_count: null,
+                has_verdict: 0,
+                heartbeat_stale: 0,
+                primary_task_id: null,
+              }
+            }
+            return {
+              batch_id: b.batch_id,
+              verification_id: v.id,
+              verification_status: v.status,
+              retry_count: v.retry_count,
+              has_verdict: v.verdict_json ? 1 : 0,
+              heartbeat_stale: 0,
+              primary_task_id: null,
+            }
+          })
         return [rows]
       }
 
@@ -359,11 +436,13 @@ describe('PostDeployVerifier — Claim idempotente e Boot scan (Subtarefa 1 / ta
       expect(state.verifications).toHaveLength(1) // Nenhuma nova
     })
 
-    it('ignora batch succeeded fora da janela de 48 horas', async () => {
+    it('reclama batch succeeded de 72h — janela padrão ampliada para 336h (subtarefa 1, regressão direta dos zumbis 703/621/610/590)', async () => {
+      // Antes da fonte única, o literal de 48h deixava este batch 'running sem
+      // verificação' zumbi ad aeternum. Com default 336h ele volta a ser varrido.
       const state = {
         verifications: [] as MockVerificationRow[],
         deployBatches: [
-          { batch_id: 'batch-old', status: 'succeeded', finished_at: new Date(Date.now() - 72 * 60 * 60 * 1000) }, // 72h atrás
+          { batch_id: 'batch-old-72h', status: 'succeeded', finished_at: new Date(Date.now() - 72 * 60 * 60 * 1000) }, // 72h atrás
         ],
         nextId: 1,
       }
@@ -378,9 +457,48 @@ describe('PostDeployVerifier — Claim idempotente e Boot scan (Subtarefa 1 / ta
       const verifier = new PostDeployVerifier(pool, worker, prompts, events, notifier, logger)
       await verifier.bootScan()
 
-      // Query retorna vazio (batch fora da janela de 48h)
+      // Dentro de 336h ⇒ o boot scan alcança e processa o batch.
+      expect(executeTaskSpy).toHaveBeenCalled()
+      expect(state.verifications).toHaveLength(1)
+      expect(state.verifications[0]!.batch_id).toBe('batch-old-72h')
+    })
+
+    it('respeita MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS=24: batch de 72h fica fora da janela (config respected)', async () => {
+      const state = {
+        verifications: [] as MockVerificationRow[],
+        deployBatches: [
+          { batch_id: 'batch-old-72h', status: 'succeeded', finished_at: new Date(Date.now() - 72 * 60 * 60 * 1000) }, // 72h atrás
+        ],
+        nextId: 1,
+      }
+      const pool = createMockPool(state)
+      const worker = createMockWorker()
+      const executeTaskSpy = worker.executeTask as ReturnType<typeof vi.fn>
+      const prompts = createMockPromptResolver()
+      const events = createMockEvents()
+      const notifier = createMockNotifier()
+      const logger = createMockLogger()
+
+      // Janela resolvida POR CONSULTA ⇒ o env definido antes do bootScan vale
+      // sem reconstruir o verifier (mesmo efeito no MySQL real).
+      process.env.MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS = '24'
+      try {
+        const verifier = new PostDeployVerifier(pool, worker, prompts, events, notifier, logger)
+        await verifier.bootScan()
+      } finally {
+        delete process.env.MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS
+      }
+
+      // Fora de 24h ⇒ intocado (proteção anti-histórico continua existindo, só
+      // que com janela configurável).
       expect(executeTaskSpy).not.toHaveBeenCalled()
       expect(state.verifications).toHaveLength(0)
+      // O bind da janela chegou à query real com o valor do env (336h default
+      // seria ≥ 72h): params[1] do SELECT bootScan.
+      const scanCall = (pool.query as ReturnType<typeof vi.fn>).mock.calls
+        .find(([sql]) => String(sql).toLowerCase().includes('left join motor_postdeploy_verifications'))
+      expect(scanCall).toBeTruthy()
+      expect(scanCall![1]).toContain(24)
     })
 
     it('ignora batch com status diferente de succeeded', async () => {
@@ -422,6 +540,169 @@ describe('PostDeployVerifier — Claim idempotente e Boot scan (Subtarefa 1 / ta
 
       // NÃO deve lançar — boot scan nunca derruba o startup
       await expect(verifier.bootScan()).resolves.toBeUndefined()
+    })
+
+    // ── Regressão da classe 5441/deploy-56c907fa (30/12/2026): bootScan da 1ª
+    // rodada claimava via INSERT IGNORE (status='pending') e rodava a
+    // verificação INLINE sem promover a 'running' — a tela mostrava 'Pendente'
+    // com a sessão do monitor viva e touchVerificationHeartbeat /
+    // recordPostDeployIntent (WHERE status='running') nunca gravavam. Fix:
+    // mesmo CAS pending→running do handle() (task-p2-1385 subtarefa 1) logo
+    // após o claim da 1ª rodada.
+    it('bootScan 1ª rodada: linha fica running ANTES do worker rodar, com claim_execution_id do boot', async () => {
+      const state = {
+        verifications: [] as MockVerificationRow[],
+        deployBatches: [
+          { batch_id: 'batch-boot-promote', status: 'succeeded', finished_at: new Date(Date.now() - 1 * 60 * 60 * 1000) },
+        ],
+        nextId: 1,
+        casInvocations: [] as Array<{ batchId: string; executionId: string | null; affected: boolean }>,
+      }
+      const pool = createMockPool(state)
+      // Snapshot do estado da linha NO MOMENTO em que o worker é chamado —
+      // pré-fix isto seria 'pending' (o incidente 750).
+      const observed: Array<{ status: string; claimExecutionId: string | null | undefined }> = []
+      const worker = {
+        executeTask: vi.fn(async () => {
+          const row = state.verifications.find(v => v.batch_id === 'batch-boot-promote')
+          observed.push({ status: row?.status ?? '<sem linha>', claimExecutionId: row?.claim_execution_id })
+          return { success: true, response: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.', attempts: 1, model: 'test-model' }
+        }),
+      } as any
+      const prompts = createMockPromptResolver()
+      const events = createMockEvents()
+      const notifier = createMockNotifier()
+      const logger = createMockLogger()
+
+      const verifier = new PostDeployVerifier(pool, worker, prompts, events, notifier, logger)
+      await verifier.bootScan()
+
+      // (1) durante a execução do worker a linha já era 'running' — nunca 'pending'
+      expect(observed).toHaveLength(1)
+      expect(observed[0]!.status).toBe('running')
+      // (2) o CAS recebeu o executionId determinístico do boot (rastro de
+      // intenção da migration 0142 também na 1ª rodada do bootScan)
+      const cas = state.casInvocations.filter(c => c.batchId === 'batch-boot-promote')
+      expect(cas).toHaveLength(1)
+      expect(cas[0]!.affected).toBe(true)
+      expect(cas[0]!.executionId).toBe('boot-scan-batch-boot-promote')
+      // (3) a linha carrega o rastro de intenção observado pelo worker
+      expect(observed[0]!.claimExecutionId).toBe('boot-scan-batch-boot-promote')
+      expect(state.verifications[0]!.status).toBe('consistent')
+    })
+
+    it('bootScan corrida A/B no mesmo batch: só uma promove e só uma missão ao worker', async () => {
+      // Linha pending/retry_count>0 pré-existente (claima pelo mesmo CAS de
+      // retry em ambos os escaneadores) — é a única forma de duas varreduras
+      // chegarem JUNTAS ao promotePendingToRunning: sem linha, a segunda
+      // já perde no INSERT IGNORE.
+      const state = {
+        verifications: [
+          { id: 31, batch_id: 'batch-boot-race', status: 'pending', verdict_json: null, retry_count: 1 },
+        ] as MockVerificationRow[],
+        deployBatches: [
+          { batch_id: 'batch-boot-race', status: 'succeeded', finished_at: new Date(Date.now() - 40 * 60 * 1000) },
+        ],
+        nextId: 32,
+        casInvocations: [] as Array<{ batchId: string; executionId: string | null; affected: boolean }>,
+        // Barreira: suspende DENTRO do CAS (após a leitura do status, antes do
+        // flip) até as duas varreduras estarem dentro da janela atômica; a
+        // releitura pós-barreira replica o WHERE status='pending' do MySQL.
+        hooks: {
+          insideCasAfterCheck: (() => {
+            let arrived = 0
+            let release!: () => void
+            const gate = new Promise<void>(resolve => { release = resolve })
+            return async () => {
+              arrived += 1
+              if (arrived >= 2) release()
+              await gate
+            }
+          })(),
+        },
+      }
+      const executeCounts: string[] = []
+      const makeWorker = () => ({
+        executeTask: vi.fn(async () => {
+          executeCounts.push('mission')
+          return { success: true, response: 'VEREDITO: CONSISTENTE\n\n## Findings\n\nNenhum finding.', attempts: 1, model: 'test-model' }
+        }),
+      }) as any
+      const makeVerifier = () => new PostDeployVerifier(
+        createMockPool(state),
+        makeWorker(),
+        createMockPromptResolver(),
+        createMockEvents(),
+        createMockNotifier(),
+        createMockLogger(),
+      )
+
+      await Promise.all([makeVerifier().bootScan(), makeVerifier().bootScan()])
+
+      // Nenhuma segunda verificação por cima da vencedora: exatamente uma
+      // missão ao worker e exatamente um CAS vencedor (a perdedora vê
+      // affectedRows=0 — no INSERT claim ou no próprio CAS — e dá skip).
+      expect(executeCounts).toHaveLength(1)
+      const cas = state.casInvocations.filter(c => c.batchId === 'batch-boot-race')
+      expect(cas.filter(c => c.affected).length).toBe(1)
+      expect(state.verifications.filter(v => v.batch_id === 'batch-boot-race')).toHaveLength(1)
+      expect(state.verifications[0]!.status).toBe('consistent')
+    })
+
+    it('bootScan caminhos retry/órfão: promotePendingToRunning NÃO é chamado duas vezes (CAS já vem do claimRetryVerification)', async () => {
+      // (a) pending + retry_count>0 → isPendingRetry → claim CAS único
+      const statePending = {
+        verifications: [
+          { id: 11, batch_id: 'batch-boot-retry-path', status: 'pending', verdict_json: null, retry_count: 1 },
+        ] as MockVerificationRow[],
+        deployBatches: [
+          { batch_id: 'batch-boot-retry-path', status: 'succeeded', finished_at: new Date(Date.now() - 50 * 60 * 1000) },
+        ],
+        nextId: 12,
+        casInvocations: [] as Array<{ batchId: string; executionId: string | null; affected: boolean }>,
+      }
+      const workerA = createMockWorker()
+      await new PostDeployVerifier(
+        createMockPool(statePending),
+        workerA,
+        createMockPromptResolver(),
+        createMockEvents(),
+        createMockNotifier(),
+        createMockLogger(),
+      ).bootScan()
+
+      expect((workerA.executeTask as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1)
+      const casA = statePending.casInvocations.filter(c => c.batchId === 'batch-boot-retry-path')
+      expect(casA).toHaveLength(1) // claimRetryVerification — sem segunda promoção do novo bloco
+      expect(casA[0]!.executionId).toBe('boot-scan-batch-boot-retry-path-retry-1')
+      expect(statePending.verifications[0]!.status).toBe('consistent')
+
+      // (b) running órfã → isOrphanRunning → reset pending + claim CAS único
+      const stateRunning = {
+        verifications: [
+          { id: 21, batch_id: 'batch-boot-orphan-path', status: 'running', verdict_json: null, retry_count: 1, scan: true },
+        ] as MockVerificationRow[],
+        deployBatches: [
+          { batch_id: 'batch-boot-orphan-path', status: 'succeeded', finished_at: new Date(Date.now() - 30 * 60 * 1000) },
+        ],
+        nextId: 22,
+        casInvocations: [] as Array<{ batchId: string; executionId: string | null; affected: boolean }>,
+      }
+      const workerB = createMockWorker()
+      await new PostDeployVerifier(
+        createMockPool(stateRunning),
+        workerB,
+        createMockPromptResolver(),
+        createMockEvents(),
+        createMockNotifier(),
+        createMockLogger(),
+      ).bootScan()
+
+      expect((workerB.executeTask as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1)
+      const casB = stateRunning.casInvocations.filter(c => c.batchId === 'batch-boot-orphan-path')
+      expect(casB).toHaveLength(1) // só o CAS do claim de retry; novo bloco não toca
+      expect(casB[0]!.executionId).toBe('boot-scan-batch-boot-orphan-path-retry-1')
+      expect(stateRunning.verifications[0]!.status).toBe('consistent')
     })
   })
 
@@ -536,5 +817,26 @@ describe('PostDeployVerifier — Claim idempotente e Boot scan (Subtarefa 1 / ta
       expect(failRow?.status).toBe('failed')
       expect(okRow?.status).toBe('consistent')
     })
+  })
+})
+
+// ───────────────────────────────────────────────────────────────────────────
+// Subtarefa 1 (posdeploy-resgate-sem-janela-48h): fonte única da janela de
+// varredura — env MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS, default 336h (14 dias).
+// ───────────────────────────────────────────────────────────────────────────
+describe('resolvePostDeployScanWindowHours — fonte única da janela (subtarefa 1)', () => {
+  it('default 336h quando o env está ausente', () => {
+    expect(POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT).toBe(336)
+    expect(resolvePostDeployScanWindowHours({})).toBe(336)
+  })
+
+  it('respeita env custom (24h — paridade config respected)', () => {
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: '24' })).toBe(24)
+  })
+
+  it('env inválido (0, negativo, NaN) cai no default — nunca desliga a janela', () => {
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: '0' })).toBe(336)
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: '-5' })).toBe(336)
+    expect(resolvePostDeployScanWindowHours({ MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS: 'abc' })).toBe(336)
   })
 })

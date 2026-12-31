@@ -1,6 +1,6 @@
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, ServiceUnavailableException, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { eq, desc, and, asc, lt, or, isNull, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
+import { eq, desc, and, asc, lt, or, isNull, isNotNull, ne, like, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { createHash, randomUUID } from 'node:crypto';
@@ -37,6 +37,18 @@ import {
   type MotivoVerificacaoPosDeploy,
   type ConsistenciaPropagada,
 } from './verificacao-posdeploy-motivo';
+// task-p2-1429 (subtarefa 3): re-verificação oficial de setup. A rota reexecuta
+// o fluxo canônico de conclusão (evidência + artefatos + gate ciente de
+// standalone/deploy_kind) via ESPELHO FIEL de motor-v3/src/setup — a API roda
+// CommonJS via @swc-node/register e NÃO importa motor-v3 (ESM) em runtime
+// (incidente da 1ª tentativa: MODULE_NOT_FOUND derrubando o boot da API). A
+// paridade do espelho é travada por api/__tests__/setup-reverify-paridade.spec.ts
+// (mesmo padrão de deploy-bloco-motivos.ts / reversoes-registrada.service.ts).
+import {
+  SETUP_TASK_PREFIX,
+  avaliarReverifySetup,
+  type ProjectLayout as SetupProjectLayout,
+} from './setup-reverify-espelho';
 import {
   tarefas,
   tarefaDependencias,
@@ -54,6 +66,7 @@ import {
   promptsContratosVersoes,
   motorAgentSessions,
   motorAgentSessionMessages,
+  motorSubtaskReviews,
   bloqueios,
   motorConfiguracoes,
   taskRuntimeFacts,
@@ -127,6 +140,21 @@ import {
   type CalibracaoRevisaoRow,
   type DistribuicaoRodadasRow,
 } from './calibracao-revisao';
+import {
+  buildSubtaskVerificacaoQuery,
+  montarSubtaskVerificacao,
+  type SubtaskVerificacaoRow,
+} from './subtask-verificacao';
+import {
+  montarRelatorioCalibracaoRevisaoPlano,
+  montarSqlCalibracaoRevisaoPlano,
+  normalizarPlanReviewResumo,
+  resolverPeriodoCalibracaoPlano,
+  sqlUltimoPlanReviewDaTarefa,
+  type PeriodoResolvido,
+  type TaskPlanReviewResumoDetalhe,
+  type TaskPlanReviewRow,
+} from './calibracao-revisao-plano';
 import { normalizeModelName } from './model-name-normalizer';
 
 /** Projeto de origem resolvido para listagem/detalhe de tarefas (subtarefa 3). */
@@ -517,6 +545,34 @@ export class GerenteAgentesService {
       };
     }));
     return { available: true, sessions: result };
+  }
+
+  /**
+   * Rodadas/opiniões da revisão pós-subtarefa de UMA subtarefa — endpoint
+   * GET tarefas/:id/subtarefas/:seq/verificacao (task-p2-1379, subtarefa 1;
+   * correção pós-deploy: o módulo `api/subtask-verificacao.ts` era stub).
+   *
+   * Executa a SQL canônica parametrizada via `dbDoMotor()` (banco já
+   * tenant-scoped — sem filtro de projeto) e normaliza com
+   * `montarSubtaskVerificacao`. Semântica de vazio alinhada ao contrato da
+   * UI: tarefa/subtarefa inexistente ou nunca verificada ⇒ array vazio com
+   * 200 (a junção lógica `subtarefas.tarefa_id × seq` simplesmente não casa
+   * linhas), nunca 404/500. Tabela ausente (banco pré-migration 0119) cai no
+   * mesmo caminho vazio via `ehTabelaAusente`.
+   */
+  async verificacaoSubtarefa(
+    _projeto: ProjetoResumo,
+    tarefaId: number,
+    seq: number,
+  ) {
+    const db = await this.dbDoMotor();
+    try {
+      const [resultado] = await db.execute(buildSubtaskVerificacaoQuery(tarefaId, seq));
+      return montarSubtaskVerificacao(resultado as unknown as SubtaskVerificacaoRow[]);
+    } catch (err) {
+      if (GerenteAgentesService.ehTabelaAusente(err)) return [];
+      throw err;
+    }
   }
 
   /**
@@ -994,6 +1050,239 @@ export class GerenteAgentesService {
     return await this.factory.obter({ id: 640 });
   }
 
+  // ==========================================================================
+  // RE-VERIFICAÇÃO OFICIAL DE SETUP (task-p2-1429, subtarefa 3)
+  // ==========================================================================
+
+  /**
+   * POST /gerenteagentes/projetos/:id/setup/reverify — rota oficial para sanar
+   * estados 'failed' heredados sem SQL manual (caso painel/19 em 30/12/2026,
+   * resolvido na época com UPDATE manual replicando o grandfathering do
+   * consoleopenclaw — precedente). Reexecuta o fluxo canônico de conclusão via
+   * `api/setup-reverify-espelho.ts` (espelho fiel de motor-v3/src/setup, com
+   * paridade travada por teste — a API não importa motor-v3 em runtime), e
+   * aplica o resultado IDEMPOTENTE:
+   *
+   * - já 'verified' ⇒ no-op auditado (guarda análoga ao
+   *   skipped_already_verified de reconcileSetupCompletion) — re-verificação
+   *   NUNCA rebaixa projeto verificado;
+   * - aprovado ⇒ setup_status='verified' + setup_verified_at + setup_evidence
+   *   (com procedência da rota) e libera as tarefas retidas pelo gate de setup
+   *   com o MESMO mecanismo/critério de releaseProjectTasksAfterSetup
+   *   (MySqlTaskCoordinatorRepository): só bloqueios 'setup_not_verified:%'
+   *   resolvidos + TASK_RESUME_REQUESTED via motor_outbox (auto_start=1,
+   *   external_id ≠ setup-<slug>);
+   * - reprovado ⇒ permanece/volta a 'failed' com setup_error descritivo
+   *   (inclui a orientação de schema smoke_test quando aplicável); repo
+   *   inacessível vira razão explícita 'bind ausente no compose' (INFRA.md),
+   *   nunca 500.
+   *
+   * Auditoria: evento setup_reverified/setup_reverify_failed em tarefa_eventos
+   * (quem pediu, resultado, razões) + mensagem legível no chat da tarefa de
+   * setup (best-effort; falha nunca reverte o fato). Resposta:
+   * {setupStatus, reasons?, releasedTasks}.
+   */
+  async reverifyProjectSetup(
+    projeto: ProjetoResumo,
+    projetoId: number,
+    ator: string,
+  ): Promise<{ setupStatus: string; reasons?: string[]; releasedTasks: Array<{ taskId: number; externalId: string }> }> {
+    // O escopo de acesso vem do token (JwtAuthGuard+ProjectScopeGuard+Roles);
+    // o alvo é o :id da rota — mesmo padrão das administrativas irmãs
+    // (sanearSessaoTarefa/desbloquearTarefa consultam o banco pelo id).
+    void projeto;
+    if (!Number.isSafeInteger(projetoId) || projetoId <= 0) {
+      throw new BadRequestException('id do projeto inválido');
+    }
+    const db = await this.dbDoMotor();
+
+    // (1) Projeto alvo na tabela canônica.
+    const projetoRows = await db.select().from(projetosCaptados)
+      .where(eq(projetosCaptados.id, Number(projetoId)))
+      .limit(1);
+    const projetoAtual = projetoRows[0] as
+      | { id: number; slug: string | null; setupStatus: string | null; setupEvidence?: unknown }
+      | undefined;
+    if (!projetoAtual) {
+      throw new NotFoundException(`Projeto ${projetoId} não encontrado`);
+    }
+    const slug = String(projetoAtual.slug ?? '');
+    const externalIdSetup = `${SETUP_TASK_PREFIX}${slug}`;
+
+    // (2) Tarefa canônica de setup (audita só existe quando id>0).
+    const tarefaSetupRows = await db.select({ id: tarefas.id })
+      .from(tarefas)
+      .where(and(eq(tarefas.projetoId, Number(projetoId)), eq(tarefas.externalId, externalIdSetup)))
+      .limit(1);
+    const tarefaSetupDbId = Number(tarefaSetupRows[0]?.id ?? 0);
+
+    // (3) Guarda de NÃO-REBAIXAMENTO (análoga ao skipped_already_verified da
+    // reconciliação canônica): 'verified' só sai por nova execução da missão de
+    // setup, nunca por re-verificação. No-op auditado.
+    if (String(projetoAtual.setupStatus ?? '') === 'verified') {
+      this.logger.log(`[setup-reverify] projeto '${slug}' já verified — no-op idempotente (pedido por ${ator})`);
+      if (tarefaSetupDbId > 0) {
+        await this.registrarEvento(
+          db,
+          { id: tarefaSetupDbId, externalId: externalIdSetup },
+          'setup_reverify_skipped',
+          ator,
+          'usuario',
+          { outcome: 'skipped_already_verified', slug },
+        ).catch(() => undefined);
+      }
+      return { setupStatus: 'verified', releasedTasks: [] };
+    }
+
+    // (4) Config do motor: layout/deploy_kind/repo_path reais do projeto.
+    const configRows = await db.select().from(projetoMotorConfig)
+      .where(eq(projetoMotorConfig.projetoId, Number(projetoId)))
+      .limit(1);
+    const config = configRows[0] as
+      | { projectLayout?: string | null; deployKind?: string | null; repoPath?: string | null }
+      | undefined;
+    const layoutRaw = String(config?.projectLayout ?? '').trim();
+    const layout: SetupProjectLayout = layoutRaw === 'standalone' ? 'standalone' : 'monorepo';
+    const deployKind = config?.deployKind != null ? String(config.deployKind) : null;
+    const repoPathRaw = config?.repoPath != null ? String(config.repoPath).trim() : '';
+    const repoPath = repoPathRaw === '' ? null : repoPathRaw;
+
+    // (5) Evidências: subtarefas verified da tarefa setup (ordem id — mesma
+    // regra do reconcile canônico).
+    let resultados: Array<string | null> = [];
+    if (tarefaSetupDbId > 0) {
+      const resultadosRows = await db.select({ resultado: subtarefas.resultado })
+        .from(subtarefas)
+        .where(and(
+          eq(subtarefas.tarefaId, tarefaSetupDbId),
+          eq(subtarefas.status, 'verified'),
+          sql`${subtarefas.resultado} IS NOT NULL`,
+        ))
+        .orderBy(asc(subtarefas.id));
+      resultados = (resultadosRows as Array<{ resultado: string | null }>).map((r) => r.resultado);
+    }
+
+    // (6) Decisão canônica (espelho) — nunca lança: repo inacessível vira razão.
+    const avaliacao = await avaliarReverifySetup({
+      resultados,
+      evidenciaPersistida: projetoAtual.setupEvidence,
+      repoPath,
+      slug,
+      layout,
+      deployKind,
+    });
+    if (tarefaSetupDbId <= 0 && !avaliacao.ok) {
+      avaliacao.reasons.unshift(`tarefa setup canônica '${externalIdSetup}' não encontrada para o projeto ${projetoId}`);
+      avaliacao.setupError = `Setup reprovado na re-verificação oficial (POST /gerenteagentes/projetos/:id/setup/reverify): ${avaliacao.reasons.join('; ')}`;
+    }
+    const aprovado = avaliacao.ok;
+    const reasons = aprovado ? undefined : avaliacao.reasons;
+    // Narrowing prévio da união discriminada (o closure da tx não preserva o
+    // narrowing de `if (aprovado)`).
+    const evidenciaAprovada = aprovado ? avaliacao.evidence : null;
+    const setupErrorReprovado = aprovado ? null : avaliacao.setupError;
+
+    // (7) Aplicação idempotente na MESMA transação (fato + eventos, padrão do
+    // service): converge verified/failed e libera tarefas retidas.
+    const releasedTasks: Array<{ taskId: number; externalId: string }> = [];
+    await db.transaction(async (tx) => {
+      if (aprovado) {
+        await tx.update(projetosCaptados)
+          .set({
+            setupStatus: 'verified',
+            setupError: null,
+            setupVerifiedAt: new Date(),
+            setupEvidence: evidenciaAprovada,
+          })
+          .where(eq(projetosCaptados.id, Number(projetoId)));
+
+        // Liberação das retidas — critério exato de releaseProjectTasksAfterSetup:
+        // auto_start=1, external_id não-nulo e ≠ setup-<slug>, bloqueio ABERTO
+        // 'setup_not_verified:%'. Nunca resolve bloqueios de outros motivos.
+        const retidasRows = await tx.select({ id: tarefas.id, externalId: tarefas.externalId })
+          .from(tarefas)
+          .where(and(
+            eq(tarefas.projetoId, Number(projetoId)),
+            eq(tarefas.autoStart, true),
+            isNotNull(tarefas.externalId),
+            ne(tarefas.externalId, externalIdSetup),
+            sql`EXISTS (
+              SELECT 1 FROM bloqueios b
+               WHERE b.tarefa_id = tarefas.id AND b.resolved_at IS NULL
+                 AND b.block_reason LIKE 'setup_not_verified:%'
+            )`,
+          ));
+        for (const retida of retidasRows as Array<{ id: number; externalId: string | null }>) {
+          await tx.update(bloqueios)
+            .set({ resolvedAt: new Date() })
+            .where(and(
+              eq(bloqueios.tarefaId, Number(retida.id)),
+              isNull(bloqueios.resolvedAt),
+              like(bloqueios.blockReason, 'setup_not_verified:%'),
+            ));
+          // messageId/executionId determinísticos por (slug,tarefa): reexecução
+          // da rota NÃO duplica comando (ON DUPLICATE é no-op — idempotência da
+          // rota; o canônico usa random pois roda uma vez por evento).
+          const outboxId = `setup-reverify-${slug}-${Number(retida.id)}`;
+          await tx.insert(motorOutbox).values({
+            messageId: outboxId,
+            type: 'TASK_RESUME_REQUESTED',
+            taskId: String(retida.externalId),
+            executionId: outboxId,
+            payloadJson: { reason: 'project_setup_verified', projectSlug: slug },
+            timestamp: new Date(),
+            correlationId: outboxId,
+            causationId: `setup-reverify-${slug}`,
+            status: 'pending',
+            attempt: 0,
+          }).onDuplicateKeyUpdate({ set: { messageId: sql`${motorOutbox.messageId}` } });
+          releasedTasks.push({ taskId: Number(retida.id), externalId: String(retida.externalId) });
+        }
+      } else {
+        await tx.update(projetosCaptados)
+          .set({ setupStatus: 'failed', setupError: setupErrorReprovado })
+          .where(eq(projetosCaptados.id, Number(projetoId)));
+      }
+
+      // Auditoria de quem pediu e do resultado (fato canônico em tarefa_eventos).
+      if (tarefaSetupDbId > 0) {
+        await this.registrarEvento(
+          tx,
+          { id: tarefaSetupDbId, externalId: externalIdSetup },
+          aprovado ? 'setup_reverified' : 'setup_reverify_failed',
+          ator,
+          'usuario',
+          {
+            outcome: aprovado ? 'verified' : 'failed',
+            slug,
+            projetoId: Number(projetoId),
+            ...(aprovado ? {} : { reasons }),
+            releasedTasks: releasedTasks.length,
+          },
+        ).catch(() => undefined);
+      } else {
+        this.logger.warn(`[setup-reverify] tarefa '${externalIdSetup}' não encontrada para o projeto ${projetoId} — auditoria restrita ao log`);
+      }
+    });
+
+    // Alerta legível no chat da tarefa de setup (best-effort; nunca reverte o fato).
+    if (tarefaSetupDbId > 0) {
+      const texto = aprovado
+        ? `✅ **Setup re-verificado pela rota oficial** — projeto \`${slug}\` agora está **verified**.\nPedido por: ${ator}. Tarefas retidas liberadas: ${releasedTasks.length}.`
+        : `🚨 **Re-verificação de setup REPROVADA** — projeto \`${slug}\` permanece/volta a **failed**.\nPedido por: ${ator}. Razões:\n${(reasons ?? []).map((r) => `- ${r}`).join('\n')}`;
+      await db.insert(tarefaChats).values({
+        tarefaId: tarefaSetupDbId,
+        role: 'system',
+        texto,
+      }).catch(() => undefined);
+    }
+
+    this.logger.log(`[setup-reverify] projeto '${slug}' → ${aprovado ? 'verified' : 'failed'} (pedido por ${ator}; retidas liberadas: ${releasedTasks.length})`);
+    return aprovado
+      ? { setupStatus: 'verified', releasedTasks }
+      : { setupStatus: 'failed', reasons, releasedTasks };
+  }
+
   /** Consulta somente leitura das tabelas de configuração/observabilidade do Motor v3. */
   async listarTabelaMotorV3(tabela: string) {
     const tabelas: Record<string, string> = {
@@ -1012,6 +1301,7 @@ export class GerenteAgentesService {
       testRecovery: 'test_recovery_attempts',
       errorSolutions: 'motor_error_solutions',
       solutionApplications: 'motor_solution_applications',
+      deploy_batches: 'deploy_batches',
     };
     const nomeTabela = tabelas[tabela];
     if (!nomeTabela) throw new BadRequestException('Tabela do Motor v3 inválida');
@@ -1218,6 +1508,12 @@ export class GerenteAgentesService {
     'incongruent',
     'inconclusive',
     'failed',
+    // Migration 0143 (zumbi running sem heartbeat) — já era aceito pelo ENUM real
+    // da tabela mas faltava na validação de filtro.
+    'stale',
+    // Migration 0151 (R5 — limbo pending+parede+retries esgotados): terminal
+    // NÃO-rodando com alerta humano.
+    'awaiting_human',
   ] as const;
 
   /** Colunas da listagem (sem verdict_json — LONGTEXT pesado). */
@@ -1546,7 +1842,7 @@ export class GerenteAgentesService {
       manual: boolean;
     },
   ): Promise<MotivoVerificacaoPosDeploy | null> {
-    if (entrada.status !== 'failed' && entrada.status !== 'inconclusive') return null;
+    if (entrada.status !== 'failed' && entrada.status !== 'inconclusive' && entrada.status !== 'awaiting_human') return null;
     const batchId = entrada.batchId;
     let eventos: EventoPosDeploy[] = [];
     let operacaoLog: Record<string, unknown> | null = null;
@@ -1751,9 +2047,13 @@ export class GerenteAgentesService {
       // task-p2-1362: 'inconclusive' passou a ser refazível junto com 'failed'
       // (botão "Refazer" também no inconclusivo). Veredito inconclusivo é por
       // definição não-terminativo — o refazer re-executa a verificação.
-      if (statusAnterior !== 'failed' && statusAnterior !== 'inconclusive') {
+      // R5 (subtarefa 4 — migration 0151): 'awaiting_human' (limbo de parede
+      // terminalizado) também é refazível — é exatamente o resgate HUMANO
+      // consciente que o terminal previa (mudança de evidência; o marcador do
+      // refazer no outbox exclui a linha do limbo automático enquanto pendente).
+      if (statusAnterior !== 'failed' && statusAnterior !== 'inconclusive' && statusAnterior !== 'awaiting_human') {
         throw new ConflictException(
-          `Só é possível refazer verificação com status 'failed' ou 'inconclusive' (estado atual: '${statusAnterior}').`,
+          `Só é possível refazer verificação com status 'failed', 'inconclusive' ou 'awaiting_human' (estado atual: '${statusAnterior}').`,
         );
       }
       const batchId = String(row.batch_id ?? '');
@@ -1779,14 +2079,15 @@ export class GerenteAgentesService {
           : batchId;
       const taskId = GerenteAgentesService.truncarIdUtf8(taskRaw, 100);
 
-      // 3) failed/inconclusive→pending com guarda de estado no WHERE (defesa em
-      //    profundidade contra qualquer corrida fora da tranca) — retry_count e
-      //    verdict_json intencionalmente NÂO citados no SET: são preservados.
+      // 3) failed/inconclusive/awaiting_human→pending com guarda de estado no
+      //    WHERE (defesa em profundidade contra qualquer corrida fora da
+      //    tranca) — retry_count e verdict_json intencionalmente NÃO citados no
+      //    SET: são preservados.
       const [upd] = await tx.execute(sql`
         UPDATE motor_postdeploy_verifications
            SET status = 'pending', updated_at = NOW()
          WHERE id = ${id}
-           AND status IN ('failed', 'inconclusive')
+           AND status IN ('failed', 'inconclusive', 'awaiting_human')
       `);
       const affected = Number(
         (upd as unknown as { affectedRows?: number } | undefined)?.affectedRows ?? 0,
@@ -3260,6 +3561,55 @@ export class GerenteAgentesService {
     return { itens, distribuicaoRodadas, geradoEm: new Date().toISOString() };
   }
 
+  /**
+   * Contadores de calibração da REVISÃO DE PLANO (funcionalidade 9 —
+   * revisao-de-plano-analista, task-p2-1402/2499): agrega `task_plan_reviews`
+   * por período (`dias` OU `desde`/`ate`; sem parâmetros → todo o histórico).
+   *
+   * Mesma família de `listarCalibracaoRevisao`: a SQL canônica e a agregação
+   * vivem no módulo puro (`calibracao-revisao-plano.ts`, paridade travada por
+   * teste); aqui só resolve o período, executa uma consulta e monta o
+   * relatório. Leitura pura: tabela ausente (banco pré-migration 0158) ou sem
+   * dados responde estrutura zerada, nunca 500. Período inválido → 400 com
+   * mensagem PT-BR.
+   */
+  async listarCalibracaoRevisaoPlano(
+    _projeto: ProjetoResumo,
+    query: { dias?: string; desde?: string; ate?: string } = {},
+  ) {
+    let periodo: PeriodoResolvido;
+    try {
+      periodo = resolverPeriodoCalibracaoPlano(query);
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : String(err));
+    }
+    const db = await this.dbDoMotor();
+    let rows: TaskPlanReviewRow[] = [];
+    try {
+      const [resultado] = await db.execute(sql.raw(montarSqlCalibracaoRevisaoPlano(periodo)));
+      rows = resultado as unknown as TaskPlanReviewRow[];
+    } catch (err) {
+      if (GerenteAgentesService.ehTabelaAusente(err)) {
+        // Banco pré-migration 0158: relatório zerado com o período ecoado.
+        return montarRelatorioCalibracaoRevisaoPlano([], periodo);
+      }
+      throw err;
+    }
+    return montarRelatorioCalibracaoRevisaoPlano(rows, periodo);
+  }
+
+  /** MySQL: tabela inexistente (ER_NO_SUCH_TABLE / errno 1146) em qualquer wrapper do driver. */
+  private static ehTabelaAusente(err: unknown): boolean {
+    const e = err as {
+      code?: string; errno?: number;
+      driverError?: { code?: string; errno?: number };
+      cause?: { code?: string; errno?: number };
+    } | null;
+    const code = e?.code ?? e?.driverError?.code ?? e?.cause?.code;
+    const errno = e?.errno ?? e?.driverError?.errno ?? e?.cause?.errno;
+    return code === 'ER_NO_SUCH_TABLE' || errno === 1146;
+  }
+
   /** Agregação somente leitura das durações observadas pelo Motor. */
   async listarDuracoesTarefa(_projeto: ProjetoResumo, tarefaId: number) {
     const db = await this.dbDoMotor();
@@ -3622,6 +3972,57 @@ export class GerenteAgentesService {
       throw new BadRequestException(`Só é possível confirmar o deploy de tarefa concluída (status atual: ${motorStatus || 'desconhecido'})`);
     }
 
+    // task-p2-1428 subtarefa 2 (Botão Confirmar Deploy): antes de promover,
+    // verificar com o Motor se as entregas da tarefa já estão em produção
+    // (GET /api/motor/task/:id/deploy-verification — hierarquia de evidências
+    // R5 do TaskDeployVerification). Sem verificação positiva não há promoção:
+    // emProducao=false recusa com resumo dos faltantes e nada é gravado;
+    // falha do Motor gera erro honesto. Nenhum caminho promove por omissão.
+    const verificacaoResponse = await this.motorRequest(
+      'GET',
+      `/api/motor/task/${encodeURIComponent(motorId)}/deploy-verification`,
+      undefined,
+      this.motorHttpUrl,
+    ).catch((error: unknown) => {
+      throw new BadRequestException(`Não foi possível verificar o deploy: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (!verificacaoResponse.ok) {
+      let detalhe = verificacaoResponse.body.slice(0, 300);
+      try {
+        const parsed = JSON.parse(verificacaoResponse.body) as { error?: unknown; message?: unknown };
+        if (typeof parsed?.error === 'string' && parsed.error.trim()) detalhe = parsed.error.trim();
+        else if (typeof parsed?.message === 'string' && parsed.message.trim()) detalhe = parsed.message.trim();
+      } catch { /* mantém trecho bruto do corpo */ }
+      throw new BadRequestException(`Não foi possível verificar o deploy (${verificacaoResponse.status}): ${detalhe}`);
+    }
+
+    let verificacao: { emProducao?: unknown; evidencias?: unknown; faltantes?: unknown };
+    try {
+      verificacao = JSON.parse(verificacaoResponse.body) as Record<string, unknown>;
+    } catch {
+      throw new BadRequestException('Não foi possível verificar o deploy: resposta inválida do motor');
+    }
+    if (typeof verificacao.emProducao !== 'boolean') {
+      throw new BadRequestException('Não foi possível verificar o deploy: verificação sem conclusão do motor');
+    }
+
+    const evidencias = Array.isArray(verificacao.evidencias)
+      ? (verificacao.evidencias as Array<{ tipo?: string; detalhe?: string }>)
+          .filter(e => e && typeof e === 'object' && typeof e.tipo === 'string')
+          .map(e => ({ tipo: e.tipo, detalhe: String(e.detalhe ?? '') }))
+      : [];
+
+    if (!verificacao.emProducao) {
+      const faltantes = Array.isArray(verificacao.faltantes)
+        ? (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
+            .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
+            .slice(0, 12)
+            .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''))
+        : [];
+      const resumoFaltantes = faltantes.length > 0 ? ` — faltantes: ${faltantes.join('; ')}` : '';
+      throw new BadRequestException(`Tarefa ainda não deployada${resumoFaltantes}`);
+    }
+
     const [config] = await db
       .select({ repoPath: projetoMotorConfig.repoPath })
       .from(projetoMotorConfig)
@@ -3637,6 +4038,7 @@ export class GerenteAgentesService {
         .select({ id: deployRequests.id, status: deployRequests.status })
         .from(deployRequests)
         .where(eq(deployRequests.tarefaId, tarefaId))
+        .orderBy(desc(deployRequests.id))
         .limit(1);
 
       if (existente?.status !== 'succeeded') {
@@ -3659,7 +4061,7 @@ export class GerenteAgentesService {
             updatedAt: now,
           });
         }
-        await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true });
+        await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true, verificacao: { emProducao: true, evidencias } });
       }
 
       // Publicação realtime no mesmo tx do fato (padrão de criarTarefa):
@@ -3696,7 +4098,7 @@ export class GerenteAgentesService {
       await this.realtimeBoundary.despachar(db, tarefaId, [realtimeEventId]);
     }
 
-    return { id: tarefaId, status: 'deployed', batchId, message: 'Deploy confirmado' };
+    return { id: tarefaId, status: 'deployed', batchId, verificacao: { emProducao: true, evidencias }, message: 'Deploy confirmado' };
   }
 
   /**
@@ -5150,6 +5552,28 @@ export class GerenteAgentesService {
         sessoesPorSubtarefa.set(sessao.subtarefaId, lista);
       }
 
+      // Contagem de revisões pós-subtarefa (`motor_subtask_reviews`) por
+      // subtarefa — campo `reviewCount` que a UI usa para condicionar o botão
+      // "resultado da verificação" (VERIFICACAO_VISIVEL_STATUS && reviewCount
+      // > 0). Agregação ÚNICA com GROUP BY sobre os ids da tarefa (mesmo
+      // padrão do bloco de sessões acima; sem N+1). Subtarefa sem reviews ⇒
+      // 0 (nunca null). Não conta verificações pós-deploy — só
+      // motor_subtask_reviews (escopo da revisão pós-subtarefa).
+      const contagemReviews = subtarefasList.length > 0
+        ? await db
+            .select({
+              subtarefaId: motorSubtaskReviews.subtarefaId,
+              reviewCount: sql<number>`COUNT(*)`,
+            })
+            .from(motorSubtaskReviews)
+            .where(inArray(motorSubtaskReviews.subtarefaId, subtarefasList.map(s => s.id)))
+            .groupBy(motorSubtaskReviews.subtarefaId)
+        : [];
+      const reviewCountPorSubtarefa = new Map<number, number>(
+        (contagemReviews as Array<{ subtarefaId: number | string; reviewCount: number | string }>)
+          .map((r) => [Number(r.subtarefaId), Number(r.reviewCount)]),
+      );
+
       // Converte para o formato esperado pelo front-end
       const subtasks = subtarefasList.map(s => {
         const bloqueio = bloqueioAtivoPorSubtarefa.get(s.id);
@@ -5163,6 +5587,7 @@ export class GerenteAgentesService {
         title: s.titulo,
         status: s.status,
         deliverCount: s.deliverCount,
+        reviewCount: reviewCountPorSubtarefa.get(s.id) ?? 0,
         resultado: s.resultado ?? null,
         blockInfo: bloqueio ? {
           reason: bloqueio.reason ?? bloqueio.excerpt ?? 'Subtarefa bloqueada',
@@ -5241,6 +5666,23 @@ export class GerenteAgentesService {
           montarBloqueioResumoBloco,
         );
       }
+
+      // Revisão de plano (funcionalidade 9, task-p2-1402/2499): resumo da
+      // última linha de `task_plan_reviews` da tarefa para o badge
+      // "plano revisado (n→m)" / "revisão pulada" no detalhe. Consulta
+      // ADITIVA com degradação segura: sem tabela (pré-migration 0158), sem
+      // registro ou falha de leitura → planReview = null (nunca 500 — a
+      // revisão é opcional por design/fail-open).
+      let planReview: TaskPlanReviewResumoDetalhe | null = null;
+      try {
+        const [linhasReview] = await db.execute(sql.raw(sqlUltimoPlanReviewDaTarefa(tarefaId)));
+        const resumo = normalizarPlanReviewResumo(
+          (linhasReview as unknown as TaskPlanReviewRow[])[0] ?? null,
+        );
+        planReview = resumo ?? null;
+      } catch {
+        planReview = null;
+      }
       
       return { 
         motorId, 
@@ -5275,6 +5717,10 @@ export class GerenteAgentesService {
           capacityWait: motorTask.capacityWait ?? null,
           dependsOnTaskIds: dependenciasIds,
           dependencias,
+          // Última revisão de plano da tarefa (task_plan_reviews) — campo
+          // aditivo para o badge do Mapa de agentes; null quando não há
+          // revisão (ou banco pré-migration).
+          planReview,
           // Projeto de origem da tarefa materializada por plano/setup (ver
           // resolverOrigemProjetoPorIds). A UI exibe “Projeto de origem”
           // quando origemDivergente (executor de outro projeto).
@@ -5385,7 +5831,29 @@ export class GerenteAgentesService {
       .where(eq(subtarefas.tarefaId, tarefaId))
       .orderBy(subtarefas.seq);
 
-    return subtarefasList;
+    // `reviewCount` por subtarefa (correção pós-deploy task-p2-1379/2588):
+    // mesma contagem do motor-detail — COUNT(*) GROUP BY subtarefa_id sobre
+    // `motor_subtask_reviews` em consulta única (sem N+1); sem reviews ⇒ 0
+    // (nunca null). Não conta verificações pós-deploy.
+    const contagemReviews = subtarefasList.length > 0
+      ? await db
+          .select({
+            subtarefaId: motorSubtaskReviews.subtarefaId,
+            reviewCount: sql<number>`COUNT(*)`,
+          })
+          .from(motorSubtaskReviews)
+          .where(inArray(motorSubtaskReviews.subtarefaId, subtarefasList.map((s) => s.id)))
+          .groupBy(motorSubtaskReviews.subtarefaId)
+      : [];
+    const reviewCountPorSubtarefa = new Map<number, number>(
+      (contagemReviews as Array<{ subtarefaId: number | string; reviewCount: number | string }>)
+        .map((r) => [Number(r.subtarefaId), Number(r.reviewCount)]),
+    );
+
+    return subtarefasList.map((s) => ({
+      ...s,
+      reviewCount: reviewCountPorSubtarefa.get(s.id) ?? 0,
+    }));
   }
 
   // ============================================================================
@@ -5638,6 +6106,82 @@ export class GerenteAgentesService {
   }
 
   // ============================================================================
+  // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
+  // task-p2-1403/2518)
+  //
+  // `projeto_motor_config.plan_review_enabled` (migration 0161): 0 = fluxo
+  // pré-funcionalidade (materialização direta das subtarefas); 1 = o plano do
+  // analista passa por um revisor antes da materialização. O Motor lê a flag
+  // UMA vez por análise, sem cache — ligar/desligar vale para a próxima
+  // análise, sem redeploy.
+  // Nenhum modelo é hardcoded nem filtrado aqui: o revisor usa a cadeia de
+  // modelos configurada para o MONITOR no projeto (decisão fechada com o
+  // Alexandre — a escolha é 100% na tela de modelos).
+  // Quando o projeto não tem linha em projeto_motor_config, vale o padrão
+  // no-overwrite de `projeto-motor-config-defaults`: a linha nasce dos
+  // defaults monorepo via `ensureMotorConfigPadrao` (idempotente, nunca
+  // sobrescreve linha existente) e só então a flag é aplicada.
+  // ============================================================================
+
+  /**
+   * Lê a flag de revisão de plano do projeto (join via projetos_captados.slug
+   * — mesmo caminho que o Motor lê). Sem linha de config = false (o default
+   * da migration 0161); nunca 404 na leitura, para a tela abrir o projeto e
+   * mostrar o estado real.
+   */
+  async getPlanReviewConfig(projectKey: string): Promise<{ projectKey: string; planReviewEnabled: boolean }> {
+    const db = await this.dbDoMotor();
+    const [rows] = await db.execute(sql`
+      SELECT pmc.plan_review_enabled
+      FROM projetos_captados pc
+      JOIN projeto_motor_config pmc ON pmc.projeto_id = pc.id
+      WHERE pc.slug = ${projectKey}
+      LIMIT 1
+    `) as unknown as [Array<{ plan_review_enabled: number | string | null }>];
+    const row = rows[0];
+    // tinyint(1) pode chegar como número ou string do driver — normaliza.
+    const enabled = row && row.plan_review_enabled !== null && row.plan_review_enabled !== undefined
+      ? Number(row.plan_review_enabled) === 1
+      : false;
+    return { projectKey, planReviewEnabled: enabled };
+  }
+
+  /**
+   * Grava a flag de revisão de plano do projeto. Contrato: body
+   * `{ planReviewEnabled: boolean }` — qualquer outro tipo é rejeitado com
+   * 400 (validação de tipo; sem coercão silenciosa de "1"/"true").
+   * Persiste apenas a coluna `plan_review_enabled`; as demais colunas da
+   * config permanecem intactas (padrão no-overwrite).
+   */
+  async setPlanReviewConfig(
+    projectKey: string,
+    enabled: unknown,
+  ): Promise<{ projectKey: string; planReviewEnabled: boolean }> {
+    if (typeof enabled !== 'boolean') {
+      throw new BadRequestException(
+        `planReviewEnabled inválido: '${String(enabled)}' — esperado boolean (true/false)`,
+      );
+    }
+    const db = await this.dbDoMotor();
+    const [projetos] = await db.execute(sql`
+      SELECT pc.id FROM projetos_captados pc WHERE pc.slug = ${projectKey} LIMIT 1
+    `) as unknown as [Array<{ id: number | string }>];
+    const projetoId = Number(projetos[0]?.id);
+    if (!Number.isInteger(projetoId) || projetoId <= 0) {
+      throw new NotFoundException(`Projeto não encontrado: '${projectKey}'`);
+    }
+    // No-overwrite (projeto-motor-config-defaults): garante a linha com os
+    // defaults monorepo quando ausente; nunca altera linha existente.
+    await ensureMotorConfigPadrao(db, projetoId);
+    await db.execute(sql`
+      UPDATE projeto_motor_config
+      SET plan_review_enabled = ${enabled ? 1 : 0}
+      WHERE projeto_id = ${projetoId}
+    `);
+    return { projectKey, planReviewEnabled: enabled };
+  }
+
+  // ============================================================================
   // INICIAR DESENVOLVIMENTO (integração 1:1 com core)
   // ============================================================================
 
@@ -5790,6 +6334,9 @@ export class GerenteAgentesService {
         repoPath: projetoMotorConfig.repoPath,
         branchTrabalho: projetoMotorConfig.branchTrabalho,
         gitRemote: projetoMotorConfig.gitRemote,
+        buildCommand: projetoMotorConfig.buildCommand,
+        unitTestCommand: projetoMotorConfig.unitTestCommand,
+        deployKind: projetoMotorConfig.deployKind,
       })
       .from(projetoMotorConfig)
       .where(eq(projetoMotorConfig.projetoId, projetoCaptado.id))
@@ -5834,6 +6381,9 @@ export class GerenteAgentesService {
       repoPath: motorConfig?.repoPath ?? null,
       branchTrabalho: motorConfig?.branchTrabalho ?? null,
       gitRemote: motorConfig?.gitRemote ?? null,
+      buildCommand: motorConfig?.buildCommand ?? null,
+      unitTestCommand: motorConfig?.unitTestCommand ?? null,
+      deployKind: motorConfig?.deployKind ?? null,
     };
 
     if (existente) {
@@ -6081,6 +6631,9 @@ export class GerenteAgentesService {
       repoPath: string | null
       branchTrabalho: string | null
       gitRemote: string | null
+      buildCommand?: string | null
+      unitTestCommand?: string | null
+      deployKind?: string | null
     } = { layout: 'monorepo', repoPath: null, branchTrabalho: null, gitRemote: null },
     estadoProjeto: EstadoProjetoSetup | null = null,
   ): string {
@@ -6330,48 +6883,124 @@ export class GerenteAgentesService {
   }
 
   /** Brief de setup para repositório independente já existente. */
+  /**
+   * task-p2-1429 (subtarefa 2/2537): redação da missão de setup standalone —
+   * PROCEDIMENTOS BÁSICOS, sem criar ambiente da biblioteca. Projetos fora do
+   * monorepo (ex.: painel) nunca passam pelo scaffold blue-green; o setup deve
+   * apenas: (1) verificar bind/repo e branch de trabalho; (2) garantir o artefato
+   * docs/CONTEXTO-ANALISTA.md na raiz do repo (minuta mínima + commit na branch
+   * de integração do setup quando ausente); (3) rodar build_command e
+   * unit_test_command condicionais (omitir quando NULL, sem reprovar por isso);
+   * (4) produzir evidência JSON no schema aceito pelo gate da subtarefa 1
+   * (ProjectSetupGate.validateSetupCompletion com layout='standalone' e
+   * deployKind) — smoke_test de ambiente só quando o standalone tem deploy
+   * próprio (deploy_kind ≠ 'manual').
+   */
   private montarMissaoSetupStandalone(
     projetoCaptado: typeof projetosCaptados.$inferSelect,
     plataformaProjetoId: number,
-    motorConfig: { repoPath: string | null; branchTrabalho: string | null; gitRemote: string | null },
+    motorConfig: {
+      repoPath: string | null
+      branchTrabalho: string | null
+      gitRemote: string | null
+      buildCommand?: string | null
+      unitTestCommand?: string | null
+      deployKind?: string | null
+    },
   ): string {
     const repo = motorConfig.repoPath || '(repo_path não cadastrado — bloquear com repo_inacessivel)'
     const branch = motorConfig.branchTrabalho || '(branch_trabalho não cadastrada)'
     const remote = motorConfig.gitRemote || '(git_remote não cadastrado)'
-    return [
+    const buildCommand = String(motorConfig.buildCommand ?? '').trim()
+    const unitTestCommand = String(motorConfig.unitTestCommand ?? '').trim()
+    const deployKind = String(motorConfig.deployKind ?? '').trim()
+    // Smoke só é exigido quando o gate não o dispensa: a dispensa canônica
+    // (ProjectSetupGate.setupSmokeTestWaived) é exatamente standalone +
+    // deploy_kind='manual'. Qualquer outro valor (inclusive ausente) mantém a
+    // exigência — a missão nunca ensina evidência que o gate reprovaria.
+    const exigeSmoke = deployKind !== 'manual'
+    const passosBasicos: string[] = [
+      '=== PROCEDIMENTO 1: REPO DE TRABALHO (bind + branch) ===',
+      `1.1. Verifique se o repo_path ${repo} está acessível AO CONTAINER DO MOTOR (bind mount no compose).`,
+      '     Se o diretório não existir/estiver inacessível no container, BLOQUEIE com a mensagem',
+      "     'bind ausente no compose' apontando /data/workspace/INFRA.md (monte o repo_path como volume no container do Motor).",
+      '     NÃO crie ambiente, NÃO clone o repo em outro lugar, NÃO altere compose.',
+      `1.2. Valide a branch de trabalho: git -C <repo> rev-parse --verify ${branch}`,
+      '     (branch inexistente = bloqueio explícito branch_trabalho_invalida, nunca continue).',
+      '',
+      '=== PROCEDIMENTO 2: ARTEFATO DE CONTEXTO (docs/CONTEXTO-ANALISTA.md NA RAIZ DO REPO) ===',
+      '2.1. Se docs/CONTEXTO-ANALISTA.md já existe na raiz do repo standalone: NÃO sobrescreva — apenas confirme.',
+      '2.2. Se ausente: inspecione package.json, src/, docs/ e testes e gere MINUTA MÍNIMA com:',
+      '     - identidade e escopo do projeto (nome, slug, descrição captada);',
+      `     - repo/branch/layout: repo_path ${repo} · branch_trabalho ${branch} · project_layout standalone;`,
+      '     - arquitetura resumida real (módulos, portas, dependências — sem inventar estrutura);',
+      '     - comandos de verificação do projeto (build/teste reais encontrados no package.json).',
+      `2.3. Committe a minuta na branch de integração do setup (branch ${branch} do repo do projeto${motorConfig.gitRemote ? `; push para ${remote}` : ''}).`,
+      '',
+      '=== PROCEDIMENTO 3: GATES BÁSICOS (build + testes unitários, condicionais) ===',
+      buildCommand
+        ? `3.1. Execute o build_command do projeto_motor_config: \`${buildCommand}\` (working dir = raiz do repo).`
+        : '3.1. build_command NÃO está cadastrado no projeto_motor_config — OMITA o gate de build (ausência não reprova o setup).',
+      unitTestCommand
+        ? `3.2. Execute o unit_test_command: \`${unitTestCommand}\` (working dir = raiz do repo).`
+        : '3.2. unit_test_command NÃO está cadastrado no projeto_motor_config — OMITA o gate de teste (ausência não reprova o setup).',
+      '3.3. Registre na evidência, para cada gate executado: exit_code numérico e saída resumida (últimas linhas, sem segredos).',
+      '     Gate definido que falhou (exit_code ≠ 0) = setup NÃO verified — bloqueie com a razão e o log resumido.',
+      '',
+    ]
+    const evidencia = exigeSmoke
+      ? [
+          'EVIDÊNCIA OBRIGATÓRIA no resultado da subtarefa, em JSON (schema aceito pelo gate):',
+          '{"checklist":{"repoInspected":true,"analystContext":true,"commitPush":true},"gates":{"build":{"command":"...","exit_code":0,"resumo":"..."},"unit_test":{"command":"...","exit_code":0,"resumo":"..."}},"smoke_test":{"url":"http://...","method":"GET","status":200,"response_body":"...","timestamp":"2026-12-30T00:00:00.000Z"},"origem":"setup_standalone_com_deploy"}',
+          'Este standalone não está em deploy_kind=\'manual\' (valor: ' + (deployKind || 'não cadastrado') + '): o gate exige smoke_test HTTP 2xx REAL do deploy PRÓPRIO do projeto, além do checklist e dos gates.',
+        ]
+      : [
+          'EVIDÊNCIA OBRIGATÓRIA no resultado da subtarefa, em JSON (schema aceito pelo gate):',
+          '{"checklist":{"repoInspected":true,"analystContext":true,"commitPush":true},"gates":{"build":{"command":"' + (buildCommand || 'npm run build') + '","exit_code":0,"resumo":"<últimas linhas>"},"unit_test":{"command":"' + (unitTestCommand || 'npm test') + '","exit_code":0,"resumo":"<últimas linhas>"}},"origem":"setup_standalone_sem_ambiente"}',
+          '- checklist: os três itens devem ser true (repo inspecionado, artefato de contexto garantido, commit feito);',
+          '- gates: inclua APENAS os comandos cadastrados (omitir build e/ou unit_test quando não cadastrados — ausência não reprova);',
+          "- origem: use exatamente 'setup_standalone_sem_ambiente';",
+          "- NÃO produza smoke_test: com deploy_kind='manual' não há ambiente da biblioteca para este projeto — o gate dispensa smoke e exige apenas checklist + artefato em disco.",
+        ]
+    const linhas = [
       `MISSÃO — Setup standalone do projeto "${projetoCaptado.nome}" (slug: ${projetoCaptado.slug})`,
       '',
-      'O projeto JÁ EXISTE neste repositório independente. Não é um projeto novo da Biblioteca Global.',
+      'O projeto JÁ EXISTE neste repositório independente, FORA da biblioteca-global. Este setup executa',
+      'somente PROCEDIMENTOS BÁSICOS de verificação — NÃO cria ambiente, NÃO faz scaffold, NÃO faz deploy.',
       `plataformaProjetoId = ${plataformaProjetoId}.`,
       `REPO DO PROJETO (repo_path): ${repo}`,
       `BRANCH DE TRABALHO (branch_trabalho): ${branch}`,
       `REMOTE DO PROJETO (git_remote): ${remote}`,
+      `DEPLOY KIND: ${deployKind || '(não cadastrado)'} · BUILD_COMMAND: ${buildCommand || '(não cadastrado)'} · UNIT_TEST_COMMAND: ${unitTestCommand || '(não cadastrado)'}`,
       '',
-      'OBJETIVO: inspecionar o código real do repositório (package.json, src, docs e testes) e gerar',
-      'docs/CONTEXTO-ANALISTA.md NA RAIZ DO REPO, a partir do modelo de contexto do analista.',
-      '',
-      'RESTRIÇÕES OBRIGATÓRIAS:',
+      'RESTRIÇÕES OBRIGATÓRIAS (procedimentos básicos — nada de ambiente):',
       '- NUNCA scaffoldar o projeto.',
       `- NUNCA criar projects/${projetoCaptado.slug} na biblioteca-global.`,
       '- NUNCA criar ou alterar qualquer arquivo na biblioteca-global/monorepo.',
       '- NUNCA executar passos de schema-registry, registry do front, banco projeto_<id>, lockfile da raiz ou Dockerfiles do monorepo.',
+      '- NUNCA criar ambiente blue-green, deploy de ambiente da biblioteca, containers ou smoke_test de ambiente da Biblioteca Global' + (exigeSmoke ? ' (o smoke abaixo é contra o deploy PRÓPRIO do projeto, não o ambiente da biblioteca)' : ' (deploy_kind=manual: não existe ambiente deste projeto no stack da biblioteca)') + '.',
+
+      '- NUNCA alterar compose.yaml/config do OpenClaw; se faltar bind, bloqueie e aponte /data/workspace/INFRA.md.',
       '',
-      'PASSOS:',
-      '1. Acesse e inspecione o repo_path real; se ele não existir ou não estiver acessível, bloqueie explicitamente com repo_inacessivel.',
-      '2. Inspecione package.json, src/, docs/ e testes para descrever a arquitetura real, sem inventar estrutura.',
-      '3. Crie somente docs/CONTEXTO-ANALISTA.md na raiz deste repositório, preenchido com o resultado da inspeção.',
-      `4. Faça commit no repo do projeto na branch ${branch} (ou branch de setup equivalente) e push para ${remote}.`,
-      '5. Execute smoke test HTTP real contra o ambiente do próprio projeto (ex.: container openclaw-console-app). A resposta deve ser 2xx.',
+      'Execute os procedimentos abaixo, nesta ordem:',
       '',
-      'EVIDÊNCIA OBRIGATÓRIA no resultado da subtarefa, em JSON:',
-      '{"checklist":{"repoInspected":true,"analystContext":true,"commitPush":true},"smoke_test":{"url":"http://...","method":"GET","status":200,"response_body":"...","timestamp":"2026-..."}}',
-      'O gate exige repoInspected, analystContext, commitPush e smoke_test HTTP 2xx antes de setup_status=verified.',
+      ...passosBasicos,
+      ...(exigeSmoke
+        ? [
+            '=== PROCEDIMENTO 4 (deploy_kind ≠ manual): SMOKE NO DEPLOY PRÓPRIO ===',
+            '4.1. Execute o deploy do próprio projeto conforme a infraestrutura existente dele e faça smoke test HTTP',
+            '     real contra o ambiente do projeto (resposta 2xx). NÃO use ambiente da biblioteca.',
+            '',
+          ]
+        : []),
+      ...evidencia,
       '',
       '⚠️ Resultado em PROSA — mesmo com comandos e prints — REPROVA o setup e desperdiça a execução: o que vale é o bloco JSON de evidência acima no resultado final.',
-      'Antes de ::DONE::, auto-cheque o formato: jq -e \'.smoke_test.status\' <<< "$RESULTADO" (ou node -e equivalente com JSON.parse).',
+      `Antes de ::DONE::, auto-cheque o formato: ${exigeSmoke ? "jq -e '.checklist.repoInspected and .checklist.analystContext and .checklist.commitPush and (.smoke_test.status >= 200 and .smoke_test.status < 300)'" : "jq -e '.checklist.repoInspected and .checklist.analystContext and .checklist.commitPush and (.smoke_test == null)'"} <<< "$RESULTADO" (ou node -e equivalente com JSON.parse).`,
       '',
-      'Não publique pela API da Biblioteca Global; este setup pertence exclusivamente ao repo e ao ambiente do projeto standalone.',
-    ].join('\n')
+      'Não publique pela API da Biblioteca Global; este setup pertence exclusivamente ao repo do projeto standalone.',
+    ]
+    return linhas.join('\n')
   }
 
   // ============================================================================

@@ -35,6 +35,11 @@ interface Capturado {
  * db fake com fila de resultados para `.limit()` (ordem de consumo):
  * [0] tarefa, [1] config repoPath, [2] existente deploy, [3] ultimoSeq outbox.
  * tx.insert().values() é capturado com o rótulo da tabela passado ao mock.
+ *
+ * task-p2-1428 subtarefa 2: confirmarDeploy agora consulta
+ * GET /api/motor/task/:id/deploy-verification antes de promover; as
+ * respostas do motor são roteadas por path e o transaction só roda quando
+ * a verificação autoriza a promoção (recusa não grava nada).
  */
 function novoDb(fila: unknown[][]): { db: unknown; capturado: Capturado } {
   const capturado: Capturado = { inserts: [], updates: [] };
@@ -64,7 +69,35 @@ function novoDb(fila: unknown[][]): { db: unknown; capturado: Capturado } {
   return { db: { ...outer, transaction }, capturado };
 }
 
-function montar(opts: { deployExistente?: { id: number; status: string } | null; seqAtual?: number }) {
+
+
+interface RespostaMotorHttp {
+  statusCode?: number;
+  body?: unknown;
+}
+
+/** Respostas roteadas por fragmento de path do motor. */
+type RotasMotor = Record<string, RespostaMotorHttp>;
+
+// Ordem importa: /deploy-verification antes de /task (o path base também casa /task).
+const ROTAS_PADRAO_MOTOR: RotasMotor = {
+  '/deploy-verification': { body: { emProducao: true, evidencias: [{ tipo: 'batch_succeeded', detalhe: 'lote manual-confirm' }] } },
+  '/task': { body: { status: 'completed' } },
+};
+
+function mockMotorPorPath(rotasOverride: Partial<RotasMotor> = {}) {
+  const rotas: RotasMotor = { ...ROTAS_PADRAO_MOTOR, ...rotasOverride };
+  return vi.fn((options: Record<string, unknown>, callback: (res: IncomingMessage) => void) => {
+    const caminho = String(options.path ?? '');
+    let resposta = rotas['/status'];
+    for (const chave of Object.keys(rotas)) {
+      if (caminho.includes(chave)) { resposta = rotas[chave]; break; }
+    }
+    return motorHttpMock(resposta.body ?? {}, resposta.statusCode)(options as never, callback);
+  });
+}
+
+function montar(opts: { deployExistente?: { id: number; status: string } | null; seqAtual?: number; rotas?: Partial<RotasMotor> }) {
   const tarefa = {
     id: 1151,
     externalId: 'task-p2-1151',
@@ -85,8 +118,9 @@ function montar(opts: { deployExistente?: { id: number; status: string } | null;
   (service as unknown as { registrarEvento: unknown }).registrarEvento = registrarEvento;
   const despachar = vi.fn().mockResolvedValue(undefined);
   (service as unknown as { realtimeBoundary: unknown }).realtimeBoundary = { despachar };
-  vi.mocked(httpRequest).mockImplementation(motorHttpMock({ status: 'completed' }) as never);
-  vi.mocked(httpsRequest).mockImplementation(motorHttpMock({ status: 'completed' }) as never);
+  const motorPorPath = mockMotorPorPath(opts.rotas ?? {});
+  vi.mocked(httpRequest).mockImplementation(motorPorPath as never);
+  vi.mocked(httpsRequest).mockImplementation(motorPorPath as never);
   return { service, db, capturado, registrarEvento, despachar };
 }
 
@@ -120,6 +154,12 @@ describe('GerenteAgentesService — confirmarDeploy publica realtime no commit (
     expect(tarefaId).toBe(1151);
     expect(eventIds).toHaveLength(1);
     expect(eventIds[0]).toBe(evento!.values.eventId);
+
+    // task-p2-1428 subtarefa 2: verificação consultada e evidências anexadas.
+    const caminhoVerificacao = (vi.mocked(httpRequest) as unknown as { mock: { calls: Array<[Record<string, unknown>]> } })
+      .mock.calls.map(([opt]) => String(opt.path)).find(p => p.includes('/deploy-verification'));
+    expect(caminhoVerificacao, 'GET deploy-verification foi chamado').toBeTruthy();
+    expect(result.verificacao).toMatchObject({ emProducao: true });
   });
 
   it('deploy_request inexistente é criado como succeeded junto do evento', async () => {
@@ -148,9 +188,76 @@ describe('GerenteAgentesService — confirmarDeploy publica realtime no commit (
 
   it('recusa confirmação quando o motor reporta status não completed', async () => {
     const { service, despachar } = montar({});
-    vi.mocked(httpRequest).mockImplementation(motorHttpMock({ status: 'running' }) as never);
+    vi.mocked(httpRequest).mockImplementation(mockMotorPorPath({ '/task': { body: { status: 'running' } } }) as never);
 
     await expect(service.confirmarDeploy({ id: 42 } as never, 1151, 'alexandre')).rejects.toThrow('Só é possível confirmar o deploy de tarefa concluída');
+    expect(despachar).not.toHaveBeenCalled();
+  });
+
+  // ---- task-p2-1428 subtarefa 2: gate de verificação em confirmarDeploy ----
+
+  it('emProducao=false recusa com "Tarefa ainda não deployada" e nada é gravado (deploy_requests/outbox)', async () => {
+    const { service, capturado, registrarEvento, despachar } = montar({ rotas: {
+      '/deploy-verification': { body: {
+        emProducao: false,
+        evidencias: [],
+        faltantes: [
+          { arquivo: 'src/a.ts', motivo: 'conteúdo divergente do ref de produção' },
+          { commit: 'abc1234', motivo: 'commit não é ancestral da produção' },
+        ],
+      } },
+    }});
+
+    let erroCapturado: unknown;
+    try {
+      await service.confirmarDeploy({ id: 42 } as never, 1151, 'alexandre');
+    } catch (e) {
+      erroCapturado = e;
+    }
+    expect(erroCapturado, 'confirmarDeploy recusa com BadRequestException').toBeTruthy();
+    const mensagem = String((erroCapturado as { message?: string })?.message ?? '');
+    // critério da subtarefa: mensagem exata + resumo dos faltantes
+    expect(mensagem.startsWith('Tarefa ainda não deployada')).toBe(true);
+    expect(mensagem).toContain('faltantes');
+    expect(mensagem).toContain('src/a.ts');
+    // critério de aceite: nada gravado em deploy_requests/outbox nem evento
+    expect(capturado.inserts).toHaveLength(0);
+    expect(capturado.updates).toHaveLength(0);
+    expect(registrarEvento).not.toHaveBeenCalled();
+    expect(despachar).not.toHaveBeenCalled();
+  });
+
+  it('motor indisponível ao verificar gera erro honesto e nunca promove', async () => {
+    const { service, capturado, registrarEvento, despachar } = montar({ rotas: {
+      '/deploy-verification': { statusCode: 503, body: { error: 'ref_producao_inacessivel', code: 'ref_producao_inacessivel' } },
+    }});
+
+    let erroCapturado: unknown;
+    try {
+      await service.confirmarDeploy({ id: 42 } as never, 1151, 'alexandre');
+    } catch (e) {
+      erroCapturado = e;
+    }
+    expect(erroCapturado, 'confirmarDeploy recusa com BadRequestException').toBeTruthy();
+    const mensagem = String((erroCapturado as { message?: string })?.message ?? '');
+    // critério da subtarefa: erro honesto quando a verificação falha
+    expect(mensagem.startsWith('Não foi possível verificar o deploy')).toBe(true);
+    expect(capturado.inserts).toHaveLength(0);
+    expect(capturado.updates).toHaveLength(0);
+    expect(registrarEvento).not.toHaveBeenCalled();
+    expect(despachar).not.toHaveBeenCalled();
+  });
+
+  it('erro 503 JSON do motor extrai campo error legivel sem expor JSON cru e nunca promove', async () => {
+    const { service, capturado, registrarEvento, despachar } = montar({ rotas: {
+      '/deploy-verification': { statusCode: 503, body: { error: 'ref inacessivel', code: 'ref_producao_inacessivel' } },
+    }});
+
+    await expect(service.confirmarDeploy({ id: 42 } as never, 1151, 'alexandre'))
+      .rejects.toThrow('Não foi possível verificar o deploy (503): ref inacessivel');
+    expect(capturado.inserts).toHaveLength(0);
+    expect(capturado.updates).toHaveLength(0);
+    expect(registrarEvento).not.toHaveBeenCalled();
     expect(despachar).not.toHaveBeenCalled();
   });
 });

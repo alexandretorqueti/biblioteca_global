@@ -12,6 +12,7 @@
  * - checklist da missão contém o item 2.8 e o MODO VERIFICAÇÃO referencia 2.1–2.8.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BadRequestException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
 
@@ -300,6 +301,119 @@ describe('dispararMissaoSetup — safety net de projeto_motor_config', () => {
     const updatesTarefa = estado.updates.filter((u) => u.table === tarefas);
     expect(updatesTarefa).toHaveLength(1);
     expect(Object.keys(updatesTarefa[0]!.set)).toEqual(['descricao']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// task-p2-1429 (subtarefa 2/2537): despacho do setup STANDALONE — executor é o
+// próprio projeto (nunca biblioteca-global), agente vinculado obrigatório e
+// idempotência por externalId 'setup-<slug>'.
+// ---------------------------------------------------------------------------
+const PROJETO_STANDALONE = {
+  ...PROJETO_CAPTADO,
+  id: 19,
+  slug: 'painel',
+  nome: 'Painel',
+  descricao: 'Painel standalone fora da biblioteca.',
+  agenteId: 7,
+};
+
+const CONFIG_STANDALONE = {
+  projetoId: 19,
+  projectLayout: 'standalone',
+  repoPath: '/data/workspace/projects/painel',
+  branchTrabalho: 'base-desenvolvimento',
+  gitRemote: 'git@github.com:global/painel.git',
+  buildCommand: 'npm run build',
+  unitTestCommand: 'npm test',
+  unitTestExclude: [],
+  deployKind: 'manual',
+  defaultMaxRework: 3,
+  defaultHardTimeoutMs: 3600000,
+};
+
+describe('dispararMissaoSetup — projeto standalone (task-p2-1429/2537)', () => {
+  let estado: {
+    motorConfigRows: MotorConfigRow[];
+    tarefasRows: Array<Record<string, unknown>>;
+    updates: Array<{ table: unknown; set: Record<string, unknown> }>;
+    inserts: Array<{ table: unknown; values: Record<string, unknown>; dupKeys?: string[] }>;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    estado = { motorConfigRows: [], tarefasRows: [], updates: [], inserts: [] };
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('executor é o próprio projeto e externalId é setup-<slug>; missão standalone é gravada na descricao', async () => {
+    estado.motorConfigRows.push({ ...CONFIG_STANDALONE });
+    const db = criarDbFake(estado);
+    const service = criarService();
+
+    const resultado = await (service as unknown as ServicoPrivado).dispararMissaoSetup(
+      db,
+      PROJETO_STANDALONE,
+      900,
+    );
+
+    expect(resultado).toMatchObject({ motorId: 'setup-painel', nova: true });
+    const insertTarefa = estado.inserts.find((i) => i.table === tarefas);
+    expect(insertTarefa?.values).toMatchObject({
+      externalId: 'setup-painel',
+      projetoId: PROJETO_STANDALONE.id,
+      origemProjetoId: PROJETO_STANDALONE.id,
+    });
+    // Missão standalone (procedimentos básicos, sem ambiente) gravada na tarefa.
+    const descricao = String(insertTarefa?.values.descricao ?? '');
+    expect(descricao).toContain('MISSÃO — Setup standalone do projeto');
+    expect(descricao).toContain('setup_standalone_sem_ambiente');
+    // Standalone nunca aponta o setup para o executor biblioteca-global (id 1).
+    expect(insertTarefa?.values.projetoId).not.toBe(EXECUTOR.id);
+  });
+
+  it('re-disparo idempotente por externalId não cria segunda tarefa setup-<slug>', async () => {
+    estado.motorConfigRows.push({ ...CONFIG_STANDALONE });
+    estado.tarefasRows.push({
+      id: 777,
+      externalId: 'setup-painel',
+      projetoId: PROJETO_STANDALONE.id,
+    });
+    const db = criarDbFake(estado);
+    const service = criarService();
+
+    const resultado = await (service as unknown as ServicoPrivado).dispararMissaoSetup(
+      db,
+      PROJETO_STANDALONE,
+      900,
+    );
+
+    expect(resultado).toMatchObject({ tarefaId: 777, motorId: 'setup-painel', nova: false });
+    expect(estado.inserts.filter((i) => i.table === tarefas)).toHaveLength(0);
+  });
+
+  it('standalone sem agente vinculado → falha registrada (setup_status=failed), sem tarefa', async () => {
+    estado.motorConfigRows.push({ ...CONFIG_STANDALONE });
+    const db = criarDbFake(estado);
+    const service = criarService();
+
+    await expect(
+      (service as unknown as ServicoPrivado).dispararMissaoSetup(
+        db,
+        { ...PROJETO_STANDALONE, agenteId: null },
+        900,
+      ),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(estado.inserts.filter((i) => i.table === tarefas)).toHaveLength(0);
+    const falhaSetup = estado.updates.find(
+      (u) => u.table === projetosCaptados && u.set.setupStatus === 'failed',
+    );
+    expect(falhaSetup).toBeTruthy();
+    expect(String(falhaSetup!.set.setupError)).toContain('agente vinculado');
   });
 });
 

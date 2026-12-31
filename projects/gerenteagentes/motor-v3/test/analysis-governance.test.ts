@@ -43,6 +43,8 @@ describe('governança do fluxo de análise', () => {
     const api = consoleWithStatuses([
       { isComplete: true, lastResponse: 'CONTEXTO_RECEBIDO' },
       { isComplete: false, isFailed: true, error: 'modelo indisponível' },
+      // Subtarefa 3 (5d): sonda laneBusy antes da promoção — sessão já morta.
+      { isComplete: false, laneBusy: false },
       { isComplete: true, lastResponse: 'CONTEXTO_RECEBIDO' },
       { isComplete: true, lastResponse: plan },
     ])
@@ -61,6 +63,8 @@ describe('governança do fluxo de análise', () => {
     const api = consoleWithStatuses([
       { isComplete: true, lastResponse: 'CONTEXTO_RECEBIDO' },
       { isComplete: false, isFailed: true, error: 'modelo indisponível' },
+      // Subtarefa 3 (5d): sonda laneBusy antes da promoção — sessão já morta.
+      { isComplete: false, laneBusy: false },
       { isComplete: true, lastResponse: 'CONTEXTO_RECEBIDO' },
       { isComplete: true, lastResponse: plan },
     ])

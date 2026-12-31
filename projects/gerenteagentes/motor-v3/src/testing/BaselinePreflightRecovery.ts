@@ -1,7 +1,11 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type { Pool, RowDataPacket } from 'mysql2/promise'
-import type { PrimitiveContext } from '../primitives/types.js'
+import type { PrimitiveContext, FailureSignatureLike } from '../primitives/types.js'
+import { truncateIdUtf8 } from '../shared/utf8Truncate.js'
+
+/** varchar(40) — limite em bytes da coluna last_failure_signature (migration 0154). */
+const FAILURE_SIGNATURE_MAX_BYTES = 40
 import type { QueueMessage } from '../queue/index.js'
 import type { SubtaskExecutionContext } from '../execution/DevelopmentExecutionRepository.js'
 import type { PreparedWorktree } from '../execution/GitWorktreePreparer.js'
@@ -67,6 +71,36 @@ export class BaselinePreflightRecovery {
     private readonly testGate: TestGateOrchestrator,
   ) {}
 
+  /**
+   * task-p2-1439 subtarefa 3 — persiste a assinatura da falha da sessão de baseline_fix
+   * em `motor_agent_sessions.last_failure_signature` para os ramos novos do launcher
+   * (continuação na MESMA sessão / handoff ao reconciliador). Melhor esforço:
+   * erro vira eco no logger e nunca altera o resultado da execução.
+   */
+  onFailureSignaturePersist = (info: {
+    sessionId?: string | null
+    sessionKey?: string | null
+    agentId?: string | null
+    branch: 'continuation' | 'handoff'
+    signature: FailureSignatureLike
+    reason: string
+  }): void => {
+    if (!this.pool || info.sessionKey == null) return
+    const sql = `UPDATE motor_agent_sessions SET last_failure_signature=? WHERE session_key=? AND status='active'`
+    // Coluna varchar(40): corte por BYTES antes de enviar (lição do incidente 1902);
+    // `truncateIdUtf8` é o helper canônico para coluna VARCHAR curto.
+    const signature = truncateIdUtf8(info.signature, FAILURE_SIGNATURE_MAX_BYTES)
+    Promise.resolve(
+      this.pool.query(sql, [signature ?? info.branch.slice(0, FAILURE_SIGNATURE_MAX_BYTES), String(info.sessionKey)]),
+    ).catch((error: unknown) => {
+      console.warn('[BaselinePreflightRecovery] Falha ao persistir assinatura da sessao', {
+        branch: info.branch,
+        signature,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }
+
   async recover(
     execution: SubtaskExecutionContext,
     integration: PreparedWorktree,
@@ -83,6 +117,9 @@ export class BaselinePreflightRecovery {
       executionId: source.executionId,
       generation: 1,
       sessionKind: 'baseline_fix',
+      // task-p2-1439 desvio 6(f): persiste a assinatura dos ramos novos do launcher
+      // (continuação/handoff) em motor_agent_sessions — melhor esforço.
+      onFailureSignaturePersist: this.onFailureSignaturePersist,
       projectSlug: execution.projectSlug,
       repoPath: execution.repoPath,
       worktreePath: integration.integrationPath,

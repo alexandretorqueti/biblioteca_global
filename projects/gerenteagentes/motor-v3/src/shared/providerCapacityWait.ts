@@ -6,11 +6,13 @@ export interface AnalystProviderCapacityDecisionLike {
   limitValue?: number | null
 }
 
-/** Executa a decisão transacional com a conexão JÁ ABERTA pelo chamador. */
+/** Executa a decisão transacional com a conexão JÁ ABERTA pelo chamador.
+ * `plan_review` (task-p2-1398 subtarefa 1): fase própria do revisor de plano — o gate
+ * aceita para qualquer consumidor da cadeia; contagem idêntica à fase `'review'`. */
 export type ProviderCapacityDecideFn = (
   connection: PoolConnection,
   provider: string | null,
-  phase: 'analysis' | 'development' | 'monitor' | 'review',
+  phase: 'analysis' | 'development' | 'monitor' | 'review' | 'plan_review',
 ) => Promise<AnalystProviderCapacityDecisionLike>
 
 // Lazy import evita ciclo na árvore de módulos compartilhados e mantém o teste

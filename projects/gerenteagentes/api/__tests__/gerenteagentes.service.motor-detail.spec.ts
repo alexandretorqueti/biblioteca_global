@@ -98,6 +98,10 @@ function novoService(
         then: (onfulfilled: (valor: unknown) => void) => void Promise.resolve(resultado).then(onfulfilled),
         toQuery: () => ({ sql: '', params: [] }),
         limit: () => Promise.resolve([task]),
+        // Contagem de reviews (COUNT(*) GROUP BY subtarefa_id) — o mock
+        // direciona selects ordenados por `orderedSelects`; o select de
+        // reviews usa groupBy e devolve vazio (casos cobrem reviewCount=0).
+        groupBy: () => Promise.resolve([]),
         orderBy: () => {
           // Ordem canônica dos selects com orderBy em `motorDetailTarefa`:
           // 1=subtarefas, 2=bloqueios por subtarefa, 3=sessões,

@@ -11,21 +11,19 @@ function task(): TaskSnapshot {
 }
 
 describe('coordinator adapters', () => {
-  it('persiste a classificação explícita e audita somente o fallback inferido', async () => {
-    const connection = {
-      beginTransaction: vi.fn(async () => {}), rollback: vi.fn(async () => {}), commit: vi.fn(async () => {}), release: vi.fn(),
-      query: vi.fn()
-        .mockResolvedValueOnce([[{ id: 42, tipo: 'desenvolvimento' }], []])
-        // supersede de checkpoints de clarificação pendentes (task-p2-1040)
-        .mockResolvedValueOnce([{}, []])
-        .mockResolvedValueOnce([[], []])
-        .mockResolvedValueOnce([{ insertId: 100 }, []])
-        .mockResolvedValueOnce([{}, []])
-        .mockResolvedValueOnce([{ insertId: 101 }, []])
-        .mockResolvedValueOnce([{}, []])
-        .mockResolvedValueOnce([{}, []])
-        .mockResolvedValueOnce([{}, []]),
-    }
+  it('plano vira DRAFT em task_plan_reviews preservando a classificação — sem materializar subtarefas (task-p2-1400/2485)', async () => {
+    // O branch `plan` do persistAnalysis não insere mais subtarefas nem eventos de
+    // auditoria aqui (isso pertence à materialização pós-parecer); grava UMA linha
+    // draft com o JSON canônico do outcome. Dispatch por SQL evita fragilidade de ordem.
+    const calls: Array<[string, unknown[]]> = []
+    const queryImpl = vi.fn(async (sql: string, params?: unknown[]) => {
+      calls.push([sql, (params ?? []) as unknown[]])
+      if (/FROM tarefas t/i.test(sql)) return [[{ id: 42, tipo: 'desenvolvimento' }], []]
+      if (/INSERT INTO task_plan_reviews/i.test(sql)) return [{ insertId: 100 }, []]
+      if (/SELECT .* FROM task_plan_reviews|FOR UPDATE/i.test(sql) && /task_plan_reviews/i.test(sql)) return [[], []]
+      return [[], []]
+    })
+    const connection = { beginTransaction: vi.fn(async () => {}), rollback: vi.fn(async () => {}), commit: vi.fn(async () => {}), release: vi.fn(), query: queryImpl }
     const repository = new MySqlTaskCoordinatorRepository({ getConnection: vi.fn(async () => connection) } as any)
     await repository.persistAnalysis('task-1', 'exec-1', {
       kind: 'plan',
@@ -36,10 +34,20 @@ describe('coordinator adapters', () => {
       coverage: { requirements: [{ id: 'REQ-1', description: 'Requisito' }], coverage: [{ requirement: 'REQ-1', coveredBy: [1, 2] }] },
     })
 
-    const inserts = connection.query.mock.calls.filter(([sql]: [string]) => sql.includes('INSERT INTO subtarefas'))
-    expect(inserts.map(([, params]: [string, unknown[]]) => params[8])).toEqual(['external_operation', 'analysis'])
-    const audit = connection.query.mock.calls.find(([sql]: [string]) => sql.includes('completion_kind_inferred'))
-    expect(audit?.[1][2]).toContain('"completionKind":"analysis"')
+    // ZERO materializações no caminho do draft.
+    expect(calls.filter(([sql]) => /INSERT INTO subtarefas/i.test(sql))).toHaveLength(0)
+    expect(calls.filter(([sql]) => /tarefa_eventos/.test(sql) && /completion_kind_inferred/.test(sql))).toHaveLength(0)
+    // UMA linha draft com o plano completo (classificação explícita E fallback inferido preservados no JSON).
+    const drafts = calls.filter(([sql]) => /INSERT INTO task_plan_reviews/i.test(sql))
+    expect(drafts).toHaveLength(1)
+    const plano = JSON.parse(String(drafts[0][1][2])) as {
+      subtasks: Array<{ seq: number; completionKind?: string; completionKindInference?: { reason: string } }>
+      coverage: unknown
+    }
+    expect(plano.subtasks.map(s => s.seq)).toEqual([1, 2])
+    expect(plano.subtasks.map(s => s.completionKind)).toEqual(['external_operation', 'analysis'])
+    expect(plano.subtasks[1]?.completionKindInference?.reason).toContain('verbo de validação')
+    expect(plano.coverage).toBeDefined()
     expect(connection.commit).toHaveBeenCalledOnce()
   })
 

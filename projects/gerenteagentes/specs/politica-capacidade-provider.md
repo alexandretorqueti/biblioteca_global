@@ -60,6 +60,29 @@ O MESMO `selectProviderChainPair` reavalia a cadeia antes de despachar a sucesso
 
 Análise usa `selectProviderChainPair` phase `'analysis'` (`src/coordinator/MySqlTaskCoordinatorRepository.ts`); revisão usa phase `'review'` com leases `motor_active_executions` `phase='review'` (`src/review/SubtaskReviewRunner.ts`, `src/execution/ReviewExecutionLease.ts` — lineage task-p2-1234/1235). A política de cadeia é única; o que muda é a fase da contagem.
 
+### 4.5 Revisão do plano (funcionalidade revisao-de-plano-analista, task-p2-1398)
+
+A sessão do **revisor de plano** tem fase PRÓPRIA: leases em `motor_active_executions.phase = 'plan_review'`
+(`src/review/PlanReviewExecutionLease.ts`) e espera durável gravada como
+task_runtime_facts.capacity_wait_phase = 'plan_review'. NÃO reaproveita nem `'monitor'`
+(semântica de missão de bloqueio) nem `'review'` (revisão de subtarefa).
+
+DECISÃO DE CONTAGEM (registrada em código no doc-block de ProviderCapacity.ts):
+revisão de plano é revisão DO ANALISTA → contas no MESMO bucket das fases irmãs:
+leases vivos phase IN ('review', 'plan_review') somam em review_count, regidos por
+limite_revisoes E pelo limite_execucao_total compartilhado. Saturação gera capacity_wait
+durável com phase 'plan_review' (ENUM ampliado pela migration 0157_capacity_wait_phase_plan_review.sql;
+espera retomada level-triggered quando um lease expira — a varredura canônica
+ActiveExecutionSweeper recolhe plan_review vencidos junto dos demais reviewers,
+SELECT+DELETE+wake na mesma transação).
+
+
+### 4.6 Testes de referência da fase plan_review (task-p2-1398 subtarefa 1)
+
+- `motor-v3/test/review-capacity-gate-1979.test.ts` — lease vivo phase='plan_review' ocupa vaga em limite_revisoes e no limite_execucao_total; release devolve a vaga; SQL de review_count é IN ('review','plan_review').
+- `motor-v3/test/orphan-capacity-review-wait-resume.test.ts` — varredura canônica: leases 'plan_review' vencidos são removidos por ActiveExecutionSweeper na MESMA transação do wake dos waiters (SELECT+DELETE+wake), padrão idêntico à regra 'review'.
+- Migration `migrations/0157_capacity_wait_phase_plan_review.sql` + journal idx 158 ampliam o ENUM capacity_wait_phase com 'plan_review' (espera durável, espelho de 0125); rollback documentado no header.
+
 ## 5. Escalada do runner (tentativas pós-falha) — task-p2-1240
 
 **Problema resolvido:** o loop de tentativas do `WorkerLauncher` (`src/worker-launcher/WorkerLauncher.ts`) pegava `candidates[attempts]` e abria sessão direto — após falha de um modelo, a cascata pulava para o próximo da cadeia **sem nenhuma consulta de cota**, estourando provider no limite (evidência: subtarefas 1957/1958 e a corrida do runner vista ao vivo em 08/12). A regra abaixo está implementada e é o comportamento vigente.
