@@ -40,6 +40,8 @@ import { asError, isTransientConsoleError } from '../shared/consoleTransientErro
 import {
   DEFERRED_LANE_BUSY_ERROR,
   LANE_BUSY_DEFERRED_MARKER,
+  isLaneBusySignal,
+  probePreviousSessionBeforeNew,
 } from '../primitives/session-lane-busy-guard.js'
 
 const execFileAsync = promisify(execFile)
@@ -175,6 +177,21 @@ export interface WorkerLauncherConfig {
   onFeatureFixExhausted?: FeatureFixExhaustedHook
   /** Guardrail anti-releitura (ReadLoopGuard) — presente no launcher de DEV. */
   loopGuards?: LoopGuardHooks
+  /**
+   * task-p2-1440, subtarefa 1 — Desvio 4 "Fantasmas B" (frente B): entrega a posse
+   * da sessão anterior ao reconciliador quando ela está com run ativo (laneBusy)
+   * e o abort preventivo não é possível/confirmado. Implementação real injetada
+   * pelo start.ts (`developmentConsole.releaseLocalOwnership`). Ausente ⇒ caminho
+   * histórico preservado após fail-open documentado.
+   */
+  releaseLocalOwnership?: (sessionId: string | undefined) => void
+  /**
+   * Frente C do mesmo desvio: persiste o supersede da sessão substituída em
+   * `motor_agent_sessions` (close_reason 'superseded_by:*' + assinatura NEUTRA).
+   * Melhor esforço — erro vira eco no logger; NUNCA conta como falha de modelo,
+   * cooldown ou promoção (consumidores de failureSignature tratam-na como não-classificável).
+   */
+  onSupersededPreviousSession?: (info: { sessionId: string }) => void
 }
 
 export interface WorkerResult {
@@ -1016,6 +1033,63 @@ export class WorkerLauncher {
           // 'defer_chain' → segue comportamento histórico com o candidato.
         }
       }
+      // ── FRENTE B (task-p2-1440, subtarefa 1 — Desvio 4 "Fantasmas B"):
+      // Antes de abrir NOVA sessão em outro modelo, sonda a vivacidade da ANTERIOR.
+      // laneBusy ⇒ handoff (releaseLocalOwnership) OU abort preventivo aguardado;
+      // terminal/idle/unqueryable ⇒ fluxo histórico intacto (fail-open + warn).
+      // reuseSession/resumeExistingSession NÃO são sondados (retomadas intocadas).
+      if (
+        context.sessionId
+        && !context.resumeExistingSession
+        && !(Boolean((correctiveContext || continuationPrompt)) && context.sessionId && reusableSessionModel === model)
+      ) {
+        const previousSessionId = context.sessionId
+        const probeResult = await probePreviousSessionBeforeNew(context.consoleApi, previousSessionId)
+        if (!probeResult.canProceed) {
+          // Lane ocupada: NUNCA criar segunda sessão concorrente sobre a mesma execução
+          // (padrão-evidência: sessões 914/915 e despacho duplicado da sub #2513).
+          // Frente C: persistir supersede com assinatura NEUTRA é melhor esforço —
+          // nunca bloqueia o handoff nem conta como falha de modelo.
+          try { this.config.onSupersededPreviousSession?.({ sessionId: previousSessionId }) } catch {}
+          // Opção (ii): abort preventivo via adapter quando disponível; aguarda aborted===true.
+          let abortOk = false
+          const maybeAbort = (context.consoleApi as { abortSession?: unknown } | undefined)?.abortSession
+          if (typeof maybeAbort === 'function') {
+            try {
+              const r = await (maybeAbort as (id: string) => Promise<{ aborted?: boolean }>)(previousSessionId)
+              abortOk = Boolean(r && r.aborted === true)
+            } catch { /* abort não confirmado ⇒ cai no handoff abaixo */ }
+          }
+          if (!abortOk) {
+            // Opção (i)/fallback: handoff ao reconciliador — entrega posse sem encerrar.
+            this.config.releaseLocalOwnership?.(previousSessionId)
+            context.logger?.warn('[WorkerLauncher] Sessão anterior com run ativo na troca de modelo; handoff/abort registrados, nenhuma sessão concorrente aberta', {
+              previousSessionId,
+              candidateModel: model ?? null,
+              attempt: attempts + 1,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: `Sessão anterior com run ativo durante escalada para ${model ?? '?'}; supersede registrado e retomada transferida ao reconciliador`,
+              sessionHandedOff: true,
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          context.logger?.info('[WorkerLauncher] Abort preventivo da sessão anterior confirmado antes da nova sessão', {
+            previousSessionId,
+            candidateModel: model ?? null,
+          })
+        } else if (probeResult.reason === 'unqueryable') {
+          // Status não consultável NÃO prova laneBusy — fail-open com warn (sem parede nova).
+          context.logger?.warn('[WorkerLauncher] Vivacidade da sessão anterior não consultável antes da troca de modelo; seguindo fluxo histórico (fail-open)', {
+            previousSessionId: context.sessionId,
+            candidateModel: model ?? null,
+          })
+        }
+      }
+
       attempts++
       lastModel = model
       context.model = model
