@@ -66,6 +66,7 @@ import {
   promptsContratosVersoes,
   motorAgentSessions,
   motorAgentSessionMessages,
+  motorSubtaskReviews,
   bloqueios,
   motorConfiguracoes,
   taskRuntimeFacts,
@@ -5550,6 +5551,28 @@ export class GerenteAgentesService {
         sessoesPorSubtarefa.set(sessao.subtarefaId, lista);
       }
 
+      // Contagem de revisões pós-subtarefa (`motor_subtask_reviews`) por
+      // subtarefa — campo `reviewCount` que a UI usa para condicionar o botão
+      // "resultado da verificação" (VERIFICACAO_VISIVEL_STATUS && reviewCount
+      // > 0). Agregação ÚNICA com GROUP BY sobre os ids da tarefa (mesmo
+      // padrão do bloco de sessões acima; sem N+1). Subtarefa sem reviews ⇒
+      // 0 (nunca null). Não conta verificações pós-deploy — só
+      // motor_subtask_reviews (escopo da revisão pós-subtarefa).
+      const contagemReviews = subtarefasList.length > 0
+        ? await db
+            .select({
+              subtarefaId: motorSubtaskReviews.subtarefaId,
+              reviewCount: sql<number>`COUNT(*)`,
+            })
+            .from(motorSubtaskReviews)
+            .where(inArray(motorSubtaskReviews.subtarefaId, subtarefasList.map(s => s.id)))
+            .groupBy(motorSubtaskReviews.subtarefaId)
+        : [];
+      const reviewCountPorSubtarefa = new Map<number, number>(
+        (contagemReviews as Array<{ subtarefaId: number | string; reviewCount: number | string }>)
+          .map((r) => [Number(r.subtarefaId), Number(r.reviewCount)]),
+      );
+
       // Converte para o formato esperado pelo front-end
       const subtasks = subtarefasList.map(s => {
         const bloqueio = bloqueioAtivoPorSubtarefa.get(s.id);
@@ -5563,6 +5586,7 @@ export class GerenteAgentesService {
         title: s.titulo,
         status: s.status,
         deliverCount: s.deliverCount,
+        reviewCount: reviewCountPorSubtarefa.get(s.id) ?? 0,
         resultado: s.resultado ?? null,
         blockInfo: bloqueio ? {
           reason: bloqueio.reason ?? bloqueio.excerpt ?? 'Subtarefa bloqueada',
@@ -5806,7 +5830,29 @@ export class GerenteAgentesService {
       .where(eq(subtarefas.tarefaId, tarefaId))
       .orderBy(subtarefas.seq);
 
-    return subtarefasList;
+    // `reviewCount` por subtarefa (correção pós-deploy task-p2-1379/2588):
+    // mesma contagem do motor-detail — COUNT(*) GROUP BY subtarefa_id sobre
+    // `motor_subtask_reviews` em consulta única (sem N+1); sem reviews ⇒ 0
+    // (nunca null). Não conta verificações pós-deploy.
+    const contagemReviews = subtarefasList.length > 0
+      ? await db
+          .select({
+            subtarefaId: motorSubtaskReviews.subtarefaId,
+            reviewCount: sql<number>`COUNT(*)`,
+          })
+          .from(motorSubtaskReviews)
+          .where(inArray(motorSubtaskReviews.subtarefaId, subtarefasList.map((s) => s.id)))
+          .groupBy(motorSubtaskReviews.subtarefaId)
+      : [];
+    const reviewCountPorSubtarefa = new Map<number, number>(
+      (contagemReviews as Array<{ subtarefaId: number | string; reviewCount: number | string }>)
+        .map((r) => [Number(r.subtarefaId), Number(r.reviewCount)]),
+    );
+
+    return subtarefasList.map((s) => ({
+      ...s,
+      reviewCount: reviewCountPorSubtarefa.get(s.id) ?? 0,
+    }));
   }
 
   // ============================================================================
