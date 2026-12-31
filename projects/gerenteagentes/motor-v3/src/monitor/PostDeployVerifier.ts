@@ -221,6 +221,18 @@ export const MOTOR_OUTBOX_ID_MAX_BYTES = 200
 export const LANE_FULL_PREFIX = 'lane-full-'
 
 /**
+ * Token de transição emitido quando o backoff lane-full colide com o teto
+ * (subtarefa 3 — posdeploy-lane-full-backoff-1). Entra em `extraTokens` do
+ * próprio `reemitLaneFull` NA PRIMEIRA reemissão exausta do ciclo (transição
+ * não-exausto → exausto), forçando chave `-d` própria, uma linha de auditoria
+ * com `transition: 'lane_stuck'` e o evento canônico `postdeploy_lane_stuck`
+ * na tarefa do batch. Reemissões seguintes do mesmo ciclo mantêm o token na
+ * assinatura (cauda `-d` estável, rearm da mesma linha) SEM repetir
+ * log/evento.
+ */
+const LANE_STUCK_TRANSITION_TOKEN = 'lane_stuck'
+
+/**
  * Estado visível do ciclo de reemissão lane-full (subtarefa 5 — tarefa
  * posdeploy-lane-full-backoff-1): material da assinatura determinística `d<8>`
  * embutida na CHAVE LÓGICA do adiamento (`lane-full-i<identidade>-d<estado>`).
@@ -1291,7 +1303,9 @@ export class PostDeployVerifier {
    *     quando o ESTADO VISÍVEL muda: primeiro adiamento e cada mudança de
    *     nível de backoff (potências de 2 do contador ⇒ O(log N) linhas em N
    *     ciclos, um por nível), mais transições forçadas via `state.extraTokens`
-   *     (exaustão 'lane_stuck', stale/órfã). Readiamentos do mesmo nível não
+   *     (stale/órfã) e a transição de exaustão do backoff, que o próprio
+   *     `reemitLaneFull` injeta em `lane_stuck` (subtarefa 3 — posdeploy-
+   *     lane-full-backoff-1). Readiamentos do mesmo nível não
    *     gravam nada.
    * Subtarefa 2 (tarefa posdeploy-lane-full-backoff-1) — BACKOFF COM TETO +
    * COLUNAS VIVAS:
@@ -1326,13 +1340,26 @@ export class PostDeployVerifier {
     const identity = laneFullBatchIdentity({ taskId: message.taskId, payload: message.payload })
     const identitySource = identity === '' || identity === '|' ? `exec:${baseExecutionId}` : identity
     const idToken = createHash('sha1').update(identitySource).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)
-    const stateToken = computeLaneFullDeferSignature({
-      category: 'postdeploy_lane_full',
-      blockReason: reasonCode,
-      extraTokens: state.extraTokens ?? [],
-    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)
-    const correlationId = `${LANE_FULL_PREFIX}i${idToken}-d${stateToken}`
-    const transition = (state.extraTokens ?? []).filter(Boolean).join('+')
+    // Chaves de LEITURA do ciclo anterior: o estado como chegou (só tokens do
+    // chamador) e a variante exausta (esses tokens + 'lane_stuck') —
+    // subtask 3: quando o ciclo já virou exausto, a linha viva foi rearmada
+    // sob a variante com o token; ler só a chave simples perduria o rastro do
+    // contador e a transição poderia ser reanunciada (ping-pong de chave).
+    // O dedupe por âncora `i<token>-` garante no máximo uma linha pending entre
+    // as duas; a leitura considera as duas em um só round-trip.
+    const lookupExtras = (state.extraTokens ?? []).filter(Boolean).map(String)
+    const lookupSignatureBase = { category: 'postdeploy_lane_full', blockReason: reasonCode } as const
+    const lookupCorrelationPlain = `${LANE_FULL_PREFIX}i${idToken}-d${computeLaneFullDeferSignature({
+      ...lookupSignatureBase,
+      extraTokens: lookupExtras,
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)}`
+    const lookupCorrelationStuck = `${LANE_FULL_PREFIX}i${idToken}-d${computeLaneFullDeferSignature({
+      ...lookupSignatureBase,
+      extraTokens: Array.from(new Set([...lookupExtras, LANE_STUCK_TRANSITION_TOKEN])),
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)}`
+    const lookupCorrelations = lookupCorrelationStuck === lookupCorrelationPlain
+      ? [lookupCorrelationPlain]
+      : [lookupCorrelationPlain, lookupCorrelationStuck]
 
     // Índice do adiamento (1-based) lido da linha lógica ANTES do rearm:
     // após o ciclo k-1 a linha está com defer_count = k-2 (incrementado uma
@@ -1352,8 +1379,9 @@ export class PostDeployVerifier {
       try {
         const [rows] = await (this.pool as Pool).query<Array<RowDataPacket & { defer_count: number }>>(
           `SELECT defer_count FROM motor_outbox
-            WHERE type = ? AND task_id = ? AND correlation_id = ? LIMIT 1`,
-          [message.type, message.taskId, correlationId],
+            WHERE type = ? AND task_id = ? AND correlation_id IN (?)
+           ORDER BY defer_count DESC LIMIT 1`,
+          [message.type, message.taskId, lookupCorrelations],
         )
         if (rows.length > 0) {
           step = Number(rows[0]?.defer_count ?? 0) + 2
@@ -1378,6 +1406,34 @@ export class PostDeployVerifier {
     // na própria linha da verificação (auditoria tolerante: 0 linhas/erro nunca
     // impedem o rearm do outbox nem lançam).
     await this.persistLaneDeferCount(batchId, step)
+
+    // ── Subtarefa 3 (posdeploy-lane-full-backoff-1): produtor de 'lane_stuck' ──
+    // Em qualquer ciclo exausto o token entra na ASSINATURA (cauda `-d` estável
+    // com o token incluído: o rearm continua na mesma linha do outbox, a lane
+    // continua viva em pending com timestamp agora+teto). A EMISSÃO visível
+    // (log com transition + evento de tarefa) acontece apenas na primeira
+    // reemissão exausta do ciclo: transição step-1 não exausto → step exausto,
+    // reconhecida também pela cauda da mensagem recebida (se a mensagem já
+    // trafega na chave exausta, a transição já foi anunciada — não repete).
+    const exhaustedNow = laneFullExhausted(step, this.laneRetryDelayMs, this.laneRetryMaxDelayMs)
+    const signatureExtras = exhaustedNow
+      ? Array.from(new Set([...lookupExtras, LANE_STUCK_TRANSITION_TOKEN]))
+      : lookupExtras
+    const stateToken = computeLaneFullDeferSignature({
+      category: 'postdeploy_lane_full',
+      blockReason: reasonCode,
+      extraTokens: signatureExtras,
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)
+    const correlationId = `${LANE_FULL_PREFIX}i${idToken}-d${stateToken}`
+    const newlyExhausted = exhaustedNow
+      && !(step > 1 && laneFullExhausted(step - 1, this.laneRetryDelayMs, this.laneRetryMaxDelayMs))
+      && String(message.correlationId ?? '') !== correlationId
+    const transition = [
+      ...lookupExtras,
+      ...(newlyExhausted && !lookupExtras.includes(LANE_STUCK_TRANSITION_TOKEN)
+        ? [LANE_STUCK_TRANSITION_TOKEN]
+        : []),
+    ].join('+')
 
     const deferredId = truncateIdUtf8(
       `${LANE_FULL_PREFIX}${baseExecutionId}-d${stateToken}-n${step - 1}`,
@@ -1410,8 +1466,9 @@ export class PostDeployVerifier {
     // Potências de 2 do contador = mudanças de nível do backoff exponencial
     // (base·2^nível): primeiro adiamento (1), depois 2, 4, 8, … Em N ciclos
     // isto são O(log N) linhas — o loop de ~5s do incidente c913c9b8 gerava
-    // uma por ciclo sem informação nova. Transições semânticas (exaustão/
-    // stale) chegam forçadas via extraTokens pelos chamadores.
+    // uma por ciclo sem informação nova. Transições semânticas (stale/órfã)
+    // chegam forçadas via extraTokens pelos chamadores; a exaustão do teto é
+    // reconhecida internamente (subtarefa 3) e anunciada uma única vez.
     if (isLaneFullVisibleStep(step) || transition.length > 0) {
       await this.logOperation(batchId, 'decision', 'skipped', message, {
         reasonCode,
@@ -1428,6 +1485,19 @@ export class PostDeployVerifier {
         deferCount: step,
         backoffLevel: laneFullBackoffLevel(step),
       })
+      if (newlyExhausted) {
+        // Evento canônico pedido no aceite da tarefa posdeploy-lane-full-backoff-1:
+        // o backoff atingiu o teto (a lane está presa em reemissão máxima, mas
+        // continua viva). UMA emissão por ciclo — reemissões exaustas
+        // subsequentes não repetem (newlyExhausted exige transição real).
+        await this.safeRecord(batchId, 'postdeploy_lane_stuck', {
+          deferCount: step,
+          backoffLevel: laneFullBackoffLevel(step),
+          delayMs: laneDelayMs,
+          capMs: Math.max(this.laneRetryMaxDelayMs, this.laneRetryDelayMs),
+          reasonCode,
+        })
+      }
     }
 
     if (useOutbox) {
