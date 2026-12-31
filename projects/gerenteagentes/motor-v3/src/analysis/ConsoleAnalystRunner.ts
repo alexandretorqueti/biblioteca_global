@@ -5,7 +5,7 @@ import type { AnalysisRunner, TaskSnapshot } from '../coordinator/TaskCoordinato
 import type { ClarificationResumeInput } from '../coordinator/ClarificationCheckpoints.js'
 import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
-import { budgetResumeLines, classifyFailureSignature, failureSignatureLabel, isBudgetFailureSignature } from '../shared/failureSignature.js'
+import { budgetResumeLines, classifyFailureSignature, failureSignatureLabel, isBudgetFailureSignature, TAKEOVER_PATTERN } from '../shared/failureSignature.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { Pool as MySqlPool } from 'mysql2/promise'
 import {
@@ -137,7 +137,7 @@ export class AnalystBudgetWallExhaustedError extends Error {
   }
 }
 
-export const SESSION_TAKEOVER_PATTERN: RegExp = /EmbeddedAttemptSessionTakeoverError|session file changed while embedded prompt lock was released/i
+export const SESSION_TAKEOVER_PATTERN: RegExp = TAKEOVER_PATTERN
 
 export interface ConsoleAnalystRunnerConfig {
   timeoutMs: number

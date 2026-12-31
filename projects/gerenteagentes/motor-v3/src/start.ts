@@ -84,7 +84,7 @@ import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { classifyAnalysisSessionFailure } from './shared/analysisSessionFailureClassification.js'
-import { classifyFailureSignature, isBudgetFailureSignature } from './shared/failureSignature.js'
+import { classifyFailureSignature, isBudgetFailureSignature, isSessionTakeoverError } from './shared/failureSignature.js'
 
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
@@ -95,7 +95,7 @@ function classifyAnalysisWallSignature(message: string): string | null {
   if(!text)return null
   const sig=classifyFailureSignature({text})
   if(isBudgetFailureSignature(sig))return sig
-  if(/EmbeddedAttemptSessionTakeoverError|session file changed while embedded prompt lock was released/i.test(text))return SESSION_TAKEOVER_SIGNATURE
+  if(isSessionTakeoverError(text))return SESSION_TAKEOVER_SIGNATURE
   return null
 }
 

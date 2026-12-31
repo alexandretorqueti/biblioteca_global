@@ -18,6 +18,7 @@ import { buildExternalEvidenceRebriefMessage } from '../shared/completionKindBri
 import {
   classifyFailureSignature,
   isBudgetFailureSignature,
+  isLaneBusySelfInflictedText,
   budgetResumeLines,
   failureSignatureLabel,
   type FailureSignature,
@@ -37,35 +38,24 @@ import {
   resolveLocalMissionBudgetFloorMs,
 } from '../shared/localMissionBudget.js'
 import { asError, isTransientConsoleError } from '../shared/consoleTransientErrors.js'
-import {
-  DEFERRED_LANE_BUSY_ERROR,
-  LANE_BUSY_DEFERRED_MARKER,
-} from '../primitives/session-lane-busy-guard.js'
 
 const execFileAsync = promisify(execFile)
 
 /**
  * Classificação determinística da parede auto-infligida / veredito de espera
  * causada por injeção de mensagem em sessão com run ativo (tarefa
- * baseline-fix-sessao-por-execucao-1, subtarefa 3; bloqueio 5373). Casa SOMENTE:
- * - as marcas canônicas do guard da subtarefa 2 (`[LANE_BUSY_DEFERRED]` /
- *   DEFERRED_LANE_BUSY_ERROR — o envio foi adiado pela primitiva);
- * - o erro de takeover do Console quando a injeção ocorreu mesmo assim em run
- *   ativo (`EmbeddedAttemptSessionTakeoverError`, exposto pelo describe como
- *   `lastRunError` dentro de "Run falhou: ...").
-
-* Nessas condições o modelo NÃO é culpado: não é falha de capacidade/provider,
- * não gera cooldown e não promove a cadeia. Molde estrutural das paredes de
- * orçamento do commit c6e66bd7 (classificação determinística compartilhada).
+ * baseline-fix-sessao-por-execucao-1, subtarefa 3; bloqueio 5373). A detecção
+ * vive na FONTE ÚNICA compartilhada `isLaneBusySelfInflictedText`
+ * (failureSignature.ts — tarefa task-p2-1439): marcas canônicas do guard de
+ * adiamento (`[LANE_BUSY_DEFERRED]` / DEFERRED_LANE_BUSY_ERROR) + takeover
+ * (`EmbeddedAttemptSessionTakeoverError` e o texto de lock-release "session file
+ * changed while embedded prompt lock was released"). Nessas condições o modelo
+ * NÃO é culpado: não é falha de capacidade/provider, não gera cooldown e não
+ * promove a cadeia. Este wrapper só normaliza Error→mensagem para os call sites.
  */
 function isLaneBusySelfInflictedError(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error ?? '')
-  if (!text) return false
-  return (
-    text.includes(LANE_BUSY_DEFERRED_MARKER)
-    || text.includes(DEFERRED_LANE_BUSY_ERROR)
-    || /EmbeddedAttemptSessionTakeoverError/i.test(text)
-  )
+  return isLaneBusySelfInflictedText(text)
 }
 
 /**
@@ -1349,8 +1339,19 @@ export class WorkerLauncher {
           // (sem cooldown) e transfere o acompanhamento ao reconciliador (DEV)
           // ou pede continuação na MESMA sessão (Monitor/Pós-deploy).
           const waitFailureSignature = classifyFailureSignature({ text: waitResult.error })
+          // task-p2-1439 (Fundação de assinaturas): takeover/lane-busy
+          // auto-infligida agora é assinatura de PAREDE reconhecida pelo
+          // classificador compartilhado. Em baseline_fix o veredito dedicado
+          // `laneBusySelfInflicted` abaixo precisa continuar alcançável — sem
+          // este guard, a nova parede anteciparia o ramo de budgetRecoveries e
+          // mudaria o contrato do sinal (tentativas empurradas com erro
+          // transformado), ferindo a regressão da subtarefa 3/bloqueio 5373.
+          const laneBusySelfInflictedText =
+            context.sessionKind === 'baseline_fix'
+            && isLaneBusySelfInflictedError(waitResult.error)
           if (
             this.config.handoffSessionOnTimeout
+            && !laneBusySelfInflictedText
             && isBudgetFailureSignature(waitFailureSignature)
             && context.sessionId
           ) {
@@ -1369,6 +1370,7 @@ export class WorkerLauncher {
           }
           if (
             !this.config.handoffSessionOnTimeout
+            && !laneBusySelfInflictedText
             && isBudgetFailureSignature(waitFailureSignature)
             && context.sessionId
             && budgetRecoveries < (this.config.maxBudgetRecoveries ?? 2)
