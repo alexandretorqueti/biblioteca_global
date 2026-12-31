@@ -12,7 +12,7 @@ import { recordProviderConfigUnresolvedBlock } from './ProviderConfigBlock.js'
 import type { GovernedFailureBridgeLike } from '../queue/GovernedTerminalFailureBridge.js'
 import { CAPACITY_WAIT_CLEAR_ASSIGNMENTS, clearCapacityWait as clearCapacityWaitFlags } from '../shared/capacityWait.js'
 import { REVIEW_ATTEMPTS_EXHAUSTED_BLOCK_REASON } from '../shared/reviewAttemptsBudget.js'
-import { truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
+import { truncateIdUtf8, truncateResultadoUtf8 } from '../shared/utf8Truncate.js'
 import { evaluateDeployDrain, integrationQueueFlagFromConfigRows, isDeploySwapWindowActive } from '../deploy/DeployDrainPolicy.js'
 
 export interface ReservedSubtask {
@@ -1724,6 +1724,24 @@ export class MySqlDevelopmentExecutionRepository {
       [subtaskId],
     )
     return updated.affectedRows === 1
+  }
+
+  /**
+   * Persiste melhor esforço a assinatura de falha (ex.: parede de orçamento ou
+   * `run_interrupted_with_partial_output`) em `motor_agent_sessions` para os
+   * ramos de continuação/handoff do WorkerLauncher (paridade DEV com
+   * BaselinePreflightRecovery).
+   */
+  async persistSessionFailureSignature(sessionKey: string, signature: string): Promise<void> {
+    if (!sessionKey) return
+    const bounded = truncateIdUtf8(signature, 40)
+    if (!bounded) return
+    await this.pool.query(
+      `UPDATE motor_agent_sessions
+          SET last_failure_signature=?, last_activity_at=NOW()
+        WHERE session_key=? AND status='active'`,
+      [bounded, sessionKey],
+    )
   }
 
   async closeDevelopmentSession(

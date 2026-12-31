@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { Autocomplete, Alert, Box, Button, Chip, CircularProgress, Divider, FormControl, FormControlLabel, InputLabel, MenuItem, Paper, Select, Stack, Switch, Tab, Tabs, TextField, Typography } from "@mui/material"
 import { AddRounded, ArrowDownwardRounded, ArrowUpwardRounded, DeleteRounded, SaveRounded } from "@mui/icons-material"
 import { useApi } from "../../../apps/web/src/hooks/useApi"
@@ -36,6 +36,12 @@ function limites(regra: string): { min?: number; max?: number } {
  * Aba "Providers": limites máximos de paralelismo por provider (execuções,
  * análises e desenvolvimentos). A lista de providers é a mesma da tela de
  * modelos do projeto (fonte: catálogo do Console via /providers-limites).
+ * Aba "Revisão de plano": flag por projeto `plan_review_enabled`
+ * (projeto_motor_config, migration 0161 — funcionalidade 9): liga/desliga a
+ * etapa de revisão do plano do analista sem redeploy. O revisor usa a cadeia
+ * de modelos configurada para o MONITOR no projeto — nenhum modelo é
+ * hardcoded nem filtrado em código (escolha 100% na tela; decisão fechada
+ * com o Alexandre em 28/12/2026).
  * Permissões: os endpoints exigem admin/gerente (mesma RBAC das demais abas);
  * o painel exibe o erro devolvido pela API quando o usuário não pode gravar.
  */
@@ -464,9 +470,156 @@ function ProvidersLimitesPanel(): ReactNode {
   </Stack>
 }
 
+// ── REVISÃO DE PLANO (flag por projeto — funcionalidade 9, task-p2-1403/2518) ─
+
+type ProjetoOpcao = { id: number; nome: string; slug?: string | null }
+
+type PlanReviewConfig = { projectKey: string; planReviewEnabled: boolean }
+
+/**
+ * Texto de ajuda fixado na decisão com o Alexandre (28/12/2026): o revisor usa
+ * a cadeia de modelos configurada para o MONITOR no projeto — a escolha do
+ * modelo é 100% do usuário na tela, sem hardcode nem filtragem em código.
+ */
+const TEXTO_AJUDA_REVISAO_PLANO =
+  "Quando ligada, o plano do analista é revisado por um segundo modelo antes de " +
+  "criar as subtarefas; o revisor usa a cadeia de modelos configurada para o " +
+  "MONITOR neste projeto."
+
+/**
+ * Painel da flag `projeto_motor_config.plan_review_enabled` (migration 0161).
+ * Persistência via GET/PUT /gerenteagentes/plan-review-config/:projectKey — o
+ * Motor lê a flag uma vez por análise, sem cache: ligar/desligar vale para a
+ * próxima análise, sem redeploy. Desligada (default), o fluxo segue idêntico
+ * ao pré-funcionalidade: nenhuma query extra, nenhum estado novo, nenhuma
+ * sessão de revisão.
+ */
+function PlanReviewProjetoPanel(): ReactNode {
+  const api = useApi()
+  const [projetos, setProjetos] = useState<ProjetoOpcao[]>([])
+  const [slug, setSlug] = useState<string>("")
+  const [estado, setEstado] = useState<PlanReviewConfig | null>(null)
+  const [ligada, setLigada] = useState(false)
+  const [loadingLista, setLoadingLista] = useState(true)
+  const [carregandoFlag, setCarregandoFlag] = useState(false)
+  const [salvando, setSalvando] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  // Sequência das requisições de flag: respostas atrasadas de um projeto já
+  // descartado não podem sobrescrever o estado do projeto selecionado.
+  const seqRef = useRef(0)
+
+  const carregarProjetos = useCallback(async () => {
+    if (!api) return
+    setLoadingLista(true); setError(null)
+    try {
+      const resposta = await api.http.request<{ items?: ProjetoOpcao[] } | ProjetoOpcao[]>(
+        "GET", "/gerenteagentes/projetos_captados", { query: { pageSize: 500 }, auth: "access" })
+      const lista = Array.isArray(resposta) ? resposta : resposta?.items ?? []
+      setProjetos(lista.filter((p) => typeof p?.slug === "string" && p.slug.trim() !== ""))
+    } catch (e) { setError(e instanceof Error ? e.message : "Falha ao carregar projetos") }
+    finally { setLoadingLista(false) }
+  }, [api])
+
+  useEffect(() => { void carregarProjetos() }, [carregarProjetos])
+
+  // Ao trocar o projeto, relê a flag persistida (GET da config — fonte do
+  // critério "verificável por GET").
+  const carregarFlag = useCallback(async (projectKey: string) => {
+    if (!api || !projectKey) { setEstado(null); return }
+    setCarregandoFlag(true); setError(null); setNotice(null)
+    const reqId = ++seqRef.current
+    try {
+      const resposta = await api.http.request<PlanReviewConfig>("GET", `/gerenteagentes/plan-review-config/${encodeURIComponent(projectKey)}`, { auth: "access" })
+      if (reqId !== seqRef.current) return
+      setEstado(resposta)
+      setLigada(resposta.planReviewEnabled === true)
+    } catch (e) {
+      if (reqId !== seqRef.current) return
+      setEstado(null)
+      setError(e instanceof Error ? e.message : `Falha ao carregar a flag de revisão de plano de '${projectKey}'`)
+    } finally { if (reqId === seqRef.current) setCarregandoFlag(false) }
+  }, [api])
+
+  useEffect(() => { void carregarFlag(slug) }, [carregarFlag, slug])
+
+  const salvar = useCallback(async () => {
+    if (!api || !slug) return
+    setSalvando(true); setError(null); setNotice(null)
+    try {
+      const resposta = await api.http.request<PlanReviewConfig>("PUT", `/gerenteagentes/plan-review-config/${encodeURIComponent(slug)}`, { auth: "access", body: { planReviewEnabled: ligada } })
+      setEstado(resposta)
+      setLigada(resposta.planReviewEnabled === true)
+      setNotice(ligada
+        ? "Revisão de plano ligada — vale para a próxima análise, sem redeploy."
+        : "Revisão de plano desligada — as subtarefas voltam a ser materializadas direto.")
+    } catch (e) { setError(e instanceof Error ? e.message : `Falha ao salvar a flag de revisão de plano de '${slug}'`) }
+    finally { setSalvando(false) }
+  }, [api, slug, ligada])
+
+  const semAlteracao = estado !== null && estado.planReviewEnabled === ligada
+
+  if (loadingLista) return <Box sx={{ display: "grid", placeItems: "center", minHeight: 200 }} data-testid="plan-review-loading"><CircularProgress /></Box>
+
+  return <Stack spacing={2} data-testid="configuracoes-plan-review">
+    <Box>
+      <Typography variant="h6" fontWeight={700}>Revisão do plano do analista</Typography>
+      <Typography color="text.secondary" data-testid="plan-review-ajuda">{TEXTO_AJUDA_REVISAO_PLANO}</Typography>
+      <Typography variant="caption" color="text.secondary">Sem linha de configuração, o projeto nasce desligado (default da migration). A cadeia MONITOR do projeto é editada na tela de modelos do próprio projeto; nenhum modelo é fixado aqui.</Typography>
+    </Box>
+    {error && <Alert severity="error" data-testid="plan-review-error">{error}</Alert>}
+    {notice && <Alert severity="success" data-testid="plan-review-success">{notice}</Alert>}
+
+    <Paper variant="outlined" sx={{ p: 2 }} data-testid="plan-review-form">
+      <Stack spacing={2}>
+        <Autocomplete
+          options={projetos}
+          getOptionLabel={(p) => `${p.nome}${p.slug ? ` (${p.slug})` : ""}`}
+          isOptionEqualToValue={(opt, val) => opt.slug === val.slug}
+          value={projetos.find((p) => p.slug === slug) ?? null}
+          onChange={(_e, novo) => setSlug(novo?.slug?.trim() ?? "")}
+          disabled={salvando}
+          size="small"
+          data-testid="plan-review-projeto"
+          renderInput={(params) => <TextField {...params} label="Projeto" placeholder="Selecione o projeto" fullWidth />}
+        />
+        <FormControlLabel
+          disabled={!slug || carregandoFlag || salvando}
+          control={
+            <Switch
+              data-testid="plan-review-switch"
+              checked={ligada}
+              onChange={(event) => setLigada(event.target.checked)}
+              inputProps={{ "aria-label": "plan-review-enabled" }}
+            />
+          }
+          label="Revisão do plano do analista"
+        />
+        {carregandoFlag && <Typography variant="body2" color="text.secondary" data-testid="plan-review-carregando">Carregando flag do projeto…</Typography>}
+        {!carregandoFlag && estado && (
+          <Typography variant="body2" color="text.secondary" data-testid="plan-review-estado">
+            Estado persistido em <code>projeto_motor_config.plan_review_enabled</code>: {estado.planReviewEnabled ? "ligada (1)" : "desligada (0)"}
+          </Typography>
+        )}
+        <Stack direction="row" justifyContent="flex-end">
+          <Button
+            variant="contained"
+            startIcon={<SaveRounded />}
+            disabled={!slug || carregandoFlag || salvando || semAlteracao}
+            onClick={() => void salvar()}
+            data-testid="plan-review-btn-salvar"
+          >
+            {salvando ? "Salvando..." : "Salvar"}
+          </Button>
+        </Stack>
+      </Stack>
+    </Paper>
+  </Stack>
+}
+
 export default function ConfiguracoesScreen(): ReactNode {
   const api = useApi()
-  const [aba, setAba] = useState<"parametros" | "modelos" | "providers">("parametros")
+  const [aba, setAba] = useState<"parametros" | "modelos" | "providers" | "revisao-plano">("parametros")
   const [configuracoes, setConfiguracoes] = useState<Configuracao[]>([])
   const [valores, setValores] = useState<Record<string, number | string | boolean>>({})
   const [loading, setLoading] = useState(true)
@@ -514,16 +667,19 @@ export default function ConfiguracoesScreen(): ReactNode {
 
   if (loading) return <Box sx={{ display: "grid", placeItems: "center", minHeight: 300 }} data-testid="configuracoes-loading"><CircularProgress /></Box>
   return <Stack spacing={2} data-testid="configuracoes-screen">
-    <Box><Typography variant="h4" fontWeight={700}>Configurações</Typography><Typography color="text.secondary">Parâmetros operacionais usados pelo Motor, configuração global da fila de modelos e limites de paralelismo por provider.</Typography></Box>
-    <Tabs value={aba} onChange={(_e, valor: "parametros" | "modelos" | "providers") => setAba(valor)} data-testid="configuracoes-tabs">
+    <Box><Typography variant="h4" fontWeight={700}>Configurações</Typography><Typography color="text.secondary">Parâmetros operacionais usados pelo Motor, configuração global da fila de modelos, limites de paralelismo por provider e revisão de plano por projeto.</Typography></Box>
+    <Tabs value={aba} onChange={(_e, valor: "parametros" | "modelos" | "providers" | "revisao-plano") => setAba(valor)} data-testid="configuracoes-tabs">
       <Tab value="parametros" label="Parâmetros" data-testid="aba-parametros" />
       <Tab value="modelos" label="MODELOS" data-testid="aba-modelos" />
       <Tab value="providers" label="Providers" data-testid="aba-providers" />
+      <Tab value="revisao-plano" label="Revisão de plano" data-testid="aba-revisao-plano" />
     </Tabs>
 
     {aba === "modelos" && <GlobalModelSelectionPanel />}
 
     {aba === "providers" && <ProvidersLimitesPanel />}
+
+    {aba === "revisao-plano" && <PlanReviewProjetoPanel />}
 
     {aba === "parametros" && <Stack spacing={2}>
       {error && <Alert severity="error" data-testid="configuracoes-error">{error}</Alert>}

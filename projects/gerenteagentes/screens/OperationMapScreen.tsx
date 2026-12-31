@@ -41,6 +41,7 @@ import FuncionalidadesPanel from "./FuncionalidadesPanel"
 import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot, resolveFeedItemProjectId } from "./operational-feed-adapter"
 import { mergeSnapshotTaskIntoTask, taskFromCreatedEvent, applyVisibleTaskFacts, pickVisibleTaskFacts } from "./map-task-merge"
 import { REVIEW_PENALIDADES, type CalibracaoRevisaoItem, type CalibracaoRevisaoPenalidade, type DistribuicaoRodadasItem } from "../api/calibracao-revisao"
+import { CALIBRACAO_PLANO_TIPOS_MUDANCA, type CalibracaoRevisaoPlanoResposta, type TaskPlanReviewResumoDetalhe } from "../api/calibracao-revisao-plano"
 import { formatarPercent } from "../api/calibracao-modelos"
 
 export const componentId = "gerenteagentes-operation-map"
@@ -79,6 +80,112 @@ function formatarPenalidadeRevisao(p: CalibracaoRevisaoPenalidade): string {
   return p.ocorrencias === 0 ? "—" : `${p.ocorrencias}× → −${p.pontos}`
 }
 
+// ---------------------------------------------------------------------------
+// Revisão de plano no detalhe da tarefa (funcionalidade 9 — task-p2-1402,
+// subtarefa 5): badge + tooltip nos DOIS cabeçalhos do painel split/Drawer.
+// O resumo vem de `detail.task.planReview` (motor-detail) ou é atualizado ao
+// vivo pelo evento history.entry.created (`plan_review_applied`/
+// `plan_review_skipped`) no canal task existente — nenhum canal novo.
+// ---------------------------------------------------------------------------
+
+const PLAN_REVIEW_VEREDITOS = new Set(["identico", "alterado", "skip", "rejeitado"])
+const LABEL_TIPO_MUDANCA_PLANO: Record<string, string> = { fusao: "fusão", divisao: "divisão", adicao: "adição", remocao: "remoção", ajuste_escopo_criterio: "ajuste de escopo/critério" }
+
+function lerNumeroPlanoReview(valor: unknown): number | null {
+  if (valor == null || valor === "") return null
+  const n = Number(valor)
+  return Number.isFinite(n) ? n : null
+}
+
+/** Normaliza o payload bruto (evento realtime ou linha do motor-detail) em um resumo estável; veredito desconhecido → null. */
+function normalizarPlanReviewPayload(raw: unknown): TaskPlanReviewResumoDetalhe | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const vereditoRaw = String(r.veredito ?? "").trim().toLowerCase()
+  if (!PLAN_REVIEW_VEREDITOS.has(vereditoRaw)) return null
+  const textoOpt = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null)
+  const duracaoMs = lerNumeroPlanoReview(r.duracaoMs)
+  // changeTypes pode chegar como objeto {fusao:1,...} OU como contagem agregada
+  // do evento (`{ fusao, divisao, ... }`) — ambos viram contagens por tipo.
+  let changeTypesSummary: Record<string, number> | undefined
+  const ctBruto = r.changeTypesSummary ?? r.changeTypes
+  if (ctBruto != null && typeof ctBruto === "object") {
+    const resumo: Record<string, number> = {}
+    for (const [chave, valor] of Object.entries(ctBruto as Record<string, unknown>)) {
+      const n = lerNumeroPlanoReview(valor)
+      if (n != null) resumo[chave] = Math.max(0, Math.floor(n))
+    }
+    if (Object.values(resumo).some(v => v > 0)) changeTypesSummary = resumo
+  }
+  return {
+    veredito: vereditoRaw,
+    modelo: textoOpt(r.modelo),
+    provider: textoOpt(r.provider),
+    sessaoId: textoOpt(r.sessaoId),
+    skipAssinatura: textoOpt(r.skipAssinatura),
+    justificativas: textoOpt(r.justificativas),
+    motivoRejeicao: textoOpt((r.motivoRejeicao ?? r.reason)),
+    duracaoMs: duracaoMs != null ? Math.round(duracaoMs) : null,
+    subtarefasAntes: lerNumeroPlanoReview(r.subtarefasAntes) ?? 0,
+    subtarefasDepois: lerNumeroPlanoReview(r.subtarefasDepois) ?? 0,
+    ...(changeTypesSummary ? { changeTypesSummary } : {}),
+  }
+}
+
+/** Duração em ms → "Xmin YYs"/"Ys"; null/negativo → "—" (mesma disciplina visual do formatDuration da tela, que recebe segundos). */
+function formatarDuracaoMsPlanReview(ms: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—"
+  const totalSegundos = Math.max(0, Math.round(ms / 1000))
+  if (totalSegundos >= 60) return `${Math.floor(totalSegundos / 60)}min ${String(totalSegundos % 60).padStart(2, "0")}s`
+  return `${totalSegundos}s`
+}
+
+interface PlanReviewChipProps { planReview?: TaskPlanReviewResumoDetalhe | null; taskId: number }
+
+/** Chip + tooltip da revisão de plano no cabeçalho do detalhe (compartilhado pelos dois headers — evita divergência entre painel split e Drawer). Retorna null quando não há resumo válido. */
+function renderPlanReviewChip({ planReview, taskId }: PlanReviewChipProps): React.ReactNode {
+  if (!planReview || typeof planReview !== "object") return null
+  const veredito = String(planReview.veredito ?? "").trim().toLowerCase()
+  const antes = lerNumeroPlanoReview(planReview.subtarefasAntes)
+  const depois = lerNumeroPlanoReview(planReview.subtarefasDepois)
+  const duracao = formatarDuracaoMsPlanReview(typeof planReview.duracaoMs === "number" ? planReview.duracaoMs : null)
+  const linhasTooltip: string[] = []
+  let chip: React.ReactElement
+  if (veredito === "alterado") {
+    chip = <Chip size="small" color="info" variant="outlined" label={`Plano revisado (${antes}→${depois})`} data-testid={`task-detail-plan-review-${taskId}`} />
+    if (typeof planReview.modelo === "string" && planReview.modelo.trim()) linhasTooltip.push(`Modelo: ${planReview.modelo}`)
+    if (duracao != null) linhasTooltip.push(`Duração da revisão: ${duracao}`)
+    if (typeof planReview.justificativas === "string" && planReview.justificativas.trim()) linhasTooltip.push(`Justificativa do revisor: ${planReview.justificativas.trim()}`)
+  } else if (veredito === "skip" || veredito === "rejeitado") {
+    chip = <Chip size="small" color="warning" variant="outlined" label={veredito === "rejeitado" ? "Revisão de plano rejeitada" : "Revisão de plano pulada"} data-testid={`task-detail-plan-review-${taskId}`} />
+    const assinatura = typeof planReview.skipAssinatura === "string" ? planReview.skipAssinatura.trim() : ""
+    const motivo = typeof planReview.motivoRejeicao === "string" ? planReview.motivoRejeicao.trim() : ""
+    if (assinatura) linhasTooltip.push(veredito === "rejeitado" ? `Motivo: ${motivo || assinatura}` : `Assinatura: ${assinatura}${motivo && !assinatura.includes(motivo) ? ` · Motivo: ${motivo}` : ""}`)
+    else if (motivo) linhasTooltip.push(`Motivo: ${motivo}`)
+  } else if (veredito === "identico") {
+    chip = <Chip size="small" variant="outlined" label={`Plano revisado (${antes}→${depois})`} data-testid={`task-detail-plan-review-${taskId}`} />
+    linhasTooltip.push("Plano idêntico ao do analista.")
+    if (typeof planReview.modelo === "string" && planReview.modelo.trim()) linhasTooltip.push(`Modelo: ${planReview.modelo}`)
+    if (duracao != null) linhasTooltip.push(`Duração da revisão: ${duracao}`)
+  } else {
+    return null
+  }
+  const tooltipTitle = linhasTooltip.length > 0
+    ? <Stack spacing={.25} sx={{ p: .5, maxWidth: 360 }}>{linhasTooltip.map((linha, i) => <Typography key={i} variant="caption">{linha}</Typography>)}</Stack>
+    : undefined
+  return tooltipTitle != null
+    ? <Tooltip arrow placement="top" title={tooltipTitle}>{chip}</Tooltip>
+    : chip
+}
+
+/** Períodos do seletor do bloco de calibração da revisão de plano (`null` = todo o histórico). */
+const PERIODOS_CALIBRACAO_PLANO: Array<{ dias: number | null; rotulo: string }> = [
+  { dias: 7, rotulo: "7d" },
+  { dias: 30, rotulo: "30d" },
+  { dias: 90, rotulo: "90d" },
+  { dias: null, rotulo: "Tudo" },
+]
+
 interface Task { id: number; titulo: string; descricao?: string | null; tipo?: string | null; status: string; projetoId: number; /** Projeto de origem materializado por plano macro/setup (subtarefa 3; vem de tarefas-com-status/motor-detail). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskId?: number | null; dependsOnTaskIds?: number[]; createdAt?: string; updatedAt?: string; /** Vem no payload de tarefas-com-status; exposto para o campo "Depende das tarefas" do TarefaForm (task-p2-1265). */ externalId?: string | null; subtaskCount?: number; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; funcionalidadeId?: number | null; /** Propriedades persistidas antes invisíveis (task-p2-1371/2): pausa/auto-start/urgente/limites/boot. `pausada` é derivada de `pausedAt != null` (mesma fonte do backend). */ pausada?: boolean | null; pausedAt?: string | null; autoStart?: boolean | null; urgente?: boolean | null; maxRework?: number | null; hardTimeoutMs?: number | null; bootRetryCount?: number | null }
 interface DbSubtask { id: number; seq: number; titulo: string; descricao?: string | null; scope?: string | null; acceptanceCriteria?: unknown; status: string; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null }
 interface MotorSubtask { id?: number; seq: number; title: string; status: string; /**
@@ -86,7 +193,7 @@ interface MotorSubtask { id?: number; seq: number; title: string; status: string
  * pós-subtarefa (`motor_subtask_reviews`), usado pelo botão "Ver resultado da
  * verificação". Ausente ⇒ sem gate de visibilidade além do status.
  */ reviewCount?: number | null; deliverCount?: number; blockInfo?: { reason?: string; command?: string; exitCode?: number | null } | null; scope?: string | null; acceptanceCriteria?: unknown; resultado?: string | null; dependsOnSubtaskId?: number | null; workspaceStatus?: string | null; correctionForSubtaskId?: number | null; deliveryHistory?: Array<{ id: number; deliverNumber: number; model: string | null; eventType: string; reason: string | null; createdAt: string }>; currentModel?: string | null; modelHistory?: Array<{ id: number; model: string; purpose: string; status: string; openedAt: string; lastActivityAt: string; closedAt: string | null }> | null }
-interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; /** Projeto de origem (motor-detail; subtarefa 3). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; /** Propriedades persistidas antes invisíveis (task-p2-1371/2): chegam no `task` de motor-detail e são preservadas nos eventos do canal task. */ externalId?: string | null; funcionalidadeId?: number | null; pausada?: boolean | null; pausedAt?: string | null; autoStart?: boolean | null; urgente?: boolean | null; maxRework?: number | null; hardTimeoutMs?: number | null; bootRetryCount?: number | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
+interface Detail { motorId?: string; exists: boolean; message?: string; task?: { status: string; title: string; descricao?: string | null; tipo?: string | null; /** Projeto de origem (motor-detail; subtarefa 3). */ origemProjetoId?: number | null; origemProjetoSlug?: string | null; origemProjetoNome?: string | null; origemDivergente?: boolean | null; dependsOnTaskIds?: number[]; dependencias?: Array<{ id: number; titulo: string; status?: string }> | null; errorMessage?: string; blockInfo?: { kind?: string; excerpt?: string; blockedAt?: string; subtaskId?: number | null } | null; promotionConflictAnalysis?: import('./ConflictViewer').PromotionConflictData | null; recoveryEligibility?: RecoveryEligibility | null; capacityWait?: CapacityWaitProjection | null; /** Propriedades persistidas antes invisíveis (task-p2-1371/2): chegam no `task` de motor-detail e são preservadas nos eventos do canal task. */ externalId?: string | null; funcionalidadeId?: number | null; pausada?: boolean | null; pausedAt?: string | null; autoStart?: boolean | null; urgente?: boolean | null; maxRework?: number | null; hardTimeoutMs?: number | null; bootRetryCount?: number | null; /** Revisão de plano mais recente (funcionalidade 9, task-p2-1402 subtarefa 5): campo aditivo do motor-detail (`planReview`), atualizado ao vivo por history.entry.created plan_review_applied/skipped. Ausente/null ⇒ sem badge. */ planReview?: TaskPlanReviewResumoDetalhe | null }; subtasks?: MotorSubtask[]; currentSubTask?: MotorSubtask | null; events?: Array<{ at: string; type: string; payload?: Record<string, unknown> }> }
 /**
  * Linha de GET /gerenteagentes/motor-v3/tarefas/:taskId/solucoes — aplicação de
  * solução do catálogo numa tarefa/subtarefa (task-p2-1180, subtarefa 7).
@@ -545,6 +652,17 @@ export default function OperationMapScreen() {
   const [calibracaoRevisaoError, setCalibracaoRevisaoError] = useState<string | null>(null)
   const [calibracaoRevisaoOpen, setCalibracaoRevisaoOpen] = useState(false)
 
+  // Calibração da revisão DE PLANO (funcionalidade 9 — task-p2-1402,
+  // subtarefa 5): agregados de `task_plan_reviews` lidos de GET
+  // /gerenteagentes/relatorios/calibracao-revisao-plano com seletor de período.
+  // Mesma disciplina da seção irmã acima: recolhida por padrão, estados
+  // loading/erro/vazio explícitos, nenhuma tela/dashboard novo.
+  const [periodoCalibracaoPlanoDias, setPeriodoCalibracaoPlanoDias] = useState<number | null>(null)
+  const [calibracaoPlano, setCalibracaoPlano] = useState<CalibracaoRevisaoPlanoResposta | null>(null)
+  const [calibracaoPlanoLoading, setCalibracaoPlanoLoading] = useState(false)
+  const [calibracaoPlanoError, setCalibracaoPlanoError] = useState<string | null>(null)
+  const [calibracaoPlanoOpen, setCalibracaoPlanoOpen] = useState(false)
+
   const loadTimezone = useCallback(async () => {
     if (!bundle) return
     try {
@@ -700,6 +818,23 @@ export default function OperationMapScreen() {
       setCalibracaoRevisaoLoading(false)
     }
   }, [bundle])
+
+  // Contadores de calibração da revisão de plano (task-p2-1402 subtarefa 5).
+  // Recarrega quando o período muda; `dias` nulo = todo o histórico (sem query string).
+  const loadCalibracaoPlano = useCallback(async (dias: number | null) => {
+    if (!bundle) { setCalibracaoPlanoLoading(false); return }
+    setCalibracaoPlanoLoading(true)
+    setCalibracaoPlanoError(null)
+    try {
+      const result = await bundle.http.request<CalibracaoRevisaoPlanoResposta>("GET", "/gerenteagentes/relatorios/calibracao-revisao-plano", dias != null ? { query: { dias }, auth: "access" } : { auth: "access" })
+      setCalibracaoPlano(result ?? null)
+    } catch (e) {
+      setCalibracaoPlano(null)
+      setCalibracaoPlanoError(e instanceof Error ? e.message : "Não foi possível carregar a calibração da revisão de plano.")
+    } finally {
+      setCalibracaoPlanoLoading(false)
+    }
+  }, [bundle])
   const refreshSelected = useCallback(async (id: number) => { await Promise.all([loadDetail(id), loadOperations(id), loadSubtasks(id), loadChat(id), loadTaskSolucoes(id)]) }, [loadDetail, loadOperations, loadSubtasks, loadChat, loadTaskSolucoes])
 
   // Rolagem automática do histórico do chat: sempre que mensagens forem
@@ -745,7 +880,7 @@ export default function OperationMapScreen() {
 
   // Carga inicial (REST) — projetos, tarefas, atividade do motor
   // A atualização posterior acontece exclusivamente por WebSocket.
-  useEffect(() => { void loadTasks(); void loadProjects(); void loadActivity(); void loadMotorState(); void loadTimezone(); void loadCalibracaoRevisao() }, [loadTasks, loadProjects, loadActivity, loadMotorState, loadTimezone, loadCalibracaoRevisao])
+  useEffect(() => { void loadTasks(); void loadProjects(); void loadActivity(); void loadMotorState(); void loadTimezone(); void loadCalibracaoRevisao(); void loadCalibracaoPlano(periodoCalibracaoPlanoDias) }, [loadTasks, loadProjects, loadActivity, loadMotorState, loadTimezone, loadCalibracaoRevisao, periodoCalibracaoPlanoDias])
 
   // Subtask 1774: auto-seleção de tarefa pedida via bg:navigate (badge
   // "Ver tarefa no mapa" na grid de Projetos, sino, telas irmãs). Enquanto a
@@ -1083,16 +1218,33 @@ export default function OperationMapScreen() {
         if (eventType === "activity.created" || eventType === "activity.updated") {
           void loadOperations(selectedId)
         }
-        // Histórico — adiciona ao estado local
+        // Histórico — adiciona ao estado local; quando o fato é a revisão de
+        // plano (plan_review_applied/skipped), atualiza também `task.planReview`
+        // para que o badge do cabeçalho apareça/atualize AO VIVO sem recarregar.
         if (eventType === "history.entry.created") {
+          const eventoNome = String((payload.evento ?? payload.type) ?? "")
+          const ehPlanReview = eventoNome === "plan_review_applied" || eventoNome === "plan_review_skipped"
+          // Nome canônico do fato: o envelope do RealtimeMutationBoundary traz a
+          // chave em `evento`; `type` é aceito por defensividade (outros projetores).
+          // Sem isso o item entraria no histórico com o rótulo do envelope inteiro.
+          const eventoHistorico = String(eventoNome || payload.type || eventType)
           setDetail(prev => {
             if (!prev) return prev
             const newEvent = {
               at: message.event.occurredAt,
-              type: String(payload.type ?? eventType),
+              type: eventoHistorico,
               payload: payload as Record<string, unknown>,
             }
-            return { ...prev, events: [...(prev.events ?? []), newEvent] }
+            let nextTask = prev.task
+            if (ehPlanReview && prev.task) {
+              // O envelope chega como { id, type/evento, ator, origem, payload },
+              // com os campos da revisão dentro de `payload` (fallback no próprio
+              // objeto por defensividade contra variações do projetor).
+              const interno = (payload.payload != null && typeof payload.payload === "object" && !Array.isArray(payload.payload)) ? payload.payload as Record<string, unknown> : payload
+              const resumo = normalizarPlanReviewPayload(interno)
+              if (resumo) nextTask = { ...prev.task, planReview: resumo }
+            }
+            return { ...prev, task: nextTask, events: [...(prev.events ?? []), newEvent] }
           })
         }
         // Deploy diagnostics
@@ -1209,6 +1361,29 @@ export default function OperationMapScreen() {
       setError(e instanceof Error ? e.message : `Erro ao ${acao === "pause" ? "pausar" : "iniciar"} a tarefa.`)
     }
   }, [bundle, selectedId, tasks, detail])
+  /**
+   * Lote "Iniciar todas" do quadro Rascunhos (tarefa task-p2-1445): dispara a
+   * ação canônica `start` (POST /tarefas/:id/start) para cada tarefa draft em
+   * sequência — o backend trata pausada como resume e rascunho como enqueue.
+   * A reconciliação visual vem pelos canais realtime (task.status.changed no
+   * canal map); nenhum patch otimista é fabricado aqui.
+   */
+  const [loteDraftBusy, setLoteDraftBusy] = useState(false)
+  const [loteDraftEnviados, setLoteDraftEnviados] = useState(0)
+  const draftsPendentes = useMemo(() => tasks.filter(t => t.status === "draft"), [tasks])
+  const iniciarTodasDrafts = useCallback(async () => {
+    if (!bundle || loteDraftBusy) return
+    setLoteDraftBusy(true)
+    setError(null)
+    setLoteDraftEnviados(0)
+    let falhas = 0
+    for (const t of draftsPendentes) {
+      try { await bundle.http.request("POST", `/gerenteagentes/tarefas/${t.id}/start`, { auth: "access" }) } catch { falhas += 1 }
+      setLoteDraftEnviados(n => n + 1)
+    }
+    setLoteDraftBusy(false)
+    if (falhas > 0) setError(`${falhas} tarefa(s) em rascunho não puderam ser iniciadas.`)
+  }, [bundle, loteDraftBusy, draftsPendentes])
   /**
    * Cancelamento imediato da tarefa. O motor interrompe a execução no próximo
    * ponto seguro e registra o evento em `tarefa_eventos` (trilha de auditoria).
@@ -1765,6 +1940,113 @@ export default function OperationMapScreen() {
     )
   }
 
+  // Seção de calibração da revisão DE PLANO (task-p2-1402 subtarefa 5): mesmo
+  // padrão colapsável da seção irmã acima — toggle + seletor de período que
+  // refaz a query; resumo numérico, distribuição por tipo de mudança e tabela
+  // por modelo. Sem dashboard novo; nenhuma seção existente é impactada.
+  const renderCalibracaoPlanoSection = () => {
+    const totais = calibracaoPlano?.totais ?? null
+    const temDados = !!calibracaoPlano && (totais != null ? totais.totalRevisoes > 0 : false)
+    return (
+      <Paper variant="outlined" sx={{ p: 1.25 }} data-testid="calibracao-revisao-plano-section">
+        <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1} flexWrap="wrap" useFlexGap>
+          <Box sx={{ minWidth: 0 }}>
+            <Typography variant="subtitle2">Calibração da revisão de plano</Typography>
+            <Typography variant="caption" color="text.secondary">
+              Revisor do plano do analista: vereditos, tipos de mudança, tempo médio e modelo usado — insumo para decidir continuar/ajustar ou mover o ganho para o prompt do analista. Somente leitura.
+            </Typography>
+          </Box>
+          <Stack direction="row" spacing={1} alignItems="center" flexShrink={0} flexWrap="wrap" useFlexGap rowGap={.5}>
+            {PERIODOS_CALIBRACAO_PLANO.map(periodo => (
+              <Chip
+                key={periodo.rotulo}
+                size="small"
+                variant={periodo.dias === periodoCalibracaoPlanoDias ? "filled" : "outlined"}
+                label={periodo.rotulo}
+                data-testid={`calibracao-revisao-plano-periodo-${periodo.rotulo}`}
+                onClick={() => {
+                  if (periodo.dias !== periodoCalibracaoPlanoDias) {
+                    setPeriodoCalibracaoPlanoDias(periodo.dias)
+                    void loadCalibracaoPlano(periodo.dias)
+                  }
+                }}
+              />
+            ))}
+            {calibracaoPlanoLoading && <CircularProgress size={18} aria-label="Carregando calibração da revisão de plano" data-testid="calibracao-revisao-plano-loading" />}
+            {!calibracaoPlanoLoading && calibracaoPlanoError && <Typography variant="caption" color="warning.main" data-testid="calibracao-revisao-plano-header-error">erro ao carregar</Typography>}
+            {!calibracaoPlanoLoading && !calibracaoPlanoError && temDados && <Chip size="small" variant="outlined" data-testid="calibracao-revisao-plano-badge" label={`${totais!.totalRevisoes} revisão(ões)`} />}
+            <IconButton size="small" aria-label={calibracaoPlanoOpen ? "Ocultar métricas de calibração da revisão de plano" : "Mostrar métricas de calibração da revisão de plano"} data-testid="calibracao-revisao-plano-toggle" onClick={() => setCalibracaoPlanoOpen(open => !open)}>
+              {calibracaoPlanoOpen ? <ExpandLessRounded /> : <ExpandMoreRounded />}
+            </IconButton>
+          </Stack>
+        </Stack>
+        {calibracaoPlanoOpen && <Box sx={{ mt: 1.25, display: "grid", gap: 1.5 }}>
+          {calibracaoPlanoError && <Alert severity="error" data-testid="calibracao-revisao-plano-error">{calibracaoPlanoError}</Alert>}
+          {!calibracaoPlanoError && calibracaoPlanoLoading && <Stack alignItems="center" sx={{ py: 2 }}><CircularProgress size={24} /></Stack>}
+          {!calibracaoPlanoError && !calibracaoPlanoLoading && !temDados && (
+            <Alert severity="info" data-testid="calibracao-revisao-plano-empty">
+              Nenhuma revisão de plano registrada no período — as métricas aparecem quando houver dados em task_plan_reviews.
+            </Alert>
+          )}
+          {!calibracaoPlanoError && !calibracaoPlanoLoading && temDados && totais != null && <>
+            {/* Resumo numérico do período */}
+            <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }} data-testid="calibracao-revisao-plano-resumo">
+              <Chip size="small" variant="outlined" label={`Total: ${totais.totalRevisoes}`} data-testid="calibracao-revisao-plano-total" />
+              <Chip size="small" color="default" variant="outlined" label={`Idêntico: ${formatarPercent(totais.pctIdentico / 100)}`} data-testid="calibracao-revisao-plano-pct-identico" />
+              <Chip size="small" color="info" variant="outlined" label={`Alterado: ${formatarPercent(totais.pctAlterado / 100)}`} data-testid="calibracao-revisao-plano-pct-alterado" />
+              <Chip size="small" color="warning" variant="outlined" label={`Skip: ${formatarPercent(totais.pctSkip / 100)}`} data-testid="calibracao-revisao-plano-pct-skip" />
+              {totais.rejeitado > 0 && (
+                <Chip size="small" color="error" variant="outlined" label={`Rejeitado: ${formatarPercent(totais.pctRejeitado / 100)}`} data-testid="calibracao-revisao-plano-pct-rejeitado" />
+              )}
+              <Chip size="small" variant="outlined" label={`Tempo médio da sessão: ${formatarDuracaoMsPlanReview(totais.duracaoMediaMs)}`} data-testid="calibracao-revisao-plano-tempo-medio" />
+            </Box>
+            {/* Distribuição por tipo de mudança */}
+            <Box sx={{ display: "flex", flexWrap: "wrap", gap: .75 }} data-testid="calibracao-revisao-plano-tipos">
+              {CALIBRACAO_PLANO_TIPOS_MUDANCA.map(tipo => {
+                const contagem = calibracaoPlano!.distribuicaoMudancas?.[tipo] ?? 0
+                return (
+                  <Chip key={tipo} size="small" variant="outlined"
+                    label={`${LABEL_TIPO_MUDANCA_PLANO[tipo] ?? tipo}: ${contagem}`}
+                    data-testid={`calibracao-revisao-plano-tipo-${tipo}`} />
+                )
+              })}
+            </Box>
+            {/* Tabela por modelo/provider */}
+            {(calibracaoPlano!.porModelo?.length ?? 0) > 0 && <Box sx={{ overflowX: "auto" }}>
+              <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: .5 }}>Revisões por modelo</Typography>
+              <Table size="small" data-testid="calibracao-revisao-plano-tabela-modelos">
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Modelo</TableCell>
+                    <TableCell align="right">Revisões</TableCell>
+                    <TableCell align="right">Idêntico</TableCell>
+                    <TableCell align="right">Alterado</TableCell>
+                    <TableCell align="right">Skip</TableCell>
+                    {totais.rejeitado > 0 && <TableCell align="right">Rejeitado</TableCell>}
+                    <TableCell align="right">Tempo médio</TableCell>
+                  </TableRow>
+                </TableHead>
+                <TableBody>
+                  {calibracaoPlano!.porModelo.map(item => (
+                    <TableRow key={`${item.modelo}-${item.provider ?? "sem-provider"}`} hover data-testid={`calibracao-revisao-plano-model-row-${item.modelo}`}>
+                      <TableCell>{item.modelo}</TableCell>
+                      <TableCell align="right">{item.totalRevisoes}</TableCell>
+                      <TableCell align="right">{formatarPercent(item.pctIdentico / 100)}</TableCell>
+                      <TableCell align="right">{formatarPercent(item.pctAlterado / 100)}</TableCell>
+                      <TableCell align="right">{formatarPercent(item.pctSkip / 100)}</TableCell>
+                      {totais.rejeitado > 0 && <TableCell align="right">{formatarPercent(item.pctRejeitado / 100)}</TableCell>}
+                      <TableCell align="right">{formatarDuracaoMsPlanReview(item.duracaoMediaMs)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Box>}
+          </>}
+        </Box>}
+      </Paper>
+    )
+  }
+
   const openTask = (id: number, options?: { resetTab?: boolean }) => {
     if (id === selectedId) {
       if (!drawerOpen) setDrawerOpen(true)
@@ -1934,6 +2216,7 @@ export default function OperationMapScreen() {
   }
 
   if (tasksLoading && tasks.length === 0) return <Box data-testid="operation-map-screen" sx={{ width: "100%", display: "flex", justifyContent: "center", p: 4 }}><CircularProgress aria-label="Carregando tarefas" /></Box>
+  const detailVisible = Boolean(selected && (isWideScreen || (drawerOpen && !detailMinimized)))
   return <Box data-testid="operation-map-screen" sx={{ width: "100%", maxWidth: 1800, mx: "auto", display: "flex", flexDirection: { xs: "column", lg: "row" }, gap: 2, alignItems: "flex-start", position: "relative", ...(motorActive ? {} : { backgroundColor: MOTOR_PARADO_FUNDO }) }}>
     {/* task-p2-1397 subtarefa 5 — banner '(MOTOR PARADO)' no topo da tela,
         centralizado, negrito e em fonte grande (h5/800). Só existe com o
@@ -1961,10 +2244,11 @@ export default function OperationMapScreen() {
     <CockpitTelemetryBar motorActive={motorActive} connection={mapRealtime} {...telemetriaMapa} monitorActive={monitorActive} bulkAction={bulkAction} onPauseMotor={() => void bulk("pause-all")} onResumeMotor={() => void bulk("resume-all")} onPauseMonitor={() => void bulkMonitor("pause")} onResumeMonitor={() => void bulkMonitor("resume")} />
     {/* Faixa de status dos agentes */}
     <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} postDeploy={postDeploy} />
-    {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
-    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} timezone={timezone} monitorActive={monitorActive} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
+    {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{!detailVisible && error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
+    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} timezone={timezone} monitorActive={monitorActive} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} iniciarTodasDrafts={{ totalElegiveis: draftsPendentes.length, enviados: loteDraftBusy || loteDraftEnviados > 0 ? loteDraftEnviados : undefined, busy: loteDraftBusy }} onIniciarTodasDrafts={() => void iniciarTodasDrafts()} />
     <OperationalFeedPanel items={operationalFeed} connection={feedRealtime} recovered={feedRecovered} onSelectTask={openTask} timezone={timezone} />
     {renderCalibracaoRevisaoSection()}
+    {renderCalibracaoPlanoSection()}
     </Stack>
 
     {isWideScreen && selected && (
@@ -1992,11 +2276,13 @@ export default function OperationMapScreen() {
                 {status === "awaiting_clarification" && <Chip size="small" color="warning" label="Resposta necessária" />}
                 {status === "blocked" && (detail?.task?.recoveryEligibility ?? selected.recoveryEligibility) && <Tooltip title={<RecoveryEligibilityTooltipContent eligibility={(detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!} timezone={timezone} />}><Chip size="small" color="warning" label={recoveryEligibilityLabel((detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!)} /></Tooltip>}
                 {capacityWaitProjection && <Tooltip title={capacityWaitMessage(capacityWaitProjection)} arrow><Chip size="small" color={capacityWaitSeverity(capacityWaitProjection)} variant="outlined" icon={<HourglassBottomRounded />} label="Aguardando capacidade" data-severity={capacityWaitSeverity(capacityWaitProjection)} data-testid={`task-detail-capacity-wait-${selected.id}`} /></Tooltip>}
+                {renderPlanReviewChip({ planReview: detail?.task?.planReview ?? null, taskId: selected.id })}
               </Stack>
             </Box>
           </Stack>
           <Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1 }} />
           <Box sx={{ px: 2, py: 1.5, flexShrink: 0, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}>{renderHeaderActions()}</Box>
+          {error && <Alert severity="error" onClose={() => setError(null)} data-testid="detail-action-error" sx={{ mx: 2, mt: 1, flexShrink: 0 }}>{error}</Alert>}
           <Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1 }} />
           <Tabs sx={COCKPIT_SUBTABS_SX} value={tab} onChange={(_, value) => setTab(value)} variant="scrollable" aria-label="Detalhes da tarefa"><Tab label="Resumo" /><Tab label="Chat" /><Tab label="Execução" /><Tab label="Logs" /><Tab label="Histórico" /><Tab label="Durações" /></Tabs>
           <Box sx={{ p: 2, flex: 1, minHeight: 0, minWidth: 0, overflow: "auto", overflowX: "hidden" }}>
@@ -2018,8 +2304,8 @@ export default function OperationMapScreen() {
     )}
 
   <Drawer anchor="right" open={drawerOpen && selectedId !== "" && !isWideScreen && !detailMinimized} onClose={() => setDrawerOpen(false)} data-testid="operation-task-drawer" PaperProps={{ sx: { width: { xs: "100%", sm: detailResize.width }, maxWidth: 680, background: COCKPIT_SPLIT_PANEL.secondaryBackground, border: `1px solid ${COCKPIT_SPLIT_PANEL.secondaryBarBorder}` }}}>
-    {selected && <Stack sx={{ height: "100%", overflow: "hidden" }}><Stack direction="row" justifyContent="space-between" alignItems="flex-start" sx={{ p: 2, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}><Box sx={{ minWidth: 0 }}><Typography variant="h6" noWrap sx={{ color: COCKPIT_SPLIT_PANEL.secondaryBarLabel }}>#{selected.id} {selected.titulo}</Typography><Stack direction="row" spacing={.75} sx={{ mt: .75 }} flexWrap="wrap" useFlexGap><Chip size="small" label={taskStatusLabel(status)} color={taskStatusColor(status)} />{origemProjeto?.divergente && <Chip size="small" variant="outlined" color="info" label={`Projeto de origem: ${origemProjeto.nome ?? origemProjeto.slug ?? `#${origemProjeto.id}`}`} data-testid={`task-detail-origem-projeto-${selected.id}`} />}{selected.tipo && <Chip size="small" variant="outlined" label={selected.tipo} />}{status === "awaiting_clarification" && <Chip size="small" color="warning" label="Resposta necessária" />}{status === "blocked" && (detail?.task?.recoveryEligibility ?? selected.recoveryEligibility) && <Tooltip title={<RecoveryEligibilityTooltipContent eligibility={(detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!} timezone={timezone} />}><Chip size="small" color="warning" label={recoveryEligibilityLabel((detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!)} /></Tooltip>}</Stack></Box><Stack direction="row" spacing={0.5}><Tooltip title="Minimizar detalhe"><IconButton onClick={() => { setDrawerOpen(false); setDetailMinimized(true) }} aria-label="Minimizar detalhe"><ExpandMoreRounded /></IconButton></Tooltip><IconButton onClick={() => setDrawerOpen(false)} aria-label="Fechar detalhe"><CloseRounded /></IconButton></Stack></Stack><Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1, mx: 2 }} />
-      <Box sx={{ px: 2, py: 1.5, flexShrink: 0, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}>{renderHeaderActions()}</Box><Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1, mx: 2 }} />
+    {selected && <Stack sx={{ height: "100%", overflow: "hidden" }}><Stack direction="row" justifyContent="space-between" alignItems="flex-start" sx={{ p: 2, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}><Box sx={{ minWidth: 0 }}><Typography variant="h6" noWrap sx={{ color: COCKPIT_SPLIT_PANEL.secondaryBarLabel }}>#{selected.id} {selected.titulo}</Typography><Stack direction="row" spacing={.75} sx={{ mt: .75 }} flexWrap="wrap" useFlexGap><Chip size="small" label={taskStatusLabel(status)} color={taskStatusColor(status)} />{origemProjeto?.divergente && <Chip size="small" variant="outlined" color="info" label={`Projeto de origem: ${origemProjeto.nome ?? origemProjeto.slug ?? `#${origemProjeto.id}`}`} data-testid={`task-detail-origem-projeto-${selected.id}`} />}{selected.tipo && <Chip size="small" variant="outlined" label={selected.tipo} />}{status === "awaiting_clarification" && <Chip size="small" color="warning" label="Resposta necessária" />}{status === "blocked" && (detail?.task?.recoveryEligibility ?? selected.recoveryEligibility) && <Tooltip title={<RecoveryEligibilityTooltipContent eligibility={(detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!} timezone={timezone} />}><Chip size="small" color="warning" label={recoveryEligibilityLabel((detail?.task?.recoveryEligibility ?? selected.recoveryEligibility)!)} /></Tooltip>}{renderPlanReviewChip({ planReview: detail?.task?.planReview ?? null, taskId: selected.id })}</Stack></Box><Stack direction="row" spacing={0.5}><Tooltip title="Minimizar detalhe"><IconButton onClick={() => { setDrawerOpen(false); setDetailMinimized(true) }} aria-label="Minimizar detalhe"><ExpandMoreRounded /></IconButton></Tooltip><IconButton onClick={() => setDrawerOpen(false)} aria-label="Fechar detalhe"><CloseRounded /></IconButton></Stack></Stack><Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1, mx: 2 }} />
+      <Box sx={{ px: 2, py: 1.5, flexShrink: 0, background: COCKPIT_SPLIT_PANEL.secondaryBarBackground }}>{renderHeaderActions()}</Box>{error && <Alert severity="error" onClose={() => setError(null)} data-testid="detail-action-error" sx={{ mx: 2, mt: 1, flexShrink: 0 }}>{error}</Alert>}<Divider sx={{ border: 0, borderTop: COCKPIT_SPLIT_PANEL.divider, opacity: 1, mx: 2 }} />
       <Tabs sx={COCKPIT_SUBTABS_SX} value={tab} onChange={(_, value) => setTab(value)} variant="scrollable" aria-label="Detalhes da tarefa"><Tab label="Resumo" /><Tab label="Chat" /><Tab label="Execução" /><Tab label="Logs" /><Tab label="Histórico" /><Tab label="Durações" /></Tabs><Box sx={{ p: 2, flex: 1, minHeight: 0, minWidth: 0, overflow: "auto", overflowX: "hidden" }}>
         {tab === 0 && renderSummaryTab()}
         {tab === 1 && renderChatTab()}

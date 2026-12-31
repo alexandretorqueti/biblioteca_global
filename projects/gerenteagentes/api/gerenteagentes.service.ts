@@ -139,6 +139,16 @@ import {
   type CalibracaoRevisaoRow,
   type DistribuicaoRodadasRow,
 } from './calibracao-revisao';
+import {
+  montarRelatorioCalibracaoRevisaoPlano,
+  montarSqlCalibracaoRevisaoPlano,
+  normalizarPlanReviewResumo,
+  resolverPeriodoCalibracaoPlano,
+  sqlUltimoPlanReviewDaTarefa,
+  type PeriodoResolvido,
+  type TaskPlanReviewResumoDetalhe,
+  type TaskPlanReviewRow,
+} from './calibracao-revisao-plano';
 import { normalizeModelName } from './model-name-normalizer';
 
 /** Projeto de origem resolvido para listagem/detalhe de tarefas (subtarefa 3). */
@@ -3516,6 +3526,55 @@ export class GerenteAgentesService {
     return { itens, distribuicaoRodadas, geradoEm: new Date().toISOString() };
   }
 
+  /**
+   * Contadores de calibração da REVISÃO DE PLANO (funcionalidade 9 —
+   * revisao-de-plano-analista, task-p2-1402/2499): agrega `task_plan_reviews`
+   * por período (`dias` OU `desde`/`ate`; sem parâmetros → todo o histórico).
+   *
+   * Mesma família de `listarCalibracaoRevisao`: a SQL canônica e a agregação
+   * vivem no módulo puro (`calibracao-revisao-plano.ts`, paridade travada por
+   * teste); aqui só resolve o período, executa uma consulta e monta o
+   * relatório. Leitura pura: tabela ausente (banco pré-migration 0158) ou sem
+   * dados responde estrutura zerada, nunca 500. Período inválido → 400 com
+   * mensagem PT-BR.
+   */
+  async listarCalibracaoRevisaoPlano(
+    _projeto: ProjetoResumo,
+    query: { dias?: string; desde?: string; ate?: string } = {},
+  ) {
+    let periodo: PeriodoResolvido;
+    try {
+      periodo = resolverPeriodoCalibracaoPlano(query);
+    } catch (err) {
+      throw new BadRequestException(err instanceof Error ? err.message : String(err));
+    }
+    const db = await this.dbDoMotor();
+    let rows: TaskPlanReviewRow[] = [];
+    try {
+      const [resultado] = await db.execute(sql.raw(montarSqlCalibracaoRevisaoPlano(periodo)));
+      rows = resultado as unknown as TaskPlanReviewRow[];
+    } catch (err) {
+      if (GerenteAgentesService.ehTabelaAusente(err)) {
+        // Banco pré-migration 0158: relatório zerado com o período ecoado.
+        return montarRelatorioCalibracaoRevisaoPlano([], periodo);
+      }
+      throw err;
+    }
+    return montarRelatorioCalibracaoRevisaoPlano(rows, periodo);
+  }
+
+  /** MySQL: tabela inexistente (ER_NO_SUCH_TABLE / errno 1146) em qualquer wrapper do driver. */
+  private static ehTabelaAusente(err: unknown): boolean {
+    const e = err as {
+      code?: string; errno?: number;
+      driverError?: { code?: string; errno?: number };
+      cause?: { code?: string; errno?: number };
+    } | null;
+    const code = e?.code ?? e?.driverError?.code ?? e?.cause?.code;
+    const errno = e?.errno ?? e?.driverError?.errno ?? e?.cause?.errno;
+    return code === 'ER_NO_SUCH_TABLE' || errno === 1146;
+  }
+
   /** Agregação somente leitura das durações observadas pelo Motor. */
   async listarDuracoesTarefa(_projeto: ProjetoResumo, tarefaId: number) {
     const db = await this.dbDoMotor();
@@ -3893,7 +3952,13 @@ export class GerenteAgentesService {
       throw new BadRequestException(`Não foi possível verificar o deploy: ${error instanceof Error ? error.message : String(error)}`);
     });
     if (!verificacaoResponse.ok) {
-      throw new BadRequestException(`Não foi possível verificar o deploy (${verificacaoResponse.status}): ${verificacaoResponse.body.slice(0, 300)}`);
+      let detalhe = verificacaoResponse.body.slice(0, 300);
+      try {
+        const parsed = JSON.parse(verificacaoResponse.body) as { error?: unknown; message?: unknown };
+        if (typeof parsed?.error === 'string' && parsed.error.trim()) detalhe = parsed.error.trim();
+        else if (typeof parsed?.message === 'string' && parsed.message.trim()) detalhe = parsed.message.trim();
+      } catch { /* mantém trecho bruto do corpo */ }
+      throw new BadRequestException(`Não foi possível verificar o deploy (${verificacaoResponse.status}): ${detalhe}`);
     }
 
     let verificacao: { emProducao?: unknown; evidencias?: unknown; faltantes?: unknown };
@@ -3938,6 +4003,7 @@ export class GerenteAgentesService {
         .select({ id: deployRequests.id, status: deployRequests.status })
         .from(deployRequests)
         .where(eq(deployRequests.tarefaId, tarefaId))
+        .orderBy(desc(deployRequests.id))
         .limit(1);
 
       if (existente?.status !== 'succeeded') {
@@ -5542,6 +5608,23 @@ export class GerenteAgentesService {
           montarBloqueioResumoBloco,
         );
       }
+
+      // Revisão de plano (funcionalidade 9, task-p2-1402/2499): resumo da
+      // última linha de `task_plan_reviews` da tarefa para o badge
+      // "plano revisado (n→m)" / "revisão pulada" no detalhe. Consulta
+      // ADITIVA com degradação segura: sem tabela (pré-migration 0158), sem
+      // registro ou falha de leitura → planReview = null (nunca 500 — a
+      // revisão é opcional por design/fail-open).
+      let planReview: TaskPlanReviewResumoDetalhe | null = null;
+      try {
+        const [linhasReview] = await db.execute(sql.raw(sqlUltimoPlanReviewDaTarefa(tarefaId)));
+        const resumo = normalizarPlanReviewResumo(
+          (linhasReview as unknown as TaskPlanReviewRow[])[0] ?? null,
+        );
+        planReview = resumo ?? null;
+      } catch {
+        planReview = null;
+      }
       
       return { 
         motorId, 
@@ -5576,6 +5659,10 @@ export class GerenteAgentesService {
           capacityWait: motorTask.capacityWait ?? null,
           dependsOnTaskIds: dependenciasIds,
           dependencias,
+          // Última revisão de plano da tarefa (task_plan_reviews) — campo
+          // aditivo para o badge do Mapa de agentes; null quando não há
+          // revisão (ou banco pré-migration).
+          planReview,
           // Projeto de origem da tarefa materializada por plano/setup (ver
           // resolverOrigemProjetoPorIds). A UI exibe “Projeto de origem”
           // quando origemDivergente (executor de outro projeto).
@@ -5936,6 +6023,82 @@ export class GerenteAgentesService {
       }
     }
     return { projectKey, timeoutMs: timeoutMs as number | null };
+  }
+
+  // ============================================================================
+  // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
+  // task-p2-1403/2518)
+  //
+  // `projeto_motor_config.plan_review_enabled` (migration 0161): 0 = fluxo
+  // pré-funcionalidade (materialização direta das subtarefas); 1 = o plano do
+  // analista passa por um revisor antes da materialização. O Motor lê a flag
+  // UMA vez por análise, sem cache — ligar/desligar vale para a próxima
+  // análise, sem redeploy.
+  // Nenhum modelo é hardcoded nem filtrado aqui: o revisor usa a cadeia de
+  // modelos configurada para o MONITOR no projeto (decisão fechada com o
+  // Alexandre — a escolha é 100% na tela de modelos).
+  // Quando o projeto não tem linha em projeto_motor_config, vale o padrão
+  // no-overwrite de `projeto-motor-config-defaults`: a linha nasce dos
+  // defaults monorepo via `ensureMotorConfigPadrao` (idempotente, nunca
+  // sobrescreve linha existente) e só então a flag é aplicada.
+  // ============================================================================
+
+  /**
+   * Lê a flag de revisão de plano do projeto (join via projetos_captados.slug
+   * — mesmo caminho que o Motor lê). Sem linha de config = false (o default
+   * da migration 0161); nunca 404 na leitura, para a tela abrir o projeto e
+   * mostrar o estado real.
+   */
+  async getPlanReviewConfig(projectKey: string): Promise<{ projectKey: string; planReviewEnabled: boolean }> {
+    const db = await this.dbDoMotor();
+    const [rows] = await db.execute(sql`
+      SELECT pmc.plan_review_enabled
+      FROM projetos_captados pc
+      JOIN projeto_motor_config pmc ON pmc.projeto_id = pc.id
+      WHERE pc.slug = ${projectKey}
+      LIMIT 1
+    `) as unknown as [Array<{ plan_review_enabled: number | string | null }>];
+    const row = rows[0];
+    // tinyint(1) pode chegar como número ou string do driver — normaliza.
+    const enabled = row && row.plan_review_enabled !== null && row.plan_review_enabled !== undefined
+      ? Number(row.plan_review_enabled) === 1
+      : false;
+    return { projectKey, planReviewEnabled: enabled };
+  }
+
+  /**
+   * Grava a flag de revisão de plano do projeto. Contrato: body
+   * `{ planReviewEnabled: boolean }` — qualquer outro tipo é rejeitado com
+   * 400 (validação de tipo; sem coercão silenciosa de "1"/"true").
+   * Persiste apenas a coluna `plan_review_enabled`; as demais colunas da
+   * config permanecem intactas (padrão no-overwrite).
+   */
+  async setPlanReviewConfig(
+    projectKey: string,
+    enabled: unknown,
+  ): Promise<{ projectKey: string; planReviewEnabled: boolean }> {
+    if (typeof enabled !== 'boolean') {
+      throw new BadRequestException(
+        `planReviewEnabled inválido: '${String(enabled)}' — esperado boolean (true/false)`,
+      );
+    }
+    const db = await this.dbDoMotor();
+    const [projetos] = await db.execute(sql`
+      SELECT pc.id FROM projetos_captados pc WHERE pc.slug = ${projectKey} LIMIT 1
+    `) as unknown as [Array<{ id: number | string }>];
+    const projetoId = Number(projetos[0]?.id);
+    if (!Number.isInteger(projetoId) || projetoId <= 0) {
+      throw new NotFoundException(`Projeto não encontrado: '${projectKey}'`);
+    }
+    // No-overwrite (projeto-motor-config-defaults): garante a linha com os
+    // defaults monorepo quando ausente; nunca altera linha existente.
+    await ensureMotorConfigPadrao(db, projetoId);
+    await db.execute(sql`
+      UPDATE projeto_motor_config
+      SET plan_review_enabled = ${enabled ? 1 : 0}
+      WHERE projeto_id = ${projetoId}
+    `);
+    return { projectKey, planReviewEnabled: enabled };
   }
 
   // ============================================================================

@@ -42,7 +42,7 @@ import { SUBTASK_EXECUTION_REQUESTED } from './execution/SubtaskExecutionConsume
 import { SUBTASK_VERIFICATION_REQUESTED } from './execution/SubtaskVerificationConsumer.js'
 import type { QueueMessage } from './queue/QueueMessage.js'
 import { TaskCoordinator, MySqlTaskCoordinatorRepository, AnalysisClaimReconciler, AnalysisSessionRecoveryReconciler, TaskCancelConsumer, TaskEnqueuedConsumer, TaskCreatedConsumer, MySqlTaskEventRecorder, MySqlAnalysisFailureBlocker, MySqlResumeRejectionNotifier, SanitizeSessionService, RealtimeOutboxDispatcher, inspectCancelTerminalState, buildAlreadyTerminalCancelResponse, inspectResumeTerminalState, buildAlreadyTerminalResumeResponse } from './coordinator/index.js'
-import { ConsoleAnalystRunner } from './analysis/ConsoleAnalystRunner.js'
+import { ConsoleAnalystRunner, SESSION_TAKEOVER_SIGNATURE } from './analysis/ConsoleAnalystRunner.js'
 import { ConsoleHttpApi } from './analysis/ConsoleHttpApi.js'
 import { ContractArtifactStore } from './analysis/ContractArtifactStore.js'
 import { ManagedAnalysisPromptResolver } from './analysis/ManagedAnalysisPromptResolver.js'
@@ -79,13 +79,32 @@ import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
 import { AmbienteTesteService } from './features/ambiente-teste-exec.js'
 import { ReviewOutcomeReconciler } from './review/ReviewOutcomeReconciler.js'
+// task-p2-1398 subtarefa 3 — revisor de plano (Funcionalidade 9): cadeia
+// MONITOR + lease/fase plan_review; injetado OPCIONALMENTE no coordinator.
+import { PlanReviewRunner } from './review/index.js'
+import { PlanReviewPromptResolver } from './review/PlanReviewPromptResolver.js'
 import { ensureCompletionTrigger } from './db/ensureTriggers.js'
 import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { classifyAnalysisSessionFailure } from './shared/analysisSessionFailureClassification.js'
+import { classifyFailureSignature, isBudgetFailureSignature, isSessionTakeoverError, SUPERSEDED_NEUTRAL_SIGNATURE } from './shared/failureSignature.js'
+
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
+
+/** Assinatura persistível para falhas do analista (parede/takeover); null quando não é parede. */
+function classifyAnalysisWallSignature(message: string): string | null {
+  const text=String(message??'')
+  if(!text)return null
+  const sig=classifyFailureSignature({text})
+  // task-p2-1439 desvio 3: takeover passou a ser parede no classificador
+  // (`run_interrupted_with_partial_output`); o token de auditoria da 1441
+  // (`session_takeover`) permanece prioritário para takeover.
+  if(isSessionTakeoverError(text))return SESSION_TAKEOVER_SIGNATURE
+  if(isBudgetFailureSignature(sig))return sig
+  return null
+}
 
 // Config
 const PORT = parseInt(process.env.MOTOR_PORT || '3010')
@@ -439,6 +458,10 @@ async function start() {
       workspacePreflight: true,
       // Margem antes do consumer_timeout padrão do RabbitMQ (30 minutos),
       // para que a entrega possa ser rejeitada/repetida sem fechar o canal.
+      // Subtarefa 4 (task-p2-1441, Desvio 6): este valor é o TETO configurado
+      // da Análise, não piso — pares locais (llama-*/ollama*) recebem o piso
+      // de 3h (MOTOR_LOCAL_MISSION_MIN_BUDGET_MS) resolvido por candidato no
+      // runner via shared/localMissionBudget.ts.
       timeoutMs: Number(process.env.MOTOR_ANALYSIS_TIMEOUT_MS || 1500000),
       pollIntervalMs: Number(process.env.MOTOR_ANALYSIS_POLL_INTERVAL_MS || 5000),
       governedFailureHandler,
@@ -614,6 +637,11 @@ async function start() {
       }),
       onSessionFailure: async (session, error, context) => auditAnalyst(async () => {
         const sessionRowId = session ? analystSessionRows.get(session.sessionId) : undefined
+        // task-urg-phantom-session-5458: registrar a assinatura de parede física na linha da sessão do analista (migration 0153).
+        const signatureToken = (() => { try { return classifyAnalysisWallSignature(error.message) } catch { return null } })()
+        if (sessionRowId && signatureToken) {
+          await pool.query('UPDATE analyst_task_sessions SET last_failure_signature = ?, last_activity_at = NOW() WHERE id = ?', [signatureToken, sessionRowId]).catch(() => {})
+        }
         if (sessionRowId) await pool.query(`UPDATE analyst_task_sessions SET status = 'failed', close_reason = 'analysis_failed', closed_at = NOW(), last_activity_at = NOW() WHERE id = ?`, [sessionRowId])
         const tarefaId = await resolveTaskNumericId(context.taskId)
         if (!tarefaId || !session) return
@@ -673,10 +701,26 @@ async function start() {
       governedFailure: governedFailureHandler,
     })
     deployRepositoryForPrimitives = deployRepository
+    // task-p2-1398 subtarefa 3 — revisor de plano do analista (porta opcional
+    // do coordinator). Espelho do wiring dos runners existentes:
+    // ConsoleHttpApi compartilhado + pool real + resolver gerenciado de
+    // `analista.revisao_plano` (sem fallback hardcoded) e porta transacional
+    // de capacidade para o gate da fase `plan_review`. O runner é fail-open por
+    // contrato (`plan_review_skipped`); sem ele o fluxo permanece idêntico.
+    const planReviewer = new PlanReviewRunner({
+      consoleApi: consoleApi as never,
+      db: pool as unknown as ConstructorParameters<typeof PlanReviewRunner>[0]['db'],
+      promptResolver: new PlanReviewPromptResolver(pool),
+      capacityPort: {
+        connection: async () => (await pool.getConnection()) as never,
+      },
+    })
+
     const coordinator = new TaskCoordinator(repository, analyst, bus!, {
       commandPolicies: new MySqlCommandPolicyRepository(pool),
       operationLogger,
       taskEvents,
+      planReviewer,
       governedFailureHandler,
       // Resume de tarefa terminal (incluindo closed = completed sem subtarefas)
       // gera rejeição explícita: evento resume_rejected_terminal + chat legível
@@ -889,6 +933,17 @@ async function start() {
         }
       },
     })
+    const markSupersededRuntimeSession = (info: { sessionId: string }): void => {
+      if (!info.sessionId) return
+      void pool.query(
+        `UPDATE motor_agent_sessions
+            SET status='closed', close_reason='superseded_by:escalada', last_failure_signature=?, closed_at=NOW(), last_activity_at=NOW()
+          WHERE runtime_session_id=? AND status='active'`,
+        [SUPERSEDED_NEUTRAL_SIGNATURE, info.sessionId],
+      ).catch(error => {
+        console.warn('[Motor v3] Falha ao registrar supersede neutro da sessão anterior:', error instanceof Error ? error.message : String(error))
+      })
+    }
     const monitorWorker = new WorkerLauncher({
       maxAttempts: Number(process.env.MOTOR_MONITOR_MAX_ATTEMPTS || 2),
       // Baseline pode executar npm ci e a suíte inteira; não compartilha o
@@ -897,6 +952,7 @@ async function start() {
       handoffSessionOnTimeout: true,
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
       governedFailureHandler,
+      releaseLocalOwnership: sessionId => baselineConsole.releaseLocalOwnership(sessionId),
     })
     const baselineConsole = new WorkerConsoleAdapter(consoleApi, {
       onSessionCreated: async (session, input) => {
@@ -972,6 +1028,7 @@ async function start() {
         // nunca altera o resultado do worker.
         onFeatureFixExhausted: createFeatureFixExhaustedHook({ pool }),
         loopGuards: readLoopGuards ?? undefined,
+        releaseLocalOwnership: sessionId => developmentConsole.releaseLocalOwnership(sessionId),
       }),
       developmentConsole,
       db,
@@ -1025,6 +1082,7 @@ async function start() {
       maxAttempts: Number(process.env.MOTOR_MONITOR_RESOLUTION_MAX_ATTEMPTS || 2),
       timeoutMs: Number(process.env.MOTOR_MONITOR_RESOLUTION_TIMEOUT_MS || 3600000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
+      onSupersededPreviousSession: markSupersededRuntimeSession,
     })
     monitorResolutionConsumer = new MonitorResolutionConsumer(
       pool, worktreePreparer, monitorResolutionWorker, new MonitorPromptResolver(pool),
@@ -1112,6 +1170,7 @@ async function start() {
       timeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
       globalTimeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
+      onSupersededPreviousSession: markSupersededRuntimeSession,
     })
     postDeployVerifier = new PostDeployVerifier(
       pool,

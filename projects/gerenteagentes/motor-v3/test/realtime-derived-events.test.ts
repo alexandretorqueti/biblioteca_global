@@ -51,7 +51,10 @@ describe('RealtimeMutationBoundary — eventos derivados de fatos persistidos (t
     })
     const insert = connection.query.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO realtime_event_outbox'))
     expect(insert?.[1]?.[0]).toBe('hist:77')
-    expect(insert?.[1]?.[7]).toBe('2026-12-15T20:00:00.000Z')
+    // task-p2-1402/2498: created_at sai no formato canônico MySQL (8.4 rejeita
+    // ISO com T/Z em TIMESTAMP sob STRICT_TRANS_TABLES — mesma classe da projeção
+    // history.entry.created que morria silenciosa no catch best-effort).
+    expect(insert?.[1]?.[7]).toBe('2026-12-15 20:00:00.000')
   })
 
   it('activity.created usa eventId determinístico op:<operation_id>', async () => {

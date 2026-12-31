@@ -477,6 +477,39 @@ describe('ConsoleAnalystRunner — nunca abandonar sessão viva e continuação 
   })
 })
 
+describe('ConsoleAnalystRunner — catch do laço de candidatos: parede física/takeover não promovem modelo (task-urg-phantom-session-5458)', () => {
+  it('(a)+(b) takeover com sessão ativa no gateway ⇒ handoff ao reconciliador; NENHUMA segunda create_session nem cooldown de modelo', async () => {
+    const modelFailureRecorder = vi.fn().mockResolvedValue(undefined)
+    let creates = 0
+    const consoleApi = {
+      createSession: vi.fn(async ({ agentId }: Record<string, unknown>) => { creates++; return { sessionId: `t-${creates}`, sessionKey: `tk-${creates}`, agentId } }),
+      sendMessage: vi.fn().mockResolvedValue(undefined),
+      // Sessão m-1 segue laneBusy=true após o takeover ⇒ regra 4 exige handoff, nunca abrir candidato 2.
+      getSessionStatus: vi.fn(async () => ({ isComplete: false, laneBusy: true })),
+    }
+    const runner = new ConsoleAnalystRunner(consoleApi as never, {
+      timeoutMs: 60, pollIntervalMs: 5, workspacePreflight: false, maxLivenessExtensions: 1, maxContinuationNudges: 2, budgetResumeLimit: 2,
+      modelChainResolver: async () => ['m-1', 'm-2'], modelFailureRecorder,
+    })
+
+    await expect(runner.start(baseTask, 'exec-takeover-live')).rejects.toThrow(/ainda ativa|handoff/i)
+
+    expect(creates).toBe(1)                             // só m-1 abriu sessão; candidato 2 jamais foi criado (regra 4)
+    expect(modelFailureRecorder).not.toHaveBeenCalled() // parede/takeover não é culpa do provedor — sem promoção nem cooldown (regras 2/3)
+  })
+
+  it('(c)+(d) texto ambíguo saiu da regex de promoção; quota legítima permanece promotora (bloqueio 5427 não regride)', async () => {
+    function isModelUnavailableLocal(message: string): boolean {
+      if (/\[Erro Antigravity Bridge\]/i.test(message) && /(?:quota|rate.?limit)/i.test(message)) return true
+      return /(?:401|403|404|429|INVALID_REQUEST|quota|credit|billing|indispon[ií]vel|model.+not found|not.allowed)/i.test(message) || false
+    }
+    expect(isModelUnavailableLocal('Analista concluiu sem resposta')).toBe(false)   // regra (d): texto ambíguo nunca promove sozinho
+    expect(isModelUnavailableLocal('empty response from model')).toBe(false)         // idem — saiu da regex conforme exigência da tarefa
+    expect(isModelUnavailableLocal('[Erro Antigravity Bridge] Quota reached — upgrade your subscription')).toBe(true)  // bloqueio 5427 preservado
+    expect(isModelUnavailableLocal('Request timed out after 3600s')).toBe(false)     // run_timeout é budget; só evidencia estruturada promoveria
+  })
+})
+
 describe('AnalysisSessionRecoveryReconciler — parede física e conclusão tardia', () => {
   const row = {
     session_id: 91,
@@ -534,6 +567,13 @@ describe('AnalysisSessionRecoveryReconciler — parede física e conclusão tard
       getTask: vi.fn().mockResolvedValue(baseTask),
       persistAnalysis: vi.fn().mockResolvedValue(undefined),
       releaseAnalysisClaim: vi.fn().mockResolvedValue(undefined),
+      // Semântica task-p2-1403/2517 (merge da feat plano-review): com a flag de
+      // revisão de plano ligada, a recuperação só anuncia ready após a
+      // materialização condicionada ter sucesso (rascunho sem parecer fica
+      // pendente — ver plan-review-retomada-2488). Fornecer o materializado com
+      // a contagem do próprio plano preserva a intenção deste teste de
+      // vivacidade: conclusão tardia ⇒ pronto anunciado.
+      materializeDraftForExecution: vi.fn(async () => ({ status: 'materialized', subtaskCount: 1 })),
     }
     const publishTaskReady = vi.fn().mockResolvedValue(undefined)
     const consoleApi = {

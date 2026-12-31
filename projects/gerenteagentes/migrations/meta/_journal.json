@@ -1079,6 +1079,69 @@
       "when": 1798610455728,
       "tag": "0152_sessao_chave_widen_255",
       "breakpoints": true
+    },
+    {
+      "idx": 154,
+      "version": "5",
+      "when": 1798678216697,
+      "tag": "0153_analyst_task_sessions_last_failure_signature",
+      "breakpoints": true
+    },
+    {
+      "idx": 155,
+      "version": "5",
+      "when": 1798724400000,
+      "tag": "0154_failure_signature_widen_40",
+      "breakpoints": true
+    },
+    {
+      "idx": 156,
+      "version": "5",
+      "when": 1798724401000,
+      "tag": "0155_analyst_plan_review_contract",
+      "breakpoints": true
+    },
+    {
+      "idx": 157,
+      "version": "5",
+      "when": 1798724402000,
+      "tag": "0156_analista_revisao_plano",
+      "breakpoints": true
+    },
+    {
+      "idx": 158,
+      "version": "5",
+      "when": 1798724403000,
+      "tag": "0157_capacity_wait_phase_plan_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 159,
+      "version": "5",
+      "when": 1798724404000,
+      "tag": "0158_task_plan_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 160,
+      "version": "5",
+      "when": 1798724405000,
+      "tag": "0159_subtarefas_task_plan_review_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 161,
+      "version": "5",
+      "when": 1798724406000,
+      "tag": "0160_task_plan_reviews_auditoria_diff",
+      "breakpoints": true
+    },
+    {
+      "idx": 162,
+      "version": "5",
+      "when": 1798724407000,
+      "tag": "0161_plan_review_enabled",
+      "breakpoints": true
     }
   ]
 }

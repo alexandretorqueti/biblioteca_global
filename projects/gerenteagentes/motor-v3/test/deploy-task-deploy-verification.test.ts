@@ -49,7 +49,7 @@ function makeFakePool(spec: FakePoolSpec): Pool & { calls: Array<[string, readon
       rows = spec.requests ?? []
     } else if (/dr\.status = 'succeeded' AND b\.status = 'succeeded'/.test(s)) {
       rows = spec.linkedBatch ?? []
-    } else if (/deploy_batches WHERE repo_path/.test(s)) {
+    } else if (/deploy_batches WHERE .*repo_path/.test(s)) {
       rows = spec.lastSucceededRepoBranch ?? []
     } else if (/SELECT s\.workspace_commit_sha/.test(s)) {
       rows = spec.workspaceShas ?? []
@@ -66,6 +66,9 @@ function makeFakePool(spec: FakePoolSpec): Pool & { calls: Array<[string, readon
 // ---------------------------------------------------------------------------
 
 interface GitStubSpec {
+  /** rev-parse --show-toplevel: raiz Git canônica retornada pelo stub; default cwd sem barra final. */
+  repoRoot?: string
+  showToplevelFails?: boolean
   /** rev-parse --verify <rev>^{commit}: quais objetos existem no repo; default todos existem. */
   existingObjects?: (rev: string) => boolean
   /** merge-base --is-ancestor A B -> true/false/erro; default "nao e ancestral" (code 1). */
@@ -76,10 +79,16 @@ interface GitStubSpec {
 }
 
 function makeGitStub(spec: GitStubSpec = {}) {
-  const calls: Array<{ args: readonly string[]; cwd: string }> = [] as never as Array<{ args: readonly string[]; cwd: string }> // eslint-disable-line @typescript-eslint/no-explicit-any -- registro consultavel nos testes; ver casts abaixo. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
-  const executor = async (args: readonly string[], cwd: string): Promise<{ stdout: string }> => {
-    ;(calls as unknown as Array<Array<object>>).push({ args, cwd }) // eslint-disable-line @typescript-eslint/no-explicit-any -- estrutura de registro do stub; ver cast acima. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
+  const calls: Array<{ args: readonly string[]; cwd: string; timeoutMs?: number }> = []
+  const executor = async (args: readonly string[], cwd: string, timeoutMs?: number): Promise<{ stdout: string }> => {
+    calls.push({ args, cwd, timeoutMs })
     const joined = args.join(' ')
+
+    if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+      if (spec.showToplevelFails) throw Object.assign(new Error('not a git repository'), { code: 128 })
+      const root = spec.repoRoot ?? cwd.replace(/\/+$/, '')
+      return { stdout: `${root}\n` }
+    }
 
     if (args[0] === 'fetch') {
       if (spec.fetchFails) throw Object.assign(new Error('rede indisponivel'), { code: 'network' })
@@ -129,8 +138,8 @@ function makeGitStub(spec: GitStubSpec = {}) {
 
     throw new Error(`comando git inesperado no stub: ${joined}`)
   }
-  ;(executor as unknown as { calls: Array<{ args: readonly string[]; cwd: string }> }).calls = calls as never as Array<Array<object>> // eslint-disable-line @typescript-eslint/no-explicit-any -- registro consultavel nos testes; ver casts acima. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
-  return executor
+  ;(executor as unknown as { calls: Array<{ args: readonly string[]; cwd: string; timeoutMs?: number }> }).calls = calls
+  return executor as typeof executor & { calls: Array<{ args: readonly string[]; cwd: string; timeoutMs?: number }> }
 }
 
 // ---------------------------------------------------------------------------
@@ -238,22 +247,202 @@ describe('runTaskDeployVerification — criterios de aceite da subtarefa', () =>
   })
 
   it('(J) fallback origin/<branch>: fetch best-effort + rev-parse remoto resolve ref quando nao ha lote succeeded do repo/branch', async () => {
-    // Convencao do stub: rev-parse --verify refs/remotes/origin/main devolve o texto do proprio ref; para simular sha real usamos existingObjects que mapeia... na pratica o modulo guarda out.stdout.trim() como sha. Entao este teste usa um executor customizado que devolve PROD_REF_SHA para esse rev especifico. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
     const pool = makeFakePool(baseSpec())
-    let fetchedBranches: string[] = []
-    const gitCustom = async (args: readonly string[], cwd: string): Promise<{ stdout: string }> => {
-      void cwd
-      if (args[0] === 'fetch') { fetchedBranches.push(String(args[3])); return { stdout: '' } }
+    const fetchedBranches: string[] = []
+    const fetchTimeouts: Array<number | undefined> = []
+    const gitCustom = async (args: readonly string[], cwd: string, timeoutMs?: number): Promise<{ stdout: string }> => {
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') return { stdout: `${cwd}\n` }
+      if (args[0] === 'fetch') { fetchedBranches.push(String(args[3])); fetchTimeouts.push(timeoutMs); return { stdout: '' } }
       if (args.join(' ').startsWith('rev-parse --verify refs/remotes/origin/main')) return { stdout: `${PROD_REF_SHA}\n` }
-      if (args.join(' ').startsWith('merge-base --is-ancestor')) throw Object.assign(new Error('not an ancestor'), { code: 1 }) // nao ancestral; cai em conteudo. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
-      if (args.join(' ').startsWith('diff --name-only')) return { stdout: '' } // nenhum arquivo na entrega base..commit. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
-      if (args[0] === 'diff') return { stdout: '' } // conteudo identico sobre conjunto vazio => evidencia conteudo_identico legitima? Nao: files.length===0 com diff vazio gera evidencia de conteudo identico sem arquivos — comportamento documentado no modulo (R5-C compara os arquivos da union; se a union e vazia apos merge-base, o diff vazio confirma ausencia de divergencia). Este teste foca apenas no fallback origin + fetch. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
+      if (args[0] === 'rev-parse' && args[1] === '--verify') return { stdout: `${String(args[2]).replace(/\^\{commit\}$/, '')}\n` }
+      if (args.join(' ').startsWith('merge-base --is-ancestor')) throw Object.assign(new Error('not an ancestor'), { code: 1 })
+      if (args.join(' ').startsWith('diff --name-only')) return { stdout: 'src/a.ts\n' }
+      if (args[0] === 'diff') return { stdout: '' }
       throw new Error(`comando inesperado: ${args.join(' ')}`)
     }
     const resultado = await runTaskDeployVerification(pool, TASK_ID, { git: gitCustom })
 
-    expect(fetchedBranches).toContain('main') // fetch best-effort executado antes do rev-parse remoto. (nota local ignorada.) (nota local ignorada.) (nota local ignorada.) (nota local ignorada.)
+    expect(fetchedBranches).toContain('main')
+    expect(fetchTimeouts[0]).toBe(120_000)
+    expect(resultado.emProducao).toBe(true)
     expect(resultado.evidencias.some(e => e.tipo === 'ref_producao' && e.detalhe.includes('origin/main'))).toBe(true)
+  })
+
+  it('normaliza repo_path de subdiretorio do monorepo para raiz Git em deploy_batches e nos comandos git', async () => {
+    const pool = makeFakePool(baseSpec({
+      config: [{ repo_path: '/repo/monorepo/projects/gerenteagentes', branch_trabalho: 'base-desenvolvimento' }],
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      repoRoot: '/repo/monorepo',
+      ancestors: [{ ancestor: INTEGRATION_SHA, ref: PROD_REF_SHA, result: true }],
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(true)
+    const batchCall = pool.calls.find(([sql]) => /deploy_batches WHERE/.test(sql))
+    expect(batchCall?.[1]?.[0]).toBe('/repo/monorepo')
+    const afterRoot = git.calls.filter(c => !(c.args[0] === 'rev-parse' && c.args[1] === '--show-toplevel'))
+    expect(afterRoot.length).toBeGreaterThan(0)
+    expect(afterRoot.every(c => c.cwd === '/repo/monorepo')).toBe(true)
+  })
+
+  it('normaliza repo_path com barra final ao consultar deploy_batches', async () => {
+    const pool = makeFakePool(baseSpec({
+      config: [{ repo_path: '/repo/painel/', branch_trabalho: 'painel' }],
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      ancestors: [{ ancestor: INTEGRATION_SHA, ref: PROD_REF_SHA, result: true }],
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(true)
+    const batchCall = pool.calls.find(([sql]) => /deploy_batches WHERE/.test(sql))
+    expect(batchCall?.[1]?.[0]).toBe('/repo/painel')
+    expect(batchCall?.[0]).toContain("TRIM(TRAILING '/' FROM repo_path) = ?")
+  })
+
+  it('SHA unico ausente no repositorio retorna emProducao=false sem lancar 503', async () => {
+    const pool = makeFakePool(baseSpec({
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      existingObjects: rev => rev === PROD_REF_SHA,
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(false)
+    expect(resultado.faltantes).toEqual([
+      { commit: INTEGRATION_SHA.slice(0, 12), motivo: 'sha de entrega não encontrado no repositório' },
+    ])
+  })
+
+  it('workspace_commit_sha podado nao derruba verificacao quando integration_commit_sha e ancestral', async () => {
+    const prunedSubtaskSha = 'e'.repeat(40)
+    const pool = makeFakePool(baseSpec({
+      workspaceShas: [{ workspace_commit_sha: prunedSubtaskSha, workspace_base_commit: MERGE_BASE_SHA }],
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      existingObjects: rev => rev !== prunedSubtaskSha,
+      ancestors: [{ ancestor: INTEGRATION_SHA, ref: PROD_REF_SHA, result: true }],
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(true)
+    expect(resultado.faltantes).toEqual([])
+    expect(resultado.evidencias.some(e => e.tipo === 'ancestralidade')).toBe(true)
+  })
+
+  it('nao aprova conteudo_identico quando nenhum arquivo alterado foi computado (files.length === 0)', async () => {
+    const pool = makeFakePool(baseSpec({
+      reviews: [],
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      ancestors: [],
+      diffs: () => '',
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(false)
+    expect(resultado.faltantes.some(f => f.motivo.includes('nenhum arquivo alterado computável'))).toBe(true)
+  })
+
+  it('deduplica faltantes quando multiplos SHAs divergem no mesmo arquivo', async () => {
+    const mergeSha = 'c'.repeat(40)
+    const pool = makeFakePool(baseSpec({
+      facts: { integration_commit_sha: INTEGRATION_SHA, merge_commit_sha: mergeSha, base_commit_sha: MERGE_BASE_SHA },
+      reviews: [{ files_changed: ['src/a.ts'] }],
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      ancestors: [],
+      diffs: args => {
+        if (args.join(' ').startsWith('diff --name-only')) return 'src/a.ts\n'
+        if (args[0] === 'diff') return `diff --git a/src/a.ts b/src/a.ts\n-x\n+y\n`
+        return ''
+      },
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(false)
+    expect(resultado.faltantes.filter(f => f.arquivo === 'src/a.ts')).toHaveLength(1)
+  })
+
+  it('commit agregado nao deployado prevalece sobre workspace_commit_sha no-code/ancestral da subtarefa', async () => {
+    const baseSubtaskSha = 'f'.repeat(40)
+    const ancSubtaskSha = '1'.repeat(40)
+    const pool = makeFakePool(baseSpec({
+      facts: { integration_commit_sha: INTEGRATION_SHA, merge_commit_sha: null, base_commit_sha: MERGE_BASE_SHA },
+      workspaceShas: [
+        { workspace_commit_sha: baseSubtaskSha, workspace_base_commit: baseSubtaskSha },
+        { workspace_commit_sha: ancSubtaskSha, workspace_base_commit: MERGE_BASE_SHA },
+      ],
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      ancestors: [
+        { ancestor: baseSubtaskSha, ref: PROD_REF_SHA, result: true },
+        { ancestor: ancSubtaskSha, ref: PROD_REF_SHA, result: true },
+      ],
+      diffs: args => {
+        if (args.join(' ').startsWith('diff --name-only')) return 'src/a.ts\n'
+        if (args[0] === 'diff') return `diff --git a/src/a.ts b/src/a.ts\n-x\n+y\n`
+        return ''
+      },
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(false)
+    expect(resultado.faltantes.some(f => f.arquivo === 'src/a.ts')).toBe(true)
+  })
+
+  it('multiplas subtarefas sem commit agregado exigem todas presentes em producao', async () => {
+    const sub1 = '1'.repeat(40)
+    const sub2 = '2'.repeat(40)
+    const pool = makeFakePool(baseSpec({
+      facts: { integration_commit_sha: null, merge_commit_sha: null, base_commit_sha: null },
+      workspaceShas: [
+        { workspace_commit_sha: sub1, workspace_base_commit: MERGE_BASE_SHA },
+        { workspace_commit_sha: sub2, workspace_base_commit: MERGE_BASE_SHA },
+      ],
+      lastSucceededRepoBranch: [{ expected_commit: PROD_REF_SHA }],
+    }))
+    const git = makeGitStub({
+      ancestors: [
+        { ancestor: sub1, ref: PROD_REF_SHA, result: true },
+      ],
+      diffs: args => {
+        if (args.join(' ').startsWith('diff --name-only')) {
+          return String(args[2]).includes(sub1) ? 'src/s1.ts\n' : 'src/s2.ts\n'
+        }
+        if (args[0] === 'diff' && args[1] === sub2) return `diff --git a/src/s2.ts b/src/s2.ts\n-x\n+y\n`
+        return ''
+      },
+    })
+
+    const resultado = await runTaskDeployVerification(pool, TASK_ID, { git })
+
+    expect(resultado.emProducao).toBe(false)
+    expect(resultado.faltantes.some(f => f.arquivo === 'src/s2.ts')).toBe(true)
+  })
+
+  it('consulta de batch succeeded vinculado exige ausencia de geracao posterior nao succeeded', async () => {
+    const pool = makeFakePool(baseSpec({ linkedBatch: [{ batch_id: 'deploy-x2', expected_commit: PROD_REF_SHA }] }))
+    await runTaskDeployVerification(pool, TASK_ID, { git: makeGitStub() })
+
+    const linkedCall = pool.calls.find(([sql]) => /dr\.status = 'succeeded' AND b\.status = 'succeeded'/.test(sql))
+    expect(linkedCall?.[0]).toContain('NOT EXISTS')
+    expect(linkedCall?.[0]).toContain("dr2.status <> 'succeeded'")
   })
 })
 

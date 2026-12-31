@@ -191,6 +191,14 @@ export const config: GeradorSistemaConfig = {
                   { name: "deployHostRoot", label: "Raiz do host de deploy", type: "text", maxLength: 500, fullWidth: true, helperText: "Caminho do repositório no host onde o deploy roda por SSH. deixe vazio para usar DEPLOY_REPO_HOST." },
                   { name: "defaultMaxRework", label: "Máx. retrabalho", type: "number", defaultValue: 3, gridVisible: false },
                   { name: "defaultHardTimeoutMs", label: "Timeout padrão (ms)", type: "number", defaultValue: 3600000, gridVisible: false },
+                  {
+                    name: "planReviewEnabled",
+                    label: "Revisão de plano do analista",
+                    type: "switch",
+                    defaultValue: false,
+                    gridVisible: true,
+                    helperText: "Ligado, o plano do analista passa por um revisor antes de virar subtarefas. O revisor usa a cadeia de modelos configurada para o MONITOR deste projeto (aba Modelos); o prompt é editável na tela de prompts. Desligado (padrão), as subtarefas são materializadas direto, como antes da funcionalidade. Vale para a próxima análise, sem redeploy.",
+                  },
                 ],
                 overrides: {
                   hiddenColumns: ["createdAt", "updatedAt", "unitTestExclude", "projetoId"],

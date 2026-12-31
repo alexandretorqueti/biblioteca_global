@@ -18,16 +18,18 @@ Implementação: `motor-v3/src/deploy/TaskDeployVerification.ts` (`runTaskDeploy
 
 | Nível | Tipo de evidência | O que prova | Custo |
 |---|---|---|---|
-| **A** | `batch_succeeded_vinculado` | Existe `deploy_requests.status='succeeded'` com `deploy_batches.status='succeeded'` vinculado à tarefa. É o fato persistido pelo próprio pipeline de deploy após conclusão remota bem-sucedida — **prova canônica**, dispensa git. | SQL puro |
-| **B** | `ancestralidade` | Algum commit de entrega da tarefa é ancestral do ref de produção (`git merge-base --is-ancestor <commit> <prodRef>`). Convenção idêntica ao `ReviewOutcomeReconciler.gitIsAncestor`: exit code 1 = "não é ancestral" (resposta válida); demais erros propagam → bloqueio honesto. | Git local |
-| **C** | `conteudo_identico` | Para cada entrega cujo diff não for vazio contra o ref: os arquivos alterados computáveis têm conteúdo igual ao ref (`git diff <task-commit> <prod-ref> -- <arquivos>` vazio). Qualquer arquivo divergente gera faltante e derruba emProducao=false. Ref inatingível **nunca** conta como "em produção". | Git local + diff |
+| **A** | `batch_succeeded_vinculado` | Existe `deploy_requests.status='succeeded'` com `deploy_batches.status='succeeded'` vinculado à tarefa **sem geração posterior não-succeeded**. É o fato persistido pelo próprio pipeline de deploy após conclusão remota bem-sucedida — **prova canônica**, dispensa git. | SQL puro |
+| **B** | `ancestralidade` | Commit de entrega autoritativo da tarefa é ancestral do ref de produção (`git merge-base --is-ancestor <commit> <prodRef>`). Convenção idêntica ao `ReviewOutcomeReconciler.gitIsAncestor`: exit code 1 = "não é ancestral" (resposta válida); demais erros propagam → bloqueio honesto. Commits agregados da tarefa (`merge_commit_sha`, `integration_commit_sha`, último `requested_commit`) têm precedência sobre `workspace_commit_sha` intermediários/no-code; sem commit agregado, todas as subtarefas com código precisam estar presentes. | Git local |
+| **C** | `conteudo_identico` | Quando há arquivos alterados computáveis (`files.length > 0`), todos os arquivos alterados têm conteúdo igual ao ref (`git diff <task-commit> <prod-ref> -- <arquivos>` vazio, executado na raiz Git canônica). Qualquer arquivo divergente gera faltante deduplicado e derruba `emProducao=false`. Ref inatingível ou lista vazia **nunca** contam como "em produção". | Git local + diff |
 
 ### Ref de produção (âncora dos níveis B/C)
 
+Antes de consultar `deploy_batches` ou executar comandos git, `repo_path` é normalizado para a **raiz Git canônica** via `mapHostRepoPathToContainer` + `git rev-parse --show-toplevel` + remoção de barra final (evitando mismatch em subprojetos do monorepo e em caminhos históricos com `/` final). A consulta em `deploy_batches` também tolera barra final (`TRIM(TRAILING '/' FROM repo_path) = ?`) e todos os comandos git usam essa raiz como `cwd`.
+
 Resolvida em duas fontes, nesta ordem:
 
-1. `expected_commit` do último `deploy_batches` succeeded **do mesmo repo/branch** (`repo_path`, `base_branch`) — evidência A usa exatamente esse vínculo;
-2. fallback canônico: `refs/remotes/origin/<baseBranch>` com `fetch origin <branch>` best-effort antes (precedente DeployConsumer/HeldIntegrationQueueReconciler; rede indisponível não aborta — rev-parse decide).
+1. `expected_commit` do último `deploy_batches` succeeded **do mesmo repo canônico/branch** (`repo_path`, `base_branch`) — evidência A usa exatamente esse vínculo;
+2. fallback canônico: `refs/remotes/origin/<baseBranch>` com `fetch origin <branch>` best-effort antes (com `FETCH_TIMEOUT_MS = 120s` propagado ao executor git; rede indisponível não aborta — rev-parse decide).
 
 Sem nenhuma das duas resolvíveis no repo → erro explícito `ref_producao_inacessivel`. Config/repo inacessíveis → `config_repo_ausente`. git falhando → `git_indisponivel`. **`emProducao=true` jamais sai sem evidência A/B/C.**
 
@@ -79,18 +81,19 @@ Ordem das validações em `GerenteAgentesService.confirmarDeploy`:
 ## 5. Comportamento da UI (Mapa de agentes)
 
 - Sucesso (`emProducao=true`): a API materializa um lote **manual** local — `batchId` `manual-confirm-<uuid>` com linha correspondente em `deploy_requests` (status succeeded) e evento `deploy_confirmed` `{ manual: true, verificacao: {...} }`; nada é enviado ao motor nem executado remotamente. A UI aplica update otimista (bolinha/cabeçalho viram `deployed` sem esperar WebSocket); nenhum aviso.
-- Recusa 400 (`Tarefa ainda não deployada...` ou `Não foi possível verificar o deploy...`): mensagem exibida como **aviso visível** no padrão da tela (`MuiAlert`) e tarefa permanece `completed` — sem update otimista; o botão continua visível para nova tentativa após o problema ser resolvido.
+- Recusa 400 (`Tarefa ainda não deployada...` ou `Não foi possível verificar o deploy...`): mensagem exibida como **aviso visível** (`MuiAlert`) **dentro do painel de detalhe / Drawer** (para não ficar escondida atrás do modal em telas estreitas) e tarefa permanece `completed` — sem update otimista; o botão continua visível para nova tentativa após o problema ser resolvido.
 
-Cobertura de teste: `screens/__tests__/OperationMapScreen.detailPanel.test.tsx` (casos recusa/sucesso), `motor-v3/test/deploy-task-deploy-verification.test.ts` (níveis A/B/C + bloqueios honestos), `api/__tests__/gerenteagentes.service.confirm-deploy-realtime.spec.ts` (gate antes da promoção).
+Cobertura de teste: `screens/__tests__/OperationMapScreen.detailPanel.test.tsx` (casos recusa/sucesso com assert dentro do painel), `motor-v3/test/deploy-task-deploy-verification.test.ts` (níveis A/B/C, normalização de `repo_path`, SHAs podados, `files.length === 0`, deduplicação, precedência, múltiplas subtarefas, timeout de fetch + bloqueios honestos), `api/__tests__/gerenteagentes.service.confirm-deploy-realtime.spec.ts` (gate antes da promoção e erro 503 JSON legível).
 
 ## 6. Limitações conhecidas e casos borda
 
 1. **Deploy manual sem histórico de batch depende do ref de produção.** Quando a confirmação é exatamente para um deploy feito fora do pipeline (o caso que motivou o botão), pode não existir lote succeeded vinculado nem recente — a verificação cai nos níveis B/C contra `origin/<baseBranch>`. Se o branch remoto estiver defasado (fetch falhou, push posterior não chegou), uma entrega já em produção pode aparecer como faltante; retry após fetch bem-sucedido resolve.
 2. **Ajustes pós-deploy geram commit novo não promovido.** Correções aplicadas diretamente na base/produção depois do merge da tarefa fazem o conteúdo divergir dos commits de entrega registrados → nível C reporta faltantes legítimos. Nesses casos a resposta correta é promover por outro caminho ou registrar reversão (§3.2) — a rota não deve ser forçada.
 3. **Tarefa sem entregas registradas** (nenhum sha de integração/worktree/files_changed no banco): responde `emProducao=false` com motivo explícito `tarefa_sem_entregas_registradas`, sem exigir git/repo. Não é erro — é recusa honesta para tarefas que nada entregaram ao repo.
-4. **Ref inatingível nunca conta como sucesso:** se o ref de produção não resolve, o resultado é bloqueio 503 (`ref_producao_inacessivel`) e a API devolve 400 "Não foi possível verificar" — promoção por omissão está vetada por design nos três níveis.
-5. **Diff não-vazio sem paths parseáveis** (rename/binário fora da union): reportado genericamente como faltante do commit; não há falso positivo de conteúdo idêntico nesse caso (o diff vazio ainda é exigido).
-6. **Nível A dispensa ancestralidade:** um lote succeeded vinculado prova a conclusão remota do pipeline mesmo que o merge-base não seja alcançável localmente — é o fato persistido pelo deploy, não uma inferência git.
+4. **SHAs podados/inexistentes no repositório:** não derrubam mais a verificação com `503 git_indisponivel`. Se houver outro commit autoritativo válido (ex.: `integration_commit_sha`), a avaliação segue com ele; se nenhum SHA existir, responde `200` com `emProducao=false` e o faltante do commit ausente.
+5. **Ref inatingível e lista vazia nunca contam como sucesso:** se o ref de produção não resolve, o resultado é bloqueio 503 (`ref_producao_inacessivel`) e a API devolve 400 "Não foi possível verificar"; se nenhum arquivo alterado for computável no nível C (`files.length === 0`), responde `emProducao=false`. Promoção por omissão está vetada por design nos três níveis.
+6. **Diff não-vazio sem paths parseáveis** (rename/binário fora da union): reportado genericamente como faltante do commit; não há falso positivo de conteúdo idêntico nesse caso (o diff vazio ainda é exigido). Faltantes repetidos entre múltiplos SHAs são deduplicados.
+7. **Nível A dispensa ancestralidade:** um lote succeeded vinculado (sem geração posterior não-succeeded) prova a conclusão remota do pipeline mesmo que o merge-base não seja alcançável localmente — é o fato persistido pelo deploy, não uma inferência git. Na API, `confirmarDeploy` também ordena `deploy_requests` por `id DESC` para inspecionar sempre a geração mais recente.
 
 ## 7. Referências cruzadas
 
