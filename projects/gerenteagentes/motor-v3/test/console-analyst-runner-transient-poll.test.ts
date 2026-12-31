@@ -23,8 +23,12 @@ describe('ConsoleAnalystRunner — waitForResult tolerante a erros transitórios
       },
       { timeoutMs: 30_000, pollIntervalMs: 1, workspacePreflight: false },
     )
-    return (runner as unknown as { waitForResult: (session: AnalystSession, task: unknown) => Promise<string> }).waitForResult.bind(runner)
+    return (runner as unknown as { waitForResult: (session: AnalystSession, task: unknown, timeoutMs: number) => Promise<string> }).waitForResult.bind(runner)
   }
+
+  // Subtarefa 4 (task-p2-1441, Desvio 6): waitForResult passou a receber o
+  // deadline explícito do candidato; o teste usa o mesmo valor do config.
+  const TIMEOUT = 30_000
 
   it('não consome a tentativa quando o describe devolve 504 transitório e depois conclui', async () => {
     let calls = 0
@@ -34,7 +38,7 @@ describe('ConsoleAnalystRunner — waitForResult tolerante a erros transitórios
       return { isComplete: true, lastResponse: 'resposta final' }
     })
 
-    await expect(waitForResult(session, task)).resolves.toBe('resposta final')
+    await expect(waitForResult(session, task, TIMEOUT)).resolves.toBe('resposta final')
     expect(calls).toBe(4)
   })
 
@@ -45,7 +49,7 @@ describe('ConsoleAnalystRunner — waitForResult tolerante a erros transitórios
       throw new Error('Console HTTP 504: {"error":{"code":"TIMEOUT","message":"Gateway request timed out: sessions.describe"}}')
     })
 
-    await expect(waitForResult(session, task)).rejects.toThrow(/Console HTTP 504/)
+    await expect(waitForResult(session, task, TIMEOUT)).rejects.toThrow(/Console HTTP 504/)
     // Limite de 24 erros consecutivos + a chamada que excede o limite.
     expect(calls).toBe(25)
   })
@@ -57,7 +61,7 @@ describe('ConsoleAnalystRunner — waitForResult tolerante a erros transitórios
       throw new Error('Console HTTP 401: Unauthorized')
     })
 
-    await expect(waitForResult(session, task)).rejects.toThrow(/Console HTTP 401/)
+    await expect(waitForResult(session, task, TIMEOUT)).rejects.toThrow(/Console HTTP 401/)
     expect(calls).toBe(1)
   })
 
@@ -74,7 +78,7 @@ describe('ConsoleAnalystRunner — waitForResult tolerante a erros transitórios
       return { isComplete: true, lastResponse: 'ok' }
     })
 
-    await expect(waitForResult(session, task)).resolves.toBe('ok')
+    await expect(waitForResult(session, task, TIMEOUT)).resolves.toBe('ok')
     expect(calls).toBe(42)
   })
 })

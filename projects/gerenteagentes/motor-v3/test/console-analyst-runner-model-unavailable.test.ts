@@ -60,14 +60,19 @@ describe('ConsoleAnalystRunner — isModelUnavailable', () => {
     expect(isModelUnavailable(new Error('no response received'))).toBe(false)
   })
 
-  it("'timed out' só promove com evidência estruturada", () => {
+  it("'timed out' NUNCA promove, nem com evidência estruturada (task-p2-1441 sub 3 / Desvio 5a)", () => {
+    // Desvio 5a (complementa a #1434): paredes de tempo/interrupção não são
+    // indisponibilidade de provedor — TODAS as patterns de timeout saíram da
+    // regex, inclusive a evidência estruturada ('finishReason'/'stop_reason').
+    // Parede de tempo é budget (run_timeout) e pertence à MESMA sessão.
     const bareTimeout = new Error('Request timed out after 3600s') as Error & { evidence?: string }
-    expect(isModelUnavailable(bareTimeout)).toBe(false) // run_timeout é budget; não promover cegamente
+    expect(isModelUnavailable(bareTimeout)).toBe(false)
     const withEvidence = Object.assign(
       new Error('Gateway timeout durante execução'),
       { cause: new Error('finishReason: max_tokens'), evidence: 'stop_reason=max_tokens finishReason=timeout provider=gateway' },
     ) as unknown as Error & { evidence?: string }
-    expect(isModelUnavailable(withEvidence)).toBe(true) // evidência aponta provedor ⇒ pode promover
+    expect(isModelUnavailable(withEvidence)).toBe(false)
+    expect(isModelUnavailable(new Error('Run timeout'))).toBe(false)
   })
 
   it('rejeita erros genéricos de análise', () => {
