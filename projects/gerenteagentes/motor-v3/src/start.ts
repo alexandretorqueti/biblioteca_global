@@ -42,7 +42,7 @@ import { SUBTASK_EXECUTION_REQUESTED } from './execution/SubtaskExecutionConsume
 import { SUBTASK_VERIFICATION_REQUESTED } from './execution/SubtaskVerificationConsumer.js'
 import type { QueueMessage } from './queue/QueueMessage.js'
 import { TaskCoordinator, MySqlTaskCoordinatorRepository, AnalysisClaimReconciler, AnalysisSessionRecoveryReconciler, TaskCancelConsumer, TaskEnqueuedConsumer, TaskCreatedConsumer, MySqlTaskEventRecorder, MySqlAnalysisFailureBlocker, MySqlResumeRejectionNotifier, SanitizeSessionService, RealtimeOutboxDispatcher, inspectCancelTerminalState, buildAlreadyTerminalCancelResponse, inspectResumeTerminalState, buildAlreadyTerminalResumeResponse } from './coordinator/index.js'
-import { ConsoleAnalystRunner } from './analysis/ConsoleAnalystRunner.js'
+import { ConsoleAnalystRunner, SESSION_TAKEOVER_SIGNATURE } from './analysis/ConsoleAnalystRunner.js'
 import { ConsoleHttpApi } from './analysis/ConsoleHttpApi.js'
 import { ContractArtifactStore } from './analysis/ContractArtifactStore.js'
 import { ManagedAnalysisPromptResolver } from './analysis/ManagedAnalysisPromptResolver.js'
@@ -84,8 +84,20 @@ import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { classifyAnalysisSessionFailure } from './shared/analysisSessionFailureClassification.js'
+import { classifyFailureSignature, isBudgetFailureSignature } from './shared/failureSignature.js'
+
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
+
+/** Assinatura persistível para falhas do analista (parede/takeover); null quando não é parede. */
+function classifyAnalysisWallSignature(message: string): string | null {
+  const text=String(message??'')
+  if(!text)return null
+  const sig=classifyFailureSignature({text})
+  if(isBudgetFailureSignature(sig))return sig
+  if(/EmbeddedAttemptSessionTakeoverError|session file changed while embedded prompt lock was released/i.test(text))return SESSION_TAKEOVER_SIGNATURE
+  return null
+}
 
 // Config
 const PORT = parseInt(process.env.MOTOR_PORT || '3010')
@@ -614,6 +626,11 @@ async function start() {
       }),
       onSessionFailure: async (session, error, context) => auditAnalyst(async () => {
         const sessionRowId = session ? analystSessionRows.get(session.sessionId) : undefined
+        // task-urg-phantom-session-5458: registrar a assinatura de parede física na linha da sessão do analista (migration 0153).
+        const signatureToken = (() => { try { return classifyAnalysisWallSignature(error.message) } catch { return null } })()
+        if (sessionRowId && signatureToken) {
+          await pool.query('UPDATE analyst_task_sessions SET last_failure_signature = ?, last_activity_at = NOW() WHERE id = ?', [signatureToken, sessionRowId]).catch(() => {})
+        }
         if (sessionRowId) await pool.query(`UPDATE analyst_task_sessions SET status = 'failed', close_reason = 'analysis_failed', closed_at = NOW(), last_activity_at = NOW() WHERE id = ?`, [sessionRowId])
         const tarefaId = await resolveTaskNumericId(context.taskId)
         if (!tarefaId || !session) return

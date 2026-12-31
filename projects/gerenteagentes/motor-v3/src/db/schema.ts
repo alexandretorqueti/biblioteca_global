@@ -206,6 +206,8 @@ export const analystTaskSessions = mysqlTable('analyst_task_sessions', {
   lastActivityAt: timestamp('last_activity_at').notNull().default(sql`CURRENT_TIMESTAMP`),
   closedAt: timestamp('closed_at'),
   closeReason: varchar('close_reason', { length: 100 }),
+  /** Assinatura de falha persistida na sessão do analista (migration 0153; task-urg-phantom-session-5458). */
+  lastFailureSignature: varchar('last_failure_signature', { length: 32 }),
   summary: text('summary'),
   createdAt: timestamp('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
   updatedAt: timestamp('updated_at').notNull().default(sql`CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP`),

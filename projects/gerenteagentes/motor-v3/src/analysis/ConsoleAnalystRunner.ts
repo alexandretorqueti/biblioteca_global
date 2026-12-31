@@ -5,7 +5,7 @@ import type { AnalysisRunner, TaskSnapshot } from '../coordinator/TaskCoordinato
 import type { ClarificationResumeInput } from '../coordinator/ClarificationCheckpoints.js'
 import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
-import { classifyFailureSignature, isBudgetFailureSignature } from '../shared/failureSignature.js'
+import { budgetResumeLines, classifyFailureSignature, failureSignatureLabel, isBudgetFailureSignature } from '../shared/failureSignature.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { Pool as MySqlPool } from 'mysql2/promise'
 import {
@@ -116,6 +116,29 @@ export class AnalystSessionInterruptedError extends Error {
   }
 }
 
+/**
+ * Parede física de orçamento esgotada na análise (tarefa
+ * task-urg-phantom-session-5458 / evidência task-p2-1428): a sessão do analista
+ * morreu por contexto/saída/tempo — ou por takeover auto-infligido
+ * (`EmbeddedAttemptSessionTakeoverError`) — e o teto de retomadas na MESMA
+ * sessão acabou. Propagado para o coordinator decidir bloqueio honesto com a
+ * assinatura embutida (padrão `development_budget_exhausted` do WorkerLauncher,
+ * commit c6e66bd7); NUNCA dispara promoção de modelo nem cooldown.
+ */
+export class AnalystBudgetWallExhaustedError extends Error {
+  readonly signature: string
+  /** Evidência da última falha detectada antes/durante as retomadas. */
+  readonly evidence?: string
+  constructor(signature: string, message: string, options?: { cause?: unknown; evidence?: string }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined)
+    this.name = 'AnalystBudgetWallExhaustedError'
+    this.signature = signature
+    if (options?.evidence) this.evidence = options.evidence
+  }
+}
+
+export const SESSION_TAKEOVER_PATTERN: RegExp = /EmbeddedAttemptSessionTakeoverError|session file changed while embedded prompt lock was released/i
+
 export interface ConsoleAnalystRunnerConfig {
   timeoutMs: number
   pollIntervalMs: number
@@ -123,6 +146,13 @@ export interface ConsoleAnalystRunnerConfig {
   maxLivenessExtensions?: number
   /** Pedidos máximos de continuação na mesma sessão após interrupção sem resposta. Default 2. */
   maxContinuationNudges?: number
+  /**
+   * Teto de retomadas por parede física (orçamento/takeover auto-infligido) na
+   * MESMA sessão do analista — espelho de `budgetResumeLimit` do WorkerLauncher.
+   * Env `MOTOR_ANALYST_WALL_RESUMES`, default 2 (tarefa task-urg-phantom-session-
+   * 5458). Esgotado → bloqueio honesto com assinatura; nunca promoção de modelo.
+   */
+  budgetResumeLimit?: number
   workspacePreflight: boolean
   workspacePathMapper?: (repoPath: string) => string | null
   modelResolver?: (task: TaskSnapshot) => Promise<string | undefined>
@@ -165,8 +195,13 @@ export interface ConsoleAnalystRunnerConfig {
   onClarificationCheckpoint?: (session: AnalystSession, outcome: { summary: string; questions: string[] }, context: AnalystSessionAuditContext) => Promise<void>
 }
 
+/** Assinatura usada quando a parede é takeover auto-infligido sem assinatura de orçamento. */
+export const SESSION_TAKEOVER_SIGNATURE = 'session_takeover'
+
 export class ConsoleAnalystRunner implements AnalysisRunner {
   private readonly config: ConsoleAnalystRunnerConfig
+  /** Teto efetivo de retomadas por parede física (env MOTOR_ANALYST_WALL_RESUMES). */
+  private readonly wallResumeLimit: number
 
   constructor(private readonly consoleApi: AnalystConsole, config: Partial<ConsoleAnalystRunnerConfig> = {}) {
     this.config = {
@@ -192,6 +227,8 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
       onSessionFailure: config.onSessionFailure,
       onClarificationCheckpoint: config.onClarificationCheckpoint,
     }
+    // task-urg-phantom-session-5458 — espelho do budgetResumeLimit do WorkerLauncher.
+    this.wallResumeLimit = Math.max(1, Math.floor(config.budgetResumeLimit ?? Number(process.env.MOTOR_ANALYST_WALL_RESUMES ?? 2)))
   }
 
   async start(task: TaskSnapshot, executionId: string): Promise<AnalysisOutcome> {
@@ -300,9 +337,45 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
           // nem registrar falha de modelo (bloqueio 5441, 2026-12-30).
           break
         }
+        // task-urg-phantom-session-5458 (evidência task-p2-1428): a cadeia de
+        // candidatos promovia modelo para QUALQUER erro que não fosse sessão
+        // ativa/falha governada terminal — sem nunca consultar o classificador
+        // compartilhado. A linha 915 abriu qwen3.8-flash um segundo depois da
+        // 914 morrer por takeover auto-infligido e ninguém leu o resultado.
+        // Regra de ouro do projeto (failureSignature.ts / subtarefa 2134):
+        // falha de ORÇAMENTO pertence à MESMA sessão; só provider_unavailable/
+        // unknown evoluem a cadeia. Classificar ANTES de qualquer avanço.
+        const signature = classifyFailureSignature({ text: rawError.message })
+        const wall = isBudgetFailureSignature(signature) || SESSION_TAKEOVER_PATTERN.test(rawError.message)
+          || rawError instanceof AnalystSessionInterruptedError || this.isTerminalWithoutResponse(rawError)
+        if (wall && session) {
+          // Parede física/takeover: tentar continuação na MESMA sessão com teto
+          // próprio antes de considerar o candidato culpado. Nunca abrir segunda
+          // sessão enquanto a primeira existir no gateway (laneBusy ⇒ handoff ao
+          // AnalysisSessionRecoveryReconciler, padrão AnalystSessionStillActive).
+          // NUNCA abrir segunda sessão para a mesma execução enquanto a primeira
+          // existir no gateway: lane ocupada ⇒ handoff ao AnalysisSessionRecovery-
+          // Reconciler (padrão AnalystSessionStillActiveError — break sem promover).
+          let laneAlive = false
+          try { laneAlive = (await this.consoleApi.getSessionStatus(session)).laneBusy === true } catch { /* fail-open */ }
+          if (laneAlive) {
+            console.warn('[ConsoleAnalystRunner] Parede com sessão ainda ativa no gateway; handoff ao reconciliador de recuperação', { taskId: task.taskId, sessionKey: session.sessionKey })
+            throw new AnalystSessionStillActiveError(`Sessão do analista segue ativa após falha de parede física (tarefa ${task.taskId}); handoff ao AnalysisSessionRecoveryReconciler`)
+          }
+          const wallOutcome = await this.tryWallContinuation(task, executionId, analysisAttemptId, modelAttempt, model, pair.provider ?? null, session, phase, lastError, resolvedPrompt.contractSchema)
+          if (wallOutcome) return wallOutcome
+          throw new AnalystBudgetWallExhaustedError(
+            signature === 'unknown' ? SESSION_TAKEOVER_SIGNATURE : signature,
+            `Análise interrompida por parede física (${failureSignatureLabel(signature)}${signature === 'unknown' ? ' / takeover auto-infligido' : ''}) após esgotar ${this.wallResumeLimit} retomada(s) na mesma sessão; tarefa ${task.taskId}`,
+            { cause: rawError, evidence: lastError.message.slice(0, 500) },
+          )
+        }
         const governed = await this.handleGovernedFailure(task, executionId, analysisAttemptId, modelAttempt, model, session, phase, lastError)
         if (governed?.terminal) break
-        if (model && this.isModelUnavailable(lastError) && !governed?.handled) await this.config.modelFailureRecorder?.(model, lastError)
+        // Regra 3: promoção SOMENTE com evidência estruturada de provedor/modelo
+        // (isModelUnavailable agora exige isso para 'timeout'). Parede/budget NUNCA
+        // chega aqui — foi tratada acima via tryWallContinuation ou bloqueio honesto.
+        if (model && !wall && this.isModelUnavailable(lastError) && !governed?.handled) await this.config.modelFailureRecorder?.(model, lastError)
       }
     }
     if (heldProviderLimits.length > 0) {
@@ -523,6 +596,46 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     await this.config.onSessionCompleted?.(session, audit('completed', messageKey))
   }
 
+  /**
+   * Continuação na MESMA sessão após parede física/takeover auto-infligido no
+   * catch do laço de candidatos (tarefa task-urg-phantom-session-5458 / evidência
+   * task-p2-1428). Retorna `true` quando a retomada produziu um resultado parseável;
+   * `false` quando o teto está esgotado ou a sessão não responde mais ao nudge —
+   * quem chamou decide entre bloqueio honesto e cadeia. Sem cooldown de modelo:
+   * parede não é culpa do provedor. A assinatura persistida em motor_agent_sessions/
+   * analyst_task_sessions fica a cargo dos hooks de auditoria injetados (start.ts),
+   * que recebem este erro com `.signature`.
+   */
+  private async tryWallContinuation(
+    task: TaskSnapshot, executionId: string, analysisAttemptId: string, modelAttempt: number,
+    model: string | undefined, provider: string | null, session: AnalystSession, phase: string, wallError: Error, contractSchema?: unknown,
+  ): Promise<AnalysisOutcome | null> {
+    const signature = classifyFailureSignature({ text: asError(wallError).message }) || 'unknown'
+    let sequence = 1_000 // espaço de messageKey separado das tentativas normais do laço
+    for (let resume = 0; resume < this.wallResumeLimit; resume++) {
+      const wallPhase = `${phase}_wall_recovery_${resume + 1}`
+      try {
+        const messageKey = `${analysisAttemptId}:${modelAttempt}:w${++sequence}`
+        const nudge = [
+          '[CONTINUAÇÃO OBRIGATÓRIA — MESMA SESSÃO]',
+          `A execução anterior foi interrompida por uma parede física (${failureSignatureLabel(signature)}), não por falha do modelo.`,
+          ...budgetResumeLines(signature),
+          'Retome exatamente de onde parou e envie a resposta final completa conforme o contrato.',
+        ].join('\n')
+        await this.consoleApi.sendMessage({ session, message: nudge })
+        await this.config.onMessageSent?.(session, nudge, { taskId: task.taskId, executionId, analysisAttemptId, ...(model ? { model } : {}), ...(provider ? { provider } : {}), modelAttempt, phase: wallPhase, messageKey })
+        const content = await this.waitWithContinuation(session, task, async () => undefined, wallPhase)
+        await this.config.onResponseReceived?.(session, content, { taskId: task.taskId, executionId, analysisAttemptId, ...(model ? { model } : {}), ...(provider ? { provider } : {}), modelAttempt, phase: wallPhase, messageKey })
+        const outcome = parseAnalystReply(content, contractSchema ?? undefined, task.taskType)
+        await this.announceOutcome(session, outcome, (currentPhase: string) => ({ taskId: task.taskId, executionId, analysisAttemptId, ...(model ? { model } : {}), ...(provider ? { provider } : {}), modelAttempt, phase: currentPhase }), messageKey)
+        return outcome
+      } catch (error) {
+        console.warn('[ConsoleAnalystRunner] Retomada por parede sem sucesso:', asError(error).message.slice(0, 200))
+      }
+    }
+    return null
+  }
+
   private async waitWithContinuation(
     session: AnalystSession,
     task: TaskSnapshot,
@@ -536,6 +649,12 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         return await this.waitForResult(session, task)
       } catch (error) {
         const err = asError(error)
+        // task-urg-phantom-session-5458: parede física/takeover NÃO consome os
+        // nudges de protocolo aqui — propaga para o catch do laço aplicar a regra
+        // de ouro (continuação na MESMA sessão via tryWallContinuation ou bloqueio
+        // honesto). Só interrupção/ausência-de-resposta retentável continua este loop.
+        const wallHere = isBudgetFailureSignature(classifyFailureSignature({ text: err.message })) || SESSION_TAKEOVER_PATTERN.test(err.message)
+        if (wallHere) throw err
         const recoverable = err instanceof AnalystSessionInterruptedError || this.isTerminalWithoutResponse(err)
         if (!recoverable || nudges >= maxNudges) throw error
         nudges++
@@ -704,7 +823,13 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     // nunca entra em cooldown e a cadeia ANALYST cai sempre nele
     // (bloqueio 5427 / task-p2-1401).
     if (/\[Erro Antigravity Bridge\]/i.test(error.message) && /(?:quota|quota reached|quota exceeded|rate.?limit|upgrade your subscription)/i.test(error.message)) return true
-    return /(?:401|403|404|429|INVALID_REQUEST|quota|rate.limit|credit|billing|timed?.?out|indispon[ií]vel|model.+not found|model.not.allowed|not.allowed|concluiu sem resposta|sem resposta|empty response|no response|vazamento de reasoning)/i.test(error.message)
+    // task-urg-phantom-session-5458: 'concluiu sem resposta', 'sem resposta',
+    // 'empty response' e 'no response' saíram da regex — não são culpa do provedor
+    // (viram AnalystSessionInterruptedError/waitWithContinuation; se caírem no catch,
+    // seguem a regra 3 como unknown). 'timed out' só promove com evidência estruturada.
+    // Evidência estruturada de timeout com finishReason/max_tokens em campo dedicado.
+    const structuredTimeout = typeof (error as unknown as { evidence?: string }).evidence === 'string' && /(?:finish.?reason|stop.?reason).{0,60}(?:timeout|max_tokens)|(?:timeout|max_tokens).{0,60}(?:provider=|gateway)/i.test((error as unknown as { evidence?: string }).evidence!)
+    return /(?:401|403|404|429|INVALID_REQUEST|quota|rate.limit|credit|billing|indispon[ií]vel|model.+not found|model.not.allowed|not.allowed|(?:timed?.?out).{0,60}(?:provider|gateway timeout de run)|(?:vazamento de reasoning))/i.test(error.message) || structuredTimeout
   }
 
   private isTerminalWithoutResponse(error: Error): boolean {

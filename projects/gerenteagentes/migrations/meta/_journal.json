@@ -1079,6 +1079,13 @@
       "when": 1798610455728,
       "tag": "0152_sessao_chave_widen_255",
       "breakpoints": true
+    },
+    {
+      "idx": 154,
+      "version": "5",
+      "when": 1798678216697,
+      "tag": "0153_analyst_task_sessions_last_failure_signature",
+      "breakpoints": true
     }
   ]
 }
