@@ -1210,6 +1210,29 @@ export default function OperationMapScreen() {
     }
   }, [bundle, selectedId, tasks, detail])
   /**
+   * Lote "Iniciar todas" do quadro Rascunhos (tarefa task-p2-1445): dispara a
+   * ação canônica `start` (POST /tarefas/:id/start) para cada tarefa draft em
+   * sequência — o backend trata pausada como resume e rascunho como enqueue.
+   * A reconciliação visual vem pelos canais realtime (task.status.changed no
+   * canal map); nenhum patch otimista é fabricado aqui.
+   */
+  const [loteDraftBusy, setLoteDraftBusy] = useState(false)
+  const [loteDraftEnviados, setLoteDraftEnviados] = useState(0)
+  const draftsPendentes = useMemo(() => tasks.filter(t => t.status === "draft"), [tasks])
+  const iniciarTodasDrafts = useCallback(async () => {
+    if (!bundle || loteDraftBusy) return
+    setLoteDraftBusy(true)
+    setError(null)
+    setLoteDraftEnviados(0)
+    let falhas = 0
+    for (const t of draftsPendentes) {
+      try { await bundle.http.request("POST", `/gerenteagentes/tarefas/${t.id}/start`, { auth: "access" }) } catch { falhas += 1 }
+      setLoteDraftEnviados(n => n + 1)
+    }
+    setLoteDraftBusy(false)
+    if (falhas > 0) setError(`${falhas} tarefa(s) em rascunho não puderam ser iniciadas.`)
+  }, [bundle, loteDraftBusy, draftsPendentes])
+  /**
    * Cancelamento imediato da tarefa. O motor interrompe a execução no próximo
    * ponto seguro e registra o evento em `tarefa_eventos` (trilha de auditoria).
    */
@@ -1962,7 +1985,7 @@ export default function OperationMapScreen() {
     {/* Faixa de status dos agentes */}
     <AgentStatusStrip motorActive={motorActive} motorIsRunning={motorIsRunning} motorActivity={motorActivity} workers={workers} postDeploy={postDeploy} />
     {tasksError && <Alert severity="error" onClose={() => setTasksError(null)}>Não foi possível carregar as tarefas do mapa: {tasksError}</Alert>}{!tasksLoading && !tasksError && tasks.length === 0 && <Alert severity="info">Nenhuma tarefa encontrada.</Alert>}{error && <Alert severity="error" onClose={() => setError(null)}>{error}</Alert>}{bulkMessage && <Alert severity="info" onClose={() => setBulkMessage(null)}>{bulkMessage}</Alert>}{diagnostics && <Tooltip title={diagnostics.reasons.join(" · ")}><Alert severity={diagnostics.canStart ? "success" : diagnostics.pendingRequests ? "warning" : "info"} sx={{ py: 0.5 }}>{diagnostics.canStart ? "Deploy pronto para iniciar" : diagnostics.reasons[0] ?? "Deploy aguardando condições operacionais"}{diagnostics.pendingRequests > 0 ? ` · ${diagnostics.pendingRequests} pendente(s)` : ""}</Alert></Tooltip>}
-    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} timezone={timezone} monitorActive={monitorActive} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} />
+    <OperationMapCanvas tarefas={mapped} funcionalidades={funcionalidades} selectedTaskId={selectedId} motorActivities={activities} liveTaskIds={radarLiveTaskIds} projetos={projects} timezone={timezone} monitorActive={monitorActive} filtros={filters} onFiltrosChange={setFilters} onSelectTask={openTask} iniciarTodasDrafts={{ totalElegiveis: draftsPendentes.length, enviados: loteDraftBusy || loteDraftEnviados > 0 ? loteDraftEnviados : undefined, busy: loteDraftBusy }} onIniciarTodasDrafts={() => void iniciarTodasDrafts()} />
     <OperationalFeedPanel items={operationalFeed} connection={feedRealtime} recovered={feedRecovered} onSelectTask={openTask} timezone={timezone} />
     {renderCalibracaoRevisaoSection()}
     </Stack>
