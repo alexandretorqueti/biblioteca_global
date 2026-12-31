@@ -33,7 +33,7 @@ import {
  * (arquivo + journal + watermark) não depende de ambiente.
  *
  * O que este arquivo trava (aceites da subtarefa):
- *  - (M1) migration 0152 aplica em clone MySQL REAL: o ENUM
+ *  - (M1) migration 0154 aplica em clone MySQL REAL: o ENUM
  *    `task_runtime_facts.capacity_wait_phase` passa a aceitar 'plan_review'
  *    (estado pré-migration REJEITA o valor; pós-migration ACEITA);
  *  - (M2) reexecução é no-op (idempotência declarada no header do arquivo);
@@ -57,11 +57,11 @@ import {
  *  - (P2) listActivePlanReviewLeasesByProject conta somente leases vivos.
  */
 
-const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0152_capacity_wait_phase_plan_review.sql', import.meta.url))
+const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0154_capacity_wait_phase_plan_review.sql', import.meta.url))
 const JOURNAL_FILE = fileURLToPath(new URL('../../migrations/meta/_journal.json', import.meta.url))
 const MOTOR_V3_JOURNAL_FILE = fileURLToPath(new URL('../../motor-v3/drizzle/migrations/meta/_journal.json', import.meta.url))
 const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url))
-const TAG = '0152_capacity_wait_phase_plan_review'
+const TAG = '0154_capacity_wait_phase_plan_review'
 const PHASE_COLUMN = '`capacity_wait_phase`'
 const ENUM_OLD = "enum('analysis','development','review')"
 const ENUM_NEW = "enum('analysis','development','review','plan_review')"
@@ -116,7 +116,7 @@ async function migrationStatements(): Promise<string[]> {
     .filter(block => block.length > 0)
 }
 
-describe('migration 0152 — arquivo, journal e watermark (sem MySQL)', () => {
+describe('migration 0154 — arquivo, journal e watermark (sem MySQL)', () => {
   it('(M3a) arquivo idempotente: checa information_schema, MODIFY para superconjunto, rollback documentado', async () => {
     const sql = await readFile(MIGRATION_FILE, 'utf8')
     const statements = await migrationStatements()
@@ -150,13 +150,13 @@ describe('migration 0152 — arquivo, journal e watermark (sem MySQL)', () => {
     expect(mine).toHaveLength(1)
     expect(mine[0]).toMatchObject({ idx: entries.indexOf(mine[0]), tag: TAG })
     const prev = entries[entries.indexOf(mine[0]) - 1]
-    expect(prev.tag).toBe('0151_analista_revisao_plano')
+    expect(prev.tag).toBe('0153_analista_revisao_plano')
     expect(mine[0].when).toBeGreaterThan(prev.when)
     expect(entries.every((e, i) => i === 0 || e.when > entries[i - 1].when)).toBe(true)
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0152_'))).toEqual([`${TAG}.sql`])
+    expect(files.filter(f => f.startsWith('0154_'))).toEqual([`${TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }

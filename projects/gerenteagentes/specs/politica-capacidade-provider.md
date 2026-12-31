@@ -71,7 +71,7 @@ DECISÃO DE CONTAGEM (registrada em código no doc-block de ProviderCapacity.ts)
 revisão de plano é revisão DO ANALISTA → contas no MESMO bucket das fases irmãs:
 leases vivos phase IN ('review', 'plan_review') somam em review_count, regidos por
 limite_revisoes E pelo limite_execucao_total compartilhado. Saturação gera capacity_wait
-durável com phase 'plan_review' (ENUM ampliado pela migration 0152_capacity_wait_phase_plan_review.sql;
+durável com phase 'plan_review' (ENUM ampliado pela migration 0154_capacity_wait_phase_plan_review.sql;
 espera retomada level-triggered quando um lease expira — a varredura canônica
 ActiveExecutionSweeper recolhe plan_review vencidos junto dos demais reviewers,
 SELECT+DELETE+wake na mesma transação).
@@ -81,7 +81,7 @@ SELECT+DELETE+wake na mesma transação).
 
 - `motor-v3/test/review-capacity-gate-1979.test.ts` — lease vivo phase='plan_review' ocupa vaga em limite_revisoes e no limite_execucao_total; release devolve a vaga; SQL de review_count é IN ('review','plan_review').
 - `motor-v3/test/orphan-capacity-review-wait-resume.test.ts` — varredura canônica: leases 'plan_review' vencidos são removidos por ActiveExecutionSweeper na MESMA transação do wake dos waiters (SELECT+DELETE+wake), padrão idêntico à regra 'review'.
-- Migration `migrations/0152_capacity_wait_phase_plan_review.sql` + journal idx 153 ampliam o ENUM capacity_wait_phase com 'plan_review' (espera durável, espelho de 0125); rollback documentado no header.
+- Migration `migrations/0154_capacity_wait_phase_plan_review.sql` + journal idx 153 ampliam o ENUM capacity_wait_phase com 'plan_review' (espera durável, espelho de 0125); rollback documentado no header.
 
 ## 5. Escalada do runner (tentativas pós-falha) — task-p2-1240
 

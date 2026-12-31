@@ -8,7 +8,7 @@
  *
  * O que esta suíte trava (critérios de aceite da subtarefa):
  *  1. `materializeDraftForExecution` persiste TODAS as colunas de auditoria da
- *     migration 0155 (diff_json, subtarefas_antes/depois, skip_assinatura,
+ *     migration 0157 (diff_json, subtarefas_antes/depois, skip_assinatura,
  *     duracao_ms, prompt_execucao_id) junto aos campos 0153, com o guard
  *     `veredito IS NULL` (nunca reabre parecer gravado);
  *  2. chat da tarefa: 1 mensagem `role='assistant'` em `alterado`, 0 em
@@ -42,9 +42,9 @@ import {
 } from './mysql-regression-support.js'
 
 const env = resolveMotorMySqlEnv()
-const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0154_subtarefas_task_plan_review_id.sql', import.meta.url))
-const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews_auditoria_diff.sql', import.meta.url))
+const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
+const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
 
 // DDLs fiéis às irmãs (persistAnalysis grava chat do analista; o fato canônico
 // da revisão vive em tarefa_eventos — mesma forma de block-wait-cancel-realtime).
@@ -136,7 +136,7 @@ const PLANO_ANALISTA = {
   },
 } as unknown as Extract<AnalysisOutcome, { kind: 'plan' }>
 
-/** Candidato no contrato snake_case do revisor (migration 0150). */
+/** Candidato no contrato snake_case do revisor (migration 0152). */
 type Candidato = { subtarefas: Array<Record<string, unknown>>; requirements: Array<{ id: string; description: string }>; coverage: Array<Record<string, unknown>>; estrategia: string; resumo_alteracoes: string }
 
 function candidato(mutar?: (plan: Candidato) => void): Candidato {

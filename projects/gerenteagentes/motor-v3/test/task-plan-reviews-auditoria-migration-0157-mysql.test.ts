@@ -1,12 +1,12 @@
 // @vitest-environment node
 // ---------------------------------------------------------------------------
 // plano-review-4-auditoria-metricas / subtarefa 2496 — regressão da migration
-// `0155_task_plan_reviews_auditoria_diff` (campos de auditoria/diff na tabela
+// `0157_task_plan_reviews_auditoria_diff` (campos de auditoria/diff na tabela
 // EXISTENTE `task_plan_reviews`, criada pela 0153).
 //
 // SUÍTE DE AMBIENTE: a metade MySQL roda contra servidor REAL do motor
 // (database scratch isolada; falha alto sem MySQL — sem skip silencioso),
-// mesmo padrão de `task-plan-reviews-migration-0153-mysql.test.ts` e
+// mesmo padrão de `task-plan-reviews-migration-0155-mysql.test.ts` e
 // `correcao-origem-propagacoes-migration-0149-mysql.test.ts`. A metade
 // estática (arquivo + journal + watermark) não depende de ambiente e fica em
 // describe próprio.
@@ -22,7 +22,7 @@
 //  - idempotência (critério de aceite): reaplicar a 0155 pela segunda vez é
 //    no-op — schema byte-a-byte idêntico (fingerprint de colunas + índices),
 //    dados preservados, sem erro;
-//  - journal: entrada idx 156, tag `0155_task_plan_reviews_auditoria_diff`,
+//  - journal: entrada idx 158, tag `0157_task_plan_reviews_auditoria_diff`,
 //    `when`=1798656485000 estritamente maior que o da 0154 E acima do
 //    watermark do motor-v3/drizzle (lição bloqueio 5385 / task-p2-989);
 //  - as colunas novas aceitam o round-trip dos dados de auditoria
@@ -41,12 +41,12 @@ import {
   type MotorMySqlEnv,
 } from './mysql-regression-support.js'
 
-const MIGRATION_0153_FILE = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0155_FILE = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews_auditoria_diff.sql', import.meta.url))
+const MIGRATION_0153_FILE = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0155_FILE = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
 const JOURNAL_FILE = fileURLToPath(new URL('../../migrations/meta/_journal.json', import.meta.url))
 const MOTOR_V3_JOURNAL_FILE = fileURLToPath(new URL('../../motor-v3/drizzle/migrations/meta/_journal.json', import.meta.url))
 const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url))
-const TAG = '0155_task_plan_reviews_auditoria_diff'
+const TAG = '0157_task_plan_reviews_auditoria_diff'
 const TABLE = 'task_plan_reviews'
 const INDEX = 'idx_task_plan_reviews_criado_veredito'
 
@@ -160,17 +160,17 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     const entries = journal.entries
     const mine = entries.filter(e => e.tag === TAG)
     expect(mine).toHaveLength(1)
-    expect(mine[0]).toMatchObject({ idx: 156, tag: TAG, version: '5', when: 1798656485000, breakpoints: true })
+    expect(mine[0]).toMatchObject({ idx: 158, tag: TAG, version: '5', when: 1798656485000, breakpoints: true })
     expect(mine[0].idx).toBe(entries.indexOf(mine[0]))
     const prev = entries[entries.indexOf(mine[0]) - 1]!
-    expect(prev.tag).toBe('0154_subtarefas_task_plan_review_id')
+    expect(prev.tag).toBe('0156_subtarefas_task_plan_review_id')
     // `when` estritamente maior que o da 0154 (exigência do aceite).
     expect(mine[0].when).toBeGreaterThan(prev.when)
     expect(entries.every((e, i) => i === 0 || e.when > entries[i - 1]!.when)).toBe(true)
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0155_'))).toEqual([`${TAG}.sql`])
+    expect(files.filter(f => f.startsWith('0157_'))).toEqual([`${TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }

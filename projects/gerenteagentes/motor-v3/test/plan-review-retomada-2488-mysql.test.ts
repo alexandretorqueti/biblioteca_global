@@ -40,11 +40,11 @@ import {
 } from './mysql-regression-support.js'
 
 const env = resolveMotorMySqlEnv()
-const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0154_subtarefas_task_plan_review_id.sql', import.meta.url))
+const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
 // task-p2-1402/2498 — a materialização grava agora as colunas de auditoria e o
 // fato canônico (tarefa_eventos); 0155 + DDL de eventos entram no scratch.
-const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews_auditoria_diff.sql', import.meta.url))
+const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
 
 const TASK_EVENTS_DDL = `CREATE TABLE IF NOT EXISTS \`tarefa_eventos\` (
   \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,

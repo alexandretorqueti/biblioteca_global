@@ -19,7 +19,7 @@ import {
 /**
  * task-p2-1403 (funcionalidade revisao-de-plano-analista), subtarefa 2517 —
  * `persistAnalysis` com `opts.planReviewEnabled === false` (flag por projeto da
- * migration 0156) segue o caminho PRÉ-FUNCIONALIDADE: materialização direta das
+ * migration 0158) segue o caminho PRÉ-FUNCIONALIDADE: materialização direta das
  * subtarefas do analista na MESMA transação, ZERO linhas em `task_plan_reviews`,
  * zero eventos plan_review_*. SUÍTE DE AMBIENTE: MySQL real (database scratch
  * isolada; falha alto sem MySQL — sem skip silencioso), mesmo padrão de
@@ -44,9 +44,9 @@ import {
  */
 
 const env = resolveMotorMySqlEnv()
-const MIGRATION_0153_FILE = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0154_FILE = fileURLToPath(new URL('../../migrations/0154_subtarefas_task_plan_review_id.sql', import.meta.url))
-const MIGRATION_0156_FILE = fileURLToPath(new URL('../../migrations/0156_plan_review_enabled.sql', import.meta.url))
+const MIGRATION_0153_FILE = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0154_FILE = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
+const MIGRATION_0156_FILE = fileURLToPath(new URL('../../migrations/0158_plan_review_enabled.sql', import.meta.url))
 const PMC_DDL = `CREATE TABLE \`projeto_motor_config\` (
   \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
   \`projeto_id\` bigint unsigned NOT NULL,

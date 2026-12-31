@@ -31,6 +31,17 @@ export type FailureSignature =
   | 'run_timeout'
   /** Falha atribuível ao provedor/modelo: 429/5xx/overloaded/conexão. */
   | 'provider_unavailable'
+  /**
+   * Extensões de parede esgotadas (R1 — tarefa hardening
+   * verificacao-pos-deploy): o pós-deploy esperou sessão viva com progresso
+   * renovando o deadline até o teto `budget_extends`
+   * (MOTOR_POSTDEPLOY_WALL_EXTENDS, default 3) e o teto acabou. Bloqueio
+   * HONESTO e nomeado — nunca uma sentença 'session_died' silenciosa/falsa.
+   * NÃO derivada de texto (não participa de classifyFailureSignature nem de
+   * BUDGET_SIGNATURES): é emitida apenas pelo PostDeployVerifier no ponto de
+   * exaustão das extensões.
+   */
+  | 'postdeploy_wall_exhausted'
   /** Sem assinatura reconhecível — comportamento histórico conservador. */
   | 'unknown'
 
@@ -171,6 +182,7 @@ export function failureSignatureLabel(signature: FailureSignature): string {
     case 'output_limit': return 'resposta cortada pelo limite de tokens de saída'
     case 'run_timeout': return 'timeout de run do Gateway com sessão em atividade'
     case 'provider_unavailable': return 'indisponibilidade do provedor/modelo'
+    case 'postdeploy_wall_exhausted': return 'extensões de espera de parede esgotadas (teto budget_extends) — bloqueio honesto pós-deploy'
     case 'unknown': return 'término não classificado'
   }
 }

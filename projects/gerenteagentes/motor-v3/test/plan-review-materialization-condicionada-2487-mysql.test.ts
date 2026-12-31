@@ -43,10 +43,10 @@ import {
 } from './mysql-regression-support.js'
 
 const env = resolveMotorMySqlEnv()
-const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0154_subtarefas_task_plan_review_id.sql', import.meta.url))
+const MIGRATION_0153 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0154 = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
 // task-p2-1402/2498 — colunas de auditoria gravadas/lidas pela materialização.
-const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews_auditoria_diff.sql', import.meta.url))
+const MIGRATION_0155 = fileURLToPath(new URL('../../migrations/0157_task_plan_reviews_auditoria_diff.sql', import.meta.url))
 
 /**
  * DDL mínimo fiel das tabelas que o claim DEV canônico lê (SHOW CREATE TABLE na
@@ -197,7 +197,7 @@ const PLANO_ANALISTA = {
   },
 } as unknown as Extract<AnalysisOutcome, { kind: 'plan' }>
 
-/** Candidato no contrato snake_case do revisor (migration 0150). */
+/** Candidato no contrato snake_case do revisor (migration 0152). */
 type Candidato = { subtarefas: Array<Record<string, unknown>>; requirements: Array<{ id: string; description: string }>; coverage: Array<Record<string, unknown>>; estrategia: string; resumo_alteracoes: string }
 
 function candidato(mutar?: (plan: Candidato) => void): Candidato {

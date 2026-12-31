@@ -12,6 +12,8 @@
  *
  * Taxonomia compartilhada (fonte única, sem regex duplicada): erros transitórios via `isTransientConsoleError`, ausência da sessão via `isSessionNotFoundError`, assinatura textual via `classifyFailureSignature`. A sonda é pura e stateless por chamada; o contador de falhas consecutivas vive na instância (`createPostDeploySessionProbe`) para que os callers das subtarefas 2-4 compartilhem a MESMA contagem por sessão sondada.
  *
+ * ⚠️ PRECEDÊNCIA DO AGENTID (R4, hardening pós-deploy / incidente 29-12 task-p2-1385): esta sonda NÃO deriva agentId — quem chama deve passar o agente REAL extraído da sessionKey (`agent:<agentId>:<restante>`), pois o describe do Gateway é keyed por key+agentId e um agentId errado gera 404 FALSO contra uma sessão viva. Em `PostDeployVerifier` a resolução canônica é `resolveAgentIdFromSessionKey(sessionKey, tasks[].agent_id || 'biblioteca-global')`: a CHAVE VENCE o registro da tarefa; os fallbacks só se aplicam quando a key não carrega o padrão. Cache key interna = `sessionKey|agentId`, então sondar a mesma sessão com agentIds diferentes cria estados distintos de contador.
+ *
  * Precedência determinística do describe bem-sucedido: sinal de run ativo (`laneBusy`/`activity.fingerprint`) ⇒ `alive` SEMPRE vence (R1: nunca decidir por cima de sessão viva, ainda que o payload traga `isComplete` obsoleto); terminal (`isComplete`/`isFailed`) com resposta ⇒ `done`; terminal sem resposta ⇒ `dead`; não-terminal sem nenhum sinal ⇒ `unknown` — ambiguidade jamais vira morte nem veredito obsoleto.
  */
 
@@ -21,11 +23,21 @@ import { classifyFailureSignature } from './failureSignature.js'
 /** Status classificado da sessão pós-deploy no Gateway. */
 export type PostDeploySessionProbeStatus = 'alive' | 'done' | 'dead' | 'unknown'
 
-/** Sessão alvo da sondagem — mesma forma usada pelos clientes Console existentes. */
+/**
+ * Sessão alvo da sondagem — mesma forma usada pelos clientes Console existentes.
+ *
+ * ⚠️ PRECEDÊNCIA DO AGENTID (R4, hardening pós-deploy / incidente 29-12 task-p2-1385):
+ * o describe do Gateway é keyed por `sessionKey` + `agentId`, e a sessão vive no agente REAL
+ * apontado pela própria chave (`agent:<agentId>:<restante>`). Um agentId errado gera 404 FALSO
+ * contra uma sessão viva — exatamente a classe de bug deste requisito. Por isso:
+ * - O chamador DEVE derivar `agentId` da sessionKey antes de montar este target (em motor-v3: `resolveAgentIdFromSessionKey(sessionKey, tasks[].agent_id || 'biblioteca-global')`). A CHAVE VENCE o registro da tarefa; os fallbacks só se aplicam quando a key não carrega o padrão `agent:`.
+ * - Esta sonda NÃO deriva nem reescreve agentId: ela consome o que o chamador passou, para manter a decisão num único ponto e auditável.
+ */
 export interface PostDeploySessionTarget {
   /** sessionId do registro local; pode ser '' quando só a key é conhecida (describe é keyed por sessionKey+agentId). */
   sessionId?: string
   sessionKey: string
+  /** Agente REAL da sessão — preferencialmente extraído do prefixo `agent:<id>:` da sessionKey (ver nota R4 acima). */
   agentId: string
 }
 
@@ -60,6 +72,24 @@ export interface PostDeploySessionProbeResult {
   reason: string
   /** true quando a decisão veio de erro transitório ainda não confirmado por falhas consecutivas. */
   transient?: boolean | undefined
+  /**
+   * Sinal de progresso observado nesta sondagem (R1 — tarefa
+   * hardening verificacao-pos-deploy): fingerprint da atividade (+
+   * repeatedToolCalls) reportado pelo describe, ou null quando o describe não
+   * trouxe atividade comparável. Presente somente em sondagens com describe
+   * bem-sucedido.
+   */
+  progressSignal?: string | null
+  /**
+   * R1: true quando há sinal de run ativo AGORA E o sinal difere da última
+   * sondagem da MESMA sessão (chave sessionKey+agentId) — ou quando não há
+   * baseline anterior (a própria vivência observada neste ponto de decisão é a
+   * evidência nova). False = sessão viva mas SEM progresso observável desde a
+   * última sondagem (ou describe não comparável): quem decide por este campo
+   * (ex.: extensão de deadline em parede de timeout) NÃO deve tratá-lo como
+   * progresso. Presente somente em sondagens com describe bem-sucedido.
+   */
+  progressedSinceLastProbe?: boolean
 }
 
 export interface CreatePostDeploySessionProbeOptions {
@@ -73,11 +103,18 @@ export interface CreatePostDeploySessionProbeOptions {
 interface ProbeState {
   consecutiveUnknownFailures: number
   lastObservedAt: number | null
+  /**
+   * Baseline de progresso (R1): fingerprint(+repeatedToolCalls) da última
+   * sondagem bem-sucedida. `hasBaseline=false` = primeira observação da
+   * sessão nesta instância (sem comparação possível).
+   */
+  hasBaseline: boolean
+  lastProgressSignal: string | null
 }
 
 const DEFAULT_DEAD_AFTER_CONSECUTIVE_FAILURES = 3
 
-/** Normaliza a chave do contador (mesma entrada ⇒ mesma chave, independente de campos extras). */
+/** Normaliza a chave do contador (mesma entrada ⇒ mesma chave, independente de campos extras). ⚠️ R4: quem chama deve derivar agentId DA CHAVE (`resolveAgentIdFromSessionKey`) antes de montar o target — uma mesma sessão viva sondada por duas portas diferentes cria dois estados independentes aqui, preservando a contagem por porta. */
 function probeStateKey(target: PostDeploySessionTarget): string {
   return `${target.sessionKey ?? ''}|${target.agentId ?? ''}`
 }
@@ -96,6 +133,22 @@ function hasActiveRunSignal(status: PostDeploySessionDescribeStatus): boolean {
 }
 
 /**
+ * Sinal de progresso comparável (R1): fingerprint da atividade + contagem de
+ * tool-calls repetidos, normalizados em texto estável. null quando o describe
+ * não trouxe atividade comparável (só laneBusy, ou nada) — nesse caso a
+ * comparação de progresso não tem o que contrastar e `progressedSinceLastProbe`
+ * decide pela ausência/presença de baseline.
+ */
+function progressSignalOf(status: PostDeploySessionDescribeStatus): string | null {
+  const activity = status.activity
+  if (!activity) return null
+  const fingerprint = typeof activity.fingerprint === 'string' ? activity.fingerprint.trim() : ''
+  const repeated = Number.isFinite(activity.repeatedToolCalls) ? Number(activity.repeatedToolCalls) : 0
+  if (!fingerprint && repeated === 0) return null
+  return `${fingerprint}|r${repeated}`
+}
+
+/**
  * Cria a sonda canônica de vivência da sessão pós-deploy. A instância mantém o contador de falhas consecutivas POR SESSÃO — os callers das subtarefas 2-4 devem compartilhar uma única instância por alvo para que "falha consecutiva confirmada" tenha semântica real entre ciclos de renew/boot-sweep.
  */
 export function createPostDeploySessionProbe(options: CreatePostDeploySessionProbeOptions) {
@@ -106,7 +159,7 @@ export function createPostDeploySessionProbe(options: CreatePostDeploySessionPro
     const key = probeStateKey(target)
     let state = states.get(key)
     if (!state) {
-      state = { consecutiveUnknownFailures: 0, lastObservedAt: null }
+      state = { consecutiveUnknownFailures: 0, lastObservedAt: null, hasBaseline: false, lastProgressSignal: null }
       states.set(key, state)
     }
     return state
@@ -172,27 +225,40 @@ export function createPostDeploySessionProbe(options: CreatePostDeploySessionPro
     state.consecutiveUnknownFailures = 0
     state.lastObservedAt = observedAt
 
+    // R1 (hardening verificacao-pos-deploy): comparação de progresso vs a
+    // última sondagem da MESMA sessão. Sinal = fingerprint(+repeatedToolCalls);
+    // sem baseline (primeira observação), a própria vivência no ponto de
+    // decisão já é evidência nova. A baseline é atualizada em TODA sondagem
+    // bem-sucedida (não só nas alive): progresso se mede contra a observação
+    // anterior real, qualquer que tenha sido o status dela.
+    const progressSignal = progressSignalOf(status)
+    const runSignalNow = hasActiveRunSignal(status)
+    const progressed = runSignalNow && (!state.hasBaseline || progressSignal !== state.lastProgressSignal)
+    state.hasBaseline = true
+    state.lastProgressSignal = progressSignal
+    const progressFields = { progressSignal, progressedSinceLastProbe: progressed }
+
     // 1) Run em andamento / lane ocupada ⇒ ALIVE tem precedência absoluta sobre done/dead: nunca liberar a lane por cima de sessão viva (R1 explícito — linha congelada + sessão running = dono morto mas trabalho vivo; renovar/adotar lease). O sinal positivo vence até um `isComplete` obsoleto no mesmo payload.
-    if (hasActiveRunSignal(status)) {
-      return { status: 'alive', target, observedAt, reason: 'run_em_andamento_ou_lane_ocupada' }
+    if (runSignalNow) {
+      return { status: 'alive', target, observedAt, reason: 'run_em_andamento_ou_lane_ocupada', ...progressFields }
     }
 
     const terminal = status.isComplete === true || status.isFailed === true
 
     // 2) Não-terminal sem nenhum sinal de run ativo: sessão EXISTE no Gateway mas não há evidência de vida nem de término. Ambiguidade ⇒ `unknown` — nunca `dead` (R1 proíbe zumbificar sem 404/terminal confirmado) e nunca `done` com texto obsoleto de run anterior.
     if (!terminal) {
-      return { status: 'unknown', target, observedAt, reason: 'sessao_existe_sem_run_ativo_nem_terminal' }
+      return { status: 'unknown', target, observedAt, reason: 'sessao_existe_sem_run_ativo_nem_terminal', ...progressFields }
     }
 
     // 3) Terminal COM resposta disponível ⇒ DONE (consumidor coleta o veredito aqui mesmo; evita perder trabalho como no incidente deploy-877ea479). lastResponse vazia em terminal não é veredito recuperável — cai na regra 4.
     const responseText = typeof status.lastResponse === 'string' ? status.lastResponse.trim() : ''
     if (responseText.length > 0) {
-      return { status: 'done', target, observedAt, reason: 'terminal_com_veredito_disponivel', lastResponse: status.lastResponse as string | undefined, failureSignature: classifyFailureSignature({ text: evidenceText(status), finishReason: status.finishReason ?? null }) }
+      return { status: 'done', target, observedAt, reason: 'terminal_com_veredito_disponivel', lastResponse: status.lastResponse as string | undefined, failureSignature: classifyFailureSignature({ text: evidenceText(status), finishReason: status.finishReason ?? null }), ...progressFields }
     }
 
     // 4) Terminal SEM veredito/resposta ⇒ DEAD (sessão inexistente funcionalmente para o pós-deploy). Assinatura textual quando houver evidência de parede física.
     const terminalSignature = classifyFailureSignature({ text: evidenceText(status), finishReason: status.finishReason ?? null })
-    return { status: 'dead', target, observedAt, reason: 'terminal_sem_veredito', failureSignature: terminalSignature }
+    return { status: 'dead', target, observedAt, reason: 'terminal_sem_veredito', failureSignature: terminalSignature, ...progressFields }
   }
 
   return { probe, forget }
