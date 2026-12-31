@@ -1301,6 +1301,7 @@ export class GerenteAgentesService {
       testRecovery: 'test_recovery_attempts',
       errorSolutions: 'motor_error_solutions',
       solutionApplications: 'motor_solution_applications',
+      deploy_batches: 'deploy_batches',
     };
     const nomeTabela = tabelas[tabela];
     if (!nomeTabela) throw new BadRequestException('Tabela do Motor v3 inválida');
