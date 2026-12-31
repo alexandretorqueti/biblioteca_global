@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto'
 import type { AnalystConsole, AnalystSession } from './ConsoleAnalystRunner.js'
-import { COMPACTION_PATTERN } from '../shared/failureSignature.js'
+import {
+  COMPACTION_PATTERN,
+  RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT,
+} from '../shared/failureSignature.js'
 
 const DEFAULT_STALE_FAILED_GRACE_MS = 60_000
 
@@ -166,16 +169,24 @@ export class ConsoleHttpApi implements AnalystConsole {
       // O Console por vezes expõe apenas status=failed. O histórico pode trazer
       // o detalhe do provedor ou apenas uma falha genérica com stopReason=error.
       const detail = this.failureText(status.error) ?? this.failureText(status.failure) ?? this.failureText(status.details)
-      const specificError = this.stringValue(assistant?.errorMessage)
+      // Fantasma A / desvio 1+2 da tarefa task-p2-1439: a evidência EXPLÍCITA de
+      // erro é calculada ANTES de qualquer fallback sintético — e sem ele, nunca.
+      // Antes deste reordenamento o bloco caía em `SESSION_FAILED:${content}`
+      // sempre que `stopReason='error'`, tornando specificError truthy por
+      // construção e matando o resgate isInterruptedWithoutAnswer abaixo (não
+      // era edge case). Ordem agora: primeiro a evidência real do provedor;
+      // só na ausência dela um run terminado com saída parcial vira parede
+      // nomeada (`run_interrupted_with_partial_output`), preservada no estado
+      // completo para quem rotula/classifica conhecer o mesmo valor
+      // (precedente c6e66bd7/subtarefa 2134; token já reconhecido pelo
+      // RUN_TERMINATION_EVIDENCE/BUDGET_SIGNATURES em failureSignature.ts).
+      const providerEvidence = this.stringValue(assistant?.errorMessage)
         ?? this.stringValue(assistant?.errorCode)
         ?? this.stringValue(assistant?.errorType)
         ?? this.stringValue(status.errorCode)
         ?? this.stringValue(status.errorMessage)
         ?? this.stringValue(status.message)
         ?? detail
-        ?? (assistant?.stopReason === 'error'
-          ? `SESSION_FAILED: ${this.stringValue(assistant.content) ?? 'falha antes de produzir resposta'}`
-          : undefined)
       // Parada recuperável por interrupção do run (incidente s1635/tarefa 1138,
       // 2026-11-28): restart forçado do Gateway aborta o run ativo no meio do
       // trabalho — o describe expõe `abortedLastRun` — e turno que estoura o
@@ -186,11 +197,23 @@ export class ConsoleHttpApi implements AnalystConsole {
       // protocolo de continuação na MESMA sessão (mesmo tratamento do `timeout`
       // recuperável, incidente task-p2-1067), sem consumir tentativa da cadeia.
       // O teto de nudges do chamador (maxNoAnswerNudges) limita o ciclo.
-      if (!specificError && this.isInterruptedWithoutAnswer(status.abortedLastRun, marker, failureFromCurrentRun, messages)) {
+      if (!providerEvidence && this.isInterruptedWithoutAnswer(status.abortedLastRun, marker, failureFromCurrentRun, messages)) {
         this.pendingResponses.delete(this.sessionKey(session))
-        return { isComplete: true }
+        // Saída parcial preservada como evidência estruturada do próprio run:
+        // o consumidor classifica via classifyFailureSignature e roteia a
+        // continuação na MESMA sessão (o teto de nudges maxNoAnswerNudges do
+        // chamador limita o ciclo; sem este token o caso viraria 'unknown').
+        return { isComplete: true, lastRunError: RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT }
       }
-      const error = specificError
+      // Sem erro explícito de provedor E stopReason='error': falha genérica com
+      // texto parcial — devolve como parada recuperável com a assinatura de
+      // parede canônica em vez de sintetizar `SESSION_FAILED:`. O conteúdo é
+      // preservado no estado completo para auditoria/classificação.
+      if (!providerEvidence && assistant?.stopReason === 'error') {
+        this.pendingResponses.delete(this.sessionKey(session))
+        return { isComplete: true, lastRunError: `${RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT}: ${this.stringValue(assistant.content) ?? 'falha antes de produzir resposta'}` }
+      }
+      const error = providerEvidence
         ?? `Sessão do Console terminou com status ${String(status.status ?? status.state ?? 'failed')}`
       this.pendingResponses.delete(this.sessionKey(session))
       return { isComplete: false, isFailed: true, error: error.slice(0, 800) }
