@@ -1,5 +1,6 @@
 import type { RowDataPacket } from 'mysql2/promise'
 import type { SqlQueryable } from './DerivedTaskStatus.js'
+import type { UrgentDrainWaitProjection } from './UrgentDrainWaitVisibility.js'
 
 /**
  * Visibilidade de espera por capacidade nos endpoints HTTP do motor
@@ -93,13 +94,25 @@ export interface ByStatusPayload {
   capacityWaitVisible: boolean
 }
 
-/** Monta o payload de GET /api/motor/tasks/by-status (função pura — testável sem HTTP). */
-export function buildByStatusPayload(executions: unknown[], capacityWaitQueue: CapacityWaitQueueEntry[]): ByStatusPayload {
-  return {
+/** Monta o payload de GET /api/motor/tasks/by-status (função pura — testável sem HTTP).
+ *
+ * task-p2-1450/2621 (subtarefa 1): `urgentDrainWaits` é campo ADITIVO opcional
+ * com a projeção "aguardando tarefa urgente" derivada do lock de dreno por
+ * urgente viva (`fetchAwaitingUrgentWait`). Consumidores antigos não veem nada
+ * mudar; quem passar null/omitir mantém o payload legado idêntico. A fila e o
+ * badge existentes NÃO mudam.
+ */
+export function buildByStatusPayload(
+  executions: unknown[],
+  capacityWaitQueue: CapacityWaitQueueEntry[],
+  urgentDrainWaits?: UrgentDrainWaitProjection[] | null,
+): ByStatusPayload & { urgentDrainWaits?: UrgentDrainWaitProjection[] } {
+  const base = {
     executions,
     capacityWaitQueue,
     capacityWaitVisible: capacityWaitQueue.length > 0,
   }
+  return Array.isArray(urgentDrainWaits) && urgentDrainWaits.length > 0 ? { ...base, urgentDrainWaits } : base
 }
 
 /** Lista level-triggered das tarefas hoje em espera de capacidade (fila visível do by-status). */

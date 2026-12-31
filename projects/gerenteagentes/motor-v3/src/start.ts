@@ -51,6 +51,8 @@ import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderMode
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
 import { buildByStatusPayload, fetchCapacityWaitingTasks } from './status/CapacityWaitVisibility.js'
+import type { UrgentLockLifeReader } from './status/UrgentDrainWaitVisibility.js'
+import { fetchAwaitingUrgentWait } from './status/UrgentDrainWaitVisibility.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
@@ -339,6 +341,8 @@ async function start() {
   // (trilha, nunca exceção) se o catálogo chamar fora de um runtime com fila.
   let deployRepositoryForPrimitives: DeployPrimitiveRepository | null = null
   registerDeployPrimitives(executor, { getRepository: () => deployRepositoryForPrimitives })
+  // task-p2-1450 caso 1420 (subtarefa 1): holder late-bound do critério de vida da lane urgente para a projeção `awaiting_urgent_task` no by-status (mesmo padrão D4a acima) — o repositório só nasce junto da fila.
+  let urgentLockLifeHolder: UrgentLockLifeReader | null = null
   // D1/D2 (subtarefa 2151): primitivas de capacidade/orçamento. A de provider é
   // autocontida (reentra no writer canônico com a conexão do claim, levada no
   // metadata); a de orçamento precisa do repositório DEV, que só nasce junto da
@@ -705,6 +709,7 @@ async function start() {
       governedFailure: governedFailureHandler,
     })
     deployRepositoryForPrimitives = deployRepository
+    urgentLockLifeHolder = deployRepository
     // task-p2-1398 subtarefa 3 — revisor de plano do analista (porta opcional
     // do coordinator). Espelho do wiring dos runners existentes:
     // ConsoleHttpApi compartilhado + pool real + resolver gerenciado de
@@ -1950,8 +1955,10 @@ async function start() {
         // alterar o status derivado: quem deriva estado continua sendo
         // DerivedTaskStatusResolver.
         const capacityWaitQueue = await fetchCapacityWaitingTasks(pool)
+        // task-p2-1450 caso 1420 (subtarefa 1): motivo visível "aguardando tarefa urgente" quando a fila de retenção por dreno coincide com lock segurado por URGENTE VIVA. Campo aditivo do payload; level-triggered — some sozinho ao liberar o lock.
+        const urgentDrainWaits = await fetchAwaitingUrgentWait(pool as never, urgentLockLifeHolder)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(buildByStatusPayload(executions, capacityWaitQueue)))
+        res.end(JSON.stringify(buildByStatusPayload(executions, capacityWaitQueue, urgentDrainWaits)))
         return
       }
       
