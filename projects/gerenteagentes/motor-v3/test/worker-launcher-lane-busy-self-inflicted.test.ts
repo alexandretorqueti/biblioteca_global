@@ -134,4 +134,34 @@ describe('WorkerLauncher — parede auto-infligida pós-injeção em lane ocupad
       expect.objectContaining({ branch: 'handoff', signature: 'run_interrupted_with_partial_output' }),
     ) // assinatura persistida em motor_agent_sessions (desvio 6f)
   })
+
+  it('sendMessage diferido por lane ocupada em DEV com handoffSessionOnTimeout devolve sessionHandedOff=true (contexto e comando)', async () => {
+    mockContext.sessionKind = 'dev' as PrimitiveContext['sessionKind']
+    mockContext.onFailureSignaturePersist = vi.fn()
+    mocks.sendMessage.handler.mockResolvedValue({ success: false, error: DEFERRED })
+
+    // 1) Comando principal
+    const mainResult = await buildLauncher({ handoffSessionOnTimeout: true }).executeTask(
+      mockContext,
+      'Tarefa dev comum',
+      ['m-a'],
+      onModelFailure,
+    )
+    expect(mainResult.success).toBe(false)
+    expect(mainResult.sessionHandedOff).toBe(true)
+    expect(mainResult.laneBusySelfInflicted?.error).toContain('[LANE_BUSY_DEFERRED]')
+    expect(onModelFailure).not.toHaveBeenCalled()
+
+    // 2) Envio de contexto longo (DevelopmentPrompt com context)
+    const ctxResult = await buildLauncher({ handoffSessionOnTimeout: true }).executeTask(
+      mockContext,
+      { context: 'Contexto extenso da subtarefa', header: 'Implemente X' },
+      ['m-a'],
+      onModelFailure,
+    )
+    expect(ctxResult.success).toBe(false)
+    expect(ctxResult.sessionHandedOff).toBe(true)
+    expect(ctxResult.laneBusySelfInflicted?.error).toContain('[LANE_BUSY_DEFERRED]')
+    expect(onModelFailure).not.toHaveBeenCalled()
+  })
 })

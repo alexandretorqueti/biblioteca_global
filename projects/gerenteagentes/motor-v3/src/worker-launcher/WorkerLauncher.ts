@@ -434,6 +434,8 @@ export class WorkerLauncher {
       onFeatureFixExhausted: config.onFeatureFixExhausted,
       onReviewAttempt: config.onReviewAttempt,
       loopGuards: config.loopGuards,
+      releaseLocalOwnership: config.releaseLocalOwnership,
+      onSupersededPreviousSession: config.onSupersededPreviousSession,
     }
   }
 
@@ -1049,10 +1051,30 @@ export class WorkerLauncher {
         if (!probeResult.canProceed) {
           // Lane ocupada: NUNCA criar segunda sessão concorrente sobre a mesma execução
           // (padrão-evidência: sessões 914/915 e despacho duplicado da sub #2513).
-          // Frente C: persistir supersede com assinatura NEUTRA é melhor esforço —
-          // nunca bloqueia o handoff nem conta como falha de modelo.
+          // Quando o launcher suporta handoff (DEV / baseline_fix), prefere entregar a
+          // sessão VIVA ao reconciliador em vez de abortar trabalho em andamento — e
+          // NÃO fecha o registro no banco como superseded (a linha precisa continuar
+          // `active` para o DevelopmentSessionRecoveryReconciler acompanhá-la).
+          if (this.config.handoffSessionOnTimeout) {
+            this.config.releaseLocalOwnership?.(previousSessionId)
+            context.logger?.warn('[WorkerLauncher] Sessão anterior ainda está ativa no Gateway na troca de modelo; transferindo ao reconciliador em vez de abortar/abrir sessão concorrente', {
+              previousSessionId,
+              candidateModel: model ?? null,
+              attempt: attempts + 1,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: `Sessão anterior com run ativo durante escalada para ${model ?? '?'}; retomada transferida ao reconciliador`,
+              sessionHandedOff: true,
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          // Sem handoff (Monitor/Pós-deploy): tenta abort preventivo via adapter
+          // aguardando aborted===true; se o abort não for confirmado, recua para
+          // handoff seguro sem criar segunda sessão concorrente.
           try { this.config.onSupersededPreviousSession?.({ sessionId: previousSessionId }) } catch {}
-          // Opção (ii): abort preventivo via adapter quando disponível; aguarda aborted===true.
           let abortOk = false
           const maybeAbort = (context.consoleApi as { abortSession?: unknown } | undefined)?.abortSession
           if (typeof maybeAbort === 'function') {
@@ -1062,7 +1084,6 @@ export class WorkerLauncher {
             } catch { /* abort não confirmado ⇒ cai no handoff abaixo */ }
           }
           if (!abortOk) {
-            // Opção (i)/fallback: handoff ao reconciliador — entrega posse sem encerrar.
             this.config.releaseLocalOwnership?.(previousSessionId)
             context.logger?.warn('[WorkerLauncher] Sessão anterior com run ativo na troca de modelo; handoff/abort registrados, nenhuma sessão concorrente aberta', {
               previousSessionId,
@@ -1199,14 +1220,17 @@ export class WorkerLauncher {
                   }))
                 } catch { /* melhor esforço: falha na persistência nunca conta como falha */ }
               }
+              const handedOff = Boolean(context.sessionId && this.config.handoffSessionOnTimeout)
               context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-injeção em sessão ocupada; handoff/reconciliador sem consumo de tentativa nem falha de modelo', {
                 attempts,
                 sessionId: context.sessionId ?? null,
                 signature: TAKEOVER_SIGNATURE,
                 kind: context.sessionKind ?? 'dev/monitor',
+                handedOff,
               })
               return {
                 success: false,
+                ...(handedOff ? { sessionHandedOff: true } : {}),
                 attempts,
                 error: lastError,
                 ...(model ? { model } : {}),
@@ -1253,14 +1277,17 @@ export class WorkerLauncher {
                 }))
               } catch { /* melhor esforço: persistência de assinatura nunca altera a execução */ }
             }
+            const handedOff = Boolean(context.sessionId && this.config.handoffSessionOnTimeout)
             context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-envio em sessão ocupada; handoff/reconciliador sem consumo de tentativa nem falha de modelo', {
               attempts,
               sessionId: context.sessionId ?? null,
               signature: TAKEOVER_SIGNATURE,
               kind: context.sessionKind ?? 'dev/monitor',
+              handedOff,
             })
             return {
               success: false,
+              ...(handedOff ? { sessionHandedOff: true } : {}),
               attempts,
               error: lastError,
               ...(model ? { model } : {}),

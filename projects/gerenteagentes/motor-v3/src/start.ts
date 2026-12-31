@@ -84,7 +84,7 @@ import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { classifyAnalysisSessionFailure } from './shared/analysisSessionFailureClassification.js'
-import { classifyFailureSignature, isBudgetFailureSignature, isSessionTakeoverError } from './shared/failureSignature.js'
+import { classifyFailureSignature, isBudgetFailureSignature, isSessionTakeoverError, SUPERSEDED_NEUTRAL_SIGNATURE } from './shared/failureSignature.js'
 
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
@@ -913,6 +913,17 @@ async function start() {
         }
       },
     })
+    const markSupersededRuntimeSession = (info: { sessionId: string }): void => {
+      if (!info.sessionId) return
+      void pool.query(
+        `UPDATE motor_agent_sessions
+            SET status='closed', close_reason='superseded_by:escalada', last_failure_signature=?, closed_at=NOW(), last_activity_at=NOW()
+          WHERE runtime_session_id=? AND status='active'`,
+        [SUPERSEDED_NEUTRAL_SIGNATURE, info.sessionId],
+      ).catch(error => {
+        console.warn('[Motor v3] Falha ao registrar supersede neutro da sessão anterior:', error instanceof Error ? error.message : String(error))
+      })
+    }
     const monitorWorker = new WorkerLauncher({
       maxAttempts: Number(process.env.MOTOR_MONITOR_MAX_ATTEMPTS || 2),
       // Baseline pode executar npm ci e a suíte inteira; não compartilha o
@@ -921,6 +932,7 @@ async function start() {
       handoffSessionOnTimeout: true,
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
       governedFailureHandler,
+      releaseLocalOwnership: sessionId => baselineConsole.releaseLocalOwnership(sessionId),
     })
     const baselineConsole = new WorkerConsoleAdapter(consoleApi, {
       onSessionCreated: async (session, input) => {
@@ -996,6 +1008,7 @@ async function start() {
         // nunca altera o resultado do worker.
         onFeatureFixExhausted: createFeatureFixExhaustedHook({ pool }),
         loopGuards: readLoopGuards ?? undefined,
+        releaseLocalOwnership: sessionId => developmentConsole.releaseLocalOwnership(sessionId),
       }),
       developmentConsole,
       db,
@@ -1049,6 +1062,7 @@ async function start() {
       maxAttempts: Number(process.env.MOTOR_MONITOR_RESOLUTION_MAX_ATTEMPTS || 2),
       timeoutMs: Number(process.env.MOTOR_MONITOR_RESOLUTION_TIMEOUT_MS || 3600000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
+      onSupersededPreviousSession: markSupersededRuntimeSession,
     })
     monitorResolutionConsumer = new MonitorResolutionConsumer(
       pool, worktreePreparer, monitorResolutionWorker, new MonitorPromptResolver(pool),
@@ -1136,6 +1150,7 @@ async function start() {
       timeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
       globalTimeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
+      onSupersededPreviousSession: markSupersededRuntimeSession,
     })
     postDeployVerifier = new PostDeployVerifier(
       pool,

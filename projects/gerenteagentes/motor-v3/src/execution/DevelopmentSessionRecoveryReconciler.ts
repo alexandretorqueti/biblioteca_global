@@ -8,6 +8,12 @@ import {
   failureSignatureLabel,
   type FailureSignature,
 } from '../shared/failureSignature.js'
+import {
+  LOCAL_MISSION_MIN_BUDGET_ENV,
+  isLocalModelRef,
+  isLocalProvider,
+  resolveLocalMissionBudgetFloorMs,
+} from '../shared/localMissionBudget.js'
 import { createQueueMessage, type QueueMessage } from '../queue/QueueMessage.js'
 import type { GovernedFailureBridgeLike } from '../queue/GovernedTerminalFailureBridge.js'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
@@ -24,6 +30,7 @@ interface RecoveryRow extends RowDataPacket {
   runtime_session_id: string | null
   agent_id: string
   model: string
+  subtask_provider?: string | null
   purpose: 'development' | 'baseline_fix'
   execution_id: string | null
   last_activity_at: Date | string | null
@@ -173,7 +180,7 @@ export class DevelopmentSessionRecoveryReconciler {
       const [rows] = await this.pool.query<RecoveryRow[]>(`
         SELECT mas.id AS session_id, s.tarefa_id, t.external_id AS task_external_id,
                mas.subtarefa_id, mas.session_key, mas.runtime_session_id,
-               mas.agent_id, mas.model, mas.purpose, ctx.last_run_id AS execution_id, s.status AS subtask_status,
+               mas.agent_id, mas.model, s.provider AS subtask_provider, mas.purpose, ctx.last_run_id AS execution_id, s.status AS subtask_status,
                mas.last_activity_at,
                EXISTS (
                  SELECT 1 FROM motor_active_executions e
@@ -672,6 +679,19 @@ export class DevelopmentSessionRecoveryReconciler {
     return explicit === undefined ? activity !== undefined : explicit
   }
 
+  private effectiveNoProgressLimit(row: RecoveryRow): number {
+    const isLocalModel =
+      isLocalProvider(row.subtask_provider ?? null)
+      || isLocalModelRef(row.model)
+      || /-(?:cpu|q4|q8|35b|125b)\b/i.test(String(row.model ?? ''))
+    if (!isLocalModel) return this.maxNoProgressTouches
+    // Deriva a folga de inatividade do piso único de missão local (default 3h ⇒
+    // 1/4 = 45 min = 90 ciclos de 30s) sem criar constante paralela de piso.
+    const floorMs = resolveLocalMissionBudgetFloorMs(process.env[LOCAL_MISSION_MIN_BUDGET_ENV])
+    const localCyclesFromFloor = Math.max(1, Math.ceil((floorMs / 4) / Math.max(1, this.intervalMs)))
+    return Math.max(this.maxNoProgressTouches * 3, localCyclesFromFloor)
+  }
+
   private async handleNoProgress(row: RecoveryRow, taskId: string): Promise<void> {
     const count = Number(row.no_progress_touch_count ?? 0) + 1
     await this.pool.query(
@@ -681,16 +701,41 @@ export class DevelopmentSessionRecoveryReconciler {
       [row.session_id],
     )
 
+    const effectiveLimit = this.effectiveNoProgressLimit(row)
+
     if (count >= this.noProgressAlertThreshold) {
       const payload = { sessionId: row.session_id, subtaskId: row.subtarefa_id, count }
-      console.warn(`[Motor v3] Sessão DEV ${row.session_id} sem progresso por ${count} ciclos`)
+      console.warn(`[Motor v3] Sessão DEV ${row.session_id} sem progresso por ${count}/${effectiveLimit} ciclos`)
       if (count === this.noProgressAlertThreshold) {
         await this.record(taskId, 'development_session_touch_no_progress', payload)
       }
     }
 
-    if (count < this.maxNoProgressTouches) return
-    const reason = `development_session_no_progress_limit:${this.maxNoProgressTouches}`
+    if (count < effectiveLimit) return
+
+    // Antes de re-enfileirar (o que pode abrir outra sessão no mesmo worktree),
+    // exige abort confirmado no Gateway quando o console suporta abortSession.
+    // Se o abort falhar, RETÉM a sessão em vez de duplicar execução concorrente.
+    if (this.consoleApi.abortSession && row.runtime_session_id) {
+      const aborted = await this.consoleApi.abortSession({
+        sessionId: String(row.runtime_session_id),
+        sessionKey: String(row.session_key),
+        agentId: String(row.agent_id),
+      })
+      if (!aborted.aborted) {
+        await this.record(taskId, 'development_session_no_progress_abort_failed', {
+          sessionId: row.session_id,
+          subtaskId: row.subtarefa_id,
+          count,
+          effectiveLimit,
+          error: aborted.error,
+        })
+        await this.touch(row.session_id)
+        return
+      }
+    }
+
+    const reason = `development_session_no_progress_limit:${effectiveLimit}`
     await this.requeue(row, taskId, reason)
   }
 
@@ -713,7 +758,7 @@ export class DevelopmentSessionRecoveryReconciler {
       const [result] = await this.pool.query<RecoveryRow[]>(`
         SELECT mas.id AS session_id, s.tarefa_id, t.external_id AS task_external_id,
                mas.subtarefa_id, mas.session_key, mas.runtime_session_id,
-               mas.agent_id, mas.model, mas.purpose, ctx.last_run_id AS execution_id, s.status AS subtask_status,
+               mas.agent_id, mas.model, s.provider AS subtask_provider, mas.purpose, ctx.last_run_id AS execution_id, s.status AS subtask_status,
                mas.last_activity_at,
                0 AS development_lease_alive,
                mas.completion_nudge_count, mas.completion_nudged_at, mas.budget_resume_count,

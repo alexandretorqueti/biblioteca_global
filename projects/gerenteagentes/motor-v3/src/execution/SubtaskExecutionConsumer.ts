@@ -475,6 +475,7 @@ export class SubtaskExecutionConsumer {
         (typeof message.payload.reservedProvider === 'string' ? String(message.payload.reservedProvider).trim() : '')
         || String(execution.provider ?? '').trim()
         || null,
+      onFailureSignaturePersist: this.persistSessionFailureSignature,
       db: this.db,
       consoleApi: this.consoleApi,
       logger: console,
@@ -707,6 +708,24 @@ export class SubtaskExecutionConsumer {
   // Modo urgente (Fase B) — lane direta no diretório-base
   // ══════════════════════════════════════════════════════════════
 
+  private readonly persistSessionFailureSignature = (info: {
+    sessionId?: string | null
+    sessionKey?: string | null
+    agentId?: string | null
+    branch: 'continuation' | 'handoff'
+    signature: string
+    reason: string
+  }): void => {
+    if (!info.sessionKey || !this.repository.persistSessionFailureSignature) return
+    void this.repository.persistSessionFailureSignature(String(info.sessionKey), info.signature).catch(error => {
+      console.warn('[SubtaskExecutionConsumer] Falha ao persistir assinatura da sessão DEV:', {
+        branch: info.branch,
+        signature: info.signature,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }
+
   private urgentLockOwner(message: QueueMessage): string {
     return `urgente-${message.taskId}`
   }
@@ -820,6 +839,7 @@ export class SubtaskExecutionConsumer {
         (typeof message.payload.reservedProvider === 'string' ? String(message.payload.reservedProvider).trim() : '')
         || String(execution.provider ?? '').trim()
         || null,
+      onFailureSignaturePersist: this.persistSessionFailureSignature,
       db: this.db,
       consoleApi: this.consoleApi,
       logger: console,

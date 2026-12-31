@@ -202,4 +202,33 @@ describe('Desvio 4 — vivacidade pré-troca de modelo + supersede neutro (task-
       expect(sig).not.toBe('provider_unavailable') // sem promoção/cooldown acionado pelo motivo neutro
     }
   })
+
+  it('(3c) DEV com handoffSessionOnTimeout=true + laneBusy: prefere handoff ao reconciliador SEM abortar sessão viva nem marcar superseded', async () => {
+    const mod = await import('../src/worker-launcher/WorkerLauncher.js') as any
+    const releaseLocalOwnership = vi.fn()
+    const onSupersededPreviousSession = vi.fn()
+    // Verifica também que o construtor preserva os hooks diretamente (sem Object.assign)
+    const launcher = new mod.WorkerLauncher({
+      maxAttempts: 3,
+      timeoutMs: 120_000,
+      sandboxRoot: '/tmp/sandbox',
+      handoffSessionOnTimeout: true,
+      releaseLocalOwnership,
+      onSupersededPreviousSession,
+    })
+    const consoleApi = {
+      getSessionStatus: vi.fn(async () => ({ isComplete: false, isFailed: false, laneBusy: true })),
+      abortSession: vi.fn(async () => ({ aborted: true })),
+    }
+    const context = buildContext({ sessionId: 'rt-dev-viva', consoleApi })
+
+    const result = await launcher.executeTask(context, 'Implementar X', ['m-a'], onModelFailure)
+
+    expect(result.success).toBe(false)
+    expect(result.sessionHandedOff).toBe(true)
+    expect(consoleApi.abortSession).not.toHaveBeenCalled() // sessão DEV viva NÃO é abortada
+    expect(mocks.createSession.handler).not.toHaveBeenCalled() // nenhuma segunda sessão concorrente
+    expect(releaseLocalOwnership).toHaveBeenCalledWith('rt-dev-viva') // posse liberada para o reconciliador
+    expect(onSupersededPreviousSession).not.toHaveBeenCalled() // linha permanece active para o reconciliador
+  })
 })
