@@ -58,10 +58,27 @@ const STATUS_DEPENDE = [
   { taskId: 5, status: 'completed' },
 ];
 
+/** Linhas agregadas de `motor_subtask_reviews` (contagem por subtarefa).
+ * O driver mysql2 pode devolver bigint como string — o mapeamento normaliza
+ * com Number(), então os testes exercitam os dois shapes. */
+type ReviewCountRow = { subtarefaId?: number | string; total?: number | string };
+
+/** Renderiza um fragmento `sql` do drizzle sem session (queryChunks recursivo). */
+function textoSql(frag: unknown): string {
+  const f = frag as { queryChunks?: unknown[]; value?: unknown; name?: unknown } | null;
+  if (Array.isArray(f?.queryChunks)) return f.queryChunks.map(textoSql).join('');
+  if (Array.isArray(f?.value)) return f.value.join('');
+  if (typeof f?.value === 'string') return f.value;
+  if (f && typeof f === 'object' && typeof f.name === 'string') return f.name;
+  return String(frag);
+}
+
 function novoService(
   tarefaRow?: Record<string, unknown>,
   ligacoesDependencia: Array<{ dependeDeTarefaId: number }> = [],
   bloqueiosBloco: Array<Record<string, unknown>> = [],
+  reviewCountsRows: ReviewCountRow[] = [],
+  capturaReviewSql?: string[],
 ): GerenteAgentesService {
   let orderedSelects = 0;
   const task = { id: 1, externalId: 'task-1', titulo: 'Tarefa', ...(tarefaRow ?? {}) };
@@ -108,7 +125,18 @@ function novoService(
         },
       };
     } }) }),
-    execute: vi.fn(async () => [STATUS_DEPENDE, []]),
+    // `execute` recebe três famílias de queries em motorDetailTarefa:
+    // status das dependências (tupla), contagem de reviews e health.
+    // A de reviews é a única que referencia `motor_subtask_reviews`; o mock
+    // devolve `[linhas]` para ela e mantém o par legado para as demais.
+    execute: vi.fn(async (query?: unknown) => {
+      const sqlStr = textoSql(query);
+      if (/motor_subtask_reviews/.test(sqlStr)) {
+        capturaReviewSql?.push(sqlStr);
+        return [reviewCountsRows];
+      }
+      return [STATUS_DEPENDE, []];
+    }),
   };
   const config = { get: (key: string) => key === 'MOTOR_VERSION' ? 'v3' : undefined } as unknown as ConfigService;
   return new GerenteAgentesService({ obter: () => Promise.resolve(db) } as never, {} as never, {} as never, config);
@@ -275,6 +303,43 @@ describe('GerenteAgentesService — motor-detail', () => {
     });
     expect(detail.task).toHaveProperty('createdAt');
     expect(detail.task).toHaveProperty('updatedAt');
+  });
+
+  it('expõe reviewCount=0 para cada subtarefa sem linhas em motor_subtask_reviews (nunca undefined)', async () => {
+    const detail = await novoDetail(novoService());
+
+    expect(detail.subtasks?.map((s) => s.reviewCount)).toEqual([0, 0]);
+  });
+
+  it('expõe reviewCount por subtarefa computado a partir de motor_subtask_reviews (COUNT(*) GROUP BY subtarefa_id)', async () => {
+    // Subtarefa 10 com duas rodadas/opiniões; a 11 permanece sem reviews.
+    const detail = await novoDetail(
+      novoService(undefined, [], [], [
+        { subtarefaId: 10, total: 2 },
+        { subtarefaId: '11', total: '5' },
+      ]),
+    );
+
+    expect(detail.subtasks?.[0]).toMatchObject({ id: 10, reviewCount: 2 });
+    // String do driver mysql2 bigint → número normalizado no mapeamento.
+    expect(detail.subtasks?.[1]).toMatchObject({ id: 11, reviewCount: 5 });
+  });
+
+  it('a consulta de contagem usa somente motor_subtask_reviews e filtra pelos ids das subtarefas da tarefa', async () => {
+    const capturas: string[] = [];
+    await novoDetail(novoService(undefined, [], [], [{ subtarefaId: 10, total: 3 }], capturas));
+
+    expect(capturas).toHaveLength(1);
+    const sqlCapturado = capturas.at(0) ?? '';
+    const normalizada = sqlCapturado.replace(/\s+/g, ' ').trim();
+    // Fonte canônica única (migration 0119): nenhuma outra tabela entra na contagem.
+    expect(normalizada).toContain('FROM motor_subtask_reviews r');
+    expect(normalizada).not.toMatch(/JOIN|subtarefas s\b/);
+    // COUNT(*) por subtarefa — múltiplas rodadas/opiniões somam linhas.
+    expect(normalizada).toContain('COUNT(*) AS total');
+    expect(normalizada).toContain('GROUP BY r.subtarefa_id');
+    // Filtro IN parametrizado — um placeholder por id de subtarefa da tarefa.
+    expect(normalizada).toContain('WHERE r.subtarefa_id IN (');
   });
 
   it('expõe valores neutros (pausada=false, limites null) quando a linha não tem as colunas novas', async () => {

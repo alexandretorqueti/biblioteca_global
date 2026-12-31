@@ -5272,6 +5272,29 @@ export class GerenteAgentesService {
         sessoesPorSubtarefa.set(sessao.subtarefaId, lista);
       }
 
+      // Contagem de rodadas/opiniões por subtarefa a partir da fonte canônica
+      // `motor_subtask_reviews` (migration 0119; referência lógica sem FK —
+      // decisão 2 do cabeçalho). Consulta aditiva: nenhuma coluna nova é
+      // criada e `listarSubtarefas`/contratos existentes não mudam. Subtarefas
+      // sem linhas na tabela recebem reviewCount=0 (nunca undefined).
+      // `db.execute` do mysql2 resolve para [rows, fields] — desestruturar.
+      const [reviewsContagemRows] = subtarefasList.length > 0
+        ? await db.execute(sql`
+            SELECT r.subtarefa_id AS subtarefaId, COUNT(*) AS total
+              FROM motor_subtask_reviews r
+             WHERE r.subtarefa_id IN (${sql.join(subtarefasList.map((s) => sql`${s.id}`), sql`, `)})
+             GROUP BY r.subtarefa_id
+          `)
+        : [[]];
+      const reviewsContagemPorSubtarefa = new Map(
+        (Array.isArray(reviewsContagemRows)
+          ? (reviewsContagemRows as Array<{ subtarefaId?: number | string; total?: number | string }>)
+          : []
+        )
+          .map((linha): [number, number] => [Number(linha?.subtarefaId), Number(linha?.total)])
+          .filter(([subtarefaId, total]) => Number.isSafeInteger(subtarefaId) && Number.isFinite(total)),
+      );
+
       // Converte para o formato esperado pelo front-end
       const subtasks = subtarefasList.map(s => {
         const bloqueio = bloqueioAtivoPorSubtarefa.get(s.id);
@@ -5298,6 +5321,7 @@ export class GerenteAgentesService {
         workspaceCommitSha: s.workspaceCommitSha ?? null,
         correctionForSubtaskId: s.correctionForSubtaskId ?? null,
         tentativas: s.tentativas ?? 0,
+        reviewCount: reviewsContagemPorSubtarefa.get(s.id) ?? 0,
         deliveryHistory: motorHistoryBySeq.get(s.seq) ?? [],
         currentModel: sessaoAtiva ? sessaoAtiva.model : null,
         modelHistory: sessoesDaSubtarefa.map(x => ({
