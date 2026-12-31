@@ -129,6 +129,13 @@ export const COCKPIT_SURFACE = {
   overlayBorder: "rgba(148, 163, 184, 0.25)",
   /** Fundo do painel secundário no modo split. */
   scrim: "rgba(8, 12, 22, 0.70)",
+  /** Fundo do cockpit com o MOTOR pausado (task-p2-1397 subtarefa 5) —
+   * vermelho escuro com contraste AA ≥4.5:1 para o texto branco do banner. */
+  motorParadoBackground: "#b91c1c",
+  /** Cor do texto do banner '(MOTOR PARADO)' (mesma do textStrong). */
+  motorParadoTexto: "#FFFFFF",
+  /** Sombra do banner pausado para leitura sobre qualquer fundo. */
+  motorParadoBannerSombra: "0 2px 6px rgba(0, 0, 0, 0.5)",
   radius: { sm: 8, md: 12, lg: 16, pill: 9999 },
 } as const
 
