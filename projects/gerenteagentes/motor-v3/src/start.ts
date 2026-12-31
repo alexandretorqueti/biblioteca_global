@@ -84,7 +84,7 @@ import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { classifyAnalysisSessionFailure } from './shared/analysisSessionFailureClassification.js'
-import { classifyFailureSignature, isBudgetFailureSignature } from './shared/failureSignature.js'
+import { classifyFailureSignature, isBudgetFailureSignature, isSessionTakeoverError } from './shared/failureSignature.js'
 
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
@@ -94,8 +94,11 @@ function classifyAnalysisWallSignature(message: string): string | null {
   const text=String(message??'')
   if(!text)return null
   const sig=classifyFailureSignature({text})
+  // task-p2-1439 desvio 3: takeover passou a ser parede no classificador
+  // (`run_interrupted_with_partial_output`); o token de auditoria da 1441
+  // (`session_takeover`) permanece prioritário para takeover.
+  if(isSessionTakeoverError(text))return SESSION_TAKEOVER_SIGNATURE
   if(isBudgetFailureSignature(sig))return sig
-  if(/EmbeddedAttemptSessionTakeoverError|session file changed while embedded prompt lock was released/i.test(text))return SESSION_TAKEOVER_SIGNATURE
   return null
 }
 

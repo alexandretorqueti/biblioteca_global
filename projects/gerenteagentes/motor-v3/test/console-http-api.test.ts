@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ConsoleHttpApi } from '../src/analysis/ConsoleHttpApi.js'
+import {
+  classifyFailureSignature,
+  RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT,
+} from '../src/shared/failureSignature.js'
 
 const jsonResponse = (body: unknown) => new Response(JSON.stringify(body), {
   status: 200,
@@ -13,7 +17,12 @@ describe('ConsoleHttpApi', () => {
     vi.useRealTimers()
   })
 
-  it('transforma falha genérica do histórico em assinatura recuperável', async () => {
+  // Fantasma A / desvio 1+2 da tarefa task-p2-1439 (sessões 914/915, Cooldown
+  // #142): `stopReason='error'` SEM erro explícito de provedor NÃO pode mais
+  // gerar o fallback sintético `SESSION_FAILED:` — o resgate é avaliado antes e
+  // devolve parada recuperável com lastRunError estruturado que classifica como
+  // parede ('run_interrupted_with_partial_output'), nunca promoção de modelo.
+  it('falha genérica sem erro de provedor vira parada recuperável com lastRunError estruturado (não SESSION_FAILED)', async () => {
     vi.stubGlobal('fetch', vi.fn()
       .mockResolvedValueOnce(jsonResponse({ status: 'failed', endedAt: 1 }))
       .mockResolvedValueOnce(jsonResponse({
@@ -23,11 +32,10 @@ describe('ConsoleHttpApi', () => {
 
     const status = await api.getSessionStatus({ sessionId: 's1', sessionKey: 'agent:a:k', agentId: 'a' })
 
-    expect(status).toEqual({
-      isComplete: false,
-      isFailed: true,
-      error: 'SESSION_FAILED: The agent run failed before producing a reply.',
-    })
+    expect(status).toEqual({ isComplete: true, lastRunError: `${RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT}: The agent run failed before producing a reply.` })
+    expect(status.isFailed).toBeUndefined()
+    // Quem rotula precisa conhecer o mesmo valor emitido (critério da tarefa).
+    expect(classifyFailureSignature({ text: status.lastRunError })).toBe(RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT)
   })
 
   it('prioriza o detalhe estruturado da falha remota', async () => {
@@ -482,7 +490,13 @@ describe('ConsoleHttpApi', () => {
 
     // Sem resposta final → o chamador pede continuação na MESMA sessão sem
     // consumir tentativa (protocolo do timeout recuperável, task-p2-1067).
-    await expect(api.getSessionStatus(session)).resolves.toEqual({ isComplete: true })
+    // Task task-p2-1439 (desvios 1+2): a parada recuperável passa
+    // a carregar também a assinatura de parede canônica em lastRunError — quem
+    // classifica e conta conhecem o mesmo valor emitido.
+    await expect(api.getSessionStatus(session)).resolves.toEqual({
+      isComplete: true,
+      lastRunError: RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT,
+    })
   })
 
   it('trata abort sinalizado sem marcador como recuperável (sessão anexada por reconciliador)', async () => {
@@ -494,7 +508,7 @@ describe('ConsoleHttpApi', () => {
     const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
 
     await expect(api.getSessionStatus({ sessionId: 's-reattach', sessionKey: 'agent:a:reattach', agentId: 'a' }))
-      .resolves.toEqual({ isComplete: true })
+      .resolves.toEqual({ isComplete: true, lastRunError: RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT })
   })
 
   it('trata falha genérica do run atual com atividade e sem resposta final como parada recuperável (budget de saída estourado)', async () => {
@@ -518,7 +532,12 @@ describe('ConsoleHttpApi', () => {
     await api.sendMessage({ session, message: 'Execute a subtarefa' })
     vi.setSystemTime(106_000)
 
-    await expect(api.getSessionStatus(session)).resolves.toEqual({ isComplete: true })
+    // Mesmo contrato dos desvios 1+2 da task-p2-1439: parada recuperável com a
+    // assinatura de parede canônica estruturada em lastRunError.
+    await expect(api.getSessionStatus(session)).resolves.toEqual({
+      isComplete: true,
+      lastRunError: RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT,
+    })
   })
 
   it('não declara recuperação de abort enquanto há run ativo na lane', async () => {
