@@ -44,6 +44,9 @@ describe('bloqueio 5427 — quota do Antigravity Bridge reconhecida como modelo 
       getSessionStatus: vi.fn()
         .mockResolvedValueOnce({ isComplete: true, lastResponse: QUOTA_REPLY }) // flaky #1
         .mockResolvedValueOnce({ isComplete: true, lastResponse: QUOTA_REPLY }) // flaky #2 (após correção)
+        // Subtarefa 3 (5d): sonda laneBusy ANTES da promoção — sessão do candidato
+        // flaky já morta (não-ativa), então o próximo candidato pode abrir.
+        .mockResolvedValueOnce({ isComplete: false, laneBusy: false })
         .mockResolvedValueOnce({ isComplete: true, lastResponse: 'CONTEXTO_RECEBIDO' }) // saudavel
         .mockResolvedValueOnce({ isComplete: true, lastResponse: PLAN }),
     }

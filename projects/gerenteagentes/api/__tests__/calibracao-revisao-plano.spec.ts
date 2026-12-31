@@ -61,7 +61,7 @@ describe('agregarCalibracaoRevisaoPlano — fixture fixa (valores pré-calculado
     // Tolerância aos formatos provada isoladamente (cada helper sem depender da agregação acima):
     const a = extrairChangeTypes(JSON.stringify({ changeTypes: { fusao: 1 } }));
     const b = extrairChangeTypes({ changeTypes: { adicao: '2' } }); // valor string do driver → floor.
-    const c = extrairChangeTypes(null); // linhas antigas pré-migration 0155.
+    const c = extrairChangeTypes(null); // linhas antigas pré-migration 0158.
     const d = extrairChangeTypes('{invalid'); // payload corrompido não derruba a agregação.
     expect(a.fusao + b.adicao + c.adicao + d.adicao).toBe(3); // 1+2+0+0
   });
@@ -145,7 +145,7 @@ describe('resolverPeriodoCalibracaoPlano — validação do intervalo', () => {
   });
 });
 
-describe('SQL canônica — paridade com o contrato da migration 0157/0157', () => {
+describe('SQL canônica — paridade com o contrato da migration 0160/0160', () => {
   const normalizar = (s: string) => s.replace(/\s+/g, ' ').trim();
 
   it('SELECT base cobre todas as colunas de auditoria consumidas e filtra vereditos nulos', () => {

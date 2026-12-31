@@ -7,7 +7,7 @@ import { applyScratchSchema, createScratchDatabase, createScratchPool, dropScrat
 
 /**
  * task-p2-1400 (funcionalidade revisao-de-plano-analista), subtarefa 2484 — regressão da migration
- * `0155_task_plan_reviews` (tabela de drafts/revisões do plano antes da materialização das subtarefas).
+ * `0158_task_plan_reviews` (tabela de drafts/revisões do plano antes da materialização das subtarefas).
  *
  * SUÍTE DE AMBIENTE: a metade MySQL roda contra servidor REAL do motor (database scratch isolada; falha alto sem MySQL — sem skip silencioso), mesmo padrão de `correcao-origem-propagacoes-migration-0149-mysql.test.ts`. A metade estática (arquivo + journal + watermark) não depende de ambiente e fica em describe próprio.
  *
@@ -15,15 +15,15 @@ import { applyScratchSchema, createScratchDatabase, createScratchPool, dropScrat
  *  - tabela NOVA puramente aditiva (`task_plan_reviews`), statement ÚNICO com breakpoint ausente é permitido só quando há um único statement (gate MigrationStatementBreakpoint); idempotência por CREATE TABLE IF NOT EXISTS;
  *  - colunas exatamente as da especificação: id bigint unsigned AI PK, tarefa_id NOT NULL (referência LÓGICA a tarefas — precedente 0119/0123/0136), analysis_execution_id varchar(200) NOT NULL, plano_do_analista JSON NOT NULL, plano_revisado JSON NULL, veredito ENUM('identico','alterado','skip','rejeitado') NULL até o parecer, modelo/provider/sessao_id identificadores do revisor, justificativas/motivo_rejeicao TEXT NULL, criado_em DATETIME DEFAULT CURRENT_TIMESTAMP, materializado_em/consumido_em DATETIME NULL;
  *  - UNIQUE KEY uk_task_plan_reviews_tarefa_execucao(tarefa_id, analysis_execution_id): segundo INSERT do MESMO par falha ER_DUP_ENTRY; outro analysis_execution_id na mesma tarefa é aceito; reexecução do DDL não duplica linha nem efeito colateral;
- *  - journal registra 0155 exatamente uma vez após 0154, idx==posição no array, `when` estritamente crescente E MAIOR que o watermark compartilhado de __drizzle_migrations nos dois folders (migrations do projeto e motor-v3/drizzle alimentam o mesmo banco do projeto — lição bloqueio 5385 / task-p2-989);
+ *  - journal registra 0158 exatamente uma vez após 0157, idx==posição no array, `when` estritamente crescente E MAIOR que o watermark compartilhado de __drizzle_migrations nos dois folders (migrations do projeto e motor-v3/drizzle alimentam o mesmo banco do projeto — lição bloqueio 5385 / task-p2-989);
  *  - rollback documentado executa limpo.
  */
 
-const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0158_task_plan_reviews.sql', import.meta.url))
 const JOURNAL_FILE = fileURLToPath(new URL('../../migrations/meta/_journal.json', import.meta.url))
 const MOTOR_V3_JOURNAL_FILE = fileURLToPath(new URL('../../motor-v3/drizzle/migrations/meta/_journal.json', import.meta.url))
 const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url))
-const TAG = '0155_task_plan_reviews'
+const TAG = '0158_task_plan_reviews'
 const TABLE = 'task_plan_reviews'
 
 const env = resolveMotorMySqlEnv()
@@ -46,14 +46,14 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     }
   })
 
-  it('2. journal registra 0155 uma única vez após 0154, idx==posição e when estritamente crescente', async () => {
+  it('2. journal registra 0158 uma única vez após 0157, idx==posição e when estritamente crescente', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as { entries: Array<{ idx: number; tag: string; version: string; when: number }> }
     const entries = journal.entries
     const mine = entries.filter(e => e.tag === TAG)
     expect(mine).toHaveLength(1)
     expect(mine[0]).toMatchObject({ idx: entries.indexOf(mine[0]), tag: TAG })
     const prev = entries[entries.indexOf(mine[0]) - 1]!
-    expect(prev.tag).toBe('0154_capacity_wait_phase_plan_review')
+    expect(prev.tag).toBe('0157_capacity_wait_phase_plan_review')
     expect(mine[0].when).toBeGreaterThan(prev.when)
     expect(entries.every((e, i) => i === 0 || e.when > entries[i - 1]!.when)).toBe(true)
     expect(entries.every((e, i) => e.idx === i)).toBe(true)

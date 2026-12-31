@@ -150,6 +150,41 @@ export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = proce
   return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
 }
 
+export const POSTDEPLOY_SCAN_WINDOW_HOURS_ENV = 'MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS'
+/** Janela padrão de varredura pós-deploy: 336h = 14 dias. */
+export const POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT = 336
+
+/**
+ * FONTE ÚNICA da janela de varredura pós-deploy — "batch `succeeded` merece
+ * verificação" (tarefa posdeploy-resgate-sem-janela-48h, subtarefa 1; ordem do
+ * Alexandre 30/12/2026: "deploy não pode interromper nada"). A janela antiga de
+ * 48h era literal em 5 predicados irmãos e deixava verificações `running` com
+ * claim morto zumbis para sempre fora dela (vids 703/621/610/590 — 68h a 159h
+ * do deploy, 'Em execução' mentiroso na tela). Default ampliado para 336h
+ * (14 dias); env `MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS` > 0 tem prioridade.
+ * Resolvida POR CONSULTA (não no construtor) para que mudanças de env sejam
+ * respeitadas sem reinício — paridade com `resolvePostDeployMaxConcurrent`.
+ *
+ * Decisão por ocorrência das 6 literais de janela de 48 horas originais
+ * (classe 'gate num ponto, irmãos esquecidos'):
+ *  1. `cremateBurnedClaims` (SELECT claims queimados) → ESTA constante;
+ *  2. `resumePendingRetries` (outer `db.finished_at`) → ESTA constante;
+ *  3. `bootScan` (outer `db.finished_at`) → ESTA constante;
+ *  4. `yieldRunningForPipeline` (outer `db.finished_at`) → ESTA constante;
+ *  5. `RUNNING_WITH_LIVE_LEASE_SQL` do PostDeployYieldReconciler → ESTA
+ *     constante (importa este módulo — mesma resolução por consulta);
+ *  6. `HUMAN_REDO_SQL` (`mo.created_at` do outbox) → ESTA constante via bind
+ *     irmão: o comentário canônico do predicate declarava o literal como
+ *     ESPELHO da janela do batch no WHERE externo — mesma semântica de
+ *     elegibilidade, portanto acompanha a janela configurável (posições 2 e 6
+ *     do array de binds das varreduras). Deixá-lo em 48h fixo recriaria a
+ *     classe 'gate num ponto, irmãos esquecidos'. Justificativa repetida no
+ *     comentário do predicate.
+ */
+export function resolvePostDeployScanWindowHours(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_SCAN_WINDOW_HOURS_ENV], POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT)
+}
+
 /**
  * TTL (segundos) da LEASE DE INTENÇÃO do claim pós-deploy (default 120).
  * Tarefa posdeploy-claim-lease-resiliencia-1, subtarefa 2 — protocolo de claim
@@ -2838,7 +2873,8 @@ export class PostDeployVerifier {
    * retry_count>0 deixou de ser filtro do claim (subtarefa 2277): o órfão do
    * restart de 17/12 (17:18:59 UTC) é justamente pending/retry_count=0 — a
    * primeira execução claimou via INSERT IGNORE e morreu SEM re-pendenciar.
-   * Quem passa a restringir o histórico é a VARREDURA (janela de 48h do
+   * Quem passa a restringir o histórico é a VARREDURA (janela de
+   * `resolvePostDeployScanWindowHours()` — default 336h — do
    * finished_at + janela stale do updated_at + lease viva em
    * motor_active_executions), nunca o claim; linhas terminal
    * ('consistent'/'failed'/...) nunca casam aqui porque só scan de
@@ -3024,10 +3060,13 @@ export class PostDeployVerifier {
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND pv.status = 'running'
             AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
             ${PostDeployVerifier.CREMATION_NO_LIVE_OWNER_SQL}`,
+        // Janela de varredura (fonte única — subtarefa 1): batch succeeded merece
+        // verificação terminal mesmo após 48h (zumbis 703/621/610/590).
+        [resolvePostDeployScanWindowHours()],
       )
       if (rows.length === 0) return 0
 
@@ -3242,17 +3281,37 @@ export class PostDeployVerifier {
    * verdict_json é PRESERVADO (evidência da última execução), retry_count
    * intocado. Após a vitória: purga as leases órfãs, alerta nomeado
    * 'postdeploy_verification_stale' e UMA linha no motor_operation_log.
+   *
+   * `requireHeartbeatStale` (subtarefa 2 — posdeploy-resgate-sem-janela-48h):
+   * a exaustão no CAMINHO DE RESGATE ampliado pode chegar provada pela SONDA
+   * (sessão 404/terminal sem veredito no Gateway) numa linha cujo heartbeat
+   * está congelado há dias mas ainda dentro do prazo de frescor (zumbis
+   * 621/610/590 — a sonda é evidência mais forte que relógio). Nesse caso a
+   * CAS larga a guarda de heartbeat e mantém a guarda de vida (a linha só
+   * casa em 'running'); o default `true` preserva o comportamento histórico
+   * byte a byte para toda chamada antiga.
    */
-  private async markStaleTerminal(batchId: string): Promise<boolean> {
+  private async markStaleTerminal(batchId: string, requireHeartbeatStale = true): Promise<boolean> {
     try {
       const [result] = await this.pool.query<ResultSetHeader>(
-        `UPDATE motor_postdeploy_verifications
-            SET status = 'stale', updated_at = NOW()
-          WHERE batch_id = ?
-            AND status = 'running'
-            AND heartbeat_at IS NOT NULL
-            AND heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`,
-        [batchId, this.heartbeatStaleSeconds],
+        requireHeartbeatStale
+          ? `UPDATE motor_postdeploy_verifications
+              SET status = 'stale', updated_at = NOW()
+            WHERE batch_id = ?
+              AND status = 'running'
+              AND heartbeat_at IS NOT NULL
+              AND heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)`
+          : `UPDATE motor_postdeploy_verifications pv
+              SET status = 'stale', updated_at = NOW()
+            WHERE pv.batch_id = ?
+              AND pv.status = 'running'
+              AND NOT EXISTS (
+                SELECT 1 FROM motor_active_executions mae
+                 WHERE mae.phase = 'postdeploy_monitor'
+                   AND mae.expires_at > NOW()
+                   AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+              )`,
+        requireHeartbeatStale ? [batchId, this.heartbeatStaleSeconds] : [batchId],
       )
       return result.affectedRows > 0
     } catch (error) {
@@ -3267,7 +3326,7 @@ export class PostDeployVerifier {
    * chamada acontece somente após markStaleTerminal() vencer o CAS. Falha do
    * alerta é fail-open (nunca derruba a varredura que já consolidou o estado).
    */
-  private async alertStaleTerminal(batchId: string, taskId: string, retryCount: number): Promise<void> {
+  private async alertStaleTerminal(batchId: string, taskId: string, retryCount: number, probe?: PostDeploySessionProbeResult | null): Promise<void> {
     const terminalMessage = createQueueMessage({
       type: 'DEPLOY_BATCH_SUCCEEDED',
       taskId,
@@ -3278,12 +3337,21 @@ export class PostDeployVerifier {
     })
     await this.logOperation(batchId, 'decision', 'executed', terminalMessage, {
       reasonCode: 'postdeploy_running_stale_terminal',
-      result: { batchId, via: 'heartbeat_stale', retryCount, maxRetries: this.maxRetries, heartbeatStaleSeconds: this.heartbeatStaleSeconds },
+      result: {
+        batchId,
+        // `via` historical 'heartbeat_stale' preservado; quando a sonda provou
+        // a morte (subtarefa 2), a evidência acompanha o log (auditoria).
+        via: probe ? `probe_${probe.status}:${probe.reason}` : 'heartbeat_stale',
+        retryCount,
+        maxRetries: this.maxRetries,
+        heartbeatStaleSeconds: this.heartbeatStaleSeconds,
+      },
     })
     await this.safeRecord(batchId, 'postdeploy_running_stale_terminal', {
       retryCount,
       maxRetries: this.maxRetries,
       heartbeatStaleSeconds: this.heartbeatStaleSeconds,
+      ...(probe ? { probeStatus: probe.status, probeReason: probe.reason } : {}),
     })
     try {
       await this.notifier.notify({
@@ -3399,6 +3467,122 @@ export class PostDeployVerifier {
       retryCount,
       heartbeatStaleSeconds: this.heartbeatStaleSeconds,
     })
+  }
+
+  /**
+   * Adjudicação por sonda de uma linha 'running' com claim MORTA (subtarefa 2
+   * — posdeploy-resgate-sem-janela-48h; ordem do Alexandre 30/12/2026: "deploy
+   * não pode interromper nada — o motor deveria voltar e puxar a sessão
+   * correta"). Roda no bootScan/resumePendingRetries ANTES de qualquer
+   * re-pendência/claim/exaustão: `promotePendingToRunning` limpa
+   * `session_key_expected` na claim, então sonda depois do claim fica cega
+   * para linhas cuja morte aconteceu antes do `session_create` completar (key
+   * só na coluna de intenção). A sonda é a CANÔNICA compartilhada
+   * (`sessionProbeFor` — mesma instância de guard/sweeper/yield; taxonomia
+   * alive/done/dead/unknown e contador de falhas por sessão preservados).
+   *
+   * Desfechos (NENHUM duplica caminho existente — só roteia para ele):
+   *  - `alive`  → HOLD com histerese: CAS running→pending da pausa
+   *    (`rependRunningToPendingForYield` — sem consumir retry_count, veredito
+   *    intocado) + reemissão com timestamp futuro (mecânica
+   *    `postdeploy-resume-wait` já existente na retomada pós-pausa) e
+   *    auditoria `postdeploy_resume_hold_active_run` (mesma família).
+   *    NENHUMA segunda sessão é aberta e nada é terminalizado —
+   *    level-triggered, o próximo ciclo re-sonda (done → veredito;
+   *    dead → exaustão honesta). CAS perdedora ⇒ outra instância resolveu a
+   *    linha ⇒ também resolvido (nunca reivindicar por cima).
+   *  - `done`   → veredito sobrevivente coletado pelo resgate canônico
+   *    (`rescueVerdictFromProbe` → `rescueOrphanVerdict`, sem missão nova);
+   *    resgatado ⇒ resolvido; não-resgatado ⇒ fluxo canônico segue.
+   *  - `dead`   → NÃO resolve: o chamador segue o caminho canônico (claim de
+   *    retry via `promotePendingToRunning` — CAS da urgente 1413, não
+   *    duplicada) e, na exaustão (`retry_count >= maxRetries`), terminaliza
+   *    honesto com a sonda como evidência (`markStaleTerminal`/family
+   *    `postdeploy_running_stale_terminal` — a tela já renderiza 'stale').
+   *  - `unknown`→ no-op conservador (R1: sem evidência não se crema nem se
+   *    zumbifica); janelas/leases históricas decidem.
+   *
+   * No-op (`proceed`) sem `rescueConsoleApi`, sem key
+   * (COALESCE(monitor_session_key, session_key_expected) — mesma fonte da
+   * cremação/sweep) ou com dono vivo (`live_owner` — lease viva é gerida pelo
+   * sweep de dono morto, nunca pela varredura). Falha da sonda nunca derruba a
+   * varredura: fallback explícito ao fluxo histórico.
+   */
+  private async adjudicateZombieClaimByProbe(input: {
+    batchId: string
+    sessionKey: string | null | undefined
+    liveOwner: boolean
+    primaryTaskId: string | null
+  }): Promise<{ resolved: boolean; probe: PostDeploySessionProbeResult | null }> {
+    const sessionKey = String(input.sessionKey ?? '').trim()
+    if (!this.rescueConsoleApi || input.liveOwner || sessionKey === '') {
+      return { resolved: false, probe: null }
+    }
+    let agentId = 'biblioteca-global'
+    try {
+      const tasks = await this.loadBatchTasks(input.batchId)
+      agentId = (tasks[0]?.agent_id || '').trim() || agentId
+    } catch {
+      // sem contexto de tarefa o describe ainda decide pela key
+    }
+    let probe: PostDeploySessionProbeResult
+    try {
+      probe = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Retomada — sonda falhou p/ batch ${input.batchId} (fallback: fluxo histórico):`, error instanceof Error ? error.message : String(error))
+      return { resolved: false, probe: null }
+    }
+
+    if (probe.status === 'alive') {
+      // Sessão original VIVA: reatar, nunca abrir segunda (princípio da ordem).
+      const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+      const waitMessage = createQueueMessage({
+        type: 'DEPLOY_BATCH_SUCCEEDED',
+        taskId: String(input.primaryTaskId ?? '').trim() || input.batchId,
+        executionId: boundedPostdeployId(`postdeploy-resume-wait-${input.batchId}-${waitAtMs}`),
+        correlationId: `${yieldCorrelationAnchor(input.batchId)}${waitAtMs}`,
+        causationId: undefined,
+        timestamp: new Date(waitAtMs).toISOString(),
+        payload: { batchId: input.batchId, retry: true },
+      })
+      if (await this.rependRunningToPendingForYield(input.batchId)) {
+        try {
+          await this.insertRetryOutbox(this.pool, waitMessage, { respectMessageTimestamp: true })
+        } catch (outboxError) {
+          console.error(`[PostDeployVerifier] Retomada hold — falha ao re-enfileirar batch ${input.batchId}:`, outboxError instanceof Error ? outboxError.message : String(outboxError))
+        }
+        await this.safeRecord(input.batchId, 'postdeploy_resume_hold_active_run', {
+          batchId: input.batchId,
+          sessionKey,
+          agentId,
+          probeStatus: probe.status,
+          reason: probe.reason,
+          retryCountConsumed: false,
+          waitMs: this.yieldRequeueDelayMs,
+          origem: 'scan_probe',
+        })
+        await this.logOperation(input.batchId, 'decision', 'executed', waitMessage, {
+          reasonCode: 'postdeploy_resume_hold_active_run',
+          result: { batchId: input.batchId, sessionKey, probeStatus: probe.status, reason: probe.reason, origem: 'scan_probe' },
+        })
+        return { resolved: true, probe }
+      }
+      // CAS perdedora: outra instância encerrou/pausou a linha — desiste
+      // honestamente (nunca reivindicar por cima de decisão alheia).
+      return { resolved: true, probe }
+    }
+
+    if (probe.status === 'done') {
+      const rescued = await this
+        .rescueVerdictFromProbe(input.batchId, String(input.primaryTaskId ?? '').trim() || input.batchId, sessionKey)
+        .catch(() => false)
+      if (rescued) return { resolved: true, probe }
+      return { resolved: false, probe }
+    }
+
+    // dead/unknown: decisão de prosseguimento cabe ao chamador (dead alimenta
+    // a exaustão honesta; unknown mantém janelas/leases históricas).
+    return { resolved: false, probe }
   }
 
   /**
@@ -3626,8 +3810,10 @@ export class PostDeployVerifier {
    *     `postdeploy-` (11) + batch + `-` (1) = +12; truncamento do sufixo de
    *     timestamp (boundedPostdeployId preserva o início) não quebra o prefixo.
    * Histórico pré-fix (~54 linhas pending retry_count=0) fica fora porque as
-   * varreduras só alcançam batches succeeded nas últimas 48h (janela
-   * preservada — critério de aceite).
+   * varreduras só alcançam batches succeeded dentro da janela configurável
+   * (`resolvePostDeployScanWindowHours()` — default 336h; subtarefa 1
+   * posdeploy-resgate-sem-janela-48h ampliou de 48h, a proteção anti-histórico
+   * permanece).
    */
   private static readonly ORPHAN_FIRST_RUN_SQL = `(
     pv.retry_count = 0
@@ -3658,7 +3844,8 @@ export class PostDeployVerifier {
    * arquivos `motor_dlq_archive` com `deadLetterReason: invalid-message`). Os
    * scans passaram a publicar taskId válido (tarefa primária do lote — abaixo),
    * e este predicate garante que a forma natural de promoção manual seja
-   * alcançada pela retomada level-triggered dentro da janela de 48h.
+   * alcançada pela retomada level-triggered dentro da janela de varredura
+   * configurável (`resolvePostDeployScanWindowHours()`).
    *
    * Conservador nas MESMAS três camadas do predicate órfão:
    *  1. `pending` + `verdict_json IS NOT NULL` + `retry_count = 0` — o fluxo
@@ -3673,8 +3860,10 @@ export class PostDeployVerifier {
    *     'postdeploy_monitor', prefixo `postdeploy-<batchId>-` comparado por
    *     LEFT + CHAR_LENGTH EXATO, não LIKE) — dono vivo protege a linha.
    *
-   * A janela de 48h do batch (deploy_batches.finished_at) é PRESERVADA: linhas
-   * fora dela usam o caminho manual documentado em
+   * A janela do batch (deploy_batches.finished_at) é a configurável
+   * (`resolvePostDeployScanWindowHours()` — default 336h, subtarefa 1
+   * posdeploy-resgate-sem-janela-48h): linhas fora dela usam o caminho manual
+   * documentado em
    * `projects/gerenteagentes/docs/POSTDEPLOY-VERIFIER.md` (re-injeção via
    * motor_outbox com payload canônico). A reemissão é idempotente: o
    * consumidor executa somente via claim CAS pending→running — duplicatas e
@@ -3713,14 +3902,21 @@ export class PostDeployVerifier {
    * transação do failed→pending — `execution_id` com prefixo determinístico
    * `postdeploy-refazer-<batchId>-` (comparação exata por LEFT+CHAR_LENGTH,
    * nunca LIKE — mesmo padrão da guarda de lease). Existindo tal linha na
-   * janela de 48h (mesma janela externa dos batches), o 'pending' é pedido
-   * humano e pode ser reemitido imediatamente. A guarda NOT EXISTS de lease
-   * viva 'postdeploy_monitor' permanece (irmã dos predicates existentes) e a
+   * janela de varredura (mesma janela externa dos batches —
+   * `resolvePostDeployScanWindowHours()`), o 'pending' é pedido humano e pode
+   * ser reemitido imediatamente. A guarda NOT EXISTS de lease viva
+   * 'postdeploy_monitor' permanece (irmã dos predicates existentes) e a
    * parede de concorrência continua sendo o claim CAS pending→running do
    * consumidor — reemissão duplicada é no-op por construção.
    *
-   * Sem bind parameters (48h literal espelha a janela do batch no WHERE
-   * externo) — os arrays de parâmetros das varreduras não mudam.
+   * Janela (subtarefa 1 — posdeploy-resgate-sem-janela-48h): este `? HOUR` era o
+   * literal de 48h que o próprio comentário declarava como ESPELHO da janela do
+   * batch no WHERE externo. Com a janela do batch configurável, manter o
+   * espelho exige o MESMO bind — uma intenção humana registrada há mais de 48h
+   * num batch ainda elegível continuaria zumbi (a classe que a tarefa
+   * extingue). Não é frescor de outra semântica: é a mesma elegibilidade vista
+   * pela intenção. Bind colocado imediatamente após o do WHERE externo, e os
+   * arrays das duas varreduras ganharam a entrada extra na MESMA posição.
    */
   private static readonly HUMAN_REDO_SQL = `(
     pv.status = 'pending'
@@ -3728,7 +3924,7 @@ export class PostDeployVerifier {
       SELECT 1 FROM motor_outbox mo
        WHERE mo.type = 'DEPLOY_BATCH_SUCCEEDED'
          AND LEFT(mo.execution_id, CHAR_LENGTH(pv.batch_id) + 20) = CONCAT('postdeploy-refazer-', pv.batch_id, '-')
-         AND mo.created_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+         AND mo.created_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
     )
     AND NOT EXISTS (
       SELECT 1 FROM motor_active_executions mae
@@ -3765,7 +3961,8 @@ export class PostDeployVerifier {
    * postdeploy-done-marker; e o mesmo swap pode matar uma execução já
    * claimada, deixando a linha 'running' órfã para sempre).
    *
-   * Varre linhas de batches succeeded nas últimas 48h:
+   * Varre linhas de batches succeeded dentro da janela configurável
+   * (`resolvePostDeployScanWindowHours()` — default 336h):
    * - pending com retry_count>0 → reemite a mensagem retry;
    * - 'running' com updated_at vencido (timeoutMs + margem) → re-pendencia
    *   atomicamente (resetStaleRunningVerification) e só então reemite —
@@ -3807,17 +4004,27 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; retry_count: number; status: string; verdict_null: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null; session_key: string | null; live_owner: number | string | null }>>(
         `SELECT pv.batch_id, pv.retry_count, pv.status,
                 (pv.verdict_json IS NULL) AS verdict_null,
                 (pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at < DATE_SUB(NOW(), INTERVAL ? SECOND)) AS heartbeat_stale,
+                -- Chave da sessão claimada + dono vivo (subtarefa 2 — mesma
+                -- fonte COALESCE da cremação/sweep e da guarda de lease):
+                -- alimenta a sonda de vivacidade antes de re-pendencia/claim.
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                (EXISTS (
+                  SELECT 1 FROM motor_active_executions mae
+                   WHERE mae.phase = 'postdeploy_monitor'
+                     AND mae.expires_at > NOW()
+                     AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+                )) AS live_owner,
                 ${WALL_SIGNATURE_FROM_VERDICT_SQL} AS wall_signature,
                 EXISTS ${REFAZER_REQUEST_OUTBOX_EXISTS_SQL} AS refazer_pending,
                 ${PostDeployVerifier.SCAN_TASK_ID_SUBSQL('pv.batch_id')} AS primary_task_id
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND (
               (
                 pv.retry_count > 0
@@ -3843,9 +4050,17 @@ export class PostDeployVerifier {
             )`,
         [
           this.heartbeatStaleSeconds,
+          // Janela de varredura (fonte única, subtarefa 1) — posição 2: vem antes
+          // das janelas stale porque o WHERE externo precede os predicados.
+          resolvePostDeployScanWindowHours(),
           this.staleRunningMinutes,
           this.staleRunningMinutes,
           this.staleRunningMinutes,
+          // HUMAN_REDO_SQL (espelho da mesma janela, subtarefa 1) — posição 6.
+          resolvePostDeployScanWindowHours(),
+          // WALL_LIMBO_SCAN_BRANCH_SQL (`retry_count >= ?`, R5/subtarefa 4 da
+          // base) — posição 7. Merge: o bind do limbo convive com o da janela
+          // configurável (ordem dos placeholders no WHERE).
           this.maxRetries,
           this.heartbeatStaleSeconds,
         ],
@@ -3888,13 +4103,29 @@ export class PostDeployVerifier {
           }
           continue
         }
+        // Adjudicação por sonda antes de re-pendencia/reemissão (subtarefa 2 —
+        // posdeploy-resgate-sem-janela-48h): sessão original viva → hold com
+        // histerese (reatar, nunca segunda sessão); terminal com veredito →
+        // resgate canônico; morta/indisponível → fluxo histórico abaixo.
+        const probeVerdict = row.status === 'running'
+          ? await this.adjudicateZombieClaimByProbe({
+              batchId,
+              sessionKey: row.session_key,
+              liveOwner: Number(row.live_owner ?? 0) === 1,
+              primaryTaskId: row.primary_task_id,
+            })
+          : { resolved: false, probe: null as PostDeploySessionProbeResult | null }
+        if (probeVerdict.resolved) continue
         // Resgate pela janela de frescor (subtarefa 3 — classe 567): zumbi com
         // retries esgotados vira terminal 'stale' com alerta nomeado; demais
-        // seguem o re-pendenciar CAS abaixo.
-        if (row.status === 'running' && heartbeatStale && retryCount >= this.maxRetries) {
-          if (!await this.markStaleTerminal(batchId)) continue
+        // seguem o re-pendenciar CAS abaixo. Na retomada ampliada (subtarefa 2),
+        // sonda `dead` (404/terminal sem veredito) também prova a exaustão mesmo
+        // com heartbeat dentro do prazo (zumbis 621/610/590) — a CAS alargada
+        // exige 'running' e lease não-viva, nunca deixando dono órfão.
+        if (row.status === 'running' && retryCount >= this.maxRetries && (heartbeatStale || probeVerdict.probe?.status === 'dead')) {
+          if (!await this.markStaleTerminal(batchId, heartbeatStale)) continue
           await this.purgeStaleMonitorLeases(batchId)
-          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount)
+          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount, probeVerdict.probe)
           continue
         }
         // 'running' órfã: primeiro re-pendencia (CAS). Se outra instância
@@ -3944,7 +4175,8 @@ export class PostDeployVerifier {
    * nunca recebe o evento daquele batch.
    *
    * Busca em deploy_batches os batches com status='succeeded' finalizados
-   * nas últimas 48 horas SEM linha em motor_postdeploy_verifications e
+   * dentro da janela configurável (`resolvePostDeployScanWindowHours()` —
+   * default 336h) SEM linha em motor_postdeploy_verifications e
    * dispara verificação pendente para cada um.
    *
    * Idempotente: cada batch é reivindicado via claimVerification() antes
@@ -3963,12 +4195,25 @@ export class PostDeployVerifier {
     await this.cremateBurnedClaims()
 
     try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null }>>(
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; verification_id: number | null; verification_status: string | null; retry_count: number | null; has_verdict: number; heartbeat_stale: number; wall_signature: string | null; refazer_pending: number | null; primary_task_id: string | null; session_key: string | null; live_owner: number | string | null }>>(
         `SELECT db.batch_id,
                 pv.id AS verification_id,
                 pv.status AS verification_status,
                 pv.retry_count,
                 (pv.verdict_json IS NOT NULL) AS has_verdict,
+                -- Chave da sessão claimada (subtarefa 2 — resgate por sonda):
+                -- mesma fonte COALESCE da cremação/sweep; alimenta a sonda de
+                -- vivacidade ANTES de qualquer re-pendência/claim/exaustão.
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+                -- Dono vivo (lease postdeploy_monitor vigente): adjudicação por
+                -- sonda NUNCA decide sobre execução em curso — dono vivo é
+                -- gerido pelo sweep de dono morto (migration 0145), não aqui.
+                (EXISTS (
+                  SELECT 1 FROM motor_active_executions mae
+                   WHERE mae.phase = 'postdeploy_monitor'
+                     AND mae.expires_at > NOW()
+                     AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+                )) AS live_owner,
                 -- Lease de INTENÇÃO expirada (migration 0142): processo morto entre o
                 -- claim e a criação da sessão deixa intent_lease_expires_at vencer em
                 -- MINUTOS — retomada alcança sem esperar staleRunningMinutes (~20min).
@@ -3983,7 +4228,7 @@ export class PostDeployVerifier {
            FROM deploy_batches db
            LEFT JOIN motor_postdeploy_verifications pv ON pv.batch_id = db.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND (
               pv.id IS NULL
               OR (pv.status = 'pending' AND pv.retry_count > 0)
@@ -4002,9 +4247,18 @@ export class PostDeployVerifier {
             )`,
         [
           this.heartbeatStaleSeconds,
+          // Janela de varredura (fonte única, subtarefa 1) — posição 2: o WHERE
+          // externo do batch vem depois do heartbeat do SELECT e antes das
+          // janelas stale dos predicados.
+          resolvePostDeployScanWindowHours(),
           this.staleRunningMinutes,
           this.staleRunningMinutes,
           this.staleRunningMinutes,
+          // HUMAN_REDO_SQL (espelho da mesma janela, subtarefa 1) — posição 6.
+          resolvePostDeployScanWindowHours(),
+          // WALL_LIMBO_SCAN_BRANCH_SQL (`retry_count >= ?`, R5/subtarefa 4 da
+          // base) — posição 7. Merge: o bind do limbo convive com o da janela
+          // configurável (ordem dos placeholders no WHERE).
           this.maxRetries,
           this.heartbeatStaleSeconds,
         ],
@@ -4052,13 +4306,32 @@ export class PostDeployVerifier {
         // pura, sem resgate — o operador pediu verificação nova.
         const isOrphanFirstRun = row.verification_id != null && retryCount === 0 && Number(row.has_verdict ?? 0) === 0
         const heartbeatStale = Number(row.heartbeat_stale ?? 0) === 1
+        // Adjudicação por sonda ANTES de re-pendencia/claim/exaustão (subtarefa 2
+        // — posdeploy-resgate-sem-janela-48h, ordem do Alexandre 30/12): linha
+        // 'running' com claim morto e SESSÃO ORIGINAL VIVA no Gateway é
+        // reatada (hold com histerese, família postdeploy_resume_hold_active_run)
+        // — nunca aberta segunda sessão; sessão terminal com veredito é coletada
+        // pelo resgate canônico; morta/indisponível segue o fluxo histórico.
+        const probeVerdict = isOrphanRunning
+          ? await this.adjudicateZombieClaimByProbe({
+              batchId,
+              sessionKey: row.session_key,
+              liveOwner: Number(row.live_owner ?? 0) === 1,
+              primaryTaskId: row.primary_task_id,
+            })
+          : { resolved: false, probe: null as PostDeploySessionProbeResult | null }
+        if (probeVerdict.resolved) continue
         // Resgate pela janela de frescor (subtarefa 3 — classe 567): zumbi com
         // heartbeat vencido E retries esgotados vira terminal 'stale' com
-        // alerta nomeado (CAS); o resgatado perdedor desiste.
-        if (isOrphanRunning && heartbeatStale && retryCount >= this.maxRetries) {
-          if (!await this.markStaleTerminal(batchId)) continue
+        // alerta nomeado (CAS); o resgatado perdedor desiste. Na retomada
+        // ampliada (subtarefa 2), a sonda `dead` (404/terminal sem veredito —
+        // 621/610/590: heartbeat congelado há dias mas dentro do prazo) também
+        // prova a exaustão: a CAS larga a guarda de heartbeat e mantém a de
+        // vida ('running'), NUNCA deixando a linha sem dono.
+        if (isOrphanRunning && retryCount >= this.maxRetries && (heartbeatStale || probeVerdict.probe?.status === 'dead')) {
+          if (!await this.markStaleTerminal(batchId, heartbeatStale)) continue
           await this.purgeStaleMonitorLeases(batchId)
-          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount)
+          await this.alertStaleTerminal(batchId, String(row.primary_task_id ?? '').trim() || batchId, retryCount, probeVerdict.probe)
           continue
         }
 
@@ -5212,7 +5485,7 @@ export class PostDeployVerifier {
            FROM motor_postdeploy_verifications pv
            JOIN deploy_batches db ON db.batch_id = pv.batch_id
           WHERE db.status = 'succeeded'
-            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+            AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
             AND pv.status = 'running'
             ${batchFilter}
             AND EXISTS (
@@ -5221,7 +5494,9 @@ export class PostDeployVerifier {
                  AND mae.expires_at > NOW()
                  AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
             )`,
-        batchFilter ? (options?.batchIds ?? []).map(String) : [],
+        // Janela de varredura (fonte única, subtarefa 1) SEMPRE primeiro bind —
+        // precede o filtro opcional de batch no texto do SQL.
+        [resolvePostDeployScanWindowHours(), ...(batchFilter ? (options?.batchIds ?? []).map(String) : [])],
       )
       summary.candidates = rows.length
       for (const row of rows) {

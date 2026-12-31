@@ -12,7 +12,7 @@
 //   consumido aqui, nunca recriado).
 // - Fase PRÓPRIA `plan_review`: lease em motor_active_executions vinculado à TAREFA
 //   principal (subtarefa_id NULL) e espera durável `capacity_wait_phase='plan_review'`
-//   (migration 0154). NÃO reaproveita 'monitor' (missão de bloqueio) nem 'review'.
+//   (migration 0157). NÃO reaproveita 'monitor' (missão de bloqueio) nem 'review'.
 // - Contagem de cota explícita: plan_review conta no MESMO bucket de revisão —
 //   review_count = leases phase IN ('review','plan_review') regidos por
 //   `limite_revisoes` E pelo `limite_execucao_total` compartilhado (ProviderCapacity,
@@ -244,7 +244,7 @@ const MONITOR_CHAIN_SQL = `SELECT selection.model, selection.provider FROM proje
 
 /**
  * Espera durável de capacidade da revisão de plano no domínio `capacity_wait_*`
- * da TAREFA dona (phase `'plan_review'` — ENUM ampliado pela migration 0154).
+ * da TAREFA dona (phase `'plan_review'` — ENUM ampliado pela migration 0157).
  * Espelha `REVIEW_CAPACITY_WAIT_PERSIST_SQL` do SubtaskReviewRunner: relógio
  * (`capacity_wait_since`) e alerta único sobrevivem a reentradas pelo MESMO
  * motivo; troca de motivo reinicia ambos. Sem linha em `motor_execution_wait_queue`

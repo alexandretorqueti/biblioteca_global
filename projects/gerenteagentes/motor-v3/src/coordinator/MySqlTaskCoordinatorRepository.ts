@@ -663,7 +663,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
     opts?: { planReviewEnabled?: boolean | null },
   ): Promise<void> {
     // task-p2-1403/2517 — flag lida pelo CHAMADOR uma única vez por análise
-    // (TaskCoordinator/Reconciler via getPlanReviewEnabled; migration 0158).
+    // (TaskCoordinator/Reconciler via getPlanReviewEnabled; migration 0161).
     // `false` ⇒ ramo 'plan' segue o caminho PRÉ-FUNCIONALIDADE (materialização
     // direta nesta transação, zero task_plan_reviews). Omitido/true/undefined ⇒
     // fluxo vigente da feat (draft + materialização condicionada) — fakes e
@@ -1022,7 +1022,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
 
   /**
    * task-p2-1400/2487 — converte uma entrada de plano (draft camelCase do
-   * analista OU subtarefa snake_case do contrato revisor — migration 0152) no
+   * analista OU subtarefa snake_case do contrato revisor — migration 0155) no
    * formato interno PlannedSubtask usado pela materialização. A tolerância aos
    * dois formatos é a mesma da `comparableView` de planReviewMaterialization
    * (subtarefa 2486): o candidato revisado chega snake_case, o draft do banco
@@ -1085,7 +1085,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         origem: string
         payload: unknown
       }>
-      /** migration 0156: vínculo draft⇄subtarefas (NULL em caminhos sem revisão). */
+      /** migration 0159: vínculo draft⇄subtarefas (NULL em caminhos sem revisão). */
       draftId?: number | null
       skipExistingGuard?: boolean
     },
@@ -1164,7 +1164,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   }
 
   /**
-   * task-p2-1403/2517 — flag `plan_review_enabled` do projeto (migration 0158).
+   * task-p2-1403/2517 — flag `plan_review_enabled` do projeto (migration 0161).
    * Lida pelo coordinator UMA vez por análise (sem cache em memória — ligar/
    * desligar na tela de configuração vale para a próxima análise sem redeploy).
    * `projetos_captados` é a raiz do JOIN: slug inexistente ⇒ `null` (tarefa órfã
@@ -1193,7 +1193,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
    * sendo o FOR UPDATE + materializado_em de materializeDraftForExecution).
    * Retorna `null` quando não há draft para (tarefa, executionId).
    *
-   * Semântica dos flags (ciclo de vida documentado na migration 0155):
+   * Semântica dos flags (ciclo de vida documentado na migration 0158):
    * - `veredito != null`: parecer já GRAVADO na linha (NULL→valor nunca
    *   reabre) ⇒ uma nova revisão seria redundante — o coordinator pula;
    * - `materializadoEm`: subtarefas já existem e a tarefa está `ready` ⇒
@@ -1236,7 +1236,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
    * subtarefa 2486, registrado aqui na MESMA transação). Tudo que fecha a
    * materialização é atômico: registro do parecer (plano_revisado/veredito/
    * justificativas, só de NULL→valor — parecer já gravado nunca é reaberto),
-   * INSERTs das subtarefas com vínculo `task_plan_review_id` (migration 0156),
+   * INSERTs das subtarefas com vínculo `task_plan_review_id` (migration 0159),
    * `plan_coverage` espelhado do plano escolhido, marcação
    * materializado_em/consumido_em do draft e a virada de status para `ready`
    * (realtime.append no mesmo commit). Qualquer falha no meio faz ROLLBACK
@@ -1290,7 +1290,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         veredito: string | null
         plano_revisado: unknown
         materializado_em: unknown
-        // task-p2-1402/2498 — colunas de auditoria (0155+0157): fonte da verdade
+        // task-p2-1402/2498 — colunas de auditoria (0158+0160): fonte da verdade
         // quando o parecer foi gravado por outra sessão (retomada pós-crash).
         modelo: string | null
         provider: string | null
@@ -1445,7 +1445,7 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
         ? normalizePlanSubtasks(effectivePlan)
         : analystSubtasks
       // plan_coverage sempre no formato do contrato do analista ({requirements, coverage:[...]}) —
-      // o candidato snake traz coverage/requirements na RAIZ (migration 0152); achatar em
+      // o candidato snake traz coverage/requirements na RAIZ (migration 0155); achatar em
       // array puro quebraria consumidores que lêem a forma do draft.
       const chosenCoverage = effectivePlan
         ? (isPlainRecord(effectivePlan.coverage)

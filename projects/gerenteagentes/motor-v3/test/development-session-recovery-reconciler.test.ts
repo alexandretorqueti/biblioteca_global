@@ -287,4 +287,47 @@ describe('DevelopmentSessionRecoveryReconciler', () => {
     })
     expect(pool.query).not.toHaveBeenCalledWith(expect.stringContaining('last_activity_at=NOW()'), [7])
   })
+
+  it('modelo local aplica folga derivada do piso local (>= 90 ciclos) antes de encerrar por no_progress', async () => {
+    const localRow = { ...row, model: 'qwen4-35b-a3b-cpu', subtask_provider: 'llama-cpu-qwen4', no_progress_touch_count: 29 }
+    const { reconciler, repository } = setup({ isComplete: false }, localRow, {
+      maxNoProgressTouches: 30, noProgressAlertThreshold: 5,
+    })
+
+    await reconciler.reconcile()
+
+    // No 30º ciclo um modelo pago já teria sofrido requeue; modelo local continua aguardando
+    expect(repository.requeueInterruptedExecution).not.toHaveBeenCalled()
+  })
+
+  it('no teto de no_progress, aborta no Gateway antes de requeue; se abort falhar, RETÉM a sessão sem duplicar', async () => {
+    // 1) abort falha ⇒ retém (não chama requeueInterruptedExecution)
+    const rowAtLimit = { ...row, no_progress_touch_count: 2 }
+    const s1 = setup({ isComplete: false }, rowAtLimit, { maxNoProgressTouches: 3, noProgressAlertThreshold: 2 })
+    ;(s1.consoleApi as { abortSession?: unknown }).abortSession = vi.fn().mockResolvedValue({ aborted: false, error: 'gateway_timeout' })
+
+    await s1.reconciler.reconcile()
+
+    expect((s1.consoleApi as { abortSession: ReturnType<typeof vi.fn> }).abortSession).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionKey: row.session_key }),
+    )
+    expect(s1.repository.requeueInterruptedExecution).not.toHaveBeenCalled()
+    expect(s1.events.record).toHaveBeenCalledWith(
+      'task-p2-905',
+      'development_session_no_progress_abort_failed',
+      'motor',
+      expect.objectContaining({ sessionId: 7, count: 3, effectiveLimit: 3 }),
+    )
+
+    // 2) abort confirmado ⇒ prossegue com requeue
+    const s2 = setup({ isComplete: false }, rowAtLimit, { maxNoProgressTouches: 3, noProgressAlertThreshold: 2 })
+    ;(s2.consoleApi as { abortSession?: unknown }).abortSession = vi.fn().mockResolvedValue({ aborted: true })
+
+    await s2.reconciler.reconcile()
+
+    expect((s2.consoleApi as { abortSession: ReturnType<typeof vi.fn> }).abortSession).toHaveBeenCalledTimes(1)
+    expect(s2.repository.requeueInterruptedExecution).toHaveBeenCalledWith(
+      'task-p2-905', 1219, 'exec-905', 'development_session_no_progress_limit:3',
+    )
+  })
 })

@@ -29,6 +29,13 @@
 > apenas expõe — política automática (§9 do desenho `REVISAO-ANALISTA-SUBTAREFAS.md`)
 > fica fora de escopo. Referência: [docs/PAINEL-CALIBRACAO-MODELOS.md](docs/PAINEL-CALIBRACAO-MODELOS.md).
 
+> **Nota v1.6 (2026-12-30):** adicionada a [§5.4 Verificação de presença em produção](#54-verificação-de-presença-em-produção-motor-v3)
+> (task-p2-1428, Botão Confirmar Deploy) — GET `motor/task/:id/deploy-verification`
+> no motor e nova semântica do `POST /api/gerenteagentes/tarefas/:id/confirm-deploy`:
+> promoção para `deployed` só com evidência A/B/C de que as entregas já estão em
+> produção; caso contrário `400 "Tarefa ainda não deployada"`. Comportamento,
+> hierarquia de evidências e limitações: [docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md](docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md).
+
 > **Nota v1.4 (2026-12-06):** `POST /api/gerenteagentes/tarefas` passa a aceitar
 > o campo **opcional** `funcionalidadeId` (vínculo a funcionalidade — [§8](#8-funcionalidades-gf2)
 > — já na criação da tarefa; ver §3.1). Semântica `NULL` = sem vínculo, fluxo de
@@ -626,7 +633,7 @@ objeto `task` do motor-detail passou a incluir `planReview` — o resumo da
 normalizado por `normalizarPlanReviewResumo` (`api/calibracao-revisao-plano.ts`).
 Alimenta o badge "plano revisado (n→m)" / "revisão de plano pulada" no detalhe
 da tarefa do Mapa de agentes. `null` quando a tarefa nunca foi revisada **ou**
-quando a tabela ainda não existe (banco pré-migration 0155) — a consulta é
+quando a tabela ainda não existe (banco pré-migration 0158) — a consulta é
 aditiva e degrada em silêncio, nunca derruba o detalhe. Shape:
 
 ```json
@@ -771,6 +778,48 @@ com o `segundos` do bloco e o tempo de pausa permanece descontado.
 
 O endpoint retorna `404` para tarefa inexistente e não executa operações de
 escrita.
+
+### 5.4 Verificação de presença em produção (Motor v3)
+
+Contrato completo do comportamento, da hierarquia de evidências R5 e das
+limitações conhecidas em
+[docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md](docs/BOTAO-CONFIRMAR-DEPLOY-VERIFICACAO.md).
+Adição registrada aqui por ser mudança de contrato da API (task-p2-1428,
+tarefa *Botão Confirmar Deploy*).
+
+**GET `/api/motor/task/:id/deploy-verification`** *(rota interna do motor — a UI nunca fala com o motor; consumida pelo gate do §3.2/confirm-deploy)*
+Somente leitura. `:id` aceita external_id ou id numérico do motor.
+Verifica se as entregas da tarefa já estão em produção seguindo a hierarquia:
+**(A)** batch succeeded vinculado à tarefa (`deploy_requests.status='succeeded'`
++ `deploy_batches.status='succeeded'`) → prova canônica que dispensa git;
+**(B)** ancestralidade de algum commit de entrega contra o ref de produção
+(`git merge-base --is-ancestor`); **(C)** conteúdo idêntico dos arquivos alterados
+contra o ref de produção. Ref inatingível **nunca** conta como "em produção".
+
+```json
+// Response 200 (exemplo com recusa legítima)
+{
+  "emProducao": false,
+  "evidencias": [{ "tipo": "ref_producao", "detalhe": "origin/main:a1b2c3d4e5f6" }],
+  "faltantes": [
+    { "arquivo": "src/api/x.ts", "motivo": "conteúdo diverge do ref de produção" }
+  ]
+}
+```
+
+| Status | Corpo | Significado |
+|---|---|---|
+| 200 | `{ emProducao, evidencias[], faltantes[] }` | Verificação concluída; `false` é resposta legítima, não erro. |
+| 404 | `{ error, code: 'task_not_found', exists: false }` | Tarefa inexistente no motor. |
+| 503 | `{ error, code, emProducao: null }` | Bloqueio honesto (`config_repo_ausente`, `ref_producao_inacessivel`, `git_indisponivel`) — a API nunca promove por omissão. |
+
+**Nova semântica de POST `/api/gerenteagentes/tarefas/:id/confirm-deploy`** (§3.2):
+após exigir status `completed` no motor (inalterado), a API consulta a rota acima e:
+- `emProducao=true` → promove para `deployed`; o evento `deploy_confirmed` e a resposta passam a carregar o bloco **aditivo** `verificacao: { emProducao: true, evidencias[] }`;
+- `emProducao=false` → `400 "Tarefa ainda não deployada"` + sufixo opcional `— faltantes: <arquivo|commit>: <motivo>; ...` (máx. 12); nada é gravado nem promovido;
+- falha de transporte/resposta inválida/status != 200 do motor → `400 "Não foi possível verificar o deploy: <motivo>"`.
+
+A UI (Mapa de agentes) exibe a recusa como aviso visível (`MuiAlert`) preservando o status `completed` e o botão; no sucesso mantém o update otimista para `deployed`. Cobertura: `motor-v3/test/deploy-task-deploy-verification.test.ts`, `api/__tests__/gerenteagentes.service.confirm-deploy-realtime.spec.ts`, `screens/__tests__/OperationMapScreen.detailPanel.test.tsx`.
 
 ---
 
@@ -1341,7 +1390,7 @@ mudança que o revisor fez no plano e custo médio da sessão de revisão.
 
 **GET `/api/gerenteagentes/relatorios/calibracao-revisao-plano`**
 Roles: `admin`, `gerente`, `operador`. Agregação somente leitura de
-`task_plan_reviews` (migrations 0157 + campos de auditoria 0157), filtrando
+`task_plan_reviews` (migrations 0160 + campos de auditoria 0160), filtrando
 `veredito IS NOT NULL`. A SQL canônica e a agregação vivem no módulo puro
 `api/calibracao-revisao-plano.ts` (zero imports NestJS/DB/rede), mesma família
 de `calibracao-revisao.ts`; paridade travada por teste.
@@ -1355,7 +1404,7 @@ de `calibracao-revisao.ts`; paridade travada por teste.
 | (nenhum) | Todo o histórico, sem filtro de data (`periodo: { desde: null, ate: null }`). |
 
 Entrada inválida → `400` com mensagem PT-BR. Tabela ausente (banco
-pré-migration 0155) ou sem dados → estrutura **zerada** (`totalRevisoes: 0`,
+pré-migration 0158) ou sem dados → estrutura **zerada** (`totalRevisoes: 0`,
 percentuais `0`, `duracaoMediaMs: null`, arrays vazios), nunca `500`.
 
 ```json

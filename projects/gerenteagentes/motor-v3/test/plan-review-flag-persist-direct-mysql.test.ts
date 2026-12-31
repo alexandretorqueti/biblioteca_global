@@ -19,7 +19,7 @@ import {
 /**
  * task-p2-1403 (funcionalidade revisao-de-plano-analista), subtarefa 2517 —
  * `persistAnalysis` com `opts.planReviewEnabled === false` (flag por projeto da
- * migration 0158) segue o caminho PRÉ-FUNCIONALIDADE: materialização direta das
+ * migration 0161) segue o caminho PRÉ-FUNCIONALIDADE: materialização direta das
  * subtarefas do analista na MESMA transação, ZERO linhas em `task_plan_reviews`,
  * zero eventos plan_review_*. SUÍTE DE AMBIENTE: MySQL real (database scratch
  * isolada; falha alto sem MySQL — sem skip silencioso), mesmo padrão de
@@ -44,9 +44,9 @@ import {
  */
 
 const env = resolveMotorMySqlEnv()
-const MIGRATION_0153_FILE = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
-const MIGRATION_0154_FILE = fileURLToPath(new URL('../../migrations/0156_subtarefas_task_plan_review_id.sql', import.meta.url))
-const MIGRATION_0156_FILE = fileURLToPath(new URL('../../migrations/0158_plan_review_enabled.sql', import.meta.url))
+const MIGRATION_0153_FILE = fileURLToPath(new URL('../../migrations/0158_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_0154_FILE = fileURLToPath(new URL('../../migrations/0159_subtarefas_task_plan_review_id.sql', import.meta.url))
+const MIGRATION_0156_FILE = fileURLToPath(new URL('../../migrations/0161_plan_review_enabled.sql', import.meta.url))
 const PMC_DDL = `CREATE TABLE \`projeto_motor_config\` (
   \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
   \`projeto_id\` bigint unsigned NOT NULL,
@@ -188,7 +188,7 @@ describe('persistAnalysis — flag plan_review_enabled=false = fluxo pré-funcio
     await applyScratchSchema(pool)
     await applyFeatureContextScratchSchema(pool)
     await applyScratchDdlIdempotent(pool, [PROJETOS_CAPTADOS_MIN_DDL, PMC_DDL])
-    // 0157 (tarefa do draft), 0158 (vínculo) e 0158 (a flag) aplicadas pelas
+    // 0160 (tarefa do draft), 0161 (vínculo) e 0161 (a flag) aplicadas pelas
     // migrations canônicas — fidelidade ao schema de produção, inclusive as
     // guardas information_schema/PREPARE (mesma conexão da sessão @vars).
     await applyScratchDdlIdempotent(pool, await migrationStatements(MIGRATION_0153_FILE))

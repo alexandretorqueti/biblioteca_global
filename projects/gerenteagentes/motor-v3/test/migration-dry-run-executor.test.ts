@@ -377,7 +377,7 @@ describe('MigrationDryRunExecutor', () => {
       await git(ws, ['commit', '-m', 'baseline', '--allow-empty'])
       const baseCommit = (await git(ws, ['rev-parse', 'HEAD'])).trim()
 
-      // Caso real (migration 0153_analista_revisao_plano.sql, gate pre_deploy da
+      // Caso real (migration 0156_analista_revisao_plano.sql, gate pre_deploy da
       // tarefa 1390): seed idempotente `INSERT ... SELECT ... FROM DUAL WHERE
       // NOT EXISTS` — padrão canônico da base (0065/0083). A extração capturava
       // `DUAL` como tabela, o clone tolerava o 1146 do SHOW CREATE (não existe

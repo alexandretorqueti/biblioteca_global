@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { AnalysisOutcome } from '../src/analysis/AnalystReply.js'
 import { validatePlanForMaterialization, registerPlanReviewOutcome, isDeepEqualJson, normalizeCoverageEntries, checkMaterializationInvariants } from '../src/review/planReviewMaterialization.js'
 
-/** Espelho local estável do contrato JSON snake_case publicado (`analista.revisao_plano`, migration 0152). */
+/** Espelho local estável do contrato JSON snake_case publicado (`analista.revisao_plano`, migration 0155). */
 
 interface ContractSubtaskJson { seq: number; titulo: string; scope: string; acceptance_criteria: string[]; deliverables: string[]; requirements_covered: string[]; depends_on: number[]; completion_kind: string; justificativa?: string }
 

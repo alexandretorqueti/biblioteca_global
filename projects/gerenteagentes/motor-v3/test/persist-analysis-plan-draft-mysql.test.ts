@@ -30,7 +30,7 @@ import {
 
 const env = resolveMotorMySqlEnv()
 // A migration canônica é a FONTE do DDL no teste — fidelidade ao schema de produção sem cópia divergente.
-const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0158_task_plan_reviews.sql', import.meta.url))
 
 const CHATS_DDL = `CREATE TABLE IF NOT EXISTS \`tarefa_chats\` (
   \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
@@ -117,7 +117,7 @@ describe('persistAnalysis — DRAFT do plano sem materialização (task-p2-1400/
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool)
     await applyFeatureContextScratchSchema(pool)
-    // DDL da própria migration canônica 0155_task_plan_reviews (statement único).
+    // DDL da própria migration canônica 0158_task_plan_reviews (statement único).
     const migrationSql = await readFile(MIGRATION_FILE, 'utf8')
     await applyScratchDdlIdempotent(pool, [migrationSql])
     await applyScratchDdlIdempotent(pool, [CHATS_DDL, CHECKPOINTS_DDL, ANALYST_SESSIONS_DDL, ...REALTIME_PROJECTION_SCRATCH_DDL])

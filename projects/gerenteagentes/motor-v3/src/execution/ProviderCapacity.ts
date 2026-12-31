@@ -9,7 +9,7 @@ import type { PoolConnection, RowDataPacket } from 'mysql2/promise'
  * DECISÃO DE CONTAGEM: revisão de plano é revisão DO ANALISTA → conta em
  * `limite_revisoes` (mesmo bucket da fase `'review'`) e também no
  * `limite_execucao_total`. Saturação gera espera durável com phase `'plan_review'`
- * (ENUM ampliado pela migration 0154_capacity_wait_phase_plan_review.sql).
+ * (ENUM ampliado pela migration 0157_capacity_wait_phase_plan_review.sql).
  */
 export type ProviderPhase = 'analysis' | 'development' | 'monitor' | 'review' | 'plan_review'
 
@@ -171,7 +171,7 @@ export async function selectProviderChainPair(
  * nem `'review'`) mas conta NO MESMO bucket: leases vivos phase IN ('review',
  * 'plan_review') somam em `review_count` → regidos por `limite_revisoes` e pelo
  * total compartilhado. Decisão registrada na spec §4.4; espera durável usa
- * phase `'plan_review'` (ENUM ampliado pela migration 0154).
+ * phase `'plan_review'` (ENUM ampliado pela migration 0157).
  * PÓS-DEPLOY (tarefa monitor-posdeploy-leitura, subtarefa 3 — decisão do
  * Alexandre 2026-12-15): o Monitor clássico (lease `phase='monitor'`) continua
  * contando em `monitor_count` E no `limite_execucao_total` exatamente como

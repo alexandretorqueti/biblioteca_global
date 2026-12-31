@@ -47,6 +47,11 @@ import { randomUUID } from 'node:crypto'
 import type { Pool, RowDataPacket } from 'mysql2/promise'
 import { isMotorIdleQuery, postDeployRequiresIdleQuery } from '../shared/motorIdlePredicate.js'
 import { releaseIntegrationLease, tryAcquireIntegrationLease } from '../features/integration-lease.js'
+// Fonte ÚNICA da janela de varredura pós-deploy (subtarefa 1
+// posdeploy-resgate-sem-janela-48h): o verifier é o dono da resolução
+// (env MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS, default 336h); este reconciler
+// apenas a consome — sem segundo literal para a janela jamais divergir.
+import { resolvePostDeployScanWindowHours } from './PostDeployVerifier.js'
 
 /** Porta mínima do verifier que este reconciler consome (yieldRunningForPipeline público). */
 export interface PostDeployYieldTarget {
@@ -78,7 +83,7 @@ const RUNNING_WITH_LIVE_LEASE_SQL = `SELECT pv.batch_id, pc.slug AS project_slug
      AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
     AND mae.expires_at > NOW()
   WHERE db.status = 'succeeded'
-    AND db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
+    AND db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)
     AND pv.status = 'running'
   GROUP BY pv.batch_id, pc.slug`
 
@@ -153,7 +158,11 @@ export class PostDeployYieldReconciler {
 
     let rows: Array<RowDataPacket & { batch_id: string; project_slug: string | null; started_at: unknown }>
     try {
-      ;[rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; project_slug: string | null; started_at: unknown }>>(RUNNING_WITH_LIVE_LEASE_SQL)
+      ;[rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; project_slug: string | null; started_at: unknown }>>(
+        RUNNING_WITH_LIVE_LEASE_SQL,
+        // Janela de varredura configurável (fonte única no verifier, subtarefa 1).
+        [resolvePostDeployScanWindowHours()],
+      )
     } catch (error) {
       console.warn('[PostDeployYieldReconciler] Scan de candidatas falhou:', error instanceof Error ? error.message : String(error))
       return result

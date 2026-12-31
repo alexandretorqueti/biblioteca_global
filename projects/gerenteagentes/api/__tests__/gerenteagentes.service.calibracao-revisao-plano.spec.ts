@@ -9,7 +9,7 @@
  *   executa a SQL canonica do modulo puro exatamente uma vez por chamada e
  *   devolve { periodo, totais, distribuicaoMudancas, porModelo, geradoEm };
  * - periodo invalido -> BadRequestException com mensagem PT-BR (nunca 500);
- * - tabela ausente (banco pre-migration 0157, ER_NO_SUCH_TABLE/1146) ->
+ * - tabela ausente (banco pre-migration 0160, ER_NO_SUCH_TABLE/1146) ->
  *   estrutura zerada sem erro;
  * - motorDetailTarefa expoe `task.planReview` quando ha linha em
  *   `task_plan_reviews`, e `null` quando nao ha revisao nem quando a consulta

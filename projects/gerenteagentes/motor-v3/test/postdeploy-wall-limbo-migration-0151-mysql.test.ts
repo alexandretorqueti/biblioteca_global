@@ -33,9 +33,8 @@ import {
  *    intocadas;
  *  - IDEMPOTÊNCIA: re-execução é no-op (MODIFY estrutural + UPDATE não encontra
  *    mais linhas pending do limbo);
- *  - journal registra 0151 exatamente uma vez, depois de 0150, idx==posição
- *    e `when` estritamente crescente — posição relativa, NÃO "ao FIM":
- *    migrations novas podem ser empilhadas depois desta sem quebrar o assert;
+ *  - journal registra 0151 exatamente uma vez, ao FIM, idx==posição e `when`
+ *    estritamente crescente (e 0150 permanece presente antes dela);
  *  - rollback documentado no cabeçalho restaura o ENUM sem 'awaiting_human'
  *    (re-pendurando as linhas antes, como o comentário prescreve).
  */
@@ -148,26 +147,22 @@ describe('migration 0151 — estática (arquivo + journal)', () => {
     expect(raw).toContain("SET `status` = 'pending'")
   })
 
-  it('journal registra 0151 exatamente uma vez, após 0150, idx==posição e when crescente', async () => {
+  it('journal registra 0151 exatamente uma vez, idx==posição e when crescente (0150 presente antes)', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as { entries: Array<{ idx: number; tag: string; when: number }> }
     const hits = journal.entries.filter(e => e.tag === TAG)
     expect(hits).toHaveLength(1)
     const position = journal.entries.findIndex(e => e.tag === TAG)
-    // Generalizado (R5 — merge base→feat): assim como o teste da 0149 foi
-    // generalizado quando a 0150 chegou e o da 0150 quando a 0151 chegou,
-    // exigir "ao FIM" quebraria a cada migration nova empilhada depois.
-    // A posição relativa continua travada: 0151 existe, vem DEPOIS de
-    // 0150_postdeploy_wall_budget_extends, idx==posição para TODAS as
-    // entradas (forEach abaixo) + `when` estritamente crescente sobre a
-    // entrada anterior — nenhuma reordenação é possível sem violar um assert.
-    expect(position).toBeGreaterThan(-1)
+    // (Originalmente `position === entries.length - 1`: a migration 0152
+    //  (sessao_chave_widen_255, bloqueio 5452) passou a ocupar o topo — mesma
+    //  adaptação documentada do precedente 0123 (task-p2-1234). As invariâncias
+    //  reais continuam travadas abaixo: unicidade, idx==posição, vizinhança
+    //  imediata com 0150 e `when` estritamente crescente em TODO o journal.)
     expect(hits[0]!.idx).toBe(position)
-    const prevPos = journal.entries.findIndex(e => e.tag === '0150_postdeploy_wall_budget_extends')
-    expect(prevPos).toBeGreaterThan(-1)
-    expect(position).toBeGreaterThan(prevPos)
     const prev = journal.entries[position - 1]
+    expect(prev.tag).toBe('0150_postdeploy_wall_budget_extends')
     expect(hits[0]!.when).toBeGreaterThan(prev.when)
     journal.entries.forEach((e, i) => expect(e.idx).toBe(i))
+    journal.entries.forEach((e, i) => i > 0 && expect(e.when).toBeGreaterThan(journal.entries[i - 1]!.when))
   })
 })
 

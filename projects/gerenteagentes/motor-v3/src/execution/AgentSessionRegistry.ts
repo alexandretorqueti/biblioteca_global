@@ -94,6 +94,56 @@ export async function closeSupersededAgentSessions(
 }
 
 /**
+ * Encerra a linha `active` da sessão ANTERIOR substituída pela escalada/promoção
+ * (tarefa task-p2-1440, subtarefa 1 — Desvio 4 "Fantasmas B", frente C): casa por
+ * `(subtarefa_id, purpose)` + runtime id OU session key da anterior (ambos opcionais,
+ * pelo menos um obrigatório) e grava `close_reason='superseded_by:<token>'` com o
+ * marcador canônico truncado a varchar(100), além da assinatura NEUTRA
+ * `last_failure_signature='superseded_neutral'` — o motivo do supersede NÃO é falha
+ * de modelo: não conta como parede (`BUDGET_SIGNATURES`), nem provider_unavailable;
+ * os consumidores do failureSignature tratam-na como não-classificável.
+ *
+ * Idempotente por construção (`WHERE status='active'`): reexecuções sobre linhas já
+ * fechadas são no-op. Erros propagam ao chamador (mesma convenção dos helpers deste
+ * módulo); quem chama dentro do launcher trata melhor esforço para nunca bloquear a
+ * sucessão legítima.
+ */
+export async function closeSupersededAgentSessionByRuntime(
+  db: AgentSessionDb,
+  input: {
+    subtaskId: number
+    purpose: AgentSessionPurpose
+    /** Runtime session id da sessão substituída (coluna runtime_session_id). */
+    runtimeSessionId?: string | null
+    /** Session key da sessão substituída (alternativa/complemento ao runtime id). */
+    sessionKey?: string | null
+    /** Token auditável após 'superseded_by:' (chave/id/motivo da sucessora). */
+    successorToken: string
+    /** Assinatura neutra persistida; default SUPERSEDED_NEUTRAL_SIGNATURE. */
+    signature?: string
+  },
+): Promise<CloseSupersededAgentSessionsResult> {
+  if (!input.runtimeSessionId && !input.sessionKey) {
+    throw new Error('closeSupersededAgentSessionByRuntime exige runtimeSessionId ou sessionKey')
+  }
+  const closeReason = buildSupersededCloseReason(input.successorToken)
+  const signature = input.signature ?? 'superseded_neutral'
+  const result = await db.query(
+    `UPDATE motor_agent_sessions
+        SET status='closed', close_reason=?, last_failure_signature=?, closed_at=NOW(), last_activity_at=NOW()
+      WHERE subtarefa_id=? AND purpose=? AND status='active'
+        AND ((? IS NOT NULL AND runtime_session_id=?) OR (? IS NOT NULL AND session_key=?))`,
+    [
+      closeReason, signature,
+      input.subtaskId, input.purpose,
+      input.runtimeSessionId ?? null, input.runtimeSessionId ?? null,
+      input.sessionKey ?? null, input.sessionKey ?? null,
+    ],
+  )
+  return { affectedRows: affectedRowsOf(result) }
+}
+
+/**
  * Registra (upsert por `session_key`) uma sessão de agente em
  * `motor_agent_sessions` com `purpose` explícito, fechando antes — na MESMA
  * conexão/transação — a sessão active anterior da mesma subtarefa+purpose que

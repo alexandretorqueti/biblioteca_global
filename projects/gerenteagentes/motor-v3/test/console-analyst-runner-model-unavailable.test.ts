@@ -36,10 +36,11 @@ describe('ConsoleAnalystRunner — isModelUnavailable', () => {
     expect(isModelUnavailable(new Error('billing error'))).toBe(true)
   })
 
-  it('detecta timeout', () => {
-    expect(isModelUnavailable(new Error('Gateway request timed out: sessions.create'))).toBe(true)
-    expect(isModelUnavailable(new Error('timeout waiting for response'))).toBe(true)
-    expect(isModelUnavailable(new Error('Timeout aguardando análise da tarefa'))).toBe(true)
+  it("'timed out' sem evidência estruturada NÃO promove (task-urg-phantom-session-5458)", () => {
+    // Regra da correção urgente: timeout de run do Gateway é budget/run_timeout, não culpa do provedor.
+    expect(isModelUnavailable(new Error('Gateway request timed out: sessions.create'))).toBe(false)
+    expect(isModelUnavailable(new Error('timeout waiting for response'))).toBe(false)
+    expect(isModelUnavailable(new Error('Timeout aguardando análise da tarefa'))).toBe(false)
   })
 
   it('detecta modelo indisponível', () => {
@@ -49,11 +50,29 @@ describe('ConsoleAnalystRunner — isModelUnavailable', () => {
     expect(isModelUnavailable(new Error('Modelo Indisponível temporariamente'))).toBe(true)
   })
 
-  it('detecta resposta vazia/ausente (NOVO)', () => {
-    expect(isModelUnavailable(new Error('Analista concluiu sem resposta'))).toBe(true)
-    expect(isModelUnavailable(new Error('O modelo retornou sem resposta'))).toBe(true)
-    expect(isModelUnavailable(new Error('empty response from model'))).toBe(true)
-    expect(isModelUnavailable(new Error('no response received'))).toBe(true)
+  it('NÃO detecta mais texto ambíguo como culpa do provedor (task-urg-phantom-session-5458)', () => {
+    // Regra da correção urgente: 'concluiu sem resposta', 'sem resposta', 'empty response',
+    // 'no response' não são evidência de provedor — saíram da regex. Se caírem no catch,
+    // seguem a regra 3 (unknown após esgotar continuações), nunca promoção imediata.
+    expect(isModelUnavailable(new Error('Analista concluiu sem resposta'))).toBe(false)
+    expect(isModelUnavailable(new Error('O modelo retornou sem resposta'))).toBe(false)
+    expect(isModelUnavailable(new Error('empty response from model'))).toBe(false)
+    expect(isModelUnavailable(new Error('no response received'))).toBe(false)
+  })
+
+  it("'timed out' NUNCA promove, nem com evidência estruturada (task-p2-1441 sub 3 / Desvio 5a)", () => {
+    // Desvio 5a (complementa a #1434): paredes de tempo/interrupção não são
+    // indisponibilidade de provedor — TODAS as patterns de timeout saíram da
+    // regex, inclusive a evidência estruturada ('finishReason'/'stop_reason').
+    // Parede de tempo é budget (run_timeout) e pertence à MESMA sessão.
+    const bareTimeout = new Error('Request timed out after 3600s') as Error & { evidence?: string }
+    expect(isModelUnavailable(bareTimeout)).toBe(false)
+    const withEvidence = Object.assign(
+      new Error('Gateway timeout durante execução'),
+      { cause: new Error('finishReason: max_tokens'), evidence: 'stop_reason=max_tokens finishReason=timeout provider=gateway' },
+    ) as unknown as Error & { evidence?: string }
+    expect(isModelUnavailable(withEvidence)).toBe(false)
+    expect(isModelUnavailable(new Error('Run timeout'))).toBe(false)
   })
 
   it('rejeita erros genéricos de análise', () => {
