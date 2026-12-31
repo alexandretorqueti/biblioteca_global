@@ -746,6 +746,24 @@ export class GerenteAgentesController {
     });
   }
 
+  /**
+   * GET tarefas/:id/subtarefas/:seq/verificacao — rodadas/opiniões da revisão
+   * pós-subtarefa (`motor_subtask_reviews`) para o botão "resultado da
+   * verificação" (task-p2-1379, subtarefa 1). Rota de leitura da mesma família
+   * da irmã `sessao`: mesmos guards do @Controller (JwtAuthGuard,
+   * ProjectScopeGuard, RolesGuard), sem @Roles extra. Subtarefa nunca
+   * verificada/inexistente ⇒ 200 com array vazio (o service nunca lança 404
+   * aqui).
+   */
+  @Get('tarefas/:id/subtarefas/:seq/verificacao')
+  verificarSubtarefa(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('seq', ParseIntPipe) seq: number,
+  ) {
+    return this.service.verificacaoSubtarefa(projeto, id, seq);
+  }
+
   @Get('tarefas/:id/sessoes-analista')
   visualizarSessoesAnalistaTarefa(
     @CurrentProject() projeto: ProjetoResumo,
