@@ -5,7 +5,7 @@ import type { AnalysisRunner, TaskSnapshot } from '../coordinator/TaskCoordinato
 import type { ClarificationResumeInput } from '../coordinator/ClarificationCheckpoints.js'
 import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
-import { budgetResumeLines, classifyFailureSignature, failureSignatureLabel, isBudgetFailureSignature } from '../shared/failureSignature.js'
+import { budgetResumeLines, classifyFailureSignature, failureSignatureLabel, isBudgetFailureSignature, TAKEOVER_PATTERN, type FailureSignature } from '../shared/failureSignature.js'
 import { isSessionTakeoverError } from '../shared/sessionTakeover.js'
 import {
   LOCAL_MISSION_MIN_BUDGET_ENV,
@@ -155,11 +155,11 @@ export class AnalystBudgetWallExhaustedError extends Error {
   }
 }
 
-// Subtarefa 3 (task-p2-1441, 5c): a assinatura canônica de takeover/laneBusy vive
-// em `shared/sessionTakeover.ts` (subtarefa 2). Este alias é mantido exportado
-// para compatibilidade de consumidores existentes (start.ts) — sem redefinir
-// o conjunto de marcas (a versão local ignorava as marcas canônicas de laneBusy).
-export const SESSION_TAKEOVER_PATTERN: RegExp = /EmbeddedAttemptSessionTakeoverError|session file changed while embedded prompt lock was released/i
+// Subtarefa 3 (task-p2-1441, 5c) + task-p2-1439 (desvio 3): a assinatura canônica
+// de takeover vive na fonte única compartilhada; o alias mantém o mesmo conjunto
+// de marcas de `TAKEOVER_PATTERN` (failureSignature.ts) para consumidores
+// existentes (start.ts) — sem redefinir o conjunto localmente.
+export const SESSION_TAKEOVER_PATTERN: RegExp = TAKEOVER_PATTERN
 
 /** Predicate shared da parede auto-infligida/takeover (fonte única). */
 export { isSessionTakeoverError } from '../shared/sessionTakeover.js'
@@ -456,9 +456,14 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
           }
           const wallOutcome = await this.tryWallContinuation(task, executionId, analysisAttemptId, modelAttempt, model, pair.provider ?? null, session, phase, lastError, candidateTimeoutMs, resolvedPrompt.contractSchema)
           if (wallOutcome) return wallOutcome
+          // task-p2-1439 (desvio 3) × task-p2-1441 (5d): o classificador agora casa
+          // takeover como parede (`run_interrupted_with_partial_output`); o token
+          // de auditoria `session_takeover` permanece PRIORITÁRIO quando a marca
+          // é takeover/laneBusy — sem drift com os testes promovidos da 1441.
+          const wallSignature = takeover ? SESSION_TAKEOVER_SIGNATURE : signature
           throw new AnalystBudgetWallExhaustedError(
-            signature === 'unknown' ? SESSION_TAKEOVER_SIGNATURE : signature,
-            `Análise interrompida por parede física (${failureSignatureLabel(signature)}${signature === 'unknown' ? ' / takeover auto-infligido' : ''}) após esgotar ${this.wallResumeLimit} retomada(s) na mesma sessão; tarefa ${task.taskId}`,
+            wallSignature === 'unknown' ? SESSION_TAKEOVER_SIGNATURE : wallSignature,
+            `Análise interrompida por parede física (${failureSignatureLabel(wallSignature as FailureSignature)}${wallSignature === 'unknown' ? ' / takeover auto-infligido' : ''}) após esgotar ${this.wallResumeLimit} retomada(s) na mesma sessão; tarefa ${task.taskId}`,
             { cause: rawError, evidence: lastError.message.slice(0, 500) },
           )
         }

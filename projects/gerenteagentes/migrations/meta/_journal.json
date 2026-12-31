@@ -1086,6 +1086,13 @@
       "when": 1798678216697,
       "tag": "0153_analyst_task_sessions_last_failure_signature",
       "breakpoints": true
+    },
+    {
+      "idx": 155,
+      "version": "5",
+      "when": 1798724400000,
+      "tag": "0154_failure_signature_widen_40",
+      "breakpoints": true
     }
   ]
 }
