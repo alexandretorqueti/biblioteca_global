@@ -69,3 +69,6 @@ export {
   type AnalysisFailureInfo,
 } from './AnalysisFailureBlocker.js'
 export { SanitizeSessionService, type SanitizeSessionResult, type ConsoleArchiver } from './SanitizeSessionService.js'
+// task-p2-1398 subtarefa 3 — porta opcional de revisão de plano consumida
+// pelo TaskCoordinator (runner concreto em src/review).
+export type { PlanReviewPort } from './TaskCoordinator.js'

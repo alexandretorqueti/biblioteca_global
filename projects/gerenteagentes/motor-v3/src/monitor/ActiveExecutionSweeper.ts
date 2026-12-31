@@ -30,7 +30,12 @@ const WORKER_LEASE_PHASES_SQL = "phase IN ('analysis', 'development')"
  * as strings SQL das fases anteriores não mudam (testes antigos casam o texto
  * exato).
  */
-const REVIEW_LEASE_PHASES_SQL = "phase = 'review'"
+/**
+ * task-p2-1398 subtarefa 1 (funcionalidade revisao-de-plano-analista): a fase
+ * própria `plan_review` entra na MESMA varredura dos leases de revisão — mesma
+ * janela de graça, mesmo padrão SELECT+DELETE+wake numa única transação.
+ */
+const REVIEW_LEASE_PHASES_SQL = "phase IN ('review', 'plan_review')"
 
 export interface ActiveExecutionSweeperConfig {
   /** Intervalo do ciclo periódico. Default: 5 minutos. */
@@ -137,8 +142,10 @@ export interface ActiveExecutionSweepSummary {
  *    `workerLeaseGraceMs` — leases de worker cujo processo morreu sem
  *    liberar a linha (incidente 2026-12-04). Execuções vigentes (heartbeat em
  *    dia ou dentro da janela) nunca são alvo.
- * 3. `phase = 'review' AND expires_at` vencido além da janela de graça —
- *    chamador revisor morto no meio da execução (task-p2-1235/1991). O
+ * 3. `phase IN ('review','plan_review') AND expires_at` vencido além da
+ *    janela de graça — chamador revisor/revisor-de-plano morto no meio da
+ *    execução (task-p2-1235/1991; task-p2-1398 subtarefa 1 acrescenta a fase
+ *    PRÓPRIA do revisor de plano à mesma varredura canônica). O
  *    SELECT + DELETE + wake dos waiters acontecem numa única transação pela
  *    porta injetada (`wakeOnReviewSweep`), que reutiliza a primitiva
  *    canônica do caminho DEV (raiz de correlação própria por wake —

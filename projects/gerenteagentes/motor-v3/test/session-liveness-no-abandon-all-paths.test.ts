@@ -567,6 +567,13 @@ describe('AnalysisSessionRecoveryReconciler — parede física e conclusão tard
       getTask: vi.fn().mockResolvedValue(baseTask),
       persistAnalysis: vi.fn().mockResolvedValue(undefined),
       releaseAnalysisClaim: vi.fn().mockResolvedValue(undefined),
+      // Semântica task-p2-1403/2517 (merge da feat plano-review): com a flag de
+      // revisão de plano ligada, a recuperação só anuncia ready após a
+      // materialização condicionada ter sucesso (rascunho sem parecer fica
+      // pendente — ver plan-review-retomada-2488). Fornecer o materializado com
+      // a contagem do próprio plano preserva a intenção deste teste de
+      // vivacidade: conclusão tardia ⇒ pronto anunciado.
+      materializeDraftForExecution: vi.fn(async () => ({ status: 'materialized', subtaskCount: 1 })),
     }
     const publishTaskReady = vi.fn().mockResolvedValue(undefined)
     const consoleApi = {
