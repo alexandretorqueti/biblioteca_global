@@ -38,6 +38,29 @@ const URGENT_EXTERNAL_ID = 'task-p2-1413-deploy-fix'
 /** Dono do lock no contrato da lane urgente (`SubtaskExecutionConsumer.runUrgentLane`): `urgente-<external_id>`. */
 const URGENT_LOCK_OWNER = 'urgente-' + URGENT_EXTERNAL_ID
 
+/**
+ * `motor_active_executions` NÃO faz parte do `MOTOR_SCRATCH_DDL` (vive em
+ * `REALTIME_PROJECTION_SCRATCH_DDL`, aplicado só por suites de projeção). O
+ * critério de vida da urgente (`DeployRepository.urgentLockOwnerActive`) lê
+ * esta tabela, então o arquivo declara a DDL própria — mesma família de
+ * `active-execution-sweeper-urgent-lock-mysql.test.ts`, que faz o mesmo.
+ */
+const ACTIVE_EXECUTIONS_DDL = `CREATE TABLE IF NOT EXISTS \`motor_active_executions\` (
+  \`execution_id\` varchar(200) NOT NULL,
+  \`tarefa_id\` bigint unsigned NOT NULL,
+  \`subtarefa_id\` bigint unsigned NULL,
+  \`phase\` varchar(20) NOT NULL,
+  \`provider\` varchar(100) NULL,
+  \`model\` varchar(200) NULL,
+  \`owner_instance\` varchar(200) NULL,
+  \`started_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`heartbeat_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  \`expires_at\` timestamp NOT NULL,
+  PRIMARY KEY (\`execution_id\`),
+  KEY \`motor_active_executions_task_expiry_idx\` (\`tarefa_id\`,\`expires_at\`),
+  KEY \`motor_active_executions_subtask_expiry_idx\` (\`subtarefa_id\`,\`expires_at\`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+
 async function seed(): Promise<{ urgentTaskId: number; waitingTaskId: number }> {
   // FKs removidas no scratch DDL (documentado em mysql-regression-support): projeto_id pode ser literal.
   const [urgent] = await pool!.query(
@@ -65,6 +88,7 @@ describe('fetchAwaitingUrgentWait — MySQL real (scratch): lock urgente + fila 
     admin = created.admin
     pool = createScratchPool(env, database)
     for (const statement of MOTOR_SCRATCH_DDL) await pool.query(statement)
+    await pool.query(ACTIVE_EXECUTIONS_DDL)
   })
 
   afterAll(async () => {
@@ -81,8 +105,13 @@ describe('fetchAwaitingUrgentWait — MySQL real (scratch): lock urgente + fila 
     const ids = await seed()
 
     // Lock segurado pela lane urgente (contrato `urgente-<external_id>`), lease development fresco.
+    // INSERT ... ON DUPLICATE: o scratch DDL cria `motor_deploy_lock` sem linha id=1 —
+    // UPDATE puro seria no-op e o cenário nunca ativaria (padrão de
+    // deploy-batch-critical-window-mysql.test.ts).
     await pool!.query(
-      'UPDATE motor_deploy_lock SET locked=1, locked_by=?, locked_at=NOW(), reason=? WHERE id=1',
+      `INSERT INTO motor_deploy_lock (id, locked, locked_at, locked_by, reason)
+       VALUES (1, TRUE, NOW(), ?, ?)
+       ON DUPLICATE KEY UPDATE locked=TRUE, locked_at=NOW(), locked_by=VALUES(locked_by), reason=VALUES(reason)`,
       [URGENT_LOCK_OWNER, 'lane urgente'],
     )
     await pool!.query(
@@ -91,7 +120,7 @@ describe('fetchAwaitingUrgentWait — MySQL real (scratch): lock urgente + fila 
     )
     await pool!.query(
       `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, expires_at)
-       SELECT CONCAT('exec-', execution_uuid()), t.id, s.id, 'development', DATE_ADD(NOW(), INTERVAL 900 SECOND)
+       SELECT CONCAT('exec-', UUID()), t.id, s.id, 'development', DATE_ADD(NOW(), INTERVAL 900 SECOND)
          FROM tarefas t JOIN subtarefas s ON s.tarefa_id=t.id WHERE t.external_id='task-p2-1413-deploy-fix' LIMIT 1`,
     )
 
