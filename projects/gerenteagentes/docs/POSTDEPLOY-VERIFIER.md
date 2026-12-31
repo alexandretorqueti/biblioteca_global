@@ -96,7 +96,8 @@ após `bootScan()`:
 
 - `bootScan` também reivindica linhas `pending` com `retry_count>0` e
   `running` **órfãs** (`updated_at` vencido além de `timeoutMs` + 5 min) de
-  batches `succeeded` nas últimas 48h, via claim CAS (órfãs primeiro passam por
+  batches `succeeded` dentro da janela de varredura (fonte única,
+  default 336h), via claim CAS (órfãs primeiro passam por
   `resetStaleRunningVerification`, CAS `running→pending` vencido).
 - `resumePendingRetries` reemite a mensagem retry para as mesmas condições
   (cobre o caso em que a mensagem se perdeu antes do consumo).
@@ -129,15 +130,54 @@ após `bootScan()`:
   `deadLetterReason: 'invalid-message'`). O `DlqReconciler` (família
   `postdeploy`) complementa: ao re-enfileirar mensagem recuperável com
   `taskId` vazio, **repara** o campo com o `batchId` do payload.
-- **Anti-histórico:** tudo estritamente restrito à janela de 48h — linhas
-  antigas fora dela permanecem intocadas (limpeza é tarefa separada, fora do
-  escopo).
+- **Anti-histórico:** tudo estritamente restrito à janela de varredura — fonte
+  única `resolvePostDeployScanWindowHours()` (env
+  `MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS`, default **336h / 14 dias**; subtarefa 1
+  da tarefa posdeploy-resgate-sem-janela-48h, 30/12/2026: a literal de 48h
+  deixava zumbis 'Em execução' como os vids 703/621/610/590 fora dela para
+  sempre). Linhas antigas além da janela permanecem intocadas (limpeza é tarefa
+  separada, fora do escopo).
 - Execução viva (`running` com `updated_at` novo) nunca é tocada.
 
-### Caminho manual para linhas fora da janela de 48h
+### Adjudicação por sonda antes de nova sessão (subtarefa 2 — posdeploy-resgate-sem-janela-48h, 30/12/2026)
 
-Os três predicates operam apenas sobre batches `succeeded` concluídos nas
-últimas 48h (regra `db.finished_at >= DATE_SUB(NOW(), INTERVAL 48 HOUR)`). Para
+Ordem do Alexandre: "deploy não pode interromper nada — o motor deveria voltar e
+puxar a sessão correta". Nas varreduras (`bootScan`/`resumePendingRetries`),
+linha `running` com claim morto passa por `adjudicateZombieClaimByProbe` ANTES de
+qualquer re-pendência/claim/exaustão — a sonda canônica compartilhada
+(`postDeploySessionProbe`, mesma instância de guard/sweeper/yield) sobre
+`COALESCE(monitor_session_key, session_key_expected)`:
+
+- **`alive`** → HOLD com histerese: CAS `running→pending` da pausa
+  (`rependRunningToPendingForYield`, sem consumir `retry_count`, veredito
+  intocado) + reemissão com timestamp futuro + auditoria
+  `postdeploy_resume_hold_active_run`. **Nenhuma segunda sessão é aberta**; a
+  retomada pós-pausa reata via adoção existente (`postdeploy_lease_adopted_live_session`)
+  ou re-brief na mesma sessão. CAS perdedora ⇒ outra instância resolveu ⇒ desiste.
+- **`done`** → veredito sobrevivente coletado pelo resgate canônico
+  (`rescueVerdictFromProbe` → `rescueOrphanVerdict`, sem missão nova).
+- **`dead`** → fluxo canônico (cremação/`resetStaleRunningVerification` +
+  `promotePendingToRunning` da urgente 1413 — CAS não duplicada); na exaustão
+  (`retry_count >= maxRetries`) a linha terminaliza HONESTA como `stale` mesmo
+  com heartbeat dentro do prazo (zumbis 621/610/590: congelado há dias, sonda é
+  evidência mais forte que relógio) — `markStaleTerminal(batchId,
+  requireHeartbeatStale=false)` exige `status='running'` E lease não-viva, nunca
+  deixando a linha `running` sem dono. A evidência da sonda acompanha o
+  `motor_operation_log` (`via: probe_dead:session_http_404`) e o evento
+  `postdeploy_running_stale_terminal` (`probeStatus`/`probeReason`).
+- **`unknown`** → no-op conservador (sem evidência não se crema nem se
+  zumbifica); janelas/leases históricas decidem.
+
+No-op sem `rescueConsoleApi`, sem key, ou com dono vivo (lease vigente — gerida
+pelo sweep de dono morto, migration 0145). Falha da sonda nunca derruba a
+varredura (fallback explícito ao fluxo histórico). Cobertura:
+`test/postdeploy-verifier-resgate-sonda-mysql.test.ts` (T1–T4, MySQL real).
+
+### Caminho manual para linhas fora da janela de varredura
+
+Os predicates operam apenas sobre batches `succeeded` concluídos dentro da
+janela configurável (regra `db.finished_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)`
+com `?` = `MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS`, default 336). Para
 reverificar um lote mais antigo (ex.: 485/488/494 da investigação de
 2026-12-22, batches de 15-16/12), o caminho é a **re-injeção via outbox** — o
 `QueueConsumer` não consulta a janela:
@@ -147,7 +187,7 @@ reverificar um lote mais antigo (ex.: 485/488/494 da investigação de
 UPDATE motor_postdeploy_verifications
    SET status = 'pending', retry_count = 0
  WHERE batch_id = '<batchId>';
--- 2) publicar a mensagem retry no outbox (consumidor não consulta a janela 48h)
+-- 2) publicar a mensagem retry no outbox (consumidor não consulta a janela)
 INSERT INTO motor_outbox
   (message_id, type, destination_queue, task_id, execution_id,
    payload_json, timestamp, correlation_id, status, attempt)
@@ -236,6 +276,8 @@ WHERE descricao LIKE '%Tarefa origem: <task_id>%'
 - `postdeploy_correction_task_created`: tarefa corretiva criada
 - `postdeploy_anti_loop_triggered`: limite de correções atingido
 - `postdeploy_verification_failed`: falha do verificador
+- `postdeploy_running_stale_rescued` / `postdeploy_running_stale_terminal`: resgate/terminalização honesta de zumbi (com `probeStatus`/`probeReason` quando provada pela sonda — subtarefa 2)
+- `postdeploy_resume_hold_active_run`: sessão original viva detectada na varredura → hold com histerese, nenhuma segunda sessão criada (subtarefa 2)
 
 ### Operation Log
 

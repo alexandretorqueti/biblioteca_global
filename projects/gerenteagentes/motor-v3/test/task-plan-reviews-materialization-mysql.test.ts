@@ -8,12 +8,12 @@ import { registerPlanReviewOutcome } from '../src/review/index.js'
 import { applyScratchSchema, createScratchDatabase, createScratchPool, dropScratchDatabase, resolveMotorMySqlEnv } from './mysql-regression-support.js'
 
 /**
- * task-p2-1400 (funcionalidade revisao-de-plano-analista), subtarefa 2486 — validação de invariantes do parecer + registro fail-open em `task_plan_reviews` contra MySQL real. SUÍTE DE AMBIENTE: database scratch isolada; falha alto sem MySQL (sem skip silencioso); mesmo padrão de persist-analysis-plan-draft-mysql.test.ts e task-plan-reviews-migration-0153-mysql.test.ts. O que este teste trava (critérios de aceite da subtarefa): cada violação exigida pela descrição (dependência para frente/ciclo implícito pelo dep>=seq, lista vazia n=0, n>20, critério de aceite vazio, requirements_covered órfão) ⇒ linha gravada com veredito='rejeitado' + motivo_rejeicao preenchido E o plano materializável retornado é EXATAMENTE o do analista (fail-open); 'skip' do runner registrado como veredito='skip' com motivo auditável (`plan_review_skipped:<reason>`), plano_revisado NULL e fluxo preservado; parecer válido → 'identico'/'alterado' gravados COM plano_revisado JSON + modelo/provider/sessao_id/justificativas; asserção negativa transversal: nenhum caminho cria linhas em `subtarefas`.
+ * task-p2-1400 (funcionalidade revisao-de-plano-analista), subtarefa 2486 — validação de invariantes do parecer + registro fail-open em `task_plan_reviews` contra MySQL real. SUÍTE DE AMBIENTE: database scratch isolada; falha alto sem MySQL (sem skip silencioso); mesmo padrão de persist-analysis-plan-draft-mysql.test.ts e task-plan-reviews-migration-0160-mysql.test.ts. O que este teste trava (critérios de aceite da subtarefa): cada violação exigida pela descrição (dependência para frente/ciclo implícito pelo dep>=seq, lista vazia n=0, n>20, critério de aceite vazio, requirements_covered órfão) ⇒ linha gravada com veredito='rejeitado' + motivo_rejeicao preenchido E o plano materializável retornado é EXATAMENTE o do analista (fail-open); 'skip' do runner registrado como veredito='skip' com motivo auditável (`plan_review_skipped:<reason>`), plano_revisado NULL e fluxo preservado; parecer válido → 'identico'/'alterado' gravados COM plano_revisado JSON + modelo/provider/sessao_id/justificativas; asserção negativa transversal: nenhum caminho cria linhas em `subtarefas`.
  */
 
 const env = resolveMotorMySqlEnv()
-// A migration canônica 0153 é a FONTE do DDL no teste — fidelidade ao schema de produção sem cópia divergente.
-const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
+// A migration canônica 0160 é a FONTE do DDL no teste — fidelidade ao schema de produção sem cópia divergente.
+const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0158_task_plan_reviews.sql', import.meta.url))
 
 /** Plano do ANALISTA espelhando o formato camelCase persistido por persistAnalysis ({subtasks, coverage}). */
 const PLANO_ANALISTA: AnalysisOutcome = {
@@ -34,7 +34,7 @@ function planoAnalistaJson(): Record<string, unknown> {
   return JSON.parse(JSON.stringify({ subtasks: PLANO_ANALISTA.subtasks, coverage: PLANO_ANALISTA.coverage })) as Record<string, unknown>
 }
 
-/** Espelho snake_case do MESMO plano no formato do contrato `analista.revisao_plano` (migration 0150). */
+/** Espelho snake_case do MESMO plano no formato do contrato `analista.revisao_plano` (migration 0155). */
 function candidatoContratoSobreplana(mutar?: (plan: Record<string, unknown>) => void): Record<string, unknown> {
   const plan = JSON.parse(JSON.stringify(PLANO_ANALISTA)) as typeof PLANO_ANALISTA & Record<string, unknown>
   delete (plan as Partial<typeof PLANO_ANALISTA>).kind
@@ -52,7 +52,7 @@ let database = ''
 
 /** Grava o draft do analista + atualiza com a linha registrada pelo módulo puro; devolve a linha persistida. */
 async function gravarDraftERegistro(tarefaId: number, executionId: string, consumedOutcome: Parameters<typeof registerPlanReviewOutcome>[0]): Promise<RowDataPacket & Record<string, unknown>> {
-  // Tarefa real no scratch para coerência da referência lógica (sem FK física na tabela nova — decisão documentada na migration 0153).
+  // Tarefa real no scratch para coerência da referência lógica (sem FK física na tabela nova — decisão documentada na migration 0160).
   await pool!.query(`INSERT INTO tarefas (id, projeto_id, titulo, external_id) VALUES (?, 1, ?, ?) ON DUPLICATE KEY UPDATE updated_at=updated_at`, [tarefaId, `tarefa mat ${tarefaId}`, `task-mat-${executionId}`])
   const registration = registerPlanReviewOutcome(consumedOutcome as never, PLANO_ANALISTA)
   const line = registration.line
@@ -80,7 +80,7 @@ describe('validatePlanForMaterialization + registro fail-open em task_plan_revie
     database = created.database
     pool = createScratchPool(env, database)
     await applyScratchSchema(pool!) // tarefas/subtarefas vêm do MOTOR_SCRATCH_DDL fiel à base real.
-    // DDL da própria migration canônica 0153_task_plan_reviews (statement único).
+    // DDL da própria migration canônica 0158_task_plan_reviews (statement único).
     const migrationSql = await readFile(MIGRATION_FILE, 'utf8')
     await pool!.query(migrationSql.replace(/--.*$/gm, '').trim())
   })

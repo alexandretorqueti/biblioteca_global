@@ -37,7 +37,7 @@ function limites(regra: string): { min?: number; max?: number } {
  * análises e desenvolvimentos). A lista de providers é a mesma da tela de
  * modelos do projeto (fonte: catálogo do Console via /providers-limites).
  * Aba "Revisão de plano": flag por projeto `plan_review_enabled`
- * (projeto_motor_config, migration 0156 — funcionalidade 9): liga/desliga a
+ * (projeto_motor_config, migration 0161 — funcionalidade 9): liga/desliga a
  * etapa de revisão do plano do analista sem redeploy. O revisor usa a cadeia
  * de modelos configurada para o MONITOR no projeto — nenhum modelo é
  * hardcoded nem filtrado em código (escolha 100% na tela; decisão fechada
@@ -487,7 +487,7 @@ const TEXTO_AJUDA_REVISAO_PLANO =
   "MONITOR neste projeto."
 
 /**
- * Painel da flag `projeto_motor_config.plan_review_enabled` (migration 0156).
+ * Painel da flag `projeto_motor_config.plan_review_enabled` (migration 0161).
  * Persistência via GET/PUT /gerenteagentes/plan-review-config/:projectKey — o
  * Motor lê a flag uma vez por análise, sem cache: ligar/desligar vale para a
  * próxima análise, sem redeploy. Desligada (default), o fluxo segue idêntico

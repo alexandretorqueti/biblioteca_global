@@ -288,11 +288,39 @@ describe('SubtaskExecutionConsumer', () => {
     }))
   })
 
+  it('não terminaliza quando os adiamentos esgotam sem lease mas com sessão DEV adotada pelo reconciliador (bloqueio 5456/s2531)', async () => {
+    // Swap de deploy mata o worker (lease some) e a reentrega em dobro esgota o
+    // orçamento de 40 adiamentos enquanto o reconciliador conduz a sessão ativa
+    // com runtime_session_id (agente ainda trabalhando). Terminalizar aqui
+    // bloqueava uma subtarefa em recuperação legítima.
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(context),
+      getLiveDevelopmentLease: vi.fn().mockResolvedValue(null),
+      hasActiveDevelopmentSession: vi.fn().mockResolvedValue(true),
+      hasReconcilerOwnedDevelopmentSession: vi.fn().mockResolvedValue(true),
+      deferExecutionMessage: vi.fn().mockResolvedValue('exhausted'),
+      getDevelopmentModelChain: vi.fn(),
+    }
+    const worktrees = { prepare: vi.fn() }
+    const worker = { executeTask: vi.fn() }
+    const logger = { append: vi.fn().mockResolvedValue(undefined) }
+    const consumer = new SubtaskExecutionConsumer(repository as never, worktrees as never, worker as never, {}, {}, logger)
+
+    await expect(consumer.handle(message)).resolves.toBeUndefined()
+
+    expect(worker.executeTask).not.toHaveBeenCalled()
+    expect(logger.append).toHaveBeenLastCalledWith(expect.objectContaining({
+      phase: 'rejected', outcome: 'skipped', reasonCode: 'conflict_exhausted_reconciler_owned_session',
+      result: expect.objectContaining({ reason: 'development_session_recovery_owned' }),
+    }))
+  })
+
   it('mantém falha terminal quando os adiamentos esgotam sem execução viva', async () => {
     const repository = {
       getExecutionContext: vi.fn().mockResolvedValue(context),
       getLiveDevelopmentLease: vi.fn().mockResolvedValue(null),
       hasActiveDevelopmentSession: vi.fn().mockResolvedValue(true),
+      hasReconcilerOwnedDevelopmentSession: vi.fn().mockResolvedValue(false),
       deferExecutionMessage: vi.fn().mockResolvedValue('exhausted'),
       getDevelopmentModelChain: vi.fn(),
     }

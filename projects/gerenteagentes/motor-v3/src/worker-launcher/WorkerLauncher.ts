@@ -17,9 +17,13 @@ import { buildNoChangesInstruction } from '../shared/noChangesInstruction.js'
 import { buildExternalEvidenceRebriefMessage } from '../shared/completionKindBriefing.js'
 import {
   classifyFailureSignature,
+  hasProvenProviderFailureEvidence,
   isBudgetFailureSignature,
+  isLaneBusySelfInflictedText,
+  isRecoverableRunInterruptionError,
   budgetResumeLines,
   failureSignatureLabel,
+  RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT,
   type FailureSignature,
 } from '../shared/failureSignature.js'
 import {
@@ -30,37 +34,42 @@ import {
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { derivePairProvider } from '../execution/ProviderCapacity.js'
-import { asError, isTransientConsoleError } from '../shared/consoleTransientErrors.js'
 import {
-  DEFERRED_LANE_BUSY_ERROR,
-  LANE_BUSY_DEFERRED_MARKER,
-} from '../primitives/session-lane-busy-guard.js'
+  LOCAL_MISSION_MIN_BUDGET_ENV,
+  isLocalModelRef,
+  isLocalProvider,
+  resolveLocalMissionBudgetFloorMs,
+} from '../shared/localMissionBudget.js'
+import { asError, isTransientConsoleError } from '../shared/consoleTransientErrors.js'
+import { probePreviousSessionBeforeNew } from '../primitives/session-lane-busy-guard.js'
 
 const execFileAsync = promisify(execFile)
 
 /**
  * Classificação determinística da parede auto-infligida / veredito de espera
  * causada por injeção de mensagem em sessão com run ativo (tarefa
- * baseline-fix-sessao-por-execucao-1, subtarefa 3; bloqueio 5373). Casa SOMENTE:
- * - as marcas canônicas do guard da subtarefa 2 (`[LANE_BUSY_DEFERRED]` /
- *   DEFERRED_LANE_BUSY_ERROR — o envio foi adiado pela primitiva);
- * - o erro de takeover do Console quando a injeção ocorreu mesmo assim em run
- *   ativo (`EmbeddedAttemptSessionTakeoverError`, exposto pelo describe como
- *   `lastRunError` dentro de "Run falhou: ...").
-
-* Nessas condições o modelo NÃO é culpado: não é falha de capacidade/provider,
- * não gera cooldown e não promove a cadeia. Molde estrutural das paredes de
- * orçamento do commit c6e66bd7 (classificação determinística compartilhada).
+ * baseline-fix-sessao-por-execucao-1, subtarefa 3; bloqueio 5373). A detecção
+ * vive na FONTE ÚNICA compartilhada `isLaneBusySelfInflictedText`
+ * (failureSignature.ts — tarefa task-p2-1439; o conjunto de marcas é o mesmo
+ * do `TAKEOVER_PATTERN` de `shared/sessionTakeover.ts`, promovido pela
+ * task-p2-1441 — takeover do Console + marcas canônicas do guard de adiamento
+ * `[LANE_BUSY_DEFERRED]` / DEFERRED_LANE_BUSY_ERROR). Nessas condições o modelo
+ * NÃO é culpado: não é falha de capacidade/provider, não gera cooldown e não
+ * promove a cadeia. Este wrapper só normaliza Error→mensagem para os call sites.
  */
 function isLaneBusySelfInflictedError(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error ?? '')
-  if (!text) return false
-  return (
-    text.includes(LANE_BUSY_DEFERRED_MARKER)
-    || text.includes(DEFERRED_LANE_BUSY_ERROR)
-    || /EmbeddedAttemptSessionTakeoverError/i.test(text)
-  )
+  return isLaneBusySelfInflictedText(text)
 }
+
+/**
+ * task-p2-1439 subtarefa 3 — assinatura persistida da classe takeover/lane-busy.
+ * `classifyFailureSignature` mapeia takeover para a parede canônica
+ * `run_interrupted_with_partial_output`; o literal é usado direto aqui para que o
+ * valor gravado em `motor_agent_sessions.last_failure_signature` seja determinístico
+ * e idêntico ao rótulo do classificador (sem depender de ordem interna do classifier).
+ */
+const TAKEOVER_SIGNATURE: FailureSignature = RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT
 
 /**
  * Inteiro positivo a partir de env/config, com fallback (nunca 0/negativo/NaN).
@@ -110,6 +119,17 @@ export interface WorkerLauncherConfig {
   timeoutMs: number // Timeout por tentativa
   /** Limite total da execução, sempre menor que o timeout do broker. */
   globalTimeoutMs: number
+  /**
+   * R2 (subtarefa 2515 — hardening verificacao-pos-deploy): piso de orçamento
+   * de missão para modelos LOCAIS (provider `llama-*`/`ollama*` derivado da
+   * cadeia `project_model_selection`). Default via env
+   * `MOTOR_LOCAL_MISSION_MIN_BUDGET_MS` (3h = 10_800_000ms). Configuração
+   * explicitamente menor que o piso NÃO corta missão local antes: o piso é
+   * aplicado com warn auditado; cortes inferiores só valem quando a sonda de
+   * atividade (mecânica de liveness da subtarefa 2) provar sessão parada.
+   * Modelos pagos preservam integralmente os valores configurados.
+   */
+  localMissionFloorMs?: number
   /** DEV pode entregar a sessão ao reconciliador em vez de encerrá-la por timeout. */
   handoffSessionOnTimeout: boolean
   /**
@@ -158,6 +178,21 @@ export interface WorkerLauncherConfig {
   onFeatureFixExhausted?: FeatureFixExhaustedHook
   /** Guardrail anti-releitura (ReadLoopGuard) — presente no launcher de DEV. */
   loopGuards?: LoopGuardHooks
+  /**
+   * task-p2-1440, subtarefa 1 — Desvio 4 "Fantasmas B" (frente B): entrega a posse
+   * da sessão anterior ao reconciliador quando ela está com run ativo (laneBusy)
+   * e o abort preventivo não é possível/confirmado. Implementação real injetada
+   * pelo start.ts (`developmentConsole.releaseLocalOwnership`). Ausente ⇒ caminho
+   * histórico preservado após fail-open documentado.
+   */
+  releaseLocalOwnership?: (sessionId: string | undefined) => void
+  /**
+   * Frente C do mesmo desvio: persiste o supersede da sessão substituída em
+   * `motor_agent_sessions` (close_reason 'superseded_by:*' + assinatura NEUTRA).
+   * Melhor esforço — erro vira eco no logger; NUNCA conta como falha de modelo,
+   * cooldown ou promoção (consumidores de failureSignature tratam-na como não-classificável).
+   */
+  onSupersededPreviousSession?: (info: { sessionId: string }) => void
 }
 
 export interface WorkerResult {
@@ -389,6 +424,7 @@ export class WorkerLauncher {
       reviewMaxAttempts: config.reviewMaxAttempts ?? positiveInt(process.env.MOTOR_REVIEW_MAX_ATTEMPTS, 2),
       timeoutMs: config.timeoutMs ?? 4_800_000, // 80 minutos
       globalTimeoutMs: config.globalTimeoutMs ?? Number(process.env.MOTOR_WORKER_GLOBAL_TIMEOUT_MS ?? 5_100_000), // 85 minutos
+      localMissionFloorMs: config.localMissionFloorMs ?? resolveLocalMissionBudgetFloorMs(process.env[LOCAL_MISSION_MIN_BUDGET_ENV]),
       handoffSessionOnTimeout: config.handoffSessionOnTimeout ?? false,
       maxNoAnswerNudges: config.maxNoAnswerNudges ?? 2,
       maxBudgetRecoveries: config.maxBudgetRecoveries ?? positiveInt(process.env.MOTOR_BUDGET_RECOVERIES, 2),
@@ -398,6 +434,8 @@ export class WorkerLauncher {
       onFeatureFixExhausted: config.onFeatureFixExhausted,
       onReviewAttempt: config.onReviewAttempt,
       loopGuards: config.loopGuards,
+      releaseLocalOwnership: config.releaseLocalOwnership,
+      onSupersededPreviousSession: config.onSupersededPreviousSession,
     }
   }
 
@@ -420,11 +458,35 @@ export class WorkerLauncher {
     // Deve ser menor que o timeout do RabbitMQ. A espera abaixo é limitada ao
     // orçamento restante da entrega, incluindo preparação e baseline.
     const externalBudgetMs = deadlineAt === undefined ? this.config.globalTimeoutMs : Math.max(1, deadlineAt - Date.now())
-    const baseGlobalTimeoutMs = Math.min(this.config.globalTimeoutMs, externalBudgetMs)
+    // R2 (subtarefa 2515): piso de 3h para missão em modelo LOCAL. O provider
+    // efetivo vem do dono da execução via `context.budgetProvider` (derivado da
+    // cadeia project_model_selection — reserved/contado no claim); o fallback
+    // por prefixo cobre referências `org/modelo`. Sem evidência de localidade,
+    // comportamento histórico intacto (nunca inventar piso). Cortes inferiores
+    // só são legítimos com sonda de inatividade — a extensão de liveness abaixo
+    // é a mecânica que o exige (Regra Alexandre 2026-12-22).
+    const localMission =
+      isLocalProvider(context.budgetProvider ?? null)
+      || models.some(model => isLocalModelRef(model))
+    const budgetFloorMs = localMission ? Math.max(1, this.config.localMissionFloorMs ?? resolveLocalMissionBudgetFloorMs(process.env[LOCAL_MISSION_MIN_BUDGET_ENV])) : 0
+    let baseGlobalTimeoutMs = Math.min(this.config.globalTimeoutMs, externalBudgetMs)
+    if (budgetFloorMs > 0 && baseGlobalTimeoutMs < budgetFloorMs) {
+      context.logger?.warn('[WorkerLauncher] Piso de orçamento local aplicado (R2, subtarefa 2515): missão em modelo local com deadline elevado ao piso de 3h', {
+        budgetProvider: context.budgetProvider ?? null,
+        configuredGlobalTimeoutMs: baseGlobalTimeoutMs,
+        localMissionFloorMs: budgetFloorMs,
+        deadlineAt: deadlineAt ?? null,
+      })
+      baseGlobalTimeoutMs = budgetFloorMs
+    }
     let effectiveGlobalTimeoutMs = baseGlobalTimeoutMs
+    // Teto de espera POR TENTATIVA: para missão local, o mesmo piso vale sobre
+    // `config.timeoutMs` (default 80min cortaria runs legítimos de modelo local
+    // antes das 3h); a espera continua limitada ao orçamento global restante.
+    const attemptWaitCapMs = budgetFloorMs > 0 ? Math.max(this.config.timeoutMs, budgetFloorMs) : this.config.timeoutMs
     const extensionSliceMs = (): number =>
       this.config.livenessExtensionWindowMs
-      ?? Math.min(this.config.timeoutMs, Math.max(60_000, Math.floor(baseGlobalTimeoutMs / 2)))
+      ?? Math.min(attemptWaitCapMs, Math.max(60_000, Math.floor(baseGlobalTimeoutMs / 2)))
     const globalStartTime = Date.now()
     
     let attempts = 0
@@ -857,7 +919,7 @@ export class WorkerLauncher {
                 sliceMs: slice,
               })
               const extResult = await waitForCompletion.handler(context, {
-                timeoutMs: Math.min(this.config.timeoutMs, slice),
+                timeoutMs: Math.min(attemptWaitCapMs, slice),
               })
               if (extResult.success) {
                 const extResponse = String(extResult.data?.response ?? '')
@@ -974,6 +1036,82 @@ export class WorkerLauncher {
           // 'defer_chain' → segue comportamento histórico com o candidato.
         }
       }
+      // ── FRENTE B (task-p2-1440, subtarefa 1 — Desvio 4 "Fantasmas B"):
+      // Antes de abrir NOVA sessão em outro modelo, sonda a vivacidade da ANTERIOR.
+      // laneBusy ⇒ handoff (releaseLocalOwnership) OU abort preventivo aguardado;
+      // terminal/idle/unqueryable ⇒ fluxo histórico intacto (fail-open + warn).
+      // reuseSession/resumeExistingSession NÃO são sondados (retomadas intocadas).
+      if (
+        context.sessionId
+        && !context.resumeExistingSession
+        && !(Boolean((correctiveContext || continuationPrompt)) && context.sessionId && reusableSessionModel === model)
+      ) {
+        const previousSessionId = context.sessionId
+        const probeResult = await probePreviousSessionBeforeNew(context.consoleApi, previousSessionId)
+        if (!probeResult.canProceed) {
+          // Lane ocupada: NUNCA criar segunda sessão concorrente sobre a mesma execução
+          // (padrão-evidência: sessões 914/915 e despacho duplicado da sub #2513).
+          // Quando o launcher suporta handoff (DEV / baseline_fix), prefere entregar a
+          // sessão VIVA ao reconciliador em vez de abortar trabalho em andamento — e
+          // NÃO fecha o registro no banco como superseded (a linha precisa continuar
+          // `active` para o DevelopmentSessionRecoveryReconciler acompanhá-la).
+          if (this.config.handoffSessionOnTimeout) {
+            this.config.releaseLocalOwnership?.(previousSessionId)
+            context.logger?.warn('[WorkerLauncher] Sessão anterior ainda está ativa no Gateway na troca de modelo; transferindo ao reconciliador em vez de abortar/abrir sessão concorrente', {
+              previousSessionId,
+              candidateModel: model ?? null,
+              attempt: attempts + 1,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: `Sessão anterior com run ativo durante escalada para ${model ?? '?'}; retomada transferida ao reconciliador`,
+              sessionHandedOff: true,
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          // Sem handoff (Monitor/Pós-deploy): tenta abort preventivo via adapter
+          // aguardando aborted===true; se o abort não for confirmado, recua para
+          // handoff seguro sem criar segunda sessão concorrente.
+          try { this.config.onSupersededPreviousSession?.({ sessionId: previousSessionId }) } catch {}
+          let abortOk = false
+          const maybeAbort = (context.consoleApi as { abortSession?: unknown } | undefined)?.abortSession
+          if (typeof maybeAbort === 'function') {
+            try {
+              const r = await (maybeAbort as (id: string) => Promise<{ aborted?: boolean }>)(previousSessionId)
+              abortOk = Boolean(r && r.aborted === true)
+            } catch { /* abort não confirmado ⇒ cai no handoff abaixo */ }
+          }
+          if (!abortOk) {
+            this.config.releaseLocalOwnership?.(previousSessionId)
+            context.logger?.warn('[WorkerLauncher] Sessão anterior com run ativo na troca de modelo; handoff/abort registrados, nenhuma sessão concorrente aberta', {
+              previousSessionId,
+              candidateModel: model ?? null,
+              attempt: attempts + 1,
+            })
+            return {
+              success: false,
+              attempts,
+              ...(model ? { model } : {}),
+              error: `Sessão anterior com run ativo durante escalada para ${model ?? '?'}; supersede registrado e retomada transferida ao reconciliador`,
+              sessionHandedOff: true,
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          context.logger?.info('[WorkerLauncher] Abort preventivo da sessão anterior confirmado antes da nova sessão', {
+            previousSessionId,
+            candidateModel: model ?? null,
+          })
+        } else if (probeResult.reason === 'unqueryable') {
+          // Status não consultável NÃO prova laneBusy — fail-open com warn (sem parede nova).
+          context.logger?.warn('[WorkerLauncher] Vivacidade da sessão anterior não consultável antes da troca de modelo; seguindo fluxo histórico (fail-open)', {
+            previousSessionId: context.sessionId,
+            candidateModel: model ?? null,
+          })
+        }
+      }
+
       attempts++
       lastModel = model
       context.model = model
@@ -1060,22 +1198,39 @@ export class WorkerLauncher {
         if (prompt.context && !reuseSession) {
           const contextResult = await sendMessage.handler(context, { message: prompt.context })
           if (!contextResult.success) {
-            // Subtarefa 3 (bloqueio 5373): injeção adiada pelo guard de lane ou
-            // takeover do Console ⇒ parede auto-infligida em baseline_fix — não é
-            // falha de modelo: estorna a tentativa, sem cooldown/promoção; o
-            // consumidor adia level-triggered via sinal dedicado.
-            if (
-              context.sessionKind === 'baseline_fix'
-              && isLaneBusySelfInflictedError(contextResult.error)
-            ) {
+            // Subtarefa 3 (bloqueio 5373 + task-p2-1439 desvios 2+3): injeção adiada
+            // pelo guard de lane ou takeover do Console ⇒ parede auto-infligida —
+            // NÃO é falha de modelo. Estende-se a DEV e Monitor (não só baseline_fix):
+            // estorna a tentativa, sem cooldown/promoção; handoff ao reconciliador;
+            // assinatura persistida em motor_agent_sessions para auditoria cega-free.
+            if (isLaneBusySelfInflictedError(contextResult.error)) {
               attempts--
               lastError = contextResult.error ?? 'Mensagem adiada por lane ocupada'
-              context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-injeção em sessão ocupada (baseline_fix); sem consumo de tentativa nem falha de modelo', {
+              const sig = classifyFailureSignature({ text: lastError })
+              // task-p2-1439 desvio 6(f): assinatura persistida para cada ramo novo.
+              if (context.onFailureSignaturePersist) {
+                try {
+                  await Promise.resolve(context.onFailureSignaturePersist({
+                    sessionId: context.sessionId,
+                    sessionKey: context.sessionKey,
+                    agentId: context.agentId,
+                    branch: 'handoff',
+                    signature: TAKEOVER_SIGNATURE,
+                    reason: `lane-busy pós-injeção (${failureSignatureLabel(sig)})`,
+                  }))
+                } catch { /* melhor esforço: falha na persistência nunca conta como falha */ }
+              }
+              const handedOff = Boolean(context.sessionId && this.config.handoffSessionOnTimeout)
+              context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-injeção em sessão ocupada; handoff/reconciliador sem consumo de tentativa nem falha de modelo', {
                 attempts,
                 sessionId: context.sessionId ?? null,
+                signature: TAKEOVER_SIGNATURE,
+                kind: context.sessionKind ?? 'dev/monitor',
+                handedOff,
               })
               return {
                 success: false,
+                ...(handedOff ? { sessionHandedOff: true } : {}),
                 attempts,
                 error: lastError,
                 ...(model ? { model } : {}),
@@ -1101,21 +1256,38 @@ export class WorkerLauncher {
         continuationPrompt = null
 
         if (!sendResult.success) {
-          // Subtarefa 3 (bloqueio 5373): mesma classificação da parede
-          // auto-infligida para o comando principal — injeção em sessão com run
-          // ativo não pode queimar a cadeia de modelos.
-          if (
-            context.sessionKind === 'baseline_fix'
-            && isLaneBusySelfInflictedError(sendResult.error)
-          ) {
+          // Subtarefa 3 (bloqueio 5373 + task-p2-1439 desvios 2+3): mesma
+          // classificação da parede auto-infligida para o comando principal —
+          // estende-se a DEV e Monitor: handoff ao reconciliador sem consumo de
+          // tentativa nem cooldown; assinatura persistida em motor_agent_sessions.
+          if (isLaneBusySelfInflictedError(sendResult.error)) {
             attempts--
             lastError = sendResult.error ?? 'Mensagem adiada por lane ocupada'
-            context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-injeção em sessão ocupada (baseline_fix); sem consumo de tentativa nem falha de modelo', {
+            const sig = classifyFailureSignature({ text: lastError })
+            // task-p2-1439 desvio 6(f): assinatura persistida para cada ramo novo.
+            if (context.onFailureSignaturePersist) {
+              try {
+                await Promise.resolve(context.onFailureSignaturePersist({
+                  sessionId: context.sessionId,
+                  sessionKey: context.sessionKey,
+                  agentId: context.agentId,
+                  branch: 'handoff',
+                  signature: TAKEOVER_SIGNATURE,
+                  reason: `lane-busy pós-envio (${failureSignatureLabel(sig)})`,
+                }))
+              } catch { /* melhor esforço: persistência de assinatura nunca altera a execução */ }
+            }
+            const handedOff = Boolean(context.sessionId && this.config.handoffSessionOnTimeout)
+            context.logger?.warn('[WorkerLauncher] Parede auto-infligida pós-envio em sessão ocupada; handoff/reconciliador sem consumo de tentativa nem falha de modelo', {
               attempts,
               sessionId: context.sessionId ?? null,
+              signature: TAKEOVER_SIGNATURE,
+              kind: context.sessionKind ?? 'dev/monitor',
+              handedOff,
             })
             return {
               success: false,
+              ...(handedOff ? { sessionHandedOff: true } : {}),
               attempts,
               error: lastError,
               ...(model ? { model } : {}),
@@ -1138,7 +1310,7 @@ export class WorkerLauncher {
           break
         }
         let waitResult = await waitForCompletion.handler(context, {
-          timeoutMs: Math.min(this.config.timeoutMs, remainingMs),
+          timeoutMs: Math.min(attemptWaitCapMs, remainingMs),
         })
 
         // Guardrail anti-releitura: se o run foi abortado pelo guard, devolve o
@@ -1174,7 +1346,7 @@ export class WorkerLauncher {
             remainingMs: waitBudgetMs,
           })
           waitResult = await waitForCompletion.handler(context, {
-            timeoutMs: Math.min(this.config.timeoutMs, waitBudgetMs),
+            timeoutMs: Math.min(attemptWaitCapMs, waitBudgetMs),
           })
           loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
         }
@@ -1206,7 +1378,7 @@ export class WorkerLauncher {
               }
               livenessExtensions++
               waitResult = await waitForCompletion.handler(context, {
-                timeoutMs: Math.min(this.config.timeoutMs, waitBudgetMs),
+                timeoutMs: Math.min(attemptWaitCapMs, waitBudgetMs),
               })
               loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
               while (
@@ -1223,7 +1395,7 @@ export class WorkerLauncher {
                 }
                 livenessExtensions++
                 waitResult = await waitForCompletion.handler(context, {
-                  timeoutMs: Math.min(this.config.timeoutMs, nextBudgetMs),
+                  timeoutMs: Math.min(attemptWaitCapMs, nextBudgetMs),
                 })
                 loopAbort = loopAbort ?? this.config.loopGuards?.consumeAbortSignal(context.sessionKey)
               }
@@ -1289,7 +1461,7 @@ export class WorkerLauncher {
           if (this.config.handoffSessionOnTimeout && /timeout aguardando conclusão/i.test(waitResult.error ?? '')) {
             context.logger?.warn('Sessão DEV ainda ativa; transferindo acompanhamento ao reconciliador', {
               sessionId: context.sessionId,
-              timeoutMs: Math.min(this.config.timeoutMs, remainingMs),
+              timeoutMs: Math.min(attemptWaitCapMs, remainingMs),
             })
             return {
               success: false,
@@ -1307,6 +1479,95 @@ export class WorkerLauncher {
           // (sem cooldown) e transfere o acompanhamento ao reconciliador (DEV)
           // ou pede continuação na MESMA sessão (Monitor/Pós-deploy).
           const waitFailureSignature = classifyFailureSignature({ text: waitResult.error })
+          // task-p2-1439 desvios 2+3: takeover/lane-busy auto-infligida é parede
+          // PRÓPRIA da lane — tratada ANTES de qualquer parede genérica de
+          // `isBudgetFailureSignature` (que agora também inclui
+          // `run_interrupted_with_partial_output`). Sem esta precedência o sinal
+          // dedicado `laneBusySelfInflicted` (contrato do consumidor level-triggered,
+          // regressão do bloqueio 5373) ficaria inalcançável em TODOS os kinds.
+          // Estende-se a DEV e Monitor; segue o bloco abaixo.
+          if (isLaneBusySelfInflictedError(waitResult.error)) {
+            const takeoverSig = classifyFailureSignature({ text: lastError })
+            if (context.onFailureSignaturePersist && context.sessionKey != null) {
+              try {
+                await Promise.resolve(context.onFailureSignaturePersist({
+                  sessionId: context.sessionId,
+                  sessionKey: context.sessionKey,
+                  agentId: context.agentId,
+                  branch: 'handoff',
+                  signature: TAKEOVER_SIGNATURE,
+                  reason: `takeover/lane-busy no run (${failureSignatureLabel(takeoverSig)})`,
+                }))
+              } catch { /* melhor esforço: persistência de assinatura nunca altera a execução */ }
+            }
+            attempts--
+            // task-p2-1439 desvio 6(b): takeover ⇒ HANDOFF ao reconciliador quando
+            // há sessão viva e o launcher suporta handoff (DEV/Monitor); o
+            // consumidor libera posse local e o DevelopmentSessionRecovery
+            // Reconciler assume a retomada. Nos demais casos devolve o sinal
+            // dedicado `laneBusySelfInflicted` (consumidor adia level-triggered).
+            const handedOff = Boolean(context.sessionId && this.config.handoffSessionOnTimeout)
+            context.logger?.warn('[WorkerLauncher] Run pós-injeção falhou por lane ocupada/takeover; sem consumo de tentativa nem falha de modelo', {
+              attempts,
+              sessionId: context.sessionId ?? null,
+              kind: context.sessionKind ?? 'dev/monitor',
+              signature: TAKEOVER_SIGNATURE,
+              handedOff,
+              error: String(lastError).slice(0, 200),
+            })
+            return {
+              success: false,
+              ...(handedOff ? { sessionHandedOff: true } : {}),
+              attempts,
+              error: lastError,
+              ...(model ? { model } : {}),
+              laneBusySelfInflicted: { error: lastError },
+              ...(failures.length > 0 ? { failures } : {}),
+            }
+          }
+          // task-p2-1439 desvio 6(c): interrupção SEM erro comprovado de provedor
+          // (whitelist invertida `isRecoverableRunInterruptionError`) em QUALQUER
+          // kind ⇒ continuação na MESMA sessão (caminho budget_resume, tentativa
+          // estornada) antes de escalar modelo. Só vale para a assinatura de
+          // parede/interrupção `run_interrupted_with_partial_output` (NÃO captura
+          // paredes de orçamento já tratadas — timeout/compaction/length têm ramo
+          // próprio com handoff) e quando há sessão viva.
+          if (
+            waitFailureSignature === RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT
+            && isRecoverableRunInterruptionError(waitResult.error)
+            && context.sessionId
+            && budgetRecoveries < (this.config.maxBudgetRecoveries ?? 2)
+          ) {
+            budgetRecoveries++
+            context.logger?.warn('[WorkerLauncher] Interrupção sem erro de provedor; continuação na MESMA sessão antes de escalar modelo', {
+              attempts,
+              sessionId: context.sessionId,
+              signature: waitFailureSignature,
+              kind: context.sessionKind ?? 'dev/monitor',
+              budgetRecoveries,
+              maxBudgetRecoveries: this.config.maxBudgetRecoveries ?? 2,
+            })
+            if (context.onFailureSignaturePersist && context.sessionKey != null) {
+              try {
+                await Promise.resolve(context.onFailureSignaturePersist({
+                  sessionId: context.sessionId,
+                  sessionKey: context.sessionKey,
+                  agentId: context.agentId,
+                  branch: 'continuation',
+                  signature: RUN_INTERRUPTED_WITH_PARTIAL_OUTPUT,
+                  reason: `continuação na mesma sessão (${failureSignatureLabel(waitFailureSignature)})`,
+                }))
+              } catch { /* melhor esforço: persistência de assinatura nunca altera a execução */ }
+            }
+            failures.push({ attempt: attempts, ...(model ? { model } : {}), error: `Interrupção recuperável (${failureSignatureLabel(waitFailureSignature)}): ${lastError}` })
+            if (effectiveGlobalTimeoutMs - (Date.now() - globalStartTime) <= 15_000) {
+              effectiveGlobalTimeoutMs = (Date.now() - globalStartTime) + extensionSliceMs()
+            }
+            continuationPrompt = buildContinuationPrompt(taskDescription, context, waitFailureSignature)
+            reusableSessionModel = model
+            attempts--
+            continue
+          }
           if (
             this.config.handoffSessionOnTimeout
             && isBudgetFailureSignature(waitFailureSignature)
@@ -1345,29 +1606,6 @@ export class WorkerLauncher {
             reusableSessionModel = model
             attempts--
             continue
-          }
-          // Subtarefa 3 (bloqueio 5373): o run seguinte à injeção falhou com
-          // evidência de lane ocupada/takeover ⇒ parede auto-infligida /
-          // veredito de espera em baseline_fix — estorna a tentativa e devolve o
-          // sinal dedicado sem recordModelFailure nem promoção de cadeia.
-          if (
-            context.sessionKind === 'baseline_fix'
-            && isLaneBusySelfInflictedError(waitResult.error)
-          ) {
-            attempts--
-            context.logger?.warn('[WorkerLauncher] Run pós-injeção falhou por lane ocupada (baseline_fix); veredito de espera sem consumo de tentativa', {
-              attempts,
-              sessionId: context.sessionId ?? null,
-              error: String(lastError).slice(0, 200),
-            })
-            return {
-              success: false,
-              attempts,
-              error: lastError,
-              ...(model ? { model } : {}),
-              laneBusySelfInflicted: { error: lastError },
-              ...(failures.length > 0 ? { failures } : {}),
-            }
           }
           failures.push({ attempt: attempts, ...(model ? { model } : {}), error: lastError })
           await this.recordModelFailure(model, lastError, onModelFailure)
@@ -2027,7 +2265,15 @@ export class WorkerLauncher {
     callback: ((model: string, error: string) => Promise<void>) | undefined,
   ): Promise<void> {
     if (!model || !callback) return
-    if (!/(?:\b429\b|quota|rate[ -]?limit|credit|billing|model.+not found|indispon[ií]vel|SESSION_FAILED|agent run failed before producing)/i.test(error)) return
+    // task-p2-1439 desvio 7: cooldown SOMENTE para falha COMPROVADA de provedor/
+    // modelo — fonte única `hasProvenProviderFailureEvidence` (failureSignature.ts).
+    // A regex local antiga entrava em cooldown para SESSION_FAILED genérico (o
+    // fallback sintético do ConsoleHttpApi não é prova), takeover/lane-busy e
+    // termos soltos como 'indisponível' sem marcador de modelo/provedor.
+    if (!hasProvenProviderFailureEvidence(error)) {
+      console.debug('[WorkerLauncher] recordModelFailure suprimido: sem evidência comprovada de falha de provedor/modelo', { model })
+      return
+    }
     try {
       await callback(model, error)
     } catch (callbackError) {

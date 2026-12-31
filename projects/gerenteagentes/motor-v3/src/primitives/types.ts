@@ -2,6 +2,11 @@
  * Tipos base para primitivas
  */
 
+/** Assinatura de falha persistida (`motor_agent_sessions.last_failure_signature`).
+ * Alias estrutural local para não amarrar os tipos das primitivas ao módulo de
+ * assinaturas; a fonte canônica dos valores é `shared/failureSignature.ts`. */
+export type FailureSignatureLike = string
+
 export interface PrimitiveContext {
   taskId: string
   databaseTaskId?: number
@@ -69,7 +74,31 @@ export interface PrimitiveContext {
     blockerRef: string | number
     attempt: number
   }) => void
+  /**
+   * task-p2-1439 subtarefa 3 — persistência da ASSINATURA de falha da sessão em
+   * `motor_agent_sessions.last_failure_signature` para os ramos novos do launcher:
+   * continuação na MESMA sessão (`continuation`, assinatura de parede) e handoff ao
+   * reconciliador (`handoff`). Melhor esforço: erro vira eco no logger e NUNCA conta
+   * como falha de modelo, cooldown ou promoção. Ausente = sem gravação (caminho histórico).
+   */
+  onFailureSignaturePersist?: (info: {
+    sessionId?: string | null
+    sessionKey?: string | null
+    agentId?: string | null
+    branch: 'continuation' | 'handoff'
+    signature: FailureSignatureLike
+    reason: string
+  }) => void
   agentId: string
+  /**
+   * R2 (subtarefa 2515 — hardening verificacao-pos-deploy): provider EFETIVO
+   * da missão, derivado da cadeia `project_model_selection` (reserved/contado
+   * no claim ou coluna `provider` da execução). O WorkerLauncher usa este
+   * campo — quando local (`llama-*`/`ollama*`) — para aplicar o piso de
+   * orçamento de 3h no deadline da missão. Aditivo: ausente = sem piso
+   * (comportamento histórico, nunca inventar localidade).
+   */
+  budgetProvider?: string | null
   db: any // Drizzle DB instance
   consoleApi?: any // Console API client
   logger?: any // Logger instance

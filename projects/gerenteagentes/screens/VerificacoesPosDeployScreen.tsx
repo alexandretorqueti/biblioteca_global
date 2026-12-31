@@ -145,8 +145,8 @@ export const JANELA_RETOMADA_HORAS = 48
  */
 export const SESSAO_AUSENTE_LIMITE_MIN_PADRAO = 2
 
-/** ENUM REAL de motor_postdeploy_verifications.status (migrations 0082 + 0138). */
-const STATUS_OPCOES = ["pending", "running", "consistent", "incongruent", "inconclusive", "failed"] as const
+/** ENUM REAL de motor_postdeploy_verifications.status (migrations 0082 + 0138 + 0143 'stale' + 0151 'awaiting_human'). */
+const STATUS_OPCOES = ["pending", "running", "consistent", "incongruent", "inconclusive", "failed", "stale", "awaiting_human"] as const
 type StatusVerificacao = (typeof STATUS_OPCOES)[number]
 
 const ROTULO_STATUS: Record<StatusVerificacao, string> = {
@@ -156,6 +156,8 @@ const ROTULO_STATUS: Record<StatusVerificacao, string> = {
   incongruent: "Incongruente",
   inconclusive: "Inconclusivo",
   failed: "Falhou",
+  stale: "Travada",
+  awaiting_human: "Aguardando humano",
 }
 
 const COR_STATUS: Record<StatusVerificacao, "default" | "info" | "success" | "error" | "warning"> = {
@@ -165,6 +167,8 @@ const COR_STATUS: Record<StatusVerificacao, "default" | "info" | "success" | "er
   incongruent: "error",
   inconclusive: "warning",
   failed: "error",
+  stale: "warning",
+  awaiting_human: "warning",
 }
 
 const ROTULO_SEVERITY: Record<string, string> = { high: "alta", medium: "média", low: "baixa" }
@@ -214,12 +218,14 @@ function DetalheMotivo({ rotulo, valor, testId }: { rotulo: string; valor: unkno
 
 /**
  * Seção 'Motivo' do detalhe (task-p2-1380, subtarefa 2): explica POR QUE a
- * verificação falhou/ficou inconclusiva. Só existe para status failed e
- * inconclusive; os demais status preservam o layout atual (sem seção).
+ * verificação falhou/ficou inconclusiva. Status failed, inconclusive e
+ * awaiting_human (R5 — subtarefa 4: limbo de parede terminalizado, o motivo
+ * nomeado postdeploy_wall_limbo_awaiting_human explica o encerramento e o
+ * caminho "Refazer"); os demais preservam o layout atual (sem seção).
  */
 function SecaoMotivo({ detail }: { detail: VerificacaoDetalhe | null }): ReactNode {
   const status = typeof detail?.status === "string" ? detail.status : ""
-  if (status !== "failed" && status !== "inconclusive") return null
+  if (status !== "failed" && status !== "inconclusive" && status !== "awaiting_human") return null
   const severidade = status === "failed" ? "error" : "warning"
   const motivo = detail?.motivo ?? null
   const codigo = textoOuVazio(motivo?.codigo)
@@ -831,7 +837,7 @@ export default function VerificacoesPosDeployScreen(
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.created_at)}</TableCell>
                       <TableCell sx={{ whiteSpace: "nowrap" }}>{formatarDataHora(row.updated_at)}</TableCell>
                       <TableCell>
-                        {(row.status === "failed" || row.status === "inconclusive") && (
+                        {(row.status === "failed" || row.status === "inconclusive" || row.status === "awaiting_human") && (
                           <Button
                             size="small"
                             variant="outlined"

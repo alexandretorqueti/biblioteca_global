@@ -15,17 +15,45 @@ import { asError, isTransientConsoleError, TRANSIENT_CREATE_RETRY_DELAYS_MS, TRA
 export const POSTDEPLOY_LEASE_RENEW_MS = 45_000
 
 /**
- * Teto de caracteres do label/key de sessão no Console (batch
- * deploy-4e371b3b-58f2-4878-95ab-f7478e3400b1, 17/12 18:23:59): o Console
- * responde HTTP 400 `label: String must contain at most 200 character(s)`
- * quando a sessionKey ultrapassa 200 chars — e o WorkerLauncher trata 400
- * como parede da execução, matando a auditoria pós-deploy antes de qualquer
- * veredito. `createSession` envia `label: key` (ConsoleHttpApi), então a
- * sessionKey é o valor limitado.
+ * Teto do label/key de sessão no Console (batch deploy-4e371b3b, 17/12): o
+ * Console responde HTTP 400 `label: String must contain at most 200
+ * character(s)` quando a sessionKey ultrapassa 200 chars — e o WorkerLauncher
+ * trata 400 como parede da execução. `createSession` envia `label: key`
+ * (ConsoleHttpApi), então a sessionKey é o valor limitado.
+ *
+ * ⚠️ O QUE É ENVIADO ≠ O QUE É ARMAZENADO (bloqueio 5452 / subtarefa 2531, task
+ * syncfix-9, 2026-12-30): o Console compõe a chave canônica como
+ * `agent:<agentId>:<key>` antes de persistir, e é esse valor que chega em
+ * `tarefa_contextos_execucao.sessao_chave` / `tarefa_chat_entregas.sessao_chave`
+ * (VARCHAR(200)). Com taskId slug de 64 chars + executionId de ~69, a key
+ * baseline_fix tinha 176 chars (≤ 200, então `capSessionKey` NÃO cortava) e a
+ * linha armazenada estourava para 201 → `Data too long for column
+ * 'sessao_chave'` no INSERT do hook `onSessionCreated`: o createSession no
+ * Console tinha sucesso (sessão zumbi a cada retry) e as 2 tentativas da
+ * subtarefa queimavam no banco. `storedSessionKeyMaxChars()` desconta o
+ * prefixo `agent:<agentId>:` (agentId do motor, default `programador-senior`)
+ * para que o teto proteja o valor ARMAZENADO, não só o enviado.
  */
 export const CONSOLE_SESSION_LABEL_MAX_CHARS = 200
 export const MONITOR_SESSION_KEY_PREFIX = 'analysis-monitor-'
 const SESSION_KEY_HASH_CHARS = 12
+
+/** agentId default do motor no OpenClaw (mesma fonte das keys `agent:<id>:…`). */
+export const CONSOLE_AGENT_ID_DEFAULT = 'programador-senior'
+
+/** Custo do prefixo `agent:<agentId>:` que o Console acrescenta à key. */
+export function consoleAgentKeyPrefixLength(agentId?: string): number {
+  const id = String(agentId ?? process.env.MOTOR_AGENT_ID ?? CONSOLE_AGENT_ID_DEFAULT).trim() || CONSOLE_AGENT_ID_DEFAULT
+  return `agent:${id}:`.length
+}
+
+/**
+ * Teto da key CONSTRUÍDA pelo motor tal como armazenada pelo Console:
+ * 200 − `agent:<agentId>:` (23 com `programador-senior` ⇒ 177).
+ */
+export function storedSessionKeyMaxChars(agentId?: string): number {
+  return Math.max(1, CONSOLE_SESSION_LABEL_MAX_CHARS - consoleAgentKeyPrefixLength(agentId))
+}
 
 /**
  * Gera a sessionKey do Monitor pós-deploy com teto determinístico.
@@ -45,7 +73,7 @@ export function buildMonitorSessionKey(
   modelName: string,
   taskId: string | number,
   blockerRef: string | number,
-  maxChars: number = CONSOLE_SESSION_LABEL_MAX_CHARS,
+  maxChars: number = storedSessionKeyMaxChars(),
 ): string {
   return capSessionKey(
     MONITOR_SESSION_KEY_PREFIX,
@@ -100,7 +128,7 @@ export function buildBaselineFixSessionKey(
   taskId: string | number,
   subtaskId: string | number | null | undefined,
   executionId: string | number,
-  maxChars: number = CONSOLE_SESSION_LABEL_MAX_CHARS,
+  maxChars: number = storedSessionKeyMaxChars(),
 ): string {
   const subRef = subtaskId ?? executionId
   return capSessionKey(

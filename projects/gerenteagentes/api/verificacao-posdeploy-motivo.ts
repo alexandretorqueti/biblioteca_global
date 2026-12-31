@@ -93,10 +93,12 @@ export const MOTIVO_CODIGOS = {
   vereditoInvalido: 'veredito_invalido',
   falhaOperacional: 'falha_operacional_verificacao',
   verificacaoTravada: 'verificacao_travada',
+  /** R5 (subtarefa 4): limbo pending+parede+retries esgotados terminalizado — aguardando humano. */
+  limboParedeAwaitingHuman: 'limbo_parede_aguardando_humano',
 } as const;
 
 /** Status do ENUM que recebem `motivo` (demais status ⇒ null). */
-const STATUS_COM_MOTIVO = new Set(['failed', 'inconclusive']);
+const STATUS_COM_MOTIVO = new Set(['failed', 'inconclusive', 'awaiting_human']);
 
 /**
  * Backstop de credenciais — CÓPIA FIEL de `removerCredenciaisDeTexto`
@@ -198,6 +200,7 @@ const EVENTOS_PRIORIDADE = [
   'postdeploy_verification_finished',
   'postdeploy_prelog_failure',
   'postdeploy_running_stale_terminal',
+  'postdeploy_wall_limbo_awaiting_human',
 ] as const
 
 function motivoDeEvento(evento: string, payload: Record<string, unknown>): MotivoVerificacaoPosDeploy | null {
@@ -278,6 +281,21 @@ function motivoDeEvento(evento: string, payload: Record<string, unknown>): Motiv
           'Verificação encerrada como travada (stale): execução running sem heartbeat e retries esgotados — inspeção humana.',
         fonte: 'evento',
         detalhes: sanitizarDetalhes(payload) as Record<string, unknown>,
+      }
+    }
+    case 'postdeploy_wall_limbo_awaiting_human': {
+      const assinatura = limparTexto(payload['signature'], 120)
+      return {
+        codigo: MOTIVO_CODIGOS.limboParedeAwaitingHuman,
+        descricao:
+          'Verificação saiu do limbo (pending com veredito de parede física e retries esgotados) — encerrada como awaiting_human: nenhuma reemissão automática (reabrir repetiria a mesma parede). Use "Refazer" para nova tentativa conscientemente.',
+        fonte: 'evento',
+        detalhes: sanitizarDetalhes({
+          signature: assinatura,
+          retryCount: payload['retryCount'] ?? null,
+          maxRetries: payload['maxRetries'] ?? null,
+          via: payload['via'] ?? null,
+        }) as Record<string, unknown>,
       }
     }
     case 'postdeploy_prelog_failure': {

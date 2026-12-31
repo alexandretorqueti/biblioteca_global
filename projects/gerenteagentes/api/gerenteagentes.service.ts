@@ -1228,6 +1228,12 @@ export class GerenteAgentesService {
     'incongruent',
     'inconclusive',
     'failed',
+    // Migration 0143 (zumbi running sem heartbeat) — já era aceito pelo ENUM real
+    // da tabela mas faltava na validação de filtro.
+    'stale',
+    // Migration 0151 (R5 — limbo pending+parede+retries esgotados): terminal
+    // NÃO-rodando com alerta humano.
+    'awaiting_human',
   ] as const;
 
   /** Colunas da listagem (sem verdict_json — LONGTEXT pesado). */
@@ -1556,7 +1562,7 @@ export class GerenteAgentesService {
       manual: boolean;
     },
   ): Promise<MotivoVerificacaoPosDeploy | null> {
-    if (entrada.status !== 'failed' && entrada.status !== 'inconclusive') return null;
+    if (entrada.status !== 'failed' && entrada.status !== 'inconclusive' && entrada.status !== 'awaiting_human') return null;
     const batchId = entrada.batchId;
     let eventos: EventoPosDeploy[] = [];
     let operacaoLog: Record<string, unknown> | null = null;
@@ -1761,9 +1767,13 @@ export class GerenteAgentesService {
       // task-p2-1362: 'inconclusive' passou a ser refazível junto com 'failed'
       // (botão "Refazer" também no inconclusivo). Veredito inconclusivo é por
       // definição não-terminativo — o refazer re-executa a verificação.
-      if (statusAnterior !== 'failed' && statusAnterior !== 'inconclusive') {
+      // R5 (subtarefa 4 — migration 0151): 'awaiting_human' (limbo de parede
+      // terminalizado) também é refazível — é exatamente o resgate HUMANO
+      // consciente que o terminal previa (mudança de evidência; o marcador do
+      // refazer no outbox exclui a linha do limbo automático enquanto pendente).
+      if (statusAnterior !== 'failed' && statusAnterior !== 'inconclusive' && statusAnterior !== 'awaiting_human') {
         throw new ConflictException(
-          `Só é possível refazer verificação com status 'failed' ou 'inconclusive' (estado atual: '${statusAnterior}').`,
+          `Só é possível refazer verificação com status 'failed', 'inconclusive' ou 'awaiting_human' (estado atual: '${statusAnterior}').`,
         );
       }
       const batchId = String(row.batch_id ?? '');
@@ -1789,14 +1799,15 @@ export class GerenteAgentesService {
           : batchId;
       const taskId = GerenteAgentesService.truncarIdUtf8(taskRaw, 100);
 
-      // 3) failed/inconclusive→pending com guarda de estado no WHERE (defesa em
-      //    profundidade contra qualquer corrida fora da tranca) — retry_count e
-      //    verdict_json intencionalmente NÂO citados no SET: são preservados.
+      // 3) failed/inconclusive/awaiting_human→pending com guarda de estado no
+      //    WHERE (defesa em profundidade contra qualquer corrida fora da
+      //    tranca) — retry_count e verdict_json intencionalmente NÃO citados no
+      //    SET: são preservados.
       const [upd] = await tx.execute(sql`
         UPDATE motor_postdeploy_verifications
            SET status = 'pending', updated_at = NOW()
          WHERE id = ${id}
-           AND status IN ('failed', 'inconclusive')
+           AND status IN ('failed', 'inconclusive', 'awaiting_human')
       `);
       const affected = Number(
         (upd as unknown as { affectedRows?: number } | undefined)?.affectedRows ?? 0,
@@ -3278,7 +3289,7 @@ export class GerenteAgentesService {
    * Mesma família de `listarCalibracaoRevisao`: a SQL canônica e a agregação
    * vivem no módulo puro (`calibracao-revisao-plano.ts`, paridade travada por
    * teste); aqui só resolve o período, executa uma consulta e monta o
-   * relatório. Leitura pura: tabela ausente (banco pré-migration 0153) ou sem
+   * relatório. Leitura pura: tabela ausente (banco pré-migration 0158) ou sem
    * dados responde estrutura zerada, nunca 500. Período inválido → 400 com
    * mensagem PT-BR.
    */
@@ -3299,7 +3310,7 @@ export class GerenteAgentesService {
       rows = resultado as unknown as TaskPlanReviewRow[];
     } catch (err) {
       if (GerenteAgentesService.ehTabelaAusente(err)) {
-        // Banco pré-migration 0153: relatório zerado com o período ecoado.
+        // Banco pré-migration 0158: relatório zerado com o período ecoado.
         return montarRelatorioCalibracaoRevisaoPlano([], periodo);
       }
       throw err;
@@ -3681,6 +3692,51 @@ export class GerenteAgentesService {
       throw new BadRequestException(`Só é possível confirmar o deploy de tarefa concluída (status atual: ${motorStatus || 'desconhecido'})`);
     }
 
+    // task-p2-1428 subtarefa 2 (Botão Confirmar Deploy): antes de promover,
+    // verificar com o Motor se as entregas da tarefa já estão em produção
+    // (GET /api/motor/task/:id/deploy-verification — hierarquia de evidências
+    // R5 do TaskDeployVerification). Sem verificação positiva não há promoção:
+    // emProducao=false recusa com resumo dos faltantes e nada é gravado;
+    // falha do Motor gera erro honesto. Nenhum caminho promove por omissão.
+    const verificacaoResponse = await this.motorRequest(
+      'GET',
+      `/api/motor/task/${encodeURIComponent(motorId)}/deploy-verification`,
+      undefined,
+      this.motorHttpUrl,
+    ).catch((error: unknown) => {
+      throw new BadRequestException(`Não foi possível verificar o deploy: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    if (!verificacaoResponse.ok) {
+      throw new BadRequestException(`Não foi possível verificar o deploy (${verificacaoResponse.status}): ${verificacaoResponse.body.slice(0, 300)}`);
+    }
+
+    let verificacao: { emProducao?: unknown; evidencias?: unknown; faltantes?: unknown };
+    try {
+      verificacao = JSON.parse(verificacaoResponse.body) as Record<string, unknown>;
+    } catch {
+      throw new BadRequestException('Não foi possível verificar o deploy: resposta inválida do motor');
+    }
+    if (typeof verificacao.emProducao !== 'boolean') {
+      throw new BadRequestException('Não foi possível verificar o deploy: verificação sem conclusão do motor');
+    }
+
+    const evidencias = Array.isArray(verificacao.evidencias)
+      ? (verificacao.evidencias as Array<{ tipo?: string; detalhe?: string }>)
+          .filter(e => e && typeof e === 'object' && typeof e.tipo === 'string')
+          .map(e => ({ tipo: e.tipo, detalhe: String(e.detalhe ?? '') }))
+      : [];
+
+    if (!verificacao.emProducao) {
+      const faltantes = Array.isArray(verificacao.faltantes)
+        ? (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
+            .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
+            .slice(0, 12)
+            .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''))
+        : [];
+      const resumoFaltantes = faltantes.length > 0 ? ` — faltantes: ${faltantes.join('; ')}` : '';
+      throw new BadRequestException(`Tarefa ainda não deployada${resumoFaltantes}`);
+    }
+
     const [config] = await db
       .select({ repoPath: projetoMotorConfig.repoPath })
       .from(projetoMotorConfig)
@@ -3718,7 +3774,7 @@ export class GerenteAgentesService {
             updatedAt: now,
           });
         }
-        await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true });
+        await this.registrarEvento(tx, tarefa, 'deploy_confirmed', ator, 'usuario', { batchId, manual: true, verificacao: { emProducao: true, evidencias } });
       }
 
       // Publicação realtime no mesmo tx do fato (padrão de criarTarefa):
@@ -3755,7 +3811,7 @@ export class GerenteAgentesService {
       await this.realtimeBoundary.despachar(db, tarefaId, [realtimeEventId]);
     }
 
-    return { id: tarefaId, status: 'deployed', batchId, message: 'Deploy confirmado' };
+    return { id: tarefaId, status: 'deployed', batchId, verificacao: { emProducao: true, evidencias }, message: 'Deploy confirmado' };
   }
 
   /**
@@ -5304,7 +5360,7 @@ export class GerenteAgentesService {
       // Revisão de plano (funcionalidade 9, task-p2-1402/2499): resumo da
       // última linha de `task_plan_reviews` da tarefa para o badge
       // "plano revisado (n→m)" / "revisão pulada" no detalhe. Consulta
-      // ADITIVA com degradação segura: sem tabela (pré-migration 0153), sem
+      // ADITIVA com degradação segura: sem tabela (pré-migration 0158), sem
       // registro ou falha de leitura → planReview = null (nunca 500 — a
       // revisão é opcional por design/fail-open).
       let planReview: TaskPlanReviewResumoDetalhe | null = null;
@@ -5721,7 +5777,7 @@ export class GerenteAgentesService {
   // REVISÃO DE PLANO DO ANALISTA — FLAG POR PROJETO (funcionalidade 9,
   // task-p2-1403/2518)
   //
-  // `projeto_motor_config.plan_review_enabled` (migration 0156): 0 = fluxo
+  // `projeto_motor_config.plan_review_enabled` (migration 0161): 0 = fluxo
   // pré-funcionalidade (materialização direta das subtarefas); 1 = o plano do
   // analista passa por um revisor antes da materialização. O Motor lê a flag
   // UMA vez por análise, sem cache — ligar/desligar vale para a próxima
@@ -5738,7 +5794,7 @@ export class GerenteAgentesService {
   /**
    * Lê a flag de revisão de plano do projeto (join via projetos_captados.slug
    * — mesmo caminho que o Motor lê). Sem linha de config = false (o default
-   * da migration 0156); nunca 404 na leitura, para a tela abrir o projeto e
+   * da migration 0161); nunca 404 na leitura, para a tela abrir o projeto e
    * mostrar o estado real.
    */
   async getPlanReviewConfig(projectKey: string): Promise<{ projectKey: string; planReviewEnabled: boolean }> {

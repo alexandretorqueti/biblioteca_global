@@ -104,19 +104,20 @@ describe('migration 0149 — arquivo, journal e watermark (sem MySQL)', () => {
     // o maior when conhecido de qualquer folder que alimenta o mesmo banco.
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as { entries: Array<{ tag: string; when: number }> }
     const motorV3Journal = JSON.parse(await readFile(MOTOR_V3_JOURNAL_FILE, 'utf8')) as { entries: Array<{ tag: string; when: number }> }
-    const mine = journal.entries.find(e => e.tag === TAG)!
+    // Generalizado pela migration 0150 (R1 hardening verificacao-pos-deploy):
+    // a exigência vale para a entrada MAIS NOVA do folder do projeto (o topo do
+    // watermark muda a cada migration nova — lição 5385/989 continua valendo:
+    // superar o maior `when` do folder irmão e ser o topo do conjunto conhecido).
+    const mine = journal.entries[journal.entries.length - 1]!
+    const maxWatermark = Math.max(
+      ...journal.entries.map(e => e.when),
+      ...motorV3Journal.entries.map(e => e.when),
+    )
+    // (o próprio entry está incluído no max — ele deve ser o topo do conjunto
+    // conhecido do folder do projeto; a exigência real é superar o folder irmão)
     const motorV3Max = Math.max(...motorV3Journal.entries.map(e => e.when))
     expect(mine.when).toBeGreaterThan(motorV3Max)
-    // A exigência real é superar o watermark do folder irmão (lição 5385/989).
-    // Este entry NÃO precisa permanecer o topo do journal do projeto para
-    // sempre: migrations posteriores (ex.: 0150/0151 do par renumerado na
-    // integração plano-review-1-prompt-contrato, 28/12) legitamente ultrapassam
-    // este `when`. A antiga asserção `toBe(maxWatermark)` era uma landmine —
-    // quebrava no primeiro merge que adicionasse qualquer migration depois da
-    // 0149, mesmo com o watermark compartilhado corretamente superado.
-    expect(mine.when).toBeGreaterThan(
-      journal.entries[journal.entries.indexOf(mine) - 1].when,
-    )
+    expect(mine.when).toBe(maxWatermark)
   })
 })
 

@@ -31,6 +31,7 @@ import { buildSubtaskReviewRunner, createReviewWiringCallback } from '../review/
 import { isSubtaskReviewEnabled } from '../review/reviewFlags.js'
 import type { AnalystReviewCallback, EscalationCapacityHook } from '../worker-launcher/WorkerLauncher.js'
 import { derivePairProvider, orderChainFromReserved } from './ProviderCapacity.js'
+import { resolveLocalMissionBudgetMs } from '../shared/localMissionBudget.js'
 
 /** Interface estrutural do registry de guardrail vista pelo consumidor. */
 export interface SubtaskLoopGuardRegistry {
@@ -465,6 +466,16 @@ export class SubtaskExecutionConsumer {
       buildCommand: execution.buildCommand,
       testCommand: execution.testCommand,
       agentId: execution.agentId,
+      // R2 (subtarefa 2515): provider EFETIVO da missão (cadeia
+      // project_model_selection — reserved do claim ou provider persistido na
+      // subtarefa). Habilita no WorkerLauncher o piso de 3h para missão local;
+      // null = sem evidência de localidade (comportamento histórico, nunca
+      // inventar).
+      budgetProvider:
+        (typeof message.payload.reservedProvider === 'string' ? String(message.payload.reservedProvider).trim() : '')
+        || String(execution.provider ?? '').trim()
+        || null,
+      onFailureSignaturePersist: this.persistSessionFailureSignature,
       db: this.db,
       consoleApi: this.consoleApi,
       logger: console,
@@ -570,9 +581,23 @@ export class SubtaskExecutionConsumer {
           return this.runDifferentialGate(execution, gateContext, phase, message)
         }
         : undefined
-      const ackDeadlineAt = receivedAt
-        + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+      // R2 (subtarefa 2515): piso de 3h para missão em modelo LOCAL — o prazo
+      // de ack é elevado ao piso com warn auditado (precedência: env/config
+      // menor NÃO corta missão local antes). ⚠ O consumer_timeout do broker e
+      // MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS precisam acompanhar o piso para não
+      // redeliver a mensagem em plena execução (o guard de lease vivo rejeita a
+      // cópia) — ver docs/ORCAMENTO-MINIMO-MODELOS-LOCAIS.md.
+      const ackBudgetMs = resolveLocalMissionBudgetMs({
+        configuredMs:
+          Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+          - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000),
+        provider: context.budgetProvider ?? null,
+        model: models[0] ?? null,
+        onWarn: warnMessage => console.warn('[SubtaskExecutionConsumer]', warnMessage),
+      }).budgetMs
+        ?? Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
         - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000)
+      const ackDeadlineAt = receivedAt + ackBudgetMs
       result = escalationCapacity
         ? await this.worker.executeTask(
           context,
@@ -683,6 +708,24 @@ export class SubtaskExecutionConsumer {
   // Modo urgente (Fase B) — lane direta no diretório-base
   // ══════════════════════════════════════════════════════════════
 
+  private readonly persistSessionFailureSignature = (info: {
+    sessionId?: string | null
+    sessionKey?: string | null
+    agentId?: string | null
+    branch: 'continuation' | 'handoff'
+    signature: string
+    reason: string
+  }): void => {
+    if (!info.sessionKey || !this.repository.persistSessionFailureSignature) return
+    void this.repository.persistSessionFailureSignature(String(info.sessionKey), info.signature).catch(error => {
+      console.warn('[SubtaskExecutionConsumer] Falha ao persistir assinatura da sessão DEV:', {
+        branch: info.branch,
+        signature: info.signature,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    })
+  }
+
   private urgentLockOwner(message: QueueMessage): string {
     return `urgente-${message.taskId}`
   }
@@ -790,6 +833,13 @@ export class SubtaskExecutionConsumer {
       buildCommand: execution.buildCommand,
       testCommand: execution.testCommand,
       agentId: execution.agentId,
+      // R2 (subtarefa 2515): provider efetivo da missão (piso 3h p/ local) —
+      // mesma fonte do fluxo canônico acima.
+      budgetProvider:
+        (typeof message.payload.reservedProvider === 'string' ? String(message.payload.reservedProvider).trim() : '')
+        || String(execution.provider ?? '').trim()
+        || null,
+      onFailureSignaturePersist: this.persistSessionFailureSignature,
       db: this.db,
       consoleApi: this.consoleApi,
       logger: console,
@@ -829,9 +879,19 @@ export class SubtaskExecutionConsumer {
         }),
       }
     }
-    const ackDeadlineAt = receivedAt
-      + Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+    // R2 (subtarefa 2515): piso de 3h para missão local (paridade com o fluxo
+    // canônico — ver docs/ORCAMENTO-MINIMO-MODELOS-LOCAIS.md).
+    const ackBudgetMs = resolveLocalMissionBudgetMs({
+      configuredMs:
+        Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
+        - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000),
+      provider: context.budgetProvider ?? null,
+      model: models[0] ?? null,
+      onWarn: warnMessage => console.warn('[SubtaskExecutionConsumer]', warnMessage),
+    }).budgetMs
+      ?? Number(process.env.MOTOR_RABBITMQ_CONSUMER_TIMEOUT_MS || 5_400_000)
       - Number(process.env.MOTOR_RABBITMQ_ACK_SAFETY_MS || 300_000)
+    const ackDeadlineAt = receivedAt + ackBudgetMs
     const devPrompt = await this.buildPrompt(execution, urgentWorkspace)
     devPrompt.header += this.urgentPromptAddendum(execution)
     const onModelFailure = (model: string, error: string) => this.repository.recordModelFailure(model, error)
@@ -1146,12 +1206,32 @@ export class SubtaskExecutionConsumer {
       // ou a própria falha da subtarefa. Terminar aqui mataria uma execução
       // saudável (incidente 2026-11-20 b3522/s1565). Sem lease vivo, mantém o
       // caminho terminal: nunca perder silenciosamente (incidente 2026-11-18).
-      const lease = await this.repository.getLiveDevelopmentLease?.(Number(message.payload.subtaskId))
+      const subtaskId = Number(message.payload.subtaskId)
+      const lease = await this.repository.getLiveDevelopmentLease?.(subtaskId)
       if (lease) {
         await this.log(operationId, 3, message, {
-          phase: 'rejected', outcome: 'skipped', subtaskId: Number(message.payload.subtaskId),
+          phase: 'rejected', outcome: 'skipped', subtaskId,
           reasonCode: 'conflict_exhausted_live_execution_active',
           result: { reason, leaseExecutionId: lease.executionId },
+        })
+        return
+      }
+      // Incidente 2026-12-30 bloqueio 5456 / subtarefa 2531: swap de deploy mata
+      // o worker DEV (o lease morre com ele) e a mensagem é reentregue em dobro
+      // pelo RabbitMQ. O reconciliador adota a sessão ativa (é DONO do ciclo de
+      // vida — run ainda vivo no gateway, heartbeats/touches seguem) enquanto
+      // duas cadeias de adiamento consomem o orçamento de 40 em ~50min. O ramo
+      // terminal antigo olhava só o lease: sem lease, derrubava uma subtarefa em
+      // recuperação legítima e bloqueava quem ainda estava trabalhando. A mesma
+      // proteção de s1565 vale para a sessão vinculada: se há sessão DEV ativa
+      // com runtime_session_id, o reconciliador conduz a conclusão (ou a própria
+      // falha) — descartar com log é correto; a dead zone (sessão órfã sem
+      // vínculo) continua terminal, pois ali ninguém conduz nada.
+      if (await this.repository.hasReconcilerOwnedDevelopmentSession?.(subtaskId)) {
+        await this.log(operationId, 3, message, {
+          phase: 'rejected', outcome: 'skipped', subtaskId,
+          reasonCode: 'conflict_exhausted_reconciler_owned_session',
+          result: { reason },
         })
         return
       }

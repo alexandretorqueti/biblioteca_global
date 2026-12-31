@@ -1,12 +1,12 @@
 // @vitest-environment node
 // ---------------------------------------------------------------------------
 // plano-review-5-flag-spec-e2e / subtarefa 2517 — regressão da migration
-// `0156_plan_review_enabled` (flag por projeto da etapa de revisão de plano,
+// `0161_plan_review_enabled` (flag por projeto da etapa de revisão de plano,
 // funcionalidade 9 — revisao-de-plano-analista).
 //
 // SUÍTE DE AMBIENTE: a metade MySQL roda contra servidor REAL do motor
 // (database scratch isolada; falha alto sem MySQL — sem skip silencioso),
-// mesmo padrão de `task-plan-reviews-auditoria-migration-0155-mysql.test.ts`
+// mesmo padrão de `task-plan-reviews-auditoria-migration-0160-mysql.test.ts`
 // e `postdeploy-lane-migration-0139-mysql.test.ts`. A metade estática
 // (arquivo + journal + watermark) não depende de ambiente.
 //
@@ -21,8 +21,8 @@
 //    cabeçalho roda em MySQL real e restaura o schema pré-migration;
 //  - default 0: linha criada após a migration nasce desligada (fluxo
 //    pré-funcionalidade é o default para todo projeto existente);
-//  - journal: entrada idx 157, tag `0156_plan_review_enabled`, when estritamente
-//    acima da 0155 e do watermark motor-v3/drizzle (lição bloqueio 5385).
+//  - journal: entrada idx 162, tag `0161_plan_review_enabled`, when estritamente
+//    acima da 0160 e do watermark motor-v3/drizzle (lição bloqueio 5385).
 // ---------------------------------------------------------------------------
 import { readFile, readdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
@@ -36,15 +36,15 @@ import {
   type MotorMySqlEnv,
 } from './mysql-regression-support.js'
 
-const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0156_plan_review_enabled.sql', import.meta.url))
+const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0161_plan_review_enabled.sql', import.meta.url))
 const JOURNAL_FILE = fileURLToPath(new URL('../../migrations/meta/_journal.json', import.meta.url))
 const MOTOR_V3_JOURNAL_FILE = fileURLToPath(new URL('../../motor-v3/drizzle/migrations/meta/_journal.json', import.meta.url))
 const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url))
-const TAG = '0156_plan_review_enabled'
+const TAG = '0161_plan_review_enabled'
 const TABLE = 'projeto_motor_config'
 const COLUMN = 'plan_review_enabled'
 
-/** Estado PRÉ-0156 de `projeto_motor_config` (espelha o DDL do scratch
+/** Estado PRÉ-0161 de `projeto_motor_config` (espelha o DDL do scratch
  *  padrão — mysql-regression-support.ts — sem a coluna da flag; FK removida
  *  como na redução canônica do scratch). */
 const PRE_MIGRATION_DDL = `CREATE TABLE \`projeto_motor_config\` (
@@ -87,7 +87,7 @@ async function migrationStatements(file: string): Promise<string[]> {
 }
 
 /**
- * Aplica statements numa ÚNICA conexão (padrão 0154/0155: SET/PREPARE/EXECUTE
+ * Aplica statements numa ÚNICA conexão (padrão 0159/0160: SET/PREPARE/EXECUTE
  * dependem de variável de sessão — com pool, cada query pode cair em conexão
  * diferente e o @var se perde).
  */
@@ -143,32 +143,32 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect((raw.match(new RegExp('ADD COLUMN `' + COLUMN + '`', 'g')) ?? []).length).toBe(1)
     // Tipo/not-null/default exigidos pela especificação (flag binária, nunca NULL, default desligado).
     expect(joined).toMatch(/tinyint\(1\) NOT NULL DEFAULT 0/i)
-    // Cabeçalho documenta down e o desvio de numeração (0155 ocupada na feat → 0156).
+    // Cabeçalho documenta down e o desvio de numeração (0160 ocupada na feat → 0161).
     expect(raw).toContain('ROLLBACK DOCUMENTADO')
     expect(raw).toContain(DOWN_SQL.replace(/\\`/g, '`'))
     expect(raw).toContain('próximo número livre')
   })
 
-  it('2. journal registra 0156 uma única vez após 0155, idx==posição, when estritamente crescente', async () => {
+  it('2. journal registra 0161 uma única vez após 0160, idx==posição, when estritamente crescente', async () => {
     const journal = JSON.parse(await readFile(JOURNAL_FILE, 'utf8')) as {
       entries: Array<{ idx: number; tag: string; version: string; when: number; breakpoints: boolean }>
     }
     const entries = journal.entries
     const mine = entries.filter(e => e.tag === TAG)
     expect(mine).toHaveLength(1)
-    expect(mine[0]).toMatchObject({ idx: 157, tag: TAG, version: '5', when: 1798656486000, breakpoints: true })
+    expect(mine[0]).toMatchObject({ idx: 162, tag: TAG, version: '5', when: 1798724407000, breakpoints: true })
     expect(mine[0].idx).toBe(entries.indexOf(mine[0]))
     const prev = entries[entries.indexOf(mine[0]) - 1]!
-    expect(prev.tag).toBe('0155_task_plan_reviews_auditoria_diff')
+    expect(prev.tag).toBe('0160_task_plan_reviews_auditoria_diff')
     expect(mine[0].when).toBeGreaterThan(prev.when)
     expect(entries.every((e, i) => i === 0 || e.when > entries[i - 1]!.when)).toBe(true)
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0156_'))).toEqual([`${TAG}.sql`])
-    // 0155 continua presente e única (a spec pedia "0155", mas 0155 está ocupada
-    // pela entrega da tarefa 1402 — desvio registrado no cabeçalho da migration).
-    expect(files.filter(f => f.startsWith('0155_'))).toEqual(['0155_task_plan_reviews_auditoria_diff.sql'])
+    expect(files.filter(f => f.startsWith(TAG.slice(0, 4) + '_'))).toEqual([`${TAG}.sql`])
+    // A irmã anterior `0160_task_plan_reviews_auditoria_diff` continua presente e é o único arquivo com o prefixo dela.
+    const AUDIT_TAG = '0160_task_plan_reviews_auditoria_diff'
+    expect(files.filter(f => f.startsWith(AUDIT_TAG.slice(0, 4) + '_'))).toEqual([`${AUDIT_TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }

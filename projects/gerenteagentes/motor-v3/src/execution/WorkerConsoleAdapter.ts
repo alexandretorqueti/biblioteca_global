@@ -142,6 +142,36 @@ export class WorkerConsoleAdapter {
     return this.consoleApi.getSessionStatus(this.requireSession(sessionId))
   }
 
+  /**
+   * Abort preventivo de uma sessão (tarefa task-p2-1440, subtarefa 1 — Desvio 4,
+   * "Fantasmas B"): delega ao `consoleApi.abortSession` já declarado opcional no
+   * contrato `AnalystConsole` e usado pelo DevelopmentSessionRecoveryReconciler.
+   * Quando o console injetado NÃO implementa o método (ou a chamada falha),
+   * devolve `{ aborted:false, error:'abort_unavailable' }` sem lançar — nunca
+   * quebrar o fluxo do chamador por método ausente/indisponível. A busca da
+   * sessão é tolerante (lookup local soft + stub mínimo) porque o chamador pode
+   * portar um id fora deste adaptador (precedente PostDeployVerifier:
+   * `abortSession?.({ sessionId:'', sessionKey, agentId })`).
+   */
+  async abortSession(sessionId: string): Promise<{ aborted: boolean; error?: string }> {
+    if (!this.consoleApi || typeof this.consoleApi.abortSession !== 'function') {
+      return { aborted: false, error: 'abort_unavailable' }
+    }
+    const known = this.sessions.get(sessionId)
+    const target: AnalystSession = known ?? { sessionId, sessionKey: '', agentId: '' }
+    try {
+      const result = await this.consoleApi.abortSession(target)
+      return {
+        aborted: Boolean(result?.aborted),
+        ...(result && typeof result.error === 'string' ? { error: result.error } : {}),
+      }
+    } catch (error) {
+      // Abort não confirmado NUNCA derruba o caminho de supersede/handoff —
+      // o consumidor decide handoff quando `aborted !== true`.
+      return { aborted: false, error: error instanceof Error ? error.message : String(error ?? '') }
+    }
+  }
+
   private requireSession(sessionId: string): AnalystSession {
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error(`Sessão ${sessionId} não encontrada no adaptador do worker`)

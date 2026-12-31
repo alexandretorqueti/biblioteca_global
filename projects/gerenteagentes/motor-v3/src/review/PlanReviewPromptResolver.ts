@@ -17,7 +17,7 @@ export const PLAN_REVIEW_PROMPT_KEY = 'analista.revisao_plano'
 /** Fase registrada em prompts_execucoes.composicao_json (auditoria). */
 export const PLAN_REVIEW_PHASE = 'plan_review' as const
 
-/** Marcadores documentados do prompt v1 (seed migration 0150) — lista canônica exportada. */
+/** Marcadores documentados do prompt v1 (seed migration 0155) — lista canônica exportada. */
 export const PLAN_REVIEW_MARKERS = ['tarefa_titulo', 'tarefa_descricao', 'plano_analista', 'contexto_funcionalidade'] as const
 
 export type PlanReviewMarkerName = (typeof PLAN_REVIEW_MARKERS)[number]
