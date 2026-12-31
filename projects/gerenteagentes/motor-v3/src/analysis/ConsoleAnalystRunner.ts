@@ -6,6 +6,7 @@ import type { ClarificationResumeInput } from '../coordinator/ClarificationCheck
 import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 import { asError, isTransientConsoleError, TRANSIENT_POLL_ERROR_LIMIT } from '../shared/consoleTransientErrors.js'
 import { budgetResumeLines, classifyFailureSignature, failureSignatureLabel, isBudgetFailureSignature } from '../shared/failureSignature.js'
+import { isSessionTakeoverError } from '../shared/sessionTakeover.js'
 import type { GovernedFailureHandler } from '../governance/GovernedFailureHandler.js'
 import type { Pool as MySqlPool } from 'mysql2/promise'
 import {
@@ -137,7 +138,14 @@ export class AnalystBudgetWallExhaustedError extends Error {
   }
 }
 
+// Subtarefa 3 (task-p2-1441, 5c): a assinatura canônica de takeover/laneBusy vive
+// em `shared/sessionTakeover.ts` (subtarefa 2). Este alias é mantido exportado
+// para compatibilidade de consumidores existentes (start.ts) — sem redefinir
+// o conjunto de marcas (a versão local ignorava as marcas canônicas de laneBusy).
 export const SESSION_TAKEOVER_PATTERN: RegExp = /EmbeddedAttemptSessionTakeoverError|session file changed while embedded prompt lock was released/i
+
+/** Predicate shared da parede auto-infligida/takeover (fonte única). */
+export { isSessionTakeoverError } from '../shared/sessionTakeover.js'
 
 export interface ConsoleAnalystRunnerConfig {
   timeoutMs: number
@@ -264,8 +272,19 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     // o coordinator re-enfileirar (nunca bloqueia nem consome tentativa).
     const heldProviderLimits: Array<{ model: string | undefined; provider: string }> = []
     let lastError: Error | null = null
+    // Subtarefa 3 (task-p2-1441, 5b): sessão do candidato anterior a ser
+    // abortada preventivamente antes de createSession do próximo candidato —
+    // somente quando a falha é promotora de cadeia (provider indisponível) e
+    // a sessão anterior NÃO segue ativa/laneBusy (caminho
+    // AnalystSessionStillActiveError nunca aborta: handoff ao reconciliador).
+    let pendingAbortSession: AnalystSession | undefined
 
     for (const [index, candidate] of candidates.entries()) {
+      if (pendingAbortSession && this.consoleApi.abortSession) {
+        const stale = pendingAbortSession
+        pendingAbortSession = undefined
+        try { await this.consoleApi.abortSession(stale) } catch { /* best-effort: nunca impede o próximo candidato */ }
+      }
       const model = candidate.model ?? undefined
       const pair = { model: candidate.model, provider: candidate.provider ?? null }
       if (this.config.capacityPool && isCrossProviderFallback(pair, task.reservedProvider)) {
@@ -346,7 +365,11 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         // falha de ORÇAMENTO pertence à MESMA sessão; só provider_unavailable/
         // unknown evoluem a cadeia. Classificar ANTES de qualquer avanço.
         const signature = classifyFailureSignature({ text: rawError.message })
-        const wall = isBudgetFailureSignature(signature) || SESSION_TAKEOVER_PATTERN.test(rawError.message)
+        // Subtarefa 3 (task-p2-1441, 5d): takeover house em shared
+        // (`isSessionTakeoverError`, subtarefa 2 — inclui as marcas canônicas
+        // de laneBusy), sem drift da cópia local.
+        const takeover = isSessionTakeoverError(rawError)
+        const wall = isBudgetFailureSignature(signature) || takeover
           || rawError instanceof AnalystSessionInterruptedError || this.isTerminalWithoutResponse(rawError)
         if (wall && session) {
           // Parede física/takeover: tentar continuação na MESMA sessão com teto
@@ -372,10 +395,30 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         }
         const governed = await this.handleGovernedFailure(task, executionId, analysisAttemptId, modelAttempt, model, session, phase, lastError)
         if (governed?.terminal) break
-        // Regra 3: promoção SOMENTE com evidência estruturada de provedor/modelo
-        // (isModelUnavailable agora exige isso para 'timeout'). Parede/budget NUNCA
-        // chega aqui — foi tratada acima via tryWallContinuation ou bloqueio honesto.
-        if (model && !wall && this.isModelUnavailable(lastError) && !governed?.handled) await this.config.modelFailureRecorder?.(model, lastError)
+        // Sub 3 (5d): ANTES de qualquer promoção, sondar a sessão corrente no
+        // gateway. Se ainda ativa/laneBusy, jamais abrir uma 2ª sessão
+        // concorrente — handoff ao reconciliador (padrão
+        // AnalystSessionStillActiveError, break sem promote/cooldown). Só quando
+        // a promoção é possível (falha não-governada e promotora).
+        const promotable = !!model && !wall && this.isModelUnavailable(lastError) && !governed?.handled
+        if (session && promotable) {
+          let laneAlive = false
+          try { laneAlive = (await this.consoleApi.getSessionStatus(session)).laneBusy === true } catch { /* fail-open */ }
+          if (laneAlive) {
+            console.warn('[ConsoleAnalystRunner] Sessão do analista ainda ativa no gateway após falha; handoff ao reconciliador de recuperação', { taskId: task.taskId, sessionKey: session.sessionKey })
+            throw new AnalystSessionStillActiveError(`Sessão do analista segue ativa após falha (tarefa ${task.taskId}); handoff ao AnalysisSessionRecoveryReconciler`)
+          }
+        }
+        // Regra 3 (sub 3 / Desvio 5a): promoção SOMENTE com indisponibilidade
+        // ESTRUTURADA de provedor — nenhuma pattern de tempo/interrupção promove.
+        // Parede/budget NUNCA chega aqui — foi tratada acima via
+        // tryWallContinuation ou bloqueio honesto.
+        if (promotable) {
+          await this.config.modelFailureRecorder?.(model!, lastError)
+          // 5b: só a falha PROMOTORA (provider_unavailable estruturado) agenda o
+          // abort preventivo da sessão anterior antes do próximo candidato.
+          if (session) pendingAbortSession = session
+        }
       }
     }
     if (heldProviderLimits.length > 0) {
@@ -653,7 +696,7 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
         // nudges de protocolo aqui — propaga para o catch do laço aplicar a regra
         // de ouro (continuação na MESMA sessão via tryWallContinuation ou bloqueio
         // honesto). Só interrupção/ausência-de-resposta retentável continua este loop.
-        const wallHere = isBudgetFailureSignature(classifyFailureSignature({ text: err.message })) || SESSION_TAKEOVER_PATTERN.test(err.message)
+        const wallHere = isBudgetFailureSignature(classifyFailureSignature({ text: err.message })) || isSessionTakeoverError(err)
         if (wallHere) throw err
         const recoverable = err instanceof AnalystSessionInterruptedError || this.isTerminalWithoutResponse(err)
         if (!recoverable || nudges >= maxNudges) throw error
@@ -823,13 +866,14 @@ export class ConsoleAnalystRunner implements AnalysisRunner {
     // nunca entra em cooldown e a cadeia ANALYST cai sempre nele
     // (bloqueio 5427 / task-p2-1401).
     if (/\[Erro Antigravity Bridge\]/i.test(error.message) && /(?:quota|quota reached|quota exceeded|rate.?limit|upgrade your subscription)/i.test(error.message)) return true
-    // task-urg-phantom-session-5458: 'concluiu sem resposta', 'sem resposta',
-    // 'empty response' e 'no response' saíram da regex — não são culpa do provedor
-    // (viram AnalystSessionInterruptedError/waitWithContinuation; se caírem no catch,
-    // seguem a regra 3 como unknown). 'timed out' só promove com evidência estruturada.
-    // Evidência estruturada de timeout com finishReason/max_tokens em campo dedicado.
-    const structuredTimeout = typeof (error as unknown as { evidence?: string }).evidence === 'string' && /(?:finish.?reason|stop.?reason).{0,60}(?:timeout|max_tokens)|(?:timeout|max_tokens).{0,60}(?:provider=|gateway)/i.test((error as unknown as { evidence?: string }).evidence!)
-    return /(?:401|403|404|429|INVALID_REQUEST|quota|rate.limit|credit|billing|indispon[ií]vel|model.+not found|model.not.allowed|not.allowed|(?:timed?.?out).{0,60}(?:provider|gateway timeout de run)|(?:vazamento de reasoning))/i.test(error.message) || structuredTimeout
+    // Subtarefa 3 (task-p2-1441, 5a — completo, além da #1434): SOMENTE
+    // indisponibilidade ESTRUTURADA de provedor promove modelo. Saíram
+    // definitivamente da regex todas as paredes de tempo/interrupção e textos
+    // ambíguos ('timed?.?out', 'timeout', 'concluiu sem resposta',
+    // 'sem resposta', 'empty response', 'no response', 'vazamento de
+    // reasoning'). Parede de tempo é budget (run_timeout ⇒ mesma sessão via
+    // failureSignature.classifyFailureSignature), nunca falha do provedor.
+    return /(?:401|403|404|429|INVALID_REQUEST|quota|rate.limit|credit|billing|indispon[ií]vel|model.+not found|model.not.allowed|not.allowed)/i.test(error.message)
   }
 
   private isTerminalWithoutResponse(error: Error): boolean {
