@@ -137,6 +137,13 @@ import {
   type TaskPlanReviewResumoDetalhe,
   type TaskPlanReviewRow,
 } from './calibracao-revisao-plano';
+import type { VerificacaoOpiniaoRow } from './subtask-verificacao';
+import {
+  MENSAGEM_SUBTAREFA_NAO_ENCONTRADA,
+  MENSAGEM_TAREFA_NAO_ENCONTRADA,
+  SUBTASK_VERIFICACAO_COLUMNS,
+  SUBTASK_VERIFICACAO_ORDER_BY,
+} from './subtask-verificacao';
 import { normalizeModelName } from './model-name-normalizer';
 
 /** Projeto de origem resolvido para listagem/detalhe de tarefas (subtarefa 3). */
@@ -5553,6 +5560,47 @@ export class GerenteAgentesService {
       .orderBy(subtarefas.seq);
 
     return subtarefasList;
+  }
+
+  /**
+   * Rodadas/opiniões registradas pela revisão pós-subtarefa em
+   * `motor_subtask_reviews` para UMA subtarefa — task-p2-1379 correção
+   * pós-deploy. Resolução tarefaId+seq → subtarefas.id por junção lógica
+   * (`subtarefa_id` é referência LÓGICA sem FK física — decisão 2 do cabeçalho
+   * da migration 0119). Campos de auditoria fixos no módulo puro; ordenação
+   * estável round → opinion_index. Sem linhas ⇒ array vazio (nunca erro);
+   * tarefa/subtarefa inexistentes ⇒ 404. Tenant-scoping implícito na conexão
+   * do projeto (`dbDoMotor()`); escopo EXCLUSIVO da revisão pós-subtarefa.
+   */
+  async verificacaoSubtarefa(
+    _projeto: ProjetoResumo,
+    tarefaId: number,
+    seq: number,
+  ): Promise<VerificacaoOpiniaoRow[]> {
+    const db = await this.dbDoMotor();
+    // Mesma resolução da rota irmã .../sessao (sem validar projetoId contra o
+    // token: namespaces diferentes, banco já tenant-scoped).
+    const [tarefa] = await db.select({ id: tarefas.id }).from(tarefas)
+      .where(eq(tarefas.id, tarefaId)).limit(1);
+    if (!tarefa) throw new NotFoundException(MENSAGEM_TAREFA_NAO_ENCONTRADA);
+    const [subtarefa] = await db.select({ id: subtarefas.id }).from(subtarefas)
+      .where(and(eq(subtarefas.tarefaId, tarefaId), eq(subtarefas.seq, seq))).limit(1);
+    if (!subtarefa) throw new NotFoundException(MENSAGEM_SUBTAREFA_NAO_ENCONTRADA);
+
+    // SQL canônica com placeholders do drizzle (mesmo padrão parametrizado de
+    // `motorDetailTarefa`; nenhum valor entra por interpolação de texto).
+    const colunasSql = sql.join(
+      SUBTASK_VERIFICACAO_COLUMNS.map((coluna) => sql.raw(coluna)),
+      sql`, `,
+    );
+    const consulta = sql`SELECT ${colunasSql}
+                           FROM motor_subtask_reviews r
+                          WHERE r.subtarefa_id = ${subtarefa.id}
+                          ${sql.raw(SUBTASK_VERIFICACAO_ORDER_BY)}`;
+    // `db.execute` do mysql2 resolve para [rows, fields] — desestruturar
+    // (mesmo padrão da contagem de reviews em `motorDetailTarefa`).
+    const [linhas] = await db.execute(consulta);
+    return (Array.isArray(linhas) ? linhas : []) as VerificacaoOpiniaoRow[];
   }
 
   // ============================================================================

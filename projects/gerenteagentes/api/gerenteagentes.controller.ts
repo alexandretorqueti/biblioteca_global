@@ -746,6 +746,22 @@ export class GerenteAgentesController {
     });
   }
 
+  /**
+   * Rodadas/opiniões da revisão pós-subtarefa (task-p2-1379 correção
+   * pós-deploy): GET .../subtarefas/:seq/verificacao — MESMO guard de auth
+   * das rotas irmãs (classe com JwtAuthGuard + ProjectScopeGuard + RolesGuard;
+   * sem @Roles adicionais, como .../sessao). Sem reviews ⇒ []; tarefa ou
+   * subtarefa inexistente ⇒ 404.
+   */
+  @Get('tarefas/:id/subtarefas/:seq/verificacao')
+  verificacaoSubtarefa(
+    @CurrentProject() projeto: ProjetoResumo,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('seq', ParseIntPipe) seq: number,
+  ) {
+    return this.service.verificacaoSubtarefa(projeto, id, seq);
+  }
+
   @Get('tarefas/:id/sessoes-analista')
   visualizarSessoesAnalistaTarefa(
     @CurrentProject() projeto: ProjetoResumo,
