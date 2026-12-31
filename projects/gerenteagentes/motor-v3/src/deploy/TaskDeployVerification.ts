@@ -32,7 +32,9 @@
  */
 
 import { execFile as execFileCallback } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import type { Pool } from 'mysql2/promise'
+import { mapHostRepoPathToContainer } from '../execution/GitWorktreePreparer.js'
 
 // ---------------------------------------------------------------------------
 // Contratos públicos (shape exigido pela spec da subtarefa)
@@ -78,7 +80,7 @@ export class DeployVerificationUnavailableError extends Error {
 export type VerificationGitResult = { stdout: string }
 
 /** Executor injetável (stub em testes unitários; default execFile('git', args, {cwd})). */
-export type VerificationGitExecutor = (args: readonly string[], cwd: string) => Promise<VerificationGitResult>
+export type VerificationGitExecutor = (args: readonly string[], cwd: string, timeoutMs?: number) => Promise<VerificationGitResult>
 
 export interface TaskDeployVerificationOptions {
   /** Executor de git (default: execFile real com timeout por operação). */
@@ -105,11 +107,11 @@ const Q_RUNTIME_FACTS = `SELECT f.integration_commit_sha, f.merge_commit_sha, f.
 /** Todos os generations do pedido de deploy (requested_commit + base_branch por geração). */
 const Q_DEPLOY_REQUESTS_COMMITS = `SELECT dr.requested_commit, dr.base_branch FROM deploy_requests dr WHERE dr.tarefa_id = ? AND dr.requested_commit IS NOT NULL ORDER BY COALESCE(dr.generation, 1) DESC, dr.id DESC`
 
-/** Evidência A: batch succeeded vinculado à tarefa. */
-const Q_LINKED_SUCCEEDED_BATCH = `SELECT b.batch_id, b.expected_commit FROM deploy_requests dr INNER JOIN deploy_batches b ON b.batch_id = dr.batch_id WHERE dr.tarefa_id = ? AND dr.status = 'succeeded' AND b.status = 'succeeded' ORDER BY COALESCE(dr.finished_at, dr.updated_at) DESC LIMIT 1`
+/** Evidência A: batch succeeded vinculado à tarefa, sem geração mais recente pendente/falha. */
+const Q_LINKED_SUCCEEDED_BATCH = `SELECT b.batch_id, b.expected_commit FROM deploy_requests dr INNER JOIN deploy_batches b ON b.batch_id = dr.batch_id WHERE dr.tarefa_id = ? AND dr.status = 'succeeded' AND b.status = 'succeeded' AND NOT EXISTS (SELECT 1 FROM deploy_requests dr2 WHERE dr2.tarefa_id = dr.tarefa_id AND (COALESCE(dr2.generation, 1) > COALESCE(dr.generation, 1) OR (COALESCE(dr2.generation, 1) = COALESCE(dr.generation, 1) AND dr2.id > dr.id)) AND dr2.status <> 'succeeded') ORDER BY COALESCE(dr.generation, 1) DESC, dr.id DESC LIMIT 1`
 
-/** Ref de produção: último lote succeeded do MESMO repo/branch. */
-const Q_LAST_SUCCEEDED_BATCH_REPO_BRANCH = `SELECT expected_commit FROM deploy_batches WHERE repo_path = ? AND base_branch = ? AND status = 'succeeded' ORDER BY COALESCE(finished_at, updated_at) DESC LIMIT 1`
+/** Ref de produção: último lote succeeded do MESMO repo/branch (tolerando barra final histórica). */
+const Q_LAST_SUCCEEDED_BATCH_REPO_BRANCH = `SELECT expected_commit FROM deploy_batches WHERE TRIM(TRAILING '/' FROM repo_path) = ? AND base_branch = ? AND status = 'succeeded' ORDER BY COALESCE(finished_at, updated_at) DESC LIMIT 1`
 
 const Q_SUBTASK_WORKSPACE_SHAS = `SELECT s.workspace_commit_sha, s.workspace_base_commit FROM subtarefas s WHERE s.tarefa_id = ? ORDER BY s.seq`
 
@@ -169,6 +171,49 @@ class OrderedFileUnion {
 
 function shortSha(sha: string): string {
   return sha.slice(0, 12)
+}
+
+function stripTrailingSlashes(p: string): string {
+  const trimmed = p.trim()
+  if (trimmed === '/') return '/'
+  return trimmed.replace(/\/+$/, '') || '/'
+}
+
+async function resolveCanonicalRepoRoot(
+  git: VerificationGitExecutor,
+  rawRepoPath: string,
+  rawRepoPathHost?: string | null,
+): Promise<string> {
+  const trimmedRaw = rawRepoPath.trim()
+  const hostPath = typeof rawRepoPathHost === 'string' ? rawRepoPathHost.trim() : ''
+  const candidates = [
+    trimmedRaw,
+    trimmedRaw ? mapHostRepoPathToContainer(trimmedRaw) : null,
+    hostPath || null,
+    hostPath ? mapHostRepoPathToContainer(hostPath) : null,
+  ].filter((value): value is string => isNonEmptyString(value))
+
+  const accessibleRepoPath =
+    candidates.find(candidate => existsSync(candidate))
+    ?? stripTrailingSlashes(mapHostRepoPathToContainer(trimmedRaw) ?? trimmedRaw)
+
+  let top = ''
+  try {
+    const out = await git(['rev-parse', '--show-toplevel'], accessibleRepoPath)
+    top = out.stdout.trim()
+  } catch (error) {
+    throw new DeployVerificationUnavailableError(
+      'git_indisponivel',
+      `Não foi possível resolver a raiz Git de ${accessibleRepoPath}: ${(error as Error).message}`,
+    )
+  }
+  if (!top) {
+    throw new DeployVerificationUnavailableError(
+      'git_indisponivel',
+      `Não foi possível resolver a raiz Git de ${accessibleRepoPath}: saída vazia de git rev-parse --show-toplevel`,
+    )
+  }
+  return stripTrailingSlashes(mapHostRepoPathToContainer(top) ?? top)
 }
 
 // ---------------------------------------------------------------------------
@@ -252,11 +297,9 @@ async function resolveProductionRef(
 
 /** Executor default com timeout por operação; fetch recebe teto maior quando chamado via wrapper. */
 async function runGitWithTimeout(
-  git: VerificationGitExecutor, args: readonly string[], cwd: string, _timeoutMs: number,
+  git: VerificationGitExecutor, args: readonly string[], cwd: string, timeoutMs: number,
 ): Promise<VerificationGitResult> {
-  // O executor injetado decide seu próprio timeout em produção (defaultGitExecutor); aqui só delegamos.
-  void _timeoutMs
-  return git(args, cwd)
+  return git(args, cwd, timeoutMs)
 }
 
 // ---------------------------------------------------------------------------
@@ -296,29 +339,46 @@ export async function runTaskDeployVerification(
   for (const row of reviewRows) union.addMany(parseFilesChanged(row.files_changed))
 
   // Candidatos a commit de entrega + bases explícitas persistidas.
-  const deliveryShas = new Set<string>()
+  // Separamos commits agregados da tarefa (merge/integration/último requested_commit)
+  // dos commits intermediários de subtarefa para evitar que um commit parcial ou
+  // no-code da subtarefa mascare a entrega não deployada.
+  const taskLevelShas = new Set<string>()
+  const subtaskShas = new Set<string>()
   const explicitBases = new Map<string, string>() // sha -> base conhecida (facts/subtarefas)
   const facts = factRows[0] ?? {}
-  for (const candidate of [facts.integration_commit_sha, facts.merge_commit_sha]) {
-    if (isNonEmptyString(candidate?.trim())) deliveryShas.add(candidate.trim())
+  for (const candidate of [facts.merge_commit_sha, facts.integration_commit_sha]) {
+    if (isNonEmptyString(candidate?.trim())) taskLevelShas.add(candidate.trim())
   }
-  for (const req of requestRows) {
-    if (isNonEmptyString(req.requested_commit?.trim())) deliveryShas.add(req.requested_commit.trim())
-  }
+  const latestRequestCommit = requestRows[0]?.requested_commit?.trim() ?? ''
+  if (isNonEmptyString(latestRequestCommit)) taskLevelShas.add(latestRequestCommit)
   for (const ws of workspaceRows) {
-    if (isNonEmptyString(ws.workspace_commit_sha?.trim())) deliveryShas.add(ws.workspace_commit_sha.trim())
-    if (isNonEmptyString(ws.workspace_base_commit?.trim()) && isNonEmptyString(ws.workspace_commit_sha?.trim())) {
-      explicitBases.set(ws.workspace_commit_sha!.trim(), ws.workspace_base_commit!.trim())
+    const wsCommit = ws.workspace_commit_sha?.trim() ?? ''
+    const wsBase = ws.workspace_base_commit?.trim() ?? ''
+    if (isNonEmptyString(wsCommit)) {
+      if (isNonEmptyString(wsBase)) explicitBases.set(wsCommit, wsBase)
+      // Subtarefa no-code/sem commit próprio pode persistir base === commit;
+      // incluí-la causaria falso positivo de ancestralidade contra a base.
+      if (!wsBase || wsCommit !== wsBase) subtaskShas.add(wsCommit)
     }
   }
   if (isNonEmptyString(facts.base_commit_sha?.trim()) && isNonEmptyString(facts.integration_commit_sha?.trim())) {
     explicitBases.set(facts.integration_commit_sha!.trim(), facts.base_commit_sha!.trim())
   }
+  const allCandidateShas = new Set<string>([...taskLevelShas, ...subtaskShas])
+
+  const seenFaltantes = new Set<string>()
+  const pushFaltante = (target: DeployVerificationFaltante[], item: DeployVerificationFaltante): void => {
+    const key = `${item.arquivo ?? ''}\0${item.commit ?? ''}\0${item.motivo}`
+    if (!seenFaltantes.has(key)) {
+      seenFaltantes.add(key)
+      target.push(item)
+    }
+  }
 
   // ---- Passo 3: tarefa sem nenhuma entrega registrada --------------------
   // Nada foi entregue segundo o banco → não há o que verificar; resposta honesta é false com motivo explícito. Não exige git/repo.
-  if (deliveryShas.size === 0 && union.size === 0) {
-    faltantes.push({ motivo: 'tarefa_sem_entregas_registradas: nenhum commit de integração/merge/worktree nem files_changed de revisão' })
+  if (allCandidateShas.size === 0 && union.size === 0) {
+    pushFaltante(faltantes, { motivo: 'tarefa_sem_entregas_registradas: nenhum commit de integração/merge/worktree nem files_changed de revisão' })
     return { emProducao: false, evidencias, faltantes }
   }
 
@@ -339,93 +399,163 @@ export async function runTaskDeployVerification(
     )
   }
 
+  // Normaliza para a raiz Git canônica (mesma convenção do DeployConsumer) para
+  // casar deploy_batches no monorepo/trailing slash e executar git diff na raiz.
+  const canonicalRepoRoot = await resolveCanonicalRepoRoot(git, repoPath, config.repo_path_host)
+
   // ---- Passo 5: ref de produção -------------------------------------------
-  const prodRefResolution = await resolveProductionRef(pool, git, repoPath, baseBranch, FETCH_TIMEOUT_MS)
+  const prodRefResolution = await resolveProductionRef(pool, git, canonicalRepoRoot, baseBranch, FETCH_TIMEOUT_MS)
   evidencias.push({ tipo: 'ref_producao', detalhe: `${prodRefResolution.source}:${shortSha(prodRefResolution.sha)}` })
 
   // ---- Passo 6: arquivos por entrega (git diff merge-base..commit) --------
-  let anyCommitFileListComputed = false
-  for (const sha of deliveryShas) {
+  const existingTaskLevelShas: string[] = []
+  const existingSubtaskShas: string[] = []
+  const perShaFiles = new Map<string, string[]>()
+  const missingCommitFaltantes: DeployVerificationFaltante[] = []
+
+  for (const sha of allCandidateShas) {
     try {
-      await git(['rev-parse', '--verify', `${sha}^{commit}`], repoPath)
+      await git(['rev-parse', '--verify', `${sha}^{commit}`], canonicalRepoRoot)
     } catch {
-      faltantes.push({ commit: shortSha(sha), motivo: 'sha de entrega não encontrado no repositório' })
+      missingCommitFaltantes.push({ commit: shortSha(sha), motivo: 'sha de entrega não encontrado no repositório' })
       continue
     }
+    if (taskLevelShas.has(sha)) existingTaskLevelShas.push(sha)
+    if (subtaskShas.has(sha)) existingSubtaskShas.push(sha)
+
     let base = explicitBases.get(sha) ?? ''
-    if (!base || !(await objectExists(git, repoPath, base))) {
-      if (!(await objectExists(git, repoPath, prodRefResolution.anchorRef))) {
-        faltantes.push({ commit: shortSha(sha), motivo: `merge-base indisponível (sem âncora ${prodRefResolution.anchorRef})` })
+    if (!base || !(await objectExists(git, canonicalRepoRoot, base))) {
+      if (!(await objectExists(git, canonicalRepoRoot, prodRefResolution.anchorRef))) {
+        missingCommitFaltantes.push({ commit: shortSha(sha), motivo: `merge-base indisponível (sem âncora ${prodRefResolution.anchorRef})` })
         continue
       }
       try {
-        const mb = await git(['merge-base', prodRefResolution.anchorRef, sha], repoPath)
+        const mb = await git(['merge-base', prodRefResolution.anchorRef, sha], canonicalRepoRoot)
         base = mb.stdout.trim()
       } catch {
-        faltantes.push({ commit: shortSha(sha), motivo: 'falha ao calcular merge-base da entrega' })
+        missingCommitFaltantes.push({ commit: shortSha(sha), motivo: 'falha ao calcular merge-base da entrega' })
         continue
       }
     }
+    if (base === sha) continue
     try {
-      const diffOut = await git(['diff', '--name-only', `${base}..${sha}`], repoPath)
-      union.addMany(splitLines(diffOut.stdout))
-      anyCommitFileListComputed = true
+      const diffOut = await git(['diff', '--name-only', `${base}..${sha}`], canonicalRepoRoot)
+      const changed = splitLines(diffOut.stdout)
+      perShaFiles.set(sha, changed)
+      union.addMany(changed)
     } catch {
-      faltantes.push({ commit: shortSha(sha), motivo: 'falha ao listar arquivos alterados da entrega' })
+      missingCommitFaltantes.push({ commit: shortSha(sha), motivo: 'falha ao listar arquivos alterados da entrega' })
     }
   }
 
+  const authoritativeShas = existingTaskLevelShas.length > 0 ? existingTaskLevelShas : existingSubtaskShas
+  const requireAllAuthoritative = existingTaskLevelShas.length === 0 && existingSubtaskShas.length > 1
+
   // ---- Passo 7: ancestralidade (R5-B) -------------------------------------
-  for (const sha of deliveryShas) {
-    let isAncestor = false
-    try {
-      isAncestor = await gitIsAncestor(git, repoPath, sha, prodRefResolution.sha)
-    } catch (error) {
-      throw new DeployVerificationUnavailableError('git_indisponivel', `Falha ao verificar ancestralidade de ${shortSha(sha)} contra ref de produção: ${(error as Error).message}`)
+  if (authoritativeShas.length > 0) {
+    let allAncestors = true
+    const ancestorHits: string[] = []
+    for (const sha of authoritativeShas) {
+      let isAncestor = false
+      try {
+        isAncestor = await gitIsAncestor(git, canonicalRepoRoot, sha, prodRefResolution.sha)
+      } catch (error) {
+        throw new DeployVerificationUnavailableError('git_indisponivel', `Falha ao verificar ancestralidade de ${shortSha(sha)} contra ref de produção: ${(error as Error).message}`)
+      }
+      if (isAncestor) {
+        ancestorHits.push(sha)
+        if (!requireAllAuthoritative) {
+          evidencias.push({ tipo: 'ancestralidade', detalhe: `commit ${shortSha(sha)} é ancestral do ref de produção (${prodRefResolution.source})` })
+          return { emProducao: true, evidencias, faltantes: [] }
+        }
+      } else {
+        allAncestors = false
+      }
     }
-    if (isAncestor) {
-      evidencias.push({ tipo: 'ancestralidade', detalhe: `commit ${shortSha(sha)} é ancestral do ref de produção (${prodRefResolution.source})` })
-      return { emProducao: true, evidencias, faltantes }
+    if (requireAllAuthoritative && allAncestors && missingCommitFaltantes.length === 0 && ancestorHits.length === authoritativeShas.length) {
+      evidencias.push({
+        tipo: 'ancestralidade',
+        detalhe: `todos os commits de entrega (${ancestorHits.map(shortSha).join(', ')}) são ancestrais do ref de produção (${prodRefResolution.source})`,
+      })
+      return { emProducao: true, evidencias, faltantes: [] }
     }
   }
 
   // ---- Passo 8: conteúdo idêntico nos arquivos alterados (R5-C) -----------
-  const files = union.toArray()
-  if (!anyCommitFileListComputed && files.length === 0) {
-    faltantes.push({ motivo: 'nenhum arquivo alterado computável para comparação de conteúdo' })
+  if (authoritativeShas.length === 0) {
+    for (const item of missingCommitFaltantes) pushFaltante(faltantes, item)
     return { emProducao: false, evidencias, faltantes }
   }
 
-  for (const sha of deliveryShas) {
-    let diffStdout = ''
-    try {
-      diffStdout = files.length > 0 ? (await git(['diff', sha, prodRefResolution.sha, '--', ...files], repoPath)).stdout : ''
-    } catch (error) {
-      throw new DeployVerificationUnavailableError('git_indisponivel', `Falha na verificação de conteúdo de ${shortSha(sha)} contra ref de produção: ${(error as Error).message}`)
+  const files = union.toArray()
+  if (files.length === 0) {
+    for (const item of missingCommitFaltantes) pushFaltante(faltantes, item)
+    pushFaltante(faltantes, { motivo: 'nenhum arquivo alterado computável para comparação de conteúdo' })
+    return { emProducao: false, evidencias, faltantes }
+  }
+
+  if (requireAllAuthoritative) {
+    let allIdentical = true
+    for (const sha of authoritativeShas) {
+      const shaFiles = perShaFiles.get(sha)?.length ? perShaFiles.get(sha)! : files
+      let diffStdout = ''
+      try {
+        diffStdout = (await git(['diff', sha, prodRefResolution.sha, '--', ...shaFiles], canonicalRepoRoot)).stdout
+      } catch (error) {
+        throw new DeployVerificationUnavailableError('git_indisponivel', `Falha na verificação de conteúdo de ${shortSha(sha)} contra ref de produção: ${(error as Error).message}`)
+      }
+      if (diffStdout.trim() !== '') {
+        allIdentical = false
+        const divergentPaths = divergentPathsFromDiff(diffStdout).filter(p => union.has(p))
+        if (divergentPaths.length > 0) {
+          for (const file of divergentPaths) {
+            pushFaltante(faltantes, { arquivo: file, motivo: 'conteúdo diverge do ref de produção' })
+          }
+        } else {
+          pushFaltante(faltantes, { commit: shortSha(sha), motivo: 'diff dos arquivos alterados não é vazio contra o ref de produção' })
+        }
+      }
     }
-    if (diffStdout.trim() !== '') {
-      const divergentPaths = divergentPathsFromDiff(diffStdout).filter(p => union.has(p))
-      if (divergentPaths.length > 0) {
-        for (const file of divergentPaths) {
-          faltantes.push({ arquivo: file, motivo: 'conteúdo diverge do ref de produção' })
+    if (allIdentical && missingCommitFaltantes.length === 0) {
+      evidencias.push({
+        tipo: 'conteudo_identico',
+        detalhe: `arquivos das entregas (${authoritativeShas.map(shortSha).join(', ')}) idênticos ao ref de produção (${prodRefResolution.source})`,
+      })
+      return { emProducao: true, evidencias, faltantes: [] }
+    }
+  } else {
+    for (const sha of authoritativeShas) {
+      let diffStdout = ''
+      try {
+        diffStdout = (await git(['diff', sha, prodRefResolution.sha, '--', ...files], canonicalRepoRoot)).stdout
+      } catch (error) {
+        throw new DeployVerificationUnavailableError('git_indisponivel', `Falha na verificação de conteúdo de ${shortSha(sha)} contra ref de produção: ${(error as Error).message}`)
+      }
+      if (diffStdout.trim() !== '') {
+        const divergentPaths = divergentPathsFromDiff(diffStdout).filter(p => union.has(p))
+        if (divergentPaths.length > 0) {
+          for (const file of divergentPaths) {
+            pushFaltante(faltantes, { arquivo: file, motivo: 'conteúdo diverge do ref de produção' })
+          }
+        } else {
+          // Diff não-vazio sem paths parseáveis/na union (ex.: rename/binário): reporta genericamente.
+          pushFaltante(faltantes, { commit: shortSha(sha), motivo: 'diff dos arquivos alterados não é vazio contra o ref de produção' })
         }
       } else {
-        // Diff não-vazio sem paths parseáveis/na union (ex.: rename/binário): reporta genericamente.
-        faltantes.push({ commit: shortSha(sha), motivo: 'diff dos arquivos alterados não é vazio contra o ref de produção' })
+        evidencias.push({ tipo: 'conteudo_identico', detalhe: `arquivos da entrega ${shortSha(sha)} idênticos ao ref de produção (${prodRefResolution.source})` })
+        return { emProducao: true, evidencias, faltantes: [] }
       }
-    } else {
-      evidencias.push({ tipo: 'conteudo_identico', detalhe: `arquivos da entrega ${shortSha(sha)} idênticos ao ref de produção (${prodRefResolution.source})` })
-      return { emProducao: true, evidencias, faltantes }
     }
   }
 
+  for (const item of missingCommitFaltantes) pushFaltante(faltantes, item)
   return { emProducao: false, evidencias, faltantes }
 }
 
 /** Executor default real: execFile('git', args, {cwd}) com maxBuffer e timeout por operação. */
 export function createDefaultGitExecutor(timeoutMs: number): VerificationGitExecutor {
-  return async (args, cwd) => new Promise<VerificationGitResult>((resolve, reject) => {
-    execFileCallback('git', [...args], { cwd, maxBuffer: 8 * 1024 * 1024, timeout: timeoutMs }, (error, stdout) => {
+  return async (args, cwd, callTimeoutMs) => new Promise<VerificationGitResult>((resolve, reject) => {
+    execFileCallback('git', [...args], { cwd, maxBuffer: 8 * 1024 * 1024, timeout: callTimeoutMs ?? timeoutMs }, (error, stdout) => {
       if (error) reject(error)
       else resolve({ stdout: String(stdout ?? '') })
     })

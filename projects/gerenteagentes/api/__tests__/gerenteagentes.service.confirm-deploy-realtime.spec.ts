@@ -247,4 +247,17 @@ describe('GerenteAgentesService — confirmarDeploy publica realtime no commit (
     expect(registrarEvento).not.toHaveBeenCalled();
     expect(despachar).not.toHaveBeenCalled();
   });
+
+  it('erro 503 JSON do motor extrai campo error legivel sem expor JSON cru e nunca promove', async () => {
+    const { service, capturado, registrarEvento, despachar } = montar({ rotas: {
+      '/deploy-verification': { statusCode: 503, body: { error: 'ref inacessivel', code: 'ref_producao_inacessivel' } },
+    }});
+
+    await expect(service.confirmarDeploy({ id: 42 } as never, 1151, 'alexandre'))
+      .rejects.toThrow('Não foi possível verificar o deploy (503): ref inacessivel');
+    expect(capturado.inserts).toHaveLength(0);
+    expect(capturado.updates).toHaveLength(0);
+    expect(registrarEvento).not.toHaveBeenCalled();
+    expect(despachar).not.toHaveBeenCalled();
+  });
 });

@@ -3707,7 +3707,13 @@ export class GerenteAgentesService {
       throw new BadRequestException(`Não foi possível verificar o deploy: ${error instanceof Error ? error.message : String(error)}`);
     });
     if (!verificacaoResponse.ok) {
-      throw new BadRequestException(`Não foi possível verificar o deploy (${verificacaoResponse.status}): ${verificacaoResponse.body.slice(0, 300)}`);
+      let detalhe = verificacaoResponse.body.slice(0, 300);
+      try {
+        const parsed = JSON.parse(verificacaoResponse.body) as { error?: unknown; message?: unknown };
+        if (typeof parsed?.error === 'string' && parsed.error.trim()) detalhe = parsed.error.trim();
+        else if (typeof parsed?.message === 'string' && parsed.message.trim()) detalhe = parsed.message.trim();
+      } catch { /* mantém trecho bruto do corpo */ }
+      throw new BadRequestException(`Não foi possível verificar o deploy (${verificacaoResponse.status}): ${detalhe}`);
     }
 
     let verificacao: { emProducao?: unknown; evidencias?: unknown; faltantes?: unknown };
@@ -3752,6 +3758,7 @@ export class GerenteAgentesService {
         .select({ id: deployRequests.id, status: deployRequests.status })
         .from(deployRequests)
         .where(eq(deployRequests.tarefaId, tarefaId))
+        .orderBy(desc(deployRequests.id))
         .limit(1);
 
       if (existente?.status !== 'succeeded') {

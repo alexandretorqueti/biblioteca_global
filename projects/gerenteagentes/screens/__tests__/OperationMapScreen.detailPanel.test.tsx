@@ -243,11 +243,11 @@ describe.each([
 
     fireEvent.click(painel.getByTestId("btn-confirm-deploy"))
 
-    // Critério de aceite (recusa): mensagem 400 exibida como aviso no padrão da tela.
-    // O Alert genérico vive fora dos contêineres detail-content/drawer → consulta global.
-    await waitFor(() => expect(screen.getByText(/Tarefa ainda não deployada/)).toBeInTheDocument())
+    // Critério de aceite (recusa): mensagem 400 exibida como aviso visível dentro
+    // do próprio painel de detalhe / Drawer (não fica atrás do modal).
+    await waitFor(() => expect(painel.getByText(/Tarefa ainda não deployada/)).toBeInTheDocument())
     expect(
-      screen.getByText(/Tarefa ainda não deployada/).closest(".MuiAlert-root"),
+      painel.getByText(/Tarefa ainda não deployada/).closest(".MuiAlert-root"),
     ).not.toBeNull()
     // Sem update otimista em caso de recusa: o gating por completed continua ativo,
     // portanto o botão permanece visível (sumiria se a tarefa tivesse virado deployed).
