@@ -150,6 +150,18 @@ export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = proce
   return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
 }
 
+/**
+ * Teto (ms) do backoff exponencial da reemissão lane-full (subtarefa 1 —
+ * posdeploy-lane-full-backoff-1): default 900s = 15min. Env ausente/inválido
+ * cai no default, mesma semântica de `resolvePostDeployLaneRetryDelayMs`.
+ */
+export const POSTDEPLOY_LANE_RETRY_MAX_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_MAX_MS'
+export const POSTDEPLOY_LANE_RETRY_MAX_DELAY_DEFAULT_MS = 900_000
+
+export function resolvePostDeployLaneRetryMaxDelayMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_MAX_DELAY_ENV], POSTDEPLOY_LANE_RETRY_MAX_DELAY_DEFAULT_MS)
+}
+
 export const POSTDEPLOY_SCAN_WINDOW_HOURS_ENV = 'MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS'
 /** Janela padrão de varredura pós-deploy: 336h = 14 dias. */
 export const POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT = 336
@@ -304,6 +316,38 @@ export function isLaneFullVisibleStep(step: number): boolean {
 /** Nível de backoff do contador de adiamentos: floor(log2(step)); 0 no primeiro. */
 export function laneFullBackoffLevel(step: number): number {
   return step >= 1 ? 31 - Math.clz32(step) : 0
+}
+
+/**
+ * Teto EFETIVO do backoff: `capMs < baseMs` é normalizado para `baseMs` — o
+ * delay nunca pode ficar abaixo da base (função interna compartilhada por
+ * `laneFullDelayMs` e `laneFullExhausted` para os dois enxergarem o mesmo teto).
+ */
+function laneFullEffectiveCapMs(baseMs: number, capMs: number): number {
+  const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0
+  return Number.isFinite(capMs) && capMs > base ? capMs : base
+}
+
+/**
+ * Delay (ms) do adiamento lane-full no passo `step`: base·2^nível limitado ao
+ * teto (subtarefa 1 — posdeploy-lane-full-backoff-1). Pura: não lê env nem
+ * relógio. Com base 30s e teto 15min: step 1 → 30s; 2-3 → 60s; 4-7 → 120s;
+ * 8-15 → 240s; 16-31 → 480s; step ≥ 32 → 900s. Nunca excede o teto efetivo
+ * (cap normalizado: cap < base ⇒ cap = base) e nunca fica abaixo da base.
+ */
+export function laneFullDelayMs(step: number, baseMs: number, capMs: number): number {
+  const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0
+  const level = laneFullBackoffLevel(Number.isFinite(step) && step >= 1 ? Math.floor(step) : 0)
+  return Math.min(base * 2 ** level, laneFullEffectiveCapMs(baseMs, capMs))
+}
+
+/**
+ * Predicado de exaustão do backoff (subtarefa 1): true exatamente quando o
+ * delay do passo já colidiu com o teto efetivo — o ponto a partir do qual a
+ * notificação `postdeploy_lane_stuck` passa a ter produtor (subtarefa 4).
+ */
+export function laneFullExhausted(step: number, baseMs: number, capMs: number): boolean {
+  return laneFullDelayMs(step, baseMs, capMs) === laneFullEffectiveCapMs(baseMs, capMs)
 }
 
 /**
