@@ -7,7 +7,7 @@ import { applyScratchSchema, createScratchDatabase, createScratchPool, dropScrat
 
 /**
  * task-p2-1400 (funcionalidade revisao-de-plano-analista), subtarefa 2484 — regressão da migration
- * `0153_task_plan_reviews` (tabela de drafts/revisões do plano antes da materialização das subtarefas).
+ * `0155_task_plan_reviews` (tabela de drafts/revisões do plano antes da materialização das subtarefas).
  *
  * SUÍTE DE AMBIENTE: a metade MySQL roda contra servidor REAL do motor (database scratch isolada; falha alto sem MySQL — sem skip silencioso), mesmo padrão de `correcao-origem-propagacoes-migration-0149-mysql.test.ts`. A metade estática (arquivo + journal + watermark) não depende de ambiente e fica em describe próprio.
  *
@@ -19,11 +19,11 @@ import { applyScratchSchema, createScratchDatabase, createScratchPool, dropScrat
  *  - rollback documentado executa limpo.
  */
 
-const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0153_task_plan_reviews.sql', import.meta.url))
+const MIGRATION_FILE = fileURLToPath(new URL('../../migrations/0155_task_plan_reviews.sql', import.meta.url))
 const JOURNAL_FILE = fileURLToPath(new URL('../../migrations/meta/_journal.json', import.meta.url))
 const MOTOR_V3_JOURNAL_FILE = fileURLToPath(new URL('../../motor-v3/drizzle/migrations/meta/_journal.json', import.meta.url))
 const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url))
-const TAG = '0153_task_plan_reviews'
+const TAG = '0155_task_plan_reviews'
 const TABLE = 'task_plan_reviews'
 
 const env = resolveMotorMySqlEnv()
@@ -53,13 +53,13 @@ describe(`migration ${TAG} — arquivo, journal e watermark (sem MySQL)`, () => 
     expect(mine).toHaveLength(1)
     expect(mine[0]).toMatchObject({ idx: entries.indexOf(mine[0]), tag: TAG })
     const prev = entries[entries.indexOf(mine[0]) - 1]!
-    expect(prev.tag).toBe('0152_capacity_wait_phase_plan_review')
+    expect(prev.tag).toBe('0154_capacity_wait_phase_plan_review')
     expect(mine[0].when).toBeGreaterThan(prev.when)
     expect(entries.every((e, i) => i === 0 || e.when > entries[i - 1]!.when)).toBe(true)
     expect(entries.every((e, i) => e.idx === i)).toBe(true)
 
     const files = await readdir(MIGRATIONS_DIR)
-    expect(files.filter(f => f.startsWith('0153_'))).toEqual([`${TAG}.sql`])
+    expect(files.filter(f => f.startsWith('0155_'))).toEqual([`${TAG}.sql`])
     for (const entry of entries.slice(-5)) {
       expect(files.some(f => f === `${entry.tag}.sql`), `arquivo da migration ${entry.tag}`).toBe(true)
     }

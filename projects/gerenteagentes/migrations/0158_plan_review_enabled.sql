@@ -11,7 +11,7 @@
 --
 -- NÚMERO (desvio registrado da especificação)
 --   A especificação da subtarefa pedia "migration 0155", mas 0155 JÁ ESTÁ OCUPADA na feat pela
---   entrega da tarefa 1402 (`0155_task_plan_reviews_auditoria_diff`, journal idx 156). 0156 é o
+--   entrega da tarefa 1402 (`0157_task_plan_reviews_auditoria_diff`, journal idx 156). 0156 é o
 --   próximo número livre (journal idx 157). O critério de aceite real — "próximo número livre
 --   confirmado na feat" — está satisfeito.
 --

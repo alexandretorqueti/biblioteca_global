@@ -9,7 +9,7 @@ import type { PoolConnection, RowDataPacket } from 'mysql2/promise'
  * DECISÃO DE CONTAGEM: revisão de plano é revisão DO ANALISTA → conta em
  * `limite_revisoes` (mesmo bucket da fase `'review'`) e também no
  * `limite_execucao_total`. Saturação gera espera durável com phase `'plan_review'`
- * (ENUM ampliado pela migration 0152_capacity_wait_phase_plan_review.sql).
+ * (ENUM ampliado pela migration 0154_capacity_wait_phase_plan_review.sql).
  */
 export type ProviderPhase = 'analysis' | 'development' | 'monitor' | 'review' | 'plan_review'
 
