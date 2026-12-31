@@ -271,7 +271,13 @@ beforeAll(async () => {
     await insertPattern(id, code.includes('ANALYSIS_FAILED') ? code : code.toLowerCase(), 'exact', 'code')
     await insertReaction(id, 1, 'A06_RETRY', true)
   }
-}, 120_000)
+  // 120s → 300s (postdeploy-14a1ea47, subtarefa 2438): sob contenção de DDL de gates
+  // paralelos o hook (createScratchDatabase + ~80 INSERTs) ultrapassa 120s e o vitest
+  // mata o beforeAll com "Hook timed out" — mesmo caso dos irmãos
+  // active-execution-sweeper/feature-context-data (300_000) e a razão declarada do
+  // hookTimeout=300_000 no vitest.config: o hook precisa sobreviver à espera de slot.
+  // Sem skip: MySQL indisponível continua falhando alto, só ganha folga de agendamento.
+}, 300_000)
 
 afterAll(async () => {
   if (pool) await pool.end().catch(() => undefined)
