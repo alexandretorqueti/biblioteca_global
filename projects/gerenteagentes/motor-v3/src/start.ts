@@ -37,7 +37,7 @@ import { GovernedFailureHandler } from './governance/GovernedFailureHandler.js'
 import { createGovernanceFlagResolver } from './governance/RolloutPolicy.js'
 import { QueueConsumer } from './queue/QueueConsumer.js'
 import { RabbitMqTransport, normalizeRabbitMqPrefetch } from './queue/RabbitMqTransport.js'
-import { MotorActivityGate, OutboxPublisher, OutboxStuckReconciler, OUTBOX_STUCK_DEFAULT_THRESHOLD_MS, MessageProcessingClaimReconciler, QueueLeadership, TerminalFailureRouter, createGovernedTerminalFailureHandler, createGovernedAnalysisRecoveryBlocker, createQueueMessage, DlqReconciler, TelegramDlqAlertSender } from './queue/index.js'
+import { MotorActivityGate, OutboxPublisher, OutboxStuckReconciler, OutboxDeferAgingWatcher, OUTBOX_STUCK_DEFAULT_THRESHOLD_MS, MessageProcessingClaimReconciler, QueueLeadership, TerminalFailureRouter, createGovernedTerminalFailureHandler, createGovernedAnalysisRecoveryBlocker, createQueueMessage, DlqReconciler, TelegramDlqAlertSender } from './queue/index.js'
 import { SUBTASK_EXECUTION_REQUESTED } from './execution/SubtaskExecutionConsumer.js'
 import { SUBTASK_VERIFICATION_REQUESTED } from './execution/SubtaskVerificationConsumer.js'
 import type { QueueMessage } from './queue/QueueMessage.js'
@@ -203,6 +203,10 @@ function resolveOutboxStuckThresholdMs(): number {
   const raw = Number(process.env.MOTOR_OUTBOX_STUCK_THRESHOLD_MS)
   return Number.isFinite(raw) && raw > 0 ? raw : OUTBOX_STUCK_DEFAULT_THRESHOLD_MS
 }
+// task-p2-1426 (subtarefa 1): vigia de envelhecimento do outbox — linhas pending
+// adiadas legitimamente (dreno/backoff/lock) ficam invisíveis ao
+// OutboxStuckReconciler porque cada adiamento re-escreve updated_at.
+let outboxDeferAgingWatcher: OutboxDeferAgingWatcher | null = null
 let activeExecutionSweeper: ActiveExecutionSweeper | null = null
 // M3 blindagem blue/green: vigilância periódica de posse dos slots no host (alertas deduplicados; sem auto-ação).
 let slotOwnershipWatchdog: SlotOwnershipWatchdog | null = null
@@ -839,6 +843,23 @@ async function start() {
     )
     await outboxStuckReconciler.reconcile()
     outboxStuckReconciler.start()
+    // task-p2-1426 (subtarefa 1): vigia de ENVELHECIMENTO do outbox. Ao
+    // contrário do reconciliador de presas, não re-dirige nada — o adiamento é
+    // legítimo (dreno/lock/lease). Mede a IDADE DE CRIAÇÃO (created_at) e o
+    // defer_count e emite o evento durável 'outbox_defer_aging' uma única vez
+    // por mensagem (dedupe em memória + marcador aging_alerted_at), tornando
+    // visível o que hoje é falha silenciosa que parece motor parado.
+    outboxDeferAgingWatcher = new OutboxDeferAgingWatcher(
+      pool,
+      {
+        alertAgeMinutes: Number(process.env.MOTOR_OUTBOX_AGING_ALERT_MINUTES || 30),
+        alertDeferCount: Number(process.env.MOTOR_OUTBOX_AGING_ALERT_DEFERS || 8),
+        intervalMs: Number(process.env.MOTOR_OUTBOX_AGING_INTERVAL_MS || 60000),
+      },
+      taskEvents,
+    )
+    await outboxDeferAgingWatcher.reconcile()
+    outboxDeferAgingWatcher.start()
     // Claims de processamento sobrevivem a quedas do consumidor. A primeira
     // passagem ocorre antes dos consumers e o timer cobre claims criados
     // durante a operação; claims sem outbox são apenas terminalizados.
@@ -2485,6 +2506,7 @@ async function stopDurableServices(): Promise<void> {
   testGateJobReconciler?.stop()
   messageProcessingClaimReconciler?.stop()
   outboxStuckReconciler?.stop() // task-p2-1382 (subtarefa 1)
+  outboxDeferAgingWatcher?.stop() // task-p2-1426 (subtarefa 1)
   if (testGateOutboxPublisher) await testGateOutboxPublisher.stop()
 
   analysisSessionRecovery?.stop()
