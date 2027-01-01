@@ -4341,12 +4341,15 @@ export class GerenteAgentesService {
     // (POST com payload ausente). A validação precede qualquer dereferência
     // de `texto.replace` para que a falha seja HTTP 400, nunca TypeError/500.
     if (typeof texto !== 'string' || !texto.trim()) {
-      throw new BadRequestException('A mensagem deve conter entre 1 e 8.000 caracteres');
+      throw new BadRequestException('A mensagem não pode ser vazia');
     }
     const db = await this.dbDoMotor();
     const normalizedText = texto.replace(/\r\n/g, '\n').trim();
-    if (!normalizedText || normalizedText.length > 8000) {
-      throw new BadRequestException('A mensagem deve conter entre 1 e 8.000 caracteres');
+    if (!normalizedText) {
+      throw new BadRequestException('A mensagem não pode ser vazia');
+    }
+    if (Array.from(normalizedText).length > 8000) {
+      throw new BadRequestException('A mensagem deve conter no máximo 8.000 caracteres');
     }
     if (modo !== 'normal' && modo !== 'solicitar_pausa') {
       throw new BadRequestException('Modo de chat inválido');
