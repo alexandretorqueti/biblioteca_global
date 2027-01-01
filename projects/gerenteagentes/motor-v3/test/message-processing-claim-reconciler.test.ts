@@ -33,15 +33,43 @@ describe('MessageProcessingClaimReconciler', () => {
     expect(env.queries[2]?.sql).toContain('published_at = NULL')
   })
 
-  it('não toca claim vivo e terminaliza claim expirado sem outbox', async () => {
+  it('não toca claim vivo e terminaliza claim expirado sem outbox (sem task_id/message_type)', async () => {
     const live = fakePool([])
     await expect(new MessageProcessingClaimReconciler(live.pool).reconcile()).resolves.toEqual({ failed: 0, requeued: 0, withoutOutbox: 0 })
     expect(live.queries).toHaveLength(1)
 
-    const missing = fakePool([{ message_id: 'msg-missing', outbox_message_id: null }])
+    const missing = fakePool([{ message_id: 'msg-missing', task_id: null, message_type: null, outbox_message_id: null }])
     await expect(new MessageProcessingClaimReconciler(missing.pool).reconcile()).resolves.toEqual({ failed: 1, requeued: 0, withoutOutbox: 1 })
     expect(missing.queries).toHaveLength(2)
     expect(missing.queries[1]?.sql).toContain("status = 'failed'")
+  })
+
+  it('re-publica mensagem pending em motor_outbox de forma idempotente quando claim expira sem outbox', async () => {
+    const env = fakePool([{
+      message_id: 'msg-2515',
+      task_id: 'task-1410',
+      message_type: 'TASK_READY_FOR_PROGRAMMING',
+      outbox_message_id: null,
+    }])
+    const reconciler = new MessageProcessingClaimReconciler(env.pool, { processingTimeoutSeconds: 300 })
+
+    await expect(reconciler.reconcile()).resolves.toEqual({ failed: 1, requeued: 0, withoutOutbox: 1 })
+    expect(env.queries).toHaveLength(3)
+    expect(env.queries[1]?.sql).toContain("status = 'failed'")
+    expect(env.queries[2]?.sql).toContain('INSERT INTO motor_outbox')
+    expect(env.queries[2]?.sql).toContain("VALUES (?, ?, 'motor.commands', ?, ?, ?, NOW(), ?, ?, 'pending', 0)")
+    expect(env.queries[2]?.sql).toContain('ON DUPLICATE KEY UPDATE message_id = message_id')
+    expect(env.queries[2]?.params[0]).toBe('msg-2515')
+    expect(env.queries[2]?.params[1]).toBe('TASK_READY_FOR_PROGRAMMING')
+    expect(env.queries[2]?.params[2]).toBe('task-1410')
+    expect(env.queries[2]?.params[5]).toBe('msg-2515')
+
+    // Segunda execução mantém a mesma chave lógica (type, task_id, correlation_id)
+    await expect(reconciler.reconcile()).resolves.toEqual({ failed: 1, requeued: 0, withoutOutbox: 1 })
+    expect(env.queries[5]?.params[0]).toBe('msg-2515')
+    expect(env.queries[5]?.params[1]).toBe('TASK_READY_FOR_PROGRAMMING')
+    expect(env.queries[5]?.params[2]).toBe('task-1410')
+    expect(env.queries[5]?.params[5]).toBe('msg-2515')
   })
 
   it('inicia e para o reconciliador periódico sem timers duplicados', () => {
