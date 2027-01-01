@@ -697,6 +697,7 @@ export class PlanReviewRunner {
           // consumida e cascata modelo-a-modelo igual à dos runners atuais
           // (cooldown ao esgotar o modelo).
           if (isBudgetFailureSignature(lastFailure)) {
+            await this.clearCapacityWaitQuiet(taskIdNum)
             this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
               taskId: String(input.taskId), projectSlug: input.projectSlug, reason: 'technical_failure',
               failure: lastFailure, model: normalizeModelName(sessionModel), provider: sessionProvider,
@@ -719,6 +720,7 @@ export class PlanReviewRunner {
           // queimaria a cadeia sem atacar a causa. Fail-open sem cooldown.
           lastError = `resposta do revisor de plano fora do contrato: ${result.issues.map(i => i.message).join(' | ').slice(0, 300)}`
           if (result.sessionKey) lastSessionKey = result.sessionKey
+          await this.clearCapacityWaitQuiet(taskIdNum)
           this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
             taskId: String(input.taskId), projectSlug: input.projectSlug, reason: 'invalid_response',
             model: normalizeModelName(sessionModel), provider: sessionProvider, issues: result.issues.length,
@@ -748,6 +750,7 @@ export class PlanReviewRunner {
     const reason: PlanReviewSkipReason = unresolvedSeen && ranAnyModel === false
       ? 'configuration'
       : 'technical_failure'
+    await this.clearCapacityWaitQuiet(taskIdNum)
     this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
       taskId: String(input.taskId), projectSlug: input.projectSlug, chain: fullChain,
       modelsTried, attemptsMade, reason, error: lastError, failure: lastFailure,
