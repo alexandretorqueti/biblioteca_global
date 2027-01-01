@@ -573,14 +573,7 @@ export class SubtaskExecutionConsumer {
       const devPrompt = await this.buildPrompt(execution, workspace.path)
       const onModelFailure = (model: string, error: string) =>
         this.repository.recordModelFailure(model, error)
-      const runGate = this.testGate && !noCode
-        ? async (gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => {
-          if (this.environmentPreparer) {
-            await this.environmentPreparer.prepare(gateContext.worktreePath)
-          }
-          return this.runDifferentialGate(execution, gateContext, phase, message)
-        }
-        : undefined
+      const runGate = this.createDifferentialGateCallback(execution, message)
       // R2 (subtarefa 2515): piso de 3h para missão em modelo LOCAL — o prazo
       // de ack é elevado ao piso com warn auditado (precedência: env/config
       // menor NÃO corta missão local antes). ⚠ O consumer_timeout do broker e
@@ -674,7 +667,7 @@ export class SubtaskExecutionConsumer {
       return
     }
     const contextMetrics = this.loopGuards?.snapshot(context.sessionKey) ?? null
-    const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
+    const next = this.shouldCompleteWithoutCode(result, noCode)
       ? await this.repository.completeNoCodeExecution(execution, message, result.response ?? '', result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, message, result)
     await this.recordEvent(message.taskId, next.type, { subtaskId, executionId: message.executionId, success: result.success })
@@ -1294,12 +1287,7 @@ export class SubtaskExecutionConsumer {
     const result = await this.worker.recoverCompletedTask(
       context,
       input.response,
-      this.testGate && !noCode ? async (gateContext, phase) => {
-        if (this.environmentPreparer) {
-          await this.environmentPreparer.prepare(gateContext.worktreePath, { allowBaseWorkspace: gateContext.allowBaseWorkspace })
-        }
-        return this.runDifferentialGate(execution, gateContext, phase, input.message)
-      } : undefined,
+      this.createDifferentialGateCallback(execution, input.message, true),
       noCode,
       this.scopeEvidence(execution),
       execution.completionKind === null,
@@ -1309,7 +1297,7 @@ export class SubtaskExecutionConsumer {
       await this.recoverUrgentCompletion(operationId, input, execution, context, result)
       return
     }
-    const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
+    const next = this.shouldCompleteWithoutCode(result, noCode)
       ? await this.repository.completeNoCodeExecution(execution, input.message, result.response ?? input.response, result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, input.message, result)
     await this.recordEvent(input.message.taskId, next.type, { subtaskId, executionId: input.message.executionId, success: result.success, recovered: true })
@@ -1462,6 +1450,98 @@ export class SubtaskExecutionConsumer {
     } catch (error) {
       console.warn('[SubtaskExecutionConsumer] falha ao rotear baseline vermelho pelo catálogo:', error instanceof Error ? error.message : String(error))
     }
+  }
+
+  /**
+   * Bloqueio 5497 (tarefa 1459 / subtarefa 2669): uma subtarefa marcada como
+   * `noCode` (`analysis`, `no_code_change`, `external_operation`) que produziu
+   * diff real no worktree (`result.hasChanges === true`) não pode ser concluída
+   * por `completeNoCodeExecution` — isso descartaria o diff sem commit nem
+   * integração. Quando `hasChanges` é `false` ou `undefined`, mantém o fluxo
+   * histórico de conclusão sem código.
+   */
+  private shouldCompleteWithoutCode(result: WorkerResult, noCode: boolean): boolean {
+    return result.success && result.hasChanges !== true && (noCode || result.noChangesNeeded === true)
+  }
+
+  /**
+   * Bloqueio 5497: sempre que `this.testGate` existe (mesmo em `noCode`),
+   * injeta o callback diferencial no `WorkerLauncher`. Para subtarefas `noCode`
+   * sem diff o `WorkerLauncher` retorna antes de invocá-lo; se houver diff real,
+   * prepara baseline + ambiente sob demanda e roda o gate diferencial em vez de
+   * cair no fallback legado `runBuild` sem `node_modules` na raiz.
+   */
+  private createDifferentialGateCallback(
+    execution: SubtaskExecutionContext,
+    source: QueueMessage,
+    alwaysPassAllowBaseOption = false,
+  ): ((gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => Promise<{
+    success: boolean
+    error?: string
+    runId?: number
+    newFailureCount?: number
+    preExistingFailureCount?: number
+    resolvedFailureCount?: number
+    retryableByDeveloper?: boolean
+  }>) | undefined {
+    if (!this.testGate) return undefined
+    return async (gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => {
+      if (!gateContext.baselineRunId) {
+        const ensured = await this.ensureOnDemandBaseline(execution, gateContext, source)
+        if (!ensured.success) return ensured
+      }
+      if (this.environmentPreparer) {
+        await (alwaysPassAllowBaseOption || gateContext.allowBaseWorkspace
+          ? this.environmentPreparer.prepare(gateContext.worktreePath, { allowBaseWorkspace: gateContext.allowBaseWorkspace })
+          : this.environmentPreparer.prepare(gateContext.worktreePath))
+      }
+      return this.runDifferentialGate(execution, gateContext, phase, source)
+    }
+  }
+
+  private async ensureOnDemandBaseline(
+    execution: SubtaskExecutionContext,
+    gateContext: PrimitiveContext,
+    source: QueueMessage,
+  ): Promise<{ success: boolean; error?: string; retryableByDeveloper?: boolean }> {
+    let integration: PreparedWorktree
+    try {
+      const lineage = lineageBaseFor(execution)
+      integration = await this.worktrees.prepareIntegration({
+        taskId: execution.taskId,
+        repoPath: execution.repoPath,
+        repoPathHost: execution.repoPathHost,
+        projectLayout: execution.projectLayout,
+        ...(lineage
+          ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: execution.baseBranch }
+          : { baseBranch: execution.baseBranch }),
+        subtaskId: execution.subtaskId,
+      })
+      if (this.environmentPreparer) {
+        await this.environmentPreparer.prepare(integration.integrationPath)
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      return {
+        success: false,
+        retryableByDeveloper: false,
+        error: `Falha ao preparar baseline sob demanda para entrega com diff em subtarefa noCode: ${detail}`,
+      }
+    }
+    let baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
+    if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline) && this.environmentPreparer) {
+      await this.environmentPreparer.prepare(integration.integrationPath)
+      baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
+    }
+    if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline)) {
+      return {
+        success: false,
+        retryableByDeveloper: false,
+        error: `O ambiente do baseline sob demanda não pôde ser preparado automaticamente: ${this.failureSummary(baseline)}`,
+      }
+    }
+    gateContext.baselineRunId = baseline.id
+    return { success: true }
   }
 
   private async runDifferentialGate(
