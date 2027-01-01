@@ -13,7 +13,12 @@
  *   - jobs de teste pendentes/em processamento (`test_gate_jobs.status IN ('pending','processing')`).
  */
 
-import type { Pool, RowDataPacket } from 'mysql2/promise'
+import type { RowDataPacket } from 'mysql2/promise'
+
+// Interface mínima necessária pelos helpers de consulta (query + row).
+type Queryable = {
+  query<T extends Array<any>>(sql: string): Promise<[T, any]>
+}
 
 /** SQL puro que retorna UMA linha com coluna booleana-like `active`. */
 export function isMotorIdleSql(): string {
@@ -21,8 +26,8 @@ export function isMotorIdleSql(): string {
 }
 
 /** Helper assíncrono compartilhado pelos repositórios/consumidores. */
-export async function isMotorIdleQuery(pool: Pool): Promise<boolean> {
-  const [rows] = await pool.query<Array<RowDataPacket & { active: number | string }>>(isMotorIdleSql())
+export async function isMotorIdleQuery(queryable: Queryable): Promise<boolean> {
+  const [rows] = await queryable.query<Array<RowDataPacket & { active: number | string }>>(isMotorIdleSql())
   return Number(rows[0]?.active ?? 0) === 0
 }
 
@@ -51,9 +56,45 @@ export function postDeployRequiresIdleFlagSql(): string {
  *   true + console.warn. Erro de leitura ⇒ true fail-safe: LIGADO é sempre o
  *   default — configuração nova nunca pode ser perdida por falha de banco.
  */
-export async function postDeployRequiresIdleQuery(pool: Pool): Promise<boolean> {
+/** Motivos possíveis do gate de repouso pós-deploy (resolvePostDeployGate). */
+export type PostDeployGateReason = 'flag_off' | 'pipeline_active' | 'idle'
+
+/** Resultado da decisão unificada de ociosidade pós-deploy. */
+export interface PostDeployGateResult {
+  /** true ⇒ o pós-deploy PODE seguir sem esperar o motor (flag off ou repouso); false ⇒ pipeline ativo. */
+  active: boolean
+  reason: PostDeployGateReason
+}
+
+/**
+ * Resolver ÚNICO do gate de ociosidade pós-deploy (anexo Alexandre,
+ * consolidado 2026-12-31 — classe "gate corrigido num ponto, irmãos
+ * esquecidos" antes da extração):
+ *
+ *   - PostDeployVerifier.pipelineIsIdleForPostDeploy → decide SE inicia a
+ *     verificação com o motor ocupado;
+ *   - WorkerActivity.readPostDeployActivity → decide se o card Pós Deploy do
+ *     Mapa de agentes pinta 'waiting_motor'.
+ *
+ * Lê SEMPRE e JUNTOS a flag `motor.postdeploy.require_idle`
+ * (`postDeployRequiresIdleQuery`, semântica fail-safe preservada bit-a-bit:
+ * ausente/erro ⇒ LIGADO) E o SQL canônico `isMotorIdleSql`:
+ * Semântica de `active` (= "pode seguir sem esperar o motor"):
+ *   • flag DESLIGADA ⇒ { active: true, reason: 'flag_off' } — INDEPENDENTE do
+ *     estado do pipeline; quem consome NÃO espera nem pinta 'aguardando'
+ *     (comportamento histórico preservado);
+ *   • flag ligada + pipeline ATIVO ⇒ { active: false, reason: 'pipeline_active' };
+ *   • flag ligada + repouso ⇒ { active: true, reason: 'idle' }.
+ */
+export async function resolvePostDeployGate(queryable: Queryable): Promise<PostDeployGateResult> {
+  if (!await postDeployRequiresIdleQuery(queryable)) return { active: true, reason: 'flag_off' }
+  const idle = await isMotorIdleQuery(queryable)
+  return idle ? { active: true, reason: 'idle' } : { active: false, reason: 'pipeline_active' }
+}
+
+export async function postDeployRequiresIdleQuery(queryable: Queryable): Promise<boolean> {
   try {
-    const [rows] = await pool.query<Array<RowDataPacket & { valor: boolean | number | string | null }>>(postDeployRequiresIdleFlagSql())
+    const [rows] = await queryable.query<Array<RowDataPacket & { valor: boolean | number | string | null }>>(postDeployRequiresIdleFlagSql())
     const value = rows[0]?.valor
     if (value == null) return true // Ausente ⇒ LIGADO por default (fail-safe)
     if (typeof value === 'boolean') return value !== false ? Boolean(value) : false
