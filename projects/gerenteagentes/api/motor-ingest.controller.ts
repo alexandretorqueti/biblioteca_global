@@ -31,7 +31,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import type { ProjetoResumo } from '@biblioteca-global/shared';
+import { CODIGO_ERRO_VALIDACAO, type ProjetoResumo } from '@biblioteca-global/shared';
 import { GerenteAgentesService } from './gerenteagentes.service';
 import { MotorTaskIngestGuard } from './motor-ingest.guard';
 import { REALTIME_TENANT_PROJECT_ID } from './realtime-mutation-boundary.service';
@@ -185,14 +185,16 @@ export class MotorIngestController {
   ) {
     const managedProjectId = Number(body?.managedProjectId);
     if (!Number.isSafeInteger(managedProjectId) || managedProjectId <= 0) {
-      throw new BadRequestException(
-        'managedProjectId inválido: informe o id de projetos_captados',
-      );
+      throw new BadRequestException({
+        code: CODIGO_ERRO_VALIDACAO,
+        message: 'managedProjectId inválido: informe o id de projetos_captados',
+      });
     }
     if (body?.tipo != null && !(TIPOS_TAREFA as readonly string[]).includes(body.tipo)) {
-      throw new BadRequestException(
-        `tipo inválido: use um de ${TIPOS_TAREFA.join(', ')}`,
-      );
+      throw new BadRequestException({
+        code: CODIGO_ERRO_VALIDACAO,
+        message: `tipo inválido: use um de ${TIPOS_TAREFA.join(', ')}`,
+      });
     }
 
     const resultado = await this.service.criarTarefa(PROJETO_TENANT, {

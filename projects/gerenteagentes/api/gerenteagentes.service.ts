@@ -298,7 +298,7 @@ export interface EstadoProjetoSetup {
 export class GerenteAgentesService {
   private validarListaDependencias(ids: number[]): void {
     if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) {
-      throw new BadRequestException('dependsOnTaskIds deve conter IDs positivos, inteiros e sem repetição');
+      this.exigirEntradaValida('dependsOnTaskIds deve conter IDs positivos, inteiros e sem repetição');
     }
   }
   private readonly logger = new Logger(GerenteAgentesService.name);
@@ -2460,12 +2460,12 @@ export class GerenteAgentesService {
     const db = await this.factory.obter({ id: input.databaseProjectId ?? projeto.id });
     const managedProjectId = Number(input.managedProjectId);
     if (!Number.isSafeInteger(managedProjectId) || managedProjectId <= 0) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         'managedProjectId inválido: informe o id de projetos_captados',
       );
     }
     const titulo = input.titulo?.trim() ?? '';
-    if (!titulo) throw new BadRequestException('Título da tarefa é obrigatório');
+    if (!titulo) this.exigirEntradaValida('Título da tarefa é obrigatório');
 
     // Trava de urgência única (task-p16; vaga retida até o deploy na
     // task-p2-1278/2158): urgente demais é só mais um jeito de furar fila. A
@@ -2481,7 +2481,7 @@ export class GerenteAgentesService {
       // `tipo='desenvolvimento'` (getEligibleTask). Recusar na entrada é mais
       // honesto do que entregar uma urgente que verified e nunca deploya.
       if (input.tipo !== undefined && input.tipo !== null && input.tipo !== 'desenvolvimento') {
-        throw new BadRequestException(
+        this.exigirEntradaValida(
           'Tarefa urgente exige tipo "desenvolvimento" — o deploy de urgência só é elegível para tarefas de desenvolvimento.',
         );
       }
@@ -2495,10 +2495,10 @@ export class GerenteAgentesService {
     const externalIdInformado =
       input.externalId != null ? String(input.externalId).trim() : '';
     if (input.externalId != null && !externalIdInformado) {
-      throw new BadRequestException('external_id informado está vazio');
+      this.exigirEntradaValida('external_id informado está vazio');
     }
     if (externalIdInformado.length > 64) {
-      throw new BadRequestException('external_id deve ter no máximo 64 caracteres');
+      this.exigirEntradaValida('external_id deve ter no máximo 64 caracteres');
     }
     if (externalIdInformado) {
       const existente = await this.localizarTarefaPorExternalId(db, externalIdInformado);
@@ -2516,23 +2516,23 @@ export class GerenteAgentesService {
       .where(eq(projetosCaptados.id, managedProjectId))
       .limit(1);
     if (!managedProject) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         `managedProjectId=${managedProjectId} não encontrado em projetos_captados`,
       );
     }
     if (!managedProject.ativo) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         `Projeto gerenciado "${managedProject.slug}" está inativo`,
       );
     }
     if (!managedProject.agenteId) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         `Projeto gerenciado "${managedProject.slug}" não tem agente vinculado`,
       );
     }
 
     if (input.status != null && input.status !== 'planned' && input.status !== 'draft') {
-      throw new BadRequestException('Status inicial deve ser planned ou draft');
+      this.exigirEntradaValida('Status inicial deve ser planned ou draft');
     }
 
     // Funcionalidade opcional: quando informada, valida a existência (espelhando
@@ -2542,7 +2542,7 @@ export class GerenteAgentesService {
     if (input.funcionalidadeId != null) {
       const funcionalidadeId = Number(input.funcionalidadeId);
       if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
-        throw new BadRequestException('funcionalidadeId inválido');
+        this.exigirEntradaValida('funcionalidadeId inválido');
       }
       const [funcionalidade] = await db
         .select()
@@ -2551,7 +2551,7 @@ export class GerenteAgentesService {
         .limit(1);
       if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
       if (funcionalidade.projectSlug !== managedProject.slug) {
-        throw new BadRequestException(
+        this.exigirEntradaValida(
           `Funcionalidade pertence ao projeto "${funcionalidade.projectSlug}", não a "${managedProject.slug}"`,
         );
       }
@@ -2565,7 +2565,7 @@ export class GerenteAgentesService {
       .from(tarefas)
       .where(inArray(tarefas.id, dependencyIds));
     if (dependencies.length !== dependencyIds.length || dependencies.some((d) => Number(d.projetoId) !== managedProjectId)) {
-      throw new BadRequestException('Todas as tarefas de dependência devem existir no mesmo projeto gerenciado');
+      this.exigirEntradaValida('Todas as tarefas de dependência devem existir no mesmo projeto gerenciado');
     }
 
     let realtimeEventId: string | undefined;
