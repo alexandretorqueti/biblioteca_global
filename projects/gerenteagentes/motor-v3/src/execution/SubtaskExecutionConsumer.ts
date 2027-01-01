@@ -573,14 +573,7 @@ export class SubtaskExecutionConsumer {
       const devPrompt = await this.buildPrompt(execution, workspace.path)
       const onModelFailure = (model: string, error: string) =>
         this.repository.recordModelFailure(model, error)
-      const runGate = this.testGate && !noCode
-        ? async (gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => {
-          if (this.environmentPreparer) {
-            await this.environmentPreparer.prepare(gateContext.worktreePath)
-          }
-          return this.runDifferentialGate(execution, gateContext, phase, message)
-        }
-        : undefined
+      const runGate = this.createDifferentialGateCallback(execution, message)
       // R2 (subtarefa 2515): piso de 3h para missão em modelo LOCAL — o prazo
       // de ack é elevado ao piso com warn auditado (precedência: env/config
       // menor NÃO corta missão local antes). ⚠ O consumer_timeout do broker e
@@ -674,7 +667,7 @@ export class SubtaskExecutionConsumer {
       return
     }
     const contextMetrics = this.loopGuards?.snapshot(context.sessionKey) ?? null
-    const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
+    const next = this.shouldCompleteWithoutCode(result, noCode)
       ? await this.repository.completeNoCodeExecution(execution, message, result.response ?? '', result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, message, result)
     await this.recordEvent(message.taskId, next.type, { subtaskId, executionId: message.executionId, success: result.success })
@@ -1153,6 +1146,32 @@ export class SubtaskExecutionConsumer {
     return this.runGit(cwd, ['rev-parse', 'HEAD'])
   }
 
+  /**
+   * Marco-base durável para a recuperação com fallback de contextos
+   * (tarefa 1425 / subtarefa 2599): `tarefa_contextos_execucao` não guarda
+   * commit, então a única fonte determinística é `git merge-base` entre a
+   * branch da subtarefa e a branch base (local, depois remota). Falha de git
+   * ou detached HEAD → null — a guarda canônica mantém o erro original;
+   * nunca se inventa um commit.
+   */
+  private async resolveRecoveryBaseCommit(worktreePath: string | null, baseBranch: string): Promise<string | null> {
+    if (!worktreePath || !baseBranch) return null
+    try {
+      const repoRoot = await this.gitTopLevel(worktreePath)
+      const branch = await this.gitCurrentBranch(worktreePath)
+      if (!branch || branch === 'HEAD') return null
+      for (const baseRef of [baseBranch, `origin/${baseBranch}`]) {
+        try {
+          const out = await this.runGit(repoRoot, ['merge-base', baseRef, branch])
+          if (out) return out
+        } catch { /* ref inexistente → tenta a próxima */ }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
   /** Raiz absoluta do repositório git que contém `cwd` (fallback: o próprio cwd). */
   private async gitTopLevel(cwd: string): Promise<string> {
     try {
@@ -1249,7 +1268,48 @@ export class SubtaskExecutionConsumer {
     baselineRunId?: number
   }): Promise<void> {
     const subtaskId = Number(input.message.payload.subtaskId)
-    const execution = await this.repository.getExecutionContext(input.message.taskId, subtaskId)
+    const operationId = randomUUID()
+    // Rota canônica de recuperação (tarefa 1425): quando subtarefas.workspace_*
+    // está NULL mas o vínculo durável existe em tarefa_contextos_execucao,
+    // resolve o worktree por lá. Fallback EXCLUSIVO da recuperação — claim
+    // normal e verificação seguem com getExecutionContext sem fallback.
+    let execution = await this.repository.getExecutionContext(input.message.taskId, subtaskId)
+    if (
+      execution && !execution.workspacePath && !execution.workspaceBranch && !execution.workspaceBaseCommit &&
+      typeof (this.repository as { getRecoveryWorkspaceFallback?: unknown }).getRecoveryWorkspaceFallback === 'function'
+    ) {
+      type RecoveryRepositoryPort = {
+        getRecoveryWorkspaceFallback: (taskId: string, subtaskId: number) => Promise<{ sourceContextId: number; worktreePath: string | null; branchName: string | null } | null>
+      }
+      const fallback = await (this.repository as RecoveryRepositoryPort).getRecoveryWorkspaceFallback(input.message.taskId, subtaskId)
+      if (fallback?.worktreePath || fallback?.branchName) {
+        // Nunca inventar valores: cada campo cai só quando NULL em subtarefas.
+        // O marco-base não vive em tarefa_contextos_execucao; sua única fonte
+        // determinística é o merge-base entre a branch da subtarefa e a branch
+        // base (resolveRecoveryBaseCommit). Sem path nem base derivável, a
+        // guarda canônica abaixo mantém o erro `sem worktree persistido`.
+        const resolvedBaseCommit =
+          execution.workspaceBaseCommit
+          ?? (fallback as { baseCommit?: string | null }).baseCommit
+          ?? await this.resolveRecoveryBaseCommit(
+            fallback.worktreePath ?? execution.workspacePath,
+            execution.baseBranch,
+          )
+        execution = {
+          ...execution,
+          workspacePath: execution.workspacePath ?? fallback.worktreePath ?? null,
+          workspaceBranch: execution.workspaceBranch ?? fallback.branchName ?? null,
+          workspaceBaseCommit: resolvedBaseCommit,
+        }
+        // A origem do fallback vai no campo aberto `result` (JSON livre) — sem
+        // mudança de schema nem migration para metadado novo.
+        await this.log(operationId, 0, input.message, {
+          phase: 'received', outcome: 'executed', subtaskId,
+          reasonCode: 'development_session_recovered_workspace_fallback',
+          result: { sourceContextId: fallback.sourceContextId },
+        })
+      }
+    }
     if (!execution) return
     this.validateContext(execution)
     if (!execution.workspacePath || !execution.workspaceBranch || !execution.workspaceBaseCommit) {
@@ -1287,19 +1347,13 @@ export class SubtaskExecutionConsumer {
       logger: console,
     }
     const noCode = ['analysis', 'no_code_change', 'external_operation'].includes(execution.completionKind ?? '')
-    const operationId = randomUUID()
     await this.log(operationId, 1, input.message, {
       phase: 'received', outcome: 'executed', subtaskId, reasonCode: 'development_session_recovered',
     })
     const result = await this.worker.recoverCompletedTask(
       context,
       input.response,
-      this.testGate && !noCode ? async (gateContext, phase) => {
-        if (this.environmentPreparer) {
-          await this.environmentPreparer.prepare(gateContext.worktreePath, { allowBaseWorkspace: gateContext.allowBaseWorkspace })
-        }
-        return this.runDifferentialGate(execution, gateContext, phase, input.message)
-      } : undefined,
+      this.createDifferentialGateCallback(execution, input.message, true),
       noCode,
       this.scopeEvidence(execution),
       execution.completionKind === null,
@@ -1309,7 +1363,7 @@ export class SubtaskExecutionConsumer {
       await this.recoverUrgentCompletion(operationId, input, execution, context, result)
       return
     }
-    const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
+    const next = this.shouldCompleteWithoutCode(result, noCode)
       ? await this.repository.completeNoCodeExecution(execution, input.message, result.response ?? input.response, result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, input.message, result)
     await this.recordEvent(input.message.taskId, next.type, { subtaskId, executionId: input.message.executionId, success: result.success, recovered: true })
@@ -1462,6 +1516,98 @@ export class SubtaskExecutionConsumer {
     } catch (error) {
       console.warn('[SubtaskExecutionConsumer] falha ao rotear baseline vermelho pelo catálogo:', error instanceof Error ? error.message : String(error))
     }
+  }
+
+  /**
+   * Bloqueio 5497 (tarefa 1459 / subtarefa 2669): uma subtarefa marcada como
+   * `noCode` (`analysis`, `no_code_change`, `external_operation`) que produziu
+   * diff real no worktree (`result.hasChanges === true`) não pode ser concluída
+   * por `completeNoCodeExecution` — isso descartaria o diff sem commit nem
+   * integração. Quando `hasChanges` é `false` ou `undefined`, mantém o fluxo
+   * histórico de conclusão sem código.
+   */
+  private shouldCompleteWithoutCode(result: WorkerResult, noCode: boolean): boolean {
+    return result.success && result.hasChanges !== true && (noCode || result.noChangesNeeded === true)
+  }
+
+  /**
+   * Bloqueio 5497: sempre que `this.testGate` existe (mesmo em `noCode`),
+   * injeta o callback diferencial no `WorkerLauncher`. Para subtarefas `noCode`
+   * sem diff o `WorkerLauncher` retorna antes de invocá-lo; se houver diff real,
+   * prepara baseline + ambiente sob demanda e roda o gate diferencial em vez de
+   * cair no fallback legado `runBuild` sem `node_modules` na raiz.
+   */
+  private createDifferentialGateCallback(
+    execution: SubtaskExecutionContext,
+    source: QueueMessage,
+    alwaysPassAllowBaseOption = false,
+  ): ((gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => Promise<{
+    success: boolean
+    error?: string
+    runId?: number
+    newFailureCount?: number
+    preExistingFailureCount?: number
+    resolvedFailureCount?: number
+    retryableByDeveloper?: boolean
+  }>) | undefined {
+    if (!this.testGate) return undefined
+    return async (gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => {
+      if (!gateContext.baselineRunId) {
+        const ensured = await this.ensureOnDemandBaseline(execution, gateContext, source)
+        if (!ensured.success) return ensured
+      }
+      if (this.environmentPreparer) {
+        await (alwaysPassAllowBaseOption || gateContext.allowBaseWorkspace
+          ? this.environmentPreparer.prepare(gateContext.worktreePath, { allowBaseWorkspace: gateContext.allowBaseWorkspace })
+          : this.environmentPreparer.prepare(gateContext.worktreePath))
+      }
+      return this.runDifferentialGate(execution, gateContext, phase, source)
+    }
+  }
+
+  private async ensureOnDemandBaseline(
+    execution: SubtaskExecutionContext,
+    gateContext: PrimitiveContext,
+    source: QueueMessage,
+  ): Promise<{ success: boolean; error?: string; retryableByDeveloper?: boolean }> {
+    let integration: PreparedWorktree
+    try {
+      const lineage = lineageBaseFor(execution)
+      integration = await this.worktrees.prepareIntegration({
+        taskId: execution.taskId,
+        repoPath: execution.repoPath,
+        repoPathHost: execution.repoPathHost,
+        projectLayout: execution.projectLayout,
+        ...(lineage
+          ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: execution.baseBranch }
+          : { baseBranch: execution.baseBranch }),
+        subtaskId: execution.subtaskId,
+      })
+      if (this.environmentPreparer) {
+        await this.environmentPreparer.prepare(integration.integrationPath)
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      return {
+        success: false,
+        retryableByDeveloper: false,
+        error: `Falha ao preparar baseline sob demanda para entrega com diff em subtarefa noCode: ${detail}`,
+      }
+    }
+    let baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
+    if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline) && this.environmentPreparer) {
+      await this.environmentPreparer.prepare(integration.integrationPath)
+      baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
+    }
+    if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline)) {
+      return {
+        success: false,
+        retryableByDeveloper: false,
+        error: `O ambiente do baseline sob demanda não pôde ser preparado automaticamente: ${this.failureSummary(baseline)}`,
+      }
+    }
+    gateContext.baselineRunId = baseline.id
+    return { success: true }
   }
 
   private async runDifferentialGate(

@@ -91,11 +91,68 @@ describe('adicionarMensagemChatTarefa — guarda de tipo do texto (task-p2-1409/
           974,
           valor as never,
         ),
-      ).rejects.toThrow(BadRequestException);
+      ).rejects.toThrow('A mensagem não pode ser vazia');
       // A guarda precede o normalizado: nenhuma consulta é aberta.
       expect(dbDoMotor).not.toHaveBeenCalled();
     });
   }
+
+  it('8000 code points exatos são aceitos e persistidos normalizados', async () => {
+    const { service } = montarServico();
+    const tx = txFFake();
+    const db = dbTarefaNominal(tx);
+    mockMetodoAsync(service, 'dbDoMotor', db);
+    mockMetodoAsync(service, 'entregarMensagemAoAnalista', undefined);
+
+    const texto = `  ${'a'.repeat(8000)}  `;
+    const resultado = await service.adicionarMensagemChatTarefa(
+      { id: 2, slug: 'gerenteagentes' } as never,
+      974,
+      texto,
+    );
+
+    expect(resultado.id).toBe(453);
+    expect(resultado.texto).toBe('a'.repeat(8000));
+    expect(tx.insert).toHaveBeenCalledTimes(2);
+  });
+
+  it('8001 code points → BadRequestException "no máximo 8.000 caracteres"', async () => {
+    const { service } = montarServico();
+    const tx = txFFake();
+    const db = dbTarefaNominal(tx);
+    mockMetodoAsync(service, 'dbDoMotor', db);
+
+    await expect(
+      service.adicionarMensagemChatTarefa(
+        { id: 2, slug: 'gerenteagentes' } as never,
+        974,
+        'a'.repeat(8001),
+      ),
+    ).rejects.toThrow('A mensagem deve conter no máximo 8.000 caracteres');
+    expect(tx.insert).not.toHaveBeenCalled();
+  });
+
+  it('4001 emoji (UTF-16 length 8002, code points 4001) são aceitos', async () => {
+    const { service } = montarServico();
+    const tx = txFFake();
+    const db = dbTarefaNominal(tx);
+    mockMetodoAsync(service, 'dbDoMotor', db);
+    mockMetodoAsync(service, 'entregarMensagemAoAnalista', undefined);
+
+    const emojis = '😀'.repeat(4001);
+    expect(emojis.length).toBe(8002);
+    expect(Array.from(emojis).length).toBe(4001);
+
+    const resultado = await service.adicionarMensagemChatTarefa(
+      { id: 2, slug: 'gerenteagentes' } as never,
+      974,
+      emojis,
+    );
+
+    expect(resultado.id).toBe(453);
+    expect(resultado.texto).toBe(emojis);
+    expect(tx.insert).toHaveBeenCalledTimes(2);
+  });
 
   it('texto válido continua normalizando \r\n e gravando mensagem + entrega + realtime', async () => {
     const { service, realtime } = montarServico();

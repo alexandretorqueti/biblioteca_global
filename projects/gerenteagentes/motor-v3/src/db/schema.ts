@@ -168,9 +168,13 @@ export const realtimeEventOutbox = mysqlTable('realtime_event_outbox', {
   status: varchar('status', { length: 40 }),
   payload: json('payload').notNull(),
   perTaskSeq: bigint('per_task_seq', { mode: 'number', unsigned: true }).notNull(),
-  deliveryStatus: mysqlEnum('delivery_status', ['pending', 'published', 'failed']).notNull().default('pending'),
+  // task-p2-1359 (subtarefa 1): teto de tentativas por linha — 'dead' nunca é
+  // re-selecionado; 'superseded' fica reservado para eventos substituídos.
+  deliveryStatus: mysqlEnum('delivery_status', ['pending', 'published', 'failed', 'dead', 'superseded']).notNull().default('pending'),
   attempts: int('attempts').notNull().default(0),
   lastError: text('last_error'),
+  /** Próxima tentativa permitida (backoff exponencial por linha); NULL = imediata. */
+  nextAttemptAt: timestamp('next_attempt_at'),
   createdAt: timestamp('created_at').notNull().default(sql`CURRENT_TIMESTAMP`),
   publishedAt: timestamp('published_at'),
 })

@@ -231,4 +231,43 @@ describe('Desvio 4 — vivacidade pré-troca de modelo + supersede neutro (task-
     expect(releaseLocalOwnership).toHaveBeenCalledWith('rt-dev-viva') // posse liberada para o reconciliador
     expect(onSupersededPreviousSession).not.toHaveBeenCalled() // linha permanece active para o reconciliador
   })
+
+  it('(3d) laneBusy + abortSession dependente de this: binding preservado e abort confirmado no Gateway', async () => {
+    let abortedFirst = false
+    const consoleApi = {
+      innerFlag: true,
+      async getSessionStatus(_id: string) {
+        return { isComplete: false, isFailed: false, laneBusy: !abortedFirst }
+      },
+      async abortSession(id: string) {
+        if (!this.innerFlag) throw new Error('this lost')
+        callOrder.push(`abort:${id}`)
+        abortedFirst = true
+        return { aborted: true }
+      },
+    }
+    const context = buildContext({ sessionId: 'rt-this-bound', consoleApi })
+    const launcher = await buildLauncher()
+
+    const result = await launcher.executeTask(context, 'Implementar X', ['m-a'], onModelFailure)
+
+    expect(callOrder).toContain('abort:rt-this-bound')
+    expect(mocks.createSession.handler).toHaveBeenCalled()
+    expect(result.sessionHandedOff).not.toBe(true)
+  })
+
+  it('(C4) closeSupersededAgentSessions grava last_failure_signature=superseded_neutral', async () => {
+    const reg = await import('../src/execution/AgentSessionRegistry.js') as any
+    const db = { query: vi.fn(async (_sql: string, _params?: unknown[]) => [{ affectedRows: 1 }]) }
+
+    const res = await reg.closeSupersededAgentSessions(db, {
+      subtaskId: 915,
+      purpose: 'development',
+      sessionKey: 'dev-new-915',
+    })
+    expect(res.affectedRows).toBe(1)
+    const [sql, params] = db.query.mock.calls[0] as [string, unknown[]]
+    expect(String(sql)).toMatch(/last_failure_signature=\?/)
+    expect(params).toContain(reg.SUPERSEDED_NEUTRAL_SIGNATURE)
+  })
 })

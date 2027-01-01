@@ -28,4 +28,20 @@ describe('WorkerConsoleAdapter', () => {
     await adapter.getSessionStatus('runtime-2')
     expect(consoleApi.getSessionStatus).toHaveBeenCalledWith(recovered)
   })
+
+  it('abortSession desanexado preserva binding de this e propaga { aborted: true } sem TypeError', async () => {
+    const consoleApi = {
+      createSession: vi.fn(),
+      sendMessage: vi.fn(),
+      getSessionStatus: vi.fn(),
+      abortSession: vi.fn().mockResolvedValue({ aborted: true }),
+    }
+    const adapter = new WorkerConsoleAdapter(consoleApi as never)
+    const detachedAbort = adapter.abortSession
+
+    const result = await detachedAbort('runtime-detached')
+
+    expect(result).toEqual({ aborted: true })
+    expect(consoleApi.abortSession).toHaveBeenCalledWith({ sessionId: 'runtime-detached', sessionKey: '', agentId: '' })
+  })
 })

@@ -1463,3 +1463,34 @@ modelo, período e SQL canônica) e
 (service executa a SQL canônica com filtro, shape da resposta, zeros sem
 tabela/dados, 400 para período inválido, rota + roles + delegação do
 controller, `task.planReview` presente/`null` no motor-detail).
+
+## CRUD genérico — nomes de filtros e `orderBy` (`CrudService.colunaDaTabela`)
+
+Nas rotas do CRUD genérico (`GET /api/:projeto/:resource`, ex.:
+`GET /api/gerenteagentes/subtarefas`), os parâmetros de query **desconhecidos**
+(isto é, que não correspondem a parâmetros de controle como paginação, busca ou
+ordenação) são tratados automaticamente como **filtros de igualdade** sobre as
+colunas da tabela.
+
+### Nomes aceitos e ordem de precedência
+
+Tanto para filtros quanto para `orderBy`, a resolução em
+`apps/api/src/modules/crud/crud.service.ts` (`colunaDaTabela`) aceita dois
+formatos, nesta ordem de precedência:
+
+1. **Chave do campo no schema Drizzle (`camelCase`)** — verificada primeiro por
+   lookup direto em `getTableColumns(tabela)[nome]` (ex.: `tarefaId`).
+2. **Nome da coluna física no MySQL (`snake_case`)** — se não houver chave
+   direta, busca por `col.name === nome` entre as colunas da tabela (ex.:
+   `tarefa_id`).
+
+### Respostas de erro (`400 Bad Request`)
+
+- **Nome inexistente:** retorna `400` com `Coluna desconhecida: <nome>`.
+- **Nome ambíguo:** se mais de uma propriedade do schema mapear para a mesma
+  coluna física (`col.name === nome`), retorna `400` com
+  `Coluna ambígua: <nome>`.
+- **Caso especial (`tarefas` do motor):** o filtro `status` retorna `400`
+  orientando o uso de `GET /api/:projeto/tarefas-com-status[?status=...]`, pois
+  `status` é derivado pelo motor e não existe como coluna física em `tarefas`.
+

@@ -2329,6 +2329,52 @@ export class PostDeployVerifier {
         error: result.error ?? null,
       })
 
+      // Lanes sem handoffSessionOnTimeout (postDeployWorker): se o launcher
+      // devolveu sessionHandedOff=true, a sessão anterior segue viva no
+      // Gateway e nenhuma segunda sessão concorrente foi aberta. Não chamar
+      // classifyFailureSignature (a mensagem de erro do handoff fala em
+      // 'reconciliador', o que não vale para esta lane), não queimar
+      // maxRetries/budget_extends e não persistir veredito. Mantém a
+      // verificação pendente e reagenda pelo outbox da fila dedicada.
+      if (result.sessionHandedOff) {
+        await this.safeRecord(batchId, 'postdeploy_verification_handed_off', {
+          batchId,
+          previousSessionId: execution.sessionId ?? null,
+          candidateModel: result.model ?? models[0] ?? null,
+          attempts: result.attempts,
+          error: result.error ?? null,
+          retryCountConsumed: false,
+        })
+        await this.logOperation(batchId, 'decision', 'executed', message, {
+          reasonCode: 'postdeploy_verification_handed_off',
+          result: {
+            batchId,
+            previousSessionId: execution.sessionId ?? null,
+            candidateModel: result.model ?? models[0] ?? null,
+            retryCountConsumed: false,
+          },
+        })
+        await this.pool.query<ResultSetHeader>(
+          `UPDATE motor_postdeploy_verifications
+              SET status = 'pending',
+                  heartbeat_at = NOW(),
+                  updated_at = NOW()
+            WHERE batch_id = ?
+              AND status = 'running'`,
+          [batchId],
+        )
+        const handoffMessage = createQueueMessage({
+          type: 'DEPLOY_BATCH_SUCCEEDED',
+          taskId: message.taskId,
+          executionId: boundedPostdeployId(`postdeploy-handoff-${batchId}-${Date.now()}`),
+          correlationId: message.correlationId ?? message.messageId,
+          causationId: message.messageId,
+          payload: { batchId, retry: true, sessionHandedOff: true },
+        })
+        await this.insertRetryOutbox(this.pool, handoffMessage)
+        return
+      }
+
       // Parede física ≠ veredito do modelo (subtarefa 4): quando o worker
       // devolve success=false com erro de orçamento (compaction/output_limit/
       // run_timeout), o erro é PAREDE FÍSICA — nunca veredito parseado nem
