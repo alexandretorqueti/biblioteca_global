@@ -195,7 +195,7 @@ const ADDITIONAL_DDL: readonly string[] = [
     \`status\` varchar(40) DEFAULT NULL,
     \`payload\` json NOT NULL,
     \`per_task_seq\` bigint unsigned NOT NULL,
-    \`delivery_status\` enum('pending','published','failed') NOT NULL DEFAULT 'pending',
+    \`delivery_status\` enum('pending','published','failed','dead','superseded') NOT NULL DEFAULT 'pending',
     \`attempts\` int NOT NULL DEFAULT '0',
     \`last_error\` text,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
