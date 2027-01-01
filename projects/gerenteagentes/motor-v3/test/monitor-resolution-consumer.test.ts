@@ -543,6 +543,34 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
     // SELECT por assinatura, nem UPDATE de outra classe. O único incremento vem do recordReapplicationCount acima.
     expect(env.queries.some(q => q.sql.includes('INSERT INTO motor_error_solutions'))).toBe(false)
     expect(env.queries.some(q => q.sql.includes('SELECT id, resolved_count FROM motor_error_solutions'))).toBe(false)
+    // Critério da subtarefa: também NÃO pode existir o UPDATE de registro do registerResolution
+    // (aquele que sobrescreve solution_summary e usa block_event_id = COALESCE(...)) — esse needle
+    // não colide com o incremento de reuso (que só toca resolved_count/last_resolved_at WHERE id=?).
+    expect(env.queries.some(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('solution_summary'))).toBe(false)
+    expect(env.queries.some(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('block_event_id = COALESCE'))).toBe(false)
+  })
+
+  it('SOLUCAO_UTILIZADA_ID apontando para linha inexistente cai no caminho de descoberta', async () => {
+    const env = fakeEnvironment({ workerResult: { success: true, response: `${VEREDITO_REUSO_BASE}\nSOLUCAO_UTILIZADA_ID: 7` } })
+
+    await env.consumer.handle(blockedMessage())
+
+    // A decisão foi consultada contra o banco e a linha #7 NÃO existe → fallback integral.
+    const exists = env.queries.find(q => q.sql.includes('SELECT id FROM motor_error_solutions WHERE id = ? LIMIT 1'))
+    expect(exists!.params).toEqual([7])
+
+    // Caminho de descoberta preservado: registerResolution roda por inteiro (INSERT esperado aqui —
+    // diferente do reuso válido, onde qualquer INSERT INTO motor_error_solutions seria espúrio).
+    expect(env.queries.some(q => q.sql.includes('INSERT INTO motor_error_solutions'))).toBe(true)
+
+    // A aplicação sai com used_existing=0 (não é reuso) mantendo a trilha de dedupe por bloqueio.
+    const insert = env.queries.find(q => q.sql.includes('INSERT INTO motor_solution_applications'))
+    expect(insert!.params[3]).toBe(0)
+    expect(insert!.params[4]).toBe(45)
+
+    // Nenhum incremento de reuso nem checagem COUNT do catálogo de reuso neste caminho.
+    expect(env.queries.some(q => q.sql.includes('resolved_count = resolved_count + 1'))).toBe(false)
+    expect(env.queries.some(q => q.sql.includes('SELECT COUNT(*) AS total FROM motor_solution_applications'))).toBe(false)
   })
 
   it('segunda entrega do MESMO block_event_id nao conta duas vezes', async () => {
@@ -550,7 +578,10 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
     const env = fakeEnvironment()
     // Veredito fixo de reuso (independe do default do ambiente).
     env.executeTask.mockResolvedValue({ success: true, attempts: 1, model: 'gpt-5.6-sol', response: `${VEREDITO_REUSO_BASE}\nSOLUCAO_UTILIZADA_ID: 7` })
-    // solutionExists confirma a linha; a checagem de dedupe é controlada por priorTotal; demais queries seguem o fluxo padrão.
+    // Novo fluxo pós-correção: como SOLUCAO_UTILIZADA_ID resolve para uma linha existente, o
+    // registerResolution nem chega a rodar — o dedupe próprio dele por block_event_id deixa de ser
+    // exercido no reuso. A unicidade do incremento passa a depender só da checagem COUNT de
+    // recordReapplicationCount (controlada aqui por priorTotal); demais queries seguem o padrão.
     const originalQuery2 = env.pool.query.getMockImplementation()!
     ;(env.pool.query as ReturnType<typeof vi.fn>).mockImplementation(async (sql: string, params?: unknown[]) => {
       if (normalizedIncludes(String(sql), 'FROM motor_error_solutions') && normalizedIncludes(String(sql), 'WHERE id = ? LIMIT 1')) return [[{ id: 7 }], []]
@@ -572,6 +603,10 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
 
     const increments = env.queries.filter(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('resolved_count = resolved_count + 1'))
     expect(increments).toHaveLength(1) // o mesmo block_event_id nunca conta duas vezes
+    expect(increments[0]!.params).toEqual([7]) // sempre na linha REAPLICADA — nunca numa nova/outra classe
+    // Trava do novo fluxo: nenhuma das duas entregas emite query do registro (registerResolution é
+    // pulado no caminho de reuso válido); a unicidade acima vem exclusivamente da checagem COUNT.
+    expect(env.queries.some(q => q.sql.includes('INSERT INTO motor_error_solutions'))).toBe(false)
   })
 
   it('sem SOLUCAO_UTILIZADA_ID nao ha incremento de reuso (so a assinatura da subtarefa 1)', async () => {
