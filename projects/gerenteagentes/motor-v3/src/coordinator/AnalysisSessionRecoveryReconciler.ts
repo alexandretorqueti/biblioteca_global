@@ -6,6 +6,7 @@ import type { TaskEventSink } from './TaskEventRecorder.js'
 import type { AnalysisRecoveryFailureSink } from './AnalysisFailureBlocker.js'
 import type { MotorActivityGate } from '../queue/MotorActivityGate.js'
 import { classifyFailureSignature, isBudgetFailureSignature } from '../shared/failureSignature.js'
+import { isSessionTakeoverError } from '../shared/sessionTakeover.js'
 
 interface RecoveryRow extends RowDataPacket {
   session_id: number; tarefa_id: number; task_external_id: string | null; session_key: string
@@ -61,6 +62,39 @@ export class AnalysisSessionRecoveryReconciler {
   private readonly inFlight = new Set<number>()
   private readonly lastObservedFingerprints = new Map<number, string>()
   private readonly wallResumeCounts = new Map<number, number>()
+  /**
+   * Takeovers auto-infligidos já vistos por sessão na lane de recuperação
+   * (bloqueio 5490 / task 1499, 2027-01-01). O nudge de retomada só morre com
+   * `EmbeddedAttemptSessionTakeoverError` quando o run ORIGINAL ainda estava
+   * processando (`queued_behind_active_work`) e o describe não o expôs como
+   * `hasActiveRun`: re-mensajar na hora reproduz o takeover e declarar falha
+   * terminal queima a única tentativa. O ciclo seguinte do timer reavalia a
+   * lane; o teto rígido impede loop eterno.
+   */
+  private readonly takeoverDefers = new Map<number, number>()
+  private static readonly TAKEOVER_DEFER_LIMIT = 3
+  /**
+   * Sessões em que o reconciliador JÁ injetou o nudge de retomada (evento
+   * `analysis_recovery_requested` emitido neste processo). Só para elas o
+   * takeover reportado é auto-infligido e vira adiamento: um takeover
+   * pré-existente (sem nudge nosso) mantém o contrato atual — bloqueio
+   * terminal `recovery_session_failed` (incidente 1137 / bloqueio 5441).
+   */
+  private readonly recoveryNudgeSent = new Set<number>()
+  /**
+   * Sessões cuja impressão digital de atividade já foi observada ao menos uma
+   * vez (bloqueio 5490, task 1499, 2027-01-01). O adiamento por
+   * `fingerprint_progressed` exige DUAS leituras; sem esta porta, a PRIMEIRA
+   * leitura de uma sessão que estava trabalhando (sessão 988: run original
+   * processando há 25 min, `queueDepth=1 queued_behind_active_work`) não tinha
+   * `previousFp` e o reconciliador injetava o nudge na hora — o Gateway
+   * derrubava o run original com EmbeddedAttemptSessionTakeoverError e a única
+   * tentativa de recuperação era queimada. Quando a sessão expõe atividade
+   * (fingerprint), o primeiro ciclo só observa; o seguinte confirma se houve
+   * progresso. Sessões sem atividade visível (o caso dos testes e das sessões
+   * realmente paradas) seguem para o nudge na primeira leitura, como antes.
+   */
+  private readonly fingerprintObserved = new Set<number>()
   private timer: NodeJS.Timeout | null = null
   private readonly intervalMs: number
   private readonly leaseTtlMs: number
@@ -286,9 +320,43 @@ export class AnalysisSessionRecoveryReconciler {
         })
         return
       }
+      // Primeira leitura de uma sessão COM atividade visível: ainda não há
+      // como afirmar que a lane está livre (bloqueio 5490). Observa e deixa o
+      // próximo ciclo decidir; sessões sem atividade nenhuma não passam por
+      // aqui e mantêm o nudge imediato.
+      if (!status.isComplete && !status.isFailed && currentFp !== undefined && !this.fingerprintObserved.has(Number(row.session_id))) {
+        this.fingerprintObserved.add(Number(row.session_id))
+        await this.record(taskId, 'analysis_recovery_deferred_lane_busy', {
+          sessionId: row.session_id,
+          executionId: row.analysis_execution_id,
+          reason: 'awaiting_liveness_evidence',
+        })
+        return
+      }
       if (status.isFailed) {
         const failedSignature = classifyFailureSignature({ text: status.error })
         const resumes = this.wallResumeCounts.get(Number(row.session_id)) ?? 0
+        // bloqueio 5490 (task 1499): takeover na lane de recuperação é parede
+        // auto-infligida — a mensagem de retomada caiu em sessão cujo run
+        // original ainda processava. Adiar (sem fechar sessão, sem liberar
+        // claim, sem queimar tentativa) e deixar o timer reavaliar; só depois
+        // do teto a falha vira terminal.
+        const takeoverDefers = this.takeoverDefers.get(Number(row.session_id)) ?? 0
+        // Só o takeover AUTO-INFLIGIDO (posterior ao nudge que nós mesmos
+        // enviamos nesta sessão) é adiado: takeover pré-existente, sem nudge
+        // nosso, mantém o contrato do incidente 1137 (bloqueio terminal
+        // `recovery_session_failed`).
+        const selfInflicted = this.recoveryNudgeSent.has(Number(row.session_id))
+        if (selfInflicted && isSessionTakeoverError(status.error) && takeoverDefers < AnalysisSessionRecoveryReconciler.TAKEOVER_DEFER_LIMIT) {
+          this.takeoverDefers.set(Number(row.session_id), takeoverDefers + 1)
+          await this.record(taskId, 'analysis_recovery_deferred_lane_busy', {
+            sessionId: row.session_id,
+            executionId: row.analysis_execution_id,
+            reason: 'takeover_self_inflicted',
+            attempt: takeoverDefers + 1,
+          })
+          return
+        }
         // task-p2-1439: takeover agora é parede no classificador compartilhado, mas
         // na LANE DE RECUPERAÇÃO o incidente 1137 mantém a semântica própria: um
         // takeover reportado pelo Console sem laneBusy é a morte da sessão de
@@ -311,6 +379,7 @@ export class AnalysisSessionRecoveryReconciler {
         }
       }
       await this.record(taskId, 'analysis_recovery_requested', { sessionId: row.session_id, executionId: row.analysis_execution_id })
+      this.recoveryNudgeSent.add(Number(row.session_id))
       const outcome = await this.runner.resume(task, executionId, session, {
         taskId, executionId, analysisAttemptId: String(row.analysis_attempt_id ?? `recovery-${row.session_id}`), modelAttempt: Number(row.model_attempt || 1), model: String(row.model), phase: 'recovery',
       })

@@ -334,6 +334,21 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
     const histEvent = outbox.find(e => e.type === 'history.entry.created')
     expect(histEvent).toBeDefined()
     expect(String(histEvent!.event_id)).toBe(`hist:${Number(eventos[0]!.id)}`)
+    const histPayload = jsonVal(histEvent!.payload) as Record<string, unknown>
+    expect(histPayload).toMatchObject({
+      draftId: Number(draft.id),
+      executionId: 'exec-aud-alterado',
+      veredito: 'alterado',
+      subtarefasAntes: 2,
+      subtarefasDepois: 1,
+      modelo: 'm-rev',
+      provider: 'p-rev',
+      sessaoId: 'sess-rev',
+      promptExecucaoId: 777,
+      duracaoMs: 4321,
+      justificativas: payload.justificativas,
+    })
+    expect(histPayload.changeTypes).toEqual(payload.changeTypes)
   })
 
   it('(1b) identico: colunas persistidas, ZERO mensagens de chat, evento aplicado projetado', async () => {
@@ -361,6 +376,14 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
     const hist = outbox.find(e => e.type === 'history.entry.created')
     expect(hist).toBeDefined()
     expect(String(hist!.event_id)).toBe(`hist:${Number(eventos[0]!.id)}`)
+    const histPayload = jsonVal(hist!.payload) as Record<string, unknown>
+    expect(histPayload).toMatchObject({
+      draftId: Number(draft.id),
+      executionId: 'exec-aud-identico',
+      veredito: 'identico',
+      subtarefasAntes: 2,
+      subtarefasDepois: 2,
+    })
   })
 
   it('(1c) skip: aviso no chat com assinatura, skip_assinatura/duracao persistidos, evento plan_review_skipped', async () => {
@@ -399,6 +422,17 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
     expect(outbox.some(e => e.type === 'task.chat.message.created')).toBe(true)
     const hist = outbox.find(e => e.type === 'history.entry.created')
     expect(String(hist?.event_id)).toBe(`hist:${Number(eventos[0]!.id)}`)
+    const histPayload = jsonVal(hist!.payload) as Record<string, unknown>
+    expect(histPayload).toMatchObject({
+      draftId: Number(draft.id),
+      executionId: 'exec-aud-skip',
+      veredito: 'skip',
+      skipAssinatura: 'plan_review_skipped:technical_failure:context_compaction',
+      duracaoMs: 900,
+      promptExecucaoId: 888,
+      subtarefasAntes: 2,
+      subtarefasDepois: 2,
+    })
   })
 
   it('(1d) rejeitado: aviso no chat com motivo, evento plan_review_skipped, fail-open com plano do analista', async () => {
@@ -427,7 +461,18 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
     expect(String(eventos[0]!.evento)).toBe('plan_review_skipped')
     const outbox = await outboxRows(databaseId)
     expect(outbox.some(e => e.type === 'task.chat.message.created')).toBe(true)
-    expect(String(outbox.find(e => e.type === 'history.entry.created')?.event_id)).toBe(`hist:${Number(eventos[0]!.id)}`)
+    const hist = outbox.find(e => e.type === 'history.entry.created')
+    expect(String(hist?.event_id)).toBe(`hist:${Number(eventos[0]!.id)}`)
+    const histPayload = jsonVal(hist!.payload) as Record<string, unknown>
+    expect(histPayload).toMatchObject({
+      draftId: Number(draft.id),
+      executionId: 'exec-aud-rejeitado',
+      veredito: 'rejeitado',
+      skipAssinatura: 'plan_review_rejected',
+      subtarefasAntes: 2,
+      subtarefasDepois: 2,
+    })
+    expect(String(histPayload.motivoRejeicao)).toContain('plano candidato inválido')
   })
 
   it('(2) replay com o mesmo executionId: already_materialized sem duplicar chat nem eventos', async () => {
@@ -498,7 +543,17 @@ describe('auditoria + chat + realtime da materialização (task-p2-1402/2498) �
         subtarefasAntes: 2, subtarefasDepois: 2,
       })
       const outbox = await outboxRows(databaseId)
-      expect(String(outbox.find(e => e.type === 'history.entry.created')?.event_id)).toBe(`hist:${Number(eventos[0]!.id)}`)
+      const hist = outbox.find(e => e.type === 'history.entry.created')
+      expect(String(hist?.event_id)).toBe(`hist:${Number(eventos[0]!.id)}`)
+      const histPayload = jsonVal(hist!.payload) as Record<string, unknown>
+      expect(histPayload).toMatchObject({
+        draftId: payload.draftId,
+        executionId: 'exec-aud-retomada',
+        veredito: 'skip',
+        subtarefasAntes: 2,
+        subtarefasDepois: 2,
+        skipAssinatura: 'plan_review_skipped:capacity_wait',
+      })
     } finally {
       logSpy.mockRestore()
       warnSpy.mockRestore()

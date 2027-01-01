@@ -158,4 +158,42 @@ describe('CrudService — resource "tarefas" homônimo (negócio vs Motor)', () 
     expect(fake.tabelasConsultadas).toContain("tarefa_dependencias")
     expect(resultado.items[0]).toHaveProperty("dependsOnTaskIds")
   })
+
+  it("filtrar 'status' em tarefas do MOTOR retorna 400 acionável citando tarefas-com-status", async () => {
+    const fake = dbFake({ tarefas: [] })
+    const service = montarService("gerenteagentes", fake)
+
+    await expect(
+      service.listar(projeto("gerenteagentes", 640), "tarefas", { filters: { status: "running" } }),
+    ).rejects.toThrow(
+      "tarefas não possuem coluna status (status é derivado pelo motor); use GET /api/gerenteagentes/tarefas-com-status[?status=...]",
+    )
+  })
+
+  it("orderBy 'status' em tarefas do MOTOR retorna a mesma mensagem específica", async () => {
+    const fake = dbFake({ tarefas: [] })
+    const service = montarService("gerenteagentes", fake)
+
+    await expect(
+      service.listar(projeto("gerenteagentes", 640), "tarefas", {
+        filters: {},
+        orderBy: [{ campo: "status", direction: "asc" }],
+      }),
+    ).rejects.toThrow(
+      "tarefas não possuem coluna status (status é derivado pelo motor); use GET /api/gerenteagentes/tarefas-com-status[?status=...]",
+    )
+  })
+
+  it("outras colunas inexistentes em tarefas do MOTOR ou 'status' em tarefas de negócio mantêm 'Coluna desconhecida'", async () => {
+    const fake = dbFake({ tarefas: [] })
+    const service = montarService("gerenteagentes", fake)
+
+    await expect(
+      service.listar(projeto("gerenteagentes", 640), "tarefas", { filters: { foo: "bar" } }),
+    ).rejects.toThrow("Coluna desconhecida: foo")
+
+    await expect(
+      service.listar(projeto("negocio-gtg", 8496), "tarefas", { filters: { status: "open" } }),
+    ).rejects.toThrow("Coluna desconhecida: status")
+  })
 })

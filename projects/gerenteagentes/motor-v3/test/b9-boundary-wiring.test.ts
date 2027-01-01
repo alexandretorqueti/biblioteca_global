@@ -68,5 +68,7 @@ describe('B9 — construtores honestos (task-p2-1298/2214)', () => {
     const claim = queries.find((sql) => sql.includes('FROM realtime_event_outbox'))
     expect(claim).toBeDefined()
     expect(claim).toContain("delivery_status IN ('pending', 'failed')")
+    // task-p2-1359 (subtarefa 1): cadência por linha — next_attempt_at no futuro nunca é selecionada.
+    expect(claim).toMatch(/next_attempt_at IS NULL OR o\.next_attempt_at <= NOW\(\)/)
   })
 })
