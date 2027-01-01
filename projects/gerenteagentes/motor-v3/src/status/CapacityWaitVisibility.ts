@@ -209,7 +209,18 @@ export function classifyRunningEntries(
     // Concordância exigida para 'Em execução': lease viva E sessão ativa OU launcher vivo.
     if (row.hasLiveLease && (row.hasActiveSession || taskRefHit)) {
       counts.running += 1
-      continue // permanece 'Em execução' — nada muda no contrato existente
+      // Permanece 'Em execução' — nada muda no contrato existente; a entrada é exposta em `all`
+      // para que filtros por tarefa (detalhe GET /api/motor/task/:id) vejam o estado concordante.
+      all.push({
+        taskId: row.taskId,
+        externalId: row.externalId,
+        subtaskId: row.subtaskId,
+        hasActiveSession: row.hasActiveSession,
+        hasLiveLease: true,
+        state: 'running',
+        reason: null,
+      })
+      continue
     }
     if (!row.hasLiveLease && !taskRefHit) {
       // Sem lease e sem launcher ativo → estado visível 'sem dono', nunca 'rodando' falso.
@@ -263,6 +274,52 @@ export async function withOrphanRunningQueue(
     runningStateQueue: classified.all,
     runningStateCounts: classified.counts,
   }
+}
+
+/** Estado honesto de uma subtarefa individual na fila (expandido para o detalhe da tarefa).
+ * task-p2-1422 (subtarefa 1): `classifyRunningEntries` passa a expor TODAS as entradas em
+ * `all`, inclusive as concordantes ('running') — antes só órfãs/espera entravam, e o filtro por
+ * tarefa do detalhe não veria um estado 'Em execução' genuíno. Campos novos são aditivos;
+ * consumidores existentes de by-status leem apenas orphanRunningQueue/counts. */
+export interface RunningStateEntry extends OrphanRunningEntry {
+  hasActiveSession: boolean
+}
+
+export interface RunningHonesty {
+  /** Tri-estado da pior subtarefa running da tarefa (ownerless > queue_wait > running). */
+  state: 'running' | 'ownerless' | 'queue_wait'
+  reason: string | null
+  subtaskId: number
+}
+
+/** task-p2-1422 (subtarefa 1) — honestidade da fila por TAREFA para GET /api/motor/task/:id.
+ * Reutiliza fetchRunningSubtaskStates + classifyRunningEntries (fonte única do tri-estado —
+ * nenhum segundo implementation): classifica as subtarefas running da tarefa e devolve a PIOR
+ * classificação entre elas (`ownerless` > `queue_wait` > `running`) ou null quando a tarefa não
+ * tem subtarefa running. Aditivo sobre o payload: quem deriva `status` continua sendo o resolver. */
+export async function buildRunningHonestyForTask(
+  queryable: SqlQueryable,
+  activeExecutions: ReadonlyArray<{ taskId?: string | number | null }> = [],
+  canonicalRefs: ReadonlyArray<string> = [],
+): Promise<RunningHonesty | null> {
+  const refs = new Set(canonicalRefs.filter(Boolean))
+  if (refs.size === 0) return null
+  const runningRows = await fetchRunningSubtaskStates(queryable)
+  const classified = classifyRunningEntries(runningRows, activeExecutions)
+  const forTask = classified.all.filter(entry => refs.has(String(entry.taskId)))
+  if (forTask.length === 0) return null
+  // Pior classificação primeiro; empate → subtaskId menor (ordem determinística).
+  const severity: Record<OrphanRunningEntry['state'], number> = { ownerless: 2, queue_wait: 1, running: 0 }
+  let worst: OrphanRunningEntry | undefined
+  for (const entry of forTask) {
+    if (!worst
+      || severity[entry.state] > severity[worst.state]
+      || (severity[entry.state] === severity[worst.state] && entry.subtaskId < worst.subtaskId)) {
+      worst = entry
+    }
+  }
+  if (!worst) return null
+  return { state: worst.state, reason: worst.reason, subtaskId: worst.subtaskId }
 }
 
 /** Lista level-triggered das tarefas hoje em espera de capacidade (fila visível do by-status). */
