@@ -258,3 +258,59 @@ describe('falha de configuração da cadeia — fail-open com skipped', () => {
     expect(createSession).not.toHaveBeenCalled()
   })
 })
+
+describe('limpeza de espera durável capacity_wait_* nas falhas terminais', () => {
+  it('parede de saída (skipped technical_failure) limpa waiter plan_review', async () => {
+    const db = makeDb([{ model: 'm1', provider: 'vllm' }])
+    const { consoleApi } = makeConsole({
+      status: () => ({ isComplete: true, lastResponse: undefined, finishReason: 'length' }),
+    })
+    const runner = new PlanReviewRunner({ consoleApi, db: db as never, promptResolver: makePrompt(), config: fastBase })
+
+    const outcome = await runner.run(baseInput)
+
+    expect(outcome.status).toBe('skipped')
+    if (outcome.status !== 'skipped') return
+    expect(outcome.reason).toBe('technical_failure')
+    const clearCalls = db.calls.filter(call =>
+      call.sql.includes('task_runtime_facts') && call.sql.includes('capacity_wait_phase = NULL'))
+    expect(clearCalls).toHaveLength(1)
+    expect(clearCalls[0].params).toEqual([1391, 'plan_review_capacity_wait'])
+  })
+
+  it('JSON inválido persistente (skipped invalid_response) limpa waiter plan_review', async () => {
+    const db = makeDb([{ model: 'm1', provider: 'vllm' }])
+    const { consoleApi } = makeConsole({
+      status: () => ({ isComplete: true, lastResponse: 'resposta não json' }),
+    })
+    const runner = new PlanReviewRunner({ consoleApi, db: db as never, promptResolver: makePrompt(), config: fastBase })
+
+    const outcome = await runner.run(baseInput)
+
+    expect(outcome.status).toBe('skipped')
+    if (outcome.status !== 'skipped') return
+    expect(outcome.reason).toBe('invalid_response')
+    const clearCalls = db.calls.filter(call =>
+      call.sql.includes('task_runtime_facts') && call.sql.includes('capacity_wait_phase = NULL'))
+    expect(clearCalls).toHaveLength(1)
+    expect(clearCalls[0].params).toEqual([1391, 'plan_review_capacity_wait'])
+  })
+
+  it('cadeia esgotada (skipped technical_failure) limpa waiter plan_review', async () => {
+    const db = makeDb([{ model: 'm1', provider: 'vllm' }])
+    const { consoleApi } = makeConsole({
+      failCreateSession: new Error('network error'),
+    })
+    const runner = new PlanReviewRunner({ consoleApi, db: db as never, promptResolver: makePrompt(), config: fastBase })
+
+    const outcome = await runner.run(baseInput)
+
+    expect(outcome.status).toBe('skipped')
+    if (outcome.status !== 'skipped') return
+    expect(outcome.reason).toBe('technical_failure')
+    const clearCalls = db.calls.filter(call =>
+      call.sql.includes('task_runtime_facts') && call.sql.includes('capacity_wait_phase = NULL'))
+    expect(clearCalls).toHaveLength(1)
+    expect(clearCalls[0].params).toEqual([1391, 'plan_review_capacity_wait'])
+  })
+})
