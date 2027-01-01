@@ -1,5 +1,6 @@
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise'
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
+import { planReviewProjectCapacityDecision } from '../review/PlanReviewExecutionLease.js'
 import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
 import { evaluateDeployDrain, isDeploySwapWindowActive, isDrainIntegrationQueueEnabled, DEPLOY_SWAP_WAIT_REASON } from '../deploy/DeployDrainPolicy.js'
 import { providerCapacityDecision, derivePairProvider } from './ProviderCapacity.js'
@@ -65,6 +66,8 @@ const PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE = 'plan_review_capacity_wait'
 interface LimitWaitRow extends RowDataPacket {
   tarefa_id: number
   projeto_id: number | null
+  /** Slug do projeto (esperas de revisão de plano — reavaliação por escopo). */
+  project_slug?: string | null
   task_external_id: string | null
   wait_since: Date | string | null
   requested_at: Date | string | null
@@ -73,6 +76,10 @@ interface LimitWaitRow extends RowDataPacket {
   wait_phase: string | null
   wait_provider: string | null
   reason_code: string
+  /** Escopo persistido da espera (`capacity_wait_limit_scope`). */
+  limit_scope?: 'global' | 'project' | 'provider' | 'model' | null
+  /** executionId da análise persistido no fato (contrato ST1 do resume). */
+  analysis_execution_id?: string | null
   status?: string
 }
 
@@ -696,12 +703,16 @@ export class OrphanCapacityQueueReconciler {
   }
 
   /**
-   * Esperas de capacidade da REVISÃO DE PLANO (postdeploy-30836170 / subtarefa 2):
-   * espelha `resumeReviewCapacityWaits` para `capacity_wait_phase = 'plan_review'`.
-   * Reavalia contra o mesmo domínio que grava os leases `phase='plan_review'`
-   * (`providerCapacityDecision` fase `'plan_review'`, cadeia `'MONITOR'`),
-   * deduplicando o wake no outbox, com alerta único após 30min e limpeza
-   * segura de facts `plan_review` residuais quando a capacidade volta.
+   * Esperas de capacidade da REVISÃO DE PLANO (postdeploy-bf66d649 / subtarefa 3,
+   * pós-deploy de postdeploy-30836170): espelha `resumeReviewCapacityWaits` para
+   * `capacity_wait_phase = 'plan_review'`, mas o wake é `TASK_RESUME_REQUESTED`
+   * roteado ao TaskCoordinator com o MESMO `analysis_execution_id` persistido no
+   * fato — contrato ST1: sem isso a retomada derivava um executionId novo por
+   * mensagem e o draft órfão nunca era consumido. O desenvolvimento continua em
+   * `requeueCapacityWait` (wake TASK_READY_FOR_PROGRAMMING). Escopo `project`
+   * reavalia via `planReviewProjectCapacityDecision`; escopo provider mantém a
+   * cadeia MONITOR. Dedupe contra resume pendente no outbox, alerta único após
+   * 30min e limpeza segura de facts residuais (guarda fase/motivo + damping).
    */
   private async resumePlanReviewCapacityWaits(): Promise<{ resumed: number; alerts: number }> {
     const result = { resumed: 0, alerts: 0 }
@@ -709,15 +720,19 @@ export class OrphanCapacityQueueReconciler {
     try {
       const [rawRows] = await this.pool.query<LimitWaitRow[]>(`
         SELECT t.id AS tarefa_id, t.projeto_id, NULL AS requested_at, 'waiting' AS status,
+               proj.slug AS project_slug,
                COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) AS task_external_id,
                f.capacity_wait_since AS wait_since,
                f.capacity_wait_retry_at AS retry_at,
                f.capacity_wait_alert_at AS alert_at,
                f.capacity_wait_phase AS wait_phase,
                f.capacity_wait_provider AS wait_provider,
+               f.capacity_wait_limit_scope AS limit_scope,
+               f.analysis_execution_id,
                f.capacity_wait_reason_code AS reason_code
           FROM task_runtime_facts f
           INNER JOIN tarefas t ON t.id = f.tarefa_id
+          LEFT JOIN projetos_captados proj ON proj.id = t.projeto_id
          WHERE f.capacity_wait_phase = 'plan_review'
            AND f.capacity_wait_reason_code = '${PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE}'
            AND f.terminal_status IS NULL
@@ -735,7 +750,7 @@ export class OrphanCapacityQueueReconciler {
     for (const row of rows) {
       try {
         if (await this.hasCapacityForWait(row)) {
-          if (await this.requeueCapacityWait(row, PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE, 'plan_review_capacity_resumed')) {
+          if (await this.resumePlanReviewWake(row)) {
             result.resumed++
             // Limpa o fact plan_review residual com guarda de fase/motivo e
             // mantém o damping para evitar reavaliação imediata no mesmo ciclo.
@@ -743,6 +758,7 @@ export class OrphanCapacityQueueReconciler {
               `UPDATE task_runtime_facts
                   SET capacity_wait_phase = NULL,
                       capacity_wait_reason_code = NULL,
+                      capacity_wait_limit_scope = NULL,
                       capacity_wait_provider = NULL,
                       capacity_wait_since = NULL,
                       capacity_wait_retry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE),
@@ -781,6 +797,26 @@ export class OrphanCapacityQueueReconciler {
     const isPlanReview = waitPhase === 'plan_review'
     const isReview = waitPhase === 'review'
     const isAnalysis = waitPhase === 'analysis'
+    // postdeploy-bf66d649 / subtarefa 3: espera de revisão de plano com escopo
+    // `project` reavalia pelo MESMO domínio que grava a espera — o contador DEV
+    // global/project (`max_workers_per_project` sobre subtarefas) não modela a
+    // lane plan-review; quem decide é `planReviewProjectCapacityDecision`
+    // (leases vivos phase IN ('review','plan_review') + subtarefas ativas do
+    // projeto). Sem slug resolvido ou sem escopo persistido mantém-se a cadeia
+    // MONITOR abaixo (comportamento histórico).
+    if (isPlanReview && row.limit_scope === 'project' && row.project_slug) {
+      try {
+        // Adapter mínimo: o contrato `PlanReviewLeaseDb.query` aceita
+        // `params?: readonly unknown[]`, enquanto a sobrecarga do mysql2 Pool é
+        // invariante quanto a readonly — sem o wrapper o tsc recusa o Pool.
+        const leaseDb = { query: (sql: string, params?: readonly unknown[]) => this.pool.query(sql, params as never) }
+        const decision = await planReviewProjectCapacityDecision(leaseDb, { projectSlug: String(row.project_slug) })
+        return decision.available
+      } catch (error) {
+        console.warn(`[Motor v3] Falha ao reavaliar vaga do projeto da espera de revisão de plano da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
+        return false
+      }
+    }
     if (row.reason_code === 'global_limit' || row.reason_code === 'project_limit') {
       const [limitRows] = await this.pool.query<Array<RowDataPacket & { chave: string; limite: number | string }>>(
         `SELECT chave, CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite
@@ -1074,6 +1110,123 @@ export class OrphanCapacityQueueReconciler {
       SELECT COUNT(*) AS total
         FROM motor_outbox o
        WHERE o.type = 'TASK_READY_FOR_PROGRAMMING'
+         AND (o.task_id COLLATE utf8mb4_unicode_ci = COALESCE(?, CAST(? AS CHAR CHARACTER SET utf8mb4)) COLLATE utf8mb4_unicode_ci
+           OR o.task_id COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci)
+         AND (
+           o.status = 'pending'
+           OR EXISTS (
+             SELECT 1 FROM motor_message_processing_state mps
+              WHERE mps.message_id COLLATE utf8mb4_unicode_ci = o.message_id COLLATE utf8mb4_unicode_ci
+                AND mps.status = 'processing'
+           )
+         )
+    `, [task.external_id, task.id, task.id])
+    return Number(rows[0]?.total ?? 0) > 0
+  }
+
+  /**
+   * Wake da retomada de uma espera de revisão de plano (postdeploy-bf66d649 /
+   * subtarefa 3): publica `TASK_RESUME_REQUESTED` no outbox roteado ao
+   * TaskCoordinator — NÃO `requeueCapacityWait`, cujo wake hardcoded é
+   * TASK_READY_FOR_PROGRAMMING com executionId sintético (`exec-cooldown-*`) e
+   * cairia em `DevelopmentExecutionConsumer.no_eligible_subtask`. O contrato ST1
+   * exige o MESMO `analysis_execution_id` persistido no fato: a fábrica padrão do
+   * coordinator honra `message.executionId` e o replay do rascunho órfão só casa
+   * quando a identidade bate.
+   *
+   * Fallback sem identity (executionId NULL no fato): mantém-se o comando atual
+   * SOMENTE quando há subtasks (o resume não tem nada a retomar); sem subtasks,
+   * publicar TASK_RESUME_REQUESTED sem executionId criaria mensagem vazia/sem
+   * dono — nesse caso registra alerta durável e devolve false. Dedupe contra um
+   * resume pendente/em processamento no outbox evita tempestade entre ciclos.
+   */
+  private async resumePlanReviewWake(row: LimitWaitRow): Promise<boolean> {
+    const connection = await this.pool.getConnection()
+    try {
+      await connection.beginTransaction()
+      const [taskRows] = await connection.query<Array<RowDataPacket & {
+        id: number; external_id: string | null; paused_at: unknown; terminal_status: unknown
+      }>>(`
+        SELECT t.id, t.external_id, t.paused_at, f.terminal_status
+          FROM tarefas t
+          LEFT JOIN task_runtime_facts f ON f.tarefa_id = t.id
+         WHERE t.id = ?
+         LIMIT 1 FOR UPDATE
+      `, [row.tarefa_id])
+      const task = taskRows[0]
+      if (!task || task.paused_at || task.terminal_status) {
+        await connection.rollback()
+        return false
+      }
+      if (await this.hasPendingResumeCommand(connection, task)) {
+        // Resume já pendente/em processamento para esta tarefa: o próximo ciclo
+        // reavalia level-triggered quando ele consumir ou falhar.
+        await connection.rollback()
+        return false
+      }
+      const executionId = row.analysis_execution_id ? String(row.analysis_execution_id).trim() : ''
+      if (!executionId) {
+        // Sem identity persistida não há retomada válida do draft órfão.
+        // Mantém-se o comando atual apenas se a tarefa JÁ tem subtasks (o resume
+        // não teria nada a retomar); sem subtasks, alerta durável em vez de uma
+        // mensagem vazia — nunca publicar TASK_RESUME_REQUESTED sem dono.
+        const [countRows] = await connection.query<Array<RowDataPacket & { total: number | string }>>(`
+          SELECT COUNT(*) AS total FROM subtarefas WHERE tarefa_id = ? LIMIT 1
+        `, [row.tarefa_id])
+        const hasSubtasks = Number(countRows[0]?.total ?? 0) > 0
+        if (!hasSubtasks) {
+          await connection.rollback()
+          console.warn(`[Motor v3] Espera plan_review da tarefa ${row.task_external_id ?? row.tarefa_id} sem analysis_execution_id e sem subtasks — wake suprimido (alerta registrado)`)
+          await this.record(String(row.task_external_id ?? row.tarefa_id), 'plan_review_resume_suppressed_no_identity', {
+            reasonCode: PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE,
+            taskIdNumeric: row.tarefa_id,
+          })
+          return false
+        }
+      }
+      const taskId = String(task.external_id ?? task.id)
+      const message = createQueueMessage({
+        type: 'TASK_RESUME_REQUESTED',
+        taskId,
+        executionId,
+        payload: {
+          reason: 'orphaned_session_cleanup',
+          recovered: true,
+          waitReason: PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE,
+        },
+      })
+      await insertOutboxMessage(connection, message)
+      await connection.query(
+        `UPDATE motor_execution_wait_queue
+            SET wake_count = wake_count + 1, last_woken_at = NOW()
+          WHERE tarefa_id = ?`,
+        [row.tarefa_id],
+      )
+      await connection.commit()
+      await this.record(taskId, 'plan_review_capacity_resumed', {
+        reasonCode: PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE,
+        messageId: message.messageId,
+        queueStatus: row.status,
+        executionId: executionId || null,
+      })
+      return true
+    } catch (error) {
+      await connection.rollback()
+      throw error
+    } finally {
+      connection.release()
+    }
+  }
+
+  /** Dedupe do resume de plan-review: comando pendente ou em processamento no outbox. */
+  private async hasPendingResumeCommand(
+    connection: PoolConnection,
+    task: { id: number; external_id: string | null },
+  ): Promise<boolean> {
+    const [rows] = await connection.query<Array<RowDataPacket & { total: number | string }>>(`
+      SELECT COUNT(*) AS total
+        FROM motor_outbox o
+       WHERE o.type = 'TASK_RESUME_REQUESTED'
          AND (o.task_id COLLATE utf8mb4_unicode_ci = COALESCE(?, CAST(? AS CHAR CHARACTER SET utf8mb4)) COLLATE utf8mb4_unicode_ci
            OR o.task_id COLLATE utf8mb4_unicode_ci = CAST(? AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci)
          AND (
