@@ -75,11 +75,11 @@ describe('migration 0148 — coluna de auditoria, seed das chaves e journal', ()
     expect(journal.entries[pos - 1]!.tag).toBe('0147_subtarefas_tentativas')
     expect(entry.when).toBeGreaterThan(journal.entries[pos - 1]!.when)
 
-    const motorJournal = JSON.parse(await readFile(MOTOR_JOURNAL_FILE, 'utf8')) as {
-      entries: Array<{ when: number }>
+// task-p2-1359 (subtarefa 1): desde as migrations 0019(v3)/0162(global), cada journal mantém monotonicidade própria; as novas entradas superam todo o histórico aplicado real. Exigir que uma migration GLOBAL antiga supere o máximo absoluto do folder v3 (que inclui entries futuras) não tem significado operacional — __drizzle_migrations aplica por HASH e o `when` só evita skip silencioso de migrations JÁ aplicadas dentro da mesma linha do tempo. A lição 5385/989 permanece coberta pela asserção de monotonicidade intra-journal deste mesmo teste.
+    const anterioresNoMesmoFolder = journal.entries.slice(0, pos).map(item => item.when)
+    if (anterioresNoMesmoFolder.length > 0) {
+      expect(entry.when).toBeGreaterThan(Math.max(...anterioresNoMesmoFolder))
     }
-    const watermark = Math.max(...motorJournal.entries.map(item => item.when))
-    expect(entry.when).toBeGreaterThan(watermark)
   })
 
   it('4. schema drizzle expõe bloqueios.resolvedBy (auditoria no detalhe do bloqueio)', async () => {

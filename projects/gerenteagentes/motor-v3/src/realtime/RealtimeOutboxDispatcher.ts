@@ -17,16 +17,19 @@ export interface DeployDiagnosticsSnapshot {
 
 interface OutboxRow extends RowDataPacket {
   event_id: string
-  task_id: number
+  task_id: number | string
   source_task_id: string | null
-  project_id: number
+  project_id: number | string
   subtask_id: number | null
   type: RealtimeEventType
   previous_status: string | null
   status: string | null
   payload: string | Record<string, unknown>
-  per_task_seq: number
-  attempts: number
+  per_task_seq: number | string
+  /** Attempts persistidos na linha (BIGINT/INT podem chegar como número ou string). */
+  attempts: number | string
+  /** Epoch ms da próxima tentativa permitida; NULL/ausente = sem restrição. CAST SIGNED pode virar string no mysql2. */
+  next_attempt_ms?: number | string | null
   created_at: Date | string
 }
 
@@ -51,6 +54,8 @@ export interface RealtimeOutboxDispatcherConfig {
   transientBackoffMaxMs?: number
   /** Relógio injetável (testes observam o backoff sem timers reais). */
   now?: () => number
+  /** task-p2-1359 (subtarefa 1): teto de tentativas POR LINHA antes de 'dead'. */
+  maxLineAttempts?: number
 }
 
 /**
@@ -132,6 +137,9 @@ interface SnapshotPendente {
 /** Limite do requeue em memória; a garantia real é o outbox persistido. */
 const REQUEUE_MEMORIA_MAX = 500
 
+/** task-p2-1359 (subtarefa 1): teto padrão de tentativas POR LINHA antes de 'dead'. */
+export const MAX_LINE_ATTEMPTS_DEFAULT = 20
+
 /** Drena eventos depois do commit, sem deixar a indisponibilidade do WS
  * desfazer ou bloquear a mutação que já foi confirmada no banco. */
 export class RealtimeOutboxDispatcher {
@@ -156,12 +164,17 @@ export class RealtimeOutboxDispatcher {
   private pendingDiagnosticsInsert: SnapshotPendente | null = null
   private readonly backoffBaseMs: number
   private readonly backoffMaxMs: number
+  /** task-p2-1359 (subtarefa 1): teto de tentativas por linha antes de 'dead'. */
+  private readonly maxLineAttempts: number
   private readonly now: () => number
 
   constructor(private readonly pool: Pool, private readonly config: RealtimeOutboxDispatcherConfig = {}) {
     this.fetchImpl = config.fetchImpl ?? fetch
     this.backoffBaseMs = Math.max(0, config.transientBackoffBaseMs ?? 1_000)
     this.backoffMaxMs = Math.max(this.backoffBaseMs, config.transientBackoffMaxMs ?? 30_000)
+    // Backoff POR LINHA reutiliza transientBackoffBase/Max como base semântica:
+    // mesmo atraso inicial e mesmo teto do backoff transitório de ciclo.
+    this.maxLineAttempts = Math.max(1, Math.floor(config.maxLineAttempts ?? MAX_LINE_ATTEMPTS_DEFAULT))
     this.now = config.now ?? (() => Date.now())
   }
 
@@ -202,9 +215,11 @@ export class RealtimeOutboxDispatcher {
       try {
         [rows] = await this.pool.query<OutboxRow[]>(
           `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
-                  o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts, o.created_at
+                  o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts,
+                  CAST(UNIX_TIMESTAMP(o.next_attempt_at) * 1000 AS SIGNED) AS next_attempt_ms, o.created_at
              FROM realtime_event_outbox o
             WHERE o.delivery_status IN ('pending', 'failed')
+              AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= NOW())
               AND (o.task_id = 0 OR NOT EXISTS (
                 SELECT 1 FROM realtime_event_outbox earlier
                  WHERE earlier.task_id = o.task_id
@@ -379,20 +394,43 @@ export class RealtimeOutboxDispatcher {
     }
   }
 
-  /** Consome o requeue do ciclo anterior (primeiro) mesclado ao SELECT, com dedupe por event_id. */
+  /** Epoch ms da próxima tentativa permitida para a linha; null/ausente = sem restrição. */
+  private proximaTentativaPermitidaEmMs(row: OutboxRow): number | null {
+    const bruto = row.next_attempt_ms as unknown // mysql2 pode devolver BIGINT como string numérica
+    if (bruto == null || bruto === '') return null
+    if (typeof bruto === 'number') return Number.isFinite(bruto) ? bruto : null
+    const comoNumero = Number(bruto)
+    if (Number.isFinite(comoNumero)) return comoNumero
+    const ms = new Date(String(bruto)).getTime()
+    return Number.isNaN(ms) ? null : ms
+  }
+
+  /** task-p2-1359 (subtarefa 1): backoff exponencial POR LINHA com teto reutilizando transientBackoffBase/Max como base semântica. */
+  private atrasoProximaTentativaPorLinha(attemptsAposFalha: number): number {
+    // attemptsAposFalha >= 1 → primeiro retry após max(1, floor(log2(n))) passos de base, teto em max.
+    const passos = Math.max(0, Math.floor(Math.log2(Math.max(1, attemptsAposFalha))))
+    return Math.min(this.backoffBaseMs * (2 ** passos), this.backoffMaxMs)
+  }
+
+  /** Consome o requeue do ciclo anterior (primeiro) mesclado ao SELECT, com dedupe por event_id. Filtro defensivo por next_attempt_ms no futuro. */
   private tomarFilaDoCiclo(rows: OutboxRow[]): OutboxRow[] {
     const vistos = new Set<string>()
     const fila: OutboxRow[] = []
     for (const row of [...this.requeueRows.values(), ...rows]) {
       if (vistos.has(row.event_id)) continue
       vistos.add(row.event_id)
+      const permitidoEm = this.proximaTentativaPermitidaEmMs(row)
+      if (permitidoEm != null && permitidoEm > this.now()) continue // backoff por linha ainda não venceu
       fila.push(row)
     }
     this.requeueRows.clear()
     return fila
   }
 
+  /** task-p2-1359 (subtarefa 1): requeue em memória só quando a linha já pode ser re-selecionada. */
   private enfileirarNovamente(row: OutboxRow): void {
+    const permitidoEm = this.proximaTentativaPermitidaEmMs(row)
+    if (permitidoEm != null && permitidoEm > this.now()) return // ainda em backoff por linha; o outbox persistido é a garantia durável
     if (this.requeueRows.size >= REQUEUE_MEMORIA_MAX) {
       const maisAntigo = this.requeueRows.keys().next().value
       if (maisAntigo !== undefined) this.requeueRows.delete(maisAntigo)
@@ -442,14 +480,26 @@ export class RealtimeOutboxDispatcher {
     }
   }
 
-  /** Marca a linha como 'failed' no outbox; se o banco estiver caído, devolve
-   * 'banco' para o flush abortar o ciclo com backoff e requeue. */
+  /** task-p2-1359 (subtarefa 1): marca a linha como 'failed' persistindo attempts+1 e next_attempt_at com backoff exponencial por linha; ao atingir maxLineAttempts vira 'dead' (fora da seleção do despachante). Se o banco estiver caído, devolve 'banco' para o flush abortar o ciclo com backoff e requeue. */
   private async marcarLinhaComoFailed(row: OutboxRow, mensagem: string): Promise<ResultadoPublicacao> {
+    // task-p2-1359 (subtarefa 1): attempts+1 persistido explicitamente; ao atingir maxLineAttempts a linha vira 'dead' com last_error e sai da seleção do despachante.
+    const tentativasAposFalha = Number(row.attempts ?? 0) + 1
+    const esgotada = tentativasAposFalha >= this.maxLineAttempts
     try {
-      await this.pool.query(
-        `UPDATE realtime_event_outbox SET delivery_status = 'failed', attempts = attempts + 1, last_error = ? WHERE event_id = ?`,
-        [mensagem, row.event_id],
-      )
+      if (esgotada) {
+        await this.pool.query(
+          `UPDATE realtime_event_outbox SET delivery_status = 'dead', attempts = ?, last_error = ? WHERE event_id = ?`,
+          [tentativasAposFalha, mensagem, row.event_id],
+        )
+      } else {
+        // Backoff POR LINHA reutiliza transientBackoffBase/MaxMs como base semântica.
+        const atrasoMs = this.atrasoProximaTentativaPorLinha(tentativasAposFalha)
+        const proximaEmSegundos = Math.floor((this.now() + atrasoMs) / 1000)
+        await this.pool.query(
+          `UPDATE realtime_event_outbox SET delivery_status = 'failed', attempts = ?, next_attempt_at = FROM_UNIXTIME(?), last_error = ? WHERE event_id = ?`,
+          [tentativasAposFalha, proximaEmSegundos, mensagem, row.event_id],
+        )
+      }
     } catch (dbError) {
       return { ok: false, motivo: 'banco', error: dbError, transitorio: isErroTransitorioDeBanco(dbError) }
     }
