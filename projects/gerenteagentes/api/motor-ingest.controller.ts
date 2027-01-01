@@ -86,7 +86,7 @@ const CONTRATO_INGEST = {
         '200': 'external_id já existia — tarefa devolvida sem duplicar ({ created: false, ...tarefa })',
         '400':
           'validação (título ausente, managedProjectId inválido/inativo, tipo fora do enum, external_id > 64); ' +
-          'corpo { statusCode: 400, code: \'VALIDATION_ERROR\', message } — não gera tarefa de detecção automática de erro ' +
+          'corpo { code: \'VALIDATION_ERROR\', message, details } (HTTP 400; sem propriedade statusCode no JSON) — não gera tarefa de detecção automática de erro ' +
           '(falhas inesperadas/infra permanecem sem marcador e reportáveis)',
         '409': 'já existe uma tarefa urgente não terminal no projeto (trava de urgência única)',
         '401': 'token ausente/inválido',
