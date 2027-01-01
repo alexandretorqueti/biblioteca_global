@@ -391,14 +391,31 @@ export class AnalysisSessionRecoveryReconciler {
         return
       } else {
         // Janela draft→materialização: sem parecer persistido não há o que
-        // materializar condicionalmente — registrar e aguardar o caminho
-        // canônico (nunca abrir revisão aqui, nunca anunciar ready sem
-        // subtarefas materializadas).
+        // materializar condicionalmente — registrar a pendência e disparar o
+        // caminho canônico (replay com o MESMO executionId) para evitar que o
+        // draft fique órfão. O TaskCoordinator pula a revisão se houver parecer
+        // e revisa o rascunho se ainda não houver. Nunca anunciar ready aqui
+        // sem subtarefas materializadas.
+        const status = materialization?.status ?? 'unavailable'
         await this.record(task.taskId, 'plan_materialization_pending_recovery', {
           sessionId: row.session_id, executionId,
-          status: materialization?.status ?? 'unavailable',
-          note: 'draft sem parecer persistido — materialização pertence ao caminho canônico de replay (plano-review-3/2488)',
+          status,
+          note: 'draft sem parecer persistido — replay automático enfileirado para o caminho canônico (plano-review-3/2651)',
         })
+        if (this.config.publishTaskResume) {
+          try {
+            await this.config.publishTaskResume(task.taskId, executionId)
+            await this.record(task.taskId, 'plan_materialization_replay_enqueued', {
+              sessionId: row.session_id, executionId, status,
+            })
+          } catch (error) {
+            const message = this.errorMessage(error)
+            console.warn(`[Motor v3] Falha ao enfileirar replay de revisão pós-recuperação ${row.session_id}:`, message)
+            await this.record(task.taskId, 'plan_materialization_replay_failed', {
+              sessionId: row.session_id, executionId, status, error: message,
+            })
+          }
+        }
       }
     } else if (outcome.kind === 'questions') {
       await this.record(task.taskId, 'analysis_recovered_clarification', { sessionId: row.session_id, executionId, questionCount: outcome.questions.length })
