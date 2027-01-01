@@ -50,7 +50,7 @@ import { createAnalystModelChainResolver, createAnalystModelChainPairResolver, l
 import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderModelMismatchAlert.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
-import { buildByStatusPayload, fetchCapacityWaitingTasks } from './status/CapacityWaitVisibility.js'
+import { buildByStatusPayload, fetchCapacityWaitingTasks, withOrphanRunningQueue } from './status/CapacityWaitVisibility.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
@@ -1534,6 +1534,10 @@ async function start() {
       })
       postDeployYieldReconciler.start()
     }
+    // task-p2-1385 subtarefa 5: watchdog de estagnação da sessão pós-deploy.
+    // Ciclo padrão 900_000ms (env MOTOR_POSTDEPLOY_WATCHDOG_INTERVAL_MS), nunca lança;
+    // progresso por activity.fingerprint ⇒ renova heartbeat; >=N ciclos sem mudança
+    // ⇒ restart por estagnação via primitivas canônicas do verifier (abort+purga+re-pend).
     if (postDeployVerifier && !postDeploySessionWatchdog) {
       postDeploySessionWatchdog = new PostDeploySessionWatchdog(pool, postDeployVerifier)
       postDeploySessionWatchdog.start()
@@ -1955,9 +1959,16 @@ async function start() {
         // (capacityWaitQueue/capacityWaitVisible) de "Planejada parada" — sem
         // alterar o status derivado: quem deriva estado continua sendo
         // DerivedTaskStatusResolver.
+        // task-p2-1410 (subtarefa 3): honestidade da fila — subtarefas running
+        // sem lease viva e sem launcher ativo são expostas como "sem dono"
+        // (orphanRunningQueue) em vez de "Em execução" falso. O enriquecimento
+        // é aditivo sobre o payload canônico (buildByStatusPayload permanece a
+        // fonte única do status exibido).
         const capacityWaitQueue = await fetchCapacityWaitingTasks(pool)
+        const byStatusPayload = buildByStatusPayload(executions, capacityWaitQueue)
+        const enrichedByStatusPayload = await withOrphanRunningQueue(byStatusPayload, pool, executions)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(buildByStatusPayload(executions, capacityWaitQueue)))
+        res.end(JSON.stringify(enrichedByStatusPayload))
         return
       }
       
@@ -2549,7 +2560,7 @@ async function stopDurableServices(): Promise<void> {
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
   postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
-  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 2
+  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 5 — watchdog de estagnação pós-deploy
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()

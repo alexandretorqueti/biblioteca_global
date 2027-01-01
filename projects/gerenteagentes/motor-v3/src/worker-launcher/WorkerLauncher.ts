@@ -2558,10 +2558,26 @@ async function isDeliveredCommittedBase(context: PrimitiveContext, response = ''
  * ensinado por outra").
  *
  * Reconhecimento conservador, cumulativo: (1) branch do workspace vinculada a
- * esta subtarefa (`-<subtaskId>-`); (2) base é ancestral de HEAD (histórico
- * linear, sem sync importado); (3) TODO commit em base..HEAD segue a convenção
- * de entrega do motor PARA ESTA subtarefa (`motor-v3: tarefa ..., subtarefa
- * <id>`). Qualquer commit fora da convenção fecha a porta; falha de git também.
+ * esta subtarefa (`-<subtaskId>-`); (2) base é ancestral de HEAD; (3) TODO commit
+ * não-merge na **linha first-parent** da branch segue a convenção de entrega do
+ * motor PARA ESTA subtarefa.
+ *
+ * Endereçamento 5510 (subtarefa 2645, task-p2-1463) — duas correções na porta:
+ * - a faixa é percorrida por `--first-parent --no-merges`: o reaproveitamento do
+ *   worktree (FF da branch dev para o tip da integração) faz merges de SYNC
+ *   entrarem na faixa full-history com commits de OUTRAS tarefas pelo segundo
+ *   parent; isso é pano de fundo importado, exatamente o que a doc original
+ *   queria excluir («histórico linear, sem sync importado») — na leitura ampla,
+ *   um DEV correto jamais passaria depois de qualquer sync na base..HEAD.
+ *   Commits não-merge na linha da branch fora da convenção continuam fechando a
+ *   porta (teste negativo do 5379 preservado).
+ * - a entrega é reconhecida por `subtarefa <id>` OU `subtarefa <seq>`: a
+ *   convenção canônica do Motor (`GitVerificationIntegrator`) e o briefing do DEV
+ *   (NUMSUBTAREFA) escrevem o **seq** da subtarefa na tarefa, nunca o id
+ *   bancário; casar só pelo id fechava a porta (b) que o próprio re-brief
+ *   corretivo ensina — assinatura da família «ensinado por uma porta, cobrado
+ *   por outra». Sem `subtaskSeq` no contexto, comportamento histórico (só id).
+ * Qualquer commit fora da convenção fecha a porta; falha de git também.
  */
 async function isRescuedDeliveryOnBranch(context: PrimitiveContext, head: string, base: string): Promise<boolean> {
   if (!context.subtaskId || !context.branchName) return false
@@ -2574,12 +2590,14 @@ async function isRescuedDeliveryOnBranch(context: PrimitiveContext, head: string
     })
     const { stdout: rangeOut } = await execFileAsync(
       'git',
-      ['log', '--format=%s', `${base}..${head}`],
+      ['log', '--first-parent', '--no-merges', '--format=%s', `${base}..${head}`],
       { cwd: context.worktreePath, maxBuffer: DIAGNOSTIC_LIMIT },
     )
     const subjects = rangeOut.split('\n').map(line => line.trim()).filter(Boolean)
     if (subjects.length === 0) return false
-    const deliveryRe = new RegExp(`^motor-v3: tarefa .*, subtarefa ${context.subtaskId}(?:\\D|$)`)
+    const numbers = [...new Set([context.subtaskId, context.subtaskSeq]
+      .filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0))]
+    const deliveryRe = new RegExp(`^motor-v3: tarefa .*, subtarefa (?:${numbers.join('|')})(?:\\D|$)`)
     return subjects.every(subject => deliveryRe.test(subject))
   } catch {
     return false

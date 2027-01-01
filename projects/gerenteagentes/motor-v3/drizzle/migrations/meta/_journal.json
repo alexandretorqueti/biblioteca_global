@@ -148,6 +148,13 @@
       "when": 1798724467000,
       "tag": "0019_realtime_outbox_dead_backoff",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "5",
+      "when": 1798724467001,
+      "tag": "0020_remediate_realtime_event_outbox_dead_letter",
+      "breakpoints": true
     }
   ]
 }
