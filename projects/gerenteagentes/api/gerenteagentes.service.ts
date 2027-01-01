@@ -1109,10 +1109,18 @@ export class GerenteAgentesService {
     const slug = String(projetoAtual.slug ?? '');
     const externalIdSetup = `${SETUP_TASK_PREFIX}${slug}`;
 
-    // (2) Tarefa canônica de setup (audita só existe quando id>0).
+    // (2) Tarefa canônica de setup (audita só existe quando id>0). Busca
+    // SOMENTE por `tarefas.external_id` (coluna única), alinhada com o
+    // reconciliador canônico motor-v3/src/setup/SetupCompletionConsumer.ts
+    // (`WHERE t.external_id = ? LIMIT 1`). NÃO filtrar por projetoId:
+    // as tarefas `setup-<slug>` são gravadas no executor `projeto_id=1`
+    // (biblioteca-global — ver docs/SETUP-STANDALONE-FORA-BIBLIOTECA.md §5 e
+    // a migração 0099 do contexto da task-p2-1429), nunca no projeto alvo;
+    // com o filtro por projetoId a rota não encontrava a tarefa para nenhum
+    // dos projetos reais em produção (postdeploy task-p2-1429).
     const tarefaSetupRows = await db.select({ id: tarefas.id })
       .from(tarefas)
-      .where(and(eq(tarefas.projetoId, Number(projetoId)), eq(tarefas.externalId, externalIdSetup)))
+      .where(eq(tarefas.externalId, externalIdSetup))
       .limit(1);
     const tarefaSetupDbId = Number(tarefaSetupRows[0]?.id ?? 0);
 
@@ -1199,6 +1207,16 @@ export class GerenteAgentesService {
         // Liberação das retidas — critério exato de releaseProjectTasksAfterSetup:
         // auto_start=1, external_id não-nulo e ≠ setup-<slug>, bloqueio ABERTO
         // 'setup_not_verified:%'. Nunca resolve bloqueios de outros motivos.
+        // AUDITORIA (postdeploy task-p2-1429): o filtro `tarefas.projeto_id = :
+        // projetoAlvo` AQUI É CORRETO e NÃO é a mesma classe do bug da busca
+        // canônica acima. As retidas são as TAREFAS DE TRABALHO DO PRÓPRIO
+        // PROJETO ALVO (que vivem no banco `projeto_<id>` do alvo), gravadas com
+        // projeto_id = id do projeto alvo; quem vive em outro executor é só a
+        // tarefa `setup-<slug>`. Espelho textual: motor-v3/src/coordinator/
+        // MySqlTaskCoordinatorRepository.ts `releaseProjectTasksAfterSetup`
+        // (`WHERE t.projeto_id = ? AND ... block_reason LIKE 'setup_not_'
+        // 'verified:%'`). Mudar este filtro sem evidência contrária quebraria a
+        // liberação para todo projeto monorepo/legado.
         const retidasRows = await tx.select({ id: tarefas.id, externalId: tarefas.externalId })
           .from(tarefas)
           .where(and(

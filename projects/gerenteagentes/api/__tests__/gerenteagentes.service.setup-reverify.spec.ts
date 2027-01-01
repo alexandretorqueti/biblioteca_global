@@ -21,6 +21,8 @@
  * temporários (mkdtemp), que é a "prova de fogueira" do artefato.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { MySqlDialect } from 'drizzle-orm/mysql-core';
+import type { SQL } from 'drizzle-orm';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,8 +86,34 @@ interface EstadoOpts {
   setupEvidence?: Record<string, unknown> | null;
   /** undefined ⇒ config standalone default; null ⇒ linha inexistente. */
   configRow?: Record<string, unknown> | null;
+  /** undefined ⇒ tarefa setup gravada no executor projeto_id=1; null ⇒ inexistente. */
+  tarefaSetup?: { id: number; projetoId: number; externalId: string } | null;
   resultadoSubtarefa?: string | null;
   retidasRows?: Array<{ id: number; externalId: string | null }>;
+}
+
+const DIALECT = new MySqlDialect();
+
+function filtrarTarefasPorWhere(
+  rows: Array<{ id: number; projetoId: number; externalId: string }>,
+  whereCond: unknown,
+): Array<{ id: number }> {
+  if (!whereCond) return rows.map((r) => ({ id: r.id }));
+  const { sql, params } = DIALECT.sqlToQuery(whereCond as SQL);
+  const colunas: Array<'projeto_id' | 'external_id'> = [];
+  const regex = /`(projeto_id|external_id)`\s*=\s*\?/g;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(sql)) !== null) {
+    colunas.push(m[1] as 'projeto_id' | 'external_id');
+  }
+  return rows
+    .filter((row) => colunas.every((col, idx) => {
+      const val = params[idx];
+      if (col === 'projeto_id') return Number(row.projetoId) === Number(val);
+      if (col === 'external_id') return row.externalId === String(val);
+      return true;
+    }))
+    .map((r) => ({ id: r.id }));
 }
 
 function montarCenario(estado: EstadoOpts) {
@@ -97,7 +125,11 @@ function montarCenario(estado: EstadoOpts) {
     insertsChats: [] as Array<Record<string, unknown>>,
   };
 
-  const resolveForaTx = (table: unknown): unknown[] => {
+  const tarefasDb = estado.tarefaSetup === null
+    ? []
+    : [estado.tarefaSetup ?? { id: TAREFA_SETUP_ID, projetoId: 1, externalId: `setup-${SLUG}` }];
+
+  const resolveForaTx = (table: unknown, whereCond: unknown): unknown[] => {
     if (table === projetosCaptados) {
       return [{
         id: PROJETO_ID,
@@ -112,7 +144,7 @@ function montarCenario(estado: EstadoOpts) {
       if (estado.configRow === null) return [];
       return [estado.configRow ?? { projectLayout: 'standalone', deployKind: 'manual', repoPath: repoStandalone }];
     }
-    if (table === tarefas) return [{ id: TAREFA_SETUP_ID }];
+    if (table === tarefas) return filtrarTarefasPorWhere(tarefasDb, whereCond);
     if (table === subtarefas) {
       return estado.resultadoSubtarefa != null ? [{ resultado: estado.resultadoSubtarefa }] : [];
     }
@@ -120,17 +152,18 @@ function montarCenario(estado: EstadoOpts) {
   };
 
   // Cadeia thenable (drizzle executável): select().from(T).where().limit()/orderBy()
-  // — resolve por tabela, igual ao padrão das specs irmãs do diretório.
-  const makeChain = (resolve: (table: unknown) => unknown[]) => {
+  // — resolve por tabela respeitando o WHERE em `tarefas`.
+  const makeChain = (resolve: (table: unknown, whereCond: unknown) => unknown[]) => {
     const chain: Record<string, unknown> = {};
     let currentTable: unknown = null;
+    let currentWhere: unknown = null;
     chain.select = vi.fn(() => chain);
     chain.from = vi.fn((table: unknown) => { currentTable = table; return chain; });
-    chain.where = vi.fn(() => chain);
+    chain.where = vi.fn((cond: unknown) => { currentWhere = cond; return chain; });
     chain.orderBy = vi.fn(() => chain);
     chain.limit = vi.fn(() => chain);
     chain.then = (onFulfilled?: (rows: unknown[]) => unknown, onRejected?: (err: unknown) => unknown) =>
-      Promise.resolve(resolve(currentTable)).then(onFulfilled, onRejected);
+      Promise.resolve(resolve(currentTable, currentWhere)).then(onFulfilled, onRejected);
     return chain;
   };
 
@@ -373,5 +406,32 @@ describe('reverifyProjectSetup — rota oficial POST /projetos/:id/setup/reverif
     const resposta = await chamar();
     expect(resposta.setupStatus).toBe('failed');
     expect(resposta.reasons?.join('\n')).toContain('repo_path do projeto ausente');
+  });
+
+  it('regressão postdeploy task-p2-1429: tarefa setup-<slug> em projeto_id=1 (executor) é encontrada para projeto alvo id=19', async () => {
+    const { capturas, chamar } = montarCenario({
+      setupStatus: 'failed',
+      tarefaSetup: { id: TAREFA_SETUP_ID, projetoId: 1, externalId: `setup-${SLUG}` },
+      resultadoSubtarefa: `Setup concluído:\n${EVIDENCIA_STANDALONE_OK}\n::DONE::`,
+    });
+    const resposta = await chamar(PROJETO_ID);
+    expect(resposta.setupStatus).toBe('verified');
+    const evento = capturas.insertsEventos.find((e) => e.evento === 'setup_reverified');
+    expect(evento).toBeDefined();
+    expect(evento?.tarefaId).toBe(TAREFA_SETUP_ID);
+  });
+
+  it('tarefa setup-<slug> ausente → failed com razão explícita "não encontrada"', async () => {
+    const { capturas, chamar } = montarCenario({
+      setupStatus: 'failed',
+      tarefaSetup: null,
+      resultadoSubtarefa: EVIDENCIA_STANDALONE_OK,
+    });
+    const resposta = await chamar(PROJETO_ID);
+    expect(resposta.setupStatus).toBe('failed');
+    expect(resposta.reasons?.join('\n')).toContain(
+      `tarefa setup canônica 'setup-${SLUG}' não encontrada para o projeto ${PROJETO_ID}`,
+    );
+    expect(capturas.insertsEventos).toHaveLength(0);
   });
 });
