@@ -117,7 +117,7 @@ describe('WorkerLauncher — binding de this em abortSession (regressão pós-de
     expect(releaseLocalOwnership).toHaveBeenCalledWith('rt-binding-prev')
   })
 
-  it('(b) trava da classe de bug: chamada desanexada de WorkerConsoleAdapter.abortSession lança TypeError; chamada de membro funciona', async () => {
+  it('(b) trava da classe de bug: chamada desanexada de WorkerConsoleAdapter.abortSession é segura (arrow property) e chamada de membro funciona', async () => {
     const innerConsole = {
       abortSession: vi.fn(async () => ({ aborted: true })),
     }
@@ -127,8 +127,11 @@ describe('WorkerLauncher — binding de this em abortSession (regressão pós-de
     await expect(adapter.abortSession('rt-ok')).resolves.toEqual({ aborted: true })
     expect(innerConsole.abortSession).toHaveBeenCalledTimes(1)
 
-    // Chamada desanexada perde `this` em ESM strict e lança TypeError:
+    // pós-2674: `abortSession` é arrow property — desanexar preserva o binding
+    // de `this` e não lança TypeError (a trava real do launcher é o `.call(api)`
+    // genérico, coberto por (a1)/(a2) com stub de classe que acessa `this`).
     const detached = adapter.abortSession
-    await expect(detached('rt-fail')).rejects.toThrow(TypeError)
+    await expect(detached('rt-detached')).resolves.toEqual({ aborted: true })
+    expect(innerConsole.abortSession).toHaveBeenCalledTimes(2)
   })
 })

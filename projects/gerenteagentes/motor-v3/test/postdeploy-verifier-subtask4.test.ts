@@ -185,6 +185,19 @@ function createMockPool(state: MockState) {
         return [{ affectedRows: 1 }]
       }
 
+      // Reagendamento running→pending (handoff seguro de sessão viva):
+      if (
+        sqlLower.includes('update motor_postdeploy_verifications')
+        && sqlLower.includes("set status = 'pending'")
+      ) {
+        const p = (params ?? []) as string[]
+        const batchId = p[p.length - 1]
+        const existing = state.verifications.find(v => v.batch_id === batchId)
+        if (!existing || existing.status !== 'running') return [{ affectedRows: 0 }]
+        existing.status = 'pending'
+        return [{ affectedRows: 1 }]
+      }
+
       // persistVerification (ON DUPLICATE KEY UPDATE)
       if (sqlLower.includes('insert into motor_postdeploy_verifications') && sqlLower.includes('on duplicate key update')) {
         const [batchId, status, verdictJson, retryCount] = params as [string, string, string | null, number]
@@ -618,5 +631,41 @@ describe('Subtarefa 4 — failureSignature: extensão aditiva não muda assinatu
     // Unknown
     expect(classifyFailureSignature({ text: 'O programador encerrou sem o marcador ::DONE::' })).toBe('unknown')
     expect(classifyFailureSignature({})).toBe('unknown')
+  })
+})
+
+describe('PostDeployVerifier — sessionHandedOff=true (subtarefa 2)', () => {
+  it('não grava veredito nem consome retry_count, mantém verificação pending e reagenda via outbox', async () => {
+    const state = createState()
+    const { verifier } = createMocks(state, {
+      success: false,
+      sessionHandedOff: true,
+      attempts: 1,
+      model: 'monitor-model',
+      error: 'Sessão anterior com run ativo; retomada transferida ao reconciliador',
+      response: 'VEREDITO: INCONCLUSIVO',
+    })
+
+    await verifier.handle(createSuccessMessage('batch-handoff-1'))
+
+    const eventNames = state.records.map(r => r.evento)
+    expect(eventNames).toContain('postdeploy_verification_handed_off')
+    expect(eventNames).not.toContain('postdeploy_physical_wall')
+    expect(eventNames).not.toContain('postdeploy_inconclusivo_rescheduled')
+    expect(eventNames).not.toContain('postdeploy_inconclusivo_notified')
+    expect(eventNames).not.toContain('postdeploy_consistente')
+    expect(eventNames).not.toContain('postdeploy_correction_task_created')
+
+    const verification = state.verifications.find(v => v.batch_id === 'batch-handoff-1')
+    expect(verification?.status).toBe('pending')
+    expect(verification?.verdict_json).toBeNull()
+    expect(verification?.retry_count).toBe(0)
+
+    expect(state.outboxInserts).toHaveLength(1)
+    expect(state.outboxInserts[0].payload).toMatchObject({
+      batchId: 'batch-handoff-1',
+      retry: true,
+      sessionHandedOff: true,
+    })
   })
 })

@@ -95,8 +95,10 @@ describe('AgentSessionRegistry — unit (connection/pool fake)', () => {
     expect(sql).toContain("status='closed'")
     expect(sql).toContain('closed_at=NOW()')
     expect(sql).toContain('close_reason=?')
+    expect(sql).toContain('last_failure_signature=?')
     expect(calls[0]!.params).toEqual([
       `${SUPERSEDED_BY_PREFIX}${successorKey}`,
+      'superseded_neutral',
       2109,
       'development',
       successorKey,
