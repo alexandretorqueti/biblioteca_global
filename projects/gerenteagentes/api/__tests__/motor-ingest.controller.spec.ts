@@ -97,12 +97,22 @@ describe('MotorIngestController — POST /gerenteagentes/motor/tarefas', () => {
     const criarTarefa = vi.fn();
     const { instance, res } = controllerComService(criarTarefa);
 
-    await expect(instance.criarTarefa(res as never, { titulo: 'T' })).rejects.toBeInstanceOf(
-      BadRequestException,
-    );
+    await expect(instance.criarTarefa(res as never, { titulo: 'T' })).rejects.toMatchObject({
+      constructor: BadRequestException,
+      response: {
+        code: 'VALIDATION_ERROR',
+        message: 'managedProjectId inválido: informe o id de projetos_captados',
+      },
+    });
     await expect(
       instance.criarTarefa(res as never, { managedProjectId: 'abc' as unknown as number, titulo: 'T' }),
-    ).rejects.toThrow('managedProjectId inválido');
+    ).rejects.toMatchObject({
+      constructor: BadRequestException,
+      response: {
+        code: 'VALIDATION_ERROR',
+        message: 'managedProjectId inválido: informe o id de projetos_captados',
+      },
+    });
     expect(criarTarefa).not.toHaveBeenCalled();
   });
 
@@ -116,7 +126,13 @@ describe('MotorIngestController — POST /gerenteagentes/motor/tarefas', () => {
         titulo: 'T',
         tipo: 'deploy',
       }),
-    ).rejects.toThrow(/desenvolvimento, automacao, verificacao/);
+    ).rejects.toMatchObject({
+      constructor: BadRequestException,
+      response: {
+        code: 'VALIDATION_ERROR',
+        message: 'tipo inválido: use um de desenvolvimento, automacao, verificacao',
+      },
+    });
     expect(criarTarefa).not.toHaveBeenCalled();
 
     await instance.criarTarefa(res as never, {
