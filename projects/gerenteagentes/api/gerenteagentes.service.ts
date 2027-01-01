@@ -2933,7 +2933,7 @@ export class GerenteAgentesService {
     // Para cada tarefa, busca o status calculado pelo motor
     const tarefasComStatus = await Promise.all(
       tarefasLista.map(async (tarefa) => {
-        const motorId = tarefa.externalId || `task-${tarefa.id}`;
+        const motorId = tarefa.externalId || String(tarefa.id);
         try {
           // Chama o endpoint do motor que retorna status calculado
           const resp = await this.motorRequest(
@@ -3172,7 +3172,9 @@ export class GerenteAgentesService {
     // ── Ponte com o motor de execução ────────────────────────────────────────
     // Play é uma ação única: para tarefa pausada, primeiro remove a pausa e
     // deixa o Motor retomar o ciclo; para as demais, enfileira normalmente.
-    const motorId = tarefa.externalId || `task-biblioteca-${tarefa.id}`;
+    // Tarefa 1389 (irmão 3): id canônico numérico em vez do prefixo sintético `task-biblioteca-`.
+    // O consumidor casa external_id ou CAST(id AS CHAR); o parâmetro cru nunca casaria com NULL de external_id.
+    const motorId = tarefa.externalId || String(tarefa.id);
     const estavaPausada = Boolean(tarefa.pausedAt);
     const startPath = tarefa.pausedAt || this.motorVersao === 'v3'
       ? `/api/motor/task/${encodeURIComponent(motorId)}/resume`
@@ -4322,7 +4324,7 @@ export class GerenteAgentesService {
       await tx.update(taskRuntimeFacts)
         .set({ clarificationPendingAt: null, updatedAt: new Date() })
         .where(eq(taskRuntimeFacts.tarefaId, tarefaId));
-      const motorId = tarefa.externalId || `task-${tarefa.id}`;
+      const motorId = tarefa.externalId || String(tarefa.id);
       if (ultima?.role === 'analyst') {
         const messageId = randomUUID();
         await tx.insert(motorOutbox).values({
@@ -4546,7 +4548,7 @@ export class GerenteAgentesService {
     const db = await this.dbDoMotor();
     const [tarefa] = await db.select().from(tarefas).where(eq(tarefas.id, tarefaId)).limit(1);
     if (!tarefa) throw new NotFoundException('Tarefa não encontrada');
-    const motorId = tarefa.externalId || `task-${tarefa.id}`;
+    const motorId = tarefa.externalId || String(tarefa.id);
     const messageId = randomUUID();
     await db.insert(motorOutbox).values({
       messageId,
@@ -7061,8 +7063,9 @@ export class GerenteAgentesService {
     // Resolver repoPath para a raiz do repositório
     const { repoRoot, projectSubdir } = await this.resolverRepoRootESubdir(config.repoPath);
 
-    // Branch de integração: convenção motor-v3-work/integration-<externalId>
-    const taskIdentifier = tarefa.externalId || `task-${tarefaId}`;
+    // Branch de integração: convenção motor-v3-work/integration-<identificador canônico>.
+    // Tarefa 1389 (irmão 3): fallback numérico em vez do prefixo sintético `task-` — o id canônico é sempre o numérico.
+    const taskIdentifier = tarefa.externalId || String(tarefaId);
     const integrationBranch = `motor-v3-work/integration-${taskIdentifier}`;
     const baseBranch = 'base-desenvolvimento';
 
