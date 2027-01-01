@@ -34,6 +34,11 @@ describe('postDeployCommitSessionLookup', () => {
       expect(POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL).toContain(
         "COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, ''))",
       )
+      // Guarda canônica (subtarefa 4/R3, teste (c.3)): nunca adotar candidato em
+      // claim em andamento (intent-lease viva) — quem decide a corrida é o CAS.
+      expect(POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL).toContain(
+        '(pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())',
+      )
       expect(POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL).toContain('ORDER BY pv.updated_at DESC, pv.batch_id DESC')
     })
   })

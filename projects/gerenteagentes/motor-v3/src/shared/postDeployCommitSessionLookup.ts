@@ -79,6 +79,15 @@ export interface FindPostDeploySessionsByCommitInput {
  * Consulta SQL explícita (sem `SELECT *`) para localizar sessões pós-deploy
  * anteriores do mesmo `expected_commit`, excluindo o `batch_id` corrente e
  * ordenando por recência.
+ *
+ * Guarda canônica (mesma disciplina de `CREMATION_NO_LIVE_OWNER_SQL` e dos
+ * scans de retomada — subtarefa 4/R3, teste (c.3)): linhas com **lease de
+ * intenção viva** (`intent_lease_expires_at > NOW()`, migration 0142) estão em
+ * CLAIM EM ANDAMENTO — outro processo está exatamente agora criando/registrando
+ * a sessão delas. Adotá-las como candidato abriria uma segunda sessão em
+ * paralelo à claimed ou re-pendenciaria linha de dono vivo; quem decide a
+ * corrida claim×gate é SEMPRE o próprio CAS. Por isso o lookup as exclui:
+ * candidato só existe quando não há intenção vigente.
  */
 export const POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL = `SELECT
   pv.batch_id AS batch_id,
@@ -92,6 +101,7 @@ INNER JOIN deploy_batches db ON db.batch_id = pv.batch_id
 WHERE db.expected_commit = ?
   AND pv.batch_id <> ?
   AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
+  AND (pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())
 ORDER BY pv.updated_at DESC, pv.batch_id DESC`
 
 interface RawLookupRow {
