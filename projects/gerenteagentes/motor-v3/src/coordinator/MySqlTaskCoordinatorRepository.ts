@@ -1,5 +1,5 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
-import type { AnalysisClaimResult, AnalysisExecutionLeaseRepository, TaskCoordinatorRepository, TaskLifecycleStatus, TaskSnapshot, TaskDependencySnapshot, CapacityWaitProjection } from './TaskCoordinator.js'
+import type { AnalysisClaimResult, AnalysisExecutionLeaseRepository, PendingPlanDraftSnapshot, TaskCoordinatorRepository, TaskLifecycleStatus, TaskSnapshot, TaskDependencySnapshot, CapacityWaitProjection } from './TaskCoordinator.js'
 import type { AnalysisOutcome, PlannedSubtask, CompletionKind } from '../analysis/AnalystReply.js'
 import {
   insertClarificationCheckpoint,
@@ -1233,6 +1233,35 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
       materializadoEm: row.materializado_em != null,
       consumidoEm: row.consumido_em != null,
     }
+  }
+
+  /**
+   * postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2) — leitura do plano
+   * persistido do DRAFT ÓRFÃO de UMA execução para o replay da retomada:
+   * `veredito/materializado_em/consumido_em` NULL e `plano_do_analista`
+   * íntegro. Retorna `null` em toda situação sem rascunho utilizável (ausente,
+   * já consumido ou JSON ilegível/vazio) — o TaskCoordinator cai então na
+   * análise completa do zero com evento durável de fallback.
+   */
+  async getPendingPlanDraft(taskId: string, executionId: string): Promise<PendingPlanDraftSnapshot | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { plano_do_analista: unknown }>>(
+      `SELECT r.plano_do_analista
+         FROM task_plan_reviews r
+         INNER JOIN tarefas t ON t.id = r.tarefa_id
+        WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+          AND r.analysis_execution_id = ?
+          AND r.veredito IS NULL
+          AND r.materializado_em IS NULL
+          AND r.consumido_em IS NULL
+        LIMIT 1`,
+      [taskId, taskId, executionId],
+    )
+    const row = rows[0]
+    if (!row) return null
+    // parseJsonColumn tolera string JSON e objeto nativo; null ⇒ ilegível/sem objeto.
+    const plan = parseJsonColumn(row.plano_do_analista)
+    if (plan == null || normalizePlanSubtasks(plan).length === 0) return null
+    return { plan }
   }
 
   /**
