@@ -1,24 +1,19 @@
 // @vitest-environment node
 /**
- * task-p2-1429 (subtarefa 4/2539) — E2E simulado do botão 'Iniciar
- * Desenvolvimento' em projeto STANDALONE já verified (case painel, id=19):
+ * Testes de regressão — botão 'Iniciar Desenvolvimento' em projeto STANDALONE
+ * e preservação do caminho MONOREPO, com fixtures realistas de produção
+ * (projeto real `painel`, id=19: plataformaProjetoId=null, agenteId=18,
+ * zero linhas com external_id='setup-painel').
  *
- * - caminho idempotente confirmado: plataformaProjetoId presente +
- *   setup_status='verified' → dispararMissaoSetup NÃO reabre missão, NÃO cria
- *   tarefa setup- duplicada, NÃO enfileira no motor e NÃO exige
- *   provisionamento/ambiente da biblioteca; a geração ativa é reutilizada;
- * - nenhum INSERT fora de geracoes_projeto (sem linha de deploy/ambiente);
- * - primeiro clique em standalone pending: setup vai para o próprio projeto
- *   (executor = projeto, nunca biblioteca-global) e o provisionamento do core
- *   não é invocado no caminho já provisionado;
- * - comportamento confirmado (sem lacuna a corrigir): verified sem geração
- *   ativa cria a geração com INSERT real (nova:true honesto) e verified com
- *   geração ativa reutiliza sem duplicar — iniciarDesenvolvimento/
- *   iniciarGeracaoProjeto não assumem monorepo nesse caminho.
- *
- * A outra metade do E2E (banco mysql2 fake + repo git temporário real +
- * preflight do ConsoleAnalystRunner + gate de despacho) vive em
- * projects/gerenteagentes/motor-v3/test/setup/setup-standalone-e2e-flow.test.ts.
+ * Cenários cobertos:
+ * 1. verified + plataformaProjetoId=null + sem tarefa setup- (estado real):
+ *    setup_status NÃO rebaixa para 'queued', nenhum INSERT em tarefas,
+ *    nenhum enqueue, provisionProject NÃO invocado, plataformaProjetoId=null;
+ * 2. verified + tarefa setup- existente: idempotente (retorna missao nova:false);
+ * 3. standalone pending sem plataformaProjetoId: sem provisionamento,
+ *    tarefa criada no próprio projeto, enqueue único;
+ * 4. monorepo pending sem plataformaProjetoId: provisionProject é chamado
+ *    (preservação do fluxo monorepo).
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -32,22 +27,22 @@ import {
 
 const PROJETO_RESUMO = { id: 19, slug: 'painel', nome: 'Painel', descricao: 'Painel standalone', especificacao: '' };
 
-const PROJETO_CAPTADO = {
+const PROJETO_CAPTADO_BASE = {
   id: 19,
   slug: 'painel',
   nome: 'Painel',
   descricao: 'Painel standalone fora da biblioteca.',
   especificacao: 'Especificação.',
   setupStatus: 'verified',
-  plataformaProjetoId: 900,
-  agenteId: 7,
+  plataformaProjetoId: null as number | null,
+  agenteId: 18,
   contatoId: null,
 };
 
 const CONFIG_STANDALONE = {
   projetoId: 19,
   projectLayout: 'standalone',
-  repoPath: '/data/workspace/projects/painel',
+  repoPath: '/data/workspace/projects/codigofonte/painel/',
   branchTrabalho: 'main',
   gitRemote: 'git@github.com:global/painel.git',
   buildCommand: 'npm run build',
@@ -55,8 +50,19 @@ const CONFIG_STANDALONE = {
   deployKind: 'manual',
 };
 
+const CONFIG_MONOREPO = {
+  projetoId: 19,
+  projectLayout: 'monorepo',
+  repoPath: '/data/workspace/projects/codigofonte/biblioteca-global/',
+  branchTrabalho: 'base-desenvolvimento',
+  gitRemote: 'git@github.com:global/biblioteca-global.git',
+  buildCommand: 'npm run build',
+  unitTestCommand: 'npm test',
+  deployKind: 'blue-green',
+};
+
 interface Estado {
-  setupStatus: string;
+  projetoCaptado: typeof PROJETO_CAPTADO_BASE;
   motorConfigRows: Array<Record<string, unknown>>;
   tarefasRows: Array<Record<string, unknown>>;
   geracoesAtivas: Array<Record<string, unknown>>;
@@ -71,7 +77,7 @@ interface Estado {
  */
 function criarDbFake(estado: Estado) {
   const resolveRows = (table: unknown, projection?: Record<string, unknown> | null): unknown[] => {
-    if (table === projetosCaptados) return [PROJETO_CAPTADO];
+    if (table === projetosCaptados) return [estado.projetoCaptado];
     if (table === projetoMotorConfig) return estado.motorConfigRows;
     if (table === tarefas) return estado.tarefasRows;
     if (table === geracoesProjeto) {
@@ -122,11 +128,16 @@ function criarDbFake(estado: Estado) {
   return db as never;
 }
 
-function criarService(estado: Estado) {
+function criarService(
+  estado: Estado,
+  opts?: { provisionImpl?: () => Promise<Record<string, unknown>> },
+) {
   const db = criarDbFake(estado);
-  const provisionProject = vi.fn(async () => {
-    throw new Error('provisionProject NÃO deve ser chamado em projeto já provisionado (standalone verified)');
-  });
+  const provisionProject = vi.fn(
+    opts?.provisionImpl ?? (async () => {
+      throw new Error('provisionProject NÃO deve ser chamado em projeto standalone');
+    }),
+  );
   const service = new GerenteAgentesService(
     { obter: async () => db } as never,
     {} as never,
@@ -143,85 +154,92 @@ function criarService(estado: Estado) {
   return { service, enqueues, provisionProject };
 }
 
-describe('E2E simulado — Iniciar Desenvolvimento em standalone verified (task-p2-1429/2539)', () => {
+describe('Regressão — Iniciar Desenvolvimento em standalone (fixtures reais de produção)', () => {
   let estado: Estado;
 
   beforeEach(() => {
     vi.clearAllMocks();
     estado = {
-      setupStatus: 'verified',
+      projetoCaptado: { ...PROJETO_CAPTADO_BASE },
       motorConfigRows: [{ ...CONFIG_STANDALONE }],
-      tarefasRows: [{ id: 501, externalId: 'setup-painel', projetoId: 19 }],
+      tarefasRows: [],
       geracoesAtivas: [{ id: 77, status: 'awaiting_approval' }],
       updates: [],
       inserts: [],
     };
-    (PROJETO_CAPTADO as { setupStatus: string }).setupStatus = 'verified';
   });
 
-  it('clique em verified-standalone com geração ativa: sem tarefa nova, sem enqueue, sem provisionamento, sem linha de ambiente', async () => {
+  it('(1) verified + plataformaProjetoId NULL + sem tarefa setup- (produção): não rebaixa setup_status, não insere tarefa, não enfileira, não provisiona', async () => {
     const { service, enqueues, provisionProject } = criarService(estado);
 
     const resultado = await service.iniciarDesenvolvimento(
       PROJETO_RESUMO as never,
-      PROJETO_CAPTADO.id,
+      estado.projetoCaptado.id,
       'alexandre@global.com',
     );
 
-    expect(resultado).toMatchObject({
-      plataformaProjetoId: 900,
-      missao: { tarefaId: 501, motorId: 'setup-painel', nova: false },
-      geracao: { geracaoId: 77, nova: false },
-    });
-    // Nenhum INSERT de tarefa de setup nem de geração; nada de deploy/ambiente.
-    expect(estado.inserts).toHaveLength(0);
-    // Missão não reaberta: nenhum enqueue no motor e nenhum UPDATE de setup.
-    expect(enqueues).toHaveLength(0);
+    expect(resultado.plataformaProjetoId).toBeNull();
+    expect((resultado as { missao?: unknown }).missao).toBeUndefined();
+    expect(resultado.geracao).toMatchObject({ geracaoId: 77, nova: false });
+    // Setup não deve ser rebaixado para 'queued' nem alterado.
     expect(estado.updates.filter(u => u.table === projetosCaptados)).toHaveLength(0);
+    expect(estado.updates.some(u => u.set.setupStatus === 'queued')).toBe(false);
     expect(estado.updates.filter(u => u.table === tarefas)).toHaveLength(0);
-    // Standalone já provisionado não passa pelo provisionamento do core.
+    // Nenhum INSERT de tarefa de setup nem de deploy/ambiente.
+    expect(estado.inserts).toHaveLength(0);
+    expect(enqueues).toHaveLength(0);
     expect(provisionProject).not.toHaveBeenCalled();
   });
 
-  it('verified-standalone SEM geração ativa: criação normalizada (nova:true) com projetoId do standalone', async () => {
+  it('(1b) verified-standalone SEM geração ativa e sem tarefa setup-: único INSERT é em geracoes_projeto', async () => {
     estado.geracoesAtivas = [];
-    const { service, enqueues } = criarService(estado);
+    const { service, enqueues, provisionProject } = criarService(estado);
 
     const resultado = await service.iniciarDesenvolvimento(
       PROJETO_RESUMO as never,
-      PROJETO_CAPTADO.id,
+      estado.projetoCaptado.id,
       'alexandre@global.com',
     );
 
+    expect(resultado.plataformaProjetoId).toBeNull();
     expect(resultado.geracao).toMatchObject({ geracaoId: 888, status: 'pending', nova: true });
-    const insertGeracao = estado.inserts.find(i => i.table === geracoesProjeto);
-    expect(insertGeracao?.values).toMatchObject({ projetoId: 19, status: 'pending' });
-    // Único insert do clique: a geração. Nenhuma tarefa setup- duplicada,
-    // nenhuma linha de deploy/ambiente.
     expect(estado.inserts).toHaveLength(1);
+    expect(estado.inserts[0].table).toBe(geracoesProjeto);
+    expect(estado.inserts[0].values).toMatchObject({ projetoId: 19, status: 'pending' });
     expect(estado.inserts.filter(i => i.table === tarefas)).toHaveLength(0);
+    expect(estado.updates.some(u => u.set.setupStatus === 'queued')).toBe(false);
     expect(enqueues).toHaveLength(0);
+    expect(provisionProject).not.toHaveBeenCalled();
   });
 
-  it('clique repetido duas vezes: segunda chamada é no-op idêntica (sem missão nova, sem INSERT)', async () => {
-    const { service, enqueues } = criarService(estado);
+  it('(2) verified + tarefa setup- existente: idempotente', async () => {
+    estado.tarefasRows = [{ id: 501, externalId: 'setup-painel', projetoId: 19 }];
+    const { service, enqueues, provisionProject } = criarService(estado);
 
     const primeira = await service.iniciarDesenvolvimento(PROJETO_RESUMO as never, 19, 'a@b.c');
     const segunda = await service.iniciarDesenvolvimento(PROJETO_RESUMO as never, 19, 'a@b.c');
 
+    expect(primeira).toMatchObject({
+      plataformaProjetoId: null,
+      missao: { tarefaId: 501, motorId: 'setup-painel', nova: false },
+      geracao: { geracaoId: 77, nova: false },
+    });
     expect(segunda).toEqual(primeira);
     expect(estado.inserts).toHaveLength(0);
+    expect(estado.updates.filter(u => u.table === projetosCaptados)).toHaveLength(0);
     expect(enqueues).toHaveLength(0);
+    expect(provisionProject).not.toHaveBeenCalled();
   });
 
-  it('standalone pending sem tarefa setup (primeiro disparo): missão no próprio projeto, executor nunca biblioteca-global', async () => {
-    (PROJETO_CAPTADO as { setupStatus: string }).setupStatus = 'pending';
+  it('(3) standalone pending sem plataformaProjetoId: sem provisionamento, tarefa no próprio projeto, enqueue único', async () => {
+    estado.projetoCaptado.setupStatus = 'pending';
     estado.tarefasRows = [];
     estado.geracoesAtivas = [{ id: 77, status: 'pending' }];
     const { service, enqueues, provisionProject } = criarService(estado);
 
     const resultado = await service.iniciarDesenvolvimento(PROJETO_RESUMO as never, 19, 'a@b.c');
 
+    expect(resultado.plataformaProjetoId).toBeNull();
     expect(resultado.missao).toMatchObject({ motorId: 'setup-painel', nova: true });
     const insertTarefa = estado.inserts.find(i => i.table === tarefas);
     expect(insertTarefa?.values).toMatchObject({
@@ -233,8 +251,29 @@ describe('E2E simulado — Iniciar Desenvolvimento em standalone verified (task-
     const descricao = String(insertTarefa?.values.descricao ?? '');
     expect(descricao).toContain('MISSÃO — Setup standalone do projeto');
     expect(descricao).toContain('setup_standalone_sem_ambiente');
-    // Enfileirou exatamente a missão de setup; provisionamento intocado.
     expect(enqueues).toEqual(['/api/motor/task/setup-painel/enqueue']);
     expect(provisionProject).not.toHaveBeenCalled();
+  });
+
+  it('(4) monorepo pending sem plataformaProjetoId: provisionProject é chamado (preservação)', async () => {
+    estado.projetoCaptado.setupStatus = 'pending';
+    estado.motorConfigRows = [{ ...CONFIG_MONOREPO }];
+    estado.tarefasRows = [];
+    estado.geracoesAtivas = [{ id: 77, status: 'pending' }];
+    const { service, enqueues, provisionProject } = criarService(estado, {
+      provisionImpl: async () => ({
+        projetoId: 901,
+        usuarioId: 10,
+        perfil: 'client',
+        criado: true,
+      }),
+    });
+
+    const resultado = await service.iniciarDesenvolvimento(PROJETO_RESUMO as never, 19, 'a@b.c');
+
+    expect(provisionProject).toHaveBeenCalledTimes(1);
+    expect(resultado.plataformaProjetoId).toBe(901);
+    expect(resultado.missao).toMatchObject({ motorId: 'setup-painel', nova: true });
+    expect(enqueues).toEqual(['/api/motor/task/setup-painel/enqueue']);
   });
 });
