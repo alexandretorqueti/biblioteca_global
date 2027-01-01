@@ -250,6 +250,28 @@ export class MonitorResolutionConsumer {
       } finally {
         clearInterval(modelHeartbeat)
       }
+      // Lanes sem handoffSessionOnTimeout (monitorResolutionWorker): se o
+      // launcher devolveu sessionHandedOff=true, a sessão anterior segue viva
+      // no Gateway e nenhuma sessão concorrente foi aberta. Não chamar
+      // applyVerdict/parseMonitorVerdict, não tratar como 'worker_sem_sucesso'
+      // e não registrar falha de capacidade/cooldown.
+      if (result.sessionHandedOff) {
+        await this.safeRecord(taskId, 'monitor_resolution_handed_off', {
+          blockId: blocker.id,
+          blockReason: blocker.block_reason,
+          previousSessionId: execution.sessionId ?? null,
+          candidateModel: result.model ?? models[0] ?? null,
+          attempts: result.attempts,
+          error: result.error ?? null,
+        })
+        await this.safeNotify(
+          taskId,
+          blocker.block_reason,
+          'A sessão anterior do Monitor segue viva em execução (handoff seguro; nenhuma segunda sessão concorrente foi aberta). O bloqueio permanece ativo para reavaliação posterior.',
+          blocker.id,
+        )
+        return
+      }
       await this.safeRecord(taskId, 'monitor_resolution_finished', {
         blockId: blocker.id,
         blockReason: blocker.block_reason,
