@@ -29,7 +29,11 @@ import {
   isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery,
   postDeployRequiresIdleQuery as sharedPostDeployRequiresIdleQuery,
 } from '../shared/motorIdlePredicate.js'
-import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
+import { createPostDeploySessionProbe, type PostDeploySessionProbeResult, type PostDeploySessionProbeStatus } from '../shared/postDeploySessionProbe.js'
+import {
+  findPostDeploySessionsByCommit,
+  decidePostDeployCommitSessionAction,
+} from '../shared/postDeployCommitSessionLookup.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { parseWallVerdictSignature, WALL_LIMBO_PENDING_WHERE_SQL, WALL_SIGNATURE_FROM_VERDICT_SQL, isWallPhysicalSignature } from '../shared/postDeployWallRetry.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
@@ -2256,11 +2260,143 @@ export class PostDeployVerifier {
       }
     }
 
+    // ── Gate de reutilização de sessão por commit (task-p2-1463, sub 2) ──
+    // Antes de criar qualquer sessão nova (primeira rodada, retry ou retomada
+    // level-triggered bootScan/resumePendingRetries), verifica se já existe
+    // outra verificação pós-deploy para o mesmo `deploy_batches.expected_commit`.
+    // Só roda quando o fluxo de retry/pausa/parede acima NÃO já selecionou uma
+    // sessão para retomar (`resumeInSameSession === null`).
+    let commitReusePromptOverride: string | null = null
+    if (resumeInSameSession === null) {
+      const expectedCommit = await this.resolveExpectedCommitForBatch(batchId)
+      if (expectedCommit) {
+        let candidates: Awaited<ReturnType<typeof findPostDeploySessionsByCommit>> = []
+        try {
+          candidates = await findPostDeploySessionsByCommit({
+            pool: this.pool,
+            expectedCommit,
+            excludeBatchId: batchId,
+            fallbackAgentId: (tasks[0]?.agent_id || '').trim() || null,
+          })
+        } catch (lookupError) {
+          console.warn(`[PostDeployVerifier] Lookup de sessão por commit falhou (fail-open p/ sessão nova) batch=${batchId}:`, lookupError instanceof Error ? lookupError.message : String(lookupError))
+        }
+        const candidate = candidates[0] ?? null
+        let probeStatus: PostDeploySessionProbeStatus | null = null
+        let probeReason = 'sem_candidato'
+        if (candidate) {
+          probeStatus = 'unknown'
+          probeReason = 'console_indisponivel_para_sondagem'
+          if (this.rescueConsoleApi) {
+            try {
+              const probeResult = await this.sessionProbeFor().probe({
+                sessionId: '',
+                sessionKey: candidate.sessionKey,
+                agentId: candidate.agentId,
+              })
+              probeStatus = probeResult.status
+              probeReason = probeResult.reason
+            } catch (probeError) {
+              probeReason = `sonda_lancou_erro:${probeError instanceof Error ? probeError.message : String(probeError)}`
+            }
+          }
+        }
+        const decision = decidePostDeployCommitSessionAction({ candidate, probeStatus })
+        if (decision.action === 'attach_and_wait' && decision.candidate) {
+          await this.persistMonitorSessionKey(batchId, decision.candidate.sessionKey)
+          const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+          const waitMessage = createQueueMessage({
+            type: 'DEPLOY_BATCH_SUCCEEDED',
+            taskId: String(message.taskId || '').trim() || batchId,
+            executionId: boundedPostdeployId(`postdeploy-commit-wait-${batchId}-${waitAtMs}`),
+            correlationId: `${yieldCorrelationAnchor(batchId)}${waitAtMs}`,
+            causationId: message.messageId,
+            timestamp: new Date(waitAtMs).toISOString(),
+            payload: { batchId, retry: true },
+          })
+          if (await this.rependRunningToPendingForYield(batchId)) {
+            try {
+              await this.insertRetryOutbox(this.pool, waitMessage, { respectMessageTimestamp: true })
+            } catch (outboxError) {
+              console.error(`[PostDeployVerifier] Commit reuse hold — falha ao re-enfileirar batch ${batchId}:`, outboxError instanceof Error ? outboxError.message : String(outboxError))
+            }
+          }
+          await this.safeRecord(batchId, 'postdeploy_commit_session_attached_wait', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: false,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_attached_wait',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: false },
+          })
+          return
+        }
+        if (decision.action === 'send_redo_verdict_message' && decision.candidate) {
+          await this.persistMonitorSessionKey(batchId, decision.candidate.sessionKey)
+          resumeInSameSession = {
+            sessionId: `postdeploy-resume:${decision.candidate.sessionKey}`,
+            sessionKey: decision.candidate.sessionKey,
+            agentId: decision.candidate.agentId,
+          }
+          commitReusePromptOverride = `Você fez a análise pós deploy do commit ${expectedCommit}. Envie novamente o seu veredicto.`
+          await this.safeRecord(batchId, 'postdeploy_commit_session_redo_verdict', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: false,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_redo_verdict',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: false },
+          })
+        } else if (decision.action === 'send_retry_analysis_message' && decision.candidate) {
+          await this.persistMonitorSessionKey(batchId, decision.candidate.sessionKey)
+          resumeInSameSession = {
+            sessionId: `postdeploy-resume:${decision.candidate.sessionKey}`,
+            sessionKey: decision.candidate.sessionKey,
+            agentId: decision.candidate.agentId,
+          }
+          commitReusePromptOverride = `A sua análise pós deploy anterior do commit ${expectedCommit} resultou em veredicto inconclusivo. Tente refazer a análise do commit ${expectedCommit} e produza um veredicto.`
+          await this.safeRecord(batchId, 'postdeploy_commit_session_retry_analysis', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: false,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_retry_analysis',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: false },
+          })
+        } else {
+          await this.safeRecord(batchId, 'postdeploy_commit_session_create_new', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: true,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_create_new',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: true },
+          })
+        }
+      }
+    }
+
     // Carrega subtarefas, commits e test_runs para cada tarefa
     const context = await this.buildContext(batchId, tasks)
 
-    // Resolve prompt gerenciado
-    const prompt = await this.prompts.resolve(batchId, {
+    // Resolve prompt gerenciado (ou mensagem direta de reenvio/refação por commit)
+    const promptText = commitReusePromptOverride ?? (await this.prompts.resolve(batchId, {
       batchId,
       tasks: context.tasks.map(t => ({
         taskId: t.task_id,
@@ -2276,7 +2412,7 @@ export class PostDeployVerifier {
       // a presença dela no texto final mesmo quando o template DB não tem o
       // marcador — mesmo padrão do postDeployProtocolGuard).
       alvos: montarSecaoAlvosPosDeploy(alvos),
-    })
+    })).text
 
     // Carrega cadeia MONITOR do projeto e registra execução ativa do monitor.
     // task-p2-1116: o modelo inicial da cadeia vai na linha de execução para
@@ -2423,7 +2559,7 @@ export class PostDeployVerifier {
       try {
         result = await this.worker.executeTask(
           execution,
-          prompt.text,
+          promptText,
           models,
           undefined,
           undefined,
@@ -4880,6 +5016,19 @@ export class PostDeployVerifier {
     } catch (error) {
       // Boot scan nunca derruba o startup
       console.error('[PostDeployVerifier] Boot scan falhou:', error)
+    }
+  }
+
+  private async resolveExpectedCommitForBatch(batchId: string): Promise<string | null> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { expected_commit?: string | null }>>(
+        `SELECT expected_commit FROM deploy_batches WHERE batch_id = ? LIMIT 1`,
+        [batchId],
+      )
+      const commit = String(rows[0]?.expected_commit ?? '').trim()
+      return commit || null
+    } catch {
+      return null
     }
   }
 
