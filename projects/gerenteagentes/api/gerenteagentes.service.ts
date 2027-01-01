@@ -6306,6 +6306,28 @@ export class GerenteAgentesService {
       };
     }
 
+    // Projetos standalone vivem fora do caminho da ISA e não precisam de
+    // provisionamento no core (plataforma_projeto_id pode permanecer NULL).
+    const [motorConfigLayout] = await db
+      .select({ projectLayout: projetoMotorConfig.projectLayout })
+      .from(projetoMotorConfig)
+      .where(eq(projetoMotorConfig.projetoId, projetoCaptado.id))
+      .limit(1);
+
+    if (motorConfigLayout?.projectLayout === 'standalone') {
+      const missao = await this.dispararMissaoSetup(db, projetoCaptado, 0);
+      const geracao = await this.iniciarGeracaoProjeto(projeto, projetoCaptadoId);
+      return {
+        projetoId: projetoCaptado.id,
+        plataformaProjetoId: null,
+        ...(missao ? { missao } : {}),
+        geracao,
+        message: projetoCaptado.setupStatus === 'verified'
+          ? 'Projeto standalone já verificado'
+          : 'Desenvolvimento iniciado (standalone sem provisionamento na plataforma)',
+      };
+    }
+
     // Chamar ProvisionService para criar o projeto no core
     // (cliente dono + dono da plataforma como admin em todos os projetos)
     const ownerUserId = Number(this.configService.get<string>('PLATAFORMA_OWNER_USER_ID') ?? '1')
@@ -6355,7 +6377,7 @@ export class GerenteAgentesService {
     db: Awaited<ReturnType<GerenteAgentesService['dbDoProjeto']>>,
     projetoCaptado: typeof projetosCaptados.$inferSelect,
     plataformaProjetoId: number,
-  ): Promise<{ tarefaId: number; motorId: string; nova: boolean }> {
+  ): Promise<{ tarefaId: number; motorId: string; nova: boolean } | null> {
     const motorId = `setup-${projetoCaptado.slug}`;
     const registrarFalha = async (mensagem: string): Promise<never> => {
       await db.update(projetosCaptados).set({
@@ -6372,6 +6394,7 @@ export class GerenteAgentesService {
       const [verificada] = await db.select({ id: tarefas.id }).from(tarefas)
         .where(eq(tarefas.externalId, motorId)).limit(1);
       if (verificada) return { tarefaId: verificada.id, motorId, nova: false };
+      return null;
     }
 
     await db.update(projetosCaptados).set({
