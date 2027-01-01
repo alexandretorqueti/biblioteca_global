@@ -1,4 +1,26 @@
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, ServiceUnavailableException, Optional } from '@nestjs/common';
+import type { DerivedTaskStatus } from '../motor-v3/src/status/DerivedTaskStatus';
+
+// Espelho fiel de motor-v3/src/status/DerivedTaskStatus.ts (a API roda CJS e
+// não importa motor-v3 ESM em runtime). Paridade travada por teste.
+export const DERIVED_TASK_STATUS_VALUES: readonly DerivedTaskStatus[] = [
+  'draft',
+  'planned',
+  'analyzing',
+  'awaiting_clarification',
+  'awaiting_interaction',
+  'ready',
+  'running',
+  'paused',
+  'completed',
+  'closed',
+  'deployed',
+  'blocked',
+  'motor_fix',
+  'failed',
+  'cancelled',
+];
+const DERIVED_TASK_STATUS_SET = new Set<string>(DERIVED_TASK_STATUS_VALUES);
 import { ConfigService } from '@nestjs/config';
 import { eq, desc, and, asc, lt, or, isNull, isNotNull, ne, like, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
@@ -2865,6 +2887,13 @@ export class GerenteAgentesService {
     projeto: ProjetoResumo,
     filtros?: { projetoId?: number; status?: string },
   ): Promise<Array<Record<string, unknown>>> {
+    const statusFiltro = typeof filtros?.status === 'string' ? filtros.status.trim() : undefined;
+    if (statusFiltro && !DERIVED_TASK_STATUS_SET.has(statusFiltro)) {
+      throw new BadRequestException(
+        `Status inválido: ${statusFiltro}. Valores aceitos: ${DERIVED_TASK_STATUS_VALUES.join(', ')}`,
+      );
+    }
+
     const db = await this.dbDoMotor();
     
     // Busca todas as tarefas (com filtros opcionais)
@@ -2964,6 +2993,10 @@ export class GerenteAgentesService {
       }),
     );
     
+    if (statusFiltro) {
+      return tarefasComStatus.filter((tarefa) => tarefa.status === statusFiltro);
+    }
+
     return tarefasComStatus;
   }
 
