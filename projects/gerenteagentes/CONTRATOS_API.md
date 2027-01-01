@@ -435,6 +435,15 @@ compatibilidade temporária com o cadastro hierárquico.
 A validação ocorre **antes** de abrir a transação de criação: em caso de falha,
 nenhum INSERT acontece.
 
+> **Marcador de validação (`VALIDATION_ERROR`):** respostas **400** de validação
+> de entrada (ex.: `managedProjectId` inválido, `funcionalidadeId` inválido,
+> título ausente, tipo fora do enum) retornam o corpo
+> `{ statusCode: 400, code: 'VALIDATION_ERROR', message }` e **não** geram tarefa
+> de detecção automática de erro. Falhas inesperadas ou de infraestrutura
+> permanecem sem o marcador `VALIDATION_ERROR` e continuam reportáveis pela
+> política central da plataforma (`erroReportavel`,
+> `packages/shared/src/error-report.ts`).
+
 **GET /api/gerenteagentes/tarefas?projetoId=:managedProjectId**
 Lista tarefas do projeto gerenciado.
 

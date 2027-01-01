@@ -71,6 +71,7 @@ const DDL_TABELAS: readonly string[] = [
     \`max_rework\` int NOT NULL DEFAULT 3,
     \`hard_timeout_ms\` bigint DEFAULT NULL,
     \`depends_on_task_id\` bigint unsigned DEFAULT NULL,
+    \`correcao_origem_tarefa_id\` bigint unsigned DEFAULT NULL,
     \`auto_start\` boolean NOT NULL DEFAULT false,
     \`urgente\` boolean NOT NULL DEFAULT false,
     \`plan_coverage\` json DEFAULT NULL,

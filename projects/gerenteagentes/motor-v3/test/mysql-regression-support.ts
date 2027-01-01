@@ -723,6 +723,48 @@ export const MOTOR_AGENT_SESSIONS_SCRATCH_DDL: readonly string[] = [
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
 ]
 
+/**
+ * DDL reduzido do bloco pós-deploy consumido pelas queries/gates de WorkerActivity
+ * (task-p2-1397, subtarefa 1): motor_postdeploy_verifications e test_gate_jobs.
+ * Redução mínima documentada — só as colunas lidas pelo card/predicado canônico;
+ * enum com 'running' espelha a evolução das migrations postDeploy. test_gate_jobs
+ * é redução mínima da migration 0059 SEM `input_json` NOT NULL — os testes deste
+ * bloco inserem linhas de job apenas para o predicado canônico de repouso ler
+ * status, e exigir payload de gate aqui seria ruído fora do escopo do card.
+ * Aplicação via `applyScratchDdlIdempotent` (IF NOT EXISTS já presente).
+ */
+export const WORKER_ACTIVITY_POSTDEPLOY_SCRATCH_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS \`motor_postdeploy_verifications\` (
+    \`id\` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    \`batch_id\` VARCHAR(255) NOT NULL,
+    \`status\` ENUM('pending','running','consistent','incongruent','inconclusive','failed') NOT NULL DEFAULT 'pending',
+    \`verdict_json\` LONGTEXT NULL,
+    \`retry_count\` INT UNSIGNED NOT NULL DEFAULT 0,
+    \`claim_execution_id\` VARCHAR(200) NULL,
+    \`created_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    \`updated_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (\`id\`),
+    UNIQUE KEY \`uk_batch_id\` (\`batch_id\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // Predicado canônico isMotorIdleSql() lê status/created_at desta tabela.
+  `CREATE TABLE IF NOT EXISTS \`test_gate_jobs\` (
+    \`id\` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    \`request_message_id\` VARCHAR(100) NOT NULL,
+    \`completion_message_id\` VARCHAR(100) NULL,
+    \`tarefa_id\` BIGINT UNSIGNED NOT NULL,
+    \`subtarefa_id\` BIGINT UNSIGNED NULL,
+    \`phase\` ENUM('baseline','post_dev','rework','monitor_recovery','pre_deploy') NOT NULL,
+    \`status\` ENUM('pending','processing','completed','failed') NOT NULL DEFAULT 'pending',
+    \`result_json\` JSON NULL,
+    \`error_message\` TEXT NULL,
+    \`started_at\` DATETIME(3) NULL,
+    \`finished_at\` DATETIME(3) NULL,
+    \`created_at\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    \`updated_at\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (\`id\`)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+]
+
 export async function applyAgentSessionsScratchSchema(pool: Pool): Promise<void> {
   await applyScratchDdlIdempotent(pool, MOTOR_AGENT_SESSIONS_SCRATCH_DDL)
 }
