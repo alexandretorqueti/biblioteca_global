@@ -1079,10 +1079,11 @@ export class WorkerLauncher {
           // nos consumidores (MonitorResolutionConsumer e PostDeployVerifier).
           try { this.config.onSupersededPreviousSession?.({ sessionId: previousSessionId }) } catch {}
           let abortOk = false
-          const api = context.consoleApi as { abortSession?: (id: string) => Promise<{ aborted?: boolean }> } | undefined
-          if (api && typeof api.abortSession === 'function') {
+          const api = context.consoleApi as { abortSession?: unknown } | undefined
+          const abortFn = api?.abortSession
+          if (typeof abortFn === 'function') {
             try {
-              const r = await api.abortSession(previousSessionId)
+              const r = await (abortFn as (id: string) => Promise<{ aborted?: boolean }>).call(api, previousSessionId)
               abortOk = Boolean(r && r.aborted === true)
             } catch { /* abort não confirmado ⇒ cai no handoff abaixo */ }
           }
