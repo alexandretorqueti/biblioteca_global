@@ -35,7 +35,7 @@ import { montarOpcoesDependencia } from "../src/shared/tarefa-dependencia-opcoes
 import { DEFAULT_TIMEZONE, formatarDataHora, resolveTimezone } from "../src/shared/timezone"
 import TaskCodeViewer from "./TaskCodeViewer"
 import { useDetailPanelResize } from "./DetailPanelResize"
-import { COCKPIT_SPLIT_PANEL, COCKPIT_TASK_DETAIL } from "./operation-map-tokens"
+import { COCKPIT_SPLIT_PANEL, COCKPIT_SURFACE, COCKPIT_TASK_DETAIL } from "./operation-map-tokens"
 import OperationalFeedPanel from "./OperationalFeedPanel"
 import FuncionalidadesPanel from "./FuncionalidadesPanel"
 import { feedItemFromEnvelope, mergeFeedItem, normalizeFeedSnapshot, resolveFeedItemProjectId } from "./operational-feed-adapter"
@@ -299,11 +299,11 @@ function verificacaoReasonList(value: unknown): string[] {
 /**
  * task-p2-1397 subtarefa 5 — cor de fundo do cockpit quando o MOTOR está
  * pausado (`motorActive=false`). Vermelho escuro chamativo/gritante, mas com
- * contraste WCAG AA ≥4.5:1 para texto branco (#ffffff sobre #b91c1c ≈ 6.5:1,
- * também sobre textStrong #FFFFFF dos tokens do cockpit). Exportada para os
- * testes conferirem valor e presença.
+ * contraste WCAG AA ≥4.5:1 para o texto branco do banner (valor em
+ * `COCKPIT_SURFACE.motorParadoBackground` — guardado pela guarda de tokens
+ * 2391). Exportada para os testes conferirem valor e presença.
  */
-export const MOTOR_PARADO_FUNDO = "#b91c1c"
+export const MOTOR_PARADO_FUNDO = COCKPIT_SURFACE.motorParadoBackground
 type VerificacaoTom = "success" | "error" | "warning"
 /** Rótulo e cor do veredito efetivo da rodada — aprova/rejeita/indisponível
  * (escopo exige os três estados com cor). Aceita os valores brutos persistidos
@@ -2222,9 +2222,9 @@ export default function OperationMapScreen() {
         centralizado, negrito e em fonte grande (h5/800). Só existe com o
         motor pausado; responsivo (texto quebra normalmente em telas estreitas). */}
     {!motorActive && (
-      <Typography variant="h5" fontWeight={800} align="center" color="#FFFFFF"
+      <Typography variant="h5" fontWeight={800} align="center" color={COCKPIT_SURFACE.motorParadoTexto}
         data-testid="motor-parado-banner"
-        sx={{ position: "absolute", top: { xs: 4, md: 8 }, left: 0, right: 0, zIndex: 10, pointerEvents: "none", px: 1, textShadow: "0 2px 6px rgba(0, 0, 0, 0.5)" }}>
+        sx={{ position: "absolute", top: { xs: 4, md: 8 }, left: 0, right: 0, zIndex: 10, pointerEvents: "none", px: 1, textShadow: COCKPIT_SURFACE.motorParadoBannerSombra }}>
         (MOTOR PARADO)
       </Typography>
     )}

@@ -150,6 +150,18 @@ export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = proce
   return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
 }
 
+/**
+ * Teto (ms) do backoff exponencial da reemissão lane-full (subtarefa 1 —
+ * posdeploy-lane-full-backoff-1): default 900s = 15min. Env ausente/inválido
+ * cai no default, mesma semântica de `resolvePostDeployLaneRetryDelayMs`.
+ */
+export const POSTDEPLOY_LANE_RETRY_MAX_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_MAX_MS'
+export const POSTDEPLOY_LANE_RETRY_MAX_DELAY_DEFAULT_MS = 900_000
+
+export function resolvePostDeployLaneRetryMaxDelayMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_MAX_DELAY_ENV], POSTDEPLOY_LANE_RETRY_MAX_DELAY_DEFAULT_MS)
+}
+
 export const POSTDEPLOY_SCAN_WINDOW_HOURS_ENV = 'MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS'
 /** Janela padrão de varredura pós-deploy: 336h = 14 dias. */
 export const POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT = 336
@@ -209,6 +221,18 @@ export const MOTOR_OUTBOX_ID_MAX_BYTES = 200
 export const LANE_FULL_PREFIX = 'lane-full-'
 
 /**
+ * Token de transição emitido quando o backoff lane-full colide com o teto
+ * (subtarefa 3 — posdeploy-lane-full-backoff-1). Entra em `extraTokens` do
+ * próprio `reemitLaneFull` NA PRIMEIRA reemissão exausta do ciclo (transição
+ * não-exausto → exausto), forçando chave `-d` própria, uma linha de auditoria
+ * com `transition: 'lane_stuck'` e o evento canônico `postdeploy_lane_stuck`
+ * na tarefa do batch. Reemissões seguintes do mesmo ciclo mantêm o token na
+ * assinatura (cauda `-d` estável, rearm da mesma linha) SEM repetir
+ * log/evento.
+ */
+const LANE_STUCK_TRANSITION_TOKEN = 'lane_stuck'
+
+/**
  * Estado visível do ciclo de reemissão lane-full (subtarefa 5 — tarefa
  * posdeploy-lane-full-backoff-1): material da assinatura determinística `d<8>`
  * embutida na CHAVE LÓGICA do adiamento (`lane-full-i<identidade>-d<estado>`).
@@ -216,8 +240,12 @@ export const LANE_FULL_PREFIX = 'lane-full-'
  * e uma NOVA linha é gravada; quando não muda, a MESMA linha é rearmada
  * (ON DUPLICATE KEY) no motor_outbox em vez de acumular linhas redundantes.
  *
- * O contador de adiamentos NÃO entra na chave: vive em `motor_outbox.defer_count`
- * (coluna da 0094, incrementada pelo rearm). O que muda a chave são apenas
+ * O contador de adiamentos NÃO entra na chave: vive em AMBOS — `motor_outbox.defer_count`
+ * (coluna da 0094, incrementada pelo rearm — chave lógica da reemissão) e
+ * `motor_postdeploy_verifications.lane_defer_count`/`lane_last_defer_at`
+ * (colunas da migration 0143, gravadas por `reemitLaneFull` a cada ciclo e lidas
+ * como âncora determinística de fallback quando a linha do outbox não existe).
+ * O que muda a chave são apenas
  * transições reais de conteúdo, passadas via extraTokens pelos chamadores
  * (ex.: 'lane_stuck' na exaustão do backoff — subtarefa de adiamento com teto).
  */
@@ -304,6 +332,38 @@ export function isLaneFullVisibleStep(step: number): boolean {
 /** Nível de backoff do contador de adiamentos: floor(log2(step)); 0 no primeiro. */
 export function laneFullBackoffLevel(step: number): number {
   return step >= 1 ? 31 - Math.clz32(step) : 0
+}
+
+/**
+ * Teto EFETIVO do backoff: `capMs < baseMs` é normalizado para `baseMs` — o
+ * delay nunca pode ficar abaixo da base (função interna compartilhada por
+ * `laneFullDelayMs` e `laneFullExhausted` para os dois enxergarem o mesmo teto).
+ */
+function laneFullEffectiveCapMs(baseMs: number, capMs: number): number {
+  const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0
+  return Number.isFinite(capMs) && capMs > base ? capMs : base
+}
+
+/**
+ * Delay (ms) do adiamento lane-full no passo `step`: base·2^nível limitado ao
+ * teto (subtarefa 1 — posdeploy-lane-full-backoff-1). Pura: não lê env nem
+ * relógio. Com base 30s e teto 15min: step 1 → 30s; 2-3 → 60s; 4-7 → 120s;
+ * 8-15 → 240s; 16-31 → 480s; step ≥ 32 → 900s. Nunca excede o teto efetivo
+ * (cap normalizado: cap < base ⇒ cap = base) e nunca fica abaixo da base.
+ */
+export function laneFullDelayMs(step: number, baseMs: number, capMs: number): number {
+  const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0
+  const level = laneFullBackoffLevel(Number.isFinite(step) && step >= 1 ? Math.floor(step) : 0)
+  return Math.min(base * 2 ** level, laneFullEffectiveCapMs(baseMs, capMs))
+}
+
+/**
+ * Predicado de exaustão do backoff (subtarefa 1): true exatamente quando o
+ * delay do passo já colidiu com o teto efetivo — o ponto a partir do qual a
+ * notificação `postdeploy_lane_stuck` passa a ter produtor (subtarefa 4).
+ */
+export function laneFullExhausted(step: number, baseMs: number, capMs: number): boolean {
+  return laneFullDelayMs(step, baseMs, capMs) === laneFullEffectiveCapMs(baseMs, capMs)
 }
 
 /**
@@ -992,6 +1052,15 @@ export class PostDeployVerifier {
      * não deslocar slots posicionais de construtores de teste existentes.
      */
     localMissionFloorMs?: number,
+    /**
+     * Teto (ms) do backoff exponencial da reemissão lane-full (subtarefa 2 —
+     * posdeploy-lane-full-backoff-1). Opcional: override POSICIONAL no mesmo
+     * estilo de `laneRetryDelayMs`; sem ele, resolvePostDeployLaneRetryMaxDelayMs()
+     * (env MOTOR_POSTDEPLOY_LANE_RETRY_MAX_MS → 900000 = 15min). Posicionado no
+     * FIM da assinatura para não deslocar slots posicionais de construtores de
+     * teste existentes.
+     */
+    laneRetryMaxDelayMs?: number,
   ) {
     // Identidade da instância atual — usada para registrar dono das leases em
     // motor_active_executions.owner_instance (migration 0145). Formato padrão:
@@ -1011,6 +1080,12 @@ export class PostDeployVerifier {
     // dinâmica; sem ele, null ⇒ resolveMaxConcurrentEfetivo() lê o banco por avaliação.
     this.maxConcurrentOverride = maxConcurrent && maxConcurrent > 0 ? Math.trunc(maxConcurrent) : null
     this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
+    // Teto do backoff: override posicional (> 0) tem prioridade; sem ele, env
+    // MOTOR_POSTDEPLOY_LANE_RETRY_MAX_MS → default 15min. laneFullDelayMs
+    // normaliza teto < base no runtime (delay nunca fica abaixo da base).
+    this.laneRetryMaxDelayMs = laneRetryMaxDelayMs && laneRetryMaxDelayMs > 0
+      ? Math.trunc(laneRetryMaxDelayMs)
+      : resolvePostDeployLaneRetryMaxDelayMs()
     this.heartbeatStaleSeconds = heartbeatStaleSeconds && heartbeatStaleSeconds > 0
       ? Math.ceil(heartbeatStaleSeconds)
       : resolvePostDeployHeartbeatStaleSeconds(this.timeoutMs)
@@ -1034,6 +1109,8 @@ export class PostDeployVerifier {
 
   readonly maxConcurrent: number
   readonly laneRetryDelayMs: number
+  /** Teto (ms) do backoff exponencial da reemissão lane-full (subtarefa 2). */
+  readonly laneRetryMaxDelayMs: number
   /** Override posicional explícito do construtor (null = sem override → resolução dinâmica por avaliação). */
   private readonly maxConcurrentOverride: number | null
   /** Prazo de frescor do heartbeat 'running' (subtarefa 3 — resgate de zumbi). */
@@ -1143,6 +1220,51 @@ export class PostDeployVerifier {
   }
 
   /**
+   * Grava o contador do ciclo de adiamento lane-full nas colunas da migration
+   * 0143 da linha da verificação do batch (subtarefa 2 — colunas vivas).
+   * Postura de auditoria: tolerante a 0 linhas (batch sem linha pending — o
+   * claim ainda não aconteceu) e a erro de consulta (coluna ausente em scratch
+   * pré-0143, banco sob pressão) — NUNca pode derrubar a reemissão, que é o
+   * mecanismo que impede a perda da mensagem de auditoria.
+   */
+  private async persistLaneDeferCount(batchId: string, step: number): Promise<void> {
+    if (!batchId) return
+    try {
+      await (this.pool as Pool).query(
+        `UPDATE motor_postdeploy_verifications
+            SET lane_defer_count = ?, lane_last_defer_at = NOW(), updated_at = NOW()
+          WHERE batch_id = ?`,
+        [Math.max(0, Math.trunc(step)), batchId],
+      )
+    } catch (error) {
+      console.warn('[PostDeployVerifier] Falha ao gravar contador lane-full na verificação (seguindo com a reemissão):', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /**
+   * Lê `lane_defer_count` da linha da verificação do batch — âncora
+   * determinística do passo de adiamento quando a linha lógica do outbox não
+   * existe (subtarefa 2). Null = sem linha/sem informação (caller assume o
+   * comportamento histórico); falha de consulta é silenciosa no mesmo sentido.
+   */
+  private async readVerificationLaneDeferCount(batchId: string): Promise<number | null> {
+    if (!batchId) return null
+    try {
+      const [rows] = await (this.pool as Pool).query<Array<RowDataPacket & { lane_defer_count: number | string }>>(
+        `SELECT lane_defer_count FROM motor_postdeploy_verifications WHERE batch_id = ? LIMIT 1`,
+        [batchId],
+      )
+      if (rows.length === 0) return null
+      const value = Number(rows[0]?.lane_defer_count)
+      return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null
+    } catch {
+      // Coluna ausente (scratch pré-0143) ou falha de leitura: sem âncora — o
+      // passo cai no comportamento histórico (1), nunca derruba a reemissão.
+      return null
+    }
+  }
+
+  /**
    * Insere mensagem de retry/gatilho no outbox COM destino explícito na fila
    * dedicada do pós-deploy. Sem isto a mensagem cairia no default
    * 'motor.commands' e o consumidor principal a despacharia de volta ao
@@ -1181,8 +1303,21 @@ export class PostDeployVerifier {
    *     quando o ESTADO VISÍVEL muda: primeiro adiamento e cada mudança de
    *     nível de backoff (potências de 2 do contador ⇒ O(log N) linhas em N
    *     ciclos, um por nível), mais transições forçadas via `state.extraTokens`
-   *     (exaustão 'lane_stuck', stale/órfã). Readiamentos do mesmo nível não
+   *     (stale/órfã) e a transição de exaustão do backoff, que o próprio
+   *     `reemitLaneFull` injeta em `lane_stuck` (subtarefa 3 — posdeploy-
+   *     lane-full-backoff-1). Readiamentos do mesmo nível não
    *     gravam nada.
+   * Subtarefa 2 (tarefa posdeploy-lane-full-backoff-1) — BACKOFF COM TETO +
+   * COLUNAS VIVAS:
+   *   • o atraso do adiamento não é mais fixo: `laneFullDelayMs(step, base, cap)`
+   *     (base·2^nível limitado a `laneRetryMaxDelayMs`, default 15min) — step ≥ 32
+   *     satura no teto, não no delay base.
+   *   • as colunas da 0143 têm produtores/leitores reais: cada reemissão grava
+   *     `lane_defer_count = step` e `lane_last_defer_at = NOW()` na linha do
+   *     batch (auditoria tolerante a falha — nunca derruba a reemissão) e, quando
+   *     a linha lógica do outbox ainda não existe, `lane_defer_count` da
+   *     verificação é a âncora determinística do step (fallback antes de
+   *     assumir step = 1).
    * Proteção do incidente 17/12 preservada: `stripLaneFullPrefix` +
    * `stripLaneFullTail` consolidam a cadeia (nenhum empilhamento de prefixo ou
    * de cauda) e todo id passa por `truncateIdUtf8` (≤ 200 bytes, início e
@@ -1205,13 +1340,26 @@ export class PostDeployVerifier {
     const identity = laneFullBatchIdentity({ taskId: message.taskId, payload: message.payload })
     const identitySource = identity === '' || identity === '|' ? `exec:${baseExecutionId}` : identity
     const idToken = createHash('sha1').update(identitySource).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)
-    const stateToken = computeLaneFullDeferSignature({
-      category: 'postdeploy_lane_full',
-      blockReason: reasonCode,
-      extraTokens: state.extraTokens ?? [],
-    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)
-    const correlationId = `${LANE_FULL_PREFIX}i${idToken}-d${stateToken}`
-    const transition = (state.extraTokens ?? []).filter(Boolean).join('+')
+    // Chaves de LEITURA do ciclo anterior: o estado como chegou (só tokens do
+    // chamador) e a variante exausta (esses tokens + 'lane_stuck') —
+    // subtask 3: quando o ciclo já virou exausto, a linha viva foi rearmada
+    // sob a variante com o token; ler só a chave simples perduria o rastro do
+    // contador e a transição poderia ser reanunciada (ping-pong de chave).
+    // O dedupe por âncora `i<token>-` garante no máximo uma linha pending entre
+    // as duas; a leitura considera as duas em um só round-trip.
+    const lookupExtras = (state.extraTokens ?? []).filter(Boolean).map(String)
+    const lookupSignatureBase = { category: 'postdeploy_lane_full', blockReason: reasonCode } as const
+    const lookupCorrelationPlain = `${LANE_FULL_PREFIX}i${idToken}-d${computeLaneFullDeferSignature({
+      ...lookupSignatureBase,
+      extraTokens: lookupExtras,
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)}`
+    const lookupCorrelationStuck = `${LANE_FULL_PREFIX}i${idToken}-d${computeLaneFullDeferSignature({
+      ...lookupSignatureBase,
+      extraTokens: Array.from(new Set([...lookupExtras, LANE_STUCK_TRANSITION_TOKEN])),
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)}`
+    const lookupCorrelations = lookupCorrelationStuck === lookupCorrelationPlain
+      ? [lookupCorrelationPlain]
+      : [lookupCorrelationPlain, lookupCorrelationStuck]
 
     // Índice do adiamento (1-based) lido da linha lógica ANTES do rearm:
     // após o ciclo k-1 a linha está com defer_count = k-2 (incrementado uma
@@ -1219,30 +1367,85 @@ export class PostDeployVerifier {
     // Sem ciclo anterior (primeiro adiamento) ou sem outbox, o contador vem
     // da própria cauda `-n<índice>` do execution_id recebido (fallback de
     // transporte) — determinístico nos dois caminhos, sem reloginho/random.
+    // Subtarefa 2: quando a linha do outbox NÃO existe (useOutbox sem linha,
+    // leitura falha, ou caminho sem outbox sem cauda -n), a âncora é
+    // `lane_defer_count` da própria verificação (coluna da 0143, gravada por
+    // persistLaneDeferCount a cada ciclo): step = lane_defer_count + 1. Só sem
+    // nenhuma das duas fontes assume step = 1 (comportamento histórico).
     let step = 1
+    let stepFromOutboxRow = false
     const useOutbox = this.hasOutboxPath()
     if (useOutbox) {
       try {
         const [rows] = await (this.pool as Pool).query<Array<RowDataPacket & { defer_count: number }>>(
           `SELECT defer_count FROM motor_outbox
-            WHERE type = ? AND task_id = ? AND correlation_id = ? LIMIT 1`,
-          [message.type, message.taskId, correlationId],
+            WHERE type = ? AND task_id = ? AND correlation_id IN (?)
+           ORDER BY defer_count DESC LIMIT 1`,
+          [message.type, message.taskId, lookupCorrelations],
         )
-        if (rows.length > 0) step = Number(rows[0]?.defer_count ?? 0) + 2
+        if (rows.length > 0) {
+          step = Number(rows[0]?.defer_count ?? 0) + 2
+          stepFromOutboxRow = true
+        }
       } catch (error) {
-        // Contagem indisponível: trata como primeiro adiamento (visível — o
-        // registro conservador nunca perde a transição, só pode repeti-la).
-        console.error('[PostDeployVerifier] Falha ao ler contador de adiamentos (assumindo passo 1):', error instanceof Error ? error.message : String(error))
+        // Contagem indisponível: cai no fallback da verificação abaixo (e, sem
+        // linha nela, trata como primeiro adiamento — visível, o registro
+        // conservador nunca perde a transição, só pode repeti-la).
+        console.error('[PostDeployVerifier] Falha ao ler contador de adiamentos (fallback para a verificação):', error instanceof Error ? error.message : String(error))
       }
     } else {
       const inherited = /-n(\d+)$/.exec(message.executionId)
       if (inherited) step = Number(inherited[1]) + 2
     }
+    if (!stepFromOutboxRow && step === 1 && batchId) {
+      const anchored = await this.readVerificationLaneDeferCount(batchId)
+      if (anchored !== null && anchored >= 1) step = anchored + 1
+    }
+
+    // Subtarefa 2 — colunas da 0143 em uso: a contagem do ciclo fica registrada
+    // na própria linha da verificação (auditoria tolerante: 0 linhas/erro nunca
+    // impedem o rearm do outbox nem lançam).
+    await this.persistLaneDeferCount(batchId, step)
+
+    // ── Subtarefa 3 (posdeploy-lane-full-backoff-1): produtor de 'lane_stuck' ──
+    // Em qualquer ciclo exausto o token entra na ASSINATURA (cauda `-d` estável
+    // com o token incluído: o rearm continua na mesma linha do outbox, a lane
+    // continua viva em pending com timestamp agora+teto). A EMISSÃO visível
+    // (log com transition + evento de tarefa) acontece apenas na primeira
+    // reemissão exausta do ciclo: transição step-1 não exausto → step exausto,
+    // reconhecida também pela cauda da mensagem recebida (se a mensagem já
+    // trafega na chave exausta, a transição já foi anunciada — não repete).
+    const exhaustedNow = laneFullExhausted(step, this.laneRetryDelayMs, this.laneRetryMaxDelayMs)
+    const signatureExtras = exhaustedNow
+      ? Array.from(new Set([...lookupExtras, LANE_STUCK_TRANSITION_TOKEN]))
+      : lookupExtras
+    const stateToken = computeLaneFullDeferSignature({
+      category: 'postdeploy_lane_full',
+      blockReason: reasonCode,
+      extraTokens: signatureExtras,
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)
+    const correlationId = `${LANE_FULL_PREFIX}i${idToken}-d${stateToken}`
+    const newlyExhausted = exhaustedNow
+      && !(step > 1 && laneFullExhausted(step - 1, this.laneRetryDelayMs, this.laneRetryMaxDelayMs))
+      && String(message.correlationId ?? '') !== correlationId
+    const transition = [
+      ...lookupExtras,
+      ...(newlyExhausted && !lookupExtras.includes(LANE_STUCK_TRANSITION_TOKEN)
+        ? [LANE_STUCK_TRANSITION_TOKEN]
+        : []),
+    ].join('+')
 
     const deferredId = truncateIdUtf8(
       `${LANE_FULL_PREFIX}${baseExecutionId}-d${stateToken}-n${step - 1}`,
       MOTOR_OUTBOX_ID_MAX_BYTES,
     )!
+    // Subtarefa 2 — atraso EFETIVO do ciclo: exponencial com teto
+    // (base·2^nível ≤ laneRetryMaxDelayMs). Uma única fonte para os três
+    // consumidores do adiamento: timestamp da mensagem, INTERVAL do rearm no
+    // outbox (é a coluna que o publisher respeita) e o setTimeout do fallback
+    // direto. Steps pequenos crescem por nível; step ≥ 32 fica no teto.
+    const laneDelayMs = laneFullDelayMs(step, this.laneRetryDelayMs, this.laneRetryMaxDelayMs)
+
     const deferred: QueueMessage = {
       ...message,
       messageId: deferredId,
@@ -1252,15 +1455,20 @@ export class PostDeployVerifier {
       // mesmo teto (em reemissões já adiadas o messageId tem 200 bytes — sem
       // truncate esta coluna estourava junto, classe do mesmo incidente).
       causationId: truncateIdUtf8(message.messageId, MOTOR_OUTBOX_ID_MAX_BYTES) ?? undefined,
-      timestamp: new Date(Date.now() + this.laneRetryDelayMs).toISOString(),
+      // Subtarefa 2: atraso exponencial com teto no lugar do delay fixo —
+      // laneDelayMs = laneFullDelayMs(step, base, cap): base·2^nível limitado a
+      // laneRetryMaxDelayMs (default 15min). Steps pequenos crescem por nível;
+      // step ≥ 32 fica no teto, não a 30s fixos.
+      timestamp: new Date(Date.now() + laneDelayMs).toISOString(),
     }
 
     // ── Auditoria somente por mudança de estado visível (subtarefa 5) ──
     // Potências de 2 do contador = mudanças de nível do backoff exponencial
     // (base·2^nível): primeiro adiamento (1), depois 2, 4, 8, … Em N ciclos
     // isto são O(log N) linhas — o loop de ~5s do incidente c913c9b8 gerava
-    // uma por ciclo sem informação nova. Transições semânticas (exaustão/
-    // stale) chegam forçadas via extraTokens pelos chamadores.
+    // uma por ciclo sem informação nova. Transições semânticas (stale/órfã)
+    // chegam forçadas via extraTokens pelos chamadores; a exaustão do teto é
+    // reconhecida internamente (subtarefa 3) e anunciada uma única vez.
     if (isLaneFullVisibleStep(step) || transition.length > 0) {
       await this.logOperation(batchId, 'decision', 'skipped', message, {
         reasonCode,
@@ -1272,11 +1480,24 @@ export class PostDeployVerifier {
         },
       })
       await this.safeRecord(batchId, 'postdeploy_lane_full', {
-        delayMs: this.laneRetryDelayMs,
+        delayMs: laneDelayMs,
         ...(state.race ? { race: true } : {}),
         deferCount: step,
         backoffLevel: laneFullBackoffLevel(step),
       })
+      if (newlyExhausted) {
+        // Evento canônico pedido no aceite da tarefa posdeploy-lane-full-backoff-1:
+        // o backoff atingiu o teto (a lane está presa em reemissão máxima, mas
+        // continua viva). UMA emissão por ciclo — reemissões exaustas
+        // subsequentes não repetem (newlyExhausted exige transição real).
+        await this.safeRecord(batchId, 'postdeploy_lane_stuck', {
+          deferCount: step,
+          backoffLevel: laneFullBackoffLevel(step),
+          delayMs: laneDelayMs,
+          capMs: Math.max(this.laneRetryMaxDelayMs, this.laneRetryDelayMs),
+          reasonCode,
+        })
+      }
     }
 
     if (useOutbox) {
@@ -1284,7 +1505,7 @@ export class PostDeployVerifier {
         // Await obrigatório: o contrato da lane é "reemissão gravada antes do
         // handle retornar" (fire-and-forget corria com a leitura do outbox em
         // teste e com o crash do processo em produção).
-        await this.upsertLaneFullDeferral(deferred, idToken, Math.max(1, Math.round(this.laneRetryDelayMs / 1000)), step - 1)
+        await this.upsertLaneFullDeferral(deferred, idToken, Math.max(1, Math.round(laneDelayMs / 1000)), step - 1)
       } catch (error) {
         console.error('[PostDeployVerifier] Falha ao reemitir mensagem da lane cheia:', error)
       }
@@ -1298,7 +1519,7 @@ export class PostDeployVerifier {
     const timer = setTimeout(() => {
       transport.publish(this.queueName, deferred, { messageId: deferred.messageId, persistent: true })
         .catch(error => console.error('[PostDeployVerifier] Falha ao publicar mensagem adiada da lane cheia:', error))
-    }, this.laneRetryDelayMs)
+    }, laneDelayMs)
     timer.unref?.()
   }
 

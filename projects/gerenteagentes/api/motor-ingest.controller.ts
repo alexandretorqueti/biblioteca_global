@@ -31,7 +31,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import type { ProjetoResumo } from '@biblioteca-global/shared';
+import { CODIGO_ERRO_VALIDACAO, type ProjetoResumo } from '@biblioteca-global/shared';
 import { GerenteAgentesService } from './gerenteagentes.service';
 import { MotorTaskIngestGuard } from './motor-ingest.guard';
 import { REALTIME_TENANT_PROJECT_ID } from './realtime-mutation-boundary.service';
@@ -84,7 +84,10 @@ const CONTRATO_INGEST = {
       respostas: {
         '201': 'tarefa criada ({ created: true, ...tarefa })',
         '200': 'external_id já existia — tarefa devolvida sem duplicar ({ created: false, ...tarefa })',
-        '400': 'validação (título ausente, managedProjectId inválido/inativo, tipo fora do enum, external_id > 64)',
+        '400':
+          'validação (título ausente, managedProjectId inválido/inativo, tipo fora do enum, external_id > 64); ' +
+          'corpo { statusCode: 400, code: \'VALIDATION_ERROR\', message } — não gera tarefa de detecção automática de erro ' +
+          '(falhas inesperadas/infra permanecem sem marcador e reportáveis)',
         '409': 'já existe uma tarefa urgente não terminal no projeto (trava de urgência única)',
         '401': 'token ausente/inválido',
         '503': 'MOTOR_TASK_INGEST_TOKEN não configurado no servidor',
@@ -185,14 +188,16 @@ export class MotorIngestController {
   ) {
     const managedProjectId = Number(body?.managedProjectId);
     if (!Number.isSafeInteger(managedProjectId) || managedProjectId <= 0) {
-      throw new BadRequestException(
-        'managedProjectId inválido: informe o id de projetos_captados',
-      );
+      throw new BadRequestException({
+        code: CODIGO_ERRO_VALIDACAO,
+        message: 'managedProjectId inválido: informe o id de projetos_captados',
+      });
     }
     if (body?.tipo != null && !(TIPOS_TAREFA as readonly string[]).includes(body.tipo)) {
-      throw new BadRequestException(
-        `tipo inválido: use um de ${TIPOS_TAREFA.join(', ')}`,
-      );
+      throw new BadRequestException({
+        code: CODIGO_ERRO_VALIDACAO,
+        message: `tipo inválido: use um de ${TIPOS_TAREFA.join(', ')}`,
+      });
     }
 
     const resultado = await this.service.criarTarefa(PROJETO_TENANT, {
